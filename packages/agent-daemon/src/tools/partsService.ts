@@ -253,43 +253,95 @@ function extractCompactSummary(
   return intro.length > 140 ? `${intro.slice(0, 137)}...` : intro;
 }
 
-async function tryInspectEdaDevicePins(
+function extractEdaSymbolUuid(item: Record<string, unknown>): string | undefined {
+  const symObj =
+    item.symbol && typeof item.symbol === 'object'
+      ? (item.symbol as Record<string, unknown>)
+      : null;
+  const other =
+    item.otherProperty && typeof item.otherProperty === 'object'
+      ? (item.otherProperty as Record<string, unknown>)
+      : null;
+  const uuid =
+    (typeof item.symbolUuid === 'string' && item.symbolUuid.trim()) ||
+    (typeof symObj?.uuid === 'string' && symObj.uuid.trim()) ||
+    (typeof other?.['Symbol'] === 'string' && other['Symbol'].trim()) ||
+    '';
+  return uuid || undefined;
+}
+
+function parseEsymPins(source: string): string[] | undefined {
+  if (!source) return undefined;
+  const pinIds = new Set<string>();
+  const pinNum = new Map<string, string>();
+  const pinName = new Map<string, string>();
+  const pinPart = new Map<string, string>();
+
+  for (const rawLine of source.split(/\r?\n/)) {
+    const sep = rawLine.indexOf('||');
+    if (sep <= 0) continue;
+    const headStr = rawLine.slice(0, sep);
+    const bodyEnd = rawLine.endsWith('|') ? rawLine.length - 1 : rawLine.length;
+    const bodyStr = rawLine.slice(sep + 2, bodyEnd);
+    try {
+      const head = JSON.parse(headStr) as { type?: string; id?: string };
+      if (head.type === 'PIN' && head.id) {
+        pinIds.add(head.id);
+        const body = JSON.parse(bodyStr) as { partId?: string };
+        if (body.partId) pinPart.set(head.id, body.partId);
+      } else if (head.type === 'ATTR') {
+        const body = JSON.parse(bodyStr) as { parentId?: string; key?: string; value?: unknown };
+        if (!body.parentId) continue;
+        if (body.key === 'Pin Number') pinNum.set(body.parentId, String(body.value ?? '').trim());
+        else if (body.key === 'Pin Name') pinName.set(body.parentId, String(body.value ?? '').trim());
+      }
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+
+  if (pinIds.size === 0) return undefined;
+
+  const pins = Array.from(pinIds).map((id) => ({
+    num: pinNum.get(id) ?? '',
+    name: pinName.get(id) ?? '',
+    part: pinPart.get(id) ?? '',
+  }));
+
+  // Sort naturally by numeric pin number when possible
+  pins.sort((a, b) => {
+    const na = Number(a.num);
+    const nb = Number(b.num);
+    if (Number.isFinite(na) && Number.isFinite(nb) && a.num !== '' && b.num !== '') {
+      return na - nb;
+    }
+    return a.num.localeCompare(b.num);
+  });
+
+  const formatted = pins
+    .slice(0, 128)
+    .map((p) => {
+      if (!p.num && !p.name) return '';
+      return p.num && p.name && p.name !== p.num ? `${p.num}:${p.name}` : p.num || p.name;
+    })
+    .filter(Boolean);
+
+  return formatted.length > 0 ? formatted : undefined;
+}
+
+async function tryInspectEdaSymbolPins(
   bridge: EdaBridge,
-  deviceUuid: string,
+  symbolUuid: string,
   libraryUuid?: string,
 ): Promise<string[] | undefined> {
   try {
-    const detail = (await bridge.callEda(
-      'lib_Device.get',
-      libraryUuid ? [deviceUuid, libraryUuid] : [deviceUuid],
-      3500,
-    )) as Record<string, unknown> | null;
-    if (!detail || typeof detail !== 'object') return undefined;
-
-    // Look for pin arrays on device or nested symbol metadata (varies across EasyEDA versions)
-    const rawPins =
-      (Array.isArray(detail.pins) ? detail.pins : null) ??
-      (detail.symbol &&
-      typeof detail.symbol === 'object' &&
-      Array.isArray((detail.symbol as Record<string, unknown>).pins)
-        ? ((detail.symbol as Record<string, unknown>).pins as unknown[])
-        : null);
-
-    if (!rawPins || rawPins.length === 0) return undefined;
-
-    const formatted = rawPins
-      .slice(0, 64)
-      .map((p) => {
-        if (!p || typeof p !== 'object') return '';
-        const rec = p as Record<string, unknown>;
-        const num = String(rec.pinNumber ?? rec.number ?? rec.id ?? '').trim();
-        const name = String(rec.pinName ?? rec.name ?? '').trim();
-        if (!num && !name) return '';
-        return num && name && num !== name ? `${num}:${name}` : num || name;
-      })
-      .filter(Boolean);
-
-    return formatted.length > 0 ? formatted : undefined;
+    const source = await bridge.callEda(
+      'lib_Symbol.getDocumentSource',
+      libraryUuid ? [symbolUuid, libraryUuid] : [symbolUuid],
+      4500,
+    );
+    if (typeof source !== 'string' || !source) return undefined;
+    return parseEsymPins(source);
   } catch {
     return undefined;
   }
@@ -304,6 +356,7 @@ interface CandidateSeed {
   isPreferred?: boolean;
   description?: string;
   edaDeviceUuid?: string;
+  edaSymbolUuid?: string;
   edaLibraryUuid?: string;
   edaFootprintName?: string;
   hasEdaFootprint?: boolean;
@@ -395,6 +448,7 @@ export async function searchParts(
             isPreferred: clsInfo.isPreferred,
             description: typeof item.description === 'string' ? item.description : undefined,
             edaDeviceUuid: uuid,
+            edaSymbolUuid: extractEdaSymbolUuid(item),
             edaLibraryUuid: libraryUuid,
             edaFootprintName: fpInfo.footprintName,
             hasEdaFootprint: fpInfo.hasFootprint,
@@ -477,6 +531,7 @@ export async function searchParts(
               const fpInfo = extractEdaFootprintInfo(item);
               const clsInfo = extractEdaPartClass(item);
               seed.edaDeviceUuid = item.uuid;
+              seed.edaSymbolUuid = extractEdaSymbolUuid(item) ?? seed.edaSymbolUuid;
               seed.edaLibraryUuid =
                 typeof item.libraryUuid === 'string' ? item.libraryUuid : seed.edaLibraryUuid;
               seed.edaFootprintName = fpInfo.footprintName ?? seed.edaFootprintName;
@@ -498,7 +553,7 @@ export async function searchParts(
     edaConnected &&
     (Boolean(opts.inspect_eda_lib) ||
       (!isBatchMode && LCSC_ID_RE.test(trimmedQuery)) ||
-      (isBatchMode && seeds.length <= 2));
+      (isBatchMode && seeds.length <= 6));
 
   // Enrich candidates in parallel from LCSC live detail endpoint
   const enriched = await Promise.all(
@@ -516,10 +571,10 @@ export async function searchParts(
       const summary = extractCompactSummary(detail, seed.description);
 
       let edaSymbolPins: string[] | undefined;
-      if (shouldInspectPins && seed.edaDeviceUuid) {
-        edaSymbolPins = await tryInspectEdaDevicePins(
+      if (shouldInspectPins && seed.edaSymbolUuid) {
+        edaSymbolPins = await tryInspectEdaSymbolPins(
           bridge,
-          seed.edaDeviceUuid,
+          seed.edaSymbolUuid,
           seed.edaLibraryUuid,
         );
       }

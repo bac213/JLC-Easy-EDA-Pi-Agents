@@ -1427,6 +1427,9 @@ export function buildEdaRpcHint(method: string, rawError: string): string | unde
   if (/getallproject/.test(m)) {
     return '提示：查询当前工程信息请用 dmt_Project.getCurrentProjectInfo，或直接调用 eda_project_overview。';
   }
+  if (/lib_(device|symbol)\..*pin/i.test(m)) {
+    return '提示：嘉立创 EDA Pro 中没有 lib_Device.getPinsByDeviceUuid 或 lib_Symbol.getPinsBySymbolUuid！要查未放置器件的立创库符号引脚定义，请直接调用 search_parts(lcsc_ids=["Cxxxx"], inspect_eda_lib=true)，它会自动解析符号源码并返回 eda_symbol_pins；已放置器件请调用 eda_component_pins。';
+  }
   if (/invalid eda api namespace|is not a function/i.test(rawError)) {
     return '提示：常用合法只读 API 包括 dmt_Project.getCurrentProjectInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_SelectControl.getCurrentDocumentInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_Drc.check、lib_Device.getByLcscIds。日常查图优先使用 eda_project_overview / eda_schematic_summary / eda_netlist_query / eda_component_pins。';
   }
