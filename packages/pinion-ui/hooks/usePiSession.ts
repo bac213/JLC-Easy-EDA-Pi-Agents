@@ -133,6 +133,8 @@ export function usePiSession(sessionId: string | null) {
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Auto-dismiss timers keyed by toast id, cancelled on dismiss / unmount. */
   const toastTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  /** Dialog IDs already answered in this session so replayed/stale events cannot resurrect them. */
+  const answeredDialogIds = useRef(new Set<string>());
 
   const pushToast = useCallback((kind: Toast["kind"], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -227,8 +229,8 @@ export function usePiSession(sessionId: string | null) {
       const data = await pinion.sessions.control(sessionId, { action: "get_commands" });
       const cmds = (
         data.response?.data as
-          | { commands?: Array<{ name: string; description?: string; source: string }> }
-          | undefined
+        | { commands?: Array<{ name: string; description?: string; source: string }> }
+        | undefined
       )?.commands;
       if (Array.isArray(cmds)) setCommands(cmds);
     } catch {
@@ -239,6 +241,7 @@ export function usePiSession(sessionId: string | null) {
   // Initial load. Read-only: no pi process is started (the composer calls
   // `ensureProcess` on focus), so models/commands are fetched after spawn.
   useEffect(() => {
+    answeredDialogIds.current.clear();
     setView((v) => ({ ...emptySessionView(), queue: v.queue }));
     setHasProcess(false);
     setLastTurnMs(null);
@@ -251,11 +254,12 @@ export function usePiSession(sessionId: string | null) {
   // does not know about.
   useEffect(() => {
     if (!sessionId) return;
-    let current = emptySessionView();
 
     const onEvent = (ev: SessionEvent) => {
-      current = applySessionEvent(current, ev);
-      setView(current);
+      if (ev.type === "dialog.requested" && answeredDialogIds.current.has(ev.dialog.id)) {
+        return;
+      }
+      setView((prev) => applySessionEvent(prev, ev));
 
       switch (ev.type) {
         case "session.ready":
@@ -431,6 +435,7 @@ export function usePiSession(sessionId: string | null) {
       payload: { value?: string; confirmed?: boolean; cancelled?: boolean },
     ) => {
       if (!sessionId) return;
+      answeredDialogIds.current.add(dialogId);
       setView((v) => ({ ...v, dialogs: v.dialogs.filter((x) => x.id !== dialogId) }));
       try {
         await pinion.sessions.answerDialog(sessionId, { id: dialogId, ...payload });
