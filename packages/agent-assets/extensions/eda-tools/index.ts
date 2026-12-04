@@ -606,20 +606,32 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 4. Fetch official PDF datasheet by C-number or direct PDF URL with TOC/key-section page hints (selection & general)
+  // 4. Fetch official PDF datasheet by C-number, MPN (auto vendor direct URLs), or explicit PDF URL (selection & general)
   if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "fetch_datasheet",
       label: "下载芯片 PDF 手册与目录导航",
       description:
-        "根据立创 C 编号（如 C47773）或原厂 PDF 直链（pdf_url）下载官方 PDF 数据手册到 .eda-agent/datasheets/，并自动提取总页数、目录大纲与关键章节页码（Pinout/极限参数/电气特性/典型应用），供 mcp__pdf_reader__read / inspect 直接按页精读或看原图。",
+        "一站式下载芯片官方 PDF 数据手册到 .eda-agent/datasheets/ 并自动提取总页数、目录大纲与关键章节页码。支持按立创 C 编号（lcsc_id）、芯片型号（mpn，内置 TI / ST / ADI / NXP / Nexperia / onsemi / Diodes / Espressif 乐鑫原厂官方直链快车道，以及 Microchip / Infineon / Sensirion / Bosch / Rohm / MPS / GigaDevice / SGMICRO 等原厂 PDF 自动搜下）、或直链 pdf_url。下载后配合 mcp__pdf_reader__read / inspect 按页精读或看原图。",
       parameters: Type.Object({
-        lcsc_id: Type.String({
-          description: "立创商城商品 C 编号（如 C47773）；若传了 pdf_url，也可填芯片型号名用于本地命名（如 TPS61023）",
-        }),
+        lcsc_id: Type.Optional(
+          Type.String({
+            description: "立创商城商品 C 编号（如 C47773）；若立创无手册会自动按型号回退到原厂官网下载",
+          }),
+        ),
+        mpn: Type.Optional(
+          Type.String({
+            description: "芯片原厂型号（如 TPS61023DRLR、STM32F103C8T6、ESP32-S3、AP2112K-3.3、PESD5V0S1BL、NCP1117）",
+          }),
+        ),
         pdf_url: Type.Optional(
           Type.String({
-            description: "可选：原厂 PDF 直链（当立创未提供手册或需要下载 TI/ST 等官网手册时传入）",
+            description: "可选：直接指定 PDF 下载链接",
+          }),
+        ),
+        prefer_official: Type.Optional(
+          Type.Boolean({
+            description: "当同时传了 lcsc_id 时，是否优先下载原厂官网最新版 PDF 而非立创镜像，默认 false",
           }),
         ),
       }),
@@ -628,10 +640,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           "/api/parts/datasheet",
           {
             lcsc_id: params.lcsc_id,
+            mpn: params.mpn,
             pdf_url: params.pdf_url,
+            prefer_official: params.prefer_official,
             cwd: ctx.cwd,
           },
-          35000,
+          45000,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { EdaBridge } from '../bridge/edaBridge.js';
+import { unifiedWebSearch } from './searchProvider.js';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -62,6 +63,9 @@ export interface DatasheetSectionHint {
 export interface FetchDatasheetResult {
   ok: boolean;
   lcsc_id: string;
+  mpn?: string;
+  source?: string;
+  source_url?: string;
   local_path?: string;
   size_kb?: number;
   cached?: boolean;
@@ -70,6 +74,13 @@ export interface FetchDatasheetResult {
   outline?: string[];
   next_step_hint?: string;
   error?: string;
+}
+
+export interface FetchDatasheetOptions {
+  lcsc_id?: string;
+  mpn?: string;
+  pdf_url?: string;
+  prefer_official?: boolean;
 }
 
 const LCSC_ID_RE = /^C\d{3,}$/i;
@@ -710,77 +721,346 @@ async function extractPdfNavigation(localPath: string): Promise<{
   }
 }
 
+interface OfficialPdfCandidate {
+  vendor: string;
+  url: string;
+}
+
+const TRUSTED_VENDOR_DOMAINS: ReadonlyArray<{ vendor: string; hostPart: string }> = [
+  { vendor: 'TI', hostPart: 'ti.com' },
+  { vendor: 'ST', hostPart: 'st.com' },
+  { vendor: 'ADI', hostPart: 'analog.com' },
+  { vendor: 'NXP', hostPart: 'nxp.com' },
+  { vendor: 'Nexperia', hostPart: 'nexperia.com' },
+  { vendor: 'onsemi', hostPart: 'onsemi.com' },
+  { vendor: 'Diodes', hostPart: 'diodes.com' },
+  { vendor: 'Espressif', hostPart: 'espressif.com' },
+  { vendor: 'Microchip', hostPart: 'microchip.com' },
+  { vendor: 'Infineon', hostPart: 'infineon.com' },
+  { vendor: 'Sensirion', hostPart: 'sensirion.com' },
+  { vendor: 'Bosch', hostPart: 'bosch-sensortec.com' },
+  { vendor: 'Rohm', hostPart: 'rohm.com' },
+  { vendor: 'Vishay', hostPart: 'vishay.com' },
+  { vendor: 'MPS', hostPart: 'monolithicpower.com' },
+  { vendor: 'Richtek', hostPart: 'richtek.com' },
+  { vendor: 'Winbond', hostPart: 'winbond.com' },
+  { vendor: 'Semtech', hostPart: 'semtech.com' },
+  { vendor: 'GigaDevice', hostPart: 'gigadevice.com' },
+  { vendor: 'SGMICRO', hostPart: 'sg-micro.com' },
+  { vendor: 'WCH', hostPart: 'wch.cn' },
+  { vendor: 'LCSC', hostPart: 'datasheet.lcsc.com' },
+];
+
+/**
+ * Derive progressively stripped part base names (e.g. TPS61023DRLR -> [TPS61023DRLR, TPS61023],
+ * STM32F103C8T6 -> [STM32F103C8T6, STM32F103C8], AP2112K-3.3TRG1 -> [AP2112K-3.3TRG1, AP2112K, AP2112]).
+ */
+function buildPartBaseVariants(rawMpn: string): string[] {
+  const clean = rawMpn.trim().replace(/\s+/g, '');
+  if (!clean) return [];
+  const variants = new Set<string>([clean]);
+
+  // Strip voltage/package suffix after '-' (keep Espressif ESP32-S3 / ESP32-C3 hyphenated family intact)
+  if (!/^ESP(32|8266)/i.test(clean) && clean.includes('-')) {
+    const head = clean.split('-')[0];
+    if (head.length >= 4) variants.add(head);
+  }
+
+  // STM32 / STM8: STM32F103C8T6 -> STM32F103C8 (strip package+temp suffix)
+  const stmMatch = /^(STM(?:32|8)[A-Z]\d{2,3}[A-Z]\d)[A-Z]\d/i.exec(clean);
+  if (stmMatch) variants.add(stmMatch[1]);
+
+  // TI / ADI / Diodes / onsemi common reel/package suffixes (DRLR, DBVR, PWPR, DGKR, TRG1, T1G, etc.)
+  const tiBase = /^([A-Z]{2,5}\d{2,5}[A-Z]?)(?:DRLR|DRLT|DBVR|DBVT|DCKR|PWPR|DGKR|RGER|RGYR|QDRQ1|DR|D|N|P|TRG1|TR|T1G|G4)$/i.exec(
+    clean.split('-')[0],
+  );
+  if (tiBase && tiBase[1].length >= 4) variants.add(tiBase[1]);
+
+  // Generic letter-digits core (e.g. AP2112K -> AP2112)
+  const core = /^([A-Z]{2,5}\d{3,5})[A-Z]{1,4}$/i.exec(clean.split('-')[0]);
+  if (core && core[1].length >= 4) variants.add(core[1]);
+
+  return Array.from(variants);
+}
+
+/**
+ * Build deterministic direct official PDF URLs for major semiconductor vendors
+ * whose datasheet endpoints are verified to serve raw `%PDF-` without login/CAPTCHA.
+ */
+function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
+  const variants = buildPartBaseVariants(mpn);
+  if (variants.length === 0) return [];
+  const upper = mpn.trim().toUpperCase();
+  const out: OfficialPdfCandidate[] = [];
+  const seen = new Set<string>();
+  const add = (vendor: string, url: string) => {
+    if (seen.has(url)) return;
+    seen.add(url);
+    out.push({ vendor, url });
+  };
+
+  // TI: TPS, TLV, LM, INA, SN74, TXS, TXB, OPA, ADS, BQ, TMP, MSP, DRV, UCC, CSD, ISO, LP59, LP29, REF, TCA, PCF, CD40, CD74, TPD
+  if (/^(TPS|TLV|LM|INA|SN74|SN65|TXS|TXB|OPA|ADS|BQ|TMP|MSP|DRV|UCC|CSD|ISO|LP59|LP29|LP38|REF|TCA|CD40|CD74|TPD|THS|DAC|ADC|XTR|AMC|REG|UC\d)/i.test(upper)) {
+    for (const v of variants) {
+      add('TI', `https://www.ti.com/lit/ds/symlink/${encodeURIComponent(v.toLowerCase())}.pdf`);
+    }
+  }
+
+  // ST: STM32, STM8, LD1117, LD39, L78, L79, TSV, TSU, USBLC6, STUSB, VL53, LSM6, LIS2, LIS3, M24, L298, VND, STPS
+  if (/^(STM32|STM8|LD1117|LD39|L78|L79|TSV|TSU|USBLC6|STUSB|VL53|LSM6|LIS2|LIS3|M24|L298|STPS|SMBJ|SMAJ|ESDALC)/i.test(upper)) {
+    for (const v of variants) {
+      add('ST', `https://www.st.com/resource/en/datasheet/${encodeURIComponent(v.toLowerCase())}.pdf`);
+    }
+  }
+
+  // ADI / Linear / Maxim: AD*, ADA*, ADM*, ADP*, ADG*, ADF*, ADN*, LT*, LTC*, LTM*, MAX*
+  if (/^(AD\d|ADA|ADM|ADP|ADG|ADF|ADN|ADR|ADXL|ADUM|LTC|LTM|LT\d|MAX\d)/i.test(upper)) {
+    for (const v of variants) {
+      add(
+        'ADI',
+        `https://www.analog.com/media/en/technical-documentation/data-sheets/${encodeURIComponent(v.toLowerCase())}.pdf`,
+      );
+    }
+  }
+
+  // Espressif: ESP32 / ESP32-S3 / ESP32-C3 / ESP32-C6 / ESP8266 (prefer Chinese official PDF, fallback EN)
+  if (/^ESP(32|8266)/i.test(upper)) {
+    const fam = upper.match(/^(ESP32-[A-Z]\d|ESP32|ESP8266EX|ESP8266)/i)?.[1]?.toLowerCase() || upper.toLowerCase();
+    add('Espressif', `https://www.espressif.com/sites/default/files/documentation/${fam}_datasheet_cn.pdf`);
+    add('Espressif', `https://www.espressif.com/sites/default/files/documentation/${fam}_datasheet_en.pdf`);
+  }
+
+  // NXP: PCA*, PCF*, LPC*, IMX*, SGTL*, TJA*, SC16*, MFRC*
+  if (/^(PCA|PCF|LPC|IMX|SGTL|TJA|SC16|MFRC|NTAG|PTN|CBT)/i.test(upper)) {
+    for (const v of variants) {
+      add('NXP', `https://www.nxp.com/docs/en/data-sheet/${encodeURIComponent(v.toUpperCase())}.pdf`);
+    }
+  }
+
+  // Nexperia: PESD*, PMEG*, PMV*, 74LVC*, 74HC*, 74AHC*, BAS*, BAV*, BAT*, BSS*, 2N7002*, PDTC*, BC8*
+  if (/^(PESD|PMEG|PMV|PMN|PMP|74LVC|74HC|74AHC|74AUP|BAS|BAV|BAT|BSS|2N7002|PDTC|BC8|BZX|NX\d)/i.test(upper)) {
+    for (const v of variants) {
+      add(
+        'Nexperia',
+        `https://assets.nexperia.com/documents/data-sheet/${encodeURIComponent(v.toUpperCase())}.pdf`,
+      );
+    }
+  }
+
+  // onsemi: NCP*, NCV*, MC*, MBR*, MMBT*, FDN*, FDS*, FQP*, NTD*, CAT24*, FAN*, FUSB*, 2N7002*
+  if (/^(NCP|NCV|MC\d|MBR|MMBT|FDN|FDS|FQP|NTD|CAT24|FAN|FUSB|NL\d|2N7002|BAS|BAV|BAT|BSS)/i.test(upper)) {
+    for (const v of variants) {
+      add(
+        'onsemi',
+        `https://www.onsemi.com/pdf/datasheet/${encodeURIComponent(v.toLowerCase())}-d.pdf`,
+      );
+    }
+  }
+
+  // Diodes Inc: AP2*, AP6*, AP7*, DMG*, DMN*, DMP*, PAM*, PI3*, PI5*, AL88*, B340*, B540*, SS14*, SS34*, S1M*
+  if (/^(AP2|AP3|AP6|AP7|DMG|DMN|DMP|PAM|PI3|PI5|AL88|ZXM|DMT|B[1-5]\d0|SS[1-5]\d)/i.test(upper)) {
+    for (const v of variants) {
+      add('Diodes', `https://www.diodes.com/assets/Datasheets/${encodeURIComponent(v.toUpperCase())}.pdf`);
+    }
+  }
+
+  return out;
+}
+
+async function tryDownloadValidPdf(
+  url: string,
+  timeoutMs = 20000,
+): Promise<{ ok: true; buf: Buffer } | { ok: false; reason: string }> {
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'follow',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+        Accept: 'application/pdf,*/*;q=0.8',
+      },
+    });
+    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 512 || !buf.subarray(0, 5).toString('utf8').startsWith('%PDF-')) {
+      return { ok: false, reason: '返回内容不是有效的 PDF 文件' };
+    }
+    return { ok: true, buf };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdfCandidate[]> {
+  try {
+    const res = await unifiedWebSearch({
+      query: `${mpn} datasheet pdf`,
+      limit: 8,
+    });
+    if (!res.ok || res.results.length === 0) return [];
+
+    const scored: Array<OfficialPdfCandidate & { score: number }> = [];
+    for (const r of res.results) {
+      const url = r.url?.trim();
+      if (!url || !/^https?:\/\//i.test(url)) continue;
+      let host = '';
+      try {
+        host = new URL(url).hostname.toLowerCase();
+      } catch {
+        continue;
+      }
+      const lowerUrl = url.toLowerCase();
+      const isDirectPdf =
+        lowerUrl.endsWith('.pdf') ||
+        lowerUrl.includes('.pdf?') ||
+        lowerUrl.includes('/lit/ds/') ||
+        lowerUrl.includes('/resource/en/datasheet/');
+      if (!isDirectPdf) continue;
+
+      const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
+      scored.push({
+        vendor: trusted?.vendor ?? host,
+        url,
+        score: trusted ? 10 : 1,
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 4).map(({ vendor, url }) => ({ vendor, url }));
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchDatasheet(
   projectDir: string,
-  rawLcscId: string,
-  explicitPdfUrl?: string,
+  input: string | FetchDatasheetOptions,
+  legacyPdfUrl?: string,
 ): Promise<FetchDatasheetResult> {
-  const hasExplicitUrl = Boolean(explicitPdfUrl && /^https?:\/\//i.test(explicitPdfUrl.trim()));
-  const lcscId = hasExplicitUrl
-    ? rawLcscId.trim().replace(/[^a-zA-Z0-9._-]+/g, '_') || 'datasheet'
-    : normalizeLcscId(rawLcscId);
-  if (!hasExplicitUrl && !LCSC_ID_RE.test(lcscId)) {
-    return { ok: false, lcsc_id: lcscId, error: `无效的立创 C 编号: ${rawLcscId}（如要下载原厂直链 PDF 请传入 pdf_url）` };
+  const opts: FetchDatasheetOptions =
+    typeof input === 'string'
+      ? { lcsc_id: input, pdf_url: legacyPdfUrl }
+      : input;
+
+  const rawLcsc = (opts.lcsc_id ?? '').trim();
+  const explicitUrl = opts.pdf_url?.trim() || '';
+  const hasExplicitUrl = Boolean(explicitUrl && /^https?:\/\//i.test(explicitUrl));
+  const preferOfficial = Boolean(opts.prefer_official);
+
+  const isLcscCode = LCSC_ID_RE.test(normalizeLcscId(rawLcsc));
+  const normalizedLcsc = isLcscCode ? normalizeLcscId(rawLcsc) : '';
+  let mpn = (opts.mpn ?? '').trim() || (!isLcscCode ? rawLcsc : '');
+
+  const fileKeyBase = (normalizedLcsc || mpn || 'datasheet')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .slice(0, 64);
+  const fileKey = preferOfficial && normalizedLcsc ? `${fileKeyBase}_official` : fileKeyBase;
+
+  if (!normalizedLcsc && !mpn && !hasExplicitUrl) {
+    return {
+      ok: false,
+      lcsc_id: '',
+      error: '请提供立创 lcsc_id（如 C47773）、芯片型号 mpn（如 TPS61023 / STM32F103C8），或直链 pdf_url',
+    };
   }
 
   const outDir = path.join(projectDir, '.eda-agent', 'datasheets');
   await fs.mkdir(outDir, { recursive: true });
-  const localPath = path.join(outDir, `${lcscId}.pdf`);
+  const localPath = path.join(outDir, `${fileKey}.pdf`);
   const normalizedPath = localPath.replace(/\\/g, '/');
 
   let cached = false;
   let sizeKb = 0;
+  let sourceLabel: string | undefined;
+  let sourceUrl: string | undefined;
 
   try {
     const stat = await fs.stat(localPath);
     if (stat.size > 1024) {
       cached = true;
       sizeKb = Math.round(stat.size / 1024);
+      sourceLabel = 'local-cache';
     }
   } catch {
     // not cached yet
   }
 
   if (!cached) {
-    let pdfUrl: string | null = hasExplicitUrl ? explicitPdfUrl!.trim() : null;
-    if (!pdfUrl) {
-      const detail = await fetchLcscDetail(lcscId);
-      pdfUrl =
-        detail && typeof detail.pdfUrl === 'string' && detail.pdfUrl.trim()
-          ? detail.pdfUrl.trim()
-          : null;
+    const candidates: OfficialPdfCandidate[] = [];
+
+    if (hasExplicitUrl) {
+      candidates.push({ vendor: 'explicit_url', url: explicitUrl });
     }
 
-    if (!pdfUrl) {
+    // Fetch LCSC detail if C-number provided (gives both LCSC pdfUrl AND exact productModel for official fallback)
+    let lcscPdfUrl: string | null = null;
+    if (normalizedLcsc && !hasExplicitUrl) {
+      const detail = await fetchLcscDetail(normalizedLcsc);
+      if (detail) {
+        if (!mpn && typeof detail.productModel === 'string' && detail.productModel.trim()) {
+          mpn = detail.productModel.trim();
+        }
+        if (typeof detail.pdfUrl === 'string' && detail.pdfUrl.trim()) {
+          lcscPdfUrl = detail.pdfUrl.trim();
+        }
+      }
+    }
+
+    if (lcscPdfUrl && !preferOfficial) {
+      candidates.push({ vendor: 'LCSC', url: lcscPdfUrl });
+    }
+
+    // Add fast deterministic vendor official PDF URLs (TI/ST/ADI/NXP/Nexperia/onsemi/Diodes/Espressif)
+    if (mpn && !hasExplicitUrl) {
+      candidates.push(...buildOfficialDirectPdfCandidates(mpn));
+    }
+
+    // If preferOfficial was set, still keep LCSC PDF as a safe fallback after official URLs
+    if (lcscPdfUrl && preferOfficial) {
+      candidates.push({ vendor: 'LCSC', url: lcscPdfUrl });
+    }
+
+    let downloadedBuf: Buffer | null = null;
+    const errors: string[] = [];
+
+    for (const c of candidates) {
+      const res = await tryDownloadValidPdf(c.url, c.vendor === 'LCSC' ? 22000 : 12000);
+      if (res.ok) {
+        downloadedBuf = res.buf;
+        sourceLabel = c.vendor;
+        sourceUrl = c.url;
+        break;
+      }
+      errors.push(`${c.vendor}: ${res.reason}`);
+    }
+
+    // Final fallback: discover official PDF URL via unifiedWebSearch for other vendors
+    // (Microchip, Infineon, Sensirion, Bosch, Rohm, Vishay, MPS, GigaDevice, SGMICRO, Winbond, Semtech, etc.)
+    if (!downloadedBuf && mpn && !hasExplicitUrl) {
+      const searched = await discoverOfficialPdfViaWebSearch(mpn);
+      for (const c of searched) {
+        const res = await tryDownloadValidPdf(c.url, 15000);
+        if (res.ok) {
+          downloadedBuf = res.buf;
+          sourceLabel = `official-search:${c.vendor}`;
+          sourceUrl = c.url;
+          break;
+        }
+        errors.push(`${c.vendor}: ${res.reason}`);
+      }
+    }
+
+    if (!downloadedBuf) {
       return {
         ok: false,
-        lcsc_id: lcscId,
-        error: `立创商品 ${lcscId} 未提供官方 PDF 数据手册链接（可通过 web_search 找到原厂 PDF 直链后传入 pdf_url 下载）`,
+        lcsc_id: normalizedLcsc || fileKey,
+        ...(mpn ? { mpn } : {}),
+        error: `未能获取有效 PDF 数据手册（已尝试 ${errors.slice(0, 4).join('；') || '无可用来源'}）`,
       };
     }
 
-    try {
-      const res = await fetch(pdfUrl, {
-        signal: AbortSignal.timeout(25000),
-        redirect: 'follow',
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      });
-      if (!res.ok) {
-        return { ok: false, lcsc_id: lcscId, error: `下载手册失败: HTTP ${res.status}` };
-      }
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length < 512 || !buf.subarray(0, 5).toString('utf8').startsWith('%PDF-')) {
-        return { ok: false, lcsc_id: lcscId, error: '下载到的文件不是有效的 PDF 文档' };
-      }
-      await fs.writeFile(localPath, buf);
-      sizeKb = Math.round(buf.length / 1024);
-    } catch (err) {
-      return {
-        ok: false,
-        lcsc_id: lcscId,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    await fs.writeFile(localPath, downloadedBuf);
+    sizeKb = Math.round(downloadedBuf.length / 1024);
   }
 
   const nav = await extractPdfNavigation(localPath);
@@ -789,7 +1069,10 @@ export async function fetchDatasheet(
 
   return {
     ok: true,
-    lcsc_id: lcscId,
+    lcsc_id: normalizedLcsc || fileKey,
+    ...(mpn ? { mpn } : {}),
+    ...(sourceLabel ? { source: sourceLabel } : {}),
+    ...(sourceUrl ? { source_url: sourceUrl } : {}),
     local_path: normalizedPath,
     size_kb: sizeKb,
     cached,
