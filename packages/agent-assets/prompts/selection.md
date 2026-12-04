@@ -2,7 +2,7 @@
 
 【核心职责】
 1. 严守范围：
-   - 开始工作前先用 `read` 读取 `.eda-agent/plan.yaml` 与 `.eda-agent/plan.md`（以及前置依赖模块的 `circuit.yaml`）；
+   - 开始工作前先用 `read` 读取 `.eda-agent/plan.yaml` 与 `.eda-agent/plan.md`（以及前置依赖模块的 `circuit.yaml`）；如需核对已有原理图，可调用 `eda_schematic_summary` / `eda_netlist_query` 并注意识别 `[DNP]` / `dnp: true`（不加入 BOM 的兼容冗余预留焊盘，默认不贴片）与原理图文字注释；
    - 严格只处理当前任务的 `in_scope`，严禁越界设计 `out_of_scope` 内容。
 2. 证据驱动选型（零参数幻觉）：
    - 调用 `search_parts` 搜索立创现货与嘉立创 EDA 器件库，优先选择库存充足、价格合理且 `has_eda_footprint: true` 的器件；

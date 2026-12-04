@@ -47,7 +47,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_schematic_summary",
     label: "当前原理图页精简清单",
     description:
-      "读取当前打开原理图页的精简结构：器件清单（位号/型号/值/立创C编号/封装/primitiveId）、电源与网络标签统计（netflag）、跨页端口（netport）及原理图文字注释（texts）。可选按关键词过滤或附带坐标。",
+      "读取当前打开原理图页的精简结构：器件清单（位号/型号/值/立创C编号/封装/primitiveId，以及 dnp/不加入BOM/不转PCB 标记）、电源与网络标签统计（netflag）、跨页端口（netport）及原理图文字注释（texts）。可选按关键词过滤或附带坐标。",
     parameters: Type.Object({
       filter: Type.Optional(
         Type.String({
@@ -76,7 +76,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_netlist_query",
     label: "全工程跨页网表查询",
     description:
-      "基于嘉立创 EDA 真实网表进行跨页查询（无需用户手动切换原理图页！）。可按位号（designators）、网络名（nets，支持模糊匹配）、器件型号/关键词（search）精准查到每个引脚的真实连接网络与对端引脚；不传参数时返回全工程命名网络概览。",
+      "基于嘉立创 EDA 真实网表进行跨页查询（无需用户手动切换原理图页！）。可按位号（designators）、网络名（nets，支持模糊匹配）、器件型号/关键词（search，也可搜 'DNP'）精准查到每个引脚的真实连接网络与对端引脚；不加入BOM/不转PCB的预留冗余器件会自动标注 [DNP] 与 dnp:true。不传参数时返回全工程命名网络概览。",
     parameters: Type.Object({
       designators: Type.Optional(
         Type.Array(Type.String(), {

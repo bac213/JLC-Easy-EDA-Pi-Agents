@@ -24,9 +24,13 @@ interface ParsedNetlist {
     manufacturer: string;
     description: string;
     datasheet: string;
+    addIntoBom: boolean;
+    addIntoPcb: boolean;
+    dnp: boolean;
+    populateStatus?: string;
     pins: Array<{ number: string; name: string; net: string }>;
   }>;
-  nets: Map<string, Array<{ designator: string; pin: string; pinName: string }>>;
+  nets: Map<string, Array<{ designator: string; pin: string; pinName: string; dnp: boolean }>>;
 }
 
 const NETLIST_CACHE_TTL_MS = 5000;
@@ -34,6 +38,46 @@ let netlistCache: ParsedNetlist | null = null;
 
 function str(v: unknown): string {
   return typeof v === 'string' ? v.trim() : v == null ? '' : String(v).trim();
+}
+
+const DNP_VALUE_RE = /(?:^|[\s_/(-])(DNP|DNI|NC|NM|NO[\s_-]?POP|NOT[\s_-]?POP)(?:$|[\s_/)-])|(不贴|空贴|不焊)/i;
+
+function parseBoolFlag(v: unknown, defaultVal = true): boolean {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === 'no' || s === 'false' || s === '0' || s === '否') return false;
+    if (s === 'yes' || s === 'true' || s === '1' || s === '是') return true;
+  }
+  return defaultVal;
+}
+
+function resolvePopulateFlags(
+  addIntoBomRaw: unknown,
+  addIntoPcbRaw: unknown,
+  value: string,
+  part: string,
+): { addIntoBom: boolean; addIntoPcb: boolean; dnp: boolean; populateStatus?: string } {
+  const addIntoBom = parseBoolFlag(addIntoBomRaw, true);
+  const addIntoPcb = parseBoolFlag(addIntoPcbRaw, true);
+  const namedDnp = DNP_VALUE_RE.test(`${value} ${part}`);
+  const dnp = !addIntoBom || !addIntoPcb || namedDnp;
+
+  let populateStatus: string | undefined;
+  if (!addIntoPcb) {
+    populateStatus = 'NOT_IN_PCB (不转PCB)';
+  } else if (!addIntoBom) {
+    populateStatus = 'DNP (不加入BOM，仅保留PCB兼容/冗余焊盘，默认不贴片)';
+  } else if (namedDnp) {
+    populateStatus = 'DNP (值/命名标注不贴片)';
+  }
+
+  return { addIntoBom, addIntoPcb, dnp, populateStatus };
+}
+
+function formatPinRef(designator: string, pin: string, pinName: string, dnp: boolean): string {
+  const tag = dnp ? '[DNP]' : '';
+  return `${designator}${tag}.${pin}${pinName ? `(${pinName})` : ''}`;
 }
 
 function resolveDisplayPart(props: Record<string, string>): { part: string; value: string } {
@@ -62,12 +106,21 @@ async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<Parse
   };
 
   const components: ParsedNetlist['components'] = [];
-  const nets = new Map<string, Array<{ designator: string; pin: string; pinName: string }>>();
+  const nets = new Map<
+    string,
+    Array<{ designator: string; pin: string; pinName: string; dnp: boolean }>
+  >();
 
   for (const [uniqueId, entry] of Object.entries(doc.components ?? {})) {
     const props = entry.props ?? {};
     const designator = str(props['Designator']) || uniqueId;
     const { part, value } = resolveDisplayPart(props);
+    const pop = resolvePopulateFlags(
+      props['Add into BOM'],
+      props['Convert to PCB'],
+      value,
+      part,
+    );
     const pins: Array<{ number: string; name: string; net: string }> = [];
 
     for (const [key, p] of Object.entries(entry.pinInfoMap ?? {})) {
@@ -81,7 +134,7 @@ async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<Parse
           list = [];
           nets.set(net, list);
         }
-        list.push({ designator, pin: pinNum, pinName });
+        list.push({ designator, pin: pinNum, pinName, dnp: pop.dnp });
       }
     }
 
@@ -97,6 +150,10 @@ async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<Parse
       manufacturer: str(props['Manufacturer']),
       description: str(props['LCSC Part Name'] || props['Description']),
       datasheet: str(props['Datasheet']),
+      addIntoBom: pop.addIntoBom,
+      addIntoPcb: pop.addIntoPcb,
+      dnp: pop.dnp,
+      populateStatus: pop.populateStatus,
       pins,
     });
   }
@@ -160,17 +217,33 @@ export async function getProjectOverview(bridge: EdaBridge) {
 
   const currentPageUuid = str(curPage?.uuid);
 
-  const pageCounts = { parts: 0, netflags: 0, netports: 0, sheets: 0 };
+  const pageCounts = { parts: 0, dnp_parts: 0, netflags: 0, netports: 0, sheets: 0 };
   for (const c of rawComps) {
     const t = str(c.componentType);
-    if (t === 'part') pageCounts.parts++;
-    else if (t === 'netflag') pageCounts.netflags++;
+    if (t === 'part') {
+      pageCounts.parts++;
+      const other =
+        c.otherProperty && typeof c.otherProperty === 'object'
+          ? (c.otherProperty as Record<string, unknown>)
+          : {};
+      const pop = resolvePopulateFlags(
+        c.addIntoBom ?? other['Add into BOM'],
+        c.addIntoPcb ?? other['Convert to PCB'],
+        str(other['Value']),
+        str(c.manufacturerId) || str(c.name),
+      );
+      if (pop.dnp) pageCounts.dnp_parts++;
+    } else if (t === 'netflag') pageCounts.netflags++;
     else if (t === 'netport') pageCounts.netports++;
     else if (t === 'sheet') pageCounts.sheets++;
   }
 
-  let netlistSummary: { total_components: number; total_nets: number; named_nets: number } | null =
-    null;
+  let netlistSummary: {
+    total_components: number;
+    dnp_components: number;
+    total_nets: number;
+    named_nets: number;
+  } | null = null;
   try {
     const nl = await getParsedNetlist(bridge);
     let namedNets = 0;
@@ -179,6 +252,7 @@ export async function getProjectOverview(bridge: EdaBridge) {
     }
     netlistSummary = {
       total_components: nl.components.length,
+      dnp_components: nl.components.filter((c) => c.dnp).length,
       total_nets: nl.nets.size,
       named_nets: namedNets,
     };
@@ -272,6 +346,7 @@ export async function getSchematicPageSummary(
   const limit = Math.min(Math.max(10, options.limit ?? 120), 300);
 
   const parts: Array<Record<string, unknown>> = [];
+  const dnpParts: string[] = [];
   const netflagCounts = new Map<string, number>();
   const netports: Array<{ name: string; direction?: string; x?: number; y?: number }> = [];
 
@@ -292,9 +367,16 @@ export async function getSchematicPageSummary(
       const lcsc = str(c.supplierId) || str(other['Supplier Part']);
       const footprint = str(other['Supplier Footprint']) || str(other['FootprintName']);
       const desc = str(other['LCSC Part Name']) || str(other['Description']);
+      const pop = resolvePopulateFlags(
+        c.addIntoBom ?? other['Add into BOM'],
+        c.addIntoPcb ?? other['Convert to PCB'],
+        value,
+        part,
+      );
+      if (pop.dnp && designator) dnpParts.push(designator);
 
       if (filterLower) {
-        const hay = `${designator} ${part} ${value} ${lcsc} ${footprint} ${desc}`.toLowerCase();
+        const hay = `${designator} ${part} ${value} ${lcsc} ${footprint} ${desc} ${pop.dnp ? 'dnp' : ''}`.toLowerCase();
         if (!hay.includes(filterLower)) continue;
       }
 
@@ -305,6 +387,14 @@ export async function getSchematicPageSummary(
         ...(lcsc ? { lcsc } : {}),
         ...(footprint ? { footprint } : {}),
         ...(desc ? { desc } : {}),
+        ...(pop.dnp
+          ? {
+              dnp: true,
+              add_into_bom: pop.addIntoBom,
+              add_into_pcb: pop.addIntoPcb,
+              populate_status: pop.populateStatus,
+            }
+          : {}),
         primitiveId: str(c.primitiveId),
       };
       if (includeCoords) {
@@ -342,6 +432,8 @@ export async function getSchematicPageSummary(
     }))
     .filter((t) => t.content);
 
+  dnpParts.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
   const truncated = parts.length > limit;
   return {
     ok: true,
@@ -355,11 +447,19 @@ export async function getSchematicPageSummary(
     counts: {
       parts_total: parts.length,
       parts_returned: Math.min(parts.length, limit),
+      dnp_parts_on_page: dnpParts.length,
       netflags_unique: netflagCounts.size,
       netports: netports.length,
       wires: rawWires.length,
       texts: texts.length,
     },
+    ...(dnpParts.length > 0
+      ? {
+          dnp_parts_on_page: dnpParts,
+          dnp_note:
+            '上述 dnp_parts_on_page 器件设置了「不加入BOM」或「不转PCB」，属于预留焊盘/二选一兼容冗余设计（默认不贴片），请结合 texts 注释判断，切勿误判为电源短路。',
+        }
+      : {}),
     ...(truncated
       ? { note: `器件超过 ${limit} 个已截断，请传 filter 参数（如位号前缀或型号）缩小范围。` }
       : {}),
@@ -405,7 +505,7 @@ export async function queryNetlist(
     const out: string[] = [];
     for (const p of peers) {
       if (p.designator === selfDesignator && p.pin === selfPin) continue;
-      out.push(`${p.designator}.${p.pin}${p.pinName ? `(${p.pinName})` : ''}`);
+      out.push(formatPinRef(p.designator, p.pin, p.pinName, p.dnp));
       if (out.length >= 12) {
         const rest = peers.length - 1 - out.length;
         if (rest > 0) out.push(`...+${rest} more`);
@@ -414,6 +514,8 @@ export async function queryNetlist(
     }
     return out;
   };
+
+  let sawAnyDnp = false;
 
   // Mode 1: Query specific designators and/or component search
   const matchedComponents: Array<Record<string, unknown>> = [];
@@ -424,10 +526,11 @@ export async function queryNetlist(
         desFilter.some((d) => comp.designator.toUpperCase() === d);
       const searchHit =
         Boolean(searchLower) &&
-        `${comp.designator} ${comp.part} ${comp.value} ${comp.lcsc} ${comp.footprint} ${comp.description} ${comp.manufacturer}`
+        `${comp.designator} ${comp.part} ${comp.value} ${comp.lcsc} ${comp.footprint} ${comp.description} ${comp.manufacturer} ${comp.dnp ? 'dnp' : ''}`
           .toLowerCase()
           .includes(searchLower);
       if (!desHit && !searchHit) continue;
+      if (comp.dnp) sawAnyDnp = true;
 
       matchedComponents.push({
         designator: comp.designator,
@@ -437,14 +540,24 @@ export async function queryNetlist(
         ...(comp.footprint ? { footprint: comp.footprint } : {}),
         ...(comp.description ? { desc: comp.description } : {}),
         ...(comp.datasheet ? { datasheet: comp.datasheet } : {}),
-        pins: comp.pins.map((p) => ({
-          pin: p.number,
-          name: p.name,
-          net: p.net || '(NC)',
-          ...(includeNeighbors && p.net
-            ? { connected_to: formatNeighbors(p.net, comp.designator, p.number) }
-            : {}),
-        })),
+        ...(comp.dnp
+          ? {
+              dnp: true,
+              add_into_bom: comp.addIntoBom,
+              add_into_pcb: comp.addIntoPcb,
+              populate_status: comp.populateStatus,
+            }
+          : {}),
+        pins: comp.pins.map((p) => {
+          const neighbors = includeNeighbors && p.net ? formatNeighbors(p.net, comp.designator, p.number) : undefined;
+          if (neighbors?.some((n) => n.includes('[DNP]'))) sawAnyDnp = true;
+          return {
+            pin: p.number,
+            name: p.name,
+            net: p.net || '(NC)',
+            ...(neighbors ? { connected_to: neighbors } : {}),
+          };
+        }),
       });
       if (matchedComponents.length >= limit) break;
     }
@@ -453,7 +566,11 @@ export async function queryNetlist(
   // Mode 2: Query specific nets (exact or substring match)
   const matchedNets: Array<{ net: string; pin_count: number; pins: string[] }> = [];
   if (netFilter.length > 0) {
-    const scored: Array<{ net: string; exact: boolean; pins: Array<{ designator: string; pin: string; pinName: string }> }> = [];
+    const scored: Array<{
+      net: string;
+      exact: boolean;
+      pins: Array<{ designator: string; pin: string; pinName: string; dnp: boolean }>;
+    }> = [];
     for (const [netName, pins] of nl.nets.entries()) {
       const lower = netName.toLowerCase();
       const exact = netFilter.some((q) => lower === q);
@@ -462,12 +579,11 @@ export async function queryNetlist(
     }
     scored.sort((a, b) => Number(b.exact) - Number(a.exact) || b.pins.length - a.pins.length);
     for (const item of scored.slice(0, limit)) {
+      if (item.pins.some((p) => p.dnp)) sawAnyDnp = true;
       matchedNets.push({
         net: item.net,
         pin_count: item.pins.length,
-        pins: item.pins.map(
-          (p) => `${p.designator}.${p.pin}${p.pinName ? `(${p.pinName})` : ''}`,
-        ),
+        pins: item.pins.map((p) => formatPinRef(p.designator, p.pin, p.pinName, p.dnp)),
       });
     }
   }
@@ -483,17 +599,18 @@ export async function queryNetlist(
         pin_count: pins.length,
         sample_pins: pins
           .slice(0, 8)
-          .map((p) => `${p.designator}.${p.pin}${p.pinName ? `(${p.pinName})` : ''}`),
+          .map((p) => formatPinRef(p.designator, p.pin, p.pinName, p.dnp)),
       }));
 
     return {
       ok: true,
       scope: 'entire_project_all_pages',
       total_components: nl.components.length,
+      dnp_components: nl.components.filter((c) => c.dnp).length,
       total_nets: nl.nets.size,
       named_nets_shown: namedNets.length,
       named_nets: namedNets,
-      tip: '传 designators（如 ["U3","U6"]）、nets（如 ["QSD_BIAS","A3V3"]）或 search（如 "ADC"）即可跨全部原理图页精准查引脚与连线。',
+      tip: '传 designators（如 ["U3","U6"]）、nets（如 ["QSD_BIAS","A3V3"]）或 search（如 "ADC" 或 "DNP"）即可跨全部原理图页精准查引脚与连线。带 [DNP] 标记的器件默认不贴片（不加入BOM/不转PCB）。',
     };
   }
 
@@ -502,6 +619,12 @@ export async function queryNetlist(
     scope: 'entire_project_all_pages',
     total_components: nl.components.length,
     total_nets: nl.nets.size,
+    ...(sawAnyDnp
+      ? {
+          dnp_note:
+            '注意：带 [DNP] 标记或 dnp:true 的器件设置了「加入BOM=否」或「转到PCB=否」，属于预留焊盘/二选一兼容冗余设计，默认不贴片（等效开路），分析供电短路或信号冲突前请务必结合原理图文字注释确认！',
+        }
+      : {}),
     ...(desFilter.length > 0 || searchLower
       ? { components_matched: matchedComponents.length, components: matchedComponents }
       : {}),
@@ -580,12 +703,31 @@ export async function getComponentPins(
         })
         .sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
 
+      const other =
+        comp.otherProperty && typeof comp.otherProperty === 'object'
+          ? (comp.otherProperty as Record<string, unknown>)
+          : {};
+      const pop = resolvePopulateFlags(
+        comp.addIntoBom ?? other['Add into BOM'],
+        comp.addIntoPcb ?? other['Convert to PCB'],
+        str(other['Value']),
+        str(comp.manufacturerId) || str(comp.name),
+      );
+
       return {
         designator,
         primitiveId,
         x: comp.x,
         y: comp.y,
         rotation: comp.rotation,
+        ...(pop.dnp
+          ? {
+              dnp: true,
+              add_into_bom: pop.addIntoBom,
+              add_into_pcb: pop.addIntoPcb,
+              populate_status: pop.populateStatus,
+            }
+          : {}),
         pin_count: pins.length,
         pins,
       };
