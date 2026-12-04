@@ -636,6 +636,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         params.title?.trim() ||
         (questions.length === 1 ? questions[0].question : `有 ${questions.length} 个问题需要你拍板`);
 
+      const NO_ANSWER_TEXT = "用户没有对这个问题做回答。";
+
       // Pinion UI structured multi-question + confirmation card via ctx.ui.editor
       if (process.env.EDA_ASK_USER_BATCH === "1") {
         const payload = JSON.stringify({
@@ -645,11 +647,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         });
         const raw = await ctx.ui.editor(cardTitle, payload);
         if (raw === undefined) {
+          const emptyAnswers = questions.map((q) => ({
+            id: q.id,
+            question: q.question,
+            selected: [] as string[],
+            answer: NO_ANSWER_TEXT,
+          }));
           return asTextResult({
             ok: true,
             cancelled: true,
-            answers: [],
-            answer: null,
+            answers: emptyAnswers,
+            answer: NO_ANSWER_TEXT,
             note: "",
           });
         }
@@ -657,23 +665,44 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           const parsed = JSON.parse(raw) as {
             answers?: Array<{
               id: string;
-              question: string;
-              selected: string[];
+              question?: string;
+              selected?: string[];
               custom?: string;
+              answer?: string;
             }>;
             note?: string;
           };
-          const answers = Array.isArray(parsed.answers) ? parsed.answers : [];
+          const rawList = Array.isArray(parsed.answers) ? parsed.answers : [];
+          const byId = new Map(rawList.map((a) => [a.id, a]));
+          const answers = questions.map((q) => {
+            const item = byId.get(q.id);
+            const selected = Array.isArray(item?.selected)
+              ? item!.selected.map((s) => String(s).trim()).filter(Boolean)
+              : [];
+            const custom = typeof item?.custom === "string" ? item.custom.trim() : "";
+            const isEmpty = selected.length === 0 && !custom;
+            const values = [...selected, ...(custom ? [custom] : [])];
+            return {
+              id: q.id,
+              question: q.question,
+              selected,
+              ...(custom ? { custom } : {}),
+              answer: isEmpty
+                ? NO_ANSWER_TEXT
+                : q.multi_select
+                  ? values
+                  : values[0],
+            };
+          });
           const note = typeof parsed.note === "string" ? parsed.note.trim() : "";
 
           if (questions.length === 1 && answers.length === 1) {
             const first = answers[0];
-            const values = [...(first.selected ?? []), ...(first.custom ? [first.custom] : [])];
             return asTextResult({
               ok: true,
               cancelled: false,
               custom: Boolean(first.custom),
-              answer: questions[0].multi_select ? values : (values[0] ?? ""),
+              answer: first.answer,
               answers,
               ...(note ? { note } : {}),
             });
@@ -686,11 +715,21 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...(note ? { note } : {}),
           });
         } catch {
+          const trimmedRaw = raw.trim();
+          const finalAns = trimmedRaw || NO_ANSWER_TEXT;
           return asTextResult({
             ok: true,
             cancelled: false,
-            answer: raw,
-            answers: [{ id: questions[0].id, question: questions[0].question, selected: [], custom: raw }],
+            answer: finalAns,
+            answers: [
+              {
+                id: questions[0].id,
+                question: questions[0].question,
+                selected: [],
+                ...(trimmedRaw ? { custom: trimmedRaw } : {}),
+                answer: finalAns,
+              },
+            ],
           });
         }
       }

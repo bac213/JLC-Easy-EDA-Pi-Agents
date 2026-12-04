@@ -278,4 +278,96 @@ describe("ask_user batch confirmation card", () => {
       root?.unmount();
     });
   });
+
+  test("allows blank submission for single or partial-blank multi questions with explicit no-answer text", async () => {
+    clearDomGlobals();
+    const win = installDom();
+    activeWin = win;
+    const doc = win.document as unknown as Document;
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    const submitted: Array<{ id: string; payload: { value?: string; cancelled?: boolean } }> = [];
+    const dialog: ExtensionUiRequest = {
+      type: "extension_ui_request",
+      id: "dlg-blank",
+      method: "editor",
+      title: "可选决策",
+      prefill: JSON.stringify({
+        __eda_ask_user_v1: true,
+        title: "可选决策",
+        questions: [
+          {
+            id: "q1",
+            question: "供电封装偏好？",
+            options: ["0402", "0603"],
+            multi_select: false,
+            allow_custom: true,
+          },
+          {
+            id: "q2",
+            question: "是否需要 LED 指示灯？",
+            options: ["需要", "不需要"],
+            multi_select: false,
+            allow_custom: true,
+          },
+        ],
+      }),
+    };
+
+    const reactDom = await loadReactDom();
+    let root: ReturnType<typeof createRoot> | null = null;
+    await act(async () => {
+      root = reactDom.createRoot(container as unknown as Element);
+      root.render(
+        createElement(
+          I18nProvider,
+          null,
+          createElement(DialogModal, {
+            dialog,
+            onAnswer: (id, payload) => submitted.push({ id, payload }),
+          }),
+        ) as never,
+      );
+    });
+
+    const findBtn = (text: string) =>
+      Array.from(doc.querySelectorAll("button")).find((b) => b.textContent?.includes(text)) as
+        | HTMLElement
+        | undefined;
+
+    // Leave Q1 blank, jump to Q2, pick "需要", then jump to confirm & submit
+    await act(async () => {
+      findBtn("下一题")!.click();
+    });
+    await act(async () => {
+      findBtn("需要")!.click();
+    });
+    await act(async () => {
+      findBtn("去确认")!.click();
+    });
+    await act(async () => {
+      findBtn("确认并提交")!.click();
+    });
+
+    expect(submitted).toHaveLength(1);
+    const parsed = JSON.parse(submitted[0].payload.value ?? "{}");
+    expect(parsed.answers).toEqual([
+      {
+        id: "q1",
+        question: "供电封装偏好？",
+        selected: [],
+        answer: "用户没有对这个问题做回答。",
+      },
+      {
+        id: "q2",
+        question: "是否需要 LED 指示灯？",
+        selected: ["需要"],
+      },
+    ]);
+
+    await act(async () => {
+      root?.unmount();
+    });
+  });
 });

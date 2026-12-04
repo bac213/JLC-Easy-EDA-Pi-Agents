@@ -63,6 +63,7 @@ interface QuestionDraft {
 }
 
 const EMPTY_Q_DRAFT: QuestionDraft = { selected: [], useCustom: false, custom: "" };
+const NO_ANSWER_TEXT = "用户没有对这个问题做回答。";
 
 function isQuestionAnswered(draft: QuestionDraft | undefined): boolean {
   if (!draft) return false;
@@ -71,12 +72,12 @@ function isQuestionAnswered(draft: QuestionDraft | undefined): boolean {
 }
 
 function formatQuestionAnswerSummary(draft: QuestionDraft | undefined, isZh: boolean): string {
-  if (!draft) return isZh ? "未选择" : "Not answered";
+  if (!draft) return isZh ? "未回答（将跳过）" : "No answer (skipped)";
   const parts = [...draft.selected];
   if (draft.useCustom && draft.custom.trim()) {
     parts.push(draft.custom.trim());
   }
-  return parts.length > 0 ? parts.join("；") : isZh ? "未选择" : "Not answered";
+  return parts.length > 0 ? parts.join("；") : isZh ? "未回答（将跳过）" : "No answer (skipped)";
 }
 
 function AskUserBatchBody({
@@ -119,9 +120,10 @@ function AskUserBatchBody({
           selected: exists ? prev.selected.filter((x) => x !== opt) : [...prev.selected, opt],
         };
       }
+      const alreadySelected = prev.selected.length === 1 && prev.selected[0] === opt;
       return {
         ...prev,
-        selected: [opt],
+        selected: alreadySelected ? [] : [opt],
         useCustom: false,
       };
     });
@@ -135,21 +137,22 @@ function AskUserBatchBody({
       return {
         ...prev,
         selected: [],
-        useCustom: true,
+        useCustom: !prev.useCustom,
       };
     });
   };
 
   const submitAll = () => {
-    if (!allAnswered) return;
     const answers = questions.map((q) => {
       const d = drafts[q.id] ?? EMPTY_Q_DRAFT;
       const customText = d.useCustom ? d.custom.trim() : "";
+      const unanswered = d.selected.length === 0 && !customText;
       return {
         id: q.id,
         question: q.question,
         selected: d.selected,
         ...(customText ? { custom: customText } : {}),
+        ...(unanswered ? { answer: NO_ANSWER_TEXT } : {}),
       };
     });
     const trimmedNote = note.trim();
@@ -324,7 +327,7 @@ function AskUserBatchBody({
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && allAnswered) {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     submitAll();
                   }
@@ -344,14 +347,13 @@ function AskUserBatchBody({
                       ? "确认无误后点击提交（Ctrl+Enter）"
                       : "Click confirm to submit (Ctrl+Enter)"
                     : isZh
-                      ? "请先选择一项方案或填写自定义回答"
-                      : "Select an option to continue"}
+                      ? "可留空直接提交，或选择方案后提交（Ctrl+Enter）"
+                      : "You can submit blank or choose an option (Ctrl+Enter)"}
                 </span>
                 <button
                   type="button"
-                  disabled={!allAnswered}
                   onClick={submitAll}
-                  className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover"
                 >
                   <Check size={13} />
                   {isZh ? "确认提交" : "Confirm & Submit"}
@@ -441,7 +443,7 @@ function AskUserBatchBody({
             value={note}
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && allAnswered) {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
                 submitAll();
               }
@@ -470,14 +472,13 @@ function AskUserBatchBody({
                   ? "Ctrl+Enter 快速确认"
                   : "Ctrl+Enter to submit"
                 : isZh
-                  ? `还有 ${questions.length - answeredCount} 题未选择`
-                  : `${questions.length - answeredCount} unanswered`}
+                  ? `${questions.length - answeredCount} 题未答（直接提交将视为跳过）`
+                  : `${questions.length - answeredCount} unanswered (will be skipped)`}
             </span>
             <button
               type="button"
-              disabled={!allAnswered}
               onClick={submitAll}
-              className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+              className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover"
             >
               <Check size={13} />
               {isZh ? "确认并提交" : "Confirm & Submit"}
