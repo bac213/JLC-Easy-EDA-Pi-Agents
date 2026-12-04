@@ -10,7 +10,7 @@ export async function GET(req: Request) {
     const url = new URL(req.url);
     const force = url.searchParams.get("force") === "1";
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12000);
+    const timer = setTimeout(() => ctrl.abort(), 30000);
     const res = await fetch(
       `${DAEMON_BASE}/api/eda/projects${force ? "?force=1" : ""}`,
       {

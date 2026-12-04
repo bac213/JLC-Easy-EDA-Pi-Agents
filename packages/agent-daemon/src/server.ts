@@ -294,35 +294,66 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const seeds = Array.from(projectSeeds.values()).slice(0, 80);
         const projects: CachedProjectsPayload['projects'] = [];
 
-        // Fetch project metadata in parallel batches of 16
-        const BATCH_SIZE = 16;
+        const readCachedName = async (metaPath: string, uuid: string): Promise<string | null> => {
+          try {
+            const raw = JSON.parse(await fs.readFile(metaPath, 'utf-8')) as Record<string, unknown>;
+            if (typeof raw.name === 'string' && raw.name.trim() && raw.name !== uuid) {
+              return raw.name.trim();
+            }
+          } catch {
+            /* ignore */
+          }
+          return null;
+        };
+
+        const queryProjectName = async (uuid: string): Promise<string | null> => {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const info = (await bridge.callEda(
+                'dmt_Project.getProjectInfo',
+                [uuid],
+                8000,
+              )) as Record<string, unknown> | undefined;
+              if (info) {
+                const candidate =
+                  (typeof info.friendlyName === 'string' && info.friendlyName.trim()) ||
+                  (typeof info.name === 'string' && info.name.trim());
+                if (candidate) return candidate;
+              }
+            } catch {
+              /* retry once on timeout / transient IPC saturation */
+            }
+          }
+          return null;
+        };
+
+        // Fetch project metadata in gentle batches of 6 to avoid saturating EasyEDA IPC
+        const BATCH_SIZE = 6;
         for (let i = 0; i < seeds.length; i += BATCH_SIZE) {
           const batch = seeds.slice(i, i + BATCH_SIZE);
           const resolved = await Promise.all(
             batch.map(async (seed) => {
               const { uuid } = seed;
-              let name =
-                uuid === currentProjectUuid && currentProjectName ? currentProjectName : uuid;
-              try {
-                const info = (await bridge.callEda('dmt_Project.getProjectInfo', [uuid], 4000)) as
-                  | Record<string, unknown>
-                  | undefined;
-                if (info) {
-                  const candidate =
-                    (typeof info.friendlyName === 'string' && info.friendlyName) ||
-                    (typeof info.name === 'string' && info.name);
-                  if (candidate) name = candidate;
-                }
-              } catch {
-                /* keep fallback name */
-              }
-
               const safeDir = uuid.replace(/[^a-zA-Z0-9_-]/g, '_');
               const shadowPath = path.join(workspacesRoot, safeDir).replace(/\\/g, '/');
+              const metaPath = path.join(shadowPath, '.eda-project.json');
+              const cachedName = await readCachedName(metaPath, uuid);
+
+              let name =
+                (uuid === currentProjectUuid && currentProjectName) || cachedName || uuid;
+
+              // Only query EasyEDA when manually forced or when we don't yet have a real name
+              if (force || !cachedName) {
+                const fetched = await queryProjectName(uuid);
+                if (fetched) {
+                  name = fetched;
+                }
+              }
+
               await fs.mkdir(shadowPath, { recursive: true });
               await fs
                 .writeFile(
-                  path.join(shadowPath, '.eda-project.json'),
+                  metaPath,
                   JSON.stringify(
                     {
                       uuid,
@@ -385,8 +416,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     () => {
       const nowConnected = bridge.getContext().connected;
       if (nowConnected && !wasEdaConnected) {
-        // Pre-warm project list cache immediately on handshake
-        void fetchEdaProjects(true);
+        // Pre-warm project list cache immediately on handshake (reuses disk names for speed)
+        void fetchEdaProjects(false);
       } else if (!nowConnected) {
         projectsCache = null;
       }
