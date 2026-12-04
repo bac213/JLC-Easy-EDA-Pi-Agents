@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 
 interface NetlistPinInfo {
@@ -1104,6 +1106,199 @@ export async function runDrcCheck(
     errors,
     warnings,
   };
+}
+
+interface SerializedEdaBlob {
+  __edaBlob?: boolean;
+  name?: string;
+  mimeType?: string;
+  size?: number;
+  base64?: string;
+}
+
+function detectImageMimeType(buf: Buffer, fallback?: string): string {
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  if (fallback && fallback.startsWith('image/')) return fallback;
+  return 'image/png';
+}
+
+export async function renderSchematicPage(
+  bridge: EdaBridge,
+  options: {
+    page?: string;
+    mode?: 'full' | 'viewport';
+    width?: number;
+    restore_tab?: boolean;
+    cwd?: string;
+  } = {},
+) {
+  const mode = options.mode === 'viewport' ? 'viewport' : 'full';
+  const width = Math.min(Math.max(800, Math.round(options.width ?? 1800)), 3200);
+  const restoreTab = options.restore_tab !== false;
+
+  const [curDocRes, curPageRes, pagesRes] = await Promise.allSettled([
+    bridge.callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 5000),
+    bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000),
+    bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000),
+  ]);
+
+  const curDoc =
+    curDocRes.status === 'fulfilled' && curDocRes.value && typeof curDocRes.value === 'object'
+      ? (curDocRes.value as Record<string, unknown>)
+      : null;
+  const curPage =
+    curPageRes.status === 'fulfilled' && curPageRes.value && typeof curPageRes.value === 'object'
+      ? (curPageRes.value as Record<string, unknown>)
+      : null;
+  const allPages = (
+    pagesRes.status === 'fulfilled' && Array.isArray(pagesRes.value)
+      ? (pagesRes.value as Array<Record<string, unknown>>)
+      : []
+  ).map((p) => ({
+    uuid: str(p.uuid),
+    name: str(p.name),
+    schematic: str(p.parentSchematicName),
+  }));
+
+  const currentDocUuid = str(curDoc?.uuid);
+  const currentPageUuid = str(curPage?.uuid);
+  const currentPageName = str(curPage?.name);
+  const currentSchematicName = str(curPage?.parentSchematicName);
+
+  let targetPage: { uuid: string; name: string; schematic: string } | null = null;
+  const wanted = (options.page ?? '').trim();
+
+  if (!wanted) {
+    if (currentPageUuid) {
+      targetPage = {
+        uuid: currentPageUuid,
+        name: currentPageName || currentPageUuid,
+        schematic: currentSchematicName,
+      };
+    } else {
+      return {
+        ok: false,
+        error: '当前未打开原理图页，请通过 page 参数指定要渲染的原理图页名称或 UUID。',
+        available_pages: allPages.map((p) => (p.schematic ? `${p.schematic}/${p.name}` : p.name)),
+      };
+    }
+  } else {
+    const q = wanted.toLowerCase();
+    targetPage =
+      allPages.find((p) => p.uuid.toLowerCase() === q) ??
+      allPages.find((p) => `${p.schematic}/${p.name}`.toLowerCase() === q) ??
+      allPages.find((p) => p.name.toLowerCase() === q) ??
+      allPages.find((p) => p.name.toLowerCase().includes(q)) ??
+      null;
+
+    if (!targetPage) {
+      return {
+        ok: false,
+        error: `未找到原理图页 "${wanted}"`,
+        available_pages: allPages.map((p) => ({
+          name: p.name,
+          schematic: p.schematic,
+          uuid: p.uuid,
+        })),
+      };
+    }
+  }
+
+  let switched = false;
+  try {
+    if (targetPage.uuid && targetPage.uuid !== currentDocUuid) {
+      await bridge.callEda('dmt_EditorControl.openDocument', [targetPage.uuid], 10000);
+      switched = true;
+      try {
+        await bridge.callEda('dmt_EditorControl.waitForDocumentReady', [targetPage.uuid, 8000], 9000);
+      } catch {
+        /* fallback to short settle delay */
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    const safeFileName =
+      targetPage.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5._-]+/g, '_').slice(0, 64) || 'schematic';
+
+    let rawBlob: unknown = null;
+    let actualMode: 'full' | 'viewport' = mode;
+
+    if (mode === 'full') {
+      try {
+        rawBlob = await bridge.callEda(
+          'sch_ManufactureData.getPngFile',
+          [`${safeFileName}.png`, { width }],
+          30000,
+        );
+      } catch {
+        actualMode = 'viewport';
+        rawBlob = await bridge.callEda('dmt_EditorControl.getCurrentRenderedAreaImage', [], 12000);
+      }
+    } else {
+      rawBlob = await bridge.callEda('dmt_EditorControl.getCurrentRenderedAreaImage', [], 12000);
+    }
+
+    const blob =
+      rawBlob && typeof rawBlob === 'object' ? (rawBlob as SerializedEdaBlob) : null;
+    if (!blob || blob.__edaBlob !== true || typeof blob.base64 !== 'string' || !blob.base64) {
+      return {
+        ok: false,
+        error:
+          '嘉立创 EDA 扩展壳未返回图片二进制数据（当前安装的可能是旧版 v0.1.0 .eext）。请在嘉立创 EDA 扩展管理器重新导入最新版 release/ext/eda-pi-bridge.eext (v0.2.0) 并重连桥接。',
+      };
+    }
+
+    const buf = Buffer.from(blob.base64, 'base64');
+    if (buf.length < 64) {
+      return { ok: false, error: '渲染出的原理图图片为空或无效，请确认目标页已正常加载。' };
+    }
+
+    const mimeType = detectImageMimeType(buf, blob.mimeType);
+    const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+
+    let localPath: string | undefined;
+    if (options.cwd && options.cwd.trim()) {
+      const outDir = path.join(options.cwd.trim(), '.eda-agent', 'renders');
+      await fs.mkdir(outDir, { recursive: true });
+      const filePath = path.join(outDir, `${safeFileName}.${ext}`);
+      await fs.writeFile(filePath, buf);
+      localPath = filePath.replace(/\\/g, '/');
+    }
+
+    return {
+      ok: true,
+      page: targetPage.name,
+      schematic: targetPage.schematic,
+      page_uuid: targetPage.uuid,
+      mode: actualMode,
+      width: actualMode === 'full' ? width : undefined,
+      mimeType,
+      size_kb: Math.round(buf.length / 1024),
+      ...(localPath ? { local_path: localPath } : {}),
+      base64: blob.base64,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `渲染原理图页失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (switched && restoreTab && currentDocUuid) {
+      try {
+        await bridge.callEda('dmt_EditorControl.openDocument', [currentDocUuid], 8000);
+      } catch {
+        /* ignore restore failure */
+      }
+    }
+  }
 }
 
 export async function getComponentPins(

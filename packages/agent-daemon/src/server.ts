@@ -23,6 +23,7 @@ import {
   getProjectOverview,
   getSchematicPageSummary,
   queryNetlist,
+  renderSchematicPage,
   runDrcCheck,
 } from './tools/edaInspectService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
@@ -639,6 +640,17 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         if (urlPath === '/api/eda/inspect/drc') {
           const result = await runDrcCheck(bridge, {
             strict: body.strict === true,
+          });
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/inspect/render') {
+          const result = await renderSchematicPage(bridge, {
+            page: typeof body.page === 'string' ? body.page : undefined,
+            mode: body.mode === 'viewport' ? 'viewport' : 'full',
+            width: typeof body.width === 'number' ? body.width : undefined,
+            restore_tab: body.restore_tab !== false,
+            cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir,
           });
           sendJson(200, result);
           return;

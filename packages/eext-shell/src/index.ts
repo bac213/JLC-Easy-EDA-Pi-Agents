@@ -16,6 +16,48 @@ const LAUNCHER_IFRAME_ID = 'eda-pi-agent-launcher';
 let activeWsId: string | null = null;
 let attemptSeq = 0;
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function serializeRpcResult(value: unknown): Promise<unknown> {
+  if (value && typeof Blob !== 'undefined' && value instanceof Blob) {
+    const bytes = new Uint8Array(await value.arrayBuffer());
+    const fileLike = value as Partial<File>;
+    return {
+      __edaBlob: true,
+      ...(typeof fileLike.name === 'string' && fileLike.name ? { name: fileLike.name } : {}),
+      mimeType: value.type || 'application/octet-stream',
+      size: value.size,
+      base64: bytesToBase64(bytes),
+    };
+  }
+  if (value instanceof ArrayBuffer) {
+    const bytes = new Uint8Array(value);
+    return {
+      __edaBlob: true,
+      mimeType: 'application/octet-stream',
+      size: bytes.byteLength,
+      base64: bytesToBase64(bytes),
+    };
+  }
+  if (ArrayBuffer.isView(value)) {
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return {
+      __edaBlob: true,
+      mimeType: 'application/octet-stream',
+      size: bytes.byteLength,
+      base64: bytesToBase64(bytes),
+    };
+  }
+  return value;
+}
+
 /**
  * Resolve a dot-separated method path on the global `eda` object and invoke it.
  * Example: methodPath = "pcb_PrimitiveLine.create"
@@ -42,7 +84,8 @@ async function executeEdaRpc(req: EdaRpcRequestMsg): Promise<EdaRpcResponseMsg> 
       throw new Error(`EDA API method is not a function: ${req.methodPath}`);
     }
 
-    const result = await (fn as (...args: unknown[]) => unknown).apply(parent, req.args ?? []);
+    const rawResult = await (fn as (...args: unknown[]) => unknown).apply(parent, req.args ?? []);
+    const result = await serializeRpcResult(rawResult);
     return {
       type: 'eda_rpc_response',
       id: req.id,

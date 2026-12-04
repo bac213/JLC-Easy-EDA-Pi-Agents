@@ -53,11 +53,22 @@ export function ToolCallCard({
   const running = !result && liveText !== undefined;
   const summary = toolSummary(call.name, call.arguments ?? {});
 
+  const resultBlocks = (result as {
+    content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
+  } | null)?.content ?? [];
+
+  const resultImages = resultBlocks.filter(
+    (b): b is { type: "image"; data: string; mimeType: string } =>
+      b?.type === "image" && typeof b.data === "string" && b.data.length > 0,
+  );
+
   const resultText = (() => {
     if (liveText) return liveText;
     if (!result) return "";
-    const c = (result as { content?: Array<{ text?: string }> }).content ?? [];
-    const t = c.map((b) => String(b.text ?? "")).join("");
+    const t = resultBlocks
+      .filter((b) => typeof b?.text === "string")
+      .map((b) => String(b.text ?? ""))
+      .join("");
     return t.length > 6000 ? t.slice(0, 6000) + "\n…(truncated)" : t;
   })();
 
@@ -109,14 +120,40 @@ export function ToolCallCard({
           <pre className="overflow-x-auto rounded-lg bg-app/80 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-secondary">
             {formatArgs(call.arguments ?? {})}
           </pre>
-          {(resultText || running) && (
+          {(resultText || resultImages.length > 0 || running) && (
             <>
               <div className="mb-1.5 mt-3 text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
                 {running && !result ? "Live output" : "Result"}
               </div>
-              <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-app/80 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-secondary">
-                {resultText || <span className="text-fg-faint">…</span>}
-              </pre>
+              {resultImages.length > 0 && (
+                <div className="mb-2 space-y-2">
+                  {resultImages.map((img, idx) => {
+                    const src = `data:${img.mimeType || "image/png"};base64,${img.data}`;
+                    return (
+                      <a
+                        key={idx}
+                        href={src}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block overflow-hidden rounded-lg border border-line-strong/80 bg-white/95 transition hover:border-primary/60"
+                        title="点击新标签页查看原图"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={src}
+                          alt={`${call.name} image ${idx + 1}`}
+                          className="max-h-96 w-full object-contain"
+                        />
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+              {(resultText || running) && (
+                <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-app/80 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-secondary">
+                  {resultText || <span className="text-fg-faint">…</span>}
+                </pre>
+              )}
             </>
           )}
         </div>

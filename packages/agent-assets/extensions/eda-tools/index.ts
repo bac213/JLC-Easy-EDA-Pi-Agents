@@ -178,6 +178,84 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
+  // 0F. Render any schematic page as a PNG image directly into multimodal model input
+  pi.registerTool({
+    name: "eda_render_schematic",
+    label: "渲染原理图页为图片",
+    description:
+      "将指定原理图页（按页名如 'QSD_LO'、'Core1106' 或页 UUID；不传则渲染当前打开页）渲染为高清 PNG 图片并直接作为视觉图像返回给模型观察，同时保存到项目的 .eda-agent/renders/ 目录。非常适合目视核对电路拓扑、灰色 DNP 标记、文字注释位置、连线布局与视觉验收。",
+    parameters: Type.Object({
+      page: Type.Optional(
+        Type.String({
+          description: "要渲染的原理图页名称（如 'QSD_LO'、'Core1106'、'Schematic1/BPF'）或页 UUID；省略则渲染当前打开页",
+        }),
+      ),
+      mode: Type.Optional(
+        Type.Union([Type.Literal("full"), Type.Literal("viewport")], {
+          description: "'full'（默认，导出整页清晰原理图 PNG）或 'viewport'（快速截取当前编辑器视口画面）",
+        }),
+      ),
+      width: Type.Optional(
+        Type.Number({
+          description: "整页导出时的图片像素宽度（仅 mode='full' 有效），默认 1800，范围 800~3200",
+          minimum: 800,
+          maximum: 3200,
+        }),
+      ),
+      restore_tab: Type.Optional(
+        Type.Boolean({
+          description: "渲染非当前页后是否自动切回用户原本打开的标签页，默认 true",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const result = (await postJson(
+        "/api/eda/inspect/render",
+        {
+          page: params.page,
+          mode: params.mode,
+          width: params.width,
+          restore_tab: params.restore_tab,
+          cwd: ctx.cwd,
+        },
+        45000,
+      )) as {
+        ok?: boolean;
+        base64?: string;
+        mimeType?: string;
+        page?: string;
+        schematic?: string;
+        page_uuid?: string;
+        mode?: string;
+        width?: number;
+        size_kb?: number;
+        local_path?: string;
+        error?: string;
+      };
+
+      if (!result || result.ok === false || !result.base64) {
+        return asTextResult(result ?? { ok: false, error: "渲染原理图失败" }, true);
+      }
+
+      const { base64, ...meta } = result;
+      const mimeType = result.mimeType || "image/png";
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(meta, null, 2),
+          },
+          {
+            type: "image" as const,
+            data: base64,
+            mimeType,
+          },
+        ],
+        details: meta,
+      };
+    },
+  });
+
   // 1. Low-level read-only EDA bridge query (escape hatch for advanced APIs)
   pi.registerTool({
     name: "eda_query",

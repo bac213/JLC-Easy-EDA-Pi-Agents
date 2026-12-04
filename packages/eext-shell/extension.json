@@ -3,7 +3,7 @@
   "uuid": "7f3a9c2e8b4d41a69e0c5b1f2d8a4e31",
   "displayName": "EDA Pi Agent",
   "description": "Thin WebSocket RPC + IFrame shell for EDA-Pi-Agent local daemon",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "eda-pi-agent",
   "engines": {
     "eda": "^3.2.0"

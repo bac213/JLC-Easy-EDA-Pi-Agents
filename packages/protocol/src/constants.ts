@@ -1,5 +1,5 @@
 export const PROTOCOL_VERSION = '1.0.0';
-export const SHELL_VERSION = '0.1.0';
+export const SHELL_VERSION = '0.2.0';
 export const DAEMON_VERSION = '0.1.0';
 
 export const DEFAULT_PORT_START = 49620;
