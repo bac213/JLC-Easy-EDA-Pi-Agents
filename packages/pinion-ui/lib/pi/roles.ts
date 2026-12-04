@@ -57,6 +57,7 @@ export function buildRoleSpawnConfig(roleInput: string | null | undefined, cwd: 
   const extraEnv: Record<string, string> = {
     EDA_AGENT_ROLE: role,
     EDA_DAEMON_URL: daemonUrl,
+    EDA_ASK_USER_BATCH: "1",
   };
 
   if (role === "general") {

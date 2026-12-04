@@ -1,11 +1,493 @@
 "use client";
 
-import { useState } from "react";
-import { AlertTriangle, Check, ChevronDown, ChevronUp, Info, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Info,
+  X,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ExtensionUiRequest } from "@/lib/control/types";
 import type { Toast } from "@/hooks/usePiSession";
 import { useI18n } from "./I18nProvider";
+
+export interface AskUserBatchQuestion {
+  id: string;
+  question: string;
+  options: string[];
+  multi_select?: boolean;
+  allow_custom?: boolean;
+}
+
+export interface AskUserBatchPayload {
+  __eda_ask_user_v1: true;
+  title: string;
+  questions: AskUserBatchQuestion[];
+}
+
+export function parseAskUserBatch(dialog: ExtensionUiRequest): AskUserBatchPayload | null {
+  if (dialog.method !== "editor" || typeof dialog.prefill !== "string") return null;
+  if (!dialog.prefill.trimStart().startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(dialog.prefill) as Partial<AskUserBatchPayload>;
+    if (
+      parsed &&
+      parsed.__eda_ask_user_v1 === true &&
+      Array.isArray(parsed.questions) &&
+      parsed.questions.length > 0
+    ) {
+      return {
+        __eda_ask_user_v1: true,
+        title: typeof parsed.title === "string" && parsed.title ? parsed.title : (dialog.title ?? ""),
+        questions: parsed.questions.filter(
+          (q): q is AskUserBatchQuestion =>
+            Boolean(q && typeof q.id === "string" && typeof q.question === "string" && Array.isArray(q.options)),
+        ),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+interface QuestionDraft {
+  selected: string[];
+  useCustom: boolean;
+  custom: string;
+}
+
+const EMPTY_Q_DRAFT: QuestionDraft = { selected: [], useCustom: false, custom: "" };
+
+function isQuestionAnswered(draft: QuestionDraft | undefined): boolean {
+  if (!draft) return false;
+  if (draft.selected.length > 0) return true;
+  return draft.useCustom && draft.custom.trim().length > 0;
+}
+
+function formatQuestionAnswerSummary(draft: QuestionDraft | undefined, isZh: boolean): string {
+  if (!draft) return isZh ? "未选择" : "Not answered";
+  const parts = [...draft.selected];
+  if (draft.useCustom && draft.custom.trim()) {
+    parts.push(draft.custom.trim());
+  }
+  return parts.length > 0 ? parts.join("；") : isZh ? "未选择" : "Not answered";
+}
+
+function AskUserBatchBody({
+  dialogId,
+  batch,
+  isZh,
+  onAnswer,
+}: {
+  dialogId: string;
+  batch: AskUserBatchPayload;
+  isZh: boolean;
+  onAnswer: (id: string, payload: { value?: string; confirmed?: boolean; cancelled?: boolean }) => void;
+}) {
+  const questions = batch.questions;
+  const isMulti = questions.length > 1;
+  const confirmStep = questions.length;
+  const [step, setStep] = useState(0);
+  const [drafts, setDrafts] = useState<Record<string, QuestionDraft>>({});
+  const [note, setNote] = useState("");
+
+  const answeredCount = useMemo(
+    () => questions.filter((q) => isQuestionAnswered(drafts[q.id])).length,
+    [questions, drafts],
+  );
+  const allAnswered = answeredCount === questions.length;
+
+  const updateDraft = (qId: string, updater: (prev: QuestionDraft) => QuestionDraft) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [qId]: updater(prev[qId] ?? EMPTY_Q_DRAFT),
+    }));
+  };
+
+  const toggleOption = (q: AskUserBatchQuestion, opt: string) => {
+    updateDraft(q.id, (prev) => {
+      if (q.multi_select) {
+        const exists = prev.selected.includes(opt);
+        return {
+          ...prev,
+          selected: exists ? prev.selected.filter((x) => x !== opt) : [...prev.selected, opt],
+        };
+      }
+      return {
+        ...prev,
+        selected: [opt],
+        useCustom: false,
+      };
+    });
+  };
+
+  const toggleCustom = (q: AskUserBatchQuestion) => {
+    updateDraft(q.id, (prev) => {
+      if (q.multi_select) {
+        return { ...prev, useCustom: !prev.useCustom };
+      }
+      return {
+        ...prev,
+        selected: [],
+        useCustom: true,
+      };
+    });
+  };
+
+  const submitAll = () => {
+    if (!allAnswered) return;
+    const answers = questions.map((q) => {
+      const d = drafts[q.id] ?? EMPTY_Q_DRAFT;
+      const customText = d.useCustom ? d.custom.trim() : "";
+      return {
+        id: q.id,
+        question: q.question,
+        selected: d.selected,
+        ...(customText ? { custom: customText } : {}),
+      };
+    });
+    const trimmedNote = note.trim();
+    onAnswer(dialogId, {
+      value: JSON.stringify({
+        answers,
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      }),
+    });
+  };
+
+  const currentQuestion = step < questions.length ? questions[step] : null;
+  const currentDraft = currentQuestion ? (drafts[currentQuestion.id] ?? EMPTY_Q_DRAFT) : EMPTY_Q_DRAFT;
+
+  return (
+    <div className="px-3.5 py-3">
+      {/* Stepper tabs for multi-question mode */}
+      {isMulti && (
+        <div className="mb-3 flex flex-wrap items-center gap-1.5">
+          {questions.map((q, idx) => {
+            const done = isQuestionAnswered(drafts[q.id]);
+            const active = step === idx;
+            return (
+              <button
+                key={q.id}
+                type="button"
+                onClick={() => setStep(idx)}
+                className={cn(
+                  "flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition",
+                  active
+                    ? "border-primary bg-primary/15 text-primary"
+                    : done
+                      ? "border-success/35 bg-success/10 text-success hover:bg-success/15"
+                      : "border-line-strong/80 bg-app/70 text-fg-subtle hover:bg-raised hover:text-fg",
+                )}
+              >
+                {done && <Check size={11} />}
+                <span>Q{idx + 1}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setStep(confirmStep)}
+            className={cn(
+              "ml-auto flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition",
+              step === confirmStep
+                ? "border-primary bg-primary text-primary-fg"
+                : allAnswered
+                  ? "border-primary/50 bg-primary/10 text-primary hover:bg-primary/20"
+                  : "border-line-strong/80 bg-app/70 text-fg-subtle hover:bg-raised hover:text-fg",
+            )}
+          >
+            <span>{isZh ? "确认提交" : "Confirm"}</span>
+            <span className="font-mono text-[10px] opacity-80">
+              {answeredCount}/{questions.length}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Question step */}
+      {currentQuestion && (
+        <div>
+          {(isMulti || currentQuestion.question !== batch.title) && (
+            <div className="mb-2 flex items-start gap-2">
+              {isMulti && (
+                <span className="mt-0.5 shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-fg-subtle">
+                  Q{step + 1}/{questions.length}
+                </span>
+              )}
+              <p className="flex-1 text-[12.5px] font-medium leading-snug text-fg">
+                {currentQuestion.question}
+              </p>
+              <span className="shrink-0 rounded bg-raised/80 px-1.5 py-0.5 text-[10px] text-fg-subtle">
+                {currentQuestion.multi_select
+                  ? isZh ? "多选" : "Multi"
+                  : isZh ? "单选" : "Single"}
+              </span>
+            </div>
+          )}
+
+          {!isMulti && currentQuestion.question === batch.title && currentQuestion.multi_select && (
+            <div className="mb-1.5 text-[11px] text-fg-subtle">
+              {isZh ? "可多选，选好后在下方补充说明并确认提交" : "Select one or more, then confirm below"}
+            </div>
+          )}
+
+          <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+            {currentQuestion.options.map((opt, idx) => {
+              const checked = currentDraft.selected.includes(opt);
+              return (
+                <button
+                  key={`${idx}-${opt}`}
+                  type="button"
+                  onClick={() => toggleOption(currentQuestion, opt)}
+                  className={cn(
+                    "group flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left text-[12.5px] leading-snug transition",
+                    checked
+                      ? "border-primary bg-primary/12 text-fg"
+                      : "border-line-strong/80 bg-app/70 text-fg hover:border-primary/45 hover:bg-raised",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border text-[10px] font-mono transition",
+                      currentQuestion.multi_select ? "rounded" : "rounded-full",
+                      checked
+                        ? "border-primary bg-primary text-primary-fg"
+                        : "border-line-strong bg-raised text-fg-subtle group-hover:border-primary/50",
+                    )}
+                  >
+                    {checked ? <Check size={10} /> : idx + 1}
+                  </span>
+                  <span className="min-w-0 flex-1">{opt}</span>
+                </button>
+              );
+            })}
+
+            {currentQuestion.allow_custom !== false && (
+              <div
+                className={cn(
+                  "rounded-xl border transition",
+                  currentDraft.useCustom
+                    ? "border-primary bg-primary/10"
+                    : "border-line-strong/80 bg-app/70 hover:border-primary/45 hover:bg-raised",
+                )}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleCustom(currentQuestion)}
+                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12.5px] text-fg"
+                >
+                  <span
+                    className={cn(
+                      "flex h-4 w-4 shrink-0 items-center justify-center border text-[10px] font-mono",
+                      currentQuestion.multi_select ? "rounded" : "rounded-full",
+                      currentDraft.useCustom
+                        ? "border-primary bg-primary text-primary-fg"
+                        : "border-line-strong bg-raised text-fg-subtle",
+                    )}
+                  >
+                    {currentDraft.useCustom ? <Check size={10} /> : "+"}
+                  </span>
+                  <span>{isZh ? "其他（自定义输入）" : "Other (custom answer)"}</span>
+                </button>
+                {currentDraft.useCustom && (
+                  <div className="px-3 pb-2.5">
+                    <input
+                      autoFocus
+                      value={currentDraft.custom}
+                      onChange={(e) =>
+                        updateDraft(currentQuestion.id, (prev) => ({
+                          ...prev,
+                          useCustom: true,
+                          custom: e.target.value,
+                        }))
+                      }
+                      placeholder={isZh ? "请输入你的自定义方案…" : "Type your custom answer…"}
+                      className="w-full rounded-lg border border-line-strong bg-app px-2.5 py-1.5 text-[12px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Single-question mode: always show supplementary note + explicit Confirm button */}
+          {!isMulti && (
+            <div className="mt-3 space-y-2 border-t border-line/70 pt-2.5">
+              <textarea
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && allAnswered) {
+                    e.preventDefault();
+                    submitAll();
+                  }
+                }}
+                rows={2}
+                placeholder={
+                  isZh
+                    ? "补充说明（可选）：附加参数约束、特殊要求或备注…"
+                    : "Additional notes (optional)…"
+                }
+                className="w-full resize-none rounded-xl border border-line-strong/80 bg-app px-3 py-2 text-[12px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-[11px] text-fg-subtle">
+                  {allAnswered
+                    ? isZh
+                      ? "确认无误后点击提交（Ctrl+Enter）"
+                      : "Click confirm to submit (Ctrl+Enter)"
+                    : isZh
+                      ? "请先选择一项方案或填写自定义回答"
+                      : "Select an option to continue"}
+                </span>
+                <button
+                  type="button"
+                  disabled={!allAnswered}
+                  onClick={submitAll}
+                  className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Check size={13} />
+                  {isZh ? "确认提交" : "Confirm & Submit"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Multi-question mode footer navigation */}
+          {isMulti && (
+            <div className="mt-3 flex items-center justify-between gap-2 border-t border-line/70 pt-2.5">
+              <button
+                type="button"
+                disabled={step === 0}
+                onClick={() => setStep((s) => Math.max(0, s - 1))}
+                className="flex items-center gap-1 rounded-xl border border-line-strong px-3 py-1.5 text-[12px] text-fg-secondary transition hover:bg-raised disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ArrowLeft size={13} />
+                {isZh ? "上一题" : "Prev"}
+              </button>
+              <span className="text-[11px] text-fg-subtle">
+                {isZh ? `已选 ${answeredCount} / ${questions.length} 题` : `${answeredCount}/${questions.length} answered`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setStep((s) => Math.min(confirmStep, s + 1))}
+                className="flex items-center gap-1 rounded-xl bg-primary px-3.5 py-1.5 text-[12px] font-medium text-primary-fg transition hover:bg-primary-hover"
+              >
+                {step === questions.length - 1
+                  ? isZh ? "去确认" : "Review"
+                  : isZh ? "下一题" : "Next"}
+                <ArrowRight size={13} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Multi-question final confirmation + supplementary note step */}
+      {isMulti && step === confirmStep && (
+        <div className="space-y-2.5">
+          <div className="max-h-40 space-y-1.5 overflow-y-auto pr-0.5">
+            {questions.map((q, idx) => {
+              const d = drafts[q.id];
+              const done = isQuestionAnswered(d);
+              return (
+                <button
+                  key={q.id}
+                  type="button"
+                  onClick={() => setStep(idx)}
+                  className={cn(
+                    "flex w-full items-start gap-2 rounded-xl border px-3 py-2 text-left text-[12px] transition hover:bg-raised",
+                    done
+                      ? "border-line-strong/80 bg-app/60"
+                      : "border-warning/40 bg-warning/[0.06]",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium",
+                      done ? "bg-success/15 text-success" : "bg-warning/20 text-warning",
+                    )}
+                  >
+                    Q{idx + 1}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11.5px] text-fg-muted">{q.question}</div>
+                    <div
+                      className={cn(
+                        "mt-0.5 text-[12px] font-medium",
+                        done ? "text-fg" : "text-warning",
+                      )}
+                    >
+                      {formatQuestionAnswerSummary(d, isZh)}
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-[10.5px] text-fg-subtle">
+                    {isZh ? "修改" : "Edit"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <textarea
+            autoFocus
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && allAnswered) {
+                e.preventDefault();
+                submitAll();
+              }
+            }}
+            rows={2}
+            placeholder={
+              isZh
+                ? "补充说明（可选）：统一补充约束条件、优先级或额外要求…"
+                : "Additional notes for all answers (optional)…"
+            }
+            className="w-full resize-none rounded-xl border border-line-strong/80 bg-app px-3 py-2 text-[12px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
+          />
+
+          <div className="flex items-center justify-between gap-2 border-t border-line/70 pt-2">
+            <button
+              type="button"
+              onClick={() => setStep(questions.length - 1)}
+              className="flex items-center gap-1 rounded-xl border border-line-strong px-3 py-1.5 text-[12px] text-fg-secondary transition hover:bg-raised"
+            >
+              <ArrowLeft size={13} />
+              {isZh ? "返回" : "Back"}
+            </button>
+            <span className="truncate text-[11px] text-fg-subtle">
+              {allAnswered
+                ? isZh
+                  ? "Ctrl+Enter 快速确认"
+                  : "Ctrl+Enter to submit"
+                : isZh
+                  ? `还有 ${questions.length - answeredCount} 题未选择`
+                  : `${questions.length - answeredCount} unanswered`}
+            </span>
+            <button
+              type="button"
+              disabled={!allAnswered}
+              onClick={submitAll}
+              className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Check size={13} />
+              {isZh ? "确认并提交" : "Confirm & Submit"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function DialogModal({
   dialog,
@@ -19,14 +501,16 @@ export function DialogModal({
   const { locale } = useI18n();
   const isZh = locale === "zh-CN";
   const [collapsed, setCollapsed] = useState(false);
+  const batch = useMemo(() => parseAskUserBatch(dialog), [dialog]);
   const [value, setValue] = useState(
-    dialog.method === "editor" ? (dialog.prefill ?? "") : "",
+    dialog.method === "editor" && !batch ? (dialog.prefill ?? "") : "",
   );
+  const titleText = batch?.title || dialog.title || (isZh ? "Agent 决策请求" : "Agent request");
 
   return (
     <div
       role="region"
-      aria-label={dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
+      aria-label={titleText}
       className="fade-up mb-2.5 overflow-hidden rounded-2xl border border-primary/40 bg-panel shadow-lg"
     >
       <div className="flex items-center gap-2 border-b border-line/80 bg-primary/[0.06] px-3.5 py-2.5">
@@ -34,6 +518,11 @@ export function DialogModal({
         <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10.5px] font-medium text-primary">
           {isZh ? "待你拍板" : "Input needed"}
         </span>
+        {batch && batch.questions.length > 1 && (
+          <span className="shrink-0 rounded-md bg-raised px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle">
+            {isZh ? `${batch.questions.length} 题` : `${batch.questions.length} Qs`}
+          </span>
+        )}
         {totalCount > 1 && (
           <span className="shrink-0 rounded-md bg-raised px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle">
             1/{totalCount}
@@ -43,9 +532,9 @@ export function DialogModal({
           type="button"
           onClick={() => setCollapsed((c) => !c)}
           className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold text-fg hover:text-primary"
-          title={dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
+          title={titleText}
         >
-          {dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
+          {titleText}
         </button>
         <button
           type="button"
@@ -65,7 +554,16 @@ export function DialogModal({
         </button>
       </div>
 
-      {!collapsed && (
+      {!collapsed && batch && (
+        <AskUserBatchBody
+          dialogId={dialog.id}
+          batch={batch}
+          isZh={isZh}
+          onAnswer={onAnswer}
+        />
+      )}
+
+      {!collapsed && !batch && (
         <div className="px-3.5 py-3">
           {dialog.message && (
             <p className="mb-2.5 whitespace-pre-wrap text-[12px] leading-relaxed text-fg-muted">

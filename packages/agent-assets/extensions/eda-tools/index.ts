@@ -211,44 +211,215 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 7. Interactive user decision dialog via Pi RPC native ctx.ui.select / ctx.ui.input
+  // 7. Interactive user decision card (supports single or multiple questions + final confirmation & notes)
+  const CUSTOM_OPTION_RE = /^(其他|其它|other)\s*([（(].*[）)])?$/i;
+
   pi.registerTool({
     name: "ask_user",
     label: "请求用户决策",
     description:
-      "当发现上游计划冲突、芯片停产/无封装、引脚不一致或需要用户拍板关键设计取舍时，直接弹出交互选项框请用户决策（不绕回主会话转述）。",
+      "当发现上游计划冲突、芯片停产/无封装、引脚不一致或需要用户拍板关键设计取舍时，弹出非阻塞决策卡片请用户拍板（支持一次提出多个问题，支持单选/多选，并在最后由用户补充说明后统一确认提交）。有多个待决问题时请务必用 questions 数组一次提出，不要把多个问题混在同一个选项列表里。",
     parameters: Type.Object({
-      title: Type.String({ description: "决策弹窗标题，简明扼要说明冲突或问题" }),
-      options: Type.Array(Type.String(), {
-        minItems: 1,
-        description: "供用户点选的候选方案列表（每项简述方案及影响）",
-      }),
+      title: Type.Optional(
+        Type.String({
+          description: "整体决策卡片标题（例如 'QSD_LO 页 3 个关键设计点拍板'）；单题模式时作为问题标题",
+        }),
+      ),
+      questions: Type.Optional(
+        Type.Array(
+          Type.Object({
+            id: Type.Optional(Type.String({ description: "可选问题标识，如 q1 / adc_domain" })),
+            question: Type.String({ description: "具体问题描述" }),
+            options: Type.Array(Type.String(), {
+              minItems: 1,
+              description: "该问题的候选方案列表（系统会自动提供自定义输入与最终补充说明，无需手写“其他”）",
+            }),
+            multi_select: Type.Optional(
+              Type.Boolean({ description: "是否允许多选，默认 false（单选）" }),
+            ),
+            allow_custom: Type.Optional(
+              Type.Boolean({ description: "是否允许自定义输入，默认 true" }),
+            ),
+          }),
+          {
+            minItems: 1,
+            description: "一次提出 1 个或多个问题（推荐使用）",
+          },
+        ),
+      ),
+      options: Type.Optional(
+        Type.Array(Type.String(), {
+          minItems: 1,
+          description: "单题兼容字段：未传 questions 时，配合 title 提供候选方案列表",
+        }),
+      ),
+      multi_select: Type.Optional(
+        Type.Boolean({ description: "单题兼容字段：是否允许多选，默认 false" }),
+      ),
       allow_custom: Type.Optional(
-        Type.Boolean({ description: "是否允许用户输入自定义方案，默认 true" }),
+        Type.Boolean({ description: "单题兼容字段：是否允许自定义输入，默认 true" }),
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (!ctx.hasUI) {
         return asTextResult(
-          { ok: false, error: "当前会话无交互 UI，请在回复文本中直接向用户列出选项等待回复。" },
+          { ok: false, error: "当前会话无交互 UI，请在回复文本中直接向用户列出问题与选项等待回复。" },
           true,
         );
       }
-      const CUSTOM_LABEL = "其他（自定义输入...）";
-      const list =
-        params.allow_custom === false ? params.options : [...params.options, CUSTOM_LABEL];
-      const selected = await ctx.ui.select(params.title, list);
-      if (selected === undefined) {
-        return asTextResult({ ok: true, cancelled: true, answer: null });
-      }
-      if (selected === CUSTOM_LABEL) {
-        const custom = await ctx.ui.input(params.title, "请输入你的决定或修改要求...");
-        if (custom === undefined) {
-          return asTextResult({ ok: true, cancelled: true, answer: null });
+
+      type NormalizedQuestion = {
+        id: string;
+        question: string;
+        options: string[];
+        multi_select: boolean;
+        allow_custom: boolean;
+      };
+
+      const cleanOptions = (rawOpts: string[]) => {
+        const filtered = rawOpts.map((o) => o.trim()).filter((o) => o && !CUSTOM_OPTION_RE.test(o));
+        return filtered.length > 0 ? filtered : rawOpts.map((o) => o.trim()).filter(Boolean);
+      };
+
+      const questions: NormalizedQuestion[] = [];
+      if (Array.isArray(params.questions) && params.questions.length > 0) {
+        params.questions.forEach((q, idx) => {
+          const opts = cleanOptions(q.options ?? []);
+          if (!q.question?.trim() || opts.length === 0) return;
+          questions.push({
+            id: q.id?.trim() || `q${idx + 1}`,
+            question: q.question.trim(),
+            options: opts,
+            multi_select: Boolean(q.multi_select),
+            allow_custom: q.allow_custom !== false,
+          });
+        });
+      } else if (Array.isArray(params.options) && params.options.length > 0) {
+        const opts = cleanOptions(params.options);
+        if (opts.length > 0) {
+          questions.push({
+            id: "q1",
+            question: params.title?.trim() || "请确认以下方案",
+            options: opts,
+            multi_select: Boolean(params.multi_select),
+            allow_custom: params.allow_custom !== false,
+          });
         }
-        return asTextResult({ ok: true, cancelled: false, custom: true, answer: custom });
       }
-      return asTextResult({ ok: true, cancelled: false, custom: false, answer: selected });
+
+      if (questions.length === 0) {
+        return asTextResult(
+          { ok: false, error: "ask_user 参数无效：请提供非空的 questions 数组或 title + options。" },
+          true,
+        );
+      }
+
+      const cardTitle =
+        params.title?.trim() ||
+        (questions.length === 1 ? questions[0].question : `有 ${questions.length} 个问题需要你拍板`);
+
+      // Pinion UI structured multi-question + confirmation card via ctx.ui.editor
+      if (process.env.EDA_ASK_USER_BATCH === "1") {
+        const payload = JSON.stringify({
+          __eda_ask_user_v1: true,
+          title: cardTitle,
+          questions,
+        });
+        const raw = await ctx.ui.editor(cardTitle, payload);
+        if (raw === undefined) {
+          return asTextResult({
+            ok: true,
+            cancelled: true,
+            answers: [],
+            answer: null,
+            note: "",
+          });
+        }
+        try {
+          const parsed = JSON.parse(raw) as {
+            answers?: Array<{
+              id: string;
+              question: string;
+              selected: string[];
+              custom?: string;
+            }>;
+            note?: string;
+          };
+          const answers = Array.isArray(parsed.answers) ? parsed.answers : [];
+          const note = typeof parsed.note === "string" ? parsed.note.trim() : "";
+
+          if (questions.length === 1 && answers.length === 1) {
+            const first = answers[0];
+            const values = [...(first.selected ?? []), ...(first.custom ? [first.custom] : [])];
+            return asTextResult({
+              ok: true,
+              cancelled: false,
+              custom: Boolean(first.custom),
+              answer: questions[0].multi_select ? values : (values[0] ?? ""),
+              answers,
+              ...(note ? { note } : {}),
+            });
+          }
+
+          return asTextResult({
+            ok: true,
+            cancelled: false,
+            answers,
+            ...(note ? { note } : {}),
+          });
+        } catch {
+          return asTextResult({
+            ok: true,
+            cancelled: false,
+            answer: raw,
+            answers: [{ id: questions[0].id, question: questions[0].question, selected: [], custom: raw }],
+          });
+        }
+      }
+
+      // Fallback for plain TUI/CLI without Pinion UI: sequential select + optional note
+      const CUSTOM_LABEL = "其他（自定义输入...）";
+      const answers: Array<{ id: string; question: string; selected: string[]; custom?: string }> = [];
+      for (let i = 0; i < questions.length; i++) {
+        const q = questions[i];
+        const prefix = questions.length > 1 ? `[${i + 1}/${questions.length}] ` : "";
+        const list = q.allow_custom ? [...q.options, CUSTOM_LABEL] : q.options;
+        const selected = await ctx.ui.select(`${prefix}${q.question}`, list);
+        if (selected === undefined) {
+          return asTextResult({ ok: true, cancelled: true, answers, answer: null });
+        }
+        if (selected === CUSTOM_LABEL) {
+          const custom = await ctx.ui.input(`${prefix}${q.question}`, "请输入你的决定或修改要求...");
+          if (custom === undefined) {
+            return asTextResult({ ok: true, cancelled: true, answers, answer: null });
+          }
+          answers.push({ id: q.id, question: q.question, selected: [], custom });
+        } else {
+          answers.push({ id: q.id, question: q.question, selected: [selected] });
+        }
+      }
+
+      const noteInput = await ctx.ui.input("补充说明（可选，直接回车跳过）", "补充额外约束、参数要求或备注...");
+      const note = typeof noteInput === "string" ? noteInput.trim() : "";
+
+      if (questions.length === 1) {
+        const first = answers[0];
+        return asTextResult({
+          ok: true,
+          cancelled: false,
+          custom: Boolean(first.custom),
+          answer: first.custom ?? first.selected[0] ?? "",
+          answers,
+          ...(note ? { note } : {}),
+        });
+      }
+
+      return asTextResult({
+        ok: true,
+        cancelled: false,
+        answers,
+        ...(note ? { note } : {}),
+      });
     },
   });
 }
