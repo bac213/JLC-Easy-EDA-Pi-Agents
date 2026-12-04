@@ -362,7 +362,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             region_box: params.region_box,
             notes: params.notes,
           },
-          45000,
+          180000,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -442,7 +442,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             flags: params.flags,
             ports: params.ports,
           },
-          45000,
+          180000,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },

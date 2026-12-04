@@ -266,17 +266,22 @@ export async function placeSchematicComponents(
         continue;
       }
 
-      // Set designator and optional value override
-      const modifyProps: Record<string, unknown> = {};
-      if (ref) modifyProps.designator = ref;
-      if (spec.value?.trim()) {
-        modifyProps.otherProperty = { Value: spec.value.trim() };
+      // Set designator and optional value override in separate calls to avoid EasyEDA cmdKey quirk
+      if (ref) {
+        await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { designator: ref }], 8000);
       }
-      if (Object.keys(modifyProps).length > 0) {
-        await bridge.callEda('sch_PrimitiveComponent.modify', [pid, modifyProps], 8000);
+      if (spec.value?.trim()) {
+        try {
+          await bridge.callEda(
+            'sch_PrimitiveComponent.modify',
+            [pid, { otherProperty: { Value: spec.value.trim() } }],
+            8000,
+          );
+        } catch {
+          // Non-fatal: some connectors/ICs do not expose editable Value attribute
+        }
       }
 
-      const pins = await fetchPinsForPrimitive(bridge, pid, ref);
       placed.push({
         ref: ref || str(created?.designator) || pid,
         ...(lcsc ? { lcsc } : {}),
@@ -285,12 +290,20 @@ export async function placeSchematicComponents(
         y,
         rotation,
         ...(dnp ? { dnp: true } : {}),
-        pins: pins.map(formatCompactPin),
+        pins: [],
       });
     } catch (err) {
       errors.push(`${ref || lcsc}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+
+  // Batch-read pins in parallel after placement to cut total latency in half
+  await Promise.all(
+    placed.map(async (item) => {
+      const pins = await fetchPinsForPrimitive(bridge, item.primitive_id, item.ref);
+      item.pins = pins.map(formatCompactPin);
+    }),
+  );
 
   let regionRectId: string | undefined;
   let regionTitleId: string | undefined;
