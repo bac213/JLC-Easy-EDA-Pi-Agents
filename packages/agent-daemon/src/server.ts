@@ -813,8 +813,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const body = await readJsonBody();
         const lcscId = typeof body.lcsc_id === 'string' ? body.lcsc_id : '';
+        const pdfUrl = typeof body.pdf_url === 'string' ? body.pdf_url : undefined;
         const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
-        const result = await fetchDatasheet(cwd, lcscId);
+        const result = await fetchDatasheet(cwd, lcscId, pdfUrl);
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });

@@ -606,23 +606,29 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 4. Fetch official PDF datasheet by C-number with TOC/key-section page hints (selection & general)
+  // 4. Fetch official PDF datasheet by C-number or direct PDF URL with TOC/key-section page hints (selection & general)
   if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "fetch_datasheet",
       label: "下载芯片 PDF 手册与目录导航",
       description:
-        "根据立创 C 编号（如 C47773）下载官方 PDF 数据手册到 .eda-agent/datasheets/，并自动提取总页数、目录大纲与关键章节页码（Pinout/极限参数/电气特性/典型应用），方便直接按页码用 pdf-reader 精读或看原图。",
+        "根据立创 C 编号（如 C47773）或原厂 PDF 直链（pdf_url）下载官方 PDF 数据手册到 .eda-agent/datasheets/，并自动提取总页数、目录大纲与关键章节页码（Pinout/极限参数/电气特性/典型应用），供 mcp__pdf_reader__read / inspect 直接按页精读或看原图。",
       parameters: Type.Object({
         lcsc_id: Type.String({
-          description: "立创商城商品 C 编号，例如 C47773",
+          description: "立创商城商品 C 编号（如 C47773）；若传了 pdf_url，也可填芯片型号名用于本地命名（如 TPS61023）",
         }),
+        pdf_url: Type.Optional(
+          Type.String({
+            description: "可选：原厂 PDF 直链（当立创未提供手册或需要下载 TI/ST 等官网手册时传入）",
+          }),
+        ),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const result = (await postJson(
           "/api/parts/datasheet",
           {
             lcsc_id: params.lcsc_id,
+            pdf_url: params.pdf_url,
             cwd: ctx.cwd,
           },
           35000,

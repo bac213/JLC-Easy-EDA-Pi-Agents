@@ -713,10 +713,14 @@ async function extractPdfNavigation(localPath: string): Promise<{
 export async function fetchDatasheet(
   projectDir: string,
   rawLcscId: string,
+  explicitPdfUrl?: string,
 ): Promise<FetchDatasheetResult> {
-  const lcscId = normalizeLcscId(rawLcscId);
-  if (!LCSC_ID_RE.test(lcscId)) {
-    return { ok: false, lcsc_id: lcscId, error: `无效的立创 C 编号: ${rawLcscId}` };
+  const hasExplicitUrl = Boolean(explicitPdfUrl && /^https?:\/\//i.test(explicitPdfUrl.trim()));
+  const lcscId = hasExplicitUrl
+    ? rawLcscId.trim().replace(/[^a-zA-Z0-9._-]+/g, '_') || 'datasheet'
+    : normalizeLcscId(rawLcscId);
+  if (!hasExplicitUrl && !LCSC_ID_RE.test(lcscId)) {
+    return { ok: false, lcsc_id: lcscId, error: `无效的立创 C 编号: ${rawLcscId}（如要下载原厂直链 PDF 请传入 pdf_url）` };
   }
 
   const outDir = path.join(projectDir, '.eda-agent', 'datasheets');
@@ -738,23 +742,27 @@ export async function fetchDatasheet(
   }
 
   if (!cached) {
-    const detail = await fetchLcscDetail(lcscId);
-    const pdfUrl =
-      detail && typeof detail.pdfUrl === 'string' && detail.pdfUrl.trim()
-        ? detail.pdfUrl.trim()
-        : null;
+    let pdfUrl: string | null = hasExplicitUrl ? explicitPdfUrl!.trim() : null;
+    if (!pdfUrl) {
+      const detail = await fetchLcscDetail(lcscId);
+      pdfUrl =
+        detail && typeof detail.pdfUrl === 'string' && detail.pdfUrl.trim()
+          ? detail.pdfUrl.trim()
+          : null;
+    }
 
     if (!pdfUrl) {
       return {
         ok: false,
         lcsc_id: lcscId,
-        error: `立创商品 ${lcscId} 未提供官方 PDF 数据手册链接`,
+        error: `立创商品 ${lcscId} 未提供官方 PDF 数据手册链接（可通过 web_search 找到原厂 PDF 直链后传入 pdf_url 下载）`,
       };
     }
 
     try {
       const res = await fetch(pdfUrl, {
         signal: AbortSignal.timeout(25000),
+        redirect: 'follow',
         headers: { 'User-Agent': 'Mozilla/5.0' },
       });
       if (!res.ok) {
@@ -777,7 +785,7 @@ export async function fetchDatasheet(
 
   const nav = await extractPdfNavigation(localPath);
   const nextStepHint =
-    '请按 key_sections/outline 页码定向调用 pdf-reader 的 read(source, pages) 读参数表，或对 Pinout/典型应用电路页调用 inspect(sources=[...], sample_pages=[页码], include_image=true) 直接看原图核验引脚。';
+    '请按 key_sections/outline 页码定向调用 mcp__pdf_reader__read(source, pages) 读参数表，或对 Pinout/典型应用电路页调用 mcp__pdf_reader__inspect(sources=[...], sample_pages=[页码], include_image=true) 直接看原图核验引脚。';
 
   return {
     ok: true,

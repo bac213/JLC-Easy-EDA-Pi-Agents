@@ -474,13 +474,99 @@ async function fetchPageWithOpenWebSearch(
   }
 }
 
+async function fetchPageDirectFallback(
+  url: string,
+  maxChars: number,
+): Promise<WebPageFetchResult> {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return { url, ok: false, source: 'direct', error: '禁止抓取本地/内网地址' };
+    }
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(12000),
+      redirect: 'follow',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+        Accept: 'text/markdown,text/plain,text/html;q=0.9,*/*;q=0.8',
+      },
+    });
+    if (!res.ok) {
+      return { url, ok: false, source: 'direct', error: `HTTP ${res.status}` };
+    }
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/pdf')) {
+      return {
+        url,
+        ok: false,
+        source: 'direct',
+        error: '该链接是 PDF 二进制文件，请直接调用 fetch_datasheet(pdf_url=...) 下载后用 pdf_reader 工具按页精读',
+      };
+    }
+    const raw = await res.text();
+    let extracted = raw;
+    let title: string | undefined;
+    if (ct.includes('html') || /^\s*<!doctype\s+html|<html[\s>]/i.test(raw)) {
+      const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
+      if (m) title = cleanText(m[1], 160);
+      extracted = raw
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+        .replace(/<\/(p|div|li|tr|h[1-6]|br)>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>');
+    }
+    const { text, truncated } = cleanMarkdown(extracted, maxChars);
+    return {
+      url,
+      ok: Boolean(text),
+      source: 'direct',
+      ...(title ? { title } : {}),
+      content: text,
+      truncated,
+      ...(!text ? { error: '未能提取到有效正文' } : {}),
+    };
+  } catch (err) {
+    return {
+      url,
+      ok: false,
+      source: 'direct',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function fetchWebPage(url: string, maxChars = DEFAULT_MAX_CONTENT_CHARS): Promise<WebPageFetchResult> {
   const dsKey = resolveDeepSeekApiKey();
   if (dsKey) {
     const dsRes = await fetchDeepSeekPage(dsKey, url, maxChars);
     if (dsRes.ok) return dsRes;
   }
-  return fetchPageWithOpenWebSearch(url, maxChars);
+  const owsRes = await Promise.race([
+    fetchPageWithOpenWebSearch(url, maxChars),
+    new Promise<WebPageFetchResult>((resolve) =>
+      setTimeout(
+        () => resolve({ url, ok: false, source: 'open-websearch', error: 'open-websearch fetch timed out' }),
+        12000,
+      ),
+    ),
+  ]);
+  if (owsRes.ok) return owsRes;
+  const directRes = await fetchPageDirectFallback(url, maxChars);
+  return directRes.ok ? directRes : owsRes;
 }
 
 function dedupeResults(items: WebSearchResult[], limit: number): WebSearchResult[] {

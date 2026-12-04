@@ -115,7 +115,7 @@ export function buildRoleSpawnConfig(
     args.push("--extension", "builtin:mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},search_parts,fetch_datasheet,web_search,submit_artifact,ask_user,mcp__pdf-reader__*`,
+      `read,${EDA_READ_TOOLS},search_parts,fetch_datasheet,web_search,submit_artifact,ask_user,mcp__pdf_reader__*`,
     );
   } else if (role === "script") {
     args.push("--no-mcp");
