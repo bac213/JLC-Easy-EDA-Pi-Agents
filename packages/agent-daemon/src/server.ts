@@ -23,6 +23,7 @@ import {
   getProjectOverview,
   getSchematicPageSummary,
   queryNetlist,
+  runDrcCheck,
 } from './tools/edaInspectService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
 import { readPlanFiles, savePlanFiles, submitModuleArtifact } from './tools/workflowService.js';
@@ -565,6 +566,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             Array.isArray(body.args) ? body.args : [],
             Number(body.timeoutMs) || 12000,
           );
+          if (method === 'sch_Drc.check' && typeof data === 'boolean') {
+            sendJson(200, {
+              ok: true,
+              status: data ? '通过' : '不通过',
+              passed: data,
+              hint: '如需具体错误/警告明细与页名映射，请直接调用 eda_drc_check。',
+            });
+            return;
+          }
           const serialized = JSON.stringify(data) ?? '';
           const MAX_RAW_CHARS = 32_000;
           if (serialized.length > MAX_RAW_CHARS) {
@@ -617,10 +627,18 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
             nets: Array.isArray(body.nets) ? body.nets.map(String) : undefined,
             search: typeof body.search === 'string' ? body.search : undefined,
+            detail: body.detail === 'full' ? 'full' : 'compact',
             include_neighbors: body.include_neighbors !== false,
             include_auto_nets: body.include_auto_nets === true,
             limit: typeof body.limit === 'number' ? body.limit : undefined,
             refresh: body.refresh === true,
+          });
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/inspect/drc') {
+          const result = await runDrcCheck(bridge, {
+            strict: body.strict === true,
           });
           sendJson(200, result);
           return;

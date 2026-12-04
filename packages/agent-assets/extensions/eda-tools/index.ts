@@ -76,25 +76,30 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_netlist_query",
     label: "全工程跨页网表查询",
     description:
-      "基于嘉立创 EDA 真实网表进行跨页查询（无需用户手动切换原理图页！）。可按位号（designators）、网络名（nets，支持模糊匹配）、器件型号/关键词（search，也可搜 'DNP'）精准查到每个引脚的真实连接网络与对端引脚；不加入BOM/不转PCB的预留冗余器件会自动标注 [DNP] 与 dnp:true。不传参数时返回全工程命名网络概览。",
+      "基于嘉立创 EDA 真实网表进行跨页查询（无需切页），按页分组并区分主动器件与阻容以兼顾可读性与上下文效率。支持按位号（designators）、网络名（nets，一次查多条网络时自动计算网络间是否独立及跨接器件 net_relations）、型号/关键词（search，也可搜 'DNP'）检索；默认紧凑视图 detail='compact'，需要展开全部阻容引脚号时传 detail='full'。",
     parameters: Type.Object({
       designators: Type.Optional(
         Type.Array(Type.String(), {
-          description: "按位号精确查询器件 BOM 与全部引脚连接，例如 ['U3', 'U6', 'Q1']",
+          description: "按位号精确查询器件所在页、BOM 与紧凑引脚连接，例如 ['U16', 'U14']",
         }),
       ),
       nets: Type.Optional(
         Type.Array(Type.String(), {
-          description: "按网络名（精确或子串匹配）查询该网络上挂接的全部引脚，例如 ['A3V3', 'QSD_BIAS', 'CLK']",
+          description: "按网络名（精确或子串）查询按页分组的引脚及多网络间跨接关系，例如 ['D3V3', 'CORE_3V3', 'CORE_1V8']",
         }),
       ),
       search: Type.Optional(
         Type.String({
-          description: "按型号/立创编号/描述/封装在全工程所有原理图页中检索器件及引脚连接，例如 'ADC' 或 'MS5351'",
+          description: "按型号/立创编号/描述/封装在当前原理图全部页中检索器件及引脚连接，例如 'ADC' 或 'DNP'",
+        }),
+      ),
+      detail: Type.Optional(
+        Type.Union([Type.Literal("compact"), Type.Literal("full")], {
+          description: "输出详略度：'compact'（默认，按页分组并折叠常规阻容，直观省 token）或 'full'（逐脚展开全部阻容）",
         }),
       ),
       include_neighbors: Type.Optional(
-        Type.Boolean({ description: "查器件引脚时是否附带同网络对端引脚（1-hop 邻接），默认 true" }),
+        Type.Boolean({ description: "查器件引脚时是否附带同网络对端摘要，默认 true" }),
       ),
       include_auto_nets: Type.Optional(
         Type.Boolean({ description: "总览模式是否包含 $1Nxxx 自动网络名，默认 false" }),
@@ -113,6 +118,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           designators: params.designators,
           nets: params.nets,
           search: params.search,
+          detail: params.detail,
           include_neighbors: params.include_neighbors,
           include_auto_nets: params.include_auto_nets,
           limit: params.limit,
@@ -151,12 +157,33 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
+  // 0E. Unambiguous schematic DRC check with page-name mapped error/warning details
+  pi.registerTool({
+    name: "eda_drc_check",
+    label: "原理图 DRC 检查",
+    description:
+      "执行嘉立创 EDA 原理图 DRC 电气规则检查，直接明确返回「通过」或「不通过」及每一条错误/警告的规则名、所在原理图页名与器件/网络名（避免底层 sch_Drc.check 返回布尔值产生歧义）。",
+    parameters: Type.Object({
+      strict: Type.Optional(
+        Type.Boolean({ description: "是否启用严格模式（警告也视为不通过），默认 false" }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const result = (await postJson(
+        "/api/eda/inspect/drc",
+        { strict: params.strict === true },
+        25000,
+      )) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
+
   // 1. Low-level read-only EDA bridge query (escape hatch for advanced APIs)
   pi.registerTool({
     name: "eda_query",
     label: "EDA 底层只读 RPC",
     description:
-      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。日常查工程/原理图/网表/引脚请优先使用 eda_project_overview、eda_schematic_summary、eda_netlist_query、eda_component_pins。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_Pcb.getAllPcbsInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_Drc.check([false,false])、lib_Device.getByLcscIds([['Cxxxx']])。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort。",
+      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。日常查工程/原理图/网表/引脚/DRC 请优先使用 eda_project_overview、eda_schematic_summary、eda_netlist_query、eda_component_pins、eda_drc_check。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_Pcb.getAllPcbsInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、lib_Device.getByLcscIds([['Cxxxx']])。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort。",
     parameters: Type.Object({
       method: Type.String({
         description: "合法 EDA API 方法路径（不含前缀 eda.），例如 sch_Drc.check 或 lib_Device.getByLcscIds",

@@ -97,7 +97,7 @@ export function buildRoleSpawnConfig(roleInput: string | null | undefined, cwd: 
   }
 
   const EDA_READ_TOOLS =
-    "eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query";
+    "eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_drc_check,eda_query";
 
   // Strict per-role tool allowlist + MCP isolation (keep `read` so Pi injects <skills>)
   if (role === "orchestrator") {

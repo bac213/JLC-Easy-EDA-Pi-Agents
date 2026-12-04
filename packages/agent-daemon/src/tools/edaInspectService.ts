@@ -11,30 +11,73 @@ interface NetlistComponentEntry {
   pinInfoMap?: Record<string, NetlistPinInfo>;
 }
 
+interface ParsedComponent {
+  uniqueId: string;
+  designator: string;
+  sheetIndex: number | null;
+  part: string;
+  value: string;
+  lcsc: string;
+  footprint: string;
+  manufacturer: string;
+  description: string;
+  datasheet: string;
+  addIntoBom: boolean;
+  addIntoPcb: boolean;
+  dnp: boolean;
+  populateStatus?: string;
+  isSimplePassive: boolean;
+  pins: Array<{ number: string; name: string; net: string }>;
+}
+
+interface ParsedNetPin {
+  designator: string;
+  pin: string;
+  pinName: string;
+  dnp: boolean;
+  sheetIndex: number | null;
+  isSimplePassive: boolean;
+}
+
 interface ParsedNetlist {
   fetchedAt: number;
   projectId: string;
-  components: Array<{
-    uniqueId: string;
-    designator: string;
-    part: string;
-    value: string;
-    lcsc: string;
-    footprint: string;
-    manufacturer: string;
-    description: string;
-    datasheet: string;
-    addIntoBom: boolean;
-    addIntoPcb: boolean;
-    dnp: boolean;
-    populateStatus?: string;
-    pins: Array<{ number: string; name: string; net: string }>;
-  }>;
-  nets: Map<string, Array<{ designator: string; pin: string; pinName: string; dnp: boolean }>>;
+  schematicName: string | null;
+  schematicPages: string[];
+  otherSchematics: string[];
+  components: ParsedComponent[];
+  nets: Map<string, ParsedNetPin[]>;
 }
 
 const NETLIST_CACHE_TTL_MS = 5000;
 let netlistCache: ParsedNetlist | null = null;
+/** Persisted across queries: projectId -> (Channel ID sheet index -> real page name) */
+const sheetIndexCache = new Map<string, Map<number, string>>();
+
+function getSheetMap(projectId: string): Map<number, string> {
+  const key = projectId || '__default__';
+  let map = sheetIndexCache.get(key);
+  if (!map) {
+    map = new Map<number, string>();
+    sheetIndexCache.set(key, map);
+  }
+  return map;
+}
+
+function parseSheetIndexFromChannelId(channelId: string): number | null {
+  const m = /^\$(\d+)[IN]/i.exec(channelId.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function resolveSheetLabel(projectId: string, sheetIndex: number | null): string {
+  if (sheetIndex == null) return 'UnknownSheet';
+  return getSheetMap(projectId).get(sheetIndex) ?? `Sheet#$${sheetIndex}`;
+}
+
+const SIMPLE_PASSIVE_RE = /^(R|C|L|FB)\d+/i;
+const GROUND_OR_HUGE_RAIL_RE = /^(GND|AGND|DGND|PGND|SGND|VSS|AVSS|DVSS|EARTH|PE)$/i;
 
 function str(v: unknown): string {
   return typeof v === 'string' ? v.trim() : v == null ? '' : String(v).trim();
@@ -90,30 +133,143 @@ function resolveDisplayPart(props: Record<string, string>): { part: string; valu
   return { part, value: val || (cleanName && cleanName !== part ? cleanName : '') };
 }
 
+async function learnSheetMappings(
+  bridge: EdaBridge,
+  projectId: string,
+  components: ParsedComponent[],
+  pageUuidToName: Map<string, string>,
+): Promise<void> {
+  const sheetMap = getSheetMap(projectId);
+  const desToSheet = new Map<string, number>();
+  for (const c of components) {
+    if (c.sheetIndex != null) desToSheet.set(c.designator.toUpperCase(), c.sheetIndex);
+  }
+
+  const [curPageRes, curCompsRes, drcRes] = await Promise.allSettled([
+    bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 4000),
+    bridge.callEda('sch_PrimitiveComponent.getAll', [], 6000),
+    bridge.callEda('sch_Drc.check', [false, false, true], 8000),
+  ]);
+
+  // Source 1: Learn current active page's sheetIndex via designator majority vote
+  if (
+    curPageRes.status === 'fulfilled' &&
+    curPageRes.value &&
+    typeof curPageRes.value === 'object' &&
+    curCompsRes.status === 'fulfilled' &&
+    Array.isArray(curCompsRes.value)
+  ) {
+    const pageName = str((curPageRes.value as Record<string, unknown>).name);
+    if (pageName) {
+      const votes = new Map<number, number>();
+      for (const c of curCompsRes.value as Array<Record<string, unknown>>) {
+        if (str(c.componentType) !== 'part') continue;
+        const idx = desToSheet.get(str(c.designator).toUpperCase());
+        if (idx != null) votes.set(idx, (votes.get(idx) ?? 0) + 1);
+      }
+      let bestIdx: number | null = null;
+      let bestCount = 0;
+      for (const [idx, cnt] of votes.entries()) {
+        if (cnt > bestCount) {
+          bestIdx = idx;
+          bestCount = cnt;
+        }
+      }
+      if (bestIdx != null && bestCount >= 1) {
+        sheetMap.set(bestIdx, pageName);
+      }
+    }
+  }
+
+  // Source 2: Learn additional sheets from DRC verbose output (`sheet` UUID + `$<k>I` / `$<k>N`)
+  if (drcRes.status === 'fulfilled' && Array.isArray(drcRes.value)) {
+    for (const item of drcRes.value as Array<Record<string, unknown>>) {
+      const prims = Array.isArray(item.primitives)
+        ? (item.primitives as Array<Record<string, unknown>>)
+        : [];
+      for (const p of prims) {
+        const sheetUuid = str(p.sheet);
+        const pageName = pageUuidToName.get(sheetUuid);
+        if (!pageName) continue;
+        const rawName = str(p.name);
+        const m = /\$(\d+)[IN]/i.exec(rawName);
+        if (m) {
+          const idx = Number(m[1]);
+          if (Number.isFinite(idx) && !sheetMap.has(idx)) {
+            sheetMap.set(idx, pageName);
+          }
+        }
+      }
+    }
+  }
+}
+
 async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<ParsedNetlist> {
   if (!force && netlistCache && Date.now() - netlistCache.fetchedAt < NETLIST_CACHE_TTL_MS) {
     return netlistCache;
   }
 
-  const raw = await bridge.callEda('sch_Netlist.getNetlist', [], 20000);
-  if (typeof raw !== 'string' || !raw.trim()) {
+  const [rawRes, curSchRes, allSchRes] = await Promise.allSettled([
+    bridge.callEda('sch_Netlist.getNetlist', [], 20000),
+    bridge.callEda('dmt_Schematic.getCurrentSchematicInfo', [], 5000),
+    bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 5000),
+  ]);
+
+  if (rawRes.status === 'rejected' || typeof rawRes.value !== 'string' || !rawRes.value.trim()) {
     throw new Error('无法获取原理图网表（请确认当前已打开原理图工程）');
   }
 
-  const doc = JSON.parse(raw) as {
+  const doc = JSON.parse(rawRes.value) as {
     projectId?: string;
     components?: Record<string, NetlistComponentEntry>;
   };
 
-  const components: ParsedNetlist['components'] = [];
-  const nets = new Map<
-    string,
-    Array<{ designator: string; pin: string; pinName: string; dnp: boolean }>
-  >();
+  const pageUuidToName = new Map<string, string>();
+  let schematicName: string | null = null;
+  let currentSchUuid = '';
+  const schematicPages: string[] = [];
+  if (curSchRes.status === 'fulfilled' && curSchRes.value && typeof curSchRes.value === 'object') {
+    const cs = curSchRes.value as Record<string, unknown>;
+    currentSchUuid = str(cs.uuid);
+    schematicName = str(cs.name) || null;
+    const pages = Array.isArray(cs.page) ? (cs.page as Array<Record<string, unknown>>) : [];
+    for (const p of pages) {
+      const nm = str(p.name);
+      const u = str(p.uuid);
+      if (nm) schematicPages.push(nm);
+      if (u && nm) pageUuidToName.set(u, nm);
+    }
+  }
+
+  const otherSchematics: string[] = [];
+  if (allSchRes.status === 'fulfilled' && Array.isArray(allSchRes.value)) {
+    for (const s of allSchRes.value as Array<Record<string, unknown>>) {
+      const su = str(s.uuid);
+      const sn = str(s.name);
+      const pages = Array.isArray(s.page) ? (s.page as Array<Record<string, unknown>>) : [];
+      for (const p of pages) {
+        const u = str(p.uuid);
+        const nm = str(p.name);
+        if (u && nm) pageUuidToName.set(u, nm);
+      }
+      if (currentSchUuid && su === currentSchUuid) {
+        if (!schematicName && sn) schematicName = sn;
+        continue;
+      }
+      if (sn) {
+        const pNames = pages.map((p) => str(p.name)).filter(Boolean);
+        otherSchematics.push(pNames.length ? `${sn} (${pNames.join(', ')})` : sn);
+      }
+    }
+  }
+
+  const components: ParsedComponent[] = [];
+  const nets = new Map<string, ParsedNetPin[]>();
 
   for (const [uniqueId, entry] of Object.entries(doc.components ?? {})) {
     const props = entry.props ?? {};
     const designator = str(props['Designator']) || uniqueId;
+    const sheetIndex = parseSheetIndexFromChannelId(str(props['Channel ID']));
     const { part, value } = resolveDisplayPart(props);
     const pop = resolvePopulateFlags(
       props['Add into BOM'],
@@ -128,14 +284,26 @@ async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<Parse
       const pinName = str(p.name);
       const net = str(p.net);
       pins.push({ number: pinNum, name: pinName, net });
-      if (net) {
-        let list = nets.get(net);
-        if (!list) {
-          list = [];
-          nets.set(net, list);
-        }
-        list.push({ designator, pin: pinNum, pinName, dnp: pop.dnp });
+    }
+
+    const isSimplePassive =
+      !pop.dnp && pins.length <= 2 && SIMPLE_PASSIVE_RE.test(designator);
+
+    for (const p of pins) {
+      if (!p.net) continue;
+      let list = nets.get(p.net);
+      if (!list) {
+        list = [];
+        nets.set(p.net, list);
       }
+      list.push({
+        designator,
+        pin: p.number,
+        pinName: p.name,
+        dnp: pop.dnp,
+        sheetIndex,
+        isSimplePassive,
+      });
     }
 
     pins.sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
@@ -143,6 +311,7 @@ async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<Parse
     components.push({
       uniqueId,
       designator,
+      sheetIndex,
       part,
       value,
       lcsc: str(props['Supplier Part']),
@@ -154,15 +323,22 @@ async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<Parse
       addIntoPcb: pop.addIntoPcb,
       dnp: pop.dnp,
       populateStatus: pop.populateStatus,
+      isSimplePassive,
       pins,
     });
   }
 
   components.sort((a, b) => a.designator.localeCompare(b.designator, undefined, { numeric: true }));
 
+  const projectId = str(doc.projectId);
+  await learnSheetMappings(bridge, projectId, components, pageUuidToName);
+
   netlistCache = {
     fetchedAt: Date.now(),
-    projectId: str(doc.projectId),
+    projectId,
+    schematicName,
+    schematicPages,
+    otherSchematics,
     components,
     nets,
   };
@@ -534,6 +710,7 @@ export async function queryNetlist(
     designators?: string[];
     nets?: string[];
     search?: string;
+    detail?: 'compact' | 'full';
     include_neighbors?: boolean;
     include_auto_nets?: boolean;
     limit?: number;
@@ -548,6 +725,7 @@ export async function queryNetlist(
   }
 
   const limit = Math.min(Math.max(5, options.limit ?? 40), 120);
+  const detail = options.detail === 'full' ? 'full' : 'compact';
   const includeNeighbors = options.include_neighbors !== false;
   const includeAuto = options.include_auto_nets === true;
 
@@ -555,23 +733,90 @@ export async function queryNetlist(
   const netFilter = (options.nets ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean);
   const searchLower = (options.search ?? '').trim().toLowerCase();
 
-  const formatNeighbors = (net: string, selfDesignator: string, selfPin: string): string[] => {
-    if (!net) return [];
-    const peers = nl.nets.get(net) ?? [];
-    const out: string[] = [];
-    for (const p of peers) {
-      if (p.designator === selfDesignator && p.pin === selfPin) continue;
-      out.push(formatPinRef(p.designator, p.pin, p.pinName, p.dnp));
-      if (out.length >= 12) {
-        const rest = peers.length - 1 - out.length;
-        if (rest > 0) out.push(`...+${rest} more`);
-        break;
-      }
+  let sawAnyDnp = false;
+  let sawSinglePinNet = false;
+
+  const formatCompactPeers = (net: string, selfDesignator: string, selfPin: string): string => {
+    if (!net) return '';
+    const peers = (nl.nets.get(net) ?? []).filter(
+      (p) => !(p.designator === selfDesignator && p.pin === selfPin),
+    );
+    if (peers.length === 0) return '（网表内无其他引脚）';
+    if (GROUND_OR_HUGE_RAIL_RE.test(net) && peers.length > 8) {
+      return `[${peers.length + 1} pins]`;
     }
-    return out;
+    const active: string[] = [];
+    const passives: string[] = [];
+    for (const p of peers) {
+      if (p.dnp) sawAnyDnp = true;
+      const ref = formatPinRef(p.designator, p.pin, p.pinName, p.dnp);
+      if (p.isSimplePassive) passives.push(ref);
+      else active.push(ref);
+    }
+    const shown: string[] = [];
+    const maxActive = 6;
+    shown.push(...active.slice(0, maxActive));
+    if (active.length > maxActive) shown.push(`+${active.length - maxActive} active`);
+    if (passives.length <= 3) {
+      shown.push(...passives);
+    } else if (passives.length > 0) {
+      shown.push(`+${passives.length} passives`);
+    }
+    return `[${shown.join(', ')}]`;
   };
 
-  let sawAnyDnp = false;
+  const formatNetGroupedByPage = (netName: string, pins: ParsedNetPin[]) => {
+    const byPage = new Map<string, { active: string[]; passives: ParsedNetPin[] }>();
+    for (const p of pins) {
+      if (p.dnp) sawAnyDnp = true;
+      const pageLabel = resolveSheetLabel(nl.projectId, p.sheetIndex);
+      let bucket = byPage.get(pageLabel);
+      if (!bucket) {
+        bucket = { active: [], passives: [] };
+        byPage.set(pageLabel, bucket);
+      }
+      if (detail === 'full' || !p.isSimplePassive) {
+        bucket.active.push(formatPinRef(p.designator, p.pin, p.pinName, p.dnp));
+      } else {
+        bucket.passives.push(p);
+      }
+    }
+
+    const pages = Array.from(byPage.keys());
+    const by_page: Record<string, unknown> = {};
+    for (const [pageLabel, bucket] of byPage.entries()) {
+      if (detail === 'full') {
+        by_page[pageLabel] = bucket.active;
+      } else {
+        const entry: Record<string, unknown> = {};
+        if (bucket.active.length > 0) entry.active = bucket.active;
+        if (bucket.passives.length > 0) {
+          if (bucket.passives.length <= 3) {
+            entry.passives = bucket.passives.map((p) =>
+              formatPinRef(p.designator, p.pin, p.pinName, p.dnp),
+            );
+          } else {
+            const uniqueDes = Array.from(new Set(bucket.passives.map((p) => p.designator)));
+            const preview = uniqueDes.slice(0, 10).join(',');
+            const extra = uniqueDes.length > 10 ? ',…' : '';
+            entry.passives = `${preview}${extra} (${bucket.passives.length} pins)`;
+          }
+        }
+        by_page[pageLabel] = entry;
+      }
+    }
+
+    if (pins.length === 1) sawSinglePinNet = true;
+
+    return {
+      net: netName,
+      pin_count: pins.length,
+      cross_page: pages.length > 1,
+      pages,
+      ...(pins.length === 1 ? { single_pin_in_netlist: true } : {}),
+      by_page,
+    };
+  };
 
   // Mode 1: Query specific designators and/or component search
   const matchedComponents: Array<Record<string, unknown>> = [];
@@ -588,8 +833,33 @@ export async function queryNetlist(
       if (!desHit && !searchHit) continue;
       if (comp.dnp) sawAnyDnp = true;
 
+      const pageLabel = resolveSheetLabel(nl.projectId, comp.sheetIndex);
+      const pinEntries =
+        detail === 'full'
+          ? comp.pins.map((p) => ({
+              pin: p.number,
+              name: p.name,
+              net: p.net || '(NC)',
+              ...(includeNeighbors && p.net
+                ? {
+                    connected_to: (nl.nets.get(p.net) ?? [])
+                      .filter((peer) => !(peer.designator === comp.designator && peer.pin === p.number))
+                      .map((peer) => formatPinRef(peer.designator, peer.pin, peer.pinName, peer.dnp)),
+                  }
+                : {}),
+            }))
+          : comp.pins.map((p) => {
+              const lhs = `${p.number}${p.name ? `(${p.name})` : ''}`;
+              if (!p.net) return `${lhs} -> (NC)`;
+              if (!includeNeighbors) return `${lhs} -> ${p.net}`;
+              const peerCount = (nl.nets.get(p.net)?.length ?? 0);
+              if (peerCount === 1) sawSinglePinNet = true;
+              return `${lhs} -> ${p.net} ${formatCompactPeers(p.net, comp.designator, p.number)}`;
+            });
+
       matchedComponents.push({
         designator: comp.designator,
+        page: pageLabel,
         part: comp.part,
         ...(comp.value && comp.value !== comp.part ? { value: comp.value } : {}),
         ...(comp.lcsc ? { lcsc: comp.lcsc } : {}),
@@ -604,29 +874,16 @@ export async function queryNetlist(
               populate_status: comp.populateStatus,
             }
           : {}),
-        pins: comp.pins.map((p) => {
-          const neighbors = includeNeighbors && p.net ? formatNeighbors(p.net, comp.designator, p.number) : undefined;
-          if (neighbors?.some((n) => n.includes('[DNP]'))) sawAnyDnp = true;
-          return {
-            pin: p.number,
-            name: p.name,
-            net: p.net || '(NC)',
-            ...(neighbors ? { connected_to: neighbors } : {}),
-          };
-        }),
+        pins: pinEntries,
       });
       if (matchedComponents.length >= limit) break;
     }
   }
 
   // Mode 2: Query specific nets (exact or substring match)
-  const matchedNets: Array<{ net: string; pin_count: number; pins: string[] }> = [];
+  const matchedNets: Array<ReturnType<typeof formatNetGroupedByPage>> = [];
   if (netFilter.length > 0) {
-    const scored: Array<{
-      net: string;
-      exact: boolean;
-      pins: Array<{ designator: string; pin: string; pinName: string; dnp: boolean }>;
-    }> = [];
+    const scored: Array<{ net: string; exact: boolean; pins: ParsedNetPin[] }> = [];
     for (const [netName, pins] of nl.nets.entries()) {
       const lower = netName.toLowerCase();
       const exact = netFilter.some((q) => lower === q);
@@ -635,14 +892,75 @@ export async function queryNetlist(
     }
     scored.sort((a, b) => Number(b.exact) - Number(a.exact) || b.pins.length - a.pins.length);
     for (const item of scored.slice(0, limit)) {
-      if (item.pins.some((p) => p.dnp)) sawAnyDnp = true;
-      matchedNets.push({
-        net: item.net,
-        pin_count: item.pins.length,
-        pins: item.pins.map((p) => formatPinRef(p.designator, p.pin, p.pinName, p.dnp)),
-      });
+      matchedNets.push(formatNetGroupedByPage(item.net, item.pins));
     }
   }
+
+  // Compute explicit inter-net bridge & isolation relations when >= 2 nets are queried
+  let netRelations: string[] | undefined;
+  if (matchedNets.length >= 2 && matchedNets.length <= 12) {
+    const queriedSet = new Set(matchedNets.map((n) => n.net));
+    const pairBridges = new Map<string, string[]>();
+    const touchedByBridge = new Set<string>();
+
+    for (const comp of nl.components) {
+      const byNet = new Map<string, string[]>();
+      for (const p of comp.pins) {
+        if (!p.net || !queriedSet.has(p.net)) continue;
+        let arr = byNet.get(p.net);
+        if (!arr) {
+          arr = [];
+          byNet.set(p.net, arr);
+        }
+        arr.push(`${p.number}${p.name ? `(${p.name})` : ''}`);
+      }
+      const touched = Array.from(byNet.keys()).sort();
+      if (touched.length < 2) continue;
+      for (let i = 0; i < touched.length; i++) {
+        for (let j = i + 1; j < touched.length; j++) {
+          const a = touched[i];
+          const b = touched[j];
+          touchedByBridge.add(a);
+          touchedByBridge.add(b);
+          const key = `${a}|||${b}`;
+          let list = pairBridges.get(key);
+          if (!list) {
+            list = [];
+            pairBridges.set(key, list);
+          }
+          const tag = comp.dnp ? '[DNP]' : '';
+          list.push(
+            `${comp.designator}${tag}[${byNet.get(a)!.join(',')}→${a}; ${byNet.get(b)!.join(',')}→${b}]`,
+          );
+        }
+      }
+    }
+
+    const lines: string[] = [];
+    for (const [key, bridges] of pairBridges.entries()) {
+      const [a, b] = key.split('|||');
+      lines.push(
+        `${a} ≠ ${b}（两个独立网络，不直接相连；跨接器件: ${bridges.slice(0, 6).join('、')}${bridges.length > 6 ? ` 等${bridges.length}个` : ''}）`,
+      );
+    }
+    const isolated = matchedNets
+      .map((n) => n.net)
+      .filter((n) => !touchedByBridge.has(n));
+    if (isolated.length > 0) {
+      lines.push(
+        `以下查询网络与其他查询网络之间无任何直接跨接器件（各自独立）: ${isolated.join('、')}`,
+      );
+    }
+    if (lines.length > 0) netRelations = lines;
+  }
+
+  const scopeInfo = {
+    schematic: nl.schematicName ?? 'current_schematic',
+    schematic_pages: nl.schematicPages,
+    ...(nl.otherSchematics.length > 0
+      ? { other_schematics_not_in_this_netlist: nl.otherSchematics }
+      : {}),
+  };
 
   // Mode 3: Default overview when no filters provided
   if (desFilter.length === 0 && netFilter.length === 0 && !searchLower) {
@@ -650,41 +968,141 @@ export async function queryNetlist(
       .filter(([name]) => includeAuto || !name.startsWith('$'))
       .sort((a, b) => b[1].length - a[1].length)
       .slice(0, limit)
-      .map(([net, pins]) => ({
-        net,
-        pin_count: pins.length,
-        sample_pins: pins
-          .slice(0, 8)
-          .map((p) => formatPinRef(p.designator, p.pin, p.pinName, p.dnp)),
-      }));
+      .map(([net, pins]) => {
+        const pageSet = new Set(pins.map((p) => resolveSheetLabel(nl.projectId, p.sheetIndex)));
+        const pages = Array.from(pageSet);
+        const activeSample = pins
+          .filter((p) => !p.isSimplePassive)
+          .slice(0, 6)
+          .map((p) => formatPinRef(p.designator, p.pin, p.pinName, p.dnp));
+        return {
+          net,
+          pin_count: pins.length,
+          cross_page: pages.length > 1,
+          pages,
+          ...(activeSample.length > 0 ? { active_sample: activeSample } : {}),
+        };
+      });
 
     return {
       ok: true,
-      scope: 'entire_project_all_pages',
+      ...scopeInfo,
       total_components: nl.components.length,
       dnp_components: nl.components.filter((c) => c.dnp).length,
       total_nets: nl.nets.size,
       named_nets_shown: namedNets.length,
       named_nets: namedNets,
-      tip: '传 designators（如 ["U3","U6"]）、nets（如 ["QSD_BIAS","A3V3"]）或 search（如 "ADC" 或 "DNP"）即可跨全部原理图页精准查引脚与连线。带 [DNP] 标记的器件默认不贴片（不加入BOM/不转PCB）。',
+      tip: '传 designators（如 ["U16","U14"]）、nets（如 ["D3V3","CORE_3V3","CORE_1V8"]）或 search（如 "LDO" / "DNP"）即可跨页查连接与网络间跨接器件；需要展开全部阻容引脚号时传 detail="full"。',
     };
   }
 
   return {
     ok: true,
-    scope: 'entire_project_all_pages',
+    ...scopeInfo,
     total_components: nl.components.length,
     total_nets: nl.nets.size,
+    ...(netRelations ? { net_relations: netRelations } : {}),
     ...(sawAnyDnp
       ? {
           dnp_note:
-            '注意：带 [DNP] 标记或 dnp:true 的器件设置了「加入BOM=否」或「转到PCB=否」，属于预留焊盘/二选一兼容冗余设计，默认不贴片（等效开路），分析供电短路或信号冲突前请务必结合原理图文字注释确认！',
+            '带 [DNP] 或 dnp:true 的器件设置了「加入BOM=否」或「转到PCB=否」，属于预留焊盘/二选一兼容冗余设计（默认不贴片，等效开路）。',
+        }
+      : {}),
+    ...(sawSinglePinNet
+      ? {
+          single_pin_note:
+            '引脚级网表不含 Netport 符号与核心板/模块内部电源源头；pin_count=1（single_pin_in_netlist）可能是模块对外输出脚或预留端口，不等于悬空故障，请结合 eda_drc_check 或对应页 eda_schematic_summary 核验。',
         }
       : {}),
     ...(desFilter.length > 0 || searchLower
       ? { components_matched: matchedComponents.length, components: matchedComponents }
       : {}),
     ...(netFilter.length > 0 ? { nets_matched: matchedNets.length, nets: matchedNets } : {}),
+  };
+}
+
+export async function runDrcCheck(
+  bridge: EdaBridge,
+  options: { strict?: boolean } = {},
+) {
+  const strict = options.strict === true;
+  const [drcRes, pagesRes] = await Promise.allSettled([
+    bridge.callEda('sch_Drc.check', [strict, false, true], 20000),
+    bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000),
+  ]);
+
+  if (drcRes.status === 'rejected') {
+    return {
+      ok: false,
+      error: `执行原理图 DRC 检查失败: ${drcRes.reason instanceof Error ? drcRes.reason.message : String(drcRes.reason)}`,
+    };
+  }
+
+  const pageMap = new Map<string, string>();
+  if (pagesRes.status === 'fulfilled' && Array.isArray(pagesRes.value)) {
+    for (const p of pagesRes.value as Array<Record<string, unknown>>) {
+      const u = str(p.uuid);
+      const n = str(p.name);
+      const sch = str(p.parentSchematicName);
+      if (u && n) pageMap.set(u, sch ? `${sch}/${n}` : n);
+    }
+  }
+
+  const rawList = Array.isArray(drcRes.value)
+    ? (drcRes.value as Array<Record<string, unknown>>)
+    : [];
+
+  type DrcEntry = {
+    rule: string;
+    count: number;
+    items: Array<{ page?: string; name?: string; primitiveId?: string }>;
+  };
+
+  const errors: DrcEntry[] = [];
+  const warnings: DrcEntry[] = [];
+
+  for (const row of rawList) {
+    const type = str(row.type).toLowerCase();
+    const rule = str(row.rule) || 'UNKNOWN';
+    const rawPrims = Array.isArray(row.primitives)
+      ? (row.primitives as Array<Record<string, unknown>>)
+      : [];
+    const items = rawPrims.slice(0, 30).map((p) => {
+      const sheetUuid = str(p.sheet);
+      const page = pageMap.get(sheetUuid) ?? (sheetUuid || undefined);
+      const name = str(p.name) || undefined;
+      const primitiveId = str(p.primitiveId) || undefined;
+      return {
+        ...(page ? { page } : {}),
+        ...(name ? { name } : {}),
+        ...(primitiveId ? { primitiveId } : {}),
+      };
+    });
+    const entry: DrcEntry = { rule, count: rawPrims.length, items };
+    if (type === 'error') errors.push(entry);
+    else warnings.push(entry);
+  }
+
+  const passed = strict
+    ? errors.length === 0 && warnings.length === 0
+    : errors.length === 0;
+  const status = passed ? '通过' : '不通过';
+  const summary = passed
+    ? warnings.length > 0
+      ? `通过（0 条错误，${warnings.length} 类警告）`
+      : '通过（无错误、无警告）'
+    : `不通过（${errors.length} 类错误，${warnings.length} 类警告）`;
+
+  return {
+    ok: true,
+    status,
+    passed,
+    strict,
+    summary,
+    error_count: errors.length,
+    warning_count: warnings.length,
+    errors,
+    warnings,
   };
 }
 
