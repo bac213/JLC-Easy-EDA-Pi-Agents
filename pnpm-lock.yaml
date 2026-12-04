@@ -188,6 +188,9 @@ importers:
         specifier: ^8.18.0
         version: 8.23.1
     devDependencies:
+      '@jlceda/pro-api-types':
+        specifier: ^0.4.29
+        version: 0.4.29
       '@types/node':
         specifier: ^22.10.0
         version: 22.20.7
@@ -1048,6 +1051,9 @@ packages:
 
   '@isaacs/nonrecursive-glob-match@1.1.0':
     resolution: {integrity: sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==}
+
+  '@jlceda/pro-api-types@0.4.29':
+    resolution: {integrity: sha512-4bGafVHMI2wE1FcklMluT1LO6BI3OB7w/DnpX5CAnvqVlm9HiqirL8BZaT4rFjT2IIs7W58jGRJRfaoHenRCbg==}
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -3541,6 +3547,8 @@ snapshots:
       hono: 4.13.23
 
   '@isaacs/nonrecursive-glob-match@1.1.0': {}
+
+  '@jlceda/pro-api-types@0.4.29': {}
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:

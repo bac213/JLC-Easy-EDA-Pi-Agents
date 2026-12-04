@@ -20,6 +20,7 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@jlceda/pro-api-types": "^0.4.29",
     "@types/node": "^22.10.0",
     "@types/ws": "^8.5.14",
     "tsx": "^4.19.2"

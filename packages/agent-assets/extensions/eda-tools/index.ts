@@ -300,13 +300,219 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
-  // 2. Write EDA canvas mutations (script role ONLY)
+  // 2A. High-level declarative schematic placement (script role ONLY)
+  if (AGENT_ROLE === "script") {
+    pi.registerTool({
+      name: "eda_sch_place",
+      label: "原理图批量放器件与标注",
+      description:
+        "一次批量放置模块器件、设置位号/值/DNP（addIntoBom=false），并可选绘制模块虚线分区框与文字注释。放完自动回读并返回每个器件的 primitive_id 与精确引脚坐标朝向，供下一步 eda_sch_connect 直接按位号.引脚号连线。",
+      parameters: Type.Object({
+        target_page: Type.Optional(
+          Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
+        ),
+        components: Type.Optional(
+          Type.Array(
+            Type.Object({
+              ref: Type.String({ description: "位号，如 U1、C1、R1" }),
+              lcsc: Type.Optional(Type.String({ description: "立创 C 编号（推荐），如 C47773、C1525" })),
+              eda_device_uuid: Type.Optional(Type.String({ description: "立创 EDA 器件 UUID（无 lcsc 时兜底）" })),
+              library_uuid: Type.Optional(Type.String({ description: "可选库 UUID，默认立创系统库" })),
+              x: Type.Number({ description: "X 坐标（10 mil 单位，自动对齐 10 格点）" }),
+              y: Type.Number({ description: "Y 坐标（10 mil 单位，自动对齐 10 格点）" }),
+              rotation: Type.Optional(Type.Number({ description: "旋转角度 0/90/180/270，默认 0" })),
+              mirror: Type.Optional(Type.Boolean({ description: "是否水平镜像，默认 false" })),
+              value: Type.Optional(Type.String({ description: "可选覆盖显示值，如 '100nF' 或 '10k'" })),
+              dnp: Type.Optional(Type.Boolean({ description: "是否不贴片（DNP，addIntoBom=false），默认 false" })),
+              add_into_pcb: Type.Optional(Type.Boolean({ description: "是否转到 PCB，默认 true" })),
+              sub_part: Type.Optional(Type.String({ description: "多单元器件子部件名（可选）" })),
+            }),
+            { description: "要放置的器件清单" },
+          ),
+        ),
+        region_box: Type.Optional(
+          Type.Object({
+            x: Type.Number({ description: "左上角 X" }),
+            y: Type.Number({ description: "左上角 Y" }),
+            width: Type.Number({ description: "宽度" }),
+            height: Type.Number({ description: "高度" }),
+            title: Type.Optional(Type.String({ description: "区域标题，如 'T1 电源模块'" })),
+            color: Type.Optional(Type.String({ description: "边框颜色，默认 '#2563EB'" })),
+          }),
+        ),
+        notes: Type.Optional(
+          Type.Array(
+            Type.Object({
+              x: Type.Number(),
+              y: Type.Number(),
+              text: Type.String(),
+              color: Type.Optional(Type.String()),
+            }),
+            { description: "可选原理图文字注释列表（如 DNP 兼容说明）" },
+          ),
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        const result = (await postJson(
+          "/api/eda/sch/place",
+          {
+            role: AGENT_ROLE,
+            target_page: params.target_page,
+            components: params.components,
+            region_box: params.region_box,
+            notes: params.notes,
+          },
+          45000,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_sch_connect",
+      label: "原理图智能连线与网络旗标",
+      description:
+        "按 '位号.引脚号' 声明式批量连线（自动查精确引脚坐标画正交折线）、挂电源/GND/网络标签（flags，自动按引脚朝向引短线并选正确图标）、挂跨页端口（ports）。无需心算坐标。",
+      parameters: Type.Object({
+        target_page: Type.Optional(
+          Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
+        ),
+        wires: Type.Optional(
+          Type.Array(
+            Type.Object({
+              from: Type.String({ description: "起点：'位号.引脚号'（如 'U1.5'）或坐标 'x,y'" }),
+              to: Type.String({ description: "终点：'位号.引脚号'（如 'C1.1'）或坐标 'x,y'" }),
+              net: Type.Optional(Type.String({ description: "可选导线网络名（自动附带网络标签）" })),
+              style: Type.Optional(
+                Type.Union([Type.Literal("L_HV"), Type.Literal("L_VH"), Type.Literal("direct")], {
+                  description: "折线走向：L_HV 先横后竖、L_VH 先竖后横、direct 直线；留空自动顺引脚方向",
+                }),
+              ),
+            }),
+            { description: "引脚间正交连线清单" },
+          ),
+        ),
+        flags: Type.Optional(
+          Type.Array(
+            Type.Object({
+              pin: Type.String({ description: "目标引脚，如 'U1.2' 或 'C1.2'" }),
+              net: Type.String({ description: "网络名，如 'GND'、'D3V3'、'SPI_SCK'" }),
+              type: Type.Optional(
+                Type.Union(
+                  [
+                    Type.Literal("VCC"),
+                    Type.Literal("GND"),
+                    Type.Literal("AGND"),
+                    Type.Literal("PGND"),
+                    Type.Literal("NET"),
+                  ],
+                  { description: "旗标类型；留空则按网络名自动推断（电源→VCC，地→GND/AGND，普通信号→NET标签）" },
+                ),
+              ),
+              stub: Type.Optional(Type.Number({ description: "引出短导线长度（10 mil 单位），默认 20~30" })),
+              rotation: Type.Optional(Type.Number({ description: "可选旗标旋转角度" })),
+            }),
+            { description: "电源/地/网络标签清单" },
+          ),
+        ),
+        ports: Type.Optional(
+          Type.Array(
+            Type.Object({
+              pin: Type.String({ description: "目标引脚，如 'U1.3'" }),
+              net: Type.String({ description: "端口网络名，如 'EN_3V3'" }),
+              dir: Type.Optional(
+                Type.Union([Type.Literal("IN"), Type.Literal("OUT"), Type.Literal("BI")], {
+                  description: "端口方向：IN / OUT / BI，默认 BI",
+                }),
+              ),
+              stub: Type.Optional(Type.Number({ description: "引出短导线长度，默认 30" })),
+              rotation: Type.Optional(Type.Number({ description: "可选端口旋转角度，默认顺引脚朝向" })),
+            }),
+            { description: "跨页/模块对外端口清单" },
+          ),
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        const result = (await postJson(
+          "/api/eda/sch/connect",
+          {
+            role: AGENT_ROLE,
+            target_page: params.target_page,
+            wires: params.wires,
+            flags: params.flags,
+            ports: params.ports,
+          },
+          45000,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_sch_edit",
+      label: "原理图修改、清理与切页",
+      description:
+        "用于视觉/DRC 自检后的局部返工与页面管理：modify（按位号/ID 移动、旋转、改位号/值/DNP）、delete（按位号或各类图元 ID 精准删除局部重画）、switch_page（切换页）、create_page（新建并命名原理图页）。",
+      parameters: Type.Object({
+        action: Type.Union([
+          Type.Literal("modify"),
+          Type.Literal("delete"),
+          Type.Literal("switch_page"),
+          Type.Literal("create_page"),
+        ]),
+        target_page: Type.Optional(Type.String({ description: "可选目标原理图页" })),
+        page_name: Type.Optional(Type.String({ description: "switch_page / create_page 的目标页名" })),
+        updates: Type.Optional(
+          Type.Array(
+            Type.Object({
+              designator: Type.Optional(Type.String({ description: "当前位号，如 C1" })),
+              primitive_id: Type.Optional(Type.String({ description: "器件 primitiveId（二选一）" })),
+              new_designator: Type.Optional(Type.String({ description: "改名后的新位号" })),
+              x: Type.Optional(Type.Number()),
+              y: Type.Optional(Type.Number()),
+              rotation: Type.Optional(Type.Number()),
+              mirror: Type.Optional(Type.Boolean()),
+              value: Type.Optional(Type.String()),
+              dnp: Type.Optional(Type.Boolean()),
+              add_into_pcb: Type.Optional(Type.Boolean()),
+            }),
+          ),
+        ),
+        designators: Type.Optional(Type.Array(Type.String(), { description: "delete：按位号删除器件" })),
+        primitive_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：按 primitiveId 删除器件/旗标/端口" })),
+        wire_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：删除指定导线 ID" })),
+        text_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：删除指定文本 ID" })),
+        rect_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：删除指定矩形框 ID" })),
+      }),
+      async execute(_toolCallId, params) {
+        const result = (await postJson(
+          "/api/eda/sch/edit",
+          {
+            role: AGENT_ROLE,
+            action: params.action,
+            target_page: params.target_page,
+            page_name: params.page_name,
+            updates: params.updates,
+            designators: params.designators,
+            primitive_ids: params.primitive_ids,
+            wire_ids: params.wire_ids,
+            text_ids: params.text_ids,
+            rect_ids: params.rect_ids,
+          },
+          30000,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 2B. Low-level EDA canvas mutations escape hatch (script role ONLY)
   if (AGENT_ROLE === "script") {
     pi.registerTool({
       name: "eda_mutate",
-      label: "EDA 画布写入",
+      label: "EDA 底层写入（高级兜底）",
       description:
-        "按顺序执行一条或多条嘉立创 EDA 专业版写操作（放置器件、连线、网络标签、属性修改等）。仅脚本角色可用，必须严格遵循锁定的 circuit.yaml。",
+        "底层按顺序执行嘉立创 EDA 专业版写操作。日常放器件/连线/挂旗标/改删图请优先使用 eda_sch_place、eda_sch_connect、eda_sch_edit；仅在特殊高级图元时再用本工具。",
       parameters: Type.Object({
         operations: Type.Array(
           Type.Object({

@@ -26,6 +26,14 @@ import {
   renderSchematicPage,
   runDrcCheck,
 } from './tools/edaInspectService.js';
+import {
+  connectSchematicNets,
+  editSchematicPrimitives,
+  placeSchematicComponents,
+  type ConnectSchematicInput,
+  type EditSchematicInput,
+  type PlaceSchematicInput,
+} from './tools/edaSchematicWriteService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
 import {
@@ -711,6 +719,52 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           sendJson(200, result);
           return;
         }
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath.startsWith('/api/eda/sch/') && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const role = typeof body.role === 'string' ? body.role : '';
+        if (role !== 'script') {
+          sendJson(403, {
+            ok: false,
+            error: `权限拒绝：仅脚本角色 (script) 允许调用原理图写入接口，当前角色=${role || 'unknown'}`,
+          });
+          return;
+        }
+        if (!bridge.getContext().connected) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+          return;
+        }
+        if (urlPath === '/api/eda/sch/place') {
+          const result = await placeSchematicComponents(
+            bridge,
+            body as unknown as PlaceSchematicInput,
+          );
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/sch/connect') {
+          const result = await connectSchematicNets(
+            bridge,
+            body as unknown as ConnectSchematicInput,
+          );
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/sch/edit') {
+          const result = await editSchematicPrimitives(
+            bridge,
+            body as unknown as EditSchematicInput,
+          );
+          sendJson(200, result);
+          return;
+        }
+        sendJson(404, { ok: false, error: `未知原理图写入接口: ${urlPath}` });
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }

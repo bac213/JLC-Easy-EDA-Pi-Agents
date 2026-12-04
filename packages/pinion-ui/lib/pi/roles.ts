@@ -119,7 +119,10 @@ export function buildRoleSpawnConfig(
     );
   } else if (role === "script") {
     args.push("--no-mcp");
-    args.push("--tools", `read,${EDA_READ_TOOLS},eda_mutate,submit_artifact,ask_user`);
+    args.push(
+      "--tools",
+      `read,${EDA_READ_TOOLS},eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+    );
   }
 
   const projCtx = readEdaProjectContext(cwd);
