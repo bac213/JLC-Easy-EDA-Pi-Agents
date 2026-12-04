@@ -1,8 +1,40 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { NextResponse } from "next/server";
-// @ts-expect-error pi-usage-meters ships plain ESM without .d.ts
-import { createUsageLoader } from "pi-usage-meters/extensions/core.js";
+
+type UsageLoaderFn = (ctx: unknown, refresh?: boolean) => Promise<unknown>;
+let cachedLoaderPromise: Promise<UsageLoaderFn> | null = null;
+
+async function getUsageLoader(): Promise<UsageLoaderFn> {
+  if (!cachedLoaderPromise) {
+    cachedLoaderPromise = (async () => {
+      // Load at runtime so Turbopack does not try to bundle pi-usage-meters'
+      // transitive peer dep (@earendil-works/pi-coding-agent -> quickjs-wasi).
+      const corePath = path.join(
+        process.cwd(),
+        "node_modules",
+        "pi-usage-meters",
+        "extensions",
+        "core.js",
+      );
+      const dynamicImport = new Function("u", "return import(u)") as (
+        u: string,
+      ) => Promise<{ createUsageLoader: (opts: unknown) => UsageLoaderFn }>;
+      const mod = await dynamicImport(pathToFileURL(corePath).href);
+      return mod.createUsageLoader({
+        async readCredential(provider: string) {
+          const auth = await readJsonSafe<Record<string, Record<string, unknown>>>(
+            path.join(resolvePiHome(), "auth.json"),
+            {},
+          );
+          return auth[provider] ?? null;
+        },
+      });
+    })();
+  }
+  return cachedLoaderPromise;
+}
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -47,18 +79,9 @@ const ALIAS_PROVIDERS: Record<string, string[]> = {
   "kimi-coding": ["kimi-coding", "kimi-code-plan-cn", "kimi-code-plan-global"],
 };
 
-const loader = createUsageLoader({
-  async readCredential(provider: string) {
-    const auth = await readJsonSafe<Record<string, Record<string, unknown>>>(
-      path.join(resolvePiHome(), "auth.json"),
-      {},
-    );
-    return auth[provider] ?? null;
-  },
-});
-
 export async function GET(req: Request) {
   try {
+    const loader = await getUsageLoader();
     const url = new URL(req.url);
     const refresh = url.searchParams.get("refresh") === "1";
 
