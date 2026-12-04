@@ -120,7 +120,8 @@ export function createSessionService(
     },
 
     async create(input, _ctx = UI_CTX) {
-      const cwd = (input.cwd?.trim() || defaultCwd()).trim();
+      const rawCwd = (input.cwd?.trim() || defaultCwd()).trim();
+      const cwd = rawCwd.replace(/\\/g, "/").replace(/\/+$/, "") || rawCwd;
       if (!(await dirExists(cwd))) {
         throw new ControlError(
           "bad_request",

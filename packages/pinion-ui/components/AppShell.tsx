@@ -233,6 +233,23 @@ function AppShellContent() {
     return () => clearTimeout(t);
   }, [activeId, refresh]);
 
+  // Immediately refresh sidebar when a backend-dispatched subsession appears in live processes.
+  useEffect(() => {
+    const known = new Set(sessions.map((s) => s.id));
+    const hasUnknownLive = Object.keys(processStates).some((id) => !known.has(id));
+    if (hasUnknownLive) {
+      void refresh();
+    }
+  }, [processStates, sessions, refresh]);
+
+  // Lightly keep sidebar session list/previews synced while any agent process is working.
+  useEffect(() => {
+    const anyWorking = Object.values(processStates).some((st) => st === "working");
+    if (!anyWorking) return;
+    const interval = setInterval(() => void refresh(), 4000);
+    return () => clearInterval(interval);
+  }, [processStates, refresh]);
+
   // Cmd/Ctrl+Shift+E toggles the file browser, Cmd/Ctrl+Shift+G the git rail
   // (mirrors VS Code). Opening one swaps the shared right-side slot.
   useEffect(() => {

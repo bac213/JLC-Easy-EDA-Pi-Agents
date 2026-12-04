@@ -193,8 +193,21 @@ export async function POST(req: Request) {
     }>(req);
 
     const action = body.action;
-    const cwd = body.cwd?.trim() || "";
     const parentSessionId = body.parent_session_id?.trim() || null;
+    const rawCwd = body.cwd?.trim() || "";
+    let cwd = rawCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+
+    if (parentSessionId) {
+      const db = await getDb();
+      const parentRow = db
+        .select({ cwd: sessionsTable.cwd })
+        .from(sessionsTable)
+        .where(eq(sessionsTable.id, parentSessionId))
+        .get();
+      if (parentRow?.cwd) {
+        cwd = parentRow.cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+      }
+    }
 
     if (!action) {
       return ok({ ok: false, error: "缺少 action（支持 dispatch / status / message / lock）" }, { status: 400 });

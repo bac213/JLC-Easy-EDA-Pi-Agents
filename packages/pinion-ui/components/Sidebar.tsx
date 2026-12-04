@@ -160,22 +160,25 @@ export function Sidebar({
   }, [activeId]);
 
   const groups = useMemo(() => {
+    const normPath = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
     const needle = q.trim().toLowerCase();
     const matchSession = (s: SessionListItem) =>
       !needle ||
       `${s.name} ${s.cwd} ${s.modelId ?? ""} ${s.preview ?? ""}`.toLowerCase().includes(needle);
-    const byCwd = new Map<string, SessionListItem[]>();
+    const byCwd = new Map<string, { rawCwd: string; items: SessionListItem[] }>();
     for (const s of sessions) {
       if (!matchSession(s)) continue;
-      const list = byCwd.get(s.cwd) ?? [];
-      list.push(s);
-      byCwd.set(s.cwd, list);
+      const key = normPath(s.cwd);
+      const entry = byCwd.get(key) ?? { rawCwd: s.cwd.replace(/\\/g, "/"), items: [] };
+      entry.items.push(s);
+      byCwd.set(key, entry);
     }
     const seen = new Set<string>();
     const out: Array<{ project: ProjectListItem; items: SessionListItem[] }> = [];
     for (const p of projects) {
-      seen.add(p.path);
-      const items = byCwd.get(p.path) ?? [];
+      const key = normPath(p.path);
+      seen.add(key);
+      const items = byCwd.get(key)?.items ?? [];
       const projectHit =
         !!needle && `${p.name} ${p.path}`.toLowerCase().includes(needle);
       if (needle && items.length === 0 && !projectHit) continue;
@@ -183,18 +186,18 @@ export function Sidebar({
       out.push({
         project: p,
         items: projectHit
-          ? sessions.filter((s) => s.cwd === p.path)
+          ? sessions.filter((s) => normPath(s.cwd) === key)
           : items,
       });
     }
     // Safety net: sessions whose folder isn't in the project list (race).
-    for (const [cwd, items] of byCwd) {
-      if (seen.has(cwd) || items.length === 0) continue;
-      const parts = cwd.split("/").filter(Boolean);
+    for (const [key, { rawCwd, items }] of byCwd) {
+      if (seen.has(key) || items.length === 0) continue;
+      const parts = rawCwd.split("/").filter(Boolean);
       out.push({
         project: {
-          path: cwd,
-          name: parts[parts.length - 1] || cwd,
+          path: rawCwd,
+          name: parts[parts.length - 1] || rawCwd,
           pinned: false,
           missing: false,
           sessionCount: items.length,
