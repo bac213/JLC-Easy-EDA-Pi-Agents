@@ -47,7 +47,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_schematic_summary",
     label: "当前原理图页精简清单",
     description:
-      "读取当前打开原理图页的精简结构：器件清单（位号/型号/值/立创C编号/封装/primitiveId，以及 dnp/不加入BOM/不转PCB 标记）、电源与网络标签统计（netflag）、端口符号（netport，已按网络名聚合，标出同页成对互联 same_page_paired 与跨页端口）及原理图文字注释（texts，附带空间邻近器件 nearby_parts）。可选按关键词过滤或附带坐标。",
+      "读取当前打开原理图页的精简结构：器件清单（位号/型号/值/立创C编号/封装/primitiveId，以及 dnp/不加入BOM/不转PCB 标记）、电源与网络标签统计（netflag）、端口符号（netport，已按网络名聚合，标出同页成对互联 same_page_paired 与跨页端口）及原理图文字注释（texts，附带注释中提到的位号 mentioned_designators）。可选按关键词过滤或附带坐标。",
     parameters: Type.Object({
       filter: Type.Optional(
         Type.String({

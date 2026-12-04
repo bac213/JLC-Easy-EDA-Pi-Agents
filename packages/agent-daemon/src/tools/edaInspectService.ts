@@ -346,7 +346,7 @@ export async function getSchematicPageSummary(
   const limit = Math.min(Math.max(10, options.limit ?? 120), 300);
 
   const parts: Array<Record<string, unknown>> = [];
-  const partCoords: Array<{ label: string; x: number; y: number }> = [];
+  const pageDesignatorLabels = new Map<string, string>();
   const dnpParts: string[] = [];
   const netflagCounts = new Map<string, number>();
   const netportMap = new Map<
@@ -383,12 +383,11 @@ export async function getSchematicPageSummary(
         part,
       );
       if (pop.dnp && designator) dnpParts.push(designator);
-      if (designator && typeof c.x === 'number' && typeof c.y === 'number') {
-        partCoords.push({
-          label: `${designator}${pop.dnp ? '[DNP]' : ''}`,
-          x: c.x,
-          y: c.y,
-        });
+      if (designator) {
+        pageDesignatorLabels.set(
+          designator.toUpperCase(),
+          `${designator}${pop.dnp ? '[DNP]' : ''}`,
+        );
       }
 
       if (filterLower) {
@@ -459,24 +458,24 @@ export async function getSchematicPageSummary(
       ...(includeCoords ? { instances: entry.instances } : {}),
     }));
 
+  const DESIGNATOR_TOKEN_RE =
+    /(?<![A-Za-z0-9_])((?:IC|TP|CN|FB|SW|JP|LED|CON|ANT|BAT|BTN|KEY|MIC|SPK|USB|[RCLUQDYTJFKSWPMX])\d{1,4})(?![A-Za-z0-9_])/gi;
+
   const texts = rawTexts
     .map((t) => {
       const content = str(t.content);
       if (!content) return null;
-      let nearby_parts: string[] | undefined;
-      if (typeof t.x === 'number' && typeof t.y === 'number' && partCoords.length > 0) {
-        const tx = t.x;
-        const ty = t.y;
-        const ranked = partCoords
-          .map((p) => ({ label: p.label, dist: Math.hypot(p.x - tx, p.y - ty) }))
-          .sort((a, b) => a.dist - b.dist);
-        const within = ranked.filter((p) => p.dist <= 260).slice(0, 4);
-        const picked = within.length > 0 ? within : ranked.slice(0, 3);
-        nearby_parts = picked.map((p) => p.label);
+      const mentioned: string[] = [];
+      const seen = new Set<string>();
+      for (const m of content.matchAll(DESIGNATOR_TOKEN_RE)) {
+        const token = m[1].toUpperCase();
+        if (seen.has(token)) continue;
+        seen.add(token);
+        mentioned.push(pageDesignatorLabels.get(token) ?? token);
       }
       return {
         content,
-        ...(nearby_parts && nearby_parts.length > 0 ? { nearby_parts } : {}),
+        ...(mentioned.length > 0 ? { mentioned_designators: mentioned } : {}),
         ...(includeCoords ? { x: t.x, y: t.y } : {}),
       };
     })
@@ -508,7 +507,7 @@ export async function getSchematicPageSummary(
       ? {
           dnp_parts_on_page: dnpParts,
           dnp_note:
-            '上述 dnp_parts_on_page 器件设置了「不加入BOM」或「不转PCB」，属于预留焊盘/二选一兼容冗余设计（默认不贴片），请结合 texts 注释及 nearby_parts 判断，切勿误判为电源短路。',
+            '上述 dnp_parts_on_page 器件设置了「不加入BOM」或「不转PCB」，属于预留焊盘/二选一兼容冗余设计（默认不贴片），请结合 texts 注释判断，切勿误判为电源短路。',
         }
       : {}),
     ...(hasSamePagePairedPorts
