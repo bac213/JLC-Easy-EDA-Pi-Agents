@@ -346,9 +346,18 @@ export async function getSchematicPageSummary(
   const limit = Math.min(Math.max(10, options.limit ?? 120), 300);
 
   const parts: Array<Record<string, unknown>> = [];
+  const partCoords: Array<{ label: string; x: number; y: number }> = [];
   const dnpParts: string[] = [];
   const netflagCounts = new Map<string, number>();
-  const netports: Array<{ name: string; direction?: string; x?: number; y?: number }> = [];
+  const netportMap = new Map<
+    string,
+    {
+      name: string;
+      count: number;
+      directions: string[];
+      instances: Array<{ direction?: string; x?: number; y?: number }>;
+    }
+  >();
 
   for (const c of rawComps) {
     const type = str(c.componentType);
@@ -374,6 +383,13 @@ export async function getSchematicPageSummary(
         part,
       );
       if (pop.dnp && designator) dnpParts.push(designator);
+      if (designator && typeof c.x === 'number' && typeof c.y === 'number') {
+        partCoords.push({
+          label: `${designator}${pop.dnp ? '[DNP]' : ''}`,
+          x: c.x,
+          y: c.y,
+        });
+      }
 
       if (filterLower) {
         const hay = `${designator} ${part} ${value} ${lcsc} ${footprint} ${desc} ${pop.dnp ? 'dnp' : ''}`.toLowerCase();
@@ -411,8 +427,14 @@ export async function getSchematicPageSummary(
       if (!net) continue;
       if (filterLower && !net.toLowerCase().includes(filterLower)) continue;
       const dir = str(other['Description']);
-      netports.push({
-        name: net,
+      let entry = netportMap.get(net);
+      if (!entry) {
+        entry = { name: net, count: 0, directions: [], instances: [] };
+        netportMap.set(net, entry);
+      }
+      entry.count++;
+      if (dir && !entry.directions.includes(dir)) entry.directions.push(dir);
+      entry.instances.push({
         ...(dir ? { direction: dir } : {}),
         ...(includeCoords ? { x: Number(c.x), y: Number(c.y) } : {}),
       });
@@ -425,15 +447,44 @@ export async function getSchematicPageSummary(
     }),
   );
 
+  const netports = Array.from(netportMap.values())
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+    .map((entry) => ({
+      name: entry.name,
+      count: entry.count,
+      ...(entry.directions.length > 0 ? { directions: entry.directions } : {}),
+      ...(entry.count >= 2
+        ? { same_page_paired: true }
+        : {}),
+      ...(includeCoords ? { instances: entry.instances } : {}),
+    }));
+
   const texts = rawTexts
-    .map((t) => ({
-      content: str(t.content),
-      ...(includeCoords ? { x: t.x, y: t.y } : {}),
-    }))
-    .filter((t) => t.content);
+    .map((t) => {
+      const content = str(t.content);
+      if (!content) return null;
+      let nearby_parts: string[] | undefined;
+      if (typeof t.x === 'number' && typeof t.y === 'number' && partCoords.length > 0) {
+        const tx = t.x;
+        const ty = t.y;
+        const ranked = partCoords
+          .map((p) => ({ label: p.label, dist: Math.hypot(p.x - tx, p.y - ty) }))
+          .sort((a, b) => a.dist - b.dist);
+        const within = ranked.filter((p) => p.dist <= 260).slice(0, 4);
+        const picked = within.length > 0 ? within : ranked.slice(0, 3);
+        nearby_parts = picked.map((p) => p.label);
+      }
+      return {
+        content,
+        ...(nearby_parts && nearby_parts.length > 0 ? { nearby_parts } : {}),
+        ...(includeCoords ? { x: t.x, y: t.y } : {}),
+      };
+    })
+    .filter((t): t is NonNullable<typeof t> => t !== null);
 
   dnpParts.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
+  const hasSamePagePairedPorts = netports.some((p) => p.same_page_paired);
   const truncated = parts.length > limit;
   return {
     ok: true,
@@ -449,7 +500,7 @@ export async function getSchematicPageSummary(
       parts_returned: Math.min(parts.length, limit),
       dnp_parts_on_page: dnpParts.length,
       netflags_unique: netflagCounts.size,
-      netports: netports.length,
+      netports_unique: netports.length,
       wires: rawWires.length,
       texts: texts.length,
     },
@@ -457,7 +508,13 @@ export async function getSchematicPageSummary(
       ? {
           dnp_parts_on_page: dnpParts,
           dnp_note:
-            '上述 dnp_parts_on_page 器件设置了「不加入BOM」或「不转PCB」，属于预留焊盘/二选一兼容冗余设计（默认不贴片），请结合 texts 注释判断，切勿误判为电源短路。',
+            '上述 dnp_parts_on_page 器件设置了「不加入BOM」或「不转PCB」，属于预留焊盘/二选一兼容冗余设计（默认不贴片），请结合 texts 注释及 nearby_parts 判断，切勿误判为电源短路。',
+        }
+      : {}),
+    ...(hasSamePagePairedPorts
+      ? {
+          netport_note:
+            'netports 中标有 same_page_paired:true 的端口在当前页已成对出现（用于同页局部飞线互联），不一定需要跨到其他原理图页对接。',
         }
       : {}),
     ...(truncated
