@@ -159,6 +159,42 @@ function extractPrices(detail: Record<string, unknown>, compact: boolean): Recor
   return prices;
 }
 
+function extractEdaLcscCode(item: Record<string, unknown>): string {
+  const other =
+    item.otherProperty && typeof item.otherProperty === 'object'
+      ? (item.otherProperty as Record<string, unknown>)
+      : null;
+  const candidates = [
+    item.supplierId,
+    item.lcscId,
+    other?.['Supplier Part'],
+    other?.['LCSC Part'],
+    other?.['SupplierPart'],
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && LCSC_ID_RE.test(c.trim())) {
+      return normalizeLcscId(c);
+    }
+  }
+  return '';
+}
+
+function extractEdaPartClass(item: Record<string, unknown>): {
+  isBasic?: boolean;
+  isPreferred?: boolean;
+} {
+  const other =
+    item.otherProperty && typeof item.otherProperty === 'object'
+      ? (item.otherProperty as Record<string, unknown>)
+      : null;
+  const cls = typeof other?.['JLCPCB Part Class'] === 'string' ? other['JLCPCB Part Class'].toLowerCase() : '';
+  if (!cls) return {};
+  if (cls.includes('basic') || cls.includes('基础')) return { isBasic: true, isPreferred: false };
+  if (cls.includes('prefer') || cls.includes('优选')) return { isBasic: false, isPreferred: true };
+  if (cls.includes('extend') || cls.includes('扩展')) return { isBasic: false, isPreferred: false };
+  return {};
+}
+
 function extractEdaFootprintInfo(item: Record<string, unknown>): {
   hasFootprint: boolean;
   footprintName?: string;
@@ -167,17 +203,26 @@ function extractEdaFootprintInfo(item: Record<string, unknown>): {
     item.footprint && typeof item.footprint === 'object'
       ? (item.footprint as Record<string, unknown>)
       : null;
+  const other =
+    item.otherProperty && typeof item.otherProperty === 'object'
+      ? (item.otherProperty as Record<string, unknown>)
+      : null;
   const footprintUuid =
     (typeof item.footprintUuid === 'string' && item.footprintUuid.trim()) ||
     (typeof fpObj?.uuid === 'string' && fpObj.uuid.trim()) ||
     (typeof item.footprint === 'string' && item.footprint.trim()) ||
+    (typeof other?.['Footprint'] === 'string' && other['Footprint'].trim()) ||
     '';
   const footprintName =
     (typeof item.footprintName === 'string' && item.footprintName.trim()) ||
     (typeof fpObj?.name === 'string' && fpObj.name.trim()) ||
+    (typeof other?.['Supplier Footprint'] === 'string' && other['Supplier Footprint'].trim()) ||
     undefined;
   const hasExplicitField =
-    'footprintUuid' in item || 'footprint' in item || 'footprintName' in item;
+    'footprintUuid' in item ||
+    'footprint' in item ||
+    'footprintName' in item ||
+    Boolean(other && ('Footprint' in other || 'Supplier Footprint' in other));
   const hasFootprint = hasExplicitField
     ? Boolean(footprintUuid || footprintName)
     : Boolean(typeof item.uuid === 'string' && item.uuid.trim());
@@ -311,11 +356,7 @@ export async function searchParts(
 
     const [edaRes, jlcRes] = await Promise.allSettled([
       edaConnected
-        ? bridge.callEda(
-            'lib_Device.search',
-            [searchQueryWithPkg, undefined, undefined, undefined, edaFetchLimit, 1],
-            7000,
-          )
+        ? bridge.callEda('lib_Device.search', [searchQueryWithPkg], 7000)
         : Promise.resolve(null),
       fetch(
         `https://jlcsearch.tscircuit.com/api/search?q=${encodeURIComponent(searchQueryWithPkg)}&limit=${jlcFetchLimit}`,
@@ -324,16 +365,13 @@ export async function searchParts(
     ]);
 
     if (edaRes.status === 'fulfilled' && Array.isArray(edaRes.value)) {
-      for (const item of edaRes.value as Array<Record<string, unknown>>) {
-        const rawCode =
-          (typeof item.supplierId === 'string' && item.supplierId) ||
-          (typeof item.lcscId === 'string' && item.lcscId) ||
-          '';
-        if (!rawCode || !LCSC_ID_RE.test(rawCode.trim())) continue;
-        const code = normalizeLcscId(rawCode);
+      for (const item of (edaRes.value as Array<Record<string, unknown>>).slice(0, edaFetchLimit)) {
+        const code = extractEdaLcscCode(item);
+        if (!code) continue;
         const uuid = typeof item.uuid === 'string' ? item.uuid : undefined;
         const libraryUuid = typeof item.libraryUuid === 'string' ? item.libraryUuid : undefined;
         const fpInfo = extractEdaFootprintInfo(item);
+        const clsInfo = extractEdaPartClass(item);
         if (!candidateMap.has(code)) {
           candidateMap.set(code, {
             lcscId: code,
@@ -342,6 +380,9 @@ export async function searchParts(
               (typeof item.name === 'string' && item.name) ||
               undefined,
             package: fpInfo.footprintName,
+            isBasic: clsInfo.isBasic,
+            isPreferred: clsInfo.isPreferred,
+            description: typeof item.description === 'string' ? item.description : undefined,
             edaDeviceUuid: uuid,
             edaLibraryUuid: libraryUuid,
             edaFootprintName: fpInfo.footprintName,
@@ -418,19 +459,19 @@ export async function searchParts(
         const found = await bridge.callEda('lib_Device.getByLcscIds', [missingEda], 7000);
         if (Array.isArray(found)) {
           for (const item of found as Array<Record<string, unknown>>) {
-            const rawCode =
-              (typeof item.supplierId === 'string' && item.supplierId) ||
-              (typeof item.lcscId === 'string' && item.lcscId) ||
-              '';
-            const code = normalizeLcscId(rawCode);
+            const code = extractEdaLcscCode(item);
+            if (!code) continue;
             const seed = candidateMap.get(code);
             if (seed && typeof item.uuid === 'string') {
               const fpInfo = extractEdaFootprintInfo(item);
+              const clsInfo = extractEdaPartClass(item);
               seed.edaDeviceUuid = item.uuid;
               seed.edaLibraryUuid =
                 typeof item.libraryUuid === 'string' ? item.libraryUuid : seed.edaLibraryUuid;
               seed.edaFootprintName = fpInfo.footprintName ?? seed.edaFootprintName;
               seed.hasEdaFootprint = fpInfo.hasFootprint;
+              if (seed.isBasic === undefined && clsInfo.isBasic !== undefined) seed.isBasic = clsInfo.isBasic;
+              if (seed.isPreferred === undefined && clsInfo.isPreferred !== undefined) seed.isPreferred = clsInfo.isPreferred;
             }
           }
         }

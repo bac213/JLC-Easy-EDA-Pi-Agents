@@ -510,6 +510,47 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const WRITE_METHOD_RE =
           /(^|\.)(create|delete|remove|modify|set|add|place|update|clear|move|rotate|paste|import|save|undo|redo|open|close|run)/i;
 
+        const unwrapXmlItem = (val: unknown): unknown => {
+          if (Array.isArray(val)) return val.map(unwrapXmlItem);
+          if (val && typeof val === 'object') {
+            const entries = Object.entries(val as Record<string, unknown>);
+            if (entries.length === 1 && entries[0][0] === 'item') {
+              return unwrapXmlItem(entries[0][1]);
+            }
+            const cleaned: Record<string, unknown> = {};
+            for (const [k, v] of entries) cleaned[k] = unwrapXmlItem(v);
+            return cleaned;
+          }
+          return val;
+        };
+
+        const normalizeRpcArgs = (rpcMethod: string, rawArgs: unknown): unknown[] => {
+          const arr = Array.isArray(rawArgs) ? (unwrapXmlItem(rawArgs) as unknown[]) : [];
+          if (rpcMethod === 'lib_Device.getByLcscIds') {
+            if (arr.length === 0) return [[]];
+            const flat: string[] = [];
+            const collect = (x: unknown) => {
+              if (Array.isArray(x)) x.forEach(collect);
+              else if (typeof x === 'string' && x.trim()) flat.push(x.trim());
+              else if (typeof x === 'number') flat.push(String(x));
+              else if (x && typeof x === 'object') {
+                const rec = x as Record<string, unknown>;
+                const candidate = rec.lcscIds ?? rec.ids ?? rec.lcsc_ids ?? rec.item;
+                if (candidate !== undefined) collect(candidate);
+              }
+            };
+            collect(arr);
+            return [flat];
+          }
+          if (rpcMethod === 'lib_Device.search' && arr.length > 1) {
+            // EasyEDA throws on null optional args; keep only the keyword when optional slots are null
+            if (arr.slice(1).some((v) => v === null || v === undefined)) {
+              return [arr[0]];
+            }
+          }
+          return arr;
+        };
+
         if (mode === 'mutate') {
           if (role !== 'script') {
             sendJson(403, { ok: false, error: `权限拒绝：仅脚本角色 (script) 允许调用 eda_mutate，当前角色=${role || 'unknown'}` });
@@ -534,7 +575,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             try {
               const data = await bridge.callEda(
                 op.method,
-                Array.isArray(op.args) ? op.args : [],
+                normalizeRpcArgs(op.method, op.args),
                 Number(op.timeoutMs) || 15000,
               );
               results.push({ index: i, method: op.method, ok: true, data });
@@ -571,7 +612,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         try {
           const data = await bridge.callEda(
             method,
-            Array.isArray(body.args) ? body.args : [],
+            normalizeRpcArgs(method, body.args),
             Number(body.timeoutMs) || 12000,
           );
           if (method === 'sch_Drc.check' && typeof data === 'boolean') {

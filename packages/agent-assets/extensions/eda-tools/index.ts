@@ -278,7 +278,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_query",
     label: "EDA 底层只读 RPC",
     description:
-      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。日常查工程/原理图/网表/引脚/DRC 请优先使用 eda_project_overview、eda_schematic_summary、eda_netlist_query、eda_component_pins、eda_drc_check。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_Pcb.getAllPcbsInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、lib_Device.getByLcscIds([['Cxxxx']])。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort。",
+      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。查工程/原理图/网表/引脚/DRC 请优先用 eda_project_overview、eda_schematic_summary、eda_netlist_query、eda_component_pins、eda_drc_check；查立创料/封装/eda_device_uuid 请直接用 search_parts(query 或 lcsc_ids)。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_Pcb.getAllPcbsInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort。",
     parameters: Type.Object({
       method: Type.String({
         description: "合法 EDA API 方法路径（不含前缀 eda.），例如 sch_Drc.check 或 lib_Device.getByLcscIds",
