@@ -28,7 +28,13 @@ import {
 } from './tools/edaInspectService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
-import { readPlanFiles, savePlanFiles, submitModuleArtifact } from './tools/workflowService.js';
+import {
+  readModuleArtifactSummary,
+  readPlanFiles,
+  savePlanFiles,
+  setPlanTaskStatus,
+  submitModuleArtifact,
+} from './tools/workflowService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -727,6 +733,51 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const cwd = reqUrl.searchParams.get('cwd') || options.workspaceDir;
         const result = await readPlanFiles(cwd);
         sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/workflow/module' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const cwd = reqUrl.searchParams.get('cwd') || options.workspaceDir;
+        const taskId = reqUrl.searchParams.get('task_id') || '';
+        const result = await readModuleArtifactSummary(cwd, taskId);
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/workflow/task-status' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const taskId = typeof body.task_id === 'string' ? body.task_id : '';
+        const status = typeof body.status === 'string' ? body.status : '';
+        const validStatuses = new Set([
+          'pending',
+          'selecting',
+          'waiting_user',
+          'selection_review',
+          'selection_locked',
+          'scripting',
+          'completed',
+        ]);
+        if (!validStatuses.has(status)) {
+          sendJson(400, { ok: false, error: `无效的任务状态: ${status}` });
+          return;
+        }
+        const result = await setPlanTaskStatus(
+          cwd,
+          taskId,
+          status as Parameters<typeof setPlanTaskStatus>[2],
+        );
+        sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }

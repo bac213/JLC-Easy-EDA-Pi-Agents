@@ -41,8 +41,26 @@ export function NewSessionModal({
   const [touchedCwd, setTouchedCwd] = useState(false);
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
+  const [roleDefaults, setRoleDefaults] = useState<
+    Partial<Record<AgentRole, { provider: string; modelId: string; thinkingLevel?: string }>>
+  >({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/settings/agent-models", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data?.roleModels) {
+          setRoleDefaults(data.roleModels);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // defaultCwd loads async (health check); fill it in unless the user
   // already typed something or a project pre-selected the folder.
@@ -158,25 +176,41 @@ export function NewSessionModal({
               </datalist>
             )}
           </label>
-          <div className="grid grid-cols-2 gap-3">
-            <label className="block">
-              <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.provider")}</span>
-              <input
-                value={provider}
-                onChange={(e) => setProvider(e.target.value)}
-                placeholder="google"
-                className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
-              />
-            </label>
-            <label className="block">
-              <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.model")}</span>
-              <input
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="gemini-2.5-pro"
-                className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
-              />
-            </label>
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block">
+                <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.provider")}</span>
+                <input
+                  value={provider}
+                  onChange={(e) => setProvider(e.target.value)}
+                  placeholder={roleDefaults[agentRole]?.provider || "deepseek / minimax"}
+                  className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.model")}</span>
+                <input
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={roleDefaults[agentRole]?.modelId || (isZh ? "留空用角色默认" : "Role default")}
+                  className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
+                />
+              </label>
+            </div>
+            {roleDefaults[agentRole]?.modelId && !model.trim() && (
+              <div className="text-[11px] text-fg-subtle">
+                {isZh ? "将使用设置中的角色默认模型：" : "Using configured role default: "}
+                <span className="font-mono text-fg-secondary">
+                  {roleDefaults[agentRole]?.provider
+                    ? `${roleDefaults[agentRole]?.provider} / `
+                    : ""}
+                  {roleDefaults[agentRole]?.modelId}
+                  {roleDefaults[agentRole]?.thinkingLevel
+                    ? ` (${roleDefaults[agentRole]?.thinkingLevel})`
+                    : ""}
+                </span>
+              </div>
+            )}
           </div>
           {error && (
             <p className="rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-[12px] text-danger-soft">

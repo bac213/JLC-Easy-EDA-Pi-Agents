@@ -310,3 +310,94 @@ async function updateTaskStatusIfPresent(
   const yamlPath = path.join(projectDir, '.eda-agent', 'plan.yaml');
   await fs.writeFile(yamlPath, stringifyPlanYaml(plan), 'utf8');
 }
+
+export async function setPlanTaskStatus(
+  projectDir: string,
+  taskId: string,
+  nextStatus: PlanYaml['tasks'][number]['status'],
+): Promise<{ ok: boolean; task_id: string; status?: string; error?: string }> {
+  const { plan } = await readPlanFiles(projectDir);
+  if (!plan) {
+    return { ok: false, task_id: taskId, error: '当前项目尚未创建 .eda-agent/plan.yaml' };
+  }
+  const target = plan.tasks.find((t) => t.id === taskId);
+  if (!target) {
+    return { ok: false, task_id: taskId, error: `plan.yaml 中未找到任务 ${taskId}` };
+  }
+  target.status = nextStatus;
+  const yamlPath = path.join(projectDir, '.eda-agent', 'plan.yaml');
+  await fs.writeFile(yamlPath, stringifyPlanYaml(plan), 'utf8');
+  return { ok: true, task_id: taskId, status: nextStatus };
+}
+
+export async function readModuleArtifactSummary(
+  projectDir: string,
+  taskId: string,
+): Promise<{
+  ok: boolean;
+  exists: boolean;
+  circuit_yaml_path?: string;
+  design_md_path?: string;
+  stats?: CircuitValidationReport['stats'];
+  plan_changes?: string[];
+  ports?: string[];
+  error?: string;
+}> {
+  let safeId: string;
+  try {
+    safeId = sanitizeTaskId(taskId);
+  } catch (err) {
+    return { ok: false, exists: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  const modDir = path.join(projectDir, '.eda-agent', 'modules', safeId);
+  const circuitPath = path.join(modDir, 'circuit.yaml');
+  const designPath = path.join(modDir, 'design.md');
+
+  let circuitText: string | null = null;
+  let hasDesignMd = false;
+  try {
+    circuitText = await fs.readFile(circuitPath, 'utf8');
+  } catch {
+    circuitText = null;
+  }
+  try {
+    await fs.access(designPath);
+    hasDesignMd = true;
+  } catch {
+    hasDesignMd = false;
+  }
+
+  if (!circuitText && !hasDesignMd) {
+    return { ok: true, exists: false };
+  }
+
+  if (!circuitText) {
+    return {
+      ok: true,
+      exists: true,
+      design_md_path: designPath.replace(/\\/g, '/'),
+    };
+  }
+
+  try {
+    const parsed = parseCircuitYaml(circuitText);
+    const report = validateCircuitDesign(parsed);
+    return {
+      ok: true,
+      exists: true,
+      circuit_yaml_path: circuitPath.replace(/\\/g, '/'),
+      ...(hasDesignMd ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
+      stats: report.stats,
+      plan_changes: parsed.plan_changes,
+      ports: parsed.ports.map((p) => `${p.name} (${p.dir}${p.spec ? `: ${p.spec}` : ''})`),
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      exists: true,
+      circuit_yaml_path: circuitPath.replace(/\\/g, '/'),
+      ...(hasDesignMd ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
+      error: `circuit.yaml 解析异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}

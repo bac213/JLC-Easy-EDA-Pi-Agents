@@ -48,16 +48,23 @@ export interface RoleSpawnConfig {
   extraEnv: Record<string, string>;
 }
 
-export function buildRoleSpawnConfig(roleInput: string | null | undefined, cwd: string): RoleSpawnConfig {
+export function buildRoleSpawnConfig(
+  roleInput: string | null | undefined,
+  cwd: string,
+  sessionId?: string | null,
+): RoleSpawnConfig {
   const role = normalizeAgentRole(roleInput);
   const piHome = resolvePiHomeDir();
   const extPath = path.join(piHome, "extensions", "eda-tools", "index.ts");
   const daemonUrl = process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620";
+  const pinionUrl = process.env.PINION_UI_URL?.trim() || "http://127.0.0.1:49630";
 
   const extraEnv: Record<string, string> = {
     EDA_AGENT_ROLE: role,
     EDA_DAEMON_URL: daemonUrl,
+    PINION_UI_URL: pinionUrl,
     EDA_ASK_USER_BATCH: "1",
+    ...(sessionId ? { EDA_SESSION_ID: sessionId } : {}),
   };
 
   if (role === "general") {
@@ -102,7 +109,7 @@ export function buildRoleSpawnConfig(roleInput: string | null | undefined, cwd: 
   // Strict per-role tool allowlist + MCP isolation (keep `read` so Pi injects <skills>)
   if (role === "orchestrator") {
     args.push("--no-mcp");
-    args.push("--tools", `read,${EDA_READ_TOOLS},update_plan,ask_user`);
+    args.push("--tools", `read,${EDA_READ_TOOLS},update_plan,subsession,ask_user`);
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
     args.push("--extension", "builtin:mcp");

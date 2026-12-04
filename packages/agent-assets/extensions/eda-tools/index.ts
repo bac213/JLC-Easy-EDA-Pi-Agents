@@ -2,10 +2,27 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const DAEMON_URL = (process.env.EDA_DAEMON_URL || "http://127.0.0.1:49620").replace(/\/+$/, "");
+const PINION_URL = (process.env.PINION_UI_URL || "http://127.0.0.1:49630").replace(/\/+$/, "");
 const AGENT_ROLE = (process.env.EDA_AGENT_ROLE || "general").trim().toLowerCase();
+const CURRENT_SESSION_ID = (process.env.EDA_SESSION_ID || "").trim();
 
 async function postJson(endpoint: string, body: Record<string, unknown>, timeoutMs = 25000): Promise<unknown> {
   const res = await fetch(`${DAEMON_URL}${endpoint}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: res.ok, status: res.status, raw: text };
+  }
+}
+
+async function postPinionJson(endpoint: string, body: Record<string, unknown>, timeoutMs = 25000): Promise<unknown> {
+  const res = await fetch(`${PINION_URL}${endpoint}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -487,6 +504,72 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           plan_yaml: params.plan_yaml,
           plan_md: params.plan_md,
         })) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 5.5 Subsession orchestration: dispatch / status / message / lock (orchestrator & general)
+  if (AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "subsession",
+      label: "子会话派发与门禁验收",
+      description:
+        "主会话一站式管理选型/脚本子会话：dispatch（自动校验 plan.yaml 门禁与依赖、拼装任务边界并按设置中的角色默认模型拉起二级子会话）、status（克制返回各子会话进度与 circuit.yaml 交付回执摘要）、message（给子会话发返工/补充指令）、lock（验收通过后锁定选型 selection_locked，解锁脚本施工与下一选型）。",
+      parameters: Type.Object({
+        action: Type.Union([
+          Type.Literal("dispatch"),
+          Type.Literal("status"),
+          Type.Literal("message"),
+          Type.Literal("lock"),
+        ], {
+          description: "操作类型：dispatch（派发）、status（查进度与回执）、message（发返工/跟进指令）、lock（验收锁定选型）",
+        }),
+        task_id: Type.Optional(
+          Type.String({ description: "dispatch / lock 必填：plan.yaml 中的任务 ID，如 T1-power" }),
+        ),
+        role: Type.Optional(
+          Type.Union([Type.Literal("selection"), Type.Literal("script")], {
+            description: "dispatch 必填：派发角色（selection 选型 / script 脚本施工）",
+          }),
+        ),
+        brief: Type.Optional(
+          Type.String({ description: "dispatch 可选：补充约束、用户偏好或位号起始建议（工具会自动带入 plan.yaml 的范围与依赖）" }),
+        ),
+        target_page: Type.Optional(
+          Type.String({ description: "dispatch(script) 可选：目标原理图页名称，如 CODER_LDO" }),
+        ),
+        session_id: Type.Optional(
+          Type.String({ description: "message 必填：目标子会话 ID（可从 status 获取）" }),
+        ),
+        prompt: Type.Optional(
+          Type.String({ description: "message 必填：发给子会话的返工/补充指令" }),
+        ),
+        provider: Type.Optional(
+          Type.String({ description: "dispatch 可选：临时覆盖角色默认 Provider" }),
+        ),
+        model: Type.Optional(
+          Type.String({ description: "dispatch 可选：临时覆盖角色默认 Model ID" }),
+        ),
+      }),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const result = (await postPinionJson(
+          "/api/eda/subsession",
+          {
+            action: params.action,
+            parent_session_id: CURRENT_SESSION_ID || undefined,
+            cwd: ctx.cwd,
+            task_id: params.task_id,
+            role: params.role,
+            brief: params.brief,
+            target_page: params.target_page,
+            session_id: params.session_id,
+            prompt: params.prompt,
+            provider: params.provider,
+            model: params.model,
+          },
+          30000,
+        )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
     });

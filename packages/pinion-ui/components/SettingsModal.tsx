@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  Bot,
   Check,
   ChevronRight,
   Database,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { LOCALE_OPTIONS, type Locale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { AgentModelsSection } from "./AgentModelsSection";
 import { useI18n } from "./I18nProvider";
 import { useTheme } from "./ThemeProvider";
 import { ThemeSwatch } from "./ThemeMenu";
@@ -78,7 +80,7 @@ const BUILTIN_PROVIDERS: ReadonlyArray<{
   { id: "zai-coding-cn", envVar: "ZAI_CODING_CN_API_KEY" },
 ];
 
-type NavSection = "general" | "models" | "subscriptions";
+type NavSection = "general" | "models" | "agents" | "subscriptions";
 type EditorMode = "builtin" | "catalog" | "custom";
 
 interface CatalogProvider {
@@ -390,6 +392,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               [
                 ["general", isZh ? "通用设置" : "General", Settings],
                 ["models", isZh ? "模型" : "Models", Database],
+                ["agents", isZh ? "Agent 模型" : "Agent Models", Bot],
                 ["subscriptions", isZh ? "订阅账号" : "Subscriptions", KeyRound],
               ] as const
             ).map(([id, label, Icon]) => (
@@ -917,6 +920,11 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                   )}
                 </div>
               </div>
+            )}
+
+            {/* SECTION: AGENT MODELS */}
+            {section === "agents" && (
+              <AgentModelsSection isZh={isZh} onFeedback={showToast} />
             )}
 
             {/* SECTION: SUBSCRIPTIONS (OAUTH) */}

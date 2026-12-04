@@ -15,7 +15,9 @@ import {
 } from "@/lib/db/schema";
 import { dirExists } from "@/lib/files";
 import { defaultCwd } from "@/lib/pi/env";
+import { normalizeAgentRole } from "@/lib/pi/roles";
 import type { PiEvent } from "@/lib/pi/types";
+import { resolveSessionModelForRole } from "./agentRoleModels";
 import { ControlError } from "./errors";
 import type { FileService } from "./files";
 import type { ControlDeps } from "./plane";
@@ -130,18 +132,30 @@ export function createSessionService(
       const now = deps.now();
       const id = nanoid(12);
       const name = input.name?.trim() || "New session";
+      const parentSessionId = input.parentSessionId?.trim() || null;
+      const agentRole = normalizeAgentRole(
+        input.agentRole?.trim() || (parentSessionId ? "selection" : "orchestrator"),
+      );
+      const resolvedModel = resolveSessionModelForRole(
+        db,
+        agentRole,
+        {
+          provider: input.provider,
+          model: input.model,
+          thinkingLevel: input.thinkingLevel,
+        },
+        parentSessionId,
+      );
       db.insert(sessionsTable)
         .values({
           id,
           name,
           cwd,
-          parentSessionId: input.parentSessionId?.trim() || null,
-          agentRole:
-            input.agentRole?.trim() ||
-            (input.parentSessionId?.trim() ? "selection" : "orchestrator"),
-          provider: input.provider?.trim() || null,
-          modelId: input.model?.trim() || null,
-          thinkingLevel: input.thinkingLevel?.trim() || null,
+          parentSessionId,
+          agentRole,
+          provider: resolvedModel.provider,
+          modelId: resolvedModel.modelId,
+          thinkingLevel: resolvedModel.thinkingLevel,
           createdAt: now,
           updatedAt: now,
         })
