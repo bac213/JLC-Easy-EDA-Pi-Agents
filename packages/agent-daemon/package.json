@@ -1,0 +1,26 @@
+{
+  "name": "@eda-pi/agent-daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "eda-pi-agent": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@eda-pi/protocol": "workspace:*",
+    "@sylphx/pdf-reader-mcp": "^8.5.19",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.2"
+  }
+}

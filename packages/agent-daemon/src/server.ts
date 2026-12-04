@@ -1,0 +1,693 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  DAEMON_VERSION,
+  DEFAULT_PORT_END,
+  DEFAULT_PORT_START,
+  EEXT_RELATIVE_PATH,
+  SHELL_VERSION,
+  type StateSnapshotMsg,
+  type UiToDaemonMessage,
+} from '@eda-pi/protocol';
+import { EdaBridge } from './bridge/edaBridge.js';
+import { PiRuntimeManager } from './runtime/piRuntime.js';
+import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
+import { fetchDatasheet, searchParts } from './tools/partsService.js';
+import { readPlanFiles, savePlanFiles, submitModuleArtifact } from './tools/workflowService.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const MIME_MAP: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+export interface DaemonOptions {
+  workspaceDir: string;
+  uiDistDir?: string;
+  piAgentDir?: string;
+  autoOpenBrowser?: boolean;
+}
+
+export function openDefaultBrowser(url: string): void {
+  if (process.platform === 'win32') {
+    spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+  } else if (process.platform === 'darwin') {
+    spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
+
+async function resolveUiDistDir(explicit?: string): Promise<string> {
+  if (explicit) return explicit;
+  // 1. Standalone release layout: release/agent/dist -> ../web-ui
+  const releaseUi = path.resolve(__dirname, '..', 'web-ui');
+  try {
+    await fs.access(path.join(releaseUi, 'index.html'));
+    return releaseUi;
+  } catch {
+    // 2. Monorepo dev layout: packages/agent-daemon/dist -> ../../web-ui/dist
+    return path.resolve(__dirname, '..', '..', 'web-ui', 'dist');
+  }
+}
+
+export async function startDaemon(options: DaemonOptions): Promise<{ port: number }> {
+  const uiDistDir = await resolveUiDistDir(options.uiDistDir);
+  const piAgentDir =
+    options.piAgentDir ??
+    process.env.EDA_PI_HOME ??
+    path.resolve(__dirname, '..', 'pi-home');
+
+  const piRuntime = new PiRuntimeManager({
+    workspaceDir: options.workspaceDir,
+    agentDir: piAgentDir,
+  });
+  await piRuntime.ensureAgentDir();
+
+  const scheduler = new TaskGateScheduler(options.workspaceDir);
+  const uiClients = new Set<WebSocket>();
+
+  const broadcastState = (): void => {
+    const snapshot: StateSnapshotMsg = {
+      type: 'state_snapshot',
+      daemonVersion: DAEMON_VERSION,
+      expectedShellVersion: SHELL_VERSION,
+      needsShellUpdate: bridge.getNeedsShellUpdate(),
+      eextRelativePath: EEXT_RELATIVE_PATH,
+      edaContext: bridge.getContext(),
+      plan: scheduler.getPlan(),
+      sessions: scheduler.getSessions(),
+    };
+    const payload = JSON.stringify(snapshot);
+    for (const client of uiClients) {
+      if (client.readyState === 1) {
+        client.send(payload);
+      }
+    }
+  };
+
+  let boundPort = DEFAULT_PORT_START;
+
+  const getTargetUiUrl = (): string =>
+    process.env.EDA_UI_URL ?? `http://127.0.0.1:${boundPort}/`;
+
+  const workspacesRoot = path.resolve(piAgentDir, '..', 'workspaces');
+  await fs.mkdir(workspacesRoot, { recursive: true });
+
+  type EdaTeamCategory = 'personal' | 'my_team' | 'joined';
+  interface CachedProjectsPayload {
+    ok: boolean;
+    connected: boolean;
+    workspaceName: string | null;
+    currentProjectUuid: string | null;
+    projects: Array<{
+      uuid: string;
+      name: string;
+      shadowPath: string;
+      isCurrent: boolean;
+      teamCategory: EdaTeamCategory;
+      teamName: string;
+      teamUuid?: string;
+    }>;
+    error?: string;
+  }
+
+  let projectsCache: { data: CachedProjectsPayload; fetchedAt: number } | null = null;
+  let projectsInFlight: Promise<CachedProjectsPayload> | null = null;
+  const PROJECTS_CACHE_TTL_MS = 60_000;
+
+  const fetchEdaProjects = async (force = false): Promise<CachedProjectsPayload> => {
+    if (!bridge.getContext().connected) {
+      projectsCache = null;
+      return {
+        ok: true,
+        connected: false,
+        workspaceName: null,
+        currentProjectUuid: null,
+        projects: [],
+      };
+    }
+
+    if (
+      !force &&
+      projectsCache &&
+      Date.now() - projectsCache.fetchedAt < PROJECTS_CACHE_TTL_MS
+    ) {
+      return projectsCache.data;
+    }
+
+    if (projectsInFlight) return projectsInFlight;
+
+    projectsInFlight = (async (): Promise<CachedProjectsPayload> => {
+      try {
+        // Parallelize initial workspace/current/teams queries
+        const [wsRes, curRes, directRes, involvedRes] = await Promise.allSettled([
+          bridge.callEda('dmt_Workspace.getCurrentWorkspaceInfo', [], 5000),
+          bridge.callEda('dmt_Project.getCurrentProjectInfo', [], 5000),
+          bridge.callEda('dmt_Team.getAllTeamsInfo', [], 6000),
+          bridge.callEda('dmt_Team.getAllInvolvedTeamInfo', [], 6000),
+        ]);
+
+        let workspaceName: string | null = null;
+        let workspaceUuid: string | undefined;
+        if (wsRes.status === 'fulfilled' && wsRes.value && typeof wsRes.value === 'object') {
+          const wsInfo = wsRes.value as Record<string, unknown>;
+          if (typeof wsInfo.name === 'string') workspaceName = wsInfo.name;
+          if (typeof wsInfo.uuid === 'string') workspaceUuid = wsInfo.uuid;
+        }
+
+        let currentProjectUuid: string | null = null;
+        let currentProjectName: string | null = null;
+        if (curRes.status === 'fulfilled' && curRes.value && typeof curRes.value === 'object') {
+          const cur = curRes.value as Record<string, unknown>;
+          if (typeof cur.uuid === 'string') {
+            currentProjectUuid = cur.uuid;
+            currentProjectName =
+              typeof cur.friendlyName === 'string'
+                ? cur.friendlyName
+                : typeof cur.name === 'string'
+                  ? cur.name
+                  : cur.uuid;
+          }
+        }
+
+        interface ProjectSeed {
+          uuid: string;
+          teamCategory: EdaTeamCategory;
+          teamName: string;
+          teamUuid?: string;
+        }
+        const projectSeeds = new Map<string, ProjectSeed>();
+
+        const directTeams =
+          directRes.status === 'fulfilled' && Array.isArray(directRes.value)
+            ? (directRes.value as Array<Record<string, unknown>>)
+            : [];
+        const involvedTeams =
+          involvedRes.status === 'fulfilled' && Array.isArray(involvedRes.value)
+            ? (involvedRes.value as Array<Record<string, unknown>>)
+            : [];
+
+        const hasExplicitPersonal = directTeams.some(
+          (t) =>
+            t.isPersonal === true ||
+            t.personal === true ||
+            t.type === 1 ||
+            t.teamType === 'personal',
+        );
+
+        const allTeamTasks: Array<{
+          teamUuid: string;
+          teamName: string;
+          teamCategory: EdaTeamCategory;
+        }> = [];
+
+        directTeams.forEach((team, idx) => {
+          const teamUuid = typeof team.uuid === 'string' ? team.uuid : undefined;
+          if (!teamUuid) return;
+          const teamName =
+            (typeof team.name === 'string' && team.name) ||
+            (typeof team.friendlyName === 'string' && team.friendlyName) ||
+            teamUuid;
+          const teamCategory: EdaTeamCategory = hasExplicitPersonal
+            ? team.isPersonal === true ||
+              team.personal === true ||
+              team.type === 1 ||
+              team.teamType === 'personal'
+              ? 'personal'
+              : 'my_team'
+            : idx === 0
+              ? 'personal'
+              : 'my_team';
+          allTeamTasks.push({ teamUuid, teamName, teamCategory });
+        });
+
+        for (const team of involvedTeams) {
+          const teamUuid = typeof team.uuid === 'string' ? team.uuid : undefined;
+          if (!teamUuid) continue;
+          const teamName =
+            (typeof team.name === 'string' && team.name) ||
+            (typeof team.friendlyName === 'string' && team.friendlyName) ||
+            teamUuid;
+          allTeamTasks.push({ teamUuid, teamName, teamCategory: 'joined' });
+        }
+
+        // Query all teams' project UUIDs in parallel
+        await Promise.allSettled(
+          allTeamTasks.map(async (t) => {
+            const rawUuids = await bridge.callEda(
+              'dmt_Project.getAllProjectsUuid',
+              workspaceUuid ? [t.teamUuid, undefined, workspaceUuid] : [t.teamUuid],
+              8000,
+            );
+            if (Array.isArray(rawUuids)) {
+              for (const u of rawUuids) {
+                if (typeof u === 'string' && !projectSeeds.has(u)) {
+                  projectSeeds.set(u, {
+                    uuid: u,
+                    teamCategory: t.teamCategory,
+                    teamName: t.teamName,
+                    teamUuid: t.teamUuid,
+                  });
+                }
+              }
+            }
+          }),
+        );
+
+        if (currentProjectUuid && !projectSeeds.has(currentProjectUuid)) {
+          projectSeeds.set(currentProjectUuid, {
+            uuid: currentProjectUuid,
+            teamCategory: 'personal',
+            teamName: workspaceName ?? 'Personal',
+          });
+        }
+
+        if (projectSeeds.size === 0) {
+          try {
+            const rawUuids = await bridge.callEda('dmt_Project.getAllProjectsUuid', [], 8000);
+            if (Array.isArray(rawUuids)) {
+              for (const u of rawUuids) {
+                if (typeof u === 'string' && !projectSeeds.has(u)) {
+                  projectSeeds.set(u, {
+                    uuid: u,
+                    teamCategory: 'personal',
+                    teamName: workspaceName ?? 'Personal',
+                  });
+                }
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+
+        const seeds = Array.from(projectSeeds.values()).slice(0, 80);
+        const projects: CachedProjectsPayload['projects'] = [];
+
+        // Fetch project metadata in parallel batches of 16
+        const BATCH_SIZE = 16;
+        for (let i = 0; i < seeds.length; i += BATCH_SIZE) {
+          const batch = seeds.slice(i, i + BATCH_SIZE);
+          const resolved = await Promise.all(
+            batch.map(async (seed) => {
+              const { uuid } = seed;
+              let name =
+                uuid === currentProjectUuid && currentProjectName ? currentProjectName : uuid;
+              try {
+                const info = (await bridge.callEda('dmt_Project.getProjectInfo', [uuid], 4000)) as
+                  | Record<string, unknown>
+                  | undefined;
+                if (info) {
+                  const candidate =
+                    (typeof info.friendlyName === 'string' && info.friendlyName) ||
+                    (typeof info.name === 'string' && info.name);
+                  if (candidate) name = candidate;
+                }
+              } catch {
+                /* keep fallback name */
+              }
+
+              const safeDir = uuid.replace(/[^a-zA-Z0-9_-]/g, '_');
+              const shadowPath = path.join(workspacesRoot, safeDir).replace(/\\/g, '/');
+              await fs.mkdir(shadowPath, { recursive: true });
+              await fs
+                .writeFile(
+                  path.join(shadowPath, '.eda-project.json'),
+                  JSON.stringify(
+                    {
+                      uuid,
+                      name,
+                      teamCategory: seed.teamCategory,
+                      teamName: seed.teamName,
+                      updatedAt: new Date().toISOString(),
+                    },
+                    null,
+                    2,
+                  ),
+                  'utf-8',
+                )
+                .catch(() => {});
+
+              return {
+                uuid,
+                name,
+                shadowPath,
+                isCurrent: uuid === currentProjectUuid,
+                teamCategory: seed.teamCategory,
+                teamName: seed.teamName,
+                teamUuid: seed.teamUuid,
+              };
+            }),
+          );
+          projects.push(...resolved);
+        }
+
+        const payload: CachedProjectsPayload = {
+          ok: true,
+          connected: true,
+          workspaceName,
+          currentProjectUuid,
+          projects,
+        };
+        projectsCache = { data: payload, fetchedAt: Date.now() };
+        return payload;
+      } catch (err) {
+        return {
+          ok: false,
+          connected: bridge.getContext().connected,
+          workspaceName: null,
+          currentProjectUuid: null,
+          error: err instanceof Error ? err.message : String(err),
+          projects: [],
+        };
+      }
+    })();
+
+    try {
+      return await projectsInFlight;
+    } finally {
+      projectsInFlight = null;
+    }
+  };
+
+  let wasEdaConnected = false;
+  const bridge = new EdaBridge(
+    () => {
+      const nowConnected = bridge.getContext().connected;
+      if (nowConnected && !wasEdaConnected) {
+        // Pre-warm project list cache immediately on handshake
+        void fetchEdaProjects(true);
+      } else if (!nowConnected) {
+        projectsCache = null;
+      }
+      wasEdaConnected = nowConnected;
+      broadcastState();
+    },
+    () => {
+      openDefaultBrowser(getTargetUiUrl());
+    },
+  );
+
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url ?? '/').split('?')[0];
+
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (urlPath === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'eda-pi-agent',
+          daemonVersion: DAEMON_VERSION,
+          expectedShellVersion: SHELL_VERSION,
+          piVersion: piRuntime.piVersion,
+          piAgentDir,
+          edaConnected: bridge.getContext().connected,
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === '/api/eda/projects' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      const force = (req.url ?? '').includes('force=1');
+      const payload = await fetchEdaProjects(force);
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    const readJsonBody = async (): Promise<Record<string, unknown>> => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    };
+
+    const sendJson = (status: number, body: unknown): void => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    };
+
+    if (urlPath === '/api/eda/rpc' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const mode = body.mode === 'mutate' ? 'mutate' : 'query';
+        const role = typeof body.role === 'string' ? body.role : '';
+
+        if (!bridge.getContext().connected) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+          return;
+        }
+
+        const WRITE_METHOD_RE =
+          /(^|\.)(create|delete|remove|modify|set|add|place|update|clear|move|rotate|paste|import|save|undo|redo|open|close|run)/i;
+
+        if (mode === 'mutate') {
+          if (role !== 'script') {
+            sendJson(403, { ok: false, error: `权限拒绝：仅脚本角色 (script) 允许调用 eda_mutate，当前角色=${role || 'unknown'}` });
+            return;
+          }
+          const ops = Array.isArray(body.operations)
+            ? (body.operations as Array<{ method?: string; args?: unknown[]; timeoutMs?: number }>)
+            : typeof body.method === 'string'
+              ? [{ method: body.method, args: Array.isArray(body.args) ? body.args : [], timeoutMs: Number(body.timeoutMs) || 15000 }]
+              : [];
+          if (ops.length === 0) {
+            sendJson(400, { ok: false, error: '缺少 operations 或 method 参数' });
+            return;
+          }
+          const results: Array<{ index: number; method: string; ok: boolean; data?: unknown; error?: string }> = [];
+          for (let i = 0; i < ops.length; i++) {
+            const op = ops[i];
+            if (!op.method || typeof op.method !== 'string') {
+              results.push({ index: i, method: '', ok: false, error: '缺少 method' });
+              break;
+            }
+            try {
+              const data = await bridge.callEda(
+                op.method,
+                Array.isArray(op.args) ? op.args : [],
+                Number(op.timeoutMs) || 15000,
+              );
+              results.push({ index: i, method: op.method, ok: true, data });
+            } catch (err) {
+              results.push({
+                index: i,
+                method: op.method,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              sendJson(200, { ok: false, failedAt: i, results });
+              return;
+            }
+          }
+          sendJson(200, { ok: true, results });
+          return;
+        }
+
+        // mode === 'query' (read-only)
+        const method = typeof body.method === 'string' ? body.method.trim() : '';
+        if (!method) {
+          sendJson(400, { ok: false, error: '缺少 method 参数' });
+          return;
+        }
+        const leafMethod = method.includes('.') ? method.slice(method.lastIndexOf('.') + 1) : method;
+        if (WRITE_METHOD_RE.test(leafMethod)) {
+          sendJson(403, { ok: false, error: `只读接口 eda_query 禁止调用写方法: ${method}` });
+          return;
+        }
+        const data = await bridge.callEda(
+          method,
+          Array.isArray(body.args) ? body.args : [],
+          Number(body.timeoutMs) || 12000,
+        );
+        sendJson(200, { ok: true, data });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/parts/search' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const query = typeof body.query === 'string' ? body.query : '';
+        const limit = typeof body.limit === 'number' ? body.limit : 6;
+        const result = await searchParts(bridge, query, limit);
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/parts/datasheet' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const lcscId = typeof body.lcsc_id === 'string' ? body.lcsc_id : '';
+        const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const result = await fetchDatasheet(cwd, lcscId);
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/workflow/plan' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const cwd = reqUrl.searchParams.get('cwd') || options.workspaceDir;
+        const result = await readPlanFiles(cwd);
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/workflow/plan' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const planYaml = typeof body.plan_yaml === 'string' ? body.plan_yaml : '';
+        const planMd = typeof body.plan_md === 'string' ? body.plan_md : undefined;
+        const result = await savePlanFiles(cwd, { plan_yaml: planYaml, plan_md: planMd });
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/workflow/artifact' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const taskId = typeof body.task_id === 'string' ? body.task_id : '';
+        const role =
+          body.role === 'selection' || body.role === 'script' || body.role === 'orchestrator'
+            ? body.role
+            : 'selection';
+        const result = await submitModuleArtifact(cwd, {
+          task_id: taskId,
+          role,
+          circuit_yaml: typeof body.circuit_yaml === 'string' ? body.circuit_yaml : undefined,
+          design_md: typeof body.design_md === 'string' ? body.design_md : undefined,
+          summary: typeof body.summary === 'string' ? body.summary : '',
+        });
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath.startsWith('/api/')) {
+      sendJson(404, { ok: false, error: `Unknown API route: ${req.method} ${urlPath}` });
+      return;
+    }
+
+    // Serve static web-ui bundle
+    const safeRel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+    const filePath = path.join(uiDistDir, safeRel);
+    try {
+      const data = await fs.readFile(filePath);
+      const ext = path.extname(filePath);
+      res.writeHead(200, { 'Content-Type': MIME_MAP[ext] ?? 'application/octet-stream' });
+      res.end(data);
+    } catch {
+      try {
+        const indexData = await fs.readFile(path.join(uiDistDir, 'index.html'));
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(indexData);
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('web-ui not built yet. Run `pnpm build:ui` first.');
+      }
+    }
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    const urlPath = (req.url ?? '/').split('?')[0];
+    if (urlPath !== '/ws/eext' && urlPath !== '/ws/ui') {
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (urlPath === '/ws/eext') {
+        bridge.attachSocket(ws, `http://127.0.0.1:${boundPort}/`);
+        return;
+      }
+
+      uiClients.add(ws);
+      broadcastState();
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(String(raw)) as UiToDaemonMessage;
+          if (msg.type === 'send_message') {
+            scheduler.appendUserMessage(msg.sessionId, msg.content);
+            broadcastState();
+          } else if (msg.type === 'resolve_decision') {
+            scheduler.resolveUserDecision(
+              msg.sessionId,
+              msg.selectedOptionId,
+              msg.customInstruction,
+            );
+            broadcastState();
+          } else if (msg.type === 'approve_selection') {
+            scheduler.approveSelectionAndDispatchScript(msg.taskId);
+            broadcastState();
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      });
+
+      ws.on('close', () => {
+        uiClients.delete(ws);
+      });
+    });
+  });
+
+  const targetPort = Number(process.env.EDA_PORT || DEFAULT_PORT_START);
+  const started = await new Promise<boolean>((resolve) => {
+    server.once('error', () => resolve(false));
+    server.listen(targetPort, '127.0.0.1', () => resolve(true));
+  });
+  if (started) {
+    boundPort = targetPort;
+    const uiUrl = getTargetUiUrl();
+    console.log(`[agent-daemon] Listening on http://127.0.0.1:${targetPort} (UI: ${uiUrl})`);
+    if (options.autoOpenBrowser) {
+      openDefaultBrowser(uiUrl);
+    }
+    return { port: targetPort };
+  }
+
+  throw new Error(`Port ${targetPort} is already in use`);
+}

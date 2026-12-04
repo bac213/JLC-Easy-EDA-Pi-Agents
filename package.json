@@ -1,0 +1,20 @@
+{
+  "name": "eda-pi-agent-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.4.1",
+  "scripts": {
+    "build:protocol": "pnpm --filter @eda-pi/protocol build",
+    "build:eext": "pnpm --filter @eda-pi/eext-shell build",
+    "build:ui": "pnpm --filter @eda-pi/web-ui build",
+    "build:daemon": "pnpm --filter @eda-pi/agent-daemon build",
+    "build": "pnpm build:protocol && pnpm build:eext && pnpm build:ui && pnpm build:daemon",
+    "release": "pnpm run build && node scripts/bundle-release.mjs",
+    "typecheck": "pnpm -r run typecheck",
+    "dev:daemon": "pnpm --filter @eda-pi/agent-daemon dev",
+    "dev:ui": "pnpm --filter @eda-pi/web-ui dev"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

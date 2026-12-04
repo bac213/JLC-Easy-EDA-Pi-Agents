@@ -1,0 +1,158 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { NextResponse } from "next/server";
+// @ts-expect-error pi-usage-meters ships plain ESM without .d.ts
+import { createUsageLoader } from "pi-usage-meters/extensions/core.js";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_RE, "");
+}
+
+function resolvePiHome(): string {
+  const explicit =
+    process.env.PI_CODING_AGENT_DIR?.trim() || process.env.EDA_PI_HOME?.trim();
+  if (explicit) return explicit;
+  return path.resolve(process.cwd(), "..", "..", "release", "agent", "pi-home");
+}
+
+async function readJsonSafe<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    return JSON.parse(await fs.readFile(filePath, "utf-8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+const DEFAULT_BASE_URLS: Record<string, string> = {
+  minimax: "https://api.minimax.io/anthropic",
+  "minimax-cn": "https://api.minimax.cn/anthropic",
+  zai: "https://api.z.ai/api/paas/v4",
+  "zai-coding-cn": "https://open.bigmodel.cn/api/coding/paas/v4",
+  anthropic: "https://api.anthropic.com",
+  "kimi-coding": "https://api.kimi.com/coding",
+  xai: "https://api.x.ai/v1",
+  "openai-codex": "https://chatgpt.com/backend-api",
+};
+
+const ALIAS_PROVIDERS: Record<string, string[]> = {
+  "minimax-cn": ["minimax-cn", "minimax-cn-coding-plan"],
+  minimax: ["minimax", "minimax-coding-plan"],
+  "zai-coding-cn": ["zai-coding-cn", "zhipuai-coding-plan"],
+  zai: ["zai", "zai-coding-plan"],
+  "kimi-coding": ["kimi-coding", "kimi-code-plan-cn", "kimi-code-plan-global"],
+};
+
+const loader = createUsageLoader({
+  async readCredential(provider: string) {
+    const auth = await readJsonSafe<Record<string, Record<string, unknown>>>(
+      path.join(resolvePiHome(), "auth.json"),
+      {},
+    );
+    return auth[provider] ?? null;
+  },
+});
+
+export async function GET(req: Request) {
+  try {
+    const url = new URL(req.url);
+    const refresh = url.searchParams.get("refresh") === "1";
+
+    const piHome = resolvePiHome();
+    const auth = await readJsonSafe<Record<string, Record<string, unknown>>>(
+      path.join(piHome, "auth.json"),
+      {},
+    );
+    const modelsDoc = await readJsonSafe<{
+      providers?: Record<string, { baseUrl?: string; apiKey?: string }>;
+    }>(path.join(piHome, "models.json"), {});
+
+    const resolveKeyFor = (providerId: string): { key: string; source: "OAuth" | "api_key"; baseUrl?: string } | null => {
+      const candidates = ALIAS_PROVIDERS[providerId] ?? [providerId];
+      for (const cid of candidates) {
+        const entry = auth[cid];
+        if (entry) {
+          if (entry.type === "oauth" && typeof entry.access === "string" && entry.access) {
+            return {
+              key: entry.access,
+              source: "OAuth",
+              baseUrl: modelsDoc.providers?.[cid]?.baseUrl ?? DEFAULT_BASE_URLS[providerId],
+            };
+          }
+          if (entry.type === "api_key" && typeof entry.key === "string" && entry.key) {
+            return {
+              key: entry.key,
+              source: "api_key",
+              baseUrl: modelsDoc.providers?.[cid]?.baseUrl ?? DEFAULT_BASE_URLS[providerId],
+            };
+          }
+        }
+        const modelKey = modelsDoc.providers?.[cid]?.apiKey;
+        if (typeof modelKey === "string" && modelKey && !/^[A-Z0-9_]+$/.test(modelKey)) {
+          return {
+            key: modelKey,
+            source: "api_key",
+            baseUrl: modelsDoc.providers?.[cid]?.baseUrl ?? DEFAULT_BASE_URLS[providerId],
+          };
+        }
+      }
+      return null;
+    };
+
+    const ctx = {
+      modelRegistry: {
+        getProvider(providerId: string) {
+          const found = resolveKeyFor(providerId);
+          return {
+            baseUrl:
+              found?.baseUrl ??
+              modelsDoc.providers?.[providerId]?.baseUrl ??
+              DEFAULT_BASE_URLS[providerId],
+          };
+        },
+        async getProviderAuth(providerId: string) {
+          const found = resolveKeyFor(providerId);
+          if (!found) return null;
+          return {
+            source: found.source,
+            auth: { apiKey: found.key },
+          };
+        },
+      },
+    };
+
+    const data = (await loader(ctx, refresh)) as {
+      fetchedAt?: string;
+      blocks?: Array<{
+        name: string;
+        status: string;
+        lines?: string[];
+        hint?: string;
+        detail?: string;
+      }>;
+    };
+
+    const blocks = (data.blocks ?? []).map((b) => ({
+      name: b.name,
+      status: b.status,
+      lines: Array.isArray(b.lines) ? b.lines.map((l) => stripAnsi(l).trim()) : [],
+      hint: b.hint,
+      detail: b.detail,
+    }));
+
+    return NextResponse.json({
+      ok: true,
+      fetchedAt: data.fetchedAt ?? new Date().toISOString(),
+      blocks,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, error: err instanceof Error ? err.message : String(err) },
+      { status: 500 },
+    );
+  }
+}

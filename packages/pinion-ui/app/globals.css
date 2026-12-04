@@ -1,0 +1,385 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/*
+ * Semantic tokens → Tailwind utilities.
+ *
+ * `inline` makes every utility reference the raw `--pinion-*` variable directly,
+ * so switching `[data-theme]` on <html> re-skins the whole app without touching
+ * a single component class. Custom themes (registered at runtime) can override
+ * the raw variables inline — see lib/themes.ts.
+ */
+@theme inline {
+  --color-app: var(--pinion-app);
+  --color-panel: var(--pinion-panel);
+  --color-raised: var(--pinion-raised);
+  --color-active: var(--pinion-active);
+
+  --color-line: var(--pinion-line);
+  --color-line-strong: var(--pinion-line-strong);
+  --color-line-focus: var(--pinion-line-focus);
+
+  --color-fg: var(--pinion-fg);
+  --color-fg-secondary: var(--pinion-fg-secondary);
+  --color-fg-muted: var(--pinion-fg-muted);
+  --color-fg-subtle: var(--pinion-fg-subtle);
+  --color-fg-faint: var(--pinion-fg-faint);
+
+  --color-primary: var(--pinion-primary);
+  --color-primary-fg: var(--pinion-primary-fg);
+  --color-primary-hover: var(--pinion-primary-hover);
+
+  --color-accent: var(--pinion-accent);
+  --color-accent-2: var(--pinion-accent-2);
+  --color-info: var(--pinion-info);
+  --color-success: var(--pinion-success);
+  --color-warning: var(--pinion-warning);
+  --color-warning-soft: var(--pinion-warning-soft);
+  --color-warning-surface: var(--pinion-warning-surface);
+  --color-danger: var(--pinion-danger);
+  --color-danger-soft: var(--pinion-danger-soft);
+  --color-danger-surface: var(--pinion-danger-surface);
+
+  --color-overlay: var(--pinion-overlay);
+  --color-code: var(--pinion-code-bg);
+}
+
+/* ── Dark (default): the original Pinion palette ─────────────────────────── */
+:root {
+  color-scheme: dark;
+
+  --pinion-app: #09090b;
+  --pinion-panel: #18181b;
+  --pinion-raised: #27272a;
+  --pinion-active: #3f3f46;
+
+  --pinion-line: #27272a;
+  --pinion-line-strong: #3f3f46;
+  --pinion-line-focus: #71717a;
+
+  --pinion-fg: #f4f4f5;
+  --pinion-fg-secondary: #d4d4d8;
+  --pinion-fg-muted: #a1a1aa;
+  --pinion-fg-subtle: #71717a;
+  --pinion-fg-faint: #52525b;
+
+  --pinion-primary: #f4f4f5;
+  --pinion-primary-fg: #09090b;
+  --pinion-primary-hover: #ffffff;
+
+  --pinion-accent: #a5b4fc;
+  --pinion-accent-2: #c4b5fd;
+  --pinion-info: #38bdf8;
+  --pinion-success: #34d399;
+  --pinion-warning: #fbbf24;
+  --pinion-warning-soft: #fcd34d;
+  --pinion-warning-surface: #451a03;
+  --pinion-danger: #f87171;
+  --pinion-danger-soft: #fca5a5;
+  --pinion-danger-surface: #450a0a;
+
+  --pinion-overlay: #000000;
+  --pinion-shadow-color: rgba(0, 0, 0, 0.8);
+
+  --pinion-code-bg: #101013;
+  --pinion-code-fg: #e4e4e7;
+  --pinion-code-comment: #6b7280;
+  --pinion-code-keyword: #c4b5fd;
+  --pinion-code-string: #86efac;
+  --pinion-code-number: #fbbf24;
+  --pinion-code-title: #93c5fd;
+  --pinion-code-type: #7dd3fc;
+  --pinion-code-attr: #f0abfc;
+  --pinion-code-deleted: #fca5a5;
+}
+
+/* ── Light ──────────────────────────────────────────────────────────────── */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --pinion-app: #f4f4f5;
+  --pinion-panel: #ffffff;
+  --pinion-raised: #e4e4e7;
+  --pinion-active: #d4d4d8;
+
+  --pinion-line: #e4e4e7;
+  --pinion-line-strong: #d4d4d8;
+  --pinion-line-focus: #a1a1aa;
+
+  --pinion-fg: #18181b;
+  --pinion-fg-secondary: #3f3f46;
+  --pinion-fg-muted: #52525b;
+  --pinion-fg-subtle: #71717a;
+  --pinion-fg-faint: #a1a1aa;
+
+  --pinion-primary: #18181b;
+  --pinion-primary-fg: #ffffff;
+  --pinion-primary-hover: #27272a;
+
+  --pinion-accent: #4338ca;
+  --pinion-accent-2: #6d28d9;
+  --pinion-info: #0369a1;
+  --pinion-success: #047857;
+  --pinion-warning: #b45309;
+  --pinion-warning-soft: #92400e;
+  --pinion-warning-surface: #fffbeb;
+  --pinion-danger: #b91c1c;
+  --pinion-danger-soft: #991b1b;
+  --pinion-danger-surface: #fef2f2;
+
+  --pinion-overlay: #000000;
+  --pinion-shadow-color: rgba(0, 0, 0, 0.18);
+
+  --pinion-code-bg: #f4f4f5;
+  --pinion-code-fg: #27272a;
+  --pinion-code-comment: #71717a;
+  --pinion-code-keyword: #7c3aed;
+  --pinion-code-string: #047857;
+  --pinion-code-number: #b45309;
+  --pinion-code-title: #1d4ed8;
+  --pinion-code-type: #0369a1;
+  --pinion-code-attr: #a21caf;
+  --pinion-code-deleted: #b91c1c;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background-color: var(--pinion-app);
+  color: var(--pinion-fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Slim themed scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--pinion-line-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--pinion-line-strong);
+  border-radius: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Markdown body */
+.md-body {
+  font-size: 0.9rem;
+  line-height: 1.65;
+  word-break: break-word;
+}
+.md-body > *:first-child {
+  margin-top: 0;
+}
+.md-body > *:last-child {
+  margin-bottom: 0;
+}
+.md-body p {
+  margin: 0.55em 0;
+}
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4 {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 1em 0 0.4em;
+  color: var(--pinion-fg);
+}
+.md-body h1 {
+  font-size: 1.15rem;
+}
+.md-body h2 {
+  font-size: 1.05rem;
+}
+.md-body h3 {
+  font-size: 0.95rem;
+}
+.md-body ul,
+.md-body ol {
+  margin: 0.5em 0;
+  padding-left: 1.35em;
+}
+.md-body ul {
+  list-style: disc;
+}
+.md-body ol {
+  list-style: decimal;
+}
+.md-body li {
+  margin: 0.25em 0;
+}
+.md-body li::marker {
+  color: var(--pinion-fg-subtle);
+}
+.md-body a {
+  color: var(--pinion-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-body blockquote {
+  border-left: 2px solid var(--pinion-line-strong);
+  padding-left: 0.8em;
+  margin: 0.6em 0;
+  color: var(--pinion-fg-muted);
+}
+.md-body hr {
+  border-color: var(--pinion-line);
+  margin: 1em 0;
+}
+.md-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 0.82rem;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid var(--pinion-line);
+  padding: 0.4em 0.6em;
+  text-align: left;
+}
+.md-body th {
+  background: var(--pinion-raised);
+  font-weight: 600;
+}
+.md-body code:not(pre code) {
+  background: var(--pinion-raised);
+  border: 1px solid var(--pinion-line-strong);
+  border-radius: 6px;
+  padding: 0.1em 0.35em;
+  font-size: 0.82em;
+  font-family: var(--font-mono);
+  color: var(--pinion-code-fg);
+}
+.md-body pre {
+  background: var(--pinion-code-bg);
+  border: 1px solid var(--pinion-line);
+  border-radius: 10px;
+  padding: 0.75rem 0.9rem;
+  overflow-x: auto;
+  margin: 0.7em 0;
+  font-size: 0.8rem;
+  line-height: 1.55;
+}
+.md-body pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-family: var(--font-mono);
+  color: var(--pinion-code-fg);
+}
+.md-body img {
+  max-width: 100%;
+  border-radius: 8px;
+  margin: 0.5em 0;
+}
+
+/* ── Syntax highlighting (highlight.js token classes, themed) ── */
+.code-pre {
+  tab-size: 4;
+}
+.hljs {
+  color: var(--pinion-code-fg);
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: var(--pinion-code-comment);
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-doctag,
+.hljs-name {
+  color: var(--pinion-code-keyword);
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-attribute,
+.hljs-meta .hljs-string {
+  color: var(--pinion-code-string);
+}
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-link,
+.hljs-selector-attr,
+.hljs-selector-pseudo {
+  color: var(--pinion-code-number);
+}
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.function_,
+.hljs-built_in,
+.hljs-builtin-name {
+  color: var(--pinion-code-title);
+}
+.hljs-type,
+.hljs-params,
+.hljs-meta,
+.hljs-class .hljs-title {
+  color: var(--pinion-code-type);
+}
+.hljs-attr,
+.hljs-property,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-tag {
+  color: var(--pinion-code-attr);
+}
+.hljs-deletion {
+  color: var(--pinion-code-deleted);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
+
+/* Thinking shimmer while streaming */
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+.streaming-dot {
+  animation: pulse-soft 1.2s ease-in-out infinite;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fade-up {
+  animation: fade-up 0.25s ease-out both;
+}

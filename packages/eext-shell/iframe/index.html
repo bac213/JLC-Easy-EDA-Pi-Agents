@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>正在拉起 Pi Agent...</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #0f172a;
+        color: #cbd5e1;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <div>正在拉起本地 Pi Agent 主终端...</div>
+    <script>
+      window.location.href = 'eda-pi://start?port=49620';
+      setTimeout(() => {
+        try {
+          if (typeof eda !== 'undefined' && eda.sys_IFrame && eda.sys_IFrame.closeIFrame) {
+            eda.sys_IFrame.closeIFrame('eda-pi-agent-launcher');
+          }
+        } catch {}
+      }, 400);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Build & release outputs
+dist/
+build/
+out/
+.next/
+.vite/
+coverage/
+release/
+*.eext
+*.tsbuildinfo
+
+# Local runtime state & databases
+.eda-agent/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
