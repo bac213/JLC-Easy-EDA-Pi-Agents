@@ -1065,7 +1065,7 @@ export async function fetchDatasheet(
 
   const nav = await extractPdfNavigation(localPath);
   const nextStepHint =
-    '请按 key_sections/outline 页码定向调用 mcp__pdf_reader__read(source, pages) 读参数表，或对 Pinout/典型应用电路页调用 mcp__pdf_reader__inspect(sources=[...], sample_pages=[页码], include_image=true) 直接看原图核验引脚。';
+    '请按 key_sections/outline 页码定向调用 mcp__pdf_reader__read(source, pages="1-3") 读参数表；如需渲染指定页高清原图核验 Pinout/典型电路，请调用 mcp__pdf_reader__inspect(operation="render_page", sources=[{path: local_path, pages: [页码]}], include_image=true)（注意页码写在 sources[0].pages 里，不要传给 sample_pages）。';
 
   return {
     ok: true,
