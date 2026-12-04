@@ -29,15 +29,137 @@ function asTextResult(data: unknown, isError = false) {
 }
 
 export default function edaToolsExtension(pi: ExtensionAPI) {
-  // 1. Read-only EDA bridge query (available to all roles)
+  // 0A. High-level EDA project & pages overview (available to all roles)
+  pi.registerTool({
+    name: "eda_project_overview",
+    label: "EDA 工程与图纸总览",
+    description:
+      "一步获取当前嘉立创 EDA 工程名、当前打开页面、全部原理图页清单（名称+UUID）、PCB 清单、当前页器件/导线/文本统计及整工程网表规模。查工程结构时优先调用本工具，不要盲猜底层 eda_query 方法名。",
+    parameters: Type.Object({}),
+    async execute() {
+      const result = (await postJson("/api/eda/inspect/overview", {})) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
+
+  // 0B. Compact summary of current schematic page (parts, netflags, netports, designer notes)
+  pi.registerTool({
+    name: "eda_schematic_summary",
+    label: "当前原理图页精简清单",
+    description:
+      "读取当前打开原理图页的精简结构：器件清单（位号/型号/值/立创C编号/封装/primitiveId）、电源与网络标签统计（netflag）、跨页端口（netport）及原理图文字注释（texts）。可选按关键词过滤或附带坐标。",
+    parameters: Type.Object({
+      filter: Type.Optional(
+        Type.String({
+          description: "可选过滤关键词（按位号/型号/值/C编号/封装/端口名模糊匹配，如 'U'、'MS5351'、'CLK'）",
+        }),
+      ),
+      include_coords: Type.Optional(
+        Type.Boolean({ description: "是否返回器件与端口的 (x, y, rotation) 坐标，默认 false" }),
+      ),
+      limit: Type.Optional(
+        Type.Number({ description: "最多返回器件数，默认 120，上限 300", minimum: 10, maximum: 300 }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const result = (await postJson("/api/eda/inspect/schematic", {
+        filter: params.filter,
+        include_coords: params.include_coords,
+        limit: params.limit,
+      })) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
+
+  // 0C. Cross-page real electrical netlist query (works across ALL schematic pages without switching pages!)
+  pi.registerTool({
+    name: "eda_netlist_query",
+    label: "全工程跨页网表查询",
+    description:
+      "基于嘉立创 EDA 真实网表进行跨页查询（无需用户手动切换原理图页！）。可按位号（designators）、网络名（nets，支持模糊匹配）、器件型号/关键词（search）精准查到每个引脚的真实连接网络与对端引脚；不传参数时返回全工程命名网络概览。",
+    parameters: Type.Object({
+      designators: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "按位号精确查询器件 BOM 与全部引脚连接，例如 ['U3', 'U6', 'Q1']",
+        }),
+      ),
+      nets: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "按网络名（精确或子串匹配）查询该网络上挂接的全部引脚，例如 ['A3V3', 'QSD_BIAS', 'CLK']",
+        }),
+      ),
+      search: Type.Optional(
+        Type.String({
+          description: "按型号/立创编号/描述/封装在全工程所有原理图页中检索器件及引脚连接，例如 'ADC' 或 'MS5351'",
+        }),
+      ),
+      include_neighbors: Type.Optional(
+        Type.Boolean({ description: "查器件引脚时是否附带同网络对端引脚（1-hop 邻接），默认 true" }),
+      ),
+      include_auto_nets: Type.Optional(
+        Type.Boolean({ description: "总览模式是否包含 $1Nxxx 自动网络名，默认 false" }),
+      ),
+      limit: Type.Optional(
+        Type.Number({ description: "最多返回条数，默认 40，上限 120", minimum: 5, maximum: 120 }),
+      ),
+      refresh: Type.Optional(
+        Type.Boolean({ description: "是否强制跳过 5 秒缓存重新向 EDA 拉取网表，默认 false" }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const result = (await postJson(
+        "/api/eda/inspect/netlist",
+        {
+          designators: params.designators,
+          nets: params.nets,
+          search: params.search,
+          include_neighbors: params.include_neighbors,
+          include_auto_nets: params.include_auto_nets,
+          limit: params.limit,
+          refresh: params.refresh,
+        },
+        30000,
+      )) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
+
+  // 0D. Exact component pin coordinates + net names on current schematic page
+  pi.registerTool({
+    name: "eda_component_pins",
+    label: "器件引脚坐标与网络查询",
+    description:
+      "查询当前原理图页上指定器件的精确引脚编号、引脚名、画布绝对坐标 (x, y) 及所属网络名。原理图连线施工或核对符号引脚定义时优先使用。",
+    parameters: Type.Object({
+      designators: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "当前页器件位号列表，例如 ['U3', 'C12']",
+        }),
+      ),
+      primitive_ids: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "可选：按 primitiveId 列表查询（适合无位号或刚放置的器件）",
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      const result = (await postJson("/api/eda/inspect/pins", {
+        designators: params.designators,
+        primitive_ids: params.primitive_ids,
+      })) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
+
+  // 1. Low-level read-only EDA bridge query (escape hatch for advanced APIs)
   pi.registerTool({
     name: "eda_query",
-    label: "EDA 只读查询",
+    label: "EDA 底层只读 RPC",
     description:
-      "只读调用嘉立创 EDA 专业版扩展 API（如 dmt_Project.getCurrentProjectInfo、sch_PrimitiveComponent.getAll、lib_Device.getByLcscIds 等）。严禁调用写方法。",
+      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。日常查工程/原理图/网表/引脚请优先使用 eda_project_overview、eda_schematic_summary、eda_netlist_query、eda_component_pins。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_Pcb.getAllPcbsInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_Drc.check([false,false])、lib_Device.getByLcscIds([['Cxxxx']])。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort。",
     parameters: Type.Object({
       method: Type.String({
-        description: "EDA API 方法路径（不含前缀 eda.），例如 dmt_Project.getCurrentProjectInfo 或 sch_PrimitiveComponent.getAll",
+        description: "合法 EDA API 方法路径（不含前缀 eda.），例如 sch_Drc.check 或 lib_Device.getByLcscIds",
       }),
       args: Type.Optional(
         Type.Array(Type.Any(), {

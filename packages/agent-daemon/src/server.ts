@@ -16,6 +16,14 @@ import {
 import { EdaBridge } from './bridge/edaBridge.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
 import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
+import {
+  buildEdaRpcHint,
+  clearNetlistCache,
+  getComponentPins,
+  getProjectOverview,
+  getSchematicPageSummary,
+  queryNetlist,
+} from './tools/edaInspectService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
 import { readPlanFiles, savePlanFiles, submitModuleArtifact } from './tools/workflowService.js';
 
@@ -532,12 +540,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               return;
             }
           }
+          clearNetlistCache();
           sendJson(200, { ok: true, results });
           return;
         }
 
         // mode === 'query' (read-only)
-        const method = typeof body.method === 'string' ? body.method.trim() : '';
+        let method = typeof body.method === 'string' ? body.method.trim() : '';
+        if (method.startsWith('eda.')) {
+          method = method.slice(4);
+        }
         if (!method) {
           sendJson(400, { ok: false, error: '缺少 method 参数' });
           return;
@@ -547,12 +559,80 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           sendJson(403, { ok: false, error: `只读接口 eda_query 禁止调用写方法: ${method}` });
           return;
         }
-        const data = await bridge.callEda(
-          method,
-          Array.isArray(body.args) ? body.args : [],
-          Number(body.timeoutMs) || 12000,
-        );
-        sendJson(200, { ok: true, data });
+        try {
+          const data = await bridge.callEda(
+            method,
+            Array.isArray(body.args) ? body.args : [],
+            Number(body.timeoutMs) || 12000,
+          );
+          const serialized = JSON.stringify(data) ?? '';
+          const MAX_RAW_CHARS = 32_000;
+          if (serialized.length > MAX_RAW_CHARS) {
+            sendJson(200, {
+              ok: true,
+              truncated: true,
+              original_chars: serialized.length,
+              hint:
+                method === 'sch_Netlist.getNetlist'
+                  ? '原始网表体积过大已截断，请改用 eda_netlist_query 按位号/网络名/关键词精准查询（支持跨页且自动精简）。'
+                  : '原始返回体积过大已截断，建议改用 eda_schematic_summary、eda_netlist_query 或 eda_component_pins 获取精简结构化数据。',
+              preview: serialized.slice(0, 6000) + '\n... [truncated]',
+            });
+            return;
+          }
+          sendJson(200, { ok: true, data });
+        } catch (rpcErr) {
+          const errMsg = rpcErr instanceof Error ? rpcErr.message : String(rpcErr);
+          const hint = buildEdaRpcHint(method, errMsg);
+          sendJson(200, { ok: false, method, error: errMsg, ...(hint ? { hint } : {}) });
+        }
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath.startsWith('/api/eda/inspect/') && req.method === 'POST') {
+      try {
+        if (!bridge.getContext().connected) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+          return;
+        }
+        const body = await readJsonBody();
+        if (urlPath === '/api/eda/inspect/overview') {
+          sendJson(200, await getProjectOverview(bridge));
+          return;
+        }
+        if (urlPath === '/api/eda/inspect/schematic') {
+          const result = await getSchematicPageSummary(bridge, {
+            filter: typeof body.filter === 'string' ? body.filter : undefined,
+            include_coords: body.include_coords === true,
+            limit: typeof body.limit === 'number' ? body.limit : undefined,
+          });
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/inspect/netlist') {
+          const result = await queryNetlist(bridge, {
+            designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
+            nets: Array.isArray(body.nets) ? body.nets.map(String) : undefined,
+            search: typeof body.search === 'string' ? body.search : undefined,
+            include_neighbors: body.include_neighbors !== false,
+            include_auto_nets: body.include_auto_nets === true,
+            limit: typeof body.limit === 'number' ? body.limit : undefined,
+            refresh: body.refresh === true,
+          });
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/inspect/pins') {
+          const result = await getComponentPins(bridge, {
+            designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
+            primitive_ids: Array.isArray(body.primitive_ids) ? body.primitive_ids.map(String) : undefined,
+          });
+          sendJson(200, result);
+          return;
+        }
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }

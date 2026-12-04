@@ -96,17 +96,23 @@ export function buildRoleSpawnConfig(roleInput: string | null | undefined, cwd: 
     args.push("--extension", extPath);
   }
 
+  const EDA_READ_TOOLS =
+    "eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query";
+
   // Strict per-role tool allowlist + MCP isolation (keep `read` so Pi injects <skills>)
   if (role === "orchestrator") {
     args.push("--no-mcp");
-    args.push("--tools", "read,eda_query,update_plan,ask_user");
+    args.push("--tools", `read,${EDA_READ_TOOLS},update_plan,ask_user`);
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
     args.push("--extension", "builtin:mcp");
-    args.push("--tools", "read,eda_query,search_parts,fetch_datasheet,submit_artifact,ask_user,mcp__pdf-reader__*");
+    args.push(
+      "--tools",
+      `read,${EDA_READ_TOOLS},search_parts,fetch_datasheet,submit_artifact,ask_user,mcp__pdf-reader__*`,
+    );
   } else if (role === "script") {
     args.push("--no-mcp");
-    args.push("--tools", "read,eda_query,eda_mutate,submit_artifact,ask_user");
+    args.push("--tools", `read,${EDA_READ_TOOLS},eda_mutate,submit_artifact,ask_user`);
   }
 
   const projCtx = readEdaProjectContext(cwd);
