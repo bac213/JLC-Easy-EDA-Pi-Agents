@@ -18,6 +18,7 @@ import type { createRoot } from "react-dom/client";
 import { loadReactDom } from "./helpers/dom";
 import { Window } from "happy-dom";
 import { MessageList, messageKey } from "@/components/MessageList";
+import { isDraftPersistedInMessages } from "@/hooks/usePiSession";
 import { streamingAssistantMessage } from "@/lib/control/types";
 
 (globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -156,5 +157,55 @@ describe("active streaming step", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  test("suppresses stale streaming draft once mid-turn refresh persists the same toolCall step", () => {
+    const persisted = [
+      USER,
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Inspect schematic" },
+          { type: "toolCall", id: "call_1", name: "eda_query", arguments: { method: "sch.getAll" } },
+          { type: "toolCall", id: "call_2", name: "read", arguments: { path: "plan.md" } },
+        ],
+        timestamp: 2,
+      },
+      { role: "toolResult", toolCallId: "call_1", toolName: "eda_query", content: [], timestamp: 3 },
+      { role: "toolResult", toolCallId: "call_2", toolName: "read", content: [], isError: true, timestamp: 4 },
+    ];
+
+    // Stale draft from the finished step (before next message_start clears view.draft)
+    expect(
+      isDraftPersistedInMessages(persisted as never, {
+        thinking: "Inspect schematic",
+        text: "",
+        toolCalls: [
+          { id: "call_1", name: "eda_query", argsText: "{}" },
+          { id: "call_2", name: "read", argsText: "{}" },
+        ],
+        usage: null,
+      }),
+    ).toBe(true);
+
+    // Next step with fresh tool call ID must NOT be suppressed
+    expect(
+      isDraftPersistedInMessages(persisted as never, {
+        thinking: "Now reading next sheet",
+        text: "",
+        toolCalls: [{ id: "call_3", name: "eda_query", argsText: "{}" }],
+        usage: null,
+      }),
+    ).toBe(false);
+
+    // Same text/thinking after a brand new user turn must NOT be suppressed
+    expect(
+      isDraftPersistedInMessages([...persisted, { role: "user", content: "again", timestamp: 5 }] as never, {
+        thinking: "Inspect schematic",
+        text: "",
+        toolCalls: [{ id: "call_1", name: "eda_query", argsText: "{}" }],
+        usage: null,
+      }),
+    ).toBe(false);
   });
 });

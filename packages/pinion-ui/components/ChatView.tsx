@@ -61,7 +61,7 @@ export function ChatView({
   onSessionCloned: (id: string) => void;
 }) {
   const s = usePiSession(sessionId);
-  const scroll = useAutoScroll([s.messages.length, s.streaming]);
+  const scroll = useAutoScroll([s.messages.length, s.streaming, s.dialogs.length]);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [showCmds, setShowCmds] = useState(false);
@@ -442,9 +442,17 @@ export function ChatView({
         </div>
       </div>
 
-      {/* Composer */}
+      {/* Composer + non-blocking docked extension decision card */}
       <div className="shrink-0 px-3 pb-3 pt-1 sm:px-4 sm:pb-4">
         <div className="mx-auto max-w-3xl">
+          {s.dialogs[0] && (
+            <DialogModal
+              key={s.dialogs[0].id}
+              dialog={s.dialogs[0]}
+              totalCount={s.dialogs.length}
+              onAnswer={(id, p) => void s.answerDialog(id, p)}
+            />
+          )}
           <Composer
             streaming={s.streaming}
             compacting={s.compacting}
@@ -472,7 +480,6 @@ export function ChatView({
         </div>
       </div>
 
-      {s.dialogs[0] && <DialogModal dialog={s.dialogs[0]} onAnswer={(id, p) => void s.answerDialog(id, p)} />}
       <Toasts toasts={s.toasts} onDismiss={s.dismissToast} />
     </div>
   );

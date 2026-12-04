@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { AlertTriangle, Check, Info, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Info, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ExtensionUiRequest } from "@/lib/control/types";
 import type { Toast } from "@/hooks/usePiSession";
@@ -9,36 +9,82 @@ import { useI18n } from "./I18nProvider";
 
 export function DialogModal({
   dialog,
+  totalCount = 1,
   onAnswer,
 }: {
   dialog: ExtensionUiRequest;
+  totalCount?: number;
   onAnswer: (id: string, payload: { value?: string; confirmed?: boolean; cancelled?: boolean }) => void;
 }) {
   const { locale } = useI18n();
   const isZh = locale === "zh-CN";
+  const [collapsed, setCollapsed] = useState(false);
   const [value, setValue] = useState(
     dialog.method === "editor" ? (dialog.prefill ?? "") : "",
   );
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-overlay/70 p-4 backdrop-blur-sm">
-      <div className="fade-up w-full max-w-md overflow-hidden rounded-2xl border border-line-strong bg-panel shadow-2xl">
-        <div className="border-b border-line px-5 py-4">
-          <h3 className="text-[14px] font-semibold text-fg">
-            {dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
-          </h3>
-          {dialog.message && <p className="mt-1 text-[12.5px] text-fg-muted">{dialog.message}</p>}
-        </div>
-        <div className="px-5 py-4">
+    <div
+      role="region"
+      aria-label={dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
+      className="fade-up mb-2.5 overflow-hidden rounded-2xl border border-primary/40 bg-panel shadow-lg"
+    >
+      <div className="flex items-center gap-2 border-b border-line/80 bg-primary/[0.06] px-3.5 py-2.5">
+        <span className="streaming-dot h-2 w-2 shrink-0 rounded-full bg-primary" />
+        <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10.5px] font-medium text-primary">
+          {isZh ? "待你拍板" : "Input needed"}
+        </span>
+        {totalCount > 1 && (
+          <span className="shrink-0 rounded-md bg-raised px-1.5 py-0.5 text-[10px] font-medium text-fg-subtle">
+            1/{totalCount}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={() => setCollapsed((c) => !c)}
+          className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold text-fg hover:text-primary"
+          title={dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
+        >
+          {dialog.title ?? (isZh ? "Agent 决策请求" : "Agent request")}
+        </button>
+        <button
+          type="button"
+          onClick={() => setCollapsed((c) => !c)}
+          className="rounded-lg p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
+          title={collapsed ? (isZh ? "展开选项" : "Expand") : (isZh ? "收起以查看对话" : "Collapse")}
+          aria-expanded={!collapsed}
+        >
+          {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
+        <button
+          type="button"
+          onClick={() => onAnswer(dialog.id, { cancelled: true })}
+          className="rounded-lg px-2 py-1 text-[11.5px] text-fg-subtle transition hover:bg-raised hover:text-fg"
+        >
+          {isZh ? "暂不处理" : "Dismiss"}
+        </button>
+      </div>
+
+      {!collapsed && (
+        <div className="px-3.5 py-3">
+          {dialog.message && (
+            <p className="mb-2.5 whitespace-pre-wrap text-[12px] leading-relaxed text-fg-muted">
+              {dialog.message}
+            </p>
+          )}
           {dialog.method === "select" && (
-            <div className="space-y-2">
-              {(dialog.options ?? []).map((opt) => (
+            <div className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+              {(dialog.options ?? []).map((opt, idx) => (
                 <button
-                  key={opt}
+                  key={`${idx}-${opt}`}
+                  type="button"
                   onClick={() => onAnswer(dialog.id, { value: opt })}
-                  className="w-full rounded-xl border border-line-strong bg-raised/60 px-4 py-2.5 text-left text-[13px] text-fg transition hover:border-line-focus hover:bg-raised"
+                  className="group flex w-full items-start gap-2.5 rounded-xl border border-line-strong/80 bg-app/70 px-3 py-2 text-left text-[12.5px] leading-snug text-fg transition hover:border-primary/50 hover:bg-raised"
                 >
-                  {opt}
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-md bg-raised text-[10px] font-mono text-fg-subtle group-hover:bg-primary/20 group-hover:text-primary">
+                    {idx + 1}
+                  </span>
+                  <span className="min-w-0 flex-1">{opt}</span>
                 </button>
               ))}
             </div>
@@ -46,67 +92,78 @@ export function DialogModal({
           {dialog.method === "confirm" && (
             <div className="flex gap-2">
               <button
+                type="button"
                 onClick={() => onAnswer(dialog.id, { confirmed: true })}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-[13px] font-medium text-primary-fg hover:bg-primary-hover"
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-[12.5px] font-medium text-primary-fg hover:bg-primary-hover"
               >
                 <Check size={14} /> {isZh ? "确认" : "Confirm"}
               </button>
               <button
+                type="button"
                 onClick={() => onAnswer(dialog.id, { confirmed: false })}
-                className="flex-1 rounded-xl border border-line-strong px-4 py-2.5 text-[13px] text-fg-secondary hover:bg-raised"
+                className="flex-1 rounded-xl border border-line-strong px-4 py-2 text-[12.5px] text-fg-secondary hover:bg-raised"
               >
                 {isZh ? "取消" : "Cancel"}
               </button>
             </div>
           )}
           {(dialog.method === "input" || dialog.method === "editor") && (
-            <div className="space-y-3">
+            <div className="space-y-2">
               {dialog.method === "input" ? (
-                <input
-                  autoFocus
-                  value={value}
-                  onChange={(e) => setValue(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") onAnswer(dialog.id, { value });
-                  }}
-                  placeholder={dialog.placeholder ?? (isZh ? "请输入内容…" : "Type a value…")}
-                  className="w-full rounded-xl border border-line-strong bg-app px-3.5 py-2.5 text-[13px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
-                />
+                <div className="flex gap-2">
+                  <input
+                    autoFocus
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        onAnswer(dialog.id, { value });
+                      }
+                    }}
+                    placeholder={dialog.placeholder ?? (isZh ? "请输入你的决定或修改要求…" : "Type a value…")}
+                    className="min-w-0 flex-1 rounded-xl border border-line-strong bg-app px-3 py-2 text-[12.5px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onAnswer(dialog.id, { value })}
+                    className="shrink-0 rounded-xl bg-primary px-4 py-2 text-[12.5px] font-medium text-primary-fg hover:bg-primary-hover"
+                  >
+                    {isZh ? "提交" : "Submit"}
+                  </button>
+                </div>
               ) : (
-                <textarea
-                  autoFocus
-                  value={value}
-                  onChange={(e) => setValue(e.target.value)}
-                  rows={8}
-                  className="w-full resize-y rounded-xl border border-line-strong bg-app px-3.5 py-2.5 font-mono text-[12.5px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
-                />
+                <>
+                  <textarea
+                    autoFocus
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        onAnswer(dialog.id, { value });
+                      }
+                    }}
+                    rows={5}
+                    className="w-full resize-y rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-fg-faint">
+                      {isZh ? "Ctrl+Enter 提交" : "Ctrl+Enter to submit"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onAnswer(dialog.id, { value })}
+                      className="rounded-xl bg-primary px-4 py-1.5 text-[12.5px] font-medium text-primary-fg hover:bg-primary-hover"
+                    >
+                      {isZh ? "提交" : "Submit"}
+                    </button>
+                  </div>
+                </>
               )}
-              <div className="flex gap-2">
-                <button
-                  onClick={() => onAnswer(dialog.id, { value })}
-                  className="flex-1 rounded-xl bg-primary px-4 py-2 text-[13px] font-medium text-primary-fg hover:bg-primary-hover"
-                >
-                  {isZh ? "提交" : "Submit"}
-                </button>
-                <button
-                  onClick={() => onAnswer(dialog.id, { cancelled: true })}
-                  className="rounded-xl border border-line-strong px-4 py-2 text-[13px] text-fg-secondary hover:bg-raised"
-                >
-                  {isZh ? "关闭" : "Dismiss"}
-                </button>
-              </div>
             </div>
           )}
-          {(dialog.method === "select" || dialog.method === "confirm") && (
-            <button
-              onClick={() => onAnswer(dialog.id, { cancelled: true })}
-              className="mt-3 w-full text-center text-[12px] text-fg-subtle hover:text-fg-secondary"
-            >
-              {isZh ? "暂不处理" : "Dismiss"}
-            </button>
-          )}
         </div>
-      </div>
+      )}
     </div>
   );
 }

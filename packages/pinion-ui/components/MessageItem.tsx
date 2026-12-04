@@ -80,7 +80,7 @@ export function MessageItem({
             <ThinkingBlock
               key={`th-${i}`}
               text={t.type === "thinking" ? t.thinking : ""}
-              streaming={streaming && i === thinkings.length - 1 && texts.length === 0}
+              streaming={streaming && i === thinkings.length - 1 && texts.length === 0 && calls.length === 0}
             />
           ))}
           {texts.map((t, i) => (

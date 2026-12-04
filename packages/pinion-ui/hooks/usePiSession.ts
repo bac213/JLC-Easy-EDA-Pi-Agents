@@ -7,12 +7,73 @@ import {
   streamingAssistantMessage,
   type AgentMessage,
   type AssistantContent,
+  type AssistantMessage,
   type PiModel,
   type SessionEvent,
   type SessionState,
   type SessionStats,
   type SessionView,
+  type StreamingDraft,
 } from "@/lib/control/types";
+
+/**
+ * Return true if the in-flight streaming draft has already been persisted into
+ * `messages` (e.g. after `message_end` / `tool.ended` triggers a mid-turn
+ * `refreshMessages` before the next `message_start` clears `view.draft`).
+ * Suppressing the duplicate draft prevents rendering the same assistant step
+ * twice while keeping zero flicker before the refresh lands.
+ */
+export function isDraftPersistedInMessages(
+  messages: AgentMessage[],
+  draft: StreamingDraft,
+): boolean {
+  let lastAssistant: AssistantMessage | null = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = (messages[i] as { role?: string }).role;
+    if (role === "user") break;
+    if (role === "assistant") {
+      lastAssistant = messages[i] as AssistantMessage;
+      break;
+    }
+  }
+  if (!lastAssistant) return false;
+
+  const blocks = Array.isArray(lastAssistant.content) ? lastAssistant.content : [];
+
+  if (draft.toolCalls.length > 0) {
+    const persistedIds = new Set<string>();
+    for (const b of blocks) {
+      if (b.type === "toolCall" && typeof b.id === "string" && b.id) {
+        persistedIds.add(b.id);
+      }
+    }
+    if (persistedIds.size > 0 && draft.toolCalls.some((tc) => tc.id && persistedIds.has(tc.id))) {
+      return true;
+    }
+  }
+
+  const draftText = draft.text.trim();
+  const draftThinking = draft.thinking.trim();
+  if (!draftText && !draftThinking) return false;
+
+  const persistedText = blocks
+    .filter((b): b is Extract<AssistantContent, { type: "text" }> => b.type === "text")
+    .map((b) => b.text)
+    .join("")
+    .trim();
+  const persistedThinking = blocks
+    .filter((b): b is Extract<AssistantContent, { type: "thinking" }> => b.type === "thinking")
+    .map((b) => b.thinking)
+    .join("")
+    .trim();
+
+  const textMatches = draftText ? persistedText === draftText : persistedText === "";
+  const thinkingMatches = draftThinking
+    ? persistedThinking === draftThinking
+    : persistedThinking === "";
+
+  return textMatches && thinkingMatches;
+}
 
 interface SessionMeta {
   id: string;
@@ -292,6 +353,7 @@ export function usePiSession(sessionId: string | null) {
     const draft = view.draft;
     if (!view.streaming) return null;
     if (!draft.text && !draft.thinking && draft.toolCalls.length === 0) return null;
+    if (isDraftPersistedInMessages(messages, draft)) return null;
     const content: AssistantContent[] = [];
     if (draft.thinking) content.push({ type: "thinking", thinking: draft.thinking });
     if (draft.text) content.push({ type: "text", text: draft.text });
@@ -305,7 +367,7 @@ export function usePiSession(sessionId: string | null) {
       content.push({ type: "toolCall", id: tc.id, name: tc.name, arguments: args });
     }
     return streamingAssistantMessage(content);
-  }, [view.streaming, view.draft]);
+  }, [view.streaming, view.draft, messages]);
 
   const visibleMessages = useMemo(
     () => (streamingAssistant ? [...messages, streamingAssistant] : messages),
