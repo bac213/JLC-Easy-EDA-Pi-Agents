@@ -16,6 +16,7 @@
     "@earendil-works/pi-coding-agent": "^1.8.0",
     "@eda-pi/protocol": "workspace:*",
     "@sylphx/pdf-reader-mcp": "^8.5.19",
+    "open-websearch": "^2.2.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {

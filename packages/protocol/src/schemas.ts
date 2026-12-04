@@ -52,14 +52,47 @@ export const PortSpecSchema = z.object({
 });
 export type PortSpec = z.infer<typeof PortSpecSchema>;
 
+const IMPERIAL_NUMERIC_PKG_MAP: Record<string, string> = {
+  '201': '0201',
+  '402': '0402',
+  '603': '0603',
+  '805': '0805',
+};
+
+const coercePkgString = z.preprocess((val) => {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const s = String(val);
+    return IMPERIAL_NUMERIC_PKG_MAP[s] ?? s;
+  }
+  return val;
+}, z.string().min(1));
+
+const coerceOptionalString = z.preprocess((val) => {
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return val;
+}, z.string().optional());
+
+const coerceStringRecord = z.preprocess((val) => {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return val;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[String(k)] = v == null ? '' : String(v);
+  }
+  return out;
+}, z.record(z.string(), z.string()).optional());
+
 export const ComponentSpecSchema = z.object({
   ref: z.string().min(1),
-  part: z.string().optional(),
-  value: z.string().optional(),
-  lcsc: z.string().optional(),
-  eda_device_uuid: z.string().optional(),
-  pkg: z.string().min(1),
-  note: z.string().optional(),
+  part: coerceOptionalString,
+  value: coerceOptionalString,
+  lcsc: coerceOptionalString,
+  eda_device_uuid: coerceOptionalString,
+  pkg: coercePkgString,
+  dnp: z.boolean().optional(),
+  is_basic: z.boolean().optional(),
+  pins: coerceStringRecord,
+  datasheet_refs: z.array(z.string()).optional(),
+  note: coerceOptionalString,
 });
 export type ComponentSpec = z.infer<typeof ComponentSpecSchema>;
 

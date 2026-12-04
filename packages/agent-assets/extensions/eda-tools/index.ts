@@ -318,45 +318,81 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 3. LCSC + EDA fuzzy/exact parts search (selection & general)
+  // 3. LCSC + EDA fuzzy/exact/batch parts search (selection & general)
   if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "search_parts",
-      label: "立创物料搜索",
+      label: "立创物料检索与批量核验",
       description:
-        "模糊或精准搜索立创商城与嘉立创 EDA 器件库（支持型号、中文关键词、参数组合或 C 编号），返回实时库存、阶梯价、中文商品参数、是否有 EDA 现成封装与 C 编号。",
+        "一站式查询立创商城与嘉立创 EDA 器件库：支持关键词/参数搜索（可按封装、基础库、现货过滤），或传 lcsc_ids 一次批量核验多颗 C 编号。自动返回库存、立创基础库/优选库/扩展库标识（library_type）、阶梯价、精简电气参数、真实 EDA 封装状态与 eda_device_uuid（精准查单颗 IC 时自动尝试附带符号引脚）。",
       parameters: Type.Object({
-        query: Type.String({
-          description: "搜索关键词，例如 'CD4066'、'555'、'3.3V LDO SOT-23' 或 'C54755'",
-        }),
+        query: Type.Optional(
+          Type.String({
+            description: "搜索关键词或单个 C 编号，例如 'RT9013-33'、'3.3V LDO'、'100nF 0402' 或 'C47773'",
+          }),
+        ),
+        lcsc_ids: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "批量核验模式：一次传入最多 20 个立创 C 编号（如 ['C47773','C1525']），无需逐个查询",
+          }),
+        ),
+        package: Type.Optional(
+          Type.String({
+            description: "按封装过滤（子串匹配），例如 '0402'、'0603'、'SOT-23-5'",
+          }),
+        ),
+        basic_only: Type.Optional(
+          Type.Boolean({
+            description: "仅保留嘉立创基础库/优选库器件（阻容首选，省 SMT 换料费）",
+          }),
+        ),
+        in_stock_only: Type.Optional(
+          Type.Boolean({
+            description: "仅保留当前有现货的器件（搜索模式下生效）",
+          }),
+        ),
         limit: Type.Optional(
           Type.Number({
-            description: "返回候选数量，默认 6，最多 12",
+            description: "搜索模式返回候选数量，默认 6，最多 12",
             minimum: 1,
             maximum: 12,
           }),
         ),
+        inspect_eda_lib: Type.Optional(
+          Type.Boolean({
+            description: "是否尝试深入读取 EDA 器件库符号引脚元数据（查单颗 C 编号时默认自动开启）",
+          }),
+        ),
       }),
       async execute(_toolCallId, params) {
-        const result = (await postJson("/api/parts/search", {
-          query: params.query,
-          limit: params.limit ?? 6,
-        })) as { ok?: boolean };
+        const result = (await postJson(
+          "/api/parts/search",
+          {
+            query: params.query,
+            lcsc_ids: params.lcsc_ids,
+            package: params.package,
+            basic_only: params.basic_only,
+            in_stock_only: params.in_stock_only,
+            limit: params.limit ?? 6,
+            inspect_eda_lib: params.inspect_eda_lib,
+          },
+          25000,
+        )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
     });
   }
 
-  // 4. Fetch official PDF datasheet by C-number (selection & general)
+  // 4. Fetch official PDF datasheet by C-number with TOC/key-section page hints (selection & general)
   if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "fetch_datasheet",
-      label: "下载芯片 PDF 手册",
+      label: "下载芯片 PDF 手册与目录导航",
       description:
-        "根据立创 C 编号（如 C54755）精准下载官方 PDF 数据手册到当前项目的 .eda-agent/datasheets/ 目录并返回本地路径，供 PDF 阅读工具按页精读。",
+        "根据立创 C 编号（如 C47773）下载官方 PDF 数据手册到 .eda-agent/datasheets/，并自动提取总页数、目录大纲与关键章节页码（Pinout/极限参数/电气特性/典型应用），方便直接按页码用 pdf-reader 精读或看原图。",
       parameters: Type.Object({
         lcsc_id: Type.String({
-          description: "立创商城商品 C 编号，例如 C54755",
+          description: "立创商城商品 C 编号，例如 C47773",
         }),
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -365,6 +401,61 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           {
             lcsc_id: params.lcsc_id,
             cwd: ctx.cwd,
+          },
+          35000,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 4.5 Unified multi-source web search & page fetch (selection & general)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "web_search",
+      label: "多源联网调研与网页抓取",
+      description:
+        "一站式联网方案调研与网页正文提取（自动优先级路由：DeepSeek Search/Fetch API → Tavily/SearXNG → 免 Key 开源多源 Bing 优先/Sogou/DuckDuckGo/Baidu/CSDN）。适合查芯片方案对比、应用笔记与避坑经验；可设 fetch_top=1~2 或传 fetch_urls 顺带抓取干净正文。",
+      parameters: Type.Object({
+        query: Type.Optional(
+          Type.String({
+            description: "搜索词（支持中英文与 site: 语法），例如 'SN74CBT3253 vs SN74CB3Q3253 QSD'",
+          }),
+        ),
+        limit: Type.Optional(
+          Type.Number({
+            description: "返回结果条数，默认 5，最多 10",
+            minimum: 1,
+            maximum: 10,
+          }),
+        ),
+        fetch_top: Type.Optional(
+          Type.Number({
+            description: "搜完后顺带抓取排名前 N 条网页的精简正文（0~2，默认 0）",
+            minimum: 0,
+            maximum: 2,
+          }),
+        ),
+        fetch_urls: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "直接抓取指定 1~3 个网页的干净正文（可不传 query 单独使用）",
+          }),
+        ),
+        engines: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "可选指定搜索源，如 ['bing']、['sogou']、['duckduckgo']、['csdn']、['deepseek']；留空则自动按优先级路由",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params) {
+        const result = (await postJson(
+          "/api/web/search",
+          {
+            query: params.query,
+            limit: params.limit ?? 5,
+            fetch_top: params.fetch_top ?? 0,
+            fetch_urls: params.fetch_urls,
+            engines: params.engines,
           },
           30000,
         )) as { ok?: boolean };
@@ -408,7 +499,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       label: "提交模块产物",
       description:
         AGENT_ROLE === "selection"
-          ? "选型完成后，校验并落盘 modules/<task_id>/circuit.yaml 与 design.md，同时把任务状态更新为 selection_review。"
+          ? "选型完成后，校验并落盘 modules/<task_id>/circuit.yaml 与 design.md，同时把任务状态更新为 selection_review。内置电气防呆自检（位号重复、未定义位号/引脚、同脚跨网冲突会拦截并列出清单；核心 IC 缺 lcsc/uuid、单脚孤网等会给提醒）。"
           : "脚本绘制并回读自检完成后，将验收结论写入 modules/<task_id>/design.md，同时把任务状态更新为 completed。",
       parameters: Type.Object({
         task_id: Type.String({ description: "任务 ID，例如 T1-power" }),

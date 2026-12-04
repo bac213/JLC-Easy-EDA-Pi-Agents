@@ -27,6 +27,7 @@ import {
   runDrcCheck,
 } from './tools/edaInspectService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
+import { unifiedWebSearch } from './tools/searchProvider.js';
 import { readPlanFiles, savePlanFiles, submitModuleArtifact } from './tools/workflowService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -672,9 +673,34 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/parts/search' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
-        const query = typeof body.query === 'string' ? body.query : '';
-        const limit = typeof body.limit === 'number' ? body.limit : 6;
-        const result = await searchParts(bridge, query, limit);
+        const result = await searchParts(bridge, {
+          query: typeof body.query === 'string' ? body.query : undefined,
+          lcsc_ids: Array.isArray(body.lcsc_ids) ? body.lcsc_ids.map(String) : undefined,
+          package: typeof body.package === 'string' ? body.package : undefined,
+          basic_only: body.basic_only === true,
+          in_stock_only: body.in_stock_only === true,
+          limit: typeof body.limit === 'number' ? body.limit : 6,
+          inspect_eda_lib: body.inspect_eda_lib === true,
+        });
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/web/search' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const result = await unifiedWebSearch({
+          query: typeof body.query === 'string' ? body.query : undefined,
+          limit: typeof body.limit === 'number' ? body.limit : 5,
+          fetch_urls: Array.isArray(body.fetch_urls) ? body.fetch_urls.map(String) : undefined,
+          fetch_top: typeof body.fetch_top === 'number' ? body.fetch_top : 0,
+          engines: Array.isArray(body.engines) ? body.engines.map(String) : undefined,
+          max_content_chars:
+            typeof body.max_content_chars === 'number' ? body.max_content_chars : undefined,
+        });
         sendJson(200, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });

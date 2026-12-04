@@ -6,6 +6,7 @@ import {
   stringifyCircuitYaml,
   stringifyPlanYaml,
   type AgentRole,
+  type CircuitYaml,
   type PlanYaml,
 } from '@eda-pi/protocol';
 
@@ -15,6 +16,111 @@ function sanitizeTaskId(taskId: string): string {
     throw new Error(`Invalid task_id: ${taskId}`);
   }
   return cleaned;
+}
+
+export interface CircuitValidationReport {
+  errors: string[];
+  warnings: string[];
+  stats: {
+    components: number;
+    dnp_components: number;
+    nets: number;
+    ports: number;
+  };
+}
+
+export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationReport {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  const compByRef = new Map<string, CircuitYaml['components'][number]>();
+  const duplicateRefs = new Set<string>();
+  let dnpCount = 0;
+
+  for (const comp of circuit.components) {
+    const ref = comp.ref.trim();
+    if (compByRef.has(ref)) {
+      duplicateRefs.add(ref);
+    } else {
+      compByRef.set(ref, comp);
+    }
+    if (comp.dnp) dnpCount += 1;
+
+    const isIc = /^(U|IC)\d*/i.test(ref);
+    if (!comp.dnp && isIc && (!comp.lcsc || !comp.eda_device_uuid)) {
+      const missing: string[] = [];
+      if (!comp.lcsc) missing.push('lcsc');
+      if (!comp.eda_device_uuid) missing.push('eda_device_uuid');
+      warnings.push(`核心器件 ${ref} (${comp.part ?? comp.value ?? ''}) 缺少 ${missing.join(' / ')}`);
+    } else if (!comp.dnp && !comp.lcsc) {
+      warnings.push(`器件 ${ref} 缺少立创 lcsc 编号`);
+    }
+  }
+
+  for (const ref of duplicateRefs) {
+    errors.push(`器件位号重复: ${ref}`);
+  }
+
+  const portNames = new Set(circuit.ports.map((p) => p.name.trim()));
+  const pinToNet = new Map<string, string>();
+  const netNames = Object.keys(circuit.nets);
+
+  for (const [netName, endpoints] of Object.entries(circuit.nets)) {
+    const uniqueEndpoints = new Set<string>();
+    for (const rawEp of endpoints) {
+      const ep = String(rawEp ?? '').trim();
+      const dotIdx = ep.indexOf('.');
+      if (dotIdx <= 0 || dotIdx === ep.length - 1) {
+        errors.push(`网络 ${netName} 包含非法引脚格式 "${ep}"（应为 位号.引脚号，例如 U1.1）`);
+        continue;
+      }
+      const ref = ep.slice(0, dotIdx);
+      const pin = ep.slice(dotIdx + 1);
+      const comp = compByRef.get(ref);
+      if (!comp) {
+        errors.push(`网络 ${netName} 引用了未在 components 中定义的位号 "${ref}" (${ep})`);
+        continue;
+      }
+      if (comp.pins && Object.keys(comp.pins).length > 0 && !(pin in comp.pins)) {
+        errors.push(
+          `网络 ${netName} 引用了 ${ref} 的未声明引脚 "${pin}"（${ref}.pins 仅定义了: ${Object.keys(comp.pins).join(', ')}）`,
+        );
+      }
+
+      const prevNet = pinToNet.get(ep);
+      if (prevNet && prevNet !== netName) {
+        errors.push(`引脚冲突: ${ep} 同时出现在网络 "${prevNet}" 与 "${netName}"`);
+      } else {
+        pinToNet.set(ep, netName);
+      }
+      uniqueEndpoints.add(ep);
+    }
+
+    const isPowerOrPort =
+      portNames.has(netName) || /^(gnd|agnd|dgnd|pgnd|nc)$/i.test(netName.trim());
+    if (uniqueEndpoints.size === 1 && !isPowerOrPort) {
+      warnings.push(
+        `网络 ${netName} 在本模块仅有 1 个引脚 (${Array.from(uniqueEndpoints)[0]}) 且未声明为对外 port，请确认是否遗漏连接或应加入 ports`,
+      );
+    }
+  }
+
+  for (const port of circuit.ports) {
+    if (!Object.prototype.hasOwnProperty.call(circuit.nets, port.name)) {
+      warnings.push(`对外端口 ports.${port.name} 未出现在 nets 连接表中`);
+    }
+  }
+
+  return {
+    errors,
+    warnings,
+    stats: {
+      components: circuit.components.length,
+      dnp_components: dnpCount,
+      nets: netNames.length,
+      ports: circuit.ports.length,
+    },
+  };
 }
 
 export async function readPlanFiles(projectDir: string): Promise<{
@@ -101,6 +207,9 @@ export async function submitModuleArtifact(
   status?: string;
   circuit_yaml_path?: string;
   design_md_path?: string;
+  stats?: CircuitValidationReport['stats'];
+  warnings?: string[];
+  validation_errors?: string[];
   error?: string;
 }> {
   let safeId: string;
@@ -123,7 +232,7 @@ export async function submitModuleArtifact(
     if (!input.circuit_yaml || !input.circuit_yaml.trim()) {
       return { ok: false, task_id: safeId, error: '选型角色提交产物必须包含 circuit_yaml' };
     }
-    let parsedCircuit;
+    let parsedCircuit: CircuitYaml;
     try {
       parsedCircuit = parseCircuitYaml(input.circuit_yaml);
     } catch (err) {
@@ -131,6 +240,18 @@ export async function submitModuleArtifact(
         ok: false,
         task_id: safeId,
         error: `circuit.yaml 校验失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const report = validateCircuitDesign(parsedCircuit);
+    if (report.errors.length > 0) {
+      return {
+        ok: false,
+        task_id: safeId,
+        stats: report.stats,
+        validation_errors: report.errors,
+        ...(report.warnings.length > 0 ? { warnings: report.warnings } : {}),
+        error: `circuit.yaml 电气自检未通过（${report.errors.length} 项硬错误），请修正后重新提交`,
       };
     }
 
@@ -149,6 +270,8 @@ export async function submitModuleArtifact(
       status: 'selection_review',
       circuit_yaml_path: circuitPath.replace(/\\/g, '/'),
       design_md_path: designPath.replace(/\\/g, '/'),
+      stats: report.stats,
+      ...(report.warnings.length > 0 ? { warnings: report.warnings } : {}),
     };
   }
 
