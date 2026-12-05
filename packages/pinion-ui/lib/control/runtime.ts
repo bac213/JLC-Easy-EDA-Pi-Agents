@@ -45,7 +45,11 @@ export interface RuntimeOps {
     input: PromptInput,
     ctx?: CallContext,
   ): Promise<{ response: RpcResponse }>;
-  abort(id: string, ctx?: CallContext): Promise<{ response: RpcResponse }>;
+  abort(
+    id: string,
+    ctx?: CallContext,
+    opts?: { force?: boolean; timeoutMs?: number },
+  ): Promise<{ response: RpcResponse }>;
   compact(
     id: string,
     opts?: { customInstructions?: string },
@@ -177,13 +181,58 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
       }
     },
 
-    async abort(id, ctx = UI_CTX) {
+    async abort(id, ctx = UI_CTX, opts = {}) {
       guard(ctx, id, "bash");
-      const session = await host.ensure(id);
-      const res = await session.abort();
-      if (!res.success) throw responseError(res, "abort failed");
-      void host.syncIfLive(id).catch(() => {});
-      return { response: res };
+      const live = host.getLive(id);
+      if (!live) {
+        return {
+          response: {
+            type: "response",
+            command: "abort",
+            success: true,
+            data: { alreadyStopped: true },
+          },
+        };
+      }
+
+      // Unblock any pending ask_user / editor / select dialog BEFORE aborting
+      // so pi's `session.abort()` -> `waitForIdle()` never deadlocks on UI input.
+      host.cancelPendingDialogs?.(id);
+
+      if (opts.force) {
+        host.stop(id, { force: true, reason: "aborted" });
+        return {
+          response: {
+            type: "response",
+            command: "abort",
+            success: true,
+            data: { escalated: true, forced: true },
+          },
+        };
+      }
+
+      const graceMs =
+        typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : 5_000;
+      try {
+        const res = await live.abort({ timeoutMs: graceMs });
+        if (res.success) {
+          void host.syncIfLive(id).catch(() => {});
+          return { response: res };
+        }
+      } catch {
+        // Graceful abort timed out or failed (e.g., stuck MCP tool or unresponsive stream) —
+        // escalate by recycling the wedged pi subprocess (session .jsonl is preserved on disk).
+      }
+
+      host.stop(id, { force: true, reason: "aborted" });
+      return {
+        response: {
+          type: "response",
+          command: "abort",
+          success: true,
+          data: { escalated: true },
+        },
+      };
     },
 
     async compact(id, opts = {}, ctx = UI_CTX) {
@@ -307,13 +356,20 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
       }
 
       guard(ctx, id, "bash");
+
+      // Handle `abort` before `host.ensure(id)` so stopping an asleep/already-exited
+      // session never spawns a brand-new pi subprocess just to abort it.
+      if (action === "abort") {
+        const { response } = await ops.abort(id, ctx, {
+          force: body.force === true,
+          timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
+        });
+        return { response };
+      }
+
       const session = await host.ensure(id);
 
       switch (action) {
-        case "abort": {
-          const { response } = await ops.abort(id, ctx);
-          return { response };
-        }
         case "compact": {
           const { response } = await ops.compact(
             id,

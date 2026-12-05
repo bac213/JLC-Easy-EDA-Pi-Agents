@@ -205,6 +205,10 @@ export function pushPiEvent(p: Projector, ev: WireEvent): SessionEvent[] {
 
     case "client_exit": {
       view.streaming = false;
+      view.compacting = false;
+      view.draft = emptyDraft();
+      view.toolLive = {};
+      view.dialogs = [];
       return [
         {
           type: "process.exited",
@@ -349,7 +353,14 @@ export function applySessionEvent(view: SessionView, ev: SessionEvent): SessionV
       return { ...view, dialogs: [...view.dialogs, ev.dialog] };
 
     case "process.exited":
-      return view.streaming ? { ...view, streaming: false } : view;
+      return {
+        ...view,
+        streaming: false,
+        compacting: false,
+        draft: emptyDraft(),
+        toolLive: {},
+        dialogs: [],
+      };
 
     case "notify":
       return view;

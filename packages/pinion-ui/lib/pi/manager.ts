@@ -62,6 +62,28 @@ export function getPendingDialogs(webId: string): PiEvent[] {
   return entry ? Array.from(entry.pendingDialogs.values()) : [];
 }
 
+/**
+ * Cancel all unanswered extension_ui_request dialogs for a session by sending
+ * `{ cancelled: true }` back to pi stdin so `session.abort()` / `waitForIdle()`
+ * can never deadlock on a pending `ask_user` / `editor` / `select` prompt.
+ */
+export function cancelAllPendingDialogs(webId: string): number {
+  const entry = managedMap().get(webId);
+  if (!entry || entry.pendingDialogs.size === 0) return 0;
+  const ids = Array.from(entry.pendingDialogs.keys());
+  entry.pendingDialogs.clear();
+  if (entry.client?.alive) {
+    for (const id of ids) {
+      try {
+        entry.client.writeRaw({ type: "extension_ui_response", id, cancelled: true });
+      } catch {
+        /* ignore write failure during abort */
+      }
+    }
+  }
+  return ids.length;
+}
+
 export function subscribe(webId: string, listener: (ev: PiEvent) => void): () => void {
   let entry = managedMap().get(webId);
   if (!entry) {
@@ -365,7 +387,7 @@ export async function listRunningProcesses(): Promise<RunningProcessInfo[]> {
  */
 export function stopProcess(
   sessionId: string | null,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; reason?: string } = {},
 ): boolean {
   const signal = opts.force ? "SIGKILL" : "SIGTERM";
 
@@ -399,7 +421,7 @@ export function stopProcess(
   entry.detach = () => {};
   entry.emitter.emit("sse", {
     type: "client_exit",
-    reason: opts.force ? "killed" : "stopped",
+    reason: opts.reason ?? (opts.force ? "killed" : "stopped"),
     signal,
   });
   console.log(`[pi] stopped (${signal}) process for session ${sessionId}`);

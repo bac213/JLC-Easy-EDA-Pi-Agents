@@ -7,6 +7,7 @@
  */
 
 import {
+  cancelAllPendingDialogs,
   clearPendingDialog,
   destroyClient,
   ensureClient,
@@ -35,7 +36,7 @@ export interface AgentSession {
   readonly pid: number | null;
   /** Maps omitted/`prompt` → `prompt`; `steer`; `follow_up`. */
   prompt(input: PromptInput): Promise<RpcResponse>;
-  abort(): Promise<RpcResponse>; // timeoutMs 60_000
+  abort(opts?: { timeoutMs?: number }): Promise<RpcResponse>; // default timeoutMs 60_000
   compact(opts?: { customInstructions?: string }): Promise<RpcResponse>; // 300_000
   bash(command: string): Promise<RpcResponse>; // `bash-${Date.now()}`, 300_000
   abortBash(): Promise<RpcResponse>;
@@ -97,8 +98,8 @@ class PiAgentSession implements AgentSession {
     });
   }
 
-  abort(): Promise<RpcResponse> {
-    return this.send({ type: "abort" }, { timeoutMs: 60_000 });
+  abort(opts?: { timeoutMs?: number }): Promise<RpcResponse> {
+    return this.send({ type: "abort" }, { timeoutMs: opts?.timeoutMs ?? 60_000 });
   }
 
   compact(opts: { customInstructions?: string } = {}): Promise<RpcResponse> {
@@ -197,7 +198,8 @@ export interface AgentHost {
   subscribeRaw(id: string, fn: (ev: PiEvent) => void): Unsubscribe;
   destroy(id: string): void;
   listRunning(): Promise<RunningProcessInfo[]>;
-  stop(id: string | null, opts?: { force?: boolean }): boolean;
+  stop(id: string | null, opts?: { force?: boolean; reason?: string }): boolean;
+  cancelPendingDialogs?(id: string): number;
   processLimits(): ProcessLimits;
   ensureGlobal(): Promise<AgentSession>;
   /** Persist `get_messages` through the live client. Returns null if asleep — never ensure. */
@@ -227,8 +229,11 @@ export function createPiAgentHost(): AgentHost {
     listRunning(): Promise<RunningProcessInfo[]> {
       return listRunningProcesses();
     },
-    stop(id: string | null, opts: { force?: boolean } = {}): boolean {
+    stop(id: string | null, opts: { force?: boolean; reason?: string } = {}): boolean {
       return stopProcess(id, opts);
+    },
+    cancelPendingDialogs(id: string): number {
+      return cancelAllPendingDialogs(id);
     },
     processLimits(): ProcessLimits {
       return processLimits();

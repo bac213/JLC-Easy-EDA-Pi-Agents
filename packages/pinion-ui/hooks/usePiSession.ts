@@ -168,10 +168,36 @@ export function usePiSession(sessionId: string | null) {
       if (typeof data.live === "boolean") setHasProcess(data.live);
       if (data.state) setState(data.state);
       if (data.stats) setStats(data.stats);
+      // Reconcile streaming/compacting if SSE missed an agent_settled or process exit
+      if (data.live === false || (data.state && data.state.isStreaming === false)) {
+        setView((v) =>
+          v.streaming || v.compacting
+            ? {
+                ...v,
+                streaming: false,
+                compacting: Boolean(data.state?.isCompacting),
+                draft: emptySessionView().draft,
+              }
+            : v,
+        );
+      }
     } catch {
       /* ignore */
     }
   }, [sessionId]);
+
+  const reconcileStopped = useCallback(() => {
+    setView((v) => ({
+      ...v,
+      streaming: false,
+      compacting: false,
+      draft: emptySessionView().draft,
+      toolLive: {},
+      dialogs: [],
+    }));
+    void refreshMessages();
+    void refreshStats();
+  }, [refreshMessages, refreshStats]);
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimer.current) return;
@@ -307,8 +333,15 @@ export function usePiSession(sessionId: string | null) {
         case "process.exited":
           // The turn never completed — do not let the old row value reappear.
           setLastTurnMs(null);
-          // Keep the (wrong) legacy copy: focusing the composer respawns.
-          pushToast("error", "Pi process exited. Reload the session to respawn it.");
+          setHasProcess(false);
+          if (ev.reason === "aborted" || ev.reason === "stopped") {
+            pushToast("info", "已停止当前执行（继续发消息会自动续接上下文）");
+            void refreshMessages();
+            void refreshStats();
+          } else {
+            // Keep the (wrong) legacy copy: focusing the composer respawns.
+            pushToast("error", "Pi process exited. Reload the session to respawn it.");
+          }
           break;
         default:
           break;
@@ -476,6 +509,7 @@ export function usePiSession(sessionId: string | null) {
     answerDialog,
     refreshMessages,
     refreshStats,
+    reconcileStopped,
     reload: loadSession,
   };
 }

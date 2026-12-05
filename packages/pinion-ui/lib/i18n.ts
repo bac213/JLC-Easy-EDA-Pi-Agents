@@ -34,6 +34,7 @@ export const MESSAGES = {
     "action.retry": "重试",
     "action.send": "发送",
     "action.stop": "停止",
+    "action.stopping": "停止中（再点强停）",
     "action.kill": "强杀",
 
     // Sidebar
@@ -173,6 +174,7 @@ export const MESSAGES = {
     "action.retry": "Retry",
     "action.send": "Send",
     "action.stop": "Stop",
+    "action.stopping": "Stopping… (click to kill)",
     "action.kill": "Kill",
 
     "sidebar.searchPlaceholder": "Search projects & sessions…",

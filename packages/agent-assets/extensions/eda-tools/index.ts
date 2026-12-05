@@ -6,34 +6,107 @@ const PINION_URL = (process.env.PINION_UI_URL || "http://127.0.0.1:49630").repla
 const AGENT_ROLE = (process.env.EDA_AGENT_ROLE || "general").trim().toLowerCase();
 const CURRENT_SESSION_ID = (process.env.EDA_SESSION_ID || "").trim();
 
-async function postJson(endpoint: string, body: Record<string, unknown>, timeoutMs = 25000): Promise<unknown> {
-  const res = await fetch(`${DAEMON_URL}${endpoint}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await res.text();
+function buildFetchSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeoutSig;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSig, signal]);
+  }
+  const ac = new AbortController();
+  const onAbort = () => ac.abort();
+  if (signal.aborted || timeoutSig.aborted) {
+    ac.abort();
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true });
+    timeoutSig.addEventListener("abort", onAbort, { once: true });
+  }
+  return ac.signal;
+}
+
+async function postJson(
+  endpoint: string,
+  body: Record<string, unknown>,
+  timeoutMs = 25000,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: "操作已被用户停止" };
+  }
   try {
-    return JSON.parse(text);
-  } catch {
-    return { ok: res.ok, status: res.status, raw: text };
+    const res = await fetch(`${DAEMON_URL}${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: buildFetchSignal(timeoutMs, signal),
+    });
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: res.ok, status: res.status, raw: text };
+    }
+  } catch (err) {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, error: "操作已被用户停止" };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
-async function postPinionJson(endpoint: string, body: Record<string, unknown>, timeoutMs = 25000): Promise<unknown> {
-  const res = await fetch(`${PINION_URL}${endpoint}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await res.text();
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { ok: res.ok, status: res.status, raw: text };
+async function postPinionJson(
+  endpoint: string,
+  body: Record<string, unknown>,
+  timeoutMs = 25000,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: "操作已被用户停止" };
   }
+  try {
+    const res = await fetch(`${PINION_URL}${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: buildFetchSignal(timeoutMs, signal),
+    });
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: res.ok, status: res.status, raw: text };
+    }
+  } catch (err) {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, error: "操作已被用户停止" };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) resolve(undefined);
+        else reject(err);
+      },
+    );
+  });
 }
 
 function asTextResult(data: unknown, isError = false) {
@@ -53,8 +126,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     description:
       "一步获取当前嘉立创 EDA 工程名、当前打开页面、全部原理图页清单（名称+UUID）、PCB 清单、当前页器件/导线/文本统计及整工程网表规模。查工程结构时优先调用本工具，不要盲猜底层 eda_query 方法名。",
     parameters: Type.Object({}),
-    async execute() {
-      const result = (await postJson("/api/eda/inspect/overview", {})) as { ok?: boolean };
+    async execute(_toolCallId, _params, signal) {
+      const result = (await postJson("/api/eda/inspect/overview", {}, 25000, signal)) as { ok?: boolean };
       return asTextResult(result, result?.ok === false);
     },
   });
@@ -81,12 +154,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Number({ description: "最多返回器件数，默认 120，上限 300", minimum: 10, maximum: 300 }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const result = (await postJson("/api/eda/inspect/schematic", {
-        filter: params.filter,
-        include_coords: params.include_coords,
-        limit: params.limit,
-      })) as { ok?: boolean };
+    async execute(_toolCallId, params, signal) {
+      const result = (await postJson(
+        "/api/eda/inspect/schematic",
+        {
+          filter: params.filter,
+          include_coords: params.include_coords,
+          limit: params.limit,
+        },
+        25000,
+        signal,
+      )) as { ok?: boolean };
       return asTextResult(result, result?.ok === false);
     },
   });
@@ -131,7 +209,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Boolean({ description: "是否强制跳过 5 秒缓存重新向 EDA 拉取网表，默认 false" }),
       ),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       const result = (await postJson(
         "/api/eda/inspect/netlist",
         {
@@ -145,6 +223,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           refresh: params.refresh,
         },
         30000,
+        signal,
       )) as { ok?: boolean };
       return asTextResult(result, result?.ok === false);
     },
@@ -168,11 +247,16 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const result = (await postJson("/api/eda/inspect/pins", {
-        designators: params.designators,
-        primitive_ids: params.primitive_ids,
-      })) as { ok?: boolean };
+    async execute(_toolCallId, params, signal) {
+      const result = (await postJson(
+        "/api/eda/inspect/pins",
+        {
+          designators: params.designators,
+          primitive_ids: params.primitive_ids,
+        },
+        25000,
+        signal,
+      )) as { ok?: boolean };
       return asTextResult(result, result?.ok === false);
     },
   });
@@ -188,11 +272,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Boolean({ description: "是否启用严格模式（警告也视为不通过），默认 false" }),
       ),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       const result = (await postJson(
         "/api/eda/inspect/drc",
         { strict: params.strict === true },
         25000,
+        signal,
       )) as { ok?: boolean };
       return asTextResult(result, result?.ok === false);
     },
@@ -228,7 +313,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }),
       ),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const result = (await postJson(
         "/api/eda/inspect/render",
         {
@@ -239,6 +324,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           cwd: ctx.cwd,
         },
         45000,
+        signal,
       )) as {
         ok?: boolean;
         base64?: string;
@@ -292,13 +378,18 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const result = (await postJson("/api/eda/rpc", {
-        mode: "query",
-        role: AGENT_ROLE,
-        method: params.method,
-        args: params.args ?? [],
-      })) as { ok?: boolean };
+    async execute(_toolCallId, params, signal) {
+      const result = (await postJson(
+        "/api/eda/rpc",
+        {
+          mode: "query",
+          role: AGENT_ROLE,
+          method: params.method,
+          args: params.args ?? [],
+        },
+        25000,
+        signal,
+      )) as { ok?: boolean };
       return asTextResult(result, result?.ok === false);
     },
   });
@@ -381,7 +472,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           ),
         ),
       }),
-      async execute(_toolCallId, params) {
+      async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/eda/sch/place",
           {
@@ -393,6 +484,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             notes: params.notes,
           },
           180000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -497,7 +589,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           ),
         ),
       }),
-      async execute(_toolCallId, params) {
+      async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/eda/sch/connect",
           {
@@ -508,6 +600,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ports: params.ports,
           },
           180000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -556,7 +649,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         text_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：删除指定文本 ID" })),
         rect_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：删除指定矩形框 ID" })),
       }),
-      async execute(_toolCallId, params) {
+      async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/eda/sch/edit",
           {
@@ -573,6 +666,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             rect_ids: params.rect_ids,
           },
           60000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -599,7 +693,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           { minItems: 1, description: "按顺序执行的写操作列表" },
         ),
       }),
-      async execute(_toolCallId, params) {
+      async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/eda/rpc",
           {
@@ -608,6 +702,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             operations: params.operations,
           },
           60000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -662,7 +757,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
       }),
-      async execute(_toolCallId, params) {
+      async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/parts/search",
           {
@@ -675,6 +770,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             inspect_eda_lib: params.inspect_eda_lib,
           },
           25000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -710,7 +806,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const result = (await postJson(
           "/api/parts/datasheet",
           {
@@ -721,6 +817,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             cwd: ctx.cwd,
           },
           45000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -767,7 +864,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
       }),
-      async execute(_toolCallId, params) {
+      async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/web/search",
           {
@@ -778,6 +875,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             engines: params.engines,
           },
           30000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -801,12 +899,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const result = (await postJson("/api/workflow/plan", {
-          cwd: ctx.cwd,
-          plan_yaml: params.plan_yaml,
-          plan_md: params.plan_md,
-        })) as { ok?: boolean };
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/workflow/plan",
+          {
+            cwd: ctx.cwd,
+            plan_yaml: params.plan_yaml,
+            plan_md: params.plan_md,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
     });
@@ -858,7 +961,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.String({ description: "dispatch 可选：临时覆盖角色默认 Model ID" }),
         ),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const result = (await postPinionJson(
           "/api/eda/subsession",
           {
@@ -875,6 +978,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             model: params.model,
           },
           30000,
+          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -906,15 +1010,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
       }),
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        const result = (await postJson("/api/workflow/artifact", {
-          cwd: ctx.cwd,
-          task_id: params.task_id,
-          role: AGENT_ROLE,
-          circuit_yaml: params.circuit_yaml,
-          design_md: params.design_md,
-          summary: params.summary,
-        })) as { ok?: boolean };
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/workflow/artifact",
+          {
+            cwd: ctx.cwd,
+            task_id: params.task_id,
+            role: AGENT_ROLE,
+            circuit_yaml: params.circuit_yaml,
+            design_md: params.design_md,
+            summary: params.summary,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
     });
@@ -969,7 +1078,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Boolean({ description: "单题兼容字段：是否允许自定义输入，默认 true" }),
       ),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (signal?.aborted) {
+        return asTextResult({ ok: false, aborted: true, error: "操作已被用户停止" }, true);
+      }
       if (!ctx.hasUI) {
         return asTextResult(
           { ok: false, error: "当前会话无交互 UI，请在回复文本中直接向用户列出问题与选项等待回复。" },
@@ -1036,7 +1148,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           title: cardTitle,
           questions,
         });
-        const raw = await ctx.ui.editor(cardTitle, payload);
+        const raw = await raceWithAbort(ctx.ui.editor(cardTitle, payload), signal);
+        if (signal?.aborted) {
+          return asTextResult({ ok: true, cancelled: true, aborted: true, answer: NO_ANSWER_TEXT });
+        }
         if (raw === undefined) {
           const emptyAnswers = questions.map((q) => ({
             id: q.id,
@@ -1132,14 +1247,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         const q = questions[i];
         const prefix = questions.length > 1 ? `[${i + 1}/${questions.length}] ` : "";
         const list = q.allow_custom ? [...q.options, CUSTOM_LABEL] : q.options;
-        const selected = await ctx.ui.select(`${prefix}${q.question}`, list);
+        const selected = await raceWithAbort(ctx.ui.select(`${prefix}${q.question}`, list), signal);
         if (selected === undefined) {
-          return asTextResult({ ok: true, cancelled: true, answers, answer: null });
+          return asTextResult({ ok: true, cancelled: true, ...(signal?.aborted ? { aborted: true } : {}), answers, answer: null });
         }
         if (selected === CUSTOM_LABEL) {
-          const custom = await ctx.ui.input(`${prefix}${q.question}`, "请输入你的决定或修改要求...");
+          const custom = await raceWithAbort(ctx.ui.input(`${prefix}${q.question}`, "请输入你的决定或修改要求..."), signal);
           if (custom === undefined) {
-            return asTextResult({ ok: true, cancelled: true, answers, answer: null });
+            return asTextResult({ ok: true, cancelled: true, ...(signal?.aborted ? { aborted: true } : {}), answers, answer: null });
           }
           answers.push({ id: q.id, question: q.question, selected: [], custom });
         } else {
@@ -1147,7 +1262,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }
       }
 
-      const noteInput = await ctx.ui.input("补充说明（可选，直接回车跳过）", "补充额外约束、参数要求或备注...");
+      const noteInput = await raceWithAbort(ctx.ui.input("补充说明（可选，直接回车跳过）", "补充额外约束、参数要求或备注..."), signal);
       const note = typeof noteInput === "string" ? noteInput.trim() : "";
 
       if (questions.length === 1) {

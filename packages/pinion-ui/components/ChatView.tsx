@@ -67,11 +67,22 @@ export function ChatView({
   const [showCmds, setShowCmds] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [aborting, setAborting] = useState(false);
+  const abortingRef = useRef(false);
 
   useEffect(() => {
+    abortingRef.current = false;
+    setAborting(false);
     scroll.jumpToBottom();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!s.streaming && abortingRef.current) {
+      abortingRef.current = false;
+      setAborting(false);
+    }
+  }, [s.streaming]);
 
   const send = async (text: string, images: OutgoingImage[], mode: "direct" | "steer" | "follow_up") => {
     const payload =
@@ -115,6 +126,24 @@ export function ChatView({
       return null;
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleAbort = async () => {
+    const force = abortingRef.current;
+    abortingRef.current = true;
+    setAborting(true);
+    try {
+      await pinion.sessions.control(sessionId, force ? { action: "abort", force: true } : { action: "abort" });
+      s.reconcileStopped();
+    } catch (err) {
+      s.pushToast(
+        "error",
+        err instanceof ClientError ? err.message : "abort failed",
+      );
+    } finally {
+      abortingRef.current = false;
+      setAborting(false);
     }
   };
 
@@ -455,13 +484,14 @@ export function ChatView({
           )}
           <Composer
             streaming={s.streaming}
+            aborting={aborting}
             compacting={s.compacting}
             queueCounts={{ steering: s.queue.steering.length, followUp: s.queue.followUp.length }}
             commands={s.commands}
             sessionId={sessionId}
             onIntent={() => void s.ensureProcess()}
             onSend={(t, imgs, mode) => void send(t, imgs, mode)}
-            onAbort={() => void control("abort")}
+            onAbort={() => void handleAbort()}
           />
           <p className="mt-1.5 text-center text-[10.5px] text-fg-faint">
             {!s.loading && !s.hasProcess ? (

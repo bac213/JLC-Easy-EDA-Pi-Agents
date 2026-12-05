@@ -29,6 +29,7 @@ export interface OutgoingImage {
 
 interface Props {
   streaming: boolean;
+  aborting?: boolean;
   compacting: boolean;
   queueCounts: { steering: number; followUp: number };
   /** Extension commands, prompts and skills offered when the input starts with `/`. */
@@ -55,6 +56,7 @@ interface FileListing {
 
 export function Composer({
   streaming,
+  aborting = false,
   compacting,
   queueCounts,
   commands = [],
@@ -451,13 +453,23 @@ export function Composer({
           </span>
         )}
         <div className="ml-auto flex items-center gap-2">
-          {streaming && (
+          {(streaming || aborting) && (
             <button
               onClick={onAbort}
-              className="flex items-center gap-1.5 rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-2 text-[13px] font-medium text-danger-soft transition hover:bg-danger/20"
+              title={aborting ? t("action.stopping") : t("action.stop")}
+              className={cn(
+                "flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition",
+                aborting
+                  ? "border-danger/50 bg-danger/20 text-danger-soft hover:bg-danger/30"
+                  : "border-danger/30 bg-danger/10 text-danger-soft hover:bg-danger/20",
+              )}
             >
-              <Square size={13} className="fill-current" />
-              {t("action.stop")}
+              {aborting ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Square size={13} className="fill-current" />
+              )}
+              {aborting ? t("action.stopping") : t("action.stop")}
             </button>
           )}
           <button
