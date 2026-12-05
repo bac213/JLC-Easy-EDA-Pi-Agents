@@ -1456,14 +1456,55 @@ export async function connectSchematicNets(
   };
 
   const createWireSeg = async (line: number[] | number[][], netLabel?: string, ownerNet?: string) => {
+    const trimmedLabel = netLabel?.trim() || undefined;
+    // Readability lock: when a multi-segment polyline carries a wire net label, attach the label
+    // ONLY to the longest HORIZONTAL segment so EasyEDA Pro never rotates the text 90° vertically
+    // across neighboring parallel wires/labels!
+    if (trimmedLabel && Array.isArray(line[0])) {
+      const segs = line as number[][];
+      let bestHorizIdx = -1;
+      let bestHorizLen = -1;
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        if (!Array.isArray(s) || s.length < 4) continue;
+        const dx = Math.abs(s[2] - s[0]);
+        const dy = Math.abs(s[3] - s[1]);
+        if (dy <= 0.5 && dx > bestHorizLen) {
+          bestHorizLen = dx;
+          bestHorizIdx = i;
+        }
+      }
+      if (bestHorizIdx >= 0) {
+        for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i];
+          const labelForSeg = i === bestHorizIdx ? trimmedLabel : undefined;
+          const res = (await bridge.callEda(
+            'sch_PrimitiveWire.create',
+            labelForSeg ? [seg, labelForSeg] : [seg],
+            8000,
+          )) as Record<string, unknown> | undefined;
+          const wid = str(res?.primitiveId);
+          if (wid) wireIds.push(wid);
+        }
+        recordWireLine(line, ownerNet || trimmedLabel);
+        const minComfortableWidth = Math.max(25, Math.min(90, trimmedLabel.length * 5));
+        if (bestHorizLen < minComfortableWidth) {
+          styleWarnings.push(
+            `导线标签较挤: 网络 '${trimmedLabel}' 所在水平导线长仅 ${Math.round(bestHorizLen)}，若压字建议拉大两侧器件水平间距（>= 60~80）。`,
+          );
+        }
+        return;
+      }
+    }
+
     const res = (await bridge.callEda(
       'sch_PrimitiveWire.create',
-      netLabel?.trim() ? [line, netLabel.trim()] : [line],
+      trimmedLabel ? [line, trimmedLabel] : [line],
       8000,
     )) as Record<string, unknown> | undefined;
     const wid = str(res?.primitiveId);
     if (wid) wireIds.push(wid);
-    recordWireLine(line, ownerNet || netLabel);
+    recordWireLine(line, ownerNet || trimmedLabel);
   };
 
   const resolveAlignedFlagRot = (
@@ -1612,11 +1653,13 @@ export async function connectSchematicNets(
       .map((seg) => [seg.a, seg.b]);
 
     try {
+      const labelWidthHint = wireNetLabel ? Math.max(40, Math.min(90, wireNetLabel.length * 5.5)) : 0;
       const line = routeOrthogonalWire(p1, p2, {
         style: w.style,
         bodyObstacles,
         forbiddenPins: allPinPoints,
         avoidWireSegments: avoidWires,
+        preferHorizontalForLabelWidth: labelWidthHint,
       });
       await createWireSeg(line, wireNetLabel, rawWireNet);
     } catch (err) {
@@ -1673,9 +1716,31 @@ export async function connectSchematicNets(
     return false;
   };
 
+  // Helper: detect whether placing a flag/port at (px, py) with body `box` lands INLINE on an existing wire
+  // attached to `ep` or the same net (e.g. C10.1 -> U2.4 or J1.B6 -> D1.1!) — NEVER sit inline on a wire!
+  // Foreign wires are intentionally excluded here so they are handled by short-circuit avoidance instead of T-branching.
+  const findOwnInlineWireHit = (
+    ep: RouteEndpoint,
+    px: number,
+    py: number,
+    box: BBox,
+    myNet?: string,
+  ): TrackedWireSegment | undefined => {
+    const pt: Point2D = { x: px, y: py };
+    const myNetUp = myNet?.trim().toUpperCase();
+    for (const w of drawnWires) {
+      const belongsToPinOrNet =
+        pointOnSegment(ep, w.a, w.b, 0.5) || Boolean(myNetUp && w.net && w.net === myNetUp);
+      if (!belongsToPinOrNet) continue;
+      if (pointOnSegment(pt, w.a, w.b, 0.5)) return w;
+      if (segIntersectsBox(w.a, w.b, box)) return w;
+    }
+    return undefined;
+  };
+
   // Helper: check whether placing a Power/GND symbol at (fx, fy) goes outside sheet or collides with nearby bodies, other pins, wires, or flags
   const hasFlagCollision = (
-    epOrList: RouteEndpoint | RouteEndpoint[],
+    epOrList: Point2D | Point2D[],
     kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
     fx: number,
     fy: number,
@@ -1697,20 +1762,20 @@ export async function connectSchematicNets(
         return true;
       }
     }
-    // 4. Smashes onto an already-drawn wire segment (ignoring same-net wires or wires terminating at eps)
+    // 4. Never place a flag inline on ANY existing wire (even same-net!) or slicing a foreign wire
     const myNetUp = myNet?.trim().toUpperCase();
     for (const w of drawnWires) {
-      if (myNetUp && w.net && w.net === myNetUp) continue;
-      if (eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5))) continue;
       if (pointOnSegment({ x: fx, y: fy }, w.a, w.b, 0.5)) return true;
       if (segIntersectsBox(w.a, w.b, fbox)) return true;
+      if (myNetUp && w.net && w.net === myNetUp) continue;
+      if (eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5))) continue;
     }
     return false;
   };
 
   // Helper: check whether placing a NetPort at (px, py) along wireDir goes outside sheet or collides with obstacles/pins/wires/flags
   const hasPortCollision = (
-    epOrList: RouteEndpoint | RouteEndpoint[],
+    epOrList: Point2D | Point2D[],
     wireDir: number,
     px: number,
     py: number,
@@ -1729,17 +1794,231 @@ export async function connectSchematicNets(
     }
     const myNetUp = myNet?.trim().toUpperCase();
     for (const w of drawnWires) {
-      if (myNetUp && w.net && w.net === myNetUp) continue;
-      if (eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5))) continue;
       if (pointOnSegment({ x: px, y: py }, w.a, w.b, 0.5)) return true;
       if (segIntersectsBox(w.a, w.b, pbox)) return true;
+      if (myNetUp && w.net && w.net === myNetUp) continue;
+      if (eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5))) continue;
+    }
+    return false;
+  };
+
+  // Helper: T-branch a Power/GND flag cleanly perpendicular OFF an existing wire (never inline on the wire!)
+  const tryTBranchFlagOffWire = async (
+    ep: RouteEndpoint,
+    wire: TrackedWireSegment,
+    net: string,
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+    sourceLabel?: string,
+  ): Promise<boolean> => {
+    const vec = dirVectorFromRotation(ep.rotation);
+    const isHoriz = Math.abs(wire.a.y - wire.b.y) <= 0.5;
+    const isVert = Math.abs(wire.a.x - wire.b.x) <= 0.5;
+
+    if (isHoriz) {
+      const wy = wire.a.y;
+      const wMinX = Math.min(wire.a.x, wire.b.x);
+      const wMaxX = Math.max(wire.a.x, wire.b.x);
+      const midX = snapBetween((wMinX + wMaxX) / 2, wMinX, wMaxX, 5);
+      const tapCandidates = Array.from(
+        new Set(
+          [
+            snapBetween(ep.x + vec.dx * 20, wMinX, wMaxX, 5),
+            midX,
+            snapBetween(ep.x + vec.dx * 30, wMinX, wMaxX, 5),
+            snapBetween(ep.x + vec.dx * 10, wMinX, wMaxX, 5),
+            snapBetween(ep.x, wMinX, wMaxX, 5),
+          ].filter((tx) => tx >= wMinX - 0.5 && tx <= wMaxX + 0.5),
+        ),
+      );
+      const dyList = kind === 'VCC' ? [40, 30, 50, 60, -30, -40] : [-40, -30, -50, -60, 30, 40];
+      for (const tapX of tapCandidates) {
+        const tapPt: Point2D = { x: tapX, y: wy };
+        if (allPinPoints.some((p) => !samePt(p, ep) && samePt(p, tapPt))) continue;
+        for (const dy of dyList) {
+          const tipY = roundHalf(wy + dy);
+          const branchRot = flagRotationAlongWire(kind, dy > 0 ? 90 : 270);
+          const eps = [ep, tapPt];
+          if (
+            segmentClearForStub(eps, tapPt, { x: tapX, y: tipY }, net) &&
+            !hasFlagCollision(eps, kind, tapX, tipY, branchRot, net)
+          ) {
+            await createWireSeg([tapX, wy, tapX, tipY], undefined, net);
+            await createFlagAt(kind, net, tapX, tipY, branchRot, sourceLabel);
+            styleCorrections.push(
+              `避线分支: ${sourceLabel ?? '引脚'}(${net}) 外延方向已有直连导线，禁止将符号直接压在线上，已自动垂直 T 形引出分支。`,
+            );
+            return true;
+          }
+        }
+      }
+    } else if (isVert) {
+      const wx = wire.a.x;
+      const wMinY = Math.min(wire.a.y, wire.b.y);
+      const wMaxY = Math.max(wire.a.y, wire.b.y);
+      const midY = snapBetween((wMinY + wMaxY) / 2, wMinY, wMaxY, 5);
+      const tapCandidates = Array.from(
+        new Set(
+          [
+            snapBetween(ep.y + vec.dy * 20, wMinY, wMaxY, 5),
+            midY,
+            snapBetween(ep.y + vec.dy * 30, wMinY, wMaxY, 5),
+            snapBetween(ep.y + vec.dy * 10, wMinY, wMaxY, 5),
+            snapBetween(ep.y, wMinY, wMaxY, 5),
+          ].filter((ty) => ty >= wMinY - 0.5 && ty <= wMaxY + 0.5),
+        ),
+      );
+      const dxList = [30, -30, 40, -40, 50, -50];
+      for (const tapY of tapCandidates) {
+        const tapPt: Point2D = { x: wx, y: tapY };
+        if (allPinPoints.some((p) => !samePt(p, ep) && samePt(p, tapPt))) continue;
+        for (const dx of dxList) {
+          const tipX = roundHalf(wx + dx);
+          const branchRot = flagRotationAlongWire(kind, dx > 0 ? 0 : 180);
+          const eps = [ep, tapPt];
+          if (
+            segmentClearForStub(eps, tapPt, { x: tipX, y: tapY }, net) &&
+            !hasFlagCollision(eps, kind, tipX, tapY, branchRot, net)
+          ) {
+            await createWireSeg([wx, tapY, tipX, tapY], undefined, net);
+            await createFlagAt(kind, net, tipX, tapY, branchRot, sourceLabel);
+            styleCorrections.push(
+              `避线分支: ${sourceLabel ?? '引脚'}(${net}) 外延方向已有直连导线，禁止将符号直接压在线上，已自动水平 T 形引出分支。`,
+            );
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  // Helper: T-branch a NetPort cleanly OFF an existing wire (prefers horizontal readable orientation!)
+  const tryTBranchPortOffWire = async (
+    ep: RouteEndpoint,
+    wire: TrackedWireSegment,
+    dir: 'IN' | 'OUT' | 'BI',
+    net: string,
+  ): Promise<boolean> => {
+    const vec = dirVectorFromRotation(ep.rotation);
+    const isHoriz = Math.abs(wire.a.y - wire.b.y) <= 0.5;
+    const isVert = Math.abs(wire.a.x - wire.b.x) <= 0.5;
+
+    if (isHoriz) {
+      const wy = wire.a.y;
+      const wMinX = Math.min(wire.a.x, wire.b.x);
+      const wMaxX = Math.max(wire.a.x, wire.b.x);
+      const midX = snapBetween((wMinX + wMaxX) / 2, wMinX, wMaxX, 5);
+      const tapCandidates = Array.from(
+        new Set(
+          [
+            midX,
+            snapBetween(ep.x + vec.dx * 20, wMinX, wMaxX, 5),
+            snapBetween(ep.x + vec.dx * 10, wMinX, wMaxX, 5),
+            snapBetween(ep.x, wMinX, wMaxX, 5),
+          ].filter((tx) => tx >= wMinX - 0.5 && tx <= wMaxX + 0.5),
+        ),
+      );
+      const dyList = [30, -30, 40, -40, 50, -50];
+      const elbowDirs: Array<1 | -1> = vec.dx < 0 ? [-1, 1] : [1, -1];
+
+      // Pass 1: perpendicular T-branch + 20-unit horizontal elbow -> horizontal, highly readable NetPort!
+      for (const tapX of tapCandidates) {
+        const tapPt: Point2D = { x: tapX, y: wy };
+        if (allPinPoints.some((p) => !samePt(p, ep) && samePt(p, tapPt))) continue;
+        const eps = [ep, tapPt];
+        for (const dy of dyList) {
+          const tipY = roundHalf(wy + dy);
+          if (!segmentClearForStub(eps, tapPt, { x: tapX, y: tipY }, net)) continue;
+          for (const ex of elbowDirs) {
+            const tipX = roundHalf(tapX + ex * 20);
+            const horizDir: 0 | 180 = ex > 0 ? 0 : 180;
+            const elbowPts = [...eps, { x: tapX, y: tipY }];
+            if (
+              segmentClearForStub(elbowPts, { x: tapX, y: tipY }, { x: tipX, y: tipY }, net) &&
+              !hasPortCollision(elbowPts, horizDir, tipX, tipY, net)
+            ) {
+              await createWireSeg(
+                [
+                  [tapX, wy, tapX, tipY],
+                  [tapX, tipY, tipX, tipY],
+                ],
+                undefined,
+                net,
+              );
+              await createPortAt(dir, net, tipX, tipY, portRotationAlongWire(dir, horizDir), horizDir);
+              styleCorrections.push(
+                `避线分支: 端口 '${net}' 禁止直接压在导线上，已自动 T 形引出独立分支放置。`,
+              );
+              return true;
+            }
+          }
+        }
+      }
+
+      // Pass 2: pure vertical T-branch fallback
+      for (const tapX of tapCandidates) {
+        const tapPt: Point2D = { x: tapX, y: wy };
+        if (allPinPoints.some((p) => !samePt(p, ep) && samePt(p, tapPt))) continue;
+        const eps = [ep, tapPt];
+        for (const dy of dyList) {
+          const tipY = roundHalf(wy + dy);
+          const vDir: 90 | 270 = dy > 0 ? 90 : 270;
+          if (
+            segmentClearForStub(eps, tapPt, { x: tapX, y: tipY }, net) &&
+            !hasPortCollision(eps, vDir, tapX, tipY, net)
+          ) {
+            await createWireSeg([tapX, wy, tapX, tipY], undefined, net);
+            await createPortAt(dir, net, tapX, tipY, portRotationAlongWire(dir, vDir), vDir);
+            styleCorrections.push(
+              `避线分支: 端口 '${net}' 禁止直接压在导线上，已自动垂直 T 形引出独立分支放置。`,
+            );
+            return true;
+          }
+        }
+      }
+    } else if (isVert) {
+      const wx = wire.a.x;
+      const wMinY = Math.min(wire.a.y, wire.b.y);
+      const wMaxY = Math.max(wire.a.y, wire.b.y);
+      const midY = snapBetween((wMinY + wMaxY) / 2, wMinY, wMaxY, 5);
+      const tapCandidates = Array.from(
+        new Set(
+          [
+            midY,
+            snapBetween(ep.y + vec.dy * 20, wMinY, wMaxY, 5),
+            snapBetween(ep.y + vec.dy * 10, wMinY, wMaxY, 5),
+            snapBetween(ep.y, wMinY, wMaxY, 5),
+          ].filter((ty) => ty >= wMinY - 0.5 && ty <= wMaxY + 0.5),
+        ),
+      );
+      const dxList = [-30, 30, -40, 40, -50, 50];
+      for (const tapY of tapCandidates) {
+        const tapPt: Point2D = { x: wx, y: tapY };
+        if (allPinPoints.some((p) => !samePt(p, ep) && samePt(p, tapPt))) continue;
+        const eps = [ep, tapPt];
+        for (const dx of dxList) {
+          const tipX = roundHalf(wx + dx);
+          const hDir: 0 | 180 = dx > 0 ? 0 : 180;
+          if (
+            segmentClearForStub(eps, tapPt, { x: tipX, y: tapY }, net) &&
+            !hasPortCollision(eps, hDir, tipX, tapY, net)
+          ) {
+            await createWireSeg([wx, tapY, tipX, tapY], undefined, net);
+            await createPortAt(dir, net, tipX, tapY, portRotationAlongWire(dir, hDir), hDir);
+            styleCorrections.push(
+              `避线分支: 端口 '${net}' 禁止直接压在导线上，已自动水平 T 形引出独立分支放置。`,
+            );
+            return true;
+          }
+        }
+      }
     }
     return false;
   };
 
   // Helper: check whether an orthogonal segment touches an unrelated pin, cuts a component body, or shorts a foreign wire
   const segmentClearForStub = (
-    epOrList: RouteEndpoint | RouteEndpoint[],
+    epOrList: Point2D | Point2D[],
     a: Point2D,
     b: Point2D,
     myNet?: string,
@@ -1808,6 +2087,15 @@ export async function connectSchematicNets(
     // Straight-outward flag rotation strictly follows the pin/stub wire exit direction (0/90/180/270)
     const hasWireDir = ep.hasPinDirection || stubLen > 0;
     const flagRot = resolveAlignedFlagRot(kind, ep.rotation, rotOpt, hasWireDir, sourceLabel, net);
+
+    // Guardrail: NEVER place a Power/GND symbol directly INLINE on top of an existing same-net/pin wire
+    // (e.g. C10.1 -> U2.4 horizontal wire with VDD_3V3 stub=10) -> T-branch cleanly perpendicular off the wire!
+    const initX = roundHalf(ep.x + vec.dx * stubLen);
+    const initY = roundHalf(ep.y + vec.dy * stubLen);
+    const inlineHit = findOwnInlineWireHit(ep, initX, initY, estimateFlagBBox(kind, initX, initY, flagRot), net);
+    if (inlineHit && (await tryTBranchFlagOffWire(ep, inlineHit, net, kind, sourceLabel))) {
+      return;
+    }
 
     // Helper: try clean vertical L-bend avoidance for squeezed horizontal pins or near-border pins
     const tryAutoLBend = async (): Promise<boolean> => {
@@ -2501,9 +2789,16 @@ export async function connectSchematicNets(
         const hasWireDir = ep.hasPinDirection || stubLen > 0;
         const safeRot = resolveAlignedPortRotation(dir, wireDir, p.rotation, hasWireDir, net);
 
-        // Collision & sheet-boundary check for single-pin NetPort
+        // Guardrail: NEVER place a NetPort directly INLINE on top of an existing same-net/pin wire (e.g. J1.B6 -> D1.1)
+        // -> automatically T-branch cleanly off the wire!
         const reqPx = roundHalf(ep.x + vec.dx * stubLen);
         const reqPy = roundHalf(ep.y + vec.dy * stubLen);
+        const inlinePortHit = findOwnInlineWireHit(ep, reqPx, reqPy, estimatePortBBox(wireDir, reqPx, reqPy), net);
+        if (inlinePortHit && (await tryTBranchPortOffWire(ep, inlinePortHit, dir, net))) {
+          continue;
+        }
+
+        // Collision & sheet-boundary check for single-pin NetPort
         const reqOk =
           (stubLen === 0 || segmentClearForStub(ep, ep, { x: reqPx, y: reqPy }, net)) &&
           !hasPortCollision(ep, wireDir, reqPx, reqPy, net);

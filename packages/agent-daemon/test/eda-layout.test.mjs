@@ -874,3 +874,58 @@ test('eda_sch_connect keeps flags inside sheet borders (no OBJECTOUTSIDESHEET) A
     `expected layout_warnings after crowding modify, got: ${JSON.stringify(jammed)}`,
   );
 });
+
+test('eda_sch_connect locks wire net labels to horizontal segments AND forbids placing flags/ports inline on existing wires', async () => {
+  const bridge = createMockBridge();
+
+  // U1 at (400, 400): U1.1@(340, 425, 180°), U1.2@(340, 405, 180°)
+  // C10 horizontal at (240, 425): C10.2@(260, 425, 0°) -> directly facing U1.1 (exact C10.1 -> U2.4 scenario!)
+  // R11 horizontal at (280, 325): R11.2@(300, 325, 0°) -> tall vertical jog (Δy=80 > Δx=40) to U1.2@(340, 405) (exact R11 -> U2.6 scenario!)
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 400, y: 400 },
+      { ref: 'C10', lcsc: 'C30003', x: 240, y: 425, rotation: 0 },
+      { ref: 'R11', lcsc: 'C20002', x: 280, y: 325, rotation: 0 },
+    ],
+  });
+
+  const res = await connectSchematicNets(bridge, {
+    wires: [
+      { from: 'C10.2', to: 'U1.1' },
+      { from: 'R11.2', to: 'U1.2', net: 'USB_DM_CH340' },
+    ],
+    flags: [
+      // Attempting to place VDD_3V3 inline on the C10.2 -> U1.1 horizontal wire (exact Image 2 bug!)
+      { pin: 'C10.2', net: 'VDD_3V3', stub: 10 },
+    ],
+    ports: [
+      // Attempting to place a NetPort inline on the C10.2 -> U1.1 horizontal wire (e.g. J1.B6 -> D1.1)
+      { pin: 'U1.1', net: 'TEST_PORT', dir: 'BI', stub: 10 },
+    ],
+  });
+  assert.equal(res.ok, true);
+
+  // 1. Wire net label 'USB_DM_CH340' MUST be attached ONLY to a horizontal wire segment (never a vertical segment!)
+  const labeledWires = bridge.createdWires.filter((w) => w.net === 'USB_DM_CH340');
+  assert.equal(labeledWires.length, 1, 'exactly one segment should carry USB_DM_CH340 net label');
+  const [x1, y1, x2, y2] = labeledWires[0].line;
+  assert.equal(y1, y2, `labeled segment must be horizontal (y1===y2), got [${x1},${y1},${x2},${y2}]`);
+  assert.ok(Math.abs(x2 - x1) > 0, 'labeled horizontal segment must have non-zero width');
+
+  // 2. VDD_3V3 flag MUST NOT sit inline on y=425; it must T-branch vertically UP (y > 425, rot=0 UP)!
+  const vdd = bridge.createdFlags.find((f) => f.net === 'VDD_3V3');
+  assert.ok(vdd, 'VDD_3V3 flag must be created');
+  assert.ok(vdd.y > 425, `VDD_3V3 must T-branch UP off the y=425 wire, got (${vdd.x},${vdd.y})`);
+  assert.equal(vdd.rot, 0, 'T-branched upward VDD_3V3 must point UP (rot=0)');
+
+  // 3. TEST_PORT MUST NOT sit inline on y=425; it must T-branch cleanly off the wire (y !== 425)!
+  const port = bridge.createdPorts.find((p) => p.net === 'TEST_PORT');
+  assert.ok(port, 'TEST_PORT must be created');
+  assert.notEqual(port.y, 425, `TEST_PORT must NOT sit inline on y=425 wire, got (${port.x},${port.y})`);
+
+  // 4. Verify style_corrections explains the automatic T-branching
+  assert.ok(
+    res.style_corrections?.some((s) => s.includes('避线分支')),
+    `expected 避线分支 correction, got: ${JSON.stringify(res.style_corrections)}`,
+  );
+});

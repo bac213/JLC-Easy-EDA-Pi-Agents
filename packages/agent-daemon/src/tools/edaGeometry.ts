@@ -1074,6 +1074,7 @@ function scorePolyline(
   bodyObstacles: BBox[],
   forbiddenPins: Point2D[],
   avoidWireSegments: Array<[Point2D, Point2D]>,
+  preferHorizontalForLabelWidth = 0,
 ): number {
   const clean = simplifyPolyline(pts);
   if (clean.length < 2) return 1e9;
@@ -1098,10 +1099,16 @@ function scorePolyline(
   }
 
   let totalLen = 0;
+  let maxHorizLen = 0;
   for (let i = 0; i < clean.length - 1; i++) {
     const a = clean[i];
     const b = clean[i + 1];
-    totalLen += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+    const dx = Math.abs(b.x - a.x);
+    const dy = Math.abs(b.y - a.y);
+    totalLen += dx + dy;
+    if (dy <= 0.5 && dx > maxHorizLen) {
+      maxHorizLen = dx;
+    }
 
     // Penalize passing through component bodies
     for (const obs of bodyObstacles) {
@@ -1129,6 +1136,9 @@ function scorePolyline(
 
   const bends = Math.max(0, clean.length - 2);
   cost += bends * 45 + totalLen;
+  if (preferHorizontalForLabelWidth > 0 && maxHorizLen < preferHorizontalForLabelWidth) {
+    cost += (preferHorizontalForLabelWidth - maxHorizLen) * 2.5;
+  }
   return cost;
 }
 
@@ -1144,6 +1154,7 @@ export function routeOrthogonalWire(
     bodyObstacles?: BBox[];
     forbiddenPins?: Point2D[];
     avoidWireSegments?: Array<[Point2D, Point2D]>;
+    preferHorizontalForLabelWidth?: number;
   } = {},
 ): number[] | number[][] {
   if (options.style === 'direct') {
@@ -1240,10 +1251,11 @@ export function routeOrthogonalWire(
     }
   }
 
+  const labelWidth = options.preferHorizontalForLabelWidth ?? 0;
   let bestPts = candidates[0];
   let bestScore = Infinity;
   for (const cand of candidates) {
-    const sc = scorePolyline(cand, p1, p2, bodyObstacles, forbiddenPins, avoidWireSegments);
+    const sc = scorePolyline(cand, p1, p2, bodyObstacles, forbiddenPins, avoidWireSegments, labelWidth);
     if (sc < bestScore) {
       bestScore = sc;
       bestPts = cand;
