@@ -152,7 +152,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_component_pins",
     label: "器件引脚坐标与网络查询",
     description:
-      "查询当前原理图页上指定器件的精确引脚编号、引脚名、画布绝对坐标 (x, y) 及所属网络名。原理图连线施工或核对符号引脚定义时优先使用。",
+      "查询当前原理图页上【已放置】器件的精确引脚编号、引脚名、画布绝对坐标 (x, y) 及所属网络名。原理图连线施工或核对已摆器件引脚坐标时使用（查未放置库器件的符号引脚请用 search_parts(lcsc_ids=[...], inspect_eda_lib=true) 或 eda_sch_place(preview_only=true)）。",
     parameters: Type.Object({
       designators: Type.Optional(
         Type.Array(Type.String(), {
@@ -323,7 +323,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_place",
       label: "原理图几何预查与对齐放器件",
       description:
-        "支持两种模式：(1) preview_only=true（推荐先跑）：不改画布，一次查清当前页图框安全区 canvas 及每个器件的符号尺寸、各边引脚分布与 2-pin 旋转提示 rotate_hint；(2) 批量摆放：主干 IC/连接器用绝对坐标 (x,y) 在 recommended_main_area 内留足走廊（大器件间距 >= 100~140）先摆，外围阻容感优先用 align:{my_pin,to,gap} 精准对齐引脚直连（对地去耦电容按 rotate_hint 竖放）。放完自动返回精确引脚坐标、bbox 及碰撞/侵入标题栏警告 layout_warnings。",
+        "支持两种模式：(1) preview_only=true（推荐先跑）：不改画布，一次查清当前页图框安全区 canvas 及每个器件的符号尺寸、各边引脚分布与 2-pin 旋转提示 rotate_hint；(2) 批量摆放：主干 IC/连接器用绝对坐标 (x,y) 在 recommended_main_area 内留足走廊（大器件间距 >= 100~140）先摆，外围阻容感优先用 align:{my_pin,to,gap} 精准对齐引脚直连。画风规范：对地去耦电容/下拉电阻请摆在电源或信号线【下方】，使电源/信号接上端、GND 接下端朝下（避免倒立朝天 GND）。放完自动返回精确引脚坐标、bbox 及碰撞/侵入标题栏警告 layout_warnings。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
@@ -399,7 +399,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_connect",
       label: "原理图避障连线与汇流旗标",
       description:
-        "声明式批量连线与挂旗标：(1) wires 按 '位号.引脚号' 自动走避开器件本体与无关引脚的干净正交折线；(2) flags / ports 支持单引脚 pin 或多引脚 pins:[...] —— 同侧多个同网引脚（如多个 GND/SHELL/双OUT、或一排竖置去耦电容的顶端/底端）强烈建议合并进一个 pins 数组，自动画公共汇流母线并只放唯一一个电源/地/网标符号，彻底杜绝叠字和符号堆叠。",
+        "声明式批量连线与挂旗标。必须遵守原理图工程规范：(1) 所有电源网络（如 VDD_3V3、VBUS_5V、VBAT、SYS_IN、5V/3V3）必须放在 flags 中使用标准电源符号（VCC），所有地网络（GND/AGND/PGND）必须放在 flags 中使用标准地符号（全局天然跨页互通）；严禁对电源或地使用 ports 跨页端口、严禁在 flags 中给电源/地设 type='NET'、严禁在 wires.net 上给电源/地贴普通导线文字标签（服务端也会自动纠偏）；(2) ports 仅用于跨页普通信号线（如 I2C_SDA、UART_TX、EN_3V3）；(3) 同侧多个同网引脚（如多个 GND/SHELL、或一排去耦电容底端）优先合并进 pins:[...] 公共汇流母线只挂 1 个符号；(4) wires 自动避让器件本体与无关引脚，flags 自动避让相邻导线与器件。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -409,7 +409,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             Type.Object({
               from: Type.String({ description: "起点：'位号.引脚号'（如 'U1.5'）或坐标 'x,y'" }),
               to: Type.String({ description: "终点：'位号.引脚号'（如 'C1.1'）或坐标 'x,y'" }),
-              net: Type.Optional(Type.String({ description: "可选导线网络名（自动附带网络标签）" })),
+              net: Type.Optional(
+                Type.String({
+                  description:
+                    "可选普通信号导线网络名（自动附带网络标签）。严禁用于电源/地网络（电源/地请用 flags 挂标准电源/地符号，不要在导线上贴文字标签）",
+                }),
+              ),
               style: Type.Optional(
                 Type.Union([Type.Literal("L_HV"), Type.Literal("L_VH"), Type.Literal("direct")], {
                   description: "可选强制走向；留空则自动按引脚朝向与障碍物避让选最优正交路径",
@@ -439,7 +444,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                     Type.Literal("PGND"),
                     Type.Literal("NET"),
                   ],
-                  { description: "旗标类型；留空则按网络名自动推断（电源→VCC，地→GND/AGND，普通信号→NET标签）" },
+                  {
+                    description:
+                      "旗标类型；留空按网络名自动推断（电源→VCC 标准电源符号，地→GND/AGND/PGND 标准地符号，普通信号→NET 网络标签）。禁止给电源/地传 NET",
+                  },
                 ),
               ),
               stub: Type.Optional(Type.Number({ description: "引出短导线长度（10 mil 单位），默认电源/地 20~30、NET 标签 50" })),
@@ -464,7 +472,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               stub: Type.Optional(Type.Number({ description: "引出短导线长度，默认 30~40" })),
               rotation: Type.Optional(Type.Number({ description: "可选端口旋转角度，默认顺引脚朝向" })),
             }),
-            { description: "跨页/模块对外端口清单" },
+            {
+              description:
+                "跨页普通信号端口清单（仅用于跨页普通信号线如 I2C_SDA/UART_TX；严禁放电源 VDD/VBUS/VBAT/SYS_IN 或 GND/AGND/PGND！）",
+            },
           ),
         ),
       }),

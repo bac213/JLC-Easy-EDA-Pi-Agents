@@ -10,6 +10,7 @@ import {
   transformLocalPoint,
 } from '../dist/tools/edaGeometry.js';
 import {
+  classifyPowerOrGroundNet,
   connectSchematicNets,
   editSchematicPrimitives,
   placeSchematicComponents,
@@ -187,6 +188,7 @@ function createMockBridge() {
   const placedComps = new Map();
   const createdWires = [];
   const createdFlags = [];
+  const createdPorts = [];
 
   const SYMBOLS = {
     'sym-ic': {
@@ -223,6 +225,7 @@ function createMockBridge() {
   const bridge = {
     createdWires,
     createdFlags,
+    createdPorts,
     placedComps,
     async callEda(method, args = []) {
       if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
@@ -289,6 +292,11 @@ function createMockBridge() {
         const fid = `f${seq++}`;
         createdFlags.push({ id: fid, ident: args[0], net: args[1], x: args[2], y: args[3], rot: args[4] });
         return { primitiveId: fid };
+      }
+      if (method === 'sch_PrimitiveComponent.createNetPort') {
+        const pid = `np${seq++}`;
+        createdPorts.push({ id: pid, dir: args[0], net: args[1], x: args[2], y: args[3], rot: args[4] });
+        return { primitiveId: pid };
       }
       return undefined;
     },
@@ -379,4 +387,80 @@ test('E2E: preview_only -> batch place with align -> multi-pin bus trunk flags &
   });
   assert.equal(editRes.ok, true);
   assert.ok(editRes.modified[0].pins.some((s) => s.includes('2@(260,405,0°)')));
+});
+
+test('classifyPowerOrGroundNet accurately separates power/ground rails from control/sense signals', () => {
+  // Power rails
+  for (const n of ['VDD_3V3', 'VBUS_5V', 'VBAT', 'SYS_IN', '+5V', '3V3', 'D3V3', 'VIN', 'PWR_5V', 'MCU_VDD']) {
+    assert.equal(classifyPowerOrGroundNet(n), 'VCC', `expected ${n} -> VCC`);
+  }
+  // Ground rails
+  assert.equal(classifyPowerOrGroundNet('GND'), 'GND');
+  assert.equal(classifyPowerOrGroundNet('DGND'), 'GND');
+  assert.equal(classifyPowerOrGroundNet('AGND'), 'AGND');
+  assert.equal(classifyPowerOrGroundNet('PGND'), 'PGND');
+
+  // Ordinary / control / sense signals MUST NOT be misclassified as power
+  for (const s of ['VBUS_DET', 'VBAT_ADC', 'PWR_EN', 'VDD_EN', 'PGOOD', 'VOUT_FB', 'I2C_SDA', 'CC1', 'SW_A']) {
+    assert.equal(classifyPowerOrGroundNet(s), null, `expected signal ${s} -> null`);
+  }
+});
+
+test('eda_sch_connect enforces power/ground symbol guardrails and avoids flag/port collisions', async () => {
+  const bridge = createMockBridge();
+
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 400, y: 400 },
+      { ref: 'R1', lcsc: 'C20002', rotation: 0, align: { my_pin: '2', to: 'U1.1', gap: 60 } },
+      // Vertical cap with GND on top (pin1 at top, rot=90°) to test upside-down GND warning
+      { ref: 'C1', lcsc: 'C30003', rotation: 270, x: 560, y: 420 },
+    ],
+  });
+
+  const res = await connectSchematicNets(bridge, {
+    wires: [
+      // Misusing wire.net on a power rail -> should strip blue text label and emit style_corrections
+      { from: 'R1.2', to: 'U1.1', net: 'VBUS_5V' },
+    ],
+    flags: [
+      // Misusing type='NET' on SYS_IN -> must auto-upgrade to Power symbol
+      { pin: 'U1.5', net: 'SYS_IN', type: 'NET' },
+      // Adjacent pins U1.3 (y=365) and U1.4 (y=355) -> U1.3 GND at stub=20 would smash into U1.4, so stub auto-extends!
+      { pin: 'U1.3', net: 'GND' },
+      // Upside-down GND on top of C1 -> should warn
+      { pin: 'C1.1', net: 'GND' },
+    ],
+    ports: [
+      // Misusing NetPort for GND and VDD_3V3 -> MUST NOT create any NetPort, auto-convert to standard flags!
+      { pin: 'R1.1', net: 'GND', dir: 'BI' },
+      { pin: 'C1.2', net: 'VDD_3V3', dir: 'OUT', rotation: 90 },
+      // Legitimate signal port with inward-pointing rotation (180° on a 0° right-facing pin) -> auto-fix to 0°!
+      { pin: 'U1.2', net: 'I2C_SDA', dir: 'BI', rotation: 0 },
+    ],
+  });
+
+  assert.equal(res.ok, true);
+
+  // 1. Wire VBUS_5V text label was stripped
+  assert.equal(bridge.createdWires[0].net, undefined);
+
+  // 2. ONLY I2C_SDA became a NetPort (GND & VDD_3V3 were intercepted and turned into standard flags!)
+  assert.equal(bridge.createdPorts.length, 1);
+  assert.equal(bridge.createdPorts[0].net, 'I2C_SDA');
+  // U1.2 faces 180° left, caller wrongly passed rotation=0° (inward!), auto-fixed to 180°!
+  assert.equal(bridge.createdPorts[0].rot, 180);
+
+  // 3. SYS_IN, GND(U1.3), GND(C1.1), GND(R1.1), VDD_3V3(C1.2) all became standard Power/Ground flags
+  const sysFlag = bridge.createdFlags.find((f) => f.net === 'SYS_IN');
+  assert.equal(sysFlag?.ident, 'Power');
+  const vddFlag = bridge.createdFlags.find((f) => f.net === 'VDD_3V3');
+  assert.equal(vddFlag?.ident, 'Power');
+  const r1GndFlag = bridge.createdFlags.find((f) => f.net === 'GND' && f.y === 425);
+  assert.equal(r1GndFlag?.ident, 'Ground');
+
+  // 4. U1.3 (at 340, 365 facing 180°) has adjacent pin U1.4 at (340, 355); stub=20 puts GND box [308..332, 341..367] clear of U1.4(340,355)
+  // Verify style_corrections and upside-down GND style_warnings are present
+  assert.ok(Array.isArray(res.style_corrections) && res.style_corrections.length >= 4);
+  assert.ok(Array.isArray(res.style_warnings) && res.style_warnings.some((w) => w.includes('倒立')));
 });

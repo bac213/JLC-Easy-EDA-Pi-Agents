@@ -1,6 +1,7 @@
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import {
   analyzeLayoutCollisions,
+  bboxesOverlap,
   computeSheetSafeArea,
   dirVectorFromRotation,
   expandBBox,
@@ -958,20 +959,71 @@ export interface ConnectSchematicInput {
   ports?: PortSpecInput[];
 }
 
-function inferFlagType(net: string, explicit?: FlagSpecInput['type']): 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET' {
-  if (explicit) return explicit;
+const SIGNAL_SUFFIX_RE =
+  /(?:_|^)(?:EN|EN\d*|DET|SENSE|SNS|ADC|MON|FB|PG|PGOOD|GOOD|OK|FLT|FAULT|INT|IRQ|RST|RESET|KEY|BTN|SW|CTRL|SEL|FLAG|STAT|CHG|NTC|TS|UVLO|OVP|OCP|PWM|CLK|SCL|SDA|TX|RX|MOSI|MISO|CS|CE|SHDN|SYNC|MODE|LIM|ILIM|ISET|TMR|ITERM)$/i;
+
+/**
+ * Strictly classify whether a net name represents a Power or Ground rail.
+ * Returns null for ordinary signal nets (including control/sense signals like VBUS_DET, PWR_EN, VBAT_ADC).
+ */
+export function classifyPowerOrGroundNet(net: string): 'VCC' | 'GND' | 'AGND' | 'PGND' | null {
   const up = net.trim().toUpperCase();
-  if (/^(AGND|AVSS)$/.test(up)) return 'AGND';
-  if (/^(PGND|PE|EARTH|CHASSIS)$/.test(up)) return 'PGND';
-  if (/^(GND|DGND|SGND|VSS|GND_.*)$/.test(up)) return 'GND';
+  if (!up) return null;
+
+  if (/^(AGND|AVSS|GNDA|GND_A|GND_ANA|ANALOG_GND)$/.test(up)) return 'AGND';
+  if (/^(PGND|PE|EARTH|CHASSIS|SHIELD|GNDP|GND_P|GND_PWR|POWER_GND)$/.test(up)) return 'PGND';
+  if (/^(GND|DGND|SGND|VSS|GNDD|GND_.*|.*_GND)$/.test(up)) return 'GND';
+
+  // Exclude control / detect / feedback / sense signal names before matching power rail patterns
+  if (SIGNAL_SUFFIX_RE.test(up)) return null;
+
+  if (/^[+-]?\d+(?:\.\d+)?V\d*$/.test(up) || /^[+-]?[ADP]?\d+V\d+$/.test(up)) {
+    return 'VCC';
+  }
   if (
-    /^(\+?\d+(\.\d+)?V|\+?V(CC|DD|BUS|BAT|IN|OUT|SYS|CORE)|[AD]?[1-9]V\d|CORE_\dV\d|V\d+V\d)/.test(
+    /^[+-]?(?:VCC|VDD|VBUS|VBAT|VIN|VOUT|VSYS|VCORE|VPP|VEE|VUSB|VCHG|VPWR|BATT|VBATT|SYS_IN|SYS_PWR|SYS_5V|SYS_3V3|PWR_IN|PWR_OUT|PWR_5V|PWR_3V3|POWER)(?:$|[_0-9A-Z])/.test(
       up,
     )
   ) {
     return 'VCC';
   }
-  return 'NET';
+  if (/(?:_VCC|_VDD|_VBUS|_VBAT|_VSYS|_PWR|_POWER|_3V3|_5V|_1V8|_2V5|_12V|_24V|_3\.3V|_5\.0V)$/.test(up)) {
+    return 'VCC';
+  }
+
+  return null;
+}
+
+function inferFlagType(net: string, explicit?: FlagSpecInput['type']): 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET' {
+  const railKind = classifyPowerOrGroundNet(net);
+  if (explicit) {
+    // Enforce schematic standard: Power/GND rails must NEVER be downgraded to plain NET text labels
+    if (explicit === 'NET' && railKind) return railKind;
+    return explicit;
+  }
+  return railKind ?? 'NET';
+}
+
+function estimateFlagBBox(
+  kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+  fx: number,
+  fy: number,
+  rot: number,
+): BBox {
+  const deg = normalizeRotation90(rot);
+  const pointsDown = kind === 'VCC' ? deg === 180 : deg === 0;
+  if (pointsDown) {
+    return { minX: fx - 12, minY: fy - 24, maxX: fx + 12, maxY: fy + 2 };
+  }
+  return { minX: fx - 12, minY: fy - 2, maxX: fx + 12, maxY: fy + 24 };
+}
+
+function segIntersectsBox(a: Point2D, b: Point2D, box: BBox): boolean {
+  const minX = Math.min(a.x, b.x);
+  const maxX = Math.max(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  const maxY = Math.max(a.y, b.y);
+  return maxX > box.minX && minX < box.maxX && maxY > box.minY && minY < box.maxY;
 }
 
 function flagIdentFromKind(kind: 'VCC' | 'GND' | 'AGND' | 'PGND'): 'Power' | 'Ground' | 'AnalogGround' | 'ProtectGround' {
@@ -1037,6 +1089,32 @@ export async function connectSchematicNets(
   const flagIds: string[] = [];
   const portIds: string[] = [];
   const errors: string[] = [];
+  const styleCorrections: string[] = [];
+  const styleWarnings: string[] = [];
+  const upsideDownGndRefs: string[] = [];
+
+  // Track drawn wire segments & placed flag footprints for 24x24 symbol collision avoidance
+  const drawnWireSegments: Array<[Point2D, Point2D]> = [];
+  const usedFlagBoxes: BBox[] = [];
+
+  const recordWireLine = (line: number[] | number[][]) => {
+    if (Array.isArray(line[0])) {
+      for (const seg of line as number[][]) {
+        if (seg.length >= 4) {
+          drawnWireSegments.push([
+            { x: seg[0], y: seg[1] },
+            { x: seg[2], y: seg[3] },
+          ]);
+        }
+      }
+    } else if (line.length >= 4) {
+      const flat = line as number[];
+      drawnWireSegments.push([
+        { x: flat[0], y: flat[1] },
+        { x: flat[2], y: flat[3] },
+      ]);
+    }
+  };
 
   const createWireSeg = async (line: number[] | number[][], net?: string) => {
     const res = (await bridge.callEda(
@@ -1046,10 +1124,8 @@ export async function connectSchematicNets(
     )) as Record<string, unknown> | undefined;
     const wid = str(res?.primitiveId);
     if (wid) wireIds.push(wid);
+    recordWireLine(line);
   };
-
-  // Track placed flag tip coordinates to avoid stacking adjacent horizontal flags on top of each other
-  const usedFlagTips: Point2D[] = [];
 
   const createFlagAt = async (
     kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
@@ -1057,15 +1133,21 @@ export async function connectSchematicNets(
     fx: number,
     fy: number,
     rot: number,
+    sourceLabel?: string,
   ) => {
+    const rx = roundHalf(fx);
+    const ry = roundHalf(fy);
     const fRes = (await bridge.callEda(
       'sch_PrimitiveComponent.createNetFlag',
-      [flagIdentFromKind(kind), net, roundHalf(fx), roundHalf(fy), rot, false],
+      [flagIdentFromKind(kind), net, rx, ry, rot, false],
       8000,
     )) as Record<string, unknown> | undefined;
     const fid = str(fRes?.primitiveId);
     if (fid) flagIds.push(fid);
-    usedFlagTips.push({ x: roundHalf(fx), y: roundHalf(fy) });
+    usedFlagBoxes.push(estimateFlagBBox(kind, rx, ry, rot));
+    if (kind !== 'VCC' && normalizeRotation90(rot) === 180 && sourceLabel) {
+      upsideDownGndRefs.push(sourceLabel);
+    }
   };
 
   const createPortAt = async (
@@ -1075,14 +1157,16 @@ export async function connectSchematicNets(
     py: number,
     rot: number,
   ) => {
+    const rx = roundHalf(px);
+    const ry = roundHalf(py);
     const pRes = (await bridge.callEda(
       'sch_PrimitiveComponent.createNetPort',
-      [dir, net, roundHalf(px), roundHalf(py), rot, false],
+      [dir, net, rx, ry, rot, false],
       8000,
     )) as Record<string, unknown> | undefined;
     const pid = str(pRes?.primitiveId);
     if (pid) portIds.push(pid);
-    usedFlagTips.push({ x: roundHalf(px), y: roundHalf(py) });
+    usedFlagBoxes.push({ minX: rx - 15, minY: ry - 12, maxX: rx + 15, maxY: ry + 12 });
   };
 
   // 1. Obstacle-aware orthogonal pin-to-pin wires
@@ -1097,6 +1181,18 @@ export async function connectSchematicNets(
     if (!p2) {
       errors.push(`wire ${w.from} -> ${w.to}: 未找到终点 "${w.to}"`);
       continue;
+    }
+
+    // Standard guardrail: do NOT attach blue NET text labels onto power/GND wires (clutters pins; use Power/GND flags!)
+    let wireNetLabel = w.net?.trim() || undefined;
+    if (wireNetLabel) {
+      const railKind = classifyPowerOrGroundNet(wireNetLabel);
+      if (railKind) {
+        styleCorrections.push(
+          `规范纠偏: 导线 (${w.from}->${w.to}) 上的电源/地网络 '${wireNetLabel}' 已省略普通导线网络标签（避免压字）；电源与地请统一用 flags 挂标准 ${railKind} 符号。`,
+        );
+        wireNetLabel = undefined;
+      }
     }
 
     // Pad component body obstacles slightly (+4) so wires stay clear of outlines unless pad swallows p1/p2
@@ -1114,19 +1210,51 @@ export async function connectSchematicNets(
         bodyObstacles,
         forbiddenPins: allPinPoints,
       });
-      await createWireSeg(line, w.net);
+      await createWireSeg(line, wireNetLabel);
     } catch (err) {
       errors.push(`wire ${w.from} -> ${w.to}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // Helper: place single-pin flag
+  // Helper: check whether placing a Power/GND symbol at (fx, fy) collides with nearby bodies, other pins, wires, or flags
+  const hasFlagCollision = (
+    ep: RouteEndpoint,
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+    fx: number,
+    fy: number,
+    flagRot: number,
+  ): boolean => {
+    const fbox = estimateFlagBBox(kind, fx, fy, flagRot);
+    // 1. Overlaps another flag/port symbol
+    if (usedFlagBoxes.some((b) => bboxesOverlap(fbox, b, true))) return true;
+    // 2. Cuts into any component body
+    if (obstacles.some((o) => bboxesOverlap(fbox, o.bodyBBox, true))) return true;
+    // 3. Smashes onto any unrelated component pin (e.g. adjacent 10-mil pitch pin below/above!)
+    for (const pt of allPinPoints) {
+      if (Math.abs(pt.x - ep.x) <= 0.5 && Math.abs(pt.y - ep.y) <= 0.5) continue;
+      if (pt.x >= fbox.minX && pt.x <= fbox.maxX && pt.y >= fbox.minY && pt.y <= fbox.maxY) {
+        return true;
+      }
+    }
+    // 4. Smashes onto an already-drawn wire segment (ignoring wires terminating at ep itself)
+    for (const [sa, sb] of drawnWireSegments) {
+      const touchesSelf =
+        (Math.abs(sa.x - ep.x) <= 0.5 && Math.abs(sa.y - ep.y) <= 0.5) ||
+        (Math.abs(sb.x - ep.x) <= 0.5 && Math.abs(sb.y - ep.y) <= 0.5);
+      if (touchesSelf) continue;
+      if (segIntersectsBox(sa, sb, fbox)) return true;
+    }
+    return false;
+  };
+
+  // Helper: place single-pin flag with 24x24 symbol collision avoidance
   const placeSinglePinFlag = async (
     ep: RouteEndpoint,
     net: string,
     kind: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET',
     stubOpt?: number,
     rotOpt?: number,
+    sourceLabel?: string,
   ) => {
     const vec = dirVectorFromRotation(ep.rotation);
     let stubLen =
@@ -1136,32 +1264,41 @@ export async function connectSchematicNets(
           ? 50
           : 20;
 
-    // For single horizontal Power/GND flags, gently stagger stub length if another flag tip sits too close vertically
-    if (kind !== 'NET' && vec.dx !== 0 && stubOpt === undefined) {
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const candX = roundHalf(ep.x + vec.dx * stubLen);
-        const candY = roundHalf(ep.y);
-        const crowded = usedFlagTips.some(
-          (t) => Math.abs(t.x - candX) < 15 && Math.abs(t.y - candY) < 25,
+    if (kind === 'NET') {
+      const sx = roundHalf(ep.x + vec.dx * stubLen);
+      const sy = roundHalf(ep.y + vec.dy * stubLen);
+      await createWireSeg([ep.x, ep.y, sx, sy], net);
+      return;
+    }
+
+    const flagRot = smartFlagRotation(kind, ep.rotation, rotOpt);
+    // Auto-extend stub along outward pin direction to prevent GND/VCC symbols from smashing adjacent wires/pins/bodies
+    if (stubOpt === undefined) {
+      let chosen = stubLen;
+      let clear = false;
+      for (const candidate of [20, 40, 60, 80]) {
+        const cx = roundHalf(ep.x + vec.dx * candidate);
+        const cy = roundHalf(ep.y + vec.dy * candidate);
+        if (!hasFlagCollision(ep, kind, cx, cy, flagRot)) {
+          chosen = candidate;
+          clear = true;
+          break;
+        }
+      }
+      stubLen = chosen;
+      if (!clear && sourceLabel) {
+        styleWarnings.push(
+          `旗标拥挤: ${sourceLabel}(${net}) 周围空间较紧，符号可能靠近相邻导线/引脚，建议拉大间距或用 pins[] 合并汇流。`,
         );
-        if (!crowded) break;
-        stubLen += 20;
       }
     }
 
     const sx = roundHalf(ep.x + vec.dx * stubLen);
     const sy = roundHalf(ep.y + vec.dy * stubLen);
-
-    if (kind === 'NET') {
-      await createWireSeg([ep.x, ep.y, sx, sy], net);
-      return;
-    }
-
     if (stubLen > 0) {
       await createWireSeg([ep.x, ep.y, sx, sy]);
     }
-    const flagRot = smartFlagRotation(kind, ep.rotation, rotOpt);
-    await createFlagAt(kind, net, sx, sy, flagRot);
+    await createFlagAt(kind, net, sx, sy, flagRot, sourceLabel);
   };
 
   // Helper: place multi-pin shared trunk + ONE flag/net-label per same-side pin group
@@ -1172,6 +1309,7 @@ export async function connectSchematicNets(
     kind: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET',
     stubOpt?: number,
     rotOpt?: number,
+    sourceLabel?: string,
   ) => {
     const vec = dirVectorFromRotation(pinRot);
     const stubLen =
@@ -1203,11 +1341,11 @@ export async function connectSchematicNets(
       } else if (kind === 'VCC') {
         const tipY = roundHalf(maxY + 10);
         await createWireSeg([trunkX, maxY, trunkX, tipY]);
-        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 90, rotOpt));
+        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 90, rotOpt), sourceLabel);
       } else {
         const tipY = roundHalf(minY - 10);
         await createWireSeg([trunkX, minY, trunkX, tipY]);
-        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 270, rotOpt));
+        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 270, rotOpt), sourceLabel);
       }
     } else {
       // Vertical pins (e.g. a row of vertical decoupling caps!) -> horizontal trunk bus
@@ -1232,12 +1370,42 @@ export async function connectSchematicNets(
         const extDir = vec.dy < 0 ? -1 : 1;
         const tipY = roundHalf(trunkY + extDir * 10);
         await createWireSeg([midX, trunkY, midX, tipY]);
-        await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt));
+        await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt), sourceLabel);
       } else {
         const extDir = vec.dy > 0 ? 1 : -1;
         const tipY = roundHalf(trunkY + extDir * 10);
         await createWireSeg([midX, trunkY, midX, tipY]);
-        await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt));
+        await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt), sourceLabel);
+      }
+    }
+  };
+
+  // Helper: place flag(s) across resolved pin list (auto-grouping by outward direction)
+  const placeFlagEndpoints = async (
+    resolved: RouteEndpoint[],
+    rawRefs: string[],
+    net: string,
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET',
+    stubOpt?: number,
+    rotOpt?: number,
+  ) => {
+    const label = rawRefs.join(',');
+    if (resolved.length === 1) {
+      await placeSinglePinFlag(resolved[0], net, kind, stubOpt, rotOpt, label);
+      return;
+    }
+    const byRot = new Map<number, RouteEndpoint[]>();
+    for (const ep of resolved) {
+      const r = normalizeRotation90(ep.rotation);
+      const arr = byRot.get(r) ?? [];
+      arr.push(ep);
+      byRot.set(r, arr);
+    }
+    for (const [rot, grp] of byRot.entries()) {
+      if (grp.length === 1) {
+        await placeSinglePinFlag(grp[0], net, kind, stubOpt, rotOpt, label);
+      } else {
+        await placeBusGroupFlag(grp, rot, net, kind, stubOpt, rotOpt, label);
       }
     }
   };
@@ -1248,6 +1416,12 @@ export async function connectSchematicNets(
     if (!net) {
       errors.push(`flag ${f.pin ?? (f.pins ?? []).join(',')}: 缺少 net 名称`);
       continue;
+    }
+    const railKind = classifyPowerOrGroundNet(net);
+    if (f.type === 'NET' && railKind) {
+      styleCorrections.push(
+        `规范纠偏: 电源/地网络 '${net}' 不应使用普通网络标签 (type='NET')，已自动改为标准 ${railKind} 电源/地符号。`,
+      );
     }
     const kind = inferFlagType(net, f.type);
     const rawRefs = Array.from(
@@ -1270,31 +1444,26 @@ export async function connectSchematicNets(
     if (resolved.length === 0) continue;
 
     try {
-      if (resolved.length === 1) {
-        await placeSinglePinFlag(resolved[0], net, kind, f.stub, f.rotation);
-      } else {
-        // Group pins by outward orientation so each side gets one clean trunk bus
-        const byRot = new Map<number, RouteEndpoint[]>();
-        for (const ep of resolved) {
-          const r = normalizeRotation90(ep.rotation);
-          const arr = byRot.get(r) ?? [];
-          arr.push(ep);
-          byRot.set(r, arr);
-        }
-        for (const [rot, grp] of byRot.entries()) {
-          if (grp.length === 1) {
-            await placeSinglePinFlag(grp[0], net, kind, f.stub, f.rotation);
-          } else {
-            await placeBusGroupFlag(grp, rot, net, kind, f.stub, f.rotation);
-          }
-        }
-      }
+      await placeFlagEndpoints(resolved, rawRefs, net, kind, f.stub, f.rotation);
     } catch (err) {
       errors.push(`flag ${rawRefs.join(',')} (${net}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // 3. Cross-sheet / named NetPorts (also supports single `pin` OR multi-pin `pins[]` trunking)
+  // 3. Cross-sheet / named NetPorts (ONLY for signal nets — Power/GND are auto-converted to standard flags!)
+  const resolveSafePortRotation = (pinRot: number, explicit: number | undefined, net: string): number => {
+    const natural = smartPortRotation(pinRot);
+    if (typeof explicit !== 'number' || !Number.isFinite(explicit)) return natural;
+    const req = normalizeRotation90(explicit);
+    if ((req - natural + 360) % 360 === 180) {
+      styleCorrections.push(
+        `规范纠偏: 端口 '${net}' 指定的 rotation=${req}° 指向器件本体内部，已自动修正为朝外 ${natural}°（防端口穿件）。`,
+      );
+      return natural;
+    }
+    return req;
+  };
+
   for (const p of ports) {
     const net = str(p.net);
     if (!net) {
@@ -1321,6 +1490,20 @@ export async function connectSchematicNets(
     }
     if (resolved.length === 0) continue;
 
+    // Hard engineering guardrail: NEVER draw Power/GND rails as NetPort arrows — convert to standard Power/Ground flags!
+    const railKind = classifyPowerOrGroundNet(net);
+    if (railKind) {
+      styleCorrections.push(
+        `规范纠偏: 电源/地网络 '${net}' 不应使用跨页端口 (NetPort)，已自动转为标准 ${railKind} 电源/地符号（全局天然跨页互通；ports 仅用于跨页普通信号线）。`,
+      );
+      try {
+        await placeFlagEndpoints(resolved, rawRefs, net, railKind, undefined, undefined);
+      } catch (err) {
+        errors.push(`port->flag ${rawRefs.join(',')} (${net}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      continue;
+    }
+
     try {
       if (resolved.length === 1) {
         const ep = resolved[0];
@@ -1332,7 +1515,7 @@ export async function connectSchematicNets(
         if (stubLen > 0) {
           await createWireSeg([ep.x, ep.y, px, py]);
         }
-        await createPortAt(dir, net, px, py, smartPortRotation(ep.rotation, p.rotation));
+        await createPortAt(dir, net, px, py, resolveSafePortRotation(ep.rotation, p.rotation, net));
       } else {
         const byRot = new Map<number, RouteEndpoint[]>();
         for (const ep of resolved) {
@@ -1345,12 +1528,13 @@ export async function connectSchematicNets(
           const vec = dirVectorFromRotation(rot);
           const stubLen =
             typeof p.stub === 'number' && Number.isFinite(p.stub) ? roundHalf(Math.max(10, p.stub)) : 30;
+          const safeRot = resolveSafePortRotation(rot, p.rotation, net);
           if (grp.length === 1) {
             const ep = grp[0];
             const px = roundHalf(ep.x + vec.dx * stubLen);
             const py = roundHalf(ep.y + vec.dy * stubLen);
             await createWireSeg([ep.x, ep.y, px, py]);
-            await createPortAt(dir, net, px, py, smartPortRotation(rot, p.rotation));
+            await createPortAt(dir, net, px, py, safeRot);
           } else if (vec.dx !== 0) {
             const trunkX =
               vec.dx < 0
@@ -1363,7 +1547,7 @@ export async function connectSchematicNets(
             if (maxY - minY > 0.01) await createWireSeg([trunkX, minY, trunkX, maxY]);
             const tipX = roundHalf(trunkX + vec.dx * 20);
             await createWireSeg([trunkX, midY, tipX, midY]);
-            await createPortAt(dir, net, tipX, midY, smartPortRotation(rot, p.rotation));
+            await createPortAt(dir, net, tipX, midY, safeRot);
           } else {
             const trunkY =
               vec.dy > 0
@@ -1376,7 +1560,7 @@ export async function connectSchematicNets(
             if (maxX - minX > 0.01) await createWireSeg([minX, trunkY, maxX, trunkY]);
             const tipY = roundHalf(trunkY + vec.dy * 20);
             await createWireSeg([midX, trunkY, midX, tipY]);
-            await createPortAt(dir, net, midX, tipY, smartPortRotation(rot, p.rotation));
+            await createPortAt(dir, net, midX, tipY, safeRot);
           }
         }
       }
@@ -1385,9 +1569,18 @@ export async function connectSchematicNets(
     }
   }
 
+  if (upsideDownGndRefs.length > 0) {
+    const uniq = Array.from(new Set(upsideDownGndRefs)).slice(0, 8);
+    styleWarnings.push(
+      `画风提示: ${uniq.join('、')} 的 GND 引脚朝上导致地符号倒立；建议将对地电容/下拉电阻摆在电源/信号线下方（上接电源/信号、下挂朝下 GND）。`,
+    );
+  }
+
   const uniqueWireIds = Array.from(new Set(wireIds));
   const uniqueFlagIds = Array.from(new Set(flagIds));
   const uniquePortIds = Array.from(new Set(portIds));
+  const uniqueCorrections = Array.from(new Set(styleCorrections)).slice(0, 12);
+  const uniqueWarnings = Array.from(new Set(styleWarnings)).slice(0, 8);
 
   clearNetlistCache();
 
@@ -1402,6 +1595,8 @@ export async function connectSchematicNets(
     ...(uniqueWireIds.length > 0 ? { wire_ids: uniqueWireIds } : {}),
     ...(uniqueFlagIds.length > 0 ? { flag_ids: uniqueFlagIds } : {}),
     ...(uniquePortIds.length > 0 ? { port_ids: uniquePortIds } : {}),
+    ...(uniqueCorrections.length > 0 ? { style_corrections: uniqueCorrections } : {}),
+    ...(uniqueWarnings.length > 0 ? { style_warnings: uniqueWarnings } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
 }

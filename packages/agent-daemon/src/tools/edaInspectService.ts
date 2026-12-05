@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { EdaBridge } from '../bridge/edaBridge.js';
-import { computeSheetSafeArea, type BBox } from './edaGeometry.js';
+import { computeSheetSafeArea, getSymbolGeometry, type BBox } from './edaGeometry.js';
 
 interface NetlistPinInfo {
   name?: string;
@@ -1346,9 +1346,73 @@ export async function getComponentPins(
   });
 
   if (targets.length === 0) {
+    // Fallback: if caller passed unplaced library device UUIDs into primitive_ids, inspect their symbol pins directly
+    const hexUuids = Array.from(wantedIds).filter((id) => /^[0-9a-f]{16,32}$/i.test(id));
+    if (hexUuids.length > 0 && wantedDes.size === 0) {
+      const LCSC_SYS_LIB = '0819f05c4eef4c71ace90d822a990e87';
+      const libHits: Array<Record<string, unknown>> = [];
+      await Promise.all(
+        hexUuids.slice(0, 10).map(async (devUuid) => {
+          try {
+            const dev = (await bridge.callEda('lib_Device.get', [devUuid, LCSC_SYS_LIB], 5000)) as
+              | Record<string, unknown>
+              | undefined;
+            if (!dev || typeof dev !== 'object') return;
+            const assoc =
+              dev.association && typeof dev.association === 'object'
+                ? (dev.association as Record<string, unknown>)
+                : null;
+            const propOther =
+              dev.property &&
+              typeof dev.property === 'object' &&
+              (dev.property as Record<string, unknown>).otherProperty &&
+              typeof (dev.property as Record<string, unknown>).otherProperty === 'object'
+                ? ((dev.property as Record<string, unknown>).otherProperty as Record<string, unknown>)
+                : null;
+            const symUuid =
+              str(assoc?.symbolUuid) ||
+              str((assoc?.symbol as Record<string, unknown> | undefined)?.uuid) ||
+              str(dev.symbolUuid) ||
+              str(propOther?.['Symbol']);
+            if (!symUuid) return;
+            const geom = await getSymbolGeometry(bridge, symUuid, LCSC_SYS_LIB);
+            if (!geom) return;
+            libHits.push({
+              source: 'library_unplaced',
+              eda_device_uuid: devUuid,
+              name: str(dev.name),
+              lcsc: str(propOther?.['Supplier Part']) || undefined,
+              pin_count: geom.pins.length,
+              pins: geom.pins.map((p) => ({
+                number: p.pinNumber,
+                name: p.pinName,
+                local_x: p.x,
+                local_y: p.y,
+                side: p.side,
+                rotation: p.rotation,
+              })),
+            });
+          } catch {
+            // Not a valid system-library device UUID
+          }
+        }),
+      );
+      if (libHits.length > 0) {
+        return {
+          ok: true,
+          count: libHits.length,
+          components: libHits,
+          note: '传入的 ID 不是当前页已放置器件的 primitiveId，已自动按未放置器件库 UUID (eda_device_uuid) 查出其符号引脚定义。日常查未放置器件请优先用 search_parts(lcsc_ids=[...], inspect_eda_lib=true) 或 eda_sch_place(preview_only=true)。',
+        };
+      }
+    }
+
+    const queryParts: string[] = [];
+    if (wantedDes.size > 0) queryParts.push(`designators=${[...wantedDes].join(',')}`);
+    if (wantedIds.size > 0) queryParts.push(`primitive_ids=${[...wantedIds].join(',')}`);
     return {
       ok: false,
-      error: `当前原理图页未找到目标器件（designators=${[...wantedDes].join(',')}）。注意：若该器件在其他原理图页，请用 eda_netlist_query 跨页查询。`,
+      error: `当前原理图页未找到目标器件（${queryParts.join('; ')}）。注意：本工具仅查当前页已放置器件（可能已被删除或位于其他页）；跨页查询请用 eda_netlist_query，查未放置器件引脚请用 search_parts(lcsc_ids=[...], inspect_eda_lib=true)。`,
     };
   }
 
