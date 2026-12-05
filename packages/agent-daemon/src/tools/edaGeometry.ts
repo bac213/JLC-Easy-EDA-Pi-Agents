@@ -840,12 +840,35 @@ function polylineToWireSegments(pts: Point2D[]): number[] | number[][] {
   return segs;
 }
 
+export function segmentsCollinearOverlap(a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D, eps = 0.5): boolean {
+  const aVert = Math.abs(a1.x - a2.x) <= eps;
+  const bVert = Math.abs(b1.x - b2.x) <= eps;
+  if (aVert && bVert && Math.abs(a1.x - b1.x) <= eps) {
+    const aMin = Math.min(a1.y, a2.y);
+    const aMax = Math.max(a1.y, a2.y);
+    const bMin = Math.min(b1.y, b2.y);
+    const bMax = Math.max(b1.y, b2.y);
+    return Math.min(aMax, bMax) - Math.max(aMin, bMin) > eps;
+  }
+  const aHoriz = Math.abs(a1.y - a2.y) <= eps;
+  const bHoriz = Math.abs(b1.y - b2.y) <= eps;
+  if (aHoriz && bHoriz && Math.abs(a1.y - b1.y) <= eps) {
+    const aMin = Math.min(a1.x, a2.x);
+    const aMax = Math.max(a1.x, a2.x);
+    const bMin = Math.min(b1.x, b2.x);
+    const bMax = Math.max(b1.x, b2.x);
+    return Math.min(aMax, bMax) - Math.max(aMin, bMin) > eps;
+  }
+  return false;
+}
+
 function scorePolyline(
   pts: Point2D[],
   p1: RouteEndpoint,
   p2: RouteEndpoint,
   bodyObstacles: BBox[],
   forbiddenPins: Point2D[],
+  avoidWireSegments: Array<[Point2D, Point2D]>,
 ): number {
   const clean = simplifyPolyline(pts);
   if (clean.length < 2) return 1e9;
@@ -888,6 +911,13 @@ function scorePolyline(
         cost += 100000;
       }
     }
+
+    // Heavily penalize collinear overlap with already-drawn wires (prevents parallel bus shorts!)
+    for (const [wa, wb] of avoidWireSegments) {
+      if (segmentsCollinearOverlap(a, b, wa, wb)) {
+        cost += 60000;
+      }
+    }
   }
 
   const bends = Math.max(0, clean.length - 2);
@@ -906,6 +936,7 @@ export function routeOrthogonalWire(
     style?: 'L_HV' | 'L_VH' | 'direct';
     bodyObstacles?: BBox[];
     forbiddenPins?: Point2D[];
+    avoidWireSegments?: Array<[Point2D, Point2D]>;
   } = {},
 ): number[] | number[][] {
   if (options.style === 'direct') {
@@ -913,6 +944,7 @@ export function routeOrthogonalWire(
   }
 
   const bodyObstacles = options.bodyObstacles ?? [];
+  const avoidWireSegments = options.avoidWireSegments ?? [];
   const forbiddenPins = (options.forbiddenPins ?? []).filter(
     (fp) =>
       (Math.abs(fp.x - p1.x) > 0.5 || Math.abs(fp.y - p1.y) > 0.5) &&
@@ -944,20 +976,25 @@ export function routeOrthogonalWire(
   candidates.push([p1, { x: p2.x, y: p1.y }, p2]);
   candidates.push([p1, { x: p1.x, y: p2.y }, p2]);
 
-  // 3. Lead-out aware Z / U routes respecting pin directions
-  const lead = 20;
+  // 3. Lead-out aware Z / U routes respecting pin directions (try staggered corridors 20/35/50 to avoid parallel overlap)
   const v1 = p1.hasPinDirection ? dirVectorFromRotation(p1.rotation) : { dx: 0, dy: 0 };
   const v2 = p2.hasPinDirection ? dirVectorFromRotation(p2.rotation) : { dx: 0, dy: 0 };
-  const e1: Point2D = { x: roundHalf(p1.x + v1.dx * lead), y: roundHalf(p1.y + v1.dy * lead) };
-  const e2: Point2D = { x: roundHalf(p2.x + v2.dx * lead), y: roundHalf(p2.y + v2.dy * lead) };
-
-  const midX = roundHalf((e1.x + e2.x) / 2);
-  const midY = roundHalf((e1.y + e2.y) / 2);
-
-  candidates.push([p1, e1, { x: midX, y: e1.y }, { x: midX, y: e2.y }, e2, p2]);
-  candidates.push([p1, e1, { x: e1.x, y: midY }, { x: e2.x, y: midY }, e2, p2]);
-  candidates.push([p1, e1, { x: e2.x, y: e1.y }, e2, p2]);
-  candidates.push([p1, e1, { x: e1.x, y: e2.y }, e2, p2]);
+  let e1: Point2D = p1;
+  let e2: Point2D = p2;
+  for (const lead of [20, 35, 50]) {
+    const c1: Point2D = { x: roundHalf(p1.x + v1.dx * lead), y: roundHalf(p1.y + v1.dy * lead) };
+    const c2: Point2D = { x: roundHalf(p2.x + v2.dx * lead), y: roundHalf(p2.y + v2.dy * lead) };
+    if (lead === 20) {
+      e1 = c1;
+      e2 = c2;
+    }
+    const midX = roundHalf((c1.x + c2.x) / 2);
+    const midY = roundHalf((c1.y + c2.y) / 2);
+    candidates.push([p1, c1, { x: midX, y: c1.y }, { x: midX, y: c2.y }, c2, p2]);
+    candidates.push([p1, c1, { x: c1.x, y: midY }, { x: c2.x, y: midY }, c2, p2]);
+    candidates.push([p1, c1, { x: c2.x, y: c1.y }, c2, p2]);
+    candidates.push([p1, c1, { x: c1.x, y: c2.y }, c2, p2]);
+  }
 
   // 4. Obstacle perimeter detour candidates (above/below/left/right of blocking boxes)
   const routeSpan: BBox = {
@@ -999,7 +1036,7 @@ export function routeOrthogonalWire(
   let bestPts = candidates[0];
   let bestScore = Infinity;
   for (const cand of candidates) {
-    const sc = scorePolyline(cand, p1, p2, bodyObstacles, forbiddenPins);
+    const sc = scorePolyline(cand, p1, p2, bodyObstacles, forbiddenPins, avoidWireSegments);
     if (sc < bestScore) {
       bestScore = sc;
       bestPts = cand;

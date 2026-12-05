@@ -458,9 +458,47 @@ test('eda_sch_connect enforces power/ground symbol guardrails and avoids flag/po
   assert.equal(vddFlag?.ident, 'Power');
   const r1GndFlag = bridge.createdFlags.find((f) => f.net === 'GND' && f.y === 425);
   assert.equal(r1GndFlag?.ident, 'Ground');
+  // R1 is a 2-pin horizontal resistor with pin1 facing 180° left -> auto horizontal GND (rot=270°)
+  assert.equal(r1GndFlag?.rot, 270);
 
-  // 4. U1.3 (at 340, 365 facing 180°) has adjacent pin U1.4 at (340, 355); stub=20 puts GND box [308..332, 341..367] clear of U1.4(340,355)
-  // Verify style_corrections and upside-down GND style_warnings are present
+  // 4. Verify style_corrections and upside-down GND style_warnings are present
   assert.ok(Array.isArray(res.style_corrections) && res.style_corrections.length >= 4);
   assert.ok(Array.isArray(res.style_warnings) && res.style_warnings.some((w) => w.includes('倒立')));
+});
+
+test('eda_sch_connect auto-coalesces adjacent same-net pins and supports L-bend squeezed-pin avoidance', async () => {
+  const bridge = createMockBridge();
+
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 400, y: 400 },
+      { ref: 'R1', lcsc: 'C20002', rotation: 0, x: 240, y: 425 },
+      { ref: 'R2', lcsc: 'C20002', rotation: 0, x: 240, y: 395 },
+    ],
+  });
+
+  // Draw wires from U1.1 (y=425) and U1.3 (y=365) while U1.2 (y=405) gets explicit bend_y=-40,
+  // AND pass U1.3 + U1.4 as TWO SEPARATE GND flags -> must auto-coalesce into ONE GND symbol!
+  const res = await connectSchematicNets(bridge, {
+    wires: [{ from: 'R1.2', to: 'U1.1' }],
+    flags: [
+      { pin: 'U1.3', net: 'GND' },
+      { pin: 'U1.4', net: 'GND' },
+      { pin: 'U1.2', net: 'GND', bend_y: -40 },
+    ],
+  });
+
+  assert.equal(res.ok, true);
+  // U1.3 + U1.4 were auto-coalesced into 1 GND flag, plus 1 explicit bend_y flag on U1.2 => exactly 2 GND flags total!
+  assert.equal(res.created.flags, 2);
+
+  // Verify U1.2 explicit L-bend placed GND at (340 - 20, 405 - 40) = (320, 365) pointing DOWN (rot=0)
+  const bentFlag = bridge.createdFlags.find((f) => f.x === 320 && f.y === 365);
+  assert.ok(bentFlag, `expected L-bend GND at (320,365), got ${JSON.stringify(bridge.createdFlags)}`);
+  assert.equal(bentFlag.rot, 0);
+
+  // Verify U1.3+U1.4 coalesced trunk bus placed ONE GND below minY(355) - 20 = 335
+  const busGnd = bridge.createdFlags.find((f) => f.y === 335);
+  assert.ok(busGnd, `expected coalesced bus GND at y=335, got ${JSON.stringify(bridge.createdFlags)}`);
+  assert.equal(busGnd.rot, 0);
 });

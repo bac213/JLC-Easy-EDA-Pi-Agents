@@ -399,7 +399,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_connect",
       label: "原理图避障连线与汇流旗标",
       description:
-        "声明式批量连线与挂旗标。必须遵守原理图工程规范：(1) 所有电源网络（如 VDD_3V3、VBUS_5V、VBAT、SYS_IN、5V/3V3）必须放在 flags 中使用标准电源符号（VCC），所有地网络（GND/AGND/PGND）必须放在 flags 中使用标准地符号（全局天然跨页互通）；严禁对电源或地使用 ports 跨页端口、严禁在 flags 中给电源/地设 type='NET'、严禁在 wires.net 上给电源/地贴普通导线文字标签（服务端也会自动纠偏）；(2) ports 仅用于跨页普通信号线（如 I2C_SDA、UART_TX、EN_3V3）；(3) 同侧多个同网引脚（如多个 GND/SHELL、或一排去耦电容底端）优先合并进 pins:[...] 公共汇流母线只挂 1 个符号；(4) wires 自动避让器件本体与无关引脚，flags 自动避让相邻导线与器件。",
+        "声明式批量连线与挂旗标。必须遵守原理图工程规范：(1) 所有电源网络（VDD/VCC/VBUS/VBAT/SYS_IN/5V/3V3 等）与地网络（GND/AGND/PGND）必须放在 flags 中用标准电源/地符号（全局互通；严禁对电源/地使用 ports 或普通 NET 标签，服务端会自动纠偏）；(2) 子块之间及对外普通信号请优先使用方向准确的 ports（IN/OUT/BI，如差分/双向数据用 BI、采样输出用 OUT、使能/检测输入用 IN）；(3) 尽量不使用普通网络标签（NET），仅在同子块内部极短距离做局部助记（如 CC1/CC2）；(4) 同侧相同网络引脚（如 B1A12+SHELL1~4、双 VBUS/OUT/BAT、并联去耦电容排）请合并进 pins:[...] 走公共汇流母线（连续相邻同网引脚服务端也会自动合并）；(5) 夹缝引脚可用 bend_y 上下直角拐弯避让相邻线（正值向上、负值向下）。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -451,7 +451,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 ),
               ),
               stub: Type.Optional(Type.Number({ description: "引出短导线长度（10 mil 单位），默认电源/地 20~30、NET 标签 50" })),
-              rotation: Type.Optional(Type.Number({ description: "可选旗标旋转角度，留空按引脚方向自动选择" })),
+              bend_y: Type.Optional(
+                Type.Number({
+                  description:
+                    "可选水平引出后的竖直直角拐弯偏移（10 mil 单位，正值向上拐如 40 适合 VCC/顶脚 GND，负值向下拐如 -50 适合夹缝 GND 跨过下方导线）",
+                }),
+              ),
+              rotation: Type.Optional(
+                Type.Number({
+                  description: "可选旗标旋转角度（Ground: 0°朝下/270°朝左/90°朝右/180°朝上；留空自动选择）",
+                }),
+              ),
             }),
             { description: "电源/地/网络标签清单（同网相邻多引脚优先用 pins 合并汇流）" },
           ),
@@ -474,7 +484,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             }),
             {
               description:
-                "跨页普通信号端口清单（仅用于跨页普通信号线如 I2C_SDA/UART_TX；严禁放电源 VDD/VBUS/VBAT/SYS_IN 或 GND/AGND/PGND！）",
+                "子块间及跨页普通信号端口清单（请按实际信号流向准确选 IN / OUT / BI，如 USB_DP/DM 用 BI、VBAT_ADC 用 OUT、USB_DET_IN 用 IN；严禁放电源或 GND！）",
             },
           ),
         ),
