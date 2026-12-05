@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { FolderGit2, Loader2 } from "lucide-react";
+import { Check, ChevronDown, FolderGit2, Loader2 } from "lucide-react";
 import { pinion } from "@/lib/client";
 import type { AgentRole } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
@@ -15,12 +15,17 @@ const ROLE_OPTIONS: Array<{ id: AgentRole; zh: string; en: string; hintZh: strin
   { id: "general", zh: "通用", en: "General", hintZh: "自由对话", hintEn: "Freeform" },
 ];
 
+/**
+ * New-session dialog. Deliberately not a form: the workspace decides the
+ * working directory and the session name, and the model comes from the
+ * role's configured default — the only thing left to choose is the role.
+ */
 export function NewSessionModal({
   defaultCwd,
   initialCwd,
   parentSessionId,
   parentName,
-  suggestions = [],
+  workspaceName,
   onClose,
   onCreated,
 }: {
@@ -28,20 +33,16 @@ export function NewSessionModal({
   initialCwd?: string;
   parentSessionId?: string;
   parentName?: string;
-  suggestions?: string[];
+  /** Workspace this session runs in; the session inherits its name. */
+  workspaceName?: string;
   onClose: () => void;
   onCreated: (id: string) => void;
 }) {
   const { t, locale } = useI18n();
   const isZh = locale === "zh-CN";
-  const [name, setName] = useState("");
-  const [agentRole, setAgentRole] = useState<AgentRole>(
-    parentSessionId ? "selection" : "orchestrator",
-  );
+  const [agentRole, setAgentRole] = useState<AgentRole>("orchestrator");
+  const [roleOpen, setRoleOpen] = useState(false);
   const [cwd, setCwd] = useState(initialCwd || defaultCwd);
-  const [touchedCwd, setTouchedCwd] = useState(false);
-  const [provider, setProvider] = useState("");
-  const [model, setModel] = useState("");
   const [roleDefaults, setRoleDefaults] = useState<
     Partial<Record<AgentRole, { provider: string; modelId: string; thinkingLevel?: string }>>
   >({});
@@ -63,11 +64,13 @@ export function NewSessionModal({
     };
   }, []);
 
-  // defaultCwd loads async (health check); fill it in unless the user
-  // already typed something or a project pre-selected the folder.
+  // defaultCwd loads async (health check).
   useEffect(() => {
-    if (!touchedCwd && !initialCwd && defaultCwd && !cwd) setCwd(defaultCwd);
-  }, [defaultCwd, touchedCwd, initialCwd, cwd]);
+    if (!initialCwd && defaultCwd && !cwd) setCwd(defaultCwd);
+  }, [defaultCwd, initialCwd, cwd]);
+
+  const currentRole = ROLE_OPTIONS.find((o) => o.id === agentRole) ?? ROLE_OPTIONS[0];
+  const roleDefault = roleDefaults[agentRole];
 
   const create = async () => {
     if (!cwd.trim()) {
@@ -78,12 +81,10 @@ export function NewSessionModal({
     setError(null);
     try {
       const session = await pinion.sessions.create({
-        name: name.trim() || undefined,
+        name: workspaceName?.trim() || undefined,
         cwd: cwd.trim(),
         parentSessionId: parentSessionId || null,
         agentRole,
-        provider: provider.trim() || undefined,
-        model: model.trim() || undefined,
       });
       setSaving(false);
       onCreated(session.id);
@@ -115,104 +116,95 @@ export function NewSessionModal({
           </p>
         </div>
         <div className="space-y-3 px-5 py-4">
+          {/* Role: a collapsed picker, orchestrator by default. */}
           <div>
             <span className="mb-1.5 block text-[11.5px] font-medium text-fg-muted">
-              {isZh ? "Agent 角色" : "Agent Role"}
+              {t("newModal.role")}
             </span>
-            <div className="grid grid-cols-2 gap-1.5">
-              {ROLE_OPTIONS.map((opt) => {
-                const selected = agentRole === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setAgentRole(opt.id)}
-                    className={cn(
-                      "rounded-xl border px-2.5 py-2 text-left transition",
-                      selected
-                        ? "border-primary bg-primary/10 text-fg"
-                        : "border-line-strong bg-app text-fg-secondary hover:bg-raised/60",
-                    )}
-                  >
-                    <div className="text-[12px] font-semibold">
-                      {isZh ? opt.zh : opt.en}
-                    </div>
-                    <div className="mt-0.5 truncate text-[10px] text-fg-subtle">
-                      {isZh ? opt.hintZh : opt.hintEn}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-          <label className="block">
-            <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.name")}</span>
-            <input
-              autoFocus
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={t("newModal.namePlaceholder")}
-              className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 text-[13px] focus:border-line-focus focus:outline-none"
-            />
-          </label>
-          <label className="block">
-            <span className="mb-1 flex items-center gap-1 text-[11.5px] font-medium text-fg-muted">
-              <FolderGit2 size={11} /> {t("newModal.cwd")}
-            </span>
-            <input
-              value={cwd}
-              onChange={(e) => {
-                setCwd(e.target.value);
-                setTouchedCwd(true);
-              }}
-              list="pinion-project-folders"
-              placeholder={t("newModal.cwdPlaceholder")}
-              className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
-            />
-            {suggestions.length > 0 && (
-              <datalist id="pinion-project-folders">
-                {suggestions.map((s) => (
-                  <option key={s} value={s} />
-                ))}
-              </datalist>
-            )}
-          </label>
-          <div className="space-y-1.5">
-            <div className="grid grid-cols-2 gap-3">
-              <label className="block">
-                <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.provider")}</span>
-                <input
-                  value={provider}
-                  onChange={(e) => setProvider(e.target.value)}
-                  placeholder={roleDefaults[agentRole]?.provider || "deepseek / minimax"}
-                  className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
-                />
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-[11.5px] font-medium text-fg-muted">{t("newModal.model")}</span>
-                <input
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={roleDefaults[agentRole]?.modelId || (isZh ? "留空用角色默认" : "Role default")}
-                  className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 font-mono text-[12px] focus:border-line-focus focus:outline-none"
-                />
-              </label>
-            </div>
-            {roleDefaults[agentRole]?.modelId && !model.trim() && (
-              <div className="text-[11px] text-fg-subtle">
-                {isZh ? "将使用设置中的角色默认模型：" : "Using configured role default: "}
-                <span className="font-mono text-fg-secondary">
-                  {roleDefaults[agentRole]?.provider
-                    ? `${roleDefaults[agentRole]?.provider} / `
-                    : ""}
-                  {roleDefaults[agentRole]?.modelId}
-                  {roleDefaults[agentRole]?.thinkingLevel
-                    ? ` (${roleDefaults[agentRole]?.thinkingLevel})`
-                    : ""}
+            <button
+              type="button"
+              aria-expanded={roleOpen}
+              onClick={() => setRoleOpen((v) => !v)}
+              className="flex w-full items-center gap-2 rounded-xl border border-line-strong bg-app px-3 py-2 text-left transition hover:border-line-focus"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] font-medium text-fg">
+                  {isZh ? currentRole.zh : currentRole.en}
                 </span>
+                <span className="block truncate text-[10.5px] text-fg-subtle">
+                  {isZh ? currentRole.hintZh : currentRole.hintEn}
+                </span>
+              </span>
+              <ChevronDown
+                size={14}
+                className={cn(
+                  "shrink-0 text-fg-subtle transition",
+                  roleOpen && "rotate-180",
+                )}
+              />
+            </button>
+            {roleOpen && (
+              <div className="mt-1.5 overflow-hidden rounded-xl border border-line-strong bg-app">
+                {ROLE_OPTIONS.map((opt) => {
+                  const selected = opt.id === agentRole;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setAgentRole(opt.id);
+                        setRoleOpen(false);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2 border-b border-line/60 px-3 py-2 text-left transition last:border-b-0",
+                        selected ? "bg-raised" : "hover:bg-raised/60",
+                      )}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-[12.5px] font-medium text-fg">
+                          {isZh ? opt.zh : opt.en}
+                        </span>
+                        <span className="block truncate text-[10.5px] text-fg-subtle">
+                          {isZh ? opt.hintZh : opt.hintEn}
+                        </span>
+                      </span>
+                      {selected && <Check size={13} className="shrink-0 text-success" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
+
+          {/* Facts the workspace already decides — shown, not editable. */}
+          <dl className="overflow-hidden rounded-xl border border-line bg-app/60 text-[12px]">
+            <div className="flex items-baseline gap-3 border-b border-line/60 px-3 py-2">
+              <dt className="w-16 shrink-0 text-[11.5px] text-fg-muted">{t("newModal.name")}</dt>
+              <dd className="min-w-0 flex-1 truncate text-fg-secondary">
+                {workspaceName || "—"}
+                <span className="ml-1.5 text-[10.5px] text-fg-faint">{t("newModal.nameInherited")}</span>
+              </dd>
+            </div>
+            <div className="flex items-baseline gap-3 px-3 py-2">
+              <dt className="flex w-16 shrink-0 items-center gap-1 text-[11.5px] text-fg-muted">
+                <FolderGit2 size={11} /> {t("newModal.cwdShort")}
+              </dt>
+              <dd className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg-secondary">
+                {cwd || "—"}
+              </dd>
+            </div>
+          </dl>
+
+          {roleDefault?.modelId && (
+            <p className="text-[11px] text-fg-subtle">
+              {isZh ? "将使用设置中的角色默认模型：" : "Using configured role default: "}
+              <span className="font-mono text-fg-secondary">
+                {roleDefault.provider ? `${roleDefault.provider} / ` : ""}
+                {roleDefault.modelId}
+                {roleDefault.thinkingLevel ? ` (${roleDefault.thinkingLevel})` : ""}
+              </span>
+            </p>
+          )}
           {error && (
             <p className="rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-[12px] text-danger-soft">
               {error}

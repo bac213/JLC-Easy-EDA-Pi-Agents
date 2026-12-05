@@ -6,7 +6,6 @@ import {
   Copy,
   Download,
   Eraser,
-  FolderGit2,
   GitFork,
   Loader2,
   MoreHorizontal,
@@ -23,7 +22,7 @@ import { Composer, type OutgoingImage } from "./Composer";
 import { ModelPicker } from "./ModelPicker";
 import { MessageList } from "./MessageList";
 import { MobileActionsMenu, type MobileAction } from "./MobileActionsMenu";
-import { SessionStatChips } from "./TokenStats";
+import { UsageStrip } from "./TokenStats";
 import { DialogModal, Toasts } from "./Overlays";
 import type { PiModel, Usage } from "@/lib/control/types";
 
@@ -268,8 +267,8 @@ export function ChatView({
     <div className="flex h-full min-w-0 flex-1 flex-col bg-app">
       {/* Header */}
       {/* `relative z-20` matters: the header's backdrop-blur makes it a stacking
-          context, so without a positive z-index the z-50 model/overflow menus
-          are trapped beneath .fade-up message rows (fill-mode `both` keeps
+          context, so without a positive z-index the z-50 overflow menu is
+          trapped beneath .fade-up message rows (fill-mode `both` keeps
           translateY(0), which leaves each row a z-index:0 stacking context).
           Stay below the mobile drawer scrim (z-30). */}
       <header className="relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b border-line/80 bg-app/90 px-3 py-2.5 backdrop-blur sm:px-4">
@@ -303,24 +302,7 @@ export function ChatView({
           )}
         </div>
 
-        <ModelPicker
-          models={s.models}
-          current={currentModel}
-          thinkingLevels={s.thinkingLevels}
-          currentThinking={s.state?.thinkingLevel ?? s.meta?.thinkingLevel}
-          onOpen={() => void s.loadModels()}
-          onPick={(m) => void pickModel(m)}
-          onThinking={(lv) => void pickThinking(lv)}
-        />
-
         <div className="ml-auto flex items-center gap-1.5">
-          {/* Stat chips: inline from lg up — hidden until a live process reports usage */}
-          {s.stats && (
-            <div className="mr-1 hidden lg:flex">
-              <SessionStatChips tokens={tokens} cost={costValue} ctx={ctx} />
-            </div>
-          )}
-
           {/* Mobile overflow menu */}
           <div className="relative md:hidden">
             <HeaderBtn title="More actions" onClick={() => setShowMenu((v) => !v)} active={showMenu}>
@@ -367,13 +349,6 @@ export function ChatView({
           </div>
         </div>
 
-        {/* Stat strip below lg: token/cost/context would otherwise vanish on phones. */}
-        {s.stats && (
-          <div className="flex basis-full justify-start lg:hidden">
-            <SessionStatChips tokens={tokens} cost={costValue} ctx={ctx} align="left" />
-          </div>
-        )}
-
         {showCmds && (
           <div className="basis-full">
             <div className="mb-2 rounded-xl border border-line bg-panel/60 p-3">
@@ -411,20 +386,6 @@ export function ChatView({
           </div>
         )}
 
-        {s.meta && (
-          <div className="flex min-w-0 basis-full items-center gap-1.5 text-[11px] text-fg-subtle">
-            <span
-              title={s.connected ? "Live updates connected" : "Connecting live updates…"}
-              className={cn(
-                "h-1.5 w-1.5 shrink-0 rounded-full",
-                s.connected ? "bg-success" : "streaming-dot bg-warning",
-              )}
-            />
-            <FolderGit2 size={11} className="shrink-0" />
-            <span className="min-w-0 truncate font-mono">{s.meta.cwd}</span>
-            {s.liveError && <span className="ml-2 min-w-0 truncate text-warning/90">· {s.liveError}</span>}
-          </div>
-        )}
       </header>
 
       {/* Messages */}
@@ -492,21 +453,32 @@ export function ChatView({
             onIntent={() => void s.ensureProcess()}
             onSend={(t, imgs, mode) => void send(t, imgs, mode)}
             onAbort={() => void handleAbort()}
+            footerControls={
+              <>
+                <ModelPicker
+                  models={s.models}
+                  current={currentModel}
+                  thinkingLevels={s.thinkingLevels}
+                  currentThinking={s.state?.thinkingLevel ?? s.meta?.thinkingLevel}
+                  onOpen={() => void s.loadModels()}
+                  onPick={(m) => void pickModel(m)}
+                  onThinking={(lv) => void pickThinking(lv)}
+                />
+              </>
+            }
           />
-          <p className="mt-1.5 text-center text-[10.5px] text-fg-faint">
-            {!s.loading && !s.hasProcess ? (
-              <>
-                pi process asleep · focus the message box to start it
-                <span className="text-fg-faint"> · </span>
-                <span className="font-mono">{truncate(s.meta?.cwd ?? "", 48)}</span>
-              </>
-            ) : (
-              <>
-                Pi runs tools in <span className="font-mono">{truncate(s.meta?.cwd ?? "", 48)}</span> · Enter to
-                send · Shift+Enter for newline
-              </>
-            )}
-          </p>
+          {/* Usage ledger, centred under the input it belongs to. */}
+          {s.stats && (
+            <div className="mt-1.5 flex justify-center text-[10.5px] text-fg-faint">
+              <UsageStrip
+                tokens={tokens}
+                cost={costValue}
+                ctx={ctx}
+                messages={stats?.totalMessages ?? null}
+                toolCalls={stats?.toolCalls ?? null}
+              />
+            </div>
+          )}
         </div>
       </div>
 

@@ -118,6 +118,16 @@ function AppShellContent() {
     }
     return Array.from(byPath.values());
   }, [edaWorkspace.projects, projects, sessions]);
+  // The session inherits the workspace's display name: the project row's
+  // name when the folder is a known project, the folder name otherwise.
+  const newModalWorkspaceName = useMemo(() => {
+    if (!newModal) return "";
+    const norm = newModal.cwd.replace(/\\/g, "/");
+    const project = mergedProjects.find((p) => p.path.replace(/\\/g, "/") === norm);
+    if (project?.name) return project.name;
+    const parts = norm.split("/").filter(Boolean);
+    return parts[parts.length - 1] ?? "";
+  }, [newModal, mergedProjects]);
   const [defaultCwd, setDefaultCwd] = useState("");
   const [piInfo, setPiInfo] = useState<{ piVersion: string | null; piAvailable: boolean } | null>(null);
   // Tri-state: null = follow the CSS default (drawer hidden on mobile,
@@ -480,7 +490,7 @@ function AppShellContent() {
           initialCwd={newModal.cwd}
           parentSessionId={newModal.parentSessionId}
           parentName={newModal.parentName}
-          suggestions={mergedProjects.map((p) => p.path)}
+          workspaceName={newModalWorkspaceName}
           onClose={() => setNewModal(null)}
           onCreated={(id) => {
             setNewModal(null);

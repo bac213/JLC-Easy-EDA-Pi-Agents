@@ -6,6 +6,14 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "./I18nProvider";
 import type { PiModel } from "@/lib/control/types";
 
+/**
+ * Model + thinking-level picker, docked at the composer's bottom-right.
+ *
+ * The trigger is a single-line pill: the composer footer is a control row,
+ * not a place for a two-line card. The menu opens upward and right-aligned,
+ * because at the bottom of the viewport a downward menu is clipped and the
+ * trigger sits against the right edge.
+ */
 export function ModelPicker({
   models,
   current,
@@ -50,30 +58,45 @@ export function ModelPicker({
     byProvider.get(p)!.push(m);
   }
 
+  const label = current ? (current.name ?? current.id) : t("chat.selectModel");
+
   return (
     <div ref={ref} className="relative">
       <button
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={current ? `${current.provider ?? ""}/${current.id}` : label}
         onClick={() => {
           if (!open) onOpen?.(); // model list is loaded on demand
           setOpen((o) => !o);
         }}
-        className="flex w-full min-w-0 max-w-[200px] items-center gap-2 rounded-xl border border-line-strong/60 bg-panel/70 px-3 py-1.5 text-left transition hover:border-line-focus hover:bg-raised/70 sm:max-w-[320px]"
+        className={cn(
+          "group flex max-w-[170px] items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left transition sm:max-w-[240px]",
+          "focus:outline-none focus-visible:ring-1 focus-visible:ring-line-focus",
+          open
+            ? "border-line-strong bg-raised"
+            : "border-line/70 bg-raised/40 hover:border-line-strong hover:bg-raised",
+        )}
       >
-        <Bot size={14} className="shrink-0 text-fg-muted" />
-        <span className="min-w-0">
-          <span className="block truncate text-[12.5px] font-medium text-fg">
-            {current ? (current.name ?? current.id) : t("chat.selectModel")}
+        <Bot size={13} className="shrink-0 text-fg-muted" />
+        <span className="truncate text-[12.5px] font-medium text-fg">{label}</span>
+        {currentThinking && (
+          <span className="hidden shrink-0 font-mono text-[10.5px] text-fg-subtle sm:inline">
+            {currentThinking}
           </span>
-          <span className="block truncate font-mono text-[10.5px] text-fg-subtle">
-            {current ? `${current.provider ?? ""}/${current.id}` : "…"}
-            {currentThinking ? ` · ${currentThinking}` : ""}
-          </span>
-        </span>
-        <ChevronDown size={14} className="shrink-0 text-fg-subtle" />
+        )}
+        <ChevronDown
+          size={13}
+          className={cn(
+            "shrink-0 text-fg-subtle transition group-hover:text-fg-muted",
+            open && "rotate-180",
+          )}
+        />
       </button>
 
       {open && (
-        <div className="absolute left-0 top-full z-50 mt-2 w-[calc(100vw-2rem)] max-w-[380px] overflow-hidden rounded-2xl border border-line-strong/70 bg-panel shadow-2xl">
+        <div className="absolute bottom-full right-0 z-50 mb-2 w-[min(380px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-line-strong/70 bg-panel shadow-2xl">
           <div className="border-b border-line p-2.5">
             <div className="flex items-center gap-2 rounded-lg bg-raised/70 px-2.5 py-1.5">
               <Search size={13} className="text-fg-subtle" />

@@ -12,7 +12,7 @@ import { act, createElement } from "react";
 import type { createRoot } from "react-dom/client";
 import { loadReactDom } from "./helpers/dom";
 import { Window } from "happy-dom";
-import { TokenStats } from "@/components/TokenStats";
+import { UsageStrip } from "@/components/TokenStats";
 
 (globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,7 +61,7 @@ afterEach(async () => {
   clearDomGlobals();
 });
 
-describe("TokenStats tap behaviour", () => {
+describe("UsageStrip tap behaviour", () => {
   test("tap opens the breakdown and an outside tap dismisses it", async () => {
     clearDomGlobals();
     const win = installDom();
@@ -76,27 +76,71 @@ describe("TokenStats tap behaviour", () => {
     await act(async () => {
       root = reactDom.createRoot(container as unknown as Element);
       root.render(
-        createElement(TokenStats, {
+        createElement(UsageStrip, {
           tokens: { input: 50_000, output: 10_000, cacheRead: 40_000, cacheWrite: 5_000, total: 105_000 },
           cost: 0.45,
         }),
       );
     });
 
-    expect(doc.body.innerHTML).not.toContain("Cache hit");
+    expect(doc.body.innerHTML).not.toContain("缓存读取");
 
     const button = doc.querySelector("button");
     expect(button).not.toBeNull();
     await act(async () => {
       button!.click();
     });
-    expect(doc.body.innerHTML).toContain("Cache hit");
-    expect(doc.body.innerHTML).toContain("40.0k");
+    expect(doc.body.innerHTML).toContain("缓存读取");
+    expect(doc.body.innerHTML).toContain("40,000 tok");
 
     await act(async () => {
       doc.body.dispatchEvent(new win.Event("pointerdown", { bubbles: true }) as unknown as Event);
     });
-    expect(doc.body.innerHTML).not.toContain("Cache hit");
+    expect(doc.body.innerHTML).not.toContain("缓存读取");
+
+    await act(async () => {
+      root?.unmount();
+    });
+  });
+
+  test("identical ledger values do not collide on React keys", async () => {
+    clearDomGlobals();
+    const win = installDom();
+    activeWin = win;
+    const doc = win.document as unknown as Document;
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    // A fresh session prints "0 tok" twice (total and output); keying the
+    // ledger by its text made React log a duplicate-key error.
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.map((a) => String(a)).join(" "));
+    };
+
+    let root: ReturnType<typeof createRoot> | null = null;
+    const reactDom = await loadReactDom();
+    try {
+      await act(async () => {
+        root = reactDom.createRoot(container as unknown as Element);
+        root.render(
+          createElement(UsageStrip, {
+            tokens: { input: 0, output: 0, total: 0 },
+            cost: 0,
+            messages: 0,
+            toolCalls: 0,
+          }),
+        );
+      });
+    } finally {
+      console.error = original;
+    }
+
+    expect(errors.filter((e) => /same key/i.test(e))).toEqual([]);
+    const text = doc.querySelector("button")?.textContent ?? "";
+    expect(text.match(/0 tok/g)?.length ?? 0).toBe(2);
 
     await act(async () => {
       root?.unmount();

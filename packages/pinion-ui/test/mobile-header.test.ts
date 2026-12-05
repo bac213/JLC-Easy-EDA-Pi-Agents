@@ -9,16 +9,16 @@
  *    row has. Every menu row must carry its icon.
  *
  * 2. Token / cost / context chips were `lg`-gated, so phones and tablets saw
- *    no usage stats at all. The mobile strip must exist below `lg` while the
- *    inline desktop row keeps rendering from `lg` up — for live sessions,
- *    since a sleeping one has no stats to show (lazy spawn).
+ *    no usage stats at all. The readout now lives in the composer footer for
+ *    every viewport — for live sessions, since a sleeping one has no stats to
+ *    show (lazy spawn).
  */
 import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { ChatView } from "@/components/ChatView";
 import { MobileActionsMenu } from "@/components/MobileActionsMenu";
-import { SessionStatChips } from "@/components/TokenStats";
+import { UsageStrip } from "@/components/TokenStats";
 
 const MENU_LABELS = [
   "Slash commands",
@@ -57,8 +57,8 @@ describe("mobile overflow menu", () => {
   });
 });
 
-describe("chat header stat chips", () => {
-  test("a sleeping session renders no usage chips (lazy spawn)", () => {
+describe("session usage readout", () => {
+  test("a sleeping session renders no usage readout (lazy spawn)", () => {
     const html = renderToString(
       createElement(ChatView, {
         sessionId: "session-1",
@@ -66,29 +66,33 @@ describe("chat header stat chips", () => {
         onSessionCloned: () => {},
       }),
     );
-    // No live process ⇒ no stats ⇒ nothing to show. Chips appear on focus
-    // (see test/composer-intent.test.ts for the live case).
-    expect(html).not.toContain('aria-label="Token usage details"');
+    // No live process ⇒ no stats ⇒ nothing to show. The readout appears once
+    // the session reports stats (see test/composer-intent.test.ts).
+    expect(html).not.toContain('aria-label="用量详情"');
   });
 
-  test("strip shows token, cost and context once stats arrive", () => {
+  test("strip shows counters, tokens, cost and context once stats arrive", () => {
     const html = renderToString(
-      createElement(SessionStatChips, {
+      createElement(UsageStrip, {
         tokens: { input: 50_000, output: 10_000, cacheRead: 40_000, cacheWrite: 5_000, total: 105_000 },
         cost: 0.45,
         ctx: { percent: 42, tokens: 60_000, contextWindow: 200_000 },
+        messages: 154,
+        toolCalls: 73,
       }),
     );
 
-    expect(html).toContain("105.0k");
+    expect(html).toContain("154");
+    expect(html).toContain("73");
+    expect(html).toContain("105,000 tok");
     expect(html).toContain("$0.45");
-    expect(html).toMatch(/42(?:<!-- -->)?% ctx/);
+    expect(html).toMatch(/42(?:<!-- -->)?%/);
   });
 
-  test("context chip is omitted until usage is known", () => {
+  test("context meter is omitted until usage is known", () => {
     const html = renderToString(
-      createElement(SessionStatChips, { tokens: { total: 10 }, cost: 0, ctx: { percent: null } }),
+      createElement(UsageStrip, { tokens: { total: 10 }, cost: 0, ctx: { percent: null } }),
     );
-    expect(html).not.toContain("% ctx");
+    expect(html).not.toContain("%");
   });
 });

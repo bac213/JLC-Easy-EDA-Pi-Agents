@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CornerLeftUp, FileText, Folder, ImagePlus, Loader2, Send, Square, X } from "lucide-react";
 import { pinion } from "@/lib/client";
 import { cn } from "@/lib/utils";
@@ -41,6 +41,12 @@ interface Props {
   onSend: (text: string, images: OutgoingImage[], queueMode: "direct" | "steer" | "follow_up") => void;
   onAbort: () => void;
   disabled?: boolean;
+  /**
+   * Controls docked at the right of the footer, just before stop/send — the
+   * session usage readout and the model picker live here, where the hand
+   * already is. Their popovers open upward, so nothing is clipped.
+   */
+  footerControls?: ReactNode;
 }
 
 const MAX_MENU_ITEMS = 50;
@@ -65,6 +71,7 @@ export function Composer({
   onSend,
   onAbort,
   disabled,
+  footerControls,
 }: Props) {
   const { t } = useI18n();
   const [text, setText] = useState("");
@@ -403,7 +410,7 @@ export function Composer({
         }
         className="max-h-[200px] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-relaxed text-fg placeholder:text-fg-faint focus:outline-none"
       />
-      <div className="flex items-center gap-2 px-3 pb-3 pt-1">
+      <div className="flex flex-wrap items-center gap-2 px-3 pb-3 pt-1">
         <button
           onClick={() => fileRef.current?.click()}
           className="rounded-lg p-2 text-fg-subtle transition hover:bg-raised hover:text-fg-secondary"
@@ -453,6 +460,7 @@ export function Composer({
           </span>
         )}
         <div className="ml-auto flex items-center gap-2">
+          {footerControls}
           {(streaming || aborting) && (
             <button
               onClick={onAbort}
