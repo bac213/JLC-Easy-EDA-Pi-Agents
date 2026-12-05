@@ -82,6 +82,19 @@ if (
 await fs.mkdir(path.join(agentReleaseDir, 'pi-home'), { recursive: true });
 await fs.mkdir(path.join(agentReleaseDir, 'workspaces'), { recursive: true });
 
+// 2b. Role assets: the eda-tools extension, the role system prompts and the role
+//     skills. Roles are spawned with a tool allowlist that names the tools this
+//     extension provides, and the spawn only passes --extension / --system-prompt
+//     / --skill when those files exist — so a pi-home without them silently
+//     leaves every role with `read` and nothing else.
+const assetsDir = path.join(rootDir, 'packages', 'agent-assets');
+for (const entry of ['extensions', 'prompts', 'skills']) {
+  const from = path.join(assetsDir, entry);
+  if (await exists(from)) {
+    await fs.cp(from, path.join(agentReleaseDir, 'pi-home', entry), { recursive: true });
+  }
+}
+
 // 3. Build the Pinion console and stage its standalone server
 console.log('[bundle-release] building the Pinion console (Next standalone)...');
 try {
