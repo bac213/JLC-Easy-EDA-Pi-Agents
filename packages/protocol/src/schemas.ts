@@ -26,14 +26,108 @@ export const CanvasRegionSchema = z.object({
 });
 export type CanvasRegion = z.infer<typeof CanvasRegionSchema>;
 
+const coerceStringArray = z.preprocess((val) => {
+  if (val == null) return [];
+  if (typeof val === 'string') return val.trim() ? [val.trim()] : [];
+  if (Array.isArray(val)) {
+    return val
+      .filter((v) => v != null && String(v).trim() !== '')
+      .map((v) => String(v));
+  }
+  return val;
+}, z.array(z.string()));
+
+const coerceOptionalStringArray = z.preprocess((val) => {
+  if (val == null) return undefined;
+  if (typeof val === 'string') return val.trim() ? [val.trim()] : [];
+  if (Array.isArray(val)) {
+    return val
+      .filter((v) => v != null && String(v).trim() !== '')
+      .map((v) => String(v));
+  }
+  return val;
+}, z.array(z.string()).optional());
+
+const coerceOptionalBool = z.preprocess((val) => {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'true' || low === 'yes' || low === '1') return true;
+    if (low === 'false' || low === 'no' || low === '0') return false;
+  }
+  return val;
+}, z.boolean().optional());
+
+const PORT_DIR_ALIASES: Record<string, 'in' | 'out' | 'inout' | 'power'> = {
+  in: 'in',
+  input: 'in',
+  i: 'in',
+  rx: 'in',
+  sink: 'in',
+  输入: 'in',
+  out: 'out',
+  output: 'out',
+  o: 'out',
+  tx: 'out',
+  source: 'out',
+  输出: 'out',
+  inout: 'inout',
+  'in/out': 'inout',
+  'in-out': 'inout',
+  in_out: 'inout',
+  io: 'inout',
+  'i/o': 'inout',
+  bi: 'inout',
+  bidir: 'inout',
+  bidirectional: 'inout',
+  双向: 'inout',
+  power: 'power',
+  pwr: 'power',
+  power_in: 'power',
+  power_out: 'power',
+  power_inout: 'power',
+  'power-in': 'power',
+  'power-out': 'power',
+  pwr_in: 'power',
+  pwr_out: 'power',
+  supply: 'power',
+  vcc: 'power',
+  vdd: 'power',
+  gnd: 'power',
+  ground: 'power',
+  电源: 'power',
+  供电: 'power',
+  地: 'power',
+};
+
+const coercePortDir = z.preprocess((val) => {
+  if (typeof val === 'string') {
+    const key = val.trim().toLowerCase();
+    if (key in PORT_DIR_ALIASES) return PORT_DIR_ALIASES[key];
+  }
+  return val;
+}, z.enum(['in', 'out', 'inout', 'power']));
+
+const coerceOptionalString = z.preprocess((val) => {
+  if (val == null) return undefined;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return val;
+}, z.string().optional());
+
 export const PlanTaskSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
-  in_scope: z.array(z.string()).default([]),
-  out_of_scope: z.array(z.string()).default([]),
-  depends_on: z.array(z.string()).default([]),
-  gate_mode: GateModeSchema.default('after_selection_locked'),
-  status: TaskStatusSchema.default('pending'),
+  in_scope: coerceStringArray.default([]),
+  out_of_scope: coerceStringArray.default([]),
+  depends_on: coerceStringArray.default([]),
+  gate_mode: z.preprocess(
+    (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
+    GateModeSchema,
+  ).default('after_selection_locked'),
+  status: z.preprocess(
+    (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
+    TaskStatusSchema,
+  ).default('pending'),
   canvas_region: CanvasRegionSchema.optional(),
 });
 export type PlanTask = z.infer<typeof PlanTaskSchema>;
@@ -47,8 +141,8 @@ export type PlanYaml = z.infer<typeof PlanYamlSchema>;
 
 export const PortSpecSchema = z.object({
   name: z.string().min(1),
-  dir: z.enum(['in', 'out', 'inout', 'power']),
-  spec: z.string().optional(),
+  dir: coercePortDir,
+  spec: coerceOptionalString,
 });
 export type PortSpec = z.infer<typeof PortSpecSchema>;
 
@@ -67,11 +161,6 @@ const coercePkgString = z.preprocess((val) => {
   return val;
 }, z.string().min(1));
 
-const coerceOptionalString = z.preprocess((val) => {
-  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-  return val;
-}, z.string().optional());
-
 const coerceStringRecord = z.preprocess((val) => {
   if (!val || typeof val !== 'object' || Array.isArray(val)) return val;
   const out: Record<string, string> = {};
@@ -81,6 +170,19 @@ const coerceStringRecord = z.preprocess((val) => {
   return out;
 }, z.record(z.string(), z.string()).optional());
 
+const coerceNetsRecord = z.preprocess((val) => {
+  if (val == null) return {};
+  if (typeof val !== 'object' || Array.isArray(val)) return val;
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (v == null) out[String(k)] = [];
+    else if (typeof v === 'string') out[String(k)] = v.trim() ? [v.trim()] : [];
+    else if (Array.isArray(v)) out[String(k)] = v.filter((x) => x != null).map((x) => String(x));
+    else out[String(k)] = [String(v)];
+  }
+  return out;
+}, z.record(z.string(), z.array(z.string())));
+
 export const ComponentSpecSchema = z.object({
   ref: z.string().min(1),
   part: coerceOptionalString,
@@ -88,10 +190,10 @@ export const ComponentSpecSchema = z.object({
   lcsc: coerceOptionalString,
   eda_device_uuid: coerceOptionalString,
   pkg: coercePkgString,
-  dnp: z.boolean().optional(),
-  is_basic: z.boolean().optional(),
+  dnp: coerceOptionalBool,
+  is_basic: coerceOptionalBool,
   pins: coerceStringRecord,
-  datasheet_refs: z.array(z.string()).optional(),
+  datasheet_refs: coerceOptionalStringArray,
   note: coerceOptionalString,
 });
 export type ComponentSpec = z.infer<typeof ComponentSpecSchema>;
@@ -99,10 +201,10 @@ export type ComponentSpec = z.infer<typeof ComponentSpecSchema>;
 export const CircuitYamlSchema = z.object({
   task_id: z.string().min(1),
   module: z.string().min(1),
-  plan_changes: z.array(z.string()).default([]),
-  ports: z.array(PortSpecSchema).default([]),
-  components: z.array(ComponentSpecSchema).default([]),
-  nets: z.record(z.string(), z.array(z.string())).default({}),
+  plan_changes: coerceStringArray.default([]),
+  ports: z.preprocess((v) => (v == null ? [] : v), z.array(PortSpecSchema)).default([]),
+  components: z.preprocess((v) => (v == null ? [] : v), z.array(ComponentSpecSchema)).default([]),
+  nets: coerceNetsRecord.default({}),
 });
 export type CircuitYaml = z.infer<typeof CircuitYamlSchema>;
 

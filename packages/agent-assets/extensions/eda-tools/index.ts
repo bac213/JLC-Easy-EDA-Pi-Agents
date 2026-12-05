@@ -1025,6 +1025,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           signal,
         )) as {
           ok?: boolean;
+          status?: string;
           new_status?: string;
           circuit_yaml_path?: string;
           design_md_path?: string;
@@ -1049,7 +1050,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 task_id: params.task_id,
                 role: AGENT_ROLE,
                 summary: params.summary,
-                new_status: result.new_status,
+                new_status: result.status ?? result.new_status,
                 circuit_yaml_path: result.circuit_yaml_path,
                 design_md_path: result.design_md_path,
                 warnings: result.warnings,

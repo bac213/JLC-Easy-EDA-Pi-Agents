@@ -153,6 +153,20 @@ export async function readPlanFiles(projectDir: string): Promise<{
   return { ok: true, plan, plan_yaml: planYaml, plan_md: planMd };
 }
 
+function formatYamlValidationError(err: unknown): string {
+  if (err && typeof err === 'object' && 'issues' in err && Array.isArray((err as { issues?: unknown[] }).issues)) {
+    const issues = (err as { issues: Array<{ path?: Array<string | number>; message?: string }> }).issues;
+    return issues
+      .slice(0, 6)
+      .map((iss) => {
+        const p = Array.isArray(iss.path) && iss.path.length > 0 ? iss.path.join('.') : '(root)';
+        return `${p}: ${iss.message ?? 'invalid value'}`;
+      })
+      .join('；');
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export async function savePlanFiles(
   projectDir: string,
   input: { plan_yaml: string; plan_md?: string },
@@ -169,7 +183,7 @@ export async function savePlanFiles(
   } catch (err) {
     return {
       ok: false,
-      error: `plan.yaml 校验失败: ${err instanceof Error ? err.message : String(err)}`,
+      error: `plan.yaml 校验失败: ${formatYamlValidationError(err)}`,
     };
   }
 
@@ -241,7 +255,7 @@ export async function submitModuleArtifact(
       return {
         ok: false,
         task_id: safeId,
-        error: `circuit.yaml 校验失败: ${err instanceof Error ? err.message : String(err)}`,
+        error: `circuit.yaml 校验失败: ${formatYamlValidationError(err)}`,
       };
     }
 
@@ -319,7 +333,7 @@ export async function submitModuleArtifact(
         return {
           ok: false,
           task_id: safeId,
-          error: `circuit.yaml 校验失败: ${err instanceof Error ? err.message : String(err)}`,
+          error: `circuit.yaml 校验失败: ${formatYamlValidationError(err)}`,
         };
       }
       const report = validateCircuitDesign(parsedCircuit);

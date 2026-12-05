@@ -99,3 +99,68 @@ ports:
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('selection submit_artifact normalizes harmless port dir synonyms (output/input/BI/power_out) & scalar refs', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-sel-coerce-'));
+  try {
+    const yamlWithAliases = `
+task_id: "T1-usb-power"
+module: "USB Type-C 输入与 3.3V 电源模块"
+plan_changes: null
+components:
+  - ref: U1
+    part: "ME6211C33M5G-N"
+    pkg: SOT-23-5
+    lcsc: C82942
+    is_basic: "true"
+    datasheet_refs: "p.4"
+    pins:
+      "1": "VIN"
+      "2": "GND"
+      "3": "EN"
+      "5": "VOUT"
+  - ref: R1
+    value: 5.1k
+    pkg: 0402
+    pins:
+      "1": "1"
+      "2": "2"
+nets:
+  VBUS_5V: ["U1.1", "U1.3"]
+  VDD_3V3: ["U1.5", "R1.1"]
+  GND: ["U1.2", "R1.2"]
+ports:
+  - name: "VBUS_5V"
+    dir: "power_in"
+    spec: 5
+  - name: "VDD_3V3"
+    dir: "output"
+    spec: "3.3V 500mA"
+  - name: "USB_DP"
+    dir: "BI"
+  - name: "PWR_EN"
+    dir: "INPUT"
+  - name: "GND"
+    dir: "PWR"
+`;
+    const res = await submitModuleArtifact(tmpDir, {
+      task_id: 'T1-usb-power',
+      role: 'selection',
+      summary: '完成选型',
+      circuit_yaml: yamlWithAliases,
+    });
+    assert.equal(res.ok, true, `expected ok=true, got error=${res.error}`);
+    const saved = await fs.readFile(
+      path.join(tmpDir, '.eda-agent', 'modules', 'T1-usb-power', 'circuit.yaml'),
+      'utf8',
+    );
+    assert.match(saved, /name: VBUS_5V\n\s+dir: power/);
+    assert.match(saved, /name: VDD_3V3\n\s+dir: out/);
+    assert.match(saved, /name: USB_DP\n\s+dir: inout/);
+    assert.match(saved, /name: PWR_EN\n\s+dir: in/);
+    assert.match(saved, /name: GND\n\s+dir: power/);
+    assert.match(saved, /pkg: "0402"|pkg: '0402'|pkg: 0402/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
