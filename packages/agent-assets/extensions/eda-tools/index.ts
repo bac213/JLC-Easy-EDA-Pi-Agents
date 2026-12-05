@@ -607,13 +607,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 3. LCSC + EDA fuzzy/exact/batch parts search (selection & general)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
+  // 3. LCSC + EDA fuzzy/exact/batch parts search (selection, orchestrator & general)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "search_parts",
       label: "立创物料检索与批量核验",
       description:
-        "一站式查询立创商城与嘉立创 EDA 器件库：支持关键词/参数搜索（可按封装、基础库、现货过滤），或传 lcsc_ids 一次批量核验多颗 C 编号。自动返回库存、立创基础库/优选库/扩展库标识（library_type）、阶梯价、精简电气参数、真实 EDA 封装状态与 eda_device_uuid（精准查单颗 IC 时自动尝试附带符号引脚）。",
+        AGENT_ROLE === "orchestrator"
+          ? "一站式检索嘉立创 EDA 器件库与立创商城真实现货（架构方案摸底首选，比泛联网搜索更稳定）：拟定总体硬件架构、供电/接口方案或给用户推荐参考芯片方向前，先用本工具核实主流高库存/基础库/优选库在产型号，严禁凭空编造冷门或停产芯片（只需摸清主流芯片方向与常见封装，精细 BOM 比选与啃完整 PDF 手册仍交由 selection 子会话完成）。"
+          : "一站式查询立创商城与嘉立创 EDA 器件库：支持关键词/参数搜索（可按封装、基础库、现货过滤），或传 lcsc_ids 一次批量核验多颗 C 编号。自动返回库存、立创基础库/优选库/扩展库标识（library_type）、阶梯价、精简电气参数、真实 EDA 封装状态与 eda_device_uuid（精准查单颗 IC 时自动尝试附带符号引脚）。",
       parameters: Type.Object({
         query: Type.Optional(
           Type.String({
@@ -718,14 +720,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 4.5 Unified multi-source web search & page fetch (selection & general)
+  // 4.5 Unified multi-source web search & page fetch (selection, orchestrator auxiliary & general)
   if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "web_search",
       label: "多源联网调研与网页抓取",
       description:
         AGENT_ROLE === "orchestrator"
-          ? "一站式联网方案调研与网页正文提取（DeepSeek Search/Fetch → Tavily/SearXNG → 开源多源 Bing 优先）。拟定总体硬件架构、选型方向或推荐参考芯片前务必先用本工具核实主流在产热门方案，严禁凭空编造冷门/停产芯片（具体查立创库存与啃完整数据手册仍交给 selection 子会话）。可设 fetch_top=1~2 或传 fetch_urls 抓正文。"
+          ? "辅助联网调研工具（仅在 search_parts 无法覆盖的架构拓扑、协议规范或应用笔记对比时补充使用；核查主流芯片方向、常见型号与在产现货请优先调用 search_parts，更稳定可靠）。可设 fetch_top=1~2 或传 fetch_urls 抓正文。"
           : "一站式联网方案调研与网页正文提取（自动优先级路由：DeepSeek Search/Fetch API → Tavily/SearXNG → 免 Key 开源多源 Bing 优先/Sogou/DuckDuckGo/Baidu/CSDN）。适合查芯片方案对比、应用笔记与避坑经验；可设 fetch_top=1~2 或传 fetch_urls 顺带抓取干净正文。",
       parameters: Type.Object({
         query: Type.Optional(

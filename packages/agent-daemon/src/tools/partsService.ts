@@ -113,7 +113,86 @@ function resolveLibraryTier(
   return 'unknown';
 }
 
-async function fetchLcscDetail(lcscId: string): Promise<Record<string, unknown> | null> {
+export function normalizeJlcpcbDetail(raw: Record<string, unknown>): Record<string, unknown> {
+  const accessId =
+    typeof raw.dataManualFileAccessId === 'string' && /^\d+$/.test(raw.dataManualFileAccessId.trim())
+      ? raw.dataManualFileAccessId.trim()
+      : '';
+  const jlcpcbFileUrl = accessId
+    ? `https://jlcpcb.com/api/file/downloadByFileSystemAccessId/${accessId}`
+    : '';
+  const manualUrl =
+    typeof raw.dataManualUrl === 'string' && /^https?:\/\//i.test(raw.dataManualUrl.trim())
+      ? raw.dataManualUrl.trim()
+      : '';
+  const officialUrl =
+    typeof raw.dataManualOfficialLink === 'string' && /^https?:\/\//i.test(raw.dataManualOfficialLink.trim())
+      ? raw.dataManualOfficialLink.trim()
+      : '';
+  const pdfUrls = Array.from(new Set([jlcpcbFileUrl, manualUrl, officialUrl].filter(Boolean)));
+
+  const rawPrices = Array.isArray(raw.prices) ? (raw.prices as Array<Record<string, unknown>>) : [];
+  const productPriceList = rawPrices
+    .filter((p) => p && (p.startNumber != null || p.ladder != null) && p.productPrice != null)
+    .map((p) => ({
+      ladder: p.startNumber ?? p.ladder,
+      productPrice: p.productPrice,
+      currencySymbol: '$',
+    }));
+
+  const rawAttrs = Array.isArray(raw.attributes) ? (raw.attributes as Array<Record<string, unknown>>) : [];
+  const paramVOList = rawAttrs
+    .filter((a) => a && typeof a.attribute_name_en === 'string' && typeof a.attribute_value_name === 'string')
+    .map((a) => ({
+      paramNameEn: a.attribute_name_en,
+      paramValueEn: a.attribute_value_name,
+    }));
+
+  const smtLabel =
+    raw.preferredComponentFlag === true
+      ? 'preferred'
+      : typeof raw.componentLibraryType === 'string'
+        ? raw.componentLibraryType
+        : undefined;
+
+  return {
+    productModel:
+      (typeof raw.componentModelEn === 'string' && raw.componentModelEn.trim()) ||
+      (typeof raw.componentNameEn === 'string' && raw.componentNameEn.trim()) ||
+      '',
+    brandNameEn: typeof raw.componentBrandEn === 'string' ? raw.componentBrandEn.trim() : '',
+    encapStandard:
+      typeof raw.componentSpecificationEn === 'string' ? raw.componentSpecificationEn.trim() : '',
+    stockNumber: typeof raw.stockCount === 'number' ? raw.stockCount : null,
+    smtLabel,
+    productDescEn: typeof raw.describe === 'string' ? raw.describe.trim() : '',
+    productPriceList,
+    paramVOList,
+    pdfUrl: pdfUrls[0] || '',
+    pdfUrls,
+    _detailSource: 'jlcpcb',
+  };
+}
+
+async function fetchJlcpcbDetail(lcscId: string): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await fetch(
+      `https://cart.jlcpcb.com/shoppingCart/smtGood/getComponentDetail?componentCode=${encodeURIComponent(lcscId)}`,
+      {
+        signal: AbortSignal.timeout(8000),
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+      },
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as { code?: number; data?: Record<string, unknown> | null };
+    if (!json.data || typeof json.data !== 'object') return null;
+    return normalizeJlcpcbDetail(json.data);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWmscLcscDetail(lcscId: string): Promise<Record<string, unknown> | null> {
   try {
     const res = await fetch(
       `https://wmsc.lcsc.com/ftps/wm/product/detail?productCode=${encodeURIComponent(lcscId)}`,
@@ -124,10 +203,16 @@ async function fetchLcscDetail(lcscId: string): Promise<Record<string, unknown> 
     );
     if (!res.ok) return null;
     const json = (await res.json()) as { result?: Record<string, unknown> | null };
-    return json.result ?? null;
+    return json.result ? { ...json.result, _detailSource: 'wmsc' } : null;
   } catch {
     return null;
   }
+}
+
+async function fetchLcscDetail(lcscId: string): Promise<Record<string, unknown> | null> {
+  const wmsc = await fetchWmscLcscDetail(lcscId);
+  if (wmsc) return wmsc;
+  return fetchJlcpcbDetail(lcscId);
 }
 
 function extractParams(detail: Record<string, unknown>, maxParams: number): Record<string, string> {
@@ -311,8 +396,8 @@ export async function searchParts(
 
   const rawIds = Array.isArray(opts.lcsc_ids)
     ? opts.lcsc_ids
-        .map((id) => normalizeLcscId(String(id ?? '')))
-        .filter((id) => LCSC_ID_RE.test(id))
+      .map((id) => normalizeLcscId(String(id ?? '')))
+      .filter((id) => LCSC_ID_RE.test(id))
     : [];
   const uniqueBatchIds = Array.from(new Set(rawIds)).slice(0, 20);
   const isBatchMode = uniqueBatchIds.length > 0;
@@ -602,10 +687,10 @@ export async function searchParts(
   const filters =
     pkgFilter || basicOnly || inStockOnly
       ? {
-          ...(pkgFilter ? { package: opts.package?.trim() } : {}),
-          ...(basicOnly ? { basic_only: true } : {}),
-          ...(inStockOnly ? { in_stock_only: true } : {}),
-        }
+        ...(pkgFilter ? { package: opts.package?.trim() } : {}),
+        ...(basicOnly ? { basic_only: true } : {}),
+        ...(inStockOnly ? { in_stock_only: true } : {}),
+      }
       : undefined;
 
   return {
@@ -749,10 +834,17 @@ const TRUSTED_VENDOR_DOMAINS: ReadonlyArray<{ vendor: string; hostPart: string }
  * Derive progressively stripped part base names (e.g. TPS61023DRLR -> [TPS61023DRLR, TPS61023],
  * STM32F103C8T6 -> [STM32F103C8T6, STM32F103C8], AP2112K-3.3TRG1 -> [AP2112K-3.3TRG1, AP2112K, AP2112]).
  */
-function buildPartBaseVariants(rawMpn: string): string[] {
+export function buildPartBaseVariants(rawMpn: string): string[] {
   const clean = rawMpn.trim().replace(/\s+/g, '');
   if (!clean) return [];
   const variants = new Set<string>([clean]);
+
+  // Strip tape-and-reel quantity / packing suffixes while preserving core hyphenated family
+  // (e.g. SHT30-DIS-B10KS / SHT30-DIS-B2.5KS -> SHT30-DIS-B)
+  const reelStripped = clean.replace(/(?:2\.5KS|10KS|5KS|2\.5K|10K|5K|T&R|TR)$/i, '');
+  if (reelStripped && reelStripped !== clean && reelStripped.length >= 4) {
+    variants.add(reelStripped);
+  }
 
   // Strip voltage/package suffix after '-' (keep Espressif ESP32-S3 / ESP32-C3 hyphenated family intact)
   if (!/^ESP(32|8266)/i.test(clean) && clean.includes('-')) {
@@ -861,10 +953,29 @@ function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
   return out;
 }
 
+export function extractJsPdfRedirectUrl(buf: Buffer): string | null {
+  if (buf.length === 0 || buf.length >= 1024) return null;
+  const text = buf.toString('utf8').trim();
+  const match =
+    /^<script[^>]*>\s*(?:window\.(?:top\.)?|top\.)?location(?:\.href)?\s*=\s*['"](https:\/\/[^'"\s]+)['"]\s*;?\s*<\/script>$/i.exec(
+      text,
+    );
+  if (!match) return null;
+  try {
+    const parsed = new URL(match[1]);
+    if (parsed.protocol !== 'https:') return null;
+    if (!parsed.pathname.toLowerCase().endsWith('.pdf')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 async function tryDownloadValidPdf(
   url: string,
   timeoutMs = 20000,
-): Promise<{ ok: true; buf: Buffer } | { ok: false; reason: string }> {
+  depth = 0,
+): Promise<{ ok: true; buf: Buffer; resolvedUrl?: string } | { ok: false; reason: string }> {
   try {
     const res = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
@@ -877,59 +988,135 @@ async function tryDownloadValidPdf(
     });
     if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 512 || !buf.subarray(0, 5).toString('utf8').startsWith('%PDF-')) {
-      return { ok: false, reason: '返回内容不是有效的 PDF 文件' };
+    if (buf.length >= 512 && buf.subarray(0, 5).toString('utf8').startsWith('%PDF-')) {
+      return { ok: true, buf, resolvedUrl: res.url || url };
     }
-    return { ok: true, buf };
+    if (depth === 0) {
+      const jsRedirect = extractJsPdfRedirectUrl(buf);
+      if (jsRedirect && jsRedirect !== url) {
+        return tryDownloadValidPdf(jsRedirect, timeoutMs, 1);
+      }
+    }
+    return { ok: false, reason: '返回内容不是有效的 PDF 文件' };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
 async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdfCandidate[]> {
-  try {
-    const res = await unifiedWebSearch({
-      query: `${mpn} datasheet pdf`,
-      limit: 8,
-    });
-    if (!res.ok || res.results.length === 0) return [];
+  const searchTerms = buildPartBaseVariants(mpn).slice(0, 2);
+  if (searchTerms.length === 0) return [];
 
-    const scored: Array<OfficialPdfCandidate & { score: number }> = [];
-    for (const r of res.results) {
-      const url = r.url?.trim();
-      if (!url || !/^https?:\/\//i.test(url)) continue;
-      let host = '';
-      try {
-        host = new URL(url).hostname.toLowerCase();
-      } catch {
-        continue;
-      }
-      const lowerUrl = url.toLowerCase();
-      const isDirectPdf =
-        lowerUrl.endsWith('.pdf') ||
-        lowerUrl.includes('.pdf?') ||
-        lowerUrl.includes('/lit/ds/') ||
-        lowerUrl.includes('/resource/en/datasheet/');
-      if (!isDirectPdf) continue;
-
-      const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
-      scored.push({
-        vendor: trusted?.vendor ?? host,
-        url,
-        score: trusted ? 10 : 1,
+  for (const term of searchTerms) {
+    try {
+      const res = await unifiedWebSearch({
+        query: `${term} datasheet pdf`,
+        limit: 8,
       });
+      if (!res.ok || res.results.length === 0) continue;
+
+      const scored: Array<OfficialPdfCandidate & { score: number }> = [];
+      for (const r of res.results) {
+        const url = r.url?.trim();
+        if (!url || !/^https?:\/\//i.test(url)) continue;
+        let host = '';
+        try {
+          host = new URL(url).hostname.toLowerCase();
+        } catch {
+          continue;
+        }
+        const lowerUrl = url.toLowerCase();
+        const isDirectPdf =
+          lowerUrl.endsWith('.pdf') ||
+          lowerUrl.includes('.pdf?') ||
+          lowerUrl.includes('/lit/ds/') ||
+          lowerUrl.includes('/resource/en/datasheet/');
+        if (!isDirectPdf) continue;
+
+        const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
+        scored.push({
+          vendor: trusted?.vendor ?? host,
+          url,
+          score: trusted ? 10 : 1,
+        });
+      }
+      if (scored.length > 0) {
+        scored.sort((a, b) => b.score - a.score);
+        return scored.slice(0, 4).map(({ vendor, url }) => ({ vendor, url }));
+      }
+    } catch {
+      continue;
     }
-    scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, 4).map(({ vendor, url }) => ({ vendor, url }));
-  } catch {
-    return [];
   }
+  return [];
+}
+
+function extractDetailPdfCandidates(detail: Record<string, unknown> | null): OfficialPdfCandidate[] {
+  if (!detail) return [];
+  const urls: string[] = [];
+  if (Array.isArray(detail.pdfUrls)) {
+    for (const u of detail.pdfUrls) {
+      if (typeof u === 'string' && /^https?:\/\//i.test(u.trim())) urls.push(u.trim());
+    }
+  }
+  if (typeof detail.pdfUrl === 'string' && /^https?:\/\//i.test(detail.pdfUrl.trim())) {
+    urls.push(detail.pdfUrl.trim());
+  }
+  const seen = new Set<string>();
+  const out: OfficialPdfCandidate[] = [];
+  for (const u of urls) {
+    if (seen.has(u)) continue;
+    seen.add(u);
+    const vendor = u.includes('jlcpcb.com/api/file/') ? 'JLCPCB' : 'LCSC';
+    out.push({ vendor, url: u });
+  }
+  return out;
+}
+
+async function resolveMpnFallback(lcscId: string, bridge?: EdaBridge): Promise<string> {
+  if (bridge?.getContext().connected) {
+    try {
+      const found = await bridge.callEda('lib_Device.getByLcscIds', [[lcscId]], 5000);
+      if (Array.isArray(found) && found.length > 0) {
+        const item = found[0] as Record<string, unknown>;
+        const other =
+          item.otherProperty && typeof item.otherProperty === 'object'
+            ? (item.otherProperty as Record<string, unknown>)
+            : null;
+        const candidate =
+          (typeof item.manufacturerId === 'string' && item.manufacturerId.trim()) ||
+          (typeof other?.['Manufacturer Part'] === 'string' && other['Manufacturer Part'].trim()) ||
+          (typeof item.name === 'string' && item.name.trim()) ||
+          '';
+        if (candidate) return candidate;
+      }
+    } catch {
+      // ignore bridge failure and try jlcsearch fallback
+    }
+  }
+  try {
+    const res = await fetch(
+      `https://jlcsearch.tscircuit.com/api/search?q=${encodeURIComponent(lcscId)}&limit=3`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    if (!res.ok) return '';
+    const json = (await res.json()) as { components?: Array<Record<string, unknown>> };
+    for (const c of json.components ?? []) {
+      if (c.lcsc != null && normalizeLcscId(String(c.lcsc)) === lcscId && typeof c.mfr === 'string' && c.mfr.trim()) {
+        return c.mfr.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
 export async function fetchDatasheet(
   projectDir: string,
   input: string | FetchDatasheetOptions,
   legacyPdfUrl?: string,
+  bridge?: EdaBridge,
 ): Promise<FetchDatasheetResult> {
   const opts: FetchDatasheetOptions =
     typeof input === 'string'
@@ -981,51 +1168,92 @@ export async function fetchDatasheet(
 
   if (!cached) {
     const candidates: OfficialPdfCandidate[] = [];
+    const seenUrls = new Set<string>();
+    const addCandidate = (c: OfficialPdfCandidate) => {
+      if (seenUrls.has(c.url)) return;
+      seenUrls.add(c.url);
+      candidates.push(c);
+    };
 
     if (hasExplicitUrl) {
-      candidates.push({ vendor: 'explicit_url', url: explicitUrl });
+      addCandidate({ vendor: 'explicit_url', url: explicitUrl });
     }
 
-    // Fetch LCSC detail if C-number provided (gives both LCSC pdfUrl AND exact productModel for official fallback)
-    let lcscPdfUrl: string | null = null;
+    // Fetch LCSC (wmsc -> JLCPCB fallback) detail if C-number provided
+    let lcscCandidates: OfficialPdfCandidate[] = [];
+    let checkedJlcpcb = false;
     if (normalizedLcsc && !hasExplicitUrl) {
       const detail = await fetchLcscDetail(normalizedLcsc);
       if (detail) {
+        if (detail._detailSource === 'jlcpcb') checkedJlcpcb = true;
         if (!mpn && typeof detail.productModel === 'string' && detail.productModel.trim()) {
           mpn = detail.productModel.trim();
         }
-        if (typeof detail.pdfUrl === 'string' && detail.pdfUrl.trim()) {
-          lcscPdfUrl = detail.pdfUrl.trim();
+        lcscCandidates.push(...extractDetailPdfCandidates(detail));
+      }
+      // If wmsc detail existed but lacked a pdfUrl, also query JLCPCB component detail
+      if (!checkedJlcpcb && lcscCandidates.length === 0) {
+        checkedJlcpcb = true;
+        const jlcDetail = await fetchJlcpcbDetail(normalizedLcsc);
+        if (jlcDetail) {
+          if (!mpn && typeof jlcDetail.productModel === 'string' && jlcDetail.productModel.trim()) {
+            mpn = jlcDetail.productModel.trim();
+          }
+          lcscCandidates.push(...extractDetailPdfCandidates(jlcDetail));
         }
+      }
+      // Last-resort MPN resolution via local EDA library / jlcsearch so official PDF fallback still works
+      if (!mpn) {
+        mpn = await resolveMpnFallback(normalizedLcsc, bridge);
       }
     }
 
-    if (lcscPdfUrl && !preferOfficial) {
-      candidates.push({ vendor: 'LCSC', url: lcscPdfUrl });
+    if (!preferOfficial) {
+      for (const c of lcscCandidates) addCandidate(c);
     }
 
     // Add fast deterministic vendor official PDF URLs (TI/ST/ADI/NXP/Nexperia/onsemi/Diodes/Espressif)
     if (mpn && !hasExplicitUrl) {
-      candidates.push(...buildOfficialDirectPdfCandidates(mpn));
+      for (const c of buildOfficialDirectPdfCandidates(mpn)) addCandidate(c);
     }
 
-    // If preferOfficial was set, still keep LCSC PDF as a safe fallback after official URLs
-    if (lcscPdfUrl && preferOfficial) {
-      candidates.push({ vendor: 'LCSC', url: lcscPdfUrl });
+    // If preferOfficial was set, still keep LCSC/JLCPCB PDF as a safe fallback after official URLs
+    if (preferOfficial) {
+      for (const c of lcscCandidates) addCandidate(c);
     }
 
     let downloadedBuf: Buffer | null = null;
     const errors: string[] = [];
 
     for (const c of candidates) {
-      const res = await tryDownloadValidPdf(c.url, c.vendor === 'LCSC' ? 22000 : 12000);
+      const res = await tryDownloadValidPdf(
+        c.url,
+        c.vendor === 'LCSC' || c.vendor === 'JLCPCB' ? 22000 : 12000,
+      );
       if (res.ok) {
         downloadedBuf = res.buf;
         sourceLabel = c.vendor;
-        sourceUrl = c.url;
+        sourceUrl = res.resolvedUrl || c.url;
         break;
       }
       errors.push(`${c.vendor}: ${res.reason}`);
+    }
+
+    // If LCSC wmsc PDF failed (e.g. datasheet.lcsc.com transient timeout) and JLCPCB hasn't been tried yet, try JLCPCB now
+    if (!downloadedBuf && normalizedLcsc && !hasExplicitUrl && !checkedJlcpcb) {
+      const jlcDetail = await fetchJlcpcbDetail(normalizedLcsc);
+      for (const c of extractDetailPdfCandidates(jlcDetail)) {
+        if (seenUrls.has(c.url)) continue;
+        seenUrls.add(c.url);
+        const res = await tryDownloadValidPdf(c.url, 22000);
+        if (res.ok) {
+          downloadedBuf = res.buf;
+          sourceLabel = c.vendor;
+          sourceUrl = res.resolvedUrl || c.url;
+          break;
+        }
+        errors.push(`${c.vendor}: ${res.reason}`);
+      }
     }
 
     // Final fallback: discover official PDF URL via unifiedWebSearch for other vendors
@@ -1033,11 +1261,13 @@ export async function fetchDatasheet(
     if (!downloadedBuf && mpn && !hasExplicitUrl) {
       const searched = await discoverOfficialPdfViaWebSearch(mpn);
       for (const c of searched) {
+        if (seenUrls.has(c.url)) continue;
+        seenUrls.add(c.url);
         const res = await tryDownloadValidPdf(c.url, 15000);
         if (res.ok) {
           downloadedBuf = res.buf;
           sourceLabel = `official-search:${c.vendor}`;
-          sourceUrl = c.url;
+          sourceUrl = res.resolvedUrl || c.url;
           break;
         }
         errors.push(`${c.vendor}: ${res.reason}`);

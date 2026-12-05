@@ -111,7 +111,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},web_search,update_plan,subsession,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},search_parts,web_search,update_plan,subsession,submit_artifact,ask_user`,
     );
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role

@@ -813,12 +813,17 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const body = await readJsonBody();
         const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
-        const result = await fetchDatasheet(cwd, {
-          lcsc_id: typeof body.lcsc_id === 'string' ? body.lcsc_id : undefined,
-          mpn: typeof body.mpn === 'string' ? body.mpn : undefined,
-          pdf_url: typeof body.pdf_url === 'string' ? body.pdf_url : undefined,
-          prefer_official: body.prefer_official === true,
-        });
+        const result = await fetchDatasheet(
+          cwd,
+          {
+            lcsc_id: typeof body.lcsc_id === 'string' ? body.lcsc_id : undefined,
+            mpn: typeof body.mpn === 'string' ? body.mpn : undefined,
+            pdf_url: typeof body.pdf_url === 'string' ? body.pdf_url : undefined,
+            prefer_official: body.prefer_official === true,
+          },
+          undefined,
+          bridge,
+        );
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
