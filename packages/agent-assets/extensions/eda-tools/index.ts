@@ -517,7 +517,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_edit",
       label: "原理图修改、清理与切页",
       description:
-        "用于视觉/碰撞/DRC 自检后的局部返工与页面管理：modify（按位号/ID 移动、引脚对齐 align、旋转、改位号/值/DNP）、delete（按位号或各类图元 ID 精准删除局部重画）、switch_page（切换页）、create_page（新建并命名原理图页）。",
+        "用于视觉/碰撞/DRC 自检后的局部返工与页面管理：modify（按位号/ID 移动、引脚对齐 align、旋转、改位号/值/DNP；移动/旋转已连线器件时默认自动清理遗留旧导线与旧旗标防悬空残线和穿件短路，移完后重连即可）、delete（按位号或各类图元 ID 精准删除局部重画）、switch_page（切换页）、create_page（新建并命名原理图页）。",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("modify"),
@@ -527,6 +527,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ]),
         target_page: Type.Optional(Type.String({ description: "可选目标原理图页" })),
         page_name: Type.Optional(Type.String({ description: "switch_page / create_page 的目标页名" })),
+        cleanup_wires: Type.Optional(
+          Type.Boolean({
+            description:
+              "modify 移动/旋转器件时是否自动清理附着在旧引脚位置的残留导线与旗标/端口（默认 true，防悬空残线和穿件短路）",
+          }),
+        ),
         updates: Type.Optional(
           Type.Array(
             Type.Object({
@@ -558,6 +564,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             action: params.action,
             target_page: params.target_page,
             page_name: params.page_name,
+            cleanup_wires: params.cleanup_wires,
             updates: params.updates,
             designators: params.designators,
             primitive_ids: params.primitive_ids,

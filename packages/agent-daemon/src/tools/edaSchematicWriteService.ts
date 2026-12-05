@@ -11,9 +11,11 @@ import {
   getSymbolGeometry,
   mergeBBoxes,
   normalizeRotation90,
+  pointOnSegment,
   roundHalf,
   routeOrthogonalWire,
   segmentsCollinearOverlap,
+  segmentsFormUnintendedJunction,
   solveOriginForPinAlign,
   transformLocalBBox,
   transformLocalPoint,
@@ -42,6 +44,64 @@ function snapGrid(n: number, grid = 5): number {
 function normalizeLcscId(raw: string): string {
   const s = raw.trim().toUpperCase();
   return /^\d{3,}$/.test(s) ? `C${s}` : s;
+}
+
+/**
+ * Parse wire geometry returned by EasyEDA Pro `sch_PrimitiveWire.getAll()` or created by `routeOrthogonalWire`.
+ * Handles nested `number[][]` segments, EasyEDA Pro's flat 4-tuple segment lists `[x1,y1,x2,y2,x3,y3,x4,y4,...]`,
+ * and flat polylines `[x1,y1,x2,y2,x3,y3]`.
+ */
+export function extractRawWireSegments(line: unknown): Array<[Point2D, Point2D]> {
+  if (!Array.isArray(line) || line.length === 0) return [];
+  const out: Array<[Point2D, Point2D]> = [];
+  const pushSeg = (x1: number, y1: number, x2: number, y2: number) => {
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return;
+    if (Math.abs(x1 - x2) < 0.01 && Math.abs(y1 - y2) < 0.01) return;
+    out.push([
+      { x: roundHalf(x1), y: roundHalf(y1) },
+      { x: roundHalf(x2), y: roundHalf(y2) },
+    ]);
+  };
+
+  if (Array.isArray(line[0])) {
+    for (const seg of line as unknown[]) {
+      if (!Array.isArray(seg) || seg.length < 4) continue;
+      if (seg.length === 4) {
+        pushSeg(Number(seg[0]), Number(seg[1]), Number(seg[2]), Number(seg[3]));
+      } else {
+        for (let i = 0; i + 3 < seg.length; i += 2) {
+          pushSeg(Number(seg[i]), Number(seg[i + 1]), Number(seg[i + 2]), Number(seg[i + 3]));
+        }
+      }
+    }
+    return out;
+  }
+
+  const nums = (line as unknown[]).map(Number);
+  if (nums.length === 4) {
+    pushSeg(nums[0], nums[1], nums[2], nums[3]);
+    return out;
+  }
+  if (nums.length >= 8 && nums.length % 4 === 0) {
+    // EasyEDA Pro stores merged multi-branch wires as flat 4-number axis-aligned segment tuples
+    let allTuplesAxisAligned = true;
+    for (let i = 0; i < nums.length; i += 4) {
+      if (Math.abs(nums[i] - nums[i + 2]) > 0.5 && Math.abs(nums[i + 1] - nums[i + 3]) > 0.5) {
+        allTuplesAxisAligned = false;
+        break;
+      }
+    }
+    if (allTuplesAxisAligned) {
+      for (let i = 0; i < nums.length; i += 4) {
+        pushSeg(nums[i], nums[i + 1], nums[i + 2], nums[i + 3]);
+      }
+      return out;
+    }
+  }
+  for (let i = 0; i + 3 < nums.length; i += 2) {
+    pushSeg(nums[i], nums[i + 1], nums[i + 2], nums[i + 3]);
+  }
+  return out;
 }
 
 function extractDeviceLcsc(item: Record<string, unknown>): string {
@@ -828,6 +888,11 @@ export async function placeSchematicComponents(
     }
 
     try {
+      // EasyEDA Pro SDK quirk (empirically verified on live EasyEDA Pro):
+      // sch_PrimitiveComponent.create(..., rot) takes CLOCKWISE degrees (so create(270) stores c.rotation=90
+      // and create(90) stores c.rotation=270), whereas getAll().rotation, modify({ rotation }), and our CCW
+      // geometry engine are all COUNTER-CLOCKWISE in +Y-up schematic coordinates.
+      const edaCreateRotation = normalizeRotation90((360 - rotation) % 360);
       const created = (await bridge.callEda(
         'sch_PrimitiveComponent.create',
         [
@@ -835,7 +900,7 @@ export async function placeSchematicComponents(
           x,
           y,
           spec.sub_part || undefined,
-          rotation,
+          edaCreateRotation,
           mirror,
           addIntoBom,
           addIntoPcb,
@@ -847,6 +912,14 @@ export async function placeSchematicComponents(
       if (!pid) {
         errors.push(`${ref}: sch_PrimitiveComponent.create 未返回 primitiveId`);
         continue;
+      }
+
+      // Self-heal if a future EasyEDA SDK release or mock bridge interprets create() as CCW directly
+      if (
+        typeof created?.rotation === 'number' &&
+        normalizeRotation90(Number(created.rotation)) !== rotation
+      ) {
+        await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { rotation }], 8000);
       }
 
       const finalRef = ref || str(created?.designator) || pid;
@@ -1210,18 +1283,48 @@ export async function connectSchematicNets(
   const styleWarnings: string[] = [];
   const upsideDownGndRefs: string[] = [];
 
-  // Track drawn wire segments, placed flag footprints, and existing canvas netflags for collision & duplicate-flag prevention
-  const drawnWireSegments: Array<[Point2D, Point2D]> = [];
-  const usedFlagBoxes: BBox[] = [];
-  const existingCanvasFlags: Array<{ primitiveId: string; net: string; x: number; y: number }> = pageCtx.rawComps
-    .filter((c) => str(c.componentType) === 'netflag' && str(c.primitiveId))
-    .map((c) => ({
-      primitiveId: str(c.primitiveId),
-      net: (str(c.net) || str(c.name)).toUpperCase(),
-      x: roundHalf(Number(c.x ?? 0)),
-      y: roundHalf(Number(c.y ?? 0)),
-    }))
-    .filter((f) => Boolean(f.net));
+  // Track drawn wire segments (pre-loaded from existing canvas wires for cross-call micro-block short protection!),
+  // placed flag footprints, and existing canvas netflags for collision & duplicate-flag prevention.
+  interface TrackedWireSegment {
+    a: Point2D;
+    b: Point2D;
+    net?: string;
+  }
+  const drawnWires: TrackedWireSegment[] = [];
+  try {
+    const existingRawWires = (await bridge.callEda('sch_PrimitiveWire.getAll', [], 8000)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    if (Array.isArray(existingRawWires)) {
+      for (const rw of existingRawWires) {
+        const wNet = str(rw.net).toUpperCase() || undefined;
+        for (const [sa, sb] of extractRawWireSegments(rw.line)) {
+          drawnWires.push({ a: sa, b: sb, net: wNet });
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: proceed with in-call wire tracking
+  }
+
+  const usedFlagBoxes: Array<{ id?: string; box: BBox }> = [];
+  const existingCanvasFlags: Array<{ primitiveId: string; net: string; x: number; y: number }> = [];
+  for (const c of pageCtx.rawComps) {
+    const cType = str(c.componentType);
+    const pid = str(c.primitiveId);
+    if (!pid) continue;
+    const cx = roundHalf(Number(c.x ?? 0));
+    const cy = roundHalf(Number(c.y ?? 0));
+    const crot = normalizeRotation90(Number(c.rotation ?? 0));
+    if (cType === 'netflag') {
+      const fNet = (str(c.net) || str(c.name)).toUpperCase();
+      if (fNet) existingCanvasFlags.push({ primitiveId: pid, net: fNet, x: cx, y: cy });
+      const railKind = classifyPowerOrGroundNet(fNet) ?? 'GND';
+      usedFlagBoxes.push({ id: pid, box: estimateFlagBBox(railKind, cx, cy, crot) });
+    } else if (cType === 'netport') {
+      usedFlagBoxes.push({ id: pid, box: { minX: cx - 15, minY: cy - 12, maxX: cx + 15, maxY: cy + 12 } });
+    }
+  }
 
   const deduplicateExistingPinFlags = async (
     ep: RouteEndpoint,
@@ -1259,6 +1362,8 @@ export async function connectSchematicNets(
       for (const delId of ids) {
         const idx = existingCanvasFlags.findIndex((f) => f.primitiveId === delId);
         if (idx >= 0) existingCanvasFlags.splice(idx, 1);
+        const bIdx = usedFlagBoxes.findIndex((b) => b.id === delId);
+        if (bIdx >= 0) usedFlagBoxes.splice(bIdx, 1);
       }
       styleCorrections.push(
         `自动去重: 替换了 ${sourceLabel ?? '引脚'} 上原有的 ${ids.length} 个重复 '${net}' 旗标，避免同一引脚叠放多个相同电源/地符号。`,
@@ -1268,34 +1373,22 @@ export async function connectSchematicNets(
     }
   };
 
-  const recordWireLine = (line: number[] | number[][]) => {
-    if (Array.isArray(line[0])) {
-      for (const seg of line as number[][]) {
-        if (seg.length >= 4) {
-          drawnWireSegments.push([
-            { x: seg[0], y: seg[1] },
-            { x: seg[2], y: seg[3] },
-          ]);
-        }
-      }
-    } else if (line.length >= 4) {
-      const flat = line as number[];
-      drawnWireSegments.push([
-        { x: flat[0], y: flat[1] },
-        { x: flat[2], y: flat[3] },
-      ]);
+  const recordWireLine = (line: number[] | number[][], ownerNet?: string) => {
+    const netUp = ownerNet?.trim().toUpperCase() || undefined;
+    for (const [sa, sb] of extractRawWireSegments(line)) {
+      drawnWires.push({ a: sa, b: sb, net: netUp });
     }
   };
 
-  const createWireSeg = async (line: number[] | number[][], net?: string) => {
+  const createWireSeg = async (line: number[] | number[][], netLabel?: string, ownerNet?: string) => {
     const res = (await bridge.callEda(
       'sch_PrimitiveWire.create',
-      net?.trim() ? [line, net.trim()] : [line],
+      netLabel?.trim() ? [line, netLabel.trim()] : [line],
       8000,
     )) as Record<string, unknown> | undefined;
     const wid = str(res?.primitiveId);
     if (wid) wireIds.push(wid);
-    recordWireLine(line);
+    recordWireLine(line, ownerNet || netLabel);
   };
 
   const createFlagAt = async (
@@ -1318,7 +1411,7 @@ export async function connectSchematicNets(
       flagIds.push(fid);
       existingCanvasFlags.push({ primitiveId: fid, net: net.trim().toUpperCase(), x: rx, y: ry });
     }
-    usedFlagBoxes.push(estimateFlagBBox(kind, rx, ry, rot));
+    usedFlagBoxes.push({ id: fid || undefined, box: estimateFlagBBox(kind, rx, ry, rot) });
     if (kind !== 'VCC' && normalizeRotation90(rot) === 180 && sourceLabel) {
       upsideDownGndRefs.push(sourceLabel);
     }
@@ -1340,7 +1433,7 @@ export async function connectSchematicNets(
     )) as Record<string, unknown> | undefined;
     const pid = str(pRes?.primitiveId);
     if (pid) portIds.push(pid);
-    usedFlagBoxes.push({ minX: rx - 15, minY: ry - 12, maxX: rx + 15, maxY: ry + 12 });
+    usedFlagBoxes.push({ id: pid || undefined, box: { minX: rx - 15, minY: ry - 12, maxX: rx + 15, maxY: ry + 12 } });
   };
 
   // 1. Obstacle-aware orthogonal pin-to-pin wires
@@ -1363,7 +1456,8 @@ export async function connectSchematicNets(
     }
 
     // Standard guardrail: do NOT attach blue NET text labels onto power/GND wires (clutters pins; use Power/GND flags!)
-    let wireNetLabel = w.net?.trim() || undefined;
+    const rawWireNet = w.net?.trim() || undefined;
+    let wireNetLabel = rawWireNet;
     if (wireNetLabel) {
       const railKind = classifyPowerOrGroundNet(wireNetLabel);
       if (railKind) {
@@ -1383,14 +1477,16 @@ export async function connectSchematicNets(
       return containsEp ? obs.bodyBBox : padded;
     });
 
-    // Exclude already-drawn segments terminating at p1/p2 (same-net T-junctions are valid)
-    const avoidWires = drawnWireSegments.filter(
-      ([sa, sb]) =>
-        !(Math.abs(sa.x - p1.x) <= 0.5 && Math.abs(sa.y - p1.y) <= 0.5) &&
-        !(Math.abs(sb.x - p1.x) <= 0.5 && Math.abs(sb.y - p1.y) <= 0.5) &&
-        !(Math.abs(sa.x - p2.x) <= 0.5 && Math.abs(sa.y - p2.y) <= 0.5) &&
-        !(Math.abs(sb.x - p2.x) <= 0.5 && Math.abs(sb.y - p2.y) <= 0.5),
-    );
+    // Exclude already-drawn segments touching p1/p2 (same-net T-junctions AT p1/p2 are valid)
+    const wireNetUp = rawWireNet?.toUpperCase();
+    const avoidWires: Array<[Point2D, Point2D]> = drawnWires
+      .filter(
+        (seg) =>
+          !(wireNetUp && seg.net && seg.net === wireNetUp) &&
+          !pointOnSegment(p1, seg.a, seg.b, 0.5) &&
+          !pointOnSegment(p2, seg.a, seg.b, 0.5),
+      )
+      .map((seg) => [seg.a, seg.b]);
 
     try {
       const line = routeOrthogonalWire(p1, p2, {
@@ -1399,66 +1495,113 @@ export async function connectSchematicNets(
         forbiddenPins: allPinPoints,
         avoidWireSegments: avoidWires,
       });
-      await createWireSeg(line, wireNetLabel);
+      await createWireSeg(line, wireNetLabel, rawWireNet);
     } catch (err) {
       errors.push(`wire ${w.from} -> ${w.to}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // Helper: check whether placing a Power/GND symbol at (fx, fy) collides with nearby bodies, other pins, wires, or flags
-  const hasFlagCollision = (
-    ep: RouteEndpoint,
-    kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
-    fx: number,
-    fy: number,
-    flagRot: number,
+  const samePt = (a: Point2D, b: Point2D) => Math.abs(a.x - b.x) <= 0.5 && Math.abs(a.y - b.y) <= 0.5;
+
+  // Helper: check whether segment [a, b] would short onto a foreign wire (collinear overlap OR perpendicular T-junction/endpoint touch!)
+  const segmentHitsForeignWire = (
+    eps: Point2D[],
+    a: Point2D,
+    b: Point2D,
+    myNet?: string,
   ): boolean => {
-    const fbox = estimateFlagBBox(kind, fx, fy, flagRot);
-    // 1. Overlaps another flag/port symbol
-    if (usedFlagBoxes.some((b) => bboxesOverlap(fbox, b, true))) return true;
-    // 2. Cuts into any component body
-    if (obstacles.some((o) => bboxesOverlap(fbox, o.bodyBBox, true))) return true;
-    // 3. Smashes onto any unrelated component pin (e.g. adjacent 10-mil pitch pin below/above!)
-    for (const pt of allPinPoints) {
-      if (Math.abs(pt.x - ep.x) <= 0.5 && Math.abs(pt.y - ep.y) <= 0.5) continue;
-      if (pt.x >= fbox.minX && pt.x <= fbox.maxX && pt.y >= fbox.minY && pt.y <= fbox.maxY) {
-        return true;
+    const myNetUp = myNet?.trim().toUpperCase();
+    for (const w of drawnWires) {
+      if (myNetUp && w.net && w.net === myNetUp) continue;
+      const touchesSelfPin = eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5));
+      if (touchesSelfPin) {
+        if (segmentsCollinearOverlap(a, b, w.a, w.b)) return true;
+        continue;
       }
-    }
-    // 4. Smashes onto an already-drawn wire segment (ignoring wires terminating at ep itself)
-    for (const [sa, sb] of drawnWireSegments) {
-      const touchesSelf =
-        (Math.abs(sa.x - ep.x) <= 0.5 && Math.abs(sa.y - ep.y) <= 0.5) ||
-        (Math.abs(sb.x - ep.x) <= 0.5 && Math.abs(sb.y - ep.y) <= 0.5);
-      if (touchesSelf) continue;
-      if (segIntersectsBox(sa, sb, fbox)) return true;
+      if (segmentsFormUnintendedJunction(a, b, w.a, w.b)) return true;
     }
     return false;
   };
 
-  // Helper: check whether an orthogonal segment touches an unrelated pin or cuts a component body
-  const segmentClearForStub = (ep: RouteEndpoint, a: Point2D, b: Point2D): boolean => {
+  // Helper: check whether an anchor point (fx, fy) directly causes a hard short (lands inside body, on unrelated pin, or on a foreign wire)
+  const hasHardAnchorShort = (
+    eps: Point2D[],
+    fx: number,
+    fy: number,
+    myNet?: string,
+  ): boolean => {
+    const pt: Point2D = { x: fx, y: fy };
+    for (const obs of obstacles) {
+      if (fx > obs.bodyBBox.minX + 0.5 && fx < obs.bodyBBox.maxX - 0.5 && fy > obs.bodyBBox.minY + 0.5 && fy < obs.bodyBBox.maxY - 0.5) {
+        return true;
+      }
+    }
+    for (const p of allPinPoints) {
+      if (eps.some((ep) => samePt(p, ep))) continue;
+      if (samePt(p, pt)) return true;
+    }
+    const myNetUp = myNet?.trim().toUpperCase();
+    for (const w of drawnWires) {
+      if (myNetUp && w.net && w.net === myNetUp) continue;
+      if (eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5))) continue;
+      if (pointOnSegment(pt, w.a, w.b, 0.5)) return true;
+    }
+    return false;
+  };
+
+  // Helper: check whether placing a Power/GND symbol at (fx, fy) collides with nearby bodies, other pins, wires, or flags
+  const hasFlagCollision = (
+    epOrList: RouteEndpoint | RouteEndpoint[],
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+    fx: number,
+    fy: number,
+    flagRot: number,
+    myNet?: string,
+  ): boolean => {
+    const eps = Array.isArray(epOrList) ? epOrList : [epOrList];
+    const fbox = estimateFlagBBox(kind, fx, fy, flagRot);
+    // 1. Overlaps another flag/port symbol
+    if (usedFlagBoxes.some((b) => bboxesOverlap(fbox, b.box, true))) return true;
+    // 2. Cuts into any component body
+    if (obstacles.some((o) => bboxesOverlap(fbox, o.bodyBBox, true))) return true;
+    // 3. Smashes onto any unrelated component pin (e.g. adjacent 10-mil pitch pin below/above!)
+    for (const pt of allPinPoints) {
+      if (eps.some((ep) => samePt(pt, ep))) continue;
+      if (pt.x >= fbox.minX && pt.x <= fbox.maxX && pt.y >= fbox.minY && pt.y <= fbox.maxY) {
+        return true;
+      }
+    }
+    // 4. Smashes onto an already-drawn wire segment (ignoring same-net wires or wires terminating at eps)
+    const myNetUp = myNet?.trim().toUpperCase();
+    for (const w of drawnWires) {
+      if (myNetUp && w.net && w.net === myNetUp) continue;
+      if (eps.some((ep) => pointOnSegment(ep, w.a, w.b, 0.5))) continue;
+      if (pointOnSegment({ x: fx, y: fy }, w.a, w.b, 0.5)) return true;
+      if (segIntersectsBox(w.a, w.b, fbox)) return true;
+    }
+    return false;
+  };
+
+  // Helper: check whether an orthogonal segment touches an unrelated pin, cuts a component body, or shorts a foreign wire
+  const segmentClearForStub = (
+    epOrList: RouteEndpoint | RouteEndpoint[],
+    a: Point2D,
+    b: Point2D,
+    myNet?: string,
+  ): boolean => {
+    const eps = Array.isArray(epOrList) ? epOrList : [epOrList];
     for (const obs of obstacles) {
       if (segIntersectsBox(a, b, obs.bodyBBox)) return false;
     }
     for (const pt of allPinPoints) {
-      if (Math.abs(pt.x - ep.x) <= 0.5 && Math.abs(pt.y - ep.y) <= 0.5) continue;
-      const minX = Math.min(a.x, b.x) - 0.5;
-      const maxX = Math.max(a.x, b.x) + 0.5;
-      const minY = Math.min(a.y, b.y) - 0.5;
-      const maxY = Math.max(a.y, b.y) + 0.5;
-      if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) {
-        if (Math.abs(a.x - b.x) < 0.5 && Math.abs(pt.x - a.x) <= 0.5) return false;
-        if (Math.abs(a.y - b.y) < 0.5 && Math.abs(pt.y - a.y) <= 0.5) return false;
-      }
+      if (eps.some((ep) => samePt(pt, ep))) continue;
+      if (pointOnSegment(pt, a, b, 0.5)) return false;
     }
-    for (const [sa, sb] of drawnWireSegments) {
-      if (segmentsCollinearOverlap(a, b, sa, sb)) return false;
-    }
+    if (segmentHitsForeignWire(eps, a, b, myNet)) return false;
     return true;
   };
 
-  // Helper: place single-pin flag with 2-pin horizontal GND orientation, explicit/auto L-bend, and 24x24 avoidance
+  // Helper: place single-pin flag with 2-pin horizontal GND orientation, explicit/auto L-bend, and short-proof avoidance
   const placeSinglePinFlag = async (
     ep: RouteEndpoint,
     net: string,
@@ -1479,7 +1622,7 @@ export async function connectSchematicNets(
     if (kind === 'NET') {
       const sx = roundHalf(ep.x + vec.dx * stubLen);
       const sy = roundHalf(ep.y + vec.dy * stubLen);
-      await createWireSeg([ep.x, ep.y, sx, sy], net);
+      await createWireSeg([ep.x, ep.y, sx, sy], net, net);
       return;
     }
 
@@ -1490,10 +1633,14 @@ export async function connectSchematicNets(
     if (typeof bendYOpt === 'number' && Number.isFinite(bendYOpt) && Math.abs(bendYOpt) >= 5 && vec.dx !== 0) {
       const cornerX = roundHalf(ep.x + vec.dx * Math.max(10, stubLen));
       const tipY = roundHalf(ep.y + bendYOpt);
-      await createWireSeg([
-        [ep.x, ep.y, cornerX, ep.y],
-        [cornerX, ep.y, cornerX, tipY],
-      ]);
+      await createWireSeg(
+        [
+          [ep.x, ep.y, cornerX, ep.y],
+          [cornerX, ep.y, cornerX, tipY],
+        ],
+        undefined,
+        net,
+      );
       const bendRot = smartFlagRotation(kind, bendYOpt > 0 ? 90 : 270, rotOpt);
       await createFlagAt(kind, net, cornerX, tipY, bendRot, sourceLabel);
       return;
@@ -1506,8 +1653,11 @@ export async function connectSchematicNets(
       const horizGndRot = vec.dx < 0 ? 270 : 90;
       const cx = roundHalf(ep.x + vec.dx * stubLen);
       const cy = roundHalf(ep.y);
-      if (!hasFlagCollision(ep, kind, cx, cy, horizGndRot)) {
-        if (stubLen > 0) await createWireSeg([ep.x, ep.y, cx, cy]);
+      if (
+        (stubLen === 0 || segmentClearForStub(ep, ep, { x: cx, y: cy }, net)) &&
+        !hasFlagCollision(ep, kind, cx, cy, horizGndRot, net)
+      ) {
+        if (stubLen > 0) await createWireSeg([ep.x, ep.y, cx, cy], undefined, net);
         await createFlagAt(kind, net, cx, cy, horizGndRot, sourceLabel);
         return;
       }
@@ -1515,46 +1665,125 @@ export async function connectSchematicNets(
 
     const flagRot = smartFlagRotation(kind, ep.rotation, rotOpt);
 
-    // Case 3: Auto-avoidance when stub is not locked
-    if (stubOpt === undefined) {
+    // Helper: try clean vertical L-bend avoidance for squeezed horizontal IC pins
+    const tryAutoLBend = async (): Promise<boolean> => {
+      if (vec.dx === 0 || rotOpt !== undefined) return false;
+      const bendCandidates = kind === 'VCC' ? [30, 50, 70, -30] : [-30, -50, -70, 30];
+      for (const cornerStub of [20, 10]) {
+        const cornerX = roundHalf(ep.x + vec.dx * cornerStub);
+        if (!segmentClearForStub(ep, ep, { x: cornerX, y: ep.y }, net)) continue;
+        for (const dy of bendCandidates) {
+          const tipY = roundHalf(ep.y + dy);
+          const bendRot = smartFlagRotation(kind, dy > 0 ? 90 : 270);
+          const vOk = segmentClearForStub(ep, { x: cornerX, y: ep.y }, { x: cornerX, y: tipY }, net);
+          if (vOk && !hasFlagCollision(ep, kind, cornerX, tipY, bendRot, net)) {
+            await createWireSeg(
+              [
+                [ep.x, ep.y, cornerX, ep.y],
+                [cornerX, ep.y, cornerX, tipY],
+              ],
+              undefined,
+              net,
+            );
+            await createFlagAt(kind, net, cornerX, tipY, bendRot, sourceLabel);
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Case 3: Explicit stub requested — honor it if electrically safe, otherwise auto-correct to prevent shorts!
+    if (stubOpt !== undefined) {
+      const reqX = roundHalf(ep.x + vec.dx * stubLen);
+      const reqY = roundHalf(ep.y + vec.dy * stubLen);
+      const reqSegOk = stubLen === 0 || segmentClearForStub(ep, ep, { x: reqX, y: reqY }, net);
+      const reqAnchorOk = !hasHardAnchorShort([ep], reqX, reqY, net);
+      if (reqSegOk && reqAnchorOk) {
+        if (stubLen > 0) await createWireSeg([ep.x, ep.y, reqX, reqY], undefined, net);
+        await createFlagAt(kind, net, reqX, reqY, flagRot, sourceLabel);
+        return;
+      }
+
+      // Requested explicit stub would collide with a foreign wire, unrelated pin, or component body!
+      const altStubs = [10, 20, 30, 50, 60, 80].filter((s) => s !== stubLen);
+      let rescuedStub: number | null = null;
+      for (const cand of altStubs) {
+        const cx = roundHalf(ep.x + vec.dx * cand);
+        const cy = roundHalf(ep.y + vec.dy * cand);
+        if (segmentClearForStub(ep, ep, { x: cx, y: cy }, net) && !hasFlagCollision(ep, kind, cx, cy, flagRot, net)) {
+          rescuedStub = cand;
+          break;
+        }
+      }
+      if (rescuedStub === null) {
+        if (await tryAutoLBend()) {
+          styleCorrections.push(
+            `短路防护: ${sourceLabel ?? '引脚'}(${net}) 指定的 stub=${stubLen} 会与其它网络导线/引脚碰撞短路，已自动改为 L 形避让走线。`,
+          );
+          return;
+        }
+        for (const cand of altStubs) {
+          const cx = roundHalf(ep.x + vec.dx * cand);
+          const cy = roundHalf(ep.y + vec.dy * cand);
+          if (segmentClearForStub(ep, ep, { x: cx, y: cy }, net) && !hasHardAnchorShort([ep], cx, cy, net)) {
+            rescuedStub = cand;
+            break;
+          }
+        }
+      }
+      if (rescuedStub !== null) {
+        styleCorrections.push(
+          `短路防护: ${sourceLabel ?? '引脚'}(${net}) 指定的 stub=${stubLen} 会与其它网络导线/引脚碰撞短路，已自动调整为 stub=${rescuedStub}。`,
+        );
+        stubLen = rescuedStub;
+      } else {
+        styleWarnings.push(
+          `短路风险: ${sourceLabel ?? '引脚'}(${net}) 周围已被其它导线围死，stub=${stubLen} 可能与邻近网络短路，请拉大器件间距或使用 bend_y 拐弯。`,
+        );
+      }
+    } else {
+      // Case 4: Auto-avoidance when stub is not locked
       const baseX = roundHalf(ep.x + vec.dx * stubLen);
       const baseY = roundHalf(ep.y + vec.dy * stubLen);
-      if (!hasFlagCollision(ep, kind, baseX, baseY, flagRot)) {
-        if (stubLen > 0) await createWireSeg([ep.x, ep.y, baseX, baseY]);
+      if (
+        (stubLen === 0 || segmentClearForStub(ep, ep, { x: baseX, y: baseY }, net)) &&
+        !hasFlagCollision(ep, kind, baseX, baseY, flagRot, net)
+      ) {
+        if (stubLen > 0) await createWireSeg([ep.x, ep.y, baseX, baseY], undefined, net);
         await createFlagAt(kind, net, baseX, baseY, flagRot, sourceLabel);
         return;
       }
 
-      // For horizontal IC pins squeezed between adjacent signal lines: try clean L-bend UP (VCC) / DOWN (GND) first!
-      if (vec.dx !== 0 && rotOpt === undefined) {
-        const bendCandidates = kind === 'VCC' ? [30, 50, 70, -30] : [-30, -50, -70, 30];
-        const cornerX = roundHalf(ep.x + vec.dx * 20);
-        for (const dy of bendCandidates) {
-          const tipY = roundHalf(ep.y + dy);
-          const bendRot = smartFlagRotation(kind, dy > 0 ? 90 : 270);
-          const hOk = segmentClearForStub(ep, ep, { x: cornerX, y: ep.y });
-          const vOk = segmentClearForStub(ep, { x: cornerX, y: ep.y }, { x: cornerX, y: tipY });
-          if (hOk && vOk && !hasFlagCollision(ep, kind, cornerX, tipY, bendRot)) {
-            await createWireSeg([
-              [ep.x, ep.y, cornerX, ep.y],
-              [cornerX, ep.y, cornerX, tipY],
-            ]);
-            await createFlagAt(kind, net, cornerX, tipY, bendRot, sourceLabel);
-            return;
-          }
-        }
+      // Try clean L-bend UP (VCC) / DOWN (GND) first for horizontal IC pins squeezed between adjacent signal lines
+      if (await tryAutoLBend()) {
+        return;
       }
 
-      // Otherwise try straight outward extensions (40, 60, 80)
+      // Otherwise try straight outward extensions (10, 30, 40, 60, 80) checking BOTH wire & flag safety
       let chosen = stubLen;
       let clear = false;
-      for (const candidate of [40, 60, 80]) {
+      for (const candidate of [10, 30, 40, 60, 80]) {
         const cx = roundHalf(ep.x + vec.dx * candidate);
         const cy = roundHalf(ep.y + vec.dy * candidate);
-        if (!hasFlagCollision(ep, kind, cx, cy, flagRot)) {
+        if (
+          segmentClearForStub(ep, ep, { x: cx, y: cy }, net) &&
+          !hasFlagCollision(ep, kind, cx, cy, flagRot, net)
+        ) {
           chosen = candidate;
           clear = true;
           break;
+        }
+      }
+      if (!clear) {
+        // Second pass: at least guarantee zero hard electrical shorts even if flag text is snug
+        for (const candidate of [10, 20, 30, 40, 60, 80]) {
+          const cx = roundHalf(ep.x + vec.dx * candidate);
+          const cy = roundHalf(ep.y + vec.dy * candidate);
+          if (segmentClearForStub(ep, ep, { x: cx, y: cy }, net) && !hasHardAnchorShort([ep], cx, cy, net)) {
+            chosen = candidate;
+            break;
+          }
         }
       }
       stubLen = chosen;
@@ -1568,12 +1797,12 @@ export async function connectSchematicNets(
     const sx = roundHalf(ep.x + vec.dx * stubLen);
     const sy = roundHalf(ep.y + vec.dy * stubLen);
     if (stubLen > 0) {
-      await createWireSeg([ep.x, ep.y, sx, sy]);
+      await createWireSeg([ep.x, ep.y, sx, sy], undefined, net);
     }
     await createFlagAt(kind, net, sx, sy, flagRot, sourceLabel);
   };
 
-  // Helper: place multi-pin shared trunk + ONE flag/net-label per same-side pin group (auto-staggers occupied trunk channels!)
+  // Helper: place multi-pin shared trunk + ONE flag/net-label per same-side pin group (short-proof & side-aware!)
   const placeBusGroupFlag = async (
     group: RouteEndpoint[],
     pinRot: number,
@@ -1587,48 +1816,138 @@ export async function connectSchematicNets(
     let stubLen =
       typeof stubOpt === 'number' && Number.isFinite(stubOpt)
         ? roundHalf(Math.max(10, stubOpt))
-        : vec.dx !== 0
-          ? 20
-          : 20;
+        : 20;
 
     if (vec.dx !== 0) {
-      // Horizontal pins -> vertical trunk bus; stagger outward if trunk channel is already occupied by another wire!
+      // Horizontal pins -> vertical trunk bus; verify EVERY branch + trunk is clear of foreign wires/pins/bodies!
       const minY = Math.min(...group.map((g) => g.y));
       const maxY = Math.max(...group.map((g) => g.y));
+      const midY = roundHalf((minY + maxY) / 2);
       const baseEdgeX =
         vec.dx < 0 ? Math.min(...group.map((g) => g.x)) : Math.max(...group.map((g) => g.x));
 
-      if (stubOpt === undefined) {
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const candX = roundHalf(baseEdgeX + vec.dx * stubLen);
-          const trunkOverlaps = drawnWireSegments.some(([sa, sb]) =>
-            segmentsCollinearOverlap({ x: candX, y: minY }, { x: candX, y: maxY }, sa, sb),
-          );
-          if (!trunkOverlaps) break;
-          stubLen += 15;
+      const stubCandidates =
+        stubOpt !== undefined
+          ? [stubLen, 10, 20, 30, 40, 50].filter((v, i, arr) => arr.indexOf(v) === i)
+          : [20, 30, 40, 50, 60];
+
+      for (const candStub of stubCandidates) {
+        const candX = roundHalf(baseEdgeX + vec.dx * candStub);
+        const branchesOk = group.every((ep) =>
+          segmentClearForStub(group, ep, { x: candX, y: ep.y }, net),
+        );
+        const trunkOk =
+          maxY - minY <= 0.01 ||
+          segmentClearForStub(group, { x: candX, y: minY }, { x: candX, y: maxY }, net);
+        if (branchesOk && trunkOk) {
+          stubLen = candStub;
+          break;
         }
       }
 
       const trunkX = roundHalf(baseEdgeX + vec.dx * stubLen);
       for (const ep of group) {
-        await createWireSeg([ep.x, ep.y, trunkX, ep.y]);
+        await createWireSeg([ep.x, ep.y, trunkX, ep.y], undefined, net);
       }
       if (maxY - minY > 0.01) {
-        await createWireSeg([trunkX, minY, trunkX, maxY]);
+        await createWireSeg([trunkX, minY, trunkX, maxY], undefined, net);
       }
 
       if (kind === 'NET') {
-        const midY = roundHalf((minY + maxY) / 2);
-        await createWireSeg([trunkX, midY, roundHalf(trunkX + vec.dx * 50), midY], net);
-      } else if (kind === 'VCC') {
-        const tipY = roundHalf(maxY + 20);
-        await createWireSeg([trunkX, maxY, trunkX, tipY]);
-        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 90, rotOpt), sourceLabel);
-      } else {
-        const tipY = roundHalf(minY - 20);
-        await createWireSeg([trunkX, minY, trunkX, tipY]);
-        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 270, rotOpt), sourceLabel);
+        await createWireSeg([trunkX, midY, roundHalf(trunkX + vec.dx * 50), midY], net, net);
+        return;
       }
+
+      // Detect whether the same component has OTHER unrelated pins directly below minY or above maxY
+      // (e.g. J1 rotated 180° has SHELL4..1 at the TOP and B4A9 VBUS right below — never drop GND across VBUS!)
+      const groupPrimIds = new Set(
+        group
+          .map((ep) => pinByCoordKey.get(`${ep.x},${ep.y}`)?.primitiveId)
+          .filter((id): id is string => Boolean(id)),
+      );
+      let hasLowerSameSidePins = false;
+      let hasUpperSameSidePins = false;
+      for (const p of allPins) {
+        if (!groupPrimIds.has(p.primitiveId)) continue;
+        if (normalizeRotation90(p.rotation) !== pinRot) continue;
+        if (group.some((ep) => samePt(p, ep))) continue;
+        if (p.y < minY - 0.5 && p.y >= minY - 40) hasLowerSameSidePins = true;
+        if (p.y > maxY + 0.5 && p.y <= maxY + 40) hasUpperSameSidePins = true;
+      }
+
+      interface BusFlagCandidate {
+        from: Point2D;
+        to: Point2D;
+        rot: number;
+      }
+      const candidates: BusFlagCandidate[] = [];
+      const horizGndRot = vec.dx > 0 ? 90 : 270;
+      const teeYs = Array.from(new Set([midY, maxY, minY]));
+
+      if (kind === 'VCC') {
+        if (!hasUpperSameSidePins) {
+          candidates.push({
+            from: { x: trunkX, y: maxY },
+            to: { x: trunkX, y: roundHalf(maxY + 20) },
+            rot: smartFlagRotation(kind, 90, rotOpt),
+          });
+        }
+        for (const ty of teeYs) {
+          candidates.push({
+            from: { x: trunkX, y: ty },
+            to: { x: roundHalf(trunkX + vec.dx * 20), y: ty },
+            rot: smartFlagRotation(kind, 90, rotOpt),
+          });
+        }
+      } else {
+        if (!hasLowerSameSidePins) {
+          candidates.push({
+            from: { x: trunkX, y: minY },
+            to: { x: trunkX, y: roundHalf(minY - 20) },
+            rot: smartFlagRotation(kind, 270, rotOpt),
+          });
+        }
+        // When lower pins exist (e.g. J1 rotated 180°), tee horizontally outward so we never slash across lower pins!
+        for (const ty of teeYs) {
+          candidates.push({
+            from: { x: trunkX, y: ty },
+            to: { x: roundHalf(trunkX + vec.dx * 20), y: ty },
+            rot: horizGndRot,
+          });
+        }
+      }
+
+      let chosen: BusFlagCandidate | null = null;
+      for (const cand of candidates) {
+        if (
+          segmentClearForStub(group, cand.from, cand.to, net) &&
+          !hasFlagCollision(group, kind, cand.to.x, cand.to.y, cand.rot, net)
+        ) {
+          chosen = cand;
+          break;
+        }
+      }
+      if (!chosen) {
+        for (const cand of candidates) {
+          if (
+            segmentClearForStub(group, cand.from, cand.to, net) &&
+            !hasHardAnchorShort(group, cand.to.x, cand.to.y, net)
+          ) {
+            chosen = cand;
+            break;
+          }
+        }
+      }
+      if (!chosen) {
+        chosen = candidates[0] ?? {
+          from: { x: trunkX, y: midY },
+          to: { x: roundHalf(trunkX + vec.dx * 20), y: midY },
+          rot: kind === 'VCC' ? smartFlagRotation(kind, 90, rotOpt) : horizGndRot,
+        };
+      }
+
+      await createWireSeg([chosen.from.x, chosen.from.y, chosen.to.x, chosen.to.y], undefined, net);
+      await createFlagAt(kind, net, chosen.to.x, chosen.to.y, chosen.rot, sourceLabel);
     } else {
       // Vertical pins (e.g. a row of vertical decoupling caps!) -> horizontal trunk bus
       const minX = Math.min(...group.map((g) => g.x));
@@ -1636,14 +1955,22 @@ export async function connectSchematicNets(
       const baseEdgeY =
         vec.dy > 0 ? Math.max(...group.map((g) => g.y)) : Math.min(...group.map((g) => g.y));
 
-      if (stubOpt === undefined) {
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const candY = roundHalf(baseEdgeY + vec.dy * stubLen);
-          const trunkOverlaps = drawnWireSegments.some(([sa, sb]) =>
-            segmentsCollinearOverlap({ x: minX, y: candY }, { x: maxX, y: candY }, sa, sb),
-          );
-          if (!trunkOverlaps) break;
-          stubLen += 15;
+      const stubCandidates =
+        stubOpt !== undefined
+          ? [stubLen, 10, 20, 30, 40, 50].filter((v, i, arr) => arr.indexOf(v) === i)
+          : [20, 30, 40, 50, 60];
+
+      for (const candStub of stubCandidates) {
+        const candY = roundHalf(baseEdgeY + vec.dy * candStub);
+        const branchesOk = group.every((ep) =>
+          segmentClearForStub(group, ep, { x: ep.x, y: candY }, net),
+        );
+        const trunkOk =
+          maxX - minX <= 0.01 ||
+          segmentClearForStub(group, { x: minX, y: candY }, { x: maxX, y: candY }, net);
+        if (branchesOk && trunkOk) {
+          stubLen = candStub;
+          break;
         }
       }
 
@@ -1651,23 +1978,23 @@ export async function connectSchematicNets(
       const midX = roundHalf((minX + maxX) / 2);
 
       for (const ep of group) {
-        await createWireSeg([ep.x, ep.y, ep.x, trunkY]);
+        await createWireSeg([ep.x, ep.y, ep.x, trunkY], undefined, net);
       }
       if (maxX - minX > 0.01) {
-        await createWireSeg([minX, trunkY, maxX, trunkY]);
+        await createWireSeg([minX, trunkY, maxX, trunkY], undefined, net);
       }
 
       if (kind === 'NET') {
-        await createWireSeg([maxX, trunkY, roundHalf(maxX + 50), trunkY], net);
+        await createWireSeg([maxX, trunkY, roundHalf(maxX + 50), trunkY], net, net);
       } else if (kind === 'VCC') {
         const extDir = vec.dy < 0 ? -1 : 1;
         const tipY = roundHalf(trunkY + extDir * 10);
-        await createWireSeg([midX, trunkY, midX, tipY]);
+        await createWireSeg([midX, trunkY, midX, tipY], undefined, net);
         await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt), sourceLabel);
       } else {
         const extDir = vec.dy > 0 ? 1 : -1;
         const tipY = roundHalf(trunkY + extDir * 10);
-        await createWireSeg([midX, trunkY, midX, tipY]);
+        await createWireSeg([midX, trunkY, midX, tipY], undefined, net);
         await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt), sourceLabel);
       }
     }
@@ -1828,7 +2155,7 @@ export async function connectSchematicNets(
     });
   }
 
-  // Auto-coalesce consecutive same-component, same-side, same-net pins (even if caller passed varied `stub` lengths!)
+  // Auto-coalesce consecutive same-component, same-side, same-net pins (even with varied `stub` or default `rotation: 0`!)
   const coalescedTasks: PendingFlagTask[] = [];
   interface MergeEntry {
     ep: RouteEndpoint;
@@ -1836,13 +2163,17 @@ export async function connectSchematicNets(
     sideIdx: number;
     taskIdx: number;
     stub?: number;
+    rotation?: number;
   }
-  const bucketMap = new Map<string, { net: string; kind: PendingFlagTask['kind']; entries: MergeEntry[] }>();
+  const bucketMap = new Map<
+    string,
+    { net: string; kind: PendingFlagTask['kind']; customRotation?: number; entries: MergeEntry[] }
+  >();
   const consumedTaskIndices = new Set<number>();
 
   pendingFlagTasks.forEach((task, taskIdx) => {
-    // Only skip auto-merge when explicit custom bend_y or rotation was specified
-    if (task.bend_y !== undefined || task.rotation !== undefined) {
+    // Only skip auto-merge when explicit custom bend_y was specified
+    if (task.bend_y !== undefined) {
       return;
     }
     const metas = task.resolved.map((ep) => pinByCoordKey.get(`${ep.x},${ep.y}`));
@@ -1863,10 +2194,28 @@ export async function connectSchematicNets(
       if (!isContiguous) return;
     }
 
-    const bucketKey = `${primId}:${rot}:${task.kind}:${task.net.toUpperCase()}`;
-    const bucket = bucketMap.get(bucketKey) ?? { net: task.net, kind: task.kind, entries: [] };
+    // Treat default rotation: 0 on GND/VCC equivalently to omitted rotation so J1.B1A12(rot=0) + J1.1..4(rot=0) coalesce!
+    const normTaskRot =
+      typeof task.rotation === 'number' && Number.isFinite(task.rotation)
+        ? normalizeRotation90(task.rotation)
+        : undefined;
+    const customRot = normTaskRot !== undefined && normTaskRot !== 0 ? normTaskRot : undefined;
+    const bucketKey = `${primId}:${rot}:${task.kind}:${task.net.toUpperCase()}:${customRot ?? 'default'}`;
+    const bucket = bucketMap.get(bucketKey) ?? {
+      net: task.net,
+      kind: task.kind,
+      customRotation: customRot,
+      entries: [],
+    };
     task.resolved.forEach((ep, i) => {
-      bucket.entries.push({ ep, ref: task.rawRefs[i], sideIdx: sideIndices[i], taskIdx, stub: task.stub });
+      bucket.entries.push({
+        ep,
+        ref: task.rawRefs[i],
+        sideIdx: sideIndices[i],
+        taskIdx,
+        stub: task.stub,
+        rotation: normTaskRot,
+      });
     });
     bucketMap.set(bucketKey, bucket);
     consumedTaskIndices.add(taskIdx);
@@ -1893,8 +2242,13 @@ export async function connectSchematicNets(
         kind: bucket.kind,
         resolved: run.map((r) => r.ep),
         rawRefs: run.map((r) => r.ref),
-        // Preserve custom stub for an unmerged single pin; use unified clean trunk stub when >=2 adjacent pins coalesced
+        // Preserve custom stub/rotation for an unmerged single pin; use unified clean trunk when >=2 adjacent pins coalesced
         ...(run.length === 1 && run[0].stub !== undefined ? { stub: run[0].stub } : {}),
+        ...(run.length === 1 && run[0].rotation !== undefined
+          ? { rotation: run[0].rotation }
+          : bucket.customRotation !== undefined
+            ? { rotation: bucket.customRotation }
+            : {}),
         explicitGroup: run.length > 1,
       });
       run = [];
@@ -2070,6 +2424,8 @@ export async function connectSchematicNets(
 export interface EditSchematicInput {
   action: 'modify' | 'delete' | 'switch_page' | 'create_page';
   target_page?: string;
+  /** When action='modify' moves/rotates already-wired components, auto-delete orphaned old wires & flags attached to their old pin positions (default: true). */
+  cleanup_wires?: boolean;
   updates?: Array<{
     designator?: string;
     primitive_id?: string;
@@ -2159,6 +2515,125 @@ export async function editSchematicPrimitives(
     if (updates.length === 0) return { ok: false, error: 'modify 必须提供 updates 数组' };
     const modified: Array<{ ref: string; primitive_id: string; x?: number; y?: number; pins?: string[] }> = [];
     const errors: string[] = [];
+
+    // Resolve which components will actually move/rotate/mirror BEFORE touching the canvas,
+    // so we can automatically clean up orphaned wires & netflags left frozen at their old pin coordinates!
+    const willMoveUpdate = (u: NonNullable<EditSchematicInput['updates']>[number]): boolean =>
+      Boolean(u.align) ||
+      typeof u.x === 'number' ||
+      typeof u.y === 'number' ||
+      typeof u.rotation === 'number' ||
+      typeof u.mirror === 'boolean';
+
+    const movedPidSet = new Set<string>();
+    for (const u of updates) {
+      if (!willMoveUpdate(u)) continue;
+      const pid =
+        u.primitive_id?.trim() ||
+        (u.designator ? pidByDes.get(u.designator.trim().toUpperCase()) : undefined);
+      if (pid) movedPidSet.add(pid);
+    }
+
+    let cleanedStaleWires = 0;
+    let cleanedStaleFlags = 0;
+    if (input.cleanup_wires !== false && movedPidSet.size > 0) {
+      try {
+        const rawWires = (await bridge.callEda('sch_PrimitiveWire.getAll', [], 8000)) as
+          | Array<Record<string, unknown>>
+          | undefined;
+        const wireRecords = (Array.isArray(rawWires) ? rawWires : [])
+          .map((w) => ({
+            id: str(w.primitiveId || w.id),
+            segs: extractRawWireSegments(w.line),
+          }))
+          .filter((w) => w.id && w.segs.length > 0);
+
+        const flagOrPortComps = comps
+          .filter((c) => {
+            const t = str(c.componentType);
+            return (t === 'netflag' || t === 'netport') && Boolean(str(c.primitiveId));
+          })
+          .map((c) => ({
+            id: str(c.primitiveId),
+            pt: { x: roundHalf(Number(c.x ?? 0)), y: roundHalf(Number(c.y ?? 0)) },
+          }));
+
+        if (wireRecords.length > 0 || flagOrPortComps.length > 0) {
+          const partComps = comps.filter((c) => str(c.componentType) === 'part' && Boolean(str(c.primitiveId)));
+          const movedOldPinPts: Point2D[] = [];
+          const unmovedPinPts: Point2D[] = [];
+
+          await Promise.all(
+            partComps.map(async (c) => {
+              const pid = str(c.primitiveId);
+              const des = str(c.designator) || pid;
+              const pins = await fetchPinsForPrimitive(bridge, pid, des);
+              const targetArr = movedPidSet.has(pid) ? movedOldPinPts : unmovedPinPts;
+              for (const p of pins) targetArr.push({ x: p.x, y: p.y });
+            }),
+          );
+
+          const isNearAny = (pt: Point2D, list: Point2D[]) =>
+            list.some((q) => Math.abs(pt.x - q.x) <= 0.5 && Math.abs(pt.y - q.y) <= 0.5);
+          const wireTouchesPt = (segs: Array<[Point2D, Point2D]>, pt: Point2D) =>
+            segs.some(([a, b]) => pointOnSegment(pt, a, b, 0.5));
+
+          const staleWireIds = new Set<string>();
+          for (const w of wireRecords) {
+            if (movedOldPinPts.some((pt) => wireTouchesPt(w.segs, pt))) {
+              staleWireIds.add(w.id);
+            }
+          }
+
+          // Propagate along wire bends / stub junctions that do NOT land on an unmoved component pin
+          let changed = true;
+          while (changed) {
+            changed = false;
+            const stalePts: Point2D[] = [];
+            for (const w of wireRecords) {
+              if (!staleWireIds.has(w.id)) continue;
+              for (const [a, b] of w.segs) {
+                if (!isNearAny(a, unmovedPinPts)) stalePts.push(a);
+                if (!isNearAny(b, unmovedPinPts)) stalePts.push(b);
+              }
+            }
+            if (stalePts.length === 0) break;
+            for (const w of wireRecords) {
+              if (staleWireIds.has(w.id)) continue;
+              if (stalePts.some((pt) => wireTouchesPt(w.segs, pt))) {
+                staleWireIds.add(w.id);
+                changed = true;
+              }
+            }
+          }
+
+          const survivingWires = wireRecords.filter((w) => !staleWireIds.has(w.id));
+          const staleWires = wireRecords.filter((w) => staleWireIds.has(w.id));
+          const staleFlagIds: string[] = [];
+
+          for (const fp of flagOrPortComps) {
+            if (isNearAny(fp.pt, unmovedPinPts)) continue;
+            if (survivingWires.some((w) => wireTouchesPt(w.segs, fp.pt))) continue;
+            const attachedToMoved =
+              isNearAny(fp.pt, movedOldPinPts) || staleWires.some((w) => wireTouchesPt(w.segs, fp.pt));
+            if (attachedToMoved) {
+              staleFlagIds.push(fp.id);
+            }
+          }
+
+          if (staleWireIds.size > 0) {
+            await bridge.callEda('sch_PrimitiveWire.delete', [Array.from(staleWireIds)], 8000);
+            cleanedStaleWires = staleWireIds.size;
+          }
+          if (staleFlagIds.length > 0) {
+            await bridge.callEda('sch_PrimitiveComponent.delete', [staleFlagIds], 8000);
+            cleanedStaleFlags = staleFlagIds.length;
+          }
+        }
+      } catch {
+        // Non-fatal: continue with modify even if cleanup readback fails
+      }
+    }
 
     // Preload pin map if any update uses `align`
     const hasAlign = updates.some((u) => Boolean(u.align));
@@ -2283,6 +2758,13 @@ export async function editSchematicPrimitives(
       action: 'modify',
       modified_count: modified.length,
       modified,
+      ...(cleanedStaleWires > 0 || cleanedStaleFlags > 0
+        ? {
+            cleaned_stale_wires: cleanedStaleWires,
+            cleaned_stale_flags: cleanedStaleFlags,
+            notice: `移动/旋转器件时已自动清理遗留的 ${cleanedStaleWires} 条旧导线与 ${cleanedStaleFlags} 个旧旗标/端口（防悬空残线与穿件短路），请对已移动器件重新调用 eda_sch_connect 连线。`,
+          }
+        : {}),
       ...(errors.length > 0 ? { errors } : {}),
     };
   }

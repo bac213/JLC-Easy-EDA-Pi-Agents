@@ -898,7 +898,7 @@ function segmentIntersectsRect(a: Point2D, b: Point2D, r: BBox): boolean {
   return true;
 }
 
-function pointOnSegment(p: Point2D, a: Point2D, b: Point2D, eps = 0.5): boolean {
+export function pointOnSegment(p: Point2D, a: Point2D, b: Point2D, eps = 0.5): boolean {
   const minX = Math.min(a.x, b.x) - eps;
   const maxX = Math.max(a.x, b.x) + eps;
   const minY = Math.min(a.y, b.y) - eps;
@@ -973,6 +973,63 @@ export function segmentsCollinearOverlap(a1: Point2D, a2: Point2D, b1: Point2D, 
   return false;
 }
 
+/**
+ * Detect whether two orthogonal wire segments would create an unintended electrical short in EasyEDA Pro:
+ * - Collinear overlap (parallel wires touching/overlapping along the same line)
+ * - Endpoint / T-junction touch (an endpoint or bend vertex of either segment lands on the other segment)
+ * A clean interior X-crossing (neither endpoint lies on the other segment) returns false.
+ */
+export function segmentsFormUnintendedJunction(
+  a1: Point2D,
+  a2: Point2D,
+  b1: Point2D,
+  b2: Point2D,
+  eps = 0.5,
+): boolean {
+  if (segmentsCollinearOverlap(a1, a2, b1, b2, eps)) return true;
+  if (pointOnSegment(a1, b1, b2, eps) || pointOnSegment(a2, b1, b2, eps)) return true;
+  if (pointOnSegment(b1, a1, a2, eps) || pointOnSegment(b2, a1, a2, eps)) return true;
+  return false;
+}
+
+/**
+ * Detect a strict interior perpendicular X-crossing (electrically isolated in EasyEDA Pro,
+ * penalized lightly for visual cleanliness).
+ */
+export function segmentsCrossInterior(
+  a1: Point2D,
+  a2: Point2D,
+  b1: Point2D,
+  b2: Point2D,
+  eps = 0.5,
+): boolean {
+  const aVert = Math.abs(a1.x - a2.x) <= eps;
+  const aHoriz = Math.abs(a1.y - a2.y) <= eps;
+  const bVert = Math.abs(b1.x - b2.x) <= eps;
+  const bHoriz = Math.abs(b1.y - b2.y) <= eps;
+  if (aVert && bHoriz) {
+    const ix = a1.x;
+    const iy = b1.y;
+    return (
+      ix > Math.min(b1.x, b2.x) + eps &&
+      ix < Math.max(b1.x, b2.x) - eps &&
+      iy > Math.min(a1.y, a2.y) + eps &&
+      iy < Math.max(a1.y, a2.y) - eps
+    );
+  }
+  if (aHoriz && bVert) {
+    const ix = b1.x;
+    const iy = a1.y;
+    return (
+      ix > Math.min(a1.x, a2.x) + eps &&
+      ix < Math.max(a1.x, a2.x) - eps &&
+      iy > Math.min(b1.y, b2.y) + eps &&
+      iy < Math.max(b1.y, b2.y) - eps
+    );
+  }
+  return false;
+}
+
 function scorePolyline(
   pts: Point2D[],
   p1: RouteEndpoint,
@@ -1023,10 +1080,12 @@ function scorePolyline(
       }
     }
 
-    // Heavily penalize collinear overlap with already-drawn wires (prevents parallel bus shorts!)
+    // Heavily penalize collinear overlap AND unintended T-junction / endpoint touches with unrelated wires
     for (const [wa, wb] of avoidWireSegments) {
-      if (segmentsCollinearOverlap(a, b, wa, wb)) {
-        cost += 60000;
+      if (segmentsFormUnintendedJunction(a, b, wa, wb)) {
+        cost += 80000;
+      } else if (segmentsCrossInterior(a, b, wa, wb)) {
+        cost += 250;
       }
     }
   }

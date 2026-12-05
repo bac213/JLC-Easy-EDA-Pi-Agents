@@ -264,20 +264,22 @@ function createMockBridge() {
         const [devRef, x, y, _sub, rotation, mirror, addIntoBom, addIntoPcb] = args;
         const pid = `c${seq++}`;
         const dev = DEV_BY_UUID[devRef.uuid];
+        // Model real EasyEDA Pro SDK quirk: create() interprets rotation CLOCKWISE (90 <-> 270 inverted vs stored CCW rotation!)
+        const storedRotation = (((360 - (rotation ?? 0)) % 360) + 360) % 360;
         placedComps.set(pid, {
           primitiveId: pid,
           componentType: 'part',
           designator: `U?${seq}`,
           x,
           y,
-          rotation: rotation ?? 0,
+          rotation: storedRotation,
           mirror: Boolean(mirror),
           addIntoBom,
           addIntoPcb,
           otherProperty: { ...(dev?.otherProperty || {}) },
           _symbolUuid: dev?.symbolUuid,
         });
-        return { primitiveId: pid };
+        return { primitiveId: pid, rotation: storedRotation };
       }
       if (method === 'sch_PrimitiveComponent.modify') {
         const [pid, patch] = args;
@@ -301,7 +303,14 @@ function createMockBridge() {
         });
       }
       if (method === 'sch_PrimitiveWire.getAll') {
-        return createdWires;
+        return createdWires.map((w) => ({ primitiveId: w.id, id: w.id, line: w.line, net: w.net }));
+      }
+      if (method === 'sch_PrimitiveWire.delete') {
+        const ids = new Set(Array.isArray(args[0]) ? args[0] : [args[0]]);
+        for (let i = createdWires.length - 1; i >= 0; i--) {
+          if (ids.has(createdWires[i].id)) createdWires.splice(i, 1);
+        }
+        return true;
       }
       if (method === 'sch_PrimitiveWire.create') {
         const wid = `w${seq++}`;
@@ -631,4 +640,102 @@ test('eda_sch_connect coalesces adjacent pins even with varied stubs AND dedupli
   assert.equal(vbusFlags.length, 1, 'duplicate VBUS_5V on same pin must be replaced in-place');
   assert.equal(vbusFlags[0].x, 340 - 55);
   assert.ok(second.style_corrections?.some((s) => s.includes('自动去重')));
+});
+
+test('eda_sch_place compensates EasyEDA Pro CW create() rotation so 270° lands pin1-TOP / pin2-BOTTOM', async () => {
+  const bridge = createMockBridge();
+  const res = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'C1', lcsc: 'C30003', x: 300, y: 400, rotation: 270 },
+      { ref: 'C2', lcsc: 'C30003', x: 380, y: 400, rotation: 90 },
+    ],
+  });
+  assert.equal(res.ok, true);
+  const c1 = Array.from(bridge.placedComps.values()).find((c) => c.designator === 'C1');
+  const c2 = Array.from(bridge.placedComps.values()).find((c) => c.designator === 'C2');
+  assert.equal(c1.rotation, 270);
+  assert.equal(c2.rotation, 90);
+  // C1 (rot=270 CCW): pin 1 at TOP (300,420), pin 2 at BOTTOM (300,380)
+  assert.ok(res.placed[0].pins.some((p) => p.includes('1@(300,420,90°)')));
+  assert.ok(res.placed[0].pins.some((p) => p.includes('2@(300,380,270°)')));
+  // C2 (rot=90 CCW): pin 2 at TOP (380,420), pin 1 at BOTTOM (380,380)
+  assert.ok(res.placed[1].pins.some((p) => p.includes('2@(380,420,90°)')));
+  assert.ok(res.placed[1].pins.some((p) => p.includes('1@(380,380,270°)')));
+});
+
+test('eda_sch_edit(modify) auto-cleans orphaned wires & flags of moved components while preserving unmoved parts', async () => {
+  const bridge = createMockBridge();
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 400, y: 400 },
+      { ref: 'R1', lcsc: 'C20002', x: 240, y: 425 },
+      { ref: 'C1', lcsc: 'C30003', x: 600, y: 400, rotation: 270 },
+    ],
+  });
+  await connectSchematicNets(bridge, {
+    wires: [{ from: 'R1.2', to: 'U1.1' }],
+    flags: [
+      { pins: ['U1.3', 'U1.4'], net: 'GND' },
+      { pin: 'C1.2', net: 'GND' },
+      { pin: 'C1.1', net: 'VDD_3V3' },
+    ],
+  });
+  const wiresBefore = bridge.createdWires.length;
+  const flagsBefore = bridge.createdFlags.length;
+  assert.ok(wiresBefore >= 5);
+  assert.equal(flagsBefore, 3);
+
+  // Move U1 left by 80 (just like the live T1-power bug!) — C1 is unmoved!
+  const editRes = await editSchematicPrimitives(bridge, {
+    action: 'modify',
+    updates: [{ designator: 'U1', x: 320, y: 400 }],
+  });
+  assert.equal(editRes.ok, true);
+  assert.ok(editRes.cleaned_stale_wires >= 4, 'all wires attached to moved U1 must be cleaned');
+  assert.equal(editRes.cleaned_stale_flags, 1, 'U1 GND flag must be cleaned');
+  assert.ok(editRes.notice?.includes('自动清理'));
+  // C1's two flags (GND + VDD_3V3) and its 2 stub wires must remain completely intact!
+  assert.equal(bridge.createdFlags.length, 2);
+  assert.ok(bridge.createdFlags.some((f) => f.net === 'VDD_3V3' && f.x === 600));
+  assert.ok(bridge.createdFlags.some((f) => f.net === 'GND' && f.x === 600));
+});
+
+test('eda_sch_connect prevents bus-trunk drop shorts on rotated ICs AND guards explicit stubs against foreign-wire shorts', async () => {
+  const bridge = createMockBridge();
+  // Rotate U1 by 180° -> U1.3 & U1.4 (GND) are now at the TOP-RIGHT (460,435 & 460,445),
+  // while U1.2 (ILIM) and U1.1 (IN) sit directly BELOW at (460,395) and (460,375)!
+  // Also place R1 at (530,445) so R1.1 is at (510,445, facing 180° left) right across from U1.4's GND trunk at x=480!
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 400, y: 400, rotation: 180 },
+      { ref: 'R1', lcsc: 'C20002', x: 540, y: 445, rotation: 0 },
+    ],
+  });
+
+  // 1. Pass U1.3 & U1.4 separately WITH explicit default rotation: 0 -> must STILL coalesce into ONE GND bus,
+  //    AND because U1.2 sits below U1.3, the bus must NOT drop down across U1.2 (must tee outward instead)!
+  // 2. Pass R1.1 VBAT_CELL with explicit stub=40 (pointing left from x=520 -> x=480, straight onto U1's GND trunk at x=480!)
+  //    -> Short-circuit guardrail MUST detect & auto-rescue stub so R1.1 does NOT short onto GND trunk at x=480!
+  const res = await connectSchematicNets(bridge, {
+    flags: [
+      { pin: 'U1.3', net: 'GND', rotation: 0 },
+      { pin: 'U1.4', net: 'GND', rotation: 0 },
+      { pin: 'U1.2', net: 'VBUS_5V' },
+      { pin: 'R1.1', net: 'VBAT_CELL', stub: 40 },
+    ],
+  });
+  assert.equal(res.ok, true);
+  // Coalesced U1.3 + U1.4 (both rotation: 0) into 1 GND flag
+  const gndFlags = bridge.createdFlags.filter((f) => f.net === 'GND');
+  assert.equal(gndFlags.length, 1, 'adjacent pins with default rotation: 0 must coalesce into 1 GND flag');
+  // GND flag must NOT have dropped below y=435 into U1.2's corridor (y=395..415)
+  assert.ok(gndFlags[0].y >= 435, `expected rotated-IC GND bus to tee outward (>=435), got y=${gndFlags[0].y}`);
+  // R1.1 (x=520, y=445) explicit stub=40 would land at x=480 (on U1's GND trunk!) -> must be rescued!
+  const vbatFlag = bridge.createdFlags.find((f) => f.net === 'VBAT_CELL');
+  assert.ok(vbatFlag, 'VBAT_CELL flag should exist');
+  assert.notEqual(vbatFlag.x, 480, 'VBAT_CELL flag must NOT short onto U1 GND trunk at x=480');
+  assert.ok(
+    res.style_corrections?.some((s) => s.includes('短路防护')),
+    `expected 短路防护 correction, got: ${JSON.stringify(res.style_corrections)}`,
+  );
 });
