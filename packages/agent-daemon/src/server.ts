@@ -34,6 +34,12 @@ import {
   type EditSchematicInput,
   type PlaceSchematicInput,
 } from './tools/edaSchematicWriteService.js';
+import {
+  auditSchematic,
+  tidySchematic,
+  type AuditSchematicInput,
+  type TidySchematicInput,
+} from './tools/edaAuditTidyService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
 import {
@@ -725,6 +731,54 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    if (urlPath === '/api/eda/sch/audit' && req.method === 'POST') {
+      try {
+        if (!bridge.getContext().connected) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+          return;
+        }
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const result = await auditSchematic(bridge, {
+          ...(body as unknown as AuditSchematicInput),
+          cwd,
+        });
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/sch/tidy' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const role = typeof body.role === 'string' ? body.role : '';
+        if (role !== 'script' && role !== 'audit') {
+          sendJson(403, {
+            ok: false,
+            error: `权限拒绝：仅审计角色 (audit) 或脚本角色 (script) 允许调用保拓扑版面整修接口，当前角色=${role || 'unknown'}`,
+          });
+          return;
+        }
+        if (!bridge.getContext().connected) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+          return;
+        }
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const result = await tidySchematic(bridge, {
+          ...(body as unknown as TidySchematicInput),
+          cwd,
+        });
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
     if (urlPath.startsWith('/api/eda/sch/') && req.method === 'POST') {
       try {
         const body = await readJsonBody();
@@ -908,7 +962,10 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
         const taskId = typeof body.task_id === 'string' ? body.task_id : '';
         const role =
-          body.role === 'selection' || body.role === 'script' || body.role === 'orchestrator'
+          body.role === 'selection' ||
+          body.role === 'script' ||
+          body.role === 'orchestrator' ||
+          body.role === 'audit'
             ? body.role
             : 'selection';
         const result = await submitModuleArtifact(cwd, {
@@ -916,6 +973,13 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           role,
           circuit_yaml: typeof body.circuit_yaml === 'string' ? body.circuit_yaml : undefined,
           design_md: typeof body.design_md === 'string' ? body.design_md : undefined,
+          report_md: typeof body.report_md === 'string' ? body.report_md : undefined,
+          audit_scope: body.audit_scope === 'project' ? 'project' : body.audit_scope === 'page' ? 'page' : undefined,
+          target_page: typeof body.target_page === 'string' ? body.target_page : undefined,
+          verdict:
+            body.verdict === 'pass' || body.verdict === 'fail' || body.verdict === 'pass_with_warnings'
+              ? body.verdict
+              : undefined,
           summary: typeof body.summary === 'string' ? body.summary : '',
         });
         sendJson(result.ok ? 200 : 400, result);

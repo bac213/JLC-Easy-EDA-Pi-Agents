@@ -209,32 +209,90 @@ export async function savePlanFiles(
 export async function submitModuleArtifact(
   projectDir: string,
   input: {
-    task_id: string;
+    task_id?: string;
     role: AgentRole;
     circuit_yaml?: string;
     design_md?: string;
+    report_md?: string;
+    audit_scope?: 'page' | 'project';
+    target_page?: string;
+    verdict?: 'pass' | 'pass_with_warnings' | 'fail';
     summary: string;
   },
 ): Promise<{
   ok: boolean;
   task_id: string;
   status?: string;
+  verdict?: 'pass' | 'pass_with_warnings' | 'fail';
   updated_files?: string[];
   circuit_yaml_path?: string;
   design_md_path?: string;
+  report_md_path?: string;
+  archive_path?: string;
   stats?: CircuitValidationReport['stats'];
   warnings?: string[];
   validation_errors?: string[];
   note?: string;
   error?: string;
 }> {
+  if (input.role === 'audit') {
+    const scope = input.audit_scope === 'project' ? 'project' : 'page';
+    const rawPage = (input.target_page || '').trim();
+    const verdict =
+      input.verdict === 'pass' || input.verdict === 'fail' || input.verdict === 'pass_with_warnings'
+        ? input.verdict
+        : 'pass_with_warnings';
+    const label =
+      (input.task_id || '').trim() ||
+      (scope === 'project' ? 'project-audit' : `page-audit-${rawPage || 'current'}`);
+    const safeSlug = label
+      .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48) || 'audit';
+
+    const agentDir = path.join(projectDir, '.eda-agent');
+    const auditsDir = path.join(agentDir, 'audits');
+    await fs.mkdir(auditsDir, { recursive: true });
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const reportPath = path.join(agentDir, 'audit-report.md');
+    const archivePath = path.join(auditsDir, `${safeSlug}_${stamp}.md`);
+
+    const bodyMd = (input.report_md || input.design_md || '').trim();
+    const header = [
+      `# 原理图审计报告 (${scope === 'project' ? '全工程' : `图页 ${rawPage || '当前页'}`})`,
+      '',
+      `- **审计结论**: \`${verdict}\``,
+      `- **审计时间**: ${new Date().toISOString()}`,
+      `- **摘要**: ${input.summary.trim() || '已完成审计'}`,
+      '',
+    ].join('\n');
+
+    const fullContent = bodyMd
+      ? (bodyMd.startsWith('#') ? bodyMd : `${header}\n${bodyMd}`) + '\n'
+      : `${header}\n`;
+
+    await fs.writeFile(reportPath, fullContent, 'utf8');
+    await fs.writeFile(archivePath, fullContent, 'utf8');
+
+    return {
+      ok: true,
+      task_id: label,
+      status: verdict,
+      verdict,
+      report_md_path: reportPath.replace(/\\/g, '/'),
+      archive_path: archivePath.replace(/\\/g, '/'),
+      note: '审计报告已落盘至 .eda-agent/audit-report.md 并归档。',
+    };
+  }
+
   let safeId: string;
   try {
-    safeId = sanitizeTaskId(input.task_id);
+    safeId = sanitizeTaskId(input.task_id || '');
   } catch (err) {
     return {
       ok: false,
-      task_id: input.task_id,
+      task_id: input.task_id || '',
       error: err instanceof Error ? err.message : String(err),
     };
   }

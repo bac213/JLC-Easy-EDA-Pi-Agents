@@ -55,6 +55,7 @@ function RoleBadge({ role }: { role?: string | null }) {
     orchestrator: { label: "编排", cls: "bg-indigo-500/15 text-indigo-400 border-indigo-500/30" },
     selection: { label: "选型", cls: "bg-amber-500/15 text-amber-400 border-amber-500/30" },
     script: { label: "脚本", cls: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30" },
+    audit: { label: "审计", cls: "bg-sky-500/15 text-sky-400 border-sky-500/30" },
   };
   const cfg = map[role];
   if (!cfg) return null;

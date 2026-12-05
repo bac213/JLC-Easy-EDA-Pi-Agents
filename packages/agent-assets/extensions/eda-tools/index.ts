@@ -394,6 +394,141 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
+  // 1B. Full-page / Full-project deterministic schematic audit (read-only)
+  if (
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "script" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_sch_audit",
+      label: "原理图全景静态与蓝图审计",
+      description:
+        "只读一键全景体检（支持单页 scope='page' 或跨全工程分页 scope='project'）：自动聚类页面功能模块岛，精准检测出页/压标题栏、Pin-First 偏栅格、模块重叠/间距过紧、倒置 VCC/GND、竖排线标、0脚孤立废线、缺模块框、严格 DRC、跨页孤立 NetPort（含拼写近似纠错）、单脚孤立网，以及与 .eda-agent/modules/*/circuit.yaml 的逐脚蓝图对账（尊重 DNP）。整修版面前务必先调本工具定位问题。",
+      parameters: Type.Object({
+        scope: Type.Optional(
+          Type.Union([Type.Literal("page"), Type.Literal("project")], {
+            description: "'page'（默认，检查单页）或 'project'（跨全工程所有原理图页体检并自动切回原标签页）",
+          }),
+        ),
+        page: Type.Optional(
+          Type.String({ description: "scope='page' 时可选：目标原理图页名称或 UUID；省略则检查当前页" }),
+        ),
+        grid: Type.Optional(
+          Type.Union([Type.Literal("auto"), Type.Literal(5), Type.Literal(10)], {
+            description: "Pin-First 栅格检测基准：'auto'（默认，优先10、遇半格符号退守5）、5 或 10",
+          }),
+        ),
+        compare_blueprints: Type.Optional(
+          Type.Boolean({ description: "是否与 .eda-agent/modules/*/circuit.yaml 做逐件逐脚蓝图对账，默认 true" }),
+        ),
+        run_drc: Type.Optional(
+          Type.Boolean({ description: "是否附带执行严格原理图 DRC，默认 true" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/sch/audit",
+          {
+            ...params,
+            role: AGENT_ROLE,
+            cwd: ctx.cwd,
+          },
+          45000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 1C. Topology-preserving geometric tidy engine (audit & script roles ONLY)
+  if (AGENT_ROLE === "audit" || AGENT_ROLE === "script") {
+    pi.registerTool({
+      name: "eda_sch_tidy",
+      label: "保拓扑版面整修引擎（归位/重排/栅格/外框）",
+      description:
+        "确定性保拓扑几何整修引擎：以「功能模块岛」为刚体原子平移器件+内部导线+旗标+端口+注释（自动保护跨模块桥接线不断线），内置整修前后网表不变量 Diff 门禁与自动回滚！支持 operations 任意组合：home_to_sheet（出页与撞标题栏模块刚体归位）、reflow_modules（全页宽松 2D 重排与居中）、snap_grid（Pin-First 真实引脚栅格对齐，避开半格器件陷阱）、sync_frames（按新位置自动重绘整齐模块外框+标题+简述并清残框）、clean_orphan_wires（仅清理0脚孤立废线）。强烈建议先传 dry_run=true 预览方案；若报 sheet_overflow=true 表示当前图幅真塞不下，绝不强压叠图，请调 ask_user 请用户选放大图幅或拆新页。",
+      parameters: Type.Object({
+        target_page: Type.Optional(
+          Type.String({ description: "目标原理图页名称或 UUID；省略则整理当前页" }),
+        ),
+        operations: Type.Optional(
+          Type.Array(
+            Type.Union([
+              Type.Literal("home_to_sheet"),
+              Type.Literal("reflow_modules"),
+              Type.Literal("snap_grid"),
+              Type.Literal("sync_frames"),
+              Type.Literal("clean_orphan_wires"),
+            ]),
+            {
+              description:
+                "要执行的整修动作列表，默认 ['home_to_sheet', 'snap_grid']；整页完工精修常用 ['snap_grid', 'reflow_modules', 'sync_frames', 'clean_orphan_wires']",
+            },
+          ),
+        ),
+        dry_run: Type.Optional(
+          Type.Boolean({ description: "为 true 时仅预览刚体移动向量、前后 bbox 与是否溢页，不改画布（推荐先跑）" }),
+        ),
+        grid: Type.Optional(
+          Type.Union([Type.Literal("auto"), Type.Literal(5), Type.Literal(10)], {
+            description: "Pin-First 栅格精度：'auto'（默认，优先10、半格器件退守5）、5 或 10",
+          }),
+        ),
+        module_gap: Type.Optional(
+          Type.Number({ description: "重排时模块外框之间的目标间距（10 mil 单位），默认 110" }),
+        ),
+        cluster_order: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "可选：指定重排时的模块岛排列顺序（按 eda_sch_audit 返回的 cluster.id，从左上到右下）",
+          }),
+        ),
+        explicit_moves: Type.Optional(
+          Type.Array(
+            Type.Object({
+              cluster_id: Type.String({ description: "模块岛 ID（来自 eda_sch_audit）" }),
+              dx: Type.Number({ description: "X 方向刚体平移量（+X 向右）" }),
+              dy: Type.Number({ description: "Y 方向刚体平移量（+Y 向上）" }),
+            }),
+            { description: "可选：手动指定某些模块岛的精确刚体平移向量（跳过自动重排）" },
+          ),
+        ),
+        frame_descriptions: Type.Optional(
+          Type.Record(
+            Type.String(),
+            Type.Object({
+              title: Type.Optional(Type.String({ description: "模块外框标题" })),
+              description: Type.Optional(Type.String({ description: "模块一行简明功能说明" })),
+              color: Type.Optional(Type.String({ description: "外框颜色，默认 #2563EB" })),
+            }),
+            { description: "可选：sync_frames 时为指定 cluster_id 自定义标题与一句话功能描述" },
+          ),
+        ),
+        verify_netlist: Type.Optional(
+          Type.Boolean({ description: "整修前后是否自动执行网表等价性校验门禁，默认 true" }),
+        ),
+        auto_rollback: Type.Optional(
+          Type.Boolean({ description: "若网表门禁检测到任何连线变化是否自动回滚全部坐标，默认 true" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/sch/tidy",
+          {
+            ...params,
+            role: AGENT_ROLE,
+            cwd: ctx.cwd,
+          },
+          60000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   // 2A. High-level declarative schematic placement (script role ONLY)
   if (AGENT_ROLE === "script") {
     const PinAlignSchema = Type.Object(
@@ -943,7 +1078,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "subsession",
       label: "子会话派发与门禁验收",
       description:
-        "主会话一站式管理选型/脚本子会话：dispatch（自动校验 plan.yaml 门禁与依赖并拉起二级子会话；派发后请立即结束本轮，子会话提交产物时会自动回调唤醒你，严禁循环轮询）、status（按需一次性查看子会话进度/是否等待用户拍板与回执摘要，不要循环轮询）、message（向子会话发返工/纠偏指令，子会话忙时自动 steer 介入）、lock（验收通过后锁定选型 selection_locked，解锁脚本施工与下一选型）。",
+        "主会话一站式管理选型/脚本/审图审计子会话：dispatch（派发 selection/script 时自动校验 plan.yaml 门禁与依赖；派发 role='audit' 时无需 task_id，按 audit_scope='page'|'project' 拉起审图审计子会话；派发后请立即结束本轮等待自动回调，严禁循环轮询）、status（按需一次性查看子会话进度与回执摘要）、message（向子会话发返工/纠偏指令，子会话忙时自动 steer 介入）、lock（验收通过后锁定选型 selection_locked）。",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("dispatch"),
@@ -954,21 +1089,28 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           description: "操作类型：dispatch（派发）、status（查进度与回执）、message（发返工/跟进指令）、lock（验收锁定选型）",
         }),
         task_id: Type.Optional(
-          Type.String({ description: "dispatch / lock 必填：plan.yaml 中的任务 ID，如 T1-power" }),
+          Type.String({
+            description: "dispatch(selection/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit) 可省略",
+          }),
         ),
         role: Type.Optional(
-          Type.Union([Type.Literal("selection"), Type.Literal("script")], {
-            description: "dispatch 必填：派发角色（selection 选型 / script 脚本施工）",
+          Type.Union([Type.Literal("selection"), Type.Literal("script"), Type.Literal("audit")], {
+            description: "dispatch 必填：派发角色（selection 选型 / script 脚本施工 / audit 图页或全工程审图审计）",
+          }),
+        ),
+        audit_scope: Type.Optional(
+          Type.Union([Type.Literal("page"), Type.Literal("project")], {
+            description: "dispatch(role='audit') 可选：'page'（单页完工整理与审计）或 'project'（全工程跨页整体审计）",
           }),
         ),
         brief: Type.Optional(
           Type.String({
             description:
-              "dispatch 可选：补充约束、用户偏好或位号起始建议（工具会自动带入 plan.yaml 的范围与依赖；注意 script 子会话无权修改 circuit.yaml 或覆写 design.md 正文，如需修订蓝图文件请由主会话先调 submit_artifact 落盘）",
+              "dispatch 可选：补充约束、用户偏好、审计关注点或位号起始建议",
           }),
         ),
         target_page: Type.Optional(
-          Type.String({ description: "dispatch(script) 可选：目标原理图页名称，如 CODER_LDO" }),
+          Type.String({ description: "dispatch(script/audit) 可选：目标原理图页名称，如 P1_Power_USB" }),
         ),
         session_id: Type.Optional(
           Type.String({ description: "message 必填：目标子会话 ID（可从 status 获取）" }),
@@ -992,6 +1134,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             cwd: ctx.cwd,
             task_id: params.task_id,
             role: params.role,
+            audit_scope: params.audit_scope,
             brief: params.brief,
             target_page: params.target_page,
             session_id: params.session_id,
@@ -1007,20 +1150,36 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 6. Submit module artifact (selection, script, and controlled orchestrator patch)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "script" || AGENT_ROLE === "orchestrator") {
+  // 6. Submit module artifact or audit report (selection, script, orchestrator, and audit)
+  if (
+    AGENT_ROLE === "selection" ||
+    AGENT_ROLE === "script" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "audit"
+  ) {
     pi.registerTool({
       name: "submit_artifact",
-      label: AGENT_ROLE === "orchestrator" ? "主会话受控修订模块蓝图" : "提交模块产物",
+      label:
+        AGENT_ROLE === "orchestrator"
+          ? "主会话受控修订模块蓝图"
+          : AGENT_ROLE === "audit"
+            ? "提交原理图审计报告"
+            : "提交模块产物",
       description:
         AGENT_ROLE === "selection"
           ? "选型完成后，校验并落盘 modules/<task_id>/circuit.yaml 与 design.md，同时把任务状态更新为 selection_review。内置电气防呆自检（位号重复、未定义位号/引脚、同脚跨网冲突会拦截并列出清单；核心 IC 缺 lcsc/uuid、单脚孤网等会给提醒）。"
           : AGENT_ROLE === "orchestrator"
             ? "主会话受控修订口子：在用户拍板局部小改（如翻转二极管极性、同步实测引脚号、修订 design.md 说明）时，直接校验并更新 modules/<task_id>/circuit.yaml 和/或 design.md（内置 Zod 与电气自检，且保持任务当前状态不变）。注意：脚本子会话无权覆写这两个文件，请由主会话直接用本工具改完再派发脚本施工。"
-            : "脚本绘制并回读自检完成后，将验收结论追加写入 modules/<task_id>/design.md，同时把任务状态更新为 completed（无权覆写 circuit.yaml）。",
+            : AGENT_ROLE === "audit"
+              ? "图页整理与全图复核完成后，将完整 Markdown 审计报告落盘至 .eda-agent/audit-report.md（并自动归档至 .eda-agent/audits/），同时自动回调唤醒编排主会话。"
+              : "脚本绘制并回读自检完成后，将验收结论追加写入 modules/<task_id>/design.md，同时把任务状态更新为 completed（无权覆写 circuit.yaml）。",
       parameters: Type.Object({
-        task_id: Type.String({ description: "任务 ID，例如 T1-power" }),
-        summary: Type.String({ description: "简明交付/修订/自检摘要" }),
+        task_id: Type.Optional(
+          Type.String({
+            description: "选型/脚本/主会话必填（如 T1-power）；审计角色可选（省略时自动按 audit_scope 与 target_page 生成标识）",
+          }),
+        ),
+        summary: Type.String({ description: "简明交付/修订/审计结论摘要" }),
         circuit_yaml: Type.Optional(
           Type.String({
             description: "选型角色必填、主会话修订时选填：符合 CircuitYamlSchema 的完整 YAML 1.2 文本",
@@ -1031,35 +1190,64 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             description: "选型角色推荐填写、主会话修订时选填：给人与下游 Agent 阅读的完整 Markdown 设计说明",
           }),
         ),
+        report_md: Type.Optional(
+          Type.String({
+            description: "审计角色必填：完整 Markdown 审计报告（含整修前后对比、DRC/蓝图/跨页端口/视觉复核结论，以及 P0/P1/P2 问题清单与归属 task_id）",
+          }),
+        ),
+        audit_scope: Type.Optional(
+          Type.Union([Type.Literal("page"), Type.Literal("project")], {
+            description: "审计角色填写：'page'（单页审计）或 'project'（全工程整体审计）",
+          }),
+        ),
+        target_page: Type.Optional(
+          Type.String({ description: "审计角色可选：本次审计的原理图页名" }),
+        ),
+        verdict: Type.Optional(
+          Type.Union(
+            [Type.Literal("pass"), Type.Literal("pass_with_warnings"), Type.Literal("fail")],
+            {
+              description:
+                "审计角色填写：'pass'（全部通过）、'pass_with_warnings'（无 P0 阻断但有优化建议）、'fail'（存在 P0 电气错线/缺件/未解溢页需返工）",
+            },
+          ),
+        ),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const result = (await postJson(
           "/api/workflow/artifact",
           {
             cwd: ctx.cwd,
-            task_id: params.task_id,
+            task_id: params.task_id ?? "",
             role: AGENT_ROLE,
             circuit_yaml: params.circuit_yaml,
             design_md: params.design_md,
+            report_md: params.report_md,
+            audit_scope: params.audit_scope,
+            target_page: params.target_page,
+            verdict: params.verdict,
             summary: params.summary,
           },
           25000,
           signal,
         )) as {
           ok?: boolean;
+          task_id?: string;
           status?: string;
+          verdict?: string;
           new_status?: string;
           circuit_yaml_path?: string;
           design_md_path?: string;
+          report_md_path?: string;
           warnings?: string[];
           [k: string]: unknown;
         };
 
-        // Hook: when a selection/script subsession succeeds in submitting its deliverable,
+        // Hook: when a selection/script/audit subsession succeeds in submitting its deliverable,
         // schedule an automatic parent-orchestrator wakeup once this subsession settles!
         if (
           result?.ok === true &&
-          (AGENT_ROLE === "selection" || AGENT_ROLE === "script") &&
+          (AGENT_ROLE === "selection" || AGENT_ROLE === "script" || AGENT_ROLE === "audit") &&
           CURRENT_SESSION_ID
         ) {
           try {
@@ -1069,12 +1257,16 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 action: "notify_parent",
                 session_id: CURRENT_SESSION_ID,
                 cwd: ctx.cwd,
-                task_id: params.task_id,
+                task_id: params.task_id || result.task_id || "",
                 role: AGENT_ROLE,
                 summary: params.summary,
                 new_status: result.status ?? result.new_status,
+                verdict: result.verdict ?? params.verdict,
+                audit_scope: params.audit_scope,
+                target_page: params.target_page,
                 circuit_yaml_path: result.circuit_yaml_path,
                 design_md_path: result.design_md_path,
+                report_md_path: result.report_md_path,
                 warnings: result.warnings,
               },
               5000,

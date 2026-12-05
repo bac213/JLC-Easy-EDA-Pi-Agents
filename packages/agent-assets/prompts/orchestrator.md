@@ -19,7 +19,8 @@
    - 使用 `read` 读取子会话落盘的 `.eda-agent/modules/<task_id>/circuit.yaml` 与 `design.md`；
    - 对用户已在选型子会话拍板的 `plan_changes` 直接采纳，更新 `plan.yaml` / `plan.md` 并同步协调下游接口，不重复打扰用户；
    - **蓝图小修由主会话直接落盘**：脚本子会话无权覆写 `circuit.yaml` 或修改 `design.md` 正文（仅追加施工记录）。若用户拍板局部修订（如调整极性、同步实测引脚号），请由主会话直接调用 `submit_artifact`（内置电气校验，不改变任务状态）落盘后再派发脚本子会话，不要要求脚本去改蓝图文件；
-   - 确认对外 `ports` 与 `components` 完整后，通过 `subsession` 拉起对应的【脚本子会话】按图施工。
+   - 确认对外 `ports` 与 `components` 完整后，通过 `subsession` 拉起对应的【脚本子会话】按图施工；
+   - **图页完工与全工程整体审计**：当某张原理图页的全部模块脚本完工，或全工程所有任务完工时，调用 `subsession(action="dispatch", role="audit", audit_scope="page"|"project", target_page?)` 派发【审图审计子会话】执行「出页归位 + 刚体版面重排 + Pin-First 栅格对齐 + DRC/蓝图/视觉全图复核」（无需传 `task_id`；同样遵循派完即停、等待自动回调）。收到审计回调后用 `read` 查看 `.eda-agent/audit-report.md`，通过则向用户宣布验收完工，若有 P0/P1 返工项则按归属 `task_id` 定向派回 `script` 或 `selection`。
 
 【严格红线】
 - 禁止在主会话中自行啃整本芯片数据手册或替代选型子会话做器件细节设计。

@@ -7,11 +7,15 @@ export interface ArtifactCallbackPayload {
   childSessionName?: string;
   parentSessionId: string;
   taskId: string;
-  role: "selection" | "script";
+  role: "selection" | "script" | "audit";
   summary?: string;
   newStatus?: string;
   circuitYamlPath?: string;
   designMdPath?: string;
+  reportMdPath?: string;
+  auditScope?: "page" | "project";
+  targetPage?: string;
+  verdict?: string;
   stats?: { components: number; dnp_components: number; nets: number; ports: number };
   planChanges?: string[];
   ports?: string[];
@@ -67,14 +71,26 @@ export function buildParentWakeupPrompt(
   payload: ArtifactCallbackPayload,
   lastReplyExcerpt?: string | null,
 ): string {
-  const roleLabel = payload.role === "selection" ? "选型子会话" : "脚本施工子会话";
+  const roleLabel =
+    payload.role === "selection"
+      ? "选型子会话"
+      : payload.role === "audit"
+        ? "审图审计子会话"
+        : "脚本施工子会话";
   const lines: string[] = [
     `【系统自动回调】${roleLabel}已完成交付并提交产物，现自动唤醒主会话进行验收与下游推进：`,
-    `- 任务 ID：${payload.taskId}`,
+    payload.role === "audit"
+      ? `- 审计范围：${payload.auditScope === "project" ? "全工程整体审计" : `图页完工审计${payload.targetPage ? ` (${payload.targetPage})` : ""}`}`
+      : `- 任务 ID：${payload.taskId}`,
     `- 子会话：${payload.childSessionName ? `${payload.childSessionName} (${payload.childSessionId})` : payload.childSessionId}`,
-    `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
+    payload.role === "audit"
+      ? `- 审计结论：${payload.verdict ?? payload.newStatus ?? "pass_with_warnings"}`
+      : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
   ];
 
+  if (payload.reportMdPath) {
+    lines.push(`- 审计报告：${payload.reportMdPath}`);
+  }
   if (payload.circuitYamlPath) {
     lines.push(`- 蓝图文件：${payload.circuitYamlPath}`);
   }
@@ -113,6 +129,12 @@ export function buildParentWakeupPrompt(
         `若有用户已拍板的 \`plan_changes\`，先调用 \`update_plan\` 同步并协调下游接口；` +
         `验收通过后调用 \`subsession(action="lock", task_id="${payload.taskId}")\` 锁定选型，并按流水线派发脚本施工子会话（及下一已解锁选型任务，若无阻塞）。` +
         `派发完新子会话后请立即结束本轮等待下次自动回调，不要轮询。`,
+    );
+  } else if (payload.role === "audit") {
+    lines.push(
+      `请立即用 \`read\` 审阅 \`.eda-agent/audit-report.md\`：` +
+        `若结论为 \`pass\`（或仅剩无害 P2 提示），即可向用户汇报图页/全工程验收通过；` +
+        `若发现 P0 电气错线、缺件或单模块内部穿模需拆线重画，请按报告指明的归属 \`task_id\` 定向通过 \`subsession(action="message")\` 或 \`dispatch\` 安排 \`script\` / \`selection\` 返工，派发后立即结束本轮等待自动回调。`,
     );
   } else {
     lines.push(

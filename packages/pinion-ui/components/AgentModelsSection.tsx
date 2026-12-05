@@ -61,6 +61,16 @@ const ROLE_META: ReadonlyArray<{
     fallbackHintEn: "Blank inherits parent session model",
   },
   {
+    id: "audit",
+    zh: "审图审计会话",
+    en: "Audit",
+    badgeCls: "bg-sky-500/15 text-sky-400 border-sky-500/30",
+    descZh: "图页完工整理与全工程审计（出页归位、刚体版面重排、栅格对齐、DRC 与蓝图全图复核；推荐配支持看图的强推理模型）",
+    descEn: "Page polish & full-project audit (homing, reflow, grid snap, DRC & blueprint verification; vision model recommended)",
+    fallbackHintZh: "留空则自动继承父会话模型（无父会话时用 Pi 默认）",
+    fallbackHintEn: "Blank inherits parent session model",
+  },
+  {
     id: "general",
     zh: "通用会话",
     en: "General",
@@ -257,7 +267,7 @@ export function AgentModelsSection({
                           ? `自定义：${curProvider ? `${curProvider} / ` : ""}${curModelId}`
                           : `Custom: ${curProvider ? `${curProvider} / ` : ""}${curModelId}`
                         : isZh
-                          ? `— 遵循默认（${role.id === "selection" || role.id === "script" ? "继承父会话" : "Pi 全局"}）—`
+                          ? `— 遵循默认（${role.id === "selection" || role.id === "script" || role.id === "audit" ? "继承父会话" : "Pi 全局"}）—`
                           : "— Inherit / Default —"}
                     </option>
                     {availableModels.map((m) => (

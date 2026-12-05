@@ -18,7 +18,7 @@ export async function POST(req: Request) {
       name?: string;
       cwd?: string;
       parentSessionId?: string | null;
-      agentRole?: "orchestrator" | "selection" | "script" | "general" | null;
+      agentRole?: "orchestrator" | "selection" | "script" | "audit" | "general" | null;
       provider?: string;
       model?: string;
       thinkingLevel?: string;

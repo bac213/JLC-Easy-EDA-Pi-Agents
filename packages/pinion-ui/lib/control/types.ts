@@ -328,7 +328,7 @@ export function sessionProcessStates(
 // Web session rows / control-plane inputs
 // ---------------------------------------------------------------------------
 
-export type AgentRole = "orchestrator" | "selection" | "script" | "general";
+export type AgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
 
 export interface SessionRecord {
   id: string;

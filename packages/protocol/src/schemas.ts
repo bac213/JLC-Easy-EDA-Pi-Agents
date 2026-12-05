@@ -208,8 +208,14 @@ export const CircuitYamlSchema = z.object({
 });
 export type CircuitYaml = z.infer<typeof CircuitYamlSchema>;
 
-export const AgentRoleSchema = z.enum(['orchestrator', 'selection', 'script']);
+export const AgentRoleSchema = z.enum(['orchestrator', 'selection', 'script', 'audit']);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
+
+export const AuditScopeSchema = z.enum(['page', 'project']);
+export type AuditScope = z.infer<typeof AuditScopeSchema>;
+
+export const AuditVerdictSchema = z.enum(['pass', 'pass_with_warnings', 'fail']);
+export type AuditVerdict = z.infer<typeof AuditVerdictSchema>;
 
 export const SessionStatusSchema = z.enum([
   'idle',

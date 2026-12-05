@@ -98,6 +98,39 @@ async function updateDaemonTaskStatus(
   }
 }
 
+function buildAuditDispatchBrief(
+  auditScope: "page" | "project",
+  targetPage?: string,
+  brief?: string,
+): string {
+  const lines: string[] = [];
+  const scopeDesc =
+    auditScope === "project"
+      ? "全工程整体审计（跨全部分页）"
+      : `单页完工整理与审计${targetPage?.trim() ? `（目标页：${targetPage.trim()}）` : "（当前打开页）"}`;
+  lines.push(`【派发任务】原理图审图审计：${scopeDesc}（角色：审计）`);
+  lines.push("- 标准作业流（严守「拓扑零破坏」红线）：");
+  lines.push(
+    `  1. 先调 \`eda_sch_audit(scope="${auditScope}"${targetPage?.trim() ? `, page="${targetPage.trim()}"` : ""}, compare_blueprints=true, run_drc=true)\` 获取全景静态体检（出页、偏栅、重叠、DRC、跨页孤立端口、蓝图对账）；`,
+  );
+  lines.push(
+    "  2. 若存在出页、撞标题栏、模块重叠、偏栅格、缺模块外框或 0 脚废线，先调 `eda_sch_tidy(..., dry_run=true)` 预览方案；若报 `sheet_overflow: true`，立刻调 `ask_user` 请用户拍板「放大图幅 vs 拆新页」，绝不强压叠图；",
+  );
+  lines.push(
+    "  3. 方案合理后再调 `eda_sch_tidy(..., dry_run=false, verify_netlist=true, auto_rollback=true)` 执行刚体归位/重排/栅格对齐/外框同步，确保整修前后网表 100% 等价；",
+  );
+  lines.push(
+    "  4. 对完工图页调 `eda_render_schematic(mode=\"full\")` 肉眼看图复核，并对照 `.eda-agent/plan.md` 与各模块 `design.md` 做硬件常识复核；",
+  );
+  lines.push(
+    `  5. 最后调用 \`submit_artifact(audit_scope="${auditScope}"${targetPage?.trim() ? `, target_page="${targetPage.trim()}"` : ""}, verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话。任何 P0 电气错线/缺件/需拆线重画的问题请写清归属 \`task_id\` 交主会话派单返工。`,
+  );
+  if (brief?.trim()) {
+    lines.push(`- 主会话补充关注点：\n  ${brief.trim()}`);
+  }
+  return lines.join("\n");
+}
+
 function buildDispatchBrief(
   task: PlanTask,
   role: "selection" | "script",
@@ -187,7 +220,8 @@ export async function POST(req: Request) {
       parent_session_id?: string;
       cwd?: string;
       task_id?: string;
-      role?: "selection" | "script";
+      role?: "selection" | "script" | "audit";
+      audit_scope?: "page" | "project";
       brief?: string;
       target_page?: string;
       session_id?: string;
@@ -197,8 +231,10 @@ export async function POST(req: Request) {
       thinking_level?: string;
       summary?: string;
       new_status?: string;
+      verdict?: string;
       circuit_yaml_path?: string;
       design_md_path?: string;
+      report_md_path?: string;
       warnings?: string[];
     }>(req);
 
@@ -225,12 +261,65 @@ export async function POST(req: Request) {
 
     if (action === "dispatch") {
       const taskId = body.task_id?.trim() || "";
-      const role = body.role === "script" ? "script" : "selection";
-      if (!taskId) {
-        return ok({ ok: false, error: "dispatch 必须提供 task_id" }, { status: 400 });
-      }
+      const role =
+        body.role === "script" ? "script" : body.role === "audit" ? "audit" : "selection";
       if (!cwd) {
         return ok({ ok: false, error: "dispatch 缺少工作目录 cwd" }, { status: 400 });
+      }
+
+      // Dedicated audit dispatch path: does NOT require task_id or plan.yaml
+      if (role === "audit") {
+        const auditScope: "page" | "project" =
+          body.audit_scope === "project"
+            ? "project"
+            : body.audit_scope === "page"
+              ? "page"
+              : body.target_page?.trim()
+                ? "page"
+                : "project";
+        const targetPage = body.target_page?.trim() || undefined;
+        const label =
+          auditScope === "project"
+            ? "全工程整体审计"
+            : `图页审计: ${targetPage || "当前页"}`;
+
+        const created = await control.sessions.create({
+          name: `[审计] ${label}`,
+          cwd,
+          parentSessionId,
+          agentRole: "audit",
+          provider: body.provider,
+          model: body.model,
+          thinkingLevel: body.thinking_level,
+        });
+
+        const dispatchPrompt = buildAuditDispatchBrief(auditScope, targetPage, body.brief);
+        const ctx = parentSessionId
+          ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
+          : { source: "ui" as const, chain: [] };
+
+        await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+
+        return ok({
+          ok: true,
+          action: "dispatch",
+          role: "audit",
+          audit_scope: auditScope,
+          ...(targetPage ? { target_page: targetPage } : {}),
+          session_id: created.session.id,
+          session_name: created.session.name,
+          model_resolved: {
+            provider: created.session.provider,
+            modelId: created.session.modelId,
+            thinkingLevel: created.session.thinkingLevel,
+          },
+          auto_callback_enabled: true,
+          note: "已派发审图审计子会话并挂载至侧边栏二级菜单。审计完成后调用 submit_artifact 落盘报告会自动回调唤醒你——现在请立即结束本轮回复，向用户简要说明已启动审计即可，严禁循环轮询。",
+        });
+      }
+
+      if (!taskId) {
+        return ok({ ok: false, error: "dispatch 必须提供 task_id（选型/脚本角色必填；审计角色请传 role=\"audit\" + audit_scope）" }, { status: 400 });
       }
 
       const plan = await fetchDaemonPlan(cwd);
@@ -383,7 +472,9 @@ export async function POST(req: Request) {
           : [];
 
       const childRows = rows.filter(
-        (r) => r.id !== parentSessionId && (r.agentRole === "selection" || r.agentRole === "script"),
+        (r) =>
+          r.id !== parentSessionId &&
+          (r.agentRole === "selection" || r.agentRole === "script" || r.agentRole === "audit"),
       );
 
       const procList = (await control.processes.list()).processes;
@@ -480,8 +571,15 @@ export async function POST(req: Request) {
 
     if (action === "notify_parent") {
       const childSessionId = body.session_id?.trim() || "";
-      const taskId = body.task_id?.trim() || "";
-      const role = body.role === "script" ? "script" : "selection";
+      const role =
+        body.role === "script" ? "script" : body.role === "audit" ? "audit" : "selection";
+      const taskId =
+        body.task_id?.trim() ||
+        (role === "audit"
+          ? body.audit_scope === "project"
+            ? "project-audit"
+            : `page-audit-${body.target_page?.trim() || "current"}`
+          : "");
       if (!childSessionId || !taskId) {
         return ok(
           { ok: false, error: "notify_parent 必须提供 session_id 与 task_id" },
@@ -518,7 +616,8 @@ export async function POST(req: Request) {
 
       const effectiveCwd =
         (childRow?.cwd || cwd || "").replace(/\\/g, "/").replace(/\/+$/, "");
-      const mod = effectiveCwd ? await fetchDaemonModule(effectiveCwd, taskId) : null;
+      const mod =
+        role !== "audit" && effectiveCwd ? await fetchDaemonModule(effectiveCwd, taskId) : null;
 
       const scheduled = scheduleParentWakeup({
         childSessionId,
@@ -528,6 +627,10 @@ export async function POST(req: Request) {
         role,
         summary: body.summary,
         newStatus: body.new_status,
+        verdict: body.verdict,
+        auditScope: body.audit_scope,
+        targetPage: body.target_page,
+        reportMdPath: body.report_md_path,
         circuitYamlPath: body.circuit_yaml_path || mod?.circuit_yaml_path,
         designMdPath: body.design_md_path || mod?.design_md_path,
         stats: mod?.stats,

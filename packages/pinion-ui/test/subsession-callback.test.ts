@@ -152,5 +152,21 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     await waitTicks();
     expect(calls.length).toBe(1);
     expect(buildParentWakeupPrompt(BASE_PAYLOAD)).toContain("派发完新子会话后请立即结束本轮");
+
+    const auditPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-audit",
+      childSessionName: "[审计] 全工程整体审计",
+      parentSessionId: "parent-orch-1",
+      taskId: "project-audit",
+      role: "audit",
+      auditScope: "project",
+      verdict: "pass_with_warnings",
+      reportMdPath: ".eda-agent/audit-report.md",
+      summary: "已完成出页归位与栅格对齐，DRC 0 错",
+    });
+    expect(auditPrompt).toContain("审图审计子会话");
+    expect(auditPrompt).toContain("全工程整体审计");
+    expect(auditPrompt).toContain("pass_with_warnings");
+    expect(auditPrompt).toContain(".eda-agent/audit-report.md");
   });
 });

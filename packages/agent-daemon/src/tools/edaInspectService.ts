@@ -14,7 +14,7 @@ interface NetlistComponentEntry {
   pinInfoMap?: Record<string, NetlistPinInfo>;
 }
 
-interface ParsedComponent {
+export interface ParsedComponent {
   uniqueId: string;
   designator: string;
   sheetIndex: number | null;
@@ -33,7 +33,7 @@ interface ParsedComponent {
   pins: Array<{ number: string; name: string; net: string }>;
 }
 
-interface ParsedNetPin {
+export interface ParsedNetPin {
   designator: string;
   pin: string;
   pinName: string;
@@ -42,7 +42,7 @@ interface ParsedNetPin {
   isSimplePassive: boolean;
 }
 
-interface ParsedNetlist {
+export interface ParsedNetlist {
   fetchedAt: number;
   projectId: string;
   schematicName: string | null;
@@ -207,7 +207,7 @@ async function learnSheetMappings(
   }
 }
 
-async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<ParsedNetlist> {
+export async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<ParsedNetlist> {
   if (!force && netlistCache && Date.now() - netlistCache.fetchedAt < NETLIST_CACHE_TTL_MS) {
     return netlistCache;
   }
@@ -1126,7 +1126,7 @@ export async function runDrcCheck(
       };
     });
     const entry: DrcEntry = { rule, count: rawPrims.length, items };
-    if (type === 'error') errors.push(entry);
+    if (type === 'error' || type === 'fatalerror') errors.push(entry);
     else warnings.push(entry);
   }
 

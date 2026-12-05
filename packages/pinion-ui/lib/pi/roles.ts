@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export type AgentRole = "orchestrator" | "selection" | "script" | "general";
+export type AgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
 
 export const VALID_AGENT_ROLES = new Set<AgentRole>([
   "orchestrator",
   "selection",
   "script",
+  "audit",
   "general",
 ]);
 
@@ -111,7 +112,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},search_parts,web_search,update_plan,subsession,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},eda_sch_audit,search_parts,web_search,update_plan,subsession,submit_artifact,ask_user`,
     );
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
@@ -124,7 +125,13 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+    );
+  } else if (role === "audit") {
+    args.push("--no-mcp");
+    args.push(
+      "--tools",
+      `read,${EDA_READ_TOOLS},eda_sch_audit,eda_sch_tidy,submit_artifact,ask_user`,
     );
   }
 

@@ -32,9 +32,19 @@ describe("agent role default models", () => {
       const saved = writeAgentRoleModels(db, {
         orchestrator: { provider: "deepseek", modelId: "deepseek-reasoner", thinkingLevel: "high" },
         selection: { provider: "minimax-cn-coding-plan", modelId: "MiniMax-M4", thinkingLevel: "medium" },
+        audit: { provider: "google", modelId: "gemini-2.5-pro", thinkingLevel: "high" },
       });
       expect(saved.selection?.modelId).toBe("MiniMax-M4");
+      expect(saved.audit?.modelId).toBe("gemini-2.5-pro");
       expect(readAgentRoleModels(db).orchestrator?.provider).toBe("deepseek");
+
+      // Audit role default resolves cleanly
+      const aud = resolveSessionModelForRole(db, "audit", {}, parentId);
+      expect(aud).toEqual({
+        provider: "google",
+        modelId: "gemini-2.5-pro",
+        thinkingLevel: "high",
+      });
 
       // 1. Role default wins over parent session when explicit is omitted
       const sel = resolveSessionModelForRole(db, "selection", {}, parentId);

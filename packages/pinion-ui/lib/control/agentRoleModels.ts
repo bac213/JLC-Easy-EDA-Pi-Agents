@@ -11,6 +11,7 @@ export const ALL_AGENT_ROLES: AgentRole[] = [
   "orchestrator",
   "selection",
   "script",
+  "audit",
   "general",
 ];
 

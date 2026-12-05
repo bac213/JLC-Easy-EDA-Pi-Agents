@@ -11,6 +11,7 @@ const ROLE_OPTIONS: Array<{ id: AgentRole; zh: string; en: string; hintZh: strin
   { id: "orchestrator", zh: "编排", en: "Orchestrator", hintZh: "需求拆解 · plan.yaml", hintEn: "Planning · plan.yaml" },
   { id: "selection", zh: "选型", en: "Selection", hintZh: "搜料 · PDF 手册 · circuit.yaml", hintEn: "Parts · PDF · circuit.yaml" },
   { id: "script", zh: "脚本", en: "Script", hintZh: "按图画原理图 · 回读自检", hintEn: "Schematic draw · verify" },
+  { id: "audit", zh: "审计", en: "Audit", hintZh: "出页归位 · 版面重排 · 栅格 · 全图复核", hintEn: "Homing · Reflow · Grid · Full Audit" },
   { id: "general", zh: "通用", en: "General", hintZh: "自由对话", hintEn: "Freeform" },
 ];
 

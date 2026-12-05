@@ -166,7 +166,7 @@ function extractSymbolUuid(item: Record<string, unknown>): string {
   return '';
 }
 
-async function ensureTargetSchematicPage(
+export async function ensureTargetSchematicPage(
   bridge: EdaBridge,
   targetPage?: string,
 ): Promise<{
@@ -232,7 +232,7 @@ async function ensureTargetSchematicPage(
   return { ok: true, pageName, pageUuid, pageInfo: matched, switched: false };
 }
 
-interface PinLocation {
+export interface PinLocation {
   designator: string;
   primitiveId: string;
   pinNumber: string;
@@ -466,7 +466,7 @@ async function resolveDevicesAndGeometries(
 /**
  * Collect obstacles (bodyBBox + fullBBox) and all pin locations for all placed parts on the current page.
  */
-async function collectPageGeometryContext(
+export async function collectPageGeometryContext(
   bridge: EdaBridge,
   rawCompsInput?: Array<Record<string, unknown>>,
 ): Promise<{
@@ -1223,7 +1223,7 @@ function inferFlagType(net: string, explicit?: FlagSpecInput['type']): 'VCC' | '
   return railKind ?? 'NET';
 }
 
-function estimateFlagBBox(
+export function estimateFlagBBox(
   kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
   fx: number,
   fy: number,
@@ -1245,7 +1245,7 @@ function estimateFlagBBox(
   return { minX: fx - 24, minY: fy - 12, maxX: fx + 2, maxY: fy + 12 };
 }
 
-function estimatePortBBox(wireDir: number, px: number, py: number): BBox {
+export function estimatePortBBox(wireDir: number, px: number, py: number): BBox {
   const dir = normalizeRotation90(wireDir);
   // Real EasyEDA Pro NetPort pentagon/diamond is ~50 units long along wireDir and ~9 units tall (±4.5),
   // so two adjacent 10-mil pitch pins (e.g. UART_TX & UART_RX) sit cleanly parallel without falsely colliding!
@@ -1255,7 +1255,7 @@ function estimatePortBBox(wireDir: number, px: number, py: number): BBox {
   return { minX: px - 4.5, minY: py - 50, maxX: px + 4.5, maxY: py + 2 };
 }
 
-function inferPortWireDir(componentName: string, storedRot: number): 0 | 90 | 180 | 270 {
+export function inferPortWireDir(componentName: string, storedRot: number): 0 | 90 | 180 | 270 {
   const rot = normalizeRotation90(storedRot);
   // Empirically verified on live EasyEDA Pro:
   // Netport-IN has its pin on the RIGHT (body extending LEFT) at storedRot=0 — 180° opposite to OUT/BI!
