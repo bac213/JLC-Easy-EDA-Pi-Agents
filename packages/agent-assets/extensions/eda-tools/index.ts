@@ -64,7 +64,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_schematic_summary",
     label: "当前原理图页精简清单",
     description:
-      "读取当前打开原理图页的精简结构：器件清单（位号/型号/值/立创C编号/封装/primitiveId，以及 dnp/不加入BOM/不转PCB 标记）、电源与网络标签统计（netflag）、端口符号（netport，已按网络名聚合，标出同页成对互联 same_page_paired 与跨页端口）及原理图文字注释（texts，附带注释中提到的位号 mentioned_designators）。可选按关键词过滤或附带坐标。",
+      "读取当前打开原理图页的精简结构：当前页图框边界与绘图安全区 canvas（含 drawable_bbox、右下角标题栏 title_block_bbox、推荐主绘图区 recommended_main_area 及已有器件占用区）、器件清单（位号/型号/值/立创C编号/封装/primitiveId 及 dnp 标记）、电源与网络标签统计（netflag）、端口符号（netport）及文字注释（texts）。可选按关键词过滤或附带坐标。",
     parameters: Type.Object({
       filter: Type.Optional(
         Type.String({
@@ -302,14 +302,37 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
 
   // 2A. High-level declarative schematic placement (script role ONLY)
   if (AGENT_ROLE === "script") {
+    const PinAlignSchema = Type.Object(
+      {
+        my_pin: Type.String({ description: "本器件要对齐的引脚号或引脚名，如 '2'、'1'、'A'" }),
+        to: Type.String({
+          description: "目标锚点引脚 '位号.引脚号/名'（如 'U1.12'），支持画布已有器件或同批次前面刚摆的器件",
+        }),
+        gap: Type.Optional(
+          Type.Number({
+            description: "沿目标引脚向外引出方向退出的距离（10 mil 单位，如 50~80）；与 offset_x/offset_y 可叠加",
+          }),
+        ),
+        offset_x: Type.Optional(Type.Number({ description: "相对目标引脚的附加 X 偏移（10 mil 单位），默认 0" })),
+        offset_y: Type.Optional(Type.Number({ description: "相对目标引脚的附加 Y 偏移（10 mil 单位），默认 0" })),
+      },
+      { description: "按引脚精确对齐摆放（服务端自动根据符号几何反解并零误差闭环修正，无需心算坐标）" },
+    );
+
     pi.registerTool({
       name: "eda_sch_place",
-      label: "原理图批量放器件与标注",
+      label: "原理图几何预查与对齐放器件",
       description:
-        "一次批量放置模块器件、设置位号/值/DNP（addIntoBom=false），并可选绘制模块虚线分区框与文字注释。放完自动回读并返回每个器件的 primitive_id 与精确引脚坐标朝向，供下一步 eda_sch_connect 直接按位号.引脚号连线。",
+        "支持两种模式：(1) preview_only=true（推荐先跑）：不改画布，一次查清当前页图框安全区 canvas 及每个器件的符号尺寸、各边引脚分布与 2-pin 旋转提示 rotate_hint；(2) 批量摆放：主干 IC/连接器用绝对坐标 (x,y) 在 recommended_main_area 内留足走廊（大器件间距 >= 100~140）先摆，外围阻容感优先用 align:{my_pin,to,gap} 精准对齐引脚直连（对地去耦电容按 rotate_hint 竖放）。放完自动返回精确引脚坐标、bbox 及碰撞/侵入标题栏警告 layout_warnings。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
+        ),
+        preview_only: Type.Optional(
+          Type.Boolean({
+            description:
+              "设为 true 时仅预查图框安全区和所有器件的符号尺寸/引脚分布/默认朝向（不修改画布，components 只需填 ref 和 lcsc/eda_device_uuid）",
+          }),
         ),
         components: Type.Optional(
           Type.Array(
@@ -318,24 +341,27 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               lcsc: Type.Optional(Type.String({ description: "立创 C 编号（推荐），如 C47773、C1525" })),
               eda_device_uuid: Type.Optional(Type.String({ description: "立创 EDA 器件 UUID（无 lcsc 时兜底）" })),
               library_uuid: Type.Optional(Type.String({ description: "可选库 UUID，默认立创系统库" })),
-              x: Type.Number({ description: "X 坐标（10 mil 单位，自动对齐 10 格点）" }),
-              y: Type.Number({ description: "Y 坐标（10 mil 单位，自动对齐 10 格点）" }),
-              rotation: Type.Optional(Type.Number({ description: "旋转角度 0/90/180/270，默认 0" })),
+              x: Type.Optional(Type.Number({ description: "绝对 X 坐标（10 mil 单位；使用 align 或 preview_only 时可省略）" })),
+              y: Type.Optional(Type.Number({ description: "绝对 Y 坐标（10 mil 单位；使用 align 或 preview_only 时可省略）" })),
+              align: Type.Optional(PinAlignSchema),
+              rotation: Type.Optional(Type.Number({ description: "逆时针旋转角度 0/90/180/270，默认 0" })),
               mirror: Type.Optional(Type.Boolean({ description: "是否水平镜像，默认 false" })),
               value: Type.Optional(Type.String({ description: "可选覆盖显示值，如 '100nF' 或 '10k'" })),
               dnp: Type.Optional(Type.Boolean({ description: "是否不贴片（DNP，addIntoBom=false），默认 false" })),
               add_into_pcb: Type.Optional(Type.Boolean({ description: "是否转到 PCB，默认 true" })),
               sub_part: Type.Optional(Type.String({ description: "多单元器件子部件名（可选）" })),
             }),
-            { description: "要放置的器件清单" },
+            { description: "要预查或放置的器件清单（同批次中靠后的器件可直接 align 到靠前的器件）" },
           ),
         ),
         region_box: Type.Optional(
           Type.Object({
-            x: Type.Number({ description: "左上角 X" }),
-            y: Type.Number({ description: "左上角 Y" }),
-            width: Type.Number({ description: "宽度" }),
-            height: Type.Number({ description: "高度" }),
+            x: Type.Optional(Type.Number({ description: "左上角 X（auto_fit=true 时自动计算）" })),
+            y: Type.Optional(Type.Number({ description: "左上角 Y（最大 Y，auto_fit=true 时自动计算）" })),
+            width: Type.Optional(Type.Number({ description: "宽度（auto_fit=true 时自动计算）" })),
+            height: Type.Optional(Type.Number({ description: "高度（auto_fit=true 时自动计算）" })),
+            auto_fit: Type.Optional(Type.Boolean({ description: "自动按本次放置的所有器件外框 + margin 包裹生成虚线框" })),
+            margin: Type.Optional(Type.Number({ description: "auto_fit 外扩边距，默认 60" })),
             title: Type.Optional(Type.String({ description: "区域标题，如 'T1 电源模块'" })),
             color: Type.Optional(Type.String({ description: "边框颜色，默认 '#2563EB'" })),
           }),
@@ -348,7 +374,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               text: Type.String(),
               color: Type.Optional(Type.String()),
             }),
-            { description: "可选原理图文字注释列表（如 DNP 兼容说明）" },
+            { description: "可选原理图文字注释列表（放在模块上方或空白处，避免压住器件）" },
           ),
         ),
       }),
@@ -358,6 +384,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           {
             role: AGENT_ROLE,
             target_page: params.target_page,
+            preview_only: params.preview_only,
             components: params.components,
             region_box: params.region_box,
             notes: params.notes,
@@ -370,9 +397,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
 
     pi.registerTool({
       name: "eda_sch_connect",
-      label: "原理图智能连线与网络旗标",
+      label: "原理图避障连线与汇流旗标",
       description:
-        "按 '位号.引脚号' 声明式批量连线（自动查精确引脚坐标画正交折线）、挂电源/GND/网络标签（flags，自动按引脚朝向引短线并选正确图标）、挂跨页端口（ports）。无需心算坐标。",
+        "声明式批量连线与挂旗标：(1) wires 按 '位号.引脚号' 自动走避开器件本体与无关引脚的干净正交折线；(2) flags / ports 支持单引脚 pin 或多引脚 pins:[...] —— 同侧多个同网引脚（如多个 GND/SHELL/双OUT、或一排竖置去耦电容的顶端/底端）强烈建议合并进一个 pins 数组，自动画公共汇流母线并只放唯一一个电源/地/网标符号，彻底杜绝叠字和符号堆叠。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -385,17 +412,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               net: Type.Optional(Type.String({ description: "可选导线网络名（自动附带网络标签）" })),
               style: Type.Optional(
                 Type.Union([Type.Literal("L_HV"), Type.Literal("L_VH"), Type.Literal("direct")], {
-                  description: "折线走向：L_HV 先横后竖、L_VH 先竖后横、direct 直线；留空自动顺引脚方向",
+                  description: "可选强制走向；留空则自动按引脚朝向与障碍物避让选最优正交路径",
                 }),
               ),
             }),
-            { description: "引脚间正交连线清单" },
+            { description: "引脚间正交连线清单（自动避让器件本体与其他引脚）" },
           ),
         ),
         flags: Type.Optional(
           Type.Array(
             Type.Object({
-              pin: Type.String({ description: "目标引脚，如 'U1.2' 或 'C1.2'" }),
+              pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.2'（多引脚共享旗标请用 pins）" })),
+              pins: Type.Optional(
+                Type.Array(Type.String(), {
+                  description:
+                    "多个同网引脚共享同一条汇流母线与唯一一个电源/地/网标符号，如 ['J1.1','J1.2','J1.3','J1.4','J1.B1A12'] 或 ['C7.2','C8.2','C9.2']",
+                }),
+              ),
               net: Type.String({ description: "网络名，如 'GND'、'D3V3'、'SPI_SCK'" }),
               type: Type.Optional(
                 Type.Union(
@@ -409,23 +442,26 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   { description: "旗标类型；留空则按网络名自动推断（电源→VCC，地→GND/AGND，普通信号→NET标签）" },
                 ),
               ),
-              stub: Type.Optional(Type.Number({ description: "引出短导线长度（10 mil 单位），默认 20~30" })),
-              rotation: Type.Optional(Type.Number({ description: "可选旗标旋转角度" })),
+              stub: Type.Optional(Type.Number({ description: "引出短导线长度（10 mil 单位），默认电源/地 20~30、NET 标签 50" })),
+              rotation: Type.Optional(Type.Number({ description: "可选旗标旋转角度，留空按引脚方向自动选择" })),
             }),
-            { description: "电源/地/网络标签清单" },
+            { description: "电源/地/网络标签清单（同网相邻多引脚优先用 pins 合并汇流）" },
           ),
         ),
         ports: Type.Optional(
           Type.Array(
             Type.Object({
-              pin: Type.String({ description: "目标引脚，如 'U1.3'" }),
+              pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.3'" })),
+              pins: Type.Optional(
+                Type.Array(Type.String(), { description: "多个同网引脚汇流后共享唯一一个端口" }),
+              ),
               net: Type.String({ description: "端口网络名，如 'EN_3V3'" }),
               dir: Type.Optional(
                 Type.Union([Type.Literal("IN"), Type.Literal("OUT"), Type.Literal("BI")], {
                   description: "端口方向：IN / OUT / BI，默认 BI",
                 }),
               ),
-              stub: Type.Optional(Type.Number({ description: "引出短导线长度，默认 30" })),
+              stub: Type.Optional(Type.Number({ description: "引出短导线长度，默认 30~40" })),
               rotation: Type.Optional(Type.Number({ description: "可选端口旋转角度，默认顺引脚朝向" })),
             }),
             { description: "跨页/模块对外端口清单" },
@@ -452,7 +488,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_edit",
       label: "原理图修改、清理与切页",
       description:
-        "用于视觉/DRC 自检后的局部返工与页面管理：modify（按位号/ID 移动、旋转、改位号/值/DNP）、delete（按位号或各类图元 ID 精准删除局部重画）、switch_page（切换页）、create_page（新建并命名原理图页）。",
+        "用于视觉/碰撞/DRC 自检后的局部返工与页面管理：modify（按位号/ID 移动、引脚对齐 align、旋转、改位号/值/DNP）、delete（按位号或各类图元 ID 精准删除局部重画）、switch_page（切换页）、create_page（新建并命名原理图页）。",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("modify"),
@@ -470,6 +506,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               new_designator: Type.Optional(Type.String({ description: "改名后的新位号" })),
               x: Type.Optional(Type.Number()),
               y: Type.Optional(Type.Number()),
+              align: Type.Optional(PinAlignSchema),
               rotation: Type.Optional(Type.Number()),
               mirror: Type.Optional(Type.Boolean()),
               value: Type.Optional(Type.String()),
@@ -499,7 +536,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             text_ids: params.text_ids,
             rect_ids: params.rect_ids,
           },
-          30000,
+          60000,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },

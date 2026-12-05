@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { EdaBridge } from '../bridge/edaBridge.js';
+import { computeSheetSafeArea, type BBox } from './edaGeometry.js';
 
 interface NetlistPinInfo {
   name?: string;
@@ -527,6 +528,11 @@ export async function getSchematicPageSummary(
   const pageDesignatorLabels = new Map<string, string>();
   const dnpParts: string[] = [];
   const netflagCounts = new Map<string, number>();
+  let occMinX = Infinity;
+  let occMinY = Infinity;
+  let occMaxX = -Infinity;
+  let occMaxY = -Infinity;
+  let hasOcc = false;
   const netportMap = new Map<
     string,
     {
@@ -545,6 +551,15 @@ export async function getSchematicPageSummary(
         : {};
 
     if (type === 'part') {
+      const px = typeof c.x === 'number' && Number.isFinite(c.x) ? c.x : undefined;
+      const py = typeof c.y === 'number' && Number.isFinite(c.y) ? c.y : undefined;
+      if (px !== undefined && py !== undefined) {
+        hasOcc = true;
+        if (px < occMinX) occMinX = px;
+        if (py < occMinY) occMinY = py;
+        if (px > occMaxX) occMaxX = px;
+        if (py > occMaxY) occMaxY = py;
+      }
       const designator = str(c.designator);
       const mpn = str(c.manufacturerId) || str(other['Manufacturer Part']);
       const value = str(other['Value']);
@@ -661,6 +676,11 @@ export async function getSchematicPageSummary(
 
   dnpParts.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
+  const occupiedBBox: BBox | undefined = hasOcc
+    ? { minX: occMinX, minY: occMinY, maxX: occMaxX, maxY: occMaxY }
+    : undefined;
+  const canvas = computeSheetSafeArea(rawComps, curPage, occupiedBBox);
+
   const hasSamePagePairedPorts = netports.some((p) => p.same_page_paired);
   const truncated = parts.length > limit;
   return {
@@ -672,6 +692,7 @@ export async function getSchematicPageSummary(
           schematic: str(curPage.parentSchematicName),
         }
       : null,
+    canvas,
     counts: {
       parts_total: parts.length,
       parts_returned: Math.min(parts.length, limit),

@@ -1,4 +1,24 @@
 import type { EdaBridge } from '../bridge/edaBridge.js';
+import {
+  analyzeLayoutCollisions,
+  computeSheetSafeArea,
+  dirVectorFromRotation,
+  expandBBox,
+  formatCompactSymbolSummary,
+  getSymbolGeometry,
+  mergeBBoxes,
+  normalizeRotation90,
+  roundHalf,
+  routeOrthogonalWire,
+  solveOriginForPinAlign,
+  transformLocalBBox,
+  type BBox,
+  type CompactSymbolGeometrySummary,
+  type PlacedObstacle,
+  type Point2D,
+  type RouteEndpoint,
+  type SymbolGeometry,
+} from './edaGeometry.js';
 import { clearNetlistCache } from './edaInspectService.js';
 
 const LCSC_SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
@@ -8,7 +28,7 @@ function str(v: unknown): string {
   return typeof v === 'string' ? v.trim() : v == null ? '' : String(v).trim();
 }
 
-function snapGrid(n: number, grid = 10): number {
+function snapGrid(n: number, grid = 5): number {
   if (!Number.isFinite(n)) return 0;
   return Math.round(n / grid) * grid;
 }
@@ -23,7 +43,21 @@ function extractDeviceLcsc(item: Record<string, unknown>): string {
     item.otherProperty && typeof item.otherProperty === 'object'
       ? (item.otherProperty as Record<string, unknown>)
       : null;
-  for (const c of [item.supplierId, item.lcscId, other?.['Supplier Part'], other?.['LCSC Part']]) {
+  const propOther =
+    item.property &&
+    typeof item.property === 'object' &&
+    (item.property as Record<string, unknown>).otherProperty &&
+    typeof (item.property as Record<string, unknown>).otherProperty === 'object'
+      ? ((item.property as Record<string, unknown>).otherProperty as Record<string, unknown>)
+      : null;
+  for (const c of [
+    item.supplierId,
+    item.lcscId,
+    other?.['Supplier Part'],
+    other?.['LCSC Part'],
+    propOther?.['Supplier Part'],
+    propOther?.['LCSC Part'],
+  ]) {
     if (typeof c === 'string' && LCSC_ID_RE.test(c.trim())) {
       return normalizeLcscId(c);
     }
@@ -31,26 +65,66 @@ function extractDeviceLcsc(item: Record<string, unknown>): string {
   return '';
 }
 
-function dirVectorFromRotation(rotation: number): { dx: number; dy: number } {
-  const deg = ((Math.round(rotation / 90) * 90) % 360 + 360) % 360;
-  if (deg === 0) return { dx: 1, dy: 0 };
-  if (deg === 90) return { dx: 0, dy: 1 };
-  if (deg === 180) return { dx: -1, dy: 0 };
-  return { dx: 0, dy: -1 };
+function extractSymbolUuid(item: Record<string, unknown>): string {
+  const sym = item.symbol && typeof item.symbol === 'object' ? (item.symbol as Record<string, unknown>) : null;
+  const assoc =
+    item.association && typeof item.association === 'object'
+      ? (item.association as Record<string, unknown>)
+      : null;
+  const assocSym =
+    assoc?.symbol && typeof assoc.symbol === 'object' ? (assoc.symbol as Record<string, unknown>) : null;
+  const other =
+    item.otherProperty && typeof item.otherProperty === 'object'
+      ? (item.otherProperty as Record<string, unknown>)
+      : null;
+  const propOther =
+    item.property &&
+    typeof item.property === 'object' &&
+    (item.property as Record<string, unknown>).otherProperty &&
+    typeof (item.property as Record<string, unknown>).otherProperty === 'object'
+      ? ((item.property as Record<string, unknown>).otherProperty as Record<string, unknown>)
+      : null;
+
+  for (const cand of [
+    item.symbolUuid,
+    sym?.uuid,
+    assoc?.symbolUuid,
+    assocSym?.uuid,
+    other?.['Symbol'],
+    propOther?.['Symbol'],
+  ]) {
+    if (typeof cand === 'string' && cand.trim()) {
+      return cand.trim();
+    }
+  }
+  return '';
 }
 
 async function ensureTargetSchematicPage(
   bridge: EdaBridge,
   targetPage?: string,
-): Promise<{ ok: boolean; pageName?: string; pageUuid?: string; switched?: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  pageName?: string;
+  pageUuid?: string;
+  pageInfo?: Record<string, unknown> | null;
+  switched?: boolean;
+  error?: string;
+}> {
   if (!targetPage || !targetPage.trim()) {
     try {
       const cur = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
         | Record<string, unknown>
         | undefined;
-      return { ok: true, pageName: str(cur?.name), pageUuid: str(cur?.uuid), switched: false };
+      return {
+        ok: true,
+        pageName: str(cur?.name),
+        pageUuid: str(cur?.uuid),
+        pageInfo: cur ?? null,
+        switched: false,
+      };
     } catch {
-      return { ok: true, switched: false };
+      return { ok: true, pageInfo: null, switched: false };
     }
   }
 
@@ -86,10 +160,10 @@ async function ensureTargetSchematicPage(
       /* settle below */
     }
     await new Promise((r) => setTimeout(r, 300));
-    return { ok: true, pageName, pageUuid, switched: true };
+    return { ok: true, pageName, pageUuid, pageInfo: matched, switched: true };
   }
 
-  return { ok: true, pageName, pageUuid, switched: false };
+  return { ok: true, pageName, pageUuid, pageInfo: matched, switched: false };
 }
 
 interface PinLocation {
@@ -119,13 +193,57 @@ async function fetchPinsForPrimitive(
       primitiveId,
       pinNumber: str(p.pinNumber ?? p.number),
       pinName: str(p.pinName ?? p.name),
-      x: typeof p.x === 'number' ? p.x : Number(p.x ?? 0),
-      y: typeof p.y === 'number' ? p.y : Number(p.y ?? 0),
-      rotation: typeof p.rotation === 'number' ? p.rotation : Number(p.rotation ?? 0),
+      x: roundHalf(typeof p.x === 'number' ? p.x : Number(p.x ?? 0)),
+      y: roundHalf(typeof p.y === 'number' ? p.y : Number(p.y ?? 0)),
+      rotation: normalizeRotation90(typeof p.rotation === 'number' ? p.rotation : Number(p.rotation ?? 0)),
     }));
   } catch {
     return [];
   }
+}
+
+function registerPinsInMap(pinMap: Map<string, PinLocation>, pins: PinLocation[]): void {
+  for (const pin of pins) {
+    const des = pin.designator.toUpperCase();
+    if (pin.pinNumber) {
+      pinMap.set(`${des}.${pin.pinNumber}`, pin);
+      pinMap.set(`${des}.${pin.pinNumber.toUpperCase()}`, pin);
+    }
+    if (pin.pinName && !pinMap.has(`${des}.${pin.pinName.toUpperCase()}`)) {
+      pinMap.set(`${des}.${pin.pinName.toUpperCase()}`, pin);
+    }
+  }
+}
+
+function lookupPinInMap(pinMap: Map<string, PinLocation>, spec: string): PinLocation | null {
+  const parsed = parsePinRef(spec);
+  if (!parsed) return null;
+  return (
+    pinMap.get(`${parsed.designator}.${parsed.pin}`) ??
+    pinMap.get(`${parsed.designator}.${parsed.pin.toUpperCase()}`) ??
+    null
+  );
+}
+
+function findLocalPinInGeom(geom: SymbolGeometry | undefined, pinQuery: string) {
+  if (!geom) return undefined;
+  const q = pinQuery.trim();
+  const qUp = q.toUpperCase();
+  return (
+    geom.pins.find((p) => p.pinNumber === q) ??
+    geom.pins.find((p) => p.pinNumber.toUpperCase() === qUp) ??
+    geom.pins.find((p) => p.pinName.toUpperCase() === qUp)
+  );
+}
+
+function findPlacedPin(pins: PinLocation[], pinQuery: string): PinLocation | undefined {
+  const q = pinQuery.trim();
+  const qUp = q.toUpperCase();
+  return (
+    pins.find((p) => p.pinNumber === q) ??
+    pins.find((p) => p.pinNumber.toUpperCase() === qUp) ??
+    pins.find((p) => p.pinName.toUpperCase() === qUp)
+  );
 }
 
 function formatCompactPin(p: PinLocation): string {
@@ -133,17 +251,273 @@ function formatCompactPin(p: PinLocation): string {
   return `${label}@(${p.x},${p.y},${p.rotation}°)`;
 }
 
+function parseCoordEndpoint(spec: string): RouteEndpoint | null {
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(spec);
+  if (!m) return null;
+  return { x: roundHalf(Number(m[1])), y: roundHalf(Number(m[2])), rotation: 0, hasPinDirection: false };
+}
+
+function parsePinRef(spec: string): { designator: string; pin: string } | null {
+  const cleaned = spec.trim();
+  const idx = cleaned.indexOf('.');
+  if (idx <= 0 || idx === cleaned.length - 1) return null;
+  return {
+    designator: cleaned.slice(0, idx).trim().toUpperCase(),
+    pin: cleaned.slice(idx + 1).trim(),
+  };
+}
+
+function inferBBoxesFromPins(
+  cx: number,
+  cy: number,
+  pins: PinLocation[],
+): { bodyBBox: BBox; fullBBox: BBox } {
+  if (pins.length === 0) {
+    const b = { minX: cx - 20, minY: cy - 20, maxX: cx + 20, maxY: cy + 20 };
+    return { bodyBBox: b, fullBBox: b };
+  }
+  const fullXs = pins.map((p) => p.x);
+  const fullYs = pins.map((p) => p.y);
+  const fullBBox: BBox = {
+    minX: Math.min(...fullXs),
+    minY: Math.min(...fullYs),
+    maxX: Math.max(...fullXs),
+    maxY: Math.max(...fullYs),
+  };
+
+  // Shrink along outward pin direction to approximate body
+  const bodyXs: number[] = [];
+  const bodyYs: number[] = [];
+  for (const p of pins) {
+    const v = dirVectorFromRotation(p.rotation);
+    const shrink = pins.length <= 2 ? 10 : 15;
+    bodyXs.push(p.x - v.dx * shrink);
+    bodyYs.push(p.y - v.dy * shrink);
+  }
+  const minX = Math.min(...bodyXs);
+  const maxX = Math.max(...bodyXs);
+  const minY = Math.min(...bodyYs);
+  const maxY = Math.max(...bodyYs);
+  const bodyBBox: BBox = {
+    minX: minX === maxX ? minX - 8 : minX,
+    minY: minY === maxY ? minY - 8 : minY,
+    maxX: minX === maxX ? maxX + 8 : maxX,
+    maxY: minY === maxY ? maxY + 8 : maxY,
+  };
+  return { bodyBBox, fullBBox };
+}
+
+interface ResolvedDeviceInfo {
+  uuid: string;
+  libraryUuid: string;
+  symbolUuid?: string;
+  name?: string;
+  geometry?: SymbolGeometry;
+}
+
+async function resolveDevicesAndGeometries(
+  bridge: EdaBridge,
+  specs: Array<{ lcsc?: string; eda_device_uuid?: string; library_uuid?: string; sub_part?: string }>,
+): Promise<{
+  byLcsc: Map<string, ResolvedDeviceInfo>;
+  byDeviceUuid: Map<string, ResolvedDeviceInfo>;
+}> {
+  const byLcsc = new Map<string, ResolvedDeviceInfo>();
+  const byDeviceUuid = new Map<string, ResolvedDeviceInfo>();
+
+  const lcscIds = Array.from(
+    new Set(
+      specs
+        .map((s) => (s.lcsc ? normalizeLcscId(s.lcsc) : ''))
+        .filter((c) => LCSC_ID_RE.test(c)),
+    ),
+  );
+
+  if (lcscIds.length > 0) {
+    try {
+      const found = (await bridge.callEda('lib_Device.getByLcscIds', [lcscIds], 10000)) as
+        | Array<Record<string, unknown>>
+        | undefined;
+      if (Array.isArray(found)) {
+        for (const item of found) {
+          const code = extractDeviceLcsc(item);
+          const uuid = str(item.uuid);
+          const libraryUuid = str(item.libraryUuid) || LCSC_SYSTEM_LIBRARY_UUID;
+          const symbolUuid = extractSymbolUuid(item) || undefined;
+          if (code && uuid) {
+            const info: ResolvedDeviceInfo = { uuid, libraryUuid, symbolUuid, name: str(item.name) };
+            byLcsc.set(code, info);
+            byDeviceUuid.set(uuid, info);
+          }
+        }
+      }
+    } catch {
+      // Per-component errors handled later
+    }
+  }
+
+  // Resolve symbolUuid for specs specified solely via eda_device_uuid
+  const directDevLookups: Array<{ uuid: string; libraryUuid: string }> = [];
+  for (const s of specs) {
+    const devUuid = s.eda_device_uuid?.trim();
+    if (!devUuid || byDeviceUuid.has(devUuid)) continue;
+    directDevLookups.push({
+      uuid: devUuid,
+      libraryUuid: s.library_uuid?.trim() || LCSC_SYSTEM_LIBRARY_UUID,
+    });
+  }
+  await Promise.all(
+    directDevLookups.map(async (d) => {
+      try {
+        const item = (await bridge.callEda('lib_Device.get', [d.uuid, d.libraryUuid], 6000)) as
+          | Record<string, unknown>
+          | undefined;
+        const symbolUuid = item ? extractSymbolUuid(item) || undefined : undefined;
+        byDeviceUuid.set(d.uuid, {
+          uuid: d.uuid,
+          libraryUuid: d.libraryUuid,
+          symbolUuid,
+          name: item ? str(item.name) : undefined,
+        });
+      } catch {
+        byDeviceUuid.set(d.uuid, { uuid: d.uuid, libraryUuid: d.libraryUuid });
+      }
+    }),
+  );
+
+  // Fetch symbol geometries in parallel (cached in edaGeometry)
+  const uniqueInfos = new Set<ResolvedDeviceInfo>([...byLcsc.values(), ...byDeviceUuid.values()]);
+  await Promise.all(
+    Array.from(uniqueInfos).map(async (info) => {
+      if (!info.symbolUuid) return;
+      info.geometry = await getSymbolGeometry(bridge, info.symbolUuid, info.libraryUuid);
+    }),
+  );
+
+  return { byLcsc, byDeviceUuid };
+}
+
+/**
+ * Collect obstacles (bodyBBox + fullBBox) and all pin locations for all placed parts on the current page.
+ */
+async function collectPageGeometryContext(
+  bridge: EdaBridge,
+  rawCompsInput?: Array<Record<string, unknown>>,
+): Promise<{
+  rawComps: Array<Record<string, unknown>>;
+  obstacles: PlacedObstacle[];
+  pinMap: Map<string, PinLocation>;
+  allPins: PinLocation[];
+}> {
+  const rawComps =
+    rawCompsInput ??
+    (((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000)) as
+      | Array<Record<string, unknown>>
+      | undefined) ??
+      []);
+  const comps = Array.isArray(rawComps) ? rawComps : [];
+  const partComps = comps.filter((c) => str(c.componentType) === 'part');
+
+  const pinMap = new Map<string, PinLocation>();
+  const allPins: PinLocation[] = [];
+  const obstacles: PlacedObstacle[] = [];
+
+  // Resolve symbol geometries via LCSC batch lookup where available (fast & cached)
+  const lcscList = Array.from(
+    new Set(partComps.map((c) => extractDeviceLcsc(c)).filter((id) => LCSC_ID_RE.test(id))),
+  );
+  const geomByLcsc = new Map<string, SymbolGeometry>();
+  if (lcscList.length > 0) {
+    try {
+      const found = (await bridge.callEda('lib_Device.getByLcscIds', [lcscList], 8000)) as
+        | Array<Record<string, unknown>>
+        | undefined;
+      if (Array.isArray(found)) {
+        await Promise.all(
+          found.map(async (item) => {
+            const code = extractDeviceLcsc(item);
+            const symUuid = extractSymbolUuid(item);
+            const libUuid = str(item.libraryUuid) || LCSC_SYSTEM_LIBRARY_UUID;
+            if (code && symUuid) {
+              const g = await getSymbolGeometry(bridge, symUuid, libUuid);
+              if (g) geomByLcsc.set(code, g);
+            }
+          }),
+        );
+      }
+    } catch {
+      // Non-fatal: fallback to pin-derived bbox
+    }
+  }
+
+  await Promise.all(
+    partComps.map(async (c) => {
+      const pid = str(c.primitiveId);
+      const des = str(c.designator) || pid;
+      const cx = roundHalf(Number(c.x ?? 0));
+      const cy = roundHalf(Number(c.y ?? 0));
+      const rot = normalizeRotation90(Number(c.rotation ?? 0));
+      const mirror = Boolean(c.mirror);
+      const pins = await fetchPinsForPrimitive(bridge, pid, des);
+      registerPinsInMap(pinMap, pins);
+      for (const p of pins) allPins.push(p);
+
+      const lcsc = extractDeviceLcsc(c);
+      const geom = lcsc ? geomByLcsc.get(lcsc) : undefined;
+      let bodyBBox: BBox;
+      let fullBBox: BBox;
+      if (geom) {
+        bodyBBox = transformLocalBBox(geom.bodyBBox, cx, cy, rot, mirror);
+        fullBBox = transformLocalBBox(geom.fullBBox, cx, cy, rot, mirror);
+      } else {
+        const inferred = inferBBoxesFromPins(cx, cy, pins);
+        bodyBBox = inferred.bodyBBox;
+        fullBBox = inferred.fullBBox;
+      }
+
+      obstacles.push({
+        ref: des,
+        primitiveId: pid,
+        x: cx,
+        y: cy,
+        rotation: rot,
+        mirror,
+        bodyBBox,
+        fullBBox,
+        pinCount: pins.length,
+      });
+    }),
+  );
+
+  return { rawComps: comps, obstacles, pinMap, allPins };
+}
+
 // ============================================================================
-// 1. eda_sch_place: Place components + optional region box + notes + read back pins
+// 1. eda_sch_place: Preview geometry OR place components (absolute / pin-aligned)
+//    + auto-fit region box + notes + collision/safe-area diagnostics
 // ============================================================================
+
+export interface PinAlignSpec {
+  /** Which pin on the component being placed (pin number or pin name, e.g. "2", "1", "A") */
+  my_pin: string;
+  /** Target anchor pin on an already-placed or earlier-in-batch component (e.g. "U1.12") */
+  to: string;
+  /** Distance to step outward along the target pin's direction (10-mil units, e.g. 50 or 60) */
+  gap?: number;
+  /** Additional X offset from the target pin (10-mil units) */
+  offset_x?: number;
+  /** Additional Y offset from the target pin (10-mil units) */
+  offset_y?: number;
+}
 
 export interface PlaceComponentInput {
   ref: string;
   lcsc?: string;
   eda_device_uuid?: string;
   library_uuid?: string;
-  x: number;
-  y: number;
+  x?: number;
+  y?: number;
+  align?: PinAlignSpec;
   rotation?: number;
   mirror?: boolean;
   value?: string;
@@ -154,16 +528,32 @@ export interface PlaceComponentInput {
 
 export interface PlaceSchematicInput {
   target_page?: string;
+  /** When true, resolves and returns sheet safe area + each component's symbol dimensions/pin sides WITHOUT modifying the canvas */
+  preview_only?: boolean;
   components?: PlaceComponentInput[];
   region_box?: {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    auto_fit?: boolean;
+    margin?: number;
     title?: string;
     color?: string;
   };
   notes?: Array<{ x: number; y: number; text: string; color?: string }>;
+}
+
+export interface PlacedItemResult {
+  ref: string;
+  lcsc?: string;
+  primitive_id: string;
+  x: number;
+  y: number;
+  rotation: number;
+  dnp?: boolean;
+  bbox?: [number, number, number, number];
+  pins: string[];
 }
 
 export async function placeSchematicComponents(
@@ -176,71 +566,159 @@ export async function placeSchematicComponents(
   }
 
   const comps = Array.isArray(input.components) ? input.components : [];
-  const lcscToResolve = Array.from(
-    new Set(
-      comps
-        .map((c) => (c.lcsc ? normalizeLcscId(c.lcsc) : ''))
-        .filter((code) => LCSC_ID_RE.test(code)),
-    ),
-  );
+  const { byLcsc, byDeviceUuid } = await resolveDevicesAndGeometries(bridge, comps);
 
-  const deviceByLcsc = new Map<string, { uuid: string; libraryUuid: string; name?: string }>();
-  if (lcscToResolve.length > 0) {
-    try {
-      const found = (await bridge.callEda('lib_Device.getByLcscIds', [lcscToResolve], 10000)) as
-        | Array<Record<string, unknown>>
-        | undefined;
-      if (Array.isArray(found)) {
-        for (const item of found) {
-          const code = extractDeviceLcsc(item);
-          const uuid = str(item.uuid);
-          const libraryUuid = str(item.libraryUuid) || LCSC_SYSTEM_LIBRARY_UUID;
-          if (code && uuid) {
-            deviceByLcsc.set(code, { uuid, libraryUuid, name: str(item.name) });
-          }
-        }
+  const lookupDevice = (spec: PlaceComponentInput): ResolvedDeviceInfo | undefined => {
+    const lcsc = spec.lcsc ? normalizeLcscId(spec.lcsc) : undefined;
+    if (lcsc && byLcsc.has(lcsc)) return byLcsc.get(lcsc);
+    if (spec.eda_device_uuid?.trim() && byDeviceUuid.has(spec.eda_device_uuid.trim())) {
+      return byDeviceUuid.get(spec.eda_device_uuid.trim());
+    }
+    return undefined;
+  };
+
+  // --- Preview-only mode: return canvas safe area + symbol geometry without writing canvas ---
+  if (input.preview_only) {
+    const rawComps = ((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
+      | Array<Record<string, unknown>>
+      | undefined) ?? [];
+    const safeArea = computeSheetSafeArea(Array.isArray(rawComps) ? rawComps : [], pageCheck.pageInfo);
+    const errors: string[] = [];
+    const previews: Array<{
+      ref: string;
+      lcsc?: string;
+      eda_device_uuid?: string;
+      geometry?: CompactSymbolGeometrySummary;
+    }> = [];
+
+    for (const spec of comps) {
+      const ref = str(spec.ref);
+      const lcsc = spec.lcsc ? normalizeLcscId(spec.lcsc) : undefined;
+      const dev = lookupDevice(spec);
+      if (!dev) {
+        errors.push(`${ref || '(未命名)'}: 无法解析器件（lcsc=${lcsc ?? '无'}）`);
+        continue;
       }
-    } catch {
-      // Per-component errors will be reported cleanly below
+      let geom = dev.geometry;
+      if (spec.sub_part && dev.symbolUuid) {
+        geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
+      }
+      previews.push({
+        ref: ref || dev.name || dev.uuid,
+        ...(lcsc ? { lcsc } : {}),
+        eda_device_uuid: dev.uuid,
+        ...(geom ? { geometry: formatCompactSymbolSummary(geom) } : {}),
+      });
+    }
+
+    return {
+      ok: errors.length === 0 || previews.length > 0,
+      preview_only: true,
+      page: pageCheck.pageName || undefined,
+      canvas: safeArea,
+      symbols: previews,
+      ...(errors.length > 0 ? { errors } : {}),
+      tip: '建议两段式摆放：1) 先按信号流从左到右在 recommended_main_area 内摆主干 IC/连接器（大器件外缘净空 >= 100~140）；2) 再用 align:{my_pin,to,gap} 精准对齐挂外围阻容感（对地去耦电容按 rotate_hint 竖放）。',
+    };
+  }
+
+  // --- Placement mode ---
+  // Identify which designators are referenced by `align.to` so we only pre-fetch needed existing pins
+  const alignTargetRefs = new Set<string>();
+  for (const s of comps) {
+    if (s.align?.to) {
+      const parsed = parsePinRef(s.align.to);
+      if (parsed) alignTargetRefs.add(parsed.designator);
     }
   }
 
-  const placed: Array<{
-    ref: string;
-    lcsc?: string;
-    primitive_id: string;
-    x: number;
-    y: number;
-    rotation: number;
-    dnp?: boolean;
-    pins: string[];
-  }> = [];
+  const sessionPinMap = new Map<string, PinLocation>();
+  if (alignTargetRefs.size > 0) {
+    const existingComps = ((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
+      | Array<Record<string, unknown>>
+      | undefined) ?? [];
+    const matched = (Array.isArray(existingComps) ? existingComps : []).filter(
+      (c) =>
+        str(c.componentType) === 'part' &&
+        alignTargetRefs.has(str(c.designator).toUpperCase()),
+    );
+    await Promise.all(
+      matched.map(async (c) => {
+        const pins = await fetchPinsForPrimitive(bridge, str(c.primitiveId), str(c.designator));
+        registerPinsInMap(sessionPinMap, pins);
+      }),
+    );
+  }
+
+  const placed: PlacedItemResult[] = [];
+  const placedPinCache = new Map<string, PinLocation[]>();
+  const placedGeomMap = new Map<string, SymbolGeometry>();
+  const placedMetaMap = new Map<string, { x: number; y: number; rotation: number; mirror: boolean }>();
   const errors: string[] = [];
 
   for (const spec of comps) {
     const ref = str(spec.ref);
     const lcsc = spec.lcsc ? normalizeLcscId(spec.lcsc) : undefined;
-    const x = snapGrid(spec.x);
-    const y = snapGrid(spec.y);
-    const rotation = typeof spec.rotation === 'number' ? spec.rotation : 0;
+    const rotation = normalizeRotation90(typeof spec.rotation === 'number' ? spec.rotation : 0);
     const mirror = Boolean(spec.mirror);
     const dnp = Boolean(spec.dnp);
     const addIntoBom = !dnp;
     const addIntoPcb = spec.add_into_pcb !== false;
 
-    let devRef: { uuid: string; libraryUuid: string } | null = null;
-    if (lcsc && deviceByLcsc.has(lcsc)) {
-      const hit = deviceByLcsc.get(lcsc)!;
-      devRef = { uuid: hit.uuid, libraryUuid: hit.libraryUuid };
-    } else if (spec.eda_device_uuid?.trim()) {
-      devRef = {
-        uuid: spec.eda_device_uuid.trim(),
-        libraryUuid: spec.library_uuid?.trim() || LCSC_SYSTEM_LIBRARY_UUID,
-      };
+    const dev = lookupDevice(spec);
+    if (!dev) {
+      errors.push(
+        `${ref || '(未命名)'}: 无法解析器件（lcsc=${lcsc ?? '无'}, eda_device_uuid=${spec.eda_device_uuid ?? '无'}）`,
+      );
+      continue;
     }
 
-    if (!devRef) {
-      errors.push(`${ref || '(未命名)'}: 无法解析器件（lcsc=${lcsc ?? '无'}, eda_device_uuid=${spec.eda_device_uuid ?? '无'}）`);
+    let geom = dev.geometry;
+    if (spec.sub_part && dev.symbolUuid) {
+      geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
+    }
+
+    let x: number;
+    let y: number;
+    let desiredAlignPin: { myPin: string; x: number; y: number } | undefined;
+
+    if (spec.align) {
+      const targetPin = lookupPinInMap(sessionPinMap, spec.align.to);
+      if (!targetPin) {
+        errors.push(
+          `${ref || lcsc}: align.to "${spec.align.to}" 未找到目标引脚（请确保目标器件已摆在画布上或位于本批次更靠前位置）`,
+        );
+        continue;
+      }
+      const vec = dirVectorFromRotation(targetPin.rotation);
+      const gap = typeof spec.align.gap === 'number' && Number.isFinite(spec.align.gap) ? spec.align.gap : 0;
+      const ox =
+        typeof spec.align.offset_x === 'number' && Number.isFinite(spec.align.offset_x)
+          ? spec.align.offset_x
+          : 0;
+      const oy =
+        typeof spec.align.offset_y === 'number' && Number.isFinite(spec.align.offset_y)
+          ? spec.align.offset_y
+          : 0;
+      const desiredX = roundHalf(targetPin.x + vec.dx * gap + ox);
+      const desiredY = roundHalf(targetPin.y + vec.dy * gap + oy);
+      desiredAlignPin = { myPin: spec.align.my_pin, x: desiredX, y: desiredY };
+
+      const localPin = findLocalPinInGeom(geom, spec.align.my_pin);
+      if (localPin) {
+        const solved = solveOriginForPinAlign(localPin.x, localPin.y, desiredX, desiredY, rotation, mirror);
+        x = solved.x;
+        y = solved.y;
+      } else {
+        // Fallback: place at desired point, then closed-loop pin readback corrects exact offset
+        x = desiredX;
+        y = desiredY;
+      }
+    } else if (typeof spec.x === 'number' && typeof spec.y === 'number') {
+      x = snapGrid(spec.x, 5);
+      y = snapGrid(spec.y, 5);
+    } else {
+      errors.push(`${ref || lcsc}: 必须提供坐标 (x, y) 或对齐参数 align`);
       continue;
     }
 
@@ -248,7 +726,7 @@ export async function placeSchematicComponents(
       const created = (await bridge.callEda(
         'sch_PrimitiveComponent.create',
         [
-          devRef,
+          { uuid: dev.uuid, libraryUuid: dev.libraryUuid },
           x,
           y,
           spec.sub_part || undefined,
@@ -266,7 +744,9 @@ export async function placeSchematicComponents(
         continue;
       }
 
-      // Set designator and optional value override in separate calls to avoid EasyEDA cmdKey quirk
+      const finalRef = ref || str(created?.designator) || pid;
+
+      // Separate modify calls for designator & Value to avoid EasyEDA cmdKey quirk
       if (ref) {
         await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { designator: ref }], 8000);
       }
@@ -278,12 +758,39 @@ export async function placeSchematicComponents(
             8000,
           );
         } catch {
-          // Non-fatal: some connectors/ICs do not expose editable Value attribute
+          // Non-fatal
         }
       }
 
+      // Immediately read back pins if this component used `align` (closed-loop 0-error check)
+      // OR if a subsequent component in this batch aligns to this component.
+      const needsImmediatePins = Boolean(desiredAlignPin) || alignTargetRefs.has(finalRef.toUpperCase());
+      if (needsImmediatePins) {
+        let actualPins = await fetchPinsForPrimitive(bridge, pid, finalRef);
+        if (desiredAlignPin) {
+          const hit = findPlacedPin(actualPins, desiredAlignPin.myPin);
+          if (hit) {
+            const dx = roundHalf(desiredAlignPin.x - hit.x);
+            const dy = roundHalf(desiredAlignPin.y - hit.y);
+            if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+              x = roundHalf(x + dx);
+              y = roundHalf(y + dy);
+              await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { x, y }], 8000);
+              actualPins = await fetchPinsForPrimitive(bridge, pid, finalRef);
+            }
+          } else {
+            errors.push(`${finalRef}: align.my_pin "${desiredAlignPin.myPin}" 未匹配到实际引脚，已按近似坐标放置`);
+          }
+        }
+        placedPinCache.set(pid, actualPins);
+        registerPinsInMap(sessionPinMap, actualPins);
+      }
+
+      if (geom) placedGeomMap.set(pid, geom);
+      placedMetaMap.set(pid, { x, y, rotation, mirror });
+
       placed.push({
-        ref: ref || str(created?.designator) || pid,
+        ref: finalRef,
         ...(lcsc ? { lcsc } : {}),
         primitive_id: pid,
         x,
@@ -297,58 +804,103 @@ export async function placeSchematicComponents(
     }
   }
 
-  // Batch-read pins in parallel after placement to cut total latency in half
+  // Batch-read remaining pins in parallel
   await Promise.all(
     placed.map(async (item) => {
-      const pins = await fetchPinsForPrimitive(bridge, item.primitive_id, item.ref);
+      const pins =
+        placedPinCache.get(item.primitive_id) ??
+        (await fetchPinsForPrimitive(bridge, item.primitive_id, item.ref));
+      placedPinCache.set(item.primitive_id, pins);
       item.pins = pins.map(formatCompactPin);
+
+      const geom = placedGeomMap.get(item.primitive_id);
+      const meta = placedMetaMap.get(item.primitive_id);
+      const box =
+        geom && meta
+          ? transformLocalBBox(geom.fullBBox, meta.x, meta.y, meta.rotation, meta.mirror)
+          : inferBBoxesFromPins(item.x, item.y, pins).fullBBox;
+      item.bbox = [box.minX, box.minY, box.maxX, box.maxY];
     }),
   );
 
+  // Draw optional region box (supports explicit coords OR auto_fit around placed parts)
   let regionRectId: string | undefined;
   let regionTitleId: string | undefined;
   if (input.region_box) {
     const rb = input.region_box;
-    const rx = snapGrid(rb.x);
-    const ry = snapGrid(rb.y);
-    const rw = Math.max(40, snapGrid(rb.width));
-    const rh = Math.max(40, snapGrid(rb.height));
-    try {
-      const rect = (await bridge.callEda(
-        'sch_PrimitiveRectangle.create',
-        [rx, ry, rw, rh, 0, 0, rb.color || '#2563EB', '', 1, 1],
-        8000,
-      )) as Record<string, unknown> | undefined;
-      regionRectId = str(rect?.primitiveId) || undefined;
-      if (rb.title?.trim()) {
-        const txt = (await bridge.callEda(
-          'sch_PrimitiveText.create',
-          [rx + 10, ry + 15, rb.title.trim(), 0, rb.color || '#2563EB', null, 12, true],
+    let rx: number | undefined = typeof rb.x === 'number' ? snapGrid(rb.x, 5) : undefined;
+    let ry: number | undefined = typeof rb.y === 'number' ? snapGrid(rb.y, 5) : undefined;
+    let rw: number | undefined = typeof rb.width === 'number' ? Math.max(40, snapGrid(rb.width, 5)) : undefined;
+    let rh: number | undefined = typeof rb.height === 'number' ? Math.max(40, snapGrid(rb.height, 5)) : undefined;
+
+    if (rb.auto_fit || rx === undefined || ry === undefined || rw === undefined || rh === undefined) {
+      const placedBoxes: BBox[] = placed
+        .map((p) => (p.bbox ? { minX: p.bbox[0], minY: p.bbox[1], maxX: p.bbox[2], maxY: p.bbox[3] } : null))
+        .filter((b): b is BBox => b !== null);
+      const union = mergeBBoxes(placedBoxes);
+      if (union) {
+        const margin = typeof rb.margin === 'number' && Number.isFinite(rb.margin) ? Math.max(20, rb.margin) : 60;
+        rx = snapGrid(union.minX - margin, 10);
+        ry = snapGrid(union.maxY + margin, 10); // EasyEDA sch_PrimitiveRectangle expects topLeftY (maxY)
+        rw = Math.max(80, snapGrid(union.maxX - union.minX + margin * 2, 10));
+        rh = Math.max(80, snapGrid(union.maxY - union.minY + margin * 2, 10));
+      }
+    }
+
+    if (rx !== undefined && ry !== undefined && rw !== undefined && rh !== undefined) {
+      try {
+        const rect = (await bridge.callEda(
+          'sch_PrimitiveRectangle.create',
+          [rx, ry, rw, rh, 0, 0, rb.color || '#2563EB', 'none', 1, 1],
           8000,
         )) as Record<string, unknown> | undefined;
-        regionTitleId = str(txt?.primitiveId) || undefined;
+        regionRectId = str(rect?.primitiveId) || undefined;
+        if (rb.title?.trim()) {
+          const txt = (await bridge.callEda(
+            'sch_PrimitiveText.create',
+            [rx + 10, ry + 12, rb.title.trim(), 0, rb.color || '#2563EB', null, 12, true],
+            8000,
+          )) as Record<string, unknown> | undefined;
+          regionTitleId = str(txt?.primitiveId) || undefined;
+        }
+      } catch (err) {
+        errors.push(`region_box: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err) {
-      errors.push(`region_box: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   const noteIds: string[] = [];
+  const placedNotes: Array<{ x: number; y: number; text: string }> = [];
   if (Array.isArray(input.notes)) {
     for (const n of input.notes) {
       if (!n.text?.trim()) continue;
+      const nx = snapGrid(n.x, 5);
+      const ny = snapGrid(n.y, 5);
       try {
         const txt = (await bridge.callEda(
           'sch_PrimitiveText.create',
-          [snapGrid(n.x), snapGrid(n.y), n.text.trim(), 0, n.color || null],
+          [nx, ny, n.text.trim(), 0, n.color || null],
           8000,
         )) as Record<string, unknown> | undefined;
         const tid = str(txt?.primitiveId);
         if (tid) noteIds.push(tid);
+        placedNotes.push({ x: nx, y: ny, text: n.text.trim() });
       } catch (err) {
         errors.push(`note "${n.text.slice(0, 20)}": ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+  }
+
+  // Run lightweight layout collision & sheet-boundary check on the updated page
+  let layoutWarnings: string[] = [];
+  let safeArea = undefined;
+  try {
+    const pageCtx = await collectPageGeometryContext(bridge);
+    safeArea = computeSheetSafeArea(pageCtx.rawComps, pageCheck.pageInfo);
+    const focusRefs = new Set(placed.map((p) => p.ref));
+    layoutWarnings = analyzeLayoutCollisions(pageCtx.obstacles, safeArea, placedNotes, focusRefs);
+  } catch {
+    // Non-fatal
   }
 
   clearNetlistCache();
@@ -361,12 +913,13 @@ export async function placeSchematicComponents(
     ...(regionRectId ? { region_rect_id: regionRectId } : {}),
     ...(regionTitleId ? { region_title_id: regionTitleId } : {}),
     ...(noteIds.length > 0 ? { note_ids: noteIds } : {}),
+    ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
 }
 
 // ============================================================================
-// 2. eda_sch_connect: Declarative pin-to-pin wires, power/GND/net flags & net ports
+// 2. eda_sch_connect: Obstacle-aware orthogonal wires + multi-pin bus trunk flags/ports
 // ============================================================================
 
 export interface WireSpecInput {
@@ -377,7 +930,10 @@ export interface WireSpecInput {
 }
 
 export interface FlagSpecInput {
-  pin: string;
+  /** Single pin ref, e.g. 'U1.2' */
+  pin?: string;
+  /** Multiple pins to bus-trunk together with ONE shared Power/GND/NET symbol, e.g. ['J1.1','J1.2','J1.3','J1.4','J1.B1A12'] */
+  pins?: string[];
   net: string;
   type?: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET';
   stub?: number;
@@ -385,7 +941,10 @@ export interface FlagSpecInput {
 }
 
 export interface PortSpecInput {
-  pin: string;
+  /** Single pin ref */
+  pin?: string;
+  /** Multiple pins sharing one trunk & port */
+  pins?: string[];
   net: string;
   dir?: 'IN' | 'OUT' | 'BI';
   stub?: number;
@@ -415,86 +974,38 @@ function inferFlagType(net: string, explicit?: FlagSpecInput['type']): 'VCC' | '
   return 'NET';
 }
 
-function parseCoordEndpoint(spec: string): { x: number; y: number; rotation: number } | null {
-  const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(spec);
-  if (!m) return null;
-  return { x: snapGrid(Number(m[1])), y: snapGrid(Number(m[2])), rotation: 0 };
+function flagIdentFromKind(kind: 'VCC' | 'GND' | 'AGND' | 'PGND'): 'Power' | 'Ground' | 'AnalogGround' | 'ProtectGround' {
+  if (kind === 'AGND') return 'AnalogGround';
+  if (kind === 'PGND') return 'ProtectGround';
+  if (kind === 'GND') return 'Ground';
+  return 'Power';
 }
 
-function parsePinRef(spec: string): { designator: string; pin: string } | null {
-  const cleaned = spec.trim();
-  const idx = cleaned.indexOf('.');
-  if (idx <= 0 || idx === cleaned.length - 1) return null;
-  return {
-    designator: cleaned.slice(0, idx).trim().toUpperCase(),
-    pin: cleaned.slice(idx + 1).trim(),
-  };
-}
-
-function buildOrthogonalLine(
-  p1: { x: number; y: number; rotation: number },
-  p2: { x: number; y: number; rotation: number },
-  style?: 'L_HV' | 'L_VH' | 'direct',
-): number[] | number[][] {
-  if (p1.x === p2.x || p1.y === p2.y || style === 'direct') {
-    return [p1.x, p1.y, p2.x, p2.y];
+function smartFlagRotation(
+  kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+  pinRotation: number,
+  explicit?: number,
+): number {
+  if (typeof explicit === 'number' && Number.isFinite(explicit)) {
+    return normalizeRotation90(explicit);
   }
-  // Choose natural initial heading along pin1 orientation unless overridden
-  const preferHorizontalFirst =
-    style === 'L_HV'
-      ? true
-      : style === 'L_VH'
-        ? false
-        : dirVectorFromRotation(p1.rotation).dx !== 0;
-
-  if (preferHorizontalFirst) {
-    return [
-      [p1.x, p1.y, p2.x, p1.y],
-      [p2.x, p1.y, p2.x, p2.y],
-    ];
+  const deg = normalizeRotation90(pinRotation);
+  // Power defaults to pointing UP (0°); Ground defaults to pointing DOWN (0°).
+  if (kind === 'VCC') {
+    return deg === 270 ? 180 : 0; // flip down only if pin exits downward
   }
-  return [
-    [p1.x, p1.y, p1.x, p2.y],
-    [p1.x, p2.y, p2.x, p2.y],
-  ];
+  return deg === 90 ? 180 : 0; // Ground: flip up only if pin exits upward
 }
 
-async function buildPinLookup(
-  bridge: EdaBridge,
-  wantedDesignators: Set<string>,
-): Promise<Map<string, PinLocation>> {
-  const pinMap = new Map<string, PinLocation>();
-  if (wantedDesignators.size === 0) return pinMap;
-
-  const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000)) as
-    | Array<Record<string, unknown>>
-    | undefined;
-  const comps = Array.isArray(rawComps) ? rawComps : [];
-
-  const matchedComps = comps.filter(
-    (c) =>
-      str(c.componentType) === 'part' &&
-      wantedDesignators.has(str(c.designator).toUpperCase()),
-  );
-
-  await Promise.all(
-    matchedComps.map(async (c) => {
-      const pid = str(c.primitiveId);
-      const des = str(c.designator).toUpperCase();
-      const pins = await fetchPinsForPrimitive(bridge, pid, des);
-      for (const pin of pins) {
-        if (pin.pinNumber) {
-          pinMap.set(`${des}.${pin.pinNumber}`, pin);
-          pinMap.set(`${des}.${pin.pinNumber.toUpperCase()}`, pin);
-        }
-        if (pin.pinName && !pinMap.has(`${des}.${pin.pinName.toUpperCase()}`)) {
-          pinMap.set(`${des}.${pin.pinName.toUpperCase()}`, pin);
-        }
-      }
-    }),
-  );
-
-  return pinMap;
+function smartPortRotation(pinRotation: number, explicit?: number): number {
+  if (typeof explicit === 'number' && Number.isFinite(explicit)) {
+    return normalizeRotation90(explicit);
+  }
+  const vec = dirVectorFromRotation(pinRotation);
+  if (vec.dx < 0) return 180;
+  if (vec.dy > 0) return 90;
+  if (vec.dy < 0) return 270;
+  return 0;
 }
 
 export async function connectSchematicNets(
@@ -510,33 +1021,16 @@ export async function connectSchematicNets(
   const flags = Array.isArray(input.flags) ? input.flags : [];
   const ports = Array.isArray(input.ports) ? input.ports : [];
 
-  // Collect all referenced designators so we only query pins for needed parts
-  const wantedDes = new Set<string>();
-  const addRef = (s: string) => {
-    const parsed = parsePinRef(s);
-    if (parsed) wantedDes.add(parsed.designator);
-  };
-  for (const w of wires) {
-    addRef(w.from);
-    addRef(w.to);
-  }
-  for (const f of flags) addRef(f.pin);
-  for (const p of ports) addRef(p.pin);
+  // Collect full page geometry + pin lookup ONCE for both endpoint resolution & obstacle avoidance
+  const pageCtx = await collectPageGeometryContext(bridge);
+  const { pinMap, obstacles, allPins } = pageCtx;
 
-  const pinMap = await buildPinLookup(bridge, wantedDes);
-
-  const resolveEndpoint = (
-    spec: string,
-  ): { x: number; y: number; rotation: number } | null => {
+  const resolveEndpoint = (spec: string): RouteEndpoint | null => {
     const coord = parseCoordEndpoint(spec);
     if (coord) return coord;
-    const parsed = parsePinRef(spec);
-    if (!parsed) return null;
-    const exact =
-      pinMap.get(`${parsed.designator}.${parsed.pin}`) ??
-      pinMap.get(`${parsed.designator}.${parsed.pin.toUpperCase()}`);
-    if (!exact) return null;
-    return { x: exact.x, y: exact.y, rotation: exact.rotation };
+    const hit = lookupPinInMap(pinMap, spec);
+    if (!hit) return null;
+    return { x: hit.x, y: hit.y, rotation: hit.rotation, hasPinDirection: true };
   };
 
   const wireIds: string[] = [];
@@ -544,7 +1038,55 @@ export async function connectSchematicNets(
   const portIds: string[] = [];
   const errors: string[] = [];
 
-  // 1. Pin-to-pin wires
+  const createWireSeg = async (line: number[] | number[][], net?: string) => {
+    const res = (await bridge.callEda(
+      'sch_PrimitiveWire.create',
+      net?.trim() ? [line, net.trim()] : [line],
+      8000,
+    )) as Record<string, unknown> | undefined;
+    const wid = str(res?.primitiveId);
+    if (wid) wireIds.push(wid);
+  };
+
+  // Track placed flag tip coordinates to avoid stacking adjacent horizontal flags on top of each other
+  const usedFlagTips: Point2D[] = [];
+
+  const createFlagAt = async (
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+    net: string,
+    fx: number,
+    fy: number,
+    rot: number,
+  ) => {
+    const fRes = (await bridge.callEda(
+      'sch_PrimitiveComponent.createNetFlag',
+      [flagIdentFromKind(kind), net, roundHalf(fx), roundHalf(fy), rot, false],
+      8000,
+    )) as Record<string, unknown> | undefined;
+    const fid = str(fRes?.primitiveId);
+    if (fid) flagIds.push(fid);
+    usedFlagTips.push({ x: roundHalf(fx), y: roundHalf(fy) });
+  };
+
+  const createPortAt = async (
+    dir: 'IN' | 'OUT' | 'BI',
+    net: string,
+    px: number,
+    py: number,
+    rot: number,
+  ) => {
+    const pRes = (await bridge.callEda(
+      'sch_PrimitiveComponent.createNetPort',
+      [dir, net, roundHalf(px), roundHalf(py), rot, false],
+      8000,
+    )) as Record<string, unknown> | undefined;
+    const pid = str(pRes?.primitiveId);
+    if (pid) portIds.push(pid);
+    usedFlagTips.push({ x: roundHalf(px), y: roundHalf(py) });
+  };
+
+  // 1. Obstacle-aware orthogonal pin-to-pin wires
+  const allPinPoints: Point2D[] = allPins.map((p) => ({ x: p.x, y: p.y }));
   for (const w of wires) {
     const p1 = resolveEndpoint(w.from);
     const p2 = resolveEndpoint(w.to);
@@ -556,127 +1098,290 @@ export async function connectSchematicNets(
       errors.push(`wire ${w.from} -> ${w.to}: 未找到终点 "${w.to}"`);
       continue;
     }
+
+    // Pad component body obstacles slightly (+4) so wires stay clear of outlines unless pad swallows p1/p2
+    const bodyObstacles: BBox[] = obstacles.map((obs) => {
+      const padded = expandBBox(obs.bodyBBox, 4);
+      const containsEp =
+        (p1.x >= padded.minX && p1.x <= padded.maxX && p1.y >= padded.minY && p1.y <= padded.maxY) ||
+        (p2.x >= padded.minX && p2.x <= padded.maxX && p2.y >= padded.minY && p2.y <= padded.maxY);
+      return containsEp ? obs.bodyBBox : padded;
+    });
+
     try {
-      const line = buildOrthogonalLine(p1, p2, w.style);
-      const res = (await bridge.callEda(
-        'sch_PrimitiveWire.create',
-        w.net?.trim() ? [line, w.net.trim()] : [line],
-        8000,
-      )) as Record<string, unknown> | undefined;
-      const wid = str(res?.primitiveId);
-      if (wid) wireIds.push(wid);
+      const line = routeOrthogonalWire(p1, p2, {
+        style: w.style,
+        bodyObstacles,
+        forbiddenPins: allPinPoints,
+      });
+      await createWireSeg(line, w.net);
     } catch (err) {
       errors.push(`wire ${w.from} -> ${w.to}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // 2. Power / GND / Net-label flags
-  for (const f of flags) {
-    const ep = resolveEndpoint(f.pin);
-    if (!ep) {
-      errors.push(`flag ${f.pin} (${f.net}): 未找到引脚 "${f.pin}"`);
-      continue;
+  // Helper: place single-pin flag
+  const placeSinglePinFlag = async (
+    ep: RouteEndpoint,
+    net: string,
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET',
+    stubOpt?: number,
+    rotOpt?: number,
+  ) => {
+    const vec = dirVectorFromRotation(ep.rotation);
+    let stubLen =
+      typeof stubOpt === 'number' && Number.isFinite(stubOpt)
+        ? roundHalf(Math.max(0, stubOpt))
+        : kind === 'NET'
+          ? 50
+          : 20;
+
+    // For single horizontal Power/GND flags, gently stagger stub length if another flag tip sits too close vertically
+    if (kind !== 'NET' && vec.dx !== 0 && stubOpt === undefined) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const candX = roundHalf(ep.x + vec.dx * stubLen);
+        const candY = roundHalf(ep.y);
+        const crowded = usedFlagTips.some(
+          (t) => Math.abs(t.x - candX) < 15 && Math.abs(t.y - candY) < 25,
+        );
+        if (!crowded) break;
+        stubLen += 20;
+      }
     }
+
+    const sx = roundHalf(ep.x + vec.dx * stubLen);
+    const sy = roundHalf(ep.y + vec.dy * stubLen);
+
+    if (kind === 'NET') {
+      await createWireSeg([ep.x, ep.y, sx, sy], net);
+      return;
+    }
+
+    if (stubLen > 0) {
+      await createWireSeg([ep.x, ep.y, sx, sy]);
+    }
+    const flagRot = smartFlagRotation(kind, ep.rotation, rotOpt);
+    await createFlagAt(kind, net, sx, sy, flagRot);
+  };
+
+  // Helper: place multi-pin shared trunk + ONE flag/net-label per same-side pin group
+  const placeBusGroupFlag = async (
+    group: RouteEndpoint[],
+    pinRot: number,
+    net: string,
+    kind: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET',
+    stubOpt?: number,
+    rotOpt?: number,
+  ) => {
+    const vec = dirVectorFromRotation(pinRot);
+    const stubLen =
+      typeof stubOpt === 'number' && Number.isFinite(stubOpt)
+        ? roundHalf(Math.max(10, stubOpt))
+        : vec.dx !== 0
+          ? 30
+          : 20;
+
+    if (vec.dx !== 0) {
+      // Horizontal pins -> vertical trunk bus
+      const trunkX =
+        vec.dx < 0
+          ? roundHalf(Math.min(...group.map((g) => g.x)) - stubLen)
+          : roundHalf(Math.max(...group.map((g) => g.x)) + stubLen);
+      const minY = Math.min(...group.map((g) => g.y));
+      const maxY = Math.max(...group.map((g) => g.y));
+
+      for (const ep of group) {
+        await createWireSeg([ep.x, ep.y, trunkX, ep.y]);
+      }
+      if (maxY - minY > 0.01) {
+        await createWireSeg([trunkX, minY, trunkX, maxY]);
+      }
+
+      if (kind === 'NET') {
+        const midY = roundHalf((minY + maxY) / 2);
+        await createWireSeg([trunkX, midY, roundHalf(trunkX + vec.dx * 50), midY], net);
+      } else if (kind === 'VCC') {
+        const tipY = roundHalf(maxY + 10);
+        await createWireSeg([trunkX, maxY, trunkX, tipY]);
+        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 90, rotOpt));
+      } else {
+        const tipY = roundHalf(minY - 10);
+        await createWireSeg([trunkX, minY, trunkX, tipY]);
+        await createFlagAt(kind, net, trunkX, tipY, smartFlagRotation(kind, 270, rotOpt));
+      }
+    } else {
+      // Vertical pins (e.g. a row of vertical decoupling caps!) -> horizontal trunk bus
+      const trunkY =
+        vec.dy > 0
+          ? roundHalf(Math.max(...group.map((g) => g.y)) + stubLen)
+          : roundHalf(Math.min(...group.map((g) => g.y)) - stubLen);
+      const minX = Math.min(...group.map((g) => g.x));
+      const maxX = Math.max(...group.map((g) => g.x));
+      const midX = roundHalf((minX + maxX) / 2);
+
+      for (const ep of group) {
+        await createWireSeg([ep.x, ep.y, ep.x, trunkY]);
+      }
+      if (maxX - minX > 0.01) {
+        await createWireSeg([minX, trunkY, maxX, trunkY]);
+      }
+
+      if (kind === 'NET') {
+        await createWireSeg([maxX, trunkY, roundHalf(maxX + 50), trunkY], net);
+      } else if (kind === 'VCC') {
+        const extDir = vec.dy < 0 ? -1 : 1;
+        const tipY = roundHalf(trunkY + extDir * 10);
+        await createWireSeg([midX, trunkY, midX, tipY]);
+        await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt));
+      } else {
+        const extDir = vec.dy > 0 ? 1 : -1;
+        const tipY = roundHalf(trunkY + extDir * 10);
+        await createWireSeg([midX, trunkY, midX, tipY]);
+        await createFlagAt(kind, net, midX, tipY, smartFlagRotation(kind, extDir > 0 ? 90 : 270, rotOpt));
+      }
+    }
+  };
+
+  // 2. Power / GND / Net-label flags (supports single `pin` OR multi-pin `pins[]` bus trunking)
+  for (const f of flags) {
     const net = str(f.net);
     if (!net) {
-      errors.push(`flag ${f.pin}: 缺少 net 名称`);
+      errors.push(`flag ${f.pin ?? (f.pins ?? []).join(',')}: 缺少 net 名称`);
+      continue;
+    }
+    const kind = inferFlagType(net, f.type);
+    const rawRefs = Array.from(
+      new Set([...(f.pin ? [f.pin] : []), ...(Array.isArray(f.pins) ? f.pins : [])].map((s) => s.trim()).filter(Boolean)),
+    );
+    if (rawRefs.length === 0) {
+      errors.push(`flag (${net}): 必须提供 pin 或 pins`);
       continue;
     }
 
-    const kind = inferFlagType(net, f.type);
-    const vec = dirVectorFromRotation(ep.rotation);
-    const stubLen = snapGrid(f.stub ?? (kind === 'NET' ? 30 : 20));
-    const sx = ep.x + vec.dx * stubLen;
-    const sy = ep.y + vec.dy * stubLen;
+    const resolved: RouteEndpoint[] = [];
+    for (const refStr of rawRefs) {
+      const ep = resolveEndpoint(refStr);
+      if (!ep) {
+        errors.push(`flag ${refStr} (${net}): 未找到引脚 "${refStr}"`);
+      } else {
+        resolved.push(ep);
+      }
+    }
+    if (resolved.length === 0) continue;
 
     try {
-      if (kind === 'NET') {
-        // Draw stub wire carrying the net name (native EasyEDA net label)
-        const wRes = (await bridge.callEda(
-          'sch_PrimitiveWire.create',
-          [[ep.x, ep.y, sx, sy], net],
-          8000,
-        )) as Record<string, unknown> | undefined;
-        const wid = str(wRes?.primitiveId);
-        if (wid) wireIds.push(wid);
-        continue;
+      if (resolved.length === 1) {
+        await placeSinglePinFlag(resolved[0], net, kind, f.stub, f.rotation);
+      } else {
+        // Group pins by outward orientation so each side gets one clean trunk bus
+        const byRot = new Map<number, RouteEndpoint[]>();
+        for (const ep of resolved) {
+          const r = normalizeRotation90(ep.rotation);
+          const arr = byRot.get(r) ?? [];
+          arr.push(ep);
+          byRot.set(r, arr);
+        }
+        for (const [rot, grp] of byRot.entries()) {
+          if (grp.length === 1) {
+            await placeSinglePinFlag(grp[0], net, kind, f.stub, f.rotation);
+          } else {
+            await placeBusGroupFlag(grp, rot, net, kind, f.stub, f.rotation);
+          }
+        }
       }
-
-      // Place Power/GND flag directly at the stub tip (sx, sy) without bending vertically by 20,
-      // because standard IC pin pitch is 20 (200 mil) and a vertical bend can collide with adjacent pins!
-      if (stubLen > 0) {
-        const wRes = (await bridge.callEda('sch_PrimitiveWire.create', [[ep.x, ep.y, sx, sy]], 8000)) as
-          | Record<string, unknown>
-          | undefined;
-        const wid = str(wRes?.primitiveId);
-        if (wid) wireIds.push(wid);
-      }
-
-      const ident =
-        kind === 'AGND'
-          ? 'AnalogGround'
-          : kind === 'PGND'
-            ? 'ProtectGround'
-            : kind === 'GND'
-              ? 'Ground'
-              : 'Power';
-      const flagRot = typeof f.rotation === 'number' ? f.rotation : 0;
-      const fRes = (await bridge.callEda(
-        'sch_PrimitiveComponent.createNetFlag',
-        [ident, net, sx, sy, flagRot, false],
-        8000,
-      )) as Record<string, unknown> | undefined;
-      const fid = str(fRes?.primitiveId);
-      if (fid) flagIds.push(fid);
     } catch (err) {
-      errors.push(`flag ${f.pin} (${net}): ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`flag ${rawRefs.join(',')} (${net}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // 3. Cross-sheet / named NetPorts
+  // 3. Cross-sheet / named NetPorts (also supports single `pin` OR multi-pin `pins[]` trunking)
   for (const p of ports) {
-    const ep = resolveEndpoint(p.pin);
-    if (!ep) {
-      errors.push(`port ${p.pin} (${p.net}): 未找到引脚 "${p.pin}"`);
+    const net = str(p.net);
+    if (!net) {
+      errors.push(`port ${p.pin ?? (p.pins ?? []).join(',')}: 缺少 net 名称`);
       continue;
     }
-    const net = str(p.net);
     const dir = p.dir === 'IN' || p.dir === 'OUT' || p.dir === 'BI' ? p.dir : 'BI';
-    const vec = dirVectorFromRotation(ep.rotation);
-    const stubLen = snapGrid(p.stub ?? 30);
-    const px = ep.x + vec.dx * stubLen;
-    const py = ep.y + vec.dy * stubLen;
+    const rawRefs = Array.from(
+      new Set([...(p.pin ? [p.pin] : []), ...(Array.isArray(p.pins) ? p.pins : [])].map((s) => s.trim()).filter(Boolean)),
+    );
+    if (rawRefs.length === 0) {
+      errors.push(`port (${net}): 必须提供 pin 或 pins`);
+      continue;
+    }
+
+    const resolved: RouteEndpoint[] = [];
+    for (const refStr of rawRefs) {
+      const ep = resolveEndpoint(refStr);
+      if (!ep) {
+        errors.push(`port ${refStr} (${net}): 未找到引脚 "${refStr}"`);
+      } else {
+        resolved.push(ep);
+      }
+    }
+    if (resolved.length === 0) continue;
 
     try {
-      if (stubLen > 0) {
-        const wRes = (await bridge.callEda(
-          'sch_PrimitiveWire.create',
-          [[ep.x, ep.y, px, py]],
-          8000,
-        )) as Record<string, unknown> | undefined;
-        const wid = str(wRes?.primitiveId);
-        if (wid) wireIds.push(wid);
+      if (resolved.length === 1) {
+        const ep = resolved[0];
+        const vec = dirVectorFromRotation(ep.rotation);
+        const stubLen =
+          typeof p.stub === 'number' && Number.isFinite(p.stub) ? roundHalf(Math.max(0, p.stub)) : 40;
+        const px = roundHalf(ep.x + vec.dx * stubLen);
+        const py = roundHalf(ep.y + vec.dy * stubLen);
+        if (stubLen > 0) {
+          await createWireSeg([ep.x, ep.y, px, py]);
+        }
+        await createPortAt(dir, net, px, py, smartPortRotation(ep.rotation, p.rotation));
+      } else {
+        const byRot = new Map<number, RouteEndpoint[]>();
+        for (const ep of resolved) {
+          const r = normalizeRotation90(ep.rotation);
+          const arr = byRot.get(r) ?? [];
+          arr.push(ep);
+          byRot.set(r, arr);
+        }
+        for (const [rot, grp] of byRot.entries()) {
+          const vec = dirVectorFromRotation(rot);
+          const stubLen =
+            typeof p.stub === 'number' && Number.isFinite(p.stub) ? roundHalf(Math.max(10, p.stub)) : 30;
+          if (grp.length === 1) {
+            const ep = grp[0];
+            const px = roundHalf(ep.x + vec.dx * stubLen);
+            const py = roundHalf(ep.y + vec.dy * stubLen);
+            await createWireSeg([ep.x, ep.y, px, py]);
+            await createPortAt(dir, net, px, py, smartPortRotation(rot, p.rotation));
+          } else if (vec.dx !== 0) {
+            const trunkX =
+              vec.dx < 0
+                ? roundHalf(Math.min(...grp.map((g) => g.x)) - stubLen)
+                : roundHalf(Math.max(...grp.map((g) => g.x)) + stubLen);
+            const minY = Math.min(...grp.map((g) => g.y));
+            const maxY = Math.max(...grp.map((g) => g.y));
+            const midY = roundHalf((minY + maxY) / 2);
+            for (const ep of grp) await createWireSeg([ep.x, ep.y, trunkX, ep.y]);
+            if (maxY - minY > 0.01) await createWireSeg([trunkX, minY, trunkX, maxY]);
+            const tipX = roundHalf(trunkX + vec.dx * 20);
+            await createWireSeg([trunkX, midY, tipX, midY]);
+            await createPortAt(dir, net, tipX, midY, smartPortRotation(rot, p.rotation));
+          } else {
+            const trunkY =
+              vec.dy > 0
+                ? roundHalf(Math.max(...grp.map((g) => g.y)) + stubLen)
+                : roundHalf(Math.min(...grp.map((g) => g.y)) - stubLen);
+            const minX = Math.min(...grp.map((g) => g.x));
+            const maxX = Math.max(...grp.map((g) => g.x));
+            const midX = roundHalf((minX + maxX) / 2);
+            for (const ep of grp) await createWireSeg([ep.x, ep.y, ep.x, trunkY]);
+            if (maxX - minX > 0.01) await createWireSeg([minX, trunkY, maxX, trunkY]);
+            const tipY = roundHalf(trunkY + vec.dy * 20);
+            await createWireSeg([midX, trunkY, midX, tipY]);
+            await createPortAt(dir, net, midX, tipY, smartPortRotation(rot, p.rotation));
+          }
+        }
       }
-
-      const portRot =
-        typeof p.rotation === 'number'
-          ? p.rotation
-          : vec.dx < 0
-            ? 180
-            : vec.dy > 0
-              ? 90
-              : vec.dy < 0
-                ? 270
-                : 0;
-      const pRes = (await bridge.callEda(
-        'sch_PrimitiveComponent.createNetPort',
-        [dir, net, px, py, portRot, false],
-        8000,
-      )) as Record<string, unknown> | undefined;
-      const pid = str(pRes?.primitiveId);
-      if (pid) portIds.push(pid);
     } catch (err) {
-      errors.push(`port ${p.pin} (${net}): ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`port ${rawRefs.join(',')} (${net}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -702,7 +1407,7 @@ export async function connectSchematicNets(
 }
 
 // ============================================================================
-// 3. eda_sch_edit: Modify, delete, or switch/create schematic pages
+// 3. eda_sch_edit: Modify (supports pin align!), delete, or switch/create schematic pages
 // ============================================================================
 
 export interface EditSchematicInput {
@@ -714,6 +1419,7 @@ export interface EditSchematicInput {
     new_designator?: string;
     x?: number;
     y?: number;
+    align?: PinAlignSpec;
     rotation?: number;
     mirror?: boolean;
     value?: string;
@@ -735,8 +1441,7 @@ export async function editSchematicPrimitives(
   if (input.action === 'switch_page') {
     const target = input.page_name || input.target_page;
     if (!target) return { ok: false, error: 'switch_page 必须提供 page_name 或 target_page' };
-    const res = await ensureTargetSchematicPage(bridge, target);
-    return res;
+    return ensureTargetSchematicPage(bridge, target);
   }
 
   if (input.action === 'create_page') {
@@ -795,8 +1500,29 @@ export async function editSchematicPrimitives(
   if (input.action === 'modify') {
     const updates = Array.isArray(input.updates) ? input.updates : [];
     if (updates.length === 0) return { ok: false, error: 'modify 必须提供 updates 数组' };
-    const modified: Array<{ ref: string; primitive_id: string; pins?: string[] }> = [];
+    const modified: Array<{ ref: string; primitive_id: string; x?: number; y?: number; pins?: string[] }> = [];
     const errors: string[] = [];
+
+    // Preload pin map if any update uses `align`
+    const hasAlign = updates.some((u) => Boolean(u.align));
+    const alignPinMap = new Map<string, PinLocation>();
+    if (hasAlign) {
+      const needed = new Set<string>();
+      for (const u of updates) {
+        if (u.align?.to) {
+          const parsed = parsePinRef(u.align.to);
+          if (parsed) needed.add(parsed.designator);
+        }
+      }
+      await Promise.all(
+        Array.from(needed).map(async (des) => {
+          const pid = pidByDes.get(des);
+          if (!pid) return;
+          const pins = await fetchPinsForPrimitive(bridge, pid, des);
+          registerPinsInMap(alignPinMap, pins);
+        }),
+      );
+    }
 
     for (const u of updates) {
       const pid =
@@ -807,11 +1533,13 @@ export async function editSchematicPrimitives(
         continue;
       }
       const existing = compByPid.get(pid);
+      const curX = roundHalf(Number(existing?.x ?? 0));
+      const curY = roundHalf(Number(existing?.y ?? 0));
       const baseProps: Record<string, unknown> = {};
       if (u.new_designator?.trim()) baseProps.designator = u.new_designator.trim();
-      if (typeof u.x === 'number') baseProps.x = snapGrid(u.x);
-      if (typeof u.y === 'number') baseProps.y = snapGrid(u.y);
-      if (typeof u.rotation === 'number') baseProps.rotation = u.rotation;
+      if (typeof u.x === 'number') baseProps.x = roundHalf(u.x);
+      if (typeof u.y === 'number') baseProps.y = roundHalf(u.y);
+      if (typeof u.rotation === 'number') baseProps.rotation = normalizeRotation90(u.rotation);
       if (typeof u.mirror === 'boolean') baseProps.mirror = u.mirror;
       if (typeof u.dnp === 'boolean') {
         const nextBom = !u.dnp;
@@ -822,7 +1550,6 @@ export async function editSchematicPrimitives(
       }
 
       try {
-        // EasyEDA throws cmdKey undefined if addIntoBom/base props and otherProperty are mixed in one call
         if (Object.keys(baseProps).length > 0) {
           await bridge.callEda('sch_PrimitiveComponent.modify', [pid, baseProps], 8000);
         }
@@ -833,11 +1560,61 @@ export async function editSchematicPrimitives(
             8000,
           );
         }
-        const ref = u.new_designator?.trim() || u.designator?.trim() || pid;
+
+        const ref = u.new_designator?.trim() || u.designator?.trim() || str(existing?.designator) || pid;
+        let finalX = typeof baseProps.x === 'number' ? (baseProps.x as number) : curX;
+        let finalY = typeof baseProps.y === 'number' ? (baseProps.y as number) : curY;
+        let finalPins: PinLocation[] | undefined;
+
+        // Closed-loop pin alignment for `modify` updates
+        if (u.align) {
+          const targetPin = lookupPinInMap(alignPinMap, u.align.to);
+          if (!targetPin) {
+            errors.push(`${ref}: align.to "${u.align.to}" 未找到目标引脚`);
+          } else {
+            const vec = dirVectorFromRotation(targetPin.rotation);
+            const gap = typeof u.align.gap === 'number' && Number.isFinite(u.align.gap) ? u.align.gap : 0;
+            const ox = typeof u.align.offset_x === 'number' && Number.isFinite(u.align.offset_x) ? u.align.offset_x : 0;
+            const oy = typeof u.align.offset_y === 'number' && Number.isFinite(u.align.offset_y) ? u.align.offset_y : 0;
+            const desiredX = roundHalf(targetPin.x + vec.dx * gap + ox);
+            const desiredY = roundHalf(targetPin.y + vec.dy * gap + oy);
+
+            finalPins = await fetchPinsForPrimitive(bridge, pid, ref);
+            const myHit = findPlacedPin(finalPins, u.align.my_pin);
+            if (!myHit) {
+              errors.push(`${ref}: align.my_pin "${u.align.my_pin}" 未找到`);
+            } else {
+              const dx = roundHalf(desiredX - myHit.x);
+              const dy = roundHalf(desiredY - myHit.y);
+              if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+                finalX = roundHalf(finalX + dx);
+                finalY = roundHalf(finalY + dy);
+                await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { x: finalX, y: finalY }], 8000);
+                finalPins = await fetchPinsForPrimitive(bridge, pid, ref);
+              }
+            }
+          }
+        }
+
         const moved =
-          typeof u.x === 'number' || typeof u.y === 'number' || typeof u.rotation === 'number' || typeof u.mirror === 'boolean';
-        const pins = moved ? (await fetchPinsForPrimitive(bridge, pid, ref)).map(formatCompactPin) : undefined;
-        modified.push({ ref, primitive_id: pid, ...(pins ? { pins } : {}) });
+          Boolean(u.align) ||
+          typeof u.x === 'number' ||
+          typeof u.y === 'number' ||
+          typeof u.rotation === 'number' ||
+          typeof u.mirror === 'boolean';
+        if (moved && !finalPins) {
+          finalPins = await fetchPinsForPrimitive(bridge, pid, ref);
+        }
+        if (finalPins) {
+          registerPinsInMap(alignPinMap, finalPins);
+        }
+
+        modified.push({
+          ref,
+          primitive_id: pid,
+          ...(moved ? { x: finalX, y: finalY } : {}),
+          ...(finalPins ? { pins: finalPins.map(formatCompactPin) } : {}),
+        });
       } catch (err) {
         errors.push(`${u.designator ?? pid}: ${err instanceof Error ? err.message : String(err)}`);
       }

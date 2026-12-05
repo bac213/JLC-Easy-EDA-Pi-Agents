@@ -1,0 +1,382 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  analyzeLayoutCollisions,
+  computeSheetSafeArea,
+  formatCompactSymbolSummary,
+  parseEsymGeometry,
+  routeOrthogonalWire,
+  solveOriginForPinAlign,
+  transformLocalPoint,
+} from '../dist/tools/edaGeometry.js';
+import {
+  connectSchematicNets,
+  editSchematicPrimitives,
+  placeSchematicComponents,
+} from '../dist/tools/edaSchematicWriteService.js';
+
+// Empirical `.esym` sample captured from live EasyEDA Pro TPS63031DSKR (C15516)
+const SAMPLE_TPS63031_ESYM = [
+  '{"type":"PART","id":"TPS63031DSKR.1"}||{"BBOX":[-40,-40,40,40]}|',
+  '{"type":"RECT","id":"r1"}||{"dotX1":-40,"dotY1":40,"dotX2":40,"dotY2":-40}|',
+  '{"type":"PIN","id":"e3"}||{"x":-60,"y":-30,"length":20,"rotation":0}|',
+  '{"type":"ATTR","id":"a1"}||{"parentId":"e3","key":"Pin Number","value":"1"}|',
+  '{"type":"ATTR","id":"a2"}||{"parentId":"e3","key":"Pin Name","value":"VOUT"}|',
+  '{"type":"PIN","id":"e7"}||{"x":-60,"y":-20,"length":20,"rotation":0}|',
+  '{"type":"ATTR","id":"a3"}||{"parentId":"e7","key":"Pin Number","value":"2"}|',
+  '{"type":"ATTR","id":"a4"}||{"parentId":"e7","key":"Pin Name","value":"L2"}|',
+  '{"type":"PIN","id":"e19"}||{"x":-60,"y":10,"length":20,"rotation":0}|',
+  '{"type":"ATTR","id":"a5"}||{"parentId":"e19","key":"Pin Number","value":"5"}|',
+  '{"type":"ATTR","id":"a6"}||{"parentId":"e19","key":"Pin Name","value":"VIN"}|',
+].join('\n');
+
+test('parseEsymGeometry flips Y-axis and converts pin outward rotation accurately', () => {
+  const geom = parseEsymGeometry('sym-u3', SAMPLE_TPS63031_ESYM);
+  assert.ok(geom);
+  assert.deepEqual(geom.bodyBBox, { minX: -40, minY: -40, maxX: 40, maxY: 40 });
+  assert.deepEqual(geom.fullBBox, { minX: -60, minY: -40, maxX: 40, maxY: 40 });
+
+  const pin1 = geom.pins.find((p) => p.pinNumber === '1');
+  assert.ok(pin1);
+  // Placed at (580, 420) => actual pin1 is (520, 450, rot=180)
+  assert.equal(pin1.x, -60);
+  assert.equal(pin1.y, 30);
+  assert.equal(pin1.rotation, 180);
+  assert.equal(pin1.side, 'left');
+
+  const pin5 = geom.pins.find((p) => p.pinNumber === '5');
+  assert.ok(pin5);
+  assert.equal(pin5.x, -60);
+  assert.equal(pin5.y, -10);
+});
+
+test('solveOriginForPinAlign solves exact component anchor across 0/90/180/270 rotations', () => {
+  // Horizontal capacitor: pin1=(-20,0), pin2=(20,0)
+  for (const rot of [0, 90, 180, 270]) {
+    const desired = { x: 350, y: 365 }; // half-grid 5-mil coordinate!
+    const origin = solveOriginForPinAlign(-20, 0, desired.x, desired.y, rot, false);
+    const actual = transformLocalPoint(-20, 0, origin.x, origin.y, rot, false);
+    assert.deepEqual(actual, desired, `failed at rotation=${rot}`);
+  }
+
+  // Verify 270° places pin1 (-20,0) at TOP (+20) and pin2 (20,0) at BOTTOM (-20)
+  const origin270 = solveOriginForPinAlign(-20, 0, 600, 500, 270, false);
+  assert.deepEqual(origin270, { x: 600, y: 480 });
+  const pin2World = transformLocalPoint(20, 0, origin270.x, origin270.y, 270, false);
+  assert.deepEqual(pin2World, { x: 600, y: 460 });
+});
+
+test('computeSheetSafeArea detects A4 title block and analyzeLayoutCollisions flags real issues', () => {
+  const safe = computeSheetSafeArea(
+    [{ componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } }],
+    { showTitleBlock: true },
+  );
+  assert.equal(safe.has_sheet, true);
+  assert.equal(safe.page_size, 'A4');
+  assert.ok(safe.title_block_bbox);
+  assert.ok(safe.recommended_main_area);
+
+  const warnings = analyzeLayoutCollisions(
+    [
+      // U1 and U3 crowding each other (gap = 10)
+      {
+        ref: 'U1',
+        primitiveId: 'p1',
+        x: 450,
+        y: 340,
+        rotation: 0,
+        mirror: false,
+        bodyBBox: { minX: 410, minY: 255, maxX: 490, maxY: 425 },
+        fullBBox: { minX: 390, minY: 255, maxX: 510, maxY: 425 },
+        pinCount: 17,
+      },
+      {
+        ref: 'U3',
+        primitiveId: 'p2',
+        x: 580,
+        y: 420,
+        rotation: 0,
+        mirror: false,
+        bodyBBox: { minX: 540, minY: 380, maxX: 620, maxY: 460 },
+        fullBBox: { minX: 520, minY: 380, maxX: 640, maxY: 460 },
+        pinCount: 11,
+      },
+      // R1 invading title block in bottom-right
+      {
+        ref: 'R1',
+        primitiveId: 'p3',
+        x: 600,
+        y: 120,
+        rotation: 0,
+        mirror: false,
+        bodyBBox: { minX: 590, minY: 112, maxX: 610, maxY: 128 },
+        fullBBox: { minX: 580, minY: 112, maxX: 620, maxY: 128 },
+        pinCount: 2,
+      },
+    ],
+    safe,
+    [{ x: 420, y: 340, text: 'Note overlapping U1' }],
+  );
+
+  assert.ok(warnings.some((w) => w.includes('U1') && w.includes('U3')));
+  assert.ok(warnings.some((w) => w.includes('标题栏') && w.includes('R1')));
+  assert.ok(warnings.some((w) => w.includes('注释文字压住器件') && w.includes('U1')));
+});
+
+test('routeOrthogonalWire keeps collinear clean, detours around IC bodies, and never touches unrelated pins', () => {
+  // 1. Facing collinear pins -> direct straight wire
+  const straight = routeOrthogonalWire(
+    { x: 350, y: 365, rotation: 0, hasPinDirection: true },
+    { x: 390, y: 365, rotation: 180, hasPinDirection: true },
+  );
+  assert.deepEqual(straight, [350, 365, 390, 365]);
+
+  // 2. Blocking IC body in the middle -> must detour around bodyBBox (400..500, 300..400)
+  const obstacle = { minX: 400, minY: 300, maxX: 500, maxY: 400 };
+  const detour = routeOrthogonalWire(
+    { x: 360, y: 350, rotation: 180, hasPinDirection: true },
+    { x: 540, y: 350, rotation: 0, hasPinDirection: true },
+    { bodyObstacles: [obstacle] },
+  );
+  assert.ok(Array.isArray(detour[0]), 'detour should be multi-segment polyline');
+  // Every segment must NOT strictly cut through obstacle interior
+  for (const [x1, y1, x2, y2] of detour) {
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    const cuts = maxX > obstacle.minX && minX < obstacle.maxX && maxY > obstacle.minY && minY < obstacle.maxY;
+    assert.equal(cuts, false, `segment [${x1},${y1},${x2},${y2}] cut through obstacle!`);
+  }
+
+  // 3. Same-side pins with an unrelated pin strictly in between -> must detour outward instead of shorting!
+  const avoidMidPin = routeOrthogonalWire(
+    { x: 390, y: 320, rotation: 180, hasPinDirection: true },
+    { x: 390, y: 300, rotation: 180, hasPinDirection: true },
+    { forbiddenPins: [{ x: 390, y: 310 }] },
+  );
+  assert.ok(Array.isArray(avoidMidPin[0]), 'must detour around unrelated intermediate pin');
+  const passesForbidden = avoidMidPin.some(
+    ([x1, y1, x2, y2]) =>
+      x1 === 390 && x2 === 390 && Math.min(y1, y2) <= 310 && Math.max(y1, y2) >= 310,
+  );
+  assert.equal(passesForbidden, false, 'wire touched unrelated intermediate pin!');
+});
+
+test('formatCompactSymbolSummary generates 2-pin rotate_hint cleanly', () => {
+  const capSummary = formatCompactSymbolSummary({
+    symbolUuid: 'cap',
+    bodyBBox: { minX: -10, minY: -8, maxX: 10, maxY: 8 },
+    fullBBox: { minX: -20, minY: -8, maxX: 20, maxY: 8 },
+    pins: [
+      { pinNumber: '1', pinName: '1', x: -20, y: 0, rotation: 180, side: 'left', length: 10 },
+      { pinNumber: '2', pinName: '2', x: 20, y: 0, rotation: 0, side: 'right', length: 10 },
+    ],
+    twoPinOrientation: 'horizontal',
+  });
+  assert.equal(capSummary.default_orientation, 'horizontal');
+  assert.match(capSummary.rotate_hint ?? '', /270°竖直\(1上\/2下\)/);
+});
+
+// ============================================================================
+// End-to-End Mock Bridge Test for eda_sch_place, eda_sch_connect, eda_sch_edit
+// ============================================================================
+
+function createMockBridge() {
+  let seq = 1;
+  const placedComps = new Map();
+  const createdWires = [];
+  const createdFlags = [];
+
+  const SYMBOLS = {
+    'sym-ic': {
+      uuid: 'sym-ic',
+      bodyBBox: { minX: -40, minY: -60, maxX: 40, maxY: 60 },
+      fullBBox: { minX: -60, minY: -60, maxX: 60, maxY: 60 },
+      pins: [
+        { pinId: 'p1', pinNumber: '1', pinName: 'IN', x: -60, y: 25, rotation: 180, side: 'left', length: 20 },
+        { pinId: 'p2', pinNumber: '2', pinName: 'ILIM', x: -60, y: 5, rotation: 180, side: 'left', length: 20 },
+        { pinId: 'p3', pinNumber: '3', pinName: 'GND1', x: -60, y: -35, rotation: 180, side: 'left', length: 20 },
+        { pinId: 'p4', pinNumber: '4', pinName: 'GND2', x: -60, y: -45, rotation: 180, side: 'left', length: 20 },
+        { pinId: 'p5', pinNumber: '5', pinName: 'OUT', x: 60, y: 25, rotation: 0, side: 'right', length: 20 },
+      ],
+    },
+    'sym-2pin': {
+      uuid: 'sym-2pin',
+      bodyBBox: { minX: -10, minY: -8, maxX: 10, maxY: 8 },
+      fullBBox: { minX: -20, minY: -8, maxX: 20, maxY: 8 },
+      pins: [
+        { pinId: 'p1', pinNumber: '1', pinName: '1', x: -20, y: 0, rotation: 180, side: 'left', length: 10 },
+        { pinId: 'p2', pinNumber: '2', pinName: '2', x: 20, y: 0, rotation: 0, side: 'right', length: 10 },
+      ],
+    },
+  };
+
+  const DEVICES = {
+    C10001: { uuid: 'dev-ic', libraryUuid: 'lib-sys', symbolUuid: 'sym-ic', name: 'MOCK_IC', otherProperty: { 'Supplier Part': 'C10001' } },
+    C20002: { uuid: 'dev-r', libraryUuid: 'lib-sys', symbolUuid: 'sym-2pin', name: 'MOCK_R', otherProperty: { 'Supplier Part': 'C20002' } },
+    C30003: { uuid: 'dev-c', libraryUuid: 'lib-sys', symbolUuid: 'sym-2pin', name: 'MOCK_C', otherProperty: { 'Supplier Part': 'C30003' } },
+  };
+
+  const DEV_BY_UUID = Object.fromEntries(Object.values(DEVICES).map((d) => [d.uuid, d]));
+
+  const bridge = {
+    createdWires,
+    createdFlags,
+    placedComps,
+    async callEda(method, args = []) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'page-1', name: 'P1', showTitleBlock: true, titleBlockData: { 'Page Size': { value: 'A4' } } };
+      }
+      if (method === 'lib_Device.getByLcscIds') {
+        return (args[0] || []).map((id) => DEVICES[id]).filter(Boolean);
+      }
+      if (method === 'lib_Symbol.getGeometry') {
+        return SYMBOLS[args[0]];
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [
+          { primitiveId: 'e1', componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } },
+          ...Array.from(placedComps.values()),
+        ];
+      }
+      if (method === 'sch_PrimitiveComponent.create') {
+        const [devRef, x, y, _sub, rotation, mirror, addIntoBom, addIntoPcb] = args;
+        const pid = `c${seq++}`;
+        const dev = DEV_BY_UUID[devRef.uuid];
+        placedComps.set(pid, {
+          primitiveId: pid,
+          componentType: 'part',
+          designator: `U?${seq}`,
+          x,
+          y,
+          rotation: rotation ?? 0,
+          mirror: Boolean(mirror),
+          addIntoBom,
+          addIntoPcb,
+          otherProperty: { ...(dev?.otherProperty || {}) },
+          _symbolUuid: dev?.symbolUuid,
+        });
+        return { primitiveId: pid };
+      }
+      if (method === 'sch_PrimitiveComponent.modify') {
+        const [pid, patch] = args;
+        const c = placedComps.get(pid);
+        if (c) Object.assign(c, patch);
+        return true;
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        const c = placedComps.get(args[0]);
+        if (!c) return [];
+        const sym = SYMBOLS[c._symbolUuid];
+        return sym.pins.map((p) => {
+          const w = transformLocalPoint(p.x, p.y, c.x, c.y, c.rotation, c.mirror);
+          return {
+            pinNumber: p.pinNumber,
+            pinName: p.pinName,
+            x: w.x,
+            y: w.y,
+            rotation: (p.rotation + c.rotation) % 360,
+          };
+        });
+      }
+      if (method === 'sch_PrimitiveWire.create') {
+        const wid = `w${seq++}`;
+        createdWires.push({ id: wid, line: args[0], net: args[1] });
+        return { primitiveId: wid };
+      }
+      if (method === 'sch_PrimitiveComponent.createNetFlag') {
+        const fid = `f${seq++}`;
+        createdFlags.push({ id: fid, ident: args[0], net: args[1], x: args[2], y: args[3], rot: args[4] });
+        return { primitiveId: fid };
+      }
+      return undefined;
+    },
+  };
+  return bridge;
+}
+
+test('E2E: preview_only -> batch place with align -> multi-pin bus trunk flags & vertical cap bus -> edit align', async () => {
+  const bridge = createMockBridge();
+
+  // 1. Preview geometry before placement
+  const prev = await placeSchematicComponents(bridge, {
+    preview_only: true,
+    components: [
+      { ref: 'U1', lcsc: 'C10001' },
+      { ref: 'R1', lcsc: 'C20002' },
+    ],
+  });
+  assert.equal(prev.ok, true);
+  assert.equal(prev.preview_only, true);
+  assert.equal(prev.canvas.page_size, 'A4');
+  assert.equal(prev.symbols.length, 2);
+  assert.equal(bridge.placedComps.size, 0, 'preview_only must not touch canvas');
+
+  // 2. Place U1 + R1 aligned to U1.2 (same batch!) + C1 & C2 vertical caps aligned right of U1.5
+  const placeRes = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 400, y: 400 },
+      {
+        ref: 'R1',
+        lcsc: 'C20002',
+        rotation: 0,
+        align: { my_pin: '2', to: 'U1.2', gap: 50 }, // U1.2 is at (340, 405) facing 180° -> R1.2 must land at (290, 405)!
+      },
+      {
+        ref: 'C1',
+        lcsc: 'C30003',
+        rotation: 270, // pin1 top, pin2 bottom
+        align: { my_pin: '1', to: 'U1.5', gap: 60 }, // U1.5 is at (460, 425) facing 0° -> C1.1 at (520, 425), C1.2 at (520, 385)
+      },
+      {
+        ref: 'C2',
+        lcsc: 'C30003',
+        rotation: 270,
+        align: { my_pin: '1', to: 'C1.1', offset_x: 60 }, // C2.1 at (580, 425), C2.2 at (580, 385)
+      },
+    ],
+  });
+
+  assert.equal(placeRes.ok, true);
+  assert.equal(placeRes.placed_count, 4);
+
+  const r1 = placeRes.placed.find((p) => p.ref === 'R1');
+  assert.ok(r1.pins.some((s) => s.includes('2@(290,405,0°)')), `expected R1.2@(290,405), got ${r1.pins}`);
+
+  const c1 = placeRes.placed.find((p) => p.ref === 'C1');
+  const c2 = placeRes.placed.find((p) => p.ref === 'C2');
+  assert.ok(c1.pins.some((s) => s.includes('1@(520,425,90°)')));
+  assert.ok(c2.pins.some((s) => s.includes('1@(580,425,90°)')));
+  assert.equal(placeRes.layout_warnings, undefined, `unexpected layout warnings: ${placeRes.layout_warnings}`);
+
+  // 3. Connect: straight wire R1.2->U1.2 + horizontal bus flag for U1.3 & U1.4 GND + vertical cap bus for C1.2 & C2.2 GND
+  const connRes = await connectSchematicNets(bridge, {
+    wires: [{ from: 'R1.2', to: 'U1.2' }],
+    flags: [
+      { pins: ['U1.3', 'U1.4'], net: 'GND' },
+      { pins: ['C1.1', 'C2.1'], net: 'VDD_3V3' },
+      { pins: ['C1.2', 'C2.2'], net: 'GND' },
+    ],
+  });
+  assert.equal(connRes.ok, true);
+  // Only 3 flags total (1 for U1.3+U1.4 GND trunk, 1 for C1.1+C2.1 VDD_3V3 rail, 1 for C1.2+C2.2 GND rail)!
+  assert.equal(connRes.created.flags, 3);
+  assert.deepEqual(bridge.createdWires[0].line, [290, 405, 340, 405]);
+
+  // Verify C1+C2 shared VDD_3V3 rail flag sits centered at midX=550, above C1/C2 top (425 + 20 + 10 = 455)
+  const vddFlag = bridge.createdFlags.find((f) => f.net === 'VDD_3V3');
+  assert.deepEqual({ x: vddFlag.x, y: vddFlag.y, rot: vddFlag.rot }, { x: 550, y: 455, rot: 0 });
+
+  // Verify C1+C2 shared GND rail flag sits centered at midX=550, below C1/C2 bottom (385 - 20 - 10 = 355)
+  const capGndFlag = bridge.createdFlags.find((f) => f.net === 'GND' && f.x === 550);
+  assert.deepEqual({ x: capGndFlag.x, y: capGndFlag.y, rot: capGndFlag.rot }, { x: 550, y: 355, rot: 0 });
+
+  // 4. Modify existing R1 via `align` to shift gap from 50 -> 80
+  const editRes = await editSchematicPrimitives(bridge, {
+    action: 'modify',
+    updates: [{ designator: 'R1', align: { my_pin: '2', to: 'U1.2', gap: 80 } }],
+  });
+  assert.equal(editRes.ok, true);
+  assert.ok(editRes.modified[0].pins.some((s) => s.includes('2@(260,405,0°)')));
+});
