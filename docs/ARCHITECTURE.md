@@ -37,9 +37,13 @@ rwkk/
 │   ├── protocol/                 # 共享契约：WS/RPC 消息、YAML 1.2 + Zod Schema、门禁状态机类型
 │   ├── eext-shell/               # 极薄 EasyEDA Pro 扩展源码（extension.json + dist/index.js + iframe/index.html）
 │   ├── agent-daemon/             # 本地 Pi Agent 守护进程（HTTP/WS 服务、门禁调度器、三角色 Prompt、查芯片工具、更新器）
-│   └── web-ui/                   # React + Vite + Tailwind 专属内嵌前端（会话树、门禁条、产物抽屉、审批卡片）
+│   └── pinion-ui/                # Pinion 控制台（Next 16 + React 19，**只能跑在 Bun 上**：`bun:sqlite` 无法在 Node 加载）
+│                                 # 被 pnpm-workspace.yaml 排除，自带 node_modules，不参与根 `pnpm run build`
 ├── scripts/
-│   └── bundle-release.mjs        # 统一构建脚本：编译全仓并将 .eext 与 web-ui 产物收拢到单一发布目录
+│   ├── bundle-release.mjs        # 统一构建脚本：编译全仓、构建控制台、下载便携 Bun，收拢到单一发布目录
+│   ├── fetch-bun.mjs             # 下载官方便携版 Bun 并按 SHASUMS256.txt 校验 SHA-256
+│   ├── launch-release.mjs        # 发布包启动器（→ release/scripts/launch.mjs）：拉起守护进程 + 包内 Bun 上的控制台
+│   └── launch-pinion.mjs         # 仓库开发用启动器（`bun run dev`）
 ├── package.json
 ├── pnpm-workspace.yaml
 └── tsconfig.base.json
@@ -51,13 +55,19 @@ rwkk/
 
 ```text
 eda-pi-agent/
-├── agent/                        # agent-daemon 编译产物 + 托管的 web-ui 静态资源 + 自更新器
+├── agent/                        # agent-daemon 编译产物 + 自更新器（不再内置前端静态资源）
+│   ├── pi-home/                  # 隔离的 pi 配置与凭据目录
+│   └── workspaces/               # 控制台默认工作目录
+├── bun/                          # 便携版 Bun 运行时（bun.exe / bun + .bun-version），控制台只能用 Bun 跑
+├── pinion/                       # Pinion 控制台（Next standalone：server.js + .next/static + 运行时依赖 + data/）
 ├── ext/
 │   └── eda-pi-bridge.eext        # 同版本编译好的扩展包（永远位于相对路径 ./ext/ 下）
 ├── scripts/
+│   ├── launch.mjs                # 启动器：按需拉起守护进程，用包内 Bun 跑控制台，健康检查通过后开浏览器
 │   ├── register-protocol.ps1     # 注册 eda-pi:// 自定义协议（Windows）
 │   └── register-protocol.sh      # 注册 eda-pi:// 自定义协议（macOS/Linux）
-└── manifest.json                 # 统一版本号（daemonVersion / shellVersion / protocolVersion）
+├── start-eda-pi.ps1              # 一键启动入口
+└── manifest.json                 # 统一版本号 + bundledBunVersion / consoleRelativePath / launcherRelativePath
 ```
 
 ---
@@ -95,7 +105,7 @@ sequenceDiagram
    - `eda_rpc_request`：`{ id, methodPath: "pcb_PrimitiveLine.create", args: [...], timeoutMs }`
    - `eda_rpc_response`：`{ id, ok, result?, error? }`
    - `eda_context_update`：上报当前打开的工程名、文档类型（`home` / `sch` / `pcb`）。
-2. **UI 状态通道 (`/ws/ui`)**：连接 `web-ui` 与 `agent-daemon`
+2. **UI 状态通道 (`/ws/ui`)**：供浏览器端 UI 连接 `agent-daemon`。原内嵌前端 `packages/web-ui` 已移除，当前无内置前端消费该通道（控制台 `packages/pinion-ui` 走自己的 HTTP/SSE 接口）。
    - `state_snapshot`：推送主会话、二级子会话树、任务门禁表、EDA 连接状态、版本状态。
    - `session_event`：流式推送指定会话（主会话或某个二级子会话）的消息增量、工具调用卡片、`waiting_user` 决策请求。
    - `ui_action`：用户在某个会话发消息、响应 `request_user_decision` 拍板、审批写画布操作、手动确认回传模块包、触发检查更新。
@@ -237,8 +247,14 @@ nets:
 ## 8. 统一构建与同步更新闭环
 
 1. **统一版本号**：根目录 `package.json` 维护统一版本，构建时写入 `release/manifest.json`、`eext-shell/extension.json` 与 `agent-daemon`。
-2. **一键打包**：`pnpm run build` 依次编译 `protocol` → `eext-shell`（打包 `.eext`）→ `web-ui`（静态资源）→ `agent-daemon` → 收拢到 `release/`。
-3. **运行时自检与同步更新**：
+2. **一键打包**：`pnpm run release` = `pnpm run build`（依次编译 `protocol` → `eext-shell`（打包 `.eext`）→ `agent-daemon`）+ `node scripts/bundle-release.mjs`。后者会：
+   - `pnpm deploy` 出守护进程及其生产依赖（含内置 `@earendil-works/pi-coding-agent`）；
+   - 在 `packages/pinion-ui` 执行 `bun run build`（Next `output: "standalone"`，`outputFileTracingRoot` 锁定到该包，避免把仓库其它内容与 pi 凭据追踪进产物），把 standalone 产物、`.next/static` 收拢到 `release/pinion/`，并剔除本地 `.env`；
+   - `scripts/fetch-bun.mjs` 下载对应平台/架构的官方便携 Bun，校验 SHA-256 并自检版本后放到 `release/bun/`；
+   - 写出 `manifest.json`（含 `bundledBunVersion`、`consoleRelativePath`、`launcherRelativePath`）与 `start-eda-pi.ps1`。
+   - 打包会**先清空目标目录**，因此验证时请用 `RELEASE_DIR=<临时目录>` 覆盖，避免动到正在使用的 `release/`。
+3. **启动**：`node scripts/launch.mjs`（或双击 `start-eda-pi.ps1`）按需拉起守护进程（`127.0.0.1:49620` 已在监听则跳过），用包内 Bun 启动 `pinion/server.js`，轮询 `/api/health` 通过后打开浏览器；`PINION_HOST`/`PINION_PORT` 可覆盖默认 `127.0.0.1:49630`，`EDA_NO_BROWSER=1` 可只起服务不开浏览器。守护进程本身不再托管前端，访问其静态路径会提示改用上述启动器。
+4. **运行时自检与同步更新**：
    - 在 Web UI 点击「检查更新」后，`agent-daemon` 同步更新自身、Web UI 静态资源以及相对路径 `./ext/eda-pi-bridge.eext`；
    - 若 `.eext` 壳版本号未变更，重启本地服务后直接生效，**无需重新导入 `.eext`**；
    - 仅当 `shellVersion` 变更时，UI 顶部弹出横幅并展示 `./ext/eda-pi-bridge.eext` 绝对路径，引导用户一键覆盖导入。

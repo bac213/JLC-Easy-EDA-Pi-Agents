@@ -1009,7 +1009,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         res.end(indexData);
       } catch {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('web-ui not built yet. Run `pnpm build:ui` first.');
+        res.end('The daemon does not serve a UI. Start the console: `node scripts/launch.mjs` (release) or `node scripts/launch-pinion.mjs` (repo).');
       }
     }
   });
