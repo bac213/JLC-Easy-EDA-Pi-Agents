@@ -191,6 +191,8 @@ function createMockBridge() {
   const createdWires = [];
   const createdFlags = [];
   const createdPorts = [];
+  const createdRects = [];
+  const createdTexts = [];
 
   const SYMBOLS = {
     'sym-ic': {
@@ -228,6 +230,8 @@ function createMockBridge() {
     createdWires,
     createdFlags,
     createdPorts,
+    createdRects,
+    createdTexts,
     placedComps,
     async callEda(method, args = []) {
       if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
@@ -336,6 +340,16 @@ function createMockBridge() {
         const storedRot = (((360 - (args[4] ?? 0)) % 360) + 360) % 360;
         createdPorts.push({ id: pid, dir: args[0], net: args[1], x: args[2], y: args[3], rot: storedRot, rawCreateRot: args[4] });
         return { primitiveId: pid, rotation: storedRot };
+      }
+      if (method === 'sch_PrimitiveRectangle.create') {
+        const rid = `rect${seq++}`;
+        createdRects.push({ id: rid, x: args[0], y: args[1], width: args[2], height: args[3], color: args[6] });
+        return { primitiveId: rid };
+      }
+      if (method === 'sch_PrimitiveText.create') {
+        const tid = `txt${seq++}`;
+        createdTexts.push({ id: tid, x: args[0], y: args[1], text: args[2], color: args[4] });
+        return { primitiveId: tid };
       }
       return undefined;
     },
@@ -928,4 +942,48 @@ test('eda_sch_connect locks wire net labels to horizontal segments AND forbids p
     res.style_corrections?.some((s) => s.includes('避线分支')),
     `expected 避线分支 correction, got: ${JSON.stringify(res.style_corrections)}`,
   );
+});
+
+test('adjacent 10-mil pitch same-side NetPorts align perfectly parallel AND region_box(refs+description) wraps completed module', async () => {
+  const bridge = createMockBridge();
+
+  // U1 at (500, 450): U1.3@(440, 415, 180°) and U1.4@(440, 405, 180°) — exact 10-mil adjacent pitch like UART_TX/UART_RX!
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 500, y: 450 },
+      { ref: 'R1', lcsc: 'C20002', x: 640, y: 475, rotation: 0 },
+    ],
+  });
+
+  // Pass unequal stubs (20 & 40) on adjacent 10-mil pins -> must align PARALLEL at the exact same X!
+  const conn = await connectSchematicNets(bridge, {
+    ports: [
+      { pin: 'U1.3', net: 'UART_TX', dir: 'OUT', stub: 20 },
+      { pin: 'U1.4', net: 'UART_RX', dir: 'IN', stub: 40 },
+    ],
+  });
+  assert.equal(conn.ok, true);
+  const tx = bridge.createdPorts.find((p) => p.net === 'UART_TX');
+  const rx = bridge.createdPorts.find((p) => p.net === 'UART_RX');
+  assert.ok(tx && rx, 'both UART_TX and UART_RX ports must be created');
+  assert.equal(tx.x, rx.x, `adjacent 10-mil ports must align parallel at same X, got tx.x=${tx.x}, rx.x=${rx.x}`);
+  assert.equal(tx.rot, 180, 'left-exiting OUT port storedRot=180');
+  assert.equal(rx.rot, 0, 'left-exiting IN port storedRot=0');
+
+  // Wrap completed module U1 + R1 in a region_box with title + description (no new components needed!)
+  const boxRes = await placeSchematicComponents(bridge, {
+    region_box: {
+      auto_fit: true,
+      refs: ['U1', 'R1'],
+      title: 'T3: CH32V003 主控与最小系统',
+      description: '内部 HSI 24MHz | 单线 SDI 调试 | 10k+100nF 复位',
+    },
+  });
+  assert.equal(boxRes.ok, true);
+  assert.ok(boxRes.region_rect_id, 'region rectangle must be created');
+  assert.ok(boxRes.region_title_id, 'region title text must be created');
+  assert.ok(boxRes.region_description_id, 'region description text must be created');
+  assert.equal(bridge.createdRects.length, 1);
+  assert.ok(bridge.createdRects[0].width >= 300, 'rect should wrap both U1 and R1 generously');
+  assert.equal(bridge.createdTexts.length, 2);
 });

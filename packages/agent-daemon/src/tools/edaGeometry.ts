@@ -853,12 +853,14 @@ export function checkHardPlacementCollisions(
 export interface CanvasOccupancySummary {
   occupied_bbox: [number, number, number, number];
   next_right_origin?: [number, number];
+  next_above_origin?: [number, number];
   next_below_origin?: [number, number];
+  suggest_new_page?: boolean;
   tip: string;
 }
 
 /**
- * Compute current occupied canvas bounding box and generous whitespace starting points for the NEXT micro-block.
+ * Compute current occupied canvas bounding box and generous whitespace starting points for the NEXT micro-block / module.
  */
 export function computeCanvasOccupancy(
   obstacles: PlacedObstacle[],
@@ -870,33 +872,51 @@ export function computeCanvasOccupancy(
   const db = safeArea.drawable_bbox;
   const tb = safeArea.title_block_bbox;
 
-  const rightX = Math.round((union.maxX + 220) / 10) * 10;
+  const rightX = Math.round((union.maxX + 260) / 10) * 10;
   const midY = Math.round(((union.minY + union.maxY) / 2) / 10) * 10;
   let nextRight: [number, number] | undefined;
-  if (!db || rightX <= db.maxX - 140) {
-    const safeY = tb && rightX >= tb.minX - 40 && midY <= tb.maxY + 120 ? Math.max(midY, tb.maxY + 160) : midY;
-    if (!db || safeY <= db.maxY - 80) {
+  if (!db || rightX <= db.maxX - 180) {
+    const safeY = tb && rightX >= tb.minX - 60 && midY <= tb.maxY + 140 ? Math.max(midY, tb.maxY + 180) : midY;
+    if (!db || safeY <= db.maxY - 100) {
       nextRight = [rightX, safeY];
     }
   }
 
-  const belowX = Math.round((Math.max(db ? db.minX + 120 : 120, union.minX + 80)) / 10) * 10;
-  const belowY = Math.round((union.minY - 200) / 10) * 10;
-  let nextBelow: [number, number] | undefined;
-  if ((!db || belowY >= db.minY + 100) && !(tb && belowX >= tb.minX - 60 && belowY <= tb.maxY + 80)) {
-    nextBelow = [belowX, belowY];
+  const colX = Math.round((Math.max(db ? db.minX + 140 : 140, union.minX + 80)) / 10) * 10;
+  const aboveY = Math.round((union.maxY + 240) / 10) * 10;
+  let nextAbove: [number, number] | undefined;
+  if (!db || aboveY <= db.maxY - 120) {
+    nextAbove = [colX, aboveY];
   }
 
-  const tip = nextRight
-    ? `当前子块占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]；画布免费请大方留白，下一微子块可优先从右侧 (${nextRight[0]}, ${nextRight[1]})${nextBelow ? ` 或下方 (${nextBelow[0]}, ${nextBelow[1]})` : ''} 起步。`
-    : nextBelow
-      ? `当前行右侧空间较少，下一微子块建议换行到下方 (${nextBelow[0]}, ${nextBelow[1]}) 起步（避开右下角标题栏）。`
-      : '当前页空间已较满，建议调用 eda_sch_edit(action="create_page") 新建原理图页继续绘制，切勿把器件硬挤在同一页！';
+  const belowY = Math.round((union.minY - 240) / 10) * 10;
+  let nextBelow: [number, number] | undefined;
+  if ((!db || belowY >= db.minY + 120) && !(tb && colX >= tb.minX - 60 && belowY <= tb.maxY + 100)) {
+    nextBelow = [colX, belowY];
+  }
+
+  const sheetW = db ? db.maxX - db.minX : 1100;
+  const sheetH = db ? db.maxY - db.minY : 760;
+  const occupiedRatio =
+    ((union.maxX - union.minX) * (union.maxY - union.minY)) / Math.max(1, sheetW * sheetH);
+  const suggestNewPage = (!nextRight && !nextAbove && !nextBelow) || occupiedRatio > 0.55;
+
+  const spots: string[] = [];
+  if (nextRight) spots.push(`右侧 (${nextRight[0]}, ${nextRight[1]})`);
+  if (nextAbove) spots.push(`上方 (${nextAbove[0]}, ${nextAbove[1]})`);
+  if (nextBelow) spots.push(`下方 (${nextBelow[0]}, ${nextBelow[1]})`);
+
+  const tip =
+    spots.length > 0 && !suggestNewPage
+      ? `当前占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]；画布免费请大方留白，下一块可优先从 ${spots.join(' 或 ')} 起步（跨模块留白 >= 220，绝不重叠；不够宽敞可直接建新页）。`
+      : '当前页已较充实，强烈建议调用 eda_sch_edit(action="create_page") 新建原理图页继续绘制新模块（电源/地符号与同名端口天然跨页互通），绝不要硬塞挤在同一页！';
 
   return {
     occupied_bbox: [union.minX, union.minY, union.maxX, union.maxY],
     ...(nextRight ? { next_right_origin: nextRight } : {}),
+    ...(nextAbove ? { next_above_origin: nextAbove } : {}),
     ...(nextBelow ? { next_below_origin: nextBelow } : {}),
+    ...(suggestNewPage ? { suggest_new_page: true } : {}),
     tip,
   };
 }

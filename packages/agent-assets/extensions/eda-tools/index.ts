@@ -454,9 +454,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             y: Type.Optional(Type.Number({ description: "左上角 Y（最大 Y，auto_fit=true 时自动计算）" })),
             width: Type.Optional(Type.Number({ description: "宽度（auto_fit=true 时自动计算）" })),
             height: Type.Optional(Type.Number({ description: "高度（auto_fit=true 时自动计算）" })),
-            auto_fit: Type.Optional(Type.Boolean({ description: "自动按本次放置的所有器件外框 + margin 包裹生成虚线框" })),
-            margin: Type.Optional(Type.Number({ description: "auto_fit 外扩边距，默认 60" })),
-            title: Type.Optional(Type.String({ description: "区域标题，如 'T1 电源模块'" })),
+            auto_fit: Type.Optional(
+              Type.Boolean({ description: "自动按本次放置器件或 refs 指定位号的外框 + margin 包裹生成模块框" }),
+            ),
+            refs: Type.Optional(
+              Type.Array(Type.String(), {
+                description:
+                  "可选：指定画布上已放置的本模块全部位号（如 ['U3','R20','C20','C21','C22','C23','SW1','J20']），可单独调用 eda_sch_place(region_box={auto_fit:true,refs:[...],title,description}) 为完工模块加框",
+              }),
+            ),
+            margin: Type.Optional(Type.Number({ description: "auto_fit 外扩边距，默认 65" })),
+            title: Type.Optional(Type.String({ description: "模块框标题，如 'T3: CH32V003 主控与最小系统'" })),
+            description: Type.Optional(
+              Type.String({ description: "可选：模块框顶部一行简明功能描述，如 '内部HSI 24MHz | 单线SDI调试 | 10k+100nF复位'" }),
+            ),
             color: Type.Optional(Type.String({ description: "边框颜色，默认 '#2563EB'" })),
           }),
         ),
@@ -580,7 +591,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   description: "端口方向：IN / OUT / BI，默认 BI",
                 }),
               ),
-              stub: Type.Optional(Type.Number({ description: "引出短导线长度，默认 30~40" })),
+              stub: Type.Optional(
+                Type.Number({
+                  description:
+                    "可选引出短导线长度（默认 30）；强烈建议留空让服务端将同侧相邻端口自动对齐到同一 X/Y 保持平行整齐",
+                }),
+              ),
               rotation: Type.Optional(
                 Type.Number({
                   description:

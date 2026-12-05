@@ -135,21 +135,24 @@ function buildDispatchBrief(
     lines.push(`  - .eda-agent/modules/${task.id}/circuit.yaml`);
     lines.push(`  - .eda-agent/modules/${task.id}/design.md`);
     if (targetPage?.trim() || task.canvas_region) {
-      lines.push("- 目标页与画布边界：");
+      lines.push("- 目标页与空间提示（脚本串行施工，底线是绝不与已有模块重叠且留白 >= 220；当前页不够宽敞直接新建图页 `create_page`，不必硬塞在狭小框内）：");
       if (targetPage?.trim()) lines.push(`  - target_page: ${targetPage.trim()}`);
       if (task.canvas_region) {
         const r = task.canvas_region;
-        lines.push(`  - canvas_region: x=${r.x}, y=${r.y}, width=${r.width}, height=${r.height}`);
+        lines.push(`  - 参考起步区（宽松建议，可按真实器件尺寸大方舒展或分页）: x=${r.x}, y=${r.y}, width=${r.width}, height=${r.height}`);
       }
+    } else {
+      lines.push("- 画布空间原则（脚本串行施工）：先查当前页真实 `occupied_bbox`，与已有模块留白 >= 220；当前页不够宽敞直接 `eda_sch_edit(action=\"create_page\")` 新建原理图页，画布免费绝不挤在一起。");
     }
     if (brief?.trim()) {
       lines.push(`- 主会话补充约束：\n  ${brief.trim()}`);
     }
     lines.push("- 交付契约：");
-    lines.push("  1. 严格按 circuit.yaml 放置器件、回读真实引脚坐标、连线与贴网络标签；");
-    lines.push("  2. 若器件库符号引脚或 UUID 与蓝图不符，立刻调 `ask_user` 停机询问；");
+    lines.push("  1. 严格按 circuit.yaml 放置器件、回读真实引脚坐标、连线与贴网络标签（上拉电阻顶端就近挂电源符，不要绕远拉长线）；");
+    lines.push("  2. 模块全部摆完连好线后，在空间允许时用 `eda_sch_place(region_box={auto_fit:true, refs:[...本模块全部位号], title, description})` 加上模块外框与简明描述；");
+    lines.push("  3. 若器件库符号引脚或 UUID 与蓝图不符，立刻调 `ask_user` 停机询问；");
     lines.push(
-      `  3. 完工后跑 \`eda_schematic_summary\` + \`eda_netlist_query(refresh=true)\` + \`eda_drc_check\` 自检，调 \`submit_artifact(task_id="${task.id}", summary)\` 交卷。`,
+      `  4. 完工后跑 \`eda_render_schematic\` + \`eda_netlist_query(refresh=true)\` + \`eda_drc_check\` 自检，调 \`submit_artifact(task_id="${task.id}", summary)\` 交卷。`,
     );
   }
   return lines.join("\n");

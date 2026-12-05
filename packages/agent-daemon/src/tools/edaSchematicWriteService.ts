@@ -603,8 +603,12 @@ export interface PlaceSchematicInput {
     width?: number;
     height?: number;
     auto_fit?: boolean;
+    /** Optional list of already-placed designators on the page (e.g. ["U3","R20","C20","C21","C22"]) to wrap in one module box */
+    refs?: string[];
     margin?: number;
     title?: string;
+    /** Optional concise 1-line module description rendered neatly under the title bar */
+    description?: string;
     color?: string;
   };
   notes?: Array<{ x: number; y: number; text: string; color?: string }>;
@@ -1001,9 +1005,10 @@ export async function placeSchematicComponents(
     }),
   );
 
-  // Draw optional region box (supports explicit coords OR auto_fit around placed parts)
+  // Draw optional module framing box (supports explicit coords, auto_fit on current batch, OR auto_fit on existing `refs`!)
   let regionRectId: string | undefined;
   let regionTitleId: string | undefined;
+  let regionDescId: string | undefined;
   if (input.region_box) {
     const rb = input.region_box;
     let rx: number | undefined = typeof rb.x === 'number' ? snapGrid(rb.x, 5) : undefined;
@@ -1012,12 +1017,33 @@ export async function placeSchematicComponents(
     let rh: number | undefined = typeof rb.height === 'number' ? Math.max(40, snapGrid(rb.height, 5)) : undefined;
 
     if (rb.auto_fit || rx === undefined || ry === undefined || rw === undefined || rh === undefined) {
-      const placedBoxes: BBox[] = placed
-        .map((p) => (p.bbox ? { minX: p.bbox[0], minY: p.bbox[1], maxX: p.bbox[2], maxY: p.bbox[3] } : null))
-        .filter((b): b is BBox => b !== null);
-      const union = mergeBBoxes(placedBoxes);
+      const targetBoxes: BBox[] = [];
+      if (Array.isArray(rb.refs) && rb.refs.length > 0) {
+        const refSet = new Set(rb.refs.map((r) => r.trim().toUpperCase()).filter(Boolean));
+        const obsByRef = new Map<string, BBox>();
+        for (const o of preCtx.obstacles) {
+          obsByRef.set(o.ref.toUpperCase(), o.fullBBox);
+        }
+        for (const p of placed) {
+          if (p.bbox) {
+            obsByRef.set(p.ref.toUpperCase(), { minX: p.bbox[0], minY: p.bbox[1], maxX: p.bbox[2], maxY: p.bbox[3] });
+          }
+        }
+        for (const r of refSet) {
+          const b = obsByRef.get(r);
+          if (b) targetBoxes.push(b);
+        }
+      }
+      if (targetBoxes.length === 0) {
+        for (const p of placed) {
+          if (p.bbox) {
+            targetBoxes.push({ minX: p.bbox[0], minY: p.bbox[1], maxX: p.bbox[2], maxY: p.bbox[3] });
+          }
+        }
+      }
+      const union = mergeBBoxes(targetBoxes);
       if (union) {
-        const margin = typeof rb.margin === 'number' && Number.isFinite(rb.margin) ? Math.max(20, rb.margin) : 60;
+        const margin = typeof rb.margin === 'number' && Number.isFinite(rb.margin) ? Math.max(25, rb.margin) : 65;
         rx = snapGrid(union.minX - margin, 10);
         ry = snapGrid(union.maxY + margin, 10); // EasyEDA sch_PrimitiveRectangle expects topLeftY (maxY)
         rw = Math.max(80, snapGrid(union.maxX - union.minX + margin * 2, 10));
@@ -1033,13 +1059,23 @@ export async function placeSchematicComponents(
           8000,
         )) as Record<string, unknown> | undefined;
         regionRectId = str(rect?.primitiveId) || undefined;
+        const hasDesc = Boolean(rb.description?.trim());
         if (rb.title?.trim()) {
+          const titleY = hasDesc ? ry + 26 : ry + 12;
           const txt = (await bridge.callEda(
             'sch_PrimitiveText.create',
-            [rx + 10, ry + 12, rb.title.trim(), 0, rb.color || '#2563EB', null, 12, true],
+            [rx + 10, titleY, rb.title.trim(), 0, rb.color || '#2563EB', null, 12, true],
             8000,
           )) as Record<string, unknown> | undefined;
           regionTitleId = str(txt?.primitiveId) || undefined;
+        }
+        if (hasDesc) {
+          const descTxt = (await bridge.callEda(
+            'sch_PrimitiveText.create',
+            [rx + 10, ry + 10, rb.description!.trim(), 0, '#475569', null, 9, false],
+            8000,
+          )) as Record<string, unknown> | undefined;
+          regionDescId = str(descTxt?.primitiveId) || undefined;
         }
       } catch (err) {
         errors.push(`region_box: ${err instanceof Error ? err.message : String(err)}`);
@@ -1092,6 +1128,7 @@ export async function placeSchematicComponents(
     placed,
     ...(regionRectId ? { region_rect_id: regionRectId } : {}),
     ...(regionTitleId ? { region_title_id: regionTitleId } : {}),
+    ...(regionDescId ? { region_description_id: regionDescId } : {}),
     ...(noteIds.length > 0 ? { note_ids: noteIds } : {}),
     ...(canvasOccupancy ? { canvas_occupancy: canvasOccupancy } : {}),
     ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
@@ -1210,11 +1247,12 @@ function estimateFlagBBox(
 
 function estimatePortBBox(wireDir: number, px: number, py: number): BBox {
   const dir = normalizeRotation90(wireDir);
-  // NetPort body always extends ~50 units outward along wireDir with ~±9 perpendicular height
-  if (dir === 0) return { minX: px - 2, minY: py - 9, maxX: px + 52, maxY: py + 9 };
-  if (dir === 180) return { minX: px - 52, minY: py - 9, maxX: px + 2, maxY: py + 9 };
-  if (dir === 90) return { minX: px - 9, minY: py - 2, maxX: px + 9, maxY: py + 52 };
-  return { minX: px - 9, minY: py - 52, maxX: px + 9, maxY: py + 2 };
+  // Real EasyEDA Pro NetPort pentagon/diamond is ~50 units long along wireDir and ~9 units tall (±4.5),
+  // so two adjacent 10-mil pitch pins (e.g. UART_TX & UART_RX) sit cleanly parallel without falsely colliding!
+  if (dir === 0) return { minX: px - 2, minY: py - 4.5, maxX: px + 50, maxY: py + 4.5 };
+  if (dir === 180) return { minX: px - 50, minY: py - 4.5, maxX: px + 2, maxY: py + 4.5 };
+  if (dir === 90) return { minX: px - 4.5, minY: py - 2, maxX: px + 4.5, maxY: py + 50 };
+  return { minX: px - 4.5, minY: py - 50, maxX: px + 4.5, maxY: py + 2 };
 }
 
 function inferPortWireDir(componentName: string, storedRot: number): 0 | 90 | 180 | 270 {
@@ -2752,7 +2790,72 @@ export async function connectSchematicNets(
     return natural;
   };
 
-  for (const p of signalPorts) {
+  // Pre-compute shared parallel stub lengths for same-component, same-side single-pin NetPorts
+  // so adjacent ports (e.g. UART_TX & UART_RX, OLED_SCL & OLED_SDA) always line up cleanly parallel!
+  interface PreparedSinglePort {
+    idx: number;
+    ep: RouteEndpoint;
+    net: string;
+    dir: 'IN' | 'OUT' | 'BI';
+    wireDir: 0 | 90 | 180 | 270;
+    requestedStub: number;
+    primId: string;
+  }
+  const parallelGroupStubByPortIdx = new Map<number, number>();
+  const singlePortsBySide = new Map<string, PreparedSinglePort[]>();
+
+  signalPorts.forEach((p, idx) => {
+    const net = str(p.net);
+    const dir = p.dir === 'IN' || p.dir === 'OUT' || p.dir === 'BI' ? p.dir : 'BI';
+    const rawRefs = Array.from(
+      new Set([...(p.pin ? [p.pin] : []), ...(Array.isArray(p.pins) ? p.pins : [])].map((s) => s.trim()).filter(Boolean)),
+    );
+    if (rawRefs.length !== 1) return;
+    const ep = resolveEndpoint(rawRefs[0]);
+    if (!ep || !ep.hasPinDirection) return;
+    const meta = pinByCoordKey.get(`${ep.x},${ep.y}`);
+    if (!meta) return;
+    const wireDir = normalizeRotation90(ep.rotation);
+    const requestedStub =
+      typeof p.stub === 'number' && Number.isFinite(p.stub)
+        ? p.stub <= 0
+          ? 0
+          : Math.max(5, snapGrid(p.stub, 5))
+        : 30;
+    const vec = dirVectorFromRotation(wireDir);
+    const rx = roundHalf(ep.x + vec.dx * requestedStub);
+    const ry = roundHalf(ep.y + vec.dy * requestedStub);
+    if (findOwnInlineWireHit(ep, rx, ry, estimatePortBBox(wireDir, rx, ry), net)) return;
+
+    const groupKey = `${meta.primitiveId}:${wireDir}`;
+    const arr = singlePortsBySide.get(groupKey) ?? [];
+    arr.push({ idx, ep, net, dir, wireDir, requestedStub, primId: meta.primitiveId });
+    singlePortsBySide.set(groupKey, arr);
+  });
+
+  for (const grp of singlePortsBySide.values()) {
+    if (grp.length < 2) continue;
+    const vec = dirVectorFromRotation(grp[0].wireDir);
+    const maxReq = Math.max(...grp.map((g) => g.requestedStub));
+    const candidates = Array.from(new Set([maxReq, 30, 40, 20, 50, 60, 80]));
+    for (const cand of candidates) {
+      const allClear = grp.every((item) => {
+        const cx = roundHalf(item.ep.x + vec.dx * cand);
+        const cy = roundHalf(item.ep.y + vec.dy * cand);
+        return (
+          (cand === 0 || segmentClearForStub(item.ep, item.ep, { x: cx, y: cy }, item.net)) &&
+          !hasPortCollision(item.ep, item.wireDir, cx, cy, item.net)
+        );
+      });
+      if (allClear) {
+        for (const item of grp) parallelGroupStubByPortIdx.set(item.idx, cand);
+        break;
+      }
+    }
+  }
+
+  for (let pIdx = 0; pIdx < signalPorts.length; pIdx++) {
+    const p = signalPorts[pIdx];
     const net = str(p.net);
     const dir = p.dir === 'IN' || p.dir === 'OUT' || p.dir === 'BI' ? p.dir : 'BI';
     const rawRefs = Array.from(
@@ -2779,12 +2882,15 @@ export async function connectSchematicNets(
         const ep = resolved[0];
         const vec = dirVectorFromRotation(ep.rotation);
         const wireDir = normalizeRotation90(ep.rotation);
+        const alignedStub = parallelGroupStubByPortIdx.get(pIdx);
         const requestedStub =
-          typeof p.stub === 'number' && Number.isFinite(p.stub)
-            ? p.stub <= 0
-              ? 0
-              : Math.max(5, snapGrid(p.stub, 5))
-            : 40;
+          alignedStub !== undefined
+            ? alignedStub
+            : typeof p.stub === 'number' && Number.isFinite(p.stub)
+              ? p.stub <= 0
+                ? 0
+                : Math.max(5, snapGrid(p.stub, 5))
+              : 30;
         let stubLen = requestedStub;
         const hasWireDir = ep.hasPinDirection || stubLen > 0;
         const safeRot = resolveAlignedPortRotation(dir, wireDir, p.rotation, hasWireDir, net);
