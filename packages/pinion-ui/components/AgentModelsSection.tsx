@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, RefreshCw, RotateCcw } from "lucide-react";
 import type { AgentRole, PiModel } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
+import { THINKING_LEVELS, thinkingLabel } from "@/lib/thinking";
 import { ModelPicker } from "./ModelPicker";
 
 interface RoleModelPref {
@@ -85,12 +86,12 @@ const ROLE_META: ReadonlyArray<{
 
 const THINKING_OPTIONS: ReadonlyArray<{ value: string; zh: string; en: string }> = [
   { value: "", zh: "默认思考等级", en: "Default thinking" },
-  { value: "off", zh: "关闭 (off)", en: "Off" },
-  { value: "minimal", zh: "极简 (minimal)", en: "Minimal" },
-  { value: "low", zh: "低 (low)", en: "Low" },
-  { value: "medium", zh: "中 (medium)", en: "Medium" },
-  { value: "high", zh: "高 (high)", en: "High" },
-  { value: "xhigh", zh: "极高 (xhigh)", en: "Extra High" },
+  // One ladder for both places: the picker bar and this dropdown.
+  ...THINKING_LEVELS.map((value) => ({
+    value,
+    zh: thinkingLabel(value, true),
+    en: thinkingLabel(value, false),
+  })),
 ];
 
 interface AgentModelsPayload {

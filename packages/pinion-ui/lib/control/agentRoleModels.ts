@@ -22,6 +22,7 @@ export const VALID_THINKING_LEVELS = new Set([
   "medium",
   "high",
   "xhigh",
+  "max",
 ]);
 
 export interface RoleModelPref {
