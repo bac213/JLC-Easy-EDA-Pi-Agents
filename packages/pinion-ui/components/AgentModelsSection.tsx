@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, RefreshCw, RotateCcw } from "lucide-react";
-import type { AgentRole } from "@/lib/control/types";
+import type { AgentRole, PiModel } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
+import { ModelPicker } from "./ModelPicker";
 
 interface RoleModelPref {
   provider: string;
@@ -92,8 +93,18 @@ const THINKING_OPTIONS: ReadonlyArray<{ value: string; zh: string; en: string }>
   { value: "xhigh", zh: "极高 (xhigh)", en: "Extra High" },
 ];
 
-function modelKey(provider: string, id: string): string {
-  return `${provider}::${id}`;
+interface AgentModelsPayload {
+  roleModels?: RoleModelsMap;
+  availableModels?: AvailableModelOption[];
+}
+
+async function fetchAgentModels(): Promise<AgentModelsPayload | null> {
+  const res = await fetch("/api/settings/agent-models", { cache: "no-store" });
+  if (!res.ok) return null;
+  // Every API route answers with the `{ ok, data }` envelope — reading the
+  // fields off the top level silently yields an empty model list.
+  const json = (await res.json()) as { data?: AgentModelsPayload } & AgentModelsPayload;
+  return json.data ?? json;
 }
 
 export function AgentModelsSection({
@@ -108,15 +119,29 @@ export function AgentModelsSection({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  const pickerModels = useMemo<PiModel[]>(
+    () =>
+      availableModels.map((m) => ({
+        id: m.id,
+        name: m.name,
+        provider: m.provider,
+        reasoning: m.reasoning,
+      })),
+    [availableModels],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/settings/agent-models", { cache: "no-store" });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          roleModels?: RoleModelsMap;
-          availableModels?: AvailableModelOption[];
-        };
+      let data = await fetchAgentModels();
+      // The model list comes from pi's metadata process and the route caps its
+      // wait at 4s, so a cold first open can come back empty. One retry — by
+      // then the process is warm — keeps the picker from opening with nothing.
+      if (data && (data.availableModels?.length ?? 0) === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        data = (await fetchAgentModels()) ?? data;
+      }
+      if (data) {
         setRoleModels(data.roleModels ?? {});
         setAvailableModels(data.availableModels ?? []);
       }
@@ -159,8 +184,8 @@ export function AgentModelsSection({
         body: JSON.stringify({ roleModels }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { roleModels?: RoleModelsMap };
-        setRoleModels(data.roleModels ?? {});
+        const json = (await res.json()) as { data?: { roleModels?: RoleModelsMap } };
+        setRoleModels(json.data?.roleModels ?? {});
         onFeedback(isZh ? "已保存 Agent 默认模型配置" : "Agent default models saved");
       } else {
         onFeedback(isZh ? "保存失败" : "Save failed");
@@ -203,7 +228,19 @@ export function AgentModelsSection({
           const matchedPreset = availableModels.find(
             (m) => m.provider === curProvider && m.id === curModelId,
           );
-          const selectVal = matchedPreset ? modelKey(matchedPreset.provider, matchedPreset.id) : "";
+          // A configured model that is no longer in the list still shows (and
+          // survives a save) instead of silently reverting to the default.
+          const currentModel: PiModel | null = matchedPreset
+            ? { id: matchedPreset.id, name: matchedPreset.name, provider: matchedPreset.provider }
+            : curModelId
+              ? {
+                  id: curModelId,
+                  name: `${curProvider ? `${curProvider} / ` : ""}${curModelId}`,
+                  provider: curProvider,
+                }
+              : null;
+          const inheritsParent =
+            role.id === "selection" || role.id === "script" || role.id === "audit";
 
           return (
             <div
@@ -241,42 +278,30 @@ export function AgentModelsSection({
               </div>
 
               <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-12">
-                {/* Quick preset picker from configured models */}
+                {/* Model: chosen from the configured list, never typed. */}
                 <div className="sm:col-span-7">
-                  <select
-                    value={selectVal}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (!val) {
-                        updateRole(role.id, { provider: "", modelId: "" });
-                        return;
-                      }
-                      const idx = val.indexOf("::");
-                      if (idx > 0) {
-                        updateRole(role.id, {
-                          provider: val.slice(0, idx),
-                          modelId: val.slice(idx + 2),
-                        });
-                      }
-                    }}
-                    className="w-full rounded-xl border border-line-strong bg-panel px-2.5 py-1.5 text-[12px] text-fg focus:border-line-focus focus:outline-none"
-                  >
-                    <option value="">
-                      {curModelId
-                        ? isZh
-                          ? `自定义：${curProvider ? `${curProvider} / ` : ""}${curModelId}`
-                          : `Custom: ${curProvider ? `${curProvider} / ` : ""}${curModelId}`
-                        : isZh
-                          ? `— 遵循默认（${role.id === "selection" || role.id === "script" || role.id === "audit" ? "继承父会话" : "Pi 全局"}）—`
-                          : "— Inherit / Default —"}
-                    </option>
-                    {availableModels.map((m) => (
-                      <option key={modelKey(m.provider, m.id)} value={modelKey(m.provider, m.id)}>
-                        {m.provider} / {m.name || m.id}
-                        {m.reasoning ? " (reasoning)" : ""}
-                      </option>
-                    ))}
-                  </select>
+                  <ModelPicker
+                    models={pickerModels}
+                    current={currentModel}
+                    thinkingLevels={[]}
+                    placement="auto"
+                    fullWidth
+                    emptyLabel={
+                      isZh
+                        ? `— 遵循默认（${inheritsParent ? "继承父会话" : "Pi 全局"}）—`
+                        : "— Inherit / Default —"
+                    }
+                    clearLabel={isZh ? "恢复默认（留空）" : "Use default (blank)"}
+                    emptyMessage={
+                      isZh
+                        ? "模型列表为空，请点右上角「刷新模型列表」"
+                        : "No models yet — use Refresh above"
+                    }
+                    onClear={() => updateRole(role.id, { provider: "", modelId: "" })}
+                    onPick={(m) =>
+                      updateRole(role.id, { provider: m.provider ?? "", modelId: m.id })
+                    }
+                  />
                 </div>
 
                 {/* Thinking level */}
@@ -296,23 +321,6 @@ export function AgentModelsSection({
                   </select>
                 </div>
 
-                {/* Manual override inputs (for custom provider / model id) */}
-                <div className="sm:col-span-5">
-                  <input
-                    value={curProvider}
-                    onChange={(e) => updateRole(role.id, { provider: e.target.value })}
-                    placeholder={isZh ? "Provider（可选，如 deepseek）" : "Provider (optional)"}
-                    className="w-full rounded-lg border border-line bg-panel/70 px-2.5 py-1 font-mono text-[11px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
-                  />
-                </div>
-                <div className="sm:col-span-7">
-                  <input
-                    value={curModelId}
-                    onChange={(e) => updateRole(role.id, { modelId: e.target.value })}
-                    placeholder={isZh ? "Model ID（留空则按默认规则）" : "Model ID (blank = default)"}
-                    className="w-full rounded-lg border border-line bg-panel/70 px-2.5 py-1 font-mono text-[11px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
-                  />
-                </div>
               </div>
 
               <div className="mt-1.5 text-[10.5px] text-fg-faint">

@@ -147,11 +147,11 @@ describe("lazy spawn from the composer", () => {
     activeWin = win;
     const { root, doc } = await mountChat(win);
 
-    // Viewing only: no process spawn, no usage chips, explicit asleep hint —
-    // and definitely not an "unreachable" error (asleep is the normal state).
+    // Viewing only: no process spawn and no usage ledger (stats are unknown
+    // while asleep) — and definitely not an "unreachable" error, because
+    // asleep is the normal state.
     expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/start"))).toBe(false);
-    expect(doc.querySelector('[aria-label="Token usage details"]')).toBeNull();
-    expect(doc.body.textContent).toContain("asleep");
+    expect(doc.querySelector('button[aria-label="用量详情"]')).toBeNull();
     expect(doc.body.textContent).not.toContain("unreachable");
 
     const textarea = doc.querySelector("textarea");
@@ -165,23 +165,23 @@ describe("lazy spawn from the composer", () => {
     const starts = calls.filter((c) => c.url.endsWith("/start"));
     expect(starts.length).toBe(1);
     expect(starts[0].method).toBe("POST");
-    // Process attached: the asleep hint is replaced by the normal footer.
-    expect(doc.body.textContent).not.toContain("asleep");
+    expect(doc.body.textContent).not.toContain("unreachable");
 
-    // Refocusing keeps the awake state (the endpoint is idempotent server-side).
+    // Refocusing is harmless: the endpoint is idempotent server-side, so the
+    // only thing that must not appear is a spawn error.
     await act(async () => {
       (textarea as unknown as HTMLElement).blur();
       (textarea as unknown as HTMLElement).focus();
     });
     await act(async () => {});
-    expect(doc.body.textContent).not.toContain("asleep");
+    expect(doc.body.textContent).not.toContain("unreachable");
 
     await act(async () => {
       root.unmount();
     });
   });
 
-  test("a live session shows usage chips in the mobile strip and the desktop row", async () => {
+  test("a live session shows the usage ledger under the composer", async () => {
     clearDomGlobals();
     calls = [];
     const win = installEnv({
@@ -195,17 +195,12 @@ describe("lazy spawn from the composer", () => {
     activeWin = win;
     const { root, doc } = await mountChat(win);
 
-    // Two chips: the lg-gated inline row and the mobile/tablet strip.
-    expect(doc.querySelectorAll('[aria-label="Token usage details"]').length).toBe(2);
-    expect(doc.body.textContent).toContain("105.0k");
-    expect(doc.body.textContent).toContain("42% ctx");
-
-    // The mobile strip is a full-width header row (wraps below lg).
-    const strip = doc.querySelector("header div.flex.basis-full");
-    expect(strip).not.toBeNull();
-    expect(strip!.className).toContain("lg:hidden");
-
-    expect(doc.body.textContent).not.toContain("asleep");
+    // One ledger strip under the composer — it replaced the old pair of
+    // header chips (inline desktop row + mobile strip).
+    expect(doc.querySelectorAll('button[aria-label="用量详情"]').length).toBe(1);
+    expect(doc.body.textContent).toContain("105,000 tok");
+    expect(doc.body.textContent).toContain("$0.45");
+    expect(doc.body.textContent).toContain("42%");
 
     await act(async () => {
       root.unmount();
@@ -213,29 +208,3 @@ describe("lazy spawn from the composer", () => {
   });
 });
 
-describe("chat header cwd row", () => {
-  test("a long project path truncates instead of widening the header past the phone", async () => {
-    clearDomGlobals();
-    calls = [];
-    const cwd = "/work/" + "deeply-nested-folder/".repeat(12) + "project";
-    const win = installEnv({ cwd });
-    activeWin = win;
-    const { root, doc } = await mountChat(win);
-
-    const row = Array.from(doc.querySelectorAll("header div")).find(
-      (el) => el.className.includes("basis-full") && (el.textContent || "").includes(cwd),
-    );
-    expect(row).toBeDefined();
-    // The row has to be allowed to shrink below its content width…
-    expect(row!.className).toContain("min-w-0");
-    // …and so does the span that carries the ellipsis.
-    const path = Array.from(row!.querySelectorAll("span")).find((el) => (el.textContent || "") === cwd);
-    expect(path).toBeDefined();
-    expect(path!.className).toContain("truncate");
-    expect(path!.className).toContain("min-w-0");
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-});

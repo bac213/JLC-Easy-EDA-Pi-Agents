@@ -16,9 +16,9 @@ const ROLE_OPTIONS: Array<{ id: AgentRole; zh: string; en: string; hintZh: strin
 ];
 
 /**
- * New-session dialog. Deliberately not a form: the workspace decides the
- * working directory and the session name, and the model comes from the
- * role's configured default — the only thing left to choose is the role.
+ * New-session dialog. The workspace decides the working directory and the
+ * model comes from the role's configured default, so the only choices are the
+ * role and the name — the name starts from "role-workspace" and stays editable.
  */
 export function NewSessionModal({
   defaultCwd,
@@ -42,6 +42,8 @@ export function NewSessionModal({
   const isZh = locale === "zh-CN";
   const [agentRole, setAgentRole] = useState<AgentRole>("orchestrator");
   const [roleOpen, setRoleOpen] = useState(false);
+  /** null = still the generated default; a string = what the user typed. */
+  const [nameOverride, setNameOverride] = useState<string | null>(null);
   const [cwd, setCwd] = useState(initialCwd || defaultCwd);
   const [roleDefaults, setRoleDefaults] = useState<
     Partial<Record<AgentRole, { provider: string; modelId: string; thinkingLevel?: string }>>
@@ -53,7 +55,17 @@ export function NewSessionModal({
     let active = true;
     fetch("/api/settings/agent-models", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
+      .then((json: unknown) => {
+        // `{ ok, data }` envelope, like every other API route.
+        const data = (
+          json as {
+            data?: {
+              roleModels?: Partial<
+                Record<AgentRole, { provider: string; modelId: string; thinkingLevel?: string }>
+              >;
+            };
+          } | null
+        )?.data;
         if (active && data?.roleModels) {
           setRoleDefaults(data.roleModels);
         }
@@ -72,6 +84,12 @@ export function NewSessionModal({
   const currentRole = ROLE_OPTIONS.find((o) => o.id === agentRole) ?? ROLE_OPTIONS[0];
   const roleDefault = roleDefaults[agentRole];
 
+  // Default name reads "编排-STM32温湿度显示" and keeps following the role
+  // until the user types, after which their text wins.
+  const roleLabel = isZh ? currentRole.zh : currentRole.en;
+  const defaultName = workspaceName?.trim() ? `${roleLabel}-${workspaceName.trim()}` : roleLabel;
+  const name = nameOverride ?? defaultName;
+
   const create = async () => {
     if (!cwd.trim()) {
       setError(t("newModal.cwdRequired"));
@@ -81,7 +99,7 @@ export function NewSessionModal({
     setError(null);
     try {
       const session = await pinion.sessions.create({
-        name: workspaceName?.trim() || undefined,
+        name: name.trim() || defaultName || undefined,
         cwd: cwd.trim(),
         parentSessionId: parentSessionId || null,
         agentRole,
@@ -176,15 +194,32 @@ export function NewSessionModal({
             )}
           </div>
 
-          {/* Facts the workspace already decides — shown, not editable. */}
+          {/* Name: prefilled from role + workspace, free to edit. */}
+          <div>
+            <label
+              htmlFor="new-session-name"
+              className="mb-1.5 block text-[11.5px] font-medium text-fg-muted"
+            >
+              {t("newModal.name")}
+            </label>
+            <input
+              id="new-session-name"
+              value={name}
+              onChange={(e) => setNameOverride(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void create();
+                }
+              }}
+              placeholder={t("newModal.namePlaceholder")}
+              className="w-full rounded-xl border border-line-strong bg-app px-3 py-2 text-[13px] text-fg placeholder:text-fg-faint focus:border-line-focus focus:outline-none"
+            />
+            <p className="mt-1 text-[10.5px] text-fg-faint">{t("newModal.nameHint")}</p>
+          </div>
+
+          {/* The one fact the workspace decides — shown, not editable. */}
           <dl className="overflow-hidden rounded-xl border border-line bg-app/60 text-[12px]">
-            <div className="flex items-baseline gap-3 border-b border-line/60 px-3 py-2">
-              <dt className="w-16 shrink-0 text-[11.5px] text-fg-muted">{t("newModal.name")}</dt>
-              <dd className="min-w-0 flex-1 truncate text-fg-secondary">
-                {workspaceName || "—"}
-                <span className="ml-1.5 text-[10.5px] text-fg-faint">{t("newModal.nameInherited")}</span>
-              </dd>
-            </div>
             <div className="flex items-baseline gap-3 px-3 py-2">
               <dt className="flex w-16 shrink-0 items-center gap-1 text-[11.5px] text-fg-muted">
                 <FolderGit2 size={11} /> {t("newModal.cwdShort")}
