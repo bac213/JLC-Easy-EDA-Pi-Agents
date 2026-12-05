@@ -2,6 +2,8 @@ import type { EdaBridge } from '../bridge/edaBridge.js';
 import {
   analyzeLayoutCollisions,
   bboxesOverlap,
+  checkHardPlacementCollisions,
+  computeCanvasOccupancy,
   computeSheetSafeArea,
   dirVectorFromRotation,
   expandBBox,
@@ -14,7 +16,9 @@ import {
   segmentsCollinearOverlap,
   solveOriginForPinAlign,
   transformLocalBBox,
+  transformLocalPoint,
   type BBox,
+  type CanvasOccupancySummary,
   type CompactSymbolGeometrySummary,
   type PlacedObstacle,
   type Point2D,
@@ -620,12 +624,127 @@ export async function placeSchematicComponents(
       canvas: safeArea,
       symbols: previews,
       ...(errors.length > 0 ? { errors } : {}),
-      tip: '建议两段式摆放：1) 先按信号流从左到右在 recommended_main_area 内摆主干 IC/连接器（大器件外缘净空 >= 100~140）；2) 再用 align:{my_pin,to,gap} 精准对齐挂外围阻容感（对地去耦电容按 rotate_hint 竖放）。',
+      tip: '【重要】原理图画布免费且极其宽裕，请大方摆开绝不要把器件挤在一小块里！必须按紧耦合微子块分步施工（每批最多 8 颗）：先摆子块 1（如 Type-C+ESD+R1/R2）→ 立刻调 eda_sch_connect 连好线 → 再按返回的 canvas_occupancy 推荐起点开下一子块。大器件净空 >= 120~180，外围阻容优先用 align 对齐引脚！',
     };
   }
 
-  // --- Placement mode ---
-  // Identify which designators are referenced by `align.to` so we only pre-fetch needed existing pins
+  // --- Placement mode: Micro-block batch limit + connect-first pacing gate + dry-run collision blocker ---
+  const MAX_MICRO_BLOCK_BATCH = 8;
+  if (comps.length > MAX_MICRO_BLOCK_BATCH) {
+    return {
+      ok: false,
+      blocked_by_pacing: true,
+      error: `拒绝单次摆放 ${comps.length} 颗器件（微子块单批上限 ${MAX_MICRO_BLOCK_BATCH} 颗）！请按紧耦合微子块分步施工：先只摆 1 个功能小块（如 Type-C + ESD + R1/R2 共 4 颗）并调用 eda_sch_connect 连好线，再摆下一块。原理图画布免费，请大方拉开间距！`,
+    };
+  }
+
+  // Fetch existing page context + wire count once for pacing gate, align anchors, and dry-run collision check
+  const [preCtx, preWiresRaw] = await Promise.all([
+    collectPageGeometryContext(bridge),
+    bridge.callEda('sch_PrimitiveWire.getAll', [], 8000).catch(() => []),
+  ]);
+  const existingPartCount = preCtx.obstacles.length;
+  const existingWireCount = Array.isArray(preWiresRaw) ? preWiresRaw.length : 0;
+  const preSafeArea = computeSheetSafeArea(preCtx.rawComps, pageCheck.pageInfo);
+  const preOccupancy = computeCanvasOccupancy(preCtx.obstacles, preSafeArea);
+
+  if (existingPartCount >= 4 && existingWireCount === 0 && comps.length > 2) {
+    return {
+      ok: false,
+      blocked_by_pacing: true,
+      ...(preOccupancy ? { canvas_occupancy: preOccupancy } : {}),
+      error: `当前页已有 ${existingPartCount} 颗已放置器件但尚未连线（导线数=0），已拦截继续批量摆放新子块！请先调用 eda_sch_connect 完成当前微子块的连线、电源/地符号与网络端口，再开启下一个微子块（仅需为当前子块补 1~2 颗阻容时可直接补放）。`,
+    };
+  }
+
+  // Dry-run placement simulation in memory BEFORE mutating the canvas -> block severe overlaps & title-block invasions cleanly!
+  if (comps.length > 0) {
+    const virtualPinMap = new Map<string, PinLocation>(preCtx.pinMap);
+    const proposedObstacles: PlacedObstacle[] = [];
+
+    for (const spec of comps) {
+      const ref = str(spec.ref) || '(未命名)';
+      const dev = lookupDevice(spec);
+      if (!dev) continue;
+      let geom = dev.geometry;
+      if (spec.sub_part && dev.symbolUuid) {
+        geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
+      }
+      if (!geom) continue;
+
+      const rot = normalizeRotation90(typeof spec.rotation === 'number' ? spec.rotation : 0);
+      const mirror = Boolean(spec.mirror);
+      let vx: number | undefined;
+      let vy: number | undefined;
+
+      if (spec.align) {
+        const targetPin = lookupPinInMap(virtualPinMap, spec.align.to);
+        const localPin = findLocalPinInGeom(geom, spec.align.my_pin);
+        if (targetPin && localPin) {
+          const vec = dirVectorFromRotation(targetPin.rotation);
+          const gap = typeof spec.align.gap === 'number' && Number.isFinite(spec.align.gap) ? spec.align.gap : 0;
+          const ox = typeof spec.align.offset_x === 'number' && Number.isFinite(spec.align.offset_x) ? spec.align.offset_x : 0;
+          const oy = typeof spec.align.offset_y === 'number' && Number.isFinite(spec.align.offset_y) ? spec.align.offset_y : 0;
+          const solved = solveOriginForPinAlign(
+            localPin.x,
+            localPin.y,
+            roundHalf(targetPin.x + vec.dx * gap + ox),
+            roundHalf(targetPin.y + vec.dy * gap + oy),
+            rot,
+            mirror,
+          );
+          vx = solved.x;
+          vy = solved.y;
+        }
+      } else if (typeof spec.x === 'number' && typeof spec.y === 'number') {
+        vx = snapGrid(spec.x, 5);
+        vy = snapGrid(spec.y, 5);
+      }
+
+      if (vx === undefined || vy === undefined) continue;
+
+      proposedObstacles.push({
+        ref,
+        primitiveId: `virtual-${ref}`,
+        x: vx,
+        y: vy,
+        rotation: rot,
+        mirror,
+        bodyBBox: transformLocalBBox(geom.bodyBBox, vx, vy, rot, mirror),
+        fullBBox: transformLocalBBox(geom.fullBBox, vx, vy, rot, mirror),
+        pinCount: geom.pins.length,
+      });
+
+      const vPins: PinLocation[] = geom.pins.map((p) => {
+        const wp = transformLocalPoint(p.x, p.y, vx!, vy!, rot, mirror);
+        return {
+          designator: ref,
+          primitiveId: `virtual-${ref}`,
+          pinNumber: p.pinNumber,
+          pinName: p.pinName,
+          x: wp.x,
+          y: wp.y,
+          rotation: normalizeRotation90(p.rotation + rot),
+        };
+      });
+      registerPinsInMap(virtualPinMap, vPins);
+    }
+
+    const hardCollisions = checkHardPlacementCollisions(preCtx.obstacles, proposedObstacles, preSafeArea);
+    if (hardCollisions.length > 0) {
+      return {
+        ok: false,
+        blocked_by_collision: true,
+        collisions: hardCollisions,
+        canvas: preSafeArea,
+        ...(preOccupancy ? { canvas_occupancy: preOccupancy } : {}),
+        error:
+          '写前碰撞预检未通过，已拦截本次写入（画布未被修改）。原理图画布免费，请根据 collisions 大方拉开间距（大器件净空 >= 120~180、避开标题栏）或改用 align / canvas_occupancy 推荐起点后重试！',
+      };
+    }
+  }
+
+  // Identify which designators are referenced by `align.to` for in-batch chained pin readbacks
   const alignTargetRefs = new Set<string>();
   for (const s of comps) {
     if (s.align?.to) {
@@ -634,23 +753,7 @@ export async function placeSchematicComponents(
     }
   }
 
-  const sessionPinMap = new Map<string, PinLocation>();
-  if (alignTargetRefs.size > 0) {
-    const existingComps = ((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
-      | Array<Record<string, unknown>>
-      | undefined) ?? [];
-    const matched = (Array.isArray(existingComps) ? existingComps : []).filter(
-      (c) =>
-        str(c.componentType) === 'part' &&
-        alignTargetRefs.has(str(c.designator).toUpperCase()),
-    );
-    await Promise.all(
-      matched.map(async (c) => {
-        const pins = await fetchPinsForPrimitive(bridge, str(c.primitiveId), str(c.designator));
-        registerPinsInMap(sessionPinMap, pins);
-      }),
-    );
-  }
+  const sessionPinMap = new Map<string, PinLocation>(preCtx.pinMap);
 
   const placed: PlacedItemResult[] = [];
   const placedPinCache = new Map<string, PinLocation[]>();
@@ -893,14 +996,16 @@ export async function placeSchematicComponents(
     }
   }
 
-  // Run lightweight layout collision & sheet-boundary check on the updated page
+  // Run lightweight layout collision & sheet-boundary check + occupancy guidance on the updated page
   let layoutWarnings: string[] = [];
   let safeArea = undefined;
+  let canvasOccupancy: CanvasOccupancySummary | undefined = undefined;
   try {
     const pageCtx = await collectPageGeometryContext(bridge);
     safeArea = computeSheetSafeArea(pageCtx.rawComps, pageCheck.pageInfo);
     const focusRefs = new Set(placed.map((p) => p.ref));
     layoutWarnings = analyzeLayoutCollisions(pageCtx.obstacles, safeArea, placedNotes, focusRefs);
+    canvasOccupancy = computeCanvasOccupancy(pageCtx.obstacles, safeArea);
   } catch {
     // Non-fatal
   }
@@ -915,6 +1020,7 @@ export async function placeSchematicComponents(
     ...(regionRectId ? { region_rect_id: regionRectId } : {}),
     ...(regionTitleId ? { region_title_id: regionTitleId } : {}),
     ...(noteIds.length > 0 ? { note_ids: noteIds } : {}),
+    ...(canvasOccupancy ? { canvas_occupancy: canvasOccupancy } : {}),
     ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
@@ -1871,6 +1977,8 @@ export async function connectSchematicNets(
   const uniquePortIds = Array.from(new Set(portIds));
   const uniqueCorrections = Array.from(new Set(styleCorrections)).slice(0, 12);
   const uniqueWarnings = Array.from(new Set(styleWarnings)).slice(0, 8);
+  const safeArea = computeSheetSafeArea(pageCtx.rawComps, pageCheck.pageInfo);
+  const canvasOccupancy = computeCanvasOccupancy(obstacles, safeArea);
 
   clearNetlistCache();
 
@@ -1885,6 +1993,7 @@ export async function connectSchematicNets(
     ...(uniqueWireIds.length > 0 ? { wire_ids: uniqueWireIds } : {}),
     ...(uniqueFlagIds.length > 0 ? { flag_ids: uniqueFlagIds } : {}),
     ...(uniquePortIds.length > 0 ? { port_ids: uniquePortIds } : {}),
+    ...(canvasOccupancy ? { canvas_occupancy: canvasOccupancy } : {}),
     ...(uniqueCorrections.length > 0 ? { style_corrections: uniqueCorrections } : {}),
     ...(uniqueWarnings.length > 0 ? { style_warnings: uniqueWarnings } : {}),
     ...(errors.length > 0 ? { errors } : {}),

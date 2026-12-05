@@ -323,7 +323,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_place",
       label: "原理图几何预查与对齐放器件",
       description:
-        "支持两种模式：(1) preview_only=true（推荐先跑）：不改画布，一次查清当前页图框安全区 canvas 及每个器件的符号尺寸、各边引脚分布与 2-pin 旋转提示 rotate_hint；(2) 批量摆放：主干 IC/连接器用绝对坐标 (x,y) 在 recommended_main_area 内留足走廊（大器件间距 >= 100~140）先摆，外围阻容感优先用 align:{my_pin,to,gap} 精准对齐引脚直连。画风规范：对地去耦电容/下拉电阻请摆在电源或信号线【下方】，使电源/信号接上端、GND 接下端朝下（避免倒立朝天 GND）。放完自动返回精确引脚坐标、bbox 及碰撞/侵入标题栏警告 layout_warnings。",
+        "支持两种模式：(1) preview_only=true（推荐先跑，不限数量）：不改画布，一次查清当前页图框安全区 canvas 及所有待摆器件的符号尺寸、各边引脚分布与 2-pin 旋转提示 rotate_hint；(2) 微子块摆放（单批硬上限 8 颗，且必须把当前子块连好线才能开下一块）：【原理图画布免费，请大方摆开绝不要把器件挤在一小块里！】主干 IC/连接器外缘净空 >= 120~180，外围阻容感优先用 align:{my_pin,to,gap:50~80} 精确对齐引脚（对地电容/下拉电阻摆在电源/信号线下方使 GND 朝下）。写前自动做碰撞/标题栏拦截预检（重叠直接拒写不脏画布），摆完返回精确引脚坐标、layout_warnings 及下一子块宽敞起点 canvas_occupancy。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),

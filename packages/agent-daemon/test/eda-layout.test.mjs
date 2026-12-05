@@ -283,6 +283,9 @@ function createMockBridge() {
           };
         });
       }
+      if (method === 'sch_PrimitiveWire.getAll') {
+        return createdWires;
+      }
       if (method === 'sch_PrimitiveWire.create') {
         const wid = `w${seq++}`;
         createdWires.push({ id: wid, line: args[0], net: args[1] });
@@ -501,4 +504,83 @@ test('eda_sch_connect auto-coalesces adjacent same-net pins and supports L-bend 
   const busGnd = bridge.createdFlags.find((f) => f.y === 335);
   assert.ok(busGnd, `expected coalesced bus GND at y=335, got ${JSON.stringify(bridge.createdFlags)}`);
   assert.equal(busGnd.rot, 0);
+  // Verify canvas_occupancy is returned for next micro-block planning
+  assert.ok(res.canvas_occupancy?.occupied_bbox);
+  assert.ok(res.canvas_occupancy?.next_right_origin);
+});
+
+test('eda_sch_place enforces micro-block batch limit (<=8), connect-first pacing, and dry-run collision blocking', async () => {
+  const bridge = createMockBridge();
+
+  // 1. >8 components in one batch -> blocked before touching canvas
+  const tooMany = await placeSchematicComponents(bridge, {
+    components: Array.from({ length: 9 }, (_, i) => ({
+      ref: `R${i + 1}`,
+      lcsc: 'C20002',
+      x: 100 + i * 80,
+      y: 600,
+    })),
+  });
+  assert.equal(tooMany.ok, false);
+  assert.equal(tooMany.blocked_by_pacing, true);
+  assert.equal(bridge.placedComps.size, 0);
+
+  // 2. Dry-run collision blocking: overlapping body & title-block invasion both blocked with ZERO canvas pollution!
+  const overlapBatch = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 300, y: 500 },
+      { ref: 'C1', lcsc: 'C30003', x: 300, y: 500 }, // directly on top of U1!
+    ],
+  });
+  assert.equal(overlapBatch.ok, false);
+  assert.equal(overlapBatch.blocked_by_collision, true);
+  assert.equal(bridge.placedComps.size, 0, 'dry-run blocker must leave canvas untouched');
+
+  const titleBlockBatch = await placeSchematicComponents(bridge, {
+    components: [{ ref: 'C9', lcsc: 'C30003', x: 600, y: 120 }], // inside A4 title block
+  });
+  assert.equal(titleBlockBatch.ok, false);
+  assert.equal(titleBlockBatch.blocked_by_collision, true);
+  assert.ok(titleBlockBatch.collisions.some((c) => c.includes('标题栏')));
+  assert.equal(bridge.placedComps.size, 0);
+
+  // 3. Place clean micro-block 1 (4 components) -> succeeds and returns canvas_occupancy
+  const block1 = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 300, y: 500 },
+      { ref: 'R1', lcsc: 'C20002', align: { my_pin: '2', to: 'U1.1', gap: 60 } },
+      { ref: 'R2', lcsc: 'C20002', align: { my_pin: '2', to: 'U1.2', gap: 60 } },
+      { ref: 'C1', lcsc: 'C30003', rotation: 270, align: { my_pin: '1', to: 'U1.5', gap: 60 } },
+    ],
+  });
+  assert.equal(block1.ok, true);
+  assert.equal(block1.placed_count, 4);
+  assert.ok(block1.canvas_occupancy?.next_right_origin);
+
+  // 4. Attempting to dump block 2 (3 components) BEFORE wiring block 1 (wires===0) -> blocked!
+  const block2Premature = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U2', lcsc: 'C10001', x: 700, y: 500 },
+      { ref: 'C2', lcsc: 'C30003', x: 840, y: 500 },
+      { ref: 'C3', lcsc: 'C30003', x: 920, y: 500 },
+    ],
+  });
+  assert.equal(block2Premature.ok, false);
+  assert.equal(block2Premature.blocked_by_pacing, true);
+  assert.equal(bridge.placedComps.size, 4);
+
+  // 5. After connecting block 1, placing block 2 at generous whitespace succeeds!
+  await connectSchematicNets(bridge, {
+    wires: [{ from: 'R1.2', to: 'U1.1' }],
+    flags: [{ pins: ['U1.3', 'U1.4'], net: 'GND' }],
+  });
+  const block2Ok = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U2', lcsc: 'C10001', x: 700, y: 500 },
+      { ref: 'C2', lcsc: 'C30003', x: 840, y: 500 },
+      { ref: 'C3', lcsc: 'C30003', x: 920, y: 500 },
+    ],
+  });
+  assert.equal(block2Ok.ok, true);
+  assert.equal(block2Ok.placed_count, 3);
 });

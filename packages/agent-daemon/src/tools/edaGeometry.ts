@@ -698,15 +698,15 @@ export function analyzeLayoutCollisions(
         continue;
       }
 
-      // Check IC-to-IC clearance (multi-pin parts >= 6 pins need routing corridor >= 80)
+      // Check IC-to-IC clearance (multi-pin parts >= 6 pins need generous routing corridor >= 120)
       const g = bboxGap(a.fullBBox, b.fullBBox);
-      if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 60) {
+      if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 100) {
         warnings.push(
-          `大器件间距偏小: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（建议 >= 80~120 以留出走线和旗标空间）`,
+          `大器件间距偏小: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（原理图画布免费，建议拉开到 >= 120~180 以留足走线/旗标/端口空间）`,
         );
-      } else if (g.dx < 15 && g.dy < 15 && g.dist < 15) {
+      } else if (g.dx < 25 && g.dy < 25 && g.dist < 25) {
         warnings.push(
-          `器件过挤: ${a.ref} 与 ${b.ref} 间距仅 ${Math.round(g.dist)}（建议 >= 20~30 防标签叠字）`,
+          `器件过挤: ${a.ref} 与 ${b.ref} 间距仅 ${Math.round(g.dist)}（建议拉开到 >= 35~50 防阻值字与旗标叠字）`,
         );
       }
     }
@@ -751,6 +751,117 @@ export function analyzeLayoutCollisions(
   }
 
   return warnings.slice(0, 12);
+}
+
+/**
+ * Hard pre-placement collision check (dry-run before mutating the EasyEDA canvas).
+ * Blocks severe overlaps, pin-zone collisions, IC face-to-face crowding (< 60), and title-block invasions.
+ */
+export function checkHardPlacementCollisions(
+  existingObstacles: PlacedObstacle[],
+  proposedObstacles: PlacedObstacle[],
+  safeArea: SheetSafeArea,
+): string[] {
+  const blockers: string[] = [];
+
+  const checkPair = (a: PlacedObstacle, b: PlacedObstacle) => {
+    if (bboxesOverlap(a.bodyBBox, b.bodyBBox, true)) {
+      blockers.push(
+        `本体重叠: ${a.ref} [${a.bodyBBox.minX}..${a.bodyBBox.maxX}, ${a.bodyBBox.minY}..${a.bodyBBox.maxY}] 与 ${b.ref} [${b.bodyBBox.minX}..${b.bodyBBox.maxX}, ${b.bodyBBox.minY}..${b.bodyBBox.maxY}] 重叠！请拉大间距或换用 align`,
+      );
+      return;
+    }
+    if (bboxesOverlap(a.fullBBox, b.fullBBox, true)) {
+      blockers.push(
+        `引脚区重叠: ${a.ref} 与 ${b.ref} 引脚外框相交，请至少拉开 40~80 单位`,
+      );
+      return;
+    }
+    const g = bboxGap(a.fullBBox, b.fullBBox);
+    if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 60) {
+      blockers.push(
+        `大器件贴脸: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（原理图画布免费，大器件间距至少需 >= 120~180！）`,
+      );
+    }
+  };
+
+  // Proposed vs existing
+  for (const prop of proposedObstacles) {
+    for (const ex of existingObstacles) {
+      checkPair(prop, ex);
+    }
+  }
+  // Proposed vs proposed
+  for (let i = 0; i < proposedObstacles.length; i++) {
+    for (let j = i + 1; j < proposedObstacles.length; j++) {
+      checkPair(proposedObstacles[i], proposedObstacles[j]);
+    }
+  }
+
+  // Title block invasion check
+  const tb = safeArea.title_block_bbox;
+  if (safeArea.has_sheet && tb) {
+    for (const prop of proposedObstacles) {
+      if (bboxesOverlap(prop.fullBBox, tb, true)) {
+        blockers.push(
+          `侵入标题栏: ${prop.ref} (x=${prop.fullBBox.minX}..${prop.fullBBox.maxX}, y=${prop.fullBBox.minY}..${prop.fullBBox.maxY}) 落入右下角标题栏区 (x>=${tb.minX}, y<=${tb.maxY})，请摆在 y>=${tb.maxY + 40} 或 x<=${tb.minX - 40}`,
+        );
+      }
+    }
+  }
+
+  return blockers.slice(0, 10);
+}
+
+export interface CanvasOccupancySummary {
+  occupied_bbox: [number, number, number, number];
+  next_right_origin?: [number, number];
+  next_below_origin?: [number, number];
+  tip: string;
+}
+
+/**
+ * Compute current occupied canvas bounding box and generous whitespace starting points for the NEXT micro-block.
+ */
+export function computeCanvasOccupancy(
+  obstacles: PlacedObstacle[],
+  safeArea: SheetSafeArea,
+): CanvasOccupancySummary | undefined {
+  const union = mergeBBoxes(obstacles.map((o) => o.fullBBox));
+  if (!union) return undefined;
+
+  const db = safeArea.drawable_bbox;
+  const tb = safeArea.title_block_bbox;
+
+  const rightX = Math.round((union.maxX + 220) / 10) * 10;
+  const midY = Math.round(((union.minY + union.maxY) / 2) / 10) * 10;
+  let nextRight: [number, number] | undefined;
+  if (!db || rightX <= db.maxX - 140) {
+    const safeY = tb && rightX >= tb.minX - 40 && midY <= tb.maxY + 120 ? Math.max(midY, tb.maxY + 160) : midY;
+    if (!db || safeY <= db.maxY - 80) {
+      nextRight = [rightX, safeY];
+    }
+  }
+
+  const belowX = Math.round((Math.max(db ? db.minX + 120 : 120, union.minX + 80)) / 10) * 10;
+  const belowY = Math.round((union.minY - 200) / 10) * 10;
+  let nextBelow: [number, number] | undefined;
+  if ((!db || belowY >= db.minY + 100) && !(tb && belowX >= tb.minX - 60 && belowY <= tb.maxY + 80)) {
+    nextBelow = [belowX, belowY];
+  }
+
+  const tip = nextRight
+    ? `当前子块占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]；画布免费请大方留白，下一微子块可优先从右侧 (${nextRight[0]}, ${nextRight[1]})${nextBelow ? ` 或下方 (${nextBelow[0]}, ${nextBelow[1]})` : ''} 起步。`
+    : nextBelow
+      ? `当前行右侧空间较少，下一微子块建议换行到下方 (${nextBelow[0]}, ${nextBelow[1]}) 起步（避开右下角标题栏）。`
+      : '当前页空间已较满，建议调用 eda_sch_edit(action="create_page") 新建原理图页继续绘制，切勿把器件硬挤在同一页！';
+
+  return {
+    occupied_bbox: [union.minX, union.minY, union.maxX, union.maxY],
+    ...(nextRight ? { next_right_origin: nextRight } : {}),
+    ...(nextBelow ? { next_below_origin: nextBelow } : {}),
+    tip,
+  };
 }
 
 // ============================================================================
