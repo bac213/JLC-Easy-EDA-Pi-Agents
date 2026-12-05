@@ -453,7 +453,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   },
                 ),
               ),
-              stub: Type.Optional(Type.Number({ description: "引出短导线长度（10 mil 单位），默认电源/地 20~30、NET 标签 50" })),
+              stub: Type.Optional(
+                Type.Number({
+                  description:
+                    "可选引出短导线长度（10 mil 单位）；日常强烈建议留空让服务端自动等长对称与碰撞避让（避免相邻引脚一长一短不对称）",
+                }),
+              ),
               bend_y: Type.Optional(
                 Type.Number({
                   description:
