@@ -42,7 +42,16 @@ export interface CompactSymbolGeometrySummary {
 
 export interface SheetSafeArea {
   has_sheet: boolean;
+  /** 图幅标签：以实际图框几何为准（无法测量时才回退到标题栏文本） */
   page_size?: string;
+  /** page_size 的来源：实测图纸符号几何 / 标题栏元数据文本 / 默认值 */
+  page_size_source?: 'sheet_symbol_geometry' | 'title_block_text' | 'default';
+  /** 实测图框尺寸（10mil 单位），仅在测量成功时给出 */
+  sheet_size?: { width: number; height: number };
+  /** 标题栏 / 图纸属性里的图页尺寸文本（可能与实际图框不一致） */
+  page_size_text?: string;
+  /** 文本与实际图框不一致时的说明 */
+  note?: string;
   coord_system?: string;
   estimated?: boolean;
   sheet_bbox?: BBox;
@@ -558,9 +567,12 @@ interface SheetPreset {
 }
 
 // Dimensions in EasyEDA Pro schematic units (10 mil = 0.254 mm)
+// A4 = 1170x825 per @jlceda/pro-api-types ("图页尺寸是硬约束（如 A4 = 1170×825，单位 10mil）");
+// A3 = 1655x1170 measured live via lib_Symbol.getGeometry on a real A3 page.
+// These presets are only a fallback + label matcher: real frame geometry wins whenever measurable.
 const SHEET_PRESETS: Record<string, SheetPreset> = {
-  A4: { width: 1165, height: 825, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
-  A3: { width: 1650, height: 1165, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
+  A4: { width: 1170, height: 825, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
+  A3: { width: 1655, height: 1170, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
   A2: { width: 2335, height: 1650, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
   A1: { width: 3305, height: 2335, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
   A0: { width: 4675, height: 3305, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
@@ -584,9 +596,12 @@ function detectPageSizeKey(
       ? (pageInfo.titleBlockData as Record<string, { value?: unknown }>)
       : undefined;
 
+  // NOTE: these are user-editable metadata texts, NOT the drawn frame size.
   const candidates = [
     sheetOther?.['Page Size'],
+    sheetOther?.['Size'],
     tb?.['Page Size']?.value,
+    tb?.['Size']?.value,
     sheetSub?.name,
     tb?.Symbol?.value,
     tb?.Device?.value,
@@ -604,10 +619,124 @@ function detectPageSizeKey(
   return undefined;
 }
 
+/**
+ * Real drawn sheet frame size, measured from the page's sheet symbol geometry.
+ */
+export interface SheetFrameMeasurement {
+  width: number;
+  height: number;
+  source: 'sheet_symbol_geometry';
+}
+
+/** A sheet frame is never smaller than this (A4 = 1170x825); guards against bogus symbol bboxes. */
+const SHEET_MIN_DIMENSION = 300;
+
+function isUsableLibraryUuid(v: unknown): v is string {
+  return typeof v === 'string' && v.trim() !== '' && v.trim() !== 'undefined';
+}
+
+/**
+ * Match measured frame dimensions to the closest known sheet preset (either orientation).
+ * Returns undefined for custom sizes.
+ */
+export function matchSheetPresetKey(width: number, height: number): string | undefined {
+  let best: string | undefined;
+  let bestErr = Infinity;
+  for (const [key, p] of Object.entries(SHEET_PRESETS)) {
+    for (const [w, h] of [
+      [p.width, p.height],
+      [p.height, p.width],
+    ] as const) {
+      const err = Math.abs(width - w) / w + Math.abs(height - h) / h;
+      if (err < bestErr) {
+        bestErr = err;
+        best = key;
+      }
+    }
+  }
+  // ~3% per side tolerance absorbs EDA rounding (e.g. A3 measured 1655x1170)
+  return bestErr <= 0.06 ? best : undefined;
+}
+
+/**
+ * Measure the real drawn sheet frame of the current page via `lib_Symbol.getGeometry` on its sheet symbol.
+ *
+ * Why: the title block / `otherProperty['Page Size']` text is user-editable metadata and can disagree with
+ * the drawn frame. Verified live: a page whose frame measured 1655x1170 (A3) still reported "A4" in both
+ * `otherProperty['Page Size']` and `titleBlockData['Page Size']`, which made every boundary check wrong.
+ */
+export async function fetchSheetFrameMeasurement(
+  bridge: EdaBridge,
+  rawComps: Array<Record<string, unknown>>,
+): Promise<SheetFrameMeasurement | undefined> {
+  const sheetComp = rawComps.find((c) => String(c.componentType ?? '').trim() === 'sheet');
+  if (!sheetComp) return undefined;
+
+  const symbol =
+    sheetComp.symbol && typeof sheetComp.symbol === 'object'
+      ? (sheetComp.symbol as Record<string, unknown>)
+      : undefined;
+  const component =
+    sheetComp.component && typeof sheetComp.component === 'object'
+      ? (sheetComp.component as Record<string, unknown>)
+      : undefined;
+
+  const symbolUuid = [symbol?.uuid, component?.uuid]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .find((v) => v !== '');
+  if (!symbolUuid) return undefined;
+
+  // 'project' = current project's library, which is where the page's sheet symbol lives.
+  const libraryUuids = Array.from(
+    new Set(
+      ['project', symbol?.libraryUuid, component?.libraryUuid]
+        .map((v) => (isUsableLibraryUuid(v) ? v.trim() : ''))
+        .filter((v) => v !== ''),
+    ),
+  );
+
+  const dimsFromBox = (box: unknown): { w: number; h: number } | undefined => {
+    if (!box || typeof box !== 'object') return undefined;
+    const b = box as Record<string, unknown>;
+    const minX = Number(b.minX);
+    const minY = Number(b.minY);
+    const maxX = Number(b.maxX);
+    const maxY = Number(b.maxY);
+    if (![minX, minY, maxX, maxY].every(Number.isFinite)) return undefined;
+    const w = Math.abs(maxX - minX);
+    const h = Math.abs(maxY - minY);
+    if (w < SHEET_MIN_DIMENSION || h < SHEET_MIN_DIMENSION) return undefined;
+    return { w, h };
+  };
+
+  for (const libraryUuid of libraryUuids) {
+    try {
+      const geom = (await bridge.callEda('lib_Symbol.getGeometry', [symbolUuid, libraryUuid], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (!geom || typeof geom !== 'object') continue;
+      // bodyBBox covers the drawn graphics only (no pin overhang) -> the frame itself
+      const dims = dimsFromBox(geom.bodyBBox) ?? dimsFromBox(geom.fullBBox);
+      if (!dims) continue;
+      const rot = normalizeRotation90(Number(sheetComp.rotation ?? 0));
+      const swapped = rot === 90 || rot === 270;
+      return {
+        width: roundHalf(swapped ? dims.h : dims.w),
+        height: roundHalf(swapped ? dims.w : dims.h),
+        source: 'sheet_symbol_geometry',
+      };
+    } catch {
+      // try the next library candidate
+    }
+  }
+  return undefined;
+}
+
 export function computeSheetSafeArea(
   rawComps: Array<Record<string, unknown>>,
   pageInfo?: Record<string, unknown> | null,
   occupiedBBox?: BBox,
+  frame?: SheetFrameMeasurement | null,
 ): SheetSafeArea {
   const sheetComp = rawComps.find((c) => String(c.componentType ?? '').trim() === 'sheet');
   const showTitleBlock = pageInfo?.showTitleBlock !== false;
@@ -621,21 +750,36 @@ export function computeSheetSafeArea(
 
   const sx = typeof sheetComp?.x === 'number' && Number.isFinite(sheetComp.x) ? sheetComp.x : 0;
   const sy = typeof sheetComp?.y === 'number' && Number.isFinite(sheetComp.y) ? sheetComp.y : 0;
-  const sizeKey = detectPageSizeKey(sheetComp, pageInfo) ?? 'A4';
-  const preset = SHEET_PRESETS[sizeKey] ?? SHEET_PRESETS.A4;
+
+  const textKey = detectPageSizeKey(sheetComp, pageInfo);
+  const measured =
+    frame &&
+    Number.isFinite(frame.width) &&
+    Number.isFinite(frame.height) &&
+    frame.width > 0 &&
+    frame.height > 0
+      ? frame
+      : undefined;
+  const measuredKey = measured ? matchSheetPresetKey(measured.width, measured.height) : undefined;
+
+  // Real frame geometry wins; metadata text is only a fallback when measurement is unavailable.
+  const presetKey = (measured ? measuredKey : textKey) ?? 'A4';
+  const preset = SHEET_PRESETS[presetKey] ?? SHEET_PRESETS.A4;
+  const sheetWidth = measured ? measured.width : preset.width;
+  const sheetHeight = measured ? measured.height : preset.height;
 
   const sheetBBox: BBox = {
     minX: roundHalf(sx),
     minY: roundHalf(sy),
-    maxX: roundHalf(sx + preset.width),
-    maxY: roundHalf(sy + preset.height),
+    maxX: roundHalf(sx + sheetWidth),
+    maxY: roundHalf(sy + sheetHeight),
   };
 
   const drawableBBox: BBox = {
     minX: roundHalf(sx + preset.margin),
     minY: roundHalf(sy + preset.margin),
-    maxX: roundHalf(sx + preset.width - preset.margin),
-    maxY: roundHalf(sy + preset.height - preset.margin),
+    maxX: roundHalf(sx + sheetWidth - preset.margin),
+    maxY: roundHalf(sy + sheetHeight - preset.margin),
   };
 
   const titleBlockBBox: BBox | undefined = showTitleBlock
@@ -654,17 +798,51 @@ export function computeSheetSafeArea(
     maxY: roundHalf(drawableBBox.maxY - 15),
   };
 
+  const pageSizeLabel = measured
+    ? (measuredKey ?? `自定义(${roundHalf(sheetWidth)}x${roundHalf(sheetHeight)})`)
+    : (textKey ?? 'A4');
+  const textMismatch = Boolean(measured && textKey && textKey !== measuredKey);
+
   return {
     has_sheet: true,
-    page_size: sizeKey,
+    page_size: pageSizeLabel,
+    page_size_source: measured ? 'sheet_symbol_geometry' : textKey ? 'title_block_text' : 'default',
+    ...(measured
+      ? { sheet_size: { width: roundHalf(sheetWidth), height: roundHalf(sheetHeight) } }
+      : {}),
+    ...(textMismatch
+      ? {
+          page_size_text: textKey,
+          note: `标题栏/图纸属性里的图页尺寸文本为 ${textKey}，但实际图框为 ${roundHalf(sheetWidth)}×${roundHalf(sheetHeight)}（${measuredKey ?? '自定义幅面'}），已按实际图框计算安全区；该文本只是元数据，如需一致请在 EDA 图页属性里把"尺寸"改为 ${measuredKey ?? '实际幅面'}。`,
+        }
+      : {}),
     coord_system: '+X 向右, +Y 向上（y=0 在页面底部/标题栏，y 越大越靠上方）',
-    estimated: true,
+    estimated: !measured,
     sheet_bbox: sheetBBox,
     drawable_bbox: drawableBBox,
     ...(titleBlockBBox ? { title_block_bbox: titleBlockBBox } : {}),
     recommended_main_area: recommendedMainArea,
     ...(occupiedBBox ? { occupied_bbox: occupiedBBox } : {}),
   };
+}
+
+/**
+ * Live variant: measures the real sheet frame first, then computes the safe area.
+ * Never throws - falls back to metadata-text detection when measurement is unavailable.
+ */
+export async function computeSheetSafeAreaLive(
+  bridge: EdaBridge,
+  rawComps: Array<Record<string, unknown>>,
+  pageInfo?: Record<string, unknown> | null,
+  occupiedBBox?: BBox,
+): Promise<SheetSafeArea> {
+  let frame: SheetFrameMeasurement | undefined;
+  try {
+    frame = await fetchSheetFrameMeasurement(bridge, rawComps);
+  } catch {
+    // fall back to metadata text below
+  }
+  return computeSheetSafeArea(rawComps, pageInfo, occupiedBBox, frame);
 }
 
 // ============================================================================

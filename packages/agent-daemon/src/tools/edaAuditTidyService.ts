@@ -6,7 +6,7 @@ import {
   analyzeLayoutCollisions,
   bboxGap,
   bboxesOverlap,
-  computeSheetSafeArea,
+  computeSheetSafeAreaLive,
   expandBBox,
   mergeBBoxes,
   normalizeRotation90,
@@ -943,9 +943,10 @@ export interface ReflowPlanResult {
   notes: string[];
 }
 
+// A4 = 1170x825 (official), A3 = 1655x1170 (measured live); kept in sync with edaGeometry SHEET_PRESETS.
 const SHEET_SIZE_ORDER: Array<{ name: string; width: number; height: number }> = [
-  { name: 'A4', width: 1165, height: 825 },
-  { name: 'A3', width: 1650, height: 1165 },
+  { name: 'A4', width: 1170, height: 825 },
+  { name: 'A3', width: 1655, height: 1170 },
   { name: 'A2', width: 2335, height: 1650 },
   { name: 'A1', width: 3305, height: 2335 },
   { name: 'A0', width: 4675, height: 3305 },
@@ -1732,7 +1733,7 @@ async function collectFullPagePrimitives(
     ...wires.map((w) => w.bbox).filter((b): b is BBox => Boolean(b)),
     ...flagsAndPorts.map((f) => f.bbox),
   ]);
-  const safeArea = computeSheetSafeArea(geomCtx.rawComps, pageInfo, occupiedBBox);
+  const safeArea = await computeSheetSafeAreaLive(bridge, geomCtx.rawComps, pageInfo, occupiedBBox);
 
   return {
     pageName,

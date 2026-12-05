@@ -1,0 +1,24 @@
+{
+  // The eda-tools extension is a loose asset directory (no package.json), so it is not
+  // covered by any workspace project. Without this file the IDE falls back to an inferred
+  // config where `@earendil-works/pi-coding-agent` / `typebox` fail to resolve, `pi` degrades
+  // to `any`, and every `registerTool({ execute(...) })` callback parameter becomes an implicit
+  // any. These paths point at already-installed copies instead of adding dependencies.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // The extension is loaded from TypeScript source by pi's jiti runtime, so ESM + bundler
+    // resolution matches how it is actually consumed (and avoids the CJS/ESM interop error
+    // NodeNext would raise for a package-less .ts file).
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node"],
+    "typeRoots": ["../agent-daemon/node_modules/@types"],
+    "baseUrl": ".",
+    "paths": {
+      "@earendil-works/pi-coding-agent": ["../agent-daemon/node_modules/@earendil-works/pi-coding-agent"],
+      "typebox": ["../../node_modules/.pnpm/node_modules/typebox"]
+    }
+  },
+  "include": ["extensions/**/*.ts"]
+}

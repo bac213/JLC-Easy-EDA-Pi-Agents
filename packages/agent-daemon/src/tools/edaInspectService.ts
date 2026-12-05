@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { EdaBridge } from '../bridge/edaBridge.js';
-import { computeSheetSafeArea, getSymbolGeometry, type BBox } from './edaGeometry.js';
+import { computeSheetSafeAreaLive, getSymbolGeometry, type BBox } from './edaGeometry.js';
 
 interface NetlistPinInfo {
   name?: string;
@@ -699,7 +699,7 @@ export async function getSchematicPageSummary(
   const occupiedBBox: BBox | undefined = hasOcc
     ? { minX: occMinX, minY: occMinY, maxX: occMaxX, maxY: occMaxY }
     : undefined;
-  const canvas = computeSheetSafeArea(rawComps, curPage, occupiedBBox);
+  const canvas = await computeSheetSafeAreaLive(bridge, rawComps, curPage, occupiedBBox);
 
   const hasSamePagePairedPorts = netports.some((p) => p.same_page_paired);
   const truncated = parts.length > limit;

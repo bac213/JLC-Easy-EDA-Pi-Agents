@@ -4,7 +4,7 @@ import {
   bboxesOverlap,
   checkHardPlacementCollisions,
   computeCanvasOccupancy,
-  computeSheetSafeArea,
+  computeSheetSafeAreaLive,
   dirVectorFromRotation,
   expandBBox,
   formatCompactSymbolSummary,
@@ -652,7 +652,11 @@ export async function placeSchematicComponents(
     const rawComps = ((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
       | Array<Record<string, unknown>>
       | undefined) ?? [];
-    const safeArea = computeSheetSafeArea(Array.isArray(rawComps) ? rawComps : [], pageCheck.pageInfo);
+    const safeArea = await computeSheetSafeAreaLive(
+      bridge,
+      Array.isArray(rawComps) ? rawComps : [],
+      pageCheck.pageInfo,
+    );
     const errors: string[] = [];
     const previews: Array<{
       ref: string;
@@ -709,7 +713,7 @@ export async function placeSchematicComponents(
   ]);
   const existingPartCount = preCtx.obstacles.length;
   const existingWireCount = Array.isArray(preWiresRaw) ? preWiresRaw.length : 0;
-  const preSafeArea = computeSheetSafeArea(preCtx.rawComps, pageCheck.pageInfo);
+  const preSafeArea = await computeSheetSafeAreaLive(bridge, preCtx.rawComps, pageCheck.pageInfo);
   const preOccupancy = computeCanvasOccupancy(preCtx.obstacles, preSafeArea);
 
   if (existingPartCount >= 4 && existingWireCount === 0 && comps.length > 2) {
@@ -1111,7 +1115,7 @@ export async function placeSchematicComponents(
   let canvasOccupancy: CanvasOccupancySummary | undefined = undefined;
   try {
     const pageCtx = await collectPageGeometryContext(bridge);
-    safeArea = computeSheetSafeArea(pageCtx.rawComps, pageCheck.pageInfo);
+    safeArea = await computeSheetSafeAreaLive(bridge, pageCtx.rawComps, pageCheck.pageInfo);
     const focusRefs = new Set(placed.map((p) => p.ref));
     layoutWarnings = analyzeLayoutCollisions(pageCtx.obstacles, safeArea, placedNotes, focusRefs);
     canvasOccupancy = computeCanvasOccupancy(pageCtx.obstacles, safeArea);
@@ -1332,7 +1336,7 @@ export async function connectSchematicNets(
   // Collect full page geometry + pin lookup ONCE for both endpoint resolution & obstacle avoidance
   const pageCtx = await collectPageGeometryContext(bridge);
   const { pinMap, obstacles, allPins } = pageCtx;
-  const safeArea = computeSheetSafeArea(pageCtx.rawComps, pageCheck.pageInfo);
+  const safeArea = await computeSheetSafeAreaLive(bridge, pageCtx.rawComps, pageCheck.pageInfo);
   const sheetDrawable = safeArea.has_sheet ? safeArea.drawable_bbox : undefined;
   const sheetTitleBlock = safeArea.has_sheet ? safeArea.title_block_bbox : undefined;
 
@@ -3496,7 +3500,7 @@ export async function editSchematicPrimitives(
     if (movedRefs.size > 0) {
       try {
         const postCtx = await collectPageGeometryContext(bridge);
-        const postSafeArea = computeSheetSafeArea(postCtx.rawComps, pageCheck.pageInfo);
+        const postSafeArea = await computeSheetSafeAreaLive(bridge, postCtx.rawComps, pageCheck.pageInfo);
         layoutWarnings = analyzeLayoutCollisions(postCtx.obstacles, postSafeArea, [], movedRefs);
       } catch {
         // Non-fatal

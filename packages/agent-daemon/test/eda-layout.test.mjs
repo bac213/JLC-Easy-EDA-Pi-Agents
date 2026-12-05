@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   analyzeLayoutCollisions,
   computeSheetSafeArea,
+  computeSheetSafeAreaLive,
+  fetchSheetFrameMeasurement,
   formatCompactSymbolSummary,
+  matchSheetPresetKey,
   parseEsymGeometry,
   routeOrthogonalWire,
   solveOriginForPinAlign,
@@ -1023,4 +1026,85 @@ test('multi-pin port with opposite-facing nearby pins connects with 1 wire + 1 s
     conn.style_warnings?.some((w) => w.includes('上正下负')),
     `expected 上正下负 warning for upside-down VCC, got: ${JSON.stringify(conn.style_warnings)}`,
   );
+});
+
+test('sheet frame measurement overrides wrong A4 metadata text (real A3 page regression)', async () => {
+  // Live capture: frame measured 1655x1170 (A3) while otherProperty + titleBlockData still said "A4"
+  const rawComps = [
+    {
+      primitiveId: 'e1',
+      componentType: 'sheet',
+      x: 0,
+      y: 0,
+      rotation: 0,
+      component: {
+        libraryUuid: '0819f05c4eef4c71ace90d822a990e87',
+        uuid: '844f34e7e7014fee8bdcdc0859ad8f72',
+        name: 'Sheet-Symbol_A4',
+      },
+      symbol: { uuid: '4ea6d73a768849fe9efbd0d02a9ff51e_sheet', libraryUuid: 'undefined', name: 'Sheet-Symbol_A4' },
+      otherProperty: { 'Page Size': 'A4' },
+    },
+  ];
+  const pageInfo = {
+    showTitleBlock: true,
+    titleBlockData: {
+      'Page Size': { value: 'A4' },
+      Symbol: { value: 'Sheet-Symbol_A4' },
+      Device: { value: 'Sheet-Symbol_A4' },
+    },
+  };
+
+  const bridge = {
+    callEda: async (method, args) => {
+      assert.equal(method, 'lib_Symbol.getGeometry');
+      assert.deepEqual(args, ['4ea6d73a768849fe9efbd0d02a9ff51e_sheet', 'project']);
+      return {
+        uuid: args[0],
+        bodyBBox: { minX: 0, minY: -1170, maxX: 1655, maxY: 0 },
+        fullBBox: { minX: 0, minY: -1170, maxX: 1655, maxY: 0 },
+        pins: [],
+        textAnchors: [],
+      };
+    },
+  };
+
+  const frame = await fetchSheetFrameMeasurement(bridge, rawComps);
+  assert.deepEqual(frame, { width: 1655, height: 1170, source: 'sheet_symbol_geometry' });
+
+  const safe = await computeSheetSafeAreaLive(bridge, rawComps, pageInfo);
+  assert.equal(safe.page_size, 'A3');
+  assert.equal(safe.page_size_source, 'sheet_symbol_geometry');
+  assert.equal(safe.estimated, false);
+  assert.equal(safe.page_size_text, 'A4');
+  assert.ok(safe.note && safe.note.includes('A4'), 'must explain the metadata mismatch');
+  assert.deepEqual(safe.sheet_size, { width: 1655, height: 1170 });
+  assert.deepEqual(safe.sheet_bbox, { minX: 0, minY: 0, maxX: 1655, maxY: 1170 });
+  assert.deepEqual(safe.drawable_bbox, { minX: 25, minY: 25, maxX: 1630, maxY: 1145 });
+});
+
+test('sheet frame measurement falls back to metadata text when geometry is unavailable', async () => {
+  const rawComps = [
+    { componentType: 'sheet', x: 0, y: 0, symbol: { uuid: 'p1_sheet' }, otherProperty: { 'Page Size': 'A4' } },
+  ];
+  const bridge = {
+    callEda: async () => {
+      throw new Error('LIB_Symbol.getGeometry unavailable');
+    },
+  };
+
+  const safe = await computeSheetSafeAreaLive(bridge, rawComps, { showTitleBlock: true });
+  assert.equal(safe.page_size, 'A4');
+  assert.equal(safe.page_size_source, 'title_block_text');
+  assert.equal(safe.estimated, true);
+  assert.equal(safe.sheet_size, undefined);
+  assert.equal(safe.note, undefined);
+  assert.deepEqual(safe.drawable_bbox, { minX: 25, minY: 25, maxX: 1145, maxY: 800 });
+});
+
+test('matchSheetPresetKey tolerates EDA rounding, accepts portrait, and rejects custom sizes', () => {
+  assert.equal(matchSheetPresetKey(1655, 1170), 'A3');
+  assert.equal(matchSheetPresetKey(1170, 825), 'A4');
+  assert.equal(matchSheetPresetKey(825, 1170), 'A4');
+  assert.equal(matchSheetPresetKey(2000, 1400), undefined);
 });
