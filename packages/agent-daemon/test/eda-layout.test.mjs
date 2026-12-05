@@ -241,7 +241,24 @@ function createMockBridge() {
         return [
           { primitiveId: 'e1', componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } },
           ...Array.from(placedComps.values()),
+          ...createdFlags.map((f) => ({
+            primitiveId: f.id,
+            componentType: 'netflag',
+            net: f.net,
+            x: f.x,
+            y: f.y,
+            rotation: f.rot,
+          })),
         ];
+      }
+      if (method === 'sch_PrimitiveComponent.delete') {
+        const ids = Array.isArray(args[0]) ? args[0] : [args[0]];
+        for (const id of ids) {
+          placedComps.delete(id);
+          const idx = createdFlags.findIndex((f) => f.id === id);
+          if (idx >= 0) createdFlags.splice(idx, 1);
+        }
+        return true;
       }
       if (method === 'sch_PrimitiveComponent.create') {
         const [devRef, x, y, _sub, rotation, mirror, addIntoBom, addIntoPcb] = args;
@@ -583,4 +600,35 @@ test('eda_sch_place enforces micro-block batch limit (<=8), connect-first pacing
   });
   assert.equal(block2Ok.ok, true);
   assert.equal(block2Ok.placed_count, 3);
+});
+
+test('eda_sch_connect coalesces adjacent pins even with varied stubs AND deduplicates repeated flags across calls', async () => {
+  const bridge = createMockBridge();
+
+  await placeSchematicComponents(bridge, {
+    components: [{ ref: 'U1', lcsc: 'C10001', x: 400, y: 400 }],
+  });
+
+  // 1. Pass varied stubs on adjacent U1.3 + U1.4 GND -> must STILL coalesce into ONE GND flag!
+  //    Also place VBUS_5V on U1.1 at stub=15.
+  const first = await connectSchematicNets(bridge, {
+    flags: [
+      { pin: 'U1.3', net: 'GND', stub: 15 },
+      { pin: 'U1.4', net: 'GND', stub: 30 },
+      { pin: 'U1.1', net: 'VBUS_5V', stub: 15 },
+    ],
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.created.flags, 2, 'U1.3+U1.4 with varied stubs must coalesce into 1 GND + 1 VBUS_5V');
+  assert.equal(bridge.createdFlags.filter((f) => f.net === 'VBUS_5V').length, 1);
+
+  // 2. Re-run connect on U1.1 with VBUS_5V at stub=55 WITHOUT deleting the old flag -> old flag auto-replaced!
+  const second = await connectSchematicNets(bridge, {
+    flags: [{ pin: 'U1.1', net: 'VBUS_5V', stub: 55 }],
+  });
+  assert.equal(second.ok, true);
+  const vbusFlags = bridge.createdFlags.filter((f) => f.net === 'VBUS_5V');
+  assert.equal(vbusFlags.length, 1, 'duplicate VBUS_5V on same pin must be replaced in-place');
+  assert.equal(vbusFlags[0].x, 340 - 55);
+  assert.ok(second.style_corrections?.some((s) => s.includes('自动去重')));
 });

@@ -1210,9 +1210,63 @@ export async function connectSchematicNets(
   const styleWarnings: string[] = [];
   const upsideDownGndRefs: string[] = [];
 
-  // Track drawn wire segments & placed flag footprints for 24x24 symbol collision avoidance
+  // Track drawn wire segments, placed flag footprints, and existing canvas netflags for collision & duplicate-flag prevention
   const drawnWireSegments: Array<[Point2D, Point2D]> = [];
   const usedFlagBoxes: BBox[] = [];
+  const existingCanvasFlags: Array<{ primitiveId: string; net: string; x: number; y: number }> = pageCtx.rawComps
+    .filter((c) => str(c.componentType) === 'netflag' && str(c.primitiveId))
+    .map((c) => ({
+      primitiveId: str(c.primitiveId),
+      net: (str(c.net) || str(c.name)).toUpperCase(),
+      x: roundHalf(Number(c.x ?? 0)),
+      y: roundHalf(Number(c.y ?? 0)),
+    }))
+    .filter((f) => Boolean(f.net));
+
+  const deduplicateExistingPinFlags = async (
+    ep: RouteEndpoint,
+    net: string,
+    sourceLabel?: string,
+  ) => {
+    const netUp = net.trim().toUpperCase();
+    const vec = dirVectorFromRotation(ep.rotation);
+    const toDelete: Array<{ primitiveId: string; net: string; x: number; y: number }> = [];
+    for (const f of existingCanvasFlags) {
+      if (f.net !== netUp) continue;
+      const dx = f.x - ep.x;
+      const dy = f.y - ep.y;
+      const along = dx * vec.dx + dy * vec.dy;
+      const perp = Math.abs(dx * vec.dy - dy * vec.dx);
+      if (along >= 0 && along <= 90 && perp <= 1) {
+        // Ensure no other component pin lies strictly closer to this flag on the same ray
+        const blockedByOtherPin = allPinPoints.some((pt) => {
+          if (Math.abs(pt.x - ep.x) <= 0.5 && Math.abs(pt.y - ep.y) <= 0.5) return false;
+          const pdx = pt.x - ep.x;
+          const pdy = pt.y - ep.y;
+          const palong = pdx * vec.dx + pdy * vec.dy;
+          const pperp = Math.abs(pdx * vec.dy - pdy * vec.dx);
+          return pperp <= 1 && palong > 0 && palong < along;
+        });
+        if (!blockedByOtherPin) {
+          toDelete.push(f);
+        }
+      }
+    }
+    if (toDelete.length === 0) return;
+    const ids = toDelete.map((d) => d.primitiveId);
+    try {
+      await bridge.callEda('sch_PrimitiveComponent.delete', [ids], 6000);
+      for (const delId of ids) {
+        const idx = existingCanvasFlags.findIndex((f) => f.primitiveId === delId);
+        if (idx >= 0) existingCanvasFlags.splice(idx, 1);
+      }
+      styleCorrections.push(
+        `自动去重: 替换了 ${sourceLabel ?? '引脚'} 上原有的 ${ids.length} 个重复 '${net}' 旗标，避免同一引脚叠放多个相同电源/地符号。`,
+      );
+    } catch {
+      // Non-fatal
+    }
+  };
 
   const recordWireLine = (line: number[] | number[][]) => {
     if (Array.isArray(line[0])) {
@@ -1260,7 +1314,10 @@ export async function connectSchematicNets(
       8000,
     )) as Record<string, unknown> | undefined;
     const fid = str(fRes?.primitiveId);
-    if (fid) flagIds.push(fid);
+    if (fid) {
+      flagIds.push(fid);
+      existingCanvasFlags.push({ primitiveId: fid, net: net.trim().toUpperCase(), x: rx, y: ry });
+    }
     usedFlagBoxes.push(estimateFlagBBox(kind, rx, ry, rot));
     if (kind !== 'VCC' && normalizeRotation90(rot) === 180 && sourceLabel) {
       upsideDownGndRefs.push(sourceLabel);
@@ -1425,6 +1482,9 @@ export async function connectSchematicNets(
       await createWireSeg([ep.x, ep.y, sx, sy], net);
       return;
     }
+
+    // Replace any pre-existing duplicate same-net flag sitting along this pin's outward ray (prevents double GND / double VBUS!)
+    await deduplicateExistingPinFlags(ep, net, sourceLabel);
 
     // Case 1: Explicit vertical L-bend requested (e.g. bend_y: -50 for U2.2 GND, bend_y: 40 for U2.5 VBUS)
     if (typeof bendYOpt === 'number' && Number.isFinite(bendYOpt) && Math.abs(bendYOpt) >= 5 && vec.dx !== 0) {
@@ -1768,20 +1828,21 @@ export async function connectSchematicNets(
     });
   }
 
-  // Auto-coalesce consecutive same-component, same-side, same-net pins (e.g. J1.B1A12 + J1.SHELL1~4 split across entries)
+  // Auto-coalesce consecutive same-component, same-side, same-net pins (even if caller passed varied `stub` lengths!)
   const coalescedTasks: PendingFlagTask[] = [];
   interface MergeEntry {
     ep: RouteEndpoint;
     ref: string;
     sideIdx: number;
     taskIdx: number;
+    stub?: number;
   }
   const bucketMap = new Map<string, { net: string; kind: PendingFlagTask['kind']; entries: MergeEntry[] }>();
   const consumedTaskIndices = new Set<number>();
 
   pendingFlagTasks.forEach((task, taskIdx) => {
-    // Only auto-merge tasks without custom bend_y/rotation/stub, where all pins belong to the same component & side
-    if (task.bend_y !== undefined || task.rotation !== undefined || task.stub !== undefined) {
+    // Only skip auto-merge when explicit custom bend_y or rotation was specified
+    if (task.bend_y !== undefined || task.rotation !== undefined) {
       return;
     }
     const metas = task.resolved.map((ep) => pinByCoordKey.get(`${ep.x},${ep.y}`));
@@ -1805,7 +1866,7 @@ export async function connectSchematicNets(
     const bucketKey = `${primId}:${rot}:${task.kind}:${task.net.toUpperCase()}`;
     const bucket = bucketMap.get(bucketKey) ?? { net: task.net, kind: task.kind, entries: [] };
     task.resolved.forEach((ep, i) => {
-      bucket.entries.push({ ep, ref: task.rawRefs[i], sideIdx: sideIndices[i], taskIdx });
+      bucket.entries.push({ ep, ref: task.rawRefs[i], sideIdx: sideIndices[i], taskIdx, stub: task.stub });
     });
     bucketMap.set(bucketKey, bucket);
     consumedTaskIndices.add(taskIdx);
@@ -1832,6 +1893,8 @@ export async function connectSchematicNets(
         kind: bucket.kind,
         resolved: run.map((r) => r.ep),
         rawRefs: run.map((r) => r.ref),
+        // Preserve custom stub for an unmerged single pin; use unified clean trunk stub when >=2 adjacent pins coalesced
+        ...(run.length === 1 && run[0].stub !== undefined ? { stub: run[0].stub } : {}),
         explicitGroup: run.length > 1,
       });
       run = [];
