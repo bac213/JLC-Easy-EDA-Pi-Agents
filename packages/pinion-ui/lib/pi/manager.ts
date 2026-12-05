@@ -9,6 +9,8 @@ import { buildRoleSpawnConfig } from "./roles";
 import type { PiEvent, RpcResponse } from "./types";
 import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control/types";
 
+const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
+
 interface ManagedEntry {
   webId: string;
   /** Null when never spawned or after idle reap — entry (and SSE
@@ -26,6 +28,9 @@ interface ManagedEntry {
   startedAt: number;
   /** Wall-clock start of the in-flight agent turn (first `agent_start`). */
   turnStartedAt: number | null;
+  /** Unanswered extension_ui_request dialogs (ask_user / select / confirm / input / editor)
+   *  cached so late-joining SSE clients (e.g. background subsessions or page refresh) immediately receive them. */
+  pendingDialogs: Map<string, PiEvent>;
 }
 
 declare global {
@@ -47,6 +52,16 @@ export function broadcast(webId: string, ev: PiEvent): void {
   managedMap().get(webId)?.emitter.emit("sse", ev);
 }
 
+export function clearPendingDialog(webId: string, dialogId: string): void {
+  if (!dialogId) return;
+  managedMap().get(webId)?.pendingDialogs.delete(dialogId);
+}
+
+export function getPendingDialogs(webId: string): PiEvent[] {
+  const entry = managedMap().get(webId);
+  return entry ? Array.from(entry.pendingDialogs.values()) : [];
+}
+
 export function subscribe(webId: string, listener: (ev: PiEvent) => void): () => void {
   let entry = managedMap().get(webId);
   if (!entry) {
@@ -64,11 +79,23 @@ export function subscribe(webId: string, listener: (ev: PiEvent) => void): () =>
       lastActivity: Date.now(),
       startedAt: Date.now(),
       turnStartedAt: null,
+      pendingDialogs: new Map(),
     };
     managedMap().set(webId, entry);
   }
   entry.emitter.on("sse", listener);
   entry.lastSeen = Date.now();
+  // Replay any unanswered extension_ui_request dialogs so users switching into a
+  // background subsession (or refreshing the tab) immediately see the decision card.
+  if (entry.pendingDialogs.size > 0) {
+    for (const dialogEv of entry.pendingDialogs.values()) {
+      try {
+        listener(dialogEv);
+      } catch {
+        /* ignore subscriber error */
+      }
+    }
+  }
   return () => {
     entry?.emitter.off("sse", listener);
   };
@@ -82,12 +109,21 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
       entry.lastActivity = Date.now();
       if (ev.type === "agent_start" || ev.type === "compaction_start") entry.busy = true;
       if (ev.type === "agent_settled" || ev.type === "compaction_end") entry.busy = false;
+      if (ev.type === "extension_ui_request") {
+        const method = typeof ev.method === "string" ? ev.method : "";
+        const dialogId = typeof ev.id === "string" ? ev.id : "";
+        if (DIALOG_METHODS.has(method) && dialogId) {
+          entry.pendingDialogs.set(dialogId, ev);
+          entry.busy = true; // Never idle-reap a session waiting for user decision
+        }
+      }
       if (ev.type === "agent_start" && entry.turnStartedAt == null) {
         // First start of the run wins: an auto-retry emits another
         // `agent_start`, but the whole turn is one user-visible wait.
         entry.turnStartedAt = Date.now();
       }
       if (ev.type === "agent_settled") {
+        entry.pendingDialogs.clear();
         const startedAt = entry.turnStartedAt;
         entry.turnStartedAt = null;
         if (startedAt != null) {
@@ -112,7 +148,9 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
     }
   };
   const onExit = (info: unknown) => {
-    managedMap().get(webId)?.emitter.emit("sse", {
+    const entry = managedMap().get(webId);
+    entry?.pendingDialogs.clear();
+    entry?.emitter.emit("sse", {
       type: "client_exit",
       info,
     } satisfies PiEvent);
@@ -231,6 +269,7 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
     lastActivity: Date.now(),
     startedAt: Date.now(),
     turnStartedAt: null,
+    pendingDialogs: new Map(),
   });
 
   // Verify the process is usable and capture pi-assigned ids.
@@ -356,6 +395,7 @@ export function stopProcess(
   entry.client = null;
   entry.busy = false;
   entry.turnStartedAt = null;
+  entry.pendingDialogs.clear();
   entry.detach = () => {};
   entry.emitter.emit("sse", {
     type: "client_exit",
@@ -422,6 +462,7 @@ function reapEntry(entry: ManagedEntry, reason: "idle" | "cap"): void {
   entry.client = null;
   entry.busy = false;
   entry.turnStartedAt = null;
+  entry.pendingDialogs.clear();
   entry.detach = () => {};
   console.log(`[pi] reaped ${reason} process for session ${entry.webId}`);
 }

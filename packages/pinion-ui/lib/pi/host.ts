@@ -7,6 +7,7 @@
  */
 
 import {
+  clearPendingDialog,
   destroyClient,
   ensureClient,
   ensureGlobalClient,
@@ -61,7 +62,10 @@ export interface AgentSession {
 }
 
 class PiAgentSession implements AgentSession {
-  constructor(readonly client: PiRpcClient) {}
+  constructor(
+    readonly client: PiRpcClient,
+    readonly webId: string | null = null,
+  ) {}
 
   get alive(): boolean {
     return this.client.alive;
@@ -176,6 +180,9 @@ class PiAgentSession implements AgentSession {
   }
 
   writeExtensionUi(payload: Record<string, unknown>): void {
+    if (this.webId && typeof payload.id === "string" && payload.id) {
+      clearPendingDialog(this.webId, payload.id);
+    }
     this.client.writeRaw({ type: "extension_ui_response", ...payload });
   }
 
@@ -198,18 +205,18 @@ export interface AgentHost {
   readCachedMessages(id: string): Promise<AgentMessage[]>;
 }
 
-function wrap(client: PiRpcClient): AgentSession {
-  return new PiAgentSession(client);
+function wrap(client: PiRpcClient, webId: string | null = null): AgentSession {
+  return new PiAgentSession(client, webId);
 }
 
 export function createPiAgentHost(): AgentHost {
   return {
     async ensure(id: string): Promise<AgentSession> {
-      return wrap(await ensureClient(id));
+      return wrap(await ensureClient(id), id);
     },
     getLive(id: string): AgentSession | null {
       const client = getLiveClient(id);
-      return client ? wrap(client) : null;
+      return client ? wrap(client, id) : null;
     },
     subscribeRaw(id: string, fn: (ev: PiEvent) => void): Unsubscribe {
       return managerSubscribe(id, fn);
