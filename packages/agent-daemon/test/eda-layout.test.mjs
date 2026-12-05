@@ -987,3 +987,40 @@ test('adjacent 10-mil pitch same-side NetPorts align perfectly parallel AND regi
   assert.ok(bridge.createdRects[0].width >= 300, 'rect should wrap both U1 and R1 generously');
   assert.equal(bridge.createdTexts.length, 2);
 });
+
+test('multi-pin port with opposite-facing nearby pins connects with 1 wire + 1 sideways NetPort (no body stab) AND warns on upside-down VCC', async () => {
+  const bridge = createMockBridge();
+
+  // Exact T4 U4.2 (DOWN 270°) facing R30.1 (UP 90°) scenario:
+  // C1 vertical at (500, 500): C1.1@(500,520,90° UP), C1.2@(500,480,270° DOWN)
+  // R1 vertical at (500, 420): R1.1@(500,440,90° UP), R1.2@(500,400,270° DOWN)
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'C1', lcsc: 'C30003', x: 500, y: 500, rotation: 270 },
+      { ref: 'R1', lcsc: 'C20002', x: 500, y: 420, rotation: 270 },
+    ],
+  });
+
+  const conn = await connectSchematicNets(bridge, {
+    flags: [
+      // Upside-down VCC on downward R1.2 -> must warn about 上正下负!
+      { pin: 'R1.2', net: 'VDD_3V3', type: 'VCC' },
+    ],
+    ports: [
+      // Two opposite-facing pins (C1.2 DOWN + R1.1 UP, 40 units apart) in one `ports` entry!
+      { pins: ['C1.2', 'R1.1'], net: 'ONEWIRE_DQ', dir: 'BI' },
+    ],
+  });
+  assert.equal(conn.ok, true);
+
+  // Must produce ONE clean sideways ONEWIRE_DQ port (NOT two ports stabbing into C1 & R1 bodies!)
+  const dqPorts = bridge.createdPorts.filter((p) => p.net === 'ONEWIRE_DQ');
+  assert.equal(dqPorts.length, 1, `expected 1 clean T-branched ONEWIRE_DQ port, got ${dqPorts.length}`);
+  assert.notEqual(dqPorts[0].x, 500, `port must branch sideways off x=500, got (${dqPorts[0].x},${dqPorts[0].y})`);
+
+  // Upside-down VCC warning must fire
+  assert.ok(
+    conn.style_warnings?.some((w) => w.includes('上正下负')),
+    `expected 上正下负 warning for upside-down VCC, got: ${JSON.stringify(conn.style_warnings)}`,
+  );
+});

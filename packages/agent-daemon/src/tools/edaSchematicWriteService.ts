@@ -1391,6 +1391,7 @@ export async function connectSchematicNets(
   const styleCorrections: string[] = [];
   const styleWarnings: string[] = [];
   const upsideDownGndRefs: string[] = [];
+  const upsideDownVccRefs: string[] = [];
 
   // Track drawn wire segments (pre-loaded from existing canvas wires for cross-call micro-block short protection!),
   // placed flag footprints, and existing canvas netflags for collision & duplicate-flag prevention.
@@ -1604,6 +1605,8 @@ export async function connectSchematicNets(
     usedFlagBoxes.push({ id: fid || undefined, box: estimateFlagBBox(kind, rx, ry, desiredRot) });
     if (kind !== 'VCC' && desiredRot === 180 && sourceLabel) {
       upsideDownGndRefs.push(sourceLabel);
+    } else if (kind === 'VCC' && desiredRot === 180 && sourceLabel) {
+      upsideDownVccRefs.push(sourceLabel);
     }
   };
 
@@ -2854,6 +2857,128 @@ export async function connectSchematicNets(
     }
   }
 
+  // Reusable collision-safe, inline-wire-aware single-pin NetPort placer (also used by multi-pin port fallback!)
+  const placeSingleSignalPort = async (
+    ep: RouteEndpoint,
+    dir: 'IN' | 'OUT' | 'BI',
+    net: string,
+    stubOpt?: number,
+    rotOpt?: number,
+    alignedStub?: number,
+  ) => {
+    const vec = dirVectorFromRotation(ep.rotation);
+    const wireDir = normalizeRotation90(ep.rotation);
+    const requestedStub =
+      alignedStub !== undefined
+        ? alignedStub
+        : typeof stubOpt === 'number' && Number.isFinite(stubOpt)
+          ? stubOpt <= 0
+            ? 0
+            : Math.max(5, snapGrid(stubOpt, 5))
+          : 30;
+    let stubLen = requestedStub;
+    const hasWireDir = ep.hasPinDirection || stubLen > 0;
+    const safeRot = resolveAlignedPortRotation(dir, wireDir, rotOpt, hasWireDir, net);
+
+    // Guardrail: NEVER place a NetPort directly INLINE on top of an existing same-net/pin wire (e.g. J1.B6 -> D1.1)
+    // -> automatically T-branch cleanly off the wire!
+    const reqPx = roundHalf(ep.x + vec.dx * stubLen);
+    const reqPy = roundHalf(ep.y + vec.dy * stubLen);
+    const inlinePortHit = findOwnInlineWireHit(ep, reqPx, reqPy, estimatePortBBox(wireDir, reqPx, reqPy), net);
+    if (inlinePortHit && (await tryTBranchPortOffWire(ep, inlinePortHit, dir, net))) {
+      return;
+    }
+
+    // Collision & sheet-boundary check for single-pin NetPort
+    const reqOk =
+      (stubLen === 0 || segmentClearForStub(ep, ep, { x: reqPx, y: reqPy }, net)) &&
+      !hasPortCollision(ep, wireDir, reqPx, reqPy, net);
+    let foundClear = reqOk;
+    if (!foundClear && ep.hasPinDirection) {
+      const candidates = [30, 20, 40, 50, 60, 80, 10].filter((c) => c !== stubLen);
+      for (const cand of candidates) {
+        const cx = roundHalf(ep.x + vec.dx * cand);
+        const cy = roundHalf(ep.y + vec.dy * cand);
+        if (
+          segmentClearForStub(ep, ep, { x: cx, y: cy }, net) &&
+          !hasPortCollision(ep, wireDir, cx, cy, net)
+        ) {
+          stubLen = cand;
+          foundClear = true;
+          break;
+        }
+      }
+    }
+
+    // If straight ray is blocked (e.g. facing straight into an opposite component body like U4.2 <-> R30.1!),
+    // automatically L-bend sideways into open space so the port NEVER stabs a component body!
+    if (!foundClear && ep.hasPinDirection) {
+      const cornerStubs = [15, 20, 10];
+      for (const cs of cornerStubs) {
+        const cx = roundHalf(ep.x + vec.dx * cs);
+        const cy = roundHalf(ep.y + vec.dy * cs);
+        if (!segmentClearForStub(ep, ep, { x: cx, y: cy }, net)) continue;
+        const cornerPt: Point2D = { x: cx, y: cy };
+        const eps = [ep, cornerPt];
+        if (vec.dy !== 0) {
+          // Vertical pin blocked -> bend horizontally left/right for a super-readable horizontal NetPort!
+          for (const dx of [30, -30, 40, -40, 50, -50]) {
+            const tx = roundHalf(cx + dx);
+            const hDir: 0 | 180 = dx > 0 ? 0 : 180;
+            if (
+              segmentClearForStub(eps, cornerPt, { x: tx, y: cy }, net) &&
+              !hasPortCollision(eps, hDir, tx, cy, net)
+            ) {
+              await createWireSeg(
+                [
+                  [ep.x, ep.y, cx, cy],
+                  [cx, cy, tx, cy],
+                ],
+                undefined,
+                net,
+              );
+              await createPortAt(dir, net, tx, cy, portRotationAlongWire(dir, hDir), hDir);
+              styleCorrections.push(
+                `防撞避让: 端口 '${net}' 正前方被器件/导线阻挡，已自动 L 形侧向引出（防端口扎入器件本体）。`,
+              );
+              return;
+            }
+          }
+        } else if (vec.dx !== 0) {
+          for (const dy of [30, -30, 40, -40, 50, -50]) {
+            const ty = roundHalf(cy + dy);
+            const vDir: 90 | 270 = dy > 0 ? 90 : 270;
+            if (
+              segmentClearForStub(eps, cornerPt, { x: cx, y: ty }, net) &&
+              !hasPortCollision(eps, vDir, cx, ty, net)
+            ) {
+              await createWireSeg(
+                [
+                  [ep.x, ep.y, cx, cy],
+                  [cx, cy, cx, ty],
+                ],
+                undefined,
+                net,
+              );
+              await createPortAt(dir, net, cx, ty, portRotationAlongWire(dir, vDir), vDir);
+              styleCorrections.push(
+                `防撞避让: 端口 '${net}' 正前方被器件/导线阻挡，已自动 L 形垂直引出（防端口扎入器件本体）。`,
+              );
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    const px = roundHalf(ep.x + vec.dx * stubLen);
+    const py = roundHalf(ep.y + vec.dy * stubLen);
+    if (stubLen > 0) {
+      await createWireSeg([ep.x, ep.y, px, py], undefined, net);
+    }
+    await createPortAt(dir, net, px, py, safeRot, wireDir);
+  };
+
   for (let pIdx = 0; pIdx < signalPorts.length; pIdx++) {
     const p = signalPorts[pIdx];
     const net = str(p.net);
@@ -2879,56 +3004,14 @@ export async function connectSchematicNets(
 
     try {
       if (resolved.length === 1) {
-        const ep = resolved[0];
-        const vec = dirVectorFromRotation(ep.rotation);
-        const wireDir = normalizeRotation90(ep.rotation);
-        const alignedStub = parallelGroupStubByPortIdx.get(pIdx);
-        const requestedStub =
-          alignedStub !== undefined
-            ? alignedStub
-            : typeof p.stub === 'number' && Number.isFinite(p.stub)
-              ? p.stub <= 0
-                ? 0
-                : Math.max(5, snapGrid(p.stub, 5))
-              : 30;
-        let stubLen = requestedStub;
-        const hasWireDir = ep.hasPinDirection || stubLen > 0;
-        const safeRot = resolveAlignedPortRotation(dir, wireDir, p.rotation, hasWireDir, net);
-
-        // Guardrail: NEVER place a NetPort directly INLINE on top of an existing same-net/pin wire (e.g. J1.B6 -> D1.1)
-        // -> automatically T-branch cleanly off the wire!
-        const reqPx = roundHalf(ep.x + vec.dx * stubLen);
-        const reqPy = roundHalf(ep.y + vec.dy * stubLen);
-        const inlinePortHit = findOwnInlineWireHit(ep, reqPx, reqPy, estimatePortBBox(wireDir, reqPx, reqPy), net);
-        if (inlinePortHit && (await tryTBranchPortOffWire(ep, inlinePortHit, dir, net))) {
-          continue;
-        }
-
-        // Collision & sheet-boundary check for single-pin NetPort
-        const reqOk =
-          (stubLen === 0 || segmentClearForStub(ep, ep, { x: reqPx, y: reqPy }, net)) &&
-          !hasPortCollision(ep, wireDir, reqPx, reqPy, net);
-        if (!reqOk && ep.hasPinDirection) {
-          const candidates = [30, 20, 40, 50, 60, 80, 10].filter((c) => c !== stubLen);
-          for (const cand of candidates) {
-            const cx = roundHalf(ep.x + vec.dx * cand);
-            const cy = roundHalf(ep.y + vec.dy * cand);
-            if (
-              segmentClearForStub(ep, ep, { x: cx, y: cy }, net) &&
-              !hasPortCollision(ep, wireDir, cx, cy, net)
-            ) {
-              stubLen = cand;
-              break;
-            }
-          }
-        }
-
-        const px = roundHalf(ep.x + vec.dx * stubLen);
-        const py = roundHalf(ep.y + vec.dy * stubLen);
-        if (stubLen > 0) {
-          await createWireSeg([ep.x, ep.y, px, py], undefined, net);
-        }
-        await createPortAt(dir, net, px, py, safeRot, wireDir);
+        await placeSingleSignalPort(
+          resolved[0],
+          dir,
+          net,
+          p.stub,
+          p.rotation,
+          parallelGroupStubByPortIdx.get(pIdx),
+        );
       } else {
         const byRot = new Map<number, RouteEndpoint[]>();
         for (const ep of resolved) {
@@ -2937,6 +3020,55 @@ export async function connectSchematicNets(
           arr.push(ep);
           byRot.set(r, arr);
         }
+
+        // Special smart case: 2 nearby pins with DIFFERENT directions (e.g. U4.2 DOWN + R30.1 UP for ONEWIRE_DQ!) ->
+        // connect them with ONE clean wire and T-branch ONE single readable NetPort sideways instead of stabbing 2 ports into each other!
+        if (resolved.length === 2 && byRot.size === 2) {
+          const [epA, epB] = resolved;
+          const dist = Math.hypot(epA.x - epB.x, epA.y - epB.y);
+          if (dist <= 220) {
+            const wireNetUp = net.toUpperCase();
+            const bodyObstacles = obstacles.map((obs) => {
+              const padded = expandBBox(obs.bodyBBox, 4);
+              const containsEp =
+                (epA.x >= padded.minX && epA.x <= padded.maxX && epA.y >= padded.minY && epA.y <= padded.maxY) ||
+                (epB.x >= padded.minX && epB.x <= padded.maxX && epB.y >= padded.minY && epB.y <= padded.maxY);
+              return containsEp ? obs.bodyBBox : padded;
+            });
+            const avoidWires: Array<[Point2D, Point2D]> = drawnWires
+              .filter(
+                (seg) =>
+                  !(seg.net && seg.net === wireNetUp) &&
+                  !pointOnSegment(epA, seg.a, seg.b, 0.5) &&
+                  !pointOnSegment(epB, seg.a, seg.b, 0.5),
+              )
+              .map((seg) => [seg.a, seg.b]);
+            const line = routeOrthogonalWire(epA, epB, {
+              bodyObstacles,
+              forbiddenPins: allPinPoints,
+              avoidWireSegments: avoidWires,
+            });
+            await createWireSeg(line, undefined, net);
+            const segs = extractRawWireSegments(line);
+            // Pick the longest segment of the connecting wire to T-branch ONE clean NetPort off it
+            let bestSeg: TrackedWireSegment | undefined;
+            let bestLen = -1;
+            for (const [sa, sb] of segs) {
+              const len = Math.abs(sb.x - sa.x) + Math.abs(sb.y - sa.y);
+              if (len > bestLen) {
+                bestLen = len;
+                bestSeg = { a: sa, b: sb, net: wireNetUp };
+              }
+            }
+            if (bestSeg && (await tryTBranchPortOffWire(epA, bestSeg, dir, net))) {
+              continue;
+            }
+            // Fallback: single collision-safe port on epA
+            await placeSingleSignalPort(epA, dir, net, p.stub, p.rotation);
+            continue;
+          }
+        }
+
         for (const [rot, grp] of byRot.entries()) {
           const vec = dirVectorFromRotation(rot);
           const wireDir = normalizeRotation90(rot);
@@ -2946,11 +3078,7 @@ export async function connectSchematicNets(
               : 30;
           const safeRot = resolveAlignedPortRotation(dir, wireDir, p.rotation, true, net);
           if (grp.length === 1) {
-            const ep = grp[0];
-            const px = roundHalf(ep.x + vec.dx * stubLen);
-            const py = roundHalf(ep.y + vec.dy * stubLen);
-            await createWireSeg([ep.x, ep.y, px, py], undefined, net);
-            await createPortAt(dir, net, px, py, safeRot, wireDir);
+            await placeSingleSignalPort(grp[0], dir, net, p.stub, p.rotation);
           } else if (vec.dx !== 0) {
             const trunkX =
               vec.dx < 0
@@ -2988,7 +3116,13 @@ export async function connectSchematicNets(
   if (upsideDownGndRefs.length > 0) {
     const uniq = Array.from(new Set(upsideDownGndRefs)).slice(0, 8);
     styleWarnings.push(
-      `画风提示: ${uniq.join('、')} 的 GND 引脚朝上导致地符号倒立；建议将对地电容/下拉电阻摆在电源/信号线下方（上接电源/信号、下挂朝下 GND）。`,
+      `画风提示: ${uniq.join('、')} 的 GND 引脚朝上导致地符号倒立；请遵守「上正下负」，将对地电容/下拉电阻摆在电源/信号线下方（上接电源/信号、下挂朝下 GND）。`,
+    );
+  }
+  if (upsideDownVccRefs.length > 0) {
+    const uniq = Array.from(new Set(upsideDownVccRefs)).slice(0, 8);
+    styleWarnings.push(
+      `画风提示: ${uniq.join('、')} 的电源符号朝下倒立；请遵守「上正下负」，调整器件朝向使电源在上方朝上、地符号在下方朝下。`,
     );
   }
 
