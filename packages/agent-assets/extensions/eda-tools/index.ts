@@ -921,7 +921,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "subsession",
       label: "子会话派发与门禁验收",
       description:
-        "主会话一站式管理选型/脚本子会话：dispatch（自动校验 plan.yaml 门禁与依赖、拼装任务边界并按设置中的角色默认模型拉起二级子会话）、status（克制返回各子会话进度与 circuit.yaml 交付回执摘要）、message（给子会话发返工/补充指令）、lock（验收通过后锁定选型 selection_locked，解锁脚本施工与下一选型）。",
+        "主会话一站式管理选型/脚本子会话：dispatch（自动校验 plan.yaml 门禁与依赖并拉起二级子会话；派发后请立即结束本轮，子会话提交产物时会自动回调唤醒你，严禁循环轮询）、status（按需一次性查看子会话进度/是否等待用户拍板与回执摘要，不要循环轮询）、message（向子会话发返工/纠偏指令，子会话忙时自动 steer 介入）、lock（验收通过后锁定选型 selection_locked，解锁脚本施工与下一选型）。",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("dispatch"),
@@ -1023,7 +1023,48 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           25000,
           signal,
-        )) as { ok?: boolean };
+        )) as {
+          ok?: boolean;
+          new_status?: string;
+          circuit_yaml_path?: string;
+          design_md_path?: string;
+          warnings?: string[];
+          [k: string]: unknown;
+        };
+
+        // Hook: when a selection/script subsession succeeds in submitting its deliverable,
+        // schedule an automatic parent-orchestrator wakeup once this subsession settles!
+        if (
+          result?.ok === true &&
+          (AGENT_ROLE === "selection" || AGENT_ROLE === "script") &&
+          CURRENT_SESSION_ID
+        ) {
+          try {
+            const cb = (await postPinionJson(
+              "/api/eda/subsession",
+              {
+                action: "notify_parent",
+                session_id: CURRENT_SESSION_ID,
+                cwd: ctx.cwd,
+                task_id: params.task_id,
+                role: AGENT_ROLE,
+                summary: params.summary,
+                new_status: result.new_status,
+                circuit_yaml_path: result.circuit_yaml_path,
+                design_md_path: result.design_md_path,
+                warnings: result.warnings,
+              },
+              5000,
+              signal,
+            )) as { ok?: boolean; notified?: boolean; parent_session_id?: string };
+            if (cb?.notified) {
+              result.parent_callback_scheduled = true;
+            }
+          } catch {
+            // Non-fatal: artifact is already persisted on disk
+          }
+        }
+
         return asTextResult(result, result?.ok === false);
       },
     });

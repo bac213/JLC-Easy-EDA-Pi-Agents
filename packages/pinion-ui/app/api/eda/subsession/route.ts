@@ -4,6 +4,8 @@ import { getDb } from "@/lib/db";
 import { sessions as sessionsTable } from "@/lib/db/schema";
 import { mapControlError, ok, readJson } from "@/lib/api";
 import { sessionProcessStates } from "@/lib/control/types";
+import { getPendingDialogs } from "@/lib/pi/manager";
+import { scheduleParentWakeup } from "@/lib/eda/subsessionCallback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -178,7 +180,7 @@ function extractLastAssistantExcerpt(messages: unknown[]): string | null {
 export async function POST(req: Request) {
   try {
     const body = await readJson<{
-      action?: "dispatch" | "status" | "message" | "lock";
+      action?: "dispatch" | "status" | "message" | "lock" | "notify_parent";
       parent_session_id?: string;
       cwd?: string;
       task_id?: string;
@@ -190,6 +192,11 @@ export async function POST(req: Request) {
       provider?: string;
       model?: string;
       thinking_level?: string;
+      summary?: string;
+      new_status?: string;
+      circuit_yaml_path?: string;
+      design_md_path?: string;
+      warnings?: string[];
     }>(req);
 
     const action = body.action;
@@ -355,7 +362,8 @@ export async function POST(req: Request) {
           modelId: created.session.modelId,
           thinkingLevel: created.session.thinkingLevel,
         },
-        note: `已派发${roleTag}子会话并挂载至侧边栏二级菜单，后续可调用 subsession(action="status") 查看交付回执。`,
+        auto_callback_enabled: true,
+        note: `已派发${roleTag}子会话并挂载至侧边栏二级菜单。子会话提交交付物（submit_artifact）后系统会自动回调唤醒你——现在请立即结束本轮回复，向用户简要汇报已派发的任务即可，严禁循环轮询 subsession(action="status") 或反复 read 尚未生成的 circuit.yaml。`,
       });
     }
 
@@ -396,6 +404,8 @@ export async function POST(req: Request) {
             lastReply = null;
           }
 
+          const pendingDialogs = getPendingDialogs(r.id);
+
           return {
             session_id: r.id,
             name: r.name,
@@ -403,6 +413,7 @@ export async function POST(req: Request) {
             task_id: inferredTaskId ?? null,
             plan_status: task?.status ?? null,
             process_state: procStates[r.id] ?? "idle",
+            waiting_for_user_dialog: pendingDialogs.length > 0,
             model: r.modelId ? `${r.provider ? `${r.provider}/` : ""}${r.modelId}` : null,
             ...(artifact?.exists
               ? {
@@ -421,6 +432,15 @@ export async function POST(req: Request) {
         }),
       );
 
+      const waitingDialogSubs = subsessions.filter((s) => s.waiting_for_user_dialog);
+      const workingSubs = subsessions.filter((s) => s.process_state === "working");
+      const statusHint =
+        waitingDialogSubs.length > 0
+          ? `子会话 ${waitingDialogSubs.map((s) => s.task_id || s.session_id).join("、")} 正等待用户在侧边栏子会话中拍板决策卡，请先结束本轮提醒用户处理，不要轮询。`
+          : workingSubs.length > 0
+            ? "子会话仍在后台推进，调用 submit_artifact 提交交付物后系统会自动回调唤醒主会话，请立即结束本轮等待自动回调，严禁循环轮询。"
+            : undefined;
+
       return ok({
         ok: true,
         action: "status",
@@ -431,6 +451,7 @@ export async function POST(req: Request) {
           depends_on: t.depends_on,
         })),
         subsessions,
+        ...(statusHint ? { hint: statusHint } : {}),
       });
     }
 
@@ -443,12 +464,81 @@ export async function POST(req: Request) {
       const ctx = parentSessionId
         ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
         : { source: "ui" as const, chain: [] };
-      await control.sessions.prompt(sessionId, { message: prompt }, ctx);
+      // Pass streamingBehavior="steer" so intervening on an actively working child queues cleanly instead of 409!
+      await control.sessions.prompt(sessionId, { message: prompt, streamingBehavior: "steer" }, ctx);
       return ok({
         ok: true,
         action: "message",
         session_id: sessionId,
-        note: "已向子会话发送指令。",
+        auto_callback_enabled: true,
+        note: "已向子会话发送指令（若子会话正忙将自动以 steer 介入）。子会话提交交付物后会自动回调唤醒你，请先结束本轮不要轮询。",
+      });
+    }
+
+    if (action === "notify_parent") {
+      const childSessionId = body.session_id?.trim() || "";
+      const taskId = body.task_id?.trim() || "";
+      const role = body.role === "script" ? "script" : "selection";
+      if (!childSessionId || !taskId) {
+        return ok(
+          { ok: false, error: "notify_parent 必须提供 session_id 与 task_id" },
+          { status: 400 },
+        );
+      }
+
+      const db = await getDb();
+      const childRow = db
+        .select({
+          id: sessionsTable.id,
+          name: sessionsTable.name,
+          cwd: sessionsTable.cwd,
+          parentSessionId: sessionsTable.parentSessionId,
+        })
+        .from(sessionsTable)
+        .where(eq(sessionsTable.id, childSessionId))
+        .get();
+
+      const resolvedParentId = childRow?.parentSessionId?.trim() || parentSessionId || null;
+      if (!resolvedParentId || resolvedParentId === childSessionId) {
+        return ok({ ok: true, action: "notify_parent", notified: false, reason: "no_parent_session" });
+      }
+
+      const parentRow = db
+        .select({ id: sessionsTable.id, agentRole: sessionsTable.agentRole })
+        .from(sessionsTable)
+        .where(eq(sessionsTable.id, resolvedParentId))
+        .get();
+
+      if (!parentRow) {
+        return ok({ ok: true, action: "notify_parent", notified: false, reason: "parent_not_found" });
+      }
+
+      const effectiveCwd =
+        (childRow?.cwd || cwd || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      const mod = effectiveCwd ? await fetchDaemonModule(effectiveCwd, taskId) : null;
+
+      const scheduled = scheduleParentWakeup({
+        childSessionId,
+        childSessionName: childRow?.name,
+        parentSessionId: parentRow.id,
+        taskId,
+        role,
+        summary: body.summary,
+        newStatus: body.new_status,
+        circuitYamlPath: body.circuit_yaml_path || mod?.circuit_yaml_path,
+        designMdPath: body.design_md_path || mod?.design_md_path,
+        stats: mod?.stats,
+        planChanges: mod?.plan_changes,
+        ports: mod?.ports,
+        warnings: Array.isArray(body.warnings) ? body.warnings : undefined,
+      });
+
+      return ok({
+        ok: true,
+        action: "notify_parent",
+        notified: true,
+        parent_session_id: parentRow.id,
+        delivery: scheduled.delivery,
       });
     }
 

@@ -294,6 +294,9 @@ export function usePiSession(sessionId: string | null) {
           break;
         case "turn.started":
           setLastTurnMs(null);
+          // Refresh messages promptly so system-triggered callback prompts (e.g. subsession delivery wakeup)
+          // appear immediately in an already-open Orchestrator tab.
+          scheduleRefresh();
           break;
         case "turn.settled":
           // The manager measures the turn and annotates the settle event, so
