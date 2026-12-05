@@ -205,11 +205,13 @@ export async function submitModuleArtifact(
   ok: boolean;
   task_id: string;
   status?: string;
+  updated_files?: string[];
   circuit_yaml_path?: string;
   design_md_path?: string;
   stats?: CircuitValidationReport['stats'];
   warnings?: string[];
   validation_errors?: string[];
+  note?: string;
   error?: string;
 }> {
   let safeId: string;
@@ -291,6 +293,66 @@ export async function submitModuleArtifact(
       task_id: safeId,
       status: 'completed',
       design_md_path: designPath.replace(/\\/g, '/'),
+    };
+  }
+
+  if (input.role === 'orchestrator') {
+    const hasCircuit = Boolean(input.circuit_yaml && input.circuit_yaml.trim());
+    const hasDesign = Boolean(input.design_md && input.design_md.trim());
+    if (!hasCircuit && !hasDesign) {
+      return {
+        ok: false,
+        task_id: safeId,
+        error: '主会话修订模块产物至少需提供 circuit_yaml 或 design_md 之一',
+      };
+    }
+
+    let stats: CircuitValidationReport['stats'] | undefined;
+    let warnings: string[] | undefined;
+    const updatedFiles: string[] = [];
+
+    if (hasCircuit) {
+      let parsedCircuit: CircuitYaml;
+      try {
+        parsedCircuit = parseCircuitYaml(input.circuit_yaml!);
+      } catch (err) {
+        return {
+          ok: false,
+          task_id: safeId,
+          error: `circuit.yaml 校验失败: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const report = validateCircuitDesign(parsedCircuit);
+      if (report.errors.length > 0) {
+        return {
+          ok: false,
+          task_id: safeId,
+          stats: report.stats,
+          validation_errors: report.errors,
+          ...(report.warnings.length > 0 ? { warnings: report.warnings } : {}),
+          error: `circuit.yaml 电气自检未通过（${report.errors.length} 项硬错误），已拒绝写入，请修正后重试`,
+        };
+      }
+      await fs.writeFile(circuitPath, stringifyCircuitYaml(parsedCircuit), 'utf8');
+      updatedFiles.push('circuit.yaml');
+      stats = report.stats;
+      if (report.warnings.length > 0) warnings = report.warnings;
+    }
+
+    if (hasDesign) {
+      await fs.writeFile(designPath, input.design_md!.trim() + '\n', 'utf8');
+      updatedFiles.push('design.md');
+    }
+
+    return {
+      ok: true,
+      task_id: safeId,
+      updated_files: updatedFiles,
+      ...(hasCircuit ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
+      ...(hasDesign ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
+      ...(stats ? { stats } : {}),
+      ...(warnings ? { warnings } : {}),
+      note: '主会话受控修订已落盘（保持任务当前状态不变）。',
     };
   }
 

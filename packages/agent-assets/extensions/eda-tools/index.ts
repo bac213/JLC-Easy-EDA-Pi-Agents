@@ -719,12 +719,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
   }
 
   // 4.5 Unified multi-source web search & page fetch (selection & general)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "web_search",
       label: "多源联网调研与网页抓取",
       description:
-        "一站式联网方案调研与网页正文提取（自动优先级路由：DeepSeek Search/Fetch API → Tavily/SearXNG → 免 Key 开源多源 Bing 优先/Sogou/DuckDuckGo/Baidu/CSDN）。适合查芯片方案对比、应用笔记与避坑经验；可设 fetch_top=1~2 或传 fetch_urls 顺带抓取干净正文。",
+        AGENT_ROLE === "orchestrator"
+          ? "一站式联网方案调研与网页正文提取（DeepSeek Search/Fetch → Tavily/SearXNG → 开源多源 Bing 优先）。拟定总体硬件架构、选型方向或推荐参考芯片前务必先用本工具核实主流在产热门方案，严禁凭空编造冷门/停产芯片（具体查立创库存与啃完整数据手册仍交给 selection 子会话）。可设 fetch_top=1~2 或传 fetch_urls 抓正文。"
+          : "一站式联网方案调研与网页正文提取（自动优先级路由：DeepSeek Search/Fetch API → Tavily/SearXNG → 免 Key 开源多源 Bing 优先/Sogou/DuckDuckGo/Baidu/CSDN）。适合查芯片方案对比、应用笔记与避坑经验；可设 fetch_top=1~2 或传 fetch_urls 顺带抓取干净正文。",
       parameters: Type.Object({
         query: Type.Optional(
           Type.String({
@@ -826,7 +828,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
         brief: Type.Optional(
-          Type.String({ description: "dispatch 可选：补充约束、用户偏好或位号起始建议（工具会自动带入 plan.yaml 的范围与依赖）" }),
+          Type.String({
+            description:
+              "dispatch 可选：补充约束、用户偏好或位号起始建议（工具会自动带入 plan.yaml 的范围与依赖；注意 script 子会话无权修改 circuit.yaml 或覆写 design.md 正文，如需修订蓝图文件请由主会话先调 submit_artifact 落盘）",
+          }),
         ),
         target_page: Type.Optional(
           Type.String({ description: "dispatch(script) 可选：目标原理图页名称，如 CODER_LDO" }),
@@ -867,26 +872,28 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 6. Submit module artifact (selection & script)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "script") {
+  // 6. Submit module artifact (selection, script, and controlled orchestrator patch)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "script" || AGENT_ROLE === "orchestrator") {
     pi.registerTool({
       name: "submit_artifact",
-      label: "提交模块产物",
+      label: AGENT_ROLE === "orchestrator" ? "主会话受控修订模块蓝图" : "提交模块产物",
       description:
         AGENT_ROLE === "selection"
           ? "选型完成后，校验并落盘 modules/<task_id>/circuit.yaml 与 design.md，同时把任务状态更新为 selection_review。内置电气防呆自检（位号重复、未定义位号/引脚、同脚跨网冲突会拦截并列出清单；核心 IC 缺 lcsc/uuid、单脚孤网等会给提醒）。"
-          : "脚本绘制并回读自检完成后，将验收结论写入 modules/<task_id>/design.md，同时把任务状态更新为 completed。",
+          : AGENT_ROLE === "orchestrator"
+            ? "主会话受控修订口子：在用户拍板局部小改（如翻转二极管极性、同步实测引脚号、修订 design.md 说明）时，直接校验并更新 modules/<task_id>/circuit.yaml 和/或 design.md（内置 Zod 与电气自检，且保持任务当前状态不变）。注意：脚本子会话无权覆写这两个文件，请由主会话直接用本工具改完再派发脚本施工。"
+            : "脚本绘制并回读自检完成后，将验收结论追加写入 modules/<task_id>/design.md，同时把任务状态更新为 completed（无权覆写 circuit.yaml）。",
       parameters: Type.Object({
         task_id: Type.String({ description: "任务 ID，例如 T1-power" }),
-        summary: Type.String({ description: "简明交付/自检摘要" }),
+        summary: Type.String({ description: "简明交付/修订/自检摘要" }),
         circuit_yaml: Type.Optional(
           Type.String({
-            description: "选型角色必填：符合 CircuitYamlSchema 的完整 YAML 1.2 文本",
+            description: "选型角色必填、主会话修订时选填：符合 CircuitYamlSchema 的完整 YAML 1.2 文本",
           }),
         ),
         design_md: Type.Optional(
           Type.String({
-            description: "选型角色推荐填写：给人与下游 Agent 阅读的 Markdown 选型依据、手册页码摘录与注意事项",
+            description: "选型角色推荐填写、主会话修订时选填：给人与下游 Agent 阅读的完整 Markdown 设计说明",
           }),
         ),
       }),

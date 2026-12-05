@@ -109,7 +109,10 @@ export function buildRoleSpawnConfig(
   // Strict per-role tool allowlist + MCP isolation (keep `read` so Pi injects <skills>)
   if (role === "orchestrator") {
     args.push("--no-mcp");
-    args.push("--tools", `read,${EDA_READ_TOOLS},update_plan,subsession,ask_user`);
+    args.push(
+      "--tools",
+      `read,${EDA_READ_TOOLS},web_search,update_plan,subsession,submit_artifact,ask_user`,
+    );
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
     args.push("--extension", "builtin:mcp");

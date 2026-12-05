@@ -1,0 +1,101 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { submitModuleArtifact, savePlanFiles } from '../dist/tools/workflowService.js';
+
+test('orchestrator submit_artifact patches circuit.yaml / design.md with electrical validation while preserving task status', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-orch-artifact-'));
+  try {
+    // 1. Seed plan.yaml with T1-power in selection_locked state
+    const planYaml = `
+project: "Test"
+version: 1
+tasks:
+  - id: T1-power
+    title: "Power"
+    status: selection_locked
+    in_scope: ["D1"]
+    out_of_scope: []
+    depends_on: []
+    canvas_region:
+      x: 100
+      y: 200
+      width: 600
+      height: 500
+`;
+    const planRes = await savePlanFiles(tmpDir, { plan_yaml: planYaml, plan_md: '# Plan\n' });
+    assert.equal(planRes.ok, true);
+
+    // 2. Empty payload must fail cleanly
+    const emptyRes = await submitModuleArtifact(tmpDir, {
+      task_id: 'T1-power',
+      role: 'orchestrator',
+      summary: 'noop',
+    });
+    assert.equal(emptyRes.ok, false);
+
+    // 3. Invalid circuit.yaml (shorted pin across two nets) must be rejected before writing
+    const badYaml = `
+task_id: "T1-power"
+module: "Power"
+components:
+  - ref: D1
+    part: "1N4148W"
+    pkg: "SOD-123"
+    pins:
+      "1": "A"
+      "2": "K"
+nets:
+  VDD_3V3: ["D1.1"]
+  VBAT: ["D1.1", "D1.2"]
+ports: []
+`;
+    const badRes = await submitModuleArtifact(tmpDir, {
+      task_id: 'T1-power',
+      role: 'orchestrator',
+      summary: 'bad patch',
+      circuit_yaml: badYaml,
+    });
+    assert.equal(badRes.ok, false);
+    assert.ok(Array.isArray(badRes.validation_errors) && badRes.validation_errors.length > 0);
+
+    // 4. Valid D1 polarity flip + design.md update succeeds and keeps status === selection_locked
+    const goodYaml = `
+task_id: "T1-power"
+module: "Power"
+components:
+  - ref: D1
+    part: "1N4148W"
+    pkg: "SOD-123"
+    pins:
+      "1": "A"
+      "2": "K"
+nets:
+  VDD_3V3: ["D1.2"]
+  VBAT: ["D1.1"]
+ports:
+  - name: "VDD_3V3"
+    dir: "power"
+  - name: "VBAT"
+    dir: "power"
+`;
+    const okRes = await submitModuleArtifact(tmpDir, {
+      task_id: 'T1-power',
+      role: 'orchestrator',
+      summary: '反转 D1 极性',
+      circuit_yaml: goodYaml,
+      design_md: '# T1-power\n\nD1 阳极接 VBAT，阴极接 VDD_3V3。\n',
+    });
+    assert.equal(okRes.ok, true);
+    assert.deepEqual(okRes.updated_files, ['circuit.yaml', 'design.md']);
+
+    const savedCircuit = await fs.readFile(path.join(tmpDir, '.eda-agent', 'modules', 'T1-power', 'circuit.yaml'), 'utf8');
+    assert.match(savedCircuit, /D1\.2/);
+    const savedPlan = await fs.readFile(path.join(tmpDir, '.eda-agent', 'plan.yaml'), 'utf8');
+    assert.match(savedPlan, /status: selection_locked/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
