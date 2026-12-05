@@ -50,10 +50,10 @@ async function seed(
   return id;
 }
 
-async function previews(): Promise<Array<{ id: string; preview: string | null }>> {
+async function previews(): Promise<Array<{ id: string; preview: string | null; messageCount: number }>> {
   const res = await GET();
   const body = (await res.json()) as {
-    data: { sessions: Array<{ id: string; preview: string | null }> };
+    data: { sessions: Array<{ id: string; preview: string | null; messageCount: number }> };
   };
   return body.data.sessions;
 }
@@ -102,5 +102,53 @@ describe("GET /api/sessions preview", () => {
     const id = await seed([{ type: "text", text: "z".repeat(400) }]);
     const row = (await previews()).find((s) => s.id === id);
     expect(row?.preview?.length).toBeLessThanOrEqual(140);
+  });
+
+  test("the preview is the newest row and the count covers every row", async () => {
+    const db = await getDb();
+    const id = uniqueId("s");
+    const now = Date.now();
+    db.insert(sessions)
+      .values({ id, name: "preview", cwd: "/tmp", createdAt: now, updatedAt: now })
+      .run();
+    for (const [i, text] of ["first", "second", "third"].entries()) {
+      db.insert(messages)
+        .values({
+          sessionId: id,
+          role: "assistant",
+          contentJson: JSON.stringify([{ type: "text", text }]),
+          rawJson: JSON.stringify({
+            role: "assistant",
+            content: [{ type: "text", text }],
+            timestamp: now + i,
+          }),
+          timestamp: now + i,
+        })
+        .run();
+    }
+    const row = (await previews()).find((s) => s.id === id);
+    expect(row?.messageCount).toBe(3);
+    expect(row?.preview).toBe("third");
+  });
+
+  test("an unreadable newest row empties the preview but keeps the count", async () => {
+    const db = await getDb();
+    const id = uniqueId("s");
+    const now = Date.now();
+    db.insert(sessions)
+      .values({ id, name: "preview", cwd: "/tmp", createdAt: now, updatedAt: now })
+      .run();
+    db.insert(messages)
+      .values({
+        sessionId: id,
+        role: "toolResult",
+        contentJson: "[]",
+        rawJson: '{"role":"toolResult","toolCallId":"call_x","content":[{"type":"image","data":"/9j/4A',
+        timestamp: now,
+      })
+      .run();
+    const row = (await previews()).find((s) => s.id === id);
+    expect(row?.messageCount).toBe(1);
+    expect(row?.preview).toBeNull();
   });
 });

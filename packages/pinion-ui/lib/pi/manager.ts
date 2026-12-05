@@ -4,6 +4,11 @@ import { Emitter } from "../emitter";
 import { dirExists } from "../files";
 import { messages as messagesTable, sessions as sessionsTable } from "../db/schema";
 import { piIdleTimeoutMs, piMaxProcesses } from "./env";
+import {
+  recoverTruncatedRow,
+  serializeContentForCache,
+  serializeMessageForCache,
+} from "./message-cache";
 import { PiRpcClient } from "./rpc-client";
 import { buildRoleSpawnConfig } from "./roles";
 import type { PiEvent, RpcResponse } from "./types";
@@ -573,19 +578,10 @@ export async function persistMessages(webId: string, list: AgentMessage[]): Prom
       typeof (m as { timestamp?: unknown }).timestamp === "number"
         ? Number((m as { timestamp?: unknown }).timestamp)
         : Date.now();
-    let contentJson = "[]";
-    try {
-      const c = (m as { content?: unknown }).content;
-      contentJson = JSON.stringify(c ?? null).slice(0, 200_000);
-    } catch {
-      contentJson = "[]";
-    }
-    let rawJson = "{}";
-    try {
-      rawJson = JSON.stringify(m).slice(0, 500_000);
-    } catch {
-      rawJson = "{}";
-    }
+    // Structured clamping instead of a raw slice: a cut row is unparseable
+    // and used to vanish from the transcript (see message-cache.ts).
+    const contentJson = serializeContentForCache((m as { content?: unknown }).content ?? null);
+    const { json: rawJson } = serializeMessageForCache(m);
     db.insert(messagesTable)
       .values({ sessionId: webId, role, contentJson, rawJson, timestamp: ts })
       .run();
@@ -605,7 +601,9 @@ export async function readCachedMessages(webId: string): Promise<AgentMessage[]>
     try {
       out.push(JSON.parse(r.rawJson) as AgentMessage);
     } catch {
-      /* skip corrupt rows */
+      // Rows the old 500 KB slice cut mid-JSON: keep the tool call visible.
+      const recovered = recoverTruncatedRow(r);
+      if (recovered) out.push(recovered as unknown as AgentMessage);
     }
   }
   return out;

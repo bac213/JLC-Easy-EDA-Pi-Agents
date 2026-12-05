@@ -99,6 +99,22 @@ export type AgentMessage =
 export const STREAMING_MESSAGE_ID = "pinion:streaming-draft";
 
 /**
+ * Marker the sqlite message cache puts on a message it had to shrink (long
+ * text clamped, image payloads dropped) or rebuild from a row the old 500 KB
+ * slice left unparseable. Lives here because both the transport (writer) and
+ * the transcript UI (reader) need it, and this module is isomorphic.
+ */
+export const MESSAGE_TRUNCATED_FLAG = "__pinionTruncated";
+
+export function isTruncatedMessage(message: unknown): boolean {
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    (message as Record<string, unknown>)[MESSAGE_TRUNCATED_FLAG] === true
+  );
+}
+
+/**
  * Build the assistant message for a still-streaming turn.
  *
  * `timestamp` defaults to now, but the draft is re-created on every streamed

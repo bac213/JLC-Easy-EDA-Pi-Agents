@@ -1,6 +1,6 @@
-"use client";
+" client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   CornerDownRight,
@@ -22,10 +22,39 @@ import {
 } from "lucide-react";
 import { cn, timeAgo, truncate } from "@/lib/utils";
 import { sidebarTranslateClass } from "@/lib/layout";
+import type { MessageKey } from "@/lib/i18n";
 import type { SessionProcessState } from "@/lib/control/types";
 import type { ProjectInfo as ProjectListItem, SessionListItem } from "@/lib/control/types";
+import {
+  buildSessionTree,
+  childRoleCounts,
+  emptySidebarPrefs,
+  normPath,
+  readSidebarPrefs,
+  revealTarget,
+  sectionIdOf,
+  sessionTitle,
+  sortProjectGroups,
+  splitEmptyGroups,
+  writeSidebarPrefs,
+  type ProjectGroup,
+  type SectionId,
+  type SidebarPrefs,
+} from "@/lib/sidebar-tree";
 import { FolderPicker } from "./FolderPicker";
 import { useI18n } from "./I18nProvider";
+
+type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string;
+
+/** localStorage, or null when it is unavailable (SSR, blocked storage). */
+function browserStorage(): Storage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Dot for a session's attached pi process. `working` pulses (same animation
@@ -49,24 +78,59 @@ function ProcessDot({ state }: { state?: SessionProcessState }) {
   );
 }
 
+/** Role colours come from the semantic tokens only, so every theme re-skins them. */
+const ROLE_STYLES: Record<string, string> = {
+  orchestrator: "border-accent/30 bg-accent/15 text-accent",
+  selection: "border-warning/30 bg-warning/15 text-warning",
+  script: "border-success/30 bg-success/15 text-success",
+  audit: "border-info/30 bg-info/15 text-info",
+};
+
+const ROLE_LABEL_KEYS: Record<string, MessageKey> = {
+  orchestrator: "sidebar.roleOrchestrator",
+  selection: "sidebar.roleSelection",
+  script: "sidebar.roleScript",
+  audit: "sidebar.roleAudit",
+  general: "sidebar.roleGeneral",
+};
+
+function roleLabel(role: string, t: Translate): string | null {
+  const key = ROLE_LABEL_KEYS[role];
+  return key ? t(key) : null;
+}
+
 function RoleBadge({ role }: { role?: string | null }) {
+  const { t } = useI18n();
   if (!role || role === "general") return null;
-  const map: Record<string, { label: string; cls: string }> = {
-    orchestrator: { label: "编排", cls: "bg-indigo-500/15 text-indigo-400 border-indigo-500/30" },
-    selection: { label: "选型", cls: "bg-amber-500/15 text-amber-400 border-amber-500/30" },
-    script: { label: "脚本", cls: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30" },
-    audit: { label: "审计", cls: "bg-sky-500/15 text-sky-400 border-sky-500/30" },
-  };
-  const cfg = map[role];
-  if (!cfg) return null;
+  const label = roleLabel(role, t);
+  const cls = ROLE_STYLES[role];
+  if (!label || !cls) return null;
   return (
     <span
       className={cn(
         "shrink-0 rounded border px-1 py-px text-[9.5px] font-medium leading-tight",
-        cfg.cls,
+        cls,
       )}
     >
-      {cfg.label}
+      {label}
+    </span>
+  );
+}
+
+/** Role mix of a folded parent's sub-sessions, so the row still says what hangs under it. */
+function RoleCountChip({ role, count }: { role: string; count: number }) {
+  const { t } = useI18n();
+  const label = roleLabel(role, t) ?? role;
+  const cls = ROLE_STYLES[role] ?? "border-line-strong bg-raised text-fg-muted";
+  return (
+    <span
+      className={cn(
+        "shrink-0 rounded border px-1 py-px text-[9.5px] font-medium leading-tight",
+        cls,
+      )}
+    >
+      {label}
+      {count > 1 ? " ×" + count : ""}
     </span>
   );
 }
@@ -113,55 +177,28 @@ export function Sidebar({
 }) {
   const { t } = useI18n();
   const [q, setQ] = useState("");
-  // Default collapsed: both top-level workspace sections and individual projects start collapsed.
-  const [expandedSections, setExpandedSections] = useState<Set<string>>(new Set());
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
-  const [collapsedParents, setCollapsedParents] = useState<Set<string>>(new Set());
+  // Expand state is saved, so it is only read after mount: the server and the
+  // first client frame must render the same tree.
+  const [prefs, setPrefs] = useState<SidebarPrefs>(emptySidebarPrefs);
+  const [hydrated, setHydrated] = useState(false);
   const [adding, setAdding] = useState(false);
   const [addValue, setAddValue] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
   const [addingBusy, setAddingBusy] = useState(false);
 
-  const toggleSection = (sectionId: string) =>
-    setExpandedSections((prev) => {
-      const next = new Set(prev);
-      if (next.has(sectionId)) next.delete(sectionId);
-      else next.add(sectionId);
-      return next;
-    });
+  const searching = q.trim().length > 0;
 
-  const toggle = (cwd: string) =>
-    setExpandedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(cwd)) next.delete(cwd);
-      else next.add(cwd);
-      return next;
-    });
-
-  const toggleParent = (sessionId: string) =>
-    setCollapsedParents((prev) => {
-      const next = new Set(prev);
-      if (next.has(sessionId)) next.delete(sessionId);
-      else next.add(sessionId);
-      return next;
-    });
-
-  // Always keep active sub-session's parent expanded.
   useEffect(() => {
-    if (!activeId) return;
-    const active = sessions.find((x) => x.id === activeId);
-    if (active?.parentSessionId && collapsedParents.has(active.parentSessionId)) {
-      setCollapsedParents((prev) => {
-        const next = new Set(prev);
-        next.delete(active.parentSessionId!);
-        return next;
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId]);
+    setPrefs(readSidebarPrefs(browserStorage()));
+    setHydrated(true);
+  }, []);
 
-  const groups = useMemo(() => {
-    const normPath = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  useEffect(() => {
+    if (!hydrated) return;
+    writeSidebarPrefs(browserStorage(), prefs);
+  }, [prefs, hydrated]);
+
+  const groups = useMemo<ProjectGroup[]>(() => {
     const needle = q.trim().toLowerCase();
     const matchSession = (s: SessionListItem) =>
       !needle ||
@@ -175,7 +212,7 @@ export function Sidebar({
       byCwd.set(key, entry);
     }
     const seen = new Set<string>();
-    const out: Array<{ project: ProjectListItem; items: SessionListItem[] }> = [];
+    const out: ProjectGroup[] = [];
     for (const p of projects) {
       const key = normPath(p.path);
       seen.add(key);
@@ -210,6 +247,128 @@ export function Sidebar({
     return out;
   }, [projects, sessions, q]);
 
+  const sections = useMemo(() => {
+    const buckets: Record<SectionId, ProjectGroup[]> = {
+      personal: [],
+      my_team: [],
+      joined: [],
+      local: [],
+    };
+    for (const g of groups) buckets[sectionIdOf(g.project)].push(g);
+    const defs: Array<{ id: SectionId; label: string }> = [
+      { id: "personal", label: t("sidebar.groupPersonal") },
+      { id: "my_team", label: t("sidebar.groupMyTeam") },
+      { id: "joined", label: t("sidebar.groupJoined") },
+      { id: "local", label: t("sidebar.groupLocal") },
+    ];
+    return defs
+      .map((d) => {
+        const sorted = sortProjectGroups(buckets[d.id]);
+        const showEmpty = prefs.showEmpty.includes(d.id);
+        const split = splitEmptyGroups(sorted, { searching, showEmpty });
+        return {
+          ...d,
+          groups: split.visible,
+          hiddenCount: split.hidden.length,
+          showEmpty,
+        };
+      })
+      .filter((s) => s.groups.length > 0 || s.hiddenCount > 0);
+  }, [groups, t, searching, prefs.showEmpty]);
+
+  // Where the active session lives. Derived during render (not in an effect)
+  // so the very first frame — server-rendered or not — already shows it.
+  const reveal = useMemo(() => revealTarget(groups, sessions, activeId), [groups, sessions, activeId]);
+  const revealGroup = useMemo(() => {
+    if (!reveal.projectPath) return null;
+    const key = normPath(reveal.projectPath);
+    return groups.find((g) => normPath(g.project.path) === key) ?? null;
+  }, [groups, reveal.projectPath]);
+  const revealSectionId = revealGroup ? sectionIdOf(revealGroup.project) : null;
+  const revealPath = revealGroup ? revealGroup.project.path : null;
+  const revealParentKey = reveal.parentIds.join(",");
+
+  // Following the active session is sticky: remember what had to open, so the
+  // tree does not snap shut when the user looks at another session.
+  const revealKey =
+    activeId && revealPath
+      ? [activeId, revealSectionId ?? "", revealPath, revealParentKey].join("|")
+      : null;
+  const appliedReveal = useRef<string | null>(null);
+  useEffect(() => {
+    if (!revealKey || appliedReveal.current === revealKey) return;
+    appliedReveal.current = revealKey;
+    const parentIds = revealParentKey ? revealParentKey.split(",") : [];
+    setPrefs((prev) => ({
+      ...prev,
+      sections:
+        revealSectionId && !prev.sections.includes(revealSectionId)
+          ? [...prev.sections, revealSectionId]
+          : prev.sections,
+      paths: revealPath && !prev.paths.includes(revealPath) ? [...prev.paths, revealPath] : prev.paths,
+      collapsedSections: prev.collapsedSections.filter((id) => id !== revealSectionId),
+      collapsedPaths: prev.collapsedPaths.filter((path) => path !== revealPath),
+      collapsedParents: prev.collapsedParents.filter((id) => !parentIds.includes(id)),
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revealKey]);
+
+  const toggleSection = (id: string, expanded: boolean) =>
+    setPrefs((prev) =>
+      expanded
+        ? {
+            ...prev,
+            sections: prev.sections.filter((x) => x !== id),
+            collapsedSections: [...prev.collapsedSections.filter((x) => x !== id), id],
+          }
+        : {
+            ...prev,
+            collapsedSections: prev.collapsedSections.filter((x) => x !== id),
+            sections: [...prev.sections.filter((x) => x !== id), id],
+          },
+    );
+
+  const togglePath = (path: string, expanded: boolean) =>
+    setPrefs((prev) =>
+      expanded
+        ? {
+            ...prev,
+            paths: prev.paths.filter((x) => x !== path),
+            collapsedPaths: [...prev.collapsedPaths.filter((x) => x !== path), path],
+          }
+        : {
+            ...prev,
+            collapsedPaths: prev.collapsedPaths.filter((x) => x !== path),
+            paths: [...prev.paths.filter((x) => x !== path), path],
+          },
+    );
+
+  const toggleParent = (id: string, folded: boolean) =>
+    setPrefs((prev) => ({
+      ...prev,
+      collapsedParents: folded
+        ? prev.collapsedParents.filter((x) => x !== id)
+        : [...prev.collapsedParents.filter((x) => x !== id), id],
+    }));
+
+  const toggleShowEmpty = (id: string) =>
+    setPrefs((prev) => ({
+      ...prev,
+      showEmpty: prev.showEmpty.includes(id)
+        ? prev.showEmpty.filter((x) => x !== id)
+        : [...prev.showEmpty, id],
+    }));
+
+  /** An explicit fold wins over the defaults; the active session's branch opens by default. */
+  const isSectionOpen = (id: string) =>
+    searching ||
+    (!prefs.collapsedSections.includes(id) && (prefs.sections.includes(id) || revealSectionId === id));
+  const isPathOpen = (path: string) =>
+    searching ||
+    (!prefs.collapsedPaths.includes(path) && (prefs.paths.includes(path) || revealPath === path));
+  const isParentFolded = (id: string) =>
+    !searching && prefs.collapsedParents.includes(id) && !reveal.parentIds.includes(id);
+
   const submitAdd = async () => {
     if (!addValue.trim() || addingBusy) return;
     setAddingBusy(true);
@@ -223,35 +382,6 @@ export function Sidebar({
     setAddValue("");
     setAdding(false);
   };
-
-  const searching = q.trim().length > 0;
-
-  const sections = useMemo(() => {
-    type SectionId = "personal" | "my_team" | "joined" | "local";
-    const buckets: Record<SectionId, Array<{ project: ProjectListItem; items: SessionListItem[] }>> = {
-      personal: [],
-      my_team: [],
-      joined: [],
-      local: [],
-    };
-    for (const g of groups) {
-      if (g.project.edaProjectUuid) {
-        const cat = g.project.edaTeamCategory ?? "personal";
-        buckets[cat].push(g);
-      } else {
-        buckets.local.push(g);
-      }
-    }
-    const defs: Array<{ id: SectionId; label: string }> = [
-      { id: "personal", label: t("sidebar.groupPersonal") },
-      { id: "my_team", label: t("sidebar.groupMyTeam") },
-      { id: "joined", label: t("sidebar.groupJoined") },
-      { id: "local", label: t("sidebar.groupLocal") },
-    ];
-    return defs
-      .map((d) => ({ ...d, groups: buckets[d.id] }))
-      .filter((s) => s.groups.length > 0);
-  }, [groups, t]);
 
   return (
     <aside
@@ -298,7 +428,7 @@ export function Sidebar({
             />
             <span className="truncate">
               {edaConnected
-                ? `${t("sidebar.edaWorkspace")}${edaWorkspaceName ? ` · ${edaWorkspaceName}` : ""}`
+                ? `${t("sidebar.edaWorkspace")}${edaWorkspaceName ? " · " + edaWorkspaceName : ""}`
                 : t("sidebar.edaOffline")}
             </span>
           </span>
@@ -316,7 +446,7 @@ export function Sidebar({
       </div>
 
       <div className="flex-1 overflow-y-auto px-2 pb-2">
-        {groups.length === 0 && (
+        {sections.length === 0 && (
           <div className="px-3 py-8 text-center text-[12.5px] text-fg-faint">
             {sessions.length === 0 && projects.length === 0 && !adding
               ? t("sidebar.emptyProjects")
@@ -325,17 +455,17 @@ export function Sidebar({
         )}
 
         {sections.map((section) => {
-          const sectionExpanded = searching || expandedSections.has(section.id);
+          const sectionOpen = isSectionOpen(section.id);
           return (
             <div key={section.id} className="mb-1.5">
               <button
                 type="button"
-                onClick={() => toggleSection(section.id)}
+                onClick={() => toggleSection(section.id, sectionOpen)}
                 className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-fg-muted transition hover:bg-panel/60 hover:text-fg"
               >
                 <ChevronDown
                   size={13}
-                  className={cn("shrink-0 text-fg-subtle transition-transform", !sectionExpanded && "-rotate-90")}
+                  className={cn("shrink-0 text-fg-subtle transition-transform", !sectionOpen && "-rotate-90")}
                 />
                 {section.id === "personal" && <User size={13} className="shrink-0 text-accent" />}
                 {section.id === "my_team" && <Users size={13} className="shrink-0 text-accent" />}
@@ -347,10 +477,10 @@ export function Sidebar({
                 </span>
               </button>
 
-              {sectionExpanded && (
+              {sectionOpen && (
                 <div className="mt-1 pl-1">
                   {section.groups.map(({ project, items }) => {
-                    const isCollapsed = !searching && !expandedPaths.has(project.path);
+                    const isCollapsed = !isPathOpen(project.path);
                     const hasActive = items.some((s) => s.id === activeId);
                     return (
                       <div key={project.path} className="mb-1">
@@ -360,7 +490,7 @@ export function Sidebar({
                             "group flex cursor-pointer items-start gap-1.5 rounded-xl border px-2 py-2 transition",
                             hasActive ? "border-line-strong/70 bg-panel/70" : "border-transparent hover:bg-panel/50",
                           )}
-                          onClick={() => toggle(project.path)}
+                          onClick={() => togglePath(project.path, !isCollapsed)}
                         >
                           <ChevronDown
                             size={14}
@@ -437,23 +567,16 @@ export function Sidebar({
                               </button>
                             ) : (
                               (() => {
-                                const itemIds = new Set(items.map((x) => x.id));
-                                const childrenByParent = new Map<string, SessionListItem[]>();
-                                const roots: SessionListItem[] = [];
-                                for (const item of items) {
-                                  if (item.parentSessionId && itemIds.has(item.parentSessionId)) {
-                                    const list = childrenByParent.get(item.parentSessionId) ?? [];
-                                    list.push(item);
-                                    childrenByParent.set(item.parentSessionId, list);
-                                  } else {
-                                    roots.push(item);
-                                  }
-                                }
+                                const { roots, childrenByParent } = buildSessionTree(items);
 
                                 return roots.map((s) => {
                                   const active = s.id === activeId;
                                   const children = childrenByParent.get(s.id) ?? [];
-                                  const parentCollapsed = !searching && collapsedParents.has(s.id);
+                                  const folded = isParentFolded(s.id);
+                                  const heading = sessionTitle(s);
+                                  const foldLabel = folded
+                                    ? t("sidebar.expandSubSessions")
+                                    : t("sidebar.collapseSubSessions");
                                   return (
                                     <div key={s.id} className="mb-0.5">
                                       {/* Level 2: Main session */}
@@ -470,13 +593,15 @@ export function Sidebar({
                                               type="button"
                                               onClick={(e) => {
                                                 e.stopPropagation();
-                                                toggleParent(s.id);
+                                                toggleParent(s.id, folded);
                                               }}
+                                              aria-label={foldLabel}
+                                              title={foldLabel}
                                               className="mt-0.5 rounded p-0.5 text-fg-subtle hover:bg-raised hover:text-fg"
                                             >
                                               <ChevronDown
                                                 size={12}
-                                                className={cn("transition-transform", parentCollapsed && "-rotate-90")}
+                                                className={cn("transition-transform", folded && "-rotate-90")}
                                               />
                                             </button>
                                           )}
@@ -488,9 +613,10 @@ export function Sidebar({
                                                 className={cn(
                                                   "truncate text-[12.5px] font-medium",
                                                   active ? "text-fg" : "text-fg-secondary",
+                                                  heading.fromPreview && "italic",
                                                 )}
                                               >
-                                                {s.name}
+                                                {heading.title ? truncate(heading.title, 56) : t("sidebar.untitled")}
                                               </span>
                                               {children.length > 0 && (
                                                 <span className="shrink-0 rounded-full bg-raised px-1.5 py-px font-mono text-[9.5px] text-fg-muted">
@@ -498,16 +624,27 @@ export function Sidebar({
                                                 </span>
                                               )}
                                             </div>
-                                            {s.preview && (
+                                            {!heading.fromPreview && s.preview && (
                                               <div className="mt-0.5 truncate text-[11px] text-fg-subtle">
                                                 {truncate(s.preview, 56)}
                                               </div>
                                             )}
-                                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-fg-subtle">
-                                              <span>{timeAgo(s.updatedAt)}</span>
-                                              {s.messageCount > 0 && <span>· {t("sidebar.msgs", { count: s.messageCount })}</span>}
+                                            {children.length > 0 && folded && (
+                                              <div className="mt-1 flex flex-wrap items-center gap-1">
+                                                {childRoleCounts(children).map((rc) => (
+                                                  <RoleCountChip key={rc.role} role={rc.role} count={rc.count} />
+                                                ))}
+                                              </div>
+                                            )}
+                                            <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10px] text-fg-subtle">
+                                              <span className="shrink-0 whitespace-nowrap">{timeAgo(s.updatedAt)}</span>
+                                              {s.messageCount > 0 && (
+                                                <span className="shrink-0 whitespace-nowrap">
+                                                  · {t("sidebar.msgs", { count: s.messageCount })}
+                                                </span>
+                                              )}
                                               {s.modelId && (
-                                                <span className="truncate font-mono">· {s.modelId.split("/").pop()}</span>
+                                                <span className="min-w-0 truncate font-mono">· {s.modelId.split("/").pop()}</span>
                                               )}
                                             </div>
                                           </div>
@@ -536,10 +673,11 @@ export function Sidebar({
                                       </div>
 
                                       {/* Level 3: Nested sub-sessions */}
-                                      {children.length > 0 && !parentCollapsed && (
+                                      {children.length > 0 && !folded && (
                                         <div className="ml-3.5 mt-1 border-l border-line/70 pl-1.5">
                                           {children.map((sub) => {
                                             const subActive = sub.id === activeId;
+                                            const subHeading = sessionTitle(sub);
                                             return (
                                               <div
                                                 key={sub.id}
@@ -564,20 +702,25 @@ export function Sidebar({
                                                         className={cn(
                                                           "truncate text-[12px] font-medium",
                                                           subActive ? "text-fg" : "text-fg-secondary",
+                                                          subHeading.fromPreview && "italic",
                                                         )}
                                                       >
-                                                        {sub.name}
+                                                        {subHeading.title
+                                                          ? truncate(subHeading.title, 48)
+                                                          : t("sidebar.untitled")}
                                                       </span>
                                                     </div>
-                                                    {sub.preview && (
+                                                    {!subHeading.fromPreview && sub.preview && (
                                                       <div className="mt-0.5 truncate text-[10.5px] text-fg-subtle">
                                                         {truncate(sub.preview, 48)}
                                                       </div>
                                                     )}
-                                                    <div className="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-fg-subtle">
-                                                      <span>{timeAgo(sub.updatedAt)}</span>
+                                                    <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[9.5px] text-fg-subtle">
+                                                      <span className="shrink-0 whitespace-nowrap">{timeAgo(sub.updatedAt)}</span>
                                                       {sub.messageCount > 0 && (
-                                                        <span>· {t("sidebar.msgs", { count: sub.messageCount })}</span>
+                                                        <span className="shrink-0 whitespace-nowrap">
+                                                          · {t("sidebar.msgs", { count: sub.messageCount })}
+                                                        </span>
                                                       )}
                                                     </div>
                                                   </div>
@@ -607,6 +750,18 @@ export function Sidebar({
                       </div>
                     );
                   })}
+
+                  {!searching && (section.hiddenCount > 0 || section.showEmpty) && (
+                    <button
+                      type="button"
+                      onClick={() => toggleShowEmpty(section.id)}
+                      className="mb-1 flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-fg-faint transition hover:bg-panel/60 hover:text-fg-secondary"
+                    >
+                      {section.showEmpty
+                        ? t("sidebar.hideEmptyProjects")
+                        : t("sidebar.showEmptyProjects", { count: section.hiddenCount })}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

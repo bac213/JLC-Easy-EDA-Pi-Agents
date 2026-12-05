@@ -7,7 +7,7 @@
  * spawn pi.
  */
 
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import {
   messages as messagesTable,
@@ -85,18 +85,27 @@ export function createSessionService(
         .from(sessionsTable)
         .orderBy(desc(sessionsTable.updatedAt))
         .all();
-      // Attach a preview from the cached messages.
+      // Attach a preview from the cached messages. Only the newest row is
+      // read: tool results now keep their image payloads, and loading every
+      // raw_json to build one sidebar line would pull megabytes per session on
+      // every list refresh.
       const data: SessionListItem[] = rows.map((s) => {
         let preview: string | null = null;
         let messageCount = 0;
         try {
-          const msgs = db
-            .select()
+          messageCount =
+            db
+              .select({ total: sql<number>`count(*)` })
+              .from(messagesTable)
+              .where(eq(messagesTable.sessionId, s.id))
+              .get()?.total ?? 0;
+          const last = db
+            .select({ rawJson: messagesTable.rawJson })
             .from(messagesTable)
             .where(eq(messagesTable.sessionId, s.id))
-            .all();
-          messageCount = msgs.length;
-          const last = msgs[msgs.length - 1];
+            .orderBy(desc(messagesTable.id))
+            .limit(1)
+            .get();
           if (last) {
             try {
               // Unwrap the pi content blocks into human text. Serializing the

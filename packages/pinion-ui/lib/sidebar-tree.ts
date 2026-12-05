@@ -1,0 +1,236 @@
+/**
+ * Sidebar tree rules — pure helpers behind the session tree.
+ *
+ * The EDA workspace lists every project the user owns (often dozens), most of
+ * them without a single session, and the tree started fully collapsed: the
+ * active sub-session was not rendered anywhere, and a parent row gave no hint
+ * of the sub-sessions hanging under it. These helpers decide what is shown,
+ * in which order, and what has to be expanded to reach the active session.
+ */
+import type { ProjectInfo, SessionListItem } from "@/lib/control/types";
+
+export const SIDEBAR_PREFS_KEY = "pinion.sidebar.v1";
+export const UNTITLED_SESSION_NAME = "New session";
+
+export type SectionId = "personal" | "my_team" | "joined" | "local";
+
+export interface ProjectGroup {
+  project: ProjectInfo;
+  items: SessionListItem[];
+}
+
+export interface SessionTree {
+  roots: SessionListItem[];
+  childrenByParent: Map<string, SessionListItem[]>;
+}
+
+export function normPath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+export function sectionIdOf(project: ProjectInfo): SectionId {
+  return project.edaProjectUuid ? (project.edaTeamCategory ?? "personal") : "local";
+}
+
+/** Roots and children of one project's sessions; a child whose parent lives
+ *  elsewhere stays a root so it never disappears. */
+export function buildSessionTree(items: SessionListItem[]): SessionTree {
+  const ids = new Set(items.map((s) => s.id));
+  const childrenByParent = new Map<string, SessionListItem[]>();
+  const roots: SessionListItem[] = [];
+  for (const item of items) {
+    const parentId = item.parentSessionId;
+    if (parentId && ids.has(parentId)) {
+      const list = childrenByParent.get(parentId) ?? [];
+      list.push(item);
+      childrenByParent.set(parentId, list);
+    } else {
+      roots.push(item);
+    }
+  }
+  return { roots, childrenByParent };
+}
+
+export interface SessionTitle {
+  title: string | null;
+  /** True when the name is the untouched default and the preview stands in. */
+  fromPreview: boolean;
+}
+
+/** Untitled sessions all read "New session"; show what they actually said. */
+export function sessionTitle(s: SessionListItem): SessionTitle {
+  const name = (s.name ?? "").trim();
+  const untitled = !name || name.toLowerCase() === UNTITLED_SESSION_NAME.toLowerCase();
+  if (!untitled) return { title: name, fromPreview: false };
+  const preview = (s.preview ?? "").trim();
+  return { title: preview || null, fromPreview: true };
+}
+
+const ROLE_ORDER = ["orchestrator", "selection", "script", "audit", "general"];
+
+export interface RoleCount {
+  role: string;
+  count: number;
+}
+
+/** Role mix of a parent's sub-sessions, so a folded row still says what is under it. */
+export function childRoleCounts(children: SessionListItem[]): RoleCount[] {
+  const counts = new Map<string, number>();
+  for (const child of children) {
+    const role = child.agentRole || "general";
+    counts.set(role, (counts.get(role) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => {
+      const ia = ROLE_ORDER.indexOf(a[0]);
+      const ib = ROLE_ORDER.indexOf(b[0]);
+      return (ia === -1 ? ROLE_ORDER.length : ia) - (ib === -1 ? ROLE_ORDER.length : ib);
+    })
+    .map(([role, count]) => ({ role, count }));
+}
+
+function latest(group: ProjectGroup): number {
+  return group.items.reduce((max, s) => Math.max(max, s.updatedAt), 0);
+}
+
+function emptyRank(group: ProjectGroup): number {
+  if (group.project.isEdaCurrent) return 0;
+  if (group.project.pinned) return 1;
+  return 2;
+}
+
+/** Projects with sessions first (most recent on top), then the open EDA
+ *  project, pinned folders, and the rest by name. */
+export function sortProjectGroups(groups: ProjectGroup[]): ProjectGroup[] {
+  const withSessions = groups.filter((g) => g.items.length > 0);
+  const empty = groups.filter((g) => g.items.length === 0);
+  withSessions.sort((a, b) => latest(b) - latest(a));
+  empty.sort((a, b) => {
+    const rank = emptyRank(a) - emptyRank(b);
+    if (rank !== 0) return rank;
+    return a.project.name.localeCompare(b.project.name, undefined, { numeric: true, sensitivity: "base" });
+  });
+  return [...withSessions, ...empty];
+}
+
+export interface EmptySplit {
+  visible: ProjectGroup[];
+  hidden: ProjectGroup[];
+}
+
+/** Empty projects are noise, except the one open in EasyEDA and pinned
+ *  folders — those are where a new session is most likely to start. */
+export function splitEmptyGroups(
+  groups: ProjectGroup[],
+  opts: { searching: boolean; showEmpty: boolean },
+): EmptySplit {
+  const visible: ProjectGroup[] = [];
+  const hidden: ProjectGroup[] = [];
+  for (const group of groups) {
+    const keep =
+      group.items.length > 0 ||
+      Boolean(group.project.isEdaCurrent) ||
+      group.project.pinned ||
+      opts.searching ||
+      opts.showEmpty;
+    (keep ? visible : hidden).push(group);
+  }
+  return { visible, hidden };
+}
+
+export interface RevealTarget {
+  /** `project.path` of the group holding the active session, if any. */
+  projectPath: string | null;
+  /** Ancestors that must be unfolded for the active row to render. */
+  parentIds: string[];
+}
+
+export function revealTarget(
+  groups: ProjectGroup[],
+  sessions: SessionListItem[],
+  activeId: string | null,
+): RevealTarget {
+  if (!activeId) return { projectPath: null, parentIds: [] };
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const active = byId.get(activeId);
+  if (!active) return { projectPath: null, parentIds: [] };
+  const parentIds: string[] = [];
+  const seen = new Set<string>([active.id]);
+  let cursor = active.parentSessionId ?? null;
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    parentIds.push(cursor);
+    cursor = byId.get(cursor)?.parentSessionId ?? null;
+  }
+  const key = normPath(active.cwd);
+  const group = groups.find((g) => normPath(g.project.path) === key);
+  return { projectPath: group?.project.path ?? null, parentIds };
+}
+
+export interface SidebarPrefs {
+  /** Sections and projects the user explicitly opened. */
+  sections: string[];
+  paths: string[];
+  /** Sections and projects the user explicitly folded — these win over the
+   *  defaults (the section holding the active session starts open). */
+  collapsedSections: string[];
+  collapsedPaths: string[];
+  collapsedParents: string[];
+  showEmpty: string[];
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const MAX_ENTRIES = 500;
+const MAX_ENTRY_LENGTH = 512;
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === "string" && v.length > 0 && v.length <= MAX_ENTRY_LENGTH)
+    .slice(0, MAX_ENTRIES);
+}
+
+export function emptySidebarPrefs(): SidebarPrefs {
+  return {
+    sections: [],
+    paths: [],
+    collapsedSections: [],
+    collapsedPaths: [],
+    collapsedParents: [],
+    showEmpty: [],
+  };
+}
+
+/** Read the saved expand state; anything unreadable falls back to empty. */
+export function readSidebarPrefs(storage: StorageLike | null | undefined): SidebarPrefs {
+  if (!storage) return emptySidebarPrefs();
+  try {
+    const raw = storage.getItem(SIDEBAR_PREFS_KEY);
+    if (!raw) return emptySidebarPrefs();
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return emptySidebarPrefs();
+    return {
+      sections: stringList(parsed.sections),
+      paths: stringList(parsed.paths),
+      collapsedSections: stringList(parsed.collapsedSections),
+      collapsedPaths: stringList(parsed.collapsedPaths),
+      collapsedParents: stringList(parsed.collapsedParents),
+      showEmpty: stringList(parsed.showEmpty),
+    };
+  } catch {
+    return emptySidebarPrefs();
+  }
+}
+
+export function writeSidebarPrefs(storage: StorageLike | null | undefined, prefs: SidebarPrefs): void {
+  if (!storage) return;
+  try {
+    storage.setItem(SIDEBAR_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    /* storage full or blocked — the tree still works, it just forgets */
+  }
+}

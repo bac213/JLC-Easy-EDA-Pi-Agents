@@ -63,7 +63,7 @@ const SESSION = {
   updatedAt: 1,
 };
 
-function installEnv(opts: { live?: boolean; stats?: unknown } = {}): Window {
+function installEnv(opts: { live?: boolean; stats?: unknown; cwd?: string } = {}): Window {
   const win = new Window({ width: 390, height: 844, url: "http://localhost:3000/" });
   const g = globalThis as unknown as Record<string, unknown>;
   const w = win as unknown as Record<string, unknown>;
@@ -88,7 +88,7 @@ function installEnv(opts: { live?: boolean; stats?: unknown } = {}): Window {
     calls.push({ url: path, method: init?.method ?? "GET" });
     if (path === `/api/sessions/${ID}`)
       return json({
-        session: SESSION,
+        session: { ...SESSION, cwd: opts.cwd ?? SESSION.cwd },
         state: null,
         stats: opts.stats ?? null,
         messages: [],
@@ -206,6 +206,33 @@ describe("lazy spawn from the composer", () => {
     expect(strip!.className).toContain("lg:hidden");
 
     expect(doc.body.textContent).not.toContain("asleep");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});
+
+describe("chat header cwd row", () => {
+  test("a long project path truncates instead of widening the header past the phone", async () => {
+    clearDomGlobals();
+    calls = [];
+    const cwd = "/work/" + "deeply-nested-folder/".repeat(12) + "project";
+    const win = installEnv({ cwd });
+    activeWin = win;
+    const { root, doc } = await mountChat(win);
+
+    const row = Array.from(doc.querySelectorAll("header div")).find(
+      (el) => el.className.includes("basis-full") && (el.textContent || "").includes(cwd),
+    );
+    expect(row).toBeDefined();
+    // The row has to be allowed to shrink below its content width…
+    expect(row!.className).toContain("min-w-0");
+    // …and so does the span that carries the ellipsis.
+    const path = Array.from(row!.querySelectorAll("span")).find((el) => (el.textContent || "") === cwd);
+    expect(path).toBeDefined();
+    expect(path!.className).toContain("truncate");
+    expect(path!.className).toContain("min-w-0");
 
     await act(async () => {
       root.unmount();

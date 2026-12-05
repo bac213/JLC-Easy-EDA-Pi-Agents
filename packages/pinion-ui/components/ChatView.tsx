@@ -412,7 +412,7 @@ export function ChatView({
         )}
 
         {s.meta && (
-          <div className="flex basis-full items-center gap-1.5 text-[11px] text-fg-subtle">
+          <div className="flex min-w-0 basis-full items-center gap-1.5 text-[11px] text-fg-subtle">
             <span
               title={s.connected ? "Live updates connected" : "Connecting live updates…"}
               className={cn(
@@ -420,9 +420,9 @@ export function ChatView({
                 s.connected ? "bg-success" : "streaming-dot bg-warning",
               )}
             />
-            <FolderGit2 size={11} />
-            <span className="truncate font-mono">{s.meta.cwd}</span>
-            {s.liveError && <span className="ml-2 text-warning/90">· {s.liveError}</span>}
+            <FolderGit2 size={11} className="shrink-0" />
+            <span className="min-w-0 truncate font-mono">{s.meta.cwd}</span>
+            {s.liveError && <span className="ml-2 min-w-0 truncate text-warning/90">· {s.liveError}</span>}
           </div>
         )}
       </header>
