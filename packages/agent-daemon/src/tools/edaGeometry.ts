@@ -43,6 +43,7 @@ export interface CompactSymbolGeometrySummary {
 export interface SheetSafeArea {
   has_sheet: boolean;
   page_size?: string;
+  coord_system?: string;
   estimated?: boolean;
   sheet_bbox?: BBox;
   drawable_bbox?: BBox;
@@ -656,6 +657,7 @@ export function computeSheetSafeArea(
   return {
     has_sheet: true,
     page_size: sizeKey,
+    coord_system: '+X 向右, +Y 向上（y=0 在页面底部/标题栏，y 越大越靠上方）',
     estimated: true,
     sheet_bbox: sheetBBox,
     drawable_bbox: drawableBBox,
@@ -778,10 +780,34 @@ export function checkHardPlacementCollisions(
       return;
     }
     const g = bboxGap(a.fullBBox, b.fullBBox);
-    if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 60) {
+    if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 95) {
       blockers.push(
-        `大器件贴脸: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（原理图画布免费，大器件间距至少需 >= 120~180！）`,
+        `大器件贴脸: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（原理图画布免费，大器件间距至少需 >= 120~180 以留足走线与旗标空间！）`,
       );
+      return;
+    }
+    if ((a.pinCount >= 3 || b.pinCount >= 3) && g.dist < 20) {
+      blockers.push(
+        `器件贴靠IC过近: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（易与引脚旗标/导线撞车，请至少拉开到 >= 35~60）`,
+      );
+      return;
+    }
+    // Block 2-pin passives stacked nose-to-nose along their pin-exit axis with no room for flags/wires
+    if (a.pinCount === 2 && b.pinCount === 2) {
+      const aVert = a.fullBBox.maxY - a.fullBBox.minY > a.fullBBox.maxX - a.fullBBox.minX;
+      const bVert = b.fullBBox.maxY - b.fullBBox.minY > b.fullBBox.maxX - b.fullBBox.minX;
+      if (aVert && bVert && g.dx === 0 && g.dy < 30) {
+        blockers.push(
+          `纵向阻容顶头过挤: ${a.ref} 与 ${b.ref} 上下引脚净空仅 ${Math.round(g.dy)}（无空间放电源/地符号，请上下拉开 >= 50 或改横向并排）`,
+        );
+        return;
+      }
+      if (!aVert && !bVert && g.dy === 0 && g.dx < 30) {
+        blockers.push(
+          `横向阻容顶头过挤: ${a.ref} 与 ${b.ref} 左右引脚净空仅 ${Math.round(g.dx)}（无空间放导线/旗标，请左右拉开 >= 50）`,
+        );
+        return;
+      }
     }
   };
 
@@ -798,13 +824,24 @@ export function checkHardPlacementCollisions(
     }
   }
 
-  // Title block invasion check
+  // Title block invasion & sheet edge margin checks
   const tb = safeArea.title_block_bbox;
-  if (safeArea.has_sheet && tb) {
+  const db = safeArea.drawable_bbox;
+  if (safeArea.has_sheet) {
     for (const prop of proposedObstacles) {
-      if (bboxesOverlap(prop.fullBBox, tb, true)) {
+      if (tb && bboxesOverlap(prop.fullBBox, tb, true)) {
         blockers.push(
           `侵入标题栏: ${prop.ref} (x=${prop.fullBBox.minX}..${prop.fullBBox.maxX}, y=${prop.fullBBox.minY}..${prop.fullBBox.maxY}) 落入右下角标题栏区 (x>=${tb.minX}, y<=${tb.maxY})，请摆在 y>=${tb.maxY + 40} 或 x<=${tb.minX - 40}`,
+        );
+      } else if (
+        db &&
+        (prop.fullBBox.minX < db.minX + 15 ||
+          prop.fullBBox.maxX > db.maxX - 15 ||
+          prop.fullBBox.minY < db.minY + 15 ||
+          prop.fullBBox.maxY > db.maxY - 15)
+      ) {
+        blockers.push(
+          `贴边越界: ${prop.ref} 引脚外框 [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 过近或超出 ${safeArea.page_size ?? 'A4'} 图框边缘（需保留 >= 15 留白供外引旗标/端口，安全区 [${db.minX + 15}..${db.maxX - 15}, ${db.minY + 15}..${db.maxY - 15}]）`,
         );
       }
     }

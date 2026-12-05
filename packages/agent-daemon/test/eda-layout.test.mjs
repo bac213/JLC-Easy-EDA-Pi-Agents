@@ -13,7 +13,9 @@ import {
   classifyPowerOrGroundNet,
   connectSchematicNets,
   editSchematicPrimitives,
+  flagRotationAlongWire,
   placeSchematicComponents,
+  portRotationAlongWire,
 } from '../dist/tools/edaSchematicWriteService.js';
 
 // Empirical `.esym` sample captured from live EasyEDA Pro TPS63031DSKR (C15516)
@@ -285,6 +287,10 @@ function createMockBridge() {
         const [pid, patch] = args;
         const c = placedComps.get(pid);
         if (c) Object.assign(c, patch);
+        const f = createdFlags.find((item) => item.id === pid);
+        if (f && typeof patch?.rotation === 'number') f.rot = patch.rotation;
+        const p = createdPorts.find((item) => item.id === pid);
+        if (p && typeof patch?.rotation === 'number') p.rot = patch.rotation;
         return true;
       }
       if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
@@ -319,13 +325,17 @@ function createMockBridge() {
       }
       if (method === 'sch_PrimitiveComponent.createNetFlag') {
         const fid = `f${seq++}`;
-        createdFlags.push({ id: fid, ident: args[0], net: args[1], x: args[2], y: args[3], rot: args[4] });
-        return { primitiveId: fid };
+        // Faithfully model EasyEDA Pro CW rotation on createNetFlag (90 <-> 270 inverted vs stored CCW rotation!)
+        const storedRot = (((360 - (args[4] ?? 0)) % 360) + 360) % 360;
+        createdFlags.push({ id: fid, ident: args[0], net: args[1], x: args[2], y: args[3], rot: storedRot, rawCreateRot: args[4] });
+        return { primitiveId: fid, rotation: storedRot };
       }
       if (method === 'sch_PrimitiveComponent.createNetPort') {
         const pid = `np${seq++}`;
-        createdPorts.push({ id: pid, dir: args[0], net: args[1], x: args[2], y: args[3], rot: args[4] });
-        return { primitiveId: pid };
+        // Faithfully model EasyEDA Pro CW rotation on createNetPort (90 <-> 270 inverted vs stored CCW rotation!)
+        const storedRot = (((360 - (args[4] ?? 0)) % 360) + 360) % 360;
+        createdPorts.push({ id: pid, dir: args[0], net: args[1], x: args[2], y: args[3], rot: storedRot, rawCreateRot: args[4] });
+        return { primitiveId: pid, rotation: storedRot };
       }
       return undefined;
     },
@@ -737,5 +747,130 @@ test('eda_sch_connect prevents bus-trunk drop shorts on rotated ICs AND guards e
   assert.ok(
     res.style_corrections?.some((s) => s.includes('短路防护')),
     `expected 短路防护 correction, got: ${JSON.stringify(res.style_corrections)}`,
+  );
+});
+
+test('wire-aligned flag & port rotation handles all 4 directions, Netport-IN 180° offset, CW create inversion, and wrong explicit rotations', async () => {
+  // 1. Unit verify exact empirical EasyEDA Pro stored (CCW) rotation formulas
+  assert.equal(flagRotationAlongWire('GND', 270), 0);   // wire DOWN -> GND points DOWN
+  assert.equal(flagRotationAlongWire('GND', 0), 90);    // wire RIGHT -> GND points RIGHT
+  assert.equal(flagRotationAlongWire('GND', 90), 180);  // wire UP -> GND points UP
+  assert.equal(flagRotationAlongWire('GND', 180), 270); // wire LEFT -> GND points LEFT
+
+  assert.equal(flagRotationAlongWire('VCC', 90), 0);    // wire UP -> Power points UP
+  assert.equal(flagRotationAlongWire('VCC', 180), 90);  // wire LEFT -> Power points LEFT
+  assert.equal(flagRotationAlongWire('VCC', 270), 180); // wire DOWN -> Power points DOWN
+  assert.equal(flagRotationAlongWire('VCC', 0), 270);   // wire RIGHT -> Power points RIGHT
+
+  // Netport-OUT / BI: storedRot === wireDir; Netport-IN: storedRot === (wireDir + 180) % 360
+  assert.equal(portRotationAlongWire('OUT', 180), 180); // left pin -> OUT extends LEFT
+  assert.equal(portRotationAlongWire('BI', 90), 90);    // top pin -> BI extends UP
+  assert.equal(portRotationAlongWire('IN', 180), 0);    // left pin (like CH340C U2.3 RXD) -> IN extends LEFT (NOT 180° into IC!)
+  assert.equal(portRotationAlongWire('IN', 0), 180);    // right pin -> IN extends RIGHT
+  assert.equal(portRotationAlongWire('IN', 90), 270);   // top pin -> IN extends UP
+  assert.equal(portRotationAlongWire('IN', 270), 90);   // bottom pin -> IN extends DOWN
+
+  // 2. End-to-end check on CW-inverting mock bridge with wrong LLM-supplied rotations
+  const bridge = createMockBridge();
+  await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 500, y: 450 }, // U1.1/2/3/4 exit LEFT (180°), U1.5 exits RIGHT (0°)
+      { ref: 'C1', lcsc: 'C30003', x: 700, y: 450, rotation: 270 }, // C1.1 exits UP (90°), C1.2 exits DOWN (270°)
+    ],
+  });
+
+  const res = await connectSchematicNets(bridge, {
+    flags: [
+      // Wrong explicit rotation=180 on upward VCC (exact live T1 bug!) -> auto-aligned to storedRot=0 (UP)
+      { pin: 'C1.1', net: 'VBUS_5V', rotation: 180 },
+      // Wrong explicit rotation=90 on left GND -> auto-aligned to storedRot=270 (LEFT), raw create arg = 90!
+      { pin: 'U1.1', net: 'GND', rotation: 90 },
+      // Right-exiting VCC on U1.5 -> storedRot=270 (RIGHT), raw create arg = 90!
+      { pin: 'U1.5', net: 'VDD_3V3', rotation: 90 },
+    ],
+    ports: [
+      // Left-exiting Netport-IN (exact live T2 U2.3 UART_TX bug!) -> storedRot=0 (extends LEFT outward!)
+      { pin: 'U1.2', net: 'UART_TX', dir: 'IN' },
+      // Upward-exiting Netport-BI (exact live T1 D1.6 USB_DM CW-flip bug!) -> storedRot=90 (raw create arg = 270!)
+      { pin: 'C1.2', net: 'USB_DM', dir: 'BI' },
+    ],
+  });
+  assert.equal(res.ok, true);
+
+  const vbus = bridge.createdFlags.find((f) => f.net === 'VBUS_5V');
+  assert.equal(vbus?.rot, 0, 'upward VCC must store rot=0 (pointing UP)');
+
+  const u1Gnd = bridge.createdFlags.find((f) => f.net === 'GND');
+  assert.equal(u1Gnd?.rot, 270, 'left GND must store rot=270 (pointing LEFT, CW-compensated)');
+
+  const u1Vdd = bridge.createdFlags.find((f) => f.net === 'VDD_3V3');
+  assert.equal(u1Vdd?.rot, 270, 'right VCC must store rot=270 (pointing RIGHT, CW-compensated)');
+
+  const uartTx = bridge.createdPorts.find((p) => p.net === 'UART_TX');
+  assert.equal(uartTx?.rot, 0, 'left-exiting Netport-IN must store rot=0 (body extends LEFT outward, arrow pointing into pin)');
+
+  const usbDm = bridge.createdPorts.find((p) => p.net === 'USB_DM');
+  assert.equal(usbDm?.rot, 270, 'downward-exiting Netport-BI must store rot=270 (CW-compensated)');
+
+  assert.ok(
+    res.style_corrections?.some((s) => s.includes('方向自动对齐')),
+    `expected 方向自动对齐 notice, got: ${JSON.stringify(res.style_corrections)}`,
+  );
+});
+
+test('eda_sch_connect keeps flags inside sheet borders (no OBJECTOUTSIDESHEET) AND eda_sch_place blocks tight crowding', async () => {
+  const bridge = createMockBridge();
+
+  // 1. Placing a large IC right up against the left sheet border (x=80 -> pin at x=20 < db.minX+15=40) is blocked!
+  const edgeBlocked = await placeSchematicComponents(bridge, {
+    components: [{ ref: 'U1', lcsc: 'C10001', x: 80, y: 450 }],
+  });
+  assert.equal(edgeBlocked.ok, false);
+  assert.equal(edgeBlocked.blocked_by_collision, true);
+  assert.ok(edgeBlocked.collisions.some((c) => c.includes('贴边越界')));
+
+  // 2. Placing two vertical passives nose-to-nose only 5 units apart (exact live T1 R2/C4 bug!) is blocked!
+  const tightPassives = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'R2', lcsc: 'C20002', x: 200, y: 400, rotation: 270 },
+      { ref: 'C4', lcsc: 'C30003', x: 200, y: 355, rotation: 270 }, // R2 minY=380, C4 maxY=375 -> dy=5!
+    ],
+  });
+  assert.equal(tightPassives.ok, false);
+  assert.equal(tightPassives.blocked_by_collision, true);
+  assert.ok(tightPassives.collisions.some((c) => c.includes('纵向阻容顶头过挤')));
+
+  // 3. Verify coord_system on preview_only AND place U1 near left safe border (x=115 -> left pins at x=55, db.minX=25)
+  //    then connect left VBUS_5V -> auto-avoidance must NOT push flag outside drawable_bbox.minX=25 (no OBJECTOUTSIDESHEET)!
+  const preview = await placeSchematicComponents(bridge, {
+    preview_only: true,
+    components: [{ ref: 'U1', lcsc: 'C10001' }],
+  });
+  assert.ok(preview.canvas?.coord_system?.includes('+Y 向上'));
+
+  const okPlace = await placeSchematicComponents(bridge, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 115, y: 450 },
+      { ref: 'C1', lcsc: 'C30003', x: 350, y: 450, rotation: 270 },
+    ],
+  });
+  assert.equal(okPlace.ok, true);
+
+  const conn = await connectSchematicNets(bridge, {
+    flags: [{ pin: 'U1.1', net: 'VBUS_5V' }],
+  });
+  assert.equal(conn.ok, true);
+  const flag = bridge.createdFlags.find((f) => f.net === 'VBUS_5V');
+  assert.ok(flag && flag.x >= 30, `flag must stay inside A4 drawable_bbox (x>=30), got x=${flag?.x}`);
+
+  // 4. Moving C1 right next to U1 via eda_sch_edit(modify) must surface layout_warnings!
+  const jammed = await editSchematicPrimitives(bridge, {
+    action: 'modify',
+    updates: [{ designator: 'C1', x: 185, y: 450 }], // U1 maxX=175, C1 minX=177 -> gap=2!
+  });
+  assert.equal(jammed.ok, true);
+  assert.ok(
+    Array.isArray(jammed.layout_warnings) && jammed.layout_warnings.length > 0,
+    `expected layout_warnings after crowding modify, got: ${JSON.stringify(jammed)}`,
   );
 });

@@ -494,7 +494,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_connect",
       label: "原理图避障连线与汇流旗标",
       description:
-        "声明式批量连线与挂旗标。必须遵守原理图工程规范：(1) 所有电源网络（VDD/VCC/VBUS/VBAT/SYS_IN/5V/3V3 等）与地网络（GND/AGND/PGND）必须放在 flags 中用标准电源/地符号（全局互通；严禁对电源/地使用 ports 或普通 NET 标签，服务端会自动纠偏）；(2) 子块之间及对外普通信号请优先使用方向准确的 ports（IN/OUT/BI，如差分/双向数据用 BI、采样输出用 OUT、使能/检测输入用 IN）；(3) 尽量不使用普通网络标签（NET），仅在同子块内部极短距离做局部助记（如 CC1/CC2）；(4) 同侧相同网络引脚（如 B1A12+SHELL1~4、双 VBUS/OUT/BAT、并联去耦电容排）请合并进 pins:[...] 走公共汇流母线（连续相邻同网引脚服务端也会自动合并）；(5) 夹缝引脚可用 bend_y 上下直角拐弯避让相邻线（正值向上、负值向下）。",
+        "声明式批量连线与挂旗标。必须遵守原理图工程规范：(1) 所有电源网络（VDD/VCC/VBUS/VBAT/SYS_IN/5V/3V3 等）与地网络（GND/AGND/PGND）必须放在 flags 中用标准电源/地符号（全局天然跨页互通；严禁对电源/地使用 ports 或普通 NET 标签，更严禁调 eda_mutate 强建电源 NetPort）；(2) 子块之间及对外普通信号请优先使用方向准确的 ports（IN/OUT/BI，如差分/双向数据用 BI、采样输出用 OUT、使能/检测输入用 IN）；(3) 所有连在引脚/导线末端的电源/地旗标与网络端口（含 IN/OUT/BI）均由引擎严格按末端导线出口方向自动顺线朝外对齐，日常请留空 rotation；(4) 尽量不使用普通网络标签（NET），仅在同子块内部极短距离做局部助记（如 CC1/CC2）；(5) 同侧相同网络引脚（如 B1A12+SHELL1~4、双 VBUS/OUT/BAT、并联去耦电容排）请合并进 pins:[...] 走公共汇流母线（连续相邻同网引脚服务端也会自动合并）；(6) 夹缝引脚可用 bend_y 上下直角拐弯避让相邻线（正值向上、负值向下）。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -559,7 +559,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               ),
               rotation: Type.Optional(
                 Type.Number({
-                  description: "可选旗标旋转角度（Ground: 0°朝下/270°朝左/90°朝右/180°朝上；留空自动选择）",
+                  description:
+                    "日常请留空！所有连在引脚/导线末端的旗标会由服务端自动按末端导线方向顺线朝外对齐（乱传反方向会被自动纠偏）；仅孤立坐标且 stub=0 时生效",
                 }),
               ),
             }),
@@ -580,7 +581,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 }),
               ),
               stub: Type.Optional(Type.Number({ description: "引出短导线长度，默认 30~40" })),
-              rotation: Type.Optional(Type.Number({ description: "可选端口旋转角度，默认顺引脚朝向" })),
+              rotation: Type.Optional(
+                Type.Number({
+                  description:
+                    "日常请留空！端口（含 IN/OUT/BI 各自符号朝向差异）会由服务端自动按末端导线方向顺线朝外对齐，防倒转扎件",
+                }),
+              ),
             }),
             {
               description:

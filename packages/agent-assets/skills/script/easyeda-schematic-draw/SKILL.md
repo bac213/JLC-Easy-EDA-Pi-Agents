@@ -1,23 +1,23 @@
 ---
 name: easyeda-schematic-draw
-description: 脚本子会话专属指南：通过 eda_query 与 eda_mutate 在嘉立创 EDA 专业版原理图上放置器件、连线、放置网络标签与回读校验。
+description: 脚本子会话专属指南：通过 eda_sch_place / eda_sch_connect / eda_sch_edit 在嘉立创 EDA 专业版原理图上分块摆放、避障连线、顺线挂旗标与回读自检。
 ---
 
 # 嘉立创 EDA 原理图施工规范
 
-1. **施工前核验（优先高层工具）**：
-   - 先调用 `eda_project_overview` / `eda_schematic_summary` 确认当前已打开目标原理图页与已有器件/标注；
-   - 读取 `circuit.yaml` 中的所有 `components`，用 `eda_query("lib_Device.getByLcscIds", [["Cxxxx", ...]])` 核对 `eda_device_uuid`；
-   - 绝不凭猜测放置未核验的器件 UUID。
-2. **区域与栅格对齐**：
-   - 所有器件与导线坐标必须严格落在 `plan.yaml` 分配的 `canvas_region` 内，优先按 10 或 20 栅格对齐；
-   - 核心芯片居中，退耦电容紧邻电源引脚，输入在左、输出在右、电源向上、地向下。
-3. **分批原子写入（`eda_mutate`）**：
-   - 推荐分 3 批执行：
-     1. 放置全部器件并设置位号/参数；
-     2. 调用 `eda_component_pins` 回读已放置器件的真实引脚坐标（`(x, y)`）；
-     3. 根据真实引脚坐标精准生成导线与网络标签（注意：嘉立创 EDA Pro 中电源/网络标签属于 `sch_PrimitiveComponent` 体系，不存在 `sch_PrimitiveNetFlag` 命名空间）。
-4. **异常停机询问（`ask_user`）**：
-   - 若实际符号引脚号与 `circuit.yaml` 不符，或器件库找不到对应 UUID，立刻调 `ask_user` 让用户拍板，禁止私自替料。
-5. **完工回读自检**：
-   - 完成后调用 `eda_schematic_summary` 与 `eda_netlist_query(refresh: true)` 回读当前页器件清单与真实网表连通性，核对位号数量与关键电源/信号网络无悬空后，调用 `submit_artifact` 提交验收记录。
+1. **施工前核验（先读蓝图再预览几何）**：
+   - 先读 `.eda-agent/plan.yaml` 与 `.eda-agent/modules/<task_id>/circuit.yaml`、`design.md`；
+   - 调用 `eda_schematic_summary` 确认当前页图框与 `+X 向右、+Y 向上` 安全区（底部右下角为 `title_block_bbox` 标题栏）；
+   - 调用 `eda_sch_place(preview_only=true, components=[...])` 一次摸清全部器件真实尺寸、各边引脚分布与 2-pin `rotate_hint`。
+2. **微子块分步摆放与大方留白**：
+   - 优先使用高层工具 `eda_sch_place` + `eda_sch_connect` + `eda_sch_edit`，不要用底层 `eda_mutate` 手工裸画；
+   - 按紧耦合功能拆成小块（每批 ≤ 8 颗），**摆 1 块 → 立刻 `eda_sch_connect` 连线 → 再开下一块**；单页空间不够直接 `eda_sch_edit(action="create_page")` 新建原理图页，绝不硬塞挤成一团；
+   - 稳压/功率 IC（如 LDO、DC-DC）严格遵循 **「左输入 → 芯片居中 → 右输出」** 能量流：输入电容竖挂在左侧 `VIN` 实线母线下方、输出电容竖挂在右侧 `VOUT` 实线母线下方，绝不把输入电容架在芯片头顶让地线穿切输出线；
+   - 外围阻容优先用 `align: { my_pin, to, gap }`（`gap` 取 `50~80`），大器件间距 `>= 120~180`，相邻阻容间距 `>= 40~60`。
+3. **顺线符号与跨页互联规范**：
+   - 电源/地一律放 `flags` 挂标准 Power/GND 符号（天然跨页互通；绝不用 `ports` 或 `eda_mutate` 强建电源 `NetPort`）；跨块/跨页信号用方向准确的 `ports`（`IN`/`OUT`/`BI`）；
+   - `flags` 与 `ports` 的方向已由 `eda_sch_connect` **自动顺着末端导线方向朝外对齐**，日常留空 `rotation` 和 `stub` 即可；
+   - 同侧相邻同网引脚合并进 `pins: [...]` 走一条汇流母线并只挂 1 个符号。
+4. **异常停机询问与闭环验收**：
+   - 遇库符号引脚与 `circuit.yaml` 冲突或器件 UUID 失效，立刻调 `ask_user` 请用户拍板，禁止私自替料；
+   - 完工后依次执行 `eda_render_schematic`（视觉审图）→ `eda_netlist_query(refresh: true)`（核对网表连通性）→ `eda_drc_check`（0 错误），最后调用 `submit_artifact` 提交验收记录。
