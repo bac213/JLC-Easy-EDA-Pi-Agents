@@ -72,7 +72,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }),
       ),
       include_coords: Type.Optional(
-        Type.Boolean({ description: "是否返回器件与端口的 (x, y, rotation) 坐标，默认 false" }),
+        Type.Boolean({
+          description:
+            "是否返回器件、旗标(netflag)、端口(netport)及文字注释(texts)的 primitiveId 与 (x, y, rotation) 坐标（用于定位或 eda_sch_edit 精准删改），默认 false",
+        }),
       ),
       limit: Type.Optional(
         Type.Number({ description: "最多返回器件数，默认 120，上限 300", minimum: 10, maximum: 300 }),
@@ -278,7 +281,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_query",
     label: "EDA 底层只读 RPC",
     description:
-      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。查工程/原理图/网表/引脚/DRC 请优先用 eda_project_overview、eda_schematic_summary、eda_netlist_query、eda_component_pins、eda_drc_check；查立创料/封装/eda_device_uuid 请直接用 search_parts(query 或 lcsc_ids)。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_Pcb.getAllPcbsInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort。",
+      "底层只读调用嘉立创 EDA 专业版扩展 API（严禁写方法）。查工程/原理图/网表/引脚/DRC 以及获取旗标/端口/注释的 primitiveId 请优先用 eda_project_overview、eda_schematic_summary(include_coords=true)、eda_netlist_query、eda_component_pins、eda_drc_check；查立创料/封装/eda_device_uuid 请直接用 search_parts(query 或 lcsc_ids)。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、sch_PrimitiveComponent.get(primitiveId)、sch_PrimitiveComponent.getAllPrimitiveId('part'|'netflag'|'netport')、sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort / sch_PrimitiveNetLabel / getAllByPrimitiveId。",
     parameters: Type.Object({
       method: Type.String({
         description: "合法 EDA API 方法路径（不含前缀 eda.），例如 sch_Drc.check 或 lib_Device.getByLcscIds",

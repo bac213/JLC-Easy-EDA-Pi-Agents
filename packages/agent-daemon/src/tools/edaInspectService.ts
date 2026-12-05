@@ -527,7 +527,10 @@ export async function getSchematicPageSummary(
   const parts: Array<Record<string, unknown>> = [];
   const pageDesignatorLabels = new Map<string, string>();
   const dnpParts: string[] = [];
-  const netflagCounts = new Map<string, number>();
+  const netflagMap = new Map<
+    string,
+    { count: number; instances: Array<{ primitiveId: string; x?: number; y?: number; rotation?: number }> }
+  >();
   let occMinX = Infinity;
   let occMinY = Infinity;
   let occMaxX = -Infinity;
@@ -539,7 +542,7 @@ export async function getSchematicPageSummary(
       name: string;
       count: number;
       directions: string[];
-      instances: Array<{ direction?: string; x?: number; y?: number }>;
+      instances: Array<{ primitiveId?: string; direction?: string; x?: number; y?: number; rotation?: number }>;
     }
   >();
 
@@ -613,7 +616,23 @@ export async function getSchematicPageSummary(
       parts.push(item);
     } else if (type === 'netflag') {
       const net = str(c.net) || str(c.name);
-      if (net) netflagCounts.set(net, (netflagCounts.get(net) ?? 0) + 1);
+      if (net) {
+        if (filterLower && !net.toLowerCase().includes(filterLower)) continue;
+        let entry = netflagMap.get(net);
+        if (!entry) {
+          entry = { count: 0, instances: [] };
+          netflagMap.set(net, entry);
+        }
+        entry.count++;
+        if (includeCoords && entry.instances.length < 40) {
+          entry.instances.push({
+            primitiveId: str(c.primitiveId),
+            x: Number(c.x),
+            y: Number(c.y),
+            rotation: Number(c.rotation ?? 0),
+          });
+        }
+      }
     } else if (type === 'netport') {
       const net = str(c.net) || str(c.name);
       if (!net) continue;
@@ -627,8 +646,9 @@ export async function getSchematicPageSummary(
       entry.count++;
       if (dir && !entry.directions.includes(dir)) entry.directions.push(dir);
       entry.instances.push({
+        ...(includeCoords ? { primitiveId: str(c.primitiveId) } : {}),
         ...(dir ? { direction: dir } : {}),
-        ...(includeCoords ? { x: Number(c.x), y: Number(c.y) } : {}),
+        ...(includeCoords ? { x: Number(c.x), y: Number(c.y), rotation: Number(c.rotation ?? 0) } : {}),
       });
     }
   }
@@ -669,7 +689,7 @@ export async function getSchematicPageSummary(
       return {
         content,
         ...(mentioned.length > 0 ? { mentioned_designators: mentioned } : {}),
-        ...(includeCoords ? { x: t.x, y: t.y } : {}),
+        ...(includeCoords ? { primitiveId: str(t.primitiveId), x: t.x, y: t.y } : {}),
       };
     })
     .filter((t): t is NonNullable<typeof t> => t !== null);
@@ -697,7 +717,7 @@ export async function getSchematicPageSummary(
       parts_total: parts.length,
       parts_returned: Math.min(parts.length, limit),
       dnp_parts_on_page: dnpParts.length,
-      netflags_unique: netflagCounts.size,
+      netflags_unique: netflagMap.size,
       netports_unique: netports.length,
       wires: rawWires.length,
       texts: texts.length,
@@ -719,9 +739,13 @@ export async function getSchematicPageSummary(
       ? { note: `器件超过 ${limit} 个已截断，请传 filter 参数（如位号前缀或型号）缩小范围。` }
       : {}),
     parts: parts.slice(0, limit),
-    netflags: Array.from(netflagCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([net, count]) => ({ net, count })),
+    netflags: Array.from(netflagMap.entries())
+      .sort((a, b) => b[1].count - a[1].count)
+      .map(([net, entry]) => ({
+        net,
+        count: entry.count,
+        ...(includeCoords ? { instances: entry.instances } : {}),
+      })),
     netports,
     texts,
   };
@@ -1498,7 +1522,7 @@ export async function getComponentPins(
 export function buildEdaRpcHint(method: string, rawError: string): string | undefined {
   const m = method.toLowerCase();
   if (/netflag|netport|netlabel/.test(m)) {
-    return '提示：嘉立创 EDA Pro 中没有 sch_PrimitiveNetFlag / sch_PrimitiveNetPort 命名空间！网络标签与端口都在 sch_PrimitiveComponent.getAll() 中（componentType="netflag" / "netport"），建议直接调用 eda_schematic_summary 或 eda_netlist_query。';
+    return '提示：嘉立创 EDA Pro 中没有 sch_PrimitiveNetFlag / sch_PrimitiveNetPort / sch_PrimitiveNetLabel 命名空间！电源/地旗标与端口都在 sch_PrimitiveComponent 体系中（componentType="netflag" / "netport"），导线网络标签在 sch_PrimitiveWire.getAll() 的 net 字段中。要获取所有旗标/端口的 primitiveId 与坐标请直接调用 eda_schematic_summary(include_coords=true)（底层 API 为 sch_PrimitiveComponent.getAllPrimitiveId("netflag"|"netport") 与 sch_PrimitiveComponent.get(primitiveId)）。';
   }
   if (/sch_net|netlist|schematicnet/.test(m)) {
     return '提示：查询网络与连接请直接调用 eda_netlist_query（支持跨全部原理图页按位号/网络名检索，且自动精简输出）；原始网表 API 为 sch_Netlist.getNetlist()。';
@@ -1518,8 +1542,11 @@ export function buildEdaRpcHint(method: string, rawError: string): string | unde
   if (/footprint/i.test(m) && /lib_/.test(m)) {
     return '提示：嘉立创 EDA Pro 中没有 lib_Footprint.getByUuid / getByUuids / getPads 或 lib_Device.getFootprintByUuid！合法 API 为 lib_Footprint.get(footprintUuid, libraryUuid) 或 lib_Footprint.getDocumentSource(footprintUuid, libraryUuid)；查看原理图符号极性与方向请直接用 eda_render_schematic。';
   }
+  if (/getallbyprimitiveid|getbyprimitiveid/i.test(m)) {
+    return '提示：嘉立创 EDA Pro 中没有 getAllByPrimitiveId / getByPrimitiveId！按单个图元 ID 查询器件/旗标/端口的合法 API 是 sch_PrimitiveComponent.get(primitiveId)，按类型拿 ID 列表是 sch_PrimitiveComponent.getAllPrimitiveId("part"|"netflag"|"netport")；查引脚请用 eda_component_pins，查全页旗标/端口 ID 请用 eda_schematic_summary(include_coords=true)。';
+  }
   if (/invalid eda api namespace|is not a function/i.test(rawError)) {
-    return '提示：常用合法只读 API 包括 dmt_Project.getCurrentProjectInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_SelectControl.getCurrentDocumentInfo、sch_PrimitiveComponent.getAll、sch_PrimitiveComponent.getAllPinsByPrimitiveId、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_Drc.check、lib_Device.getByLcscIds。日常查图优先使用 eda_project_overview / eda_schematic_summary / eda_netlist_query / eda_component_pins。';
+    return '提示：常用合法只读 API 包括 dmt_Project.getCurrentProjectInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_SelectControl.getCurrentDocumentInfo、sch_PrimitiveComponent.get(primitiveId)、sch_PrimitiveComponent.getAllPrimitiveId("part"|"netflag"|"netport")、sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_Drc.check、lib_Device.getByLcscIds、lib_Symbol.getGeometry。日常查图优先使用 eda_project_overview / eda_schematic_summary(include_coords=true) / eda_netlist_query / eda_component_pins。';
   }
   return undefined;
 }
