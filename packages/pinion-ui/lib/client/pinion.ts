@@ -172,11 +172,19 @@ export class PinionClient {
     lifecycle: (
       id: string,
       body: { op: string } & Record<string, unknown>,
-    ): Promise<{ response: RpcResponse; clonedSession?: SessionRecord }> =>
-      this.call<{ response: RpcResponse; clonedSession?: SessionRecord }>(
-        `/api/sessions/${enc(id)}/lifecycle`,
-        { method: "POST", body: JSON.stringify(body) },
-      ),
+    ): Promise<{
+      response: RpcResponse;
+      clonedSession?: SessionRecord;
+      rewound?: { keptCount: number; removedCount: number; adjustedCut: boolean };
+    }> =>
+      this.call<{
+        response: RpcResponse;
+        clonedSession?: SessionRecord;
+        rewound?: { keptCount: number; removedCount: number; adjustedCut: boolean };
+      }>(`/api/sessions/${enc(id)}/lifecycle`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
 
     answerDialog: async (id: string, body: DialogAnswer): Promise<void> => {
       await this.post(`/api/sessions/${enc(id)}/extension-ui`, body);

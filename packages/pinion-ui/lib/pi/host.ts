@@ -15,6 +15,7 @@ import {
   fetchAndPersist,
   getLiveClient,
   listRunningProcesses,
+  persistMessages,
   processLimits,
   readCachedMessages,
   stopProcess,
@@ -205,6 +206,7 @@ export interface AgentHost {
   /** Persist `get_messages` through the live client. Returns null if asleep — never ensure. */
   syncIfLive(id: string): Promise<AgentMessage[] | null>;
   readCachedMessages(id: string): Promise<AgentMessage[]>;
+  replaceCachedMessages?(id: string, list: AgentMessage[]): Promise<void>;
 }
 
 function wrap(client: PiRpcClient, webId: string | null = null): AgentSession {
@@ -248,6 +250,9 @@ export function createPiAgentHost(): AgentHost {
     },
     readCachedMessages(id: string): Promise<AgentMessage[]> {
       return readCachedMessages(id);
+    },
+    replaceCachedMessages(id: string, list: AgentMessage[]): Promise<void> {
+      return persistMessages(id, list);
     },
   };
 }

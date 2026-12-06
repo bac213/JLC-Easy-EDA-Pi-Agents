@@ -8,10 +8,12 @@
  * the error text looks like a busy agent.
  */
 
+import fs from "node:fs/promises";
 import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
-import { sessions as sessionsTable } from "@/lib/db/schema";
+import { messages as messagesTable, sessions as sessionsTable } from "@/lib/db/schema";
 import { exportTempPath } from "@/lib/export-html";
+import { rewindPiSessionJsonl } from "@/lib/pi/rewind";
 import { ControlError } from "./errors";
 import type { MutatingKind } from "./policy";
 import type { RpcResponse } from "@/lib/pi/types";
@@ -75,10 +77,14 @@ export interface RuntimeOps {
   ): Promise<{ response: RpcResponse | null; live?: boolean }>;
   lifecycle(
     id: string,
-    body: { op: "new_session" | "switch_session" | "fork" | "clone" } &
+    body: { op: "new_session" | "switch_session" | "fork" | "clone" | "rewind" } &
       Record<string, unknown>,
     ctx?: CallContext,
-  ): Promise<{ response: RpcResponse; clonedSession?: SessionRecord }>;
+  ): Promise<{
+    response: RpcResponse;
+    clonedSession?: SessionRecord;
+    rewound?: { keptCount: number; removedCount: number; adjustedCut: boolean };
+  }>;
   answerDialog(
     id: string,
     body: DialogAnswer,
@@ -427,9 +433,126 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
 
     async lifecycle(id, body, ctx = UI_CTX) {
       guard(ctx, id, "lifecycle");
-      const session = await host.ensure(id);
       const db = await deps.db();
       const op = String(body.op ?? "");
+
+      // `rewind` rewrites pi's JSONL file cleanly WITHOUT spawning a new process first.
+      if (op === "rewind") {
+        const keepCount =
+          typeof body.keepCount === "number" && Number.isInteger(body.keepCount) && body.keepCount >= 0
+            ? body.keepCount
+            : undefined;
+        const targetTimestamp =
+          typeof body.targetTimestamp === "number" && Number.isFinite(body.targetTimestamp)
+            ? body.targetTimestamp
+            : undefined;
+        const targetRole =
+          typeof body.targetRole === "string" && body.targetRole.trim()
+            ? body.targetRole.trim()
+            : undefined;
+        const mode = body.mode === "error_recovery" ? "error_recovery" : "before";
+
+        if (keepCount === undefined && targetTimestamp === undefined) {
+          throw new ControlError("bad_request", "keepCount or targetTimestamp is required", {
+            status: 400,
+          });
+        }
+
+        const row = db
+          .select()
+          .from(sessionsTable)
+          .where(eq(sessionsTable.id, id))
+          .get();
+        if (!row) {
+          throw new ControlError("not_found", `Session not found: ${id}`, { status: 404 });
+        }
+        if (!row.piSessionFile) {
+          throw new ControlError("bad_request", "Session has no persisted history file to rewind", {
+            status: 400,
+          });
+        }
+
+        // Stop any live pi subprocess so it won't overwrite the rewound JSONL or hold stale memory.
+        host.cancelPendingDialogs?.(id);
+        host.stop(id, { reason: "rewound" });
+
+        let rawJsonl: string;
+        try {
+          rawJsonl = await fs.readFile(row.piSessionFile, "utf8");
+        } catch (err) {
+          throw new ControlError(
+            "internal",
+            `Failed to read session file for rewind: ${err instanceof Error ? err.message : String(err)}`,
+            { status: 500 },
+          );
+        }
+
+        const res = rewindPiSessionJsonl(rawJsonl, {
+          keepCount,
+          targetTimestamp,
+          targetRole,
+          mode,
+        });
+
+        // Keep a single non-.jsonl backup sidecar and atomically replace the session file.
+        try {
+          await fs.writeFile(`${row.piSessionFile}.rewind-bak`, rawJsonl, "utf8");
+        } catch {
+          /* best-effort backup */
+        }
+        const tmpPath = `${row.piSessionFile}.rewind-${Date.now()}.tmp`;
+        await fs.writeFile(tmpPath, res.jsonl, "utf8");
+        await fs.rename(tmpPath, row.piSessionFile);
+
+        // Mirror kept messages directly into SQLite cache and clear stale turn timing.
+        if (host.replaceCachedMessages) {
+          await host.replaceCachedMessages(id, res.keptMessages);
+        } else {
+          db.delete(messagesTable).where(eq(messagesTable.sessionId, id)).run();
+          for (const m of res.keptMessages) {
+            const role =
+              typeof (m as { role?: unknown }).role === "string"
+                ? String((m as { role?: unknown }).role)
+                : "unknown";
+            const ts =
+              typeof (m as { timestamp?: unknown }).timestamp === "number"
+                ? Number((m as { timestamp?: unknown }).timestamp)
+                : deps.now();
+            db.insert(messagesTable)
+              .values({
+                sessionId: id,
+                role,
+                contentJson: JSON.stringify((m as { content?: unknown }).content ?? []),
+                rawJson: JSON.stringify(m),
+                timestamp: ts,
+              })
+              .run();
+          }
+        }
+
+        db.update(sessionsTable)
+          .set({ lastTurnMs: null, updatedAt: deps.now() })
+          .where(eq(sessionsTable.id, id))
+          .run();
+
+        const rewound = {
+          keptCount: res.keptMessageCount,
+          removedCount: res.removedMessageCount,
+          adjustedCut: res.adjustedCut,
+        };
+        return {
+          response: {
+            id: `rewind-${deps.now()}`,
+            type: "response",
+            command: "rewind",
+            success: true,
+            data: rewound,
+          },
+          rewound,
+        };
+      }
+
+      const session = await host.ensure(id);
 
       switch (op) {
         case "new_session": {

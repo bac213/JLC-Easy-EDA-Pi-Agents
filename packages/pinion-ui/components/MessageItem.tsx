@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, User } from "lucide-react";
+import { AlertTriangle, Undo2, User } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { AgentMessage, AssistantMessage, ToolCallContent } from "@/lib/control/types";
 import { Markdown } from "./Markdown";
@@ -27,11 +27,13 @@ export function MessageItem({
   toolResults,
   toolLive,
   streaming,
+  onRewind,
 }: {
   message: AgentMessage;
   toolResults: Map<string, AgentMessage>;
   toolLive: Record<string, { name: string; text: string }>;
   streaming?: boolean;
+  onRewind?: (mode: "before" | "error_recovery") => void;
 }) {
   const role = (message as { role?: string }).role ?? "unknown";
 
@@ -39,11 +41,24 @@ export function MessageItem({
     const { text, hasImage } = userText(message);
     // Skip internal bash-context echoes? No — bashExecution covers those.
     return (
-      <div className="fade-up flex justify-end">
+      <div className="fade-up group flex justify-end">
         <div className="max-w-[85%] rounded-2xl rounded-br-md border border-line-strong/40 bg-raised/70 px-4 py-2.5">
-          <div className="mb-1 flex items-center justify-end gap-1.5 text-[11px] font-medium text-fg-subtle">
-            <User size={11} />
-            You
+          <div className="mb-1 flex items-center justify-end gap-2 text-[11px] font-medium text-fg-subtle">
+            {onRewind && !streaming && (
+              <button
+                type="button"
+                onClick={() => onRewind("before")}
+                title="回退会话到此消息之前（移除此条及后续所有记录）"
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-fg-faint opacity-0 transition hover:bg-panel hover:text-fg group-hover:opacity-100 focus:opacity-100"
+              >
+                <Undo2 size={11} />
+                回退至此之前
+              </button>
+            )}
+            <span className="inline-flex items-center gap-1">
+              <User size={11} />
+              You
+            </span>
           </div>
           <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-fg">{text}</div>
           {hasImage && (
@@ -68,12 +83,38 @@ export function MessageItem({
           : null;
     if (!blocks.length && !errText) return null;
     return (
-      <div className="fade-up min-w-0">
+      <div className="fade-up group relative min-w-0">
+        {onRewind && !streaming && !errText && (
+          <div className="mb-1 flex justify-end opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+            <button
+              type="button"
+              onClick={() => onRewind("before")}
+              title="回退会话到此步之前（移除此步、工具结果及后续所有记录）"
+              className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-panel/80 px-2 py-0.5 text-[10.5px] text-fg-subtle transition hover:border-line-strong hover:bg-raised hover:text-fg"
+            >
+              <Undo2 size={11} />
+              回退至此之前
+            </button>
+          </div>
+        )}
         <div className="space-y-2.5">
           {errText && (
-            <div className="flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-surface/80 px-3.5 py-2.5 text-[12.5px] text-danger-soft">
-              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-              <div className="min-w-0 break-all font-mono text-[12px]">{errText}</div>
+            <div className="flex items-start justify-between gap-2.5 rounded-xl border border-danger/30 bg-danger-surface/80 px-3.5 py-2.5 text-[12.5px] text-danger-soft">
+              <div className="flex min-w-0 items-start gap-2">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                <div className="min-w-0 break-all font-mono text-[12px]">{errText}</div>
+              </div>
+              {onRewind && !streaming && (
+                <button
+                  type="button"
+                  onClick={() => onRewind("error_recovery")}
+                  title="回退掉这条错误记录（若由前一条工具返回损坏内容引起，会一并清理）"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-danger/40 bg-danger/10 px-2 py-1 text-[11px] font-medium text-danger-soft transition hover:bg-danger/20"
+                >
+                  <Undo2 size={12} />
+                  一键回退错误
+                </button>
+              )}
             </div>
           )}
           {thinkings.map((t, i) => (

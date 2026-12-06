@@ -24,11 +24,19 @@ export function MessageList({
   toolResults,
   toolLive,
   streaming,
+  canRewind,
+  onRewindMessage,
 }: {
   messages: AgentMessage[];
   toolResults: Map<string, AgentMessage>;
   toolLive: Record<string, { name: string; text: string }>;
   streaming: boolean;
+  canRewind?: boolean;
+  onRewindMessage?: (
+    index: number,
+    message: AgentMessage,
+    mode: "before" | "error_recovery",
+  ) => void;
 }) {
   return (
     <>
@@ -39,6 +47,11 @@ export function MessageList({
           toolResults={toolResults}
           toolLive={toolLive}
           streaming={streaming && i === messages.length - 1}
+          onRewind={
+            canRewind && onRewindMessage
+              ? (mode) => onRewindMessage(i, m, mode)
+              : undefined
+          }
         />
       ))}
     </>

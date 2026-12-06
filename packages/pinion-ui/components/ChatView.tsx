@@ -216,6 +216,15 @@ export function ChatView({
       if (op === "clone" && data.clonedSession?.id) {
         onSessionCloned(data.clonedSession.id);
       } else {
+        if (op === "rewind") {
+          s.reconcileStopped();
+          if (data.rewound) {
+            s.pushToast(
+              "info",
+              `已回退 ${data.rewound.removedCount} 条记录，保留 ${data.rewound.keptCount} 条（已自动备份）`,
+            );
+          }
+        }
         void s.reload();
         void s.refreshMessages();
       }
@@ -227,6 +236,43 @@ export function ChatView({
     } finally {
       setBusy(null);
     }
+  };
+
+  const rewindMessage = (
+    index: number,
+    message: (typeof s.messages)[number],
+    mode: "before" | "error_recovery" = "before",
+  ) => {
+    if (s.streaming || s.compacting || busy) return;
+    const role = (message as { role?: string }).role;
+    const ts = (message as { timestamp?: number }).timestamp;
+    const promptText =
+      mode === "error_recovery"
+        ? "确认回退这条错误记录？（若由紧邻的前一条损坏工具结果导致，会一并清理；原记录自动留存备份）"
+        : "确认将会话回退到此消息之前？（该消息及后续所有记录将被移除，原记录自动留存备份）";
+    if (typeof window !== "undefined" && !window.confirm(promptText)) return;
+    void lifecycle("rewind", {
+      keepCount: index,
+      ...(typeof ts === "number" ? { targetTimestamp: ts } : {}),
+      ...(typeof role === "string" ? { targetRole: role } : {}),
+      mode,
+    });
+  };
+
+  const rewindLastStep = () => {
+    if (s.streaming || s.compacting || busy) return;
+    const list = s.baseMessages;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const role = (list[i] as { role?: string }).role;
+      if (role === "assistant" || role === "user") {
+        const isErr =
+          role === "assistant" &&
+          (list[i] as { stopReason?: string }).stopReason === "error";
+        rewindMessage(i, list[i], isErr ? "error_recovery" : "before");
+        return;
+      }
+    }
+    s.pushToast("info", "当前没有可回退的消息");
   };
 
   const stats = s.stats;
@@ -357,6 +403,12 @@ export function ChatView({
                   Slash commands ({s.commands.length})
                 </span>
                 <div className="flex gap-1.5">
+                  <MiniBtn
+                    onClick={() => rewindLastStep()}
+                    loading={busy === "rewind"}
+                  >
+                    回退上一步
+                  </MiniBtn>
                   <MiniBtn onClick={() => void lifecycle("clone")} loading={busy === "clone"}>
                     Clone branch
                   </MiniBtn>
@@ -411,6 +463,8 @@ export function ChatView({
               toolResults={s.toolResults}
               toolLive={s.toolLive}
               streaming={s.streaming}
+              canRewind={!s.streaming && !s.compacting && !busy}
+              onRewindMessage={rewindMessage}
             />
           )}
           {(s.streaming || s.compacting) && (
