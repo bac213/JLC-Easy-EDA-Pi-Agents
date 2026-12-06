@@ -14,8 +14,11 @@ import {
   pointOnSegment,
   roundHalf,
   routeOrthogonalWire,
+  SCHEMATIC_GRID,
+  segmentIntersectsRect,
   segmentsCollinearOverlap,
   segmentsFormUnintendedJunction,
+  snapOriginToPinGrid,
   solveOriginForPinAlign,
   transformLocalBBox,
   transformLocalPoint,
@@ -25,9 +28,18 @@ import {
   type PlacedObstacle,
   type Point2D,
   type RouteEndpoint,
+  type SheetSafeArea,
   type SymbolGeometry,
 } from './edaGeometry.js';
-import { clearNetlistCache } from './edaInspectService.js';
+import {
+  clearNetlistCache,
+  ensureTargetSchematicPage,
+  renameSchematicPageVerified,
+  resolveSourcePageIdentity,
+  waitForProjectTreeReady,
+  waitForSchematicDocsConsistent,
+} from './edaInspectService.js';
+export { ensureTargetSchematicPage };
 
 const LCSC_SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
 const LCSC_ID_RE = /^C\d{3,}$/i;
@@ -36,9 +48,47 @@ function str(v: unknown): string {
   return typeof v === 'string' ? v.trim() : v == null ? '' : String(v).trim();
 }
 
-function snapGrid(n: number, grid = 5): number {
+function snapGrid(n: number, grid = SCHEMATIC_GRID): number {
   if (!Number.isFinite(n)) return 0;
   return Math.round(n / grid) * grid;
+}
+
+/**
+ * Compute target world pin coordinates for `align`, enforcing 0.1-inch (10-unit) grid spacing
+ * AND automatically offsetting perpendicular pins by ±20 units (2 grid cells) when `gap > 0`
+ * and the caller omitted the perpendicular offset — so vertical shunt parts (pull-down R / TVS / C)
+ * hang cleanly below a horizontal trunk rail (clean T-branch instead of flush pin-tip collision & U-bridge!).
+ */
+function computeAlignDesiredPin(
+  targetPin: { x: number; y: number; rotation: number },
+  align: PinAlignSpec,
+  myWorldPinRotation?: number,
+): { x: number; y: number } {
+  const vec = dirVectorFromRotation(targetPin.rotation);
+  const rawGap = typeof align.gap === 'number' && Number.isFinite(align.gap) ? align.gap : 0;
+  const gap = rawGap !== 0 ? snapGrid(rawGap, SCHEMATIC_GRID) : 0;
+  const hasExplicitOx = typeof align.offset_x === 'number' && Number.isFinite(align.offset_x);
+  const hasExplicitOy = typeof align.offset_y === 'number' && Number.isFinite(align.offset_y);
+  let ox = hasExplicitOx ? snapGrid(align.offset_x!, SCHEMATIC_GRID) : 0;
+  let oy = hasExplicitOy ? snapGrid(align.offset_y!, SCHEMATIC_GRID) : 0;
+
+  if (gap > 0 && myWorldPinRotation !== undefined) {
+    const myVec = dirVectorFromRotation(myWorldPinRotation);
+    const perpendicular = Math.abs(vec.dx * myVec.dx + vec.dy * myVec.dy) < 0.01;
+    if (perpendicular) {
+      if (Math.abs(vec.dx) > 0.5 && !hasExplicitOy) {
+        // Horizontal trunk -> vertical component pin: drop 20 below rail if myPin points UP, raise 20 above if DOWN
+        oy = myVec.dy > 0.5 ? -20 : 20;
+      } else if (Math.abs(vec.dy) > 0.5 && !hasExplicitOx) {
+        ox = myVec.dx > 0.5 ? -20 : 20;
+      }
+    }
+  }
+
+  return {
+    x: roundHalf(targetPin.x + vec.dx * gap + ox),
+    y: roundHalf(targetPin.y + vec.dy * gap + oy),
+  };
 }
 
 function normalizeLcscId(raw: string): string {
@@ -166,75 +216,10 @@ function extractSymbolUuid(item: Record<string, unknown>): string {
   return '';
 }
 
-export async function ensureTargetSchematicPage(
-  bridge: EdaBridge,
-  targetPage?: string,
-): Promise<{
-  ok: boolean;
-  pageName?: string;
-  pageUuid?: string;
-  pageInfo?: Record<string, unknown> | null;
-  switched?: boolean;
-  error?: string;
-}> {
-  if (!targetPage || !targetPage.trim()) {
-    try {
-      const cur = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
-        | Record<string, unknown>
-        | undefined;
-      return {
-        ok: true,
-        pageName: str(cur?.name),
-        pageUuid: str(cur?.uuid),
-        pageInfo: cur ?? null,
-        switched: false,
-      };
-    } catch {
-      return { ok: true, pageInfo: null, switched: false };
-    }
-  }
-
-  const wanted = targetPage.trim().toLowerCase();
-  const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 8000)) as
-    | Array<Record<string, unknown>>
-    | undefined;
-  const pages = Array.isArray(rawPages) ? rawPages : [];
-  const matched =
-    pages.find((p) => str(p.uuid).toLowerCase() === wanted) ??
-    pages.find((p) => str(p.name).toLowerCase() === wanted) ??
-    pages.find((p) => str(p.name).toLowerCase().includes(wanted));
-
-  if (!matched) {
-    return {
-      ok: false,
-      error: `未找到目标原理图页 "${targetPage}"，可用页面：${pages.map((p) => str(p.name)).join(', ')}`,
-    };
-  }
-
-  const pageUuid = str(matched.uuid);
-  const pageName = str(matched.name);
-  const curDoc = (await bridge.callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 5000)) as
-    | Record<string, unknown>
-    | undefined;
-  const curUuid = str(curDoc?.uuid);
-
-  if (pageUuid && pageUuid !== curUuid) {
-    await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 10000);
-    try {
-      await bridge.callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 8000], 9000);
-    } catch {
-      /* settle below */
-    }
-    await new Promise((r) => setTimeout(r, 300));
-    return { ok: true, pageName, pageUuid, pageInfo: matched, switched: true };
-  }
-
-  return { ok: true, pageName, pageUuid, pageInfo: matched, switched: false };
-}
-
 export interface PinLocation {
   designator: string;
   primitiveId: string;
+  pinPrimitiveId?: string;
   pinNumber: string;
   pinName: string;
   x: number;
@@ -257,6 +242,7 @@ async function fetchPinsForPrimitive(
     return raw.map((p) => ({
       designator,
       primitiveId,
+      pinPrimitiveId: str(p.primitiveId ?? p.pinId) || undefined,
       pinNumber: str(p.pinNumber ?? p.number),
       pinName: str(p.pinName ?? p.name),
       x: roundHalf(typeof p.x === 'number' ? p.x : Number(p.x ?? 0)),
@@ -626,6 +612,115 @@ export interface PlacedItemResult {
   pins: string[];
 }
 
+export interface SuggestedStartHint {
+  x?: number;
+  y?: number;
+  suggest_new_page?: boolean;
+  note: string;
+}
+
+/**
+ * Provide a ready-to-use starting coordinate for the next micro-block during preview_only,
+ * so the Script agent can start placing immediately instead of deriving global coordinates from scratch.
+ */
+export function computeSuggestedPreviewStart(
+  safeArea: SheetSafeArea,
+  occupancy?: CanvasOccupancySummary,
+): SuggestedStartHint {
+  if (occupancy) {
+    if (occupancy.suggest_new_page) {
+      return {
+        suggest_new_page: true,
+        note: '当前页净空已较满，建议直接调用 eda_sch_edit(action="create_page") 新建原理图页后再起步。',
+      };
+    }
+    const pick =
+      occupancy.next_right_origin ??
+      occupancy.next_above_origin ??
+      occupancy.next_below_origin;
+    if (pick) {
+      return {
+        x: snapGrid(pick[0], 10),
+        y: snapGrid(pick[1], 10),
+        note: '页内已有器件，请直接从此净空起点开启当前 1 个微子块（2~5 颗）并连线，勿提前脑算后续子块坐标。',
+      };
+    }
+  }
+  const area =
+    safeArea.recommended_main_area ??
+    safeArea.drawable_bbox ?? { minX: 40, minY: 215, maxX: 1130, maxY: 785 };
+  const x = snapGrid(Math.min(area.maxX - 160, area.minX + 120), 10);
+  const y = snapGrid(area.minY + (area.maxY - area.minY) * 0.58, 10);
+  return {
+    x,
+    y,
+    note: '空白页推荐第 1 个微子块主干器件起步坐标：直接落笔当前 2~5 颗并连线，严禁在第一笔前心算全模块所有子块坐标。',
+  };
+}
+
+export interface HorizontalPinCrowdingInfo {
+  isCrowded: boolean;
+  hasTightAbove: boolean;
+  hasTightBelow: boolean;
+  bendCandidates: number[];
+}
+
+/**
+ * Analyze whether a horizontal IC/connector pin (left/right side) is tightly neighbored
+ * by other pins on the same side (pitch <= 15). Horizontal Power/GND flags span ±12 vertically,
+ * so crowded horizontal pins should prefer a clean vertical L-bend (VCC UP / GND DOWN)
+ * that clears the contiguous neighbor pin cluster instead of poking out sideways into adjacent lanes.
+ */
+export function analyzeHorizontalPinCrowding(
+  pinY: number,
+  sameSidePinYs: number[],
+  kind: 'VCC' | 'GND' | 'AGND' | 'PGND',
+): HorizontalPinCrowdingInfo {
+  const others = sameSidePinYs
+    .filter((y) => Math.abs(y - pinY) > 0.5)
+    .sort((a, b) => a - b);
+  const above = others.filter((y) => y > pinY);
+  const below = others.filter((y) => y < pinY).reverse();
+
+  const hasTightAbove = above.length > 0 && above[0] - pinY <= 15;
+  const hasTightBelow = below.length > 0 && pinY - below[0] <= 15;
+  const isCrowded = hasTightAbove || hasTightBelow;
+
+  let maxClusterAbove = pinY;
+  for (const y of above) {
+    if (y - maxClusterAbove <= 20 && y - pinY <= 45) {
+      maxClusterAbove = y;
+    } else {
+      break;
+    }
+  }
+
+  let minClusterBelow = pinY;
+  for (const y of below) {
+    if (minClusterBelow - y <= 20 && pinY - y <= 45) {
+      minClusterBelow = y;
+    } else {
+      break;
+    }
+  }
+
+  const minUp = Math.min(70, Math.max(30, snapGrid(maxClusterAbove + 20 - pinY, 10)));
+  const minDown = -Math.min(70, Math.max(30, snapGrid(pinY - (minClusterBelow - 20), 10)));
+
+  const raw =
+    kind === 'VCC'
+      ? [minUp, minUp + 20, 30, 50, 70, minDown, -30]
+      : [minDown, minDown - 20, -30, -50, -70, minUp, 30];
+
+  const bendCandidates: number[] = [];
+  for (const d of raw) {
+    if (Math.abs(d) < 20 || Math.abs(d) > 80) continue;
+    if (!bendCandidates.includes(d)) bendCandidates.push(d);
+  }
+
+  return { isCrowded, hasTightAbove, hasTightBelow, bendCandidates };
+}
+
 export async function placeSchematicComponents(
   bridge: EdaBridge,
   input: PlaceSchematicInput,
@@ -647,16 +742,16 @@ export async function placeSchematicComponents(
     return undefined;
   };
 
-  // --- Preview-only mode: return canvas safe area + symbol geometry without writing canvas ---
+  // --- Preview-only mode: return canvas safe area + suggested start + symbol geometry without writing canvas ---
   if (input.preview_only) {
-    const rawComps = ((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
-      | Array<Record<string, unknown>>
-      | undefined) ?? [];
+    const previewCtx = await collectPageGeometryContext(bridge);
     const safeArea = await computeSheetSafeAreaLive(
       bridge,
-      Array.isArray(rawComps) ? rawComps : [],
+      previewCtx.rawComps,
       pageCheck.pageInfo,
     );
+    const occupancy = computeCanvasOccupancy(previewCtx.obstacles, safeArea);
+    const suggestedStart = computeSuggestedPreviewStart(safeArea, occupancy);
     const errors: string[] = [];
     const previews: Array<{
       ref: string;
@@ -690,9 +785,11 @@ export async function placeSchematicComponents(
       preview_only: true,
       page: pageCheck.pageName || undefined,
       canvas: safeArea,
+      suggested_start: suggestedStart,
+      ...(occupancy ? { canvas_occupancy: occupancy } : {}),
       symbols: previews,
       ...(errors.length > 0 ? { errors } : {}),
-      tip: '【重要】原理图画布免费且极其宽裕，请大方摆开绝不要把器件挤在一小块里！必须按紧耦合微子块分步施工（每批最多 8 颗）：先摆子块 1（如 Type-C+ESD+R1/R2）→ 立刻调 eda_sch_connect 连好线 → 再按返回的 canvas_occupancy 推荐起点开下一子块。大器件净空 >= 120~180，外围阻容优先用 align 对齐引脚！',
+      tip: '【快落笔、禁全局脑算】请直接从 suggested_start 起步，本轮只规划并摆放第 1 个微子块（2~5 颗）→ 立刻 eda_sch_connect 连线（服务端对夹缝电源/地脚会自动向上/向下 L 形避让）→ 再按返回的 canvas_occupancy 开下一子块。同侧被隔开的电源使能脚（如 LDO 的 CE）直接单独挂同名电源符即可，勿为省符号绕线或反复心算坐标！',
     };
   }
 
@@ -749,15 +846,17 @@ export async function placeSchematicComponents(
         const targetPin = lookupPinInMap(virtualPinMap, spec.align.to);
         const localPin = findLocalPinInGeom(geom, spec.align.my_pin);
         if (targetPin && localPin) {
-          const vec = dirVectorFromRotation(targetPin.rotation);
-          const gap = typeof spec.align.gap === 'number' && Number.isFinite(spec.align.gap) ? spec.align.gap : 0;
-          const ox = typeof spec.align.offset_x === 'number' && Number.isFinite(spec.align.offset_x) ? spec.align.offset_x : 0;
-          const oy = typeof spec.align.offset_y === 'number' && Number.isFinite(spec.align.offset_y) ? spec.align.offset_y : 0;
+          const myPinRot = normalizeRotation90(
+            (mirror && (localPin.rotation === 0 || localPin.rotation === 180)
+              ? (localPin.rotation + 180) % 360
+              : localPin.rotation) + rot,
+          );
+          const desired = computeAlignDesiredPin(targetPin, spec.align, myPinRot);
           const solved = solveOriginForPinAlign(
             localPin.x,
             localPin.y,
-            roundHalf(targetPin.x + vec.dx * gap + ox),
-            roundHalf(targetPin.y + vec.dy * gap + oy),
+            desired.x,
+            desired.y,
             rot,
             mirror,
           );
@@ -765,8 +864,16 @@ export async function placeSchematicComponents(
           vy = solved.y;
         }
       } else if (typeof spec.x === 'number' && typeof spec.y === 'number') {
-        vx = snapGrid(spec.x, 5);
-        vy = snapGrid(spec.y, 5);
+        const snapped = snapOriginToPinGrid(
+          snapGrid(spec.x, SCHEMATIC_GRID),
+          snapGrid(spec.y, SCHEMATIC_GRID),
+          geom,
+          rot,
+          mirror,
+          SCHEMATIC_GRID,
+        );
+        vx = snapped.x;
+        vy = snapped.y;
       }
 
       if (vx === undefined || vy === undefined) continue;
@@ -799,6 +906,25 @@ export async function placeSchematicComponents(
     }
 
     const hardCollisions = checkHardPlacementCollisions(preCtx.obstacles, proposedObstacles, preSafeArea);
+    // Also block placing a new component body directly on top of an existing wire (e.g. D3 straddling VBUS!)
+    if (Array.isArray(preWiresRaw) && preWiresRaw.length > 0) {
+      const existingWireSegs: Array<[Point2D, Point2D]> = [];
+      for (const rw of preWiresRaw as Array<Record<string, unknown>>) {
+        for (const seg of extractRawWireSegments(rw.line)) {
+          existingWireSegs.push(seg);
+        }
+      }
+      if (existingWireSegs.length > 0) {
+        for (const prop of proposedObstacles) {
+          const hit = existingWireSegs.find(([wa, wb]) => segmentIntersectsRect(wa, wb, prop.bodyBBox));
+          if (hit) {
+            hardCollisions.push(
+              `压在已有导线上: ${prop.ref} 本体 [${prop.bodyBBox.minX}..${prop.bodyBBox.maxX}, ${prop.bodyBBox.minY}..${prop.bodyBBox.maxY}] 压住了现有导线 (${hit[0].x},${hit[0].y})->(${hit[1].x},${hit[1].y})！请将器件错开至少 20~40 单位以避开导线通道`,
+            );
+          }
+        }
+      }
+    }
     if (hardCollisions.length > 0) {
       return {
         ok: false,
@@ -863,21 +989,19 @@ export async function placeSchematicComponents(
         );
         continue;
       }
-      const vec = dirVectorFromRotation(targetPin.rotation);
-      const gap = typeof spec.align.gap === 'number' && Number.isFinite(spec.align.gap) ? spec.align.gap : 0;
-      const ox =
-        typeof spec.align.offset_x === 'number' && Number.isFinite(spec.align.offset_x)
-          ? spec.align.offset_x
-          : 0;
-      const oy =
-        typeof spec.align.offset_y === 'number' && Number.isFinite(spec.align.offset_y)
-          ? spec.align.offset_y
-          : 0;
-      const desiredX = roundHalf(targetPin.x + vec.dx * gap + ox);
-      const desiredY = roundHalf(targetPin.y + vec.dy * gap + oy);
+      const localPin = findLocalPinInGeom(geom, spec.align.my_pin);
+      const myPinRot = localPin
+        ? normalizeRotation90(
+            (mirror && (localPin.rotation === 0 || localPin.rotation === 180)
+              ? (localPin.rotation + 180) % 360
+              : localPin.rotation) + rotation,
+          )
+        : undefined;
+      const desired = computeAlignDesiredPin(targetPin, spec.align, myPinRot);
+      const desiredX = desired.x;
+      const desiredY = desired.y;
       desiredAlignPin = { myPin: spec.align.my_pin, x: desiredX, y: desiredY };
 
-      const localPin = findLocalPinInGeom(geom, spec.align.my_pin);
       if (localPin) {
         const solved = solveOriginForPinAlign(localPin.x, localPin.y, desiredX, desiredY, rotation, mirror);
         x = solved.x;
@@ -888,8 +1012,21 @@ export async function placeSchematicComponents(
         y = desiredY;
       }
     } else if (typeof spec.x === 'number' && typeof spec.y === 'number') {
-      x = snapGrid(spec.x, 5);
-      y = snapGrid(spec.y, 5);
+      if (geom) {
+        const snapped = snapOriginToPinGrid(
+          snapGrid(spec.x, SCHEMATIC_GRID),
+          snapGrid(spec.y, SCHEMATIC_GRID),
+          geom,
+          rotation,
+          mirror,
+          SCHEMATIC_GRID,
+        );
+        x = snapped.x;
+        y = snapped.y;
+      } else {
+        x = snapGrid(spec.x, SCHEMATIC_GRID);
+        y = snapGrid(spec.y, SCHEMATIC_GRID);
+      }
     } else {
       errors.push(`${ref || lcsc}: 必须提供坐标 (x, y) 或对齐参数 align`);
       continue;
@@ -1180,6 +1317,8 @@ export interface ConnectSchematicInput {
   wires?: WireSpecInput[];
   flags?: FlagSpecInput[];
   ports?: PortSpecInput[];
+  /** Pins intentionally left unconnected (marks official EasyEDA Pro No-Connect X via SCH_SourcePin.setNoConnect / sch_PrimitivePin.modify) */
+  no_connect?: string[];
 }
 
 const SIGNAL_SUFFIX_RE =
@@ -1332,6 +1471,9 @@ export async function connectSchematicNets(
   const wires = Array.isArray(input.wires) ? input.wires : [];
   const flags = Array.isArray(input.flags) ? input.flags : [];
   const ports = Array.isArray(input.ports) ? input.ports : [];
+  const noConnectPins = Array.isArray(input.no_connect)
+    ? input.no_connect.map((s) => str(s)).filter(Boolean)
+    : [];
 
   // Collect full page geometry + pin lookup ONCE for both endpoint resolution & obstacle avoidance
   const pageCtx = await collectPageGeometryContext(bridge);
@@ -1652,6 +1794,88 @@ export async function connectSchematicNets(
   const pinByCoordKey = new Map<string, PinLocation>();
   for (const p of allPins) pinByCoordKey.set(`${p.x},${p.y}`, p);
 
+  // Pre-build per-component per-side pin ordering so both crowded-pin auto L-bend AND adjacent same-net coalescing share it!
+  const sidePinIndexMap = new Map<string, number>();
+  const pinsByCompSide = new Map<string, PinLocation[]>();
+  for (const p of allPins) {
+    const key = `${p.primitiveId}:${normalizeRotation90(p.rotation)}`;
+    const list = pinsByCompSide.get(key) ?? [];
+    list.push(p);
+    pinsByCompSide.set(key, list);
+  }
+  for (const [key, list] of pinsByCompSide.entries()) {
+    const rot = Number(key.split(':')[1] ?? 0);
+    const vec = dirVectorFromRotation(rot);
+    list.sort((a, b) => (vec.dx !== 0 ? a.y - b.y : a.x - b.x));
+    list.forEach((p, idx) => {
+      sidePinIndexMap.set(`${p.primitiveId}:${rot}:${p.x},${p.y}`, idx);
+    });
+  }
+
+  // Helper: collect all wire segment indices electrically connected to `seedPt` (plus matching explicit `matchNet`)
+  // Used for:
+  // 1) Anti-redundant U-loop detection (skipping duplicate parallel wires when p1 & p2 are already connected)
+  // 2) Same-net trunk identification (never treating same-net trunk wires as foreign +80000 obstacles!)
+  // 3) Automatic semi-way T-junction trunk tapping (eliminating parallel "double-track railway" VBUS wires!)
+  const collectConnectedWireIndices = (seedPt: Point2D, matchNetUp?: string): Set<number> => {
+    const visited = new Set<number>();
+    if (drawnWires.length === 0) return visited;
+    const queue: number[] = [];
+    for (let i = 0; i < drawnWires.length; i++) {
+      const dw = drawnWires[i];
+      if (
+        pointOnSegment(seedPt, dw.a, dw.b, 0.5) ||
+        (matchNetUp && dw.net && dw.net === matchNetUp)
+      ) {
+        visited.add(i);
+        queue.push(i);
+      }
+    }
+    while (queue.length > 0) {
+      const idx = queue.shift()!;
+      const cur = drawnWires[idx];
+      for (let j = 0; j < drawnWires.length; j++) {
+        if (visited.has(j)) continue;
+        const nxt = drawnWires[j];
+        if (
+          pointOnSegment(cur.a, nxt.a, nxt.b, 0.5) ||
+          pointOnSegment(cur.b, nxt.a, nxt.b, 0.5) ||
+          pointOnSegment(nxt.a, cur.a, cur.b, 0.5) ||
+          pointOnSegment(nxt.b, cur.a, cur.b, 0.5)
+        ) {
+          visited.add(j);
+          queue.push(j);
+        }
+      }
+    }
+    return visited;
+  };
+
+  const arePointsConnectedByDrawnWires = (aPt: Point2D, bPt: Point2D): boolean => {
+    const comp = collectConnectedWireIndices(aPt);
+    for (const idx of comp) {
+      const seg = drawnWires[idx];
+      if (pointOnSegment(bPt, seg.a, seg.b, 0.5)) return true;
+    }
+    return false;
+  };
+
+  // Soft penalty boxes around vertical 2-pin passives' right-hand value/ref silkscreen text
+  const textSoftBoxes: BBox[] = [];
+  for (const obs of obstacles) {
+    if (obs.pinCount === 2) {
+      const isVert = obs.fullBBox.maxY - obs.fullBBox.minY > obs.fullBBox.maxX - obs.fullBBox.minX;
+      if (isVert) {
+        textSoftBoxes.push({
+          minX: obs.bodyBBox.maxX + 2,
+          maxX: obs.bodyBBox.maxX + 36,
+          minY: obs.bodyBBox.minY,
+          maxY: obs.bodyBBox.maxY,
+        });
+      }
+    }
+  }
+
   for (const w of wires) {
     const p1 = resolveEndpoint(w.from);
     const p2 = resolveEndpoint(w.to);
@@ -1677,7 +1901,17 @@ export async function connectSchematicNets(
       }
     }
 
-    // Pad component body obstacles slightly (+4) so wires stay clear of outlines unless pad swallows p1/p2
+    // Anti-redundant U-loop guard: if p1 and p2 are already physically connected by existing wires
+    // and no new net label is being requested, skip drawing a duplicate parallel detour wire.
+    if (!wireNetLabel && w.style !== 'direct' && arePointsConnectedByDrawnWires(p1, p2)) {
+      styleCorrections.push(
+        `防自环跳过: ${w.from} 与 ${w.to} 已存在物理连通导线，已跳过重复拉线以避免产生冗余 U 形并联环。`,
+      );
+      continue;
+    }
+
+    // Pad component body obstacles slightly (+4) AND include placed netflag/netport bboxes
+    // so new wires never slice through Power/GND flags or NetPorts!
     const bodyObstacles: BBox[] = obstacles.map((obs) => {
       const padded = expandBBox(obs.bodyBBox, 4);
       const containsEp =
@@ -1685,25 +1919,54 @@ export async function connectSchematicNets(
         (p2.x >= padded.minX && p2.x <= padded.maxX && p2.y >= padded.minY && p2.y <= padded.maxY);
       return containsEp ? obs.bodyBBox : padded;
     });
+    for (const fb of usedFlagBoxes) {
+      const box = fb.box;
+      const touchesEp =
+        (p1.x >= box.minX - 1 && p1.x <= box.maxX + 1 && p1.y >= box.minY - 1 && p1.y <= box.maxY + 1) ||
+        (p2.x >= box.minX - 1 && p2.x <= box.maxX + 1 && p2.y >= box.minY - 1 && p2.y <= box.maxY + 1);
+      if (!touchesEp) {
+        bodyObstacles.push(box);
+      }
+    }
 
-    // Exclude already-drawn segments touching p1/p2 (same-net T-junctions AT p1/p2 are valid)
+    // Exclude ALL wire segments in the same connected component as p1 or p2 (or same explicit net)
+    // from avoidWires, and feed the existing same-net trunk into A* as multi-target T-junction tap goals!
     const wireNetUp = rawWireNet?.toUpperCase();
-    const avoidWires: Array<[Point2D, Point2D]> = drawnWires
-      .filter(
-        (seg) =>
-          !(wireNetUp && seg.net && seg.net === wireNetUp) &&
-          !pointOnSegment(p1, seg.a, seg.b, 0.5) &&
-          !pointOnSegment(p2, seg.a, seg.b, 0.5),
-      )
-      .map((seg) => [seg.a, seg.b]);
+    const p1SameNet = collectConnectedWireIndices(p1, wireNetUp);
+    const p2SameNet = collectConnectedWireIndices(p2, wireNetUp);
+    const sameNetAll = new Set<number>([...p1SameNet, ...p2SameNet]);
+
+    const avoidWires: Array<[Point2D, Point2D]> = [];
+    for (let i = 0; i < drawnWires.length; i++) {
+      if (sameNetAll.has(i)) continue;
+      avoidWires.push([drawnWires[i].a, drawnWires[i].b]);
+    }
+
+    // Choose routing direction to tap existing trunk cleanly:
+    // - If p2 already sits on a trunk (e.g. J1.B4A9 -> D1.1 where J1.A4B9 -> D1.1 is already drawn), route p1 -> p2's trunk!
+    // - Else if p1 already sits on a trunk and p2 is a fresh leaf (e.g. R1.1 -> D2.1 after J1.A5 -> R1.1), route p2 -> p1's trunk!
+    let routeStart = p1;
+    let routeEnd = p2;
+    let targetTrunkSegments: Array<[Point2D, Point2D]> = [];
+    if (w.style !== 'direct' && w.style !== 'L_HV' && w.style !== 'L_VH') {
+      if (p2SameNet.size > 0) {
+        targetTrunkSegments = Array.from(p2SameNet).map((i) => [drawnWires[i].a, drawnWires[i].b]);
+      } else if (p1SameNet.size > 0) {
+        routeStart = p2;
+        routeEnd = p1;
+        targetTrunkSegments = Array.from(p1SameNet).map((i) => [drawnWires[i].a, drawnWires[i].b]);
+      }
+    }
 
     try {
       const labelWidthHint = wireNetLabel ? Math.max(40, Math.min(90, wireNetLabel.length * 5.5)) : 0;
-      const line = routeOrthogonalWire(p1, p2, {
+      const line = routeOrthogonalWire(routeStart, routeEnd, {
         style: w.style,
         bodyObstacles,
         forbiddenPins: allPinPoints,
         avoidWireSegments: avoidWires,
+        targetTrunkSegments,
+        softPenaltyBoxes: textSoftBoxes,
         preferHorizontalForLabelWidth: labelWidthHint,
       });
       await createWireSeg(line, wireNetLabel, rawWireNet);
@@ -2143,10 +2406,22 @@ export async function connectSchematicNets(
     }
 
     // Helper: try clean vertical L-bend avoidance for squeezed horizontal pins or near-border pins
-    const tryAutoLBend = async (): Promise<boolean> => {
+    const tryAutoLBend = async (
+      customBendCandidates?: number[],
+      preferredCornerStubs?: number[],
+    ): Promise<boolean> => {
       if (vec.dx === 0 || !ep.hasPinDirection) return false;
-      const bendCandidates = kind === 'VCC' ? [30, 50, 70, -30] : [-30, -50, -70, 30];
-      for (const cornerStub of [20, 10]) {
+      const bendCandidates =
+        customBendCandidates && customBendCandidates.length > 0
+          ? customBendCandidates
+          : kind === 'VCC'
+            ? [30, 50, 70, -30]
+            : [-30, -50, -70, 30];
+      const cornerStubs =
+        preferredCornerStubs && preferredCornerStubs.length > 0
+          ? preferredCornerStubs
+          : [20, 10, 30, 40];
+      for (const cornerStub of cornerStubs) {
         const cornerX = roundHalf(ep.x + vec.dx * cornerStub);
         if (!isPointInsideSheet(cornerX, ep.y)) continue;
         if (!segmentClearForStub(ep, ep, { x: cornerX, y: ep.y }, net)) continue;
@@ -2222,6 +2497,25 @@ export async function connectSchematicNets(
       }
     } else {
       // Case 3: Auto-avoidance when stub is not locked
+      // 3a. Crowded / sandwiched horizontal IC pin (adjacent same-side pin within <= 15 units):
+      //     prefer clean vertical L-bend (VCC UP / GND DOWN) clear of neighbor pin cluster FIRST,
+      //     so sideways Power/GND flags never encroach on adjacent pins/ports!
+      if (vec.dx !== 0 && ep.hasPinDirection) {
+        const pinMeta = pinByCoordKey.get(`${ep.x},${ep.y}`);
+        if (pinMeta) {
+          const sideKey = `${pinMeta.primitiveId}:${normalizeRotation90(ep.rotation)}`;
+          const sidePins = pinsByCompSide.get(sideKey) ?? [];
+          const crowding = analyzeHorizontalPinCrowding(
+            ep.y,
+            sidePins.map((p) => p.y),
+            kind,
+          );
+          if (crowding.isCrowded && (await tryAutoLBend(crowding.bendCandidates, [10, 20, 30, 40]))) {
+            return;
+          }
+        }
+      }
+
       const baseX = roundHalf(ep.x + vec.dx * stubLen);
       const baseY = roundHalf(ep.y + vec.dy * stubLen);
       if (
@@ -2522,24 +2816,6 @@ export async function connectSchematicNets(
       }
     }
   };
-
-  // Pre-build per-component per-side pin ordering so consecutive same-net pins (like J1.B1A12 + SHELL1~4) auto-coalesce!
-  const sidePinIndexMap = new Map<string, number>();
-  const pinsByCompSide = new Map<string, PinLocation[]>();
-  for (const p of allPins) {
-    const key = `${p.primitiveId}:${normalizeRotation90(p.rotation)}`;
-    const list = pinsByCompSide.get(key) ?? [];
-    list.push(p);
-    pinsByCompSide.set(key, list);
-  }
-  for (const [key, list] of pinsByCompSide.entries()) {
-    const rot = Number(key.split(':')[1] ?? 0);
-    const vec = dirVectorFromRotation(rot);
-    list.sort((a, b) => (vec.dx !== 0 ? a.y - b.y : a.x - b.x));
-    list.forEach((p, idx) => {
-      sidePinIndexMap.set(`${p.primitiveId}:${rot}:${p.x},${p.y}`, idx);
-    });
-  }
 
   // Normalize all flag requests (including Power/GND intercepted from `ports`) and auto-coalesce adjacent same-net pins
   interface PendingFlagTask {
@@ -2949,6 +3225,35 @@ export async function connectSchematicNets(
             }
           }
         } else if (vec.dx !== 0) {
+          // Prefer a clean horizontal Z-jog (out -> vertical offset ±20/±30 -> horizontal stub + horizontal NetPort)
+          // so adjacent 10-unit-pitch pins (e.g. I2C_SCL / I2C_SDA) fan out horizontally without symbols colliding!
+          const hDir: 0 | 180 = vec.dx > 0 ? 0 : 180;
+          for (const dy of [-20, 20, -30, 30, -40, 40]) {
+            const ty = roundHalf(cy + dy);
+            const jogPt: Point2D = { x: cx, y: ty };
+            const tx = roundHalf(cx + vec.dx * 25);
+            const zEps = [ep, cornerPt, jogPt];
+            if (
+              segmentClearForStub(eps, cornerPt, jogPt, net) &&
+              segmentClearForStub(zEps, jogPt, { x: tx, y: ty }, net) &&
+              !hasPortCollision(zEps, hDir, tx, ty, net)
+            ) {
+              await createWireSeg(
+                [
+                  [ep.x, ep.y, cx, cy],
+                  [cx, cy, cx, ty],
+                  [cx, ty, tx, ty],
+                ],
+                undefined,
+                net,
+              );
+              await createPortAt(dir, net, tx, ty, portRotationAlongWire(dir, hDir), hDir);
+              styleCorrections.push(
+                `防撞避让: 端口 '${net}' 邻近端口/障碍拥挤，已自动 Z 形水平错层展开（防端口文字贴合）。`,
+              );
+              return;
+            }
+          }
           for (const dy of [30, -30, 40, -40, 50, -50]) {
             const ty = roundHalf(cy + dy);
             const vDir: 90 | 270 = dy > 0 ? 90 : 270;
@@ -3130,6 +3435,97 @@ export async function connectSchematicNets(
     );
   }
 
+  // Process intentional No-Connect (NC) pins via official SCH_SourcePin.setNoConnect (v4.1.116+) or sch_PrimitivePin.modify fallback
+  const markedNoConnect: string[] = [];
+  if (noConnectPins.length > 0) {
+    const srcId = await resolveSourcePageIdentity(bridge, pageCheck.pageName || input.target_page);
+    const sourcePinGeomCache = new Map<string, Array<Record<string, unknown>>>();
+
+    for (const refSpec of noConnectPins) {
+      const pin = lookupPinInMap(pinMap, refSpec);
+      if (!pin) {
+        errors.push(`no_connect ${refSpec}: 未找到目标引脚`);
+        continue;
+      }
+
+      let done = false;
+      // 1. Prefer official SCH_SourcePin.setNoConnect (requires pinId from getGeometry or pinPrimitiveId)
+      if (srcId) {
+        try {
+          let pinId = pin.pinPrimitiveId;
+          if (!pinId || !pinId.includes('-')) {
+            let geomPins = sourcePinGeomCache.get(pin.primitiveId);
+            if (!geomPins) {
+              const pg = (await bridge.callEda(
+                'sch_SourcePin.getGeometry',
+                [
+                  {
+                    projectId: srcId.projectId,
+                    schematicName: srcId.schematicName,
+                    pageName: srcId.pageName,
+                    primitiveId: pin.primitiveId,
+                  },
+                ],
+                6000,
+              )) as Record<string, unknown> | undefined;
+              geomPins = pg && pg.ok === true && Array.isArray(pg.value)
+                ? (pg.value as Array<Record<string, unknown>>)
+                : [];
+              sourcePinGeomCache.set(pin.primitiveId, geomPins);
+            }
+            const hit =
+              geomPins.find((gp) => str(gp.pinNumber).toUpperCase() === pin.pinNumber.toUpperCase()) ??
+              geomPins.find((gp) => str(gp.pinName).toUpperCase() === pin.pinName.toUpperCase());
+            if (hit && str(hit.pinId)) pinId = str(hit.pinId);
+          }
+
+          if (pinId) {
+            const ncRes = (await bridge.callEda(
+              'sch_SourcePin.setNoConnect',
+              [
+                {
+                  projectId: srcId.projectId,
+                  schematicName: srcId.schematicName,
+                  pageName: srcId.pageName,
+                  primitiveId: pin.primitiveId,
+                  pinId,
+                  noConnect: true,
+                },
+              ],
+              6000,
+            )) as Record<string, unknown> | undefined;
+            if (ncRes && ncRes.ok === true) {
+              done = true;
+            }
+          }
+        } catch {
+          // Fall through to canvas pin modify below
+        }
+      }
+
+      // 2. Fallback: canvas API sch_PrimitivePin.modify(pinPrimitiveId, { noConnected: true })
+      if (!done && pin.pinPrimitiveId) {
+        try {
+          await bridge.callEda('sch_PrimitivePin.modify', [pin.pinPrimitiveId, { noConnected: true }], 6000);
+          done = true;
+        } catch (err) {
+          errors.push(
+            `no_connect ${refSpec}: 标记非连接(NC)失败 (${err instanceof Error ? err.message : String(err)})`,
+          );
+        }
+      } else if (!done) {
+        errors.push(`no_connect ${refSpec}: 无法解析引脚 ID 以设置非连接(NC)标记`);
+      }
+
+      if (done) {
+        markedNoConnect.push(`${pin.designator}.${pin.pinNumber}`);
+      }
+    }
+    if (markedNoConnect.length > 0) {
+      await waitForSchematicDocsConsistent(bridge, 8000);
+    }
+  }
+
   const uniqueWireIds = Array.from(new Set(wireIds));
   const uniqueFlagIds = Array.from(new Set(flagIds));
   const uniquePortIds = Array.from(new Set(portIds));
@@ -3140,16 +3536,20 @@ export async function connectSchematicNets(
   clearNetlistCache();
 
   return {
-    ok: errors.length === 0 || uniqueWireIds.length + uniqueFlagIds.length + uniquePortIds.length > 0,
+    ok:
+      errors.length === 0 ||
+      uniqueWireIds.length + uniqueFlagIds.length + uniquePortIds.length + markedNoConnect.length > 0,
     page: pageCheck.pageName || undefined,
     created: {
       wires: uniqueWireIds.length,
       flags: uniqueFlagIds.length,
       ports: uniquePortIds.length,
+      ...(markedNoConnect.length > 0 ? { no_connects: markedNoConnect.length } : {}),
     },
     ...(uniqueWireIds.length > 0 ? { wire_ids: uniqueWireIds } : {}),
     ...(uniqueFlagIds.length > 0 ? { flag_ids: uniqueFlagIds } : {}),
     ...(uniquePortIds.length > 0 ? { port_ids: uniquePortIds } : {}),
+    ...(markedNoConnect.length > 0 ? { no_connect_pins: markedNoConnect } : {}),
     ...(canvasOccupancy ? { canvas_occupancy: canvasOccupancy } : {}),
     ...(uniqueCorrections.length > 0 ? { style_corrections: uniqueCorrections } : {}),
     ...(uniqueWarnings.length > 0 ? { style_warnings: uniqueWarnings } : {}),
@@ -3158,11 +3558,169 @@ export async function connectSchematicNets(
 }
 
 // ============================================================================
-// 3. eda_sch_edit: Modify (supports pin align!), delete, or switch/create schematic pages
+// 3. eda_sch_edit: Modify (supports pin align, netflag/netport recreate & wire net labels!), delete, or switch/create/rename/delete schematic pages
 // ============================================================================
 
+export function inferNetFlagIdentification(raw: Record<string, unknown>, net: string): string {
+  const other =
+    raw.otherProperty && typeof raw.otherProperty === 'object'
+      ? (raw.otherProperty as Record<string, unknown>)
+      : {};
+  const desc = [
+    str((raw.component as Record<string, unknown> | undefined)?.name),
+    str((raw.symbol as Record<string, unknown> | undefined)?.name),
+    str(other['Description']),
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (desc.includes('analogground') || desc.includes('agnd')) return 'AnalogGround';
+  if (desc.includes('protectground') || desc.includes('pgnd') || desc.includes('chassis')) {
+    return 'ProtectGround';
+  }
+  if (desc.includes('ground') || desc.includes('gnd')) return 'Ground';
+  if (desc.includes('power') || desc.includes('vcc')) return 'Power';
+  const upper = net.trim().toUpperCase();
+  if (/^AGND|GNDA/.test(upper)) return 'AnalogGround';
+  if (/^PGND|GNDP|CHASSIS|PE$/.test(upper)) return 'ProtectGround';
+  if (/GND|VSS|COM$/.test(upper)) return 'Ground';
+  return 'Power';
+}
+
+export function inferNetPortDirection(raw: Record<string, unknown>): 'IN' | 'OUT' | 'BI' {
+  const other =
+    raw.otherProperty && typeof raw.otherProperty === 'object'
+      ? (raw.otherProperty as Record<string, unknown>)
+      : {};
+  const desc = [
+    str((raw.component as Record<string, unknown> | undefined)?.name),
+    str((raw.symbol as Record<string, unknown> | undefined)?.name),
+    str(other['Description']),
+  ]
+    .join(' ')
+    .toUpperCase();
+  if (/\bOUT\b|NETPORT[-_ ]?OUT/.test(desc)) return 'OUT';
+  if (/\bIN\b|NETPORT[-_ ]?IN/.test(desc)) return 'IN';
+  return 'BI';
+}
+
+/**
+ * EasyEDA Pro's `sch_PrimitiveComponent.modify()` strictly rejects `netflag` and `netport`
+ * primitives ("仅当器件类型为元件时允许使用该函数进行修改").
+ * Safely move/rotate/rename a netflag or netport by creating the replacement first, then deleting the old primitive.
+ */
+export async function moveOrModifyNetFlagOrPort(
+  bridge: EdaBridge,
+  raw: Record<string, unknown>,
+  patch: { x?: number; y?: number; rotation?: number; mirror?: boolean; net?: string },
+): Promise<{
+  ok: boolean;
+  oldPrimitiveId: string;
+  newPrimitiveId: string;
+  x: number;
+  y: number;
+  rotation: number;
+  net: string;
+  error?: string;
+}> {
+  const oldPid = str(raw.primitiveId);
+  const compType = str(raw.componentType).toLowerCase();
+  const nx = roundHalf(typeof patch.x === 'number' ? patch.x : Number(raw.x ?? 0));
+  const ny = roundHalf(typeof patch.y === 'number' ? patch.y : Number(raw.y ?? 0));
+  const desiredRot = normalizeRotation90(
+    typeof patch.rotation === 'number' ? patch.rotation : Number(raw.rotation ?? 0),
+  );
+  const mirror = typeof patch.mirror === 'boolean' ? patch.mirror : Boolean(raw.mirror);
+  const net = (patch.net?.trim() || str(raw.net) || str(raw.name)).trim();
+  if (!oldPid || !net) {
+    return {
+      ok: false,
+      oldPrimitiveId: oldPid,
+      newPrimitiveId: '',
+      x: nx,
+      y: ny,
+      rotation: desiredRot,
+      net,
+      error: '缺少 primitiveId 或网络名，无法重建旗标/端口',
+    };
+  }
+
+  // EasyEDA Pro createNetFlag / createNetPort take CLOCKWISE degrees (90 <-> 270 inverted vs stored CCW)
+  const edaCreateRot = normalizeRotation90((360 - desiredRot) % 360);
+  let createdRes: Record<string, unknown> | undefined;
+  try {
+    if (compType === 'netport') {
+      const dir = inferNetPortDirection(raw);
+      createdRes = (await bridge.callEda(
+        'sch_PrimitiveComponent.createNetPort',
+        [dir, net, nx, ny, edaCreateRot, mirror],
+        8000,
+      )) as Record<string, unknown> | undefined;
+    } else {
+      const ident = inferNetFlagIdentification(raw, net);
+      createdRes = (await bridge.callEda(
+        'sch_PrimitiveComponent.createNetFlag',
+        [ident, net, nx, ny, edaCreateRot, mirror],
+        8000,
+      )) as Record<string, unknown> | undefined;
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      oldPrimitiveId: oldPid,
+      newPrimitiveId: '',
+      x: nx,
+      y: ny,
+      rotation: desiredRot,
+      net,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const newPid = str(createdRes?.primitiveId);
+  if (!newPid) {
+    return {
+      ok: false,
+      oldPrimitiveId: oldPid,
+      newPrimitiveId: '',
+      x: nx,
+      y: ny,
+      rotation: desiredRot,
+      net,
+      error: `${compType} 重建未返回 primitiveId`,
+    };
+  }
+
+  try {
+    await bridge.callEda('sch_PrimitiveComponent.delete', [[oldPid]], 8000);
+  } catch (err) {
+    // Roll back newly created duplicate if deleting old failed
+    await bridge.callEda('sch_PrimitiveComponent.delete', [[newPid]], 6000).catch(() => {});
+    return {
+      ok: false,
+      oldPrimitiveId: oldPid,
+      newPrimitiveId: '',
+      x: nx,
+      y: ny,
+      rotation: desiredRot,
+      net,
+      error: `删除旧 ${compType}(${oldPid}) 失败: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  return {
+    ok: true,
+    oldPrimitiveId: oldPid,
+    newPrimitiveId: newPid,
+    x: nx,
+    y: ny,
+    rotation: desiredRot,
+    net,
+  };
+}
+
 export interface EditSchematicInput {
-  action: 'modify' | 'delete' | 'switch_page' | 'create_page';
+  role?: string;
+  action: 'modify' | 'delete' | 'switch_page' | 'create_page' | 'rename_page' | 'delete_page';
   target_page?: string;
   /** When action='modify' moves/rotates already-wired components, auto-delete orphaned old wires & flags attached to their old pin positions (default: true). */
   cleanup_wires?: boolean;
@@ -3176,8 +3734,14 @@ export interface EditSchematicInput {
     rotation?: number;
     mirror?: boolean;
     value?: string;
+    net?: string;
     dnp?: boolean;
     add_into_pcb?: boolean;
+  }>;
+  wire_updates?: Array<{
+    wire_id: string;
+    net?: string;
+    line?: number[] | number[][];
   }>;
   designators?: string[];
   primitive_ids?: string[];
@@ -3185,6 +3749,8 @@ export interface EditSchematicInput {
   text_ids?: string[];
   rect_ids?: string[];
   page_name?: string;
+  new_page_name?: string;
+  force?: boolean;
 }
 
 export async function editSchematicPrimitives(
@@ -3217,20 +3783,134 @@ export async function editSchematicPrimitives(
     if (!newPageUuid) {
       return { ok: false, error: 'dmt_Schematic.createSchematicPage 未返回新页 UUID' };
     }
+    let finalPageName: string | undefined;
     if (input.page_name?.trim()) {
-      await bridge.callEda(
-        'dmt_Schematic.modifySchematicPageName',
-        [newPageUuid, input.page_name.trim()],
-        8000,
-      );
+      const renamed = await renameSchematicPageVerified(bridge, newPageUuid, input.page_name.trim());
+      if (!renamed.ok) {
+        return {
+          ok: false,
+          action: 'create_page',
+          page_uuid: newPageUuid,
+          actual_page_name: renamed.actualName,
+          error: renamed.error ?? `创建页面成功但重命名为 "${input.page_name.trim()}" 失败`,
+        };
+      }
+      finalPageName = renamed.actualName || input.page_name.trim();
+    } else {
+      await waitForProjectTreeReady(bridge, 8000);
     }
-    await bridge.callEda('dmt_EditorControl.openDocument', [newPageUuid], 10000);
+    await bridge.callEda('dmt_EditorControl.openDocument', [newPageUuid], 10000).catch(() => {});
+    await bridge
+      .callEda('dmt_EditorControl.waitForDocumentReady', [newPageUuid, 8000], 9000)
+      .catch(() => {});
     clearNetlistCache();
     return {
       ok: true,
       action: 'create_page',
       page_uuid: newPageUuid,
-      page_name: input.page_name?.trim() || undefined,
+      page_name: finalPageName,
+    };
+  }
+
+  if (input.action === 'rename_page') {
+    const newName = (input.new_page_name || input.page_name || '').trim();
+    if (!newName) return { ok: false, error: 'rename_page 必须提供 new_page_name（或 page_name）' };
+    const allPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    const pages = Array.isArray(allPages) ? allPages : [];
+    let targetInfo: Record<string, unknown> | undefined;
+    const targetName = (input.target_page || '').trim();
+    if (targetName) {
+      targetInfo = pages.find(
+        (p) =>
+          str(p.uuid) === targetName ||
+          str(p.name).toLowerCase() === targetName.toLowerCase(),
+      );
+      if (!targetInfo) {
+        return { ok: false, error: `未找到原理图页 "${targetName}"` };
+      }
+    } else {
+      targetInfo = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000)) as
+        | Record<string, unknown>
+        | undefined;
+    }
+    const pageUuid = str(targetInfo?.uuid);
+    if (!pageUuid) return { ok: false, error: '无法确定要改名的原理图页 UUID' };
+    const oldName = str(targetInfo?.name);
+    const renamed = await renameSchematicPageVerified(bridge, pageUuid, newName);
+    if (!renamed.ok) {
+      return {
+        ok: false,
+        action: 'rename_page',
+        page_uuid: pageUuid,
+        old_name: oldName || undefined,
+        actual_name: renamed.actualName,
+        error: renamed.error,
+      };
+    }
+    clearNetlistCache();
+    return {
+      ok: true,
+      action: 'rename_page',
+      page_uuid: pageUuid,
+      old_name: oldName || undefined,
+      new_name: renamed.actualName || newName,
+    };
+  }
+
+  if (input.action === 'delete_page') {
+    const targetName = (input.page_name || input.target_page || '').trim();
+    if (!targetName) return { ok: false, error: 'delete_page 必须提供 page_name 或 target_page' };
+    const allPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    const pages = Array.isArray(allPages) ? allPages : [];
+    if (pages.length <= 1) {
+      return { ok: false, error: '工程仅剩 1 张原理图页，禁止删除最后一张页（请用 rename_page 复用改名）' };
+    }
+    const targetInfo = pages.find(
+      (p) =>
+        str(p.uuid) === targetName ||
+        str(p.name).toLowerCase() === targetName.toLowerCase(),
+    );
+    if (!targetInfo || !str(targetInfo.uuid)) {
+      return { ok: false, error: `未找到原理图页 "${targetName}"` };
+    }
+    const pageUuid = str(targetInfo.uuid);
+    if (input.force && input.role === 'audit') {
+      return {
+        ok: false,
+        error: '权限限制：审计角色 (audit) 仅允许删除空白原理图页，禁止使用 force: true 强删非空页。',
+      };
+    }
+    if (!input.force) {
+      // Safety check: open target page and verify it has 0 parts and 0 wires before deleting
+      await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
+      const [cRes, wRes] = await Promise.allSettled([
+        bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000),
+        bridge.callEda('sch_PrimitiveWire.getAll', [], 6000),
+      ]);
+      const partCount =
+        cRes.status === 'fulfilled' && Array.isArray(cRes.value)
+          ? (cRes.value as Array<Record<string, unknown>>).filter((c) => str(c.componentType) === 'part').length
+          : 0;
+      const wireCount = wRes.status === 'fulfilled' && Array.isArray(wRes.value) ? wRes.value.length : 0;
+      if (partCount > 0 || wireCount > 0) {
+        return {
+          ok: false,
+          error: `原理图页 "${str(targetInfo.name)}" 非空（含 ${partCount} 个器件、${wireCount} 条导线），已拦截误删；如确需删除请传 force: true`,
+        };
+      }
+    }
+    await bridge.callEda('dmt_Schematic.deleteSchematicPage', [pageUuid], 8000);
+    await waitForProjectTreeReady(bridge, 8000);
+    clearNetlistCache();
+    return {
+      ok: true,
+      action: 'delete_page',
+      deleted_page_uuid: pageUuid,
+      deleted_page_name: str(targetInfo.name),
     };
   }
 
@@ -3252,12 +3932,26 @@ export async function editSchematicPrimitives(
 
   if (input.action === 'modify') {
     const updates = Array.isArray(input.updates) ? input.updates : [];
-    if (updates.length === 0) return { ok: false, error: 'modify 必须提供 updates 数组' };
-    const modified: Array<{ ref: string; primitive_id: string; x?: number; y?: number; pins?: string[] }> = [];
+    const wireUpdates = Array.isArray(input.wire_updates) ? input.wire_updates : [];
+    if (updates.length === 0 && wireUpdates.length === 0) {
+      return { ok: false, error: 'modify 必须提供 updates 或 wire_updates 数组' };
+    }
+    const modified: Array<{
+      ref: string;
+      primitive_id: string;
+      old_primitive_id?: string;
+      x?: number;
+      y?: number;
+      rotation?: number;
+      net?: string;
+      pins?: string[];
+    }> = [];
+    const wireModified: Array<{ wire_id: string; net?: string }> = [];
     const errors: string[] = [];
 
-    // Resolve which components will actually move/rotate/mirror BEFORE touching the canvas,
+    // Resolve which PART components will actually move/rotate/mirror BEFORE touching the canvas,
     // so we can automatically clean up orphaned wires & netflags left frozen at their old pin coordinates!
+    // NOTE: Do NOT add netflag/netport to movedPidSet — rotating or adjusting a flag/port should NOT delete its attached wire!
     const willMoveUpdate = (u: NonNullable<EditSchematicInput['updates']>[number]): boolean =>
       Boolean(u.align) ||
       typeof u.x === 'number' ||
@@ -3271,7 +3965,11 @@ export async function editSchematicPrimitives(
       const pid =
         u.primitive_id?.trim() ||
         (u.designator ? pidByDes.get(u.designator.trim().toUpperCase()) : undefined);
-      if (pid) movedPidSet.add(pid);
+      if (!pid) continue;
+      const existing = compByPid.get(pid);
+      const compType = str(existing?.componentType).toLowerCase();
+      if (compType === 'netflag' || compType === 'netport') continue;
+      movedPidSet.add(pid);
     }
 
     let cleanedStaleWires = 0;
@@ -3405,6 +4103,31 @@ export async function editSchematicPrimitives(
         continue;
       }
       const existing = compByPid.get(pid);
+      const compType = str(existing?.componentType).toLowerCase();
+      if (existing && (compType === 'netflag' || compType === 'netport')) {
+        const mv = await moveOrModifyNetFlagOrPort(bridge, existing, {
+          x: u.x,
+          y: u.y,
+          rotation: u.rotation,
+          mirror: u.mirror,
+          net: u.net,
+        });
+        if (!mv.ok) {
+          errors.push(`${str(existing.net) || pid}: ${mv.error ?? '旗标/端口更新失败'}`);
+        } else {
+          modified.push({
+            ref: `${compType}:${mv.net}`,
+            primitive_id: mv.newPrimitiveId,
+            old_primitive_id: mv.oldPrimitiveId,
+            x: mv.x,
+            y: mv.y,
+            rotation: mv.rotation,
+            net: mv.net,
+          });
+        }
+        continue;
+      }
+
       const curX = roundHalf(Number(existing?.x ?? 0));
       const curY = roundHalf(Number(existing?.y ?? 0));
       const baseProps: Record<string, unknown> = {};
@@ -3492,16 +4215,55 @@ export async function editSchematicPrimitives(
       }
     }
 
+    // Process wire_updates (e.g., attaching/renaming a wire net label via sch_PrimitiveWire.modify)
+    for (const wu of wireUpdates) {
+      const wid = (wu.wire_id || '').trim();
+      if (!wid) {
+        errors.push('wire_updates 缺少 wire_id');
+        continue;
+      }
+      const patch: Record<string, unknown> = {};
+      if (typeof wu.net === 'string') patch.net = wu.net.trim();
+      if (wu.line !== undefined) patch.line = wu.line;
+      if (Object.keys(patch).length === 0) continue;
+      try {
+        await bridge.callEda('sch_PrimitiveWire.modify', [wid, patch], 8000);
+        wireModified.push({ wire_id: wid, ...(typeof patch.net === 'string' ? { net: patch.net } : {}) });
+      } catch (err) {
+        errors.push(`wire ${wid}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     // Post-modify layout collision & spacing check so moving parts closer triggers immediate warnings
     let layoutWarnings: string[] = [];
     const movedRefs = new Set(
-      modified.filter((m) => typeof m.x === 'number').map((m) => m.ref),
+      modified
+        .filter((m) => typeof m.x === 'number' && !m.ref.startsWith('netflag:') && !m.ref.startsWith('netport:'))
+        .map((m) => m.ref),
     );
     if (movedRefs.size > 0) {
       try {
-        const postCtx = await collectPageGeometryContext(bridge);
+        const [postCtx, postWiresRaw] = await Promise.all([
+          collectPageGeometryContext(bridge),
+          bridge.callEda('sch_PrimitiveWire.getAll', [], 8000).catch(() => []),
+        ]);
         const postSafeArea = await computeSheetSafeAreaLive(bridge, postCtx.rawComps, pageCheck.pageInfo);
         layoutWarnings = analyzeLayoutCollisions(postCtx.obstacles, postSafeArea, [], movedRefs);
+        if (Array.isArray(postWiresRaw) && postWiresRaw.length > 0) {
+          const segs: Array<[Point2D, Point2D]> = [];
+          for (const rw of postWiresRaw as Array<Record<string, unknown>>) {
+            for (const s of extractRawWireSegments(rw.line)) segs.push(s);
+          }
+          for (const obs of postCtx.obstacles) {
+            if (!movedRefs.has(obs.ref)) continue;
+            const hit = segs.find(([wa, wb]) => segmentIntersectsRect(wa, wb, obs.bodyBBox));
+            if (hit) {
+              layoutWarnings.push(
+                `移动后压住导线: ${obs.ref} 本体压住了现有导线 (${hit[0].x},${hit[0].y})->(${hit[1].x},${hit[1].y})，请挪开器件或重布该导线`,
+              );
+            }
+          }
+        }
       } catch {
         // Non-fatal
       }
@@ -3509,10 +4271,11 @@ export async function editSchematicPrimitives(
 
     clearNetlistCache();
     return {
-      ok: errors.length === 0 || modified.length > 0,
+      ok: errors.length === 0 || modified.length + wireModified.length > 0,
       action: 'modify',
-      modified_count: modified.length,
+      modified_count: modified.length + wireModified.length,
       modified,
+      ...(wireModified.length > 0 ? { wire_modified: wireModified } : {}),
       ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
       ...(cleanedStaleWires > 0 || cleanedStaleFlags > 0
         ? {
@@ -3526,6 +4289,31 @@ export async function editSchematicPrimitives(
   }
 
   if (input.action === 'delete') {
+    if (input.role === 'audit') {
+      if ((input.designators ?? []).length > 0) {
+        return {
+          ok: false,
+          error: `权限限制：审计角色 (audit) 可删改导线/旗标/端口/注释/外框以重布版面，但严禁删除 BOM 器件（designators=${(input.designators ?? []).join(',')}）。`,
+        };
+      }
+      const blockedPartPids: string[] = [];
+      for (const rawPid of input.primitive_ids ?? []) {
+        const pid = rawPid.trim();
+        if (!pid) continue;
+        const c = compByPid.get(pid);
+        const ct = str(c?.componentType).toLowerCase();
+        if (ct !== 'netflag' && ct !== 'netport') {
+          blockedPartPids.push(c ? `${str(c.designator) || pid}(${ct || 'part'})` : pid);
+        }
+      }
+      if (blockedPartPids.length > 0) {
+        return {
+          ok: false,
+          error: `权限限制：审计角色 (audit) 禁止删除真实 BOM 器件（${blockedPartPids.join(', ')}），仅允许删除导线、文本、外框及 netflag/netport 旗标端口以重布走线。`,
+        };
+      }
+    }
+
     const compIds = new Set<string>(
       (input.primitive_ids ?? []).map((id) => id.trim()).filter(Boolean),
     );

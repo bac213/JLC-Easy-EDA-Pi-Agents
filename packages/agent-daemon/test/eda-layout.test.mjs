@@ -13,7 +13,9 @@ import {
   transformLocalPoint,
 } from '../dist/tools/edaGeometry.js';
 import {
+  analyzeHorizontalPinCrowding,
   classifyPowerOrGroundNet,
+  computeSuggestedPreviewStart,
   connectSchematicNets,
   editSchematicPrimitives,
   flagRotationAlongWire,
@@ -219,12 +221,25 @@ function createMockBridge() {
         { pinId: 'p2', pinNumber: '2', pinName: '2', x: 20, y: 0, rotation: 0, side: 'right', length: 10 },
       ],
     },
+    'sym-ldo': {
+      uuid: 'sym-ldo',
+      bodyBBox: { minX: -30, minY: -25, maxX: 30, maxY: 25 },
+      fullBBox: { minX: -40, minY: -25, maxX: 40, maxY: 25 },
+      pins: [
+        { pinId: 'p1', pinNumber: '1', pinName: 'VIN', x: -40, y: 10, rotation: 180, side: 'left', length: 10 },
+        { pinId: 'p2', pinNumber: '2', pinName: 'VSS', x: -40, y: 0, rotation: 180, side: 'left', length: 10 },
+        { pinId: 'p3', pinNumber: '3', pinName: 'CE', x: -40, y: -10, rotation: 180, side: 'left', length: 10 },
+        { pinId: 'p4', pinNumber: '4', pinName: 'NC', x: 40, y: -10, rotation: 0, side: 'right', length: 10 },
+        { pinId: 'p5', pinNumber: '5', pinName: 'VOUT', x: 40, y: 10, rotation: 0, side: 'right', length: 10 },
+      ],
+    },
   };
 
   const DEVICES = {
     C10001: { uuid: 'dev-ic', libraryUuid: 'lib-sys', symbolUuid: 'sym-ic', name: 'MOCK_IC', otherProperty: { 'Supplier Part': 'C10001' } },
     C20002: { uuid: 'dev-r', libraryUuid: 'lib-sys', symbolUuid: 'sym-2pin', name: 'MOCK_R', otherProperty: { 'Supplier Part': 'C20002' } },
     C30003: { uuid: 'dev-c', libraryUuid: 'lib-sys', symbolUuid: 'sym-2pin', name: 'MOCK_C', otherProperty: { 'Supplier Part': 'C30003' } },
+    C40004: { uuid: 'dev-ldo', libraryUuid: 'lib-sys', symbolUuid: 'sym-ldo', name: 'MOCK_LDO', otherProperty: { 'Supplier Part': 'C40004' } },
   };
 
   const DEV_BY_UUID = Object.fromEntries(Object.values(DEVICES).map((d) => [d.uuid, d]));
@@ -406,12 +421,14 @@ test('E2E: preview_only -> batch place with align -> multi-pin bus trunk flags &
   assert.equal(placeRes.placed_count, 4);
 
   const r1 = placeRes.placed.find((p) => p.ref === 'R1');
-  assert.ok(r1.pins.some((s) => s.includes('2@(290,405,0°)')), `expected R1.2@(290,405), got ${r1.pins}`);
+  // Pin-first 0.1-inch (10-unit) grid snap shifted U1 by +5 in Y so all pins land on pure 10-grid (410, 430)!
+  assert.ok(r1.pins.some((s) => s.includes('2@(290,410,0°)')), `expected R1.2@(290,410), got ${r1.pins}`);
 
   const c1 = placeRes.placed.find((p) => p.ref === 'C1');
   const c2 = placeRes.placed.find((p) => p.ref === 'C2');
-  assert.ok(c1.pins.some((s) => s.includes('1@(520,425,90°)')));
-  assert.ok(c2.pins.some((s) => s.includes('1@(580,425,90°)')));
+  // Perpendicular align (horizontal U1.5@430 -> vertical C1.1 pointing UP) automatically drops 20 units to y=410!
+  assert.ok(c1.pins.some((s) => s.includes('1@(520,410,90°)')), `expected C1.1@(520,410), got ${c1.pins}`);
+  assert.ok(c2.pins.some((s) => s.includes('1@(580,410,90°)')), `expected C2.1@(580,410), got ${c2.pins}`);
   assert.equal(placeRes.layout_warnings, undefined, `unexpected layout warnings: ${placeRes.layout_warnings}`);
 
   // 3. Connect: straight wire R1.2->U1.2 + horizontal bus flag for U1.3 & U1.4 GND + vertical cap bus for C1.2 & C2.2 GND
@@ -426,15 +443,15 @@ test('E2E: preview_only -> batch place with align -> multi-pin bus trunk flags &
   assert.equal(connRes.ok, true);
   // Only 3 flags total (1 for U1.3+U1.4 GND trunk, 1 for C1.1+C2.1 VDD_3V3 rail, 1 for C1.2+C2.2 GND rail)!
   assert.equal(connRes.created.flags, 3);
-  assert.deepEqual(bridge.createdWires[0].line, [290, 405, 340, 405]);
+  assert.deepEqual(bridge.createdWires[0].line, [290, 410, 340, 410]);
 
-  // Verify C1+C2 shared VDD_3V3 rail flag sits centered at midX=550, above C1/C2 top (425 + 20 + 10 = 455)
+  // Verify C1+C2 shared VDD_3V3 rail flag sits centered at midX=550, above C1/C2 top (410 + 20 + 10 = 440)
   const vddFlag = bridge.createdFlags.find((f) => f.net === 'VDD_3V3');
-  assert.deepEqual({ x: vddFlag.x, y: vddFlag.y, rot: vddFlag.rot }, { x: 550, y: 455, rot: 0 });
+  assert.deepEqual({ x: vddFlag.x, y: vddFlag.y, rot: vddFlag.rot }, { x: 550, y: 440, rot: 0 });
 
-  // Verify C1+C2 shared GND rail flag sits centered at midX=550, below C1/C2 bottom (385 - 20 - 10 = 355)
+  // Verify C1+C2 shared GND rail flag sits centered at midX=550, below C1/C2 bottom (370 - 20 - 10 = 340)
   const capGndFlag = bridge.createdFlags.find((f) => f.net === 'GND' && f.x === 550);
-  assert.deepEqual({ x: capGndFlag.x, y: capGndFlag.y, rot: capGndFlag.rot }, { x: 550, y: 355, rot: 0 });
+  assert.deepEqual({ x: capGndFlag.x, y: capGndFlag.y, rot: capGndFlag.rot }, { x: 550, y: 340, rot: 0 });
 
   // 4. Modify existing R1 via `align` to shift gap from 50 -> 80
   const editRes = await editSchematicPrimitives(bridge, {
@@ -442,7 +459,7 @@ test('E2E: preview_only -> batch place with align -> multi-pin bus trunk flags &
     updates: [{ designator: 'R1', align: { my_pin: '2', to: 'U1.2', gap: 80 } }],
   });
   assert.equal(editRes.ok, true);
-  assert.ok(editRes.modified[0].pins.some((s) => s.includes('2@(260,405,0°)')));
+  assert.ok(editRes.modified[0].pins.some((s) => s.includes('2@(260,410,0°)')));
 });
 
 test('classifyPowerOrGroundNet accurately separates power/ground rails from control/sense signals', () => {
@@ -512,7 +529,7 @@ test('eda_sch_connect enforces power/ground symbol guardrails and avoids flag/po
   assert.equal(sysFlag?.ident, 'Power');
   const vddFlag = bridge.createdFlags.find((f) => f.net === 'VDD_3V3');
   assert.equal(vddFlag?.ident, 'Power');
-  const r1GndFlag = bridge.createdFlags.find((f) => f.net === 'GND' && f.y === 425);
+  const r1GndFlag = bridge.createdFlags.find((f) => f.net === 'GND' && f.y === 430);
   assert.equal(r1GndFlag?.ident, 'Ground');
   // R1 is a 2-pin horizontal resistor with pin1 facing 180° left -> auto horizontal GND (rot=270°)
   assert.equal(r1GndFlag?.rot, 270);
@@ -548,14 +565,14 @@ test('eda_sch_connect auto-coalesces adjacent same-net pins and supports L-bend 
   // U1.3 + U1.4 were auto-coalesced into 1 GND flag, plus 1 explicit bend_y flag on U1.2 => exactly 2 GND flags total!
   assert.equal(res.created.flags, 2);
 
-  // Verify U1.2 explicit L-bend placed GND at (340 - 20, 405 - 40) = (320, 365) pointing DOWN (rot=0)
-  const bentFlag = bridge.createdFlags.find((f) => f.x === 320 && f.y === 365);
-  assert.ok(bentFlag, `expected L-bend GND at (320,365), got ${JSON.stringify(bridge.createdFlags)}`);
+  // Verify U1.2 explicit L-bend placed GND at (340 - 20, 410 - 40) = (320, 370) pointing DOWN (rot=0)
+  const bentFlag = bridge.createdFlags.find((f) => f.x === 320 && f.y === 370);
+  assert.ok(bentFlag, `expected L-bend GND at (320,370), got ${JSON.stringify(bridge.createdFlags)}`);
   assert.equal(bentFlag.rot, 0);
 
-  // Verify U1.3+U1.4 coalesced trunk bus placed ONE GND below minY(355) - 20 = 335
-  const busGnd = bridge.createdFlags.find((f) => f.y === 335);
-  assert.ok(busGnd, `expected coalesced bus GND at y=335, got ${JSON.stringify(bridge.createdFlags)}`);
+  // Verify U1.3+U1.4 coalesced trunk bus placed ONE GND below minY(360) - 20 = 340
+  const busGnd = bridge.createdFlags.find((f) => f.y === 340);
+  assert.ok(busGnd, `expected coalesced bus GND at y=340, got ${JSON.stringify(bridge.createdFlags)}`);
   assert.equal(busGnd.rot, 0);
   // Verify canvas_occupancy is returned for next micro-block planning
   assert.ok(res.canvas_occupancy?.occupied_bbox);
@@ -1107,4 +1124,74 @@ test('matchSheetPresetKey tolerates EDA rounding, accepts portrait, and rejects 
   assert.equal(matchSheetPresetKey(1170, 825), 'A4');
   assert.equal(matchSheetPresetKey(825, 1170), 'A4');
   assert.equal(matchSheetPresetKey(2000, 1400), undefined);
+});
+
+test('analyzeHorizontalPinCrowding & computeSuggestedPreviewStart support fast micro-block layout', () => {
+  // SOT23-5 LDO left pins: +10 (VIN), 0 (VSS), -10 (CE)
+  const gndMid = analyzeHorizontalPinCrowding(500, [510, 500, 490], 'GND');
+  assert.equal(gndMid.isCrowded, true);
+  assert.equal(gndMid.hasTightAbove, true);
+  assert.equal(gndMid.hasTightBelow, true);
+  assert.equal(gndMid.bendCandidates[0], -30, 'GND middle pin clears pin below (-10) by bending -30');
+
+  const vccBot = analyzeHorizontalPinCrowding(490, [510, 500, 490], 'VCC');
+  assert.equal(vccBot.isCrowded, true);
+  assert.equal(vccBot.bendCandidates[0], 40, 'VCC bottom CE pin clears +20 cluster above by bending +40');
+
+  const loneResPin = analyzeHorizontalPinCrowding(500, [500], 'GND');
+  assert.equal(loneResPin.isCrowded, false);
+
+  // Empty A4 sheet suggested start stays cleanly inside recommended_main_area on 10-grid
+  const safe = computeSheetSafeArea(
+    [{ componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } }],
+    { showTitleBlock: true },
+  );
+  const startEmpty = computeSuggestedPreviewStart(safe, undefined);
+  assert.equal(startEmpty.x % 10, 0);
+  assert.equal(startEmpty.y % 10, 0);
+  assert.ok(startEmpty.x >= 100 && startEmpty.y >= 400);
+
+  const startOverflow = computeSuggestedPreviewStart(safe, {
+    occupied_bbox: [50, 220, 1080, 760],
+    suggest_new_page: true,
+    tip: 'full',
+  });
+  assert.equal(startOverflow.suggest_new_page, true);
+});
+
+test('E2E: crowded LDO sandwich pins auto L-bend (GND down / VCC up) without manual bend_y AND preview_only returns suggested_start', async () => {
+  const bridge = createMockBridge();
+
+  const prev = await placeSchematicComponents(bridge, {
+    preview_only: true,
+    components: [{ ref: 'U1', lcsc: 'C40004' }],
+  });
+  assert.equal(prev.ok, true);
+  assert.ok(typeof prev.suggested_start?.x === 'number' && typeof prev.suggested_start?.y === 'number');
+
+  // Place SOT23-5 LDO at (500, 500): left pins VIN@(460,510), VSS@(460,500), CE@(460,490)
+  const placed = await placeSchematicComponents(bridge, {
+    components: [{ ref: 'U1', lcsc: 'C40004', x: 500, y: 500 }],
+  });
+  assert.equal(placed.ok, true);
+
+  // Connect VSS=GND and CE=VBUS_5V with NO manual bend_y / stub
+  const conn = await connectSchematicNets(bridge, {
+    flags: [
+      { pin: 'U1.2', net: 'GND' },
+      { pin: 'U1.3', net: 'VBUS_5V' },
+    ],
+  });
+  assert.equal(conn.ok, true);
+
+  const gndFlag = bridge.createdFlags.find((f) => f.net === 'GND');
+  const vccFlag = bridge.createdFlags.find((f) => f.net === 'VBUS_5V');
+  assert.ok(gndFlag && vccFlag, 'both GND and VBUS_5V flags should be created');
+  // GND must auto-bend DOWN pointing down (rot=0), well below U1.3 (y=490)
+  assert.equal(gndFlag.rot, 0, `GND should point straight DOWN (rot=0), got ${gndFlag.rot}`);
+  assert.ok(gndFlag.y <= 470, `GND should sit below CE pin y=490, got y=${gndFlag.y}`);
+  // VBUS_5V on CE must auto-bend UP pointing up (rot=0), well above U1.1 (y=510), on a distinct X lane from GND!
+  assert.equal(vccFlag.rot, 0, `VBUS_5V should point straight UP (rot=0), got ${vccFlag.rot}`);
+  assert.ok(vccFlag.y >= 530, `VBUS_5V should sit above VIN pin y=510, got y=${vccFlag.y}`);
+  assert.notEqual(vccFlag.x, gndFlag.x, 'GND and VBUS_5V vertical drops must take separate X lanes (zero collinear short)');
 });

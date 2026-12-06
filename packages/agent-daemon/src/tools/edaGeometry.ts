@@ -20,6 +20,10 @@ export interface SymbolPinGeom {
   rotation: number;
   side: PinSide;
   length: number;
+  /** Optional official electrical pin direction (e.g. 'IN', 'OUT', 'Bidirectional', 'Power', 'Undefined') */
+  direction?: string;
+  /** Optional official pin ID from lib_Symbol.getGeometry / sch_SourcePin.getGeometry */
+  pinId?: string;
 }
 
 export interface SymbolGeometry {
@@ -152,6 +156,8 @@ export function transformLocalBBox(
 /**
  * Given a symbol's local pin offset and desired world pin position, solve the component anchor (x, y).
  */
+export const SCHEMATIC_GRID = 10;
+
 export function solveOriginForPinAlign(
   localPinX: number,
   localPinY: number,
@@ -165,6 +171,61 @@ export function solveOriginForPinAlign(
   return {
     x: roundHalf(desiredPinX - r.x),
     y: roundHalf(desiredPinY - r.y),
+  };
+}
+
+/**
+ * Snap a component origin by at most ±(grid/2) along each axis so that the maximum number
+ * of its pins land squarely on `grid` (0.1 inch = 10 schematic units) intersections.
+ * Handles symbols whose internal origin is shifted by 5 units from their 10-mil pin pitch (e.g. J1 Type-C).
+ */
+export function snapOriginToPinGrid(
+  originX: number,
+  originY: number,
+  geom: SymbolGeometry,
+  rotation = 0,
+  mirror = false,
+  grid = SCHEMATIC_GRID,
+): { x: number; y: number; dx: number; dy: number } {
+  if (!geom.pins || geom.pins.length === 0) {
+    const sx = Math.round(originX / grid) * grid;
+    const sy = Math.round(originY / grid) * grid;
+    return { x: sx, y: sy, dx: roundHalf(sx - originX), dy: roundHalf(sy - originY) };
+  }
+
+  const worldPins = geom.pins.map((p) =>
+    transformLocalPoint(p.x, p.y, originX, originY, rotation, mirror),
+  );
+
+  const bestAxisDelta = (vals: number[]): number => {
+    const counts = new Map<number, number>();
+    for (const v of vals) {
+      const snapped = Math.round(v / grid) * grid;
+      const d = roundHalf(snapped - v);
+      counts.set(d, (counts.get(d) ?? 0) + 1);
+    }
+    let bestDelta = 0;
+    let bestCount = -1;
+    for (const [d, cnt] of counts.entries()) {
+      if (
+        cnt > bestCount ||
+        (cnt === bestCount && Math.abs(d) < Math.abs(bestDelta)) ||
+        (cnt === bestCount && Math.abs(d) === Math.abs(bestDelta) && d > bestDelta)
+      ) {
+        bestCount = cnt;
+        bestDelta = d;
+      }
+    }
+    return bestDelta;
+  };
+
+  const dx = bestAxisDelta(worldPins.map((p) => p.x));
+  const dy = bestAxisDelta(worldPins.map((p) => p.y));
+  return {
+    x: roundHalf(originX + dx),
+    y: roundHalf(originY + dy),
+    dx,
+    dy,
   };
 }
 
@@ -424,6 +485,10 @@ function parseNativeSymbolGeometry(
         rotation: rot,
         side,
         length: Number.isFinite(Number(p.length)) ? Number(p.length) : 10,
+        ...(typeof p.direction === 'string' && p.direction.trim()
+          ? { direction: p.direction.trim() }
+          : {}),
+        ...(typeof p.pinId === 'string' && p.pinId.trim() ? { pinId: p.pinId.trim() } : {}),
       };
     }),
   );
@@ -884,10 +949,19 @@ export function analyzeLayoutCollisions(
         warnings.push(
           `大器件间距偏小: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（原理图画布免费，建议拉开到 >= 120~180 以留足走线/旗标/端口空间）`,
         );
-      } else if (g.dx < 25 && g.dy < 25 && g.dist < 25) {
+      } else if (g.dx < 15 && g.dy < 15 && g.dist < 15) {
         warnings.push(
-          `器件过挤: ${a.ref} 与 ${b.ref} 间距仅 ${Math.round(g.dist)}（建议拉开到 >= 35~50 防阻值字与旗标叠字）`,
+          `器件偏挤: ${a.ref} 与 ${b.ref} 间距仅 ${Math.round(g.dist)}（建议拉开到 >= 20~40 防阻值字与旗标叠字）`,
         );
+      } else if (a.pinCount === 2 && b.pinCount === 2 && g.dy === 0) {
+        const aVert = a.fullBBox.maxY - a.fullBBox.minY > a.fullBBox.maxX - a.fullBBox.minX;
+        const bVert = b.fullBBox.maxY - b.fullBBox.minY > b.fullBBox.maxX - b.fullBBox.minX;
+        const centerDx = Math.abs(a.x - b.x);
+        if (aVert && bVert && centerDx < 45) {
+          warnings.push(
+            `并排竖直阻容/二极管间距过窄: ${a.ref} 与 ${b.ref} 水平中心距仅 ${Math.round(centerDx)}（左侧器件的位号/参数标注会叠撞右侧器件，建议水平中心距 >= 50~60）`,
+          );
+        }
       }
     }
   }
@@ -935,7 +1009,10 @@ export function analyzeLayoutCollisions(
 
 /**
  * Hard pre-placement collision check (dry-run before mutating the EasyEDA canvas).
- * Blocks severe overlaps, pin-zone collisions, IC face-to-face crowding (< 60), and title-block invasions.
+ * Blocks only genuine hard collisions (body overlap, interior pin-zone intersection,
+ * glued <10 gap next to >=6-pin ICs or nose-to-nose passives, severe >=6-pin IC crowding <45,
+ * and title-block / true sheet-border invasions). Moderate tightness is left to soft layout_warnings
+ * so script agents don't burn retries on harmless 10~20 unit spacing (e.g. voltage dividers or gate resistors).
  */
 export function checkHardPlacementCollisions(
   existingObstacles: PlacedObstacle[],
@@ -953,36 +1030,37 @@ export function checkHardPlacementCollisions(
     }
     if (bboxesOverlap(a.fullBBox, b.fullBBox, true)) {
       blockers.push(
-        `引脚区重叠: ${a.ref} 与 ${b.ref} 引脚外框相交，请至少拉开 40~80 单位`,
+        `引脚区重叠: ${a.ref} 与 ${b.ref} 引脚外框交叉重叠，请适当拉开间距`,
       );
       return;
     }
     const g = bboxGap(a.fullBBox, b.fullBBox);
-    if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 95) {
+    if (a.pinCount >= 6 && b.pinCount >= 6 && g.dist < 45) {
       blockers.push(
-        `大器件贴脸: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（原理图画布免费，大器件间距至少需 >= 120~180 以留足走线与旗标空间！）`,
+        `大器件贴脸: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（两颗多引脚 IC 间距过近，请至少拉开到 >= 50~100）`,
       );
       return;
     }
-    if ((a.pinCount >= 3 || b.pinCount >= 3) && g.dist < 20) {
+    // Only hard-block when glued (< 10 units) right onto a real >=6-pin IC (do NOT block 3-pin MOSFET/BJT/pots or >=10 unit decoupling caps!)
+    if ((a.pinCount >= 6 || b.pinCount >= 6) && g.dist < 10) {
       blockers.push(
-        `器件贴靠IC过近: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（易与引脚旗标/导线撞车，请至少拉开到 >= 35~60）`,
+        `器件贴靠IC过近: ${a.ref} 与 ${b.ref} 外缘净空仅 ${Math.round(g.dist)}（几乎零间隙，请至少拉开到 >= 15~30）`,
       );
       return;
     }
-    // Block 2-pin passives stacked nose-to-nose along their pin-exit axis with no room for flags/wires
+    // Block 2-pin passives only when practically glued (< 10 units, no room for even a 1-grid wire)
     if (a.pinCount === 2 && b.pinCount === 2) {
       const aVert = a.fullBBox.maxY - a.fullBBox.minY > a.fullBBox.maxX - a.fullBBox.minX;
       const bVert = b.fullBBox.maxY - b.fullBBox.minY > b.fullBBox.maxX - b.fullBBox.minX;
-      if (aVert && bVert && g.dx === 0 && g.dy < 30) {
+      if (aVert && bVert && g.dx === 0 && g.dy < 10) {
         blockers.push(
-          `纵向阻容顶头过挤: ${a.ref} 与 ${b.ref} 上下引脚净空仅 ${Math.round(g.dy)}（无空间放电源/地符号，请上下拉开 >= 50 或改横向并排）`,
+          `纵向阻容顶头过挤: ${a.ref} 与 ${b.ref} 上下引脚净空仅 ${Math.round(g.dy)}（不足 1 格无法出线，请上下至少拉开 >= 15~20）`,
         );
         return;
       }
-      if (!aVert && !bVert && g.dy === 0 && g.dx < 30) {
+      if (!aVert && !bVert && g.dy === 0 && g.dx < 10) {
         blockers.push(
-          `横向阻容顶头过挤: ${a.ref} 与 ${b.ref} 左右引脚净空仅 ${Math.round(g.dx)}（无空间放导线/旗标，请左右拉开 >= 50）`,
+          `横向阻容顶头过挤: ${a.ref} 与 ${b.ref} 左右引脚净空仅 ${Math.round(g.dx)}（不足 1 格无法出线，请左右至少拉开 >= 15~20）`,
         );
         return;
       }
@@ -1002,7 +1080,7 @@ export function checkHardPlacementCollisions(
     }
   }
 
-  // Title block invasion & sheet edge margin checks
+  // Title block invasion & sheet edge margin checks (allow up to 5-unit margin inside drawable_bbox)
   const tb = safeArea.title_block_bbox;
   const db = safeArea.drawable_bbox;
   if (safeArea.has_sheet) {
@@ -1013,13 +1091,13 @@ export function checkHardPlacementCollisions(
         );
       } else if (
         db &&
-        (prop.fullBBox.minX < db.minX + 15 ||
-          prop.fullBBox.maxX > db.maxX - 15 ||
-          prop.fullBBox.minY < db.minY + 15 ||
-          prop.fullBBox.maxY > db.maxY - 15)
+        (prop.fullBBox.minX < db.minX + 5 ||
+          prop.fullBBox.maxX > db.maxX - 5 ||
+          prop.fullBBox.minY < db.minY + 5 ||
+          prop.fullBBox.maxY > db.maxY - 5)
       ) {
         blockers.push(
-          `贴边越界: ${prop.ref} 引脚外框 [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 过近或超出 ${safeArea.page_size ?? 'A4'} 图框边缘（需保留 >= 15 留白供外引旗标/端口，安全区 [${db.minX + 15}..${db.maxX - 15}, ${db.minY + 15}..${db.maxY - 15}]）`,
+          `贴边越界: ${prop.ref} 引脚外框 [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 超出 ${safeArea.page_size ?? 'A4'} 图框安全边界 [${db.minX + 5}..${db.maxX - 5}, ${db.minY + 5}..${db.maxY - 5}]`,
         );
       }
     }
@@ -1115,7 +1193,7 @@ export interface RouteEndpoint {
   hasPinDirection: boolean;
 }
 
-function segmentIntersectsRect(a: Point2D, b: Point2D, r: BBox): boolean {
+export function segmentIntersectsRect(a: Point2D, b: Point2D, r: BBox): boolean {
   // Orthogonal or general AABB intersection
   const minX = Math.min(a.x, b.x);
   const maxX = Math.max(a.x, b.x);
@@ -1279,12 +1357,21 @@ function scorePolyline(
 
   let cost = 0;
 
-  // Check initial departure direction from p1 and final arrival into p2
+  // Check initial departure direction from p1 and final arrival into p2:
+  // Wires MUST leave/enter along the pin's outward direction first (>= 10 units when turning)
+  // rather than bending 90 degrees directly at the pin tip or plunging backwards into the body!
+  const hasBend = clean.length > 2;
   if (p1.hasPinDirection) {
     const v1 = dirVectorFromRotation(p1.rotation);
     const step1 = { x: clean[1].x - clean[0].x, y: clean[1].y - clean[0].y };
     const dot1 = step1.x * v1.dx + step1.y * v1.dy;
-    if (dot1 < -0.01) cost += 6000; // immediately plunges backwards into component body!
+    if (dot1 < -0.01) {
+      cost += 6000; // immediately plunges backwards into component body!
+    } else if (dot1 <= 0.01) {
+      cost += 2500; // 90-degree bend right at the pin tip — forbid!
+    } else if (hasBend && dot1 < 9.5) {
+      cost += 800; // too short a lead-out stub before turning
+    }
   }
   if (p2.hasPinDirection) {
     const v2 = dirVectorFromRotation(p2.rotation);
@@ -1293,7 +1380,13 @@ function scorePolyline(
     // Direction from p2 going outward along the wire back to prev should align with v2
     const step2 = { x: prev.x - last.x, y: prev.y - last.y };
     const dot2 = step2.x * v2.dx + step2.y * v2.dy;
-    if (dot2 < -0.01) cost += 6000;
+    if (dot2 < -0.01) {
+      cost += 6000;
+    } else if (dot2 <= 0.01) {
+      cost += 2500; // 90-degree bend right at the pin tip — forbid!
+    } else if (hasBend && dot2 < 9.5) {
+      cost += 800;
+    }
   }
 
   let totalLen = 0;
@@ -1306,6 +1399,24 @@ function scorePolyline(
     totalLen += dx + dy;
     if (dy <= 0.5 && dx > maxHorizLen) {
       maxHorizLen = dx;
+    }
+
+    // Forbid 180-degree immediate reversal / dead hair-spike!
+    if (i > 0) {
+      const prevA = clean[i - 1];
+      const vPrevX = a.x - prevA.x;
+      const vPrevY = a.y - prevA.y;
+      const vCurX = b.x - a.x;
+      const vCurY = b.y - a.y;
+      if (vPrevX * vCurX + vPrevY * vCurY < -0.01) {
+        cost += 120000;
+      }
+    }
+    // Forbid self-overlap with earlier segments in the same polyline
+    for (let j = 0; j < i - 1; j++) {
+      if (segmentsCollinearOverlap(a, b, clean[j], clean[j + 1], 0.5)) {
+        cost += 120000;
+      }
     }
 
     // Penalize passing through component bodies
@@ -1340,9 +1451,726 @@ function scorePolyline(
   return cost;
 }
 
+// ============================================================================
+// 0.1-inch (10-unit) Integer 2D Grid Directional A* Router
+// ============================================================================
+
+const DIR_DX = [1, 0, -1, 0] as const; // 0:RIGHT, 1:UP, 2:LEFT, 3:DOWN
+const DIR_DY = [0, 1, 0, -1] as const;
+const DIR_OPP = [2, 3, 0, 1] as const;
+
+const CELL_BLOCKED = 1;
+const CELL_AVOID_H = 2;
+const CELL_AVOID_V = 4;
+const CELL_AVOID_VERTEX = 8;
+const CELL_NEAR_WIRE = 16;
+const CELL_TEXT_SOFT = 32;
+const CELL_TRUNK_GOAL = 64;
+
+function dirIndexFromVector(dx: number, dy: number): number {
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? 0 : 2;
+  }
+  return dy >= 0 ? 1 : 3;
+}
+
+function isOnGrid(val: number, grid = SCHEMATIC_GRID): boolean {
+  return Math.abs(val - Math.round(val / grid) * grid) < 0.05;
+}
+
+interface GridPinAdapter {
+  gx: number;
+  gy: number;
+  /** Direction entering the grid (from p outward) for start, or direction arriving from grid into p for goal */
+  dir: number; // -1 if unconstrained (bare coordinate point)
+  /** World-space stub points from pin p to grid cell (gx*10, gy*10), inclusive of both */
+  stubToGrid: Point2D[];
+  extraCost: number;
+}
+
+function buildPinGridAdapters(
+  ep: RouteEndpoint,
+  other: Point2D,
+  bodyObstacles: BBox[],
+  forbiddenPins: Point2D[],
+  avoidWireSegments: Array<[Point2D, Point2D]>,
+  grid = SCHEMATIC_GRID,
+): GridPinAdapter[] {
+  const out: GridPinAdapter[] = [];
+  const checkStubPenalty = (stub: Point2D[]): number => {
+    let pen = 0;
+    for (let i = 0; i < stub.length - 1; i++) {
+      const a = stub[i];
+      const b = stub[i + 1];
+      if (Math.hypot(a.x - b.x, a.y - b.y) < 0.01) continue;
+      for (const obs of bodyObstacles) {
+        if (segmentIntersectsRect(a, b, obs)) pen += 12000;
+      }
+      for (const fp of forbiddenPins) {
+        if (pointOnSegment(fp, a, b, 0.5)) pen += 100000;
+      }
+      for (const [wa, wb] of avoidWireSegments) {
+        if (segmentsFormUnintendedJunction(a, b, wa, wb)) pen += 80000;
+      }
+    }
+    return pen;
+  };
+
+  if (!ep.hasPinDirection) {
+    // Bare coordinate point: attach to nearest 10-grid cell(s)
+    const gxs = isOnGrid(ep.x, grid)
+      ? [Math.round(ep.x / grid)]
+      : [Math.floor(ep.x / grid), Math.ceil(ep.x / grid)];
+    const gys = isOnGrid(ep.y, grid)
+      ? [Math.round(ep.y / grid)]
+      : [Math.floor(ep.y / grid), Math.ceil(ep.y / grid)];
+    for (const gx of gxs) {
+      for (const gy of gys) {
+        const gp = { x: gx * grid, y: gy * grid };
+        const stub =
+          Math.abs(gp.x - ep.x) < 0.01 || Math.abs(gp.y - ep.y) < 0.01
+            ? [ep, gp]
+            : [ep, { x: gp.x, y: ep.y }, gp];
+        out.push({
+          gx,
+          gy,
+          dir: -1,
+          stubToGrid: simplifyPolyline(stub),
+          extraCost: checkStubPenalty(stub) + Math.abs(gp.x - ep.x) + Math.abs(gp.y - ep.y),
+        });
+      }
+    }
+    return out;
+  }
+
+  const v = dirVectorFromRotation(ep.rotation);
+  const vDir = dirIndexFromVector(v.dx, v.dy);
+  // Step outward by at least 1 grid (10 units); also add a 2-grid lead option if 1-grid cell is blocked
+  const leads = [grid - 0.01, grid * 2 - 0.01];
+  const seen = new Set<string>();
+
+  for (let li = 0; li < leads.length; li++) {
+    const minLead = leads[li];
+    if (Math.abs(v.dx) > 0.5) {
+      const gx = v.dx > 0 ? Math.ceil((ep.x + minLead) / grid) : Math.floor((ep.x - minLead) / grid);
+      const tx = gx * grid;
+      const gys = isOnGrid(ep.y, grid)
+        ? [Math.round(ep.y / grid)]
+        : [Math.floor(ep.y / grid), Math.ceil(ep.y / grid)];
+      // Sort off-grid perpendicular choices so the side toward `other` is tried first
+      gys.sort((a, b) => Math.abs(a * grid - other.y) - Math.abs(b * grid - other.y));
+      for (const gy of gys) {
+        const key = `${gx},${gy}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const gp = { x: tx, y: gy * grid };
+        // Always leave straight outward along v to (tx, ep.y) FIRST, then step onto grid Y if ep.y was off-grid
+        const stub = simplifyPolyline(
+          Math.abs(gp.y - ep.y) < 0.01 ? [ep, gp] : [ep, { x: tx, y: ep.y }, gp],
+        );
+        const offAxisPen = Math.abs(gp.y - ep.y) < 0.01 ? 0 : 12;
+        out.push({
+          gx,
+          gy,
+          dir: vDir,
+          stubToGrid: stub,
+          extraCost: checkStubPenalty(stub) + Math.abs(tx - ep.x) + offAxisPen + li * 8,
+        });
+      }
+    } else {
+      const gy = v.dy > 0 ? Math.ceil((ep.y + minLead) / grid) : Math.floor((ep.y - minLead) / grid);
+      const ty = gy * grid;
+      const gxs = isOnGrid(ep.x, grid)
+        ? [Math.round(ep.x / grid)]
+        : [Math.floor(ep.x / grid), Math.ceil(ep.x / grid)];
+      gxs.sort((a, b) => Math.abs(a * grid - other.x) - Math.abs(b * grid - other.x));
+      for (const gx of gxs) {
+        const key = `${gx},${gy}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const gp = { x: gx * grid, y: ty };
+        const stub = simplifyPolyline(
+          Math.abs(gp.x - ep.x) < 0.01 ? [ep, gp] : [ep, { x: ep.x, y: ty }, gp],
+        );
+        const offAxisPen = Math.abs(gp.x - ep.x) < 0.01 ? 0 : 12;
+        out.push({
+          gx,
+          gy,
+          dir: vDir,
+          stubToGrid: stub,
+          extraCost: checkStubPenalty(stub) + Math.abs(ty - ep.y) + offAxisPen + li * 8,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+class MinHeap {
+  private keys: number[] = [];
+  private vals: number[] = [];
+  get size(): number {
+    return this.keys.length;
+  }
+  push(key: number, val: number): void {
+    const keys = this.keys;
+    const vals = this.vals;
+    let i = keys.length;
+    keys.push(key);
+    vals.push(val);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (vals[p] <= vals[i]) break;
+      const tk = keys[p]; keys[p] = keys[i]; keys[i] = tk;
+      const tv = vals[p]; vals[p] = vals[i]; vals[i] = tv;
+      i = p;
+    }
+  }
+  pop(): number {
+    const keys = this.keys;
+    const vals = this.vals;
+    const top = keys[0];
+    const lastK = keys.pop()!;
+    const lastV = vals.pop()!;
+    if (keys.length > 0) {
+      keys[0] = lastK;
+      vals[0] = lastV;
+      let i = 0;
+      const n = keys.length;
+      while (true) {
+        let best = i;
+        const l = (i << 1) + 1;
+        const r = l + 1;
+        if (l < n && vals[l] < vals[best]) best = l;
+        if (r < n && vals[r] < vals[best]) best = r;
+        if (best === i) break;
+        const tk = keys[i]; keys[i] = keys[best]; keys[best] = tk;
+        const tv = vals[i]; vals[i] = vals[best]; vals[best] = tv;
+        i = best;
+      }
+    }
+    return top;
+  }
+}
+
+function runGridAStar(
+  p1: RouteEndpoint,
+  p2: RouteEndpoint,
+  options: {
+    bodyObstacles: BBox[];
+    forbiddenPins: Point2D[];
+    avoidWireSegments: Array<[Point2D, Point2D]>;
+    targetTrunkSegments: Array<[Point2D, Point2D]>;
+    softPenaltyBoxes: BBox[];
+    preferHorizontalForLabelWidth: number;
+    strictObstacles: boolean;
+  },
+): Point2D[] | null {
+  const GRID = SCHEMATIC_GRID;
+  const {
+    bodyObstacles,
+    forbiddenPins,
+    avoidWireSegments,
+    targetTrunkSegments,
+    softPenaltyBoxes,
+    preferHorizontalForLabelWidth,
+    strictObstacles,
+  } = options;
+
+  const starts = buildPinGridAdapters(p1, p2, bodyObstacles, forbiddenPins, avoidWireSegments, GRID);
+  const goals = buildPinGridAdapters(p2, p1, bodyObstacles, forbiddenPins, avoidWireSegments, GRID);
+  if (starts.length === 0 || goals.length === 0) return null;
+
+  // Determine bounded integer grid window
+  let minWx = Math.min(p1.x, p2.x);
+  let maxWx = Math.max(p1.x, p2.x);
+  let minWy = Math.min(p1.y, p2.y);
+  let maxWy = Math.max(p1.y, p2.y);
+  for (const s of starts) {
+    minWx = Math.min(minWx, s.gx * GRID);
+    maxWx = Math.max(maxWx, s.gx * GRID);
+    minWy = Math.min(minWy, s.gy * GRID);
+    maxWy = Math.max(maxWy, s.gy * GRID);
+  }
+  for (const g of goals) {
+    minWx = Math.min(minWx, g.gx * GRID);
+    maxWx = Math.max(maxWx, g.gx * GRID);
+    minWy = Math.min(minWy, g.gy * GRID);
+    maxWy = Math.max(maxWy, g.gy * GRID);
+  }
+
+  // Include nearby target trunk segments in window
+  const trunkLimitSpan = Math.hypot(p2.x - p1.x, p2.y - p1.y) + 250;
+  const relevantTrunks: Array<[Point2D, Point2D]> = [];
+  for (const [ta, tb] of targetTrunkSegments) {
+    const segDist = Math.min(
+      Math.hypot(ta.x - p1.x, ta.y - p1.y),
+      Math.hypot(tb.x - p1.x, tb.y - p1.y),
+      Math.hypot((ta.x + tb.x) / 2 - p1.x, (ta.y + tb.y) / 2 - p1.y),
+    );
+    if (segDist <= trunkLimitSpan) {
+      relevantTrunks.push([ta, tb]);
+      minWx = Math.min(minWx, ta.x, tb.x);
+      maxWx = Math.max(maxWx, ta.x, tb.x);
+      minWy = Math.min(minWy, ta.y, tb.y);
+      maxWy = Math.max(maxWy, ta.y, tb.y);
+    }
+  }
+
+  // Expand window around relevant blocking obstacles
+  const spanBox: BBox = {
+    minX: minWx - 80,
+    minY: minWy - 80,
+    maxX: maxWx + 80,
+    maxY: maxWy + 80,
+  };
+  for (const obs of bodyObstacles) {
+    if (bboxesOverlap(obs, spanBox, false)) {
+      minWx = Math.min(minWx, obs.minX - 40);
+      maxWx = Math.max(maxWx, obs.maxX + 40);
+      minWy = Math.min(minWy, obs.minY - 40);
+      maxWy = Math.max(maxWy, obs.maxY + 40);
+    }
+  }
+
+  const MARGIN = 12; // 120 units margin around span
+  let minGx = Math.floor(minWx / GRID) - MARGIN;
+  let maxGx = Math.ceil(maxWx / GRID) + MARGIN;
+  let minGy = Math.floor(minWy / GRID) - MARGIN;
+  let maxGy = Math.ceil(maxWy / GRID) + MARGIN;
+
+  // Cap grid size so extreme cross-sheet routes stay sub-5ms
+  const MAX_DIM = 220;
+  if (maxGx - minGx + 1 > MAX_DIM) {
+    const mid = Math.round((p1.x + p2.x) / (2 * GRID));
+    minGx = Math.min(minGx, mid - MAX_DIM / 2);
+    maxGx = minGx + MAX_DIM - 1;
+  }
+  if (maxGy - minGy + 1 > MAX_DIM) {
+    const mid = Math.round((p1.y + p2.y) / (2 * GRID));
+    minGy = Math.min(minGy, mid - MAX_DIM / 2);
+    maxGy = minGy + MAX_DIM - 1;
+  }
+
+  const W = maxGx - minGx + 1;
+  const H = maxGy - minGy + 1;
+  if (W <= 0 || H <= 0 || W * H > 60000) return null;
+
+  const flags = new Uint8Array(W * H);
+  const inBounds = (gx: number, gy: number) => gx >= minGx && gx <= maxGx && gy >= minGy && gy <= maxGy;
+  const cellIdx = (gx: number, gy: number) => (gy - minGy) * W + (gx - minGx);
+
+  // 1. Rasterize component body obstacles onto 0.1-inch grid (strict interior + edge clearance 1 unit)
+  for (const obs of bodyObstacles) {
+    const gx0 = Math.max(minGx, Math.floor((obs.minX + 0.01) / GRID));
+    const gx1 = Math.min(maxGx, Math.ceil((obs.maxX - 0.01) / GRID));
+    const gy0 = Math.max(minGy, Math.floor((obs.minY + 0.01) / GRID));
+    const gy1 = Math.min(maxGy, Math.ceil((obs.maxY - 0.01) / GRID));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const wy = gy * GRID;
+      if (wy <= obs.minY || wy >= obs.maxY) continue;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const wx = gx * GRID;
+        if (wx <= obs.minX || wx >= obs.maxX) continue;
+        flags[cellIdx(gx, gy)] |= CELL_BLOCKED;
+      }
+    }
+  }
+
+  // 2. Rasterize forbidden pins (unrelated pins — NEVER touch!)
+  for (const fp of forbiddenPins) {
+    const gx0 = Math.max(minGx, Math.floor((fp.x - 1) / GRID));
+    const gx1 = Math.min(maxGx, Math.ceil((fp.x + 1) / GRID));
+    const gy0 = Math.max(minGy, Math.floor((fp.y - 1) / GRID));
+    const gy1 = Math.min(maxGy, Math.ceil((fp.y + 1) / GRID));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        if (Math.hypot(gx * GRID - fp.x, gy * GRID - fp.y) <= 5.5) {
+          flags[cellIdx(gx, gy)] |= CELL_BLOCKED;
+        }
+      }
+    }
+  }
+
+  // Also prevent intermediate traversal from looping back over p1 or p2's own pin tip
+  if (p1.hasPinDirection && isOnGrid(p1.x, GRID) && isOnGrid(p1.y, GRID)) {
+    const px = Math.round(p1.x / GRID);
+    const py = Math.round(p1.y / GRID);
+    if (inBounds(px, py)) flags[cellIdx(px, py)] |= CELL_BLOCKED;
+  }
+  if (p2.hasPinDirection && isOnGrid(p2.x, GRID) && isOnGrid(p2.y, GRID)) {
+    const px = Math.round(p2.x / GRID);
+    const py = Math.round(p2.y / GRID);
+    if (inBounds(px, py)) flags[cellIdx(px, py)] |= CELL_BLOCKED;
+  }
+
+  // 3. Rasterize foreign wires (avoid collinear overlap & T-junctions; allow clean perpendicular X-crossings!)
+  // Also keep track of off-grid foreign segments for edge crossing checks
+  const offGridAvoid: Array<[Point2D, Point2D]> = [];
+  for (const [wa, wb] of avoidWireSegments) {
+    const isH = Math.abs(wa.y - wb.y) <= 0.5;
+    const isV = Math.abs(wa.x - wb.x) <= 0.5;
+    if (isH) {
+      const gy = Math.round(wa.y / GRID);
+      if (Math.abs(wa.y - gy * GRID) <= 2.5) {
+        const gx0 = Math.max(minGx, Math.floor(Math.min(wa.x, wb.x) / GRID));
+        const gx1 = Math.min(maxGx, Math.ceil(Math.max(wa.x, wb.x) / GRID));
+        if (gy >= minGy && gy <= maxGy) {
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const idx = cellIdx(gx, gy);
+            flags[idx] |= CELL_AVOID_H;
+            if (Math.abs(gx * GRID - wa.x) <= 2.5 || Math.abs(gx * GRID - wb.x) <= 2.5) {
+              flags[idx] |= CELL_AVOID_VERTEX;
+            }
+            if (gy - 1 >= minGy) flags[cellIdx(gx, gy - 1)] |= CELL_NEAR_WIRE;
+            if (gy + 1 <= maxGy) flags[cellIdx(gx, gy + 1)] |= CELL_NEAR_WIRE;
+          }
+        }
+      } else {
+        offGridAvoid.push([wa, wb]);
+      }
+    } else if (isV) {
+      const gx = Math.round(wa.x / GRID);
+      if (Math.abs(wa.x - gx * GRID) <= 2.5) {
+        const gy0 = Math.max(minGy, Math.floor(Math.min(wa.y, wb.y) / GRID));
+        const gy1 = Math.min(maxGy, Math.ceil(Math.max(wa.y, wb.y) / GRID));
+        if (gx >= minGx && gx <= maxGx) {
+          for (let gy = gy0; gy <= gy1; gy++) {
+            const idx = cellIdx(gx, gy);
+            flags[idx] |= CELL_AVOID_V;
+            if (Math.abs(gy * GRID - wa.y) <= 2.5 || Math.abs(gy * GRID - wb.y) <= 2.5) {
+              flags[idx] |= CELL_AVOID_VERTEX;
+            }
+            if (gx - 1 >= minGx) flags[cellIdx(gx - 1, gy)] |= CELL_NEAR_WIRE;
+            if (gx + 1 <= maxGx) flags[cellIdx(gx + 1, gy)] |= CELL_NEAR_WIRE;
+          }
+        }
+      } else {
+        offGridAvoid.push([wa, wb]);
+      }
+    } else {
+      offGridAvoid.push([wa, wb]);
+    }
+  }
+
+  // 4. Rasterize soft text / label penalty boxes
+  for (const sb of softPenaltyBoxes) {
+    const gx0 = Math.max(minGx, Math.floor(sb.minX / GRID));
+    const gx1 = Math.min(maxGx, Math.ceil(sb.maxX / GRID));
+    const gy0 = Math.max(minGy, Math.floor(sb.minY / GRID));
+    const gy1 = Math.min(maxGy, Math.ceil(sb.maxY / GRID));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        flags[cellIdx(gx, gy)] |= CELL_TEXT_SOFT;
+      }
+    }
+  }
+
+  // 5. Rasterize same-net target trunk grid cells (Multi-target T-junction tap!)
+  // Store exact world tap point for each trunk cell and slightly penalize tapping within 10 units of a pin tip
+  // so T-junctions naturally attach to the main rail (e.g. y=530) rather than choking a pin's 10-unit lead-out stub!
+  const trunkGoalPoints = new Map<number, { pt: Point2D; tapPenalty: number }>();
+  const allKnownPins = [...forbiddenPins, p1, p2];
+  const registerTrunkCell = (gx: number, gy: number) => {
+    const idx = cellIdx(gx, gy);
+    if ((flags[idx] & (CELL_BLOCKED | CELL_AVOID_VERTEX | CELL_AVOID_H | CELL_AVOID_V)) !== 0) return;
+    const wx = gx * GRID;
+    const wy = gy * GRID;
+    const nearPin = allKnownPins.some((pin) => Math.hypot(wx - pin.x, wy - pin.y) <= GRID + 0.5);
+    const tapPenalty = nearPin ? 25 : -15;
+    const prev = trunkGoalPoints.get(idx);
+    if (!prev || tapPenalty < prev.tapPenalty) {
+      flags[idx] |= CELL_TRUNK_GOAL;
+      trunkGoalPoints.set(idx, { pt: { x: wx, y: wy }, tapPenalty });
+    }
+  };
+  for (const [ta, tb] of relevantTrunks) {
+    const isH = Math.abs(ta.y - tb.y) <= 0.5;
+    const isV = Math.abs(ta.x - tb.x) <= 0.5;
+    if (isH && isOnGrid(ta.y, GRID)) {
+      const gy = Math.round(ta.y / GRID);
+      const gx0 = Math.max(minGx, Math.ceil(Math.min(ta.x, tb.x) / GRID));
+      const gx1 = Math.min(maxGx, Math.floor(Math.max(ta.x, tb.x) / GRID));
+      if (gy >= minGy && gy <= maxGy) {
+        for (let gx = gx0; gx <= gx1; gx++) registerTrunkCell(gx, gy);
+      }
+    } else if (isV && isOnGrid(ta.x, GRID)) {
+      const gx = Math.round(ta.x / GRID);
+      const gy0 = Math.max(minGy, Math.ceil(Math.min(ta.y, tb.y) / GRID));
+      const gy1 = Math.min(maxGy, Math.floor(Math.max(ta.y, tb.y) / GRID));
+      if (gx >= minGx && gx <= maxGx) {
+        for (let gy = gy0; gy <= gy1; gy++) registerTrunkCell(gx, gy);
+      }
+    }
+  }
+
+  // Build lookup map of p2 pin-entry goal adapters by cell index
+  const pinGoalMap = new Map<number, GridPinAdapter[]>();
+  for (const g of goals) {
+    if (!inBounds(g.gx, g.gy)) continue;
+    const idx = cellIdx(g.gx, g.gy);
+    const list = pinGoalMap.get(idx) ?? [];
+    list.push(g);
+    pinGoalMap.set(idx, list);
+  }
+
+  // Compute heuristic target bounding box (min Manhattan distance to any goal cell)
+  let hMinGx = goals[0].gx;
+  let hMaxGx = goals[0].gx;
+  let hMinGy = goals[0].gy;
+  let hMaxGy = goals[0].gy;
+  for (const g of goals) {
+    hMinGx = Math.min(hMinGx, g.gx);
+    hMaxGx = Math.max(hMaxGx, g.gx);
+    hMinGy = Math.min(hMinGy, g.gy);
+    hMaxGy = Math.max(hMaxGy, g.gy);
+  }
+  for (const idx of trunkGoalPoints.keys()) {
+    const gx = (idx % W) + minGx;
+    const gy = Math.floor(idx / W) + minGy;
+    hMinGx = Math.min(hMinGx, gx);
+    hMaxGx = Math.max(hMaxGx, gx);
+    hMinGy = Math.min(hMinGy, gy);
+    hMaxGy = Math.max(hMaxGy, gy);
+  }
+  const heuristic = (gx: number, gy: number): number => {
+    const dx = gx < hMinGx ? hMinGx - gx : gx > hMaxGx ? gx - hMaxGx : 0;
+    const dy = gy < hMinGy ? hMinGy - gy : gy > hMaxGy ? gy - hMaxGy : 0;
+    return (dx + dy) * 9.5;
+  };
+
+  // Directional state space: state = cellIdx * 4 + dir
+  const totalStates = W * H * 4;
+  const gScore = new Float32Array(totalStates);
+  gScore.fill(Infinity);
+  const parentState = new Int32Array(totalStates);
+  parentState.fill(-1);
+  const startAdapterForState = new Map<number, GridPinAdapter>();
+
+  const heap = new MinHeap();
+  const STEP_H = preferHorizontalForLabelWidth > 0 ? 9.5 : 10;
+  const STEP_V = preferHorizontalForLabelWidth > 0 ? 10.5 : 10;
+  const BEND_COST = 45;
+  const CROSS_COST = 35;
+  const NEAR_WIRE_COST = 4;
+  const TEXT_SOFT_COST = 18;
+
+  for (const s of starts) {
+    if (!inBounds(s.gx, s.gy)) continue;
+    const idx = cellIdx(s.gx, s.gy);
+    const cf = flags[idx];
+    if (strictObstacles && (cf & (CELL_BLOCKED | CELL_AVOID_VERTEX)) !== 0) continue;
+    const initDirs = s.dir >= 0 ? [s.dir] : [0, 1, 2, 3];
+    for (const d of initDirs) {
+      // Cannot start collinearly on a foreign wire
+      if (strictObstacles) {
+        if ((d === 0 || d === 2) && (cf & CELL_AVOID_H) !== 0) continue;
+        if ((d === 1 || d === 3) && (cf & CELL_AVOID_V) !== 0) continue;
+      }
+      const st = (idx << 2) | d;
+      const baseCost = s.extraCost + ((cf & CELL_BLOCKED) ? 12000 : 0);
+      if (baseCost < gScore[st]) {
+        gScore[st] = baseCost;
+        parentState[st] = -2; // sentinel for start state
+        startAdapterForState.set(st, s);
+        heap.push(st, baseCost + heuristic(s.gx, s.gy));
+      }
+    }
+  }
+
+  let bestFinishCost = Infinity;
+  let bestFinishState = -1;
+  let bestFinishGoal: GridPinAdapter | null = null;
+  let bestFinishTrunkPoint: Point2D | null = null;
+
+  const MAX_POP = 35000;
+  let pops = 0;
+
+  while (heap.size > 0 && pops < MAX_POP) {
+    const st = heap.pop();
+    pops++;
+    const curG = gScore[st];
+    if (curG >= bestFinishCost) break;
+
+    const dir = st & 3;
+    const idx = st >> 2;
+    const gx = (idx % W) + minGx;
+    const gy = Math.floor(idx / W) + minGy;
+    const cf = flags[idx];
+
+    // Check 1: Did we reach a same-net target trunk cell? (Semi-way T-junction tap!)
+    if ((cf & CELL_TRUNK_GOAL) !== 0) {
+      const trunkInfo = trunkGoalPoints.get(idx)!;
+      const tapPt = trunkInfo.pt;
+      // Only allow trunk tap if this isn't an empty 0-length overlap on p1 itself
+      if (Math.hypot(tapPt.x - p1.x, tapPt.y - p1.y) > 0.5) {
+        const finishCost = curG + trunkInfo.tapPenalty;
+        if (finishCost < bestFinishCost) {
+          bestFinishCost = finishCost;
+          bestFinishState = st;
+          bestFinishGoal = null;
+          bestFinishTrunkPoint = tapPt;
+        }
+      }
+    }
+
+    // Check 2: Did we reach a direct p2 pin-entry goal adapter?
+    const goalAdapters = pinGoalMap.get(idx);
+    if (goalAdapters) {
+      for (const ga of goalAdapters) {
+        let turnCost = 0;
+        if (ga.dir >= 0) {
+          // Final segment goes from entry2 -> p2 in direction opposite(ga.dir)
+          const finalDir = DIR_OPP[ga.dir];
+          // FORBID 180-degree reversal at entry2 (curDir === ga.dir means we walked out of p2's direction and would bounce back!)
+          if (dir === ga.dir) continue;
+          if (dir !== finalDir) turnCost = BEND_COST;
+        }
+        const finishCost = curG + turnCost + ga.extraCost;
+        if (finishCost < bestFinishCost) {
+          bestFinishCost = finishCost;
+          bestFinishState = st;
+          bestFinishGoal = ga;
+          bestFinishTrunkPoint = null;
+        }
+      }
+    }
+
+    // Expand neighbors: straight, turn left, turn right (NEVER 180-degree backtrack!)
+    for (let nd = 0; nd < 4; nd++) {
+      if (nd === DIR_OPP[dir]) continue;
+
+      const isTurn = nd !== dir;
+      // Cannot make a 90-degree turn ON TOP OF a foreign wire cell (that creates a T-junction/corner short!)
+      if (isTurn && (cf & (CELL_AVOID_H | CELL_AVOID_V | CELL_AVOID_VERTEX)) !== 0) {
+        if (strictObstacles) continue;
+      }
+
+      const ngx = gx + DIR_DX[nd];
+      const ngy = gy + DIR_DY[nd];
+      if (!inBounds(ngx, ngy)) continue;
+
+      const nIdx = cellIdx(ngx, ngy);
+      const nf = flags[nIdx];
+      const isHorizStep = nd === 0 || nd === 2;
+
+      let stepCost = isHorizStep ? STEP_H : STEP_V;
+      if (isTurn) stepCost += BEND_COST;
+
+      if ((nf & CELL_BLOCKED) !== 0) {
+        if (strictObstacles) continue;
+        stepCost += 12000;
+      }
+      if ((nf & CELL_AVOID_VERTEX) !== 0) {
+        if (strictObstacles) continue;
+        stepCost += 80000;
+      }
+      if (isHorizStep && (nf & CELL_AVOID_H) !== 0) {
+        if (strictObstacles) continue;
+        stepCost += 80000;
+      }
+      if (!isHorizStep && (nf & CELL_AVOID_V) !== 0) {
+        if (strictObstacles) continue;
+        stepCost += 80000;
+      }
+      // Clean perpendicular X-crossing over an on-grid foreign wire
+      if ((isHorizStep && (nf & CELL_AVOID_V) !== 0) || (!isHorizStep && (nf & CELL_AVOID_H) !== 0)) {
+        stepCost += CROSS_COST;
+      }
+
+      // Check off-grid foreign wires along edge (gx,gy) -> (ngx,ngy)
+      if (offGridAvoid.length > 0) {
+        const aPt = { x: gx * GRID, y: gy * GRID };
+        const bPt = { x: ngx * GRID, y: ngy * GRID };
+        let blockedByOffGrid = false;
+        for (const [wa, wb] of offGridAvoid) {
+          if (segmentsFormUnintendedJunction(aPt, bPt, wa, wb, 0.5)) {
+            if (strictObstacles) {
+              blockedByOffGrid = true;
+              break;
+            }
+            stepCost += 80000;
+          } else if (segmentsCrossInterior(aPt, bPt, wa, wb, 0.5)) {
+            stepCost += CROSS_COST;
+          }
+        }
+        if (blockedByOffGrid) continue;
+      }
+
+      // Check edge doesn't cut across any narrow component body obstacle that lies strictly between grid lines
+      if (bodyObstacles.length > 0) {
+        const aPt = { x: gx * GRID, y: gy * GRID };
+        const bPt = { x: ngx * GRID, y: ngy * GRID };
+        let hitsBody = false;
+        for (const obs of bodyObstacles) {
+          if (segmentIntersectsRect(aPt, bPt, obs)) {
+            hitsBody = true;
+            break;
+          }
+        }
+        if (hitsBody) {
+          if (strictObstacles) continue;
+          stepCost += 12000;
+        }
+      }
+
+      if ((nf & CELL_NEAR_WIRE) !== 0) stepCost += NEAR_WIRE_COST;
+      if ((nf & CELL_TEXT_SOFT) !== 0) stepCost += TEXT_SOFT_COST;
+
+      const nState = (nIdx << 2) | nd;
+      const ng = curG + stepCost;
+      if (ng < gScore[nState]) {
+        gScore[nState] = ng;
+        parentState[nState] = st;
+        heap.push(nState, ng + heuristic(ngx, ngy));
+      }
+    }
+  }
+
+  if (bestFinishState < 0) return null;
+
+  // Reconstruct grid path backwards
+  const revCells: Point2D[] = [];
+  let cur = bestFinishState;
+  let rootState = cur;
+  while (cur >= 0) {
+    rootState = cur;
+    const idx = cur >> 2;
+    const gx = (idx % W) + minGx;
+    const gy = Math.floor(idx / W) + minGy;
+    revCells.push({ x: gx * GRID, y: gy * GRID });
+    const prev = parentState[cur];
+    if (prev === -2) break;
+    cur = prev;
+  }
+  revCells.reverse();
+
+  const startAdapter = startAdapterForState.get(rootState);
+  const fullPts: Point2D[] = [];
+  if (startAdapter) {
+    fullPts.push(...startAdapter.stubToGrid);
+  } else {
+    fullPts.push(p1);
+  }
+  fullPts.push(...revCells);
+  if (bestFinishTrunkPoint) {
+    fullPts.push(bestFinishTrunkPoint);
+  } else if (bestFinishGoal) {
+    // stubToGrid goes from p2 -> entry2, so reverse it to go entry2 -> p2
+    const tail = [...bestFinishGoal.stubToGrid].reverse();
+    fullPts.push(...tail);
+  } else {
+    fullPts.push(p2);
+  }
+
+  return simplifyPolyline(fullPts);
+}
+
 /**
- * Compute clean obstacle-aware orthogonal wire route between p1 and p2.
- * Never snaps exact pin coordinates to 10-grid, avoiding half-grid disconnects.
+ * Compute clean obstacle-aware orthogonal wire route between p1 and p2 on a 0.1-inch (10-unit) integer grid.
+ * - Never snaps real pin tips off their exact electrical coordinates (uses clean Pin Stub Adapters for off-grid pins).
+ * - Guarantees >= 10-unit pin outward lead-out (zero 90° pin-tip bends, zero 180° hair-spikes).
+ * - Automatically taps into existing same-net trunk wires (`targetTrunkSegments`) with clean T-junctions.
  */
 export function routeOrthogonalWire(
   p1: RouteEndpoint,
@@ -1352,6 +2180,8 @@ export function routeOrthogonalWire(
     bodyObstacles?: BBox[];
     forbiddenPins?: Point2D[];
     avoidWireSegments?: Array<[Point2D, Point2D]>;
+    targetTrunkSegments?: Array<[Point2D, Point2D]>;
+    softPenaltyBoxes?: BBox[];
     preferHorizontalForLabelWidth?: number;
   } = {},
 ): number[] | number[][] {
@@ -1361,6 +2191,8 @@ export function routeOrthogonalWire(
 
   const bodyObstacles = options.bodyObstacles ?? [];
   const avoidWireSegments = options.avoidWireSegments ?? [];
+  const targetTrunkSegments = options.targetTrunkSegments ?? [];
+  const softPenaltyBoxes = options.softPenaltyBoxes ?? [];
   const forbiddenPins = (options.forbiddenPins ?? []).filter(
     (fp) =>
       (Math.abs(fp.x - p1.x) > 0.5 || Math.abs(fp.y - p1.y) > 0.5) &&
@@ -1381,75 +2213,79 @@ export function routeOrthogonalWire(
     return polylineToWireSegments([p1, { x: p1.x, y: p2.y }, p2]);
   }
 
-  const candidates: Point2D[][] = [];
-
-  // 1. Direct straight line if collinear
-  if (Math.abs(p1.x - p2.x) < 0.01 || Math.abs(p1.y - p2.y) < 0.01) {
-    candidates.push([p1, p2]);
+  // Fast-path 1: Clean direct collinear straight wire ONLY when both pins genuinely face each other
+  // (or have no pin direction) and the direct line is completely obstacle/pin/wire clear.
+  const isCollinear = Math.abs(p1.x - p2.x) < 0.01 || Math.abs(p1.y - p2.y) < 0.01;
+  if (isCollinear && Math.hypot(p2.x - p1.x, p2.y - p1.y) > 0.01) {
+    let dirOk = true;
+    if (p1.hasPinDirection) {
+      const v1 = dirVectorFromRotation(p1.rotation);
+      if ((p2.x - p1.x) * v1.dx + (p2.y - p1.y) * v1.dy <= 0.01) dirOk = false;
+    }
+    if (dirOk && p2.hasPinDirection) {
+      const v2 = dirVectorFromRotation(p2.rotation);
+      if ((p1.x - p2.x) * v2.dx + (p1.y - p2.y) * v2.dy <= 0.01) dirOk = false;
+    }
+    if (dirOk) {
+      const clearBody = bodyObstacles.every((obs) => !segmentIntersectsRect(p1, p2, obs));
+      const clearPins = forbiddenPins.every((fp) => !pointOnSegment(fp, p1, p2, 0.5));
+      const clearWires = avoidWireSegments.every(
+        ([wa, wb]) => !segmentsFormUnintendedJunction(p1, p2, wa, wb, 0.5),
+      );
+      if (clearBody && clearPins && clearWires) {
+        return [p1.x, p1.y, p2.x, p2.y];
+      }
+    }
   }
 
-  // 2. Simple 2-segment L routes
-  candidates.push([p1, { x: p2.x, y: p1.y }, p2]);
-  candidates.push([p1, { x: p1.x, y: p2.y }, p2]);
+  const labelWidth = options.preferHorizontalForLabelWidth ?? 0;
 
-  // 3. Lead-out aware Z / U routes respecting pin directions (try staggered corridors 20/35/50 to avoid parallel overlap)
+  // Primary engine: 0.1-inch (10-unit) integer 2D grid directional A* (Pass 1: strict obstacle avoidance)
+  const strictPath = runGridAStar(p1, p2, {
+    bodyObstacles,
+    forbiddenPins,
+    avoidWireSegments,
+    targetTrunkSegments,
+    softPenaltyBoxes,
+    preferHorizontalForLabelWidth: labelWidth,
+    strictObstacles: true,
+  });
+  if (strictPath && strictPath.length >= 2) {
+    return polylineToWireSegments(strictPath);
+  }
+
+  // Pass 2: Relaxed 0.1-inch grid A* (when a pin is boxed in tightly by obstacles/wires)
+  const relaxedPath = runGridAStar(p1, p2, {
+    bodyObstacles,
+    forbiddenPins,
+    avoidWireSegments,
+    targetTrunkSegments,
+    softPenaltyBoxes,
+    preferHorizontalForLabelWidth: labelWidth,
+    strictObstacles: false,
+  });
+  if (relaxedPath && relaxedPath.length >= 2) {
+    return polylineToWireSegments(relaxedPath);
+  }
+
+  // Ultimate fallback: grid-aligned lead-out candidates scored with strict anti-backtrack penalty
+  const candidates: Point2D[][] = [];
+  const snap10 = (n: number) => Math.round(n / SCHEMATIC_GRID) * SCHEMATIC_GRID;
   const v1 = p1.hasPinDirection ? dirVectorFromRotation(p1.rotation) : { dx: 0, dy: 0 };
   const v2 = p2.hasPinDirection ? dirVectorFromRotation(p2.rotation) : { dx: 0, dy: 0 };
-  let e1: Point2D = p1;
-  let e2: Point2D = p2;
-  for (const lead of [20, 35, 50]) {
+  for (const lead of [10, 20, 40]) {
     const c1: Point2D = { x: roundHalf(p1.x + v1.dx * lead), y: roundHalf(p1.y + v1.dy * lead) };
     const c2: Point2D = { x: roundHalf(p2.x + v2.dx * lead), y: roundHalf(p2.y + v2.dy * lead) };
-    if (lead === 20) {
-      e1 = c1;
-      e2 = c2;
-    }
-    const midX = roundHalf((c1.x + c2.x) / 2);
-    const midY = roundHalf((c1.y + c2.y) / 2);
+    const midX = snap10((c1.x + c2.x) / 2);
+    const midY = snap10((c1.y + c2.y) / 2);
     candidates.push([p1, c1, { x: midX, y: c1.y }, { x: midX, y: c2.y }, c2, p2]);
     candidates.push([p1, c1, { x: c1.x, y: midY }, { x: c2.x, y: midY }, c2, p2]);
     candidates.push([p1, c1, { x: c2.x, y: c1.y }, c2, p2]);
     candidates.push([p1, c1, { x: c1.x, y: c2.y }, c2, p2]);
   }
+  candidates.push([p1, { x: p2.x, y: p1.y }, p2]);
+  candidates.push([p1, { x: p1.x, y: p2.y }, p2]);
 
-  // 4. Obstacle perimeter detour candidates (above/below/left/right of blocking boxes)
-  const routeSpan: BBox = {
-    minX: Math.min(p1.x, p2.x, e1.x, e2.x) - 30,
-    minY: Math.min(p1.y, p2.y, e1.y, e2.y) - 30,
-    maxX: Math.max(p1.x, p2.x, e1.x, e2.x) + 30,
-    maxY: Math.max(p1.y, p2.y, e1.y, e2.y) + 30,
-  };
-  const relevantObs = bodyObstacles.filter((obs) => bboxesOverlap(obs, routeSpan, false));
-  if (relevantObs.length > 0) {
-    const pad = 20;
-    const ys = new Set<number>();
-    const xs = new Set<number>();
-    for (const o of relevantObs) {
-      ys.add(roundHalf(o.maxY + pad));
-      ys.add(roundHalf(o.minY - pad));
-      xs.add(roundHalf(o.minX - pad));
-      xs.add(roundHalf(o.maxX + pad));
-    }
-    // Also union perimeter of all relevant obstacles
-    const union = mergeBBoxes(relevantObs);
-    if (union) {
-      ys.add(roundHalf(union.maxY + pad));
-      ys.add(roundHalf(union.minY - pad));
-      xs.add(roundHalf(union.minX - pad));
-      xs.add(roundHalf(union.maxX + pad));
-    }
-
-    for (const cy of ys) {
-      candidates.push([p1, e1, { x: e1.x, y: cy }, { x: e2.x, y: cy }, e2, p2]);
-      candidates.push([p1, { x: p1.x, y: cy }, { x: p2.x, y: cy }, p2]);
-    }
-    for (const cx of xs) {
-      candidates.push([p1, e1, { x: cx, y: e1.y }, { x: cx, y: e2.y }, e2, p2]);
-      candidates.push([p1, { x: cx, y: p1.y }, { x: cx, y: p2.y }, p2]);
-    }
-  }
-
-  const labelWidth = options.preferHorizontalForLabelWidth ?? 0;
   let bestPts = candidates[0];
   let bestScore = Infinity;
   for (const cand of candidates) {
@@ -1459,6 +2295,5 @@ export function routeOrthogonalWire(
       bestPts = cand;
     }
   }
-
   return polylineToWireSegments(bestPts);
 }

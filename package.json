@@ -11,6 +11,7 @@
     "release": "pnpm run build && node scripts/bundle-release.mjs",
     "typecheck": "pnpm -r run typecheck && pnpm run typecheck:assets",
     "typecheck:assets": "tsc -p packages/agent-assets/tsconfig.json --noEmit",
+    "eval:eda": "node packages/agent-daemon/scripts/eval-schematic-engine.mjs",
     "dev:daemon": "pnpm --filter @eda-pi/agent-daemon dev"
   },
   "devDependencies": {

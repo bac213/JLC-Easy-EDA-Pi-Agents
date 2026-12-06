@@ -12,6 +12,7 @@ import {
   normalizeRotation90,
   pointOnSegment,
   roundHalf,
+  segmentIntersectsRect,
   type BBox,
   type PlacedObstacle,
   type Point2D,
@@ -20,7 +21,9 @@ import {
 import {
   clearNetlistCache,
   getParsedNetlist,
+  resolveSourcePageIdentity,
   runDrcCheck,
+  waitForSchematicDocsConsistent,
   type ParsedNetlist,
 } from './edaInspectService.js';
 import {
@@ -31,6 +34,7 @@ import {
   estimatePortBBox,
   extractRawWireSegments,
   inferPortWireDir,
+  moveOrModifyNetFlagOrPort,
   type PinLocation,
 } from './edaSchematicWriteService.js';
 
@@ -988,10 +992,11 @@ function packRowsInSheet(
   edgePad = 15,
 ): { fits: boolean; placements: Map<string, { dx: number; dy: number; after: BBox }> } {
   const db = safeArea.drawable_bbox ?? { minX: 25, minY: 25, maxX: 1140, maxY: 800 };
-  const usableMinX = snapGrid(db.minX + edgePad, 10);
-  const usableMaxX = snapGrid(db.maxX - edgePad, 10);
-  const usableMinY = snapGrid(db.minY + edgePad, 10);
-  const usableMaxY = snapGrid(db.maxY - edgePad, 10);
+  // Always round usable sheet bounds strictly INWARD to the 10-grid so rounding never causes false overflows!
+  const usableMinX = Math.ceil((db.minX + edgePad) / 10) * 10;
+  const usableMaxX = Math.floor((db.maxX - edgePad) / 10) * 10;
+  const usableMinY = Math.ceil((db.minY + edgePad) / 10) * 10;
+  const usableMaxY = Math.floor((db.maxY - edgePad) / 10) * 10;
   const tb = safeArea.title_block_bbox ? expandBBox(safeArea.title_block_bbox, 15) : undefined;
 
   type PlacedRowItem = {
@@ -1077,8 +1082,12 @@ function packRowsInSheet(
       const rowCenterDrop = snapGrid((row.height - e.framedH) / 2, 10);
       const targetFramedMinX = e.targetMinX + centerShiftX;
       const targetFramedMaxY = e.targetMaxY - rowCenterDrop;
-      const dx = snapGrid(targetFramedMinX - fb.minX, 10);
-      const dy = snapGrid(targetFramedMaxY - fb.maxY, 10);
+      // Round dy downward (never exceed usableMaxY) and dx inward so off-grid bbox edges never trip edgePad!
+      let dx = Math.ceil((targetFramedMinX - fb.minX) / 10) * 10;
+      if (fb.maxX + dx > row.maxXAllowed) {
+        dx = Math.floor((row.maxXAllowed - fb.maxX) / 10) * 10;
+      }
+      const dy = Math.floor((targetFramedMaxY - fb.maxY) / 10) * 10;
       const afterContent = shiftBBox(e.item.contentBBox, dx, dy);
       const afterFramed = framedClusterBBox(afterContent, padSide, padTop);
       if (!isRectValidInSheet(afterFramed, safeArea, edgePad - 5)) {
@@ -1613,7 +1622,7 @@ async function collectFullPagePrimitives(
 
     if (cType === 'netflag') {
       const kind = classifyPowerOrGroundNet(net) ?? (compName.toLowerCase().includes('ground') ? 'GND' : 'VCC');
-      const bbox = estimateFlagBBox(kind, rot, x, y);
+      const bbox = estimateFlagBBox(kind, x, y, rot);
       flagsAndPorts.push({
         primitiveId: pid,
         kind: 'netflag',
@@ -1831,6 +1840,68 @@ function inspectPageGeometry(
     }
   }
 
+  // Wire-body intrusion detection: catch wires ending inside or cutting straight across a component body
+  // (e.g., stale backwards stubs into an LED/resistor center such as LED20's [880,760 -> 860,760])
+  const pinsByCompPid = new Map<string, Point2D[]>();
+  for (const p of page.allPins) {
+    const arr = pinsByCompPid.get(p.primitiveId) ?? [];
+    arr.push({ x: p.x, y: p.y });
+    pinsByCompPid.set(p.primitiveId, arr);
+  }
+  const wireIntrusionIssues: Array<{ wire_id: string; ref: string; net?: string; detail: string }> = [];
+  const seenIntrusion = new Set<string>();
+  const isStrictlyInsideBox = (pt: Point2D, box: BBox): boolean =>
+    pt.x > box.minX + 1 && pt.x < box.maxX - 1 && pt.y > box.minY + 1 && pt.y < box.maxY - 1;
+  const isOwnPin = (pt: Point2D, compPid: string): boolean => {
+    const pts = pinsByCompPid.get(compPid);
+    return Boolean(pts?.some((p) => Math.abs(p.x - pt.x) <= 0.5 && Math.abs(p.y - pt.y) <= 0.5));
+  };
+  for (const w of page.wires) {
+    for (const [a, b] of w.segments) {
+      for (const obs of page.obstacles) {
+        const key = `${w.primitiveId}:${obs.ref}`;
+        if (seenIntrusion.has(key)) continue;
+        const aInside = isStrictlyInsideBox(a, obs.bodyBBox) && !isOwnPin(a, obs.primitiveId);
+        const bInside = isStrictlyInsideBox(b, obs.bodyBBox) && !isOwnPin(b, obs.primitiveId);
+        if (aInside || bInside) {
+          seenIntrusion.add(key);
+          const badPt = aInside ? a : b;
+          wireIntrusionIssues.push({
+            wire_id: w.primitiveId,
+            ref: obs.ref,
+            ...(w.net && !AUTO_NET_RE.test(w.net) ? { net: w.net } : {}),
+            detail: `导线端点 (${badPt.x},${badPt.y}) 倒插侵入器件 ${obs.ref} 本体内部（非引脚点），建议删除该废段或重画`,
+          });
+          continue;
+        }
+        // Also detect wire segments slicing straight through a component body (e.g. VBUS slicing across D3!)
+        const bw = obs.bodyBBox.maxX - obs.bodyBBox.minX;
+        const bh = obs.bodyBBox.maxY - obs.bodyBBox.minY;
+        const insetX = Math.min(1.5, bw * 0.2);
+        const insetY = Math.min(1.5, bh * 0.2);
+        const innerBody: BBox = {
+          minX: obs.bodyBBox.minX + insetX,
+          maxX: obs.bodyBBox.maxX - insetX,
+          minY: obs.bodyBBox.minY + insetY,
+          maxY: obs.bodyBBox.maxY - insetY,
+        };
+        if (
+          innerBody.maxX > innerBody.minX &&
+          innerBody.maxY > innerBody.minY &&
+          segmentIntersectsRect(a, b, innerBody)
+        ) {
+          seenIntrusion.add(key);
+          wireIntrusionIssues.push({
+            wire_id: w.primitiveId,
+            ref: obs.ref,
+            ...(w.net && !AUTO_NET_RE.test(w.net) ? { net: w.net } : {}),
+            detail: `导线线段 (${a.x},${a.y})->(${b.x},${b.y}) 直接横穿器件 ${obs.ref} 本体 [${obs.bodyBBox.minX}..${obs.bodyBBox.maxX}, ${obs.bodyBBox.minY}..${obs.bodyBBox.maxY}]，请挪开器件或删线重布`,
+          });
+        }
+      }
+    }
+  }
+
   // Component body collisions
   const componentCollisions = analyzeLayoutCollisions(page.obstacles, page.safeArea);
 
@@ -1897,6 +1968,7 @@ function inspectPageGeometry(
     component_warnings: componentCollisions,
     orphan_wire_ids: discovery.orphanWires.map((w) => w.primitiveId),
     orphan_rect_ids: discovery.orphanRects.map((r) => r.primitiveId),
+    wire_intrusion_issues: wireIntrusionIssues,
     bridge_wire_warnings: discovery.bridgeWireWarnings,
     style_warnings: styleWarnings,
   };
@@ -1905,6 +1977,144 @@ function inspectPageGeometry(
 // ============================================================================
 // Public Tool 1: auditSchematic (Read-Only Comprehensive Page / Project Audit)
 // ============================================================================
+
+export interface ElectricalIntentIssue {
+  code: 'E008' | 'I001' | 'I002';
+  severity: 'error' | 'warning';
+  net?: string;
+  refs: string[];
+  detail: string;
+}
+
+const SHUNT_CLAMP_DIODE_RE = /(?:PESD|ESD|TVS|SMAJ|SMBJ|SMCJ|SMF|ZENER|BZT|BZV|MMBZ|BAV|1N4148|1N5819|SS14|SS34|BAT54|SCHOTTKY)/i;
+const LED_PART_RE = /(?:^LED\d+|\bLED\b|KT-0603|KT-0805|GL0805|XL-1608|WS2812|0603[RGBWY]|0805[RGBWY])/i;
+const POLARIZED_CAP_RE = /(?:ELEC|TANT|电解|钽电容|ALUM|CPOL)/i;
+const ANODE_OR_POS_PIN_RE = /^(?:A|ANODE|\+|POS|POSITIVE)$/i;
+const IC_SUPPLY_PIN_RE = /^(?:VCC|VDD|AVDD|DVDD|IOVDD|VDDIO|VSYS|VIN|VBAT|V\+|\+5V|\+3V3|\+3\.3V)$/i;
+const GROUND_NET_RE = /^(?:GND|AGND|PGND|DGND|VSS|GNDA|GNDP|0V)$/i;
+
+/**
+ * Pure electrical-intent gate inspired by EasyEDA official checks:
+ * - E008: Two or more strict Output pins driving the same net (bus / driver contention).
+ * - I001: Polarized LED anode or electrolytic/tantalum '+' pin wired directly to GND (polarity reversal; TVS/ESD/Zener exempt).
+ * - I002: Multi-pin IC (>=6 pins) supply rail has zero decoupling capacitors bridging that rail to GND.
+ */
+export function analyzeElectricalIntent(
+  netlist: ParsedNetlist,
+  pinDirectionMap?: Map<string, string>,
+): ElectricalIntentIssue[] {
+  const issues: ElectricalIntentIssue[] = [];
+  const compByDes = new Map(netlist.components.map((c) => [c.designator.toUpperCase(), c]));
+
+  // E008: Multiple strict OUTPUT drivers on the same net
+  if (pinDirectionMap && pinDirectionMap.size > 0) {
+    for (const [netName, netPins] of netlist.nets.entries()) {
+      if (classifyPowerOrGroundNet(netName)) continue;
+      const active = netPins.filter((p) => !p.dnp);
+      const outputDrivers: string[] = [];
+      for (const p of active) {
+        const key = `${p.designator.toUpperCase()}.${p.pin.toUpperCase()}`;
+        const dir = (pinDirectionMap.get(key) ?? '').trim().toUpperCase();
+        if (dir === 'OUT' || dir === 'OUTPUT') {
+          outputDrivers.push(`${p.designator}.${p.pin}${p.pinName ? `(${p.pinName})` : ''}`);
+        }
+      }
+      if (outputDrivers.length >= 2) {
+        issues.push({
+          code: 'E008',
+          severity: 'error',
+          net: netName,
+          refs: Array.from(new Set(outputDrivers.map((s) => s.split('.')[0]))),
+          detail: `多输出驱动冲突 (E008): 网络 "${netName}" 同时接了 ${outputDrivers.length} 个 OUTPUT 引脚 [${outputDrivers.join(', ')}]，可能造成输出对撼短路！请核对引脚方向或增加隔离/缓冲`,
+        });
+      }
+    }
+  }
+
+  // I001: LED anode or polarized capacitor '+' tied directly to GND (exempting TVS/ESD/Zener/Schottky clamps)
+  const seenI001 = new Set<string>();
+  for (const [netName, netPins] of netlist.nets.entries()) {
+    if (!GROUND_NET_RE.test(netName.trim())) continue;
+    for (const p of netPins) {
+      if (p.dnp) continue;
+      const desUp = p.designator.toUpperCase();
+      if (seenI001.has(desUp)) continue;
+      const comp = compByDes.get(desUp);
+      const descHay = `${desUp} ${comp?.part ?? ''} ${comp?.value ?? ''} ${comp?.description ?? ''}`;
+      if (SHUNT_CLAMP_DIODE_RE.test(descHay)) continue;
+
+      const pinNameClean = p.pinName.trim();
+      const isLed = /^LED\d+$/i.test(desUp) || (/^D\d+$/i.test(desUp) && LED_PART_RE.test(descHay));
+      if (isLed && ANODE_OR_POS_PIN_RE.test(pinNameClean)) {
+        seenI001.add(desUp);
+        issues.push({
+          code: 'I001',
+          severity: 'error',
+          net: netName,
+          refs: [p.designator],
+          detail: `极性反接疑点 (I001): 发光二极管 ${p.designator} 的阳极引脚 ${p.pin}(${pinNameClean}) 直接接在了地网 "${netName}" 上，请核对是否接反！`,
+        });
+        continue;
+      }
+
+      const isCap = /^C\d+$/i.test(desUp);
+      if (
+        isCap &&
+        (pinNameClean === '+' ||
+          (POLARIZED_CAP_RE.test(descHay) && ANODE_OR_POS_PIN_RE.test(pinNameClean)))
+      ) {
+        seenI001.add(desUp);
+        issues.push({
+          code: 'I001',
+          severity: 'error',
+          net: netName,
+          refs: [p.designator],
+          detail: `极性反接疑点 (I001): 有极性电容 ${p.designator} 的正极引脚 ${p.pin}(${pinNameClean}) 直接接在了地网 "${netName}" 上，请核对是否接反！`,
+        });
+      }
+    }
+  }
+
+  // I002: Multi-pin IC (>=6 pins) power rail missing any decoupling capacitor to GND
+  const decoupledPowerNets = new Set<string>();
+  for (const comp of netlist.components) {
+    if (comp.dnp || !/^C\d+$/i.test(comp.designator)) continue;
+    const nets = comp.pins.map((p) => p.net.trim()).filter(Boolean);
+    const hasGnd = nets.some((n) => GROUND_NET_RE.test(n) || classifyPowerOrGroundNet(n) === 'GND');
+    if (!hasGnd) continue;
+    for (const n of nets) {
+      if (classifyPowerOrGroundNet(n) === 'VCC') {
+        decoupledPowerNets.add(n.toUpperCase());
+      }
+    }
+  }
+
+  const missingDecouplingByNet = new Map<string, string[]>();
+  for (const comp of netlist.components) {
+    if (comp.dnp || !/^U\d+$/i.test(comp.designator) || comp.pins.length < 6) continue;
+    for (const p of comp.pins) {
+      const net = p.net.trim();
+      if (!net || classifyPowerOrGroundNet(net) !== 'VCC') continue;
+      if (!IC_SUPPLY_PIN_RE.test(p.name.trim())) continue;
+      if (!decoupledPowerNets.has(net.toUpperCase())) {
+        const list = missingDecouplingByNet.get(net) ?? [];
+        if (!list.includes(comp.designator)) list.push(comp.designator);
+        missingDecouplingByNet.set(net, list);
+      }
+    }
+  }
+  for (const [netName, icRefs] of missingDecouplingByNet.entries()) {
+    issues.push({
+      code: 'I002',
+      severity: 'warning',
+      net: netName,
+      refs: icRefs,
+      detail: `IC 电源轨缺去耦电容 (I002): 供电网络 "${netName}" 给 [${icRefs.join(', ')}] 供电，但未检出跨接在该电源轨与 GND 之间的去耦电容`,
+    });
+  }
+
+  return issues;
+}
 
 export interface AuditSchematicInput {
   scope?: 'page' | 'project';
@@ -1921,7 +2131,9 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
   const compareBlueprints = input.compare_blueprints !== false;
   const shouldRunDrc = input.run_drc !== false;
 
-  const blueprints = compareBlueprints ? await loadWorkspaceBlueprints(input.cwd) : [];
+  // Always load workspace blueprints so discoverClusters keeps stable module grouping
+  // even when compare_blueprints=false (which only skips blueprint vs netlist diffing).
+  const blueprints = await loadWorkspaceBlueprints(input.cwd);
 
   // Remember original active tab so we can restore it after scanning multiple pages
   let originalDocUuid = '';
@@ -2040,7 +2252,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     }
   }
 
-  // Electrical checks: global parsed netlist + DRC + blueprint diff
+  // Electrical checks: global parsed netlist + DRC + blueprint diff + electrical intent gates (E008/I001/I002)
   let parsedNetlist: ParsedNetlist | null = null;
   let netlistError: string | undefined;
   try {
@@ -2095,9 +2307,35 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     }
   }
 
+  let blueprintsToCheck = blueprints;
+  let skippedOtherPageModules: string[] = [];
+  if (scope === 'page' && pageReports.length === 1 && blueprints.length > 0) {
+    const pageRefs = new Set(
+      pageReports[0].geometry.clusters.flatMap((c) => c.refs.map((r) => r.toUpperCase())),
+    );
+    const pageNameLow = pageReports[0].page.toLowerCase();
+    const onPage = blueprints.filter(
+      (bp) =>
+        bp.refs.some((r) => pageRefs.has(r.toUpperCase())) ||
+        (pageNameLow && bp.module.toLowerCase().includes(pageNameLow)),
+    );
+    if (onPage.length > 0) {
+      blueprintsToCheck = onPage;
+      const onPageIds = new Set(onPage.map((b) => b.taskId));
+      skippedOtherPageModules = blueprints
+        .filter((b) => !onPageIds.has(b.taskId))
+        .map((b) => b.taskId);
+    }
+  }
+
   const blueprintDiff =
-    compareBlueprints && parsedNetlist && blueprints.length > 0
-      ? compareBlueprintsWithNetlist(blueprints, parsedNetlist)
+    compareBlueprints && parsedNetlist && blueprintsToCheck.length > 0
+      ? {
+          ...compareBlueprintsWithNetlist(blueprintsToCheck, parsedNetlist),
+          ...(skippedOtherPageModules.length > 0
+            ? { skipped_other_page_modules: skippedOtherPageModules }
+            : {}),
+        }
       : undefined;
 
   // Summarize key counts for crisp decision-making
@@ -2108,12 +2346,90 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     0,
   );
   const totalOrphanWires = pageReports.reduce((s, r) => s + r.geometry.orphan_wire_ids.length, 0);
+  const totalWireIntrusions = pageReports.reduce((s, r) => s + r.geometry.wire_intrusion_issues.length, 0);
   const anyOverflow = pageReports.some((r) => r.geometry.sheet_overflow);
 
   const drcErrors = drc && 'error_count' in drc ? (drc.error_count ?? 0) : 0;
   const drcWarnings = drc && 'warning_count' in drc ? (drc.warning_count ?? 0) : 0;
   const bpHardIssues =
     (blueprintDiff?.missing_components.length ?? 0) + (blueprintDiff?.net_issues.length ?? 0);
+
+  const pinDirectionMap = new Map<string, string>();
+  const officialOverlaps: Array<{ page: string; overlaps: unknown[] }> = [];
+  if (parsedNetlist) {
+    // Opportunistically harvest official pin electrical directions (for E008) & official AABB overlaps via v4.1.91+ CLI APIs
+    for (const pr of pageReports) {
+      try {
+        const srcId = await resolveSourcePageIdentity(bridge, pr.page);
+        if (srcId) {
+          const elemRes = (await bridge.callEda(
+            'sch_Document.getElementsInRegion',
+            [
+              {
+                projectId: srcId.projectId,
+                schematicName: srcId.schematicName,
+                pageName: srcId.pageName,
+                region: { minX: -5000, minY: -5000, maxX: 10000, maxY: 10000 },
+              },
+            ],
+            8000,
+          )) as Record<string, unknown> | undefined;
+          if (elemRes && elemRes.ok === true && Array.isArray(elemRes.value)) {
+            const icComps = (elemRes.value as Array<Record<string, unknown>>).filter(
+              (el) => str(el.type) === 'Component' && /^U\d+$/i.test(str(el.designator)),
+            );
+            await Promise.all(
+              icComps.slice(0, 20).map(async (c) => {
+                const pid = str(c.primitiveId);
+                const des = str(c.designator).toUpperCase();
+                if (!pid || !des) return;
+                const pg = (await bridge.callEda(
+                  'sch_SourcePin.getGeometry',
+                  [
+                    {
+                      projectId: srcId.projectId,
+                      schematicName: srcId.schematicName,
+                      pageName: srcId.pageName,
+                      primitiveId: pid,
+                    },
+                  ],
+                  6000,
+                )) as Record<string, unknown> | undefined;
+                if (pg && pg.ok === true && Array.isArray(pg.value)) {
+                  for (const pin of pg.value as Array<Record<string, unknown>>) {
+                    const num = str(pin.pinNumber).toUpperCase();
+                    const dir = str(pin.direction);
+                    if (num && dir) pinDirectionMap.set(`${des}.${num}`, dir);
+                  }
+                }
+              }),
+            );
+          }
+        }
+      } catch {
+        // Older client or test mock without SourcePin.getGeometry — non-fatal
+      }
+    }
+    try {
+      const ov = (await bridge.callEda('sch_Document.checkComponentOverlaps', [], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (ov && Array.isArray(ov.overlaps) && ov.overlaps.length > 0) {
+        officialOverlaps.push({
+          page: pageReports[0]?.page ?? 'active',
+          overlaps: ov.overlaps,
+        });
+      }
+    } catch {
+      // Older client or test mock without checkComponentOverlaps — non-fatal
+    }
+  }
+
+  const electricalIntentIssues = parsedNetlist
+    ? analyzeElectricalIntent(parsedNetlist, pinDirectionMap)
+    : [];
+  const electricalIntentErrors = electricalIntentIssues.filter((i) => i.severity === 'error').length;
+  const electricalIntentWarnings = electricalIntentIssues.filter((i) => i.severity === 'warning').length;
 
   const recommendedTidyOps: string[] = [];
   if (totalOutOfSheet > 0 || totalOverlaps > 0) recommendedTidyOps.push('home_to_sheet');
@@ -2138,6 +2454,9 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       off_grid_clusters: totalOffGrid,
       overlapping_cluster_pairs: totalOverlaps,
       orphan_wires: totalOrphanWires,
+      wire_intrusion_issues: totalWireIntrusions,
+      electrical_intent_errors: electricalIntentErrors,
+      electrical_intent_warnings: electricalIntentWarnings,
       sheet_overflow: anyOverflow,
       recommended_tidy_ops: recommendedTidyOps,
     },
@@ -2147,6 +2466,8 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       drc,
       dangling_ports: danglingPorts,
       single_pin_nets: singlePinNets.slice(0, 40),
+      ...(electricalIntentIssues.length > 0 ? { electrical_intent_issues: electricalIntentIssues } : {}),
+      ...(officialOverlaps.length > 0 ? { official_overlaps: officialOverlaps } : {}),
       ...(blueprintDiff ? { blueprint_diff: blueprintDiff } : {}),
     },
   };
@@ -2179,14 +2500,74 @@ export interface TidySchematicInput {
 
 interface CanvasRollbackSnapshot {
   comps: Array<{ pid: string; x: number; y: number }>;
-  wires: Array<{ pid: string; line: unknown }>;
+  recreatedFlagsPorts: Array<{ newPid: string; raw: Record<string, unknown> }>;
+  createdWireIds: string[];
   texts: Array<{ pid: string; x: number; y: number }>;
   rects: Array<{ pid: string; topLeftX: number; topLeftY: number; width: number; height: number }>;
   polys: Array<{ pid: string; line: unknown }>;
   attrs: Array<{ pid: string; x: number; y: number }>;
   createdRectIds: string[];
   createdTextIds: string[];
-  deletedWires: Array<{ line: unknown; net: string }>;
+  deletedWires: Array<{ segments: Array<[Point2D, Point2D]>; rawLine: unknown; net: string }>;
+}
+
+/**
+ * Recreate a wire cleanly segment-by-segment at (dx, dy) while preserving its explicit net label.
+ * EasyEDA Pro's `sch_PrimitiveWire.getAll()` returns merged multi-branch wires as flat [x1,y1,x2,y2,x3,y3,x4,y4]
+ * arrays, AND calling `sch_PrimitiveWire.modify(wid, { line })` in-place strips `net` labels and causes
+ * mid-flight auto-merges with unmoved wires (destroying primitiveIds and breaking rollback).
+ * Recreating per-segment with `sch_PrimitiveWire.create([ax,ay,bx,by], net)` avoids both bugs completely.
+ */
+async function recreateWireFromSegments(
+  bridge: EdaBridge,
+  segments: Array<[Point2D, Point2D]>,
+  rawLine: unknown,
+  net: string,
+  dx: number,
+  dy: number,
+): Promise<string[]> {
+  const cleanNet = net && !AUTO_NET_RE.test(net) ? net.trim() : '';
+  const createdIds: string[] = [];
+  if (segments.length === 0) {
+    const shifted = dx === 0 && dy === 0 ? rawLine : shiftWireLine(rawLine, dx, dy);
+    const res = (await bridge
+      .callEda('sch_PrimitiveWire.create', cleanNet ? [shifted, cleanNet] : [shifted], 8000)
+      .catch(() => undefined)) as Record<string, unknown> | undefined;
+    const wid = str(res?.primitiveId);
+    if (wid) createdIds.push(wid);
+    return createdIds;
+  }
+
+  // Pick the longest horizontal segment (or overall longest) to carry the wire's net label once
+  let labelIdx = 0;
+  let bestScore = -1;
+  for (let i = 0; i < segments.length; i++) {
+    const [a, b] = segments[i];
+    const len = Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+    const isHoriz = Math.abs(b.y - a.y) <= 0.5;
+    const score = len + (isHoriz ? 1000 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      labelIdx = i;
+    }
+  }
+
+  for (let i = 0; i < segments.length; i++) {
+    const [a, b] = segments[i];
+    const segLine = [
+      roundHalf(a.x + dx),
+      roundHalf(a.y + dy),
+      roundHalf(b.x + dx),
+      roundHalf(b.y + dy),
+    ];
+    const segNet = i === labelIdx && cleanNet ? cleanNet : undefined;
+    const res = (await bridge
+      .callEda('sch_PrimitiveWire.create', segNet ? [segLine, segNet] : [segLine], 8000)
+      .catch(() => undefined)) as Record<string, unknown> | undefined;
+    const wid = str(res?.primitiveId);
+    if (wid) createdIds.push(wid);
+  }
+  return createdIds;
 }
 
 async function restoreCanvasSnapshot(bridge: EdaBridge, snap: CanvasRollbackSnapshot): Promise<void> {
@@ -2196,14 +2577,28 @@ async function restoreCanvasSnapshot(bridge: EdaBridge, snap: CanvasRollbackSnap
   if (snap.createdTextIds.length > 0) {
     await bridge.callEda('sch_PrimitiveText.delete', [snap.createdTextIds], 8000).catch(() => {});
   }
-  for (const dw of snap.deletedWires) {
-    await bridge.callEda('sch_PrimitiveWire.create', [dw.line, dw.net || undefined], 6000).catch(() => {});
+  // Delete ALL shifted wires created during forward pass BEFORE recreating originals (prevents any auto-merge collision!)
+  if (snap.createdWireIds.length > 0) {
+    await bridge.callEda('sch_PrimitiveWire.delete', [snap.createdWireIds], 8000).catch(() => {});
   }
   for (const c of snap.comps) {
     await bridge.callEda('sch_PrimitiveComponent.modify', [c.pid, { x: c.x, y: c.y }], 6000).catch(() => {});
   }
-  for (const w of snap.wires) {
-    await bridge.callEda('sch_PrimitiveWire.modify', [w.pid, { line: w.line }], 6000).catch(() => {});
+  for (const fp of snap.recreatedFlagsPorts) {
+    await moveOrModifyNetFlagOrPort(
+      bridge,
+      { ...fp.raw, primitiveId: fp.newPid },
+      {
+        x: roundHalf(Number(fp.raw.x ?? 0)),
+        y: roundHalf(Number(fp.raw.y ?? 0)),
+        rotation: normalizeRotation90(Number(fp.raw.rotation ?? 0)),
+        mirror: Boolean(fp.raw.mirror),
+        net: str(fp.raw.net) || str(fp.raw.name),
+      },
+    ).catch(() => {});
+  }
+  for (const dw of snap.deletedWires) {
+    await recreateWireFromSegments(bridge, dw.segments, dw.rawLine, dw.net, 0, 0).catch(() => {});
   }
   for (const t of snap.texts) {
     await bridge.callEda('sch_PrimitiveText.modify', [t.pid, { x: t.x, y: t.y }], 6000).catch(() => {});
@@ -2222,6 +2617,10 @@ async function restoreCanvasSnapshot(bridge: EdaBridge, snap: CanvasRollbackSnap
   }
   for (const a of snap.attrs) {
     await bridge.callEda('sch_PrimitiveAttribute.modify', [a.pid, { x: a.x, y: a.y }], 6000).catch(() => {});
+  }
+  if (snap.deletedWires.length > 0 || snap.recreatedFlagsPorts.length > 0) {
+    const synced = await waitForSchematicDocsConsistent(bridge, 10000);
+    if (!synced) await new Promise((r) => setTimeout(r, 200));
   }
   clearNetlistCache();
 }
@@ -2391,7 +2790,8 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
 
   const snapshot: CanvasRollbackSnapshot = {
     comps: [],
-    wires: [],
+    recreatedFlagsPorts: [],
+    createdWireIds: [],
     texts: [],
     rects: [],
     polys: [],
@@ -2417,7 +2817,28 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
   let movedFlagsPorts = 0;
 
   try {
-    // 1. Apply rigid-body translation per cluster
+    // Two-phase atomic wire translation:
+    // Phase 0: Snapshot and batch-delete ALL wires belonging to moving clusters BEFORE shifting anything,
+    // so EasyEDA Pro NEVER auto-merges a moving wire into an unmoved wire or strips wire net labels!
+    const movingWireEntries: Array<{ w: PageWireItem; dx: number; dy: number }> = [];
+    const movingWireIdSet = new Set<string>();
+    for (const cl of discovery.clusters) {
+      const sh = totalShift.get(cl.id)!;
+      if (sh.dx === 0 && sh.dy === 0) continue;
+      for (const wid of cl.wireIds) {
+        if (movingWireIdSet.has(wid)) continue;
+        const w = wireByPid.get(wid);
+        if (!w) continue;
+        movingWireIdSet.add(wid);
+        movingWireEntries.push({ w, dx: sh.dx, dy: sh.dy });
+        snapshot.deletedWires.push({ segments: w.segments, rawLine: w.rawLine, net: w.net });
+      }
+    }
+    if (movingWireIdSet.size > 0) {
+      await bridge.callEda('sch_PrimitiveWire.delete', [Array.from(movingWireIdSet)], 10000);
+    }
+
+    // 1. Apply rigid-body translation per cluster (components, flags/ports, labels, texts, rects, polys)
     for (const cl of discovery.clusters) {
       const sh = totalShift.get(cl.id)!;
       if (sh.dx === 0 && sh.dy === 0) continue;
@@ -2439,30 +2860,35 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       }
 
       // Move flags, ports, and symbols
+      // EasyEDA Pro rejects sch_PrimitiveComponent.modify() on netflag/netport ("仅当器件类型为元件时允许使用该函数进行修改"),
+      // so recreate+delete them atomically while preserving net/rotation/mirror.
       for (const pid of cl.flagPortIds) {
         const raw = rawCompByPid.get(pid);
         if (!raw) continue;
         const ox = roundHalf(Number(raw.x ?? 0));
         const oy = roundHalf(Number(raw.y ?? 0));
-        snapshot.comps.push({ pid, x: ox, y: oy });
-        const res = await bridge.callEda(
-          'sch_PrimitiveComponent.modify',
-          [pid, { x: roundHalf(ox + sh.dx), y: roundHalf(oy + sh.dy) }],
-          8000,
-        );
-        if (!res) modifyErrors.push(`旗标/端口 ${pid} 平移返回空`);
-        else movedFlagsPorts++;
-      }
-
-      // Move wires
-      for (const wid of cl.wireIds) {
-        const w = wireByPid.get(wid);
-        if (!w) continue;
-        snapshot.wires.push({ pid: wid, line: w.rawLine });
-        const shiftedLine = shiftWireLine(w.rawLine, sh.dx, sh.dy);
-        const res = await bridge.callEda('sch_PrimitiveWire.modify', [wid, { line: shiftedLine }], 8000);
-        if (!res) modifyErrors.push(`导线 ${wid} 平移返回空`);
-        else movedWires++;
+        const compType = str(raw.componentType).toLowerCase();
+        if (compType === 'netflag' || compType === 'netport') {
+          const mv = await moveOrModifyNetFlagOrPort(bridge, raw, {
+            x: roundHalf(ox + sh.dx),
+            y: roundHalf(oy + sh.dy),
+          });
+          if (mv.ok) {
+            snapshot.recreatedFlagsPorts.push({ newPid: mv.newPrimitiveId, raw });
+            movedFlagsPorts++;
+          } else {
+            modifyErrors.push(`旗标/端口 ${pid} 平移失败: ${mv.error ?? '未知错误'}`);
+          }
+        } else {
+          snapshot.comps.push({ pid, x: ox, y: oy });
+          const res = await bridge.callEda(
+            'sch_PrimitiveComponent.modify',
+            [pid, { x: roundHalf(ox + sh.dx), y: roundHalf(oy + sh.dy) }],
+            8000,
+          );
+          if (!res) modifyErrors.push(`符号 ${pid} 平移返回空`);
+          else movedFlagsPorts++;
+        }
       }
 
       // Move standalone net labels inside cluster bbox
@@ -2538,17 +2964,42 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       }
     }
 
+    // Phase 2: Recreate shifted wires cleanly per-segment with original net labels preserved
+    for (const entry of movingWireEntries) {
+      const created = await recreateWireFromSegments(
+        bridge,
+        entry.w.segments,
+        entry.w.rawLine,
+        entry.w.net,
+        entry.dx,
+        entry.dy,
+      );
+      if (created.length === 0) {
+        modifyErrors.push(`导线 ${entry.w.primitiveId} 重建返回空`);
+      } else {
+        snapshot.createdWireIds.push(...created);
+        movedWires++;
+      }
+    }
+
     // 2. Clean 0-pin orphan wires if requested
     let deletedOrphanWires = 0;
-    if (orphanWireIdsToClean.length > 0) {
-      for (const wid of orphanWireIdsToClean) {
+    const remainingOrphanWireIds = orphanWireIdsToClean.filter((wid) => !movingWireIdSet.has(wid));
+    if (remainingOrphanWireIds.length > 0) {
+      for (const wid of remainingOrphanWireIds) {
         const w = wireByPid.get(wid);
-        if (w) snapshot.deletedWires.push({ line: w.rawLine, net: w.net });
+        if (w) snapshot.deletedWires.push({ segments: w.segments, rawLine: w.rawLine, net: w.net });
       }
       const okDel = await bridge
-        .callEda('sch_PrimitiveWire.delete', [orphanWireIdsToClean], 8000)
+        .callEda('sch_PrimitiveWire.delete', [remainingOrphanWireIds], 8000)
         .catch(() => false);
-      if (okDel) deletedOrphanWires = orphanWireIdsToClean.length;
+      if (okDel) deletedOrphanWires = remainingOrphanWireIds.length;
+    }
+
+    // Wait for EasyEDA Pro's internal netlist graph to settle after wire/flag recreation before verifying
+    if (movedWires > 0 || movedFlagsPorts > 0) {
+      const synced = await waitForSchematicDocsConsistent(bridge, 12000);
+      if (!synced) await new Promise((r) => setTimeout(r, 250));
     }
 
     // 3. Verify Netlist Invariance BEFORE decorating frames (so electrical correctness is checked first!)

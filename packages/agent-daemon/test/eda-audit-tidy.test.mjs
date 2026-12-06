@@ -12,10 +12,32 @@ import {
   diffNetlistFingerprints,
   compareBlueprintsWithNetlist,
   findSimilarNetName,
+  analyzeElectricalIntent,
+  auditSchematic,
   tidySchematic,
 } from '../dist/tools/edaAuditTidyService.js';
 import { submitModuleArtifact } from '../dist/tools/workflowService.js';
-import { computeSheetSafeArea } from '../dist/tools/edaGeometry.js';
+import {
+  analyzeLayoutCollisions,
+  checkHardPlacementCollisions,
+  computeSheetSafeArea,
+  routeOrthogonalWire,
+  snapOriginToPinGrid,
+} from '../dist/tools/edaGeometry.js';
+import {
+  connectSchematicNets,
+  editSchematicPrimitives,
+  placeSchematicComponents,
+} from '../dist/tools/edaSchematicWriteService.js';
+import {
+  createCanvasMutex,
+  ensureOrCreateSchematicPage,
+  getComponentPins,
+  getSchematicPageSummary,
+  renameSchematicPageVerified,
+} from '../dist/tools/edaInspectService.js';
+import { EdaBridge } from '../dist/bridge/edaBridge.js';
+import { parseSessionTitle } from '../dist/bridge/cliTransport.js';
 
 test('shiftWireLine translates both flat and nested EasyEDA polyline arrays cleanly', () => {
   assert.deepEqual(shiftWireLine([100, 200, 150, 200], 20, -10), [120, 190, 170, 190]);
@@ -489,4 +511,1116 @@ test('submitModuleArtifact persists audit-report.md and archive for audit role w
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('auditSchematic computes real netflag bounding boxes without swapped (rot, x, y) arguments', async () => {
+  const mockBridge = {
+    async callEda(method) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg-power', name: 'P1_Power_USB', showTitleBlock: true };
+      }
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [{ uuid: 'pg-power', name: 'P1_Power_USB', showTitleBlock: true }];
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [
+          { primitiveId: 'sh1', componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } },
+          { primitiveId: 'pR1', componentType: 'part', designator: 'R1', x: 200, y: 575, rotation: 0 },
+          { primitiveId: 'fGnd', componentType: 'netflag', net: 'GND', name: 'GND', x: 115, y: 575, rotation: 0 },
+        ];
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        return [
+          { pinNumber: '1', pinName: '1', x: 180, y: 575, rotation: 180 },
+          { pinNumber: '2', pinName: '2', x: 220, y: 575, rotation: 0 },
+        ];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') {
+        return [{ primitiveId: 'w1', net: 'GND', line: [115, 575, 180, 575] }];
+      }
+      if (method === 'sch_PrimitiveRectangle.getAll') return [];
+      if (method === 'sch_PrimitiveText.getAll') return [];
+      if (method === 'sch_PrimitivePolygon.getAll') return [];
+      if (method === 'sch_PrimitiveAttribute.getAll') return [];
+      if (method === 'sch_Netlist.getNetlist') {
+        return JSON.stringify({
+          c1: { props: { Designator: 'R1' }, pinInfoMap: { '1': { name: '1', number: '1', net: 'GND' } } },
+        });
+      }
+      if (method === 'sch_Drc.check') return [];
+      return [];
+    },
+  };
+
+  const res = await auditSchematic(mockBridge, {
+    scope: 'page',
+    page: 'P1_Power_USB',
+    run_drc: false,
+    compare_blueprints: false,
+  });
+
+  assert.equal(res.ok, true);
+  const occ = res.pages[0].geometry.occupied_bbox;
+  // GND flag at (115, 575, rot=0) has minX = 115 - 12 = 103, minY = 575 - 24 = 551 (NEVER -24 / 113!)
+  assert.ok(occ.minX >= 100, `expected occupied_bbox.minX >= 100, got ${occ.minX}`);
+  assert.ok(occ.minY >= 540, `expected occupied_bbox.minY >= 540, got ${occ.minY}`);
+  assert.equal(res.summary.out_of_sheet_clusters, 0);
+  assert.equal(res.summary.sheet_overflow, false);
+});
+
+test('netflag/netport recreate in eda_sch_edit & tidySchematic avoids EasyEDA modify error, plus wire_updates & include_wires', async () => {
+  let seq = 1;
+  const comps = [
+    { primitiveId: 'sh1', componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } },
+    { primitiveId: 'pR1', componentType: 'part', designator: 'R1', x: 1202, y: 500, rotation: 0 },
+    {
+      primitiveId: 'fVbus',
+      componentType: 'netflag',
+      net: 'VBUS_CONN',
+      name: 'VBUS_CONN',
+      x: 1242,
+      y: 500,
+      rotation: 270,
+      mirror: false,
+      component: { name: 'Power-5V' },
+    },
+  ];
+  const wires = [{ primitiveId: 'w1', net: '', line: [1202, 500, 1242, 500] }];
+  const page = { uuid: 'pg1', name: 'P1', showTitleBlock: true };
+
+  const mockBridge = {
+    async callEda(method, args = []) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { ...page };
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return [{ ...page }];
+      if (method === 'dmt_Schematic.modifySchematicPageName') {
+        page.name = args[1];
+        return true;
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') return comps.map((c) => ({ ...c }));
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        const p = comps.find((c) => c.primitiveId === args[0]);
+        return p ? [{ pinNumber: '1', pinName: '1', x: p.x, y: p.y, rotation: 0 }] : [];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return wires.map((w) => ({ ...w }));
+      if (method === 'sch_PrimitiveRectangle.getAll') return [];
+      if (method === 'sch_PrimitiveText.getAll') return [];
+      if (method === 'sch_PrimitivePolygon.getAll') return [];
+      if (method === 'sch_PrimitiveAttribute.getAll') return [];
+      if (method === 'sch_Netlist.getNetlist') {
+        return JSON.stringify({
+          c1: { props: { Designator: 'R1' }, pinInfoMap: { '1': { name: '1', number: '1', net: 'VBUS_CONN' } } },
+        });
+      }
+      if (method === 'sch_PrimitiveComponent.modify') {
+        const [pid, props] = args;
+        const target = comps.find((c) => c.primitiveId === pid);
+        if (!target) throw new Error('not found');
+        if (target.componentType !== 'part') {
+          throw new Error('仅当器件类型为元件时允许使用该函数进行修改');
+        }
+        Object.assign(target, props);
+        return { ...target };
+      }
+      if (method === 'sch_PrimitiveComponent.createNetFlag') {
+        const [ident, net, x, y, cwRot, mirror] = args;
+        const newPid = `fNew_${seq++}`;
+        const storedRot = (360 - cwRot) % 360;
+        const created = {
+          primitiveId: newPid,
+          componentType: 'netflag',
+          net,
+          name: net,
+          x,
+          y,
+          rotation: storedRot,
+          mirror: Boolean(mirror),
+          component: { name: ident },
+        };
+        comps.push(created);
+        return { ...created };
+      }
+      if (method === 'sch_PrimitiveComponent.delete') {
+        const ids = new Set(Array.isArray(args[0]) ? args[0] : [args[0]]);
+        for (let i = comps.length - 1; i >= 0; i--) {
+          if (ids.has(comps[i].primitiveId)) comps.splice(i, 1);
+        }
+        return true;
+      }
+      if (method === 'sch_PrimitiveWire.modify') {
+        const [wid, props] = args;
+        const w = wires.find((x) => x.primitiveId === wid);
+        if (w) Object.assign(w, props);
+        return w ? { ...w } : undefined;
+      }
+      return true;
+    },
+  };
+
+  // 1. eda_schematic_summary(include_wires=true) returns wires cleanly
+  const sum = await getSchematicPageSummary(mockBridge, { include_coords: true, include_wires: true });
+  assert.equal(sum.ok, true);
+  assert.equal(sum.wires.length, 1);
+  assert.equal(sum.wires[0].primitiveId, 'w1');
+
+  // 2. eda_sch_edit(modify) rotates netflag from 270 -> 0 AND attaches wire net label 'CC1' WITHOUT deleting wires or calling modify on netflag!
+  const editRes = await editSchematicPrimitives(mockBridge, {
+    action: 'modify',
+    updates: [{ primitive_id: 'fVbus', rotation: 0 }],
+    wire_updates: [{ wire_id: 'w1', net: 'CC1' }],
+  });
+  assert.equal(editRes.ok, true);
+  assert.equal(editRes.modified_count, 2);
+  assert.equal(wires.length, 1, 'rotating a netflag must NOT delete attached wires');
+  assert.equal(wires[0].net, 'CC1');
+  const flagAfterEdit = comps.find((c) => c.componentType === 'netflag');
+  assert.equal(flagAfterEdit?.rotation, 0);
+  assert.equal(flagAfterEdit?.net, 'VBUS_CONN');
+
+  // 3. tidySchematic shifts cluster (including netflag) cleanly without throwing EasyEDA modify error
+  const tidyRes = await tidySchematic(mockBridge, {
+    operations: ['snap_grid', 'home_to_sheet'],
+    verify_netlist: true,
+    auto_rollback: true,
+  });
+  assert.equal(tidyRes.ok, true);
+  assert.equal(Boolean(tidyRes.rolled_back), false);
+  const flagAfterTidy = comps.find((c) => c.componentType === 'netflag');
+  assert.ok(flagAfterTidy.x < 1140, `netflag should have homed into A4 sheet, got x=${flagAfterTidy.x}`);
+
+  // 4. rename_page reuses default P1 page
+  const renRes = await editSchematicPrimitives(mockBridge, {
+    action: 'rename_page',
+    target_page: 'P1',
+    new_page_name: 'P1_Power_USB',
+  });
+  assert.equal(renRes.ok, true);
+  assert.equal(page.name, 'P1_Power_USB');
+});
+
+test('routeOrthogonalWire enforces pin-direction lead-out >= 10 units instead of 90-degree bend at pin tip', () => {
+  // Vertically stacked right-facing pins (like U4.1 and R15.2): must lead out +X first, NOT go straight vertical!
+  const p1 = { x: 740, y: 400, rotation: 0, hasPinDirection: true };
+  const p2 = { x: 740, y: 520, rotation: 0, hasPinDirection: true };
+  const route = routeOrthogonalWire(p1, p2);
+  assert.ok(Array.isArray(route) && Array.isArray(route[0]), 'should produce multi-segment lead-out route');
+  const firstSeg = route[0];
+  assert.equal(firstSeg[0], 740);
+  assert.equal(firstSeg[1], 400);
+  assert.ok(firstSeg[2] >= 750 && firstSeg[3] === 400, `first segment must exit +X >= 10 units, got ${JSON.stringify(firstSeg)}`);
+  const lastSeg = route[route.length - 1];
+  assert.ok(lastSeg[0] >= 750 && lastSeg[1] === 520 && lastSeg[2] === 740 && lastSeg[3] === 520, `last segment must enter p2 along +X, got ${JSON.stringify(lastSeg)}`);
+
+  // Left-facing pins (like U4.4 -> R15.1): first step from U4.4 must go -X >= 10, never straight +Y at pin tip
+  const u4Pin4 = { x: 660, y: 410, rotation: 180, hasPinDirection: true };
+  const r15Pin1 = { x: 700, y: 520, rotation: 180, hasPinDirection: true };
+  const route2 = routeOrthogonalWire(u4Pin4, r15Pin1);
+  assert.ok(Array.isArray(route2) && Array.isArray(route2[0]));
+  assert.ok(route2[0][2] <= 650 && route2[0][3] === 410, `U4.4 must exit -X >= 10 before turning up, got ${JSON.stringify(route2[0])}`);
+});
+
+test('connectSchematicNets avoids slicing through placed netflags AND skips redundant parallel U-loop wires', async () => {
+  const createdWires = [];
+  let wSeq = 1;
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg-1', name: 'P3_LED_Driver', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } };
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [
+          { primitiveId: 'cR41', componentType: 'part', designator: 'R41', x: 200, y: 400, rotation: 0 },
+          { primitiveId: 'cQ20', componentType: 'part', designator: 'Q20', x: 360, y: 400, rotation: 0 },
+          // A VOUT netflag placed right between (220,400) and (340,400) at (280,400)
+          { primitiveId: 'fVout', componentType: 'netflag', net: 'VOUT', name: 'VCC', x: 280, y: 400, rotation: 270 },
+        ];
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        if (args[0] === 'cR41') {
+          return [
+            { pinNumber: '1', pinName: '1', x: 180, y: 400, rotation: 180 },
+            { pinNumber: '2', pinName: '2', x: 220, y: 400, rotation: 0 },
+          ];
+        }
+        if (args[0] === 'cQ20') {
+          return [
+            { pinNumber: '1', pinName: 'G', x: 340, y: 400, rotation: 180 },
+            { pinNumber: '2', pinName: 'S', x: 360, y: 380, rotation: 270 },
+          ];
+        }
+        return [];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return createdWires.map((w) => ({ ...w }));
+      if (method === 'sch_PrimitiveWire.create') {
+        const [line, net] = args;
+        const w = { primitiveId: `w_${wSeq++}`, line, net: net ?? '' };
+        createdWires.push(w);
+        return { ...w };
+      }
+      return true;
+    },
+  };
+
+  // First connect: R41.2 (220,400) -> Q20.1 (340,400) must detour around fVout at (280,400), NOT slice straight along y=400 through x=280!
+  const res1 = await connectSchematicNets(mockBridge, {
+    wires: [{ from: 'R41.2', to: 'Q20.1' }],
+  });
+  assert.equal(res1.ok, true);
+  assert.ok(createdWires.length > 0);
+  const slicesFlag = createdWires.some((w) => {
+    const l = w.line;
+    return Array.isArray(l) && l.length === 4 && l[1] === 400 && l[3] === 400 && Math.min(l[0], l[2]) < 280 && Math.max(l[0], l[2]) > 280;
+  });
+  assert.equal(slicesFlag, false, `wire should detour around VOUT flag at (280,400), got ${JSON.stringify(createdWires)}`);
+
+  // Second connect between same already-connected pins must be skipped (anti-U-loop guard!)
+  const countBefore = createdWires.length;
+  const res2 = await connectSchematicNets(mockBridge, {
+    wires: [{ from: 'R41.2', to: 'Q20.1' }],
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(createdWires.length, countBefore, 'duplicate connect must not add redundant U-loop wires');
+  assert.ok((res2.style_corrections ?? []).some((s) => s.includes('防自环跳过')));
+});
+
+test('tidySchematic uses two-phase atomic wire delete+recreate preserving net labels on shift AND rollback', async () => {
+  let seq = 1;
+  let wireModifyCalled = false;
+  let forceBreakNetlistAfterMove = true;
+  const comps = [
+    { primitiveId: 'cU1', componentType: 'part', designator: 'U1', x: 1220, y: 500, rotation: 0 },
+  ];
+  let wires = [
+    // Multi-branch named wire (CC1) like real EasyEDA Pro flat 8-number line
+    { primitiveId: 'wCC1', net: 'CC1', line: [1180, 500, 1210, 500, 1210, 500, 1210, 540] },
+  ];
+
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg-1', name: 'P1', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } };
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') return comps.map((c) => ({ ...c }));
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        const u = comps[0];
+        return [{ pinNumber: '1', pinName: 'CC1', x: u.x - 10, y: u.y, rotation: 180 }];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return wires.map((w) => ({ ...w }));
+      if (method === 'sch_PrimitiveRectangle.getAll') return [];
+      if (method === 'sch_PrimitiveText.getAll') return [];
+      if (method === 'sch_PrimitivePolygon.getAll') return [];
+      if (method === 'sch_PrimitiveAttribute.getAll') return [];
+      if (method === 'sch_Netlist.getNetlist') {
+        const moved = comps[0].x !== 1220;
+        if (moved && forceBreakNetlistAfterMove) {
+          return JSON.stringify({
+            projectId: 'p1',
+            components: {
+              cU1: { props: { Designator: 'U1' }, pinInfoMap: { '1': { number: '1', name: 'CC1', net: '$1N99' } } },
+              cR1: { props: { Designator: 'R1' }, pinInfoMap: { '1': { number: '1', name: '1', net: 'CC1' } } },
+            },
+          });
+        }
+        return JSON.stringify({
+          projectId: 'p1',
+          components: {
+            cU1: { props: { Designator: 'U1' }, pinInfoMap: { '1': { number: '1', name: 'CC1', net: 'CC1' } } },
+            cR1: { props: { Designator: 'R1' }, pinInfoMap: { '1': { number: '1', name: '1', net: 'CC1' } } },
+          },
+        });
+      }
+      if (method === 'sch_PrimitiveComponent.modify') {
+        const [pid, props] = args;
+        const c = comps.find((x) => x.primitiveId === pid);
+        if (c) Object.assign(c, props);
+        return { ...c };
+      }
+      if (method === 'sch_PrimitiveWire.modify') {
+        wireModifyCalled = true;
+        throw new Error('tidySchematic must not use in-place sch_PrimitiveWire.modify');
+      }
+      if (method === 'sch_PrimitiveWire.delete') {
+        const ids = new Set(Array.isArray(args[0]) ? args[0] : [args[0]]);
+        wires = wires.filter((w) => !ids.has(w.primitiveId));
+        return true;
+      }
+      if (method === 'sch_PrimitiveWire.create') {
+        const [line, net] = args;
+        const w = { primitiveId: `w_new_${seq++}`, line, net: net ?? '' };
+        wires.push(w);
+        return { ...w };
+      }
+      return true;
+    },
+  };
+
+  // Case 1: Rollback path restores both segments AND preserves net='CC1' without calling wire.modify
+  const rbRes = await tidySchematic(mockBridge, {
+    operations: ['home_to_sheet'],
+    verify_netlist: true,
+    auto_rollback: true,
+  });
+  assert.equal(rbRes.ok, false);
+  assert.equal(rbRes.rolled_back, true);
+  assert.equal(wireModifyCalled, false);
+  assert.equal(comps[0].x, 1220);
+  assert.equal(wires.length, 2, 'original 2 segments should be restored cleanly');
+  assert.ok(wires.some((w) => w.net === 'CC1' && w.line[0] === 1180 && w.line[2] === 1210), `CC1 net label & coords must survive rollback: ${JSON.stringify(wires)}`);
+
+  // Case 2: Successful shift translates all segments AND keeps net='CC1'
+  forceBreakNetlistAfterMove = false;
+  const okRes = await tidySchematic(mockBridge, {
+    operations: ['home_to_sheet'],
+    verify_netlist: true,
+    auto_rollback: true,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(wireModifyCalled, false);
+  assert.ok(comps[0].x < 1220);
+  assert.ok(wires.some((w) => w.net === 'CC1'), 'CC1 net label must be preserved after shift');
+});
+
+test('auditSchematic keeps blueprint clustering when compare_blueprints=false, detects wire body intrusion, and audit role blocks BOM deletion', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-audit-bp-'));
+  try {
+    const modDir = path.join(tmpDir, '.eda-agent', 'modules', 'T3-led');
+    await fs.mkdir(modDir, { recursive: true });
+    await fs.writeFile(
+      path.join(modDir, 'circuit.yaml'),
+      [
+        'task_id: T3-led',
+        'module: LED Array',
+        'ports: []',
+        'components:',
+        '  - ref: LED20',
+        '    value: White',
+        '    pkg: 0805',
+        '    lcsc: C51933312',
+        '  - ref: R32',
+        '    value: 100R',
+        '    pkg: 0805',
+        '    lcsc: C17408',
+        '  - ref: C99',
+        '    value: 100nF',
+        '    pkg: 0805',
+        '    lcsc: C49678',
+        'nets:',
+        '  LED_B20:',
+        '    - LED20.2',
+        '    - R32.1',
+      ].join('\n'),
+      'utf8',
+    );
+
+    let activePage = 'pg-2';
+    const pages = [
+      { uuid: 'pg-1', name: 'P1_Power', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } },
+      { uuid: 'pg-2', name: 'P3_LED', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } },
+    ];
+    const p3Comps = [
+      { primitiveId: 'cLED20', componentType: 'part', designator: 'LED20', x: 860, y: 760, rotation: 180 },
+      { primitiveId: 'cR32', componentType: 'part', designator: 'R32', x: 930, y: 760, rotation: 0 },
+      // C99 is physically disconnected from LED20/R32 (only shares blueprint T3-led) — proves blueprint clustering works even when compare_blueprints=false!
+      { primitiveId: 'cC99', componentType: 'part', designator: 'C99', x: 500, y: 500, rotation: 0 },
+      { primitiveId: 'fGnd', componentType: 'netflag', net: 'GND', name: 'GND', x: 960, y: 720, rotation: 0 },
+    ];
+    let p3Wires = [
+      // Intruding wire: segment [860,760 -> 880,760] plunges into LED20 center (860,760)
+      { primitiveId: 'wBadLed', net: 'LED_B20', line: [910, 760, 880, 760, 860, 760, 880, 760] },
+    ];
+
+    const mockBridge = {
+      async callEda(method, args) {
+        if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return pages;
+        if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return pages.find((p) => p.uuid === activePage);
+        if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { uuid: activePage };
+        if (method === 'dmt_EditorControl.openDocument') {
+          activePage = args[0];
+          return true;
+        }
+        if (method === 'sch_PrimitiveComponent.getAll') {
+          return activePage === 'pg-2' ? p3Comps.map((c) => ({ ...c })) : [];
+        }
+        if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+          if (args[0] === 'cLED20') {
+            return [
+              { pinNumber: '1', pinName: 'A', x: 840, y: 760, rotation: 180 },
+              { pinNumber: '2', pinName: 'C', x: 880, y: 760, rotation: 0 },
+            ];
+          }
+          if (args[0] === 'cR32') {
+            return [
+              { pinNumber: '1', pinName: '1', x: 910, y: 760, rotation: 180 },
+              { pinNumber: '2', pinName: '2', x: 950, y: 760, rotation: 0 },
+            ];
+          }
+          if (args[0] === 'cC99') {
+            return [
+              { pinNumber: '1', pinName: '1', x: 500, y: 520, rotation: 90 },
+              { pinNumber: '2', pinName: '2', x: 500, y: 480, rotation: 270 },
+            ];
+          }
+          return [];
+        }
+        if (method === 'sch_PrimitiveWire.getAll') return activePage === 'pg-2' ? p3Wires.map((w) => ({ ...w })) : [];
+        if (method === 'sch_PrimitiveRectangle.getAll') return [];
+        if (method === 'sch_PrimitiveText.getAll') return [];
+        if (method === 'sch_PrimitivePolygon.getAll') return [];
+        if (method === 'sch_PrimitiveAttribute.getAll') return [];
+        if (method === 'sch_Netlist.getNetlist') return JSON.stringify({});
+        if (method === 'sch_PrimitiveWire.delete') {
+          const ids = new Set(Array.isArray(args[0]) ? args[0] : [args[0]]);
+          p3Wires = p3Wires.filter((w) => !ids.has(w.primitiveId));
+          return true;
+        }
+        return true;
+      },
+    };
+
+    // 1. auditSchematic(compare_blueprints=false) still groups LED20 + R32 into 1 blueprint cluster AND flags wBadLed intrusion
+    const aud = await auditSchematic(mockBridge, {
+      scope: 'page',
+      page: 'P3_LED',
+      compare_blueprints: false,
+      run_drc: false,
+      cwd: tmpDir,
+    });
+    assert.equal(aud.ok, true);
+    assert.equal(aud.pages[0].geometry.cluster_count, 1);
+    assert.equal(aud.pages[0].geometry.clusters[0].id, 'T3-led');
+    assert.equal(aud.summary.wire_intrusion_issues, 1);
+    assert.equal(aud.pages[0].geometry.wire_intrusion_issues[0].wire_id, 'wBadLed');
+    assert.equal(aud.pages[0].geometry.wire_intrusion_issues[0].ref, 'LED20');
+
+    // 2. getSchematicPageSummary(target_page='P1_Power') switches to P1_Power cleanly
+    const sumP1 = await getSchematicPageSummary(mockBridge, { target_page: 'P1_Power' });
+    assert.equal(sumP1.ok, true);
+    assert.equal(sumP1.page.name, 'P1_Power');
+
+    // 3. audit role is blocked from deleting BOM parts (by designator or primitive_id), but allowed to delete wires!
+    const blocked1 = await editSchematicPrimitives(mockBridge, {
+      role: 'audit',
+      target_page: 'P3_LED',
+      action: 'delete',
+      designators: ['LED20'],
+    });
+    assert.equal(blocked1.ok, false);
+    const blocked2 = await editSchematicPrimitives(mockBridge, {
+      role: 'audit',
+      target_page: 'P3_LED',
+      action: 'delete',
+      primitive_ids: ['cR32'],
+    });
+    assert.equal(blocked2.ok, false);
+    const allowedWireDel = await editSchematicPrimitives(mockBridge, {
+      role: 'audit',
+      target_page: 'P3_LED',
+      action: 'delete',
+      wire_ids: ['wBadLed'],
+    });
+    assert.equal(allowedWireDel.ok, true);
+    assert.equal(p3Wires.length, 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('checkHardPlacementCollisions allows compact clean layouts (dy=20 divider, 10-unit cap/MOSFET) while still blocking real overlaps', () => {
+  const safeArea = computeSheetSafeArea([], {
+    titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } },
+  });
+  const mkObs = (ref, pinCount, minX, minY, maxX, maxY) => ({
+    ref,
+    primitiveId: `p_${ref}`,
+    pinCount,
+    bodyBBox: { minX: minX + 5, minY: minY + 5, maxX: maxX - 5, maxY: maxY - 5 },
+    fullBBox: { minX, minY, maxX, maxY },
+  });
+
+  // 1. R12 & R13 stacked vertically with dy=20 (voltage divider) -> MUST NOT hard-block!
+  const r12 = mkObs('R12', 2, 190, 500, 210, 540);
+  const r13 = mkObs('R13', 2, 190, 440, 210, 480); // gap dy = 20
+  assert.deepEqual(checkHardPlacementCollisions([], [r12, r13], safeArea), []);
+
+  // 2. 3-pin MOSFET Q20 & gate resistor R40 at dist=10 -> MUST NOT hard-block!
+  const q20 = mkObs('Q20', 3, 300, 400, 340, 440);
+  const r40 = mkObs('R40', 2, 250, 410, 290, 430); // gap dx = 10
+  assert.deepEqual(checkHardPlacementCollisions([q20], [r40], safeArea), []);
+
+  // 3. 8-pin IC U6 & decoupling cap C21 at dist=10 -> MUST NOT hard-block!
+  const u6 = mkObs('U6', 8, 400, 500, 480, 580);
+  const c21 = mkObs('C21', 2, 490, 520, 510, 560); // gap dx = 10
+  assert.deepEqual(checkHardPlacementCollisions([u6], [c21], safeArea), []);
+
+  // 4. Glued dy=5 vertical passives STILL hard-blocked!
+  const rBad = mkObs('R99', 2, 190, 455, 210, 495); // gap to r12 (minY=500) is dy=5
+  const blockers = checkHardPlacementCollisions([r12], [rBad], safeArea);
+  assert.ok(blockers.some((b) => b.includes('纵向阻容顶头过挤')));
+});
+
+test('schematic worktree isolation: ensureOrCreateSchematicPage, FIFO createCanvasMutex, and getComponentPins(target_page)', async () => {
+  // 1. Test FIFO canvas mutex strictly serializes concurrent page writes and survives errors
+  const withLock = createCanvasMutex();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const order = [];
+  const task = (label, delayMs, shouldFail = false) =>
+    withLock(async () => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      order.push(`start:${label}`);
+      await new Promise((r) => setTimeout(r, delayMs));
+      order.push(`end:${label}`);
+      inFlight--;
+      if (shouldFail) throw new Error(`boom:${label}`);
+      return label;
+    });
+
+  const [r1, r2, r3] = await Promise.allSettled([
+    task('P1', 20, false),
+    task('P2', 10, true),
+    task('P3', 5, false),
+  ]);
+  assert.equal(maxInFlight, 1, 'canvas mutex must allow at most 1 active page operation at a time');
+  assert.deepEqual(order, ['start:P1', 'end:P1', 'start:P2', 'end:P2', 'start:P3', 'end:P3']);
+  assert.equal(r1.status, 'fulfilled');
+  assert.equal(r2.status, 'rejected');
+  assert.equal(r3.status, 'fulfilled');
+
+  // 2. Test ensureOrCreateSchematicPage: rename blank P1 -> reuse P1_Power -> create P2_Breath -> getComponentPins(target_page)
+  let seq = 1;
+  let activeUuid = 'pg-1';
+  const pages = [{ uuid: 'pg-1', name: 'P1', parentSchematicUuid: 'sch-1' }];
+  const compsByPage = new Map([['pg-1', []]]);
+
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return pages.map((p) => ({ ...p }));
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        const cur = pages.find((p) => p.uuid === activeUuid);
+        return cur ? { ...cur } : undefined;
+      }
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { uuid: activeUuid };
+      if (method === 'dmt_EditorControl.openDocument') {
+        activeUuid = args[0];
+        return true;
+      }
+      if (method === 'dmt_Schematic.modifySchematicPageName') {
+        const p = pages.find((x) => x.uuid === args[0]);
+        if (p) p.name = args[1];
+        return true;
+      }
+      if (method === 'dmt_Schematic.createSchematicPage') {
+        const id = `pg-new-${seq++}`;
+        pages.push({ uuid: id, name: `P${pages.length + 1}`, parentSchematicUuid: args[0] });
+        compsByPage.set(id, []);
+        return id;
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') return compsByPage.get(activeUuid) ?? [];
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        if (args[0] === 'cU3') {
+          return [{ pinNumber: '1', pinName: 'GND', x: 300, y: 400, rotation: 180 }];
+        }
+        return [];
+      }
+      if (method === 'sch_Netlist.getNetlist') return JSON.stringify({});
+      return true;
+    },
+  };
+
+  // Renames blank P1 to P1_Power
+  const p1 = await ensureOrCreateSchematicPage(mockBridge, 'P1_Power');
+  assert.equal(p1.ok, true);
+  assert.equal(p1.action, 'renamed_blank');
+  assert.equal(p1.pageName, 'P1_Power');
+  assert.equal(pages.length, 1);
+
+  // Reuses P1_Power when requested again
+  const p1Again = await ensureOrCreateSchematicPage(mockBridge, 'P1_Power');
+  assert.equal(p1Again.ok, true);
+  assert.equal(p1Again.action, 'reused');
+  assert.equal(p1Again.pageUuid, 'pg-1');
+
+  // Creates P2_Breath as a brand new page
+  const p2 = await ensureOrCreateSchematicPage(mockBridge, 'P2_Breath');
+  assert.equal(p2.ok, true);
+  assert.equal(p2.action, 'created');
+  assert.equal(p2.pageName, 'P2_Breath');
+  assert.equal(pages.length, 2);
+
+  // Put U3 on P2_Breath, switch active tab back to P1_Power, then query getComponentPins(target_page='P2_Breath')
+  compsByPage.get(p2.pageUuid).push({
+    primitiveId: 'cU3',
+    componentType: 'part',
+    designator: 'U3',
+    x: 320,
+    y: 400,
+    rotation: 0,
+  });
+  activeUuid = 'pg-1';
+  const pinRes = await getComponentPins(mockBridge, {
+    target_page: 'P2_Breath',
+    designators: ['U3'],
+  });
+  assert.equal(pinRes.ok, true);
+  assert.equal(pinRes.components[0].designator, 'U3');
+  assert.equal(activeUuid, p2.pageUuid);
+});
+
+test('0.1-inch 2D grid A* forbids 180-degree hair-spikes on horizontal-to-flush-vertical pins & snaps all turns to 10-grid', () => {
+  // Exact P1_Power_USB regression: U1.1 (610,630, LEFT 180°) -> R6.1 (420,630, UP 90°)
+  const route = routeOrthogonalWire(
+    { x: 610, y: 630, rotation: 180, hasPinDirection: true },
+    { x: 420, y: 630, rotation: 90, hasPinDirection: true },
+  );
+  const segs = Array.isArray(route[0]) ? route : [route];
+  assert.ok(segs.length >= 2, `expected routed polyline, got ${JSON.stringify(segs)}`);
+
+  // Verify NO 180-degree reversal / hair spike between consecutive segments
+  for (let i = 1; i < segs.length; i++) {
+    const [ax, ay, bx, by] = segs[i - 1];
+    const [cx, cy, dx, dy] = segs[i];
+    const dot = (bx - ax) * (dx - cx) + (by - ay) * (dy - cy);
+    assert.ok(dot >= -0.01, `forbidden 180-degree backtrack between seg ${i - 1} and ${i}: ${JSON.stringify(segs)}`);
+  }
+
+  // Verify departure leaves U1.1 LEFT by >= 10 units and arrives into R6.1 DOWN from above by >= 10 units
+  const first = segs[0];
+  assert.equal(first[1], 630);
+  assert.ok(first[0] - first[2] >= 10, `expected >= 10 LEFT lead-out from U1.1, got ${JSON.stringify(first)}`);
+  const last = segs[segs.length - 1];
+  assert.equal(last[0], 420);
+  assert.equal(last[2], 420);
+  assert.ok(last[1] - last[3] >= 10, `expected >= 10 DOWN arrival into R6.1 from above, got ${JSON.stringify(last)}`);
+
+  // Verify every single coordinate is an integer multiple of 10 (0.1 inch)
+  for (const s of segs) {
+    for (const v of s) {
+      assert.equal(v % 10, 0, `expected 0.1-inch 10-grid coord, got ${v} in ${JSON.stringify(segs)}`);
+    }
+  }
+});
+
+test('same-net multi-target trunk tapping eliminates parallel VBUS double-track railways AND draws clean R1/D2 T-branch', async () => {
+  const createdWires = [];
+  let wireSeq = 0;
+  const comps = [
+    { primitiveId: 'cJ1', componentType: 'part', designator: 'J1', x: 155, y: 505, rotation: 0 },
+    { primitiveId: 'cD1', componentType: 'part', designator: 'D1', x: 300, y: 640, rotation: 270 },
+    { primitiveId: 'cR1', componentType: 'part', designator: 'R1', x: 340, y: 490, rotation: 270 },
+    { primitiveId: 'cD2', componentType: 'part', designator: 'D2', x: 400, y: 490, rotation: 270 },
+  ];
+  const pinMap = {
+    cJ1: [
+      { pinNumber: 'A4B9', pinName: 'VBUS', x: 190, y: 550, rotation: 0 },
+      { pinNumber: 'A5', pinName: 'CC1', x: 190, y: 530, rotation: 0 },
+      { pinNumber: 'B4A9', pinName: 'VBUS', x: 190, y: 460, rotation: 0 },
+    ],
+    cD1: [
+      { pinNumber: '1', pinName: '1', x: 300, y: 660, rotation: 90 },
+      { pinNumber: '2', pinName: '2', x: 300, y: 620, rotation: 270 },
+    ],
+    cR1: [
+      { pinNumber: '1', pinName: '1', x: 340, y: 510, rotation: 90 },
+      { pinNumber: '2', pinName: '2', x: 340, y: 470, rotation: 270 },
+    ],
+    cD2: [
+      { pinNumber: '1', pinName: '1', x: 400, y: 510, rotation: 90 },
+      { pinNumber: '2', pinName: '2', x: 400, y: 470, rotation: 270 },
+    ],
+  };
+
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg1', name: 'P1' };
+      if (method === 'sch_PrimitiveComponent.getAll') return comps;
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') return pinMap[args[0]] ?? [];
+      if (method === 'sch_PrimitiveWire.getAll') return createdWires;
+      if (method === 'sch_PrimitiveWire.create') {
+        const w = { primitiveId: `w${++wireSeq}`, line: args[0], net: args[1] };
+        createdWires.push(w);
+        return w;
+      }
+      return true;
+    },
+  };
+
+  // Connect B4A9->D1.1 then A4B9->D1.1 (unnamed VBUS!) + J1.A5->R1.1 then R1.1->D2.1 (CC1 trunk!)
+  const res = await connectSchematicNets(mockBridge, {
+    wires: [
+      { from: 'J1.B4A9', to: 'D1.1' },
+      { from: 'J1.A4B9', to: 'D1.1' },
+      { from: 'J1.A5', to: 'R1.1' },
+      { from: 'R1.1', to: 'D2.1' },
+    ],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(createdWires.length, 4);
+
+  // Wire 2 (J1.A4B9 -> VBUS trunk) MUST tap directly into Wire 1's trunk (NOT run a second parallel rail all the way to D1.1 (300,660)!)
+  const w2Line = createdWires[1].line;
+  const w2Segs = Array.isArray(w2Line[0]) ? w2Line : [w2Line];
+  const w2Last = w2Segs[w2Segs.length - 1];
+  assert.ok(
+    !(w2Last[2] === 300 && w2Last[3] === 660),
+    `expected J1.A4B9 to T-tap into VBUS trunk mid-way instead of running a parallel rail to D1.1, got ${JSON.stringify(w2Segs)}`,
+  );
+
+  // Wire 3 (J1.A5 -> R1.1) runs clean horizontal trunk y=530 and drops straight into R1.1 (340,510)
+  const w3Line = createdWires[2].line;
+  const w3Segs = Array.isArray(w3Line[0]) ? w3Line : [w3Line];
+  assert.deepEqual(w3Segs, [
+    [190, 530, 340, 530],
+    [340, 530, 340, 510],
+  ]);
+
+  // Wire 4 (R1.1 -> D2.1) extends the y=530 horizontal trunk cleanly to (400,530) -> (400,510)!
+  const w4Line = createdWires[3].line;
+  const w4Segs = Array.isArray(w4Line[0]) ? w4Line : [w4Line];
+  const w4HasMainRail530 = w4Segs.some((s) => s[1] === 530 && s[3] === 530);
+  assert.ok(
+    w4HasMainRail530,
+    `expected D2.1 to join main horizontal trunk y=530 (Figure 2!), got ${JSON.stringify(w4Segs)}`,
+  );
+});
+
+test('snapOriginToPinGrid snaps offset-5 symbols (like J1) onto 0.1-inch grid AND audit catches wire slicing across component body', async () => {
+  // 1. snapOriginToPinGrid shifts J1-like symbol (pins at x=35, y=55..45) by (+5, +5) -> pins land on 10-grid!
+  const j1Geom = {
+    pins: [
+      { pinNumber: 'A1B12', pinName: 'GND', x: 35, y: 55, rotation: 0 },
+      { pinNumber: 'A4B9', pinName: 'VBUS', x: 35, y: 45, rotation: 0 },
+      { pinNumber: '1', pinName: 'EH', x: -35, y: -55, rotation: 180 },
+    ],
+    bodyBBox: { minX: -20, minY: -70, maxX: 20, maxY: 70 },
+    fullBBox: { minX: -35, minY: -70, maxX: 35, maxY: 70 },
+  };
+  const snapped = snapOriginToPinGrid(150, 500, j1Geom, 0, false, 10);
+  assert.equal((snapped.x + 35) % 10, 0);
+  assert.equal((snapped.y + 55) % 10, 0);
+
+  // 2. analyzeLayoutCollisions warns when two vertical 2-pin passives sit side-by-side at center dx=30 (R1 & D2!)
+  const safeArea = computeSheetSafeArea([], { titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } });
+  const crowdWarn = analyzeLayoutCollisions(
+    [
+      {
+        ref: 'R1',
+        primitiveId: 'cR1',
+        x: 340,
+        y: 500,
+        rotation: 270,
+        mirror: false,
+        pinCount: 2,
+        bodyBBox: { minX: 334, minY: 490, maxX: 346, maxY: 510 },
+        fullBBox: { minX: 334, minY: 480, maxX: 346, maxY: 520 },
+      },
+      {
+        ref: 'D2',
+        primitiveId: 'cD2',
+        x: 370,
+        y: 500,
+        rotation: 270,
+        mirror: false,
+        pinCount: 2,
+        bodyBBox: { minX: 364, minY: 490, maxX: 376, maxY: 510 },
+        fullBBox: { minX: 364, minY: 480, maxX: 376, maxY: 520 },
+      },
+    ],
+    safeArea,
+  );
+  assert.ok(
+    crowdWarn.some((w) => w.includes('并排竖直') && w.includes('R1') && w.includes('D2')),
+    `expected side-by-side vertical crowding warning, got ${JSON.stringify(crowdWarn)}`,
+  );
+
+  // 3. auditSchematic detects a wire segment slicing straight across D3 body (even when both wire endpoints are far outside!)
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [{ uuid: 'pg1', name: 'P1_Power', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } }];
+      }
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg1', name: 'P1_Power', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } };
+      }
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { uuid: 'pg1' };
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [{ primitiveId: 'cD3', componentType: 'part', designator: 'D3', x: 230, y: 445, rotation: 270 }];
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        return [
+          { pinNumber: '1', pinName: '1', x: 230, y: 465, rotation: 90 },
+          { pinNumber: '2', pinName: '2', x: 230, y: 425, rotation: 270 },
+        ];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') {
+        // Horizontal VBUS wire at y=445 slicing straight across D3 center (230, 445)!
+        return [{ primitiveId: 'wVbusSlice', net: 'VBUS', line: [180, 445, 280, 445] }];
+      }
+      if (
+        method === 'sch_PrimitiveRectangle.getAll' ||
+        method === 'sch_PrimitiveText.getAll' ||
+        method === 'sch_PrimitivePolygon.getAll' ||
+        method === 'sch_PrimitiveAttribute.getAll'
+      ) {
+        return [];
+      }
+      if (method === 'sch_Netlist.getNetlist') return JSON.stringify({});
+      return true;
+    },
+  };
+  const aud = await auditSchematic(mockBridge, {
+    scope: 'page',
+    page: 'P1_Power',
+    compare_blueprints: false,
+    run_drc: false,
+  });
+  assert.equal(aud.ok, true);
+  assert.equal(aud.summary.wire_intrusion_issues, 1);
+  assert.equal(aud.pages[0].geometry.wire_intrusion_issues[0].ref, 'D3');
+  assert.ok(aud.pages[0].geometry.wire_intrusion_issues[0].detail.includes('横穿'));
+});
+
+test('renameSchematicPageVerified waits on DMT_Project.waitForReady and retries when first async rename fails (T3 fix)', async () => {
+  const pages = [{ uuid: 'pg-new', name: 'P3', parentSchematicUuid: 'sch-1' }];
+  let waitCalls = 0;
+  let renameAttempts = 0;
+
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Project.waitForReady') {
+        waitCalls++;
+        return true;
+      }
+      if (method === 'dmt_Schematic.modifySchematicPageName') {
+        renameAttempts++;
+        // Simulate EasyEDA Pro async tree rejecting attempt #1, succeeding on attempt #2
+        if (renameAttempts === 1) return false;
+        const p = pages.find((x) => x.uuid === args[0]);
+        if (p) p.name = args[1];
+        return true;
+      }
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return pages.map((p) => ({ ...p }));
+      }
+      return true;
+    },
+  };
+
+  const res = await renameSchematicPageVerified(mockBridge, 'pg-new', 'P3_Mode_LED');
+  assert.equal(res.ok, true);
+  assert.equal(res.actualName, 'P3_Mode_LED');
+  assert.equal(renameAttempts, 2);
+  assert.ok(waitCalls >= 4, `expected waitForReady barriers before & after rename, got ${waitCalls}`);
+});
+
+test('EdaBridge prefers CLI transport when available, falls back seamlessly to WS, and parses session title', async () => {
+  assert.deepEqual(parseSessionTitle('再来一次555 | 嘉立创EDA(专业版) - V4.1.126'), {
+    projectName: '再来一次555',
+    edaVersion: '4.1.126',
+  });
+
+  let cliCalls = 0;
+  let cliAlive = true;
+  const fakeCli = {
+    isAvailable: () => true,
+    getStatus: () => ({
+      available: true,
+      connected: cliAlive,
+      executable: 'C:/Program Files/lceda-pro/lceda-pro.exe',
+      edition: 'lceda-pro',
+      version: '4.1.126',
+      sessionId: cliAlive ? 'sess-1' : null,
+      sessionOrigin: 'user',
+      sessionTitle: '再来一次555 | 嘉立创EDA(专业版) - V4.1.126',
+      projectName: '再来一次555',
+      lastError: null,
+    }),
+    probeSession: async () =>
+      cliAlive ? { sessionId: 'sess-1', origin: 'user', title: '再来一次555 | 嘉立创EDA(专业版) - V4.1.126' } : null,
+    callEda: async (method) => {
+      if (!cliAlive) throw new Error('EasyEDA Pro CLI 未发现活跃编辑器窗口');
+      cliCalls++;
+      return { via: 'cli', method };
+    },
+    evalScript: async () => ({ ok: true }),
+    callCliCommand: async () => ({ ok: true }),
+    dispose: () => {},
+  };
+
+  const bridge = new EdaBridge(
+    () => {},
+    () => {},
+    { mode: 'auto', cliTransport: fakeCli },
+  );
+  const okProbe = await bridge.probeCliNow(true);
+  assert.equal(okProbe, true);
+  assert.equal(bridge.getContext().connected, true);
+  assert.equal(bridge.getContext().projectName, '再来一次555');
+  assert.equal(bridge.getTransportInfo().activeTransport, 'cli');
+
+  const r1 = await bridge.callEda('dmt_Project.getCurrentProjectInfo', []);
+  assert.deepEqual(r1, { via: 'cli', method: 'dmt_Project.getCurrentProjectInfo' });
+  assert.equal(cliCalls, 1);
+
+  // When CLI session disappears, bridge marks CLI disconnected cleanly
+  cliAlive = false;
+  const r2Probe = await bridge.probeCliNow(true);
+  assert.equal(r2Probe, false);
+  assert.equal(bridge.getTransportInfo().activeTransport, 'none');
+});
+
+test('cross-page getSchematicPageSummary & getComponentPins use SCH_Document.getElementsInRegion without switching tabs', async () => {
+  let switchCalls = 0;
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Project.getCurrentProjectInfo') return { uuid: 'proj-1' };
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg-2', name: 'P2_Breath' };
+      if (method === 'dmt_Schematic.getAllSchematicsInfo') {
+        return [{
+          name: 'Schematic1',
+          page: [
+            { uuid: 'pg-1', name: 'P1_Power' },
+            { uuid: 'pg-2', name: 'P2_Breath' },
+          ],
+        }];
+      }
+      if (method === 'dmt_EditorControl.openDocument') {
+        switchCalls++;
+        return true;
+      }
+      if (method === 'sch_Document.getElementsInRegion') {
+        assert.equal(args[0].pageName, 'P1_Power');
+        return {
+          ok: true,
+          value: [
+            { type: 'Component', primitiveId: 'cU1', designator: 'U1', x: 670, y: 600, rotation: 0 },
+            { type: 'Wire', primitiveId: 'w1', net: 'VBUS', line: [[190, 550], [300, 550]] },
+            { type: 'NetFlag', primitiveId: 'f1', net: 'GND', x: 300, y: 400, rotation: 0 },
+          ],
+        };
+      }
+      if (method === 'sch_SourcePin.getGeometry') {
+        return {
+          ok: true,
+          value: [
+            {
+              pinId: 'cU1-e4',
+              pinNumber: '1',
+              pinName: 'TS',
+              x: 610,
+              y: 630,
+              side: 'left',
+              length: 20,
+              direction: 'IN',
+              bodyBBox: { minX: 630, minY: 520, maxX: 710, maxY: 670 },
+            },
+          ],
+        };
+      }
+      if (method === 'sch_Netlist.getNetlist') return JSON.stringify({});
+      return [];
+    },
+  };
+
+  const sum = await getSchematicPageSummary(mockBridge, { target_page: 'P1_Power', include_wires: true });
+  assert.equal(sum.ok, true);
+  assert.equal(sum.page.name, 'P1_Power');
+  assert.equal(sum.counts.parts_total, 1);
+  assert.equal(sum.counts.wires, 1);
+  assert.equal(switchCalls, 0, 'cross-page summary must NOT switch active tab when getElementsInRegion succeeds');
+
+  const pins = await getComponentPins(mockBridge, { target_page: 'P1_Power', designators: ['U1'] });
+  assert.equal(pins.ok, true);
+  assert.equal(pins.via, 'source_no_tab_switch');
+  assert.equal(pins.components[0].pins[0].direction, 'IN');
+  assert.equal(pins.components[0].pins[0].side, 'left');
+  assert.deepEqual(pins.components[0].body_bbox, { minX: 630, minY: 520, maxX: 710, maxY: 670 });
+  assert.equal(switchCalls, 0, 'cross-page getComponentPins must NOT switch active tab');
+});
+
+test('eda_sch_connect marks no_connect pins via SCH_SourcePin.setNoConnect AND analyzeElectricalIntent flags E008/I001/I002', async () => {
+  const ncCalls = [];
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Project.getCurrentProjectInfo') return { uuid: 'proj-1' };
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg-1', name: 'P1_Power' };
+      if (method === 'dmt_Schematic.getAllSchematicsInfo') {
+        return [{ name: 'Schematic1', page: [{ uuid: 'pg-1', name: 'P1_Power' }] }];
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [{ primitiveId: 'cJ1', componentType: 'part', designator: 'J1', x: 155, y: 505, rotation: 0 }];
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        return [
+          { primitiveId: 'cJ1-e8', pinNumber: 'B8', pinName: 'SBU2', x: 190, y: 540, rotation: 0 },
+          { primitiveId: 'cJ1-e7', pinNumber: 'B7', pinName: 'DN2', x: 190, y: 520, rotation: 0 },
+        ];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      if (method === 'sch_SourcePin.setNoConnect') {
+        ncCalls.push(args[0]);
+        return { ok: true, value: { primitiveId: args[0].primitiveId, pinId: args[0].pinId, noConnect: true } };
+      }
+      return true;
+    },
+  };
+
+  const conn = await connectSchematicNets(mockBridge, { no_connect: ['J1.B8', 'J1.B7'] });
+  assert.equal(conn.ok, true);
+  assert.equal(conn.created.no_connects, 2);
+  assert.deepEqual(conn.no_connect_pins, ['J1.B8', 'J1.B7']);
+  assert.equal(ncCalls.length, 2);
+  assert.equal(ncCalls[0].pinId, 'cJ1-e8');
+
+  // Verify analyzeElectricalIntent catches E008 + I001 (LED + polarized cap, exempting TVS) + I002
+  const nl = {
+    components: [
+      {
+        designator: 'U1', name: 'MCU', value: 'MCU', mpn: 'MCU', dnp: false,
+        pins: [
+          { number: '1', name: 'VCC', net: 'VDD_3V3' },
+          { number: '2', name: 'GND', net: 'GND' },
+          { number: '3', name: 'OUT1', net: 'SIG_X' },
+          { number: '4', name: 'P4', net: 'N4' },
+          { number: '5', name: 'P5', net: 'N5' },
+          { number: '6', name: 'P6', net: 'N6' },
+        ],
+      },
+      {
+        designator: 'U2', name: 'BUF', value: '74HC14', mpn: '74HC14', dnp: false,
+        pins: [{ number: '2', name: '1Y', net: 'SIG_X' }],
+      },
+      {
+        designator: 'LED1', part: 'GL0805', value: 'WHITE', description: 'LED', dnp: false,
+        pins: [
+          { number: '1', name: 'A', net: 'GND' },
+          { number: '2', name: 'K', net: 'VSYS' },
+        ],
+      },
+      {
+        designator: 'D1', part: 'PESD5V0S1BA', value: 'PESD5V0S1BA', description: 'TVS', dnp: false,
+        pins: [
+          { number: '1', name: 'A', net: 'GND' },
+          { number: '2', name: 'K', net: 'VBUS' },
+        ],
+      },
+    ],
+    nets: new Map([
+      ['SIG_X', [
+        { designator: 'U1', pin: '3', pinName: 'OUT1', dnp: false },
+        { designator: 'U2', pin: '2', pinName: '1Y', dnp: false },
+      ]],
+      ['GND', [
+        { designator: 'U1', pin: '2', pinName: 'GND', dnp: false },
+        { designator: 'LED1', pin: '1', pinName: 'A', dnp: false },
+        { designator: 'D1', pin: '1', pinName: 'A', dnp: false },
+      ]],
+      ['VDD_3V3', [{ designator: 'U1', pin: '1', pinName: 'VCC', dnp: false }]],
+    ]),
+  };
+  const issues = analyzeElectricalIntent(nl, new Map([['U1.3', 'OUT'], ['U2.2', 'OUTPUT']]));
+  assert.ok(issues.some((i) => i.code === 'E008' && i.net === 'SIG_X'));
+  assert.ok(issues.some((i) => i.code === 'I001' && i.refs.includes('LED1')));
+  assert.ok(!issues.some((i) => i.code === 'I001' && i.refs.includes('D1')), 'TVS D1 anode on GND must be exempt');
+  assert.ok(issues.some((i) => i.code === 'I002' && i.net === 'VDD_3V3'));
 });
