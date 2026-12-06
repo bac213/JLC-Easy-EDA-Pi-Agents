@@ -5,6 +5,28 @@ const DAEMON_URL = (process.env.EDA_DAEMON_URL || "http://127.0.0.1:49620").repl
 const PINION_URL = (process.env.PINION_UI_URL || "http://127.0.0.1:49630").replace(/\/+$/, "");
 const AGENT_ROLE = (process.env.EDA_AGENT_ROLE || "general").trim().toLowerCase();
 const CURRENT_SESSION_ID = (process.env.EDA_SESSION_ID || "").trim();
+const BOUND_TARGET_PAGE = (process.env.EDA_TARGET_PAGE || "").trim();
+const ownedScriptPages = new Set<string>(BOUND_TARGET_PAGE ? [BOUND_TARGET_PAGE.toLowerCase()] : []);
+
+function resolveBoundPage(
+  requested: string | undefined,
+  enforceWriteIsolation: boolean,
+): { ok: true; page?: string } | { ok: false; error: string } {
+  const req = (requested ?? "").trim();
+  if (AGENT_ROLE !== "script" || !BOUND_TARGET_PAGE) {
+    return { ok: true, page: req || undefined };
+  }
+  if (!req) {
+    return { ok: true, page: BOUND_TARGET_PAGE };
+  }
+  if (enforceWriteIsolation && !ownedScriptPages.has(req.toLowerCase())) {
+    return {
+      ok: false,
+      error: `图页隔离拦截：当前脚本子会话已强绑定专属图页 "${BOUND_TARGET_PAGE}"，禁止向其他模块图页 "${req}" 写入！若本模块页满需要扩展子页，请先调用 eda_sch_edit(action="create_page", page_name="...") 创建专属新页。`,
+    };
+  }
+  return { ok: true, page: req };
+}
 
 function buildFetchSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const timeoutSig = AbortSignal.timeout(timeoutMs);
@@ -119,6 +141,50 @@ function asTextResult(data: unknown, isError = false) {
 }
 
 export default function edaToolsExtension(pi: ExtensionAPI) {
+  // 0. Context-window image pruning: keep only the most recent toolResult screenshots in LLM context
+  // so long script/selection/orchestrator sessions don't carry 5~11 historical PNGs across 50+ turns.
+  // (The `context` hook transforms only the outbound LLM payload; Pinion UI & JSONL keep all images.)
+  const MAX_RECENT_TOOL_IMAGES = AGENT_ROLE === "audit" ? 3 : 2;
+  pi.on("context", (event) => {
+    const msgs = event.messages;
+    if (!Array.isArray(msgs) || msgs.length === 0) return;
+
+    const imageToolMsgIndices: number[] = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i] as { role?: string; content?: unknown };
+      if (m?.role !== "toolResult" || !Array.isArray(m.content)) continue;
+      if (m.content.some((b: unknown) => (b as { type?: string })?.type === "image")) {
+        imageToolMsgIndices.push(i);
+      }
+    }
+    if (imageToolMsgIndices.length <= MAX_RECENT_TOOL_IMAGES) return;
+
+    const pruneIndices = new Set(
+      imageToolMsgIndices.slice(0, imageToolMsgIndices.length - MAX_RECENT_TOOL_IMAGES),
+    );
+    const nextMessages = msgs.map((msg, idx) => {
+      if (!pruneIndices.has(idx)) return msg;
+      const m = msg as unknown as {
+        role?: string;
+        content?: Array<{ type?: string; [k: string]: unknown }>;
+        [k: string]: unknown;
+      };
+      if (!Array.isArray(m.content)) return msg;
+      let replaced = 0;
+      const nextContent = m.content.map((block) => {
+        if (block?.type !== "image") return block;
+        replaced++;
+        return {
+          type: "text",
+          text: `[历史工具截图 #${replaced} 已自动折叠以压缩上下文；其 JSON 摘要与本地路径已保留在同条消息中，如需重看请重新渲染或读取]`,
+        };
+      });
+      return { ...m, content: nextContent } as unknown as typeof msg;
+    });
+
+    return { messages: nextMessages };
+  });
+
   // 0A. High-level EDA project & pages overview (available to all roles)
   pi.registerTool({
     name: "eda_project_overview",
@@ -139,6 +205,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     description:
       "读取当前打开原理图页的精简结构：当前页图框边界与绘图安全区 canvas（含 drawable_bbox、右下角标题栏 title_block_bbox、推荐主绘图区 recommended_main_area 及已有器件占用区）、器件清单（位号/型号/值/立创C编号/封装/primitiveId 及 dnp 标记）、电源与网络标签统计（netflag）、端口符号（netport）及文字注释（texts）。可选按关键词过滤或附带坐标。",
     parameters: Type.Object({
+      target_page: Type.Optional(
+        Type.String({
+          description: "可选目标原理图页名或 UUID；传入时自动切换到该页再读取，避免读错当前活跃页",
+        }),
+      ),
       filter: Type.Optional(
         Type.String({
           description: "可选过滤关键词（按位号/型号/值/C编号/封装/端口名模糊匹配，如 'U'、'MS5351'、'CLK'）",
@@ -150,16 +221,25 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             "是否返回器件、旗标(netflag)、端口(netport)及文字注释(texts)的 primitiveId 与 (x, y, rotation) 坐标（用于定位或 eda_sch_edit 精准删改），默认 false",
         }),
       ),
+      include_wires: Type.Optional(
+        Type.Boolean({
+          description:
+            "是否同时返回当前页导线的精简清单（primitiveId、net 网络标签、line 坐标数组），便于直接传给 eda_sch_edit(modify/delete) 而无需翻查底层 eda_query，默认 false",
+        }),
+      ),
       limit: Type.Optional(
         Type.Number({ description: "最多返回器件数，默认 120，上限 300", minimum: 10, maximum: 300 }),
       ),
     }),
     async execute(_toolCallId, params, signal) {
+      const bound = resolveBoundPage(params.target_page, false);
       const result = (await postJson(
         "/api/eda/inspect/schematic",
         {
+          target_page: bound.ok ? bound.page : params.target_page,
           filter: params.filter,
           include_coords: params.include_coords,
+          include_wires: params.include_wires,
           limit: params.limit,
         },
         25000,
@@ -236,6 +316,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     description:
       "查询当前原理图页上【已放置】器件的精确引脚编号、引脚名、画布绝对坐标 (x, y) 及所属网络名。原理图连线施工或核对已摆器件引脚坐标时使用（查未放置库器件的符号引脚请用 search_parts(lcsc_ids=[...], inspect_eda_lib=true) 或 eda_sch_place(preview_only=true)）。",
     parameters: Type.Object({
+      target_page: Type.Optional(
+        Type.String({
+          description: "可选目标原理图页名或 UUID（脚本子会话若已绑定专属图页则默认自动锁定该页）",
+        }),
+      ),
       designators: Type.Optional(
         Type.Array(Type.String(), {
           description: "当前页器件位号列表，例如 ['U3', 'C12']",
@@ -248,9 +333,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, signal) {
+      const bound = resolveBoundPage(params.target_page, false);
       const result = (await postJson(
         "/api/eda/inspect/pins",
         {
+          target_page: bound.ok ? bound.page : params.target_page,
           designators: params.designators,
           primitive_ids: params.primitive_ids,
         },
@@ -302,10 +389,24 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       ),
       width: Type.Optional(
         Type.Number({
-          description: "整页导出时的图片像素宽度（仅 mode='full' 有效），默认 1800，范围 800~3200",
+          description: "整页或局部区域导出时的图片像素宽度，默认 1800，范围 800~3200",
           minimum: 800,
           maximum: 3200,
         }),
+      ),
+      region: Type.Optional(
+        Type.Object(
+          {
+            minX: Type.Number({ description: "局部放大区域最小 X 坐标" }),
+            minY: Type.Number({ description: "局部放大区域最小 Y 坐标" }),
+            maxX: Type.Number({ description: "局部放大区域最大 X 坐标" }),
+            maxY: Type.Number({ description: "局部放大区域最大 Y 坐标" }),
+          },
+          {
+            description:
+              "可选局部高清放大区域（基于 EasyEDA Pro CLI SCH_Document.renderRegion，跨页免切标签页直出局部高清图，特别适合审计员放大细看密集区/文字叠压/连线细节）",
+          },
+        ),
       ),
       restore_tab: Type.Optional(
         Type.Boolean({
@@ -314,12 +415,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const bound = resolveBoundPage(params.page, false);
       const result = (await postJson(
         "/api/eda/inspect/render",
         {
-          page: params.page,
+          page: bound.ok ? bound.page : params.page,
           mode: params.mode,
           width: params.width,
+          region: params.region,
           restore_tab: params.restore_tab,
           cwd: ctx.cwd,
         },
@@ -428,10 +531,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const bound = resolveBoundPage(params.page, false);
         const result = (await postJson(
           "/api/eda/sch/audit",
           {
             ...params,
+            ...(params.scope !== "project" && bound.ok && bound.page ? { page: bound.page } : {}),
             role: AGENT_ROLE,
             cwd: ctx.cwd,
           },
@@ -514,10 +619,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const bound = resolveBoundPage(params.target_page, true);
+        if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
         const result = (await postJson(
           "/api/eda/sch/tidy",
           {
             ...params,
+            target_page: bound.page,
             role: AGENT_ROLE,
             cwd: ctx.cwd,
           },
@@ -529,30 +637,31 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 2A. High-level declarative schematic placement (script role ONLY)
-  if (AGENT_ROLE === "script") {
-    const PinAlignSchema = Type.Object(
-      {
-        my_pin: Type.String({ description: "本器件要对齐的引脚号或引脚名，如 '2'、'1'、'A'" }),
-        to: Type.String({
-          description: "目标锚点引脚 '位号.引脚号/名'（如 'U1.12'），支持画布已有器件或同批次前面刚摆的器件",
+  // Shared PinAlignSchema for script & audit layout/re-routing tools
+  const PinAlignSchema = Type.Object(
+    {
+      my_pin: Type.String({ description: "本器件要对齐的引脚号或引脚名，如 '2'、'1'、'A'" }),
+      to: Type.String({
+        description: "目标锚点引脚 '位号.引脚号/名'（如 'U1.12'），支持画布已有器件或同批次前面刚摆的器件",
+      }),
+      gap: Type.Optional(
+        Type.Number({
+          description: "沿目标引脚向外引出方向退出的距离（10 mil 单位，如 50~80）；与 offset_x/offset_y 可叠加",
         }),
-        gap: Type.Optional(
-          Type.Number({
-            description: "沿目标引脚向外引出方向退出的距离（10 mil 单位，如 50~80）；与 offset_x/offset_y 可叠加",
-          }),
-        ),
-        offset_x: Type.Optional(Type.Number({ description: "相对目标引脚的附加 X 偏移（10 mil 单位），默认 0" })),
-        offset_y: Type.Optional(Type.Number({ description: "相对目标引脚的附加 Y 偏移（10 mil 单位），默认 0" })),
-      },
-      { description: "按引脚精确对齐摆放（服务端自动根据符号几何反解并零误差闭环修正，无需心算坐标）" },
-    );
+      ),
+      offset_x: Type.Optional(Type.Number({ description: "相对目标引脚的附加 X 偏移（10 mil 单位），默认 0" })),
+      offset_y: Type.Optional(Type.Number({ description: "相对目标引脚的附加 Y 偏移（10 mil 单位），默认 0" })),
+    },
+    { description: "按引脚精确对齐摆放（服务端自动根据符号几何反解并零误差闭环修正，无需心算坐标）" },
+  );
 
+  // 2A. High-level declarative schematic placement (script role ONLY — audit cannot add BOM parts)
+  if (AGENT_ROLE === "script") {
     pi.registerTool({
       name: "eda_sch_place",
       label: "原理图几何预查与对齐放器件",
       description:
-        "支持两种模式：(1) preview_only=true（推荐先跑，不限数量）：不改画布，一次查清当前页图框安全区 canvas 及所有待摆器件的符号尺寸、各边引脚分布与 2-pin 旋转提示 rotate_hint；(2) 微子块摆放（单批硬上限 8 颗，且必须把当前子块连好线才能开下一块）：【原理图画布免费，请大方摆开绝不要把器件挤在一小块里！】主干 IC/连接器外缘净空 >= 120~180，外围阻容感优先用 align:{my_pin,to,gap:50~80} 精确对齐引脚（对地电容/下拉电阻摆在电源/信号线下方使 GND 朝下）。写前自动做碰撞/标题栏拦截预检（重叠直接拒写不脏画布），摆完返回精确引脚坐标、layout_warnings 及下一子块宽敞起点 canvas_occupancy。",
+        "支持两种模式：(1) preview_only=true（先跑一次）：不改画布，返回安全区 canvas、推荐起步坐标 suggested_start 及待摆器件真实尺寸、各边引脚分布与 rotate_hint；(2) 微子块摆放（单批上限 8 颗，建议每块 2~5 颗，摆 1 块立刻连线再开下一块，严禁预先脑算全模块坐标）：主干 IC/连接器外缘净空 >= 120~180，外围阻容优先用 align:{my_pin,to,gap:50~80} 精确对齐引脚。写前自动拦截碰撞/标题栏侵入，摆完返回精确引脚坐标、layout_warnings 及下一子块宽敞起点 canvas_occupancy。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
@@ -619,11 +728,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
       }),
       async execute(_toolCallId, params, signal) {
+        const bound = resolveBoundPage(params.target_page, params.preview_only !== true);
+        if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
         const result = (await postJson(
           "/api/eda/sch/place",
           {
             role: AGENT_ROLE,
-            target_page: params.target_page,
+            target_page: bound.page,
             preview_only: params.preview_only,
             components: params.components,
             region_box: params.region_box,
@@ -635,12 +746,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         return asTextResult(result, result?.ok === false);
       },
     });
+  }
 
+  // 2A-2. Declarative schematic wiring & edit/re-layout (script AND audit roles)
+  // Audit can move/rotate/align parts and delete/re-route messy wires/flags/ports directly,
+  // while server-side guards block audit from deleting BOM parts.
+  if (AGENT_ROLE === "script" || AGENT_ROLE === "audit") {
     pi.registerTool({
       name: "eda_sch_connect",
       label: "原理图避障连线与汇流旗标",
       description:
-        "声明式批量连线与挂旗标。必须遵守原理图工程规范：(1) 所有电源网络（VDD/VCC/VBUS/VBAT/SYS_IN/5V/3V3 等）与地网络（GND/AGND/PGND）必须放在 flags 中用标准电源/地符号（全局天然跨页互通；严禁对电源/地使用 ports 或普通 NET 标签，更严禁调 eda_mutate 强建电源 NetPort）；(2) 子块之间及对外普通信号请优先使用方向准确的 ports（IN/OUT/BI，如差分/双向数据用 BI、采样输出用 OUT、使能/检测输入用 IN）；(3) 所有连在引脚/导线末端的电源/地旗标与网络端口（含 IN/OUT/BI）均由引擎严格按末端导线出口方向自动顺线朝外对齐，日常请留空 rotation；(4) 尽量不使用普通网络标签（NET），仅在同子块内部极短距离做局部助记（如 CC1/CC2）；(5) 同侧相同网络引脚（如 B1A12+SHELL1~4、双 VBUS/OUT/BAT、并联去耦电容排）请合并进 pins:[...] 走公共汇流母线（连续相邻同网引脚服务端也会自动合并）；(6) 夹缝引脚可用 bend_y 上下直角拐弯避让相邻线（正值向上、负值向下）。",
+        "声明式批量连线与挂旗标（支持 script 施工与 audit 挪件后重布）。规范：(1) 电源/地一律放 flags 挂标准 Power/GND 符号（严禁对电源/地用 ports/NET 标签或 eda_mutate）；(2) 同页信号优先物理导线直连，克制使用 NET 标签（严禁为省走线插悬空短线天线贴标签，已直连的局部内部节点不贴网名），跨块/跨页信号用方向准确的 ports（IN/OUT/BI）；(3) 引脚顺向出线>=10格防尖端90°直折、避让已放旗标、防冗余U型自环、旗标/端口方向对齐与夹缝 L 形避让均由服务端自动完成，日常留空 rotation/stub/bend_y。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -745,16 +861,25 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             },
           ),
         ),
+        no_connect: Type.Optional(
+          Type.Array(Type.String(), {
+            description:
+              "显式标记为非连接（No-Connect 红色 ×）的悬空引脚列表，如 ['J1.B8','J1.B7','U7.3']，用于消除刻意悬空脚的 DRC 警告",
+          }),
+        ),
       }),
       async execute(_toolCallId, params, signal) {
+        const bound = resolveBoundPage(params.target_page, true);
+        if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
         const result = (await postJson(
           "/api/eda/sch/connect",
           {
             role: AGENT_ROLE,
-            target_page: params.target_page,
+            target_page: bound.page,
             wires: params.wires,
             flags: params.flags,
             ports: params.ports,
+            no_connect: params.no_connect,
           },
           180000,
           signal,
@@ -767,27 +892,31 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_edit",
       label: "原理图修改、清理与切页",
       description:
-        "用于视觉/碰撞/DRC 自检后的局部返工与页面管理：modify（按位号/ID 移动、引脚对齐 align、旋转、改位号/值/DNP；移动/旋转已连线器件时默认自动清理遗留旧导线与旧旗标防悬空残线和穿件短路，移完后重连即可）、delete（按位号或各类图元 ID 精准删除局部重画）、switch_page（切换页）、create_page（新建并命名原理图页）。",
+        "用于视觉/碰撞/DRC 自检后的局部返工、审计挪件重布与页面管理：modify（按位号/ID 移动、引脚对齐 align、旋转、改位号/值/DNP；也原生支持按 primitive_id 移动/旋转/改名 netflag 与 netport 旗标端口，以及通过 wire_updates 批量改导线网络标签；移动/旋转已连线器件时默认自动清理遗留旧导线与旧旗标防悬空残线和穿件短路）、delete（精准删除局部废线/旗标/端口/外框重画；audit 角色受服务端保护严禁删除真实 BOM 器件）、switch_page / create_page / rename_page / delete_page。",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("modify"),
           Type.Literal("delete"),
           Type.Literal("switch_page"),
           Type.Literal("create_page"),
+          Type.Literal("rename_page"),
+          Type.Literal("delete_page"),
         ]),
         target_page: Type.Optional(Type.String({ description: "可选目标原理图页" })),
-        page_name: Type.Optional(Type.String({ description: "switch_page / create_page 的目标页名" })),
+        page_name: Type.Optional(Type.String({ description: "switch_page / create_page / delete_page 的目标页名" })),
+        new_page_name: Type.Optional(Type.String({ description: "rename_page 必填：改名后的新图页名" })),
+        force: Type.Optional(Type.Boolean({ description: "delete_page 可选：设为 true 允许强制删除非空页（默认 false 仅允许删空页）" })),
         cleanup_wires: Type.Optional(
           Type.Boolean({
             description:
-              "modify 移动/旋转器件时是否自动清理附着在旧引脚位置的残留导线与旗标/端口（默认 true，防悬空残线和穿件短路）",
+              "modify 移动/旋转器件时是否自动清理附着在旧引脚位置的残留导线与旗标/端口（默认 true，防悬空残线和穿件短路；仅改 netflag/netport 时不会误删导线）",
           }),
         ),
         updates: Type.Optional(
           Type.Array(
             Type.Object({
               designator: Type.Optional(Type.String({ description: "当前位号，如 C1" })),
-              primitive_id: Type.Optional(Type.String({ description: "器件 primitiveId（二选一）" })),
+              primitive_id: Type.Optional(Type.String({ description: "器件/netflag/netport 的 primitiveId（二选一）" })),
               new_designator: Type.Optional(Type.String({ description: "改名后的新位号" })),
               x: Type.Optional(Type.Number()),
               y: Type.Optional(Type.Number()),
@@ -795,9 +924,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               rotation: Type.Optional(Type.Number()),
               mirror: Type.Optional(Type.Boolean()),
               value: Type.Optional(Type.String()),
+              net: Type.Optional(Type.String({ description: "仅 netflag/netport 生效：修改其绑定网络名" })),
               dnp: Type.Optional(Type.Boolean()),
               add_into_pcb: Type.Optional(Type.Boolean()),
             }),
+          ),
+        ),
+        wire_updates: Type.Optional(
+          Type.Array(
+            Type.Object({
+              wire_id: Type.String({ description: "导线 primitiveId（可从 eda_schematic_summary(include_wires=true) 获取）" }),
+              net: Type.Optional(Type.String({ description: "要挂载或修改的导线网络标签名，如 CC1" })),
+              line: Type.Optional(Type.Any({ description: "可选：修改导线折线坐标" })),
+            }),
+            { description: "modify 专用：批量修改导线网络标签或路径，无需删线重画" },
           ),
         ),
         designators: Type.Optional(Type.Array(Type.String(), { description: "delete：按位号删除器件" })),
@@ -807,15 +947,31 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         rect_ids: Type.Optional(Type.Array(Type.String(), { description: "delete：删除指定矩形框 ID" })),
       }),
       async execute(_toolCallId, params, signal) {
+        const isPageCreation = params.action === "create_page";
+        const isSwitchOnly = params.action === "switch_page";
+        const rawTarget =
+          isSwitchOnly || params.action === "delete_page"
+            ? params.page_name || params.target_page
+            : params.target_page;
+        const bound = isPageCreation
+          ? { ok: true as const, page: params.target_page }
+          : resolveBoundPage(rawTarget, !isSwitchOnly);
+        if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
         const result = (await postJson(
           "/api/eda/sch/edit",
           {
             role: AGENT_ROLE,
             action: params.action,
-            target_page: params.target_page,
-            page_name: params.page_name,
+            target_page: isPageCreation ? params.target_page : bound.page,
+            page_name:
+              isSwitchOnly || params.action === "delete_page"
+                ? (bound.page ?? params.page_name)
+                : params.page_name,
+            new_page_name: params.new_page_name,
+            force: params.force,
             cleanup_wires: params.cleanup_wires,
             updates: params.updates,
+            wire_updates: params.wire_updates,
             designators: params.designators,
             primitive_ids: params.primitive_ids,
             wire_ids: params.wire_ids,
@@ -824,7 +980,26 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           60000,
           signal,
-        )) as { ok?: boolean };
+        )) as {
+          ok?: boolean;
+          pageName?: string;
+          pageUuid?: string;
+          page_name?: string;
+          page_uuid?: string;
+          new_name?: string;
+          new_page_name?: string;
+        };
+        if (result?.ok) {
+          if (params.action === "create_page") {
+            const createdName = result.page_name || result.pageName || params.page_name?.trim();
+            const createdUuid = result.page_uuid || result.pageUuid;
+            if (createdName) ownedScriptPages.add(createdName.toLowerCase());
+            if (createdUuid) ownedScriptPages.add(createdUuid.toLowerCase());
+          } else if (params.action === "rename_page") {
+            const renamed = result.new_name || result.new_page_name || params.new_page_name?.trim();
+            if (renamed) ownedScriptPages.add(renamed.toLowerCase());
+          }
+        }
         return asTextResult(result, result?.ok === false);
       },
     });
@@ -851,11 +1026,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
       }),
       async execute(_toolCallId, params, signal) {
+        const bound = resolveBoundPage(undefined, true);
         const result = (await postJson(
           "/api/eda/rpc",
           {
             mode: "mutate",
             role: AGENT_ROLE,
+            ...(bound.ok && bound.page ? { target_page: bound.page } : {}),
             operations: params.operations,
           },
           60000,
@@ -1173,52 +1350,60 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             : AGENT_ROLE === "audit"
               ? "图页整理与全图复核完成后，将完整 Markdown 审计报告落盘至 .eda-agent/audit-report.md（并自动归档至 .eda-agent/audits/），同时自动回调唤醒编排主会话。"
               : "脚本绘制并回读自检完成后，将验收结论追加写入 modules/<task_id>/design.md，同时把任务状态更新为 completed（无权覆写 circuit.yaml）。",
-      parameters: Type.Object({
-        task_id: Type.Optional(
-          Type.String({
-            description: "选型/脚本/主会话必填（如 T1-power）；审计角色可选（省略时自动按 audit_scope 与 target_page 生成标识）",
-          }),
-        ),
-        summary: Type.String({ description: "简明交付/修订/审计结论摘要" }),
-        circuit_yaml: Type.Optional(
-          Type.String({
-            description: "选型角色必填、主会话修订时选填：符合 CircuitYamlSchema 的完整 YAML 1.2 文本",
-          }),
-        ),
-        design_md: Type.Optional(
-          Type.String({
-            description: "选型角色推荐填写、主会话修订时选填：给人与下游 Agent 阅读的完整 Markdown 设计说明",
-          }),
-        ),
-        report_md: Type.Optional(
-          Type.String({
-            description: "审计角色必填：完整 Markdown 审计报告（含整修前后对比、DRC/蓝图/跨页端口/视觉复核结论，以及 P0/P1/P2 问题清单与归属 task_id）",
-          }),
-        ),
-        audit_scope: Type.Optional(
-          Type.Union([Type.Literal("page"), Type.Literal("project")], {
-            description: "审计角色填写：'page'（单页审计）或 'project'（全工程整体审计）",
-          }),
-        ),
-        target_page: Type.Optional(
-          Type.String({ description: "审计角色可选：本次审计的原理图页名" }),
-        ),
-        verdict: Type.Optional(
-          Type.Union(
-            [Type.Literal("pass"), Type.Literal("pass_with_warnings"), Type.Literal("fail")],
-            {
-              description:
-                "审计角色填写：'pass'（全部通过）、'pass_with_warnings'（无 P0 阻断但有优化建议）、'fail'（存在 P0 电气错线/缺件/未解溢页需返工）",
-            },
-          ),
-        ),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      parameters:
+        AGENT_ROLE === "audit"
+          ? Type.Object({
+              summary: Type.String({ description: "简明审计结论摘要" }),
+              report_md: Type.String({
+                description:
+                  "完整 Markdown 审计报告（含整修前后对比、DRC/蓝图/跨页端口/视觉复核结论，以及 P0/P1/P2 问题清单与归属 task_id）",
+              }),
+              audit_scope: Type.Union([Type.Literal("page"), Type.Literal("project")], {
+                description: "审计范围：'page'（单页审计）或 'project'（全工程整体审计）",
+              }),
+              verdict: Type.Union(
+                [Type.Literal("pass"), Type.Literal("pass_with_warnings"), Type.Literal("fail")],
+                {
+                  description:
+                    "'pass'（全部通过）、'pass_with_warnings'（无 P0 阻断但有优化建议）、'fail'（存在 P0 电气错线/缺件/未解溢页需返工）",
+                },
+              ),
+              target_page: Type.Optional(
+                Type.String({ description: "本次审计的原理图页名（单页审计必填）" }),
+              ),
+              task_id: Type.Optional(
+                Type.String({ description: "可选：留空时自动按 audit_scope 与 target_page 生成标识" }),
+              ),
+            })
+          : Type.Object({
+              task_id: Type.String({
+                description: "必填：plan.yaml 中的任务 ID，如 T1-power",
+              }),
+              summary: Type.String({ description: "简明交付/修订结论摘要" }),
+              circuit_yaml: Type.Optional(
+                Type.String({
+                  description: "选型角色必填、主会话修订时选填：符合 CircuitYamlSchema 的完整 YAML 1.2 文本",
+                }),
+              ),
+              design_md: Type.Optional(
+                Type.String({
+                  description: "选型角色推荐填写、主会话修订时选填：给人与下游 Agent 阅读的完整 Markdown 设计说明",
+                }),
+              ),
+            }),
+      async execute(_toolCallId, params: Record<string, unknown>, signal, _onUpdate, ctx) {
+        let resolvedTaskId = typeof params.task_id === "string" ? params.task_id.trim() : "";
+        if (!resolvedTaskId && AGENT_ROLE !== "audit") {
+          const yamlText = typeof params.circuit_yaml === "string" ? params.circuit_yaml : "";
+          const m = yamlText.match(/^\s*task_id\s*:\s*["']?([^"'\r\n#]+)["']?/m);
+          if (m?.[1]?.trim()) resolvedTaskId = m[1].trim();
+          else if (process.env.EDA_TASK_ID?.trim()) resolvedTaskId = process.env.EDA_TASK_ID.trim();
+        }
         const result = (await postJson(
           "/api/workflow/artifact",
           {
             cwd: ctx.cwd,
-            task_id: params.task_id ?? "",
+            task_id: resolvedTaskId,
             role: AGENT_ROLE,
             circuit_yaml: params.circuit_yaml,
             design_md: params.design_md,
@@ -1257,7 +1442,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 action: "notify_parent",
                 session_id: CURRENT_SESSION_ID,
                 cwd: ctx.cwd,
-                task_id: params.task_id || result.task_id || "",
+                task_id: resolvedTaskId || result.task_id || "",
                 role: AGENT_ROLE,
                 summary: params.summary,
                 new_status: result.status ?? result.new_status,
