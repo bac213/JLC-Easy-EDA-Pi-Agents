@@ -57,6 +57,7 @@ async function createDb(): Promise<BunSQLiteDatabase<typeof schema>> {
           cwd TEXT NOT NULL,
           parent_session_id TEXT,
           agent_role TEXT,
+          target_page TEXT,
           provider TEXT,
           model_id TEXT,
           thinking_level TEXT,
@@ -102,6 +103,9 @@ async function createDb(): Promise<BunSQLiteDatabase<typeof schema>> {
     }
     if (!columns.has("agent_role")) {
       sqlite.exec("ALTER TABLE sessions ADD COLUMN agent_role TEXT");
+    }
+    if (!columns.has("target_page")) {
+      sqlite.exec("ALTER TABLE sessions ADD COLUMN target_page TEXT");
     }
   } catch (err) {
     console.error("[db] column migration failed", err);

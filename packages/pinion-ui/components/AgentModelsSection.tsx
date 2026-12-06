@@ -57,10 +57,10 @@ const ROLE_META: ReadonlyArray<{
     zh: "脚本子会话",
     en: "Script",
     badgeCls: "bg-success/15 text-success border-success/30",
-    descZh: "严格按 circuit.yaml 调 EDA 写接口摆器件、连线、贴网络标签并回读 DRC",
-    descEn: "Places parts, wires nets & runs DRC strictly from circuit.yaml",
-    fallbackHintZh: "留空则自动继承父会话模型（无父会话时用 Pi 默认）",
-    fallbackHintEn: "Blank inherits parent session model",
+    descZh: "严格按 circuit.yaml 调 EDA 写接口摆器件、连线、贴网络标签并回读 DRC（推荐将思考等级设为「低 (low)」，避免布局陷入长思考自旋、加快分步迭代）",
+    descEn: "Places parts, wires nets & runs DRC strictly from circuit.yaml (recommended thinking level: Low to avoid layout overthinking loops)",
+    fallbackHintZh: "模型留空则继承父会话；可单独把思考等级设为「低 (low)」",
+    fallbackHintEn: "Blank model inherits parent; you can set Thinking to Low independently",
   },
   {
     id: "audit",
@@ -205,7 +205,7 @@ export function AgentModelsSection({
           </div>
           <p className="mt-1 text-[12px] leading-relaxed text-fg-subtle">
             {isZh
-              ? "为编排、选型、脚本与通用角色分别指定默认模型与思考等级。新建会话或主会话派发子会话时会自动按此配置启动。"
+              ? "为编排、选型、脚本、审计与通用角色分别指定默认模型与思考等级。新建会话或主会话派发子会话时会自动按此配置启动。"
               : "Assign default models and thinking levels per agent role. Applied automatically on new sessions and dispatched subsessions."}
           </p>
         </div>

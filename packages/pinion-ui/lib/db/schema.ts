@@ -10,6 +10,7 @@ export const sessions = sqliteTable("sessions", {
   cwd: text("cwd").notNull(),
   parentSessionId: text("parent_session_id"),
   agentRole: text("agent_role"),
+  targetPage: text("target_page"),
   provider: text("provider"),
   modelId: text("model_id"),
   thinkingLevel: text("thinking_level"),

@@ -268,7 +268,7 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
 
   enforceProcessCap();
 
-  const roleConfig = buildRoleSpawnConfig(row.agentRole, row.cwd, webId);
+  const roleConfig = buildRoleSpawnConfig(row.agentRole, row.cwd, webId, row.targetPage);
   const client = PiRpcClient.spawn({
     cwd: row.cwd,
     sessionFile: row.piSessionFile,

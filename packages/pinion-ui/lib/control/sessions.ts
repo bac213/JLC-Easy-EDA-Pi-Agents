@@ -146,6 +146,7 @@ export function createSessionService(
       const agentRole = normalizeAgentRole(
         input.agentRole?.trim() || (parentSessionId ? "selection" : "orchestrator"),
       );
+      const targetPage = input.targetPage?.trim() || null;
       const resolvedModel = resolveSessionModelForRole(
         db,
         agentRole,
@@ -163,6 +164,7 @@ export function createSessionService(
           cwd,
           parentSessionId,
           agentRole,
+          targetPage,
           provider: resolvedModel.provider,
           modelId: resolvedModel.modelId,
           thinkingLevel: resolvedModel.thinkingLevel,

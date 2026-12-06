@@ -53,12 +53,14 @@ export function buildRoleSpawnConfig(
   roleInput: string | null | undefined,
   cwd: string,
   sessionId?: string | null,
+  targetPage?: string | null,
 ): RoleSpawnConfig {
   const role = normalizeAgentRole(roleInput);
   const piHome = resolvePiHomeDir();
   const extPath = path.join(piHome, "extensions", "eda-tools", "index.ts");
   const daemonUrl = process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620";
   const pinionUrl = process.env.PINION_UI_URL?.trim() || "http://127.0.0.1:49630";
+  const boundPage = (targetPage ?? "").trim();
 
   const extraEnv: Record<string, string> = {
     EDA_AGENT_ROLE: role,
@@ -66,6 +68,7 @@ export function buildRoleSpawnConfig(
     PINION_UI_URL: pinionUrl,
     EDA_ASK_USER_BATCH: "1",
     ...(sessionId ? { EDA_SESSION_ID: sessionId } : {}),
+    ...(boundPage ? { EDA_TARGET_PAGE: boundPage } : {}),
   };
 
   if (role === "general") {
@@ -131,7 +134,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},eda_sch_audit,eda_sch_tidy,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_connect,eda_sch_edit,submit_artifact,ask_user`,
     );
   }
 

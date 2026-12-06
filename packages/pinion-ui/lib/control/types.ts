@@ -352,6 +352,7 @@ export interface SessionRecord {
   cwd: string;
   parentSessionId?: string | null;
   agentRole?: AgentRole | string | null;
+  targetPage?: string | null;
   provider: string | null;
   modelId: string | null;
   thinkingLevel: string | null;
@@ -373,6 +374,7 @@ export interface CreateSessionInput {
   cwd?: string;
   parentSessionId?: string | null;
   agentRole?: AgentRole | null;
+  targetPage?: string | null;
   provider?: string;
   model?: string;
   thinkingLevel?: string;

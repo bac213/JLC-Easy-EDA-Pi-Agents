@@ -98,6 +98,41 @@ async function updateDaemonTaskStatus(
   }
 }
 
+async function ensureDaemonSchematicPage(
+  targetPage: string,
+): Promise<{
+  ok: boolean;
+  action?: "reused" | "renamed_blank" | "created";
+  pageName?: string;
+  pageUuid?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`${DAEMON_URL}/api/eda/sch/ensure-page`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "orchestrator", target_page: targetPage }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      action?: "reused" | "renamed_blank" | "created";
+      pageName?: string;
+      pageUuid?: string;
+      error?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      action: data.action,
+      pageName: data.pageName,
+      pageUuid: data.pageUuid,
+      error: data.error,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function buildAuditDispatchBrief(
   auditScope: "page" | "project",
   targetPage?: string,
@@ -109,21 +144,18 @@ function buildAuditDispatchBrief(
       ? "全工程整体审计（跨全部分页）"
       : `单页完工整理与审计${targetPage?.trim() ? `（目标页：${targetPage.trim()}）` : "（当前打开页）"}`;
   lines.push(`【派发任务】原理图审图审计：${scopeDesc}（角色：审计）`);
-  lines.push("- 标准作业流（严守「拓扑零破坏」红线）：");
+  lines.push("- 标准作业流（不增删 BOM 器件，但拥有完整版面/走线动手重布权）：");
   lines.push(
-    `  1. 先调 \`eda_sch_audit(scope="${auditScope}"${targetPage?.trim() ? `, page="${targetPage.trim()}"` : ""}, compare_blueprints=true, run_drc=true)\` 获取全景静态体检（出页、偏栅、重叠、DRC、跨页孤立端口、蓝图对账）；`,
+    `  1. 先调 \`eda_sch_audit(scope="${auditScope}"${targetPage?.trim() ? `, page="${targetPage.trim()}"` : ""}, compare_blueprints=true, run_drc=true)\` 获取全景静态体检（出页、偏栅、重叠、导线侵入本体、DRC、跨页孤立端口、蓝图对账）；`,
   );
   lines.push(
-    "  2. 若存在出页、撞标题栏、模块重叠、偏栅格、缺模块外框或 0 脚废线，先调 `eda_sch_tidy(..., dry_run=true)` 预览方案；若报 `sheet_overflow: true`，立刻调 `ask_user` 请用户拍板「放大图幅 vs 拆新页」，绝不强压叠图；",
+    "  2. 整页出页/重叠/偏栅先调 `eda_sch_tidy(..., dry_run=true)` 预览，无 `sheet_overflow` 再 `dry_run=false` 执行；若 `sheet_overflow: true`，立刻调 `ask_user` 请用户拍板「放大图幅 vs 拆新页」；",
   );
   lines.push(
-    "  3. 方案合理后再调 `eda_sch_tidy(..., dry_run=false, verify_netlist=true, auto_rollback=true)` 执行刚体归位/重排/栅格对齐/外框同步，确保整修前后网表 100% 等价；",
+    "  3. 对完工图页调 `eda_render_schematic(mode=\"full\")` 肉眼看图：若发现麻花绕线、U 型自环、倒插废段、倒置/横躺旗标、局部拥挤撞字或悬空标签天线，**直接批量用 `eda_sch_edit` + `eda_sch_connect` 当场挪开重布修净**，改完重跑 `eda_sch_audit(compare_blueprints=true, run_drc=true)` 确保 0 蓝图差异与 0 DRC 错误（注意：已物理直连的局部内部自动网名 `$1Nxx` 属正常，严禁判 P1）；",
   );
   lines.push(
-    "  4. 对完工图页调 `eda_render_schematic(mode=\"full\")` 肉眼看图复核，并对照 `.eda-agent/plan.md` 与各模块 `design.md` 做硬件常识复核；",
-  );
-  lines.push(
-    `  5. 最后调用 \`submit_artifact(audit_scope="${auditScope}"${targetPage?.trim() ? `, target_page="${targetPage.trim()}"` : ""}, verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话。任何 P0 电气错线/缺件/需拆线重画的问题请写清归属 \`task_id\` 交主会话派单返工。`,
+    `  4. 最后调用 \`submit_artifact(audit_scope="${auditScope}"${targetPage?.trim() ? `, target_page="${targetPage.trim()}"` : ""}, verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话。仅将真正的选型/原理硬伤或需增删换料的拓扑问题定责打回。`,
   );
   if (brief?.trim()) {
     lines.push(`- 主会话补充关注点：\n  ${brief.trim()}`);
@@ -136,6 +168,7 @@ function buildDispatchBrief(
   role: "selection" | "script",
   brief?: string,
   targetPage?: string,
+  pageProvisioned?: { action?: string; pageName?: string; pageUuid?: string } | null,
 ): string {
   const lines: string[] = [];
   if (role === "selection") {
@@ -167,16 +200,31 @@ function buildDispatchBrief(
     lines.push("- 唯一施工蓝图（请先用 read 读取，禁止擅自改料）：");
     lines.push(`  - .eda-agent/modules/${task.id}/circuit.yaml`);
     lines.push(`  - .eda-agent/modules/${task.id}/design.md`);
-    if (targetPage?.trim() || task.canvas_region) {
-      lines.push("- 目标页与空间提示（脚本串行施工，底线是绝不与已有模块重叠且留白 >= 220；当前页不够宽敞直接新建图页 `create_page`，不必硬塞在狭小框内）：");
-      if (targetPage?.trim()) lines.push(`  - target_page: ${targetPage.trim()}`);
+    if (targetPage?.trim()) {
+      const provNote =
+        pageProvisioned?.action === "created"
+          ? "（服务端已自动新建该空白图页）"
+          : pageProvisioned?.action === "renamed_blank"
+            ? "（服务端已自动复用空白默认页并改名）"
+            : pageProvisioned?.action === "reused"
+              ? "（服务端已确认该图页就绪）"
+              : "";
+      lines.push(`- 专属隔离图页（已底层强绑定 EDA_TARGET_PAGE，严禁越界修改其他模块页面；支持多页并行施工）${provNote}：`);
+      lines.push(
+        `  - target_page: ${targetPage.trim()}${pageProvisioned?.pageUuid ? ` (uuid=${pageProvisioned.pageUuid})` : ""}`,
+      );
       if (task.canvas_region) {
         const r = task.canvas_region;
-        lines.push(`  - 参考起步区（宽松建议，可按真实器件尺寸大方舒展或分页）: x=${r.x}, y=${r.y}, width=${r.width}, height=${r.height}`);
+        lines.push(`  - 软性方位提示（仅作粗略参考，以 preview_only 返回的 suggested_start / canvas_occupancy 为准自由舒展）: 约 (${r.x}, ${r.y}) 附近`);
       }
+    } else if (task.canvas_region) {
+      const r = task.canvas_region;
+      lines.push("- 目标页与空间提示（底线是绝不与已有模块重叠且留白 >= 220；当前页不够宽敞直接新建图页 `create_page`）：");
+      lines.push(`  - 软性方位提示（以 preview_only 返回的 suggested_start / canvas_occupancy 为准自由舒展）: 约 (${r.x}, ${r.y}) 附近`);
     } else {
-      lines.push("- 画布空间原则（脚本串行施工）：先查当前页真实 `occupied_bbox`，与已有模块留白 >= 220；当前页不够宽敞直接 `eda_sch_edit(action=\"create_page\")` 新建原理图页，画布免费绝不挤在一起。");
+      lines.push("- 画布空间原则：直接以 `preview_only` 返回的 `suggested_start` / `occupied_bbox` 留白 >= 220 自由舒展；页满直接 `eda_sch_edit(action=\"create_page\")` 新建原理图页，整页版面后续交 `audit` 重排。");
     }
+    lines.push("- 施工节奏（防过度思考 & 反屎山连线）：先跑一次 `preview_only=true`，本轮只规划并落笔第 1 个微子块（2~5 颗）→ 立刻连线，严禁脑算全模块坐标；同页信号优先物理导线直连、克制网络标签（禁止悬空短线天线，已直连的局部内部节点无需贴网名）；上拉电阻竖放节点正上方挂朝上电源；批量合并 `edit`/`connect` 调用。");
     if (brief?.trim()) {
       lines.push(`- 主会话补充约束：\n  ${brief.trim()}`);
     }
@@ -400,7 +448,11 @@ export async function POST(req: Request) {
             { status: 409 },
           );
         }
-        if (task.status !== "selection_locked" && task.status !== "selection_review") {
+        if (
+          task.status !== "selection_locked" &&
+          task.status !== "selection_review" &&
+          task.status !== "completed"
+        ) {
           return ok(
             {
               ok: false,
@@ -420,12 +472,34 @@ export async function POST(req: Request) {
         }
       }
 
+      // Schematic "worktree" auto-provisioning: when dispatching a script subsession with target_page,
+      // automatically create/reuse/rename-blank that schematic page BEFORE spawning the child agent,
+      // and bind EDA_TARGET_PAGE permanently to the child session so it can never draw onto another module's sheet!
+      let boundTargetPage: string | null = null;
+      let pageProvisioned: { action?: string; pageName?: string; pageUuid?: string } | null = null;
+      if (role === "script" && body.target_page?.trim()) {
+        const reqPage = body.target_page.trim();
+        const prov = await ensureDaemonSchematicPage(reqPage);
+        if (prov.ok && prov.pageName) {
+          boundTargetPage = prov.pageName;
+          pageProvisioned = {
+            action: prov.action,
+            pageName: prov.pageName,
+            pageUuid: prov.pageUuid,
+          };
+        } else {
+          // Even if EasyEDA is momentarily disconnected, still bind the requested page name
+          boundTargetPage = reqPage;
+        }
+      }
+
       const roleTag = role === "selection" ? "选型" : "脚本";
       const created = await control.sessions.create({
         name: `[${roleTag}] ${task.id}: ${task.title}`,
         cwd,
         parentSessionId,
         agentRole: role,
+        targetPage: boundTargetPage,
         provider: body.provider,
         model: body.model,
         thinkingLevel: body.thinking_level,
@@ -434,7 +508,13 @@ export async function POST(req: Request) {
       const nextStatus: PlanTask["status"] = role === "selection" ? "selecting" : "scripting";
       await updateDaemonTaskStatus(cwd, task.id, nextStatus);
 
-      const dispatchPrompt = buildDispatchBrief(task, role, body.brief, body.target_page);
+      const dispatchPrompt = buildDispatchBrief(
+        task,
+        role,
+        body.brief,
+        boundTargetPage ?? body.target_page,
+        pageProvisioned,
+      );
       const ctx = parentSessionId
         ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
         : { source: "ui" as const, chain: [] };
@@ -447,6 +527,8 @@ export async function POST(req: Request) {
         task_id: task.id,
         role,
         plan_status: nextStatus,
+        ...(boundTargetPage ? { target_page: boundTargetPage } : {}),
+        ...(pageProvisioned ? { page_provisioned: pageProvisioned } : {}),
         session_id: created.session.id,
         session_name: created.session.name,
         model_resolved: {
