@@ -8,11 +8,31 @@ import {
   type EextHandshakeAckMsg,
   type EextToDaemonMessage,
 } from '@eda-pi/protocol';
+import {
+  CliMcpTransport,
+  parseSessionTitle,
+  type CliTransportStatus,
+} from './cliTransport.js';
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+export type BridgeTransportMode = 'auto' | 'cli' | 'ws';
+
+export interface BridgeTransportInfo {
+  mode: BridgeTransportMode;
+  activeTransport: 'cli' | 'ws' | 'none';
+  wsConnected: boolean;
+  cli: CliTransportStatus;
+}
+
+function resolveTransportMode(): BridgeTransportMode {
+  const raw = (process.env.EDA_TRANSPORT ?? 'auto').trim().toLowerCase();
+  if (raw === 'cli' || raw === 'ws' || raw === 'auto') return raw;
+  return 'auto';
 }
 
 export class EdaBridge {
@@ -26,23 +46,174 @@ export class EdaBridge {
   private onStateChange: () => void;
   private onOpenBrowser: () => void;
 
-  constructor(onStateChange: () => void, onOpenBrowser: () => void) {
+  private readonly mode: BridgeTransportMode;
+  private readonly cli: CliMcpTransport;
+  private cliConnected = false;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private probing = false;
+
+  constructor(
+    onStateChange: () => void,
+    onOpenBrowser: () => void,
+    options?: { mode?: BridgeTransportMode; cliTransport?: CliMcpTransport },
+  ) {
     this.onStateChange = onStateChange;
     this.onOpenBrowser = onOpenBrowser;
+    this.mode = options?.mode ?? resolveTransportMode();
+    this.cli = options?.cliTransport ?? new CliMcpTransport();
+  }
+
+  private isWsConnected(): boolean {
+    return Boolean(this.socket && this.socket.readyState === 1);
+  }
+
+  private getActiveTransport(): 'cli' | 'ws' | 'none' {
+    if (this.mode === 'cli') {
+      return this.cliConnected ? 'cli' : 'none';
+    }
+    if (this.mode === 'ws') {
+      return this.isWsConnected() ? 'ws' : 'none';
+    }
+    // 'auto': prefer CLI whenever active editor session is detected, else fall back to WS
+    if (this.cliConnected) return 'cli';
+    if (this.isWsConnected()) return 'ws';
+    return 'none';
+  }
+
+  private refreshConnectedContext(emitIfChanged = true): void {
+    const prevConnected = this.context.connected;
+    const prevProject = this.context.projectName;
+    const prevVer = this.context.edaVersion;
+
+    const active = this.getActiveTransport();
+    this.context.connected = active !== 'none';
+
+    if (active === 'cli') {
+      const cliStatus = this.cli.getStatus();
+      const parsed = parseSessionTitle(cliStatus.sessionTitle ?? undefined);
+      if (parsed.projectName) this.context.projectName = parsed.projectName;
+      if (cliStatus.version ?? parsed.edaVersion) {
+        this.context.edaVersion = cliStatus.version ?? parsed.edaVersion;
+      }
+      // CLI does not require updating the legacy .eext shell extension
+      this.needsShellUpdate = false;
+    }
+
+    if (
+      emitIfChanged &&
+      (prevConnected !== this.context.connected ||
+        prevProject !== this.context.projectName ||
+        prevVer !== this.context.edaVersion)
+    ) {
+      this.onStateChange();
+    }
+  }
+
+  /**
+   * Probe EasyEDA Pro CLI once and update bridge state.
+   */
+  async probeCliNow(forceRefresh = true): Promise<boolean> {
+    if (this.mode === 'ws') return false;
+    if (!this.cli.isAvailable()) {
+      if (this.cliConnected) {
+        this.cliConnected = false;
+        this.refreshConnectedContext(true);
+      }
+      return false;
+    }
+    if (this.probing) return this.cliConnected;
+    this.probing = true;
+    try {
+      const session = await this.cli.probeSession(forceRefresh);
+      this.cliConnected = Boolean(session?.sessionId);
+      this.refreshConnectedContext(true);
+      return this.cliConnected;
+    } finally {
+      this.probing = false;
+    }
+  }
+
+  /**
+   * Start lightweight background auto-detection for EasyEDA Pro built-in CLI.
+   */
+  startCliAutoDetect(intervalMs = 3500): void {
+    if (this.mode === 'ws') return;
+    if (this.pollTimer) return;
+    void this.probeCliNow(true);
+    this.pollTimer = setInterval(() => {
+      void this.probeCliNow(true);
+    }, intervalMs);
+    this.pollTimer.unref?.();
+    process.once('exit', () => this.dispose());
+  }
+
+  dispose(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.cli.dispose();
+    this.cliConnected = false;
   }
 
   getContext(): EdaContextInfo {
+    this.refreshConnectedContext(false);
     return { ...this.context };
   }
 
   getNeedsShellUpdate(): boolean {
-    return this.needsShellUpdate;
+    return this.getActiveTransport() === 'cli' ? false : this.needsShellUpdate;
+  }
+
+  getTransportInfo(): BridgeTransportInfo {
+    return {
+      mode: this.mode,
+      activeTransport: this.getActiveTransport(),
+      wsConnected: this.isWsConnected(),
+      cli: this.cli.getStatus(),
+    };
+  }
+
+  supportsCli(): boolean {
+    return this.getActiveTransport() === 'cli' || (this.mode !== 'ws' && this.cli.isAvailable());
+  }
+
+  /**
+   * Execute a multi-step async JS snippet inside EasyEDA Pro via built-in CLI (single invoke round-trip).
+   */
+  async evalScript<T = unknown>(
+    code: string,
+    args?: Record<string, unknown>,
+    timeoutMs = 15000,
+  ): Promise<T> {
+    if (this.mode === 'ws') {
+      throw new Error('evalScript 仅支持 EasyEDA Pro CLI 通道（当前 EDA_TRANSPORT=ws）');
+    }
+    const res = await this.cli.evalScript<T>(code, args, timeoutMs);
+    if (!this.cliConnected) {
+      this.cliConnected = true;
+      this.refreshConnectedContext(true);
+    }
+    return res;
+  }
+
+  /**
+   * Execute a native CLI command via persistent MCP stdio (e.g. 'doctor', 'doc.api', 'doc.format', 'format.validate').
+   */
+  async callCliCommand(
+    commandPath: string,
+    input: Record<string, unknown> = {},
+    timeoutMs = 15000,
+  ): Promise<unknown> {
+    if (this.mode === 'ws') {
+      throw new Error('callCliCommand 仅支持 EasyEDA Pro CLI 通道（当前 EDA_TRANSPORT=ws）');
+    }
+    return await this.cli.callCliCommand(commandPath, input, timeoutMs);
   }
 
   attachSocket(ws: WebSocket, uiUrl: string): void {
     this.socket = ws;
-    this.context.connected = true;
-    this.onStateChange();
+    this.refreshConnectedContext(true);
 
     ws.on('message', (raw) => {
       try {
@@ -64,7 +235,7 @@ export class EdaBridge {
             uiUrl,
           };
           ws.send(JSON.stringify(ack));
-          this.onStateChange();
+          this.refreshConnectedContext(true);
           return;
         }
 
@@ -99,13 +270,12 @@ export class EdaBridge {
     ws.on('close', () => {
       if (this.socket === ws) {
         this.socket = null;
-        this.context.connected = false;
-        this.onStateChange();
+        this.refreshConnectedContext(true);
       }
     });
   }
 
-  callEda(methodPath: string, args: unknown[] = [], timeoutMs = 15000): Promise<unknown> {
+  private callViaWs(methodPath: string, args: unknown[] = [], timeoutMs = 15000): Promise<unknown> {
     if (!this.socket || this.socket.readyState !== 1) {
       return Promise.reject(new Error('EasyEDA Pro 扩展桥接未连接'));
     }
@@ -123,9 +293,49 @@ export class EdaBridge {
         this.pending.delete(id);
         reject(new Error(`EDA RPC timeout (${timeoutMs}ms): ${methodPath}`));
       }, timeoutMs);
+      timer.unref?.();
 
       this.pending.set(id, { resolve, reject, timer });
       this.socket!.send(JSON.stringify(req));
     });
+  }
+
+  async callEda(methodPath: string, args: unknown[] = [], timeoutMs = 15000): Promise<unknown> {
+    // 1. Explicit WS-only mode
+    if (this.mode === 'ws') {
+      return await this.callViaWs(methodPath, args, timeoutMs);
+    }
+
+    // 2. CLI-first (explicit 'cli' or 'auto' when CLI is connected or WS is absent)
+    const shouldTryCli =
+      this.mode === 'cli' ||
+      this.cliConnected ||
+      (!this.isWsConnected() && this.cli.isAvailable());
+
+    if (shouldTryCli) {
+      try {
+        const res = await this.cli.callEda(methodPath, args, timeoutMs);
+        if (!this.cliConnected) {
+          this.cliConnected = true;
+          this.refreshConnectedContext(true);
+        }
+        return res;
+      } catch (cliErr) {
+        // Only fall back to WS in 'auto' mode when WS is actively connected AND error looks like transport/session unavailability
+        const msg = cliErr instanceof Error ? cliErr.message : String(cliErr);
+        const isTransportErr = /未检测到|未发现活跃|session|bridge|进程断开|EPIPE|ENOENT/i.test(msg);
+        if (isTransportErr) {
+          this.cliConnected = false;
+          this.refreshConnectedContext(true);
+          if (this.mode === 'auto' && this.isWsConnected()) {
+            return await this.callViaWs(methodPath, args, timeoutMs);
+          }
+        }
+        throw cliErr;
+      }
+    }
+
+    // 3. Fallback to legacy WebSocket bridge
+    return await this.callViaWs(methodPath, args, timeoutMs);
   }
 }

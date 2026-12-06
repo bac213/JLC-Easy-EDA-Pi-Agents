@@ -19,6 +19,9 @@ import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
 import {
   buildEdaRpcHint,
   clearNetlistCache,
+  createCanvasMutex,
+  ensureOrCreateSchematicPage,
+  ensureTargetSchematicPage,
   getComponentPins,
   getProjectOverview,
   getSchematicPageSummary,
@@ -103,6 +106,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     agentDir: piAgentDir,
   });
   await piRuntime.ensureAgentDir();
+  const withCanvasLock = createCanvasMutex();
 
   const scheduler = new TaskGateScheduler(options.workspaceDir);
   const uiClients = new Set<WebSocket>();
@@ -157,6 +161,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
   const PROJECTS_CACHE_TTL_MS = 60_000;
 
   const fetchEdaProjects = async (force = false): Promise<CachedProjectsPayload> => {
+    if (!bridge.getContext().connected) {
+      await bridge.probeCliNow(true);
+    }
     if (!bridge.getContext().connected) {
       projectsCache = null;
       return {
@@ -459,6 +466,12 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       openDefaultBrowser(getTargetUiUrl());
     },
   );
+  bridge.startCliAutoDetect();
+
+  const ensureEdaConnected = async (): Promise<boolean> => {
+    if (bridge.getContext().connected) return true;
+    return await bridge.probeCliNow(true);
+  };
 
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0];
@@ -483,6 +496,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           piVersion: piRuntime.piVersion,
           piAgentDir,
           edaConnected: bridge.getContext().connected,
+          edaTransport: bridge.getTransportInfo(),
         }),
       );
       return;
@@ -510,14 +524,30 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       res.end(JSON.stringify(body));
     };
 
+    if (urlPath === '/api/eda/cli/doc' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const kind = body.kind === 'format' ? 'doc.format' : 'doc.api';
+        const input: Record<string, unknown> = {};
+        if (typeof body.search === 'string' && body.search.trim()) input.search = body.search.trim();
+        if (typeof body.class_name === 'string' && body.class_name.trim()) input.className = body.class_name.trim();
+        if (typeof body.method_name === 'string' && body.method_name.trim()) input.methodName = body.method_name.trim();
+        const data = await bridge.callCliCommand(kind, input, 10000);
+        sendJson(200, { ok: true, kind, data });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
     if (urlPath === '/api/eda/rpc' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
         const mode = body.mode === 'mutate' ? 'mutate' : 'query';
         const role = typeof body.role === 'string' ? body.role : '';
 
-        if (!bridge.getContext().connected) {
-          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
 
@@ -579,33 +609,45 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             sendJson(400, { ok: false, error: '缺少 operations 或 method 参数' });
             return;
           }
-          const results: Array<{ index: number; method: string; ok: boolean; data?: unknown; error?: string }> = [];
-          for (let i = 0; i < ops.length; i++) {
-            const op = ops[i];
-            if (!op.method || typeof op.method !== 'string') {
-              results.push({ index: i, method: '', ok: false, error: '缺少 method' });
-              break;
+          const mutateTargetPage =
+            typeof body.target_page === 'string' && body.target_page.trim()
+              ? body.target_page.trim()
+              : undefined;
+          const mutateRes = await withCanvasLock(async () => {
+            if (mutateTargetPage) {
+              const sw = await ensureTargetSchematicPage(bridge, mutateTargetPage);
+              if (!sw.ok) {
+                return { ok: false, error: sw.error ?? `切换至原理图页 "${mutateTargetPage}" 失败` };
+              }
             }
-            try {
-              const data = await bridge.callEda(
-                op.method,
-                normalizeRpcArgs(op.method, op.args),
-                Number(op.timeoutMs) || 15000,
-              );
-              results.push({ index: i, method: op.method, ok: true, data });
-            } catch (err) {
-              results.push({
-                index: i,
-                method: op.method,
-                ok: false,
-                error: err instanceof Error ? err.message : String(err),
-              });
-              sendJson(200, { ok: false, failedAt: i, results });
-              return;
+            const results: Array<{ index: number; method: string; ok: boolean; data?: unknown; error?: string }> = [];
+            for (let i = 0; i < ops.length; i++) {
+              const op = ops[i];
+              if (!op.method || typeof op.method !== 'string') {
+                results.push({ index: i, method: '', ok: false, error: '缺少 method' });
+                return { ok: false, failedAt: i, results };
+              }
+              try {
+                const data = await bridge.callEda(
+                  op.method,
+                  normalizeRpcArgs(op.method, op.args),
+                  Number(op.timeoutMs) || 15000,
+                );
+                results.push({ index: i, method: op.method, ok: true, data });
+              } catch (err) {
+                results.push({
+                  index: i,
+                  method: op.method,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                return { ok: false, failedAt: i, results };
+              }
             }
-          }
-          clearNetlistCache();
-          sendJson(200, { ok: true, results });
+            clearNetlistCache();
+            return { ok: true, results };
+          });
+          sendJson(200, mutateRes);
           return;
         }
 
@@ -667,8 +709,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     if (urlPath.startsWith('/api/eda/inspect/') && req.method === 'POST') {
       try {
-        if (!bridge.getContext().connected) {
-          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
         const body = await readJsonBody();
@@ -677,11 +719,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
         if (urlPath === '/api/eda/inspect/schematic') {
-          const result = await getSchematicPageSummary(bridge, {
-            filter: typeof body.filter === 'string' ? body.filter : undefined,
-            include_coords: body.include_coords === true,
-            limit: typeof body.limit === 'number' ? body.limit : undefined,
-          });
+          const result = await withCanvasLock(() =>
+            getSchematicPageSummary(bridge, {
+              target_page: typeof body.target_page === 'string' ? body.target_page : undefined,
+              filter: typeof body.filter === 'string' ? body.filter : undefined,
+              include_coords: body.include_coords === true,
+              include_wires: body.include_wires === true,
+              limit: typeof body.limit === 'number' ? body.limit : undefined,
+            }),
+          );
           sendJson(200, result);
           return;
         }
@@ -707,21 +753,41 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
         if (urlPath === '/api/eda/inspect/render') {
-          const result = await renderSchematicPage(bridge, {
-            page: typeof body.page === 'string' ? body.page : undefined,
-            mode: body.mode === 'viewport' ? 'viewport' : 'full',
-            width: typeof body.width === 'number' ? body.width : undefined,
-            restore_tab: body.restore_tab !== false,
-            cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir,
-          });
+          const rawRegion = body.region && typeof body.region === 'object' ? (body.region as Record<string, unknown>) : null;
+          const region =
+            rawRegion &&
+            typeof rawRegion.minX === 'number' &&
+            typeof rawRegion.minY === 'number' &&
+            typeof rawRegion.maxX === 'number' &&
+            typeof rawRegion.maxY === 'number'
+              ? {
+                  minX: rawRegion.minX,
+                  minY: rawRegion.minY,
+                  maxX: rawRegion.maxX,
+                  maxY: rawRegion.maxY,
+                }
+              : undefined;
+          const result = await withCanvasLock(() =>
+            renderSchematicPage(bridge, {
+              page: typeof body.page === 'string' ? body.page : undefined,
+              mode: body.mode === 'viewport' ? 'viewport' : 'full',
+              width: typeof body.width === 'number' ? body.width : undefined,
+              region,
+              restore_tab: body.restore_tab !== false,
+              cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir,
+            }),
+          );
           sendJson(200, result);
           return;
         }
         if (urlPath === '/api/eda/inspect/pins') {
-          const result = await getComponentPins(bridge, {
-            designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
-            primitive_ids: Array.isArray(body.primitive_ids) ? body.primitive_ids.map(String) : undefined,
-          });
+          const result = await withCanvasLock(() =>
+            getComponentPins(bridge, {
+              target_page: typeof body.target_page === 'string' ? body.target_page : undefined,
+              designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
+              primitive_ids: Array.isArray(body.primitive_ids) ? body.primitive_ids.map(String) : undefined,
+            }),
+          );
           sendJson(200, result);
           return;
         }
@@ -733,17 +799,19 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     if (urlPath === '/api/eda/sch/audit' && req.method === 'POST') {
       try {
-        if (!bridge.getContext().connected) {
-          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
         const body = await readJsonBody();
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
-        const result = await auditSchematic(bridge, {
-          ...(body as unknown as AuditSchematicInput),
-          cwd,
-        });
+        const result = await withCanvasLock(() =>
+          auditSchematic(bridge, {
+            ...(body as unknown as AuditSchematicInput),
+            cwd,
+          }),
+        );
         sendJson(200, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -762,16 +830,46 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           });
           return;
         }
-        if (!bridge.getContext().connected) {
-          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
-        const result = await tidySchematic(bridge, {
-          ...(body as unknown as TidySchematicInput),
-          cwd,
-        });
+        const result = await withCanvasLock(() =>
+          tidySchematic(bridge, {
+            ...(body as unknown as TidySchematicInput),
+            cwd,
+          }),
+        );
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/sch/ensure-page' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const role = typeof body.role === 'string' ? body.role : '';
+        if (!new Set(['orchestrator', 'script', 'audit', 'system']).has(role)) {
+          sendJson(403, {
+            ok: false,
+            error: `权限拒绝：/api/eda/sch/ensure-page 不允许角色=${role || 'unknown'}`,
+          });
+          return;
+        }
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
+          return;
+        }
+        const targetPage = typeof body.target_page === 'string' ? body.target_page.trim() : '';
+        if (!targetPage) {
+          sendJson(400, { ok: false, error: '缺少 target_page 参数' });
+          return;
+        }
+        const result = await withCanvasLock(() => ensureOrCreateSchematicPage(bridge, targetPage));
         sendJson(200, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -783,37 +881,38 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const body = await readJsonBody();
         const role = typeof body.role === 'string' ? body.role : '';
-        if (role !== 'script') {
+        const allowedRoles =
+          urlPath === '/api/eda/sch/connect' || urlPath === '/api/eda/sch/edit'
+            ? new Set(['script', 'audit'])
+            : new Set(['script']);
+        if (!allowedRoles.has(role)) {
           sendJson(403, {
             ok: false,
-            error: `权限拒绝：仅脚本角色 (script) 允许调用原理图写入接口，当前角色=${role || 'unknown'}`,
+            error: `权限拒绝：${urlPath} 仅允许 ${Array.from(allowedRoles).join('/')} 角色调用，当前角色=${role || 'unknown'}`,
           });
           return;
         }
-        if (!bridge.getContext().connected) {
-          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先在 EDA 中点击打开或重连桥接' });
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
         if (urlPath === '/api/eda/sch/place') {
-          const result = await placeSchematicComponents(
-            bridge,
-            body as unknown as PlaceSchematicInput,
+          const result = await withCanvasLock(() =>
+            placeSchematicComponents(bridge, body as unknown as PlaceSchematicInput),
           );
           sendJson(200, result);
           return;
         }
         if (urlPath === '/api/eda/sch/connect') {
-          const result = await connectSchematicNets(
-            bridge,
-            body as unknown as ConnectSchematicInput,
+          const result = await withCanvasLock(() =>
+            connectSchematicNets(bridge, body as unknown as ConnectSchematicInput),
           );
           sendJson(200, result);
           return;
         }
         if (urlPath === '/api/eda/sch/edit') {
-          const result = await editSchematicPrimitives(
-            bridge,
-            body as unknown as EditSchematicInput,
+          const result = await withCanvasLock(() =>
+            editSchematicPrimitives(bridge, { ...(body as unknown as EditSchematicInput), role }),
           );
           sendJson(200, result);
           return;

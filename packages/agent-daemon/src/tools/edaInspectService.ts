@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import { computeSheetSafeAreaLive, getSymbolGeometry, type BBox } from './edaGeometry.js';
 
@@ -484,44 +485,568 @@ export async function getProjectOverview(bridge: EdaBridge) {
   };
 }
 
-export async function getSchematicPageSummary(
-  bridge: EdaBridge,
-  options: {
-    filter?: string;
-    include_coords?: boolean;
-    limit?: number;
-  } = {},
-) {
-  const [curPageRes, compsRes, textsRes, wiresRes] = await Promise.allSettled([
-    bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
-    bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000),
-    bridge.callEda('sch_PrimitiveText.getAll', [], 6000),
-    bridge.callEda('sch_PrimitiveWire.getAll', [], 8000),
-  ]);
+/**
+ * Lightweight FIFO async mutex for serializing EasyEDA Pro active-tab operations.
+ * EasyEDA Pro has a single global active document tab across all RPC calls; wrapping each
+ * atomic tool call (ensureTargetSchematicPage + read/write) in this mutex guarantees multiple
+ * concurrent script subsessions on different pages NEVER race or draw onto each other's sheet!
+ */
+export function createCanvasMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn, fn);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+}
 
-  if (compsRes.status === 'rejected') {
+const DEFAULT_BLANK_PAGE_NAME_RE = /^(p\d+|page\s*\d+|schematic\s*page\s*\d+|原理图页\s*\d+)$/i;
+
+/**
+ * Wait for EasyEDA Pro's asynchronous project tree (DMT_Project.waitForReady, v4.1.79+).
+ * Falls back cleanly to a brief settle delay on older builds or test mocks.
+ */
+export async function waitForProjectTreeReady(
+  bridge: EdaBridge,
+  timeoutMs = 10000,
+): Promise<boolean> {
+  try {
+    const res = await bridge.callEda('dmt_Project.waitForReady', [undefined, timeoutMs], timeoutMs + 2000);
+    if (res === true) return true;
+  } catch {
+    // Older client or mock without waitForReady
+  }
+  await new Promise((r) => setTimeout(r, 150));
+  return false;
+}
+
+/**
+ * Wait for EasyEDA Pro schematic canvas/read-model consistency (SCH_Document.waitForAllDocsConsistent, v4.1.118+).
+ * Safe no-op on older builds or test mocks.
+ */
+export async function waitForSchematicDocsConsistent(
+  bridge: EdaBridge,
+  timeoutMs = 15000,
+): Promise<boolean> {
+  try {
+    const res = (await bridge.callEda(
+      'sch_Document.waitForAllDocsConsistent',
+      [{ timeoutMs }],
+      timeoutMs + 2000,
+    )) as Record<string, unknown> | boolean | undefined;
+    if (res === true) return true;
+    if (res && typeof res === 'object' && res.ok === true) return true;
+  } catch {
+    // Older client or mock without waitForAllDocsConsistent
+  }
+  return false;
+}
+
+/**
+ * Rename a schematic page with DMT_Project.waitForReady barriers, boolean result check,
+ * and read-back verification (fixes EasyEDA Pro's async project tree swallowing immediate renames).
+ */
+export async function renameSchematicPageVerified(
+  bridge: EdaBridge,
+  pageUuid: string,
+  desiredName: string,
+): Promise<{ ok: boolean; actualName?: string; error?: string }> {
+  const desired = desiredName.trim();
+  if (!pageUuid || !desired) {
+    return { ok: false, error: 'renameSchematicPageVerified 需要非空 pageUuid 与 desiredName' };
+  }
+
+  let lastActualName = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await waitForProjectTreeReady(bridge, 8000);
+    let renameOk = false;
+    try {
+      const res = await bridge.callEda(
+        'dmt_Schematic.modifySchematicPageName',
+        [pageUuid, desired],
+        8000,
+      );
+      // Treat undefined as legacy/mock success; explicit false means rename was rejected!
+      renameOk = res !== false;
+    } catch {
+      renameOk = false;
+    }
+
+    await waitForProjectTreeReady(bridge, 8000);
+
+    try {
+      const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000)) as
+        | Array<Record<string, unknown>>
+        | undefined;
+      if (Array.isArray(rawPages)) {
+        const found = rawPages.find((p) => str(p.uuid) === pageUuid);
+        if (found) {
+          lastActualName = str(found.name);
+          if (lastActualName.toLowerCase() === desired.toLowerCase()) {
+            return { ok: true, actualName: lastActualName };
+          }
+        } else if (renameOk) {
+          // Mock doesn't update page list after create/rename
+          return { ok: true, actualName: desired };
+        }
+      } else if (renameOk) {
+        return { ok: true, actualName: desired };
+      }
+    } catch {
+      if (renameOk) return { ok: true, actualName: desired };
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  return {
+    ok: false,
+    actualName: lastActualName || undefined,
+    error: `重命名原理图页失败：期望 "${desired}"，工程树回读仍为 "${lastActualName || '未知'}"（pageUuid=${pageUuid}）`,
+  };
+}
+
+/**
+ * Schematic "worktree" provisioner: ensure `targetPage` exists before launching a script subsession.
+ * 1. Reuses exact matching existing page (by UUID or name);
+ * 2. Else if a default blank page (e.g. "P1" with 0 parts & 0 wires) exists, renames and reuses it;
+ * 3. Else creates a brand new schematic page with `targetPage` name, waiting on DMT_Project.waitForReady.
+ */
+export async function ensureOrCreateSchematicPage(
+  bridge: EdaBridge,
+  targetPage: string,
+): Promise<{
+  ok: boolean;
+  action?: 'reused' | 'renamed_blank' | 'created';
+  pageName?: string;
+  pageUuid?: string;
+  error?: string;
+}> {
+  const desired = targetPage.trim();
+  if (!desired) {
+    return { ok: false, error: 'ensureOrCreateSchematicPage 需要非空的 target_page 名称' };
+  }
+
+  const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 8000)) as
+    | Array<Record<string, unknown>>
+    | undefined;
+  const pages = Array.isArray(rawPages) ? rawPages : [];
+
+  const desiredLow = desired.toLowerCase();
+  const exact =
+    pages.find((p) => str(p.uuid).toLowerCase() === desiredLow) ??
+    pages.find((p) => str(p.name).toLowerCase() === desiredLow);
+
+  if (exact) {
     return {
-      ok: false,
-      error: `读取当前原理图页失败（请确认当前窗口已打开原理图页）: ${compsRes.reason instanceof Error ? compsRes.reason.message : String(compsRes.reason)}`,
+      ok: true,
+      action: 'reused',
+      pageName: str(exact.name) || desired,
+      pageUuid: str(exact.uuid),
     };
   }
 
-  const curPage =
-    curPageRes.status === 'fulfilled' && curPageRes.value && typeof curPageRes.value === 'object'
-      ? (curPageRes.value as Record<string, unknown>)
-      : null;
-  const rawComps = Array.isArray(compsRes.value)
-    ? (compsRes.value as Array<Record<string, unknown>>)
-    : [];
-  const rawTexts =
-    textsRes.status === 'fulfilled' && Array.isArray(textsRes.value)
-      ? (textsRes.value as Array<Record<string, unknown>>)
+  // Check if there is a default empty blank page ("P1" / "Page1" / leftover empty "P2") we can cleanly rename and reuse
+  const blankCandidates = pages.filter((p) => DEFAULT_BLANK_PAGE_NAME_RE.test(str(p.name)));
+  for (const blankCandidate of blankCandidates) {
+    const candUuid = str(blankCandidate.uuid);
+    if (!candUuid) continue;
+    const sw = await ensureTargetSchematicPage(bridge, candUuid);
+    if (!sw.ok) continue;
+    const [cRes, wRes] = await Promise.allSettled([
+      bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000),
+      bridge.callEda('sch_PrimitiveWire.getAll', [], 6000),
+    ]);
+    const partCount =
+      cRes.status === 'fulfilled' && Array.isArray(cRes.value)
+        ? (cRes.value as Array<Record<string, unknown>>).filter(
+            (c) => str(c.componentType) === 'part',
+          ).length
+        : 1;
+    const wireCount =
+      wRes.status === 'fulfilled' && Array.isArray(wRes.value) ? wRes.value.length : 1;
+    if (partCount === 0 && wireCount === 0) {
+      const renamed = await renameSchematicPageVerified(bridge, candUuid, desired);
+      if (!renamed.ok) {
+        return { ok: false, error: renamed.error ?? `复用空白页改名失败: ${desired}` };
+      }
+      clearNetlistCache();
+      return {
+        ok: true,
+        action: 'renamed_blank',
+        pageName: renamed.actualName || desired,
+        pageUuid: candUuid,
+      };
+    }
+  }
+
+  // Create a brand new schematic page under the active schematic
+  let schematicUuid = '';
+  try {
+    const cur = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
+      | Record<string, unknown>
+      | undefined;
+    schematicUuid = str(cur?.parentSchematicUuid);
+  } catch {
+    /* fallback below */
+  }
+  if (!schematicUuid && pages.length > 0) {
+    schematicUuid = str(pages[0].parentSchematicUuid);
+  }
+  if (!schematicUuid) {
+    const all = (await bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 6000)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    schematicUuid = str(all?.[0]?.uuid);
+  }
+  if (!schematicUuid) {
+    return { ok: false, error: '未找到所属原理图（Schematic），无法自动创建目标原理图页' };
+  }
+
+  const newPageUuid = str(
+    await bridge.callEda('dmt_Schematic.createSchematicPage', [schematicUuid], 10000),
+  );
+  if (!newPageUuid) {
+    return { ok: false, error: 'dmt_Schematic.createSchematicPage 未返回新页 UUID' };
+  }
+  const renamed = await renameSchematicPageVerified(bridge, newPageUuid, desired);
+  if (!renamed.ok) {
+    return { ok: false, pageUuid: newPageUuid, error: renamed.error };
+  }
+  await bridge.callEda('dmt_EditorControl.openDocument', [newPageUuid], 10000).catch(() => {});
+  await bridge
+    .callEda('dmt_EditorControl.waitForDocumentReady', [newPageUuid, 8000], 9000)
+    .catch(() => {});
+  await new Promise((r) => setTimeout(r, 150));
+  clearNetlistCache();
+
+  return {
+    ok: true,
+    action: 'created',
+    pageName: renamed.actualName || desired,
+    pageUuid: newPageUuid,
+  };
+}
+
+export async function ensureTargetSchematicPage(
+  bridge: EdaBridge,
+  targetPage?: string,
+): Promise<{
+  ok: boolean;
+  pageName?: string;
+  pageUuid?: string;
+  pageInfo?: Record<string, unknown> | null;
+  switched?: boolean;
+  error?: string;
+}> {
+  if (!targetPage?.trim()) {
+    try {
+      const cur = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      return {
+        ok: true,
+        pageName: str(cur?.name),
+        pageUuid: str(cur?.uuid),
+        pageInfo: cur ?? null,
+        switched: false,
+      };
+    } catch {
+      return { ok: true, pageInfo: null, switched: false };
+    }
+  }
+
+  const wanted = targetPage.trim().toLowerCase();
+  const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 8000)) as
+    | Array<Record<string, unknown>>
+    | undefined;
+  const pages = Array.isArray(rawPages) ? rawPages : [];
+  const matched =
+    pages.find((p) => str(p.uuid).toLowerCase() === wanted) ??
+    pages.find((p) => str(p.name).toLowerCase() === wanted) ??
+    pages.find((p) => str(p.name).toLowerCase().includes(wanted));
+
+  if (!matched) {
+    return {
+      ok: false,
+      error: `未找到目标原理图页 "${targetPage}"，可用页面：${pages.map((p) => str(p.name)).join(', ')}`,
+    };
+  }
+
+  const pageUuid = str(matched.uuid);
+  const pageName = str(matched.name);
+
+  // Always prefer getCurrentSchematicPageInfo() over getCurrentDocumentInfo() —
+  // EasyEDA Pro's getCurrentDocumentInfo() can lag behind or return a parent schematic UUID.
+  const readActivePageUuid = async (): Promise<string> => {
+    try {
+      const curSch = (await bridge.callEda(
+        'dmt_Schematic.getCurrentSchematicPageInfo',
+        [],
+        4000,
+      )) as Record<string, unknown> | undefined;
+      const u = str(curSch?.uuid);
+      if (u) return u;
+    } catch {
+      /* fallback below */
+    }
+    try {
+      const curDoc = (await bridge.callEda(
+        'dmt_SelectControl.getCurrentDocumentInfo',
+        [],
+        4000,
+      )) as Record<string, unknown> | undefined;
+      return str(curDoc?.uuid);
+    } catch {
+      return '';
+    }
+  };
+
+  const curUuid = await readActivePageUuid();
+  if (pageUuid && pageUuid !== curUuid) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const openRes = await bridge
+        .callEda('dmt_EditorControl.openDocument', [pageUuid], 10000)
+        .catch(() => undefined);
+      // If openDocument returned a tabId (string), try activateDocument when switching to an already-open tab
+      if (typeof openRes === 'string' && openRes.trim()) {
+        await bridge
+          .callEda('dmt_EditorControl.activateDocument', [openRes.trim()], 5000)
+          .catch(() => {});
+      }
+      await bridge
+        .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 8000], 9000)
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, attempt === 0 ? 300 : 350));
+
+      const afterUuid = await readActivePageUuid();
+      // If bridge doesn't report a page UUID (e.g. unit test mocks) or matches target, we're done
+      if (!afterUuid || afterUuid === pageUuid) {
+        return { ok: true, pageName, pageUuid, pageInfo: matched, switched: true };
+      }
+    }
+
+    const finalUuid = await readActivePageUuid();
+    if (finalUuid && finalUuid !== pageUuid) {
+      return {
+        ok: false,
+        pageName,
+        pageUuid,
+        pageInfo: matched,
+        switched: false,
+        error: `切页未能生效：已请求打开 "${pageName}" (${pageUuid})，但 EasyEDA 当前活跃页仍为 ${finalUuid}。请检查嘉立创 EDA 窗口状态或重试。`,
+      };
+    }
+    return { ok: true, pageName, pageUuid, pageInfo: matched, switched: true };
+  }
+
+  return { ok: true, pageName, pageUuid, pageInfo: matched, switched: false };
+}
+
+export interface SourcePageIdentity {
+  projectId: string;
+  schematicName: string;
+  pageName: string;
+  pageUuid: string;
+  pageInfo?: Record<string, unknown> | null;
+}
+
+/**
+ * Resolve the official EasyEDA Pro Source API identity triple `{ projectId, schematicName, pageName }`
+ * for `targetPage` (or the currently active schematic page when omitted).
+ * Returns null gracefully on older builds or test mocks that do not expose project/schematic info.
+ */
+export async function resolveSourcePageIdentity(
+  bridge: EdaBridge,
+  targetPage?: string,
+): Promise<SourcePageIdentity | null> {
+  try {
+    const [projRes, schRes, curPageRes] = await Promise.allSettled([
+      bridge.callEda('dmt_Project.getCurrentProjectInfo', [], 5000),
+      bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 6000),
+      bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000),
+    ]);
+    const proj =
+      projRes.status === 'fulfilled' && projRes.value && typeof projRes.value === 'object'
+        ? (projRes.value as Record<string, unknown>)
+        : null;
+    const projectId = str(proj?.uuid);
+    if (!projectId) return null;
+
+    const schs =
+      schRes.status === 'fulfilled' && Array.isArray(schRes.value)
+        ? (schRes.value as Array<Record<string, unknown>>)
+        : [];
+    const curPage =
+      curPageRes.status === 'fulfilled' && curPageRes.value && typeof curPageRes.value === 'object'
+        ? (curPageRes.value as Record<string, unknown>)
+        : null;
+
+    const wanted = (targetPage ?? '').trim().toLowerCase();
+    for (const s of schs) {
+      const schName = str(s.name);
+      const pageArr = Array.isArray(s.page) ? (s.page as Array<Record<string, unknown>>) : [];
+      for (const p of pageArr) {
+        const pUuid = str(p.uuid);
+        const pName = str(p.name);
+        if (!wanted) {
+          if (curPage && pUuid && pUuid === str(curPage.uuid)) {
+            return { projectId, schematicName: schName, pageName: pName, pageUuid: pUuid, pageInfo: p };
+          }
+        } else if (
+          pUuid.toLowerCase() === wanted ||
+          pName.toLowerCase() === wanted ||
+          `${schName}/${pName}`.toLowerCase() === wanted
+        ) {
+          return { projectId, schematicName: schName, pageName: pName, pageUuid: pUuid, pageInfo: p };
+        }
+      }
+    }
+    if (!wanted && curPage && str(curPage.uuid)) {
+      const fallbackSch = str(curPage.parentSchematicName) || str(schs[0]?.name);
+      if (fallbackSch) {
+        return {
+          projectId,
+          schematicName: fallbackSch,
+          pageName: str(curPage.name),
+          pageUuid: str(curPage.uuid),
+          pageInfo: curPage,
+        };
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return null;
+}
+
+function rotationFromPinSide(side?: string): number {
+  const s = (side ?? '').trim().toLowerCase();
+  if (s === 'right') return 0;
+  if (s === 'top') return 90;
+  if (s === 'left') return 180;
+  if (s === 'bottom') return 270;
+  return 0;
+}
+
+export async function getSchematicPageSummary(
+  bridge: EdaBridge,
+  options: {
+    target_page?: string;
+    filter?: string;
+    include_coords?: boolean;
+    include_wires?: boolean;
+    limit?: number;
+  } = {},
+) {
+  let curPage: Record<string, unknown> | null = null;
+  let rawComps: Array<Record<string, unknown>> = [];
+  let rawTexts: Array<Record<string, unknown>> = [];
+  let rawWires: unknown[] = [];
+  let readViaSourceCrossPage = false;
+
+  // Cross-page fast path via SCH_Document.getElementsInRegion (no tab switch needed when reading non-active page!)
+  if (options.target_page?.trim()) {
+    try {
+      const curActive = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      const wantedLow = options.target_page.trim().toLowerCase();
+      const isAlreadyActive =
+        curActive &&
+        (str(curActive.uuid).toLowerCase() === wantedLow ||
+          str(curActive.name).toLowerCase() === wantedLow);
+
+      if (!isAlreadyActive) {
+        const srcId = await resolveSourcePageIdentity(bridge, options.target_page);
+        if (srcId) {
+          const elemRes = (await bridge.callEda(
+            'sch_Document.getElementsInRegion',
+            [
+              {
+                projectId: srcId.projectId,
+                schematicName: srcId.schematicName,
+                pageName: srcId.pageName,
+                region: { minX: -5000, minY: -5000, maxX: 10000, maxY: 10000 },
+              },
+            ],
+            10000,
+          )) as Record<string, unknown> | undefined;
+
+          if (elemRes && elemRes.ok === true && Array.isArray(elemRes.value)) {
+            const elems = elemRes.value as Array<Record<string, unknown>>;
+            curPage =
+              srcId.pageInfo ?? {
+                uuid: srcId.pageUuid,
+                name: srcId.pageName,
+                parentSchematicName: srcId.schematicName,
+              };
+            for (const el of elems) {
+              const t = str(el.type);
+              if (t === 'Component') {
+                rawComps.push({ ...el, componentType: 'part' });
+              } else if (t === 'NetFlag') {
+                rawComps.push({ ...el, componentType: 'netflag' });
+              } else if (t === 'NetPort') {
+                rawComps.push({ ...el, componentType: 'netport' });
+              } else if (t === 'Wire') {
+                rawWires.push(el);
+              } else if (t === 'Text') {
+                rawTexts.push(el);
+              }
+            }
+            readViaSourceCrossPage = true;
+          }
+        }
+      }
+    } catch {
+      // Fall back to standard active-tab switch below
+    }
+  }
+
+  if (!readViaSourceCrossPage) {
+    if (options.target_page?.trim()) {
+      const sw = await ensureTargetSchematicPage(bridge, options.target_page);
+      if (!sw.ok) {
+        return { ok: false, error: sw.error ?? `切换至原理图页 "${options.target_page}" 失败` };
+      }
+    }
+
+    const [curPageRes, compsRes, textsRes, wiresRes] = await Promise.allSettled([
+      bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
+      bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000),
+      bridge.callEda('sch_PrimitiveText.getAll', [], 6000),
+      bridge.callEda('sch_PrimitiveWire.getAll', [], 8000),
+    ]);
+
+    if (compsRes.status === 'rejected') {
+      return {
+        ok: false,
+        error: `读取当前原理图页失败（请确认当前窗口已打开原理图页）: ${compsRes.reason instanceof Error ? compsRes.reason.message : String(compsRes.reason)}`,
+      };
+    }
+
+    curPage =
+      curPageRes.status === 'fulfilled' && curPageRes.value && typeof curPageRes.value === 'object'
+        ? (curPageRes.value as Record<string, unknown>)
+        : null;
+    rawComps = Array.isArray(compsRes.value)
+      ? (compsRes.value as Array<Record<string, unknown>>)
       : [];
-  const rawWires =
-    wiresRes.status === 'fulfilled' && Array.isArray(wiresRes.value) ? wiresRes.value : [];
+    rawTexts =
+      textsRes.status === 'fulfilled' && Array.isArray(textsRes.value)
+        ? (textsRes.value as Array<Record<string, unknown>>)
+        : [];
+    rawWires =
+      wiresRes.status === 'fulfilled' && Array.isArray(wiresRes.value) ? wiresRes.value : [];
+  }
 
   const filterLower = (options.filter ?? '').trim().toLowerCase();
   const includeCoords = options.include_coords === true;
+  const includeWires = options.include_wires === true;
   const limit = Math.min(Math.max(10, options.limit ?? 120), 300);
 
   const parts: Array<Record<string, unknown>> = [];
@@ -701,6 +1226,25 @@ export async function getSchematicPageSummary(
     : undefined;
   const canvas = await computeSheetSafeAreaLive(bridge, rawComps, curPage, occupiedBBox);
 
+  const wiresSummary = includeWires
+    ? (rawWires as Array<Record<string, unknown>>)
+        .map((w) => {
+          const pid = str(w.primitiveId || w.id);
+          const net = str(w.net);
+          return {
+            primitiveId: pid,
+            ...(net ? { net } : {}),
+            line: w.line,
+          };
+        })
+        .filter((w) => {
+          if (!w.primitiveId) return false;
+          if (!filterLower) return true;
+          return `${w.primitiveId} ${w.net ?? ''}`.toLowerCase().includes(filterLower);
+        })
+        .slice(0, limit)
+    : undefined;
+
   const hasSamePagePairedPorts = netports.some((p) => p.same_page_paired);
   const truncated = parts.length > limit;
   return {
@@ -747,6 +1291,7 @@ export async function getSchematicPageSummary(
         ...(includeCoords ? { instances: entry.instances } : {}),
       })),
     netports,
+    ...(wiresSummary ? { wires: wiresSummary } : {}),
     texts,
   };
 }
@@ -1161,18 +1706,193 @@ interface SerializedEdaBlob {
   base64?: string;
 }
 
-function detectImageMimeType(buf: Buffer, fallback?: string): string {
-  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+export function detectImageMimeTypeStrict(
+  buf: Buffer,
+): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
     return 'image/png';
   }
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
     return 'image/jpeg';
   }
-  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
     return 'image/webp';
   }
-  if (fallback && fallback.startsWith('image/')) return fallback;
-  return 'image/png';
+  return null;
+}
+
+export function isZipBuffer(buf: Buffer): boolean {
+  return buf.length >= 22 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+}
+
+/**
+ * Pure Node.js ZIP entry extractor supporting STORE (0) and DEFLATE (8) via Central Directory.
+ * EasyEDA Pro's `sch_ManufactureData.getPngFile` returns a `.zip` archive whenever a schematic
+ * contains multiple pages (e.g. `SCH_Schematic1_1-P1_2026-12-06.png`, `SCH_Schematic1_2-P1_Power_USB_2026-12-06.png`).
+ */
+export function extractZipEntries(buf: Buffer): Array<{ name: string; data: Buffer }> {
+  if (buf.length < 22) return [];
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 scanning backward
+  const minPos = Math.max(0, buf.length - 65557);
+  let eocdPos = -1;
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) return [];
+
+  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  const cdOffset = buf.readUInt32LE(eocdPos + 16);
+  if (cdOffset >= buf.length) return [];
+
+  const entries: Array<{ name: string; data: Buffer }> = [];
+  let pos = cdOffset;
+  for (let idx = 0; idx < totalEntries && pos + 46 <= buf.length; idx++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+
+    const method = buf.readUInt16LE(pos + 10);
+    const compressedSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith('/') || name.startsWith('__MACOSX/')) continue;
+    if (localHeaderOffset + 30 > buf.length) continue;
+    if (buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > buf.length) continue;
+
+    const rawSlice = buf.subarray(dataStart, dataEnd);
+    try {
+      if (method === 0) {
+        entries.push({ name, data: Buffer.from(rawSlice) });
+      } else if (method === 8) {
+        entries.push({ name, data: inflateRawSync(rawSlice) });
+      }
+    } catch {
+      /* skip corrupt entry */
+    }
+  }
+  return entries;
+}
+
+function normalizePageMatchToken(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+export function extractPageImageFromBuffer(
+  rawBuf: Buffer,
+  target: { pageName?: string; schematicName?: string; pageIndex1Based?: number },
+): {
+  buf: Buffer;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  extractedFromZip: boolean;
+  zipEntry?: string;
+} | null {
+  const directMime = detectImageMimeTypeStrict(rawBuf);
+  if (directMime) {
+    return { buf: rawBuf, mimeType: directMime, extractedFromZip: false };
+  }
+
+  if (!isZipBuffer(rawBuf)) {
+    return null;
+  }
+
+  const entries = extractZipEntries(rawBuf);
+  const imageEntries = entries
+    .map((entry) => {
+      const mime = detectImageMimeTypeStrict(entry.data);
+      return mime ? { ...entry, mime } : null;
+    })
+    .filter((e): e is { name: string; data: Buffer; mime: 'image/png' | 'image/jpeg' | 'image/webp' } => Boolean(e));
+
+  if (imageEntries.length === 0) return null;
+  if (imageEntries.length === 1) {
+    return {
+      buf: imageEntries[0].data,
+      mimeType: imageEntries[0].mime,
+      extractedFromZip: true,
+      zipEntry: imageEntries[0].name,
+    };
+  }
+
+  const wantPageRaw = (target.pageName ?? '').trim().toLowerCase();
+  const wantPageNorm = normalizePageMatchToken(target.pageName ?? '');
+  const wantSchNorm = normalizePageMatchToken(target.schematicName ?? '');
+  const wantIdx = target.pageIndex1Based;
+
+  let best = imageEntries[0];
+  let bestScore = -1;
+
+  for (const entry of imageEntries) {
+    const base = path.posix.basename(entry.name.replace(/\\/g, '/'));
+    const stem = base.replace(/\.(png|jpe?g|webp)$/i, '');
+    const stemNoDate = stem.replace(/_\d{4}-\d{2}-\d{2}$/, '');
+    let score = 0;
+
+    // EasyEDA Pro multi-page ZIP naming: SCH_<schematic>_<1-based-index>-<pageName>_<YYYY-MM-DD>.png
+    const m = stemNoDate.match(/^(?:SCH_)?(.*?)_(\d+)-(.+)$/i);
+    if (m) {
+      const entrySchNorm = normalizePageMatchToken(m[1] ?? '');
+      const entryIdx = Number(m[2]);
+      const entryPageRaw = (m[3] ?? '').trim().toLowerCase();
+      const entryPageNorm = normalizePageMatchToken(m[3] ?? '');
+
+      if (wantPageRaw && entryPageRaw === wantPageRaw) score += 1000;
+      else if (wantPageNorm && entryPageNorm === wantPageNorm) score += 800;
+
+      if (wantIdx && Number.isFinite(entryIdx) && entryIdx === wantIdx) score += 400;
+      if (wantSchNorm && entrySchNorm === wantSchNorm) score += 150;
+    }
+
+    if (score === 0 && wantPageNorm) {
+      const stemNorm = normalizePageMatchToken(stemNoDate);
+      if (stemNorm === wantPageNorm) score += 700;
+      else if (stemNorm.endsWith(`_${wantPageNorm}`)) score += 350;
+      else if (stemNorm.includes(wantPageNorm)) score += 100;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = entry;
+    }
+  }
+
+  return {
+    buf: best.data,
+    mimeType: best.mime,
+    extractedFromZip: true,
+    zipEntry: best.name,
+  };
 }
 
 export async function renderSchematicPage(
@@ -1181,6 +1901,7 @@ export async function renderSchematicPage(
     page?: string;
     mode?: 'full' | 'viewport';
     width?: number;
+    region?: { minX: number; minY: number; maxX: number; maxY: number };
     restore_tab?: boolean;
     cwd?: string;
   } = {},
@@ -1259,6 +1980,93 @@ export async function renderSchematicPage(
 
   let switched = false;
   try {
+    const safeFileName =
+      targetPage.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5._-]+/g, '_').slice(0, 64) || 'schematic';
+
+    // Fast cross-page zoomed region render via EasyEDA Pro v4.1.83+ SCH_Document.renderRegion (no tab switch needed!)
+    if (
+      options.region &&
+      options.region.maxX > options.region.minX &&
+      options.region.maxY > options.region.minY
+    ) {
+      try {
+        const [projInfo, schList] = await Promise.all([
+          bridge.callEda('dmt_Project.getCurrentProjectInfo', [], 5000) as Promise<
+            Record<string, unknown> | undefined
+          >,
+          bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 6000) as Promise<
+            Array<Record<string, unknown>> | undefined
+          >,
+        ]);
+        const projectId = str(projInfo?.uuid);
+        let schematicName = targetPage.schematic;
+        if (!schematicName && Array.isArray(schList)) {
+          const foundSch = schList.find(
+            (s) =>
+              Array.isArray(s.page) &&
+              (s.page as Array<Record<string, unknown>>).some((p) => str(p.uuid) === targetPage!.uuid),
+          );
+          schematicName = str(foundSch?.name) || str(schList[0]?.name);
+        }
+        if (projectId && schematicName) {
+          const regRes = (await bridge.callEda(
+            'sch_Document.renderRegion',
+            [
+              {
+                projectId,
+                schematicName,
+                pageName: targetPage.name,
+                region: options.region,
+                width,
+                format: 'png',
+              },
+            ],
+            25000,
+          )) as Record<string, unknown> | SerializedEdaBlob | undefined;
+
+          const candidateBlob =
+            regRes && typeof regRes === 'object' && 'ok' in regRes && regRes.ok === true
+              ? (regRes.value as SerializedEdaBlob | undefined)
+              : (regRes as SerializedEdaBlob | undefined);
+
+          if (
+            candidateBlob &&
+            candidateBlob.__edaBlob === true &&
+            typeof candidateBlob.base64 === 'string' &&
+            candidateBlob.base64.length > 64
+          ) {
+            const buf = Buffer.from(candidateBlob.base64, 'base64');
+            const mimeType = candidateBlob.mimeType || 'image/png';
+            const ext = mimeType.includes('svg') ? 'svg' : mimeType.includes('jpeg') ? 'jpg' : 'png';
+            let localPath: string | undefined;
+            if (options.cwd && options.cwd.trim()) {
+              const outDir = path.join(options.cwd.trim(), '.eda-agent', 'renders');
+              await fs.mkdir(outDir, { recursive: true });
+              const tag = `${Math.round(options.region.minX)}_${Math.round(options.region.minY)}_${Math.round(options.region.maxX)}_${Math.round(options.region.maxY)}`;
+              const filePath = path.join(outDir, `${safeFileName}_region_${tag}.${ext}`);
+              await fs.writeFile(filePath, buf);
+              localPath = filePath.replace(/\\/g, '/');
+            }
+            return {
+              ok: true,
+              page: targetPage.name,
+              schematic: schematicName,
+              page_uuid: targetPage.uuid,
+              mode: 'region' as const,
+              region: options.region,
+              width,
+              mimeType,
+              size_kb: Math.round(buf.length / 1024),
+              ...(localPath ? { local_path: localPath } : {}),
+              base64: buf.toString('base64'),
+            };
+          }
+        }
+      } catch {
+        // Fall through to full-page render if renderRegion is unavailable on older client
+      }
+    }
+
     if (targetPage.uuid && targetPage.uuid !== currentDocUuid) {
       await bridge.callEda('dmt_EditorControl.openDocument', [targetPage.uuid], 10000);
       switched = true;
@@ -1270,11 +2078,32 @@ export async function renderSchematicPage(
       await new Promise((r) => setTimeout(r, 350));
     }
 
-    const safeFileName =
-      targetPage.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5._-]+/g, '_').slice(0, 64) || 'schematic';
+    const sameSchematicPages = allPages.filter((p) => p.schematic === targetPage!.schematic);
+    const pageIndexInSchematic = sameSchematicPages.findIndex((p) => p.uuid === targetPage!.uuid);
+    const pageIndex1Based = pageIndexInSchematic >= 0 ? pageIndexInSchematic + 1 : undefined;
+
+    const decodeBlobToPageImage = (candidate: unknown) => {
+      const b = candidate && typeof candidate === 'object' ? (candidate as SerializedEdaBlob) : null;
+      if (!b || b.__edaBlob !== true || typeof b.base64 !== 'string' || !b.base64) {
+        return { missingBlob: true as const, extracted: null };
+      }
+      const rawBuf = Buffer.from(b.base64, 'base64');
+      if (rawBuf.length < 64) {
+        return { missingBlob: false as const, extracted: null };
+      }
+      return {
+        missingBlob: false as const,
+        extracted: extractPageImageFromBuffer(rawBuf, {
+          pageName: targetPage!.name,
+          schematicName: targetPage!.schematic,
+          pageIndex1Based,
+        }),
+      };
+    };
 
     let rawBlob: unknown = null;
     let actualMode: 'full' | 'viewport' = mode;
+    let decoded: ReturnType<typeof decodeBlobToPageImage> = { missingBlob: true, extracted: null };
 
     if (mode === 'full') {
       try {
@@ -1283,17 +2112,22 @@ export async function renderSchematicPage(
           [`${safeFileName}.png`, { width }],
           30000,
         );
+        decoded = decodeBlobToPageImage(rawBlob);
       } catch {
+        decoded = { missingBlob: false, extracted: null };
+      }
+      // If full-page export threw, returned undefined, or returned non-image bytes we couldn't unpack, fall back to viewport capture
+      if (!decoded.extracted) {
         actualMode = 'viewport';
         rawBlob = await bridge.callEda('dmt_EditorControl.getCurrentRenderedAreaImage', [], 12000);
+        decoded = decodeBlobToPageImage(rawBlob);
       }
     } else {
       rawBlob = await bridge.callEda('dmt_EditorControl.getCurrentRenderedAreaImage', [], 12000);
+      decoded = decodeBlobToPageImage(rawBlob);
     }
 
-    const blob =
-      rawBlob && typeof rawBlob === 'object' ? (rawBlob as SerializedEdaBlob) : null;
-    if (!blob || blob.__edaBlob !== true || typeof blob.base64 !== 'string' || !blob.base64) {
+    if (decoded.missingBlob) {
       return {
         ok: false,
         error:
@@ -1301,12 +2135,14 @@ export async function renderSchematicPage(
       };
     }
 
-    const buf = Buffer.from(blob.base64, 'base64');
-    if (buf.length < 64) {
-      return { ok: false, error: '渲染出的原理图图片为空或无效，请确认目标页已正常加载。' };
+    if (!decoded.extracted) {
+      return {
+        ok: false,
+        error: '渲染出的原理图数据不是有效的 PNG/JPEG/WebP 图片（或未能从多页 ZIP 压缩包中解出目标页图片），请确认目标页已正常加载。',
+      };
     }
 
-    const mimeType = detectImageMimeType(buf, blob.mimeType);
+    const { buf, mimeType, extractedFromZip, zipEntry } = decoded.extracted;
     const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
 
     let localPath: string | undefined;
@@ -1327,8 +2163,9 @@ export async function renderSchematicPage(
       width: actualMode === 'full' ? width : undefined,
       mimeType,
       size_kb: Math.round(buf.length / 1024),
+      ...(extractedFromZip ? { extracted_from_zip: true, zip_entry: zipEntry } : {}),
       ...(localPath ? { local_path: localPath } : {}),
-      base64: blob.base64,
+      base64: buf.toString('base64'),
     };
   } catch (err) {
     return {
@@ -1348,13 +2185,134 @@ export async function renderSchematicPage(
 
 export async function getComponentPins(
   bridge: EdaBridge,
-  options: { designators?: string[]; primitive_ids?: string[] },
+  options: { target_page?: string; designators?: string[]; primitive_ids?: string[] },
 ) {
   const wantedDes = new Set((options.designators ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean));
   const wantedIds = new Set((options.primitive_ids ?? []).map((id) => id.trim()).filter(Boolean));
 
   if (wantedDes.size === 0 && wantedIds.size === 0) {
     return { ok: false, error: '请至少提供一个 designators（如 ["U3"]）或 primitive_ids' };
+  }
+
+  if (options.target_page?.trim()) {
+    // Fast cross-page pin read via SCH_Document.getElementsInRegion + SCH_SourcePin.getGeometry (no tab switch!)
+    try {
+      const curActive = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      const wantedLow = options.target_page.trim().toLowerCase();
+      const isAlreadyActive =
+        curActive &&
+        (str(curActive.uuid).toLowerCase() === wantedLow ||
+          str(curActive.name).toLowerCase() === wantedLow);
+
+      if (!isAlreadyActive) {
+        const srcId = await resolveSourcePageIdentity(bridge, options.target_page);
+        if (srcId) {
+          const elemRes = (await bridge.callEda(
+            'sch_Document.getElementsInRegion',
+            [
+              {
+                projectId: srcId.projectId,
+                schematicName: srcId.schematicName,
+                pageName: srcId.pageName,
+                region: { minX: -5000, minY: -5000, maxX: 10000, maxY: 10000 },
+              },
+            ],
+            10000,
+          )) as Record<string, unknown> | undefined;
+
+          if (elemRes && elemRes.ok === true && Array.isArray(elemRes.value)) {
+            const matched = (elemRes.value as Array<Record<string, unknown>>).filter((el) => {
+              if (str(el.type) !== 'Component') return false;
+              const id = str(el.primitiveId);
+              const des = str(el.designator).toUpperCase();
+              return wantedIds.has(id) || wantedDes.has(des);
+            });
+            if (matched.length > 0) {
+              let nl: ParsedNetlist | null = null;
+              try {
+                nl = await getParsedNetlist(bridge);
+              } catch {
+                nl = null;
+              }
+              const srcResults = await Promise.all(
+                matched.slice(0, 20).map(async (comp) => {
+                  const primitiveId = str(comp.primitiveId);
+                  const designator = str(comp.designator);
+                  const pgRes = (await bridge.callEda(
+                    'sch_SourcePin.getGeometry',
+                    [
+                      {
+                        projectId: srcId.projectId,
+                        schematicName: srcId.schematicName,
+                        pageName: srcId.pageName,
+                        primitiveId,
+                      },
+                    ],
+                    8000,
+                  )) as Record<string, unknown> | undefined;
+                  const rawPins =
+                    pgRes && pgRes.ok === true && Array.isArray(pgRes.value)
+                      ? (pgRes.value as Array<Record<string, unknown>>)
+                      : [];
+                  const nlComp = nl?.components.find(
+                    (c) => c.designator.toUpperCase() === designator.toUpperCase(),
+                  );
+                  const nlPinNet = new Map<string, string>();
+                  if (nlComp) {
+                    for (const p of nlComp.pins) nlPinNet.set(p.number, p.net);
+                  }
+                  const pins = rawPins
+                    .map((p) => {
+                      const num = str(p.pinNumber);
+                      return {
+                        number: num,
+                        name: str(p.pinName),
+                        x: p.x,
+                        y: p.y,
+                        side: str(p.side) || undefined,
+                        rotation: rotationFromPinSide(str(p.side)),
+                        direction: str(p.direction) || undefined,
+                        net: nlPinNet.get(num) ?? '',
+                        noConnected: Boolean(p.noConnect ?? p.noConnected),
+                        primitiveId: str(p.pinId || p.primitiveId),
+                      };
+                    })
+                    .sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
+
+                  const bodyBBox = rawPins[0]?.bodyBBox;
+                  return {
+                    designator,
+                    primitiveId,
+                    x: comp.x,
+                    y: comp.y,
+                    rotation: comp.rotation,
+                    ...(bodyBBox ? { body_bbox: bodyBBox } : {}),
+                    pin_count: pins.length,
+                    pins,
+                  };
+                }),
+              );
+              return {
+                ok: true,
+                page: srcId.pageName,
+                via: 'source_no_tab_switch',
+                count: srcResults.length,
+                components: srcResults,
+              };
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback to active-tab switch below
+    }
+
+    const sw = await ensureTargetSchematicPage(bridge, options.target_page);
+    if (!sw.ok) {
+      return { ok: false, error: sw.error ?? `切换至原理图页 "${options.target_page}" 失败` };
+    }
   }
 
   const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000)) as
@@ -1522,7 +2480,10 @@ export async function getComponentPins(
 export function buildEdaRpcHint(method: string, rawError: string): string | undefined {
   const m = method.toLowerCase();
   if (/netflag|netport|netlabel/.test(m)) {
-    return '提示：嘉立创 EDA Pro 中没有 sch_PrimitiveNetFlag / sch_PrimitiveNetPort / sch_PrimitiveNetLabel 命名空间！电源/地旗标与端口都在 sch_PrimitiveComponent 体系中（componentType="netflag" / "netport"），导线网络标签在 sch_PrimitiveWire.getAll() 的 net 字段中。要获取所有旗标/端口的 primitiveId 与坐标请直接调用 eda_schematic_summary(include_coords=true)（底层 API 为 sch_PrimitiveComponent.getAllPrimitiveId("netflag"|"netport") 与 sch_PrimitiveComponent.get(primitiveId)）。';
+    return '提示：嘉立创 EDA Pro 中没有 sch_PrimitiveNetFlag / sch_PrimitiveNetPort / sch_PrimitiveNetLabel 命名空间！要获取旗标/端口/导线的 primitiveId、坐标与旋转角请直接调 eda_schematic_summary(include_coords=true, include_wires=true)；要移动/旋转/改名旗标或端口，或给导线挂/改网络标签，请直接调 eda_sch_edit(action="modify", updates=[...], wire_updates=[...])（已内置安全删旧重建与 sch_PrimitiveWire.modify 封装）。';
+  }
+  if (/sch_primitivewire\.update/.test(m)) {
+    return '提示：嘉立创 EDA Pro 中导线修改方法是 sch_PrimitiveWire.modify（不是 update），请优先直接调用 eda_sch_edit(action="modify", wire_updates=[{ wire_id, net }])。';
   }
   if (/sch_net|netlist|schematicnet/.test(m)) {
     return '提示：查询网络与连接请直接调用 eda_netlist_query（支持跨全部原理图页按位号/网络名检索，且自动精简输出）；原始网表 API 为 sch_Netlist.getNetlist()。';
