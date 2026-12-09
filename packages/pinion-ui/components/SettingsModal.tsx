@@ -8,17 +8,25 @@ import {
   Database,
   ExternalLink,
   FolderOpen,
+  Globe,
   KeyRound,
+  Layers,
   RefreshCw,
   Settings,
+  Sparkles,
   X,
 } from "lucide-react";
 import { LOCALE_OPTIONS, type Locale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { AgentModelsSection } from "./AgentModelsSection";
+import { AppearanceSettingsSection } from "./AppearanceSettingsSection";
+import { AttentionSettingsSection } from "./AttentionSettingsSection";
 import { useI18n } from "./I18nProvider";
 import { useTheme } from "./ThemeProvider";
+import { SelectDropdown } from "./SelectDropdown";
 import { ThemeSwatch } from "./ThemeMenu";
+import { PartsMemorySettingsSection } from "./PartsMemorySettingsSection";
+import { ToolsSettingsSection } from "./ToolsSettingsSection";
 
 interface CredentialItem {
   provider: string;
@@ -80,7 +88,14 @@ const BUILTIN_PROVIDERS: ReadonlyArray<{
   { id: "zai-coding-cn", envVar: "ZAI_CODING_CN_API_KEY" },
 ];
 
-type NavSection = "general" | "models" | "agents" | "subscriptions";
+export type NavSection =
+  | "general"
+  | "appearance"
+  | "models"
+  | "agents"
+  | "tools"
+  | "memory"
+  | "subscriptions";
 type EditorMode = "builtin" | "catalog" | "custom";
 
 interface CatalogProvider {
@@ -101,12 +116,21 @@ interface UsageBlock {
   detail?: string;
 }
 
-export function SettingsModal({ onClose }: { onClose: () => void }) {
-  const { locale, setLocale } = useI18n();
+export function SettingsModal({
+  onClose,
+  initialSection,
+  onOpenPartsMemory,
+}: {
+  onClose: () => void;
+  /** Jump straight to a tab (the parts library hands off to "memory"). */
+  initialSection?: NavSection;
+  onOpenPartsMemory?: () => void;
+}) {
+  const { locale, setLocale, t } = useI18n();
   const { theme, setTheme, themes } = useTheme();
   const isZh = locale === "zh-CN";
 
-  const [section, setSection] = useState<NavSection>("models");
+  const [section, setSection] = useState<NavSection>(initialSection ?? "models");
   const [editorMode, setEditorMode] = useState<EditorMode>("builtin");
   const [loading, setLoading] = useState(false);
   const [piHome, setPiHome] = useState("");
@@ -375,24 +399,33 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-overlay/75 p-4 backdrop-blur-sm"
+      className="modal-scrim-in glass-scrim fixed inset-0 z-[70] flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="fade-up flex h-[640px] max-h-[90vh] w-full max-w-[820px] overflow-hidden rounded-2xl border border-line-strong bg-panel shadow-2xl"
+        className="modal-glass-in relative flex h-[min(86vh,960px)] min-h-[540px] max-h-[90vh] w-full max-w-[920px] overflow-hidden rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Dedicated glass plate leaf keeps backdrop-filter off the flex container */}
+        <div
+          aria-hidden="true"
+          className="glass-modal pointer-events-none absolute inset-0 -z-10 rounded-2xl border"
+        />
+
         {/* Left Navigation Rail */}
-        <aside className="flex w-[196px] shrink-0 flex-col border-r border-line bg-app/70 p-3">
-          <div className="px-2.5 pb-3 pt-1 text-[14px] font-semibold text-fg">
+        <aside className="glass-rail-inner flex w-[204px] shrink-0 flex-col border-r p-3">
+          <div className="px-2.5 pb-3 pt-1 text-[14px] font-semibold tracking-tight text-fg">
             {isZh ? "设置" : "Settings"}
           </div>
           <nav className="space-y-1">
             {(
               [
                 ["general", isZh ? "通用设置" : "General", Settings],
+                ["appearance", t("appearance.tab"), Sparkles],
                 ["models", isZh ? "模型" : "Models", Database],
                 ["agents", isZh ? "Agent 模型" : "Agent Models", Bot],
+                ["tools", isZh ? "搜索与视觉" : "Search & Vision", Globe],
+                ["memory", isZh ? "物料记忆与 RAG" : "Parts Memory & RAG", Layers],
                 ["subscriptions", isZh ? "订阅账号" : "Subscriptions", KeyRound],
               ] as const
             ).map(([id, label, Icon]) => (
@@ -401,13 +434,16 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 type="button"
                 onClick={() => setSection(id)}
                 className={cn(
-                  "flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition",
+                  "btn-press flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left text-[13px] font-medium transition duration-150",
                   section === id
-                    ? "bg-raised text-fg"
-                    : "text-fg-muted hover:bg-raised/60 hover:text-fg",
+                    ? "border-accent/40 bg-accent/[0.16] text-fg shadow-[inset_0_1px_0_var(--glass-rim-top),0_4px_16px_-10px_var(--pinion-accent)]"
+                    : "border-transparent text-fg-muted hover:bg-raised/55 hover:text-fg",
                 )}
               >
-                <Icon size={15} className="shrink-0" />
+                <Icon
+                  size={15}
+                  className={cn("shrink-0 transition-colors", section === id && "text-accent")}
+                />
                 <span className="truncate">{label}</span>
               </button>
             ))}
@@ -419,7 +455,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           {/* Top-right action bar */}
           <div className="flex shrink-0 items-center justify-end gap-2 px-5 pt-3.5 pb-1">
             {feedback && (
-              <span className="mr-auto rounded-full bg-success/15 px-2.5 py-0.5 text-[11.5px] text-success">
+              <span className="expand-reveal mr-auto rounded-full bg-success/15 px-2.5 py-0.5 text-[11.5px] text-success">
                 {feedback}
               </span>
             )}
@@ -427,14 +463,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               type="button"
               onClick={() => void loadConfig()}
               title={isZh ? "刷新配置" : "Refresh"}
-              className="rounded-lg p-1.5 text-fg-subtle transition hover:bg-raised hover:text-fg"
+              className="btn-press rounded-lg p-1.5 text-fg-subtle transition hover:bg-raised/70 hover:text-fg"
             >
               <RefreshCw size={13} className={cn(loading && "animate-spin")} />
             </button>
             <button
               type="button"
               onClick={() => void openConfigDir()}
-              className="flex items-center gap-1.5 rounded-lg border border-line-strong px-2.5 py-1 text-[12px] text-fg-secondary transition hover:bg-raised hover:text-fg"
+              className="btn-press flex items-center gap-1.5 rounded-lg border border-line-strong/80 bg-panel/60 px-2.5 py-1 text-[12px] text-fg-secondary transition hover:bg-raised hover:text-fg"
             >
               <FolderOpen size={13} />
               {isZh ? "打开配置文件" : "Open Config"}
@@ -443,13 +479,28 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               type="button"
               onClick={onClose}
               title={isZh ? "关闭" : "Close"}
-              className="rounded-lg p-1.5 text-fg-subtle transition hover:bg-raised hover:text-fg"
+              className="btn-press rounded-lg p-1.5 text-fg-subtle transition hover:bg-raised/70 hover:text-fg"
             >
               <X size={16} />
             </button>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6 pt-2">
+            <div key={section} className="settings-pane-in">
+            {/* SECTION: APPEARANCE & MOTION */}
+            {section === "appearance" && <AppearanceSettingsSection />}
+
+            {/* SECTION: SEARCH, VISION & OCR */}
+            {section === "tools" && <ToolsSettingsSection onFeedback={showToast} />}
+
+            {/* SECTION: PARTS MEMORY & HYBRID RAG */}
+            {section === "memory" && (
+              <PartsMemorySettingsSection
+                onFeedback={showToast}
+                onOpenLibrary={onOpenPartsMemory}
+              />
+            )}
+
             {/* SECTION: GENERAL */}
             {section === "general" && (
               <div className="divide-y divide-line">
@@ -463,17 +514,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                       {isZh ? "切换控制台界面显示语言" : "Switch console display language"}
                     </div>
                   </div>
-                  <select
+                  <SelectDropdown
                     value={locale}
-                    onChange={(e) => setLocale(e.target.value as Locale)}
-                    className="rounded-xl border border-line-strong bg-app px-3 py-1.5 text-[13px] text-fg focus:border-line-focus focus:outline-none"
-                  >
-                    {LOCALE_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(v) => setLocale(v as Locale)}
+                    options={LOCALE_OPTIONS.map((opt) => ({ value: opt.id, label: opt.label }))}
+                    className="w-36"
+                    buttonClassName="bg-app text-[13px]"
+                  />
                 </div>
 
                 {/* Appearance cards */}
@@ -506,6 +553,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                     })}
                   </div>
                 </div>
+
+                {/* ACK notification & sound preferences */}
+                <AttentionSettingsSection />
 
                 {/* Config path info */}
                 {piHome && (
@@ -685,17 +735,17 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                             {catalogUpdatedAt ? ` · ${catalogUpdatedAt.slice(0, 10)}` : ""}
                           </span>
                         </label>
-                        <select
+                        <SelectDropdown
                           value={activeCatalogProvider?.id ?? ""}
-                          onChange={(e) => setSelectedCatalogId(e.target.value)}
-                          className="w-full rounded-xl border border-line-strong bg-panel px-3 py-2 font-mono text-[12.5px] text-fg focus:border-accent focus:outline-none"
-                        >
-                          {filteredCatalog.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.id} ({p.modelCount})
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(v) => setSelectedCatalogId(v)}
+                          options={filteredCatalog.map((p) => ({
+                            value: p.id,
+                            label: p.id,
+                            badge: String(p.modelCount),
+                          }))}
+                          mono
+                          buttonClassName="py-2 text-[12.5px]"
+                        />
                         {activeCatalogProvider && (
                           <div className="mt-1.5 space-y-0.5 rounded-lg bg-raised/40 px-3 py-2 text-[11px] text-fg-subtle">
                             <div className="font-mono text-fg-secondary">
@@ -755,17 +805,12 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                         <label className="mb-1.5 block text-[12px] font-medium text-fg-secondary">
                           {isZh ? "提供商" : "Provider"}
                         </label>
-                        <select
+                        <SelectDropdown
                           value={selectedProvider}
-                          onChange={(e) => setSelectedProvider(e.target.value)}
-                          className="w-full rounded-xl border border-line-strong bg-panel px-3 py-2 text-[13px] text-fg focus:border-accent focus:outline-none"
-                        >
-                          {BUILTIN_PROVIDERS.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.id}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(v) => setSelectedProvider(v)}
+                          options={BUILTIN_PROVIDERS.map((p) => ({ value: p.id, label: p.id }))}
+                          buttonClassName="py-2 text-[13px]"
+                        />
                       </div>
 
                       <div>
@@ -858,18 +903,31 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                         <input
                           value={customId}
                           onChange={(e) => setCustomId(e.target.value)}
-                          placeholder={isZh ? "提供商 ID（如 ollama / xiyi）" : "Provider ID"}
+                          placeholder={isZh ? "提供商 ID（如 ollama / New API）" : "Provider ID (e.g. ollama / new-api)"}
                           className="rounded-xl border border-line-strong bg-panel px-3 py-2 font-mono text-[12px] focus:border-accent focus:outline-none"
                         />
-                        <select
+                        <SelectDropdown
                           value={customApi}
-                          onChange={(e) => setCustomApi(e.target.value)}
-                          className="rounded-xl border border-line-strong bg-panel px-3 py-2 font-mono text-[12px] focus:border-accent focus:outline-none"
-                        >
-                          <option value="openai-completions">openai-completions</option>
-                          <option value="openai-responses">openai-responses</option>
-                          <option value="anthropic-messages">anthropic-messages</option>
-                        </select>
+                          onChange={(v) => setCustomApi(v)}
+                          mono
+                          buttonClassName="py-2"
+                          options={[
+                            { value: "openai-completions", label: "openai-completions" },
+                            { value: "openai-responses", label: "openai-responses" },
+                            { value: "anthropic-messages", label: "anthropic-messages" },
+                            {
+                              value: "google-generative-ai",
+                              label: "google-generative-ai",
+                              badge: isZh ? "Gemini 原生" : "Gemini",
+                            },
+                            {
+                              value: "google-vertex",
+                              label: "google-vertex",
+                              badge: "Vertex AI",
+                            },
+                            { value: "mistral-conversations", label: "mistral-conversations" },
+                          ]}
+                        />
                       </div>
                       <input
                         value={customBaseUrl}
@@ -1057,6 +1115,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 </div>
               </div>
             )}
+            </div>
           </div>
         </div>
       </div>

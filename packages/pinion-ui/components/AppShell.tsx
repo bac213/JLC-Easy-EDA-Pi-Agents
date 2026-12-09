@@ -1,7 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Bot, Menu, PanelLeft, TriangleAlert, Activity, FolderTree, GitBranch } from "lucide-react";
+import {
+  Activity,
+  BellRing,
+  Bot,
+  FolderTree,
+  GitBranch,
+  Menu,
+  PanelLeft,
+  TriangleAlert,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { pinion } from "@/lib/client";
 import type {
   EdaWorkspaceProjectsSnapshot,
@@ -12,15 +23,20 @@ import type {
 } from "@/lib/control/types";
 import { MOBILE_QUERY, nextRightPanel, nextSidebarUser, type RightPanelKind } from "@/lib/layout";
 import { sessionProcessStates, type SessionProcessState } from "@/lib/control/types";
+import { playAckChime, writeAttentionPrefs } from "@/lib/attention";
+import { useAttention, useAttentionPrefs } from "@/hooks/useAttention";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useProjects } from "@/hooks/useProjects";
 import { cn } from "@/lib/utils";
+import { AmbientBackdrop } from "./AmbientBackdrop";
+import { AttentionStrip, AwaitingDot } from "./AttentionStrip";
 import { ChatView } from "./ChatView";
 import { FileBrowser, type FilePanelMode } from "./FileBrowser";
 import { GitPanel } from "./GitPanel";
 import { NewSessionModal } from "./NewSessionModal";
+import { PartsMemoryModal } from "./PartsMemoryModal";
 import { ProcessPanel, SERVER_PROCESS_KEY } from "./ProcessPanel";
-import { SettingsModal } from "./SettingsModal";
+import { SettingsModal, type NavSection } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
 import { ThemeProvider } from "./ThemeProvider";
 import { I18nProvider, useI18n } from "./I18nProvider";
@@ -150,14 +166,17 @@ function AppShellContent() {
     setPanelMode("docked");
   }, []);
 
-  // Running pi processes: polled for the strip badge and the process panel.
+  // Running pi processes: polled for the strip badge, ACK alerts, and process panel.
   const [processes, setProcesses] = useState<RunningProcessInfo[]>([]);
+  const [processesReady, setProcessesReady] = useState(false);
   const [processLimits, setProcessLimits] = useState<ProcessLimits>({
     maxProcesses: 0,
     idleTimeoutMs: 0,
   });
   const [procPanelOpen, setProcPanelOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<NavSection | undefined>(undefined);
+  const [partsMemoryOpen, setPartsMemoryOpen] = useState(false);
   const [procLoading, setProcLoading] = useState(false);
   const [procBusyKey, setProcBusyKey] = useState<string | null>(null);
 
@@ -167,6 +186,7 @@ function AppShellContent() {
       const data = await pinion.processes.list();
       setProcesses(data.processes ?? []);
       if (data.limits) setProcessLimits(data.limits);
+      setProcessesReady(true);
     } catch {
       /* ignore transient */
     } finally {
@@ -174,18 +194,53 @@ function AppShellContent() {
     }
   }, []);
 
-  useEffect(() => {
-    void loadProcesses();
-    const t = setInterval(() => void loadProcesses(), 5000);
-    return () => clearInterval(t);
-  }, [loadProcesses]);
-
   // Sidebar dots: which sessions have a pi process attached, and whether the
-  // agent is working in it. Derived from the same poll as the process panel.
+  // agent is working or waiting on an ACK. Derived from the same poll.
   const processStates = useMemo<Record<string, SessionProcessState>>(
     () => sessionProcessStates(processes),
     [processes],
   );
+
+  const anyActiveProcess = useMemo(
+    () => Object.values(processStates).some((st) => st === "working" || st === "awaiting"),
+    [processStates],
+  );
+
+  useEffect(() => {
+    void loadProcesses();
+    const intervalMs = anyActiveProcess ? 2000 : 5000;
+    const t = setInterval(() => void loadProcesses(), intervalMs);
+    return () => clearInterval(t);
+  }, [loadProcesses, anyActiveProcess]);
+
+  const attentionPrefs = useAttentionPrefs();
+  const openSession = useCallback(
+    (id: string) => {
+      setActiveId(id);
+      if (isMobile) setSidebarOpen(false);
+    },
+    [isMobile],
+  );
+  const { alerts, visibleAlerts, dismiss: dismissAlert } = useAttention({
+    processes,
+    sessions,
+    activeId,
+    ready: processesReady,
+    onOpen: openSession,
+  });
+
+  const toggleSound = useCallback(() => {
+    const next = { ...attentionPrefs, sound: !attentionPrefs.sound };
+    writeAttentionPrefs(next);
+    if (next.sound) playAckChime(next.volume);
+  }, [attentionPrefs]);
+
+  const jumpToOldestAck = useCallback(() => {
+    const target = alerts.find((a) => a.sessionId !== activeId) ?? alerts[0];
+    if (target) openSession(target.sessionId);
+  }, [alerts, activeId, openSession]);
+
+  const sidebarHidden = isMobile ? sidebarOpen !== true : sidebarOpen === false;
 
   const stopProcess = useCallback(
     async (sessionId: string | null, force: boolean) => {
@@ -254,11 +309,10 @@ function AppShellContent() {
 
   // Lightly keep sidebar session list/previews synced while any agent process is working.
   useEffect(() => {
-    const anyWorking = Object.values(processStates).some((st) => st === "working");
-    if (!anyWorking) return;
+    if (!anyActiveProcess) return;
     const interval = setInterval(() => void refresh(), 4000);
     return () => clearInterval(interval);
-  }, [processStates, refresh]);
+  }, [anyActiveProcess, refresh]);
 
   // Cmd/Ctrl+Shift+E toggles the file browser, Cmd/Ctrl+Shift+G the git rail
   // (mirrors VS Code). Opening one swaps the shared right-side slot.
@@ -292,10 +346,11 @@ function AppShellContent() {
   };
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-app text-fg">
+    <div className="isolate relative flex h-dvh overflow-hidden text-fg">
+      <AmbientBackdrop />
       {sidebarOpen === true && isMobile && (
         <div
-          className="fixed inset-0 z-30 bg-overlay/60 backdrop-blur-[1px] md:hidden"
+          className="modal-scrim-in glass-scrim fixed inset-0 z-30 md:hidden"
           onClick={() => setSidebarOpen(false)}
           aria-hidden
         />
@@ -306,12 +361,19 @@ function AppShellContent() {
         activeId={activeId}
         open={sidebarOpen}
         processStates={processStates}
+        alerts={visibleAlerts}
+        onDismissAlert={dismissAlert}
         edaConnected={edaWorkspace.connected}
         edaWorkspaceName={edaWorkspace.workspaceName}
         edaSyncing={edaSyncing}
         onSyncEda={() => void syncEdaProjects(true)}
         onOpenSettings={() => {
+          setSettingsSection(undefined);
           setSettingsOpen(true);
+          closeDrawerOnMobile();
+        }}
+        onOpenPartsMemory={() => {
+          setPartsMemoryOpen(true);
           closeDrawerOnMobile();
         }}
         onClose={() => setSidebarOpen(false)}
@@ -340,78 +402,127 @@ function AppShellContent() {
         onUnpinProject={(p) => void unpin(p)}
       />
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Slim top strip */}
-        <div className="flex shrink-0 items-center gap-2 border-b border-line/60 bg-app px-3 py-1.5">
+        {/* Slim frosted liquid-glass top strip */}
+        <div className="glass-chrome flex h-11 shrink-0 items-center gap-2 border-b px-3">
           <button
             onClick={() => setSidebarOpen((prev) => nextSidebarUser(prev, isMobile))}
-            className="rounded-lg p-1.5 text-fg-subtle transition hover:bg-raised hover:text-fg"
+            className="btn-press rounded-lg p-1.5 text-fg-muted transition hover:bg-raised/70 hover:text-fg"
             title={t("nav.toggleSidebar")}
           >
             {/* CSS-owned so SSR and the first client render agree. */}
             <Menu size={15} className="md:hidden" />
             <PanelLeft size={15} className="hidden md:block" />
           </button>
-          <span className="flex items-center gap-1.5 text-[12px] font-semibold tracking-tight">
-            <span className="flex h-5 w-5 items-center justify-center rounded-md bg-primary text-primary-fg">
+          <span className="group/brand flex items-center gap-2 text-[12.5px] font-semibold tracking-tight text-fg">
+            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-primary text-primary-fg shadow-[0_2px_10px_-2px_var(--pinion-shadow-color)] transition-transform duration-200 group-hover/brand:scale-105">
               <Bot size={13} />
             </span>
             Pinion
           </span>
-          <span className="hidden text-[11px] text-fg-faint sm:inline">
-            {t("app.subtitle")} · {piInfo?.piVersion ?? "pi --mode rpc"}
+          <span className="hidden items-center gap-1.5 sm:inline-flex">
+            <span className="text-[11.5px] text-fg-subtle">{t("app.subtitle")}</span>
+            <span className="glass-pill rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-fg-subtle">
+              {piInfo?.piVersion ?? "pi --mode rpc"}
+            </span>
           </span>
           {piInfo && !piInfo.piAvailable && (
-            <span className="flex items-center gap-1 rounded-md bg-danger/10 px-2 py-0.5 text-[11px] text-danger-soft">
+            <span className="flex items-center gap-1 rounded-md border border-danger/25 bg-danger/10 px-2 py-0.5 text-[11px] text-danger-soft">
               <TriangleAlert size={11} /> {t("app.piMissing")}
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => toggleRightPanel("files")}
-            disabled={!activeId}
-            title={t("nav.toggleFiles")}
-            className={cn(
-              "ml-auto flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] transition disabled:opacity-40",
-              rightPanel === "files"
-                ? "bg-raised text-fg"
-                : "text-fg-muted hover:bg-raised hover:text-fg",
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {alerts.length > 0 && (
+              <button
+                type="button"
+                onClick={jumpToOldestAck}
+                title={t("ack.pillTitle")}
+                className="ack-pill-pop btn-press flex shrink-0 items-center gap-1.5 rounded-full border border-attention/45 bg-attention-surface/85 px-2.5 py-1 text-[11.5px] font-semibold text-attention shadow-[0_0_22px_-6px_var(--pinion-attention)] backdrop-blur-md transition hover:border-attention/75 hover:bg-attention/20"
+              >
+                <AwaitingDot />
+                <BellRing size={12} className="ack-bell shrink-0" />
+                <span className="tabular-nums">{t("ack.pill", { count: alerts.length })}</span>
+              </button>
             )}
-          >
-            <FolderTree size={13} />
-            <span className="hidden sm:inline">{t("nav.files")}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => toggleRightPanel("git")}
-            disabled={!activeId}
-            title={t("nav.toggleGit")}
-            className={cn(
-              "flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] transition disabled:opacity-40",
-              rightPanel === "git"
-                ? "bg-raised text-fg"
-                : "text-fg-muted hover:bg-raised hover:text-fg",
-            )}
-          >
-            <GitBranch size={13} />
-            <span className="hidden sm:inline">{t("nav.git")}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setProcPanelOpen(true);
-              void loadProcesses(true);
-            }}
-            title={t("nav.runningProcesses")}
-            className="flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] text-fg-muted transition hover:bg-raised hover:text-fg"
-          >
-            <Activity size={13} />
-            <span className="hidden sm:inline">{t("nav.processes")}</span>
-            {processes.length > 0 && (
-              <span className="rounded-full bg-raised px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
-                {processes.length}
-              </span>
-            )}
-          </button>
+            <div className="glass-pill flex shrink-0 items-center gap-0.5 rounded-xl border p-0.5">
+              <button
+                type="button"
+                onClick={toggleSound}
+                title={attentionPrefs.sound ? t("ack.soundOn") : t("ack.soundOff")}
+                aria-label={attentionPrefs.sound ? t("ack.soundOn") : t("ack.soundOff")}
+                className={cn(
+                  "btn-press flex shrink-0 items-center justify-center rounded-lg px-2 py-1 transition",
+                  attentionPrefs.sound
+                    ? alerts.length > 0
+                      ? "bg-attention/15 text-attention hover:bg-attention/25"
+                      : "text-fg-muted hover:bg-raised/60 hover:text-fg"
+                    : "text-fg-faint hover:bg-raised/60 hover:text-fg-muted",
+                )}
+              >
+                {attentionPrefs.sound ? <Volume2 size={13} /> : <VolumeX size={13} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleRightPanel("files")}
+                disabled={!activeId}
+                title={t("nav.toggleFiles")}
+                className={cn(
+                  "btn-press flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-40",
+                  rightPanel === "files"
+                    ? "bg-raised text-fg shadow-[0_1px_2px_var(--pinion-shadow-color)]"
+                    : "text-fg-muted hover:bg-raised/60 hover:text-fg",
+                )}
+              >
+                <FolderTree size={13} />
+                <span className="hidden sm:inline">{t("nav.files")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleRightPanel("git")}
+                disabled={!activeId}
+                title={t("nav.toggleGit")}
+                className={cn(
+                  "btn-press flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-40",
+                  rightPanel === "git"
+                    ? "bg-raised text-fg shadow-[0_1px_2px_var(--pinion-shadow-color)]"
+                    : "text-fg-muted hover:bg-raised/60 hover:text-fg",
+                )}
+              >
+                <GitBranch size={13} />
+                <span className="hidden sm:inline">{t("nav.git")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setProcPanelOpen(true);
+                  void loadProcesses(true);
+                }}
+                title={t("nav.runningProcesses")}
+                className="btn-press flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-fg-muted transition hover:bg-raised/60 hover:text-fg"
+              >
+                <Activity
+                  size={13}
+                  className={cn(
+                    alerts.length > 0
+                      ? "text-attention"
+                      : processes.length > 0 && "text-success",
+                  )}
+                />
+                <span className="hidden sm:inline">{t("nav.processes")}</span>
+                {processes.length > 0 && (
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 py-px font-mono text-[10px] font-semibold tabular-nums",
+                      alerts.length > 0
+                        ? "bg-attention/20 text-attention"
+                        : "bg-success/15 text-success",
+                    )}
+                  >
+                    {processes.length}
+                  </span>
+                )}
+              </button>
+            </div>
+          </div>
         </div>
 
         {activeId ? (
@@ -427,19 +538,23 @@ function AppShellContent() {
                 void refresh().then(() => setActiveId(id));
                 void refreshProjects();
               }}
+              onDialogActivity={() => void loadProcesses()}
             />
           </div>
         ) : (
-          <div className="flex flex-1 items-center justify-center">
-            <div className="text-center">
-              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-panel">
-                <Bot size={20} className="text-fg-secondary" />
+          <div className="flex flex-1 items-center justify-center p-6">
+            <div
+              data-glass-glare=""
+              className="glass-card greet-rise max-w-sm rounded-3xl border px-8 py-9 text-center"
+            >
+              <div className="empty-float mx-auto mb-4 flex h-13 w-13 items-center justify-center rounded-2xl border border-accent/25 bg-accent/10 shadow-[0_8px_24px_-10px_var(--pinion-accent)]">
+                <Bot size={22} className="text-accent" />
               </div>
-              <h2 className="text-[15px] font-semibold">{t("empty.noSession")}</h2>
-              <p className="mt-1 text-[12.5px] text-fg-subtle">{t("empty.noSessionDesc")}</p>
+              <h2 className="text-[16px] font-semibold tracking-tight">{t("empty.noSession")}</h2>
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-fg-subtle">{t("empty.noSessionDesc")}</p>
               <button
                 onClick={() => setNewModal({ cwd: defaultCwd })}
-                className="mt-4 rounded-xl bg-primary px-4 py-2 text-[13px] font-medium text-primary-fg hover:bg-primary-hover"
+                className="btn-press mt-5 rounded-xl bg-primary px-4 py-2 text-[13px] font-medium text-primary-fg shadow-[0_6px_18px_-6px_var(--pinion-shadow-color)] hover:bg-primary-hover"
               >
                 {t("action.newSession")}
               </button>
@@ -470,6 +585,17 @@ function AppShellContent() {
         />
       )}
 
+      {sidebarHidden && visibleAlerts.length > 0 && (
+        <div className="pointer-events-none fixed right-4 top-14 z-30">
+          <AttentionStrip
+            alerts={visibleAlerts}
+            onOpen={openSession}
+            onDismiss={dismissAlert}
+            variant="floating"
+          />
+        </div>
+      )}
+
       {procPanelOpen && (
         <ProcessPanel
           processes={processes}
@@ -477,12 +603,36 @@ function AppShellContent() {
           loading={procLoading}
           busyKey={procBusyKey}
           onStop={(id, force) => void stopProcess(id, force)}
+          onOpenSession={(id) => {
+            openSession(id);
+            setProcPanelOpen(false);
+          }}
           onRefresh={() => void loadProcesses(true)}
           onClose={() => setProcPanelOpen(false)}
         />
       )}
 
-      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsModal
+          initialSection={settingsSection}
+          onClose={() => setSettingsOpen(false)}
+          onOpenPartsMemory={() => {
+            setSettingsOpen(false);
+            setPartsMemoryOpen(true);
+          }}
+        />
+      )}
+
+      {partsMemoryOpen && (
+        <PartsMemoryModal
+          onClose={() => setPartsMemoryOpen(false)}
+          onOpenMemorySettings={() => {
+            setPartsMemoryOpen(false);
+            setSettingsSection("memory");
+            setSettingsOpen(true);
+          }}
+        />
+      )}
 
       {newModal && (
         <NewSessionModal

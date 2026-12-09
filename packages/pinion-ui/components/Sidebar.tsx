@@ -1,4 +1,4 @@
-" client";
+"use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -41,6 +41,8 @@ import {
   type SectionId,
   type SidebarPrefs,
 } from "@/lib/sidebar-tree";
+import type { AttentionAlert } from "@/lib/attention";
+import { AttentionStrip, AwaitingDot } from "./AttentionStrip";
 import { FolderPicker } from "./FolderPicker";
 import { useI18n } from "./I18nProvider";
 
@@ -64,6 +66,7 @@ function browserStorage(): Storage | null {
 function ProcessDot({ state }: { state?: SessionProcessState }) {
   const { t } = useI18n();
   if (!state) return null;
+  if (state === "awaiting") return <AwaitingDot label={t("ack.dotAwaiting")} />;
   const working = state === "working";
   return (
     <span
@@ -108,11 +111,40 @@ function RoleBadge({ role }: { role?: string | null }) {
   return (
     <span
       className={cn(
-        "shrink-0 rounded border px-1 py-px text-[9.5px] font-medium leading-tight",
+        "shrink-0 rounded-md border px-1.5 py-px text-[9.5px] font-semibold leading-tight",
         cls,
       )}
     >
       {label}
+    </span>
+  );
+}
+
+function formatSidebarPreview(raw: string, maxLen: number): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && /"(?:ok|mode|results|error|lcsc_id)"\s*:/.test(trimmed)) {
+    const errMatch = /"error"\s*:\s*"([^"]{1,60})/.exec(trimmed);
+    if (errMatch) return truncate(`错误：${errMatch[1]}`, maxLen);
+    const queryMatch = /"query"\s*:\s*"([^"]{1,40})/.exec(trimmed);
+    if (queryMatch) return truncate(`物料检索 · ${queryMatch[1]}`, maxLen);
+    const lcscMatch = /"lcsc_id"\s*:\s*"(C\d+)"/.exec(trimmed);
+    if (lcscMatch) return truncate(`器件核验 · ${lcscMatch[1]}`, maxLen);
+    if (/"ok"\s*:\s*true/.test(trimmed)) return "工具执行完成";
+  }
+  return truncate(trimmed, maxLen);
+}
+
+/** Compact amber "needs you" counter for rows that hide blocked sessions. */
+function AwaitingChip({ count }: { count: number }) {
+  const { t } = useI18n();
+  if (count <= 0) return null;
+  return (
+    <span
+      title={t("ack.dotAwaiting")}
+      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-attention/40 bg-attention/15 px-1.5 py-px text-[9.5px] font-semibold leading-tight text-attention"
+    >
+      <span className="h-1.5 w-1.5 rounded-full bg-attention" />
+      {count > 1 ? `${t("ack.badge")} · ${count}` : t("ack.badge")}
     </span>
   );
 }
@@ -141,11 +173,14 @@ export function Sidebar({
   activeId,
   open,
   processStates = {},
+  alerts = [],
+  onDismissAlert,
   edaConnected = false,
   edaWorkspaceName = null,
   edaSyncing = false,
   onSyncEda,
   onOpenSettings,
+  onOpenPartsMemory,
   onClose,
   onSelect,
   onNew,
@@ -161,11 +196,15 @@ export function Sidebar({
   open: boolean | null;
   /** Per-session pi process state from the AppShell inventory poll. */
   processStates?: Record<string, SessionProcessState>;
+  /** Sessions blocked on an ACK, shown as the pop-up strip at the top. */
+  alerts?: AttentionAlert[];
+  onDismissAlert?: (key: string) => void;
   edaConnected?: boolean;
   edaWorkspaceName?: string | null;
   edaSyncing?: boolean;
   onSyncEda?: () => void;
   onOpenSettings?: () => void;
+  onOpenPartsMemory?: () => void;
   onClose: () => void;
   onSelect: (id: string) => void;
   onNew: () => void;
@@ -175,7 +214,8 @@ export function Sidebar({
   onPinProject: (path: string) => Promise<string | null>;
   onUnpinProject: (path: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isZh = locale === "zh-CN";
   const [q, setQ] = useState("");
   // Expand state is saved, so it is only read after mount: the server and the
   // first client frame must render the same tree.
@@ -187,6 +227,8 @@ export function Sidebar({
   const [addingBusy, setAddingBusy] = useState(false);
 
   const searching = q.trim().length > 0;
+  const isAwaiting = (id: string) => processStates[id] === "awaiting";
+  const awaitingIn = (items: SessionListItem[]) => items.filter((s) => isAwaiting(s.id)).length;
 
   useEffect(() => {
     setPrefs(readSidebarPrefs(browserStorage()));
@@ -386,30 +428,30 @@ export function Sidebar({
   return (
     <aside
       className={cn(
-        "fixed inset-y-0 left-0 z-40 flex h-full w-[86vw] max-w-[320px] flex-col border-r border-line/80 bg-app transition-transform duration-200 ease-out md:static md:z-auto md:w-[280px] md:max-w-none md:shrink-0 lg:w-[300px]",
+        "glass-sidebar fixed inset-y-0 left-0 z-40 flex h-full w-[86vw] max-w-[320px] flex-col border-r transition-transform duration-200 ease-out md:static md:z-auto md:w-[280px] md:max-w-none md:shrink-0 lg:w-[300px]",
         sidebarTranslateClass(open),
       )}
       aria-hidden={open === false}
     >
-      <div className="p-3">
+      <div className="p-3 pb-2.5">
         <div className="flex items-center gap-2">
           <button
             onClick={onNew}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-3 py-2.5 text-[13.5px] font-medium text-primary-fg transition hover:bg-primary-hover"
+            className="btn-press flex flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-3 py-2 text-[13px] font-medium text-primary-fg shadow-[0_2px_10px_-2px_var(--pinion-shadow-color)] transition duration-150 hover:bg-primary-hover"
           >
-            <MessageSquarePlus size={16} />
+            <MessageSquarePlus size={15} />
             {t("action.newSession")}
           </button>
           <button
             onClick={onClose}
-            className="rounded-xl p-2.5 text-fg-subtle transition hover:bg-raised hover:text-fg md:hidden"
+            className="btn-press rounded-xl p-2 text-fg-subtle transition hover:bg-raised hover:text-fg md:hidden"
             title={t("nav.closeSidebar")}
             aria-label={t("nav.closeSidebar")}
           >
             <X size={16} />
           </button>
         </div>
-        <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-panel/70 px-3 py-2">
+        <div className="glass-subtle mt-2.5 flex items-center gap-2 rounded-xl border px-2.5 py-1.5 transition duration-150 focus-within:border-line-focus/80 focus-within:ring-2 focus-within:ring-accent/15">
           <Search size={13} className="shrink-0 text-fg-subtle" />
           <input
             value={q}
@@ -417,16 +459,26 @@ export function Sidebar({
             placeholder={t("sidebar.searchPlaceholder")}
             className="w-full bg-transparent text-[12.5px] text-fg placeholder:text-fg-faint focus:outline-none"
           />
+          {q && (
+            <button
+              type="button"
+              onClick={() => setQ("")}
+              className="rounded-md p-0.5 text-fg-faint transition hover:bg-raised hover:text-fg"
+              aria-label={t("action.close")}
+            >
+              <X size={12} />
+            </button>
+          )}
         </div>
-        <div className="mt-2 flex items-center justify-between px-1 text-[11px] text-fg-subtle">
+        <div className="glass-subtle mt-2 flex items-center justify-between rounded-xl border px-2.5 py-1.5 text-[11px] text-fg-muted">
           <span className="flex items-center gap-1.5 truncate">
             <span
               className={cn(
                 "h-1.5 w-1.5 shrink-0 rounded-full",
-                edaConnected ? "bg-success" : "bg-fg-faint/60",
+                edaConnected ? "streaming-dot bg-success shadow-[0_0_6px_var(--pinion-success)]" : "bg-fg-faint/60",
               )}
             />
-            <span className="truncate">
+            <span className="truncate font-medium">
               {edaConnected
                 ? `${t("sidebar.edaWorkspace")}${edaWorkspaceName ? " · " + edaWorkspaceName : ""}`
                 : t("sidebar.edaOffline")}
@@ -444,6 +496,10 @@ export function Sidebar({
           )}
         </div>
       </div>
+
+      {onDismissAlert && (
+        <AttentionStrip alerts={alerts} onOpen={onSelect} onDismiss={onDismissAlert} />
+      )}
 
       <div className="flex-1 overflow-y-auto px-2 pb-2">
         {sections.length === 0 && (
@@ -472,6 +528,9 @@ export function Sidebar({
                 {section.id === "joined" && <ListTree size={13} className="shrink-0 text-accent" />}
                 {section.id === "local" && <FolderGit2 size={13} className="shrink-0 text-fg-subtle" />}
                 <span className="flex-1 truncate">{section.label}</span>
+                {!sectionOpen && (
+                  <AwaitingChip count={section.groups.reduce((n, g) => n + awaitingIn(g.items), 0)} />
+                )}
                 <span className="rounded-full bg-raised px-1.5 py-px font-mono text-[10px] text-fg-muted">
                   {section.groups.length}
                 </span>
@@ -513,6 +572,7 @@ export function Sidebar({
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
                               <span className="truncate text-[13px] font-medium text-fg">{project.name}</span>
+                              {isCollapsed && <AwaitingChip count={awaitingIn(items)} />}
                               {project.isEdaCurrent && (
                                 <span className="shrink-0 rounded-full bg-success/15 px-1.5 py-px text-[9.5px] text-success">
                                   {t("sidebar.edaCurrent")}
@@ -556,7 +616,7 @@ export function Sidebar({
 
                         {/* Sessions (level 2: main sessions -> level 3: nested sub-sessions) */}
                         {!isCollapsed && (
-                          <div className="ml-[17px] mt-1.5 border-l border-line/80 pl-1.5">
+                          <div className="expand-reveal ml-[17px] mt-1.5 border-l border-line/80 pl-1.5">
                             {items.length === 0 ? (
                               <button
                                 onClick={() => onNewInProject(project.path)}
@@ -571,8 +631,10 @@ export function Sidebar({
 
                                 return roots.map((s) => {
                                   const active = s.id === activeId;
+                                  const awaiting = isAwaiting(s.id);
                                   const children = childrenByParent.get(s.id) ?? [];
                                   const folded = isParentFolded(s.id);
+                                  const childAwaiting = folded ? awaitingIn(children) : 0;
                                   const heading = sessionTitle(s);
                                   const foldLabel = folded
                                     ? t("sidebar.expandSubSessions")
@@ -582,8 +644,12 @@ export function Sidebar({
                                       {/* Level 2: Main session */}
                                       <div
                                         className={cn(
-                                          "group/s cursor-pointer rounded-lg border px-2 py-2 transition",
-                                          active ? "border-line-strong bg-panel" : "border-transparent hover:bg-panel/60",
+                                          "group/s relative cursor-pointer rounded-xl border px-2.5 py-2 transition duration-150",
+                                          active
+                                            ? "glass-pill border-accent/35 bg-accent/[0.11] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-accent before:shadow-[0_0_8px_var(--pinion-accent)]"
+                                            : awaiting
+                                              ? "ack-row border-attention/35 bg-attention/[0.08] hover:bg-attention/[0.13] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-attention"
+                                              : "border-transparent hover:border-line/70 hover:bg-panel/55",
                                         )}
                                         onClick={() => onSelect(s.id)}
                                       >
@@ -623,10 +689,12 @@ export function Sidebar({
                                                   {children.length}
                                                 </span>
                                               )}
+                                              {awaiting && <AwaitingChip count={1} />}
+                                              {childAwaiting > 0 && <AwaitingChip count={childAwaiting} />}
                                             </div>
                                             {!heading.fromPreview && s.preview && (
                                               <div className="mt-0.5 truncate text-[11px] text-fg-subtle">
-                                                {truncate(s.preview, 56)}
+                                                {formatSidebarPreview(s.preview, 56)}
                                               </div>
                                             )}
                                             {children.length > 0 && folded && (
@@ -674,18 +742,21 @@ export function Sidebar({
 
                                       {/* Level 3: Nested sub-sessions */}
                                       {children.length > 0 && !folded && (
-                                        <div className="ml-3.5 mt-1 border-l border-line/70 pl-1.5">
+                                        <div className="expand-reveal ml-3.5 mt-1 border-l border-line/70 pl-1.5">
                                           {children.map((sub) => {
                                             const subActive = sub.id === activeId;
+                                            const subAwaiting = isAwaiting(sub.id);
                                             const subHeading = sessionTitle(sub);
                                             return (
                                               <div
                                                 key={sub.id}
                                                 className={cn(
-                                                  "group/sub mb-0.5 cursor-pointer rounded-lg border px-2 py-1.5 transition",
+                                                  "group/sub relative mb-0.5 cursor-pointer rounded-xl border px-2 py-1.5 transition duration-150",
                                                   subActive
-                                                    ? "border-line-strong bg-panel"
-                                                    : "border-transparent hover:bg-panel/60",
+                                                    ? "glass-pill border-accent/35 bg-accent/[0.11] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-accent before:shadow-[0_0_8px_var(--pinion-accent)]"
+                                                    : subAwaiting
+                                                      ? "ack-row border-attention/35 bg-attention/[0.08] hover:bg-attention/[0.13] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-attention"
+                                                      : "border-transparent hover:border-line/70 hover:bg-panel/55",
                                                 )}
                                                 onClick={() => onSelect(sub.id)}
                                               >
@@ -709,10 +780,11 @@ export function Sidebar({
                                                           ? truncate(subHeading.title, 48)
                                                           : t("sidebar.untitled")}
                                                       </span>
+                                                      {subAwaiting && <AwaitingChip count={1} />}
                                                     </div>
                                                     {!subHeading.fromPreview && sub.preview && (
                                                       <div className="mt-0.5 truncate text-[10.5px] text-fg-subtle">
-                                                        {truncate(sub.preview, 48)}
+                                                        {formatSidebarPreview(sub.preview, 48)}
                                                       </div>
                                                     )}
                                                     <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[9.5px] text-fg-subtle">
@@ -819,16 +891,29 @@ export function Sidebar({
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-t border-line/70 px-3 py-2 text-[11px] text-fg-faint">
+      <div className="flex items-center justify-between border-t border-line/60 px-3 py-2 text-[11px] text-fg-faint">
         {onOpenSettings ? (
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-fg-secondary transition hover:bg-raised hover:text-fg"
-          >
-            <Settings size={14} />
-            <span>{t("nav.settings")}</span>
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="btn-press flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-fg-secondary transition hover:bg-raised/70 hover:text-fg"
+            >
+              <Settings size={14} />
+              <span>{t("nav.settings")}</span>
+            </button>
+            {onOpenPartsMemory && (
+              <button
+                type="button"
+                onClick={onOpenPartsMemory}
+                title={isZh ? "常用物料库" : "Parts library"}
+                className="btn-press flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-fg-secondary transition hover:bg-raised/70 hover:text-fg"
+              >
+                <Cpu size={14} />
+                <span>{isZh ? "物料库" : "Parts"}</span>
+              </button>
+            )}
+          </div>
         ) : (
           <span>
             {t("sidebar.footer")} <span className="font-mono">pi --mode rpc</span>
