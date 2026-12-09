@@ -1,8 +1,9 @@
 "use client";
 
-import { Activity, FolderGit2, Loader2, RefreshCw, ServerCog, X } from "lucide-react";
+import { Activity, ArrowRight, FolderGit2, Loader2, RefreshCw, ServerCog, X } from "lucide-react";
 import { baseName, cn, timeAgo } from "@/lib/utils";
 import type { ProcessLimits, RunningProcessInfo } from "@/lib/control/types";
+import { AwaitingDot } from "./AttentionStrip";
 import { useI18n } from "./I18nProvider";
 
 /** Sentinel busy key for the session-less server process. */
@@ -19,14 +20,24 @@ function ProcessRow({
   p,
   busy,
   onStop,
+  onOpenSession,
 }: {
   p: RunningProcessInfo;
   busy: boolean;
   onStop: (sessionId: string | null, force: boolean) => void;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   const { t } = useI18n();
+  const awaitingCount = p.pendingDialogs?.length ?? 0;
   return (
-    <div className="rounded-xl border border-line bg-app/60 p-3">
+    <div
+      className={cn(
+        "rounded-xl border p-3 transition",
+        awaitingCount > 0
+          ? "border-attention/40 bg-attention-surface/45"
+          : "border-line bg-app/60",
+      )}
+    >
       <div className="flex items-center gap-2">
         {p.kind === "server" ? (
           <ServerCog size={13} className="shrink-0 text-fg-subtle" />
@@ -39,7 +50,11 @@ function ProcessRow({
             {t("proc.serverBadge")}
           </span>
         )}
-        {p.busy ? (
+        {awaitingCount > 0 ? (
+          <span className="flex shrink-0 items-center gap-1.5 rounded-full border border-attention/35 bg-attention/15 px-2 py-0.5 text-[9.5px] font-semibold text-attention">
+            <AwaitingDot /> {t("ack.badge")}
+          </span>
+        ) : p.busy ? (
           <span className="flex shrink-0 items-center gap-1 rounded-full bg-warning/10 px-1.5 py-0.5 text-[9.5px] text-warning-soft">
             <Loader2 size={9} className="animate-spin" /> {t("proc.working")}
           </span>
@@ -53,6 +68,12 @@ function ProcessRow({
         </span>
       </div>
 
+      {awaitingCount > 0 && p.pendingDialogs?.[0]?.title && (
+        <p className="mt-1.5 truncate rounded-lg border border-attention/20 bg-panel/75 px-2.5 py-1 text-[11px] text-fg-secondary">
+          {p.pendingDialogs[0].title}
+        </p>
+      )}
+
       <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-fg-subtle">
         <span className="shrink-0 font-mono text-fg-muted">{baseName(p.cwd)}</span>
         <span className="text-fg-faint">·</span>
@@ -60,6 +81,16 @@ function ProcessRow({
       </div>
 
       <div className="mt-2.5 flex items-center gap-1.5">
+        {awaitingCount > 0 && p.sessionId && onOpenSession && (
+          <button
+            type="button"
+            onClick={() => onOpenSession(p.sessionId!)}
+            className="btn-press inline-flex items-center gap-1 rounded-lg bg-attention px-2.5 py-1 text-[11.5px] font-semibold text-attention-fg transition hover:opacity-90"
+          >
+            {t("ack.go")}
+            <ArrowRight size={11} />
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}
@@ -97,6 +128,7 @@ export function ProcessPanel({
   loading,
   busyKey,
   onStop,
+  onOpenSession,
   onRefresh,
   onClose,
 }: {
@@ -106,17 +138,18 @@ export function ProcessPanel({
   /** Key currently being stopped: a session id or SERVER_PROCESS_KEY. */
   busyKey?: string | null;
   onStop: (sessionId: string | null, force: boolean) => void;
+  onOpenSession?: (sessionId: string) => void;
   onRefresh: () => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-overlay/70 p-4 backdrop-blur-sm"
+      className="modal-scrim-in glass-scrim fixed inset-0 z-[60] flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="fade-up flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-line-strong bg-panel shadow-2xl"
+        className="modal-glass-in glass-modal flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
@@ -157,6 +190,7 @@ export function ProcessPanel({
                   p={p}
                   busy={busyKey === (p.sessionId ?? SERVER_PROCESS_KEY)}
                   onStop={onStop}
+                  onOpenSession={onOpenSession}
                 />
               ))}
             </div>

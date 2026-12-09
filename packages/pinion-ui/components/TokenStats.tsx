@@ -240,7 +240,7 @@ export function UsageStrip({
         // Padding on the wrapper bridges the gap to the strip so the pointer
         // can travel into the panel without a mouseleave flicker.
         <div className="absolute bottom-full right-0 z-50 pb-1.5">
-          <div className="rounded-xl border border-line-strong/70 bg-panel p-3 shadow-2xl">
+          <div className="panel-pop glass-popover rounded-2xl border p-3.5">
             <UsagePanel
               tokens={tokens}
               cost={cost}

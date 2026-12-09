@@ -26,6 +26,7 @@ export function MessageList({
   streaming,
   canRewind,
   onRewindMessage,
+  onBlockExpand,
 }: {
   messages: AgentMessage[];
   toolResults: Map<string, AgentMessage>;
@@ -37,6 +38,7 @@ export function MessageList({
     message: AgentMessage,
     mode: "before" | "error_recovery",
   ) => void;
+  onBlockExpand?: (el: HTMLElement | null) => void;
 }) {
   return (
     <>
@@ -52,6 +54,7 @@ export function MessageList({
               ? (mode) => onRewindMessage(i, m, mode)
               : undefined
           }
+          onBlockExpand={onBlockExpand}
         />
       ))}
     </>

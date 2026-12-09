@@ -22,6 +22,33 @@ function resolvePiHomeDir(): string {
   return path.resolve(process.cwd(), "..", "..", "release", "agent", "pi-home");
 }
 
+export interface EnabledToolFlags {
+  visionEnabled: boolean;
+  ocrEnabled: boolean;
+  memoryEnabled: boolean;
+}
+
+export function readEnabledToolFlags(piHome = resolvePiHomeDir()): EnabledToolFlags {
+  try {
+    const cfgPath = path.join(piHome, "tools-config.json");
+    if (!fs.existsSync(cfgPath)) {
+      return { visionEnabled: false, ocrEnabled: false, memoryEnabled: true };
+    }
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
+      vision?: { enabled?: unknown };
+      ocr?: { enabled?: unknown };
+      memory?: { enabled?: unknown };
+    };
+    return {
+      visionEnabled: raw?.vision?.enabled === true,
+      ocrEnabled: raw?.ocr?.enabled === true,
+      memoryEnabled: raw?.memory?.enabled !== false,
+    };
+  } catch {
+    return { visionEnabled: false, ocrEnabled: false, memoryEnabled: true };
+  }
+}
+
 function readEdaProjectContext(cwd: string): string | null {
   try {
     const metaPath = path.join(cwd, ".eda-project.json");
@@ -61,11 +88,14 @@ export function buildRoleSpawnConfig(
   const daemonUrl = process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620";
   const pinionUrl = process.env.PINION_UI_URL?.trim() || "http://127.0.0.1:49630";
   const boundPage = (targetPage ?? "").trim();
+  const toolsConfigPath = path.join(piHome, "tools-config.json");
+  const toolFlags = readEnabledToolFlags(piHome);
 
   const extraEnv: Record<string, string> = {
     EDA_AGENT_ROLE: role,
     EDA_DAEMON_URL: daemonUrl,
     PINION_UI_URL: pinionUrl,
+    EDA_TOOLS_CONFIG_PATH: toolsConfigPath,
     EDA_ASK_USER_BATCH: "1",
     ...(sessionId ? { EDA_SESSION_ID: sessionId } : {}),
     ...(boundPage ? { EDA_TARGET_PAGE: boundPage } : {}),
@@ -107,22 +137,41 @@ export function buildRoleSpawnConfig(
     args.push("--extension", extPath);
   }
 
-  const EDA_READ_TOOLS =
-    "eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_drc_check,eda_render_schematic,eda_query";
+  const readToolsList = [
+    "eda_project_overview",
+    "eda_schematic_summary",
+    "eda_netlist_query",
+    "eda_component_pins",
+    "eda_drc_check",
+    "eda_render_schematic",
+    ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
+    "eda_query",
+  ];
+  const EDA_READ_TOOLS = readToolsList.join(",");
 
   // Strict per-role tool allowlist + MCP isolation (keep `read` so Pi injects <skills>)
   if (role === "orchestrator") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},eda_sch_audit,search_parts,web_search,update_plan,subsession,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},eda_sch_audit,search_parts${toolFlags.memoryEnabled ? ",search_parts_memory" : ""},web_search,update_plan,subsession,submit_artifact,ask_user`,
     );
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
     args.push("--extension", "builtin:mcp");
+    const selectionExtra = [
+      "search_parts",
+      "fetch_datasheet",
+      ...(toolFlags.memoryEnabled ? ["search_parts_memory"] : []),
+      ...(toolFlags.ocrEnabled ? ["ocr_datasheet_pages"] : []),
+      "web_search",
+      "submit_artifact",
+      "ask_user",
+      "mcp__pdf_reader__*",
+    ].join(",");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},search_parts,fetch_datasheet,web_search,submit_artifact,ask_user,mcp__pdf_reader__*`,
+      `read,${EDA_READ_TOOLS},${selectionExtra}`,
     );
   } else if (role === "script") {
     args.push("--no-mcp");

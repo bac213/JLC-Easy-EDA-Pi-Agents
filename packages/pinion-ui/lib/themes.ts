@@ -41,14 +41,14 @@ export const DARK_THEME: ThemeDefinition = {
   id: "dark",
   label: "Dark",
   appearance: "dark",
-  preview: { app: "#09090b", panel: "#18181b", fg: "#f4f4f5", accent: "#a5b4fc" },
+  preview: { app: "#090a0e", panel: "#101218", fg: "#f4f5f8", accent: "#818cf8" },
 };
 
 export const LIGHT_THEME: ThemeDefinition = {
   id: "light",
   label: "Light",
   appearance: "light",
-  preview: { app: "#f4f4f5", panel: "#ffffff", fg: "#18181b", accent: "#4338ca" },
+  preview: { app: "#f4f3ef", panel: "#ffffff", fg: "#16161b", accent: "#4f46e5" },
 };
 
 export const BUILT_IN_THEMES: readonly ThemeDefinition[] = [DARK_THEME, LIGHT_THEME];
@@ -85,6 +85,9 @@ export const THEME_TOKEN_NAMES = [
   "--pinion-warning",
   "--pinion-warning-soft",
   "--pinion-warning-surface",
+  "--pinion-attention",
+  "--pinion-attention-fg",
+  "--pinion-attention-surface",
   "--pinion-danger",
   "--pinion-danger-soft",
   "--pinion-danger-surface",

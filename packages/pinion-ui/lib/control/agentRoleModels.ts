@@ -6,6 +6,19 @@ import type { AgentRole } from "./types";
 type PinionDb = Awaited<ReturnType<typeof getDb>>;
 
 export const AGENT_ROLE_MODELS_KEY = "agent_role_models";
+export const AGENT_ROLE_MODEL_PRESETS_KEY = "agent_role_model_presets";
+
+export interface AgentRoleModelPreset {
+  id: string;
+  name: string;
+  roleModels: AgentRoleModelsMap;
+  updatedAt: number;
+}
+
+export interface AgentRoleModelPresetsStore {
+  activePresetId: string | null;
+  presets: AgentRoleModelPreset[];
+}
 
 export const ALL_AGENT_ROLES: AgentRole[] = [
   "orchestrator",
@@ -80,6 +93,103 @@ export function writeAgentRoleModels(db: PinionDb, raw: unknown): AgentRoleModel
     .onConflictDoUpdate({ target: settingsTable.key, set: { value } })
     .run();
   return cleaned;
+}
+
+export function readAgentRoleModelPresetsStore(db: PinionDb): AgentRoleModelPresetsStore {
+  const row = db
+    .select()
+    .from(settingsTable)
+    .where(eq(settingsTable.key, AGENT_ROLE_MODEL_PRESETS_KEY))
+    .get();
+  if (!row?.value) return { activePresetId: null, presets: [] };
+  try {
+    const parsed = JSON.parse(row.value) as Partial<AgentRoleModelPresetsStore>;
+    const presets: AgentRoleModelPreset[] = Array.isArray(parsed.presets)
+      ? parsed.presets
+          .filter((p) => p && typeof p.id === "string" && typeof p.name === "string" && p.name.trim())
+          .map((p) => ({
+            id: p.id.trim(),
+            name: p.name.trim(),
+            roleModels: sanitizeRoleModelsMap(p.roleModels),
+            updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : Date.now(),
+          }))
+      : [];
+    const activePresetId =
+      typeof parsed.activePresetId === "string" &&
+      presets.some((p) => p.id === parsed.activePresetId)
+        ? parsed.activePresetId
+        : null;
+    return { activePresetId, presets };
+  } catch {
+    return { activePresetId: null, presets: [] };
+  }
+}
+
+export function writeAgentRoleModelPresetsStore(
+  db: PinionDb,
+  store: AgentRoleModelPresetsStore,
+): AgentRoleModelPresetsStore {
+  const value = JSON.stringify(store);
+  db.insert(settingsTable)
+    .values({ key: AGENT_ROLE_MODEL_PRESETS_KEY, value })
+    .onConflictDoUpdate({ target: settingsTable.key, set: { value } })
+    .run();
+  return store;
+}
+
+export function saveAgentRoleModelPreset(
+  db: PinionDb,
+  input: { id?: string; name: string; roleModels: unknown },
+): { roleModels: AgentRoleModelsMap; store: AgentRoleModelPresetsStore; preset: AgentRoleModelPreset } {
+  const name = input.name.trim();
+  if (!name) throw new Error("配置方案名称不能为空");
+  const roleModels = writeAgentRoleModels(db, input.roleModels);
+  const store = readAgentRoleModelPresetsStore(db);
+  const now = Date.now();
+  const existingIdx = store.presets.findIndex(
+    (p) => (input.id && p.id === input.id) || p.name.toLowerCase() === name.toLowerCase(),
+  );
+  const preset: AgentRoleModelPreset = {
+    id: existingIdx >= 0 ? store.presets[existingIdx]!.id : `preset_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    roleModels,
+    updatedAt: now,
+  };
+  const nextPresets = [...store.presets];
+  if (existingIdx >= 0) nextPresets[existingIdx] = preset;
+  else nextPresets.unshift(preset);
+  const nextStore = writeAgentRoleModelPresetsStore(db, {
+    activePresetId: preset.id,
+    presets: nextPresets.slice(0, 30),
+  });
+  return { roleModels, store: nextStore, preset };
+}
+
+export function applyAgentRoleModelPreset(
+  db: PinionDb,
+  presetId: string,
+): { roleModels: AgentRoleModelsMap; store: AgentRoleModelPresetsStore; preset: AgentRoleModelPreset } | null {
+  const store = readAgentRoleModelPresetsStore(db);
+  const preset = store.presets.find((p) => p.id === presetId);
+  if (!preset) return null;
+  const roleModels = writeAgentRoleModels(db, preset.roleModels);
+  const nextStore = writeAgentRoleModelPresetsStore(db, {
+    activePresetId: preset.id,
+    presets: store.presets,
+  });
+  return { roleModels, store: nextStore, preset };
+}
+
+export function deleteAgentRoleModelPreset(
+  db: PinionDb,
+  presetId: string,
+): AgentRoleModelPresetsStore {
+  const store = readAgentRoleModelPresetsStore(db);
+  const nextPresets = store.presets.filter((p) => p.id !== presetId);
+  return writeAgentRoleModelPresetsStore(db, {
+    activePresetId: store.activePresetId === presetId ? null : store.activePresetId,
+    presets: nextPresets,
+  });
 }
 
 /**

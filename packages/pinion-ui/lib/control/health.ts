@@ -7,8 +7,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { buildPiCommand, cleanPiEnv, defaultCwd, piBinary } from "@/lib/pi/env";
 import { ControlError } from "./errors";
+import { enrichModelsWithCapabilities } from "./modelCapabilities";
 import type { ControlDeps } from "./plane";
-import type { HealthSnapshot } from "./types";
+import type { HealthSnapshot, PiModel } from "./types";
 
 export interface HealthService {
   get(): Promise<HealthSnapshot>;
@@ -89,7 +90,8 @@ export function createHealthService(deps: ControlDeps): HealthService {
           { status: 500 },
         );
       }
-      return { models: ((res.data as { models?: unknown })?.models ?? []) as unknown[] };
+      const rawModels = ((res.data as { models?: unknown })?.models ?? []) as PiModel[];
+      return { models: enrichModelsWithCapabilities(rawModels) };
     },
   };
 }

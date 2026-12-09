@@ -224,6 +224,9 @@ export interface PiModel {
   baseUrl?: string;
   reasoning?: boolean;
   input?: string[];
+  supportsVision?: boolean;
+  supportsPdf?: boolean;
+  thinkingLevels?: string[];
   contextWindow?: number;
   maxTokens?: number;
   cost?: Record<string, number>;
@@ -310,6 +313,20 @@ export interface RunningProcessInfo {
   startedAt: number;
   /** Last RPC activity — what the idle reaper measures. */
   lastActivity: number;
+  /**
+   * Unanswered ACK dialogs (ask_user / select / confirm / input / editor)
+   * blocking this session. Drives the sidebar "awaiting" alerts.
+   */
+  pendingDialogs?: PendingDialogInfo[];
+}
+
+/** A compact, list-safe summary of one unanswered extension dialog. */
+export interface PendingDialogInfo {
+  id: string;
+  method: string;
+  title: string;
+  /** When the server first saw the request (ms epoch). */
+  since: number;
 }
 
 /** Process-management limits the server enforces (shown in the panel). */
@@ -324,9 +341,10 @@ export interface ProcessLimits {
  * Per-session sidebar state:
  *   - `working` — a pi process is attached and the agent is mid-turn
  *   - `idle`    — a pi process is attached but nothing is running
+ *   - `awaiting` — the agent is blocked on an unanswered ACK dialog
  * Sessions with no attached process are absent from the map (no indicator).
  */
-export type SessionProcessState = "working" | "idle";
+export type SessionProcessState = "working" | "idle" | "awaiting";
 
 /** Collapse the live process inventory into per-session sidebar state. */
 export function sessionProcessStates(
@@ -335,7 +353,8 @@ export function sessionProcessStates(
   const out: Record<string, SessionProcessState> = {};
   for (const p of processes) {
     if (!p.sessionId) continue; // shared server metadata process
-    out[p.sessionId] = p.busy ? "working" : "idle";
+    out[p.sessionId] =
+      (p.pendingDialogs?.length ?? 0) > 0 ? "awaiting" : p.busy ? "working" : "idle";
   }
   return out;
 }

@@ -34,12 +34,20 @@ function resolvePiHome(): string {
   return path.resolve(process.cwd(), "..", "..", "release", "agent", "pi-home");
 }
 
-function mapPiApiProtocol(npmPkg?: string): "anthropic-messages" | "openai-completions" {
+type MappedPiApi =
+  | "anthropic-messages"
+  | "openai-completions"
+  | "google-generative-ai"
+  | "google-vertex";
+
+function mapPiApiProtocol(npmPkg?: string): MappedPiApi {
   if (npmPkg && /anthropic/i.test(npmPkg)) return "anthropic-messages";
+  if (npmPkg && /google-vertex/i.test(npmPkg)) return "google-vertex";
+  if (npmPkg && /@ai-sdk\/google\b/i.test(npmPkg)) return "google-generative-ai";
   return "openai-completions";
 }
 
-function normalizeBaseUrl(rawUrl: string, piApi: "anthropic-messages" | "openai-completions"): string {
+function normalizeBaseUrl(rawUrl: string, piApi: MappedPiApi): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
   if (piApi === "anthropic-messages" && trimmed.endsWith("/v1")) {
     return trimmed.slice(0, -3);

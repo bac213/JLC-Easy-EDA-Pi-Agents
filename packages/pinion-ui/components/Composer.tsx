@@ -2,8 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CornerLeftUp, FileText, Folder, ImagePlus, Loader2, Send, Square, X } from "lucide-react";
+import { useAppearancePrefs } from "@/hooks/useAppearance";
+import { useSmoothCaret } from "@/hooks/useSmoothCaret";
+import { measureTextareaHeight } from "@/lib/caret-measure";
 import { pinion } from "@/lib/client";
-import { cn } from "@/lib/utils";
+import { cn, truncate } from "@/lib/utils";
 import {
   applyDirMention,
   applyFileMention,
@@ -74,7 +77,12 @@ export function Composer({
   footerControls,
 }: Props) {
   const { t } = useI18n();
+  const appearance = useAppearancePrefs();
+  const smoothInput = appearance.motion !== "reduced" && appearance.smoothInput;
   const [text, setText] = useState("");
+  const [sendGhost, setSendGhost] = useState<{ id: number; text: string } | null>(null);
+  const ghostSeq = useRef(0);
+  const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [cursor, setCursor] = useState(0);
   const [images, setImages] = useState<OutgoingImage[]>([]);
   const [queueMode, setQueueMode] = useState<"direct" | "steer" | "follow_up">("direct");
@@ -84,6 +92,7 @@ export function Composer({
   const [files, setFiles] = useState<FileListing>({ dir: "", entries: [], loading: false, error: null });
   const filesCache = useRef(new Map<string, MentionEntry[]>());
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const caretRef = useSmoothCaret(taRef, text);
   const fileRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -157,9 +166,23 @@ export function Composer({
   useEffect(() => {
     const ta = taRef.current;
     if (!ta) return;
+    if (smoothInput) {
+      const measured = measureTextareaHeight(ta, 200);
+      if (measured != null) {
+        ta.style.height = `${measured}px`;
+        return;
+      }
+    }
     ta.style.height = "auto";
     ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
-  }, [text]);
+  }, [text, smoothInput]);
+
+  useEffect(
+    () => () => {
+      if (ghostTimer.current) clearTimeout(ghostTimer.current);
+    },
+    [],
+  );
 
   const canSend = (text.trim().length > 0 || images.length > 0) && !disabled && !compacting;
 
@@ -194,8 +217,18 @@ export function Composer({
 
   const submit = () => {
     if (!canSend) return;
+    const trimmed = text.trim();
     const mode = streaming ? (queueMode === "direct" ? "steer" : queueMode) : "direct";
-    onSend(text.trim(), images, mode);
+    if (smoothInput && trimmed) {
+      const id = ++ghostSeq.current;
+      setSendGhost({ id, text: truncate(trimmed.replace(/\s+/g, " "), 72) });
+      if (ghostTimer.current) clearTimeout(ghostTimer.current);
+      ghostTimer.current = setTimeout(() => {
+        ghostTimer.current = null;
+        setSendGhost(null);
+      }, 280);
+    }
+    onSend(trimmed, images, mode);
     setText("");
     setCursor(0);
     setImages([]);
@@ -219,11 +252,18 @@ export function Composer({
   };
 
   return (
-    <div className="relative z-20 rounded-2xl border border-line-strong/60 bg-panel/80 shadow-[0_8px_40px_-12px_var(--pinion-shadow-color)] backdrop-blur transition focus-within:border-line-focus">
+    <div className="group/composer relative z-20 rounded-[22px]">
+      {/* Dedicated glass surface leaf so `backdrop-filter` never creates a
+          containing block for fixed popovers (e.g. ModelPicker's EffortSlider). */}
+      <div
+        aria-hidden="true"
+        data-glass-glare=""
+        className="glass-card pointer-events-none absolute inset-0 -z-10 rounded-[22px] border transition duration-200 group-focus-within/composer:border-line-focus/80 group-focus-within/composer:ring-4 group-focus-within/composer:ring-accent/15"
+      />
       {menuOpen && (
         <div
           ref={menuRef}
-          className="absolute inset-x-0 bottom-full z-50 mb-2 max-h-[280px] overflow-y-auto rounded-2xl border border-line-strong/70 bg-panel p-1.5 shadow-2xl"
+          className="panel-pop glass-popover absolute inset-x-0 bottom-full z-50 mb-2 max-h-[280px] overflow-y-auto rounded-2xl border p-1.5"
         >
           <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
             <span className="text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
@@ -265,7 +305,7 @@ export function Composer({
       {mentionOpen && (
         <div
           ref={menuRef}
-          className="absolute inset-x-0 bottom-full z-50 mb-2 max-h-[280px] overflow-y-auto rounded-2xl border border-line-strong/70 bg-panel p-1.5 shadow-2xl"
+          className="panel-pop glass-popover absolute inset-x-0 bottom-full z-50 mb-2 max-h-[280px] overflow-y-auto rounded-2xl border p-1.5"
         >
           <div className="flex items-center justify-between gap-2 px-2.5 pb-1 pt-1.5">
             <span className="truncate text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
@@ -341,79 +381,94 @@ export function Composer({
           ))}
         </div>
       )}
-      <textarea
-        ref={taRef}
-        onFocus={() => onIntent?.()}
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          setCursor(e.target.selectionStart ?? e.target.value.length);
-          setMenuDismissed(false);
-          setMentionDismissed(false);
-        }}
-        onSelect={(e) => setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
-          if (mentionOpen && mentionRows.length > 0) {
-            if (e.key === "ArrowDown") {
+      <div className="relative">
+        {sendGhost && (
+          <div
+            key={sendGhost.id}
+            aria-hidden="true"
+            className="composer-send-ghost glass-pill pointer-events-none absolute -top-2 right-4 z-30 max-w-[70%] truncate rounded-2xl border border-accent/40 bg-accent/[0.12] px-3 py-1.5 text-[12.5px] font-medium text-fg"
+          >
+            {sendGhost.text}
+          </div>
+        )}
+        <textarea
+          ref={taRef}
+          onFocus={() => onIntent?.()}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            setCursor(e.target.selectionStart ?? e.target.value.length);
+            setMenuDismissed(false);
+            setMentionDismissed(false);
+          }}
+          onSelect={(e) => setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (mentionOpen && mentionRows.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveIdx((i) => (i + 1) % mentionRows.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveIdx((i) => (i - 1 + mentionRows.length) % mentionRows.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                activateMention(mentionRows[Math.min(activeIdx, mentionRows.length - 1)]);
+                return;
+              }
+            }
+            if (mentionOpen && e.key === "Escape") {
+              // Cancel the picker, but keep the `@` the user typed.
               e.preventDefault();
-              setActiveIdx((i) => (i + 1) % mentionRows.length);
+              setMentionDismissed(true);
               return;
             }
-            if (e.key === "ArrowUp") {
+            if (menuOpen && matches.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveIdx((i) => (i + 1) % matches.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveIdx((i) => (i - 1 + matches.length) % matches.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                accept(matches[Math.min(activeIdx, matches.length - 1)]);
+                return;
+              }
+            }
+            if (menuOpen && e.key === "Escape") {
               e.preventDefault();
-              setActiveIdx((i) => (i - 1 + mentionRows.length) % mentionRows.length);
+              setMenuDismissed(true);
               return;
             }
-            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+            if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              activateMention(mentionRows[Math.min(activeIdx, mentionRows.length - 1)]);
-              return;
+              submit();
             }
+          }}
+          rows={1}
+          placeholder={
+            streaming ? t("composer.placeholderStreaming") : t("composer.placeholderIdle")
           }
-          if (mentionOpen && e.key === "Escape") {
-            // Cancel the picker, but keep the `@` the user typed.
-            e.preventDefault();
-            setMentionDismissed(true);
-            return;
-          }
-          if (menuOpen && matches.length > 0) {
-            if (e.key === "ArrowDown") {
-              e.preventDefault();
-              setActiveIdx((i) => (i + 1) % matches.length);
-              return;
-            }
-            if (e.key === "ArrowUp") {
-              e.preventDefault();
-              setActiveIdx((i) => (i - 1 + matches.length) % matches.length);
-              return;
-            }
-            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-              e.preventDefault();
-              accept(matches[Math.min(activeIdx, matches.length - 1)]);
-              return;
-            }
-          }
-          if (menuOpen && e.key === "Escape") {
-            e.preventDefault();
-            setMenuDismissed(true);
-            return;
-          }
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            submit();
-          }
-        }}
-        rows={1}
-        placeholder={
-          streaming ? t("composer.placeholderStreaming") : t("composer.placeholderIdle")
-        }
-        className="max-h-[200px] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-relaxed text-fg placeholder:text-fg-faint focus:outline-none"
-      />
+          className={cn(
+            "max-h-[200px] w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-relaxed text-fg placeholder:text-fg-faint focus:outline-none",
+            smoothInput && "composer-textarea-smooth",
+          )}
+        />
+        <span ref={caretRef} aria-hidden="true" className="composer-caret" />
+      </div>
       <div className="flex flex-wrap items-center gap-2 px-3 pb-3 pt-1">
         <button
           onClick={() => fileRef.current?.click()}
-          className="rounded-lg p-2 text-fg-subtle transition hover:bg-raised hover:text-fg-secondary"
+          className="btn-press rounded-lg p-2 text-fg-subtle transition hover:bg-raised hover:text-fg-secondary"
           title={t("composer.attachImages")}
         >
           <ImagePlus size={17} />
@@ -466,7 +521,7 @@ export function Composer({
               onClick={onAbort}
               title={aborting ? t("action.stopping") : t("action.stop")}
               className={cn(
-                "flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition",
+                "btn-press flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[13px] font-medium transition",
                 aborting
                   ? "border-danger/50 bg-danger/20 text-danger-soft hover:bg-danger/30"
                   : "border-danger/30 bg-danger/10 text-danger-soft hover:bg-danger/20",
@@ -484,10 +539,10 @@ export function Composer({
             onClick={submit}
             disabled={!canSend}
             className={cn(
-              "flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium transition",
+              "btn-press flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-medium transition",
               canSend
-                ? "bg-primary text-primary-fg hover:bg-primary-hover"
-                : "cursor-not-allowed bg-raised text-fg-faint",
+                ? "bg-primary text-primary-fg shadow-[0_4px_14px_-4px_var(--pinion-shadow-color)] hover:bg-primary-hover"
+                : "cursor-not-allowed border border-line/80 bg-raised/70 text-fg-faint",
             )}
           >
             {compacting ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}

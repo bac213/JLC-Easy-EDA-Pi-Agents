@@ -24,7 +24,7 @@ export function MobileActionsMenu({
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-xl border border-line-strong/70 bg-panel py-1 shadow-2xl",
+        "panel-pop glass-popover overflow-hidden rounded-xl border py-1",
         className,
       )}
     >

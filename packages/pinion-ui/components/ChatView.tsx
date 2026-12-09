@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type WheelEvent } from "react";
 import {
+  ArrowDown,
   ChevronDown,
   Copy,
   Download,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { pinion, ClientError } from "@/lib/client";
 import { exportDownloadUrl, exportFileName } from "@/lib/export-html";
+import { useAppearancePrefs } from "@/hooks/useAppearance";
 import { usePiSession } from "@/hooks/usePiSession";
 import { cn, formatDuration, truncate } from "@/lib/utils";
 import { useI18n } from "./I18nProvider";
@@ -26,27 +28,317 @@ import { UsageStrip } from "./TokenStats";
 import { DialogModal, Toasts } from "./Overlays";
 import type { PiModel, Usage } from "@/lib/control/types";
 
-function useAutoScroll(dep: unknown) {
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+function useAutoScroll({
+  sessionId,
+  messagesCount,
+  loading,
+  streaming,
+  dialogsCount,
+  smoothFollow,
+  reducedMotion,
+}: {
+  sessionId: string;
+  messagesCount: number;
+  loading: boolean;
+  streaming: boolean;
+  dialogsCount: number;
+  smoothFollow: boolean;
+  reducedMotion: boolean;
+}) {
   const ref = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const smoothRef = useRef(smoothFollow);
+  const reducedRef = useRef(reducedMotion);
+  const glideRaf = useRef(0);
+  const expandRaf = useRef(0);
+  const isProgrammaticGlide = useRef(false);
+  const glidingToBottom = useRef(false);
+  const glideTargetTop = useRef<number | null>(null);
+  const lastProgrammaticTop = useRef(0);
+  const initialSnapPending = useRef(true);
+  const initialSnapUntil = useRef(0);
+  const [away, setAway] = useState(false);
+
   useEffect(() => {
+    smoothRef.current = smoothFollow;
+    reducedRef.current = reducedMotion;
+  });
+
+  const cancelGlide = useCallback(() => {
+    if (glideRaf.current && typeof window !== "undefined") {
+      window.cancelAnimationFrame(glideRaf.current);
+      glideRaf.current = 0;
+    }
+    isProgrammaticGlide.current = false;
+    glidingToBottom.current = false;
+    glideTargetTop.current = null;
+  }, []);
+
+  const snapToBottom = useCallback(() => {
+    cancelGlide();
     const el = ref.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [dep]);
-  return {
-    ref,
-    onScroll: () => {
+    if (!el) return;
+    stick.current = true;
+    setAway(false);
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    el.scrollTop = target;
+    lastProgrammaticTop.current = el.scrollTop;
+  }, [cancelGlide]);
+
+  const startGlide = useCallback(
+    (options?: { forceSmooth?: boolean; targetTop?: number | null }) => {
       const el = ref.current;
       if (!el) return;
-      stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+      const specificTarget = options?.targetTop ?? null;
+      const allowSmooth = !reducedRef.current && (options?.forceSmooth || smoothRef.current);
+
+      if (specificTarget === null) {
+        if (!stick.current) return;
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (!allowSmooth || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+          el.scrollTop = maxTop;
+          lastProgrammaticTop.current = el.scrollTop;
+          setAway(false);
+          return;
+        }
+        glidingToBottom.current = true;
+        glideTargetTop.current = null;
+      } else {
+        const clamped = Math.max(0, Math.min(Math.max(0, el.scrollHeight - el.clientHeight), specificTarget));
+        if (!allowSmooth || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+          el.scrollTop = clamped;
+          lastProgrammaticTop.current = el.scrollTop;
+          return;
+        }
+        glidingToBottom.current = false;
+        glideTargetTop.current = clamped;
+      }
+
+      lastProgrammaticTop.current = el.scrollTop;
+      isProgrammaticGlide.current = true;
+      if (glideRaf.current) return;
+
+      let prevTime = 0;
+      const step = (now: number) => {
+        glideRaf.current = 0;
+        const scroller = ref.current;
+        if (!scroller) {
+          isProgrammaticGlide.current = false;
+          glidingToBottom.current = false;
+          glideTargetTop.current = null;
+          return;
+        }
+        if (glideTargetTop.current === null && !stick.current) {
+          isProgrammaticGlide.current = false;
+          glidingToBottom.current = false;
+          return;
+        }
+
+        const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+        const dt = prevTime ? Math.min(48, Math.max(8, ts - prevTime)) : 16;
+        prevTime = ts;
+        // Frame-rate-independent exponential ease (~360ms to converge cleanly at any distance)
+        const factor = 1 - Math.pow(0.001, dt / 360);
+
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const target =
+          glideTargetTop.current !== null ? Math.min(maxScroll, Math.max(0, glideTargetTop.current)) : maxScroll;
+        const diff = target - scroller.scrollTop;
+
+        if (Math.abs(diff) <= 1.5) {
+          lastProgrammaticTop.current = target;
+          scroller.scrollTop = target;
+          const wasBottom = glidingToBottom.current;
+          isProgrammaticGlide.current = false;
+          glidingToBottom.current = false;
+          glideTargetTop.current = null;
+          if (wasBottom) {
+            stick.current = true;
+            setAway(false);
+          }
+          return;
+        }
+
+        const stepPx = Math.sign(diff) * Math.min(Math.abs(diff), Math.max(1.5, Math.abs(diff) * factor));
+        const nextTop = scroller.scrollTop + stepPx;
+        lastProgrammaticTop.current = nextTop;
+        scroller.scrollTop = nextTop;
+        glideRaf.current = window.requestAnimationFrame(step);
+      };
+
+      glideRaf.current = window.requestAnimationFrame(step);
     },
-    jumpToBottom: () => {
-      const el = ref.current;
-      if (el) {
-        stick.current = true;
-        el.scrollTop = el.scrollHeight;
+    [],
+  );
+
+  // Reset on session switch: stay ready to snap cleanly to the bottom (no sweep animation)
+  // as soon as the session's initial messages render, keeping the existing fade-in.
+  useIsomorphicLayoutEffect(() => {
+    initialSnapPending.current = true;
+    initialSnapUntil.current = 0;
+    stick.current = true;
+    setAway(false);
+    cancelGlide();
+  }, [sessionId, cancelGlide]);
+
+  // Snap before paint when a switched session finishes loading its messages.
+  useIsomorphicLayoutEffect(() => {
+    if (initialSnapPending.current && !loading && messagesCount > 0) {
+      initialSnapPending.current = false;
+      initialSnapUntil.current = Date.now() + 280;
+      snapToBottom();
+    }
+  }, [sessionId, loading, messagesCount, snapToBottom]);
+
+  // Follow new messages / streaming / dialog changes when pinned to bottom.
+  useEffect(() => {
+    if (!stick.current) return;
+    if (Date.now() < initialSnapUntil.current) {
+      snapToBottom();
+      return;
+    }
+    startGlide();
+  }, [messagesCount, streaming, dialogsCount, snapToBottom, startGlide]);
+
+  // Follow growing height smoothly as streamed tokens wrap or blocks expand.
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (!stick.current) return;
+      if (Date.now() < initialSnapUntil.current) {
+        snapToBottom();
+        return;
+      }
+      startGlide();
+    });
+    ro.observe(content);
+    return () => {
+      ro.disconnect();
+      cancelGlide();
+      if (expandRaf.current && typeof window !== "undefined") {
+        window.cancelAnimationFrame(expandRaf.current);
+        expandRaf.current = 0;
+      }
+    };
+  }, [snapToBottom, startGlide, cancelGlide]);
+
+  const jumpToBottom = useCallback(
+    (smooth = false) => {
+      initialSnapPending.current = false;
+      initialSnapUntil.current = 0;
+      stick.current = true;
+      setAway(false);
+      if (smooth && !reducedRef.current) {
+        startGlide({ forceSmooth: true, targetTop: null });
+      } else {
+        snapToBottom();
       }
     },
+    [startGlide, snapToBottom],
+  );
+
+  const onBlockExpand = useCallback(
+    (cardEl: HTMLElement | null) => {
+      if (typeof window === "undefined") return;
+      if (expandRaf.current) {
+        window.cancelAnimationFrame(expandRaf.current);
+      }
+      expandRaf.current = window.requestAnimationFrame(() => {
+        expandRaf.current = 0;
+        const scroller = ref.current;
+        if (!scroller) return;
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (maxScroll <= 0) return;
+
+        if (stick.current || !cardEl) {
+          jumpToBottom(true);
+          return;
+        }
+
+        const scrollerRect = scroller.getBoundingClientRect();
+        const cardRect = cardEl.getBoundingClientRect();
+        const cardBottomInContent = cardRect.bottom - scrollerRect.top + scroller.scrollTop;
+        const cardBottomToEnd = scroller.scrollHeight - cardBottomInContent;
+
+        // If the expanded card is within the trailing viewport of the thread,
+        // smoothly glide all the way to the bottom and re-pin.
+        if (cardBottomToEnd <= scroller.clientHeight + 160) {
+          jumpToBottom(true);
+          return;
+        }
+
+        // For historical cards far above the bottom, smoothly bring the expanded body into view.
+        if (cardRect.bottom > scrollerRect.bottom - 16) {
+          const cardTopInContent = cardRect.top - scrollerRect.top + scroller.scrollTop;
+          const desired =
+            cardRect.height > scroller.clientHeight - 32
+              ? cardTopInContent - 16
+              : cardBottomInContent - scroller.clientHeight + 24;
+          if (desired > scroller.scrollTop + 2) {
+            startGlide({ forceSmooth: true, targetTop: desired });
+          }
+        }
+      });
+    },
+    [jumpToBottom, startGlide],
+  );
+
+  const onWheel = useCallback(
+    (e: WheelEvent<HTMLDivElement>) => {
+      if (e.deltaY < 0) {
+        initialSnapUntil.current = 0;
+        stick.current = false;
+        cancelGlide();
+      }
+    },
+    [cancelGlide],
+  );
+
+  const onScroll = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+
+    // While a programmatic smooth glide is in flight, NEVER cancel on intermediate
+    // downward frames — only cancel if the user actively pulls the scrollbar upward.
+    if (isProgrammaticGlide.current || glideRaf.current !== 0) {
+      if (el.scrollTop < lastProgrammaticTop.current - 6) {
+        initialSnapUntil.current = 0;
+        cancelGlide();
+        stick.current = false;
+        const nextAway = dist > 200;
+        setAway((prev) => (prev === nextAway ? prev : nextAway));
+      }
+      return;
+    }
+
+    if (Date.now() < initialSnapUntil.current) {
+      if (el.scrollTop < lastProgrammaticTop.current - 6) {
+        initialSnapUntil.current = 0;
+      } else {
+        return;
+      }
+    }
+
+    const nextStick = dist < 120;
+    stick.current = nextStick;
+    const nextAway = dist > 200;
+    setAway((prev) => (prev === nextAway ? prev : nextAway));
+    lastProgrammaticTop.current = el.scrollTop;
+  }, [cancelGlide]);
+
+  return {
+    ref,
+    contentRef,
+    away,
+    onScroll,
+    onWheel,
+    jumpToBottom,
+    onBlockExpand,
   };
 }
 
@@ -54,13 +346,35 @@ export function ChatView({
   sessionId,
   onRenamed,
   onSessionCloned,
+  onDialogActivity,
 }: {
   sessionId: string;
   onRenamed: () => void;
   onSessionCloned: (id: string) => void;
+  onDialogActivity?: () => void;
 }) {
+  const { t } = useI18n();
+  const appearance = useAppearancePrefs();
   const s = usePiSession(sessionId);
-  const scroll = useAutoScroll([s.messages.length, s.streaming, s.dialogs.length]);
+  const reducedMotion = appearance.motion === "reduced";
+  const smoothFollow = !reducedMotion && appearance.smoothStream;
+  const {
+    ref: scrollRef,
+    contentRef: scrollContentRef,
+    away: scrollAway,
+    onScroll: handleChatScroll,
+    onWheel: handleChatWheel,
+    jumpToBottom,
+    onBlockExpand,
+  } = useAutoScroll({
+    sessionId,
+    messagesCount: s.messages.length,
+    loading: s.loading,
+    streaming: s.streaming,
+    dialogsCount: s.dialogs.length,
+    smoothFollow,
+    reducedMotion,
+  });
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [showCmds, setShowCmds] = useState(false);
@@ -68,12 +382,24 @@ export function ChatView({
   const [busy, setBusy] = useState<string | null>(null);
   const [aborting, setAborting] = useState(false);
   const abortingRef = useRef(false);
+  const onDialogActivityRef = useRef(onDialogActivity);
+  useEffect(() => {
+    onDialogActivityRef.current = onDialogActivity;
+  });
+
+  const dialogSig = s.dialogs.map((d) => d.id).join(",");
+  const prevDialogSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevDialogSigRef.current;
+    prevDialogSigRef.current = dialogSig;
+    if (prev !== null && prev !== dialogSig) {
+      onDialogActivityRef.current?.();
+    }
+  }, [dialogSig]);
 
   useEffect(() => {
     abortingRef.current = false;
     setAborting(false);
-    scroll.jumpToBottom();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   useEffect(() => {
@@ -107,7 +433,7 @@ export function ChatView({
     // Belt-and-suspenders: show the accepted user message promptly even if
     // the SSE stream hiccups (stream events will reconcile right after).
     setTimeout(() => void s.refreshMessages(), 800);
-    scroll.jumpToBottom();
+    jumpToBottom();
   };
 
   const control = async (action: string, extra?: Record<string, unknown>) => {
@@ -309,27 +635,51 @@ export function ChatView({
     }
   };
 
+  const liveToolName = (() => {
+    const entries = Object.values(s.toolLive);
+    return entries.length > 0 ? entries[entries.length - 1]?.name ?? null : null;
+  })();
+
+  const isThinkingTail = (() => {
+    if (!s.streaming || liveToolName) return false;
+    const last = s.messages[s.messages.length - 1] as
+      | { role?: string; content?: Array<{ type?: string }> }
+      | undefined;
+    if (!last || last.role !== "assistant" || !Array.isArray(last.content)) return false;
+    const blocks = last.content;
+    return blocks.length > 0 && blocks[blocks.length - 1]?.type === "thinking";
+  })();
+
+  const workingStatus = s.compacting
+    ? t("chat.workingCompacting")
+    : liveToolName
+      ? t("chat.workingTool", { tool: liveToolName })
+      : isThinkingTail
+        ? t("chat.workingThinking")
+        : t("chat.workingDefault");
+
   return (
-    <div className="flex h-full min-w-0 flex-1 flex-col bg-app">
+    <div className="chat-canvas relative flex h-full min-w-0 flex-1 flex-col">
       {/* Header */}
       {/* `relative z-20` matters: the header's backdrop-blur makes it a stacking
           context, so without a positive z-index the z-50 overflow menu is
           trapped beneath .fade-up message rows (fill-mode `both` keeps
           translateY(0), which leaves each row a z-index:0 stacking context).
           Stay below the mobile drawer scrim (z-30). */}
-      <header className="relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b border-line/80 bg-app/90 px-3 py-2.5 backdrop-blur sm:px-4">
+      <header className="glass-chrome relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5 sm:px-6">
         <div className="flex min-w-0 items-center gap-2">
+          <HeaderRolePill role={s.meta?.agentRole} />
           {editingName ? (
             <input
               autoFocus
               value={nameDraft}
               onChange={(e) => setNameDraft(e.target.value)}
-              onBlur={void saveName}
+              onBlur={() => void saveName()}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void saveName();
                 if (e.key === "Escape") setEditingName(false);
               }}
-              className="w-52 rounded-lg border border-line-strong bg-panel px-2 py-1 text-[13px] focus:border-line-focus focus:outline-none"
+              className="w-56 rounded-lg border border-line-focus bg-panel px-2.5 py-1 text-[13.5px] font-medium focus:outline-none focus:ring-2 focus:ring-accent/15"
             />
           ) : (
             <button
@@ -337,14 +687,19 @@ export function ChatView({
                 setNameDraft(s.meta?.name ?? "");
                 setEditingName(true);
               }}
-              className="group flex min-w-0 items-center gap-1.5"
+              className="group flex min-w-0 items-center gap-1.5 rounded-lg px-1 py-0.5 -ml-1 transition hover:bg-raised/60"
               title="Rename session"
             >
-              <h1 className="truncate text-[14px] font-semibold text-fg">
+              <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-fg">
                 {s.meta?.name ?? "…"}
               </h1>
-              <Pencil size={12} className="shrink-0 text-fg-faint opacity-0 transition group-hover:opacity-100" />
+              <Pencil size={12} className="shrink-0 text-fg-subtle opacity-0 transition group-hover:opacity-100" />
             </button>
+          )}
+          {s.meta?.targetPage && (
+            <span className="hidden shrink-0 items-center rounded-md border border-line/80 bg-app px-2 py-0.5 font-mono text-[11px] font-medium text-fg-muted sm:inline-flex">
+              {s.meta.targetPage}
+            </span>
           )}
         </div>
 
@@ -368,7 +723,7 @@ export function ChatView({
           {/* Full action row: tablet and up. The commands panel contains the
               slash-command list *and* the fork/clone buttons, so it has one
               entry point — two icons for one panel read as toolbar soup. */}
-          <div className="hidden items-center gap-1.5 md:flex">
+          <div className="glass-pill hidden items-center gap-0.5 rounded-xl border p-0.5 md:flex">
           <HeaderBtn
             title="Compact context"
             onClick={() => void control("compact")}
@@ -396,8 +751,8 @@ export function ChatView({
         </div>
 
         {showCmds && (
-          <div className="basis-full">
-            <div className="mb-2 rounded-xl border border-line bg-panel/60 p-3">
+          <div className="expand-reveal basis-full">
+            <div className="glass-popover mb-2 rounded-2xl border p-3">
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">
                   Slash commands ({s.commands.length})
@@ -441,8 +796,13 @@ export function ChatView({
       </header>
 
       {/* Messages */}
-      <div ref={scroll.ref} onScroll={scroll.onScroll} className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-5 px-3 py-6 sm:px-4">
+      <div
+        ref={scrollRef}
+        onScroll={handleChatScroll}
+        onWheel={handleChatWheel}
+        className="flex-1 overflow-y-auto"
+      >
+        <div ref={scrollContentRef} className="mx-auto max-w-[880px] space-y-6 px-4 py-7 sm:px-7">
           {s.loading && s.messages.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-fg-subtle">
               <Loader2 size={15} className="animate-spin" /> Loading session…
@@ -465,21 +825,29 @@ export function ChatView({
               streaming={s.streaming}
               canRewind={!s.streaming && !s.compacting && !busy}
               onRewindMessage={rewindMessage}
+              onBlockExpand={onBlockExpand}
             />
           )}
           {(s.streaming || s.compacting) && (
-            <div className="flex items-center gap-2 text-[12px] text-fg-subtle">
-              <Loader2 size={13} className="animate-spin" />
-              {s.compacting ? "Compacting context…" : "Agent is working…"}
+            <div className="fade-up glass-pill inline-flex items-center gap-2.5 rounded-full border border-accent/30 px-3.5 py-1.5 text-[12px] font-medium text-fg-muted">
+              <span className="claude-orbit" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+                <span />
+              </span>
+              <span key={workingStatus} className="status-swap-in text-shimmer-sweep">
+                {workingStatus}
+              </span>
               {(s.queue.steering.length > 0 || s.queue.followUp.length > 0) && (
-                <span className="text-fg-faint">
-                  ({s.queue.steering.length + s.queue.followUp.length} queued)
+                <span className="rounded-full bg-raised/90 px-1.5 py-px font-mono text-[10.5px] text-fg-subtle">
+                  {s.queue.steering.length + s.queue.followUp.length} queued
                 </span>
               )}
             </div>
           )}
           {!s.streaming && !s.compacting && s.lastTurnMs != null && (
-            <p className="text-[11px] text-fg-faint">
+            <p className="font-mono text-[11px] tabular-nums text-fg-faint">
               Completed in {formatDuration(s.lastTurnMs)}
             </p>
           )}
@@ -487,14 +855,28 @@ export function ChatView({
       </div>
 
       {/* Composer + non-blocking docked extension decision card */}
-      <div className="shrink-0 px-3 pb-3 pt-1 sm:px-4 sm:pb-4">
-        <div className="mx-auto max-w-3xl">
+      <div className="chat-bottom-veil relative shrink-0 px-4 pb-3 pt-2 sm:px-6 sm:pb-4">
+        {scrollAway && s.messages.length > 0 && (
+          <div className="pointer-events-none absolute inset-x-0 -top-11 z-20 flex justify-center">
+            <button
+              type="button"
+              onClick={() => jumpToBottom(true)}
+              className="follow-pill-in glass-pill btn-press pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-line-strong/80 px-3 py-1.5 text-[11.5px] font-medium text-fg-secondary transition hover:border-accent/50 hover:text-fg"
+            >
+              <ArrowDown size={12.5} className="text-accent" />
+              <span>{t("chat.scrollToBottom")}</span>
+            </button>
+          </div>
+        )}
+        <div className="mx-auto max-w-[880px]">
           {s.dialogs[0] && (
             <DialogModal
               key={s.dialogs[0].id}
               dialog={s.dialogs[0]}
               totalCount={s.dialogs.length}
-              onAnswer={(id, p) => void s.answerDialog(id, p)}
+              onAnswer={(id, p) => {
+                void s.answerDialog(id, p).then(() => onDialogActivityRef.current?.());
+              }}
             />
           )}
           <Composer
@@ -523,7 +905,7 @@ export function ChatView({
           />
           {/* Usage ledger, centred under the input it belongs to. */}
           {s.stats && (
-            <div className="mt-1.5 flex justify-center text-[10.5px] text-fg-faint">
+            <div className="mt-2 flex justify-center text-[11px] text-fg-subtle">
               <UsageStrip
                 tokens={tokens}
                 cost={costValue}
@@ -556,6 +938,28 @@ function triggerDownload(url: string, filename: string): void {
   a.remove();
 }
 
+function HeaderRolePill({ role }: { role?: string | null }) {
+  if (!role || role === "general") return null;
+  const map: Record<string, { label: string; cls: string }> = {
+    orchestrator: { label: "编排", cls: "border-accent/25 bg-accent/10 text-accent" },
+    selection: { label: "选型", cls: "border-warning/30 bg-warning/10 text-warning" },
+    script: { label: "脚本", cls: "border-success/30 bg-success/10 text-success" },
+    audit: { label: "审计", cls: "border-info/30 bg-info/10 text-info" },
+  };
+  const meta = map[role];
+  if (!meta) return null;
+  return (
+    <span
+      className={cn(
+        "shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold tracking-wide",
+        meta.cls,
+      )}
+    >
+      {meta.label}
+    </span>
+  );
+}
+
 function HeaderBtn({
   children,
   title,
@@ -574,8 +978,10 @@ function HeaderBtn({
       onClick={onClick}
       title={title}
       className={cn(
-        "rounded-lg p-2 transition",
-        active ? "bg-raised text-fg" : "text-fg-subtle hover:bg-raised/70 hover:text-fg-secondary",
+        "rounded-lg p-1.5 transition",
+        active
+          ? "bg-panel text-fg shadow-[0_1px_2px_var(--pinion-shadow-color)]"
+          : "text-fg-muted hover:bg-panel/80 hover:text-fg",
       )}
     >
       {loading ? <Loader2 size={14} className="animate-spin" /> : children}
@@ -616,12 +1022,17 @@ function EmptyState({
   const { t } = useI18n();
   const examples = [t("chat.hint1"), t("chat.hint2"), t("chat.hint3")];
   return (
-    <div className="py-10 text-center">
-      <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-panel">
-        <Sparkles size={20} className="text-fg-secondary" />
+    <div className="py-14 text-center">
+      <div className="glass-card empty-float mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-accent/30 shadow-[0_12px_32px_-12px_var(--pinion-accent)]">
+        <Sparkles size={22} className="text-accent" />
       </div>
-      <h2 className="text-[16px] font-semibold text-fg">{t("chat.emptyTitle")}</h2>
-      <p className="mx-auto mt-1.5 max-w-md text-[12.5px] leading-relaxed text-fg-subtle">
+      <h2 className="greet-rise text-[20px] font-semibold tracking-tight text-fg">
+        {t("chat.emptyTitle")}
+      </h2>
+      <p
+        style={{ animationDelay: "70ms" }}
+        className="greet-rise mx-auto mt-1.5 max-w-md text-[12.5px] leading-relaxed text-fg-subtle"
+      >
         {t("chat.emptyDesc")} <span className="font-mono text-fg-muted">{truncate(cwd ?? "", 56)}</span>
         {modelLabel && (
           <>
@@ -629,19 +1040,27 @@ function EmptyState({
           </>
         )}
       </p>
-      <div className="mx-auto mt-5 grid max-w-lg gap-2">
-        {examples.map((e) => (
+      <div className="mx-auto mt-7 grid max-w-xl gap-2.5">
+        {examples.map((e, idx) => (
           <button
             key={e}
+            data-glass-glare=""
             onClick={() => onExample(e)}
-            className="rounded-xl border border-line bg-panel/50 px-4 py-2.5 text-left text-[12.5px] text-fg-secondary transition hover:border-line-strong hover:bg-panel"
+            style={{ animationDelay: `${130 + idx * 70}ms` }}
+            className="greet-rise glass-card btn-press group flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left text-[13px] text-fg-secondary transition duration-200 hover:-translate-y-0.5 hover:border-accent/45 hover:text-fg"
           >
-            {e}
+            <span>{e}</span>
+            <span className="text-fg-faint transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-accent">
+              →
+            </span>
           </button>
         ))}
       </div>
-      <p className="mt-4 flex items-center justify-center gap-1 text-[11px] text-fg-faint">
-        Tip: type <code className="rounded bg-raised px-1 font-mono">/&lt;tab&gt;</code> via the
+      <p
+        style={{ animationDelay: "340ms" }}
+        className="greet-rise mt-6 flex items-center justify-center gap-1 text-[11px] text-fg-faint"
+      >
+        Tip: type <code className="rounded bg-raised/80 px-1.5 py-0.5 font-mono text-fg-muted">/&lt;tab&gt;</code> via the
         <ChevronDown size={10} className="inline" /> button above for skills & prompts
       </p>
     </div>

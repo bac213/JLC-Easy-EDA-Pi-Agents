@@ -15,11 +15,11 @@ export type RightPanelMode = "docked" | "full";
 
 export function rightPanelClass(mode: RightPanelMode): string {
   return cn(
-    "flex flex-col bg-app",
+    "glass-sidebar flex flex-col",
     mode === "full"
-      ? "fixed inset-0 z-50"
+      ? "modal-glass-in fixed inset-0 z-50"
       : // Phones: full-screen takeover under the drawer/scrim. Desktop: docked rail.
-        "fixed inset-0 z-20 md:static md:z-auto md:w-[300px] md:shrink-0 md:border-l md:border-line/80 lg:w-[340px]",
+        "fixed inset-0 z-20 md:static md:z-auto md:w-[300px] md:shrink-0 md:border-l lg:w-[340px]",
   );
 }
 

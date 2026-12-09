@@ -98,13 +98,22 @@ async function updateDaemonTaskStatus(
   }
 }
 
+type ProvisionPageAction =
+  | "reused"
+  | "renamed_blank"
+  | "created"
+  | "reused_blank_unrenamed"
+  | "created_unrenamed";
+
 async function ensureDaemonSchematicPage(
   targetPage: string,
 ): Promise<{
   ok: boolean;
-  action?: "reused" | "renamed_blank" | "created";
+  action?: ProvisionPageAction;
   pageName?: string;
   pageUuid?: string;
+  requestedName?: string;
+  renameWarning?: string;
   error?: string;
 }> {
   try {
@@ -112,13 +121,15 @@ async function ensureDaemonSchematicPage(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ role: "orchestrator", target_page: targetPage }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(30000),
     });
     const data = (await res.json()) as {
       ok?: boolean;
-      action?: "reused" | "renamed_blank" | "created";
+      action?: ProvisionPageAction;
       pageName?: string;
       pageUuid?: string;
+      requestedName?: string;
+      renameWarning?: string;
       error?: string;
     };
     return {
@@ -126,6 +137,8 @@ async function ensureDaemonSchematicPage(
       action: data.action,
       pageName: data.pageName,
       pageUuid: data.pageUuid,
+      requestedName: data.requestedName,
+      renameWarning: data.renameWarning,
       error: data.error,
     };
   } catch (err) {
@@ -168,7 +181,13 @@ function buildDispatchBrief(
   role: "selection" | "script",
   brief?: string,
   targetPage?: string,
-  pageProvisioned?: { action?: string; pageName?: string; pageUuid?: string } | null,
+  pageProvisioned?: {
+    action?: string;
+    pageName?: string;
+    pageUuid?: string;
+    requestedName?: string;
+    renameWarning?: string;
+  } | null,
 ): string {
   const lines: string[] = [];
   if (role === "selection") {
@@ -208,7 +227,10 @@ function buildDispatchBrief(
             ? "（服务端已自动复用空白默认页并改名）"
             : pageProvisioned?.action === "reused"
               ? "（服务端已确认该图页就绪）"
-              : "";
+              : pageProvisioned?.action === "reused_blank_unrenamed" ||
+                  pageProvisioned?.action === "created_unrenamed"
+                ? `（嘉立创 EDA 暂未接受改名为 "${pageProvisioned.requestedName ?? ""}"，服务端已直接为你绑定真实存在的空白专属页 "${targetPage.trim()}"，直接在此页施工即可，无需反复改名或新建页）`
+                : "";
       lines.push(`- 专属隔离图页（已底层强绑定 EDA_TARGET_PAGE，严禁越界修改其他模块页面；支持多页并行施工）${provNote}：`);
       lines.push(
         `  - target_page: ${targetPage.trim()}${pageProvisioned?.pageUuid ? ` (uuid=${pageProvisioned.pageUuid})` : ""}`,
@@ -476,7 +498,14 @@ export async function POST(req: Request) {
       // automatically create/reuse/rename-blank that schematic page BEFORE spawning the child agent,
       // and bind EDA_TARGET_PAGE permanently to the child session so it can never draw onto another module's sheet!
       let boundTargetPage: string | null = null;
-      let pageProvisioned: { action?: string; pageName?: string; pageUuid?: string } | null = null;
+      let pageProvisioned: {
+        action?: string;
+        pageName?: string;
+        pageUuid?: string;
+        requestedName?: string;
+        renameWarning?: string;
+      } | null = null;
+      let pageProvisionWarning: string | null = null;
       if (role === "script" && body.target_page?.trim()) {
         const reqPage = body.target_page.trim();
         const prov = await ensureDaemonSchematicPage(reqPage);
@@ -486,10 +515,21 @@ export async function POST(req: Request) {
             action: prov.action,
             pageName: prov.pageName,
             pageUuid: prov.pageUuid,
+            ...(prov.requestedName ? { requestedName: prov.requestedName } : {}),
+            ...(prov.renameWarning ? { renameWarning: prov.renameWarning } : {}),
           };
+          if (prov.renameWarning) {
+            pageProvisionWarning = prov.renameWarning;
+          }
         } else {
-          // Even if EasyEDA is momentarily disconnected, still bind the requested page name
-          boundTargetPage = reqPage;
+          // Never spawn a script subsession locked onto a non-existent page (would deadlock every write call)
+          return ok(
+            {
+              ok: false,
+              error: `专属图页 "${reqPage}" 创建/准备失败，已中止派发以防脚本子会话死锁：${prov.error ?? "未知错误"}。请检查嘉立创 EDA 连接状态后重试，或省略 target_page 在当前页施工。`,
+            },
+            { status: 502 },
+          );
         }
       }
 
@@ -529,6 +569,7 @@ export async function POST(req: Request) {
         plan_status: nextStatus,
         ...(boundTargetPage ? { target_page: boundTargetPage } : {}),
         ...(pageProvisioned ? { page_provisioned: pageProvisioned } : {}),
+        ...(pageProvisionWarning ? { page_provision_warning: pageProvisionWarning } : {}),
         session_id: created.session.id,
         session_name: created.session.name,
         model_resolved: {

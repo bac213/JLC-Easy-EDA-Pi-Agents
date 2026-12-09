@@ -79,6 +79,8 @@ interface SessionMeta {
   id: string;
   name: string;
   cwd: string;
+  agentRole?: string | null;
+  targetPage?: string | null;
   provider: string | null;
   modelId: string | null;
   thinkingLevel: string | null;

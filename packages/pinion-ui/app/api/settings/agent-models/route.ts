@@ -4,19 +4,31 @@ import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
 import { mapControlError, ok, readJson } from "@/lib/api";
 import {
+  applyAgentRoleModelPreset,
+  deleteAgentRoleModelPreset,
+  readAgentRoleModelPresetsStore,
   readAgentRoleModels,
+  saveAgentRoleModelPreset,
+  writeAgentRoleModelPresetsStore,
   writeAgentRoleModels,
   type AgentRoleModelsMap,
 } from "@/lib/control/agentRoleModels";
+import { enrichModelWithCapabilities } from "@/lib/control/modelCapabilities";
+import type { PiModel } from "@/lib/control/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-interface AvailableModelOption {
+interface AvailableModelOption extends PiModel {
   provider: string;
   id: string;
   name: string;
   reasoning?: boolean;
+  input?: string[];
+  supportsVision?: boolean;
+  supportsPdf?: boolean;
+  thinkingLevels?: string[];
+  contextWindow?: number;
 }
 
 function resolvePiHome(): string {
@@ -33,7 +45,17 @@ function readCustomModelsFromFile(): AvailableModelOption[] {
       providers?: Record<
         string,
         {
-          models?: Array<string | { id?: string; name?: string; reasoning?: boolean }>;
+          models?: Array<
+            | string
+            | {
+                id?: string;
+                name?: string;
+                reasoning?: boolean;
+                input?: string[];
+                contextWindow?: number;
+                maxTokens?: number;
+              }
+          >;
         }
       >;
     };
@@ -41,14 +63,19 @@ function readCustomModelsFromFile(): AvailableModelOption[] {
     for (const [provider, cfg] of Object.entries(parsed.providers ?? {})) {
       for (const m of cfg.models ?? []) {
         if (typeof m === "string" && m.trim()) {
-          out.push({ provider, id: m.trim(), name: m.trim() });
+          out.push(enrichModelWithCapabilities({ provider, id: m.trim(), name: m.trim() }));
         } else if (m && typeof m === "object" && typeof m.id === "string" && m.id.trim()) {
-          out.push({
-            provider,
-            id: m.id.trim(),
-            name: (typeof m.name === "string" && m.name.trim()) || m.id.trim(),
-            ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
-          });
+          out.push(
+            enrichModelWithCapabilities({
+              provider,
+              id: m.id.trim(),
+              name: (typeof m.name === "string" && m.name.trim()) || m.id.trim(),
+              ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+              ...(Array.isArray(m.input) ? { input: m.input } : {}),
+              ...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),
+              ...(typeof m.maxTokens === "number" ? { maxTokens: m.maxTokens } : {}),
+            }),
+          );
         }
       }
     }
@@ -62,6 +89,7 @@ export async function GET() {
   try {
     const db = await getDb();
     const roleModels = readAgentRoleModels(db);
+    const presetsStore = readAgentRoleModelPresetsStore(db);
 
     const seen = new Set<string>();
     const availableModels: AvailableModelOption[] = [];
@@ -90,19 +118,31 @@ export async function GET() {
           const provider = typeof m.provider === "string" ? m.provider.trim() : "";
           const id = typeof m.id === "string" ? m.id.trim() : "";
           if (!id) continue;
-          pushModel({
-            provider,
-            id,
-            name: (typeof m.name === "string" && m.name.trim()) || id,
-            ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
-          });
+          pushModel(
+            enrichModelWithCapabilities({
+              provider,
+              id,
+              name: (typeof m.name === "string" && m.name.trim()) || id,
+              ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+              ...(Array.isArray(m.input)
+                ? { input: m.input.filter((x): x is string => typeof x === "string") }
+                : {}),
+              ...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),
+              ...(typeof m.maxTokens === "number" ? { maxTokens: m.maxTokens } : {}),
+            }),
+          );
         }
       }
     } catch {
       // Keep models.json entries if Pi metadata process isn't ready
     }
 
-    return ok({ roleModels, availableModels });
+    return ok({
+      roleModels,
+      availableModels,
+      presets: presetsStore.presets,
+      activePresetId: presetsStore.activePresetId,
+    });
   } catch (err) {
     return mapControlError(err);
   }
@@ -110,10 +150,80 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   try {
-    const body = await readJson<{ roleModels?: AgentRoleModelsMap }>(req);
+    const body = await readJson<{ roleModels?: AgentRoleModelsMap; activePresetId?: string | null }>(req);
     const db = await getDb();
     const saved = writeAgentRoleModels(db, body.roleModels ?? body);
-    return ok({ roleModels: saved });
+    let presetsStore = readAgentRoleModelPresetsStore(db);
+    // If an active preset is currently selected and user clicks Save, keep that preset in sync too
+    if (body.activePresetId) {
+      const target = presetsStore.presets.find((p) => p.id === body.activePresetId);
+      if (target) {
+        presetsStore = writeAgentRoleModelPresetsStore(db, {
+          activePresetId: target.id,
+          presets: presetsStore.presets.map((p) =>
+            p.id === target.id ? { ...p, roleModels: saved, updatedAt: Date.now() } : p,
+          ),
+        });
+      }
+    }
+    return ok({
+      roleModels: saved,
+      presets: presetsStore.presets,
+      activePresetId: presetsStore.activePresetId,
+    });
+  } catch (err) {
+    return mapControlError(err);
+  }
+}
+
+export async function POST(req: Request) {
+  try {
+    const body = await readJson<{
+      action?: "save_preset" | "apply_preset" | "delete_preset";
+      id?: string;
+      name?: string;
+      roleModels?: AgentRoleModelsMap;
+    }>(req);
+    const db = await getDb();
+
+    if (body.action === "save_preset") {
+      const name = body.name?.trim();
+      if (!name) return ok({ ok: false, error: "请输入方案名称" }, { status: 400 });
+      const res = saveAgentRoleModelPreset(db, {
+        id: body.id,
+        name,
+        roleModels: body.roleModels ?? readAgentRoleModels(db),
+      });
+      return ok({
+        roleModels: res.roleModels,
+        presets: res.store.presets,
+        activePresetId: res.store.activePresetId,
+        preset: res.preset,
+      });
+    }
+
+    if (body.action === "apply_preset") {
+      if (!body.id?.trim()) return ok({ ok: false, error: "缺少方案 ID" }, { status: 400 });
+      const res = applyAgentRoleModelPreset(db, body.id.trim());
+      if (!res) return ok({ ok: false, error: "未找到对应配置方案" }, { status: 404 });
+      return ok({
+        roleModels: res.roleModels,
+        presets: res.store.presets,
+        activePresetId: res.store.activePresetId,
+        preset: res.preset,
+      });
+    }
+
+    if (body.action === "delete_preset") {
+      if (!body.id?.trim()) return ok({ ok: false, error: "缺少方案 ID" }, { status: 400 });
+      const store = deleteAgentRoleModelPreset(db, body.id.trim());
+      return ok({
+        presets: store.presets,
+        activePresetId: store.activePresetId,
+      });
+    }
+
+    return ok({ ok: false, error: "Unsupported action" }, { status: 400 });
   } catch (err) {
     return mapControlError(err);
   }

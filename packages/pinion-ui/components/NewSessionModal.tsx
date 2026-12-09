@@ -113,9 +113,9 @@ export function NewSessionModal({
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-overlay/70 p-4 backdrop-blur-sm" onClick={onClose}>
+    <div className="modal-scrim-in glass-scrim fixed inset-0 z-[60] flex items-center justify-center p-4" onClick={onClose}>
       <div
-        className="fade-up w-full max-w-md overflow-hidden rounded-2xl border border-line-strong bg-panel shadow-2xl"
+        className="modal-glass-in glass-modal w-full max-w-md overflow-hidden rounded-2xl border"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="border-b border-line px-5 py-4">

@@ -14,6 +14,7 @@ import {
 import { cn } from "@/lib/utils";
 import type { ExtensionUiRequest } from "@/lib/control/types";
 import type { Toast } from "@/hooks/usePiSession";
+import { AwaitingDot } from "./AttentionStrip";
 import { useI18n } from "./I18nProvider";
 
 export interface AskUserBatchQuestion {
@@ -250,10 +251,10 @@ function AskUserBatchBody({
                   type="button"
                   onClick={() => toggleOption(currentQuestion, opt)}
                   className={cn(
-                    "group flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left text-[12.5px] leading-snug transition",
+                    "group btn-press flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left text-[12.5px] leading-snug transition duration-150",
                     checked
-                      ? "border-primary bg-primary/12 text-fg"
-                      : "border-line-strong/80 bg-app/70 text-fg hover:border-primary/45 hover:bg-raised",
+                      ? "border-attention/70 bg-attention/12 text-fg shadow-[0_2px_10px_-6px_var(--pinion-attention)]"
+                      : "border-line-strong/80 bg-app/70 text-fg hover:border-attention/45 hover:bg-raised",
                   )}
                 >
                   <span
@@ -261,8 +262,8 @@ function AskUserBatchBody({
                       "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border text-[10px] font-mono transition",
                       currentQuestion.multi_select ? "rounded" : "rounded-full",
                       checked
-                        ? "border-primary bg-primary text-primary-fg"
-                        : "border-line-strong bg-raised text-fg-subtle group-hover:border-primary/50",
+                        ? "border-attention bg-attention text-attention-fg"
+                        : "border-line-strong bg-raised text-fg-subtle group-hover:border-attention/50",
                     )}
                   >
                     {checked ? <Check size={10} /> : idx + 1}
@@ -512,11 +513,12 @@ export function DialogModal({
     <div
       role="region"
       aria-label={titleText}
-      className="fade-up mb-2.5 overflow-hidden rounded-2xl border border-primary/40 bg-panel shadow-lg"
+      data-glass-glare=""
+      className="ack-dock-enter ack-border-glow glass-card relative mb-2.5 overflow-hidden rounded-2xl border border-attention/45 shadow-[0_14px_38px_-16px_var(--pinion-attention),0_8px_24px_-12px_var(--pinion-shadow-color)]"
     >
-      <div className="flex items-center gap-2 border-b border-line/80 bg-primary/[0.06] px-3.5 py-2.5">
-        <span className="streaming-dot h-2 w-2 shrink-0 rounded-full bg-primary" />
-        <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10.5px] font-medium text-primary">
+      <div className="flex items-center gap-2 border-b border-attention/20 bg-attention-surface/75 px-3.5 py-2.5">
+        <AwaitingDot />
+        <span className="shrink-0 rounded-md border border-attention/30 bg-attention/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-attention">
           {isZh ? "待你拍板" : "Input needed"}
         </span>
         {batch && batch.questions.length > 1 && (
@@ -532,7 +534,7 @@ export function DialogModal({
         <button
           type="button"
           onClick={() => setCollapsed((c) => !c)}
-          className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold text-fg hover:text-primary"
+          className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold text-fg transition hover:text-attention"
           title={titleText}
         >
           {titleText}
@@ -540,7 +542,7 @@ export function DialogModal({
         <button
           type="button"
           onClick={() => setCollapsed((c) => !c)}
-          className="rounded-lg p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
+          className="btn-press rounded-lg p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
           title={collapsed ? (isZh ? "展开选项" : "Expand") : (isZh ? "收起以查看对话" : "Collapse")}
           aria-expanded={!collapsed}
         >
@@ -549,23 +551,25 @@ export function DialogModal({
         <button
           type="button"
           onClick={() => onAnswer(dialog.id, { cancelled: true })}
-          className="rounded-lg px-2 py-1 text-[11.5px] text-fg-subtle transition hover:bg-raised hover:text-fg"
+          className="btn-press rounded-lg px-2 py-1 text-[11.5px] text-fg-subtle transition hover:bg-raised hover:text-fg"
         >
           {isZh ? "暂不处理" : "Dismiss"}
         </button>
       </div>
 
       {!collapsed && batch && (
-        <AskUserBatchBody
-          dialogId={dialog.id}
-          batch={batch}
-          isZh={isZh}
-          onAnswer={onAnswer}
-        />
+        <div className="expand-reveal">
+          <AskUserBatchBody
+            dialogId={dialog.id}
+            batch={batch}
+            isZh={isZh}
+            onAnswer={onAnswer}
+          />
+        </div>
       )}
 
       {!collapsed && !batch && (
-        <div className="px-3.5 py-3">
+        <div className="expand-reveal px-3.5 py-3">
           {dialog.message && (
             <p className="mb-2.5 whitespace-pre-wrap text-[12px] leading-relaxed text-fg-muted">
               {dialog.message}
@@ -674,10 +678,10 @@ export function Toasts({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id:
         <div
           key={t.id}
           className={cn(
-            "fade-up pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12.5px] shadow-xl backdrop-blur",
-            t.kind === "error" && "border-danger/30 bg-danger-surface/90 text-danger-soft",
-            t.kind === "warning" && "border-warning/30 bg-warning-surface/90 text-warning-soft",
-            t.kind === "info" && "border-line-strong bg-panel/95 text-fg-secondary",
+            "panel-pop glass-popover pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12.5px]",
+            t.kind === "error" && "border-danger/35 bg-danger-surface/85 text-danger-soft",
+            t.kind === "warning" && "border-warning/35 bg-warning-surface/85 text-warning-soft",
+            t.kind === "info" && "text-fg-secondary",
           )}
         >
           {t.kind === "error" ? (

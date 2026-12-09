@@ -13,6 +13,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { useSmoothText, useStreamFadeReveal } from "@/hooks/useSmoothStream";
 import { cn } from "@/lib/utils";
 import { isTruncatedMessage, type AgentMessage, type ToolCallContent } from "@/lib/control/types";
 import { useI18n } from "./I18nProvider";
@@ -50,15 +51,18 @@ export function ToolCallCard({
   result,
   liveText,
   defaultOpen = false,
+  onExpand,
 }: {
   call: ToolCallContent;
   result?: AgentMessage | null;
   liveText?: string | null;
   defaultOpen?: boolean;
+  onExpand?: (el: HTMLElement | null) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const [zoom, setZoom] = useState<number | null>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   /** Once the user folds or unfolds the card, stop deciding for them. */
   const userToggled = useRef(false);
   const isError = result != null && (result as { isError?: boolean }).isError === true;
@@ -102,23 +106,37 @@ export function ToolCallCard({
 
   return (
     <div
+      ref={cardRef}
       className={cn(
-        "overflow-hidden rounded-xl border text-left",
-        isError ? "border-danger/30 bg-danger/[0.04]" : "border-line bg-panel/60",
+        "overflow-hidden rounded-xl border text-left transition duration-200",
+        running &&
+          "glass-subtle thinking-shimmer tool-running-bar border-accent/40 shadow-[0_6px_20px_-10px_var(--pinion-accent)]",
+        !running &&
+          (isError
+            ? "glass-subtle border-danger/35 bg-danger-surface/65"
+            : "glass-subtle hover:border-line-strong"),
       )}
     >
       <button
         onClick={() => {
           userToggled.current = true;
-          setOpen((o) => !o);
+          const next = !open;
+          setOpen(next);
+          if (next) onExpand?.(cardRef.current);
         }}
         aria-expanded={open}
-        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-raised/40"
+        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-raised/45"
       >
         <span
           className={cn(
-            "flex h-6 w-6 shrink-0 items-center justify-center rounded-md",
-            isError ? "bg-danger/15 text-danger" : "bg-raised text-fg-secondary",
+            "flex h-6 w-6 shrink-0 items-center justify-center rounded-lg",
+            running
+              ? "bg-accent/15 text-accent"
+              : isError
+                ? "bg-danger/15 text-danger"
+                : result
+                  ? "bg-success/12 text-success"
+                  : "bg-raised text-fg-secondary",
           )}
         >
           {running ? (
@@ -126,31 +144,35 @@ export function ToolCallCard({
           ) : isError ? (
             <XCircle size={13} />
           ) : result ? (
-            <CheckCircle2 size={13} className="text-success" />
+            <CheckCircle2 size={13} />
           ) : (
             <Wrench size={13} />
           )}
         </span>
         {/* Both parts are flex items so the summary can actually shrink; an
             inline truncate span overflowed the card on narrow screens. */}
-        <span className="flex min-w-0 flex-1 items-baseline gap-2">
-          <span className="max-w-[60%] shrink-0 truncate font-mono text-[12.5px] font-medium text-fg">
+        <span className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="max-w-[60%] shrink-0 truncate rounded-md border border-line/70 bg-panel/90 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-fg">
             {call.name}
           </span>
           {summary && (
-            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-subtle">
+            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg-muted">
               {summary}
             </span>
           )}
         </span>
-        {running && <span className="shrink-0 text-[11px] text-fg-subtle">{t("tool.running")}</span>}
+        {running && (
+          <span className="shrink-0 rounded-full bg-accent/10 px-2 py-0.5 text-[10.5px] font-medium text-accent">
+            {t("tool.running")}
+          </span>
+        )}
         <ChevronDown
           size={14}
-          className={cn("shrink-0 text-fg-subtle transition-transform", open && "rotate-180")}
+          className={cn("shrink-0 text-fg-subtle transition-transform duration-200", open && "rotate-180")}
         />
       </button>
       {open && (
-        <div className="border-t border-line/80 px-3 py-2.5">
+        <div className="expand-reveal border-t border-line/75 bg-panel/80 px-3.5 py-3">
           {truncated && (
             <div className="mb-2 flex items-start gap-1.5 rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-[11.5px] text-warning-soft">
               <TriangleAlert size={12} className="mt-0.5 shrink-0" />
@@ -160,7 +182,7 @@ export function ToolCallCard({
           <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
             {t("tool.arguments")}
           </div>
-          <pre className="overflow-x-auto rounded-lg bg-app/80 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-secondary">
+          <pre className="overflow-x-auto rounded-lg border border-line/70 bg-code p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-secondary">
             {formatArgs(call.arguments ?? {})}
           </pre>
           {(resultText || resultImages.length > 0 || running) && (
@@ -204,14 +226,14 @@ export function ToolCallCard({
           role="dialog"
           aria-modal="true"
           aria-label={t("tool.closePreview")}
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-overlay/85 p-4 backdrop-blur-sm"
+          className="modal-scrim-in glass-scrim fixed inset-0 z-[70] flex items-center justify-center p-4"
           onClick={() => setZoom(null)}
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={imageSrc(resultImages[zoom])}
             alt={call.name + " image " + (zoom + 1)}
-            className="max-h-full max-w-full object-contain"
+            className="modal-glass-in max-h-full max-w-full rounded-xl object-contain shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           />
           <button
@@ -228,38 +250,73 @@ export function ToolCallCard({
   );
 }
 
-export function ThinkingBlock({ text, streaming }: { text: string; streaming?: boolean }) {
+export function ThinkingBlock({
+  text,
+  streaming,
+  onExpand,
+}: {
+  text: string;
+  streaming?: boolean;
+  onExpand?: (el: HTMLElement | null) => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const preview = text.replace(/\s+/g, " ").slice(0, 110);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const { text: shown, active } = useSmoothText(text, Boolean(streaming));
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useStreamFadeReveal(bodyRef, shown, active && open);
+  const preview = shown.replace(/\s+/g, " ").slice(0, 110);
   return (
-    <div className="rounded-xl border border-accent-2/20 bg-accent-2/[0.05]">
+    <div
+      ref={cardRef}
+      className={cn(
+        "glass-subtle overflow-hidden rounded-xl border transition-colors duration-200",
+        streaming
+          ? "thinking-shimmer border-accent-2/40 bg-accent-2/[0.08]"
+          : "border-accent-2/25 bg-accent-2/[0.05] hover:border-accent-2/40",
+      )}
+    >
       <button
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next) onExpand?.(cardRef.current);
+        }}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-accent-2/90 transition hover:bg-accent-2/10"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] text-accent-2/90 transition hover:bg-accent-2/[0.07]"
       >
         {streaming ? (
-          <Loader2 size={12} className="animate-spin" />
+          <Loader2 size={12} className="shrink-0 animate-spin" />
         ) : (
           <Brain size={12} className="shrink-0" />
         )}
         <span className="shrink-0 font-medium">
           {streaming ? t("tool.thinking") : t("tool.reasoning")}
         </span>
-        {!open && <span className="min-w-0 truncate text-accent-2/50">{preview}</span>}
-        <ChevronDown size={13} className={cn("ml-auto shrink-0 transition-transform", open && "rotate-180")} />
+        {!open && <span className="min-w-0 truncate text-accent-2/55">{preview}</span>}
+        <ChevronDown
+          size={13}
+          className={cn("ml-auto shrink-0 text-accent-2/70 transition-transform duration-200", open && "rotate-180")}
+        />
       </button>
       {open && (
-        <div className="border-t border-accent-2/15 px-3 py-2 text-[12.5px] leading-relaxed text-fg-muted">
-          <Markdown text={text} />
+        <div className="expand-reveal border-t border-accent-2/15 bg-panel/60 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-fg-muted">
+          <div ref={bodyRef} className="border-l-2 border-accent-2/30 pl-3">
+            <Markdown text={shown} />
+          </div>
         </div>
       )}
     </div>
   );
 }
 
-export function BashExecutionBlock({ message }: { message: AgentMessage }) {
+export function BashExecutionBlock({
+  message,
+  onExpand,
+}: {
+  message: AgentMessage;
+  onExpand?: (el: HTMLElement | null) => void;
+}) {
   const m = message as unknown as {
     command: string;
     output: string;
@@ -267,10 +324,15 @@ export function BashExecutionBlock({ message }: { message: AgentMessage }) {
     truncated?: boolean;
   };
   const [open, setOpen] = useState(true);
+  const cardRef = useRef<HTMLDivElement>(null);
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-code">
+    <div ref={cardRef} className="overflow-hidden rounded-xl border border-line bg-code">
       <button
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next) onExpand?.(cardRef.current);
+        }}
         className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-raised/30"
       >
         <Terminal size={13} className="shrink-0 text-fg-muted" />
@@ -288,7 +350,7 @@ export function BashExecutionBlock({ message }: { message: AgentMessage }) {
         <ChevronDown size={13} className={cn("shrink-0 text-fg-subtle transition-transform", open && "rotate-180")} />
       </button>
       {open && (
-        <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line/70 px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-fg-muted">
+        <pre className="expand-reveal max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-line/70 px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-fg-muted">
           {m.output || <span className="text-fg-faint">(no output)</span>}
           {m.truncated && <span className="text-warning/80">{"\n…(truncated)"}</span>}
         </pre>

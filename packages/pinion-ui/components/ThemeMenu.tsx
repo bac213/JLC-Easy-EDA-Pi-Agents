@@ -85,7 +85,7 @@ export function ThemeMenu() {
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} aria-hidden />
-          <div className="absolute right-0 top-full z-50 mt-1.5 w-44 overflow-hidden rounded-xl border border-line-strong/70 bg-panel py-1 shadow-2xl">
+          <div className="panel-pop glass-popover absolute right-0 top-full z-50 mt-1.5 w-44 overflow-hidden rounded-xl border py-1">
             <ThemeList
               active={theme}
               onSelect={(id) => {

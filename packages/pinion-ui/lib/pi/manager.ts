@@ -16,6 +16,32 @@ import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control
 
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
+/** When each pending dialog event was first seen (for "waiting since" UI). */
+const dialogSeenAt = new WeakMap<PiEvent, number>();
+
+/** Human title for a pending dialog: ask_user batch title → dialog title → message. */
+function dialogTitle(ev: PiEvent): string {
+  const prefill = typeof ev.prefill === "string" ? ev.prefill : "";
+  if (prefill.includes("__eda_ask_user_v1")) {
+    try {
+      const parsed = JSON.parse(prefill) as {
+        title?: unknown;
+        questions?: Array<{ question?: unknown }>;
+      };
+      if (typeof parsed.title === "string" && parsed.title.trim()) return parsed.title.trim();
+      const q = parsed.questions?.[0]?.question;
+      if (typeof q === "string" && q.trim()) return q.trim();
+    } catch {
+      /* fall through */
+    }
+  }
+  for (const k of ["title", "message"] as const) {
+    const v = ev[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
 interface ManagedEntry {
   webId: string;
   /** Null when never spawned or after idle reap — entry (and SSE
@@ -140,6 +166,7 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
         const method = typeof ev.method === "string" ? ev.method : "";
         const dialogId = typeof ev.id === "string" ? ev.id : "";
         if (DIALOG_METHODS.has(method) && dialogId) {
+          if (!dialogSeenAt.has(ev)) dialogSeenAt.set(ev, Date.now());
           entry.pendingDialogs.set(dialogId, ev);
           entry.busy = true; // Never idle-reap a session waiting for user decision
         }
@@ -360,6 +387,12 @@ export async function listRunningProcesses(): Promise<RunningProcessInfo[]> {
       busy: entry.busy,
       startedAt: entry.startedAt,
       lastActivity: entry.lastActivity,
+      pendingDialogs: Array.from(entry.pendingDialogs.entries()).map(([id, ev]) => ({
+        id,
+        method: typeof ev.method === "string" ? ev.method : "",
+        title: dialogTitle(ev).slice(0, 160),
+        since: dialogSeenAt.get(ev) ?? entry.lastActivity,
+      })),
     });
   }
 

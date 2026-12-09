@@ -1,10 +1,27 @@
 "use client";
 
+import { useRef } from "react";
 import { AlertTriangle, Undo2, User } from "lucide-react";
+import { useSmoothText, useStreamFadeReveal } from "@/hooks/useSmoothStream";
 import { cn } from "@/lib/utils";
 import type { AgentMessage, AssistantMessage, ToolCallContent } from "@/lib/control/types";
 import { Markdown } from "./Markdown";
 import { BashExecutionBlock, ThinkingBlock, ToolCallCard } from "./ToolCallCard";
+
+function StreamingMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const { text: shown, active } = useSmoothText(text, streaming);
+  const boxRef = useRef<HTMLDivElement>(null);
+  useStreamFadeReveal(boxRef, shown, active);
+
+  return (
+    <div ref={boxRef} className="min-w-0 text-fg">
+      <Markdown text={shown} />
+      {active && (
+        <span className="streaming-caret ml-1 inline-block h-[1.05em] w-[2px] translate-y-[2px] rounded-full bg-accent shadow-[0_0_8px_var(--pinion-accent)]" />
+      )}
+    </div>
+  );
+}
 
 function userText(m: AgentMessage): { text: string; hasImage: boolean } {
   const c = (m as { content?: unknown }).content;
@@ -28,12 +45,14 @@ export function MessageItem({
   toolLive,
   streaming,
   onRewind,
+  onBlockExpand,
 }: {
   message: AgentMessage;
   toolResults: Map<string, AgentMessage>;
   toolLive: Record<string, { name: string; text: string }>;
   streaming?: boolean;
   onRewind?: (mode: "before" | "error_recovery") => void;
+  onBlockExpand?: (el: HTMLElement | null) => void;
 }) {
   const role = (message as { role?: string }).role ?? "unknown";
 
@@ -41,26 +60,29 @@ export function MessageItem({
     const { text, hasImage } = userText(message);
     // Skip internal bash-context echoes? No — bashExecution covers those.
     return (
-      <div className="fade-up group flex justify-end">
-        <div className="max-w-[85%] rounded-2xl rounded-br-md border border-line-strong/40 bg-raised/70 px-4 py-2.5">
+      <div className="msg-user-enter group flex justify-end">
+        <div
+          data-glass-glare=""
+          className="glass-subtle max-w-[82%] rounded-2xl rounded-br-sm border border-accent/30 bg-accent/[0.09] px-4 py-3 shadow-[0_6px_22px_-10px_var(--pinion-shadow-color)] transition duration-200 hover:border-accent/45"
+        >
           <div className="mb-1 flex items-center justify-end gap-2 text-[11px] font-medium text-fg-subtle">
             {onRewind && !streaming && (
               <button
                 type="button"
                 onClick={() => onRewind("before")}
                 title="回退会话到此消息之前（移除此条及后续所有记录）"
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-fg-faint opacity-0 transition hover:bg-panel hover:text-fg group-hover:opacity-100 focus:opacity-100"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-subtle opacity-0 transition hover:bg-panel hover:text-fg group-hover:opacity-100 focus:opacity-100"
               >
                 <Undo2 size={11} />
                 回退至此之前
               </button>
             )}
-            <span className="inline-flex items-center gap-1">
+            <span className="inline-flex items-center gap-1 text-accent/85">
               <User size={11} />
               You
             </span>
           </div>
-          <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-fg">{text}</div>
+          <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-fg">{text}</div>
           {hasImage && (
             <div className="mt-1.5 text-[11px] text-fg-subtle">+ attached image(s)</div>
           )}
@@ -122,15 +144,15 @@ export function MessageItem({
               key={`th-${i}`}
               text={t.type === "thinking" ? t.thinking : ""}
               streaming={streaming && i === thinkings.length - 1 && texts.length === 0 && calls.length === 0}
+              onExpand={onBlockExpand}
             />
           ))}
           {texts.map((t, i) => (
-            <div key={`tx-${i}`} className="min-w-0 text-fg">
-              <Markdown text={t.type === "text" ? t.text : ""} />
-              {streaming && i === texts.length - 1 && calls.length === 0 && (
-                <span className="streaming-dot ml-1 inline-block h-3.5 w-1.5 translate-y-0.5 rounded-sm bg-fg-muted" />
-              )}
-            </div>
+            <StreamingMarkdown
+              key={`tx-${i}`}
+              text={t.type === "text" ? t.text : ""}
+              streaming={Boolean(streaming && i === texts.length - 1 && calls.length === 0)}
+            />
           ))}
           {calls.length > 0 && (
             <div className="space-y-2">
@@ -141,6 +163,7 @@ export function MessageItem({
                   result={toolResults.get(c.id)}
                   liveText={toolLive[c.id]?.text}
                   defaultOpen={false}
+                  onExpand={onBlockExpand}
                 />
               ))}
             </div>
@@ -179,7 +202,7 @@ export function MessageItem({
   if (role === "bashExecution") {
     return (
       <div className="fade-up">
-        <BashExecutionBlock message={message} />
+        <BashExecutionBlock message={message} onExpand={onBlockExpand} />
       </div>
     );
   }

@@ -2,8 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { getDb } from "@/lib/db";
 import { sessions as sessionsTable } from "@/lib/db/schema";
 import {
+  applyAgentRoleModelPreset,
+  deleteAgentRoleModelPreset,
+  readAgentRoleModelPresetsStore,
   readAgentRoleModels,
   resolveSessionModelForRole,
+  saveAgentRoleModelPreset,
+  writeAgentRoleModelPresetsStore,
   writeAgentRoleModels,
 } from "@/lib/control/agentRoleModels";
 import { eq } from "drizzle-orm";
@@ -85,6 +90,43 @@ describe("agent role default models", () => {
     } finally {
       db.delete(sessionsTable).where(eq(sessionsTable.id, parentId)).run();
       writeAgentRoleModels(db, prev);
+    }
+  });
+
+  test("saves, applies, and deletes multiple named role model presets", async () => {
+    const db = await getDb();
+    const prevModels = readAgentRoleModels(db);
+    const prevPresets = readAgentRoleModelPresetsStore(db);
+
+    try {
+      const p1 = saveAgentRoleModelPreset(db, {
+        name: "Mistral Vision",
+        roleModels: {
+          script: { provider: "mistral", modelId: "mistral-large-4", thinkingLevel: "low" },
+          audit: { provider: "mistral", modelId: "mistral-large-4", thinkingLevel: "high" },
+        },
+      });
+      expect(p1.store.activePresetId).toBe(p1.preset.id);
+
+      const p2 = saveAgentRoleModelPreset(db, {
+        name: "GLM Budget",
+        roleModels: {
+          selection: { provider: "zai", modelId: "glm-5.1", thinkingLevel: "high" },
+        },
+      });
+      expect(p2.store.presets.length).toBeGreaterThanOrEqual(2);
+      expect(readAgentRoleModels(db).selection?.modelId).toBe("glm-5.1");
+
+      const applied = applyAgentRoleModelPreset(db, p1.preset.id);
+      expect(applied?.roleModels.script?.modelId).toBe("mistral-large-4");
+      expect(readAgentRoleModels(db).audit?.modelId).toBe("mistral-large-4");
+
+      const afterDelete = deleteAgentRoleModelPreset(db, p1.preset.id);
+      expect(afterDelete.activePresetId).toBeNull();
+      expect(afterDelete.presets.some((p) => p.id === p1.preset.id)).toBe(false);
+    } finally {
+      writeAgentRoleModels(db, prevModels);
+      writeAgentRoleModelPresetsStore(db, prevPresets);
     }
   });
 });

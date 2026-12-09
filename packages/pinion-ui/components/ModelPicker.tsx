@@ -1,30 +1,165 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Bot, Check, ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
+import { Bot, Brain, Check, ChevronDown, ChevronRight, RotateCcw, Sparkles, Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { mergeThinkingLevels, thinkingLabel } from "@/lib/thinking";
+import { mergeThinkingLevels, orderThinkingLevels, thinkingLabel } from "@/lib/thinking";
 import { useI18n } from "./I18nProvider";
 import type { PiModel } from "@/lib/control/types";
 
 /** Side panel geometry, used to place it beside the row that is pointed at. */
-const PANEL_W = 256;
-/** The rail is inset so dots and thumb never hang over the panel edge. */
-const RAIL_INSET = 8;
-const PANEL_H = 104;
+const PANEL_W = 296;
+/** Half-width of the circular knob so it sits flush with the track ends. */
+const RAIL_INSET = 10;
+const RAIL_PAD = 4;
+const PANEL_H = 152;
 const HOVER_GRACE_MS = 140;
 
 type PanelSide = "right" | "left" | "inside";
+type EffortTier = "off" | "cool" | "accent" | "peak" | "max";
+
+interface EffortMeta {
+  short: string;
+  bars: number;
+  tier: EffortTier;
+  hintZh: string;
+  hintEn: string;
+}
+
+const EFFORT_META: Record<string, EffortMeta> = {
+  off: { short: "Off", bars: 0, tier: "off", hintZh: "关闭思考 · 极速直答", hintEn: "No thinking · Fastest" },
+  minimal: { short: "Min", bars: 1, tier: "cool", hintZh: "极简思考 · 轻量校验", hintEn: "Lightest check · Very fast" },
+  low: { short: "Low", bars: 2, tier: "cool", hintZh: "轻度推理 · 兼顾速度", hintEn: "Brief reasoning · Snappy" },
+  medium: { short: "Med", bars: 3, tier: "accent", hintZh: "均衡推理 · 日常推荐", hintEn: "Balanced depth · Everyday" },
+  high: { short: "High", bars: 4, tier: "accent", hintZh: "深度思考 · 复杂分析", hintEn: "Deep reasoning · Thorough" },
+  xhigh: { short: "XH", bars: 5, tier: "peak", hintZh: "超高强度 · 疑难攻坚", hintEn: "Extended depth · Hard tasks" },
+  max: { short: "Max", bars: 6, tier: "max", hintZh: "极限推理 · 满载算力", hintEn: "Maximum budget · Full power" },
+};
+
+function effortMetaOf(level: string | null | undefined, idx: number, last: number): EffortMeta {
+  if (level && EFFORT_META[level]) return EFFORT_META[level]!;
+  const ratio = last > 0 ? idx / last : 0;
+  const tier: EffortTier =
+    idx <= 0 ? "off" : ratio < 0.4 ? "cool" : ratio < 0.75 ? "accent" : ratio < 1 ? "peak" : "max";
+  return {
+    short: (level ?? "Off").slice(0, 4),
+    bars: Math.round(ratio * 6),
+    tier,
+    hintZh: "自定义推理强度",
+    hintEn: "Custom reasoning effort",
+  };
+}
+
+function tierBadgeClass(tier: EffortTier): string {
+  switch (tier) {
+    case "off":
+      return "border-line-strong/80 bg-raised/90 text-fg-muted";
+    case "cool":
+      return "border-info/35 bg-info/12 text-info";
+    case "accent":
+      return "border-accent/40 bg-accent/14 text-accent";
+    case "peak":
+      return "border-accent-2/45 bg-accent-2/16 text-accent-2";
+    case "max":
+      return "border-accent-2/55 bg-accent-2/20 text-accent-2 shadow-[0_0_16px_-4px_var(--pinion-accent-2)]";
+  }
+}
+
+function tierBarColor(tier: EffortTier): string {
+  switch (tier) {
+    case "off":
+      return "bg-fg-faint";
+    case "cool":
+      return "bg-info";
+    case "accent":
+      return "bg-accent";
+    case "peak":
+    case "max":
+      return "bg-accent-2";
+  }
+}
+
+function tierFillStyle(tier: EffortTier): React.CSSProperties {
+  switch (tier) {
+    case "off":
+      return {};
+    case "cool":
+      return {
+        backgroundImage:
+          "linear-gradient(90deg, color-mix(in srgb, var(--pinion-info) 60%, transparent), var(--pinion-info))",
+        boxShadow: "0 0 10px -2px var(--pinion-info)",
+      };
+    case "accent":
+      return {
+        backgroundImage: "linear-gradient(90deg, var(--pinion-info), var(--pinion-accent))",
+        boxShadow: "0 0 12px -2px var(--pinion-accent)",
+      };
+    case "peak":
+      return {
+        backgroundImage:
+          "linear-gradient(90deg, var(--pinion-info), var(--pinion-accent) 55%, var(--pinion-accent-2))",
+        boxShadow: "0 0 14px -2px var(--pinion-accent-2)",
+      };
+    case "max":
+      return {
+        backgroundImage:
+          "linear-gradient(90deg, var(--pinion-info), var(--pinion-accent) 46%, var(--pinion-accent-2))",
+        boxShadow: "0 0 18px -2px var(--pinion-accent-2)",
+      };
+  }
+}
+
+function tierKnobClasses(tier: EffortTier): { ring: string; core: string; halo: string } {
+  switch (tier) {
+    case "off":
+      return { ring: "border-fg-subtle", core: "bg-fg-subtle", halo: "ring-fg-subtle/20" };
+    case "cool":
+      return { ring: "border-info", core: "bg-info", halo: "ring-info/25" };
+    case "accent":
+      return { ring: "border-accent", core: "bg-accent", halo: "ring-accent/25" };
+    case "peak":
+      return { ring: "border-accent-2", core: "bg-accent-2", halo: "ring-accent-2/30" };
+    case "max":
+      return {
+        ring: "border-accent-2",
+        core: "bg-accent-2 streaming-dot",
+        halo: "ring-accent-2/35",
+      };
+  }
+}
+
+function tierAmbientBg(tier: EffortTier): string {
+  switch (tier) {
+    case "off":
+      return "transparent";
+    case "cool":
+      return "radial-gradient(240px 90px at 85% 0%, color-mix(in srgb, var(--pinion-info) 12%, transparent), transparent 75%)";
+    case "accent":
+      return "radial-gradient(260px 95px at 85% 0%, color-mix(in srgb, var(--pinion-accent) 14%, transparent), transparent 75%)";
+    case "peak":
+    case "max":
+      return "radial-gradient(280px 110px at 85% 0%, color-mix(in srgb, var(--pinion-accent-2) 18%, transparent), transparent 78%)";
+  }
+}
 
 const rowKey = (m: PiModel) => (m.provider ?? "") + "/" + m.id;
 
+function modelSupportsVision(m: PiModel | null | undefined): boolean {
+  if (!m) return false;
+  if (typeof m.supportsVision === "boolean") return m.supportsVision;
+  return Array.isArray(m.input) && m.input.includes("image");
+}
+
+function modelSupportsPdf(m: PiModel | null | undefined): boolean {
+  if (!m) return false;
+  if (typeof m.supportsPdf === "boolean") return m.supportsPdf;
+  return Array.isArray(m.input) && m.input.includes("pdf");
+}
+
 /**
- * Reasoning-effort slider: the ladder as a track, weakest on the left. It is a
- * real drag bar — press anywhere on the track, drag, or use the arrow keys —
- * because effort is something you sweep through, not a setting you retype.
- * Only the strongest step is decorated: the fill takes the accent gradient and
- * the thumb and label take the accent, so "you are at the ceiling" reads at a
- * glance.
+ * Precision reasoning-effort dial: a spectrum track with flush-aligned fill,
+ * circular jewel knob, clickable step calibration labels, signal-strength bars,
+ * and live scrub tooltip. Supports drag, click, and keyboard arrows.
  */
 function EffortSlider({
   levels,
@@ -62,7 +197,11 @@ function EffortSlider({
   const idx = shown ? levels.indexOf(shown) : -1;
   const at = idx >= 0 ? idx : 0;
   const frac = last > 0 ? at / last : 0;
-  const atMax = shown === "max";
+  const meta = effortMetaOf(levels[at] ?? shown, at, last);
+  const previewIdx = !active && hoverIdx !== null ? hoverIdx : at;
+  const previewMeta = effortMetaOf(levels[previewIdx], previewIdx, last);
+  const knob = tierKnobClasses(meta.tier);
+  const isPeak = meta.tier === "peak" || meta.tier === "max";
 
   const step = (i: number) => {
     const lv = levels[Math.min(last, Math.max(0, i))];
@@ -113,27 +252,49 @@ function EffortSlider({
   };
 
   return (
-    <div>
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[11px] text-fg-subtle">{label}</span>
+    <div
+      className="relative overflow-hidden rounded-2xl p-3.5 transition-all duration-300"
+      style={{ backgroundImage: tierAmbientBg(meta.tier) }}
+    >
+      {/* Header: title + active effort pill with mini rising signal meter */}
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-fg-secondary">
+          <span
+            className={cn(
+              "flex h-5 w-5 items-center justify-center rounded-md border transition-colors duration-200",
+              tierBadgeClass(meta.tier),
+            )}
+          >
+            {isPeak ? <Sparkles size={11} /> : <Brain size={11} />}
+          </span>
+          {label}
+        </span>
+
         <span
+          key={levels[at] ?? shown ?? "default"}
           className={cn(
-            "text-[13px] font-semibold tracking-tight transition-colors",
-            atMax ? "text-accent-2" : "text-fg",
+            "effort-badge-bump inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11.5px] font-semibold tracking-tight transition-colors duration-200",
+            tierBadgeClass(meta.tier),
           )}
         >
-          {thinkingLabel(shown, isZh)}
+          {/* 6-bar rising micro meter */}
+          <span className="inline-flex h-2.5 items-end gap-[1.5px]" aria-hidden="true">
+            {[1, 2, 3, 4, 5, 6].map((n) => (
+              <span
+                key={n}
+                style={{ height: `${3 + n * 1.15}px` }}
+                className={cn(
+                  "w-[2px] rounded-full transition-colors duration-200",
+                  n <= meta.bars ? tierBarColor(meta.tier) : "bg-line-strong/70",
+                )}
+              />
+            ))}
+          </span>
+          <span>{thinkingLabel(shown, isZh)}</span>
         </span>
       </div>
-      {/* The nearer end reads brighter, so the label row doubles as a position cue. */}
-      <div className="mt-1 flex items-center justify-between text-[10px]">
-        <span className={cn("transition-colors", at <= last / 2 ? "text-fg-subtle" : "text-fg-faint")}>
-          {faster}
-        </span>
-        <span className={cn("transition-colors", at >= last / 2 ? "text-fg-subtle" : "text-fg-faint")}>
-          {stronger}
-        </span>
-      </div>
+
+      {/* Interactive precision track */}
       <div
         ref={track}
         role="slider"
@@ -166,57 +327,135 @@ function EffortSlider({
             step(last);
           }
         }}
-        className="group relative mt-1.5 h-7 cursor-grab touch-none select-none rounded-full focus:outline-none focus-visible:ring-1 focus-visible:ring-line-focus active:cursor-grabbing"
+        className="group relative mt-3 h-7 cursor-grab touch-none select-none rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-line-focus/60 active:cursor-grabbing"
       >
-        {/* Channel: a recessed groove, not a line — it should read as something the thumb rides in. */}
-        <div className="absolute inset-x-0 top-1/2 h-2.5 -translate-y-1/2 rounded-full border border-line/60 bg-raised shadow-inner" />
+        {/* Recessed slim groove */}
         <div
-          className={cn(
-            "absolute top-1/2 h-2.5 -translate-y-1/2 rounded-full",
-            !atMax && "bg-fg-muted/60",
-            // No transition while dragging: the fill must not trail the pointer.
-            active
-              ? "transition-none"
-              : "transition-[width] duration-150 ease-out motion-reduce:transition-none",
-          )}
-          style={{
-            left: RAIL_INSET + "px",
-            width: "calc((100% - " + RAIL_INSET * 2 + "px) * " + frac + ")",
-            // Dotted accent gradient for the ceiling step; every other step is
-            // a plain fill. Tokens only — no palette or hex in components.
-            ...(atMax
-              ? {
-                  backgroundImage:
-                    "radial-gradient(circle, var(--color-accent-2) 0.75px, transparent 0.9px), linear-gradient(to right, color-mix(in oklab, var(--color-accent) 30%, transparent), var(--color-accent), var(--color-accent-2))",
-                  backgroundSize: "4px 4px, 100% 100%",
-                  boxShadow:
-                    "0 0 14px color-mix(in oklab, var(--color-accent) 30%, transparent)",
-                }
-              : {}),
-          }}
+          style={{ left: `${RAIL_PAD}px`, right: `${RAIL_PAD}px` }}
+          className="absolute top-1/2 h-[6px] -translate-y-1/2 rounded-full border border-line/90 bg-raised/95 shadow-[inset_0_1px_2px_var(--pinion-shadow-color)]"
         />
-        {levels.map((lv, i) => (
-          <span
-            key={lv}
-            aria-hidden="true"
-            style={{ left: leftAt(i) }}
+
+        {/* Active spectrum beam — flush with groove start, terminating at knob center */}
+        {at > 0 && (
+          <div
             className={cn(
-              "pointer-events-none absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors",
-              i <= at ? "bg-fg/85" : i === hoverIdx ? "bg-fg-muted" : "bg-fg-subtle/60",
+              "pointer-events-none absolute top-1/2 h-[6px] -translate-y-1/2 rounded-full",
+              isPeak && "effort-fill-shimmer",
+              active
+                ? "transition-none"
+                : "transition-[width,box-shadow] duration-200 ease-out motion-reduce:transition-none",
             )}
+            style={{
+              left: `${RAIL_PAD}px`,
+              width: `calc(${RAIL_INSET - RAIL_PAD}px + (100% - ${RAIL_INSET * 2}px) * ${frac})`,
+              ...tierFillStyle(meta.tier),
+            }}
           />
-        ))}
+        )}
+
+        {/* Subtle hover ghost target on the rail */}
+        {!active && hoverIdx !== null && hoverIdx !== at && (
+          <span
+            aria-hidden="true"
+            style={{ left: leftAt(hoverIdx) }}
+            className="pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-accent/45 bg-accent/15 transition-all duration-100"
+          />
+        )}
+
+        {/* Circular precision jewel knob */}
         <span
           aria-hidden="true"
           style={{ left: leftAt(at) }}
           className={cn(
-            "pointer-events-none absolute top-1/2 h-5 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full shadow-md",
-            atMax ? "bg-accent-2 ring-2 ring-accent/40" : "bg-fg ring-1 ring-line-strong/50",
+            "pointer-events-none absolute top-1/2 flex h-[18px] w-[18px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 bg-panel shadow-[0_2px_8px_var(--pinion-shadow-color)]",
+            knob.ring,
             active
-              ? "scale-110 transition-none"
-              : "transition-[left,scale,background-color] duration-150 ease-out group-hover:scale-105 motion-reduce:transition-none",
+              ? cn("scale-[1.16] ring-4 transition-none", knob.halo)
+              : cn(
+                  "transition-[left,transform,border-color,box-shadow] duration-200 ease-out group-hover:scale-110 group-hover:ring-4 motion-reduce:transition-none",
+                  knob.halo,
+                ),
           )}
-        />
+        >
+          <span className={cn("h-1.5 w-1.5 rounded-full transition-colors duration-200", knob.core)} />
+        </span>
+      </div>
+
+      {/* Clickable calibration ticks + short tier labels directly under every notch */}
+      <div className="relative mt-0.5 h-6 select-none">
+        {levels.map((lv, i) => {
+          const itemMeta = effortMetaOf(lv, i, last);
+          const isCurrent = i === at;
+          const isHovered = hoverIdx === i;
+          return (
+            <button
+              key={lv}
+              type="button"
+              tabIndex={-1}
+              onClick={() => step(i)}
+              onMouseEnter={() => setHoverIdx(i)}
+              onMouseLeave={() => setHoverIdx(null)}
+              style={{ left: leftAt(i) }}
+              className="group/tick absolute top-0 flex -translate-x-1/2 flex-col items-center gap-0.5 focus:outline-none"
+            >
+              <span
+                className={cn(
+                  "block rounded-full transition-all duration-150",
+                  isCurrent
+                    ? cn("h-1.5 w-[2px]", tierBarColor(meta.tier))
+                    : i < at
+                      ? "h-1 w-px bg-fg-muted/60"
+                      : isHovered
+                        ? "h-1.5 w-px bg-fg-muted"
+                        : "h-1 w-px bg-line-strong",
+                )}
+              />
+              <span
+                className={cn(
+                  "font-mono text-[9.5px] leading-none tracking-tight transition-colors duration-150",
+                  isCurrent
+                    ? meta.tier === "max" || meta.tier === "peak"
+                      ? "font-bold text-accent-2"
+                      : meta.tier === "accent"
+                        ? "font-bold text-accent"
+                        : meta.tier === "cool"
+                          ? "font-bold text-info"
+                          : "font-semibold text-fg"
+                    : isHovered
+                      ? "font-medium text-fg"
+                      : "text-fg-faint group-hover/tick:text-fg-secondary",
+                )}
+              >
+                {itemMeta.short}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Whisper-clean footer: Faster ← tier description → Stronger */}
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[10px]">
+        <span
+          className={cn(
+            "inline-flex shrink-0 items-center gap-0.5 transition-colors",
+            previewIdx <= last / 2 ? "text-fg-muted" : "text-fg-faint",
+          )}
+        >
+          <Zap size={9.5} />
+          {faster}
+        </span>
+        <span className="min-w-0 truncate text-center text-[10px] text-fg-subtle">
+          {isZh ? previewMeta.hintZh : previewMeta.hintEn}
+        </span>
+        <span
+          className={cn(
+            "inline-flex shrink-0 items-center gap-0.5 transition-colors",
+            previewIdx >= last / 2 ? "text-fg-muted" : "text-fg-faint",
+          )}
+        >
+          {stronger}
+          <Sparkles size={9.5} />
+        </span>
       </div>
     </div>
   );
@@ -250,6 +489,7 @@ export function ModelPicker({
   clearLabel,
   emptyMessage,
   fullWidth = false,
+  prioritizeVision = false,
   className,
 }: {
   models: PiModel[];
@@ -269,6 +509,8 @@ export function ModelPicker({
   /** Shown when the list itself is empty. */
   emptyMessage?: string;
   fullWidth?: boolean;
+  /** Sort vision/PDF-capable models first within each provider group. */
+  prioritizeVision?: boolean;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -287,8 +529,21 @@ export function ModelPicker({
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pickedFor = useRef<string | null>(null);
 
-  // pi reports only the levels the current model maps; the ladder stays whole.
-  const levels = onThinking ? mergeThinkingLevels(thinkingLevels) : [];
+  // Fallback ladder when a model does not carry explicit per-model thinkingLevels.
+  const fallbackLevels = onThinking ? mergeThinkingLevels(thinkingLevels) : [];
+
+  const levelsForModel = (m: PiModel | null | undefined): string[] => {
+    if (!onThinking) return [];
+    if (Array.isArray(m?.thinkingLevels) && m.thinkingLevels.length > 0) {
+      return orderThinkingLevels(m.thinkingLevels);
+    }
+    if (m?.reasoning === false) {
+      return ["off"];
+    }
+    return fallbackLevels;
+  };
+
+  const currentLevels = levelsForModel(current);
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -313,6 +568,15 @@ export function ModelPicker({
     const p = String(m.provider ?? "other");
     if (!byProvider.has(p)) byProvider.set(p, []);
     byProvider.get(p)!.push(m);
+  }
+  if (prioritizeVision) {
+    for (const list of byProvider.values()) {
+      list.sort((a, b) => {
+        const sa = (modelSupportsVision(a) ? 0 : 2) + (modelSupportsPdf(a) ? 0 : 1);
+        const sb = (modelSupportsVision(b) ? 0 : 2) + (modelSupportsPdf(b) ? 0 : 1);
+        return sa - sb;
+      });
+    }
   }
 
   const label = current ? (current.name ?? current.id) : (emptyLabel ?? t("chat.selectModel"));
@@ -356,6 +620,11 @@ export function ModelPicker({
   /** Open the effort panel beside a row; hovering pins nothing, a click does. */
   const showEffort = (m: PiModel, row: HTMLElement | null, pinned = false) => {
     cancelHide();
+    const rowLevels = levelsForModel(m);
+    if (rowLevels.length <= 1 && rowLevels[0] === "off") {
+      setEffort(null);
+      return;
+    }
     const key = rowKey(m);
     if (pickedFor.current !== key) pickedFor.current = null;
     const menu = menuRef.current;
@@ -414,7 +683,18 @@ export function ModelPicker({
         <Bot size={13} className="shrink-0 text-fg-muted" />
         <span className="truncate text-[12.5px] font-medium text-fg">{label}</span>
         {currentThinking && (
-          <span className="hidden shrink-0 text-[10.5px] text-fg-subtle sm:inline">
+          <span
+            className={cn(
+              "hidden shrink-0 rounded-md border px-1.5 py-px text-[10px] font-medium leading-tight sm:inline-flex",
+              tierBadgeClass(
+                effortMetaOf(
+                  currentThinking,
+                  Math.max(0, currentLevels.indexOf(currentThinking)),
+                  Math.max(1, currentLevels.length - 1),
+                ).tier,
+              ),
+            )}
+          >
             {thinkingLabel(currentThinking, isZh)}
           </span>
         )}
@@ -432,7 +712,7 @@ export function ModelPicker({
         <div
           ref={menuRef}
           className={cn(
-            "absolute z-50 w-[min(380px,calc(100vw-2rem))] rounded-2xl border border-line-strong/70 bg-panel shadow-2xl",
+            "panel-pop glass-popover absolute z-50 w-[min(380px,calc(100vw-2rem))] rounded-2xl border",
             // A full-width trigger (Settings) aligns left so the menu stays
             // inside its panel; the composer's narrow pill keeps right-aligning.
             dir === "up"
@@ -463,18 +743,28 @@ export function ModelPicker({
                   const active = current?.id === m.id && current?.provider === m.provider;
                   const key = rowKey(m);
                   const pointed = effort?.key === key;
+                  const isVision = modelSupportsVision(m);
+                  const isPdf = modelSupportsPdf(m);
+                  const rowLevels = levelsForModel(m);
+                  const canAdjustThinking =
+                    Boolean(onThinking) && !(rowLevels.length <= 1 && rowLevels[0] === "off");
                   return (
                     <div
                       key={key}
                       data-row
-                      onMouseEnter={(e) => showEffort(m, e.currentTarget)}
+                      onMouseEnter={(e) => {
+                        if (canAdjustThinking) showEffort(m, e.currentTarget);
+                        else setEffort(null);
+                      }}
                       onMouseLeave={hideEffort}
                       className={cn(
                         "flex items-center gap-1 rounded-lg transition",
                         active || pointed ? "bg-raised" : "hover:bg-raised/60",
+                        prioritizeVision && !isVision && !isPdf && "opacity-60",
                       )}
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           onPick(m);
                           close();
@@ -482,8 +772,26 @@ export function ModelPicker({
                         className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left"
                       >
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[12.5px] text-fg">
-                            {m.name ?? m.id}
+                          <span className="flex items-center gap-1.5">
+                            <span className="truncate text-[12.5px] text-fg">
+                              {m.name ?? m.id}
+                            </span>
+                            {isVision && (
+                              <span
+                                title={isZh ? "支持图片/视觉输入" : "Supports vision input"}
+                                className="shrink-0 rounded border border-accent/25 bg-accent/12 px-1 py-px text-[9.5px] font-medium leading-tight text-accent"
+                              >
+                                {isZh ? "视觉" : "Vision"}
+                              </span>
+                            )}
+                            {isPdf && (
+                              <span
+                                title={isZh ? "支持原生 PDF 输入" : "Supports native PDF input"}
+                                className="shrink-0 rounded border border-warning/25 bg-warning/12 px-1 py-px text-[9.5px] font-medium leading-tight text-warning"
+                              >
+                                PDF
+                              </span>
+                            )}
                           </span>
                           <span className="block truncate font-mono text-[10.5px] text-fg-subtle">
                             {m.id}
@@ -491,7 +799,7 @@ export function ModelPicker({
                           </span>
                         </span>
                       </button>
-                      {onThinking && (
+                      {canAdjustThinking && (
                         <button
                           type="button"
                           aria-label={t("model.effortMenu")}
@@ -501,11 +809,21 @@ export function ModelPicker({
                             if (pointed && effort?.pinned) setEffort(null);
                             else showEffort(m, row, true);
                           }}
-                          className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-fg-subtle transition hover:bg-raised hover:text-fg"
+                          className={cn(
+                            "flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition",
+                            pointed
+                              ? "bg-active/80 text-fg"
+                              : "text-fg-subtle hover:bg-raised hover:text-fg",
+                          )}
                         >
                           {thinkingLabel(currentThinking, isZh)}
-                          <ChevronRight size={12} />
+                          <ChevronRight size={12} className={cn("transition-transform duration-150", pointed && "translate-x-0.5 text-accent")} />
                         </button>
+                      )}
+                      {onThinking && !canAdjustThinking && (
+                        <span className="mr-1 shrink-0 rounded px-1.5 py-0.5 text-[10px] text-fg-faint">
+                          {isZh ? "无思考" : "No think"}
+                        </span>
                       )}
                       {active && <Check size={13} className="mr-2 shrink-0 text-success" />}
                     </div>
@@ -521,20 +839,21 @@ export function ModelPicker({
           </div>
 
           {/* Effort slider for the pointed-at row: "this model, at this effort". */}
-          {effort && onThinking && levels.length > 0 && (
+          {effort && onThinking && levelsForModel(effort.model).length > 0 && (
             <div
               style={{ top: effort.top }}
+              data-glass-glare=""
               onMouseEnter={cancelHide}
               onMouseLeave={hideEffort}
               className={cn(
-                "absolute z-10 w-[256px] rounded-2xl border border-line-strong/70 bg-panel p-3.5 shadow-2xl",
+                "panel-pop glass-popover absolute z-10 w-[296px] overflow-hidden rounded-2xl border",
                 effort.side === "right" && "left-full ml-2",
                 effort.side === "left" && "right-full mr-2",
                 effort.side === "inside" && "right-1",
               )}
             >
               <EffortSlider
-                levels={levels}
+                levels={levelsForModel(effort.model)}
                 current={currentThinking}
                 onChange={(lv) => {
                   const m = effort.model;

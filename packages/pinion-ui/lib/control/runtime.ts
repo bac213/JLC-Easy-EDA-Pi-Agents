@@ -15,6 +15,7 @@ import { messages as messagesTable, sessions as sessionsTable } from "@/lib/db/s
 import { exportTempPath } from "@/lib/export-html";
 import { rewindPiSessionJsonl } from "@/lib/pi/rewind";
 import { ControlError } from "./errors";
+import { enrichModelsWithCapabilities } from "./modelCapabilities";
 import type { MutatingKind } from "./policy";
 import type { RpcResponse } from "@/lib/pi/types";
 import type {
@@ -291,8 +292,10 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
       } catch {
         /* ignore */
       }
+      const rawModels = ((modelsRes.data as { models?: unknown })?.models ??
+        []) as ModelListing["models"];
       return {
-        models: ((modelsRes.data as { models?: unknown })?.models ?? []) as ModelListing["models"],
+        models: enrichModelsWithCapabilities(rawModels),
         state: stateRes.data,
         thinkingLevels,
       };

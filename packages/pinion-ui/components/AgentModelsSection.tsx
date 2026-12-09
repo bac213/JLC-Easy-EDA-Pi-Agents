@@ -1,11 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, RefreshCw, RotateCcw } from "lucide-react";
+import { RotateCcw } from "lucide-react";
 import type { AgentRole, PiModel } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
 import { THINKING_LEVELS, thinkingLabel } from "@/lib/thinking";
+import { ConfigPresetsBar, type ConfigPresetItem } from "./ConfigPresetsBar";
 import { ModelPicker } from "./ModelPicker";
+import { SelectDropdown } from "./SelectDropdown";
 
 interface RoleModelPref {
   provider: string;
@@ -20,6 +22,11 @@ interface AvailableModelOption {
   id: string;
   name: string;
   reasoning?: boolean;
+  input?: string[];
+  supportsVision?: boolean;
+  supportsPdf?: boolean;
+  thinkingLevels?: string[];
+  contextWindow?: number;
 }
 
 const ROLE_META: ReadonlyArray<{
@@ -94,9 +101,27 @@ const THINKING_OPTIONS: ReadonlyArray<{ value: string; zh: string; en: string }>
   })),
 ];
 
+interface AgentRolePresetItem {
+  id: string;
+  name: string;
+  roleModels: RoleModelsMap;
+  updatedAt: number;
+}
+
 interface AgentModelsPayload {
   roleModels?: RoleModelsMap;
   availableModels?: AvailableModelOption[];
+  presets?: AgentRolePresetItem[];
+  activePresetId?: string | null;
+}
+
+function summarizeRoleModels(map: RoleModelsMap): string {
+  const parts: string[] = [];
+  for (const r of ROLE_META) {
+    const p = map[r.id];
+    if (p?.modelId) parts.push(`${r.id}:${p.modelId}`);
+  }
+  return parts.join(" · ");
 }
 
 async function fetchAgentModels(): Promise<AgentModelsPayload | null> {
@@ -117,6 +142,8 @@ export function AgentModelsSection({
 }) {
   const [roleModels, setRoleModels] = useState<RoleModelsMap>({});
   const [availableModels, setAvailableModels] = useState<AvailableModelOption[]>([]);
+  const [presets, setPresets] = useState<AgentRolePresetItem[]>([]);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -127,6 +154,11 @@ export function AgentModelsSection({
         name: m.name,
         provider: m.provider,
         reasoning: m.reasoning,
+        input: m.input,
+        supportsVision: m.supportsVision,
+        supportsPdf: m.supportsPdf,
+        thinkingLevels: m.thinkingLevels,
+        contextWindow: m.contextWindow,
       })),
     [availableModels],
   );
@@ -145,6 +177,8 @@ export function AgentModelsSection({
       if (data) {
         setRoleModels(data.roleModels ?? {});
         setAvailableModels(data.availableModels ?? []);
+        setPresets(data.presets ?? []);
+        setActivePresetId(data.activePresetId ?? null);
       }
     } finally {
       setLoading(false);
@@ -182,11 +216,20 @@ export function AgentModelsSection({
       const res = await fetch("/api/settings/agent-models", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roleModels }),
+        body: JSON.stringify({ roleModels, activePresetId }),
       });
       if (res.ok) {
-        const json = (await res.json()) as { data?: { roleModels?: RoleModelsMap } };
-        setRoleModels(json.data?.roleModels ?? {});
+        const raw = (await res.json()) as {
+          data?: {
+            roleModels?: RoleModelsMap;
+            presets?: AgentRolePresetItem[];
+            activePresetId?: string | null;
+          };
+        };
+        const payload = raw.data;
+        if (payload?.roleModels) setRoleModels(payload.roleModels);
+        if (payload?.presets) setPresets(payload.presets);
+        if (payload && "activePresetId" in payload) setActivePresetId(payload.activePresetId ?? null);
         onFeedback(isZh ? "已保存 Agent 默认模型配置" : "Agent default models saved");
       } else {
         onFeedback(isZh ? "保存失败" : "Save failed");
@@ -196,29 +239,104 @@ export function AgentModelsSection({
     }
   };
 
+  const handleSavePreset = async (name: string) => {
+    const res = await fetch("/api/settings/agent-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "save_preset", name, roleModels }),
+    });
+    if (res.ok) {
+      const raw = (await res.json()) as {
+        data?: {
+          roleModels?: RoleModelsMap;
+          presets?: AgentRolePresetItem[];
+          activePresetId?: string | null;
+        };
+      };
+      const payload = raw.data;
+      if (payload?.roleModels) setRoleModels(payload.roleModels);
+      if (payload?.presets) setPresets(payload.presets);
+      setActivePresetId(payload?.activePresetId ?? null);
+      onFeedback(isZh ? `已保存方案「${name}」` : `Saved profile "${name}"`);
+    }
+  };
+
+  const handleApplyPreset = async (id: string) => {
+    const res = await fetch("/api/settings/agent-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "apply_preset", id }),
+    });
+    if (res.ok) {
+      const raw = (await res.json()) as {
+        data?: {
+          roleModels?: RoleModelsMap;
+          presets?: AgentRolePresetItem[];
+          activePresetId?: string | null;
+          preset?: AgentRolePresetItem;
+        };
+      };
+      const payload = raw.data;
+      if (payload?.roleModels) setRoleModels(payload.roleModels);
+      if (payload?.presets) setPresets(payload.presets);
+      setActivePresetId(payload?.activePresetId ?? null);
+      onFeedback(
+        isZh
+          ? `已切换到方案「${payload?.preset?.name ?? ""}」`
+          : `Switched to "${payload?.preset?.name ?? ""}"`,
+      );
+    }
+  };
+
+  const handleDeletePreset = async (id: string) => {
+    const res = await fetch("/api/settings/agent-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "delete_preset", id }),
+    });
+    if (res.ok) {
+      const raw = (await res.json()) as {
+        data?: { presets?: AgentRolePresetItem[]; activePresetId?: string | null };
+      };
+      setPresets(raw.data?.presets ?? []);
+      setActivePresetId(raw.data?.activePresetId ?? null);
+      onFeedback(isZh ? "已删除配置方案" : "Profile deleted");
+    }
+  };
+
+  const presetItems = useMemo<ConfigPresetItem[]>(
+    () =>
+      presets.map((p) => ({
+        id: p.id,
+        name: p.name,
+        summary: summarizeRoleModels(p.roleModels),
+        updatedAt: p.updatedAt,
+      })),
+    [presets],
+  );
+
   return (
-    <div className="space-y-4 pt-1">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <div className="text-[14px] font-semibold text-fg">
-            {isZh ? "Agent 角色默认模型" : "Agent Role Default Models"}
-          </div>
-          <p className="mt-1 text-[12px] leading-relaxed text-fg-subtle">
-            {isZh
-              ? "为编排、选型、脚本、审计与通用角色分别指定默认模型与思考等级。新建会话或主会话派发子会话时会自动按此配置启动。"
-              : "Assign default models and thinking levels per agent role. Applied automatically on new sessions and dispatched subsessions."}
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => void load()}
-          disabled={loading}
-          className="flex shrink-0 items-center gap-1.5 rounded-lg border border-line-strong px-2.5 py-1.5 text-[11.5px] text-fg-secondary transition hover:bg-raised hover:text-fg disabled:opacity-50"
-        >
-          <RefreshCw size={12} className={cn(loading && "animate-spin")} />
-          {isZh ? "刷新模型列表" : "Refresh"}
-        </button>
-      </div>
+    <div className="space-y-4">
+      <ConfigPresetsBar
+        title={isZh ? "Agent 角色默认模型" : "Agent Role Default Models"}
+        description={
+          isZh
+            ? "为编排、选型、脚本、审计与通用角色分别指定默认模型与思考等级。新建会话或主会话派发子会话时会自动按此配置启动。"
+            : "Assign default models and thinking levels per agent role. Applied automatically on new sessions and dispatched subsessions."
+        }
+        isZh={isZh}
+        saving={saving}
+        onSave={handleSave}
+        onRefresh={load}
+        refreshing={loading}
+        presets={presetItems}
+        activePresetId={activePresetId}
+        onApplyPreset={handleApplyPreset}
+        onSavePreset={handleSavePreset}
+        onDeletePreset={handleDeletePreset}
+        placeholderZh="输入方案名，如 Mistral 视觉 / GLM+DS 省钱"
+        placeholderEn="Profile name, e.g. Mistral + DS"
+      />
 
       <div className="space-y-2.5">
         {ROLE_META.map((role) => {
@@ -232,7 +350,17 @@ export function AgentModelsSection({
           // A configured model that is no longer in the list still shows (and
           // survives a save) instead of silently reverting to the default.
           const currentModel: PiModel | null = matchedPreset
-            ? { id: matchedPreset.id, name: matchedPreset.name, provider: matchedPreset.provider }
+            ? {
+                id: matchedPreset.id,
+                name: matchedPreset.name,
+                provider: matchedPreset.provider,
+                reasoning: matchedPreset.reasoning,
+                input: matchedPreset.input,
+                supportsVision: matchedPreset.supportsVision,
+                supportsPdf: matchedPreset.supportsPdf,
+                thinkingLevels: matchedPreset.thinkingLevels,
+                contextWindow: matchedPreset.contextWindow,
+              }
             : curModelId
               ? {
                   id: curModelId,
@@ -240,6 +368,37 @@ export function AgentModelsSection({
                   provider: curProvider,
                 }
               : null;
+          const modelThinkingLevels = matchedPreset?.thinkingLevels;
+          const noThinkingSupported =
+            Array.isArray(modelThinkingLevels) &&
+            modelThinkingLevels.length === 1 &&
+            modelThinkingLevels[0] === "off";
+          const allowedThinkingOptions =
+            Array.isArray(modelThinkingLevels) && modelThinkingLevels.length > 0
+              ? [
+                  {
+                    value: "",
+                    zh: noThinkingSupported ? "默认（该模型不支持思考）" : "默认思考等级",
+                    en: noThinkingSupported ? "Default (No reasoning)" : "Default thinking",
+                  },
+                  ...modelThinkingLevels.map((lv) => ({
+                    value: lv,
+                    zh: thinkingLabel(lv, true),
+                    en: thinkingLabel(lv, false),
+                  })),
+                ]
+              : THINKING_OPTIONS;
+          const effectiveThinkingOptions =
+            curThinking && !allowedThinkingOptions.some((o) => o.value === curThinking)
+              ? [
+                  ...allowedThinkingOptions,
+                  {
+                    value: curThinking,
+                    zh: `${thinkingLabel(curThinking, true)}（当前模型可能不支持）`,
+                    en: `${thinkingLabel(curThinking, false)} (unsupported?)`,
+                  },
+                ]
+              : allowedThinkingOptions;
           const inheritsParent =
             role.id === "selection" || role.id === "script" || role.id === "audit";
 
@@ -299,27 +458,35 @@ export function AgentModelsSection({
                         : "No models yet — use Refresh above"
                     }
                     onClear={() => updateRole(role.id, { provider: "", modelId: "" })}
-                    onPick={(m) =>
-                      updateRole(role.id, { provider: m.provider ?? "", modelId: m.id })
-                    }
+                    onPick={(m) => {
+                      const nextLevels = m.thinkingLevels;
+                      const keepThinking =
+                        !curThinking ||
+                        !Array.isArray(nextLevels) ||
+                        nextLevels.length === 0 ||
+                        nextLevels.includes(curThinking);
+                      updateRole(role.id, {
+                        provider: m.provider ?? "",
+                        modelId: m.id,
+                        ...(keepThinking ? {} : { thinkingLevel: undefined }),
+                      });
+                    }}
                   />
                 </div>
 
-                {/* Thinking level */}
+                {/* Thinking level (filtered to model's real supported effort levels) */}
                 <div className="sm:col-span-5">
-                  <select
+                  <SelectDropdown
                     value={curThinking}
-                    onChange={(e) =>
-                      updateRole(role.id, { thinkingLevel: e.target.value || undefined })
+                    onChange={(v) =>
+                      updateRole(role.id, { thinkingLevel: v || undefined })
                     }
-                    className="w-full rounded-xl border border-line-strong bg-panel px-2.5 py-1.5 text-[12px] text-fg focus:border-line-focus focus:outline-none"
-                  >
-                    {THINKING_OPTIONS.map((opt) => (
-                      <option key={opt.value || "default"} value={opt.value}>
-                        {isZh ? opt.zh : opt.en}
-                      </option>
-                    ))}
-                  </select>
+                    options={effectiveThinkingOptions.map((opt) => ({
+                      value: opt.value,
+                      label: isZh ? opt.zh : opt.en,
+                    }))}
+                    buttonClassName="text-[12px]"
+                  />
                 </div>
 
               </div>
@@ -332,27 +499,10 @@ export function AgentModelsSection({
         })}
       </div>
 
-      <div className="flex items-center justify-between border-t border-line pt-3">
-        <span className="text-[11.5px] text-fg-subtle">
-          {isZh
-            ? "优先级：手动指定 > 此处角色默认 > 父会话模型 > Pi 全局默认"
-            : "Priority: explicit > role default > parent session > Pi default"}
-        </span>
-        <button
-          type="button"
-          onClick={() => void handleSave()}
-          disabled={saving}
-          className="flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-[12.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-55"
-        >
-          <Check size={14} />
-          {saving
-            ? isZh
-              ? "保存中…"
-              : "Saving…"
-            : isZh
-              ? "保存角色模型配置"
-              : "Save Agent Models"}
-        </button>
+      <div className="border-t border-line pt-2.5 text-[11.5px] text-fg-subtle">
+        {isZh
+          ? "优先级：手动指定 > 此处角色默认 > 父会话模型 > Pi 全局默认"
+          : "Priority: explicit > role default > parent session > Pi default"}
       </div>
     </div>
   );
