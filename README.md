@@ -157,6 +157,27 @@ bun test test/parts-memory-ui.test.ts test/theme.test.ts test/chat-autoscroll.te
 
 ---
 
+## 致谢（Acknowledgements）
+
+本项目的构建离不开以下优秀的开源项目、开放模型与社区生态，特此致谢：
+
+### 核心框架与控制台
+- **[Pi Coding Agent](https://github.com/earendil-works/pi)**（`@earendil-works/pi-coding-agent`, MIT）：提供核心多智能体运行时、JSON-RPC 会话协议、工具扩展与 Skills 体系。
+- **[Pinion](https://github.com/suyashmohan/pinion)**（MIT）：`packages/pinion-ui` 的 Web 控制台基础，提供简洁优雅的本地会话交互与流式渲染底座。
+- **[EasyEDA Pro Extension API](https://pro.lceda.cn/)**（`@jlceda/pro-api-types`）：嘉立创 EDA 专业版提供的扩展 API、CLI 与工程自动化能力。
+
+### 本地 RAG 开放模型与推理引擎
+- **[Google EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2)** & **[onnx-community/embeddinggemma-2-ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX)**（Apache-2.0）：本地默认多语言/代码语义嵌入模型（支持 MRL 弹性截断与模块化纯文本加载）。
+- **[Alibaba-NLP gte-multilingual-reranker-base](https://huggingface.co/Alibaba-NLP/gte-multilingual-reranker-base)** & **[onnx-community/gte-multilingual-reranker-base](https://huggingface.co/onnx-community/gte-multilingual-reranker-base)**（Apache-2.0）：本地默认多语言 Cross-Encoder 重排模型。
+- **[Transformers.js](https://github.com/huggingface/transformers.js)**（`@huggingface/transformers`, Apache-2.0）& **[ONNX Runtime](https://github.com/microsoft/onnxruntime)**（MIT）：让本机零 Python 依赖即可在 Node.js 进程内直接完成本地 ONNX 推理。
+
+### 文档解析、检索与工程基础库
+- **[pdf-reader-mcp](https://www.npmjs.com/package/@sylphx/pdf-reader-mcp)**（MIT）、**[PDF.js](https://github.com/mozilla/pdf.js)**（Apache-2.0）、**[pdf-lib](https://github.com/Hopding/pdf-lib)**（MIT）、**[@napi-rs/canvas](https://github.com/Brooooooklyn/canvas)**（MIT）：支撑器件数据手册的按页精读、原生 PDF 切片与白底高清渲染。
+- **[open-websearch](https://www.npmjs.com/package/open-websearch)** & **[models.dev](https://models.dev/)**：支撑多引擎免 Key 联网检索与实时模型目录/多模态能力同步。
+- **[Next.js](https://nextjs.org/)**、**[Bun](https://bun.sh/)**、**[Node.js (`node:sqlite`)](https://nodejs.org/)**、**[Drizzle ORM](https://orm.drizzle.team/)**、**[Zod](https://zod.dev/)**、**[Tailwind CSS](https://tailwindcss.com/)**、**[Lucide](https://lucide.dev/)**：构成全栈运行时、校验与界面基础设施。
+
+---
+
 ## 文档与开源协议
 
 - 详细系统架构请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
