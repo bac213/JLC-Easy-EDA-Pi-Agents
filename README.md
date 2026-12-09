@@ -1,4 +1,4 @@
-# EDA Pi Agent
+# JLC(Easy) EDA-Pi Agents
 
 > **面向嘉立创 EDA 专业版（EasyEDA Pro）的多智能体 AI 硬件开发平台**
 >
