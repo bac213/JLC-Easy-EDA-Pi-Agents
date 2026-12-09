@@ -9,11 +9,15 @@ out/
 .vite/
 coverage/
 release/
+.release-verify/
+tmp/
 *.eext
 *.tsbuildinfo
 
 # Local runtime state & databases
 .eda-agent/
+packages/pinion-ui/data/*
+!packages/pinion-ui/data/.gitkeep
 *.db
 *.db-shm
 *.db-wal
