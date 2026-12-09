@@ -1624,3 +1624,129 @@ test('eda_sch_connect marks no_connect pins via SCH_SourcePin.setNoConnect AND a
   assert.ok(!issues.some((i) => i.code === 'I001' && i.refs.includes('D1')), 'TVS D1 anode on GND must be exempt');
   assert.ok(issues.some((i) => i.code === 'I002' && i.net === 'VDD_3V3'));
 });
+
+test('renameSchematicPageVerified polls patiently when waitForReady returns true before cloud tree propagates new name', async () => {
+  let modifyCalls = 0;
+  let readPolls = 0;
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Project.waitForReady') return true;
+      if (method === 'dmt_Schematic.modifySchematicPageName') {
+        modifyCalls++;
+        return true; // EasyEDA Pro accepted rename immediately
+      }
+      if (method === 'dmt_Schematic.getSchematicPageInfo') {
+        readPolls++;
+        // First 2 reads still return stale "P4" (simulating ~467ms cloud tree sync); 3rd read reflects new name!
+        return { uuid: args[0], name: readPolls >= 3 ? 'P2_Battery_Path' : 'P4' };
+      }
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [{ uuid: 'pg-p4', name: readPolls >= 3 ? 'P2_Battery_Path' : 'P4' }];
+      }
+      return true;
+    },
+  };
+  const res = await renameSchematicPageVerified(mockBridge, 'pg-p4', 'P2_Battery_Path');
+  assert.equal(res.ok, true);
+  assert.equal(res.actualName, 'P2_Battery_Path');
+  assert.equal(modifyCalls, 1, 'must NOT re-blast modifySchematicPageName while waiting for async propagation');
+  assert.ok(readPolls >= 3);
+});
+
+test('auditSchematic avoids false sheet_overflow when all clusters fit inside sheet with zero overlaps, and allows top-edge IC GND escape', async () => {
+  // Two non-overlapping spacious clusters inside A4 drawable area [25..1145, 25..800] + a top-edge GND flag at rot=180
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [{ uuid: 'pg2', name: 'P2_Battery_Path', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } }];
+      }
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg2', name: 'P2_Battery_Path', titleBlockData: { Symbol: { value: 'Drawing-Symbol_A4' } } };
+      }
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { uuid: 'pg2' };
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [
+          { primitiveId: 'cU1', componentType: 'part', designator: 'U1', x: 250, y: 550, rotation: 0 },
+          { primitiveId: 'cU2', componentType: 'part', designator: 'U2', x: 820, y: 550, rotation: 0 },
+          // Top-edge IC GND escape pointing up at (320, 630) rot=180 (not on top of a 2-pin vertical passive!)
+          { primitiveId: 'fTopGnd', componentType: 'netflag', net: 'GND', x: 320, y: 630, rotation: 180 },
+        ];
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        if (args[0] === 'cU1') {
+          return [
+            { pinNumber: '1', pinName: 'GND', x: 290, y: 570, rotation: 0 },
+            { pinNumber: '2', pinName: 'IN', x: 290, y: 550, rotation: 0 },
+            { pinNumber: '3', pinName: 'OUT', x: 290, y: 530, rotation: 0 },
+          ];
+        }
+        return [
+          { pinNumber: '1', pinName: 'A', x: 780, y: 570, rotation: 180 },
+          { pinNumber: '2', pinName: 'B', x: 780, y: 550, rotation: 180 },
+          { pinNumber: '3', pinName: 'C', x: 780, y: 530, rotation: 180 },
+        ];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') {
+        return [{ primitiveId: 'w1', net: 'GND', line: [290, 570, 320, 570, 320, 570, 320, 630] }];
+      }
+      if (
+        method === 'sch_PrimitiveRectangle.getAll' ||
+        method === 'sch_PrimitiveText.getAll' ||
+        method === 'sch_PrimitivePolygon.getAll' ||
+        method === 'sch_PrimitiveAttribute.getAll'
+      ) {
+        return [];
+      }
+      if (method === 'sch_Netlist.getNetlist') return JSON.stringify({});
+      return true;
+    },
+  };
+  const aud = await auditSchematic(mockBridge, {
+    scope: 'page',
+    page: 'P2_Battery_Path',
+    compare_blueprints: false,
+    run_drc: false,
+  });
+  assert.equal(aud.ok, true);
+  assert.equal(aud.summary.sheet_overflow, false, 'spacious in-sheet page must NOT falsely report sheet_overflow');
+  assert.ok(
+    !(aud.pages[0].geometry.style_warnings ?? []).some((w) => w.includes('朝上倒置')),
+    `top-edge IC GND escape should not trigger false upside-down warning, got ${JSON.stringify(aud.pages[0].geometry.style_warnings)}`,
+  );
+});
+
+test('ensureOrCreateSchematicPage falls back cleanly to real blank page when EasyEDA rejects rename (ret=false)', async () => {
+  let openCalls = 0;
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Project.waitForReady') return true;
+      if (method === 'dmt_EditorControl.openDocument') {
+        openCalls++;
+        return 'tab-p1';
+      }
+      if (method === 'dmt_EditorControl.waitForDocumentReady') return true;
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { uuid: 'pg-blank-p1' };
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [
+          { uuid: 'pg-p1-power', name: 'P1_Power_USB', parentSchematicUuid: 'sch-1' },
+          { uuid: 'pg-blank-p1', name: 'P1', parentSchematicUuid: 'sch-1' },
+        ];
+      }
+      if (method === 'dmt_Schematic.getSchematicPageInfo') {
+        return { uuid: args[0], name: args[0] === 'pg-blank-p1' ? 'P1' : 'P1_Power_USB' };
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') return [];
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      if (method === 'dmt_Schematic.modifySchematicPageName') return false;
+      return true;
+    },
+  };
+  const res = await ensureOrCreateSchematicPage(mockBridge, 'P2_Breath_Clock');
+  assert.equal(res.ok, true, 'must gracefully fall back to existing blank page instead of deadlocking dispatch');
+  assert.equal(res.action, 'reused_blank_unrenamed');
+  assert.equal(res.pageName, 'P1');
+  assert.equal(res.pageUuid, 'pg-blank-p1');
+  assert.equal(res.requestedName, 'P2_Breath_Clock');
+  assert.ok(res.renameWarning && res.renameWarning.includes('ret=false'));
+  assert.ok(openCalls >= 1, 'should attempt openDocument before retrying rejected rename');
+});

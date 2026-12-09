@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 import {
   detectImageMimeTypeStrict,
   extractPageImageFromBuffer,
   extractZipEntries,
+  flattenPngAlphaToWhite,
   renderSchematicPage,
 } from '../dist/tools/edaInspectService.js';
 
@@ -167,4 +168,69 @@ test('renderSchematicPage extracts target page PNG from multi-page EasyEDA Pro Z
   const decodedBuf = Buffer.from(res.base64, 'base64');
   assert.equal(detectImageMimeTypeStrict(decodedBuf), 'image/png');
   assert.deepEqual(decodedBuf, pngPower);
+});
+
+test('flattenPngAlphaToWhite composites transparent RGBA renderRegion PNG onto white RGB so black pin labels stay crisp', () => {
+  // Build a real valid 3x1 RGBA PNG:
+  // px0 = transparent (0,0,0,0) -> must become pure white (255,255,255)
+  // px1 = opaque black pin text (0,0,0,255) -> must remain pure black (0,0,0)
+  // px2 = opaque green wire (0,136,0,255) -> must remain (0,136,0)
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (b) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 4, 'ascii');
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+    return out;
+  };
+
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(3, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6; // RGBA
+  const scanline = Buffer.from([
+    0, // filter None
+    0, 0, 0, 0,       // px0: transparent background
+    0, 0, 0, 255,     // px1: black pin label
+    0, 136, 0, 255,   // px2: green wire
+  ]);
+  const rgbaPng = Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(scanline)), chunk('IEND', Buffer.alloc(0))]);
+
+  const flat = flattenPngAlphaToWhite(rgbaPng);
+  assert.equal(detectImageMimeTypeStrict(flat), 'image/png');
+  assert.equal(flat.readUInt32BE(16), 3);
+  assert.equal(flat.readUInt32BE(20), 1);
+  assert.equal(flat[24], 8);
+  assert.equal(flat[25], 2, 'flattened output should be opaque RGB colorType=2');
+
+  // Decode IDAT of flattened PNG and unfilter Sub row
+  let pos = 8;
+  const idats = [];
+  while (pos < flat.length) {
+    const len = flat.readUInt32BE(pos);
+    const type = flat.subarray(pos + 4, pos + 8).toString('ascii');
+    if (type === 'IDAT') idats.push(flat.subarray(pos + 8, pos + 8 + len));
+    if (type === 'IEND') break;
+    pos += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idats));
+  assert.equal(raw[0], 1, 'uses Sub filter');
+  const rgb = Buffer.alloc(9);
+  for (let i = 0; i < 9; i++) {
+    rgb[i] = (raw[1 + i] + (i >= 3 ? rgb[i - 3] : 0)) & 0xff;
+  }
+  assert.deepEqual(Array.from(rgb), [255, 255, 255, 0, 0, 0, 0, 136, 0]);
 });

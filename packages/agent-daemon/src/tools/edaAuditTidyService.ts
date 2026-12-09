@@ -1914,7 +1914,18 @@ function inspectPageGeometry(
       styleWarnings.push(`电源旗标 ${fp.net} (${fp.primitiveId}) 在 (${fp.x},${fp.y}) 朝下倒置，建议遵守「上正下负」`);
     }
     if ((powerKind === 'GND' || powerKind === 'AGND' || powerKind === 'PGND') && fp.rotation === 180) {
-      styleWarnings.push(`地旗标 ${fp.net} (${fp.primitiveId}) 在 (${fp.x},${fp.y}) 朝上倒置，建议遵守「上正下负」`);
+      // Only warn when an upside-down GND sits directly on top of a 2-pin vertical passive/diode;
+      // top-boundary horizontal GND escapes into open space above multi-pin ICs/connectors (e.g. J1.A1B12, U1.9) are clean!
+      const onTwoPinVerticalTop = page.obstacles.some(
+        (obs) =>
+          obs.pinCount === 2 &&
+          Math.abs(obs.x - fp.x) <= 5 &&
+          fp.y > obs.fullBBox.maxY - 2 &&
+          fp.y - obs.fullBBox.maxY <= 45,
+      );
+      if (onTwoPinVerticalTop) {
+        styleWarnings.push(`地旗标 ${fp.net} (${fp.primitiveId}) 在 (${fp.x},${fp.y}) 朝上倒置在 2-pin 器件上方，建议改为下挂朝下`);
+      }
     }
   }
   for (const w of page.wires) {
@@ -1937,12 +1948,23 @@ function inspectPageGeometry(
     styleWarnings.push(`以下模块尚无外框与说明标注: ${unframedClusters.join(', ')}`);
   }
 
-  // Check if current sheet fits all clusters comfortably
-  const reflowPreview = planHomingAndReflow(
-    discovery.clusters.map((c) => ({ id: c.id, title: c.title, contentBBox: c.contentBBox })),
-    page.safeArea,
-    { mode: 'reflow', moduleGap: 110 },
-  );
+  // Check if current sheet fits all clusters comfortably.
+  // If every cluster already sits cleanly inside the sheet with zero overlaps, do NOT falsely report
+  // sheet_overflow=true from a hypothetical wide-gap reflow preview!
+  const needsReflowCheck =
+    outOfSheetClusters.length > 0 ||
+    clusterSpacingIssues.some((s) => s.severity === 'overlap');
+  const reflowPreview: {
+    sheet_overflow: boolean;
+    suggested_sheet_size?: string;
+    suggested_split_clusters?: string[];
+  } = needsReflowCheck
+    ? planHomingAndReflow(
+        discovery.clusters.map((c) => ({ id: c.id, title: c.title, contentBBox: c.contentBBox })),
+        page.safeArea,
+        { mode: 'reflow', moduleGap: 110 },
+      )
+    : { sheet_overflow: false };
 
   return {
     sheet_size: page.safeArea.page_size ?? 'UNKNOWN',
@@ -3050,7 +3072,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
 
         const sh = totalShift.get(cl.id)!;
         const afterContent = shiftBBox(cl.contentBBox, sh.dx, sh.dy);
-        const pad = 35;
+        const pad = 45;
         let rx = snapGrid(afterContent.minX - pad, 10);
         let ry = snapGrid(afterContent.maxY + pad, 10);
         let rw = Math.max(80, snapGrid(afterContent.maxX - afterContent.minX + pad * 2, 10));

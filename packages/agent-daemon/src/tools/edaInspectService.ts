@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { inflateRawSync } from 'node:zlib';
+import { deflateSync, inflateRawSync, inflateSync } from 'node:zlib';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import { computeSheetSafeAreaLive, getSymbolGeometry, type BBox } from './edaGeometry.js';
 
@@ -546,8 +546,57 @@ export async function waitForSchematicDocsConsistent(
 }
 
 /**
- * Rename a schematic page with DMT_Project.waitForReady barriers, boolean result check,
- * and read-back verification (fixes EasyEDA Pro's async project tree swallowing immediate renames).
+ * Wait until a newly created schematic page actually appears in EasyEDA Pro's async project tree.
+ * Empirically on v4.1.126 cloud/team projects, `dmt_Project.waitForReady()` returns `true` immediately
+ * even before a newly created page or rename propagates into `getSchematicPageInfo` (~450-1500ms).
+ */
+export async function waitForSchematicPageInTree(
+  bridge: EdaBridge,
+  pageUuid: string,
+  maxWaitMs = 3500,
+): Promise<{ found: boolean; name?: string }> {
+  if (!pageUuid) return { found: false };
+  const deadline = Date.now() + maxWaitMs;
+  let lastName = '';
+  while (Date.now() <= deadline) {
+    try {
+      const info = (await bridge.callEda('dmt_Schematic.getSchematicPageInfo', [pageUuid], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (info && typeof info === 'object' && str(info.uuid)) {
+        lastName = str(info.name);
+        return { found: true, name: lastName || undefined };
+      }
+    } catch {
+      // Fallback to getAllSchematicPagesInfo
+    }
+    try {
+      const all = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 5000)) as
+        | Array<Record<string, unknown>>
+        | undefined;
+      if (Array.isArray(all)) {
+        const hit = all.find((p) => str(p.uuid) === pageUuid);
+        if (hit) {
+          lastName = str(hit.name);
+          return { found: true, name: lastName || undefined };
+        }
+      } else {
+        // Legacy mock doesn't return array
+        return { found: true };
+      }
+    } catch {
+      return { found: true };
+    }
+    if (Date.now() + 250 > deadline) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return { found: false, name: lastName || undefined };
+}
+
+/**
+ * Rename a schematic page with async tree registration check, boolean/exception diagnostics,
+ * and patient read-back polling (fixes EasyEDA Pro's ~450-1500ms async project-tree propagation
+ * where `waitForReady()` returns `true` immediately while `getSchematicPageInfo` still holds the old name).
  */
 export async function renameSchematicPageVerified(
   bridge: EdaBridge,
@@ -559,7 +608,41 @@ export async function renameSchematicPageVerified(
     return { ok: false, error: 'renameSchematicPageVerified 需要非空 pageUuid 与 desiredName' };
   }
 
+  const readCurrentName = async (): Promise<{
+    known: boolean;
+    exists: boolean;
+    name: string;
+  }> => {
+    try {
+      const info = (await bridge.callEda('dmt_Schematic.getSchematicPageInfo', [pageUuid], 5000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (info && typeof info === 'object' && str(info.name)) {
+        return { known: true, exists: true, name: str(info.name) };
+      }
+    } catch {
+      // Fall back to getAllSchematicPagesInfo
+    }
+    try {
+      const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000)) as
+        | Array<Record<string, unknown>>
+        | undefined;
+      if (Array.isArray(rawPages)) {
+        const found = rawPages.find((p) => str(p.uuid) === pageUuid);
+        if (found) {
+          return { known: true, exists: true, name: str(found.name) };
+        }
+        return { known: true, exists: false, name: '' };
+      }
+    } catch {
+      // Ignore read errors on minimal mocks
+    }
+    return { known: false, exists: false, name: '' };
+  };
+
   let lastActualName = '';
+  let lastApiDetail = '';
+
   for (let attempt = 0; attempt < 3; attempt++) {
     await waitForProjectTreeReady(bridge, 8000);
     let renameOk = false;
@@ -569,43 +652,50 @@ export async function renameSchematicPageVerified(
         [pageUuid, desired],
         8000,
       );
+      lastApiDetail = `ret=${String(res)}`;
       // Treat undefined as legacy/mock success; explicit false means rename was rejected!
       renameOk = res !== false;
-    } catch {
+    } catch (err) {
       renameOk = false;
+      lastApiDetail = `err=${err instanceof Error ? err.message : String(err)}`;
     }
 
     await waitForProjectTreeReady(bridge, 8000);
 
-    try {
-      const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000)) as
-        | Array<Record<string, unknown>>
-        | undefined;
-      if (Array.isArray(rawPages)) {
-        const found = rawPages.find((p) => str(p.uuid) === pageUuid);
-        if (found) {
-          lastActualName = str(found.name);
-          if (lastActualName.toLowerCase() === desired.toLowerCase()) {
-            return { ok: true, actualName: lastActualName };
-          }
-        } else if (renameOk) {
-          // Mock doesn't update page list after create/rename
-          return { ok: true, actualName: desired };
-        }
-      } else if (renameOk) {
-        return { ok: true, actualName: desired };
+    // When EasyEDA Pro accepted the rename (`res !== false`), poll patiently for up to 2.75s
+    // (empirically takes ~450-1200ms on cloud/team projects) before retrying the write!
+    const maxPolls = renameOk ? 11 : 1;
+    for (let poll = 0; poll < maxPolls; poll++) {
+      const snap = await readCurrentName();
+      if (!snap.known || !snap.exists) {
+        if (renameOk) return { ok: true, actualName: desired };
+        break;
       }
-    } catch {
-      if (renameOk) return { ok: true, actualName: desired };
+      lastActualName = snap.name;
+      if (lastActualName.toLowerCase() === desired.toLowerCase()) {
+        return { ok: true, actualName: lastActualName };
+      }
+      if (poll + 1 < maxPolls) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
 
-    await new Promise((r) => setTimeout(r, 250));
+    if (attempt < 2) {
+      if (!renameOk) {
+        // EasyEDA Pro may reject modifySchematicPageName when the target page tab is not yet active/open
+        await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
+        await bridge
+          .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 5000], 6000)
+          .catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
   }
 
   return {
     ok: false,
     actualName: lastActualName || undefined,
-    error: `重命名原理图页失败：期望 "${desired}"，工程树回读仍为 "${lastActualName || '未知'}"（pageUuid=${pageUuid}）`,
+    error: `重命名原理图页失败：期望 "${desired}"，工程树回读仍为 "${lastActualName || '未知'}"（pageUuid=${pageUuid}${lastApiDetail ? `, ${lastApiDetail}` : ''}）`,
   };
 }
 
@@ -620,9 +710,11 @@ export async function ensureOrCreateSchematicPage(
   targetPage: string,
 ): Promise<{
   ok: boolean;
-  action?: 'reused' | 'renamed_blank' | 'created';
+  action?: 'reused' | 'renamed_blank' | 'created' | 'reused_blank_unrenamed' | 'created_unrenamed';
   pageName?: string;
   pageUuid?: string;
+  requestedName?: string;
+  renameWarning?: string;
   error?: string;
 }> {
   const desired = targetPage.trim();
@@ -670,10 +762,18 @@ export async function ensureOrCreateSchematicPage(
       wRes.status === 'fulfilled' && Array.isArray(wRes.value) ? wRes.value.length : 1;
     if (partCount === 0 && wireCount === 0) {
       const renamed = await renameSchematicPageVerified(bridge, candUuid, desired);
-      if (!renamed.ok) {
-        return { ok: false, error: renamed.error ?? `复用空白页改名失败: ${desired}` };
-      }
       clearNetlistCache();
+      if (!renamed.ok) {
+        const fallbackName = renamed.actualName || str(blankCandidate.name) || 'P1';
+        return {
+          ok: true,
+          action: 'reused_blank_unrenamed',
+          pageName: fallbackName,
+          pageUuid: candUuid,
+          requestedName: desired,
+          renameWarning: renamed.error ?? `空白页重命名为 "${desired}" 失败，已回退绑定真实存在的空白页 "${fallbackName}"`,
+        };
+      }
       return {
         ok: true,
         action: 'renamed_blank',
@@ -712,16 +812,28 @@ export async function ensureOrCreateSchematicPage(
   if (!newPageUuid) {
     return { ok: false, error: 'dmt_Schematic.createSchematicPage 未返回新页 UUID' };
   }
-  const renamed = await renameSchematicPageVerified(bridge, newPageUuid, desired);
-  if (!renamed.ok) {
-    return { ok: false, pageUuid: newPageUuid, error: renamed.error };
-  }
+  // Wait for the newly created page to settle in the project tree & editor tab BEFORE renaming
+  // (avoids EasyEDA Pro async tree clobbering immediate renames right after createSchematicPage)
+  await waitForSchematicPageInTree(bridge, newPageUuid, 3500);
   await bridge.callEda('dmt_EditorControl.openDocument', [newPageUuid], 10000).catch(() => {});
   await bridge
     .callEda('dmt_EditorControl.waitForDocumentReady', [newPageUuid, 8000], 9000)
     .catch(() => {});
-  await new Promise((r) => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 350));
+
+  const renamed = await renameSchematicPageVerified(bridge, newPageUuid, desired);
   clearNetlistCache();
+  if (!renamed.ok) {
+    const fallbackName = renamed.actualName || newPageUuid;
+    return {
+      ok: true,
+      action: 'created_unrenamed',
+      pageName: fallbackName,
+      pageUuid: newPageUuid,
+      requestedName: desired,
+      renameWarning: renamed.error ?? `新建页重命名为 "${desired}" 失败，已回退绑定真实存在的新建页 "${fallbackName}"`,
+    };
+  }
 
   return {
     ok: true,
@@ -1895,6 +2007,223 @@ export function extractPageImageFromBuffer(
   };
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+let pngCrcTable: Uint32Array | null = null;
+
+function computePngCrc32(buf: Buffer): number {
+  if (!pngCrcTable) {
+    pngCrcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      pngCrcTable[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = pngCrcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const chunk = Buffer.allocUnsafe(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  chunk.write(type, 4, 4, 'ascii');
+  data.copy(chunk, 8);
+  const crc = computePngCrc32(chunk.subarray(4, 8 + data.length));
+  chunk.writeUInt32BE(crc, 8 + data.length);
+  return chunk;
+}
+
+/**
+ * Flatten a transparent RGBA / Gray+Alpha PNG (such as EasyEDA Pro's `SCH_Document.renderRegion` output,
+ * which renders black pin names & numbers onto an alpha=0 transparent canvas!) over pure white (#FFFFFF)
+ * and re-encode as opaque 8-bit RGB PNG so black pin labels never vanish in dark UI boxes or vision encoders.
+ * Fast zero-dependency implementation; returns `pngBuf` unchanged if already opaque or non-standard.
+ */
+export function flattenPngAlphaToWhite(pngBuf: Buffer): Buffer {
+  try {
+    if (pngBuf.length < 33 || !pngBuf.subarray(0, 8).equals(PNG_SIGNATURE)) return pngBuf;
+    if (pngBuf.subarray(12, 16).toString('ascii') !== 'IHDR') return pngBuf;
+    const width = pngBuf.readUInt32BE(16);
+    const height = pngBuf.readUInt32BE(20);
+    const bitDepth = pngBuf[24];
+    const colorType = pngBuf[25];
+    const compression = pngBuf[26];
+    const filterMethod = pngBuf[27];
+    const interlace = pngBuf[28];
+
+    // Only transform standard non-interlaced 8-bit RGBA (6) or Gray+Alpha (4)
+    if (
+      bitDepth !== 8 ||
+      (colorType !== 6 && colorType !== 4) ||
+      compression !== 0 ||
+      filterMethod !== 0 ||
+      interlace !== 0 ||
+      width <= 0 ||
+      height <= 0 ||
+      width * height > 25_000_000
+    ) {
+      return pngBuf;
+    }
+
+    const idatChunks: Buffer[] = [];
+    let pos = 8;
+    while (pos + 12 <= pngBuf.length) {
+      const len = pngBuf.readUInt32BE(pos);
+      const type = pngBuf.subarray(pos + 4, pos + 8).toString('ascii');
+      const dataStart = pos + 8;
+      const dataEnd = dataStart + len;
+      if (dataEnd + 4 > pngBuf.length) return pngBuf;
+      if (type === 'IDAT') idatChunks.push(pngBuf.subarray(dataStart, dataEnd));
+      if (type === 'IEND') break;
+      pos = dataEnd + 4;
+    }
+    if (idatChunks.length === 0) return pngBuf;
+
+    const srcBpp = colorType === 6 ? 4 : 2;
+    const srcRowBytes = width * srcBpp;
+    const srcStride = 1 + srcRowBytes;
+    const raw = inflateSync(Buffer.concat(idatChunks));
+    if (raw.length < height * srcStride) return pngBuf;
+
+    // Unfilter scanlines and composite over pure white (255, 255, 255) into Sub-filtered RGB rows
+    const prevRow = Buffer.alloc(srcRowBytes);
+    const curRow = Buffer.alloc(srcRowBytes);
+    const dstRowBytes = width * 3;
+    const dstStride = 1 + dstRowBytes;
+    const filteredRgb = Buffer.allocUnsafe(height * dstStride);
+    let sawTransparency = false;
+
+    for (let y = 0; y < height; y++) {
+      const filterType = raw[y * srcStride];
+      const inOff = y * srcStride + 1;
+
+      if (filterType === 0) {
+        raw.copy(curRow, 0, inOff, inOff + srcRowBytes);
+      } else if (filterType === 1) {
+        for (let i = 0; i < srcRowBytes; i++) {
+          const left = i >= srcBpp ? curRow[i - srcBpp] : 0;
+          curRow[i] = (raw[inOff + i] + left) & 0xff;
+        }
+      } else if (filterType === 2) {
+        for (let i = 0; i < srcRowBytes; i++) {
+          curRow[i] = (raw[inOff + i] + prevRow[i]) & 0xff;
+        }
+      } else if (filterType === 3) {
+        for (let i = 0; i < srcRowBytes; i++) {
+          const left = i >= srcBpp ? curRow[i - srcBpp] : 0;
+          curRow[i] = (raw[inOff + i] + ((left + prevRow[i]) >> 1)) & 0xff;
+        }
+      } else if (filterType === 4) {
+        for (let i = 0; i < srcRowBytes; i++) {
+          const a = i >= srcBpp ? curRow[i - srcBpp] : 0;
+          const b = prevRow[i];
+          const c = i >= srcBpp ? prevRow[i - srcBpp] : 0;
+          const p = a + b - c;
+          const pa = Math.abs(p - a);
+          const pb = Math.abs(p - b);
+          const pc = Math.abs(p - c);
+          const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+          curRow[i] = (raw[inOff + i] + pr) & 0xff;
+        }
+      } else {
+        return pngBuf;
+      }
+
+      // Composite onto white and apply PNG Sub filter (filter=1) for compact encoding
+      const outBase = y * dstStride;
+      filteredRgb[outBase] = 1; // Sub filter
+      let prevR = 0;
+      let prevG = 0;
+      let prevB = 0;
+
+      if (colorType === 6) {
+        for (let x = 0; x < width; x++) {
+          const si = x * 4;
+          const a = curRow[si + 3];
+          let r: number;
+          let g: number;
+          let b: number;
+          if (a === 255) {
+            r = curRow[si];
+            g = curRow[si + 1];
+            b = curRow[si + 2];
+          } else if (a === 0) {
+            sawTransparency = true;
+            r = 255;
+            g = 255;
+            b = 255;
+          } else {
+            sawTransparency = true;
+            const inv = 255 - a;
+            r = ((curRow[si] * a + 255 * inv + 127) / 255) | 0;
+            g = ((curRow[si + 1] * a + 255 * inv + 127) / 255) | 0;
+            b = ((curRow[si + 2] * a + 255 * inv + 127) / 255) | 0;
+          }
+          const di = outBase + 1 + x * 3;
+          filteredRgb[di] = (r - prevR) & 0xff;
+          filteredRgb[di + 1] = (g - prevG) & 0xff;
+          filteredRgb[di + 2] = (b - prevB) & 0xff;
+          prevR = r;
+          prevG = g;
+          prevB = b;
+        }
+      } else {
+        for (let x = 0; x < width; x++) {
+          const si = x * 2;
+          const gray = curRow[si];
+          const a = curRow[si + 1];
+          let v: number;
+          if (a === 255) {
+            v = gray;
+          } else if (a === 0) {
+            sawTransparency = true;
+            v = 255;
+          } else {
+            sawTransparency = true;
+            v = ((gray * a + 255 * (255 - a) + 127) / 255) | 0;
+          }
+          const di = outBase + 1 + x * 3;
+          filteredRgb[di] = (v - prevR) & 0xff;
+          filteredRgb[di + 1] = (v - prevG) & 0xff;
+          filteredRgb[di + 2] = (v - prevB) & 0xff;
+          prevR = v;
+          prevG = v;
+          prevB = v;
+        }
+      }
+
+      curRow.copy(prevRow);
+    }
+
+    // If completely opaque already, keep original bytes untouched
+    if (!sawTransparency) return pngBuf;
+
+    const ihdr = Buffer.allocUnsafe(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; // bitDepth
+    ihdr[9] = 2; // colorType = RGB (opaque)
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+
+    const compressed = deflateSync(filteredRgb, { level: 6 });
+    return Buffer.concat([
+      PNG_SIGNATURE,
+      makePngChunk('IHDR', ihdr),
+      makePngChunk('IDAT', compressed),
+      makePngChunk('IEND', Buffer.alloc(0)),
+    ]);
+  } catch {
+    return pngBuf;
+  }
+}
+
 export async function renderSchematicPage(
   bridge: EdaBridge,
   options: {
@@ -2035,8 +2364,9 @@ export async function renderSchematicPage(
             typeof candidateBlob.base64 === 'string' &&
             candidateBlob.base64.length > 64
           ) {
-            const buf = Buffer.from(candidateBlob.base64, 'base64');
+            const rawBuf = Buffer.from(candidateBlob.base64, 'base64');
             const mimeType = candidateBlob.mimeType || 'image/png';
+            const buf = mimeType === 'image/png' ? flattenPngAlphaToWhite(rawBuf) : rawBuf;
             const ext = mimeType.includes('svg') ? 'svg' : mimeType.includes('jpeg') ? 'jpg' : 'png';
             let localPath: string | undefined;
             if (options.cwd && options.cwd.trim()) {
@@ -2142,7 +2472,8 @@ export async function renderSchematicPage(
       };
     }
 
-    const { buf, mimeType, extractedFromZip, zipEntry } = decoded.extracted;
+    const { buf: extractedBuf, mimeType, extractedFromZip, zipEntry } = decoded.extracted;
+    const buf = mimeType === 'image/png' ? flattenPngAlphaToWhite(extractedBuf) : extractedBuf;
     const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
 
     let localPath: string | undefined;

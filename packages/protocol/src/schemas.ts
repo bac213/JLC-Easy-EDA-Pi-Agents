@@ -114,6 +114,18 @@ const coerceOptionalString = z.preprocess((val) => {
   return val;
 }, z.string().optional());
 
+const coerceOptionalCanvasRegion = z.preprocess((val) => {
+  if (val == null) return undefined;
+  if (typeof val === 'string' && !val.trim()) return undefined;
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    const nonEmptyEntries = Object.entries(val as Record<string, unknown>).filter(
+      ([, v]) => v != null && v !== '',
+    );
+    if (nonEmptyEntries.length === 0) return undefined;
+  }
+  return val;
+}, CanvasRegionSchema.optional());
+
 export const PlanTaskSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -128,7 +140,7 @@ export const PlanTaskSchema = z.object({
     (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
     TaskStatusSchema,
   ).default('pending'),
-  canvas_region: CanvasRegionSchema.optional(),
+  canvas_region: coerceOptionalCanvasRegion,
 });
 export type PlanTask = z.infer<typeof PlanTaskSchema>;
 

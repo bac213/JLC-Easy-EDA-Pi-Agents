@@ -1195,3 +1195,70 @@ test('E2E: crowded LDO sandwich pins auto L-bend (GND down / VCC up) without man
   assert.ok(vccFlag.y >= 530, `VBUS_5V should sit above VIN pin y=510, got y=${vccFlag.y}`);
   assert.notEqual(vccFlag.x, gndFlag.x, 'GND and VBUS_5V vertical drops must take separate X lanes (zero collinear short)');
 });
+
+test('top-boundary horizontal GND escapes UPWARD into open space, explicit bend_y flips on VBUS crossing, and aligned vertical D1 drops below rail cleanly', async () => {
+  // 1. Unit check: top-boundary horizontal GND (e.g. J1.A1B12 at y=610 above VBUS y=600) escapes UPWARD (+20/+30)
+  const topGnd = analyzeHorizontalPinCrowding(610, [610, 600, 590, 580, 510, 500], 'GND');
+  assert.equal(topGnd.isCrowded, true);
+  assert.equal(topGnd.isTopBoundaryPin, true);
+  assert.ok(topGnd.bendCandidates[0] > 0, `top-boundary GND should prefer upward open space, got ${JSON.stringify(topGnd.bendCandidates)}`);
+
+  // Bottom-boundary GND still escapes downward
+  const botGnd = analyzeHorizontalPinCrowding(500, [610, 600, 590, 580, 510, 500], 'GND');
+  assert.equal(botGnd.isBottomBoundaryPin, true);
+  assert.ok(botGnd.bendCandidates[0] < 0);
+
+  // 2. When vertical D1.1 is dropped 20 units below horizontal rail (y=580 vs rail y=600), route has clean vertical stem & zero square hat
+  const d1Body = { minX: 320.5, minY: 540, maxX: 339.5, maxY: 570 };
+  const segDropped = routeOrthogonalWire(
+    { x: 200, y: 600, rotation: 0, hasPinDirection: true },
+    { x: 330, y: 580, rotation: 90, hasPinDirection: true },
+    { obstacles: [{ ref: 'D1', bodyBBox: d1Body }] },
+  );
+  const segs = Array.isArray(segDropped[0]) ? segDropped : [segDropped];
+  assert.equal(segs.length, 2, `dropped D1.1 should connect with 1 clean L-bend (zero square hat), got ${JSON.stringify(segs)}`);
+  assert.deepEqual(segs[0], [200, 600, 330, 600]);
+  assert.deepEqual(segs[1], [330, 600, 330, 580]);
+
+  // 3. E2E: explicit bend_y=-20 on top pin crossing VBUS auto-flips to +20 (open sky, zero crossings, no upside-down warning) & returns created_flags metadata
+  const bridge = createMockBridge();
+  await placeSchematicComponents(bridge, {
+    components: [{ ref: 'U1', lcsc: 'C40004', x: 500, y: 500 }],
+  });
+  // U1 left pins: 1(VIN)@(460,510,180°), 2(VSS)@(460,500,180°), 3(CE)@(460,490,180°)
+  // Pre-draw horizontal wire along y=500 (from U1.2 leftward to x=350) so bending DOWN from U1.1 crosses it!
+  const conn = await connectSchematicNets(bridge, {
+    wires: [{ from: 'U1.2', to: '350,500', net: 'VBUS' }],
+    flags: [{ pin: 'U1.1', net: 'GND', stub: 40, bend_y: -20 }],
+  });
+  assert.equal(conn.ok, true);
+  assert.ok(Array.isArray(conn.created_flags) && conn.created_flags.length === 1, 'should return structured created_flags');
+  assert.equal(conn.created_flags[0].net, 'GND');
+  assert.equal(conn.created_flags[0].source, 'U1.1');
+  assert.ok(conn.created_flags[0].y > 510, `top pin GND crossing VBUS with bend_y=-20 should auto-flip upward, got y=${conn.created_flags[0].y}`);
+  assert.ok(
+    !(conn.style_warnings ?? []).some((w) => w.includes('倒立')),
+    `multi-pin top horizontal GND escape should not emit false upside-down warning, got ${JSON.stringify(conn.style_warnings)}`,
+  );
+});
+
+test('tryTBranchFlagOffWire aligns Power flag with existing perpendicular corner to form a single-dot + cross junction', async () => {
+  const bridge = createMockBridge();
+  // Place horizontal resistor R1 at (700, 680) so R1.1 is at (680, 680, 180° left) — same geometry as L1.2!
+  await placeSchematicComponents(bridge, {
+    components: [{ ref: 'R1', lcsc: 'C20002', rotation: 0, x: 700, y: 680 }],
+  });
+  // Wire vertical feed up to (630, 680) then horizontal into R1.1@(680, 680), then hang VSYS_RAW flag on R1.1
+  const conn = await connectSchematicNets(bridge, {
+    wires: [
+      { from: '630,590', to: '630,680', net: 'VSYS_RAW' },
+      { from: '630,680', to: 'R1.1', net: 'VSYS_RAW' },
+    ],
+    flags: [{ pin: 'R1.1', net: 'VSYS_RAW' }],
+  });
+  assert.equal(conn.ok, true);
+  const vsysFlag = bridge.createdFlags.find((f) => f.net === 'VSYS_RAW');
+  assert.ok(vsysFlag, 'VSYS_RAW power flag should be created');
+  assert.equal(vsysFlag.x, 630, `VSYS_RAW should align straight above existing vertical corner x=630 (+ cross), got x=${vsysFlag.x}`);
+  assert.ok(vsysFlag.y > 680, `VSYS_RAW should sit above rail y=680, got y=${vsysFlag.y}`);
+});
