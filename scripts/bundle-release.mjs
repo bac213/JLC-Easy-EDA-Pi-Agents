@@ -95,6 +95,38 @@ for (const entry of ['extensions', 'prompts', 'skills']) {
   }
 }
 
+// 2c. Default MCP config: the selection role's allowlist names
+//     mcp__pdf_reader__*, and those tools only exist when this server is
+//     configured. Written only when absent, so a user's own mcp.json survives
+//     a build that no longer starts from an empty pi-home.
+const mcpPath = path.join(agentReleaseDir, 'pi-home', 'mcp.json');
+if (!(await exists(mcpPath))) {
+  await fs.writeFile(
+    mcpPath,
+    JSON.stringify(
+      {
+        $schema: 'https://pi.dev/schemas/mcp.schema.json',
+        mcpServers: {
+          pdf_reader: {
+            command: 'node',
+            // Resolved from the session working directory, which is always
+            // release/agent/workspaces/<uuid> in both dev and release layouts.
+            args: ['../../node_modules/@sylphx/pdf-reader-mcp/bin/pdf-reader-mcp.js'],
+            // `direct` declares the tools to the model. The default, `codemode`,
+            // leaves them reachable only from codemode scripts, and the selection
+            // role's allowlist has neither codemode nor tool_search.
+            exposure: 'direct',
+            description: 'PDF 阅读：按页读取文本、渲染页面原图（数据手册精读用）',
+          },
+        },
+      },
+      null,
+      2,
+    ) + '\n',
+    'utf8',
+  );
+}
+
 // 3. Build the Pinion console and stage its standalone server
 console.log('[bundle-release] building the Pinion console (Next standalone)...');
 try {

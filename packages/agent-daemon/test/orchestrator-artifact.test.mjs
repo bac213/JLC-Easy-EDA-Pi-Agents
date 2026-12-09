@@ -164,3 +164,47 @@ ports:
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('savePlanFiles accepts empty {} or null canvas_region as undefined while still rejecting partial objects', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-plan-region-'));
+  try {
+    const planYaml = `
+project: "555 呼吸流水灯"
+version: 1
+tasks:
+  - id: T1-power
+    title: "电源模块"
+    canvas_region: {}
+  - id: T2-clock
+    title: "呼吸时钟"
+    canvas_region: null
+  - id: T3-led
+    title: "流水灯阵列"
+    canvas_region:
+      x: 60
+      y: 200
+      width: 1045
+      height: 560
+`;
+    const okRes = await savePlanFiles(tmpDir, { plan_yaml: planYaml, plan_md: '# Plan\n' });
+    assert.equal(okRes.ok, true, `expected ok=true, got: ${okRes.error}`);
+    assert.equal(okRes.plan?.tasks[0]?.canvas_region, undefined);
+    assert.equal(okRes.plan?.tasks[1]?.canvas_region, undefined);
+    assert.deepEqual(okRes.plan?.tasks[2]?.canvas_region, { x: 60, y: 200, width: 1045, height: 560 });
+
+    const partialYaml = `
+project: "555 呼吸流水灯"
+version: 1
+tasks:
+  - id: T1-power
+    title: "电源模块"
+    canvas_region:
+      x: 60
+`;
+    const badRes = await savePlanFiles(tmpDir, { plan_yaml: partialYaml, plan_md: '# Plan\n' });
+    assert.equal(badRes.ok, false);
+    assert.match(badRes.error ?? '', /canvas_region\.y/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

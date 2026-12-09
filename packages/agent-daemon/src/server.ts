@@ -43,6 +43,12 @@ import {
   type AuditSchematicInput,
   type TidySchematicInput,
 } from './tools/edaAuditTidyService.js';
+import {
+  analyzeImageWithVision,
+  ocrDatasheetPages,
+  testOcrConnection,
+  testVisionConnection,
+} from './tools/ocrVisionService.js';
 import { fetchDatasheet, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
 import {
@@ -52,6 +58,7 @@ import {
   setPlanTaskStatus,
   submitModuleArtifact,
 } from './tools/workflowService.js';
+import { getPartsMemoryService } from './tools/partsMemoryService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -477,7 +484,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     const urlPath = (req.url ?? '/').split('?')[0];
 
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -984,6 +991,71 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    if (urlPath === '/api/parts/ocr' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const result = await ocrDatasheetPages({
+          cwd,
+          lcsc_id: typeof body.lcsc_id === 'string' ? body.lcsc_id : undefined,
+          local_path: typeof body.local_path === 'string' ? body.local_path : undefined,
+          pages: Array.isArray(body.pages)
+            ? (body.pages as number[])
+            : typeof body.pages === 'string'
+              ? body.pages
+              : '',
+          force_refresh: body.force_refresh === true,
+        });
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/parts/ocr/test' && req.method === 'POST') {
+      try {
+        const result = await testOcrConnection();
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/vision/analyze' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const result = await analyzeImageWithVision({
+          cwd,
+          image_path: typeof body.image_path === 'string' ? body.image_path : undefined,
+          pdf_path: typeof body.pdf_path === 'string' ? body.pdf_path : undefined,
+          lcsc_id: typeof body.lcsc_id === 'string' ? body.lcsc_id : undefined,
+          pages: Array.isArray(body.pages)
+            ? (body.pages as number[])
+            : typeof body.pages === 'string'
+              ? body.pages
+              : undefined,
+          prompt: typeof body.prompt === 'string' ? body.prompt : '',
+        });
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/vision/test' && req.method === 'POST') {
+      try {
+        const result = await testVisionConnection();
+        sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
     if (urlPath === '/api/workflow/plan' && req.method === 'GET') {
       try {
         const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -1080,12 +1152,120 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               ? body.verdict
               : undefined,
           summary: typeof body.summary === 'string' ? body.summary : '',
+          write_mode: body.write_mode === 'append' ? 'append' : 'replace',
+          finalize: body.finalize !== false,
         });
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
+    }
+
+    if (urlPath.startsWith('/api/memory/')) {
+      const memory = getPartsMemoryService();
+      try {
+        if (urlPath === '/api/memory/parts/search' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const result = await memory.searchPartsMemory({
+            query: typeof body.query === 'string' ? body.query : undefined,
+            package: typeof body.package === 'string' ? body.package : undefined,
+            basic_only: body.basic_only === true,
+            verified_only: body.verified_only === true,
+            include_blacklisted: body.include_blacklisted === true,
+            limit: typeof body.limit === 'number' ? body.limit : undefined,
+          });
+          sendJson(200, result);
+          return;
+        }
+
+        if (urlPath === '/api/memory/parts' && req.method === 'GET') {
+          const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+          const q = parsedUrl.searchParams;
+          const listed = memory.listParts({
+            query: q.get('query') ?? undefined,
+            pkg: q.get('pkg') ?? q.get('package') ?? undefined,
+            library_type: q.get('library_type') ?? undefined,
+            trust_level: q.get('trust_level') ?? undefined,
+            include_blacklisted:
+              q.get('include_blacklisted') === '1' || q.get('include_blacklisted') === 'true',
+            offset: q.has('offset') ? Number(q.get('offset')) : undefined,
+            limit: q.has('limit') ? Number(q.get('limit')) : undefined,
+          });
+          sendJson(200, { ok: true, total: listed.total, results: listed.items });
+          return;
+        }
+
+        if (urlPath === '/api/memory/parts' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const rawItems = Array.isArray(body.items)
+            ? body.items
+            : Array.isArray(body.parts)
+              ? body.parts
+              : [body];
+          const items = (rawItems as unknown[]).filter(
+            (x): x is Record<string, unknown> => Boolean(x) && typeof x === 'object',
+          );
+          const result = memory.importParts(items as never);
+          sendJson(result.ok ? 200 : 400, result);
+          return;
+        }
+
+        const partMatch = /^\/api\/memory\/parts\/([^/]+)$/.exec(urlPath);
+        if (partMatch && req.method === 'PATCH') {
+          const body = await readJsonBody();
+          const patched = memory.patchPart(decodeURIComponent(partMatch[1]), body as never);
+          if (!patched) {
+            sendJson(404, { ok: false, error: '未找到该物料或 lcsc_id 非法' });
+            return;
+          }
+          sendJson(200, { ok: true, part: patched });
+          return;
+        }
+        if (partMatch && req.method === 'DELETE') {
+          const deleted = memory.deletePart(decodeURIComponent(partMatch[1]));
+          sendJson(deleted ? 200 : 404, {
+            ok: deleted,
+            ...(deleted ? {} : { error: '未找到该物料或 lcsc_id 非法' }),
+          });
+          return;
+        }
+
+        if (urlPath === '/api/memory/stats' && req.method === 'GET') {
+          sendJson(200, { ok: true, ...memory.getStats() });
+          return;
+        }
+
+        if (urlPath === '/api/memory/reindex' && req.method === 'POST') {
+          sendJson(200, { ok: true, ...(await memory.reindexActiveSpace()) });
+          return;
+        }
+
+        if (urlPath === '/api/memory/compact' && req.method === 'POST') {
+          sendJson(200, memory.compact());
+          return;
+        }
+
+        if (urlPath === '/api/memory/prune-spaces' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const maxSpaces = typeof body.maxSpaces === 'number' ? body.maxSpaces : undefined;
+          sendJson(200, { ok: true, ...memory.pruneSpaces(maxSpaces) });
+          return;
+        }
+
+        if (urlPath === '/api/memory/test-embedding' && req.method === 'POST') {
+          sendJson(200, await memory.testEmbedding());
+          return;
+        }
+
+        if (urlPath === '/api/memory/test-reranker' && req.method === 'POST') {
+          sendJson(200, await memory.testReranker());
+          return;
+        }
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
     }
 
     if (urlPath.startsWith('/api/')) {

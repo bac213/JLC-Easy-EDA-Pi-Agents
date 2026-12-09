@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import {
   parseCircuitYaml,
@@ -9,6 +10,26 @@ import {
   type CircuitYaml,
   type PlanYaml,
 } from '@eda-pi/protocol';
+import { getCachedPartMeta } from './partsService.js';
+import { getPartsMemoryService } from './partsMemoryService.js';
+import { clearToolsConfigCache, readToolsConfig } from './toolsConfig.js';
+function resolveProjectNameForMemory(projectDir: string): string {
+  try {
+    const metaPath = path.join(projectDir, '.eda-project.json');
+    const raw = JSON.parse(fsSync.readFileSync(metaPath, 'utf8')) as Record<string, unknown>;
+    if (typeof raw.name === 'string' && raw.name.trim()) return raw.name.trim();
+  } catch {
+    // fall through
+  }
+  try {
+    const planText = fsSync.readFileSync(path.join(projectDir, '.eda-agent', 'plan.yaml'), 'utf8');
+    const m = /^project:\s*(.+)$/m.exec(planText);
+    if (m && m[1].trim()) return m[1].trim().replace(/^['"]|['"]$/g, '');
+  } catch {
+    // fall through
+  }
+  return path.basename(projectDir);
+}
 
 function sanitizeTaskId(taskId: string): string {
   const cleaned = taskId.trim().replace(/[^a-zA-Z0-9._-]+/g, '-');
@@ -206,6 +227,37 @@ export async function savePlanFiles(
   };
 }
 
+export type ArtifactWriteMode = 'replace' | 'append';
+
+async function readTextIfExists(filePath: string): Promise<string> {
+  try {
+    return await fs.readFile(filePath, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function mergeYamlContent(existing: string, chunk: string, mode: ArtifactWriteMode): string {
+  const cleaned = chunk.replace(/^(\r?\n)+/, '').replace(/\s+$/, '');
+  if (!cleaned) return existing;
+  if (mode === 'replace' || !existing.trim()) {
+    return cleaned + '\n';
+  }
+  const prefix = existing.endsWith('\n') ? existing : existing + '\n';
+  return prefix + cleaned + '\n';
+}
+
+function mergeMarkdownContent(existing: string, chunk: string, mode: ArtifactWriteMode): string {
+  const cleaned = chunk.replace(/^(\r?\n)+/, '').replace(/\s+$/, '');
+  if (!cleaned) return existing;
+  if (mode === 'replace' || !existing.trim()) {
+    return cleaned + '\n';
+  }
+  const prefix = existing.endsWith('\n') ? existing : existing + '\n';
+  const sep = prefix.endsWith('\n\n') ? '' : '\n';
+  return prefix + sep + cleaned + '\n';
+}
+
 export async function submitModuleArtifact(
   projectDir: string,
   input: {
@@ -217,14 +269,18 @@ export async function submitModuleArtifact(
     audit_scope?: 'page' | 'project';
     target_page?: string;
     verdict?: 'pass' | 'pass_with_warnings' | 'fail';
-    summary: string;
+    summary?: string;
+    write_mode?: ArtifactWriteMode;
+    finalize?: boolean;
   },
 ): Promise<{
   ok: boolean;
+  finalized?: boolean;
   task_id: string;
   status?: string;
   verdict?: 'pass' | 'pass_with_warnings' | 'fail';
   updated_files?: string[];
+  file_sizes?: Record<string, number>;
   circuit_yaml_path?: string;
   design_md_path?: string;
   report_md_path?: string;
@@ -232,9 +288,15 @@ export async function submitModuleArtifact(
   stats?: CircuitValidationReport['stats'];
   warnings?: string[];
   validation_errors?: string[];
+  memory_ingested?: { count: number; lcsc_ids: string[] };
+  memory_promoted?: string[];
   note?: string;
   error?: string;
 }> {
+  const writeMode: ArtifactWriteMode = input.write_mode === 'append' ? 'append' : 'replace';
+  const finalize = input.finalize !== false;
+  const summaryText = (input.summary ?? '').trim();
+
   if (input.role === 'audit') {
     const scope = input.audit_scope === 'project' ? 'project' : 'page';
     const rawPage = (input.target_page || '').trim();
@@ -254,17 +316,47 @@ export async function submitModuleArtifact(
     const auditsDir = path.join(agentDir, 'audits');
     await fs.mkdir(auditsDir, { recursive: true });
 
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const reportPath = path.join(agentDir, 'audit-report.md');
+    const incomingChunk = input.report_md ?? input.design_md;
+    const hasIncoming = Boolean(incomingChunk && incomingChunk.trim());
+
+    if (!finalize) {
+      if (!hasIncoming) {
+        return {
+          ok: false,
+          finalized: false,
+          task_id: label,
+          error: '分步暂存审计报告（finalize=false）时必须提供 report_md 内容',
+        };
+      }
+      const existing = writeMode === 'append' ? await readTextIfExists(reportPath) : '';
+      const merged = mergeMarkdownContent(existing, incomingChunk!, writeMode);
+      await fs.writeFile(reportPath, merged, 'utf8');
+      return {
+        ok: true,
+        finalized: false,
+        task_id: label,
+        updated_files: ['audit-report.md'],
+        file_sizes: { report_md_chars: merged.length },
+        report_md_path: reportPath.replace(/\\/g, '/'),
+        note: `审计报告已按 ${writeMode} 暂存（共 ${merged.length} 字符，尚未归档与回调主会话）。写完后请调用 submit_artifact(..., finalize=true) 正式提交。`,
+      };
+    }
+
+    const existing = await readTextIfExists(reportPath);
+    const bodyMd = hasIncoming
+      ? mergeMarkdownContent(existing, incomingChunk!, writeMode).trim()
+      : existing.trim();
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const archivePath = path.join(auditsDir, `${safeSlug}_${stamp}.md`);
 
-    const bodyMd = (input.report_md || input.design_md || '').trim();
     const header = [
       `# 原理图审计报告 (${scope === 'project' ? '全工程' : `图页 ${rawPage || '当前页'}`})`,
       '',
       `- **审计结论**: \`${verdict}\``,
       `- **审计时间**: ${new Date().toISOString()}`,
-      `- **摘要**: ${input.summary.trim() || '已完成审计'}`,
+      `- **摘要**: ${summaryText || '已完成审计'}`,
       '',
     ].join('\n');
 
@@ -275,13 +367,34 @@ export async function submitModuleArtifact(
     await fs.writeFile(reportPath, fullContent, 'utf8');
     await fs.writeFile(archivePath, fullContent, 'utf8');
 
+    // Audit pass => promote the parts used by this project/module to `verified`.
+    let memoryPromoted: string[] | undefined;
+    if (verdict === 'pass' || verdict === 'pass_with_warnings') {
+      try {
+        clearToolsConfigCache();
+        const memoryCfg = readToolsConfig().memory;
+        if (memoryCfg.enabled) {
+          const promoted = getPartsMemoryService().promoteProjectPartsToVerified(
+            projectDir,
+            (input.task_id || '').trim() || undefined,
+          );
+          memoryPromoted = promoted.promoted;
+        }
+      } catch {
+        // ignore: memory archive is best-effort
+      }
+    }
+
     return {
       ok: true,
+      finalized: true,
       task_id: label,
       status: verdict,
       verdict,
       report_md_path: reportPath.replace(/\\/g, '/'),
       archive_path: archivePath.replace(/\\/g, '/'),
+      file_sizes: { report_md_chars: fullContent.length },
+      ...(memoryPromoted ? { memory_promoted: memoryPromoted } : {}),
       note: '审计报告已落盘至 .eda-agent/audit-report.md 并归档。',
     };
   }
@@ -292,6 +405,7 @@ export async function submitModuleArtifact(
   } catch (err) {
     return {
       ok: false,
+      finalized: false,
       task_id: input.task_id || '',
       error: err instanceof Error ? err.message : String(err),
     };
@@ -303,15 +417,67 @@ export async function submitModuleArtifact(
   const designPath = path.join(modDir, 'design.md');
 
   if (input.role === 'selection') {
-    if (!input.circuit_yaml || !input.circuit_yaml.trim()) {
-      return { ok: false, task_id: safeId, error: '选型角色提交产物必须包含 circuit_yaml' };
+    const hasCircuit = Boolean(input.circuit_yaml && input.circuit_yaml.trim());
+    const hasDesign = Boolean(input.design_md && input.design_md.trim());
+
+    if (!finalize) {
+      if (!hasCircuit && !hasDesign) {
+        return {
+          ok: false,
+          finalized: false,
+          task_id: safeId,
+          error: '分步暂存（finalize=false）时至少需提供 circuit_yaml 或 design_md 之一',
+        };
+      }
+      const updatedFiles: string[] = [];
+      const fileSizes: Record<string, number> = {};
+      if (hasCircuit) {
+        const existingYaml = writeMode === 'append' ? await readTextIfExists(circuitPath) : '';
+        const mergedYaml = mergeYamlContent(existingYaml, input.circuit_yaml!, writeMode);
+        await fs.writeFile(circuitPath, mergedYaml, 'utf8');
+        updatedFiles.push('circuit.yaml');
+        fileSizes.circuit_yaml_chars = mergedYaml.length;
+      }
+      if (hasDesign) {
+        const existingMd = writeMode === 'append' ? await readTextIfExists(designPath) : '';
+        const mergedMd = mergeMarkdownContent(existingMd, input.design_md!, writeMode);
+        await fs.writeFile(designPath, mergedMd, 'utf8');
+        updatedFiles.push('design.md');
+        fileSizes.design_md_chars = mergedMd.length;
+      }
+      return {
+        ok: true,
+        finalized: false,
+        task_id: safeId,
+        updated_files: updatedFiles,
+        file_sizes: fileSizes,
+        ...(hasCircuit ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
+        ...(hasDesign ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
+        note: `已按 ${writeMode} 暂存 ${updatedFiles.join(' / ')}（尚未做最终校验与状态流转）。写完所有内容后请调用 submit_artifact(task_id="${safeId}", summary="...", finalize=true) 完成校验与正式交付。`,
+      };
     }
+
+    const existingYaml = await readTextIfExists(circuitPath);
+    const candidateYaml = hasCircuit
+      ? mergeYamlContent(existingYaml, input.circuit_yaml!, writeMode)
+      : existingYaml;
+
+    if (!candidateYaml.trim()) {
+      return {
+        ok: false,
+        finalized: false,
+        task_id: safeId,
+        error: '选型角色正式提交产物必须包含 circuit_yaml（可直接传入，或先用 finalize=false 分步写入）',
+      };
+    }
+
     let parsedCircuit: CircuitYaml;
     try {
-      parsedCircuit = parseCircuitYaml(input.circuit_yaml);
+      parsedCircuit = parseCircuitYaml(candidateYaml);
     } catch (err) {
       return {
         ok: false,
+        finalized: false,
         task_id: safeId,
         error: `circuit.yaml 校验失败: ${formatYamlValidationError(err)}`,
       };
@@ -321,6 +487,7 @@ export async function submitModuleArtifact(
     if (report.errors.length > 0) {
       return {
         ok: false,
+        finalized: false,
         task_id: safeId,
         stats: report.stats,
         validation_errors: report.errors,
@@ -329,32 +496,91 @@ export async function submitModuleArtifact(
       };
     }
 
-    await fs.writeFile(circuitPath, stringifyCircuitYaml(parsedCircuit), 'utf8');
-    const mdContent =
-      input.design_md && input.design_md.trim()
-        ? input.design_md.trim() + '\n'
-        : `# ${parsedCircuit.module} (${safeId}) 选型设计说明\n\n${input.summary}\n`;
-    await fs.writeFile(designPath, mdContent, 'utf8');
+    const normalizedYaml = stringifyCircuitYaml(parsedCircuit);
+    await fs.writeFile(circuitPath, normalizedYaml, 'utf8');
+
+    const existingMd = await readTextIfExists(designPath);
+    let finalMd: string;
+    if (hasDesign) {
+      finalMd = mergeMarkdownContent(existingMd, input.design_md!, writeMode);
+      await fs.writeFile(designPath, finalMd, 'utf8');
+    } else if (existingMd.trim()) {
+      finalMd = existingMd;
+    } else {
+      finalMd = `# ${parsedCircuit.module} (${safeId}) 选型设计说明\n\n${summaryText || '已完成器件选型。'}\n`;
+      await fs.writeFile(designPath, finalMd, 'utf8');
+    }
 
     await updateTaskStatusIfPresent(projectDir, safeId, 'selection_review');
 
+    // Auto-ingest the finalized selection artifact into the parts memory archive.
+    // Memory failures must NEVER break the selection delivery itself.
+    let memoryIngested: { count: number; lcsc_ids: string[] } | undefined;
+    try {
+      clearToolsConfigCache();
+      const memoryCfg = readToolsConfig().memory;
+      if (memoryCfg.enabled && memoryCfg.autoIngestOnSelectionFinalize) {
+        const ingested = await getPartsMemoryService().ingestSelectionArtifact({
+          cwd: projectDir,
+          taskId: safeId,
+          projectName: resolveProjectNameForMemory(projectDir),
+          circuit: parsedCircuit,
+          designMd: finalMd,
+          metaLookup: getCachedPartMeta,
+        });
+        memoryIngested = { count: ingested.count, lcsc_ids: ingested.lcsc_ids };
+      }
+    } catch {
+      // ignore: memory archive is best-effort
+    }
+
     return {
       ok: true,
+      finalized: true,
       task_id: safeId,
       status: 'selection_review',
       circuit_yaml_path: circuitPath.replace(/\\/g, '/'),
       design_md_path: designPath.replace(/\\/g, '/'),
+      file_sizes: {
+        circuit_yaml_chars: normalizedYaml.length,
+        design_md_chars: finalMd.length,
+      },
       stats: report.stats,
       ...(report.warnings.length > 0 ? { warnings: report.warnings } : {}),
+      ...(memoryIngested ? { memory_ingested: memoryIngested } : {}),
     };
   }
 
   if (input.role === 'script') {
-    const section = `\n\n## 施工与回读自检记录\n\n${input.summary.trim()}\n`;
-    try {
-      const existing = await fs.readFile(designPath, 'utf8');
+    const incomingText = (input.design_md && input.design_md.trim() ? input.design_md : summaryText).trim();
+    if (!finalize) {
+      if (!incomingText) {
+        return {
+          ok: false,
+          finalized: false,
+          task_id: safeId,
+          error: '分步暂存施工记录（finalize=false）时需提供 design_md 或 summary',
+        };
+      }
+      const existing = await readTextIfExists(designPath);
+      const merged = mergeMarkdownContent(existing, incomingText, 'append');
+      await fs.writeFile(designPath, merged, 'utf8');
+      return {
+        ok: true,
+        finalized: false,
+        task_id: safeId,
+        updated_files: ['design.md'],
+        file_sizes: { design_md_chars: merged.length },
+        design_md_path: designPath.replace(/\\/g, '/'),
+        note: '施工记录分片已追加到 design.md（尚未标记 completed）。写完后请调用 finalize=true 正式交付。',
+      };
+    }
+
+    const section = `\n\n## 施工与回读自检记录\n\n${incomingText || '已完成施工与回读自检。'}\n`;
+    const existing = await readTextIfExists(designPath);
+    if (existing.trim()) {
       await fs.writeFile(designPath, existing.trimEnd() + section, 'utf8');
-    } catch {
+    } else {
       await fs.writeFile(designPath, `# ${safeId} 施工记录${section}`, 'utf8');
     }
 
@@ -362,6 +588,7 @@ export async function submitModuleArtifact(
 
     return {
       ok: true,
+      finalized: true,
       task_id: safeId,
       status: 'completed',
       design_md_path: designPath.replace(/\\/g, '/'),
@@ -371,11 +598,52 @@ export async function submitModuleArtifact(
   if (input.role === 'orchestrator') {
     const hasCircuit = Boolean(input.circuit_yaml && input.circuit_yaml.trim());
     const hasDesign = Boolean(input.design_md && input.design_md.trim());
-    if (!hasCircuit && !hasDesign) {
+
+    if (!finalize) {
+      if (!hasCircuit && !hasDesign) {
+        return {
+          ok: false,
+          finalized: false,
+          task_id: safeId,
+          error: '主会话分步暂存修订（finalize=false）至少需提供 circuit_yaml 或 design_md 之一',
+        };
+      }
+      const updatedFiles: string[] = [];
+      const fileSizes: Record<string, number> = {};
+      if (hasCircuit) {
+        const existingYaml = writeMode === 'append' ? await readTextIfExists(circuitPath) : '';
+        const mergedYaml = mergeYamlContent(existingYaml, input.circuit_yaml!, writeMode);
+        await fs.writeFile(circuitPath, mergedYaml, 'utf8');
+        updatedFiles.push('circuit.yaml');
+        fileSizes.circuit_yaml_chars = mergedYaml.length;
+      }
+      if (hasDesign) {
+        const existingMd = writeMode === 'append' ? await readTextIfExists(designPath) : '';
+        const mergedMd = mergeMarkdownContent(existingMd, input.design_md!, writeMode);
+        await fs.writeFile(designPath, mergedMd, 'utf8');
+        updatedFiles.push('design.md');
+        fileSizes.design_md_chars = mergedMd.length;
+      }
+      return {
+        ok: true,
+        finalized: false,
+        task_id: safeId,
+        updated_files: updatedFiles,
+        file_sizes: fileSizes,
+        ...(hasCircuit ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
+        ...(hasDesign ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
+        note: `主会话已按 ${writeMode} 暂存 ${updatedFiles.join(' / ')}，请写完后调用 finalize=true 完成校验。`,
+      };
+    }
+
+    const existingYaml = await readTextIfExists(circuitPath);
+    const shouldValidateCircuit = hasCircuit || (!hasDesign && Boolean(existingYaml.trim()));
+    if (!shouldValidateCircuit && !hasDesign) {
       return {
         ok: false,
+        finalized: false,
         task_id: safeId,
-        error: '主会话修订模块产物至少需提供 circuit_yaml 或 design_md 之一',
+        error: '主会话修订模块产物至少需提供 circuit_yaml 或 design_md 之一（或先用 finalize=false 暂存）',
       };
     }
 
@@ -383,13 +651,17 @@ export async function submitModuleArtifact(
     let warnings: string[] | undefined;
     const updatedFiles: string[] = [];
 
-    if (hasCircuit) {
+    if (shouldValidateCircuit) {
+      const candidateYaml = hasCircuit
+        ? mergeYamlContent(existingYaml, input.circuit_yaml!, writeMode)
+        : existingYaml;
       let parsedCircuit: CircuitYaml;
       try {
-        parsedCircuit = parseCircuitYaml(input.circuit_yaml!);
+        parsedCircuit = parseCircuitYaml(candidateYaml);
       } catch (err) {
         return {
           ok: false,
+          finalized: false,
           task_id: safeId,
           error: `circuit.yaml 校验失败: ${formatYamlValidationError(err)}`,
         };
@@ -398,6 +670,7 @@ export async function submitModuleArtifact(
       if (report.errors.length > 0) {
         return {
           ok: false,
+          finalized: false,
           task_id: safeId,
           stats: report.stats,
           validation_errors: report.errors,
@@ -412,15 +685,18 @@ export async function submitModuleArtifact(
     }
 
     if (hasDesign) {
-      await fs.writeFile(designPath, input.design_md!.trim() + '\n', 'utf8');
+      const existingMd = writeMode === 'append' ? await readTextIfExists(designPath) : '';
+      const finalMd = mergeMarkdownContent(existingMd, input.design_md!, writeMode);
+      await fs.writeFile(designPath, finalMd, 'utf8');
       updatedFiles.push('design.md');
     }
 
     return {
       ok: true,
+      finalized: true,
       task_id: safeId,
       updated_files: updatedFiles,
-      ...(hasCircuit ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
+      ...(shouldValidateCircuit ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
       ...(hasDesign ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
       ...(stats ? { stats } : {}),
       ...(warnings ? { warnings } : {}),
@@ -428,7 +704,7 @@ export async function submitModuleArtifact(
     };
   }
 
-  return { ok: false, task_id: safeId, error: `角色 ${input.role} 不支持 submit_artifact` };
+  return { ok: false, finalized: false, task_id: safeId, error: `角色 ${input.role} 不支持 submit_artifact` };
 }
 
 async function updateTaskStatusIfPresent(

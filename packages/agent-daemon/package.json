@@ -15,8 +15,12 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.8.0",
     "@eda-pi/protocol": "workspace:*",
+    "@huggingface/transformers": "^4.3.2",
+    "@napi-rs/canvas": "0.1.100",
     "@sylphx/pdf-reader-mcp": "^8.5.19",
     "open-websearch": "^2.2.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "5.4.394",
     "ws": "^8.18.0"
   },
   "devDependencies": {

@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
+  buildOfficialDirectPdfCandidates,
   buildPartBaseVariants,
+  clearPartDetailCache,
   extractJsPdfRedirectUrl,
+  fetchDatasheet,
   normalizeJlcpcbDetail,
+  searchParts,
 } from '../dist/tools/partsService.js';
 
 test('normalizeJlcpcbDetail maps JLCPCB component JSON to LCSC detail shape with direct file PDF first', () => {
@@ -81,4 +88,216 @@ test('buildPartBaseVariants strips tape-and-reel quantity suffixes like 10KS and
   assert.ok(v2.includes('SHT30-DIS-B2.5KS'));
   assert.ok(v2.includes('SHT30-DIS-B'));
   assert.ok(v2.includes('SHT30'));
+});
+
+test('buildOfficialDirectPdfCandidates respects brand for generic commodity prefixes like SMAJ/SS14', () => {
+  assert.equal(
+    buildOfficialDirectPdfCandidates('SMAJ5.0A', 'FOSAN').some((c) => c.vendor === 'ST'),
+    false,
+  );
+  assert.equal(
+    buildOfficialDirectPdfCandidates('SMAJ5.0A', 'STMicroelectronics').some((c) => c.vendor === 'ST'),
+    true,
+  );
+  assert.equal(
+    buildOfficialDirectPdfCandidates('STM32F103C8T6', '').some((c) => c.vendor === 'ST'),
+    true,
+  );
+  assert.equal(
+    buildOfficialDirectPdfCandidates('SS14', 'MDD').some((c) => c.vendor === 'Diodes'),
+    false,
+  );
+});
+
+const FAKE_PDF_BYTES = Buffer.concat([
+  Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n', 'utf8'),
+  Buffer.alloc(600, 0x20),
+]);
+
+test('fetchDatasheet retries transient wmsc ECONNRESET and fetches LCSC PDF even when JLCPCB lacks manual URL', async () => {
+  clearPartDetailCache();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-ds-retry-'));
+  const origFetch = globalThis.fetch;
+  let wmscCalls = 0;
+  let stCalls = 0;
+  let pdfCalls = 0;
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('wmsc.lcsc.com/ftps/wm/product/detail')) {
+      wmscCalls += 1;
+      if (wmscCalls === 1) {
+        const err = new TypeError('fetch failed');
+        err.cause = { code: 'ECONNRESET', message: 'Client network socket disconnected before secure TLS connection was established' };
+        throw err;
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          result: {
+            productModel: 'SMAJ5.0A',
+            brandNameEn: 'FOSAN',
+            pdfUrl: 'https://datasheet.lcsc.com/datasheet/pdf/mock_smaj5.pdf?productCode=C55145598',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('cart.jlcpcb.com/shoppingCart/smtGood/getComponentDetail')) {
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          data: {
+            componentCode: 'C55145598',
+            componentBrandEn: 'FOSAN',
+            componentModelEn: 'SMAJ5.0A',
+            dataManualUrl: null,
+            dataManualFileAccessId: '',
+            dataManualOfficialLink: '',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('datasheet.lcsc.com/datasheet/pdf/mock_smaj5.pdf')) {
+      pdfCalls += 1;
+      if (pdfCalls === 1) {
+        const err = new TypeError('fetch failed');
+        err.cause = { code: 'ECONNRESET' };
+        throw err;
+      }
+      return new Response(FAKE_PDF_BYTES, { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+    }
+    if (url.includes('st.com')) {
+      stCalls += 1;
+      return new Response('blocked', { status: 503 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const res = await fetchDatasheet(tmpDir, { lcsc_id: 'C55145598' });
+    assert.equal(res.ok, true, `expected ok=true, got: ${JSON.stringify(res)}`);
+    assert.equal(res.source, 'LCSC');
+    assert.equal(res.mpn, 'SMAJ5.0A');
+    assert.equal(wmscCalls, 2);
+    assert.equal(pdfCalls, 2);
+    assert.equal(stCalls, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearPartDetailCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('searchParts caches part detail and fetchDatasheet reuses it without duplicate detail HTTP calls', async () => {
+  clearPartDetailCache();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-ds-cache-'));
+  const origFetch = globalThis.fetch;
+  let detailCalls = 0;
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('wmsc.lcsc.com/ftps/wm/product/detail')) {
+      detailCalls += 1;
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          result: {
+            productModel: 'TPM8205ATS6-1',
+            brandNameEn: 'TECH PUBLIC',
+            encapStandard: 'SOT-23-6',
+            stockNumber: 2230,
+            pdfUrl: 'https://datasheet.lcsc.com/datasheet/pdf/mock_8205.pdf?productCode=C5123968',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('datasheet.lcsc.com/datasheet/pdf/mock_8205.pdf')) {
+      return new Response(FAKE_PDF_BYTES, { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const mockBridge = {
+    getContext: () => ({ connected: true }),
+    callEda: async (method) => {
+      if (method === 'lib_Device.getByLcscIds') {
+        return [
+          {
+            uuid: 'dev-uuid-8205',
+            libraryUuid: 'lib-sys',
+            supplierId: 'C5123968',
+            symbolUuid: 'sym-uuid-8205',
+            footprintName: 'SOT-23-6',
+          },
+        ];
+      }
+      if (method === 'lib_Symbol.getGeometry') {
+        return {
+          pins: [
+            { pinNumber: '1', pinName: 'D1', x: -30, y: 10, rotation: 180, side: 'left' },
+            { pinNumber: '2', pinName: 'S1', x: -30, y: -10, rotation: 180, side: 'left' },
+          ],
+          bodyBBox: { minX: -20, maxX: 20, minY: -20, maxY: 20 },
+          fullBBox: { minX: -30, maxX: 30, minY: -20, maxY: 20 },
+        };
+      }
+      return null;
+    },
+  };
+
+  try {
+    const searchRes = await searchParts(mockBridge, {
+      lcsc_ids: ['C5123968'],
+      inspect_eda_lib: true,
+    });
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.results.length, 1);
+    assert.equal(searchRes.results[0].has_datasheet, true);
+    assert.deepEqual(searchRes.results[0].eda_symbol_pins, ['1:D1', '2:S1']);
+    assert.equal(detailCalls, 1);
+
+    const dsRes = await fetchDatasheet(tmpDir, { lcsc_id: 'C5123968' }, undefined, mockBridge);
+    assert.equal(dsRes.ok, true);
+    assert.equal(dsRes.source, 'LCSC');
+    // Must reuse cached detail from searchParts without hitting wmsc again!
+    assert.equal(detailCalls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearPartDetailCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('fetchDatasheet surfaces real detail network errors instead of misleading 无可用来源', async () => {
+  clearPartDetailCache();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-ds-diag-'));
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('wmsc.lcsc.com')) {
+      const err = new TypeError('fetch failed');
+      err.cause = { code: 'ECONNRESET' };
+      throw err;
+    }
+    if (url.includes('cart.jlcpcb.com')) {
+      return new Response('service unavailable', { status: 503 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    const res = await fetchDatasheet(tmpDir, { lcsc_id: 'C9999999' });
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? '', /LCSC详情.*ECONNRESET/);
+    assert.match(res.error ?? '', /JLCPCB详情.*HTTP 503/);
+    assert.doesNotMatch(res.error ?? '', /无可用来源/);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearPartDetailCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import { formatCompactPinLabels, getSymbolGeometry } from './edaGeometry.js';
 import { unifiedWebSearch } from './searchProvider.js';
+import { maybeRerankSearchResults } from './partsMemoryService.js';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -174,45 +175,292 @@ export function normalizeJlcpcbDetail(raw: Record<string, unknown>): Record<stri
   };
 }
 
-async function fetchJlcpcbDetail(lcscId: string): Promise<Record<string, unknown> | null> {
-  try {
-    const res = await fetch(
-      `https://cart.jlcpcb.com/shoppingCart/smtGood/getComponentDetail?componentCode=${encodeURIComponent(lcscId)}`,
-      {
-        signal: AbortSignal.timeout(8000),
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      },
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as { code?: number; data?: Record<string, unknown> | null };
-    if (!json.data || typeof json.data !== 'object') return null;
-    return normalizeJlcpcbDetail(json.data);
-  } catch {
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
+const DETAIL_CACHE_TTL_MS = 30 * 60 * 1000;
+const DETAIL_CACHE_MAX = 500;
+const MAX_CONCURRENT_UPSTREAM_DETAILS = 8;
+
+interface CachedPartDetailEntry {
+  detail: Record<string, unknown>;
+  hasWmsc: boolean;
+  hasJlcpcb: boolean;
+  fetchedAt: number;
+}
+
+const partDetailCache = new Map<string, CachedPartDetailEntry>();
+let activeUpstreamDetails = 0;
+const upstreamDetailWaiters: Array<() => void> = [];
+
+export function clearPartDetailCache(): void {
+  partDetailCache.clear();
+}
+/* Lightweight LRU cache of the last search_parts results, used by the parts
+ * memory ingestion to backfill brand / library_type / params without re-querying. */
+const PART_META_CACHE_MAX = 500;
+const partMetaCache = new Map<string, PartSearchResult>();
+function rememberPartMeta(results: PartSearchResult[]): void {
+  for (const item of results) {
+    const key = normalizeLcscId(String(item?.lcsc_id ?? ''));
+    if (!key) continue;
+    partMetaCache.delete(key);
+    partMetaCache.set(key, item);
+    while (partMetaCache.size > PART_META_CACHE_MAX) {
+      const oldest = partMetaCache.keys().next().value;
+      if (oldest === undefined) break;
+      partMetaCache.delete(oldest);
+    }
+  }
+}
+export function getCachedPartMeta(lcscId: string): PartSearchResult | undefined {
+  const key = normalizeLcscId(String(lcscId ?? ''));
+  const hit = partMetaCache.get(key);
+  if (!hit) return undefined;
+  partMetaCache.delete(key);
+  partMetaCache.set(key, hit);
+  return hit;
+}
+export function clearPartMetaCache(): void {
+  partMetaCache.clear();
+}
+
+function getCachedPartDetail(lcscId: string): CachedPartDetailEntry | null {
+  const key = normalizeLcscId(lcscId);
+  const entry = partDetailCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > DETAIL_CACHE_TTL_MS) {
+    partDetailCache.delete(key);
     return null;
+  }
+  // Refresh LRU order
+  partDetailCache.delete(key);
+  partDetailCache.set(key, entry);
+  return entry;
+}
+
+function collectPdfUrlsFromDetail(detail: Record<string, unknown> | null): string[] {
+  if (!detail) return [];
+  const out: string[] = [];
+  if (Array.isArray(detail.pdfUrls)) {
+    for (const u of detail.pdfUrls) {
+      if (typeof u === 'string' && /^https?:\/\//i.test(u.trim())) out.push(u.trim());
+    }
+  }
+  if (typeof detail.pdfUrl === 'string' && /^https?:\/\//i.test(detail.pdfUrl.trim())) {
+    out.push(detail.pdfUrl.trim());
+  }
+  return out;
+}
+
+function mergePartDetailRecords(
+  primary: Record<string, unknown> | null,
+  secondary: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!primary) return secondary;
+  if (!secondary) return primary;
+
+  const pdfUrls = Array.from(
+    new Set([...collectPdfUrlsFromDetail(primary), ...collectPdfUrlsFromDetail(secondary)]),
+  );
+  const merged: Record<string, unknown> = { ...secondary, ...primary };
+  const fillStr = (k: string) => {
+    const p = primary[k];
+    const s = secondary[k];
+    if ((typeof p !== 'string' || !p.trim()) && typeof s === 'string' && s.trim()) {
+      merged[k] = s;
+    }
+  };
+  fillStr('productModel');
+  fillStr('brandNameEn');
+  fillStr('encapStandard');
+  fillStr('smtLabel');
+  fillStr('productDescEn');
+  fillStr('productIntroEn');
+  if (typeof primary.stockNumber !== 'number' && typeof secondary.stockNumber === 'number') {
+    merged.stockNumber = secondary.stockNumber;
+  }
+  if (
+    (!Array.isArray(primary.productPriceList) || primary.productPriceList.length === 0) &&
+    Array.isArray(secondary.productPriceList) &&
+    secondary.productPriceList.length > 0
+  ) {
+    merged.productPriceList = secondary.productPriceList;
+  }
+  if (
+    (!Array.isArray(primary.paramVOList) || primary.paramVOList.length === 0) &&
+    Array.isArray(secondary.paramVOList) &&
+    secondary.paramVOList.length > 0
+  ) {
+    merged.paramVOList = secondary.paramVOList;
+  }
+  merged.pdfUrls = pdfUrls;
+  merged.pdfUrl = pdfUrls[0] || '';
+  return merged;
+}
+
+function upsertPartDetailCache(
+  lcscId: string,
+  incoming: Record<string, unknown>,
+  source: 'wmsc' | 'jlcpcb',
+): Record<string, unknown> {
+  const key = normalizeLcscId(lcscId);
+  const existing = getCachedPartDetail(key);
+  const merged = existing
+    ? source === 'wmsc'
+      ? mergePartDetailRecords(incoming, existing.detail)!
+      : mergePartDetailRecords(existing.detail, incoming)!
+    : mergePartDetailRecords(incoming, null)!;
+
+  if (!existing && partDetailCache.size >= DETAIL_CACHE_MAX) {
+    const oldest = partDetailCache.keys().next().value;
+    if (oldest) partDetailCache.delete(oldest);
+  }
+  partDetailCache.set(key, {
+    detail: merged,
+    hasWmsc: (existing?.hasWmsc ?? false) || source === 'wmsc',
+    hasJlcpcb: (existing?.hasJlcpcb ?? false) || source === 'jlcpcb',
+    fetchedAt: Date.now(),
+  });
+  return merged;
+}
+
+async function withUpstreamDetailSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeUpstreamDetails >= MAX_CONCURRENT_UPSTREAM_DETAILS) {
+    await new Promise<void>((resolve) => {
+      upstreamDetailWaiters.push(resolve);
+    });
+  }
+  activeUpstreamDetails += 1;
+  try {
+    return await fn();
+  } finally {
+    activeUpstreamDetails -= 1;
+    const next = upstreamDetailWaiters.shift();
+    if (next) next();
   }
 }
 
-async function fetchWmscLcscDetail(lcscId: string): Promise<Record<string, unknown> | null> {
-  try {
-    const res = await fetch(
-      `https://wmsc.lcsc.com/ftps/wm/product/detail?productCode=${encodeURIComponent(lcscId)}`,
-      {
-        signal: AbortSignal.timeout(8000),
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      },
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as { result?: Record<string, unknown> | null };
-    return json.result ? { ...json.result, _detailSource: 'wmsc' } : null;
-  } catch {
-    return null;
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+  const causeCode = cause && typeof cause.code === 'string' && cause.code ? cause.code : '';
+  if (err.name === 'TimeoutError' || /timeout/i.test(err.message)) {
+    return causeCode ? `timeout (${causeCode})` : 'timeout';
   }
+  if (causeCode) return `${err.message} (${causeCode})`;
+  return err.message;
+}
+
+function isRetryableNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+  const combined = `${err.name} ${err.message} ${cause?.code ?? ''} ${cause?.message ?? ''}`;
+  return /TimeoutError|AbortError|timeout|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|UND_ERR_|fetch failed|socket disconnected|TLS|network/i.test(
+    combined,
+  );
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+async function fetchDetailEndpointWithRetry(
+  url: string,
+  parse: (json: unknown) => Record<string, unknown> | null,
+  opts: { maxAttempts: number; timeoutMs: number; label: string },
+): Promise<{ detail: Record<string, unknown> | null; error?: string }> {
+  let lastError = '';
+  for (let attempt = 0; attempt < opts.maxAttempts; attempt++) {
+    try {
+      const outcome = await withUpstreamDetailSlot(async () => {
+        const res = await fetch(url, {
+          signal: AbortSignal.timeout(opts.timeoutMs),
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: 'application/json,text/plain,*/*',
+          },
+        });
+        if (!res.ok) {
+          return {
+            detail: null as Record<string, unknown> | null,
+            error: `${opts.label} HTTP ${res.status}`,
+            retryable: isRetryableHttpStatus(res.status),
+          };
+        }
+        const json = await res.json();
+        const parsed = parse(json);
+        if (!parsed) {
+          return {
+            detail: null as Record<string, unknown> | null,
+            error: `${opts.label} 无该料号详情`,
+            retryable: false,
+          };
+        }
+        return { detail: parsed, error: undefined, retryable: false };
+      });
+      if (outcome.detail) return { detail: outcome.detail };
+      lastError = outcome.error || `${opts.label} 空响应`;
+      if (!outcome.retryable) break;
+    } catch (err) {
+      lastError = `${opts.label} ${formatFetchError(err)}`;
+      if (!isRetryableNetworkError(err)) break;
+    }
+    if (attempt + 1 < opts.maxAttempts) {
+      await sleepMs(250 * (attempt + 1));
+    }
+  }
+  return { detail: null, error: lastError || `${opts.label} 请求失败` };
+}
+
+async function fetchJlcpcbDetailWithDiag(
+  lcscId: string,
+  maxAttempts = 2,
+): Promise<{ detail: Record<string, unknown> | null; error?: string }> {
+  const res = await fetchDetailEndpointWithRetry(
+    `https://cart.jlcpcb.com/shoppingCart/smtGood/getComponentDetail?componentCode=${encodeURIComponent(lcscId)}`,
+    (raw) => {
+      const json = raw as { data?: Record<string, unknown> | null };
+      if (!json?.data || typeof json.data !== 'object') return null;
+      return normalizeJlcpcbDetail(json.data);
+    },
+    { maxAttempts, timeoutMs: 6000, label: 'JLCPCB详情' },
+  );
+  if (res.detail) {
+    return { detail: upsertPartDetailCache(lcscId, res.detail, 'jlcpcb') };
+  }
+  return res;
+}
+
+async function fetchWmscLcscDetailWithDiag(
+  lcscId: string,
+  maxAttempts = 2,
+): Promise<{ detail: Record<string, unknown> | null; error?: string }> {
+  const res = await fetchDetailEndpointWithRetry(
+    `https://wmsc.lcsc.com/ftps/wm/product/detail?productCode=${encodeURIComponent(lcscId)}`,
+    (raw) => {
+      const json = raw as { result?: Record<string, unknown> | null };
+      if (!json?.result || typeof json.result !== 'object') return null;
+      return { ...json.result, _detailSource: 'wmsc' };
+    },
+    { maxAttempts, timeoutMs: 6000, label: 'LCSC详情' },
+  );
+  if (res.detail) {
+    return { detail: upsertPartDetailCache(lcscId, res.detail, 'wmsc') };
+  }
+  return res;
 }
 
 async function fetchLcscDetail(lcscId: string): Promise<Record<string, unknown> | null> {
-  const wmsc = await fetchWmscLcscDetail(lcscId);
-  if (wmsc) return wmsc;
-  return fetchJlcpcbDetail(lcscId);
+  const cached = getCachedPartDetail(lcscId);
+  if (cached) return cached.detail;
+  const wmsc = await fetchWmscLcscDetailWithDiag(lcscId, 2);
+  if (wmsc.detail) return wmsc.detail;
+  const jlc = await fetchJlcpcbDetailWithDiag(lcscId, 2);
+  return jlc.detail;
 }
 
 function extractParams(detail: Record<string, unknown>, maxParams: number): Record<string, string> {
@@ -540,8 +788,19 @@ export async function searchParts(
     };
   }
 
-  // Verify real EDA library device & footprint for seeds missing EDA info
-  if (edaConnected) {
+  const compactMode = isBatchMode && seeds.length > 3;
+  const maxParams = compactMode ? 4 : 8;
+  const shouldInspectPins =
+    edaConnected &&
+    (Boolean(opts.inspect_eda_lib) ||
+      (!isBatchMode && LCSC_ID_RE.test(trimmedQuery)) ||
+      (isBatchMode && seeds.length <= 6));
+
+  // Verify real EDA library device & footprint + batch-inspect symbol pins in parallel with LCSC detail enrichment
+  const edaEnrichPromise = (async (): Promise<Map<string, string[]>> => {
+    const pinMap = new Map<string, string[]>();
+    if (!edaConnected) return pinMap;
+
     const missingEda = seeds.filter((s) => !s.edaDeviceUuid).map((s) => s.lcscId);
     if (missingEda.length > 0) {
       try {
@@ -569,20 +828,32 @@ export async function searchParts(
         // Leave hasEdaFootprint undefined if EDA RPC fails
       }
     }
-  }
 
-  const compactMode = isBatchMode && seeds.length > 3;
-  const maxParams = compactMode ? 4 : 8;
-  const shouldInspectPins =
-    edaConnected &&
-    (Boolean(opts.inspect_eda_lib) ||
-      (!isBatchMode && LCSC_ID_RE.test(trimmedQuery)) ||
-      (isBatchMode && seeds.length <= 6));
+    if (shouldInspectPins) {
+      // Fire all symbol pin inspections in the same microtask tick so CliMcpTransport coalesces them into 1 CLI invoke
+      const pinSeeds = seeds.filter((s) => Boolean(s.edaSymbolUuid));
+      if (pinSeeds.length > 0) {
+        const pinResults = await Promise.all(
+          pinSeeds.map((s) => tryInspectEdaSymbolPins(bridge, s.edaSymbolUuid!, s.edaLibraryUuid)),
+        );
+        for (let i = 0; i < pinSeeds.length; i++) {
+          const pins = pinResults[i];
+          if (pins && pins.length > 0) pinMap.set(pinSeeds[i].lcscId, pins);
+        }
+      }
+    }
+    return pinMap;
+  })();
 
-  // Enrich candidates in parallel from LCSC live detail endpoint
-  const enriched = await Promise.all(
-    seeds.map(async (seed): Promise<{ seed: CandidateSeed; found: boolean; item: PartSearchResult }> => {
-      const detail = await fetchLcscDetail(seed.lcscId);
+  // Enrich candidates in parallel from LCSC live detail endpoint (backed by TTL cache + concurrency limiter)
+  const [pinMap, details] = await Promise.all([
+    edaEnrichPromise,
+    Promise.all(seeds.map((seed) => fetchLcscDetail(seed.lcscId))),
+  ]);
+
+  const enriched = seeds.map(
+    (seed, idx): { seed: CandidateSeed; found: boolean; item: PartSearchResult } => {
+      const detail = details[idx];
       const stockNum =
         detail && typeof detail.stockNumber === 'number'
           ? detail.stockNumber
@@ -593,15 +864,7 @@ export async function searchParts(
         '';
       const libraryType = resolveLibraryTier(seed.isBasic, seed.isPreferred, detail?.smtLabel);
       const summary = extractCompactSummary(detail, seed.description);
-
-      let edaSymbolPins: string[] | undefined;
-      if (shouldInspectPins && seed.edaSymbolUuid) {
-        edaSymbolPins = await tryInspectEdaSymbolPins(
-          bridge,
-          seed.edaSymbolUuid,
-          seed.edaLibraryUuid,
-        );
-      }
+      const edaSymbolPins = pinMap.get(seed.lcscId);
 
       const found = Boolean(detail || seed.mpn || seed.edaDeviceUuid);
       return {
@@ -624,12 +887,12 @@ export async function searchParts(
             ? { eda_footprint_name: seed.edaFootprintName }
             : {}),
           ...(edaSymbolPins ? { eda_symbol_pins: edaSymbolPins } : {}),
-          has_datasheet: Boolean(detail && typeof detail.pdfUrl === 'string' && detail.pdfUrl),
+          has_datasheet: Boolean(detail && collectPdfUrlsFromDetail(detail).length > 0),
           ...(summary ? { summary } : {}),
           params: detail ? extractParams(detail, maxParams) : {},
         },
       };
-    }),
+    },
   );
 
   const missingIds = isBatchMode
@@ -681,8 +944,11 @@ export async function searchParts(
 
   const totalFound = results.length;
   if (!isBatchMode) {
+    // Denoise live LCSC results with the configured memory reranker before slicing.
+    results = await maybeRerankSearchResults(trimmedQuery, results);
     results = results.slice(0, cappedLimit);
   }
+  rememberPartMeta(results);
 
   const filters =
     pkgFilter || basicOnly || inStockOnly
@@ -872,11 +1138,19 @@ export function buildPartBaseVariants(rawMpn: string): string[] {
 /**
  * Build deterministic direct official PDF URLs for major semiconductor vendors
  * whose datasheet endpoints are verified to serve raw `%PDF-` without login/CAPTCHA.
+ * When `brand` is known (from LCSC/JLCPCB/EDA metadata), avoid falsely guessing an unrelated
+ * vendor for generic commodity prefixes like `SMAJ` / `SMBJ` / `LD1117` / `2N7002`.
  */
-function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
+export function buildOfficialDirectPdfCandidates(
+  mpn: string,
+  brand?: string,
+): OfficialPdfCandidate[] {
   const variants = buildPartBaseVariants(mpn);
   if (variants.length === 0) return [];
   const upper = mpn.trim().toUpperCase();
+  const cleanBrand = (brand ?? '').trim();
+  const brandConflictsWith = (vendorRe: RegExp): boolean =>
+    Boolean(cleanBrand && !vendorRe.test(cleanBrand));
   const out: OfficialPdfCandidate[] = [];
   const seen = new Set<string>();
   const add = (vendor: string, url: string) => {
@@ -885,15 +1159,17 @@ function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
     out.push({ vendor, url });
   };
 
-  // TI: TPS, TLV, LM, INA, SN74, TXS, TXB, OPA, ADS, BQ, TMP, MSP, DRV, UCC, CSD, ISO, LP59, LP29, REF, TCA, PCF, CD40, CD74, TPD
+  // TI: TPS, TLV, LM, INA, SN74, TXS, TXB, OPA, ADS, BQ, TMP, MSP, DRV, UCC, CSD, ISO, LP59, LP29, REF, TCA, CD40, CD74, TPD
   if (/^(TPS|TLV|LM|INA|SN74|SN65|TXS|TXB|OPA|ADS|BQ|TMP|MSP|DRV|UCC|CSD|ISO|LP59|LP29|LP38|REF|TCA|CD40|CD74|TPD|THS|DAC|ADC|XTR|AMC|REG|UC\d)/i.test(upper)) {
     for (const v of variants) {
       add('TI', `https://www.ti.com/lit/ds/symlink/${encodeURIComponent(v.toLowerCase())}.pdf`);
     }
   }
 
-  // ST: STM32, STM8, LD1117, LD39, L78, L79, TSV, TSU, USBLC6, STUSB, VL53, LSM6, LIS2, LIS3, M24, L298, VND, STPS
-  if (/^(STM32|STM8|LD1117|LD39|L78|L79|TSV|TSU|USBLC6|STUSB|VL53|LSM6|LIS2|LIS3|M24|L298|STPS|SMBJ|SMAJ|ESDALC)/i.test(upper)) {
+  // ST: core ST prefixes vs generic JEDEC/commodity prefixes (SMAJ/SMBJ/LD1117/L78/L79)
+  const isStSpecific = /^(STM32|STM8|LD39|TSV|TSU|USBLC6|STUSB|VL53|LSM6|LIS2|LIS3|M24|L298|STPS|ESDALC)/i.test(upper);
+  const isStCommodity = /^(SMBJ|SMAJ|LD1117|L78|L79)/i.test(upper);
+  if (isStSpecific || (isStCommodity && !brandConflictsWith(/\b(st|stmicro|stmicroelectronics)\b/i))) {
     for (const v of variants) {
       add('ST', `https://www.st.com/resource/en/datasheet/${encodeURIComponent(v.toLowerCase())}.pdf`);
     }
@@ -924,7 +1200,9 @@ function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
   }
 
   // Nexperia: PESD*, PMEG*, PMV*, 74LVC*, 74HC*, 74AHC*, BAS*, BAV*, BAT*, BSS*, 2N7002*, PDTC*, BC8*
-  if (/^(PESD|PMEG|PMV|PMN|PMP|74LVC|74HC|74AHC|74AUP|BAS|BAV|BAT|BSS|2N7002|PDTC|BC8|BZX|NX\d)/i.test(upper)) {
+  const isNexperiaSpecific = /^(PESD|PMEG|PMV|PMN|PMP|PDTC|NX\d)/i.test(upper);
+  const isNexperiaCommodity = /^(74LVC|74HC|74AHC|74AUP|BAS|BAV|BAT|BSS|2N7002|BC8|BZX)/i.test(upper);
+  if (isNexperiaSpecific || (isNexperiaCommodity && !brandConflictsWith(/\b(nexperia|nxp|philips)\b/i))) {
     for (const v of variants) {
       add(
         'Nexperia',
@@ -934,7 +1212,9 @@ function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
   }
 
   // onsemi: NCP*, NCV*, MC*, MBR*, MMBT*, FDN*, FDS*, FQP*, NTD*, CAT24*, FAN*, FUSB*, 2N7002*
-  if (/^(NCP|NCV|MC\d|MBR|MMBT|FDN|FDS|FQP|NTD|CAT24|FAN|FUSB|NL\d|2N7002|BAS|BAV|BAT|BSS)/i.test(upper)) {
+  const isOnsemiSpecific = /^(NCP|NCV|MC\d|FDN|FDS|FQP|NTD|CAT24|FAN|FUSB|NL\d)/i.test(upper);
+  const isOnsemiCommodity = /^(MBR|MMBT|2N7002|BAS|BAV|BAT|BSS)/i.test(upper);
+  if (isOnsemiSpecific || (isOnsemiCommodity && !brandConflictsWith(/\b(onsemi|on\s*semi|fairchild)\b/i))) {
     for (const v of variants) {
       add(
         'onsemi',
@@ -944,7 +1224,9 @@ function buildOfficialDirectPdfCandidates(mpn: string): OfficialPdfCandidate[] {
   }
 
   // Diodes Inc: AP2*, AP6*, AP7*, DMG*, DMN*, DMP*, PAM*, PI3*, PI5*, AL88*, B340*, B540*, SS14*, SS34*, S1M*
-  if (/^(AP2|AP3|AP6|AP7|DMG|DMN|DMP|PAM|PI3|PI5|AL88|ZXM|DMT|B[1-5]\d0|SS[1-5]\d)/i.test(upper)) {
+  const isDiodesSpecific = /^(AP2|AP3|AP6|AP7|DMG|DMN|DMP|PAM|PI3|PI5|AL88|ZXM|DMT)/i.test(upper);
+  const isDiodesCommodity = /^(B[1-5]\d0|SS[1-5]\d)/i.test(upper);
+  if (isDiodesSpecific || (isDiodesCommodity && !brandConflictsWith(/\bdiodes\b/i))) {
     for (const v of variants) {
       add('Diodes', `https://www.diodes.com/assets/Datasheets/${encodeURIComponent(v.toUpperCase())}.pdf`);
     }
@@ -973,34 +1255,53 @@ export function extractJsPdfRedirectUrl(buf: Buffer): string | null {
 
 async function tryDownloadValidPdf(
   url: string,
-  timeoutMs = 20000,
+  timeoutMs = 16000,
   depth = 0,
+  opts: { maxAttempts?: number; retryOn5xx?: boolean } = {},
 ): Promise<{ ok: true; buf: Buffer; resolvedUrl?: string } | { ok: false; reason: string }> {
-  try {
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: 'follow',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-        Accept: 'application/pdf,*/*;q=0.8',
-      },
-    });
-    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length >= 512 && buf.subarray(0, 5).toString('utf8').startsWith('%PDF-')) {
-      return { ok: true, buf, resolvedUrl: res.url || url };
-    }
-    if (depth === 0) {
-      const jsRedirect = extractJsPdfRedirectUrl(buf);
-      if (jsRedirect && jsRedirect !== url) {
-        return tryDownloadValidPdf(jsRedirect, timeoutMs, 1);
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? 2);
+  const retryOn5xx = opts.retryOn5xx ?? false;
+  let lastReason = '未知下载错误';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'follow',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'application/pdf,*/*;q=0.8',
+        },
+      });
+      if (!res.ok) {
+        lastReason = `HTTP ${res.status}`;
+        if (retryOn5xx && isRetryableHttpStatus(res.status) && attempt + 1 < maxAttempts) {
+          await sleepMs(350 * (attempt + 1));
+          continue;
+        }
+        return { ok: false, reason: lastReason };
       }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length >= 512 && buf.subarray(0, 5).toString('utf8').startsWith('%PDF-')) {
+        return { ok: true, buf, resolvedUrl: res.url || url };
+      }
+      if (depth === 0) {
+        const jsRedirect = extractJsPdfRedirectUrl(buf);
+        if (jsRedirect && jsRedirect !== url) {
+          return tryDownloadValidPdf(jsRedirect, timeoutMs, 1, opts);
+        }
+      }
+      return { ok: false, reason: '返回内容不是有效的 PDF 文件' };
+    } catch (err) {
+      lastReason = formatFetchError(err);
+      if (isRetryableNetworkError(err) && attempt + 1 < maxAttempts) {
+        await sleepMs(350 * (attempt + 1));
+        continue;
+      }
+      return { ok: false, reason: lastReason };
     }
-    return { ok: false, reason: '返回内容不是有效的 PDF 文件' };
-  } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
+  return { ok: false, reason: lastReason };
 }
 
 async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdfCandidate[]> {
@@ -1073,7 +1374,10 @@ function extractDetailPdfCandidates(detail: Record<string, unknown> | null): Off
   return out;
 }
 
-async function resolveMpnFallback(lcscId: string, bridge?: EdaBridge): Promise<string> {
+async function resolveMpnFallback(
+  lcscId: string,
+  bridge?: EdaBridge,
+): Promise<{ mpn: string; brand: string }> {
   if (bridge?.getContext().connected) {
     try {
       const found = await bridge.callEda('lib_Device.getByLcscIds', [[lcscId]], 5000);
@@ -1088,7 +1392,11 @@ async function resolveMpnFallback(lcscId: string, bridge?: EdaBridge): Promise<s
           (typeof other?.['Manufacturer Part'] === 'string' && other['Manufacturer Part'].trim()) ||
           (typeof item.name === 'string' && item.name.trim()) ||
           '';
-        if (candidate) return candidate;
+        const brand =
+          (typeof other?.['Manufacturer'] === 'string' && other['Manufacturer'].trim()) ||
+          (typeof item.manufacturer === 'string' && item.manufacturer.trim()) ||
+          '';
+        if (candidate) return { mpn: candidate, brand };
       }
     } catch {
       // ignore bridge failure and try jlcsearch fallback
@@ -1099,17 +1407,17 @@ async function resolveMpnFallback(lcscId: string, bridge?: EdaBridge): Promise<s
       `https://jlcsearch.tscircuit.com/api/search?q=${encodeURIComponent(lcscId)}&limit=3`,
       { signal: AbortSignal.timeout(5000) },
     );
-    if (!res.ok) return '';
+    if (!res.ok) return { mpn: '', brand: '' };
     const json = (await res.json()) as { components?: Array<Record<string, unknown>> };
     for (const c of json.components ?? []) {
       if (c.lcsc != null && normalizeLcscId(String(c.lcsc)) === lcscId && typeof c.mfr === 'string' && c.mfr.trim()) {
-        return c.mfr.trim();
+        return { mpn: c.mfr.trim(), brand: '' };
       }
     }
   } catch {
     // ignore
   }
-  return '';
+  return { mpn: '', brand: '' };
 }
 
 export async function fetchDatasheet(
@@ -1179,32 +1487,64 @@ export async function fetchDatasheet(
       addCandidate({ vendor: 'explicit_url', url: explicitUrl });
     }
 
-    // Fetch LCSC (wmsc -> JLCPCB fallback) detail if C-number provided
-    let lcscCandidates: OfficialPdfCandidate[] = [];
+    // Fetch LCSC (wmsc) + JLCPCB details in parallel with TTL cache & retry so transient TLS resets never drop PDF URLs
+    const lcscCandidates: OfficialPdfCandidate[] = [];
+    const seenLcscUrls = new Set<string>();
+    const detailErrors: string[] = [];
+    let brand = '';
+    let checkedWmsc = false;
     let checkedJlcpcb = false;
+
+    const absorbDetail = (detail: Record<string, unknown> | null) => {
+      if (!detail) return;
+      if (!mpn && typeof detail.productModel === 'string' && detail.productModel.trim()) {
+        mpn = detail.productModel.trim();
+      }
+      if (!brand && typeof detail.brandNameEn === 'string' && detail.brandNameEn.trim()) {
+        brand = detail.brandNameEn.trim();
+      }
+      for (const c of extractDetailPdfCandidates(detail)) {
+        if (seenLcscUrls.has(c.url)) continue;
+        seenLcscUrls.add(c.url);
+        lcscCandidates.push(c);
+      }
+    };
+
     if (normalizedLcsc && !hasExplicitUrl) {
-      const detail = await fetchLcscDetail(normalizedLcsc);
-      if (detail) {
-        if (detail._detailSource === 'jlcpcb') checkedJlcpcb = true;
-        if (!mpn && typeof detail.productModel === 'string' && detail.productModel.trim()) {
-          mpn = detail.productModel.trim();
-        }
-        lcscCandidates.push(...extractDetailPdfCandidates(detail));
+      const cachedDetail = getCachedPartDetail(normalizedLcsc);
+      if (cachedDetail) {
+        checkedWmsc = cachedDetail.hasWmsc;
+        checkedJlcpcb = cachedDetail.hasJlcpcb;
+        absorbDetail(cachedDetail.detail);
       }
-      // If wmsc detail existed but lacked a pdfUrl, also query JLCPCB component detail
-      if (!checkedJlcpcb && lcscCandidates.length === 0) {
-        checkedJlcpcb = true;
-        const jlcDetail = await fetchJlcpcbDetail(normalizedLcsc);
-        if (jlcDetail) {
-          if (!mpn && typeof jlcDetail.productModel === 'string' && jlcDetail.productModel.trim()) {
-            mpn = jlcDetail.productModel.trim();
-          }
-          lcscCandidates.push(...extractDetailPdfCandidates(jlcDetail));
+
+      // If cache missed or had no PDF URL, query unchecked sources (wmsc & jlcpcb) in parallel with retry!
+      if (lcscCandidates.length === 0) {
+        const [wmscRes, jlcRes] = await Promise.all([
+          !checkedWmsc
+            ? fetchWmscLcscDetailWithDiag(normalizedLcsc, 3)
+            : Promise.resolve({ detail: null as Record<string, unknown> | null, error: undefined }),
+          !checkedJlcpcb
+            ? fetchJlcpcbDetailWithDiag(normalizedLcsc, 2)
+            : Promise.resolve({ detail: null as Record<string, unknown> | null, error: undefined }),
+        ]);
+        if (!checkedWmsc) {
+          checkedWmsc = true;
+          if (wmscRes.detail) absorbDetail(wmscRes.detail);
+          else if (wmscRes.error) detailErrors.push(wmscRes.error);
+        }
+        if (!checkedJlcpcb) {
+          checkedJlcpcb = true;
+          if (jlcRes.detail) absorbDetail(jlcRes.detail);
+          else if (jlcRes.error) detailErrors.push(jlcRes.error);
         }
       }
-      // Last-resort MPN resolution via local EDA library / jlcsearch so official PDF fallback still works
-      if (!mpn) {
-        mpn = await resolveMpnFallback(normalizedLcsc, bridge);
+
+      // Last-resort MPN + brand resolution via local EDA library / jlcsearch when MPN is missing or mirror PDFs are unavailable
+      if (!mpn || (lcscCandidates.length === 0 && !brand)) {
+        const fb = await resolveMpnFallback(normalizedLcsc, bridge);
+        if (!mpn && fb.mpn) mpn = fb.mpn;
+        if (!brand && fb.brand) brand = fb.brand;
       }
     }
 
@@ -1212,9 +1552,9 @@ export async function fetchDatasheet(
       for (const c of lcscCandidates) addCandidate(c);
     }
 
-    // Add fast deterministic vendor official PDF URLs (TI/ST/ADI/NXP/Nexperia/onsemi/Diodes/Espressif)
+    // Add fast deterministic vendor official PDF URLs (brand-aware to avoid false guesses on generic TVS/passives)
     if (mpn && !hasExplicitUrl) {
-      for (const c of buildOfficialDirectPdfCandidates(mpn)) addCandidate(c);
+      for (const c of buildOfficialDirectPdfCandidates(mpn, brand)) addCandidate(c);
     }
 
     // If preferOfficial was set, still keep LCSC/JLCPCB PDF as a safe fallback after official URLs
@@ -1226,9 +1566,12 @@ export async function fetchDatasheet(
     const errors: string[] = [];
 
     for (const c of candidates) {
+      const isMirror = c.vendor === 'LCSC' || c.vendor === 'JLCPCB' || c.vendor === 'explicit_url';
       const res = await tryDownloadValidPdf(
         c.url,
-        c.vendor === 'LCSC' || c.vendor === 'JLCPCB' ? 22000 : 12000,
+        isMirror ? 16000 : 12000,
+        0,
+        { maxAttempts: 2, retryOn5xx: isMirror },
       );
       if (res.ok) {
         downloadedBuf = res.buf;
@@ -1239,13 +1582,26 @@ export async function fetchDatasheet(
       errors.push(`${c.vendor}: ${res.reason}`);
     }
 
-    // If LCSC wmsc PDF failed (e.g. datasheet.lcsc.com transient timeout) and JLCPCB hasn't been tried yet, try JLCPCB now
-    if (!downloadedBuf && normalizedLcsc && !hasExplicitUrl && !checkedJlcpcb) {
-      const jlcDetail = await fetchJlcpcbDetail(normalizedLcsc);
-      for (const c of extractDetailPdfCandidates(jlcDetail)) {
+    // If cached single-side PDF failed (e.g. datasheet.lcsc.com transient error) and the other mirror wasn't queried yet, try it now
+    if (!downloadedBuf && normalizedLcsc && !hasExplicitUrl && (!checkedWmsc || !checkedJlcpcb)) {
+      const [wmscExtra, jlcExtra] = await Promise.all([
+        !checkedWmsc
+          ? fetchWmscLcscDetailWithDiag(normalizedLcsc, 2)
+          : Promise.resolve({ detail: null as Record<string, unknown> | null, error: undefined }),
+        !checkedJlcpcb
+          ? fetchJlcpcbDetailWithDiag(normalizedLcsc, 2)
+          : Promise.resolve({ detail: null as Record<string, unknown> | null, error: undefined }),
+      ]);
+      if (wmscExtra.error) detailErrors.push(wmscExtra.error);
+      if (jlcExtra.error) detailErrors.push(jlcExtra.error);
+      const extraCandidates = [
+        ...extractDetailPdfCandidates(wmscExtra.detail),
+        ...extractDetailPdfCandidates(jlcExtra.detail),
+      ];
+      for (const c of extraCandidates) {
         if (seenUrls.has(c.url)) continue;
         seenUrls.add(c.url);
-        const res = await tryDownloadValidPdf(c.url, 22000);
+        const res = await tryDownloadValidPdf(c.url, 16000, 0, { maxAttempts: 2, retryOn5xx: true });
         if (res.ok) {
           downloadedBuf = res.buf;
           sourceLabel = c.vendor;
@@ -1263,7 +1619,7 @@ export async function fetchDatasheet(
       for (const c of searched) {
         if (seenUrls.has(c.url)) continue;
         seenUrls.add(c.url);
-        const res = await tryDownloadValidPdf(c.url, 15000);
+        const res = await tryDownloadValidPdf(c.url, 15000, 0, { maxAttempts: 2, retryOn5xx: false });
         if (res.ok) {
           downloadedBuf = res.buf;
           sourceLabel = `official-search:${c.vendor}`;
@@ -1275,11 +1631,12 @@ export async function fetchDatasheet(
     }
 
     if (!downloadedBuf) {
+      const allReasons = Array.from(new Set([...errors, ...detailErrors])).slice(0, 5);
       return {
         ok: false,
         lcsc_id: normalizedLcsc || fileKey,
         ...(mpn ? { mpn } : {}),
-        error: `未能获取有效 PDF 数据手册（已尝试 ${errors.slice(0, 4).join('；') || '无可用来源'}）`,
+        error: `未能获取有效 PDF 数据手册（已尝试 ${allReasons.join('；') || '无可用来源'}）`,
       };
     }
 

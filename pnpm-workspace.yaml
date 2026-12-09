@@ -9,6 +9,7 @@ allowBuilds:
   "@google/genai": false
   koffi: false
   protobufjs: false
+  onnxruntime-node: false
 
 minimumReleaseAgeExclude:
   - '@earendil-works/pi-agent-core@1.8.0'

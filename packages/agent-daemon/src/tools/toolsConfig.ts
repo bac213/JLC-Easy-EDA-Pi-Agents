@@ -1,0 +1,659 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export type WebSearchPreferredProvider =
+  | 'auto'
+  | 'deepseek'
+  | 'tavily'
+  | 'searxng'
+  | 'bing'
+  | 'sogou'
+  | 'duckduckgo'
+  | 'baidu';
+
+export type OcrProviderId = 'mistral' | 'zhipu' | 'openai_compat' | 'vision_fallback';
+export type MemoryEmbeddingProvider = 'disabled' | 'local-onnx' | 'openai-compatible';
+export type MemoryRerankerProvider = 'disabled' | 'local-onnx' | 'rerank-api';
+export type MemoryTrustLevel = 'candidate' | 'verified' | 'pinned';
+export type MemoryVectorQuant = 'fp16' | 'int8';
+export interface PartsMemoryConfig {
+  enabled: boolean;
+  autoIngestOnSelectionFinalize: boolean;
+  defaultTrustOnIngest: 'candidate' | 'verified';
+  rerankSearchParts: boolean;
+  maxVectorSpaces: number;
+  embedding: {
+    provider: MemoryEmbeddingProvider;
+    modelId: string;
+    baseUrl?: string;
+    apiKey?: string;
+    dimensions?: number;
+    queryPrefix?: string;
+    docPrefix?: string;
+    hfEndpoint?: string;
+    quantization: MemoryVectorQuant;
+  };
+  reranker: {
+    provider: MemoryRerankerProvider;
+    modelId: string;
+    baseUrl?: string;
+    apiKey?: string;
+    hfEndpoint?: string;
+    topK: number;
+  };
+  summarizer: {
+    enabled: boolean;
+    provider: string;
+    modelId: string;
+    baseUrl?: string;
+    apiKey?: string;
+  };
+}
+export const DEFAULT_PARTS_MEMORY_CONFIG: PartsMemoryConfig = {
+  enabled: true,
+  autoIngestOnSelectionFinalize: true,
+  defaultTrustOnIngest: 'candidate',
+  rerankSearchParts: true,
+  maxVectorSpaces: 2,
+  embedding: {
+    provider: 'disabled',
+    modelId: 'onnx-community/embeddinggemma-2-ONNX',
+    dimensions: 256,
+    queryPrefix: 'task: search result | query: ',
+    docPrefix: 'title: none | text: ',
+    quantization: 'fp16',
+  },
+  reranker: {
+    provider: 'disabled',
+    modelId: 'onnx-community/gte-multilingual-reranker-base',
+    topK: 16,
+  },
+  summarizer: {
+    enabled: false,
+    provider: 'deepseek',
+    modelId: '',
+  },
+};
+export const MEMORY_EMBEDDING_PROVIDERS: readonly MemoryEmbeddingProvider[] = [
+  'disabled',
+  'local-onnx',
+  'openai-compatible',
+];
+export const MEMORY_RERANKER_PROVIDERS: readonly MemoryRerankerProvider[] = [
+  'disabled',
+  'local-onnx',
+  'rerank-api',
+];
+export const MEMORY_TRUST_LEVELS: readonly MemoryTrustLevel[] = ['candidate', 'verified', 'pinned'];
+
+export interface ToolsConfig {
+  search: {
+    provider: WebSearchPreferredProvider;
+    tavilyApiKey?: string;
+    deepseekApiKey?: string;
+    searxngUrl?: string;
+  };
+  vision: {
+    enabled: boolean;
+    provider: string;
+    modelId: string;
+    baseUrl?: string;
+    apiKey?: string;
+  };
+  ocr: {
+    enabled: boolean;
+    provider: OcrProviderId;
+    modelId: string;
+    baseUrl?: string;
+    apiKey?: string;
+    autoFallbackScanned: boolean;
+  };
+  memory: PartsMemoryConfig;
+}
+
+export const DEFAULT_TOOLS_CONFIG: ToolsConfig = {
+  search: {
+    provider: 'auto',
+  },
+  vision: {
+    enabled: false,
+    provider: 'mistral',
+    modelId: 'mistral-large-4',
+  },
+  ocr: {
+    enabled: false,
+    provider: 'mistral',
+    modelId: 'mistral-ocr-4-1',
+    baseUrl: 'https://api.mistral.ai/v1',
+    autoFallbackScanned: true,
+  },
+  memory: DEFAULT_PARTS_MEMORY_CONFIG,
+};
+
+const VALID_SEARCH_PROVIDERS = new Set<WebSearchPreferredProvider>([
+  'auto',
+  'deepseek',
+  'tavily',
+  'searxng',
+  'bing',
+  'sogou',
+  'duckduckgo',
+  'baidu',
+]);
+
+const BUILTIN_OPENAI_COMPAT_BASE_URLS: Record<string, string> = {
+  mistral: 'https://api.mistral.ai/v1',
+  openai: 'https://api.openai.com/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  deepseek: 'https://api.deepseek.com/v1',
+  zai: 'https://api.z.ai/api/paas/v4',
+  'zai-coding-cn': 'https://open.bigmodel.cn/api/coding/paas/v4',
+  moonshot: 'https://api.moonshot.cn/v1',
+  xai: 'https://api.x.ai/v1',
+  groq: 'https://api.groq.com/openai/v1',
+  together: 'https://api.together.xyz/v1',
+  fireworks: 'https://api.fireworks.ai/inference/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
+  siliconflow: 'https://api.siliconflow.cn/v1',
+};
+
+const PROVIDER_ENV_VARS: Record<string, string[]> = {
+  mistral: ['MISTRAL_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  openrouter: ['OPENROUTER_API_KEY'],
+  deepseek: ['DEEPSEEK_API_KEY'],
+  zai: ['ZAI_API_KEY', 'ZHIPU_API_KEY'],
+  'zai-coding-cn': ['ZAI_CODING_CN_API_KEY', 'ZAI_API_KEY'],
+  anthropic: ['ANTHROPIC_API_KEY'],
+  google: ['GEMINI_API_KEY'],
+  moonshot: ['MOONSHOT_API_KEY'],
+  xai: ['XAI_API_KEY'],
+  groq: ['GROQ_API_KEY'],
+  together: ['TOGETHER_API_KEY'],
+  siliconflow: ['SILICONFLOW_API_KEY'],
+};
+
+export function resolvePiHomeDir(): string {
+  const configured = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (configured) return configured;
+  const fromCwd = path.resolve(process.cwd(), 'release', 'agent', 'pi-home');
+  if (fs.existsSync(fromCwd)) return fromCwd;
+  const fromMonorepo = path.resolve(process.cwd(), '..', '..', 'release', 'agent', 'pi-home');
+  if (fs.existsSync(fromMonorepo)) return fromMonorepo;
+  return fromCwd;
+}
+
+export function getToolsConfigPath(): string {
+  return path.join(resolvePiHomeDir(), 'tools-config.json');
+}
+
+function trimOpt(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim();
+  return s || undefined;
+}
+
+export function sanitizeToolsConfig(raw: unknown): ToolsConfig {
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const sRec =
+    rec.search && typeof rec.search === 'object' && !Array.isArray(rec.search)
+      ? (rec.search as Record<string, unknown>)
+      : {};
+  const vRec =
+    rec.vision && typeof rec.vision === 'object' && !Array.isArray(rec.vision)
+      ? (rec.vision as Record<string, unknown>)
+      : {};
+  const oRec =
+    rec.ocr && typeof rec.ocr === 'object' && !Array.isArray(rec.ocr)
+      ? (rec.ocr as Record<string, unknown>)
+      : {};
+
+  const rawSearchProv = trimOpt(sRec.provider)?.toLowerCase() as WebSearchPreferredProvider | undefined;
+  const searchProvider: WebSearchPreferredProvider =
+    rawSearchProv && VALID_SEARCH_PROVIDERS.has(rawSearchProv) ? rawSearchProv : 'auto';
+
+  const rawOcrProv = trimOpt(oRec.provider)?.toLowerCase();
+  const ocrProvider: OcrProviderId =
+    rawOcrProv === 'zhipu' || rawOcrProv === 'openai_compat' || rawOcrProv === 'vision_fallback'
+      ? rawOcrProv
+      : 'mistral';
+
+  return {
+    search: {
+      provider: searchProvider,
+      ...(trimOpt(sRec.tavilyApiKey) ? { tavilyApiKey: trimOpt(sRec.tavilyApiKey) } : {}),
+      ...(trimOpt(sRec.deepseekApiKey) ? { deepseekApiKey: trimOpt(sRec.deepseekApiKey) } : {}),
+      ...(trimOpt(sRec.searxngUrl) ? { searxngUrl: trimOpt(sRec.searxngUrl) } : {}),
+    },
+    vision: {
+      enabled: Boolean(vRec.enabled),
+      provider: trimOpt(vRec.provider) ?? DEFAULT_TOOLS_CONFIG.vision.provider,
+      modelId: trimOpt(vRec.modelId) ?? DEFAULT_TOOLS_CONFIG.vision.modelId,
+      ...(trimOpt(vRec.baseUrl) ? { baseUrl: trimOpt(vRec.baseUrl) } : {}),
+      ...(trimOpt(vRec.apiKey) ? { apiKey: trimOpt(vRec.apiKey) } : {}),
+    },
+    ocr: {
+      enabled: Boolean(oRec.enabled),
+      provider: ocrProvider,
+      modelId: trimOpt(oRec.modelId) ?? DEFAULT_TOOLS_CONFIG.ocr.modelId,
+      baseUrl: trimOpt(oRec.baseUrl) ?? DEFAULT_TOOLS_CONFIG.ocr.baseUrl,
+      ...(trimOpt(oRec.apiKey) ? { apiKey: trimOpt(oRec.apiKey) } : {}),
+      autoFallbackScanned:
+        typeof oRec.autoFallbackScanned === 'boolean' ? oRec.autoFallbackScanned : true,
+    },
+    memory: sanitizePartsMemoryConfig(rec.memory),
+  };
+}
+
+let cachedConfig: { path: string; mtimeMs: number; value: ToolsConfig } | null = null;
+
+export function clearToolsConfigCache(): void {
+  cachedConfig = null;
+}
+
+export function readToolsConfig(): ToolsConfig {
+  const cfgPath = getToolsConfigPath();
+  try {
+    if (!fs.existsSync(cfgPath)) {
+      cachedConfig = null;
+      return sanitizeToolsConfig({});
+    }
+    const stat = fs.statSync(cfgPath);
+    if (cachedConfig && cachedConfig.path === cfgPath && cachedConfig.mtimeMs === stat.mtimeMs) {
+      return cachedConfig.value;
+    }
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const value = sanitizeToolsConfig(parsed);
+    cachedConfig = { path: cfgPath, mtimeMs: stat.mtimeMs, value };
+    return value;
+  } catch {
+    return sanitizeToolsConfig({});
+  }
+}
+
+function readKeyFromAuthJson(provider: string): string | null {
+  const authPath = path.join(resolvePiHomeDir(), 'auth.json');
+  try {
+    if (!fs.existsSync(authPath)) return null;
+    const auth = JSON.parse(fs.readFileSync(authPath, 'utf8')) as Record<string, unknown>;
+    const entry = auth[provider] as Record<string, unknown> | string | undefined;
+    if (typeof entry === 'string' && entry.trim()) return entry.trim();
+    if (entry && typeof entry === 'object') {
+      const key =
+        (typeof entry.key === 'string' && entry.key.trim()) ||
+        (typeof entry.apiKey === 'string' && entry.apiKey.trim()) ||
+        (typeof entry.access === 'string' && entry.access.trim());
+      if (key) return key;
+    }
+  } catch {
+    // ignore malformed auth.json
+  }
+  return null;
+}
+
+function readProviderFromModelsJson(provider: string): { apiKey?: string; baseUrl?: string } {
+  const modelsPath = path.join(resolvePiHomeDir(), 'models.json');
+  try {
+    if (!fs.existsSync(modelsPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(modelsPath, 'utf8')) as {
+      providers?: Record<string, { apiKey?: string; baseUrl?: string }>;
+    };
+    const p = parsed.providers?.[provider];
+    if (!p || typeof p !== 'object') return {};
+    const rawKey = trimOpt(p.apiKey);
+    // Resolve env var indirection if models.json stores an env var name (e.g. MISTRAL_API_KEY)
+    const resolvedKey =
+      rawKey && /^[A-Z][A-Z0-9_]{2,}$/.test(rawKey) && process.env[rawKey]?.trim()
+        ? process.env[rawKey]!.trim()
+        : rawKey;
+    return {
+      ...(resolvedKey ? { apiKey: resolvedKey } : {}),
+      ...(trimOpt(p.baseUrl) ? { baseUrl: trimOpt(p.baseUrl) } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function resolveProviderApiKey(provider: string, explicitKey?: string): string | null {
+  const direct = trimOpt(explicitKey);
+  if (direct) return direct;
+
+  const p = provider.trim().toLowerCase();
+  const envVars = PROVIDER_ENV_VARS[p] ?? [];
+  for (const ev of envVars) {
+    const v = process.env[ev]?.trim();
+    if (v) return v;
+  }
+
+  const fromAuth = readKeyFromAuthJson(provider.trim()) ?? readKeyFromAuthJson(p);
+  if (fromAuth) return fromAuth;
+
+  const fromModels = readProviderFromModelsJson(provider.trim()).apiKey ?? readProviderFromModelsJson(p).apiKey;
+  if (fromModels) return fromModels;
+
+  return null;
+}
+
+export function resolveProviderBaseUrl(provider: string, explicitUrl?: string): string | null {
+  const direct = trimOpt(explicitUrl);
+  if (direct) return direct.replace(/\/+$/, '');
+
+  const p = provider.trim().toLowerCase();
+  const fromModels =
+    readProviderFromModelsJson(provider.trim()).baseUrl ?? readProviderFromModelsJson(p).baseUrl;
+  if (fromModels) return fromModels.replace(/\/+$/, '');
+
+  const builtin = BUILTIN_OPENAI_COMPAT_BASE_URLS[p];
+  return builtin ? builtin.replace(/\/+$/, '') : null;
+}
+
+interface CatalogModalityIndex {
+  mtimeMs: number;
+  byProviderAndId: Map<string, string[]>;
+  byId: Map<string, string[]>;
+}
+
+let cachedModalityIndex: CatalogModalityIndex | null = null;
+
+function loadModalityIndex(): CatalogModalityIndex | null {
+  const cachePath = path.join(resolvePiHomeDir(), 'models-dev-cache.json');
+  try {
+    if (!fs.existsSync(cachePath)) return null;
+    const stat = fs.statSync(cachePath);
+    if (cachedModalityIndex && cachedModalityIndex.mtimeMs === stat.mtimeMs) {
+      return cachedModalityIndex;
+    }
+    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as Record<
+      string,
+      {
+        models?: Record<
+          string,
+          { id?: string; canonical_model_id?: string; modalities?: { input?: string[] } }
+        >;
+      }
+    >;
+    const byProviderAndId = new Map<string, string[]>();
+    const byId = new Map<string, string[]>();
+
+    const putById = (k: string, inputs: string[]) => {
+      const key = k.trim().toLowerCase();
+      if (!key) return;
+      const prev = byId.get(key);
+      if (!prev || inputs.length > prev.length) {
+        byId.set(key, inputs);
+      }
+    };
+
+    for (const [provId, prov] of Object.entries(raw ?? {})) {
+      const pLow = provId.trim().toLowerCase();
+      for (const m of Object.values(prov?.models ?? {})) {
+        const id = typeof m?.id === 'string' ? m.id.trim().toLowerCase() : '';
+        if (!id) continue;
+        const inputs = Array.isArray(m.modalities?.input)
+          ? m.modalities.input.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
+          : ['text'];
+        byProviderAndId.set(`${pLow}::${id}`, inputs);
+        putById(id, inputs);
+        if (typeof m.canonical_model_id === 'string' && m.canonical_model_id.trim()) {
+          putById(m.canonical_model_id, inputs);
+        }
+        const slash = id.lastIndexOf('/');
+        if (slash >= 0) putById(id.slice(slash + 1), inputs);
+      }
+    }
+
+    cachedModalityIndex = { mtimeMs: stat.mtimeMs, byProviderAndId, byId };
+    return cachedModalityIndex;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveModelModalities(
+  provider: string | undefined,
+  modelId: string | undefined,
+): {
+  supportsVision: boolean;
+  supportsPdf: boolean;
+  input: string[];
+  source: 'models-dev' | 'models-json' | 'heuristic';
+} {
+  const idLow = (modelId ?? '').trim().toLowerCase();
+  const bare = idLow.includes('/') ? idLow.slice(idLow.lastIndexOf('/') + 1) : idLow;
+  const pLow = (provider ?? '').trim().toLowerCase();
+
+  const index = loadModalityIndex();
+  if (index && idLow) {
+    const found =
+      (pLow ? index.byProviderAndId.get(`${pLow}::${idLow}`) : undefined) ??
+      (pLow && bare !== idLow ? index.byProviderAndId.get(`${pLow}::${bare}`) : undefined) ??
+      index.byId.get(idLow) ??
+      (bare !== idLow ? index.byId.get(bare) : undefined);
+    if (found) {
+      return {
+        supportsVision: found.includes('image'),
+        supportsPdf: found.includes('pdf'),
+        input: found,
+        source: 'models-dev',
+      };
+    }
+  }
+
+  // Fallback to models.json input field
+  try {
+    const modelsPath = path.join(resolvePiHomeDir(), 'models.json');
+    if (fs.existsSync(modelsPath) && idLow) {
+      const parsed = JSON.parse(fs.readFileSync(modelsPath, 'utf8')) as {
+        providers?: Record<string, { models?: Array<{ id?: string; input?: string[] }> }>;
+      };
+      const provList = pLow && parsed.providers?.[pLow] ? [parsed.providers[pLow]] : Object.values(parsed.providers ?? {});
+      for (const prov of provList) {
+        for (const m of prov?.models ?? []) {
+          if (typeof m?.id === 'string' && m.id.trim().toLowerCase() === idLow && Array.isArray(m.input)) {
+            const inputs = m.input.map((x) => String(x).trim().toLowerCase());
+            return {
+              supportsVision: inputs.includes('image'),
+              supportsPdf: inputs.includes('pdf'),
+              input: inputs,
+              source: 'models-json',
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // Conservative heuristic: only mark native PDF for families known to support it natively
+  const heuristicPdf = /(mistral-large-4|claude-3|claude-4|claude-sonnet|claude-opus|gemini-|glm-5v)/i.test(idLow);
+  const heuristicVision =
+    heuristicPdf || /(vision|pixtral|4o|4\.1|4\.5|4\.6v|4v|vl|qvq|minimax-m4|minimax-m3)/i.test(idLow);
+  return {
+    supportsVision: heuristicVision,
+    supportsPdf: heuristicPdf,
+    input: ['text', ...(heuristicVision ? ['image'] : []), ...(heuristicPdf ? ['pdf'] : [])],
+    source: 'heuristic',
+  };
+}
+function asObjectRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+function asBoolWithDefault(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+function clampIntWithDefault(value: unknown, fallback: number, min: number, max: number): number {
+  const num =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  const rounded = Math.round(num);
+  if (rounded < min) return min;
+  if (rounded > max) return max;
+  return rounded;
+}
+const VALID_MEMORY_EMBEDDING_PROVIDERS = new Set<string>(MEMORY_EMBEDDING_PROVIDERS);
+const VALID_MEMORY_RERANKER_PROVIDERS = new Set<string>(MEMORY_RERANKER_PROVIDERS);
+const VALID_MEMORY_TRUST_LEVELS = new Set<string>(MEMORY_TRUST_LEVELS);
+export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
+  const rec = asObjectRecord(raw);
+  const eRec = asObjectRecord(rec.embedding);
+  const rRec = asObjectRecord(rec.reranker);
+  const sRec = asObjectRecord(rec.summarizer);
+  const rawEmbProvider = trimOpt(eRec.provider)?.toLowerCase();
+  const embeddingProvider: MemoryEmbeddingProvider =
+    rawEmbProvider && VALID_MEMORY_EMBEDDING_PROVIDERS.has(rawEmbProvider)
+      ? (rawEmbProvider as MemoryEmbeddingProvider)
+      : DEFAULT_PARTS_MEMORY_CONFIG.embedding.provider;
+  const rawRerankProvider = trimOpt(rRec.provider)?.toLowerCase();
+  const rerankerProvider: MemoryRerankerProvider =
+    rawRerankProvider && VALID_MEMORY_RERANKER_PROVIDERS.has(rawRerankProvider)
+      ? (rawRerankProvider as MemoryRerankerProvider)
+      : DEFAULT_PARTS_MEMORY_CONFIG.reranker.provider;
+  const rawTrust = trimOpt(rec.defaultTrustOnIngest)?.toLowerCase();
+  const defaultTrustOnIngest: 'candidate' | 'verified' =
+    rawTrust === 'verified' || rawTrust === 'candidate'
+      ? rawTrust
+      : DEFAULT_PARTS_MEMORY_CONFIG.defaultTrustOnIngest;
+  const rawQuant = trimOpt(eRec.quantization)?.toLowerCase();
+  const quantization: MemoryVectorQuant =
+    rawQuant === 'int8' || rawQuant === 'fp16'
+      ? rawQuant
+      : DEFAULT_PARTS_MEMORY_CONFIG.embedding.quantization;
+  const dimensions = clampIntWithDefault(
+    eRec.dimensions,
+    DEFAULT_PARTS_MEMORY_CONFIG.embedding.dimensions ?? 256,
+    1,
+    4096,
+  );
+  return {
+    enabled: asBoolWithDefault(rec.enabled, DEFAULT_PARTS_MEMORY_CONFIG.enabled),
+    autoIngestOnSelectionFinalize: asBoolWithDefault(
+      rec.autoIngestOnSelectionFinalize,
+      DEFAULT_PARTS_MEMORY_CONFIG.autoIngestOnSelectionFinalize,
+    ),
+    defaultTrustOnIngest,
+    rerankSearchParts: asBoolWithDefault(
+      rec.rerankSearchParts,
+      DEFAULT_PARTS_MEMORY_CONFIG.rerankSearchParts,
+    ),
+    maxVectorSpaces: clampIntWithDefault(
+      rec.maxVectorSpaces,
+      DEFAULT_PARTS_MEMORY_CONFIG.maxVectorSpaces,
+      1,
+      10,
+    ),
+    embedding: {
+      provider: embeddingProvider,
+      modelId: trimOpt(eRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.embedding.modelId,
+      ...(trimOpt(eRec.baseUrl) ? { baseUrl: trimOpt(eRec.baseUrl) } : {}),
+      ...(trimOpt(eRec.apiKey) ? { apiKey: trimOpt(eRec.apiKey) } : {}),
+      dimensions,
+      queryPrefix:
+        typeof eRec.queryPrefix === 'string'
+          ? eRec.queryPrefix
+          : DEFAULT_PARTS_MEMORY_CONFIG.embedding.queryPrefix,
+      docPrefix:
+        typeof eRec.docPrefix === 'string'
+          ? eRec.docPrefix
+          : DEFAULT_PARTS_MEMORY_CONFIG.embedding.docPrefix,
+      ...(trimOpt(eRec.hfEndpoint) ? { hfEndpoint: trimOpt(eRec.hfEndpoint) } : {}),
+      quantization,
+    },
+    reranker: {
+      provider: rerankerProvider,
+      modelId: trimOpt(rRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.reranker.modelId,
+      ...(trimOpt(rRec.baseUrl) ? { baseUrl: trimOpt(rRec.baseUrl) } : {}),
+      ...(trimOpt(rRec.apiKey) ? { apiKey: trimOpt(rRec.apiKey) } : {}),
+      ...(trimOpt(rRec.hfEndpoint) ? { hfEndpoint: trimOpt(rRec.hfEndpoint) } : {}),
+      topK: clampIntWithDefault(rRec.topK, DEFAULT_PARTS_MEMORY_CONFIG.reranker.topK, 4, 50),
+    },
+    summarizer: {
+      enabled: asBoolWithDefault(sRec.enabled, DEFAULT_PARTS_MEMORY_CONFIG.summarizer.enabled),
+      provider: trimOpt(sRec.provider) ?? DEFAULT_PARTS_MEMORY_CONFIG.summarizer.provider,
+      modelId:
+        typeof sRec.modelId === 'string'
+          ? sRec.modelId.trim()
+          : DEFAULT_PARTS_MEMORY_CONFIG.summarizer.modelId,
+      ...(trimOpt(sRec.baseUrl) ? { baseUrl: trimOpt(sRec.baseUrl) } : {}),
+      ...(trimOpt(sRec.apiKey) ? { apiKey: trimOpt(sRec.apiKey) } : {}),
+    },
+  };
+}
+const MEMORY_PROVIDER_HINTS: Array<{ re: RegExp; provider: string }> = [
+  { re: /siliconflow/i, provider: 'siliconflow' },
+  { re: /openrouter/i, provider: 'openrouter' },
+  { re: /deepseek/i, provider: 'deepseek' },
+  { re: /mistral/i, provider: 'mistral' },
+  { re: /moonshot/i, provider: 'moonshot' },
+  { re: /bigmodel|z\.ai/i, provider: 'zai' },
+  { re: /x\.ai/i, provider: 'xai' },
+  { re: /groq/i, provider: 'groq' },
+  { re: /together/i, provider: 'together' },
+  { re: /fireworks/i, provider: 'fireworks' },
+  { re: /nvidia/i, provider: 'nvidia' },
+  { re: /openai/i, provider: 'openai' },
+];
+function guessProviderFromBaseUrl(baseUrl?: string): string | null {
+  const url = trimOpt(baseUrl);
+  if (!url) return null;
+  for (const hint of MEMORY_PROVIDER_HINTS) {
+    if (hint.re.test(url)) return hint.provider;
+  }
+  return null;
+}
+function firstEnvValue(names: string[]): string | null {
+  for (const name of names) {
+    const v = process.env[name]?.trim();
+    if (v) return v;
+  }
+  return null;
+}
+export function resolveMemoryEmbeddingApiKey(
+  cfg: PartsMemoryConfig['embedding'],
+): string | null {
+  const direct = trimOpt(cfg?.apiKey);
+  if (direct) return direct;
+  if (cfg?.provider !== 'openai-compatible') return null;
+  const fromEnv = firstEnvValue([
+    'EDA_MEMORY_EMBEDDING_API_KEY',
+    'MEMORY_EMBEDDING_API_KEY',
+    'OPENAI_API_KEY',
+  ]);
+  if (fromEnv) return fromEnv;
+  const guessed = guessProviderFromBaseUrl(cfg?.baseUrl);
+  if (guessed) {
+    const key = resolveProviderApiKey(guessed);
+    if (key) return key;
+  }
+  return resolveProviderApiKey('openai');
+}
+export function resolveMemoryRerankerApiKey(cfg: PartsMemoryConfig['reranker']): string | null {
+  const direct = trimOpt(cfg?.apiKey);
+  if (direct) return direct;
+  if (cfg?.provider !== 'rerank-api') return null;
+  const fromEnv = firstEnvValue(['EDA_MEMORY_RERANKER_API_KEY', 'MEMORY_RERANKER_API_KEY']);
+  if (fromEnv) return fromEnv;
+  const guessed = guessProviderFromBaseUrl(cfg?.baseUrl);
+  if (guessed) {
+    const key = resolveProviderApiKey(guessed);
+    if (key) return key;
+  }
+  return resolveProviderApiKey('openai');
+}
+export function resolveMemorySummarizerApiKey(cfg: PartsMemoryConfig['summarizer']): string | null {
+  const direct = trimOpt(cfg?.apiKey);
+  if (direct) return direct;
+  const fromEnv = firstEnvValue(['EDA_MEMORY_SUMMARIZER_API_KEY', 'MEMORY_SUMMARIZER_API_KEY']);
+  if (fromEnv) return fromEnv;
+  return resolveProviderApiKey(trimOpt(cfg?.provider) ?? 'deepseek');
+}
+export function resolveMemorySummarizerBaseUrl(cfg: PartsMemoryConfig['summarizer']): string | null {
+  return resolveProviderBaseUrl(trimOpt(cfg?.provider) ?? 'deepseek', cfg?.baseUrl);
+}

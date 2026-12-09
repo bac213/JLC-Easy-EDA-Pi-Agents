@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { readToolsConfig, resolveProviderApiKey } from './toolsConfig.js';
 
 const require = createRequire(import.meta.url);
 
@@ -123,6 +124,10 @@ function cleanMarkdown(raw: string | undefined, maxLen: number): { text: string;
  * Resolve DeepSeek API key from env or Pi's auth.json/models.json (never logged or returned).
  */
 function resolveDeepSeekApiKey(): string | null {
+  const fromTools = readToolsConfig().search.deepseekApiKey?.trim();
+  if (fromTools) return fromTools;
+  const fromResolved = resolveProviderApiKey('deepseek');
+  if (fromResolved) return fromResolved;
   const fromEnv = process.env.DEEPSEEK_API_KEY?.trim();
   if (fromEnv) return fromEnv;
 
@@ -616,9 +621,10 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
   }
 
   const tried: NonNullable<UnifiedWebSearchOutput['tried']> = [];
+  const toolsCfg = readToolsConfig();
   const dsKey = resolveDeepSeekApiKey();
-  const tavilyKey = process.env.TAVILY_API_KEY?.trim() || null;
-  const searxngUrl = process.env.SEARXNG_URL?.trim() || null;
+  const tavilyKey = toolsCfg.search.tavilyApiKey || process.env.TAVILY_API_KEY?.trim() || null;
+  const searxngUrl = toolsCfg.search.searxngUrl || process.env.SEARXNG_URL?.trim() || null;
 
   const requestedEngines = Array.isArray(input.engines)
     ? input.engines.map((e) => e.trim().toLowerCase()).filter(Boolean)
@@ -629,7 +635,8 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
   if (requestedEngines.length > 0) {
     route.push(...requestedEngines);
   } else {
-    const preferredEnv = (process.env.EDA_SEARCH_PROVIDER ?? '').trim().toLowerCase();
+    const preferredFromCfg = toolsCfg.search.provider !== 'auto' ? toolsCfg.search.provider : '';
+    const preferredEnv = preferredFromCfg || (process.env.EDA_SEARCH_PROVIDER ?? '').trim().toLowerCase();
     if (preferredEnv && preferredEnv !== 'auto') route.push(preferredEnv);
     if (dsKey) route.push('deepseek');
     if (tavilyKey) route.push('tavily');
