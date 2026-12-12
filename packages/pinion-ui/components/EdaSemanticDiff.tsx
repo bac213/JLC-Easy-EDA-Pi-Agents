@@ -11,6 +11,7 @@ import {
   type EdaChangeType,
   type EdaFileDiff,
   type EdaSemanticChange,
+  type Eprj3FilePayload,
 } from "@/lib/eda/eprj3";
 import { EdaDrawingCompare } from "./EdaDrawingCompare";
 import { useI18n } from "./I18nProvider";
@@ -80,11 +81,14 @@ export function EdaSemanticDiff({
   fileDiff,
   baseRef,
   headRef,
+  loadFile,
 }: {
   projectDir: string;
   fileDiff: EdaFileDiff;
   baseRef: string;
   headRef: string;
+  /** Optional loader for sides that do not live in one project (M2-B). */
+  loadFile?: (relPath: string, ref: string) => Promise<Eprj3FilePayload>;
 }) {
   const { t } = useI18n();
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -209,6 +213,7 @@ export function EdaSemanticDiff({
           baseRef={baseRef}
           headRef={headRef}
           highlightDesignators={highlight}
+          loadFile={loadFile}
         />
       </div>
     </div>

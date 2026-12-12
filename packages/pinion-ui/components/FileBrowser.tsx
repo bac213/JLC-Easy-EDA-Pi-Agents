@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { CSSProperties } from "react";
 import {
   ArrowLeft,
   ChevronUp,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { useDirectoryListing, useFilePreview } from "@/hooks/useFileBrowser";
 import { useEprj3File, useEprj3Tree } from "@/hooks/useEprj3";
+import { useRightPanelWidth } from "@/hooks/useRightPanelWidth";
 import { loadFileViewPreference, saveFileViewPreference } from "@/lib/layout";
 import { baseName, cn } from "@/lib/utils";
 import {
@@ -38,6 +40,7 @@ import { FileEntries } from "./FileEntries";
 import { FilePreview } from "./FilePreview";
 import {
   PanelIconButton as IconButton,
+  RightPanelResizer,
   rightPanelClass,
   type RightPanelMode,
 } from "./RightPanel";
@@ -47,6 +50,14 @@ export type FilePanelMode = RightPanelMode;
 
 /** Which project browser the rail shows: the EDA tree or the classic listing. */
 type BrowserScope = "eda" | "all";
+
+/**
+ * How long a parked viewer (a drawing that is no longer on screen) stays alive
+ * before it is destroyed. Destroying the canvas app blocks the renderer for
+ * about a second, so it must never happen on a click — only after a quiet
+ * period, and the memory is released soon enough for low-end machines.
+ */
+const VIEWER_PARK_MS = 60_000;
 
 /**
  * Right-hand file browser for the active session's project folder.
@@ -92,6 +103,18 @@ export function FileBrowser({
   const [scope, setScope] = useState<BrowserScope | null>(null);
   const [docsOnly, setDocsOnly] = useState(false);
   const [edaSelection, setEdaSelection] = useState<EdaTreeSelection | null>(null);
+  /**
+   * The last drawing that finished loading. The viewer stays mounted on it
+   * while a document (or nothing) is selected: tearing the heavy canvas app
+   * down on every click used to freeze the rail for ~1s.
+   */
+  const [viewer, setViewer] = useState<{
+    relPath: string;
+    title: string;
+    content: string;
+    revision: string;
+  } | null>(null);
+  const panelWidth = useRightPanelWidth();
 
   useEffect(() => {
     setView(loadFileViewPreference());
@@ -145,14 +168,37 @@ export function FileBrowser({
   const edaDocSel = edaSelection?.kind === "doc" ? edaSelection : null;
   const edaFile = useEprj3File(cwd, edaView && edaSelection ? edaSelection.relPath : null);
   const edaContent = edaFile.data?.content ?? "";
+
+  // Latch the drawing once it is on disk-backed state, so opening a document
+  // next to it never re-loads (or destroys) the viewer.
+  useEffect(() => {
+    if (!edaDrawing) return;
+    const content = edaFile.data?.content;
+    if (!content) return;
+    setViewer({
+      relPath: edaDrawing.relPath,
+      title: edaDrawing.title,
+      content,
+      revision: revisionLabel(edaFile.data?.ref),
+    });
+  }, [edaDrawing, edaFile.data]);
+
+  useEffect(() => {
+    if (edaDrawing || !viewer) return;
+    const timer = setTimeout(() => setViewer(null), VIEWER_PARK_MS);
+    return () => clearTimeout(timer);
+  }, [edaDrawing, viewer]);
   const yamlSummary = useMemo(
     () => (edaDocSel ? summarizeYamlDoc(edaDocSel.relPath, edaContent) : null),
     [edaDocSel, edaContent],
   );
 
-  // A drawing needs room; a text document is fine in the narrow rail. Clip
-  // this to docked mode only — "full" already owns the viewport.
-  const wide = Boolean(expanded) || Boolean(edaView && edaDrawing);
+  // A drawing or a document needs room: in the narrow docked rail the tree
+  // column alone leaves ~100px for the preview. Clip this to docked mode only —
+  // "full" already owns the viewport. A width the user dragged to always wins
+  // over the automatic one.
+  const wide =
+    panelWidth.width === null && (Boolean(expanded) || Boolean(edaView && edaSelection));
 
   // Escape unwinds one layer at a time: lightbox → preview → full → closed.
   useEffect(() => {
@@ -203,8 +249,10 @@ export function FileBrowser({
       }
     : null;
 
-  const drawingPane = edaDrawing && (
-    <div className="flex min-h-0 flex-1 flex-col">
+  // The viewer renders the latched drawing; while a document is open it is
+  // parked (`hidden` + `paused`) instead of being destroyed.
+  const drawingPane = viewer && (
+    <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !edaDrawing && "hidden")}>
       <div className="flex shrink-0 items-center gap-1.5 border-b border-line/70 bg-app px-2 py-1">
         <button
           type="button"
@@ -215,29 +263,33 @@ export function FileBrowser({
           <ArrowLeft size={13} />
         </button>
         <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-fg">
-          {edaDrawing.title}
+          {viewer.title}
         </span>
         <span className="hidden shrink-0 truncate font-mono text-[10px] text-fg-faint sm:block">
-          {edaDrawing.relPath}
+          {viewer.relPath}
         </span>
+        {edaDrawing && edaFile.loading && viewer.relPath !== edaDrawing.relPath && (
+          <Loader2 size={12} className="shrink-0 animate-spin text-fg-subtle" />
+        )}
       </div>
       <div className="min-h-0 flex-1">
-        {edaFile.loading ? (
-          <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-fg-subtle">
-            <Loader2 size={14} className="animate-spin" /> {t("eda.viewer.loading")}
-          </div>
-        ) : edaFile.error ? (
+        {edaDrawing && edaFile.error ? (
           <p className="px-4 py-10 text-center text-[12px] text-danger-soft">{edaFile.error}</p>
-        ) : !edaContent ? (
+        ) : edaDrawing && !edaFile.loading && !edaContent ? (
           <p className="px-4 py-10 text-center text-[12px] text-fg-faint">
             {t("eda.viewer.empty")}
           </p>
+        ) : !viewer.content ? (
+          <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-fg-subtle">
+            <Loader2 size={14} className="animate-spin" /> {t("eda.viewer.loading")}
+          </div>
         ) : (
           <EasyEdaViewerFrame
-            fileName={baseName(edaDrawing.relPath)}
-            content={edaContent}
+            fileName={baseName(viewer.relPath)}
+            content={viewer.content}
             projectId={cwd}
-            revision={revisionLabel(edaFile.data?.ref)}
+            revision={viewer.revision}
+            paused={!edaDrawing}
           />
         )}
       </div>
@@ -282,10 +334,10 @@ export function FileBrowser({
   );
 
   const edaBody = (
-    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
       <div
         className={cn(
-          "min-h-0 flex-col overflow-y-auto border-line/60 pb-2 md:border-r",
+          "min-h-0 min-w-0 flex-col overflow-y-auto border-line/60 pb-2 md:border-r",
           edaSelection ? "hidden md:flex md:w-[240px] md:shrink-0" : "flex flex-1",
         )}
       >
@@ -313,8 +365,15 @@ export function FileBrowser({
           />
         )}
       </div>
-      {edaSelection && (
-        <div className="flex min-h-0 flex-1 flex-col">{edaDrawing ? drawingPane : docPane}</div>
+      {(edaSelection || viewer) && (
+        <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !edaSelection && "hidden")}>
+          {drawingPane}
+          {edaDocSel && (
+            // The document is the only scrollable surface of the pane: without
+            // it the markdown just overflowed the rail and the wheel did nothing.
+            <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">{docPane}</div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -376,7 +435,26 @@ export function FileBrowser({
   );
 
   return (
-    <aside aria-label="File browser" className={rightPanelClass(mode, wide)}>
+    <aside
+      aria-label="File browser"
+      className={rightPanelClass(mode, wide, panelWidth.width !== null, panelWidth.dragging)}
+      style={
+        panelWidth.width !== null
+          ? ({ "--rp-width": `${panelWidth.width}px` } as CSSProperties)
+          : undefined
+      }
+    >
+      {mode === "docked" && (
+        <RightPanelResizer
+          label={t("panel.resize")}
+          title={t("panel.resize")}
+          onPreview={panelWidth.preview}
+          onCommit={panelWidth.commit}
+          onReset={panelWidth.reset}
+          onDragging={panelWidth.setDragging}
+          currentWidth={panelWidth.width}
+        />
+      )}
       <div className="flex shrink-0 items-center gap-1 border-b border-line/80 bg-app px-2 py-1.5">
         {!edaView && (
           <IconButton

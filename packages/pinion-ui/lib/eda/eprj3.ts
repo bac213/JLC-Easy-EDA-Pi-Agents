@@ -178,7 +178,10 @@ function normalizeDocs(raw: unknown): Eprj3Doc[] {
       return doc;
     })
     .filter((d): d is Eprj3Doc => d !== null)
-    .sort((a, b) => a.relPath.localeCompare(b.relPath));
+    // Numbers first, so `T2-breath-clock` sorts before `T10-late`.
+    .sort((a, b) =>
+      a.relPath.localeCompare(b.relPath, undefined, { numeric: true, sensitivity: "base" }),
+    );
 }
 
 export function emptyEprj3Tree(error: string | null = null): Eprj3Tree {
@@ -254,6 +257,42 @@ export function normalizeEprj3File(raw: unknown): Eprj3FilePayload {
     size: num(r.size),
     error: str(r.error) || null,
   };
+}
+
+/** Directory a document lives in (`""` for a project-root file). */
+export function docDirOf(relPath: string): string {
+  const slash = relPath.lastIndexOf("/");
+  return slash <= 0 ? "" : relPath.slice(0, slash);
+}
+
+/** Documents that share one directory, e.g. a `T1-power` module folder. */
+export interface Eprj3DocGroup {
+  /** Directory relative to the project root; `""` for root-level documents. */
+  dir: string;
+  /** Last path segment — the row label (`T1-power`). */
+  label: string;
+  docs: Eprj3Doc[];
+}
+
+/**
+ * Bucket documents by the directory they live in, so two modules' `design.md` /
+ * `circuit.yaml` never read as duplicates. Groups keep the order of the list
+ * they came from (already sorted by path, numbers first), so a folder appears
+ * where its first file used to sit.
+ */
+export function groupDocs(docs: readonly Eprj3Doc[]): Eprj3DocGroup[] {
+  const buckets = new Map<string, Eprj3Doc[]>();
+  for (const doc of docs) {
+    const dir = docDirOf(doc.relPath);
+    const bucket = buckets.get(dir);
+    if (bucket) bucket.push(doc);
+    else buckets.set(dir, [doc]);
+  }
+  return [...buckets.entries()].map(([dir, group]) => ({
+    dir,
+    label: dir.slice(dir.lastIndexOf("/") + 1) || dir,
+    docs: group,
+  }));
 }
 
 /** Short badge text for a document row: `Plan` / `Circuit` / `MD` / `YAML`. */export function docBadge(kind: Eprj3DocKind): string {

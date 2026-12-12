@@ -94,6 +94,7 @@ export function EasyEdaViewerFrame({
   highlightDesignators,
   onReady,
   hidden = false,
+  paused = false,
   className,
 }: {
   fileName: string;
@@ -104,6 +105,12 @@ export function EasyEdaViewerFrame({
   onReady?: (api: EasyEdaViewerApi) => void;
   /** Park the frame off-screen (snapshot mode) — it still stays mounted. */
   hidden?: boolean;
+  /**
+   * Park the frame with `display: none` while another surface (a document
+   * preview) is on top. Tearing the heavy canvas app down blocks the renderer
+   * for ~1s, so it is kept alive and only paused; resuming refits the canvas.
+   */
+  paused?: boolean;
   className?: string;
 }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -192,6 +199,14 @@ export function EasyEdaViewerFrame({
     }
   }, [ready, highlightKey]);
 
+  // Coming back from `paused` the canvas is laid out again: refit it.
+  useEffect(() => {
+    if (paused) return;
+    const api = apiRef.current;
+    if (!ready || !api) return;
+    api.fit?.();
+  }, [paused, ready]);
+
   const fit = useCallback(() => apiRef.current?.fit?.(), []);
   const clear = useCallback(() => apiRef.current?.clearSelection?.(), []);
   const highlighted = highlightKey ? highlightKey.split(",").length : 0;
@@ -203,6 +218,7 @@ export function EasyEdaViewerFrame({
         "flex min-h-0 min-w-0 flex-col bg-panel",
         hidden && "pointer-events-none absolute -left-[10000px] top-0 h-[800px] w-[1200px] opacity-0",
         !hidden && "h-full w-full",
+        paused && "hidden",
         className,
       )}
     >

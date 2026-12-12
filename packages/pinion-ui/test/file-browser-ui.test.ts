@@ -15,6 +15,7 @@ import type { createRoot } from "react-dom/client";
 import { loadReactDom } from "./helpers/dom";
 import { Window } from "happy-dom";
 import { AppShell } from "@/components/AppShell";
+import { translate } from "@/lib/i18n";
 import { FileBrowser } from "@/components/FileBrowser";
 import { FileEntries } from "@/components/FileEntries";
 import { FilePreview } from "@/components/FilePreview";
@@ -234,7 +235,7 @@ describe("non-previewable files", () => {
 describe("AppShell entry point", () => {
   test("the file browser is collapsed by default behind a toggle", () => {
     const html = renderToString(createElement(AppShell));
-    expect(html).toContain('title="Toggle file browser"');
+    expect(html).toContain(`title="${translate("zh-CN", "nav.toggleFiles")}"`);
     expect(html).not.toContain('aria-label="File browser"');
   });
 });

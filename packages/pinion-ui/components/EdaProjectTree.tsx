@@ -14,6 +14,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
   docBadge,
+  groupDocs,
   sheetLabel,
   type Eprj3Board,
   type Eprj3Doc,
@@ -241,6 +242,35 @@ export function EdaProjectTree({
     />
   );
 
+  const docRow = (doc: Eprj3Doc, depth: number) => (
+    <Row
+      key={doc.relPath}
+      depth={depth}
+      active={selected?.relPath === doc.relPath}
+      onClick={() => onOpenDoc(doc)}
+      testPath={doc.relPath}
+      testKind="eda-doc"
+      title={doc.relPath}
+      leading={
+        <>
+          <span className="w-[11px] shrink-0" />
+          <FileText size={12} className="shrink-0 text-fg-subtle" />
+        </>
+      }
+      label={doc.name}
+      badge={
+        <span
+          className={cn(
+            "shrink-0 rounded px-1 py-px text-[9.5px] font-semibold uppercase tracking-wide",
+            DOC_TONE[doc.kind],
+          )}
+        >
+          {docBadge(doc.kind)}
+        </span>
+      }
+    />
+  );
+
   return (
     <div className={cn("min-h-0 select-none", className)} data-testid="eda-project-tree">
       <Row
@@ -313,34 +343,40 @@ export function EdaProjectTree({
       {tree.docs.length === 0 ? (
         <p className="px-3 py-1.5 text-[11px] text-fg-faint">{t("eda.tree.noDocs")}</p>
       ) : (
-        tree.docs.map((doc) => (
-          <Row
-            key={doc.relPath}
-            depth={1}
-            active={selected?.relPath === doc.relPath}
-            onClick={() => onOpenDoc(doc)}
-            testPath={doc.relPath}
-            testKind="eda-doc"
-            title={doc.relPath}
-            leading={
-              <>
-                <span className="w-[11px] shrink-0" />
-                <FileText size={12} className="shrink-0 text-fg-subtle" />
-              </>
-            }
-            label={doc.name}
-            badge={
-              <span
-                className={cn(
-                  "shrink-0 rounded px-1 py-px text-[9.5px] font-semibold uppercase tracking-wide",
-                  DOC_TONE[doc.kind],
-                )}
-              >
-                {docBadge(doc.kind)}
-              </span>
-            }
-          />
-        ))
+        // Grouped by directory: two modules each holding a `design.md` must not
+        // read as the same file twice. Root-level documents stay ungrouped.
+        groupDocs(tree.docs).map((group) => {
+          if (group.dir === "") return group.docs.map((doc) => docRow(doc, 1));
+          const id = `docdir:${group.dir}`;
+          const open = isOpen(id);
+          return (
+            <div key={id}>
+              <Row
+                depth={1}
+                onClick={() => toggle(id)}
+                title={group.dir}
+                testPath={id}
+                testKind="eda-doc-dir"
+                leading={
+                  <>
+                    <ChevronDown
+                      size={11}
+                      className={cn("shrink-0 text-fg-faint transition", !open && "-rotate-90")}
+                    />
+                    <Folder size={12} className="shrink-0 text-fg-subtle" />
+                  </>
+                }
+                label={group.label}
+                trailing={
+                  <span className="shrink-0 font-mono text-[10px] text-fg-faint">
+                    {group.docs.length}
+                  </span>
+                }
+              />
+              {open && group.docs.map((doc) => docRow(doc, 2))}
+            </div>
+          );
+        })
       )}
     </div>
   );

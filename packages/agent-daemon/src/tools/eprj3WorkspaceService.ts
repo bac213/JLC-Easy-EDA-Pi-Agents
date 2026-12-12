@@ -192,7 +192,7 @@ async function commitChanges(projectDir: string, message: string): Promise<strin
 
 const pendingGit = new Map<string, Promise<unknown>>();
 
-async function withProjectGit<T>(projectDir: string, operation: () => Promise<T>): Promise<T> {
+export async function withProjectGit<T>(projectDir: string, operation: () => Promise<T>): Promise<T> {
   const key = normalizedProjectDir(await fs.realpath(projectDir));
   const previous = pendingGit.get(key);
   const current = previous ? previous.then(operation, operation) : operation();

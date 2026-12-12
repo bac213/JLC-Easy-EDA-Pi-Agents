@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, TriangleAlert } from "lucide-react";
 import { useEprj3File } from "@/hooks/useEprj3";
+import type { Eprj3FilePayload } from "@/lib/eda/eprj3";
 import { baseName, cn } from "@/lib/utils";
 import { useI18n } from "./I18nProvider";
 import {
@@ -35,6 +36,7 @@ export function EdaDrawingCompare({
   baseRef,
   headRef,
   highlightDesignators,
+  loadFile,
 }: {
   projectDir: string;
   relPath: string;
@@ -43,6 +45,12 @@ export function EdaDrawingCompare({
   /** Revision on the right/after side ("" = working tree). */
   headRef: string;
   highlightDesignators?: string[];
+  /**
+   * Optional loader for callers whose two sides do not live in one project
+   * (the worktree bench, the merge workbench). When given, the project hooks
+   * stay idle so nothing is fetched twice.
+   */
+  loadFile?: (relPath: string, ref: string) => Promise<Eprj3FilePayload>;
 }) {
   const { t } = useI18n();
   const [mode, setMode] = useState<DrawingCompareMode>("new");
@@ -57,11 +65,46 @@ export function EdaDrawingCompare({
   const apiRef = useRef<EasyEdaViewerApi | null>(null);
   const [apiReady, setApiReady] = useState(false);
 
-  const head = useEprj3File(projectDir, relPath, headRef || "");
-  const base = useEprj3File(projectDir, relPath, baseRef || "HEAD");
+  const head = useEprj3File(projectDir, relPath, headRef || "", !loadFile);
+  const base = useEprj3File(projectDir, relPath, baseRef || "HEAD", !loadFile);
   const fileName = baseName(relPath);
-  const headContent = head.data?.content ?? "";
-  const baseContent = base.data?.content ?? "";
+
+  const [custom, setCustom] = useState<{
+    loading: boolean;
+    error: string | null;
+    head: Eprj3FilePayload | null;
+    base: Eprj3FilePayload | null;
+  }>({ loading: false, error: null, head: null, base: null });
+
+  useEffect(() => {
+    if (!loadFile) return;
+    let cancelled = false;
+    setCustom((prev) => ({ ...prev, loading: true, error: null }));
+    void (async () => {
+      try {
+        const [nextHead, nextBase] = await Promise.all([
+          loadFile(relPath, headRef || ""),
+          loadFile(relPath, baseRef || "HEAD"),
+        ]);
+        if (cancelled) return;
+        setCustom({ loading: false, error: null, head: nextHead, base: nextBase });
+      } catch (err) {
+        if (cancelled) return;
+        setCustom({
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          head: null,
+          base: null,
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadFile, relPath, headRef, baseRef]);
+
+  const headContent = (loadFile ? custom.head?.content : head.data?.content) ?? "";
+  const baseContent = (loadFile ? custom.base?.content : base.data?.content) ?? "";
 
   // Both snapshots come from the *same* hidden frame, one after the other.
   useEffect(() => {
@@ -86,8 +129,8 @@ export function EdaDrawingCompare({
     };
   }, [mode, apiReady, fileName, headContent, baseContent]);
 
-  const loadingContent = head.loading || base.loading;
-  const error = head.error ?? base.error;
+  const loadingContent = loadFile ? custom.loading : head.loading || base.loading;
+  const error = loadFile ? custom.error : (head.error ?? base.error);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

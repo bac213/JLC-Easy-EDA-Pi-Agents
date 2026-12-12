@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
+  GitMerge,
   Check,
   CloudDownload,
   FolderOpen,
@@ -43,6 +44,8 @@ import {
   type MigrationItemStatus,
   type MigrationState,
 } from "@/lib/eda/migration";
+import { EdaMergeWorkbench } from "./EdaMergeWorkbench";
+import { MERGE_SESSION_STATUS_LABEL_KEY } from "@/lib/eda/merge";
 import { useI18n } from "./I18nProvider";
 
 type Tab = "online" | "backup";
@@ -121,6 +124,7 @@ export function MigrationModal({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
+  const [mergeSessionId, setMergeSessionId] = useState<string | null>(null);
 
   const loadEnvironment = useCallback(async (force: boolean) => {
     const res = await fetch(`/api/eda/environment${force ? "?refresh=1" : ""}`, {
@@ -188,6 +192,10 @@ export function MigrationModal({
   }, [projectRows, query]);
 
   const counts = useMemo(() => migrationCounts(state.items), [state.items]);
+  const activeMergeSession = useMemo(
+    () => state.mergeSessions.find((session) => session.id === mergeSessionId) ?? null,
+    [state.mergeSessions, mergeSessionId],
+  );
   // Folders the import actually created — `git-init` / `checkpoint` need a real
   // `.eprj3` project directory, never the parent root.
   const portedDirs = useMemo(() => importedDirs(state.items), [state.items]);
@@ -488,6 +496,19 @@ export function MigrationModal({
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          {activeMergeSession ? (
+            <div className="flex h-[min(70vh,640px)] flex-col">
+              <EdaMergeWorkbench
+                session={activeMergeSession}
+                onClose={() => setMergeSessionId(null)}
+                onChanged={() => {
+                  void loadState();
+                  onMigrated?.();
+                }}
+              />
+            </div>
+          ) : (
+            <>
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             {/* STEP 1 — source */}
             <section className="rounded-2xl border border-line bg-panel/60 p-3">
@@ -808,6 +829,20 @@ export function MigrationModal({
                       >
                         {t("mig.conflict.rename")}
                       </button>
+                      <button
+                        type="button"
+                        data-action="mig-conflict-merge"
+                        aria-pressed={conflict === "merge"}
+                        onClick={() => setConflict("merge")}
+                        className={cn(
+                          "rounded-md px-2 py-1 text-[11.5px] transition",
+                          conflict === "merge"
+                            ? "bg-accent/15 text-accent"
+                            : "text-fg-muted hover:bg-raised hover:text-fg",
+                        )}
+                      >
+                        {t("mig.conflict.merge")}
+                      </button>
                     </div>
                   </div>
 
@@ -839,6 +874,7 @@ export function MigrationModal({
 
                   <button
                     type="button"
+                    data-action="mig-import"
                     onClick={() => void runImport()}
                     disabled={!canImport}
                     className={cn(BTN_PRIMARY, "w-full")}
@@ -850,6 +886,43 @@ export function MigrationModal({
                     )}
                     {t("mig.importAction")}
                   </button>
+
+                  {state.mergeSessions.length > 0 && (
+                    <div
+                      className="rounded-xl border border-line bg-app/40 p-2.5"
+                      data-testid="mig-merge-sessions"
+                    >
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-fg">
+                        <GitMerge size={12} className="text-accent" />
+                        {t("eda.merge.sessions")}
+                      </div>
+                      <div className="space-y-1">
+                        {state.mergeSessions.map((session) => (
+                          <div
+                            key={session.id}
+                            className="flex items-center gap-2 text-[11px]"
+                          >
+                            <span className="min-w-0 flex-1 truncate text-fg-secondary">
+                              {session.name}
+                            </span>
+                            <span className="shrink-0 rounded bg-raised px-1.5 py-px text-[9.5px] text-fg-muted">
+                              {t(MERGE_SESSION_STATUS_LABEL_KEY[session.status])}
+                            </span>
+                            <button
+                              type="button"
+                              data-action="mig-open-merge"
+                              data-session={session.id}
+                              onClick={() => setMergeSessionId(session.id)}
+                              disabled={busy !== null}
+                              className="shrink-0 rounded-md border border-line-strong/80 bg-panel px-1.5 py-0.5 text-[10px] font-medium text-fg-secondary transition hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              {t("eda.merge.open")}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {summary && (
                     <div className="rounded-xl border border-line bg-app/40 p-2.5">
@@ -908,6 +981,8 @@ export function MigrationModal({
           <p className="mt-3 text-[10.5px] leading-relaxed text-fg-faint">
             {t("mig.footnote")}
           </p>
+            </>
+          )}
         </div>
       </div>
     </div>

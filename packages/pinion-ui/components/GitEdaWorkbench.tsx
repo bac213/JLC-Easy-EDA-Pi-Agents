@@ -20,6 +20,7 @@ import {
   type EdaGitFile,
 } from "@/lib/eda/eprj3";
 import { EdaSemanticDiff } from "./EdaSemanticDiff";
+import { WorktreeBench } from "./WorktreeBench";
 import { useI18n } from "./I18nProvider";
 
 /**
@@ -32,7 +33,7 @@ import { useI18n } from "./I18nProvider";
  * the daemon archive the session digest and commit, then both tabs refresh.
  */
 
-type Tab = "diff" | "log";
+type Tab = "diff" | "log" | "worktree";
 
 const TYPE_TONE: Record<EdaFileType, string> = {
   sch: "bg-info/15 text-info",
@@ -197,21 +198,26 @@ export function GitEdaWorkbench({
   const toolbar = (
     <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line/70 px-2 py-1.5">
       <div className="flex items-center rounded-lg border border-line bg-panel/70 p-0.5">
-        {(["diff", "log"] as const).map((id) => (
+        {(["diff", "log", "worktree"] as const).map((id) => (
           <button
             key={id}
             type="button"
+            data-tab={id}
             aria-pressed={tab === id}
             onClick={() => {
               setTab(id);
-              if (id === "log") setSelectedRelPath("");
+              if (id !== "diff") setSelectedRelPath("");
             }}
             className={cn(
               "rounded-md px-2 py-0.5 text-[10.5px] transition",
               tab === id ? "bg-active text-fg" : "text-fg-subtle hover:text-fg-secondary",
             )}
           >
-            {id === "diff" ? t("eda.git.tab.diff") : t("eda.git.tab.log")}
+            {id === "diff"
+              ? t("eda.git.tab.diff")
+              : id === "log"
+                ? t("eda.git.tab.log")
+                : t("eda.git.tab.worktree")}
           </button>
         ))}
       </div>
@@ -318,6 +324,21 @@ export function GitEdaWorkbench({
             {t("eda.git.gitInit")}
           </button>
         </div>
+      </div>
+    );
+  }
+
+  if (tab === "worktree") {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {toolbar}
+        {status}
+        <WorktreeBench
+          projectDir={projectDir}
+          refreshToken={refreshToken}
+          onWiden={onWiden}
+          onChanged={refreshAll}
+        />
       </div>
     );
   }

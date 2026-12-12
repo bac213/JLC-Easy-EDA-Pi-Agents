@@ -15,6 +15,7 @@ import { FileBrowser } from "@/components/FileBrowser";
 import { GitPanel, GitPanelBody } from "@/components/GitPanel";
 import type { GitStatusSnapshot } from "@/lib/git-status";
 import { nextRightPanel } from "@/lib/layout";
+import { translate, type MessageKey } from "@/lib/i18n";
 
 (globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -79,6 +80,11 @@ const NOT_REPO: GitStatusSnapshot = {
   error: null,
 };
 
+// The UI ships in zh-CN by default, so assert against the dictionary instead of
+// hard-coded English: a copy tweak should not read as a regression.
+const copy = (key: MessageKey, vars?: Record<string, string | number>) =>
+  translate("zh-CN", key, vars);
+
 function renderBody(over: Partial<Parameters<typeof GitPanelBody>[0]> = {}): string {
   return renderToString(
     createElement(GitPanelBody, {
@@ -109,31 +115,30 @@ describe("GitPanelBody states", () => {
 
   test("shows a clean working tree message when there are no changes", () => {
     const html = renderBody({ status: CLEAN });
-    expect(html).toContain("No changes");
-    expect(html).toContain("Working tree is clean");
+    expect(html).toContain(copy("git.noChanges"));
+    expect(html).toContain(copy("git.cleanTree"));
   });
 
   test("explains when the folder is not a git repository", () => {
     const html = renderBody({ status: NOT_REPO });
-    expect(html).toContain("Not a git repository");
+    expect(html).toContain(copy("git.notRepo"));
     expect(html).toContain("/Users/me/code/proj");
   });
 
   test("shows a spinner while the first load is in flight", () => {
     const html = renderBody({ status: null, loading: true });
-    expect(html).toContain("Loading");
+    expect(html).toContain(copy("git.loading"));
   });
 
   test("renders errors with a retry action", () => {
     const html = renderBody({ status: null, loading: false, error: "git is not available" });
     expect(html).toContain("git is not available");
-    expect(html).toContain("Retry");
+    expect(html).toContain(copy("action.retry"));
   });
 
   test("notes truncation when the change list is capped", () => {
     const html = renderBody({ status: { ...CHANGES, truncated: true } });
-    expect(html).toContain("first");
-    expect(html).toContain("changed files");
+    expect(html).toContain(copy("git.truncated", { count: CHANGES.files.length }));
   });
 });
 
@@ -201,8 +206,8 @@ describe("right rail footprint", () => {
 describe("AppShell entry point", () => {
   test("the git toggle sits next to Files and the rail starts closed", () => {
     const html = renderToString(createElement(AppShell));
-    expect(html).toContain('title="Toggle git changes"');
-    expect(html).toContain('title="Toggle file browser"');
+    expect(html).toContain(`title="${copy("nav.toggleGit")}"`);
+    expect(html).toContain(`title="${copy("nav.toggleFiles")}"`);
     expect(html).not.toContain('aria-label="Git changes"');
     expect(html).not.toContain('aria-label="File browser"');
   });
@@ -312,7 +317,7 @@ describe("git panel interactions", () => {
 
   test("shows the not-a-repository message from the API", async () => {
     const { doc, root } = await renderPanel({ "/api/sessions/s1/git": NOT_REPO });
-    expect(doc.body.innerHTML).toContain("Not a git repository");
+    expect(doc.body.innerHTML).toContain(copy("git.notRepo"));
     await act(async () => {
       root.unmount();
     });

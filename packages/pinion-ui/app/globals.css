@@ -503,6 +503,8 @@ body {
   line-height: 1.72;
   letter-spacing: -0.004em;
   word-break: break-word;
+  /* Wide tables / long code lines scroll here instead of widening the panel. */
+  overflow-x: auto;
 }
 .md-body > *:first-child {
   margin-top: 0;

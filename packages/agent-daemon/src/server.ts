@@ -63,6 +63,14 @@ import { getPartsMemoryService } from './tools/partsMemoryService.js';
 import { getProjectGitHistory, getProjectSemanticDiff, readProjectFileAtRef } from './tools/eprj3GitService.js';
 import { readEprj3Tree } from './tools/eprj3SemanticService.js';
 import { createCheckpoint, initProjectGit, isEprj3ProjectDir } from './tools/eprj3WorkspaceService.js';
+import {
+  createWorktree,
+  listWorktrees,
+  mergeWorktree,
+  removeWorktree,
+  resolveWorktreeDir,
+  scoreWorktree,
+} from './tools/worktreeService.js';
 import { createMigrationService } from './tools/migrationService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -656,6 +664,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
   bridge.startCliAutoDetect();
   const getEdaEnvironment = createEdaEnvironment(bridge);
   const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
+
+  // Best-effort hot sync: the disk result already stands, a failed open is only a warning.
+  const openInClient = async (dir: string): Promise<string | undefined> => {
+    try {
+      await bridge.callCliCommand('open', { path: dir }, 20000);
+      return undefined;
+    } catch (error) {
+      return `已写入磁盘，但客户端热同步失败：${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
   const workspaceRoutes = new Map<string, (body: Record<string, unknown>) => Promise<object>>([
     ['GET /api/eda/migration/state', () => migration.getState()],
     ['POST /api/eda/migration/export-online', body => migration.exportOnlineProjects(
@@ -678,8 +696,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     })],
     ['POST /api/eda/migration/import-eprj3', body => {
       const policy = body.conflictPolicy;
-      if (policy !== undefined && policy !== 'skip' && policy !== 'rename') {
-        throw new TypeError('conflictPolicy 须为 skip 或 rename');
+      if (policy !== undefined && policy !== 'skip' && policy !== 'rename' && policy !== 'merge') {
+        throw new TypeError('conflictPolicy 须为 skip / rename / merge');
       }
       return migration.importStagedToEprj3({
         ids: requestIds(body.ids),
@@ -688,6 +706,28 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         copyLegacyAgentDir: optionalRequestBoolean(body.copyLegacyAgentDir, 'copyLegacyAgentDir'),
         initGit: optionalRequestBoolean(body.initGit, 'initGit'),
       });
+    }],
+    ['POST /api/eda/migration/merge', body => {
+      const sessionId = requestString(body.sessionId, 'sessionId');
+      const action = requestString(body.action, 'action');
+      if (action === 'abort') return migration.merge.abort(sessionId);
+      if (action === 'apply') {
+        const choices: Record<string, 'local' | 'incoming'> = {};
+        if (body.choices !== undefined) {
+          for (const [relPath, choice] of Object.entries(requestObject(body.choices))) {
+            if (choice !== 'local' && choice !== 'incoming') {
+              throw new TypeError('choices.' + relPath + ' 须为 local 或 incoming');
+            }
+            choices[relPath] = choice;
+          }
+        }
+        return migration.merge.apply(sessionId, {
+          choices,
+          message: optionalRequestString(body.message, 'message'),
+          force: optionalRequestBoolean(body.force, 'force'),
+        });
+      }
+      throw new TypeError('action 须为 apply 或 abort');
     }],
     ['DELETE /api/eda/migration/staging', body => migration.clearStaging({
       ids: requestIds(body.ids), clearAll: optionalRequestBoolean(body.clearAll, 'clearAll'),
@@ -699,6 +739,74 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       message: optionalRequestString(body.message, 'message'),
       includeSessionDigest: optionalRequestBoolean(body.includeSessionDigest, 'includeSessionDigest'),
     })],
+    ['POST /api/eda/worktrees', async body => {
+      const projectDir = await requestEprj3Dir(body.projectDir);
+      const action = requestString(body.action, 'action');
+      const name = requestString(body.name, 'name');
+      if (action === 'create') {
+        return createWorktree(piAgentDir, projectDir, {
+          name,
+          baseRef: optionalRequestString(body.baseRef, 'baseRef'),
+        });
+      }
+      if (action === 'remove') {
+        return removeWorktree(piAgentDir, projectDir, {
+          name,
+          force: optionalRequestBoolean(body.force, 'force') === true,
+        });
+      }
+      if (action === 'merge') {
+        const result = await mergeWorktree(piAgentDir, projectDir, {
+          name,
+          deleteAfterMerge: optionalRequestBoolean(body.deleteAfterMerge, 'deleteAfterMerge') === true,
+        });
+        if (!result.merged) return result;
+        const syncWarning = await openInClient(projectDir);
+        return syncWarning ? { ...result, syncWarning } : result;
+      }
+      throw new TypeError('action 须为 create / remove / merge');
+    }],
+  ]);
+
+  // GET routes that validate their own query (worktree whitelist, merge sessions).
+  const queryRoutes = new Map<string, (query: URLSearchParams) => Promise<object>>([
+    ['/api/eda/worktrees', async query => {
+      const projectDir = await requestEprj3Dir(query.get('projectDir'));
+      const kind = query.get('kind') || 'list';
+      if (kind === 'list') return listWorktrees(piAgentDir, projectDir);
+      const name = requestString(query.get('name'), 'name');
+      const entry = await resolveWorktreeDir(piAgentDir, projectDir, name);
+      if (kind === 'tree') return readEprj3Tree(entry.path);
+      if (kind === 'score') return scoreWorktree(piAgentDir, projectDir, { name });
+      if (kind === 'file') {
+        return readProjectFileAtRef(
+          entry.path,
+          requestString(query.get('relPath'), 'relPath'),
+          query.get('ref') || undefined,
+        );
+      }
+      if (kind === 'diff') {
+        return getProjectSemanticDiff(entry.path, {
+          baseRef: query.get('baseRef') || undefined,
+          headRef: query.get('headRef') || undefined,
+          relPath: query.get('relPath') || undefined,
+        });
+      }
+      throw new TypeError('kind 须为 list / tree / file / diff / score');
+    }],
+    ['/api/eda/migration/merge', async query => {
+      const sessionId = requestString(query.get('sessionId'), 'sessionId');
+      const kind = query.get('kind') || 'files';
+      if (kind === 'files') return migration.merge.compare(sessionId);
+      const relPath = requestString(query.get('relPath'), 'relPath');
+      if (kind === 'diff') return migration.merge.fileDiff(sessionId, relPath);
+      if (kind === 'file') {
+        const side = query.get('side');
+        if (side !== 'local' && side !== 'incoming') throw new TypeError('side 须为 local 或 incoming');
+        return migration.merge.readFile(sessionId, relPath, side);
+      }
+      throw new TypeError('kind 须为 files / diff / file');
+    }],
   ]);
 
   const ensureEdaConnected = async (): Promise<boolean> => {
@@ -759,12 +867,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     const workspaceRoute = workspaceRoutes.get(`${req.method} ${urlPath}`);
     const eprj3ReadRoute = req.method === 'GET' ? eprj3ReadRoutes.get(urlPath) : undefined;
-    if (workspaceRoute || eprj3ReadRoute) {
+    const queryRoute = req.method === 'GET' ? queryRoutes.get(urlPath) : undefined;
+    if (workspaceRoute || eprj3ReadRoute || queryRoute) {
       try {
         let payload: object;
         if (eprj3ReadRoute) {
           const query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams;
           payload = await eprj3ReadRoute(path.resolve(requestString(query.get('projectDir'), 'projectDir')), query);
+        } else if (queryRoute) {
+          payload = await queryRoute(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams);
         } else {
           const body = req.method === 'GET' ? {} : requestObject(await readJsonBody());
           payload = await workspaceRoute!(body);

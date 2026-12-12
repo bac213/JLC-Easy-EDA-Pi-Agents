@@ -5,6 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import type { createEdaEnvironment } from '../bridge/edaEnvironment.js';
+import { createMergeService } from './eprj3MergeService.js';
 import { initProjectGit, isEprj3ProjectDir } from './eprj3WorkspaceService.js';
 
 export interface StagingItem {
@@ -42,6 +43,7 @@ export interface MigrationJob {
     importedDirPath?: string;
     copiedAgentDir?: boolean;
     gitInitialized?: boolean;
+    mergeSessionId?: string;
     error?: string;
   }>;
 }
@@ -61,7 +63,7 @@ export interface BackupItem {
 export interface ImportOptions {
   ids?: string[];
   targetFolderPath: string;
-  conflictPolicy?: 'skip' | 'rename';
+  conflictPolicy?: 'skip' | 'rename' | 'merge';
   copyLegacyAgentDir?: boolean;
   initGit?: boolean;
 }
@@ -74,6 +76,7 @@ type EnvironmentState = {
 };
 type MigrationBridge = Pick<EdaBridge, 'callEda'> & {
   evalScript?: (code: string, args: Record<string, unknown>, timeoutMs: number) => Promise<unknown>;
+  callCliCommand?: EdaBridge['callCliCommand'];
 };
 
 const MAX_INLINE_IMPORT_BYTES = 64 * 1024 * 1024;
@@ -339,6 +342,8 @@ export function createMigrationService({
   const filesDir = path.join(stagingDir, 'files');
   const manifestPath = path.join(stagingDir, 'manifest.json');
   const workspacesRoot = path.resolve(piAgentDir, '..', 'workspaces');
+  // File-level merge sessions live next to the staging files and never touch the target folder.
+  const merge = createMergeService({ stagingDir, bridge });
   let activeJob: MigrationJob | null = null;
   let changing = false;
   let lastEnvironment: EnvironmentState | undefined;
@@ -569,6 +574,7 @@ export function createMigrationService({
       return {
         runMode: environment.runMode, targetDefaultDir: environment.configPaths.APP_PROJECT_DIR[0] ?? null,
         stagingDir, manifest: await readManifest(), activeJob: activeJob ? structuredClone(activeJob) : null,
+        mergeSessions: await merge.listSessions(),
       };
     },
 
@@ -678,9 +684,46 @@ export function createMigrationService({
             } else {
               const existing = await fs.readdir(root, { withFileTypes: true });
               const projectNames = new Set([nameKey(item.name), nameKey(name)]);
-              const conflict = existing.some(entry => projectNames.has(nameKey(entry.name)) ||
+              const conflicting = existing.filter(entry => projectNames.has(nameKey(entry.name)) ||
                 projectNames.has(nameKey(entry.name.replace(/\.eprj3$/i, ''))));
-              if (conflict && options.conflictPolicy !== 'rename') {
+              const conflict = conflicting.length > 0;
+              if (conflict && options.conflictPolicy === 'merge') {
+                // The incoming project is imported into an isolated session folder; only the
+                // files the user later picks are written into the existing local project.
+                const localDirs: string[] = [];
+                for (const entry of conflicting) {
+                  const dir = path.join(root, entry.name);
+                  if (entry.isDirectory() && await isEprj3ProjectDir(dir)) localDirs.push(dir);
+                }
+                if (localDirs.length !== 1) {
+                  throw new Error(localDirs.length === 0
+                    ? '同名路径不是 .eprj3 工程目录，无法执行文件级合并'
+                    : '存在多个同名 .eprj3 工程目录，请先手动整理后再合并');
+                }
+                const prepared = await merge.prepareSession();
+                let created = false;
+                try {
+                  const before = new Set((await fs.readdir(prepared.incomingDir, { withFileTypes: true }))
+                    .map(entry => pathKey(path.join(prepared.incomingDir, entry.name))));
+                  const friendlyName = await importFile(item.filePath, prepared.incomingDir);
+                  const incomingDir = await findImportedProject(prepared.incomingDir, before, friendlyName || name);
+                  const session = await merge.createSession({
+                    id: prepared.id, itemId: item.id, name: item.name,
+                    source: path.basename(item.filePath), localDir: localDirs[0], incomingDir,
+                  });
+                  created = true;
+                  // The staging item stays "skipped": its status enum is shared with the import path.
+                  next.status = 'skipped';
+                  next.lastError = '已生成合并会话 ' + session.id;
+                  result.status = 'skipped';
+                  result.mergeSessionId = session.id;
+                } catch (error) {
+                  if (!created) {
+                    await fs.rm(path.dirname(prepared.incomingDir), { recursive: true, force: true }).catch(() => {});
+                  }
+                  throw error;
+                }
+              } else if (conflict && options.conflictPolicy !== 'rename') {
                 next.status = 'skipped';
                 result.status = 'skipped';
               } else {
@@ -732,8 +775,21 @@ export function createMigrationService({
           for (const item of exports) await missingAsNull(fs.unlink(item.filePath));
         }
         if (remaining.length !== manifest.length) await saveManifest(remaining);
-        return { manifest: remaining };
+        // Merge sessions belong to the staging items that created them. A finished
+        // merge keeps its record; only unfinished sessions are dropped with their item.
+        if (clearAll) {
+          await merge.clearAll();
+        } else {
+          const keptIds = new Set(remaining.map(item => item.id));
+          for (const session of await merge.listSessions()) {
+            if (keptIds.has(session.itemId) || session.status === 'merged') continue;
+            await merge.abort(session.id);
+          }
+        }
+        return { manifest: remaining, mergeSessions: await merge.listSessions() };
       });
     },
+
+    merge,
   };
 }

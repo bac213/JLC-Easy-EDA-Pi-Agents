@@ -15,6 +15,19 @@ import type {
   Eprj3GitHistory,
   Eprj3Tree,
 } from "@/lib/eda/eprj3";
+import type {
+  WorktreeEntry,
+  WorktreeList,
+  WorktreeMergeResult,
+  WorktreeScore,
+} from "@/lib/eda/worktree";
+import type {
+  MergeApplyResult,
+  MergeChoice,
+  MergeComparison,
+  MergeFileDiff,
+  MergeSide,
+} from "@/lib/eda/merge";
 import type { MentionEntry } from "@/lib/file-mentions";
 import type {
   AgentMessage,
@@ -341,6 +354,137 @@ export class PinionClient {
         this.rawCall(`/api/eda/workspace`, {
           method: "POST",
           body: JSON.stringify({ action: "git-init", projectDir }),
+        }),
+    },
+
+    /**
+     * Worktree 选优台 (M2-B). Candidates live outside the project; the daemon
+     * validates every path against its own whitelist.
+     */
+    worktrees: {
+      list: (projectDir: string): Promise<WorktreeList> =>
+        this.rawCall<WorktreeList>(
+          `/api/eda/worktrees?kind=list&projectDir=${enc(projectDir)}`,
+        ),
+
+      tree: (projectDir: string, name: string): Promise<Eprj3Tree> =>
+        this.rawCall<Eprj3Tree>(
+          `/api/eda/worktrees?kind=tree&projectDir=${enc(projectDir)}&name=${enc(name)}`,
+        ),
+
+      /** One file of a worktree (`ref` empty = its working tree). */
+      file: (
+        projectDir: string,
+        name: string,
+        relPath: string,
+        ref?: string,
+      ): Promise<Eprj3FilePayload> => {
+        const query = new URLSearchParams({ kind: "file", projectDir, name, relPath });
+        if (ref) query.set("ref", ref);
+        return this.rawCall<Eprj3FilePayload>(`/api/eda/worktrees?${query.toString()}`);
+      },
+
+      /** Semantic diff inside one worktree (base defaults to its main branch). */
+      diff: (input: {
+        projectDir: string;
+        name: string;
+        baseRef?: string;
+        headRef?: string;
+        relPath?: string;
+      }): Promise<Eprj3GitDiff> => {
+        const query = new URLSearchParams({
+          kind: "diff",
+          projectDir: input.projectDir,
+          name: input.name,
+        });
+        if (input.baseRef) query.set("baseRef", input.baseRef);
+        if (input.headRef) query.set("headRef", input.headRef);
+        if (input.relPath) query.set("relPath", input.relPath);
+        return this.rawCall<Eprj3GitDiff>(`/api/eda/worktrees?${query.toString()}`);
+      },
+
+      /** Quantified score card of one candidate. */
+      score: (projectDir: string, name: string): Promise<WorktreeScore> =>
+        this.rawCall<WorktreeScore>(
+          `/api/eda/worktrees?kind=score&projectDir=${enc(projectDir)}&name=${enc(name)}`,
+        ),
+
+      create: (
+        projectDir: string,
+        name: string,
+        baseRef?: string,
+      ): Promise<{ created?: boolean; worktree?: WorktreeEntry | null; error?: string }> =>
+        this.rawCall(`/api/eda/worktrees`, {
+          method: "POST",
+          body: JSON.stringify({
+            action: "create",
+            projectDir,
+            name,
+            ...(baseRef ? { baseRef } : {}),
+          }),
+        }),
+
+      remove: (
+        projectDir: string,
+        name: string,
+        force = false,
+      ): Promise<{ removed?: boolean; error?: string }> =>
+        this.rawCall(`/api/eda/worktrees`, {
+          method: "POST",
+          body: JSON.stringify({ action: "remove", projectDir, name, force }),
+        }),
+
+      merge: (
+        projectDir: string,
+        name: string,
+        deleteAfterMerge = false,
+      ): Promise<WorktreeMergeResult> =>
+        this.rawCall(`/api/eda/worktrees`, {
+          method: "POST",
+          body: JSON.stringify({ action: "merge", projectDir, name, deleteAfterMerge }),
+        }),
+    },
+
+    /**
+     * 文件级合并工作台 (M2-B). Sessions come from the migration state; these
+     * calls compare one session's two sides and apply or drop it.
+     */
+    merge: {
+      /** Four-state file comparison of one session. */
+      files: (sessionId: string): Promise<MergeComparison> =>
+        this.rawCall<MergeComparison>(
+          "/api/eda/migration/merge?kind=files&sessionId=" + enc(sessionId),
+        ),
+
+      /** Semantic diff of one file: local on the left, incoming on the right. */
+      diff: (sessionId: string, relPath: string): Promise<MergeFileDiff> => {
+        const query = new URLSearchParams({ kind: "diff", sessionId, relPath });
+        return this.rawCall<MergeFileDiff>("/api/eda/migration/merge?" + query.toString());
+      },
+
+      /** One side's file content, for the offline viewer. */
+      file: (sessionId: string, relPath: string, side: MergeSide): Promise<Eprj3FilePayload> => {
+        const query = new URLSearchParams({ kind: "file", sessionId, relPath, side });
+        return this.rawCall<Eprj3FilePayload>("/api/eda/migration/merge?" + query.toString());
+      },
+
+      /** Write the picked files, run the gate and commit one revertible record. */
+      apply: (input: {
+        sessionId: string;
+        choices?: Record<string, MergeChoice>;
+        message?: string;
+        force?: boolean;
+      }): Promise<MergeApplyResult> =>
+        this.rawCall("/api/eda/migration/merge", {
+          method: "POST",
+          body: JSON.stringify({ action: "apply", ...input }),
+        }),
+
+      /** Drop the session and its isolated copy of the incoming project. */
+      abort: (sessionId: string): Promise<{ aborted?: boolean; error?: string }> =>
+        this.rawCall("/api/eda/migration/merge", {
+          method: "POST",
+          body: JSON.stringify({ action: "abort", sessionId }),
         }),
     },
   };

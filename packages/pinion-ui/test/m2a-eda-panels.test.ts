@@ -22,7 +22,16 @@ import { GitPanel } from "@/components/GitPanel";
 import { EasyEdaViewerFrame, easyEdaViewerSrc, renderOfflineSnapshot } from "@/components/EasyEdaViewerFrame";
 import { rightPanelClass } from "@/components/RightPanel";
 import {
+  CHAT_MIN_PX,
+  CHAT_MIN_RATIO,
+  RIGHT_PANEL_MIN_PX,
+  SIDEBAR_DOCKED_LG_PX,
+  SIDEBAR_DOCKED_PX,
+  maxRightPanelWidth,
+} from "@/lib/layout";
+import {
   docBadge,
+  groupDocs,
   groupSemanticChanges,
   isEdaDrawingPath,
   normalizeEprj3Tree,
@@ -30,9 +39,13 @@ import {
   sheetLabel,
   summarizeYamlDoc,
   type EdaSemanticChange,
+  type Eprj3Doc,
 } from "@/lib/eda/eprj3";
 
 (globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+/** The chat floor as it appears inside the docked-width CSS (lib/layout.ts). */
+const chatFloorCss = `max(${CHAT_MIN_PX}px,${Math.round(CHAT_MIN_RATIO * 100)}vw)`;
 
 /* ── pure contract ─────────────────────────────────────────────────── */
 
@@ -87,10 +100,28 @@ describe("M2-A helpers", () => {
     expect(rightPanelClass("docked")).toContain("md:w-[300px]");
     expect(rightPanelClass("docked")).toContain("lg:w-[340px]");
     const wide = rightPanelClass("docked", true);
-    expect(wide).toContain("md:w-[min(66vw,880px)]");
-    expect(wide).toContain("lg:w-[min(68vw,1040px)]");
+    // Same ceiling as a dragged width: the rail minimum, then the room the
+    // sidebar and the chat floor leave over. The literals live in the class
+    // string (Tailwind scans the source), so pin them to lib/layout.ts here.
+    expect(wide).toContain(
+      `md:w-[max(${RIGHT_PANEL_MIN_PX}px,min(66vw,880px,calc(100vw_-_${SIDEBAR_DOCKED_PX}px_-_${chatFloorCss})))]`,
+    );
+    expect(wide).toContain(
+      `lg:w-[max(${RIGHT_PANEL_MIN_PX}px,min(68vw,1040px,calc(100vw_-_${SIDEBAR_DOCKED_LG_PX}px_-_${chatFloorCss})))]`,
+    );
     expect(wide).not.toContain("md:w-[300px]");
     expect(rightPanelClass("full")).toContain("fixed inset-0 z-50");
+  });
+
+  test("a dragged width and a held divider change the docked rail classes", () => {
+    const custom = rightPanelClass("docked", false, true);
+    expect(custom).toContain("md:w-[var(--rp-width)]");
+    expect(custom).not.toContain("md:w-[300px]");
+    // No width transition while the divider is held, or the rail lags the pointer.
+    expect(rightPanelClass("docked", false, true, true)).not.toContain("transition-[width]");
+    expect(rightPanelClass("docked")).toContain("transition-[width]");
+    // The divider is positioned against the rail itself.
+    expect(rightPanelClass("docked")).toContain("md:relative");
   });
 
   test("the tree normalizer tolerates a thin daemon payload", () => {
@@ -123,6 +154,54 @@ describe("M2-A helpers", () => {
     expect(tree.docs.map((d) => d.kind).sort()).toEqual(["markdown", "plan"]);
     expect(docBadge("circuit")).toBe("Circuit");
     expect(docBadge("yaml")).toBe("YAML");
+  });
+
+  test("documents are grouped by directory, in the order the files are listed", () => {
+    const doc = (relPath: string, kind: Eprj3Doc["kind"] = "markdown"): Eprj3Doc => ({
+      relPath,
+      name: relPath.slice(relPath.lastIndexOf("/") + 1),
+      kind,
+      size: 1,
+      updatedAt: null,
+    });
+    const groups = groupDocs([
+      doc(".eda-agent/modules/T1-power/circuit.yaml", "circuit"),
+      doc(".eda-agent/modules/T1-power/design.md"),
+      doc(".eda-agent/modules/T2-breath-clock/design.md"),
+      doc(".eda-agent/modules/T10-late/design.md"),
+      doc(".eda-agent/plan.yaml", "plan"),
+      doc("eprj3-intro.md"),
+    ]);
+    expect(groups.map((g) => g.label)).toEqual([
+      "T1-power",
+      "T2-breath-clock",
+      "T10-late",
+      ".eda-agent",
+      "",
+    ]);
+    expect(groups[0]!.dir).toBe(".eda-agent/modules/T1-power");
+    expect(groups[0]!.docs.map((d) => d.name)).toEqual(["circuit.yaml", "design.md"]);
+    // A root-level document keeps an empty directory and is rendered ungrouped.
+    expect(groups[4]!.dir).toBe("");
+    expect(groups[4]!.docs.map((d) => d.relPath)).toEqual(["eprj3-intro.md"]);
+    expect(groupDocs([])).toEqual([]);
+  });
+
+  test("the document list sorts module folders numerically", () => {
+    const tree = normalizeEprj3Tree({
+      ok: true,
+      isEprj3: true,
+      docs: [
+        { relPath: ".eda-agent/modules/T10-late/design.md" },
+        { relPath: ".eda-agent/modules/T2-breath-clock/design.md" },
+        { relPath: ".eda-agent/modules/T1-power/design.md" },
+      ],
+    });
+    expect(tree.docs.map((d) => d.relPath)).toEqual([
+      ".eda-agent/modules/T1-power/design.md",
+      ".eda-agent/modules/T2-breath-clock/design.md",
+      ".eda-agent/modules/T10-late/design.md",
+    ]);
   });
 
   test("only .esch2 / .epcb2 open in the drawing viewer", () => {
@@ -572,11 +651,100 @@ describe("M2-A file rail: .eprj3 project tree", () => {
     expect(fileCall).toBeDefined();
     expect(fileCall!.url).toContain(encodeURIComponent("sch/Schematic1.P1.esch2"));
     expect(h.doc.querySelector('[data-testid="easyeda-viewer-frame"]')).not.toBeNull();
-    // The rail widens so the schematic is readable next to the chat.
+    // The rail widens so the schematic is readable next to the chat — but never
+    // past the room the sidebar and the chat floor leave over.
     const aside = h.doc.querySelector("aside");
-    expect(aside?.className ?? "").toContain("md:w-[min(66vw,880px)]");
+    expect(aside?.className ?? "").toContain(
+      `md:w-[max(${RIGHT_PANEL_MIN_PX}px,min(66vw,880px,calc(100vw_-_${SIDEBAR_DOCKED_PX}px_-_${chatFloorCss})))]`,
+    );
     // Exactly one live viewer.
     expect(h.doc.querySelectorAll("iframe").length).toBe(1);
+    await h.unmount();
+  });
+
+  test("opening a document parks the viewer instead of destroying it", async () => {
+    const h = await mount(browserNode());
+    await click(h.doc.querySelector('[data-path="sch/Schematic1.P1.esch2"]'));
+    expect(h.doc.querySelectorAll("iframe").length).toBe(1);
+
+    await click(h.doc.querySelector('[data-path="docs/circuit.md"]'));
+
+    // Still exactly one live viewer — parked, not torn down.
+    expect(h.doc.querySelectorAll("iframe").length).toBe(1);
+    const frame = h.doc.querySelector('[data-testid="easyeda-viewer-frame"]');
+    expect(frame).not.toBeNull();
+    expect(frame!.closest(".hidden")).not.toBeNull();
+    // …and the document is on screen next to it.
+    expect(h.doc.body.innerHTML).toContain("电路说明");
+    await h.unmount();
+  });
+
+  test("documents sit under their directory row, which collapses", async () => {
+    const h = await mount(browserNode());
+    const dirs = Array.from(h.doc.querySelectorAll('[data-kind="eda-doc-dir"]')).map((el) =>
+      el.getAttribute("data-path"),
+    );
+    expect(dirs).toEqual(["docdir:docs"]);
+    // The document keeps its own path, so clicking it still opens the preview.
+    expect(h.doc.querySelector('[data-path="docs/circuit.md"]')).not.toBeNull();
+    // Root-level documents stay directly under the section label.
+    expect(h.doc.querySelector('[data-path="plan.yaml"]')).not.toBeNull();
+
+    await click(h.doc.querySelector('[data-kind="eda-doc-dir"]'));
+    expect(h.doc.querySelector('[data-path="docs/circuit.md"]')).toBeNull();
+    expect(h.doc.querySelector('[data-path="plan.yaml"]')).not.toBeNull();
+    await h.unmount();
+  });
+
+  test("the docked rail offers a draggable divider", async () => {
+    const h = await mount(browserNode());
+    const handle = h.doc.querySelector('[data-testid="right-panel-resizer"]');
+    expect(handle).not.toBeNull();
+    expect(handle!.getAttribute("role")).toBe("separator");
+    await h.unmount();
+  });
+
+  test("a dragged width stops at the ceiling and is re-clamped when the window shrinks", async () => {
+    const h = await mount(browserNode());
+    const handle = h.doc.querySelector('[data-testid="right-panel-resizer"]') as HTMLElement;
+    const win = activeWin as unknown as {
+      innerWidth: number;
+      dispatchEvent: (event: Event) => boolean;
+      happyDOM?: { setViewport?: (size: { width: number; height: number }) => void };
+    };
+    const asideStyle = () =>
+      (h.doc.querySelector("aside") as HTMLElement).getAttribute("style") ?? "";
+
+    // Drag the divider far past the left edge: the rail stops where the chat
+    // floor begins instead of swallowing the conversation.
+    await act(async () => {
+      handle.dispatchEvent(new MouseEvent("pointerdown", { button: 0, bubbles: true }));
+      win.dispatchEvent(new MouseEvent("pointermove", { clientX: 100, bubbles: true }));
+      win.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+    });
+    await flush();
+    const ceiling = maxRightPanelWidth(1440);
+    expect(asideStyle()).toContain(`--rp-width: ${ceiling}px`);
+
+    // Arrow keys step from the applied width: two nudges are exactly 2 × 24px.
+    // Each press needs its own render — the handler reads the applied width.
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => {
+        handle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      });
+      await flush();
+    }
+    expect(asideStyle()).toContain(`--rp-width: ${ceiling - 48}px`);
+
+    // Shrinking the window re-clamps the stored width instead of keeping it.
+    await act(async () => {
+      win.happyDOM?.setViewport?.({ width: 900, height: 900 });
+      win.innerWidth = 900;
+      win.dispatchEvent(new Event("resize"));
+    });
+    await flush();
+    expect(win.innerWidth).toBe(900);
+    expect(asideStyle()).toContain(`--rp-width: ${RIGHT_PANEL_MIN_PX}px`);
     await h.unmount();
   });
 

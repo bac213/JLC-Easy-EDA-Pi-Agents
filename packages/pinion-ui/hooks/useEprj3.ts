@@ -85,6 +85,7 @@ export function useEprj3File(
   projectDir: string | null,
   relPath: string | null,
   ref = "",
+  enabled = true,
 ): Eprj3FileState {
   const [state, setState] = useState<Eprj3FileState>({
     data: null,
@@ -93,7 +94,7 @@ export function useEprj3File(
   });
 
   useEffect(() => {
-    if (!projectDir || !relPath) {
+    if (!projectDir || !relPath || !enabled) {
       setState({ data: null, loading: false, error: null });
       return;
     }
@@ -116,7 +117,7 @@ export function useEprj3File(
     return () => {
       cancelled = true;
     };
-  }, [projectDir, relPath, ref]);
+  }, [projectDir, relPath, ref, enabled]);
 
   return state;
 }

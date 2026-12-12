@@ -13,7 +13,7 @@
  * Payloads (forwarded to the daemon verbatim):
  *   export-online  { projects: Array<{ uuid, name, teamName?, shadowPath? }> }
  *   stage-backups  { items?: Array<{ name, zipPath }>, customDir?: string }
- *   import-eprj3   { targetFolderPath, conflictPolicy: "skip" | "rename", copyLegacyAgentDir, initGit }
+ *   import-eprj3   { targetFolderPath, conflictPolicy: "skip" | "rename" | "merge", copyLegacyAgentDir, initGit }
  *   git-init       { projectDir, commitMessage? }
  *   checkpoint     { projectDir, message?, includeSessionDigest? }
  *
@@ -21,9 +21,10 @@
  * manifest) must never blank the modal or throw mid-render.
  */
 import type { MessageKey } from "@/lib/i18n";
+import { normalizeMergeSessions, type MergeSession } from "./merge";
 
 export type MigrationItemStatus = "staged" | "imported" | "skipped" | "failed";
-export type ConflictPolicy = "skip" | "rename";
+export type ConflictPolicy = "skip" | "rename" | "merge";
 
 export interface MigrationItem {
   id: string;
@@ -55,6 +56,8 @@ export interface MigrationState {
   /** Where `import-eprj3` puts new folders by default. */
   targetDefaultDir: string | null;
   items: MigrationItem[];
+  /** File-level merge sessions created by a conflicting import. */
+  mergeSessions: MergeSession[];
   activeJob: MigrationActiveJob | null;
   updatedAt: string | null;
 }
@@ -65,6 +68,7 @@ export const EMPTY_MIGRATION_STATE: MigrationState = {
   stagingDir: null,
   targetDefaultDir: null,
   items: [],
+  mergeSessions: [],
   activeJob: null,
   updatedAt: null,
 };
@@ -205,6 +209,7 @@ export function normalizeMigrationState(raw: unknown): MigrationState {
       text(data.targetDefaultDir) ??
       text(data.defaultTargetDir),
     items,
+    mergeSessions: normalizeMergeSessions(data.mergeSessions ?? manifestObj.mergeSessions),
     activeJob,
     updatedAt: text(manifestObj.updatedAt) ?? text(data.updatedAt),
   };

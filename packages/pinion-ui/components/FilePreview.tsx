@@ -49,7 +49,7 @@ function CodeView({
   );
 
   return (
-    <div className="flex min-h-full items-stretch">
+    <div className="flex min-h-full min-w-0 items-stretch">
       {!wrap && (
         <div
           aria-hidden
@@ -61,7 +61,9 @@ function CodeView({
       <pre
         className={cn(
           "code-pre min-w-0 flex-1 px-3 py-3 font-mono text-[12px] leading-[18px] text-fg-secondary",
-          wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+          // Long lines scroll inside the code block, never widening the pane
+          // (which would push the toolbar out of reach).
+          wrap ? "whitespace-pre-wrap break-words" : "overflow-x-auto whitespace-pre",
         )}
       >
         <code dangerouslySetInnerHTML={{ __html: html }} />
@@ -158,9 +160,9 @@ export function FilePreview({
   const isImage = entry.kind === "image";
 
   return (
-    <div className="flex min-h-full flex-col">
+    <div className="flex min-h-full min-w-0 flex-col">
       {/* Toolbar */}
-      <div className="sticky top-0 z-20 flex shrink-0 items-center gap-1.5 border-b border-line/70 bg-app/95 px-2 py-1.5 backdrop-blur">
+      <div className="sticky top-0 z-20 flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line/70 bg-app/95 px-2 py-1.5 backdrop-blur">
         <button
           type="button"
           onClick={onBack}
@@ -169,7 +171,7 @@ export function FilePreview({
         >
           <ArrowLeft size={14} />
         </button>
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-40">
           <div className="truncate text-[12px] font-medium text-fg">{entry.name}</div>
           <div className="truncate font-mono text-[10px] text-fg-faint">
             {entry.path} · {formatBytes(size)}
@@ -267,7 +269,7 @@ export function FilePreview({
       )}
 
       {/* Body */}
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 min-w-0 flex-1">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-16 text-[12px] text-fg-subtle">
             <Loader2 size={14} className="animate-spin" /> Loading…
@@ -301,7 +303,7 @@ export function FilePreview({
           </div>
         ) : entry.kind === "markdown" ? (
           mdMode === "rendered" ? (
-            <div className="px-4 py-3">
+            <div className="min-w-0 px-4 py-3">
               <Markdown text={content ?? ""} resolveImageUrl={resolveImageUrl} />
             </div>
           ) : (

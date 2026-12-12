@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import type { CSSProperties } from "react";
 import { GitBranch, Loader2, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
 import { useEprj3Tree } from "@/hooks/useEprj3";
 import { useGitStatus } from "@/hooks/useGitStatus";
+import { useRightPanelWidth } from "@/hooks/useRightPanelWidth";
 import {
   dirName,
   statusLetter,
@@ -12,7 +14,12 @@ import {
   type GitStatusSnapshot,
 } from "@/lib/git-status";
 import { baseName, cn } from "@/lib/utils";
-import { PanelIconButton, rightPanelClass, type RightPanelMode } from "./RightPanel";
+import {
+  PanelIconButton,
+  RightPanelResizer,
+  rightPanelClass,
+  type RightPanelMode,
+} from "./RightPanel";
 import { GitEdaWorkbench } from "./GitEdaWorkbench";
 import { useI18n } from "./I18nProvider";
 
@@ -211,8 +218,10 @@ export function GitPanel({
   const [refreshToken, setRefreshToken] = useState(0);
   const [autoWide, setAutoWide] = useState(false);
 
+  const panelWidth = useRightPanelWidth();
   const isEda = tree.isEprj3;
-  const wide = Boolean(expanded) || (isEda && autoWide);
+  // A width the user dragged to always wins over the automatic one.
+  const wide = panelWidth.width === null && (Boolean(expanded) || (isEda && autoWide));
   const onWiden = useCallback((next: boolean) => setAutoWide(next), []);
 
   // Escape unwinds one layer at a time, mirroring the file browser:
@@ -239,7 +248,26 @@ export function GitPanel({
   };
 
   return (
-    <aside aria-label="Git changes" className={rightPanelClass(mode, wide)}>
+    <aside
+      aria-label="Git changes"
+      className={rightPanelClass(mode, wide, panelWidth.width !== null, panelWidth.dragging)}
+      style={
+        panelWidth.width !== null
+          ? ({ "--rp-width": `${panelWidth.width}px` } as CSSProperties)
+          : undefined
+      }
+    >
+      {mode === "docked" && (
+        <RightPanelResizer
+          label={t("panel.resize")}
+          title={t("panel.resize")}
+          onPreview={panelWidth.preview}
+          onCommit={panelWidth.commit}
+          onReset={panelWidth.reset}
+          onDragging={panelWidth.setDragging}
+          currentWidth={panelWidth.width}
+        />
+      )}
       <div className="flex shrink-0 items-center gap-1 border-b border-line/80 bg-app px-2 py-1.5">
         <GitBranch size={13} className="shrink-0 text-fg-subtle" />
         <span
