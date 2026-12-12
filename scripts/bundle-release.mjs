@@ -184,11 +184,19 @@ console.log('[bundle-release] fetching the portable Bun runtime...');
 await fetchBun(bunReleaseDir);
 const bunVersion = (await fs.readFile(path.join(bunReleaseDir, '.bun-version'), 'utf8')).trim();
 
-// 5. Copy compiled .eext to relative path ./ext/eda-pi-bridge.eext
-await fs.copyFile(
-  path.join(rootDir, 'packages', 'eext-shell', 'build', 'dist', 'eda-pi-bridge.eext'),
-  path.join(releaseDir, 'ext', 'eda-pi-bridge.eext'),
-);
+// 5. Copy the compiled legacy .eext bridge to relative path ./ext/eda-pi-bridge.eext.
+//    The extension now lives under legacy/eext-shell and is no longer part of the
+//    default build, so a release without it is valid: skip the copy and keep going.
+const eextSource = path.join(rootDir, 'legacy', 'eext-shell', 'build', 'dist', 'eda-pi-bridge.eext');
+const eextTarget = path.join(releaseDir, 'ext', 'eda-pi-bridge.eext');
+if (await exists(eextSource)) {
+  await fs.copyFile(eextSource, eextTarget);
+} else {
+  console.warn(
+    `[bundle-release] skipped ./ext/eda-pi-bridge.eext: ${path.relative(rootDir, eextSource)} not found. ` +
+      'Run `pnpm run build:eext-legacy` first to ship the legacy bridge extension.',
+  );
+}
 
 // 6. Copy the protocol register script and the launcher, then write the one-click starter
 await fs.copyFile(

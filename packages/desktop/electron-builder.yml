@@ -1,0 +1,45 @@
+appId: com.jlc.eda.pi.agents
+productName: JLC EDA-Pi Agents
+directories:
+  output: dist/installers
+files:
+  - dist/*.js
+  - dist/splash.html
+  - package.json
+afterPack: ./scripts/stage-runtime.cjs
+extraResources:
+  - from: ../agent-daemon/dist
+    to: runtime/agent/dist
+    filter:
+      - '**/*.js'
+  - from: ../../release/pinion
+    to: runtime/pinion
+    filter:
+      - server.js
+      - package.json
+      - .next/**
+      - '!**/.next/cache/**'
+      - public/**
+      - '!**/.env*'
+  - from: ../../release/bun
+    to: runtime/bun
+    filter:
+      - bun
+      - bun.exe
+  - from: ../agent-assets
+    to: runtime/pi-assets
+    filter:
+      - extensions/**
+      - prompts/**
+      - skills/**
+win:
+  target:
+    - nsis
+    - portable
+linux:
+  target:
+    - AppImage
+    - deb
+  category: Development
+deb:
+  maintainer: bac213 <bac213@users.noreply.github.com>

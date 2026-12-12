@@ -5,6 +5,8 @@ packages:
 blockExoticSubdeps: false
 
 allowBuilds:
+  electron: true
+  electron-winstaller: false
   esbuild: true
   "@google/genai": false
   koffi: false

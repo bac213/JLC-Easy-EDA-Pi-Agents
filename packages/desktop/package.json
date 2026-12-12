@@ -1,0 +1,25 @@
+{
+  "name": "@eda-pi/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop shell for JLC EDA-Pi Agents",
+  "author": "EDA-Pi Agents contributors",
+  "homepage": "https://github.com/bac213/JLC-Easy-EDA-Pi-Agents",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "pnpm run build && electron . --dev",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/splash.html', 'dist/splash.html')\"",
+    "start": "electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pack:win": "pnpm run build && electron-builder --win",
+    "pack:linux": "pnpm run build && electron-builder --linux"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.0",
+    "electron": "43.8.0",
+    "electron-builder": "26.17.0",
+    "typescript": "5.7.3"
+  }
+}

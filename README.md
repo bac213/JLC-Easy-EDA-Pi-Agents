@@ -12,6 +12,8 @@
 [![EasyEDA Pro](https://img.shields.io/badge/EasyEDA%20Pro-JLCEDA-1677FF)](https://pro.lceda.cn/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 
+> **架构升级（M0）**：主线已切换为**免 `.eext` 扩展**方案——**纯 `lceda-pro` CLI** 直接驱动嘉立创 EDA 专业版，配合**跨平台 Electron 桌面端（开发中）**承载交互；原先的 `.eext` 桥接扩展已归档至 [`legacy/eext-shell/`](./legacy/eext-shell) 作为历史参考，默认构建不再包含它。
+
 ---
 
 ## 核心特性
@@ -44,14 +46,17 @@
 
 ## 系统架构
 
+项目已升级为「免 `.eext` 扩展、纯 `lceda-pro` CLI + 跨平台 Electron 桌面端（开发中）」为主线的架构：不再依赖安装在 EDA 沙箱里的扩展壳，而是由 `agent-daemon` 直接通过 `lceda-pro` 命令行驱动嘉立创 EDA 专业版完成器件放置、连线与网表回读，桌面端负责会话、设置与工程管理。旧的 `.eext` 桥接通道（`/ws/eext`）与源码仅保留在 `legacy/eext-shell/` 中作为历史参考。
+
 ```mermaid
 flowchart LR
-    User["硬件工程师 / 浏览器"] <--> UI["Pinion UI Console<br/>Next.js 16 + Bun (:49630)"]
+    User["硬件工程师"] <--> UI["Pinion UI Console<br/>Next.js 16 + Bun (:49630)"]
+    UI <--> Desktop["Electron Desktop<br/>跨平台桌面端（开发中）"]
     UI <--> Pi["Pi Coding Agent<br/>Orchestrator / Selection / Script / Audit"]
     Pi <--> Assets["agent-assets<br/>Prompts / Skills / eda-tools"]
     Assets <--> Daemon["agent-daemon<br/>Node.js 22 (:49620)"]
-    Daemon <--> Bridge["eext-shell Bridge<br/>WebSocket / CLI"]
-    Bridge <--> EDA["嘉立创 EDA 专业版<br/>EasyEDA Pro"]
+    Daemon <--> CLI["lceda-pro CLI<br/>本地命令行驱动"]
+    CLI <--> EDA["嘉立创 EDA 专业版<br/>EasyEDA Pro"]
     Daemon <--> Parts["LCSC / Datasheet / WebSearch<br/>PDF 切片 · OCR · Vision"]
     Daemon <--> Mem["Parts Memory RAG<br/>parts-memory.db + parts-vectors.db<br/>Local ONNX / OpenAI-Compat / Rerank API"]
 ```
@@ -64,10 +69,12 @@ flowchart LR
 eda-pi-agent-monorepo/
 ├── packages/
 │   ├── protocol/          # @eda-pi/protocol: plan.yaml / circuit.yaml / 审图与状态机 Zod Schema
-│   ├── eext-shell/        # @eda-pi/eext-shell: 嘉立创 EDA 专业版扩展壳与 .eext 构建脚本
 │   ├── agent-daemon/      # @eda-pi/agent-daemon: 本地核心守护进程 (:49620)、布线/审计/选型/RAG 引擎
+│   ├── desktop/           # @eda-pi/desktop: 跨平台 Electron 桌面端（开发中）
 │   ├── agent-assets/      # 角色 Prompts、领域 Skills 与 Pi 扩展工具 (eda-tools)
 │   └── pinion-ui/         # Pinion Web 控制台 (:49630)、API 路由、设置中心与常用物料库 UI
+├── legacy/
+│   └── eext-shell/        # 已归档的 .eext 桥接扩展壳与构建脚本（历史参考，不在 pnpm workspace 内）
 ├── scripts/               # 启动脚本 (launch-pinion.mjs) 与发布打包脚本 (bundle-release.mjs)
 ├── docs/                  # 架构文档 (ARCHITECTURE.md)
 └── package.json           # Workspace 根脚本
@@ -81,7 +88,7 @@ eda-pi-agent-monorepo/
 - **Node.js** `>= 22.0`（使用原生 `node:sqlite` + FTS5，零 C++ 本地编译依赖）
 - **pnpm** `>= 10`
 - **Bun** `>= 1.2`（用于运行 `packages/pinion-ui`）
-- **嘉立创 EDA 专业版（EasyEDA Pro）**
+- **嘉立创 EDA 专业版（EasyEDA Pro）**，命令行工具 `lceda-pro` 需在 PATH 中（主线免装 `.eext` 扩展）
 
 ### 1. 安装依赖与构建
 ```bash
@@ -89,14 +96,14 @@ pnpm install
 pnpm run build
 ```
 
-> `pnpm run build` 会依次构建 `@eda-pi/protocol`、`@eda-pi/eext-shell`（生成 `.eext` 扩展包）以及 `@eda-pi/agent-daemon`。
+> `pnpm run build` 只会依次构建 `@eda-pi/protocol` 与 `@eda-pi/agent-daemon`，**不再需要构建或安装 `.eext` 扩展**。桌面端（开发中）可单独用 `pnpm run build:desktop` / `pnpm run dev:desktop`；若要复刻历史桥接扩展，执行 `pnpm run build:eext-legacy`，产物落在 `legacy/eext-shell/build/dist/`，仅供历史参考。
 
-### 2. 安装嘉立创 EDA 专业版扩展
-1. 打开嘉立创 EDA 专业版；
-2. 进入 **设置 → 扩展 → 扩展管理器 → 安装本地扩展**，导入构建生成的 `.eext` 包；
-3. 启用扩展后，守护进程将通过本地桥接与当前打开的 EDA 工程保持通信。
+### 2. 准备嘉立创 EDA 专业版
+1. 安装并登录嘉立创 EDA 专业版，确认 `lceda-pro` CLI 可用（`lceda-pro --help`）；
+2. 本项目通过该 CLI 直接打开并驱动工程，**不再需要安装任何本地 `.eext` 扩展**；
+3. 旧版 `.eext` 桥接扩展已归档至 [`legacy/eext-shell/`](./legacy/eext-shell)，作为历史参考保留，主线不再依赖它。
 
-### 3. 启动守护进程与 Web 控制台
+### 3. 启动守护进程、Web 控制台与桌面端
 
 **方式 A：一键启动（推荐）**
 ```bash
@@ -111,6 +118,9 @@ pnpm run dev:daemon
 # 终端 2：启动 Pinion UI (http://127.0.0.1:49630)
 cd packages/pinion-ui
 bun run dev
+
+# 终端 3：启动跨平台 Electron 桌面端（开发中）
+pnpm run dev:desktop
 ```
 
 启动后访问 **http://127.0.0.1:49630**，在右上角/侧边栏「设置」中完成：

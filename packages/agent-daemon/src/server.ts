@@ -14,6 +14,7 @@ import {
   type UiToDaemonMessage,
 } from '@eda-pi/protocol';
 import { EdaBridge } from './bridge/edaBridge.js';
+import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
 import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
 import {
@@ -474,6 +475,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     },
   );
   bridge.startCliAutoDetect();
+  const getEdaEnvironment = createEdaEnvironment(bridge);
 
   const ensureEdaConnected = async (): Promise<boolean> => {
     if (bridge.getContext().connected) return true;
@@ -530,6 +532,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(body));
     };
+
+    if (urlPath === '/api/eda/environment' && req.method === 'GET') {
+      try {
+        const refresh = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('refresh') === '1';
+        sendJson(200, await getEdaEnvironment(refresh));
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
 
     if (urlPath === '/api/eda/cli/doc' && req.method === 'POST') {
       try {

@@ -30,9 +30,9 @@ export interface BridgeTransportInfo {
 }
 
 function resolveTransportMode(): BridgeTransportMode {
-  const raw = (process.env.EDA_TRANSPORT ?? 'auto').trim().toLowerCase();
+  const raw = process.env.EDA_TRANSPORT?.trim().toLowerCase();
   if (raw === 'cli' || raw === 'ws' || raw === 'auto') return raw;
-  return 'auto';
+  return 'cli';
 }
 
 export class EdaBridge {
@@ -50,7 +50,7 @@ export class EdaBridge {
   private readonly cli: CliMcpTransport;
   private cliConnected = false;
   private pollTimer: NodeJS.Timeout | null = null;
-  private probing = false;
+  private probing: Promise<boolean> | null = null;
 
   constructor(
     onStateChange: () => void,
@@ -121,16 +121,13 @@ export class EdaBridge {
       }
       return false;
     }
-    if (this.probing) return this.cliConnected;
-    this.probing = true;
-    try {
-      const session = await this.cli.probeSession(forceRefresh);
+    if (this.probing) return this.probing;
+    this.probing = this.cli.probeSession(forceRefresh).then(session => {
       this.cliConnected = Boolean(session?.sessionId);
       this.refreshConnectedContext(true);
       return this.cliConnected;
-    } finally {
-      this.probing = false;
-    }
+    }).finally(() => { this.probing = null; });
+    return this.probing;
   }
 
   /**
