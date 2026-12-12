@@ -195,120 +195,245 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     projectsInFlight = (async (): Promise<CachedProjectsPayload> => {
       try {
-        // Parallelize initial workspace/current/teams queries
-        const [wsRes, curRes, directRes, involvedRes] = await Promise.allSettled([
-          bridge.callEda('dmt_Workspace.getCurrentWorkspaceInfo', [], 5000),
-          bridge.callEda('dmt_Project.getCurrentProjectInfo', [], 5000),
-          bridge.callEda('dmt_Team.getAllTeamsInfo', [], 6000),
-          bridge.callEda('dmt_Team.getAllInvolvedTeamInfo', [], 6000),
-        ]);
-
-        let workspaceName: string | null = null;
-        let workspaceUuid: string | undefined;
-        if (wsRes.status === 'fulfilled' && wsRes.value && typeof wsRes.value === 'object') {
-          const wsInfo = wsRes.value as Record<string, unknown>;
-          if (typeof wsInfo.name === 'string') workspaceName = wsInfo.name;
-          if (typeof wsInfo.uuid === 'string') workspaceUuid = wsInfo.uuid;
-        }
-
-        let currentProjectUuid: string | null = null;
-        let currentProjectName: string | null = null;
-        if (curRes.status === 'fulfilled' && curRes.value && typeof curRes.value === 'object') {
-          const cur = curRes.value as Record<string, unknown>;
-          if (typeof cur.uuid === 'string') {
-            currentProjectUuid = cur.uuid;
-            currentProjectName =
-              typeof cur.friendlyName === 'string'
-                ? cur.friendlyName
-                : typeof cur.name === 'string'
-                  ? cur.name
-                  : cur.uuid;
-          }
-        }
-
         interface ProjectSeed {
           uuid: string;
+          name?: string;
           teamCategory: EdaTeamCategory;
           teamName: string;
           teamUuid?: string;
         }
         const projectSeeds = new Map<string, ProjectSeed>();
+        let workspaceName: string | null = null;
+        let workspaceUuid: string | undefined;
+        let currentProjectUuid: string | null = null;
+        let currentProjectName: string | null = null;
+        let usedWorkspaceTree = false;
 
-        const directTeams =
-          directRes.status === 'fulfilled' && Array.isArray(directRes.value)
-            ? (directRes.value as Array<Record<string, unknown>>)
-            : [];
-        const involvedTeams =
-          involvedRes.status === 'fulfilled' && Array.isArray(involvedRes.value)
-            ? (involvedRes.value as Array<Record<string, unknown>>)
-            : [];
+        // Fast path (EasyEDA Pro V4.1.117+ CLI-recommended): single-call workspace tree.
+        // Avoids legacy dmt_Team/dmt_Workspace calls that hang on the V4.1.128 Start Page.
+        try {
+          const tree = (await bridge.callEda(
+            'dmt_Workspace.getWorkspaceTree',
+            [],
+            5000,
+          )) as Record<string, unknown> | undefined;
+          if (tree && typeof tree === 'object' && Array.isArray(tree.teams)) {
+            usedWorkspaceTree = true;
+            if (typeof tree.name === 'string' && tree.name.trim()) {
+              workspaceName = tree.name.trim();
+            }
+            if (typeof tree.uuid === 'string' && tree.uuid.trim()) {
+              workspaceUuid = tree.uuid.trim();
+            }
 
-        const hasExplicitPersonal = directTeams.some(
-          (t) =>
-            t.isPersonal === true ||
-            t.personal === true ||
-            t.type === 1 ||
-            t.teamType === 'personal',
-        );
+            const collectProjectNode = (
+              node: unknown,
+              teamCategory: EdaTeamCategory,
+              teamName: string,
+              teamUuid?: string,
+            ): void => {
+              if (!node || typeof node !== 'object') return;
+              const rec = node as Record<string, unknown>;
+              const uuid = typeof rec.uuid === 'string' ? rec.uuid.trim() : '';
+              if (!uuid || projectSeeds.has(uuid)) return;
+              const friendlyName =
+                (typeof rec.friendlyName === 'string' && rec.friendlyName.trim()) ||
+                (typeof rec.name === 'string' && rec.name.trim()) ||
+                undefined;
+              projectSeeds.set(uuid, {
+                uuid,
+                name: friendlyName,
+                teamCategory,
+                teamName,
+                teamUuid:
+                  (typeof rec.teamUuid === 'string' && rec.teamUuid.trim()) || teamUuid,
+              });
+            };
 
-        const allTeamTasks: Array<{
-          teamUuid: string;
-          teamName: string;
-          teamCategory: EdaTeamCategory;
-        }> = [];
-
-        directTeams.forEach((team, idx) => {
-          const teamUuid = typeof team.uuid === 'string' ? team.uuid : undefined;
-          if (!teamUuid) return;
-          const teamName =
-            (typeof team.name === 'string' && team.name) ||
-            (typeof team.friendlyName === 'string' && team.friendlyName) ||
-            teamUuid;
-          const teamCategory: EdaTeamCategory = hasExplicitPersonal
-            ? team.isPersonal === true ||
-              team.personal === true ||
-              team.type === 1 ||
-              team.teamType === 'personal'
-              ? 'personal'
-              : 'my_team'
-            : idx === 0
-              ? 'personal'
-              : 'my_team';
-          allTeamTasks.push({ teamUuid, teamName, teamCategory });
-        });
-
-        for (const team of involvedTeams) {
-          const teamUuid = typeof team.uuid === 'string' ? team.uuid : undefined;
-          if (!teamUuid) continue;
-          const teamName =
-            (typeof team.name === 'string' && team.name) ||
-            (typeof team.friendlyName === 'string' && team.friendlyName) ||
-            teamUuid;
-          allTeamTasks.push({ teamUuid, teamName, teamCategory: 'joined' });
-        }
-
-        // Query all teams' project UUIDs in parallel
-        await Promise.allSettled(
-          allTeamTasks.map(async (t) => {
-            const rawUuids = await bridge.callEda(
-              'dmt_Project.getAllProjectsUuid',
-              workspaceUuid ? [t.teamUuid, undefined, workspaceUuid] : [t.teamUuid],
-              8000,
-            );
-            if (Array.isArray(rawUuids)) {
-              for (const u of rawUuids) {
-                if (typeof u === 'string' && !projectSeeds.has(u)) {
-                  projectSeeds.set(u, {
-                    uuid: u,
-                    teamCategory: t.teamCategory,
-                    teamName: t.teamName,
-                    teamUuid: t.teamUuid,
-                  });
+            const walkFolder = (
+              folder: unknown,
+              teamCategory: EdaTeamCategory,
+              teamName: string,
+              teamUuid?: string,
+            ): void => {
+              if (!folder || typeof folder !== 'object') return;
+              const rec = folder as Record<string, unknown>;
+              if (Array.isArray(rec.projects)) {
+                for (const p of rec.projects) {
+                  collectProjectNode(p, teamCategory, teamName, teamUuid);
                 }
               }
+              if (Array.isArray(rec.folders)) {
+                for (const sub of rec.folders) {
+                  walkFolder(sub, teamCategory, teamName, teamUuid);
+                }
+              }
+            };
+
+            const teams = tree.teams as Array<Record<string, unknown>>;
+            teams.forEach((team, idx) => {
+              if (!team || typeof team !== 'object') return;
+              const teamUuid = typeof team.uuid === 'string' ? team.uuid.trim() : undefined;
+              const teamName =
+                (typeof team.name === 'string' && team.name.trim()) ||
+                (typeof team.friendlyName === 'string' && team.friendlyName.trim()) ||
+                teamUuid ||
+                'Personal';
+              const isPersonal =
+                team.isPersonal === true ||
+                team.personal === true ||
+                team.type === 1 ||
+                team.teamType === 'personal' ||
+                /^(personal|个人)$/i.test(teamName) ||
+                idx === 0;
+              const teamCategory: EdaTeamCategory = isPersonal ? 'personal' : 'my_team';
+              if (Array.isArray(team.projects)) {
+                for (const p of team.projects) {
+                  collectProjectNode(p, teamCategory, teamName, teamUuid);
+                }
+              }
+              if (Array.isArray(team.folders)) {
+                for (const folder of team.folders) {
+                  walkFolder(folder, teamCategory, teamName, teamUuid);
+                }
+              }
+            });
+
+            // Only query current project if an editor document is actually open (avoids Start Page hang)
+            try {
+              const curDoc = await bridge.callEda(
+                'dmt_SelectControl.getCurrentDocumentInfo',
+                [],
+                2500,
+              );
+              if (curDoc && typeof curDoc === 'object') {
+                const cur = (await bridge.callEda(
+                  'dmt_Project.getCurrentProjectInfo',
+                  [],
+                  3500,
+                )) as Record<string, unknown> | undefined;
+                if (cur && typeof cur === 'object' && typeof cur.uuid === 'string') {
+                  currentProjectUuid = cur.uuid;
+                  currentProjectName =
+                    typeof cur.friendlyName === 'string'
+                      ? cur.friendlyName
+                      : typeof cur.name === 'string'
+                        ? cur.name
+                        : cur.uuid;
+                }
+              }
+            } catch {
+              /* no open document on Start Page */
             }
-          }),
-        );
+          }
+        } catch {
+          /* fall back to legacy APIs on older EasyEDA Pro versions (< 4.1.117) */
+        }
+
+        if (!usedWorkspaceTree) {
+          // Legacy fallback: parallelize initial workspace/current/teams queries
+          const [wsRes, curRes, directRes, involvedRes] = await Promise.allSettled([
+            bridge.callEda('dmt_Workspace.getCurrentWorkspaceInfo', [], 5000),
+            bridge.callEda('dmt_Project.getCurrentProjectInfo', [], 5000),
+            bridge.callEda('dmt_Team.getAllTeamsInfo', [], 6000),
+            bridge.callEda('dmt_Team.getAllInvolvedTeamInfo', [], 6000),
+          ]);
+
+          if (wsRes.status === 'fulfilled' && wsRes.value && typeof wsRes.value === 'object') {
+            const wsInfo = wsRes.value as Record<string, unknown>;
+            if (typeof wsInfo.name === 'string') workspaceName = wsInfo.name;
+            if (typeof wsInfo.uuid === 'string') workspaceUuid = wsInfo.uuid;
+          }
+
+          if (curRes.status === 'fulfilled' && curRes.value && typeof curRes.value === 'object') {
+            const cur = curRes.value as Record<string, unknown>;
+            if (typeof cur.uuid === 'string') {
+              currentProjectUuid = cur.uuid;
+              currentProjectName =
+                typeof cur.friendlyName === 'string'
+                  ? cur.friendlyName
+                  : typeof cur.name === 'string'
+                    ? cur.name
+                    : cur.uuid;
+            }
+          }
+
+          const directTeams =
+            directRes.status === 'fulfilled' && Array.isArray(directRes.value)
+              ? (directRes.value as Array<Record<string, unknown>>)
+              : [];
+          const involvedTeams =
+            involvedRes.status === 'fulfilled' && Array.isArray(involvedRes.value)
+              ? (involvedRes.value as Array<Record<string, unknown>>)
+              : [];
+
+          const hasExplicitPersonal = directTeams.some(
+            (t) =>
+              t.isPersonal === true ||
+              t.personal === true ||
+              t.type === 1 ||
+              t.teamType === 'personal',
+          );
+
+          const allTeamTasks: Array<{
+            teamUuid: string;
+            teamName: string;
+            teamCategory: EdaTeamCategory;
+          }> = [];
+
+          directTeams.forEach((team, idx) => {
+            const teamUuid = typeof team.uuid === 'string' ? team.uuid : undefined;
+            if (!teamUuid) return;
+            const teamName =
+              (typeof team.name === 'string' && team.name) ||
+              (typeof team.friendlyName === 'string' && team.friendlyName) ||
+              teamUuid;
+            const teamCategory: EdaTeamCategory = hasExplicitPersonal
+              ? team.isPersonal === true ||
+                team.personal === true ||
+                team.type === 1 ||
+                team.teamType === 'personal'
+                ? 'personal'
+                : 'my_team'
+              : idx === 0
+                ? 'personal'
+                : 'my_team';
+            allTeamTasks.push({ teamUuid, teamName, teamCategory });
+          });
+
+          for (const team of involvedTeams) {
+            const teamUuid = typeof team.uuid === 'string' ? team.uuid : undefined;
+            if (!teamUuid) continue;
+            const teamName =
+              (typeof team.name === 'string' && team.name) ||
+              (typeof team.friendlyName === 'string' && team.friendlyName) ||
+              teamUuid;
+            allTeamTasks.push({ teamUuid, teamName, teamCategory: 'joined' });
+          }
+
+          // Query all teams' project UUIDs in parallel
+          await Promise.allSettled(
+            allTeamTasks.map(async (t) => {
+              const rawUuids = await bridge.callEda(
+                'dmt_Project.getAllProjectsUuid',
+                workspaceUuid ? [t.teamUuid, undefined, workspaceUuid] : [t.teamUuid],
+                8000,
+              );
+              if (Array.isArray(rawUuids)) {
+                for (const u of rawUuids) {
+                  if (typeof u === 'string' && !projectSeeds.has(u)) {
+                    projectSeeds.set(u, {
+                      uuid: u,
+                      teamCategory: t.teamCategory,
+                      teamName: t.teamName,
+                      teamUuid: t.teamUuid,
+                    });
+                  }
+                }
+              }
+            }),
+          );
+        }
 
         if (currentProjectUuid && !projectSeeds.has(currentProjectUuid)) {
           projectSeeds.set(currentProjectUuid, {
@@ -386,10 +511,13 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               const cachedName = await readCachedName(metaPath, uuid);
 
               let name =
-                (uuid === currentProjectUuid && currentProjectName) || cachedName || uuid;
+                (uuid === currentProjectUuid && currentProjectName) ||
+                seed.name ||
+                cachedName ||
+                uuid;
 
-              // Only query EasyEDA when manually forced or when we don't yet have a real name
-              if (force || !cachedName) {
+              // Only query EasyEDA per-project when getWorkspaceTree didn't already give us the name
+              if (!seed.name && (force || !cachedName)) {
                 const fetched = await queryProjectName(uuid);
                 if (fetched) {
                   name = fetched;
