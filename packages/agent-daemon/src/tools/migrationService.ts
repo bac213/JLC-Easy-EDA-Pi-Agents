@@ -76,11 +76,88 @@ type MigrationBridge = Pick<EdaBridge, 'callEda'> & {
   evalScript?: (code: string, args: Record<string, unknown>, timeoutMs: number) => Promise<unknown>;
 };
 
-const MAX_INLINE_IMPORT_BYTES = 16 * 1024 * 1024;
+const MAX_INLINE_IMPORT_BYTES = 64 * 1024 * 1024;
+const IPC_CHUNK_RAW_BYTES = 1_500_000;
+
+const EXPORT_PROJECT_START_SCRIPT = `
+const { uuid, fileName, chunkBytes } = __CLI__.args;
+const file = await eda.sys_FileManager.getProjectFileByProjectUuid(uuid, fileName, undefined, 'epro2');
+if (!file) return { missing: true };
+const bytes = new Uint8Array(await file.arrayBuffer());
+const toB64 = (slice) => {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < slice.length; i += step) {
+    binary += String.fromCharCode(...slice.subarray(i, i + step));
+  }
+  return btoa(binary);
+};
+if (bytes.byteLength <= chunkBytes) {
+  return { done: true, size: bytes.byteLength, base64: toB64(bytes) };
+}
+const store = (globalThis.__edaPiMigrationExports ||= new Map());
+const now = Date.now();
+for (const [key, entry] of store.entries()) {
+  if (now - entry.createdAt > 10 * 60 * 1000) store.delete(key);
+}
+const transferId = 'exp_' + now + '_' + Math.random().toString(36).slice(2, 10);
+store.set(transferId, { bytes, createdAt: now });
+return { done: false, transferId, size: bytes.byteLength };
+`;
+
+const EXPORT_PROJECT_CHUNK_SCRIPT = `
+const { transferId, offset, length, release } = __CLI__.args;
+const store = globalThis.__edaPiMigrationExports;
+if (release) {
+  if (store) store.delete(transferId);
+  return { released: true };
+}
+const entry = store && store.get(transferId);
+if (!entry) throw new Error('导出传输缓存已失效，请重试');
+const end = Math.min(entry.bytes.byteLength, offset + length);
+const slice = entry.bytes.subarray(offset, end);
+let binary = '';
+const step = 0x8000;
+for (let i = 0; i < slice.length; i += step) {
+  binary += String.fromCharCode(...slice.subarray(i, i + step));
+}
+const done = end >= entry.bytes.byteLength;
+if (done) store.delete(transferId);
+return { base64: btoa(binary), byteLength: slice.byteLength, nextOffset: end, done };
+`;
+
+const IMPORT_UPLOAD_CHUNK_SCRIPT = `
+const { uploadId, base64, release } = __CLI__.args;
+const store = (globalThis.__edaPiMigrationUploads ||= new Map());
+if (release) {
+  store.delete(uploadId);
+  return { released: true };
+}
+const now = Date.now();
+for (const [key, entry] of store.entries()) {
+  if (now - entry.createdAt > 10 * 60 * 1000) store.delete(key);
+}
+let entry = store.get(uploadId);
+if (!entry) {
+  entry = { chunks: [], createdAt: now };
+  store.set(uploadId, entry);
+}
+const binary = atob(base64);
+const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+entry.chunks.push(bytes);
+return { chunks: entry.chunks.length };
+`;
+
 const IMPORT_PROJECT_SCRIPT = `
-const { filePath, fileName, folderPath, base64 } = __CLI__.args;
+const { filePath, fileName, folderPath, base64, uploadId } = __CLI__.args;
 let file;
-if (base64 === undefined) {
+if (uploadId !== undefined) {
+  const store = globalThis.__edaPiMigrationUploads;
+  const entry = store && store.get(uploadId);
+  if (store) store.delete(uploadId);
+  if (!entry) return { readError: '分片上传缓存已失效' };
+  file = new File(entry.chunks, fileName);
+} else if (base64 === undefined) {
   try {
     file = await eda.sys_FileSystem.readFileFromFileSystem(filePath);
   } catch (error) {
@@ -365,19 +442,118 @@ export function createMigrationService({
     }
   }
 
+  async function exportProjectBytes(project: OnlineProject): Promise<Buffer> {
+    const fileName = safeName(project.name);
+    if (bridge.evalScript) {
+      type StartReply = {
+        missing?: boolean;
+        done?: boolean;
+        transferId?: string;
+        size?: number;
+        base64?: string;
+      };
+      const start = await bridge.evalScript(
+        EXPORT_PROJECT_START_SCRIPT,
+        { uuid: project.uuid, fileName, chunkBytes: IPC_CHUNK_RAW_BYTES },
+        60000,
+      ) as StartReply | null;
+      if (!start || start.missing) {
+        throw new Error('EDA 未返回有效的工程文件');
+      }
+      if (start.done && typeof start.base64 === 'string') {
+        const bytes = Buffer.from(start.base64, 'base64');
+        if (!bytes.length || (typeof start.size === 'number' && start.size !== bytes.length)) {
+          throw new Error('EDA 返回的工程文件为空或大小不一致');
+        }
+        return bytes;
+      }
+      if (!start.transferId || typeof start.size !== 'number' || start.size <= 0) {
+        throw new Error('EDA 分片导出初始化失败');
+      }
+      const transferId = start.transferId;
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      let finished = false;
+      try {
+        while (offset < start.size) {
+          type ChunkReply = { base64?: string; byteLength?: number; nextOffset?: number; done?: boolean };
+          const part = await bridge.evalScript(
+            EXPORT_PROJECT_CHUNK_SCRIPT,
+            { transferId, offset, length: IPC_CHUNK_RAW_BYTES },
+            45000,
+          ) as ChunkReply | null;
+          if (!part || typeof part.base64 !== 'string') {
+            throw new Error('EDA 分片导出数据异常');
+          }
+          const buf = Buffer.from(part.base64, 'base64');
+          chunks.push(buf);
+          offset = typeof part.nextOffset === 'number' ? part.nextOffset : offset + buf.length;
+          if (part.done || buf.length === 0) {
+            finished = true;
+            break;
+          }
+        }
+      } finally {
+        if (!finished) {
+          await bridge.evalScript(EXPORT_PROJECT_CHUNK_SCRIPT, { transferId, release: true }, 10000).catch(() => {});
+        }
+      }
+      const bytes = Buffer.concat(chunks);
+      if (!bytes.length || bytes.length !== start.size) {
+        throw new Error(`EDA 分片导出大小校验失败（期望 ${start.size} B，实收 ${bytes.length} B）`);
+      }
+      return bytes;
+    }
+
+    const reply = await bridge.callEda(
+      'sys_FileManager.getProjectFileByProjectUuid',
+      [project.uuid, fileName, undefined, 'epro2'],
+      45000,
+    ) as { __edaBlob?: boolean; base64?: string; size?: number } | null;
+    if (reply?.__edaBlob !== true || typeof reply.base64 !== 'string') {
+      throw new Error('EDA 未返回有效的工程文件');
+    }
+    const bytes = Buffer.from(reply.base64, 'base64');
+    if (!bytes.length || (typeof reply.size === 'number' && reply.size !== bytes.length)) {
+      throw new Error('EDA 返回的工程文件为空或大小不一致');
+    }
+    return bytes;
+  }
+
   async function importFile(filePath: string, folderPath: string): Promise<string> {
     const args = { filePath, fileName: path.basename(filePath), folderPath };
     if (!bridge.evalScript) throw new Error('批量导入需要连接嘉立创 EDA 客户端的 CLI 通道');
     type Reply = { readError?: string; project?: { friendlyName?: string; name?: string } | null };
-    let reply = await bridge.evalScript(IMPORT_PROJECT_SCRIPT, args, 45000) as Reply | null;
+    let reply = await bridge.evalScript(IMPORT_PROJECT_SCRIPT, args, 60000) as Reply | null;
     if (reply?.readError !== undefined) {
       const stat = await fs.stat(filePath);
       if (!stat.isFile() || stat.size > MAX_INLINE_IMPORT_BYTES) {
-        throw new Error(`EDA 客户端读取文件失败，Base64 兜底仅支持 16 MB 以内的文件（${reply.readError}）`);
+        throw new Error(`EDA 客户端读取文件失败，分片兜底仅支持 64 MB 以内的文件（${reply.readError}）`);
       }
       const bytes = await fs.readFile(filePath);
-      if (bytes.length > MAX_INLINE_IMPORT_BYTES) throw new Error('文件已超过 16 MB 的导入兜底限制');
-      reply = await bridge.evalScript(IMPORT_PROJECT_SCRIPT, { ...args, base64: bytes.toString('base64') }, 45000) as Reply | null;
+      if (bytes.length > MAX_INLINE_IMPORT_BYTES) throw new Error('文件已超过 64 MB 的导入兜底限制');
+      if (bytes.length <= IPC_CHUNK_RAW_BYTES) {
+        reply = await bridge.evalScript(IMPORT_PROJECT_SCRIPT, { ...args, base64: bytes.toString('base64') }, 60000) as Reply | null;
+      } else {
+        const uploadId = `imp_${randomUUID()}`;
+        let imported = false;
+        try {
+          for (let offset = 0; offset < bytes.length; offset += IPC_CHUNK_RAW_BYTES) {
+            const slice = bytes.subarray(offset, Math.min(bytes.length, offset + IPC_CHUNK_RAW_BYTES));
+            await bridge.evalScript(
+              IMPORT_UPLOAD_CHUNK_SCRIPT,
+              { uploadId, base64: slice.toString('base64') },
+              45000,
+            );
+          }
+          imported = true;
+          reply = await bridge.evalScript(IMPORT_PROJECT_SCRIPT, { ...args, uploadId }, 60000) as Reply | null;
+        } finally {
+          if (!imported) {
+            await bridge.evalScript(IMPORT_UPLOAD_CHUNK_SCRIPT, { uploadId, release: true }, 10000).catch(() => {});
+          }
+        }
+      }
     }
     if (!reply?.project) throw new Error(reply?.readError || 'EDA 客户端未返回导入的本地工程');
     return reply.project.friendlyName ?? reply.project.name ?? '';
@@ -405,16 +581,7 @@ export function createMigrationService({
           let item: StagingItem;
           const priorIndex = manifest.findIndex(entry => entry.id === result.id);
           try {
-            const reply = await bridge.callEda('sys_FileManager.getProjectFileByProjectUuid',
-              [project.uuid, safeName(project.name), undefined, 'epro2'], 45000) as
-              { __edaBlob?: boolean; base64?: string; size?: number } | null;
-            if (reply?.__edaBlob !== true || typeof reply.base64 !== 'string') {
-              throw new Error('EDA 未返回有效的工程文件');
-            }
-            const bytes = Buffer.from(reply.base64, 'base64');
-            if (!bytes.length || (typeof reply.size === 'number' && reply.size !== bytes.length)) {
-              throw new Error('EDA 返回的工程文件为空或大小不一致');
-            }
+            const bytes = await exportProjectBytes(project);
             const shadow = matchLegacyShadow(shadows, project.name, project.uuid, project.shadowPath);
             const filePath = await writeExport(project, bytes, manifest[priorIndex]);
             item = {

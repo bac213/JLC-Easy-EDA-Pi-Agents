@@ -142,7 +142,7 @@ test('export runs sequentially, exposes progress and persists backups matched by
     async callEda(method, args, timeout) {
       calls.push(args[0]);
       assert.equal(method, 'sys_FileManager.getProjectFileByProjectUuid');
-      assert.equal(timeout, 45000);
+      assert.ok(timeout >= 45000);
       if (args[0] === uuid) {
         assert.deepEqual(args, [uuid, 'Board_A', undefined, 'epro2']);
         await new Promise(resolve => { finishFirst = resolve; startedFirst(); });
@@ -223,7 +223,7 @@ test('import rejects online mode, skips or isolates collisions, copies assets an
   const uses = [];
   const bridge = {
     async evalScript(script, args, timeout) {
-      assert.equal(timeout, 45000);
+      assert.ok(timeout >= 45000);
       uses.push(args);
       const eda = {
         sys_FileSystem: { readFileFromFileSystem: async file => {
@@ -294,4 +294,74 @@ test('import rejects online mode, skips or isolates collisions, copies assets an
   assert.equal(again.results[0].gitInitialized, false);
   assert.equal(uses.length, 3);
   assert.equal(uses[2].base64, undefined);
+});
+
+test('migrationService exports and imports >4MB projects in IPC-safe chunks', async t => {
+  const root = await tempDir(t);
+  const piAgentDir = path.join(root, 'pi-home');
+  const target = path.join(root, 'projects');
+  await fs.mkdir(piAgentDir, { recursive: true });
+  await fs.mkdir(target, { recursive: true });
+
+  // 3.6 MB binary payload -> ~4.8 MB base64 (> 4,194,304 byte IPC frame limit)
+  const largePayload = Buffer.alloc(3_600_000);
+  for (let i = 0; i < largePayload.length; i++) largePayload[i] = (i * 31) & 0xff;
+
+  let maxFrameBytes = 0;
+  let importedFileBytes = null;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const bridge = {
+    async callEda() {
+      throw new Error('should use evalScript chunked transfer');
+    },
+    async evalScript(script, args) {
+      const argFrame = Buffer.byteLength(JSON.stringify(args), 'utf8');
+      maxFrameBytes = Math.max(maxFrameBytes, argFrame);
+      assert.ok(argFrame < 3_500_000, `request frame too large: ${argFrame}`);
+      const eda = {
+        sys_FileManager: {
+          getProjectFileByProjectUuid: async () => new File([largePayload], 'BigBoard.epro2'),
+          importProjectByProjectFile: async (file, _type, _props, options) => {
+            importedFileBytes = Buffer.from(await file.arrayBuffer());
+            const dir = path.join(options.folderPath, 'BigBoard');
+            await write(dir, 'BigBoard.eprj3', '{"name":"BigBoard"}');
+            return { friendlyName: 'BigBoard' };
+          },
+        },
+        sys_FileSystem: {
+          readFileFromFileSystem: async () => {
+            throw new Error('force chunked upload fallback');
+          },
+        },
+      };
+      const out = await new AsyncFunction('eda', '__CLI__', script)(eda, { args });
+      const resFrame = Buffer.byteLength(JSON.stringify(out), 'utf8');
+      maxFrameBytes = Math.max(maxFrameBytes, resFrame);
+      assert.ok(resFrame < 3_500_000, `response frame too large: ${resFrame}`);
+      return out;
+    },
+  };
+
+  const migration = createMigrationService({
+    piAgentDir,
+    bridge,
+    getEdaEnvironment: async () => ({ runMode: 'half_offline', configPaths: { APP_PROJECT_DIR: [target] } }),
+  });
+
+  const exported = await migration.exportOnlineProjects([{ uuid: 'big-uuid-1234', name: 'BigBoard' }]);
+  assert.deepEqual(exported.summary, { total: 1, succeeded: 1, failed: 0 });
+  const stagedFile = exported.manifest[0].filePath;
+  const savedBytes = await fs.readFile(stagedFile);
+  assert.equal(savedBytes.length, largePayload.length);
+  assert.equal(Buffer.compare(savedBytes, largePayload), 0);
+
+  const imported = await migration.importStagedToEprj3({
+    targetFolderPath: target,
+    conflictPolicy: 'skip',
+    copyLegacyAgentDir: false,
+    initGit: false,
+  });
+  assert.deepEqual(imported.summary, { total: 1, succeeded: 1, skipped: 0, failed: 0 });
+  assert.ok(importedFileBytes && Buffer.compare(importedFileBytes, largePayload) === 0);
+  assert.ok(maxFrameBytes > 1_500_000 && maxFrameBytes < 2_500_000);
 });
