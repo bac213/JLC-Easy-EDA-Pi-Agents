@@ -1,0 +1,7 @@
+easyeda-viewer (v0.7.17)
+Source: https://github.com/easyeda/easyeda-viewer
+License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+This single-file offline build (`index.html`) is bundled verbatim from the
+official v0.7.17 GitHub Release for local, zero-network EasyEDA Pro (.eprj3 /
+.esch2 / .epcb2) schematic and PCB rendering inside Pinion UI.

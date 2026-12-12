@@ -5,10 +5,16 @@
  * available for callers that prefer `{ ok, error }`.
  */
 
-import { request, type ApiResult, type HttpClientOptions } from "./http";
+import { request, requestRaw, type ApiResult, type HttpClientOptions } from "./http";
 import { subscribeSession } from "./stream";
 import { rawFileUrl, type BrowseEntry, type FilePreviewData } from "@/lib/file-browser";
 import type { GitStatusSnapshot } from "@/lib/git-status";
+import type {
+  Eprj3FilePayload,
+  Eprj3GitDiff,
+  Eprj3GitHistory,
+  Eprj3Tree,
+} from "@/lib/eda/eprj3";
 import type { MentionEntry } from "@/lib/file-mentions";
 import type {
   AgentMessage,
@@ -66,6 +72,18 @@ export class PinionClient {
 
   private post(path: string, body: unknown): Promise<unknown> {
     return this.call(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+  }
+
+  /**
+   * Daemon-proxy call: `/api/eda/*` relays the daemon body verbatim (no
+   * `data` envelope), so this returns the body itself.
+   */
+  private async rawCall<T>(path: string, init?: RequestInit): Promise<T> {
+    const r: ApiResult<T> = await requestRaw<T>(path, init, this.opts);
+    if (!r.ok || r.data === undefined) {
+      throw new ClientError(r.error ?? "Request failed");
+    }
+    return r.data;
   }
 
   health = {
@@ -264,6 +282,67 @@ export class PinionClient {
       ).projects,
     listFolders: (path: string): Promise<FolderListing> =>
       this.call(`/api/projects/folders?path=${enc(path)}`),
+  };
+
+  /**
+   * EasyEDA (`.eprj3`) surfaces — M2-A.
+   *
+   * These ride the thin `/api/eda/*` daemon proxies, which relay the daemon's
+   * body verbatim, so they use `rawCall` instead of `call`.
+   */
+  eda = {
+    eprj3: {
+      /** Project tree: boards → schematics → sheets, PCBs, panels, docs. */
+      tree: (projectDir: string): Promise<Eprj3Tree> =>
+        this.rawCall<Eprj3Tree>(`/api/eda/eprj3/tree?projectDir=${enc(projectDir)}`),
+
+      /** One file (`ref` empty = worktree, a hash = that revision). */
+      file: (projectDir: string, relPath: string, ref?: string): Promise<Eprj3FilePayload> => {
+        const refQuery = ref ? `&ref=${enc(ref)}` : "";
+        return this.rawCall<Eprj3FilePayload>(
+          `/api/eda/eprj3/file?projectDir=${enc(projectDir)}&relPath=${enc(relPath)}${refQuery}`,
+        );
+      },
+
+      /** Commit timeline with per-commit EDA stats. */
+      gitHistory: (projectDir: string, limit = 30): Promise<Eprj3GitHistory> =>
+        this.rawCall<Eprj3GitHistory>(
+          `/api/eda/eprj3/git?kind=history&projectDir=${enc(projectDir)}&limit=${limit}`,
+        ),
+
+      /** EDA-aware diff, optionally for one file and/or one commit pair. */
+      gitDiff: (input: {
+        projectDir: string;
+        baseRef?: string;
+        headRef?: string;
+        relPath?: string;
+      }): Promise<Eprj3GitDiff> => {
+        const query = new URLSearchParams({
+          kind: "diff",
+          projectDir: input.projectDir,
+        });
+        if (input.baseRef) query.set("baseRef", input.baseRef);
+        if (input.headRef) query.set("headRef", input.headRef);
+        if (input.relPath) query.set("relPath", input.relPath);
+        return this.rawCall<Eprj3GitDiff>(`/api/eda/eprj3/git?${query.toString()}`);
+      },
+    },
+
+    workspace: {
+      /** Commit a checkpoint (session digest + drawings) for a project. */
+      checkpoint: (projectDir: string, message?: string): Promise<{ ok: boolean; error?: string }> =>
+        this.rawCall(`/api/eda/workspace`, {
+          method: "POST",
+          body: JSON.stringify({ action: "checkpoint", projectDir, message: message ?? "" }),
+        }),
+
+      /** `git init` inside an imported `.eprj3` folder. */
+      gitInit: (projectDir: string): Promise<{ ok: boolean; error?: string }> =>
+        this.rawCall(`/api/eda/workspace`, {
+          method: "POST",
+          body: JSON.stringify({ action: "git-init", projectDir }),
+        }),
+    },
   };
 }
 

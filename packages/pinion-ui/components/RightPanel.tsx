@@ -13,14 +13,30 @@ import { cn } from "@/lib/utils";
 
 export type RightPanelMode = "docked" | "full";
 
-export function rightPanelClass(mode: RightPanelMode): string {
+/**
+ * Docked rail widths. The default is the narrow rail the chat lives next to;
+ * `expanded` widens it (still docked, still half the screen free) so a
+ * schematic, PCB or a semantic diff is readable while the conversation stays
+ * visible — no need to take over the viewport.
+ */
+const DOCKED_RAIL =
+  "fixed inset-0 z-20 md:static md:z-auto md:w-[300px] md:shrink-0 md:border-l lg:w-[340px]";
+const DOCKED_RAIL_EXPANDED =
+  "fixed inset-0 z-20 md:static md:z-auto md:w-[min(66vw,880px)] md:shrink-0 md:border-l lg:w-[min(68vw,1040px)]";
+
+export function rightPanelClass(mode: RightPanelMode, expanded = false): string {
   return cn(
     "glass-sidebar flex flex-col",
     mode === "full"
       ? "modal-glass-in fixed inset-0 z-50"
       : // Phones: full-screen takeover under the drawer/scrim. Desktop: docked rail.
-        "fixed inset-0 z-20 md:static md:z-auto md:w-[300px] md:shrink-0 md:border-l lg:w-[340px]",
+        `transition-[width] duration-200 ease-out ${expanded ? DOCKED_RAIL_EXPANDED : DOCKED_RAIL}`,
   );
+}
+
+/** True when the rail should use the wide docked layout. */
+export function rightPanelExpanded(expanded: boolean | undefined, auto: boolean): boolean {
+  return Boolean(expanded) || auto;
 }
 
 export function PanelIconButton({

@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { GitBranch, Loader2, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
+import { useEprj3Tree } from "@/hooks/useEprj3";
 import { useGitStatus } from "@/hooks/useGitStatus";
 import {
   dirName,
@@ -12,6 +13,7 @@ import {
 } from "@/lib/git-status";
 import { baseName, cn } from "@/lib/utils";
 import { PanelIconButton, rightPanelClass, type RightPanelMode } from "./RightPanel";
+import { GitEdaWorkbench } from "./GitEdaWorkbench";
 import { useI18n } from "./I18nProvider";
 
 /** Badge color per change kind (semantic token utilities only). */
@@ -171,15 +173,25 @@ export function GitPanelBody({
 }
 
 /**
- * Right-hand git rail for the active session: changed files with +/- line
- * counts (no diff text). Shares the file browser's slot and footprint — only
- * one of the two is ever mounted. Refreshes on its own (and via the header
- * button), so it can stay open while the agent edits.
+ * Right-hand git rail for the active session.
+ *
+ * Two personalities, one rail:
+ *
+ * - plain code repositories keep the change list (`GitPanelBody`: files with
+ *   +/- line counts, no diff text);
+ * - an `.eprj3` project upgrades to the EDA workbench — semantic diff of the
+ *   drawings, a checkpoint timeline, and the offline viewer's old/new/swipe
+ *   comparison (`GitEdaWorkbench`).
+ *
+ * Shares the file browser's slot and footprint — only one of the two is ever
+ * mounted. Refreshes on its own (and via the header button), so it can stay
+ * open while the agent edits.
  */
 export function GitPanel({
   sessionId,
   cwd,
   mode,
+  expanded,
   onClose,
   onCollapse,
   onExpand,
@@ -187,12 +199,21 @@ export function GitPanel({
   sessionId: string;
   cwd: string;
   mode: RightPanelMode;
+  /** Caller override for the wide docked rail (a drawing diff also widens it). */
+  expanded?: boolean;
   onClose: () => void;
   onCollapse: () => void;
   onExpand: () => void;
 }) {
   const { status, loading, refreshing, error, reload } = useGitStatus(sessionId);
+  const { tree, reload: reloadTree } = useEprj3Tree(cwd);
   const { t } = useI18n();
+  const [refreshToken, setRefreshToken] = useState(0);
+  const [autoWide, setAutoWide] = useState(false);
+
+  const isEda = tree.isEprj3;
+  const wide = Boolean(expanded) || (isEda && autoWide);
+  const onWiden = useCallback((next: boolean) => setAutoWide(next), []);
 
   // Escape unwinds one layer at a time, mirroring the file browser:
   // full → docked → closed.
@@ -211,22 +232,28 @@ export function GitPanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [mode, onCollapse, onClose]);
 
+  const refreshAll = () => {
+    reload();
+    reloadTree();
+    setRefreshToken((n) => n + 1);
+  };
+
   return (
-    <aside aria-label="Git changes" className={rightPanelClass(mode)}>
+    <aside aria-label="Git changes" className={rightPanelClass(mode, wide)}>
       <div className="flex shrink-0 items-center gap-1 border-b border-line/80 bg-app px-2 py-1.5">
         <GitBranch size={13} className="shrink-0 text-fg-subtle" />
         <span
           className="min-w-0 flex-1 truncate text-[11.5px] text-fg-muted"
-          title="Working tree changes vs HEAD"
+          title={isEda ? (tree.indexRelPath ?? cwd) : "Working tree changes vs HEAD"}
         >
-          {status?.branch ?? t("git.changes")}
+          {isEda ? (tree.projectName ?? cwd) : (status?.branch ?? t("git.changes"))}
         </span>
-        {status?.isRepo && status.files.length > 0 && (
+        {!isEda && status?.isRepo && status.files.length > 0 && (
           <span className="shrink-0 rounded-full bg-raised px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
             {status.files.length}
           </span>
         )}
-        <PanelIconButton title={t("git.refreshTitle")} onClick={reload} className="shrink-0">
+        <PanelIconButton title={t("git.refreshTitle")} onClick={refreshAll} className="shrink-0">
           <RefreshCw size={13} className={cn((loading || refreshing) && "animate-spin")} />
         </PanelIconButton>
         {mode === "full" ? (
@@ -247,9 +274,19 @@ export function GitPanel({
         </PanelIconButton>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <GitPanelBody status={status} loading={loading} error={error} cwd={cwd} onRetry={reload} />
-      </div>
+      {isEda ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <GitEdaWorkbench
+            projectDir={cwd}
+            refreshToken={refreshToken}
+            onWiden={onWiden}
+          />
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <GitPanelBody status={status} loading={loading} error={error} cwd={cwd} onRetry={reload} />
+        </div>
+      )}
     </aside>
   );
 }

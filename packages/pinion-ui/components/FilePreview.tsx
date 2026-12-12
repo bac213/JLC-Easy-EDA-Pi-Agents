@@ -114,6 +114,7 @@ export function FilePreview({
   onNext,
   hasPrev,
   hasNext,
+  summaryBar,
 }: {
   sessionId: string;
   entry: BrowseEntry;
@@ -127,6 +128,8 @@ export function FilePreview({
   onNext?: () => void;
   hasPrev?: boolean;
   hasNext?: boolean;
+  /** Structured strip above the body (e.g. a `plan.yaml` module/task summary). */
+  summaryBar?: React.ReactNode;
 }) {
   const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
   const [wrap, setWrap] = useState(false);
@@ -258,6 +261,10 @@ export function FilePreview({
           </button>
         )}
       </div>
+
+      {summaryBar && (
+        <div className="shrink-0 border-b border-line/70 bg-raised/40 px-2 py-1.5">{summaryBar}</div>
+      )}
 
       {/* Body */}
       <div className="min-h-0 flex-1">

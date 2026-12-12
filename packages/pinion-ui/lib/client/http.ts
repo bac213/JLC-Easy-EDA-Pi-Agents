@@ -69,6 +69,47 @@ export async function request<T>(
   return { ok: true, data: obj.data as T };
 }
 
+/**
+ * Like `request`, but keeps the body **as-is** instead of unwrapping `data`.
+ *
+ * The `/api/eda/*` daemon proxies relay the daemon's own payload
+ * (`{ ok, isEprj3, boards, … }`) rather than the `{ ok, data }` envelope the
+ * control-plane routes use, so they need the raw shape.
+ */
+export async function requestRaw<T>(
+  path: string,
+  init: RequestInit = {},
+  opts: HttpClientOptions = {},
+): Promise<ApiResult<T>> {
+  const doFetch = opts.fetch ?? globalThis.fetch;
+  if (typeof doFetch !== "function") {
+    return { ok: false, error: "fetch is not available in this runtime" };
+  }
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((init.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (opts.token) headers.Cookie = `${TOKEN_COOKIE}=${opts.token}`;
+
+  const res = await doFetch(`${opts.baseUrl ?? ""}${path}`, {
+    ...init,
+    headers,
+    credentials: opts.credentials ?? "include",
+  });
+
+  let body: unknown = null;
+  try {
+    body = await res.json();
+  } catch {
+    return { ok: false, error: `Request failed (${res.status})` };
+  }
+  const obj = body as { ok?: boolean; error?: string };
+  if (!res.ok || obj.ok === false) {
+    return { ok: false, error: obj.error ?? `Request failed (${res.status})` };
+  }
+  return { ok: true, data: body as T };
+}
+
 /** Thin wrapper matching the legacy `api()` call shape. */
 export function api<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
   return request<T>(path, init);

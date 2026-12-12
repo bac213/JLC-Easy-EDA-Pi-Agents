@@ -60,6 +60,8 @@ import {
   submitModuleArtifact,
 } from './tools/workflowService.js';
 import { getPartsMemoryService } from './tools/partsMemoryService.js';
+import { getProjectGitHistory, getProjectSemanticDiff, readProjectFileAtRef } from './tools/eprj3GitService.js';
+import { readEprj3Tree } from './tools/eprj3SemanticService.js';
 import { createCheckpoint, initProjectGit, isEprj3ProjectDir } from './tools/eprj3WorkspaceService.js';
 import { createMigrationService } from './tools/migrationService.js';
 
@@ -114,6 +116,19 @@ async function requestEprj3Dir(value: unknown): Promise<string> {
   if (!await isEprj3ProjectDir(dir)) throw new TypeError('projectDir 中未找到 .eprj3 工程索引');
   return dir;
 }
+
+const eprj3ReadRoutes = new Map<string, (dir: string, query: URLSearchParams) => Promise<object>>([
+  ['/api/eda/eprj3/tree', dir => readEprj3Tree(dir)],
+  ['/api/eda/eprj3/git/history', (dir, query) => getProjectGitHistory(dir, Number(query.get('limit') ?? 30))],
+  ['/api/eda/eprj3/git/diff', (dir, query) => getProjectSemanticDiff(dir, {
+    baseRef: query.get('baseRef') || undefined,
+    headRef: query.get('headRef') || undefined,
+    relPath: query.get('relPath') || undefined,
+  })],
+  ['/api/eda/eprj3/file', (dir, query) => readProjectFileAtRef(
+    dir, requestString(query.get('relPath'), 'relPath'), query.get('ref') || undefined,
+  )],
+]);
 
 export function openDefaultBrowser(url: string): void {
   if (process.platform === 'win32') {
@@ -743,10 +758,18 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     };
 
     const workspaceRoute = workspaceRoutes.get(`${req.method} ${urlPath}`);
-    if (workspaceRoute) {
+    const eprj3ReadRoute = req.method === 'GET' ? eprj3ReadRoutes.get(urlPath) : undefined;
+    if (workspaceRoute || eprj3ReadRoute) {
       try {
-        const body = req.method === 'GET' ? {} : requestObject(await readJsonBody());
-        sendJson(200, { ok: true, ...await workspaceRoute(body) });
+        let payload: object;
+        if (eprj3ReadRoute) {
+          const query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams;
+          payload = await eprj3ReadRoute(path.resolve(requestString(query.get('projectDir'), 'projectDir')), query);
+        } else {
+          const body = req.method === 'GET' ? {} : requestObject(await readJsonBody());
+          payload = await workspaceRoute!(body);
+        }
+        sendJson(200, { ok: true, ...payload });
       } catch (err) {
         const status = err instanceof TypeError || err instanceof SyntaxError ? 400 : 500;
         sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
