@@ -26,6 +26,7 @@ interface PartProjectUsage {
   taskId: string;
   module: string;
   usedAt: number;
+  refs?: string[];
 }
 
 interface PartRecord {
@@ -1039,6 +1040,14 @@ export function PartsMemoryModal({
                               >
                                 {p.project}
                                 {p.module ? ` · ${p.module}` : ""}
+                                {(p.refs ?? []).length > 0 && (
+                                  <span className="ml-1 text-fg-faint">
+                                    {(p.refs ?? []).slice(0, 6).join(",")}
+                                    {(p.refs ?? []).length > 6
+                                      ? `+${(p.refs ?? []).length - 6}`
+                                      : ""}
+                                  </span>
+                                )}
                               </span>
                             ))}
                           </div>

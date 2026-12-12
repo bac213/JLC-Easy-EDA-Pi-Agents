@@ -340,6 +340,26 @@ export class PartsMemoryService {
     if (!cfg.enabled) {
       return { ok: true, count: 0, lcsc_ids: [], skipped: 0 };
     }
+    // `nets` is the mandatory half of the circuit.yaml contract (every connection is
+    // written as 位号.引脚号); `component.pins` is optional and almost never filled in.
+    // Inverting nets therefore recovers the most reusable fact about a part — which pin
+    // goes where — instead of leaving the pin map empty.
+    const refToNets = new Map<string, Record<string, string>>();
+    for (const [rawNet, endpoints] of Object.entries(input.circuit?.nets ?? {})) {
+      const net = String(rawNet ?? '').trim();
+      if (!net) continue;
+      for (const rawEp of endpoints ?? []) {
+        const ep = String(rawEp ?? '').trim();
+        const dotIdx = ep.indexOf('.');
+        if (dotIdx <= 0 || dotIdx === ep.length - 1) continue;
+        const epRef = ep.slice(0, dotIdx).trim();
+        const epPin = ep.slice(dotIdx + 1).trim();
+        if (!epRef || !epPin) continue;
+        const bucket = refToNets.get(epRef) ?? {};
+        if (!bucket[epPin]) bucket[epPin] = net;
+        refToNets.set(epRef, bucket);
+      }
+    }
     const grouped = new Map<string, AggregatedComponent>();
     let skipped = 0;
     for (const comp of input.circuit?.components ?? []) {
@@ -363,10 +383,16 @@ export class PartsMemoryService {
       if (ref && !existing.refs.includes(ref)) existing.refs.push(ref);
       const note = String(comp.note ?? '').trim();
       if (note && !existing.notes.includes(note)) existing.notes.push(note);
-      for (const [pin, net] of Object.entries(comp.pins ?? {})) {
-        const key = String(pin).trim();
-        const val = String(net ?? '').trim();
-        if (key && val && !existing.pins[key]) existing.pins[key] = val;
+      // Adopt this designator's full routing only while the part still has no pin map, so
+      // a second designator can never splice half of its own wiring into the first one's.
+      if (Object.keys(existing.pins).length === 0) {
+        const routing: Record<string, string> = { ...(refToNets.get(ref) ?? {}) };
+        for (const [pin, net] of Object.entries(comp.pins ?? {})) {
+          const key = String(pin).trim();
+          const val = String(net ?? '').trim();
+          if (key && val) routing[key] = val;
+        }
+        existing.pins = routing;
       }
       if (!existing.eda_device_uuid && comp.eda_device_uuid) {
         existing.eda_device_uuid = String(comp.eda_device_uuid).trim();
@@ -381,12 +407,9 @@ export class PartsMemoryService {
     const usedAt = Date.now();
     for (const item of grouped.values()) {
       const meta = input.metaLookup?.(item.lcsc_id);
-      const notes = [
-        item.notes.join('；'),
-        item.refs.length > 0 ? `位号: ${item.refs.join(', ')}` : '',
-      ]
-        .filter(Boolean)
-        .join(' | ');
+      // Designators deliberately stay out of `notes`: they change with every layout, which
+      // made `mergeNotes` append forever until the 2000-char cap cut the newest entry.
+      const notes = item.notes.join('；');
       let datasheetPath = '';
       try {
         const rel = path.join('.eda-agent', 'datasheets', `${item.lcsc_id}.pdf`);
@@ -419,6 +442,7 @@ export class PartsMemoryService {
             taskId: input.taskId,
             module: String(input.circuit?.module ?? ''),
             usedAt,
+            ...(item.refs.length > 0 ? { refs: [...item.refs] } : {}),
           },
         ],
         trust_level: cfg.defaultTrustOnIngest,
@@ -477,8 +501,10 @@ export class PartsMemoryService {
         );
       });
       this.store.pruneIdleSpaces(spaceId, cfg.maxVectorSpaces);
-    } catch {
-      // background embedding must never break the caller
+    } catch (err) {
+      // Background embedding must never break the caller, but swallowing the failure
+      // outright leaves the vector index silently behind every part ingested since.
+      console.warn(`[parts-memory] 后台向量化失败，需手动重建索引: ${formatError(err)}`);
     }
   }
   private async runSummarizerInBackground(

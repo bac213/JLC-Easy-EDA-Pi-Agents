@@ -310,6 +310,50 @@ test('hot-field-only updates keep content_hash, FTS row and derived vectors inta
   }
 });
 
+test('a re-ingest that only fills datasheet_path still persists it and keeps FTS/vectors intact', () => {
+  const dir = tmpDir('parts-mem-dsheet-');
+  const store = new PartsMemoryStore({ memoryDir: dir });
+  try {
+    const base = {
+      lcsc_id: 'C6186',
+      mpn: 'AMS1117-3.3',
+      pkg: 'SOT-223',
+      pins: { '1': 'GND', '2': 'VOUT' },
+      eda_device_uuid: 'uuid-u1',
+      notes: '低压差线性稳压器',
+    };
+    const created = store.upsertPart(base);
+    assert.equal(created.created, true);
+    assert.equal(created.part.datasheet_path, '');
+
+    const spaceId = 'openai-compatible:mock:8:fp16';
+    store.touchSpace(spaceId, {
+      provider: 'openai-compatible',
+      modelId: 'mock',
+      dim: 8,
+      quant: 'fp16',
+    });
+    store.saveEmbedding('C6186', spaceId, fakeEmbed('降压'), 'fp16', created.part.content_hash);
+
+    // datasheet_path is excluded from content_hash, so this lands in the hot-field branch
+    // and used to be dropped without any error.
+    const filled = store.upsertPart({
+      ...base,
+      datasheet_path: '.eda-agent/datasheets/C6186.pdf',
+    });
+    assert.equal(filled.contentChanged, false);
+    assert.equal(filled.part.datasheet_path, '.eda-agent/datasheets/C6186.pdf');
+    assert.equal(filled.part.content_hash, created.part.content_hash);
+
+    assert.equal(store.searchFtsCandidates('低压差', {}, 5).length, 1);
+    const vecHits = store.searchVectorCandidates(spaceId, fakeEmbed('降压'), {}, 5);
+    assert.equal(vecHits.length, 1);
+    assert.equal(vecHits[0].part.lcsc_id, 'C6186');
+  } finally {
+    store.close();
+  }
+});
+
 test('fp16 / int8 quantization round-trips and cosine similarity ranks correctly', () => {
   const vec = Array.from({ length: 64 }, (_, i) => Math.sin(i / 3) * 0.9);
 
@@ -578,8 +622,11 @@ test('selection finalize auto-ingests deduped parts and audit pass promotes them
       'nets:',
       '  GND:',
       '    - U1.1',
+      '    - R101.2',
+      '    - R102.2',
       '  VOUT:',
       '    - U1.2',
+      '    - R101.1',
     ].join('\n');
 
     const submitted = await submitModuleArtifact(projectDir, {
@@ -600,8 +647,19 @@ test('selection finalize auto-ingests deduped parts and audit pass promotes them
     assert.equal(resistor.use_count, 1);
     assert.equal(resistor.trust_level, 'candidate');
     assert.equal(resistor.eda_device_uuid, 'uuid-r101');
-    assert.ok(resistor.notes.includes('R101'));
-    assert.ok(resistor.notes.includes('R105'));
+    // Designators belong to the project entry; `notes` must stay free of them so
+    // re-ingesting the same part under new designators cannot inflate it.
+    assert.equal(resistor.notes, '');
+    assert.deepEqual(resistor.projects[0].refs.slice().sort(), [
+      'R101',
+      'R102',
+      'R103',
+      'R104',
+      'R105',
+    ]);
+    // Pin map is inverted from `nets` (component.pins is optional and usually absent).
+    // First designator wins, so R101's routing sticks and R102 cannot splice its own in.
+    assert.deepEqual(resistor.pins, { '2': 'GND', '1': 'VOUT' });
     assert.equal(resistor.projects.length, 1);
     assert.equal(resistor.projects[0].project, 'RadioTest');
 

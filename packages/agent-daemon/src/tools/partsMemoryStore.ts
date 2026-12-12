@@ -16,6 +16,10 @@ export interface PartProjectUsage {
   taskId: string;
   module: string;
   usedAt: number;
+  /** Designators this part occupied in that module. Kept here, not in `notes`, because
+   *  designators are project-scoped and `mergeProjects` replaces a project entry instead
+   *  of appending to it. */
+  refs?: string[];
 }
 export interface PartMemoryRecord {
   lcsc_id: string;
@@ -250,6 +254,10 @@ export function buildCjkBigrams(text: string): string {
 function normalizeForFts(text: string): string {
   return text.replace(/[-_./\\,;:()[\]{}<>"'`*?^=+|#@!$&~%]+/g, ' ');
 }
+/** Pin entries are the noisiest slice of the searchable text: a 40-pin IC contributes 40
+ *  mostly-repeated tokens (GND, VDD...). Cap them at the same window the embedding
+ *  document uses so large packages cannot drown the part's own identity. */
+const MAX_INDEXED_PINS = 24;
 export function buildPartSearchText(part: {
   lcsc_id: string;
   mpn: string;
@@ -268,6 +276,7 @@ export function buildPartSearchText(part: {
     .map(([k, v]) => `${k} ${v}`)
     .join(' ');
   const pinText = Object.entries(part.pins ?? {})
+    .slice(0, MAX_INDEXED_PINS)
     .map(([k, v]) => `${k} ${v}`)
     .join(' ');
   const base = [
@@ -309,7 +318,7 @@ export function buildPartDocumentText(part: PartMemoryRecord): string {
     .join('; ');
   if (params) lines.push(`params: ${params}`);
   const pins = Object.entries(part.pins)
-    .slice(0, 24)
+    .slice(0, MAX_INDEXED_PINS)
     .map(([k, v]) => `${k}=${v}`)
     .join('; ');
   if (pins) lines.push(`pins: ${pins}`);
@@ -769,11 +778,16 @@ export class PartsMemoryStore {
       this.vectors.prepare('DELETE FROM part_embeddings WHERE lcsc_id = ?').run(lcscId);
     } else {
       // Hot-field only update: never touch parts_fts nor derived vectors.
+      // `eda_device_uuid` / `datasheet_path` are included on purpose: neither is part of
+      // content_hash, so a re-ingest that only fills them in lands in this branch and
+      // would otherwise be dropped silently.
       this.core
         .prepare(
-          'UPDATE parts_memory SET projects_json = ?, trust_level = ?, blacklisted = ?, use_count = ?, last_used_at = ?, updated_at = ? WHERE lcsc_id = ?',
+          'UPDATE parts_memory SET eda_device_uuid = ?, datasheet_path = ?, projects_json = ?, trust_level = ?, blacklisted = ?, use_count = ?, last_used_at = ?, updated_at = ? WHERE lcsc_id = ?',
         )
         .run(
+          columns.eda_device_uuid as never,
+          columns.datasheet_path as never,
           columns.projects_json as never,
           columns.trust_level as never,
           columns.blacklisted as never,
