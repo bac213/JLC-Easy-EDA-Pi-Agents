@@ -13,7 +13,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "@eda-pi/protocol": "workspace:*",
     "@huggingface/transformers": "^4.3.2",
     "@napi-rs/canvas": "0.1.100",

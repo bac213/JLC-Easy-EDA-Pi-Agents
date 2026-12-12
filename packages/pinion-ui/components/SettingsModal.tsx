@@ -1099,6 +1099,7 @@ export function SettingsModal({
 
                 <div className="grid grid-cols-2 gap-2.5 text-[12px]">
                   {[
+                    { name: "Google AI Ultra", id: "google-ai-ultra" },
                     { name: "ChatGPT / Codex", id: "openai / openai-codex" },
                     { name: "GitHub Copilot", id: "github-copilot" },
                     { name: "Kimi Code 会员", id: "kimi-coding" },
