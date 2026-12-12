@@ -167,6 +167,28 @@ export async function GET(req: Request) {
       detail: b.detail,
     }));
 
+    const googleUltra = auth["google-ai-ultra"];
+    if (
+      googleUltra &&
+      googleUltra.type === "oauth" &&
+      !blocks.some((b) => /google/i.test(b.name) && b.status === "ok")
+    ) {
+      const expiresMs = typeof googleUltra.expires === "number" ? googleUltra.expires : null;
+      const tokenNote = expiresMs
+        ? `Access Token 刷新点: ${new Date(expiresMs).toLocaleString("zh-CN", { hour12: false })}（自动续签，Google 侧每 7 天需重新 /login）`
+        : "已通过 OAuth 授权（Google 侧每 7 天需重新 /login）";
+      blocks.unshift({
+        name: "Google AI Ultra",
+        status: "ok",
+        lines: [
+          "状态: 已授权 · 共享月度额度（Gemini 4 Hydrogen / Neon / Carbon / 3.5 Flash-Lite）",
+          tokenNote,
+        ],
+        hint: "Google 官方未开放剩余额度百分比查询接口，额满时 Pi 会自动提示重置时间。",
+        detail: undefined,
+      });
+    }
+
     return NextResponse.json({
       ok: true,
       fetchedAt: data.fetchedAt ?? new Date().toISOString(),
