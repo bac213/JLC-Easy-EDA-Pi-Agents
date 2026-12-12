@@ -363,5 +363,5 @@ test('migrationService exports and imports >4MB projects in IPC-safe chunks', as
   });
   assert.deepEqual(imported.summary, { total: 1, succeeded: 1, skipped: 0, failed: 0 });
   assert.ok(importedFileBytes && Buffer.compare(importedFileBytes, largePayload) === 0);
-  assert.ok(maxFrameBytes > 1_500_000 && maxFrameBytes < 2_500_000);
+  assert.ok(maxFrameBytes > 900_000 && maxFrameBytes < 2_000_000);
 });

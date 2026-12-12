@@ -77,7 +77,7 @@ type MigrationBridge = Pick<EdaBridge, 'callEda'> & {
 };
 
 const MAX_INLINE_IMPORT_BYTES = 64 * 1024 * 1024;
-const IPC_CHUNK_RAW_BYTES = 1_500_000;
+const IPC_CHUNK_RAW_BYTES = 900_000;
 
 const EXPORT_PROJECT_START_SCRIPT = `
 const { uuid, fileName, chunkBytes } = __CLI__.args;

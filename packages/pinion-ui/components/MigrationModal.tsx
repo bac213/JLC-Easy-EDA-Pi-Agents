@@ -192,10 +192,11 @@ export function MigrationModal({
   // `.eprj3` project directory, never the parent root.
   const portedDirs = useMemo(() => importedDirs(state.items), [state.items]);
 
+  const pendingImportCount = counts.staged + counts.failed + counts.skipped;
   const canExport = online && pickedUuids.length > 0 && busy === null;
   const canStage = (pickedBackups.length > 0 || customDir.trim().length > 0) && busy === null;
   const canImport =
-    !online && counts.staged > 0 && targetDir.trim().length > 0 && busy === null;
+    !online && pendingImportCount > 0 && targetDir.trim().length > 0 && busy === null;
 
   const toggleUuid = (uuid: string) =>
     setPickedUuids((prev) => (prev.includes(uuid) ? prev.filter((x) => x !== uuid) : [...prev, uuid]));
@@ -274,14 +275,17 @@ export function MigrationModal({
     }
   };
 
-  const runImport = async () => {
-    if (!canImport) return;
+  const runImport = async (ids?: string[]) => {
+    if (!canImport && !(ids && ids.length > 0 && !online && targetDir.trim().length > 0 && busy === null)) {
+      return;
+    }
     setBusy("import");
     setError(null);
     setNotice(null);
     try {
       const data = await postMigration({
         action: MIGRATION_ACTIONS.importEprj3,
+        ...(ids && ids.length > 0 ? { ids } : {}),
         targetFolderPath: targetDir.trim(),
         conflictPolicy: conflict,
         copyLegacyAgentDir: migrateAgent,
@@ -731,6 +735,8 @@ export function MigrationModal({
                       <QueueRow
                         key={item.id}
                         item={item}
+                        canRetry={!online && targetDir.trim().length > 0 && busy === null}
+                        onRetry={() => void runImport([item.id])}
                         onRemove={() => void dropQueue([item.id])}
                       />
                     ))}
@@ -919,9 +925,20 @@ function StepBadge({ step, label }: { step: number; label: string }) {
   );
 }
 
-function QueueRow({ item, onRemove }: { item: MigrationItem; onRemove: () => void }) {
+function QueueRow({
+  item,
+  canRetry,
+  onRetry,
+  onRemove,
+}: {
+  item: MigrationItem;
+  canRetry: boolean;
+  onRetry: () => void;
+  onRemove: () => void;
+}) {
   const { t } = useI18n();
   const labelKey = sourceLabelKey(item.source);
+  const retryable = item.status === "failed" || item.status === "skipped";
   return (
     <div className="group/q flex items-start gap-2 rounded-lg px-2 py-1.5 transition hover:bg-raised/60">
       <div className="min-w-0 flex-1">
@@ -951,6 +968,18 @@ function QueueRow({ item, onRemove }: { item: MigrationItem; onRemove: () => voi
           <p className="mt-0.5 truncate text-[10px] text-danger-soft">{item.error}</p>
         )}
       </div>
+      {retryable && (
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={!canRetry}
+          title={t("mig.refresh")}
+          className="btn-press flex shrink-0 items-center gap-1 rounded-md border border-line-strong/80 bg-panel px-1.5 py-0.5 text-[10px] font-medium text-fg-secondary transition hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <RefreshCw size={10} />
+          重试
+        </button>
+      )}
       <button
         type="button"
         onClick={onRemove}
