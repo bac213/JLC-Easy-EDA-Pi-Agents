@@ -227,7 +227,7 @@ export function createEdaEnvironment(
   let diskCache: { data: Awaited<ReturnType<typeof readDisk>>; at: number } | undefined;
   let readingDisk: ReturnType<typeof readDisk> | undefined;
 
-  return async (refresh = false) => {
+  return async (refresh = false, { diskOnly = false } = {}) => {
     if (!readingDisk && (refresh || !diskCache || Date.now() - diskCache.at >= CACHE_TTL_MS)) {
       readingDisk = readDisk().then(data => {
         diskCache = { data, at: Date.now() };
@@ -235,8 +235,8 @@ export function createEdaEnvironment(
       }).finally(() => { readingDisk = undefined; });
     }
     const disk = readingDisk ?? diskCache!.data;
-    if (refresh) await bridge.probeCliNow(true).catch(() => false);
-    const active = bridge.getTransportInfo().activeTransport === 'cli';
+    if (refresh && !diskOnly) await bridge.probeCliNow(true).catch(() => false);
+    const active = !diskOnly && bridge.getTransportInfo().activeTransport === 'cli';
     const [diskResult, liveResult] = await Promise.all([disk, active ? readLiveMode(bridge) : null]);
     const transport = bridge.getTransportInfo();
     const lostSession = liveResult?.runMode === 'unknown' && transport.activeTransport !== 'cli';

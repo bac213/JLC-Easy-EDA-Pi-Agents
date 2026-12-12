@@ -33,6 +33,7 @@ import { AttentionStrip, AwaitingDot } from "./AttentionStrip";
 import { ChatView } from "./ChatView";
 import { FileBrowser, type FilePanelMode } from "./FileBrowser";
 import { GitPanel } from "./GitPanel";
+import { MigrationModal } from "./MigrationModal";
 import { NewSessionModal } from "./NewSessionModal";
 import { PartsMemoryModal } from "./PartsMemoryModal";
 import { ProcessPanel, SERVER_PROCESS_KEY } from "./ProcessPanel";
@@ -177,6 +178,9 @@ function AppShellContent() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<NavSection | undefined>(undefined);
   const [partsMemoryOpen, setPartsMemoryOpen] = useState(false);
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  // Bumped after a migration so the sidebar re-reads the `.eprj3` snapshot.
+  const [environmentToken, setEnvironmentToken] = useState(0);
   const [procLoading, setProcLoading] = useState(false);
   const [procBusyKey, setProcBusyKey] = useState<string | null>(null);
 
@@ -376,6 +380,11 @@ function AppShellContent() {
           setPartsMemoryOpen(true);
           closeDrawerOnMobile();
         }}
+        onOpenMigration={() => {
+          setMigrationOpen(true);
+          closeDrawerOnMobile();
+        }}
+        environmentToken={environmentToken}
         onClose={() => setSidebarOpen(false)}
         onSelect={(id) => {
           setActiveId(id);
@@ -630,6 +639,20 @@ function AppShellContent() {
             setPartsMemoryOpen(false);
             setSettingsSection("memory");
             setSettingsOpen(true);
+          }}
+        />
+      )}
+
+      {migrationOpen && (
+        <MigrationModal
+          onClose={() => setMigrationOpen(false)}
+          onMigrated={() => {
+            // The import created real project folders: refresh the session
+            // tree, the pinned project list and the `.eprj3` discovery.
+            void refresh();
+            void refreshProjects();
+            void syncEdaProjects(true);
+            setEnvironmentToken((n) => n + 1);
           }}
         />
       )}

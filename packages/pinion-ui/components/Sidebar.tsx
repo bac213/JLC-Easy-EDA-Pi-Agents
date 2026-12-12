@@ -2,11 +2,15 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRightLeft,
   ChevronDown,
   CornerDownRight,
   Cpu,
   FolderGit2,
+  FolderOpen,
   FolderPlus,
+  GitBranch,
+  HardDrive,
   ListTree,
   Loader2,
   MessageSquarePlus,
@@ -29,19 +33,24 @@ import {
   buildSessionTree,
   childRoleCounts,
   emptySidebarPrefs,
+  eprj3Groups,
+  eprj3Paths,
   normPath,
   readSidebarPrefs,
   revealTarget,
-  sectionIdOf,
+  sectionIdOfGroup,
   sessionTitle,
   sortProjectGroups,
   splitEmptyGroups,
   writeSidebarPrefs,
+  EPRJ3_SECTION_ID,
   type ProjectGroup,
   type SectionId,
   type SidebarPrefs,
 } from "@/lib/sidebar-tree";
 import type { AttentionAlert } from "@/lib/attention";
+import { hasDesktopBridge, pickDirectory } from "@/lib/eda/desktop";
+import { normalizeEnvironment, type EdaEnvironmentSnapshot } from "@/lib/eda/environment";
 import { AttentionStrip, AwaitingDot } from "./AttentionStrip";
 import { FolderPicker } from "./FolderPicker";
 import { useI18n } from "./I18nProvider";
@@ -181,6 +190,8 @@ export function Sidebar({
   onSyncEda,
   onOpenSettings,
   onOpenPartsMemory,
+  onOpenMigration,
+  environmentToken = 0,
   onClose,
   onSelect,
   onNew,
@@ -205,6 +216,9 @@ export function Sidebar({
   onSyncEda?: () => void;
   onOpenSettings?: () => void;
   onOpenPartsMemory?: () => void;
+  onOpenMigration?: () => void;
+  /** Bumped by AppShell after a migration so the `.eprj3` list re-reads disks. */
+  environmentToken?: number;
   onClose: () => void;
   onSelect: (id: string) => void;
   onNew: () => void;
@@ -225,6 +239,7 @@ export function Sidebar({
   const [addValue, setAddValue] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
   const [addingBusy, setAddingBusy] = useState(false);
+  const [environment, setEnvironment] = useState<EdaEnvironmentSnapshot | null>(null);
 
   const searching = q.trim().length > 0;
   const isAwaiting = (id: string) => processStates[id] === "awaiting";
@@ -239,6 +254,35 @@ export function Sidebar({
     if (!hydrated) return;
     writeSidebarPrefs(browserStorage(), prefs);
   }, [prefs, hydrated]);
+
+  // Half-offline `.eprj3` projects are discovered on disk by the daemon, not by
+  // the project table: the sidebar asks for that snapshot itself (a stopped
+  // daemon simply yields no group) and re-asks whenever AppShell bumps the
+  // token after a migration.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/eda/environment", { cache: "no-store" });
+        if (!res.ok) return;
+        const raw = (await res.json().catch(() => null)) as unknown;
+        if (!cancelled) setEnvironment(normalizeEnvironment(raw));
+      } catch {
+        /* daemon offline — the EDA status row above already says so */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [environmentToken]);
+
+  const eprj3 = useMemo<ProjectGroup[]>(
+    () => eprj3Groups(environment?.localEprj3Projects ?? [], sessions, { needle: q }),
+    [environment, sessions, q],
+  );
+  const eprj3Dirs = useMemo(() => eprj3Paths(eprj3), [eprj3]);
+  const showEprj3 =
+    environment !== null && (eprj3.length > 0 || environment.runMode !== "online");
 
   const groups = useMemo<ProjectGroup[]>(() => {
     const needle = q.trim().toLowerCase();
@@ -258,6 +302,8 @@ export function Sidebar({
     for (const p of projects) {
       const key = normPath(p.path);
       seen.add(key);
+      // A pinned `.eprj3` folder is already listed in its own group above.
+      if (eprj3Dirs.has(key)) continue;
       const items = byCwd.get(key)?.items ?? [];
       const projectHit =
         !!needle && `${p.name} ${p.path}`.toLowerCase().includes(needle);
@@ -287,17 +333,19 @@ export function Sidebar({
       });
     }
     return out;
-  }, [projects, sessions, q]);
+  }, [projects, sessions, q, eprj3Dirs]);
 
   const sections = useMemo(() => {
     const buckets: Record<SectionId, ProjectGroup[]> = {
+      eprj3: [],
       personal: [],
       my_team: [],
       joined: [],
       local: [],
     };
-    for (const g of groups) buckets[sectionIdOf(g.project)].push(g);
+    for (const g of groups) buckets[sectionIdOfGroup(g)].push(g);
     const defs: Array<{ id: SectionId; label: string }> = [
+      { id: EPRJ3_SECTION_ID, label: t("sidebar.groupEprj3") },
       { id: "personal", label: t("sidebar.groupPersonal") },
       { id: "my_team", label: t("sidebar.groupMyTeam") },
       { id: "joined", label: t("sidebar.groupJoined") },
@@ -305,7 +353,9 @@ export function Sidebar({
     ];
     return defs
       .map((d) => {
-        const sorted = sortProjectGroups(buckets[d.id]);
+        // `.eprj3` folders are already newest-first on disk, and an empty group
+        // stays visible while the client is half-offline so its shortcut shows.
+        const sorted = d.id === EPRJ3_SECTION_ID ? eprj3 : sortProjectGroups(buckets[d.id]);
         const showEmpty = prefs.showEmpty.includes(d.id);
         const split = splitEmptyGroups(sorted, { searching, showEmpty });
         return {
@@ -315,18 +365,23 @@ export function Sidebar({
           showEmpty,
         };
       })
-      .filter((s) => s.groups.length > 0 || s.hiddenCount > 0);
-  }, [groups, t, searching, prefs.showEmpty]);
+      .filter(
+        (s) => s.groups.length > 0 || s.hiddenCount > 0 || (s.id === EPRJ3_SECTION_ID && showEprj3),
+      );
+  }, [groups, eprj3, eprj3Dirs, showEprj3, t, searching, prefs.showEmpty]);
 
   // Where the active session lives. Derived during render (not in an effect)
   // so the very first frame — server-rendered or not — already shows it.
-  const reveal = useMemo(() => revealTarget(groups, sessions, activeId), [groups, sessions, activeId]);
+  const reveal = useMemo(
+    () => revealTarget([...eprj3, ...groups], sessions, activeId),
+    [eprj3, groups, sessions, activeId],
+  );
   const revealGroup = useMemo(() => {
     if (!reveal.projectPath) return null;
     const key = normPath(reveal.projectPath);
-    return groups.find((g) => normPath(g.project.path) === key) ?? null;
-  }, [groups, reveal.projectPath]);
-  const revealSectionId = revealGroup ? sectionIdOf(revealGroup.project) : null;
+    return [...eprj3, ...groups].find((g) => normPath(g.project.path) === key) ?? null;
+  }, [eprj3, groups, reveal.projectPath]);
+  const revealSectionId = revealGroup ? sectionIdOfGroup(revealGroup) : null;
   const revealPath = revealGroup ? revealGroup.project.path : null;
   const revealParentKey = reveal.parentIds.join(",");
 
@@ -425,6 +480,31 @@ export function Sidebar({
     setAdding(false);
   };
 
+  /**
+   * Shortcut for half-offline projects: pick a `.eprj3` folder on disk and pin
+   * it, so its sessions can start right there. Without the Electron bridge the
+   * picker is unavailable, and the plain path input opens instead.
+   */
+  const openLocalEprj3 = async () => {
+    if (addingBusy) return;
+    const picked = await pickDirectory({ title: t("sidebar.openEprj3Dir") });
+    if (!picked) {
+      if (!hasDesktopBridge()) {
+        setAddError(null);
+        setAdding(true);
+      }
+      return;
+    }
+    setAddingBusy(true);
+    const err = await onPinProject(picked);
+    setAddingBusy(false);
+    if (err) {
+      setAddValue(picked);
+      setAddError(err);
+      setAdding(true);
+    }
+  };
+
   return (
     <aside
       className={cn(
@@ -514,31 +594,60 @@ export function Sidebar({
           const sectionOpen = isSectionOpen(section.id);
           return (
             <div key={section.id} className="mb-1.5">
-              <button
-                type="button"
-                onClick={() => toggleSection(section.id, sectionOpen)}
-                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-fg-muted transition hover:bg-panel/60 hover:text-fg"
-              >
-                <ChevronDown
-                  size={13}
-                  className={cn("shrink-0 text-fg-subtle transition-transform", !sectionOpen && "-rotate-90")}
-                />
-                {section.id === "personal" && <User size={13} className="shrink-0 text-accent" />}
-                {section.id === "my_team" && <Users size={13} className="shrink-0 text-accent" />}
-                {section.id === "joined" && <ListTree size={13} className="shrink-0 text-accent" />}
-                {section.id === "local" && <FolderGit2 size={13} className="shrink-0 text-fg-subtle" />}
-                <span className="flex-1 truncate">{section.label}</span>
-                {!sectionOpen && (
-                  <AwaitingChip count={section.groups.reduce((n, g) => n + awaitingIn(g.items), 0)} />
+              <div className="flex w-full items-center gap-1 rounded-lg pr-0.5 transition hover:bg-panel/60">
+                <button
+                  type="button"
+                  onClick={() => toggleSection(section.id, sectionOpen)}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-fg-muted transition hover:text-fg"
+                >
+                  <ChevronDown
+                    size={13}
+                    className={cn("shrink-0 text-fg-subtle transition-transform", !sectionOpen && "-rotate-90")}
+                  />
+                  {section.id === EPRJ3_SECTION_ID && (
+                    <HardDrive size={13} className="shrink-0 text-success" />
+                  )}
+                  {section.id === "personal" && <User size={13} className="shrink-0 text-accent" />}
+                  {section.id === "my_team" && <Users size={13} className="shrink-0 text-accent" />}
+                  {section.id === "joined" && <ListTree size={13} className="shrink-0 text-accent" />}
+                  {section.id === "local" && <FolderGit2 size={13} className="shrink-0 text-fg-subtle" />}
+                  <span className="flex-1 truncate">{section.label}</span>
+                  {!sectionOpen && (
+                    <AwaitingChip count={section.groups.reduce((n, g) => n + awaitingIn(g.items), 0)} />
+                  )}
+                  <span className="rounded-full bg-raised px-1.5 py-px font-mono text-[10px] text-fg-muted">
+                    {section.groups.length}
+                  </span>
+                </button>
+                {section.id === EPRJ3_SECTION_ID && (
+                  <button
+                    type="button"
+                    onClick={() => void openLocalEprj3()}
+                    title={t("sidebar.openEprj3Dir")}
+                    aria-label={t("sidebar.openEprj3Dir")}
+                    className="btn-press shrink-0 rounded-md p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
+                  >
+                    <FolderOpen size={12} />
+                  </button>
                 )}
-                <span className="rounded-full bg-raised px-1.5 py-px font-mono text-[10px] text-fg-muted">
-                  {section.groups.length}
-                </span>
-              </button>
+              </div>
 
               {sectionOpen && (
                 <div className="mt-1 pl-1">
-                  {section.groups.map(({ project, items }) => {
+                  {section.id === EPRJ3_SECTION_ID && section.groups.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void openLocalEprj3()}
+                      className="mb-1 flex w-full items-center gap-1.5 rounded-lg px-2.5 py-2 text-left text-[12px] text-fg-faint transition hover:bg-panel/60 hover:text-fg-secondary"
+                    >
+                      <FolderOpen size={12} className="shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{t("sidebar.eprj3Empty")}</span>
+                      <span className="shrink-0 rounded bg-raised px-1.5 py-px text-[10px] text-fg-muted">
+                        {t("sidebar.openEprj3Dir")}
+                      </span>
+                    </button>
+                  )}
+                  {section.groups.map(({ project, items, eprj3: halfOffline }) => {
                     const isCollapsed = !isPathOpen(project.path);
                     const hasActive = items.some((s) => s.id === activeId);
                     return (
@@ -558,7 +667,9 @@ export function Sidebar({
                               isCollapsed && "-rotate-90",
                             )}
                           />
-                          {project.edaProjectUuid ? (
+                          {halfOffline ? (
+                            <HardDrive size={14} className="mt-0.5 shrink-0 text-success" />
+                          ) : project.edaProjectUuid ? (
                             <Cpu
                               size={14}
                               className={cn("mt-0.5 shrink-0", project.isEdaCurrent ? "text-success" : "text-accent")}
@@ -586,8 +697,29 @@ export function Sidebar({
                                   {t("sidebar.missing")}
                                 </span>
                               )}
+                              {halfOffline?.hasGit && (
+                                <span
+                                  title={t("sidebar.eprj3Git")}
+                                  aria-label={t("sidebar.eprj3Git")}
+                                  className="shrink-0 rounded bg-raised p-0.5 text-fg-muted"
+                                >
+                                  <GitBranch size={10} />
+                                </span>
+                              )}
+                              {halfOffline?.hasAgentDir && (
+                                <span
+                                  title={t("sidebar.eprj3Agent")}
+                                  aria-label={t("sidebar.eprj3Agent")}
+                                  className="shrink-0 rounded bg-accent/15 p-0.5 text-accent"
+                                >
+                                  <Cpu size={10} />
+                                </span>
+                              )}
                             </div>
-                            <div className="truncate font-mono text-[10.5px] text-fg-faint">
+                            <div
+                              className="truncate font-mono text-[10.5px] text-fg-faint"
+                              title={halfOffline ? t("sidebar.eprj3Hint") : undefined}
+                            >
                               {project.edaTeamName ? `${project.edaTeamName}` : project.path}
                             </div>
                           </div>
@@ -602,6 +734,16 @@ export function Sidebar({
                             >
                               <Plus size={13} />
                             </button>
+                            {halfOffline && (
+                              <button
+                                onClick={() => void openLocalEprj3()}
+                                title={t("sidebar.openEprj3Dir")}
+                                aria-label={t("sidebar.openEprj3Dir")}
+                                className="rounded-md p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
+                              >
+                                <FolderOpen size={13} />
+                              </button>
+                            )}
                             {project.pinned && (
                               <button
                                 onClick={() => onUnpinProject(project.path)}
@@ -911,6 +1053,17 @@ export function Sidebar({
               >
                 <Cpu size={14} />
                 <span>{isZh ? "物料库" : "Parts"}</span>
+              </button>
+            )}
+            {onOpenMigration && (
+              <button
+                type="button"
+                onClick={onOpenMigration}
+                title={t("mig.title")}
+                className="btn-press flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium text-fg-secondary transition hover:bg-raised/70 hover:text-fg"
+              >
+                <ArrowRightLeft size={14} />
+                <span>{t("nav.migration")}</span>
               </button>
             )}
           </div>

@@ -12,11 +12,28 @@ import type { ProjectInfo, SessionListItem } from "@/lib/control/types";
 export const SIDEBAR_PREFS_KEY = "pinion.sidebar.v1";
 export const UNTITLED_SESSION_NAME = "New session";
 
-export type SectionId = "personal" | "my_team" | "joined" | "local";
+/**
+ * Half-offline `.eprj3` project as reported by `/api/eda/environment`.
+ * Its folder *is* the workspace, so sessions opened there use `dirPath` as cwd.
+ */
+export interface Eprj3Project {
+  name: string;
+  dirPath: string;
+  indexPath?: string | null;
+  hasGit?: boolean;
+  hasAgentDir?: boolean;
+  updatedAt?: string | null;
+}
+
+export const EPRJ3_SECTION_ID = "eprj3" as const;
+
+export type SectionId = "eprj3" | "personal" | "my_team" | "joined" | "local";
 
 export interface ProjectGroup {
   project: ProjectInfo;
   items: SessionListItem[];
+  /** Present for half-offline `.eprj3` folders — they get their own section. */
+  eprj3?: Eprj3Project;
 }
 
 export interface SessionTree {
@@ -30,6 +47,53 @@ export function normPath(p: string): string {
 
 export function sectionIdOf(project: ProjectInfo): SectionId {
   return project.edaProjectUuid ? (project.edaTeamCategory ?? "personal") : "local";
+}
+
+/** Section of a rendered group: `.eprj3` folders never mix into "local". */
+export function sectionIdOfGroup(group: ProjectGroup): SectionId {
+  return group.eprj3 ? EPRJ3_SECTION_ID : sectionIdOf(group.project);
+}
+
+/**
+ * The half-offline `.eprj3` group: one row per project folder, holding the
+ * sessions whose cwd is that folder. `needle` keeps a project whose name,
+ * path or session text matches the search box.
+ */
+export function eprj3Groups(
+  projects: readonly Eprj3Project[],
+  sessions: SessionListItem[],
+  opts: { needle?: string } = {},
+): ProjectGroup[] {
+  const needle = (opts.needle ?? "").trim().toLowerCase();
+  const groups: ProjectGroup[] = [];
+  for (const eprj3 of projects) {
+    const key = normPath(eprj3.dirPath);
+    const items = sessions.filter((s) => normPath(s.cwd) === key);
+    const hit =
+      !needle ||
+      `${eprj3.name} ${eprj3.dirPath}`.toLowerCase().includes(needle) ||
+      items.some((s) => `${s.name} ${s.preview ?? ""}`.toLowerCase().includes(needle));
+    if (!hit) continue;
+    const stamp = eprj3.updatedAt ? Date.parse(eprj3.updatedAt) : Number.NaN;
+    groups.push({
+      project: {
+        path: eprj3.dirPath.replace(/\\/g, "/"),
+        name: eprj3.name,
+        pinned: false,
+        missing: false,
+        sessionCount: items.length,
+        updatedAt: Number.isNaN(stamp) ? 0 : stamp,
+      },
+      items,
+      eprj3,
+    });
+  }
+  return groups;
+}
+
+/** Folders already shown as `.eprj3` groups, so "local projects" keeps them out. */
+export function eprj3Paths(groups: readonly ProjectGroup[]): Set<string> {
+  return new Set(groups.map((g) => normPath(g.project.path)));
 }
 
 /** Roots and children of one project's sessions; a child whose parent lives

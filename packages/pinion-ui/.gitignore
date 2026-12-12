@@ -16,3 +16,4 @@ drizzle/meta/
 .vscode/
 *.log
 workspace
+!app/api/eda/workspace/

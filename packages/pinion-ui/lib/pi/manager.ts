@@ -1,7 +1,10 @@
 import { eq } from "drizzle-orm";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
 import { getDb } from "../db";
 import { Emitter } from "../emitter";
 import { dirExists } from "../files";
+import { assertBunRuntime } from "../runtime";
 import { messages as messagesTable, sessions as sessionsTable } from "../db/schema";
 import { piIdleTimeoutMs, piMaxProcesses } from "./env";
 import {
@@ -13,6 +16,48 @@ import { PiRpcClient } from "./rpc-client";
 import { buildRoleSpawnConfig } from "./roles";
 import type { PiEvent, RpcResponse } from "./types";
 import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control/types";
+
+/** Project-local agent assets (selection memory, checkpoints) live here. */
+export const PROJECT_AGENT_DIR = ".eda-agent";
+/** Sessions of a half-offline project stay inside the project folder. */
+export const PROJECT_SESSION_SUBDIR = "sessions";
+
+/**
+ * True when `cwd` is a half-offline EasyEDA project folder: it holds a
+ * `<project>.eprj3` index file next to its sources. Such a project is its own
+ * workspace, so its conversations belong inside it (`.eda-agent/sessions`)
+ * instead of the shared pi home. Online shadow workspaces have no `.eprj3`
+ * index and keep the previous behaviour.
+ */
+export async function isEprj3Workspace(cwd: string): Promise<boolean> {
+  assertBunRuntime("fs");
+  try {
+    for await (const name of new Bun.Glob("*.eprj3").scan({ cwd })) {
+      if (name) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** `<cwd>/.eda-agent/sessions`, created on demand. Null when it cannot be made. */
+export async function ensureProjectSessionDir(cwd: string): Promise<string | null> {
+  const dir = path.join(cwd, PROJECT_AGENT_DIR, PROJECT_SESSION_SUBDIR);
+  try {
+    await mkdir(dir, { recursive: true });
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+/** `--session-dir` for a fresh half-offline project session, else null. */
+async function projectSessionDir(cwd: string): Promise<string | null> {
+  if (!(await isEprj3Workspace(cwd))) return null;
+  return ensureProjectSessionDir(cwd);
+}
+
 
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
@@ -299,6 +344,7 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
   const client = PiRpcClient.spawn({
     cwd: row.cwd,
     sessionFile: row.piSessionFile,
+    sessionDir: row.piSessionFile ? null : await projectSessionDir(row.cwd),
     name: row.name,
     provider: row.provider,
     model: row.modelId,

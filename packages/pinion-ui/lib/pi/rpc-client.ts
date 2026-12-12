@@ -6,6 +6,12 @@ import type { PiEvent, RpcCommand, RpcResponse } from "./types";
 export interface SpawnOptions {
   cwd: string;
   sessionFile?: string | null;
+  /**
+   * Folder pi writes its session files to (`--session-dir`). Used by
+   * half-offline `.eprj3` workspaces so a project keeps its conversations
+   * inside its own `.eda-agent/sessions` folder.
+   */
+  sessionDir?: string | null;
   sessionId?: string | null;
   name?: string | null;
   provider?: string | null;
@@ -23,6 +29,25 @@ interface Pending {
 }
 
 let clientSeq = 0;
+
+/**
+ * CLI arguments for one `pi --mode rpc` child. Pure, so the flag order
+ * (`--session` beats `--session-dir`) is testable without spawning.
+ */
+export function buildSpawnArgs(opts: SpawnOptions): string[] {
+  const args = ["--mode", "rpc", ...extraArgs(), ...(opts.extraCliArgs ?? [])];
+  if (opts.name) args.push("--name", opts.name);
+  if (opts.provider) args.push("--provider", opts.provider);
+  if (opts.model) args.push("--model", opts.model);
+  if (opts.thinkingLevel) args.push("--thinking", opts.thinkingLevel);
+  if (opts.sessionFile) args.push("--session", opts.sessionFile);
+  else if (opts.sessionId) args.push("--session", opts.sessionId);
+  // A half-offline `.eprj3` project owns its conversations: pi writes them
+  // under the project folder instead of the shared pi home. An explicit
+  // session file always wins, so resumed sessions keep their own path.
+  if (!opts.sessionFile && opts.sessionDir) args.push("--session-dir", opts.sessionDir);
+  return args;
+}
 
 /**
  * Bun-native JSONL client for `pi --mode rpc` (Bun.spawn + TextDecoder).
@@ -49,15 +74,7 @@ export class PiRpcClient extends Emitter {
   }
 
   static spawn(opts: SpawnOptions): PiRpcClient {
-    const args = ["--mode", "rpc", ...extraArgs(), ...(opts.extraCliArgs ?? [])];
-    if (opts.name) args.push("--name", opts.name);
-    if (opts.provider) args.push("--provider", opts.provider);
-    if (opts.model) args.push("--model", opts.model);
-    if (opts.thinkingLevel) args.push("--thinking", opts.thinkingLevel);
-    if (opts.sessionFile) args.push("--session", opts.sessionFile);
-    else if (opts.sessionId) args.push("--session", opts.sessionId);
-
-    const client = new PiRpcClient(opts.cwd, args, opts.extraEnv);
+    const client = new PiRpcClient(opts.cwd, buildSpawnArgs(opts), opts.extraEnv);
     client.start();
     return client;
   }

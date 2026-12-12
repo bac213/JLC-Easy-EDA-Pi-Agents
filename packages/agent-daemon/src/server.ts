@@ -60,6 +60,8 @@ import {
   submitModuleArtifact,
 } from './tools/workflowService.js';
 import { getPartsMemoryService } from './tools/partsMemoryService.js';
+import { createCheckpoint, initProjectGit, isEprj3ProjectDir } from './tools/eprj3WorkspaceService.js';
+import { createMigrationService } from './tools/migrationService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -77,6 +79,40 @@ export interface DaemonOptions {
   uiDistDir?: string;
   piAgentDir?: string;
   autoOpenBrowser?: boolean;
+}
+
+function requestObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('请求参数须为 JSON 对象');
+  return value as Record<string, unknown>;
+}
+
+function requestString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new TypeError(`请提供有效的 ${field}`);
+  return value;
+}
+
+function optionalRequestString(value: unknown, field: string): string | undefined {
+  return value === undefined ? undefined : requestString(value, field);
+}
+
+function optionalRequestBoolean(value: unknown, field: string): boolean | undefined {
+  if (value !== undefined && typeof value !== 'boolean') throw new TypeError(`${field} 须为布尔值`);
+  return value;
+}
+
+function requestArray(value: unknown, field: string): unknown[] {
+  if (!Array.isArray(value)) throw new TypeError(`${field} 须为数组`);
+  return value;
+}
+
+function requestIds(value: unknown): string[] | undefined {
+  return value === undefined ? undefined : requestArray(value, 'ids').map(id => requestString(id, 'id'));
+}
+
+async function requestEprj3Dir(value: unknown): Promise<string> {
+  const dir = path.resolve(requestString(value, 'projectDir'));
+  if (!await isEprj3ProjectDir(dir)) throw new TypeError('projectDir 中未找到 .eprj3 工程索引');
+  return dir;
 }
 
 export function openDefaultBrowser(url: string): void {
@@ -604,6 +640,51 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
   );
   bridge.startCliAutoDetect();
   const getEdaEnvironment = createEdaEnvironment(bridge);
+  const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
+  const workspaceRoutes = new Map<string, (body: Record<string, unknown>) => Promise<object>>([
+    ['GET /api/eda/migration/state', () => migration.getState()],
+    ['POST /api/eda/migration/export-online', body => migration.exportOnlineProjects(
+      requestArray(body.projects, 'projects').map(value => {
+        const project = requestObject(value);
+        return {
+          uuid: requestString(project.uuid, 'projects.uuid'),
+          name: requestString(project.name, 'projects.name'),
+          teamName: optionalRequestString(project.teamName, 'projects.teamName'),
+          shadowPath: optionalRequestString(project.shadowPath, 'projects.shadowPath'),
+        };
+      }),
+    )],
+    ['POST /api/eda/migration/stage-backups', body => migration.stageBackups({
+      items: body.items === undefined ? undefined : requestArray(body.items, 'items').map(value => {
+        const item = requestObject(value);
+        return { name: requestString(item.name, 'items.name'), zipPath: requestString(item.zipPath, 'items.zipPath') };
+      }),
+      customDir: optionalRequestString(body.customDir, 'customDir'),
+    })],
+    ['POST /api/eda/migration/import-eprj3', body => {
+      const policy = body.conflictPolicy;
+      if (policy !== undefined && policy !== 'skip' && policy !== 'rename') {
+        throw new TypeError('conflictPolicy 须为 skip 或 rename');
+      }
+      return migration.importStagedToEprj3({
+        ids: requestIds(body.ids),
+        targetFolderPath: requestString(body.targetFolderPath, 'targetFolderPath'),
+        conflictPolicy: policy,
+        copyLegacyAgentDir: optionalRequestBoolean(body.copyLegacyAgentDir, 'copyLegacyAgentDir'),
+        initGit: optionalRequestBoolean(body.initGit, 'initGit'),
+      });
+    }],
+    ['DELETE /api/eda/migration/staging', body => migration.clearStaging({
+      ids: requestIds(body.ids), clearAll: optionalRequestBoolean(body.clearAll, 'clearAll'),
+    })],
+    ['POST /api/eda/workspace/git-init', async body => initProjectGit(
+      await requestEprj3Dir(body.projectDir), optionalRequestString(body.commitMessage, 'commitMessage'),
+    )],
+    ['POST /api/eda/workspace/checkpoint', async body => createCheckpoint(await requestEprj3Dir(body.projectDir), {
+      message: optionalRequestString(body.message, 'message'),
+      includeSessionDigest: optionalRequestBoolean(body.includeSessionDigest, 'includeSessionDigest'),
+    })],
+  ]);
 
   const ensureEdaConnected = async (): Promise<boolean> => {
     if (bridge.getContext().connected) return true;
@@ -660,6 +741,18 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(body));
     };
+
+    const workspaceRoute = workspaceRoutes.get(`${req.method} ${urlPath}`);
+    if (workspaceRoute) {
+      try {
+        const body = req.method === 'GET' ? {} : requestObject(await readJsonBody());
+        sendJson(200, { ok: true, ...await workspaceRoute(body) });
+      } catch (err) {
+        const status = err instanceof TypeError || err instanceof SyntaxError ? 400 : 500;
+        sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
 
     if (urlPath === '/api/eda/environment' && req.method === 'GET') {
       try {
