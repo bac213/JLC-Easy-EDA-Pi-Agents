@@ -39,6 +39,15 @@ export interface MigrationItem {
   targetPath: string | null;
 }
 
+export interface MigrationActiveJob {
+  id: string;
+  kind: "export-online" | "import-eprj3";
+  status: "running" | "completed" | "failed";
+  total: number;
+  completed: number;
+  currentItem: string | null;
+}
+
 export interface MigrationState {
   ok: boolean;
   daemonOnline: boolean;
@@ -46,6 +55,7 @@ export interface MigrationState {
   /** Where `import-eprj3` puts new folders by default. */
   targetDefaultDir: string | null;
   items: MigrationItem[];
+  activeJob: MigrationActiveJob | null;
   updatedAt: string | null;
 }
 
@@ -55,6 +65,7 @@ export const EMPTY_MIGRATION_STATE: MigrationState = {
   stagingDir: null,
   targetDefaultDir: null,
   items: [],
+  activeJob: null,
   updatedAt: null,
 };
 
@@ -168,6 +179,23 @@ export function normalizeMigrationState(raw: unknown): MigrationState {
     const item = normalizeItem(entry, index);
     if (item) items.push(item);
   }
+  const rawJob =
+    data.activeJob && typeof data.activeJob === "object" && !Array.isArray(data.activeJob)
+      ? (data.activeJob as Record<string, unknown>)
+      : null;
+  const activeJob: MigrationActiveJob | null =
+    rawJob &&
+    (rawJob.kind === "export-online" || rawJob.kind === "import-eprj3") &&
+    (rawJob.status === "running" || rawJob.status === "completed" || rawJob.status === "failed")
+      ? {
+          id: text(rawJob.id) ?? "job",
+          kind: rawJob.kind,
+          status: rawJob.status,
+          total: number(rawJob.total) ?? 0,
+          completed: number(rawJob.completed) ?? 0,
+          currentItem: text(rawJob.currentItem),
+        }
+      : null;
   return {
     ok: data.ok !== false,
     daemonOnline: data.daemonOnline !== false,
@@ -177,6 +205,7 @@ export function normalizeMigrationState(raw: unknown): MigrationState {
       text(data.targetDefaultDir) ??
       text(data.defaultTargetDir),
     items,
+    activeJob,
     updatedAt: text(manifestObj.updatedAt) ?? text(data.updatedAt),
   };
 }

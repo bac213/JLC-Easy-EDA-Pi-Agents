@@ -54,7 +54,10 @@ export async function POST(req: Request) {
   }
   const payload: Record<string, unknown> = { ...body };
   delete payload.action;
-  return proxyJson(path, jsonInit("POST", payload), OFFLINE_RESULT);
+  // Batch cloud export / local import can process dozens of projects sequentially (~2-5s each).
+  const timeoutMs =
+    action === "export-online" || action === "import-eprj3" ? 30 * 60_000 : 30_000;
+  return proxyJson(path, jsonInit("POST", payload), OFFLINE_RESULT, timeoutMs);
 }
 
 export async function DELETE(req: Request) {

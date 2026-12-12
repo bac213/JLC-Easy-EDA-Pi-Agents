@@ -167,6 +167,15 @@ export function MigrationModal({
     void refreshAll(true);
   }, [refreshAll]);
 
+  const jobRunning = state.activeJob?.status === "running";
+  useEffect(() => {
+    if (busy !== "export" && busy !== "import" && !jobRunning) return;
+    const timer = setInterval(() => {
+      void loadState();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [busy, jobRunning, loadState]);
+
   const online = env ? isOnlineMode(env) : false;
   const daemonOffline = env ? !env.daemonOnline : false;
 
@@ -433,6 +442,35 @@ export function MigrationModal({
             </button>
           </div>
         </div>
+
+        {state.activeJob?.status === "running" && (
+          <div className="flex shrink-0 flex-col gap-1.5 border-b border-line bg-accent/10 px-4 py-2 text-[11.5px] text-fg">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                <Loader2 size={12} className="shrink-0 animate-spin text-accent" />
+                <span className="truncate">
+                  {state.activeJob.kind === "export-online"
+                    ? "正在批量导出云端工程"
+                    : "正在批量导入为 .eprj3"}
+                  {state.activeJob.currentItem ? `：${state.activeJob.currentItem}` : "…"}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-fg-muted">
+                {state.activeJob.completed} / {state.activeJob.total}
+              </span>
+            </div>
+            {state.activeJob.total > 0 && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-raised">
+                <div
+                  className="h-full rounded-full bg-accent transition-all duration-300"
+                  style={{
+                    width: `${Math.min(100, Math.round((state.activeJob.completed / state.activeJob.total) * 100))}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {notice && (
           <div className="expand-reveal shrink-0 border-b border-line bg-success/15 px-4 py-1.5 text-[11.5px] text-success">

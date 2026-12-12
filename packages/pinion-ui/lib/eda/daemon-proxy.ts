@@ -28,12 +28,13 @@ export async function proxyJson(
   path: string,
   init: RequestInit,
   fallback: unknown,
+  timeoutMs = PROXY_TIMEOUT_MS,
 ): Promise<NextResponse> {
   try {
     const res = await fetch(daemonUrl(path), {
       ...init,
       cache: "no-store",
-      signal: AbortSignal.timeout(PROXY_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const data = (await res.json().catch(() => null)) as unknown;
     if (!res.ok) {
