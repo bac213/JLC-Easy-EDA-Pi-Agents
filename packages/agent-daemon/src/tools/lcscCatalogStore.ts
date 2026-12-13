@@ -1,10 +1,10 @@
 /**
- * 公开立创结构化参数库（lcsc-catalog.db）+ 结构化 SQL 数值检索 + 5–8 条分槽选型雷达。
+ * 统一器件库结构化参数检索与选型雷达（与 PartsMemoryStore 共享同一份 parts-memory.db）。
  *
- * 物理隔离设计：
- * - lcsc-catalog.db 只存公开官方立创参数与系列元信息，可随时重采或分发；
- * - 私有验证资产（parts_memory / lcsc_datasheet_facts / subcircuit_modules）仍在 parts-memory.db，
- *   查询结果由上层按 lcsc_id 叠加，绝不互相污染。
+ * 统一 1-SQL 架构设计：
+ * - 单一 `parts` 主表（主键 `lcsc_id`）同时承载公有立创目录列与私有叠加资产列（`trust_level` 默认 `'catalog'`）；
+ * - 公开目录写入/升级绝不覆盖私有列；私有收藏/置顶/笔记直接在原 `lcsc_id` 行原地叠加，零重复；
+ * - 保留向量优先 × 参数融合的 5–8 条分槽选型雷达与严格 `catalog_code` 分区隔离。
  */
 
 import crypto from 'node:crypto';
@@ -24,10 +24,31 @@ import {
   resolveCatalogPrefixes,
   type ParsedAttrPoint,
 } from './lcscParamParser.js';
-import { buildCjkBigrams } from './partsMemoryStore.js';
-import { resolvePiHomeDir } from './toolsConfig.js';
+import {
+  CORE_PRAGMAS,
+  PRIVATE_PART_SQL_PREDICATE,
+  buildCjkBigrams,
+  buildCompactFtsText,
+  buildUnifiedPartFtsText,
+  ensureUnifiedCoreSchemaAndMigrate,
+  refreshPartFtsRow,
+  type PartProjectUsage,
+} from './partsMemoryStore.js';
+import {
+  resolvePiHomeDir,
+  type MemoryTrustLevel,
+  type PartTrustLevel,
+} from './toolsConfig.js';
 
 export type CatalogLibraryTier = 'basic' | 'preferred' | 'extended' | 'unknown';
+export type CatalogQueryScope = 'all' | 'private' | 'pinned' | 'verified' | 'candidate' | 'blacklisted';
+
+const PART_TRUST_RANK: Record<PartTrustLevel, number> = {
+  catalog: 0,
+  candidate: 1,
+  verified: 2,
+  pinned: 3,
+};
 
 export interface CatalogPartRecord {
   lcsc_id: string;
@@ -53,6 +74,23 @@ export interface CatalogPartRecord {
   source: string;
   fetched_at: number;
   attrs: ParsedAttrPoint[];
+  // Private overlay fields directly on the unified `parts` row
+  category: string;
+  trust_level: PartTrustLevel;
+  blacklisted: boolean;
+  eda_device_uuid: string;
+  datasheet_path: string;
+  value: string;
+  pins: Record<string, string>;
+  private_params: Record<string, string>;
+  tags: string[];
+  notes: string;
+  private_summary: string;
+  projects: PartProjectUsage[];
+  use_count: number;
+  last_used_at: number;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface CatalogParamFilter {
@@ -63,8 +101,14 @@ export interface CatalogParamFilter {
 }
 
 export interface CatalogQueryOptions {
+  /** 统一视角范围过滤：全部 / 我的常用 / 置顶 / 已验证 / 待验 / 已拉黑 */
+  scope?: CatalogQueryScope;
+  /** 是否排除已拉黑物料（scope='blacklisted' 时自动忽略） */
+  exclude_blacklisted?: boolean;
   /** 品类编码前缀（如 011501）或别名（如 ldo / mlcc / resistor / tvs / mosfet / switch） */
   catalog?: string;
+  /** 精确按系列/家族 ID 过滤（如 011501|1117、010106|RT0603） */
+  series_id?: string;
   /** 型号 / 品牌 / 关键词模糊搜索 */
   query?: string;
   package?: string;
@@ -94,6 +138,12 @@ export type RadarRelation =
   | 'passive_upgrade'
   | 'semantic_neighbor';
 
+export interface SemanticSeriesHit {
+  series_id: string;
+  score: number;
+  mode?: 'vec_to_vec' | 'text_vec' | 'lite_rerank';
+}
+
 export interface RadarNeighborItem {
   lcsc_id: string;
   mpn: string;
@@ -105,6 +155,8 @@ export interface RadarNeighborItem {
   catalog_name: string;
   relation: RadarRelation;
   relation_label: string;
+  /** 向量融合时的原始语义相似度（0~1），仅向量召回项携带 */
+  similarity?: number;
   /** 相对锚点的关键参数差异（客观并排，相同项已隐藏） */
   diff_vs_anchor: string[];
   summary?: string;
@@ -128,96 +180,7 @@ export interface CatalogSeriesRecord {
   updated_at: number;
 }
 
-const CATALOG_PRAGMAS = [
-  'PRAGMA busy_timeout = 10000',
-  'PRAGMA auto_vacuum = INCREMENTAL',
-  'PRAGMA journal_mode = WAL',
-  'PRAGMA synchronous = NORMAL',
-  'PRAGMA journal_size_limit = 16777216',
-  'PRAGMA wal_autocheckpoint = 1000',
-];
-
-const CATALOG_SCHEMA = `
-CREATE TABLE IF NOT EXISTS lcsc_parts (
-  lcsc_id TEXT PRIMARY KEY,
-  item_id INTEGER,
-  catalog_code TEXT NOT NULL DEFAULT '',
-  catalog_name TEXT NOT NULL DEFAULT '',
-  catalog_name_en TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '',
-  normalized_model TEXT NOT NULL DEFAULT '',
-  brand TEXT NOT NULL DEFAULT '',
-  brand_prefix TEXT NOT NULL DEFAULT '',
-  official_series TEXT NOT NULL DEFAULT '',
-  sub_series TEXT NOT NULL DEFAULT '',
-  series_id TEXT NOT NULL DEFAULT '',
-  package TEXT NOT NULL DEFAULT '',
-  library_type TEXT NOT NULL DEFAULT 'unknown',
-  stock INTEGER NOT NULL DEFAULT 0,
-  unit_price REAL,
-  description TEXT NOT NULL DEFAULT '',
-  feature_bullets_json TEXT NOT NULL DEFAULT '[]',
-  datasheet_url TEXT NOT NULL DEFAULT '',
-  param_count INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL DEFAULT 'official_ssr',
-  fetched_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_lcsc_parts_catalog ON lcsc_parts(catalog_code);
-CREATE INDEX IF NOT EXISTS idx_lcsc_parts_cat_prefix ON lcsc_parts(catalog_code, brand_prefix);
-CREATE INDEX IF NOT EXISTS idx_lcsc_parts_cat_series ON lcsc_parts(catalog_code, official_series);
-CREATE INDEX IF NOT EXISTS idx_lcsc_parts_series_id ON lcsc_parts(series_id);
-CREATE INDEX IF NOT EXISTS idx_lcsc_parts_pkg ON lcsc_parts(package);
-CREATE INDEX IF NOT EXISTS idx_lcsc_parts_lib ON lcsc_parts(library_type);
-
-CREATE TABLE IF NOT EXISTS lcsc_attrs (
-  lcsc_id TEXT NOT NULL,
-  param_code TEXT NOT NULL,
-  point_idx INTEGER NOT NULL DEFAULT 0,
-  param_name TEXT NOT NULL,
-  canonical_key TEXT NOT NULL,
-  value_text TEXT NOT NULL,
-  value_min REAL,
-  value_max REAL,
-  canonical_unit TEXT NOT NULL DEFAULT '',
-  raw_unit TEXT NOT NULL DEFAULT '',
-  cond_text TEXT NOT NULL DEFAULT '',
-  cond_num REAL,
-  cond_unit TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (lcsc_id, param_code, point_idx)
-);
-CREATE INDEX IF NOT EXISTS idx_lcsc_attrs_canon_val ON lcsc_attrs(canonical_key, value_min, value_max);
-CREATE INDEX IF NOT EXISTS idx_lcsc_attrs_code_val ON lcsc_attrs(param_code, value_min, value_max);
-
-CREATE TABLE IF NOT EXISTS lcsc_series (
-  series_id TEXT PRIMARY KEY,
-  catalog_code TEXT NOT NULL,
-  catalog_name TEXT NOT NULL DEFAULT '',
-  display_name TEXT NOT NULL DEFAULT '',
-  brand_prefix TEXT NOT NULL DEFAULT '',
-  official_series TEXT NOT NULL DEFAULT '',
-  rep_lcsc_id TEXT NOT NULL,
-  overview_text TEXT NOT NULL DEFAULT '',
-  feature_bullets_json TEXT NOT NULL DEFAULT '[]',
-  function_tags_json TEXT NOT NULL DEFAULT '[]',
-  content_hash TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_lcsc_series_cat ON lcsc_series(catalog_code);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS lcsc_parts_fts USING fts5(
-  lcsc_id UNINDEXED,
-  catalog_code UNINDEXED,
-  search_text,
-  tokenize='unicode61'
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS lcsc_series_fts USING fts5(
-  series_id UNINDEXED,
-  catalog_code UNINDEXED,
-  search_text,
-  tokenize='unicode61'
-);
-`;
+// Schema & anti-bloat pragmas are shared from partsMemoryStore.ts (unified parts-memory.db)
 
 // 核心大类的差异展示优先序（仅用于把最关键的 3~4 项不同排前面，非硬性白名单）
 const DIFF_PRIORITY_BY_CATALOG: Record<string, string[]> = {
@@ -261,17 +224,7 @@ function normalizeTier(raw: unknown): CatalogLibraryTier {
 }
 
 function buildFtsText(parts: Array<string | undefined | null>): string {
-  const base = parts
-    .filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!base) return '';
-  // unicode61 已原生按标点/连字符/下划线切分 token，无需重复存 norm 副本；中文 bigram 去重以省 ~65% FTS 空间
-  const uniqBigrams = Array.from(
-    new Set(buildCjkBigrams(base).split(/\s+/).filter(Boolean)),
-  ).join(' ');
-  return uniqBigrams ? `${base} ${uniqBigrams}` : base;
+  return buildCompactFtsText(parts);
 }
 
 function toFtsMatchQuery(raw: string): string {
@@ -529,14 +482,22 @@ export class LcscCatalogStore {
   private closed = false;
 
   constructor(options: { dbPath?: string; memoryDir?: string } = {}) {
-    const dir = options.memoryDir ?? path.join(resolvePiHomeDir(), 'memory');
-    fs.mkdirSync(dir, { recursive: true });
-    this.dbPath = options.dbPath ?? path.join(dir, 'lcsc-catalog.db');
+    const dir =
+      options.memoryDir ??
+      (options.dbPath
+        ? path.dirname(path.resolve(options.dbPath))
+        : path.join(resolvePiHomeDir(), 'memory'));
+    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : path.join(dir, 'parts-memory.db');
+    const dbDir = path.dirname(this.dbPath);
+    fs.mkdirSync(dbDir, { recursive: true });
     this.db = new DatabaseSync(this.dbPath);
-    for (const pragma of CATALOG_PRAGMAS) {
+    for (const pragma of CORE_PRAGMAS) {
       this.db.exec(pragma);
     }
-    this.db.exec(CATALOG_SCHEMA);
+    ensureUnifiedCoreSchemaAndMigrate(this.db, {
+      coreDbPath: this.dbPath,
+      memoryDir: dbDir,
+    });
   }
 
   close(): void {
@@ -554,7 +515,7 @@ export class LcscCatalogStore {
     const id = normalizeOfficialId(lcscId);
     if (!id) return null;
     const row = this.db
-      .prepare('SELECT item_id FROM lcsc_parts WHERE lcsc_id = ?')
+      .prepare('SELECT item_id FROM parts WHERE lcsc_id = ?')
       .get(id) as { item_id?: number | null } | undefined;
     return typeof row?.item_id === 'number' && row.item_id > 0 ? row.item_id : null;
   }
@@ -564,7 +525,7 @@ export class LcscCatalogStore {
     const id = normalizeOfficialId(lcscId);
     if (!id) return false;
     const row = this.db
-      .prepare('SELECT param_count, package, fetched_at FROM lcsc_parts WHERE lcsc_id = ?')
+      .prepare('SELECT param_count, package, fetched_at FROM parts WHERE lcsc_id = ?')
       .get(id) as { param_count?: number; package?: string; fetched_at?: number } | undefined;
     if (!row || !row.fetched_at) return false;
     if (Date.now() - row.fetched_at > maxAgeMs) return false;
@@ -585,7 +546,7 @@ export class LcscCatalogStore {
     if (!lcscId) throw new Error(`Invalid lcscId: ${part.lcscId}`);
 
     const existing = this.db
-      .prepare('SELECT library_type, unit_price, package FROM lcsc_parts WHERE lcsc_id = ?')
+      .prepare('SELECT library_type, unit_price, package FROM parts WHERE lcsc_id = ?')
       .get(lcscId) as { library_type?: string; unit_price?: number | null; package?: string } | undefined;
 
     const pkg = (part.package || extra.package || existing?.package || '').trim();
@@ -610,34 +571,35 @@ export class LcscCatalogStore {
 
     this.db.exec('BEGIN');
     try {
+      // ONLY writes public catalog columns — NEVER clobbers private overlay columns on existing rows!
       this.db
         .prepare(
-          `INSERT INTO lcsc_parts (
+          `INSERT INTO parts (
             lcsc_id, item_id, catalog_code, catalog_name, catalog_name_en,
             model, normalized_model, brand, brand_prefix, official_series, sub_series, series_id,
             package, library_type, stock, unit_price, description, feature_bullets_json,
             datasheet_url, param_count, source, fetched_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(lcsc_id) DO UPDATE SET
-            item_id = COALESCE(excluded.item_id, lcsc_parts.item_id),
-            catalog_code = CASE WHEN excluded.catalog_code <> '' THEN excluded.catalog_code ELSE lcsc_parts.catalog_code END,
-            catalog_name = CASE WHEN excluded.catalog_name <> '' THEN excluded.catalog_name ELSE lcsc_parts.catalog_name END,
-            catalog_name_en = CASE WHEN excluded.catalog_name_en <> '' THEN excluded.catalog_name_en ELSE lcsc_parts.catalog_name_en END,
-            model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE lcsc_parts.model END,
-            normalized_model = CASE WHEN excluded.normalized_model <> '' THEN excluded.normalized_model ELSE lcsc_parts.normalized_model END,
-            brand = CASE WHEN excluded.brand <> '' THEN excluded.brand ELSE lcsc_parts.brand END,
-            brand_prefix = CASE WHEN excluded.brand_prefix <> '' THEN excluded.brand_prefix ELSE lcsc_parts.brand_prefix END,
-            official_series = CASE WHEN excluded.official_series <> '' THEN excluded.official_series ELSE lcsc_parts.official_series END,
-            sub_series = CASE WHEN excluded.sub_series <> '' THEN excluded.sub_series ELSE lcsc_parts.sub_series END,
-            series_id = CASE WHEN excluded.series_id <> '' THEN excluded.series_id ELSE lcsc_parts.series_id END,
-            package = CASE WHEN excluded.package <> '' THEN excluded.package ELSE lcsc_parts.package END,
-            library_type = CASE WHEN excluded.library_type <> 'unknown' THEN excluded.library_type ELSE lcsc_parts.library_type END,
+            item_id = COALESCE(excluded.item_id, parts.item_id),
+            catalog_code = CASE WHEN excluded.catalog_code <> '' THEN excluded.catalog_code ELSE parts.catalog_code END,
+            catalog_name = CASE WHEN excluded.catalog_name <> '' THEN excluded.catalog_name ELSE parts.catalog_name END,
+            catalog_name_en = CASE WHEN excluded.catalog_name_en <> '' THEN excluded.catalog_name_en ELSE parts.catalog_name_en END,
+            model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE parts.model END,
+            normalized_model = CASE WHEN excluded.normalized_model <> '' THEN excluded.normalized_model ELSE parts.normalized_model END,
+            brand = CASE WHEN excluded.brand <> '' THEN excluded.brand ELSE parts.brand END,
+            brand_prefix = CASE WHEN excluded.brand_prefix <> '' THEN excluded.brand_prefix ELSE parts.brand_prefix END,
+            official_series = CASE WHEN excluded.official_series <> '' THEN excluded.official_series ELSE parts.official_series END,
+            sub_series = CASE WHEN excluded.sub_series <> '' THEN excluded.sub_series ELSE parts.sub_series END,
+            series_id = CASE WHEN excluded.series_id <> '' THEN excluded.series_id ELSE parts.series_id END,
+            package = CASE WHEN excluded.package <> '' THEN excluded.package ELSE parts.package END,
+            library_type = CASE WHEN excluded.library_type <> 'unknown' THEN excluded.library_type ELSE parts.library_type END,
             stock = excluded.stock,
-            unit_price = COALESCE(excluded.unit_price, lcsc_parts.unit_price),
-            description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE lcsc_parts.description END,
-            feature_bullets_json = CASE WHEN excluded.feature_bullets_json <> '[]' THEN excluded.feature_bullets_json ELSE lcsc_parts.feature_bullets_json END,
-            datasheet_url = CASE WHEN excluded.datasheet_url <> '' THEN excluded.datasheet_url ELSE lcsc_parts.datasheet_url END,
-            param_count = CASE WHEN excluded.param_count >= lcsc_parts.param_count THEN excluded.param_count ELSE lcsc_parts.param_count END,
+            unit_price = COALESCE(excluded.unit_price, parts.unit_price),
+            description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE parts.description END,
+            feature_bullets_json = CASE WHEN excluded.feature_bullets_json <> '[]' THEN excluded.feature_bullets_json ELSE parts.feature_bullets_json END,
+            datasheet_url = CASE WHEN excluded.datasheet_url <> '' THEN excluded.datasheet_url ELSE parts.datasheet_url END,
+            param_count = CASE WHEN excluded.param_count >= parts.param_count THEN excluded.param_count ELSE parts.param_count END,
             source = excluded.source,
             fetched_at = excluded.fetched_at`,
         )
@@ -667,9 +629,9 @@ export class LcscCatalogStore {
         );
 
       if (parsedAttrs.length > 0) {
-        this.db.prepare('DELETE FROM lcsc_attrs WHERE lcsc_id = ?').run(lcscId);
+        this.db.prepare('DELETE FROM parts_attrs WHERE lcsc_id = ?').run(lcscId);
         const insAttr = this.db.prepare(
-          `INSERT INTO lcsc_attrs (
+          `INSERT INTO parts_attrs (
             lcsc_id, param_code, point_idx, param_name, canonical_key,
             value_text, value_min, value_max, canonical_unit, raw_unit,
             cond_text, cond_num, cond_unit
@@ -694,24 +656,10 @@ export class LcscCatalogStore {
         }
       }
 
-      // 更新单料 FTS5（保留高信噪比字段，数值参数已由 lcsc_attrs 独立索引）
-      const ftsText = buildFtsText([
-        lcscId,
-        part.productModel,
-        part.brand,
-        part.catalogName,
-        part.catalogNameEn,
-        pkg,
-        (part.description || '').slice(0, 240),
-        bullets.slice(0, 4).join(' ').slice(0, 220),
-        parsedAttrs.map((a) => a.valueText).join(' ').slice(0, 220),
-      ]);
-      this.db.prepare('DELETE FROM lcsc_parts_fts WHERE lcsc_id = ?').run(lcscId);
-      this.db
-        .prepare('INSERT INTO lcsc_parts_fts (lcsc_id, catalog_code, search_text) VALUES (?, ?, ?)')
-        .run(lcscId, part.catalogCode || '', ftsText);
+      // 更新统一 parts_fts（自动保留已有私有 notes/tags/summary/pins 字段）
+      refreshPartFtsRow(this.db, lcscId);
 
-      // 统一维护品类强隔离的 lcsc_series 表（有源 IC + 无源工程家族系列共用同一张表，0 新表）
+      // 统一维护品类强隔离的 parts_series 表（有源 IC + 无源工程家族系列共用同一张表）
       let seriesChanged = false;
       if (seriesMeta.seriesId) {
         const featureTags = parsedAttrs
@@ -733,7 +681,7 @@ export class LcscCatalogStore {
         }
 
         const prevSeries = this.db
-          .prepare('SELECT overview_text, feature_bullets_json, function_tags_json, content_hash, rep_lcsc_id FROM lcsc_series WHERE series_id = ?')
+          .prepare('SELECT overview_text, feature_bullets_json, function_tags_json, content_hash, rep_lcsc_id FROM parts_series WHERE series_id = ?')
           .get(seriesMeta.seriesId) as
           | { overview_text?: string; feature_bullets_json?: string; function_tags_json?: string; content_hash?: string; rep_lcsc_id?: string }
           | undefined;
@@ -770,7 +718,7 @@ export class LcscCatalogStore {
         let repLcscId = lcscId;
         if (prevSeries?.rep_lcsc_id && prevSeries.rep_lcsc_id !== lcscId) {
           const prevRep = this.db
-            .prepare('SELECT library_type, stock FROM lcsc_parts WHERE lcsc_id = ?')
+            .prepare('SELECT library_type, stock FROM parts WHERE lcsc_id = ?')
             .get(prevSeries.rep_lcsc_id) as { library_type?: string; stock?: number } | undefined;
           const prevRank = prevRep ? TIER_RANK[normalizeTier(prevRep.library_type)] : -1;
           const currRank = TIER_RANK[tier];
@@ -783,14 +731,14 @@ export class LcscCatalogStore {
 
         this.db
           .prepare(
-            `INSERT INTO lcsc_series (
+            `INSERT INTO parts_series (
               series_id, catalog_code, catalog_name, display_name, brand_prefix, official_series,
               rep_lcsc_id, overview_text, feature_bullets_json, function_tags_json, content_hash, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(series_id) DO UPDATE SET
-              catalog_name = CASE WHEN excluded.catalog_name <> '' THEN excluded.catalog_name ELSE lcsc_series.catalog_name END,
-              brand_prefix = CASE WHEN excluded.brand_prefix <> '' THEN excluded.brand_prefix ELSE lcsc_series.brand_prefix END,
-              official_series = CASE WHEN excluded.official_series <> '' THEN excluded.official_series ELSE lcsc_series.official_series END,
+              catalog_name = CASE WHEN excluded.catalog_name <> '' THEN excluded.catalog_name ELSE parts_series.catalog_name END,
+              brand_prefix = CASE WHEN excluded.brand_prefix <> '' THEN excluded.brand_prefix ELSE parts_series.brand_prefix END,
+              official_series = CASE WHEN excluded.official_series <> '' THEN excluded.official_series ELSE parts_series.official_series END,
               rep_lcsc_id = excluded.rep_lcsc_id,
               overview_text = excluded.overview_text,
               feature_bullets_json = excluded.feature_bullets_json,
@@ -822,9 +770,9 @@ export class LcscCatalogStore {
             mergedBullets.slice(0, 4).join(' ').slice(0, 220),
             mergedTags.slice(0, 12).join(' '),
           ]);
-          this.db.prepare('DELETE FROM lcsc_series_fts WHERE series_id = ?').run(seriesMeta.seriesId);
+          this.db.prepare('DELETE FROM parts_series_fts WHERE series_id = ?').run(seriesMeta.seriesId);
           this.db
-            .prepare('INSERT INTO lcsc_series_fts (series_id, catalog_code, search_text) VALUES (?, ?, ?)')
+            .prepare('INSERT INTO parts_series_fts (series_id, catalog_code, search_text) VALUES (?, ?, ?)')
             .run(seriesMeta.seriesId, part.catalogCode, seriesFtsText);
         }
       }
@@ -847,7 +795,7 @@ export class LcscCatalogStore {
     const tier = normalizeTier(snap.library_type);
     this.db
       .prepare(
-        `UPDATE lcsc_parts SET
+        `UPDATE parts SET
           stock = COALESCE(?, stock),
           unit_price = COALESCE(?, unit_price),
           library_type = CASE WHEN ? <> 'unknown' THEN ? ELSE library_type END,
@@ -870,7 +818,7 @@ export class LcscCatalogStore {
     const ids = rows.map((r) => String(r.lcsc_id));
     const placeholders = ids.map(() => '?').join(',');
     const attrRows = this.db
-      .prepare(`SELECT * FROM lcsc_attrs WHERE lcsc_id IN (${placeholders}) ORDER BY param_code, point_idx`)
+      .prepare(`SELECT * FROM parts_attrs WHERE lcsc_id IN (${placeholders}) ORDER BY param_code, point_idx`)
       .all(...ids) as Array<Record<string, unknown>>;
 
     const attrsById = new Map<string, ParsedAttrPoint[]>();
@@ -894,38 +842,59 @@ export class LcscCatalogStore {
       attrsById.set(id, arr);
     }
 
-    return rows.map((r) => ({
-      lcsc_id: String(r.lcsc_id),
-      item_id: r.item_id === null || r.item_id === undefined ? null : Number(r.item_id),
-      catalog_code: String(r.catalog_code ?? ''),
-      catalog_name: String(r.catalog_name ?? ''),
-      catalog_name_en: String(r.catalog_name_en ?? ''),
-      model: String(r.model ?? ''),
-      normalized_model: String(r.normalized_model ?? ''),
-      brand: String(r.brand ?? ''),
-      brand_prefix: String(r.brand_prefix ?? ''),
-      official_series: String(r.official_series ?? ''),
-      sub_series: String(r.sub_series ?? ''),
-      series_id: String(r.series_id ?? ''),
-      package: String(r.package ?? ''),
-      library_type: normalizeTier(r.library_type),
-      stock: Number(r.stock ?? 0),
-      unit_price: r.unit_price === null || r.unit_price === undefined ? null : Number(r.unit_price),
-      description: String(r.description ?? ''),
-      feature_bullets: safeJsonParse<string[]>(r.feature_bullets_json, []),
-      datasheet_url: String(r.datasheet_url ?? ''),
-      param_count: Number(r.param_count ?? 0),
-      source: String(r.source ?? ''),
-      fetched_at: Number(r.fetched_at ?? 0),
-      attrs: attrsById.get(String(r.lcsc_id)) ?? [],
-    }));
+    return rows.map((r) => {
+      const rawTrust = String(r.trust_level ?? 'catalog');
+      const trustLevel: PartTrustLevel =
+        rawTrust in PART_TRUST_RANK ? (rawTrust as PartTrustLevel) : 'catalog';
+      return {
+        lcsc_id: String(r.lcsc_id),
+        item_id: r.item_id === null || r.item_id === undefined ? null : Number(r.item_id),
+        catalog_code: String(r.catalog_code ?? ''),
+        catalog_name: String(r.catalog_name ?? ''),
+        catalog_name_en: String(r.catalog_name_en ?? ''),
+        model: String(r.model ?? ''),
+        normalized_model: String(r.normalized_model ?? ''),
+        brand: String(r.brand ?? ''),
+        brand_prefix: String(r.brand_prefix ?? ''),
+        official_series: String(r.official_series ?? ''),
+        sub_series: String(r.sub_series ?? ''),
+        series_id: String(r.series_id ?? ''),
+        package: String(r.package ?? ''),
+        library_type: normalizeTier(r.library_type),
+        stock: Number(r.stock ?? 0),
+        unit_price: r.unit_price === null || r.unit_price === undefined ? null : Number(r.unit_price),
+        description: String(r.description ?? ''),
+        feature_bullets: safeJsonParse<string[]>(r.feature_bullets_json, []),
+        datasheet_url: String(r.datasheet_url ?? ''),
+        param_count: Number(r.param_count ?? 0),
+        source: String(r.source ?? ''),
+        fetched_at: Number(r.fetched_at ?? 0),
+        attrs: attrsById.get(String(r.lcsc_id)) ?? [],
+        category: String(r.category || r.catalog_name || ''),
+        trust_level: trustLevel,
+        blacklisted: Number(r.blacklisted ?? 0) === 1,
+        eda_device_uuid: String(r.eda_device_uuid ?? ''),
+        datasheet_path: String(r.datasheet_path ?? ''),
+        value: String(r.value ?? ''),
+        pins: safeJsonParse<Record<string, string>>(r.pins_json, {}),
+        private_params: safeJsonParse<Record<string, string>>(r.params_json, {}),
+        tags: safeJsonParse<string[]>(r.tags_json, []),
+        notes: String(r.notes ?? ''),
+        private_summary: String(r.summary ?? ''),
+        projects: safeJsonParse<PartProjectUsage[]>(r.projects_json, []),
+        use_count: Number(r.use_count ?? 0),
+        last_used_at: Number(r.last_used_at ?? 0),
+        created_at: Number(r.created_at ?? 0),
+        updated_at: Number(r.updated_at ?? 0),
+      };
+    });
   }
 
   getPart(lcscId: string): CatalogPartRecord | null {
     this.assertOpen();
     const id = normalizeOfficialId(lcscId);
     if (!id) return null;
-    const row = this.db.prepare('SELECT * FROM lcsc_parts WHERE lcsc_id = ?').get(id) as
+    const row = this.db.prepare('SELECT * FROM parts WHERE lcsc_id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
     return row ? this.hydrateRows([row])[0] : null;
@@ -939,22 +908,71 @@ export class LcscCatalogStore {
     if (clean.length === 0) return [];
     const placeholders = clean.map(() => '?').join(',');
     const rows = this.db
-      .prepare(`SELECT * FROM lcsc_parts WHERE lcsc_id IN (${placeholders})`)
+      .prepare(`SELECT * FROM parts WHERE lcsc_id IN (${placeholders})`)
       .all(...clean) as Array<Record<string, unknown>>;
     return this.hydrateRows(rows);
   }
 
-  /** 结构化 SQL 数值/枚举过滤 + 排序，返回显式 unknown_counts。 */
+  /** 返回同一 series_id 家族下的全部成员（按基础库/优选库 + 库存排序），便于从大族长一键展开同族所有电压/封装/厂家变体。 */
+  getSeriesMembers(seriesId: string, excludeLcscId?: string, limit = 24): CatalogPartRecord[] {
+    this.assertOpen();
+    const sid = String(seriesId || '').trim();
+    if (!sid) return [];
+    const ex = excludeLcscId ? normalizeOfficialId(excludeLcscId) : '';
+    const rows = (
+      ex
+        ? this.db
+            .prepare(
+              `SELECT * FROM parts
+               WHERE series_id = ? AND lcsc_id <> ?
+               ORDER BY CASE library_type WHEN 'basic' THEN 3 WHEN 'preferred' THEN 2 WHEN 'extended' THEN 1 ELSE 0 END DESC, stock DESC
+               LIMIT ?`,
+            )
+            .all(sid, ex, Math.max(1, Math.min(80, limit)))
+        : this.db
+            .prepare(
+              `SELECT * FROM parts
+               WHERE series_id = ?
+               ORDER BY CASE library_type WHEN 'basic' THEN 3 WHEN 'preferred' THEN 2 WHEN 'extended' THEN 1 ELSE 0 END DESC, stock DESC
+               LIMIT ?`,
+            )
+            .all(sid, Math.max(1, Math.min(80, limit)))
+    ) as Array<Record<string, unknown>>;
+    return this.hydrateRows(rows);
+  }
+
+  /** 结构化 SQL 数值/枚举过滤 + 统一 scope 视角过滤 + 排序，返回显式 unknown_counts。 */
   queryCatalog(opts: CatalogQueryOptions = {}): CatalogQueryResult {
     this.assertOpen();
-    const limit = Math.max(1, Math.min(50, Number(opts.limit ?? 12)));
+    const limit = Math.max(1, Math.min(200, Number(opts.limit ?? 12)));
     const where: string[] = [];
     const params: Array<string | number> = [];
+
+    const scope: CatalogQueryScope = opts.scope ?? 'all';
+    if (scope === 'private') {
+      where.push("(p.trust_level <> 'catalog' OR p.blacklisted = 1)");
+    } else if (scope === 'pinned') {
+      where.push("p.trust_level = 'pinned'");
+    } else if (scope === 'verified') {
+      where.push("p.trust_level = 'verified'");
+    } else if (scope === 'candidate') {
+      where.push("p.trust_level = 'candidate'");
+    } else if (scope === 'blacklisted') {
+      where.push('p.blacklisted = 1');
+    }
+    if (opts.exclude_blacklisted === true && scope !== 'blacklisted') {
+      where.push('p.blacklisted = 0');
+    }
 
     const catPrefixes = resolveCatalogPrefixes(opts.catalog);
     if (catPrefixes.length > 0) {
       where.push(`(${catPrefixes.map(() => 'p.catalog_code LIKE ?').join(' OR ')})`);
       for (const p of catPrefixes) params.push(`${p}%`);
+    }
+
+    if (opts.series_id?.trim()) {
+      where.push('p.series_id = ?');
+      params.push(opts.series_id.trim());
     }
 
     if (opts.package?.trim()) {
@@ -973,40 +991,53 @@ export class LcscCatalogStore {
     if (q) {
       const ftsQ = toFtsMatchQuery(q);
       const baseWhere = where.length > 0 ? `AND ${where.join(' AND ')}` : '';
+      let ftsRows: Array<Record<string, unknown>> = [];
       if (ftsQ) {
         try {
-          candidateRows = this.db
+          ftsRows = this.db
             .prepare(
-              `SELECT p.* FROM lcsc_parts_fts f
-               JOIN lcsc_parts p ON p.lcsc_id = f.lcsc_id
-               WHERE lcsc_parts_fts MATCH ? ${baseWhere}
+              `SELECT p.* FROM parts_fts f
+               JOIN parts p ON p.lcsc_id = f.lcsc_id
+               WHERE parts_fts MATCH ? ${baseWhere}
                LIMIT 400`,
             )
             .all(ftsQ, ...params) as Array<Record<string, unknown>>;
         } catch {
-          candidateRows = [];
+          ftsRows = [];
         }
-      } else {
-        candidateRows = [];
       }
-      if (candidateRows.length === 0) {
+      // 当搜中缀型号（如 1117 / 3257 / 5351 / 9013）或私有笔记/标签时，合并子串检索 + lcsc_id 精确匹配
+      if (ftsRows.length < 40) {
         const like = `%${q.toLowerCase()}%`;
-        candidateRows = this.db
+        const normExactC = normalizeOfficialId(q) ?? '';
+        const likeRows = this.db
           .prepare(
-            `SELECT p.* FROM lcsc_parts p
-             WHERE (LOWER(p.model) LIKE ? OR LOWER(p.lcsc_id) LIKE ? OR LOWER(p.brand) LIKE ? OR LOWER(p.description) LIKE ?)
+            `SELECT p.* FROM parts p
+             WHERE (LOWER(p.model) LIKE ? OR LOWER(p.sub_series) LIKE ? OR LOWER(p.brand) LIKE ? OR LOWER(p.notes) LIKE ? OR LOWER(p.tags_json) LIKE ? OR LOWER(p.summary) LIKE ? OR p.lcsc_id = ?)
              ${baseWhere}
+             ORDER BY p.stock DESC
              LIMIT 400`,
           )
-          .all(like, like, like, like, ...params) as Array<Record<string, unknown>>;
+          .all(like, like, like, like, like, like, normExactC, ...params) as Array<Record<string, unknown>>;
+        const merged = new Map<string, Record<string, unknown>>();
+        for (const r of likeRows) merged.set(String(r.lcsc_id), r);
+        for (const r of ftsRows) {
+          if (!merged.has(String(r.lcsc_id))) merged.set(String(r.lcsc_id), r);
+        }
+        candidateRows = Array.from(merged.values());
+      } else {
+        candidateRows = ftsRows;
       }
     } else {
-      // 有数值/参数过滤条件时放大候选窗口（避免 0402/0603 E96 上千颗电阻被 LIMIT 600 截断！）
       const hasFilters = Array.isArray(opts.filters) && opts.filters.length > 0;
       const scanLimit = hasFilters ? 3000 : 600;
       const sqlWhere = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+      const orderSql =
+        scope !== 'all'
+          ? "ORDER BY CASE p.trust_level WHEN 'pinned' THEN 3 WHEN 'verified' THEN 2 WHEN 'candidate' THEN 1 ELSE 0 END DESC, p.use_count DESC, p.last_used_at DESC, p.stock DESC"
+          : 'ORDER BY p.stock DESC';
       candidateRows = this.db
-        .prepare(`SELECT p.* FROM lcsc_parts p ${sqlWhere} ORDER BY p.stock DESC LIMIT ${scanLimit}`)
+        .prepare(`SELECT p.* FROM parts p ${sqlWhere} ${orderSql} LIMIT ${scanLimit}`)
         .all(...params) as Array<Record<string, unknown>>;
     }
 
@@ -1037,6 +1068,15 @@ export class LcscCatalogStore {
     const sortKey = String(opts.sort_by ?? '').trim().toLowerCase();
     const sortDir = opts.sort_dir === 'asc' ? 1 : -1;
     matched.sort((a, b) => {
+      if (!sortKey && scope !== 'all') {
+        const trustDiff = PART_TRUST_RANK[b.trust_level] - PART_TRUST_RANK[a.trust_level];
+        if (trustDiff !== 0) return trustDiff;
+        if (b.use_count !== a.use_count) return b.use_count - a.use_count;
+        if (b.last_used_at !== a.last_used_at) return b.last_used_at - a.last_used_at;
+        const td = TIER_RANK[b.library_type] - TIER_RANK[a.library_type];
+        if (td !== 0) return td;
+        return b.stock - a.stock;
+      }
       if (sortKey === 'stock' || !sortKey) {
         const td = TIER_RANK[b.library_type] - TIER_RANK[a.library_type];
         if (!sortKey && td !== 0) return td;
@@ -1079,11 +1119,16 @@ export class LcscCatalogStore {
 
   /**
    * 5–8 条分槽选型雷达（严格锁定 anchor.catalog_code，杜绝 RT9013 LDO 串出 9013 BJT）。
-   * 槽位 A（同系列兄弟）+ 槽位 B（跨厂参数近邻 / 帕累托亮点）+ 槽位 C（同品类语义近邻），空槽自动让渡。
+   * 向量 + 结构化参数融合：槽位 A0（同型跨厂平替）+ 槽位 V（同品类预存向量×参数融合主近邻）
+   * + 槽位 A（同系列结构兄弟保底）+ 槽位 B（跨厂主流/帕累托亮点）+ 槽位 C（剩余向量/FTS5/主流补位）。
    */
   getRelatedRadar(
     anchorOrId: string | CatalogPartRecord,
-    opts: { limit?: number; semanticSeriesIds?: string[] } = {},
+    opts: {
+      limit?: number;
+      semanticSeriesIds?: string[];
+      semanticSeriesHits?: SemanticSeriesHit[];
+    } = {},
   ): RadarNeighborItem[] {
     this.assertOpen();
     const anchor = typeof anchorOrId === 'string' ? this.getPart(anchorOrId) : anchorOrId;
@@ -1093,10 +1138,10 @@ export class LcscCatalogStore {
     const cat = anchor.catalog_code;
     const isPassive = isPassiveCatalog(cat);
 
-    // 同一 catalog_code 下的候选池（硬隔离第一刀！无源阻容大品类扩大扫描窗口确保覆盖全部 E96 阻容值）
+    // 同一 catalog_code 下的候选池（硬隔离第一刀！排除已拉黑物料，无源阻容大品类扩大扫描窗口确保覆盖全部 E96 阻容值）
     const poolLimit = isPassive ? 2500 : 400;
     const poolRows = this.db
-      .prepare(`SELECT * FROM lcsc_parts WHERE catalog_code = ? AND lcsc_id <> ? ORDER BY stock DESC LIMIT ${poolLimit}`)
+      .prepare(`SELECT * FROM parts WHERE catalog_code = ? AND lcsc_id <> ? AND blacklisted = 0 ORDER BY stock DESC LIMIT ${poolLimit}`)
       .all(cat, anchor.lcsc_id) as Array<Record<string, unknown>>;
     const pool = this.hydrateRows(poolRows);
     if (pool.length === 0) return [];
@@ -1104,20 +1149,24 @@ export class LcscCatalogStore {
     const chosen: RadarNeighborItem[] = [];
     const seenLcsc = new Set<string>([anchor.lcsc_id]);
     const seenSubSeries = new Set<string>(anchor.sub_series ? [anchor.sub_series] : []);
+    const seenSeriesIds = new Set<string>(anchor.series_id ? [anchor.series_id] : []);
 
     const pushCandidate = (
       cand: CatalogPartRecord,
       relation: RadarRelation,
       relationLabel: string,
       allowSameSubSeries = false,
+      similarity?: number,
     ): boolean => {
       if (chosen.length >= maxTotal) return false;
+      if (cand.catalog_code !== cat) return false;
       if (seenLcsc.has(cand.lcsc_id)) return false;
       if (!isPassive && !allowSameSubSeries && cand.sub_series && seenSubSeries.has(cand.sub_series)) {
         return false;
       }
       seenLcsc.add(cand.lcsc_id);
       if (cand.sub_series) seenSubSeries.add(cand.sub_series);
+      if (cand.series_id) seenSeriesIds.add(cand.series_id);
       chosen.push({
         lcsc_id: cand.lcsc_id,
         mpn: cand.model,
@@ -1129,30 +1178,214 @@ export class LcscCatalogStore {
         catalog_name: cand.catalog_name,
         relation,
         relation_label: relationLabel,
+        ...(typeof similarity === 'number' && similarity > 0 ? { similarity: Number(similarity.toFixed(4)) } : {}),
         diff_vs_anchor: computeDiffVsAnchor(anchor, cand, 4),
         ...(cand.description ? { summary: cand.description.slice(0, 100) } : {}),
       });
       return true;
     };
 
+    // 预提取锚点品类核心定型参数（用于跨厂平替、向量系列代表优选与融合重排）
+    const anchorVout = cat === '011501' ? bestAttrByCanonical(anchor.attrs, 'vout') : undefined;
+    const anchorPol = cat === '010510' || cat === '010525' ? bestAttrByCanonical(anchor.attrs, 'polarity') : undefined;
+    const anchorCore =
+      cat === '013047'
+        ? anchor.attrs.find((a) => a.paramCode === 'param_13056' || a.canonicalKey === 'cpu_core')
+        : undefined;
+    const anchorDcdcPrimary = (() => {
+      if (cat !== '011504') return '';
+      const a = anchor.attrs.find((x) => x.paramCode === 'param_13460' || x.canonicalKey === 'dcdc_mode');
+      return a?.valueText ? a.valueText.split(/[；;,]/)[0].trim() : '';
+    })();
+
+    const matchesCoreParam = (p: CatalogPartRecord): boolean => {
+      if (cat === '011501' && anchorVout?.valueMin != null && anchorVout.canonicalUnit === 'V') {
+        const pv = bestAttrByCanonical(p.attrs, 'vout');
+        return Boolean(
+          pv &&
+            pv.valueMin != null &&
+            pv.valueMax != null &&
+            pv.canonicalUnit === 'V' &&
+            pv.valueMin <= anchorVout.valueMin + 0.05 &&
+            pv.valueMax >= anchorVout.valueMin - 0.05,
+        );
+      }
+      if ((cat === '010510' || cat === '010525') && anchorPol?.valueText) {
+        return bestAttrByCanonical(p.attrs, 'polarity')?.valueText === anchorPol.valueText;
+      }
+      if (cat === '013047' && anchorCore?.valueText) {
+        return p.attrs.some(
+          (a) =>
+            (a.paramCode === 'param_13056' || a.canonicalKey === 'cpu_core') &&
+            a.valueText === anchorCore.valueText,
+        );
+      }
+      if (cat === '011504' && anchorDcdcPrimary) {
+        return p.attrs.some(
+          (a) =>
+            (a.paramCode === 'param_13460' || a.canonicalKey === 'dcdc_mode') &&
+            a.valueText.includes(anchorDcdcPrimary),
+        );
+      }
+      return false;
+    };
+
+    const isStructuralSibling = (p: CatalogPartRecord): boolean => {
+      if (anchor.official_series && p.official_series === anchor.official_series) return true;
+      if (anchor.brand_prefix && p.brand_prefix === anchor.brand_prefix) return true;
+      return false;
+    };
+
+    const pickBestPartForSeries = (seriesId: string): CatalogPartRecord | null => {
+      if (!seriesId || seriesId === anchor.series_id) return null;
+      let members = pool.filter((p) => p.series_id === seriesId && !seenLcsc.has(p.lcsc_id));
+      if (members.length === 0) {
+        members = this.getSeriesMembers(seriesId, anchor.lcsc_id, 12).filter(
+          (p) => p.catalog_code === cat && !seenLcsc.has(p.lcsc_id),
+        );
+      }
+      if (members.length === 0) return null;
+      const anchorPkgUpper = anchor.package.toUpperCase();
+      members.sort((a, b) => {
+        const scorePart = (p: CatalogPartRecord): number => {
+          let s = 0;
+          if (matchesCoreParam(p)) s += 12;
+          if (anchorPkgUpper && p.package.toUpperCase() === anchorPkgUpper) s += 5;
+          s += TIER_RANK[p.library_type] * 2;
+          return s;
+        };
+        return scorePart(b) - scorePart(a) || b.stock - a.stock;
+      });
+      return members[0] ?? null;
+    };
+
     // --------------------------------------------------------------
-    // 槽位 A（最多 3 坑）：同系列兄弟（官方 系列 字段 / 同 brand_prefix）
+    // 槽位 A0（最多 1 坑）：同型跨厂平替（同 sub_series 但不同品牌，如立锜 RT9013-33GB → 美森科 RT9013-33GB-MS）
+    // --------------------------------------------------------------
+    if (!isPassive && anchor.sub_series && anchor.brand) {
+      const anchorBrandLow = anchor.brand.trim().toLowerCase();
+      const sameModelClones = pool
+        .filter(
+          (p) =>
+            p.sub_series === anchor.sub_series &&
+            p.brand &&
+            p.brand.trim().toLowerCase() !== anchorBrandLow,
+        )
+        .sort((a, b) => {
+          const scorePart = (p: CatalogPartRecord): number => {
+            let s = 0;
+            if (anchor.package && p.package.toUpperCase() === anchor.package.toUpperCase()) s += 4;
+            if (matchesCoreParam(p)) s += 8;
+            s += TIER_RANK[p.library_type] * 2;
+            return s;
+          };
+          return scorePart(b) - scorePart(a) || b.stock - a.stock;
+        });
+      if (sameModelClones[0]) {
+        const clone = sameModelClones[0];
+        if (pushCandidate(clone, 'cross_brand_mainstream', '同型跨厂平替', true)) {
+          const last = chosen[chosen.length - 1];
+          if (last && !last.diff_vs_anchor.some((d) => d.startsWith('品牌:'))) {
+            last.diff_vs_anchor.unshift(`品牌: ${clone.brand} (锚点: ${anchor.brand})`);
+          }
+        }
+      }
+    }
+
+    // --------------------------------------------------------------
+    // 槽位 V（核心前排）：向量 × 工程参数融合近邻（不靠脆弱前缀正则，天然识别 TPRT9013↔RT9013 / STM32↔APM32 / 74CBTLV↔SN74CB3Q）
+    // --------------------------------------------------------------
+    const normalizedVectorHits: SemanticSeriesHit[] = [];
+    const seenInputSeries = new Set<string>(anchor.series_id ? [anchor.series_id] : []);
+    for (const h of opts.semanticSeriesHits ?? []) {
+      const sid = String(h?.series_id ?? '').trim();
+      if (!sid || seenInputSeries.has(sid)) continue;
+      seenInputSeries.add(sid);
+      normalizedVectorHits.push({
+        series_id: sid,
+        score: Number.isFinite(h.score) ? h.score : 0,
+        mode: h.mode,
+      });
+    }
+    for (const rawSid of opts.semanticSeriesIds ?? []) {
+      const sid = String(rawSid ?? '').trim();
+      if (!sid || seenInputSeries.has(sid)) continue;
+      seenInputSeries.add(sid);
+      normalizedVectorHits.push({ series_id: sid, score: 0 });
+    }
+
+    // 融合排序：在同品类 Top 向量近邻中，叠加核心参数对齐(+0.04) / 同封装(+0.015) / 结构同系列(+0.02)
+    const fusedVectorCandidates: Array<{
+      part: CatalogPartRecord;
+      rawScore: number;
+      fusedScore: number;
+      structuralMatch: boolean;
+    }> = [];
+    if (!isPassive && normalizedVectorHits.length > 0) {
+      const anchorPkgUpper = anchor.package.toUpperCase();
+      for (let i = 0; i < Math.min(normalizedVectorHits.length, 16); i++) {
+        const hit = normalizedVectorHits[i];
+        const part = pickBestPartForSeries(hit.series_id);
+        if (!part) continue;
+        const coreOk = matchesCoreParam(part);
+        const pkgOk = Boolean(anchorPkgUpper) && part.package.toUpperCase() === anchorPkgUpper;
+        const structOk = isStructuralSibling(part);
+        // 兼容未传 score 的纯 ID 列表：按输入顺序递减基分
+        const baseScore = hit.score > 0 ? hit.score : Math.max(0.5, 0.85 - i * 0.02);
+        const fusedScore = baseScore + (coreOk ? 0.04 : 0) + (pkgOk ? 0.015 : 0) + (structOk ? 0.02 : 0);
+        fusedVectorCandidates.push({
+          part,
+          rawScore: hit.score,
+          fusedScore,
+          structuralMatch: structOk,
+        });
+      }
+      fusedVectorCandidates.sort((a, b) => b.fusedScore - a.fusedScore || b.part.stock - a.part.stock);
+    }
+
+    const reserveForComplementary = !isPassive ? (maxTotal >= 5 ? 2 : maxTotal >= 3 ? 1 : 0) : 0;
+    let addedVecPrimary = 0;
+    const consumedVectorIdx = new Set<number>();
+    if (!isPassive && fusedVectorCandidates.length > 0) {
+      const vecPrimaryTarget = Math.max(2, Math.min(4, Math.ceil(maxTotal * 0.5)));
+      const vecPrimaryCap = Math.min(
+        vecPrimaryTarget,
+        Math.max(0, maxTotal - chosen.length - reserveForComplementary),
+      );
+      for (let i = 0; i < fusedVectorCandidates.length; i++) {
+        if (addedVecPrimary >= vecPrimaryCap) break;
+        const item = fusedVectorCandidates[i];
+        const pct = item.rawScore > 0 ? ` · ${Math.round(item.rawScore * 100)}%` : '';
+        const relation: RadarRelation = item.structuralMatch ? 'same_series_sibling' : 'semantic_neighbor';
+        const label = item.structuralMatch
+          ? `同系列·向量近邻${pct}`
+          : item.rawScore > 0
+            ? `向量近邻${pct}`
+            : '同品类向量近邻';
+        if (pushCandidate(item.part, relation, label, false, item.rawScore > 0 ? item.rawScore : undefined)) {
+          addedVecPrimary += 1;
+          consumedVectorIdx.add(i);
+        }
+      }
+    }
+
+    // --------------------------------------------------------------
+    // 槽位 A：同系列结构兄弟（无向量时最多 3 坑完整保底；有向量时最多补 1 坑未被向量覆盖的官方/前缀兄弟）
     // 例：74CBTLV3257D → 74CBTLV3253PW；RT9013 → RT9078 / RT9058
     // --------------------------------------------------------------
     if (!isPassive && (anchor.official_series || anchor.brand_prefix)) {
-      const siblings = pool.filter((p) => {
-        if (anchor.official_series && p.official_series === anchor.official_series) return true;
-        if (anchor.brand_prefix && p.brand_prefix === anchor.brand_prefix) return true;
-        return false;
-      });
+      const siblings = pool.filter((p) => isStructuralSibling(p));
       // 优先挑不同 sub_series 的兄弟（真正拓宽视野，而不是再给一颗同款马甲）
       const distinctSiblings = siblings.filter((p) => !anchor.sub_series || p.sub_series !== anchor.sub_series);
       const label = anchor.official_series
         ? `同系列 ${anchor.official_series}`
         : `同系列 ${anchor.brand_prefix}*`;
+      const maxSlotA = addedVecPrimary > 0 ? 1 : 3;
+      const availBeforeB = Math.max(0, maxTotal - chosen.length - reserveForComplementary);
+      const capA = addedVecPrimary > 0 ? Math.min(maxSlotA, availBeforeB) : maxSlotA;
       let addedA = 0;
       for (const s of distinctSiblings) {
-        if (addedA >= 3) break;
+        if (addedA >= capA) break;
         if (pushCandidate(s, 'same_series_sibling', label)) addedA += 1;
       }
     }
@@ -1338,38 +1571,55 @@ export class LcscCatalogStore {
       }
 
       // --------------------------------------------------------------
-      // 槽位 C（最多 2 坑）：同品类语义/能力近邻（FTS5 + 可选外部向量召回系列）
+      // 槽位 C（补位溢出）：优先消耗剩余已融合的向量近邻，再补 FTS5 语义近邻
       // --------------------------------------------------------------
-      const semanticSeriesOrder: string[] = [...(opts.semanticSeriesIds ?? [])];
-      const seedText = [anchor.description, anchor.feature_bullets.slice(0, 3).join(' ')]
-        .filter(Boolean)
-        .join(' ')
-        .slice(0, 120);
-      const ftsQ = toFtsMatchQuery(seedText);
-      if (ftsQ) {
-        try {
-          const hits = this.db
-            .prepare(
-              `SELECT series_id FROM lcsc_series_fts
-               WHERE catalog_code = ? AND lcsc_series_fts MATCH ?
-               LIMIT 10`,
-            )
-            .all(cat, ftsQ) as Array<{ series_id: string }>;
-          for (const h of hits) {
-            if (!semanticSeriesOrder.includes(h.series_id)) semanticSeriesOrder.push(h.series_id);
-          }
-        } catch {
-          // FTS query syntax fallback ignored safely
-        }
+      for (let i = 0; i < fusedVectorCandidates.length; i++) {
+        if (chosen.length >= maxTotal) break;
+        if (consumedVectorIdx.has(i)) continue;
+        const item = fusedVectorCandidates[i];
+        const pct = item.rawScore > 0 ? ` · ${Math.round(item.rawScore * 100)}%` : '';
+        const relation: RadarRelation = item.structuralMatch ? 'same_series_sibling' : 'semantic_neighbor';
+        const label = item.structuralMatch
+          ? `同系列·向量近邻${pct}`
+          : item.rawScore > 0
+            ? `向量近邻${pct}`
+            : '同品类向量近邻';
+        pushCandidate(item.part, relation, label, false, item.rawScore > 0 ? item.rawScore : undefined);
       }
 
-      let addedSemantic = 0;
-      for (const sid of semanticSeriesOrder) {
-        if (addedSemantic >= 2 || chosen.length >= maxTotal) break;
-        if (sid === anchor.series_id) continue;
-        const hit = pool.find((p) => p.series_id === sid);
-        if (hit && pushCandidate(hit, 'semantic_neighbor', '同品类功能近邻')) {
-          addedSemantic += 1;
+      if (chosen.length < maxTotal) {
+        const ftsSeriesOrder: string[] = [];
+        const seedText = [anchor.description, anchor.feature_bullets.slice(0, 3).join(' ')]
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 120);
+        const ftsQ = toFtsMatchQuery(seedText);
+        if (ftsQ) {
+          try {
+            const hits = this.db
+              .prepare(
+                `SELECT series_id FROM parts_series_fts
+                 WHERE catalog_code = ? AND parts_series_fts MATCH ?
+                 LIMIT 10`,
+              )
+              .all(cat, ftsQ) as Array<{ series_id: string }>;
+            for (const h of hits) {
+              if (!seenSeriesIds.has(h.series_id) && !ftsSeriesOrder.includes(h.series_id)) {
+                ftsSeriesOrder.push(h.series_id);
+              }
+            }
+          } catch {
+            // FTS query syntax fallback ignored safely
+          }
+        }
+
+        let addedFts = 0;
+        for (const sid of ftsSeriesOrder) {
+          if (addedFts >= 2 || chosen.length >= maxTotal) break;
+          const hit = pickBestPartForSeries(sid);
+          if (hit && pushCandidate(hit, 'semantic_neighbor', '同品类功能近邻')) {
+            addedFts += 1;
+          }
         }
       }
 
@@ -1389,9 +1639,9 @@ export class LcscCatalogStore {
     const rows = (
       catalogCode
         ? this.db
-            .prepare('SELECT * FROM lcsc_series WHERE catalog_code = ? ORDER BY updated_at DESC LIMIT ?')
+            .prepare('SELECT * FROM parts_series WHERE catalog_code = ? ORDER BY updated_at DESC LIMIT ?')
             .all(catalogCode, limit)
-        : this.db.prepare('SELECT * FROM lcsc_series ORDER BY updated_at DESC LIMIT ?').all(limit)
+        : this.db.prepare('SELECT * FROM parts_series ORDER BY updated_at DESC LIMIT ?').all(limit)
     ) as Array<Record<string, unknown>>;
 
     return rows.map((r) => ({
@@ -1416,7 +1666,7 @@ export class LcscCatalogStore {
   }
 
   /**
-   * 清理社区/客供伪料（如 C9900... 01171609）并按紧凑规则重建全库 FTS5，
+   * 清理社区/客供伪料（如 C9900... 01171609，绝不误删用户私有/拉黑记录）并按紧凑规则重建全库 FTS5，
    * 让单颗平均占用从 ~9 KB 降到 ~4.5 KB，显著提升 500MB 单文件容量。
    */
   rebuildCompactFts(options: { purgeCustomerSmt?: boolean } = {}): {
@@ -1431,14 +1681,15 @@ export class LcscCatalogStore {
       if (options.purgeCustomerSmt !== false) {
         const junkRows = this.db
           .prepare(
-            `SELECT lcsc_id FROM lcsc_parts
-             WHERE catalog_code = '01171609'
-                OR (length(lcsc_id) >= 10 AND lcsc_id LIKE 'C99%')`,
+            `SELECT lcsc_id FROM parts
+             WHERE trust_level = 'catalog' AND blacklisted = 0
+               AND (catalog_code = '01171609'
+                OR (length(lcsc_id) >= 10 AND lcsc_id LIKE 'C99%'))`,
           )
           .all() as Array<{ lcsc_id: string }>;
         if (junkRows.length > 0) {
-          const delPart = this.db.prepare('DELETE FROM lcsc_parts WHERE lcsc_id = ?');
-          const delAttr = this.db.prepare('DELETE FROM lcsc_attrs WHERE lcsc_id = ?');
+          const delPart = this.db.prepare('DELETE FROM parts WHERE lcsc_id = ?');
+          const delAttr = this.db.prepare('DELETE FROM parts_attrs WHERE lcsc_id = ?');
           for (const j of junkRows) {
             delPart.run(j.lcsc_id);
             delAttr.run(j.lcsc_id);
@@ -1447,10 +1698,10 @@ export class LcscCatalogStore {
         }
       }
 
-      this.db.exec('DELETE FROM lcsc_parts_fts;');
+      this.db.exec('DELETE FROM parts_fts;');
       const attrByPart = new Map<string, string[]>();
       const allAttrs = this.db
-        .prepare('SELECT lcsc_id, value_text FROM lcsc_attrs ORDER BY lcsc_id, param_code, point_idx')
+        .prepare('SELECT lcsc_id, value_text FROM parts_attrs ORDER BY lcsc_id, param_code, point_idx')
         .all() as Array<{ lcsc_id: string; value_text: string }>;
       for (const a of allAttrs) {
         let arr = attrByPart.get(a.lcsc_id);
@@ -1462,39 +1713,26 @@ export class LcscCatalogStore {
       }
 
       const partRows = this.db
-        .prepare(
-          'SELECT lcsc_id, catalog_code, model, brand, catalog_name, catalog_name_en, package, description, feature_bullets_json FROM lcsc_parts',
-        )
+        .prepare('SELECT * FROM parts')
         .all() as Array<Record<string, unknown>>;
       const insPartFts = this.db.prepare(
-        'INSERT INTO lcsc_parts_fts (lcsc_id, catalog_code, search_text) VALUES (?, ?, ?)',
+        'INSERT INTO parts_fts (lcsc_id, catalog_code, search_text) VALUES (?, ?, ?)',
       );
       for (const r of partRows) {
         const id = String(r.lcsc_id);
-        const bullets = safeJsonParse<string[]>(r.feature_bullets_json, []);
         const attrVals = attrByPart.get(id) ?? [];
-        const ftsText = buildFtsText([
-          id,
-          String(r.model ?? ''),
-          String(r.brand ?? ''),
-          String(r.catalog_name ?? ''),
-          String(r.catalog_name_en ?? ''),
-          String(r.package ?? ''),
-          String(r.description ?? '').slice(0, 240),
-          bullets.slice(0, 4).join(' ').slice(0, 220),
-          attrVals.join(' ').slice(0, 220),
-        ]);
+        const ftsText = buildUnifiedPartFtsText(r, attrVals);
         insPartFts.run(id, String(r.catalog_code ?? ''), ftsText);
       }
 
-      this.db.exec('DELETE FROM lcsc_series_fts;');
+      this.db.exec('DELETE FROM parts_series_fts;');
       const seriesRows = this.db
         .prepare(
-          'SELECT series_id, catalog_code, catalog_name, display_name, official_series, overview_text, feature_bullets_json, function_tags_json FROM lcsc_series',
+          'SELECT series_id, catalog_code, catalog_name, display_name, official_series, overview_text, feature_bullets_json, function_tags_json FROM parts_series',
         )
         .all() as Array<Record<string, unknown>>;
       const insSeriesFts = this.db.prepare(
-        'INSERT INTO lcsc_series_fts (series_id, catalog_code, search_text) VALUES (?, ?, ?)',
+        'INSERT INTO parts_series_fts (series_id, catalog_code, search_text) VALUES (?, ?, ?)',
       );
       for (const s of seriesRows) {
         const bullets = safeJsonParse<string[]>(s.feature_bullets_json, []);
@@ -1519,7 +1757,7 @@ export class LcscCatalogStore {
   }
 
   /**
-   * 基于当前 lcsc_parts + lcsc_attrs 重新提取全部有源 + 无源系列并重建 lcsc_series & lcsc_series_fts。
+   * 基于当前 parts + parts_attrs 重新提取全部有源 + 无源系列并重建 parts_series & parts_series_fts。
    * 用于升级系列聚类规则后（如无源家族纳入系列）无需重新爬取老数据。
    */
   rebuildSeriesIndex(): { partsUpdated: number; totalSeries: number; passiveSeries: number } {
@@ -1527,16 +1765,16 @@ export class LcscCatalogStore {
     const parts = this.db
       .prepare(
         `SELECT lcsc_id, catalog_code, catalog_name, model, brand, package, library_type, stock, description, feature_bullets_json, fetched_at
-         FROM lcsc_parts
+         FROM parts
          WHERE catalog_code <> ''`,
       )
       .all() as Array<Record<string, unknown>>;
 
     const attrsStmt = this.db.prepare(
-      'SELECT param_code, param_name, canonical_key, value_text FROM lcsc_attrs WHERE lcsc_id = ?',
+      'SELECT param_code, param_name, canonical_key, value_text FROM parts_attrs WHERE lcsc_id = ?',
     );
     const updPartStmt = this.db.prepare(
-      'UPDATE lcsc_parts SET normalized_model = ?, brand_prefix = ?, official_series = ?, sub_series = ?, series_id = ? WHERE lcsc_id = ?',
+      'UPDATE parts SET normalized_model = ?, brand_prefix = ?, official_series = ?, sub_series = ?, series_id = ? WHERE lcsc_id = ?',
     );
 
     interface SeriesAcc {
@@ -1656,15 +1894,15 @@ export class LcscCatalogStore {
         }
       }
 
-      this.db.exec('DELETE FROM lcsc_series; DELETE FROM lcsc_series_fts;');
+      this.db.exec('DELETE FROM parts_series; DELETE FROM parts_series_fts;');
       const insSeries = this.db.prepare(
-        `INSERT INTO lcsc_series (
+        `INSERT INTO parts_series (
           series_id, catalog_code, catalog_name, display_name, brand_prefix, official_series,
           rep_lcsc_id, overview_text, feature_bullets_json, function_tags_json, content_hash, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insSeriesFts = this.db.prepare(
-        'INSERT INTO lcsc_series_fts (series_id, catalog_code, search_text) VALUES (?, ?, ?)',
+        'INSERT INTO parts_series_fts (series_id, catalog_code, search_text) VALUES (?, ?, ?)',
       );
 
       let passiveSeries = 0;
@@ -1719,24 +1957,51 @@ export class LcscCatalogStore {
   getStats(): {
     dbPath: string;
     totalParts: number;
+    totalPrivateParts: number;
+    byTrust: Record<MemoryTrustLevel, number>;
+    blacklisted: number;
     totalAttrs: number;
     totalSeries: number;
     catalogCount: number;
   } {
     this.assertOpen();
     const totalParts = Number(
-      (this.db.prepare('SELECT COUNT(*) AS c FROM lcsc_parts').get() as { c?: number })?.c ?? 0,
+      (this.db.prepare('SELECT COUNT(*) AS c FROM parts').get() as { c?: number })?.c ?? 0,
+    );
+    const totalPrivateParts = Number(
+      (this.db.prepare(`SELECT COUNT(*) AS c FROM parts WHERE ${PRIVATE_PART_SQL_PREDICATE}`).get() as { c?: number })
+        ?.c ?? 0,
+    );
+    const trustRows = this.db
+      .prepare("SELECT trust_level, COUNT(*) AS n FROM parts WHERE trust_level IN ('candidate', 'verified', 'pinned') GROUP BY trust_level")
+      .all() as Array<{ trust_level?: string; n?: number }>;
+    const byTrust: Record<MemoryTrustLevel, number> = { candidate: 0, verified: 0, pinned: 0 };
+    for (const r of trustRows) {
+      const k = String(r.trust_level ?? '') as MemoryTrustLevel;
+      if (k in byTrust) byTrust[k] = Number(r.n ?? 0);
+    }
+    const blacklisted = Number(
+      (this.db.prepare('SELECT COUNT(*) AS c FROM parts WHERE blacklisted = 1').get() as { c?: number })?.c ?? 0,
     );
     const totalAttrs = Number(
-      (this.db.prepare('SELECT COUNT(*) AS c FROM lcsc_attrs').get() as { c?: number })?.c ?? 0,
+      (this.db.prepare('SELECT COUNT(*) AS c FROM parts_attrs').get() as { c?: number })?.c ?? 0,
     );
     const totalSeries = Number(
-      (this.db.prepare('SELECT COUNT(*) AS c FROM lcsc_series').get() as { c?: number })?.c ?? 0,
+      (this.db.prepare('SELECT COUNT(*) AS c FROM parts_series').get() as { c?: number })?.c ?? 0,
     );
     const catalogCount = Number(
-      (this.db.prepare("SELECT COUNT(DISTINCT catalog_code) AS c FROM lcsc_parts WHERE catalog_code <> ''").get() as { c?: number })?.c ?? 0,
+      (this.db.prepare("SELECT COUNT(DISTINCT catalog_code) AS c FROM parts WHERE catalog_code <> ''").get() as { c?: number })?.c ?? 0,
     );
-    return { dbPath: this.dbPath, totalParts, totalAttrs, totalSeries, catalogCount };
+    return {
+      dbPath: this.dbPath,
+      totalParts,
+      totalPrivateParts,
+      byTrust,
+      blacklisted,
+      totalAttrs,
+      totalSeries,
+      catalogCount,
+    };
   }
 }
 

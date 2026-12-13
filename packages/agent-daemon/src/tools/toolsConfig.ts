@@ -16,6 +16,7 @@ export type MemoryEmbeddingProvider = 'disabled' | 'local-onnx' | 'openai-compat
 export type MemoryRerankerProvider = 'disabled' | 'local-onnx' | 'rerank-api';
 export type MemoryOnnxDevice = 'auto' | 'cpu' | 'dml' | 'cuda' | 'coreml';
 export type MemoryTrustLevel = 'candidate' | 'verified' | 'pinned';
+export type PartTrustLevel = 'catalog' | MemoryTrustLevel;
 export type MemoryVectorQuant = 'fp16' | 'int8';
 export interface PartsMemoryConfig {
   enabled: boolean;
@@ -27,6 +28,8 @@ export interface PartsMemoryConfig {
   activeSpaceId?: string;
   embedding: {
     provider: MemoryEmbeddingProvider;
+    /** 外部 API 服务商预设 ID（如 siliconflow / openai / openrouter / zai / jina / ollama / custom），用于复用已配置的密钥与 Base URL */
+    apiProvider?: string;
     modelId: string;
     baseUrl?: string;
     apiKey?: string;
@@ -39,6 +42,8 @@ export interface PartsMemoryConfig {
   };
   reranker: {
     provider: MemoryRerankerProvider;
+    /** 外部 Rerank API 服务商预设 ID（如 siliconflow / jina / cohere / custom），用于复用已配置的密钥与 Base URL */
+    apiProvider?: string;
     modelId: string;
     baseUrl?: string;
     apiKey?: string;
@@ -66,7 +71,7 @@ export const DEFAULT_PARTS_MEMORY_CONFIG: PartsMemoryConfig = {
     dimensions: 256,
     queryPrefix: 'task: search result | query: ',
     docPrefix: 'title: none | text: ',
-    quantization: 'fp16',
+    quantization: 'int8',
     device: 'cpu',
   },
   reranker: {
@@ -161,6 +166,7 @@ const BUILTIN_OPENAI_COMPAT_BASE_URLS: Record<string, string> = {
   openrouter: 'https://openrouter.ai/api/v1',
   deepseek: 'https://api.deepseek.com/v1',
   zai: 'https://api.z.ai/api/paas/v4',
+  zhipu: 'https://open.bigmodel.cn/api/paas/v4',
   'zai-coding-cn': 'https://open.bigmodel.cn/api/coding/paas/v4',
   moonshot: 'https://api.moonshot.cn/v1',
   xai: 'https://api.x.ai/v1',
@@ -169,6 +175,9 @@ const BUILTIN_OPENAI_COMPAT_BASE_URLS: Record<string, string> = {
   fireworks: 'https://api.fireworks.ai/inference/v1',
   nvidia: 'https://integrate.api.nvidia.com/v1',
   siliconflow: 'https://api.siliconflow.cn/v1',
+  jina: 'https://api.jina.ai/v1',
+  cohere: 'https://api.cohere.com/v2',
+  ollama: 'http://127.0.0.1:11434/v1',
 };
 
 const PROVIDER_ENV_VARS: Record<string, string[]> = {
@@ -177,14 +186,19 @@ const PROVIDER_ENV_VARS: Record<string, string[]> = {
   openrouter: ['OPENROUTER_API_KEY'],
   deepseek: ['DEEPSEEK_API_KEY'],
   zai: ['ZAI_API_KEY', 'ZHIPU_API_KEY'],
-  'zai-coding-cn': ['ZAI_CODING_CN_API_KEY', 'ZAI_API_KEY'],
+  zhipu: ['ZHIPU_API_KEY', 'ZAI_API_KEY'],
+  'zai-coding-cn': ['ZAI_CODING_CN_API_KEY', 'ZAI_API_KEY', 'ZHIPU_API_KEY'],
   anthropic: ['ANTHROPIC_API_KEY'],
   google: ['GEMINI_API_KEY'],
   moonshot: ['MOONSHOT_API_KEY'],
   xai: ['XAI_API_KEY'],
   groq: ['GROQ_API_KEY'],
   together: ['TOGETHER_API_KEY'],
+  fireworks: ['FIREWORKS_API_KEY'],
+  nvidia: ['NVIDIA_API_KEY'],
   siliconflow: ['SILICONFLOW_API_KEY'],
+  jina: ['JINA_API_KEY'],
+  cohere: ['COHERE_API_KEY'],
 };
 
 export function resolvePiHomeDir(): string {
@@ -329,22 +343,106 @@ function readProviderFromModelsJson(provider: string): { apiKey?: string; baseUr
   }
 }
 
+export function writeToolsConfig(next: ToolsConfig): ToolsConfig {
+  const cfgPath = getToolsConfigPath();
+  let existingRaw: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existingRaw = parsed as Record<string, unknown>;
+      }
+    }
+  } catch {
+    existingRaw = {};
+  }
+  const sanitized = sanitizeToolsConfig(next);
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(
+    cfgPath,
+    `${JSON.stringify({ ...existingRaw, ...sanitized }, null, 2)}\n`,
+    'utf8',
+  );
+  clearToolsConfigCache();
+  return sanitized;
+}
+
+export function updateMemoryToolsConfig(
+  patch: Partial<PartsMemoryConfig> & { activeSpaceId?: string | null },
+): PartsMemoryConfig {
+  const cfgPath = getToolsConfigPath();
+  let existingRaw: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existingRaw = parsed as Record<string, unknown>;
+      }
+    }
+  } catch {
+    existingRaw = {};
+  }
+  const prevMem = sanitizePartsMemoryConfig(existingRaw.memory);
+  const mergedRaw: Record<string, unknown> = {
+    ...prevMem,
+    ...patch,
+    embedding: patch.embedding ? { ...prevMem.embedding, ...patch.embedding } : prevMem.embedding,
+    reranker: patch.reranker ? { ...prevMem.reranker, ...patch.reranker } : prevMem.reranker,
+    summarizer: patch.summarizer ? { ...prevMem.summarizer, ...patch.summarizer } : prevMem.summarizer,
+  };
+  if ('activeSpaceId' in patch && (!patch.activeSpaceId || !String(patch.activeSpaceId).trim())) {
+    delete mergedRaw.activeSpaceId;
+  }
+  const nextMem = sanitizePartsMemoryConfig(mergedRaw);
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(
+    cfgPath,
+    `${JSON.stringify({ ...existingRaw, memory: nextMem }, null, 2)}\n`,
+    'utf8',
+  );
+  clearToolsConfigCache();
+  return nextMem;
+}
+
 export function resolveProviderApiKey(provider: string, explicitKey?: string): string | null {
   const direct = trimOpt(explicitKey);
   if (direct) return direct;
 
-  const p = provider.trim().toLowerCase();
-  const envVars = PROVIDER_ENV_VARS[p] ?? [];
-  for (const ev of envVars) {
-    const v = process.env[ev]?.trim();
-    if (v) return v;
+  const trimmed = provider.trim();
+  const p = trimmed.toLowerCase();
+  if (!p) return null;
+
+  const aliases =
+    p === 'zhipu'
+      ? [trimmed, 'zhipu', 'zai', 'zai-coding-cn']
+      : p === 'zai'
+        ? [trimmed, 'zai', 'zai-coding-cn', 'zhipu']
+        : [trimmed, p];
+
+  const seenEnv = new Set<string>();
+  for (const alias of aliases) {
+    const low = alias.toLowerCase();
+    const envVars = [
+      ...(PROVIDER_ENV_VARS[low] ?? []),
+      `${low.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY`,
+    ];
+    for (const ev of envVars) {
+      if (seenEnv.has(ev)) continue;
+      seenEnv.add(ev);
+      const v = process.env[ev]?.trim();
+      if (v) return v;
+    }
   }
 
-  const fromAuth = readKeyFromAuthJson(provider.trim()) ?? readKeyFromAuthJson(p);
-  if (fromAuth) return fromAuth;
+  for (const alias of aliases) {
+    const fromAuth = readKeyFromAuthJson(alias);
+    if (fromAuth) return fromAuth;
+  }
 
-  const fromModels = readProviderFromModelsJson(provider.trim()).apiKey ?? readProviderFromModelsJson(p).apiKey;
-  if (fromModels) return fromModels;
+  for (const alias of aliases) {
+    const fromModels = readProviderFromModelsJson(alias).apiKey;
+    if (fromModels) return fromModels;
+  }
 
   return null;
 }
@@ -353,9 +451,12 @@ export function resolveProviderBaseUrl(provider: string, explicitUrl?: string): 
   const direct = trimOpt(explicitUrl);
   if (direct) return direct.replace(/\/+$/, '');
 
-  const p = provider.trim().toLowerCase();
+  const trimmed = provider.trim();
+  const p = trimmed.toLowerCase();
+  if (!p) return null;
+
   const fromModels =
-    readProviderFromModelsJson(provider.trim()).baseUrl ?? readProviderFromModelsJson(p).baseUrl;
+    readProviderFromModelsJson(trimmed).baseUrl ?? readProviderFromModelsJson(p).baseUrl;
   if (fromModels) return fromModels.replace(/\/+$/, '');
 
   const builtin = BUILTIN_OPENAI_COMPAT_BASE_URLS[p];
@@ -578,6 +679,7 @@ export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
     ...(activeSpaceId ? { activeSpaceId } : {}),
     embedding: {
       provider: embeddingProvider,
+      ...(trimOpt(eRec.apiProvider) ? { apiProvider: trimOpt(eRec.apiProvider) } : {}),
       modelId: trimOpt(eRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.embedding.modelId,
       ...(trimOpt(eRec.baseUrl) ? { baseUrl: trimOpt(eRec.baseUrl) } : {}),
       ...(trimOpt(eRec.apiKey) ? { apiKey: trimOpt(eRec.apiKey) } : {}),
@@ -596,6 +698,7 @@ export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
     },
     reranker: {
       provider: rerankerProvider,
+      ...(trimOpt(rRec.apiProvider) ? { apiProvider: trimOpt(rRec.apiProvider) } : {}),
       modelId: trimOpt(rRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.reranker.modelId,
       ...(trimOpt(rRec.baseUrl) ? { baseUrl: trimOpt(rRec.baseUrl) } : {}),
       ...(trimOpt(rRec.apiKey) ? { apiKey: trimOpt(rRec.apiKey) } : {}),
@@ -622,6 +725,9 @@ const MEMORY_PROVIDER_HINTS: Array<{ re: RegExp; provider: string }> = [
   { re: /mistral/i, provider: 'mistral' },
   { re: /moonshot/i, provider: 'moonshot' },
   { re: /bigmodel|z\.ai/i, provider: 'zai' },
+  { re: /jina\.ai/i, provider: 'jina' },
+  { re: /cohere/i, provider: 'cohere' },
+  { re: /11434|ollama/i, provider: 'ollama' },
   { re: /x\.ai/i, provider: 'xai' },
   { re: /groq/i, provider: 'groq' },
   { re: /together/i, provider: 'together' },
@@ -650,18 +756,34 @@ export function resolveMemoryEmbeddingApiKey(
   const direct = trimOpt(cfg?.apiKey);
   if (direct) return direct;
   if (cfg?.provider !== 'openai-compatible') return null;
-  const fromEnv = firstEnvValue([
+  const fromDedicatedEnv = firstEnvValue([
     'EDA_MEMORY_EMBEDDING_API_KEY',
     'MEMORY_EMBEDDING_API_KEY',
-    'OPENAI_API_KEY',
   ]);
-  if (fromEnv) return fromEnv;
-  const guessed = guessProviderFromBaseUrl(cfg?.baseUrl);
-  if (guessed) {
-    const key = resolveProviderApiKey(guessed);
+  if (fromDedicatedEnv) return fromDedicatedEnv;
+  const targetProvider = trimOpt(cfg?.apiProvider) ?? guessProviderFromBaseUrl(cfg?.baseUrl);
+  const targetLow = targetProvider?.toLowerCase();
+  if (targetLow === 'ollama') return null;
+  if (targetProvider && targetLow !== 'custom') {
+    const key = resolveProviderApiKey(targetProvider);
     if (key) return key;
+    if (targetLow !== 'openai') return null;
   }
+  const fromOpenAiEnv = firstEnvValue(['OPENAI_API_KEY']);
+  if (fromOpenAiEnv) return fromOpenAiEnv;
   return resolveProviderApiKey('openai');
+}
+export function resolveEmbeddingApiKey(cfg: PartsMemoryConfig['embedding']): string | null {
+  return resolveMemoryEmbeddingApiKey(cfg);
+}
+export function resolveEmbeddingBaseUrl(cfg: PartsMemoryConfig['embedding']): string | null {
+  const direct = trimOpt(cfg?.baseUrl);
+  if (direct) return direct.replace(/\/+$/, '');
+  const p = trimOpt(cfg?.apiProvider);
+  if (p && p.toLowerCase() !== 'custom') {
+    return resolveProviderBaseUrl(p);
+  }
+  return null;
 }
 export function resolveMemoryRerankerApiKey(cfg: PartsMemoryConfig['reranker']): string | null {
   const direct = trimOpt(cfg?.apiKey);
@@ -669,12 +791,27 @@ export function resolveMemoryRerankerApiKey(cfg: PartsMemoryConfig['reranker']):
   if (cfg?.provider !== 'rerank-api') return null;
   const fromEnv = firstEnvValue(['EDA_MEMORY_RERANKER_API_KEY', 'MEMORY_RERANKER_API_KEY']);
   if (fromEnv) return fromEnv;
-  const guessed = guessProviderFromBaseUrl(cfg?.baseUrl);
-  if (guessed) {
-    const key = resolveProviderApiKey(guessed);
+  const targetProvider = trimOpt(cfg?.apiProvider) ?? guessProviderFromBaseUrl(cfg?.baseUrl);
+  const targetLow = targetProvider?.toLowerCase();
+  if (targetLow === 'ollama') return null;
+  if (targetProvider && targetLow !== 'custom') {
+    const key = resolveProviderApiKey(targetProvider);
     if (key) return key;
+    if (targetLow !== 'openai') return null;
   }
   return resolveProviderApiKey('openai');
+}
+export function resolveRerankerApiKey(cfg: PartsMemoryConfig['reranker']): string | null {
+  return resolveMemoryRerankerApiKey(cfg);
+}
+export function resolveRerankerBaseUrl(cfg: PartsMemoryConfig['reranker']): string | null {
+  const direct = trimOpt(cfg?.baseUrl);
+  if (direct) return direct.replace(/\/+$/, '');
+  const p = trimOpt(cfg?.apiProvider);
+  if (p && p.toLowerCase() !== 'custom') {
+    return resolveProviderBaseUrl(p);
+  }
+  return null;
 }
 export function resolveMemorySummarizerApiKey(cfg: PartsMemoryConfig['summarizer']): string | null {
   const direct = trimOpt(cfg?.apiKey);
@@ -685,4 +822,23 @@ export function resolveMemorySummarizerApiKey(cfg: PartsMemoryConfig['summarizer
 }
 export function resolveMemorySummarizerBaseUrl(cfg: PartsMemoryConfig['summarizer']): string | null {
   return resolveProviderBaseUrl(trimOpt(cfg?.provider) ?? 'deepseek', cfg?.baseUrl);
+}
+export interface ResolvedSummarizerConfig {
+  enabled: boolean;
+  provider: string;
+  modelId: string;
+  baseUrl: string | null;
+  apiKey: string | null;
+}
+export function resolveSummarizerConfig(
+  cfg: PartsMemoryConfig['summarizer'],
+): ResolvedSummarizerConfig {
+  const provider = trimOpt(cfg?.provider) ?? 'deepseek';
+  return {
+    enabled: Boolean(cfg?.enabled),
+    provider,
+    modelId: trimOpt(cfg?.modelId) ?? '',
+    baseUrl: resolveMemorySummarizerBaseUrl(cfg),
+    apiKey: resolveMemorySummarizerApiKey(cfg),
+  };
 }

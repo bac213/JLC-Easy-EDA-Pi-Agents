@@ -1,20 +1,28 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
+  ChevronDown,
   Cpu,
   Database,
+  Download,
   Layers,
   Loader2,
   Play,
+  RefreshCw,
+  RotateCcw,
   Sparkles,
   Trash2,
+  Upload,
   Wrench,
+  X,
 } from "lucide-react";
+import type { PiModel } from "@/lib/control/types";
 import { ConfigPresetsBar, type ConfigPresetItem } from "./ConfigPresetsBar";
 import { useI18n } from "./I18nProvider";
+import { ModelPicker } from "./ModelPicker";
 import { SelectDropdown } from "./SelectDropdown";
 import { cn } from "@/lib/utils";
 
@@ -22,6 +30,7 @@ type EmbeddingProvider = "disabled" | "local-onnx" | "openai-compatible";
 type RerankerProvider = "disabled" | "local-onnx" | "rerank-api";
 type OnnxDevice = "auto" | "cpu" | "dml" | "cuda" | "coreml";
 type TrustLevel = "candidate" | "verified";
+type MemoryTarget = "embedding" | "reranker" | "summarizer";
 
 interface MemoryConfigView {
   enabled: boolean;
@@ -32,6 +41,7 @@ interface MemoryConfigView {
   activeSpaceId: string;
   embedding: {
     provider: EmbeddingProvider;
+    apiProvider: string;
     modelId: string;
     baseUrl: string;
     dimensions: number;
@@ -45,6 +55,7 @@ interface MemoryConfigView {
   };
   reranker: {
     provider: RerankerProvider;
+    apiProvider: string;
     modelId: string;
     baseUrl: string;
     hfEndpoint: string;
@@ -63,6 +74,33 @@ interface MemoryConfigView {
   };
 }
 
+interface InheritedInfo {
+  providers: Record<string, boolean>;
+  providerBaseUrls?: Record<string, string>;
+  embeddingProvider?: string | null;
+  embeddingProviderKey?: boolean;
+  rerankerProvider?: string | null;
+  rerankerProviderKey?: boolean;
+  summarizerProvider?: string;
+  summarizerProviderKey?: boolean;
+  siliconflowKey?: boolean;
+  openaiKey?: boolean;
+  openrouterKey?: boolean;
+  deepseekKey?: boolean;
+  zaiKey?: boolean;
+  mistralKey?: boolean;
+  jinaKey?: boolean;
+  cohereKey?: boolean;
+}
+
+interface RemoteModelOption {
+  id: string;
+  embedding?: boolean;
+  reranker?: boolean;
+  chat?: boolean;
+  recommended?: boolean;
+}
+
 interface MemorySpaceInfo {
   space_id: string;
   provider: string;
@@ -70,19 +108,39 @@ interface MemorySpaceInfo {
   dim: number;
   quant: string;
   vectors: number;
-  entity_vectors?: number;
+  part_vectors?: number;
   series_vectors?: number;
+  module_vectors?: number;
+  lesson_vectors?: number;
+  entity_vectors?: number;
   last_used_at: number;
   created_at: number;
 }
 
-interface CatalogReindexJobView {
+interface UnifiedReindexBreakdownItem {
+  total: number;
+  done: number;
+  embedded: number;
+  skipped: number;
+}
+
+interface UnifiedReindexJobView {
   status: "idle" | "running" | "done" | "error";
+  phase?: "idle" | "parts" | "modules" | "lessons" | "series" | "done";
   spaceId?: string;
   total: number;
   done: number;
   embedded: number;
   skipped: number;
+  breakdown?: {
+    part?: UnifiedReindexBreakdownItem;
+    module?: UnifiedReindexBreakdownItem;
+    lesson?: UnifiedReindexBreakdownItem;
+    part_series?: UnifiedReindexBreakdownItem;
+  };
+  seriesNote?: string;
+  startedAt?: number;
+  finishedAt?: number;
   elapsedMs?: number;
   error?: string;
 }
@@ -91,10 +149,16 @@ interface MemoryStatsView {
   memoryDir?: string;
   coreDbPath?: string;
   vectorDbPath?: string;
+  dbBytes?: number;
   coreDbBytes?: number;
   vectorDbBytes?: number;
   totalBytes?: number;
   totalParts?: number;
+  totalPrivateParts?: number;
+  totalCatalogParts?: number;
+  totalSeries?: number;
+  totalModules?: number;
+  totalLessons?: number;
   byTrust?: Record<string, number>;
   blacklisted?: number;
   spaces?: MemorySpaceInfo[];
@@ -107,7 +171,8 @@ interface MemoryStatsView {
   catalogPartsCount?: number;
   catalogSeriesCount?: number;
   missingCatalogSeriesForActiveSpace?: number;
-  catalogReindexJob?: CatalogReindexJobView;
+  unifiedReindexJob?: UnifiedReindexJobView;
+  catalogReindexJob?: UnifiedReindexJobView;
 }
 
 interface LocalModelsCached {
@@ -121,16 +186,58 @@ interface TestResult {
   message: string;
 }
 
+interface MergePackageResult {
+  ok: boolean;
+  filename?: string;
+  insertedParts?: number;
+  updatedParts?: number;
+  skippedParts?: number;
+  mergedPrivateParts?: number;
+  mergedFacts?: number;
+  mergedModules?: number;
+  mergedLessons?: number;
+  mergedSeries?: number;
+  mergedVectors?: number;
+  error?: string;
+}
+
+interface ExportPrivateResult {
+  ok: boolean;
+  path?: string;
+  filename?: string;
+  bytes?: number;
+  counts?: {
+    parts?: number;
+    attrs?: number;
+    facts?: number;
+    modules?: number;
+    lessons?: number;
+  };
+  data_base64?: string;
+  error?: string;
+}
+
+interface ServicePreset {
+  id: string;
+  zh: string;
+  en: string;
+  authProvider: string | null;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  defaultDim?: number;
+  modelPresets: readonly string[];
+}
+
 const EMBEDDING_PROVIDER_OPTIONS: ReadonlyArray<{ id: EmbeddingProvider; zh: string; en: string }> = [
-  { id: "disabled", zh: "关闭（仅关键词 FTS5 检索）", en: "Disabled (keyword FTS5 only)" },
+  { id: "disabled", zh: "关闭（Lite · 仅随包种子向量 + FTS5 检索）", en: "Disabled (Lite · seed vectors + FTS5)" },
   { id: "local-onnx", zh: "本地 ONNX（离线可用）", en: "Local ONNX (offline)" },
-  { id: "openai-compatible", zh: "外部 OpenAI 兼容（vLLM / 云端）", en: "OpenAI-compatible (vLLM / cloud)" },
+  { id: "openai-compatible", zh: "外部 OpenAI 兼容 API（云端 / vLLM / Ollama）", en: "External OpenAI-compatible API (cloud / vLLM / Ollama)" },
 ];
 
 const RERANKER_PROVIDER_OPTIONS: ReadonlyArray<{ id: RerankerProvider; zh: string; en: string }> = [
   { id: "disabled", zh: "关闭（按融合得分排序）", en: "Disabled (fusion score only)" },
   { id: "local-onnx", zh: "本地 ONNX 精排", en: "Local ONNX reranker" },
-  { id: "rerank-api", zh: "外部 Rerank API", en: "External rerank API" },
+  { id: "rerank-api", zh: "外部 Rerank API（云端 / vLLM）", en: "External Rerank API (cloud / vLLM)" },
 ];
 
 const ONNX_DEVICE_OPTIONS: ReadonlyArray<{ id: OnnxDevice; zh: string; en: string }> = [
@@ -141,13 +248,307 @@ const ONNX_DEVICE_OPTIONS: ReadonlyArray<{ id: OnnxDevice; zh: string; en: strin
   { id: "coreml", zh: "GPU · CoreML（macOS Apple Silicon）", en: "GPU · CoreML (macOS)" },
 ];
 
-const DIMENSION_OPTIONS = ["256", "512", "768", "custom"] as const;
+const LOCAL_ONNX_EMBEDDING_PRESETS: readonly string[] = [
+  "onnx-community/embeddinggemma-2-ONNX",
+  "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+  "Xenova/bge-m3",
+  "Xenova/bge-small-zh-v1.5",
+  "Xenova/multilingual-e5-small",
+];
+
+const LOCAL_ONNX_RERANKER_PRESETS: readonly string[] = [
+  "onnx-community/gte-multilingual-reranker-base",
+  "onnx-community/bge-reranker-v2-m3-ONNX",
+  "Xenova/bge-reranker-base",
+];
+
+const EMBEDDING_API_PRESETS: readonly ServicePreset[] = [
+  {
+    id: "siliconflow",
+    zh: "SiliconFlow（硅基流动）",
+    en: "SiliconFlow",
+    authProvider: "siliconflow",
+    defaultBaseUrl: "https://api.siliconflow.cn/v1",
+    defaultModel: "BAAI/bge-m3",
+    defaultDim: 1024,
+    modelPresets: [
+      "BAAI/bge-m3",
+      "Qwen/Qwen3-Embedding-4B",
+      "Qwen/Qwen3-Embedding-0.6B",
+      "BAAI/bge-large-zh-v1.5",
+      "Pro/BAAI/bge-m3",
+    ],
+  },
+  {
+    id: "openai",
+    zh: "OpenAI",
+    en: "OpenAI",
+    authProvider: "openai",
+    defaultBaseUrl: "https://api.openai.com/v1",
+    defaultModel: "text-embedding-3-small",
+    defaultDim: 512,
+    modelPresets: ["text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002"],
+  },
+  {
+    id: "openrouter",
+    zh: "OpenRouter",
+    en: "OpenRouter",
+    authProvider: "openrouter",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "openai/text-embedding-3-small",
+    defaultDim: 512,
+    modelPresets: [
+      "openai/text-embedding-3-small",
+      "openai/text-embedding-3-large",
+      "qwen/qwen3-embedding-8b",
+      "mistralai/mistral-embed-2312",
+    ],
+  },
+  {
+    id: "zai",
+    zh: "智谱 / Z.AI",
+    en: "Z.AI / Zhipu GLM",
+    authProvider: "zai",
+    defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    defaultModel: "embedding-3",
+    defaultDim: 512,
+    modelPresets: ["embedding-3", "embedding-2"],
+  },
+  {
+    id: "jina",
+    zh: "Jina AI",
+    en: "Jina AI",
+    authProvider: "jina",
+    defaultBaseUrl: "https://api.jina.ai/v1",
+    defaultModel: "jina-embeddings-v3",
+    defaultDim: 512,
+    modelPresets: ["jina-embeddings-v3", "jina-embeddings-v2-base-zh"],
+  },
+  {
+    id: "cohere",
+    zh: "Cohere",
+    en: "Cohere",
+    authProvider: "cohere",
+    defaultBaseUrl: "https://api.cohere.ai/compatibility/v1",
+    defaultModel: "embed-multilingual-v3.0",
+    defaultDim: 1024,
+    modelPresets: ["embed-multilingual-v3.0", "embed-v4.0"],
+  },
+  {
+    id: "ollama",
+    zh: "本地 vLLM / Ollama",
+    en: "Local vLLM / Ollama",
+    authProvider: null,
+    defaultBaseUrl: "http://127.0.0.1:8000/v1",
+    defaultModel: "Qwen/Qwen3-Embedding-4B",
+    defaultDim: 1024,
+    modelPresets: [
+      "Qwen/Qwen3-Embedding-4B",
+      "Qwen/Qwen3-Embedding-0.6B",
+      "BAAI/bge-m3",
+      "nomic-embed-text",
+      "bge-m3",
+    ],
+  },
+  {
+    id: "custom",
+    zh: "自定义 OpenAI 兼容",
+    en: "Custom OpenAI-compatible",
+    authProvider: null,
+    defaultBaseUrl: "",
+    defaultModel: "",
+    modelPresets: ["BAAI/bge-m3", "Qwen/Qwen3-Embedding-4B", "text-embedding-3-small"],
+  },
+];
+
+const RERANKER_API_PRESETS: readonly ServicePreset[] = [
+  {
+    id: "siliconflow",
+    zh: "SiliconFlow（硅基流动）",
+    en: "SiliconFlow",
+    authProvider: "siliconflow",
+    defaultBaseUrl: "https://api.siliconflow.cn/v1",
+    defaultModel: "BAAI/bge-reranker-v2-m3",
+    modelPresets: [
+      "BAAI/bge-reranker-v2-m3",
+      "Pro/BAAI/bge-reranker-v2-m3",
+      "netease-youdao/bce-reranker-base_v1",
+    ],
+  },
+  {
+    id: "jina",
+    zh: "Jina AI",
+    en: "Jina AI",
+    authProvider: "jina",
+    defaultBaseUrl: "https://api.jina.ai/v1",
+    defaultModel: "jina-reranker-v2-base-multilingual",
+    modelPresets: ["jina-reranker-v2-base-multilingual", "jina-reranker-v3"],
+  },
+  {
+    id: "cohere",
+    zh: "Cohere",
+    en: "Cohere",
+    authProvider: "cohere",
+    defaultBaseUrl: "https://api.cohere.com/v2",
+    defaultModel: "rerank-v3.5",
+    modelPresets: ["rerank-v3.5", "rerank-multilingual-v3.0"],
+  },
+  {
+    id: "zai",
+    zh: "智谱 / Z.AI",
+    en: "Z.AI / Zhipu",
+    authProvider: "zai",
+    defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    defaultModel: "rerank",
+    modelPresets: ["rerank"],
+  },
+  {
+    id: "openrouter",
+    zh: "OpenRouter",
+    en: "OpenRouter",
+    authProvider: "openrouter",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "BAAI/bge-reranker-v2-m3",
+    modelPresets: ["BAAI/bge-reranker-v2-m3"],
+  },
+  {
+    id: "ollama",
+    zh: "本地 vLLM / Ollama",
+    en: "Local vLLM / Ollama",
+    authProvider: null,
+    defaultBaseUrl: "http://127.0.0.1:8000/v1",
+    defaultModel: "BAAI/bge-reranker-v2-m3",
+    modelPresets: [
+      "BAAI/bge-reranker-v2-m3",
+      "Qwen/Qwen3-Reranker-0.6B",
+      "Alibaba-NLP/gte-multilingual-reranker-base",
+    ],
+  },
+  {
+    id: "custom",
+    zh: "自定义 Rerank API",
+    en: "Custom Rerank API",
+    authProvider: null,
+    defaultBaseUrl: "",
+    defaultModel: "",
+    modelPresets: ["BAAI/bge-reranker-v2-m3", "jina-reranker-v2-base-multilingual", "rerank-v3.5"],
+  },
+];
+
+const SUMMARIZER_PROVIDER_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  defaultModel: string;
+  defaultBaseUrl: string;
+}> = [
+  { id: "deepseek", label: "DeepSeek", defaultModel: "deepseek-chat", defaultBaseUrl: "https://api.deepseek.com/v1" },
+  { id: "openai", label: "OpenAI", defaultModel: "gpt-4o-mini", defaultBaseUrl: "https://api.openai.com/v1" },
+  { id: "openrouter", label: "OpenRouter", defaultModel: "deepseek/deepseek-chat", defaultBaseUrl: "https://openrouter.ai/api/v1" },
+  { id: "siliconflow", label: "SiliconFlow（硅基流动）", defaultModel: "Qwen/Qwen2.5-7B-Instruct", defaultBaseUrl: "https://api.siliconflow.cn/v1" },
+  { id: "zai", label: "Z.AI / 智谱 GLM", defaultModel: "glm-4-flash", defaultBaseUrl: "https://open.bigmodel.cn/api/paas/v4" },
+  { id: "zai-coding-cn", label: "智谱 Coding Plan (CN)", defaultModel: "glm-4.5-air", defaultBaseUrl: "https://open.bigmodel.cn/api/coding/paas/v4" },
+  { id: "mistral", label: "Mistral AI", defaultModel: "mistral-small-latest", defaultBaseUrl: "https://api.mistral.ai/v1" },
+  { id: "custom", label: "自定义 OpenAI 兼容", defaultModel: "", defaultBaseUrl: "" },
+];
+
+const DIMENSION_OPTIONS = ["256", "512", "768", "1024", "custom"] as const;
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return "0 KB";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function isLocalUrl(url?: string): boolean {
+  if (!url?.trim()) return false;
+  try {
+    const h = new URL(url.trim()).hostname.toLowerCase();
+    return (
+      h === "127.0.0.1" ||
+      h === "localhost" ||
+      h === "::1" ||
+      h === "[::1]" ||
+      h === "0.0.0.0" ||
+      h.startsWith("192.168.") ||
+      h.startsWith("10.")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function guessProviderFromUrl(url?: string): string | null {
+  const s = (url ?? "").trim();
+  if (!s) return null;
+  if (/siliconflow/i.test(s)) return "siliconflow";
+  if (/openrouter/i.test(s)) return "openrouter";
+  if (/deepseek/i.test(s)) return "deepseek";
+  if (/mistral/i.test(s)) return "mistral";
+  if (/bigmodel\.cn\/api\/coding/i.test(s)) return "zai-coding-cn";
+  if (/bigmodel|z\.ai/i.test(s)) return "zai";
+  if (/jina\.ai/i.test(s)) return "jina";
+  if (/cohere\.(?:com|ai)/i.test(s)) return "cohere";
+  if (/openai\.com/i.test(s)) return "openai";
+  if (isLocalUrl(s)) return "ollama";
+  return null;
+}
+
+function resolveServicePresetId(
+  apiProvider: string | undefined,
+  baseUrl: string | undefined,
+  presets: readonly ServicePreset[],
+): string {
+  const explicit = (apiProvider ?? "").trim().toLowerCase();
+  if (explicit && presets.some((p) => p.id === explicit)) return explicit;
+  const guessed = guessProviderFromUrl(baseUrl);
+  if (guessed) {
+    const normalized = guessed === "zai-coding-cn" ? "zai" : guessed;
+    if (presets.some((p) => p.id === normalized)) return normalized;
+  }
+  return "custom";
+}
+
+function hasInheritedForProvider(
+  inherited: InheritedInfo | null,
+  provider: string | null | undefined,
+): boolean {
+  if (!inherited || !provider) return false;
+  const p = provider.trim().toLowerCase();
+  if (!p || p === "custom" || p === "ollama" || p === "local" || p === "vllm") return false;
+  if (inherited.providers?.[provider] || inherited.providers?.[p]) return true;
+  if ((p === "zai" || p === "zhipu" || p === "zai-coding-cn") && inherited.zaiKey) return true;
+  return false;
+}
+
+function providerDisplayName(provider: string, isZh: boolean): string {
+  const p = provider.toLowerCase();
+  if (p === "siliconflow") return "SiliconFlow";
+  if (p === "openai") return "OpenAI";
+  if (p === "openrouter") return "OpenRouter";
+  if (p === "deepseek") return "DeepSeek";
+  if (p === "zai" || p === "zhipu" || p === "zai-coding-cn") return isZh ? "智谱 / Z.AI" : "Z.AI";
+  if (p === "mistral") return "Mistral";
+  if (p === "jina") return "Jina AI";
+  if (p === "cohere") return "Cohere";
+  return provider;
+}
+
+function triggerBase64Download(base64: string, filename: string): void {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function Switch({
@@ -181,6 +582,225 @@ function Switch({
   );
 }
 
+function ModelComboBox({
+  value,
+  onChange,
+  placeholder,
+  presets,
+  recommendedId,
+  remoteModels,
+  targetTag,
+  onFetch,
+  fetching,
+  open,
+  onToggleOpen,
+  filter,
+  onFilterChange,
+  isZh,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+  presets: readonly string[];
+  recommendedId?: string;
+  remoteModels?: RemoteModelOption[];
+  targetTag?: "embedding" | "reranker";
+  onFetch?: () => void;
+  fetching?: boolean;
+  open: boolean;
+  onToggleOpen: (next: boolean) => void;
+  filter: string;
+  onFilterChange: (next: string) => void;
+  isZh: boolean;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!containerRef.current?.contains(e.target as Node)) {
+        onToggleOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onToggleOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, onToggleOpen]);
+
+  const q = filter.trim().toLowerCase();
+  const filteredPresets = presets.filter((id) => (!q ? true : id.toLowerCase().includes(q)));
+  const filteredRemote = (remoteModels ?? []).filter(
+    (m) => !presets.includes(m.id) && (!q ? true : m.id.toLowerCase().includes(q)),
+  );
+
+  return (
+    <div ref={containerRef} className="relative">
+      <div className="flex items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-stretch overflow-hidden rounded-lg border border-line-strong/80 bg-panel transition focus-within:border-accent/60 focus-within:ring-2 focus-within:ring-accent/15">
+          <input
+            type="text"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={placeholder}
+            className="min-w-0 flex-1 bg-transparent px-2.5 py-1.5 text-[12.5px] text-fg placeholder:text-fg-faint focus:outline-none"
+          />
+          <button
+            type="button"
+            aria-label={isZh ? "展开模型预设列表" : "Toggle model presets"}
+            aria-expanded={open}
+            onClick={() => onToggleOpen(!open)}
+            className={cn(
+              "flex shrink-0 items-center justify-center border-l border-line/70 px-2.5 text-fg-muted transition hover:bg-raised hover:text-fg",
+              open && "bg-raised text-fg",
+            )}
+          >
+            <ChevronDown
+              size={14}
+              className={cn("transition-transform duration-150", open && "rotate-180 text-accent")}
+            />
+          </button>
+        </div>
+        {onFetch && (
+          <button
+            type="button"
+            onClick={onFetch}
+            disabled={fetching}
+            title={isZh ? "从当前接口拉取可用模型列表" : "Fetch available models"}
+            className="btn-press flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-line-strong/80 bg-panel px-2.5 py-1.5 text-[11.5px] font-medium text-fg-secondary transition hover:bg-raised hover:text-fg disabled:opacity-50"
+          >
+            {fetching ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+            {isZh ? "获取模型" : "Fetch"}
+          </button>
+        )}
+      </div>
+
+      {open && (
+        <div className="panel-pop glass-popover absolute left-0 right-0 top-full z-40 mt-1.5 overflow-hidden rounded-xl border border-line-strong/80 p-2 shadow-lg">
+          <div className="mb-1.5 flex items-center gap-1.5">
+            <input
+              type="text"
+              value={filter}
+              onChange={(e) => onFilterChange(e.target.value)}
+              placeholder={isZh ? "筛选模型 ID..." : "Filter model IDs..."}
+              className="w-full rounded-lg border border-line bg-app/60 px-2.5 py-1 text-[11.5px] text-fg placeholder:text-fg-faint focus:border-accent/60 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => onToggleOpen(false)}
+              className="rounded-lg p-1 text-fg-muted transition hover:bg-raised hover:text-fg"
+            >
+              <X size={13} />
+            </button>
+          </div>
+
+          <div className="max-h-56 space-y-2 overflow-y-auto pr-0.5">
+            {filteredPresets.length > 0 && (
+              <div>
+                <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-fg-faint">
+                  {isZh ? "常用预设" : "Presets"}
+                </div>
+                <div className="space-y-0.5">
+                  {filteredPresets.map((id) => {
+                    const selected = value === id;
+                    const isRec = recommendedId === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          onChange(id);
+                          onToggleOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left font-mono text-[12px] transition hover:bg-raised",
+                          selected ? "bg-accent/14 text-accent" : "text-fg",
+                        )}
+                      >
+                        <span className="truncate">{id}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {isRec && (
+                            <span className="rounded border border-warning/25 bg-warning/12 px-1.5 py-px font-sans text-[10px] text-warning">
+                              {isZh ? "推荐" : "Rec"}
+                            </span>
+                          )}
+                          {selected && <Check size={13} className="text-success" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {filteredRemote.length > 0 && (
+              <div>
+                <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-fg-faint">
+                  {isZh
+                    ? `接口返回模型（${filteredRemote.length}）`
+                    : `Remote Models (${filteredRemote.length})`}
+                </div>
+                <div className="space-y-0.5">
+                  {filteredRemote.slice(0, 80).map((m) => {
+                    const selected = value === m.id;
+                    const badge =
+                      targetTag === "embedding" && m.embedding
+                        ? "Embedding"
+                        : targetTag === "reranker" && m.reranker
+                          ? "Rerank"
+                          : null;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          onChange(m.id);
+                          onToggleOpen(false);
+                        }}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left font-mono text-[11.5px] transition hover:bg-raised",
+                          selected ? "bg-accent/14 text-accent" : "text-fg-secondary",
+                        )}
+                      >
+                        <span className="truncate">{m.id}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {badge && (
+                            <span className="rounded border border-accent/25 bg-accent/12 px-1.5 py-px font-sans text-[10px] text-accent">
+                              {badge}
+                            </span>
+                          )}
+                          {selected && <Check size={13} className="text-success" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {onFetch && (remoteModels?.length ?? 0) === 0 && (
+              <button
+                type="button"
+                onClick={onFetch}
+                disabled={fetching}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-line-strong/80 px-2.5 py-1.5 text-[11.5px] text-fg-muted transition hover:bg-raised hover:text-fg disabled:opacity-50"
+              >
+                {fetching ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                {isZh ? "从当前接口拉取全部可用模型" : "Fetch all models from API"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function PartsMemorySettingsSection({
   onFeedback,
   onOpenLibrary,
@@ -195,6 +815,7 @@ export function PartsMemorySettingsSection({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [config, setConfig] = useState<MemoryConfigView | null>(null);
+  const [inherited, setInherited] = useState<InheritedInfo | null>(null);
   const [presets, setPresets] = useState<ConfigPresetItem[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [localModelsCached, setLocalModelsCached] = useState<LocalModelsCached>({
@@ -206,20 +827,80 @@ export function PartsMemorySettingsSection({
   const [daemonOnline, setDaemonOnline] = useState(false);
   const [configPath, setConfigPath] = useState("");
 
+  // Configured Pi models (shared with ModelPicker for Summarizer)
+  const [configuredModels, setConfiguredModels] = useState<PiModel[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [summarizerAdvancedOpen, setSummarizerAdvancedOpen] = useState(false);
+
   // Draft input fields for secrets (empty = keep existing)
   const [embeddingKeyInput, setEmbeddingKeyInput] = useState("");
   const [rerankerKeyInput, setRerankerKeyInput] = useState("");
   const [summarizerKeyInput, setSummarizerKeyInput] = useState("");
 
-  const [testing, setTesting] = useState<"embedding" | "reranker" | null>(null);
-  const [testResults, setTestResults] = useState<Partial<Record<"embedding" | "reranker", TestResult>>>({});
+  // Test & remote model fetching states
+  const [testing, setTesting] = useState<MemoryTarget | null>(null);
+  const [testResults, setTestResults] = useState<Partial<Record<MemoryTarget, TestResult>>>({});
+  const [fetchingModels, setFetchingModels] = useState<MemoryTarget | null>(null);
+  const [fetchedModels, setFetchedModels] = useState<
+    Partial<Record<MemoryTarget, RemoteModelOption[]>>
+  >({});
+  const [modelFilter, setModelFilter] = useState<Record<MemoryTarget, string>>({
+    embedding: "",
+    reranker: "",
+    summarizer: "",
+  });
+  const [pickerOpen, setPickerOpen] = useState<MemoryTarget | null>(null);
+
+  // Maintenance & package states
   const [maintaining, setMaintaining] = useState<string | null>(null);
+  const [reindexMenuOpen, setReindexMenuOpen] = useState(false);
+  const reindexMenuRef = useRef<HTMLDivElement>(null);
+  const mergeFileInputRef = useRef<HTMLInputElement>(null);
+  const [mergeResult, setMergeResult] = useState<MergePackageResult | null>(null);
+  const [exportResult, setExportResult] = useState<ExportPrivateResult | null>(null);
   const [customDim, setCustomDim] = useState(false);
+
+  useEffect(() => {
+    if (!reindexMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!reindexMenuRef.current?.contains(e.target as Node)) {
+        setReindexMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setReindexMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [reindexMenuOpen]);
+
+  const loadConfiguredModels = useCallback(async () => {
+    setModelsLoading(true);
+    try {
+      const res = await fetch("/api/settings/agent-models", { cache: "no-store" });
+      if (!res.ok) return;
+      const raw = (await res.json()) as {
+        data?: { availableModels?: PiModel[] };
+        availableModels?: PiModel[];
+      };
+      const list = raw.data?.availableModels ?? raw.availableModels ?? [];
+      setConfiguredModels(list);
+    } catch {
+      // non-fatal
+    } finally {
+      setModelsLoading(false);
+    }
+  }, []);
 
   const applyServerView = useCallback((raw: unknown) => {
     const wrapped = raw as {
       data?: {
         config?: MemoryConfigView;
+        inherited?: InheritedInfo;
         presets?: ConfigPresetItem[];
         activePresetId?: string | null;
         localModelsCached?: LocalModelsCached;
@@ -228,6 +909,7 @@ export function PartsMemorySettingsSection({
         configPath?: string;
       };
       config?: MemoryConfigView;
+      inherited?: InheritedInfo;
       presets?: ConfigPresetItem[];
       activePresetId?: string | null;
       localModelsCached?: LocalModelsCached;
@@ -238,8 +920,9 @@ export function PartsMemorySettingsSection({
     const payload = wrapped.data ?? wrapped;
     if (payload.config) {
       setConfig(payload.config);
-      setCustomDim(![256, 512, 768].includes(payload.config.embedding.dimensions));
+      setCustomDim(![256, 512, 768, 1024].includes(payload.config.embedding.dimensions));
     }
+    if (payload.inherited) setInherited(payload.inherited);
     if (payload.presets) setPresets(payload.presets);
     if ("activePresetId" in payload) setActivePresetId(payload.activePresetId ?? null);
     if (payload.localModelsCached) setLocalModelsCached(payload.localModelsCached);
@@ -270,22 +953,34 @@ export function PartsMemorySettingsSection({
 
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadConfiguredModels();
+  }, [load, loadConfiguredModels]);
 
-  // Tier 3 从本地 SQL 重建系列向量进行中时，每 1.5s 轮询进度条
+  const activeReindexJob = stats?.unifiedReindexJob ?? stats?.catalogReindexJob ?? null;
+
+  // Poll unified reindex live progress every 1.2s while running; auto-reload when finished to reflect new activeSpaceId
   useEffect(() => {
-    if (stats?.catalogReindexJob?.status !== "running") return;
+    if (activeReindexJob?.status !== "running") return;
+    const isUnified = Boolean(stats?.unifiedReindexJob);
     const timer = setInterval(() => {
       void (async () => {
         try {
           const res = await fetch(`/api/memory/actions`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: "catalog_reindex_status" }),
+            body: JSON.stringify({
+              action: isUnified ? "unified_reindex_status" : "catalog_reindex_status",
+            }),
           });
-          const data = (await res.json().catch(() => ({}))) as { job?: CatalogReindexJobView };
+          const data = (await res.json().catch(() => ({}))) as { job?: UnifiedReindexJobView };
           if (data.job) {
-            setStats((prev) => (prev ? { ...prev, catalogReindexJob: data.job } : prev));
+            setStats((prev) =>
+              prev
+                ? isUnified
+                  ? { ...prev, unifiedReindexJob: data.job }
+                  : { ...prev, catalogReindexJob: data.job }
+                : prev,
+            );
             if (data.job.status !== "running") {
               await load();
             }
@@ -294,9 +989,24 @@ export function PartsMemorySettingsSection({
           // ignore transient poll errors
         }
       })();
-    }, 1500);
+    }, 1200);
     return () => clearInterval(timer);
-  }, [stats?.catalogReindexJob?.status, load]);
+  }, [activeReindexJob?.status, stats?.unifiedReindexJob, load]);
+
+  const matchedSummarizerModel = useMemo<PiModel | null>(() => {
+    if (!config?.summarizer.modelId) return null;
+    const found = configuredModels.find(
+      (m) =>
+        m.id === config.summarizer.modelId &&
+        (!config.summarizer.provider || m.provider === config.summarizer.provider),
+    );
+    if (found) return found;
+    return {
+      id: config.summarizer.modelId,
+      name: `${config.summarizer.provider ? `${config.summarizer.provider} / ` : ""}${config.summarizer.modelId}`,
+      provider: config.summarizer.provider,
+    };
+  }, [config?.summarizer.modelId, config?.summarizer.provider, configuredModels]);
 
   const buildUpdatePayload = (
     patch?: Partial<{
@@ -317,6 +1027,7 @@ export function PartsMemorySettingsSection({
       activeSpaceId: patch && "activeSpaceId" in patch ? patch.activeSpaceId : config.activeSpaceId,
       embedding: {
         provider: config.embedding.provider,
+        apiProvider: config.embedding.apiProvider,
         modelId: config.embedding.modelId,
         baseUrl: config.embedding.baseUrl,
         dimensions: config.embedding.dimensions,
@@ -330,6 +1041,7 @@ export function PartsMemorySettingsSection({
       },
       reranker: {
         provider: config.reranker.provider,
+        apiProvider: config.reranker.apiProvider,
         modelId: config.reranker.modelId,
         baseUrl: config.reranker.baseUrl,
         hfEndpoint: config.reranker.hfEndpoint,
@@ -416,7 +1128,89 @@ export function PartsMemorySettingsSection({
     }
   };
 
-  const runTest = async (kind: "embedding" | "reranker") => {
+  const fetchRemoteModels = async (target: MemoryTarget) => {
+    if (!config) return;
+    setFetchingModels(target);
+    try {
+      const apiProvider =
+        target === "embedding"
+          ? resolveServicePresetId(config.embedding.apiProvider, config.embedding.baseUrl, EMBEDDING_API_PRESETS)
+          : target === "reranker"
+            ? resolveServicePresetId(config.reranker.apiProvider, config.reranker.baseUrl, RERANKER_API_PRESETS)
+            : config.summarizer.provider;
+      const baseUrl =
+        target === "embedding"
+          ? config.embedding.baseUrl
+          : target === "reranker"
+            ? config.reranker.baseUrl
+            : config.summarizer.baseUrl;
+      const apiKey =
+        target === "embedding"
+          ? embeddingKeyInput.trim()
+          : target === "reranker"
+            ? rerankerKeyInput.trim()
+            : summarizerKeyInput.trim();
+
+      const res = await fetch(`/api/settings/memory`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "fetch_models",
+          target,
+          provider: apiProvider,
+          apiProvider,
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+        }),
+      });
+      const raw = (await res.json()) as {
+        data?: {
+          ok?: boolean;
+          elapsedMs?: number;
+          total?: number;
+          models?: RemoteModelOption[];
+          error?: string;
+        };
+        ok?: boolean;
+        elapsedMs?: number;
+        total?: number;
+        models?: RemoteModelOption[];
+        error?: string;
+      };
+      const data = raw.data ?? raw;
+      if (data.ok && Array.isArray(data.models)) {
+        setFetchedModels((prev) => ({ ...prev, [target]: data.models }));
+        setModelFilter((prev) => ({ ...prev, [target]: "" }));
+        setPickerOpen(target);
+        setTestResults((prev) => ({
+          ...prev,
+          [target]: {
+            ok: true,
+            message: isZh
+              ? `已获取 ${data.models!.length} 个可用模型（${data.elapsedMs ?? 0} ms），点击即可填入`
+              : `Fetched ${data.models!.length} models (${data.elapsedMs ?? 0} ms)`,
+          },
+        }));
+      } else {
+        setTestResults((prev) => ({
+          ...prev,
+          [target]: {
+            ok: false,
+            message: data.error || (isZh ? "获取模型列表失败" : "Failed to fetch models"),
+          },
+        }));
+      }
+    } catch (e) {
+      setTestResults((prev) => ({
+        ...prev,
+        [target]: { ok: false, message: e instanceof Error ? e.message : String(e) },
+      }));
+    } finally {
+      setFetchingModels(null);
+    }
+  };
+
+  const runTest = async (kind: MemoryTarget) => {
     if (!config) return;
     setTesting(kind);
     try {
@@ -426,15 +1220,21 @@ export function PartsMemorySettingsSection({
               ...config.embedding,
               ...(embeddingKeyInput.trim() ? { apiKey: embeddingKeyInput.trim() } : {}),
             }
-          : {
-              ...config.reranker,
-              ...(rerankerKeyInput.trim() ? { apiKey: rerankerKeyInput.trim() } : {}),
-            };
+          : kind === "reranker"
+            ? {
+                ...config.reranker,
+                ...(rerankerKeyInput.trim() ? { apiKey: rerankerKeyInput.trim() } : {}),
+              }
+            : {
+                ...config.summarizer,
+                ...(summarizerKeyInput.trim() ? { apiKey: summarizerKeyInput.trim() } : {}),
+              };
       const res = await fetch(`/api/settings/memory`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: kind === "embedding" ? "test_embedding" : "test_reranker",
+          action: "test",
+          target: kind,
           [kind]: current,
         }),
       });
@@ -443,20 +1243,30 @@ export function PartsMemorySettingsSection({
           ok?: boolean;
           latencyMs?: number;
           detectedDim?: number;
+          model?: string;
+          detail?: string;
           error?: string;
-          daemonOffline?: boolean;
         };
         ok?: boolean;
         latencyMs?: number;
         detectedDim?: number;
+        model?: string;
+        detail?: string;
         error?: string;
-        daemonOffline?: boolean;
       };
       const payload = raw.data ?? raw;
+      const extra =
+        payload.detectedDim
+          ? isZh
+            ? ` · 探测维度 ${payload.detectedDim}`
+            : ` · dim ${payload.detectedDim}`
+          : payload.detail || payload.model
+            ? ` · ${payload.detail || payload.model}`
+            : "";
       const message = payload.ok
         ? isZh
-          ? `成功 · ${payload.latencyMs ?? 0} ms${payload.detectedDim ? ` · 探测维度 ${payload.detectedDim}` : ""}`
-          : `OK · ${payload.latencyMs ?? 0} ms${payload.detectedDim ? ` · dim ${payload.detectedDim}` : ""}`
+          ? `连通正常 · ${payload.latencyMs ?? 0} ms${extra}`
+          : `OK · ${payload.latencyMs ?? 0} ms${extra}`
         : payload.error || (isZh ? "测试失败" : "Test failed");
       setTestResults((prev) => ({ ...prev, [kind]: { ok: Boolean(payload.ok), message } }));
     } catch (e) {
@@ -470,12 +1280,13 @@ export function PartsMemorySettingsSection({
   };
 
   const runMaintenance = async (
-    action: "reindex" | "compact" | "prune_spaces" | "catalog_reindex" | "catalog_reindex_force",
+    action: "unified_reindex" | "unified_reindex_force" | "compact" | "prune_spaces" | "restore_seed",
   ) => {
     setMaintaining(action);
+    setReindexMenuOpen(false);
     try {
-      // 从本地 SQL 生成/重建向量前先自动保存当前表单配置，防止改完模型/GPU/维度忘点保存导致还是老配置
-      if (action === "catalog_reindex" || action === "catalog_reindex_force") {
+      // Save unsaved form config before unified reindex so the newly picked model/dim/device is used immediately
+      if (action === "unified_reindex" || action === "unified_reindex_force") {
         const body = buildUpdatePayload();
         if (body) {
           const saveRes = await fetch(`/api/settings/memory`, {
@@ -488,48 +1299,113 @@ export function PartsMemorySettingsSection({
           }
         }
       }
-      const apiAction = action === "catalog_reindex_force" ? "catalog_reindex" : action;
+      const apiAction = action === "unified_reindex_force" ? "unified_reindex" : action;
       const res = await fetch(`/api/memory/actions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: apiAction,
           maxSpaces: config?.maxVectorSpaces,
-          ...(apiAction === "catalog_reindex"
-            ? { rebuildSeries: true, force: action === "catalog_reindex_force" }
+          ...(apiAction === "unified_reindex"
+            ? { rebuildSeries: true, force: action === "unified_reindex_force" }
             : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
-        daemonOffline?: boolean;
         error?: string;
-        job?: CatalogReindexJobView;
+        job?: UnifiedReindexJobView;
+        importedVectors?: number;
+        importedRefs?: number;
       };
       if (data.ok) {
-        onFeedback?.(
-          apiAction === "catalog_reindex"
-            ? isZh
-              ? `已启动本地 SQL 系列向量${action === "catalog_reindex_force" ? "全量重算" : "增量生成"}（共 ${data.job?.total ?? 0} 个系列）`
-              : `Catalog series ${action === "catalog_reindex_force" ? "full rebuild" : "reindex"} started (${data.job?.total ?? 0} series)`
-            : action === "reindex"
-              ? isZh
-                ? "已触发重建私有物料缺失向量"
-                : "Reindex started"
-              : action === "compact"
-                ? isZh
-                  ? "数据库已压缩整理"
-                  : "Database compacted"
-                : isZh
-                  ? "闲置向量空间已清理"
-                  : "Idle vector spaces pruned",
-        );
+        if (apiAction === "unified_reindex") {
+          onFeedback?.(
+            isZh
+              ? `已启动统一向量空间${action === "unified_reindex_force" ? "全量重算" : "增量同步"}（共 ${data.job?.total ?? 0} 条实体）`
+              : `Unified vector ${action === "unified_reindex_force" ? "full rebuild" : "sync"} started (${data.job?.total ?? 0} entities)`,
+          );
+        } else if (action === "restore_seed") {
+          onFeedback?.(
+            isZh
+              ? `已恢复默认种子向量（导入 ${data.importedVectors ?? 0} 条向量 · ${data.importedRefs ?? 0} 条系列指针）`
+              : `Seed vectors restored (${data.importedVectors ?? 0} vectors, ${data.importedRefs ?? 0} refs)`,
+          );
+        } else if (action === "compact") {
+          onFeedback?.(isZh ? "数据库已压缩整理" : "Database compacted");
+        } else {
+          onFeedback?.(isZh ? "闲置向量空间已清理" : "Idle vector spaces pruned");
+        }
       } else {
         onFeedback?.(data.job?.error || data.error || (isZh ? "操作失败" : "Action failed"));
       }
       await load();
     } catch (e) {
       onFeedback?.(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMaintaining(null);
+    }
+  };
+
+  const handleMergePackageFile = async (file: File) => {
+    setMaintaining("merge_package");
+    setMergeResult(null);
+    try {
+      const form = new FormData();
+      form.append("action", "merge_package");
+      form.append("file", file, file.name);
+      const res = await fetch(`/api/memory/actions`, {
+        method: "POST",
+        body: form,
+      });
+      const data = (await res.json().catch(() => ({}))) as MergePackageResult;
+      setMergeResult({ ...data, filename: file.name });
+      if (data.ok) {
+        onFeedback?.(
+          isZh
+            ? `合并「${file.name}」完成：新增 ${data.insertedParts ?? 0} · 更新 ${data.updatedParts ?? 0} · 跳过 ${data.skippedParts ?? 0} · 保留私有 ${data.mergedPrivateParts ?? 0}`
+            : `Merged "${file.name}": +${data.insertedParts ?? 0} new, ${data.updatedParts ?? 0} updated, ${data.skippedParts ?? 0} skipped`,
+        );
+        await load();
+      } else {
+        onFeedback?.(data.error || (isZh ? "合并参数包失败" : "Package merge failed"));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setMergeResult({ ok: false, filename: file.name, error: msg });
+      onFeedback?.(msg);
+    } finally {
+      setMaintaining(null);
+      if (mergeFileInputRef.current) mergeFileInputRef.current.value = "";
+    }
+  };
+
+  const handleExportPrivate = async () => {
+    setMaintaining("export_private");
+    setExportResult(null);
+    try {
+      const res = await fetch(`/api/memory/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "export_private", format: "json" }),
+      });
+      const data = (await res.json().catch(() => ({}))) as ExportPrivateResult;
+      setExportResult(data);
+      if (data.ok && data.data_base64) {
+        const filename = data.filename || `parts-private-backup-${new Date().toISOString().slice(0, 10)}.db`;
+        triggerBase64Download(data.data_base64, filename);
+        onFeedback?.(
+          isZh
+            ? `已导出私有资产备份 ${filename}（${formatBytes(data.bytes)}）`
+            : `Exported private backup ${filename} (${formatBytes(data.bytes)})`,
+        );
+      } else {
+        onFeedback?.(data.error || (isZh ? "导出私有资产失败" : "Private export failed"));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setExportResult({ ok: false, error: msg });
+      onFeedback?.(msg);
     } finally {
       setMaintaining(null);
     }
@@ -568,22 +1444,31 @@ export function PartsMemorySettingsSection({
       });
       setCustomDim(false);
     } else {
+      const preferSiliconFlow = Boolean(inherited?.siliconflowKey) && !config.embedding.baseUrl;
       setConfig({
         ...config,
         embedding: {
           ...config.embedding,
           provider: "openai-compatible",
-          baseUrl: config.embedding.baseUrl || "http://127.0.0.1:8000/v1",
+          apiProvider: preferSiliconFlow ? "siliconflow" : config.embedding.apiProvider || "ollama",
+          baseUrl:
+            config.embedding.baseUrl ||
+            (preferSiliconFlow ? "https://api.siliconflow.cn/v1" : "http://127.0.0.1:8000/v1"),
           modelId:
             config.embedding.provider === "openai-compatible" && config.embedding.modelId
               ? config.embedding.modelId
-              : "Qwen/Qwen3-Embedding-4B",
-          quantization: "fp16",
+              : preferSiliconFlow
+                ? "BAAI/bge-m3"
+                : "Qwen/Qwen3-Embedding-4B",
+          quantization: "int8",
         },
         reranker: {
           ...config.reranker,
           provider: "rerank-api",
-          baseUrl: config.reranker.baseUrl || "http://127.0.0.1:8000/v1",
+          apiProvider: preferSiliconFlow ? "siliconflow" : config.reranker.apiProvider || "ollama",
+          baseUrl:
+            config.reranker.baseUrl ||
+            (preferSiliconFlow ? "https://api.siliconflow.cn/v1" : "http://127.0.0.1:8000/v1"),
           modelId:
             config.reranker.provider === "rerank-api" && config.reranker.modelId
               ? config.reranker.modelId
@@ -630,27 +1515,82 @@ export function PartsMemorySettingsSection({
   const actionBtnCls =
     "btn-press flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-line-strong/80 bg-panel px-2.5 py-1 text-[11.5px] font-medium text-fg-secondary transition hover:bg-raised hover:text-fg disabled:opacity-50";
 
+  // Derived service presets & inherited key indicators for external API modes
+  const embPresetId = resolveServicePresetId(
+    config.embedding.apiProvider,
+    config.embedding.baseUrl,
+    EMBEDDING_API_PRESETS,
+  );
+  const embPreset =
+    EMBEDDING_API_PRESETS.find((p) => p.id === embPresetId) ?? EMBEDDING_API_PRESETS[EMBEDDING_API_PRESETS.length - 1]!;
+  const embAuthProvider =
+    embPreset.authProvider ?? guessProviderFromUrl(config.embedding.baseUrl);
+  const embInheritsKey =
+    !config.embedding.hasApiKey && hasInheritedForProvider(inherited, embAuthProvider);
+  const embIsLocal = isLocalUrl(config.embedding.baseUrl) || embPresetId === "ollama";
+
+  const rerPresetId = resolveServicePresetId(
+    config.reranker.apiProvider,
+    config.reranker.baseUrl,
+    RERANKER_API_PRESETS,
+  );
+  const rerPreset =
+    RERANKER_API_PRESETS.find((p) => p.id === rerPresetId) ?? RERANKER_API_PRESETS[RERANKER_API_PRESETS.length - 1]!;
+  const rerAuthProvider =
+    rerPreset.authProvider ?? guessProviderFromUrl(config.reranker.baseUrl);
+  const rerInheritsKey =
+    !config.reranker.hasApiKey && hasInheritedForProvider(inherited, rerAuthProvider);
+  const rerIsLocal = isLocalUrl(config.reranker.baseUrl) || rerPresetId === "ollama";
+
+  const sumInheritsKey =
+    !config.summarizer.hasApiKey && hasInheritedForProvider(inherited, config.summarizer.provider);
+  const sumIsLocal = isLocalUrl(config.summarizer.baseUrl);
+
+  const totalCatalogParts = stats?.totalCatalogParts ?? stats?.catalogPartsCount ?? 0;
+  const totalPrivateParts = stats?.totalPrivateParts ?? stats?.totalParts ?? 0;
+  const totalSeries = stats?.totalSeries ?? stats?.catalogSeriesCount ?? 0;
+  const totalModules = stats?.totalModules ?? 0;
+  const totalLessons = stats?.totalLessons ?? 0;
+  const phaseLabel = (phase?: string): string => {
+    switch (phase) {
+      case "parts":
+        return isZh ? "私有料" : "Private parts";
+      case "modules":
+        return isZh ? "模组" : "Modules";
+      case "lessons":
+        return isZh ? "经验卡" : "Lessons";
+      case "series":
+        return isZh ? "系列" : "Series";
+      case "done":
+        return isZh ? "全部完成" : "Done";
+      default:
+        return isZh ? "同步中" : "Syncing";
+    }
+  };
+
   return (
     <div className="space-y-4">
       <ConfigPresetsBar
         title={isZh ? "物料记忆与混合 RAG" : "Parts Memory & Hybrid RAG"}
         description={
           isZh
-            ? "配置保存在 pi-home/tools-config.json 的 memory 段，daemon 实时热读取。向量与精排模型可完全离线，也可外接 vLLM。"
-            : "Stored in the memory section of pi-home/tools-config.json and hot-reloaded by the daemon. Embeddings and reranking can run fully offline or against vLLM."
+            ? "配置保存在 pi-home/tools-config.json 的 memory 段，daemon 实时热读取。外部 API Key 留空时自动复用「模型」页中对应提供商的密钥。"
+            : "Stored in the memory section of pi-home/tools-config.json and hot-reloaded by daemon. Blank API keys automatically inherit from configured provider credentials."
         }
         isZh={isZh}
         saving={saving}
         onSave={() => saveConfig()}
-        onRefresh={load}
-        refreshing={loading}
+        onRefresh={async () => {
+          await Promise.all([load(), loadConfiguredModels()]);
+        }}
+        refreshing={loading || modelsLoading}
         presets={presets}
         activePresetId={activePresetId}
         onApplyPreset={handleApplyPreset}
         onSavePreset={handleSavePreset}
         onDeletePreset={handleDeletePreset}
-        placeholderZh="输入方案名，如 本地离线 / vLLM 语义"
-        placeholderEn="Profile name, e.g. Local offline / vLLM"
+        placeholderZh="输入方案名，如 本地离线 / SiliconFlow 语义"
+        placeholderEn="Profile name, e.g. Local offline / SiliconFlow"
       />
 
       {/* THREE-TIER QUICK TEMPLATES */}
@@ -665,21 +1605,21 @@ export function PartsMemorySettingsSection({
             onClick={() => applyTemplate("lite")}
             className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2.5 py-1 text-[11.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
           >
-            {isZh ? "Lite 轻装（随包种子向量 + 重排）" : "Tier 1 · Lite (Seed vectors + Rerank)"}
+            {isZh ? "Lite 零模型（随包种子向量 + 重排）" : "Tier 1 · Lite (Seed vectors + Rerank)"}
           </button>
           <button
             type="button"
             onClick={() => applyTemplate("standard")}
             className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2.5 py-1 text-[11.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
           >
-            {isZh ? "Standard 默认（Gemma2 + 重排）" : "Tier 2 · Standard (Gemma2 + Rerank)"}
+            {isZh ? "Standard 本地 ONNX（Gemma2 + 重排）" : "Tier 2 · Standard (Local ONNX + Rerank)"}
           </button>
           <button
             type="button"
             onClick={() => applyTemplate("pro")}
             className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2.5 py-1 text-[11.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
           >
-            {isZh ? "Pro 自建（外接 Embedding + 自建 SQL 向量）" : "Tier 3 · Pro (External API + Custom SQL)"}
+            {isZh ? "Pro 外部 API（云端 / vLLM 语义 + 重排）" : "Tier 3 · Pro (External API + Rerank)"}
           </button>
         </div>
       </div>
@@ -696,8 +1636,8 @@ export function PartsMemorySettingsSection({
             </div>
             <div className="text-[11.5px] text-fg-muted">
               {isZh
-                ? "控制选型交付时如何把常用料沉淀进 SQLite 物料库"
-                : "How finalized selections are ingested into the SQLite parts library"}
+                ? "控制选型交付时如何把常用料沉淀进统一 SQLite 物料库"
+                : "How finalized selections are ingested into the unified SQLite parts library"}
             </div>
           </div>
         </div>
@@ -805,8 +1745,8 @@ export function PartsMemorySettingsSection({
               </div>
               <div className="text-[11.5px] text-fg-muted">
                 {isZh
-                  ? "向量召回与关键词 FTS5 融合排序；关闭时退化为纯关键词检索"
-                  : "Vector recall fused with keyword FTS5; disabling falls back to keyword-only"}
+                  ? "向量召回与关键词 FTS5 融合排序；关闭时退化为随包种子向量 + 关键词检索"
+                  : "Vector recall fused with keyword FTS5; disabling uses bundled seed vectors + keyword search"}
               </div>
             </div>
           </div>
@@ -821,21 +1761,22 @@ export function PartsMemorySettingsSection({
             ) : (
               <Play size={12} />
             )}
-            {isZh ? "测试 Embedding" : "Test Embedding"}
+            {isZh ? "测试连接" : "Test"}
           </button>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="sm:col-span-2">
-            <label className={labelCls}>{isZh ? "驱动" : "Driver"}</label>
+            <label className={labelCls}>{isZh ? "驱动模式" : "Driver"}</label>
             <SelectDropdown
               value={config.embedding.provider}
-              onChange={(v) =>
+              onChange={(v) => {
                 setConfig({
                   ...config,
                   embedding: { ...config.embedding, provider: v as EmbeddingProvider },
-                })
-              }
+                });
+                setPickerOpen(null);
+              }}
               options={EMBEDDING_PROVIDER_OPTIONS.map((p) => ({
                 value: p.id,
                 label: isZh ? p.zh : p.en,
@@ -846,19 +1787,21 @@ export function PartsMemorySettingsSection({
 
           {config.embedding.provider === "local-onnx" && (
             <>
-              <div>
-                <label className={labelCls}>{isZh ? "Model ID" : "Model ID"}</label>
-                <input
-                  type="text"
+              <div className="sm:col-span-2">
+                <label className={labelCls}>{isZh ? "本地 ONNX 模型 ID" : "Local ONNX Model ID"}</label>
+                <ModelComboBox
                   value={config.embedding.modelId}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      embedding: { ...config.embedding, modelId: e.target.value },
-                    })
+                  onChange={(modelId) =>
+                    setConfig({ ...config, embedding: { ...config.embedding, modelId } })
                   }
                   placeholder="onnx-community/embeddinggemma-2-ONNX"
-                  className={inputCls}
+                  presets={LOCAL_ONNX_EMBEDDING_PRESETS}
+                  recommendedId="onnx-community/embeddinggemma-2-ONNX"
+                  open={pickerOpen === "embedding"}
+                  onToggleOpen={(open) => setPickerOpen(open ? "embedding" : null)}
+                  filter={modelFilter.embedding}
+                  onFilterChange={(v) => setModelFilter((prev) => ({ ...prev, embedding: v }))}
+                  isZh={isZh}
                 />
               </div>
 
@@ -868,7 +1811,7 @@ export function PartsMemorySettingsSection({
                   <SelectDropdown
                     className="min-w-0 flex-1"
                     value={
-                      customDim || ![256, 512, 768].includes(config.embedding.dimensions)
+                      customDim || ![256, 512, 768, 1024].includes(config.embedding.dimensions)
                         ? "custom"
                         : String(config.embedding.dimensions)
                     }
@@ -889,7 +1832,7 @@ export function PartsMemorySettingsSection({
                     }))}
                     buttonClassName="rounded-lg"
                   />
-                  {(customDim || ![256, 512, 768].includes(config.embedding.dimensions)) && (
+                  {(customDim || ![256, 512, 768, 1024].includes(config.embedding.dimensions)) && (
                     <input
                       type="number"
                       min={1}
@@ -921,8 +1864,8 @@ export function PartsMemorySettingsSection({
                     })
                   }
                   options={[
+                    { value: "int8", label: isZh ? "int8 · 体积减半（推荐，对齐种子空间）" : "int8 · half size (recommended)" },
                     { value: "fp16", label: isZh ? "fp16 · 精度优先" : "fp16 · accuracy" },
-                    { value: "int8", label: isZh ? "int8 · 体积减半" : "int8 · half size" },
                   ]}
                   buttonClassName="rounded-lg"
                 />
@@ -976,6 +1919,71 @@ export function PartsMemorySettingsSection({
           {config.embedding.provider === "openai-compatible" && (
             <>
               <div>
+                <label className={labelCls}>
+                  {isZh ? "服务商预设" : "Service Provider Preset"}
+                </label>
+                <SelectDropdown
+                  value={embPresetId}
+                  onChange={(nextId) => {
+                    const preset = EMBEDDING_API_PRESETS.find((p) => p.id === nextId);
+                    if (!preset) return;
+                    const configuredBase =
+                      preset.authProvider && inherited?.providerBaseUrls?.[preset.authProvider];
+                    setConfig({
+                      ...config,
+                      embedding: {
+                        ...config.embedding,
+                        apiProvider: preset.id,
+                        baseUrl:
+                          preset.id === "custom"
+                            ? config.embedding.baseUrl
+                            : configuredBase || preset.defaultBaseUrl,
+                        modelId:
+                          preset.id === "custom"
+                            ? config.embedding.modelId
+                            : preset.defaultModel || config.embedding.modelId,
+                        ...(preset.defaultDim ? { dimensions: preset.defaultDim } : {}),
+                      },
+                    });
+                    setPickerOpen(null);
+                  }}
+                  options={EMBEDDING_API_PRESETS.map((p) => ({
+                    value: p.id,
+                    label: isZh ? p.zh : p.en,
+                    badge:
+                      p.authProvider && hasInheritedForProvider(inherited, p.authProvider)
+                        ? isZh
+                          ? "已配密钥"
+                          : "Key ready"
+                        : undefined,
+                  }))}
+                  buttonClassName="rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className={labelCls}>{isZh ? "Embedding 模型 ID" : "Embedding Model ID"}</label>
+                <ModelComboBox
+                  value={config.embedding.modelId}
+                  onChange={(modelId) =>
+                    setConfig({ ...config, embedding: { ...config.embedding, modelId } })
+                  }
+                  placeholder={embPreset.defaultModel || "BAAI/bge-m3"}
+                  presets={embPreset.modelPresets}
+                  recommendedId={embPreset.defaultModel}
+                  remoteModels={fetchedModels.embedding}
+                  targetTag="embedding"
+                  onFetch={() => void fetchRemoteModels("embedding")}
+                  fetching={fetchingModels === "embedding"}
+                  open={pickerOpen === "embedding"}
+                  onToggleOpen={(open) => setPickerOpen(open ? "embedding" : null)}
+                  filter={modelFilter.embedding}
+                  onFilterChange={(v) => setModelFilter((prev) => ({ ...prev, embedding: v }))}
+                  isZh={isZh}
+                />
+              </div>
+
+              <div>
                 <label className={labelCls}>Base URL</label>
                 <input
                   type="url"
@@ -986,39 +1994,35 @@ export function PartsMemorySettingsSection({
                       embedding: { ...config.embedding, baseUrl: e.target.value },
                     })
                   }
-                  placeholder="http://127.0.0.1:8000/v1"
+                  placeholder={embPreset.defaultBaseUrl || "https://api.siliconflow.cn/v1"}
                   className={inputCls}
                 />
               </div>
 
               <div>
-                <label className={labelCls}>Model ID</label>
-                <input
-                  type="text"
-                  value={config.embedding.modelId}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      embedding: { ...config.embedding, modelId: e.target.value },
-                    })
-                  }
-                  placeholder="Alibaba-NLP/UEmbed-9B"
-                  className={inputCls}
-                />
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between">
-                  <label className="text-[11.5px] font-medium text-fg-secondary">API Key</label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="truncate text-[11.5px] font-medium text-fg-secondary">
+                    {isZh ? "API Key（可选覆盖）" : "API Key (Optional)"}
+                  </label>
                   {config.embedding.hasApiKey ? (
                     <button
                       type="button"
                       onClick={() => void saveConfig({ clearEmbeddingApiKey: true })}
-                      className="inline-flex items-center gap-0.5 text-[11px] text-danger hover:underline"
+                      className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[11px] text-danger hover:underline"
                     >
                       <Trash2 size={11} />
                       {isZh ? "清除" : "Clear"}
                     </button>
+                  ) : embInheritsKey && embAuthProvider ? (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-success/15 px-1.5 py-0.5 text-[10.5px] text-success">
+                      {isZh
+                        ? `已复用 ${providerDisplayName(embAuthProvider, true)} 密钥`
+                        : `Reusing ${providerDisplayName(embAuthProvider, false)} key`}
+                    </span>
+                  ) : embIsLocal ? (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-info/15 px-1.5 py-0.5 text-[10.5px] text-info">
+                      {isZh ? "本地服务免密钥" : "Local · no key needed"}
+                    </span>
                   ) : null}
                 </div>
                 <input
@@ -1028,9 +2032,13 @@ export function PartsMemorySettingsSection({
                   placeholder={
                     config.embedding.hasApiKey
                       ? config.embedding.apiKeyPreview
-                      : isZh
-                        ? "留空则复用模型页密钥"
-                        : "Blank reuses provider key"
+                      : embInheritsKey && embAuthProvider
+                        ? isZh
+                          ? `留空则自动复用 ${providerDisplayName(embAuthProvider, true)} 密钥`
+                          : `Leave blank to reuse ${providerDisplayName(embAuthProvider, false)} key`
+                        : isZh
+                          ? "留空则自动复用模型页的对应提供商密钥"
+                          : "Leave blank to reuse provider key"
                   }
                   className={inputCls}
                 />
@@ -1055,6 +2063,24 @@ export function PartsMemorySettingsSection({
                     })
                   }
                   className={inputCls}
+                />
+              </div>
+
+              <div>
+                <label className={labelCls}>{isZh ? "存盘量化" : "Stored quantization"}</label>
+                <SelectDropdown
+                  value={config.embedding.quantization}
+                  onChange={(v) =>
+                    setConfig({
+                      ...config,
+                      embedding: { ...config.embedding, quantization: v as "fp16" | "int8" },
+                    })
+                  }
+                  options={[
+                    { value: "int8", label: isZh ? "int8 · 体积减半（推荐）" : "int8 · half size" },
+                    { value: "fp16", label: isZh ? "fp16 · 精度优先" : "fp16 · accuracy" },
+                  ]}
+                  buttonClassName="rounded-lg"
                 />
               </div>
 
@@ -1155,21 +2181,22 @@ export function PartsMemorySettingsSection({
             ) : (
               <Play size={12} />
             )}
-            {isZh ? "测试 Reranker" : "Test Reranker"}
+            {isZh ? "测试连接" : "Test"}
           </button>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="sm:col-span-2">
-            <label className={labelCls}>{isZh ? "驱动" : "Driver"}</label>
+            <label className={labelCls}>{isZh ? "驱动模式" : "Driver"}</label>
             <SelectDropdown
               value={config.reranker.provider}
-              onChange={(v) =>
+              onChange={(v) => {
                 setConfig({
                   ...config,
                   reranker: { ...config.reranker, provider: v as RerankerProvider },
-                })
-              }
+                });
+                setPickerOpen(null);
+              }}
               options={RERANKER_PROVIDER_OPTIONS.map((p) => ({
                 value: p.id,
                 label: isZh ? p.zh : p.en,
@@ -1180,19 +2207,21 @@ export function PartsMemorySettingsSection({
 
           {config.reranker.provider === "local-onnx" && (
             <>
-              <div>
-                <label className={labelCls}>Model ID</label>
-                <input
-                  type="text"
+              <div className="sm:col-span-2">
+                <label className={labelCls}>{isZh ? "本地 ONNX 精排模型 ID" : "Local ONNX Model ID"}</label>
+                <ModelComboBox
                   value={config.reranker.modelId}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      reranker: { ...config.reranker, modelId: e.target.value },
-                    })
+                  onChange={(modelId) =>
+                    setConfig({ ...config, reranker: { ...config.reranker, modelId } })
                   }
                   placeholder="onnx-community/gte-multilingual-reranker-base"
-                  className={inputCls}
+                  presets={LOCAL_ONNX_RERANKER_PRESETS}
+                  recommendedId="onnx-community/gte-multilingual-reranker-base"
+                  open={pickerOpen === "reranker"}
+                  onToggleOpen={(open) => setPickerOpen(open ? "reranker" : null)}
+                  filter={modelFilter.reranker}
+                  onFilterChange={(v) => setModelFilter((prev) => ({ ...prev, reranker: v }))}
+                  isZh={isZh}
                 />
               </div>
 
@@ -1239,6 +2268,70 @@ export function PartsMemorySettingsSection({
           {config.reranker.provider === "rerank-api" && (
             <>
               <div>
+                <label className={labelCls}>
+                  {isZh ? "服务商预设" : "Service Provider Preset"}
+                </label>
+                <SelectDropdown
+                  value={rerPresetId}
+                  onChange={(nextId) => {
+                    const preset = RERANKER_API_PRESETS.find((p) => p.id === nextId);
+                    if (!preset) return;
+                    const configuredBase =
+                      preset.authProvider && inherited?.providerBaseUrls?.[preset.authProvider];
+                    setConfig({
+                      ...config,
+                      reranker: {
+                        ...config.reranker,
+                        apiProvider: preset.id,
+                        baseUrl:
+                          preset.id === "custom"
+                            ? config.reranker.baseUrl
+                            : configuredBase || preset.defaultBaseUrl,
+                        modelId:
+                          preset.id === "custom"
+                            ? config.reranker.modelId
+                            : preset.defaultModel || config.reranker.modelId,
+                      },
+                    });
+                    setPickerOpen(null);
+                  }}
+                  options={RERANKER_API_PRESETS.map((p) => ({
+                    value: p.id,
+                    label: isZh ? p.zh : p.en,
+                    badge:
+                      p.authProvider && hasInheritedForProvider(inherited, p.authProvider)
+                        ? isZh
+                          ? "已配密钥"
+                          : "Key ready"
+                        : undefined,
+                  }))}
+                  buttonClassName="rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className={labelCls}>{isZh ? "Reranker 模型 ID" : "Reranker Model ID"}</label>
+                <ModelComboBox
+                  value={config.reranker.modelId}
+                  onChange={(modelId) =>
+                    setConfig({ ...config, reranker: { ...config.reranker, modelId } })
+                  }
+                  placeholder={rerPreset.defaultModel || "BAAI/bge-reranker-v2-m3"}
+                  presets={rerPreset.modelPresets}
+                  recommendedId={rerPreset.defaultModel}
+                  remoteModels={fetchedModels.reranker}
+                  targetTag="reranker"
+                  onFetch={() => void fetchRemoteModels("reranker")}
+                  fetching={fetchingModels === "reranker"}
+                  open={pickerOpen === "reranker"}
+                  onToggleOpen={(open) => setPickerOpen(open ? "reranker" : null)}
+                  filter={modelFilter.reranker}
+                  onFilterChange={(v) => setModelFilter((prev) => ({ ...prev, reranker: v }))}
+                  isZh={isZh}
+                />
+              </div>
+
+              <div>
                 <label className={labelCls}>Base URL</label>
                 <input
                   type="url"
@@ -1249,39 +2342,35 @@ export function PartsMemorySettingsSection({
                       reranker: { ...config.reranker, baseUrl: e.target.value },
                     })
                   }
-                  placeholder="http://127.0.0.1:8000/v1"
+                  placeholder={rerPreset.defaultBaseUrl || "https://api.siliconflow.cn/v1"}
                   className={inputCls}
                 />
               </div>
 
               <div>
-                <label className={labelCls}>Model ID</label>
-                <input
-                  type="text"
-                  value={config.reranker.modelId}
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      reranker: { ...config.reranker, modelId: e.target.value },
-                    })
-                  }
-                  placeholder="jina-reranker-v3.5"
-                  className={inputCls}
-                />
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between">
-                  <label className="text-[11.5px] font-medium text-fg-secondary">API Key</label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="truncate text-[11.5px] font-medium text-fg-secondary">
+                    {isZh ? "API Key（可选覆盖）" : "API Key (Optional)"}
+                  </label>
                   {config.reranker.hasApiKey ? (
                     <button
                       type="button"
                       onClick={() => void saveConfig({ clearRerankerApiKey: true })}
-                      className="inline-flex items-center gap-0.5 text-[11px] text-danger hover:underline"
+                      className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[11px] text-danger hover:underline"
                     >
                       <Trash2 size={11} />
                       {isZh ? "清除" : "Clear"}
                     </button>
+                  ) : rerInheritsKey && rerAuthProvider ? (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-success/15 px-1.5 py-0.5 text-[10.5px] text-success">
+                      {isZh
+                        ? `已复用 ${providerDisplayName(rerAuthProvider, true)} 密钥`
+                        : `Reusing ${providerDisplayName(rerAuthProvider, false)} key`}
+                    </span>
+                  ) : rerIsLocal ? (
+                    <span className="shrink-0 whitespace-nowrap rounded bg-info/15 px-1.5 py-0.5 text-[10.5px] text-info">
+                      {isZh ? "本地服务免密钥" : "Local · no key needed"}
+                    </span>
                   ) : null}
                 </div>
                 <input
@@ -1291,9 +2380,13 @@ export function PartsMemorySettingsSection({
                   placeholder={
                     config.reranker.hasApiKey
                       ? config.reranker.apiKeyPreview
-                      : isZh
-                        ? "留空则复用模型页密钥"
-                        : "Blank reuses provider key"
+                      : rerInheritsKey && rerAuthProvider
+                        ? isZh
+                          ? `留空则自动复用 ${providerDisplayName(rerAuthProvider, true)} 密钥`
+                          : `Leave blank to reuse ${providerDisplayName(rerAuthProvider, false)} key`
+                        : isZh
+                          ? "留空则自动复用模型页的对应提供商密钥"
+                          : "Leave blank to reuse provider key"
                   }
                   className={inputCls}
                 />
@@ -1336,7 +2429,7 @@ export function PartsMemorySettingsSection({
         )}
       </section>
 
-      {/* 4. ASYNC SUMMARIZER */}
+      {/* 4. ASYNC SUMMARIZER — Reuses Vision Model Picker UX */}
       <section className={sectionCls}>
         <div className="mb-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1344,8 +2437,24 @@ export function PartsMemorySettingsSection({
               <Sparkles size={15} />
             </span>
             <div>
-              <div className="text-[13px] font-semibold text-fg">
-                {isZh ? "后台异步轻量归纳（可选）" : "Background Summarizer (optional)"}
+              <div className="flex items-center gap-2">
+                <span className="text-[13px] font-semibold text-fg">
+                  {isZh ? "后台异步轻量归纳（可选）" : "Background Summarizer (Optional)"}
+                </span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-fg-secondary">
+                  <input
+                    type="checkbox"
+                    checked={config.summarizer.enabled}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        summarizer: { ...config.summarizer, enabled: e.target.checked },
+                      })
+                    }
+                    className="h-3.5 w-3.5 accent-accent"
+                  />
+                  {isZh ? "启用" : "Enabled"}
+                </label>
               </div>
               <div className="text-[11.5px] text-fg-muted">
                 {isZh
@@ -1354,98 +2463,317 @@ export function PartsMemorySettingsSection({
               </div>
             </div>
           </div>
-          <Switch
-            checked={config.summarizer.enabled}
-            onChange={(next) =>
-              setConfig({ ...config, summarizer: { ...config.summarizer, enabled: next } })
-            }
-            label={isZh ? "启用异步归纳" : "Enable summarizer"}
-          />
+          <button
+            type="button"
+            onClick={() => void runTest("summarizer")}
+            disabled={testing !== null}
+            className={actionBtnCls}
+          >
+            {testing === "summarizer" ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <Play size={12} />
+            )}
+            {isZh ? "测试连接" : "Test"}
+          </button>
         </div>
 
-        {config.summarizer.enabled && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label className={labelCls}>Provider</label>
-              <input
-                type="text"
-                value={config.summarizer.provider}
-                onChange={(e) =>
-                  setConfig({
-                    ...config,
-                    summarizer: { ...config.summarizer, provider: e.target.value },
-                  })
-                }
-                placeholder="deepseek"
-                className={inputCls}
-              />
+        <div className="space-y-3">
+          {/* Configured Model Picker (identical UX to Dedicated Vision Model) */}
+          <div>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label className="text-[11.5px] font-medium text-fg-secondary">
+                {isZh ? "选择已配置模型（推荐轻量高性价比模型）" : "Select Configured Model (lightweight recommended)"}
+              </label>
+              <button
+                type="button"
+                onClick={() => void loadConfiguredModels()}
+                disabled={modelsLoading}
+                className="inline-flex items-center gap-1 text-[11px] text-fg-muted transition hover:text-fg disabled:opacity-50"
+              >
+                <RefreshCw size={11} className={cn(modelsLoading && "animate-spin")} />
+                {isZh ? "刷新模型列表" : "Refresh"}
+              </button>
             </div>
+            <ModelPicker
+              models={configuredModels}
+              current={matchedSummarizerModel}
+              thinkingLevels={[]}
+              placement="auto"
+              fullWidth
+              emptyLabel={isZh ? "— 从已配置模型中选择归纳模型 —" : "— Select a configured summarizer model —"}
+              clearLabel={isZh ? "清除已选模型" : "Clear selected model"}
+              emptyMessage={
+                isZh
+                  ? "暂无已配置模型，请先在「模型」页添加提供商，或展开下方自定义接口"
+                  : "No configured models — add a provider in Models or use custom override below"
+              }
+              onClear={() => {
+                setConfig({
+                  ...config,
+                  summarizer: { ...config.summarizer, modelId: "", baseUrl: "" },
+                });
+              }}
+              onPick={(m) => {
+                setConfig({
+                  ...config,
+                  summarizer: {
+                    ...config.summarizer,
+                    provider: m.provider ?? config.summarizer.provider,
+                    modelId: m.id,
+                    baseUrl: "",
+                  },
+                });
+              }}
+            />
 
-            <div>
-              <label className={labelCls}>Base URL</label>
-              <input
-                type="url"
-                value={config.summarizer.baseUrl}
-                onChange={(e) =>
-                  setConfig({
-                    ...config,
-                    summarizer: { ...config.summarizer, baseUrl: e.target.value },
-                  })
-                }
-                placeholder="https://api.deepseek.com/v1"
-                className={inputCls}
-              />
-            </div>
-
-            <div>
-              <label className={labelCls}>Model ID</label>
-              <input
-                type="text"
-                value={config.summarizer.modelId}
-                onChange={(e) =>
-                  setConfig({
-                    ...config,
-                    summarizer: { ...config.summarizer, modelId: e.target.value },
-                  })
-                }
-                placeholder="deepseek-chat"
-                className={inputCls}
-              />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label className="text-[11.5px] font-medium text-fg-secondary">API Key</label>
+            {matchedSummarizerModel && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="font-mono text-fg-muted">
+                  {config.summarizer.provider}/{config.summarizer.modelId}
+                </span>
                 {config.summarizer.hasApiKey ? (
-                  <button
-                    type="button"
-                    onClick={() => void saveConfig({ clearSummarizerApiKey: true })}
-                    className="inline-flex items-center gap-0.5 text-[11px] text-danger hover:underline"
-                  >
-                    <Trash2 size={11} />
-                    {isZh ? "清除" : "Clear"}
-                  </button>
+                  <span className="rounded bg-info/15 px-1.5 py-0.5 text-[10.5px] text-info">
+                    {isZh ? "使用自定义覆盖密钥" : "Custom override key"}
+                  </span>
+                ) : sumInheritsKey ? (
+                  <span className="rounded bg-success/15 px-1.5 py-0.5 text-[10.5px] text-success">
+                    {isZh
+                      ? `已复用 ${providerDisplayName(config.summarizer.provider, true)} 密钥`
+                      : `Reusing ${providerDisplayName(config.summarizer.provider, false)} key`}
+                  </span>
+                ) : sumIsLocal ? (
+                  <span className="rounded bg-info/15 px-1.5 py-0.5 text-[10.5px] text-info">
+                    {isZh ? "本地服务免密钥" : "Local · no key needed"}
+                  </span>
                 ) : null}
               </div>
-              <input
-                type="password"
-                value={summarizerKeyInput}
-                onChange={(e) => setSummarizerKeyInput(e.target.value)}
-                placeholder={
-                  config.summarizer.hasApiKey
-                    ? config.summarizer.apiKeyPreview
-                    : isZh
-                      ? "留空则复用模型页密钥"
-                      : "Blank reuses provider key"
-                }
-                className={inputCls}
+            )}
+          </div>
+
+          {/* Collapsible Advanced Override Drawer */}
+          <div className="rounded-lg border border-line bg-panel/40">
+            <button
+              type="button"
+              onClick={() => setSummarizerAdvancedOpen((v) => !v)}
+              className="flex w-full items-center justify-between px-3 py-2 text-left text-[11.5px] font-medium text-fg-secondary transition hover:text-fg"
+            >
+              <span>
+                {isZh
+                  ? "高级：自定义提供商 / Base URL / API Key 覆盖或远程获取模型"
+                  : "Advanced: Custom Provider / Base URL / API Key override"}
+              </span>
+              <ChevronDown
+                size={13}
+                className={cn("transition-transform", summarizerAdvancedOpen && "rotate-180")}
               />
-            </div>
+            </button>
+
+            {summarizerAdvancedOpen && (
+              <div className="grid grid-cols-1 gap-3 border-t border-line p-3 sm:grid-cols-2">
+                <div>
+                  <label className={labelCls}>{isZh ? "归纳模型提供商" : "Summarizer Provider"}</label>
+                  <SelectDropdown
+                    value={config.summarizer.provider}
+                    onChange={(nextProv) => {
+                      const preset = SUMMARIZER_PROVIDER_PRESETS.find((p) => p.id === nextProv);
+                      setConfig({
+                        ...config,
+                        summarizer: {
+                          ...config.summarizer,
+                          provider: nextProv,
+                          modelId: preset?.defaultModel || config.summarizer.modelId,
+                          baseUrl: preset?.defaultBaseUrl ?? config.summarizer.baseUrl,
+                        },
+                      });
+                    }}
+                    options={[
+                      ...SUMMARIZER_PROVIDER_PRESETS.map((p) => ({
+                        value: p.id,
+                        label: p.label,
+                        badge:
+                          p.id !== "custom" && hasInheritedForProvider(inherited, p.id)
+                            ? isZh
+                              ? "已配密钥"
+                              : "Key ready"
+                            : undefined,
+                      })),
+                      ...(!SUMMARIZER_PROVIDER_PRESETS.some((p) => p.id === config.summarizer.provider) &&
+                      config.summarizer.provider
+                        ? [{ value: config.summarizer.provider, label: config.summarizer.provider }]
+                        : []),
+                    ]}
+                    buttonClassName="rounded-lg"
+                  />
+                </div>
+
+                <div>
+                  <label className={labelCls}>{isZh ? "模型 ID" : "Model ID"}</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={config.summarizer.modelId}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          summarizer: { ...config.summarizer, modelId: e.target.value },
+                        })
+                      }
+                      placeholder="deepseek-chat"
+                      className={inputCls}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void fetchRemoteModels("summarizer")}
+                      disabled={fetchingModels !== null}
+                      title={isZh ? "从当前接口拉取可用模型列表" : "Fetch available models"}
+                      className="btn-press flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-line-strong/80 bg-panel px-2.5 py-1.5 text-[11.5px] font-medium text-fg-secondary transition hover:bg-raised hover:text-fg disabled:opacity-50"
+                    >
+                      {fetchingModels === "summarizer" ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Download size={12} />
+                      )}
+                      {isZh ? "获取模型" : "Fetch"}
+                    </button>
+                  </div>
+                </div>
+
+                {pickerOpen === "summarizer" && (fetchedModels.summarizer?.length ?? 0) > 0 && (
+                  <div className="rounded-lg border border-line-strong/80 bg-panel p-2 sm:col-span-2">
+                    <div className="mb-1.5 flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={modelFilter.summarizer}
+                        onChange={(e) =>
+                          setModelFilter((prev) => ({ ...prev, summarizer: e.target.value }))
+                        }
+                        placeholder={
+                          isZh ? "筛选模型 ID（如 deepseek / flash / mini）..." : "Filter model IDs..."
+                        }
+                        className="w-full rounded-md border border-line bg-app/50 px-2 py-1 text-[11.5px] text-fg placeholder:text-fg-faint focus:border-accent/60 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setPickerOpen(null)}
+                        className="rounded p-1 text-fg-muted hover:bg-raised hover:text-fg"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <div className="max-h-40 space-y-0.5 overflow-y-auto pr-1">
+                      {(fetchedModels.summarizer ?? [])
+                        .filter((m) =>
+                          !modelFilter.summarizer.trim()
+                            ? true
+                            : m.id.toLowerCase().includes(modelFilter.summarizer.trim().toLowerCase()),
+                        )
+                        .slice(0, 60)
+                        .map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setConfig({
+                                ...config,
+                                summarizer: { ...config.summarizer, modelId: m.id },
+                              });
+                              setPickerOpen(null);
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between rounded-md px-2 py-1 text-left font-mono text-[11.5px] transition hover:bg-raised",
+                              config.summarizer.modelId === m.id
+                                ? "bg-accent/15 text-accent"
+                                : "text-fg-secondary",
+                            )}
+                          >
+                            <span className="truncate">{m.id}</span>
+                            {m.recommended && (
+                              <span className="ml-2 shrink-0 rounded bg-accent/15 px-1.5 py-0.5 font-sans text-[10px] text-accent">
+                                {isZh ? "轻量推荐" : "Fast"}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className={labelCls}>
+                    {isZh ? "Base URL（OpenAI 兼容，留空按提供商自动推断）" : "Base URL (Optional, auto-inferred)"}
+                  </label>
+                  <input
+                    type="url"
+                    value={config.summarizer.baseUrl}
+                    onChange={(e) =>
+                      setConfig({
+                        ...config,
+                        summarizer: { ...config.summarizer, baseUrl: e.target.value },
+                      })
+                    }
+                    placeholder="https://api.deepseek.com/v1"
+                    className={inputCls}
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <label className="truncate text-[11.5px] font-medium text-fg-secondary">
+                      {isZh ? "API Key（可选覆盖）" : "API Key (Optional)"}
+                    </label>
+                    {config.summarizer.hasApiKey ? (
+                      <button
+                        type="button"
+                        onClick={() => void saveConfig({ clearSummarizerApiKey: true })}
+                        className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[11px] text-danger hover:underline"
+                      >
+                        <Trash2 size={11} />
+                        {isZh ? "清除" : "Clear"}
+                      </button>
+                    ) : sumInheritsKey ? (
+                      <span className="shrink-0 whitespace-nowrap rounded bg-success/15 px-1.5 py-0.5 text-[10.5px] text-success">
+                        {isZh
+                          ? `已复用 ${providerDisplayName(config.summarizer.provider, true)} 密钥`
+                          : `Reusing ${providerDisplayName(config.summarizer.provider, false)} key`}
+                      </span>
+                    ) : null}
+                  </div>
+                  <input
+                    type="password"
+                    value={summarizerKeyInput}
+                    onChange={(e) => setSummarizerKeyInput(e.target.value)}
+                    placeholder={
+                      config.summarizer.hasApiKey
+                        ? config.summarizer.apiKeyPreview
+                        : isZh
+                          ? `留空则自动复用 ${config.summarizer.provider} 密钥`
+                          : `Leave blank to reuse ${config.summarizer.provider} key`
+                    }
+                    className={inputCls}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {testResults.summarizer && (
+          <div
+            className={cn(
+              "mt-3 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px]",
+              testResults.summarizer.ok
+                ? "bg-success/15 text-success"
+                : "bg-danger/15 text-danger",
+            )}
+          >
+            {testResults.summarizer.ok ? <Check size={13} /> : <AlertCircle size={13} />}
+            <span>{testResults.summarizer.message}</span>
           </div>
         )}
       </section>
 
-      {/* 5. STORAGE HEALTH & MAINTENANCE */}
+      {/* 5. UNIFIED STORAGE HEALTH, VECTOR SPACES & KNOWLEDGE PACKAGES */}
       <section className={sectionCls}>
         <div className="mb-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1455,7 +2783,7 @@ export function PartsMemorySettingsSection({
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-[13px] font-semibold text-fg">
-                  {isZh ? "SQLite 存储健康与维护" : "SQLite Storage Health"}
+                  {isZh ? "SQLite 存储健康与维护（向量空间与离线包）" : "SQLite Storage Health, Vector Spaces & Packages"}
                 </span>
                 <span
                   className={cn(
@@ -1474,15 +2802,15 @@ export function PartsMemorySettingsSection({
               </div>
               <div className="text-[11.5px] text-fg-muted">
                 {isZh
-                  ? "parts-memory.db 存物料与全文索引，parts-vectors.db 存各向量空间"
-                  : "parts-memory.db holds parts + FTS index; parts-vectors.db holds each vector space"}
+                  ? "统一 1-SQL (parts-memory.db) 存公有目录与私有资产，1-Vector (parts-vectors.db) 存四类实体向量"
+                  : "Unified 1-SQL (parts-memory.db) for catalog & private assets; 1-Vector (parts-vectors.db) for all entity vectors"}
               </div>
             </div>
           </div>
           {onOpenLibrary && (
             <button type="button" onClick={onOpenLibrary} className={actionBtnCls}>
               <Database size={12} />
-              {isZh ? "打开常用物料库" : "Open parts library"}
+              {isZh ? "打开统一器件库" : "Open parts library"}
             </button>
           )}
         </div>
@@ -1495,11 +2823,17 @@ export function PartsMemorySettingsSection({
           </div>
         ) : (
           <div className="space-y-3">
+            {/* Unified Storage Metrics */}
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div className="rounded-lg border border-line bg-panel/60 px-2.5 py-2">
                 <div className="text-[10.5px] text-fg-faint">parts-memory.db</div>
                 <div className="mt-0.5 font-mono text-[12.5px] text-fg">
-                  {formatBytes(stats.coreDbBytes)}
+                  {formatBytes(stats.dbBytes ?? stats.coreDbBytes)}
+                </div>
+                <div className="mt-0.5 text-[10px] text-fg-subtle">
+                  {isZh
+                    ? `${totalCatalogParts} 公有 · ${totalPrivateParts} 私有`
+                    : `${totalCatalogParts} catalog · ${totalPrivateParts} private`}
                 </div>
               </div>
               <div className="rounded-lg border border-line bg-panel/60 px-2.5 py-2">
@@ -1507,15 +2841,27 @@ export function PartsMemorySettingsSection({
                 <div className="mt-0.5 font-mono text-[12.5px] text-fg">
                   {formatBytes(stats.vectorDbBytes)}
                 </div>
+                <div className="mt-0.5 text-[10px] text-fg-subtle">
+                  {isZh
+                    ? `${(stats.spaces ?? []).length} 个向量空间`
+                    : `${(stats.spaces ?? []).length} vector spaces`}
+                </div>
               </div>
               <div className="rounded-lg border border-line bg-panel/60 px-2.5 py-2">
-                <div className="text-[10.5px] text-fg-faint">lcsc-catalog.db</div>
+                <div className="text-[10.5px] text-fg-faint">
+                  {isZh ? "本地系列 / 模组 / 经验" : "Series / Modules / Lessons"}
+                </div>
                 <div className="mt-0.5 font-mono text-[12.5px] text-fg">
-                  {stats.catalogPartsCount
-                    ? `${formatBytes(stats.catalogDbBytes)} · ${stats.catalogPartsCount} 料`
+                  {totalSeries} / {totalModules} / {totalLessons}
+                </div>
+                <div className="mt-0.5 text-[10px] text-fg-subtle">
+                  {totalSeries > 0
+                    ? isZh
+                      ? "已安装离线参数包"
+                      : "Offline catalog installed"
                     : isZh
-                      ? "未安装（零 SQL 模式）"
-                      : "Not installed (Zero-SQL)"}
+                      ? "零 SQL 模式（种子向量）"
+                      : "Zero-SQL (seed vectors)"}
                 </div>
               </div>
               <div className="rounded-lg border border-line bg-panel/60 px-2.5 py-2">
@@ -1523,59 +2869,16 @@ export function PartsMemorySettingsSection({
                   {isZh ? "系列指针 / 待补向量" : "Series refs / Missing"}
                 </div>
                 <div className="mt-0.5 font-mono text-[12.5px] text-fg">
-                  {stats.seriesRefsCount ?? 0} / {stats.missingCatalogSeriesForActiveSpace ?? stats.missingVectorsForActiveSpace ?? 0}
+                  {stats.seriesRefsCount ?? 0} /{" "}
+                  {stats.missingVectorsForActiveSpace ?? stats.missingCatalogSeriesForActiveSpace ?? 0}
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[10px] text-fg-subtle" title={stats.activeSpaceId || ""}>
+                  {stats.activeSpaceId ? stats.activeSpaceId.split(":")[1] || stats.activeSpaceId : "-"}
                 </div>
               </div>
             </div>
 
-            {stats.catalogReindexJob && stats.catalogReindexJob.status !== "idle" && (
-              <div
-                className={cn(
-                  "rounded-lg border px-3 py-2 text-[11.5px]",
-                  stats.catalogReindexJob.status === "error"
-                    ? "border-danger/40 bg-danger/10 text-danger"
-                    : stats.catalogReindexJob.status === "done"
-                      ? "border-success/40 bg-success/10 text-success"
-                      : "border-accent/40 bg-accent/10 text-fg",
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium">
-                    {stats.catalogReindexJob.status === "running"
-                      ? isZh
-                        ? "正在用当前 Embedding 模型从本地 SQL 生成向量空间..."
-                        : "Building vector space from local SQL..."
-                      : stats.catalogReindexJob.status === "done"
-                        ? isZh
-                          ? "本地 SQL 系列向量空间已生成完成"
-                          : "Catalog series vector space ready"
-                        : isZh
-                          ? `生成失败：${stats.catalogReindexJob.error ?? "未知错误"}`
-                          : `Rebuild failed: ${stats.catalogReindexJob.error ?? "unknown"}`}
-                  </span>
-                  <span className="font-mono text-[11px]">
-                    {stats.catalogReindexJob.done}/{stats.catalogReindexJob.total}
-                    {isZh
-                      ? `（新算 ${stats.catalogReindexJob.embedded} · 复用 ${stats.catalogReindexJob.skipped}）`
-                      : ` (new ${stats.catalogReindexJob.embedded} · reused ${stats.catalogReindexJob.skipped})`}
-                    {stats.catalogReindexJob.elapsedMs
-                      ? ` · ${(stats.catalogReindexJob.elapsedMs / 1000).toFixed(1)}s`
-                      : ""}
-                  </span>
-                </div>
-                {stats.catalogReindexJob.total > 0 && (
-                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-raised">
-                    <div
-                      className="h-full bg-accent transition-all"
-                      style={{
-                        width: `${Math.min(100, Math.round((stats.catalogReindexJob.done / stats.catalogReindexJob.total) * 100))}%`,
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-
+            {/* Private asset trust counts */}
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
               <span className="rounded bg-accent/15 px-1.5 py-0.5 text-accent">
                 {isZh ? "置顶" : "Pinned"} {stats.byTrust?.pinned ?? 0}
@@ -1591,9 +2894,107 @@ export function PartsMemorySettingsSection({
               </span>
             </div>
 
+            {/* Lite / 0-series hint */}
+            {totalSeries === 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-info/30 bg-info/10 px-3 py-2 text-[11.5px] text-info">
+                <AlertCircle size={13} className="mt-0.5 shrink-0" />
+                <span>
+                  {isZh
+                    ? "当前本地数据库无离线系列目录（0 系列）：料找料系列雷达将继续使用随包预存种子向量；私有料 / 模组 / 经验卡跟随当前所选 Embedding 模型。如需自定义重算系列向量，可点击下方「导入/合并离线参数包 (.db)」。"
+                    : "No local catalog series installed (0 series): series radar continues using bundled seed vectors while private parts, modules, and lessons follow your active embedding model."}
+                </span>
+              </div>
+            )}
+
+            {/* Unified Reindex Live Progress Card */}
+            {activeReindexJob && activeReindexJob.status !== "idle" && (
+              <div
+                className={cn(
+                  "rounded-lg border px-3 py-2.5 text-[11.5px]",
+                  activeReindexJob.status === "error"
+                    ? "border-danger/40 bg-danger/10 text-danger"
+                    : activeReindexJob.status === "done"
+                      ? "border-success/40 bg-success/10 text-success"
+                      : "border-accent/40 bg-accent/10 text-fg",
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    {activeReindexJob.status === "running" && (
+                      <Loader2 size={12} className="animate-spin text-accent" />
+                    )}
+                    {activeReindexJob.status === "running"
+                      ? isZh
+                        ? `正在同步全部向量空间 · 当前阶段：${phaseLabel(activeReindexJob.phase)}`
+                        : `Syncing all vector spaces · phase: ${phaseLabel(activeReindexJob.phase)}`
+                      : activeReindexJob.status === "done"
+                        ? isZh
+                          ? "当前模型全部向量空间已同步完成（已自动切换为当前推理空间）"
+                          : "Unified vector space synced & activated"
+                        : isZh
+                          ? `向量同步失败：${activeReindexJob.error ?? "未知错误"}`
+                          : `Vector sync failed: ${activeReindexJob.error ?? "unknown"}`}
+                  </span>
+                  <span className="font-mono text-[11px]">
+                    {activeReindexJob.done}/{activeReindexJob.total}
+                    {isZh
+                      ? `（新算 ${activeReindexJob.embedded} · 复用 ${activeReindexJob.skipped}）`
+                      : ` (new ${activeReindexJob.embedded} · reused ${activeReindexJob.skipped})`}
+                    {activeReindexJob.elapsedMs
+                      ? ` · ${(activeReindexJob.elapsedMs / 1000).toFixed(1)}s`
+                      : ""}
+                  </span>
+                </div>
+
+                {activeReindexJob.total > 0 && (
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-raised">
+                    <div
+                      className="h-full bg-accent transition-all"
+                      style={{
+                        width: `${Math.min(100, Math.round((activeReindexJob.done / activeReindexJob.total) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                )}
+
+                {activeReindexJob.breakdown && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+                    {(
+                      [
+                        ["part", isZh ? "私有料" : "Parts"],
+                        ["module", isZh ? "模组" : "Modules"],
+                        ["lesson", isZh ? "经验卡" : "Lessons"],
+                        ["part_series", isZh ? "系列" : "Series"],
+                      ] as const
+                    ).map(([key, label]) => {
+                      const b = activeReindexJob.breakdown?.[key];
+                      if (!b) return null;
+                      return (
+                        <span
+                          key={key}
+                          className="rounded border border-line/70 bg-panel/70 px-1.5 py-0.5 text-fg-secondary"
+                        >
+                          {label} {b.done}/{b.total}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeReindexJob.seriesNote && (
+                  <div className="mt-1.5 text-[11px] opacity-85">{activeReindexJob.seriesNote}</div>
+                )}
+              </div>
+            )}
+
+            {/* Vector Space List & Switcher */}
             <div>
               <div className="mb-1 flex items-center justify-between text-[11.5px] font-medium text-fg-secondary">
-                <span>{isZh ? "向量空间（点选可切换推理使用的向量）" : "Vector spaces (select active for inference)"}</span>
+                <span>
+                  {isZh
+                    ? "向量空间（展示四类实体覆盖，点选可切换推理空间）"
+                    : "Vector spaces (4-entity coverage; pick active space for inference)"}
+                </span>
                 {config.activeSpaceId && (
                   <button
                     type="button"
@@ -1609,36 +3010,58 @@ export function PartsMemorySettingsSection({
               </div>
               {(stats.spaces ?? []).length === 0 ? (
                 <div className="rounded-lg border border-dashed border-line px-3 py-2 text-[11.5px] text-fg-subtle">
-                  {isZh ? "尚无向量空间（未导入种子向量且库为空）" : "No vector space yet"}
+                  {isZh ? "尚无向量空间（可点击下方「恢复默认种子向量」或同步新建）" : "No vector space yet"}
                 </div>
               ) : (
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   {(stats.spaces ?? []).map((sp) => {
                     const isActive = sp.space_id === stats.activeSpaceId;
-                    const seriesVecs = sp.series_vectors ?? sp.entity_vectors ?? 0;
+                    const seriesVecs = sp.series_vectors ?? 0;
+                    const partVecs = sp.part_vectors ?? sp.vectors ?? 0;
+                    const moduleVecs = sp.module_vectors ?? 0;
+                    const lessonVecs = sp.lesson_vectors ?? 0;
                     return (
                       <div
                         key={sp.space_id}
                         className={cn(
-                          "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]",
+                          "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[11.5px]",
                           isActive
                             ? "border-accent/45 bg-accent/14"
                             : "border-line bg-panel/60",
                         )}
                       >
-                        <span className="min-w-0 truncate font-mono text-fg-secondary" title={sp.space_id}>
-                          {sp.model_id || sp.space_id}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5 text-fg-subtle">
-                          <span className="font-mono">
-                            {sp.dim}d · {sp.quant}
-                          </span>
-                          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10.5px] text-fg-muted">
-                            {seriesVecs} {isZh ? "系列" : "series"} · {sp.vectors} {isZh ? "料" : "parts"}
-                          </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="truncate font-mono text-fg-secondary"
+                              title={sp.space_id}
+                            >
+                              {sp.model_id || sp.space_id}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10.5px] text-fg-faint">
+                              {sp.dim}d · {sp.quant}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10.5px] text-fg-muted">
+                            <span className="rounded bg-raised px-1.5 py-px">
+                              {isZh ? "系列" : "series"} {seriesVecs}
+                            </span>
+                            <span className="rounded bg-raised px-1.5 py-px">
+                              {isZh ? "常用料" : "parts"} {partVecs}
+                            </span>
+                            <span className="rounded bg-raised px-1.5 py-px">
+                              {isZh ? "模组" : "modules"} {moduleVecs}
+                            </span>
+                            <span className="rounded bg-raised px-1.5 py-px">
+                              {isZh ? "经验卡" : "lessons"} {lessonVecs}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
                           {isActive ? (
-                            <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
-                              {isZh ? "当前推理" : "active"}
+                            <span className="rounded bg-accent/15 px-2 py-0.5 text-[10.5px] font-medium text-accent">
+                              {isZh ? "当前推理" : "Active"}
                             </span>
                           ) : (
                             <button
@@ -1648,12 +3071,12 @@ export function PartsMemorySettingsSection({
                                 setConfig({ ...config, activeSpaceId: sp.space_id });
                                 void saveConfig({ activeSpaceId: sp.space_id });
                               }}
-                              className="btn-press rounded border border-line-strong/80 bg-panel px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:border-accent/60 hover:text-fg"
+                              className="btn-press rounded border border-line-strong/80 bg-panel px-2 py-0.5 text-[10.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
                             >
                               {isZh ? "切到此空间" : "Use space"}
                             </button>
                           )}
-                        </span>
+                        </div>
                       </div>
                     );
                   })}
@@ -1681,65 +3104,76 @@ export function PartsMemorySettingsSection({
           </div>
         </div>
 
+        {/* Unified 1-Button Reindex + Maintenance Actions */}
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={
-              maintaining !== null ||
-              !daemonOnline ||
-              stats?.catalogReindexJob?.status === "running" ||
-              config.embedding.provider === "disabled" ||
-              !(stats?.catalogPartsCount && stats.catalogPartsCount > 0)
-            }
-            onClick={() => void runMaintenance("catalog_reindex")}
-            className={actionBtnCls}
-            title={
-              config.embedding.provider === "disabled"
-                ? isZh
-                  ? "Lite 模式未启用 Embedding 模型，请先切换到本地 ONNX 或外部模型"
-                  : "Enable local-onnx or external embedding first"
-                : undefined
-            }
-          >
-            {maintaining === "catalog_reindex" || stats?.catalogReindexJob?.status === "running" ? (
-              <Loader2 size={12} className="animate-spin" />
-            ) : (
-              <Sparkles size={12} />
+          {/* Unified 1-button split control: Sync / Rebuild All Vector Spaces + dropdown Force Rebuild */}
+          <div ref={reindexMenuRef} className="relative inline-flex items-stretch">
+            <button
+              type="button"
+              disabled={
+                maintaining !== null ||
+                !daemonOnline ||
+                activeReindexJob?.status === "running" ||
+                config.embedding.provider === "disabled"
+              }
+              onClick={() => void runMaintenance("unified_reindex")}
+              title={
+                config.embedding.provider === "disabled"
+                  ? isZh
+                    ? "Lite 模式未启用 Embedding 模型，请先切换到本地 ONNX 或外部 API"
+                    : "Enable local-onnx or external API embedding first"
+                  : undefined
+              }
+              className="btn-press flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-l-lg border border-accent/50 bg-accent/15 px-3 py-1.5 text-[11.5px] font-medium text-accent transition hover:bg-accent/22 disabled:opacity-50"
+            >
+              {maintaining === "unified_reindex" ||
+              maintaining === "unified_reindex_force" ||
+              activeReindexJob?.status === "running" ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Sparkles size={12} />
+              )}
+              {isZh ? "同步/重建当前模型全部向量空间" : "Sync / Rebuild All Vector Spaces"}
+            </button>
+            <button
+              type="button"
+              aria-label={isZh ? "更多向量重建选项" : "More rebuild options"}
+              aria-expanded={reindexMenuOpen}
+              disabled={
+                maintaining !== null ||
+                !daemonOnline ||
+                activeReindexJob?.status === "running" ||
+                config.embedding.provider === "disabled"
+              }
+              onClick={() => setReindexMenuOpen((v) => !v)}
+              className="btn-press flex shrink-0 items-center justify-center rounded-r-lg border border-l-0 border-accent/50 bg-accent/15 px-2 text-accent transition hover:bg-accent/22 disabled:opacity-50"
+            >
+              <ChevronDown size={13} className={cn("transition-transform", reindexMenuOpen && "rotate-180")} />
+            </button>
+
+            {reindexMenuOpen && (
+              <div className="panel-pop glass-popover absolute left-0 top-full z-40 mt-1.5 min-w-[220px] rounded-xl border border-line-strong/85 p-1 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => void runMaintenance("unified_reindex_force")}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-fg-secondary transition hover:bg-raised hover:text-fg"
+                >
+                  <RefreshCw size={12} className="text-warning" />
+                  <div>
+                    <div className="font-medium text-fg">
+                      {isZh ? "全量重算（覆盖已有向量）" : "Force full rebuild"}
+                    </div>
+                    <div className="text-[10.5px] text-fg-subtle">
+                      {isZh
+                        ? "忽略已有向量，重新计算四类实体全部嵌入"
+                        : "Recomputes all 4 entity types from scratch"}
+                    </div>
+                  </div>
+                </button>
+              </div>
             )}
-            {isZh ? "从本地 SQL 增量生成向量" : "Build vector space from SQL"}
-          </button>
-          <button
-            type="button"
-            disabled={
-              maintaining !== null ||
-              !daemonOnline ||
-              stats?.catalogReindexJob?.status === "running" ||
-              config.embedding.provider === "disabled" ||
-              !(stats?.catalogPartsCount && stats.catalogPartsCount > 0)
-            }
-            onClick={() => void runMaintenance("catalog_reindex_force")}
-            className={actionBtnCls}
-          >
-            {maintaining === "catalog_reindex_force" ? (
-              <Loader2 size={12} className="animate-spin" />
-            ) : (
-              <Sparkles size={12} />
-            )}
-            {isZh ? "强制全量重算当前空间" : "Force rebuild current space"}
-          </button>
-          <button
-            type="button"
-            disabled={maintaining !== null || !daemonOnline}
-            onClick={() => void runMaintenance("reindex")}
-            className={actionBtnCls}
-          >
-            {maintaining === "reindex" ? (
-              <Loader2 size={12} className="animate-spin" />
-            ) : (
-              <Play size={12} />
-            )}
-            {isZh ? "重建私有库缺失向量" : "Reindex parts memory"}
-          </button>
+          </div>
+
           <button
             type="button"
             disabled={maintaining !== null || !daemonOnline}
@@ -1753,6 +3187,7 @@ export function PartsMemorySettingsSection({
             )}
             {isZh ? "清理闲置空间" : "Prune idle spaces"}
           </button>
+
           <button
             type="button"
             disabled={maintaining !== null || !daemonOnline}
@@ -1766,6 +3201,151 @@ export function PartsMemorySettingsSection({
             )}
             {isZh ? "压缩整理数据库" : "Compact databases"}
           </button>
+
+          <button
+            type="button"
+            disabled={maintaining !== null || !daemonOnline}
+            onClick={() => void runMaintenance("restore_seed")}
+            className={actionBtnCls}
+          >
+            {maintaining === "restore_seed" ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <RotateCcw size={12} />
+            )}
+            {isZh ? "恢复默认种子向量" : "Restore seed vectors"}
+          </button>
+        </div>
+
+        {/* Knowledge Package Diff-Merge & Private Backup Row */}
+        <div className="mt-3 border-t border-line pt-3">
+          <div className="mb-2 text-[11.5px] font-medium text-fg-secondary">
+            {isZh ? "离线参数包差量合并与私有资产备份" : "Offline Package Diff-Merge & Private Backup"}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={mergeFileInputRef}
+              type="file"
+              accept=".db,.sqlite,.sqlite3"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleMergePackageFile(file);
+              }}
+            />
+            <button
+              type="button"
+              disabled={maintaining !== null || !daemonOnline}
+              onClick={() => mergeFileInputRef.current?.click()}
+              className={actionBtnCls}
+            >
+              {maintaining === "merge_package" ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Upload size={12} />
+              )}
+              {isZh ? "导入/合并离线参数包 (.db)" : "Import / Diff-Merge Package (.db)"}
+            </button>
+
+            <button
+              type="button"
+              disabled={maintaining !== null || !daemonOnline}
+              onClick={() => void handleExportPrivate()}
+              className={actionBtnCls}
+            >
+              {maintaining === "export_private" ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Download size={12} />
+              )}
+              {isZh ? "导出私有资产备份 (.db)" : "Export Private Backup (.db)"}
+            </button>
+          </div>
+
+          {mergeResult && (
+            <div
+              className={cn(
+                "mt-2.5 rounded-lg border px-3 py-2 text-[11.5px]",
+                mergeResult.ok
+                  ? "border-success/35 bg-success/10 text-success"
+                  : "border-danger/35 bg-danger/10 text-danger",
+              )}
+            >
+              {mergeResult.ok ? (
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <Check size={13} />
+                    <span>
+                      {isZh
+                        ? `参数包差量合并完成${mergeResult.filename ? `（${mergeResult.filename}）` : ""}`
+                        : `Package merged${mergeResult.filename ? ` (${mergeResult.filename})` : ""}`}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+                    <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                      {isZh ? "新增" : "Inserted"} {mergeResult.insertedParts ?? 0}
+                    </span>
+                    <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                      {isZh ? "更新" : "Updated"} {mergeResult.updatedParts ?? 0}
+                    </span>
+                    <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                      {isZh ? "跳过" : "Skipped"} {mergeResult.skippedParts ?? 0}
+                    </span>
+                    <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                      {isZh ? "保留/合并私有" : "Private kept/merged"} {mergeResult.mergedPrivateParts ?? 0}
+                    </span>
+                    {(mergeResult.mergedSeries ?? 0) > 0 && (
+                      <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                        {isZh ? "系列" : "Series"} {mergeResult.mergedSeries}
+                      </span>
+                    )}
+                    {(mergeResult.mergedModules ?? 0) > 0 && (
+                      <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                        {isZh ? "模组" : "Modules"} {mergeResult.mergedModules}
+                      </span>
+                    )}
+                    {(mergeResult.mergedLessons ?? 0) > 0 && (
+                      <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                        {isZh ? "经验卡" : "Lessons"} {mergeResult.mergedLessons}
+                      </span>
+                    )}
+                    {(mergeResult.mergedVectors ?? 0) > 0 && (
+                      <span className="rounded bg-panel/70 px-1.5 py-0.5 text-fg-secondary">
+                        {isZh ? "向量" : "Vectors"} {mergeResult.mergedVectors}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <AlertCircle size={13} />
+                  <span>{mergeResult.error || (isZh ? "合并失败" : "Merge failed")}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {exportResult && (
+            <div
+              className={cn(
+                "mt-2.5 flex flex-wrap items-center gap-1.5 rounded-lg border px-3 py-2 text-[11.5px]",
+                exportResult.ok
+                  ? "border-success/35 bg-success/10 text-success"
+                  : "border-danger/35 bg-danger/10 text-danger",
+              )}
+            >
+              {exportResult.ok ? <Check size={13} /> : <AlertCircle size={13} />}
+              {exportResult.ok ? (
+                <span>
+                  {isZh
+                    ? `已导出 ${exportResult.filename || "parts-private-backup.db"}（${formatBytes(exportResult.bytes)} · 私有料 ${exportResult.counts?.parts ?? 0} · 手册事实 ${exportResult.counts?.facts ?? 0} · 模组 ${exportResult.counts?.modules ?? 0} · 经验卡 ${exportResult.counts?.lessons ?? 0}）`
+                    : `Exported ${exportResult.filename || "parts-private-backup.db"} (${formatBytes(exportResult.bytes)} · ${exportResult.counts?.parts ?? 0} parts, ${exportResult.counts?.modules ?? 0} modules, ${exportResult.counts?.lessons ?? 0} lessons)`}
+                </span>
+              ) : (
+                <span>{exportResult.error || (isZh ? "导出失败" : "Export failed")}</span>
+              )}
+            </div>
+          )}
         </div>
       </section>
 

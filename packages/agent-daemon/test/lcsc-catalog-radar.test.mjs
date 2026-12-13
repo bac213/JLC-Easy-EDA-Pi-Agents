@@ -9,6 +9,7 @@ import {
   parseQuantity,
 } from '../dist/tools/lcscParamParser.js';
 import { LcscCatalogStore } from '../dist/tools/lcscCatalogStore.js';
+import { PartsMemoryStore } from '../dist/tools/partsMemoryStore.js';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -399,8 +400,183 @@ test('LcscCatalogStore SQL filtering passes 5 benchmark queries & radar activate
     // C 编号主键去重验证（重复 upsert 不产生第二条）
     store.upsertOfficialPart(makePart({ lcscId: 'C47773', stock: 88888 }));
     assert.equal(store.getPart('C47773').stock, 88888);
+
+    // 雷达验证 4：向量 × 参数融合（无需任何正则特判前缀，TPRT9013 通过向量直接优先召回 RT9013，
+    // 且 3.3V 同压同封装的 RT9193 融合分压过仅 5.0V 的高余弦系列，同时保留跨厂主流与低噪亮点）
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C587158',
+        productModel: 'TPRT9013-33GB',
+        brand: 'TECH PUBLIC',
+        package: 'SOT-23-5',
+        stock: 68000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '7V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '500mA' },
+          { code: 'param_13309_nt', name: '压差', value: '300mV@(200mA)' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C15651',
+        productModel: 'RT9193-33GB',
+        brand: 'Richtek',
+        package: 'SOT-23-5',
+        stock: 40000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '5.5V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '300mA' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C20617283',
+        productModel: 'TPBL9198-50BAPRN',
+        brand: 'TECH PUBLIC',
+        package: 'SOT-23-5',
+        stock: 30000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '5.5V' },
+          { code: 'param_13306_s', name: '输出电压', value: '5V' },
+          { code: 'param_13311_n', name: '输出电流', value: '300mA' },
+        ],
+      }),
+    );
+
+    const tpRadar = store.getRelatedRadar('C587158', {
+      limit: 6,
+      semanticSeriesHits: [
+        { series_id: '011501|RT9013', score: 0.9375, mode: 'vec_to_vec' },
+        { series_id: '011501|TPBL9198', score: 0.8952, mode: 'vec_to_vec' },
+        { series_id: '011501|RT9193', score: 0.8832, mode: 'vec_to_vec' },
+        { series_id: '011501|RT9078', score: 0.868, mode: 'vec_to_vec' },
+      ],
+    });
+    assert.equal(tpRadar[0].lcsc_id, 'C47773', 'TPRT9013 must rank original RT9013-33GB #1 via vector fusion');
+    assert.ok(tpRadar[0].relation_label.includes('向量近邻') && tpRadar[0].relation_label.includes('94%'));
+    const rt9193Idx = tpRadar.findIndex((x) => x.lcsc_id === 'C15651');
+    const tpbl5vIdx = tpRadar.findIndex((x) => x.lcsc_id === 'C20617283');
+    assert.ok(rt9193Idx >= 0 && rt9193Idx < 3, '3.3V SOT-23-5 RT9193 should land in front-row vector slots');
+    assert.ok(
+      tpbl5vIdx === -1 || rt9193Idx < tpbl5vIdx,
+      '3.3V aligned RT9193 should outrank 5.0V TPBL9198 under vector+param fusion',
+    );
+    assert.ok(
+      tpRadar.some((x) => x.lcsc_id === 'C82942'),
+      'Complementary mainstream competitor (ME6211) should still be preserved',
+    );
+    assert.ok(
+      tpRadar.some((x) => x.lcsc_id === 'C39833138'),
+      'Complementary low-noise pareto highlight (GM12071) should still be preserved',
+    );
   } finally {
     store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Unified 1-SQL catalog supports scope filtering, in-place promotion, and public re-upsert never clobbers private overlay', () => {
+  const dir = makeTmpDir('lcsc-unified-scope-');
+  const cat = new LcscCatalogStore({ memoryDir: dir });
+  const mem = new PartsMemoryStore({ memoryDir: dir, seedVectors: false });
+  try {
+    cat.upsertOfficialPart(
+      makePart({
+        lcscId: 'C47773',
+        productModel: 'RT9013-33GB',
+        stock: 50000,
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+      }),
+      { library_type: 'extended' },
+    );
+    cat.upsertOfficialPart(
+      makePart({
+        lcscId: 'C82942',
+        productModel: 'ME6211C33M5G-N',
+        brand: 'Microne',
+        stock: 300000,
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+      }),
+      { library_type: 'basic' },
+    );
+    cat.upsertOfficialPart(
+      makePart({
+        lcscId: 'C180820',
+        productModel: 'RT9078-33GJ5',
+        stock: 20000,
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+      }),
+    );
+    cat.upsertOfficialPart(
+      makePart({
+        lcscId: 'C531390',
+        productModel: 'RT9058-33GX',
+        stock: 12000,
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+      }),
+    );
+
+    // Promote in place on the unified `parts` row (zero duplication)
+    mem.patchPart('C47773', {
+      trust_level: 'pinned',
+      notes: '主力 3.3V 500mA LDO',
+      tags: ['ldo', 'main'],
+      eda_device_uuid: 'uuid-c47773',
+    });
+    mem.patchPart('C82942', { trust_level: 'verified', notes: '低成本基础库' });
+    mem.patchPart('C180820', { trust_level: 'candidate', blacklisted: true, notes: '封装太小慎用' });
+
+    // Re-upserting public official data must NEVER wipe private columns
+    cat.upsertOfficialPart(
+      makePart({
+        lcscId: 'C47773',
+        productModel: 'RT9013-33GB',
+        stock: 77777,
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+      }),
+    );
+    const rt = cat.getPart('C47773');
+    assert.equal(rt.stock, 77777);
+    assert.equal(rt.trust_level, 'pinned');
+    assert.equal(rt.notes, '主力 3.3V 500mA LDO');
+    assert.deepEqual(rt.tags, ['ldo', 'main']);
+    assert.equal(rt.eda_device_uuid, 'uuid-c47773');
+
+    // Scope filters on unified queryCatalog
+    const allQ = cat.queryCatalog({ catalog: 'ldo', scope: 'all', limit: 20 });
+    assert.equal(allQ.results.length, 4);
+
+    const noBlackQ = cat.queryCatalog({ catalog: 'ldo', scope: 'all', exclude_blacklisted: true, limit: 20 });
+    assert.equal(noBlackQ.results.some((r) => r.lcsc_id === 'C180820'), false);
+
+    const privQ = cat.queryCatalog({ scope: 'private', limit: 20 });
+    assert.deepEqual(privQ.results.map((r) => r.lcsc_id).sort(), ['C180820', 'C47773', 'C82942']);
+    assert.equal(privQ.results[0].lcsc_id, 'C47773', 'pinned part should rank #1 in private scope');
+
+    const privNoBlackQ = cat.queryCatalog({ scope: 'private', exclude_blacklisted: true, limit: 20 });
+    assert.deepEqual(privNoBlackQ.results.map((r) => r.lcsc_id).sort(), ['C47773', 'C82942']);
+
+    const pinnedQ = cat.queryCatalog({ scope: 'pinned', limit: 20 });
+    assert.deepEqual(pinnedQ.results.map((r) => r.lcsc_id), ['C47773']);
+
+    const verifiedQ = cat.queryCatalog({ scope: 'verified', limit: 20 });
+    assert.deepEqual(verifiedQ.results.map((r) => r.lcsc_id), ['C82942']);
+
+    const blackQ = cat.queryCatalog({ scope: 'blacklisted', limit: 20 });
+    assert.deepEqual(blackQ.results.map((r) => r.lcsc_id), ['C180820']);
+
+    const stats = cat.getStats();
+    assert.equal(stats.totalParts, 4);
+    assert.equal(stats.totalPrivateParts, 3);
+    assert.deepEqual(stats.byTrust, { candidate: 1, verified: 1, pinned: 1 });
+    assert.equal(stats.blacklisted, 1);
+  } finally {
+    mem.close();
+    cat.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

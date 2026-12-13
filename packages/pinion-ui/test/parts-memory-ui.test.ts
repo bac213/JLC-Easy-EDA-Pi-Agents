@@ -151,11 +151,50 @@ function installFetch(): void {
     const body = typeof init?.body === "string" ? init.body : undefined;
     calls.push({ url, method, body });
 
+    if (url.startsWith("/api/settings/agent-models")) {
+      return json({
+        ok: true,
+        data: {
+          models: [{ provider: "deepseek", id: "deepseek-chat", name: "DeepSeek Chat" }],
+        },
+      });
+    }
     if (url.startsWith("/api/settings/memory")) {
-      if (method === "POST" && body?.includes("test_embedding")) {
+      if (method === "POST" && (body?.includes("test_embedding") || body?.includes('"action":"test"'))) {
         return json({ ok: true, data: { ok: true, latencyMs: 12, detectedDim: 256 } });
       }
       return json({ ok: true, data: MEMORY_PAYLOAD });
+    }
+    if (url.startsWith("/api/parts/catalog")) {
+      if (body?.includes('"action":"radar"')) {
+        return json({ ok: true, related_radar: [] });
+      }
+      if (body?.includes('"action":"datasheet_facts"')) {
+        return json({ ok: true, facts: [] });
+      }
+      return json({
+        ok: true,
+        total_matched: 1,
+        results: [
+          {
+            ...PART_FIXTURE,
+            package: PART_FIXTURE.pkg,
+            catalog_code: "013047",
+            catalog_name: "微控制器(MCU)",
+            stock: 12000,
+            private_summary: PART_FIXTURE.summary,
+          },
+        ],
+        stats: {
+          totalParts: 1,
+          totalPrivateParts: 1,
+          byTrust: { pinned: 0, verified: 0, candidate: 1 },
+          blacklisted: 0,
+          totalAttrs: 1,
+          totalSeries: 1,
+          catalogCount: 1,
+        },
+      });
     }
     if (url.startsWith("/api/memory/actions")) {
       return json({ ok: true, ...MEMORY_PAYLOAD.stats });
@@ -229,6 +268,9 @@ describe("parts memory components", () => {
     const text = doc.body.textContent ?? "";
     expect(text).toContain("物料记忆与混合 RAG");
     expect(text).toContain("SQLite 存储健康与维护");
+    expect(text).toContain("同步/重建当前模型全部向量空间");
+    expect(text).toContain("导入/合并离线参数包 (.db)");
+    expect(text).toContain("导出私有资产备份 (.db)");
     expect(calls.some((c) => c.url.startsWith("/api/settings/memory"))).toBe(true);
 
     const template = Array.from(doc.querySelectorAll("button")).find((b) =>
@@ -266,8 +308,11 @@ describe("parts memory components", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
 
-    expect(doc.body.textContent ?? "").toContain("常用物料库");
-    expect(doc.body.textContent ?? "").toContain("C123456");
+    const initialText = doc.body.textContent ?? "";
+    expect(initialText).toContain("器件库 (1)");
+    expect(initialText).toContain("已收藏/常用 (1)");
+    expect(initialText).toContain("我的常用");
+    expect(initialText).toContain("C123456");
 
     const row = Array.from(doc.querySelectorAll("button")).find((b) =>
       (b.textContent ?? "").includes("C123456"),
@@ -281,7 +326,7 @@ describe("parts memory components", () => {
     expect(text).toContain("VDD");
     expect(text).toContain("100nF 去耦");
 
-    // The filter pill shares the label, so take the detail toolbar button (last in DOM order).
+    // The scope pill shares the label, so take the detail toolbar button (last in DOM order).
     const pinBtn = Array.from(doc.querySelectorAll("button"))
       .filter((b) => (b.textContent ?? "").trim() === "置顶")
       .at(-1);

@@ -21,6 +21,11 @@ function offline(err: unknown): NextResponse {
   );
 }
 
+/**
+ * 代理统一器件库的私有资产列表（GET /api/memory/parts）、
+ * 混合 RAG 语义检索（POST mode="search" -> /api/memory/parts/search）
+ * 与单颗/批量录入（POST -> /api/memory/parts）。
+ */
 export async function GET(req: Request) {
   const search = new URL(req.url).search;
   try {
@@ -37,13 +42,15 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   const body = await readJson<Record<string, unknown>>(req);
-  const endpoint =
-    body.mode === "search" ? "/api/memory/parts/search" : "/api/memory/parts";
+  const isSearch = body.mode === "search";
+  const endpoint = isSearch ? "/api/memory/parts/search" : "/api/memory/parts";
+  const payload = { ...body };
+  if (isSearch) delete payload.mode;
   try {
     const res = await fetch(`${daemonUrl()}${endpoint}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       cache: "no-store",
       signal: AbortSignal.timeout(PROXY_TIMEOUT_MS),
     });

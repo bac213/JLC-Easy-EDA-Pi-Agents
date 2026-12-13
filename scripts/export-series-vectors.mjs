@@ -27,8 +27,10 @@ const provMod = await import(`file:///${repoRoot.replace(/\\/g, '/')}/packages/a
 const cfgMod = await import(`file:///${repoRoot.replace(/\\/g, '/')}/packages/agent-daemon/dist/tools/toolsConfig.js`);
 
 function parseArgs(argv) {
+  const defaultUnifiedDb = path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'parts-memory.db');
+  const defaultLegacyDb = path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'lcsc-catalog.db');
   const args = {
-    catalogDb: path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'lcsc-catalog.db'),
+    catalogDb: fs.existsSync(defaultUnifiedDb) ? defaultUnifiedDb : defaultLegacyDb,
     outDb: path.join(repoRoot, 'packages', 'agent-assets', 'memory', 'parts-vectors-seed.db'),
     modelsCacheDir: path.join(repoRoot, 'release', 'agent', 'pi-home', 'models-cache'),
     batchSize: 64,
@@ -51,20 +53,36 @@ if (!fs.existsSync(args.catalogDb)) {
   process.exit(1);
 }
 
-// 只读打开源 lcsc-catalog.db，不改变其单文件打包态
+// 只读打开源库（自动兼容统一 parts-memory.db 的 parts_series 表与历史 lcsc-catalog.db 的 lcsc_series 表）
 const catDb = new DatabaseSync(args.catalogDb, { readOnly: true });
+const existingSeriesTables = new Set(
+  catDb
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('parts_series', 'lcsc_series')")
+    .all()
+    .map((r) => String(r.name)),
+);
+const seriesTable = existingSeriesTables.has('parts_series')
+  ? 'parts_series'
+  : existingSeriesTables.has('lcsc_series')
+    ? 'lcsc_series'
+    : null;
+if (!seriesTable) {
+  catDb.close();
+  console.error(`源数据库 ${args.catalogDb} 中缺少 parts_series 或 lcsc_series 表`);
+  process.exit(1);
+}
 const seriesRows = catDb
   .prepare(
     `SELECT series_id, catalog_code, catalog_name, display_name, official_series, rep_lcsc_id,
             overview_text, feature_bullets_json, function_tags_json, content_hash
-     FROM lcsc_series
+     FROM ${seriesTable}
      WHERE catalog_code <> '' AND rep_lcsc_id <> ''
      ORDER BY catalog_code, series_id`,
   )
   .all();
 catDb.close();
 
-console.log(`[export-vectors] 读取源系列: ${seriesRows.length} 个 | 目标: ${args.outDb}`);
+console.log(`[export-vectors] 读取源表 ${seriesTable} (${args.catalogDb}): ${seriesRows.length} 个系列 | 目标: ${args.outDb}`);
 
 const embedCfg = {
   ...cfgMod.DEFAULT_PARTS_MEMORY_CONFIG.embedding,
@@ -129,23 +147,17 @@ try {
         });
       }
       // 直接原样拷贝已量化的 int8 向量 blob
-      tmpStore.vectors
-        .prepare(
-          `INSERT OR REPLACE INTO entity_embeddings
-           (entity_type, entity_id, partition_key, space_id, dim, quant, scale, vec_blob, content_hash, updated_at)
-           VALUES ('part_series', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          String(s.series_id),
-          String(s.catalog_code),
-          spaceId,
-          Number(hit.dim),
-          String(hit.quant),
-          Number(hit.scale),
-          hit.vec_blob,
-          String(s.content_hash ?? ''),
-          Date.now(),
-        );
+      tmpStore.upsertRawEntityEmbedding({
+        entityType: 'part_series',
+        entityId: String(s.series_id),
+        partitionKey: String(s.catalog_code),
+        spaceId,
+        dim: Number(hit.dim),
+        quant: String(hit.quant),
+        scale: Number(hit.scale),
+        vecBlob: hit.vec_blob,
+        contentHash: String(s.content_hash ?? ''),
+      });
       tmpStore.upsertSeriesVectorRef({
         series_id: String(s.series_id),
         catalog_code: String(s.catalog_code),

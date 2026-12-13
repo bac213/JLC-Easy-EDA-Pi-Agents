@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -61,7 +62,7 @@ import {
   submitModuleArtifact,
 } from './tools/workflowService.js';
 import { getPartsMemoryService } from './tools/partsMemoryService.js';
-import { getLcscCatalogStore, type CatalogParamFilter } from './tools/lcscCatalogStore.js';
+import { getLcscCatalogStore, type CatalogParamFilter, type CatalogQueryScope } from './tools/lcscCatalogStore.js';
 import { parseQuantity, resolveCanonicalKey, resolveCatalogPrefixes } from './tools/lcscParamParser.js';
 import { getSubcircuitStore, type ModuleDomain, type ModuleTrustLevel } from './tools/subcircuitStore.js';
 import {
@@ -1367,9 +1368,26 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             value: typeof f.value === 'number' ? f.value : String(f.value),
           }));
 
+        const ALLOWED_SCOPES = new Set<CatalogQueryScope>([
+          'all',
+          'private',
+          'pinned',
+          'verified',
+          'candidate',
+          'blacklisted',
+        ]);
+        const rawScope = typeof body.scope === 'string' ? body.scope.trim().toLowerCase() : 'all';
+        const scope: CatalogQueryScope = ALLOWED_SCOPES.has(rawScope as CatalogQueryScope)
+          ? (rawScope as CatalogQueryScope)
+          : 'all';
+        const excludeBlacklisted = body.exclude_blacklisted === true;
+
         const queryLimit = typeof body.limit === 'number' ? body.limit : 10;
         const qRes = catalog.queryCatalog({
+          scope,
+          exclude_blacklisted: excludeBlacklisted,
           catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
+          series_id: typeof body.series_id === 'string' ? body.series_id : undefined,
           query: typeof body.query === 'string' ? body.query : undefined,
           package: typeof body.package === 'string' ? body.package : undefined,
           basic_only: body.basic_only === true,
@@ -1381,51 +1399,101 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           limit: queryLimit,
         });
 
-        // 当用户传了语义 query 且结构化 FTS 命中不足时，借助库 2 part_series 向量+Reranker 补召回（按品类分区）
+        // 当用户传了语义/型号 query 且词法命中不足时，融合全库预存向量（仅在 scope='all' 下启用，严格锁品类、0 模型 vec-to-vec <1ms + 自由文本向量）
+        // 规则：精确 C 编号、显式 series_id 家族筛选、硬数值 filter 或私有 scope 下不做公有向量补塞，避免噪音干扰
         const rawQueryStr = typeof body.query === 'string' ? body.query.trim() : '';
-        if (rawQueryStr && qRes.results.length < queryLimit && filters.length === 0) {
+        const isExactLcscQuery = /^C\d{3,}$/i.test(rawQueryStr);
+        const explicitSeriesFilter = typeof body.series_id === 'string' && body.series_id.trim().length > 0;
+        const vectorFusionByLcsc = new Map<string, { score: number; mode?: string }>();
+        if (
+          scope === 'all' &&
+          rawQueryStr &&
+          !isExactLcscQuery &&
+          !explicitSeriesFilter &&
+          qRes.results.length < queryLimit &&
+          filters.length === 0
+        ) {
           try {
             const catPrefixes = resolveCatalogPrefixes(typeof body.catalog === 'string' ? body.catalog : undefined);
-            const targetCat = catPrefixes.length === 1 && catPrefixes[0].length >= 6 ? catPrefixes[0] : undefined;
-            const seriesPool = catalog.listSeries(targetCat, 80);
-            if (seriesPool.length > 0) {
-              const vecSeries = await memory.hybridRankEntities({
-                entityType: 'part_series',
+            const distinctLexCats = Array.from(
+              new Set(qRes.results.map((r) => r.catalog_code).filter(Boolean)),
+            );
+            const hasNaturalLanguage = /[\u4e00-\u9fa5]|\s/.test(rawQueryStr);
+            const singleLexCat = distinctLexCats.length === 1 ? distinctLexCats[0] : undefined;
+            const targetCatCode =
+              catPrefixes.length === 1 && catPrefixes[0].length >= 6
+                ? catPrefixes[0]
+                : singleLexCat;
+
+            // 短纯型号串若跨多品类命中（如搜 "9013" 同时出 LDO + BJT），不跑无分区自由向量，避免跨品类噪音
+            const shouldFuseVectors =
+              qRes.results.length === 0 ||
+              Boolean(targetCatCode) ||
+              catPrefixes.length > 0 ||
+              hasNaturalLanguage;
+
+            if (shouldFuseVectors) {
+              const primaryAnchor =
+                singleLexCat && qRes.results.length > 0 ? qRes.results[0] : undefined;
+              const vecRefs = await memory.searchVectorSeriesRefs({
                 query: rawQueryStr,
-                partitionKey: targetCat,
-                corpus: seriesPool.map((s) => ({
-                  id: s.series_id,
-                  partitionKey: s.catalog_code,
-                  contentHash: s.content_hash,
-                  docText: [
-                    s.display_name,
-                    s.official_series,
-                    s.catalog_name,
-                    s.overview_text,
-                    s.feature_bullets.slice(0, 3).join(' '),
-                    s.function_tags.join(' '),
-                  ]
-                    .filter(Boolean)
-                    .join(' | '),
-                  item: s,
-                })),
-                ftsHits: [],
-                limit: Math.max(4, queryLimit - qRes.results.length),
-                rerankThreshold: 0.55,
-                fallbackMinScore: 0.5,
-                maxLazyEmbed: 24,
+                catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
+                catalogCode: targetCatCode,
+                ...(primaryAnchor
+                  ? {
+                      anchorSeriesId: primaryAnchor.series_id,
+                      anchorLcscId: primaryAnchor.lcsc_id,
+                      anchorMpn: primaryAnchor.model,
+                      excludeSeriesId: primaryAnchor.series_id,
+                    }
+                  : {}),
+                limit: Math.min(12, Math.max(6, queryLimit - qRes.results.length)),
               });
+
               const seenIds = new Set(qRes.results.map((r) => r.lcsc_id));
+              const seenSeries = new Set(qRes.results.map((r) => r.series_id).filter(Boolean));
               const pkgNeedle = typeof body.package === 'string' ? body.package.trim().toLowerCase() : '';
-              for (const hit of vecSeries.results) {
-                if (qRes.results.length >= queryLimit) break;
-                const rep = catalog.getPart(hit.item.rep_lcsc_id);
-                if (!rep || seenIds.has(rep.lcsc_id)) continue;
-                if (pkgNeedle && !rep.package.toLowerCase().includes(pkgNeedle)) continue;
-                if (body.basic_only === true && rep.library_type !== 'basic' && rep.library_type !== 'preferred') continue;
-                if (body.in_stock_only === true && rep.stock <= 0) continue;
-                seenIds.add(rep.lcsc_id);
-                qRes.results.push(rep);
+              const maxAppend =
+                qRes.results.length === 0
+                  ? queryLimit
+                  : Math.min(6, queryLimit - qRes.results.length);
+              let appended = 0;
+
+              for (const hit of vecRefs) {
+                if (appended >= maxAppend || qRes.results.length >= queryLimit) break;
+                if (seenSeries.has(hit.series_id)) continue;
+                // 有词法精确命中时提高阈值，确保只融合高置信度同族/跨厂平替（如 TPRT9013 → RT9013 0.94）
+                const minScore =
+                  qRes.results.length === 0
+                    ? 0.45
+                    : hit.mode === 'vec_to_vec'
+                      ? 0.82
+                      : 0.65;
+                if (hit.score < minScore) continue;
+
+                // 从该系列下挑最符合封装/库别/库存过滤条件的代表料（不因默认 rep 封装不同而漏掉整族）
+                const seriesMembers = catalog.getSeriesMembers(hit.series_id, undefined, 12);
+                const candidates =
+                  seriesMembers.length > 0
+                    ? seriesMembers
+                    : [catalog.getPart(hit.rep_lcsc_id)].filter((x): x is NonNullable<typeof x> => Boolean(x));
+                const picked = candidates.find((rep) => {
+                  if (seenIds.has(rep.lcsc_id)) return false;
+                  if (excludeBlacklisted && rep.blacklisted) return false;
+                  if (targetCatCode && rep.catalog_code !== targetCatCode) return false;
+                  if (pkgNeedle && !rep.package.toLowerCase().includes(pkgNeedle)) return false;
+                  if (body.basic_only === true && rep.library_type !== 'basic' && rep.library_type !== 'preferred') {
+                    return false;
+                  }
+                  if (body.in_stock_only === true && rep.stock <= 0) return false;
+                  return true;
+                });
+                if (!picked) continue;
+                seenIds.add(picked.lcsc_id);
+                seenSeries.add(hit.series_id);
+                qRes.results.push(picked);
+                vectorFusionByLcsc.set(picked.lcsc_id, { score: hit.score, mode: hit.mode });
+                appended += 1;
               }
             }
           } catch {
@@ -1446,35 +1514,59 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
 
         const results = qRes.results.map((r) => {
-          const priv = memStore.getPart(r.lcsc_id);
           const facts = memStore.listDatasheetFacts(r.lcsc_id);
-          const paramsObj: Record<string, string> = {};
+          const paramsObj: Record<string, string> = { ...r.private_params };
           for (const a of r.attrs) {
             paramsObj[a.paramName] = paramsObj[a.paramName]
               ? `${paramsObj[a.paramName]}；${a.valueText}`
               : a.valueText;
           }
           const warnList = warnById.get(r.lcsc_id);
+          const vecFusion = vectorFusionByLcsc.get(r.lcsc_id);
+          const isPrivate = r.trust_level !== 'catalog' || r.blacklisted;
+          const summaryText = r.description
+            ? r.description.slice(0, 200)
+            : r.private_summary || undefined;
           return {
             lcsc_id: r.lcsc_id,
             mpn: r.model,
             brand: r.brand,
+            series_id: r.series_id,
             catalog_code: r.catalog_code,
             catalog_name: r.catalog_name,
             package: r.package,
             library_type: r.library_type,
             stock: r.stock,
             ...(r.unit_price !== null ? { unit_price: r.unit_price } : {}),
-            ...(r.description ? { summary: r.description.slice(0, 200) } : {}),
+            ...(summaryText ? { summary: summaryText } : {}),
+            ...(r.description ? { description: r.description } : {}),
+            ...(r.value ? { value: r.value } : {}),
+            ...(r.datasheet_url ? { datasheet_url: r.datasheet_url } : {}),
             params: paramsObj,
-            ...(priv
+            ...(vecFusion
+              ? { match_source: 'vector_fusion' as const, vector_score: vecFusion.score }
+              : {}),
+            trust_level: r.trust_level,
+            blacklisted: r.blacklisted,
+            tags: r.tags,
+            notes: r.notes,
+            private_summary: r.private_summary,
+            pins: r.pins,
+            projects: r.projects,
+            use_count: r.use_count,
+            eda_device_uuid: r.eda_device_uuid,
+            datasheet_path: r.datasheet_path,
+            last_used_at: r.last_used_at,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            ...(isPrivate
               ? {
                   memory_overlay: {
-                    trust_level: priv.trust_level,
-                    blacklisted: priv.blacklisted,
-                    ...(priv.notes ? { notes: priv.notes } : {}),
-                    ...(priv.eda_device_uuid ? { eda_device_uuid: priv.eda_device_uuid } : {}),
-                    use_count: priv.use_count,
+                    trust_level: r.trust_level,
+                    blacklisted: r.blacklisted,
+                    ...(r.notes ? { notes: r.notes } : {}),
+                    ...(r.eda_device_uuid ? { eda_device_uuid: r.eda_device_uuid } : {}),
+                    use_count: r.use_count,
                   },
                 }
               : {}),
@@ -1483,7 +1575,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           };
         });
 
-        // 无本地 SQL 参数库兜底：
+        // 无本地 SQL 参数库兜底（仅 scope === 'all' 时启用，私有视图为空绝不越权拉公有商城）：
         // 1) 先查轻量化种子向量库（支持 Lite 免模型 + Standard + Pro 自定义空间）：
         //    前 4 位并发拉取最新实时库存/价格/参数（+ Write-Through），第 5 位起仅出型号与 C 编号（若本地 SQL 恰好存在则附本地参数）！
         // 2) 若种子向量无命中（如零 SQL 查精确阻容 E96 数值 4.99k 0402），直接拼关键词走 pro.lceda.cn 实时查前 4 位 + 后排精简！
@@ -1501,7 +1593,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           .filter(Boolean)
           .join(' ')
           .trim();
-        if (results.length === 0 && liveSeedQuery) {
+        if (scope === 'all' && results.length === 0 && liveSeedQuery) {
           const MAX_LIVE_HYDRATE = 4;
           const hasExactPassiveValueFilter = filters.some((f) => {
             const k = resolveCanonicalKey(f.param, f.param);
@@ -1662,7 +1754,10 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         if (body.include_radar !== false && anchorId) {
           const anchorPart = catalog.getPart(anchorId);
           if (anchorPart) {
-            let semanticSeriesIds: string[] | undefined;
+            const radarLimitVal = typeof body.radar_limit === 'number' ? body.radar_limit : 6;
+            let semanticSeriesHits:
+              | Array<{ series_id: string; score: number; mode?: 'vec_to_vec' | 'text_vec' | 'lite_rerank' }>
+              | undefined;
             try {
               const seedQuery = [
                 anchorPart.catalog_name,
@@ -1673,27 +1768,28 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
                 .filter(Boolean)
                 .join(' ')
                 .slice(0, 240);
-              semanticSeriesIds = await memory.recallPartitionedSeriesIds({
+              semanticSeriesHits = await memory.recallRadarSemanticSeries({
                 catalogCode: anchorPart.catalog_code,
-                query: seedQuery,
-                excludeSeriesId: anchorPart.series_id,
-                seriesPool: catalog.listSeries(anchorPart.catalog_code, 60),
-                limit: 6,
-                maxLazyEmbed: 20,
+                catalogName: anchorPart.catalog_name,
+                anchorSeriesId: anchorPart.series_id,
+                anchorLcscId: anchorPart.lcsc_id,
+                anchorMpn: anchorPart.model,
+                seedQuery,
+                limit: Math.max(12, radarLimitVal * 2),
               });
             } catch {
-              // fallback to FTS radar
+              // fallback to structural + FTS radar
             }
             related_radar = catalog.getRelatedRadar(anchorPart, {
-              limit: typeof body.radar_limit === 'number' ? body.radar_limit : 6,
-              ...(semanticSeriesIds && semanticSeriesIds.length > 0 ? { semanticSeriesIds } : {}),
+              limit: radarLimitVal,
+              ...(semanticSeriesHits && semanticSeriesHits.length > 0 ? { semanticSeriesHits } : {}),
             });
           }
         }
 
         sendJson(200, {
           ok: true,
-          total_matched: qRes.total_matched,
+          total_matched: Math.max(qRes.total_matched, results.length),
           unknown_counts: qRes.unknown_counts,
           results,
           ...(related_radar && related_radar.length > 0 ? { related_radar } : {}),
@@ -1743,8 +1839,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           sendJson(200, { ok: true, found: false, related_radar: [] });
           return;
         }
-        // 库 2 语义系列召回（按 catalog_code 强分区隔离，懒加载向量 + Reranker）
-        let semanticSeriesIds: string[] | undefined;
+        // 库 2 全品类预存向量召回（按 catalog_code 强分区隔离，优先 0 模型 vec-to-vec <1ms，兼容 Lite/Standard/Pro）
+        const radarLimitVal = typeof body.limit === 'number' ? body.limit : 6;
+        let semanticSeriesHits:
+          | Array<{ series_id: string; score: number; mode?: 'vec_to_vec' | 'text_vec' | 'lite_rerank' }>
+          | undefined;
         try {
           const seedQuery = [
             anchor.catalog_name,
@@ -1755,31 +1854,56 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             .filter(Boolean)
             .join(' ')
             .slice(0, 260);
-          semanticSeriesIds = await getPartsMemoryService().recallPartitionedSeriesIds({
+          semanticSeriesHits = await getPartsMemoryService().recallRadarSemanticSeries({
             catalogCode: anchor.catalog_code,
-            query: seedQuery,
-            excludeSeriesId: anchor.series_id,
-            seriesPool: catalog.listSeries(anchor.catalog_code, 80),
-            limit: 8,
-            maxLazyEmbed: 32,
+            catalogName: anchor.catalog_name,
+            anchorSeriesId: anchor.series_id,
+            anchorLcscId: anchor.lcsc_id,
+            anchorMpn: anchor.model,
+            seedQuery,
+            limit: Math.max(12, radarLimitVal * 2),
           });
         } catch {
           // 向量/重排异常不影响结构化雷达主路径
         }
         const radar = catalog.getRelatedRadar(anchor, {
-          limit: typeof body.limit === 'number' ? body.limit : 6,
-          ...(semanticSeriesIds && semanticSeriesIds.length > 0 ? { semanticSeriesIds } : {}),
+          limit: radarLimitVal,
+          ...(semanticSeriesHits && semanticSeriesHits.length > 0 ? { semanticSeriesHits } : {}),
         });
+        const sameSeriesMembers = anchor.series_id
+          ? catalog.getSeriesMembers(anchor.series_id, anchor.lcsc_id, 24).map((m) => {
+              const keySpecs = m.attrs
+                .filter((a) =>
+                  ['vout', 'iout', 'vin', 'resistance', 'capacitance', 'inductance', 'voltage_rating', 'tolerance', 'temp_coeff', 'frequency'].includes(
+                    a.canonicalKey,
+                  ),
+                )
+                .slice(0, 4)
+                .map((a) => `${a.paramName}: ${a.valueText}`);
+              return {
+                lcsc_id: m.lcsc_id,
+                mpn: m.model,
+                brand: m.brand,
+                package: m.package,
+                library_type: m.library_type,
+                stock: m.stock,
+                ...(m.unit_price !== null ? { unit_price: m.unit_price } : {}),
+                key_specs: keySpecs,
+              };
+            })
+          : [];
         sendJson(200, {
           ok: true,
           found: true,
           anchor: {
             lcsc_id: anchor.lcsc_id,
             mpn: anchor.model,
+            series_id: anchor.series_id,
             catalog_code: anchor.catalog_code,
             catalog_name: anchor.catalog_name,
             package: anchor.package,
           },
+          same_series_members: sameSeriesMembers,
           related_radar: radar,
         });
       } catch (err) {
@@ -2541,6 +2665,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
 
         const partMatch = /^\/api\/memory\/parts\/([^/]+)$/.exec(urlPath);
+        if (partMatch && req.method === 'GET') {
+          const found = memory.getPart(decodeURIComponent(partMatch[1]), true);
+          if (!found) {
+            sendJson(404, { ok: false, error: '未找到该物料或 lcsc_id 非法' });
+            return;
+          }
+          sendJson(200, { ok: true, part: found });
+          return;
+        }
         if (partMatch && req.method === 'PATCH') {
           const body = await readJsonBody();
           const patched = memory.patchPart(decodeURIComponent(partMatch[1]), body as never);
@@ -2565,6 +2698,22 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
 
+        if (urlPath === '/api/memory/unified-reindex' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const job = memory.startUnifiedReindex({
+            force: body.force === true,
+            rebuildSeries: body.rebuildSeries === true,
+            batchSize: typeof body.batchSize === 'number' ? body.batchSize : undefined,
+          });
+          sendJson(200, { ok: job.status !== 'error', job });
+          return;
+        }
+
+        if (urlPath === '/api/memory/unified-reindex/status' && req.method === 'GET') {
+          sendJson(200, { ok: true, job: memory.getUnifiedReindexStatus() });
+          return;
+        }
+
         if (urlPath === '/api/memory/reindex' && req.method === 'POST') {
           sendJson(200, { ok: true, ...(await memory.reindexActiveSpace()) });
           return;
@@ -2586,6 +2735,139 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
 
+        if (urlPath === '/api/memory/merge-package' && req.method === 'POST') {
+          const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+          const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
+          let tempPath: string | null = null;
+          let targetDbPath = '';
+          let filename = '';
+          try {
+            if (contentType.includes('application/octet-stream')) {
+              const chunks: Buffer[] = [];
+              for await (const chunk of req) {
+                chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+              }
+              const buf = Buffer.concat(chunks);
+              if (buf.length < 16 || !buf.subarray(0, 16).equals(SQLITE_MAGIC)) {
+                sendJson(400, { ok: false, error: '上传的文件不是有效的 SQLite 参数包 (.db)' });
+                return;
+              }
+              const hdrName = req.headers['x-filename'];
+              filename =
+                typeof hdrName === 'string' && hdrName.trim()
+                  ? decodeURIComponent(hdrName.trim())
+                  : 'package.db';
+              tempPath = path.join(os.tmpdir(), `eda-merge-pack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
+              await fs.writeFile(tempPath, buf);
+              targetDbPath = tempPath;
+            } else {
+              const body = await readJsonBody();
+              if (typeof body.db_path === 'string' && body.db_path.trim()) {
+                targetDbPath = path.resolve(body.db_path.trim());
+                filename = path.basename(targetDbPath);
+                try {
+                  const fh = await fs.open(targetDbPath, 'r');
+                  try {
+                    const hdr = Buffer.alloc(16);
+                    const { bytesRead } = await fh.read(hdr, 0, 16, 0);
+                    if (bytesRead < 16 || !hdr.equals(SQLITE_MAGIC)) {
+                      sendJson(400, { ok: false, error: '指定路径不是有效的 SQLite 参数包 (.db)' });
+                      return;
+                    }
+                  } finally {
+                    await fh.close();
+                  }
+                } catch {
+                  sendJson(400, { ok: false, error: `找不到或无法读取参数包文件: ${targetDbPath}` });
+                  return;
+                }
+              } else if (typeof body.data_base64 === 'string' && body.data_base64.trim()) {
+                const buf = Buffer.from(body.data_base64.trim(), 'base64');
+                if (buf.length < 16 || !buf.subarray(0, 16).equals(SQLITE_MAGIC)) {
+                  sendJson(400, { ok: false, error: '上传的 Base64 数据不是有效的 SQLite 参数包 (.db)' });
+                  return;
+                }
+                filename =
+                  typeof body.filename === 'string' && body.filename.trim()
+                    ? body.filename.trim()
+                    : 'package.db';
+                tempPath = path.join(os.tmpdir(), `eda-merge-pack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
+                await fs.writeFile(tempPath, buf);
+                targetDbPath = tempPath;
+              } else {
+                sendJson(400, {
+                  ok: false,
+                  error: '请提供 db_path、data_base64 或直接以 application/octet-stream 上传 .db 文件',
+                });
+                return;
+              }
+            }
+            const report = memory.mergeKnowledgePackage(targetDbPath);
+            sendJson(report.ok ? 200 : 400, {
+              ...report,
+              ...(filename ? { filename } : {}),
+            });
+          } finally {
+            if (tempPath) {
+              for (const suffix of ['', '-wal', '-shm']) {
+                await fs.rm(`${tempPath}${suffix}`, { force: true }).catch(() => undefined);
+              }
+            }
+          }
+          return;
+        }
+
+        if (urlPath === '/api/memory/export-private' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const format = body.format === 'binary' ? 'binary' : 'json';
+          const explicitOut = typeof body.out_path === 'string' && body.out_path.trim() ? path.resolve(body.out_path.trim()) : '';
+          const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+          const defaultFilename = `parts-private-backup-${stamp}.db`;
+          const targetPath =
+            explicitOut ||
+            path.join(os.tmpdir(), `eda-private-export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.db`);
+          const filename = explicitOut ? path.basename(explicitOut) : defaultFilename;
+          try {
+            const exported = memory.exportPrivateAssets(targetPath);
+            if (!exported.ok) {
+              sendJson(500, { ok: false, error: exported.error ?? '导出私有资产失败' });
+              return;
+            }
+            const buf = await fs.readFile(exported.path);
+            if (format === 'binary') {
+              res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Disposition': `attachment; filename="${filename}"`,
+                'Cache-Control': 'no-store',
+                'Content-Length': String(buf.byteLength),
+              });
+              res.end(buf);
+              return;
+            }
+            sendJson(200, {
+              ok: true,
+              path: explicitOut || filename,
+              filename,
+              bytes: exported.bytes,
+              counts: exported.counts,
+              data_base64: buf.toString('base64'),
+            });
+          } finally {
+            if (!explicitOut) {
+              for (const suffix of ['', '-wal', '-shm']) {
+                await fs.rm(`${targetPath}${suffix}`, { force: true }).catch(() => undefined);
+              }
+            }
+          }
+          return;
+        }
+
+        if (urlPath === '/api/memory/restore-seed' && req.method === 'POST') {
+          const result = memory.restoreSeedVectors();
+          sendJson(result.ok ? 200 : 404, result);
+          return;
+        }
+
         if (urlPath === '/api/memory/compact' && req.method === 'POST') {
           sendJson(200, memory.compact());
           return;
@@ -2599,12 +2881,20 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
 
         if (urlPath === '/api/memory/test-embedding' && req.method === 'POST') {
-          sendJson(200, await memory.testEmbedding());
+          const body = await readJsonBody().catch(() => ({}));
+          sendJson(200, await memory.testEmbedding(body as never));
           return;
         }
 
         if (urlPath === '/api/memory/test-reranker' && req.method === 'POST') {
-          sendJson(200, await memory.testReranker());
+          const body = await readJsonBody().catch(() => ({}));
+          sendJson(200, await memory.testReranker(body as never));
+          return;
+        }
+
+        if (urlPath === '/api/memory/test-summarizer' && req.method === 'POST') {
+          const body = await readJsonBody().catch(() => ({}));
+          sendJson(200, await memory.testSummarizer(body as never));
           return;
         }
       } catch (err) {

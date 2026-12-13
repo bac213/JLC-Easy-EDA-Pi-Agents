@@ -5,10 +5,14 @@ import type { PartSearchResult } from './partsService.js';
 import {
   clearToolsConfigCache,
   readToolsConfig,
+  resolveEmbeddingBaseUrl,
   resolveMemorySummarizerApiKey,
   resolveMemorySummarizerBaseUrl,
   resolvePiHomeDir,
-  type MemoryTrustLevel,
+  resolveRerankerBaseUrl,
+  resolveSummarizerConfig,
+  updateMemoryToolsConfig,
+  type PartTrustLevel,
   type PartsMemoryConfig,
   type ToolsConfig,
 } from './toolsConfig.js';
@@ -17,16 +21,21 @@ import {
   buildPartDocumentText,
   isValidLcscId,
   normalizeLcscId,
+  type ExportPrivateAssetsResult,
+  type KnowledgePackageMergeReport,
   type ListPartsFilter,
   type PartCandidate,
   type PartMemoryRecord,
   type PartUpsertInput,
   type PartsMemorySearchFilters,
   type PartsMemoryStats,
+  type RestoreSeedVectorsResult,
   type SeriesVectorRef,
+  type UnifiedReindexJob,
 } from './partsMemoryStore.js';
 import { extractSeriesMetadata, resolveCatalogPrefixes } from './lcscParamParser.js';
-import { getLcscCatalogStore } from './lcscCatalogStore.js';
+import { LcscCatalogStore } from './lcscCatalogStore.js';
+import { LessonSkillStore, reloadLessonSkillStoreIfLoaded } from './lessonSkillStore.js';
 import {
   computeEmbeddingSpaceId,
   createEmbeddingDriver,
@@ -39,7 +48,8 @@ import {
   type RerankerDriver,
 } from './partsMemoryProviders.js';
 const RRF_K = 60;
-const TRUST_BOOST: Record<MemoryTrustLevel, number> = {
+const TRUST_BOOST: Record<PartTrustLevel, number> = {
+  catalog: 0,
   candidate: 0,
   verified: 0.002,
   pinned: 0.004,
@@ -73,7 +83,10 @@ export interface PartsMemorySearchResultItem {
   pkg: string;
   value: string;
   library_type: string;
-  trust_level: MemoryTrustLevel;
+  trust_level: PartTrustLevel;
+  blacklisted?: boolean;
+  eda_device_uuid?: string;
+  datasheet_path?: string;
   use_count: number;
   pins: Record<string, string>;
   tags: string[];
@@ -210,6 +223,46 @@ function calibrateRerankScore(raw: number, provider: string): number {
   return raw;
 }
 
+function makeIdleUnifiedReindexJob(): UnifiedReindexJob {
+  return {
+    status: 'idle',
+    phase: 'idle',
+    total: 0,
+    done: 0,
+    embedded: 0,
+    skipped: 0,
+    breakdown: {
+      part: { total: 0, done: 0, embedded: 0, skipped: 0 },
+      module: { total: 0, done: 0, embedded: 0, skipped: 0 },
+      lesson: { total: 0, done: 0, embedded: 0, skipped: 0 },
+      part_series: { total: 0, done: 0, embedded: 0, skipped: 0 },
+    },
+  };
+}
+
+function cloneUnifiedReindexJob(job: UnifiedReindexJob): UnifiedReindexJob {
+  return {
+    ...job,
+    breakdown: {
+      part: { ...job.breakdown.part },
+      module: { ...job.breakdown.module },
+      lesson: { ...job.breakdown.lesson },
+      part_series: { ...job.breakdown.part_series },
+    },
+  };
+}
+
+function isLocalEndpointUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  } catch {
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(rawUrl);
+  }
+}
+
 export class PartsMemoryService {
   private readonly store: PartsMemoryStore;
   private readonly opts: PartsMemoryServiceOptions;
@@ -217,6 +270,8 @@ export class PartsMemoryService {
   private embeddingSignature = '';
   private rerankerDriver: RerankerDriver | null = null;
   private rerankerSignature = '';
+  private unifiedReindexJob: UnifiedReindexJob = makeIdleUnifiedReindexJob();
+  private unifiedReindexPromise: Promise<UnifiedReindexJob> | null = null;
   private catalogReindexJob: NonNullable<PartsMemoryStats['catalogReindexJob']> = {
     status: 'idle',
     total: 0,
@@ -262,25 +317,80 @@ export class PartsMemoryService {
       ...(this.opts.modelsCacheDir ? { modelsCacheDir: this.opts.modelsCacheDir } : {}),
     };
   }
+  private effectiveEmbeddingCfg(
+    emb: PartsMemoryConfig['embedding'],
+  ): PartsMemoryConfig['embedding'] {
+    const resolvedBase = resolveEmbeddingBaseUrl(emb);
+    return resolvedBase ? { ...emb, baseUrl: resolvedBase } : emb;
+  }
+  private effectiveRerankerCfg(
+    rer: PartsMemoryConfig['reranker'],
+  ): PartsMemoryConfig['reranker'] {
+    const resolvedBase = resolveRerankerBaseUrl(rer);
+    return resolvedBase ? { ...rer, baseUrl: resolvedBase } : rer;
+  }
   private getEmbeddingDriver(cfg: PartsMemoryConfig): EmbeddingDriver {
     if (this.opts.embeddingDriver) return this.opts.embeddingDriver;
-    const signature = JSON.stringify(cfg.embedding);
+    const eff = this.effectiveEmbeddingCfg(cfg.embedding);
+    const signature = JSON.stringify(eff);
     if (!this.embeddingDriver || this.embeddingSignature !== signature) {
       this.embeddingDriver?.dispose();
-      this.embeddingDriver = createEmbeddingDriver(cfg.embedding, this.providerOpts());
+      this.embeddingDriver = createEmbeddingDriver(eff, this.providerOpts());
       this.embeddingSignature = signature;
     }
     return this.embeddingDriver;
   }
   private getRerankerDriver(cfg: PartsMemoryConfig): RerankerDriver {
     if (this.opts.rerankerDriver) return this.opts.rerankerDriver;
-    const signature = JSON.stringify(cfg.reranker);
+    const eff = this.effectiveRerankerCfg(cfg.reranker);
+    const signature = JSON.stringify(eff);
     if (!this.rerankerDriver || this.rerankerSignature !== signature) {
       this.rerankerDriver?.dispose();
-      this.rerankerDriver = createRerankerDriver(cfg.reranker, this.providerOpts());
+      this.rerankerDriver = createRerankerDriver(eff, this.providerOpts());
       this.rerankerSignature = signature;
     }
     return this.rerankerDriver;
+  }
+  /**
+   * 统一解析当前查询应使用的向量空间候选列表（对齐 activeSpaceId / configuredSpaceId / 异量化兼容空间）：
+   * - 若用户显式选定了 activeSpaceId 且与当前查询向量维度及模型兼容，优先使用；
+   * - 其次使用当前配置的 provider:modelId:dim:quantization 空间；
+   * - 最后兼容同一模型的另一种量化空间（int8 <-> fp16）。
+   */
+  private resolveCandidateSpacesForQuery(
+    cfg: PartsMemoryConfig,
+    queryVecDim: number,
+  ): { primarySpaceId: string; candidateSpaces: string[] } {
+    const configuredSpaceId = computeEmbeddingSpaceId(cfg.embedding, queryVecDim);
+    const candidateSpaces: string[] = [];
+    const activePref = cfg.activeSpaceId?.trim();
+    if (activePref) {
+      if (activePref === configuredSpaceId) {
+        candidateSpaces.push(activePref);
+      } else {
+        const meta = this.store.listSpaces().find((s) => s.space_id === activePref);
+        if (
+          meta &&
+          meta.dim === queryVecDim &&
+          meta.provider === cfg.embedding.provider &&
+          meta.model_id === cfg.embedding.modelId
+        ) {
+          candidateSpaces.push(activePref);
+        }
+      }
+    }
+    if (!candidateSpaces.includes(configuredSpaceId)) {
+      candidateSpaces.push(configuredSpaceId);
+    }
+    const altQuant = cfg.embedding.quantization === 'int8' ? 'fp16' : 'int8';
+    const altSpaceId = computeEmbeddingSpaceId(
+      { ...cfg.embedding, quantization: altQuant },
+      queryVecDim,
+    );
+    if (!candidateSpaces.includes(altSpaceId)) {
+      candidateSpaces.push(altSpaceId);
+    }
+    return { primarySpaceId: candidateSpaces[0], candidateSpaces };
   }
   /* ---------------------------------------------------------------- *
    * Hybrid retrieval
@@ -315,15 +425,26 @@ export class PartsMemoryService {
       if (!queryVec || queryVec.length === 0) {
         degraded.push(`vector: ${embedding.lastError ?? 'embedding 未返回向量'}`);
       } else {
-        spaceId = computeEmbeddingSpaceId(cfg.embedding, queryVec.length);
-        this.store.touchSpace(spaceId, {
+        const { primarySpaceId, candidateSpaces } = this.resolveCandidateSpacesForQuery(
+          cfg,
+          queryVec.length,
+        );
+        spaceId = primarySpaceId;
+        this.store.touchSpace(primarySpaceId, {
           provider: cfg.embedding.provider,
           modelId: cfg.embedding.modelId,
           dim: queryVec.length,
           quant: cfg.embedding.quantization,
         });
         try {
-          vectorCandidates = this.store.searchVectorCandidates(spaceId, queryVec, filters, recall);
+          for (const sid of candidateSpaces) {
+            const hits = this.store.searchVectorCandidates(sid, queryVec, filters, recall);
+            if (hits.length > 0) {
+              vectorCandidates = hits;
+              spaceId = sid;
+              break;
+            }
+          }
         } catch (err) {
           degraded.push(`vector: ${formatError(err)}`);
         }
@@ -388,6 +509,9 @@ export class PartsMemoryService {
       value: entry.part.value,
       library_type: entry.part.library_type,
       trust_level: entry.part.trust_level,
+      blacklisted: entry.part.blacklisted,
+      eda_device_uuid: entry.part.eda_device_uuid,
+      datasheet_path: entry.part.datasheet_path,
       use_count: entry.part.use_count,
       pins: entry.part.pins,
       tags: entry.part.tags,
@@ -803,8 +927,8 @@ export class PartsMemoryService {
   listParts(filter: ListPartsFilter = {}): { total: number; items: PartMemoryRecord[] } {
     return this.store.listParts(filter);
   }
-  getPart(lcscId: string): PartMemoryRecord | null {
-    return this.store.getPart(lcscId);
+  getPart(lcscId: string, includeCatalog = false): PartMemoryRecord | null {
+    return this.store.getPart(lcscId, { includeCatalog });
   }
   importParts(items: PartUpsertInput[]): { ok: boolean; count: number; lcsc_ids: string[]; error?: string } {
     const ids: string[] = [];
@@ -915,8 +1039,12 @@ export class PartsMemoryService {
           if (!queryVec || queryVec.length === 0) {
             degraded.push(`vector: ${embedding.lastError ?? 'embedding 未返回向量'}`);
           } else {
-            spaceId = computeEmbeddingSpaceId(cfg.embedding, queryVec.length);
-            this.store.touchSpace(spaceId, {
+            const { primarySpaceId, candidateSpaces } = this.resolveCandidateSpacesForQuery(
+              cfg,
+              queryVec.length,
+            );
+            spaceId = primarySpaceId;
+            this.store.touchSpace(primarySpaceId, {
               provider: cfg.embedding.provider,
               modelId: cfg.embedding.modelId,
               dim: queryVec.length,
@@ -924,7 +1052,7 @@ export class PartsMemoryService {
             });
             const existingHashes = this.store.getEntityEmbeddingHashes({
               entityType: opts.entityType,
-              spaceId,
+              spaceId: primarySpaceId,
               partitionKey: opts.partitionKey,
             });
             const maxLazy = Math.max(0, opts.maxLazyEmbed ?? 48);
@@ -944,7 +1072,7 @@ export class PartsMemoryService {
                     entityType: opts.entityType,
                     entityId: missing[i].id,
                     partitionKey: missing[i].partitionKey ?? opts.partitionKey,
-                    spaceId,
+                    spaceId: primarySpaceId,
                     vector: vec,
                     quant: cfg.embedding.quantization,
                     contentHash: missing[i].contentHash,
@@ -955,13 +1083,21 @@ export class PartsMemoryService {
                 degraded.push(`vector_sync: ${embedding.lastError ?? '增量向量化未返回结果'}`);
               }
             }
-            const rawVecHits = this.store.searchEntityVectors({
-              entityType: opts.entityType,
-              spaceId,
-              queryVector: queryVec,
-              partitionKey: opts.partitionKey,
-              limit: Math.max(limit * 4, 24),
-            });
+            let rawVecHits: Array<{ entity_id: string; score: number }> = [];
+            for (const sid of candidateSpaces) {
+              const hits = this.store.searchEntityVectors({
+                entityType: opts.entityType,
+                spaceId: sid,
+                queryVector: queryVec,
+                partitionKey: opts.partitionKey,
+                limit: Math.max(limit * 4, 24),
+              });
+              if (hits.length > 0) {
+                rawVecHits = hits;
+                spaceId = sid;
+                break;
+              }
+            }
             for (const vh of rawVecHits) {
               if (!corpusById.has(vh.entity_id)) continue;
               if (vh.score < 0.25) continue;
@@ -1143,6 +1279,39 @@ export class PartsMemoryService {
   }
 
   /**
+   * 同品类选型雷达统一向量近邻召回（全分区扫描，不截断 80 条）：
+   * - 优先走 `searchVectorSeriesRefs`（含 Tier 1 Lite 0 模型 vec-to-vec <1ms、Tier 2 本地 ONNX、Tier 3 自定义空间）
+   * - 保留完整余弦相似度分数，供 `LcscCatalogStore.getRelatedRadar()` 与结构化参数融合排序。
+   */
+  async recallRadarSemanticSeries(input: {
+    catalogCode: string;
+    catalogName?: string;
+    anchorSeriesId?: string;
+    anchorLcscId?: string;
+    anchorMpn?: string;
+    seedQuery?: string;
+    limit?: number;
+  }): Promise<Array<{ series_id: string; score: number; mode?: 'vec_to_vec' | 'text_vec' | 'lite_rerank' }>> {
+    if (!input.catalogCode?.trim()) return [];
+    const hits = await this.searchVectorSeriesRefs({
+      query: input.seedQuery ?? '',
+      catalogCode: input.catalogCode.trim(),
+      catalogName: input.catalogName,
+      anchorSeriesId: input.anchorSeriesId,
+      anchorLcscId: input.anchorLcscId,
+      anchorMpn: input.anchorMpn,
+      excludeSeriesId: input.anchorSeriesId,
+      excludeLcscIds: input.anchorLcscId ? [input.anchorLcscId] : [],
+      limit: clampInt(input.limit, 12, 1, 20),
+    });
+    return hits.map((h) => ({
+      series_id: h.series_id,
+      score: h.score,
+      ...(h.mode ? { mode: h.mode } : {}),
+    }));
+  }
+
+  /**
    * 无本地 SQL 参数库时的「纯向量系列召回」入口：
    * 直接在 parts-vectors.db（entity_embeddings + series_vector_refs）按品类强分区召回最相近的系列名与代表 C 编号，
    * 供上层现场拉取实时库存、价格与封装（完全不依赖 lcsc-catalog.db 存在）。
@@ -1216,9 +1385,11 @@ export class PartsMemoryService {
         ? undefined
         : computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim);
     const preferredSpaceId =
-      this.store.resolveInferenceSpaceId(cfg.activeSpaceId) ??
-      (configuredSpaceId ? this.store.resolveInferenceSpaceId(configuredSpaceId) : null) ??
-      this.store.resolveInferenceSpaceId();
+      this.store.resolveInferenceSpaceId(cfg.activeSpaceId, { requireSeries: true }) ??
+      (configuredSpaceId
+        ? this.store.resolveInferenceSpaceId(configuredSpaceId, { requireSeries: true })
+        : null) ??
+      this.store.resolveInferenceSpaceId(undefined, { requireSeries: true });
 
     // Path 1 (Tier 1 Lite 核心！): 已知锚点直接 vec-to-vec 免模型余弦检索（0 模型、0.5ms）
     if (preferredSpaceId && (input.anchorSeriesId || input.anchorLcscId || input.anchorMpn)) {
@@ -1233,11 +1404,13 @@ export class PartsMemoryService {
         mpn: input.anchorMpn,
         catalogCode: prefixes[0],
       });
-      if (anchorRef) {
-        excludeSeries.add(anchorRef.series_id);
-        const anchorVec = this.store.getEntityVector('part_series', anchorRef.series_id, preferredSpaceId);
+      const resolvedAnchorSeriesId = anchorRef?.series_id ?? guessedSeriesId;
+      if (resolvedAnchorSeriesId) {
+        excludeSeries.add(resolvedAnchorSeriesId);
+        const anchorVec = this.store.getEntityVector('part_series', resolvedAnchorSeriesId, preferredSpaceId);
         if (anchorVec && anchorVec.length > 0) {
-          const effectivePrefixes = prefixes.length > 0 ? prefixes : [anchorRef.catalog_code];
+          const effectivePrefixes =
+            prefixes.length > 0 ? prefixes : anchorRef?.catalog_code ? [anchorRef.catalog_code] : [];
           const rawHits = this.store.searchEntityVectorsByPrefixes({
             entityType: 'part_series',
             spaceId: preferredSpaceId,
@@ -1258,21 +1431,14 @@ export class PartsMemoryService {
       const qVecs = await embedding.embed([q], 'query');
       const queryVec = qVecs?.[0];
       if (queryVec && queryVec.length > 0) {
-        const spaceId = computeEmbeddingSpaceId(cfg.embedding, queryVec.length);
-        const candidateSpaces: string[] = [];
-        if (cfg.activeSpaceId) {
+        const { candidateSpaces } = this.resolveCandidateSpacesForQuery(cfg, queryVec.length);
+        // Also allow explicit activeSpaceId whenever dimensions match (e.g. user pinned space manually)
+        if (cfg.activeSpaceId && !candidateSpaces.includes(cfg.activeSpaceId)) {
           const chosenMeta = this.store.listSpaces().find((s) => s.space_id === cfg.activeSpaceId);
           if (chosenMeta && chosenMeta.dim === queryVec.length) {
-            candidateSpaces.push(cfg.activeSpaceId);
+            candidateSpaces.unshift(cfg.activeSpaceId);
           }
         }
-        if (!candidateSpaces.includes(spaceId)) candidateSpaces.push(spaceId);
-        const altQuant = cfg.embedding.quantization === 'int8' ? 'fp16' : 'int8';
-        const altSpaceId = computeEmbeddingSpaceId(
-          { ...cfg.embedding, quantization: altQuant },
-          queryVec.length,
-        );
-        if (!candidateSpaces.includes(altSpaceId)) candidateSpaces.push(altSpaceId);
 
         for (const sid of candidateSpaces) {
           const rawHits = this.store.searchEntityVectorsByPrefixes({
@@ -1466,6 +1632,332 @@ export class PartsMemoryService {
     };
   }
 
+  private persistActiveSpaceId(spaceId: string): void {
+    if (!spaceId) return;
+    if (!this.opts.readConfig) {
+      try {
+        updateMemoryToolsConfig({ activeSpaceId: spaceId });
+      } catch {
+        // best-effort persistence
+      }
+    } else {
+      try {
+        const liveCfg = this.opts.readConfig();
+        if (liveCfg?.memory) liveCfg.memory.activeSpaceId = spaceId;
+      } catch {
+        // ignore read-only mock configs
+      }
+    }
+  }
+
+  getUnifiedReindexStatus(): UnifiedReindexJob {
+    const snap = cloneUnifiedReindexJob(this.unifiedReindexJob);
+    if (snap.status === 'running' && snap.startedAt) {
+      snap.elapsedMs = Date.now() - snap.startedAt;
+    }
+    return snap;
+  }
+
+  async waitForUnifiedReindex(): Promise<UnifiedReindexJob> {
+    if (this.unifiedReindexPromise) {
+      await this.unifiedReindexPromise;
+    }
+    return this.getUnifiedReindexStatus();
+  }
+
+  /**
+   * 统一全实体模型切换/重建管道（严格匹配契约 #6）：
+   * 顺序同步 `part`（私有物料） -> `module`（子电路模组） -> `lesson`（经验/规范卡） -> `part_series`（公有目录系列），
+   * 实时追踪 `phase` 与 4 类 `breakdown`，完成后自动持久化 `memory.activeSpaceId = spaceId`！
+   */
+  startUnifiedReindex(
+    opts: { force?: boolean; rebuildSeries?: boolean; batchSize?: number } = {},
+  ): UnifiedReindexJob {
+    if (this.unifiedReindexJob.status === 'running') {
+      return this.getUnifiedReindexStatus();
+    }
+    const cfg = this.getMemoryConfig();
+    if (!cfg.enabled) {
+      this.unifiedReindexJob = {
+        ...makeIdleUnifiedReindexJob(),
+        status: 'error',
+        error: '物料记忆与向量检索未开启',
+      };
+      return this.getUnifiedReindexStatus();
+    }
+    const embedding = this.getEmbeddingDriver(cfg);
+    if (embedding.provider === 'disabled') {
+      this.unifiedReindexJob = {
+        ...makeIdleUnifiedReindexJob(),
+        status: 'error',
+        error:
+          '当前为 Lite 模式（未启用 Embedding 模型），请先切换为本地 ONNX 或外部 Embedding API 再执行全量同步/重建。',
+      };
+      return this.getUnifiedReindexStatus();
+    }
+
+    // 若要求重聚类系列，用短生命周期句柄在当前 parts-memory.db 中执行并立即关闭，避免句柄泄漏
+    if (opts.rebuildSeries) {
+      const tmpCat = new LcscCatalogStore({
+        dbPath: this.store.coreDbPath,
+        memoryDir: this.store.memoryDir,
+      });
+      try {
+        tmpCat.rebuildSeriesIndex();
+      } finally {
+        tmpCat.close();
+      }
+    }
+
+    // 若 lessons 目录存在，将人类编辑的 lessons/*.md 同步进 SQLite（不额外播种、用完即关）
+    const lessonsDir = path.join(this.store.memoryDir, 'lessons');
+    if (fs.existsSync(lessonsDir)) {
+      try {
+        const tmpLes = new LessonSkillStore({
+          memoryDir: this.store.memoryDir,
+          seedDefaults: false,
+        });
+        tmpLes.close();
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const privateParts = this.store.listAllPrivatePartsForIndex();
+    const modules = this.store.listModulesForIndex();
+    const lessons = this.store.listLessonsForIndex();
+    const allSeries = this.store.listSeriesForIndex();
+
+    const startedAt = Date.now();
+    const initialSpaceId = computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim);
+    const seriesNote =
+      allSeries.length === 0
+        ? '本地暂无离线参数包系列（仅同步私有料/模组/经验卡）；如需重建公开系列向量，请先导入离线参数包 (.db)。'
+        : undefined;
+
+    this.unifiedReindexJob = {
+      status: 'running',
+      phase: 'parts',
+      spaceId: initialSpaceId,
+      total: privateParts.length + modules.length + lessons.length + allSeries.length,
+      done: 0,
+      embedded: 0,
+      skipped: 0,
+      breakdown: {
+        part: { total: privateParts.length, done: 0, embedded: 0, skipped: 0 },
+        module: { total: modules.length, done: 0, embedded: 0, skipped: 0 },
+        lesson: { total: lessons.length, done: 0, embedded: 0, skipped: 0 },
+        part_series: { total: allSeries.length, done: 0, embedded: 0, skipped: 0 },
+      },
+      ...(seriesNote ? { seriesNote } : {}),
+      startedAt,
+      elapsedMs: 0,
+    };
+
+    const batchSize = clampInt(opts.batchSize, 32, 4, 128);
+    const force = opts.force === true;
+
+    this.unifiedReindexPromise = (async () => {
+      try {
+        // 1. Probe dimension and initialize space
+        const probeVecs = await embedding.embed(['立创电子元器件选型向量空间探测 3.3V LDO'], 'doc');
+        if (!probeVecs || !probeVecs[0] || probeVecs[0].length === 0) {
+          throw new Error(embedding.lastError || 'Embedding 模型未返回有效向量');
+        }
+        const dim = probeVecs[0].length;
+        const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim);
+        this.unifiedReindexJob.spaceId = spaceId;
+        this.store.touchSpace(spaceId, {
+          provider: cfg.embedding.provider,
+          modelId: cfg.embedding.modelId,
+          dim,
+          quant: cfg.embedding.quantization,
+        });
+
+        const syncPhase = async <T>(
+          phase: 'parts' | 'modules' | 'lessons' | 'series',
+          entityType: 'part' | 'module' | 'lesson' | 'part_series',
+          items: T[],
+          extract: (item: T) => { id: string; partitionKey: string; contentHash: string; docText: string },
+          onBeforeItem?: (item: T) => void,
+        ): Promise<void> => {
+          this.unifiedReindexJob.phase = phase;
+          const bucket = this.unifiedReindexJob.breakdown[entityType];
+          const existingHashes = force
+            ? new Map<string, string>()
+            : this.store.getEntityEmbeddingHashes({ entityType, spaceId });
+
+          const pending: Array<{ id: string; partitionKey: string; contentHash: string; docText: string }> = [];
+          for (const item of items) {
+            onBeforeItem?.(item);
+            const meta = extract(item);
+            if (!meta.id) continue;
+            if (!force && meta.contentHash && existingHashes.get(meta.id) === meta.contentHash) {
+              bucket.skipped += 1;
+              bucket.done += 1;
+              this.unifiedReindexJob.skipped += 1;
+              this.unifiedReindexJob.done += 1;
+            } else {
+              pending.push(meta);
+            }
+          }
+          this.unifiedReindexJob.elapsedMs = Date.now() - startedAt;
+
+          for (let i = 0; i < pending.length; i += batchSize) {
+            const chunk = pending.slice(i, i + batchSize);
+            const vecs = await embedding.embed(
+              chunk.map((c) => c.docText || c.id),
+              'doc',
+            );
+            if (!vecs || vecs.length !== chunk.length) {
+              throw new Error(embedding.lastError || `批量向量生成失败 (${entityType}, offset=${i})`);
+            }
+            for (let j = 0; j < chunk.length; j += 1) {
+              const c = chunk[j];
+              const vec = vecs[j];
+              if (!vec || vec.length !== dim) {
+                throw new Error(`向量维度不一致 (${entityType}:${c.id}, expected=${dim}, got=${vec?.length ?? 0})`);
+              }
+              this.store.upsertEntityEmbedding({
+                entityType,
+                entityId: c.id,
+                partitionKey: c.partitionKey,
+                spaceId,
+                vector: vec,
+                quant: cfg.embedding.quantization,
+                contentHash: c.contentHash,
+              });
+              bucket.embedded += 1;
+              bucket.done += 1;
+              this.unifiedReindexJob.embedded += 1;
+              this.unifiedReindexJob.done += 1;
+            }
+            this.unifiedReindexJob.elapsedMs = Date.now() - startedAt;
+          }
+        };
+
+        // Phase 1: Private parts
+        await syncPhase('parts', 'part', privateParts, (p) => ({
+          id: p.lcsc_id,
+          partitionKey: '',
+          contentHash: p.content_hash,
+          docText: buildPartDocumentText(p).slice(0, 1200),
+        }));
+
+        // Phase 2: Subcircuit modules
+        await syncPhase('modules', 'module', modules, (m) => ({
+          id: m.module_id,
+          partitionKey: m.domain,
+          contentHash: m.content_hash,
+          docText: [
+            m.title,
+            m.domain,
+            m.summary,
+            m.key_tradeoffs,
+            m.input_rails.join(' '),
+            m.output_rails.join(' '),
+            m.interfaces.join(' '),
+            m.core_lcsc_ids.join(' '),
+          ]
+            .filter(Boolean)
+            .join(' | ')
+            .slice(0, 1200),
+        }));
+
+        // Phase 3: Design lessons
+        await syncPhase('lessons', 'lesson', lessons, (l) => ({
+          id: l.lesson_id,
+          partitionKey: l.kind,
+          contentHash: l.content_hash,
+          docText: [
+            l.title,
+            l.tags.join(' '),
+            l.scenario,
+            l.pitfall,
+            l.remedy,
+            l.body.slice(0, 600),
+          ]
+            .filter(Boolean)
+            .join(' | ')
+            .slice(0, 1200),
+        }));
+
+        // Phase 4: Catalog part series
+        await syncPhase(
+          'series',
+          'part_series',
+          allSeries,
+          (s) => ({
+            id: s.series_id,
+            partitionKey: s.catalog_code,
+            contentHash: s.content_hash,
+            docText: [
+              s.display_name,
+              s.official_series,
+              s.catalog_name,
+              s.overview_text,
+              s.feature_bullets.slice(0, 3).join(' '),
+              s.function_tags.join(' '),
+            ]
+              .filter(Boolean)
+              .join(' | ')
+              .slice(0, 500),
+          }),
+          (s) => {
+            if (s.rep_lcsc_id) {
+              this.store.upsertSeriesVectorRef({
+                series_id: s.series_id,
+                catalog_code: s.catalog_code,
+                catalog_name: s.catalog_name,
+                display_name: s.display_name,
+                rep_lcsc_id: s.rep_lcsc_id,
+              });
+            }
+          },
+        );
+
+        // Auto-persist memory.activeSpaceId = spaceId on completion!
+        this.persistActiveSpaceId(spaceId);
+        this.store.pruneIdleSpaces(spaceId, cfg.maxVectorSpaces);
+
+        const finishedAt = Date.now();
+        this.unifiedReindexJob = {
+          ...this.unifiedReindexJob,
+          status: 'done',
+          phase: 'done',
+          spaceId,
+          finishedAt,
+          elapsedMs: finishedAt - startedAt,
+        };
+        this.catalogReindexJob = {
+          status: 'done',
+          spaceId,
+          total: this.unifiedReindexJob.breakdown.part_series.total,
+          done: this.unifiedReindexJob.breakdown.part_series.done,
+          embedded: this.unifiedReindexJob.breakdown.part_series.embedded,
+          skipped: this.unifiedReindexJob.breakdown.part_series.skipped,
+          startedAt,
+          finishedAt,
+          elapsedMs: finishedAt - startedAt,
+        };
+      } catch (err) {
+        const finishedAt = Date.now();
+        this.unifiedReindexJob = {
+          ...this.unifiedReindexJob,
+          status: 'error',
+          finishedAt,
+          elapsedMs: finishedAt - startedAt,
+          error: formatError(err),
+        };
+      } finally {
+        this.unifiedReindexPromise = null;
+      }
+      return this.getUnifiedReindexStatus();
+    })();
+
+    return this.getUnifiedReindexStatus();
+  }
+
   getCatalogReindexStatus(): NonNullable<PartsMemoryStats['catalogReindexJob']> {
     if (this.catalogReindexJob.status === 'running' && this.catalogReindexJob.startedAt) {
       return {
@@ -1477,8 +1969,7 @@ export class PartsMemoryService {
   }
 
   /**
-   * Tier 3 核心：用当前激活的 Embedding 模型（本地 ONNX CPU/GPU 或外接 OpenAI-compat API），
-   * 将用户本地 lcsc-catalog.db 的全部有源 + 无源系列批量生成到对应向量空间（并同步 series_vector_refs）。
+   * 兼容入口：仅重建公开目录系列向量（现直接操作统一 parts-memory.db 的 parts_series 表）。
    */
   startCatalogSeriesReindex(opts: { rebuildSeries?: boolean; force?: boolean; batchSize?: number } = {}): NonNullable<
     PartsMemoryStats['catalogReindexJob']
@@ -1511,11 +2002,18 @@ export class PartsMemoryService {
       return this.getCatalogReindexStatus();
     }
 
-    const catalog = getLcscCatalogStore();
     if (opts.rebuildSeries) {
-      catalog.rebuildSeriesIndex();
+      const tmpCat = new LcscCatalogStore({
+        dbPath: this.store.coreDbPath,
+        memoryDir: this.store.memoryDir,
+      });
+      try {
+        tmpCat.rebuildSeriesIndex();
+      } finally {
+        tmpCat.close();
+      }
     }
-    const allSeries = catalog.listSeries(undefined, 20000);
+    const allSeries = this.store.listSeriesForIndex();
     if (allSeries.length === 0) {
       this.catalogReindexJob = {
         status: 'error',
@@ -1523,7 +2021,7 @@ export class PartsMemoryService {
         done: 0,
         embedded: 0,
         skipped: 0,
-        error: '本地 lcsc-catalog.db 中暂无系列数据，请先下载离线参数 SQL 或通过搜索积累常用料。',
+        error: '本地 parts-memory.db 中暂无系列数据，请先导入离线参数包 (.db) 或通过搜索积累常用料。',
       };
       return this.getCatalogReindexStatus();
     }
@@ -1618,6 +2116,7 @@ export class PartsMemoryService {
           this.catalogReindexJob.elapsedMs = Date.now() - startedAt;
         }
 
+        this.persistActiveSpaceId(spaceId);
         const finishedAt = Date.now();
         this.catalogReindexJob = {
           ...this.catalogReindexJob,
@@ -1642,6 +2141,22 @@ export class PartsMemoryService {
     return this.getCatalogReindexStatus();
   }
 
+  mergeKnowledgePackage(packDbPath: string): KnowledgePackageMergeReport {
+    const report = this.store.mergeKnowledgePackage(packDbPath);
+    if (report.ok && report.mergedLessons > 0) {
+      reloadLessonSkillStoreIfLoaded(this.store.memoryDir);
+    }
+    return report;
+  }
+
+  exportPrivateAssets(outDbPath: string): ExportPrivateAssetsResult {
+    return this.store.exportPrivateAssets(outDbPath);
+  }
+
+  restoreSeedVectors(explicitSeedPath?: string): RestoreSeedVectorsResult {
+    return this.store.restoreSeedVectors(explicitSeedPath);
+  }
+
   getStats(): PartsMemoryStats {
     const cfg = this.getMemoryConfig();
     const driver = this.getEmbeddingDriver(cfg);
@@ -1649,63 +2164,189 @@ export class PartsMemoryService {
       driver.provider === 'disabled'
         ? undefined
         : computeEmbeddingSpaceId(cfg.embedding, driver.detectedDim);
+    const existingSpaces = this.store.listSpaces();
+    const hasSpace = (id: string | undefined): boolean =>
+      Boolean(id && existingSpaces.some((s) => s.space_id === id));
+
     const activeSpaceId =
-      this.store.resolveInferenceSpaceId(cfg.activeSpaceId) ??
-      configuredSpaceId ??
+      (hasSpace(cfg.activeSpaceId) ? cfg.activeSpaceId : undefined) ??
+      (hasSpace(configuredSpaceId) ? configuredSpaceId : undefined) ??
       this.store.resolveInferenceSpaceId() ??
+      configuredSpaceId ??
       undefined;
+
     const stats = this.store.getStats(activeSpaceId);
     stats.configuredSpaceId = configuredSpaceId;
+    stats.unifiedReindexJob = this.getUnifiedReindexStatus();
     stats.catalogReindexJob = this.getCatalogReindexStatus();
-
-    try {
-      const catalogPath = path.join(this.store.memoryDir, 'lcsc-catalog.db');
-      stats.catalogDbPath = catalogPath;
-      if (fs.existsSync(catalogPath)) {
-        let bytes = 0;
-        for (const suffix of ['', '-wal', '-shm']) {
-          try {
-            bytes += fs.statSync(`${catalogPath}${suffix}`).size;
-          } catch {
-            // ignore
-          }
-        }
-        stats.catalogDbBytes = bytes;
-        const catalogStats = getLcscCatalogStore().getStats();
-        stats.catalogPartsCount = catalogStats.totalParts;
-        stats.catalogSeriesCount = catalogStats.totalSeries;
-        if (activeSpaceId && catalogStats.totalSeries > 0) {
-          const activeSpace = stats.spaces.find((s) => s.space_id === activeSpaceId);
-          const haveSeries = activeSpace?.series_vectors ?? 0;
-          stats.missingCatalogSeriesForActiveSpace = Math.max(0, catalogStats.totalSeries - haveSeries);
-        }
-      } else {
-        stats.catalogDbBytes = 0;
-        stats.catalogPartsCount = 0;
-        stats.catalogSeriesCount = 0;
-      }
-    } catch {
-      // catalog stats are best-effort
-    }
     return stats;
   }
+
   compact(): { ok: boolean; coreDbBytes: number; vectorDbBytes: number } {
     return this.store.compact();
   }
+
   pruneSpaces(maxSpaces?: number): { removed: string[]; kept: string[] } {
     const cfg = this.getMemoryConfig();
     const driver = this.getEmbeddingDriver(cfg);
-    const active =
+    const configuredSpaceId =
       driver.provider === 'disabled'
         ? ''
         : computeEmbeddingSpaceId(cfg.embedding, driver.detectedDim);
-    return this.store.pruneIdleSpaces(active, maxSpaces ?? cfg.maxVectorSpaces);
+    const protectedSpaceId =
+      cfg.activeSpaceId?.trim() ||
+      configuredSpaceId ||
+      this.store.resolveInferenceSpaceId() ||
+      '';
+    return this.store.pruneIdleSpaces(protectedSpaceId, maxSpaces ?? cfg.maxVectorSpaces);
   }
-  async testEmbedding(): Promise<ProviderTestResult> {
-    return await testEmbeddingProvider(this.getMemoryConfig().embedding, this.providerOpts());
+
+  async testEmbedding(
+    override?: Partial<PartsMemoryConfig['embedding']>,
+  ): Promise<ProviderTestResult> {
+    const stored = this.getMemoryConfig().embedding;
+    const raw = override && typeof override === 'object' ? override : {};
+    const merged: PartsMemoryConfig['embedding'] = {
+      ...stored,
+      ...raw,
+      apiKey:
+        typeof raw.apiKey === 'string' && raw.apiKey.trim()
+          ? raw.apiKey.trim()
+          : stored.apiKey,
+      baseUrl:
+        'baseUrl' in raw
+          ? typeof raw.baseUrl === 'string' && raw.baseUrl.trim()
+            ? raw.baseUrl.trim()
+            : undefined
+          : stored.baseUrl,
+      apiProvider:
+        'apiProvider' in raw
+          ? typeof raw.apiProvider === 'string' && raw.apiProvider.trim()
+            ? raw.apiProvider.trim()
+            : undefined
+          : stored.apiProvider,
+    };
+    return await testEmbeddingProvider(this.effectiveEmbeddingCfg(merged), this.providerOpts());
   }
-  async testReranker(): Promise<ProviderTestResult> {
-    return await testRerankerProvider(this.getMemoryConfig().reranker, this.providerOpts());
+
+  async testReranker(
+    override?: Partial<PartsMemoryConfig['reranker']>,
+  ): Promise<ProviderTestResult> {
+    const stored = this.getMemoryConfig().reranker;
+    const raw = override && typeof override === 'object' ? override : {};
+    const merged: PartsMemoryConfig['reranker'] = {
+      ...stored,
+      ...raw,
+      apiKey:
+        typeof raw.apiKey === 'string' && raw.apiKey.trim()
+          ? raw.apiKey.trim()
+          : stored.apiKey,
+      baseUrl:
+        'baseUrl' in raw
+          ? typeof raw.baseUrl === 'string' && raw.baseUrl.trim()
+            ? raw.baseUrl.trim()
+            : undefined
+          : stored.baseUrl,
+      apiProvider:
+        'apiProvider' in raw
+          ? typeof raw.apiProvider === 'string' && raw.apiProvider.trim()
+            ? raw.apiProvider.trim()
+            : undefined
+          : stored.apiProvider,
+    };
+    return await testRerankerProvider(this.effectiveRerankerCfg(merged), this.providerOpts());
+  }
+
+  async testSummarizer(
+    override?: Partial<PartsMemoryConfig['summarizer']>,
+  ): Promise<ProviderTestResult & { model?: string; detail?: string }> {
+    const started = Date.now();
+    const stored = this.getMemoryConfig().summarizer;
+    const raw = override && typeof override === 'object' ? override : {};
+    const merged: PartsMemoryConfig['summarizer'] = {
+      ...stored,
+      ...raw,
+      apiKey:
+        typeof raw.apiKey === 'string' && raw.apiKey.trim()
+          ? raw.apiKey.trim()
+          : stored.apiKey,
+      baseUrl:
+        'baseUrl' in raw
+          ? typeof raw.baseUrl === 'string' && raw.baseUrl.trim()
+            ? raw.baseUrl.trim()
+            : undefined
+          : stored.baseUrl,
+    };
+    const resolved = resolveSummarizerConfig(merged);
+    if (!resolved.modelId) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: '缺少 Summarizer Model ID，请先选择或填写模型名称',
+      };
+    }
+    if (!resolved.baseUrl) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: `缺少提供商 "${resolved.provider}" 的 Base URL，请先配置或选择预设`,
+      };
+    }
+    const endpoint = resolveApiEndpoint(resolved.baseUrl, '/chat/completions');
+    if (!endpoint) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: '无效的 Summarizer Base URL',
+      };
+    }
+    if (!resolved.apiKey && !isLocalEndpointUrl(resolved.baseUrl)) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: `未找到提供商 "${resolved.provider}" 的 API Key，请先填写或在「模型」页配置`,
+      };
+    }
+    try {
+      const fetchImpl = this.opts.fetchImpl ?? fetch;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (resolved.apiKey) headers.Authorization = `Bearer ${resolved.apiKey}`;
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: resolved.modelId,
+          messages: [{ role: 'user', content: 'Reply OK.' }],
+          max_tokens: 8,
+          temperature: 0,
+        }),
+        signal: AbortSignal.timeout(this.opts.timeoutMs ?? 15_000),
+      });
+      const latencyMs = Date.now() - started;
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        return {
+          ok: false,
+          latencyMs,
+          error: `chat/completions HTTP ${res.status}${txt ? `: ${txt.slice(0, 180)}` : ''}`,
+        };
+      }
+      const data = (await res.json().catch(() => ({}))) as { model?: string };
+      const resolvedModel =
+        typeof data.model === 'string' && data.model.trim() ? data.model.trim() : resolved.modelId;
+      return {
+        ok: true,
+        latencyMs,
+        model: resolvedModel,
+        detail: resolvedModel,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: `summarizer 请求失败: ${formatError(err)}`,
+      };
+    }
   }
   close(): void {
     this.embeddingDriver?.dispose();

@@ -21,18 +21,51 @@ function offline(err: unknown): NextResponse {
   );
 }
 
+const ALLOWED_SCOPES = new Set([
+  "all",
+  "private",
+  "pinned",
+  "verified",
+  "candidate",
+  "blacklisted",
+]);
+
 /**
- * 代理离线立创参数库检索（/api/parts/query）与同品类选型雷达（/api/parts/radar），
- * 让 Pinion UI 的物料库弹窗可以直接检索 14,000+ 颗 lcsc-catalog.db 物料并查看雷达近邻。
+ * 代理统一器件库检索（/api/parts/query）、同品类选型雷达（/api/parts/radar）与手册留档参数（/api/parts/datasheet-facts），
+ * 支持统一 `parts-memory.db` 的 `scope`（all / private / pinned / verified / candidate / blacklisted）与全部过滤参数透传。
  */
 export async function POST(req: Request) {
   const body = await readJson<Record<string, unknown>>(req);
-  const endpoint = body.action === "radar" ? "/api/parts/radar" : "/api/parts/query";
+  const action = typeof body.action === "string" ? body.action : "";
+  const endpoint =
+    action === "radar"
+      ? "/api/parts/radar"
+      : action === "datasheet_facts"
+        ? "/api/parts/datasheet-facts"
+        : "/api/parts/query";
+
+  const payload: Record<string, unknown> = { ...body };
+  if (endpoint === "/api/parts/query" || endpoint === "/api/parts/radar") {
+    delete payload.action;
+  } else if (endpoint === "/api/parts/datasheet-facts") {
+    payload.action = typeof body.facts_action === "string" ? body.facts_action : "list";
+    delete payload.facts_action;
+  }
+
+  if (endpoint === "/api/parts/query" && typeof payload.scope === "string") {
+    const normalizedScope = payload.scope.trim().toLowerCase();
+    if (ALLOWED_SCOPES.has(normalizedScope)) {
+      payload.scope = normalizedScope;
+    } else {
+      delete payload.scope;
+    }
+  }
+
   try {
     const res = await fetch(`${daemonUrl()}${endpoint}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       cache: "no-store",
       signal: AbortSignal.timeout(PROXY_TIMEOUT_MS),
     });

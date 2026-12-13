@@ -23,6 +23,20 @@ function offline(err: unknown): NextResponse {
   );
 }
 
+export async function GET(_req: Request, { params }: Params) {
+  const { lcscId } = await params;
+  try {
+    const res = await fetch(`${daemonUrl()}/api/memory/parts/${encodeURIComponent(lcscId)}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(PROXY_TIMEOUT_MS),
+    });
+    const data = (await res.json().catch(() => ({}))) as unknown;
+    return NextResponse.json(data, { status: res.status });
+  } catch (err) {
+    return offline(err);
+  }
+}
+
 export async function PATCH(req: Request, { params }: Params) {
   const { lcscId } = await params;
   const body = await readJson<Record<string, unknown>>(req);

@@ -406,15 +406,23 @@ export class LessonSkillStore {
       seedDefaults?: boolean;
     } = {},
   ) {
-    const dir = options.memoryDir ?? path.join(resolvePiHomeDir(), 'memory');
-    fs.mkdirSync(dir, { recursive: true });
-    this.dbPath = options.dbPath ?? path.join(dir, 'parts-memory.db');
+    const dir =
+      options.memoryDir ??
+      (options.dbPath
+        ? path.dirname(path.resolve(options.dbPath))
+        : path.join(resolvePiHomeDir(), 'memory'));
+    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : path.join(dir, 'parts-memory.db');
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.lessonsDir = options.lessonsDir ?? path.join(dir, 'lessons');
     fs.mkdirSync(this.lessonsDir, { recursive: true });
 
     this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
+    this.db.exec('PRAGMA busy_timeout = 10000');
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA synchronous = NORMAL');
+    this.db.exec('PRAGMA journal_size_limit = 16777216');
+    this.db.exec('PRAGMA wal_autocheckpoint = 1000');
     this.db.exec(LESSON_SCHEMA);
     this.ensureSchemaMigrations();
 
@@ -956,6 +964,10 @@ export class LessonSkillStore {
     return { stale: Boolean(row.stale) };
   }
 
+  reloadFromDb(): void {
+    this.rebuildCompiledCache();
+  }
+
   getLesson(lessonId: string): DesignLessonRecord | null {
     const row = this.db
       .prepare('SELECT * FROM design_lessons WHERE lesson_id = ?')
@@ -973,10 +985,33 @@ export class LessonSkillStore {
   }
 }
 
-let singletonLessonStore: LessonSkillStore | null = null;
+let singletonLessonStore: { key: string; store: LessonSkillStore } | null = null;
 export function getLessonSkillStore(): LessonSkillStore {
-  if (!singletonLessonStore) {
-    singletonLessonStore = new LessonSkillStore();
+  const key = path.join(resolvePiHomeDir(), 'memory');
+  if (!singletonLessonStore || singletonLessonStore.key !== key) {
+    try {
+      singletonLessonStore?.store.close();
+    } catch {
+      // ignore
+    }
+    singletonLessonStore = { key, store: new LessonSkillStore({ memoryDir: key }) };
   }
-  return singletonLessonStore;
+  return singletonLessonStore.store;
+}
+export function reloadLessonSkillStoreIfLoaded(memoryDir?: string): void {
+  if (!singletonLessonStore) return;
+  if (memoryDir && path.resolve(singletonLessonStore.key) !== path.resolve(memoryDir)) return;
+  try {
+    singletonLessonStore.store.reloadFromDb();
+  } catch {
+    // ignore
+  }
+}
+export function resetLessonSkillStore(): void {
+  try {
+    singletonLessonStore?.store.close();
+  } catch {
+    // ignore
+  }
+  singletonLessonStore = null;
 }

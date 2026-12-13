@@ -336,12 +336,20 @@ export class SubcircuitStore {
   private closed = false;
 
   constructor(options: { dbPath?: string; memoryDir?: string } = {}) {
-    const dir = options.memoryDir ?? path.join(resolvePiHomeDir(), 'memory');
-    fs.mkdirSync(dir, { recursive: true });
-    this.dbPath = options.dbPath ?? path.join(dir, 'parts-memory.db');
+    const dir =
+      options.memoryDir ??
+      (options.dbPath
+        ? path.dirname(path.resolve(options.dbPath))
+        : path.join(resolvePiHomeDir(), 'memory'));
+    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : path.join(dir, 'parts-memory.db');
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
+    this.db.exec('PRAGMA busy_timeout = 10000');
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA synchronous = NORMAL');
+    this.db.exec('PRAGMA journal_size_limit = 16777216');
+    this.db.exec('PRAGMA wal_autocheckpoint = 1000');
     this.db.exec(SUBCIRCUIT_SCHEMA);
   }
 

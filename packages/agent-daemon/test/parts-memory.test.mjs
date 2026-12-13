@@ -18,6 +18,9 @@ import {
   getPartsMemoryService,
   resetPartsMemoryService,
 } from '../dist/tools/partsMemoryService.js';
+import { LcscCatalogStore } from '../dist/tools/lcscCatalogStore.js';
+import { SubcircuitStore } from '../dist/tools/subcircuitStore.js';
+import { LessonSkillStore } from '../dist/tools/lessonSkillStore.js';
 import { sanitizeToolsConfig } from '../dist/tools/toolsConfig.js';
 import { submitModuleArtifact } from '../dist/tools/workflowService.js';
 
@@ -134,7 +137,7 @@ test('tools-config memory section is sanitized with safe defaults and clamping',
   assert.equal(cfg.memory.maxVectorSpaces, 10);
   assert.equal(cfg.memory.reranker.topK, 50);
   assert.equal(cfg.memory.embedding.provider, 'disabled');
-  assert.equal(cfg.memory.embedding.quantization, 'fp16');
+  assert.equal(cfg.memory.embedding.quantization, 'int8');
   assert.equal(cfg.memory.embedding.modelId, 'onnx-community/embeddinggemma-2-ONNX');
   assert.equal(cfg.memory.reranker.modelId, 'onnx-community/gte-multilingual-reranker-base');
   assert.equal(cfg.memory.summarizer.enabled, false);
@@ -185,10 +188,15 @@ test('parts memory uses two physically separate SQLite DBs with anti-bloat pragm
     assert.equal(Number(snapshot.vectors.wal_autocheckpoint), 1000);
 
     assert.ok(core.prepare("SELECT name FROM sqlite_master WHERE name = 'parts_fts'").get());
-    assert.ok(core.prepare("SELECT name FROM sqlite_master WHERE name = 'parts_memory'").get());
+    assert.ok(core.prepare("SELECT name FROM sqlite_master WHERE name = 'parts'").get());
+    assert.equal(core.prepare("SELECT name FROM sqlite_master WHERE name = 'parts_memory'").get(), undefined);
     assert.equal(vectors.prepare("SELECT name FROM sqlite_master WHERE name = 'parts_fts'").get(), undefined);
-    assert.ok(vectors.prepare("SELECT name FROM sqlite_master WHERE name = 'part_embeddings'").get());
-    assert.ok(vectors.prepare("SELECT name FROM sqlite_master WHERE name = 'embedding_spaces'").get());
+    assert.equal(vectors.prepare("SELECT name FROM sqlite_master WHERE name = 'part_embeddings'").get(), undefined);
+    const vecTables = vectors
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => String(r.name));
+    assert.deepEqual(vecTables, ['embedding_spaces', 'entity_embeddings', 'series_vector_refs']);
   } finally {
     core.close();
     vectors.close();
@@ -723,5 +731,798 @@ test('maybeRerankSearchResults reorders live results and falls back on failure',
     assert.deepEqual(same.map((r) => r.lcsc_id), ['C14663', 'C2687116']);
   } finally {
     broken.close();
+  }
+});
+
+test('auto-migrates legacy parts_memory, lcsc_datasheet_facts, lcsc-catalog.db and part_embeddings with zero data loss', () => {
+  const dir = tmpDir('parts-mem-migrate-');
+  const corePath = path.join(dir, 'parts-memory.db');
+  const legacyCatPath = path.join(dir, 'lcsc-catalog.db');
+  const vecPath = path.join(dir, 'parts-vectors.db');
+
+  // 1. Construct legacy parts-memory.db (parts_memory + 2-col parts_fts + lcsc_datasheet_facts)
+  const legacyCore = new DatabaseSync(corePath);
+  try {
+    legacyCore.exec(`
+      CREATE TABLE parts_memory (
+        lcsc_id TEXT PRIMARY KEY,
+        mpn TEXT NOT NULL DEFAULT '',
+        brand TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        pkg TEXT NOT NULL DEFAULT '',
+        value TEXT NOT NULL DEFAULT '',
+        library_type TEXT NOT NULL DEFAULT 'unknown',
+        eda_device_uuid TEXT NOT NULL DEFAULT '',
+        datasheet_path TEXT NOT NULL DEFAULT '',
+        pins_json TEXT NOT NULL DEFAULT '{}',
+        params_json TEXT NOT NULL DEFAULT '{}',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        projects_json TEXT NOT NULL DEFAULT '[]',
+        trust_level TEXT NOT NULL DEFAULT 'candidate',
+        blacklisted INTEGER NOT NULL DEFAULT 0,
+        use_count INTEGER NOT NULL DEFAULT 1,
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 100,
+        updated_at INTEGER NOT NULL DEFAULT 200,
+        content_hash TEXT NOT NULL DEFAULT 'legacy-hash-1'
+      );
+      CREATE VIRTUAL TABLE parts_fts USING fts5(lcsc_id UNINDEXED, search_text);
+      CREATE TABLE lcsc_datasheet_facts (
+        fact_id TEXT PRIMARY KEY,
+        lcsc_id TEXT NOT NULL,
+        canonical_key TEXT NOT NULL,
+        param_name TEXT NOT NULL,
+        value_text TEXT NOT NULL,
+        value_min REAL,
+        value_max REAL,
+        canonical_unit TEXT NOT NULL DEFAULT '',
+        cond_text TEXT NOT NULL DEFAULT '',
+        caveat TEXT NOT NULL DEFAULT '',
+        page_ref TEXT NOT NULL DEFAULT '',
+        quote TEXT NOT NULL DEFAULT '',
+        verified_at INTEGER NOT NULL DEFAULT 1000
+      );
+    `);
+    legacyCore
+      .prepare(
+        `INSERT INTO parts_memory (
+          lcsc_id, mpn, brand, pkg, library_type, eda_device_uuid, notes, tags_json, trust_level, use_count, content_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'C47773',
+        'RT9013-33GB',
+        'Richtek',
+        'SOT-23-5',
+        'extended',
+        'uuid-rt9013-legacy',
+        '老库实测压差低',
+        JSON.stringify(['ldo', 'audio']),
+        'pinned',
+        7,
+        'hash-rt9013',
+      );
+    legacyCore
+      .prepare(
+        `INSERT INTO lcsc_datasheet_facts (
+          fact_id, lcsc_id, canonical_key, param_name, value_text, value_min, value_max, canonical_unit, page_ref, verified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('fact-1', 'C47773', 'psrr', 'PSRR', '70dB', 70, 70, 'dB', 'p.4', 1234);
+  } finally {
+    legacyCore.close();
+  }
+
+  // 2. Construct legacy sibling lcsc-catalog.db (lcsc_parts + lcsc_attrs + lcsc_series)
+  const legacyCat = new DatabaseSync(legacyCatPath);
+  try {
+    legacyCat.exec(`
+      CREATE TABLE lcsc_parts (
+        lcsc_id TEXT PRIMARY KEY,
+        item_id INTEGER,
+        catalog_code TEXT NOT NULL DEFAULT '',
+        catalog_name TEXT NOT NULL DEFAULT '',
+        catalog_name_en TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        normalized_model TEXT NOT NULL DEFAULT '',
+        brand TEXT NOT NULL DEFAULT '',
+        brand_prefix TEXT NOT NULL DEFAULT '',
+        official_series TEXT NOT NULL DEFAULT '',
+        sub_series TEXT NOT NULL DEFAULT '',
+        series_id TEXT NOT NULL DEFAULT '',
+        package TEXT NOT NULL DEFAULT '',
+        library_type TEXT NOT NULL DEFAULT 'unknown',
+        stock INTEGER NOT NULL DEFAULT 0,
+        unit_price REAL,
+        description TEXT NOT NULL DEFAULT '',
+        feature_bullets_json TEXT NOT NULL DEFAULT '[]',
+        datasheet_url TEXT NOT NULL DEFAULT '',
+        param_count INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'lcsc',
+        fetched_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE lcsc_attrs (
+        lcsc_id TEXT NOT NULL,
+        param_code TEXT NOT NULL,
+        point_idx INTEGER NOT NULL DEFAULT 0,
+        param_name TEXT NOT NULL DEFAULT '',
+        canonical_key TEXT NOT NULL DEFAULT '',
+        value_text TEXT NOT NULL DEFAULT '',
+        value_min REAL,
+        value_max REAL,
+        canonical_unit TEXT NOT NULL DEFAULT '',
+        raw_unit TEXT NOT NULL DEFAULT '',
+        cond_text TEXT NOT NULL DEFAULT '',
+        cond_num REAL,
+        cond_unit TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (lcsc_id, param_code, point_idx)
+      );
+      CREATE TABLE lcsc_series (
+        series_id TEXT PRIMARY KEY,
+        catalog_code TEXT NOT NULL DEFAULT '',
+        catalog_name TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        brand_prefix TEXT NOT NULL DEFAULT '',
+        official_series TEXT NOT NULL DEFAULT '',
+        rep_lcsc_id TEXT NOT NULL DEFAULT '',
+        overview_text TEXT NOT NULL DEFAULT '',
+        feature_bullets_json TEXT NOT NULL DEFAULT '[]',
+        function_tags_json TEXT NOT NULL DEFAULT '[]',
+        content_hash TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    legacyCat
+      .prepare(
+        `INSERT INTO lcsc_parts (
+          lcsc_id, item_id, catalog_code, catalog_name, model, normalized_model, brand,
+          brand_prefix, official_series, sub_series, series_id, package, library_type,
+          stock, unit_price, description, param_count, source, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'C47773',
+        47773,
+        '011501',
+        '线性稳压器(LDO)',
+        'RT9013-33GB',
+        'RT901333GB',
+        'Richtek',
+        'RT90',
+        'RT9013',
+        'RT9013',
+        '011501|RT9013',
+        'SOT-23-5',
+        'extended',
+        55000,
+        0.45,
+        '500mA LDO',
+        2,
+        'lcsc_seed',
+        5000,
+      );
+    legacyCat
+      .prepare(
+        `INSERT INTO lcsc_parts (
+          lcsc_id, item_id, catalog_code, catalog_name, model, normalized_model, brand,
+          brand_prefix, official_series, sub_series, series_id, package, library_type,
+          stock, unit_price, description, param_count, source, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'C82942',
+        82942,
+        '011501',
+        '线性稳压器(LDO)',
+        'ME6211C33M5G-N',
+        'ME6211C33M5GN',
+        'Microne',
+        'ME62',
+        'ME6211',
+        'ME6211',
+        '011501|ME6211',
+        'SOT-23-5',
+        'basic',
+        300000,
+        0.15,
+        '基础库 LDO',
+        1,
+        'lcsc_seed',
+        5000,
+      );
+    legacyCat
+      .prepare(
+        `INSERT INTO lcsc_attrs (
+          lcsc_id, param_code, point_idx, param_name, canonical_key, value_text, value_min, value_max, canonical_unit
+        ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('C47773', 'param_13306_s', '输出电压', 'vout', '3.3V', 3.3, 3.3, 'V');
+    legacyCat
+      .prepare(
+        `INSERT INTO lcsc_attrs (
+          lcsc_id, param_code, point_idx, param_name, canonical_key, value_text, value_min, value_max, canonical_unit
+        ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('C82942', 'param_13306_s', '输出电压', 'vout', '3.3V', 3.3, 3.3, 'V');
+    legacyCat
+      .prepare(
+        `INSERT INTO lcsc_series (
+          series_id, catalog_code, catalog_name, display_name, brand_prefix, official_series,
+          rep_lcsc_id, overview_text, content_hash, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('011501|RT9013', '011501', '线性稳压器(LDO)', 'RT9013', 'RT90', 'RT9013', 'C47773', '500mA LDO', 'sh1', 5000);
+  } finally {
+    legacyCat.close();
+  }
+
+  // 3. Construct legacy parts-vectors.db with legacy `part_embeddings` table
+  const legacyVec = new DatabaseSync(vecPath);
+  try {
+    legacyVec.exec(`
+      CREATE TABLE embedding_spaces (
+        space_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        quant TEXT NOT NULL,
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE part_embeddings (
+        lcsc_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        quant TEXT NOT NULL,
+        scale REAL,
+        vec_blob BLOB NOT NULL,
+        content_hash TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (lcsc_id, space_id)
+      );
+    `);
+    const sp = 'openai-compatible:legacy-m:8:fp16';
+    legacyVec
+      .prepare(
+        'INSERT INTO embedding_spaces (space_id, provider, model_id, dim, quant, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(sp, 'openai-compatible', 'legacy-m', 8, 'fp16', 1000, 1000);
+    const blob = encodeFloat16(fakeEmbed('降压'));
+    legacyVec
+      .prepare(
+        'INSERT INTO part_embeddings (lcsc_id, space_id, dim, quant, scale, vec_blob, content_hash, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)',
+      )
+      .run('C47773', sp, 8, 'fp16', blob, 'hash-rt9013', 1000);
+  } finally {
+    legacyVec.close();
+  }
+
+  // 4. Open unified PartsMemoryStore -> auto-migrates everything idempotently
+  const store = new PartsMemoryStore({ memoryDir: dir, seedVectors: false });
+  const cat = new LcscCatalogStore({ memoryDir: dir });
+  try {
+    // Legacy sibling lcsc-catalog.db renamed to .migrated.bak
+    assert.equal(fs.existsSync(legacyCatPath), false);
+    assert.equal(fs.existsSync(`${legacyCatPath}.migrated.bak`), true);
+
+    // Private overlay on C47773 survived AND merged public catalog metadata + attrs without duplication
+    const privRt = store.getPart('C47773');
+    assert.ok(privRt);
+    assert.equal(privRt.trust_level, 'pinned');
+    assert.equal(privRt.notes, '老库实测压差低');
+    assert.deepEqual(privRt.tags, ['ldo', 'audio']);
+    assert.equal(privRt.eda_device_uuid, 'uuid-rt9013-legacy');
+    assert.equal(privRt.use_count, 7);
+
+    // Public catalog row C82942 exists in unified `parts` but does NOT pollute private parts listing/stats
+    assert.equal(store.getPart('C82942'), null);
+    assert.ok(store.getPart('C82942', { includeCatalog: true }));
+    assert.equal(store.listParts({}).total, 1);
+
+    const catRt = cat.getPart('C47773');
+    assert.ok(catRt);
+    assert.equal(catRt.stock, 55000);
+    assert.equal(catRt.trust_level, 'pinned');
+    assert.equal(catRt.notes, '老库实测压差低');
+    assert.equal(catRt.attrs.length, 1);
+    assert.equal(catRt.attrs[0].canonicalKey, 'vout');
+
+    const catStats = cat.getStats();
+    assert.equal(catStats.totalParts, 2);
+    assert.equal(catStats.totalPrivateParts, 1);
+    assert.equal(catStats.totalSeries, 1);
+
+    // Datasheet facts migrated cleanly
+    const facts = store.listDatasheetFacts('C47773');
+    assert.equal(facts.length, 1);
+    assert.equal(facts[0].page_ref, 'p.4');
+
+    // Legacy part_embeddings migrated into entity_embeddings(entity_type='part') and dropped
+    const spaces = store.listSpaces();
+    assert.equal(spaces.length, 1);
+    assert.equal(spaces[0].part_vectors, 1);
+    const vecHits = store.searchVectorCandidates('openai-compatible:legacy-m:8:fp16', fakeEmbed('降压'), {}, 5);
+    assert.equal(vecHits.length, 1);
+    assert.equal(vecHits[0].part.lcsc_id, 'C47773');
+  } finally {
+    cat.close();
+    store.close();
+  }
+
+  // Verify DB schema directly: legacy tables dropped, strictly 3 tables in parts-vectors.db
+  const checkCore = new DatabaseSync(corePath, { readOnly: true });
+  const checkVec = new DatabaseSync(vecPath, { readOnly: true });
+  try {
+    const coreTables = new Set(
+      checkCore
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => String(r.name)),
+    );
+    assert.equal(coreTables.has('parts'), true);
+    assert.equal(coreTables.has('parts_datasheet_facts'), true);
+    assert.equal(coreTables.has('parts_memory'), false);
+    assert.equal(coreTables.has('lcsc_datasheet_facts'), false);
+    const ftsCols = checkCore
+      .prepare('PRAGMA table_info(parts_fts)')
+      .all()
+      .map((r) => String(r.name));
+    assert.ok(ftsCols.includes('catalog_code'), 'parts_fts must be upgraded to 3-column unified FTS');
+
+    const vecTables = checkVec
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => String(r.name));
+    assert.deepEqual(vecTables, ['embedding_spaces', 'entity_embeddings', 'series_vector_refs']);
+  } finally {
+    checkCore.close();
+    checkVec.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mergeKnowledgePackage diff-merge protects fresher local attrs and private overlay, and exportPrivateAssets round-trips cleanly', () => {
+  const localDir = tmpDir('parts-merge-local-');
+  const stalePackDir = tmpDir('parts-merge-stale-');
+  const freshPackDir = tmpDir('parts-merge-fresh-');
+  const teamPackDir = tmpDir('parts-merge-team-');
+  const restoreDir = tmpDir('parts-merge-restore-');
+
+  const localStore = new PartsMemoryStore({ memoryDir: localDir, seedVectors: false });
+  const localCat = new LcscCatalogStore({ memoryDir: localDir });
+  const localMods = new SubcircuitStore({ memoryDir: localDir });
+  const localLessons = new LessonSkillStore({ memoryDir: localDir, seedDefaults: false });
+
+  try {
+    // Seed local unified DB: 1 public+private pinned part (fetchedAt=2000) + 1 pure public catalog part
+    localCat.upsertOfficialPart(
+      {
+        lcscId: 'C47773',
+        itemId: 47773,
+        catalogCode: '011501',
+        catalogName: '线性稳压器(LDO)',
+        catalogNameEn: 'LDO',
+        productModel: 'RT9013-33GB',
+        productName: 'RT9013-33GB',
+        package: 'SOT-23-5',
+        description: 'Local fresher desc',
+        featureBullets: ['低噪声'],
+        stock: 50000,
+        brand: 'Richtek',
+        attrs: [
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '500mA' },
+        ],
+        datasheetUrl: 'https://atta.szlcsc.com/rt9013.pdf',
+        fetchedAt: 2000,
+      },
+      { library_type: 'extended' },
+    );
+    localCat.upsertOfficialPart(
+      {
+        lcscId: 'C1525',
+        itemId: 1525,
+        catalogCode: '010201',
+        catalogName: '贴片电容(MLCC)',
+        catalogNameEn: 'MLCC',
+        productModel: 'CL05B104KO5NNNC',
+        productName: '100nF 50V X7R',
+        package: '0402',
+        description: 'Public catalog MLCC',
+        featureBullets: [],
+        stock: 900000,
+        brand: 'Samsung',
+        attrs: [{ code: 'param_10951_n', name: '容值', value: '100nF' }],
+        datasheetUrl: '',
+        fetchedAt: 2000,
+      },
+      { library_type: 'basic' },
+    );
+    // In-place promotion of C47773 with private engineering assets
+    localStore.patchPart('C47773', {
+      trust_level: 'pinned',
+      notes: '本地核心音频 LDO 避坑笔记',
+      tags: ['audio', 'ldo'],
+      eda_device_uuid: 'uuid-local-pinned',
+      datasheet_path: '.eda-agent/datasheets/RT9013.pdf',
+    });
+    // Record fact + module + lesson on local DB
+    localStore.recordDatasheetFact({
+      lcsc_id: 'C47773',
+      canonical_key: 'noise',
+      param_name: '噪声',
+      value_text: '30uVrms',
+      page_ref: 'p.6',
+      quote: '30uVrms output noise',
+    });
+    localMods.upsertModule({
+      title: '3.3V 音频供电模组',
+      domain: 'power',
+      summary: 'RT9013 低噪声供电',
+      output_rails: ['3.3V'],
+      blueprint: {
+        ports: [{ name: 'VDD_3V3', dir: 'power' }],
+        components: [{ ref: 'U1', part: 'RT9013-33GB', lcsc: 'C47773', pkg: 'SOT-23-5', is_core: true }],
+        nets: { VDD_3V3: ['U1.5'] },
+      },
+      trust_level: 'verified',
+    });
+    localLessons.recordLesson({
+      lesson_id: 'rt9013-en-pullup',
+      title: 'RT9013 EN 脚必须上拉',
+      severity: 'caution',
+      trust_level: 'verified',
+      mpn_patterns: ['RT9013*'],
+      scenario: '3.3V LDO',
+      pitfall: 'EN 悬空导致输出关断',
+      remedy: '10k 上拉至 VIN',
+    });
+
+    // Pack 1: Stale public pack (fetchedAt=1000 < local 2000) trying to downgrade C47773 & add new C180820
+    const staleCat = new LcscCatalogStore({ memoryDir: stalePackDir });
+    try {
+      staleCat.upsertOfficialPart({
+        lcscId: 'C47773',
+        itemId: 47773,
+        catalogCode: '011501',
+        catalogName: '线性稳压器(LDO)',
+        catalogNameEn: 'LDO',
+        productModel: 'RT9013-33GB',
+        productName: 'RT9013-33GB',
+        package: 'SOT-23-5',
+        description: 'STALE_DESC_SHOULD_NOT_WIN',
+        featureBullets: [],
+        stock: 111,
+        brand: 'Richtek',
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+        datasheetUrl: '',
+        fetchedAt: 1000,
+      });
+      staleCat.upsertOfficialPart({
+        lcscId: 'C180820',
+        itemId: 180820,
+        catalogCode: '011501',
+        catalogName: '线性稳压器(LDO)',
+        catalogNameEn: 'LDO',
+        productModel: 'RT9078-33GJ5',
+        productName: 'RT9078-33GJ5',
+        package: 'SOT-23-5',
+        description: 'New LDO from pack',
+        featureBullets: [],
+        stock: 22000,
+        brand: 'Richtek',
+        attrs: [{ code: 'param_13306_s', name: '输出电压', value: '3.3V' }],
+        datasheetUrl: '',
+        fetchedAt: 1000,
+      });
+    } finally {
+      staleCat.close();
+    }
+
+    const rStale = localStore.mergeKnowledgePackage(path.join(stalePackDir, 'parts-memory.db'));
+    assert.equal(rStale.ok, true);
+    assert.equal(rStale.insertedParts, 1);
+    assert.equal(rStale.updatedParts, 0);
+    assert.equal(rStale.skippedParts, 1);
+    // Stale pack did NOT overwrite fresher local stock/desc or ANY private field
+    const afterStale = localCat.getPart('C47773');
+    assert.equal(afterStale.stock, 50000);
+    assert.equal(afterStale.description, 'Local fresher desc');
+    assert.equal(afterStale.trust_level, 'pinned');
+    assert.equal(afterStale.notes, '本地核心音频 LDO 避坑笔记');
+    assert.equal(afterStale.eda_device_uuid, 'uuid-local-pinned');
+    assert.deepEqual(afterStale.tags, ['audio', 'ldo']);
+    // New part C180820 inserted as public catalog row
+    assert.equal(localCat.getPart('C180820').trust_level, 'catalog');
+
+    // Pack 2: Fresher public pack (fetchedAt=5000 > local 2000) updates public attrs/stock while preserving 100% private overlay
+    const freshCat = new LcscCatalogStore({ memoryDir: freshPackDir });
+    try {
+      freshCat.upsertOfficialPart({
+        lcscId: 'C47773',
+        itemId: 47773,
+        catalogCode: '011501',
+        catalogName: '线性稳压器(LDO)',
+        catalogNameEn: 'LDO',
+        productModel: 'RT9013-33GB',
+        productName: 'RT9013-33GB',
+        package: 'SOT-23-5',
+        description: 'Fresh official LCSC desc',
+        featureBullets: ['超低噪声'],
+        stock: 99999,
+        brand: 'Richtek',
+        attrs: [
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '500mA' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '25uA' },
+        ],
+        datasheetUrl: 'https://atta.szlcsc.com/rt9013-v2.pdf',
+        fetchedAt: 5000,
+      });
+    } finally {
+      freshCat.close();
+    }
+
+    const rFresh = localStore.mergeKnowledgePackage(path.join(freshPackDir, 'parts-memory.db'));
+    assert.equal(rFresh.ok, true);
+    assert.equal(rFresh.updatedParts, 1);
+    const afterFresh = localCat.getPart('C47773');
+    assert.equal(afterFresh.stock, 99999);
+    assert.equal(afterFresh.description, 'Fresh official LCSC desc');
+    assert.equal(afterFresh.attrs.length, 3);
+    assert.equal(afterFresh.trust_level, 'pinned');
+    assert.equal(afterFresh.notes, '本地核心音频 LDO 避坑笔记');
+    assert.equal(afterFresh.eda_device_uuid, 'uuid-local-pinned');
+
+    // Pack 3: Private/team pack merges notes/tags/trust cleanly without losing local notes
+    const teamStore = new PartsMemoryStore({ memoryDir: teamPackDir, seedVectors: false });
+    try {
+      teamStore.upsertPart({
+        lcsc_id: 'C47773',
+        mpn: 'RT9013-33GB',
+        trust_level: 'verified',
+        notes: '团队补充：输出电容 >= 1uF X5R',
+        tags: ['team-verified', 'ldo'],
+      });
+      teamStore.upsertPart({
+        lcsc_id: 'C180820',
+        mpn: 'RT9078-33GJ5',
+        trust_level: 'verified',
+        notes: '低功耗待机首选',
+        tags: ['low-iq'],
+      });
+    } finally {
+      teamStore.close();
+    }
+    const rTeam = localStore.mergeKnowledgePackage(path.join(teamPackDir, 'parts-memory.db'));
+    assert.equal(rTeam.ok, true);
+    assert.equal(rTeam.mergedPrivateParts, 2);
+    const afterTeamRt = localStore.getPart('C47773');
+    assert.equal(afterTeamRt.trust_level, 'pinned', 'higher local trust_level pinned must not be downgraded to verified');
+    assert.ok(afterTeamRt.notes.includes('本地核心音频 LDO 避坑笔记'));
+    assert.ok(afterTeamRt.notes.includes('团队补充：输出电容 >= 1uF X5R'));
+    assert.ok(afterTeamRt.tags.includes('audio') && afterTeamRt.tags.includes('team-verified'));
+    assert.equal(localStore.getPart('C180820').trust_level, 'verified');
+
+    // Also test in-place patch with replace=true & deletePart demoting catalog-backed row vs deleting pure-private row
+    localStore.patchPart('C180820', { notes: '已覆盖笔记', tags: ['only-one'], replace: true });
+    assert.equal(localStore.getPart('C180820').notes, '已覆盖笔记');
+    assert.deepEqual(localStore.getPart('C180820').tags, ['only-one']);
+    assert.equal(localStore.deletePart('C180820'), true);
+    assert.equal(localStore.getPart('C180820'), null, 'demoted catalog part disappears from private view');
+    assert.equal(localCat.getPart('C180820').trust_level, 'catalog', 'catalog-backed row demotes back to catalog');
+
+    localStore.upsertPart({ lcsc_id: 'C777777', mpn: 'PURE-PRIVATE', notes: '无目录纯私有' });
+    assert.equal(localStore.deletePart('C777777'), true);
+    assert.equal(localCat.getPart('C777777'), null, 'pure-private row is deleted completely');
+
+    // Export private assets -> ONLY private parts (C47773, NOT public C1525 or C180820) + attrs + facts + modules + lessons
+    const exportPath = path.join(localDir, 'private-backup.db');
+    const exported = localStore.exportPrivateAssets(exportPath);
+    assert.equal(exported.ok, true);
+    assert.ok(exported.bytes > 0 && exported.bytes < 1024 * 1024);
+    assert.deepEqual(exported.counts, { parts: 1, attrs: 3, facts: 1, modules: 1, lessons: 1 });
+
+    // Round-trip exported backup into a clean fresh DB via mergeKnowledgePackage
+    const restoreStore = new PartsMemoryStore({ memoryDir: restoreDir, seedVectors: false });
+    const restoreCat = new LcscCatalogStore({ memoryDir: restoreDir });
+    const restoreMods = new SubcircuitStore({ memoryDir: restoreDir });
+    const restoreLessons = new LessonSkillStore({ memoryDir: restoreDir, seedDefaults: false });
+    try {
+      const merged = restoreStore.mergeKnowledgePackage(exportPath);
+      assert.equal(merged.ok, true);
+      assert.equal(merged.insertedParts, 1);
+      assert.equal(merged.mergedPrivateParts, 1);
+      assert.equal(merged.mergedFacts, 1);
+      assert.equal(merged.mergedModules, 1);
+      assert.equal(merged.mergedLessons, 1);
+
+      assert.equal(restoreCat.getPart('C1525'), null, 'public catalog-only part must NOT be exported');
+      const rt = restoreCat.getPart('C47773');
+      assert.ok(rt);
+      assert.equal(rt.trust_level, 'pinned');
+      assert.equal(rt.eda_device_uuid, 'uuid-local-pinned');
+      assert.equal(rt.attrs.length, 3);
+      assert.equal(restoreStore.listDatasheetFacts('C47773').length, 1);
+      assert.equal(restoreMods.listModules({}).length, 1);
+      assert.equal(restoreLessons.getLesson('rt9013-en-pullup')?.title, 'RT9013 EN 脚必须上拉');
+    } finally {
+      restoreLessons.close();
+      restoreMods.close();
+      restoreCat.close();
+      restoreStore.close();
+    }
+  } finally {
+    localLessons.close();
+    localMods.close();
+    localCat.close();
+    localStore.close();
+    for (const d of [localDir, stalePackDir, freshPackDir, teamPackDir, restoreDir]) {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  }
+});
+
+test('startUnifiedReindex rebuilds all 4 entity types into new space, updates activeSpaceId, and pruneIdleSpaces protects activeSpaceId & seed flag', async () => {
+  const dir = tmpDir('parts-unified-reindex-');
+  const seedDir = tmpDir('parts-unified-seed-');
+  const seedDbPath = path.join(seedDir, 'parts-vectors-seed.db');
+
+  // Create a minimal seed vector DB to verify prune suppression + restoreSeedVectors
+  const seedBuilder = new PartsMemoryStore({ memoryDir: seedDir, seedVectors: false });
+  const seedSpace = 'local-onnx:seed-gemma:8:int8';
+  try {
+    seedBuilder.touchSpace(seedSpace, { provider: 'local-onnx', modelId: 'seed-gemma', dim: 8, quant: 'int8' });
+    seedBuilder.upsertSeriesVectorRef({
+      series_id: '011501|RT9013',
+      catalog_code: '011501',
+      catalog_name: '线性稳压器(LDO)',
+      display_name: 'RT9013',
+      rep_lcsc_id: 'C47773',
+    });
+    seedBuilder.upsertEntityEmbedding({
+      entityType: 'part_series',
+      entityId: '011501|RT9013',
+      partitionKey: '011501',
+      spaceId: seedSpace,
+      vector: fakeEmbed('降压'),
+      quant: 'int8',
+      contentHash: 'seed-h1',
+    });
+  } finally {
+    seedBuilder.close();
+  }
+  fs.copyFileSync(path.join(seedDir, 'parts-vectors.db'), seedDbPath);
+
+  const cfg = sanitizeToolsConfig({
+    memory: {
+      enabled: true,
+      maxVectorSpaces: 2,
+      embedding: {
+        provider: 'openai-compatible',
+        apiProvider: 'siliconflow',
+        modelId: 'Qwen/Qwen3-Embedding-0.6B',
+        baseUrl: 'https://mock.local/v1',
+        dimensions: 8,
+        quantization: 'int8',
+      },
+      reranker: { provider: 'disabled', modelId: '', topK: 8 },
+    },
+  });
+
+  const service = createPartsMemoryService({
+    memoryDir: dir,
+    seedVectorPath: seedDbPath,
+    readConfig: () => cfg,
+    fetchImpl: makeMockFetch([]),
+  });
+  const cat = new LcscCatalogStore({ memoryDir: dir });
+  const mods = new SubcircuitStore({ memoryDir: dir });
+  const lessons = new LessonSkillStore({ memoryDir: dir, seedDefaults: false });
+
+  try {
+    // Seed 1 public+series part, 1 private part, 1 module, 1 lesson
+    cat.upsertOfficialPart({
+      lcscId: 'C47773',
+      itemId: 47773,
+      catalogCode: '011501',
+      catalogName: '线性稳压器(LDO)',
+      catalogNameEn: 'LDO',
+      productModel: 'RT9013-33GB',
+      productName: 'RT9013-33GB',
+      package: 'SOT-23-5',
+      description: '降压 LDO',
+      featureBullets: [],
+      stock: 10000,
+      brand: 'Richtek',
+      attrs: [],
+      datasheetUrl: '',
+      fetchedAt: Date.now(),
+    });
+    service.importParts([
+      {
+        lcsc_id: 'C2687116',
+        mpn: 'AMS1117-3.3',
+        pkg: 'SOT-223',
+        notes: '降压线性稳压器',
+        trust_level: 'verified',
+      },
+    ]);
+    mods.upsertModule({
+      title: '3.3V 降压模组',
+      domain: 'power',
+      summary: 'AMS1117 供电',
+      output_rails: ['3.3V'],
+      blueprint: {
+        ports: [{ name: 'VDD', dir: 'power' }],
+        components: [{ ref: 'U1', part: 'AMS1117-3.3', lcsc: 'C2687116', pkg: 'SOT-223', is_core: true }],
+        nets: { VDD: ['U1.2'] },
+      },
+    });
+    lessons.recordLesson({
+      lesson_id: 'ams1117-cap-esr',
+      title: 'AMS1117 输出电容要求',
+      severity: 'caution',
+      trust_level: 'verified',
+      mpn_patterns: ['AMS1117*'],
+      scenario: '降压电源',
+      pitfall: '无输出电容易振荡',
+      remedy: '加 10uF 陶瓷电容',
+    });
+
+    const started = service.startUnifiedReindex({ rebuildSeries: true, force: true });
+    assert.ok(started.status === 'running' || started.status === 'done');
+    const finished = await service.waitForUnifiedReindex();
+    assert.equal(finished.status, 'done');
+    assert.equal(finished.phase, 'done');
+    const expectedSpace = computeEmbeddingSpaceId(cfg.memory.embedding, 8);
+    assert.equal(finished.spaceId, expectedSpace);
+    assert.equal(finished.breakdown.part.embedded, 1);
+    assert.equal(finished.breakdown.module.embedded, 1);
+    assert.equal(finished.breakdown.lesson.embedded, 1);
+    assert.equal(finished.breakdown.part_series.embedded, 1);
+    // activeSpaceId auto-updated on completion!
+    assert.equal(cfg.memory.activeSpaceId, expectedSpace);
+
+    const stats = service.getStats();
+    assert.equal(stats.activeSpaceId, expectedSpace);
+    assert.equal(stats.totalPrivateParts, 1);
+    assert.equal(stats.totalCatalogParts, 2);
+    assert.equal(stats.totalSeries, 1);
+    assert.equal(stats.totalModules, 1);
+    assert.equal(stats.totalLessons, 1);
+    const activeInfo = stats.spaces.find((s) => s.space_id === expectedSpace);
+    assert.ok(activeInfo);
+    assert.equal(activeInfo.part_vectors, 1);
+    assert.equal(activeInfo.module_vectors, 1);
+    assert.equal(activeInfo.lesson_vectors, 1);
+    assert.equal(activeInfo.series_vectors, 1);
+    assert.equal(activeInfo.entity_vectors, 4);
+
+    // Prune down to 1 space: MUST protect activeSpaceId and drop the older seedSpace
+    const pruned = service.pruneSpaces(1);
+    assert.deepEqual(pruned.kept, [expectedSpace]);
+    assert.deepEqual(pruned.removed, [seedSpace]);
+  } finally {
+    lessons.close();
+    mods.close();
+    cat.close();
+    service.close();
+  }
+
+  // Reopen store: pruned seedSpace must NOT auto-reimport until explicit restoreSeedVectors()!
+  const reopened = new PartsMemoryStore({ memoryDir: dir, seedVectorPath: seedDbPath });
+  try {
+    assert.equal(reopened.listSpaces().some((s) => s.space_id === seedSpace), false);
+    const restored = reopened.restoreSeedVectors(seedDbPath);
+    assert.equal(restored.ok, true);
+    assert.ok(restored.importedVectors >= 1);
+    assert.equal(reopened.listSpaces().some((s) => s.space_id === seedSpace), true);
+  } finally {
+    reopened.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(seedDir, { recursive: true, force: true });
   }
 });

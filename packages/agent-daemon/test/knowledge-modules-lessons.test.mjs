@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { LcscCatalogStore } from '../dist/tools/lcscCatalogStore.js';
 import { extractSeriesMetadata } from '../dist/tools/lcscParamParser.js';
 import { sanitizePartsMemoryConfig } from '../dist/tools/toolsConfig.js';
@@ -772,6 +773,78 @@ test('Passive series family extraction, Lite zero-embedding vec-to-vec radar, an
       liteSvc.close();
     }
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Unified 1-Vector DB holds strictly 3 tables and stores all 4 entity types (part/part_series/module/lesson) in entity_embeddings', () => {
+  const dir = makeTmpDir('unified-vec-4types-');
+  const store = new PartsMemoryStore({ memoryDir: dir, seedVectors: false });
+  const spaceId = 'openai-compatible:unified-test:3:int8';
+  try {
+    store.touchSpace(spaceId, { provider: 'openai-compatible', modelId: 'unified-test', dim: 3, quant: 'int8' });
+    const created = store.upsertPart({
+      lcsc_id: 'C47773',
+      mpn: 'RT9013-33GB',
+      pkg: 'SOT-23-5',
+      notes: '3.3V 低噪 LDO',
+      trust_level: 'verified',
+    });
+    store.saveEmbedding('C47773', spaceId, [1, 0, 0], 'int8', created.part.content_hash);
+    store.upsertEntityEmbedding({
+      entityType: 'part_series',
+      entityId: '011501|RT9013',
+      partitionKey: '011501',
+      spaceId,
+      vector: [1, 0, 0],
+      quant: 'int8',
+      contentHash: 'sh-1',
+    });
+    store.upsertEntityEmbedding({
+      entityType: 'module',
+      entityId: 'mod-ldo-3v3',
+      partitionKey: 'power',
+      spaceId,
+      vector: [0, 1, 0],
+      quant: 'int8',
+      contentHash: 'mh-1',
+    });
+    store.upsertEntityEmbedding({
+      entityType: 'lesson',
+      entityId: 'lesson-ldo-en',
+      partitionKey: 'pitfall',
+      spaceId,
+      vector: [0, 0, 1],
+      quant: 'int8',
+      contentHash: 'lh-1',
+    });
+
+    const spaces = store.listSpaces();
+    assert.equal(spaces.length, 1);
+    assert.equal(spaces[0].space_id, spaceId);
+    assert.equal(spaces[0].part_vectors, 1);
+    assert.equal(spaces[0].series_vectors, 1);
+    assert.equal(spaces[0].module_vectors, 1);
+    assert.equal(spaces[0].lesson_vectors, 1);
+    assert.equal(spaces[0].entity_vectors, 4);
+  } finally {
+    store.close();
+  }
+
+  const vecDb = new DatabaseSync(path.join(dir, 'parts-vectors.db'), { readOnly: true });
+  try {
+    const tables = vecDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => String(r.name));
+    assert.deepEqual(tables, ['embedding_spaces', 'entity_embeddings', 'series_vector_refs']);
+    const types = vecDb
+      .prepare('SELECT DISTINCT entity_type FROM entity_embeddings ORDER BY entity_type')
+      .all()
+      .map((r) => String(r.entity_type));
+    assert.deepEqual(types, ['lesson', 'module', 'part', 'part_series']);
+  } finally {
+    vecDb.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

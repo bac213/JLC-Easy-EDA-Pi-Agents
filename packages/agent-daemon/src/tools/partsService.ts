@@ -16,6 +16,7 @@ import {
   type RadarNeighborItem,
 } from './lcscCatalogStore.js';
 import { stripPackagingSuffix } from './lcscParamParser.js';
+import { resolvePiHomeDir } from './toolsConfig.js';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -227,10 +228,11 @@ export function registerPartPitfallMatcher(matcher: PartPitfallMatcher): void {
   partPitfallMatcher = matcher;
 }
 
-// 后台低并发 Write-Through 队列：搜索命中的新 C 编号自动补全并去重沉淀到 lcsc-catalog.db，不阻塞主返回
+// 后台低并发 Write-Through 队列：搜索命中的新 C 编号自动补全并去重沉淀到 parts-memory.db，不阻塞主返回
 const writeThroughPending = new Set<string>();
 const writeThroughQueue: Array<{
   lcscId: string;
+  piHome: string;
   itemId?: number;
   library_type?: string;
   package?: string;
@@ -248,6 +250,7 @@ export function enqueueCatalogWriteThrough(item: {
 }): void {
   const id = normalizeLcscId(item.lcscId);
   if (!LCSC_ID_RE.test(id) || writeThroughPending.has(id)) return;
+  const piHome = path.resolve(resolvePiHomeDir());
   try {
     const store = getLcscCatalogStore();
     if (store.hasFreshPart(id)) return;
@@ -256,7 +259,7 @@ export function enqueueCatalogWriteThrough(item: {
   }
   if (writeThroughQueue.length >= 60) return;
   writeThroughPending.add(id);
-  writeThroughQueue.push({ ...item, lcscId: id });
+  writeThroughQueue.push({ ...item, lcscId: id, piHome });
   drainWriteThroughQueue();
 }
 
@@ -266,6 +269,7 @@ function drainWriteThroughQueue(): void {
     writeThroughActive += 1;
     void (async () => {
       try {
+        if (path.resolve(resolvePiHomeDir()) !== job.piHome) return;
         const store = getLcscCatalogStore();
         const cachedItemId = job.itemId ?? store.getCachedItemId(job.lcscId) ?? undefined;
         const { part } = await fetchOfficialPartWithDiag(job.lcscId, {
@@ -273,6 +277,7 @@ function drainWriteThroughQueue(): void {
           timeoutMs: 8000,
           maxAttempts: 2,
         });
+        if (path.resolve(resolvePiHomeDir()) !== job.piHome) return;
         if (part && part.catalogCode) {
           const saved = store.upsertOfficialPart(part, {
             library_type: job.library_type,
@@ -284,7 +289,7 @@ function drainWriteThroughQueue(): void {
             const seriesDoc = store
               .listSeries(part.catalogCode, 200)
               .find((s) => s.series_id === saved.series_id);
-            if (seriesDoc) {
+            if (seriesDoc && path.resolve(resolvePiHomeDir()) === job.piHome) {
               getPartsMemoryService().embedEntityInBackground({
                 entityType: 'part_series',
                 entityId: seriesDoc.series_id,
@@ -1684,9 +1689,10 @@ export async function searchParts(
       for (const anchorCandidate of results.slice(0, 3)) {
         const anchorPart = catalogStore.getPart(anchorCandidate.lcsc_id);
         if (!anchorPart || !anchorPart.catalog_code) continue;
-        let semanticSeriesIds: string[] | undefined;
+        let semanticSeriesHits:
+          | Array<{ series_id: string; score: number; mode?: 'vec_to_vec' | 'text_vec' | 'lite_rerank' }>
+          | undefined;
         try {
-          const seriesPool = catalogStore.listSeries(anchorPart.catalog_code, 60);
           const seedQuery = [
             anchorPart.catalog_name,
             anchorPart.model,
@@ -1696,22 +1702,21 @@ export async function searchParts(
             .filter(Boolean)
             .join(' ')
             .slice(0, 240);
-          if (seedQuery && seriesPool.length > 1) {
-            semanticSeriesIds = await memSvc.recallPartitionedSeriesIds({
-              catalogCode: anchorPart.catalog_code,
-              query: seedQuery,
-              excludeSeriesId: anchorPart.series_id,
-              seriesPool,
-              limit: 6,
-              maxLazyEmbed: 16,
-            });
-          }
+          semanticSeriesHits = await memSvc.recallRadarSemanticSeries({
+            catalogCode: anchorPart.catalog_code,
+            catalogName: anchorPart.catalog_name,
+            anchorSeriesId: anchorPart.series_id,
+            anchorLcscId: anchorPart.lcsc_id,
+            anchorMpn: anchorPart.model,
+            seedQuery,
+            limit: Math.max(12, radarLimit * 2),
+          });
         } catch {
-          // 向量降级回退 FTS 雷达
+          // 向量降级回退结构化 + FTS 雷达
         }
         const neighbors = catalogStore.getRelatedRadar(anchorPart, {
           limit: radarLimit,
-          ...(semanticSeriesIds && semanticSeriesIds.length > 0 ? { semanticSeriesIds } : {}),
+          ...(semanticSeriesHits && semanticSeriesHits.length > 0 ? { semanticSeriesHits } : {}),
         });
         if (neighbors.length > 0) {
           relatedRadar = neighbors;
