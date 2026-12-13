@@ -5,6 +5,7 @@
  * available for callers that prefer `{ ok, error }`.
  */
 
+import type { Approval, Session as PcbSession } from "@/lib/eda/pcb-layout";
 import { request, requestRaw, type ApiResult, type HttpClientOptions } from "./http";
 import { subscribeSession } from "./stream";
 import { rawFileUrl, type BrowseEntry, type FilePreviewData } from "@/lib/file-browser";
@@ -97,6 +98,19 @@ export class PinionClient {
       throw new ClientError(r.error ?? "Request failed");
     }
     return r.data;
+  }
+
+  private async pcbAction<T>(body: object): Promise<T> {
+    try {
+      const result = await this.rawCall<T & { ok: boolean }>("/api/eda/pcb/layout", {
+        method: "POST", body: JSON.stringify(body), redirect: "error", cache: "no-store",
+      });
+      if (result.ok !== true) throw new Error();
+      return result;
+    } catch (error) {
+      if (error instanceof ClientError) throw error;
+      throw new ClientError("未收到有效回执。如已确认，请先核对画布，不要重试。");
+    }
   }
 
   health = {
@@ -304,6 +318,14 @@ export class PinionClient {
    * body verbatim, so they use `rawCall` instead of `call`.
    */
   eda = {
+    pcbLayout: {
+      sessions: () => this.pcbAction<{ sessions: PcbSession[] }>({ action: "sessions" }),
+      preview: (session: string, tab?: string, compare?: true) => this.pcbAction<Approval>({ action: "preview", session, tab, compare }),
+      discover: (session: string, tab?: string) => this.pcbAction<Approval>({ action: "preview", session, tab, compare: true, discover: true }),
+      toggle: (ticket: string, ref: string) => this.pcbAction<Approval>({ action: "toggle", ticket, ref }),
+      confirm: (ticket: string, choice?: "best" | "translation") => this.pcbAction<{ count: number }>({ action: "confirm", ticket, choice }),
+      cancel: (ticket: string) => this.pcbAction<{ cancelled: boolean }>({ action: "cancel", ticket }),
+    },
     eprj3: {
       /** Project tree: boards → schematics → sheets, PCBs, panels, docs. */
       tree: (projectDir: string): Promise<Eprj3Tree> =>

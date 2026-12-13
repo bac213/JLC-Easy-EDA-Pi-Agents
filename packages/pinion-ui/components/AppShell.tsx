@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   BellRing,
+  CircuitBoard,
   Bot,
   FolderTree,
   GitBranch,
@@ -469,6 +470,13 @@ function AppShellContent() {
               >
                 {attentionPrefs.sound ? <Volume2 size={13} /> : <VolumeX size={13} />}
               </button>
+              <a
+                href="/pcb-layout" target="_blank" rel="noopener noreferrer"
+                title="PCB 外围整理 · 读取嘉立创当前选区"
+                className="btn-press hidden shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-fg-muted transition hover:bg-raised/60 hover:text-fg sm:flex"
+              >
+                <CircuitBoard size={13} />PCB
+              </a>
               <button
                 type="button"
                 onClick={() => toggleRightPanel("files")}

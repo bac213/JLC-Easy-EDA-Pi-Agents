@@ -13,6 +13,7 @@ import {
   type StateSnapshotMsg,
   type UiToDaemonMessage,
 } from '@eda-pi/protocol';
+import { createPcbLayout } from './pcb/layoutService.js';
 import { EdaBridge } from './bridge/edaBridge.js';
 import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
@@ -672,6 +673,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     },
   );
   bridge.startCliAutoDetect();
+  const pcbLayout = createPcbLayout(bridge, withCanvasLock);
   const getEdaEnvironment = createEdaEnvironment(bridge);
   const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
 
@@ -874,6 +876,24 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(body));
     };
+
+    if (urlPath === '/api/eda/pcb/layout') {
+      // Server-to-server only. Do not inherit the legacy wildcard CORS policy.
+      res.removeHeader('Access-Control-Allow-Origin');
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.method !== 'POST' || req.headers.origin !== undefined || req.headers['x-pinion-pcb'] !== '1' ||
+          !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
+        sendJson(403, { ok: false, error: '仅接受 Pinion 本地请求' });
+        return;
+      }
+      try {
+        const result = await pcbLayout(requestObject(await readJsonBody()));
+        sendJson(200, { ok: true, ...result });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
 
     const workspaceRoute = workspaceRoutes.get(`${req.method} ${urlPath}`);
     const eprj3ReadRoute = req.method === 'GET' ? eprj3ReadRoutes.get(urlPath) : undefined;

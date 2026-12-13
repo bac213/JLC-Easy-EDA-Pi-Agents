@@ -242,6 +242,16 @@ nets:
    - 当子会话处于 `waiting_user` 时，顶部置顶 **「人工决策卡片」**（展示冲突点、手册证据摘录、备选方案按钮与自定义输入）；
    - 右上角提供 **「产物抽屉」**，随时预览/编辑 `plan.yaml`、`circuit.yaml` 与 `evidence.md`。
 
+### 7.1 PCB 外围整理（M3e-1，独立本机工作台）
+
+`/pcb-layout` 由 Pinion 顶栏或 Electron 快捷键打开。它走本机同源 HTTP，不经过 Agent 对话或旧版扩展桥：
+
+1. Pinion SDK → `POST /api/eda/pcb/layout` → daemon `createPcbLayout`。用户指定可视窗口，`withCanvasLock` 串行访问画布，`lceda-pro` 读取当前 PCB，不替用户切板。
+2. `scene.ts` 采集焊盘、封装、板框和障碍物。`peripheralScope.ts` 识别主件与候选，`peripheralPlan.ts` 比较姿态，`peripheralPolicy.ts` 独立复核。归属切换用缓存快照重算，只替换一次性票据，不延长有效期。
+3. 确认时仅接收票据和方案选择，不接收客户端坐标。daemon 重采样并重算，画布脚本核对基线和移动权限后才成组执行、回读。没有自动保存、重试或自动撤销。
+
+局部整理不依赖 `.eext` 或模型；[隔离实验](./M2C-PCB-PROBE.md)不属于生产写入路径。详细边界见[摆件与验收文档](./M3A-PCB-PLACEMENT-IR.md)。
+
 ---
 
 ## 8. 统一构建与同步更新闭环

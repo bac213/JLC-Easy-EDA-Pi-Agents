@@ -1,0 +1,104 @@
+import { moveBox, pose } from './pose.js';
+import type { Proposal } from './peripheralPlan.js';
+import { assertCanvas, clear, contains, EDGE, expand, GAP, NM, readScene, requireState, selectedIds,
+  type Body, type Scene } from './scene.js';
+import type { BoundsNm } from './padBounds.js';
+
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const near = (a: number, b: number) => Math.abs(a - b) <= 5; // nm, mil serialization rounding
+function matching(expected: BoundsNm, b: BoundsNm) {
+  return near(expected.minXNm, b.minXNm) && near(expected.minYNm, b.minYNm) &&
+    near(expected.maxXNm, b.maxXNm) && near(expected.maxYNm, b.maxYNm);
+}
+function moved(a: Body, b: Body) {
+  return a.id === b.id && a.ref === b.ref && a.name === b.name && a.rotation === b.rotation && a.layer === b.layer && !b.fixed &&
+    matching(a.frame, b.frame) && near(a.xNm, b.xNm) && near(a.yNm, b.yNm) && matching(a.bounds, b.bounds) &&
+    a.pins.length === b.pins.length && a.pins.every((p, i) => {
+      const q = b.pins[i];
+      return p.id === q.id && p.number === q.number && p.layer === q.layer && p.net === q.net &&
+        matching(p.bounds, q.bounds) && near(p.xNm, q.xNm) && near(p.yNm, q.yNm);
+    });
+}
+export function verifyReadback(before: Scene, result: Scene, plan: Proposal) {
+  const { parts, silk, ...base } = before, { parts: actual, silk: ink, ...rest } = result;
+  requireState(same(base, rest) && parts.length === actual.length, '板框、选区、障碍物或器件数变化');
+  const usable = expand(before.board, -EDGE);
+  const moves = new Map(plan.moves.map(m => [m.id, m]));
+  // Detached designators may be far outside the board. Only the owner may
+  // move them, and only by its approved rigid transform. Never auto-tidy.
+  requireState(silk.length === ink.length, '丝印数量发生变化');
+  for (const [i, a] of silk.entries()) {
+    const b = ink[i], m = moves.get(a.owner);
+    requireState(m ? a.id === b.id && a.owner === b.owner && a.type === b.type && a.layer === b.layer &&
+      a.locked === b.locked && matching(moveBox(a.bounds, parts.find(c=>c.id===a.owner)!, m), b.bounds) : same(a, b), '丝印未按所属器件随动');
+  }
+  for (const [i, a] of parts.entries()) {
+    const b = actual[i], m = moves.get(a.id);
+    if (!m) requireState(same(a, b), `未授权器件发生变化：${a.ref}`);
+    else {
+      requireState(moved(pose(a,m), b), `器件或焊盘未按预期平移或旋转：${a.ref}`);
+      requireState(contains(usable, b.bounds) && actual.every(c => c === b || clear(c.bounds, b.bounds, GAP)) &&
+        result.obstacles.every(o => clear(o.bounds, b.bounds, GAP)), `回读间距不符：${a.ref}`);
+    }
+  }
+}
+async function checkPose(eda: EDA, part: Body) {
+  const p = await eda.pcb_PrimitiveComponent.get(part.id);
+  requireState(p && p.getState_PrimitiveId() === part.id && p.getState_Designator() === part.ref &&
+    p.getState_PrimitiveLock() === false && p.getState_Layer() === part.layer && p.getState_Rotation() === part.rotation &&
+    near(p.getState_X() * NM, part.xNm) && near(p.getState_Y() * NM, part.yNm), `器件状态不符：${part.ref}`);
+  return p;
+}
+
+// DOCHEAD changes on consecutive reads (4.1.128). Keep the remaining source
+// only in this pending approval, never in the preview payload or logs.
+export async function revision(eda: EDA) {
+  const source = await eda.sys_FileManager.getDocumentSource();
+  requireState(source && source.startsWith('{"type":"DOCHEAD"}||') && source.includes('\n'), '无法核对文档版本');
+  return source.slice(source.indexOf('\n') + 1);
+}
+
+// Internal only. Must be invoked after checking the approved identity, baseline and policy.
+export async function writeCheckedGroup(eda: EDA, base: Scene, plan: Proposal) {
+  const target = base.target, stamp = JSON.stringify(base);
+  requireState(plan.moves.length, '没有可写入的变更');
+  async function guard() {
+    requireState(same(base.selected, await selectedIds(eda)), '选区已改变');
+    await assertCanvas(eda, target);
+  }
+  await guard();
+  const doc = eda.pcb_Document;
+  let group: string | undefined, committing = false;
+  try {
+    group = (await doc.beginCommandGroup('Pi · 整理外围件'))?.groupId;
+    requireState(group, '未取得命令组');
+    for (const m of plan.moves) {
+      const part = base.parts.find(p => p.id === m.id)!;
+      await guard();
+      const p = await checkPose(eda, part);
+      await guard();
+      const expected = pose(part, m);
+      await eda.pcb_PrimitiveComponent.modify(part.id, { x: p.getState_X() + m.dxNm / NM, y: p.getState_Y() + m.dyNm / NM,
+        ...(m.turn ? { rotation: expected.rotation } : {}) });
+      await assertCanvas(eda, target);
+      await checkPose(eda, expected);
+    }
+    verifyReadback(base, await readScene(eda, target), plan);
+    await guard();
+    committing = true;
+    requireState(await doc.commitCommandGroup(group) === true, '提交回执不确定');
+    verifyReadback(base, await readScene(eda, target), plan);
+    return plan.moves.length;
+  } catch (error) {
+    if (committing || !group) throw new Error(`命令组状态或提交后回读不确定，请停手检查，不要重试。${error}`);
+    try {
+      await assertCanvas(eda, target);
+      requireState(await doc.rollbackCommandGroup(group) === true, '未确认回滚');
+      requireState(JSON.stringify(await readScene(eda, target)) === stamp, '回滚后基线不符');
+    } catch (reason) {
+      throw new Error(`无法确认回滚，请停手检查，不要重试。${reason} / ${error}`);
+    }
+    throw new Error(`本次已整组回滚并核验。${error}`);
+  }
+}

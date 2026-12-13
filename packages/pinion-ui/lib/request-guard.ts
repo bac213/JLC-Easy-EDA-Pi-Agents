@@ -194,3 +194,11 @@ export function evaluateRequestGuard(req: Request, config: GuardConfig): GuardDe
 
   return { action: "allow" };
 }
+
+// An approval can change a local PCB. Never opt this operation into LAN access.
+export function isLocalBoardRequest(req: Request): boolean {
+  const host = req.headers.get("host") ?? "";
+  return /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) &&
+    req.headers.get("origin") === `http://${host}` &&
+    /^application\/json(?:;|$)/i.test(req.headers.get("content-type") ?? "");
+}

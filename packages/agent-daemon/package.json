@@ -3,13 +3,18 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
+  "files": [
+    "dist/*.js",
+    "dist/{bridge,pcb,roles,runtime,scheduler,tools}/**/*.js",
+    "src", "scripts", "test", "tsconfig.json"
+  ],
   "bin": {
     "eda-pi-agent": "./dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-pcb-canvas.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "dev": "tsx src/index.ts",
+    "dev": "node scripts/build-pcb-canvas.mjs && tsx src/index.ts",
     "start": "node dist/index.js"
   },
   "dependencies": {

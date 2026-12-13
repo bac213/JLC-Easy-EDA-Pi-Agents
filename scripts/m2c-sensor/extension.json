@@ -1,0 +1,27 @@
+{
+  "name": "eda-pi-m2c-sensor",
+  "uuid": "7855c30cbbb7460ba551165921f2742d",
+  "displayName": "Pi M2c 探针",
+  "description": "只读 PCB 事件实验。手动开始，事件摘要保存在内存中，提供本机只读查询。",
+  "version": "0.1.1",
+  "publisher": "eda-pi-agent",
+  "engines": { "eda": ">=4.1.0 <5.0.0" },
+  "license": "MIT",
+  "categories": "Other",
+  "keywords": ["PCB"],
+  "activationEvents": {},
+  "entry": "./dist/index",
+  "dependentExtensions": {},
+  "headerMenus": {
+    "pcb": [{
+      "id": "piM2cSensorMenu",
+      "title": "Pi M2c 探针",
+      "menuItems": [
+        { "id": "piM2cSelection", "title": "开始监听选中", "registerFn": "watchSelection" },
+        { "id": "piM2cChanges", "title": "开始监听图元变化", "registerFn": "watchChanges" },
+        { "id": "piM2cReport", "title": "查看记录", "registerFn": "showReport" },
+        { "id": "piM2cStop", "title": "停止监听", "registerFn": "stop" }
+      ]
+    }]
+  }
+}

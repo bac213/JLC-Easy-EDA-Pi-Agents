@@ -4,7 +4,7 @@
 >
 > **面向嘉立创 EDA 专业版（EasyEDA Pro）的多智能体 AI 硬件开发平台**
 >
-> 从需求拆解、国内官方 `pro.lceda.cn` 实时选型与数据手册精读、四库一体硬件知识 RAG 引擎（私有常用料 / 立创参数与有源无源系列雷达 / 子电路模块 / 规范与避坑经验卡），到原理图自动绘制、网表不变性回滚与电气审图闭环。
+> 从需求拆解、国内官方 `pro.lceda.cn` 实时选型与数据手册精读、四库一体硬件知识 RAG 引擎（私有常用料 / 立创参数与有源无源系列雷达 / 子电路模块 / 规范与避坑经验卡），到原理图自动绘制、网表不变性回滚与电气审图，再到人工固定主件、确认外围归属的 PCB 局部摆放。
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Bun](https://img.shields.io/badge/Bun-%E2%89%A51.2-fbf0df?logo=bun&logoColor=black)](https://bun.sh/)
@@ -47,6 +47,14 @@
 - **精细化模型与工具控制**：支持按 Agent 角色分配不同模型与推理强度（`thinkingLevels`）、自动识别模型视觉/PDF 能力、多配置方案预设（`ConfigPresetsBar`）、三层 RAG 档位一键模板与 GPU 推理设备选择器。
 - **双库合一「物料库」管理面板**：顶部一键切换 **「离线参数库（浏览/按品类+封装+基础库检索本地 `lcsc-catalog.db`、查看结构化电参、实时同品类选型雷达、一键收藏）」** 与 **「常用物料库（私有混合 RAG、置顶/验证/拉黑、引脚表、标签与避坑笔记、批量导入）」**，配合设置页的向量空间点选切换与本地 SQL 增量/全量重建进度条。
 
+### 4. PCB 外围整理（M3e-1）
+
+人先摆好主件，工具从当前 PCB 的焊盘网络发现直连电阻、电容，在本机计算候选位置。**不需要模型 API Key，也不需要安装 `.eext`。**
+
+- **单选发现，框选限范围**：主件不限于 `U` 位号，连接器、开关也可以。误选已识别的板框不影响整理，不改变编辑器选区。
+- **有歧义先问人**：归属页列出阻容值、主件脚号、对端和同网器件的位号与名称。共享信号的上拉、串阻等默认待定，点选后只重算预览。
+- **确认前可比较**：在局部图上核对目标引脚、飞线和占用，比较推荐姿态与仅平移方案。确认后才按命令组写入并回读，支持一次撤销，不自动保存。
+
 ---
 
 ## 系统架构
@@ -60,6 +68,7 @@ flowchart LR
     UI <--> Pi["Pi Coding Agent<br/>Orchestrator / Selection / Script / Audit"]
     Pi <--> Assets["agent-assets<br/>Prompts / Lessons / Vector Seed / eda-tools"]
     Assets <--> Daemon["agent-daemon<br/>Node.js 22 (:49620)"]
+    UI <-->|PCB 预览与确认| Daemon
     Daemon <--> CLI["lceda-pro CLI<br/>本地命令行驱动"]
     CLI <--> EDA["嘉立创 EDA 专业版<br/>EasyEDA Pro"]
     Daemon <--> Parts["pro.lceda.cn / Datasheet / WebSearch<br/>PDF 切片 · OCR · Vision"]
@@ -99,6 +108,10 @@ eda-pi-agent-monorepo/
 ```bash
 pnpm install
 pnpm run build
+# Pinion 不在 pnpm workspace 中，首次运行还要单独安装前端依赖
+cd packages/pinion-ui
+bun install --frozen-lockfile
+cd ../..
 ```
 
 > `pnpm run build` 只会依次构建 `@eda-pi/protocol` 与 `@eda-pi/agent-daemon`，**不再需要构建或安装 `.eext` 扩展**。桌面端（开发中）可单独用 `pnpm run build:desktop` / `pnpm run dev:desktop`；若要复刻历史桥接扩展，执行 `pnpm run build:eext-legacy`，产物落在 `legacy/eext-shell/build/dist/`，仅供历史参考。
@@ -128,11 +141,20 @@ bun run dev
 pnpm run dev:desktop
 ```
 
-启动后访问 **http://127.0.0.1:49630**，在右上角/侧边栏「设置」中完成：
+启动后访问 **http://127.0.0.1:49630**。只试 PCB 外围整理可直接跳到下一节。使用 Agent 时，在右上角/侧边栏「设置」中完成：
 1. **模型**：填写任意内置提供商或自定义 OpenAI / Anthropic / Gemini / Coding Plan API Key；
 2. **Agent 模型**：为编排、选型、绘制、审图等角色分别指定主力模型与推理强度；
 3. **搜索与视觉**：按需配置联网搜索源（支持免费免 Key 引擎或 DeepSeek/Tavily/SearXNG）、专用视觉模型或文档 OCR；
 4. **物料记忆与 RAG**：支持一键切换 **Lite（随包种子向量 + 重排）** / **Standard（本地 `EmbeddingGemma 2` + `GTE Reranker`）** / **Pro（外接 Embedding / Rerank API + 从本地 SQL 自建并切换向量空间）**，并可按需开启本地 ONNX GPU 加速（DirectML / CUDA / CoreML）。
+
+### 4. 试用 PCB 外围整理
+
+1. 首次建议用工程副本。打开目标 PCB，把一颗主件完整放进板框，待整理的 R/C 留在板外。单选主件，或连同指定外围一起框选。
+2. 点击 Pinion 顶栏 **PCB**（本机 `/pcb-layout`）。桌面端也可用 `Ctrl+Alt+P` 或托盘「PCB 外围整理」。多窗口时先核对目标窗口和 PCB 标识；选区变化后点「重新读取」。
+3. 在「归属」点选应靠近当前主件的器件，在「保留」查看未参与的原因。回到「拟放」核对清单。只想看效果，直接取消即可。
+4. 确认时不要切页或编辑。预览两分钟过期；画布或选区变化后需重新读取。成功后可在 PCB 内按一次 `Ctrl+Z` 撤销整组。若未收到明确回执，先检查画布，不要重复提交。
+
+**当前范围**：单一矩形板框，每批最多 24 件同面、未锁定且未编组的板外两脚 R/C。仅符合条件的正面封装可按直角旋转；不翻面，不根据电源地猜测去耦归属。丝印留待布局布线后处理。飞线是引脚关系，不是已布走线；几何预检不能替代官方 DRC/DFM。
 
 ---
 
@@ -147,9 +169,17 @@ node --test packages/agent-daemon/test/knowledge-modules-lessons.test.mjs packag
 pnpm run typecheck:assets
 
 # 3. Pinion UI 类型检查与角色工具白名单回归测试
-pnpm --filter pinion-ui exec tsc --noEmit
-bun test packages/pinion-ui/test/roles-worktree.test.ts
+cd packages/pinion-ui
+bunx tsc --noEmit
+bun test test/roles-worktree.test.ts test/m3c-pcb-layout.test.ts
+cd ../..
+
+# 4. PCB 离线用例：不启动嘉立创，不需要真实工程
+pnpm eval:layout
+node --test packages/agent-daemon/test/m2c-pcb-*.test.mjs packages/agent-daemon/test/m3*.test.mjs scripts/m2c-sensor/sensor.test.mjs packages/desktop/test/pcb-layout.test.mjs
 ```
+
+有 `lceda-pro` 时可选：`pnpm probe:pcb --list` 查看窗口，`pnpm probe:layout --session <ID>` 只读当前 PCB 并在 `tmp/` 生成本地预览。`pnpm probe:layout:isolated` 和 `pnpm probe:layout:mixed` 则**会写入新建的隔离测试工程**，用来验证整组提交、回读和撤销。不要公开包含工程数据的快照、日志或预览。
 
 ---
 
@@ -173,7 +203,9 @@ bun test packages/pinion-ui/test/roles-worktree.test.ts
 - [x] 国内官方 `pro.lceda.cn` 实时选型、数据手册 PDF 自动切片/渲染与多步分块 `submit_artifact`
 - [x] 四库一体硬件知识 RAG（私有常用料 / 立创 SQL 参数与有源+无源系列雷达 / 子电路模块自动收割 / `lessons/` 规范与避坑卡动态召回）
 - [x] 三层部署分级（Lite 零模型 `vec-to-vec` / Standard 本地 ONNX / Pro 自定义 SQL 重建与空间切换）、GPU 加速与双库物料检索雷达 UI
-- [ ] **CLI-First PCB Layout 引擎**：对接嘉立创 Pro CLI 与 `.eprj3` 工程，实现模块化 Floorplan + 三维栅格 PathFinder 拥堵协商路由 + 6 大降质探针召 LLM 破局（挪件 / 旋转 / Pin-Swap / 局部颈缩）+ 圆弧/贝塞尔美化 + 官方 DRC/DFM 与打板资料闭环
+- [x] **PCB 局部摆放（M2c–M3e-1）**：画布读取、直连外围发现、人工归属、姿态比较、确认后成组写入与回读
+- [ ] **PCB 语义归属**：结合原理图模块和局部连接，按需让 LLM 建议歧义器件与去耦电容的归属，位置仍由几何引擎计算
+- [ ] **全板布局与走线**：模块分区、多方案对比、关键网优先与分层走线、官方 DRC/DFM 和打板资料导出
 
 ---
 
@@ -200,6 +232,7 @@ bun test packages/pinion-ui/test/roles-worktree.test.ts
 
 ## 文档与开源协议
 
+- PCB：[外围整理、适用范围与验收方法](./docs/M3A-PCB-PLACEMENT-IR.md) · [画布、事件、事务与 Arena 探针](./docs/M2C-PCB-PROBE.md)。
 - 详细系统架构请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 - 欢迎通过 Issue / PR 提交建议、缺陷反馈或新增模型与工具适配！
 - 本项目基于 [Apache License 2.0](./LICENSE) 开源；其中 `packages/pinion-ui` 衍生自 MIT 协议的 Pinion 项目，保留原许可声明。

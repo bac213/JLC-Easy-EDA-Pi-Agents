@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, Menu, nativeImage, session, shell, Tray } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { registerPcbShortcut, showPcbLayout, unregisterPcbShortcut } from './pcbLayout';
 import { registerDesktopIpc } from './ipc';
 import { PINION_URL, ProcessManager, type DesktopServiceStatus } from './processManager';
 
@@ -96,7 +97,8 @@ function createMainWindow(): BrowserWindow {
   window.once('ready-to-show', focusWindow);
   window.on('closed', () => { mainWindow = null; });
   window.webContents.setWindowOpenHandler(({ url }) => {
-    openExternal(url);
+    if (url === `${PINION_URL}/pcb-layout`) showPcbLayout();
+    else openExternal(url);
     return { action: 'deny' };
   });
   window.webContents.on('will-frame-navigate', event => {
@@ -118,6 +120,7 @@ function createTray(logsDir: string): void {
   tray.setToolTip(appName);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示主窗口', click: focusWindow },
+    { label: 'PCB 外围整理', click: showPcbLayout },
     { label: '打开日志目录', click: () => {
       void shell.openPath(logsDir).then(error => {
         if (error) dialog.showErrorBox('无法打开日志目录', error);
@@ -167,6 +170,7 @@ async function boot(): Promise<void> {
     console.error('无法初始化系统托盘', error);
   }
   await manager.start();
+  if (!quitting) registerPcbShortcut();
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -178,6 +182,7 @@ if (!app.requestSingleInstanceLock()) {
     app.commandLine.appendSwitch('force-prefers-reduced-motion');
   }
   app.on('second-instance', focusWindow);
+  app.on('will-quit', unregisterPcbShortcut);
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
     if (cleanupFinished || !manager) return;
