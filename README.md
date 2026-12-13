@@ -4,7 +4,7 @@
 >
 > **面向嘉立创 EDA 专业版（EasyEDA Pro）的多智能体 AI 硬件开发平台**
 >
-> 从需求拆解、真实立创商城选型与数据手册核验、常用物料本地混合 RAG 记忆，到原理图自动绘制、网表不变性回滚与电气审图闭环。
+> 从需求拆解、国内官方 `pro.lceda.cn` 实时选型与数据手册精读、四库一体硬件知识 RAG 引擎（私有常用料 / 立创参数与有源无源系列雷达 / 子电路模块 / 规范与避坑经验卡），到原理图自动绘制、网表不变性回滚与电气审图闭环。
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Bun](https://img.shields.io/badge/Bun-%E2%89%A51.2-fbf0df?logo=bun&logoColor=black)](https://bun.sh/)
@@ -19,28 +19,33 @@
 ## 核心特性
 
 ### 1. 多角色硬件工程编排（Pi Coding Agent）
-将复杂电路拆解为职责隔离的专职 Agent，全部通过强类型 Zod 协议（`plan.yaml` / `circuit.yaml`）交接，杜绝“一锅炖幻觉”：
-- **总编排器（Orchestrator）**：拆解系统模块、管理任务状态机、派发独立子会话与图页 Worktree 隔离、汇总审图结论。
-- **器件选型（Selection）**：调用真实立创商城检索、自动下载并精读官方 PDF 数据手册（按页切片 / 渲染白底 PNG / 可选 OCR 与视觉模型自动路由），支持多步 `replace` / `append` 分块交付大模块产物。
+将复杂电路拆解为职责隔离的专职 Agent，全部通过强类型 Zod 协议（`plan.yaml` / `circuit.yaml`）交接，杜绝“一锅炖幻觉”；身份、工作哲学与红线直接写入角色提示词（`prompts/`），详细工艺规范与血泪避坑条款统一收口进 `lessons/`（替代旧版 `skills/` 与 `--skill`）按阶段动态召回：
+- **总编排器（Orchestrator）**：利用本地系列向量雷达做低幻觉方案选型、拆解系统模块、管理任务状态机、派发独立子会话与图页 Worktree 隔离、汇总审图结论。
+- **器件选型（Selection）**：调用国内官方 `pro.lceda.cn` 检索与本地结构化参数库筛选、自动下载并精读官方 PDF 数据手册（按页切片 / 渲染白底 PNG / 可选 OCR 与视觉模型自动路由），支持多步 `replace` / `append` 分块交付大模块产物。
 - **原理图绘制（Script）**：基于 **0.1 inch 二维整数网格 A\* 自动布线引擎**、干线汇流、NC 引脚打叉、引脚朝向引出与碰撞避让，将蓝图稳定落盘到嘉立创 EDA 专业版画布。
-- **电气审图与整理（Audit）**：执行器件与网络表比对、悬空/短路/穿线检测、自动整理布局，具备**网表不变性指纹校验与异常自动回滚**机制，且禁止审图角色擅自删改 BOM。
+- **电气审图与整理（Audit）**：执行器件与网络表比对、悬空/短路/穿线检测、按 BOM+网名挂载针对性避坑清单、自动整理布局，具备**网表不变性指纹校验与异常自动回滚**机制；审图通过（`verdict === 'pass'`）自动收割子电路模块入库。
 
-### 2. 常用物料记忆与混合 RAG 引擎（零编译依赖 + 防膨胀）
-让选型 Agent 越用越懂你的常用库，告别每次重复盲搜基础阻容与核对旧料引脚：
-- **交付即沉淀**：选型 `finalize` 自动去重入库（按 `LCSC` 编号聚合频次、封装、已核验引脚表与来源项目），审图通过自动将 `candidate` 升级为 `verified`；支持可选的后台异步轻量归纳（仅喂几 KB 交付物提炼用途标签与避坑笔记，不占用选型会话上下文）。
-- **三路混合检索 + 反哺实时搜料**：
-  1. 结构化硬过滤（封装、基础库、信任等级、自动过滤拉黑料）；
-  2. 原生 `node:sqlite` FTS5 全文检索（含 CJK bigram 中文分词增强）；
-  3. 可插拔语义向量 RRF 融合 + Cross-Encoder 精排（重排器同时反哺立创实时 `search_parts` 结果去噪）。
-- **本地离线默认 + 外部大模型无缝兼容**：
-  - 本地零 API 费方案：进程内 ONNX 运行 **`EmbeddingGemma 2`（text-only q4, 256d MRL）** + **`gte-multilingual-reranker-base`（quantized）**（均为 Apache 2.0，懒加载 + 5 分钟空闲自动卸载）；
-  - 外部/自部署兼容：标准 `POST /v1/embeddings` 与 `POST /v1/rerank` 协议，可直接接入 vLLM（如 `Alibaba-NLP/UEmbed-9B`）、Ollama、Jina、Cohere、硅基流动、OpenAI 等，外部宕机自动降级至 FTS5 绝不阻塞 Agent。
-- **双库隔离 & 6 重防膨胀**：`parts-memory.db`（真相库）与 `parts-vectors.db`（向量缓存库）物理分离，按 `space_id` 隔离多模型空间、FP16/Int8 量化存盘、热字段更新不重写 FTS/向量、LRU 自动淘汰闲置空间、`auto_vacuum = INCREMENTAL` 与 WAL 上限控制。
+### 2. 四库一体硬件知识与三层分级 RAG 引擎（零新表膨胀 + 版权合规分层）
+用一个离线参数 SQL（可选）+ 一个多实体向量库支撑全流程选型与经验复用：
+- **四大知识域统一接入混合检索（FTS5 + Vector + RRF + Reranker `0.55` 阈值闸）**：
+  1. **私有常用物料库（`parts-memory.db`）**：选型 `finalize` 自动去重入库，审图通过自动升级为 `verified`；
+  2. **离线参数 SQL 与有源/无源系列雷达（`lcsc-catalog.db` + 随包 `3.93 MB` `parts-vectors-seed.db`）**：
+     - 严格按 `catalog_code` 强品类隔离（杜绝 `RT9013` LDO 串出 `9013` 三极管）；
+     - 同时覆盖 **有源 IC 系列** 与 **无源工程家族系列**（厚膜/精密薄膜 `RT0603`/`0402WGF`、毫欧采样 `WSL2512`、村田/三星/国巨车规与射频 MLCC `GRM`/`GCM`/`CL05B`、高频高 Q 与功率电感 `1210POC`/`LQW15AN`/`SWPA`/`FXL`）；
+     - **统一分级水合契约**：检索/雷达召回候选后，**前 4 位并发拉取官方 `pro.lceda.cn` 最新实时库存、阶梯价与电参**（自动 Write-Through 沉淀进用户本地库），**第 5 位起无 SQL 仅输出型号名与 C 编号**（零多余请求）、**有本地 SQL 则一块附带结构化参数与差异摘要**；
+  3. **子电路模块库（`subcircuit_modules`）**：位号模板化归一化（`U$1`/`R$1`）、忽略阻容厂家差异的 `topology_hash` 去重，实例化时强制实时核验库存与价格；
+  4. **规范与避坑经验库（`design_lessons`）**：支持 `guideline`（规范卡）与 `pitfall`（避坑卡），在派发任务书（Reranker ≥ `0.55` 才注入）、`search_parts`、`validateCircuitDesign`、`auditSchematic` 四个挂载点自动拦截防踩坑。
+- **三层部署档位 + 可选 GPU 加速**：
+  - **Tier 1 · Lite（随包开箱）**：仅需随包分发的 `3.93 MB` `parts-vectors-seed.db`（5,211 个有源+无源系列不可逆 `int8` 向量 + C 编号指针）+ 重排模型；已知型号走 **0 模型 `vec-to-vec` 预存向量余弦雷达（< 6 ms）**；
+  - **Tier 2 · Standard（默认推荐）**：本地 ONNX **`EmbeddingGemma 2`（q4, 256d MRL）** + **`gte-multilingual-reranker-base`**（均为 Apache 2.0，懒加载 + 5 分钟空闲自动卸载），无缝命中随包种子向量并自动维护本地 SQL 与私有库向量；
+  - **Tier 3 · Pro / Custom（高精度自建）**：下载或自建本地 `lcsc-catalog.db`，在 GUI 外接任意 OpenAI 兼容 Embedding（Ollama / vLLM / 硅基流动 / 云端）与 Rerank API，一键**从本地 SQL 生成新向量空间**并在空间列表里**直接点选切换推理空间**；
+  - **GPU 加速与安全回退**：本地 ONNX 支持 `cpu / auto / dml (Windows DirectML 免装驱动) / cuda / coreml`，显式选 GPU 时优先加载 `fp16/fp32` 权重，GPU 不可用或异常时自动无缝回退 CPU。
+- **物理隔离 & 6 重防膨胀**：`parts-memory.db`（真相库）、`parts-vectors.db`（多实体向量缓存库）与可选 `lcsc-catalog.db` 物理分离，按 `space_id` 隔离多模型空间、FP16/Int8 量化、热字段更新不重写向量、LRU 淘汰闲置空间、`auto_vacuum = INCREMENTAL` 与 WAL 上限控制。
 
 ### 3. Pinion Web 控制台（Next.js 16 + Bun）
 - **工程会话管理**：绑定嘉立创 EDA 工程影子目录、多子会话并行与状态监控、支持**会话节点回滚（Rewind）**与异常消息恢复。
-- **精细化模型与工具控制**：支持按 Agent 角色分配不同模型与推理强度（`thinkingLevels`）、自动识别模型视觉/PDF 能力、多配置方案预设（`ConfigPresetsBar`）、未启用视觉/OCR/记忆库时在启动和每轮 `before_agent_start` 动态摘除对应工具。
-- **独立「常用物料库」管理面板**：支持混合 RAG 检索与列表浏览、信任等级切换（置顶 / 已验证 / 待验 / 拉黑）、核验引脚查看、用途标签与避坑笔记编辑、单颗录入与 JSON 批量导入，以及数据库体积监控与一键压缩/重建索引。
+- **精细化模型与工具控制**：支持按 Agent 角色分配不同模型与推理强度（`thinkingLevels`）、自动识别模型视觉/PDF 能力、多配置方案预设（`ConfigPresetsBar`）、三层 RAG 档位一键模板与 GPU 推理设备选择器。
+- **双库合一「物料库」管理面板**：顶部一键切换 **「离线参数库（浏览/按品类+封装+基础库检索本地 `lcsc-catalog.db`、查看结构化电参、实时同品类选型雷达、一键收藏）」** 与 **「常用物料库（私有混合 RAG、置顶/验证/拉黑、引脚表、标签与避坑笔记、批量导入）」**，配合设置页的向量空间点选切换与本地 SQL 增量/全量重建进度条。
 
 ---
 
@@ -53,12 +58,12 @@ flowchart LR
     User["硬件工程师"] <--> UI["Pinion UI Console<br/>Next.js 16 + Bun (:49630)"]
     UI <--> Desktop["Electron Desktop<br/>跨平台桌面端（开发中）"]
     UI <--> Pi["Pi Coding Agent<br/>Orchestrator / Selection / Script / Audit"]
-    Pi <--> Assets["agent-assets<br/>Prompts / Skills / eda-tools"]
+    Pi <--> Assets["agent-assets<br/>Prompts / Lessons / Vector Seed / eda-tools"]
     Assets <--> Daemon["agent-daemon<br/>Node.js 22 (:49620)"]
     Daemon <--> CLI["lceda-pro CLI<br/>本地命令行驱动"]
     CLI <--> EDA["嘉立创 EDA 专业版<br/>EasyEDA Pro"]
-    Daemon <--> Parts["LCSC / Datasheet / WebSearch<br/>PDF 切片 · OCR · Vision"]
-    Daemon <--> Mem["Parts Memory RAG<br/>parts-memory.db + parts-vectors.db<br/>Local ONNX / OpenAI-Compat / Rerank API"]
+    Daemon <--> Parts["pro.lceda.cn / Datasheet / WebSearch<br/>PDF 切片 · OCR · Vision"]
+    Daemon <--> Mem["4-Store Hardware Knowledge RAG<br/>lcsc-catalog.db + parts-memory.db + parts-vectors.db<br/>Lite Vec2Vec / Local ONNX (CPU/GPU) / External API"]
 ```
 
 ---
@@ -71,12 +76,12 @@ eda-pi-agent-monorepo/
 │   ├── protocol/          # @eda-pi/protocol: plan.yaml / circuit.yaml / 审图与状态机 Zod Schema
 │   ├── agent-daemon/      # @eda-pi/agent-daemon: 本地核心守护进程 (:49620)、布线/审计/选型/RAG 引擎
 │   ├── desktop/           # @eda-pi/desktop: 跨平台 Electron 桌面端（开发中）
-│   ├── agent-assets/      # 角色 Prompts、领域 Skills 与 Pi 扩展工具 (eda-tools)
-│   └── pinion-ui/         # Pinion Web 控制台 (:49630)、API 路由、设置中心与常用物料库 UI
+│   ├── agent-assets/      # 角色 Prompts、规范/避坑经验卡 (lessons/)、轻量系列向量种子库与 Pi 扩展 (eda-tools)
+│   └── pinion-ui/         # Pinion Web 控制台 (:49630)、API 路由、设置中心与双库物料检索/雷达 UI
 ├── legacy/
 │   └── eext-shell/        # 已归档的 .eext 桥接扩展壳与构建脚本（历史参考，不在 pnpm workspace 内）
-├── scripts/               # 启动脚本 (launch-pinion.mjs) 与发布打包脚本 (bundle-release.mjs)
-├── docs/                  # 架构文档 (ARCHITECTURE.md)
+├── scripts/               # 启动/打包脚本、离线参数补采 (harvest-*) 与增量种子向量导出 (export-series-vectors.mjs)
+├── docs/                  # 架构文档 (ARCHITECTURE.md) 与器件库设计方案 (PARTS-LIBRARY-PLAN.md)
 └── package.json           # Workspace 根脚本
 ```
 
@@ -127,33 +132,35 @@ pnpm run dev:desktop
 1. **模型**：填写任意内置提供商或自定义 OpenAI / Anthropic / Gemini / Coding Plan API Key；
 2. **Agent 模型**：为编排、选型、绘制、审图等角色分别指定主力模型与推理强度；
 3. **搜索与视觉**：按需配置联网搜索源（支持免费免 Key 引擎或 DeepSeek/Tavily/SearXNG）、专用视觉模型或文档 OCR；
-4. **物料记忆与 RAG**：开箱即支持纯本地 FTS5，或一键切换「本地离线（EmbeddingGemma 2 + GTE Reranker）」/ 外部 vLLM `/v1/embeddings` + `/v1/rerank`。
+4. **物料记忆与 RAG**：支持一键切换 **Lite（随包种子向量 + 重排）** / **Standard（本地 `EmbeddingGemma 2` + `GTE Reranker`）** / **Pro（外接 Embedding / Rerank API + 从本地 SQL 自建并切换向量空间）**，并可按需开启本地 ONNX GPU 加速（DirectML / CUDA / CoreML）。
 
 ---
 
 ## 测试与验证
 
 ```bash
-# 1. 构建并运行 Daemon 全量单元测试（含原理图布局/审计、选型/PDF路由、多步提交、常用物料混合RAG）
+# 1. 构建并运行 Daemon 核心单元测试（含四库 RAG/种子向量/Lite 雷达/无源系列、立创参数数值过滤、常用物料记忆）
 pnpm run build:daemon
-node --test packages/agent-daemon/test/*.test.mjs
+node --test packages/agent-daemon/test/knowledge-modules-lessons.test.mjs packages/agent-daemon/test/lcsc-catalog-radar.test.mjs packages/agent-daemon/test/parts-memory.test.mjs
 
 # 2. Agent 资产（Prompts / Extensions）类型检查
 pnpm run typecheck:assets
 
-# 3. Pinion UI 类型检查与核心前端回归测试
-cd packages/pinion-ui
-bun x tsc --noEmit
-bun test test/parts-memory-ui.test.ts test/theme.test.ts test/chat-autoscroll.test.ts test/tool-call-card.test.ts test/ui-layout.test.ts test/hydration.test.ts test/model-capabilities.test.ts test/agent-role-models.test.ts test/agent-models-section.test.ts test/model-picker-thinking.test.ts
+# 3. Pinion UI 类型检查与角色工具白名单回归测试
+pnpm --filter pinion-ui exec tsc --noEmit
+bun test packages/pinion-ui/test/roles-worktree.test.ts
 ```
 
 ---
 
-## 隐私与安全说明
+## 隐私、版权与数据分层说明
 
+- **开源数据合规分层**：
+  - 随仓库与安装包分发的仅是轻量化向量种子 [packages/agent-assets/memory/parts-vectors-seed.db](./packages/agent-assets/memory/parts-vectors-seed.db)（约 `3.93 MB`，仅包含不可逆 256 维 `int8` 数学向量与系列/代表 C 编号指针，**绝不含任何立创原始描述、参数表、价格或库存**）；
+  - 可选的完整离线参数库 `lcsc-catalog.db` 严格通过 `.gitignore` 排除在 Git 与开源安装包之外，可由用户在使用过程中自动 Write-Through 积累，或自行运行采集脚本构建后通过 GUI 生成专属向量空间。
 - 所有本地运行态数据与密钥均严格排除在 Git 之外（见 `.gitignore`）：
   - `release/`（含 `pi-home/auth.json`、`models.json`、`tools-config.json`、`sessions/`、`workspaces/`、`models-cache/`、`memory/`）
-  - `*.db` / `*.db-wal` / `*.db-shm`（含 `pinion.db`、`parts-memory.db`、`parts-vectors.db`）
+  - `*.db` / `*.db-wal` / `*.db-shm`（含 `pinion.db`、`lcsc-catalog.db`、`parts-memory.db`、`parts-vectors.db`；仅例外放行 `packages/agent-assets/memory/parts-vectors-seed.db`）
   - `.eda-agent/`、`.env*`、`*.log`
 - 推送远程仓库前，建议执行 `git status` 确认不包含任何私有配置或本地快照文件。
 
@@ -163,8 +170,9 @@ bun test test/parts-memory-ui.test.ts test/theme.test.ts test/chat-autoscroll.te
 
 - [x] 多角色 Agent 协作流（编排 / 选型 / 原理图绘制 / 审图）与图页 Worktree 隔离
 - [x] 0.1 inch 整数网格 A\* 原理图自动布线、网表不变性回滚与电气审计
-- [x] 立创选型与数据手册 PDF 自动切片/渲染、多步分块 `submit_artifact`
-- [x] 常用物料混合 RAG 记忆库（双 SQLite 防膨胀 + 本地 ONNX + 外部 API 插拔 + 前端管理面板）
+- [x] 国内官方 `pro.lceda.cn` 实时选型、数据手册 PDF 自动切片/渲染与多步分块 `submit_artifact`
+- [x] 四库一体硬件知识 RAG（私有常用料 / 立创 SQL 参数与有源+无源系列雷达 / 子电路模块自动收割 / `lessons/` 规范与避坑卡动态召回）
+- [x] 三层部署分级（Lite 零模型 `vec-to-vec` / Standard 本地 ONNX / Pro 自定义 SQL 重建与空间切换）、GPU 加速与双库物料检索雷达 UI
 - [ ] **CLI-First PCB Layout 引擎**：对接嘉立创 Pro CLI 与 `.eprj3` 工程，实现模块化 Floorplan + 三维栅格 PathFinder 拥堵协商路由 + 6 大降质探针召 LLM 破局（挪件 / 旋转 / Pin-Swap / 局部颈缩）+ 圆弧/贝塞尔美化 + 官方 DRC/DFM 与打板资料闭环
 
 ---

@@ -19,6 +19,7 @@ tmp/
 packages/pinion-ui/data/*
 !packages/pinion-ui/data/.gitkeep
 *.db
+!packages/agent-assets/memory/parts-vectors-seed.db
 *.db-shm
 *.db-wal
 *.log

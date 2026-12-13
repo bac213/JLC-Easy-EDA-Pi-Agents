@@ -1109,8 +1109,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       label: "立创物料检索与批量核验",
       description:
         AGENT_ROLE === "orchestrator"
-          ? "一站式检索嘉立创 EDA 器件库与立创商城真实现货（架构方案摸底首选，比泛联网搜索更稳定）：拟定总体硬件架构、供电/接口方案或给用户推荐参考芯片方向前，先用本工具核实主流高库存/基础库/优选库在产型号，严禁凭空编造冷门或停产芯片（只需摸清主流芯片方向与常见封装，精细 BOM 比选与啃完整 PDF 手册仍交由 selection 子会话完成）。"
-          : "一站式查询立创商城与嘉立创 EDA 器件库：支持关键词/参数搜索（可按封装、基础库、现货过滤），或传 lcsc_ids 一次批量核验多颗 C 编号。自动返回库存、立创基础库/优选库/扩展库标识（library_type）、阶梯价、精简电气参数、真实 EDA 封装状态与 eda_device_uuid（精准查单颗 IC 时自动尝试附带符号引脚）。",
+          ? "一站式检索嘉立创 EDA 器件库、立创商城真实现货与本地 8,700+ 官方参数库（架构方案摸底首选）：拟定总体硬件架构、供电/接口方案前核实主流在产型号，自动附带同系列/跨厂选型雷达（related_radar）、避坑提醒与已验证手册事实（精细 BOM 比选与啃完整 PDF 手册交由 selection 子会话完成）。"
+          : "一站式查询立创商城、嘉立创 EDA 器件库与本地 8,700+ 官方参数库（在线缺漏或限流时自动本地补召回）：支持关键词搜索或 lcsc_ids 批量核验最多 20 颗 C 编号。自动返回库存、基础库/优选库/扩展库标识、阶梯价、电气参数、EDA 封装与 eda_device_uuid，并自动叠加私有验证态/手册留档事实（datasheet_facts）、避坑告警（pitfall_warnings）与 5–8 条向量+结构化选型雷达（related_radar）。",
       parameters: Type.Object({
         query: Type.Optional(
           Type.String({
@@ -1149,6 +1149,19 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             description: "是否尝试深入读取 EDA 器件库符号引脚元数据（查单颗 C 编号时默认自动开启）",
           }),
         ),
+        include_radar: Type.Optional(
+          Type.Boolean({
+            description:
+              "是否在搜索模式附带 5–8 条分槽选型雷达（同系列兄弟 + 跨厂同类 + 语义近邻，含相对锚点差异，默认 true）",
+          }),
+        ),
+        radar_limit: Type.Optional(
+          Type.Number({
+            description: "选型雷达条数，范围 1~30，默认 6（需要大视野比选时可传 20~30）",
+            minimum: 1,
+            maximum: 30,
+          }),
+        ),
       }),
       async execute(_toolCallId, params, signal) {
         const result = (await postJson(
@@ -1161,6 +1174,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             in_stock_only: params.in_stock_only,
             limit: params.limit ?? 6,
             inspect_eda_lib: params.inspect_eda_lib,
+            include_radar: params.include_radar,
+            radar_limit: params.radar_limit,
           },
           45000,
           signal,
@@ -1168,7 +1183,321 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         return asTextResult(result, result?.ok === false);
       },
     });
+
+    pi.registerTool({
+      name: "query_parts_catalog",
+      label: "结构化参数选型与雷达查询",
+      description:
+        "按品类强隔离与结构化数值条件（压差/噪声/PSRR/静态电流/容值/耐压/输入输出比值 8/2 等）在本地立创参数库（lcsc-catalog.db）执行确定性 SQL 过滤与排序，自动叠加私有已验证记忆与手册结论，并附带 5–8 条带差异高亮的选型雷达（同系列兄弟 + 跨厂亮点，非直接替代，用于激活选型视野；拍板仍需核验实时库存与 PDF 手册）。",
+      parameters: Type.Object({
+        catalog: Type.Optional(
+          Type.String({
+            description:
+              "品类编码前缀（如 '011501'、'013209'、'010201'）或别名（ldo / mlcc / resistor / inductor / tvs / mosfet / switch / mcu / usb）",
+          }),
+        ),
+        query: Type.Optional(
+          Type.String({
+            description: "可选型号/品牌/关键词补充过滤",
+          }),
+        ),
+        package: Type.Optional(
+          Type.String({
+            description: "按封装过滤，如 '0402'、'SOT-23-5'、'SOP-8'",
+          }),
+        ),
+        basic_only: Type.Optional(
+          Type.Boolean({
+            description: "仅限嘉立创基础库/优选库",
+          }),
+        ),
+        in_stock_only: Type.Optional(
+          Type.Boolean({
+            description: "仅限有库存快照的器件",
+          }),
+        ),
+        filters: Type.Optional(
+          Type.Array(
+            Type.Object({
+              param: Type.String({
+                description:
+                  "参数语义键（如 vout / vin / iout / dropout / iq / noise / psrr / capacitance / resistance / voltage_rating / temp_coeff / io_ratio / polarity / vrwm / rdson / series）或 param_code",
+              }),
+              op: Type.Union([
+                Type.Literal("="),
+                Type.Literal("!="),
+                Type.Literal("<"),
+                Type.Literal("<="),
+                Type.Literal(">"),
+                Type.Literal(">="),
+                Type.Literal("contains"),
+                Type.Literal("covers"),
+              ]),
+              value: Type.Union([Type.String(), Type.Number()], {
+                description: "带单位的值（自动归一 SI 单位），如 '200mV'、'100uA'、'20uVrms'、'100nF'、'8/2'、'X7R'",
+              }),
+            }),
+            { description: "结构化数值/枚举过滤条件列表" },
+          ),
+        ),
+        sort_by: Type.Optional(
+          Type.String({
+            description: "排序字段，如 'psrr'、'dropout'、'noise'、'iq'、'stock'、'price'",
+          }),
+        ),
+        sort_dir: Type.Optional(Type.Union([Type.Literal("asc"), Type.Literal("desc")])),
+        anchor_lcsc_id: Type.Optional(
+          Type.String({
+            description: "指定某颗锚点 C 编号直接拉取其 5–8 条选型雷达",
+          }),
+        ),
+        include_radar: Type.Optional(Type.Boolean({ description: "是否附带 5–8 条选型雷达，默认 true" })),
+        radar_limit: Type.Optional(
+          Type.Number({ description: "选型雷达条数，范围 1~30，默认 6", minimum: 1, maximum: 30 }),
+        ),
+        limit: Type.Optional(Type.Number({ description: "返回条数，默认 10，最多 30", minimum: 1, maximum: 30 })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/parts/query",
+          {
+            catalog: params.catalog,
+            query: params.query,
+            package: params.package,
+            basic_only: params.basic_only,
+            in_stock_only: params.in_stock_only,
+            filters: params.filters,
+            sort_by: params.sort_by,
+            sort_dir: params.sort_dir,
+            anchor_lcsc_id: params.anchor_lcsc_id,
+            include_radar: params.include_radar,
+            radar_limit: params.radar_limit,
+            limit: params.limit ?? 10,
+          },
+          20000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "search_subcircuits",
+      label: "子电路模块库检索",
+      description:
+        "检索已验证的可复用子电路模块包（L1 语义索引 + L2 模板蓝图 + 适用边界与取舍）。命中合适模块后可调用 instantiate_subcircuit 实例化并自动核验实时库存。",
+      parameters: Type.Object({
+        query: Type.String({ description: "电路场景描述，如 '5V转3.3V 低噪LDO'、'USB-C 5V输入ESD保护'" }),
+        domain: Type.Optional(
+          Type.Union([
+            Type.Literal("power"),
+            Type.Literal("interface"),
+            Type.Literal("mcu_min"),
+            Type.Literal("analog"),
+            Type.Literal("driver"),
+            Type.Literal("sensor"),
+            Type.Literal("other"),
+          ]),
+        ),
+        limit: Type.Optional(Type.Number({ minimum: 1, maximum: 10 })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/knowledge/modules/search",
+          { query: params.query, domain: params.domain, limit: params.limit ?? 5 },
+          15000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
   }
+
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "instantiate_subcircuit",
+      label: "实例化子电路模块并实时验库存",
+      description:
+        "将已验证的子电路模块模板（U$1/R$1/C$1）分配不冲突百位段位号，并强制并发调用立创实时核验库存与 EDA UUID；若被动件缺货自动查参数库给出基础库替身，若核心 IC 缺货附带选型雷达供决策。",
+      parameters: Type.Object({
+        module_id: Type.String({ description: "目标模块 module_id（来自 search_subcircuits 或派发注入）" }),
+        ref_block_start: Type.Optional(Type.Number({ description: "期望起始百位段，如 100 / 200 / 300" })),
+        existing_refs: Type.Optional(
+          Type.Array(Type.String(), { description: "本工程已占用位号列表，用于自动避开冲突百位段" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/knowledge/modules/instantiate",
+          {
+            module_id: params.module_id,
+            ref_block_start: params.ref_block_start,
+            existing_refs: params.existing_refs,
+          },
+          45000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "record_datasheet_fact",
+      label: "沉淀 PDF 手册核验结论",
+      description:
+        "把精读 PDF 数据手册核验出的关键参数（尤其是官网缺失的噪声/压差/引脚暗坑）连同页码与原文摘录留档到本地知识库，下次选型直接可用无需重读手册。",
+      parameters: Type.Object({
+        lcsc_id: Type.String({ description: "立创 C 编号，如 'C39833138'" }),
+        param_name: Type.String({ description: "参数名称，如 '噪声'、'压差'、'EN使能电平'、'引脚暗坑'" }),
+        canonical_key: Type.Optional(Type.String({ description: "可选标准键名，如 'noise'、'dropout'、'iq'" })),
+        value_text: Type.String({ description: "实测/规格值，如 '8.5uVrms'、'EN脚不可悬空，须10k上拉'" }),
+        cond_text: Type.Optional(Type.String({ description: "测试条件，如 '10Hz~100kHz, Iout=100mA'" })),
+        caveat: Type.Optional(Type.String({ description: "单料避坑提醒（下次查到此料自动提示）" })),
+        page_ref: Type.String({ description: "手册页码出处，如 'p.5 Table 6.5'" }),
+        quote: Type.String({ description: "手册原文关键摘录（≤600字）" }),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/parts/datasheet-facts",
+          {
+            action: "record",
+            lcsc_id: params.lcsc_id,
+            param_name: params.param_name,
+            canonical_key: params.canonical_key,
+            value_text: params.value_text,
+            cond_text: params.cond_text,
+            caveat: params.caveat,
+            page_ref: params.page_ref,
+            quote: params.quote,
+          },
+          15000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+  }
+
+  // 3.4 Unified Experience & Guideline Library (available to all roles for on-demand lookup & capture)
+  pi.registerTool({
+    name: "search_design_lessons",
+    label: "检索工程规范与避坑经验库",
+    description:
+      "按需检索统一经验库中的工程规范卡（kind='guideline'，如 YAML 契约、原理图布线规范、审图动刀边界、选型手册规范、分页规划规范）与跨器件避坑经验卡（kind='pitfall'）。支持按关键词 query、角色阶段 stage、类型 kind 检索，或传 lesson_id 精准读取完整规范正文；留空 query 可列出当前角色的全部可用规范/经验目录。",
+    parameters: Type.Object({
+      query: Type.Optional(
+        Type.String({
+          description: "检索关键词，如 '原理图 布线'、'yaml 契约'、'审图 动刀边界'、'USB-C CC1'；留空则按角色列目录",
+        }),
+      ),
+      lesson_id: Type.Optional(
+        Type.String({ description: "已知卡片 ID 时直接精准读取全文，如 'sch-wiring-and-layout-spec'、'yaml-contracts'" }),
+      ),
+      stage: Type.Optional(
+        Type.Union([
+          Type.Literal("orchestrator"),
+          Type.Literal("selection"),
+          Type.Literal("script"),
+          Type.Literal("validate"),
+          Type.Literal("audit"),
+        ]),
+      ),
+      kind: Type.Optional(Type.Union([Type.Literal("guideline"), Type.Literal("pitfall")])),
+      limit: Type.Optional(Type.Number({ description: "返回条数上限（默认 5，最大 15）" })),
+      include_body: Type.Optional(Type.Boolean({ description: "规范卡是否返回完整正文（默认 true）" })),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const defaultStage =
+        !params.stage &&
+        !params.lesson_id &&
+        !params.query?.trim() &&
+        ["orchestrator", "selection", "script", "audit"].includes(AGENT_ROLE)
+          ? AGENT_ROLE
+          : params.stage;
+      const result = (await postJson(
+        "/api/knowledge/lessons/search",
+        {
+          query: params.query ?? "",
+          lesson_id: params.lesson_id,
+          stage: defaultStage,
+          kind: params.kind,
+          limit: params.limit ?? 5,
+          include_body: params.include_body ?? true,
+        },
+        15000,
+        signal,
+      )) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
+
+  pi.registerTool({
+    name: "record_design_lesson",
+    label: "沉淀工程规范或避坑经验卡",
+    description:
+      "将跨器件通用避坑经验（kind='pitfall'）或可复用的工程规范/原理图布线准则（kind='guideline'）沉淀到本地经验库（Markdown 卡片 + 自动索引，无需人工维护 SQL）。单料专属暗坑请优先用 record_datasheet_fact。",
+    parameters: Type.Object({
+      lesson_id: Type.Optional(Type.String({ description: "英文短 slug，如 'usbc-cc-esd-voltage' 或 'sch-wiring-and-layout-spec'" })),
+      kind: Type.Optional(
+        Type.Union([Type.Literal("pitfall"), Type.Literal("guideline")], {
+          description: "卡片类型：'pitfall'（跨器件避坑，默认）或 'guideline'（工程规范/布线准则）",
+        }),
+      ),
+      title: Type.String({ description: "一句话经验/规范标题" }),
+      stages: Type.Optional(
+        Type.Array(
+          Type.Union([
+            Type.Literal("orchestrator"),
+            Type.Literal("selection"),
+            Type.Literal("script"),
+            Type.Literal("validate"),
+            Type.Literal("audit"),
+          ]),
+          { description: "适用阶段，如 ['script', 'audit'] 或 ['selection', 'validate', 'audit']" },
+        ),
+      ),
+      tags: Type.Optional(Type.Array(Type.String(), { description: "检索标签，如 ['原理图', '布线', 'NetPort']" })),
+      pinned: Type.Optional(Type.Boolean({ description: "是否豁免 stale 自动衰减（guideline 默认 true）" })),
+      scenario: Type.Optional(Type.String({ description: "适用电路或工程场景" })),
+      pitfall: Type.Optional(Type.String({ description: "pitfall 类型必填：坑点与物理根因" })),
+      remedy: Type.Optional(Type.String({ description: "pitfall 类型必填：正确做法与替代方案" })),
+      body: Type.Optional(Type.String({ description: "guideline 类型必填：完整 Markdown 规范正文" })),
+      severity: Type.Optional(Type.Union([Type.Literal("caution"), Type.Literal("blocker")])),
+      trust_level: Type.Optional(
+        Type.Union([Type.Literal("candidate"), Type.Literal("verified"), Type.Literal("board_proven")]),
+      ),
+      lcsc_ids: Type.Optional(Type.Array(Type.String())),
+      mpn_patterns: Type.Optional(Type.Array(Type.String(), { description: "型号通配符，如 ['SRV05-4*']" })),
+      net_patterns: Type.Optional(Type.Array(Type.String(), { description: "网名词边界锚点，如 ['CC1', 'CC2']" })),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const kind = params.kind ?? (params.body && !params.pitfall ? "guideline" : "pitfall");
+      const result = (await postJson(
+        "/api/knowledge/lessons/record",
+        {
+          lesson_id: params.lesson_id,
+          kind,
+          title: params.title,
+          stages: params.stages,
+          tags: params.tags ?? [],
+          pinned: params.pinned,
+          scenario: params.scenario ?? params.title,
+          pitfall: params.pitfall ?? "",
+          remedy: params.remedy ?? "",
+          body: params.body ?? "",
+          severity: params.severity ?? "caution",
+          trust_level: params.trust_level ?? (kind === "guideline" ? "verified" : "candidate"),
+          lcsc_ids: params.lcsc_ids ?? [],
+          mpn_patterns: params.mpn_patterns ?? [],
+          net_patterns: params.net_patterns ?? [],
+        },
+        15000,
+        signal,
+      )) as { ok?: boolean };
+      return asTextResult(result, result?.ok === false);
+    },
+  });
 
   // 3.5 Parts memory archive search (hybrid RAG over previously validated parts)
   if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {

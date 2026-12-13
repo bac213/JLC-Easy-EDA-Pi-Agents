@@ -59,11 +59,60 @@ interface LibraryStats {
   totalParts?: number;
   byTrust?: Record<string, number>;
   blacklisted?: number;
+  catalogPartsCount?: number;
+  catalogSeriesCount?: number;
+  seriesRefsCount?: number;
 }
+
+interface CatalogPartItem {
+  lcsc_id: string;
+  mpn: string;
+  brand: string;
+  catalog_code: string;
+  catalog_name: string;
+  series_id?: string;
+  package: string;
+  library_type: string;
+  stock: number;
+  unit_price?: number;
+  summary?: string;
+  params?: Record<string, string>;
+  pitfall_warning?: string;
+  hydrated?: boolean;
+}
+
+interface CatalogRadarItem {
+  lcsc_id: string;
+  mpn: string;
+  brand?: string;
+  package?: string;
+  library_type?: string;
+  stock?: number;
+  catalog_code?: string;
+  catalog_name?: string;
+  relation_label?: string;
+  diff_vs_anchor?: string[];
+  hydrated?: boolean;
+}
+
+const CATALOG_CATEGORY_PILLS: ReadonlyArray<{ id: string; zh: string; en: string }> = [
+  { id: "", zh: "全部品类", en: "All" },
+  { id: "ldo", zh: "LDO", en: "LDO" },
+  { id: "dcdc", zh: "DC-DC", en: "DC-DC" },
+  { id: "mcu", zh: "MCU", en: "MCU" },
+  { id: "resistor", zh: "贴片电阻", en: "Resistors" },
+  { id: "mlcc", zh: "MLCC 电容", en: "MLCC" },
+  { id: "inductor", zh: "电感", en: "Inductors" },
+  { id: "bead", zh: "磁珠", en: "Beads" },
+  { id: "mosfet", zh: "MOSFET", en: "MOSFET" },
+  { id: "tvs", zh: "TVS/ESD", en: "TVS/ESD" },
+  { id: "crystal", zh: "晶振/TCXO", en: "Crystal/XO" },
+  { id: "clock", zh: "时钟/PLL", en: "Clock/PLL" },
+];
 
 type FilterPill = "all" | "pinned" | "verified" | "candidate" | "blacklisted";
 type SearchMode = "list" | "rag";
-type PanelView = "library" | "import";
+type PanelView = "library" | "catalog" | "import";
 
 const PILLS: ReadonlyArray<{ id: FilterPill; zh: string; en: string }> = [
   { id: "all", zh: "全部", en: "All" },
@@ -125,6 +174,21 @@ export function PartsMemoryModal({
   const [savingDetail, setSavingDetail] = useState(false);
   const [busyStatus, setBusyStatus] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [autoSwitchedCatalog, setAutoSwitchedCatalog] = useState(false);
+
+  // Offline LCSC SQL catalog view state (14,000+ parts)
+  const [catQuery, setCatQuery] = useState("");
+  const [catCategory, setCatCategory] = useState("");
+  const [catPkg, setCatPkg] = useState("");
+  const [catBasicOnly, setCatBasicOnly] = useState(false);
+  const [catItems, setCatItems] = useState<CatalogPartItem[]>([]);
+  const [catTotal, setCatTotal] = useState(0);
+  const [catLoading, setCatLoading] = useState(false);
+  const [catError, setCatError] = useState<string | null>(null);
+  const [catSelectedId, setCatSelectedId] = useState<string | null>(null);
+  const [catRadar, setCatRadar] = useState<CatalogRadarItem[]>([]);
+  const [catRadarLoading, setCatRadarLoading] = useState(false);
+  const [savingFromCatalog, setSavingFromCatalog] = useState(false);
 
   // Import panel state
   const [impLcsc, setImpLcsc] = useState("");
@@ -160,10 +224,127 @@ export function PartsMemoryModal({
       }
       setDaemonOffline(false);
       setStats(data);
+      // 私有库尚为空但本地离线 SQL 参数库已就绪时，自动切到「离线参数库」Tab，打开弹窗即可直接搜 14,000+ 料
+      if (
+        !autoSwitchedCatalog &&
+        (data.totalParts ?? 0) === 0 &&
+        (data.catalogPartsCount ?? 0) > 0
+      ) {
+        setAutoSwitchedCatalog(true);
+        setView("catalog");
+      }
     } catch {
       /* non-fatal */
     }
+  }, [autoSwitchedCatalog]);
+
+  const queryCatalog = useCallback(
+    async (override?: { query?: string; catalog?: string; pkg?: string; basicOnly?: boolean }) => {
+      setCatLoading(true);
+      setCatError(null);
+      const q = override?.query !== undefined ? override.query : catQuery;
+      const cat = override?.catalog !== undefined ? override.catalog : catCategory;
+      const pkg = override?.pkg !== undefined ? override.pkg : catPkg;
+      const basic = override?.basicOnly !== undefined ? override.basicOnly : catBasicOnly;
+      try {
+        const res = await fetch(`/api/parts/catalog`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: q.trim() || undefined,
+            catalog: cat || undefined,
+            package: pkg.trim() || undefined,
+            basic_only: basic,
+            limit: 50,
+            include_radar: false,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          total_matched?: number;
+          results?: CatalogPartItem[];
+          daemonOffline?: boolean;
+          error?: string;
+        };
+        if (data.daemonOffline) {
+          setDaemonOffline(true);
+          setCatItems([]);
+          setCatError(data.error ?? null);
+          return;
+        }
+        setDaemonOffline(false);
+        const list = Array.isArray(data.results) ? data.results : [];
+        setCatItems(list);
+        setCatTotal(Number(data.total_matched ?? list.length));
+        setCatSelectedId((cur) => (cur && list.some((x) => x.lcsc_id === cur) ? cur : list[0]?.lcsc_id ?? null));
+      } catch (e) {
+        setCatError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setCatLoading(false);
+      }
+    },
+    [catQuery, catCategory, catPkg, catBasicOnly],
+  );
+
+  const loadCatalogRadar = useCallback(async (lcscId: string) => {
+    setCatRadarLoading(true);
+    setCatRadar([]);
+    try {
+      const res = await fetch(`/api/parts/catalog`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "radar", lcsc_id: lcscId, limit: 6 }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        related_radar?: CatalogRadarItem[];
+      };
+      setCatRadar(Array.isArray(data.related_radar) ? data.related_radar : []);
+    } catch {
+      setCatRadar([]);
+    } finally {
+      setCatRadarLoading(false);
+    }
   }, []);
+
+  const bookmarkCatalogPart = useCallback(
+    async (item: CatalogPartItem) => {
+      setSavingFromCatalog(true);
+      try {
+        const res = await fetch(`/api/memory/parts`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: [
+              {
+                lcsc_id: item.lcsc_id,
+                mpn: item.mpn,
+                brand: item.brand,
+                category: item.catalog_name || item.catalog_code,
+                pkg: item.package,
+                library_type: item.library_type || "unknown",
+                params: item.params ?? {},
+                summary: item.summary ?? "",
+                trust_level: "verified",
+              },
+            ],
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (data.ok) {
+          flash(isZh ? `已收藏 ${item.lcsc_id} 到常用物料库` : `Saved ${item.lcsc_id} to parts memory`);
+          void loadStats();
+        } else {
+          flash(data.error ?? (isZh ? "收藏失败" : "Save failed"));
+        }
+      } catch (e) {
+        flash(e instanceof Error ? e.message : String(e));
+      } finally {
+        setSavingFromCatalog(false);
+      }
+    },
+    [flash, isZh, loadStats],
+  );
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -240,14 +421,33 @@ export function PartsMemoryModal({
   }, [query, pkgFilter, basicOnly, pill]);
 
   const refresh = useCallback(async () => {
+    if (view === "catalog") {
+      await Promise.all([queryCatalog(), loadStats()]);
+      return;
+    }
     await Promise.all([mode === "rag" ? runSearch() : loadList(), loadStats()]);
-  }, [mode, runSearch, loadList, loadStats]);
+  }, [view, queryCatalog, mode, runSearch, loadList, loadStats]);
 
   // Browse mode re-queries as the filters change; RAG mode only searches on demand
   // (Enter / Go / switching modes) so typing never overwrites retrieval results.
   useEffect(() => {
-    if (mode === "list") void loadList();
-  }, [mode, loadList]);
+    if (view === "library" && mode === "list") void loadList();
+  }, [view, mode, loadList]);
+
+  useEffect(() => {
+    if (view === "catalog") void queryCatalog();
+  }, [view, catCategory, catBasicOnly]);
+
+  const catSelected = useMemo(
+    () => catItems.find((p) => p.lcsc_id === catSelectedId) ?? null,
+    [catItems, catSelectedId],
+  );
+
+  useEffect(() => {
+    if (view === "catalog" && catSelected?.lcsc_id) {
+      void loadCatalogRadar(catSelected.lcsc_id);
+    }
+  }, [view, catSelected?.lcsc_id, loadCatalogRadar]);
 
   useEffect(() => {
     void loadStats();
@@ -452,18 +652,46 @@ export function PartsMemoryModal({
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[14px] font-semibold text-fg">
-                {isZh ? "常用物料库" : "Parts Library"}
-              </h2>
-              <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10.5px] text-fg-muted">
-                {isZh ? "总数" : "total"} {stats?.totalParts ?? parts.length}
-              </span>
-              <span className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[10.5px] text-accent">
-                {isZh ? "置顶" : "pinned"} {stats?.byTrust?.pinned ?? 0}
-              </span>
-              <span className="rounded bg-success/15 px-1.5 py-0.5 font-mono text-[10.5px] text-success">
-                {isZh ? "已验证" : "verified"} {stats?.byTrust?.verified ?? 0}
-              </span>
+              <div className="flex items-center rounded-lg border border-line-strong/80 bg-panel p-0.5 text-[11.5px]">
+                <button
+                  type="button"
+                  onClick={() => setView("catalog")}
+                  className={cn(
+                    "rounded-md px-2.5 py-0.5 font-medium transition",
+                    view === "catalog"
+                      ? "bg-accent/20 text-accent"
+                      : "text-fg-subtle hover:text-fg",
+                  )}
+                >
+                  {isZh ? "离线参数库" : "Offline SQL"} ({stats?.catalogPartsCount ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setView("library")}
+                  className={cn(
+                    "rounded-md px-2.5 py-0.5 font-medium transition",
+                    view === "library"
+                      ? "bg-accent/20 text-accent"
+                      : "text-fg-subtle hover:text-fg",
+                  )}
+                >
+                  {isZh ? "常用物料库" : "Private Memory"} ({stats?.totalParts ?? parts.length})
+                </button>
+              </div>
+              {view === "catalog" ? (
+                <span className="rounded bg-info/15 px-1.5 py-0.5 font-mono text-[10.5px] text-info">
+                  {isZh ? "系列" : "series"} {stats?.catalogSeriesCount ?? 0}
+                </span>
+              ) : (
+                <>
+                  <span className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[10.5px] text-accent">
+                    {isZh ? "置顶" : "pinned"} {stats?.byTrust?.pinned ?? 0}
+                  </span>
+                  <span className="rounded bg-success/15 px-1.5 py-0.5 font-mono text-[10.5px] text-success">
+                    {isZh ? "已验证" : "verified"} {stats?.byTrust?.verified ?? 0}
+                  </span>
+                </>
+              )}
               {daemonOffline && (
                 <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10.5px] text-warning">
                   {isZh ? "守护进程离线" : "daemon offline"}
@@ -516,7 +744,278 @@ export function PartsMemoryModal({
           </div>
         )}
 
-        {view === "import" ? (
+        {view === "catalog" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {/* CATALOG FILTER BAR */}
+            <div className="shrink-0 space-y-2 border-b border-line px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative min-w-[220px] flex-1">
+                  <Search
+                    size={13}
+                    className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint"
+                  />
+                  <input
+                    type="text"
+                    value={catQuery}
+                    onChange={(e) => setCatQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void queryCatalog();
+                    }}
+                    placeholder={
+                      isZh
+                        ? "检索离线 14,000+ 料：RT9013 / 4.99k / Si5351 / LQW15AN / C47773..."
+                        : "Search offline SQL catalog: RT9013 / 4.99k / Si5351 / C47773..."
+                    }
+                    className="w-full rounded-lg border border-line-strong/80 bg-panel py-1.5 pr-2.5 pl-8 text-[12px] text-fg placeholder:text-fg-faint focus:border-accent/60 focus:outline-none"
+                  />
+                </div>
+                <input
+                  type="text"
+                  value={catPkg}
+                  onChange={(e) => setCatPkg(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void queryCatalog();
+                  }}
+                  placeholder={isZh ? "封装，如 0402 / SOT-23" : "Package, e.g. 0402"}
+                  className="w-36 rounded-lg border border-line-strong/80 bg-panel px-2.5 py-1.5 text-[12px] text-fg placeholder:text-fg-faint focus:border-accent/60 focus:outline-none"
+                />
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-fg-secondary">
+                  <input
+                    type="checkbox"
+                    checked={catBasicOnly}
+                    onChange={(e) => setCatBasicOnly(e.target.checked)}
+                    className="rounded border-line-strong"
+                  />
+                  {isZh ? "仅基础/优选库" : "Basic/Preferred"}
+                </label>
+                <button
+                  type="button"
+                  disabled={catLoading}
+                  onClick={() => void queryCatalog()}
+                  className="btn-press rounded-lg bg-primary px-3 py-1.5 text-[11.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+                >
+                  {catLoading ? <Loader2 size={12} className="animate-spin" /> : isZh ? "查询" : "Search"}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {CATALOG_CATEGORY_PILLS.map((c) => (
+                  <button
+                    key={c.id || "all"}
+                    type="button"
+                    onClick={() => setCatCategory(c.id)}
+                    className={cn(
+                      "rounded-full border px-2 py-0.5 text-[11px] transition",
+                      catCategory === c.id
+                        ? "border-accent/50 bg-accent/15 text-accent"
+                        : "border-line bg-panel/60 text-fg-subtle hover:text-fg",
+                    )}
+                  >
+                    {isZh ? c.zh : c.en}
+                  </button>
+                ))}
+                <span className="ml-auto font-mono text-[10.5px] text-fg-faint">
+                  {isZh ? `命中 ${catTotal} 颗（展示前 ${catItems.length}）` : `${catTotal} matched`}
+                </span>
+              </div>
+            </div>
+
+            {catError && (
+              <div className="shrink-0 border-b border-line bg-danger/10 px-4 py-1.5 text-[11.5px] text-danger">
+                {catError}
+              </div>
+            )}
+
+            {/* SPLIT CATALOG LIST & DETAIL + RADAR */}
+            <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[360px_1fr]">
+              <div className="min-h-0 overflow-y-auto border-r border-line p-2">
+                {catLoading && catItems.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-fg-subtle">
+                    <Loader2 size={14} className="animate-spin" />
+                    {isZh ? "正在查询离线参数库..." : "Querying offline SQL..."}
+                  </div>
+                ) : catItems.length === 0 ? (
+                  <div className="py-12 text-center text-[12px] text-fg-subtle">
+                    {isZh ? "没有匹配的离线物料，换个关键词或品类试试" : "No matching catalog parts"}
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {catItems.map((item) => {
+                      const active = item.lcsc_id === catSelected?.lcsc_id;
+                      return (
+                        <button
+                          key={item.lcsc_id}
+                          type="button"
+                          onClick={() => setCatSelectedId(item.lcsc_id)}
+                          className={cn(
+                            "w-full rounded-lg border px-2.5 py-2 text-left transition",
+                            active
+                              ? "border-accent/55 bg-accent/12"
+                              : "border-transparent bg-panel/45 hover:border-line hover:bg-panel/80",
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="truncate font-mono text-[12px] font-semibold text-fg">
+                              {item.mpn || item.lcsc_id}
+                            </span>
+                            <span className="shrink-0 font-mono text-[10.5px] text-accent">
+                              {item.lcsc_id}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-fg-subtle">
+                            {item.package && (
+                              <span className="rounded bg-raised px-1 py-0.2 font-mono">{item.package}</span>
+                            )}
+                            {item.library_type === "basic" && (
+                              <span className="rounded bg-success/15 px-1 py-0.2 text-success">
+                                {isZh ? "基础库" : "Basic"}
+                              </span>
+                            )}
+                            {item.library_type === "preferred" && (
+                              <span className="rounded bg-info/15 px-1 py-0.2 text-info">
+                                {isZh ? "优选库" : "Preferred"}
+                              </span>
+                            )}
+                            {item.catalog_name && <span className="truncate">{item.catalog_name}</span>}
+                            <span className="ml-auto font-mono text-fg-faint">
+                              {isZh ? "库存" : "stk"} {item.stock ?? 0}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="min-h-0 overflow-y-auto p-4">
+                {!catSelected ? (
+                  <div className="flex h-full items-center justify-center text-[12px] text-fg-subtle">
+                    {isZh ? "在左侧选择一颗物料查看立创结构化参数与同品类选型雷达" : "Select a part to inspect specs & radar"}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[15px] font-semibold text-fg">
+                            {catSelected.mpn}
+                          </span>
+                          <span className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[11px] text-accent">
+                            {catSelected.lcsc_id}
+                          </span>
+                          {catSelected.package && (
+                            <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[11px] text-fg-secondary">
+                              {catSelected.package}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-fg-subtle">
+                          {catSelected.brand && <span>{catSelected.brand}</span>}
+                          {catSelected.catalog_name && (
+                            <span>
+                              · {catSelected.catalog_name} ({catSelected.catalog_code})
+                            </span>
+                          )}
+                          <span>· {isZh ? "库存" : "Stock"} {catSelected.stock}</span>
+                          {typeof catSelected.unit_price === "number" && (
+                            <span>· ¥{catSelected.unit_price}</span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savingFromCatalog}
+                        onClick={() => void bookmarkCatalogPart(catSelected)}
+                        className="btn-press flex items-center gap-1 rounded-lg bg-primary px-2.5 py-1 text-[11.5px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+                      >
+                        {savingFromCatalog ? <Loader2 size={12} className="animate-spin" /> : <Pin size={12} />}
+                        {isZh ? "收藏到常用物料库" : "Bookmark to Memory"}
+                      </button>
+                    </div>
+
+                    {catSelected.summary && (
+                      <div className="rounded-lg border border-line bg-panel/50 px-3 py-2 text-[11.5px] text-fg-secondary">
+                        {catSelected.summary}
+                      </div>
+                    )}
+
+                    {/* STRUCTURED SPECS */}
+                    <div>
+                      <div className="mb-1.5 text-[12px] font-semibold text-fg">
+                        {isZh ? "结构化立创参数" : "Structured Specifications"}
+                      </div>
+                      {catSelected.params && Object.keys(catSelected.params).length > 0 ? (
+                        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                          {Object.entries(catSelected.params).map(([k, v]) => (
+                            <div
+                              key={k}
+                              className="rounded-lg border border-line bg-panel/60 px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="truncate text-fg-faint">{k}</div>
+                              <div className="truncate font-mono text-fg" title={v}>
+                                {v}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11.5px] text-fg-subtle">
+                          {isZh ? "暂无已提取参数" : "No parsed attributes"}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* SAME-CATALOG RADAR */}
+                    <div>
+                      <div className="mb-1.5 flex items-center gap-2 text-[12px] font-semibold text-fg">
+                        <Sparkles size={13} className="text-accent" />
+                        <span>{isZh ? "同品类选型雷达（同系列兄弟 + 跨厂竞品）" : "Same-Catalog Selection Radar"}</span>
+                        {catRadarLoading && <Loader2 size={12} className="animate-spin text-fg-subtle" />}
+                      </div>
+                      {!catRadarLoading && catRadar.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-line px-3 py-2 text-[11.5px] text-fg-subtle">
+                          {isZh ? "暂无同品类近邻推荐" : "No radar neighbors"}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {catRadar.map((nb) => (
+                            <button
+                              key={nb.lcsc_id}
+                              type="button"
+                              onClick={() => {
+                                setCatQuery(nb.lcsc_id);
+                                void queryCatalog({ query: nb.lcsc_id, catalog: "", pkg: "", basicOnly: false });
+                              }}
+                              className="w-full rounded-lg border border-line bg-panel/55 px-3 py-2 text-left transition hover:border-accent/50 hover:bg-panel"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono text-[12px] font-medium text-fg">
+                                  {nb.mpn} <span className="text-accent">({nb.lcsc_id})</span>
+                                </span>
+                                <span className="rounded bg-accent/12 px-1.5 py-0.5 text-[10.5px] text-accent">
+                                  {nb.relation_label || "近邻"}
+                                </span>
+                              </div>
+                              {nb.diff_vs_anchor && nb.diff_vs_anchor.length > 0 && (
+                                <div className="mt-1 flex flex-wrap gap-1.5 text-[10.5px] text-fg-subtle">
+                                  {nb.diff_vs_anchor.map((d, idx) => (
+                                    <span key={idx} className="rounded bg-raised px-1.5 py-0.5 font-mono">
+                                      {d}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : view === "import" ? (
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             <div className="mb-3 flex items-center gap-2">
               <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-info/15 text-info">

@@ -6,12 +6,29 @@ import { promisify } from 'node:util';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import { formatCompactPinLabels, getSymbolGeometry } from './edaGeometry.js';
 import { unifiedWebSearch } from './searchProvider.js';
-import { maybeRerankSearchResults } from './partsMemoryService.js';
+import { getPartsMemoryService, maybeRerankSearchResults } from './partsMemoryService.js';
+import {
+  fetchOfficialPartWithDiag,
+  type LcscOfficialPart,
+} from './lcscOfficial.js';
+import {
+  getLcscCatalogStore,
+  type RadarNeighborItem,
+} from './lcscCatalogStore.js';
+import { stripPackagingSuffix } from './lcscParamParser.js';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 
 export type LibraryTier = 'basic' | 'preferred' | 'extended' | 'unknown';
+
+export interface PartPitfallWarning {
+  lcsc_id: string;
+  lesson_id: string;
+  title: string;
+  severity: 'caution' | 'blocker';
+  summary: string;
+}
 
 export interface PartSearchResult {
   lcsc_id: string;
@@ -26,8 +43,14 @@ export interface PartSearchResult {
   eda_footprint_name?: string;
   eda_symbol_pins?: string[];
   has_datasheet: boolean;
+  catalog_code?: string;
+  catalog_name?: string;
   summary?: string;
   params: Record<string, string>;
+  pitfall_warning?: string;
+  memory_trust?: string;
+  memory_notes?: string;
+  datasheet_facts?: Array<{ param_name: string; value_text: string; page_ref: string; caveat?: string }>;
 }
 
 export interface SearchPartsOptions {
@@ -38,6 +61,9 @@ export interface SearchPartsOptions {
   in_stock_only?: boolean;
   limit?: number;
   inspect_eda_lib?: boolean;
+  /** 是否在搜索结果中附带 5–8 条选型雷达（默认 search 模式下开启） */
+  include_radar?: boolean;
+  radar_limit?: number;
 }
 
 export interface SearchPartsResponse {
@@ -52,6 +78,9 @@ export interface SearchPartsResponse {
   };
   total_found: number;
   results: PartSearchResult[];
+  /** 5–8 条分槽选型雷达（同系列兄弟 + 跨厂同类 + 语义近邻，含相对锚点差异，非直接替代） */
+  related_radar?: RadarNeighborItem[];
+  pitfall_warnings?: PartPitfallWarning[];
   missing_ids?: string[];
   note?: string;
 }
@@ -185,7 +214,170 @@ interface CachedPartDetailEntry {
   detail: Record<string, unknown>;
   hasWmsc: boolean;
   hasJlcpcb: boolean;
+  hasOfficial: boolean;
+  paramCount: number;
   fetchedAt: number;
+}
+
+type PartPitfallMatcher = (
+  parts: Array<{ lcsc_id: string; mpn: string; catalog_code?: string }>,
+) => PartPitfallWarning[];
+let partPitfallMatcher: PartPitfallMatcher | null = null;
+export function registerPartPitfallMatcher(matcher: PartPitfallMatcher): void {
+  partPitfallMatcher = matcher;
+}
+
+// 后台低并发 Write-Through 队列：搜索命中的新 C 编号自动补全并去重沉淀到 lcsc-catalog.db，不阻塞主返回
+const writeThroughPending = new Set<string>();
+const writeThroughQueue: Array<{
+  lcscId: string;
+  itemId?: number;
+  library_type?: string;
+  package?: string;
+  unit_price?: number;
+}> = [];
+let writeThroughActive = 0;
+const WRITE_THROUGH_CONCURRENCY = 2;
+
+export function enqueueCatalogWriteThrough(item: {
+  lcscId: string;
+  itemId?: number;
+  library_type?: string;
+  package?: string;
+  unit_price?: number;
+}): void {
+  const id = normalizeLcscId(item.lcscId);
+  if (!LCSC_ID_RE.test(id) || writeThroughPending.has(id)) return;
+  try {
+    const store = getLcscCatalogStore();
+    if (store.hasFreshPart(id)) return;
+  } catch {
+    return;
+  }
+  if (writeThroughQueue.length >= 60) return;
+  writeThroughPending.add(id);
+  writeThroughQueue.push({ ...item, lcscId: id });
+  drainWriteThroughQueue();
+}
+
+function drainWriteThroughQueue(): void {
+  while (writeThroughActive < WRITE_THROUGH_CONCURRENCY && writeThroughQueue.length > 0) {
+    const job = writeThroughQueue.shift()!;
+    writeThroughActive += 1;
+    void (async () => {
+      try {
+        const store = getLcscCatalogStore();
+        const cachedItemId = job.itemId ?? store.getCachedItemId(job.lcscId) ?? undefined;
+        const { part } = await fetchOfficialPartWithDiag(job.lcscId, {
+          itemId: cachedItemId,
+          timeoutMs: 8000,
+          maxAttempts: 2,
+        });
+        if (part && part.catalogCode) {
+          const saved = store.upsertOfficialPart(part, {
+            library_type: job.library_type,
+            package: job.package,
+            unit_price: job.unit_price,
+            source: 'write_through',
+          });
+          if (saved.seriesChanged && saved.series_id) {
+            const seriesDoc = store
+              .listSeries(part.catalogCode, 200)
+              .find((s) => s.series_id === saved.series_id);
+            if (seriesDoc) {
+              getPartsMemoryService().embedEntityInBackground({
+                entityType: 'part_series',
+                entityId: seriesDoc.series_id,
+                partitionKey: seriesDoc.catalog_code,
+                contentHash: seriesDoc.content_hash,
+                docText: [
+                  seriesDoc.display_name,
+                  seriesDoc.official_series,
+                  seriesDoc.catalog_name,
+                  seriesDoc.overview_text,
+                  seriesDoc.feature_bullets.slice(0, 3).join(' '),
+                  seriesDoc.function_tags.join(' '),
+                ]
+                  .filter(Boolean)
+                  .join(' | '),
+              });
+            }
+          }
+        }
+      } catch {
+        // 后台沉淀静默降级，绝不中断主流程
+      } finally {
+        writeThroughPending.delete(job.lcscId);
+        writeThroughActive -= 1;
+        drainWriteThroughQueue();
+      }
+    })();
+  }
+}
+
+function officialPartToDetailRecord(part: LcscOfficialPart): Record<string, unknown> {
+  return {
+    productCode: part.lcscId,
+    productId: part.itemId,
+    productModel: part.productModel,
+    productName: part.productName,
+    brandNameEn: part.brand,
+    encapStandard: part.package,
+    stockNumber: part.stock,
+    officialRemark: part.description,
+    productDescEn: part.description,
+    catalogCode: part.catalogCode,
+    catalogName: part.catalogName,
+    featureBullets: part.featureBullets,
+    pdfUrl: part.datasheetUrl,
+    pdfUrls: part.datasheetUrl ? [part.datasheetUrl] : [],
+    paramVOList: part.attrs.map((a) => ({
+      paramCode: a.code,
+      paramName: a.name,
+      paramNameEn: a.name,
+      paramValue: a.value,
+      paramValueEn: a.value,
+    })),
+    _officialPart: part,
+    _detailSource: 'official_ssr',
+  };
+}
+
+function mergeParamVOLists(
+  primaryList: unknown,
+  secondaryList: unknown,
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  const byKey = new Map<string, number>();
+
+  const addList = (raw: unknown, preferOverwrite: boolean) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw as Array<Record<string, unknown>>) {
+      if (!item || typeof item !== 'object') continue;
+      const code = typeof item.paramCode === 'string' ? item.paramCode.trim() : '';
+      const name =
+        (typeof item.paramName === 'string' && item.paramName.trim()) ||
+        (typeof item.paramNameEn === 'string' && item.paramNameEn.trim()) ||
+        '';
+      const val =
+        (typeof item.paramValue === 'string' && item.paramValue.trim()) ||
+        (typeof item.paramValueEn === 'string' && item.paramValueEn.trim()) ||
+        '';
+      if (!name || !val || val === '-' || val === '--') continue;
+      const key = (code || name).toLowerCase();
+      const idx = byKey.get(key);
+      if (idx === undefined) {
+        byKey.set(key, out.length);
+        out.push(item);
+      } else if (preferOverwrite) {
+        out[idx] = item;
+      }
+    }
+  };
+
+  addList(secondaryList, false);
+  addList(primaryList, true);
+  return out;
 }
 
 const partDetailCache = new Map<string, CachedPartDetailEntry>();
@@ -274,8 +466,17 @@ function mergePartDetailRecords(
   fillStr('brandNameEn');
   fillStr('encapStandard');
   fillStr('smtLabel');
+  fillStr('officialRemark');
   fillStr('productDescEn');
   fillStr('productIntroEn');
+  fillStr('catalogCode');
+  fillStr('catalogName');
+  if (!primary._officialPart && secondary._officialPart) {
+    merged._officialPart = secondary._officialPart;
+  }
+  if (typeof primary.productId !== 'number' && typeof secondary.productId === 'number') {
+    merged.productId = secondary.productId;
+  }
   if (typeof primary.stockNumber !== 'number' && typeof secondary.stockNumber === 'number') {
     merged.stockNumber = secondary.stockNumber;
   }
@@ -286,12 +487,9 @@ function mergePartDetailRecords(
   ) {
     merged.productPriceList = secondary.productPriceList;
   }
-  if (
-    (!Array.isArray(primary.paramVOList) || primary.paramVOList.length === 0) &&
-    Array.isArray(secondary.paramVOList) &&
-    secondary.paramVOList.length > 0
-  ) {
-    merged.paramVOList = secondary.paramVOList;
+  const mergedParams = mergeParamVOLists(primary.paramVOList, secondary.paramVOList);
+  if (mergedParams.length > 0) {
+    merged.paramVOList = mergedParams;
   }
   merged.pdfUrls = pdfUrls;
   merged.pdfUrl = pdfUrls[0] || '';
@@ -301,24 +499,29 @@ function mergePartDetailRecords(
 function upsertPartDetailCache(
   lcscId: string,
   incoming: Record<string, unknown>,
-  source: 'wmsc' | 'jlcpcb',
+  source: 'wmsc' | 'jlcpcb' | 'official',
 ): Record<string, unknown> {
   const key = normalizeLcscId(lcscId);
   const existing = getCachedPartDetail(key);
   const merged = existing
-    ? source === 'wmsc'
+    ? source === 'official'
       ? mergePartDetailRecords(incoming, existing.detail)!
-      : mergePartDetailRecords(existing.detail, incoming)!
+      : source === 'wmsc'
+        ? mergePartDetailRecords(incoming, existing.detail)!
+        : mergePartDetailRecords(existing.detail, incoming)!
     : mergePartDetailRecords(incoming, null)!;
 
   if (!existing && partDetailCache.size >= DETAIL_CACHE_MAX) {
     const oldest = partDetailCache.keys().next().value;
     if (oldest) partDetailCache.delete(oldest);
   }
+  const paramCount = Array.isArray(merged.paramVOList) ? merged.paramVOList.length : 0;
   partDetailCache.set(key, {
     detail: merged,
     hasWmsc: (existing?.hasWmsc ?? false) || source === 'wmsc',
     hasJlcpcb: (existing?.hasJlcpcb ?? false) || source === 'jlcpcb',
+    hasOfficial: (existing?.hasOfficial ?? false) || source === 'official',
+    paramCount,
     fetchedAt: Date.now(),
   });
   return merged;
@@ -455,12 +658,68 @@ async function fetchWmscLcscDetailWithDiag(
 }
 
 async function fetchLcscDetail(lcscId: string): Promise<Record<string, unknown> | null> {
-  const cached = getCachedPartDetail(lcscId);
-  if (cached) return cached.detail;
-  const wmsc = await fetchWmscLcscDetailWithDiag(lcscId, 2);
-  if (wmsc.detail) return wmsc.detail;
-  const jlc = await fetchJlcpcbDetailWithDiag(lcscId, 2);
-  return jlc.detail;
+  const key = normalizeLcscId(lcscId);
+  const cached = getCachedPartDetail(key);
+  if (cached && (cached.hasOfficial || cached.paramCount >= 10)) {
+    return cached.detail;
+  }
+
+  // ① wmsc 一次同时拿 itemId + 实时库存 + 阶梯价 + smtLabel（不与 official 重复打 wmsc）
+  const wmsc = cached?.hasWmsc ? { detail: cached.detail } : await fetchWmscLcscDetailWithDiag(key, 2);
+  let merged = wmsc.detail ?? cached?.detail ?? null;
+
+  let itemId =
+    merged && typeof merged.productId === 'number' && merged.productId > 0
+      ? merged.productId
+      : Number(merged?.productId ?? 0);
+  if (!Number.isFinite(itemId) || itemId <= 0) {
+    try {
+      itemId = getLcscCatalogStore().getCachedItemId(key) ?? 0;
+    } catch {
+      itemId = 0;
+    }
+  }
+
+  // ② 优先走 item.szlcsc.com 官方 SSR 补全 12~15 项全量电参 + 封装 + 人话简介 + 商品特性
+  let needJlcpcbFallback = !merged;
+  if (itemId > 0) {
+    const officialRes = await withUpstreamDetailSlot(() =>
+      fetchOfficialPartWithDiag(key, { itemId, timeoutMs: 7000, maxAttempts: 2 }),
+    );
+    if (officialRes.part) {
+      merged = upsertPartDetailCache(key, officialPartToDetailRecord(officialRes.part), 'official');
+      try {
+        const tier = resolveLibraryTier(undefined, undefined, merged.smtLabel);
+        const firstPrice = Array.isArray(merged.productPriceList)
+          ? Number(
+              (merged.productPriceList[0] as Record<string, unknown> | undefined)?.productPrice ??
+                (merged.productPriceList[0] as Record<string, unknown> | undefined)?.usdPrice ??
+                0,
+            )
+          : 0;
+        getLcscCatalogStore().upsertOfficialPart(officialRes.part, {
+          library_type: tier,
+          unit_price: Number.isFinite(firstPrice) && firstPrice > 0 ? firstPrice : undefined,
+          package: typeof merged.encapStandard === 'string' ? merged.encapStandard : undefined,
+          source: 'official_ssr',
+        });
+      } catch {
+        // 本地库写失败不阻断搜索返回
+      }
+      needJlcpcbFallback = false;
+    } else if (officialRes.wafBlocked) {
+      needJlcpcbFallback = true;
+    }
+  }
+
+  if (needJlcpcbFallback || (merged && (!Array.isArray(merged.paramVOList) || merged.paramVOList.length === 0))) {
+    const jlc = await fetchJlcpcbDetailWithDiag(key, 2);
+    if (jlc.detail) {
+      merged = getCachedPartDetail(key)?.detail ?? mergePartDetailRecords(merged, jlc.detail);
+    }
+  }
+
+  return merged;
 }
 
 function extractParams(detail: Record<string, unknown>, maxParams: number): Record<string, string> {
@@ -504,6 +763,10 @@ function extractPrices(detail: Record<string, unknown>, compact: boolean): Recor
   return prices;
 }
 
+function isPseudoCustomerLcscId(id: string): boolean {
+  return /^C99\d{7,}$/i.test(id) || id.length > 10;
+}
+
 function extractEdaLcscCode(item: Record<string, unknown>): string {
   const other =
     item.otherProperty && typeof item.otherProperty === 'object'
@@ -518,7 +781,8 @@ function extractEdaLcscCode(item: Record<string, unknown>): string {
   ];
   for (const c of candidates) {
     if (typeof c === 'string' && LCSC_ID_RE.test(c.trim())) {
-      return normalizeLcscId(c);
+      const norm = normalizeLcscId(c);
+      if (!isPseudoCustomerLcscId(norm)) return norm;
     }
   }
   return '';
@@ -578,13 +842,15 @@ function extractCompactSummary(
   detail: Record<string, unknown> | null,
   seedDesc?: string,
 ): string | undefined {
+  // 优先人话描述（官方 remark / productDescEn / seedDesc），不再被永不为空的参数值串 productIntroEn 抢占
   const intro =
-    (detail && typeof detail.productIntroEn === 'string' && detail.productIntroEn.trim()) ||
+    (detail && typeof detail.officialRemark === 'string' && detail.officialRemark.trim()) ||
     (detail && typeof detail.productDescEn === 'string' && detail.productDescEn.trim()) ||
     seedDesc?.trim() ||
+    (detail && typeof detail.productIntroEn === 'string' && detail.productIntroEn.trim()) ||
     '';
   if (!intro) return undefined;
-  return intro.length > 140 ? `${intro.slice(0, 137)}...` : intro;
+  return intro.length > 220 ? `${intro.slice(0, 217)}...` : intro;
 }
 
 function extractEdaSymbolUuid(item: Record<string, unknown>): string | undefined {
@@ -621,6 +887,7 @@ async function tryInspectEdaSymbolPins(
 
 interface CandidateSeed {
   lcscId: string;
+  itemId?: number;
   mpn?: string;
   package?: string;
   stock?: number;
@@ -632,6 +899,181 @@ interface CandidateSeed {
   edaLibraryUuid?: string;
   edaFootprintName?: string;
   hasEdaFootprint?: boolean;
+  proLcedaDetail?: Record<string, unknown>;
+}
+
+const PRO_LCEDA_META_ATTR_KEYS = new Set([
+  'LCSC Part Name',
+  'Supplier Part',
+  'Manufacturer',
+  'Manufacturer Part',
+  'Supplier Footprint',
+  'JLCPCB Part Class',
+  'Datasheet',
+  'Supplier',
+  'Add into BOM',
+  'Convert to PCB',
+  'Symbol',
+  'Designator',
+  'Footprint',
+  '3D Model',
+  '3D Model Title',
+  '3D Model Transform',
+  'Name',
+  'Description',
+  'SymbolName',
+  'FootprintName',
+  'Symbols',
+  'Footprints',
+  'Package',
+]);
+
+function parseProLcedaProduct(p: Record<string, unknown>): {
+  code: string;
+  itemId?: number;
+  mpn?: string;
+  brand?: string;
+  pkg?: string;
+  stock?: number;
+  isBasic?: boolean;
+  isPreferred?: boolean;
+  description?: string;
+  edaDeviceUuid?: string;
+  edaSymbolUuid?: string;
+  edaFootprintName?: string;
+  hasEdaFootprint?: boolean;
+  detailRecord: Record<string, unknown>;
+} | null {
+  const rawCode = typeof p.code === 'string' ? p.code.trim() : typeof p.number === 'string' ? p.number.trim() : '';
+  if (!rawCode || !LCSC_ID_RE.test(rawCode)) return null;
+  const code = normalizeLcscId(rawCode);
+  if (isPseudoCustomerLcscId(code)) return null;
+
+  const itemIdRaw = Number(p.id ?? 0);
+  const itemId = Number.isFinite(itemIdRaw) && itemIdRaw > 0 ? itemIdRaw : undefined;
+  const mpn = (typeof p.model === 'string' && p.model.trim()) || undefined;
+  const brand = (typeof p.brandName === 'string' && p.brandName.trim()) || '';
+  const pkg = (typeof p.standard === 'string' && p.standard.trim()) || undefined;
+  const stockNum = Number(p.stockNumber);
+  const stock = Number.isFinite(stockNum) ? stockNum : undefined;
+
+  const devInfo =
+    p.device_info && typeof p.device_info === 'object'
+      ? (p.device_info as Record<string, unknown>)
+      : null;
+  const attrs =
+    devInfo?.attributes && typeof devInfo.attributes === 'object'
+      ? (devInfo.attributes as Record<string, unknown>)
+      : null;
+  const partClassRaw = String(
+    p['JLCPCB Part Class'] ?? attrs?.['JLCPCB Part Class'] ?? '',
+  ).toLowerCase();
+  const isBasic = partClassRaw
+    ? partClassRaw.includes('basic') || partClassRaw.includes('基础')
+    : undefined;
+  const isPreferred = partClassRaw
+    ? !isBasic && (partClassRaw.includes('prefer') || partClassRaw.includes('优选'))
+    : undefined;
+
+  const edaDeviceUuid =
+    (typeof devInfo?.uuid === 'string' && devInfo.uuid.trim()) ||
+    (typeof p.hasDevice === 'string' && p.hasDevice.trim().length >= 16 ? p.hasDevice.trim() : undefined);
+  const symInfo =
+    devInfo?.symbol_info && typeof devInfo.symbol_info === 'object'
+      ? (devInfo.symbol_info as Record<string, unknown>)
+      : null;
+  const edaSymbolUuid =
+    (typeof symInfo?.uuid === 'string' && symInfo.uuid.trim()) ||
+    (typeof attrs?.['Symbol'] === 'string' && attrs['Symbol'].trim()) ||
+    undefined;
+  const fpInfo =
+    devInfo?.footprint_info && typeof devInfo.footprint_info === 'object'
+      ? (devInfo.footprint_info as Record<string, unknown>)
+      : null;
+  const edaFootprintName =
+    (typeof fpInfo?.display_title === 'string' && fpInfo.display_title.trim()) ||
+    (typeof attrs?.['Supplier Footprint'] === 'string' && attrs['Supplier Footprint'].trim()) ||
+    pkg;
+  const hasEdaFootprint = Boolean(edaDeviceUuid && (fpInfo || attrs?.['Footprint']));
+
+  const paramVOList: Array<Record<string, string>> = [];
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (PRO_LCEDA_META_ATTR_KEYS.has(k)) continue;
+      const val = typeof v === 'string' ? v.trim() : typeof v === 'number' ? String(v) : '';
+      if (!val || val === '-' || val === '--') continue;
+      paramVOList.push({
+        paramCode: k,
+        paramName: k,
+        paramNameEn: k,
+        paramValue: val,
+        paramValueEn: val,
+      });
+    }
+  }
+
+  const rawPriceList = Array.isArray(p.priceList) ? (p.priceList as Array<Record<string, unknown>>) : [];
+  const productPriceList = rawPriceList
+    .filter((row) => row && typeof row === 'object' && Number(row.price) > 0)
+    .map((row) => ({
+      ladder: Number(row.startNumber ?? 1),
+      productPrice: Number(row.price),
+      currencySymbol: '¥',
+    }));
+
+  const rawPdf = typeof p.pdfFileUrl === 'string' ? p.pdfFileUrl.trim() : '';
+  const pdfUrls: string[] = [];
+  if (rawPdf) {
+    pdfUrls.push(
+      /^https?:\/\//i.test(rawPdf)
+        ? rawPdf
+        : `https://atta.szlcsc.com${rawPdf.startsWith('/') ? '' : '/'}${rawPdf}`,
+    );
+  }
+  const attrDs = typeof attrs?.['Datasheet'] === 'string' ? attrs['Datasheet'].trim() : '';
+  if (attrDs && /^https?:\/\//i.test(attrDs) && !pdfUrls.includes(attrDs)) {
+    pdfUrls.push(attrDs);
+  }
+
+  const description =
+    (typeof p.desc === 'string' && p.desc.trim()) ||
+    (typeof devInfo?.description === 'string' && devInfo.description.trim()) ||
+    (typeof p.name === 'string' && p.name.trim()) ||
+    undefined;
+
+  const detailRecord: Record<string, unknown> = {
+    productCode: code,
+    ...(itemId ? { productId: itemId } : {}),
+    productModel: mpn || code,
+    productName: (typeof p.name === 'string' && p.name.trim()) || mpn || code,
+    brandNameEn: brand,
+    encapStandard: pkg || edaFootprintName || '',
+    ...(stock !== undefined ? { stockNumber: stock } : {}),
+    ...(productPriceList.length > 0 ? { productPriceList } : {}),
+    ...(typeof p.catalogName === 'string' && p.catalogName.trim() ? { catalogName: p.catalogName.trim() } : {}),
+    ...(description ? { officialRemark: description, productDescEn: description } : {}),
+    ...(partClassRaw ? { smtLabel: String(p['JLCPCB Part Class'] ?? attrs?.['JLCPCB Part Class'] ?? '') } : {}),
+    ...(pdfUrls.length > 0 ? { pdfUrl: pdfUrls[0], pdfUrls } : {}),
+    paramVOList,
+    _detailSource: 'pro_lceda',
+  };
+
+  return {
+    code,
+    itemId,
+    mpn,
+    brand,
+    pkg,
+    stock,
+    isBasic,
+    isPreferred,
+    description,
+    edaDeviceUuid,
+    edaSymbolUuid,
+    edaFootprintName,
+    hasEdaFootprint,
+    detailRecord,
+  };
 }
 
 export async function searchParts(
@@ -658,6 +1100,8 @@ export async function searchParts(
   const basicOnly = Boolean(opts.basic_only);
   const inStockOnly = Boolean(opts.in_stock_only);
   const edaConnected = bridge.getContext().connected;
+  const includeRadar = opts.include_radar !== undefined ? Boolean(opts.include_radar) : !isBatchMode;
+  const radarLimit = Math.max(1, Math.min(30, Number(opts.radar_limit ?? 6)));
 
   if (!isBatchMode && !trimmedQuery) {
     return {
@@ -671,6 +1115,70 @@ export async function searchParts(
   }
 
   const candidateMap = new Map<string, CandidateSeed>();
+  const siblingWriteThroughIds: Array<{ lcscId: string; library_type?: string; package?: string }> = [];
+
+  const deriveSiblingQuery = (q: string): string | null => {
+    const clean = stripPackagingSuffix(q);
+    if (!clean || /\s/.test(clean) || LCSC_ID_RE.test(clean)) return null;
+    // 带连字符的功率/射频系列（如 1210POC-223MRC → 1210POC、XAL4020-472 → XAL4020）
+    const hyphen = /^([A-Z0-9]{4,12})-[A-Z0-9]{2,}/.exec(clean);
+    if (hyphen && /[A-Z]/.test(hyphen[1]) && /\d/.test(hyphen[1])) return hyphen[1];
+    const logic = /^(?:SN)?(74[A-Z0-9]{1,5}?)\d{3,4}/.exec(clean);
+    if (logic) return logic[1];
+    const mcu = /^([A-Z]{2,4}32[A-Z])\d{3}/.exec(clean);
+    if (mcu) return mcu[1];
+    const std = /^([A-Z]{1,4})(\d{4,5})/.exec(clean);
+    if (std) return `${std[1]}${std[2].slice(0, 2)}`;
+    return null;
+  };
+
+  const ingestBatchDeviceItem = (
+    item: Record<string, unknown>,
+    targetMap: Map<string, CandidateSeed> | null,
+  ) => {
+    const attrs =
+      item.attributes && typeof item.attributes === 'object'
+        ? (item.attributes as Record<string, unknown>)
+        : null;
+    const syntheticItem: Record<string, unknown> = {
+      ...item,
+      otherProperty: attrs ?? item.otherProperty,
+    };
+    const code = extractEdaLcscCode(syntheticItem);
+    if (!code) return;
+    const fpInfo = extractEdaFootprintInfo(syntheticItem);
+    const clsInfo = extractEdaPartClass(syntheticItem);
+    const pkgVal =
+      (typeof attrs?.['Package'] === 'string' && attrs['Package'].trim()) ||
+      (typeof attrs?.['Supplier Footprint'] === 'string' && attrs['Supplier Footprint'].trim()) ||
+      fpInfo.footprintName;
+    if (!targetMap) {
+      siblingWriteThroughIds.push({
+        lcscId: code,
+        library_type: resolveLibraryTier(clsInfo.isBasic, clsInfo.isPreferred),
+        package: pkgVal,
+      });
+      return;
+    }
+    if (!targetMap.has(code)) {
+      targetMap.set(code, {
+        lcscId: code,
+        mpn:
+          (typeof attrs?.['Manufacturer Part'] === 'string' && attrs['Manufacturer Part'].trim()) ||
+          (typeof item.displayTitle === 'string' && item.displayTitle.trim()) ||
+          (typeof item.title === 'string' && item.title.trim()) ||
+          undefined,
+        package: pkgVal,
+        isBasic: clsInfo.isBasic,
+        isPreferred: clsInfo.isPreferred,
+        description: typeof item.description === 'string' ? item.description : undefined,
+        edaDeviceUuid: typeof item.uuid === 'string' ? item.uuid : undefined,
+        edaSymbolUuid: extractEdaSymbolUuid(syntheticItem),
+        edaFootprintName: fpInfo.footprintName,
+        hasEdaFootprint: Boolean(item.footprint) || fpInfo.hasFootprint,
+      });
+    }
+  };
 
   if (isBatchMode) {
     for (const code of uniqueBatchIds) {
@@ -689,19 +1197,83 @@ export async function searchParts(
       pkgFilter && !trimmedQuery.toLowerCase().includes(pkgFilter)
         ? `${trimmedQuery} ${opts.package?.trim()}`
         : trimmedQuery;
+    const batchMainWd = basicOnly && !/\bbasic\b|基础/i.test(searchQueryWithPkg)
+      ? `${searchQueryWithPkg} basic`
+      : searchQueryWithPkg;
+    const siblingWd = includeRadar ? deriveSiblingQuery(trimmedQuery) : null;
 
-    const [edaRes, jlcRes] = await Promise.allSettled([
-      edaConnected
-        ? bridge.callEda('lib_Device.search', [searchQueryWithPkg], 7000)
-        : Promise.resolve(null),
-      fetch(
-        `https://jlcsearch.tscircuit.com/api/search?q=${encodeURIComponent(searchQueryWithPkg)}&limit=${jlcFetchLimit}`,
-        { signal: AbortSignal.timeout(7000) },
-      ).then((r) => (r.ok ? r.json() : null)),
+    // 优先尝试 JLCEDA Pro v4.1.103+ 的 lib_Device.batchSearchDevices（一次 RPC 同时查主词 + 一跳兄弟前缀），失败自动降级 lib_Device.search
+    const edaDiscoveryPromise = (async () => {
+      if (!edaConnected) return { mode: 'none' as const, data: null as unknown };
+      const batchQueries: Array<{ wd: string; limit: number; offset?: number }> = [
+        { wd: batchMainWd, limit: Math.min(10, Math.max(cappedLimit, 6)) },
+      ];
+      if (siblingWd && siblingWd.toLowerCase() !== trimmedQuery.toLowerCase()) {
+        batchQueries.push({ wd: siblingWd, limit: 8 });
+      }
+      try {
+        const groups = await bridge.callEda(
+          'lib_Device.batchSearchDevices',
+          [{ uid: 'lcsc', queries: batchQueries }],
+          7000,
+        );
+        if (Array.isArray(groups) && groups.length > 0) {
+          return { mode: 'batch' as const, data: groups };
+        }
+      } catch {
+        // 旧版客户端或全离线模式回退 lib_Device.search
+      }
+      const legacy = await bridge.callEda(
+        'lib_Device.search',
+        [searchQueryWithPkg, undefined, undefined, undefined, edaFetchLimit, 1],
+        7000,
+      );
+      return { mode: 'legacy' as const, data: legacy };
+    })();
+
+    // 官方国内主站搜索（pro.lceda.cn）：15s 超时 + 1 次重试，支持中文/冷门料/实时库存/阶梯价/UUID/电参
+    const proLcedaFetchLimit = Math.min(30, Math.max(jlcFetchLimit, 16));
+    const proLcedaUrl = `https://pro.lceda.cn/api/eda/product/search?keyword=${encodeURIComponent(searchQueryWithPkg)}&pageSize=${proLcedaFetchLimit}&currPage=1`;
+    const proLcedaPromise = (async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const r = await fetch(proLcedaUrl, {
+            headers: {
+              'User-Agent': BROWSER_UA,
+              Referer: 'https://pro.lceda.cn/',
+              Accept: 'application/json,text/plain,*/*',
+            },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (r.ok) return await r.json();
+        } catch {
+          // retry once on transient timeout/TLS cold start
+        }
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      return null;
+    })();
+
+    const [edaRes, proLcedaRes] = await Promise.allSettled([
+      edaDiscoveryPromise,
+      proLcedaPromise,
     ]);
 
-    if (edaRes.status === 'fulfilled' && Array.isArray(edaRes.value)) {
-      for (const item of (edaRes.value as Array<Record<string, unknown>>).slice(0, edaFetchLimit)) {
+    if (edaRes.status === 'fulfilled' && edaRes.value.mode === 'batch' && Array.isArray(edaRes.value.data)) {
+      const groups = edaRes.value.data as Array<{ wd?: string; devices?: Array<Record<string, unknown>> }>;
+      for (const grp of groups) {
+        const isMain = grp.wd === batchMainWd || (!siblingWd || grp.wd !== siblingWd);
+        const devices = Array.isArray(grp.devices) ? grp.devices : [];
+        for (const dev of devices) {
+          ingestBatchDeviceItem(dev, isMain ? candidateMap : null);
+        }
+      }
+    } else if (
+      edaRes.status === 'fulfilled' &&
+      edaRes.value.mode === 'legacy' &&
+      Array.isArray(edaRes.value.data)
+    ) {
+      for (const item of (edaRes.value.data as Array<Record<string, unknown>>).slice(0, edaFetchLimit)) {
         const code = extractEdaLcscCode(item);
         if (!code) continue;
         const uuid = typeof item.uuid === 'string' ? item.uuid : undefined;
@@ -729,34 +1301,73 @@ export async function searchParts(
       }
     }
 
-    if (jlcRes.status === 'fulfilled' && jlcRes.value && typeof jlcRes.value === 'object') {
-      const comps = (jlcRes.value as { components?: Array<Record<string, unknown>> }).components ?? [];
-      for (const c of comps) {
-        if (c.lcsc == null) continue;
-        const code = normalizeLcscId(String(c.lcsc));
-        const existing = candidateMap.get(code);
-        const isBasic = typeof c.is_basic === 'boolean' ? c.is_basic : undefined;
-        const isPreferred = typeof c.is_preferred === 'boolean' ? c.is_preferred : undefined;
-        const desc = typeof c.description === 'string' ? c.description : undefined;
+    if (proLcedaRes.status === 'fulfilled' && proLcedaRes.value && typeof proLcedaRes.value === 'object') {
+      const rawList =
+        (proLcedaRes.value as { result?: { productList?: Array<Record<string, unknown>> } })?.result
+          ?.productList ?? [];
+      for (const rawItem of rawList) {
+        const parsed = parseProLcedaProduct(rawItem);
+        if (!parsed) continue;
+        const existing = candidateMap.get(parsed.code);
         if (existing) {
-          if (typeof c.stock === 'number' && existing.stock == null) existing.stock = c.stock;
-          if (typeof c.mfr === 'string' && !existing.mpn) existing.mpn = c.mfr;
-          if (typeof c.package === 'string' && !existing.package) existing.package = c.package;
-          if (isBasic !== undefined) existing.isBasic = isBasic;
-          if (isPreferred !== undefined) existing.isPreferred = isPreferred;
-          if (desc && !existing.description) existing.description = desc;
+          if (parsed.itemId && !existing.itemId) existing.itemId = parsed.itemId;
+          if (parsed.stock !== undefined && existing.stock == null) existing.stock = parsed.stock;
+          if (parsed.mpn && !existing.mpn) existing.mpn = parsed.mpn;
+          if (parsed.pkg && !existing.package) existing.package = parsed.pkg;
+          if (parsed.isBasic !== undefined && existing.isBasic === undefined) existing.isBasic = parsed.isBasic;
+          if (parsed.isPreferred !== undefined && existing.isPreferred === undefined) existing.isPreferred = parsed.isPreferred;
+          if (parsed.description && !existing.description) existing.description = parsed.description;
+          if (parsed.edaDeviceUuid && !existing.edaDeviceUuid) existing.edaDeviceUuid = parsed.edaDeviceUuid;
+          if (parsed.edaSymbolUuid && !existing.edaSymbolUuid) existing.edaSymbolUuid = parsed.edaSymbolUuid;
+          if (parsed.edaFootprintName && !existing.edaFootprintName) existing.edaFootprintName = parsed.edaFootprintName;
+          if (parsed.hasEdaFootprint && !existing.hasEdaFootprint) existing.hasEdaFootprint = parsed.hasEdaFootprint;
+          if (!existing.proLcedaDetail) existing.proLcedaDetail = parsed.detailRecord;
         } else {
-          candidateMap.set(code, {
-            lcscId: code,
-            mpn: typeof c.mfr === 'string' ? c.mfr : undefined,
-            package: typeof c.package === 'string' ? c.package : undefined,
-            stock: typeof c.stock === 'number' ? c.stock : undefined,
-            isBasic,
-            isPreferred,
-            description: desc,
+          candidateMap.set(parsed.code, {
+            lcscId: parsed.code,
+            itemId: parsed.itemId,
+            mpn: parsed.mpn,
+            package: parsed.pkg,
+            stock: parsed.stock,
+            isBasic: parsed.isBasic,
+            isPreferred: parsed.isPreferred,
+            description: parsed.description,
+            edaDeviceUuid: parsed.edaDeviceUuid,
+            edaSymbolUuid: parsed.edaSymbolUuid,
+            edaFootprintName: parsed.edaFootprintName,
+            hasEdaFootprint: parsed.hasEdaFootprint,
+            proLcedaDetail: parsed.detailRecord,
           });
         }
       }
+    }
+
+    // 本地 8,700+ 官方参数库零延迟补召回（断网/中文参数/经典料兜底）
+    try {
+      const localCatalog = getLcscCatalogStore();
+      const localHits = localCatalog.queryCatalog({
+        query: trimmedQuery,
+        package: opts.package,
+        basic_only: basicOnly,
+        in_stock_only: inStockOnly,
+        limit: Math.min(8, Math.max(cappedLimit, 6)),
+      });
+      for (const lp of localHits.results) {
+        if (!candidateMap.has(lp.lcsc_id)) {
+          candidateMap.set(lp.lcsc_id, {
+            lcscId: lp.lcsc_id,
+            itemId: lp.item_id ?? undefined,
+            mpn: lp.model || undefined,
+            package: lp.package || undefined,
+            stock: lp.stock,
+            isBasic: lp.library_type === 'basic',
+            isPreferred: lp.library_type === 'preferred',
+            description: lp.description || undefined,
+          });
+        }
+      }
+    } catch {
+      // 本地库未就绪时不阻断主召回
     }
   }
 
@@ -789,7 +1400,8 @@ export async function searchParts(
   }
 
   const compactMode = isBatchMode && seeds.length > 3;
-  const maxParams = compactMode ? 4 : 8;
+  // 实测平均 9.5 条参数、峰值 16 条，不再 4/8 人为截断核心电参（PSRR/压差/噪声）
+  const maxParams = compactMode ? 10 : 16;
   const shouldInspectPins =
     edaConnected &&
     (Boolean(opts.inspect_eda_lib) ||
@@ -845,15 +1457,61 @@ export async function searchParts(
     return pinMap;
   })();
 
-  // Enrich candidates in parallel from LCSC live detail endpoint (backed by TTL cache + concurrency limiter)
+  // Enrich candidates in parallel: search hits that already came back from official pro.lceda.cn with full live stock/price/params reuse that snapshot directly (saving 12+ redundant wmsc calls!); batch/exact/local seeds enrich via fetchLcscDetail
   const [pinMap, details] = await Promise.all([
     edaEnrichPromise,
-    Promise.all(seeds.map((seed) => fetchLcscDetail(seed.lcscId))),
+    Promise.all(
+      seeds.map((seed) => {
+        const pro = seed.proLcedaDetail;
+        const proParams = Array.isArray(pro?.paramVOList) ? pro.paramVOList.length : 0;
+        if (!isBatchMode && pro && proParams >= 2 && typeof pro.stockNumber === 'number') {
+          upsertPartDetailCache(seed.lcscId, pro, 'wmsc');
+          return Promise.resolve(pro);
+        }
+        return fetchLcscDetail(seed.lcscId).then((live) => live ?? pro ?? null);
+      }),
+    ),
   ]);
+
+  let localCatalogStoreForEnrich: ReturnType<typeof getLcscCatalogStore> | null = null;
+  try {
+    localCatalogStoreForEnrich = getLcscCatalogStore();
+  } catch {
+    localCatalogStoreForEnrich = null;
+  }
 
   const enriched = seeds.map(
     (seed, idx): { seed: CandidateSeed; found: boolean; item: PartSearchResult } => {
-      const detail = details[idx];
+      let detail = details[idx];
+      // 断网/限流兜底：在线详情缺失时无缝回退本地官方参数库快照
+      if (!detail && localCatalogStoreForEnrich) {
+        const localPart = localCatalogStoreForEnrich.getPart(seed.lcscId);
+        if (localPart) {
+          detail = {
+            productCode: localPart.lcsc_id,
+            productId: localPart.item_id ?? 0,
+            productModel: localPart.model,
+            productName: localPart.model,
+            brandNameEn: localPart.brand,
+            encapStandard: localPart.package,
+            stockNumber: localPart.stock,
+            officialRemark: localPart.description,
+            productDescEn: localPart.description,
+            catalogCode: localPart.catalog_code,
+            catalogName: localPart.catalog_name,
+            pdfUrl: localPart.datasheet_url,
+            pdfUrls: localPart.datasheet_url ? [localPart.datasheet_url] : [],
+            paramVOList: localPart.attrs.map((a) => ({
+              paramCode: a.paramCode,
+              paramName: a.paramName,
+              paramNameEn: a.paramName,
+              paramValue: a.valueText,
+              paramValueEn: a.valueText,
+            })),
+            _detailSource: 'local_catalog',
+          };
+        }
+      }
       const stockNum =
         detail && typeof detail.stockNumber === 'number'
           ? detail.stockNumber
@@ -881,13 +1539,24 @@ export async function searchParts(
           library_type: libraryType,
           stock: stockNum,
           price: detail ? extractPrices(detail, compactMode) : {},
-          has_eda_footprint: edaConnected ? Boolean(seed.hasEdaFootprint) : null,
+          has_eda_footprint:
+            seed.hasEdaFootprint !== undefined
+              ? Boolean(seed.hasEdaFootprint)
+              : edaConnected
+                ? false
+                : null,
           ...(seed.edaDeviceUuid ? { eda_device_uuid: seed.edaDeviceUuid } : {}),
           ...(seed.edaFootprintName && seed.edaFootprintName !== pkg
             ? { eda_footprint_name: seed.edaFootprintName }
             : {}),
           ...(edaSymbolPins ? { eda_symbol_pins: edaSymbolPins } : {}),
           has_datasheet: Boolean(detail && collectPdfUrlsFromDetail(detail).length > 0),
+          ...(detail && typeof detail.catalogCode === 'string' && detail.catalogCode
+            ? { catalog_code: detail.catalogCode }
+            : {}),
+          ...(detail && typeof detail.catalogName === 'string' && detail.catalogName
+            ? { catalog_name: detail.catalogName }
+            : {}),
           ...(summary ? { summary } : {}),
           params: detail ? extractParams(detail, maxParams) : {},
         },
@@ -950,6 +1619,252 @@ export async function searchParts(
   }
   rememberPartMeta(results);
 
+  // 搜索成功后自动将去重 C 编号 Write-Through 沉淀进 lcsc-catalog.db（同步更新商业快照 + 后台补拉，不重复打 wmsc）
+  try {
+    const catalogStore = getLcscCatalogStore();
+    for (const r of results) {
+      if (catalogStore.hasFreshPart(r.lcsc_id)) {
+        catalogStore.updateCommercialSnapshot(r.lcsc_id, {
+          stock: r.stock ?? undefined,
+          library_type: r.library_type,
+          package: r.package,
+        });
+      } else {
+        const cachedEntry = getCachedPartDetail(r.lcsc_id);
+        const knownItemId = Number(cachedEntry?.detail?.productId ?? 0);
+        // 仅当已知 itemId 且尚未拉过官方页时才后台补拉，避免对刚查过的料重复发 wmsc 请求
+        if (Number.isFinite(knownItemId) && knownItemId > 0 && !cachedEntry?.hasOfficial) {
+          enqueueCatalogWriteThrough({
+            lcscId: r.lcsc_id,
+            itemId: knownItemId,
+            library_type: r.library_type,
+            package: r.package,
+          });
+        }
+      }
+    }
+    for (const sib of siblingWriteThroughIds) {
+      enqueueCatalogWriteThrough(sib);
+    }
+  } catch {
+    // 公开库未就绪时不阻断搜索返回
+  }
+
+  // 叠加私有已验证物料记忆（parts_memory）与手册实测事实（lcsc_datasheet_facts）
+  if (results.length > 0) {
+    try {
+      const memStore = getPartsMemoryService().getStore();
+      for (const r of results) {
+        const priv = memStore.getPart(r.lcsc_id);
+        if (priv) {
+          r.memory_trust = priv.trust_level;
+          if (priv.notes) r.memory_notes = priv.notes.slice(0, 180);
+        }
+        const facts = memStore.listDatasheetFacts(r.lcsc_id);
+        if (facts.length > 0) {
+          r.datasheet_facts = facts.slice(0, 4).map((f) => ({
+            param_name: f.param_name,
+            value_text: f.value_text,
+            page_ref: f.page_ref,
+            ...(f.caveat ? { caveat: f.caveat } : {}),
+          }));
+        }
+      }
+    } catch {
+      // 私有记忆层不可用时不阻断搜索返回
+    }
+  }
+
+  // 附加 5–8 条分槽选型雷达（以第一条主命中为锚点，严格锁 catalog_code，接入库 2 向量语义槽 C）
+  let relatedRadar: RadarNeighborItem[] | undefined;
+  if (includeRadar && results.length > 0) {
+    try {
+      const catalogStore = getLcscCatalogStore();
+      const memSvc = getPartsMemoryService();
+      for (const anchorCandidate of results.slice(0, 3)) {
+        const anchorPart = catalogStore.getPart(anchorCandidate.lcsc_id);
+        if (!anchorPart || !anchorPart.catalog_code) continue;
+        let semanticSeriesIds: string[] | undefined;
+        try {
+          const seriesPool = catalogStore.listSeries(anchorPart.catalog_code, 60);
+          const seedQuery = [
+            anchorPart.catalog_name,
+            anchorPart.model,
+            anchorPart.description,
+            anchorPart.feature_bullets.slice(0, 3).join(' '),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .slice(0, 240);
+          if (seedQuery && seriesPool.length > 1) {
+            semanticSeriesIds = await memSvc.recallPartitionedSeriesIds({
+              catalogCode: anchorPart.catalog_code,
+              query: seedQuery,
+              excludeSeriesId: anchorPart.series_id,
+              seriesPool,
+              limit: 6,
+              maxLazyEmbed: 16,
+            });
+          }
+        } catch {
+          // 向量降级回退 FTS 雷达
+        }
+        const neighbors = catalogStore.getRelatedRadar(anchorPart, {
+          limit: radarLimit,
+          ...(semanticSeriesIds && semanticSeriesIds.length > 0 ? { semanticSeriesIds } : {}),
+        });
+        if (neighbors.length > 0) {
+          relatedRadar = neighbors;
+          break;
+        }
+      }
+
+      // 无本地 SQL 参数库（或该品类未入本地库）时的统一向量雷达兜底（支撑 Lite 免模型 vec-to-vec）：
+      // 前 4 位实时抓取库存/价格/参数（+ Write-Through），第 5 位及之后不发网请（无 SQL 仅返回名称与 C 编号；有本地 SQL 则一块附本地参数）
+      if ((!relatedRadar || relatedRadar.length === 0) && results[0]) {
+        const anchor = results[0];
+        const vecQuery = [anchor.catalog_name, anchor.mpn, anchor.summary, trimmedQuery]
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 240);
+        const vecRefs = await memSvc.searchVectorSeriesRefs({
+          query: vecQuery,
+          catalogCode: anchor.catalog_code,
+          catalogName: anchor.catalog_name,
+          anchorLcscId: anchor.lcsc_id,
+          anchorMpn: anchor.mpn,
+          excludeLcscIds: results.map((r) => r.lcsc_id),
+          limit: Math.min(radarLimit, 8),
+        });
+        if (vecRefs.length > 0) {
+          const MAX_LIVE_HYDRATE = 4;
+          const headRefs = vecRefs.slice(0, MAX_LIVE_HYDRATE);
+          const liveDetails = await Promise.all(
+            headRefs.map((ref) => fetchLcscDetail(ref.rep_lcsc_id).catch(() => null)),
+          );
+          relatedRadar = vecRefs.map((ref, idx) => {
+            const isHead = idx < MAX_LIVE_HYDRATE;
+            const d = isHead ? liveDetails[idx] : null;
+            if (isHead && d) {
+              const pkg =
+                (typeof d.encapStandard === 'string' && d.encapStandard.trim()) || '';
+              const stock = typeof d.stockNumber === 'number' ? d.stockNumber : 0;
+              const prices = extractPrices(d, true);
+              const firstPrice = Object.entries(prices)[0];
+              const diffs: string[] = [];
+              if (pkg && anchor.package && pkg.toUpperCase() !== anchor.package.toUpperCase()) {
+                diffs.push(`封装: ${pkg} (锚点: ${anchor.package})`);
+              }
+              if (firstPrice) {
+                diffs.push(`实时价(${firstPrice[0]}): ${firstPrice[1]}`);
+              }
+              const liveParams = extractParams(d, 3);
+              for (const [k, v] of Object.entries(liveParams)) {
+                if (diffs.length >= 4) break;
+                diffs.push(`${k}: ${v}`);
+              }
+              const knownPid = Number(d.productId ?? 0);
+              if (Number.isFinite(knownPid) && knownPid > 0) {
+                enqueueCatalogWriteThrough({
+                  lcscId: ref.rep_lcsc_id,
+                  itemId: knownPid,
+                  package: pkg,
+                });
+              }
+              return {
+                lcsc_id: ref.rep_lcsc_id,
+                mpn:
+                  (typeof d.productModel === 'string' && d.productModel.trim()) ||
+                  ref.display_name,
+                brand: (typeof d.brandNameEn === 'string' && d.brandNameEn) || '',
+                package: pkg,
+                library_type: resolveLibraryTier(undefined, undefined, d.smtLabel),
+                stock,
+                catalog_code: ref.catalog_code,
+                catalog_name: ref.catalog_name,
+                relation: 'semantic_neighbor',
+                relation_label:
+                  ref.mode === 'vec_to_vec'
+                    ? '同品类预存向量近邻(实时现货)'
+                    : '同品类向量近邻(实时现货)',
+                diff_vs_anchor: diffs,
+                hydrated: true,
+                summary: extractCompactSummary(d),
+              };
+            }
+
+            // 第 5 位起（或实时拉取失败）：有本地 SQL 则一块带本地参数；否则只给名称与 C 编号（零额外网络请求）
+            const localPart = catalogStore.getPart(ref.rep_lcsc_id);
+            if (localPart) {
+              const localDiffs = localPart.attrs
+                .slice(0, 4)
+                .map((a) => `${a.paramName}: ${a.valueText}`);
+              return {
+                lcsc_id: ref.rep_lcsc_id,
+                mpn: localPart.model || ref.display_name,
+                brand: localPart.brand || '',
+                package: localPart.package || '',
+                library_type: localPart.library_type,
+                stock: localPart.stock,
+                ...(localPart.unit_price !== null ? { unit_price: localPart.unit_price } : {}),
+                catalog_code: localPart.catalog_code || ref.catalog_code,
+                catalog_name: localPart.catalog_name || ref.catalog_name,
+                relation: 'semantic_neighbor',
+                relation_label: '同品类向量近邻(本地SQL参数)',
+                diff_vs_anchor: localDiffs,
+                hydrated: false,
+                ...(localPart.description ? { summary: localPart.description.slice(0, 160) } : {}),
+              };
+            }
+            return {
+              lcsc_id: ref.rep_lcsc_id,
+              mpn: ref.display_name,
+              brand: '',
+              package: '',
+              library_type: 'unknown',
+              stock: 0,
+              catalog_code: ref.catalog_code,
+              catalog_name: ref.catalog_name,
+              relation: 'semantic_neighbor',
+              relation_label: '同品类向量近邻(按C编号可查实时)',
+              diff_vs_anchor: [],
+              hydrated: false,
+            };
+          });
+        }
+      }
+    } catch {
+      // 雷达降级静默忽略
+    }
+  }
+
+  // 挂载经验 Skill 硬锚点避坑提示（< 0.5ms 内存匹配）
+  let pitfallWarnings: PartPitfallWarning[] | undefined;
+  if (partPitfallMatcher && results.length > 0) {
+    try {
+      const matchedWarnings = partPitfallMatcher(
+        results.map((r) => ({ lcsc_id: r.lcsc_id, mpn: r.mpn, catalog_code: r.catalog_code })),
+      );
+      if (matchedWarnings.length > 0) {
+        pitfallWarnings = matchedWarnings;
+        const byId = new Map<string, string[]>();
+        for (const w of matchedWarnings) {
+          const arr = byId.get(w.lcsc_id) ?? [];
+          arr.push(`[${w.severity}] ${w.title}: ${w.summary}`);
+          byId.set(w.lcsc_id, arr);
+        }
+        for (const r of results) {
+          const notes = byId.get(r.lcsc_id);
+          if (notes && notes.length > 0) {
+            r.pitfall_warning = notes.join(' | ');
+          }
+        }
+      }
+    } catch {
+      // 忽略 matcher 异常
+    }
+  }
+
   const filters =
     pkgFilter || basicOnly || inStockOnly
       ? {
@@ -967,6 +1882,8 @@ export async function searchParts(
     ...(filters ? { filters } : {}),
     total_found: totalFound,
     results,
+    ...(relatedRadar && relatedRadar.length > 0 ? { related_radar: relatedRadar } : {}),
+    ...(pitfallWarnings && pitfallWarnings.length > 0 ? { pitfall_warnings: pitfallWarnings } : {}),
     ...(missingIds.length > 0 ? { missing_ids: missingIds } : {}),
     ...(fallbackNote ? { note: fallbackNote } : {}),
   };
@@ -1402,16 +2319,30 @@ async function resolveMpnFallback(
       // ignore bridge failure and try jlcsearch fallback
     }
   }
+  // 先查本地官方参数库（0ms）
+  try {
+    const localPart = getLcscCatalogStore().getPart(lcscId);
+    if (localPart && localPart.model) {
+      return { mpn: localPart.model, brand: localPart.brand || '' };
+    }
+  } catch {
+    // ignore
+  }
+  // 国内官方主站 pro.lceda.cn 兜底解析 MPN 与品牌（彻底不依赖海外 jlcsearch）
   try {
     const res = await fetch(
-      `https://jlcsearch.tscircuit.com/api/search?q=${encodeURIComponent(lcscId)}&limit=3`,
-      { signal: AbortSignal.timeout(5000) },
+      `https://pro.lceda.cn/api/eda/product/search?keyword=${encodeURIComponent(lcscId)}&pageSize=3&currPage=1`,
+      {
+        headers: { 'User-Agent': BROWSER_UA, Referer: 'https://pro.lceda.cn/' },
+        signal: AbortSignal.timeout(5000),
+      },
     );
     if (!res.ok) return { mpn: '', brand: '' };
-    const json = (await res.json()) as { components?: Array<Record<string, unknown>> };
-    for (const c of json.components ?? []) {
-      if (c.lcsc != null && normalizeLcscId(String(c.lcsc)) === lcscId && typeof c.mfr === 'string' && c.mfr.trim()) {
-        return { mpn: c.mfr.trim(), brand: '' };
+    const json = (await res.json()) as { result?: { productList?: Array<Record<string, unknown>> } };
+    for (const raw of json.result?.productList ?? []) {
+      const parsed = parseProLcedaProduct(raw);
+      if (parsed && parsed.code === lcscId && parsed.mpn) {
+        return { mpn: parsed.mpn, brand: parsed.brand || '' };
       }
     }
   } catch {

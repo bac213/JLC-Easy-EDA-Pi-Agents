@@ -283,6 +283,102 @@ function extractLastAssistantExcerpt(messages: unknown[]): string | null {
   return null;
 }
 
+async function appendDispatchRecall(
+  dispatchPrompt: string,
+  stage: "selection" | "script" | "audit",
+  query: string,
+): Promise<string> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return dispatchPrompt;
+  try {
+    const recallRes = await fetch(`${DAEMON_URL}/api/knowledge/dispatch-recall`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: cleanQuery, stage }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!recallRes.ok) return dispatchPrompt;
+    const recalled = (await recallRes.json()) as {
+      parts?: Array<{
+        lcsc_id: string;
+        mpn: string;
+        brand?: string;
+        pkg?: string;
+        library_type?: string;
+        trust_level: string;
+        summary?: string;
+        notes?: string;
+      }>;
+      modules?: Array<{
+        module_id: string;
+        title: string;
+        trust_level: string;
+        summary: string;
+        key_tradeoffs?: string;
+      }>;
+      lessons?: Array<{
+        lesson_id: string;
+        kind?: "guideline" | "pitfall";
+        title: string;
+        severity: string;
+        scenario?: string;
+        pitfall?: string;
+        remedy?: string;
+        body?: string;
+      }>;
+    };
+    const extraBlocks: string[] = [];
+    if (stage === "selection" && Array.isArray(recalled.parts) && recalled.parts.length > 0) {
+      extraBlocks.push(
+        "【本工程已验证私藏物料（可直接复用并调 search_parts(lcsc_ids=[...]) 核验实时库存）】",
+        ...recalled.parts.map(
+          (p) =>
+            `- ${p.lcsc_id} (${p.trust_level}${p.library_type && p.library_type !== "unknown" ? `/${p.library_type}` : ""}) ${p.mpn}${p.pkg ? ` [${p.pkg}]` : ""}${p.summary ? ` — ${p.summary}` : ""}${p.notes ? `（备注：${p.notes.slice(0, 120)}）` : ""}`,
+        ),
+      );
+    }
+    if (stage === "selection" && Array.isArray(recalled.modules) && recalled.modules.length > 0) {
+      extraBlocks.push(
+        "【参考已验证子电路模块（可直接 instantiate_subcircuit 实例化并自动验实时库存）】",
+        ...recalled.modules.map(
+          (m) =>
+            `- ${m.module_id} (${m.trust_level})：${m.title} — ${m.summary}${m.key_tradeoffs ? `（取舍：${m.key_tradeoffs}）` : ""}`,
+        ),
+      );
+    }
+    const lessons = Array.isArray(recalled.lessons) ? recalled.lessons : [];
+    const guidelines = lessons.filter((l) => l.kind === "guideline");
+    const pitfalls = lessons.filter((l) => l.kind !== "guideline");
+    if (guidelines.length > 0) {
+      extraBlocks.push(
+        "【本阶段动态召回的工程规范卡（需全文可调用 search_design_lessons(lesson_id=...)）】",
+        ...guidelines.map((g) => {
+          const bodyText = (g.body ?? "").trim();
+          const preview =
+            bodyText.length > 650
+              ? `${bodyText.slice(0, 650).trim()}…（完整规范请调 search_design_lessons(lesson_id="${g.lesson_id}")）`
+              : bodyText;
+          return `### [${g.lesson_id}] ${g.title}${g.scenario ? `\n适用场景：${g.scenario}` : ""}${preview ? `\n${preview}` : ""}`;
+        }),
+      );
+    }
+    if (pitfalls.length > 0) {
+      extraBlocks.push(
+        "【本场景高频避坑提醒】",
+        ...pitfalls.map(
+          (l) => `- [${l.severity}] ${l.title}：${l.pitfall ?? ""} → ${l.remedy ?? ""}`,
+        ),
+      );
+    }
+    if (extraBlocks.length > 0) {
+      return `${dispatchPrompt}\n\n${extraBlocks.join("\n")}`;
+    }
+  } catch {
+    // 知识库召回失败不影响正常派发
+  }
+  return dispatchPrompt;
+}
+
 export async function POST(req: Request) {
   try {
     const body = await readJson<{
@@ -363,7 +459,9 @@ export async function POST(req: Request) {
           thinkingLevel: body.thinking_level,
         });
 
-        const dispatchPrompt = buildAuditDispatchBrief(auditScope, targetPage, body.brief);
+        let dispatchPrompt = buildAuditDispatchBrief(auditScope, targetPage, body.brief);
+        const auditRecallQuery = [label, targetPage, body.brief].filter(Boolean).join(" ");
+        dispatchPrompt = await appendDispatchRecall(dispatchPrompt, "audit", auditRecallQuery);
         const ctx = parentSessionId
           ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
           : { source: "ui" as const, chain: [] };
@@ -548,13 +646,21 @@ export async function POST(req: Request) {
       const nextStatus: PlanTask["status"] = role === "selection" ? "selecting" : "scripting";
       await updateDaemonTaskStatus(cwd, task.id, nextStatus);
 
-      const dispatchPrompt = buildDispatchBrief(
+      let dispatchPrompt = buildDispatchBrief(
         task,
         role,
         body.brief,
         boundTargetPage ?? body.target_page,
         pageProvisioned,
       );
+
+      // 挂载点 ①：派发 selection / script 任务书时走统一向量+Reranker 阈值闸动态召回（未达阈值注入 0 条）
+      if (role === "selection" || role === "script") {
+        const recallQuery = [task.title, ...(task.in_scope ?? []), body.brief]
+          .filter(Boolean)
+          .join(" ");
+        dispatchPrompt = await appendDispatchRecall(dispatchPrompt, role, recallQuery);
+      }
       const ctx = parentSessionId
         ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
         : { source: "ui" as const, chain: [] };

@@ -31,7 +31,8 @@ extraResources:
     filter:
       - extensions/**
       - prompts/**
-      - skills/**
+      - lessons/**
+      - memory/parts-vectors-seed.db
 win:
   target:
     - nsis

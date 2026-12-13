@@ -33,6 +33,10 @@ const DEFAULT_MAX_ATTEMPTS = 3;
 
 /** __NEXT_DATA__ 的 script 标签带 crossorigin="anonymous"，属性不能写死。 */
 const NEXT_DATA_RE = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/;
+const WAF_CHALLENGE_RE = /<textarea[^>]*id=["']renderData["'][^>]*>|\bvar\s+arg1\s*=/i;
+const FEATURE_SECTION_RE = /<h[1-6][^>]*>\s*商品特性\s*<\/h[1-6]>([\s\S]*?)(?:<h[1-6]\b|<\/section>|<\/article>|$)/i;
+const LIST_ITEM_RE = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+const HTML_TAG_RE = /<[^>]+>/g;
 
 export interface LcscOfficialAttr {
   /** 稳定 ID，如 param_13312_nt（PSRR）；缺失时回退为中文名 */
@@ -51,9 +55,15 @@ export interface LcscOfficialPart {
   catalogNameEn: string;
   productModel: string;
   productName: string;
+  /** 封装型号（来自 productRecord.encapsulationModel / encapStandard） */
+  package: string;
   /** 人话描述（厂商简介），商品页 SSR 里的 remark */
   description: string;
+  /** 页面正文 <h2>商品特性</h2> 下的要点列表（无额外请求） */
+  featureBullets: string[];
   stock: number;
+  /** 最低阶梯参考单价（可选，来自 productPriceList / minPrice） */
+  unitPrice?: number;
   brand: string;
   attrs: LcscOfficialAttr[];
   datasheetUrl: string;
@@ -65,6 +75,8 @@ export interface LcscOfficialFetchOptions {
   maxAttempts?: number;
   /** 已知 itemId（落库缓存）时直接跳过解析，省掉一次 wmsc 请求 */
   itemId?: number;
+  /** 批量采集场景关闭 easyeda.com 兜底（easyeda 约 19 次即 403，避免误触熔断） */
+  skipEasyedaFallback?: boolean;
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -99,10 +111,11 @@ async function requestText(
   url: string,
   referer: string,
   accept: string,
-  opts: Required<Omit<LcscOfficialFetchOptions, 'itemId'>>,
+  opts: Required<Omit<LcscOfficialFetchOptions, 'itemId' | 'skipEasyedaFallback'>>,
   label: string,
-): Promise<{ body: string } | { error: string }> {
+): Promise<{ body: string } | { error: string; status?: number }> {
   let lastError = '';
+  let lastStatus: number | undefined;
   for (let attempt = 0; attempt < opts.maxAttempts; attempt += 1) {
     try {
       const res = await fetch(url, {
@@ -114,8 +127,9 @@ async function requestText(
         },
       });
       if (!res.ok) {
+        lastStatus = res.status;
         lastError = `${label} HTTP ${res.status}`;
-        if (!isRetryableHttpStatus(res.status)) return { error: lastError };
+        if (!isRetryableHttpStatus(res.status)) return { error: lastError, status: res.status };
       } else {
         const body = await res.text();
         if (body.trim()) return { body };
@@ -127,7 +141,7 @@ async function requestText(
     }
     if (attempt + 1 < opts.maxAttempts) await sleepMs(300 * (attempt + 1));
   }
-  return { error: lastError || `${label} 请求失败` };
+  return { error: lastError || `${label} 请求失败`, ...(lastStatus !== undefined ? { status: lastStatus } : {}) };
 }
 
 /** 规范化立创编号：去空白、转大写、非法返回 null。 */
@@ -151,6 +165,45 @@ export function parseWmscProductId(raw: unknown): number | null {
   const id = json?.result?.productId ?? json?.productId;
   const num = typeof id === 'string' ? Number(id) : typeof id === 'number' ? id : NaN;
   return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/** 检测商品页是否为 HTTP 200 但返回 23KB 假页面的 WAF 挑战页（稳定复现，重试无效）。 */
+export function isWafChallengeHtml(html: string): boolean {
+  if (!html) return false;
+  return !NEXT_DATA_RE.test(html) && WAF_CHALLENGE_RE.test(html);
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 以 <h2>商品特性</h2> 为锚点提取正文要点，不依赖易变的 Tailwind 哈希 class 名。 */
+export function extractFeatureBullets(html: string): string[] {
+  if (!html) return [];
+  const section = FEATURE_SECTION_RE.exec(html);
+  if (!section) return [];
+  const block = section[1].slice(0, 12_000);
+  const bullets: string[] = [];
+  const seen = new Set<string>();
+  let match: RegExpExecArray | null;
+  LIST_ITEM_RE.lastIndex = 0;
+  while ((match = LIST_ITEM_RE.exec(block)) !== null) {
+    const cleaned = decodeHtmlEntities(match[1].replace(HTML_TAG_RE, ' '));
+    if (!cleaned || cleaned.length < 2 || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    bullets.push(cleaned);
+    if (bullets.length >= 20) break;
+  }
+  return bullets;
 }
 
 /** 从商品页 HTML 里取出 webData。解析失败返回 null。 */
@@ -208,7 +261,34 @@ export function extractAttrs(webData: Record<string, unknown>): LcscOfficialAttr
   return attrs;
 }
 
-function buildPart(lcscId: string, itemId: number, webData: Record<string, unknown>): LcscOfficialPart {
+function extractUnitPrice(
+  webData: Record<string, unknown>,
+  record: Record<string, unknown> | null,
+): number | undefined {
+  const candidates: unknown[] = [record?.minPrice, record?.productPrice];
+  const priceList = Array.isArray(record?.productPriceList)
+    ? (record?.productPriceList as Array<Record<string, unknown>>)
+    : Array.isArray(webData.productPriceList)
+      ? (webData.productPriceList as Array<Record<string, unknown>>)
+      : [];
+  for (const row of priceList) {
+    if (row && typeof row === 'object') {
+      candidates.push(row.productPrice, row.usdPrice, row.price);
+    }
+  }
+  for (const raw of candidates) {
+    const num = typeof raw === 'number' ? raw : Number(raw);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return undefined;
+}
+
+function buildPart(
+  lcscId: string,
+  itemId: number,
+  webData: Record<string, unknown>,
+  featureBullets: string[] = [],
+): LcscOfficialPart {
   const catalog =
     webData.currentCatalog && typeof webData.currentCatalog === 'object'
       ? (webData.currentCatalog as Record<string, unknown>)
@@ -220,6 +300,7 @@ function buildPart(lcscId: string, itemId: number, webData: Record<string, unkno
   const brand = webData.brandVO && typeof webData.brandVO === 'object' ? (webData.brandVO as Record<string, unknown>) : null;
   const stockRaw = record?.stockNumber;
   const stock = typeof stockRaw === 'number' ? stockRaw : Number(stockRaw);
+  const unitPrice = extractUnitPrice(webData, record);
 
   return {
     lcscId,
@@ -229,8 +310,11 @@ function buildPart(lcscId: string, itemId: number, webData: Record<string, unkno
     catalogNameEn: pickString(catalog, 'catalogNameEn'),
     productModel: pickString(record, 'productModel'),
     productName: pickString(record, 'productName', 'productModel'),
+    package: pickString(record, 'encapsulationModel', 'encapStandard', 'standard'),
     description: pickString(record, 'remark'),
+    featureBullets,
     stock: Number.isFinite(stock) ? stock : 0,
+    ...(unitPrice !== undefined ? { unitPrice } : {}),
     brand: pickString(brand, 'brandName', 'brandNameEn'),
     attrs: extractAttrs(webData),
     datasheetUrl: buildDatasheetUrl(webData),
@@ -245,10 +329,10 @@ function buildPart(lcscId: string, itemId: number, webData: Record<string, unkno
 export async function resolveItemId(
   code: string,
   options?: LcscOfficialFetchOptions,
-): Promise<{ itemId: number | null; source?: 'wmsc' | 'easyeda'; error?: string }> {
+): Promise<{ itemId: number | null; source?: 'wmsc' | 'easyeda'; error?: string; rateLimited?: boolean }> {
   const lcscId = normalizeLcscId(code);
   if (!lcscId) return { itemId: null, error: `编号非法: ${String(code)}` };
-  const opts: Required<Omit<LcscOfficialFetchOptions, 'itemId'>> = {
+  const opts: Required<Omit<LcscOfficialFetchOptions, 'itemId' | 'skipEasyedaFallback'>> = {
     timeoutMs: options?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     maxAttempts: options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
   };
@@ -267,6 +351,13 @@ export async function resolveItemId(
     } catch {
       // 落到 easyeda 兜底
     }
+    if (options?.skipEasyedaFallback) {
+      return { itemId: null, error: `${lcscId} wmsc 无对应商品 ID` };
+    }
+  } else if (wmscRes.status === 403 || wmscRes.status === 405 || wmscRes.status === 429) {
+    return { itemId: null, error: wmscRes.error, rateLimited: true };
+  } else if (options?.skipEasyedaFallback) {
+    return { itemId: null, error: wmscRes.error };
   }
 
   const componentsRes = await requestText(
@@ -277,7 +368,9 @@ export async function resolveItemId(
     'EDA料号接口',
   );
   if ('error' in componentsRes) {
-    return { itemId: null, error: componentsRes.error };
+    const rateLimited =
+      componentsRes.status === 403 || componentsRes.status === 405 || componentsRes.status === 429;
+    return { itemId: null, error: componentsRes.error, ...(rateLimited ? { rateLimited: true } : {}) };
   }
   let componentsJson: unknown;
   try {
@@ -290,15 +383,15 @@ export async function resolveItemId(
   return { itemId, source: 'easyeda' };
 }
 
-/** 带诊断的版本：采集阶段需要区分「网络挂」和「这颗不存在」。 */
+/** 带诊断的版本：采集阶段需要区分「网络挂」「WAF/限流」和「这颗不存在」。 */
 export async function fetchOfficialPartWithDiag(
   code: string,
   options?: LcscOfficialFetchOptions,
-): Promise<{ part: LcscOfficialPart | null; error?: string }> {
+): Promise<{ part: LcscOfficialPart | null; error?: string; wafBlocked?: boolean; rateLimited?: boolean }> {
   const lcscId = normalizeLcscId(code);
   if (!lcscId) return { part: null, error: `编号非法: ${String(code)}` };
 
-  const opts: Required<Omit<LcscOfficialFetchOptions, 'itemId'>> = {
+  const opts: Required<Omit<LcscOfficialFetchOptions, 'itemId' | 'skipEasyedaFallback'>> = {
     timeoutMs: options?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     maxAttempts: options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
   };
@@ -306,7 +399,13 @@ export async function fetchOfficialPartWithDiag(
   let itemId = options?.itemId && options.itemId > 0 ? options.itemId : 0;
   if (!itemId) {
     const resolved = await resolveItemId(lcscId, options);
-    if (!resolved.itemId) return { part: null, error: resolved.error ?? `${lcscId} 无对应商品 ID` };
+    if (!resolved.itemId) {
+      return {
+        part: null,
+        error: resolved.error ?? `${lcscId} 无对应商品 ID`,
+        ...(resolved.rateLimited ? { rateLimited: true } : {}),
+      };
+    }
     itemId = resolved.itemId;
   }
 
@@ -317,13 +416,24 @@ export async function fetchOfficialPartWithDiag(
     opts,
     '商品页',
   );
-  if ('error' in pageRes) return { part: null, error: pageRes.error };
+  if ('error' in pageRes) {
+    const rateLimited = pageRes.status === 403 || pageRes.status === 405 || pageRes.status === 429;
+    return {
+      part: null,
+      error: pageRes.error,
+      ...(rateLimited ? { rateLimited: true, wafBlocked: pageRes.status === 405 } : {}),
+    };
+  }
+
+  if (isWafChallengeHtml(pageRes.body)) {
+    return { part: null, error: '商品页触发 WAF 挑战页', wafBlocked: true };
+  }
 
   const webData = parseWebData(pageRes.body);
   if (!webData) return { part: null, error: '商品页缺少 __NEXT_DATA__' };
   if (!Array.isArray(webData.paramList)) return { part: null, error: '商品页无 paramList' };
 
-  return { part: buildPart(lcscId, itemId, webData) };
+  return { part: buildPart(lcscId, itemId, webData, extractFeatureBullets(pageRes.body)) };
 }
 
 /** 主入口：拿不到就返回 null，从不抛异常。 */

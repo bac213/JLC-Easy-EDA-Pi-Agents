@@ -50,7 +50,7 @@ import {
   testOcrConnection,
   testVisionConnection,
 } from './tools/ocrVisionService.js';
-import { fetchDatasheet, searchParts } from './tools/partsService.js';
+import { fetchDatasheet, registerPartPitfallMatcher, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
 import {
   readModuleArtifactSummary,
@@ -60,6 +60,16 @@ import {
   submitModuleArtifact,
 } from './tools/workflowService.js';
 import { getPartsMemoryService } from './tools/partsMemoryService.js';
+import { getLcscCatalogStore, type CatalogParamFilter } from './tools/lcscCatalogStore.js';
+import { parseQuantity, resolveCanonicalKey, resolveCatalogPrefixes } from './tools/lcscParamParser.js';
+import { getSubcircuitStore, type ModuleDomain, type ModuleTrustLevel } from './tools/subcircuitStore.js';
+import {
+  getLessonSkillStore,
+  type LessonKind,
+  type LessonSeverity,
+  type LessonStage,
+  type LessonTrustLevel,
+} from './tools/lessonSkillStore.js';
 import { getProjectGitHistory, getProjectSemanticDiff, readProjectFileAtRef } from './tools/eprj3GitService.js';
 import { readEprj3Tree } from './tools/eprj3SemanticService.js';
 import { createCheckpoint, initProjectGit, isEprj3ProjectDir } from './tools/eprj3WorkspaceService.js';
@@ -1300,6 +1310,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     if (urlPath === '/api/parts/search' && req.method === 'POST') {
       try {
+        // 确保经验 Skill 硬锚点挂载已注册（幂等，< 0.5ms 内存匹配）
+        registerPartPitfallMatcher((parts) => getLessonSkillStore().matchParts(parts));
         const body = await readJsonBody();
         const result = await searchParts(bridge, {
           query: typeof body.query === 'string' ? body.query : undefined,
@@ -1309,8 +1321,938 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           in_stock_only: body.in_stock_only === true,
           limit: typeof body.limit === 'number' ? body.limit : 6,
           inspect_eda_lib: body.inspect_eda_lib === true,
+          ...(typeof body.include_radar === 'boolean' ? { include_radar: body.include_radar } : {}),
+          ...(typeof body.radar_limit === 'number' ? { radar_limit: body.radar_limit } : {}),
         });
         sendJson(200, result);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/parts/query' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const catalog = getLcscCatalogStore();
+        const memory = getPartsMemoryService();
+        const lessons = getLessonSkillStore();
+
+        const rawFilters = Array.isArray(body.filters) ? (body.filters as Array<Record<string, unknown>>) : [];
+        const filters: CatalogParamFilter[] = rawFilters
+          .filter((f) => f && typeof f.param === 'string' && typeof f.op === 'string' && f.value !== undefined)
+          .map((f) => ({
+            param: String(f.param),
+            op: String(f.op) as CatalogParamFilter['op'],
+            value: typeof f.value === 'number' ? f.value : String(f.value),
+          }));
+
+        const queryLimit = typeof body.limit === 'number' ? body.limit : 10;
+        const qRes = catalog.queryCatalog({
+          catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
+          query: typeof body.query === 'string' ? body.query : undefined,
+          package: typeof body.package === 'string' ? body.package : undefined,
+          basic_only: body.basic_only === true,
+          in_stock_only: body.in_stock_only === true,
+          filters,
+          sort_by: typeof body.sort_by === 'string' ? body.sort_by : undefined,
+          sort_dir: body.sort_dir === 'asc' || body.sort_dir === 'desc' ? body.sort_dir : undefined,
+          dedupe_series: body.dedupe_series !== false,
+          limit: queryLimit,
+        });
+
+        // 当用户传了语义 query 且结构化 FTS 命中不足时，借助库 2 part_series 向量+Reranker 补召回（按品类分区）
+        const rawQueryStr = typeof body.query === 'string' ? body.query.trim() : '';
+        if (rawQueryStr && qRes.results.length < queryLimit && filters.length === 0) {
+          try {
+            const catPrefixes = resolveCatalogPrefixes(typeof body.catalog === 'string' ? body.catalog : undefined);
+            const targetCat = catPrefixes.length === 1 && catPrefixes[0].length >= 6 ? catPrefixes[0] : undefined;
+            const seriesPool = catalog.listSeries(targetCat, 80);
+            if (seriesPool.length > 0) {
+              const vecSeries = await memory.hybridRankEntities({
+                entityType: 'part_series',
+                query: rawQueryStr,
+                partitionKey: targetCat,
+                corpus: seriesPool.map((s) => ({
+                  id: s.series_id,
+                  partitionKey: s.catalog_code,
+                  contentHash: s.content_hash,
+                  docText: [
+                    s.display_name,
+                    s.official_series,
+                    s.catalog_name,
+                    s.overview_text,
+                    s.feature_bullets.slice(0, 3).join(' '),
+                    s.function_tags.join(' '),
+                  ]
+                    .filter(Boolean)
+                    .join(' | '),
+                  item: s,
+                })),
+                ftsHits: [],
+                limit: Math.max(4, queryLimit - qRes.results.length),
+                rerankThreshold: 0.55,
+                fallbackMinScore: 0.5,
+                maxLazyEmbed: 24,
+              });
+              const seenIds = new Set(qRes.results.map((r) => r.lcsc_id));
+              const pkgNeedle = typeof body.package === 'string' ? body.package.trim().toLowerCase() : '';
+              for (const hit of vecSeries.results) {
+                if (qRes.results.length >= queryLimit) break;
+                const rep = catalog.getPart(hit.item.rep_lcsc_id);
+                if (!rep || seenIds.has(rep.lcsc_id)) continue;
+                if (pkgNeedle && !rep.package.toLowerCase().includes(pkgNeedle)) continue;
+                if (body.basic_only === true && rep.library_type !== 'basic' && rep.library_type !== 'preferred') continue;
+                if (body.in_stock_only === true && rep.stock <= 0) continue;
+                seenIds.add(rep.lcsc_id);
+                qRes.results.push(rep);
+              }
+            }
+          } catch {
+            // 语义补召回降级静默忽略
+          }
+        }
+
+        // 叠加私有 parts_memory 验证态、手册留档结论与经验硬锚点
+        const memStore = memory.getStore();
+        const warnings = lessons.matchParts(
+          qRes.results.map((r) => ({ lcsc_id: r.lcsc_id, mpn: r.model, catalog_code: r.catalog_code })),
+        );
+        const warnById = new Map<string, string[]>();
+        for (const w of warnings) {
+          const arr = warnById.get(w.lcsc_id) ?? [];
+          arr.push(`[${w.severity}] ${w.title}: ${w.summary}`);
+          warnById.set(w.lcsc_id, arr);
+        }
+
+        const results = qRes.results.map((r) => {
+          const priv = memStore.getPart(r.lcsc_id);
+          const facts = memStore.listDatasheetFacts(r.lcsc_id);
+          const paramsObj: Record<string, string> = {};
+          for (const a of r.attrs) {
+            paramsObj[a.paramName] = paramsObj[a.paramName]
+              ? `${paramsObj[a.paramName]}；${a.valueText}`
+              : a.valueText;
+          }
+          const warnList = warnById.get(r.lcsc_id);
+          return {
+            lcsc_id: r.lcsc_id,
+            mpn: r.model,
+            brand: r.brand,
+            catalog_code: r.catalog_code,
+            catalog_name: r.catalog_name,
+            package: r.package,
+            library_type: r.library_type,
+            stock: r.stock,
+            ...(r.unit_price !== null ? { unit_price: r.unit_price } : {}),
+            ...(r.description ? { summary: r.description.slice(0, 200) } : {}),
+            params: paramsObj,
+            ...(priv
+              ? {
+                  memory_overlay: {
+                    trust_level: priv.trust_level,
+                    blacklisted: priv.blacklisted,
+                    ...(priv.notes ? { notes: priv.notes } : {}),
+                    ...(priv.eda_device_uuid ? { eda_device_uuid: priv.eda_device_uuid } : {}),
+                    use_count: priv.use_count,
+                  },
+                }
+              : {}),
+            ...(facts.length > 0 ? { datasheet_facts: facts.slice(0, 6) } : {}),
+            ...(warnList && warnList.length > 0 ? { pitfall_warning: warnList.join(' | ') } : {}),
+          };
+        });
+
+        // 无本地 SQL 参数库兜底：
+        // 1) 先查轻量化种子向量库（支持 Lite 免模型 + Standard + Pro 自定义空间）：
+        //    前 4 位并发拉取最新实时库存/价格/参数（+ Write-Through），第 5 位起仅出型号与 C 编号（若本地 SQL 恰好存在则附本地参数）！
+        // 2) 若种子向量无命中（如零 SQL 查精确阻容 E96 数值 4.99k 0402），直接拼关键词走 pro.lceda.cn 实时查前 4 位 + 后排精简！
+        const liveFilterHints = filters
+          .map((f) => String(f.value ?? '').trim())
+          .filter(Boolean)
+          .slice(0, 3)
+          .join(' ');
+        const liveSeedQuery = [
+          rawQueryStr,
+          liveFilterHints,
+          typeof body.package === 'string' ? body.package.trim() : '',
+          !rawQueryStr && typeof body.catalog === 'string' ? body.catalog.trim() : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        if (results.length === 0 && liveSeedQuery) {
+          const MAX_LIVE_HYDRATE = 4;
+          const hasExactPassiveValueFilter = filters.some((f) => {
+            const k = resolveCanonicalKey(f.param, f.param);
+            return k === 'resistance' || k === 'capacitance' || k === 'inductance';
+          });
+          try {
+            const vecRefs = hasExactPassiveValueFilter
+              ? []
+              : await memory.searchVectorSeriesRefs({
+                  query: rawQueryStr || liveSeedQuery,
+                  catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
+                  anchorMpn: rawQueryStr && /^[A-Z0-9_-]{3,24}$/i.test(rawQueryStr) ? rawQueryStr : undefined,
+                  limit: Math.min(Math.max(queryLimit, 6), 12),
+                });
+            if (vecRefs.length > 0) {
+              const headRefs = vecRefs.slice(0, MAX_LIVE_HYDRATE);
+              const tailRefs = vecRefs.slice(MAX_LIVE_HYDRATE);
+              const live = await searchParts(bridge, {
+                lcsc_ids: headRefs.map((r) => r.rep_lcsc_id),
+                inspect_eda_lib: false,
+                include_radar: false,
+              });
+              const liveByC = new Map(live.results.map((item) => [item.lcsc_id, item]));
+              const hydratedHead = headRefs.map((ref) => {
+                const item = liveByC.get(ref.rep_lcsc_id);
+                if (item) {
+                  return {
+                    lcsc_id: item.lcsc_id,
+                    mpn: item.mpn || ref.display_name || item.lcsc_id,
+                    brand: item.brand,
+                    series_id: ref.series_id,
+                    catalog_code: item.catalog_code || ref.catalog_code || '',
+                    catalog_name: item.catalog_name || ref.catalog_name || '',
+                    package: item.package,
+                    library_type: item.library_type,
+                    stock: item.stock ?? 0,
+                    price: item.price,
+                    hydrated: true,
+                    ...(item.eda_device_uuid ? { eda_device_uuid: item.eda_device_uuid } : {}),
+                    ...(item.summary ? { summary: item.summary } : {}),
+                    params: item.params,
+                    ...(item.datasheet_facts ? { datasheet_facts: item.datasheet_facts } : {}),
+                    ...(item.pitfall_warning ? { pitfall_warning: item.pitfall_warning } : {}),
+                  };
+                }
+                return {
+                  lcsc_id: ref.rep_lcsc_id,
+                  mpn: ref.display_name || ref.rep_lcsc_id,
+                  series_id: ref.series_id,
+                  catalog_code: ref.catalog_code,
+                  catalog_name: ref.catalog_name,
+                  hydrated: false,
+                };
+              });
+              const lightweightTail = tailRefs.map((ref) => {
+                const localPart = catalog.getPart(ref.rep_lcsc_id);
+                if (localPart) {
+                  const paramsObj: Record<string, string> = {};
+                  for (const a of localPart.attrs.slice(0, 8)) {
+                    if (!paramsObj[a.paramName]) paramsObj[a.paramName] = a.valueText;
+                  }
+                  return {
+                    lcsc_id: localPart.lcsc_id,
+                    mpn: localPart.model || ref.display_name,
+                    brand: localPart.brand,
+                    series_id: ref.series_id,
+                    catalog_code: localPart.catalog_code || ref.catalog_code,
+                    catalog_name: localPart.catalog_name || ref.catalog_name,
+                    package: localPart.package,
+                    library_type: localPart.library_type,
+                    stock: localPart.stock,
+                    ...(localPart.unit_price !== null ? { unit_price: localPart.unit_price } : {}),
+                    hydrated: false,
+                    params: paramsObj,
+                  };
+                }
+                return {
+                  lcsc_id: ref.rep_lcsc_id,
+                  mpn: ref.display_name,
+                  series_id: ref.series_id,
+                  catalog_code: ref.catalog_code,
+                  catalog_name: ref.catalog_name,
+                  hydrated: false,
+                };
+              });
+              const combined = [...hydratedHead, ...lightweightTail];
+              sendJson(200, {
+                ok: true,
+                source: 'vector_seed_live_hydration',
+                total_matched: combined.length,
+                hydrated_count: hydratedHead.filter((x) => x.hydrated).length,
+                unknown_counts: {},
+                results: combined,
+                note: `本地离线 SQL 未命中：已通过种子向量召回 ${combined.length} 个系列（前 ${MAX_LIVE_HYDRATE} 位已抓实时库存与价格并 Write-Through，后续仅返名称与 C 编号以节省延迟）。`,
+              });
+              return;
+            }
+
+            // 种子向量未命中（例如零 SQL 下精确查 4.99k 0402 / 100nF 50V X7R 等无源阻容值）：直查 pro.lceda.cn
+            const liveDirect = await searchParts(bridge, {
+              query: liveSeedQuery,
+              package: typeof body.package === 'string' ? body.package : undefined,
+              basic_only: body.basic_only === true,
+              in_stock_only: body.in_stock_only === true,
+              limit: Math.min(Math.max(queryLimit, 4), 10),
+              inspect_eda_lib: false,
+              include_radar: false,
+            });
+            if (liveDirect.results.length > 0) {
+              const items = liveDirect.results.map((item, idx) => {
+                if (idx < MAX_LIVE_HYDRATE) {
+                  return {
+                    lcsc_id: item.lcsc_id,
+                    mpn: item.mpn,
+                    brand: item.brand,
+                    catalog_code: item.catalog_code ?? '',
+                    catalog_name: item.catalog_name ?? '',
+                    package: item.package,
+                    library_type: item.library_type,
+                    stock: item.stock ?? 0,
+                    price: item.price,
+                    hydrated: true,
+                    ...(item.eda_device_uuid ? { eda_device_uuid: item.eda_device_uuid } : {}),
+                    ...(item.summary ? { summary: item.summary } : {}),
+                    params: item.params,
+                  };
+                }
+                return {
+                  lcsc_id: item.lcsc_id,
+                  mpn: item.mpn,
+                  catalog_code: item.catalog_code ?? '',
+                  catalog_name: item.catalog_name ?? '',
+                  package: item.package,
+                  hydrated: false,
+                };
+              });
+              sendJson(200, {
+                ok: true,
+                source: 'pro_lceda_live_fallback',
+                total_matched: items.length,
+                hydrated_count: Math.min(items.length, MAX_LIVE_HYDRATE),
+                unknown_counts: {},
+                results: items,
+                note: `本地离线 SQL 未命中：已实时直查官方商城（前 ${MAX_LIVE_HYDRATE} 位附完整实时参数与库存价格，后续精简为名称与 C 编号）。`,
+              });
+              return;
+            }
+          } catch {
+            // 实时兜底异常时返回常规空结果
+          }
+        }
+
+        let related_radar;
+        const anchorId =
+          typeof body.anchor_lcsc_id === 'string' && body.anchor_lcsc_id.trim()
+            ? body.anchor_lcsc_id.trim()
+            : results[0]?.lcsc_id;
+        if (body.include_radar !== false && anchorId) {
+          const anchorPart = catalog.getPart(anchorId);
+          if (anchorPart) {
+            let semanticSeriesIds: string[] | undefined;
+            try {
+              const seedQuery = [
+                anchorPart.catalog_name,
+                anchorPart.model,
+                anchorPart.description,
+                anchorPart.feature_bullets.slice(0, 3).join(' '),
+              ]
+                .filter(Boolean)
+                .join(' ')
+                .slice(0, 240);
+              semanticSeriesIds = await memory.recallPartitionedSeriesIds({
+                catalogCode: anchorPart.catalog_code,
+                query: seedQuery,
+                excludeSeriesId: anchorPart.series_id,
+                seriesPool: catalog.listSeries(anchorPart.catalog_code, 60),
+                limit: 6,
+                maxLazyEmbed: 20,
+              });
+            } catch {
+              // fallback to FTS radar
+            }
+            related_radar = catalog.getRelatedRadar(anchorPart, {
+              limit: typeof body.radar_limit === 'number' ? body.radar_limit : 6,
+              ...(semanticSeriesIds && semanticSeriesIds.length > 0 ? { semanticSeriesIds } : {}),
+            });
+          }
+        }
+
+        sendJson(200, {
+          ok: true,
+          total_matched: qRes.total_matched,
+          unknown_counts: qRes.unknown_counts,
+          results,
+          ...(related_radar && related_radar.length > 0 ? { related_radar } : {}),
+          stats: catalog.getStats(),
+        });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/parts/radar' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const lcscId = typeof body.lcsc_id === 'string' ? body.lcsc_id.trim() : '';
+        const catalog = getLcscCatalogStore();
+        const anchor = lcscId ? catalog.getPart(lcscId) : null;
+        if (!anchor) {
+          // 无本地 SQL 参数库时：现场拉取该料并走纯向量系列召回 + 实时现货雷达
+          if (lcscId) {
+            const live = await searchParts(bridge, {
+              lcsc_ids: [lcscId],
+              inspect_eda_lib: false,
+              include_radar: true,
+              radar_limit: typeof body.limit === 'number' ? body.limit : 6,
+            });
+            const first = live.results[0];
+            sendJson(200, {
+              ok: true,
+              found: Boolean(first),
+              source: 'vector_seed_live_hydration',
+              ...(first
+                ? {
+                    anchor: {
+                      lcsc_id: first.lcsc_id,
+                      mpn: first.mpn,
+                      catalog_code: first.catalog_code ?? '',
+                      catalog_name: first.catalog_name ?? '',
+                      package: first.package,
+                    },
+                  }
+                : {}),
+              related_radar: live.related_radar ?? [],
+            });
+            return;
+          }
+          sendJson(200, { ok: true, found: false, related_radar: [] });
+          return;
+        }
+        // 库 2 语义系列召回（按 catalog_code 强分区隔离，懒加载向量 + Reranker）
+        let semanticSeriesIds: string[] | undefined;
+        try {
+          const seedQuery = [
+            anchor.catalog_name,
+            anchor.model,
+            anchor.description,
+            anchor.feature_bullets.slice(0, 3).join(' '),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .slice(0, 260);
+          semanticSeriesIds = await getPartsMemoryService().recallPartitionedSeriesIds({
+            catalogCode: anchor.catalog_code,
+            query: seedQuery,
+            excludeSeriesId: anchor.series_id,
+            seriesPool: catalog.listSeries(anchor.catalog_code, 80),
+            limit: 8,
+            maxLazyEmbed: 32,
+          });
+        } catch {
+          // 向量/重排异常不影响结构化雷达主路径
+        }
+        const radar = catalog.getRelatedRadar(anchor, {
+          limit: typeof body.limit === 'number' ? body.limit : 6,
+          ...(semanticSeriesIds && semanticSeriesIds.length > 0 ? { semanticSeriesIds } : {}),
+        });
+        sendJson(200, {
+          ok: true,
+          found: true,
+          anchor: {
+            lcsc_id: anchor.lcsc_id,
+            mpn: anchor.model,
+            catalog_code: anchor.catalog_code,
+            catalog_name: anchor.catalog_name,
+            package: anchor.package,
+          },
+          related_radar: radar,
+        });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/parts/datasheet-facts' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const memStore = getPartsMemoryService().getStore();
+        const action = typeof body.action === 'string' ? body.action : 'record';
+        const lcscId = typeof body.lcsc_id === 'string' ? body.lcsc_id.trim() : '';
+        if (!lcscId) {
+          sendJson(400, { ok: false, error: '缺少 lcsc_id' });
+          return;
+        }
+        if (action === 'list') {
+          sendJson(200, { ok: true, lcsc_id: lcscId, facts: memStore.listDatasheetFacts(lcscId) });
+          return;
+        }
+        const paramName = typeof body.param_name === 'string' ? body.param_name.trim() : '';
+        const valueText = typeof body.value_text === 'string' ? body.value_text.trim() : '';
+        const pageRef = typeof body.page_ref === 'string' ? body.page_ref.trim() : '';
+        const quote = typeof body.quote === 'string' ? body.quote.trim() : '';
+        if (!paramName || !valueText || !pageRef) {
+          sendJson(400, { ok: false, error: '缺少必填字段: param_name / value_text / page_ref' });
+          return;
+        }
+        const canonicalKey =
+          typeof body.canonical_key === 'string' && body.canonical_key.trim()
+            ? body.canonical_key.trim()
+            : resolveCanonicalKey(paramName, paramName);
+        const qty = parseQuantity(valueText, canonicalKey);
+        const saved = memStore.recordDatasheetFact({
+          lcsc_id: lcscId,
+          canonical_key: canonicalKey,
+          param_name: paramName,
+          value_text: valueText,
+          value_min: qty ? qty.min : null,
+          value_max: qty ? qty.max : null,
+          canonical_unit: qty ? qty.canonicalUnit : '',
+          cond_text: typeof body.cond_text === 'string' ? body.cond_text : '',
+          caveat: typeof body.caveat === 'string' ? body.caveat : '',
+          page_ref: pageRef,
+          quote,
+        });
+        sendJson(200, { ok: true, ...saved });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath.startsWith('/api/knowledge/')) {
+      try {
+        const body = req.method === 'POST' ? await readJsonBody() : {};
+        const buildModuleDocText = (m: {
+          title: string;
+          domain: string;
+          summary: string;
+          key_tradeoffs: string;
+          input_rails: string[];
+          output_rails: string[];
+          interfaces: string[];
+          core_lcsc_ids: string[];
+        }): string =>
+          [
+            m.title,
+            m.domain,
+            m.summary,
+            m.key_tradeoffs,
+            m.input_rails.join(' '),
+            m.output_rails.join(' '),
+            m.interfaces.join(' '),
+            m.core_lcsc_ids.join(' '),
+          ]
+            .filter(Boolean)
+            .join(' | ');
+
+        const buildLessonDocText = (l: {
+          lesson_id: string;
+          kind: string;
+          title: string;
+          tags: string[];
+          scenario: string;
+          pitfall: string;
+          remedy: string;
+          body: string;
+          mpn_patterns: string[];
+          net_patterns: string[];
+        }): string =>
+          [
+            l.title,
+            l.kind,
+            l.tags.join(' '),
+            l.scenario,
+            l.kind === 'guideline' ? l.body.slice(0, 1200) : `${l.pitfall} ${l.remedy}`,
+            l.mpn_patterns.join(' '),
+            l.net_patterns.join(' '),
+          ]
+            .filter(Boolean)
+            .join(' | ');
+
+        if (urlPath === '/api/knowledge/modules/search' && req.method === 'POST') {
+          const store = getSubcircuitStore();
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          const domain = typeof body.domain === 'string' ? (body.domain as ModuleDomain) : undefined;
+          const minTrust = typeof body.min_trust === 'string' ? (body.min_trust as ModuleTrustLevel) : undefined;
+          const limit = typeof body.limit === 'number' ? body.limit : 5;
+          const ftsHits = store.searchModules({ query, domain, min_trust: minTrust, limit: Math.max(limit * 3, 15) });
+          if (!query) {
+            sendJson(200, { ok: true, results: ftsHits.slice(0, limit) });
+            return;
+          }
+          const corpus = store.listModules({ domain, min_trust: minTrust, limit: 150 });
+          const hybrid = await getPartsMemoryService().hybridRankEntities({
+            entityType: 'module',
+            query,
+            corpus: corpus.map((m) => ({
+              id: m.module_id,
+              partitionKey: m.domain,
+              contentHash: m.content_hash,
+              docText: buildModuleDocText(m),
+              item: m,
+            })),
+            ftsHits: ftsHits.map((h) => ({ id: h.module.module_id, score: h.score })),
+            limit,
+          });
+          sendJson(200, {
+            ok: true,
+            results: hybrid.results.map((r) => ({
+              module: r.item,
+              score: r.score,
+              match_sources: r.sources,
+              ...(r.rerank_score !== undefined ? { rerank_score: r.rerank_score } : {}),
+            })),
+            reranked: hybrid.reranked,
+            ...(hybrid.degraded_reason ? { degraded_reason: hybrid.degraded_reason } : {}),
+          });
+          return;
+        }
+        if (urlPath === '/api/knowledge/modules/instantiate' && req.method === 'POST') {
+          const store = getSubcircuitStore();
+          const moduleId = typeof body.module_id === 'string' ? body.module_id.trim() : '';
+          if (!moduleId) {
+            sendJson(400, { ok: false, error: '缺少 module_id' });
+            return;
+          }
+          const result = await store.instantiateModule(moduleId, {
+            ref_block_start: typeof body.ref_block_start === 'number' ? body.ref_block_start : undefined,
+            existing_refs: Array.isArray(body.existing_refs) ? body.existing_refs.map(String) : undefined,
+            verifyLiveParts: async (lcscIds) => {
+              const map = new Map<string, { stock: number | null; library_type?: string; eda_device_uuid?: string }>();
+              if (lcscIds.length === 0) return map;
+              const live = await searchParts(bridge, {
+                lcsc_ids: lcscIds,
+                inspect_eda_lib: true,
+                include_radar: false,
+              });
+              for (const r of live.results) {
+                map.set(r.lcsc_id, {
+                  stock: r.stock,
+                  library_type: r.library_type,
+                  eda_device_uuid: r.eda_device_uuid,
+                });
+              }
+              return map;
+            },
+          });
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/knowledge/modules/ingest' && req.method === 'POST') {
+          const store = getSubcircuitStore();
+          if (typeof body.title !== 'string' || !body.blueprint || typeof body.blueprint !== 'object') {
+            sendJson(400, { ok: false, error: '缺少 title 或 blueprint' });
+            return;
+          }
+          const saved = store.upsertModule({
+            module_id: typeof body.module_id === 'string' ? body.module_id : undefined,
+            title: body.title,
+            domain: (typeof body.domain === 'string' ? body.domain : 'other') as ModuleDomain,
+            summary: typeof body.summary === 'string' ? body.summary : body.title,
+            key_tradeoffs: typeof body.key_tradeoffs === 'string' ? body.key_tradeoffs : '',
+            input_rails: Array.isArray(body.input_rails) ? body.input_rails.map(String) : [],
+            output_rails: Array.isArray(body.output_rails) ? body.output_rails.map(String) : [],
+            interfaces: Array.isArray(body.interfaces) ? body.interfaces.map(String) : [],
+            blueprint: body.blueprint as Parameters<typeof store.upsertModule>[0]['blueprint'],
+            layout_hints: Array.isArray(body.layout_hints)
+              ? (body.layout_hints as Parameters<typeof store.upsertModule>[0]['layout_hints'])
+              : [],
+            trust_level: (typeof body.trust_level === 'string' ? body.trust_level : 'candidate') as ModuleTrustLevel,
+            source_type: (typeof body.source_type === 'string' ? body.source_type : 'local') as Parameters<
+              typeof store.upsertModule
+            >[0]['source_type'],
+            source_url: typeof body.source_url === 'string' ? body.source_url : '',
+            source_author: typeof body.source_author === 'string' ? body.source_author : '',
+            source_license: typeof body.source_license === 'string' ? body.source_license : '',
+          });
+          getPartsMemoryService().embedEntityInBackground({
+            entityType: 'module',
+            entityId: saved.module.module_id,
+            partitionKey: saved.module.domain,
+            contentHash: saved.module.content_hash,
+            docText: buildModuleDocText(saved.module),
+          });
+          sendJson(200, { ok: true, ...saved });
+          return;
+        }
+        if (urlPath === '/api/knowledge/lessons/record' && req.method === 'POST') {
+          const store = getLessonSkillStore();
+          const kind: LessonKind = body.kind === 'guideline' ? 'guideline' : 'pitfall';
+          if (typeof body.title !== 'string' || !body.title.trim()) {
+            sendJson(400, { ok: false, error: '缺少必填字段: title' });
+            return;
+          }
+          if (kind === 'guideline') {
+            const hasContent =
+              (typeof body.body === 'string' && body.body.trim().length > 0) ||
+              (typeof body.remedy === 'string' && body.remedy.trim().length > 0);
+            if (!hasContent) {
+              sendJson(400, { ok: false, error: 'guideline 卡片缺少必填字段: body（规范正文）' });
+              return;
+            }
+          } else if (typeof body.pitfall !== 'string' || typeof body.remedy !== 'string') {
+            sendJson(400, { ok: false, error: 'pitfall 卡片缺少必填字段: pitfall / remedy' });
+            return;
+          }
+          const saved = store.recordLesson({
+            lesson_id: typeof body.lesson_id === 'string' ? body.lesson_id : undefined,
+            kind,
+            title: body.title,
+            stages: Array.isArray(body.stages) ? (body.stages as LessonStage[]) : undefined,
+            severity: (body.severity === 'blocker' ? 'blocker' : 'caution') as LessonSeverity,
+            pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
+            tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+            lcsc_ids: Array.isArray(body.lcsc_ids) ? body.lcsc_ids.map(String) : [],
+            mpn_patterns: Array.isArray(body.mpn_patterns) ? body.mpn_patterns.map(String) : [],
+            catalog_codes: Array.isArray(body.catalog_codes) ? body.catalog_codes.map(String) : [],
+            net_patterns: Array.isArray(body.net_patterns) ? body.net_patterns.map(String) : [],
+            scenario: typeof body.scenario === 'string' ? body.scenario : body.title,
+            pitfall: typeof body.pitfall === 'string' ? body.pitfall : '',
+            remedy: typeof body.remedy === 'string' ? body.remedy : '',
+            body: typeof body.body === 'string' ? body.body : '',
+            trust_level: (typeof body.trust_level === 'string'
+              ? body.trust_level
+              : kind === 'guideline'
+                ? 'verified'
+                : 'candidate') as LessonTrustLevel,
+          });
+          getPartsMemoryService().embedEntityInBackground({
+            entityType: 'lesson',
+            entityId: saved.lesson_id,
+            partitionKey: '',
+            contentHash: saved.content_hash,
+            docText: buildLessonDocText(saved),
+          });
+          sendJson(200, { ok: true, lesson: saved });
+          return;
+        }
+        if (urlPath === '/api/knowledge/lessons/search' && req.method === 'POST') {
+          const store = getLessonSkillStore();
+          const lessonId = typeof body.lesson_id === 'string' ? body.lesson_id.trim() : '';
+          if (lessonId) {
+            const found = store.getLesson(lessonId);
+            if (!found) {
+              sendJson(404, { ok: false, error: `未找到经验/规范卡片: ${lessonId}` });
+              return;
+            }
+            store.recordFeedback(found.lesson_id, 'adopted');
+            sendJson(200, { ok: true, total: 1, lessons: [{ ...found, score: 1 }] });
+            return;
+          }
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          const stage =
+            typeof body.stage === 'string' &&
+            ['orchestrator', 'selection', 'script', 'validate', 'audit'].includes(body.stage)
+              ? (body.stage as LessonStage)
+              : undefined;
+          const kind =
+            body.kind === 'guideline' || body.kind === 'pitfall' ? (body.kind as LessonKind) : undefined;
+          const limit =
+            typeof body.limit === 'number' && Number.isFinite(body.limit)
+              ? Math.max(1, Math.min(15, Math.floor(body.limit)))
+              : 5;
+          const includeBody = body.include_body !== false;
+
+          const ftsHits = store.searchLessons(query, { limit: Math.max(limit * 3, 15), stage, kind });
+          let finalHits: Array<{
+            lesson: ReturnType<typeof store.listLessons>[number];
+            score: number;
+            match_sources?: string[];
+            rerank_score?: number;
+          }> = ftsHits.slice(0, limit);
+          let reranked = false;
+          let degradedReason: string[] | undefined;
+
+          if (query) {
+            const exact = store.getLesson(query);
+            if (exact && !exact.stale && (!stage || exact.stages.includes(stage)) && (!kind || exact.kind === kind)) {
+              finalHits = [{ lesson: exact, score: 1, match_sources: ['exact_id'] }];
+            } else {
+              const filteredCorpus = store.listLessons(false).filter((l) => {
+                if (stage && !l.stages.includes(stage)) return false;
+                if (kind && l.kind !== kind) return false;
+                return true;
+              });
+              const hybrid = await getPartsMemoryService().hybridRankEntities({
+                entityType: 'lesson',
+                query,
+                corpus: filteredCorpus.map((l) => ({
+                  id: l.lesson_id,
+                  partitionKey: '',
+                  contentHash: l.content_hash,
+                  docText: buildLessonDocText(l),
+                  item: l,
+                })),
+                ftsHits: ftsHits.map((h) => ({ id: h.lesson.lesson_id, score: h.score })),
+                limit,
+              });
+              reranked = hybrid.reranked;
+              degradedReason = hybrid.degraded_reason;
+              finalHits = hybrid.results.map((r) => ({
+                lesson: r.item,
+                score: r.score,
+                match_sources: r.sources,
+                ...(r.rerank_score !== undefined ? { rerank_score: r.rerank_score } : {}),
+              }));
+            }
+          }
+
+          for (const h of finalHits) {
+            store.recordFeedback(h.lesson.lesson_id, 'adopted');
+          }
+          sendJson(200, {
+            ok: true,
+            total: finalHits.length,
+            reranked,
+            ...(degradedReason ? { degraded_reason: degradedReason } : {}),
+            lessons: finalHits.map((h) => ({
+              lesson_id: h.lesson.lesson_id,
+              kind: h.lesson.kind,
+              title: h.lesson.title,
+              stages: h.lesson.stages,
+              severity: h.lesson.severity,
+              pinned: h.lesson.pinned,
+              tags: h.lesson.tags,
+              trust_level: h.lesson.trust_level,
+              scenario: h.lesson.scenario,
+              ...(h.lesson.kind === 'guideline'
+                ? includeBody
+                  ? { body: h.lesson.body }
+                  : { body_preview: h.lesson.body.slice(0, 240) }
+                : { pitfall: h.lesson.pitfall, remedy: h.lesson.remedy }),
+              score: h.score,
+              ...(h.match_sources ? { match_sources: h.match_sources } : {}),
+              ...(h.rerank_score !== undefined ? { rerank_score: h.rerank_score } : {}),
+            })),
+          });
+          return;
+        }
+        if (urlPath === '/api/knowledge/dispatch-recall' && req.method === 'POST') {
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          const stage =
+            typeof body.stage === 'string' &&
+            ['orchestrator', 'selection', 'script', 'validate', 'audit'].includes(body.stage)
+              ? (body.stage as LessonStage)
+              : undefined;
+          // Reranker 生效时默认 0.55 高置信防噪音闸；Reranker 禁用/降级时兜底 0.45
+          const rerankMin = typeof body.min_score === 'number' ? body.min_score : 0.55;
+          const fallbackMin = typeof body.fallback_min_score === 'number' ? body.fallback_min_score : 0.45;
+          if (!query) {
+            sendJson(200, { ok: true, modules: [], lessons: [] });
+            return;
+          }
+          const memService = getPartsMemoryService();
+          const lessonStore = getLessonSkillStore();
+          const shouldRecallModules = !stage || stage === 'selection';
+
+          let partHits: Array<{
+            lcsc_id: string;
+            mpn: string;
+            brand: string;
+            pkg: string;
+            library_type: string;
+            trust_level: string;
+            summary: string;
+            notes: string;
+            score: number;
+            sources: string[];
+          }> = [];
+          if (shouldRecallModules) {
+            try {
+              const pRecall = await memService.recallVerifiedPartsForDispatch(query, {
+                limit: 3,
+                rerankThreshold: rerankMin,
+                fallbackMinScore: fallbackMin,
+              });
+              partHits = pRecall.results;
+            } catch {
+              // 库 1 私有记忆召回失败不影响派发
+            }
+          }
+
+          let modHits: Array<{
+            module: ReturnType<ReturnType<typeof getSubcircuitStore>['listModules']>[number];
+            score: number;
+            sources?: string[];
+          }> = [];
+          if (shouldRecallModules) {
+            const subStore = getSubcircuitStore();
+            const modCorpus = subStore.listModules({ limit: 150 });
+            if (modCorpus.length > 0) {
+              const modFts = subStore.searchModules({ query, limit: 12 });
+              const modHybrid = await memService.hybridRankEntities({
+                entityType: 'module',
+                query,
+                corpus: modCorpus.map((m) => ({
+                  id: m.module_id,
+                  partitionKey: m.domain,
+                  contentHash: m.content_hash,
+                  docText: buildModuleDocText(m),
+                  item: m,
+                })),
+                ftsHits: modFts.map((h) => ({ id: h.module.module_id, score: h.score })),
+                limit: 2,
+                rerankThreshold: rerankMin,
+                fallbackMinScore: fallbackMin,
+              });
+              modHits = modHybrid.results.map((r) => ({ module: r.item, score: r.score, sources: r.sources }));
+            }
+          }
+
+          const lessonCorpus = lessonStore
+            .listLessons(false)
+            .filter((l) => !stage || l.stages.includes(stage));
+          const lessonFts = lessonStore.searchLessons(query, { limit: 12, stage });
+          const lessonHybrid = await memService.hybridRankEntities({
+            entityType: 'lesson',
+            query,
+            corpus: lessonCorpus.map((l) => ({
+              id: l.lesson_id,
+              partitionKey: '',
+              contentHash: l.content_hash,
+              docText: buildLessonDocText(l),
+              item: l,
+            })),
+            ftsHits: lessonFts.map((h) => ({ id: h.lesson.lesson_id, score: h.score })),
+            limit: 4,
+            rerankThreshold: rerankMin,
+            fallbackMinScore: fallbackMin,
+          });
+          const lessonHits = lessonHybrid.results.map((r) => ({
+            lesson: r.item,
+            score: r.score,
+            sources: r.sources,
+          }));
+          for (const lh of lessonHits) {
+            lessonStore.recordFeedback(lh.lesson.lesson_id, 'injected');
+          }
+          sendJson(200, {
+            ok: true,
+            reranked: lessonHybrid.reranked,
+            ...(lessonHybrid.degraded_reason ? { degraded_reason: lessonHybrid.degraded_reason } : {}),
+            parts: partHits,
+            modules: modHits.map((h) => ({
+              module_id: h.module.module_id,
+              title: h.module.title,
+              domain: h.module.domain,
+              trust_level: h.module.trust_level,
+              summary: h.module.summary,
+              key_tradeoffs: h.module.key_tradeoffs,
+              score: h.score,
+              ...(h.sources ? { match_sources: h.sources } : {}),
+            })),
+            lessons: lessonHits.map((h) => ({
+              lesson_id: h.lesson.lesson_id,
+              kind: h.lesson.kind,
+              title: h.lesson.title,
+              severity: h.lesson.severity,
+              scenario: h.lesson.scenario,
+              pitfall: h.lesson.pitfall,
+              remedy: h.lesson.remedy,
+              body: h.lesson.body,
+              score: h.score,
+              ...(h.sources ? { match_sources: h.sources } : {}),
+            })),
+          });
+          return;
+        }
+        sendJson(404, { ok: false, error: `Unknown knowledge endpoint: ${urlPath}` });
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
@@ -1605,6 +2547,22 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
         if (urlPath === '/api/memory/reindex' && req.method === 'POST') {
           sendJson(200, { ok: true, ...(await memory.reindexActiveSpace()) });
+          return;
+        }
+
+        if (urlPath === '/api/memory/catalog-reindex' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const status = memory.startCatalogSeriesReindex({
+            rebuildSeries: body.rebuildSeries === true,
+            force: body.force === true,
+            batchSize: typeof body.batchSize === 'number' ? body.batchSize : undefined,
+          });
+          sendJson(200, { ok: status.status !== 'error', job: status });
+          return;
+        }
+
+        if (urlPath === '/api/memory/catalog-reindex/status' && req.method === 'GET') {
+          sendJson(200, { ok: true, job: memory.getCatalogReindexStatus() });
           return;
         }
 

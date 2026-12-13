@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   buildDatasheetUrl,
   extractAttrs,
+  extractFeatureBullets,
   fetchOfficialPart,
+  isWafChallengeHtml,
   normalizeLcscId,
   parseItemId,
   parseWebData,
@@ -128,4 +130,31 @@ test('buildDatasheetUrl glues fileUrl and urlSign onto atta.szlcsc.com', () => {
 test('fetchOfficialPart resolves null on a malformed code without hitting the network', async () => {
   assert.equal(await fetchOfficialPart('not-a-code'), null);
   assert.equal(await fetchOfficialPart(''), null);
+});
+
+test('isWafChallengeHtml distinguishes 23KB WAF challenge pages from normal SSR pages', () => {
+  const wafHtml = '<html><body><textarea id="renderData">var arg1="ABC";</textarea></body></html>';
+  assert.equal(isWafChallengeHtml(wafHtml), true);
+  assert.equal(isWafChallengeHtml(buildHtml(WEB_DATA)), false);
+});
+
+test('extractFeatureBullets parses <h2>商品特性</h2> list items without relying on hashed CSS classes', () => {
+  const html = `
+    <section>
+      <h2>商品特性</h2>
+      <div class="markdown-container prose">
+        <ul>
+          <li>全速 <b>USB</b> 设备接口，兼容 USB V2.0</li>
+          <li>内置时钟，无需外部晶振 &amp; 电容</li>
+          <li>支持 IrDA SIR 红外线通讯</li>
+        </ul>
+      </div>
+      <h2>商品参数</h2>
+    </section>
+  `;
+  const bullets = extractFeatureBullets(html);
+  assert.equal(bullets.length, 3);
+  assert.equal(bullets[0], '全速 USB 设备接口，兼容 USB V2.0');
+  assert.equal(bullets[1], '内置时钟，无需外部晶振 & 电容');
+  assert.equal(bullets[2], '支持 IrDA SIR 红外线通讯');
 });

@@ -26,6 +26,7 @@ import {
   waitForSchematicDocsConsistent,
   type ParsedNetlist,
 } from './edaInspectService.js';
+import { getLessonSkillStore } from './lessonSkillStore.js';
 import {
   classifyPowerOrGroundNet,
   collectPageGeometryContext,
@@ -2453,6 +2454,28 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
   const electricalIntentErrors = electricalIntentIssues.filter((i) => i.severity === 'error').length;
   const electricalIntentWarnings = electricalIntentIssues.filter((i) => i.severity === 'warning').length;
 
+  // 挂载点 ④：按 BOM + 网名提取 ≤ 3 条针对性审图经验清单
+  let lessonChecklist: Array<{ lesson_id: string; title: string; matched_by: string; check: string }> = [];
+  if (parsedNetlist) {
+    try {
+      const nlComponents = parsedNetlist.components.map((c) => ({
+        ref: c.designator,
+        part: c.part || c.value,
+        lcsc: c.lcsc,
+      }));
+      const nlNets: Record<string, string[]> = {};
+      for (const [netName, pins] of parsedNetlist.nets.entries()) {
+        nlNets[netName] = pins.map((p) => `${p.designator}.${p.pin}`);
+      }
+      lessonChecklist = getLessonSkillStore().matchAuditChecklist(
+        { components: nlComponents, nets: nlNets },
+        3,
+      );
+    } catch {
+      lessonChecklist = [];
+    }
+  }
+
   const recommendedTidyOps: string[] = [];
   if (totalOutOfSheet > 0 || totalOverlaps > 0) recommendedTidyOps.push('home_to_sheet');
   if (totalOverlaps > 0) recommendedTidyOps.push('reflow_modules');
@@ -2489,6 +2512,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       dangling_ports: danglingPorts,
       single_pin_nets: singlePinNets.slice(0, 40),
       ...(electricalIntentIssues.length > 0 ? { electrical_intent_issues: electricalIntentIssues } : {}),
+      ...(lessonChecklist.length > 0 ? { lesson_checklist: lessonChecklist } : {}),
       ...(officialOverlaps.length > 0 ? { official_overlaps: officialOverlaps } : {}),
       ...(blueprintDiff ? { blueprint_diff: blueprintDiff } : {}),
     },

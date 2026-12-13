@@ -14,6 +14,7 @@ function daemonUrl(): string {
 
 type MemoryEmbeddingProvider = "disabled" | "local-onnx" | "openai-compatible";
 type MemoryRerankerProvider = "disabled" | "local-onnx" | "rerank-api";
+type MemoryOnnxDevice = "auto" | "cpu" | "dml" | "cuda" | "coreml";
 type MemoryTrustLevel = "candidate" | "verified";
 type MemoryVectorQuant = "fp16" | "int8";
 
@@ -24,6 +25,7 @@ interface StoredMemoryConfig {
   defaultTrustOnIngest: MemoryTrustLevel;
   rerankSearchParts: boolean;
   maxVectorSpaces: number;
+  activeSpaceId?: string;
   embedding: {
     provider: MemoryEmbeddingProvider;
     modelId: string;
@@ -34,6 +36,7 @@ interface StoredMemoryConfig {
     docPrefix?: string;
     hfEndpoint?: string;
     quantization: MemoryVectorQuant;
+    device?: MemoryOnnxDevice;
   };
   reranker: {
     provider: MemoryRerankerProvider;
@@ -42,6 +45,7 @@ interface StoredMemoryConfig {
     apiKey?: string;
     hfEndpoint?: string;
     topK: number;
+    device?: MemoryOnnxDevice;
   };
   summarizer: {
     enabled: boolean;
@@ -65,11 +69,13 @@ const DEFAULT_MEMORY_CONFIG: StoredMemoryConfig = {
     queryPrefix: "task: search result | query: ",
     docPrefix: "title: none | text: ",
     quantization: "fp16",
+    device: "cpu",
   },
   reranker: {
     provider: "disabled",
     modelId: "onnx-community/gte-multilingual-reranker-base",
     topK: 16,
+    device: "cpu",
   },
   summarizer: {
     enabled: false,
@@ -88,6 +94,7 @@ const RERANKER_PROVIDERS: readonly MemoryRerankerProvider[] = [
   "local-onnx",
   "rerank-api",
 ];
+const ONNX_DEVICES: readonly MemoryOnnxDevice[] = ["auto", "cpu", "dml", "cuda", "coreml"];
 
 interface StoredMemoryPreset {
   id: string;
@@ -222,6 +229,13 @@ function sanitizeMemoryConfig(raw: unknown): StoredMemoryConfig {
     : DEFAULT_MEMORY_CONFIG.reranker.provider;
   const quantization =
     trimOpt(eRec.quantization) === "int8" ? ("int8" as const) : ("fp16" as const);
+  const embDevice = ONNX_DEVICES.includes(trimOpt(eRec.device) as MemoryOnnxDevice)
+    ? (trimOpt(eRec.device) as MemoryOnnxDevice)
+    : "cpu";
+  const rerankDevice = ONNX_DEVICES.includes(trimOpt(rRec.device) as MemoryOnnxDevice)
+    ? (trimOpt(rRec.device) as MemoryOnnxDevice)
+    : "cpu";
+  const activeSpaceId = trimOpt(rec.activeSpaceId);
   const trust =
     trimOpt(rec.defaultTrustOnIngest) === "verified"
       ? ("verified" as const)
@@ -236,6 +250,7 @@ function sanitizeMemoryConfig(raw: unknown): StoredMemoryConfig {
     defaultTrustOnIngest: trust,
     rerankSearchParts: asBool(rec.rerankSearchParts, DEFAULT_MEMORY_CONFIG.rerankSearchParts),
     maxVectorSpaces: clampInt(rec.maxVectorSpaces, DEFAULT_MEMORY_CONFIG.maxVectorSpaces, 1, 10),
+    ...(activeSpaceId ? { activeSpaceId } : {}),
     embedding: {
       provider: embeddingProvider,
       modelId: trimOpt(eRec.modelId) ?? DEFAULT_MEMORY_CONFIG.embedding.modelId,
@@ -257,6 +272,7 @@ function sanitizeMemoryConfig(raw: unknown): StoredMemoryConfig {
           : DEFAULT_MEMORY_CONFIG.embedding.docPrefix,
       ...(trimOpt(eRec.hfEndpoint) ? { hfEndpoint: trimOpt(eRec.hfEndpoint) } : {}),
       quantization,
+      device: embDevice,
     },
     reranker: {
       provider: rerankerProvider,
@@ -265,6 +281,7 @@ function sanitizeMemoryConfig(raw: unknown): StoredMemoryConfig {
       ...(trimOpt(rRec.apiKey) ? { apiKey: trimOpt(rRec.apiKey) } : {}),
       ...(trimOpt(rRec.hfEndpoint) ? { hfEndpoint: trimOpt(rRec.hfEndpoint) } : {}),
       topK: clampInt(rRec.topK, DEFAULT_MEMORY_CONFIG.reranker.topK, 4, 50),
+      device: rerankDevice,
     },
     summarizer: {
       enabled: asBool(sRec.enabled, DEFAULT_MEMORY_CONFIG.summarizer.enabled),
@@ -290,6 +307,7 @@ interface MemoryEmbeddingInput {
   docPrefix?: string;
   hfEndpoint?: string;
   quantization?: string;
+  device?: string;
 }
 
 interface MemoryRerankerInput {
@@ -300,6 +318,7 @@ interface MemoryRerankerInput {
   clearApiKey?: boolean;
   hfEndpoint?: string;
   topK?: number;
+  device?: string;
 }
 
 interface MemorySummarizerInput {
@@ -317,6 +336,7 @@ interface MemoryConfigInput {
   defaultTrustOnIngest?: string;
   rerankSearchParts?: boolean;
   maxVectorSpaces?: number;
+  activeSpaceId?: string | null;
   embedding?: MemoryEmbeddingInput;
   reranker?: MemoryRerankerInput;
   summarizer?: MemorySummarizerInput;
@@ -387,6 +407,8 @@ function mergeMemoryConfig(
 
   const nextHfEmbedding = "hfEndpoint" in emb ? trimOpt(emb.hfEndpoint) : prev.embedding.hfEndpoint;
   const nextHfReranker = "hfEndpoint" in rer ? trimOpt(rer.hfEndpoint) : prev.reranker.hfEndpoint;
+  const nextActiveSpaceId =
+    "activeSpaceId" in input ? trimOpt(input.activeSpaceId) : prev.activeSpaceId;
 
   return {
     enabled: asBool(input.enabled, prev.enabled),
@@ -400,6 +422,7 @@ function mergeMemoryConfig(
         : prev.defaultTrustOnIngest,
     rerankSearchParts: asBool(input.rerankSearchParts, prev.rerankSearchParts),
     maxVectorSpaces: clampInt(input.maxVectorSpaces, prev.maxVectorSpaces, 1, 10),
+    ...(nextActiveSpaceId ? { activeSpaceId: nextActiveSpaceId } : {}),
     embedding: {
       provider: EMBEDDING_PROVIDERS.includes(trimOpt(emb.provider) as MemoryEmbeddingProvider)
         ? (trimOpt(emb.provider) as MemoryEmbeddingProvider)
@@ -416,6 +439,9 @@ function mergeMemoryConfig(
         trimOpt(emb.quantization) === "int8" || trimOpt(emb.quantization) === "fp16"
           ? (trimOpt(emb.quantization) as MemoryVectorQuant)
           : prev.embedding.quantization,
+      device: ONNX_DEVICES.includes(trimOpt(emb.device) as MemoryOnnxDevice)
+        ? (trimOpt(emb.device) as MemoryOnnxDevice)
+        : (prev.embedding.device ?? "cpu"),
     },
     reranker: {
       provider: RERANKER_PROVIDERS.includes(trimOpt(rer.provider) as MemoryRerankerProvider)
@@ -426,6 +452,9 @@ function mergeMemoryConfig(
       ...(nextRerankerKey ? { apiKey: nextRerankerKey } : {}),
       ...(nextHfReranker ? { hfEndpoint: nextHfReranker } : {}),
       topK: clampInt(rer.topK, prev.reranker.topK, 4, 50),
+      device: ONNX_DEVICES.includes(trimOpt(rer.device) as MemoryOnnxDevice)
+        ? (trimOpt(rer.device) as MemoryOnnxDevice)
+        : (prev.reranker.device ?? "cpu"),
     },
     summarizer: {
       enabled: asBool(sum.enabled, prev.summarizer.enabled),
@@ -478,6 +507,7 @@ function toClientView(cfg: StoredMemoryConfig, presetsStore = readPresetsFile())
       defaultTrustOnIngest: cfg.defaultTrustOnIngest,
       rerankSearchParts: cfg.rerankSearchParts,
       maxVectorSpaces: cfg.maxVectorSpaces,
+      activeSpaceId: cfg.activeSpaceId ?? "",
       embedding: {
         provider: cfg.embedding.provider,
         modelId: cfg.embedding.modelId,
@@ -487,6 +517,7 @@ function toClientView(cfg: StoredMemoryConfig, presetsStore = readPresetsFile())
         docPrefix: cfg.embedding.docPrefix ?? "",
         hfEndpoint: cfg.embedding.hfEndpoint ?? "",
         quantization: cfg.embedding.quantization,
+        device: cfg.embedding.device ?? "cpu",
         hasApiKey: Boolean(cfg.embedding.apiKey),
         apiKeyPreview: maskKey(cfg.embedding.apiKey),
       },
@@ -496,6 +527,7 @@ function toClientView(cfg: StoredMemoryConfig, presetsStore = readPresetsFile())
         baseUrl: cfg.reranker.baseUrl ?? "",
         hfEndpoint: cfg.reranker.hfEndpoint ?? "",
         topK: cfg.reranker.topK,
+        device: cfg.reranker.device ?? "cpu",
         hasApiKey: Boolean(cfg.reranker.apiKey),
         apiKeyPreview: maskKey(cfg.reranker.apiKey),
       },

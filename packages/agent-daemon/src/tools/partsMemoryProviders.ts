@@ -17,6 +17,7 @@ export interface EmbeddingDriver {
   readonly provider: MemoryEmbeddingProvider;
   detectedDim: number | null;
   lastError: string | null;
+  activeDevice?: string;
   embed(texts: string[], kind: 'query' | 'doc'): Promise<number[][] | null>;
   dispose(): void;
 }
@@ -27,6 +28,7 @@ export interface RerankScore {
 export interface RerankerDriver {
   readonly provider: MemoryRerankerProvider;
   lastError: string | null;
+  activeDevice?: string;
   rerank(
     query: string,
     documents: string[],
@@ -119,29 +121,65 @@ function resolveLocalOnnxLoadOptions(
   cacheDir: string,
   modelId: string,
   role: 'embedding' | 'reranker',
-): { dtype: string; local_files_only?: boolean; config?: Record<string, unknown> } {
+  requestedDevice: string = 'cpu',
+  forceCpu = false,
+): {
+  dtype: string;
+  device: string;
+  local_files_only?: boolean;
+  config?: Record<string, unknown>;
+} {
   const modelDir = path.join(cacheDir, ...modelId.split('/'));
   const onnxDir = path.join(modelDir, 'onnx');
-  const candidates: Array<{ file: string; dtype: string }> = [
-    { file: 'model_q4.onnx', dtype: 'q4' },
-    { file: 'model_q4f16.onnx', dtype: 'q4f16' },
-    { file: 'model_quantized.onnx', dtype: 'q8' },
-    { file: 'model_int8.onnx', dtype: 'int8' },
-    { file: 'model_uint8.onnx', dtype: 'uint8' },
-    { file: 'model_fp16.onnx', dtype: 'fp16' },
-    { file: 'model.onnx', dtype: 'fp32' },
-  ];
+  const normReq = forceCpu ? 'cpu' : String(requestedDevice || 'cpu').toLowerCase();
+  const wantsGpu = normReq === 'dml' || normReq === 'cuda' || normReq === 'coreml';
+  // GPU 加速优先选择 fp16 / fp32 权重，避免 q4/q8 整数反量化算子回退 CPU 拖拽吞吐
+  const candidates: Array<{ file: string; dtype: string; isFloat?: boolean }> = wantsGpu
+    ? [
+        { file: 'model_fp16.onnx', dtype: 'fp16', isFloat: true },
+        { file: 'model.onnx', dtype: 'fp32', isFloat: true },
+        { file: 'model_q4f16.onnx', dtype: 'q4f16' },
+        { file: 'model_q4.onnx', dtype: 'q4' },
+        { file: 'model_quantized.onnx', dtype: 'q8' },
+        { file: 'model_int8.onnx', dtype: 'int8' },
+        { file: 'model_uint8.onnx', dtype: 'uint8' },
+      ]
+    : [
+        { file: 'model_q4.onnx', dtype: 'q4' },
+        { file: 'model_q4f16.onnx', dtype: 'q4f16' },
+        { file: 'model_quantized.onnx', dtype: 'q8' },
+        { file: 'model_int8.onnx', dtype: 'int8' },
+        { file: 'model_uint8.onnx', dtype: 'uint8' },
+        { file: 'model_fp16.onnx', dtype: 'fp16', isFloat: true },
+        { file: 'model.onnx', dtype: 'fp32', isFloat: true },
+      ];
   let matchedDtype: string | null = null;
+  let matchedIsFloat = false;
   for (const c of candidates) {
     if (fs.existsSync(path.join(onnxDir, c.file))) {
       matchedDtype = c.dtype;
+      matchedIsFloat = Boolean(c.isFloat);
       break;
     }
   }
-  const out: { dtype: string; local_files_only?: boolean; config?: Record<string, unknown> } =
-    matchedDtype
-      ? { dtype: matchedDtype, local_files_only: true }
-      : { dtype: role === 'embedding' ? 'q4' : 'q8' };
+  // auto 模式：fp16/fp32 权重在 Win 下自动用 DirectML、macOS 用 CoreML；q4/q8 保持 CPU 最快最稳
+  let effectiveDevice = 'cpu';
+  if (!forceCpu) {
+    if (wantsGpu) {
+      effectiveDevice = normReq;
+    } else if (normReq === 'auto' && matchedIsFloat) {
+      if (process.platform === 'win32') effectiveDevice = 'dml';
+      else if (process.platform === 'darwin') effectiveDevice = 'coreml';
+    }
+  }
+  const out: {
+    dtype: string;
+    device: string;
+    local_files_only?: boolean;
+    config?: Record<string, unknown>;
+  } = matchedDtype
+    ? { dtype: matchedDtype, device: effectiveDevice, local_files_only: true }
+    : { dtype: wantsGpu ? 'fp16' : role === 'embedding' ? 'q4' : 'q8', device: effectiveDevice };
 
   const cfgPath = path.join(modelDir, 'config.json');
   if (fs.existsSync(cfgPath)) {
@@ -268,6 +306,8 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
   readonly provider: MemoryEmbeddingProvider = 'local-onnx';
   detectedDim: number | null = null;
   lastError: string | null = null;
+  activeDevice: string = 'cpu';
+  private forceCpuFallback = false;
   private pipe: Promise<any> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(
@@ -286,8 +326,28 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
       this.pipe = (async () => {
         const mod = await loadTransformers();
         const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir);
-        const loadOpts = resolveLocalOnnxLoadOptions(cacheDir, this.cfg.modelId, 'embedding');
-        return await mod.pipeline('feature-extraction', this.cfg.modelId, loadOpts);
+        const loadOpts = resolveLocalOnnxLoadOptions(
+          cacheDir,
+          this.cfg.modelId,
+          'embedding',
+          this.cfg.device ?? 'cpu',
+          this.forceCpuFallback,
+        );
+        try {
+          const p = await mod.pipeline('feature-extraction', this.cfg.modelId, loadOpts);
+          this.activeDevice = loadOpts.device;
+          return p;
+        } catch (gpuErr) {
+          if (loadOpts.device !== 'cpu') {
+            this.forceCpuFallback = true;
+            this.lastError = `GPU (${loadOpts.device}) 加载失败，已自动回退 CPU: ${formatError(gpuErr)}`;
+            const cpuOpts = resolveLocalOnnxLoadOptions(cacheDir, this.cfg.modelId, 'embedding', 'cpu', true);
+            const p = await mod.pipeline('feature-extraction', this.cfg.modelId, cpuOpts);
+            this.activeDevice = 'cpu';
+            return p;
+          }
+          throw gpuErr;
+        }
       })();
     }
     return this.pipe;
@@ -296,7 +356,7 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
     if (!Array.isArray(texts) || texts.length === 0) return [];
     const prefix = (kind === 'query' ? this.cfg.queryPrefix : this.cfg.docPrefix) ?? '';
     const inputs = texts.map((t) => `${prefix}${t}`);
-    try {
+    const runOnce = async (): Promise<number[][] | null> => {
       const pipe = await this.load();
       const output = await pipe(inputs, { pooling: 'mean', normalize: true });
       const dims: number[] = Array.isArray(output?.dims) ? output.dims : [];
@@ -313,10 +373,28 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
         vectors.push(truncateAndNormalize(raw, this.cfg.dimensions));
       }
       this.detectedDim = vectors[0]?.length ?? null;
-      this.lastError = null;
+      return vectors;
+    };
+    try {
+      const vectors = await runOnce();
+      if (vectors && !this.forceCpuFallback) this.lastError = null;
       this.touchIdle();
       return vectors;
     } catch (err) {
+      if (this.activeDevice !== 'cpu' && !this.forceCpuFallback) {
+        this.forceCpuFallback = true;
+        this.pipe = null;
+        this.lastError = `GPU (${this.activeDevice}) 推理失败，已自动回退 CPU: ${formatError(err)}`;
+        try {
+          const retryVecs = await runOnce();
+          this.touchIdle();
+          return retryVecs;
+        } catch (cpuErr) {
+          this.pipe = null;
+          this.lastError = `本地 Embedding 失败: ${formatError(cpuErr)}`;
+          return null;
+        }
+      }
       this.lastError = `本地 Embedding 失败: ${formatError(err)}`;
       this.pipe = null;
       return null;
@@ -428,6 +506,8 @@ class RerankApiDriver implements RerankerDriver {
 class LocalOnnxRerankerDriver implements RerankerDriver {
   readonly provider: MemoryRerankerProvider = 'local-onnx';
   lastError: string | null = null;
+  activeDevice: string = 'cpu';
+  private forceCpuFallback = false;
   private bundle: Promise<{ tokenizer: any; model: any }> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(
@@ -446,22 +526,44 @@ class LocalOnnxRerankerDriver implements RerankerDriver {
       this.bundle = (async () => {
         const mod = await loadTransformers();
         const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir);
-        const loadOpts = resolveLocalOnnxLoadOptions(cacheDir, this.cfg.modelId, 'reranker');
+        const loadOpts = resolveLocalOnnxLoadOptions(
+          cacheDir,
+          this.cfg.modelId,
+          'reranker',
+          this.cfg.device ?? 'cpu',
+          this.forceCpuFallback,
+        );
         const tokenizer = await mod.AutoTokenizer.from_pretrained(this.cfg.modelId, {
           local_files_only: loadOpts.local_files_only,
         });
-        const model = await mod.AutoModelForSequenceClassification.from_pretrained(
-          this.cfg.modelId,
-          loadOpts,
-        );
-        return { tokenizer, model };
+        try {
+          const model = await mod.AutoModelForSequenceClassification.from_pretrained(
+            this.cfg.modelId,
+            loadOpts,
+          );
+          this.activeDevice = loadOpts.device;
+          return { tokenizer, model };
+        } catch (gpuErr) {
+          if (loadOpts.device !== 'cpu') {
+            this.forceCpuFallback = true;
+            this.lastError = `Reranker GPU (${loadOpts.device}) 加载失败，已自动回退 CPU: ${formatError(gpuErr)}`;
+            const cpuOpts = resolveLocalOnnxLoadOptions(cacheDir, this.cfg.modelId, 'reranker', 'cpu', true);
+            const model = await mod.AutoModelForSequenceClassification.from_pretrained(
+              this.cfg.modelId,
+              cpuOpts,
+            );
+            this.activeDevice = 'cpu';
+            return { tokenizer, model };
+          }
+          throw gpuErr;
+        }
       })();
     }
     return this.bundle;
   }
   async rerank(query: string, documents: string[], topN?: number): Promise<RerankScore[] | null> {
     if (!Array.isArray(documents) || documents.length === 0) return [];
-    try {
+    const runOnce = async (): Promise<RerankScore[] | null> => {
       const { tokenizer, model } = await this.load();
       const queries = documents.map(() => query);
       const inputs = tokenizer(queries, {
@@ -484,10 +586,28 @@ class LocalOnnxRerankerDriver implements RerankerDriver {
         scores.push({ index: i, score: Number(data[idx] ?? 0) });
       }
       scores.sort((a, b) => b.score - a.score);
-      this.lastError = null;
-      this.touchIdle();
       return typeof topN === 'number' && topN > 0 ? scores.slice(0, topN) : scores;
+    };
+    try {
+      const scores = await runOnce();
+      if (scores && !this.forceCpuFallback) this.lastError = null;
+      this.touchIdle();
+      return scores;
     } catch (err) {
+      if (this.activeDevice !== 'cpu' && !this.forceCpuFallback) {
+        this.forceCpuFallback = true;
+        this.bundle = null;
+        this.lastError = `Reranker GPU (${this.activeDevice}) 推理失败，已自动回退 CPU: ${formatError(err)}`;
+        try {
+          const retryScores = await runOnce();
+          this.touchIdle();
+          return retryScores;
+        } catch (cpuErr) {
+          this.bundle = null;
+          this.lastError = `本地 Reranker 失败: ${formatError(cpuErr)}`;
+          return null;
+        }
+      }
       this.lastError = `本地 Reranker 失败: ${formatError(err)}`;
       this.bundle = null;
       return null;

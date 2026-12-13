@@ -10,9 +10,160 @@ import {
   type CircuitYaml,
   type PlanYaml,
 } from '@eda-pi/protocol';
-import { getCachedPartMeta } from './partsService.js';
+import { enqueueCatalogWriteThrough, getCachedPartMeta } from './partsService.js';
 import { getPartsMemoryService } from './partsMemoryService.js';
+import { getLessonSkillStore } from './lessonSkillStore.js';
+import { getSubcircuitStore, type ModuleDomain } from './subcircuitStore.js';
 import { clearToolsConfigCache, readToolsConfig } from './toolsConfig.js';
+
+function inferSubcircuitDomain(title: string, ports: CircuitYaml['ports']): ModuleDomain {
+  const text = `${title} ${(ports ?? []).map((p) => `${p.name} ${p.spec ?? ''}`).join(' ')}`.toLowerCase();
+  if (/ldo|buck|boost|dcdc|dc-dc|电源|稳压|充电|pmic|vbus|vdd|3v3|5v|供电/.test(text)) return 'power';
+  if (/usb|type-c|uart|rs485|can|spi|i2c|eth|rj45|接口|转串口|esd|保护/.test(text)) return 'interface';
+  if (/mcu|stm32|gd32|esp32|rp2040|fpga|最小系统|主控/.test(text)) return 'mcu_min';
+  if (/运放|adc|dac|滤波|模拟|音频|rf|射频|pll|晶振|时钟|tcxo|sdr/.test(text)) return 'analog';
+  if (/电机|驱动|mos|半桥|继电器|led|背光|显示/.test(text)) return 'driver';
+  if (/传感|温湿度|imu|陀螺|气压|电流采样|霍尔|sensor/.test(text)) return 'sensor';
+  return 'other';
+}
+
+function inferRailsAndInterfaces(ports: CircuitYaml['ports']): {
+  input_rails: string[];
+  output_rails: string[];
+  interfaces: string[];
+} {
+  const input_rails: string[] = [];
+  const output_rails: string[] = [];
+  const interfaces = new Set<string>();
+  for (const p of ports ?? []) {
+    const name = p.name.trim();
+    const spec = (p.spec ?? '').trim();
+    const combined = `${name} ${spec}`.toUpperCase();
+    if (p.dir === 'power') {
+      if (/GND|VSS/.test(combined)) continue;
+      if (/VBUS|VIN|VBAT|IN|DC_IN/.test(name.toUpperCase())) input_rails.push(name);
+      else output_rails.push(name);
+    } else {
+      for (const proto of ['USB', 'I2C', 'SPI', 'UART', 'CAN', 'RS485', 'SWD', 'JTAG', 'I2S', 'PWM', 'ADC']) {
+        if (combined.includes(proto)) interfaces.add(proto);
+      }
+    }
+  }
+  return {
+    input_rails: Array.from(new Set(input_rails)),
+    output_rails: Array.from(new Set(output_rails)),
+    interfaces: Array.from(interfaces),
+  };
+}
+
+async function harvestPassedSubcircuits(
+  projectDir: string,
+  scopedTaskId?: string,
+): Promise<Array<{ module_id: string; title: string; created: boolean; deduped: boolean }>> {
+  const modulesRoot = path.join(projectDir, '.eda-agent', 'modules');
+  if (!fsSync.existsSync(modulesRoot)) return [];
+
+  let taskDirs: string[] = [];
+  if (scopedTaskId) {
+    taskDirs = [scopedTaskId];
+  } else {
+    try {
+      const entries = await fs.readdir(modulesRoot, { withFileTypes: true });
+      taskDirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    } catch {
+      return [];
+    }
+  }
+
+  const subStore = getSubcircuitStore();
+  const memSvc = getPartsMemoryService();
+  const harvested: Array<{ module_id: string; title: string; created: boolean; deduped: boolean }> = [];
+
+  for (const dirName of taskDirs) {
+    const circuitPath = path.join(modulesRoot, dirName, 'circuit.yaml');
+    if (!fsSync.existsSync(circuitPath)) continue;
+    try {
+      const yamlText = await fs.readFile(circuitPath, 'utf8');
+      const parsed = parseCircuitYaml(yamlText);
+      const activeComps = parsed.components.filter((c) => !c.dnp);
+      if (activeComps.length < 2) continue;
+
+      const designPath = path.join(modulesRoot, dirName, 'design.md');
+      let summary = parsed.module || dirName;
+      if (fsSync.existsSync(designPath)) {
+        const md = await fs.readFile(designPath, 'utf8');
+        const firstLine = md
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length >= 10 && !l.startsWith('#') && !l.startsWith('|') && !l.startsWith('```'));
+        if (firstLine) summary = `${parsed.module} — ${firstLine.slice(0, 160)}`;
+      }
+
+      const domain = inferSubcircuitDomain(parsed.module, parsed.ports);
+      const { input_rails, output_rails, interfaces } = inferRailsAndInterfaces(parsed.ports);
+      const saved = subStore.upsertModule({
+        title: parsed.module || dirName,
+        domain,
+        summary,
+        key_tradeoffs: (parsed.plan_changes ?? []).join('；').slice(0, 240),
+        input_rails,
+        output_rails,
+        interfaces,
+        blueprint: {
+          ports: parsed.ports.map((p) => ({
+            name: p.name,
+            dir: p.dir === 'inout' ? 'bidir' : p.dir,
+            ...(p.spec ? { spec: p.spec } : {}),
+          })),
+          components: parsed.components.map((c) => ({
+            ref: c.ref,
+            ...(c.part ? { part: c.part } : {}),
+            ...(c.value ? { value: c.value } : {}),
+            ...(c.lcsc ? { lcsc: c.lcsc } : {}),
+            ...(c.eda_device_uuid ? { eda_device_uuid: c.eda_device_uuid } : {}),
+            ...(c.pkg ? { pkg: c.pkg } : {}),
+            ...(c.note ? { note: c.note } : {}),
+            ...(c.dnp ? { dnp: true } : {}),
+          })),
+          nets: parsed.nets,
+          design_notes: parsed.plan_changes ?? [],
+        },
+        trust_level: 'verified',
+        source_type: 'local',
+      });
+
+      memSvc.embedEntityInBackground({
+        entityType: 'module',
+        entityId: saved.module.module_id,
+        partitionKey: saved.module.domain,
+        contentHash: saved.module.content_hash,
+        docText: [
+          saved.module.title,
+          saved.module.domain,
+          saved.module.summary,
+          saved.module.key_tradeoffs,
+          saved.module.input_rails.join(' '),
+          saved.module.output_rails.join(' '),
+          saved.module.interfaces.join(' '),
+          saved.module.core_lcsc_ids.join(' '),
+        ]
+          .filter(Boolean)
+          .join(' | '),
+      });
+
+      harvested.push({
+        module_id: saved.module.module_id,
+        title: saved.module.title,
+        created: saved.created,
+        deduped: saved.dedupedByTopology,
+      });
+    } catch {
+      // 单个模块解析失败不影响其余模块收割与审计交付
+    }
+  }
+
+  return harvested;
+}
 function resolveProjectNameForMemory(projectDir: string): string {
   try {
     const metaPath = path.join(projectDir, '.eda-project.json');
@@ -130,6 +281,28 @@ export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationRe
     if (!Object.prototype.hasOwnProperty.call(circuit.nets, port.name)) {
       warnings.push(`对外端口 ports.${port.name} 未出现在 nets 连接表中`);
     }
+  }
+
+  // 挂载点 ③：经验 Skill 硬锚点校验（料号 + 网名词边界组合；caution 进警告，已核验 blocker 拦截提交除非显式 waiver）
+  try {
+    const rawCircuit = circuit as unknown as { waivers?: Record<string, string> };
+    const lessonHits = getLessonSkillStore().matchCircuitDesign({
+      components: circuit.components
+        .filter((c) => !c.dnp)
+        .map((c) => ({ ref: c.ref, part: c.part ?? c.value, lcsc: c.lcsc })),
+      nets: circuit.nets,
+      waivers: rawCircuit.waivers,
+    });
+    for (const hit of lessonHits) {
+      const msg = `[经验拦截 ${hit.lesson_id}] 命中 ${hit.matched_by}：${hit.pitfall} 建议：${hit.remedy}`;
+      if (hit.effective_severity === 'blocker') {
+        errors.push(`${msg}（若确认当前场景适用，可在 circuit.yaml 添加 waivers.${hit.lesson_id} 说明豁免理由）`);
+      } else {
+        warnings.push(hit.waived ? `${msg}（已豁免: ${hit.waiver_reason}）` : msg);
+      }
+    }
+  } catch {
+    // 经验库异常不阻断常规校验
   }
 
   return {
@@ -290,6 +463,7 @@ export async function submitModuleArtifact(
   validation_errors?: string[];
   memory_ingested?: { count: number; lcsc_ids: string[] };
   memory_promoted?: string[];
+  modules_harvested?: Array<{ module_id: string; title: string; created: boolean; deduped: boolean }>;
   note?: string;
   error?: string;
 }> {
@@ -367,8 +541,11 @@ export async function submitModuleArtifact(
     await fs.writeFile(reportPath, fullContent, 'utf8');
     await fs.writeFile(archivePath, fullContent, 'utf8');
 
-    // Audit pass => promote the parts used by this project/module to `verified`.
+    // Audit pass => promote project parts to `verified` AND auto-harvest passed modules into SubcircuitStore (`verified`).
     let memoryPromoted: string[] | undefined;
+    let modulesHarvested:
+      | Array<{ module_id: string; title: string; created: boolean; deduped: boolean }>
+      | undefined;
     if (verdict === 'pass' || verdict === 'pass_with_warnings') {
       try {
         clearToolsConfigCache();
@@ -384,6 +561,17 @@ export async function submitModuleArtifact(
         // ignore: memory archive is best-effort
       }
     }
+    if (verdict === 'pass') {
+      try {
+        const harvested = await harvestPassedSubcircuits(
+          projectDir,
+          (input.task_id || '').trim() || undefined,
+        );
+        if (harvested.length > 0) modulesHarvested = harvested;
+      } catch {
+        // ignore: subcircuit auto-harvest is best-effort
+      }
+    }
 
     return {
       ok: true,
@@ -395,6 +583,7 @@ export async function submitModuleArtifact(
       archive_path: archivePath.replace(/\\/g, '/'),
       file_sizes: { report_md_chars: fullContent.length },
       ...(memoryPromoted ? { memory_promoted: memoryPromoted } : {}),
+      ...(modulesHarvested ? { modules_harvested: modulesHarvested } : {}),
       note: '审计报告已落盘至 .eda-agent/audit-report.md 并归档。',
     };
   }
@@ -532,6 +721,20 @@ export async function submitModuleArtifact(
       }
     } catch {
       // ignore: memory archive is best-effort
+    }
+
+    // 选型定稿的 BOM 料号同步触发公开参数库 Write-Through 沉淀（不阻塞交付）
+    try {
+      for (const comp of parsedCircuit.components) {
+        if (comp.lcsc) {
+          enqueueCatalogWriteThrough({
+            lcscId: comp.lcsc,
+            package: comp.pkg,
+          });
+        }
+      }
+    } catch {
+      // best-effort
     }
 
     return {

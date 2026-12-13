@@ -1,312 +1,115 @@
-# 立创参数库与选型检索 — 实施计划
+# 硬件选型参数库、选型雷达与三域知识库 — 统一实施计划
 
-> 状态：方案已收敛，待执行
-> 起因：现有 `partsMemoryService` 的混合 RAG（FTS5 + 向量 + RRF + rerank）在选型链路上没有位置；
-> 真正需要的是「立创官方参数的结构化库 + SQL 过滤」。
+> 状态：方案已定稿并进入分阶段实施（v2 统一版）
+> 定位：以「激活 LLM 注意力 + 结构化确定性筛选 + 精读手册终审」为第一性原理，统一单颗器件参数库、物料系列向量库、子电路模组 RAG 库与经验 Skill RAG 库。
 
-## 一、目标（一句话）
+## 一、总体架构：4 个逻辑库 × 3 个物理 SQLite + 1 个 Skill 目录
 
-**选型走结构化参数库（SQL 数值过滤 + 排序），手册走 RAG，两者不互相掺。**
-
-- 选型：`WHERE family='ldo' AND vout=3.3 AND dropout_mv<=200 ORDER BY psrr_db DESC` → 直接给出候选型号
-- 手册：读过的 PDF 结论带出处留档（`{lcsc_id, 参数, 值, 页码, 原文}`），下次不重读
-
-不做的：用向量检索器件参数（数值是偏序关系，向量表达不了）；用向量做品类定位（`catalogCode` 精确匹配是 100%）。
-
-## 二、已确认事实（全部实测，勿再重复验证）
-
-### 2.1 官方数据链路（3/3 通，无需密钥、无需签名、不绕 ACL）
-
-```bash
-# ① 立创编号 → 商品 ID（两条路，先用 a）
-# a) wmsc（稳，实测 25/25 命中，几乎不限流）
-GET https://wmsc.lcsc.com/ftps/wm/product/detail?productCode=<C编号>
-    Header: Referer: https://www.lcsc.com/
-    → result.productId  = itemId （与 b 返回的值一致）
-# b) easyeda（兜底，突发会 403 限流）
-GET https://easyeda.com/api/products/<C编号>/components
-    Header: Referer: https://easyeda.com/
-    → result.szlcsc.id  = itemId （例：C39833137 → 41565350）
-
-# ② 商品 ID → 商品页 SSR 数据（页面是预渲染的，参数整块写在 HTML 里）
-GET https://item.szlcsc.com/<itemId>.html
-    Header: Referer: https://www.szlcsc.com/
-    → <script id="__NEXT_DATA__" type="application/json" crossorigin="anonymous">{...}
-      JSON: .props.pageProps.webData
-```
-
-`webData` 结构：
-
-| 字段 | 内容 |
-|---|---|
-| `paramList[]` | `parameterName` / `parameterCode` / `parameterValue` / `parameterDetailValue` |
-| `productRecord` | `productModel` / `productName` / `stockNumber` / `productArrange` / `productWeight` / **`remark`（人话描述，厂商简介，长文不截断）** |
-| `currentCatalog` | `catalogName`(中文) / `catalogNameEn` / `catalogId` / `catalogCode` / `groupProductCount` |
-| `brandVO` | 品牌（中文名/英文名） |
-| `pdfFileDetailVO` | `fileUrl`（半截路径）+ `urlSign`（签名串），拼 `https://atta.szlcsc.com` + `fileUrl` + `urlSign` 实测 200 / application/pdf |
-
-注意：`__NEXT_DATA__` 的 `<script>` 标签带 `crossorigin="anonymous"`，正则必须写成 `<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>`。
-
-### 2.1b 限流实测（决定采集节奏，踩过两次封禁）
-
-| 目标 | 实测 |
-|---|---|
-| `easyeda.com/api/products/...` | **最脆**：并发 5 路约 20 次后 403；串行 700ms 间隔跑到第 19 颗也 403。冷却约 **4 分钟**才恢复。403 时带不带 Referer 都一样 |
-| `wmsc.lcsc.com/ftps/wm/product/detail` | 25/25 连发无封，250ms 间隔稳定 |
-| `item.szlcsc.com/<id>.html` | 25/25 连发 **全部 200**，响应 30~40ms，页面 126~156KB |
-| 冷启动 | 进程内**首次**连某个域名会慢 3~11s（同一 URL 重跑 28ms），属连接建立开销，不是某颗料的问题 |
-
-结论：**itemId 恒定 → 必须落库缓存**。缓存后每颗料只剩一次 item 页请求，容易限流的 easyeda 完全不在热路径上。
-
-### 2.2 参数编码（稳定 ID，优于中英文键名）
-
-| parameterCode | parameterName | 示例值 |
+| 物理载体 | 承载逻辑库 | 职责与特性 |
 |---|---|---|
-| `param_13309_nt` | 压差 | `480mV@(500mA)` |
-| `param_13312_nt` | 电源纹波抑制比(PSRR) | `92dB@(10kHz)` |
-| `param_13313` | 噪声 | `8.5uVrms` |
-| `param_13310_n` | 静态电流(Iq) | `22uA` |
-| `param_13306_s` | 输出电压 | `5V` |
-| `param_13311_n` | 输出电流 | `500mA` |
-| `param_13305_n` | 工作电压 | `20V` |
-| `param_13317_st` | 工作温度 | `-40℃~+150℃@(TJ)` |
+| **`lcsc-catalog.db`**（公开参数库） | **库 1：单颗器件参数库**<br>**库 2 元信息：系列/族表** | 公开官方立创参数底座，可安全重采/分发，绝不掺杂用户私有资产 |
+| **`parts-memory.db`**（私有知识库，复用现主库） | **库 1 私有层**（`parts_memory` + `lcsc_datasheet_facts`）<br>**库 3：模组 RAG 库**（`subcircuit_modules`）<br>**库 4 统计/FTS 索引** | 永久沉淀资产，与公开库按 `lcsc_id` 联查（`LEFT JOIN` 叠加 `verified / blacklisted / pins / notes`） |
+| **`parts-vectors.db`**（统一向量缓存，复用现向量库） | **库 2**（`part_series`）+ **库 3**（`module`）+ **库 4**（`lesson`） | **纯派生缓存**，按 `entity_type` 隔离；换 Embedding 模型随时一键重建 |
+| **`lessons/*.md`**（经验 Skill 源文件目录） | **库 4：经验 Skill RAG 库** | 极简 YAML Frontmatter + 人话 Markdown，Agent 自动草拟维护，人类可读可改，绝不要求工程师手维护 SQL |
 
-**`输入数/输出数`**（信号开关类）：`8/2` = 8 入 2 出 = 2 组 4:1；`4/8` = 4 入 8 出 = 4 组 2:1。
-语义一致，都是「输入数/输出数」，**不是顺序不统一**（此前误判过，已纠正）。
+### 核心第一性原理（4 条铁律）
 
-### 2.3 品类编码（层级，可前缀枚举）
+1. **选型雷达 ≠ 严苛等价类**：LLM 本身权重里已有大量芯片知识，只是受限于立创关键词搜索的隧道视野（搜 `74CBTLV3257D` 只回 `3257`，搜 `RT9013-33GB` 只回 `RT9013`）。系统只需在返回精确命中的同时，附上 **5–8 条分槽选型雷达 + 相对锚点的关键参数差异**，激活 LLM 注意力；最终拍板与引脚核验永远交给 PDF 手册。
+2. **品类强分类（`catalog_code` 一级硬隔离）**：`RT9013` 是 LDO（`011501`），`9013` 往往是 BJT 三极管（`010503`）。一切系列归属、前缀扩搜、SQL 参数近邻与向量召回，**第一刀必锁 `catalog_code`**，严禁跨品类混并或串搜。
+3. **硬数值走 SQL、软语义走向量、三者各归其位**：
+   - 数值/区间/耐压/封装/基础库 → **100% 结构化 SQL**（统一 SI 基准单位 + `value_min / value_max` + 多工况点 + `unknown` 显式计数）；
+   - 同系列兄弟（如 `RT9013 → RT9078 / RT9058`、`74CBTLV3257 → 74CBTLV3253`）→ 官方 `系列` 属性 / `catalog_code + 宽前缀` + `batchSearchDevices` 一跳扩搜；
+   - 跨命名体系语义（如 `CH340 ↔ CP2102 ↔ FT232`）、子电路模块、跨器件避坑经验 → 复用现有双库 **FTS5 + 懒加载 ONNX 向量 + Reranker（阈值闸门，不达标注 0 条）**。
+4. **零人工维护 SQL**：
+   - **库 1 / 库 2**：广度优先重采冷启动 + 每次 `search_parts` 成功后按 `lcsc_id` 主键自动 **Write-Through 去重沉淀** + 自动派生新系列向量；
+   - **库 3（模组）**：本地 Audit `pass` 自动收割 + 开源工程由人手动分好干净功能页 `.eprj3`、Agent 辅助解析体检打标录入；
+   - **库 4（经验 Skill）**：90% 器件坑/模块坑就地挂在库 1 / 库 3，库 4 只存 ~10% 跨器件通用禁忌；100% 由 Agent 在对话纠偏 / Audit `fail→pass` 修复 / 精读 PDF 时草拟，人类只需一键确认或直接改 `.md`。
 
-| catalogCode | catalogName | groupProductCount |
-|---|---|---|
-| `01` | 电容/电阻/电感 | — |
-| `0102` | 电容 | — |
-| `010201` | 贴片电容(MLCC) | 547453 |
-| `011501` | 线性稳压器(LDO) | 65451 |
-| `013209` | 信号开关/编解码器/多路复用器 | 5425 |
+---
 
-英文品类名对不上搜索（`Chip Resistors` / `TVS Diodes` / `Crystal Oscillators` 在 jlcsearch 搜 0 条），**品类一律用 catalogCode**。
+## 二、已确认数据源事实（实测 + JLCEDA Pro 4.1.128 核实）
 
-### 2.4 三个数据源的优劣（已实测）
+### 2.1 三层采集与发现分工
 
-| 源 | 参数 | 键名 | 覆盖 | 结论 |
-|---|---|---|---|---|
-| `item.szlcsc.com` SSR | 12 项，含 PSRR/压差/噪声/RAM | 中文 + parameterCode | 全 | **主源** |
-| `cart.jlcpcb.com/.../getComponentDetail` | `attributes` 12 项，含 PSRR/压差/噪声 | 英文 | LDO 抽样 97~100% | 备用源 |
-| `wmsc.lcsc.com/.../detail` | 9 项粗参数 | 中文 | 缺 PSRR/压差/噪声 | **不该当主源** |
-| `jlcsearch.tscircuit.com` | `description` 值串（无键名） | 无 | 索引残缺 | 只用于发现料号 |
-
-jlcsearch 具体缺陷：
-- 无分页参数，单次最多 500 条
-- 索引残缺：`GM12071ARDZ` 搜 0 条（官方有 C39833137/C39833138）
-- `q=0402` 裸数字返回 0，需加引号 `"0402"`
-- `is_basic=1` 参数有效，但全量只有 **131 颗**（与 `componentLibraryType=base` 抽样 20/20 一致）
-
-### 2.5 立创基础库 = 131 颗
-
-不是两千级别。131 颗里六成是阻容（Ceramic Capacitors 28 + Chip Resistor 51）。
-基础库基本不含 LDO / MCU / 接口芯片——凡是要挑性能的，全在扩展库。
-
-### 2.6 现有代码的四层挡板（同一个模式：好数据排在参数串后面）
-
-`packages/agent-daemon/src/tools/partsService.ts`：
-
-1. **调用层** `fetchLcscDetail()`：`wmsc` 成功即 return，`jlcpcb` 只在 wmsc 失败时兜底 → 全参数源永不启用
-2. **合并层** `mergePartDetailRecords()`：`paramVOList` 只在 primary 为空时才用 secondary → 名为 merge，实为 coalesce（填空）；`hasWmsc`/`hasJlcpcb` 标记写了但用不上
-3. **消费层** `maxParams = compactMode ? 4 : 8`：9 项砍到 8，batch 砍到 4
-4. **描述层** `extractCompactSummary()`：优先级 `productIntroEn || productDescEn || seedDesc`，而 `productIntroEn` 永远是非空参数串 → EDA/厂商的人话描述永不启用；且截断 140 字符
-5. **缓存层** `DETAIL_CACHE_TTL_MS = 30 * 60 * 1000`：缺参数的版本被固化 30 分钟
-
-共同病根：**用「存在即胜出」判定，不问内容完整性。** 主源恰好是永远非空的那个。
-
-### 2.7 其他已确认事实
-
-- `plan.yaml` **无 schema 校验**，`power_rails` 在 `packages/protocol/src` 和 `packages/agent-daemon/src` **零引用**；电源树只活在 `plan.md` 的人读表格里
-- EDA 侧只有 `lib_Device.search` / `getByLcscIds` / `get`，**没有参数筛选 API**
-- `so.szlcsc.com/globalSearch/query` 有 ACL（`403 非法ACL-URL请求`），加 Referer / POST 均无效 → 不要走
-- MRO / 机械商城有 WAF（`acw_sc__v2`），按合规原则不绕
-
-## 三、分阶段任务
-
-### 阶段 0：封官方链路 —— ✅ 已完成
-
-产物 `packages/agent-daemon/src/tools/lcscOfficial.ts`（+ 离线测试 `test/lcsc-official.test.mjs`，8/8 通过）：
-
-```ts
-fetchOfficialPart(code, opts?): Promise<LcscOfficialPart | null>   // 拿不到返 null，从不抛
-fetchOfficialPartWithDiag(code, opts?)                             // 带 error 原因，采集用
-resolveItemId(code, opts?)                                         // wmsc 优先 → easyeda 兜底
-// 另有 parseItemId / parseWmscProductId / parseWebData / extractAttrs / buildDatasheetUrl / normalizeLcscId
-// opts.itemId 可直接传缓存值，跳过解析步骤
-```
-
-`LcscOfficialPart` 字段：`lcscId / itemId / catalogCode / catalogName / catalogNameEn / productModel / productName / description / stock / brand / attrs[{code,name,value}] / datasheetUrl / fetchedAt`。
-
-实测验收（20 颗跨 8 个品类，串行）：
-
-| 项 | 结果 |
-|---|---|
-| 通率 | **20/20**（连跑两轮都是 20/20） |
-| 单颗耗时 | median **366~373ms**，多数 300~700ms；唯一例外是进程内首连 3~11s |
-| `C39833137` 三项关键参数 | `param_13309_nt=480mV@(500mA)`、`param_13312_nt=92dB@(10kHz)`、`param_13313=8.5uVrms` **逐字命中** |
-| 参数条数 | 12 项全进（`extractAttrs` 不截断），`C725932` 排针 15 项 |
-| `remark` 人话描述 | 拿到（GM12071 的 CMOS/低压差那段），未截断 |
-| 规格书 | 25 颗里 24 颗有 PDF 直链，`C2653268` 官方页本身没挂 PDF |
-| torture test 素材 | `C2653268 = SN74CB3Q3253PWR`，`输入数/输出数=8/2`、`工作电压=2.3V~3.6V`、`tpd=0.18ns@3.3V,50pF` |
-
-顺手摸到的品类参数密度（影响阶段 2/4 的预期）：
-
-- MLCC 只有 4 项：`param_10951_n`容值 / `param_10952_s`精度 / `param_10953_n`额定电压 / `param_10954`温度系数。
-  → 第 4 题（0402 100nF 16V X7R）够用，靠这 4 项就能全筛。
-- 贴片电阻 7 项：阻值 / 精度 / 功率 / 工作电压 / 温度系数 / 工作温度 / 电阻类型。
-- LDO 12 项：含 PSRR / 压差 / 噪声 / Iq / 功能特性 / 工作温度。
-- 信号开关 8 项：含 `输入数/输出数`、`传播延迟(tpd)`、`静态电流`、`系列`。
-
-### 阶段 1：修三层挡板（让参数真能进库）
-
-改 `partsService.ts`：
-1. `fetchLcscDetail` 改为并行调 `[official, jlcpcb, wmsc]`，`Promise.allSettled`，合并时取参数条数最多的那份，**不是"存在即返回"**
-2. `mergePartDetailRecords` 的 `paramVOList` 改成按 `parameterCode`/名称去重后的**并集**
-3. `maxParams` 改为按品类白名单保留关键项（LDO 必留 PSRR / 压差 / 噪声 / Iq / 输出电流），不按个数砍
-4. `extractCompactSummary` 优先级改为 `seedDesc || productDescEn || productIntroEn`，描述单独存字段，不塞 140 字 `summary`
-5. 缓存元数据加 `paramCount`；`paramCount` 低于品类期望值时，命中缓存也要补拉
-
-**验收**：`C39833137` 入库后，库里的参数必须含 PSRR / 压差 / 噪声三项；补一条测试锁住"12 项必须全进"。
-
-### 阶段 2：建库（表结构）
-
-```sql
-CREATE TABLE lcsc_parts (
-  lcsc_id TEXT PRIMARY KEY,
-  item_id INTEGER,
-  catalog_code TEXT NOT NULL,
-  catalog_name TEXT, catalog_name_en TEXT,
-  family TEXT,                       -- 由 catalog_code 映射，见下
-  model TEXT, name TEXT, brand TEXT,
-  stock INTEGER,                      -- 快照，带 fetched_at
-  datasheet_url TEXT,
-  fetched_at INTEGER NOT NULL,
-  source TEXT
-);
-CREATE INDEX idx_parts_catalog ON lcsc_parts(catalog_code);
-CREATE INDEX idx_parts_family  ON lcsc_parts(family);
-
-CREATE TABLE lcsc_attrs (
-  lcsc_id TEXT NOT NULL,
-  param_code TEXT NOT NULL,           -- parameterCode，稳定 ID
-  param_name TEXT NOT NULL,           -- 中文键名，仅展示
-  value_text TEXT NOT NULL,           -- 原始值，如 480mV@(500mA)
-  value_num REAL,                     -- 归一化数值，如 480
-  value_unit TEXT,                    -- mV
-  cond_text TEXT,                     -- 测试条件，如 500mA / 10kHz
-  PRIMARY KEY (lcsc_id, param_code)
-);
-CREATE INDEX idx_attrs_code_num ON lcsc_attrs(param_code, value_num);
-
-CREATE TABLE lcsc_families (
-  catalog_code TEXT PRIMARY KEY,
-  family TEXT NOT NULL,
-  expected_params TEXT                -- JSON 数组：该族必须有的 paramCode
-);
-```
-
-设计要点：
-- **`value_num` + `value_unit` + `cond_text` 三者必须同时存在**。`480mV@(500mA)` 拆成 `480 / mV / 500mA`；PSRR 带频率条件。**只存数值不带条件，`120mV@(100mA)` 和 `220mV@(200mA)` 就没法比。**
-- `NULL` 必须与「不达标」区分开：SQL 里写 `value_num IS NOT NULL AND value_num <= 200`，且单独返回 unknown 计数。
-- 不用 EAV 的 `attr` 字符串做 join 键，用 `param_code`（稳定）。
-
-### 阶段 3：采集
-
-顺序：
-1. **基础库 131 颗全量**（`jlcsearch ?is_basic=1` 或 EDA 本地库）
-2. **优选库 500 颗**（`is_preferred=1`，打满上限）
-3. **扩展库按品类补**：LDO / MLCC / 电阻 / 二极管族 / MOSFET / MCU / 接口 / 晶振，每类按 `stock` 降序 50~100 颗
-4. **合计约 1500 颗**，`fetchOfficialPart` 逐颗采；`item_id` 落 `lcsc_parts` 后重跑只走 item 页
-
-采集节奏（见 2.1b 实测，别用并发 5 硬撞）：
-- `itemId` 解析走 wmsc（`resolveItemId`），不碰 easyeda；解析出的 `item_id` 立刻落库，重跑直接 `{ itemId }` 传入
-- item 页实测 25 连发无限流，可用**并发 3 + 每颗间隔 200ms**；总耗时估算：1500 × 400ms ÷ 3 ≈ **4 分钟**
-- 一旦出现 `HTTP 403`（只可能来自 easyeda 兜底路径）→ 整批退避 5 分钟再续，别重试放大
-- `fetchOfficialPartWithDiag` 的 `error` 必须落日志，用来区分「网络」/「这颗不存在」/「页面结构变了」
-
-采样原则：`is_basic` > `is_preferred` > `stock` 降序，同时覆盖主流封装（0402/0603/0805/SOT-23/SOD-123/QFP/QFN）。
-
-**验收**：库里 ≥ 1400 颗；每颗参数条数 ≥ 4；随机抽 20 颗人工核对型号/封装/关键参数，错误 0。
-
-#### 首次实测（1000 颗，并发 8，已完成）
-
-| 项 | 结果 |
-|---|---|
-| 通率 | **989/1000**（272s，3.67/s，峰值 4.84/s） |
-| 参数 | 累计 9419 条，平均 **9.5 条/颗**，峰值 16 条 |
-| 品类 | **69 个** catalogCode（电阻 113 / MCU 90 / LED 67 / LDO 57 / TVS 56 / EEPROM 52 / MLCC 51 …） |
-| 规格书 | 891/989 有 PDF 直链；有描述 902/989 |
-| 落盘 | `tmp/lcsc-harvest/parts.jsonl`（`tmp/` 已被 gitignore） |
-
-LDO 族关键参数覆盖（57 颗）：输出V / 输出I / 工作V 100%，Iq 96%，压差 93%，**PSRR 84%，噪声只有 60%**。
-→ 噪声阈值 60% 的料是 "unknown"，SQL 必须 `value_num IS NOT NULL AND value_num <= X`，不能把 unknown 当不达标。
-
-失败与空洞的真相（逐颗复查过）：
-
-- **11 颗失败 = WAF 挑战页**（`<textarea id="renderData">var arg1=…`，23KB 假页面，HTTP 200）。集中在 XT60/XT30 航模插头等老页面，**稳定复现、重试 3 次仍失败，不是限流**。wmsc 对这些有 2~3 条粗参数（颜色/类型/接口形态）+ PDF，可兜底。
-- **10 颗 `paramList` 真的是空数组**（TPS2546 功率电子开关、部分 LED/光耦）。wmsc 也是 0 条 → 真空洞，参数只在手册里。
-- 两处合计 21 颗，占 2.1%，是「数据源没有」而不是「我们没取到」。
-
-### 阶段 4：试验（5 题定生死）
-
-| # | 需求 | 预期 | 考什么 |
+| 层级 | 主源 | 备用/兜底 | 负责字段与能力 |
 |---|---|---|---|
-| 1 | 3.3V LDO，压差 < 200mV，Iq < 100uA | ME6211 系列 / GM12071 | 数值过滤 |
-| 2 | 3.3V，4:1 双通道 FET 总线开关 | **C2653268 (SN74CB3Q3253)** | `输入数/输出数=8/2` 的解析 |
-| 3 | 5V 进 3.3V 出，噪声 < 20uVrms | GM12071（8.5uVrms） | 单位归一化 |
-| 4 | 0402 100nF 16V 以上 X7R | 基础库 MLCC | 被动件五元组 |
-| 5 | 5V 双向 TVS，SOT-23 | 某颗 ESD 阵列 | 跨品类通用性 |
+| **发现层（Discovery）** | **EDA 客户端 `lib_Device.batchSearchDevices`**（v4.1.103+ 官方内置，实查 4.1.128 支持） | `lib_Device.search` / `jlcsearch` / `easyeda` HTTP | 一次最多 **100 词批量搜**、每词 `offset 0~1000` 真分页、`basic`/`基础` 原生过滤、内置单位归一化、一步返回 `Supplier Part` + `symbol` + `footprint` 真伪校验；同一次 RPC 可顺手带一跳兄弟扩搜（如 `["RT9013-33GB", "RT90"]`、`["74CBTLV3257D", "74CBTLV"]`） |
+| **实时商业层** | `wmsc.lcsc.com/ftps/wm/product/detail` | `cart.jlcpcb.com/.../getComponentDetail` | 一次拿到 `itemId (productId)` + 实时库存 + 阶梯价 + SMT `smtLabel`（基础/优选/扩展库），250ms 间隔稳定 |
+| **官方全参层（Parametric Truth）** | `item.szlcsc.com/<itemId>.html` SSR (`__NEXT_DATA__`) | `jlcpcb`（仅 1% WAF 挑战页时兜底） | 全量 12~15 项 `paramList`（带稳定 `parameterCode`）+ `productRecord.encapsulationModel`（封装）+ `remark`（人话概述）+ `<h2>商品特性</h2>` 列表 + PDF 签名直链 |
 
-判定：**top5 里有没有那颗该有的**。没有就分三种原因查——缺字段 / 缺料 / 阈值写错，修法完全不同。
+### 2.2 实测踩坑红线（不可重犯）
 
-第 2 题是 torture test（此前把 3257 误判成 4:1 双通道，翻过车）。
+1. **必须提取 `productRecord.encapsulationModel`**：`paramList` 里没有封装（989 颗实测 0/989），封装在 `productRecord.encapsulationModel`。
+2. **83 个 `param_code` 混用多单位、14% 为范围值、存在多工况点**：
+   - 如 `param_13309_nt`（压差）同时有 `1.3V@(1A)`、`240mV@(50mA)`、`160mV@(100mA)；320mV@(200mA)`、`6mV@(1mA)`；`param_13313`（噪声）同时有 `10uVrms` 和 `0.003%Vout`。
+   - 必须按物理量纲归一化到统一 SI 基准单位，拆成 `value_min / value_max` + 多工况行 `(lcsc_id, param_code, point_idx)` + 结构化 `cond_num / cond_unit`，且区分不同量纲（`Vrms` vs `%Vout`）。
+3. **跨品类 `param_code` 碎片化**：96 个同名参数跨品类对应不同编码（如 `工作温度` 62 个 code、`静态电流` 16 个），需 `canonical_key` 语义映射字典。
+4. **识别 WAF 挑战页**：约 1% 页面返回 HTTP 200 但正文为 `<textarea id="renderData">var arg1=…`（无 `__NEXT_DATA__`），稳定复现、重试无用，需显式识别并回退 `wmsc / jlcpcb`。
+5. **广度优先采集，杜绝头重脚轻**：禁止拿 `"LDO"` / `"0402"` 这类泛词去盲抓（曾塞入 448 颗零参数排针、18 颗重复 `1N4148`、0 颗 `RT90*`、0 颗 `74CBTLV3253`）。主动件用主流系列前缀池 + 单子型号配额上限；被动件用基础库/优选库 + 封装×E12/E24 规格矩阵。
+6. **严禁对 `easyeda.com/api/products/.../components` 并发轰炸**：仅在 `wmsc` 拿不到 `itemId` 时兜底；缓存 `item_id` 后彻底移除热路径。
+7. **绝不绕过 ACL / WAF**：不抓 `so.szlcsc.com` 与 MRO 机械商城。
 
-### 阶段 5（可选）：接回 Agent
+---
 
-- `search_parts_memory` 的实现从"混合 RAG"换成"查 `lcsc_parts` + SQL 过滤"，**工具签名不变**（`query` / `package` / `basic_only` / `verified_only`），Agent 侧零改动
-- 观察 1~2 个月，确认没人要语义检索，再删 `@huggingface/transformers` 那条 ONNX 链路（embedding / reranker / summarizer / RRF）
-- **先停投不删**：删代码是拿工期赌，没必要
+## 三、四个逻辑库核心设计
 
-### 阶段 6（可选）：`plan.yaml` 加电源约束
+### 库 1：单颗器件参数库（`lcsc-catalog.db` + 私有 `lcsc_datasheet_facts`）
 
-```yaml
-power_rails:
-  - name: VDD_3V3
-    output: 3.3V
-    current_budget_ma: 500
-    source: VBUS_5V
-    constraints:
-      dropout_budget_mv: 300
-      noise_budget_uvrms: 100
-      psrr_min_db: 60
-```
+- **`lcsc_parts`**：`lcsc_id PK`、`item_id`、`catalog_code NOT NULL`、`catalog_name`、`catalog_name_en`、`model`、`normalized_model`、`brand`、`brand_prefix`、`official_series`、`sub_series`、`series_id`、`package`、`library_type`、`stock`、`unit_price`、`description`、`feature_bullets_json`、`datasheet_url`、`param_count`、`source`、`fetched_at`。
+- **`lcsc_attrs`**：`(lcsc_id, param_code, point_idx) PK`、`param_name`、`canonical_key`、`value_text`、`value_min`、`value_max`、`canonical_unit`、`raw_unit`、`cond_text`、`cond_num`、`cond_unit`；索引 `(canonical_key, value_min, value_max)` 与 `(param_code, value_min, value_max)`。
+- **`lcsc_datasheet_facts`**（私有库）：`fact_id PK`、`lcsc_id`、`canonical_key`、`param_name`、`value_text`、`value_min`、`value_max`、`canonical_unit`、`cond_text`、`caveat`、`page_ref`、`quote`、`verified_at`。
+- **Write-Through 自动养库**：`search_parts` 每次成功返回后，按 `lcsc_id` 主键自动去重 upsert 进 `lcsc-catalog.db`；本地缺失完整参数的 C 编号入低并发（并发 2）后台补拉队列，不阻塞主返回。
 
-`power_rails` 目前在 protocol/daemon 里零引用，加字段前要先定 schema。
+### 库 2：物料系列向量库与 5–8 条分槽选型雷达
 
-## 四、已知陷阱（踩过的坑）
+- **品类强隔离 + 按系列去重**：`lcsc_series` 以 `catalog_code|sub_series` 为粒度（被动件 `0101*/0102*/0103*/0126*` 不进系列向量库），只嵌「品类名 + 系列名 + 商品概述 + 商品特性 + 官方 `功能特性` 标签」，不嵌纯数值串。
+- **5–8 条分槽雷达（`getRelatedRadar`，强锁 `catalog_code`）**：
+  - **槽位 A（2–3 坑，同系列兄弟）**：同 `catalog_code` + 同官方 `系列`（如 `74CBTLV` → `74CBTLV3253`）或同 `brand_prefix`（如 `RT90` → `RT9078 / RT9058`），按 `sub_series` 去重；
+  - **槽位 B（2–3 坑，跨厂参数近邻 / 帕累托角点）**：同 `catalog_code` 锁核心定型锚点（LDO 锁 `vout`；电容锁 `容值+封装` 且 `耐压>=锚点`；电阻锁 `阻值+封装`；电感锁 `感值+封装`；MOS 锁极性；TVS 锁极性+相近 `Vrwm`），排除同前缀，选基础库/高库存代表 + 性能角点（低噪 / 低 Iq / 低压差 / 高耐压）；
+  - **槽位 C（1–2 坑，同品类语义近邻）**：FTS5 / 向量召回跨命名体系兄弟（如 `CH340 ↔ CP2102 ↔ FT232`）；
+  - 空槽自动让渡；每条附 **`diff_vs_anchor`**（同 `param_code` 逐项相减，隐藏相同项，客观展示 `参数名: 邻居值 (锚点: 锚点值)`）。
 
-1. **不要用 jlcsearch 判"有没有这颗料"**。它索引残缺，`GM12071ARDZ` 在官方有（C39833137/C39833138），它搜 0 条。
-2. **不要用 `q=品类英文名` 搜品类**。`Chip Resistors` / `TVS Diodes` / `Crystal Oscillators` 全 0 条。用 `catalogCode` 或官方 SSR 里的 `currentCatalog`。
-3. **不要把 `Number of lines` / `通道数` 直接当语义用**。要看中文键名 `输入数/输出数`，或 `parameterCode`。
-4. **不要只读 `erpComponentName` 就断言"这颗料没有描述"**。它是短名/参数串；描述在商品页 SSR 的 `productName` 或厂商简介里。
-5. **不要用"我的接口查不到"等同于"数据不存在"**。这个错误在本项目里犯过四次（PSRR 缺失、GM12071 搜不到、国产料无描述、基础库 2000 颗），全部被数据推翻。
-6. **不要给数值建向量索引**。文本 embedding 对数值没有序关系，`240mV` 和 `1.3V` 的向量距离不表示大小。向量库都是"向量召回 + 标量过滤"两条腿。
-7. **`describe` / `productIntroEn` 是值串，不能当描述嵌**。两条同品类料的 Jaccard 相似度 0.409，共享的 9 个 token 全是温度/电压/品类名/ROHS；决定拓扑的 `4/8` vs `8/2` 分词后直接消失。拿自然语言需求去查这个字段，重叠 0/8。
-8. **看见 200 不等于拿到页面**。约 1% 的商品页返回 23KB 的 WAF 挑战页（`<textarea id="renderData">var arg1=…`），没有 `__NEXT_DATA__`。它**稳定复现、重试无用**，只能换源（wmsc / jlcpcb）兜底，别当限流去退避。
-9. **参数条数为 0 是真的 0**，不是解析丢字段。`paramList: []` 的料（功率电子开关、部分 LED/光耦）参数只写在手册里，这类料只能走手册链路。
+### 库 3：子电路模组 RAG 库（`subcircuit_modules`）
+
+- **三层结构**：L1 语义索引 + L2 模板化蓝图（`U$1/R$1/C$1`，被动件附规格元组，`topology_hash` 锁核心 IC + 端口 + 连接拓扑 + `output_rails` 而忽略阻容厂商 `lcsc_id`）+ L3 相对布局骨架（`(dx, dy, rotation, mirror)`，不存死导线）。
+- **出库实例化（`instantiate_module`）**：分配不冲突百位段 + 强制并发实时验库存/价格/UUID；**联动库 1/2**：被动件缺货从库 1 推荐基础库同规格替身，核心 IC 缺货返回 5–8 条选型雷达。
+- **人机协作录入**：Audit `pass` 自动收割；开源工程由人手动拆好干净功能页 `.eprj3`，Agent 辅助解析、电气体检、起草摘要与取舍，人工确认入库。
+
+### 库 4：经验 Skill RAG 库（`lessons/*.md` + 内存编译规则 + 向量）
+
+- **瘦身定位**：单料坑挂库 1（`parts_memory.notes` / `lcsc_datasheet_facts`），单模块坑挂库 3（`key_tradeoffs`）；库 4 仅收 ~10% 跨器件通用禁忌。
+- **Agent 主导维护**：对话纠偏 / Audit `fail→pass` Diff / 精读 PDF 暗坑 自动草拟 Markdown Skill 卡，人类仅做一键确认或直接编辑 `.md`。
+- **4 处 chokepoint 被动拦截 + 4 条安全栓**：
+  1. `subsession/route.ts`（派发任务书语义召回 + Reranker 阈值闸，关闭时退化为仅硬锚点/结构匹配）；
+  2. `partsService.ts`（`search_parts` 返回候选 `< 0.5ms` 内存硬锚点附带 `pitfall_warning`）；
+  3. `workflowService.ts`（`validateCircuitDesign` 校验料号+网名，`caution` 进警告，仅 `verified/board_proven` 的 `blocker` 才拦截且支持显式 `waiver` 豁免）；
+  4. `edaAuditTidyService.ts`（`auditSchematic` 输出 ≤ 3 条针对性 `lesson_checklist`）；
+  - 网名采用词边界正则匹配；按 `injected_count / adopted_count` 长期低采纳自动标 `stale` 降权。
+
+---
+
+## 四、分阶段实施清单
+
+- **阶段 0（域 1 地基 + 工具链升级）**：
+  - 升级 `lcscOfficial.ts`（封装 + WAF 识别 + 商品特性）；
+  - 新建 `lcscParamParser.ts` + `lcscCatalogStore.ts`（`lcsc-catalog.db` + 归一化 SQL 查询 + 5–8 条差异雷达 + `lcsc_datasheet_facts`）；
+  - 升级 `partsService.ts`（`batchSearchDevices` 优先 + 修四层挡板 + Write-Through 去重养库 + 附带雷达与避坑提示）；
+  - 广度优先重采脚本 `scripts/harvest-lcsc-catalog.mjs`；
+  - 清理 `yaml-contracts/SKILL.md` 过时 `canvas_region`。
+- **阶段 1（域 2 + 域 3 最小闭环 + 工具流全打通）**：
+  - 扩展 `parts-vectors.db` 支持多实体 `entity_embeddings`；
+  - 新建 `subcircuitStore.ts`（L1/L2/L3 存储、拓扑去重、`instantiate_module` 含缺货联动域 1）；
+  - 新建 `lessonSkillStore.ts`（`lessons/*.md` 读写、内存硬锚点编译、4 条安全栓、预置首批经典避坑 Skill）；
+  - 接入 `server.ts` API、4 处 chokepoint 挂载、`eda-tools/index.ts` 新工具、`pinion-ui/lib/pi/roles.ts` 白名单及 `selection.md / orchestrator.md / lcsc-datasheet-review/SKILL.md` 工具调用流程。
+- **阶段 2（后续迭代打磨）**：
+  - Pinion UI 拖入手动分页 `.eprj3` 辅助录入面板 + 首批 20~30 开源 Seed Pack；
+  - L3 相对布局骨架复原 + `.kicad_sch` 解析器 + 经验库老化清理面板。
 
 ## 五、明确不做
 
-- 不做向量检索选型（数值靠 SQL）
-- 不抓 `so.szlcsc.com`（ACL）与 MRO/机械商城（WAF，合规不绕）
-- 不为几百个 `catalogName` 各建一套宽表（用 `family` 映射 + `lcsc_attrs`）
-- 不一次性铺全品类（先三族：阻容 / LDO / 二极管，再按需扩）
-
-## 六、参考
-
-- 官方商品页 SSR 的用法来源：`https://www.beihong.wang/posts/lcsc-part-params-without-api-key`
-- 嘉立创开放平台（正式 API，需签名，仅在下单/权威库存时用）：`https://open.jlc.com/`
+- 不再维护脆弱的 5 行全品类 `family_key` 碰撞正则；
+- 不对被动件建向量索引、不用向量比较数值大小；
+- 不在未达 Reranker 阈值时强塞 Top-K；
+- 不缓存静态库存/价格作为最终下单依据（实例化与锁定必实时重验）；
+- 不要求硬件工程师手动维护 SQL 或对百页 PDF 盲目切片 RAG；
+- 不抓 `so.szlcsc.com`（ACL）与 MRO/机械商城（WAF）。

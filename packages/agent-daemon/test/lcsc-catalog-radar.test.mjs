@@ -1,0 +1,406 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  extractSeriesMetadata,
+  parseOfficialAttr,
+  parseQuantity,
+} from '../dist/tools/lcscParamParser.js';
+import { LcscCatalogStore } from '../dist/tools/lcscCatalogStore.js';
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makePart(overrides) {
+  return {
+    lcscId: 'C100001',
+    itemId: 100001,
+    catalogCode: '011501',
+    catalogName: '线性稳压器(LDO)',
+    catalogNameEn: 'LDO',
+    productModel: 'RT9013-33GB',
+    productName: 'RT9013-33GB',
+    package: 'SOT-23-5',
+    description: 'CMOS 低压差线性稳压器，500mA 输出',
+    featureBullets: ['低静态电流', '高纹波抑制比'],
+    stock: 10000,
+    brand: 'Richtek',
+    attrs: [],
+    datasheetUrl: 'https://atta.szlcsc.com/test.pdf',
+    fetchedAt: Date.now(),
+    ...overrides,
+  };
+}
+
+test('SI unit normalization prevents 1.3V from matching <= 200mV and separates %Vout vs Vrms', () => {
+  const dpVolt = parseOfficialAttr({ code: 'param_13309_nt', name: '压差', value: '1.3V@(1A)' })[0];
+  const dpMv = parseOfficialAttr({ code: 'param_13309_nt', name: '压差', value: '180mV@(200mA)' })[0];
+  assert.equal(dpVolt.canonicalUnit, 'V');
+  assert.equal(dpMv.canonicalUnit, 'V');
+  assert.ok(dpVolt.valueMin > 1.29 && dpVolt.valueMin < 1.31);
+  assert.ok(dpMv.valueMin > 0.179 && dpMv.valueMin < 0.181);
+  assert.equal(dpVolt.condNum, 1);
+  assert.equal(dpMv.condNum, 0.2);
+
+  // 多工况点拆分
+  const multiDp = parseOfficialAttr({
+    code: 'param_13309_nt',
+    name: '压差',
+    value: '160mV@(100mA)；320mV@(200mA)',
+  });
+  assert.equal(multiDp.length, 2);
+  assert.equal(multiDp[0].condText, '100mA');
+  assert.equal(multiDp[1].condText, '200mA');
+
+  // 噪声量纲隔离（uVrms vs %Vout）
+  const nRms = parseOfficialAttr({ code: 'param_13313', name: '噪声', value: '8.5uVrms' })[0];
+  const nPct = parseOfficialAttr({ code: 'param_13313', name: '噪声', value: '0.003%Vout' })[0];
+  assert.equal(nRms.canonicalUnit, 'Vrms');
+  assert.equal(nPct.canonicalUnit, '%Vout');
+
+  // 区间值 & 拓扑比值 8/2
+  const rng = parseQuantity('2.3V~3.6V', 'vin');
+  assert.deepEqual({ min: rng.min, max: rng.max, unit: rng.canonicalUnit }, { min: 2.3, max: 3.6, unit: 'V' });
+  const ratio = parseOfficialAttr({ code: 'param_15050_s', name: '输入数/输出数', value: '8/2' })[0];
+  assert.equal(ratio.canonicalUnit, 'in/out');
+  assert.equal(ratio.valueMin, 8);
+  assert.equal(ratio.valueMax, 2);
+});
+
+test('extractSeriesMetadata isolates RT9013 LDO vs 9013 BJT and keeps ME6211 / XC6206 / LD1117 intact', () => {
+  const ldoRt9013 = extractSeriesMetadata('011501', 'RT9013-33GB');
+  const ldoRt9078 = extractSeriesMetadata('011501', 'RT9078-33GJ5');
+  const bjt9013 = extractSeriesMetadata('010503', 'S9013');
+  assert.equal(ldoRt9013.brandPrefix, 'RT90');
+  assert.equal(ldoRt9078.brandPrefix, 'RT90');
+  assert.notEqual(ldoRt9013.seriesId, bjt9013.seriesId);
+  assert.ok(ldoRt9013.seriesId.startsWith('011501|'));
+  assert.ok(bjt9013.seriesId.startsWith('010503|'));
+
+  // 回归修复旧正则炸碎 LDO 的坑
+  assert.equal(extractSeriesMetadata('011501', 'ME6211C28M5G-N').subSeries, 'ME6211');
+  assert.equal(extractSeriesMetadata('011501', 'ME6211C33M5G-N').subSeries, 'ME6211');
+  assert.equal(extractSeriesMetadata('011501', 'XC6206P332MR-G').subSeries, 'XC6206');
+  assert.equal(extractSeriesMetadata('011501', 'XC6206P182MR').subSeries, 'XC6206');
+  assert.equal(extractSeriesMetadata('011501', 'LD1117S33TR').subSeries, '1117');
+  assert.equal(extractSeriesMetadata('011501', 'AMS1117-3.3').subSeries, '1117');
+
+  // Nexperia 卷带尾缀 ,215 剥离后 BAV99 与 BAV70 绝不误并
+  assert.equal(extractSeriesMetadata('010409', 'BAV99,215').subSeries, 'BAV99');
+  assert.equal(extractSeriesMetadata('010409', 'BAV70,215').subSeries, 'BAV70');
+
+  // 被动件不进系列向量库
+  assert.equal(extractSeriesMetadata('010201', 'CL05B104KO5NNNC').isPassive, true);
+  assert.equal(extractSeriesMetadata('010106', 'RC0402FR-07100KL').isPassive, true);
+});
+
+test('LcscCatalogStore SQL filtering passes 5 benchmark queries & radar activates RT9078/RT9058/74CBTLV3253/basic MLCC without cross-catalog leak', () => {
+  const dir = makeTmpDir('lcsc-cat-');
+  const store = new LcscCatalogStore({ memoryDir: dir });
+  try {
+    // 1. LDOs (011501) + BJT 9013 (010503) 强隔离干扰项
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C47773',
+        productModel: 'RT9013-33GB',
+        package: 'SOT-23-5',
+        stock: 50000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '5.5V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '500mA' },
+          { code: 'param_13309_nt', name: '压差', value: '250mV@(500mA)' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '25uA' },
+          { code: 'param_13312_nt', name: '电源纹波抑制比(PSRR)', value: '70dB@(1kHz)' },
+        ],
+      }),
+      { library_type: 'extended' },
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C180820',
+        productModel: 'RT9078-33GJ5',
+        package: 'SOT-23-5',
+        stock: 20000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '5.5V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '300mA' },
+          { code: 'param_13309_nt', name: '压差', value: '190mV@(300mA)' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '2uA' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C531390',
+        productModel: 'RT9058-33GX',
+        package: 'SOT-89-3',
+        stock: 12000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '36V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '100mA' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '2uA' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C82942',
+        productModel: 'ME6211C33M5G-N',
+        brand: 'Microne',
+        package: 'SOT-23-5',
+        stock: 300000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '6V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '500mA' },
+          { code: 'param_13309_nt', name: '压差', value: '160mV@(100mA)' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '40uA' },
+          { code: 'param_13312_nt', name: '电源纹波抑制比(PSRR)', value: '60dB@(1kHz)' },
+        ],
+      }),
+      { library_type: 'basic' },
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C39833138',
+        productModel: 'GM12071ARDZ-3.3-R7',
+        brand: 'GONGMOSEMI',
+        package: 'SOP-8',
+        stock: 5000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '20V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '500mA' },
+          { code: 'param_13309_nt', name: '压差', value: '190mV@(500mA)' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '22uA' },
+          { code: 'param_13312_nt', name: '电源纹波抑制比(PSRR)', value: '92dB@(10kHz)' },
+          { code: 'param_13313', name: '噪声', value: '8.5uVrms' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C6067465',
+        productModel: 'AMS1117-3.3',
+        brand: 'AMS',
+        package: 'SOT-223',
+        stock: 900000,
+        attrs: [
+          { code: 'param_13305_n', name: '工作电压', value: '15V' },
+          { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+          { code: 'param_13311_n', name: '输出电流', value: '1A' },
+          { code: 'param_13309_nt', name: '压差', value: '1.3V@(1A)' },
+          { code: 'param_13310_n', name: '静态电流(Iq)', value: '3mA' },
+          { code: 'param_13313', name: '噪声', value: '0.003%Vout' },
+        ],
+      }),
+    );
+    // 干扰项：010503 BJT 9013，绝不能串进 RT9013 雷达
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C2146',
+        catalogCode: '010503',
+        catalogName: '三极管(BJT)',
+        productModel: 'S9013',
+        package: 'SOT-23',
+        stock: 800000,
+        attrs: [{ code: 'param_bjt_vceo', name: '额定电压', value: '25V' }],
+      }),
+    );
+
+    // 2. 信号开关 013209：74CBTLV3257D vs 74CBTLV3253PW,118
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C546449',
+        catalogCode: '013209',
+        catalogName: '信号开关/编解码器/多路复用器',
+        productModel: '74CBTLV3257BQ,115',
+        package: 'DHVQFN-16',
+        stock: 40000,
+        attrs: [
+          { code: 'param_14180_s', name: '工作电压', value: '2.3V~3.6V' },
+          { code: 'param_15050_s', name: '输入数/输出数', value: '4/8' },
+          { code: 'param_34561', name: '系列', value: '74CBTLV' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C2653268',
+        catalogCode: '013209',
+        catalogName: '信号开关/编解码器/多路复用器',
+        productModel: '74CBTLV3253PW,118',
+        package: 'TSSOP-16',
+        stock: 25000,
+        attrs: [
+          { code: 'param_14180_s', name: '工作电压', value: '2.3V~3.6V' },
+          { code: 'param_15050_s', name: '输入数/输出数', value: '8/2' },
+          { code: 'param_34561', name: '系列', value: '74CBTLV' },
+        ],
+      }),
+    );
+
+    // 3. MLCC 010201（16V vs 50V 基础库 vs 6.3V 不可向下推）
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C5137468',
+        catalogCode: '010201',
+        catalogName: '贴片电容(MLCC)',
+        productModel: 'FCC0402B104K160AT',
+        package: '0402',
+        stock: 50000,
+        attrs: [
+          { code: 'param_10951_n', name: '容值', value: '100nF' },
+          { code: 'param_10953_n', name: '额定电压', value: '16V' },
+          { code: 'param_10954', name: '温度系数', value: 'X7R' },
+        ],
+      }),
+      { library_type: 'extended' },
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C1525',
+        catalogCode: '010201',
+        catalogName: '贴片电容(MLCC)',
+        productModel: 'CL05B104KO5NNNC',
+        package: '0402',
+        stock: 9999999,
+        attrs: [
+          { code: 'param_10951_n', name: '容值', value: '100nF' },
+          { code: 'param_10953_n', name: '额定电压', value: '50V' },
+          { code: 'param_10954', name: '温度系数', value: 'X7R' },
+        ],
+      }),
+      { library_type: 'basic' },
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C999900',
+        catalogCode: '010201',
+        catalogName: '贴片电容(MLCC)',
+        productModel: 'CAP0402_6V3',
+        package: '0402',
+        stock: 999999,
+        attrs: [
+          { code: 'param_10951_n', name: '容值', value: '100nF' },
+          { code: 'param_10953_n', name: '额定电压', value: '6.3V' },
+          { code: 'param_10954', name: '温度系数', value: 'X7R' },
+        ],
+      }),
+      { library_type: 'basic' },
+    );
+
+    // 4. TVS 010525
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C85364',
+        catalogCode: '010525',
+        catalogName: '静电和浪涌保护(TVS/ESD)',
+        productModel: 'PESD5V0S2BT,215',
+        package: 'SOT-23',
+        stock: 150000,
+        attrs: [
+          { code: 'param_19066', name: '极性', value: '双向' },
+          { code: 'param_13427_nt', name: '反向工作电压(Vrwm)', value: '5V' },
+        ],
+      }),
+    );
+
+    // 题 1：3.3V LDO，压差 < 200mV，Iq < 100uA → AMS1117(1.3V / 3mA) 必须被过滤掉！
+    const q1 = store.queryCatalog({
+      catalog: 'ldo',
+      filters: [
+        { param: 'vout', op: 'covers', value: '3.3V' },
+        { param: 'dropout', op: '<', value: '200mV' },
+        { param: 'iq', op: '<', value: '100uA' },
+      ],
+      sort_by: 'psrr',
+      sort_dir: 'desc',
+    });
+    const q1Ids = q1.results.map((r) => r.lcsc_id);
+    assert.ok(q1Ids.includes('C82942'));
+    assert.ok(q1Ids.includes('C39833138'));
+    assert.equal(q1Ids.includes('C6067465'), false, '1.3V dropout must NEVER match < 200mV');
+    assert.ok(q1.unknown_counts.dropout >= 1, 'RT9058 missing dropout must be reported in unknown_counts');
+
+    // 题 2：3.3V 4:1 双通道总线开关（输入/输出 = 8/2）
+    const q2 = store.queryCatalog({
+      catalog: 'switch',
+      filters: [
+        { param: 'vin', op: 'covers', value: '3.3V' },
+        { param: 'io_ratio', op: '=', value: '8/2' },
+      ],
+    });
+    assert.deepEqual(q2.results.map((r) => r.lcsc_id), ['C2653268']);
+
+    // 题 3：噪声 < 20uVrms → 命中 GM12071 (8.5uVrms)，且 AMS1117 (0.003%Vout) 不会因量纲不同误命中
+    const q3 = store.queryCatalog({
+      catalog: 'ldo',
+      filters: [
+        { param: 'vout', op: 'covers', value: '3.3V' },
+        { param: 'noise', op: '<', value: '20uVrms' },
+      ],
+    });
+    assert.deepEqual(q3.results.map((r) => r.lcsc_id), ['C39833138']);
+
+    // 题 4：0402 100nF >=16V X7R 基础库
+    const q4 = store.queryCatalog({
+      catalog: 'mlcc',
+      package: '0402',
+      basic_only: true,
+      filters: [
+        { param: 'capacitance', op: '=', value: '100nF' },
+        { param: 'voltage_rating', op: '>=', value: '16V' },
+        { param: 'temp_coeff', op: '=', value: 'X7R' },
+      ],
+    });
+    assert.deepEqual(q4.results.map((r) => r.lcsc_id), ['C1525']);
+
+    // 题 5：5V 双向 TVS SOT-23
+    const q5 = store.queryCatalog({
+      catalog: 'tvs',
+      package: 'SOT-23',
+      filters: [
+        { param: 'polarity', op: '=', value: '双向' },
+        { param: 'vrwm', op: '=', value: '5V' },
+      ],
+    });
+    assert.deepEqual(q5.results.map((r) => r.lcsc_id), ['C85364']);
+
+    // 雷达验证 1：RT9013-33GB 看到 RT9078、RT9058、ME6211、GM12071，但绝不看到 BJT S9013
+    const rtRadar = store.getRelatedRadar('C47773', { limit: 6 });
+    const rtRadarIds = rtRadar.map((x) => x.lcsc_id);
+    assert.ok(rtRadarIds.includes('C180820'), 'RT9078 sibling should appear');
+    assert.ok(rtRadarIds.includes('C531390'), 'RT9058 sibling should appear');
+    assert.ok(rtRadarIds.includes('C82942'), 'ME6211 mainstream competitor should appear');
+    assert.ok(rtRadarIds.includes('C39833138'), 'GM12071 low-noise pareto should appear');
+    assert.equal(rtRadarIds.includes('C2146'), false, 'BJT S9013 must NEVER leak into LDO radar');
+    assert.ok(
+      rtRadar.find((x) => x.lcsc_id === 'C531390').diff_vs_anchor.some((d) => d.includes('36V')),
+      'diff_vs_anchor should highlight Vin 36V vs 5.5V',
+    );
+
+    // 雷达验证 2：74CBTLV3257D 看到 74CBTLV3253PW,118 且明确标出 8/2 (锚点: 4/8)
+    const swRadar = store.getRelatedRadar('C546449', { limit: 6 });
+    assert.equal(swRadar.length, 1);
+    assert.equal(swRadar[0].lcsc_id, 'C2653268');
+    assert.ok(swRadar[0].diff_vs_anchor.some((d) => d.includes('8/2') && d.includes('4/8')));
+
+    // 雷达验证 3：0402 100nF 16V 看到 50V 基础库 C1525，绝不推荐降压的 6.3V 电容
+    const capRadar = store.getRelatedRadar('C5137468', { limit: 6 });
+    assert.deepEqual(capRadar.map((x) => x.lcsc_id), ['C1525']);
+
+    // C 编号主键去重验证（重复 upsert 不产生第二条）
+    store.upsertOfficialPart(makePart({ lcscId: 'C47773', stock: 88888 }));
+    assert.equal(store.getPart('C47773').stock, 88888);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

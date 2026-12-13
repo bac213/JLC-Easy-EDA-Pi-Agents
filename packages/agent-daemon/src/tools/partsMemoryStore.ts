@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import {
   resolvePiHomeDir,
@@ -100,6 +101,8 @@ export interface EmbeddingSpaceInfo {
   dim: number;
   quant: string;
   vectors: number;
+  entity_vectors?: number;
+  series_vectors?: number;
   last_used_at: number;
   created_at: number;
 }
@@ -115,7 +118,26 @@ export interface PartsMemoryStats {
   blacklisted: number;
   spaces: EmbeddingSpaceInfo[];
   activeSpaceId?: string;
+  configuredSpaceId?: string;
   missingVectorsForActiveSpace?: number;
+  seriesRefsCount?: number;
+  catalogDbPath?: string;
+  catalogDbBytes?: number;
+  catalogPartsCount?: number;
+  catalogSeriesCount?: number;
+  missingCatalogSeriesForActiveSpace?: number;
+  catalogReindexJob?: {
+    status: 'idle' | 'running' | 'done' | 'error';
+    spaceId?: string;
+    total: number;
+    done: number;
+    embedded: number;
+    skipped: number;
+    startedAt?: number;
+    finishedAt?: number;
+    elapsedMs?: number;
+    error?: string;
+  };
 }
 export function normalizeLcscId(raw: string): string {
   const trimmed = String(raw ?? '').trim().toUpperCase();
@@ -584,6 +606,23 @@ CREATE INDEX IF NOT EXISTS idx_parts_trust ON parts_memory(trust_level);
 CREATE INDEX IF NOT EXISTS idx_parts_pkg ON parts_memory(pkg);
 CREATE INDEX IF NOT EXISTS idx_parts_library ON parts_memory(library_type);
 CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(lcsc_id UNINDEXED, search_text, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS lcsc_datasheet_facts (
+  fact_id TEXT PRIMARY KEY,
+  lcsc_id TEXT NOT NULL,
+  canonical_key TEXT NOT NULL DEFAULT '',
+  param_name TEXT NOT NULL DEFAULT '',
+  value_text TEXT NOT NULL DEFAULT '',
+  value_min REAL,
+  value_max REAL,
+  canonical_unit TEXT NOT NULL DEFAULT '',
+  cond_text TEXT NOT NULL DEFAULT '',
+  caveat TEXT NOT NULL DEFAULT '',
+  page_ref TEXT NOT NULL DEFAULT '',
+  quote TEXT NOT NULL DEFAULT '',
+  verified_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_datasheet_facts_lcsc ON lcsc_datasheet_facts(lcsc_id);
+CREATE INDEX IF NOT EXISTS idx_datasheet_facts_canon ON lcsc_datasheet_facts(canonical_key);
 `;
 const VECTOR_SCHEMA = `
 CREATE TABLE IF NOT EXISTS embedding_spaces (
@@ -607,7 +646,54 @@ CREATE TABLE IF NOT EXISTS part_embeddings (
   PRIMARY KEY (lcsc_id, space_id)
 );
 CREATE INDEX IF NOT EXISTS idx_part_embeddings_space ON part_embeddings(space_id);
+CREATE TABLE IF NOT EXISTS entity_embeddings (
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  partition_key TEXT NOT NULL DEFAULT '',
+  space_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  quant TEXT NOT NULL,
+  scale REAL NOT NULL DEFAULT 1.0,
+  vec_blob BLOB NOT NULL,
+  content_hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (entity_type, entity_id, space_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_embeddings_lookup ON entity_embeddings(entity_type, space_id, partition_key);
+CREATE TABLE IF NOT EXISTS series_vector_refs (
+  series_id TEXT PRIMARY KEY,
+  catalog_code TEXT NOT NULL,
+  catalog_name TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL,
+  rep_lcsc_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_series_vector_refs_cat ON series_vector_refs(catalog_code);
+CREATE INDEX IF NOT EXISTS idx_series_vector_refs_catname ON series_vector_refs(catalog_name);
 `;
+
+export interface SeriesVectorRef {
+  series_id: string;
+  catalog_code: string;
+  catalog_name: string;
+  display_name: string;
+  rep_lcsc_id: string;
+}
+
+function resolveDefaultVectorSeedPath(memoryDir: string, explicitDir: boolean): string | null {
+  const localSeed = path.join(memoryDir, 'parts-vectors-seed.db');
+  if (fs.existsSync(localSeed)) return localSeed;
+  if (!explicitDir) {
+    try {
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const assetSeed = path.resolve(here, '..', '..', '..', 'agent-assets', 'memory', 'parts-vectors-seed.db');
+      if (fs.existsSync(assetSeed)) return assetSeed;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
 function fileSizeWithSidecars(filePath: string): number {
   let total = 0;
   for (const suffix of ['', '-wal', '-shm']) {
@@ -626,7 +712,8 @@ export class PartsMemoryStore {
   private core: DatabaseSync;
   private vectors: DatabaseSync;
   private closed = false;
-  constructor(options: { memoryDir?: string } = {}) {
+  constructor(options: { memoryDir?: string; seedVectorPath?: string; seedVectors?: boolean } = {}) {
+    const explicitDir = Boolean(options.memoryDir);
     this.memoryDir = options.memoryDir ?? path.join(resolvePiHomeDir(), 'memory');
     fs.mkdirSync(this.memoryDir, { recursive: true });
     this.coreDbPath = path.join(this.memoryDir, 'parts-memory.db');
@@ -639,6 +726,89 @@ export class PartsMemoryStore {
     }
     this.core.exec(CORE_SCHEMA);
     this.vectors.exec(VECTOR_SCHEMA);
+
+    if (options.seedVectors !== false) {
+      const seedPath =
+        options.seedVectorPath ?? resolveDefaultVectorSeedPath(this.memoryDir, explicitDir);
+      if (seedPath && fs.existsSync(seedPath) && path.resolve(seedPath) !== path.resolve(this.vectorDbPath)) {
+        this.importSeedVectorsIfMissing(seedPath);
+      }
+    }
+  }
+
+  /**
+   * 启动时按需从轻量种子向量库（parts-vectors-seed.db，仅含不可逆向量 + series 名称/C 编号指针）
+   * 增量导入缺失的 part_series 向量（支持老用户库在种子升级时自动增量吸收新系列），
+   * 全程 INSERT OR IGNORE，绝不覆盖用户已有的私有 part_embeddings 或自定义空间向量。
+   */
+  importSeedVectorsIfMissing(seedDbPath: string): { importedVectors: number; importedRefs: number } {
+    this.assertOpen();
+    const existingRefs = Number(
+      (this.vectors.prepare('SELECT COUNT(*) AS c FROM series_vector_refs').get() as { c?: number })?.c ?? 0,
+    );
+
+    const escaped = seedDbPath.replace(/'/g, "''");
+    try {
+      this.vectors.exec(`ATTACH DATABASE '${escaped}' AS seed_vec`);
+      try {
+        const seedRefs = Number(
+          (this.vectors.prepare('SELECT COUNT(*) AS c FROM seed_vec.series_vector_refs').get() as { c?: number })?.c ?? 0,
+        );
+        if (seedRefs === 0) return { importedVectors: 0, importedRefs: 0 };
+        // 若本地已有全部种子指针且已有相同数量以上，检查是否还缺任意一条（极速索引查询）
+        if (existingRefs >= seedRefs) {
+          const missingAny = this.vectors
+            .prepare(
+              `SELECT 1 AS m FROM seed_vec.series_vector_refs s
+               WHERE NOT EXISTS (SELECT 1 FROM series_vector_refs l WHERE l.series_id = s.series_id)
+               LIMIT 1`,
+            )
+            .get();
+          if (!missingAny) return { importedVectors: 0, importedRefs: 0 };
+        }
+        this.vectors.exec('BEGIN');
+        this.vectors.exec(
+          `INSERT OR IGNORE INTO embedding_spaces (space_id, provider, model_id, dim, quant, last_used_at, created_at)
+           SELECT space_id, provider, model_id, dim, quant, last_used_at, created_at FROM seed_vec.embedding_spaces`,
+        );
+        const vecRes = this.vectors
+          .prepare(
+            `INSERT OR IGNORE INTO entity_embeddings
+             (entity_type, entity_id, partition_key, space_id, dim, quant, scale, vec_blob, content_hash, updated_at)
+             SELECT entity_type, entity_id, partition_key, space_id, dim, quant, scale, vec_blob, content_hash, updated_at
+             FROM seed_vec.entity_embeddings`,
+          )
+          .run();
+        const refRes = this.vectors
+          .prepare(
+            `INSERT OR IGNORE INTO series_vector_refs
+             (series_id, catalog_code, catalog_name, display_name, rep_lcsc_id, updated_at)
+             SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id, updated_at
+             FROM seed_vec.series_vector_refs`,
+          )
+          .run();
+        this.vectors.exec('COMMIT');
+        return {
+          importedVectors: Number(vecRes.changes ?? 0),
+          importedRefs: Number(refRes.changes ?? 0),
+        };
+      } catch (err) {
+        try {
+          this.vectors.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      } finally {
+        try {
+          this.vectors.exec('DETACH DATABASE seed_vec');
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      return { importedVectors: 0, importedRefs: 0 };
+    }
   }
   private assertOpen(): void {
     if (this.closed) throw new Error('PartsMemoryStore is closed');
@@ -1051,7 +1221,9 @@ export class PartsMemoryStore {
     const rows = this.vectors
       .prepare(
         `SELECT s.space_id, s.provider, s.model_id, s.dim, s.quant, s.last_used_at, s.created_at,
-                (SELECT COUNT(*) FROM part_embeddings e WHERE e.space_id = s.space_id) AS vectors
+                (SELECT COUNT(*) FROM part_embeddings e WHERE e.space_id = s.space_id) AS part_vectors,
+                (SELECT COUNT(*) FROM entity_embeddings ee WHERE ee.space_id = s.space_id) AS entity_vectors,
+                (SELECT COUNT(*) FROM entity_embeddings es WHERE es.space_id = s.space_id AND es.entity_type = 'part_series') AS series_vectors
          FROM embedding_spaces s
          ORDER BY s.last_used_at DESC`,
       )
@@ -1062,7 +1234,9 @@ export class PartsMemoryStore {
       model_id: String(row.model_id ?? ''),
       dim: Number(row.dim ?? 0),
       quant: String(row.quant ?? 'fp16'),
-      vectors: Number(row.vectors ?? 0),
+      vectors: Number(row.part_vectors ?? 0),
+      entity_vectors: Number(row.entity_vectors ?? 0),
+      series_vectors: Number(row.series_vectors ?? 0),
       last_used_at: Number(row.last_used_at ?? 0),
       created_at: Number(row.created_at ?? 0),
     }));
@@ -1103,6 +1277,7 @@ export class PartsMemoryStore {
     for (const space of spaces) {
       if (kept.has(space.space_id)) continue;
       this.vectors.prepare('DELETE FROM part_embeddings WHERE space_id = ?').run(space.space_id);
+      this.vectors.prepare('DELETE FROM entity_embeddings WHERE space_id = ?').run(space.space_id);
       this.vectors.prepare('DELETE FROM embedding_spaces WHERE space_id = ?').run(space.space_id);
       removed.push(space.space_id);
     }
@@ -1181,6 +1356,9 @@ export class PartsMemoryStore {
     }
     const coreDbBytes = fileSizeWithSidecars(this.coreDbPath);
     const vectorDbBytes = fileSizeWithSidecars(this.vectorDbPath);
+    const seriesRefsCount = Number(
+      (this.vectors.prepare('SELECT COUNT(*) AS n FROM series_vector_refs').get() as { n?: number })?.n ?? 0,
+    );
     const stats: PartsMemoryStats = {
       memoryDir: this.memoryDir,
       coreDbPath: this.coreDbPath,
@@ -1192,6 +1370,7 @@ export class PartsMemoryStore {
       byTrust,
       blacklisted: Number(blackRow?.n ?? 0),
       spaces: this.listSpaces(),
+      seriesRefsCount,
     };
     if (activeSpaceId) {
       stats.activeSpaceId = activeSpaceId;
@@ -1219,6 +1398,483 @@ export class PartsMemoryStore {
     };
     return { core: read(this.core), vectors: read(this.vectors) };
   }
+  /** 记录精读 PDF 核验出的参数结论或单料暗坑（带页码与原文出处，下次不重读）。 */
+  recordDatasheetFact(input: {
+    lcsc_id: string;
+    canonical_key?: string;
+    param_name: string;
+    value_text: string;
+    value_min?: number | null;
+    value_max?: number | null;
+    canonical_unit?: string;
+    cond_text?: string;
+    caveat?: string;
+    page_ref: string;
+    quote: string;
+  }): { fact_id: string; lcsc_id: string } {
+    this.assertOpen();
+    const lcscId = normalizeLcscId(input.lcsc_id);
+    if (!LCSC_ID_RE.test(lcscId)) {
+      throw new Error(`Invalid lcsc_id: ${input.lcsc_id}`);
+    }
+    const keySeed = `${lcscId}|${input.canonical_key ?? ''}|${input.param_name}|${input.cond_text ?? ''}|${input.page_ref}`;
+    const factId = `df_${crypto.createHash('sha1').update(keySeed).digest('hex').slice(0, 14)}`;
+    this.core
+      .prepare(
+        `INSERT INTO lcsc_datasheet_facts (
+          fact_id, lcsc_id, canonical_key, param_name, value_text,
+          value_min, value_max, canonical_unit, cond_text, caveat,
+          page_ref, quote, verified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(fact_id) DO UPDATE SET
+          value_text = excluded.value_text,
+          value_min = excluded.value_min,
+          value_max = excluded.value_max,
+          canonical_unit = excluded.canonical_unit,
+          caveat = excluded.caveat,
+          quote = excluded.quote,
+          verified_at = excluded.verified_at`,
+      )
+      .run(
+        factId,
+        lcscId,
+        (input.canonical_key ?? '').trim(),
+        input.param_name.trim(),
+        input.value_text.trim(),
+        input.value_min ?? null,
+        input.value_max ?? null,
+        (input.canonical_unit ?? '').trim(),
+        (input.cond_text ?? '').trim(),
+        (input.caveat ?? '').trim(),
+        input.page_ref.trim(),
+        input.quote.trim().slice(0, 600),
+        Date.now(),
+      );
+    return { fact_id: factId, lcsc_id: lcscId };
+  }
+
+  listDatasheetFacts(lcscId: string): Array<{
+    fact_id: string;
+    lcsc_id: string;
+    canonical_key: string;
+    param_name: string;
+    value_text: string;
+    value_min: number | null;
+    value_max: number | null;
+    canonical_unit: string;
+    cond_text: string;
+    caveat: string;
+    page_ref: string;
+    quote: string;
+    verified_at: number;
+  }> {
+    this.assertOpen();
+    const id = normalizeLcscId(lcscId);
+    const rows = this.core
+      .prepare('SELECT * FROM lcsc_datasheet_facts WHERE lcsc_id = ? ORDER BY verified_at DESC')
+      .all(id) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      fact_id: String(r.fact_id),
+      lcsc_id: String(r.lcsc_id),
+      canonical_key: String(r.canonical_key ?? ''),
+      param_name: String(r.param_name ?? ''),
+      value_text: String(r.value_text ?? ''),
+      value_min: r.value_min === null || r.value_min === undefined ? null : Number(r.value_min),
+      value_max: r.value_max === null || r.value_max === undefined ? null : Number(r.value_max),
+      canonical_unit: String(r.canonical_unit ?? ''),
+      cond_text: String(r.cond_text ?? ''),
+      caveat: String(r.caveat ?? ''),
+      page_ref: String(r.page_ref ?? ''),
+      quote: String(r.quote ?? ''),
+      verified_at: Number(r.verified_at ?? 0),
+    }));
+  }
+
+  /** 多实体向量写入（part_series / module / lesson 复用同一 parts-vectors.db，partition_key 用于品类强隔离）。 */
+  upsertEntityEmbedding(input: {
+    entityType: 'part_series' | 'module' | 'lesson';
+    entityId: string;
+    partitionKey?: string;
+    spaceId: string;
+    vector: ArrayLike<number>;
+    quant: MemoryVectorQuant;
+    contentHash: string;
+  }): void {
+    this.assertOpen();
+    const dim = input.vector.length;
+    if (dim === 0) return;
+    let blob: Uint8Array;
+    let scale = 1.0;
+    if (input.quant === 'int8') {
+      const q = encodeInt8(input.vector);
+      blob = q.blob;
+      scale = q.scale;
+    } else {
+      blob = encodeFloat16(input.vector);
+    }
+    this.vectors
+      .prepare(
+        `INSERT INTO entity_embeddings (
+          entity_type, entity_id, partition_key, space_id, dim, quant, scale, vec_blob, content_hash, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(entity_type, entity_id, space_id) DO UPDATE SET
+          partition_key = excluded.partition_key,
+          dim = excluded.dim,
+          quant = excluded.quant,
+          scale = excluded.scale,
+          vec_blob = excluded.vec_blob,
+          content_hash = excluded.content_hash,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.entityType,
+        input.entityId,
+        (input.partitionKey ?? '').trim(),
+        input.spaceId,
+        dim,
+        input.quant,
+        scale,
+        blob,
+        input.contentHash,
+        Date.now(),
+      );
+  }
+
+  /** 读取指定实体类型与向量空间已写入的 content_hash，用于按需增量向量化。 */
+  getEntityEmbeddingHashes(input: {
+    entityType: 'part_series' | 'module' | 'lesson';
+    spaceId: string;
+    partitionKey?: string;
+  }): Map<string, string> {
+    this.assertOpen();
+    const rows = (
+      input.partitionKey
+        ? this.vectors
+            .prepare(
+              'SELECT entity_id, content_hash FROM entity_embeddings WHERE entity_type = ? AND space_id = ? AND partition_key = ?',
+            )
+            .all(input.entityType, input.spaceId, input.partitionKey)
+        : this.vectors
+            .prepare(
+              'SELECT entity_id, content_hash FROM entity_embeddings WHERE entity_type = ? AND space_id = ?',
+            )
+            .all(input.entityType, input.spaceId)
+    ) as Array<{ entity_id?: string; content_hash?: string }>;
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      if (r.entity_id) map.set(String(r.entity_id), String(r.content_hash ?? ''));
+    }
+    return map;
+  }
+
+  /** 在指定实体类型与可选分区键（如 catalog_code）内执行余弦相似度召回。 */
+  searchEntityVectors(input: {
+    entityType: 'part_series' | 'module' | 'lesson';
+    spaceId: string;
+    queryVector: ArrayLike<number>;
+    partitionKey?: string;
+    limit?: number;
+  }): Array<{ entity_id: string; score: number }> {
+    this.assertOpen();
+    const limit = Math.max(1, Math.min(50, input.limit ?? 10));
+    const rows = (
+      input.partitionKey
+        ? this.vectors
+            .prepare(
+              'SELECT entity_id, dim, quant, scale, vec_blob FROM entity_embeddings WHERE entity_type = ? AND space_id = ? AND partition_key = ?',
+            )
+            .all(input.entityType, input.spaceId, input.partitionKey)
+        : this.vectors
+            .prepare(
+              'SELECT entity_id, dim, quant, scale, vec_blob FROM entity_embeddings WHERE entity_type = ? AND space_id = ?',
+            )
+            .all(input.entityType, input.spaceId)
+    ) as Array<Record<string, unknown>>;
+
+    const scored: Array<{ entity_id: string; score: number }> = [];
+    for (const r of rows) {
+      const vec = decodeVector(
+        r.vec_blob as Uint8Array,
+        Number(r.dim),
+        String(r.quant),
+        Number(r.scale ?? 1.0),
+      );
+      const sim = cosineSimilarity(input.queryVector, vec);
+      scored.push({ entity_id: String(r.entity_id), score: sim });
+    }
+    return scored.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /** 写入精简系列指针（仅存 series_id + catalog_code + 系列名 + 代表 C 编号，零立创原文描述/参数/价格）。 */
+  upsertSeriesVectorRef(ref: SeriesVectorRef): void {
+    this.assertOpen();
+    this.vectors
+      .prepare(
+        `INSERT INTO series_vector_refs (series_id, catalog_code, catalog_name, display_name, rep_lcsc_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(series_id) DO UPDATE SET
+           catalog_code = excluded.catalog_code,
+           catalog_name = CASE WHEN excluded.catalog_name <> '' THEN excluded.catalog_name ELSE series_vector_refs.catalog_name END,
+           display_name = excluded.display_name,
+           rep_lcsc_id = excluded.rep_lcsc_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        ref.series_id,
+        ref.catalog_code,
+        ref.catalog_name || '',
+        ref.display_name,
+        normalizeLcscId(ref.rep_lcsc_id),
+        Date.now(),
+      );
+  }
+
+  getSeriesVectorRefsByIds(seriesIds: string[]): Map<string, SeriesVectorRef> {
+    this.assertOpen();
+    const out = new Map<string, SeriesVectorRef>();
+    const clean = Array.from(new Set(seriesIds.filter(Boolean)));
+    if (clean.length === 0) return out;
+    const placeholders = clean.map(() => '?').join(',');
+    const rows = this.vectors
+      .prepare(`SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id FROM series_vector_refs WHERE series_id IN (${placeholders})`)
+      .all(...clean) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const sid = String(r.series_id);
+      out.set(sid, {
+        series_id: sid,
+        catalog_code: String(r.catalog_code ?? ''),
+        catalog_name: String(r.catalog_name ?? ''),
+        display_name: String(r.display_name ?? ''),
+        rep_lcsc_id: String(r.rep_lcsc_id ?? ''),
+      });
+    }
+    return out;
+  }
+
+  resolveCatalogCodeByName(catalogName: string): string | null {
+    this.assertOpen();
+    const clean = catalogName.trim();
+    if (!clean) return null;
+    const exact = this.vectors
+      .prepare('SELECT catalog_code FROM series_vector_refs WHERE catalog_name = ? LIMIT 1')
+      .get(clean) as { catalog_code?: string } | undefined;
+    if (exact?.catalog_code) return exact.catalog_code;
+    const fuzzy = this.vectors
+      .prepare('SELECT catalog_code FROM series_vector_refs WHERE catalog_name LIKE ? LIMIT 1')
+      .get(`%${clean}%`) as { catalog_code?: string } | undefined;
+    return fuzzy?.catalog_code ?? null;
+  }
+
+  /** 在无本地 SQL 时支持跨多个 catalog_code 前缀执行分区向量召回。 */
+  searchEntityVectorsByPrefixes(input: {
+    entityType: 'part_series' | 'module' | 'lesson';
+    spaceId: string;
+    queryVector: ArrayLike<number>;
+    partitionPrefixes?: string[];
+    limit?: number;
+  }): Array<{ entity_id: string; score: number }> {
+    this.assertOpen();
+    const limit = Math.max(1, Math.min(50, input.limit ?? 10));
+    const prefixes = (input.partitionPrefixes ?? []).map((p) => p.trim()).filter(Boolean);
+    let rows: Array<Record<string, unknown>>;
+    if (prefixes.length === 0) {
+      rows = this.vectors
+        .prepare('SELECT entity_id, dim, quant, scale, vec_blob FROM entity_embeddings WHERE entity_type = ? AND space_id = ?')
+        .all(input.entityType, input.spaceId) as Array<Record<string, unknown>>;
+    } else {
+      const clauses = prefixes.map(() => 'partition_key LIKE ?').join(' OR ');
+      rows = this.vectors
+        .prepare(
+          `SELECT entity_id, dim, quant, scale, vec_blob FROM entity_embeddings
+           WHERE entity_type = ? AND space_id = ? AND (${clauses})`,
+        )
+        .all(input.entityType, input.spaceId, ...prefixes.map((p) => `${p}%`)) as Array<Record<string, unknown>>;
+    }
+    const scored: Array<{ entity_id: string; score: number }> = [];
+    for (const r of rows) {
+      const vec = decodeVector(
+        r.vec_blob as Uint8Array,
+        Number(r.dim),
+        String(r.quant),
+        Number(r.scale ?? 1.0),
+      );
+      scored.push({ entity_id: String(r.entity_id), score: cosineSimilarity(input.queryVector, vec) });
+    }
+    return scored.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /** 读取单条预存实体向量（供 Lite 模式免 Embedding 模型直接 vec-to-vec 余弦检索）。 */
+  getEntityVector(
+    entityType: 'part_series' | 'module' | 'lesson',
+    entityId: string,
+    spaceId: string,
+  ): Float32Array | null {
+    this.assertOpen();
+    if (!entityId || !spaceId) return null;
+    const row = this.vectors
+      .prepare(
+        'SELECT dim, quant, scale, vec_blob FROM entity_embeddings WHERE entity_type = ? AND entity_id = ? AND space_id = ?',
+      )
+      .get(entityType, entityId, spaceId) as Record<string, unknown> | undefined;
+    if (!row || !row.vec_blob) return null;
+    return decodeVector(
+      row.vec_blob as Uint8Array,
+      Number(row.dim),
+      String(row.quant),
+      Number(row.scale ?? 1.0),
+    );
+  }
+
+  /** 解析用于系列向量推理的空间 ID（优先用户显式选定的空间，其次按系列向量最多的空间兜底）。 */
+  resolveInferenceSpaceId(preferredSpaceId?: string): string | null {
+    this.assertOpen();
+    const pref = String(preferredSpaceId ?? '').trim();
+    if (pref) {
+      const hit = this.vectors
+        .prepare("SELECT COUNT(*) AS c FROM entity_embeddings WHERE entity_type = 'part_series' AND space_id = ?")
+        .get(pref) as { c?: number } | undefined;
+      if (Number(hit?.c ?? 0) > 0) return pref;
+    }
+    const best = this.vectors
+      .prepare(
+        `SELECT space_id, COUNT(*) AS c
+         FROM entity_embeddings
+         WHERE entity_type = 'part_series'
+         GROUP BY space_id
+         ORDER BY c DESC
+         LIMIT 1`,
+      )
+      .get() as { space_id?: string; c?: number } | undefined;
+    return best?.space_id && Number(best.c ?? 0) > 0 ? best.space_id : null;
+  }
+
+  /** 在精简系列指针表中按 series_id / rep_lcsc_id / 型号前缀定位锚点系列（0 模型、< 0.5ms）。 */
+  findSeriesRefByAnchor(input: {
+    seriesId?: string;
+    lcscId?: string;
+    mpn?: string;
+    catalogCode?: string;
+  }): SeriesVectorRef | null {
+    this.assertOpen();
+    const mapRow = (r: Record<string, unknown> | undefined): SeriesVectorRef | null => {
+      if (!r || !r.series_id) return null;
+      return {
+        series_id: String(r.series_id),
+        catalog_code: String(r.catalog_code ?? ''),
+        catalog_name: String(r.catalog_name ?? ''),
+        display_name: String(r.display_name ?? ''),
+        rep_lcsc_id: String(r.rep_lcsc_id ?? ''),
+      };
+    };
+    if (input.seriesId?.trim()) {
+      const hit = mapRow(
+        this.vectors
+          .prepare('SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id FROM series_vector_refs WHERE series_id = ? LIMIT 1')
+          .get(input.seriesId.trim()) as Record<string, unknown> | undefined,
+      );
+      if (hit) return hit;
+    }
+    if (input.lcscId?.trim()) {
+      const norm = normalizeLcscId(input.lcscId);
+      const hit = mapRow(
+        this.vectors
+          .prepare('SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id FROM series_vector_refs WHERE rep_lcsc_id = ? LIMIT 1')
+          .get(norm) as Record<string, unknown> | undefined,
+      );
+      if (hit) return hit;
+    }
+    if (input.mpn?.trim()) {
+      const upper = input.mpn.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+      const cat = input.catalogCode?.trim() || '';
+      const candidates = cat
+        ? (this.vectors
+            .prepare('SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id FROM series_vector_refs WHERE catalog_code = ?')
+            .all(cat) as Array<Record<string, unknown>>)
+        : (this.vectors
+            .prepare('SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id FROM series_vector_refs WHERE UPPER(display_name) = ? OR ? LIKE UPPER(display_name) || \'%\' LIMIT 20')
+            .all(upper, upper) as Array<Record<string, unknown>>);
+      // 优先精确匹配 display_name，其次最长前缀匹配（例如 RT9013-33GB 命中 RT9013，1210POC-223MRC 命中 1210POC）
+      let best: Record<string, unknown> | null = null;
+      let bestLen = 0;
+      for (const r of candidates) {
+        const name = String(r.display_name ?? '').toUpperCase();
+        if (!name || name.length < 3) continue;
+        if (upper === name) return mapRow(r);
+        if (upper.startsWith(name) && name.length > bestLen) {
+          best = r;
+          bestLen = name.length;
+        }
+      }
+      if (best) return mapRow(best);
+    }
+    return null;
+  }
+
+  /** Lite 模式无 Embedding 时的关键词/品类指针宽召回（供 Reranker 精排）。 */
+  searchSeriesRefsByKeyword(input: {
+    query: string;
+    catalogPrefixes?: string[];
+    limit?: number;
+  }): SeriesVectorRef[] {
+    this.assertOpen();
+    const limit = Math.max(1, Math.min(40, input.limit ?? 16));
+    const prefixes = (input.catalogPrefixes ?? []).map((p) => p.trim()).filter(Boolean);
+    const tokens = input.query
+      .trim()
+      .toUpperCase()
+      .split(/[\s,，;；|/()（）]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2)
+      .slice(0, 6);
+
+    const rows = (
+      prefixes.length > 0
+        ? this.vectors
+            .prepare(
+              `SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id
+               FROM series_vector_refs
+               WHERE ${prefixes.map(() => 'catalog_code LIKE ?').join(' OR ')}
+               LIMIT 400`,
+            )
+            .all(...prefixes.map((p) => `${p}%`))
+        : this.vectors
+            .prepare(
+              'SELECT series_id, catalog_code, catalog_name, display_name, rep_lcsc_id FROM series_vector_refs',
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+
+    const scored: Array<{ ref: SeriesVectorRef; score: number }> = [];
+    for (const r of rows) {
+      const display = String(r.display_name ?? '');
+      const catName = String(r.catalog_name ?? '');
+      const hay = `${display} ${catName}`.toUpperCase();
+      let score = 0;
+      for (const tok of tokens) {
+        if (display.toUpperCase() === tok) score += 10;
+        else if (display.toUpperCase().startsWith(tok)) score += 6;
+        else if (tok.startsWith(display.toUpperCase()) && display.length >= 4) score += 5;
+        else if (hay.includes(tok)) score += 2;
+      }
+      if (score > 0 || (tokens.length === 0 && prefixes.length > 0)) {
+        scored.push({
+          ref: {
+            series_id: String(r.series_id),
+            catalog_code: String(r.catalog_code ?? ''),
+            catalog_name: catName,
+            display_name: display,
+            rep_lcsc_id: String(r.rep_lcsc_id ?? ''),
+          },
+          score: score || 1,
+        });
+      }
+    }
+    return scored
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((x) => x.ref);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

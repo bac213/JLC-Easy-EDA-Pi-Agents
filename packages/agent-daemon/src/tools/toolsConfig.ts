@@ -14,6 +14,7 @@ export type WebSearchPreferredProvider =
 export type OcrProviderId = 'mistral' | 'zhipu' | 'openai_compat' | 'vision_fallback';
 export type MemoryEmbeddingProvider = 'disabled' | 'local-onnx' | 'openai-compatible';
 export type MemoryRerankerProvider = 'disabled' | 'local-onnx' | 'rerank-api';
+export type MemoryOnnxDevice = 'auto' | 'cpu' | 'dml' | 'cuda' | 'coreml';
 export type MemoryTrustLevel = 'candidate' | 'verified' | 'pinned';
 export type MemoryVectorQuant = 'fp16' | 'int8';
 export interface PartsMemoryConfig {
@@ -22,6 +23,8 @@ export interface PartsMemoryConfig {
   defaultTrustOnIngest: 'candidate' | 'verified';
   rerankSearchParts: boolean;
   maxVectorSpaces: number;
+  /** 可选指定当前推理/料找料使用的向量空间（含 Lite 模式或自定义 SQL 重建空间） */
+  activeSpaceId?: string;
   embedding: {
     provider: MemoryEmbeddingProvider;
     modelId: string;
@@ -32,6 +35,7 @@ export interface PartsMemoryConfig {
     docPrefix?: string;
     hfEndpoint?: string;
     quantization: MemoryVectorQuant;
+    device?: MemoryOnnxDevice;
   };
   reranker: {
     provider: MemoryRerankerProvider;
@@ -40,6 +44,7 @@ export interface PartsMemoryConfig {
     apiKey?: string;
     hfEndpoint?: string;
     topK: number;
+    device?: MemoryOnnxDevice;
   };
   summarizer: {
     enabled: boolean;
@@ -62,11 +67,13 @@ export const DEFAULT_PARTS_MEMORY_CONFIG: PartsMemoryConfig = {
     queryPrefix: 'task: search result | query: ',
     docPrefix: 'title: none | text: ',
     quantization: 'fp16',
+    device: 'cpu',
   },
   reranker: {
     provider: 'disabled',
     modelId: 'onnx-community/gte-multilingual-reranker-base',
     topK: 16,
+    device: 'cpu',
   },
   summarizer: {
     enabled: false,
@@ -83,6 +90,13 @@ export const MEMORY_RERANKER_PROVIDERS: readonly MemoryRerankerProvider[] = [
   'disabled',
   'local-onnx',
   'rerank-api',
+];
+export const MEMORY_ONNX_DEVICES: readonly MemoryOnnxDevice[] = [
+  'auto',
+  'cpu',
+  'dml',
+  'cuda',
+  'coreml',
 ];
 export const MEMORY_TRUST_LEVELS: readonly MemoryTrustLevel[] = ['candidate', 'verified', 'pinned'];
 
@@ -500,6 +514,7 @@ function clampIntWithDefault(value: unknown, fallback: number, min: number, max:
 }
 const VALID_MEMORY_EMBEDDING_PROVIDERS = new Set<string>(MEMORY_EMBEDDING_PROVIDERS);
 const VALID_MEMORY_RERANKER_PROVIDERS = new Set<string>(MEMORY_RERANKER_PROVIDERS);
+const VALID_MEMORY_ONNX_DEVICES = new Set<string>(MEMORY_ONNX_DEVICES);
 const VALID_MEMORY_TRUST_LEVELS = new Set<string>(MEMORY_TRUST_LEVELS);
 export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
   const rec = asObjectRecord(raw);
@@ -516,6 +531,17 @@ export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
     rawRerankProvider && VALID_MEMORY_RERANKER_PROVIDERS.has(rawRerankProvider)
       ? (rawRerankProvider as MemoryRerankerProvider)
       : DEFAULT_PARTS_MEMORY_CONFIG.reranker.provider;
+  const rawEmbDevice = trimOpt(eRec.device)?.toLowerCase();
+  const embDevice: MemoryOnnxDevice =
+    rawEmbDevice && VALID_MEMORY_ONNX_DEVICES.has(rawEmbDevice)
+      ? (rawEmbDevice as MemoryOnnxDevice)
+      : (DEFAULT_PARTS_MEMORY_CONFIG.embedding.device ?? 'cpu');
+  const rawRerankDevice = trimOpt(rRec.device)?.toLowerCase();
+  const rerankDevice: MemoryOnnxDevice =
+    rawRerankDevice && VALID_MEMORY_ONNX_DEVICES.has(rawRerankDevice)
+      ? (rawRerankDevice as MemoryOnnxDevice)
+      : (DEFAULT_PARTS_MEMORY_CONFIG.reranker.device ?? 'cpu');
+  const activeSpaceId = trimOpt(rec.activeSpaceId);
   const rawTrust = trimOpt(rec.defaultTrustOnIngest)?.toLowerCase();
   const defaultTrustOnIngest: 'candidate' | 'verified' =
     rawTrust === 'verified' || rawTrust === 'candidate'
@@ -549,6 +575,7 @@ export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
       1,
       10,
     ),
+    ...(activeSpaceId ? { activeSpaceId } : {}),
     embedding: {
       provider: embeddingProvider,
       modelId: trimOpt(eRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.embedding.modelId,
@@ -565,6 +592,7 @@ export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
           : DEFAULT_PARTS_MEMORY_CONFIG.embedding.docPrefix,
       ...(trimOpt(eRec.hfEndpoint) ? { hfEndpoint: trimOpt(eRec.hfEndpoint) } : {}),
       quantization,
+      device: embDevice,
     },
     reranker: {
       provider: rerankerProvider,
@@ -573,6 +601,7 @@ export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
       ...(trimOpt(rRec.apiKey) ? { apiKey: trimOpt(rRec.apiKey) } : {}),
       ...(trimOpt(rRec.hfEndpoint) ? { hfEndpoint: trimOpt(rRec.hfEndpoint) } : {}),
       topK: clampIntWithDefault(rRec.topK, DEFAULT_PARTS_MEMORY_CONFIG.reranker.topK, 4, 50),
+      device: rerankDevice,
     },
     summarizer: {
       enabled: asBoolWithDefault(sRec.enabled, DEFAULT_PARTS_MEMORY_CONFIG.summarizer.enabled),

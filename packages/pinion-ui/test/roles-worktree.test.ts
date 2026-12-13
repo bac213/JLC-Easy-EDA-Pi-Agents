@@ -25,4 +25,29 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
     expect(toolsArg).not.toContain("eda_sch_place");
     expect(toolsArg).not.toContain("eda_mutate");
   });
+
+  test("omits legacy --skill for all roles and allows search_design_lessons + record_design_lesson", () => {
+    for (const role of ["orchestrator", "selection", "script", "audit"] as const) {
+      const cfg = buildRoleSpawnConfig(role, process.cwd(), `sess-${role}`);
+      expect(cfg.extraCliArgs).not.toContain("--skill");
+      expect(cfg.extraCliArgs).toContain("--no-skills");
+      const toolsIdx = cfg.extraCliArgs.indexOf("--tools");
+      expect(toolsIdx).toBeGreaterThanOrEqual(0);
+      const toolsArg = cfg.extraCliArgs[toolsIdx + 1] ?? "";
+      expect(toolsArg).toContain("search_design_lessons");
+      expect(toolsArg).toContain("record_design_lesson");
+    }
+
+    const orchTools = buildRoleSpawnConfig("orchestrator", process.cwd(), "s-o").extraCliArgs;
+    const orchArg = orchTools[orchTools.indexOf("--tools") + 1] ?? "";
+    expect(orchArg).toContain("query_parts_catalog");
+    expect(orchArg).not.toContain("eda_render_schematic");
+    expect(orchArg).not.toContain("eda_sch_audit");
+
+    const selTools = buildRoleSpawnConfig("selection", process.cwd(), "s-s").extraCliArgs;
+    const selArg = selTools[selTools.indexOf("--tools") + 1] ?? "";
+    expect(selArg).toContain("query_parts_catalog");
+    expect(selArg).not.toContain("eda_render_schematic");
+    expect(selArg).not.toContain("eda_drc_check");
+  });
 });

@@ -114,8 +114,6 @@ export function buildRoleSpawnConfig(
   }
 
   const promptFile = path.join(piHome, "prompts", `${role}.md`);
-  const commonSkills = path.join(piHome, "skills", "common");
-  const roleSkills = path.join(piHome, "skills", role);
 
   const args: string[] = [
     "--no-context-files",
@@ -127,17 +125,11 @@ export function buildRoleSpawnConfig(
   if (fs.existsSync(promptFile)) {
     args.push("--system-prompt", promptFile);
   }
-  if (fs.existsSync(commonSkills)) {
-    args.push("--skill", commonSkills);
-  }
-  if (fs.existsSync(roleSkills)) {
-    args.push("--skill", roleSkills);
-  }
   if (fs.existsSync(extPath)) {
     args.push("--extension", extPath);
   }
 
-  const readToolsList = [
+  const fullReadToolsList = [
     "eda_project_overview",
     "eda_schematic_summary",
     "eda_netlist_query",
@@ -147,20 +139,29 @@ export function buildRoleSpawnConfig(
     ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
     "eda_query",
   ];
-  const EDA_READ_TOOLS = readToolsList.join(",");
+  const EDA_READ_TOOLS = fullReadToolsList.join(",");
+  const ORCHESTRATOR_READ_TOOLS = "eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_query";
+  const SELECTION_READ_TOOLS = "eda_project_overview,eda_schematic_summary,eda_netlist_query";
+  const KNOWLEDGE_LESSON_TOOLS = "search_design_lessons,record_design_lesson";
 
-  // Strict per-role tool allowlist + MCP isolation (keep `read` so Pi injects <skills>)
+  // Strict per-role tool allowlist + MCP isolation (unified lessons/ replaces legacy --skill)
   if (role === "orchestrator") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},eda_sch_audit,search_parts${toolFlags.memoryEnabled ? ",search_parts_memory" : ""},web_search,update_plan,subsession,submit_artifact,ask_user`,
+      `read,${ORCHESTRATOR_READ_TOOLS},query_parts_catalog,search_subcircuits,search_parts,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.memoryEnabled ? ",search_parts_memory" : ""},web_search,update_plan,subsession,submit_artifact,ask_user`,
     );
   } else if (role === "selection") {
     // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
     args.push("--extension", "builtin:mcp");
     const selectionExtra = [
+      "query_parts_catalog",
       "search_parts",
+      "search_subcircuits",
+      "instantiate_subcircuit",
+      "record_datasheet_fact",
+      "search_design_lessons",
+      "record_design_lesson",
       "fetch_datasheet",
       ...(toolFlags.memoryEnabled ? ["search_parts_memory"] : []),
       ...(toolFlags.ocrEnabled ? ["ocr_datasheet_pages"] : []),
@@ -171,19 +172,19 @@ export function buildRoleSpawnConfig(
     ].join(",");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},${selectionExtra}`,
+      `read,${SELECTION_READ_TOOLS},${selectionExtra}`,
     );
   } else if (role === "script") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
     );
   } else if (role === "audit") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,${EDA_READ_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_connect,eda_sch_edit,submit_artifact,ask_user`,
+      `read,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_connect,eda_sch_edit,submit_artifact,ask_user`,
     );
   }
 

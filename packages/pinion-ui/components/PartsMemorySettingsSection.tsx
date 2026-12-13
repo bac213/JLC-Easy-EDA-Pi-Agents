@@ -20,6 +20,7 @@ import { cn } from "@/lib/utils";
 
 type EmbeddingProvider = "disabled" | "local-onnx" | "openai-compatible";
 type RerankerProvider = "disabled" | "local-onnx" | "rerank-api";
+type OnnxDevice = "auto" | "cpu" | "dml" | "cuda" | "coreml";
 type TrustLevel = "candidate" | "verified";
 
 interface MemoryConfigView {
@@ -28,6 +29,7 @@ interface MemoryConfigView {
   defaultTrustOnIngest: TrustLevel;
   rerankSearchParts: boolean;
   maxVectorSpaces: number;
+  activeSpaceId: string;
   embedding: {
     provider: EmbeddingProvider;
     modelId: string;
@@ -37,6 +39,7 @@ interface MemoryConfigView {
     docPrefix: string;
     hfEndpoint: string;
     quantization: "fp16" | "int8";
+    device: OnnxDevice;
     hasApiKey: boolean;
     apiKeyPreview: string;
   };
@@ -46,6 +49,7 @@ interface MemoryConfigView {
     baseUrl: string;
     hfEndpoint: string;
     topK: number;
+    device: OnnxDevice;
     hasApiKey: boolean;
     apiKeyPreview: string;
   };
@@ -66,8 +70,21 @@ interface MemorySpaceInfo {
   dim: number;
   quant: string;
   vectors: number;
+  entity_vectors?: number;
+  series_vectors?: number;
   last_used_at: number;
   created_at: number;
+}
+
+interface CatalogReindexJobView {
+  status: "idle" | "running" | "done" | "error";
+  spaceId?: string;
+  total: number;
+  done: number;
+  embedded: number;
+  skipped: number;
+  elapsedMs?: number;
+  error?: string;
 }
 
 interface MemoryStatsView {
@@ -82,7 +99,15 @@ interface MemoryStatsView {
   blacklisted?: number;
   spaces?: MemorySpaceInfo[];
   activeSpaceId?: string;
+  configuredSpaceId?: string;
   missingVectorsForActiveSpace?: number;
+  seriesRefsCount?: number;
+  catalogDbPath?: string;
+  catalogDbBytes?: number;
+  catalogPartsCount?: number;
+  catalogSeriesCount?: number;
+  missingCatalogSeriesForActiveSpace?: number;
+  catalogReindexJob?: CatalogReindexJobView;
 }
 
 interface LocalModelsCached {
@@ -106,6 +131,14 @@ const RERANKER_PROVIDER_OPTIONS: ReadonlyArray<{ id: RerankerProvider; zh: strin
   { id: "disabled", zh: "关闭（按融合得分排序）", en: "Disabled (fusion score only)" },
   { id: "local-onnx", zh: "本地 ONNX 精排", en: "Local ONNX reranker" },
   { id: "rerank-api", zh: "外部 Rerank API", en: "External rerank API" },
+];
+
+const ONNX_DEVICE_OPTIONS: ReadonlyArray<{ id: OnnxDevice; zh: string; en: string }> = [
+  { id: "cpu", zh: "CPU（q4/q8 量化默认推荐）", en: "CPU (recommended for q4/q8)" },
+  { id: "auto", zh: "自动（fp16 走 GPU，q4/q8 走 CPU）", en: "Auto (GPU for fp16, CPU for q4/q8)" },
+  { id: "dml", zh: "GPU · DirectML（Windows 独显/核显免装驱动）", en: "GPU · DirectML (Windows)" },
+  { id: "cuda", zh: "GPU · CUDA（需环境支持 CUDA EP）", en: "GPU · CUDA" },
+  { id: "coreml", zh: "GPU · CoreML（macOS Apple Silicon）", en: "GPU · CoreML (macOS)" },
 ];
 
 const DIMENSION_OPTIONS = ["256", "512", "768", "custom"] as const;
@@ -239,11 +272,38 @@ export function PartsMemorySettingsSection({
     void load();
   }, [load]);
 
+  // Tier 3 从本地 SQL 重建系列向量进行中时，每 1.5s 轮询进度条
+  useEffect(() => {
+    if (stats?.catalogReindexJob?.status !== "running") return;
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch(`/api/memory/actions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "catalog_reindex_status" }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { job?: CatalogReindexJobView };
+          if (data.job) {
+            setStats((prev) => (prev ? { ...prev, catalogReindexJob: data.job } : prev));
+            if (data.job.status !== "running") {
+              await load();
+            }
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      })();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [stats?.catalogReindexJob?.status, load]);
+
   const buildUpdatePayload = (
     patch?: Partial<{
       clearEmbeddingApiKey: boolean;
       clearRerankerApiKey: boolean;
       clearSummarizerApiKey: boolean;
+      activeSpaceId: string;
     }>,
   ) => {
     if (!config) return null;
@@ -254,6 +314,7 @@ export function PartsMemorySettingsSection({
       defaultTrustOnIngest: config.defaultTrustOnIngest,
       rerankSearchParts: config.rerankSearchParts,
       maxVectorSpaces: config.maxVectorSpaces,
+      activeSpaceId: patch && "activeSpaceId" in patch ? patch.activeSpaceId : config.activeSpaceId,
       embedding: {
         provider: config.embedding.provider,
         modelId: config.embedding.modelId,
@@ -263,6 +324,7 @@ export function PartsMemorySettingsSection({
         docPrefix: config.embedding.docPrefix,
         hfEndpoint: config.embedding.hfEndpoint,
         quantization: config.embedding.quantization,
+        device: config.embedding.device ?? "cpu",
         ...(embeddingKeyInput.trim() ? { apiKey: embeddingKeyInput.trim() } : {}),
         ...(patch?.clearEmbeddingApiKey ? { clearApiKey: true } : {}),
       },
@@ -272,6 +334,7 @@ export function PartsMemorySettingsSection({
         baseUrl: config.reranker.baseUrl,
         hfEndpoint: config.reranker.hfEndpoint,
         topK: config.reranker.topK,
+        device: config.reranker.device ?? "cpu",
         ...(rerankerKeyInput.trim() ? { apiKey: rerankerKeyInput.trim() } : {}),
         ...(patch?.clearRerankerApiKey ? { clearApiKey: true } : {}),
       },
@@ -291,6 +354,7 @@ export function PartsMemorySettingsSection({
       clearEmbeddingApiKey: boolean;
       clearRerankerApiKey: boolean;
       clearSummarizerApiKey: boolean;
+      activeSpaceId: string;
     }>,
   ) => {
     const body = buildUpdatePayload(patch);
@@ -405,35 +469,63 @@ export function PartsMemorySettingsSection({
     }
   };
 
-  const runMaintenance = async (action: "reindex" | "compact" | "prune_spaces") => {
+  const runMaintenance = async (
+    action: "reindex" | "compact" | "prune_spaces" | "catalog_reindex" | "catalog_reindex_force",
+  ) => {
     setMaintaining(action);
     try {
+      // 从本地 SQL 生成/重建向量前先自动保存当前表单配置，防止改完模型/GPU/维度忘点保存导致还是老配置
+      if (action === "catalog_reindex" || action === "catalog_reindex_force") {
+        const body = buildUpdatePayload();
+        if (body) {
+          const saveRes = await fetch(`/api/settings/memory`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          if (saveRes.ok) {
+            applyServerView(await saveRes.json());
+          }
+        }
+      }
+      const apiAction = action === "catalog_reindex_force" ? "catalog_reindex" : action;
       const res = await fetch(`/api/memory/actions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, maxSpaces: config?.maxVectorSpaces }),
+        body: JSON.stringify({
+          action: apiAction,
+          maxSpaces: config?.maxVectorSpaces,
+          ...(apiAction === "catalog_reindex"
+            ? { rebuildSeries: true, force: action === "catalog_reindex_force" }
+            : {}),
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         daemonOffline?: boolean;
         error?: string;
+        job?: CatalogReindexJobView;
       };
       if (data.ok) {
         onFeedback?.(
-          action === "reindex"
+          apiAction === "catalog_reindex"
             ? isZh
-              ? "已触发重建缺失向量"
-              : "Reindex started"
-            : action === "compact"
+              ? `已启动本地 SQL 系列向量${action === "catalog_reindex_force" ? "全量重算" : "增量生成"}（共 ${data.job?.total ?? 0} 个系列）`
+              : `Catalog series ${action === "catalog_reindex_force" ? "full rebuild" : "reindex"} started (${data.job?.total ?? 0} series)`
+            : action === "reindex"
               ? isZh
-                ? "数据库已压缩整理"
-                : "Database compacted"
-              : isZh
-                ? "闲置向量空间已清理"
-                : "Idle vector spaces pruned",
+                ? "已触发重建私有物料缺失向量"
+                : "Reindex started"
+              : action === "compact"
+                ? isZh
+                  ? "数据库已压缩整理"
+                  : "Database compacted"
+                : isZh
+                  ? "闲置向量空间已清理"
+                  : "Idle vector spaces pruned",
         );
       } else {
-        onFeedback?.(data.error || (isZh ? "操作失败" : "Action failed"));
+        onFeedback?.(data.job?.error || data.error || (isZh ? "操作失败" : "Action failed"));
       }
       await load();
     } catch (e) {
@@ -443,9 +535,20 @@ export function PartsMemorySettingsSection({
     }
   };
 
-  const applyTemplate = (kind: "local" | "minimal" | "external") => {
+  const applyTemplate = (kind: "lite" | "standard" | "pro") => {
     if (!config) return;
-    if (kind === "local") {
+    if (kind === "lite") {
+      setConfig({
+        ...config,
+        embedding: { ...config.embedding, provider: "disabled" },
+        reranker: {
+          ...config.reranker,
+          provider: "local-onnx",
+          modelId: "onnx-community/gte-multilingual-reranker-base",
+          device: config.reranker.device || "cpu",
+        },
+      });
+    } else if (kind === "standard") {
       setConfig({
         ...config,
         embedding: {
@@ -453,39 +556,44 @@ export function PartsMemorySettingsSection({
           provider: "local-onnx",
           modelId: "onnx-community/embeddinggemma-2-ONNX",
           dimensions: 256,
-          quantization: "fp16",
+          quantization: "int8",
+          device: config.embedding.device || "cpu",
         },
         reranker: {
           ...config.reranker,
           provider: "local-onnx",
           modelId: "onnx-community/gte-multilingual-reranker-base",
+          device: config.reranker.device || "cpu",
         },
       });
       setCustomDim(false);
-    } else if (kind === "minimal") {
-      setConfig({
-        ...config,
-        embedding: { ...config.embedding, provider: "disabled" },
-        reranker: { ...config.reranker, provider: "disabled" },
-      });
     } else {
       setConfig({
         ...config,
         embedding: {
           ...config.embedding,
           provider: "openai-compatible",
-          baseUrl: "http://127.0.0.1:8000/v1",
-          modelId: "Alibaba-NLP/UEmbed-9B",
+          baseUrl: config.embedding.baseUrl || "http://127.0.0.1:8000/v1",
+          modelId:
+            config.embedding.provider === "openai-compatible" && config.embedding.modelId
+              ? config.embedding.modelId
+              : "Qwen/Qwen3-Embedding-4B",
+          quantization: "fp16",
         },
         reranker: {
           ...config.reranker,
           provider: "rerank-api",
-          baseUrl: "http://127.0.0.1:8000/v1",
-          modelId: config.reranker.modelId || "bge-reranker-v2-m3",
+          baseUrl: config.reranker.baseUrl || "http://127.0.0.1:8000/v1",
+          modelId:
+            config.reranker.provider === "rerank-api" && config.reranker.modelId
+              ? config.reranker.modelId
+              : "BAAI/bge-reranker-v2-m3",
         },
       });
     }
-    onFeedback?.(isZh ? "已填充模板，点击「保存配置」生效" : "Template filled — press Save to apply");
+    onFeedback?.(
+      isZh ? "已填充三层档位模板，点击「保存配置」生效" : "Tier template filled — press Save to apply",
+    );
   };
 
   if (loading && !config) {
@@ -545,33 +653,33 @@ export function PartsMemorySettingsSection({
         placeholderEn="Profile name, e.g. Local offline / vLLM"
       />
 
-      {/* QUICK TEMPLATES */}
-      <div className="rounded-xl border border-line bg-app/55 px-3 py-2">
+      {/* THREE-TIER QUICK TEMPLATES */}
+      <div className="rounded-xl border border-line bg-app/55 px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-fg-secondary">
             <Layers size={13} className="text-accent" />
-            {isZh ? "一键模板" : "Templates"}
+            {isZh ? "三层部署档位" : "Deployment Tiers"}
           </span>
           <button
             type="button"
-            onClick={() => applyTemplate("local")}
-            className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2 py-1 text-[11.5px] text-fg-secondary transition hover:border-line-strong hover:text-fg"
+            onClick={() => applyTemplate("lite")}
+            className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2.5 py-1 text-[11.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
           >
-            {isZh ? "本地离线 (Gemma2 + GTE)" : "Local offline (Gemma2 + GTE)"}
+            {isZh ? "Lite 轻装（随包种子向量 + 重排）" : "Tier 1 · Lite (Seed vectors + Rerank)"}
           </button>
           <button
             type="button"
-            onClick={() => applyTemplate("minimal")}
-            className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2 py-1 text-[11.5px] text-fg-secondary transition hover:border-line-strong hover:text-fg"
+            onClick={() => applyTemplate("standard")}
+            className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2.5 py-1 text-[11.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
           >
-            {isZh ? "极简无模型 (纯 FTS5)" : "Minimal (FTS5 only)"}
+            {isZh ? "Standard 默认（Gemma2 + 重排）" : "Tier 2 · Standard (Gemma2 + Rerank)"}
           </button>
           <button
             type="button"
-            onClick={() => applyTemplate("external")}
-            className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2 py-1 text-[11.5px] text-fg-secondary transition hover:border-line-strong hover:text-fg"
+            onClick={() => applyTemplate("pro")}
+            className="btn-press rounded-lg border border-line-strong/75 bg-panel px-2.5 py-1 text-[11.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
           >
-            {isZh ? "外部 / vLLM (UEmbed-9B)" : "External / vLLM (UEmbed-9B)"}
+            {isZh ? "Pro 自建（外接 Embedding + 自建 SQL 向量）" : "Tier 3 · Pro (External API + Custom SQL)"}
           </button>
         </div>
       </div>
@@ -822,6 +930,31 @@ export function PartsMemorySettingsSection({
 
               <div>
                 <label className={labelCls}>
+                  {isZh ? "推理设备 / GPU 加速" : "Inference device / GPU"}
+                </label>
+                <SelectDropdown
+                  value={config.embedding.device ?? "cpu"}
+                  onChange={(v) =>
+                    setConfig({
+                      ...config,
+                      embedding: { ...config.embedding, device: v as OnnxDevice },
+                    })
+                  }
+                  options={ONNX_DEVICE_OPTIONS.map((d) => ({
+                    value: d.id,
+                    label: isZh ? d.zh : d.en,
+                  }))}
+                  buttonClassName="rounded-lg"
+                />
+                <div className="mt-1 text-[10.5px] text-fg-faint">
+                  {isZh
+                    ? "q4/q8 推荐 CPU，fp16 或外接 Ollama/vLLM 吃满 GPU；GPU 不可用时自动无缝回退 CPU。"
+                    : "CPU is fastest for q4/q8; GPU shines on fp16 or external Ollama/vLLM. Auto-falls back to CPU."}
+                </div>
+              </div>
+
+              <div>
+                <label className={labelCls}>
                   {isZh ? "HF 镜像源（可选）" : "HF endpoint (optional)"}
                 </label>
                 <input
@@ -1060,6 +1193,26 @@ export function PartsMemorySettingsSection({
                   }
                   placeholder="onnx-community/gte-multilingual-reranker-base"
                   className={inputCls}
+                />
+              </div>
+
+              <div>
+                <label className={labelCls}>
+                  {isZh ? "推理设备 / GPU 加速" : "Inference device / GPU"}
+                </label>
+                <SelectDropdown
+                  value={config.reranker.device ?? "cpu"}
+                  onChange={(v) =>
+                    setConfig({
+                      ...config,
+                      reranker: { ...config.reranker, device: v as OnnxDevice },
+                    })
+                  }
+                  options={ONNX_DEVICE_OPTIONS.map((d) => ({
+                    value: d.id,
+                    label: isZh ? d.zh : d.en,
+                  }))}
+                  buttonClassName="rounded-lg"
                 />
               </div>
 
@@ -1356,22 +1509,72 @@ export function PartsMemorySettingsSection({
                 </div>
               </div>
               <div className="rounded-lg border border-line bg-panel/60 px-2.5 py-2">
-                <div className="text-[10.5px] text-fg-faint">
-                  {isZh ? "总物料数" : "Total parts"}
-                </div>
+                <div className="text-[10.5px] text-fg-faint">lcsc-catalog.db</div>
                 <div className="mt-0.5 font-mono text-[12.5px] text-fg">
-                  {stats.totalParts ?? 0}
+                  {stats.catalogPartsCount
+                    ? `${formatBytes(stats.catalogDbBytes)} · ${stats.catalogPartsCount} 料`
+                    : isZh
+                      ? "未安装（零 SQL 模式）"
+                      : "Not installed (Zero-SQL)"}
                 </div>
               </div>
               <div className="rounded-lg border border-line bg-panel/60 px-2.5 py-2">
                 <div className="text-[10.5px] text-fg-faint">
-                  {isZh ? "待补算向量" : "Missing vectors"}
+                  {isZh ? "系列指针 / 待补向量" : "Series refs / Missing"}
                 </div>
                 <div className="mt-0.5 font-mono text-[12.5px] text-fg">
-                  {stats.missingVectorsForActiveSpace ?? 0}
+                  {stats.seriesRefsCount ?? 0} / {stats.missingCatalogSeriesForActiveSpace ?? stats.missingVectorsForActiveSpace ?? 0}
                 </div>
               </div>
             </div>
+
+            {stats.catalogReindexJob && stats.catalogReindexJob.status !== "idle" && (
+              <div
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-[11.5px]",
+                  stats.catalogReindexJob.status === "error"
+                    ? "border-danger/40 bg-danger/10 text-danger"
+                    : stats.catalogReindexJob.status === "done"
+                      ? "border-success/40 bg-success/10 text-success"
+                      : "border-accent/40 bg-accent/10 text-fg",
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">
+                    {stats.catalogReindexJob.status === "running"
+                      ? isZh
+                        ? "正在用当前 Embedding 模型从本地 SQL 生成向量空间..."
+                        : "Building vector space from local SQL..."
+                      : stats.catalogReindexJob.status === "done"
+                        ? isZh
+                          ? "本地 SQL 系列向量空间已生成完成"
+                          : "Catalog series vector space ready"
+                        : isZh
+                          ? `生成失败：${stats.catalogReindexJob.error ?? "未知错误"}`
+                          : `Rebuild failed: ${stats.catalogReindexJob.error ?? "unknown"}`}
+                  </span>
+                  <span className="font-mono text-[11px]">
+                    {stats.catalogReindexJob.done}/{stats.catalogReindexJob.total}
+                    {isZh
+                      ? `（新算 ${stats.catalogReindexJob.embedded} · 复用 ${stats.catalogReindexJob.skipped}）`
+                      : ` (new ${stats.catalogReindexJob.embedded} · reused ${stats.catalogReindexJob.skipped})`}
+                    {stats.catalogReindexJob.elapsedMs
+                      ? ` · ${(stats.catalogReindexJob.elapsedMs / 1000).toFixed(1)}s`
+                      : ""}
+                  </span>
+                </div>
+                {stats.catalogReindexJob.total > 0 && (
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-raised">
+                    <div
+                      className="h-full bg-accent transition-all"
+                      style={{
+                        width: `${Math.min(100, Math.round((stats.catalogReindexJob.done / stats.catalogReindexJob.total) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
               <span className="rounded bg-accent/15 px-1.5 py-0.5 text-accent">
@@ -1389,43 +1592,71 @@ export function PartsMemorySettingsSection({
             </div>
 
             <div>
-              <div className="mb-1 text-[11.5px] font-medium text-fg-secondary">
-                {isZh ? "活跃向量空间" : "Active vector spaces"}
+              <div className="mb-1 flex items-center justify-between text-[11.5px] font-medium text-fg-secondary">
+                <span>{isZh ? "向量空间（点选可切换推理使用的向量）" : "Vector spaces (select active for inference)"}</span>
+                {config.activeSpaceId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfig({ ...config, activeSpaceId: "" });
+                      void saveConfig({ activeSpaceId: "" });
+                    }}
+                    className="text-[11px] font-normal text-fg-subtle hover:text-fg hover:underline"
+                  >
+                    {isZh ? "恢复自动选择" : "Reset auto"}
+                  </button>
+                )}
               </div>
               {(stats.spaces ?? []).length === 0 ? (
                 <div className="rounded-lg border border-dashed border-line px-3 py-2 text-[11.5px] text-fg-subtle">
-                  {isZh ? "尚无向量空间（未启用嵌入或库为空）" : "No vector space yet"}
+                  {isZh ? "尚无向量空间（未导入种子向量且库为空）" : "No vector space yet"}
                 </div>
               ) : (
                 <div className="space-y-1">
-                  {(stats.spaces ?? []).map((sp) => (
-                    <div
-                      key={sp.space_id}
-                      className={cn(
-                        "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]",
-                        sp.space_id === stats.activeSpaceId
-                          ? "border-accent/45 bg-accent/14"
-                          : "border-line bg-panel/60",
-                      )}
-                    >
-                      <span className="min-w-0 truncate font-mono text-fg-secondary">
-                        {sp.model_id || sp.space_id}
-                      </span>
-                      <span className="flex shrink-0 items-center gap-1.5 text-fg-subtle">
-                        <span className="font-mono">
-                          {sp.dim}d · {sp.quant}
-                        </span>
-                        <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10.5px] text-fg-muted">
-                          {sp.vectors} vec
-                        </span>
-                        {sp.space_id === stats.activeSpaceId && (
-                          <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
-                            {isZh ? "当前" : "active"}
-                          </span>
+                  {(stats.spaces ?? []).map((sp) => {
+                    const isActive = sp.space_id === stats.activeSpaceId;
+                    const seriesVecs = sp.series_vectors ?? sp.entity_vectors ?? 0;
+                    return (
+                      <div
+                        key={sp.space_id}
+                        className={cn(
+                          "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]",
+                          isActive
+                            ? "border-accent/45 bg-accent/14"
+                            : "border-line bg-panel/60",
                         )}
-                      </span>
-                    </div>
-                  ))}
+                      >
+                        <span className="min-w-0 truncate font-mono text-fg-secondary" title={sp.space_id}>
+                          {sp.model_id || sp.space_id}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5 text-fg-subtle">
+                          <span className="font-mono">
+                            {sp.dim}d · {sp.quant}
+                          </span>
+                          <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10.5px] text-fg-muted">
+                            {seriesVecs} {isZh ? "系列" : "series"} · {sp.vectors} {isZh ? "料" : "parts"}
+                          </span>
+                          {isActive ? (
+                            <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
+                              {isZh ? "当前推理" : "active"}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => {
+                                setConfig({ ...config, activeSpaceId: sp.space_id });
+                                void saveConfig({ activeSpaceId: sp.space_id });
+                              }}
+                              className="btn-press rounded border border-line-strong/80 bg-panel px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:border-accent/60 hover:text-fg"
+                            >
+                              {isZh ? "切到此空间" : "Use space"}
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1453,6 +1684,51 @@ export function PartsMemorySettingsSection({
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={
+              maintaining !== null ||
+              !daemonOnline ||
+              stats?.catalogReindexJob?.status === "running" ||
+              config.embedding.provider === "disabled" ||
+              !(stats?.catalogPartsCount && stats.catalogPartsCount > 0)
+            }
+            onClick={() => void runMaintenance("catalog_reindex")}
+            className={actionBtnCls}
+            title={
+              config.embedding.provider === "disabled"
+                ? isZh
+                  ? "Lite 模式未启用 Embedding 模型，请先切换到本地 ONNX 或外部模型"
+                  : "Enable local-onnx or external embedding first"
+                : undefined
+            }
+          >
+            {maintaining === "catalog_reindex" || stats?.catalogReindexJob?.status === "running" ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <Sparkles size={12} />
+            )}
+            {isZh ? "从本地 SQL 增量生成向量" : "Build vector space from SQL"}
+          </button>
+          <button
+            type="button"
+            disabled={
+              maintaining !== null ||
+              !daemonOnline ||
+              stats?.catalogReindexJob?.status === "running" ||
+              config.embedding.provider === "disabled" ||
+              !(stats?.catalogPartsCount && stats.catalogPartsCount > 0)
+            }
+            onClick={() => void runMaintenance("catalog_reindex_force")}
+            className={actionBtnCls}
+          >
+            {maintaining === "catalog_reindex_force" ? (
+              <Loader2 size={12} className="animate-spin" />
+            ) : (
+              <Sparkles size={12} />
+            )}
+            {isZh ? "强制全量重算当前空间" : "Force rebuild current space"}
+          </button>
+          <button
+            type="button"
             disabled={maintaining !== null || !daemonOnline}
             onClick={() => void runMaintenance("reindex")}
             className={actionBtnCls}
@@ -1462,7 +1738,7 @@ export function PartsMemorySettingsSection({
             ) : (
               <Play size={12} />
             )}
-            {isZh ? "重建缺失向量" : "Reindex missing vectors"}
+            {isZh ? "重建私有库缺失向量" : "Reindex parts memory"}
           </button>
           <button
             type="button"

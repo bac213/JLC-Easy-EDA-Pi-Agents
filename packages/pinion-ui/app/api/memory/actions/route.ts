@@ -21,17 +21,31 @@ function offline(err: unknown): NextResponse {
   );
 }
 
-type ActionName = "stats" | "reindex" | "compact" | "prune_spaces";
+type ActionName =
+  | "stats"
+  | "reindex"
+  | "compact"
+  | "prune_spaces"
+  | "catalog_reindex"
+  | "catalog_reindex_status";
 
 const ACTIONS: Record<ActionName, { method: "GET" | "POST"; path: string }> = {
   stats: { method: "GET", path: "/api/memory/stats" },
   reindex: { method: "POST", path: "/api/memory/reindex" },
   compact: { method: "POST", path: "/api/memory/compact" },
   prune_spaces: { method: "POST", path: "/api/memory/prune-spaces" },
+  catalog_reindex: { method: "POST", path: "/api/memory/catalog-reindex" },
+  catalog_reindex_status: { method: "GET", path: "/api/memory/catalog-reindex/status" },
 };
 
 export async function POST(req: Request) {
-  const body = await readJson<{ action?: string; maxSpaces?: number }>(req);
+  const body = await readJson<{
+    action?: string;
+    maxSpaces?: number;
+    rebuildSeries?: boolean;
+    force?: boolean;
+    batchSize?: number;
+  }>(req);
   const action = (body.action ?? "") as ActionName;
   const target = ACTIONS[action];
   if (!target) {
@@ -51,7 +65,13 @@ export async function POST(req: Request) {
     init.body = JSON.stringify(
       action === "prune_spaces" && typeof body.maxSpaces === "number"
         ? { maxSpaces: body.maxSpaces }
-        : {},
+        : action === "catalog_reindex"
+          ? {
+              rebuildSeries: body.rebuildSeries === true,
+              force: body.force === true,
+              ...(typeof body.batchSize === "number" ? { batchSize: body.batchSize } : {}),
+            }
+          : {},
     );
   }
 
