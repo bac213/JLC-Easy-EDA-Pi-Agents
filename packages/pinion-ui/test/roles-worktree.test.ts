@@ -70,6 +70,16 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
       } else {
         expect(toolsArg).not.toContain("eda_pcb_save_brief");
       }
+      if (role === "pcb_floorplan") {
+        expect(toolsArg).toContain("eda_pcb_topology_matrix");
+        expect(toolsArg).toContain("eda_pcb_floorplan_preview");
+        expect(toolsArg).toContain("eda_pcb_save_floorplan");
+        expect(toolsArg).toContain("eda_pcb_load_module_digests");
+        expect(toolsArg).toContain("eda_pcb_trunk_route_preview");
+      } else {
+        expect(toolsArg).not.toContain("eda_pcb_save_floorplan");
+        expect(toolsArg).not.toContain("eda_pcb_trunk_route_preview");
+      }
       if (role === "pcb_layout") {
         expect(toolsArg).toContain("eda_pcb_inspect_selection");
         expect(toolsArg).toContain("eda_pcb_trial_edit");

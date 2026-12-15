@@ -20,6 +20,11 @@ const PCB_CARD_TOOLS = new Set([
   "eda_pcb_constraints",
   "eda_pcb_handoff_scan",
   "eda_pcb_save_brief",
+  "eda_pcb_topology_matrix",
+  "eda_pcb_floorplan_preview",
+  "eda_pcb_save_floorplan",
+  "eda_pcb_load_module_digests",
+  "eda_pcb_trunk_route_preview",
 ]);
 
 export function isPcbToolName(name: string): boolean {
@@ -69,6 +74,21 @@ interface ParsedPcbPayload {
     protected_exits?: unknown[];
     priority_targets?: unknown[];
   };
+  coupling_edges?: unknown[];
+  power_tree?: unknown[];
+  current_macro_crossings?: unknown[];
+  zone_count?: number;
+  anchor_count?: number;
+  proposed_macro_crossings?: number;
+  baseline_macro_crossings?: number;
+  weighted_manhattan_mm?: number;
+  issues?: DegradationView[];
+  digest_count?: number;
+  missing_modules?: string[];
+  inter_module_pairs?: unknown[];
+  planned_count?: number;
+  blocked_count?: number;
+  total_vias?: number;
 }
 
 function tryParseJson(text: string): ParsedPcbPayload | null {
@@ -100,7 +120,7 @@ export function PcbChatToolCard({
   if (!data) return null;
 
   const anchorRef = data.anchor_ref ?? data.anchor?.ref ?? "";
-  const degradations = data.degradations_after ?? data.degradations ?? [];
+  const degradations = data.degradations_after ?? data.degradations ?? data.issues ?? [];
   const blockers = degradations.filter((d) => d.severity === "blocker");
   const warns = degradations.filter((d) => d.severity !== "blocker");
   const diffBadges = data.metrics_diff?.badges ?? [];
@@ -126,6 +146,13 @@ export function PcbChatToolCard({
         return { label: "Stage 3 → 4 压缩摘要", cls: "border-accent/35 bg-accent/12 text-accent", icon: FileArchive };
       case "eda_pcb_constraints":
         return { label: "持久化约束同步", cls: "border-info/35 bg-info/12 text-info", icon: LockKeyhole };
+      case "eda_pcb_topology_matrix":
+      case "eda_pcb_floorplan_preview":
+      case "eda_pcb_save_floorplan":
+        return { label: "Stage 2 · 整板规划", cls: "border-accent/35 bg-accent/12 text-accent", icon: CircuitBoard };
+      case "eda_pcb_load_module_digests":
+      case "eda_pcb_trunk_route_preview":
+        return { label: "Stage 4 · 跨模组干线", cls: "border-success/35 bg-success/12 text-success", icon: Route };
       default:
         return { label: "Stage 1 · PCB 交接", cls: "border-info/35 bg-info/12 text-info", icon: CircuitBoard };
     }
@@ -153,6 +180,22 @@ export function PcbChatToolCard({
     if (toolName === "eda_pcb_save_brief" && data.summary && typeof data.summary === "object") {
       const s = data.summary as Record<string, unknown>;
       return `已落盘 pcb-brief.yaml · 模块 ${String(s.modules ?? 0)} · 网络 ${String(s.nets ?? 0)} · 退耦/外围 ${String(s.peripherals ?? 0)}`;
+    }
+    if (toolName === "eda_pcb_topology_matrix") {
+      return `耦合边 ${data.coupling_edges?.length ?? 0} 条 · 电源树 ${data.power_tree?.length ?? 0} 轨${data.current_macro_crossings ? ` · 现状宏观交叉 ${data.current_macro_crossings.length}` : ""}`;
+    }
+    if (toolName === "eda_pcb_floorplan_preview" || toolName === "eda_pcb_save_floorplan") {
+      const cross =
+        data.baseline_macro_crossings !== undefined
+          ? `宏观交叉 ${data.baseline_macro_crossings} → ${data.proposed_macro_crossings ?? 0}`
+          : `宏观交叉 ${data.proposed_macro_crossings ?? 0}`;
+      return `分区 ${data.zone_count ?? 0} · 主件 ${data.anchor_count ?? 0} · ${cross}${data.weighted_manhattan_mm !== undefined ? ` · 加权距 ${data.weighted_manhattan_mm} mm` : ""}`;
+    }
+    if (toolName === "eda_pcb_load_module_digests") {
+      return `已加载 ${data.digest_count ?? 0} 份压缩摘要 · 跨模组端口对 ${data.inter_module_pairs?.length ?? 0}${data.missing_modules?.length ? ` · 缺口模块：${data.missing_modules.join(", ")}` : ""}`;
+    }
+    if (toolName === "eda_pcb_trunk_route_preview") {
+      return `跨模组干线已规划 ${data.planned_count ?? 0} 条 · 受阻 ${data.blocked_count ?? 0} 条 · 建议过孔 ${data.total_vias ?? 0} 个`;
     }
     return "PCB 沙盒分析完成（零画布写入）";
   })();

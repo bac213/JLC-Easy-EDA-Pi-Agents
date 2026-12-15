@@ -2659,6 +2659,130 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
+  // 8.6 Stage 2 & Stage 4 PCB Floorplan + Compressed-Digest Inter-Module Trunk Routing Tools
+  if (
+    AGENT_ROLE === "pcb_floorplan" ||
+    AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_pcb_topology_matrix",
+      label: "计算模块间耦合矩阵、电源树与宏观交叉热点（Stage 2）",
+      description:
+        "基于 `.eda-agent/pcb-brief.yaml`（并可选结合当前实板主件坐标），计算模块间加权飞线耦合矩阵（时钟/差分/模拟高权重）、电源树供需拓扑及当前板面跨模块大交叉热点，为整板分区规划提供确定性依据。",
+      parameters: Type.Object({
+        session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+        include_pcb: Type.Optional(Type.Boolean({ description: "是否结合当前 PCB 主件实际位置统计现状交叉，默认 true" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/topology-matrix",
+          {
+            cwd: ctx.cwd,
+            session: params.session,
+            include_pcb: params.include_pcb ?? true,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_load_module_digests",
+      label: "打包加载 Stage 3 压缩模块边界摘要（Stage 4）",
+      description:
+        "一次性读取 `.eda-agent/pcb-modules/*.yaml` 的全部压缩模块交接摘要（仅含占区包络 occupied_bbox_mm 与外引出口坐标/方向/优先级，不含局部微调过程），自动检查尚未完工的模块缺口并生成跨模组端口配对清单。",
+      parameters: Type.Object({}),
+      async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/module-digests/load",
+          { cwd: ctx.cwd },
+          15000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  if (AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_floorplan_preview",
+      label: "几何核验整板分区与主件宏观落位预览（Stage 2）",
+      description:
+        "按 PcbFloorplanSchema 校验拟定的整板规划方案：检查分区是否超板框/同层重叠、主件是否超边距或中心距过近，并量化对比规划前后的跨模块宏观交叉数与加权曼哈顿长度。纯只读预览，不写画布。",
+      parameters: Type.Object({
+        floorplan_yaml: Type.String({
+          description: "符合 PcbFloorplanSchema (pcb-floorplan/v1) 的完整 YAML 文本",
+        }),
+        session: Type.Optional(Type.String({ description: "可选：结合实板板框与现状主件坐标做前后交叉对比" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/floorplan/preview",
+          {
+            cwd: ctx.cwd,
+            floorplan_yaml: params.floorplan_yaml,
+            session: params.session,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_save_floorplan",
+      label: "校验并落盘整板布局规划契约 (pcb-floorplan.yaml + .md)",
+      description:
+        "在几何核验无阻断冲突后，将整板电源树、模块分区、主件宏观坐标与跨区通信走廊落盘到 `.eda-agent/pcb-floorplan.yaml` 与 `.eda-agent/pcb-floorplan.md`，供 Stage 3 局部布局与 Stage 4 跨模组连线共同遵循。",
+      parameters: Type.Object({
+        floorplan_yaml: Type.String({
+          description: "符合 PcbFloorplanSchema (pcb-floorplan/v1) 的完整 YAML 文本",
+        }),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/floorplan/save",
+          {
+            cwd: ctx.cwd,
+            floorplan_yaml: params.floorplan_yaml,
+          },
+          20000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_trunk_route_preview",
+      label: "基于压缩模块摘要规划跨模组主干信号与电源干线（Stage 4 只读）",
+      description:
+        "仅消费 Stage 3 产出的压缩模块出口摘要与占区包络，按信号优先级（时钟/差分/模拟 > 电源干线 > 低速）绕开异模块占区规划跨模组主干走廊、自动分配换层过孔坐标并暴露受阻出口，同时落盘 `.eda-agent/pcb-trunk-summary.yaml` 供 Stage 5 终审。严格只读预览，绝不静默写铜。",
+      parameters: Type.Object({
+        save_summary: Type.Optional(
+          Type.Boolean({ description: "是否同步写入 .eda-agent/pcb-trunk-summary.yaml，默认 true" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/trunk-route/preview",
+          {
+            cwd: ctx.cwd,
+            save_summary: params.save_summary ?? true,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   // Dynamically sync optional vision / OCR tools against tools-config.json before each turn
   // so disabled tools are completely hidden from the model and toggling in Settings takes effect live.
   pi.on("before_agent_start", () => {

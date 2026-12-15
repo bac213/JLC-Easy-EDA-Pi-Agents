@@ -19,6 +19,14 @@ import { capturePcbSceneReadOnly, createPcbLayout, listPcbGuiSessions } from './
 import { piLayoutAgent } from './pcb/piLayoutAgent.js';
 import { readPcbBrief, readPcbConstraints, savePcbBrief, scanProjectForPcbHandoff } from './pcb/briefStore.js';
 import {
+  computeTopologyMatrix,
+  loadCompressedModuleDigests,
+  previewFloorplanPlacement,
+  previewInterModuleTrunks,
+  readPcbFloorplan,
+  savePcbFloorplan,
+} from './pcb/floorplanService.js';
+import {
   buildModuleDigestFromReview,
   createChatProposalStore,
   detectLayoutDegradations,
@@ -1464,6 +1472,166 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
         const ok = body.applied === true ? chatProposals.markApplied(id) : chatProposals.dismiss(id);
         sendJson(200, { ok, id });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/topology-matrix' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        const brief = readPcbBrief(cwd);
+        if (!brief) {
+          sendJson(400, { ok: false, error: '尚未生成 .eda-agent/pcb-brief.yaml，请先运行 Stage 1 交接建档 (pcb_handoff)' });
+          return;
+        }
+        let scene = null;
+        if (body.include_pcb !== false) {
+          const requestedSession =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          try {
+            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            scene = snap.scene;
+          } catch {
+            /* best-effort live PCB read */
+          }
+        }
+        const matrix = computeTopologyMatrix(brief, scene);
+        sendJson(200, {
+          ok: true,
+          project_name: brief.project_name,
+          has_existing_floorplan: Boolean(readPcbFloorplan(cwd)),
+          ...matrix,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/floorplan/preview' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        const brief = cwd ? readPcbBrief(cwd) : null;
+        const payload =
+          typeof body.floorplan_yaml === 'string'
+            ? (await import('yaml')).parse(body.floorplan_yaml)
+            : body.floorplan;
+        let scene = null;
+        if (body.include_pcb !== false) {
+          const requestedSession =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          try {
+            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            scene = snap.scene;
+          } catch {
+            /* offline floorplan preview is fine without live PCB */
+          }
+        }
+        const preview = previewFloorplanPlacement(payload, brief, scene);
+        sendJson(200, { ok: true, ...preview });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/floorplan/save' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        const payload =
+          typeof body.floorplan_yaml === 'string'
+            ? (await import('yaml')).parse(body.floorplan_yaml)
+            : body.floorplan;
+        const brief = readPcbBrief(cwd);
+        const check = previewFloorplanPlacement(payload, brief, null);
+        if (!check.valid && body.force !== true) {
+          sendJson(400, {
+            ok: false,
+            error: '整板规划存在阻断性几何冲突（分区超板框/重叠或主件过近），未落盘',
+            issues: check.issues,
+          });
+          return;
+        }
+        const saved = savePcbFloorplan(cwd, payload);
+        sendJson(200, {
+          ok: true,
+          yaml_path: saved.yamlPath,
+          md_path: saved.mdPath,
+          zone_count: saved.floorplan.zones.length,
+          anchor_count: saved.floorplan.anchors.length,
+          power_tree_count: saved.floorplan.power_tree.length,
+          proposed_macro_crossings: check.proposed_macro_crossings,
+          warnings: check.issues.filter((i) => i.severity === 'warn'),
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/module-digests/load' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        const brief = readPcbBrief(cwd);
+        const floorplan = readPcbFloorplan(cwd);
+        const loaded = loadCompressedModuleDigests(cwd, brief, floorplan);
+        sendJson(200, { ok: true, ...loaded });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/trunk-route/preview' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        const brief = readPcbBrief(cwd);
+        const floorplan = readPcbFloorplan(cwd);
+        const result = previewInterModuleTrunks({
+          workspaceDir: cwd,
+          brief,
+          floorplan,
+          saveSummary: body.save_summary !== false,
+        });
+        sendJson(200, { ok: true, ...result });
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
