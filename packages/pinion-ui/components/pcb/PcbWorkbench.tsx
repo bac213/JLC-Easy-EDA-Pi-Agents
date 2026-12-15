@@ -12,6 +12,7 @@ import {
   type Approval,
   type ChatPcbProposalItem,
   type Choice,
+  type PcbLayoutSessionState,
   type PlacementEdit,
   type Review,
   type Session,
@@ -78,6 +79,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     source: Review; data?: PcbCopperPreview; error?: string;
   }>();
   const [chatProposals, setChatProposals] = useState<ChatPcbProposalItem[]>([]);
+  const [layoutSession, setLayoutSession] = useState<PcbLayoutSessionState | null>(null);
   const [combinedReceipt, setCombinedReceipt] = useState<{ count: number; addedTracks: number } | null>(null);
 
   const shell = useRef<HTMLDivElement>(null);
@@ -320,14 +322,131 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         .catch(() => {});
     };
     fetchProposals();
-    const timer = setInterval(fetchProposals, 8000);
+    const timer = setInterval(fetchProposals, layoutSession?.isStreaming ? 2500 : 8000);
     window.addEventListener("focus", fetchProposals);
     return () => {
       alive = false;
       clearInterval(timer);
       window.removeEventListener("focus", fetchProposals);
     };
-  }, [isDemo, session, stage]);
+  }, [isDemo, session, stage, layoutSession?.isStreaming]);
+
+  // Poll live status of the auto-created multi-step `pcb_layout` session while streaming.
+  useEffect(() => {
+    const sid = layoutSession?.sessionId;
+    if (!sid || !layoutSession?.isStreaming) return;
+    let alive = true;
+    const poll = () => {
+      void fetch(`/api/eda/pcb/layout-session?sessionId=${encodeURIComponent(sid)}`, {
+        cache: "no-store",
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            data:
+              | {
+                  ok?: boolean;
+                  isStreaming?: boolean;
+                  toolCalls?: number;
+                  lastToolName?: string | null;
+                  lastAssistantText?: string;
+                  liveError?: string | null;
+                }
+              | null,
+          ) => {
+            if (!alive || !data?.ok) return;
+            setLayoutSession((prev) =>
+              prev && prev.sessionId === sid
+                ? {
+                    ...prev,
+                    starting: false,
+                    isStreaming: Boolean(data.isStreaming),
+                    toolCalls: data.toolCalls ?? prev.toolCalls,
+                    lastToolName: data.lastToolName ?? prev.lastToolName,
+                    lastAssistantText: data.lastAssistantText || prev.lastAssistantText,
+                    error: data.liveError ?? prev.error,
+                  }
+                : prev,
+            );
+          },
+        )
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 2000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [layoutSession?.sessionId, layoutSession?.isStreaming]);
+
+  async function startMultiStepSession() {
+    if (isDemo || !approval?.ticket || !review || busy.current) return;
+    setMessage("");
+    setLayoutSession({
+      sessionId: "",
+      sessionName: `[PCB局部] ${review.anchor.ref} 多步布局与补线`,
+      sessionUrl: "",
+      model: "pcb_layout",
+      starting: true,
+      isStreaming: true,
+      toolCalls: 0,
+    });
+    try {
+      const res = await fetch("/api/eda/pcb/layout-session", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ticket: approval.ticket,
+          session,
+          anchorRef: review.anchor.ref,
+          lockedRefs: agentLocks,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        sessionId?: string;
+        sessionName?: string;
+        sessionUrl?: string;
+        model?: string;
+      };
+      if (!res.ok || !data.ok || !data.sessionId) {
+        setLayoutSession(null);
+        setMessage(data.error || "启动多步 PCB 布局会话失败");
+        return;
+      }
+      setLayoutSession({
+        sessionId: data.sessionId,
+        sessionName: data.sessionName || `[PCB局部] ${review.anchor.ref} 多步布局与补线`,
+        sessionUrl: data.sessionUrl || `/?session=${encodeURIComponent(data.sessionId)}`,
+        model: data.model || "pcb_layout",
+        starting: false,
+        isStreaming: true,
+        toolCalls: 0,
+      });
+    } catch (e) {
+      setLayoutSession(null);
+      setMessage(e instanceof Error ? e.message : "启动多步 PCB 布局会话失败");
+    }
+  }
+
+  async function stopMultiStepSession() {
+    const sid = layoutSession?.sessionId;
+    if (!sid) {
+      setLayoutSession(null);
+      return;
+    }
+    try {
+      await fetch("/api/eda/pcb/layout-session", {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: sid }),
+      });
+    } finally {
+      setLayoutSession((prev) => (prev && prev.sessionId === sid ? { ...prev, isStreaming: false, starting: false } : prev));
+    }
+  }
 
   function syncConstraints(payload: Record<string, unknown>) {
     if (isDemo) return;
@@ -363,11 +482,51 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     }
   }
 
-  async function applyChatProposal(proposal: ChatPcbProposalItem) {
-    if (!proposal.edit) return;
+  async function applyChatProposal(proposal: ChatPcbProposalItem, openCopperAfter = false) {
+    const chain = proposal.edits?.length ? proposal.edits : proposal.edit ? [proposal.edit] : [];
+    if (!chain.length || isDemo || busy.current || !approval?.ticket || stage !== "ready" || choice === "translation") {
+      return;
+    }
     setHover(undefined);
-    await adjust(proposal.edit);
-    dismissChatProposal(proposal.id, true);
+    stopTrial();
+    busy.current = true;
+    setStage("reading");
+    setMessage("");
+    let currentTicket = approval.ticket;
+    let latestApproval: Approval = approval;
+    const prevBase = base;
+    try {
+      for (let i = 0; i < chain.length; i++) {
+        const next = await layout.adjust(
+          currentTicket,
+          chain[i],
+          true,
+          i === 0 && choice === "before" ? "before" : undefined,
+        );
+        latestApproval = next;
+        if (!next.ticket) break;
+        currentTicket = next.ticket;
+      }
+      setApproval(latestApproval);
+      const nextChoice: Choice = latestApproval.restoredBefore ? "before" : "best";
+      setChoice(nextChoice);
+      if (prevBase) {
+        setPrevious({ before: prevBase, after: chooseReview(latestApproval, nextChoice) });
+      }
+      highlight("");
+      dismissChatProposal(proposal.id, true);
+      if (openCopperAfter) {
+        setPatch(undefined);
+        setStageMode("routing");
+        setPanel("routes");
+        setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "采纳多步建议失败，请重新读取");
+    } finally {
+      busy.current = false;
+      setStage(Date.now() >= latestApproval.expires ? "expired" : "ready");
+    }
   }
 
   function toggleLock(ref: string) {
@@ -692,10 +851,17 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             </button>
             <button
               type="button"
-              onClick={() => void applyChatProposal(activeChatProposals[0])}
+              onClick={() => void applyChatProposal(activeChatProposals[0], true)}
+              className="rounded-lg bg-success px-2.5 py-1 text-[11px] font-medium text-primary-fg transition hover:brightness-110"
+            >
+              采纳{(activeChatProposals[0].stepCount ?? 1) > 1 ? ` ${activeChatProposals[0].stepCount} 步` : ""}并补引线
+            </button>
+            <button
+              type="button"
+              onClick={() => void applyChatProposal(activeChatProposals[0], false)}
               className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-fg transition hover:bg-accent-hover"
             >
-              采纳到预览
+              仅采纳摆件
             </button>
             <button
               type="button"
@@ -806,6 +972,15 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             }}
             onAcceptAgent={(edit) => void adjust(edit)}
             onDismissAgent={stopTrial}
+            layoutSession={layoutSession}
+            sessionProposals={activeChatProposals}
+            onStartLayoutSession={() => void startMultiStepSession()}
+            onStopLayoutSession={() => void stopMultiStepSession()}
+            onApplyChatProposal={(p, openCopper) => void applyChatProposal(p, openCopper)}
+            onDismissChatProposal={(id) => {
+              setHover(undefined);
+              dismissChatProposal(id);
+            }}
           />
         </main>
       ) : (

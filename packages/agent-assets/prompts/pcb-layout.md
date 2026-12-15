@@ -12,11 +12,11 @@
      - **对称/差分通道断裂（`pair_channel_broken`）**：成对支路被拆分错位或交叉；
      - **反焊盘折返绕行（`local_route_unresolved`）**：两脚阻容焊盘背对主件导致 U 型穿腹折返，优先用 `rotate 180` 修正；
      - **装配留空被吞噬**：连接器插口、返修高件周边没有用 `eda_pcb_constraints` 登记 `assembly_clearances`。
-3. **标准工作流（全链路沙盒验证 + 压缩交接）**：
-   - ① `eda_pcb_inspect_selection`：看清当前局部图、信号权重、降质告警与 live `ticket`。
-   - ② `eda_pcb_trial_edit`：针对识别出的降质，提出 1–3 个具体 `move / rotate / swap / batch` 方案并在沙盒验证指标 Diff 与预览图（候选会自动推送到 `/pcb-layout` 待审栏，绝不打断人工拖拽）。
+3. **标准工作流（多步串联沙盒精修 → M4b 同层补引线核验 → 压缩交接）**：
+   - ① `eda_pcb_inspect_selection`：看清当前局部图、信号权重、降质告警与 live `ticket`（若由工作台自动派发并给出了 live `ticket`，**务必传入 `ticket` 复用**，切勿破坏工作台当前预览）。
+   - ② `eda_pcb_trial_edit`（支持多步串联）：针对识别出的降质，逐步试算 `move / rotate / swap / batch`；第 2 步起传入上一步的 `chain_from_proposal_id` 把多步优化串成一条完整链路（每步均可看新图复核，不满意则从更优节点分叉；候选会自动同步到 `/pcb-layout` 待审栏，绝不打断人工拖拽）。
    - ③ `eda_pcb_constraints`：把已确认的锁定位号、四边装配留空 `[上,右,下,左]` mm 与受保护出口持久化到 `.eda-agent/pcb-constraints.yaml`，与工作台双向同步。
-   - ④ `eda_pcb_preview_copper`：在摆件满意后做 M4b 只读同层可核验补线检查，提前暴露无法自动布通的约束缺口。
+   - ④ `eda_pcb_preview_copper`（摆件后必做补引线核验）：传入 `ticket` 与最终的 `proposal_id`，直接在多步精修后的最新位姿上做 M4b 只读同层可核验补线检查；若发现 `unsupported_count > 0` 或关键出口受阻，可再串联 1~2 步 `eda_pcb_trial_edit` 疏通并复检补引线，让工程师在工作台一键「采纳全部步骤并补引线」。
    - ⑤ `eda_pcb_export_module_digest`：局部模块经人工确认定型后，把成果压缩为 30–60 行的 `.eda-agent/pcb-modules/<module_id>.yaml`（占区包络 + 外引出口坐标/方向/优先级），交棒给 Stage 4（`pcb_floorplan`）连通跨模组干线。
 
 【严格红线】

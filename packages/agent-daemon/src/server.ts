@@ -1083,59 +1083,139 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    if (urlPath === '/api/eda/pcb/ticket-context' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const ticket = reqUrl.searchParams.get('ticket')?.trim() || '';
+        const ctx = ticket ? pcbLayout.getTicketContext(ticket) : null;
+        if (!ctx) {
+          sendJson(404, { ok: false, error: '当前预览票据已过期或不存在，请先在工作台重新读取选区' });
+          return;
+        }
+        const workspaceDir = resolveWorkspaceForProject(ctx.scene.target.project);
+        const partNames = new Map<string, string>(
+          ctx.scene.parts.filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
+        );
+        const degradations = detectLayoutDegradations(ctx.review, ctx.brief, ctx.constraints, partNames);
+        sendJson(200, {
+          ok: true,
+          ticket,
+          session: ctx.session,
+          workspace_dir: workspaceDir,
+          anchor_ref: ctx.review.anchor.ref,
+          anchor_name: ctx.review.anchor.name,
+          move_refs: ctx.review.moves.map((m) => m.ref),
+          skipped_count: ctx.review.skipped.length,
+          locked_refs: ctx.locked,
+          has_brief: Boolean(ctx.brief),
+          degradations,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
     if (urlPath === '/api/eda/pcb/inspect-selection' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
-        const sessions = await listPcbGuiSessions(bridge);
-        const requested =
-          typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
-        const picked = requested
-          ? sessions.find((s) => s.id === requested)
-          : sessions.length === 1
-            ? sessions[0]
-            : undefined;
-        if (!picked) {
-          sendJson(400, {
-            ok: false,
-            error:
-              sessions.length === 0
-                ? '未检测到打开的嘉立创 PCB 窗口，请先打开目标 PCB 后重试。'
-                : `检测到 ${sessions.length} 个嘉立创窗口，请先通过 session 指定目标窗口。`,
-            sessions,
-          });
-          return;
+        const existingTicket =
+          typeof body.ticket === 'string' && body.ticket.trim() ? body.ticket.trim() : undefined;
+        const existingCtx = existingTicket ? pcbLayout.getTicketContext(existingTicket) : null;
+
+        let pickedId: string;
+        let pickedTitle = 'JLCEDA Pro';
+        let ticket: string | null = null;
+        let previewBriefEvidence: unknown = [];
+        let previewPersistedConstraints: unknown = null;
+        let ctx = existingCtx;
+        let review: Parameters<typeof extractReviewMetrics>[0];
+
+        if (existingCtx && existingTicket) {
+          // Reuse the workbench's live ticket cleanly without retiring/invalidating it!
+          pickedId = existingCtx.session;
+          ticket = existingTicket;
+          review = existingCtx.review;
+          const anchorBody = existingCtx.scene.parts.find((p) => p.ref === review.anchor.ref);
+          if (existingCtx.brief) {
+            const { projectBriefForAnchor } = await import('./pcb/briefStore.js');
+            previewBriefEvidence = projectBriefForAnchor(
+              existingCtx.brief,
+              review.anchor.ref,
+              review.moves.map((m) => m.ref),
+              anchorBody?.pins,
+            ).evidence;
+          }
+          previewPersistedConstraints = existingCtx.constraints
+            ? {
+                lockedRefs: existingCtx.constraints.locked_refs,
+                protectedExits: existingCtx.constraints.protected_exits,
+                priorityTargets: existingCtx.constraints.priority_targets,
+              }
+            : null;
+        } else {
+          const sessions = await listPcbGuiSessions(bridge);
+          const requested =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          const picked = requested
+            ? sessions.find((s) => s.id === requested)
+            : sessions.length === 1
+              ? sessions[0]
+              : undefined;
+          if (!picked) {
+            sendJson(400, {
+              ok: false,
+              error:
+                sessions.length === 0
+                  ? '未检测到打开的嘉立创 PCB 窗口，请先打开目标 PCB 后重试。'
+                  : `检测到 ${sessions.length} 个嘉立创窗口，请先通过 session 指定目标窗口。`,
+              sessions,
+            });
+            return;
+          }
+          pickedId = picked.id;
+          pickedTitle = picked.title;
+          const preview = (await pcbLayout({
+            action: 'preview',
+            session: picked.id,
+            compare: true,
+            discover: true,
+          })) as Record<string, unknown>;
+          ticket = typeof preview.ticket === 'string' ? preview.ticket : null;
+          ctx = ticket ? pcbLayout.getTicketContext(ticket) : null;
+          review = ctx?.review ?? (preview.review as Parameters<typeof extractReviewMetrics>[0]);
+          previewBriefEvidence = preview.briefEvidence ?? [];
+          previewPersistedConstraints = preview.persistedConstraints ?? null;
         }
-        const preview = (await pcbLayout({
-          action: 'preview',
-          session: picked.id,
-          compare: true,
-          discover: true,
-        })) as Record<string, unknown>;
-        const ticket = typeof preview.ticket === 'string' ? preview.ticket : null;
-        const ctx = ticket ? pcbLayout.getTicketContext(ticket) : null;
-        const review = ctx?.review ?? (preview.review as Parameters<typeof extractReviewMetrics>[0]);
+
         const partNames = new Map<string, string>(
           (ctx?.scene.parts ?? []).filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
         );
         const degradations = detectLayoutDegradations(review, ctx?.brief, ctx?.constraints, partNames);
         const metrics = extractReviewMetrics(review);
         const previewPngBase64 = ticket ? await pcbLayout.renderTicketPreviewPng(ticket) : undefined;
+        const sourceSessionId =
+          typeof body.source_session_id === 'string' && body.source_session_id.trim()
+            ? body.source_session_id.trim()
+            : undefined;
         const proposal = ticket
           ? chatProposals.add({
-              session: picked.id,
+              session: pickedId,
               ticket,
               anchorRef: review.anchor.ref,
               kind: 'inspection',
               summary: `${review.anchor.ref} 局部选区快照：拟放 ${review.moves.length} 件，保留 ${review.skipped.length} 件`,
+              sourceSessionId,
               degradations,
               previewPngBase64,
             })
           : null;
-        const workbenchUrl = `/pcb-layout?session=${encodeURIComponent(picked.id)}${proposal ? `&proposal=${encodeURIComponent(proposal.id)}` : ''}`;
+        const workbenchUrl = `/pcb-layout?session=${encodeURIComponent(pickedId)}${proposal ? `&proposal=${encodeURIComponent(proposal.id)}` : ''}`;
         sendJson(200, {
           ok: true,
-          session: picked.id,
-          session_title: picked.title,
+          reused_live_ticket: Boolean(existingCtx),
+          session: pickedId,
+          session_title: pickedTitle,
           ticket,
           proposal_id: proposal?.id ?? null,
           workbench_url: workbenchUrl,
@@ -1166,8 +1246,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               .filter((r) => Boolean(r.reason))
               .map((r) => ({ kind: r.kind, ref: r.ref, pin: r.pin, net: r.net, reason: r.reason })),
           },
-          brief_evidence: preview.briefEvidence ?? [],
-          persisted_constraints: preview.persistedConstraints ?? null,
+          brief_evidence: previewBriefEvidence,
+          persisted_constraints: previewPersistedConstraints,
           preview_png_base64: previewPngBase64,
         });
       } catch (e) {
@@ -1186,18 +1266,60 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
         const prior = body.prior === 'before' ? 'before' : undefined;
         const reason = typeof body.reason === 'string' ? body.reason.trim() : undefined;
-        const sim = await pcbLayout.simulateTicketEdit(ticket, body.edit, prior);
-        const beforeMetrics = extractReviewMetrics(sim.beforeReview);
-        const afterMetrics = extractReviewMetrics(sim.afterReview);
-        const metricsDiff = diffReviewMetrics(beforeMetrics, afterMetrics);
+        const chainFromId =
+          typeof body.chain_from_proposal_id === 'string' && body.chain_from_proposal_id.trim()
+            ? body.chain_from_proposal_id.trim()
+            : undefined;
+        const sourceSessionId =
+          typeof body.source_session_id === 'string' && body.source_session_id.trim()
+            ? body.source_session_id.trim()
+            : undefined;
+
+        const parentProposal = chainFromId ? chatProposals.get(chainFromId) : null;
+        if (chainFromId) {
+          if (!parentProposal || parentProposal.ticket !== ticket || !parentProposal.planSnapshot) {
+            sendJson(400, {
+              ok: false,
+              error: 'chain_from_proposal_id 无效、已过期或不属于当前 ticket',
+            });
+            return;
+          }
+        }
+        const priorEdits = parentProposal
+          ? parentProposal.edits ?? (parentProposal.edit ? [parentProposal.edit] : [])
+          : [];
+        if (priorEdits.length >= 16) {
+          sendJson(400, { ok: false, error: '单链多步试排最多串联 16 步，请先在工作台采纳阶段成果' });
+          return;
+        }
+
+        const sim = await pcbLayout.simulateTicketEdit(
+          ticket,
+          body.edit,
+          prior,
+          parentProposal?.planSnapshot as Parameters<typeof pcbLayout.simulateTicketEdit>[3],
+        );
+        const stepMetricsDiff = diffReviewMetrics(
+          extractReviewMetrics(sim.beforeReview),
+          extractReviewMetrics(sim.afterReview),
+        );
+        const cumulativeMetricsDiff = diffReviewMetrics(
+          extractReviewMetrics(sim.ticketBaselineReview),
+          extractReviewMetrics(sim.afterReview),
+        );
         const simPartNames = new Map<string, string>(
           sim.scene.parts.filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
         );
         const beforeDeg = detectLayoutDegradations(sim.beforeReview, sim.brief, sim.constraints, simPartNames);
         const afterDeg = detectLayoutDegradations(sim.afterReview, sim.brief, sim.constraints, simPartNames);
+        const edits = [...priorEdits, sim.edit];
+        const stepPrefix = edits.length > 1 ? `[${edits.length} 步联动] ` : '';
         const summary =
-          reason ||
-          `${sim.anchorRef} 局部试排：${metricsDiff.badges.slice(0, 3).join(' · ')}`;
+          `${stepPrefix}${reason || `${sim.anchorRef} 局部试排：${cumulativeMetricsDiff.badges.slice(0, 3).join(' · ')}`}`;
+
+        if (parentProposal) {
+          chatProposals.dismiss(parentProposal.id);
+        }
         const proposal = chatProposals.add({
           session: sim.session,
           ticket: sim.ticket,
@@ -1206,7 +1328,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           summary,
           reason,
           edit: sim.edit,
-          metricsDiff,
+          edits,
+          parentProposalId: parentProposal?.id,
+          sourceSessionId: sourceSessionId ?? parentProposal?.sourceSessionId,
+          planSnapshot: sim.plan,
+          metricsDiff: cumulativeMetricsDiff,
           warning: sim.warning,
           degradations: afterDeg,
           previewPngBase64: sim.previewPngBase64,
@@ -1215,18 +1341,22 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         sendJson(200, {
           ok: true,
           proposal_id: proposal.id,
+          parent_proposal_id: parentProposal?.id ?? null,
+          step_count: edits.length,
           session: sim.session,
           ticket: sim.ticket,
           anchor_ref: sim.anchorRef,
           workbench_url: workbenchUrl,
           edit: sim.edit,
+          edits,
           summary,
           warning: sim.warning ?? null,
-          metrics_diff: metricsDiff,
+          metrics_diff: cumulativeMetricsDiff,
+          step_metrics_diff: stepMetricsDiff,
           degradations_before: beforeDeg,
           degradations_after: afterDeg,
           preview_png_base64: sim.previewPngBase64,
-          note: '本操作仅在沙盒内模拟并推送至工作台待审队列，未向嘉立创画布写入任何修改，也不会打断人工拖拽。',
+          note: '本操作仅在沙盒内模拟并推送至工作台待审队列，未向嘉立创画布写入任何修改；可继续传入 chain_from_proposal_id 串联下一步，或传 proposal_id 给 eda_pcb_preview_copper 核验补引线。',
         });
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -1240,15 +1370,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const ticket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
         const choice =
           body.choice === 'translation' || body.choice === 'before' ? body.choice : 'best';
+        const proposalId =
+          typeof body.proposal_id === 'string' && body.proposal_id.trim()
+            ? body.proposal_id.trim()
+            : undefined;
         if (!ticket) {
           sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
           return;
         }
-        const preview = (await pcbLayout({
-          action: 'copper',
-          ticket,
-          choice,
-        })) as {
+        let preview: {
           segments: Array<{ id: string; net: string; status: string; widthMm?: number; reason?: string }>;
           exits: number;
           unresolvedExits: number;
@@ -1257,12 +1387,42 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           trackMm: number;
           edgeMm: number;
         };
+        const targetProposal = proposalId ? chatProposals.get(proposalId) : null;
+        if (proposalId) {
+          if (!targetProposal || targetProposal.ticket !== ticket || !targetProposal.planSnapshot) {
+            sendJson(400, { ok: false, error: 'proposal_id 无效、已过期或不属于当前 ticket' });
+            return;
+          }
+          preview = (await pcbLayout.previewCopperForPlan(
+            ticket,
+            targetProposal.planSnapshot as Parameters<typeof pcbLayout.previewCopperForPlan>[1],
+          )) as typeof preview;
+        } else {
+          preview = (await pcbLayout({
+            action: 'copper',
+            ticket,
+            choice,
+          })) as typeof preview;
+        }
         const proposed = preview.segments.filter((s) => s.status === 'proposed');
         const unsupported = preview.segments.filter((s) => s.status === 'unsupported');
+        const proposedNets = [...new Set(proposed.map((s) => s.net))];
+        if (targetProposal) {
+          chatProposals.attachCopper(targetProposal.id, {
+            proposedCount: proposed.length,
+            unsupportedCount: unsupported.length,
+            exits: preview.exits,
+            unresolvedExits: preview.unresolvedExits,
+            proposedNets,
+            widthMm: preview.widthMm,
+            checkedAt: Date.now(),
+          });
+        }
         sendJson(200, {
           ok: true,
           ticket,
           choice,
+          proposal_id: targetProposal?.id ?? null,
           read_only: true,
           rules_mm: {
             width: preview.widthMm,
@@ -1274,9 +1434,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           unsupported_count: unsupported.length,
           exits: preview.exits,
           unresolved_exits: preview.unresolvedExits,
-          proposed_nets: [...new Set(proposed.map((s) => s.net))],
+          proposed_nets: proposedNets,
           unsupported_items: unsupported.map((s) => ({ net: s.net, reason: s.reason ?? '需人工核实' })),
-          note: '仅做 M4b 只读同层可核验铜线预估，未向画布写入铜线。',
+          note: targetProposal
+            ? '已完成该多步试排方案的 M4b 只读同层补引线核验（已同步附加到工作台待审卡片），未向画布写入铜线。'
+            : '仅做 M4b 只读同层可核验铜线预估，未向画布写入铜线。',
         });
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -1452,6 +1614,10 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           summary: p.summary,
           reason: p.reason,
           edit: p.edit,
+          edits: p.edits ?? (p.edit ? [p.edit] : []),
+          stepCount: (p.edits ?? (p.edit ? [p.edit] : [])).length,
+          sourceSessionId: p.sourceSessionId,
+          copperSummary: p.copperSummary,
           metricsDiff: p.metricsDiff,
           warning: p.warning,
           degradations: p.degradations,

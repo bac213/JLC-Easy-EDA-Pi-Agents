@@ -2,12 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PcbChatToolCard, isPcbToolName } from "@/components/pcb/PcbChatToolCard";
+import { PcbAgentTrialCard } from "@/components/pcb/PcbAgentTrialCard";
 import { PcbTransactionFooter } from "@/components/pcb/PcbTransactionFooter";
 import { buildTransactionManifest, deriveConstraints } from "@/lib/eda/pcb-workbench";
 import { createOfflinePcbDemoBundle } from "@/lib/eda/pcb-demo-fixture";
 import { POST as postLayout } from "@/app/api/eda/pcb/layout/route";
+import { POST as postLayoutSession } from "@/app/api/eda/pcb/layout-session/route";
 import { GET as getConstraints, POST as postConstraints } from "@/app/api/eda/pcb/constraints/route";
 import { GET as getProposals, POST as postProposals } from "@/app/api/eda/pcb/proposals/route";
+import { freshDb, cleanupDbs } from "./helpers/test-env";
+import { getDb } from "@/lib/db";
+import { writeAgentRoleModels } from "@/lib/control/agentRoleModels";
 
 describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
   test("PcbChatToolCard renders trial diff, anti-degradation alerts, and workbench jump link", () => {
@@ -181,5 +186,88 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
       body: JSON.stringify({ action: "confirmCombined", ticket: "t1", choice: "best", copperDigest: "short" }),
     });
     expect((await postLayout(badReq)).status).toBe(400);
+  });
+
+  test("Multi-step PCB layout session enforces dedicated pcb_layout model (zero fallback to script) and renders live copper-adopt card", async () => {
+    try {
+      await freshDb();
+      // Configure ONLY SCH script -> POST /api/eda/pcb/layout-session must reject with 400 mentioning pcb_layout
+      writeAgentRoleModels(await getDb(), { script: { provider: "local", modelId: "sch-only" } });
+      const req = new Request("http://127.0.0.1:49630/api/eda/pcb/layout-session", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:49630",
+          origin: "http://127.0.0.1:49630",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ticket: "live-ticket", session: "s1", anchorRef: "U1" }),
+      });
+      const resp = await postLayoutSession(req);
+      expect(resp.status).toBe(400);
+      expect((await resp.json()).error).toContain("pcb_layout");
+    } finally {
+      await cleanupDbs();
+    }
+
+    const html = renderToStaticMarkup(
+      createElement(PcbAgentTrialCard, {
+        running: false,
+        selected: 0,
+        onSelect: () => {},
+        showingProposal: false,
+        isDemo: false,
+        onRun: () => {},
+        onToggleView: () => {},
+        onAccept: () => {},
+        onDismiss: () => {},
+        onStartSession: () => {},
+        onStopSession: () => {},
+        onApplyProposal: () => {},
+        layoutSession: {
+          sessionId: "sess-pcb-1",
+          sessionName: "[PCB局部] U1 多步布局与补线",
+          sessionUrl: "/?session=sess-pcb-1",
+          model: "google/gemini-2.5-pro",
+          isStreaming: false,
+          toolCalls: 4,
+          lastToolName: "eda_pcb_preview_copper",
+          lastAssistantText: "已完成 2 步联动精修并核验 5 段 M4b 同层铜线可直连。",
+        },
+        sessionProposals: [
+          {
+            id: "prop-2",
+            session: "s1",
+            ticket: "live-ticket",
+            anchorRef: "U1",
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 60_000,
+            kind: "trial_edit",
+            summary: "[2 步联动] 让出 MCLK 通道并翻转 C95",
+            stepCount: 2,
+            edits: [
+              { kind: "move", ref: "C88", rightMm: 0, upMm: -0.25 },
+              { kind: "rotate", ref: "C95", turn: 180 },
+            ],
+            copperSummary: {
+              proposedCount: 5,
+              unsupportedCount: 0,
+              exits: 4,
+              unresolvedExits: 0,
+              proposedNets: ["MCLK", "A3V3"],
+              widthMm: 0.15,
+              checkedAt: Date.now(),
+            },
+            degradations: [],
+          },
+        ],
+      }),
+    );
+
+    expect(html).toContain("Agent 多步布局与补线");
+    expect(html).toContain("对话实况");
+    expect(html).toContain("/?session=sess-pcb-1");
+    expect(html).toContain("2 步联动");
+    expect(html).toContain("M4b 铜线 5 段可直连");
+    expect(html).toContain("采纳全部 2 步并补引线");
   });
 });

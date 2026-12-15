@@ -12,8 +12,10 @@ import {
   routeSummary,
   type AgentReport,
   type Approval,
+  type ChatPcbProposalItem,
   type Choice,
   type Ownership,
+  type PcbLayoutSessionState,
   type PlacementEdit,
   type Review,
   type Scope,
@@ -66,6 +68,12 @@ export function PcbInspector({
   onToggleAgentView,
   onAcceptAgent,
   onDismissAgent,
+  layoutSession,
+  sessionProposals,
+  onStartLayoutSession,
+  onStopLayoutSession,
+  onApplyChatProposal,
+  onDismissChatProposal,
 }: {
   approval: Approval;
   review: Review;
@@ -101,6 +109,12 @@ export function PcbInspector({
   onToggleAgentView: () => void;
   onAcceptAgent: (edit: PlacementEdit) => void;
   onDismissAgent: () => void;
+  layoutSession?: PcbLayoutSessionState | null;
+  sessionProposals?: ChatPcbProposalItem[];
+  onStartLayoutSession?: () => void;
+  onStopLayoutSession?: () => void;
+  onApplyChatProposal?: (proposal: ChatPcbProposalItem, openCopper?: boolean) => void;
+  onDismissChatProposal?: (id: string) => void;
 }) {
   const canAgent =
     (isDemo || (Boolean(approval.ticket) && approval.editDepth !== undefined)) &&
@@ -250,6 +264,12 @@ export function PcbInspector({
                 onToggleView={onToggleAgentView}
                 onAccept={onAcceptAgent}
                 onDismiss={onDismissAgent}
+                layoutSession={layoutSession}
+                sessionProposals={sessionProposals}
+                onStartSession={onStartLayoutSession}
+                onStopSession={onStopLayoutSession}
+                onApplyProposal={onApplyChatProposal}
+                onDismissProposal={onDismissChatProposal}
               />
             )}
 

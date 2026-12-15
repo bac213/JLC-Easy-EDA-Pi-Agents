@@ -2411,11 +2411,21 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         "只读采集当前嘉立创 PCB 选区（自动灌入 `.eda-agent/pcb-brief.yaml` 已确认退耦归属、信号类别与 `.eda-agent/pcb-constraints.yaml` 持久化装配留空/锁定位号），返回主件与外围指标、启发式降质清单（如时钟出口受阻、退耦内外序挤反、对称通道断裂）、局部图预览及 live ticket。绝不修改画布。",
       parameters: Type.Object({
         session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+        ticket: Type.Optional(
+          Type.String({
+            description:
+              "可选：工作台已有 live ticket 时务必传入以复用实时快照（绝不失效工作台当前预览与人工微调）",
+          }),
+        ),
       }),
       async execute(_toolCallId, params, signal) {
         const result = (await postJson(
           "/api/eda/pcb/inspect-selection",
-          { session: params.session },
+          {
+            session: params.session,
+            ticket: params.ticket,
+            source_session_id: process.env.EDA_SESSION_ID,
+          },
           35000,
           signal,
         )) as { ok?: boolean; preview_png_base64?: string; [k: string]: unknown };
@@ -2478,6 +2488,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ]),
         reason: Type.Optional(Type.String({ description: "中文工程调整依据（例如：为 MCLK 让出直出走廊 / 纠正 100nF 内圈次序）" })),
+        chain_from_proposal_id: Type.Optional(
+          Type.String({
+            description:
+              "可选（多步串联核心参数）：传入上一步 eda_pcb_trial_edit 返回的 proposal_id，在该步结果之上继续叠加本步编辑，形成完整多步精修链",
+          }),
+        ),
         prior: Type.Optional(Type.Literal("before", { description: "可选：基于让位前方案试排" })),
       }),
       async execute(_toolCallId, params, signal) {
@@ -2487,6 +2503,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ticket: params.ticket,
             edit: params.edit,
             reason: params.reason,
+            chain_from_proposal_id: params.chain_from_proposal_id,
+            source_session_id: process.env.EDA_SESSION_ID,
             prior: params.prior,
           },
           30000,
@@ -2516,9 +2534,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         "针对当前局部 ticket 触发嘉立创实板规则 + 焊盘回读的 M4b 同层可核验补线预览：返回官方线宽/间距规则、可直连线段数、不可自动生成铜线的未决项原因。严格只读，绝不写入铜线。",
       parameters: Type.Object({
         ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
+        proposal_id: Type.Optional(
+          Type.String({
+            description:
+              "可选（多步后补引线核心参数）：传入 eda_pcb_trial_edit 返回的 proposal_id，直接对多步精修后的最新位姿做 M4b 实板规则同层补线核验，并同步挂到工作台待审卡片",
+          }),
+        ),
         choice: Type.Optional(
           Type.Union([Type.Literal("best"), Type.Literal("translation"), Type.Literal("before")], {
-            description: "预览哪个候选方案的铜线，默认 best",
+            description: "未传 proposal_id 时预览哪个基线方案的铜线，默认 best",
           }),
         ),
       }),
@@ -2527,6 +2551,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           "/api/eda/pcb/preview-copper",
           {
             ticket: params.ticket,
+            proposal_id: params.proposal_id,
             choice: params.choice ?? "best",
           },
           35000,

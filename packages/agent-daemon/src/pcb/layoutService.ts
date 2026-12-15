@@ -659,7 +659,12 @@ export function createPcbLayout(
     }
   }
 
-  async function simulateTicketEdit(ticket: string, rawEdit: unknown, prior?: 'before') {
+  async function simulateTicketEdit(
+    ticket: string,
+    rawEdit: unknown,
+    prior?: 'before',
+    basePlanOverride?: Proposal,
+  ) {
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     const current = pending.get(ticket);
     const cache = current?.discovery;
@@ -675,10 +680,13 @@ export function createPcbLayout(
     }
     const edit: Edit = rawParsed;
     const { scene, root, history, toggled } = cache;
-    const basePlan = prior === 'before' && !history.length && current.before ? current.before : current.plan;
+    const ticketBasePlan = prior === 'before' && !history.length && current.before ? current.before : current.plan;
+    const stepBasePlan = basePlanOverride ?? ticketBasePlan;
     const inspect = (p: Proposal) => drawing(scene, p, inspectEdit(scene, p, root.priorities, root.feeds));
-    const beforeReview = history.length || prior === 'before' ? inspect(basePlan) : drawing(scene, basePlan, root);
-    const nextPlan = snapEdit(scene, basePlan, toggled, edit);
+    const ticketBaselineReview =
+      history.length || prior === 'before' ? inspect(ticketBasePlan) : drawing(scene, ticketBasePlan, root);
+    const beforeReview = basePlanOverride ? inspect(basePlanOverride) : ticketBaselineReview;
+    const nextPlan = snapEdit(scene, stepBasePlan, toggled, edit);
     const afterReview = inspect(nextPlan);
     const warning = compareTrial(beforeReview, afterReview);
     const brief = resolveBrief?.(scene) ?? null;
@@ -689,7 +697,9 @@ export function createPcbLayout(
       ticket,
       anchorRef: afterReview.anchor.ref,
       edit,
+      plan: nextPlan,
       scene,
+      ticketBaselineReview,
       beforeReview,
       afterReview,
       warning,
@@ -699,9 +709,36 @@ export function createPcbLayout(
     };
   }
 
+  async function previewCopperForPlan(ticket: string, planOverride?: Proposal) {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    requireState(current && cache, '补线预览已过期或需重新读取选区');
+    const plan = planOverride ?? current.plan;
+    requireState(plan.moves.length, '没有对应的拟放方案');
+    const valid = () =>
+      requireState(pending.get(ticket) === current && Date.now() < current.expires, '预览已变化，补线结果失效');
+    const evidence = await lock(async () => {
+      valid();
+      return (await invoke(current.session, 'copper', {
+        target: current.target,
+        stamp: current.stamp,
+        ids: [plan.anchor, ...plan.moves.map((m) => m.id)],
+      })) as CopperEvidence;
+    });
+    valid();
+    requireState(evidence?.stamp === current.stamp, '画布或选区变化，补线预览已失效');
+    const { scene, root } = cache;
+    const guides = planOverride ? inspectEdit(scene, plan, root.priorities, root.feeds) : root;
+    const preview = previewCopper(scene, plan, drawing(scene, plan, guides), evidence);
+    valid();
+    return preview;
+  }
+
   return Object.assign(handler, {
     getTicketContext,
     simulateTicketEdit,
+    previewCopperForPlan,
     renderTicketPreviewPng,
   });
 }

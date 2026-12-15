@@ -590,6 +590,16 @@ export function buildModuleDigestFromReview(args: {
 // Non-intrusive Chat -> Workbench Proposal Queue (30-min TTL)
 // ---------------------------------------------------------------------------
 
+export interface ChatProposalCopperSummary {
+  proposedCount: number;
+  unsupportedCount: number;
+  exits: number;
+  unresolvedExits: number;
+  proposedNets: string[];
+  widthMm: number;
+  checkedAt: number;
+}
+
 export interface ChatPcbProposal {
   id: string;
   session: string;
@@ -601,6 +611,12 @@ export interface ChatPcbProposal {
   summary: string;
   reason?: string;
   edit?: Edit;
+  edits?: Edit[];
+  parentProposalId?: string;
+  sourceSessionId?: string;
+  /** Daemon-internal snapshot for multi-step chaining & M4b copper preview; never serialized to browser. */
+  planSnapshot?: unknown;
+  copperSummary?: ChatProposalCopperSummary;
   metricsDiff?: ReviewMetricsDiff;
   warning?: string;
   degradations: DegradationIssue[];
@@ -661,6 +677,13 @@ export function createChatProposalStore(ttlMs = 30 * 60_000) {
       const item = store.get(id);
       if (!item) return false;
       item.status = 'applied';
+      return true;
+    },
+    attachCopper(id: string, copperSummary: ChatProposalCopperSummary): boolean {
+      prune();
+      const item = store.get(id);
+      if (!item) return false;
+      item.copperSummary = copperSummary;
       return true;
     },
   };

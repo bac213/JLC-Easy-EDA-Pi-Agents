@@ -125,6 +125,15 @@ export type PersistedConstraintsPayload = {
   protectedExits: { ref: string; pin: string; net: string; preferred_dir?: string; source: "human" | "circuit" | "agent"; reason?: string }[];
   priorityTargets: { ref: string; target_ic: string; target_pin?: string; source: "human" | "circuit" | "agent"; reason?: string }[];
 };
+export type ChatProposalCopperSummary = {
+  proposedCount: number;
+  unsupportedCount: number;
+  exits: number;
+  unresolvedExits: number;
+  proposedNets: string[];
+  widthMm: number;
+  checkedAt: number;
+};
 export type ChatPcbProposalItem = {
   id: string;
   session: string;
@@ -136,9 +145,25 @@ export type ChatPcbProposalItem = {
   summary: string;
   reason?: string;
   edit?: AgentEdit;
+  edits?: AgentEdit[];
+  stepCount?: number;
+  sourceSessionId?: string;
+  copperSummary?: ChatProposalCopperSummary;
   metricsDiff?: { badges: string[] };
   warning?: string;
   degradations: { code: string; severity: "blocker" | "warn"; summary: string }[];
+};
+export type PcbLayoutSessionState = {
+  sessionId: string;
+  sessionName: string;
+  sessionUrl: string;
+  model: string;
+  starting?: boolean;
+  isStreaming: boolean;
+  toolCalls: number;
+  lastToolName?: string | null;
+  lastAssistantText?: string;
+  error?: string | null;
 };
 export type Approval = { scope?: Scope; ticket: string | null; expires: number; review: Review; translation?: Review; relief?:Relief; pcb: string;
   clearanceChange?: {warning:string}; briefEvidence?: BriefEvidenceItem[]; persistedConstraints?: PersistedConstraintsPayload;

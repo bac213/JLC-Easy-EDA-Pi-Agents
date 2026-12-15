@@ -123,10 +123,29 @@ test('persistent pcb-constraints hydrate assembly/locks/pin overrides into layou
     assert.equal(preview.persistedConstraints?.lockedRefs[0]?.ref, 'R1');
     assert.equal(preview.persistedConstraints?.protectedExits[0]?.net, 'S0');
 
-    // Sandbox simulation does NOT mutate history or trigger any write
-    const sim = await layout.simulateTicketEdit(preview.ticket, { kind: 'rotate', ref: 'C2', turn: 180 });
-    assert.equal(sim.anchorRef, 'U1');
-    const diff = diffReviewMetrics(extractReviewMetrics(sim.beforeReview), extractReviewMetrics(sim.afterReview));
+    // Sandbox simulation supports multi-step chaining (step 1 -> step 2) + copper preview on chained plan without writing!
+    const sim1 = await layout.simulateTicketEdit(preview.ticket, { kind: 'rotate', ref: 'C2', turn: 180 });
+    assert.equal(sim1.anchorRef, 'U1');
+    const sim2 = await layout.simulateTicketEdit(
+      preview.ticket,
+      { kind: 'rotate', ref: 'R1', turn: 180 },
+      undefined,
+      sim1.plan,
+    );
+    assert.equal(sim2.anchorRef, 'U1');
+    // Both C2 and R1 rotations are present in sim2.plan!
+    assert.notEqual(
+      sim2.afterReview.moves.find((m) => m.ref === 'C2')?.rotation,
+      preview.review.moves.find((m) => m.ref === 'C2')?.rotation,
+    );
+    assert.notEqual(
+      sim2.afterReview.moves.find((m) => m.ref === 'R1')?.rotation,
+      preview.review.moves.find((m) => m.ref === 'R1')?.rotation,
+    );
+    const diff = diffReviewMetrics(
+      extractReviewMetrics(sim2.ticketBaselineReview),
+      extractReviewMetrics(sim2.afterReview),
+    );
     assert.ok(diff.badges.length >= 1);
     assert.deepEqual(cliCalls, ['read']);
 
