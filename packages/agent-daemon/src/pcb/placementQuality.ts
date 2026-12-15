@@ -1,5 +1,6 @@
-import { common, type Proposal } from './peripheralPolicy.js';
-import { contains, type Scene, type Pin } from './scene.js';
+import type { Proposal } from './peripheralPolicy.js';
+import { common, ground } from './signalPaths.js';
+import { contains, type Body, type Scene, type Pin } from './scene.js';
 import type { BoundsNm } from './padBounds.js';
 import type { PointNm } from './peripheralTypes.js';
 import { pose } from './pose.js';
@@ -27,7 +28,7 @@ export function properCross(a:PointNm,b:PointNm,c:PointNm,d:PointNm) {
   return side(a,b,c)*side(a,b,d)<0 && side(c,d,a)*side(c,d,b)<0;
 }
 // Segment/box slab test. This measures a blocked direct sightline, NOT DRC.
-function intersects(a:PointNm,b:PointNm,r:BoundsNm) {
+export function intersects(a:PointNm,b:PointNm,r:BoundsNm) {
   let lo=0, hi=1;
   function clip(x:number,dx:number,min:number,max:number) {
     if (dx===0) return min<=x && x<=max;
@@ -44,20 +45,64 @@ export function anchorExit(t:PointNm,b:BoundsNm) {
   const [depth,x,y]=edges.sort((a,b)=>a[0]-b[0])[0];
   return {depth,x,y};
 }
-export function measure(scene:Scene, plan:Proposal) {
+// Only a real parallel bank seeds an alignment preference. Distance is
+// measured on its local signal pads, never to any pad of the ground plane.
+export function capBanks(anchor:Body,placed:Body[],moves:Map<string,Proposal['moves'][number]>,protectedNets?:Set<string>) {
+  const caps=placed.flatMap(c=>{
+    const m=moves.get(c.id)!;
+    if(!/^C\d+$/i.test(c.ref) || c.addIntoBom!==true || protectedNets?.has(m.net)) return [];
+    const pin=c.pins.find(p=>p.number===m.pin)!;
+    const ret=c.pins.find(p=>p!==pin);
+    if(!ret || !ground.test(ret.net)) return [];
+    const target=anchor.pins.find(p=>p.number===m.target && p.net===m.net)!;
+    const {x,y}=anchorExit(target,anchor.bounds);
+    const reversed=x*(pin.xNm-ret.xNm)+y*(pin.yNm-ret.yNm)>0;
+    return [{c,pin,target,x,y,rail:ret.net,reversed}];
+  });
+  const flips=new Set<string>(),members=new Set<string>();
+  let cost=0;
+  for(const a of caps) {
+    if(members.has(a.c.id)) continue;
+    const group=caps.filter(b=>b.target===a.target && b.rail===a.rail);
+    if(group.length<2) continue;
+    for(const b of group) {
+      members.add(b.c.id);
+      if(b.reversed) flips.add(b.c.id);
+    }
+    cost+=tree(group.map(b=>b.pin)).reduce((n,e)=>n+e.length,0)/4;
+  }
+  cost+=flips.size*400_000;
+  for(const a of caps) {
+    if(!a.reversed || members.has(a.c.id)) continue;
+    if(caps.some(b=>members.has(b.c.id) && a.rail===b.rail && a.x===b.x && a.y===b.y &&
+      distance(a.target,b.target)<=1_500_000 && distance(a.c,b.c)<=4_000_000)) {
+      flips.add(a.c.id);
+      cost+=100_000;
+    }
+  }
+  return {flips,bankCostNm:Math.round(cost)};
+}
+
+export function measure(scene:Scene, plan:Proposal, blockedIds?:Set<string>, blockedExits?:Set<Pin>) {
   const moves = new Map(plan.moves.map(m=>[m.id,m]));
   const parts = scene.parts.map(c=>moves.has(c.id)?pose(c,moves.get(c.id)!):c);
   const anchor = parts.find(c=>c.id===plan.anchor)!;
   const placed = parts.filter(c=>moves.has(c.id));
   let escapeBlocked=0;
   for (const p of anchor.pins) {
+    // No inferred ground return. Keep the physical pads in obstruction
+    // checks below, and keep supply escapes even on shared rails.
+    if (!p.net || ground.test(p.net)) continue;
     const {depth,x,y}=anchorExit(p,anchor.bounds);
     if (depth>1_500_000) continue;
     const end={xNm:p.xNm+x*(depth+1_500_000),yNm:p.yNm+y*(depth+1_500_000)};
     if (placed.some(c=>{
       const m=moves.get(c.id)!;
       return (p.net!==m.net || p.number!==m.target) && intersects(p,end,c.bounds);
-    })) escapeBlocked++;
+    })) {
+      escapeBlocked++;
+      blockedExits?.add(p);
+    }
   }
   const nets = new Map<string,Pin[]>();
   for (const c of parts) if (moves.has(c.id)) for (const p of c.pins) {
@@ -78,7 +123,10 @@ export function measure(scene:Scene, plan:Proposal) {
     const d=Math.round(distance(a,b)); totalNm+=d; maxNm=Math.max(maxNm,d);
     const hit = (r:BoundsNm)=>intersects(a,b,r);
     if (scene.obstacles.some(o=>hit(o.bounds)) || parts.some(p=>p===anchor || p===c ?
-      p.pins.some(q=>q.net!==m.net && hit(q.bounds)) : hit(p.bounds))) blocked++;
+      p.pins.some(q=>q.net!==m.net && hit(q.bounds)) : hit(p.bounds))) {
+      blocked++;
+      blockedIds?.add(m.id);
+    }
     const r=c.bounds, u=anchor.bounds;
     const side=r.minXNm>=u.maxXNm?'right':r.maxXNm<=u.minXNm?'left':r.minYNm>=u.maxYNm?'top':'bottom';
     const axes=sides.get(side)??[0,0];
@@ -86,6 +134,7 @@ export function measure(scene:Scene, plan:Proposal) {
     sides.set(side,axes);
   }
   return { count:plan.moves.length, maxNm, totalNm, blocked, escapeBlocked, crossings,
+    bankCostNm:capBanks(anchor,placed,moves).bankCostNm,
     mstNm:Math.round(links.reduce((n,e)=>n+e.length,0)), mixedAxes:[...sides.values()].reduce((n,[x,y])=>n+Math.min(x,y),0),
     turns:plan.moves.filter(m=>m.turn).length };
 }

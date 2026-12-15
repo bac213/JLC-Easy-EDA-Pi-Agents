@@ -1,13 +1,17 @@
-import { clear, contains, GAP, requireState, type Body, type Pin, type Scene } from './scene.js';
+import { bomLabel, clear, contains, GAP, requireState, type Body, type Pin, type Scene } from './scene.js';
 
-export const common = /(?:^|[_+\-/])(?:[ADP]?GND\w*|V(?:CC|DD|SS|BAT|BUS|IN|OUT|REF)\w*|[ADP]?\d+(?:\.\d+)?V\d*)(?:$|[_+\-/])/i;
-const ground = /(?:^|[_+\-/])[ADP]?GND\w*(?:$|[_+\-/])/i;
+import { common, ground, signalPaths, type SignalPath, type SignalIndex } from './signalPaths.js';
+import type { SignalRole, PairGroup } from './signalGroups.js';
+export { common };
 const passive = (c: Body) => /^[RC]\d+$/i.test(c.ref) && c.pins.length === 2;
 export type Link = {
-  name?: string; endpoints: { ref: string; pin: string; name?: string; net: string }[];
+  role?: SignalRole;
+  paths?: SignalPath[]; incomplete?: boolean;
+  name?: string; dnp?: boolean; endpoints: { ref: string; pin: string; name?: string; net: string; dnp?: boolean }[];
   ref: string; net: string; target: string; other: string; peers: string[]; ask: boolean; active: boolean;
 };
-export type Scope = { single: boolean; outline: boolean; overLimit: boolean; links: Link[] };
+export type Scope = { single: boolean; outline: boolean; overLimit: boolean; links: Link[];
+  groups: ({kind?:'shunt';net:string; refs:string[]}|PairGroup)[] };
 type Match = { body: Body; pin: Pin; target: Pin; link?: Link };
 
 // Only the external workbench explicitly opts into network discovery. Never
@@ -28,7 +32,8 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
   requireState(contains(scene.board,anchor.bounds), '请先将主件完整放入板框');
   if (discover) requireState(anchor.ref && anchor.pins.length, '主件缺少位号或焊盘');
 
-  const byNet = new Map<string, {body: Body; pin: Pin}[]>();
+  const byNet: SignalIndex = new Map();
+  const pathsByNet = new Map<string,ReturnType<typeof signalPaths>>();
   const refs = new Map<string,number>();
   for (const body of scene.parts) {
     const key = body.ref.toUpperCase();
@@ -55,12 +60,24 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
     if (!passive(c)) return '仅支持两脚 R/C';
     if (refs.get(c.ref.toUpperCase()) !== 1) return '位号重复';
     if (c.fixed) return '已锁定、编组或含受保护图元';
+    if (!discover && c.addIntoBom === false) return '请在外围整理的归属页手动纳入';
     if (![1,2].includes(c.layer) || c.layer !== anchor.layer || c.pins.some(p=>p.layer !== c.layer)) return '非同面贴片';
     if (!clear(c.bounds,scene.board,GAP)) return '保留板内或压边器件';
     if (scene.obstacles.some(o=>!clear(c.bounds,o.bounds,GAP))) return '与现有走线或独立图元邻接';
     const pairs = c.pins.flatMap(pin=>!pin.net || common.test(pin.net) ? [] :
       anchor.pins.filter(t=>t.net === pin.net).map(target=>({pin,target})));
     if (!pairs.length && c.pins.every(p=>common.test(p.net))) return `${c.pins.map(p=>p.net).join(' / ')} · 仅电源地，需确认供电归属`;
+    if (discover && pairs.length===2 && pairs[0].pin.net!==pairs[1].pin.net &&
+        anchor.addIntoBom===true && c.addIntoBom===true) {
+      const [a,b]=pairs;
+      const opposite=/^R/i.test(c.ref)?/^C\d+$/i:/^R\d+$/i;
+      const parallel=(byNet.get(a.pin.net)??[]).filter(({body})=>body!==anchor && opposite.test(body.ref) &&
+        body.pins.length===2 && body.addIntoBom===true && refs.get(body.ref.toUpperCase())===1 &&
+        body.pins.some(p=>p.net===b.pin.net));
+      const pins=pairs.map(p=>anchor.ref+'.'+p.target.number).join(' / ');
+      return parallel.length===1 ? `与 ${parallel[0].body.ref} 并联 RC · 跨接 ${pins}，保留原位` :
+        `跨接 ${pins}，需指定目标脚`;
+    }
     if (pairs.length !== 1) return pairs.length ? '对应多个主件焊盘，需指定目标脚' : '没有与主件直接相连的信号脚';
     const {pin,target} = pairs[0];
     const neighbours = new Set(byNet.get(pin.net)!.map(p=>p.body));
@@ -86,20 +103,30 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
       for (const {body,pin:end} of byNet.get(net) ?? []) {
         if (body === anchor || body === c) continue;
         if (passive(body) && !(net === pin.net && (parallel.has(body) || (branches.size > 1 && branches.has(body))))) continue;
-        endpoints.push({ref:body.ref || '?',pin:end.number,name:body.name,net});
+        endpoints.push({ref:body.ref || '?',pin:end.number,name:body.name,net,...bomLabel(body)});
         if (endpoints.length >= 8) break sides;
       }
     }
     // Keep the original string labels for existing workbench versions.
     const peers = endpoints.map(e=>`${e.ref}.${e.pin} (${e.net})`);
-    const ask = endpoints.length > 0 || !common.test(other);
-    const link = {ref:c.ref,name:c.name,endpoints,net:pin.net,target:target.number,other,peers,ask,active:!ask};
+    // The additional evidence can only narrow automatic placement. Ownership,
+    // target pads and the candidate set are still strictly one hop.
+    let signal=pathsByNet.get(pin.net);
+    if (!signal) {
+      signal=signalPaths(byNet,refs,anchor,pin.net);
+      pathsByNet.set(pin.net,signal);
+    }
+    const paths=signal.paths.filter(p=>p.via[0].ref!==c.ref || p.via.length>1);
+    const ask = c.addIntoBom === false || endpoints.length > 0 || !common.test(other) || paths.length>0 || signal.uncertain;
+    const link:Link = {ref:c.ref,name:c.name,...bomLabel(c),endpoints,net:pin.net,target:target.number,other,peers,ask,active:!ask};
+    if (paths.length) link.paths=paths;
+    if (signal.uncertain) link.incomplete=true;
     matches.push({body:c,pin,target,link});
   }
   for (const c of single ? direct : selected) {
     if (c === anchor) continue;
     const reason = candidate(c);
-    if (reason) skipped.push({ref:c.ref,reason});
+    if (reason) skipped.push({ref:c.ref,reason:c.addIntoBom === false ? `DNP（不加入 BOM） · ${reason}` : reason});
   }
   let scope: Scope | undefined;
   if (discover) {
@@ -108,7 +135,16 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
     const changed = new Set(toggled);
     requireState(changed.size === toggled.length && [...changed].every(ref=>links.some(l=>l.ref===ref)), '归属变更不在本次候选内');
     for (const link of links) link.active = (!overLimit && link.active) !== changed.has(link.ref);
-    scope = {single,outline,overLimit,links};
+    // Each candidate has exactly one anchor pin on its net. Only offer bulk
+    // selection for confirmed populated shunts, never a series or spare part.
+    const groupsByNet=new Map<string,string[]>();
+    for (const {body,link} of matches) {
+      if (!link?.ask || link.incomplete || body.addIntoBom!==true || !common.test(link.other)) continue;
+      const group=groupsByNet.get(link.net)??[];
+      group.push(link.ref); groupsByNet.set(link.net,group);
+    }
+    const groups=[...groupsByNet].filter(([,refs])=>refs.length>1).map(([net,refs])=>({net,refs:refs.sort()}));
+    scope = {single,outline,overLimit,links,groups};
   }
   const active = matches.filter(m=>m.link?.active !== false);
   requireState(active.length <= 24,'单次最多整理 24 件，请减小选区');

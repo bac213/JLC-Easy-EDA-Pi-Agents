@@ -8,10 +8,15 @@ export const GAP = 300_000, EDGE = 500_000, GRID = 50_800, REACH = 8_000_000;
 export type Pin = PointNm & { id: string; number: string; net: string; layer: number; bounds: BoundsNm };
 export type Body = PointNm & {
   id: string; ref: string; name?: string; layer: number; rotation: number; fixed: boolean;
+  addIntoBom?: boolean; uniqueId?: string;
   // Component.bbox for display; bounds adds non-silkscreen child geometry for clearance.
   frame: BoundsNm; bounds: BoundsNm; pins: Pin[];
 };
+// Board convention for review only. A missing BOM flag is not evidence of DNP.
+export const bomLabel = (part: Body) => part.addIntoBom === false ? { dnp: true } : {};
 export type Scene = {
+  // Local preview constraints, never part of the captured editor revision.
+  assembly?: {ref:string;edges:number[]}[];
   target: PlacementTarget; selected: string[]; board: BoundsNm; outlineId: string;
   // Track ink for consent and post-write checks, never for placement or framing.
   silk: { id: string; owner: string; type: string; layer: number; locked: boolean; bounds: BoundsNm }[];
@@ -158,7 +163,11 @@ export async function readScene(eda: EDA, expected?: PlacementTarget): Promise<S
     requireState(r?.type === 'Component' && r.layerId === layer && r.locked === part.getState_PrimitiveLock() &&
       Number.isFinite(rotation) && !bodies.has(id), '器件状态不一致');
     const frame = box(r.bbox);
+    const bom = part.getState_AddIntoBom?.();
+    const uniqueId = part.getState_UniqueId?.();
     const body: Body = { id, name: displayName(part,names.get(id)), ref: part.getState_Designator() ?? '', layer, rotation, xNm: nm(part.getState_X()),
+      addIntoBom: typeof bom === 'boolean' ? bom : undefined,
+      uniqueId: typeof uniqueId === 'string' && uniqueId.trim() ? uniqueId : undefined,
       yNm: nm(part.getState_Y()), fixed: r.locked || !free.has(id), frame, bounds: frame, pins: [] };
     bodies.set(id, body);
     const pads = part.getState_Pads();

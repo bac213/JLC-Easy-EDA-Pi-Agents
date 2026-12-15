@@ -1,22 +1,41 @@
-import { pose } from './pose.js';
+import { canTurn, canTurnCap, pose } from './pose.js';
+import { assemblyZone, rotateEdges } from './assembly.js';
+import { editRefs, inspectEdit, readEdit, snapEdit, type Edit } from './placementEdit.js';
+import { anchorExit, measure } from './placementQuality.js';
+import { routeGuides } from './routeGuides.js';
+import { previewCopper } from './copperPreview.js';
+import type { CopperEvidence } from './pcbCopperCapture.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { CliSessionInfo } from '../bridge/cliTransport.js';
-import { comparePeripherals, planPeripherals, type Proposal } from './peripheralPlan.js';
-import { clear, expand, EDGE, GAP, requireState, type Scene } from './scene.js';
+import { comparePeripherals, planPeripherals, preparePeripherals, type Proposal } from './peripheralPlan.js';
+import { askAdvisor, withPinNames, type PriorityAdvice, type PriorityAdvisor } from './placementPriority.js';
+import type { SchematicSnapshot } from './schematicMap.js';
+import { localEvidence, runAgent, type LayoutAgent } from './layoutAgent.js';
+import { bomLabel, clear, expand, EDGE, GAP, requireState, type Pin, type Scene } from './scene.js';
 
 interface Cli {
   callCliCommand(path: string, input?: Record<string, unknown>, timeout?: number): Promise<unknown>;
 }
 type Lock = <T>(fn: () => Promise<T>) => Promise<T>;
+type Prepared=ReturnType<typeof comparePeripherals>;
+type History={edit:Edit;plan:Proposal}[];
+const historyLocks=(history:History)=>[...new Set(history.flatMap(({edit})=>editRefs(edit)))];
 type Ticket = { session: string; target: Scene['target']; stamp: string; expires: number; plan: Proposal; translation?: Proposal;
-  discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>} };
+  advice?:PriorityAdvice; before?:Proposal;
+  discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>; groupChanges:Map<string,string[]>; previous?:Proposal;
+    root:Prepared;history:History;fromBefore:boolean} };
 const scripts = new URL('../../dist/pcb/', import.meta.url);
-const lifetime = 120_000;
+const lifetime = 30*60_000;
+// Coalesce renewals within one minute. Expired tickets are removed before
+// dispatch; no timer, hover or status poll is allowed to keep a ticket alive.
+const renew=(expires:number)=>expires-Date.now()<=lifetime-60_000?Date.now()+lifetime:expires;
+type TrialStatus={state:'running'}|{state:'done';report:Awaited<ReturnType<typeof runAgent>>}|{state:'failed';error:string};
 
 // A structured local drawing, not injected HTML. No full netlist, source text,
 // movement vectors or executable command is exposed to the browser.
-export function drawing(scene: Scene, plan: Proposal) {
+export function drawing(scene: Scene, plan: Proposal,
+    guides?: Pick<ReturnType<typeof comparePeripherals>,'channels'|'unresolved'|'priorities'|'feeds'>) {
   const anchor = scene.parts.find(p => p.id === plan.anchor)!;
   let crop = anchor.bounds;
   const moves = plan.moves.map(m => {
@@ -27,35 +46,71 @@ export function drawing(scene: Scene, plan: Proposal) {
     crop = { minXNm: Math.min(crop.minXNm, bounds.minXNm), minYNm: Math.min(crop.minYNm, bounds.minYNm),
       maxXNm: Math.max(crop.maxXNm, bounds.maxXNm), maxYNm: Math.max(crop.maxYNm, bounds.maxYNm) };
     const x = pin.xNm, y = pin.yNm;
-    return { ref: c.ref, net: m.net, pin: m.pin, target: m.target, bounds,
+    return { ref: c.ref, ...bomLabel(c), net: m.net, pin: m.pin, target: m.target, bounds,
       ...(m.turn ? { from: source.rotation, to: c.rotation } : {}),
-      frame: c.frame, pads: c.pins.map(p => p.bounds),
+      frame: c.frame, pads: c.pins.map(p => p.bounds),padNets:c.pins.map(p=>p.net),
+      rotatable:canTurn(source)||canTurnCap(source),rotation:c.rotation,
       x, y, tx: t.xNm, ty: t.yNm, mm: Math.hypot(x - t.xNm, y - t.yNm) / 1e6 };
   });
   // Keep the review in pin order instead of random primitive UUID order.
   moves.sort((a,b)=>a.target.localeCompare(b.target,'en',{numeric:true}) || a.ref.localeCompare(b.ref,'en',{numeric:true}));
+  const assembly=scene.assembly?.map(rule=>{
+    const c=scene.parts.find(p=>p.ref===rule.ref)!;
+    const move=plan.moves.find(m=>m.id===c.id);
+    const zone=assemblyZone(scene,move?pose(c,move):c)!;
+    if(!move && c!==anchor) return {ref:zone.ref,edges:zone.edges,bounds:undefined};
+    const b=zone.bounds;
+    crop={minXNm:Math.min(crop.minXNm,b.minXNm),maxXNm:Math.max(crop.maxXNm,b.maxXNm),
+      minYNm:Math.min(crop.minYNm,b.minYNm),maxYNm:Math.max(crop.maxYNm,b.maxYNm)};
+    return zone;
+  });
+  const routes=routeGuides(scene,plan,guides);
+  for(const route of routes) for(const {xNm,yNm} of route.points) {
+    crop={minXNm:Math.min(crop.minXNm,xNm),maxXNm:Math.max(crop.maxXNm,xNm),
+      minYNm:Math.min(crop.minYNm,yNm),maxYNm:Math.max(crop.maxYNm,yNm)};
+  }
   crop = expand(crop, Math.max(crop.maxXNm - crop.minXNm, crop.maxYNm - crop.minYNm) * 0.09);
   const obstacles = [...scene.parts.filter(c => c !== anchor && !plan.moves.some(m => m.id === c.id)), ...scene.obstacles]
     .map(p => p.bounds).filter(b => !clear(crop, b, 0));
-  return { crop, board: scene.board, obstacles, silkDeferred: Array.isArray(scene.silk), anchor: { ref: anchor.ref, name: anchor.name, bounds: anchor.bounds, frame: anchor.frame,
+  const blocked=new Set<string>(),exits=new Set<Pin>();
+  const score=measure(scene,plan,blocked,exits);
+  const affected=[...exits].map(p=>{
+    const {x,y,depth}=anchorExit(p,anchor.bounds);
+    return {pin:p.number,net:p.net,x:p.xNm,y:p.yNm,tx:p.xNm+x*(depth+1_500_000),ty:p.yNm+y*(depth+1_500_000)};
+  });
+  return { crop, routes, board: scene.board, obstacles, silkDeferred: Array.isArray(scene.silk),
+    ...(assembly?.length?{assembly}:{}),
+    access:{affected,crossings:score.crossings,blocked:plan.moves.filter(m=>blocked.has(m.id)).map(m=>m.ref)},
+    ...(guides?.channels.length ? {channels:guides.channels} : {}),
+    ...(guides?.unresolved.length ? {unresolved:guides.unresolved} : {}),
+    ...(guides?.priorities?.length ? {priorities:guides.priorities} : {}),
+    ...(guides?.feeds?.length ? {feeds:guides.feeds} : {}),
+    anchor: { ref: anchor.ref, name: anchor.name, ...bomLabel(anchor), bounds: anchor.bounds, frame: anchor.frame,
     pads: anchor.pins.map(p => p.bounds) }, moves, skipped: plan.skipped, gap: GAP / 1e6, edge: EDGE / 1e6 };
 }
 
-export function createPcbLayout(cli: Cli, lock: Lock) {
-  const pending = new Map<string, Ticket>();
+export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, schematic?:SchematicSnapshot, agent?:LayoutAgent) {
+  const pending = new Map<string, Ticket & {restore?:Ticket}>();
   const previews = new Map<string, symbol>();
+  const jobs=new Map<string,AbortController>();
+  const trials=new Map<string,{id:string;status:TrialStatus}>();
+  function retire(id:string) {
+    pending.delete(id);
+    trials.delete(id);
+    jobs.get(id)?.abort();
+  }
   async function sessions() {
     const list = await cli.callCliCommand('session.list', {}, 6000) as CliSessionInfo[];
     return list.filter(s => s.status === 'alive' && s.headless === false && s.sessionId)
       .map(s => ({ id: s.sessionId, title: s.title || 'JLCEDA Pro' }));
   }
-  async function invoke(session: string, method: 'capture' | 'apply', args?: object) {
+  async function invoke(session: string, method: 'capture' | 'apply' | 'copper', args?: object) {
     const script = await readFile(new URL(method + '.iife.js', scripts), 'utf8');
     const code = script + `\nreturn await piLayout.${method}(eda, __CLI__.args);`;
     const alive = await sessions();
     requireState(alive.some(s => s.id === session), '原窗口已关闭，未切换到其他窗口');
     // The generic evalScript can retry on another window. A placement must never do that.
-    const timeout = method === 'capture' ? 20000 : 45000;
+    const timeout = method === 'apply' ? 45000 : 20000;
     return cli.callCliCommand('invoke', { session, code, timeout, ...(args ? { args } : {}) }, timeout);
   }
   async function snap(session: string, expected?: Scene['target'] | { launchTab: string }) {
@@ -64,17 +119,35 @@ export function createPcbLayout(cli: Cli, lock: Lock) {
     return data;
   }
   // Ownership decisions operate only on the snapshot behind a live ticket.
-  // Replacing the ticket never extends its TTL or changes the actual selection.
-  function issue(session: string, scene: Scene, stamp: string, compare: boolean, toggled?: string[], deadline?: number) {
-    const pair = compare ? comparePeripherals(scene,toggled) : undefined;
-    const plan = pair?.best ?? planPeripherals(scene), review = drawing(scene, plan);
+  // Committed activity renews the editing session, never the canvas baseline.
+  // A new selection starts fresh history. Keep only the preceding placement
+  // as an incremental seed. The browser never supplies final poses.
+  async function issue(session: string, scene: Scene, stamp: string, compare: boolean, toggled?: string[], deadline?: number, previous?:Proposal) {
+    const generation=previews.get(session);
+    const expires = deadline===undefined?Date.now()+lifetime:renew(deadline);
+    const batch=compare ? preparePeripherals(scene,toggled,previous) : undefined;
+    const advice=advisor && batch && (batch.request.groups.length || batch.request.ports.length)
+      ? await askAdvisor(advisor,withPinNames(batch.request,scene,schematic)) : undefined;
+    requireState(previews.get(session)===generation && expires>Date.now(),'预览已过期或已有更新的请求');
+    const pair=batch?.finish(advice);
+    const plan = pair?.best ?? planPeripherals(scene), review = drawing(scene, plan, pair);
     const translation = pair && pair.best !== pair.base ? pair.base : undefined;
+    const before=pair?.relief?.before;
     const scope = pair?.scope;
-    const discovery = scope && toggled ? {scene,toggled,allowed:new Set(scope.links.map(l=>l.ref))} : undefined;
-    const expires = deadline ?? Date.now()+lifetime;
+    const groupChanges=new Map<string,string[]>();
+    if (scope) {
+      const included=new Set(scope.links.filter(l=>l.active).map(l=>l.ref));
+      for (const {refs} of scope.groups) {
+        const missing=refs.filter(r=>!included.has(r));
+        for (const ref of refs) groupChanges.set(ref,missing.length?missing:refs.slice());
+      }
+    }
+    const discovery = pair && scope && toggled ? {scene,toggled,allowed:new Set(scope.links.map(l=>l.ref)),groupChanges,previous,
+      root:pair,history:[],fromBefore:false} : undefined;
     const id = plan.moves.length || discovery?.allowed.size ? randomUUID() : null;
-    if (id) pending.set(id, {session,target:scene.target,stamp,expires,plan,translation,discovery});
-    return {review, ...(scope ? {scope} : {}), ...(translation ? {translation:drawing(scene,translation)} : {}),
+    if (id) pending.set(id, {session,target:scene.target,stamp,expires,plan,translation,discovery,advice,before});
+    return {review, ...(scope ? {scope,editDepth:0} : {}), ...(translation ? {translation:drawing(scene,translation)} : {}),
+      ...(pair?.relief && before ? {relief:{...pair.relief,before:drawing(scene,before,pair)}} : {}),
       ticket:id,expires,pcb:scene.target.pcb.slice(-8)};
   }
   return async (body: Record<string, unknown>) => {
@@ -82,7 +155,7 @@ export function createPcbLayout(cli: Cli, lock: Lock) {
     function keys(...allowed: string[]) {
       requireState(Object.keys(body).every(k => k === 'action' || allowed.includes(k)), '不接受额外参数或外部位移');
     }
-    for (const [id, t] of pending) if (t.expires <= Date.now()) pending.delete(id);
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     if (action === 'sessions') { keys(); return { sessions: await sessions() }; }
     if (action === 'preview') {
       keys('session','tab','compare','discover');
@@ -90,7 +163,7 @@ export function createPcbLayout(cli: Cli, lock: Lock) {
       requireState(body.compare === undefined || body.compare === true, '方案请求无效');
       requireState(typeof session === 'string' && session && (tab === undefined || typeof tab === 'string'), '请选择嘉立创窗口');
       // Revoke synchronously, even while queued behind another canvas operation.
-      for (const [id, t] of pending) if (t.session === session) pending.delete(id);
+      for (const [id, t] of pending) if (t.session === session) retire(id);
       const generation = Symbol();
       previews.set(session, generation);
       const checkLatest = () => requireState(previews.get(session) === generation, '已有更新的预览请求');
@@ -101,42 +174,241 @@ export function createPcbLayout(cli: Cli, lock: Lock) {
         });
         checkLatest();
         requireState(tab === undefined || tab === scene.target.tab, '触发预览的 PCB 已切换');
-        return issue(session,scene,stamp,body.compare === true,body.discover ? [] : undefined);
+        return await issue(session,scene,stamp,body.compare === true,body.discover ? [] : undefined);
       } finally {
         if (previews.get(session) === generation) previews.delete(session);
       }
     }
+    if(action==='copper') {
+      keys('ticket','choice');
+      requireState(typeof ticket==='string','请选择当前预览');
+      const current=pending.get(ticket),cache=current?.discovery;
+      requireState(current && cache,'补线预览已过期或需重新读取选区');
+      const plan=body.choice==='best'?current.plan:body.choice==='translation'?current.translation:
+        body.choice==='before' && !cache.history.length?current.before:undefined;
+      requireState(plan?.moves.length,'没有对应的拟放方案');
+      const valid=()=>requireState(pending.get(ticket)===current && Date.now()<current.expires,'预览已变化，补线结果失效');
+      const evidence=await lock(async()=>{
+        valid();
+        return await invoke(current.session,'copper',{target:current.target,stamp:current.stamp,
+          ids:[plan.anchor,...plan.moves.map(m=>m.id)]}) as CopperEvidence;
+      });
+      valid();
+      requireState(evidence?.stamp===current.stamp,'画布或选区变化，补线预览已失效');
+      const {scene,root,history}=cache;
+      const guides=body.choice==='translation'?undefined:
+        history.length?inspectEdit(scene,plan,root.priorities,root.feeds):root;
+      const preview=previewCopper(scene,plan,drawing(scene,plan,guides),evidence);
+      valid();
+      return preview;
+    }
+    if(action==='agentStatus' || action==='agentStop') {
+      keys('ticket','job');
+      requireState(typeof ticket==='string','请选择当前预览');
+      const trial=trials.get(ticket);
+      requireState(trial && trial.id===body.job && pending.has(ticket),'试排已失效或已停止');
+      if(action==='agentStatus') return trial.status;
+      trials.delete(ticket);
+      jobs.get(ticket)?.abort();
+      jobs.delete(ticket);
+      return {stopped:true};
+    }
+    if(action==='agent') {
+      keys('ticket','prior','provider','modelId','locked','background');
+      requireState(body.background===undefined || body.background===true,'试排方式无效');
+      requireState(agent,'当前服务未配置 PCB Agent');
+      const {provider,modelId}=body;
+      requireState(typeof provider==='string' && !!provider && typeof modelId==='string' && !!modelId,'请配置脚本角色模型');
+      requireState(typeof ticket==='string','请选择当前预览');
+      const current=pending.get(ticket),cache=current?.discovery;
+      requireState(current && cache?.root.scope,'预览已过期或不支持试排');
+      const scope=cache.root.scope;
+      requireState(body.prior===undefined || (body.prior==='before' && !cache.history.length && current.before),'无对应的让位前方案');
+      const {scene,root,history,toggled}=cache;
+      const plan=body.prior==='before'?current.before!:current.plan;
+      const marked=body.locked===undefined?[]:body.locked;
+      requireState(Array.isArray(marked) && marked.length<=plan.moves.length &&
+        new Set(marked).size===marked.length && marked.every(ref=>plan.moves.some(m=>m.ref===ref)),
+        '保护位号须为当前拟放器件且不能重复');
+      requireState(plan.moves.length && history.length<64,'没有可试排的器件或调整次数已满');
+      requireState(!jobs.has(ticket),'此预览正在试排');
+      if(body.background) current.expires=renew(current.expires);
+      const remaining=current.expires-Date.now();
+      const abort=new AbortController();
+      const timeout=setTimeout(()=>abort.abort(),Math.min(remaining,6*60_000));
+      trials.delete(ticket);
+      jobs.set(ticket,abort);
+      const execute=async()=>{
+        const locked=[...new Set([...historyLocks(history),...marked])];
+        const inspect=(p:Proposal)=>drawing(scene,p,inspectEdit(scene,p,root.priorities,root.feeds));
+        const baseline=history.length?inspect(plan):drawing(scene,plan,root);
+        const input=localEvidence(scene,baseline,scope,locked,schematic);
+        const result=await runAgent(agent,{provider,modelId},input,baseline,
+          edit=>inspect(snapEdit(scene,plan,toggled,edit)),abort.signal);
+        requireState(pending.get(ticket)===current && Date.now()<current.expires && !abort.signal.aborted,'预览已更新，建议失效');
+        return result;
+      };
+      const task=execute().finally(()=>{
+        clearTimeout(timeout);
+        if(jobs.get(ticket)===abort) jobs.delete(ticket);
+      });
+      if(!body.background) return task;
+      const trial:{id:string;status:TrialStatus}={id:randomUUID(),status:{state:'running'}};
+      trials.set(ticket,trial);
+      void task.then(report=>{trial.status={state:'done',report};},error=>{
+        trial.status={state:'failed',error:error instanceof Error?error.message:'试排失败，保留原案'};
+      });
+      return {job:trial.id,expires:current.expires};
+    }
+    if(action==='adjust') {
+      keys('ticket','edit','stage','prior');
+      requireState(typeof ticket==='string' && typeof body.stage==='boolean','请指定调整预览或暂存');
+      const current=pending.get(ticket),cache=current?.discovery;
+      requireState(current && cache,'预览已过期或不支持调整，请重新读取');
+      const {scene,toggled,root}=cache;
+      const edit=readEdit(body.edit);
+      requireState(body.prior===undefined || (body.prior==='before' && !cache.history.length && !!current.before),'无对应的让位前方案');
+      const fromBefore=cache.fromBefore || body.prior==='before';
+      const history=cache.history.slice();
+      if('ref' in edit || edit.kind==='batch') {
+        requireState(history.length<64,'本次调整已达 64 步，请撤销或重置');
+        const start=history.at(-1)?.plan ?? (fromBefore?current.before!:root.best);
+        history.push({edit,plan:snapEdit(scene,start,toggled,edit)});
+      } else {
+        requireState(history.length,'没有可撤销的调整');
+        history.length=edit.kind==='reset'?0:history.length-1;
+      }
+      const plan=history.at(-1)?.plan??root.best;
+      const guides=history.length?inspectEdit(scene,plan,root.priorities,root.feeds):root;
+      const review=drawing(scene,plan,guides);
+      requireState(Date.now()<current.expires,'预览已过期，请重新读取');
+      // A hover is never a new approval. Return only the tentative projection.
+      if(!body.stage) return {ticket,trial:true,editDepth:cache.history.length,expires:current.expires,
+        pcb:current.target.pcb.slice(-8),review:!history.length && fromBefore?drawing(scene,current.before!,root):review};
+      current.expires=renew(current.expires);
+      const id=randomUUID();
+      const result={ticket:id,expires:current.expires,pcb:current.target.pcb.slice(-8),review,scope:root.scope,
+        editDepth:history.length,historyLocks:historyLocks(history),...(!history.length && fromBefore?{restoredBefore:true}:{}),
+        ...(current.translation?{translation:drawing(scene,current.translation)}:{}),
+        ...(!history.length && root.relief?{relief:{...root.relief,before:drawing(scene,root.relief.before,root)}}:{})};
+      retire(ticket);
+      pending.set(id,{...current,restore:undefined,plan,discovery:{...cache,history,fromBefore:!!history.length && fromBefore}});
+      return result;
+    }
+    if(action==='restoreClearance') {
+      keys('ticket');
+      requireState(typeof ticket==='string','请选择当前预览');
+      const current=pending.get(ticket),prior=current?.restore,cache=prior?.discovery;
+      requireState(current && prior && cache && !cache.history.length,'预览已过期或恢复点失效');
+      prior.expires=renew(current.expires);
+      const {scene,root}=cache;
+      const id=randomUUID();
+      const result={ticket:id,expires:prior.expires,pcb:prior.target.pcb.slice(-8),editDepth:0,
+        review:drawing(scene,prior.plan,root),scope:root.scope,
+        ...(prior.translation?{translation:drawing(scene,prior.translation)}:{}),
+        ...(root.relief && prior.before?{relief:{...root.relief,before:drawing(scene,prior.before,root)}}:{})};
+      retire(ticket);
+      pending.set(id,prior);
+      return result;
+    }
+    if(action==='clearance') {
+      keys('ticket','ref','edges');
+      requireState(typeof ticket==='string','请选择当前预览');
+      const current=pending.get(ticket),cache=current?.discovery;
+      requireState(current && cache,'预览已过期或不支持留空，请重新读取');
+      requireState(!cache.history.length,'请先撤销或重置微调，再修改装配留空');
+      const {ref}=body,{scene,toggled}=cache;
+      const part=scene.parts.find(c=>c.ref===ref);
+      const move=current.plan.moves.find(m=>m.ref===ref);
+      requireState(part && (part.id===current.plan.anchor || move || scene.assembly?.some(r=>r.ref===ref)),
+        '位号不在主件或本次拟放范围');
+      const edges=rotateEdges(body.edges,-(part.rotation+(move?.turn??0)));
+      const assembly=(scene.assembly??[]).filter(r=>r.ref!==ref);
+      if(edges.some(Boolean)) assembly.push({ref:part.ref,edges});
+      const generation=Symbol();
+      previews.set(current.session,generation);
+      retire(ticket);
+      try {
+        const next=await issue(current.session,{...scene,assembly},current.stamp,true,toggled,current.expires,
+          part.id===current.plan.anchor?current.plan:undefined);
+        const live=next.ticket && pending.get(next.ticket);
+        requireState(live,'留空预览已失效，请重新读取');
+        // Only one recovery point, no chain of superseded tickets. Restoring
+        // never revives an old capability or extends the capture deadline.
+        delete current.restore;
+        live.restore=current;
+        const before=drawing(scene,current.plan,cache.root);
+        const lost=before.moves.filter(m=>!next.review.moves.some(n=>n.ref===m.ref));
+        const channels=before.channels?.filter(c=>!next.review.channels?.some(d=>
+          c.lanes.every((l,i)=>l.ref===d.lanes[i]?.ref)))??[];
+        const missed=before.routes.filter(r=>!r.reason && !next.review.routes.some(q=>
+          !q.reason && q.ref===r.ref && q.pin===r.pin && q.net===r.net && q.kind===r.kind));
+        const warning=[lost.length && '少放 '+lost.length+' 件：'+lost.map(m=>m.ref).join('、'),
+          channels.length && '丢失 '+channels.length+' 组成对通道',
+          missed.length && '原有 '+missed.length+' 条引线未保留'].filter(Boolean).join('；');
+        return {...next,clearanceChange:{warning}};
+      } finally {
+        if(previews.get(current.session)===generation) previews.delete(current.session);
+      }
+    }
     if (action === 'confirm') keys('ticket','choice');
-    else if (action === 'toggle') keys('ticket','ref');
+    else if (action === 'toggle') keys('ticket','ref','group','prior');
     else keys('ticket');
     requireState(typeof ticket === 'string' && (action === 'cancel' || action === 'confirm' || action === 'toggle'), '请求无效');
     const approval = pending.get(ticket);
-    pending.delete(ticket); // consume synchronously before any await, even on failure
+    retire(ticket); // consume synchronously before any await, even on failure
     if (action === 'cancel') return { cancelled: true };
     requireState(approval, '预览已过期或已使用，请重新读取');
     const toggled = approval.discovery?.toggled;
     if (action === 'toggle') {
       const {ref} = body, cached = approval.discovery;
+      requireState(body.prior===undefined || (body.prior==='before' && !cached?.history.length && !!approval.before),'无对应的让位前方案');
+      const previous=body.prior==='before'?approval.before:approval.plan;
       requireState(cached && typeof ref === 'string' && cached.allowed.has(ref), '器件不在可选归属内');
+      const changes=body.group===undefined ? [ref] : body.group===true && cached.groupChanges.get(ref);
+      requireState(changes,'器件不在可批量纳入的信号组内');
       const next = new Set(cached.toggled);
-      if (!next.delete(ref)) next.add(ref);
-      return issue(approval.session,cached.scene,approval.stamp,true,[...next].sort(),approval.expires);
+      for (const item of changes) if (!next.delete(item)) next.add(item);
+      const generation=Symbol();
+      previews.set(approval.session,generation);
+      try {
+        return await issue(approval.session,cached.scene,approval.stamp,true,[...next].sort(),approval.expires,previous);
+      } finally {
+        if(previews.get(approval.session)===generation) previews.delete(approval.session);
+      }
     }
     const { choice } = body;
-    requireState(approval.translation ? choice === 'best' || choice === 'translation' : choice === undefined, '请选择预览中的方案');
-    const plan = choice === 'translation' ? approval.translation! : approval.plan;
+    requireState(approval.translation ? choice === 'best' || choice === 'translation' ||
+      (choice === 'before' && !approval.discovery?.history.length && !!approval.before) : choice === undefined, '请选择预览中的方案');
+    const plan = choice === 'translation' ? approval.translation! : choice === 'before' ? approval.before! : approval.plan;
     requireState(plan.moves.length, '该方案没有变更');
     return lock(async () => {
-      const { target, session, stamp, expires } = approval;
+      const { target, session, stamp } = approval;
+      // A long editing session must not become a long-lived write permit.
+      const expires=Math.min(approval.expires,Date.now()+60_000);
       const live = await snap(session, target);
       requireState(live.stamp === stamp && Date.now() < expires, '画布或选区变化，预览已失效，未写入');
-      const pair = toggled || choice === 'best' ? comparePeripherals(live.scene,toggled) : undefined;
-      const fresh = pair ? (choice === 'translation' ? pair.base : pair.best) : planPeripherals(live.scene);
+      if(approval.discovery?.scene.assembly?.length)
+        live.scene={...live.scene,assembly:approval.discovery.scene.assembly};
+      const pair = toggled || choice === 'best' || choice === 'before'
+        ? comparePeripherals(live.scene,toggled,approval.discovery?.previous,approval.advice) : undefined;
+      let fresh = choice === 'before' ? pair?.relief?.before :
+        pair ? (choice === 'translation' ? pair.base : pair.best) : planPeripherals(live.scene);
+      const cached=approval.discovery;
+      if(cached?.history.length && choice!=='translation') {
+        fresh=cached.fromBefore?pair?.relief?.before:pair?.best;
+        requireState(fresh,'调整基线已失效，未写入');
+        for(const step of cached.history) {
+          fresh=snapEdit(live.scene,fresh,cached.toggled,step.edit);
+          requireState(JSON.stringify(fresh)===JSON.stringify(step.plan),'调整结果已变化，未写入');
+        }
+      }
       requireState(JSON.stringify(fresh) === JSON.stringify(plan), '画布或选区变化，预览已失效，未写入');
       try {
         // Bind the exact chosen poses to this snapshot across CLI serialization.
-        const digest = createHash('sha256').update(JSON.stringify([stamp, expires, plan, toggled])).digest('hex');
-        const count = await invoke(session, 'apply', { target, plan, stamp, expires, digest, toggled });
+        const edited=!!cached?.history.length && choice!=='translation';
+        const digest = createHash('sha256').update(JSON.stringify([stamp, expires, plan, toggled,...(edited?[true]:[])])).digest('hex');
+        const count = await invoke(session, 'apply', { target, plan, stamp, expires, digest, toggled, ...(edited?{edited:true}:{}) });
         requireState(count === plan.moves.length, '提交回执不一致');
         return { count };
       } catch (error) {

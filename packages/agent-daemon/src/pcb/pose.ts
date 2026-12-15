@@ -8,13 +8,38 @@ export type Motion = { dxNm: number; dyNm: number; turn?: Turn };
 // Deliberately narrow rotation support until asymmetric and bottom footprints
 // have been exercised in the editor. Never infer pin interchangeability.
 export function canTurn(c: Body) {
+  return symmetric(c,2);
+}
+
+// Some populated MLCC outlines are centred ~50 nm away from perfectly
+// symmetric copper. Only fitted capacitors tolerate up to 100 nm per axis.
+// Rotate the actual unrounded boxes and pads about the insertion point.
+export function canTurnCap(c:Body) {
+  if(!/^C\d+$/i.test(c.ref) || c.addIntoBom!==true || !symmetric(c,200)) return false;
+  const [a,b]=c.pins;
+  return Math.abs(a.xNm+b.xNm-2*c.xNm)<=2 && Math.abs(a.yNm+b.yNm-2*c.yNm)<=2;
+}
+
+function symmetric(c:Body,outline:number) {
   if (c.fixed || c.layer !== 1 || c.pins.length !== 2 || ![0,90,180,270].includes(c.rotation)) return false;
   const [a,b] = c.pins;
-  const opposite = (r: BoundsNm, s: BoundsNm) => Math.abs(r.minXNm + s.maxXNm - 2*c.xNm) <= 2 &&
-    Math.abs(r.minYNm + s.maxYNm - 2*c.yNm) <= 2;
-  return opposite(c.bounds,c.bounds) && opposite(c.frame,c.frame) &&
+  const opposite = (r: BoundsNm, s: BoundsNm, limit=2) => Math.abs(r.minXNm + s.maxXNm - 2*c.xNm) <= limit &&
+    Math.abs(r.minYNm + s.maxYNm - 2*c.yNm) <= limit;
+  return opposite(c.bounds,c.bounds,outline) && opposite(c.frame,c.frame,outline) &&
     opposite(a.bounds,b.bounds) && opposite(b.bounds,a.bounds) &&
     a.layer === 1 && b.layer === 1 && a.number !== b.number && ((a.xNm === b.xNm) !== (a.yNm === b.yNm));
+}
+
+// For a rotatable two-pad body, use the pad axis. Both pads may round to
+// the same 1 nm offset from the origin, which would look like a diagonal.
+export function facingTurn(c:Body,p:PointNm,x:number,y:number):Turn|0|undefined {
+  const other=c.pins.find(q=>q.xNm!==p.xNm || q.yNm!==p.yNm);
+  if(!other) return;
+  const dx=Math.sign(p.xNm-other.xNm),dy=Math.sign(p.yNm-other.yNm);
+  if(dx===x && dy===y) return 0;
+  if(-dy===x && dx===y) return 90;
+  if(-dx===x && -dy===y) return 180;
+  if(dy===x && -dx===y) return 270;
 }
 
 // Editor coordinates: Y up; a positive rotation is CCW around the insertion

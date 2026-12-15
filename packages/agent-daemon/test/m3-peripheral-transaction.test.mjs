@@ -14,6 +14,7 @@ function fixture() {
   const log = [];
   const box = (x,y,w,h) => ({ left:x-w, right:x+w, top:y+h, bottom:y-h });
   const component = c => ({ getState_PrimitiveId: () => c.id, getState_Designator: () => c.id,
+    getState_AddIntoBom: () => c.bom, getState_UniqueId: () => c.uid,
     getState_Layer: () => c.layer, getState_Rotation: () => 180, getState_PrimitiveLock: () => c.locked,
     getState_X: () => c.x, getState_Y: () => c.y,
     getState_Pads: () => [c.n1,c.n2].map((net,i) => ({ net, primitiveId: 'p'+i, padNumber: String(i+1) })) });
@@ -162,8 +163,9 @@ async function desktopFixture() {
     assert.equal(path,'invoke');assert.equal(input.session,'gui');
     const {code,args}=input;
     assert.doesNotMatch(code,/solvePeripherals|undoLastCommandGroup|\.save\(|doSelectPrimitives|openDocument|renderReview/);
-    if(code.includes('piLayout.capture(')) {
-      assert.doesNotMatch(code,/\.modify\(|beginCommandGroup/);calls.push('capture');
+    if(code.includes('piLayout.capture(') || code.includes('piLayout.copper(')) {
+      assert.doesNotMatch(code,/\.modify\(|beginCommandGroup/);
+      calls.push(code.includes('piLayout.copper(')?'copper':'capture');
     } else {
       calls.push('apply');f.state.beforeApply?.(args);
     }
@@ -176,6 +178,83 @@ async function desktopFixture() {
   return {...f,calls,sessions,dispatch,load:()=>dispatch({action:'preview',session:'gui',tab:'tab'})};
 }
 
+test('explicit placement outside automatic reach survives daemon replay and the actual CLI apply bundle',async()=>{
+  const {dispatch,log}=await desktopFixture();
+  const first=await dispatch({action:'preview',session:'gui',compare:true,discover:true});
+  // The editor fixture supports translation only. Explicitly restore the
+  // captured orientation while dragging the auto-rotated part.
+  const part=first.review.moves.find(m=>m.ref==='R1');
+  const edit={kind:'move',ref:'R1',rightMm:0,upMm:17,...(part.to!==undefined?{turn:(part.from-part.to+360)%360}:{})};
+  const trial=await dispatch({action:'adjust',stage:false,edit,ticket:first.ticket});
+  const next=await dispatch({action:'adjust',stage:true,edit,ticket:first.ticket});
+  assert.deepEqual(next.review,trial.review);
+  assert.ok(next.review.moves.find(m=>m.ref==='R1').mm>16);
+  assert.deepEqual(log,[]);
+  const cmd={action:'confirm',ticket:next.ticket,...(next.translation?{choice:'best'}:{})};
+  await assert.rejects(dispatch({...cmd,explicit:true}),/额外/);
+  await dispatch(cmd);
+  assert.deepEqual(log,['begin','C1','R1','commit']);
+});
+test('desktop copper bundle verifies native pads and rules twice; stale or special pads are not accepted',async()=>{
+  const {eda,state,dispatch,calls,log}=await desktopFixture();
+  const defaults={unit:'mm',isSetDefault:true};
+  const track={...defaults,form:{status:1,data:{1:{minValue:.127,defaultValue:.254,maxValue:1}}}};
+  const spacing={...defaults,column:['Track'],row:['Track','SMD Pad','Board Outline'],status:0,
+    tables:{1:{status:1,content:[[.12],[.15],[.3]]}}};
+  let reads=0,unstable=false,special=false;
+  eda.pcb_Drc={
+    getCurrentRuleConfiguration:()=>{reads++;
+      if(unstable && !(reads%2))track.form.data[1].defaultValue=.25;
+      return {config:{Physics:{Track:{track}},Spacing:{'Safe Spacing':{spacing}}}};
+    },
+    getRegionRules:()=>[],getAllDifferentialPairs:()=>[],getAllNetClasses:()=>[],
+    getAllEqualLengthNetGroups:()=>[],getAllPadPairGroups:()=>[],
+    getNetByNetRules:()=>({'Safe Spacing':[],'Creepage Distance':[]}),
+    getNetRules:()=>['A','B'].map(name=>({name,type:'net',Track:'default','Safe Spacing':'default'}))
+  };
+  eda.pcb_PrimitiveLine={getAll:()=>[]};
+  eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId=id=>{
+    const c=state.parts.find(c=>c.id===id);
+    return [c.n1,c.n2].map((net,i)=>({
+      getState_PrimitiveId:()=>id+'p'+i,getState_Net:()=>net,getState_PadNumber:()=>String(i+1),
+      getState_Layer:()=>1,getState_X:()=>c.x+(i?1:-1)*(id==='U1'?185:17),getState_Y:()=>c.y,
+      getState_Rotation:()=>0,getState_Pad:()=>['RECT',20,24,0],getState_Hole:()=>null,
+      getState_SpecialPad:()=>special && id==='R1'?[{}]:[],
+    }));
+  };
+  const base=await dispatch({action:'preview',session:'gui',compare:true,discover:true});
+  const ask=()=>dispatch({action:'copper',ticket:base.ticket,choice:'best'});
+  const first=await ask();
+  assert.equal(reads,2);
+  assert.equal(first.segments.filter(t=>t.status==='proposed').length,2);
+  special=true;
+  assert.equal((await ask()).segments.find(t=>t.toRef==='R1').status,'unsupported');
+  unstable=true;
+  await assert.rejects(ask(),/规则/);
+  state.parts[0].x++;
+  await assert.rejects(ask(),/变化/);
+  assert.deepEqual(calls,['capture','copper','copper','copper','copper']);
+  assert.deepEqual(log,[]);
+});
+test('CLI bundle validates assembly rules as part of the digest before writing the approved group',async()=>{
+  for(const tamper of [true,false]){
+    const {dispatch,calls,log,state}=await desktopFixture();
+    const first=await dispatch({action:'preview',session:'gui',compare:true,discover:true});
+    const next=await dispatch({action:'clearance',ticket:first.ticket,ref:'U1',edges:[0,1.5,0,1]});
+    assert.deepEqual(calls,['capture']);
+    assert.equal(next.review.moves.length,2);
+    assert.equal(next.review.assembly[0].bounds.maxXNm,next.review.anchor.bounds.maxXNm+1500000);
+    if(tamper) state.beforeApply=({plan})=>{plan.assembly[0].edges[0]=5};
+    const run=dispatch({action:'confirm',ticket:next.ticket,...(next.translation?{choice:'translation'}:{})});
+    if(tamper) {
+      await assert.rejects(run,/摘要/);
+      assert.deepEqual(log,[]);
+    }else{
+      assert.deepEqual(await run,{count:2});
+      assert.deepEqual(log,['begin','C1','R1','commit']);
+    }
+  }
+});
 test('Pinion gets only local geometry, confirmation is single-use and locked to an explicit GUI session',async()=>{
   const {dispatch,calls,log,load}=await desktopFixture();
   assert.deepEqual(await dispatch({action:'sessions'}),{sessions:[{id:'gui',title:'Board A'}]});
@@ -249,13 +328,14 @@ test('overlapping previews cannot mint two live approvals or confirm an older ti
   assert.deepEqual(await dispatch({action:'confirm',ticket:results[1].value.ticket}),{count:2});
 });
 
-test('both CLI bundles are standalone JS assets for the desktop runtime filter',async()=>{
+test('all PCB CLI bundles are standalone JS assets for the desktop runtime filter',async()=>{
   await import('../scripts/build-pcb-canvas.mjs');
   const {readFile}=await import('node:fs/promises');
   const {runInNewContext}=await import('node:vm');
-  for(const method of ['capture','apply']){
+  for(const method of ['capture','apply','copper']){
     const code=await readFile(new URL(`../dist/pcb/${method}.iife.js`,import.meta.url),'utf8');
     assert.equal(runInNewContext(code+`;typeof piLayout.${method}`,{}),'function');
+    if(method==='copper') assert.doesNotMatch(code,/\.modify\(|\.create\(|\.delete\(|\.save\(|beginCommandGroup|openDocument/);
   }
 });
 
@@ -352,6 +432,118 @@ test('pose comparison is opt-in; either approval consumes both variants and cann
 });
 
 const discover = {action:'preview',session:'gui',compare:true,discover:true};
+test('pair shortcut: complete a partial pair on one capture and apply only the two resistors',async()=>{
+  const {eda,state,dispatch,calls,log}=await desktopFixture();
+  state.selection=['U1'];
+  const [u,r]=state.parts;
+  Object.assign(u,{bom:true,n1:'ADC_N',n2:'ADC_P'});
+  const part=(id,x,n1,n2)=>({...r,id,x,n1,n2,bom:true});
+  state.parts=[u,part('R1',2000,'ADC_N','L'),part('R2',2100,'ADC_P','H'),
+    part('C1',2200,'L','IN1'),part('C2',2300,'H','IN2'),part('C3',2400,'ADC_N','ADC_P')];
+  const all=eda.pcb_PrimitiveComponent.getAll,find=eda.pcb_Primitive.findPrimitives;
+  eda.pcb_PrimitiveComponent.getAll=()=>all().map(p=>({...p,
+    getState_Name:()=>p.getState_Designator().startsWith('R')?'22Ω':'10nF'}));
+  eda.pcb_Primitive.findPrimitives=args=>{
+    const page=find(args);
+    for (const p of page.items) if(p.type==='ComponentPad' && p.componentId==='U1'){
+      const x=p.net==='ADC_N'?880:920;
+      p.bbox={left:x-10,right:x+10,top:-1073,bottom:-1097};
+    }
+    return page;
+  };
+  const first=await dispatch(discover);
+  assert.equal(first.scope.groups[0].kind,'pair');
+  assert.deepEqual(first.review.moves,[]);
+  const select=(p,ref)=>dispatch({action:'toggle',ticket:p.ticket,ref,group:true});
+  const one=await dispatch({action:'toggle',ticket:first.ticket,ref:'R1'});
+  const both=await select(one,'R1');
+  await assert.rejects(select(one,'R2'),/已使用/);
+  const none=await select(both,'R2');
+  assert.deepEqual(none.review.moves,[]);
+  const ready=await select(none,'R1');
+  assert.deepEqual(ready.review.moves.map(m=>m.ref).sort(),['R1','R2']);
+  assert.equal(ready.expires,first.expires);
+  assert.deepEqual(calls,['capture']);assert.deepEqual(log,[]);
+  await dispatch({action:'confirm',ticket:ready.ticket,choice:ready.translation?'translation':undefined});
+  assert.deepEqual(log,['begin','R1','R2','commit']);
+});
+test('signal group: select local branches in one preview, exclude DNP and series parts, preserve individual choice',async()=>{
+  const {state,dispatch,calls,log}=await desktopFixture();
+  state.selection=['U1'];
+  state.parts[1].n2='D3V3';state.parts[2].n1='A';state.parts[2].n2='GND';
+  for(const p of state.parts)p.bom=true;
+  const extra=(id,n1,n2,bom=true)=>({...state.parts[3],id,n1,n2,bom});
+  state.parts.push(extra('R2','A','BTN'),extra('SW1','BTN','GND'),extra('C2','A','GND',false));
+  const first=await dispatch(discover);
+  const [group]=first.scope.groups;
+  assert.deepEqual(group.refs,['C1','R1']);assert.equal(group.net,'A');
+  const change=(p,ref,group)=>dispatch({action:'toggle',ticket:p.ticket,ref,group});
+  const both=await change(first,'R1',true);
+  assert.deepEqual(both.review.moves.map(m=>m.ref).sort(),['C1','R1']);
+  const one=await change(both,'C1',undefined);
+  assert.deepEqual(one.review.moves.map(m=>m.ref),['R1']);
+  const again=await change(one,'C1',true);
+  const none=await change(again,'R1',true);
+  assert.equal(none.review.moves.length,0);assert.equal(first.expires,none.expires);
+  assert.deepEqual(calls,['capture']);assert.deepEqual(log,[]);
+  await assert.rejects(change(none,'C2',true),/组/);
+  const ready=await change(await dispatch(discover),'C1',true);
+  await dispatch({action:'confirm',ticket:ready.ticket,choice:ready.translation?'translation':undefined});
+  assert.deepEqual(log,['begin','C1','R1','commit']);
+});
+test('DNP: explicit BOM exclusion needs opt-in, preserves geometry and keeps UniqueId private', async()=>{
+  const {eda,state,log}=fixture();
+  const {comparePeripherals}=await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
+  const {drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
+  Object.assign(state.parts[1],{bom:false,uid:'private-sch-id'});
+  state.parts[2].bom=true;
+  const scene=await readScene(eda);
+  const r=scene.parts.find(p=>p.ref==='R1');
+  assert.equal(r.addIntoBom,false);assert.equal(r.uniqueId,'private-sch-id');
+  assert.equal(r.pins.length,2);assert.equal(scene.parts.find(p=>p.ref==='C1').addIntoBom,true);
+  assert.equal(scene.parts.find(p=>p.ref==='R9').addIntoBom,undefined);
+  assert.deepEqual(planPeripherals(scene).moves.map(m=>m.ref),['C1']);
+  const {best,scope}=comparePeripherals(scene,[]);
+  assert.deepEqual(best.moves.map(m=>m.ref),['C1']);
+  const link=scope.links.find(l=>l.ref==='R1');
+  assert.equal(link.dnp,true);assert.equal(link.ask,true);assert.equal(link.active,false);
+  const selected=comparePeripherals(scene,['R1']);
+  const review=drawing(scene,selected.best);
+  assert.equal(review.moves.find(m=>m.ref==='R1').dnp,true);
+  assert.doesNotMatch(JSON.stringify({review,scope}),/private-sch-id/);
+  state.parts[1].locked=true;
+  const locked=await readScene(eda);
+  assert.throws(()=>comparePeripherals(locked,['R1']),/候选/);
+  assert.match(comparePeripherals(locked,[]).best.skipped.find(m=>m.ref==='R1').reason,/DNP.*锁定/);
+  assert.deepEqual(log,[]);
+});
+test('DNP: desk preview shows excluded endpoints, only an explicit toggle moves the reserved footprint',async()=>{
+  const {state,dispatch,log}=await desktopFixture();
+  state.selection=['U1','R1'];
+  state.parts[1].bom=false;
+  state.parts.push({...state.parts[3],id:'J2',n1:'A',bom:false});
+  const first=await dispatch(discover);
+  assert.equal(first.review.moves.length,0);
+  assert.equal(first.scope.links[0].endpoints[0].dnp,true);
+  const next=await dispatch({action:'toggle',ticket:first.ticket,ref:'R1'});
+  assert.equal(next.review.moves[0].dnp,true);
+  assert.deepEqual(log,[]);
+  await dispatch({action:'confirm',ticket:next.ticket,choice:next.translation?'translation':undefined});
+  assert.deepEqual(log,['begin','R1','commit']);
+  assert.equal(state.parts[1].bom,false);
+});
+test('DNP: a BOM or identity change invalidates consent and is checked after moving',async()=>{
+  for(const field of ['bom','uid']) {
+    const {eda,state,log}=fixture();
+    Object.assign(state.parts[1],{bom:true,uid:'original'});
+    const change=()=>{state.parts[1][field]=field==='bom'?false:'different';};
+    const pending=await preview(eda);change();
+    await assert.rejects(pending.confirm(),/失效|过期/);assert.deepEqual(log,[]);
+    Object.assign(state.parts[1],{bom:true,uid:'original'});
+    const next=await preview(eda);state.onModify=change;
+    await assert.rejects(next.confirm(),/已整组回滚并核验/);
+  }
+});
 test('discovery: single non-U anchor + validated outline, no selection mutation; group narrows the search',async()=>{
   const {dispatch,state,log}=await desktopFixture();
   state.parts[0].id='PJ1';state.selection=['PJ1','edge'];

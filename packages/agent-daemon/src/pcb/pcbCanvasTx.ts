@@ -1,4 +1,5 @@
 import { moveBox, pose } from './pose.js';
+import { placementBox } from './assembly.js';
 import type { Proposal } from './peripheralPlan.js';
 import { assertCanvas, clear, contains, EDGE, expand, GAP, NM, readScene, requireState, selectedIds,
   type Body, type Scene } from './scene.js';
@@ -13,6 +14,7 @@ function matching(expected: BoundsNm, b: BoundsNm) {
 }
 function moved(a: Body, b: Body) {
   return a.id === b.id && a.ref === b.ref && a.name === b.name && a.rotation === b.rotation && a.layer === b.layer && !b.fixed &&
+    a.addIntoBom === b.addIntoBom && a.uniqueId === b.uniqueId &&
     matching(a.frame, b.frame) && near(a.xNm, b.xNm) && near(a.yNm, b.yNm) && matching(a.bounds, b.bounds) &&
     a.pins.length === b.pins.length && a.pins.every((p, i) => {
       const q = b.pins[i];
@@ -38,6 +40,11 @@ export function verifyReadback(before: Scene, result: Scene, plan: Proposal) {
     if (!m) requireState(same(a, b), `未授权器件发生变化：${a.ref}`);
     else {
       requireState(moved(pose(a,m), b), `器件或焊盘未按预期平移或旋转：${a.ref}`);
+      if(plan.assembly?.length) {
+        const zone=placementBox(plan,b);
+        requireState(actual.every(c=>c===b || clear(c.id===plan.anchor || moves.has(c.id)
+          ? placementBox(plan,c) : c.bounds,zone,GAP)),`回读装配留空不符：${a.ref}`);
+      }
       requireState(contains(usable, b.bounds) && actual.every(c => c === b || clear(c.bounds, b.bounds, GAP)) &&
         result.obstacles.every(o => clear(o.bounds, b.bounds, GAP)), `回读间距不符：${a.ref}`);
     }
