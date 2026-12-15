@@ -1,4 +1,6 @@
+import type { PcbBrief } from '@eda-pi/protocol';
 import { canTurn, canTurnCap, pose } from './pose.js';
+import { projectBriefForAnchor, resolveVerifiedDecouplingForScene } from './briefStore.js';
 import { assemblyZone, rotateEdges } from './assembly.js';
 import { editRefs, inspectEdit, readEdit, snapEdit, type Edit } from './placementEdit.js';
 import { anchorExit, measure } from './placementQuality.js';
@@ -89,7 +91,52 @@ export function drawing(scene: Scene, plan: Proposal,
     pads: anchor.pins.map(p => p.bounds) }, moves, skipped: plan.skipped, gap: GAP / 1e6, edge: EDGE / 1e6 };
 }
 
-export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, schematic?:SchematicSnapshot, agent?:LayoutAgent) {
+export async function listPcbGuiSessions(cli: Cli): Promise<Array<{ id: string; title: string }>> {
+  const list = (await cli.callCliCommand('session.list', {}, 6000)) as CliSessionInfo[];
+  return list
+    .filter((s) => s.status === 'alive' && s.headless === false && s.sessionId)
+    .map((s) => ({ id: s.sessionId, title: s.title || 'JLCEDA Pro' }));
+}
+
+/**
+ * Read-only PCB scene capture used by Stage 1 handoff & overview tools.
+ * Shares the exact same `capture.iife.js` script and canvas lock boundary.
+ */
+export async function capturePcbSceneReadOnly(
+  cli: Cli,
+  lock: Lock,
+  preferredSession?: string,
+): Promise<{ session: string; title: string; scene: Scene; stamp: string }> {
+  const alive = await listPcbGuiSessions(cli);
+  requireState(alive.length > 0, '未找到运行中的嘉立创专业版窗口');
+  const picked = preferredSession
+    ? alive.find((s) => s.id === preferredSession)
+    : alive.length === 1
+      ? alive[0]
+      : undefined;
+  requireState(
+    picked,
+    preferredSession
+      ? '指定的嘉立创窗口已关闭或不存在'
+      : `检测到 ${alive.length} 个嘉立创窗口，请先传入 session 参数指定目标窗口`,
+  );
+  const script = await readFile(new URL('capture.iife.js', scripts), 'utf8');
+  const code = script + `\nreturn await piLayout.capture(eda, __CLI__.args);`;
+  const data = (await lock(() =>
+    cli.callCliCommand('invoke', { session: picked.id, code, timeout: 20000 }, 20000),
+  )) as { scene: Scene; stamp: string };
+  requireState(data?.scene?.target?.tab && /^[0-9a-f]{64}$/.test(data.stamp), '画布快照不完整');
+  return { session: picked.id, title: picked.title, scene: data.scene, stamp: data.stamp };
+}
+
+export function createPcbLayout(
+  cli: Cli,
+  lock: Lock,
+  advisor?: PriorityAdvisor,
+  schematic?: SchematicSnapshot,
+  agent?: LayoutAgent,
+  resolveBrief?: (scene: Scene) => PcbBrief | null | undefined,
+) {
   const pending = new Map<string, Ticket & {restore?:Ticket}>();
   const previews = new Map<string, symbol>();
   const jobs=new Map<string,AbortController>();
@@ -146,8 +193,14 @@ export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, 
       root:pair,history:[],fromBefore:false} : undefined;
     const id = plan.moves.length || discovery?.allowed.size ? randomUUID() : null;
     if (id) pending.set(id, {session,target:scene.target,stamp,expires,plan,translation,discovery,advice,before});
+    const brief = resolveBrief?.(scene) ?? null;
+    const anchorBody = scene.parts.find((p) => p.ref === review.anchor.ref);
+    const briefProjected = brief
+      ? projectBriefForAnchor(brief, review.anchor.ref, review.moves.map((m) => m.ref), anchorBody?.pins)
+      : null;
     return {review, ...(scope ? {scope,editDepth:0} : {}), ...(translation ? {translation:drawing(scene,translation)} : {}),
       ...(pair?.relief && before ? {relief:{...pair.relief,before:drawing(scene,before,pair)}} : {}),
+      ...(briefProjected?.evidence.length ? {briefEvidence:briefProjected.evidence} : {}),
       ticket:id,expires,pcb:scene.target.pcb.slice(-8)};
   }
   return async (body: Record<string, unknown>) => {
@@ -174,7 +227,10 @@ export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, 
         });
         checkLatest();
         requireState(tab === undefined || tab === scene.target.tab, '触发预览的 PCB 已切换');
-        return await issue(session,scene,stamp,body.compare === true,body.discover ? [] : undefined);
+        const brief = resolveBrief?.(scene) ?? null;
+        const decoupling = resolveVerifiedDecouplingForScene(scene, brief);
+        const enrichedScene = decoupling.length ? { ...scene, decoupling } : scene;
+        return await issue(session,enrichedScene,stamp,body.compare === true,body.discover ? [] : undefined);
       } finally {
         if (previews.get(session) === generation) previews.delete(session);
       }
@@ -218,7 +274,7 @@ export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, 
       requireState(body.background===undefined || body.background===true,'试排方式无效');
       requireState(agent,'当前服务未配置 PCB Agent');
       const {provider,modelId}=body;
-      requireState(typeof provider==='string' && !!provider && typeof modelId==='string' && !!modelId,'请配置脚本角色模型');
+      requireState(typeof provider==='string' && !!provider && typeof modelId==='string' && !!modelId,'请配置 PCB 局部布局 (pcb_layout) 角色模型');
       requireState(typeof ticket==='string','请选择当前预览');
       const current=pending.get(ticket),cache=current?.discovery;
       requireState(current && cache?.root.scope,'预览已过期或不支持试排');
@@ -242,7 +298,7 @@ export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, 
         const locked=[...new Set([...historyLocks(history),...marked])];
         const inspect=(p:Proposal)=>drawing(scene,p,inspectEdit(scene,p,root.priorities,root.feeds));
         const baseline=history.length?inspect(plan):drawing(scene,plan,root);
-        const input=localEvidence(scene,baseline,scope,locked,schematic);
+        const input=localEvidence(scene,baseline,scope,locked,schematic,resolveBrief?.(scene));
         const result=await runAgent(agent,{provider,modelId},input,baseline,
           edit=>inspect(snapEdit(scene,plan,toggled,edit)),abort.signal);
         requireState(pending.get(ticket)===current && Date.now()<current.expires && !abort.signal.aborted,'预览已更新，建议失效');
@@ -390,6 +446,11 @@ export function createPcbLayout(cli: Cli, lock: Lock, advisor?:PriorityAdvisor, 
       requireState(live.stamp === stamp && Date.now() < expires, '画布或选区变化，预览已失效，未写入');
       if(approval.discovery?.scene.assembly?.length)
         live.scene={...live.scene,assembly:approval.discovery.scene.assembly};
+      const verifiedDecoupling = approval.plan.decoupling?.length
+        ? approval.plan.decoupling
+        : approval.discovery?.scene.decoupling;
+      if(verifiedDecoupling?.length)
+        live.scene={...live.scene,decoupling:verifiedDecoupling};
       const pair = toggled || choice === 'best' || choice === 'before'
         ? comparePeripherals(live.scene,toggled,approval.discovery?.previous,approval.advice) : undefined;
       let fresh = choice === 'before' ? pair?.relief?.before :

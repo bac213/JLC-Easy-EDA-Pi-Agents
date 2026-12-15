@@ -1,3 +1,4 @@
+import type { PcbBrief } from '@eda-pi/protocol';
 import type { drawing } from './layoutService.js';
 import type { Scope } from './peripheralScope.js';
 import { editRefs, readEdit, type Edit } from './placementEdit.js';
@@ -5,6 +6,7 @@ import { requireState, type Scene } from './scene.js';
 import { matchSchematic, type SchematicSnapshot } from './schematicMap.js';
 import type { BoundsNm } from './padBounds.js';
 import type { PointNm } from './peripheralTypes.js';
+import { projectBriefForAnchor } from './briefStore.js';
 
 type Review=ReturnType<typeof drawing>;
 type Candidate={edit:Edit;reason:string};
@@ -15,7 +17,14 @@ export type LayoutAgent=(evidence:AgentInput,model:ModelChoice,signal:AbortSigna
 
 // Keep the crop relative to the anchor. Explicitly project fields so that
 // project identity, editor handles and approval capabilities stay local.
-export function localEvidence(scene:Scene,review:Review,scope:Scope,locked:string[],sch?:SchematicSnapshot) {
+export function localEvidence(
+  scene: Scene,
+  review: Review,
+  scope: Scope,
+  locked: string[],
+  sch?: SchematicSnapshot,
+  brief?: PcbBrief | null,
+) {
   const anchor=scene.parts.find(c=>c.ref===review.anchor.ref)!;
   const mm=(n:number)=>Math.round(n/1000)/1000;
   const xy=({xNm,yNm}:PointNm)=>[mm(xNm-anchor.xNm),mm(yNm-anchor.yNm)];
@@ -23,6 +32,10 @@ export function localEvidence(scene:Scene,review:Review,scope:Scope,locked:strin
     mm(b.maxXNm-anchor.xNm),mm(b.maxYNm-anchor.yNm)];
   const nets=new Set(review.routes.map(r=>r.net));
   for(const exit of review.access.affected)nets.add(exit.net);
+  for(const m of review.moves){
+    if(m.net)nets.add(m.net);
+    for(const pn of m.padNets)if(pn)nets.add(pn);
+  }
   let names:Map<string,string>|undefined;
   if(sch) {
     try {
@@ -30,6 +43,17 @@ export function localEvidence(scene:Scene,review:Review,scope:Scope,locked:strin
       if(matched) names=new Map(matched.pins.map(p=>[p.number,p.name]));
     } catch { /* Incompatible snapshot. No inferred pin functions. */ }
   }
+  const briefData = brief
+    ? projectBriefForAnchor(brief, anchor.ref, review.moves.map((m) => m.ref))
+    : null;
+  if (briefData && briefData.pinNames.size > 0) {
+    names = new Map([...(briefData.pinNames.entries()), ...(names?.entries() ?? [])]);
+  }
+  const localNetClasses = briefData
+    ? Object.fromEntries(
+        Object.entries(briefData.netClasses).filter(([netName]) => nets.has(netName)),
+      )
+    : undefined;
   const parts=review.moves.map(m=>{
     const link=scope.links.find(l=>l.ref===m.ref)!;
     const body=scene.parts.find(c=>c.ref===m.ref)!;
@@ -49,6 +73,7 @@ export function localEvidence(scene:Scene,review:Review,scope:Scope,locked:strin
     feeds:review.feeds?.map(({ref,pin,rail,side})=>({ref,pin,rail,side})),
     blocked:review.access.blocked,affected:review.access.affected.map(({pin,net})=>({pin,net})),
     assembly:review.assembly?.flatMap(r=>r.bounds?[{ref:r.ref,bounds:box(r.bounds),edges:r.edges}]:[]),
+    ...(localNetClasses && Object.keys(localNetClasses).length ? { netClasses: localNetClasses } : {}),
     gap:review.gap};
 }
 
@@ -132,7 +157,7 @@ export async function runAgent(agent:LayoutAgent,model:ModelChoice,input:AgentIn
       signal.addEventListener('abort',()=>reject(Error()),{once:true});
     })]);
   } catch {
-    throw Error(signal.aborted?'试排超时或预览已更新，保留原案':'模型调用失败，请检查脚本角色模型配置，保留原案');
+    throw Error(signal.aborted?'试排超时或预览已更新，保留原案':'模型调用失败，请检查 PCB 局部布局 (pcb_layout) 模型配置，保留原案');
   }
   const {summary,candidates}=parse(raw);
   const attempts:Attempt[]=[];

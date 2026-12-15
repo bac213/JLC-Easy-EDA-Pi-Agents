@@ -1,4 +1,4 @@
-import { bomLabel, clear, contains, GAP, requireState, type Body, type Pin, type Scene } from './scene.js';
+import { bomLabel, clear, contains, GAP, requireState, type Body, type Pin, type Scene, type VerifiedDecoupling } from './scene.js';
 
 import { common, ground, signalPaths, type SignalPath, type SignalIndex } from './signalPaths.js';
 import type { SignalRole, PairGroup } from './signalGroups.js';
@@ -6,7 +6,7 @@ export { common };
 const passive = (c: Body) => /^[RC]\d+$/i.test(c.ref) && c.pins.length === 2;
 export type Link = {
   role?: SignalRole;
-  paths?: SignalPath[]; incomplete?: boolean;
+  paths?: SignalPath[]; incomplete?: boolean; verifiedBrief?: true;
   name?: string; dnp?: boolean; endpoints: { ref: string; pin: string; name?: string; net: string; dnp?: boolean }[];
   ref: string; net: string; target: string; other: string; peers: string[]; ask: boolean; active: boolean;
 };
@@ -56,6 +56,13 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
   }
   const skipped: {ref:string; reason:string}[] = [];
   const matches: Match[] = [];
+  const verifiedDecouplingMap = new Map<string, VerifiedDecoupling>();
+  for (const item of scene.decoupling ?? []) {
+    if (item.targetIc.toUpperCase() === anchor.ref.toUpperCase()) {
+      verifiedDecouplingMap.set(item.ref.toUpperCase(), item);
+    }
+  }
+  const usedDecoupling = new Map<string, VerifiedDecoupling>();
   function candidate(c: Body) {
     if (!passive(c)) return '仅支持两脚 R/C';
     if (refs.get(c.ref.toUpperCase()) !== 1) return '位号重复';
@@ -66,7 +73,28 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
     if (scene.obstacles.some(o=>!clear(c.bounds,o.bounds,GAP))) return '与现有走线或独立图元邻接';
     const pairs = c.pins.flatMap(pin=>!pin.net || common.test(pin.net) ? [] :
       anchor.pins.filter(t=>t.net === pin.net).map(target=>({pin,target})));
-    if (!pairs.length && c.pins.every(p=>common.test(p.net))) return `${c.pins.map(p=>p.net).join(' / ')} · 仅电源地，需确认供电归属`;
+    let verifiedDecoupling: VerifiedDecoupling | undefined;
+    if (!pairs.length && c.pins.every(p=>common.test(p.net))) {
+      const binding = verifiedDecouplingMap.get(c.ref.toUpperCase());
+      if (binding) {
+        const powerPin = c.pins.find(p => p.net === binding.net && !ground.test(p.net));
+        const targetPin = powerPin
+          ? anchor.pins.find(t => t.number === binding.targetPin && t.net === binding.net)
+          : undefined;
+        if (powerPin && targetPin) {
+          pairs.push({ pin: powerPin, target: targetPin });
+          verifiedDecoupling = {
+            ref: c.ref,
+            targetIc: anchor.ref,
+            targetPin: targetPin.number,
+            net: powerPin.net,
+          };
+        }
+      }
+      if (!verifiedDecoupling) {
+        return `${c.pins.map(p=>p.net).join(' / ')} · 仅电源地，需确认供电归属`;
+      }
+    }
     if (discover && pairs.length===2 && pairs[0].pin.net!==pairs[1].pin.net &&
         anchor.addIntoBom===true && c.addIntoBom===true) {
       const [a,b]=pairs;
@@ -81,9 +109,12 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
     if (pairs.length !== 1) return pairs.length ? '对应多个主件焊盘，需指定目标脚' : '没有与主件直接相连的信号脚';
     const {pin,target} = pairs[0];
     const neighbours = new Set(byNet.get(pin.net)!.map(p=>p.body));
-    if (neighbours.size > 8) return `${pin.net} · 高扇出网络`;
-    if (!discover && [...neighbours].some(p=>p !== anchor && isIc(p))) return '多主件或高扇出网络';
-    if (scene.obstacles.some(o=>o.net === pin.net)) return '目标信号已有走线或独立图元';
+    if (!verifiedDecoupling && neighbours.size > 8) return `${pin.net} · 高扇出网络`;
+    if (!verifiedDecoupling && !discover && [...neighbours].some(p=>p !== anchor && isIc(p))) return '多主件或高扇出网络';
+    if (verifiedDecoupling
+      ? scene.obstacles.some(o=>o.net === pin.net && !clear(target.bounds, o.bounds, GAP))
+      : scene.obstacles.some(o=>o.net === pin.net)) return '目标信号已有走线或独立图元';
+    if (verifiedDecoupling) usedDecoupling.set(c.ref.toUpperCase(), verifiedDecoupling);
     if (!discover) { matches.push({body:c,pin,target}); return; }
     const other = c.pins.find(p=>p !== pin)!.net;
     // Parallel parts or multiple signal branches can mean separate local
@@ -118,7 +149,7 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
     }
     const paths=signal.paths.filter(p=>p.via[0].ref!==c.ref || p.via.length>1);
     const ask = c.addIntoBom === false || endpoints.length > 0 || !common.test(other) || paths.length>0 || signal.uncertain;
-    const link:Link = {ref:c.ref,name:c.name,...bomLabel(c),endpoints,net:pin.net,target:target.number,other,peers,ask,active:!ask};
+    const link:Link = {ref:c.ref,name:c.name,...bomLabel(c),endpoints,net:pin.net,target:target.number,other,peers,ask,active:!ask,...(verifiedDecoupling ? {verifiedBrief:true} : {})};
     if (paths.length) link.paths=paths;
     if (signal.uncertain) link.incomplete=true;
     matches.push({body:c,pin,target,link});
@@ -148,5 +179,8 @@ export function peripheralScope(scene: Scene, toggled?: string[]) {
   }
   const active = matches.filter(m=>m.link?.active !== false);
   requireState(active.length <= 24,'单次最多整理 24 件，请减小选区');
-  return {anchor,skipped,active,scope};
+  const decoupling = [...usedDecoupling.values()].sort((a, b) =>
+    a.ref.localeCompare(b.ref, 'en', { numeric: true }),
+  );
+  return {anchor,skipped,active,scope,decoupling};
 }

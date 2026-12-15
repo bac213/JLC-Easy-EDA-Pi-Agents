@@ -363,30 +363,39 @@ export function sessionProcessStates(
 // Web session rows / control-plane inputs
 // ---------------------------------------------------------------------------
 
-export type AgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
+export type SchAgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
 
 export type DesignDomain = "sch" | "pcb";
 
 export type PcbSessionRole =
-  | "pcb_orchestrator"
+  | "pcb_handoff"
+  | "pcb_floorplan"
   | "pcb_layout"
-  | "pcb_route"
   | "pcb_review";
 
-export type SessionRole = AgentRole | PcbSessionRole;
+export type AgentRole = SchAgentRole | PcbSessionRole;
+export type SessionRole = AgentRole;
 
 export const PCB_SESSION_ROLES: readonly PcbSessionRole[] = [
-  "pcb_orchestrator",
+  "pcb_handoff",
+  "pcb_floorplan",
   "pcb_layout",
-  "pcb_route",
   "pcb_review",
 ];
 
+/** Map legacy placeholder PCB role ids onto the 4 official 5-stage PCB roles. */
+export function normalizePcbRole(raw?: string | null): PcbSessionRole | null {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "pcb_handoff" || v === "pcb_floorplan" || v === "pcb_layout" || v === "pcb_review") {
+    return v;
+  }
+  if (v === "pcb_orchestrator") return "pcb_floorplan";
+  if (v === "pcb_route") return "pcb_layout";
+  return null;
+}
+
 export function isPcbSessionRole(raw?: string | null): raw is PcbSessionRole {
-  return (
-    typeof raw === "string" &&
-    (PCB_SESSION_ROLES as readonly string[]).includes(raw.trim().toLowerCase())
-  );
+  return normalizePcbRole(raw) !== null;
 }
 
 export function normalizeDesignDomain(raw?: string | null): DesignDomain | null {

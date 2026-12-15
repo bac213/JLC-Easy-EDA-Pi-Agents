@@ -106,10 +106,12 @@ const ROLE_STYLES: Record<string, string> = {
   selection: "border-warning/30 bg-warning/15 text-warning",
   script: "border-success/30 bg-success/15 text-success",
   audit: "border-info/30 bg-info/15 text-info",
-  pcb_orchestrator: "border-accent/30 bg-accent/15 text-accent",
+  pcb_handoff: "border-info/30 bg-info/15 text-info",
+  pcb_floorplan: "border-accent/30 bg-accent/15 text-accent",
   pcb_layout: "border-success/30 bg-success/15 text-success",
-  pcb_route: "border-warning/30 bg-warning/15 text-warning",
-  pcb_review: "border-info/30 bg-info/15 text-info",
+  pcb_review: "border-warning/30 bg-warning/15 text-warning",
+  pcb_orchestrator: "border-accent/30 bg-accent/15 text-accent",
+  pcb_route: "border-success/30 bg-success/15 text-success",
 };
 
 const ROLE_LABEL_KEYS: Record<string, MessageKey> = {
@@ -118,10 +120,12 @@ const ROLE_LABEL_KEYS: Record<string, MessageKey> = {
   script: "sidebar.roleScript",
   audit: "sidebar.roleAudit",
   general: "sidebar.roleGeneral",
-  pcb_orchestrator: "sidebar.rolePcbOrchestrator",
+  pcb_handoff: "sidebar.rolePcbHandoff",
+  pcb_floorplan: "sidebar.rolePcbFloorplan",
   pcb_layout: "sidebar.rolePcbLayout",
-  pcb_route: "sidebar.rolePcbRoute",
   pcb_review: "sidebar.rolePcbReview",
+  pcb_orchestrator: "sidebar.rolePcbFloorplan",
+  pcb_route: "sidebar.rolePcbLayout",
 };
 
 function roleLabel(role: string, t: Translate): string | null {

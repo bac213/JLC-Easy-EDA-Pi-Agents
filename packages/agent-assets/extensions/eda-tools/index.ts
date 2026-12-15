@@ -2309,6 +2309,90 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
+  // 8. Stage 1 PCB Handoff & Read-Only Overview Tools (pcb_* & general — zero direct board write)
+  if (AGENT_ROLE.startsWith("pcb_") || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_overview",
+      label: "读取 PCB 窗口与板级概览（只读）",
+      description:
+        "列出当前运行中的嘉立创专业版窗口，并在单窗口或指定 session 时只读采集当前 PCB 板框尺寸、器件与网络总数、当前选中位号及工程 `.eda-agent/pcb-brief.yaml` 交接契约状态。绝不修改画布。",
+      parameters: Type.Object({
+        session: Type.Optional(
+          Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/overview",
+          {
+            cwd: ctx.cwd,
+            session: params.session,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_handoff_scan",
+      label: "扫描原理图契约与 PCB 网表以生成交接档案（Stage 1）",
+      description:
+        "Stage 1 PCB 交接建档专用只读扫描工具：自动检测工程是否已有 `.eda-agent/plan.yaml` 与 `circuit.yaml`（路径 A），并与当前 PCB 实体网表对比差异；若为人工手绘原理图（路径 B），则提取全板主件/IC、共享电源轨退耦电容歧义清单、阻容外围连接与按优先级排序的网络信号初步分类。绝不修改画布。",
+      parameters: Type.Object({
+        session: Type.Optional(
+          Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" }),
+        ),
+        include_pcb: Type.Optional(
+          Type.Boolean({
+            description: "是否同时采集当前打开的 PCB 画布网表与器件，默认 true",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/handoff/scan",
+          {
+            cwd: ctx.cwd,
+            session: params.session,
+            include_pcb: params.include_pcb ?? true,
+          },
+          30000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  if (AGENT_ROLE === "pcb_handoff" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_save_brief",
+      label: "校验并落盘 PCB 交接契约 (pcb-brief.yaml + .md)",
+      description:
+        "按 PcbBriefSchema 强类型校验并落盘 `.eda-agent/pcb-brief.yaml` 与人类可读 `.eda-agent/pcb-brief.md`（含模块划分、网络信号类别/优先级、IC↔退耦与外围归属、主件引脚功能表及未决歧义清单）。落盘后自动反哺 PCB 工作台证据面板与下游整板/局部布局 Agent。",
+      parameters: Type.Object({
+        brief_yaml: Type.String({
+          description:
+            "符合 PcbBriefSchema (pcb-brief/v1) 的完整 YAML 1.2 文本（含 source, project_name, modules, nets, decoupling_and_peripherals, pin_functions, uncertain_items）",
+        }),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/handoff/save",
+          {
+            cwd: ctx.cwd,
+            brief_yaml: params.brief_yaml,
+          },
+          20000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   // Dynamically sync optional vision / OCR tools against tools-config.json before each turn
   // so disabled tools are completely hidden from the model and toggling in Settings takes effect live.
   pi.on("before_agent_start", () => {
@@ -2332,7 +2416,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       }
     }
 
-    if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
+    if (
+      AGENT_ROLE === "selection" ||
+      AGENT_ROLE === "orchestrator" ||
+      AGENT_ROLE === "pcb_handoff" ||
+      AGENT_ROLE === "general"
+    ) {
       const hasMemory = next.includes("search_parts_memory");
       if (!flags.memoryEnabled && hasMemory) {
         next = next.filter((name) => name !== "search_parts_memory");

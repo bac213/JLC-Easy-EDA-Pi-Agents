@@ -80,7 +80,7 @@ type SignalPath = { via: { ref: string; name?: string; net: string }[]; ref: str
 type SignalRole = {kind:"series"} | {kind:"shunt"|"bias"|"feed";rail:string} | {kind:"bypass";via:string;rail:string};
 type SignalGroup = {kind?:"shunt";net:string;refs:string[]} |
   {kind:"pair";net:string;refs:string[];next:string[];bridge?:string};
-export type Ownership = { ref: string; name?: string; dnp?: boolean; endpoints?: Endpoint[]; paths?: SignalPath[]; incomplete?: boolean; role?: SignalRole;
+export type Ownership = { ref: string; name?: string; dnp?: boolean; endpoints?: Endpoint[]; paths?: SignalPath[]; incomplete?: boolean; verifiedBrief?: boolean; role?: SignalRole;
   net: string; target: string; other: string; peers: string[]; ask: boolean; active: boolean };
 export type Scope = { single: boolean; outline: boolean; overLimit: boolean; links: Ownership[]; groups?: SignalGroup[] };
 export function groupLabel(group: SignalGroup) {
@@ -116,8 +116,12 @@ export function reliefLabel({pins,deltaNm,ground}:Relief) {
   return [names && "给 "+names+" 留出直出空间",ground && "避开与邻近地脚的直线交叉",
     "脚距 "+(deltaNm>0?"+":"")+(deltaNm/1e6).toFixed(2)+" mm"].filter(Boolean).join("，");
 }
+export type BriefEvidenceItem = {
+  id: string; ref: string; pin?: string; pinName?: string; net: string;
+  summary: string; source: "contract" | "schematic" | "pcb" | "inferred"; verified: boolean; gapHint?: string;
+};
 export type Approval = { scope?: Scope; ticket: string | null; expires: number; review: Review; translation?: Review; relief?:Relief; pcb: string;
-  clearanceChange?: {warning:string};
+  clearanceChange?: {warning:string}; briefEvidence?: BriefEvidenceItem[];
   editDepth?:number; historyLocks?:string[]; restoredBefore?:boolean; trial?:true };
 export type Choice = "best" | "translation" | "before";
 type Metrics={missed:number;crossings:number;blocked:number;affected:number;localMm:number;bends:number;unresolved:number};

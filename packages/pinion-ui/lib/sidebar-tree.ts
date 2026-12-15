@@ -140,10 +140,12 @@ const ROLE_ORDER = [
   "selection",
   "script",
   "audit",
-  "pcb_orchestrator",
+  "pcb_handoff",
+  "pcb_floorplan",
   "pcb_layout",
-  "pcb_route",
   "pcb_review",
+  "pcb_orchestrator",
+  "pcb_route",
   "general",
 ];
 

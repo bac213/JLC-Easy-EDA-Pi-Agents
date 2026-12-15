@@ -118,8 +118,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     return () => { active = false; };
   }, [ticket, base, choice]);
   const evidence = useMemo(
-    () => (review ? deriveCircuitEvidence(review, scope, extras?.evidence) : []),
-    [review, scope, extras],
+    () => (review ? deriveCircuitEvidence(review, scope, extras?.evidence ?? approval?.briefEvidence) : []),
+    [review, scope, extras, approval?.briefEvidence],
   );
   const agentLocks = useMemo(
     () => [...new Set([...lockedRefs, ...(approval?.historyLocks ?? [])])]

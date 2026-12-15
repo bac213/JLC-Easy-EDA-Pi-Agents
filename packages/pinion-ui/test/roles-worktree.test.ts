@@ -50,4 +50,28 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
     expect(selArg).not.toContain("eda_render_schematic");
     expect(selArg).not.toContain("eda_drc_check");
   });
+
+  test("4 official PCB roles enforce least-privilege eda_pcb_* allowlists with zero direct board write", () => {
+    for (const role of ["pcb_handoff", "pcb_floorplan", "pcb_layout", "pcb_review"] as const) {
+      const cfg = buildRoleSpawnConfig(role, process.cwd(), `sess-${role}`);
+      expect(cfg.extraEnv.EDA_AGENT_ROLE).toBe(role);
+      expect(cfg.extraCliArgs).toContain("--no-mcp");
+      const toolsIdx = cfg.extraCliArgs.indexOf("--tools");
+      expect(toolsIdx).toBeGreaterThanOrEqual(0);
+      const toolsArg = cfg.extraCliArgs[toolsIdx + 1] ?? "";
+      expect(toolsArg).toContain("eda_pcb_overview");
+      expect(toolsArg).toContain("eda_pcb_handoff_scan");
+      expect(toolsArg).not.toContain("eda_sch_place");
+      expect(toolsArg).not.toContain("eda_sch_edit");
+      expect(toolsArg).not.toContain("eda_mutate");
+      if (role === "pcb_handoff") {
+        expect(toolsArg).toContain("eda_pcb_save_brief");
+      } else {
+        expect(toolsArg).not.toContain("eda_pcb_save_brief");
+      }
+    }
+    // Legacy placeholder role ids map seamlessly onto the official 4 PCB roles
+    expect(buildRoleSpawnConfig("pcb_orchestrator", process.cwd(), "s-legacy-1").extraEnv.EDA_AGENT_ROLE).toBe("pcb_floorplan");
+    expect(buildRoleSpawnConfig("pcb_route", process.cwd(), "s-legacy-2").extraEnv.EDA_AGENT_ROLE).toBe("pcb_layout");
+  });
 });

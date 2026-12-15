@@ -106,6 +106,11 @@ describe("AgentModelsSection", () => {
     expect(text).toContain("Qwen3.8 Max");
     expect(text).toContain("MiniMax-M3");
     expect(text).toContain("恢复默认（留空）");
+    expect(text).toContain("PCB 交接建档");
+    expect(text).toContain("PCB 整板规划");
+    expect(text).toContain("PCB 局部布局");
+    expect(text).toContain("PCB 终审调优");
+    expect(text).toContain("绝不回退原理图脚本");
 
     await act(async () => {
       root?.unmount();

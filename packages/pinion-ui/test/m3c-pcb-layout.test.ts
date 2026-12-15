@@ -65,7 +65,7 @@ test("PCB proxy rejects client model overrides before looking up role preference
     expect((await POST(request(`http://${host}`,body))).status).toBe(400);
   } finally {globalThis.fetch=saved;}
 });
-test("PCB trial uses the configured script role only on explicit request, never silent fallback",async()=>{
+test("PCB trial strictly requires pcb_layout role and never falls back to SCH script",async()=>{
   const saved=globalThis.fetch;
   const body=JSON.stringify({action:"agent",ticket:"x"});
   const calls:unknown[]=[];
@@ -75,14 +75,24 @@ test("PCB trial uses the configured script role only on explicit request, never 
       calls.push(JSON.parse(String(init.body)));
       return Response.json({ok:true});
     }) as unknown as typeof fetch;
-    expect((await POST(request(`http://${host}`,body))).status).toBe(400);
-    const script={provider:"local",modelId:"board"};
-    writeAgentRoleModels(await getDb(),{script});
+    const emptyResp=await POST(request(`http://${host}`,body));
+    expect(emptyResp.status).toBe(400);
+    expect((await emptyResp.json()).error).toContain("pcb_layout");
+
+    // Configuring ONLY SCH `script` must NOT be used as a fallback for PCB trial.
+    writeAgentRoleModels(await getDb(),{script:{provider:"local",modelId:"sch-only"}});
+    const scriptOnlyResp=await POST(request(`http://${host}`,body));
+    expect(scriptOnlyResp.status).toBe(400);
+    expect((await scriptOnlyResp.json()).error).toContain("pcb_layout");
+    expect(calls).toHaveLength(0);
+
+    const pcbLayout={provider:"local",modelId:"board-vision"};
+    writeAgentRoleModels(await getDb(),{script:{provider:"local",modelId:"sch-only"},pcb_layout:pcbLayout});
     expect((await POST(request(`http://${host}`,body))).status).toBe(200);
-    expect(calls).toEqual([{action:"agent",ticket:"x",...script}]);
+    expect(calls).toEqual([{action:"agent",ticket:"x",...pcbLayout}]);
     const lockRequest={action:"agent",ticket:"x",locked:["C95"]};
     expect((await POST(request(`http://${host}`,JSON.stringify(lockRequest)))).status).toBe(200);
-    expect(calls[1]).toEqual({...lockRequest,...script});
+    expect(calls[1]).toEqual({...lockRequest,...pcbLayout});
   } finally {globalThis.fetch=saved;await cleanupDbs();}
 });
 test("Agent preview keeps warning and alternatives selectable in model order",async()=>{
@@ -166,7 +176,7 @@ test("PCB proxy explains legacy daemon rejection only for known preview requests
   const legacy={ok:false,error:"不接受额外参数或外部位移"};
   try {
     await freshDb();
-    writeAgentRoleModels(await getDb(),{script:{provider:"local",modelId:"board"}});
+    writeAgentRoleModels(await getDb(),{pcb_layout:{provider:"local",modelId:"board"}});
     globalThis.fetch=(async()=>Response.json(legacy,{status:400})) as unknown as typeof fetch;
     const send=(action:string)=>POST(request(`http://${host}`,JSON.stringify({action,ticket:"pending"})));
     const resp=await send("agent");

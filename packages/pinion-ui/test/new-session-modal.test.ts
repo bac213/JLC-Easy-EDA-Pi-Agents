@@ -176,7 +176,7 @@ describe("NewSessionModal name", () => {
       ).find((b) => (b.textContent ?? "").includes("PCB"));
       pcbBtn?.click();
     });
-    expect(nameInput().value).toBe("PCB 编排-CODER主板");
+    expect(nameInput().value).toBe("PCB 交接建档-CODER主板");
 
     // Pick PCB Layout role
     await act(async () => {
@@ -187,11 +187,11 @@ describe("NewSessionModal name", () => {
     });
     await act(async () => {
       const option = Array.from(doc.querySelectorAll("button")).find((b) =>
-        (b.textContent ?? "").startsWith("PCB 布局"),
+        (b.textContent ?? "").startsWith("PCB 局部布局"),
       );
       option?.click();
     });
-    expect(nameInput().value).toBe("PCB 布局-CODER主板");
+    expect(nameInput().value).toBe("PCB 局部布局-CODER主板");
 
     // Submit and verify payload carries designDomain: "pcb"
     await act(async () => {
@@ -203,7 +203,7 @@ describe("NewSessionModal name", () => {
     expect(createdIds).toEqual(["pcb-s1"]);
     expect(posted).toEqual([
       {
-        name: "PCB 布局-CODER主板",
+        name: "PCB 局部布局-CODER主板",
         cwd: "E:/rwkk",
         parentSessionId: null,
         designDomain: "pcb",

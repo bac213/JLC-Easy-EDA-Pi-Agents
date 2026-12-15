@@ -151,6 +151,12 @@ export function PcbScopeEvidenceTab({
             </div>
             <div className="mt-1 space-y-0.5 text-[11.5px] text-fg-muted">
               {link.dnp && <div>不加入 BOM · 仅摆放预留封装</div>}
+              {link.verifiedBrief && (
+                <div className="inline-flex items-center gap-1 rounded border border-success/30 bg-success/12 px-1.5 py-0.5 text-[10.5px] font-medium text-success">
+                  <CheckCircle2 size={10} />
+                  契约已确认退耦归属
+                </div>
+              )}
               {link.role && <div className="text-info">{roleLabel(link.role)}</div>}
               <div className="font-mono text-[11px]">
                 {anchorRef}.{link.target} · 另一脚 {link.other || "未连网"}

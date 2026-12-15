@@ -2,17 +2,17 @@ import { peripheralScope } from './peripheralScope.js';
 import { placementBox } from './assembly.js';
 import { canTurn, canTurnCap, moveBox, movePoint, type Motion } from './pose.js';
 import { clear, contains, EDGE, expand, GAP, GRID, REACH, requireState,
-  type Scene } from './scene.js';
+  type Scene, type VerifiedDecoupling } from './scene.js';
 import type { Peripheral, PlacementProblem, Translation } from './peripheralTypes.js';
 
 export type Placement = Translation & Motion;
 export type ProposedMove = Placement & { ref: string; net: string; pin: string; target: string };
-export type Proposal = { anchor: string; moves: ProposedMove[]; skipped: { ref: string; reason: string }[]; assembly?:Scene['assembly'] };
+export type Proposal = { anchor: string; moves: ProposedMove[]; skipped: { ref: string; reason: string }[]; assembly?:Scene['assembly']; decoupling?:VerifiedDecoupling[] };
 export class PlacementConflict extends Error {}
 export { common } from './peripheralScope.js';
 
 export function placementPolicy(scene: Scene, toggled?: string[]) {
-  const {anchor,skipped,active,scope} = peripheralScope(scene,toggled);
+  const {anchor,skipped,active,scope,decoupling} = peripheralScope(scene,toggled);
   const labels = new Map<string, Pick<ProposedMove, 'ref' | 'net' | 'pin' | 'target'>>();
   const parts: Peripheral[] = [];
   for (const {body:c,pin,target} of active) {
@@ -28,7 +28,7 @@ export function placementPolicy(scene: Scene, toggled?: string[]) {
   // All pose trials share the same graph, never the mutable solver input.
   // A pose requested by a human or suggested by the Agent is not a solver
   // candidate. Rebuild ownership and geometry, never rank the user's intent.
-  const checkEdits = (motions: Placement[]) => validate(scene,anchor.id,problem,new Map(labels),skipped.slice(),motions);
+  const checkEdits = (motions: Placement[]) => validate(scene,anchor.id,problem,new Map(labels),skipped.slice(),motions,decoupling);
   const check = (solve: Solver) => {
     const motions=problem.parts.length ? solve(JSON.parse(JSON.stringify(problem))) : [];
     const plan=checkEdits(motions);
@@ -52,7 +52,7 @@ export function checkedProposal(scene: Scene, solve: Solver, toggled?: string[])
 
 // Independently check every original body, not just the solver's shortlist.
 function validate(scene: Scene, anchor: string, problem: PlacementProblem,
-    labels: Map<string, Pick<ProposedMove, 'ref' | 'net' | 'pin' | 'target'>>, skipped: Proposal['skipped'], translations: Placement[]): Proposal {
+    labels: Map<string, Pick<ProposedMove, 'ref' | 'net' | 'pin' | 'target'>>, skipped: Proposal['skipped'], translations: Placement[], decoupling: VerifiedDecoupling[]): Proposal {
   const moves: ProposedMove[] = [];
   // A staging location has no assembly zone. Reserve its solid as before,
   // then add the rotated envelope at the proposed slot.
@@ -76,5 +76,5 @@ function validate(scene: Scene, anchor: string, problem: PlacementProblem,
     const prefix = scene.parts.find(c=>c.id===id)?.addIntoBom === false ? 'DNP（不加入 BOM） · ' : '';
     skipped.push({ref, reason: prefix + '近引脚范围内未找到安全位置'});
   }
-  return { anchor, moves, skipped, ...(scene.assembly?.length?{assembly:scene.assembly}:{}) };
+  return { anchor, moves, skipped, ...(scene.assembly?.length?{assembly:scene.assembly}:{}), ...(decoupling.length?{decoupling}:{}) };
 }

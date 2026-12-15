@@ -129,4 +129,38 @@ describe("agent role default models", () => {
       writeAgentRoleModelPresetsStore(db, prevPresets);
     }
   });
+
+  test("persists dedicated PCB role models independently from SCH script", async () => {
+    const db = await getDb();
+    const prev = readAgentRoleModels(db);
+    try {
+      const saved = writeAgentRoleModels(db, {
+        script: { provider: "openai", modelId: "gpt-sch", thinkingLevel: "low" },
+        pcb_handoff: { provider: "anthropic", modelId: "claude-sonnet", thinkingLevel: "medium" },
+        pcb_floorplan: { provider: "deepseek", modelId: "deepseek-reasoner", thinkingLevel: "high" },
+        pcb_layout: { provider: "google", modelId: "gemini-2.5-pro", thinkingLevel: "high" },
+        pcb_review: { provider: "google", modelId: "gemini-2.5-pro", thinkingLevel: "xhigh" },
+      });
+      expect(saved.pcb_handoff?.modelId).toBe("claude-sonnet");
+      expect(saved.pcb_floorplan?.modelId).toBe("deepseek-reasoner");
+      expect(saved.pcb_layout?.modelId).toBe("gemini-2.5-pro");
+      expect(saved.pcb_review?.thinkingLevel).toBe("xhigh");
+
+      const reloaded = readAgentRoleModels(db);
+      expect(reloaded.pcb_layout?.modelId).toBe("gemini-2.5-pro");
+      expect(reloaded.script?.modelId).toBe("gpt-sch");
+
+      // Unconfigured PCB role does NOT inherit SCH script
+      writeAgentRoleModels(db, {
+        script: { provider: "openai", modelId: "gpt-sch", thinkingLevel: "low" },
+      });
+      expect(resolveSessionModelForRole(db, "pcb_layout", {}, null)).toEqual({
+        provider: null,
+        modelId: null,
+        thinkingLevel: null,
+      });
+    } finally {
+      writeAgentRoleModels(db, prev);
+    }
+  });
 });

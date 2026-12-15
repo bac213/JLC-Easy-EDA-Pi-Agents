@@ -12,7 +12,11 @@ export async function apply(eda: EDA, input: { target: Scene['target']; stamp: s
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', data));
   requireState(Array.from(digest, n => n.toString(16).padStart(2, '0')).join('') === input.digest,
     '方案摘要不符，未写入');
-  const policy=placementPolicy({...scene,assembly:input.plan.assembly},input.toggled);
+  const policy=placementPolicy({
+    ...scene,
+    ...(input.plan.assembly?.length ? { assembly: input.plan.assembly } : {}),
+    ...(input.plan.decoupling?.length ? { decoupling: input.plan.decoupling } : {}),
+  }, input.toggled);
   const verified=input.edited ? policy.checkEdits(input.plan.moves) : policy.check(()=>input.plan.moves);
   requireState(JSON.stringify(verified) === JSON.stringify(input.plan), '候选授权不匹配');
   return writeCheckedGroup(eda, scene, verified);

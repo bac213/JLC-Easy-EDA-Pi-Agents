@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -14,8 +15,9 @@ import {
   type StateSnapshotMsg,
   type UiToDaemonMessage,
 } from '@eda-pi/protocol';
-import { createPcbLayout } from './pcb/layoutService.js';
+import { capturePcbSceneReadOnly, createPcbLayout, listPcbGuiSessions } from './pcb/layoutService.js';
 import { piLayoutAgent } from './pcb/piLayoutAgent.js';
+import { readPcbBrief, savePcbBrief, scanProjectForPcbHandoff } from './pcb/briefStore.js';
 import { EdaBridge } from './bridge/edaBridge.js';
 import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
@@ -675,7 +677,35 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     },
   );
   bridge.startCliAutoDetect();
-  const pcbLayout = createPcbLayout(bridge, withCanvasLock, undefined, undefined, piLayoutAgent(piAgentDir));
+  const resolveWorkspaceForProject = (projectUuid?: string): string | null => {
+    const projects = projectsCache?.data.projects ?? [];
+    if (projectUuid) {
+      const hit = projects.find((p) => p.uuid === projectUuid);
+      if (hit?.shadowPath && existsSync(hit.shadowPath)) return hit.shadowPath;
+      const safeDir = projectUuid.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const directPath = path.join(workspacesRoot, safeDir);
+      if (existsSync(directPath)) return directPath;
+    }
+    const current = projects.find((p) => p.isCurrent);
+    if (current?.shadowPath && existsSync(current.shadowPath)) return current.shadowPath;
+    const ctxProjectName = bridge.getContext().projectName?.trim();
+    if (ctxProjectName) {
+      const byName = projects.find((p) => p.name === ctxProjectName);
+      if (byName?.shadowPath && existsSync(byName.shadowPath)) return byName.shadowPath;
+    }
+    return null;
+  };
+  const pcbLayout = createPcbLayout(
+    bridge,
+    withCanvasLock,
+    undefined,
+    undefined,
+    piLayoutAgent(piAgentDir),
+    (scene) => {
+      const dir = resolveWorkspaceForProject(scene.target.project);
+      return dir ? readPcbBrief(dir) : null;
+    },
+  );
   const getEdaEnvironment = createEdaEnvironment(bridge);
   const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
 
@@ -878,6 +908,152 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(body));
     };
+
+    if (urlPath === '/api/eda/pcb/overview' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        const sessions = await listPcbGuiSessions(bridge).catch(() => []);
+        const brief = cwd ? readPcbBrief(cwd) : null;
+        let activeBoard: Record<string, unknown> | undefined;
+        let captureError: string | undefined;
+        const requestedSession =
+          typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+        if (sessions.length > 0 && (requestedSession || sessions.length === 1)) {
+          try {
+            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            const boardW =
+              Math.round((snap.scene.board.maxXNm - snap.scene.board.minXNm) / 10_000) / 100;
+            const boardH =
+              Math.round((snap.scene.board.maxYNm - snap.scene.board.minYNm) / 10_000) / 100;
+            const selectedRefs = snap.scene.parts
+              .filter((p) => snap.scene.selected.includes(p.id))
+              .map((p) => p.ref);
+            const nets = new Set<string>();
+            for (const p of snap.scene.parts) for (const pin of p.pins) if (pin.net) nets.add(pin.net);
+            activeBoard = {
+              session: snap.session,
+              title: snap.title,
+              pcb_id: snap.scene.target.pcb.slice(-8),
+              board_mm: { width: boardW, height: boardH },
+              part_count: snap.scene.parts.length,
+              net_count: nets.size,
+              selected_refs: selectedRefs,
+            };
+          } catch (err) {
+            captureError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        sendJson(200, {
+          ok: true,
+          sessions,
+          ...(activeBoard ? { active_board: activeBoard } : {}),
+          ...(captureError ? { capture_note: captureError } : {}),
+          has_pcb_brief: Boolean(brief),
+          ...(brief
+            ? {
+                brief_summary: {
+                  source: brief.source,
+                  project_name: brief.project_name,
+                  modules: brief.modules.length,
+                  nets: brief.nets.length,
+                  peripherals: brief.decoupling_and_peripherals.length,
+                  unverified_uncertain: brief.uncertain_items.filter((u) => !u.verified).length,
+                },
+              }
+            : {}),
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/handoff/scan' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        const includePcb = body.include_pcb !== false;
+        const requestedSession =
+          typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+        let pcbScene = undefined;
+        let pcbNote: string | undefined;
+        if (includePcb) {
+          try {
+            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            pcbScene = snap.scene;
+          } catch (err) {
+            pcbNote = err instanceof Error ? err.message : String(err);
+          }
+        }
+        const scan = scanProjectForPcbHandoff(cwd, pcbScene);
+        sendJson(200, { ok: true, ...scan, ...(pcbNote ? { pcb_note: pcbNote } : {}) });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/handoff/save' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        const payload =
+          typeof body.brief_yaml === 'string' && body.brief_yaml.trim()
+            ? (await import('yaml')).parse(body.brief_yaml)
+            : body.brief;
+        const saved = savePcbBrief(cwd, payload);
+        sendJson(200, {
+          ok: true,
+          yaml_path: saved.yamlPath,
+          md_path: saved.mdPath,
+          summary: {
+            source: saved.brief.source,
+            project_name: saved.brief.project_name,
+            modules: saved.brief.modules.length,
+            nets: saved.brief.nets.length,
+            peripherals: saved.brief.decoupling_and_peripherals.length,
+            pin_functions: saved.brief.pin_functions.length,
+            unverified_uncertain: saved.brief.uncertain_items.filter((u) => !u.verified).length,
+          },
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/brief' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const cwd = reqUrl.searchParams.get('cwd')?.trim() || resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(200, { ok: true, brief: null });
+          return;
+        }
+        sendJson(200, { ok: true, brief: readPcbBrief(cwd) });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
 
     if (urlPath === '/api/eda/pcb/layout') {
       // Server-to-server only. Do not inherit the legacy wildcard CORS policy.

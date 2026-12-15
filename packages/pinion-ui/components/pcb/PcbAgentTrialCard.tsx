@@ -69,7 +69,7 @@ export function PcbAgentTrialCard({
       </p>}
       {!running && !report && !error && (
         <p className="mt-2 text-[11.5px] leading-relaxed text-fg-subtle">
-          点击后将局部器件、网络与引线发给脚本角色模型（支持视觉时附局部渲染图），在当前基线上独立复核。
+          点击后将局部器件、网络与引线发给「PCB 局部布局 (pcb_layout)」角色模型（支持视觉时附局部渲染图），在当前基线上独立复核。
         </p>
       )}
 

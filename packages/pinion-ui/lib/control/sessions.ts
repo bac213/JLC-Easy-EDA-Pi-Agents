@@ -38,9 +38,9 @@ import type {
 import {
   UI_CTX,
   inferSessionDomain,
-  isPcbSessionRole,
   messagePreview,
   normalizeDesignDomain,
+  normalizePcbRole,
 } from "./types";
 
 export interface SessionService extends RuntimeOps {
@@ -160,19 +160,19 @@ export function createSessionService(
             .get()
         : undefined;
       const rawRole = input.agentRole?.trim().toLowerCase() || "";
+      const parsedPcbRole = normalizePcbRole(rawRole);
       const designDomain =
         normalizeDesignDomain(input.designDomain) ??
         (parentRow ? inferSessionDomain(parentRow) : null) ??
-        (isPcbSessionRole(rawRole) ? "pcb" : "sch");
+        (parsedPcbRole ? "pcb" : "sch");
       const storedRole =
         designDomain === "pcb"
-          ? isPcbSessionRole(rawRole)
-            ? rawRole
-            : rawRole === "general"
+          ? parsedPcbRole ??
+            (rawRole === "general"
               ? "general"
               : parentSessionId
                 ? "pcb_layout"
-                : "pcb_orchestrator"
+                : "pcb_handoff")
           : normalizeAgentRole(rawRole || (parentSessionId ? "selection" : "orchestrator"));
       const runtimeRole = normalizeAgentRole(storedRole);
       const targetPage = input.targetPage?.trim() || null;

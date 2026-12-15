@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { normalizePcbRole, type AgentRole } from "@/lib/control/types";
 
-export type AgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
+export type { AgentRole };
 
 export const VALID_AGENT_ROLES = new Set<AgentRole>([
   "orchestrator",
@@ -9,11 +10,32 @@ export const VALID_AGENT_ROLES = new Set<AgentRole>([
   "script",
   "audit",
   "general",
+  "pcb_handoff",
+  "pcb_floorplan",
+  "pcb_layout",
+  "pcb_review",
 ]);
 
 export function normalizeAgentRole(raw?: string | null): AgentRole {
+  const pcb = normalizePcbRole(raw);
+  if (pcb) return pcb;
   const value = (raw ?? "").trim().toLowerCase() as AgentRole;
   return VALID_AGENT_ROLES.has(value) ? value : "general";
+}
+
+function promptFilenameForRole(role: AgentRole): string {
+  switch (role) {
+    case "pcb_handoff":
+      return "pcb-handoff.md";
+    case "pcb_floorplan":
+      return "pcb-floorplan.md";
+    case "pcb_layout":
+      return "pcb-layout.md";
+    case "pcb_review":
+      return "pcb-review.md";
+    default:
+      return `${role}.md`;
+  }
 }
 
 function resolvePiHomeDir(): string {
@@ -113,7 +135,7 @@ export function buildRoleSpawnConfig(
     return { extraCliArgs: args, extraEnv };
   }
 
-  const promptFile = path.join(piHome, "prompts", `${role}.md`);
+  const promptFile = path.join(piHome, "prompts", promptFilenameForRole(role));
 
   const args: string[] = [
     "--no-context-files",
@@ -185,6 +207,30 @@ export function buildRoleSpawnConfig(
     args.push(
       "--tools",
       `read,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_connect,eda_sch_edit,submit_artifact,ask_user`,
+    );
+  } else if (role === "pcb_handoff") {
+    args.push("--no-mcp");
+    args.push(
+      "--tools",
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,eda_pcb_save_brief,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.memoryEnabled ? ",search_parts_memory" : ""},ask_user`,
+    );
+  } else if (role === "pcb_floorplan") {
+    args.push("--no-mcp");
+    args.push(
+      "--tools",
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,${KNOWLEDGE_LESSON_TOOLS},ask_user`,
+    );
+  } else if (role === "pcb_layout") {
+    args.push("--no-mcp");
+    args.push(
+      "--tools",
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.visionEnabled ? ",eda_analyze_image" : ""},ask_user`,
+    );
+  } else if (role === "pcb_review") {
+    args.push("--no-mcp");
+    args.push(
+      "--tools",
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_drc_check,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.visionEnabled ? ",eda_analyze_image" : ""},ask_user`,
     );
   }
 

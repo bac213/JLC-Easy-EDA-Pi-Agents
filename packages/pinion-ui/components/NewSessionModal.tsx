@@ -25,15 +25,15 @@ const SCH_ROLE_OPTIONS: RoleOption[] = [
 ];
 
 const PCB_ROLE_OPTIONS: RoleOption[] = [
-  { id: "pcb_orchestrator", modelRole: "general", zh: "PCB 编排", en: "PCB Lead", hintZh: "整板规划 · 模块分区 · 任务协调", hintEn: "Board plan · floorplan · coordination" },
-  { id: "pcb_layout", modelRole: "general", zh: "PCB 布局", en: "PCB Layout", hintZh: "主件定位 · 外围整理 · 试排与约束", hintEn: "Placement · peripherals · trial & constraints" },
-  { id: "pcb_route", modelRole: "general", zh: "PCB 布线", en: "PCB Route", hintZh: "局部补线 · 关键网与差分/总线规划", hintEn: "Patch routing · critical nets & buses" },
-  { id: "pcb_review", modelRole: "general", zh: "PCB 审查", en: "PCB Review", hintZh: "DRC / DFM 核查 · 跨原理图一致性", hintEn: "DRC / DFM · cross-SCH check" },
+  { id: "pcb_handoff", modelRole: "pcb_handoff", zh: "PCB 交接建档", en: "PCB Handoff", hintZh: "Stage 1 · 信号分类 · IC↔退耦归属 · pcb-brief.yaml", hintEn: "Stage 1 · Signal brief & IC decoupling map" },
+  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 整板规划", en: "PCB Floorplan", hintZh: "Stage 2 & 4 · 电源树/主件分区 · 跨模组干线连线", hintEn: "Stage 2 & 4 · Floorplan & inter-module trunks" },
+  { id: "pcb_layout", modelRole: "pcb_layout", zh: "PCB 局部布局", en: "PCB Layout", hintZh: "Stage 3 · 局部信号权重 · 识破脚本降质 · 补线精修", hintEn: "Stage 3 · Local layout, anti-degradation & patch route" },
+  { id: "pcb_review", modelRole: "pcb_review", zh: "PCB 终审调优", en: "PCB Review", hintZh: "Stage 5 · 全板 DRC/DFM · 跨图排查 · 整体调优", hintEn: "Stage 5 · Full audit, DRC/DFM & global polish" },
   { id: "general", modelRole: "general", zh: "PCB 通用", en: "PCB General", hintZh: "自由问答与板级调试", hintEn: "Freeform board Q&A" },
 ];
 
 function defaultRoleFor(domain: DesignDomain, isSub: boolean): SessionRole {
-  if (domain === "pcb") return isSub ? "pcb_layout" : "pcb_orchestrator";
+  if (domain === "pcb") return isSub ? "pcb_layout" : "pcb_handoff";
   return isSub ? "selection" : "orchestrator";
 }
 

@@ -14,9 +14,12 @@ export type Body = PointNm & {
 };
 // Board convention for review only. A missing BOM flag is not evidence of DNP.
 export const bomLabel = (part: Body) => part.addIntoBom === false ? { dnp: true } : {};
+export type VerifiedDecoupling = { ref: string; targetIc: string; targetPin: string; net: string };
 export type Scene = {
   // Local preview constraints, never part of the captured editor revision.
   assembly?: {ref:string;edges:number[]}[];
+  // Verified IC <-> decoupling bindings projected from `.eda-agent/pcb-brief.yaml`.
+  decoupling?: VerifiedDecoupling[];
   target: PlacementTarget; selected: string[]; board: BoundsNm; outlineId: string;
   // Track ink for consent and post-write checks, never for placement or framing.
   silk: { id: string; owner: string; type: string; layer: number; locked: boolean; bounds: BoundsNm }[];

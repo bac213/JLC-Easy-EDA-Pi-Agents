@@ -978,10 +978,12 @@ function HeaderRolePill({ role }: { role?: string | null }) {
     selection: { label: "选型", cls: "border-warning/30 bg-warning/10 text-warning" },
     script: { label: "脚本", cls: "border-success/30 bg-success/10 text-success" },
     audit: { label: "审计", cls: "border-info/30 bg-info/10 text-info" },
-    pcb_orchestrator: { label: "PCB 编排", cls: "border-accent/25 bg-accent/10 text-accent" },
+    pcb_handoff: { label: "PCB 交接", cls: "border-info/30 bg-info/10 text-info" },
+    pcb_floorplan: { label: "PCB 整板", cls: "border-accent/25 bg-accent/10 text-accent" },
     pcb_layout: { label: "PCB 布局", cls: "border-success/30 bg-success/10 text-success" },
-    pcb_route: { label: "PCB 布线", cls: "border-warning/30 bg-warning/10 text-warning" },
-    pcb_review: { label: "PCB 审查", cls: "border-info/30 bg-info/10 text-info" },
+    pcb_review: { label: "PCB 终审", cls: "border-warning/30 bg-warning/10 text-warning" },
+    pcb_orchestrator: { label: "PCB 整板", cls: "border-accent/25 bg-accent/10 text-accent" },
+    pcb_route: { label: "PCB 布局", cls: "border-success/30 bg-success/10 text-success" },
   };
   const meta = map[role];
   if (!meta) return null;

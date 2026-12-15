@@ -25,10 +25,10 @@ export async function POST(req: Request) {
     if(Object.keys(command).some(k=>!["action","ticket","prior","locked","background"].includes(k)) ||
       (command.background!==undefined && command.background!==true))
       return Response.json({ok:false,error:"不接受外部试排参数"},{status:400});
-    const script=readAgentRoleModels(await getDb()).script;
-    if(!script?.provider || !script.modelId)
-      return Response.json({ok:false,error:"请先在角色模型设置中选择脚本角色的模型，原案已保留。"},{status:400});
-    body=JSON.stringify({...command,provider:script.provider,modelId:script.modelId});
+    const pcbLayout=readAgentRoleModels(await getDb()).pcb_layout;
+    if(!pcbLayout?.provider || !pcbLayout.modelId)
+      return Response.json({ok:false,error:"请先在「设置 → Agent 模型 → PCB 角色」中选择「PCB 局部布局 (pcb_layout)」的模型，原案已保留。"},{status:400});
+    body=JSON.stringify({...command,provider:pcbLayout.provider,modelId:pcbLayout.modelId});
   }
   try {
     const response = await fetch(daemonUrl("/api/eda/pcb/layout"), {

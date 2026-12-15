@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RotateCcw } from "lucide-react";
-import type { AgentRole, PiModel } from "@/lib/control/types";
+import { CircuitBoard, FileCode2, RotateCcw } from "lucide-react";
+import type { AgentRole, DesignDomain, PiModel } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
 import { THINKING_LEVELS, thinkingLabel } from "@/lib/thinking";
 import { ConfigPresetsBar, type ConfigPresetItem } from "./ConfigPresetsBar";
@@ -31,6 +31,7 @@ interface AvailableModelOption {
 
 const ROLE_META: ReadonlyArray<{
   id: AgentRole;
+  domain: DesignDomain;
   zh: string;
   en: string;
   badgeCls: string;
@@ -41,6 +42,7 @@ const ROLE_META: ReadonlyArray<{
 }> = [
   {
     id: "orchestrator",
+    domain: "sch",
     zh: "编排主会话",
     en: "Orchestrator",
     badgeCls: "bg-accent/15 text-accent border-accent/30",
@@ -51,6 +53,7 @@ const ROLE_META: ReadonlyArray<{
   },
   {
     id: "selection",
+    domain: "sch",
     zh: "选型子会话",
     en: "Selection",
     badgeCls: "bg-warning/15 text-warning border-warning/30",
@@ -61,16 +64,18 @@ const ROLE_META: ReadonlyArray<{
   },
   {
     id: "script",
+    domain: "sch",
     zh: "脚本子会话",
     en: "Script",
     badgeCls: "bg-success/15 text-success border-success/30",
-    descZh: "严格按 circuit.yaml 调 EDA 写接口摆器件、连线、贴网络标签并回读 DRC（推荐将思考等级设为「低 (low)」，避免布局陷入长思考自旋、加快分步迭代）",
-    descEn: "Places parts, wires nets & runs DRC strictly from circuit.yaml (recommended thinking level: Low to avoid layout overthinking loops)",
+    descZh: "严格按 circuit.yaml 调 EDA 写接口摆原理图器件、连线并回读 DRC（仅负责原理图，不再被 PCB 借用）",
+    descEn: "Places schematic parts, wires nets & runs DRC strictly from circuit.yaml (SCH only — PCB uses dedicated roles below)",
     fallbackHintZh: "模型留空则继承父会话；可单独把思考等级设为「低 (low)」",
     fallbackHintEn: "Blank model inherits parent; you can set Thinking to Low independently",
   },
   {
     id: "audit",
+    domain: "sch",
     zh: "审图审计会话",
     en: "Audit",
     badgeCls: "bg-info/15 text-info border-info/30",
@@ -81,6 +86,7 @@ const ROLE_META: ReadonlyArray<{
   },
   {
     id: "general",
+    domain: "sch",
     zh: "通用会话",
     en: "General",
     badgeCls: "bg-raised text-fg-muted border-line-strong",
@@ -88,6 +94,50 @@ const ROLE_META: ReadonlyArray<{
     descEn: "Unrestricted freeform chat & debugging session",
     fallbackHintZh: "留空则使用 Pi 全局默认模型",
     fallbackHintEn: "Blank uses Pi global default",
+  },
+  {
+    id: "pcb_handoff",
+    domain: "pcb",
+    zh: "PCB 交接建档",
+    en: "PCB Handoff",
+    badgeCls: "bg-info/15 text-info border-info/30",
+    descZh: "Stage 1 · 拉起既有原理图契约或扫描手绘原理图，生成信号属性与 IC↔退耦/外围归属契约（pcb-brief.yaml）",
+    descEn: "Stage 1 · Lifts existing contracts or scans hand-drawn schematics into pcb-brief.yaml (signal classes & IC decoupling ownership)",
+    fallbackHintZh: "独立 PCB 角色配置，绝不回退原理图脚本模型",
+    fallbackHintEn: "Dedicated PCB role; never falls back to SCH script",
+  },
+  {
+    id: "pcb_floorplan",
+    domain: "pcb",
+    zh: "PCB 整板规划",
+    en: "PCB Floorplan",
+    badgeCls: "bg-accent/15 text-accent border-accent/30",
+    descZh: "Stage 2 & 4 · 规划电源树/模块拓扑与主件宏观位置防大交叉；并在局部布局后接收压缩摘要连通跨模组干线",
+    descEn: "Stage 2 & 4 · Board power-tree & macro floorplan, then routes inter-module trunks from compressed local digests",
+    fallbackHintZh: "独立 PCB 角色配置，推荐强推理模型以统筹全局拓扑",
+    fallbackHintEn: "Dedicated PCB role; reasoning model recommended for board topology",
+  },
+  {
+    id: "pcb_layout",
+    domain: "pcb",
+    zh: "PCB 局部布局",
+    en: "PCB Layout",
+    badgeCls: "bg-success/15 text-success border-success/30",
+    descZh: "Stage 3 · 驱动工作台「Agent 试排」与局部布局/补线精修；理清局部信号权重并识别否决脚本启发式降质（推荐支持视觉的模型）",
+    descEn: "Stage 3 · Powers PCB workbench trial & local layout/routing; prioritizes critical signals and rejects heuristic degradation (vision recommended)",
+    fallbackHintZh: "工作台「Agent 试排」严格使用此模型，绝不回退原理图脚本角色",
+    fallbackHintEn: "Workbench Agent Trial strictly uses this model (zero fallback to SCH script)",
+  },
+  {
+    id: "pcb_review",
+    domain: "pcb",
+    zh: "PCB 终审调优",
+    en: "PCB Review",
+    badgeCls: "bg-warning/15 text-warning border-warning/30",
+    descZh: "Stage 5 · 全板 DRC/DFM、跨 SCH/PCB 一致性核验、回流/干扰/丝印排查与整体调优签收（推荐支持视觉的强推理模型）",
+    descEn: "Stage 5 · Final DRC/DFM, cross-SCH/PCB checks, return-path/silkscreen audit & global tuning (vision + reasoning recommended)",
+    fallbackHintZh: "独立 PCB 角色配置，留空时仅使用 PCB 域默认/Pi 全局默认",
+    fallbackHintEn: "Dedicated PCB role; never falls back to SCH script",
   },
 ];
 
@@ -321,8 +371,8 @@ export function AgentModelsSection({
         title={isZh ? "Agent 角色默认模型" : "Agent Role Default Models"}
         description={
           isZh
-            ? "为编排、选型、脚本、审计与通用角色分别指定默认模型与思考等级。新建会话或主会话派发子会话时会自动按此配置启动。"
-            : "Assign default models and thinking levels per agent role. Applied automatically on new sessions and dispatched subsessions."
+            ? "按 SCH（原理图）与 PCB（印制板）两大工程域独立指定角色默认模型与思考等级；PCB 角色完全独立，绝不回退原理图脚本模型。"
+            : "Assign independent default models and thinking levels for SCH and PCB agent roles; PCB roles never fall back to SCH script."
         }
         isZh={isZh}
         saving={saving}
@@ -338,8 +388,36 @@ export function AgentModelsSection({
         placeholderEn="Profile name, e.g. Mistral + DS"
       />
 
-      <div className="space-y-2.5">
-        {ROLE_META.map((role) => {
+      {(["sch", "pcb"] as const).map((domain) => {
+        const domainRoles = ROLE_META.filter((r) => r.domain === domain);
+        const isPcb = domain === "pcb";
+        return (
+          <div key={domain} className="space-y-2.5" data-role-domain={domain}>
+            <div className="flex items-center gap-2 pt-1">
+              {isPcb ? (
+                <CircuitBoard size={14} className="shrink-0 text-success" />
+              ) : (
+                <FileCode2 size={14} className="shrink-0 text-info" />
+              )}
+              <span
+                className={cn(
+                  "font-mono text-[11px] font-semibold uppercase tracking-wider",
+                  isPcb ? "text-success" : "text-info",
+                )}
+              >
+                {isPcb ? "PCB" : "SCH"}
+              </span>
+              <span className="text-[12px] font-medium text-fg-secondary">
+                {isPcb
+                  ? isZh
+                    ? "印制板设计角色（5 阶段独立配置 · 不回退脚本角色）"
+                    : "PCB Design Roles (5-stage independent config · no script fallback)"
+                  : isZh
+                    ? "原理图设计角色"
+                    : "Schematic Design Roles"}
+              </span>
+            </div>
+            {domainRoles.map((role) => {
           const pref = roleModels[role.id];
           const curProvider = pref?.provider ?? "";
           const curModelId = pref?.modelId ?? "";
@@ -497,7 +575,9 @@ export function AgentModelsSection({
             </div>
           );
         })}
-      </div>
+          </div>
+        );
+      })}
 
       <div className="border-t border-line pt-2.5 text-[11.5px] text-fg-subtle">
         {isZh
