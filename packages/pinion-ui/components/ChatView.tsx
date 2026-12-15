@@ -4,10 +4,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type WheelEv
 import {
   ArrowDown,
   ChevronDown,
+  CircuitBoard,
   Copy,
   Download,
   Eraser,
+  FileCode2,
   GitFork,
+  Layers,
   Loader2,
   MoreHorizontal,
   Pencil,
@@ -26,7 +29,7 @@ import { MessageList } from "./MessageList";
 import { MobileActionsMenu, type MobileAction } from "./MobileActionsMenu";
 import { UsageStrip } from "./TokenStats";
 import { DialogModal, Toasts } from "./Overlays";
-import type { PiModel, Usage } from "@/lib/control/types";
+import { inferSessionDomain, type DesignDomain, type PiModel, type Usage } from "@/lib/control/types";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -668,6 +671,7 @@ export function ChatView({
           Stay below the mobile drawer scrim (z-30). */}
       <header className="glass-chrome relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5 sm:px-6">
         <div className="flex min-w-0 items-center gap-2">
+          {s.meta && <HeaderDomainPill domain={inferSessionDomain(s.meta)} />}
           <HeaderRolePill role={s.meta?.agentRole} />
           {editingName ? (
             <input
@@ -704,6 +708,18 @@ export function ChatView({
         </div>
 
         <div className="ml-auto flex items-center gap-1.5">
+          {s.meta && inferSessionDomain(s.meta) === "pcb" && (
+            <a
+              href="/pcb-layout"
+              target="_blank"
+              rel="noopener noreferrer"
+              title={t("sidebar.openPcbLayout")}
+              className="btn-press hidden items-center gap-1.5 rounded-xl border border-success/30 bg-success/10 px-2.5 py-1 text-[11.5px] font-medium text-success transition hover:bg-success/20 sm:inline-flex"
+            >
+              <Layers size={13} />
+              <span>{t("sidebar.openPcbLayout")}</span>
+            </a>
+          )}
           {/* Mobile overflow menu */}
           <div className="relative md:hidden">
             <HeaderBtn title="More actions" onClick={() => setShowMenu((v) => !v)} active={showMenu}>
@@ -938,6 +954,23 @@ function triggerDownload(url: string, filename: string): void {
   a.remove();
 }
 
+function HeaderDomainPill({ domain }: { domain: DesignDomain }) {
+  const isPcb = domain === "pcb";
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider",
+        isPcb
+          ? "border-success/35 bg-success/12 text-success"
+          : "border-info/30 bg-info/10 text-info",
+      )}
+    >
+      {isPcb ? <CircuitBoard size={10.5} /> : <FileCode2 size={10.5} />}
+      {isPcb ? "PCB" : "SCH"}
+    </span>
+  );
+}
+
 function HeaderRolePill({ role }: { role?: string | null }) {
   if (!role || role === "general") return null;
   const map: Record<string, { label: string; cls: string }> = {
@@ -945,6 +978,10 @@ function HeaderRolePill({ role }: { role?: string | null }) {
     selection: { label: "选型", cls: "border-warning/30 bg-warning/10 text-warning" },
     script: { label: "脚本", cls: "border-success/30 bg-success/10 text-success" },
     audit: { label: "审计", cls: "border-info/30 bg-info/10 text-info" },
+    pcb_orchestrator: { label: "PCB 编排", cls: "border-accent/25 bg-accent/10 text-accent" },
+    pcb_layout: { label: "PCB 布局", cls: "border-success/30 bg-success/10 text-success" },
+    pcb_route: { label: "PCB 布线", cls: "border-warning/30 bg-warning/10 text-warning" },
+    pcb_review: { label: "PCB 审查", cls: "border-info/30 bg-info/10 text-info" },
   };
   const meta = map[role];
   if (!meta) return null;

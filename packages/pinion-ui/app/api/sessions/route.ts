@@ -12,13 +12,16 @@ export async function GET() {
   }
 }
 
+import type { DesignDomain, SessionRole } from "@/lib/control/types";
+
 export async function POST(req: Request) {
   try {
     const body = await readJson<{
       name?: string;
       cwd?: string;
       parentSessionId?: string | null;
-      agentRole?: "orchestrator" | "selection" | "script" | "audit" | "general" | null;
+      designDomain?: DesignDomain | null;
+      agentRole?: SessionRole | null;
       provider?: string;
       model?: string;
       thinkingLevel?: string;

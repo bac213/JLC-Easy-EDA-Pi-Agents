@@ -4,13 +4,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   ChevronDown,
+  CircuitBoard,
   CornerDownRight,
   Cpu,
+  FileCode2,
   FolderGit2,
   FolderOpen,
   FolderPlus,
   GitBranch,
   HardDrive,
+  Layers,
   ListTree,
   Loader2,
   MessageSquarePlus,
@@ -27,21 +30,28 @@ import {
 import { cn, timeAgo, truncate } from "@/lib/utils";
 import { sidebarTranslateClass } from "@/lib/layout";
 import type { MessageKey } from "@/lib/i18n";
-import type { SessionProcessState } from "@/lib/control/types";
-import type { ProjectInfo as ProjectListItem, SessionListItem } from "@/lib/control/types";
+import type {
+  DesignDomain,
+  ProjectInfo as ProjectListItem,
+  SessionListItem,
+  SessionProcessState,
+} from "@/lib/control/types";
 import {
   buildSessionTree,
   childRoleCounts,
+  domainKey,
   emptySidebarPrefs,
   eprj3Groups,
   eprj3Paths,
   normPath,
   readSidebarPrefs,
+  revealDomain,
   revealTarget,
   sectionIdOfGroup,
   sessionTitle,
   sortProjectGroups,
   splitEmptyGroups,
+  splitProjectDomains,
   writeSidebarPrefs,
   EPRJ3_SECTION_ID,
   type ProjectGroup,
@@ -96,6 +106,10 @@ const ROLE_STYLES: Record<string, string> = {
   selection: "border-warning/30 bg-warning/15 text-warning",
   script: "border-success/30 bg-success/15 text-success",
   audit: "border-info/30 bg-info/15 text-info",
+  pcb_orchestrator: "border-accent/30 bg-accent/15 text-accent",
+  pcb_layout: "border-success/30 bg-success/15 text-success",
+  pcb_route: "border-warning/30 bg-warning/15 text-warning",
+  pcb_review: "border-info/30 bg-info/15 text-info",
 };
 
 const ROLE_LABEL_KEYS: Record<string, MessageKey> = {
@@ -104,6 +118,10 @@ const ROLE_LABEL_KEYS: Record<string, MessageKey> = {
   script: "sidebar.roleScript",
   audit: "sidebar.roleAudit",
   general: "sidebar.roleGeneral",
+  pcb_orchestrator: "sidebar.rolePcbOrchestrator",
+  pcb_layout: "sidebar.rolePcbLayout",
+  pcb_route: "sidebar.rolePcbRoute",
+  pcb_review: "sidebar.rolePcbReview",
 };
 
 function roleLabel(role: string, t: Translate): string | null {
@@ -222,7 +240,7 @@ export function Sidebar({
   onClose: () => void;
   onSelect: (id: string) => void;
   onNew: () => void;
-  onNewInProject: (cwd: string) => void;
+  onNewInProject: (cwd: string, domain?: DesignDomain) => void;
   onNewSubSession?: (parent: SessionListItem) => void;
   onDelete: (id: string) => void;
   onPinProject: (path: string) => Promise<string | null>;
@@ -383,30 +401,38 @@ export function Sidebar({
   }, [eprj3, groups, reveal.projectPath]);
   const revealSectionId = revealGroup ? sectionIdOfGroup(revealGroup) : null;
   const revealPath = revealGroup ? revealGroup.project.path : null;
+  const revealDom = useMemo(() => revealDomain(sessions, activeId), [sessions, activeId]);
+  const revealDomKey = revealPath && revealDom ? domainKey(revealPath, revealDom) : null;
   const revealParentKey = reveal.parentIds.join(",");
 
   // Following the active session is sticky: remember what had to open, so the
   // tree does not snap shut when the user looks at another session.
   const revealKey =
     activeId && revealPath
-      ? [activeId, revealSectionId ?? "", revealPath, revealParentKey].join("|")
+      ? [activeId, revealSectionId ?? "", revealPath, revealDom ?? "", revealParentKey].join("|")
       : null;
   const appliedReveal = useRef<string | null>(null);
   useEffect(() => {
     if (!revealKey || appliedReveal.current === revealKey) return;
     appliedReveal.current = revealKey;
     const parentIds = revealParentKey ? revealParentKey.split(",") : [];
-    setPrefs((prev) => ({
-      ...prev,
-      sections:
-        revealSectionId && !prev.sections.includes(revealSectionId)
-          ? [...prev.sections, revealSectionId]
-          : prev.sections,
-      paths: revealPath && !prev.paths.includes(revealPath) ? [...prev.paths, revealPath] : prev.paths,
-      collapsedSections: prev.collapsedSections.filter((id) => id !== revealSectionId),
-      collapsedPaths: prev.collapsedPaths.filter((path) => path !== revealPath),
-      collapsedParents: prev.collapsedParents.filter((id) => !parentIds.includes(id)),
-    }));
+    setPrefs((prev) => {
+      const nextCollapsedDomains = (prev.collapsedDomains ?? []).filter((k) => k !== revealDomKey);
+      return {
+        ...prev,
+        sections:
+          revealSectionId && !prev.sections.includes(revealSectionId)
+            ? [...prev.sections, revealSectionId]
+            : prev.sections,
+        paths: revealPath && !prev.paths.includes(revealPath) ? [...prev.paths, revealPath] : prev.paths,
+        collapsedSections: prev.collapsedSections.filter((id) => id !== revealSectionId),
+        collapsedPaths: prev.collapsedPaths.filter((path) => path !== revealPath),
+        collapsedParents: prev.collapsedParents.filter((id) => !parentIds.includes(id)),
+        ...(nextCollapsedDomains.length > 0
+          ? { collapsedDomains: nextCollapsedDomains }
+          : { collapsedDomains: undefined }),
+      };
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revealKey]);
 
@@ -456,6 +482,21 @@ export function Sidebar({
         : [...prev.showEmpty, id],
     }));
 
+  const toggleDomain = (projectPath: string, domain: DesignDomain, expanded: boolean) => {
+    const key = domainKey(projectPath, domain);
+    setPrefs((prev) => {
+      const collapsed = (prev.collapsedDomains ?? []).filter((x) => x !== key);
+      const opened = (prev.expandedDomains ?? []).filter((x) => x !== key);
+      if (expanded) collapsed.push(key);
+      else opened.push(key);
+      return {
+        ...prev,
+        ...(collapsed.length > 0 ? { collapsedDomains: collapsed } : { collapsedDomains: undefined }),
+        ...(opened.length > 0 ? { expandedDomains: opened } : { expandedDomains: undefined }),
+      };
+    });
+  };
+
   /** An explicit fold wins over the defaults; the active session's branch opens by default. */
   const isSectionOpen = (id: string) =>
     searching ||
@@ -463,6 +504,14 @@ export function Sidebar({
   const isPathOpen = (path: string) =>
     searching ||
     (!prefs.collapsedPaths.includes(path) && (prefs.paths.includes(path) || revealPath === path));
+  const isDomainOpen = (projectPath: string, domain: DesignDomain, count: number) => {
+    if (searching) return count > 0;
+    const key = domainKey(projectPath, domain);
+    if ((prefs.collapsedDomains ?? []).includes(key)) return false;
+    if ((prefs.expandedDomains ?? []).includes(key)) return true;
+    if (revealDomKey === key) return true;
+    return count > 0;
+  };
   const isParentFolded = (id: string) =>
     !searching && prefs.collapsedParents.includes(id) && !reveal.parentIds.includes(id);
 
@@ -756,209 +805,337 @@ export function Sidebar({
                           </div>
                         </div>
 
-                        {/* Sessions (level 2: main sessions -> level 3: nested sub-sessions) */}
+                        {/* Domains (level 2: SCH / PCB -> level 3: main sessions -> level 4: nested sub-sessions) */}
                         {!isCollapsed && (
-                          <div className="expand-reveal ml-[17px] mt-1.5 border-l border-line/80 pl-1.5">
-                            {items.length === 0 ? (
-                              <button
-                                onClick={() => onNewInProject(project.path)}
-                                className="mt-0.5 flex w-full items-center gap-1.5 rounded-lg px-2.5 py-2 text-left text-[12px] text-fg-faint transition hover:bg-panel/60 hover:text-fg-secondary"
-                              >
-                                <Plus size={12} />
-                                {t("sidebar.newSessionHere")}
-                              </button>
-                            ) : (
-                              (() => {
-                                const { roots, childrenByParent } = buildSessionTree(items);
+                          <div className="expand-reveal ml-[15px] mt-1 border-l border-line/80 pl-1.5">
+                            {(() => {
+                              const buckets = splitProjectDomains(items);
+                              const domainDefs: ReadonlyArray<{
+                                id: DesignDomain;
+                                code: string;
+                                sub: string;
+                                emptyLabel: string;
+                                list: SessionListItem[];
+                              }> = [
+                                {
+                                  id: "sch",
+                                  code: t("sidebar.domainSch"),
+                                  sub: t("sidebar.domainSchSub"),
+                                  emptyLabel: t("sidebar.emptySch"),
+                                  list: buckets.sch,
+                                },
+                                {
+                                  id: "pcb",
+                                  code: t("sidebar.domainPcb"),
+                                  sub: t("sidebar.domainPcbSub"),
+                                  emptyLabel: t("sidebar.emptyPcb"),
+                                  list: buckets.pcb,
+                                },
+                              ];
 
-                                return roots.map((s) => {
-                                  const active = s.id === activeId;
-                                  const awaiting = isAwaiting(s.id);
-                                  const children = childrenByParent.get(s.id) ?? [];
-                                  const folded = isParentFolded(s.id);
-                                  const childAwaiting = folded ? awaitingIn(children) : 0;
-                                  const heading = sessionTitle(s);
-                                  const foldLabel = folded
-                                    ? t("sidebar.expandSubSessions")
-                                    : t("sidebar.collapseSubSessions");
-                                  return (
-                                    <div key={s.id} className="mb-0.5">
-                                      {/* Level 2: Main session */}
-                                      <div
-                                        className={cn(
-                                          "group/s relative cursor-pointer rounded-xl border px-2.5 py-2 transition duration-150",
-                                          active
-                                            ? "glass-pill border-accent/35 bg-accent/[0.11] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-accent before:shadow-[0_0_8px_var(--pinion-accent)]"
-                                            : awaiting
-                                              ? "ack-row border-attention/35 bg-attention/[0.08] hover:bg-attention/[0.13] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-attention"
-                                              : "border-transparent hover:border-line/70 hover:bg-panel/55",
-                                        )}
-                                        onClick={() => onSelect(s.id)}
+                              return domainDefs.map((dom) => {
+                                if (searching && dom.list.length === 0) return null;
+                                const isPcb = dom.id === "pcb";
+                                const domainOpen = isDomainOpen(project.path, dom.id, dom.list.length);
+                                const domainHasActive = dom.list.some((s) => s.id === activeId);
+                                const domainAwaiting = !domainOpen ? awaitingIn(dom.list) : 0;
+                                const { roots, childrenByParent } = buildSessionTree(dom.list);
+
+                                return (
+                                  <div
+                                    key={dom.id}
+                                    data-domain={dom.id}
+                                    data-project={project.path}
+                                    className="mb-1 last:mb-0"
+                                  >
+                                    <div
+                                      className={cn(
+                                        "group/dom flex items-center gap-1 rounded-lg pr-0.5 transition",
+                                        domainHasActive ? "bg-panel/65" : "hover:bg-panel/50",
+                                      )}
+                                    >
+                                      <button
+                                        type="button"
+                                        aria-expanded={domainOpen}
+                                        onClick={() => toggleDomain(project.path, dom.id, domainOpen)}
+                                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left transition"
                                       >
-                                        <div className="flex items-start gap-1">
-                                          {children.length > 0 && (
+                                        <ChevronDown
+                                          size={11}
+                                          className={cn(
+                                            "shrink-0 text-fg-faint transition-transform",
+                                            !domainOpen && "-rotate-90",
+                                          )}
+                                        />
+                                        {isPcb ? (
+                                          <CircuitBoard size={11.5} className="shrink-0 text-success" />
+                                        ) : (
+                                          <FileCode2 size={11.5} className="shrink-0 text-info" />
+                                        )}
+                                        <span
+                                          className={cn(
+                                            "shrink-0 font-mono text-[10.5px] font-semibold tracking-wider",
+                                            isPcb ? "text-success" : "text-info",
+                                          )}
+                                        >
+                                          {dom.code}
+                                        </span>
+                                        <span className="truncate text-[10.5px] text-fg-faint">
+                                          {dom.sub}
+                                        </span>
+                                        {domainAwaiting > 0 && <AwaitingChip count={domainAwaiting} />}
+                                        <span
+                                          className={cn(
+                                            "ml-auto shrink-0 rounded-full px-1.5 py-px font-mono text-[9.5px] tabular-nums",
+                                            dom.list.length > 0
+                                              ? isPcb
+                                                ? "bg-success/12 text-success"
+                                                : "bg-info/12 text-info"
+                                              : "bg-raised/80 text-fg-faint",
+                                          )}
+                                        >
+                                          {dom.list.length}
+                                        </span>
+                                      </button>
+                                      <div className="flex shrink-0 items-center gap-0.5">
+                                        {isPcb && (
+                                          <a
+                                            href="/pcb-layout"
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title={t("sidebar.openPcbLayout")}
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="btn-press flex items-center gap-0.5 rounded-md border border-success/25 bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success opacity-80 transition hover:bg-success/20 hover:opacity-100 group-hover/dom:opacity-100"
+                                          >
+                                            <Layers size={10} />
+                                            <span>{t("sidebar.pcbLayoutShort")}</span>
+                                          </a>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onNewInProject(project.path, dom.id);
+                                          }}
+                                          title={t("sidebar.newInDomain", { domain: dom.code })}
+                                          className="rounded-md p-1 text-fg-faint opacity-0 transition hover:bg-raised hover:text-fg group-hover/dom:opacity-100"
+                                        >
+                                          <Plus size={11.5} />
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {domainOpen && (
+                                      <div className="expand-reveal ml-2.5 mt-0.5 border-l border-line/65 pl-1.5">
+                                        {dom.list.length === 0 ? (
+                                          <div className="flex items-center gap-1 py-0.5">
                                             <button
                                               type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                toggleParent(s.id, folded);
-                                              }}
-                                              aria-label={foldLabel}
-                                              title={foldLabel}
-                                              className="mt-0.5 rounded p-0.5 text-fg-subtle hover:bg-raised hover:text-fg"
+                                              onClick={() => onNewInProject(project.path, dom.id)}
+                                              className="flex flex-1 items-center gap-1.5 rounded-lg border border-dashed border-line/80 px-2 py-1.5 text-left text-[11px] text-fg-faint transition hover:border-line-strong hover:bg-panel/60 hover:text-fg-secondary"
                                             >
-                                              <ChevronDown
-                                                size={12}
-                                                className={cn("transition-transform", folded && "-rotate-90")}
-                                              />
-                                            </button>
-                                          )}
-                                          <div className="min-w-0 flex-1">
-                                            <div className="flex items-center gap-1.5">
-                                              <ProcessDot state={processStates[s.id]} />
-                                              <RoleBadge role={s.agentRole} />
-                                              <span
-                                                className={cn(
-                                                  "truncate text-[12.5px] font-medium",
-                                                  active ? "text-fg" : "text-fg-secondary",
-                                                  heading.fromPreview && "italic",
-                                                )}
-                                              >
-                                                {heading.title ? truncate(heading.title, 56) : t("sidebar.untitled")}
-                                              </span>
-                                              {children.length > 0 && (
-                                                <span className="shrink-0 rounded-full bg-raised px-1.5 py-px font-mono text-[9.5px] text-fg-muted">
-                                                  {children.length}
-                                                </span>
-                                              )}
-                                              {awaiting && <AwaitingChip count={1} />}
-                                              {childAwaiting > 0 && <AwaitingChip count={childAwaiting} />}
-                                            </div>
-                                            {!heading.fromPreview && s.preview && (
-                                              <div className="mt-0.5 truncate text-[11px] text-fg-subtle">
-                                                {formatSidebarPreview(s.preview, 56)}
-                                              </div>
-                                            )}
-                                            {children.length > 0 && folded && (
-                                              <div className="mt-1 flex flex-wrap items-center gap-1">
-                                                {childRoleCounts(children).map((rc) => (
-                                                  <RoleCountChip key={rc.role} role={rc.role} count={rc.count} />
-                                                ))}
-                                              </div>
-                                            )}
-                                            <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10px] text-fg-subtle">
-                                              <span className="shrink-0 whitespace-nowrap">{timeAgo(s.updatedAt)}</span>
-                                              {s.messageCount > 0 && (
-                                                <span className="shrink-0 whitespace-nowrap">
-                                                  · {t("sidebar.msgs", { count: s.messageCount })}
-                                                </span>
-                                              )}
-                                              {s.modelId && (
-                                                <span className="min-w-0 truncate font-mono">· {s.modelId.split("/").pop()}</span>
-                                              )}
-                                            </div>
-                                          </div>
-                                          <div
-                                            className="flex shrink-0 items-center opacity-0 transition group-hover/s:opacity-100"
-                                            onClick={(e) => e.stopPropagation()}
-                                          >
-                                            {onNewSubSession && (
-                                              <button
-                                                onClick={() => onNewSubSession(s)}
-                                                className="rounded-md p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
-                                                title={t("sidebar.newSubSession")}
-                                              >
-                                                <Plus size={12} />
-                                              </button>
-                                            )}
-                                            <button
-                                              onClick={() => onDelete(s.id)}
-                                              className="rounded-md p-1 text-fg-faint transition hover:bg-raised hover:text-danger"
-                                              title={t("sidebar.deleteSession")}
-                                            >
-                                              <Trash2 size={12} />
+                                              <Plus size={11} />
+                                              <span>{dom.emptyLabel}</span>
                                             </button>
                                           </div>
-                                        </div>
-                                      </div>
-
-                                      {/* Level 3: Nested sub-sessions */}
-                                      {children.length > 0 && !folded && (
-                                        <div className="expand-reveal ml-3.5 mt-1 border-l border-line/70 pl-1.5">
-                                          {children.map((sub) => {
-                                            const subActive = sub.id === activeId;
-                                            const subAwaiting = isAwaiting(sub.id);
-                                            const subHeading = sessionTitle(sub);
+                                        ) : (
+                                          roots.map((s) => {
+                                            const active = s.id === activeId;
+                                            const awaiting = isAwaiting(s.id);
+                                            const children = childrenByParent.get(s.id) ?? [];
+                                            const folded = isParentFolded(s.id);
+                                            const childAwaiting = folded ? awaitingIn(children) : 0;
+                                            const heading = sessionTitle(s);
+                                            const foldLabel = folded
+                                              ? t("sidebar.expandSubSessions")
+                                              : t("sidebar.collapseSubSessions");
                                             return (
-                                              <div
-                                                key={sub.id}
-                                                className={cn(
-                                                  "group/sub relative mb-0.5 cursor-pointer rounded-xl border px-2 py-1.5 transition duration-150",
-                                                  subActive
-                                                    ? "glass-pill border-accent/35 bg-accent/[0.11] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-accent before:shadow-[0_0_8px_var(--pinion-accent)]"
-                                                    : subAwaiting
-                                                      ? "ack-row border-attention/35 bg-attention/[0.08] hover:bg-attention/[0.13] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-attention"
-                                                      : "border-transparent hover:border-line/70 hover:bg-panel/55",
-                                                )}
-                                                onClick={() => onSelect(sub.id)}
-                                              >
-                                                <div className="flex items-start gap-1.5">
-                                                  <CornerDownRight
-                                                    size={11}
-                                                    className="mt-1 shrink-0 text-fg-faint"
-                                                  />
-                                                  <div className="min-w-0 flex-1">
-                                                    <div className="flex items-center gap-1.5">
-                                                      <ProcessDot state={processStates[sub.id]} />
-                                                      <RoleBadge role={sub.agentRole} />
-                                                      <span
-                                                        className={cn(
-                                                          "truncate text-[12px] font-medium",
-                                                          subActive ? "text-fg" : "text-fg-secondary",
-                                                          subHeading.fromPreview && "italic",
-                                                        )}
+                                              <div key={s.id} className="mb-0.5">
+                                                {/* Level 3: Main session */}
+                                                <div
+                                                  className={cn(
+                                                    "group/s relative cursor-pointer rounded-xl border px-2.5 py-2 transition duration-150",
+                                                    active
+                                                      ? isPcb
+                                                        ? "glass-pill border-success/35 bg-success/[0.1] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-success before:shadow-[0_0_8px_var(--pinion-success)]"
+                                                        : "glass-pill border-accent/35 bg-accent/[0.11] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-accent before:shadow-[0_0_8px_var(--pinion-accent)]"
+                                                      : awaiting
+                                                        ? "ack-row border-attention/35 bg-attention/[0.08] hover:bg-attention/[0.13] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-[2.5px] before:rounded-full before:bg-attention"
+                                                        : "border-transparent hover:border-line/70 hover:bg-panel/55",
+                                                  )}
+                                                  onClick={() => onSelect(s.id)}
+                                                >
+                                                  <div className="flex items-start gap-1">
+                                                    {children.length > 0 && (
+                                                      <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                          e.stopPropagation();
+                                                          toggleParent(s.id, folded);
+                                                        }}
+                                                        aria-label={foldLabel}
+                                                        title={foldLabel}
+                                                        className="mt-0.5 rounded p-0.5 text-fg-subtle hover:bg-raised hover:text-fg"
                                                       >
-                                                        {subHeading.title
-                                                          ? truncate(subHeading.title, 48)
-                                                          : t("sidebar.untitled")}
-                                                      </span>
-                                                      {subAwaiting && <AwaitingChip count={1} />}
-                                                    </div>
-                                                    {!subHeading.fromPreview && sub.preview && (
-                                                      <div className="mt-0.5 truncate text-[10.5px] text-fg-subtle">
-                                                        {formatSidebarPreview(sub.preview, 48)}
-                                                      </div>
+                                                        <ChevronDown
+                                                          size={12}
+                                                          className={cn("transition-transform", folded && "-rotate-90")}
+                                                        />
+                                                      </button>
                                                     )}
-                                                    <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[9.5px] text-fg-subtle">
-                                                      <span className="shrink-0 whitespace-nowrap">{timeAgo(sub.updatedAt)}</span>
-                                                      {sub.messageCount > 0 && (
-                                                        <span className="shrink-0 whitespace-nowrap">
-                                                          · {t("sidebar.msgs", { count: sub.messageCount })}
+                                                    <div className="min-w-0 flex-1">
+                                                      <div className="flex items-center gap-1.5">
+                                                        <ProcessDot state={processStates[s.id]} />
+                                                        <RoleBadge role={s.agentRole} />
+                                                        <span
+                                                          className={cn(
+                                                            "truncate text-[12.5px] font-medium",
+                                                            active ? "text-fg" : "text-fg-secondary",
+                                                            heading.fromPreview && "italic",
+                                                          )}
+                                                        >
+                                                          {heading.title ? truncate(heading.title, 56) : t("sidebar.untitled")}
                                                         </span>
+                                                        {children.length > 0 && (
+                                                          <span className="shrink-0 rounded-full bg-raised px-1.5 py-px font-mono text-[9.5px] text-fg-muted">
+                                                            {children.length}
+                                                          </span>
+                                                        )}
+                                                        {awaiting && <AwaitingChip count={1} />}
+                                                        {childAwaiting > 0 && <AwaitingChip count={childAwaiting} />}
+                                                      </div>
+                                                      {!heading.fromPreview && s.preview && (
+                                                        <div className="mt-0.5 truncate text-[11px] text-fg-subtle">
+                                                          {formatSidebarPreview(s.preview, 56)}
+                                                        </div>
                                                       )}
+                                                      {children.length > 0 && folded && (
+                                                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                                                          {childRoleCounts(children).map((rc) => (
+                                                            <RoleCountChip key={rc.role} role={rc.role} count={rc.count} />
+                                                          ))}
+                                                        </div>
+                                                      )}
+                                                      <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10px] text-fg-subtle">
+                                                        <span className="shrink-0 whitespace-nowrap">{timeAgo(s.updatedAt)}</span>
+                                                        {s.messageCount > 0 && (
+                                                          <span className="shrink-0 whitespace-nowrap">
+                                                            · {t("sidebar.msgs", { count: s.messageCount })}
+                                                          </span>
+                                                        )}
+                                                        {s.modelId && (
+                                                          <span className="min-w-0 truncate font-mono">· {s.modelId.split("/").pop()}</span>
+                                                        )}
+                                                      </div>
+                                                    </div>
+                                                    <div
+                                                      className="flex shrink-0 items-center opacity-0 transition group-hover/s:opacity-100"
+                                                      onClick={(e) => e.stopPropagation()}
+                                                    >
+                                                      {onNewSubSession && (
+                                                        <button
+                                                          onClick={() => onNewSubSession(s)}
+                                                          className="rounded-md p-1 text-fg-subtle transition hover:bg-raised hover:text-fg"
+                                                          title={t("sidebar.newSubSession")}
+                                                        >
+                                                          <Plus size={12} />
+                                                        </button>
+                                                      )}
+                                                      <button
+                                                        onClick={() => onDelete(s.id)}
+                                                        className="rounded-md p-1 text-fg-faint transition hover:bg-raised hover:text-danger"
+                                                        title={t("sidebar.deleteSession")}
+                                                      >
+                                                        <Trash2 size={12} />
+                                                      </button>
                                                     </div>
                                                   </div>
-                                                  <button
-                                                    onClick={(e) => {
-                                                      e.stopPropagation();
-                                                      onDelete(sub.id);
-                                                    }}
-                                                    className="rounded-md p-1 text-fg-faint opacity-0 transition hover:bg-raised hover:text-danger group-hover/sub:opacity-100"
-                                                    title={t("sidebar.deleteSession")}
-                                                  >
-                                                    <Trash2 size={11} />
-                                                  </button>
                                                 </div>
+
+                                                {/* Level 4: Nested sub-sessions */}
+                                                {children.length > 0 && !folded && (
+                                                  <div className="expand-reveal ml-3.5 mt-1 border-l border-line/70 pl-1.5">
+                                                    {children.map((sub) => {
+                                                      const subActive = sub.id === activeId;
+                                                      const subAwaiting = isAwaiting(sub.id);
+                                                      const subHeading = sessionTitle(sub);
+                                                      return (
+                                                        <div
+                                                          key={sub.id}
+                                                          className={cn(
+                                                            "group/sub relative mb-0.5 cursor-pointer rounded-xl border px-2 py-1.5 transition duration-150",
+                                                            subActive
+                                                              ? isPcb
+                                                                ? "glass-pill border-success/35 bg-success/[0.1] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-success before:shadow-[0_0_8px_var(--pinion-success)]"
+                                                                : "glass-pill border-accent/35 bg-accent/[0.11] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-accent before:shadow-[0_0_8px_var(--pinion-accent)]"
+                                                              : subAwaiting
+                                                                ? "ack-row border-attention/35 bg-attention/[0.08] hover:bg-attention/[0.13] before:absolute before:bottom-1.5 before:left-0 before:top-1.5 before:w-[2.5px] before:rounded-full before:bg-attention"
+                                                                : "border-transparent hover:border-line/70 hover:bg-panel/55",
+                                                          )}
+                                                          onClick={() => onSelect(sub.id)}
+                                                        >
+                                                          <div className="flex items-start gap-1.5">
+                                                            <CornerDownRight
+                                                              size={11}
+                                                              className="mt-1 shrink-0 text-fg-faint"
+                                                            />
+                                                            <div className="min-w-0 flex-1">
+                                                              <div className="flex items-center gap-1.5">
+                                                                <ProcessDot state={processStates[sub.id]} />
+                                                                <RoleBadge role={sub.agentRole} />
+                                                                <span
+                                                                  className={cn(
+                                                                    "truncate text-[12px] font-medium",
+                                                                    subActive ? "text-fg" : "text-fg-secondary",
+                                                                    subHeading.fromPreview && "italic",
+                                                                  )}
+                                                                >
+                                                                  {subHeading.title
+                                                                    ? truncate(subHeading.title, 48)
+                                                                    : t("sidebar.untitled")}
+                                                                </span>
+                                                                {subAwaiting && <AwaitingChip count={1} />}
+                                                              </div>
+                                                              {!subHeading.fromPreview && sub.preview && (
+                                                                <div className="mt-0.5 truncate text-[10.5px] text-fg-subtle">
+                                                                  {formatSidebarPreview(sub.preview, 48)}
+                                                                </div>
+                                                              )}
+                                                              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[9.5px] text-fg-subtle">
+                                                                <span className="shrink-0 whitespace-nowrap">{timeAgo(sub.updatedAt)}</span>
+                                                                {sub.messageCount > 0 && (
+                                                                  <span className="shrink-0 whitespace-nowrap">
+                                                                    · {t("sidebar.msgs", { count: sub.messageCount })}
+                                                                  </span>
+                                                                )}
+                                                              </div>
+                                                            </div>
+                                                            <button
+                                                              onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                onDelete(sub.id);
+                                                              }}
+                                                              className="rounded-md p-1 text-fg-faint opacity-0 transition hover:bg-raised hover:text-danger group-hover/sub:opacity-100"
+                                                              title={t("sidebar.deleteSession")}
+                                                            >
+                                                              <Trash2 size={11} />
+                                                            </button>
+                                                          </div>
+                                                        </div>
+                                                      );
+                                                    })}
+                                                  </div>
+                                                )}
                                               </div>
                                             );
-                                          })}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                });
-                              })()
-                            )}
+                                          })
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              });
+                            })()}
                           </div>
                         )}
                       </div>

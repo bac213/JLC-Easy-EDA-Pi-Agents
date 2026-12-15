@@ -7,7 +7,12 @@
  * of the sub-sessions hanging under it. These helpers decide what is shown,
  * in which order, and what has to be expanded to reach the active session.
  */
-import type { ProjectInfo, SessionListItem } from "@/lib/control/types";
+import {
+  inferSessionDomain,
+  type DesignDomain,
+  type ProjectInfo,
+  type SessionListItem,
+} from "@/lib/control/types";
 
 export const SIDEBAR_PREFS_KEY = "pinion.sidebar.v1";
 export const UNTITLED_SESSION_NAME = "New session";
@@ -130,7 +135,74 @@ export function sessionTitle(s: SessionListItem): SessionTitle {
   return { title: preview || null, fromPreview: true };
 }
 
-const ROLE_ORDER = ["orchestrator", "selection", "script", "audit", "general"];
+const ROLE_ORDER = [
+  "orchestrator",
+  "selection",
+  "script",
+  "audit",
+  "pcb_orchestrator",
+  "pcb_layout",
+  "pcb_route",
+  "pcb_review",
+  "general",
+];
+
+export interface DomainBuckets {
+  sch: SessionListItem[];
+  pcb: SessionListItem[];
+}
+
+/** Stable key for a project's SCH / PCB sub-folder inside SidebarPrefs. */
+export function domainKey(projectPath: string, domain: DesignDomain): string {
+  return `${normPath(projectPath)}::${domain}`;
+}
+
+/**
+ * Partition one project's sessions into SCH and PCB buckets while keeping
+ * every sub-session together with its root ancestor (never splits a tree
+ * across domains). Legacy rows without `designDomain` land in `sch`.
+ */
+export function splitProjectDomains(items: SessionListItem[]): DomainBuckets {
+  const byId = new Map(items.map((s) => [s.id, s]));
+  const memo = new Map<string, DesignDomain>();
+  const resolve = (item: SessionListItem, seen: Set<string>): DesignDomain => {
+    const cached = memo.get(item.id);
+    if (cached) return cached;
+    let domain: DesignDomain;
+    if (item.parentSessionId && byId.has(item.parentSessionId) && !seen.has(item.parentSessionId)) {
+      seen.add(item.id);
+      domain = resolve(byId.get(item.parentSessionId)!, seen);
+    } else {
+      domain = inferSessionDomain(item);
+    }
+    memo.set(item.id, domain);
+    return domain;
+  };
+  const sch: SessionListItem[] = [];
+  const pcb: SessionListItem[] = [];
+  for (const item of items) {
+    const bucket = resolve(item, new Set()) === "pcb" ? pcb : sch;
+    bucket.push(item);
+  }
+  return { sch, pcb };
+}
+
+/** Domain holding the active session (walks to its root so sub-sessions match their group). */
+export function revealDomain(
+  sessions: SessionListItem[],
+  activeId: string | null,
+): DesignDomain | null {
+  if (!activeId) return null;
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  let cursor = byId.get(activeId);
+  if (!cursor) return null;
+  const seen = new Set<string>([cursor.id]);
+  while (cursor.parentSessionId && byId.has(cursor.parentSessionId) && !seen.has(cursor.parentSessionId)) {
+    seen.add(cursor.parentSessionId);
+    cursor = byId.get(cursor.parentSessionId)!;
+  }
+  return inferSessionDomain(cursor);
+}
 
 export interface RoleCount {
   role: string;
@@ -241,6 +313,9 @@ export interface SidebarPrefs {
   collapsedPaths: string[];
   collapsedParents: string[];
   showEmpty: string[];
+  /** Optional per-project domain (`path::sch` / `path::pcb`) fold overrides. */
+  collapsedDomains?: string[];
+  expandedDomains?: string[];
 }
 
 export interface StorageLike {
@@ -277,6 +352,8 @@ export function readSidebarPrefs(storage: StorageLike | null | undefined): Sideb
     if (!raw) return emptySidebarPrefs();
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (!parsed || typeof parsed !== "object") return emptySidebarPrefs();
+    const collapsedDomains = stringList(parsed.collapsedDomains);
+    const expandedDomains = stringList(parsed.expandedDomains);
     return {
       sections: stringList(parsed.sections),
       paths: stringList(parsed.paths),
@@ -284,6 +361,8 @@ export function readSidebarPrefs(storage: StorageLike | null | undefined): Sideb
       collapsedPaths: stringList(parsed.collapsedPaths),
       collapsedParents: stringList(parsed.collapsedParents),
       showEmpty: stringList(parsed.showEmpty),
+      ...(collapsedDomains.length > 0 ? { collapsedDomains } : {}),
+      ...(expandedDomains.length > 0 ? { expandedDomains } : {}),
     };
   } catch {
     return emptySidebarPrefs();

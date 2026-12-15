@@ -15,15 +15,18 @@ import {
   VolumeX,
 } from "lucide-react";
 import { pinion } from "@/lib/client";
-import type {
-  EdaWorkspaceProjectsSnapshot,
-  ProcessLimits,
-  ProjectInfo,
-  RunningProcessInfo,
-  SessionListItem,
+import {
+  inferSessionDomain,
+  sessionProcessStates,
+  type DesignDomain,
+  type EdaWorkspaceProjectsSnapshot,
+  type ProcessLimits,
+  type ProjectInfo,
+  type RunningProcessInfo,
+  type SessionListItem,
+  type SessionProcessState,
 } from "@/lib/control/types";
 import { MOBILE_QUERY, nextRightPanel, nextSidebarUser, type RightPanelKind } from "@/lib/layout";
-import { sessionProcessStates, type SessionProcessState } from "@/lib/control/types";
 import { playAckChime, writeAttentionPrefs } from "@/lib/attention";
 import { useAttention, useAttentionPrefs } from "@/hooks/useAttention";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
@@ -59,9 +62,16 @@ function AppShellContent() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [newModal, setNewModal] = useState<{
     cwd: string;
+    domain?: DesignDomain;
     parentSessionId?: string;
     parentName?: string;
+    parentDomain?: DesignDomain;
   } | null>(null);
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeId) ?? null,
+    [sessions, activeId],
+  );
+  const activeDomain: DesignDomain | null = activeSession ? inferSessionDomain(activeSession) : null;
   const { projects, refresh: refreshProjects, pin, unpin } = useProjects();
   const [edaWorkspace, setEdaWorkspace] = useState<EdaWorkspaceProjectsSnapshot>({
     connected: false,
@@ -392,18 +402,21 @@ function AppShellContent() {
           closeDrawerOnMobile();
         }}
         onNew={() => {
-          setNewModal({ cwd: defaultCwd });
+          setNewModal({ cwd: defaultCwd, domain: activeDomain ?? "sch" });
           closeDrawerOnMobile();
         }}
-        onNewInProject={(cwd) => {
-          setNewModal({ cwd });
+        onNewInProject={(cwd, domain) => {
+          setNewModal({ cwd, domain: domain ?? activeDomain ?? "sch" });
           closeDrawerOnMobile();
         }}
         onNewSubSession={(parent) => {
+          const parentDomain = inferSessionDomain(parent);
           setNewModal({
             cwd: parent.cwd,
+            domain: parentDomain,
             parentSessionId: parent.id,
             parentName: parent.name,
+            parentDomain,
           });
           closeDrawerOnMobile();
         }}
@@ -473,7 +486,12 @@ function AppShellContent() {
               <a
                 href="/pcb-layout" target="_blank" rel="noopener noreferrer"
                 title="PCB 外围整理 · 读取嘉立创当前选区"
-                className="btn-press hidden shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-fg-muted transition hover:bg-raised/60 hover:text-fg sm:flex"
+                className={cn(
+                  "btn-press hidden shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition sm:flex",
+                  activeDomain === "pcb"
+                    ? "border border-success/35 bg-success/12 text-success shadow-[0_1px_2px_var(--pinion-shadow-color)] hover:bg-success/20"
+                    : "text-fg-muted hover:bg-raised/60 hover:text-fg",
+                )}
               >
                 <CircuitBoard size={13} />PCB
               </a>
@@ -669,8 +687,10 @@ function AppShellContent() {
         <NewSessionModal
           defaultCwd={defaultCwd}
           initialCwd={newModal.cwd}
+          initialDomain={newModal.domain}
           parentSessionId={newModal.parentSessionId}
           parentName={newModal.parentName}
+          parentDomain={newModal.parentDomain}
           workspaceName={newModalWorkspaceName}
           onClose={() => setNewModal(null)}
           onCreated={(id) => {

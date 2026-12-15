@@ -1,38 +1,64 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, ChevronDown, FolderGit2, Loader2 } from "lucide-react";
+import { Check, ChevronDown, CircuitBoard, FileCode2, FolderGit2, Loader2 } from "lucide-react";
 import { pinion } from "@/lib/client";
-import type { AgentRole } from "@/lib/control/types";
+import type { AgentRole, DesignDomain, SessionRole } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
 import { useI18n } from "./I18nProvider";
 
-const ROLE_OPTIONS: Array<{ id: AgentRole; zh: string; en: string; hintZh: string; hintEn: string }> = [
-  { id: "orchestrator", zh: "编排", en: "Orchestrator", hintZh: "需求拆解 · plan.yaml", hintEn: "Planning · plan.yaml" },
-  { id: "selection", zh: "选型", en: "Selection", hintZh: "搜料 · PDF 手册 · circuit.yaml", hintEn: "Parts · PDF · circuit.yaml" },
-  { id: "script", zh: "脚本", en: "Script", hintZh: "按图画原理图 · 回读自检", hintEn: "Schematic draw · verify" },
-  { id: "audit", zh: "审计", en: "Audit", hintZh: "出页归位 · 版面重排 · 栅格 · 全图复核", hintEn: "Homing · Reflow · Grid · Full Audit" },
-  { id: "general", zh: "通用", en: "General", hintZh: "自由对话", hintEn: "Freeform" },
+interface RoleOption {
+  id: SessionRole;
+  modelRole: AgentRole;
+  zh: string;
+  en: string;
+  hintZh: string;
+  hintEn: string;
+}
+
+const SCH_ROLE_OPTIONS: RoleOption[] = [
+  { id: "orchestrator", modelRole: "orchestrator", zh: "编排", en: "Orchestrator", hintZh: "需求拆解 · plan.yaml", hintEn: "Planning · plan.yaml" },
+  { id: "selection", modelRole: "selection", zh: "选型", en: "Selection", hintZh: "搜料 · PDF 手册 · circuit.yaml", hintEn: "Parts · PDF · circuit.yaml" },
+  { id: "script", modelRole: "script", zh: "脚本", en: "Script", hintZh: "按图画原理图 · 回读自检", hintEn: "Schematic draw · verify" },
+  { id: "audit", modelRole: "audit", zh: "审计", en: "Audit", hintZh: "出页归位 · 版面重排 · 栅格 · 全图复核", hintEn: "Homing · Reflow · Grid · Full Audit" },
+  { id: "general", modelRole: "general", zh: "通用", en: "General", hintZh: "自由对话", hintEn: "Freeform" },
 ];
+
+const PCB_ROLE_OPTIONS: RoleOption[] = [
+  { id: "pcb_orchestrator", modelRole: "general", zh: "PCB 编排", en: "PCB Lead", hintZh: "整板规划 · 模块分区 · 任务协调", hintEn: "Board plan · floorplan · coordination" },
+  { id: "pcb_layout", modelRole: "general", zh: "PCB 布局", en: "PCB Layout", hintZh: "主件定位 · 外围整理 · 试排与约束", hintEn: "Placement · peripherals · trial & constraints" },
+  { id: "pcb_route", modelRole: "general", zh: "PCB 布线", en: "PCB Route", hintZh: "局部补线 · 关键网与差分/总线规划", hintEn: "Patch routing · critical nets & buses" },
+  { id: "pcb_review", modelRole: "general", zh: "PCB 审查", en: "PCB Review", hintZh: "DRC / DFM 核查 · 跨原理图一致性", hintEn: "DRC / DFM · cross-SCH check" },
+  { id: "general", modelRole: "general", zh: "PCB 通用", en: "PCB General", hintZh: "自由问答与板级调试", hintEn: "Freeform board Q&A" },
+];
+
+function defaultRoleFor(domain: DesignDomain, isSub: boolean): SessionRole {
+  if (domain === "pcb") return isSub ? "pcb_layout" : "pcb_orchestrator";
+  return isSub ? "selection" : "orchestrator";
+}
 
 /**
  * New-session dialog. The workspace decides the working directory and the
- * model comes from the role's configured default, so the only choices are the
- * role and the name — the name starts from "role-workspace" and stays editable.
+ * model comes from the role's configured default, so the user only picks the
+ * design domain (SCH / PCB), the role, and the name.
  */
 export function NewSessionModal({
   defaultCwd,
   initialCwd,
+  initialDomain,
   parentSessionId,
   parentName,
+  parentDomain,
   workspaceName,
   onClose,
   onCreated,
 }: {
   defaultCwd: string;
   initialCwd?: string;
+  initialDomain?: DesignDomain;
   parentSessionId?: string;
   parentName?: string;
+  parentDomain?: DesignDomain;
   /** Workspace this session runs in; the session inherits its name. */
   workspaceName?: string;
   onClose: () => void;
@@ -40,7 +66,12 @@ export function NewSessionModal({
 }) {
   const { t, locale } = useI18n();
   const isZh = locale === "zh-CN";
-  const [agentRole, setAgentRole] = useState<AgentRole>("orchestrator");
+  const domainLocked = Boolean(parentSessionId && parentDomain);
+  const startDomain: DesignDomain = parentDomain ?? initialDomain ?? "sch";
+  const [domain, setDomain] = useState<DesignDomain>(startDomain);
+  const [agentRole, setAgentRole] = useState<SessionRole>(() =>
+    defaultRoleFor(startDomain, Boolean(parentSessionId)),
+  );
   const [roleOpen, setRoleOpen] = useState(false);
   /** null = still the generated default; a string = what the user typed. */
   const [nameOverride, setNameOverride] = useState<string | null>(null);
@@ -81,8 +112,16 @@ export function NewSessionModal({
     if (!initialCwd && defaultCwd && !cwd) setCwd(defaultCwd);
   }, [defaultCwd, initialCwd, cwd]);
 
-  const currentRole = ROLE_OPTIONS.find((o) => o.id === agentRole) ?? ROLE_OPTIONS[0];
-  const roleDefault = roleDefaults[agentRole];
+  const roleOptions = domain === "pcb" ? PCB_ROLE_OPTIONS : SCH_ROLE_OPTIONS;
+  const currentRole = roleOptions.find((o) => o.id === agentRole) ?? roleOptions[0];
+  const roleDefault = roleDefaults[currentRole.modelRole];
+
+  const switchDomain = (next: DesignDomain) => {
+    if (domainLocked || next === domain) return;
+    setDomain(next);
+    setAgentRole(defaultRoleFor(next, Boolean(parentSessionId)));
+    setRoleOpen(false);
+  };
 
   // Default name reads "编排-STM32温湿度显示" and keeps following the role
   // until the user types, after which their text wins.
@@ -102,7 +141,8 @@ export function NewSessionModal({
         name: name.trim() || defaultName || undefined,
         cwd: cwd.trim(),
         parentSessionId: parentSessionId || null,
-        agentRole,
+        designDomain: domain,
+        agentRole: currentRole.id,
       });
       setSaving(false);
       onCreated(session.id);
@@ -134,7 +174,64 @@ export function NewSessionModal({
           </p>
         </div>
         <div className="space-y-3 px-5 py-4">
-          {/* Role: a collapsed picker, orchestrator by default. */}
+          {/* Design domain switcher: SCH vs PCB */}
+          <div>
+            <span className="mb-1.5 block text-[11.5px] font-medium text-fg-muted">
+              {t("newModal.domain")}
+            </span>
+            {domainLocked ? (
+              <div className="flex items-center gap-2 rounded-xl border border-line bg-app/70 px-3 py-2 text-[12px] text-fg-secondary">
+                {domain === "pcb" ? (
+                  <CircuitBoard size={13} className="shrink-0 text-success" />
+                ) : (
+                  <FileCode2 size={13} className="shrink-0 text-info" />
+                )}
+                <span>
+                  {t("newModal.domainLocked", {
+                    domain: domain === "pcb" ? t("newModal.domainPcb") : t("newModal.domainSch"),
+                  })}
+                </span>
+              </div>
+            ) : (
+              <div
+                role="group"
+                aria-label={t("newModal.domain")}
+                data-testid="domain-switcher"
+                className="grid grid-cols-2 gap-1.5 rounded-xl border border-line bg-app p-1"
+              >
+                <button
+                  type="button"
+                  aria-pressed={domain === "sch"}
+                  onClick={() => switchDomain("sch")}
+                  className={cn(
+                    "btn-press flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition",
+                    domain === "sch"
+                      ? "border border-info/35 bg-info/12 text-info shadow-[0_1px_2px_var(--pinion-shadow-color)]"
+                      : "border border-transparent text-fg-muted hover:bg-raised/60 hover:text-fg",
+                  )}
+                >
+                  <FileCode2 size={13} />
+                  <span>{t("newModal.domainSch")}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={domain === "pcb"}
+                  onClick={() => switchDomain("pcb")}
+                  className={cn(
+                    "btn-press flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition",
+                    domain === "pcb"
+                      ? "border border-success/35 bg-success/12 text-success shadow-[0_1px_2px_var(--pinion-shadow-color)]"
+                      : "border border-transparent text-fg-muted hover:bg-raised/60 hover:text-fg",
+                  )}
+                >
+                  <CircuitBoard size={13} />
+                  <span>{t("newModal.domainPcb")}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Role: a collapsed picker, filtered to the active domain. */}
           <div>
             <span className="mb-1.5 block text-[11.5px] font-medium text-fg-muted">
               {t("newModal.role")}
@@ -163,8 +260,8 @@ export function NewSessionModal({
             </button>
             {roleOpen && (
               <div className="mt-1.5 overflow-hidden rounded-xl border border-line-strong bg-app">
-                {ROLE_OPTIONS.map((opt) => {
-                  const selected = opt.id === agentRole;
+                {roleOptions.map((opt) => {
+                  const selected = opt.id === currentRole.id;
                   return (
                     <button
                       key={opt.id}
@@ -193,6 +290,12 @@ export function NewSessionModal({
               </div>
             )}
           </div>
+
+          {domain === "pcb" && (
+            <p className="rounded-xl border border-success/25 bg-success/[0.07] px-3 py-2 text-[11px] leading-relaxed text-fg-secondary">
+              {t("newModal.pcbDomainNote")}
+            </p>
+          )}
 
           {/* Name: prefilled from role + workspace, free to edit. */}
           <div>

@@ -5,7 +5,8 @@
  * available for callers that prefer `{ ok, error }`.
  */
 
-import type { Approval, Session as PcbSession } from "@/lib/eda/pcb-layout";
+import type { AgentReport, Approval, Choice, PlacementEdit, Session as PcbSession } from "@/lib/eda/pcb-layout";
+import type { PcbCopperPreview } from "@/lib/eda/pcb-workbench";
 import { request, requestRaw, type ApiResult, type HttpClientOptions } from "./http";
 import { subscribeSession } from "./stream";
 import { rawFileUrl, type BrowseEntry, type FilePreviewData } from "@/lib/file-browser";
@@ -322,8 +323,21 @@ export class PinionClient {
       sessions: () => this.pcbAction<{ sessions: PcbSession[] }>({ action: "sessions" }),
       preview: (session: string, tab?: string, compare?: true) => this.pcbAction<Approval>({ action: "preview", session, tab, compare }),
       discover: (session: string, tab?: string) => this.pcbAction<Approval>({ action: "preview", session, tab, compare: true, discover: true }),
-      toggle: (ticket: string, ref: string) => this.pcbAction<Approval>({ action: "toggle", ticket, ref }),
-      confirm: (ticket: string, choice?: "best" | "translation") => this.pcbAction<{ count: number }>({ action: "confirm", ticket, choice }),
+      toggle: (ticket: string, ref: string, group?: true, prior?: "before") => this.pcbAction<Approval>({ action: "toggle", ticket, ref, group, prior }),
+      clearance: (ticket:string, ref:string, edges:number[]) =>
+        this.pcbAction<Approval>({action:"clearance",ticket,ref,edges}),
+      restoreClearance: (ticket:string) => this.pcbAction<Approval>({action:"restoreClearance",ticket}),
+      copper: (ticket:string, choice:Choice) => this.pcbAction<PcbCopperPreview>({action:"copper",ticket,choice}),
+      adjust: (ticket:string, edit:PlacementEdit, stage=false, prior?:"before") =>
+        this.pcbAction<Approval>({action:"adjust",ticket,edit,stage,prior}),
+      agent: (ticket:string,prior?:"before",locked?:string[]) =>
+        this.pcbAction<AgentReport>({action:"agent",ticket,prior,locked}),
+      startAgent: (ticket:string,prior?:"before",locked?:string[]) =>
+        this.pcbAction<{job:string;expires:number}>({action:"agent",ticket,prior,locked,background:true}),
+      agentStatus: (ticket:string,job:string) =>
+        this.pcbAction<{state:"running"}|{state:"done";report:AgentReport}|{state:"failed";error:string}>({action:"agentStatus",ticket,job}),
+      stopAgent: (ticket:string,job:string) => this.pcbAction<{stopped:true}>({action:"agentStop",ticket,job}),
+      confirm: (ticket: string, choice?: Choice) => this.pcbAction<{ count: number }>({ action: "confirm", ticket, choice }),
       cancel: (ticket: string) => this.pcbAction<{ cancelled: boolean }>({ action: "cancel", ticket }),
     },
     eprj3: {

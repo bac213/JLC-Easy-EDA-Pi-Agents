@@ -1,5 +1,7 @@
 import { isLocalBoardRequest } from "@/lib/request-guard";
 import { daemonUrl } from "@/lib/eda/daemon-proxy";
+import { getDb } from "@/lib/db";
+import { readAgentRoleModels } from "@/lib/control/agentRoleModels";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,8 +12,24 @@ export async function POST(req: Request) {
   if (!isLocalBoardRequest(req)) {
     return Response.json({ ok: false, error: "请在本机 Pinion 中操作" }, { status: 403 });
   }
-  const body = await req.text();
+  let body = await req.text();
   if (body.length > 2048) return Response.json({ ok: false, error: "请求过长" }, { status: 400 });
+  let command;
+  try { command=JSON.parse(body); }
+  catch { return Response.json({ok:false,error:"请求格式无效"},{status:400}); }
+  if(command?.action==="copper" && (typeof command.ticket!=="string" ||
+    !["best","translation","before"].includes(command.choice) ||
+    Object.keys(command).some(k=>!["action","ticket","choice"].includes(k))))
+    return Response.json({ok:false,error:"补线只接受当前预览票据和方案"},{status:400});
+  if(command?.action==="agent"){
+    if(Object.keys(command).some(k=>!["action","ticket","prior","locked","background"].includes(k)) ||
+      (command.background!==undefined && command.background!==true))
+      return Response.json({ok:false,error:"不接受外部试排参数"},{status:400});
+    const script=readAgentRoleModels(await getDb()).script;
+    if(!script?.provider || !script.modelId)
+      return Response.json({ok:false,error:"请先在角色模型设置中选择脚本角色的模型，原案已保留。"},{status:400});
+    body=JSON.stringify({...command,provider:script.provider,modelId:script.modelId});
+  }
   try {
     const response = await fetch(daemonUrl("/api/eda/pcb/layout"), {
       method: "POST", headers: { "content-type": "application/json", "x-pinion-pcb": "1" },
@@ -20,7 +38,15 @@ export async function POST(req: Request) {
     if (response.status === 404) {
       return Response.json({ ok: false, error: "当前 daemon 版本没有布局接口，请更新并重启本地服务。" }, { status: 404 });
     }
-    return Response.json(await response.json(), { status: response.status, headers: { "Cache-Control": "no-store" } });
+    const result = await response.json();
+    // Older daemons treat new preview actions as unknown ticket-only commands.
+    if ((command?.action === "agent" || command?.action === "copper") &&
+      response.status === 400 && result?.error === "不接受额外参数或外部位移") {
+      const feature = command.action === "agent" ? "Agent 试排" : "补线预览";
+      return Response.json({ ok: false, error: `当前后台不支持 ${feature}。请更新后台（源码版需重新编译 daemon），再从托盘重启后台服务并重新读取选区。` },
+        { status: 400, headers: { "Cache-Control": "no-store" } });
+    }
+    return Response.json(result, { status: response.status, headers: { "Cache-Control": "no-store" } });
   } catch {
     return Response.json({ ok: false, error: "未收到本地服务回执。如已确认，请先核对画布，不要重试。" }, { status: 502 });
   }

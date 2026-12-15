@@ -1,0 +1,663 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Cpu, FlaskConical, LoaderCircle, RefreshCw } from "lucide-react";
+import { pinion } from "@/lib/client";
+import {
+  chooseReview,
+  ownershipRows,
+  trialChoices,
+  type AgentReport,
+  type Approval,
+  type Choice,
+  type PlacementEdit,
+  type Review,
+  type Session,
+} from "@/lib/eda/pcb-layout";
+import { createOfflinePcbDemoBundle, type PcbDemoBundle } from "@/lib/eda/pcb-demo-fixture";
+import {
+  buildTransactionManifest,
+  DEFAULT_PCB_LAYERS,
+  deriveCircuitEvidence,
+  deriveConstraints,
+  formatTicketRemaining,
+  type PcbInspectorTab,
+  type PcbCopperPreview,
+  type PcbLayerKey,
+  type PcbLayerVisibility,
+  type PcbStageMode,
+} from "@/lib/eda/pcb-workbench";
+import { PcbCanvas } from "./PcbCanvas";
+import { PcbHeader } from "./PcbHeader";
+import { PcbInspector } from "./PcbInspector";
+import { PcbTransactionFooter } from "./PcbTransactionFooter";
+import "./pcb-workbench.css";
+
+const layout = pinion.eda.pcbLayout;
+
+type Stage =
+  | "reading"
+  | "choose"
+  | "ready"
+  | "writing"
+  | "done"
+  | "error"
+  | "expired"
+  | "cancelled";
+
+type TrialJob = { autoShow: boolean; ticket: string; id?: string };
+
+export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean }) {
+  const [windows, setWindows] = useState<Session[]>([]);
+  const [session, setSession] = useState("");
+  const [stage, setStage] = useState<Stage>("reading");
+  const [message, setMessage] = useState("");
+  const [approval, setApproval] = useState<Approval | null>(null);
+  const [active, highlight] = useState("");
+  const [net, focusNet] = useState("");
+  const [choice, setChoice] = useState<Choice>("best");
+  const [viewId, newView] = useState(0);
+  const [hover, setHover] = useState<{ source: Review; candidate: Review }>();
+  const [agent, setAgent] = useState<{
+    source: Review;
+    report?: AgentReport;
+    error?: string;
+    show?: boolean;
+    selected?: number;
+  }>();
+  const [panel, setPanel] = useState<PcbInspectorTab>("plan");
+  const [stageMode, setStageMode] = useState<PcbStageMode>("placement");
+  const [layers, setLayers] = useState<PcbLayerVisibility>(DEFAULT_PCB_LAYERS);
+  const [lockedRefs, setLockedRefs] = useState<string[]>([]);
+  const [demoBundle, setDemoBundle] = useState<PcbDemoBundle | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [previous, setPrevious] = useState<{ before: Review; after: Review }>();
+  const [patch, setPatch] = useState<{
+    source: Review; data?: PcbCopperPreview; error?: string;
+  }>();
+
+  const shell = useRef<HTMLDivElement>(null);
+  const busy = useRef(false);
+  const started = useRef(false);
+  const agentJob = useRef<TrialJob | null>(null);
+
+  const isDemo = demoBundle !== null;
+  const loading = stage === "reading" || stage === "writing";
+  const scope = approval?.scope;
+  const links = useMemo(() => ownershipRows(scope?.links ?? []), [scope?.links]);
+  const included = useMemo(() => links.filter((l) => l.active).length, [links]);
+  const base = approval ? chooseReview(approval, choice) : undefined;
+  const advice =
+    agent?.source === base && stage === "ready" && panel === "plan" ? agent : undefined;
+  const report = advice?.report;
+  const selected = advice?.selected ?? 0;
+  const proposal = trialChoices(report)[selected];
+  const trial = advice?.show && proposal ? proposal.review : undefined;
+  const review = trial ?? base;
+  const details = hover && hover.source === review ? hover.candidate : review;
+  const turns = review?.moves.filter((m) => m.to !== undefined).length ?? 0;
+
+  const extras = demoBundle?.extras;
+  const routing = panel === "routes";
+  const pendingAdvice = agent?.source === base && agent?.show && agent.report?.proposed;
+  const ticket = routing && stage === "ready" && !isDemo && !pendingAdvice && base?.moves.length
+    ? approval?.ticket : null;
+  const live = ticket && patch?.source === base ? patch : undefined;
+  const copperSegments = useMemo(() => extras?.copperSegments ?? live?.data?.segments ?? [], [extras, live]);
+  const copperMessage = !routing || isDemo || live?.data ? undefined
+    : pendingAdvice ? "请回到拟放，先采纳建议或保留原案，再预览补线。"
+    : !ticket ? "需要有效的摆件预览，请核对选区和票据。"
+    : live?.error ?? "正在核对当前画布、工程规则与焊盘…";
+  useEffect(() => {
+    if (!ticket || !base) return;
+    let active = true;
+    void layout.copper(ticket, choice).then(
+      data => { if (active) setPatch({ source: base, data }); },
+      error => { if (active) setPatch({ source: base, error: error instanceof Error ? error.message : "补线复核失败" }); },
+    );
+    return () => { active = false; };
+  }, [ticket, base, choice]);
+  const evidence = useMemo(
+    () => (review ? deriveCircuitEvidence(review, scope, extras?.evidence) : []),
+    [review, scope, extras],
+  );
+  const agentLocks = useMemo(
+    () => [...new Set([...lockedRefs, ...(approval?.historyLocks ?? [])])]
+      .filter((ref) => base?.moves.some((m) => m.ref === ref)),
+    [lockedRefs, approval, base],
+  );
+  const constraints = useMemo(
+    () => (review ? deriveConstraints(review, agentLocks, extras?.constraints) : []),
+    [review, agentLocks, extras],
+  );
+  const countdown = useMemo(
+    () => formatTicketRemaining(approval?.expires, now, isDemo),
+    [approval?.expires, now, isDemo],
+  );
+  const manifest = useMemo(
+    () =>
+      buildTransactionManifest({
+        approval,
+        review,
+        copperSegments,
+        stage,
+        trial: Boolean(trial),
+        isDemo,
+        routing,
+      }),
+    [approval, review, copperSegments, stage, trial, isDemo, routing],
+  );
+
+  function stopTrial() {
+    const job = agentJob.current;
+    agentJob.current = null;
+    setAgent(undefined);
+    if (job?.id) void layout.stopAgent(job.ticket, job.id).catch(() => {});
+  }
+
+  useEffect(() => () => {
+    const job = agentJob.current;
+    agentJob.current = null;
+    if (job?.id) void layout.stopAgent(job.ticket, job.id).catch(() => {});
+  }, []);
+
+  function discardLiveTicket() {
+    stopTrial();
+    if (approval?.ticket && stage === "ready") {
+      void layout.cancel(approval.ticket).catch(() => {});
+    }
+    setApproval(null);
+    highlight("");
+    focusNet("");
+  }
+
+  function enterDemoMode() {
+    if (busy.current) return;
+    discardLiveTicket();
+    const bundle = createOfflinePcbDemoBundle();
+    setDemoBundle(bundle);
+    setApproval(bundle.approval);
+    setChoice("best");
+    setPanel("plan");
+    setStageMode("placement");
+    setStage("ready");
+    setMessage("");
+    setLockedRefs(["U1"]);
+    newView((n) => n + 1);
+  }
+
+  async function load(preferred: string) {
+    if (busy.current) return;
+    busy.current = true;
+    setDemoBundle(null);
+    discardLiveTicket();
+    setStage("reading");
+    setMessage("");
+    try {
+      if (window.top !== window.self) throw Error("请在独立窗口中打开布局工具");
+      const { sessions } = await layout.sessions();
+      setWindows(sessions);
+      if (!sessions.length) throw Error("未找到嘉立创窗口。请打开 PCB 后重新读取。");
+      const id = preferred || (sessions.length === 1 ? sessions[0].id : "");
+      if (!sessions.some((s) => s.id === id)) {
+        setSession("");
+        setStage("choose");
+        return;
+      }
+      setSession(id);
+      const tab = new URLSearchParams(location.hash.slice(1)).get("tab") ?? undefined;
+      const result = await layout.discover(id, tab);
+      setPanel(
+        result.review.moves.length
+          ? "plan"
+          : result.scope?.links.length
+            ? "scope"
+            : "skipped",
+      );
+      setChoice("best");
+      setStageMode("placement");
+      setLockedRefs([result.review.anchor.ref]);
+      newView((n) => n + 1);
+      setNow(Date.now());
+      setApproval(result);
+      setStage("ready");
+    } catch (e) {
+      setStage("error");
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    shell.current?.focus();
+    const wantsDemo =
+      initialDemo ||
+      (typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("demo") === "1");
+    void Promise.resolve().then(() => {
+      if (wantsDemo) enterDemoMode();
+      else void load("");
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Live 1s countdown & expiry monitor (disabled in offline demo mode)
+  useEffect(() => {
+    if (isDemo || !approval?.ticket || stage !== "ready") return;
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    const expire = setTimeout(
+      () => setStage("expired"),
+      Math.max(0, approval.expires - Date.now()),
+    );
+    return () => {
+      clearInterval(tick);
+      clearTimeout(expire);
+    };
+  }, [approval, stage, isDemo]);
+
+  useEffect(() => {
+    if (stage !== "writing") return;
+    const prevent = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = true;
+    };
+    window.addEventListener("beforeunload", prevent);
+    return () => window.removeEventListener("beforeunload", prevent);
+  }, [stage]);
+
+  function handleStageMode(next: PcbStageMode) {
+    if (next !== "routing") setPatch(undefined);
+    setStageMode(next);
+    if (next === "placement") {
+      setPanel("plan");
+    } else if (next === "routing") {
+      setPanel("routes");
+      setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
+    } else if (next === "rules") {
+      setPanel("scope");
+    }
+  }
+
+  function toggleLayer(key: PcbLayerKey) {
+    setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  function toggleLock(ref: string) {
+    if (busy.current || approval?.historyLocks?.includes(ref)) return;
+    // A late reply was evaluated under a different set of human constraints.
+    stopTrial();
+    setLockedRefs((prev) =>
+      prev.includes(ref) ? prev.filter((r) => r !== ref) : [...prev, ref],
+    );
+  }
+
+  async function recompute(request: {ref: string; group?: true} | {ref: string; edges: number[]} | {restore: true}) {
+    if (isDemo || busy.current || !approval?.ticket || stage !== "ready") return;
+    stopTrial();
+    busy.current = true;
+    setStage("reading");
+    try {
+      const next = "restore" in request
+        ? await layout.restoreClearance(approval.ticket)
+        : "edges" in request
+          ? await layout.clearance(approval.ticket, request.ref, request.edges)
+          : await layout.toggle(approval.ticket, request.ref, request.group, choice === "before" ? "before" : undefined);
+      if ("edges" in request) setLayers(prev => ({ ...prev, occupancy: true }));
+      if (base) setPrevious({ before: base, after: next.review });
+      newView((n) => n + 1);
+      setMessage("");
+      setChoice("best");
+      setApproval(next);
+      setStage("ready");
+    } catch (e) {
+      setStage("error");
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  async function adjust(edit: PlacementEdit) {
+    if (isDemo) {
+      if (demoBundle?.agentReport.proposed && edit.kind === "move" && edit.ref === "C88") {
+        setApproval((prev) =>
+          prev
+            ? {
+                ...prev,
+                review: demoBundle.agentReport.proposed!.review,
+                editDepth: (prev.editDepth ?? 0) + 1,
+              }
+            : prev,
+        );
+        setAgent(undefined);
+        setMessage("已将演示建议应用到当前只读预览（不会写入真实板卡）。");
+      }
+      return;
+    }
+    if (busy.current || !approval?.ticket || stage !== "ready" || choice === "translation") return;
+    stopTrial();
+    busy.current = true;
+    setStage("reading");
+    setMessage("");
+    try {
+      const next = await layout.adjust(
+        approval.ticket,
+        edit,
+        true,
+        choice === "before" ? "before" : undefined,
+      );
+      setApproval(next);
+      setChoice(next.restoredBefore ? "before" : "best");
+      if (base) setPrevious({ before: base, after: chooseReview(next, next.restoredBefore ? "before" : "best") });
+      highlight("");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "未能调整，请重新读取");
+    } finally {
+      busy.current = false;
+      setStage(Date.now() >= approval.expires ? "expired" : "ready");
+    }
+  }
+
+  async function advise() {
+    if (!base || busy.current || agentJob.current || stage !== "ready" || choice === "translation") {
+      return;
+    }
+    if (isDemo && demoBundle) {
+      setAgent({ source: base, report: demoBundle.agentReport, show: true });
+      setHover(undefined);
+      return;
+    }
+    if (!approval?.ticket) return;
+    const job: TrialJob = { autoShow: true, ticket: approval.ticket };
+    agentJob.current = job;
+    setAgent({ source: base });
+    setMessage("");
+    setHover(undefined);
+    try {
+      const start = await layout.startAgent(
+        approval.ticket,
+        choice === "before" ? "before" : undefined,
+        agentLocks,
+      );
+      job.id = start.job;
+      setApproval(current => current?.ticket === job.ticket ? { ...current, expires: start.expires } : current);
+      if (agentJob.current !== job) {
+        void layout.stopAgent(job.ticket, start.job).catch(() => {});
+        return;
+      }
+      while (agentJob.current === job) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (agentJob.current !== job) return;
+        const state = await layout.agentStatus(job.ticket, start.job);
+        if (agentJob.current !== job) return;
+        if (state.state === "running") continue;
+        if (state.state === "failed") throw Error(state.error);
+        setAgent({ source: base, report: state.report, show: job.autoShow && Boolean(state.report.proposed) });
+        break;
+      }
+    } catch (e) {
+      if (agentJob.current === job) {
+        if (job.id) void layout.stopAgent(job.ticket, job.id).catch(() => {});
+        setAgent({
+          source: base,
+          error: e instanceof Error ? e.message : "试排失败，保留原案",
+        });
+      }
+    } finally {
+      if (agentJob.current === job) agentJob.current = null;
+    }
+  }
+
+  async function confirm() {
+    if (
+      isDemo ||
+      trial ||
+      panel !== "plan" ||
+      busy.current ||
+      stage !== "ready" ||
+      !approval?.ticket ||
+      !review?.moves.length
+    ) {
+      return;
+    }
+    if (Date.now() >= approval.expires) {
+      setStage("expired");
+      return;
+    }
+    busy.current = true;
+    setStage("writing");
+    try {
+      const { count } = await layout.confirm(
+        approval.ticket,
+        approval.translation ? choice : undefined,
+      );
+      if (count !== review.moves.length) {
+        throw Error("回执数量不符，请检查画布，不要重试。");
+      }
+      setStage("done");
+    } catch (e) {
+      setStage("error");
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  function close() {
+    if (busy.current) return;
+    discardLiveTicket();
+    setStage("cancelled");
+    window.close();
+  }
+
+  const info = {
+    reading: review ? "正在重算预览…" : "正在读取选区与板框…",
+    choose: "请选择嘉立创窗口",
+    writing: "请勿切页或编辑，正在写入并回读…",
+    error: message,
+    expired: "预览已过期，请重新读取。",
+    cancelled: "预览已关闭。",
+    done: `已${turns ? "摆放" : "平移"} ${review?.moves.length} 件并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 撤销。`,
+    ready:
+      message ||
+      (isDemo
+        ? demoBundle?.extras.demoLabel ?? "离线演示模式 · 仅预览交互，不写入真实板卡"
+        : panel === "scope"
+          ? `点选要靠近 ${review?.anchor.ref} 的器件，仅重算预览。已选 ${included}/24 件。`
+          : !review?.moves.length
+            ? "该方案没有可安全摆放的器件。"
+            : turns
+              ? `含 ${turns} 件旋转，不翻面。确认后请勿切页或编辑。`
+              : "仅平移，不翻面、不旋转。确认后请勿切页或编辑。"),
+  }[stage];
+
+  const statusText = routing && stage === "ready" && !isDemo
+    ? copperMessage ?? "补线预览 · 仅检查当前局部方案，不写铜、不替代官方 DRC"
+    : trial
+    ? "正在对比 Agent 建议。采纳到预览后可继续微调、撤销或确认。"
+    : review
+      ? info
+      : "仅读取当前窗口，不会自动切页";
+
+  return (
+    <div
+      ref={shell}
+      tabIndex={-1}
+      className="pcb-workbench relative z-10 flex h-dvh min-h-[420px] flex-col overflow-hidden text-fg focus:outline-none"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && e.isTrusted) close();
+      }}
+    >
+      <PcbHeader
+        pcbId={approval?.pcb}
+        stageMode={stageMode}
+        onStageMode={handleStageMode}
+        countdown={countdown}
+        windows={windows}
+        session={session}
+        loading={loading}
+        isDemo={isDemo}
+        onSelectWindow={(id) => void load(id)}
+        onReload={() => void load(session)}
+        onToggleDemo={() => {
+          if (isDemo) void load(session);
+          else enterDemoMode();
+        }}
+      />
+
+      {review && approval ? (
+        <main className="flex min-h-0 flex-1 flex-col md:flex-row">
+          <PcbCanvas
+            key={`${viewId}-${choice === "translation" ? "translation" : "pose"}-${isDemo ? "demo" : "live"}`}
+            review={review}
+            baselineReview={routing && previous?.after === review ? previous.before : trial ? base : proposal?.review}
+            active={active}
+            highlight={highlight}
+            net={net}
+            layers={layers}
+            onToggleLayer={toggleLayer}
+            copperSegments={copperSegments}
+            lockedRefs={agentLocks}
+            historyLocks={approval.historyLocks}
+            onToggleLock={!isDemo && !trial && stage === "ready" && panel === "plan" && choice !== "translation" ? toggleLock : undefined}
+            isTrialView={Boolean(trial)}
+            editor={
+              !isDemo &&
+              !trial &&
+              approval.ticket &&
+              approval.editDepth !== undefined &&
+              choice !== "translation" &&
+              stage === "ready" &&
+              panel === "plan"
+                ? {
+                    ticket: approval.ticket,
+                    depth: approval.editDepth,
+                    prior: choice === "before" ? "before" : undefined,
+                    stage: (edit) => void adjust(edit),
+                    beginDrag: () => {
+                      if (agentJob.current) agentJob.current.autoShow = false;
+                    },
+                    show: (candidate) =>
+                      setHover(candidate ? { source: review, candidate } : undefined),
+                  }
+                : undefined
+            }
+          />
+          <PcbInspector
+            approval={approval}
+            review={review}
+            details={details ?? review}
+            scope={scope}
+            links={links}
+            included={included}
+            choice={choice}
+            panel={panel}
+            active={active}
+            stage={stage}
+            isDemo={isDemo}
+            isTrialView={Boolean(trial)}
+            agentRunning={Boolean(advice && !report && !advice.error)}
+            agentReport={report}
+            selectedProposal={selected}
+            onSelectProposal={(index) => {
+              if (!advice || !trialChoices(report)[index]) return;
+              setHover(undefined);
+              setAgent({ ...advice, selected: index, show: true });
+            }}
+            agentError={advice?.error}
+            evidence={evidence}
+            constraints={constraints}
+            copperSegments={copperSegments}
+            copper={live?.data}
+            copperMessage={copperMessage}
+            onSelectChoice={(next) => {
+              if (next !== choice) setPatch(undefined);
+              setChoice(next);
+              highlight("");
+              stopTrial();
+            }}
+            onToggleRelief={() => {
+              stopTrial();
+              setChoice((prev) => (prev === "before" ? "best" : "before"));
+            }}
+            onSelectPanel={(tab) => {
+              if (tab !== "routes") setPatch(undefined);
+              setPanel(tab);
+              if (tab === "routes") setStageMode("routing");
+              else if (tab === "scope") setStageMode("rules");
+              else setStageMode("placement");
+            }}
+            onHighlight={highlight}
+            onFocusNet={focusNet}
+            onToggleOwnership={(ref, group) => void recompute({ ref, group })}
+            onClearance={(ref, edges) => void recompute({ ref, edges })}
+            onRestoreClearance={() => void recompute({ restore: true })}
+            onRunAgent={() => void advise()}
+            onToggleAgentView={() => {
+              if (!advice) return;
+              setAgent({ ...advice, show: !trial });
+            }}
+            onAcceptAgent={(edit) => void adjust(edit)}
+            onDismissAgent={stopTrial}
+          />
+        </main>
+      ) : (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <div className="glass-card greet-rise max-w-md rounded-3xl border px-7 py-8 text-center">
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-accent">
+              {loading ? <LoaderCircle size={22} className="animate-spin" /> : <Cpu size={22} />}
+            </div>
+            <h2 className="text-[15.5px] font-semibold text-fg">{info}</h2>
+            {!loading && (
+              <>
+                <p className="mt-2 text-[12.5px] leading-relaxed text-fg-muted">
+                  在嘉立创专业版 PCB 中单选一颗已放入板框的主件，或连同板外 R/C 一起框选后点「重新读取」。
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void load(session)}
+                    className="btn-press inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-[12.5px] font-medium text-primary-fg hover:bg-primary-hover"
+                  >
+                    <RefreshCw size={13} />
+                    重新读取画布
+                  </button>
+                  <button
+                    type="button"
+                    onClick={enterDemoMode}
+                    className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-accent/35 bg-accent/10 px-4 py-2 text-[12.5px] font-medium text-accent transition hover:bg-accent/20"
+                  >
+                    <FlaskConical size={13} />
+                    加载离线演示板（CODER 场景）
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      <PcbTransactionFooter
+        stage={stage}
+        statusText={statusText}
+        loading={loading}
+        isDemo={isDemo}
+        isTrialView={Boolean(trial)}
+        panel={panel}
+        movesCount={review?.moves.length ?? 0}
+        turnsCount={turns}
+        manifest={manifest}
+        onClose={close}
+        onGoToPlan={() => {
+          setPatch(undefined);
+          setPanel("plan");
+          setStageMode("placement");
+        }}
+        onConfirm={() => void confirm()}
+      />
+    </div>
+  );
+}

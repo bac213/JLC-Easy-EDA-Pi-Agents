@@ -637,6 +637,8 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
                   id: newId,
                   name: `${src.name} (clone)`,
                   cwd: src.cwd,
+                  designDomain: src.designDomain,
+                  agentRole: src.agentRole,
                   provider: src.provider,
                   modelId: src.modelId,
                   thinkingLevel: src.thinkingLevel,

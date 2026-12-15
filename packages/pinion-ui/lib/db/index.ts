@@ -56,6 +56,7 @@ async function createDb(): Promise<BunSQLiteDatabase<typeof schema>> {
           name TEXT NOT NULL DEFAULT 'New session',
           cwd TEXT NOT NULL,
           parent_session_id TEXT,
+          design_domain TEXT,
           agent_role TEXT,
           target_page TEXT,
           provider TEXT,
@@ -100,6 +101,9 @@ async function createDb(): Promise<BunSQLiteDatabase<typeof schema>> {
     }
     if (!columns.has("parent_session_id")) {
       sqlite.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT");
+    }
+    if (!columns.has("design_domain")) {
+      sqlite.exec("ALTER TABLE sessions ADD COLUMN design_domain TEXT");
     }
     if (!columns.has("agent_role")) {
       sqlite.exec("ALTER TABLE sessions ADD COLUMN agent_role TEXT");

@@ -365,12 +365,59 @@ export function sessionProcessStates(
 
 export type AgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
 
+export type DesignDomain = "sch" | "pcb";
+
+export type PcbSessionRole =
+  | "pcb_orchestrator"
+  | "pcb_layout"
+  | "pcb_route"
+  | "pcb_review";
+
+export type SessionRole = AgentRole | PcbSessionRole;
+
+export const PCB_SESSION_ROLES: readonly PcbSessionRole[] = [
+  "pcb_orchestrator",
+  "pcb_layout",
+  "pcb_route",
+  "pcb_review",
+];
+
+export function isPcbSessionRole(raw?: string | null): raw is PcbSessionRole {
+  return (
+    typeof raw === "string" &&
+    (PCB_SESSION_ROLES as readonly string[]).includes(raw.trim().toLowerCase())
+  );
+}
+
+export function normalizeDesignDomain(raw?: string | null): DesignDomain | null {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "pcb" || v === "sch") return v;
+  return null;
+}
+
+/**
+ * Resolve which design domain a session belongs to.
+ * Legacy sessions without `designDomain` default to `"sch"` unless they carry
+ * a `pcb_*` role, so existing projects remain 100% lossless on upgrade.
+ */
+export function inferSessionDomain(
+  session: Pick<SessionRecord, "designDomain" | "agentRole">,
+): DesignDomain {
+  const explicit = normalizeDesignDomain(session.designDomain);
+  if (explicit) return explicit;
+  if (typeof session.agentRole === "string" && session.agentRole.trim().toLowerCase().startsWith("pcb")) {
+    return "pcb";
+  }
+  return "sch";
+}
+
 export interface SessionRecord {
   id: string;
   name: string;
   cwd: string;
   parentSessionId?: string | null;
-  agentRole?: AgentRole | string | null;
+  designDomain?: DesignDomain | string | null;
+  agentRole?: SessionRole | string | null;
   targetPage?: string | null;
   provider: string | null;
   modelId: string | null;
@@ -392,7 +439,8 @@ export interface CreateSessionInput {
   name?: string;
   cwd?: string;
   parentSessionId?: string | null;
-  agentRole?: AgentRole | null;
+  designDomain?: DesignDomain | null;
+  agentRole?: SessionRole | null;
   targetPage?: string | null;
   provider?: string;
   model?: string;

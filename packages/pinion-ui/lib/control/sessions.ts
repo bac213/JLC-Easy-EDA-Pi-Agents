@@ -35,7 +35,13 @@ import type {
   SessionStatsSnapshot,
   Unsubscribe,
 } from "./types";
-import { UI_CTX, messagePreview } from "./types";
+import {
+  UI_CTX,
+  inferSessionDomain,
+  isPcbSessionRole,
+  messagePreview,
+  normalizeDesignDomain,
+} from "./types";
 
 export interface SessionService extends RuntimeOps {
   list(): Promise<{ sessions: SessionListItem[] }>;
@@ -143,13 +149,36 @@ export function createSessionService(
       const id = nanoid(12);
       const name = input.name?.trim() || "New session";
       const parentSessionId = input.parentSessionId?.trim() || null;
-      const agentRole = normalizeAgentRole(
-        input.agentRole?.trim() || (parentSessionId ? "selection" : "orchestrator"),
-      );
+      const parentRow = parentSessionId
+        ? db
+            .select({
+              designDomain: sessionsTable.designDomain,
+              agentRole: sessionsTable.agentRole,
+            })
+            .from(sessionsTable)
+            .where(eq(sessionsTable.id, parentSessionId))
+            .get()
+        : undefined;
+      const rawRole = input.agentRole?.trim().toLowerCase() || "";
+      const designDomain =
+        normalizeDesignDomain(input.designDomain) ??
+        (parentRow ? inferSessionDomain(parentRow) : null) ??
+        (isPcbSessionRole(rawRole) ? "pcb" : "sch");
+      const storedRole =
+        designDomain === "pcb"
+          ? isPcbSessionRole(rawRole)
+            ? rawRole
+            : rawRole === "general"
+              ? "general"
+              : parentSessionId
+                ? "pcb_layout"
+                : "pcb_orchestrator"
+          : normalizeAgentRole(rawRole || (parentSessionId ? "selection" : "orchestrator"));
+      const runtimeRole = normalizeAgentRole(storedRole);
       const targetPage = input.targetPage?.trim() || null;
       const resolvedModel = resolveSessionModelForRole(
         db,
-        agentRole,
+        runtimeRole,
         {
           provider: input.provider,
           model: input.model,
@@ -163,7 +192,8 @@ export function createSessionService(
           name,
           cwd,
           parentSessionId,
-          agentRole,
+          designDomain,
+          agentRole: storedRole,
           targetPage,
           provider: resolvedModel.provider,
           modelId: resolvedModel.modelId,

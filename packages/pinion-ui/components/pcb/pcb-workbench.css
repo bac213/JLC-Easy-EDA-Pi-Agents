@@ -1,0 +1,159 @@
+/*
+ * Semantic PCB Workbench visual tokens & canvas rules.
+ *
+ * Scoped to `.pcb-workbench` (outside `:root` / `[data-theme="light"]` in
+ * `app/globals.css`) so Pinion's `THEME_TOKEN_NAMES` 1:1 contract stays untouched
+ * while both Dark Obsidian and Light Ceramic themes render crisp EDA layers.
+ */
+
+.pcb-workbench {
+  --pcb-grid-dot: color-mix(in srgb, var(--pinion-line-strong) 72%, transparent);
+  --pcb-anchor: var(--pinion-code-title);
+  --pcb-part: var(--pinion-success);
+  --pcb-part-locked: var(--pinion-accent);
+  --pcb-copper-top: #f97316;
+  --pcb-copper-bottom: #38bdf8;
+  --pcb-copper-existing: color-mix(in srgb, var(--pinion-fg-subtle) 62%, transparent);
+  --pcb-guide-local: var(--pinion-warning);
+  --pcb-guide-exit: var(--pinion-info);
+  --pcb-unresolved: var(--pinion-danger);
+  --pcb-ghost: var(--pinion-fg-faint);
+  --pcb-obstacle-fill: color-mix(in srgb, var(--pinion-fg-muted) 22%, transparent);
+  --pcb-obstacle-stroke: var(--pinion-fg-subtle);
+}
+
+html[data-theme="light"] .pcb-workbench {
+  --pcb-grid-dot: color-mix(in srgb, var(--pinion-line-strong) 82%, transparent);
+  --pcb-copper-top: #ea580c;
+  --pcb-copper-bottom: #0284c7;
+  --pcb-copper-existing: color-mix(in srgb, var(--pinion-fg-muted) 50%, transparent);
+  --pcb-obstacle-fill: color-mix(in srgb, var(--pinion-fg-muted) 16%, transparent);
+}
+
+.pcb-canvas-surface {
+  background:
+    radial-gradient(var(--pcb-grid-dot) 0.9px, transparent 1px) 0 0 / 18px 18px,
+    var(--pinion-code-bg);
+}
+
+.pcb-canvas-svg {
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+
+.pcb-canvas-svg:active {
+  cursor: grabbing;
+}
+
+.pcb-canvas-svg [data-part] {
+  cursor: move;
+}
+
+.pcb-canvas-svg text {
+  fill: currentColor;
+  stroke: var(--pinion-code-bg);
+  pointer-events: none;
+  font-family: var(--font-mono);
+}
+
+.pcb-anchor {
+  color: var(--pcb-anchor);
+}
+
+.pcb-part {
+  color: var(--pcb-part);
+}
+
+.pcb-part-locked {
+  color: var(--pcb-part-locked);
+}
+
+.pcb-frame {
+  stroke: currentColor;
+  stroke-width: 1.5;
+  fill: currentColor;
+  fill-opacity: 0.12;
+}
+
+.pcb-pad {
+  fill: currentColor;
+  fill-opacity: 0.56;
+}
+
+.pcb-occupancy {
+  stroke: var(--pinion-fg-muted);
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+  fill: none;
+  pointer-events: none;
+}
+
+.pcb-pad-net {
+  fill: var(--pinion-fg);
+  stroke: var(--pinion-code-bg);
+  stroke-width: 0.14em;
+  paint-order: stroke;
+  font-weight: 600;
+}
+
+.pcb-copper-proposed-top {
+  stroke: var(--pcb-copper-top);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.pcb-copper-proposed-bottom {
+  stroke: var(--pcb-copper-bottom);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.pcb-copper-existing {
+  stroke: var(--pcb-copper-existing);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.pcb-copper-unsupported {
+  stroke: var(--pcb-unresolved);
+  stroke-dasharray: 4 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.pcb-ghost-box {
+  stroke: var(--pcb-ghost);
+  stroke-dasharray: 4 4;
+  fill: none;
+  pointer-events: none;
+}
+
+.pcb-legend-dot-anchor {
+  background: var(--pcb-anchor);
+}
+
+.pcb-legend-dot-part {
+  background: var(--pcb-part);
+}
+
+.pcb-legend-dot-copper {
+  background: var(--pcb-copper-top);
+}
+
+.pcb-legend-dot-guide {
+  background: var(--pcb-guide-local);
+}
+
+.pcb-legend-dot-exit {
+  background: var(--pcb-guide-exit);
+}
+
+.pcb-legend-dot-danger {
+  background: var(--pcb-unresolved);
+}

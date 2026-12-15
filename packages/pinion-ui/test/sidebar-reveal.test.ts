@@ -268,4 +268,70 @@ describe("Sidebar session tree", () => {
       await second.dispose();
     }
   });
+
+  test("splits each project into SCH and PCB categories and passes the chosen domain on new session", async () => {
+    const pcbSession = session({
+      id: "pcb1",
+      name: "CODER 外围布局",
+      cwd: "/work/a",
+      designDomain: "pcb",
+      agentRole: "pcb_layout",
+      updatedAt: 300,
+    });
+    const createdCalls: Array<{ cwd: string; domain?: string }> = [];
+    const win = installDom();
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const { createRoot } = await loadReactDom();
+    const { Sidebar } = await import("@/components/Sidebar");
+    let root: Root | null = null;
+    try {
+      await act(async () => {
+        root = createRoot(container as unknown as Element);
+        root.render(
+          createElement(Sidebar, {
+            sessions: [...SESSIONS, pcbSession],
+            projects: PROJECTS,
+            activeId: "pcb1",
+            open: true,
+            onClose: () => {},
+            onSelect: () => {},
+            onNew: () => {},
+            onNewInProject: (cwd, domain) => createdCalls.push({ cwd, domain }),
+            onNewSubSession: () => {},
+            onDelete: () => {},
+            onPinProject: async () => null,
+            onUnpinProject: () => {},
+          }),
+        );
+      });
+
+      const schBox = container.querySelector('[data-domain="sch"][data-project="/work/a"]');
+      const pcbBox = container.querySelector('[data-domain="pcb"][data-project="/work/a"]');
+      expect(schBox).not.toBeNull();
+      expect(pcbBox).not.toBeNull();
+      expect(schBox?.textContent).toContain("先做电源模块");
+      expect(schBox?.textContent).not.toContain("CODER 外围布局");
+      expect(pcbBox?.textContent).toContain("CODER 外围布局");
+
+      const pcbAddBtn = Array.from(pcbBox?.querySelectorAll("button") ?? []).find((b) =>
+        (b.getAttribute("title") || "").includes("PCB"),
+      );
+      expect(pcbAddBtn).toBeDefined();
+      await act(async () => {
+        pcbAddBtn!.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+      });
+      expect(createdCalls).toEqual([{ cwd: "/work/a", domain: "pcb" }]);
+    } finally {
+      await act(async () => {
+        root?.unmount();
+      });
+      try {
+        await win.happyDOM.close();
+      } catch {
+        /* ignore */
+      }
+      clearDomGlobals();
+    }
+  });
 });

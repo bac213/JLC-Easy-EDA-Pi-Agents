@@ -7,12 +7,15 @@ import {
   SIDEBAR_PREFS_KEY,
   buildSessionTree,
   childRoleCounts,
+  domainKey,
   emptySidebarPrefs,
   readSidebarPrefs,
+  revealDomain,
   revealTarget,
   sessionTitle,
   sortProjectGroups,
   splitEmptyGroups,
+  splitProjectDomains,
   writeSidebarPrefs,
   type ProjectGroup,
 } from "@/lib/sidebar-tree";
@@ -209,5 +212,34 @@ describe("sidebar prefs", () => {
     };
     expect(readSidebarPrefs(throwing)).toEqual(emptySidebarPrefs());
     expect(() => writeSidebarPrefs(throwing, emptySidebarPrefs())).not.toThrow();
+  });
+
+  test("round-trips optional domain fold preferences", () => {
+    const storage = fakeStorage();
+    const prefs = {
+      ...emptySidebarPrefs(),
+      collapsedDomains: [domainKey("/work/a", "sch")],
+      expandedDomains: [domainKey("/work/a", "pcb")],
+    };
+    writeSidebarPrefs(storage, prefs);
+    expect(readSidebarPrefs(storage)).toEqual(prefs);
+  });
+});
+
+describe("SCH / PCB project domain partitioning", () => {
+  test("groups legacy sessions under SCH, PCB sessions under PCB, and keeps sub-sessions with their parent", () => {
+    const schRoot = session({ id: "s1", agentRole: "orchestrator" });
+    const schChild = session({ id: "s2", parentSessionId: "s1", agentRole: "script" });
+    const pcbRoot = session({ id: "p1", designDomain: "pcb", agentRole: "pcb_layout" });
+    const pcbChild = session({ id: "p2", parentSessionId: "p1", agentRole: "general" });
+    const roleOnlyPcb = session({ id: "p3", agentRole: "pcb_route" });
+
+    const buckets = splitProjectDomains([schRoot, schChild, pcbRoot, pcbChild, roleOnlyPcb]);
+    expect(buckets.sch.map((s) => s.id)).toEqual(["s1", "s2"]);
+    expect(buckets.pcb.map((s) => s.id)).toEqual(["p1", "p2", "p3"]);
+
+    expect(revealDomain([schRoot, schChild, pcbRoot, pcbChild], "s2")).toBe("sch");
+    expect(revealDomain([schRoot, schChild, pcbRoot, pcbChild], "p2")).toBe("pcb");
+    expect(revealDomain([schRoot], null)).toBeNull();
   });
 });

@@ -127,4 +127,92 @@ describe("NewSessionModal name", () => {
       root?.unmount();
     });
   });
+
+  test("switches between SCH and PCB domains, updates default role name, and submits designDomain", async () => {
+    clearDomGlobals();
+    const win = installDom();
+    activeWin = win;
+    const doc = win.document as unknown as Document;
+    const posted: unknown[] = [];
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      if (String(url).includes("/api/sessions")) {
+        posted.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({ ok: true, data: { session: { id: "pcb-s1" } } }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, data: { roleModels: {} } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const createdIds: string[] = [];
+
+    let root: ReturnType<typeof createRoot> | null = null;
+    const reactDom = await loadReactDom();
+    await act(async () => {
+      root = reactDom.createRoot(container as unknown as Element);
+      root.render(
+        createElement(NewSessionModal, {
+          defaultCwd: "E:/rwkk",
+          workspaceName: "CODER主板",
+          onClose: () => {},
+          onCreated: (id) => createdIds.push(id),
+        }),
+      );
+    });
+
+    const nameInput = () => doc.querySelector("#new-session-name") as HTMLInputElement;
+    expect(nameInput().value).toBe("编排-CODER主板");
+
+    // Switch domain to PCB
+    await act(async () => {
+      const pcbBtn = Array.from(
+        doc.querySelectorAll<HTMLButtonElement>('[data-testid="domain-switcher"] button'),
+      ).find((b) => (b.textContent ?? "").includes("PCB"));
+      pcbBtn?.click();
+    });
+    expect(nameInput().value).toBe("PCB 编排-CODER主板");
+
+    // Pick PCB Layout role
+    await act(async () => {
+      const trigger = Array.from(doc.querySelectorAll("button")).find(
+        (b) => b.getAttribute("aria-expanded") !== null,
+      );
+      trigger?.click();
+    });
+    await act(async () => {
+      const option = Array.from(doc.querySelectorAll("button")).find((b) =>
+        (b.textContent ?? "").startsWith("PCB 布局"),
+      );
+      option?.click();
+    });
+    expect(nameInput().value).toBe("PCB 布局-CODER主板");
+
+    // Submit and verify payload carries designDomain: "pcb"
+    await act(async () => {
+      const submitBtn = Array.from(doc.querySelectorAll("button")).find((b) =>
+        (b.textContent ?? "").includes("启动会话"),
+      );
+      submitBtn?.click();
+    });
+    expect(createdIds).toEqual(["pcb-s1"]);
+    expect(posted).toEqual([
+      {
+        name: "PCB 布局-CODER主板",
+        cwd: "E:/rwkk",
+        parentSessionId: null,
+        designDomain: "pcb",
+        agentRole: "pcb_layout",
+      },
+    ]);
+
+    await act(async () => {
+      root?.unmount();
+    });
+  });
 });

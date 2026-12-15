@@ -1,0 +1,217 @@
+"use client";
+
+import { AlertCircle, CheckCircle2, Layers, Route } from "lucide-react";
+import { editWarnings, routeSummary, type Review } from "@/lib/eda/pcb-layout";
+import type { PcbCopperPreview, PcbCopperSegment } from "@/lib/eda/pcb-workbench";
+import { cn } from "@/lib/utils";
+
+export function PcbRoutesCopperTab({
+  details,
+  isHoverPreview,
+  copperSegments,
+  copper,
+  copperMessage,
+  onFocusNet,
+}: {
+  details: Review;
+  isHoverPreview: boolean;
+  copperSegments: PcbCopperSegment[];
+  copper?: PcbCopperPreview;
+  copperMessage?: string;
+  onFocusNet: (net: string) => void;
+}) {
+  const warnings = editWarnings(details);
+  const proposed = copperSegments.filter((s) => s.status === "proposed");
+  const preserved = copperSegments.filter((s) => s.status === "preserved");
+  const unsupported = copperSegments.filter((s) => s.status === "unsupported");
+  const legs = proposed.flatMap(s => s.points.slice(1).map((p, i) =>
+    Math.hypot(p.xNm - s.points[i].xNm, p.yNm - s.points[i].yNm) / 1e6));
+
+  return (
+    <div className="flex flex-col divide-y divide-line" onMouseLeave={() => onFocusNet("")}>
+      {/* Section A: M3e-2m / M4a Route Guides (reference only) */}
+      <div>
+        <div className="sticky top-0 z-10 flex items-center justify-between bg-raised/90 px-4 py-1.5 text-[11px] font-medium text-fg-muted backdrop-blur-sm">
+          <span className="inline-flex items-center gap-1.5">
+            <Route size={12} className="text-warning" />
+            规划引线（仅预估，不写铜）
+          </span>
+          {details.routes && (
+            <span className="font-mono text-[10.5px] text-fg-secondary">
+              {routeSummary(details.routes)}
+            </span>
+          )}
+        </div>
+
+        <div className="px-4 py-2.5 text-[12px]">
+          <div className="font-medium text-fg">
+            {isHoverPreview && "试放 · "}
+            {details.routes
+              ? routeSummary(details.routes)
+              : details.access
+                ? `直连遮挡 ${details.access.blocked.length} · 飞线交叉 ${details.access.crossings}`
+                : "暂无引线评估"}
+          </div>
+          {details.routes && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] text-fg-muted">
+              <span className="inline-flex items-center gap-1">
+                <span className="pcb-legend-dot-guide inline-block h-2 w-2 rounded-full" />
+                黄色接焊盘
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="pcb-legend-dot-exit inline-block h-2 w-2 rounded-full" />
+                蓝色至外缘
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="pcb-legend-dot-danger inline-block h-2 w-2 rounded-full" />
+                红圈待复核
+              </span>
+            </div>
+          )}
+          {warnings && (
+            <p className="mt-2 rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-warning">
+              {warnings}
+            </p>
+          )}
+          {details.access && (
+            <div className="mt-2 font-mono text-[11px] text-fg-subtle">
+              直线估计 · 遮挡 {details.access.blocked.length} · 交叉 {details.access.crossings} · 受阻邻脚{" "}
+              {details.access.affected.length}
+            </div>
+          )}
+        </div>
+
+        {details.routes && details.routes.length > 0 && (
+          <div className="divide-y divide-line/60 border-t border-line/60">
+            {details.routes.map((r, i) => (
+              <div
+                key={i}
+                onMouseEnter={() => onFocusNet(r.net)}
+                className="flex items-center justify-between gap-2 px-4 py-2 text-[12px] transition hover:bg-raised/60"
+              >
+                <div className="min-w-0">
+                  <div className="truncate font-mono text-fg">
+                    {r.ref}.{r.pin} · {r.net}
+                  </div>
+                  {r.reason && <div className="text-[11px] text-danger-soft">{r.reason}</div>}
+                </div>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium",
+                    r.reason
+                      ? "border-danger/35 bg-danger/12 text-danger"
+                      : r.kind === "exit"
+                        ? "border-info/35 bg-info/12 text-info"
+                        : "border-warning/35 bg-warning/12 text-warning",
+                  )}
+                >
+                  {r.reason ? "待复核" : r.kind === "exit" ? "外引" : "局部"}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="order-first">
+        <div className="sticky top-0 z-10 flex items-center justify-between bg-raised/95 px-4 py-1.5 text-[11px] font-medium text-fg-muted">
+          <span className="inline-flex items-center gap-1.5">
+            <Layers size={12} className="text-success" />
+            同层补线 · 只读
+          </span>
+          <span className="font-mono text-[10px] text-fg-subtle">
+            拟增 {proposed.length} · 保留 {preserved.length} · 待处理 {unsupported.length}
+          </span>
+        </div>
+
+        {copper && (
+          <div className="space-y-1 border-b border-line px-4 py-2.5 text-[11.5px] leading-relaxed text-fg-muted">
+            <p className="font-mono text-fg">
+              {legs.length} 条线段 · {legs.reduce((a,b) => a+b, 0).toFixed(2)} mm · 不写板
+            </p>
+            <p className="font-mono text-fg">工程规则 · mm　线宽 {copper.widthMm}　板边 {copper.edgeMm}</p>
+            <p className="font-mono">线对焊盘 ≥ {copper.padMm}　线对线 ≥ {copper.trackMm}</p>
+            <p>外引 {copper.exits}（未解 {copper.unresolvedExits}）仅预留，不计入连通。地回流、换层和整网 DRC 未验证。</p>
+            <p>粗线为拟增铜；关闭「拟增铜」可对比黄色引线。虚影为上一步拟放位置。</p>
+          </div>
+        )}
+        {copperSegments.length === 0 ? (
+          <p role="status" className="px-4 py-3 text-[11.5px] leading-relaxed text-fg-muted">
+            {copperMessage || "没有可核对的同层局部连接。"}
+          </p>
+        ) : (
+          <div className="divide-y divide-line/60">
+            {[...unsupported, ...proposed, ...preserved].map((seg) => (
+              <div
+                key={seg.id}
+                onMouseEnter={() => onFocusNet(seg.net)}
+                className="px-4 py-2.5 text-[12px] transition hover:bg-raised/55"
+              >
+                <div className="flex items-center gap-1.5">
+                  {seg.status === "unsupported" ? (
+                    <AlertCircle size={12} className="shrink-0 text-danger" />
+                  ) : (
+                    <CheckCircle2
+                      size={12}
+                      className={cn(
+                        "shrink-0",
+                        seg.status === "proposed" ? "text-warning" : "text-fg-muted",
+                      )}
+                    />
+                  )}
+                  <span className="font-mono font-semibold text-fg">{seg.net}</span>
+                  <span className="rounded bg-app/70 px-1.5 py-px font-mono text-[10px] text-fg-muted">
+                    {seg.layer === "top" ? "Top" : "Bot"} · {seg.widthMm} mm
+                  </span>
+                  <span
+                    className={cn(
+                      "ml-auto shrink-0 rounded-md border px-1.5 py-px text-[10px] font-medium",
+                      seg.status === "proposed"
+                        ? "border-warning/35 bg-warning/12 text-warning"
+                        : seg.status === "preserved"
+                          ? "border-line bg-raised text-fg-muted"
+                          : "border-danger/35 bg-danger/12 text-danger",
+                    )}
+                  >
+                    {seg.status === "proposed"
+                      ? "拟新增铜"
+                      : seg.status === "preserved"
+                        ? "保留已有铜"
+                        : "待处理"}
+                  </span>
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-fg-subtle">
+                  {seg.status === "preserved" ? "原线保留，不拆改、不计入新连通" :
+                    `${seg.fromRef}.${seg.fromPin} → ${seg.toRef ? seg.toRef+"."+seg.toPin : "待定"}`}
+                </div>
+                {seg.status !== "preserved" && <div className="mt-1.5 flex flex-wrap gap-1 text-[10px]">
+                  <CheckChip ok={seg.checks.sameLayer} label="同层" />
+                  <CheckChip ok={seg.checks.clearanceOk} label="间距" />
+                  <CheckChip ok={seg.checks.boardEdgeOk} label="板边" />
+                  <CheckChip ok={seg.checks.connected} label="预览连通" />
+                </div>}
+                {seg.reason && <p className="mt-1 text-[11px] text-danger-soft">{seg.reason}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CheckChip({ ok, label }: { ok: boolean; label: string }) {
+  return (
+    <span
+      className={cn(
+        "rounded border px-1.5 py-px font-medium",
+        ok
+          ? "border-success/25 bg-success/10 text-success"
+          : "border-warning/30 bg-warning/10 text-warning",
+      )}
+    >
+      {ok ? "✓ " : "· "}
+      {label}
+    </span>
+  );
+}
