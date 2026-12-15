@@ -78,6 +78,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     source: Review; data?: PcbCopperPreview; error?: string;
   }>();
   const [chatProposals, setChatProposals] = useState<ChatPcbProposalItem[]>([]);
+  const [combinedReceipt, setCombinedReceipt] = useState<{ count: number; addedTracks: number } | null>(null);
 
   const shell = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
@@ -155,12 +156,13 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         approval,
         review,
         copperSegments,
+        copperDigest: live?.data?.copperDigest,
         stage,
         trial: Boolean(trial),
         isDemo,
         routing,
       }),
-    [approval, review, copperSegments, stage, trial, isDemo, routing],
+    [approval, review, copperSegments, live, stage, trial, isDemo, routing],
   );
 
   function stopTrial() {
@@ -543,6 +545,45 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       if (count !== review.moves.length) {
         throw Error("回执数量不符，请检查画布，不要重试。");
       }
+      setCombinedReceipt(null);
+      setStage("done");
+    } catch (e) {
+      setStage("error");
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  async function confirmCombined() {
+    const copperDigest = live?.data?.copperDigest;
+    if (
+      isDemo ||
+      trial ||
+      busy.current ||
+      stage !== "ready" ||
+      !approval?.ticket ||
+      !review?.moves.length ||
+      !copperDigest
+    ) {
+      return;
+    }
+    if (Date.now() >= approval.expires) {
+      setStage("expired");
+      return;
+    }
+    busy.current = true;
+    setStage("writing");
+    try {
+      const res = await layout.confirmCombined(
+        approval.ticket,
+        choice,
+        copperDigest,
+      );
+      if (res.count !== review.moves.length) {
+        throw Error("组合回执摆件数量不符，请检查画布，不要重试。");
+      }
+      setCombinedReceipt({ count: res.count, addedTracks: res.addedTracks });
       setStage("done");
     } catch (e) {
       setStage("error");
@@ -566,7 +607,9 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     error: message,
     expired: "预览已过期，请重新读取。",
     cancelled: "预览已关闭。",
-    done: `已${turns ? "摆放" : "平移"} ${review?.moves.length} 件并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 撤销。`,
+    done: combinedReceipt
+      ? `已原子写入 ${combinedReceipt.count} 件摆件 + ${combinedReceipt.addedTracks} 段同层铜线并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 整组撤销。`
+      : `已${turns ? "摆放" : "平移"} ${review?.moves.length} 件并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 撤销。`,
     ready:
       message ||
       (isDemo
@@ -818,6 +861,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
           setStageMode("placement");
         }}
         onConfirm={() => void confirm()}
+        onConfirmCombined={() => void confirmCombined()}
       />
     </div>
   );

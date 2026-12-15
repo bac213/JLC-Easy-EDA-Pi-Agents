@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PcbChatToolCard, isPcbToolName } from "@/components/pcb/PcbChatToolCard";
-import { deriveConstraints } from "@/lib/eda/pcb-workbench";
+import { PcbTransactionFooter } from "@/components/pcb/PcbTransactionFooter";
+import { buildTransactionManifest, deriveConstraints } from "@/lib/eda/pcb-workbench";
 import { createOfflinePcbDemoBundle } from "@/lib/eda/pcb-demo-fixture";
+import { POST as postLayout } from "@/app/api/eda/pcb/layout/route";
 import { GET as getConstraints, POST as postConstraints } from "@/app/api/eda/pcb/constraints/route";
 import { GET as getProposals, POST as postProposals } from "@/app/api/eda/pcb/proposals/route";
 
@@ -115,5 +117,53 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     });
     expect((await postConstraints(crossOriginPost)).status).toBe(403);
     expect((await postProposals(crossOriginPost)).status).toBe(403);
+  });
+
+  test("M4c transaction footer renders split placement-only vs combined placement+copper confirmation when copperDigest is verified", async () => {
+    const { approval, extras } = createOfflinePcbDemoBundle();
+    const manifest = buildTransactionManifest({
+      approval: { ...approval, ticket: "live-ticket" },
+      review: approval.review,
+      copperSegments: extras.copperSegments,
+      copperDigest: "a".repeat(64),
+      stage: "ready",
+      trial: false,
+      isDemo: false,
+      routing: true,
+    });
+    expect(manifest.combinedWriteAllowed).toBe(true);
+    expect(manifest.combinedCopperCount).toBeGreaterThan(0);
+
+    const html = renderToStaticMarkup(
+      createElement(PcbTransactionFooter, {
+        stage: "ready",
+        statusText: "已核验同层铜线",
+        loading: false,
+        isDemo: false,
+        isTrialView: false,
+        panel: "routes",
+        movesCount: approval.review.moves.length,
+        turnsCount: 0,
+        manifest,
+        onClose: () => {},
+        onGoToPlan: () => {},
+        onConfirm: () => {},
+        onConfirmCombined: () => {},
+      }),
+    );
+    expect(html).toContain("仅确认摆件");
+    expect(html).toContain(`确认摆件 + ${manifest.combinedCopperCount} 条同层铜线`);
+
+    // Invalid confirmCombined payload rejected before reaching daemon
+    const badReq = new Request("http://127.0.0.1:49630/api/eda/pcb/layout", {
+      method: "POST",
+      headers: {
+        host: "127.0.0.1:49630",
+        origin: "http://127.0.0.1:49630",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ action: "confirmCombined", ticket: "t1", choice: "best", copperDigest: "short" }),
+    });
+    expect((await postLayout(badReq)).status).toBe(400);
   });
 });

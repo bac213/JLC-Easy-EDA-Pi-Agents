@@ -338,6 +338,13 @@ export class PinionClient {
         this.pcbAction<{state:"running"}|{state:"done";report:AgentReport}|{state:"failed";error:string}>({action:"agentStatus",ticket,job}),
       stopAgent: (ticket:string,job:string) => this.pcbAction<{stopped:true}>({action:"agentStop",ticket,job}),
       confirm: (ticket: string, choice?: Choice) => this.pcbAction<{ count: number }>({ action: "confirm", ticket, choice }),
+      confirmCombined: (ticket: string, choice: Choice, copperDigest: string) =>
+        this.pcbAction<{ count: number; addedTracks: number; proposedSegments: number }>({
+          action: "confirmCombined",
+          ticket,
+          choice,
+          copperDigest,
+        }),
       cancel: (ticket: string) => this.pcbAction<{ cancelled: boolean }>({ action: "cancel", ticket }),
     },
     eprj3: {

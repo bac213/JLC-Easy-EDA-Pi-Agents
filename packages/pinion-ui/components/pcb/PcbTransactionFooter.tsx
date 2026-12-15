@@ -25,6 +25,7 @@ export function PcbTransactionFooter({
   onClose,
   onGoToPlan,
   onConfirm,
+  onConfirmCombined,
 }: {
   stage: string;
   statusText: string;
@@ -38,8 +39,10 @@ export function PcbTransactionFooter({
   onClose: () => void;
   onGoToPlan: () => void;
   onConfirm: () => void;
+  onConfirmCombined?: () => void;
 }) {
   const [manifestOpen, setManifestOpen] = useState(false);
+  const displayCopperCount = manifest.combinedCopperCount || manifest.addedCopperCount;
 
   return (
     <footer className="glass-chrome relative z-20 shrink-0 border-t px-4 py-2.5">
@@ -49,17 +52,21 @@ export function PcbTransactionFooter({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-semibold text-fg">
               <ClipboardList size={13.5} className="text-accent" />
-              事务变更清单（M4c 预留核验位）
+              事务变更清单（M4c 分项核验）
             </span>
             <span
               className={cn(
                 "rounded-md border px-2 py-0.5 text-[10.5px] font-medium",
-                manifest.writeAllowed
+                manifest.writeAllowed || manifest.combinedWriteAllowed
                   ? "border-success/35 bg-success/12 text-success"
                   : "border-warning/35 bg-warning/12 text-warning",
               )}
             >
-              {manifest.writeAllowed ? "允许受控写入" : "写保护中"}
+              {manifest.combinedWriteAllowed
+                ? "允许摆件+同层铜线原子写入"
+                : manifest.writeAllowed
+                  ? "允许纯摆件写入"
+                  : "写保护中"}
             </span>
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2 font-mono text-[11.5px] tabular-nums sm:grid-cols-4">
@@ -71,7 +78,7 @@ export function PcbTransactionFooter({
             </div>
             <div className="rounded-lg border border-line bg-app/70 px-2.5 py-1.5">
               <div className="font-sans text-[10px] text-fg-subtle">拟新增铜线</div>
-              <div className="mt-0.5 text-fg">{manifest.addedCopperCount} 条</div>
+              <div className="mt-0.5 text-fg">{displayCopperCount} 条</div>
             </div>
             <div className="rounded-lg border border-line bg-app/70 px-2.5 py-1.5">
               <div className="font-sans text-[10px] text-fg-subtle">保留已有铜</div>
@@ -128,7 +135,7 @@ export function PcbTransactionFooter({
         >
           <ClipboardList size={12.5} />
           <span className="font-mono tabular-nums">
-            变更清单 · {manifest.moveCount}件/{manifest.addedCopperCount}铜
+            变更清单 · {manifest.moveCount}件/{displayCopperCount}铜
           </span>
           <ChevronUp
             size={12}
@@ -145,7 +152,28 @@ export function PcbTransactionFooter({
           {stage === "ready" ? "取消" : "关闭"}
         </button>
 
-        {stage === "ready" && panel !== "plan" && movesCount > 0 ? (
+        {stage === "ready" && panel === "routes" && manifest.combinedWriteAllowed && onConfirmCombined ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onGoToPlan}
+              className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-raised px-3.5 py-1.5 text-[12px] font-medium text-fg transition hover:bg-active"
+            >
+              仅确认摆件 ({movesCount})
+            </button>
+            <button
+              type="button"
+              title="将摆件与已核验同层铜线放入同一命令组原子写入，支持单次 Ctrl+Z 整组撤销"
+              onClick={(e) => {
+                if (e.isTrusted) onConfirmCombined();
+              }}
+              className="btn-press inline-flex items-center gap-1.5 rounded-lg bg-success px-4 py-1.5 text-[12.5px] font-semibold text-primary-fg transition hover:brightness-110"
+            >
+              <Check size={14} />
+              <span>确认摆件 + {manifest.combinedCopperCount} 条同层铜线</span>
+            </button>
+          </div>
+        ) : stage === "ready" && panel !== "plan" && movesCount > 0 ? (
           <button
             type="button"
             onClick={onGoToPlan}

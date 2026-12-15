@@ -175,6 +175,7 @@ export interface PcbCopperPreview {
   trackMm: number;
   padMm: number;
   edgeMm: number;
+  copperDigest?: string;
 }
 
 export interface PcbWorkbenchExtras {
@@ -432,6 +433,7 @@ export interface PcbTransactionManifest {
   moveCount: number;
   rotateCount: number;
   addedCopperCount: number;
+  combinedCopperCount: number;
   preservedCopperCount: number;
   unsupportedCopperCount: number;
   unresolvedGuideCount: number;
@@ -439,22 +441,25 @@ export interface PcbTransactionManifest {
   undoNote: string;
   writeAllowed: boolean;
   writeBlockReason?: string;
+  combinedWriteAllowed: boolean;
+  combinedWriteBlockReason?: string;
 }
 
 export function buildTransactionManifest(opts: {
   approval: Approval | null;
   review: Review | null | undefined;
   copperSegments?: PcbCopperSegment[];
+  copperDigest?: string;
   stage: string;
   trial: boolean;
   isDemo: boolean;
   routing?: boolean;
 }): PcbTransactionManifest {
-  const { approval, review, copperSegments = [], stage, trial, isDemo } = opts;
+  const { approval, review, copperSegments = [], copperDigest, stage, trial, isDemo } = opts;
   const moves = review?.moves ?? [];
   const moveCount = moves.length;
   const rotateCount = moves.filter((m) => m.to !== undefined).length;
-  const addedCopperCount = copperSegments.filter((s) => s.status === "proposed").length;
+  const proposedCopperCount = copperSegments.filter((s) => s.status === "proposed").length;
   const preservedCopperCount = copperSegments.filter((s) => s.status === "preserved").length;
   const unsupportedCopperCount = copperSegments.filter((s) => s.status === "unsupported").length;
   const unresolvedGuideCount = (review?.routes ?? []).filter((r: RouteGuide) => Boolean(r.reason)).length;
@@ -476,19 +481,38 @@ export function buildTransactionManifest(opts: {
     writeBlockReason = "当前状态不可提交";
   }
 
+  let combinedWriteBlockReason: string | undefined;
+  if (isDemo) {
+    combinedWriteBlockReason = "离线演示模式严格只读，不会写入铜线";
+  } else if (trial) {
+    combinedWriteBlockReason = "请先采纳当前 Agent 建议再执行 M4c 组合写入";
+  } else if (stage !== "ready") {
+    combinedWriteBlockReason = "当前状态不可组合写入";
+  } else if (!approval?.ticket || moveCount === 0) {
+    combinedWriteBlockReason = "当前预览无有效票据或无拟放器件";
+  } else if (!copperDigest || proposedCopperCount === 0) {
+    combinedWriteBlockReason = "需先通过 M4b 实板规则核验生成可写同层铜线段";
+  }
+
+  const combinedWriteAllowed = !combinedWriteBlockReason;
   return {
     moveCount,
     rotateCount,
-    addedCopperCount: isDemo ? addedCopperCount : 0,
+    addedCopperCount: isDemo ? proposedCopperCount : 0,
+    combinedCopperCount: combinedWriteAllowed ? proposedCopperCount : 0,
     preservedCopperCount,
     unsupportedCopperCount,
     unresolvedGuideCount,
     scopeNote:
-      addedCopperCount > 0 && isDemo
-        ? `演示清单：${moveCount} 件摆件 + ${addedCopperCount} 条 M4b 拟增同层铜线（只读预览）`
-        : "当前为纯摆件事务：只更新获准器件坐标与直角旋转，不写铜线、不改原理图与网表",
+      proposedCopperCount > 0 && isDemo
+        ? `演示清单：${moveCount} 件摆件 + ${proposedCopperCount} 条 M4b 拟增同层铜线（只读预览）`
+        : combinedWriteAllowed
+          ? `M4c 组合事务就绪：支持「仅确认摆件（${moveCount} 件）」或「原子写入摆件 + ${proposedCopperCount} 条已核验同层铜线」（SHA-256 摘要绑定）`
+          : "当前为纯摆件事务：只更新获准器件坐标与直角旋转，不写铜线、不改原理图与网表",
     undoNote: "确认后不自动保存，可在嘉立创 PCB 内按一次 Ctrl+Z 整组撤销",
     writeAllowed: !writeBlockReason,
     writeBlockReason,
+    combinedWriteAllowed,
+    combinedWriteBlockReason,
   };
 }

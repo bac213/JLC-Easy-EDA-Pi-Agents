@@ -6,8 +6,17 @@ import { assertCanvas, clear, contains, EDGE, expand, GAP, NM, readScene, requir
 import type { BoundsNm } from './padBounds.js';
 
 
+export type ApprovedCopperStroke = {
+  net: string;
+  layer: 1 | 2;
+  widthNm: number;
+  a: { xNm: number; yNm: number };
+  b: { xNm: number; yNm: number };
+};
+
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const near = (a: number, b: number) => Math.abs(a - b) <= 5; // nm, mil serialization rounding
+const nearTrack = (a: number, b: number) => Math.abs(a - b) <= 2540; // 0.1 mil native line rounding
 function matching(expected: BoundsNm, b: BoundsNm) {
   return near(expected.minXNm, b.minXNm) && near(expected.minYNm, b.minYNm) &&
     near(expected.maxXNm, b.maxXNm) && near(expected.maxYNm, b.maxYNm);
@@ -102,6 +111,165 @@ export async function writeCheckedGroup(eda: EDA, base: Scene, plan: Proposal) {
     try {
       await assertCanvas(eda, target);
       requireState(await doc.rollbackCommandGroup(group) === true, '未确认回滚');
+      requireState(JSON.stringify(await readScene(eda, target)) === stamp, '回滚后基线不符');
+    } catch (reason) {
+      throw new Error(`无法确认回滚，请停手检查，不要重试。${reason} / ${error}`);
+    }
+    throw new Error(`本次已整组回滚并核验。${error}`);
+  }
+}
+
+export function verifyCombinedReadback(
+  before: Scene,
+  result: Scene,
+  plan: Proposal,
+  createdIds: readonly string[],
+  strokes: readonly ApprovedCopperStroke[],
+) {
+  const { parts, silk, obstacles: baseObstacles, ...base } = before;
+  const { parts: actual, silk: ink, obstacles: nextObstacles, ...rest } = result;
+  requireState(same(base, rest) && parts.length === actual.length, '板框、选区或器件数变化');
+  const usable = expand(before.board, -EDGE);
+  const moves = new Map(plan.moves.map((m) => [m.id, m]));
+  requireState(silk.length === ink.length, '丝印数量发生变化');
+  for (const [i, a] of silk.entries()) {
+    const b = ink[i],
+      m = moves.get(a.owner);
+    requireState(
+      m
+        ? a.id === b.id &&
+          a.owner === b.owner &&
+          a.type === b.type &&
+          a.layer === b.layer &&
+          a.locked === b.locked &&
+          matching(moveBox(a.bounds, parts.find((c) => c.id === a.owner)!, m), b.bounds)
+        : same(a, b),
+      '丝印未按所属器件随动',
+    );
+  }
+  for (const [i, a] of parts.entries()) {
+    const b = actual[i],
+      m = moves.get(a.id);
+    if (!m) requireState(same(a, b), `未授权器件发生变化：${a.ref}`);
+    else {
+      requireState(moved(pose(a, m), b), `器件或焊盘未按预期平移或旋转：${a.ref}`);
+      if (plan.assembly?.length) {
+        const zone = placementBox(plan, b);
+        requireState(
+          actual.every(
+            (c) =>
+              c === b ||
+              clear(c.id === plan.anchor || moves.has(c.id) ? placementBox(plan, c) : c.bounds, zone, GAP),
+          ),
+          `回读装配留空不符：${a.ref}`,
+        );
+      }
+      requireState(
+        contains(usable, b.bounds) &&
+          actual.every((c) => c === b || clear(c.bounds, b.bounds, GAP)) &&
+          baseObstacles.every((o) => clear(o.bounds, b.bounds, GAP)),
+        `回读间距不符：${a.ref}`,
+      );
+    }
+  }
+  // Existing obstacles must stay 100% untouched; only exact newly created Line strokes may appear.
+  const createdSet = new Set(createdIds);
+  requireState(createdSet.size === strokes.length, '新增铜线图元数与方案不一致');
+  const preserved = nextObstacles.filter((o) => !createdSet.has(o.id));
+  const added = nextObstacles.filter((o) => createdSet.has(o.id));
+  requireState(same(baseObstacles, preserved), '既有铜线或障碍物发生未授权变化');
+  requireState(added.length === strokes.length, '回读新增铜线数量不符');
+  for (let i = 0; i < createdIds.length; i++) {
+    const id = createdIds[i];
+    const stroke = strokes[i];
+    const obs = added.find((o) => o.id === id);
+    requireState(
+      obs && obs.type === 'Line' && obs.net === stroke.net && obs.layer === stroke.layer,
+      `回读新增铜线网络或层别不符：${stroke.net}`,
+    );
+  }
+}
+
+/**
+ * M4c atomic combined transaction: executes placement moves AND verified
+ * same-layer copper tracks inside ONE single EasyEDA command group so a single
+ * Ctrl+Z undoes everything cleanly, with full pre- & post-commit readback.
+ */
+export async function writeCheckedCombinedGroup(
+  eda: EDA,
+  base: Scene,
+  plan: Proposal,
+  strokes: readonly ApprovedCopperStroke[],
+): Promise<{ moved: number; addedTracks: number }> {
+  const target = base.target,
+    stamp = JSON.stringify(base);
+  requireState(plan.moves.length > 0 && strokes.length > 0, '没有可写入的摆件或补线变更');
+  async function guard() {
+    requireState(same(base.selected, await selectedIds(eda)), '选区已改变');
+    await assertCanvas(eda, target);
+  }
+  await guard();
+  const doc = eda.pcb_Document;
+  let group: string | undefined,
+    committing = false;
+  try {
+    group = (await doc.beginCommandGroup('Pi · 外围摆件与同层补线'))?.groupId;
+    requireState(group, '未取得命令组');
+    for (const m of plan.moves) {
+      const part = base.parts.find((p) => p.id === m.id)!;
+      await guard();
+      const p = await checkPose(eda, part);
+      await guard();
+      const expected = pose(part, m);
+      await eda.pcb_PrimitiveComponent.modify(part.id, {
+        x: p.getState_X() + m.dxNm / NM,
+        y: p.getState_Y() + m.dyNm / NM,
+        ...(m.turn ? { rotation: expected.rotation } : {}),
+      });
+      await assertCanvas(eda, target);
+      await checkPose(eda, expected);
+    }
+    const createdIds: string[] = [];
+    for (const s of strokes) {
+      await guard();
+      const created = await eda.pcb_PrimitiveLine.create(
+        s.net,
+        s.layer,
+        s.a.xNm / NM,
+        s.a.yNm / NM,
+        s.b.xNm / NM,
+        s.b.yNm / NM,
+        s.widthNm / NM,
+        false,
+      );
+      requireState(created && typeof created.getState_PrimitiveId === 'function', `创建铜线失败：${s.net}`);
+      const id = created.getState_PrimitiveId();
+      requireState(
+        id &&
+          created.getState_Net() === s.net &&
+          created.getState_Layer() === s.layer &&
+          nearTrack(created.getState_StartX() * NM, s.a.xNm) &&
+          nearTrack(created.getState_StartY() * NM, s.a.yNm) &&
+          nearTrack(created.getState_EndX() * NM, s.b.xNm) &&
+          nearTrack(created.getState_EndY() * NM, s.b.yNm) &&
+          nearTrack(created.getState_LineWidth() * NM, s.widthNm),
+        `新增铜线几何核验不符：${s.net}`,
+      );
+      createdIds.push(id);
+    }
+    verifyCombinedReadback(base, await readScene(eda, target), plan, createdIds, strokes);
+    await guard();
+    committing = true;
+    requireState((await doc.commitCommandGroup(group)) === true, '提交回执不确定');
+    verifyCombinedReadback(base, await readScene(eda, target), plan, createdIds, strokes);
+    return { moved: plan.moves.length, addedTracks: createdIds.length };
+  } catch (error) {
+    if (committing || !group) {
+      throw new Error(`命令组状态或提交后回读不确定，请停手检查，不要重试。${error}`);
+    }
+    try {
+      await assertCanvas(eda, target);
+      requireState((await doc.rollbackCommandGroup(group)) === true, '未确认回滚');
       requireState(JSON.stringify(await readScene(eda, target)) === stamp, '回滚后基线不符');
     } catch (reason) {
       throw new Error(`无法确认回滚，请停手检查，不要重试。${reason} / ${error}`);

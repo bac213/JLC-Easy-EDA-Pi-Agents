@@ -21,6 +21,11 @@ export async function POST(req: Request) {
     !["best","translation","before"].includes(command.choice) ||
     Object.keys(command).some(k=>!["action","ticket","choice"].includes(k))))
     return Response.json({ok:false,error:"补线只接受当前预览票据和方案"},{status:400});
+  if(command?.action==="confirmCombined" && (typeof command.ticket!=="string" ||
+    !["best","translation","before"].includes(command.choice) ||
+    typeof command.copperDigest!=="string" || !/^[0-9a-f]{64}$/.test(command.copperDigest) ||
+    Object.keys(command).some(k=>!["action","ticket","choice","copperDigest"].includes(k))))
+    return Response.json({ok:false,error:"组合写入只接受已核验的当前预览票据、方案与铜线摘要"},{status:400});
   if(command?.action==="agent"){
     if(Object.keys(command).some(k=>!["action","ticket","prior","locked","background"].includes(k)) ||
       (command.background!==undefined && command.background!==true))

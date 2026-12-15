@@ -9,6 +9,7 @@ import { anchorExit, measure } from './placementQuality.js';
 import { routeGuides } from './routeGuides.js';
 import { previewCopper } from './copperPreview.js';
 import type { CopperEvidence } from './pcbCopperCapture.js';
+import type { ApprovedCopperStroke } from './pcbCanvasTx.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { CliSessionInfo } from '../bridge/cliTransport.js';
@@ -25,10 +26,41 @@ type Lock = <T>(fn: () => Promise<T>) => Promise<T>;
 type Prepared=ReturnType<typeof comparePeripherals>;
 type History={edit:Edit;plan:Proposal}[];
 const historyLocks=(history:History)=>[...new Set(history.flatMap(({edit})=>editRefs(edit)))];
+type CopperSnapshot = {
+  choice: 'best' | 'translation' | 'before';
+  planJson: string;
+  strokes: ApprovedCopperStroke[];
+  proposedSegments: number;
+  copperDigest: string;
+};
 type Ticket = { session: string; target: Scene['target']; stamp: string; expires: number; plan: Proposal; translation?: Proposal;
-  advice?:PriorityAdvice; before?:Proposal;
+  advice?:PriorityAdvice; before?:Proposal; copper?: CopperSnapshot;
   discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>; groupChanges:Map<string,string[]>; previous?:Proposal;
     root:Prepared;history:History;fromBefore:boolean} };
+
+export function flattenProposedCopper(
+  segments: ReadonlyArray<{
+    layer: 'top' | 'bottom';
+    net: string;
+    widthMm: number;
+    status: 'proposed' | 'preserved' | 'unsupported';
+    points: ReadonlyArray<{ xNm: number; yNm: number }>;
+  }>,
+): ApprovedCopperStroke[] {
+  const out: ApprovedCopperStroke[] = [];
+  for (const seg of segments) {
+    if (seg.status !== 'proposed' || seg.points.length < 2) continue;
+    const layer: 1 | 2 = seg.layer === 'bottom' ? 2 : 1;
+    const widthNm = Math.round(seg.widthMm * 1e6);
+    for (let i = 1; i < seg.points.length; i++) {
+      const a = seg.points[i - 1];
+      const b = seg.points[i];
+      if (a.xNm === b.xNm && a.yNm === b.yNm) continue;
+      out.push({ net: seg.net, layer, widthNm, a: { xNm: a.xNm, yNm: a.yNm }, b: { xNm: b.xNm, yNm: b.yNm } });
+    }
+  }
+  return out;
+}
 const scripts = new URL('../../dist/pcb/', import.meta.url);
 const lifetime = 30*60_000;
 // Coalesce renewals within one minute. Expired tickets are removed before
@@ -154,13 +186,13 @@ export function createPcbLayout(
     return list.filter(s => s.status === 'alive' && s.headless === false && s.sessionId)
       .map(s => ({ id: s.sessionId, title: s.title || 'JLCEDA Pro' }));
   }
-  async function invoke(session: string, method: 'capture' | 'apply' | 'copper', args?: object) {
+  async function invoke(session: string, method: 'capture' | 'apply' | 'applyCombined' | 'copper', args?: object) {
     const script = await readFile(new URL(method + '.iife.js', scripts), 'utf8');
     const code = script + `\nreturn await piLayout.${method}(eda, __CLI__.args);`;
     const alive = await sessions();
     requireState(alive.some(s => s.id === session), '原窗口已关闭，未切换到其他窗口');
     // The generic evalScript can retry on another window. A placement must never do that.
-    const timeout = method === 'apply' ? 45000 : 20000;
+    const timeout = method === 'apply' || method === 'applyCombined' ? 45000 : 20000;
     return cli.callCliCommand('invoke', { session, code, timeout, ...(args ? { args } : {}) }, timeout);
   }
   async function snap(session: string, expected?: Scene['target'] | { launchTab: string }) {
@@ -287,7 +319,20 @@ export function createPcbLayout(
         history.length?inspectEdit(scene,plan,root.priorities,root.feeds):root;
       const preview=previewCopper(scene,plan,drawing(scene,plan,guides),evidence);
       valid();
-      return preview;
+      const copperChoice = body.choice as 'best' | 'translation' | 'before';
+      const strokes = flattenProposedCopper(preview.segments);
+      const planJson = JSON.stringify(plan);
+      const copperDigest = createHash('sha256')
+        .update(JSON.stringify([current.stamp, copperChoice, planJson, strokes]))
+        .digest('hex');
+      current.copper = {
+        choice: copperChoice,
+        planJson,
+        strokes,
+        proposedSegments: preview.segments.filter((s) => s.status === 'proposed').length,
+        copperDigest,
+      };
+      return { ...preview, copperDigest };
     }
     if(action==='agentStatus' || action==='agentStop') {
       keys('ticket','job');
@@ -439,9 +484,14 @@ export function createPcbLayout(
       }
     }
     if (action === 'confirm') keys('ticket','choice');
+    else if (action === 'confirmCombined') keys('ticket','choice','copperDigest');
     else if (action === 'toggle') keys('ticket','ref','group','prior');
     else keys('ticket');
-    requireState(typeof ticket === 'string' && (action === 'cancel' || action === 'confirm' || action === 'toggle'), '请求无效');
+    requireState(
+      typeof ticket === 'string' &&
+        (action === 'cancel' || action === 'confirm' || action === 'confirmCombined' || action === 'toggle'),
+      '请求无效',
+    );
     const approval = pending.get(ticket);
     retire(ticket); // consume synchronously before any await, even on failure
     if (action === 'cancel') return { cancelled: true };
@@ -465,10 +515,31 @@ export function createPcbLayout(
       }
     }
     const { choice } = body;
-    requireState(approval.translation ? choice === 'best' || choice === 'translation' ||
-      (choice === 'before' && !approval.discovery?.history.length && !!approval.before) : choice === undefined, '请选择预览中的方案');
+    const isCombined = action === 'confirmCombined';
+    if (isCombined) {
+      requireState(
+        (choice === 'best' || choice === 'translation' ||
+          (choice === 'before' && !approval.discovery?.history.length && !!approval.before)) &&
+          typeof body.copperDigest === 'string' && /^[0-9a-f]{64}$/.test(body.copperDigest),
+        '请先完成当前方案的补线预览后再确认组合写入',
+      );
+    } else {
+      requireState(approval.translation ? choice === 'best' || choice === 'translation' ||
+        (choice === 'before' && !approval.discovery?.history.length && !!approval.before) : choice === undefined, '请选择预览中的方案');
+    }
     const plan = choice === 'translation' ? approval.translation! : choice === 'before' ? approval.before! : approval.plan;
     requireState(plan.moves.length, '该方案没有变更');
+    const copperSnap = isCombined ? approval.copper : undefined;
+    if (isCombined) {
+      requireState(
+        copperSnap &&
+          copperSnap.choice === choice &&
+          copperSnap.copperDigest === body.copperDigest &&
+          copperSnap.planJson === JSON.stringify(plan) &&
+          copperSnap.strokes.length > 0,
+        '补线预览已过期或与当前摆放方案不匹配，请重新生成补线预览',
+      );
+    }
     return lock(async () => {
       const { target, session, stamp } = approval;
       // A long editing session must not become a long-lived write permit.
@@ -497,8 +568,33 @@ export function createPcbLayout(
       }
       requireState(JSON.stringify(fresh) === JSON.stringify(plan), '画布或选区变化，预览已失效，未写入');
       try {
-        // Bind the exact chosen poses to this snapshot across CLI serialization.
+        // Bind the exact chosen poses (and approved copper strokes for M4c) to this snapshot across CLI serialization.
         const edited=!!cached?.history.length && choice!=='translation';
+        if (isCombined && copperSnap) {
+          const strokes = copperSnap.strokes;
+          const digest = createHash('sha256')
+            .update(JSON.stringify([stamp, expires, plan, strokes, toggled, ...(edited ? [true] : [])]))
+            .digest('hex');
+          const receipt = (await invoke(session, 'applyCombined', {
+            target,
+            plan,
+            strokes,
+            stamp,
+            expires,
+            digest,
+            toggled,
+            ...(edited ? { edited: true } : {}),
+          })) as { moved: number; addedTracks: number };
+          requireState(
+            receipt?.moved === plan.moves.length && receipt?.addedTracks === strokes.length,
+            '组合提交回执不一致',
+          );
+          return {
+            count: receipt.moved,
+            addedTracks: receipt.addedTracks,
+            proposedSegments: copperSnap.proposedSegments,
+          };
+        }
         const digest = createHash('sha256').update(JSON.stringify([stamp, expires, plan, toggled,...(edited?[true]:[])])).digest('hex');
         const count = await invoke(session, 'apply', { target, plan, stamp, expires, digest, toggled, ...(edited?{edited:true}:{}) });
         requireState(count === plan.moves.length, '提交回执不一致');

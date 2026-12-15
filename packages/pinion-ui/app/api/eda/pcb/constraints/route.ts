@@ -4,8 +4,18 @@ import { daemonUrl } from "@/lib/eda/daemon-proxy";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+function isLocalGetRequest(req: Request): boolean {
+  const host = req.headers.get("host") ?? "";
+  if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) return false;
+  const sfs = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (sfs && sfs !== "same-origin" && sfs !== "none") return false;
+  const origin = req.headers.get("origin");
+  if (origin && origin !== `http://${host}`) return false;
+  return true;
+}
+
 export async function GET(req: Request) {
-  if (!isLocalBoardRequest(req)) {
+  if (!isLocalGetRequest(req)) {
     return Response.json({ ok: false, error: "请在本机 Pinion 中操作" }, { status: 403 });
   }
   try {
