@@ -155,6 +155,15 @@ test('tools-config memory section is sanitized with safe defaults and clamping',
   const low = sanitizeToolsConfig({ memory: { maxVectorSpaces: 0, reranker: { topK: 1 } } });
   assert.equal(low.memory.maxVectorSpaces, 1);
   assert.equal(low.memory.reranker.topK, 4);
+
+  const webgpuCfg = sanitizeToolsConfig({
+    memory: {
+      embedding: { provider: 'local-onnx', device: 'webgpu' },
+      reranker: { provider: 'local-onnx', device: 'auto' },
+    },
+  });
+  assert.equal(webgpuCfg.memory.embedding.device, 'webgpu');
+  assert.equal(webgpuCfg.memory.reranker.device, 'auto');
 });
 
 test('parts memory uses two physically separate SQLite DBs with anti-bloat pragmas', () => {
@@ -1524,5 +1533,247 @@ test('startUnifiedReindex rebuilds all 4 entity types into new space, updates ac
     reopened.close();
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(seedDir, { recursive: true, force: true });
+  }
+});
+
+test('searchPartsMemory supports full-library hybrid RAG (scope=all, substring MPN, part_series vectors, rerank) while preserving private default', async () => {
+  const dir = tmpDir('parts-mem-full-rag-');
+  const cfg = sanitizeToolsConfig({
+    memory: {
+      enabled: true,
+      embedding: {
+        provider: 'local-onnx',
+        modelId: 'test/emb-rag',
+        dimensions: 4,
+        quantization: 'int8',
+      },
+      reranker: {
+        provider: 'rerank-api',
+        modelId: 'test/rerank-rag',
+        topK: 10,
+      },
+    },
+  });
+
+  const makeVec = (text) => {
+    const t = String(text ?? '').toLowerCase();
+    if (t.includes('低噪') || t.includes('rt9013') || t.includes('rf')) return [0.95, 0.2, 0.05, 0.0];
+    if (t.includes('1117') || t.includes('ams1117')) return [0.2, 0.95, 0.05, 0.0];
+    return [0.1, 0.1, 0.95, 0.0];
+  };
+
+  const embeddingDriver = {
+    provider: 'local-onnx',
+    modelId: cfg.memory.embedding.modelId,
+    detectedDim: 4,
+    lastError: null,
+    async embed(texts) {
+      return texts.map(makeVec);
+    },
+    dispose() {},
+  };
+  const rerankerDriver = {
+    provider: 'rerank-api',
+    modelId: cfg.memory.reranker.modelId,
+    lastError: null,
+    async rerank(query, docs) {
+      const q = query.toLowerCase();
+      return docs
+        .map((doc, index) => ({
+          index,
+          score:
+            q.includes('低噪') && doc.toLowerCase().includes('rt9013')
+              ? 0.97
+              : q.includes('1117') && doc.toLowerCase().includes('ams1117')
+                ? 0.96
+                : 0.42,
+        }))
+        .sort((a, b) => b.score - a.score);
+    },
+    dispose() {},
+  };
+
+  const service = createPartsMemoryService({
+    memoryDir: dir,
+    seedVectors: false,
+    readConfig: () => cfg,
+    embeddingDriver,
+    rerankerDriver,
+  });
+  const cat = new LcscCatalogStore({ dbPath: service.getStore().coreDbPath, memoryDir: dir });
+  try {
+    cat.upsertOfficialPart({
+      lcscId: 'C6186',
+      itemId: 6186,
+      catalogCode: '011501',
+      catalogName: '线性稳压器(LDO)',
+      catalogNameEn: 'LDO',
+      productModel: 'AMS1117-3.3',
+      productName: 'AMS1117-3.3',
+      brand: 'AMS',
+      package: 'SOT-223',
+      libraryType: 'basic',
+      stock: 300000,
+      unitPrice: 0.12,
+      description: '经典 1A 3.3V 线性稳压器',
+      featureBullets: [],
+      datasheetUrl: '',
+      fetchedAt: Date.now(),
+      attrs: [
+        { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+        { code: 'param_13311_n', name: '输出电流', value: '1A' },
+      ],
+    }, { library_type: 'basic' });
+    cat.upsertOfficialPart({
+      lcscId: 'C47773',
+      itemId: 47773,
+      catalogCode: '011501',
+      catalogName: '线性稳压器(LDO)',
+      catalogNameEn: 'LDO',
+      productModel: 'RT9013-33GB',
+      productName: 'RT9013-33GB',
+      brand: 'RICHTEK',
+      package: 'SOT-23-5',
+      stock: 210000,
+      unitPrice: 0.25,
+      description: '超低噪声 500mA RF LDO 稳压器',
+      featureBullets: [],
+      datasheetUrl: '',
+      fetchedAt: Date.now(),
+      attrs: [
+        { code: 'param_13306_s', name: '输出电压', value: '3.3V' },
+        { code: 'param_noise', name: '噪声', value: '25uVrms' },
+      ],
+    }, { library_type: 'extended' });
+    cat.rebuildSeriesIndex();
+
+    // Sync series vectors into the active space (0 private parts!)
+    const job = service.startUnifiedReindex({ rebuildSeries: false, force: true });
+    assert.ok(job.status === 'running' || job.status === 'done');
+    const done = await service.waitForUnifiedReindex();
+    assert.equal(done.status, 'done');
+
+    // 1. Default scope='private' still returns 0 when user has 0 private parts (backward compatibility)
+    const privRes = await service.searchPartsMemory({ query: '1117', limit: 10 });
+    assert.equal(privRes.ok, true);
+    assert.equal(privRes.results.length, 0);
+
+    // 2. Full-library RAG (scope='all') finds AMS1117-3.3 by infix substring '1117' with full catalog enrichment!
+    const subRes = await service.searchPartsMemory({ query: '1117', scope: 'all', limit: 10 });
+    assert.equal(subRes.ok, true);
+    assert.ok(subRes.results.length >= 1);
+    assert.equal(subRes.results[0].lcsc_id, 'C6186');
+    assert.equal(subRes.results[0].catalog_code, '011501');
+    assert.equal(subRes.results[0].stock, 300000);
+    assert.equal(subRes.results[0].params?.['输出电压'], '3.3V');
+    assert.ok(subRes.results[0].match_sources.includes('mpn'));
+
+    // 3. Semantic natural-language query hits RT9013-33GB via part_series vector + reranker!
+    const semRes = await service.searchPartsMemory({
+      query: '低噪声 RF 稳压',
+      scope: 'all',
+      catalog: 'ldo',
+      dedupe_series: true,
+      limit: 10,
+    });
+    assert.equal(semRes.ok, true);
+    assert.equal(semRes.reranked, true);
+    assert.ok(semRes.results.length >= 1);
+    assert.equal(semRes.results[0].lcsc_id, 'C47773');
+    assert.ok(semRes.results[0].match_sources.includes('series_vec'));
+    assert.ok(semRes.results[0].match_sources.includes('rerank'));
+    assert.ok((semRes.results[0].rerank_score ?? 0) > 0.9);
+  } finally {
+    cat.close();
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('getStats exposes per-space blob_bytes & 4-entity missing breakdown, and deleteSpace removes target space cleanly', () => {
+  const dir = tmpDir('parts-mem-del-space-');
+  const cfg = sanitizeToolsConfig({
+    memory: {
+      enabled: true,
+      activeSpaceId: 'local-onnx:model-a:4:int8',
+    },
+  });
+  const service = createPartsMemoryService({
+    memoryDir: dir,
+    seedVectors: false,
+    readConfig: () => cfg,
+  });
+  const store = service.getStore();
+  const mods = new SubcircuitStore({ memoryDir: dir, seedDefaults: false });
+  const lessons = new LessonSkillStore({ memoryDir: dir, seedDefaults: false });
+  try {
+    mods.upsertModule({
+      module_id: 'mod_test_del_1',
+      title: 'Test LDO',
+      domain: 'power',
+      summary: 'Test module',
+      blueprint: { ports: [], components: [], nets: {} },
+    });
+    lessons.recordLesson({
+      lesson_id: 'les_test_del_1',
+      kind: 'pitfall',
+      title: 'Test Pitfall',
+      stages: ['selection'],
+      scenario: 'LDO',
+      pitfall: 'test',
+      remedy: 'fix',
+    });
+
+    const spaceA = 'local-onnx:model-a:4:int8';
+    const spaceB = 'local-onnx:model-b:8:fp16';
+    store.touchSpace(spaceA, { provider: 'local-onnx', modelId: 'model-a', dim: 4, quant: 'int8' });
+    store.touchSpace(spaceB, { provider: 'local-onnx', modelId: 'model-b', dim: 8, quant: 'fp16' });
+    store.upsertEntityEmbedding({
+      entityType: 'lesson',
+      entityId: 'les_test_del_1',
+      spaceId: spaceA,
+      vector: [1, 0, 0, 0],
+      quant: 'int8',
+      contentHash: lessons.getLesson('les_test_del_1')?.content_hash ?? '',
+    });
+    store.upsertEntityEmbedding({
+      entityType: 'part_series',
+      entityId: '011501|RT9013',
+      partitionKey: '011501',
+      spaceId: spaceB,
+      vector: [1, 0, 0, 0, 0, 0, 0, 0],
+      quant: 'fp16',
+      contentHash: 'h1',
+    });
+
+    const before = service.getStats();
+    assert.equal(before.spaces.length, 2);
+    const infoA = before.spaces.find((s) => s.space_id === spaceA);
+    const infoB = before.spaces.find((s) => s.space_id === spaceB);
+    assert.ok(infoA && infoA.blob_bytes === 4);
+    assert.ok(infoB && infoB.blob_bytes === 16);
+    // spaceA has lesson synced (0 missing) but module missing (1 missing)
+    assert.equal(before.missingByEntityForActiveSpace?.lesson, 0);
+    assert.equal(before.missingByEntityForActiveSpace?.module, 1);
+    assert.equal(before.missingByEntityForActiveSpace?.total, 1);
+
+    // Delete spaceB
+    const delB = service.deleteSpace(spaceB);
+    assert.equal(delB.ok, true);
+    assert.equal(delB.deleted, true);
+    assert.equal(delB.removedVectors, 1);
+    assert.equal(cfg.memory.activeSpaceId, spaceA);
+    assert.equal(service.getStats().spaces.length, 1);
+
+    // Deleting active spaceA clears cfg.memory.activeSpaceId
+    const delA = service.deleteSpace(spaceA);
+    assert.equal(delA.ok, true);
+    assert.equal(cfg.memory.activeSpaceId, '');
+    assert.equal(service.getStats().spaces.length, 0);
+  } finally {
+    lessons.close();
+    mods.close();
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

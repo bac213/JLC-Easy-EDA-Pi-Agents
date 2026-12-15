@@ -848,3 +848,88 @@ test('Unified 1-Vector DB holds strictly 3 tables and stores all 4 entity types 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Seed subcircuit modules & 10 classic pitfall cards load idempotently, support CRUD/board_proven/patch/delete, and sync series refs', () => {
+  const dir = makeTmpDir('knowledge-polish-');
+  const assetsRoot = fs.existsSync(path.resolve(process.cwd(), 'packages', 'agent-assets'))
+    ? path.resolve(process.cwd(), 'packages', 'agent-assets')
+    : path.resolve(process.cwd(), '..', 'agent-assets');
+  const seedModPath = path.join(assetsRoot, 'subcircuits', 'seed-modules.json');
+  const seedLessonDir = path.join(assetsRoot, 'lessons');
+
+  const mods = new SubcircuitStore({ memoryDir: dir, seedDefaults: true, seedFilePath: seedModPath });
+  const lessons = new LessonSkillStore({ memoryDir: dir, seedDefaults: true, seedDir: seedLessonDir });
+  const mem = new PartsMemoryStore({ memoryDir: dir, seedVectors: false });
+  const svc = createPartsMemoryService({
+    store: mem,
+    readConfig: () => ({
+      search: { provider: 'auto' },
+      vision: { enabled: false, provider: 'mistral', modelId: '' },
+      ocr: { enabled: false, provider: 'mistral', modelId: '', autoFallbackScanned: true },
+      memory: sanitizePartsMemoryConfig({ embedding: { provider: 'disabled' }, reranker: { provider: 'disabled' } }),
+    }),
+  });
+  try {
+    // 1. Seed subcircuit modules loaded & idempotent
+    const allMods = mods.listModules({ limit: 50 });
+    assert.ok(allMods.length >= 7, `expected >= 7 seed modules, got ${allMods.length}`);
+    const reseed = mods.seedDefaultModules(seedModPath);
+    assert.equal(reseed.seeded, 0);
+    assert.equal(reseed.skipped, allMods.length);
+
+    // Patch to board_proven + delete
+    const promoted = mods.patchModule('seed-ldo-rt9013-5v-3v3', {
+      trust_level: 'board_proven',
+      key_tradeoffs: '已打板实测温升正常',
+    });
+    assert.ok(promoted);
+    assert.equal(promoted.trust_level, 'board_proven');
+    assert.equal(promoted.key_tradeoffs, '已打板实测温升正常');
+    assert.equal(mods.deleteModule('seed-i2c-pullup-3v3'), true);
+    assert.equal(mods.getModule('seed-i2c-pullup-3v3'), null);
+
+    // 2. 10 classic pitfall cards + 1 builtin pitfall + 5 guideline cards
+    const allPitfalls = lessons.listLessons(false).filter((l) => l.kind === 'pitfall');
+    assert.ok(allPitfalls.length >= 11, `expected >= 11 pitfall cards, got ${allPitfalls.length}`);
+    assert.ok(lessons.getLesson('pitfall-usbc-cc-pulldown-5k1'));
+    assert.ok(lessons.getLesson('pitfall-ldo-ams1117-dropout-esr'));
+    assert.ok(lessons.getLesson('pitfall-pmos-reverse-polarity-vgs'));
+
+    // Patch & delete lesson (syncs disk .md)
+    const patchedLesson = lessons.patchLesson('pitfall-i2c-pullup-open-drain', {
+      pinned: true,
+      trust_level: 'board_proven',
+      severity: 'blocker',
+    });
+    assert.ok(patchedLesson);
+    assert.equal(patchedLesson.pinned, true);
+    assert.equal(patchedLesson.trust_level, 'board_proven');
+    assert.equal(patchedLesson.severity, 'blocker');
+    assert.ok(fs.readFileSync(patchedLesson.file_path, 'utf8').includes('pinned: true'));
+    const lessonFilePath = patchedLesson.file_path;
+    assert.equal(lessons.deleteLesson('pitfall-i2c-pullup-open-drain'), true);
+    assert.equal(fs.existsSync(lessonFilePath), false);
+
+    // 3. embedEntityInBackground refreshes series_vector_refs even in Lite (disabled embedding) mode
+    svc.embedEntityInBackground({
+      entityType: 'part_series',
+      entityId: '011501|NEWLDO',
+      partitionKey: '011501',
+      contentHash: 'h-new',
+      docText: 'NEWLDO 3.3V low noise LDO',
+      seriesRef: {
+        catalogCode: '011501',
+        catalogName: '线性稳压器(LDO)',
+        displayName: 'NEWLDO',
+        repLcscId: 'C123456',
+      },
+    });
+    const refMap = mem.getSeriesVectorRefsByIds(['011501|NEWLDO']);
+    assert.equal(refMap.get('011501|NEWLDO')?.rep_lcsc_id, 'C123456');
+  } finally {
+    mods.close();
+    lessons.close();
+    mem.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -18,6 +18,8 @@ export interface EmbeddingDriver {
   detectedDim: number | null;
   lastError: string | null;
   activeDevice?: string;
+  activeDtype?: string;
+  fallbackWarning?: string | null;
   embed(texts: string[], kind: 'query' | 'doc'): Promise<number[][] | null>;
   dispose(): void;
 }
@@ -29,6 +31,8 @@ export interface RerankerDriver {
   readonly provider: MemoryRerankerProvider;
   lastError: string | null;
   activeDevice?: string;
+  activeDtype?: string;
+  fallbackWarning?: string | null;
   rerank(
     query: string,
     documents: string[],
@@ -40,6 +44,11 @@ export interface ProviderTestResult {
   ok: boolean;
   latencyMs: number;
   detectedDim?: number;
+  device?: string;
+  dtype?: string;
+  requestedDevice?: string;
+  detail?: string;
+  fallbackWarning?: string;
   error?: string;
 }
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -132,8 +141,9 @@ function resolveLocalOnnxLoadOptions(
   const modelDir = path.join(cacheDir, ...modelId.split('/'));
   const onnxDir = path.join(modelDir, 'onnx');
   const normReq = forceCpu ? 'cpu' : String(requestedDevice || 'cpu').toLowerCase();
-  const wantsGpu = normReq === 'dml' || normReq === 'cuda' || normReq === 'coreml';
-  // GPU 加速优先选择 fp16 / fp32 权重，避免 q4/q8 整数反量化算子回退 CPU 拖拽吞吐
+  const wantsGpu =
+    normReq === 'webgpu' || normReq === 'dml' || normReq === 'cuda' || normReq === 'coreml';
+  // GPU 加速优先选择 fp16 / fp32 权重；若仅缓存了 q4 权重，WebGPU 仍可直接用 MatMulNBits WGSL Shader 加速（实测快 5x）
   const candidates: Array<{ file: string; dtype: string; isFloat?: boolean }> = wantsGpu
     ? [
         { file: 'model_fp16.onnx', dtype: 'fp16', isFloat: true },
@@ -162,14 +172,26 @@ function resolveLocalOnnxLoadOptions(
       break;
     }
   }
-  // auto 模式：fp16/fp32 权重在 Win 下自动用 DirectML、macOS 用 CoreML；q4/q8 保持 CPU 最快最稳
+  // auto 模式：
+  // - Windows Embedding：fp16/fp32 与 q4/q4f16 均优先走 WebGPU（原生 Dawn MatMulNBits 实测比 CPU 快 5x），失败自动降级
+  // - Windows Reranker：fp16/fp32 走 DirectML，q8 量化权重保持 CPU（实测 AVX/VNNI 最快）
+  // - macOS：fp16/fp32 走 CoreML
   let effectiveDevice = 'cpu';
   if (!forceCpu) {
     if (wantsGpu) {
       effectiveDevice = normReq;
-    } else if (normReq === 'auto' && matchedIsFloat) {
-      if (process.platform === 'win32') effectiveDevice = 'dml';
-      else if (process.platform === 'darwin') effectiveDevice = 'coreml';
+    } else if (normReq === 'auto') {
+      if (process.platform === 'win32') {
+        const webgpuFriendly =
+          matchedIsFloat || matchedDtype === 'q4' || matchedDtype === 'q4f16' || !matchedDtype;
+        if (role === 'embedding' && webgpuFriendly) {
+          effectiveDevice = 'webgpu';
+        } else if (role === 'reranker' && matchedIsFloat) {
+          effectiveDevice = 'dml';
+        }
+      } else if (process.platform === 'darwin' && matchedIsFloat) {
+        effectiveDevice = 'coreml';
+      }
     }
   }
   const out: {
@@ -234,13 +256,26 @@ class OpenAiCompatibleEmbeddingDriver implements EmbeddingDriver {
     private readonly cfg: PartsMemoryConfig['embedding'],
     private readonly opts: ProviderRuntimeOptions,
   ) {}
+  private isMistralEndpoint(): boolean {
+    return (
+      String(this.cfg.apiProvider ?? '').toLowerCase() === 'mistral' ||
+      /mistral\.ai/i.test(this.cfg.baseUrl ?? '')
+    );
+  }
   private buildBody(inputs: string[], withDimensions: boolean): Record<string, unknown> {
     const body: Record<string, unknown> = {
       model: this.cfg.modelId,
       input: inputs,
     };
     if (withDimensions && this.cfg.dimensions && this.cfg.dimensions > 0) {
-      body.dimensions = this.cfg.dimensions;
+      if (this.isMistralEndpoint()) {
+        // Mistral uses `output_dimension` (supported on codestral-embed; mistral-embed is fixed 1024d)
+        if (/codestral-embed/i.test(this.cfg.modelId)) {
+          body.output_dimension = this.cfg.dimensions;
+        }
+      } else {
+        body.dimensions = this.cfg.dimensions;
+      }
     }
     return body;
   }
@@ -307,6 +342,8 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
   detectedDim: number | null = null;
   lastError: string | null = null;
   activeDevice: string = 'cpu';
+  activeDtype: string = '';
+  fallbackWarning: string | null = null;
   private forceCpuFallback = false;
   private pipe: Promise<any> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -326,24 +363,47 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
       this.pipe = (async () => {
         const mod = await loadTransformers();
         const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir);
+        const requested = String(this.cfg.device ?? 'cpu').toLowerCase();
         const loadOpts = resolveLocalOnnxLoadOptions(
           cacheDir,
           this.cfg.modelId,
           'embedding',
-          this.cfg.device ?? 'cpu',
+          requested,
           this.forceCpuFallback,
         );
         try {
           const p = await mod.pipeline('feature-extraction', this.cfg.modelId, loadOpts);
           this.activeDevice = loadOpts.device;
+          this.activeDtype = loadOpts.dtype;
           return p;
         } catch (gpuErr) {
           if (loadOpts.device !== 'cpu') {
+            // auto 模式在 Windows 上 WebGPU 失败时先尝试 DirectML（仅 float 权重）再回退 CPU
+            if (
+              requested === 'auto' &&
+              loadOpts.device === 'webgpu' &&
+              process.platform === 'win32' &&
+              (loadOpts.dtype === 'fp16' || loadOpts.dtype === 'fp32')
+            ) {
+              try {
+                const dmlOpts = { ...loadOpts, device: 'dml' };
+                const p = await mod.pipeline('feature-extraction', this.cfg.modelId, dmlOpts);
+                this.activeDevice = 'dml';
+                this.activeDtype = dmlOpts.dtype;
+                this.fallbackWarning = `WebGPU 不可用，已切换 DirectML (${dmlOpts.dtype}): ${formatError(gpuErr)}`;
+                return p;
+              } catch {
+                // fall through to CPU
+              }
+            }
             this.forceCpuFallback = true;
-            this.lastError = `GPU (${loadOpts.device}) 加载失败，已自动回退 CPU: ${formatError(gpuErr)}`;
+            const warn = `GPU (${loadOpts.device}) 加载失败，已自动回退 CPU: ${formatError(gpuErr)}`;
+            this.fallbackWarning = warn;
+            this.lastError = warn;
             const cpuOpts = resolveLocalOnnxLoadOptions(cacheDir, this.cfg.modelId, 'embedding', 'cpu', true);
             const p = await mod.pipeline('feature-extraction', this.cfg.modelId, cpuOpts);
             this.activeDevice = 'cpu';
+            this.activeDtype = cpuOpts.dtype;
             return p;
           }
           throw gpuErr;
@@ -384,7 +444,9 @@ class LocalOnnxEmbeddingDriver implements EmbeddingDriver {
       if (this.activeDevice !== 'cpu' && !this.forceCpuFallback) {
         this.forceCpuFallback = true;
         this.pipe = null;
-        this.lastError = `GPU (${this.activeDevice}) 推理失败，已自动回退 CPU: ${formatError(err)}`;
+        const warn = `GPU (${this.activeDevice}) 推理失败，已自动回退 CPU: ${formatError(err)}`;
+        this.fallbackWarning = warn;
+        this.lastError = warn;
         try {
           const retryVecs = await runOnce();
           this.touchIdle();
@@ -507,6 +569,8 @@ class LocalOnnxRerankerDriver implements RerankerDriver {
   readonly provider: MemoryRerankerProvider = 'local-onnx';
   lastError: string | null = null;
   activeDevice: string = 'cpu';
+  activeDtype: string = '';
+  fallbackWarning: string | null = null;
   private forceCpuFallback = false;
   private bundle: Promise<{ tokenizer: any; model: any }> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -542,17 +606,21 @@ class LocalOnnxRerankerDriver implements RerankerDriver {
             loadOpts,
           );
           this.activeDevice = loadOpts.device;
+          this.activeDtype = loadOpts.dtype;
           return { tokenizer, model };
         } catch (gpuErr) {
           if (loadOpts.device !== 'cpu') {
             this.forceCpuFallback = true;
-            this.lastError = `Reranker GPU (${loadOpts.device}) 加载失败，已自动回退 CPU: ${formatError(gpuErr)}`;
+            const warn = `Reranker GPU (${loadOpts.device}) 加载失败，已自动回退 CPU: ${formatError(gpuErr)}`;
+            this.fallbackWarning = warn;
+            this.lastError = warn;
             const cpuOpts = resolveLocalOnnxLoadOptions(cacheDir, this.cfg.modelId, 'reranker', 'cpu', true);
             const model = await mod.AutoModelForSequenceClassification.from_pretrained(
               this.cfg.modelId,
               cpuOpts,
             );
             this.activeDevice = 'cpu';
+            this.activeDtype = cpuOpts.dtype;
             return { tokenizer, model };
           }
           throw gpuErr;
@@ -597,7 +665,9 @@ class LocalOnnxRerankerDriver implements RerankerDriver {
       if (this.activeDevice !== 'cpu' && !this.forceCpuFallback) {
         this.forceCpuFallback = true;
         this.bundle = null;
-        this.lastError = `Reranker GPU (${this.activeDevice}) 推理失败，已自动回退 CPU: ${formatError(err)}`;
+        const warn = `Reranker GPU (${this.activeDevice}) 推理失败，已自动回退 CPU: ${formatError(err)}`;
+        this.fallbackWarning = warn;
+        this.lastError = warn;
         try {
           const retryScores = await runOnce();
           this.touchIdle();
@@ -642,7 +712,20 @@ export async function testEmbeddingProvider(
     if (!vectors || vectors.length === 0 || !Array.isArray(vectors[0])) {
       return { ok: false, latencyMs, error: driver.lastError ?? '未返回向量' };
     }
-    return { ok: true, latencyMs, detectedDim: vectors[0].length };
+    const dev = driver.activeDevice;
+    const dtype = driver.activeDtype;
+    const fallbackWarning = driver.fallbackWarning ?? undefined;
+    const detail = dev ? `${dev}${dtype ? ` (${dtype})` : ''}` : undefined;
+    return {
+      ok: true,
+      latencyMs,
+      detectedDim: vectors[0].length,
+      ...(dev ? { device: dev } : {}),
+      ...(dtype ? { dtype } : {}),
+      ...(cfg.provider === 'local-onnx' ? { requestedDevice: cfg.device ?? 'cpu' } : {}),
+      ...(detail ? { detail } : {}),
+      ...(fallbackWarning ? { fallbackWarning } : {}),
+    };
   } catch (err) {
     return { ok: false, latencyMs: Date.now() - started, error: formatError(err) };
   } finally {
@@ -664,7 +747,19 @@ export async function testRerankerProvider(
     if (!scores || scores.length === 0) {
       return { ok: false, latencyMs, error: driver.lastError ?? '未返回重排结果' };
     }
-    return { ok: true, latencyMs };
+    const dev = driver.activeDevice;
+    const dtype = driver.activeDtype;
+    const fallbackWarning = driver.fallbackWarning ?? undefined;
+    const detail = dev ? `${dev}${dtype ? ` (${dtype})` : ''}` : undefined;
+    return {
+      ok: true,
+      latencyMs,
+      ...(dev ? { device: dev } : {}),
+      ...(dtype ? { dtype } : {}),
+      ...(cfg.provider === 'local-onnx' ? { requestedDevice: cfg.device ?? 'cpu' } : {}),
+      ...(detail ? { detail } : {}),
+      ...(fallbackWarning ? { fallbackWarning } : {}),
+    };
   } catch (err) {
     return { ok: false, latencyMs: Date.now() - started, error: formatError(err) };
   } finally {

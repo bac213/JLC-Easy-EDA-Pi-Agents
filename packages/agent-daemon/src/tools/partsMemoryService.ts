@@ -21,14 +21,17 @@ import {
   buildPartDocumentText,
   isValidLcscId,
   normalizeLcscId,
+  type DatasheetFactRecord,
   type ExportPrivateAssetsResult,
   type KnowledgePackageMergeReport,
   type ListPartsFilter,
   type PartCandidate,
+  type PartCatalogEnrichment,
   type PartMemoryRecord,
   type PartUpsertInput,
   type PartsMemorySearchFilters,
   type PartsMemoryStats,
+  type PartsSearchScope,
   type RestoreSeedVectorsResult,
   type SeriesVectorRef,
   type UnifiedReindexJob,
@@ -70,10 +73,13 @@ export interface PartsMemoryServiceOptions {
 }
 export interface SearchPartsMemoryOptions {
   query?: string;
+  scope?: PartsSearchScope;
+  catalog?: string;
   package?: string;
   basic_only?: boolean;
   verified_only?: boolean;
   include_blacklisted?: boolean;
+  dedupe_series?: boolean;
   limit?: number;
 }
 export interface PartsMemorySearchResultItem {
@@ -81,6 +87,16 @@ export interface PartsMemorySearchResultItem {
   mpn: string;
   brand: string;
   pkg: string;
+  package?: string;
+  catalog_code?: string;
+  catalog_name?: string;
+  series_id?: string;
+  stock?: number | null;
+  unit_price?: number | null;
+  description?: string;
+  datasheet_url?: string;
+  params?: Record<string, string>;
+  datasheet_facts?: DatasheetFactRecord[];
   value: string;
   library_type: string;
   trust_level: PartTrustLevel;
@@ -94,16 +110,23 @@ export interface PartsMemorySearchResultItem {
   summary: string;
   projects: PartMemoryRecord['projects'];
   score: number;
+  vector_score?: number;
+  rerank_score?: number;
   match_sources: string[];
+  pitfall_warning?: string;
 }
 export interface SearchPartsMemoryResult {
   ok: boolean;
   disabled?: boolean;
   query?: string;
+  scope?: PartsSearchScope;
   total: number;
   results: PartsMemorySearchResultItem[];
   degraded_reason?: string[];
   space_id?: string;
+  reranked?: boolean;
+  embedding_provider?: string;
+  reranker_provider?: string;
   error?: string;
 }
 export interface IngestSelectionArtifactInput {
@@ -393,7 +416,7 @@ export class PartsMemoryService {
     return { primarySpaceId: candidateSpaces[0], candidateSpaces };
   }
   /* ---------------------------------------------------------------- *
-   * Hybrid retrieval
+   * Hybrid retrieval (supports both private scope & full-library RAG)
    * ---------------------------------------------------------------- */
   async searchPartsMemory(opts: SearchPartsMemoryOptions = {}): Promise<SearchPartsMemoryResult> {
     const cfg = this.getMemoryConfig();
@@ -401,8 +424,12 @@ export class PartsMemoryService {
       return { ok: true, disabled: true, total: 0, results: [] };
     }
     const query = (opts.query ?? '').trim();
+    const scope: PartsSearchScope = opts.scope ?? 'private';
     const limit = clampInt(opts.limit, 8, 1, 50);
+    const catalogPrefixes = opts.catalog ? resolveCatalogPrefixes(opts.catalog) : [];
     const filters: PartsMemorySearchFilters = {
+      scope,
+      ...(catalogPrefixes.length > 0 ? { catalog_prefixes: catalogPrefixes } : {}),
       ...(opts.package ? { pkg: opts.package } : {}),
       ...(opts.basic_only ? { basic_only: true } : {}),
       ...(opts.verified_only ? { verified_only: true } : {}),
@@ -410,14 +437,29 @@ export class PartsMemoryService {
     };
     const degraded: string[] = [];
     const recall = Math.max(limit * 4, 40);
+
     let ftsCandidates: PartCandidate[] = [];
     try {
       ftsCandidates = this.store.searchFtsCandidates(query, filters, recall);
     } catch (err) {
       degraded.push(`fts: ${formatError(err)}`);
     }
+
+    let lexicalCandidates: PartCandidate[] = [];
+    if (query) {
+      try {
+        lexicalCandidates = this.store.searchLexicalPartCandidates(query, filters, recall);
+      } catch (err) {
+        degraded.push(`lexical: ${formatError(err)}`);
+      }
+    }
+
     let vectorCandidates: PartCandidate[] = [];
+    const seriesVectorCandidates: Array<{ part: PartMemoryRecord; score: number }> = [];
+    const seriesKeywordCandidates: Array<{ part: PartMemoryRecord; score: number }> = [];
+    const vectorScoreById = new Map<string, number>();
     let spaceId: string | undefined;
+
     const embedding = this.getEmbeddingDriver(cfg);
     if (embedding.provider !== 'disabled' && query) {
       const vectors = await embedding.embed([query], 'query');
@@ -430,35 +472,86 @@ export class PartsMemoryService {
           queryVec.length,
         );
         spaceId = primarySpaceId;
-        this.store.touchSpace(primarySpaceId, {
-          provider: cfg.embedding.provider,
-          modelId: cfg.embedding.modelId,
-          dim: queryVec.length,
-          quant: cfg.embedding.quantization,
-        });
+        const knownSpaces = this.store.listSpaces();
+        if (knownSpaces.some((s) => s.space_id === primarySpaceId)) {
+          this.store.touchSpace(primarySpaceId, {
+            provider: cfg.embedding.provider,
+            modelId: cfg.embedding.modelId,
+            dim: queryVec.length,
+            quant: cfg.embedding.quantization,
+          });
+        }
         try {
           for (const sid of candidateSpaces) {
             const hits = this.store.searchVectorCandidates(sid, queryVec, filters, recall);
             if (hits.length > 0) {
               vectorCandidates = hits;
               spaceId = sid;
+              for (const h of hits) {
+                vectorScoreById.set(h.part.lcsc_id, Math.max(vectorScoreById.get(h.part.lcsc_id) ?? 0, h.score));
+              }
               break;
+            }
+          }
+
+          if (scope === 'all') {
+            let seriesHits: Array<{ entity_id: string; score: number }> = [];
+            for (const sid of candidateSpaces) {
+              const hits = this.store.searchEntityVectorsByPrefixes({
+                entityType: 'part_series',
+                spaceId: sid,
+                queryVector: queryVec,
+                partitionPrefixes: catalogPrefixes,
+                limit: Math.max(recall, 48),
+              });
+              if (hits.length > 0) {
+                seriesHits = hits;
+                spaceId = sid;
+                break;
+              }
+            }
+            const seenSeriesIds = new Set<string>();
+            for (const sh of seriesHits) {
+              if (sh.score < 0.28 || seenSeriesIds.has(sh.entity_id)) continue;
+              seenSeriesIds.add(sh.entity_id);
+              const ref = this.store.findSeriesRefByAnchor({ seriesId: sh.entity_id });
+              const rep = this.store.pickBestPartForSeries(sh.entity_id, filters, ref?.rep_lcsc_id);
+              if (!rep) continue;
+              seriesVectorCandidates.push({ part: rep, score: sh.score });
+              vectorScoreById.set(rep.lcsc_id, Math.max(vectorScoreById.get(rep.lcsc_id) ?? 0, sh.score));
             }
           }
         } catch (err) {
           degraded.push(`vector: ${formatError(err)}`);
         }
       }
+    } else if (embedding.provider === 'disabled' && scope === 'all' && query) {
+      try {
+        const kwRefs = this.store.searchSeriesRefsByKeyword({
+          query,
+          catalogPrefixes,
+          limit: Math.max(limit * 2, 24),
+        });
+        for (let i = 0; i < kwRefs.length; i += 1) {
+          const ref = kwRefs[i];
+          const rep = this.store.pickBestPartForSeries(ref.series_id, filters, ref.rep_lcsc_id);
+          if (!rep) continue;
+          seriesKeywordCandidates.push({ part: rep, score: Math.max(0.3, 0.85 - i * 0.02) });
+        }
+      } catch {
+        // non-fatal lite fallback
+      }
     }
-    // Reciprocal Rank Fusion
+
+    // Reciprocal Rank Fusion across lexical + FTS5 + private part vectors + catalog series vectors
     const fused = new Map<
       string,
-      { part: PartMemoryRecord; score: number; sources: Set<string> }
+      { part: PartMemoryRecord; score: number; sources: Set<string>; rerankScore?: number }
     >();
-    const fuse = (candidates: PartCandidate[], source: string): void => {
+    const fuse = (candidates: PartCandidate[], source: string, weight = 1): void => {
       candidates.forEach((candidate, index) => {
         const id = candidate.part.lcsc_id;
-        const contribution = 1 / (RRF_K + index + 1);
+        const contribution = weight / (RRF_K + index + 1);
         const existing = fused.get(id);
         if (existing) {
           existing.score += contribution;
@@ -472,61 +565,170 @@ export class PartsMemoryService {
         }
       });
     };
-    fuse(ftsCandidates, 'fts');
-    fuse(vectorCandidates, 'vector');
+    fuse(ftsCandidates, 'fts', 1.0);
+    fuse(lexicalCandidates, 'mpn', 1.15);
+    fuse(vectorCandidates, 'vector', 1.0);
+    fuse(seriesVectorCandidates, 'series_vec', 1.05);
+    fuse(seriesKeywordCandidates, 'series_kw', 0.8);
+
+    const exactLcsc = isValidLcscId(query) ? normalizeLcscId(query) : '';
+    const queryLower = query.toLowerCase();
+
+    const candidateIds = Array.from(fused.keys());
+    const enrichMap =
+      scope === 'all' || candidateIds.length > 0
+        ? this.store.getCatalogEnrichmentMap(candidateIds)
+        : new Map<string, PartCatalogEnrichment>();
+
     let ranked = Array.from(fused.values())
-      .map((entry) => ({
-        ...entry,
-        score: entry.score + (TRUST_BOOST[entry.part.trust_level] ?? 0),
-      }))
+      .map((entry) => {
+        const enrich = enrichMap.get(entry.part.lcsc_id);
+        let boost = TRUST_BOOST[entry.part.trust_level] ?? 0;
+        if (exactLcsc && entry.part.lcsc_id === exactLcsc) boost += 0.2;
+        else if (queryLower && entry.part.mpn.toLowerCase() === queryLower) boost += 0.02;
+        else if (queryLower && entry.part.mpn.toLowerCase().includes(queryLower)) boost += 0.006;
+        if (scope === 'all') {
+          if (entry.part.library_type === 'basic') boost += 0.0006;
+          else if (entry.part.library_type === 'preferred') boost += 0.0004;
+          if ((enrich?.stock ?? 0) > 0) boost += 0.0002;
+        }
+        return {
+          ...entry,
+          score: entry.score + boost,
+        };
+      })
       .sort((a, b) => b.score - a.score);
+
+    if (opts.dedupe_series && scope === 'all') {
+      const seenSeries = new Set<string>();
+      const deduped: typeof ranked = [];
+      for (const entry of ranked) {
+        const sid = enrichMap.get(entry.part.lcsc_id)?.series_id || '';
+        if (sid) {
+          if (seenSeries.has(sid)) continue;
+          seenSeries.add(sid);
+        }
+        deduped.push(entry);
+      }
+      ranked = deduped;
+    }
+
+    const buildRerankDoc = (part: PartMemoryRecord): string => {
+      const enrich = enrichMap.get(part.lcsc_id);
+      if (!enrich) return buildPartDocumentText(part);
+      const paramPairs = Object.entries(enrich.params)
+        .slice(0, 12)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(' ');
+      return [
+        part.mpn,
+        part.brand,
+        enrich.catalog_name || part.category,
+        part.pkg,
+        part.value,
+        part.library_type,
+        enrich.description.slice(0, 220),
+        paramPairs.slice(0, 260),
+        part.tags.join(' '),
+        part.summary,
+        part.notes,
+      ]
+        .map((s) => String(s ?? '').trim())
+        .filter(Boolean)
+        .join(' | ');
+    };
+
     const reranker = this.getRerankerDriver(cfg);
+    let reranked = false;
     if (reranker.provider !== 'disabled' && query && ranked.length >= 2) {
-      const topK = Math.min(cfg.reranker.topK, ranked.length);
+      const topK = Math.min(Math.max(cfg.reranker.topK, Math.min(limit, 24)), ranked.length);
       const head = ranked.slice(0, topK);
-      const docs = head.map((entry) => buildPartDocumentText(entry.part));
+      const docs = head.map((entry) => buildRerankDoc(entry.part));
       const scores = await reranker.rerank(query, docs, topK);
       if (!scores || scores.length === 0) {
         degraded.push(`rerank: ${reranker.lastError ?? 'reranker 未返回结果'}`);
       } else {
+        reranked = true;
         const ordered: typeof head = [];
         for (const s of scores) {
           const entry = head[s.index];
-          if (entry && !ordered.includes(entry)) ordered.push(entry);
+          if (entry && !ordered.includes(entry)) {
+            entry.rerankScore = Number(calibrateRerankScore(s.score, reranker.provider).toFixed(4));
+            ordered.push(entry);
+          }
         }
         for (const entry of head) {
           if (!ordered.includes(entry)) ordered.push(entry);
         }
         for (const entry of ordered) entry.sources.add('rerank');
+        if (exactLcsc) {
+          const exactIdx = ordered.findIndex((e) => e.part.lcsc_id === exactLcsc);
+          if (exactIdx > 0) {
+            const [exactEntry] = ordered.splice(exactIdx, 1);
+            ordered.unshift(exactEntry);
+          }
+        }
         ranked = [...ordered, ...ranked.slice(topK)];
       }
     }
-    const results = ranked.slice(0, limit).map((entry) => ({
-      lcsc_id: entry.part.lcsc_id,
-      mpn: entry.part.mpn,
-      brand: entry.part.brand,
-      pkg: entry.part.pkg,
-      value: entry.part.value,
-      library_type: entry.part.library_type,
-      trust_level: entry.part.trust_level,
-      blacklisted: entry.part.blacklisted,
-      eda_device_uuid: entry.part.eda_device_uuid,
-      datasheet_path: entry.part.datasheet_path,
-      use_count: entry.part.use_count,
-      pins: entry.part.pins,
-      tags: entry.part.tags,
-      notes: entry.part.notes,
-      summary: entry.part.summary,
-      projects: entry.part.projects,
-      score: Number(entry.score.toFixed(6)),
-      match_sources: Array.from(entry.sources),
-    }));
+
+    const results: PartsMemorySearchResultItem[] = ranked.slice(0, limit).map((entry) => {
+      const enrich = enrichMap.get(entry.part.lcsc_id);
+      const mergedParams: Record<string, string> = {
+        ...(enrich?.params ?? {}),
+        ...entry.part.params,
+      };
+      const vecScore = vectorScoreById.get(entry.part.lcsc_id);
+      return {
+        lcsc_id: entry.part.lcsc_id,
+        mpn: entry.part.mpn,
+        brand: entry.part.brand,
+        pkg: entry.part.pkg,
+        package: entry.part.pkg,
+        ...(enrich
+          ? {
+              catalog_code: enrich.catalog_code,
+              catalog_name: enrich.catalog_name || entry.part.category,
+              series_id: enrich.series_id,
+              stock: enrich.stock,
+              unit_price: enrich.unit_price,
+              description: enrich.description,
+              datasheet_url: enrich.datasheet_url,
+              params: mergedParams,
+              datasheet_facts: enrich.datasheet_facts,
+            }
+          : {
+              catalog_name: entry.part.category,
+              params: entry.part.params,
+            }),
+        value: entry.part.value,
+        library_type: entry.part.library_type,
+        trust_level: entry.part.trust_level,
+        blacklisted: entry.part.blacklisted,
+        eda_device_uuid: entry.part.eda_device_uuid,
+        datasheet_path: entry.part.datasheet_path,
+        use_count: entry.part.use_count,
+        pins: entry.part.pins,
+        tags: entry.part.tags,
+        notes: entry.part.notes,
+        summary: entry.part.summary,
+        projects: entry.part.projects,
+        score: Number(entry.score.toFixed(6)),
+        ...(vecScore !== undefined ? { vector_score: Number(vecScore.toFixed(4)) } : {}),
+        ...(entry.rerankScore !== undefined ? { rerank_score: entry.rerankScore } : {}),
+        match_sources: Array.from(entry.sources),
+      };
+    });
     return {
       ok: true,
       ...(query ? { query } : {}),
+      scope,
       total: ranked.length,
       results,
       ...(spaceId ? { space_id: spaceId } : {}),
+      reranked,
+      embedding_provider: embedding.provider,
+      reranker_provider: reranker.provider,
       ...(degraded.length > 0 ? { degraded_reason: degraded } : {}),
     };
   }
@@ -961,9 +1163,29 @@ export class PartsMemoryService {
     partitionKey?: string;
     contentHash: string;
     docText: string;
+    seriesRef?: {
+      catalogCode: string;
+      catalogName?: string;
+      displayName: string;
+      repLcscId: string;
+    };
   }): void {
     const text = input.docText.trim();
     if (!text) return;
+    // 即使在 Lite 模式无 Embedding 驱动，也同步刷新系列指针，便于零 SQL/重排兜底
+    if (input.entityType === 'part_series' && input.seriesRef?.repLcscId) {
+      try {
+        this.store.upsertSeriesVectorRef({
+          series_id: input.entityId,
+          catalog_code: input.seriesRef.catalogCode,
+          catalog_name: input.seriesRef.catalogName ?? '',
+          display_name: input.seriesRef.displayName,
+          rep_lcsc_id: input.seriesRef.repLcscId,
+        });
+      } catch {
+        // best-effort
+      }
+    }
     void (async () => {
       try {
         const cfg = this.getMemoryConfig();
@@ -2199,6 +2421,38 @@ export class PartsMemoryService {
       this.store.resolveInferenceSpaceId() ||
       '';
     return this.store.pruneIdleSpaces(protectedSpaceId, maxSpaces ?? cfg.maxVectorSpaces);
+  }
+
+  deleteSpace(spaceId: string): {
+    ok: boolean;
+    deleted: boolean;
+    spaceId: string;
+    removedVectors: number;
+    vectorDbBytes: number;
+    error?: string;
+  } {
+    const target = String(spaceId ?? '').trim();
+    const res = this.store.deleteSpace(target);
+    if (res.deleted) {
+      const cfg = this.getMemoryConfig();
+      if (cfg.activeSpaceId?.trim() === target) {
+        if (!this.opts.readConfig) {
+          try {
+            updateMemoryToolsConfig({ activeSpaceId: '' });
+          } catch {
+            // best-effort
+          }
+        } else {
+          try {
+            const liveCfg = this.opts.readConfig();
+            if (liveCfg?.memory) liveCfg.memory.activeSpaceId = '';
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return res;
   }
 
   async testEmbedding(

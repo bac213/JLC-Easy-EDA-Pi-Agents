@@ -1186,9 +1186,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
 
     pi.registerTool({
       name: "query_parts_catalog",
-      label: "结构化参数选型与雷达查询",
+      label: "统一器件库参数选型与向量雷达查询",
       description:
-        "按品类强隔离与结构化数值条件（压差/噪声/PSRR/静态电流/容值/耐压/输入输出比值 8/2 等）在本地立创参数库（lcsc-catalog.db）执行确定性 SQL 过滤与排序，自动叠加私有已验证记忆与手册结论，并附带 5–8 条带差异高亮的选型雷达（同系列兄弟 + 跨厂亮点，非直接替代，用于激活选型视野；拍板仍需核验实时库存与 PDF 手册）。",
+        "按品类强隔离与结构化数值条件（压差/噪声/PSRR/静态电流/容值/耐压/输入输出比值 8/2 等）在本地统一器件库（parts-memory.db，公有立创参数与私有常用料合一）执行确定性 SQL 过滤与排序，支持按 scope 筛选私藏/置顶/已验证料与排除拉黑料，并附带 5–8 条向量×工程参数融合选型雷达（天然打通跨厂前缀与同系列兄弟，非直接替代，用于激活选型视野；拍板仍需核验实时库存与 PDF 手册）。",
       parameters: Type.Object({
         catalog: Type.Optional(
           Type.String({
@@ -1196,9 +1196,31 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               "品类编码前缀（如 '011501'、'013209'、'010201'）或别名（ldo / mlcc / resistor / inductor / tvs / mosfet / switch / mcu / usb）",
           }),
         ),
+        scope: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("all"),
+              Type.Literal("private"),
+              Type.Literal("pinned"),
+              Type.Literal("verified"),
+              Type.Literal("candidate"),
+              Type.Literal("blacklisted"),
+            ],
+            { description: "按公私作用域筛选：默认 'all'；'private' 仅查已收藏/常用料，'pinned'/'verified' 仅查置顶/已验证料" },
+          ),
+        ),
+        exclude_blacklisted: Type.Optional(
+          Type.Boolean({ description: "是否自动排除已拉黑物料（默认 true）" }),
+        ),
+        series_id: Type.Optional(
+          Type.String({ description: "按指定 series_id（如 '011501|1117'）展开同族全部电压/封装/厂家变体" }),
+        ),
+        dedupe_series: Type.Optional(
+          Type.Boolean({ description: "有源器件是否按系列折叠每族只出 1 颗代表（默认 true；展开同族时可设 false）" }),
+        ),
         query: Type.Optional(
           Type.String({
-            description: "可选型号/品牌/关键词补充过滤",
+            description: "可选型号/品牌/关键词补充过滤（单品类/语义查询自动融合向量近邻）",
           }),
         ),
         package: Type.Optional(
@@ -1262,6 +1284,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           "/api/parts/query",
           {
             catalog: params.catalog,
+            scope: params.scope,
+            exclude_blacklisted: params.exclude_blacklisted ?? true,
+            series_id: params.series_id,
+            dedupe_series: params.dedupe_series,
             query: params.query,
             package: params.package,
             basic_only: params.basic_only,

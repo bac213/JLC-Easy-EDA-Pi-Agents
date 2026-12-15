@@ -1660,6 +1660,31 @@ export class LcscCatalogStore {
     }));
   }
 
+  /** 按主键 O(1) 读取单条系列元数据（供 Write-Through 增量补向量使用）。 */
+  getSeriesById(seriesId: string): CatalogSeriesRecord | null {
+    this.assertOpen();
+    const sid = String(seriesId || '').trim();
+    if (!sid) return null;
+    const r = this.db.prepare('SELECT * FROM parts_series WHERE series_id = ?').get(sid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      series_id: String(r.series_id),
+      catalog_code: String(r.catalog_code),
+      catalog_name: String(r.catalog_name ?? ''),
+      display_name: String(r.display_name ?? ''),
+      brand_prefix: String(r.brand_prefix ?? ''),
+      official_series: String(r.official_series ?? ''),
+      rep_lcsc_id: String(r.rep_lcsc_id ?? ''),
+      overview_text: String(r.overview_text ?? ''),
+      feature_bullets: safeJsonParse<string[]>(r.feature_bullets_json, []),
+      function_tags: safeJsonParse<string[]>(r.function_tags_json, []),
+      content_hash: String(r.content_hash ?? ''),
+      updated_at: Number(r.updated_at ?? 0),
+    };
+  }
+
   checkpointPassive(): void {
     this.assertOpen();
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');

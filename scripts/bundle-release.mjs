@@ -88,7 +88,7 @@ await fs.mkdir(path.join(agentReleaseDir, 'workspaces'), { recursive: true });
 //     --extension / --system-prompt when those files exist — so a pi-home
 //     without them silently leaves every role with `read` and nothing else.
 const assetsDir = path.join(rootDir, 'packages', 'agent-assets');
-for (const entry of ['extensions', 'prompts', 'lessons']) {
+for (const entry of ['extensions', 'prompts', 'lessons', 'subcircuits']) {
   const from = path.join(assetsDir, entry);
   if (await exists(from)) {
     await fs.cp(from, path.join(agentReleaseDir, 'pi-home', entry), { recursive: true });

@@ -29,6 +29,7 @@ type ActionName =
   | "reindex"
   | "compact"
   | "prune_spaces"
+  | "delete_space"
   | "catalog_reindex"
   | "catalog_reindex_status"
   | "merge_package"
@@ -42,6 +43,7 @@ const ACTIONS: Record<ActionName, { method: "GET" | "POST"; path: string; timeou
   reindex: { method: "POST", path: "/api/memory/reindex" },
   compact: { method: "POST", path: "/api/memory/compact" },
   prune_spaces: { method: "POST", path: "/api/memory/prune-spaces" },
+  delete_space: { method: "POST", path: "/api/memory/delete-space" },
   catalog_reindex: { method: "POST", path: "/api/memory/catalog-reindex" },
   catalog_reindex_status: { method: "GET", path: "/api/memory/catalog-reindex/status" },
   merge_package: {
@@ -134,6 +136,7 @@ export async function POST(req: Request) {
   const body = await readJson<{
     action?: string;
     maxSpaces?: number;
+    spaceId?: string;
     rebuildSeries?: boolean;
     force?: boolean;
     batchSize?: number;
@@ -165,6 +168,10 @@ export async function POST(req: Request) {
       init.body = JSON.stringify(
         typeof body.maxSpaces === "number" ? { maxSpaces: body.maxSpaces } : {},
       );
+    } else if (action === "delete_space") {
+      init.body = JSON.stringify({
+        spaceId: typeof body.spaceId === "string" ? body.spaceId.trim() : "",
+      });
     } else if (action === "unified_reindex" || action === "catalog_reindex") {
       init.body = JSON.stringify({
         rebuildSeries: body.rebuildSeries !== false,

@@ -497,8 +497,16 @@ function loadExistingSeriesCounts(dbPath) {
   try {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
+      const tbls = new Set(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('parts','lcsc_parts')")
+          .all()
+          .map((r) => String(r.name)),
+      );
+      const partsTable = tbls.has('parts') ? 'parts' : tbls.has('lcsc_parts') ? 'lcsc_parts' : '';
+      if (!partsTable) return counts;
       const rows = db
-        .prepare("SELECT series_id, COUNT(*) AS c FROM lcsc_parts WHERE series_id <> '' GROUP BY series_id")
+        .prepare(`SELECT series_id, COUNT(*) AS c FROM ${partsTable} WHERE series_id <> '' GROUP BY series_id`)
         .all();
       for (const r of rows) {
         counts.set(String(r.series_id), Number(r.c ?? 0));

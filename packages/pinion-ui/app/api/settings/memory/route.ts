@@ -15,7 +15,7 @@ function daemonUrl(): string {
 
 type MemoryEmbeddingProvider = "disabled" | "local-onnx" | "openai-compatible";
 type MemoryRerankerProvider = "disabled" | "local-onnx" | "rerank-api";
-type MemoryOnnxDevice = "auto" | "cpu" | "dml" | "cuda" | "coreml";
+type MemoryOnnxDevice = "auto" | "webgpu" | "dml" | "cpu" | "cuda" | "coreml";
 type MemoryTrustLevel = "candidate" | "verified";
 type MemoryVectorQuant = "fp16" | "int8";
 type MemoryTarget = "embedding" | "reranker" | "summarizer";
@@ -98,7 +98,7 @@ const RERANKER_PROVIDERS: readonly MemoryRerankerProvider[] = [
   "local-onnx",
   "rerank-api",
 ];
-const ONNX_DEVICES: readonly MemoryOnnxDevice[] = ["auto", "cpu", "dml", "cuda", "coreml"];
+const ONNX_DEVICES: readonly MemoryOnnxDevice[] = ["auto", "webgpu", "dml", "cpu", "cuda", "coreml"];
 
 const BUILTIN_BASE_URLS: Record<string, string> = {
   siliconflow: "https://api.siliconflow.cn/v1",
@@ -915,7 +915,8 @@ export async function PUT(req: Request) {
       }
     }
 
-    return ok(toClientView(next, presetsStore));
+    const { daemonOnline, stats } = await fetchDaemonStats();
+    return ok({ ...toClientView(next, presetsStore), stats, daemonOnline });
   } catch (err) {
     return mapControlError(err);
   }
@@ -1166,10 +1167,16 @@ async function runDirectExternalTest(
       return { ok: false, latencyMs: Date.now() - started, error: "无效的 Embedding Base URL" };
     }
     const dims = typeof payload.dimensions === "number" && payload.dimensions > 0 ? payload.dimensions : undefined;
+    const isMistral = rawProv.toLowerCase() === "mistral" || /mistral\.ai/i.test(baseUrl);
+    const dimField = isMistral
+      ? /codestral-embed/i.test(modelId)
+        ? "output_dimension"
+        : null
+      : "dimensions";
     const reqBody: Record<string, unknown> = {
       model: modelId,
       input: ["立创物料记忆库连接测试 100nF 0402"],
-      ...(dims ? { dimensions: dims } : {}),
+      ...(dims && dimField ? { [dimField]: dims } : {}),
     };
     let res = await fetch(endpoint, {
       method: "POST",
@@ -1178,8 +1185,8 @@ async function runDirectExternalTest(
       cache: "no-store",
       signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
     });
-    if (!res.ok && dims) {
-      delete reqBody.dimensions;
+    if (!res.ok && dims && dimField) {
+      delete reqBody[dimField];
       res = await fetch(endpoint, {
         method: "POST",
         headers,
@@ -1356,6 +1363,10 @@ async function handleProviderTest(
         ok: Boolean(res.ok && data.ok),
         latencyMs: typeof data.latencyMs === "number" ? data.latencyMs : Date.now() - started,
         detectedDim: typeof data.detectedDim === "number" ? data.detectedDim : undefined,
+        device: typeof data.device === "string" ? data.device : undefined,
+        dtype: typeof data.dtype === "string" ? data.dtype : undefined,
+        requestedDevice: typeof data.requestedDevice === "string" ? data.requestedDevice : undefined,
+        fallbackWarning: typeof data.fallbackWarning === "string" ? data.fallbackWarning : undefined,
         model: typeof data.model === "string" ? data.model : undefined,
         detail: typeof data.detail === "string" ? data.detail : undefined,
         error: typeof data.error === "string" ? data.error : undefined,
@@ -1452,7 +1463,8 @@ export async function POST(req: Request) {
         activePresetId: preset.id,
         presets: nextPresets.slice(0, 30),
       });
-      return ok(toClientView(next, savedStore));
+      const { daemonOnline, stats } = await fetchDaemonStats();
+      return ok({ ...toClientView(next, savedStore), stats, daemonOnline });
     }
 
     if (action === "apply_preset") {
@@ -1463,7 +1475,8 @@ export async function POST(req: Request) {
       if (!target) return ok({ ok: false, error: "未找到对应配置方案" }, { status: 404 });
       writeMemorySection(target.config);
       const savedStore = writePresetsFile({ activePresetId: target.id, presets: store.presets });
-      return ok(toClientView(target.config, savedStore));
+      const { daemonOnline, stats } = await fetchDaemonStats();
+      return ok({ ...toClientView(target.config, savedStore), stats, daemonOnline });
     }
 
     if (action === "delete_preset") {

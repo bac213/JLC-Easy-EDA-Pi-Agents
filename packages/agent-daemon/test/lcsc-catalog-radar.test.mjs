@@ -7,6 +7,7 @@ import {
   extractSeriesMetadata,
   parseOfficialAttr,
   parseQuantity,
+  resolveCanonicalKey,
 } from '../dist/tools/lcscParamParser.js';
 import { LcscCatalogStore } from '../dist/tools/lcscCatalogStore.js';
 import { PartsMemoryStore } from '../dist/tools/partsMemoryStore.js';
@@ -577,6 +578,138 @@ test('Unified 1-SQL catalog supports scope filtering, in-place promotion, and pu
   } finally {
     mem.close();
     cat.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('canonical key ordering, ± signed vs unsigned semantics, MΩ/ppb units, and cross-brand inductor rated_current', () => {
+  // 1. Vrwm MUST precede 工作电压 -> vin even without hard-coded param_13427_nt
+  assert.equal(resolveCanonicalKey('', '反向工作电压(Vrwm)'), 'vrwm');
+  assert.equal(resolveCanonicalKey('param_99999_nt', '反向截止电压(Vrwm)'), 'vrwm');
+  assert.equal(resolveCanonicalKey('', '反向关断电压'), 'vrwm');
+  assert.equal(resolveCanonicalKey('', '工作电压'), 'vin');
+  assert.equal(resolveCanonicalKey('', '额定电压'), 'voltage_rating');
+
+  // 2. Cross-brand inductor / bead rated_current + freq_stability + vgs_max + esd + 误差
+  assert.equal(resolveCanonicalKey('param_11295_n', '额定电流'), 'rated_current');
+  assert.equal(resolveCanonicalKey('param_34829_n', '额定电流'), 'rated_current');
+  assert.equal(resolveCanonicalKey('', '温升电流(Irms)'), 'rated_current');
+  assert.equal(resolveCanonicalKey('', '频率稳定度'), 'freq_stability');
+  assert.equal(resolveCanonicalKey('', '常温频差'), 'freq_stability');
+  assert.equal(resolveCanonicalKey('', '标称频率'), 'frequency');
+  assert.equal(resolveCanonicalKey('param_33353_s', '栅极电压(Vgs)'), 'vgs_max');
+  assert.equal(resolveCanonicalKey('', '阈值电压(Vgs(th))'), 'vgs_th');
+  assert.equal(resolveCanonicalKey('param_14115_s', '静电保护'), 'esd');
+  assert.equal(resolveCanonicalKey('param_12994_s', '误差'), 'tolerance');
+  assert.equal(resolveCanonicalKey('param_34607_n', '增益误差'), 'param_34607_n');
+
+  // 3. MΩ / mΩ case sensitivity (after removing dead key mω_big) + ppb -> ppm
+  const rMega = parseQuantity('10MΩ', 'resistance');
+  const rMilli = parseQuantity('10mΩ', 'resistance');
+  assert.deepEqual(rMega, { min: 1e7, max: 1e7, canonicalUnit: 'Ω', rawUnit: 'MΩ' });
+  assert.deepEqual(rMilli, { min: 0.01, max: 0.01, canonicalUnit: 'Ω', rawUnit: 'mΩ' });
+  const stabPpb = parseQuantity('±100ppb', 'freq_stability');
+  assert.ok(stabPpb && Math.abs(stabPpb.min - 0.1) < 1e-9 && stabPpb.max === stabPpb.min && stabPpb.canonicalUnit === 'ppm');
+
+  // 4. ± semantics: unsigned half-width magnitude for tolerance/temp_coeff/freq_stability/esd,
+  //    signed symmetric interval [-X, +X] for physical bipolar voltages/currents (Vgs, Vout, Vee~Vcc)
+  assert.deepEqual(parseQuantity('±10%', 'tolerance'), { min: 10, max: 10, canonicalUnit: '%', rawUnit: '%' });
+  assert.deepEqual(parseQuantity('±100ppm/℃', 'temp_coeff'), { min: 100, max: 100, canonicalUnit: 'ppm/℃', rawUnit: 'ppm/℃' });
+  assert.deepEqual(parseQuantity('±15kV', 'esd'), { min: 15000, max: 15000, canonicalUnit: 'V', rawUnit: 'kV' });
+  assert.deepEqual(parseQuantity('±10V', 'vgs_max'), { min: -10, max: 10, canonicalUnit: 'V', rawUnit: 'V' });
+  assert.deepEqual(parseQuantity('±12V', 'vout'), { min: -12, max: 12, canonicalUnit: 'V', rawUnit: 'V' });
+
+  // 5. End-to-end SQL filtering on rated_current, vrwm (non-hardcoded code), tolerance <=, and bipolar vgs_max covers
+  const dir = makeTmpDir('lcsc-parser-fix-');
+  const dbPath = path.join(dir, 'parts-memory.db');
+  const store = new LcscCatalogStore({ dbPath, memoryDir: dir });
+  try {
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C110001',
+        catalogCode: '010305',
+        catalogName: '功率电感',
+        productModel: 'SWPA4018S4R7MT',
+        package: '4018',
+        attrs: [
+          { code: 'param_11295_n', name: '额定电流', value: '2.5A' },
+          { code: 'param_11296_n', name: '饱和电流(Isat)', value: '3.2A' },
+          { code: 'param_12994_s', name: '误差', value: '±20%' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C110002',
+        catalogCode: '010324',
+        catalogName: '一体成型电感',
+        productModel: 'MWSA0402S-4R7MT',
+        package: '0420',
+        attrs: [
+          { code: 'param_34829_n', name: '额定电流', value: '1.2A' },
+          { code: 'param_34830_n', name: '饱和电流(Isat)', value: '1.8A' },
+          { code: 'param_12994_s', name: '误差', value: '±1%' },
+        ],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C110003',
+        catalogCode: '010510',
+        catalogName: 'MOSFET',
+        productModel: 'AO3401A',
+        package: 'SOT-23',
+        attrs: [{ code: 'param_33353_s', name: '栅极电压(Vgs)', value: '±12V' }],
+      }),
+    );
+    store.upsertOfficialPart(
+      makePart({
+        lcscId: 'C110004',
+        catalogCode: '010525',
+        catalogName: 'TVS',
+        productModel: 'ESD5Z5.0',
+        package: 'SOD-523',
+        attrs: [{ code: 'param_custom_vrwm', name: '反向工作电压(Vrwm)', value: '5V' }],
+      }),
+    );
+
+    // Cross-subclass inductor rated_current filter works!
+    const indQ = store.queryCatalog({
+      catalog: 'inductor',
+      filters: [{ param: 'rated_current', op: '>=', value: '2A' }],
+    });
+    assert.deepEqual(indQ.results.map((r) => r.lcsc_id), ['C110001']);
+
+    // Tolerance <= 5% keeps ±1% and rejects ±20% (unsigned magnitude prevents -20 <= 5 false positive!)
+    const tolQ = store.queryCatalog({
+      catalog: 'inductor',
+      filters: [{ param: 'tolerance', op: '<=', value: '5%' }],
+    });
+    assert.deepEqual(tolQ.results.map((r) => r.lcsc_id), ['C110002']);
+
+    // Bipolar Vgs ±12V supports both negative covers (-8V) and >= 10V!
+    const vgsQ = store.queryCatalog({
+      catalog: 'mosfet',
+      filters: [
+        { param: 'vgs_max', op: 'covers', value: '-8V' },
+        { param: 'vgs_max', op: '>=', value: '10V' },
+      ],
+    });
+    assert.deepEqual(vgsQ.results.map((r) => r.lcsc_id), ['C110003']);
+
+    // TVS with non-hardcoded param_code still resolves to vrwm (NOT vin)!
+    const tvsQ = store.queryCatalog({
+      catalog: 'tvs',
+      filters: [{ param: '反向工作电压(Vrwm)', op: '<=', value: '5V' }],
+    });
+    assert.deepEqual(tvsQ.results.map((r) => r.lcsc_id), ['C110004']);
+    const tvsVinQ = store.queryCatalog({
+      catalog: 'tvs',
+      filters: [{ param: 'vin', op: '<=', value: '5V' }],
+    });
+    assert.deepEqual(tvsVinQ.results.map((r) => r.lcsc_id), []);
+  } finally {
+    store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

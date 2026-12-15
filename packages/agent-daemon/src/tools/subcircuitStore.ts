@@ -15,6 +15,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { buildCjkBigrams, normalizeLcscId } from './partsMemoryStore.js';
 import { getLcscCatalogStore, type RadarNeighborItem } from './lcscCatalogStore.js';
@@ -330,12 +331,24 @@ function toFtsQuery(raw: string): string {
   return terms.join(' OR ');
 }
 
+function resolveDefaultSubcircuitSeedPaths(): string[] {
+  const paths: string[] = [];
+  paths.push(path.join(resolvePiHomeDir(), 'subcircuits', 'seed-modules.json'));
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    paths.push(path.resolve(here, '..', '..', '..', 'agent-assets', 'subcircuits', 'seed-modules.json'));
+  } catch {
+    // ignore
+  }
+  return Array.from(new Set(paths));
+}
+
 export class SubcircuitStore {
   readonly dbPath: string;
   private db: DatabaseSync;
   private closed = false;
 
-  constructor(options: { dbPath?: string; memoryDir?: string } = {}) {
+  constructor(options: { dbPath?: string; memoryDir?: string; seedDefaults?: boolean; seedFilePath?: string } = {}) {
     const dir =
       options.memoryDir ??
       (options.dbPath
@@ -351,6 +364,44 @@ export class SubcircuitStore {
     this.db.exec('PRAGMA journal_size_limit = 16777216');
     this.db.exec('PRAGMA wal_autocheckpoint = 1000');
     this.db.exec(SUBCIRCUIT_SCHEMA);
+    if (options.seedDefaults === true) {
+      this.seedDefaultModules(options.seedFilePath);
+    }
+  }
+
+  /** 幂等补齐官方/经典冷启动子电路种子模块（按 module_id / topology_hash 去重，绝不覆盖用户修改）。 */
+  seedDefaultModules(explicitSeedFilePath?: string): { seeded: number; skipped: number } {
+    const candidates = explicitSeedFilePath ? [explicitSeedFilePath] : resolveDefaultSubcircuitSeedPaths();
+    const seedPath = candidates.find((p) => p && fs.existsSync(p));
+    if (!seedPath) return { seeded: 0, skipped: 0 };
+    let items: SubcircuitUpsertInput[] = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as unknown;
+      if (Array.isArray(parsed)) items = parsed as SubcircuitUpsertInput[];
+    } catch {
+      return { seeded: 0, skipped: 0 };
+    }
+    let seeded = 0;
+    let skipped = 0;
+    for (const item of items) {
+      if (!item || !item.title || !item.blueprint) continue;
+      if (item.module_id && this.getModule(item.module_id)) {
+        skipped += 1;
+        continue;
+      }
+      const norm = normalizeBlueprintRefs(item.blueprint);
+      const topoHash = computeTopologyHash(norm.blueprint, item.output_rails ?? []);
+      const existingTopo = this.db
+        .prepare('SELECT module_id FROM subcircuit_modules WHERE topology_hash = ? LIMIT 1')
+        .get(topoHash) as { module_id?: string } | undefined;
+      if (existingTopo?.module_id) {
+        skipped += 1;
+        continue;
+      }
+      this.upsertModule(item);
+      seeded += 1;
+    }
+    return { seeded, skipped };
   }
 
   close(): void {
@@ -512,6 +563,108 @@ export class SubcircuitStore {
       .prepare('UPDATE subcircuit_modules SET trust_level = ?, updated_at = ? WHERE module_id = ?')
       .run(trust, Date.now(), moduleId);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  /** 就地更新模组元信息与信任等级（如实测打板点亮升级 board_proven、补充适用边界与取舍），同步刷新 FTS5。 */
+  patchModule(
+    moduleId: string,
+    patch: {
+      title?: string;
+      domain?: ModuleDomain;
+      summary?: string;
+      key_tradeoffs?: string;
+      trust_level?: ModuleTrustLevel;
+      input_rails?: string[];
+      output_rails?: string[];
+      interfaces?: string[];
+    },
+  ): SubcircuitModuleRecord | null {
+    const existing = this.getModule(moduleId);
+    if (!existing) return null;
+    const title = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : existing.title;
+    const domain = patch.domain ?? existing.domain;
+    const summary = typeof patch.summary === 'string' ? patch.summary.trim() : existing.summary;
+    const keyTradeoffs =
+      typeof patch.key_tradeoffs === 'string' ? patch.key_tradeoffs.trim() : existing.key_tradeoffs;
+    const trustLevel = patch.trust_level ?? existing.trust_level;
+    const inputRails = Array.isArray(patch.input_rails)
+      ? patch.input_rails.map((s) => String(s).trim()).filter(Boolean)
+      : existing.input_rails;
+    const outputRails = Array.isArray(patch.output_rails)
+      ? patch.output_rails.map((s) => String(s).trim()).filter(Boolean)
+      : existing.output_rails;
+    const interfaces = Array.isArray(patch.interfaces)
+      ? patch.interfaces.map((s) => String(s).trim()).filter(Boolean)
+      : existing.interfaces;
+    const contentHash = crypto
+      .createHash('sha256')
+      .update(`${title}|${domain}|${summary}|${keyTradeoffs}|${existing.topology_hash}|${JSON.stringify(existing.blueprint)}`)
+      .digest('hex')
+      .slice(0, 16);
+    const ftsText = buildCjkBigrams(
+      [
+        title,
+        domain,
+        summary,
+        keyTradeoffs,
+        inputRails.join(' '),
+        outputRails.join(' '),
+        interfaces.join(' '),
+        existing.core_lcsc_ids.join(' '),
+        existing.blueprint.components.map((c) => `${c.part ?? ''} ${c.value ?? ''} ${c.lcsc ?? ''}`).join(' '),
+      ]
+        .filter(Boolean)
+        .join(' '),
+    );
+    const now = Date.now();
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `UPDATE subcircuit_modules SET
+            title = ?, domain = ?, summary = ?, key_tradeoffs = ?,
+            input_rails = ?, output_rails = ?, interfaces = ?,
+            trust_level = ?, content_hash = ?, updated_at = ?
+           WHERE module_id = ?`,
+        )
+        .run(
+          title,
+          domain,
+          summary,
+          keyTradeoffs,
+          JSON.stringify(inputRails),
+          JSON.stringify(outputRails),
+          JSON.stringify(interfaces),
+          trustLevel,
+          contentHash,
+          now,
+          moduleId,
+        );
+      this.db.prepare('DELETE FROM subcircuit_modules_fts WHERE module_id = ?').run(moduleId);
+      this.db
+        .prepare('INSERT INTO subcircuit_modules_fts (module_id, domain, search_text) VALUES (?, ?, ?)')
+        .run(moduleId, domain, ftsText);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getModule(moduleId);
+  }
+
+  deleteModule(moduleId: string): boolean {
+    const id = String(moduleId ?? '').trim();
+    if (!id) return false;
+    this.db.exec('BEGIN');
+    try {
+      const res = this.db.prepare('DELETE FROM subcircuit_modules WHERE module_id = ?').run(id);
+      this.db.prepare('DELETE FROM subcircuit_modules_fts WHERE module_id = ?').run(id);
+      this.db.exec('COMMIT');
+      return Number(res.changes ?? 0) > 0;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   searchModules(opts: {
@@ -784,7 +937,10 @@ export function getSubcircuitStore(): SubcircuitStore {
     } catch {
       // ignore
     }
-    singletonSubcircuitStore = { key, store: new SubcircuitStore({ memoryDir: key }) };
+    singletonSubcircuitStore = {
+      key,
+      store: new SubcircuitStore({ memoryDir: key, seedDefaults: true }),
+    };
   }
   return singletonSubcircuitStore.store;
 }

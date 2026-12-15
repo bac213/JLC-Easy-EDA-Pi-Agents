@@ -158,7 +158,7 @@ const SERIES_TARGETS = [
 
 function parseArgs(argv) {
   const args = {
-    dbPath: path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'lcsc-catalog.db'),
+    dbPath: path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'parts-memory.db'),
     concurrency: 2,
     delayMs: 420,
     gapLimit: 360,
@@ -206,13 +206,27 @@ function formatOhmQuery(ohm) {
   return `${Number(ohm.toPrecision(3))}R`;
 }
 
+function resolvePartsTableNames(db) {
+  const tbls = new Set(
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('parts','parts_attrs','lcsc_parts','lcsc_attrs')")
+      .all()
+      .map((r) => String(r.name)),
+  );
+  return {
+    parts: tbls.has('parts') ? 'parts' : 'lcsc_parts',
+    attrs: tbls.has('parts_attrs') ? 'parts_attrs' : 'lcsc_attrs',
+  };
+}
+
 function buildCatalogNameMap(dbPath) {
   const map = new Map(Object.entries(FALLBACK_CATALOG_CODES));
   if (fs.existsSync(dbPath)) {
     const ro = new DatabaseSync(dbPath, { readOnly: true });
     try {
+      const { parts } = resolvePartsTableNames(ro);
       const rows = ro
-        .prepare("SELECT catalog_name, catalog_code, COUNT(*) AS c FROM lcsc_parts WHERE catalog_name <> '' AND catalog_code <> '' GROUP BY catalog_name, catalog_code ORDER BY c DESC")
+        .prepare(`SELECT catalog_name, catalog_code, COUNT(*) AS c FROM ${parts} WHERE catalog_name <> '' AND catalog_code <> '' GROUP BY catalog_name, catalog_code ORDER BY c DESC`)
         .all();
       for (const r of rows) {
         if (!map.has(String(r.catalog_name))) {
@@ -401,7 +415,8 @@ async function main() {
   const existingIds = new Set();
   {
     const roIds = new DatabaseSync(args.dbPath, { readOnly: true });
-    for (const r of roIds.prepare('SELECT lcsc_id FROM lcsc_parts').all()) {
+    const { parts } = resolvePartsTableNames(roIds);
+    for (const r of roIds.prepare(`SELECT lcsc_id FROM ${parts}`).all()) {
       existingIds.add(String(r.lcsc_id));
     }
     roIds.close();
@@ -432,10 +447,11 @@ async function main() {
   const skipSeriesPrefixCount = new Map();
   {
     const roCnt = new DatabaseSync(args.dbPath, { readOnly: true });
+    const { parts } = resolvePartsTableNames(roCnt);
     for (const t of SERIES_TARGETS) {
       const prefix = t.kw.replace(/-07$|FR$|KR$|BTC$/i, '').toUpperCase();
       const row = roCnt
-        .prepare("SELECT COUNT(*) AS c FROM lcsc_parts WHERE UPPER(model) LIKE ?")
+        .prepare(`SELECT COUNT(*) AS c FROM ${parts} WHERE UPPER(model) LIKE ?`)
         .get(`${prefix}%`);
       skipSeriesPrefixCount.set(t.kw, Number(row?.c ?? 0));
     }
@@ -500,13 +516,14 @@ async function main() {
     }
     // 查询现有各封装已覆盖阻值
     const ro = new DatabaseSync(args.dbPath, { readOnly: true });
+    const { parts, attrs } = resolvePartsTableNames(ro);
     const existingByPkg = new Map();
     for (const pkg of pkgs) {
       const rows = ro
         .prepare(
           `SELECT DISTINCT a.value_min AS v
-           FROM lcsc_parts p
-           JOIN lcsc_attrs a ON a.lcsc_id = p.lcsc_id
+           FROM ${parts} p
+           JOIN ${attrs} a ON a.lcsc_id = p.lcsc_id
            WHERE p.catalog_code = '010106' AND p.package = ? AND a.canonical_key = 'resistance' AND a.value_min IS NOT NULL`,
         )
         .all(pkg);

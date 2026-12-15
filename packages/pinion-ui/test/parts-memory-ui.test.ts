@@ -457,6 +457,10 @@ describe("tools-config.json integrity", () => {
       }),
     );
     expect(res.status).toBe(200);
+    const putJson = (await res.json()) as { data?: Record<string, unknown> };
+    expect(putJson.data).toBeDefined();
+    expect("stats" in (putJson.data ?? {})).toBe(true);
+    expect("daemonOnline" in (putJson.data ?? {})).toBe(true);
 
     const after = read();
     expect(after.search.provider).toBe("auto");

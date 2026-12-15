@@ -113,11 +113,27 @@ export interface PartUpsertResult {
   part: PartMemoryRecord;
 }
 
+export type PartsSearchScope = 'all' | 'private' | 'pinned' | 'verified' | 'candidate' | 'blacklisted';
+
 export interface PartsMemorySearchFilters {
+  scope?: PartsSearchScope;
+  catalog_prefixes?: string[];
   pkg?: string;
   basic_only?: boolean;
   verified_only?: boolean;
   include_blacklisted?: boolean;
+}
+
+export interface PartCatalogEnrichment {
+  catalog_code: string;
+  catalog_name: string;
+  series_id: string;
+  stock: number | null;
+  unit_price: number | null;
+  description: string;
+  datasheet_url: string;
+  params: Record<string, string>;
+  datasheet_facts: DatasheetFactRecord[];
 }
 
 export interface ListPartsFilter {
@@ -135,6 +151,14 @@ export interface PartCandidate {
   score: number;
 }
 
+export interface EntityMissingBreakdown {
+  part: number;
+  module: number;
+  lesson: number;
+  part_series: number;
+  total: number;
+}
+
 export interface EmbeddingSpaceInfo {
   space_id: string;
   provider: string;
@@ -147,6 +171,8 @@ export interface EmbeddingSpaceInfo {
   module_vectors: number;
   lesson_vectors: number;
   entity_vectors: number;
+  blob_bytes: number;
+  missing?: EntityMissingBreakdown;
   last_used_at: number;
   created_at: number;
 }
@@ -236,6 +262,7 @@ export interface PartsMemoryStats {
   activeSpaceId?: string;
   configuredSpaceId?: string;
   missingVectorsForActiveSpace?: number;
+  missingByEntityForActiveSpace?: EntityMissingBreakdown;
   seriesRefsCount?: number;
   catalogDbPath?: string;
   catalogDbBytes?: number;
@@ -2158,6 +2185,31 @@ export function mergeBusinessDatabase(
       }
     }
 
+    // 大事务合并后自动截断 WAL，避免导入 60~500MB 参数包后 -wal 翻倍长期占盘
+    try {
+      if (
+        report.insertedParts +
+          report.updatedParts +
+          report.mergedPrivateParts +
+          report.mergedFacts +
+          report.mergedModules +
+          report.mergedLessons +
+          report.mergedSeries >
+        0
+      ) {
+        coreDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      }
+    } catch {
+      // best-effort WAL truncate (e.g. if another reader holds a snapshot)
+    }
+    if (report.mergedVectors > 0 && vectorDb) {
+      try {
+        vectorDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // best-effort
+      }
+    }
+
     report.ok = true;
     return report;
   } catch (err) {
@@ -3224,11 +3276,37 @@ export class PartsMemoryStore {
     filters: PartsMemorySearchFilters,
     alias: string,
   ): { sql: string; params: Array<string | number> } {
-    const clauses: string[] = [`(${alias}.trust_level <> 'catalog' OR ${alias}.blacklisted = 1)`];
+    const scope: PartsSearchScope = filters.scope ?? 'private';
+    const clauses: string[] = [];
     const params: Array<string | number> = [];
-    if (filters.include_blacklisted !== true) {
-      clauses.push(`${alias}.blacklisted = 0`);
+
+    if (scope === 'blacklisted') {
+      clauses.push(`${alias}.blacklisted = 1`);
+    } else if (scope === 'pinned') {
+      clauses.push(`${alias}.trust_level = 'pinned'`);
+      if (filters.include_blacklisted !== true) clauses.push(`${alias}.blacklisted = 0`);
+    } else if (scope === 'verified') {
+      clauses.push(`${alias}.trust_level = 'verified'`);
+      if (filters.include_blacklisted !== true) clauses.push(`${alias}.blacklisted = 0`);
+    } else if (scope === 'candidate') {
+      clauses.push(`${alias}.trust_level = 'candidate'`);
+      if (filters.include_blacklisted !== true) clauses.push(`${alias}.blacklisted = 0`);
+    } else if (scope === 'all') {
+      if (filters.include_blacklisted !== true) clauses.push(`${alias}.blacklisted = 0`);
+    } else {
+      // Default 'private' scope preserves backward compatibility for search_parts_memory tool & tests
+      clauses.push(`(${alias}.trust_level <> 'catalog' OR ${alias}.blacklisted = 1)`);
+      if (filters.include_blacklisted !== true) {
+        clauses.push(`${alias}.blacklisted = 0`);
+      }
     }
+
+    const prefixes = (filters.catalog_prefixes ?? []).map((p) => p.trim()).filter(Boolean);
+    if (prefixes.length > 0) {
+      clauses.push(`(${prefixes.map(() => `${alias}.catalog_code LIKE ?`).join(' OR ')})`);
+      for (const prefix of prefixes) params.push(`${prefix}%`);
+    }
+
     const pkg = (filters.pkg ?? '').trim().toLowerCase();
     if (pkg) {
       clauses.push(`LOWER(${alias}.package) LIKE ?`);
@@ -3237,10 +3315,13 @@ export class PartsMemoryStore {
     if (filters.basic_only) {
       clauses.push(`${alias}.library_type IN ('basic', 'preferred')`);
     }
-    if (filters.verified_only) {
+    if (filters.verified_only && scope !== 'pinned' && scope !== 'verified') {
       clauses.push(`${alias}.trust_level IN ('verified', 'pinned')`);
     }
-    return { sql: ` AND ${clauses.join(' AND ')}`, params };
+    return {
+      sql: clauses.length > 0 ? ` AND ${clauses.join(' AND ')}` : '',
+      params,
+    };
   }
 
   private listFilteredIds(filters: PartsMemorySearchFilters): Set<string> {
@@ -3405,7 +3486,7 @@ export class PartsMemoryStore {
     if (!trimmed || !exprs.or) {
       const rows = this.core
         .prepare(
-          `SELECT p.* FROM parts p WHERE 1=1${sql} ORDER BY CASE p.trust_level WHEN 'pinned' THEN 3 WHEN 'verified' THEN 2 WHEN 'candidate' THEN 1 ELSE 0 END DESC, p.use_count DESC, p.last_used_at DESC LIMIT ?`,
+          `SELECT p.* FROM parts p WHERE 1=1${sql} ORDER BY CASE p.trust_level WHEN 'pinned' THEN 3 WHEN 'verified' THEN 2 WHEN 'candidate' THEN 1 ELSE 0 END DESC, p.use_count DESC, p.last_used_at DESC, CASE p.library_type WHEN 'basic' THEN 2 WHEN 'preferred' THEN 1 ELSE 0 END DESC, p.stock DESC LIMIT ?`,
         )
         .all(...(params as never[]), capped as never) as Array<Record<string, unknown>>;
       return rows.map((row, idx) => ({
@@ -3430,6 +3511,210 @@ export class PartsMemoryStore {
       if (strict.length > 0) return strict;
     }
     return run(exprs.or);
+  }
+
+  /**
+   * 型号/LCSC 编号/系列名子串词法召回（补足 FTS5 unicode61 对 `1117` -> `AMS1117-3.3` 等中缀子串的盲区）。
+   */
+  searchLexicalPartCandidates(
+    query: string,
+    filters: PartsMemorySearchFilters = {},
+    limit = 40,
+  ): PartCandidate[] {
+    this.assertOpen();
+    const trimmed = (query ?? '').trim();
+    if (!trimmed) return [];
+    const capped = Math.min(Math.max(1, Math.round(limit)), 200);
+    const { sql, params } = this.buildFilterSql(filters, 'p');
+
+    // Exact LCSC ID fast path
+    if (LCSC_ID_RE.test(trimmed)) {
+      const norm = normalizeLcscId(trimmed);
+      const rows = this.core
+        .prepare(`SELECT p.* FROM parts p WHERE p.lcsc_id = ?${sql} LIMIT ?`)
+        .all(norm, ...(params as never[]), capped as never) as Array<Record<string, unknown>>;
+      return rows.map((row) => ({ part: rowToRecord(row), score: 1.0 }));
+    }
+
+    const tokens = trimmed
+      .toLowerCase()
+      .split(/[\s,;/|]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2)
+      .slice(0, 6);
+    if (tokens.length === 0) return [];
+
+    const firstNorm = tokens[0].replace(/[^a-z0-9]/g, '');
+    const orderSql = `ORDER BY
+      CASE
+        WHEN LOWER(p.model) = ? THEN 5
+        WHEN LOWER(p.model) LIKE ? THEN 4
+        WHEN LOWER(p.official_series) = ? THEN 3
+        WHEN LOWER(p.model) LIKE ? THEN 2
+        ELSE 1
+      END DESC,
+      CASE p.trust_level WHEN 'pinned' THEN 3 WHEN 'verified' THEN 2 WHEN 'candidate' THEN 1 ELSE 0 END DESC,
+      CASE p.library_type WHEN 'basic' THEN 2 WHEN 'preferred' THEN 1 ELSE 0 END DESC,
+      p.stock DESC,
+      p.use_count DESC
+      LIMIT ?`;
+
+    const buildTokenClause = (tok: string): { clause: string; vals: string[] } => {
+      const like = `%${tok}%`;
+      const normTok = tok.replace(/[^a-z0-9]/g, '');
+      if (normTok.length >= 2 && normTok !== tok) {
+        return {
+          clause:
+            '(LOWER(p.lcsc_id) LIKE ? OR LOWER(p.model) LIKE ? OR LOWER(p.normalized_model) LIKE ? OR LOWER(p.official_series) LIKE ? OR LOWER(p.brand) LIKE ? OR LOWER(p.catalog_name) LIKE ? OR LOWER(p.description) LIKE ?)',
+          vals: [like, like, `%${normTok}%`, like, like, like, like],
+        };
+      }
+      return {
+        clause:
+          '(LOWER(p.lcsc_id) LIKE ? OR LOWER(p.model) LIKE ? OR LOWER(p.normalized_model) LIKE ? OR LOWER(p.official_series) LIKE ? OR LOWER(p.brand) LIKE ? OR LOWER(p.catalog_name) LIKE ? OR LOWER(p.description) LIKE ?)',
+        vals: [like, like, like, like, like, like, like],
+      };
+    };
+
+    const runMode = (joiner: 'AND' | 'OR'): PartCandidate[] => {
+      const tokenParts = tokens.map(buildTokenClause);
+      const tokenSql = tokenParts.map((t) => t.clause).join(` ${joiner} `);
+      const tokenParams = tokenParts.flatMap((t) => t.vals);
+      const orderParams = [
+        tokens[0],
+        `${tokens[0]}%`,
+        firstNorm || tokens[0],
+        `%${tokens[0]}%`,
+        capped,
+      ];
+      const rows = this.core
+        .prepare(`SELECT p.* FROM parts p WHERE (${tokenSql})${sql} ${orderSql}`)
+        .all(...(tokenParams as never[]), ...(params as never[]), ...(orderParams as never[])) as Array<
+        Record<string, unknown>
+      >;
+      return rows.map((row, idx) => ({
+        part: rowToRecord(row),
+        score: Number((1 / (1 + idx * 0.08)).toFixed(6)),
+      }));
+    };
+
+    const strict = runMode('AND');
+    if (strict.length > 0 || tokens.length === 1) return strict;
+    return runMode('OR');
+  }
+
+  /** 按 series_id 在满足过滤条件的 parts 中选出最佳代表料（用于将 part_series 向量命中展开为可展示器件）。 */
+  pickBestPartForSeries(
+    seriesId: string,
+    filters: PartsMemorySearchFilters = {},
+    fallbackLcscId?: string,
+  ): PartMemoryRecord | null {
+    this.assertOpen();
+    const sid = String(seriesId ?? '').trim();
+    const { sql, params } = this.buildFilterSql(filters, 'p');
+    const orderSql = `ORDER BY
+      CASE p.trust_level WHEN 'pinned' THEN 3 WHEN 'verified' THEN 2 WHEN 'candidate' THEN 1 ELSE 0 END DESC,
+      CASE p.library_type WHEN 'basic' THEN 2 WHEN 'preferred' THEN 1 ELSE 0 END DESC,
+      p.stock DESC,
+      p.param_count DESC
+      LIMIT 1`;
+    if (sid) {
+      const row = this.core
+        .prepare(`SELECT p.* FROM parts p WHERE p.series_id = ?${sql} ${orderSql}`)
+        .get(sid, ...(params as never[])) as Record<string, unknown> | undefined;
+      if (row) return rowToRecord(row);
+    }
+    const fallback = fallbackLcscId ? normalizeLcscId(fallbackLcscId) : '';
+    if (fallback) {
+      const row = this.core
+        .prepare(`SELECT p.* FROM parts p WHERE p.lcsc_id = ?${sql} LIMIT 1`)
+        .get(fallback, ...(params as never[])) as Record<string, unknown> | undefined;
+      if (row) return rowToRecord(row);
+    }
+    return null;
+  }
+
+  /** 批量获取立创目录扩展字段、结构化 parts_attrs 参数与手册留档事实（供全库混合 RAG 精排与前端详情面板使用）。 */
+  getCatalogEnrichmentMap(lcscIds: string[]): Map<string, PartCatalogEnrichment> {
+    this.assertOpen();
+    const out = new Map<string, PartCatalogEnrichment>();
+    const ids = Array.from(new Set(lcscIds.map((id) => normalizeLcscId(id)).filter(Boolean)));
+    if (ids.length === 0) return out;
+    const placeholders = ids.map(() => '?').join(', ');
+    const rows = this.core
+      .prepare(
+        `SELECT lcsc_id, catalog_code, catalog_name, series_id, stock, unit_price, description, datasheet_url, params_json
+         FROM parts
+         WHERE lcsc_id IN (${placeholders})`,
+      )
+      .all(...(ids as never[])) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const id = String(row.lcsc_id ?? '');
+      if (!id) continue;
+      out.set(id, {
+        catalog_code: String(row.catalog_code ?? ''),
+        catalog_name: String(row.catalog_name ?? ''),
+        series_id: String(row.series_id ?? ''),
+        stock: typeof row.stock === 'number' ? row.stock : row.stock != null ? Number(row.stock) : null,
+        unit_price:
+          typeof row.unit_price === 'number'
+            ? row.unit_price
+            : row.unit_price != null
+              ? Number(row.unit_price)
+              : null,
+        description: String(row.description ?? ''),
+        datasheet_url: String(row.datasheet_url ?? ''),
+        params: parseJsonObject(row.params_json),
+        datasheet_facts: [],
+      });
+    }
+    const attrRows = this.core
+      .prepare(
+        `SELECT lcsc_id, param_name, value_text
+         FROM parts_attrs
+         WHERE lcsc_id IN (${placeholders})
+         ORDER BY param_code, point_idx`,
+      )
+      .all(...(ids as never[])) as Array<Record<string, unknown>>;
+    for (const a of attrRows) {
+      const id = String(a.lcsc_id ?? '');
+      const entry = out.get(id);
+      if (!entry) continue;
+      const pname = String(a.param_name ?? '').trim();
+      const val = String(a.value_text ?? '').trim();
+      if (!pname || !val) continue;
+      entry.params[pname] = entry.params[pname] && !entry.params[pname].includes(val)
+        ? `${entry.params[pname]}；${val}`
+        : val;
+    }
+    const factRows = this.core
+      .prepare(
+        `SELECT * FROM parts_datasheet_facts
+         WHERE lcsc_id IN (${placeholders})
+         ORDER BY verified_at DESC`,
+      )
+      .all(...(ids as never[])) as Array<Record<string, unknown>>;
+    for (const f of factRows) {
+      const id = String(f.lcsc_id ?? '');
+      const entry = out.get(id);
+      if (!entry) continue;
+      entry.datasheet_facts.push({
+        fact_id: String(f.fact_id ?? ''),
+        lcsc_id: id,
+        canonical_key: String(f.canonical_key ?? ''),
+        param_name: String(f.param_name ?? ''),
+        value_text: String(f.value_text ?? ''),
+        value_min: f.value_min == null ? null : Number(f.value_min),
+        value_max: f.value_max == null ? null : Number(f.value_max),
+        canonical_unit: String(f.canonical_unit ?? ''),
+        cond_text: String(f.cond_text ?? ''),
+        caveat: String(f.caveat ?? ''),
+        page_ref: String(f.page_ref ?? ''),
+        quote: String(f.quote ?? ''),
+        verified_at: Number(f.verified_at ?? 0),
+      });
+    }
+    return out;
   }
 
   searchVectorCandidates(
@@ -3524,7 +3809,8 @@ export class PartsMemoryStore {
                 (SELECT COUNT(*) FROM entity_embeddings e WHERE e.space_id = s.space_id AND e.entity_type = 'part_series') AS series_vectors,
                 (SELECT COUNT(*) FROM entity_embeddings e WHERE e.space_id = s.space_id AND e.entity_type = 'module') AS module_vectors,
                 (SELECT COUNT(*) FROM entity_embeddings e WHERE e.space_id = s.space_id AND e.entity_type = 'lesson') AS lesson_vectors,
-                (SELECT COUNT(*) FROM entity_embeddings e WHERE e.space_id = s.space_id) AS entity_vectors
+                (SELECT COUNT(*) FROM entity_embeddings e WHERE e.space_id = s.space_id) AS entity_vectors,
+                (SELECT COALESCE(SUM(LENGTH(e.vec_blob)), 0) FROM entity_embeddings e WHERE e.space_id = s.space_id) AS blob_bytes
          FROM embedding_spaces s
          ORDER BY s.last_used_at DESC`,
       )
@@ -3535,6 +3821,7 @@ export class PartsMemoryStore {
       const moduleVectors = Number(row.module_vectors ?? 0);
       const lessonVectors = Number(row.lesson_vectors ?? 0);
       const entityVectors = Number(row.entity_vectors ?? 0);
+      const blobBytes = Number(row.blob_bytes ?? 0);
       return {
         space_id: String(row.space_id ?? ''),
         provider: String(row.provider ?? ''),
@@ -3547,6 +3834,7 @@ export class PartsMemoryStore {
         module_vectors: moduleVectors,
         lesson_vectors: lessonVectors,
         entity_vectors: entityVectors,
+        blob_bytes: blobBytes,
         last_used_at: Number(row.last_used_at ?? 0),
         created_at: Number(row.created_at ?? 0),
       };
@@ -3571,6 +3859,148 @@ export class PartsMemoryStore {
 
   countMissingVectors(spaceId: string): number {
     return this.getMissingVectorIds(spaceId).length;
+  }
+
+  private collectCoreEntityHashSnapshots(): {
+    part: Array<{ id: string; hash: string }>;
+    module: Array<{ id: string; hash: string }>;
+    lesson: Array<{ id: string; hash: string }>;
+    part_series: Array<{ id: string; hash: string }>;
+  } {
+    const mapRows = (rows: Array<Record<string, unknown>>, idKey: string) =>
+      rows
+        .map((r) => ({ id: String(r[idKey] ?? ''), hash: String(r.content_hash ?? '') }))
+        .filter((r) => r.id.length > 0);
+    return {
+      part: mapRows(
+        this.core
+          .prepare("SELECT lcsc_id, content_hash FROM parts WHERE trust_level <> 'catalog' AND blacklisted = 0")
+          .all() as Array<Record<string, unknown>>,
+        'lcsc_id',
+      ),
+      module: mapRows(
+        this.core
+          .prepare('SELECT module_id, content_hash FROM subcircuit_modules')
+          .all() as Array<Record<string, unknown>>,
+        'module_id',
+      ),
+      lesson: mapRows(
+        this.core
+          .prepare('SELECT lesson_id, content_hash FROM design_lessons WHERE stale = 0')
+          .all() as Array<Record<string, unknown>>,
+        'lesson_id',
+      ),
+      part_series: mapRows(
+        this.core
+          .prepare("SELECT series_id, content_hash FROM parts_series WHERE catalog_code <> ''")
+          .all() as Array<Record<string, unknown>>,
+        'series_id',
+      ),
+    };
+  }
+
+  private computeMissingBreakdownFromSnapshot(
+    spaceId: string,
+    snap: {
+      part: Array<{ id: string; hash: string }>;
+      module: Array<{ id: string; hash: string }>;
+      lesson: Array<{ id: string; hash: string }>;
+      part_series: Array<{ id: string; hash: string }>;
+    },
+  ): EntityMissingBreakdown {
+    const countMissing = (entityType: EntityVectorType, items: Array<{ id: string; hash: string }>): number => {
+      if (items.length === 0) return 0;
+      const existing = this.getEntityEmbeddingHashes({ entityType, spaceId });
+      let missing = 0;
+      for (const item of items) {
+        const storedHash = existing.get(item.id);
+        if (storedHash === undefined) {
+          missing += 1;
+        } else if (item.hash && storedHash !== item.hash) {
+          missing += 1;
+        }
+      }
+      return missing;
+    };
+    const part = countMissing('part', snap.part);
+    const moduleCount = countMissing('module', snap.module);
+    const lesson = countMissing('lesson', snap.lesson);
+    const part_series = countMissing('part_series', snap.part_series);
+    return {
+      part,
+      module: moduleCount,
+      lesson,
+      part_series,
+      total: part + moduleCount + lesson + part_series,
+    };
+  }
+
+  getMissingEntityBreakdown(spaceId: string): EntityMissingBreakdown {
+    this.assertOpen();
+    return this.computeMissingBreakdownFromSnapshot(spaceId, this.collectCoreEntityHashSnapshots());
+  }
+
+  deleteSpace(spaceId: string): {
+    ok: boolean;
+    deleted: boolean;
+    spaceId: string;
+    removedVectors: number;
+    vectorDbBytes: number;
+    error?: string;
+  } {
+    this.assertOpen();
+    const target = String(spaceId ?? '').trim();
+    if (!target) {
+      return {
+        ok: false,
+        deleted: false,
+        spaceId: '',
+        removedVectors: 0,
+        vectorDbBytes: fileSizeWithSidecars(this.vectorDbPath),
+        error: '缺少要删除的向量空间 ID',
+      };
+    }
+    const existing = this.vectors
+      .prepare('SELECT space_id FROM embedding_spaces WHERE space_id = ? LIMIT 1')
+      .get(target) as { space_id?: string } | undefined;
+    const countRow = this.vectors
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN entity_type = 'part_series' THEN 1 ELSE 0 END) AS series_cnt
+         FROM entity_embeddings
+         WHERE space_id = ?`,
+      )
+      .get(target) as { total?: number; series_cnt?: number } | undefined;
+    const removedVectors = Number(countRow?.total ?? 0);
+    const hadSeries = Number(countRow?.series_cnt ?? 0) > 0;
+    if (!existing && removedVectors === 0) {
+      return {
+        ok: false,
+        deleted: false,
+        spaceId: target,
+        removedVectors: 0,
+        vectorDbBytes: fileSizeWithSidecars(this.vectorDbPath),
+        error: `未找到向量空间：${target}`,
+      };
+    }
+    this.vectors.prepare('DELETE FROM entity_embeddings WHERE space_id = ?').run(target);
+    this.vectors.prepare('DELETE FROM embedding_spaces WHERE space_id = ?').run(target);
+    if (hadSeries) {
+      this.setSeedAutoImportSuppressed(true);
+    }
+    try {
+      this.vectors.exec('PRAGMA incremental_vacuum');
+      this.vectors.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // best-effort space reclamation
+    }
+    return {
+      ok: true,
+      deleted: true,
+      spaceId: target,
+      removedVectors,
+      vectorDbBytes: fileSizeWithSidecars(this.vectorDbPath),
+    };
   }
 
   pruneIdleSpaces(activeSpaceId: string, maxSpaces: number): { removed: string[]; kept: string[] } {
@@ -3701,6 +4131,10 @@ export class PartsMemoryStore {
       (this.vectors.prepare('SELECT COUNT(*) AS n FROM series_vector_refs').get() as { n?: number })?.n ?? 0,
     );
     const spaces = this.listSpaces();
+    const hashSnapshot = this.collectCoreEntityHashSnapshots();
+    for (const sp of spaces) {
+      sp.missing = this.computeMissingBreakdownFromSnapshot(sp.space_id, hashSnapshot);
+    }
 
     const stats: PartsMemoryStats = {
       memoryDir: this.memoryDir,
@@ -3727,11 +4161,13 @@ export class PartsMemoryStore {
     };
     if (activeSpaceId) {
       stats.activeSpaceId = activeSpaceId;
-      stats.missingVectorsForActiveSpace = this.countMissingVectors(activeSpaceId);
+      const activeSpace = spaces.find((s) => s.space_id === activeSpaceId);
+      const breakdown =
+        activeSpace?.missing ?? this.computeMissingBreakdownFromSnapshot(activeSpaceId, hashSnapshot);
+      stats.missingVectorsForActiveSpace = breakdown.part;
+      stats.missingByEntityForActiveSpace = breakdown;
       if (totalSeries > 0) {
-        const activeSpace = spaces.find((s) => s.space_id === activeSpaceId);
-        const haveSeries = activeSpace?.series_vectors ?? 0;
-        stats.missingCatalogSeriesForActiveSpace = Math.max(0, totalSeries - haveSeries);
+        stats.missingCatalogSeriesForActiveSpace = breakdown.part_series;
       }
     }
     return stats;
@@ -3834,6 +4270,17 @@ export class PartsMemoryStore {
       quote: String(r.quote ?? ''),
       verified_at: Number(r.verified_at ?? 0),
     }));
+  }
+
+  /** 删除某实体在所有向量空间中的衍生向量（供删除模组 / 经验卡时同步清理）。 */
+  deleteEntityEmbedding(entityType: EntityVectorType, entityId: string): number {
+    this.assertOpen();
+    const id = String(entityId ?? '').trim();
+    if (!id) return 0;
+    const res = this.vectors
+      .prepare('DELETE FROM entity_embeddings WHERE entity_type = ? AND entity_id = ?')
+      .run(entityType, id);
+    return Number(res.changes ?? 0);
   }
 
   /** 多实体向量写入（part_series / part / module / lesson 统一写入 parts-vectors.db 的 entity_embeddings）。 */

@@ -1,0 +1,538 @@
+[
+  {
+    "module_id": "seed-ldo-rt9013-5v-3v3",
+    "title": "5V 转 3.3V / 500mA 低噪 LDO 供电模块（RT9013-33GB）",
+    "domain": "power",
+    "summary": "基于立锜 RT9013-33GB（SOT-23-5）的 5V 转 3.3V/500mA 低压差、低噪（50uVrms）、高 PSRR（70dB）线性稳压模块，含输入/输出退耦与 EN 10kΩ 上拉。",
+    "key_tradeoffs": "最大输入耐压 5.5V（严禁接入 12V 或无保护热插拔高压）；压差约 250mV@500mA、Iq 仅 25uA，非常适合 USB 5V 或单节锂电转 3.3V 供 MCU/射频/传感器。大电流持续压降发热须核对 SOT-23-5 热阻（5V→3.3V@500mA 功耗 0.85W，建议持续负载 ≤300mA）。",
+    "input_rails": ["5V"],
+    "output_rails": ["3.3V"],
+    "interfaces": ["EN"],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VIN_5V", "dir": "power", "spec": "3.6V~5.5V" },
+        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V / 500mA max" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "RT9013-33GB",
+          "lcsc": "C47773",
+          "pkg": "SOT-23-5",
+          "is_core": true,
+          "pins": { "1": "VIN", "2": "GND", "3": "EN", "4": "NC", "5": "VOUT" },
+          "note": "原厂立锜；同类跨厂可选 RT9013-33GB-MS (C7434207) / TPRT9013-33GB (C587158) / ME6211C33M5G-N (C82942)"
+        },
+        {
+          "ref": "R$1",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "note": "EN 使能上拉至 VIN（也可直连 VIN 或由外部 IO 控制）"
+        },
+        {
+          "ref": "C$1",
+          "value": "10uF 10V",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "passive_spec": { "kind": "capacitor", "value": "10uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "note": "输入储能退耦"
+        },
+        {
+          "ref": "C$2",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "输入高频退耦"
+        },
+        {
+          "ref": "C$3",
+          "value": "10uF 10V",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "passive_spec": { "kind": "capacitor", "value": "10uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "note": "输出稳压主电容"
+        },
+        {
+          "ref": "C$4",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "输出高频滤波"
+        }
+      ],
+      "nets": {
+        "VIN_5V": ["U$1.1", "R$1.1", "C$1.1", "C$2.1"],
+        "LDO_EN": ["U$1.3", "R$1.2"],
+        "VDD_3V3": ["U$1.5", "C$3.1", "C$4.1"],
+        "GND": ["U$1.2", "C$1.2", "C$2.2", "C$3.2", "C$4.2"]
+      },
+      "design_notes": [
+        "RT9013 Pin4 为 NC，原理图标记不连接打叉即可。",
+        "若需更低静态电流电池待机，可通过雷达切换到 RT9078-33GJ5（Iq≈2uA，300mA）。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-usbc-16p-5v-sink-esd",
+    "title": "USB Type-C 16P 5V 受电接口 + 双 5.1kΩ CC 下拉 + USB2.0 ESD 保护",
+    "domain": "interface",
+    "summary": "标准 USB Type-C 16-Pin 母座（USB 2.0 + 5V Sink 供电），配备独立双 5.1kΩ±1% CC1/CC2 下拉电阻与 USBLC6-2SC6（0.8pF 超低结电容）数据/VBUS ESD 保护。",
+    "key_tradeoffs": "仅用于 5V Sink + USB 2.0（最高 3A 取决于源端广播）；CC1/CC2 严格独立各接 5.1kΩ 对地以兼容 PD/E-Marker 线缆；若扩展 PD 9V~20V 诱骗，须把 VBUS 侧 TVS 换成 Vrwm≥24V 型号。",
+    "input_rails": ["VBUS_5V"],
+    "output_rails": ["VBUS_5V"],
+    "interfaces": ["USB2.0", "USB-C"],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VBUS_5V", "dir": "power", "spec": "5V input" },
+        { "name": "USB_DP", "dir": "bidir", "spec": "USB 2.0 D+" },
+        { "name": "USB_DM", "dir": "bidir", "spec": "USB 2.0 D-" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "J$1",
+          "part": "TYPE-C 16PIN 2MD(073)",
+          "lcsc": "C2765186",
+          "pkg": "SMD",
+          "is_core": true,
+          "note": "常用 16P 沉板/贴片 Type-C 母座，核对符号实际引脚号（A4/B9/B4/A9=VBUS, A1/B12/B1/A12=GND, A5=CC1, B5=CC2, A6/B6=DP, A7/B7=DM）"
+        },
+        {
+          "ref": "U$1",
+          "part": "USBLC6-2SC6",
+          "lcsc": "C2827654",
+          "pkg": "SOT-23-6",
+          "is_core": true,
+          "pins": { "1": "IO1_DP", "2": "GND", "3": "IO2_DM", "4": "IO2_DM_OUT", "5": "VBUS", "6": "IO1_DP_OUT" },
+          "note": "专保 USB D+/D- 与 5V VBUS，切勿把 CC1/CC2 接入此芯片"
+        },
+        {
+          "ref": "R$1",
+          "value": "5.1k 1%",
+          "lcsc": "C25905",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "5.1k", "package": "0402", "tolerance": "1%" },
+          "note": "CC1 独立 5.1kΩ 下拉"
+        },
+        {
+          "ref": "R$2",
+          "value": "5.1k 1%",
+          "lcsc": "C25905",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "5.1k", "package": "0402", "tolerance": "1%" },
+          "note": "CC2 独立 5.1kΩ 下拉"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "VBUS 入口高频退耦"
+        }
+      ],
+      "nets": {
+        "VBUS_5V": ["J$1.VBUS", "U$1.5", "C$1.1"],
+        "CC1": ["J$1.CC1", "R$1.1"],
+        "CC2": ["J$1.CC2", "R$2.1"],
+        "USB_DP": ["J$1.DP", "U$1.1", "U$1.6"],
+        "USB_DM": ["J$1.DM", "U$1.3", "U$1.4"],
+        "GND": ["J$1.GND", "U$1.2", "R$1.2", "R$2.2", "C$1.2"]
+      },
+      "design_notes": [
+        "实例化落地到具体嘉立创符号时，请将 J$1 的逻辑引脚名替换为实际符号引脚号。",
+        "CC1 与 CC2 严禁短接共用单颗 5.1kΩ 电阻。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-pmos-reverse-polarity-12v",
+    "title": "PMOS 防反接保护模块（AO3401A + 12V 栅极齐纳钳位）",
+    "domain": "power",
+    "summary": "基于 AO3401A（P-MOSFET，SOT-23）的低压降电源防反接保护电路，内置 12V 齐纳管（BZT52C12S）与 100kΩ 下拉电阻保护栅源电压 |Vgs|≤12V。",
+    "key_tradeoffs": "D 极接输入、S 极接后级负载；支持 3.3V~24V 直流输入防反接，压降远低于肖特基二极管（Rdson≈50mΩ）；受 AO3401A 封装散热与 Vds=-30V 限制，持续电流建议 ≤2A、输入浪涌不超过 24V，更大电流请换 SO-8/PDFN5x6 PMOS。",
+    "input_rails": ["DC_IN"],
+    "output_rails": ["PWR_PROT"],
+    "interfaces": [],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "DC_IN", "dir": "power", "spec": "5V~24V raw input" },
+        { "name": "PWR_PROT", "dir": "power", "spec": "Reverse-polarity protected output" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "Q$1",
+          "part": "AO3401A",
+          "lcsc": "C347476",
+          "pkg": "SOT-23",
+          "is_core": true,
+          "pins": { "1": "G", "2": "S", "3": "D" },
+          "note": "注意：防反接时 D(Pin3) 接输入、S(Pin2) 接后级，体二极管从 D 指向 S"
+        },
+        {
+          "ref": "D$1",
+          "part": "BZT52C12S",
+          "lcsc": "C19077447",
+          "pkg": "SOD-323",
+          "is_core": true,
+          "pins": { "1": "K", "2": "A" },
+          "note": "12V 齐纳钳位，K 接 S 极、A 接 G 极，防止高压输入击穿 AO3401A 栅极"
+        },
+        {
+          "ref": "R$1",
+          "value": "100k",
+          "lcsc": "C25741",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "100k", "package": "0402", "tolerance": "1%" },
+          "note": "栅极下拉限流电阻"
+        }
+      ],
+      "nets": {
+        "DC_IN": ["Q$1.3"],
+        "PWR_PROT": ["Q$1.2", "D$1.1"],
+        "PMOS_GATE": ["Q$1.1", "D$1.2", "R$1.1"],
+        "GND": ["R$1.2"]
+      },
+      "design_notes": [
+        "若输入电压恒 ≤5.5V（如 USB 5V），D$1 可省略为 DNP，但保留 R$1 即可。",
+        "实际贴片前请核对所选 PMOS 符号引脚序号（SOT-23 标准为 1=G, 2=S, 3=D）。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-usb-uart-ch340e",
+    "title": "USB 转 3.3V TTL 串口桥接模块（CH340E 免晶振 MSOP-10）",
+    "domain": "interface",
+    "summary": "基于南京沁恒 CH340E（内置时钟、无需外部晶振，超小 MSOP-10）的 USB 转 3.3V 串口调试桥接电路，直接 3.3V 供电避免 5V 倒灌 MCU。",
+    "key_tradeoffs": "CH340E 内置时钟省去 12MHz 晶振与起振电容，面积极小；3.3V 供电时 V3 脚必须与 VCC 短接并配 100nF 退耦（5V 供电时 V3 仅接 100nF 对地，不可短接 5V！）；需自动下载 DTR/RTS 组合时可改用 CH340C（SOP-16）。",
+    "input_rails": ["3.3V"],
+    "output_rails": [],
+    "interfaces": ["USB2.0", "UART"],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V supply" },
+        { "name": "USB_DP", "dir": "bidir", "spec": "USB D+" },
+        { "name": "USB_DM", "dir": "bidir", "spec": "USB D-" },
+        { "name": "UART_TX_TO_MCU_RX", "dir": "out", "spec": "CH340 TXD -> MCU RX" },
+        { "name": "UART_RX_FROM_MCU_TX", "dir": "in", "spec": "CH340 RXD <- MCU TX" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "CH340E",
+          "lcsc": "C99652",
+          "pkg": "MSOP-10",
+          "is_core": true,
+          "pins": { "1": "UD+", "2": "UD-", "3": "GND", "4": "RTS#", "5": "CTS#", "6": "TNOW", "7": "VCC", "8": "RXD", "9": "TXD", "10": "V3" },
+          "note": "3.3V 供电模式：Pin7(VCC) 与 Pin10(V3) 共同接 VDD_3V3"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "VCC / V3 就近退耦"
+        },
+        {
+          "ref": "C$2",
+          "value": "1uF 16V",
+          "lcsc": "C52923",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "1uF", "package": "0402", "voltage_min": "10V", "dielectric": "X5R" },
+          "note": "电源储能退耦"
+        }
+      ],
+      "nets": {
+        "VDD_3V3": ["U$1.7", "U$1.10", "C$1.1", "C$2.1"],
+        "USB_DP": ["U$1.1"],
+        "USB_DM": ["U$1.2"],
+        "UART_RX_FROM_MCU_TX": ["U$1.8"],
+        "UART_TX_TO_MCU_RX": ["U$1.9"],
+        "GND": ["U$1.3", "C$1.2", "C$2.2"]
+      },
+      "design_notes": [
+        "确认 TXD(Pin9) 接 MCU 的 RX，RXD(Pin8) 接 MCU 的 TX。",
+        "若改用 5V 供电，Pin10(V3) 必须断开 5V 并单独经 100nF 电容接地，同时核查 MCU RX 脚是否耐 5V。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-rs485-sp3485-halfduplex",
+    "title": "3.3V 半双工 RS-485 工业总线收发模块（SP3485EN）",
+    "domain": "interface",
+    "summary": "基于嘉立创基础库 SP3485EN-L/TR（3.3V、SOIC-8）的半双工 RS-485 差分收发电路，含 120Ω 终端电阻、10kΩ 总线失效安全上下拉与 DE/RE 方向控制。",
+    "key_tradeoffs": "SP3485EN 为 3.3V 基础库常备料，半双工需 MCU 1 路 GPIO 控制 DE/RE（高发低收，默认下拉防上电误占总线）；总线末端节点贴 120Ω 终端电阻，中间节点设为 DNP；工业长线户外场景请额外在 A/B 端口加 SM712 专用 RS-485 TVS 与共模电感。",
+    "input_rails": ["3.3V"],
+    "output_rails": [],
+    "interfaces": ["RS485", "UART"],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V supply" },
+        { "name": "RS485_RX", "dir": "out", "spec": "RO -> MCU UART RX" },
+        { "name": "RS485_TX", "dir": "in", "spec": "DI <- MCU UART TX" },
+        { "name": "RS485_DIR", "dir": "in", "spec": "DE/RE (High=TX, Low=RX)" },
+        { "name": "RS485_A", "dir": "bidir", "spec": "Non-inverting bus A" },
+        { "name": "RS485_B", "dir": "bidir", "spec": "Inverting bus B" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "SP3485EN-L/TR",
+          "lcsc": "C8963",
+          "pkg": "SOIC-8",
+          "is_core": true,
+          "pins": { "1": "RO", "2": "RE#", "3": "DE", "4": "DI", "5": "GND", "6": "A", "7": "B", "8": "VCC" }
+        },
+        {
+          "ref": "R$1",
+          "value": "120R",
+          "lcsc": "C25079",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "120R", "package": "0402", "tolerance": "1%" },
+          "note": "终端匹配电阻（仅总线两端节点贴片，中间节点可标 DNP）"
+        },
+        {
+          "ref": "R$2",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "note": "A 线失效安全上拉"
+        },
+        {
+          "ref": "R$3",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "note": "B 线失效安全下拉"
+        },
+        {
+          "ref": "R$4",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "note": "DE/RE 默认下拉至接收态，防止 MCU 复位期间误发干扰总线"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "VCC 本地退耦"
+        }
+      ],
+      "nets": {
+        "VDD_3V3": ["U$1.8", "R$2.1", "C$1.1"],
+        "RS485_RX": ["U$1.1"],
+        "RS485_DIR": ["U$1.2", "U$1.3", "R$4.1"],
+        "RS485_TX": ["U$1.4"],
+        "RS485_A": ["U$1.6", "R$1.1", "R$2.2"],
+        "RS485_B": ["U$1.7", "R$1.2", "R$3.1"],
+        "GND": ["U$1.5", "R$3.2", "R$4.2", "C$1.2"]
+      },
+      "design_notes": [
+        "多节点组网仅在物理总线最远两端贴 120Ω 终端电阻。",
+        "如需强静电/雷击浪涌防护，请在 A/B 对地补充 SM712 非对称 RS-485 TVS。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-can-tja1050-5v",
+    "title": "5V 高速 CAN 总线收发模块（TJA1050T）",
+    "domain": "interface",
+    "summary": "基于 NXP TJA1050T/CM,118（SOP-8）的 5V 高速 CAN 收发模块，含 120Ω 终端匹配电阻与 100nF 电源退耦。",
+    "key_tradeoffs": "TJA1050T 需 5V 供电（若与 3.3V MCU 互联，请确认 MCU CAN_RX 引脚支持 5V-tolerant 或改用 3.3V 供电的 SN65HVD230 / TJA1051T/3）；S 脚（Pin8）接地为高速正常模式；总线仅末端节点贴 120Ω 终端电阻。",
+    "input_rails": ["5V"],
+    "output_rails": [],
+    "interfaces": ["CAN"],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VDD_5V", "dir": "power", "spec": "5V supply" },
+        { "name": "CAN_TX", "dir": "in", "spec": "TXD <- MCU CAN_TX" },
+        { "name": "CAN_RX", "dir": "out", "spec": "RXD -> MCU CAN_RX (check 5V tolerant)" },
+        { "name": "CANH", "dir": "bidir", "spec": "CAN High" },
+        { "name": "CANL", "dir": "bidir", "spec": "CAN Low" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "TJA1050T/CM,118",
+          "lcsc": "C6952",
+          "pkg": "SOP-8",
+          "is_core": true,
+          "pins": { "1": "TXD", "2": "GND", "3": "VCC", "4": "RXD", "5": "VREF", "6": "CANL", "7": "CANH", "8": "S" }
+        },
+        {
+          "ref": "R$1",
+          "value": "120R",
+          "lcsc": "C25079",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "120R", "package": "0402", "tolerance": "1%" },
+          "note": "CAN 终端匹配电阻（非末端节点设 DNP）"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "5V 退耦电容"
+        }
+      ],
+      "nets": {
+        "VDD_5V": ["U$1.3", "C$1.1"],
+        "CAN_TX": ["U$1.1"],
+        "CAN_RX": ["U$1.4"],
+        "CANH": ["U$1.7", "R$1.1"],
+        "CANL": ["U$1.6", "R$1.2"],
+        "GND": ["U$1.2", "U$1.8", "C$1.2"]
+      },
+      "design_notes": [
+        "若 MCU 不具备 5V-tolerant RX 引脚，请改用 3.3V CAN 收发器（如 SN65HVD230 / TJA1051T/3）。",
+        "车规/工业环境建议在 CANH/CANL 对地增加 PESD1CAN 等低电容 CAN 专用 ESD。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-i2c-pullup-3v3",
+    "title": "3.3V 标准 I2C 总线上拉与退耦模板（双 4.7kΩ）",
+    "domain": "interface",
+    "summary": "3.3V I2C 开漏总线的标准单组 4.7kΩ 上拉网络（适用 100kHz 标准模式），附带本地电源退耦电容。",
+    "key_tradeoffs": "每条物理 I2C 总线全局仅应实例化一次上拉，切勿在每个从机模块重复上拉导致阻值过小；400kHz Fast Mode 或总线电容较大时，可将 4.7kΩ 调整为 2.2kΩ。",
+    "input_rails": ["3.3V"],
+    "output_rails": [],
+    "interfaces": ["I2C"],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V I2C domain" },
+        { "name": "I2C_SDA", "dir": "bidir", "spec": "Open-drain data" },
+        { "name": "I2C_SCL", "dir": "bidir", "spec": "Open-drain clock" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "R$1",
+          "value": "4.7k 1%",
+          "lcsc": "C25900",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "4.7k", "package": "0402", "tolerance": "1%" },
+          "note": "SDA 上拉"
+        },
+        {
+          "ref": "R$2",
+          "value": "4.7k 1%",
+          "lcsc": "C25900",
+          "pkg": "0402",
+          "passive_spec": { "kind": "resistor", "value": "4.7k", "package": "0402", "tolerance": "1%" },
+          "note": "SCL 上拉"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "本地电源退耦"
+        }
+      ],
+      "nets": {
+        "VDD_3V3": ["R$1.1", "R$2.1", "C$1.1"],
+        "I2C_SDA": ["R$1.2"],
+        "I2C_SCL": ["R$2.2"],
+        "GND": ["C$1.2"]
+      },
+      "design_notes": [
+        "同一条 I2C 总线仅放一组上拉；400kHz 快速模式建议改为 2.2kΩ。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-ldo-ams1117-5v-3v3-highcurr",
+    "title": "5V 转 3.3V / 800mA 基础库 LDO 供电模块（AMS1117-3.3）",
+    "domain": "power",
+    "summary": "基于嘉立创基础库 AMS1117-3.3（SOT-223，C6186）的 5V→3.3V 经济大电流线性稳压模块，适合对静态功耗不敏感的 USB 5V 供电开发板。",
+    "key_tradeoffs": "基础库零换料费、SOT-223 散热显著优于 SOT-23-5；但满载压差高达 1.2~1.3V 且 Iq≈5mA，严禁用于 3.7V 锂电池转 3.3V 或低功耗待机场景（此类场景请改用 RT9013 / RT9078）。",
+    "input_rails": ["5V"],
+    "output_rails": ["3.3V"],
+    "interfaces": [],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        { "name": "VIN_5V", "dir": "power", "spec": "4.8V~12V (watch thermal)" },
+        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V / 800mA" },
+        { "name": "GND", "dir": "power", "spec": "0V" }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "AMS1117-3.3",
+          "lcsc": "C6186",
+          "pkg": "SOT-223",
+          "is_core": true,
+          "pins": { "1": "GND", "2": "VOUT", "3": "VIN", "4": "VOUT_TAB" }
+        },
+        {
+          "ref": "C$1",
+          "value": "10uF 10V",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "passive_spec": { "kind": "capacitor", "value": "10uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "note": "输入储能"
+        },
+        {
+          "ref": "C$2",
+          "value": "22uF 10V",
+          "lcsc": "C59461",
+          "pkg": "0603",
+          "passive_spec": { "kind": "capacitor", "value": "22uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "note": "输出主电容"
+        },
+        {
+          "ref": "C$3",
+          "value": "100nF 50V",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "note": "输出高频退耦"
+        }
+      ],
+      "nets": {
+        "VIN_5V": ["U$1.3", "C$1.1"],
+        "VDD_3V3": ["U$1.2", "U$1.4", "C$2.1", "C$3.1"],
+        "GND": ["U$1.1", "C$1.2", "C$2.2", "C$3.2"]
+      },
+      "design_notes": [
+        "严禁将 AMS1117-3.3 用于 3.7V 锂电池供电（压差 1.3V 不足）。",
+        "若 12V 输入且负载 >150mA，请改用同步 Buck DC-DC 以避免严重发热。"
+      ]
+    }
+  }
+]

@@ -14,7 +14,7 @@ export type WebSearchPreferredProvider =
 export type OcrProviderId = 'mistral' | 'zhipu' | 'openai_compat' | 'vision_fallback';
 export type MemoryEmbeddingProvider = 'disabled' | 'local-onnx' | 'openai-compatible';
 export type MemoryRerankerProvider = 'disabled' | 'local-onnx' | 'rerank-api';
-export type MemoryOnnxDevice = 'auto' | 'cpu' | 'dml' | 'cuda' | 'coreml';
+export type MemoryOnnxDevice = 'auto' | 'webgpu' | 'dml' | 'cpu' | 'cuda' | 'coreml';
 export type MemoryTrustLevel = 'candidate' | 'verified' | 'pinned';
 export type PartTrustLevel = 'catalog' | MemoryTrustLevel;
 export type MemoryVectorQuant = 'fp16' | 'int8';
@@ -98,8 +98,9 @@ export const MEMORY_RERANKER_PROVIDERS: readonly MemoryRerankerProvider[] = [
 ];
 export const MEMORY_ONNX_DEVICES: readonly MemoryOnnxDevice[] = [
   'auto',
-  'cpu',
+  'webgpu',
   'dml',
+  'cpu',
   'cuda',
   'coreml',
 ];

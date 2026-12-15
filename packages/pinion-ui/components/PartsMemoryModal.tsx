@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircuitBoard,
   Cpu,
   FileText,
   Layers,
@@ -24,11 +25,13 @@ import {
 } from "lucide-react";
 import { useI18n } from "./I18nProvider";
 import { SelectDropdown } from "./SelectDropdown";
+import { SubcircuitsPanel } from "./SubcircuitsPanel";
+import { DesignLessonsPanel } from "./DesignLessonsPanel";
 import { cn } from "@/lib/utils";
 
 type TrustLevel = "catalog" | "candidate" | "verified" | "pinned";
 type LibraryScope = "all" | "private" | "pinned" | "verified" | "candidate" | "blacklisted";
-type PanelView = "library" | "import";
+type PanelView = "library" | "modules" | "lessons" | "import";
 
 interface PartProjectUsage {
   project: string;
@@ -90,6 +93,7 @@ interface UnifiedPartItem {
   hydrated?: boolean;
   match_source?: "vector_fusion";
   vector_score?: number;
+  rerank_score?: number;
   score?: number;
   match_sources?: string[];
 }
@@ -286,6 +290,7 @@ function normalizePartItem(
     hydrated: typeof raw.hydrated === "boolean" ? raw.hydrated : undefined,
     match_source: raw.match_source === "vector_fusion" ? "vector_fusion" : undefined,
     vector_score: typeof raw.vector_score === "number" ? raw.vector_score : undefined,
+    rerank_score: typeof raw.rerank_score === "number" ? raw.rerank_score : undefined,
     score: typeof raw.score === "number" ? raw.score : undefined,
     match_sources: Array.isArray(raw.match_sources)
       ? raw.match_sources.map((s) => String(s))
@@ -358,7 +363,19 @@ function sourceBadgeClass(source: string): string {
   const s = source.toUpperCase();
   if (s.includes("RERANK")) return "bg-accent/15 text-accent";
   if (s.includes("VEC")) return "bg-info/15 text-info";
+  if (s.includes("MPN")) return "bg-primary/15 text-primary";
   return "bg-success/15 text-success";
+}
+
+function sourceBadgeLabel(source: string, isZh: boolean): string {
+  const s = source.toLowerCase();
+  if (s === "rerank") return isZh ? "重排" : "RERANK";
+  if (s === "series_vec") return isZh ? "系列向量" : "SER-VEC";
+  if (s === "series_kw") return isZh ? "系列召回" : "SER-KW";
+  if (s === "vector") return isZh ? "向量" : "VEC";
+  if (s === "mpn") return isZh ? "型号" : "MPN";
+  if (s === "fts") return "FTS";
+  return source.toUpperCase();
 }
 
 function pinsRecordToEntries(pins: Record<string, string>): PinEntry[] {
@@ -403,6 +420,13 @@ export function PartsMemoryModal({
   const [totalMatched, setTotalMatched] = useState(0);
   const [degraded, setDegraded] = useState<string[]>([]);
   const [ragDisabled, setRagDisabled] = useState(false);
+  const [ragMeta, setRagMeta] = useState<{
+    spaceId?: string;
+    reranked?: boolean;
+    embeddingProvider?: string;
+    rerankerProvider?: string;
+    scope?: LibraryScope;
+  } | null>(null);
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -627,16 +651,20 @@ export function PartsMemoryModal({
   const runRagSearch = useCallback(
     async (override?: {
       query?: string;
+      catalog?: string;
       pkg?: string;
       basicOnly?: boolean;
+      dedupeSeries?: boolean;
       scope?: LibraryScope;
     }) => {
       const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       const q = override?.query !== undefined ? override.query : queryRef.current;
+      const cat = override?.catalog !== undefined ? override.catalog : category;
       const pkg = override?.pkg !== undefined ? override.pkg : pkgRef.current;
       const basic = override?.basicOnly !== undefined ? override.basicOnly : basicOnly;
+      const dedupe = override?.dedupeSeries !== undefined ? override.dedupeSeries : dedupeSeries;
       const activeScope = override?.scope !== undefined ? override.scope : scope;
 
       try {
@@ -645,9 +673,12 @@ export function PartsMemoryModal({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             mode: "search",
+            scope: activeScope,
             query: q.trim() || undefined,
+            catalog: cat || undefined,
             package: pkg.trim() || undefined,
             basic_only: basic,
+            dedupe_series: dedupe,
             verified_only: activeScope === "verified" || activeScope === "pinned",
             include_blacklisted: activeScope === "blacklisted",
             limit: 50,
@@ -656,7 +687,12 @@ export function PartsMemoryModal({
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           disabled?: boolean;
+          total?: number;
           results?: Array<Record<string, unknown>>;
+          space_id?: string;
+          reranked?: boolean;
+          embedding_provider?: string;
+          reranker_provider?: string;
           degraded_reason?: string[];
           daemonOffline?: boolean;
           error?: string;
@@ -666,16 +702,28 @@ export function PartsMemoryModal({
           setDaemonOffline(true);
           setItems([]);
           setTotalMatched(0);
+          setRagMeta(null);
           setError(data.error ?? null);
           return;
         }
         setDaemonOffline(false);
         setRagDisabled(Boolean(data.disabled));
         setDegraded(Array.isArray(data.degraded_reason) ? data.degraded_reason : []);
+        setRagMeta({
+          spaceId: typeof data.space_id === "string" ? data.space_id : undefined,
+          reranked: Boolean(data.reranked),
+          embeddingProvider:
+            typeof data.embedding_provider === "string" ? data.embedding_provider : undefined,
+          rerankerProvider:
+            typeof data.reranker_provider === "string" ? data.reranker_provider : undefined,
+          scope: activeScope,
+        });
         const rawList = Array.isArray(data.results) ? data.results : [];
-        const normalized = rawList.map((r) => normalizePartItem(r, "memory"));
+        const normalized = rawList.map((r) =>
+          normalizePartItem(r, activeScope === "all" ? "catalog" : "memory"),
+        );
         setItems(normalized);
-        setTotalMatched(normalized.length);
+        setTotalMatched(Number(data.total ?? normalized.length));
         setSelectedId((cur) =>
           cur && normalized.some((x) => x.lcsc_id === cur) ? cur : normalized[0]?.lcsc_id ?? null,
         );
@@ -686,7 +734,7 @@ export function PartsMemoryModal({
         if (seq === reqSeqRef.current) setLoading(false);
       }
     },
-    [basicOnly, scope],
+    [category, basicOnly, dedupeSeries, scope],
   );
 
   const loadRadar = useCallback(async (lcscId: string) => {
@@ -724,12 +772,15 @@ export function PartsMemoryModal({
     await Promise.all([ragMode ? runRagSearch() : runUnifiedQuery(), loadStats()]);
   }, [ragMode, runRagSearch, runUnifiedQuery, loadStats]);
 
-  // Unified SQL+Vector mode auto-queries when filter pills / checkboxes change
+  // Auto-query when view / mode / filter pills / checkboxes change
   useEffect(() => {
-    if (view === "library" && !ragMode) {
+    if (view !== "library") return;
+    if (ragMode) {
+      void runRagSearch();
+    } else {
       void runUnifiedQuery();
     }
-  }, [view, ragMode, scope, category, seriesFilter, basicOnly, dedupeSeries, runUnifiedQuery]);
+  }, [view, ragMode, scope, category, seriesFilter, basicOnly, dedupeSeries, runRagSearch, runUnifiedQuery]);
 
   useEffect(() => {
     void loadStats();
@@ -1061,26 +1112,16 @@ export function PartsMemoryModal({
 
   const handleToggleRag = () => {
     const next = !ragMode;
+    if (next) setSeriesFilter("");
     setRagMode(next);
-    if (next) {
-      setSeriesFilter("");
-      void runRagSearch();
-    }
-    // When turning RAG off, the useEffect watching `ragMode` triggers runUnifiedQuery() cleanly.
   };
 
   const handleScopeChange = (nextScope: LibraryScope) => {
     setScope(nextScope);
-    if (ragMode) {
-      void runRagSearch({ scope: nextScope });
-    }
   };
 
   const handleCategoryChange = (nextCat: string) => {
     setCategory(nextCat);
-    if (ragMode) {
-      setRagMode(false);
-    }
   };
 
   const jumpToPart = (lcscId: string) => {
@@ -1155,9 +1196,44 @@ export function PartsMemoryModal({
               <button
                 type="button"
                 onClick={() => setView("library")}
-                className="text-left text-[13.5px] font-semibold text-fg transition hover:text-accent"
+                className={cn(
+                  "rounded-lg px-2 py-0.5 text-left text-[13px] font-semibold transition",
+                  view === "library"
+                    ? "bg-accent/15 text-accent"
+                    : "text-fg hover:bg-raised hover:text-accent",
+                )}
               >
                 {isZh ? `器件库 (${totalCatalogCount})` : `Parts Library (${totalCatalogCount})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setView("modules")}
+                className={cn(
+                  "flex items-center gap-1 rounded-lg px-2 py-0.5 text-[12px] font-medium transition",
+                  view === "modules"
+                    ? "bg-accent/15 text-accent"
+                    : "text-fg-secondary hover:bg-raised hover:text-fg",
+                )}
+              >
+                <CircuitBoard size={12} />
+                {isZh
+                  ? `子电路模块 (${stats?.totalModules ?? 0})`
+                  : `Modules (${stats?.totalModules ?? 0})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setView("lessons")}
+                className={cn(
+                  "flex items-center gap-1 rounded-lg px-2 py-0.5 text-[12px] font-medium transition",
+                  view === "lessons"
+                    ? "bg-accent/15 text-accent"
+                    : "text-fg-secondary hover:bg-raised hover:text-fg",
+                )}
+              >
+                <BookOpen size={12} />
+                {isZh
+                  ? `经验与避坑 (${stats?.totalLessons ?? 0})`
+                  : `Lessons (${stats?.totalLessons ?? 0})`}
               </button>
               <span className="text-fg-faint">·</span>
               <button
@@ -1248,7 +1324,21 @@ export function PartsMemoryModal({
           </div>
         )}
 
-        {view === "import" ? (
+        {view === "modules" ? (
+          <SubcircuitsPanel
+            onCountChange={(count) =>
+              setStats((prev) => ({ ...(prev ?? {}), totalModules: count }))
+            }
+            onToast={flash}
+          />
+        ) : view === "lessons" ? (
+          <DesignLessonsPanel
+            onCountChange={(count) =>
+              setStats((prev) => ({ ...(prev ?? {}), totalLessons: count }))
+            }
+            onToast={flash}
+          />
+        ) : view === "import" ? (
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             <div className="mb-3 flex items-center gap-2">
               <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-info/15 text-info">
@@ -1492,7 +1582,6 @@ export function PartsMemoryModal({
                 >
                   <input
                     type="checkbox"
-                    disabled={ragMode}
                     checked={dedupeSeries}
                     onChange={(e) => setDedupeSeries(e.target.checked)}
                     className="rounded border-line-strong"
@@ -1505,8 +1594,8 @@ export function PartsMemoryModal({
                   onClick={handleToggleRag}
                   title={
                     isZh
-                      ? "开启后按私有笔记/用途标签/引脚语义运行 FTS+向量+重排混合检索"
-                      : "Run hybrid FTS + vector + rerank search over private notes & semantic metadata"
+                      ? "开启后对当前范围（全部器件或常用料）运行 FTS5 + 型号子串 + 语义向量 + Reranker 混合检索"
+                      : "Run hybrid FTS5 + MPN + semantic vector + reranker search across the active scope"
                   }
                   className={cn(
                     "btn-press flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition",
@@ -1581,7 +1670,7 @@ export function PartsMemoryModal({
                     onClick={() => handleCategoryChange(c.id)}
                     className={cn(
                       "rounded-full border px-2 py-0.5 text-[11px] transition",
-                      !ragMode && category === c.id
+                      category === c.id
                         ? "border-accent/50 bg-accent/15 text-accent"
                         : "border-line bg-panel/60 text-fg-subtle hover:text-fg",
                     )}
@@ -1590,6 +1679,48 @@ export function PartsMemoryModal({
                   </button>
                 ))}
               </div>
+
+              {/* Active Hybrid RAG Diagnostics Strip */}
+              {ragMode && !ragDisabled && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-accent/25 bg-accent/8 px-2.5 py-1 text-[11px] text-fg-secondary">
+                  <Sparkles size={11} className="shrink-0 text-accent" />
+                  <span className="font-medium text-accent">
+                    {scope === "all"
+                      ? isZh
+                        ? "全库混合 RAG"
+                        : "Full-Library Hybrid RAG"
+                      : isZh
+                        ? "私有常用料 RAG"
+                        : "Private Parts RAG"}
+                  </span>
+                  <span className="text-fg-faint">·</span>
+                  <span className="text-fg-muted">
+                    {ragMeta?.embeddingProvider === "disabled"
+                      ? isZh
+                        ? "Lite 零模型（FTS5 + 型号 + 系列召回"
+                        : "Lite (FTS5 + MPN + Series"
+                      : isZh
+                        ? "FTS5 + 型号 + 语义向量"
+                        : "FTS5 + MPN + Vector"}
+                    {ragMeta?.reranked
+                      ? isZh
+                        ? " + Reranker 精排"
+                        : " + Reranker"
+                      : ragMeta?.embeddingProvider === "disabled"
+                        ? "）"
+                        : ""}
+                    {ragMeta?.embeddingProvider === "disabled" && ragMeta?.reranked ? "）" : ""}
+                  </span>
+                  {ragMeta?.spaceId && (
+                    <span
+                      className="ml-auto truncate font-mono text-[10px] text-fg-faint"
+                      title={ragMeta.spaceId}
+                    >
+                      {ragMeta.spaceId.split(":").slice(1).join(" · ")}
+                    </span>
+                  )}
+                </div>
+              )}
 
               {/* Active Series Family Banner */}
               {seriesFilter && !ragMode && (
@@ -1650,14 +1781,32 @@ export function PartsMemoryModal({
                         : "Querying unified library..."}
                   </div>
                 ) : visibleItems.length === 0 ? (
-                  <div className="py-12 text-center text-[12px] text-fg-subtle">
-                    {scope === "private" || scope === "pinned" || scope === "verified" || scope === "candidate"
-                      ? isZh
-                        ? "当前筛选范围暂无常用物料，可切换到「全部器件」浏览并置顶/收藏"
-                        : "No parts in this scope yet — switch to All Parts to pin or verify parts"
-                      : isZh
-                        ? "没有匹配的器件，换个关键词或筛选条件试试"
-                        : "No matching parts"}
+                  <div className="space-y-2.5 py-12 text-center text-[12px] text-fg-subtle">
+                    <div>
+                      {scope === "private" || scope === "pinned" || scope === "verified" || scope === "candidate"
+                        ? isZh
+                          ? "当前筛选范围暂无常用物料，可切换到「全部器件」浏览并置顶/收藏"
+                          : "No parts in this scope yet — switch to All Parts to pin or verify parts"
+                        : isZh
+                          ? "没有匹配的器件，换个关键词或筛选条件试试"
+                          : "No matching parts"}
+                    </div>
+                    {scope !== "all" && (
+                      <button
+                        type="button"
+                        onClick={() => handleScopeChange("all")}
+                        className="btn-press inline-flex items-center gap-1 rounded-lg border border-accent/45 bg-accent/12 px-3 py-1 text-[11.5px] font-medium text-accent transition hover:bg-accent/20"
+                      >
+                        <Sparkles size={11} />
+                        {isZh
+                          ? ragMode
+                            ? "切换到「全部器件」做全库 RAG 检索"
+                            : "切换到「全部器件」浏览全部物料"
+                          : ragMode
+                            ? "Switch to All Parts for Full-Library RAG"
+                            : "Switch to All Parts"}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-1">
@@ -1730,14 +1879,23 @@ export function PartsMemoryModal({
                                   sourceBadgeClass(src),
                                 )}
                               >
-                                {src.toUpperCase()}
+                                {sourceBadgeLabel(src, isZh)}
                               </span>
                             ))}
-                            {typeof item.score === "number" && (
+                            {typeof item.rerank_score === "number" ? (
+                              <span className="rounded bg-accent/12 px-1 py-0.2 font-mono text-[10px] text-accent">
+                                {Math.round(item.rerank_score * 100)}%
+                              </span>
+                            ) : typeof item.vector_score === "number" &&
+                              item.match_source !== "vector_fusion" ? (
+                              <span className="rounded bg-info/12 px-1 py-0.2 font-mono text-[10px] text-info">
+                                {Math.round(item.vector_score * 100)}%
+                              </span>
+                            ) : typeof item.score === "number" ? (
                               <span className="rounded bg-raised px-1 py-0.2 font-mono text-[10px] text-fg-muted">
                                 {item.score.toFixed(3)}
                               </span>
-                            )}
+                            ) : null}
                             {item.catalog_name && (
                               <span className="truncate">{item.catalog_name}</span>
                             )}

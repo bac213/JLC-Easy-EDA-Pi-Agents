@@ -28,7 +28,7 @@ import { cn } from "@/lib/utils";
 
 type EmbeddingProvider = "disabled" | "local-onnx" | "openai-compatible";
 type RerankerProvider = "disabled" | "local-onnx" | "rerank-api";
-type OnnxDevice = "auto" | "cpu" | "dml" | "cuda" | "coreml";
+type OnnxDevice = "auto" | "webgpu" | "dml" | "cpu" | "cuda" | "coreml";
 type TrustLevel = "candidate" | "verified";
 type MemoryTarget = "embedding" | "reranker" | "summarizer";
 
@@ -101,6 +101,14 @@ interface RemoteModelOption {
   recommended?: boolean;
 }
 
+interface EntityMissingBreakdown {
+  part: number;
+  module: number;
+  lesson: number;
+  part_series: number;
+  total: number;
+}
+
 interface MemorySpaceInfo {
   space_id: string;
   provider: string;
@@ -113,6 +121,8 @@ interface MemorySpaceInfo {
   module_vectors?: number;
   lesson_vectors?: number;
   entity_vectors?: number;
+  blob_bytes?: number;
+  missing?: EntityMissingBreakdown;
   last_used_at: number;
   created_at: number;
 }
@@ -165,6 +175,7 @@ interface MemoryStatsView {
   activeSpaceId?: string;
   configuredSpaceId?: string;
   missingVectorsForActiveSpace?: number;
+  missingByEntityForActiveSpace?: EntityMissingBreakdown;
   seriesRefsCount?: number;
   catalogDbPath?: string;
   catalogDbBytes?: number;
@@ -183,6 +194,7 @@ interface LocalModelsCached {
 
 interface TestResult {
   ok: boolean;
+  warning?: boolean;
   message: string;
 }
 
@@ -241,11 +253,36 @@ const RERANKER_PROVIDER_OPTIONS: ReadonlyArray<{ id: RerankerProvider; zh: strin
 ];
 
 const ONNX_DEVICE_OPTIONS: ReadonlyArray<{ id: OnnxDevice; zh: string; en: string }> = [
-  { id: "cpu", zh: "CPU（q4/q8 量化默认推荐）", en: "CPU (recommended for q4/q8)" },
-  { id: "auto", zh: "自动（fp16 走 GPU，q4/q8 走 CPU）", en: "Auto (GPU for fp16, CPU for q4/q8)" },
-  { id: "dml", zh: "GPU · DirectML（Windows 独显/核显免装驱动）", en: "GPU · DirectML (Windows)" },
-  { id: "cuda", zh: "GPU · CUDA（需环境支持 CUDA EP）", en: "GPU · CUDA" },
-  { id: "coreml", zh: "GPU · CoreML（macOS Apple Silicon）", en: "GPU · CoreML (macOS)" },
+  {
+    id: "auto",
+    zh: "自动（Win Embedding 走 WebGPU，q8 重排走 CPU）",
+    en: "Auto (Win Embedding WebGPU, q8 Rerank CPU)",
+  },
+  {
+    id: "webgpu",
+    zh: "GPU · WebGPU（Windows 推荐，q4 Embedding 实测快 5×）",
+    en: "GPU · WebGPU (Recommended on Windows, 5x faster q4)",
+  },
+  {
+    id: "dml",
+    zh: "GPU · DirectML（Windows 通用兼容，适合 fp16）",
+    en: "GPU · DirectML (Windows fp16 fallback)",
+  },
+  {
+    id: "cpu",
+    zh: "CPU（最稳兼容，q8 重排推荐）",
+    en: "CPU (Most compatible, fastest for q8 rerank)",
+  },
+  {
+    id: "cuda",
+    zh: "GPU · CUDA（仅 Linux 支持；Windows 请选 WebGPU）",
+    en: "GPU · CUDA (Linux only; use WebGPU on Windows)",
+  },
+  {
+    id: "coreml",
+    zh: "GPU · CoreML（macOS Apple Silicon）",
+    en: "GPU · CoreML (macOS Apple Silicon)",
+  },
 ];
 
 const LOCAL_ONNX_EMBEDDING_PRESETS: readonly string[] = [
@@ -303,6 +340,16 @@ const EMBEDDING_API_PRESETS: readonly ServicePreset[] = [
       "qwen/qwen3-embedding-8b",
       "mistralai/mistral-embed-2312",
     ],
+  },
+  {
+    id: "mistral",
+    zh: "Mistral AI",
+    en: "Mistral AI",
+    authProvider: "mistral",
+    defaultBaseUrl: "https://api.mistral.ai/v1",
+    defaultModel: "mistral-embed",
+    defaultDim: 1024,
+    modelPresets: ["mistral-embed", "codestral-embed"],
   },
   {
     id: "zai",
@@ -853,6 +900,10 @@ export function PartsMemorySettingsSection({
 
   // Maintenance & package states
   const [maintaining, setMaintaining] = useState<string | null>(null);
+  const [switchingSpaceId, setSwitchingSpaceId] = useState<string | null>(null);
+  const [confirmDeleteSpaceId, setConfirmDeleteSpaceId] = useState<string | null>(null);
+  const [deletingSpaceId, setDeletingSpaceId] = useState<string | null>(null);
+  const [spaceBanner, setSpaceBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [reindexMenuOpen, setReindexMenuOpen] = useState(false);
   const reindexMenuRef = useRef<HTMLDivElement>(null);
   const mergeFileInputRef = useRef<HTMLInputElement>(null);
@@ -1014,9 +1065,13 @@ export function PartsMemorySettingsSection({
       clearRerankerApiKey: boolean;
       clearSummarizerApiKey: boolean;
       activeSpaceId: string;
+      embeddingOverride: Partial<MemoryConfigView["embedding"]>;
     }>,
   ) => {
     if (!config) return null;
+    const emb = patch?.embeddingOverride
+      ? { ...config.embedding, ...patch.embeddingOverride }
+      : config.embedding;
     return {
       activePresetId,
       enabled: config.enabled,
@@ -1026,16 +1081,16 @@ export function PartsMemorySettingsSection({
       maxVectorSpaces: config.maxVectorSpaces,
       activeSpaceId: patch && "activeSpaceId" in patch ? patch.activeSpaceId : config.activeSpaceId,
       embedding: {
-        provider: config.embedding.provider,
-        apiProvider: config.embedding.apiProvider,
-        modelId: config.embedding.modelId,
-        baseUrl: config.embedding.baseUrl,
-        dimensions: config.embedding.dimensions,
-        queryPrefix: config.embedding.queryPrefix,
-        docPrefix: config.embedding.docPrefix,
-        hfEndpoint: config.embedding.hfEndpoint,
-        quantization: config.embedding.quantization,
-        device: config.embedding.device ?? "cpu",
+        provider: emb.provider,
+        apiProvider: emb.apiProvider,
+        modelId: emb.modelId,
+        baseUrl: emb.baseUrl,
+        dimensions: emb.dimensions,
+        queryPrefix: emb.queryPrefix,
+        docPrefix: emb.docPrefix,
+        hfEndpoint: emb.hfEndpoint,
+        quantization: emb.quantization,
+        device: emb.device ?? "cpu",
         ...(embeddingKeyInput.trim() ? { apiKey: embeddingKeyInput.trim() } : {}),
         ...(patch?.clearEmbeddingApiKey ? { clearApiKey: true } : {}),
       },
@@ -1067,10 +1122,12 @@ export function PartsMemorySettingsSection({
       clearRerankerApiKey: boolean;
       clearSummarizerApiKey: boolean;
       activeSpaceId: string;
+      embeddingOverride: Partial<MemoryConfigView["embedding"]>;
+      feedbackMsg: string;
     }>,
-  ) => {
+  ): Promise<boolean> => {
     const body = buildUpdatePayload(patch);
-    if (!body) return;
+    if (!body) return false;
     setSaving(true);
     try {
       const res = await fetch(`/api/settings/memory`, {
@@ -1080,12 +1137,116 @@ export function PartsMemorySettingsSection({
       });
       if (res.ok) {
         applyServerView(await res.json());
-        onFeedback?.(isZh ? "已保存物料记忆 / RAG 配置（立即生效）" : "Saved parts memory / RAG config");
-      } else {
-        onFeedback?.(isZh ? "保存失败" : "Save failed");
+        onFeedback?.(
+          patch?.feedbackMsg ??
+            (isZh ? "已保存物料记忆 / RAG 配置（立即生效）" : "Saved parts memory / RAG config"),
+        );
+        return true;
       }
+      onFeedback?.(isZh ? "保存失败" : "Save failed");
+      return false;
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSwitchSpace = async (sp: MemorySpaceInfo, alignEmbedding: boolean) => {
+    if (!config) return;
+    setSwitchingSpaceId(sp.space_id);
+    setConfirmDeleteSpaceId(null);
+    setSpaceBanner(null);
+    try {
+      const alignedQuant: "fp16" | "int8" = sp.quant === "fp16" ? "fp16" : "int8";
+      const alignedProvider: EmbeddingProvider =
+        sp.provider === "openai-compatible"
+          ? "openai-compatible"
+          : sp.provider === "local-onnx"
+            ? "local-onnx"
+            : config.embedding.provider;
+      const embeddingOverride = alignEmbedding
+        ? {
+            provider: alignedProvider,
+            ...(sp.model_id ? { modelId: sp.model_id } : {}),
+            ...(sp.dim > 0 ? { dimensions: sp.dim } : {}),
+            quantization: alignedQuant,
+          }
+        : undefined;
+      const nextMsg = alignEmbedding
+        ? isZh
+          ? `已对齐 Embedding 配置（${sp.model_id || sp.space_id} · ${sp.dim}d · ${alignedQuant}）并切换为当前推理空间`
+          : `Aligned Embedding config (${sp.dim}d · ${alignedQuant}) and switched active space`
+        : isZh
+          ? `已切换当前推理空间为 ${sp.model_id || sp.space_id}（${sp.dim}d · ${sp.quant}）`
+          : `Switched active vector space to ${sp.model_id || sp.space_id} (${sp.dim}d · ${sp.quant})`;
+      const okSave = await saveConfig({
+        activeSpaceId: sp.space_id,
+        ...(embeddingOverride ? { embeddingOverride } : {}),
+        feedbackMsg: nextMsg,
+      });
+      if (okSave) {
+        setSpaceBanner({ ok: true, text: nextMsg });
+      } else {
+        setSpaceBanner({
+          ok: false,
+          text: isZh ? "切换向量空间失败，请检查守护进程连接" : "Failed to switch vector space",
+        });
+      }
+    } finally {
+      setSwitchingSpaceId(null);
+    }
+  };
+
+  const handleResetAutoSpace = async () => {
+    if (!config) return;
+    setSwitchingSpaceId("__auto__");
+    setSpaceBanner(null);
+    try {
+      const msg = isZh
+        ? "已恢复自动选择向量空间（将优先匹配当前 Embedding 模型）"
+        : "Reset to automatic vector space selection";
+      const okSave = await saveConfig({ activeSpaceId: "", feedbackMsg: msg });
+      if (okSave) setSpaceBanner({ ok: true, text: msg });
+    } finally {
+      setSwitchingSpaceId(null);
+    }
+  };
+
+  const handleDeleteSpace = async (sp: MemorySpaceInfo) => {
+    setDeletingSpaceId(sp.space_id);
+    setSpaceBanner(null);
+    try {
+      const res = await fetch(`/api/memory/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_space", spaceId: sp.space_id }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        removedVectors?: number;
+        vectorDbBytes?: number;
+        stats?: MemoryStatsView;
+        error?: string;
+      };
+      if (data.ok) {
+        const msg = isZh
+          ? `已删除空间 ${sp.model_id || sp.space_id}（${sp.dim}d · ${sp.quant}），释放 ${data.removedVectors ?? 0} 条向量，当前向量库 ${formatBytes(data.vectorDbBytes)}`
+          : `Deleted space ${sp.model_id || sp.space_id} (${data.removedVectors ?? 0} vectors freed)`;
+        setSpaceBanner({ ok: true, text: msg });
+        onFeedback?.(msg);
+        if (data.stats) setStats(data.stats);
+        else await load();
+      } else {
+        const err = data.error || (isZh ? "删除向量空间失败" : "Failed to delete space");
+        setSpaceBanner({ ok: false, text: err });
+        onFeedback?.(err);
+      }
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      setSpaceBanner({ ok: false, text: err });
+      onFeedback?.(err);
+    } finally {
+      setDeletingSpaceId(null);
+      setConfirmDeleteSpaceId(null);
     }
   };
 
@@ -1243,6 +1404,9 @@ export function PartsMemorySettingsSection({
           ok?: boolean;
           latencyMs?: number;
           detectedDim?: number;
+          device?: string;
+          dtype?: string;
+          fallbackWarning?: string;
           model?: string;
           detail?: string;
           error?: string;
@@ -1250,25 +1414,42 @@ export function PartsMemorySettingsSection({
         ok?: boolean;
         latencyMs?: number;
         detectedDim?: number;
+        device?: string;
+        dtype?: string;
+        fallbackWarning?: string;
         model?: string;
         detail?: string;
         error?: string;
       };
       const payload = raw.data ?? raw;
-      const extra =
-        payload.detectedDim
-          ? isZh
-            ? ` · 探测维度 ${payload.detectedDim}`
-            : ` · dim ${payload.detectedDim}`
-          : payload.detail || payload.model
-            ? ` · ${payload.detail || payload.model}`
-            : "";
+      const parts: string[] = [];
+      if (payload.detectedDim) {
+        parts.push(isZh ? `探测维度 ${payload.detectedDim}` : `dim ${payload.detectedDim}`);
+      }
+      if (payload.device) {
+        parts.push(
+          isZh
+            ? `实际设备 ${payload.device}${payload.dtype ? ` (${payload.dtype})` : ""}`
+            : `device ${payload.device}${payload.dtype ? ` (${payload.dtype})` : ""}`,
+        );
+      } else if (payload.detail || payload.model) {
+        parts.push(payload.detail || payload.model || "");
+      }
+      const extra = parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
+      const hasFallback = Boolean(payload.ok && payload.fallbackWarning);
       const message = payload.ok
-        ? isZh
-          ? `连通正常 · ${payload.latencyMs ?? 0} ms${extra}`
-          : `OK · ${payload.latencyMs ?? 0} ms${extra}`
+        ? hasFallback
+          ? isZh
+            ? `已连通但未走目标 GPU · ${payload.latencyMs ?? 0} ms${extra} · ${payload.fallbackWarning}`
+            : `Connected with fallback · ${payload.latencyMs ?? 0} ms${extra} · ${payload.fallbackWarning}`
+          : isZh
+            ? `连通正常 · ${payload.latencyMs ?? 0} ms${extra}`
+            : `OK · ${payload.latencyMs ?? 0} ms${extra}`
         : payload.error || (isZh ? "测试失败" : "Test failed");
-      setTestResults((prev) => ({ ...prev, [kind]: { ok: Boolean(payload.ok), message } }));
+      setTestResults((prev) => ({
+        ...prev,
+        [kind]: { ok: Boolean(payload.ok), warning: hasFallback, message },
+      }));
     } catch (e) {
       setTestResults((prev) => ({
         ...prev,
@@ -1579,7 +1760,9 @@ export function PartsMemorySettingsSection({
         }
         isZh={isZh}
         saving={saving}
-        onSave={() => saveConfig()}
+        onSave={async () => {
+          await saveConfig();
+        }}
         onRefresh={async () => {
           await Promise.all([load(), loadConfiguredModels()]);
         }}
@@ -1891,8 +2074,8 @@ export function PartsMemorySettingsSection({
                 />
                 <div className="mt-1 text-[10.5px] text-fg-faint">
                   {isZh
-                    ? "q4/q8 推荐 CPU，fp16 或外接 Ollama/vLLM 吃满 GPU；GPU 不可用时自动无缝回退 CPU。"
-                    : "CPU is fastest for q4/q8; GPU shines on fp16 or external Ollama/vLLM. Auto-falls back to CPU."}
+                    ? "Windows 本地 ONNX 推荐 WebGPU（q4 实测比 CPU 快 5×）或自动；CUDA 仅 Linux 生效，失败会自动回退 CPU 并在测试中提示。"
+                    : "WebGPU is recommended on Windows (5x faster q4); CUDA is Linux-only. Fallbacks to CPU are reported in Test Connection."}
                 </div>
               </div>
 
@@ -2121,12 +2304,18 @@ export function PartsMemorySettingsSection({
           <div
             className={cn(
               "mt-3 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px]",
-              testResults.embedding.ok
-                ? "bg-success/15 text-success"
-                : "bg-danger/15 text-danger",
+              !testResults.embedding.ok
+                ? "bg-danger/15 text-danger"
+                : testResults.embedding.warning
+                  ? "bg-warning/15 text-warning"
+                  : "bg-success/15 text-success",
             )}
           >
-            {testResults.embedding.ok ? <Check size={13} /> : <AlertCircle size={13} />}
+            {testResults.embedding.ok && !testResults.embedding.warning ? (
+              <Check size={13} className="shrink-0" />
+            ) : (
+              <AlertCircle size={13} className="shrink-0" />
+            )}
             <span>{testResults.embedding.message}</span>
           </div>
         )}
@@ -2418,12 +2607,18 @@ export function PartsMemorySettingsSection({
           <div
             className={cn(
               "mt-3 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px]",
-              testResults.reranker.ok
-                ? "bg-success/15 text-success"
-                : "bg-danger/15 text-danger",
+              !testResults.reranker.ok
+                ? "bg-danger/15 text-danger"
+                : testResults.reranker.warning
+                  ? "bg-warning/15 text-warning"
+                  : "bg-success/15 text-success",
             )}
           >
-            {testResults.reranker.ok ? <Check size={13} /> : <AlertCircle size={13} />}
+            {testResults.reranker.ok && !testResults.reranker.warning ? (
+              <Check size={13} className="shrink-0" />
+            ) : (
+              <AlertCircle size={13} className="shrink-0" />
+            )}
             <span>{testResults.reranker.message}</span>
           </div>
         )}
@@ -2868,13 +3063,43 @@ export function PartsMemorySettingsSection({
                 <div className="text-[10.5px] text-fg-faint">
                   {isZh ? "系列指针 / 待补向量" : "Series refs / Missing"}
                 </div>
-                <div className="mt-0.5 font-mono text-[12.5px] text-fg">
-                  {stats.seriesRefsCount ?? 0} /{" "}
-                  {stats.missingVectorsForActiveSpace ?? stats.missingCatalogSeriesForActiveSpace ?? 0}
-                </div>
-                <div className="mt-0.5 truncate font-mono text-[10px] text-fg-subtle" title={stats.activeSpaceId || ""}>
-                  {stats.activeSpaceId ? stats.activeSpaceId.split(":")[1] || stats.activeSpaceId : "-"}
-                </div>
+                {(() => {
+                  const mb = stats.missingByEntityForActiveSpace;
+                  const totalMissing =
+                    mb?.total ??
+                    (stats.missingVectorsForActiveSpace ?? 0) +
+                      (stats.missingCatalogSeriesForActiveSpace ?? 0);
+                  const gapParts: string[] = [];
+                  if (mb) {
+                    if (mb.part_series > 0) gapParts.push(isZh ? `系列缺 ${mb.part_series}` : `ser -${mb.part_series}`);
+                    if (mb.part > 0) gapParts.push(isZh ? `常用料缺 ${mb.part}` : `part -${mb.part}`);
+                    if (mb.module > 0) gapParts.push(isZh ? `模组缺 ${mb.module}` : `mod -${mb.module}`);
+                    if (mb.lesson > 0) gapParts.push(isZh ? `经验缺 ${mb.lesson}` : `les -${mb.lesson}`);
+                  }
+                  return (
+                    <>
+                      <div className="mt-0.5 font-mono text-[12.5px] text-fg">
+                        {stats.seriesRefsCount ?? 0} /{" "}
+                        <span className={totalMissing > 0 ? "text-warning" : "text-success"}>
+                          {totalMissing}
+                        </span>
+                      </div>
+                      <div
+                        className={cn(
+                          "mt-0.5 truncate text-[10px]",
+                          totalMissing > 0 ? "text-warning" : "text-success",
+                        )}
+                        title={gapParts.join(" · ") || stats.activeSpaceId || ""}
+                      >
+                        {totalMissing > 0
+                          ? gapParts.join(" · ") || (isZh ? `待同步 ${totalMissing} 条` : `${totalMissing} pending`)
+                          : isZh
+                            ? "当前空间四类已全同步"
+                            : "All 4 entity types synced"}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
@@ -2989,93 +3214,353 @@ export function PartsMemorySettingsSection({
 
             {/* Vector Space List & Switcher */}
             <div>
-              <div className="mb-1 flex items-center justify-between text-[11.5px] font-medium text-fg-secondary">
-                <span>
-                  {isZh
-                    ? "向量空间（展示四类实体覆盖，点选可切换推理空间）"
-                    : "Vector spaces (4-entity coverage; pick active space for inference)"}
-                </span>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-medium text-fg-secondary">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span>
+                    {isZh
+                      ? "向量空间管理（按当前 Embedding 模型标出可用状态与四类覆盖）"
+                      : "Vector spaces (compatibility vs current Embedding model & 4-entity coverage)"}
+                  </span>
+                  <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] font-normal text-fg-muted">
+                    {config.embedding.provider === "disabled"
+                      ? isZh
+                        ? "当前模型：Lite 零模型"
+                        : "Current: Lite (disabled)"
+                      : `${config.embedding.modelId} · ${config.embedding.dimensions}d · ${config.embedding.quantization}`}
+                  </span>
+                </div>
                 {config.activeSpaceId && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setConfig({ ...config, activeSpaceId: "" });
-                      void saveConfig({ activeSpaceId: "" });
-                    }}
-                    className="text-[11px] font-normal text-fg-subtle hover:text-fg hover:underline"
+                    disabled={saving || switchingSpaceId !== null}
+                    onClick={() => void handleResetAutoSpace()}
+                    className="flex items-center gap-1 text-[11px] font-normal text-fg-subtle hover:text-fg hover:underline disabled:opacity-50"
                   >
+                    {switchingSpaceId === "__auto__" && <Loader2 size={10} className="animate-spin" />}
                     {isZh ? "恢复自动选择" : "Reset auto"}
                   </button>
                 )}
               </div>
+
+              {spaceBanner && (
+                <div
+                  className={cn(
+                    "mb-2 flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px]",
+                    spaceBanner.ok
+                      ? "border-success/35 bg-success/10 text-success"
+                      : "border-danger/35 bg-danger/10 text-danger",
+                  )}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {spaceBanner.ok ? <Check size={12} /> : <AlertCircle size={12} />}
+                    <span>{spaceBanner.text}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSpaceBanner(null)}
+                    className="shrink-0 opacity-70 hover:opacity-100"
+                    aria-label={isZh ? "关闭提示" : "Dismiss"}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+
               {(stats.spaces ?? []).length === 0 ? (
                 <div className="rounded-lg border border-dashed border-line px-3 py-2 text-[11.5px] text-fg-subtle">
                   {isZh ? "尚无向量空间（可点击下方「恢复默认种子向量」或同步新建）" : "No vector space yet"}
                 </div>
               ) : (
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   {(stats.spaces ?? []).map((sp) => {
-                    const isActive = sp.space_id === stats.activeSpaceId;
+                    const effectiveActiveId = stats.activeSpaceId || config.activeSpaceId;
+                    const isActive = sp.space_id === effectiveActiveId;
+                    const isManuallyPinned = Boolean(config.activeSpaceId && config.activeSpaceId === sp.space_id);
                     const seriesVecs = sp.series_vectors ?? 0;
                     const partVecs = sp.part_vectors ?? sp.vectors ?? 0;
                     const moduleVecs = sp.module_vectors ?? 0;
                     const lessonVecs = sp.lesson_vectors ?? 0;
+                    const miss = sp.missing;
+                    const missingTotal = miss?.total ?? 0;
+
+                    const isLite = config.embedding.provider === "disabled";
+                    const sameProvider = sp.provider === config.embedding.provider;
+                    const sameModel = sp.model_id === config.embedding.modelId;
+                    const sameDim = Number(config.embedding.dimensions) === sp.dim;
+                    const sameQuant = config.embedding.quantization === sp.quant;
+                    const isFullMatch = !isLite && sameProvider && sameModel && sameDim;
+                    const canAlignConfig =
+                      sp.provider === "local-onnx" || sp.provider === "openai-compatible";
+
+                    const providerLabel =
+                      sp.provider === "local-onnx"
+                        ? isZh
+                          ? "本地 ONNX"
+                          : "Local ONNX"
+                        : sp.provider === "openai-compatible"
+                          ? isZh
+                            ? "外部 API"
+                            : "External API"
+                          : sp.provider || "unknown";
+
+                    const updatedText = sp.last_used_at
+                      ? new Date(sp.last_used_at).toLocaleString(isZh ? "zh-CN" : "en-US", {
+                          month: "2-digit",
+                          day: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })
+                      : "";
+
+                    let compatBadge: { text: string; cls: string };
+                    let compatExplain: string;
+                    if (isLite) {
+                      if (seriesVecs > 0) {
+                        compatBadge = {
+                          text: isZh ? "Lite 雷达可用" : "Lite radar ready",
+                          cls: "bg-info/15 text-info",
+                        };
+                        compatExplain = isZh
+                          ? "Lite 零模型模式下可直接驱动免模型「料找料雷达」；开启上方 Embedding 后可用于自由文本 RAG。"
+                          : "Ready for 0-model series radar in Lite mode; enable Embedding above for free-text RAG.";
+                      } else {
+                        compatBadge = {
+                          text: isZh ? "未启用" : "Idle",
+                          cls: "bg-raised text-fg-subtle",
+                        };
+                        compatExplain = isZh
+                          ? "不含系列向量，当前 Lite 模式下不会被调用。"
+                          : "Contains no series vectors; unused in Lite mode.";
+                      }
+                    } else if (isFullMatch) {
+                      compatBadge = {
+                        text: isZh ? "完全可用 · 匹配当前模型" : "Ready · Matches current model",
+                        cls: "bg-success/15 text-success",
+                      };
+                      compatExplain = sameQuant
+                        ? isZh
+                          ? "语义 RAG 检索、同品类选型雷达、模组与经验召回均可直接使用此空间。"
+                          : "Fully usable for hybrid RAG, series radar, modules, and lessons."
+                        : isZh
+                          ? `与当前模型维度一致（${sp.dim}d，量化为 ${sp.quant}），语义检索与雷达均可直接复用。`
+                          : `Matches ${sp.dim}d (${sp.quant} quantization); directly reusable for RAG & radar.`;
+                    } else {
+                      compatBadge = {
+                        text: isZh ? "仅雷达可用 · 配置不一致" : "Radar only · Config mismatch",
+                        cls: "bg-warning/15 text-warning",
+                      };
+                      const diffReason = !sameProvider
+                        ? isZh
+                          ? `提供方不同（空间为 ${providerLabel}）`
+                          : `provider differs (${providerLabel})`
+                        : !sameModel
+                          ? isZh
+                            ? `模型不同（空间为 ${sp.model_id}）`
+                            : `model differs (${sp.model_id})`
+                          : isZh
+                            ? `维度不同（空间 ${sp.dim}d · ${sp.quant} vs 当前 ${config.embedding.dimensions}d · ${config.embedding.quantization}）`
+                            : `dim differs (${sp.dim}d vs ${config.embedding.dimensions}d)`;
+                      compatExplain = isZh
+                        ? `${diffReason}：无法直接给当前模型做文本 RAG，仅可用于免模型雷达；点右侧「对齐配置并切换」可一键同步上方配置。`
+                        : `${diffReason}: radar only until Embedding settings match. Use "Align & switch" to sync.`;
+                    }
+
+                    const covPill = (
+                      label: string,
+                      have: number,
+                      total: number,
+                      missCount?: number,
+                    ) => {
+                      const gap = missCount ?? Math.max(0, total - have);
+                      const complete = total > 0 && gap === 0;
+                      const incomplete = total > 0 && gap > 0;
+                      return (
+                        <span
+                          className={cn(
+                            "rounded px-1.5 py-0.5 font-mono text-[10.5px]",
+                            incomplete
+                              ? "border border-warning/35 bg-warning/12 text-warning"
+                              : complete
+                                ? "bg-success/12 text-success"
+                                : "bg-raised text-fg-muted",
+                          )}
+                        >
+                          {label} {have}/{total}
+                          {incomplete
+                            ? isZh
+                              ? ` · 缺${gap}`
+                              : ` (-${gap})`
+                            : complete
+                              ? " ✓"
+                              : ""}
+                        </span>
+                      );
+                    };
+
+                    const isSwitchingThis = switchingSpaceId === sp.space_id;
+                    const isDeletingThis = deletingSpaceId === sp.space_id;
+                    const isConfirmingDelete = confirmDeleteSpaceId === sp.space_id;
+
                     return (
                       <div
                         key={sp.space_id}
                         className={cn(
-                          "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[11.5px]",
+                          "rounded-xl border px-3 py-2.5 text-[11.5px] transition",
                           isActive
-                            ? "border-accent/45 bg-accent/14"
-                            : "border-line bg-panel/60",
+                            ? "border-accent/55 bg-accent/10"
+                            : "border-line bg-panel/60 hover:border-line-strong/80",
                         )}
                       >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className="truncate font-mono text-fg-secondary"
-                              title={sp.space_id}
-                            >
-                              {sp.model_id || sp.space_id}
-                            </span>
-                            <span className="shrink-0 font-mono text-[10.5px] text-fg-faint">
-                              {sp.dim}d · {sp.quant}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10.5px] text-fg-muted">
-                            <span className="rounded bg-raised px-1.5 py-px">
-                              {isZh ? "系列" : "series"} {seriesVecs}
-                            </span>
-                            <span className="rounded bg-raised px-1.5 py-px">
-                              {isZh ? "常用料" : "parts"} {partVecs}
-                            </span>
-                            <span className="rounded bg-raised px-1.5 py-px">
-                              {isZh ? "模组" : "modules"} {moduleVecs}
-                            </span>
-                            <span className="rounded bg-raised px-1.5 py-px">
-                              {isZh ? "经验卡" : "lessons"} {lessonVecs}
-                            </span>
-                          </div>
-                        </div>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            {/* Row 1: Model, Provider, Dim/Quant, Size, Timestamp */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="truncate font-mono text-[12px] font-semibold text-fg"
+                                title={sp.space_id}
+                              >
+                                {sp.model_id || sp.space_id}
+                              </span>
+                              <span className="rounded bg-raised px-1.5 py-px text-[10px] text-fg-muted">
+                                {providerLabel}
+                              </span>
+                              <span className="rounded bg-raised px-1.5 py-px font-mono text-[10.5px] text-fg-secondary">
+                                {sp.dim}d · {sp.quant}
+                              </span>
+                              {typeof sp.blob_bytes === "number" && (
+                                <span className="font-mono text-[10.5px] text-fg-subtle">
+                                  {formatBytes(sp.blob_bytes)}
+                                </span>
+                              )}
+                              {updatedText && (
+                                <span className="text-[10px] text-fg-faint">{updatedText}</span>
+                              )}
+                            </div>
 
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {isActive ? (
-                            <span className="rounded bg-accent/15 px-2 py-0.5 text-[10.5px] font-medium text-accent">
-                              {isZh ? "当前推理" : "Active"}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() => {
-                                setConfig({ ...config, activeSpaceId: sp.space_id });
-                                void saveConfig({ activeSpaceId: sp.space_id });
-                              }}
-                              className="btn-press rounded border border-line-strong/80 bg-panel px-2 py-0.5 text-[10.5px] text-fg-secondary transition hover:border-accent/60 hover:text-fg"
-                            >
-                              {isZh ? "切到此空间" : "Use space"}
-                            </button>
-                          )}
+                            {/* Row 2: Compatibility Status & Plain-Language Explanation */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={cn("rounded px-1.5 py-0.5 text-[10.5px] font-medium", compatBadge.cls)}>
+                                {compatBadge.text}
+                              </span>
+                              {isActive && (
+                                <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
+                                  {isManuallyPinned
+                                    ? isZh
+                                      ? "手动锁定"
+                                      : "Pinned"
+                                    : isZh
+                                      ? "自动选中"
+                                      : "Auto-selected"}
+                                </span>
+                              )}
+                              <span className="text-[11px] text-fg-muted">{compatExplain}</span>
+                            </div>
+
+                            {/* Row 3: 4-Entity Coverage Pills + Quick Fill Gap */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {covPill(isZh ? "系列" : "Series", seriesVecs, totalSeries, miss?.part_series)}
+                              {covPill(isZh ? "常用料" : "Parts", partVecs, totalPrivateParts, miss?.part)}
+                              {covPill(isZh ? "模组" : "Modules", moduleVecs, totalModules, miss?.module)}
+                              {covPill(isZh ? "经验卡" : "Lessons", lessonVecs, totalLessons, miss?.lesson)}
+                              {isFullMatch && missingTotal > 0 && activeReindexJob?.status !== "running" && (
+                                <button
+                                  type="button"
+                                  disabled={maintaining !== null}
+                                  onClick={() => void runMaintenance("unified_reindex")}
+                                  className="btn-press inline-flex items-center gap-1 rounded border border-accent/45 bg-accent/12 px-1.5 py-0.5 text-[10.5px] font-medium text-accent transition hover:bg-accent/22 disabled:opacity-50"
+                                >
+                                  <Sparkles size={10} />
+                                  {isZh ? `一键补齐 (+${missingTotal})` : `Fill gaps (+${missingTotal})`}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Right Actions Column */}
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            {isActive ? (
+                              <span className="inline-flex items-center gap-1 rounded-lg bg-accent/18 px-2.5 py-1 text-[11px] font-medium text-accent">
+                                <Check size={12} />
+                                {isZh ? "当前推理中" : "Active"}
+                              </span>
+                            ) : isFullMatch || isLite ? (
+                              <button
+                                type="button"
+                                disabled={saving || switchingSpaceId !== null || deletingSpaceId !== null}
+                                onClick={() => void handleSwitchSpace(sp, false)}
+                                className="btn-press inline-flex items-center gap-1 rounded-lg border border-accent/50 bg-accent/12 px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent/22 disabled:opacity-50"
+                              >
+                                {isSwitchingThis && <Loader2 size={11} className="animate-spin" />}
+                                {isZh ? "切到此空间" : "Use space"}
+                              </button>
+                            ) : (
+                              <>
+                                {canAlignConfig && (
+                                  <button
+                                    type="button"
+                                    disabled={saving || switchingSpaceId !== null || deletingSpaceId !== null}
+                                    onClick={() => void handleSwitchSpace(sp, true)}
+                                    title={
+                                      isZh
+                                        ? `同步上方 Embedding 配置为 ${sp.model_id} · ${sp.dim}d · ${sp.quant} 并立即切换`
+                                        : `Align Embedding config to ${sp.dim}d · ${sp.quant} and switch`
+                                    }
+                                    className="btn-press inline-flex items-center gap-1 rounded-lg border border-accent/50 bg-accent/15 px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent/24 disabled:opacity-50"
+                                  >
+                                    {isSwitchingThis && <Loader2 size={11} className="animate-spin" />}
+                                    {isZh ? "对齐配置并切换" : "Align & switch"}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={saving || switchingSpaceId !== null || deletingSpaceId !== null}
+                                  onClick={() => void handleSwitchSpace(sp, false)}
+                                  title={
+                                    isZh
+                                      ? "保持上方 Embedding 配置不变，仅将此空间用于免模型雷达"
+                                      : "Keep current Embedding settings; use this space for radar only"
+                                  }
+                                  className="btn-press rounded-lg border border-line-strong/80 bg-panel px-2 py-1 text-[10.5px] text-fg-secondary transition hover:border-line-strong hover:text-fg disabled:opacity-50"
+                                >
+                                  {isZh ? "仅切雷达" : "Radar only"}
+                                </button>
+                              </>
+                            )}
+
+                            {!isActive && (
+                              isConfirmingDelete ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={isDeletingThis}
+                                    onClick={() => void handleDeleteSpace(sp)}
+                                    className="btn-press inline-flex items-center gap-1 rounded-lg border border-danger/55 bg-danger/15 px-2 py-1 text-[10.5px] font-medium text-danger transition hover:bg-danger/25 disabled:opacity-50"
+                                  >
+                                    {isDeletingThis && <Loader2 size={10} className="animate-spin" />}
+                                    {isZh ? "确认删除" : "Confirm"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeletingThis}
+                                    onClick={() => setConfirmDeleteSpaceId(null)}
+                                    className="rounded-lg border border-line bg-panel px-2 py-1 text-[10.5px] text-fg-subtle hover:text-fg"
+                                  >
+                                    {isZh ? "取消" : "Cancel"}
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={deletingSpaceId !== null || switchingSpaceId !== null}
+                                  onClick={() => setConfirmDeleteSpaceId(sp.space_id)}
+                                  title={isZh ? "删除此闲置向量空间并释放磁盘" : "Delete this vector space"}
+                                  className="btn-press rounded-lg border border-line-strong/70 bg-panel p-1 text-fg-subtle transition hover:border-danger/50 hover:bg-danger/10 hover:text-danger disabled:opacity-50"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              )
+                            )}
+                          </div>
                         </div>
                       </div>
                     );

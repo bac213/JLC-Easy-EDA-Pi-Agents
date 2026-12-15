@@ -286,15 +286,19 @@ function drainWriteThroughQueue(): void {
             source: 'write_through',
           });
           if (saved.seriesChanged && saved.series_id) {
-            const seriesDoc = store
-              .listSeries(part.catalogCode, 200)
-              .find((s) => s.series_id === saved.series_id);
+            const seriesDoc = store.getSeriesById(saved.series_id);
             if (seriesDoc && path.resolve(resolvePiHomeDir()) === job.piHome) {
               getPartsMemoryService().embedEntityInBackground({
                 entityType: 'part_series',
                 entityId: seriesDoc.series_id,
                 partitionKey: seriesDoc.catalog_code,
                 contentHash: seriesDoc.content_hash,
+                seriesRef: {
+                  catalogCode: seriesDoc.catalog_code,
+                  catalogName: seriesDoc.catalog_name,
+                  displayName: seriesDoc.display_name,
+                  repLcscId: seriesDoc.rep_lcsc_id || saved.lcsc_id,
+                },
                 docText: [
                   seriesDoc.display_name,
                   seriesDoc.official_series,

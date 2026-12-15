@@ -978,10 +978,76 @@ export class LessonSkillStore {
   listLessons(includeStale = false): DesignLessonRecord[] {
     const rows = (
       includeStale
-        ? this.db.prepare('SELECT * FROM design_lessons ORDER BY updated_at DESC').all()
-        : this.db.prepare('SELECT * FROM design_lessons WHERE stale = 0 ORDER BY updated_at DESC').all()
+        ? this.db.prepare('SELECT * FROM design_lessons ORDER BY pinned DESC, updated_at DESC').all()
+        : this.db.prepare('SELECT * FROM design_lessons WHERE stale = 0 ORDER BY pinned DESC, updated_at DESC').all()
     ) as Array<Record<string, unknown>>;
     return rows.map((r) => this.rowToRecord(r));
+  }
+
+  /** 就地编辑经验/规范卡片（支持切换 pinned / stale / severity / trust_level / 内容），同步回写 .md 源文件。 */
+  patchLesson(
+    lessonId: string,
+    patch: Partial<RecordLessonInput> & { stale?: boolean },
+  ): DesignLessonRecord | null {
+    const existing = this.getLesson(lessonId);
+    if (!existing) return null;
+    const nextKind: LessonKind = patch.kind === 'guideline' || patch.kind === 'pitfall' ? patch.kind : existing.kind;
+    const nextStale = typeof patch.stale === 'boolean' ? patch.stale : existing.stale;
+    const merged: RecordLessonInput = {
+      lesson_id: existing.lesson_id,
+      kind: nextKind,
+      title: typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : existing.title,
+      stages: Array.isArray(patch.stages) ? patch.stages : existing.stages,
+      severity: patch.severity === 'blocker' || patch.severity === 'caution' ? patch.severity : existing.severity,
+      pinned: typeof patch.pinned === 'boolean' ? patch.pinned : existing.pinned,
+      tags: Array.isArray(patch.tags) ? patch.tags : existing.tags,
+      lcsc_ids: Array.isArray(patch.lcsc_ids) ? patch.lcsc_ids : existing.lcsc_ids,
+      mpn_patterns: Array.isArray(patch.mpn_patterns) ? patch.mpn_patterns : existing.mpn_patterns,
+      catalog_codes: Array.isArray(patch.catalog_codes) ? patch.catalog_codes : existing.catalog_codes,
+      net_patterns: Array.isArray(patch.net_patterns) ? patch.net_patterns : existing.net_patterns,
+      scenario: typeof patch.scenario === 'string' ? patch.scenario : existing.scenario,
+      pitfall: typeof patch.pitfall === 'string' ? patch.pitfall : existing.pitfall,
+      remedy: typeof patch.remedy === 'string' ? patch.remedy : existing.remedy,
+      body: typeof patch.body === 'string' ? patch.body : existing.body,
+      trust_level:
+        patch.trust_level === 'board_proven' || patch.trust_level === 'verified' || patch.trust_level === 'candidate'
+          ? patch.trust_level
+          : existing.trust_level,
+    };
+    const filePath = existing.file_path || path.join(this.lessonsDir, `${existing.lesson_id}.md`);
+    const saved = this.upsertDbOnly(merged, filePath, nextStale);
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, serializeLessonMarkdown(saved), 'utf8');
+    } catch {
+      // ignore disk write failure
+    }
+    this.rebuildCompiledCache();
+    return saved;
+  }
+
+  /** 删除经验/规范卡片（同步删除 SQLite、FTS5 与磁盘 .md 源文件）。 */
+  deleteLesson(lessonId: string): boolean {
+    const existing = this.getLesson(lessonId);
+    if (!existing) return false;
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM design_lessons WHERE lesson_id = ?').run(existing.lesson_id);
+      this.db.prepare('DELETE FROM design_lessons_fts WHERE lesson_id = ?').run(existing.lesson_id);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    if (existing.file_path && fs.existsSync(existing.file_path)) {
+      try {
+        fs.rmSync(existing.file_path, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    this.rebuildCompiledCache();
+    return true;
   }
 }
 

@@ -15,6 +15,7 @@ import {
   type UiToDaemonMessage,
 } from '@eda-pi/protocol';
 import { createPcbLayout } from './pcb/layoutService.js';
+import { piLayoutAgent } from './pcb/piLayoutAgent.js';
 import { EdaBridge } from './bridge/edaBridge.js';
 import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
@@ -674,7 +675,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     },
   );
   bridge.startCliAutoDetect();
-  const pcbLayout = createPcbLayout(bridge, withCanvasLock);
+  const pcbLayout = createPcbLayout(bridge, withCanvasLock, undefined, undefined, piLayoutAgent(piAgentDir));
   const getEdaEnvironment = createEdaEnvironment(bridge);
   const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
 
@@ -1961,7 +1962,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     if (urlPath.startsWith('/api/knowledge/')) {
       try {
-        const body = req.method === 'POST' ? await readJsonBody() : {};
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const body = req.method === 'POST' || req.method === 'PATCH' ? await readJsonBody() : {};
         const buildModuleDocText = (m: {
           title: string;
           domain: string;
@@ -2009,6 +2011,82 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             .filter(Boolean)
             .join(' | ');
 
+        if (urlPath === '/api/knowledge/modules' && req.method === 'GET') {
+          const store = getSubcircuitStore();
+          const domainParam = reqUrl.searchParams.get('domain')?.trim() || '';
+          const minTrustParam = reqUrl.searchParams.get('min_trust')?.trim() || '';
+          const queryParam = reqUrl.searchParams.get('query')?.trim() || '';
+          const limit = Math.max(1, Math.min(200, Number(reqUrl.searchParams.get('limit') ?? 100) || 100));
+          const domain = domainParam ? (domainParam as ModuleDomain) : undefined;
+          const minTrust = minTrustParam ? (minTrustParam as ModuleTrustLevel) : undefined;
+          const items = queryParam
+            ? store.searchModules({ query: queryParam, domain, min_trust: minTrust, limit }).map((h) => h.module)
+            : store.listModules({ domain, min_trust: minTrust, limit });
+          sendJson(200, { ok: true, total: items.length, modules: items });
+          return;
+        }
+        if (urlPath === '/api/knowledge/modules/seed' && req.method === 'POST') {
+          const store = getSubcircuitStore();
+          const res = store.seedDefaultModules();
+          sendJson(200, { ok: true, ...res, total: store.listModules({ limit: 200 }).length });
+          return;
+        }
+        if (
+          urlPath.startsWith('/api/knowledge/modules/') &&
+          !['/api/knowledge/modules/search', '/api/knowledge/modules/instantiate', '/api/knowledge/modules/ingest', '/api/knowledge/modules/seed'].includes(urlPath)
+        ) {
+          const moduleId = decodeURIComponent(urlPath.slice('/api/knowledge/modules/'.length)).trim();
+          const store = getSubcircuitStore();
+          if (req.method === 'GET') {
+            const mod = store.getModule(moduleId);
+            if (!mod) {
+              sendJson(404, { ok: false, error: `未找到子电路模块: ${moduleId}` });
+              return;
+            }
+            sendJson(200, { ok: true, module: mod });
+            return;
+          }
+          if (req.method === 'PATCH') {
+            const updated = store.patchModule(moduleId, {
+              ...(typeof body.title === 'string' ? { title: body.title } : {}),
+              ...(typeof body.domain === 'string' ? { domain: body.domain as ModuleDomain } : {}),
+              ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
+              ...(typeof body.key_tradeoffs === 'string' ? { key_tradeoffs: body.key_tradeoffs } : {}),
+              ...(typeof body.trust_level === 'string' ? { trust_level: body.trust_level as ModuleTrustLevel } : {}),
+              ...(Array.isArray(body.input_rails) ? { input_rails: body.input_rails.map(String) } : {}),
+              ...(Array.isArray(body.output_rails) ? { output_rails: body.output_rails.map(String) } : {}),
+              ...(Array.isArray(body.interfaces) ? { interfaces: body.interfaces.map(String) } : {}),
+            });
+            if (!updated) {
+              sendJson(404, { ok: false, error: `未找到子电路模块: ${moduleId}` });
+              return;
+            }
+            getPartsMemoryService().embedEntityInBackground({
+              entityType: 'module',
+              entityId: updated.module_id,
+              partitionKey: updated.domain,
+              contentHash: updated.content_hash,
+              docText: buildModuleDocText(updated),
+            });
+            sendJson(200, { ok: true, module: updated });
+            return;
+          }
+          if (req.method === 'DELETE') {
+            const deleted = store.deleteModule(moduleId);
+            if (deleted) {
+              try {
+                getPartsMemoryService().getStore().deleteEntityEmbedding('module', moduleId);
+              } catch {
+                // ignore
+              }
+            }
+            sendJson(deleted ? 200 : 404, {
+              ok: deleted,
+              ...(deleted ? { deleted: moduleId } : { error: `未找到子电路模块: ${moduleId}` }),
+            });
+            return;
+          }
+        }
         if (urlPath === '/api/knowledge/modules/search' && req.method === 'POST') {
           const store = getSubcircuitStore();
           const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -2114,6 +2192,99 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           });
           sendJson(200, { ok: true, ...saved });
           return;
+        }
+        if (urlPath === '/api/knowledge/lessons' && req.method === 'GET') {
+          const store = getLessonSkillStore();
+          const includeStale = reqUrl.searchParams.get('include_stale') === '1';
+          const kindParam = reqUrl.searchParams.get('kind')?.trim() || '';
+          const stageParam = reqUrl.searchParams.get('stage')?.trim() || '';
+          const queryParam = reqUrl.searchParams.get('query')?.trim() || '';
+          const kind = kindParam === 'guideline' || kindParam === 'pitfall' ? (kindParam as LessonKind) : undefined;
+          const stage = ['orchestrator', 'selection', 'script', 'validate', 'audit'].includes(stageParam)
+            ? (stageParam as LessonStage)
+            : undefined;
+          let items = queryParam
+            ? store.searchLessons(queryParam, { limit: 100, stage, kind }).map((h) => h.lesson)
+            : store.listLessons(includeStale).filter((l) => {
+                if (kind && l.kind !== kind) return false;
+                if (stage && !l.stages.includes(stage)) return false;
+                return true;
+              });
+          if (!includeStale && queryParam) {
+            items = items.filter((l) => !l.stale);
+          }
+          sendJson(200, { ok: true, total: items.length, lessons: items });
+          return;
+        }
+        if (
+          urlPath.startsWith('/api/knowledge/lessons/') &&
+          !['/api/knowledge/lessons/record', '/api/knowledge/lessons/search'].includes(urlPath)
+        ) {
+          const lessonId = decodeURIComponent(urlPath.slice('/api/knowledge/lessons/'.length)).trim();
+          const store = getLessonSkillStore();
+          if (req.method === 'GET') {
+            const lesson = store.getLesson(lessonId);
+            if (!lesson) {
+              sendJson(404, { ok: false, error: `未找到经验/规范卡片: ${lessonId}` });
+              return;
+            }
+            sendJson(200, { ok: true, lesson });
+            return;
+          }
+          if (req.method === 'PATCH') {
+            const updated = store.patchLesson(lessonId, {
+              ...(body.kind === 'guideline' || body.kind === 'pitfall' ? { kind: body.kind as LessonKind } : {}),
+              ...(typeof body.title === 'string' ? { title: body.title } : {}),
+              ...(Array.isArray(body.stages) ? { stages: body.stages as LessonStage[] } : {}),
+              ...(body.severity === 'blocker' || body.severity === 'caution'
+                ? { severity: body.severity as LessonSeverity }
+                : {}),
+              ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+              ...(typeof body.stale === 'boolean' ? { stale: body.stale } : {}),
+              ...(Array.isArray(body.tags) ? { tags: body.tags.map(String) } : {}),
+              ...(Array.isArray(body.lcsc_ids) ? { lcsc_ids: body.lcsc_ids.map(String) } : {}),
+              ...(Array.isArray(body.mpn_patterns) ? { mpn_patterns: body.mpn_patterns.map(String) } : {}),
+              ...(Array.isArray(body.catalog_codes) ? { catalog_codes: body.catalog_codes.map(String) } : {}),
+              ...(Array.isArray(body.net_patterns) ? { net_patterns: body.net_patterns.map(String) } : {}),
+              ...(typeof body.scenario === 'string' ? { scenario: body.scenario } : {}),
+              ...(typeof body.pitfall === 'string' ? { pitfall: body.pitfall } : {}),
+              ...(typeof body.remedy === 'string' ? { remedy: body.remedy } : {}),
+              ...(typeof body.body === 'string' ? { body: body.body } : {}),
+              ...(body.trust_level === 'candidate' ||
+              body.trust_level === 'verified' ||
+              body.trust_level === 'board_proven'
+                ? { trust_level: body.trust_level as LessonTrustLevel }
+                : {}),
+            });
+            if (!updated) {
+              sendJson(404, { ok: false, error: `未找到经验/规范卡片: ${lessonId}` });
+              return;
+            }
+            getPartsMemoryService().embedEntityInBackground({
+              entityType: 'lesson',
+              entityId: updated.lesson_id,
+              partitionKey: '',
+              contentHash: updated.content_hash,
+              docText: buildLessonDocText(updated),
+            });
+            sendJson(200, { ok: true, lesson: updated });
+            return;
+          }
+          if (req.method === 'DELETE') {
+            const deleted = store.deleteLesson(lessonId);
+            if (deleted) {
+              try {
+                getPartsMemoryService().getStore().deleteEntityEmbedding('lesson', lessonId);
+              } catch {
+                // ignore
+              }
+            }
+            sendJson(deleted ? 200 : 404, {
+              ok: deleted,
+              ...(deleted ? { deleted: lessonId } : { error: `未找到经验/规范卡片: ${lessonId}` }),
+            });
+            return;
+          }
         }
         if (urlPath === '/api/knowledge/lessons/record' && req.method === 'POST') {
           const store = getLessonSkillStore();
@@ -2620,14 +2791,43 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         if (urlPath === '/api/memory/parts/search' && req.method === 'POST') {
           const body = await readJsonBody();
+          const rawScope = typeof body.scope === 'string' ? body.scope.trim().toLowerCase() : '';
+          const validScopes = new Set(['all', 'private', 'pinned', 'verified', 'candidate', 'blacklisted']);
           const result = await memory.searchPartsMemory({
             query: typeof body.query === 'string' ? body.query : undefined,
+            scope: validScopes.has(rawScope) ? (rawScope as never) : undefined,
+            catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
             package: typeof body.package === 'string' ? body.package : undefined,
             basic_only: body.basic_only === true,
             verified_only: body.verified_only === true,
             include_blacklisted: body.include_blacklisted === true,
+            dedupe_series: body.dedupe_series === true,
             limit: typeof body.limit === 'number' ? body.limit : undefined,
           });
+          if (result.ok && result.results.length > 0) {
+            try {
+              const lessons = getLessonSkillStore();
+              const warnings = lessons.matchParts(
+                result.results.map((r) => ({
+                  lcsc_id: r.lcsc_id,
+                  mpn: r.mpn,
+                  catalog_code: r.catalog_code ?? '',
+                })),
+              );
+              const warnById = new Map<string, string[]>();
+              for (const w of warnings) {
+                const arr = warnById.get(w.lcsc_id) ?? [];
+                arr.push(`[${w.severity}] ${w.title}: ${w.summary}`);
+                warnById.set(w.lcsc_id, arr);
+              }
+              for (const item of result.results) {
+                const wl = warnById.get(item.lcsc_id);
+                if (wl?.length) item.pitfall_warning = wl.join(' | ');
+              }
+            } catch {
+              // non-fatal pitfall annotation
+            }
+          }
           sendJson(200, result);
           return;
         }
@@ -2877,6 +3077,19 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const body = await readJsonBody();
           const maxSpaces = typeof body.maxSpaces === 'number' ? body.maxSpaces : undefined;
           sendJson(200, { ok: true, ...memory.pruneSpaces(maxSpaces) });
+          return;
+        }
+
+        if (urlPath === '/api/memory/delete-space' && req.method === 'POST') {
+          const body = await readJsonBody();
+          const spaceId =
+            typeof body.spaceId === 'string'
+              ? body.spaceId
+              : typeof body.space_id === 'string'
+                ? body.space_id
+                : '';
+          const result = memory.deleteSpace(spaceId);
+          sendJson(result.ok ? 200 : 400, { ...result, stats: memory.getStats() });
           return;
         }
 

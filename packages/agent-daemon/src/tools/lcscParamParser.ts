@@ -164,9 +164,9 @@ const PARAM_NAME_RULES: Array<[RegExp, string]> = [
   [/静态电流|\biq\b/i, 'iq'],
   [/输出电压|\bvout\b/i, 'vout'],
   [/输出电流|\biout\b/i, 'iout'],
+  [/反向工作电压|反向截止电压|反向关断电压|reverse\s*stand-?off|vrwm/i, 'vrwm'],
   [/工作电压|输入电压|\bvin\b/i, 'vin'],
   [/额定电压|直流反向耐压|voltage\s*rating|voltage-supply|\bvr\b/i, 'voltage_rating'],
-  [/反向工作电压|vrwm/i, 'vrwm'],
   [/击穿电压|\bvbr\b/i, 'vbr'],
   [/钳位电压|vclamp/i, 'vclamp'],
   [/正向压降|\bvf\b/i, 'vf'],
@@ -176,7 +176,9 @@ const PARAM_NAME_RULES: Array<[RegExp, string]> = [
   [/峰值脉冲功率|ppp/i, 'ppp'],
   [/导通电阻|rds\(on\)|rdson/i, 'rdson'],
   [/阈值电压|vgs\(th\)/i, 'vgs_th'],
+  [/栅极电压|栅源电压|vgs_max|\bvgs\b(?!\s*\(th\))/i, 'vgs_max'],
   [/连续漏极电流|\bid\b/i, 'id'],
+  [/静电保护|esd\s*protection|\besd\b/i, 'esd'],
   [/耗散功率|额定功率|功率|power\s*\(watts\)|rated\s*power|\bpd\b/i, 'pd'],
   [/输入电容|ciss/i, 'ciss'],
   [/结电容|\bcj\b/i, 'cj'],
@@ -184,8 +186,9 @@ const PARAM_NAME_RULES: Array<[RegExp, string]> = [
   [/阻值|电阻值|resistance/i, 'resistance'],
   [/电感值|感值|inductance/i, 'inductance'],
   [/饱和电流|saturation\s*current|isat/i, 'isat'],
+  [/额定电流|温升电流|rated\s*current|rated_current|\birms\b/i, 'rated_current'],
   [/直流电阻|dc\s*resistance|\bdcr\b/i, 'dcr'],
-  [/精度|容差|tolerance/i, 'tolerance'],
+  [/精度|容差|^误差$|tolerance/i, 'tolerance'],
   [/温度系数|介质|temperature\s*coeff|dielectric/i, 'temp_coeff'],
   [/工作温度|operating\s*temp/i, 'temp_range'],
   [/输入数\/输出数|io_ratio/i, 'io_ratio'],
@@ -200,6 +203,7 @@ const PARAM_NAME_RULES: Array<[RegExp, string]> = [
   [/通道数|输出通道数/i, 'channel_count'],
   [/输出类型/i, 'output_type'],
   [/数据速率|波特率/i, 'data_rate'],
+  [/频率稳定度|常温频差|frequency\s*stability|freq_stability/i, 'freq_stability'],
   [/频率|frequency/i, 'frequency'],
 ];
 
@@ -234,12 +238,11 @@ const UNIT_TABLE: Record<string, [string, number]> = {
   ma: ['A', 1e-3],
   a: ['A', 1],
   ka: ['A', 1e3],
-  // Resistance → Ω
+  // Resistance → Ω（注意：MΩ 大小写特例由 normalizeUnitLookup 先行拦截，不在此表放重复键）
   'uω': ['Ω', 1e-6],
   'mω': ['Ω', 1e-3],
   'ω': ['Ω', 1],
   'kω': ['Ω', 1e3],
-  'mω_big': ['Ω', 1e6],
   uohm: ['Ω', 1e-6],
   mohm: ['Ω', 1e-3],
   ohm: ['Ω', 1],
@@ -281,6 +284,7 @@ const UNIT_TABLE: Record<string, [string, number]> = {
   '°c': ['℃', 1],
   c: ['℃', 1],
   '%': ['%', 1],
+  ppb: ['ppm', 1e-3],
   ppm: ['ppm', 1],
   'ppm/℃': ['ppm/℃', 1],
 };
@@ -313,12 +317,23 @@ function normalizeUnitLookup(rawUnit: string, canonicalKey?: string): [string, n
   return UNIT_TABLE[low] ?? null;
 }
 
-const SINGLE_QTY_RE = /^±?\s*([+-]?\d+(?:\.\d+)?)\s*([a-zA-ZΩ℃°%µμ/]+)?$/;
+const SINGLE_QTY_RE = /^(±)?\s*([+-]?\d+(?:\.\d+)?)\s*([a-zA-ZΩ℃°%µμ/]+)?$/;
 const RANGE_QTY_RE =
   /^([+-]?\d+(?:\.\d+)?)\s*([a-zA-ZΩ℃°%µμ/]+)?\s*[~～]\s*([+-]?\d+(?:\.\d+)?)\s*([a-zA-ZΩ℃°%µμ/]+)?$/;
 const RATIO_RE = /^(\d+)\s*\/\s*(\d+)$/;
 
-/** 解析单值、范围值或比值，并换算为标准 SI 基准单位。 */
+// 容差 / 温漂 / 频偏 / ESD 耐压类的 `±X` 在工程检索中均按“半宽绝对幅值”过滤（例如 `tolerance <= 1%`、
+// `temp_coeff <= 50ppm/℃`、`freq_stability <= 1ppm`），因此存正幅值 `[X, X]`，避免 `[-10, 10]` 在
+// `vMin <= 1` 时误匹配；而双极物理电压/电流范围（如 `Vgs = ±10V`、`双电源 = ±16V`、`Vout = ±12V`）
+// 则保留有符号对称区间 `[-X, +X]`，以支持 `covers -8V` 与 `>= 10V` 双重检索。
+const UNSIGNED_PM_KEYS = new Set(['tolerance', 'temp_coeff', 'freq_stability', 'esd']);
+const UNSIGNED_PM_UNITS = new Set(['%', 'ppm', 'ppm/℃', 'dB', '℃']);
+
+/**
+ * 解析单值、范围值或比值，并换算为标准 SI 基准单位。
+ * - `±X` 对容差/温漂/频偏/ESD（及 `%` / `ppm` / `ppm/℃` / `dB` / `℃`）存无符号半宽幅值 `[|X|, |X|]`；
+ * - `±X` 对其余双极物理量（如 `Vgs = ±10V`、`Vout = ±12V`）存有符号对称区间 `[-|X|, +|X|]`。
+ */
 export function parseQuantity(raw: string, canonicalKey?: string): NormalizedQuantity | null {
   const cleaned = raw.trim().replace(/\s+/g, '');
   if (!cleaned) return null;
@@ -362,18 +377,32 @@ export function parseQuantity(raw: string, canonicalKey?: string): NormalizedQua
     return null;
   }
 
-  // 单值，如 480mV, 1.3V, 8.5uVrms, 0.003%Vout, ±10%, 100nF
+  // 单值或对称 ± 值，如 480mV, 1.3V, 8.5uVrms, 0.003%Vout, ±10%, ±10V, 100nF
   const singleMatch = SINGLE_QTY_RE.exec(cleaned);
   if (singleMatch) {
-    const n = Number(singleMatch[1]);
-    const rawUnit = singleMatch[2] || '';
+    const hasPlusMinus = Boolean(singleMatch[1]);
+    const n = Number(singleMatch[2]);
+    const rawUnit = singleMatch[3] || '';
     if (!Number.isFinite(n)) return null;
     if (!rawUnit) {
-      return { min: n, max: n, canonicalUnit: '', rawUnit: '' };
+      const absN = Math.abs(n);
+      const keepUnsigned = Boolean(canonicalKey && UNSIGNED_PM_KEYS.has(canonicalKey));
+      return hasPlusMinus && !keepUnsigned
+        ? { min: -absN, max: absN, canonicalUnit: '', rawUnit: '' }
+        : { min: hasPlusMinus ? absN : n, max: hasPlusMinus ? absN : n, canonicalUnit: '', rawUnit: '' };
     }
     const mapped = normalizeUnitLookup(rawUnit, canonicalKey);
     if (!mapped) return null;
     const v = n * mapped[1];
+    if (hasPlusMinus) {
+      const absV = Math.abs(v);
+      const keepUnsigned =
+        (canonicalKey && UNSIGNED_PM_KEYS.has(canonicalKey)) || UNSIGNED_PM_UNITS.has(mapped[0]);
+      if (keepUnsigned) {
+        return { min: absV, max: absV, canonicalUnit: mapped[0], rawUnit };
+      }
+      return { min: -absV, max: absV, canonicalUnit: mapped[0], rawUnit };
+    }
     return { min: v, max: v, canonicalUnit: mapped[0], rawUnit };
   }
 
@@ -589,8 +618,10 @@ export function extractSeriesMetadata(
   const cleanModel = stripPackagingSuffix(productModel);
 
   if (!cat || isPassiveCatalog(cat)) {
-    // 无源器件保留 isPassive=true（维持数值同值/耐压只升不降/基础库优先雷达），
-    // 同时剥离具体阻值/容值/感值后缀，按厂家工程家族系列聚合入同一个 lcsc_series 与向量库！
+    // 无源器件保留 isPassive=true（维持数值同值/耐压只升不降/基础库优先雷达）：
+    // 绝不按 E96 单颗阻容值建向量，而是剥离具体阻值/容值/感值后缀后，按厂家工艺家族
+    // （如 0402WGF / GRM155 / CL10B / SWPA4018S / 1210POC）聚合入 `parts_series` 与系列向量库；
+    // 单颗具体阻容感值与耐压精确筛选仍严格走 SQL 数值索引（`parts_attrs`）。
     const fam = cat ? extractPassiveSeriesFamily(cat, cleanModel) : { brandPrefix: '', subSeries: '' };
     return {
       isPassive: true,
