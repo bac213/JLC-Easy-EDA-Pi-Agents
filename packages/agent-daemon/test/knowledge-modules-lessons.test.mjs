@@ -294,7 +294,7 @@ test('PartsMemoryStore persists datasheet facts and partitioned entity_embedding
   }
 });
 
-test('LessonSkillStore loads all 5 guideline seed cards, supports stage/kind filtering, and exempts pinned guidelines from stale', () => {
+test('LessonSkillStore loads all 6 guideline seed cards (including PCB anti-degradation), supports stage/kind filtering, and exempts pinned guidelines from stale', () => {
   const dir = makeTmpDir('lessons-seeds-');
   const seedDir = path.resolve(process.cwd(), 'packages', 'agent-assets', 'lessons');
   const resolvedSeedDir = fs.existsSync(seedDir)
@@ -306,6 +306,7 @@ test('LessonSkillStore loads all 5 guideline seed cards, supports stage/kind fil
     const ids = guidelines.map((g) => g.lesson.lesson_id).sort();
     assert.deepEqual(ids, [
       'hardware-planning-paging-spec',
+      'pcb-layout-anti-degradation-spec',
       'sch-audit-boundary-spec',
       'sch-wiring-and-layout-spec',
       'selection-datasheet-and-ref-spec',
@@ -316,6 +317,12 @@ test('LessonSkillStore loads all 5 guideline seed cards, supports stage/kind fil
       assert.equal(g.lesson.pinned, true);
       assert.ok(g.lesson.body.length > 100, `guideline ${g.lesson.lesson_id} should preserve full body`);
     }
+
+    // stage 过滤：pcb 阶段应命中 PCB 局部防降质规范与 5 张 PCB 避坑卡
+    const pcbLessons = store.searchLessons('', { stage: 'pcb', limit: 20 });
+    assert.ok(pcbLessons.length >= 6);
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pcb-layout-anti-degradation-spec'));
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pitfall-pcb-clock-exit-blocked'));
 
     // stage 过滤：audit 阶段应命中审图规范，不含 orchestrator 专属规划规范
     const auditHits = store.searchLessons('渲染 预算 动刀 边界 DRC', { stage: 'audit', limit: 5 });

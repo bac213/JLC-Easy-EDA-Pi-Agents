@@ -1427,6 +1427,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Literal("script"),
           Type.Literal("validate"),
           Type.Literal("audit"),
+          Type.Literal("pcb"),
         ]),
       ),
       kind: Type.Optional(Type.Union([Type.Literal("guideline"), Type.Literal("pitfall")])),
@@ -1437,9 +1438,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       const defaultStage =
         !params.stage &&
         !params.lesson_id &&
-        !params.query?.trim() &&
-        ["orchestrator", "selection", "script", "audit"].includes(AGENT_ROLE)
-          ? AGENT_ROLE
+        !params.query?.trim()
+          ? AGENT_ROLE.startsWith("pcb_")
+            ? "pcb"
+            : ["orchestrator", "selection", "script", "audit"].includes(AGENT_ROLE)
+              ? AGENT_ROLE
+              : undefined
           : params.stage;
       const result = (await postJson(
         "/api/knowledge/lessons/search",
@@ -1479,8 +1483,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             Type.Literal("script"),
             Type.Literal("validate"),
             Type.Literal("audit"),
+            Type.Literal("pcb"),
           ]),
-          { description: "适用阶段，如 ['script', 'audit'] 或 ['selection', 'validate', 'audit']" },
+          { description: "适用阶段，如 ['script', 'audit']、['selection', 'validate', 'audit'] 或 ['pcb']" },
         ),
       ),
       tags: Type.Optional(Type.Array(Type.String(), { description: "检索标签，如 ['原理图', '布线', 'NetPort']" })),
@@ -2386,6 +2391,267 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             brief_yaml: params.brief_yaml,
           },
           20000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 8.5 Stage 3 PCB Local Layout, Anti-Degradation Sandbox, Constraints & Compressed Digest Tools
+  if (
+    AGENT_ROLE === "pcb_layout" ||
+    AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_pcb_inspect_selection",
+      label: "读取当前 PCB 局部选区快照与降质体检（只读）",
+      description:
+        "只读采集当前嘉立创 PCB 选区（自动灌入 `.eda-agent/pcb-brief.yaml` 已确认退耦归属、信号类别与 `.eda-agent/pcb-constraints.yaml` 持久化装配留空/锁定位号），返回主件与外围指标、启发式降质清单（如时钟出口受阻、退耦内外序挤反、对称通道断裂）、局部图预览及 live ticket。绝不修改画布。",
+      parameters: Type.Object({
+        session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/eda/pcb/inspect-selection",
+          { session: params.session },
+          35000,
+          signal,
+        )) as { ok?: boolean; preview_png_base64?: string; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result ?? { ok: false, error: "读取 PCB 局部选区失败" }, true);
+        }
+        const { preview_png_base64, ...meta } = result;
+        if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {
+          return {
+            content: [
+              { type: "text" as const, text: JSON.stringify(meta, null, 2) },
+              { type: "image" as const, data: preview_png_base64, mimeType: "image/png" },
+            ],
+            details: meta,
+          };
+        }
+        return asTextResult(meta, false);
+      },
+    });
+  }
+
+  if (AGENT_ROLE === "pcb_layout" || AGENT_ROLE === "general") {
+    const singleEditSchema = Type.Union([
+      Type.Object({
+        kind: Type.Literal("move"),
+        ref: Type.String({ description: "目标外围位号（不能是主件、锁定件或 DNP）" }),
+        rightMm: Type.Number({ description: "相对当前位置向右偏移 mm（负数为向左）" }),
+        upMm: Type.Number({ description: "相对当前位置向上偏移 mm（负数为向下）" }),
+        turn: Type.Optional(Type.Union([Type.Literal(90), Type.Literal(180), Type.Literal(270)])),
+      }),
+      Type.Object({
+        kind: Type.Literal("rotate"),
+        ref: Type.String({ description: "目标可旋转无极性位号" }),
+        turn: Type.Union([Type.Literal(90), Type.Literal(180), Type.Literal(270)]),
+      }),
+      Type.Object({
+        kind: Type.Literal("swap"),
+        ref: Type.String({ description: "互换器件 A 位号" }),
+        peer: Type.String({ description: "互换器件 B 位号" }),
+        turn: Type.Optional(Type.Union([Type.Literal(90), Type.Literal(180), Type.Literal(270)])),
+      }),
+    ]);
+
+    pi.registerTool({
+      name: "eda_pcb_trial_edit",
+      label: "沙盒试排单步或组合姿态并对比指标 Diff（零写板）",
+      description:
+        "基于 eda_pcb_inspect_selection 返回的 ticket，在确定性几何沙盒中试算 move / rotate / swap / batch（最多 3 步）编辑操作：返回前后指标 Diff、防降质警告、局部预览图，并把候选非侵入地推送到 `/pcb-layout` 待审队列（绝不写入画布，绝不打断人工拖拽）。",
+      parameters: Type.Object({
+        ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
+        edit: Type.Union([
+          singleEditSchema,
+          Type.Object({
+            kind: Type.Literal("batch"),
+            edits: Type.Array(singleEditSchema, {
+              minItems: 2,
+              maxItems: 3,
+              description: "2~3 步协同非嵌套编辑（如成对旋转或同步让位）",
+            }),
+          }),
+        ]),
+        reason: Type.Optional(Type.String({ description: "中文工程调整依据（例如：为 MCLK 让出直出走廊 / 纠正 100nF 内圈次序）" })),
+        prior: Type.Optional(Type.Literal("before", { description: "可选：基于让位前方案试排" })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/eda/pcb/trial-edit",
+          {
+            ticket: params.ticket,
+            edit: params.edit,
+            reason: params.reason,
+            prior: params.prior,
+          },
+          30000,
+          signal,
+        )) as { ok?: boolean; preview_png_base64?: string; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result ?? { ok: false, error: "PCB 沙盒试排失败" }, true);
+        }
+        const { preview_png_base64, ...meta } = result;
+        if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {
+          return {
+            content: [
+              { type: "text" as const, text: JSON.stringify(meta, null, 2) },
+              { type: "image" as const, data: preview_png_base64, mimeType: "image/png" },
+            ],
+            details: meta,
+          };
+        }
+        return asTextResult(meta, false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_preview_copper",
+      label: "M4b 同层可核验铜线只读预览",
+      description:
+        "针对当前局部 ticket 触发嘉立创实板规则 + 焊盘回读的 M4b 同层可核验补线预览：返回官方线宽/间距规则、可直连线段数、不可自动生成铜线的未决项原因。严格只读，绝不写入铜线。",
+      parameters: Type.Object({
+        ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
+        choice: Type.Optional(
+          Type.Union([Type.Literal("best"), Type.Literal("translation"), Type.Literal("before")], {
+            description: "预览哪个候选方案的铜线，默认 best",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/eda/pcb/preview-copper",
+          {
+            ticket: params.ticket,
+            choice: params.choice ?? "best",
+          },
+          35000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_export_module_digest",
+      label: "导出 Stage 3 → Stage 4 压缩模块交接摘要",
+      description:
+        "将当前局部模块的已定型几何占区（occupied_bbox_mm）、外引出口坐标/方向/信号类/优先级（exit_ports）、局部连线状态及人工锁定备注压缩落盘到 `.eda-agent/pcb-modules/<module_id>.yaml`（30~60 行 YAML），供 Stage 4 整板跨模组连线消费，杜绝上下文膨胀。",
+      parameters: Type.Object({
+        ticket: Type.Optional(Type.String({ description: "来自 eda_pcb_inspect_selection 的票据（留空时自动只读采集当前选区）" })),
+        session: Type.Optional(Type.String({ description: "可选：无 ticket 时指定嘉立创窗口 ID" })),
+        module_id: Type.Optional(Type.String({ description: "模块 ID（留空时自动按主件反查 pcb-brief.yaml 或生成 mod_<ref>）" })),
+        include_copper: Type.Optional(Type.Boolean({ description: "是否附带执行一次 M4b 只读补线统计，默认 false" })),
+        human_notes: Type.Optional(Type.Array(Type.String(), { description: "附加给 Stage 4 的关键备注（如禁布/特殊回流要求）" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/export-module-digest",
+          {
+            cwd: ctx.cwd,
+            ticket: params.ticket,
+            session: params.session,
+            module_id: params.module_id,
+            include_copper: params.include_copper ?? false,
+            human_notes: params.human_notes,
+          },
+          35000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  if (AGENT_ROLE.startsWith("pcb_") || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_constraints",
+      label: "读写工程持久化 PCB 约束 (pcb-constraints.yaml)",
+      description:
+        "读写 `.eda-agent/pcb-constraints.yaml`，与 `/pcb-layout` 工作台双向实时同步：持久化人工锁定位号（locked_refs）、器件四边装配留空（assembly_clearances，edges_mm 为 [上,右,下,左] mm）、受保护关键出口（protected_exits）、优先近脚（priority_targets）与人工脚名覆写（pin_name_overrides）。",
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal("read"), Type.Literal("upsert"), Type.Literal("remove")], {
+          description: "操作类型：read 读取；upsert 合并写入；remove 删除指定条目",
+        }),
+        locked_refs: Type.Optional(
+          Type.Union([
+            Type.Array(
+              Type.Object({
+                ref: Type.String(),
+                source: Type.Optional(Type.Union([Type.Literal("human"), Type.Literal("circuit"), Type.Literal("agent")])),
+                reason: Type.Optional(Type.String()),
+              }),
+            ),
+            Type.Array(Type.String()),
+          ]),
+        ),
+        assembly_clearances: Type.Optional(
+          Type.Union([
+            Type.Array(
+              Type.Object({
+                ref: Type.String(),
+                edges_mm: Type.Tuple([Type.Number(), Type.Number(), Type.Number(), Type.Number()]),
+                source: Type.Optional(Type.Union([Type.Literal("human"), Type.Literal("circuit"), Type.Literal("agent")])),
+                reason: Type.Optional(Type.String()),
+              }),
+            ),
+            Type.Array(Type.String()),
+          ]),
+        ),
+        protected_exits: Type.Optional(
+          Type.Array(
+            Type.Object({
+              ref: Type.String(),
+              pin: Type.String(),
+              net: Type.String(),
+              preferred_dir: Type.Optional(
+                Type.Union([Type.Literal("left"), Type.Literal("right"), Type.Literal("top"), Type.Literal("bottom")]),
+              ),
+              source: Type.Optional(Type.Union([Type.Literal("human"), Type.Literal("circuit"), Type.Literal("agent")])),
+              reason: Type.Optional(Type.String()),
+            }),
+          ),
+        ),
+        priority_targets: Type.Optional(
+          Type.Union([
+            Type.Array(
+              Type.Object({
+                ref: Type.String(),
+                target_ic: Type.String(),
+                target_pin: Type.Optional(Type.String()),
+                source: Type.Optional(Type.Union([Type.Literal("human"), Type.Literal("circuit"), Type.Literal("agent")])),
+                reason: Type.Optional(Type.String()),
+              }),
+            ),
+            Type.Array(Type.String()),
+          ]),
+        ),
+        pin_name_overrides: Type.Optional(
+          Type.Array(
+            Type.Object({
+              ref: Type.String(),
+              pin: Type.String(),
+              name: Type.Optional(Type.String()),
+              source: Type.Optional(Type.Union([Type.Literal("human"), Type.Literal("schematic"), Type.Literal("brief")])),
+            }),
+          ),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        if (params.action !== "read" && AGENT_ROLE !== "pcb_layout" && AGENT_ROLE !== "general") {
+          return asTextResult({ ok: false, error: `角色 ${AGENT_ROLE} 仅允许只读查询 pcb-constraints.yaml` }, true);
+        }
+        const result = (await postJson(
+          "/api/eda/pcb/constraints",
+          {
+            cwd: ctx.cwd,
+            ...params,
+          },
+          15000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);

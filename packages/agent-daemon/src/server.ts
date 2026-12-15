@@ -17,7 +17,20 @@ import {
 } from '@eda-pi/protocol';
 import { capturePcbSceneReadOnly, createPcbLayout, listPcbGuiSessions } from './pcb/layoutService.js';
 import { piLayoutAgent } from './pcb/piLayoutAgent.js';
-import { readPcbBrief, savePcbBrief, scanProjectForPcbHandoff } from './pcb/briefStore.js';
+import { readPcbBrief, readPcbConstraints, savePcbBrief, scanProjectForPcbHandoff } from './pcb/briefStore.js';
+import {
+  buildModuleDigestFromReview,
+  createChatProposalStore,
+  detectLayoutDegradations,
+  diffReviewMetrics,
+  extractReviewMetrics,
+  listPcbModuleDigests,
+  removePcbConstraints,
+  savePcbModuleDigest,
+  upsertPcbConstraints,
+  type PcbConstraintsPatch,
+  type PcbConstraintsRemoval,
+} from './pcb/localStageService.js';
 import { EdaBridge } from './bridge/edaBridge.js';
 import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
@@ -705,7 +718,12 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       const dir = resolveWorkspaceForProject(scene.target.project);
       return dir ? readPcbBrief(dir) : null;
     },
+    (scene) => {
+      const dir = resolveWorkspaceForProject(scene.target.project);
+      return dir ? readPcbConstraints(dir) : null;
+    },
   );
+  const chatProposals = createChatProposalStore();
   const getEdaEnvironment = createEdaEnvironment(bridge);
   const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
 
@@ -1049,6 +1067,403 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
         sendJson(200, { ok: true, brief: readPcbBrief(cwd) });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/inspect-selection' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const sessions = await listPcbGuiSessions(bridge);
+        const requested =
+          typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+        const picked = requested
+          ? sessions.find((s) => s.id === requested)
+          : sessions.length === 1
+            ? sessions[0]
+            : undefined;
+        if (!picked) {
+          sendJson(400, {
+            ok: false,
+            error:
+              sessions.length === 0
+                ? '未检测到打开的嘉立创 PCB 窗口，请先打开目标 PCB 后重试。'
+                : `检测到 ${sessions.length} 个嘉立创窗口，请先通过 session 指定目标窗口。`,
+            sessions,
+          });
+          return;
+        }
+        const preview = (await pcbLayout({
+          action: 'preview',
+          session: picked.id,
+          compare: true,
+          discover: true,
+        })) as Record<string, unknown>;
+        const ticket = typeof preview.ticket === 'string' ? preview.ticket : null;
+        const ctx = ticket ? pcbLayout.getTicketContext(ticket) : null;
+        const review = ctx?.review ?? (preview.review as Parameters<typeof extractReviewMetrics>[0]);
+        const partNames = new Map<string, string>(
+          (ctx?.scene.parts ?? []).filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
+        );
+        const degradations = detectLayoutDegradations(review, ctx?.brief, ctx?.constraints, partNames);
+        const metrics = extractReviewMetrics(review);
+        const previewPngBase64 = ticket ? await pcbLayout.renderTicketPreviewPng(ticket) : undefined;
+        const proposal = ticket
+          ? chatProposals.add({
+              session: picked.id,
+              ticket,
+              anchorRef: review.anchor.ref,
+              kind: 'inspection',
+              summary: `${review.anchor.ref} 局部选区快照：拟放 ${review.moves.length} 件，保留 ${review.skipped.length} 件`,
+              degradations,
+              previewPngBase64,
+            })
+          : null;
+        const workbenchUrl = `/pcb-layout?session=${encodeURIComponent(picked.id)}${proposal ? `&proposal=${encodeURIComponent(proposal.id)}` : ''}`;
+        sendJson(200, {
+          ok: true,
+          session: picked.id,
+          session_title: picked.title,
+          ticket,
+          proposal_id: proposal?.id ?? null,
+          workbench_url: workbenchUrl,
+          anchor: {
+            ref: review.anchor.ref,
+            name: review.anchor.name,
+            dnp: review.anchor.dnp,
+          },
+          metrics,
+          degradations,
+          moves: review.moves.map((m) => ({
+            ref: m.ref,
+            name: partNames.get(m.ref.toUpperCase()),
+            net: m.net,
+            target_pin: m.target,
+            mm: Math.round(m.mm * 100) / 100,
+            rotation: m.rotation,
+            rotatable: m.rotatable,
+            dnp: m.dnp,
+          })),
+          skipped: review.skipped.slice(0, 40),
+          routes_summary: {
+            local_total: (review.routes ?? []).filter((r) => r.kind === 'local').length,
+            local_blocked: (review.routes ?? []).filter((r) => r.kind === 'local' && Boolean(r.reason)).length,
+            exit_total: (review.routes ?? []).filter((r) => r.kind === 'exit').length,
+            exit_blocked: (review.routes ?? []).filter((r) => r.kind === 'exit' && Boolean(r.reason)).length,
+            blocked_items: (review.routes ?? [])
+              .filter((r) => Boolean(r.reason))
+              .map((r) => ({ kind: r.kind, ref: r.ref, pin: r.pin, net: r.net, reason: r.reason })),
+          },
+          brief_evidence: preview.briefEvidence ?? [],
+          persisted_constraints: preview.persistedConstraints ?? null,
+          preview_png_base64: previewPngBase64,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/trial-edit' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const ticket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
+        if (!ticket) {
+          sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
+          return;
+        }
+        const prior = body.prior === 'before' ? 'before' : undefined;
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : undefined;
+        const sim = await pcbLayout.simulateTicketEdit(ticket, body.edit, prior);
+        const beforeMetrics = extractReviewMetrics(sim.beforeReview);
+        const afterMetrics = extractReviewMetrics(sim.afterReview);
+        const metricsDiff = diffReviewMetrics(beforeMetrics, afterMetrics);
+        const simPartNames = new Map<string, string>(
+          sim.scene.parts.filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
+        );
+        const beforeDeg = detectLayoutDegradations(sim.beforeReview, sim.brief, sim.constraints, simPartNames);
+        const afterDeg = detectLayoutDegradations(sim.afterReview, sim.brief, sim.constraints, simPartNames);
+        const summary =
+          reason ||
+          `${sim.anchorRef} 局部试排：${metricsDiff.badges.slice(0, 3).join(' · ')}`;
+        const proposal = chatProposals.add({
+          session: sim.session,
+          ticket: sim.ticket,
+          anchorRef: sim.anchorRef,
+          kind: 'trial_edit',
+          summary,
+          reason,
+          edit: sim.edit,
+          metricsDiff,
+          warning: sim.warning,
+          degradations: afterDeg,
+          previewPngBase64: sim.previewPngBase64,
+        });
+        const workbenchUrl = `/pcb-layout?session=${encodeURIComponent(sim.session)}&proposal=${encodeURIComponent(proposal.id)}`;
+        sendJson(200, {
+          ok: true,
+          proposal_id: proposal.id,
+          session: sim.session,
+          ticket: sim.ticket,
+          anchor_ref: sim.anchorRef,
+          workbench_url: workbenchUrl,
+          edit: sim.edit,
+          summary,
+          warning: sim.warning ?? null,
+          metrics_diff: metricsDiff,
+          degradations_before: beforeDeg,
+          degradations_after: afterDeg,
+          preview_png_base64: sim.previewPngBase64,
+          note: '本操作仅在沙盒内模拟并推送至工作台待审队列，未向嘉立创画布写入任何修改，也不会打断人工拖拽。',
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/preview-copper' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const ticket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
+        const choice =
+          body.choice === 'translation' || body.choice === 'before' ? body.choice : 'best';
+        if (!ticket) {
+          sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
+          return;
+        }
+        const preview = (await pcbLayout({
+          action: 'copper',
+          ticket,
+          choice,
+        })) as {
+          segments: Array<{ id: string; net: string; status: string; widthMm?: number; reason?: string }>;
+          exits: number;
+          unresolvedExits: number;
+          widthMm: number;
+          padMm: number;
+          trackMm: number;
+          edgeMm: number;
+        };
+        const proposed = preview.segments.filter((s) => s.status === 'proposed');
+        const unsupported = preview.segments.filter((s) => s.status === 'unsupported');
+        sendJson(200, {
+          ok: true,
+          ticket,
+          choice,
+          read_only: true,
+          rules_mm: {
+            width: preview.widthMm,
+            pad_clearance: preview.padMm,
+            track_clearance: preview.trackMm,
+            edge_clearance: preview.edgeMm,
+          },
+          proposed_count: proposed.length,
+          unsupported_count: unsupported.length,
+          exits: preview.exits,
+          unresolved_exits: preview.unresolvedExits,
+          proposed_nets: [...new Set(proposed.map((s) => s.net))],
+          unsupported_items: unsupported.map((s) => ({ net: s.net, reason: s.reason ?? '需人工核实' })),
+          note: '仅做 M4b 只读同层可核验铜线预估，未向画布写入铜线。',
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/constraints' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const cwd = reqUrl.searchParams.get('cwd')?.trim() || resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(200, { ok: true, cwd: null, constraints: null });
+          return;
+        }
+        sendJson(200, { ok: true, cwd, constraints: readPcbConstraints(cwd) });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/constraints' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd（且当前未检测到活动工程）' });
+          return;
+        }
+        const action = typeof body.action === 'string' ? body.action : 'read';
+        if (action === 'read') {
+          sendJson(200, { ok: true, cwd, constraints: readPcbConstraints(cwd) });
+          return;
+        }
+        if (action === 'upsert') {
+          const patch: PcbConstraintsPatch = {
+            ...(Array.isArray(body.locked_refs) ? { locked_refs: body.locked_refs } : {}),
+            ...(Array.isArray(body.assembly_clearances) ? { assembly_clearances: body.assembly_clearances } : {}),
+            ...(Array.isArray(body.protected_exits) ? { protected_exits: body.protected_exits } : {}),
+            ...(Array.isArray(body.priority_targets) ? { priority_targets: body.priority_targets } : {}),
+            ...(Array.isArray(body.pin_name_overrides) ? { pin_name_overrides: body.pin_name_overrides } : {}),
+          };
+          const saved = upsertPcbConstraints(cwd, patch);
+          sendJson(200, { ok: true, cwd, path: saved.path, constraints: saved.constraints });
+          return;
+        }
+        if (action === 'remove') {
+          const removal: PcbConstraintsRemoval = {
+            ...(Array.isArray(body.locked_refs) ? { locked_refs: body.locked_refs } : {}),
+            ...(Array.isArray(body.assembly_clearances) ? { assembly_clearances: body.assembly_clearances } : {}),
+            ...(Array.isArray(body.protected_exits) ? { protected_exits: body.protected_exits } : {}),
+            ...(Array.isArray(body.priority_targets) ? { priority_targets: body.priority_targets } : {}),
+            ...(Array.isArray(body.pin_name_overrides) ? { pin_name_overrides: body.pin_name_overrides } : {}),
+          };
+          const saved = removePcbConstraints(cwd, removal);
+          sendJson(200, { ok: true, cwd, path: saved.path, constraints: saved.constraints });
+          return;
+        }
+        sendJson(400, { ok: false, error: `不支持的约束操作：${action}` });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/export-module-digest' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        let ticket = typeof body.ticket === 'string' && body.ticket.trim() ? body.ticket.trim() : '';
+        if (!ticket) {
+          const sessions = await listPcbGuiSessions(bridge);
+          const requested =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          const picked = requested
+            ? sessions.find((s) => s.id === requested)
+            : sessions.length === 1
+              ? sessions[0]
+              : undefined;
+          if (!picked) {
+            sendJson(400, { ok: false, error: '缺少 ticket 且无法唯一确定活动 PCB 窗口' });
+            return;
+          }
+          const preview = (await pcbLayout({
+            action: 'preview',
+            session: picked.id,
+            compare: true,
+            discover: true,
+          })) as { ticket?: string | null };
+          if (!preview.ticket) {
+            sendJson(400, { ok: false, error: '当前选区未能生成有效局部快照' });
+            return;
+          }
+          ticket = preview.ticket;
+        }
+        const ctx = pcbLayout.getTicketContext(ticket);
+        if (!ctx) {
+          sendJson(400, { ok: false, error: '预览票据已过期，请先调用 eda_pcb_inspect_selection' });
+          return;
+        }
+        const brief = ctx.brief ?? readPcbBrief(cwd);
+        const constraints = ctx.constraints ?? readPcbConstraints(cwd);
+        const moduleId =
+          (typeof body.module_id === 'string' && body.module_id.trim()) ||
+          brief?.modules.find((m) =>
+            m.anchor_refs.some((r) => r.toUpperCase() === ctx.review.anchor.ref.toUpperCase()),
+          )?.id ||
+          `mod_${ctx.review.anchor.ref.toLowerCase()}`;
+        let copper = null;
+        if (body.include_copper === true) {
+          try {
+            copper = (await pcbLayout({ action: 'copper', ticket, choice: 'best' })) as Parameters<
+              typeof buildModuleDigestFromReview
+            >[0]['copper'];
+          } catch {
+            /* best-effort copper check */
+          }
+        }
+        const extraNotes = Array.isArray(body.human_notes)
+          ? body.human_notes.filter((x): x is string => typeof x === 'string')
+          : [];
+        const digest = buildModuleDigestFromReview({
+          moduleId,
+          anchorLayer: ctx.anchorLayer,
+          review: ctx.review,
+          brief,
+          constraints,
+          copper,
+          extraNotes,
+        });
+        const saved = savePcbModuleDigest(cwd, digest);
+        sendJson(200, {
+          ok: true,
+          module_id: saved.digest.module_id,
+          anchor_ref: saved.digest.anchor_ref,
+          yaml_path: saved.yamlPath,
+          relative_path: saved.relativePath,
+          occupied_bbox_mm: saved.digest.occupied_bbox_mm,
+          exit_port_count: saved.digest.exit_ports.length,
+          local_copper_status: saved.digest.local_copper_status,
+          total_digests_in_project: listPcbModuleDigests(cwd).length,
+          yaml_preview: saved.yamlText,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/proposals' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const session = reqUrl.searchParams.get('session')?.trim() || undefined;
+        const proposals = chatProposals.list(session).map((p) => ({
+          id: p.id,
+          session: p.session,
+          ticket: p.ticket,
+          anchorRef: p.anchorRef,
+          createdAt: p.createdAt,
+          expiresAt: p.expiresAt,
+          kind: p.kind,
+          summary: p.summary,
+          reason: p.reason,
+          edit: p.edit,
+          metricsDiff: p.metricsDiff,
+          warning: p.warning,
+          degradations: p.degradations,
+          hasPreviewImage: Boolean(p.previewPngBase64),
+        }));
+        sendJson(200, { ok: true, proposals });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/proposals/dismiss' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!id) {
+          sendJson(400, { ok: false, error: '缺少提案 id' });
+          return;
+        }
+        const ok = body.applied === true ? chatProposals.markApplied(id) : chatProposals.dismiss(id);
+        sendJson(200, { ok, id });
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
@@ -2376,7 +2791,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const stageParam = reqUrl.searchParams.get('stage')?.trim() || '';
           const queryParam = reqUrl.searchParams.get('query')?.trim() || '';
           const kind = kindParam === 'guideline' || kindParam === 'pitfall' ? (kindParam as LessonKind) : undefined;
-          const stage = ['orchestrator', 'selection', 'script', 'validate', 'audit'].includes(stageParam)
+          const stage = ['orchestrator', 'selection', 'script', 'validate', 'audit', 'pcb'].includes(stageParam)
             ? (stageParam as LessonStage)
             : undefined;
           let items = queryParam
@@ -2529,7 +2944,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           const stage =
             typeof body.stage === 'string' &&
-            ['orchestrator', 'selection', 'script', 'validate', 'audit'].includes(body.stage)
+            ['orchestrator', 'selection', 'script', 'validate', 'audit', 'pcb'].includes(body.stage)
               ? (body.stage as LessonStage)
               : undefined;
           const kind =
@@ -2618,7 +3033,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           const stage =
             typeof body.stage === 'string' &&
-            ['orchestrator', 'selection', 'script', 'validate', 'audit'].includes(body.stage)
+            ['orchestrator', 'selection', 'script', 'validate', 'audit', 'pcb'].includes(body.stage)
               ? (body.stage as LessonStage)
               : undefined;
           // Reranker 生效时默认 0.55 高置信防噪音闸；Reranker 禁用/降级时兜底 0.45

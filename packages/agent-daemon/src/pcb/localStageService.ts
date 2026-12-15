@@ -1,0 +1,667 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  PcbConstraintsSchema,
+  PcbModuleDigestSchema,
+  parsePcbModuleDigestYaml,
+  stringifyPcbModuleDigestYaml,
+  type PcbBrief,
+  type PcbConstraints,
+  type PcbDirection,
+  type PcbModuleDigest,
+  type PcbPriority,
+  type PcbSignalClass,
+} from '@eda-pi/protocol';
+import { classifyNetHeuristic, readPcbConstraints, savePcbConstraints } from './briefStore.js';
+import type { previewCopper } from './copperPreview.js';
+import type { drawing } from './layoutService.js';
+import type { Edit } from './placementEdit.js';
+import type { Scene } from './scene.js';
+
+export const PCB_MODULES_DIR_REL = '.eda-agent/pcb-modules';
+
+type Review = ReturnType<typeof drawing>;
+type CopperPreview = ReturnType<typeof previewCopper>;
+
+export interface DegradationIssue {
+  code:
+    | 'clock_exit_blocked'
+    | 'pair_channel_broken'
+    | 'decoupling_order_inverted'
+    | 'priority_not_met'
+    | 'feed_exit_blocked'
+    | 'local_route_unresolved'
+    | 'crossings_present';
+  severity: 'blocker' | 'warn';
+  summary: string;
+  refs: string[];
+  nets: string[];
+}
+
+export interface ReviewMetricsSummary {
+  moveCount: number;
+  maxMm: number;
+  totalMm: number;
+  crossings: number;
+  blockedRefs: number;
+  affectedExits: number;
+  unresolvedLocal: number;
+  unresolvedExits: number;
+  unresolvedPairs: number;
+  unmetPriorities: number;
+  blockedFeeds: number;
+}
+
+export interface ReviewMetricsDiff {
+  before: ReviewMetricsSummary;
+  after: ReviewMetricsSummary;
+  badges: string[];
+}
+
+const HIGH_PRIORITY_CLASSES = new Set<PcbSignalClass>([
+  'clock',
+  'diff_pair',
+  'high_speed',
+  'analog_sensitive',
+]);
+
+/** Parse nominal capacitance in pF from device value/name (e.g. "100nF", "0.1uF", "10μF", "22pF"). */
+export function parseCapacitancePf(value?: string): number | null {
+  if (!value) return null;
+  const m = value.match(/(\d+(?:\.\d+)?)\s*(p|n|u|μ|µ|m)f?\b/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = m[2].toLowerCase();
+  if (unit === 'p') return num;
+  if (unit === 'n') return num * 1_000;
+  if (unit === 'u' || unit === 'μ' || unit === 'µ') return num * 1_000_000;
+  if (unit === 'm') return num * 1_000_000_000;
+  return null;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export function extractReviewMetrics(review: Review): ReviewMetricsSummary {
+  const mms = review.moves.map((m) => m.mm);
+  const maxMm = mms.length ? round2(Math.max(...mms)) : 0;
+  const totalMm = round2(mms.reduce((a, b) => a + b, 0));
+  const routes = review.routes ?? [];
+  return {
+    moveCount: review.moves.length,
+    maxMm,
+    totalMm,
+    crossings: review.access?.crossings ?? 0,
+    blockedRefs: review.access?.blocked?.length ?? 0,
+    affectedExits: review.access?.affected?.length ?? 0,
+    unresolvedLocal: routes.filter((r) => r.kind === 'local' && Boolean(r.reason)).length,
+    unresolvedExits: routes.filter((r) => r.kind === 'exit' && Boolean(r.reason)).length,
+    unresolvedPairs: review.unresolved?.length ?? 0,
+    unmetPriorities: (review.priorities ?? []).filter((p) => !p.met).length,
+    blockedFeeds: (review.feeds ?? []).filter((f) => !f.side).length,
+  };
+}
+
+export function diffReviewMetrics(
+  before: ReviewMetricsSummary,
+  after: ReviewMetricsSummary,
+): ReviewMetricsDiff {
+  const badges: string[] = [];
+  if (before.crossings !== after.crossings) {
+    badges.push(`交叉 ${before.crossings} → ${after.crossings}`);
+  }
+  if (before.affectedExits !== after.affectedExits) {
+    badges.push(`受阻邻脚出口 ${before.affectedExits} → ${after.affectedExits}`);
+  }
+  if (before.unresolvedExits !== after.unresolvedExits) {
+    badges.push(`受阻外引 ${before.unresolvedExits} → ${after.unresolvedExits}`);
+  }
+  if (before.unresolvedLocal !== after.unresolvedLocal) {
+    badges.push(`未解局部引线 ${before.unresolvedLocal} → ${after.unresolvedLocal}`);
+  }
+  if (before.unresolvedPairs !== after.unresolvedPairs) {
+    badges.push(`未解对称通道 ${before.unresolvedPairs} → ${after.unresolvedPairs}`);
+  }
+  if (before.unmetPriorities !== after.unmetPriorities) {
+    badges.push(`未满足优先位 ${before.unmetPriorities} → ${after.unmetPriorities}`);
+  }
+  if (before.blockedFeeds !== after.blockedFeeds) {
+    badges.push(`受阻供电入口 ${before.blockedFeeds} → ${after.blockedFeeds}`);
+  }
+  if (Math.abs(before.maxMm - after.maxMm) >= 0.05) {
+    badges.push(`最大脚距 ${before.maxMm.toFixed(2)} → ${after.maxMm.toFixed(2)} mm`);
+  } else if (Math.abs(before.totalMm - after.totalMm) >= 0.1) {
+    badges.push(`总脚距 ${before.totalMm.toFixed(2)} → ${after.totalMm.toFixed(2)} mm`);
+  }
+  if (!badges.length) {
+    badges.push(`脚距保持 ${after.maxMm.toFixed(2)} mm · 交叉 ${after.crossings}`);
+  }
+  return { before, after, badges };
+}
+
+/**
+ * Deterministic detector for common heuristic-layout degradations ("layout is not
+ * just connecting nets"): blocked critical clock/diff/protected exits, broken
+ * symmetric channels, inverted HF/bulk decoupling order, unmet priority pins,
+ * blocked power feed entrances, unresolved local routes, and crossings.
+ */
+export function detectLayoutDegradations(
+  review: Review,
+  brief?: PcbBrief | null,
+  constraints?: PcbConstraints | null,
+  partNames?: ReadonlyMap<string, string>,
+): DegradationIssue[] {
+  const issues: DegradationIssue[] = [];
+  const briefNetMap = new Map<string, { signal_class: PcbSignalClass; priority: PcbPriority }>();
+  for (const n of brief?.nets ?? []) {
+    briefNetMap.set(n.name, { signal_class: n.signal_class, priority: n.priority });
+  }
+  const protectedExitNets = new Set(
+    (constraints?.protected_exits ?? []).map((e) => e.net.toUpperCase()),
+  );
+
+  const isCriticalNet = (net: string): boolean => {
+    if (!net) return false;
+    if (protectedExitNets.has(net.toUpperCase())) return true;
+    const declared = briefNetMap.get(net);
+    if (declared) {
+      return declared.priority === 'critical' || HIGH_PRIORITY_CLASSES.has(declared.signal_class);
+    }
+    const heuristic = classifyNetHeuristic(net);
+    return heuristic.priority === 'critical' || HIGH_PRIORITY_CLASSES.has(heuristic.signal_class);
+  };
+
+  // 1. Critical / clock / protected exit blocked
+  const criticalBlockedNets = new Set<string>();
+  const criticalBlockedPins: string[] = [];
+  for (const aff of review.access?.affected ?? []) {
+    if (isCriticalNet(aff.net)) {
+      criticalBlockedNets.add(aff.net);
+      criticalBlockedPins.push(`${review.anchor.ref}.${aff.pin}(${aff.net})`);
+    }
+  }
+  for (const route of review.routes ?? []) {
+    if (route.kind === 'exit' && route.reason && isCriticalNet(route.net)) {
+      criticalBlockedNets.add(route.net);
+      criticalBlockedPins.push(`${route.ref}.${route.pin}(${route.net})`);
+    }
+  }
+  if (criticalBlockedNets.size > 0) {
+    issues.push({
+      code: 'clock_exit_blocked',
+      severity: 'blocker',
+      summary: `关键/受保护信号外引受阻：${[...new Set(criticalBlockedPins)].slice(0, 6).join('、')}（严禁为省低速件脚距堵死关键出口）`,
+      refs: [review.anchor.ref],
+      nets: [...criticalBlockedNets],
+    });
+  }
+
+  // 2. Broken symmetric / differential pair channels
+  if (review.unresolved?.length) {
+    const refs = [...new Set(review.unresolved.flat())];
+    issues.push({
+      code: 'pair_channel_broken',
+      severity: 'blocker',
+      summary: `成对/对称支路未形成并行通道：${review.unresolved.map((g) => g.join('/')).join('；')}`,
+      refs,
+      nets: [],
+    });
+  }
+
+  // 3. Decoupling cap HF vs bulk distance inversion on same anchor target pin
+  const capsByPin = new Map<string, Array<{ ref: string; mm: number; pf: number; net: string }>>();
+  for (const move of review.moves) {
+    if (!/^C\d+$/i.test(move.ref)) continue;
+    const rawName =
+      partNames?.get(move.ref.toUpperCase()) ??
+      ('name' in move && typeof (move as { name?: unknown }).name === 'string'
+        ? (move as { name: string }).name
+        : undefined) ??
+      brief?.decoupling_and_peripherals.find((p) => p.ref.toUpperCase() === move.ref.toUpperCase())?.value;
+    const pf = parseCapacitancePf(rawName);
+    if (pf === null) continue;
+    const key = `${move.target}::${move.net}`;
+    const list = capsByPin.get(key) ?? [];
+    list.push({ ref: move.ref, mm: move.mm, pf, net: move.net });
+    capsByPin.set(key, list);
+  }
+  for (const [key, caps] of capsByPin) {
+    if (caps.length < 2) continue;
+    const hf = caps.filter((c) => c.pf <= 220_000); // <= 220nF
+    const bulk = caps.filter((c) => c.pf >= 1_000_000); // >= 1uF
+    for (const small of hf) {
+      for (const big of bulk) {
+        if (small.mm > big.mm + 0.35) {
+          const [pin] = key.split('::');
+          issues.push({
+            code: 'decoupling_order_inverted',
+            severity: 'warn',
+            summary: `退耦内外序疑似挤反：高频小电容 ${small.ref}(${small.mm.toFixed(2)}mm) 离 ${review.anchor.ref}.${pin} 比大容量 ${big.ref}(${big.mm.toFixed(2)}mm) 更远`,
+            refs: [small.ref, big.ref],
+            nets: [small.net],
+          });
+        }
+      }
+    }
+  }
+
+  // 4. Priority target not met
+  const unmet = (review.priorities ?? []).filter((p) => !p.met);
+  if (unmet.length) {
+    issues.push({
+      code: 'priority_not_met',
+      severity: 'warn',
+      summary: `优先近脚器件未满足就近无遮挡：${unmet.map((p) => p.ref).join('、')}`,
+      refs: unmet.map((p) => p.ref),
+      nets: [],
+    });
+  }
+
+  // 5. Power feed entrance blocked
+  const blockedFeeds = (review.feeds ?? []).filter((f) => !f.side);
+  if (blockedFeeds.length) {
+    issues.push({
+      code: 'feed_exit_blocked',
+      severity: 'warn',
+      summary: `供电入口受阻：${blockedFeeds.map((f) => `${f.ref}.${f.pin}(${f.rail})`).join('、')}`,
+      refs: blockedFeeds.map((f) => f.ref),
+      nets: blockedFeeds.map((f) => f.rail),
+    });
+  }
+
+  // 6. Local route unresolved
+  const unresolvedLocal = (review.routes ?? []).filter((r) => r.kind === 'local' && Boolean(r.reason));
+  if (unresolvedLocal.length) {
+    issues.push({
+      code: 'local_route_unresolved',
+      severity: 'warn',
+      summary: `局部引线受阻（疑似反焊盘或器件互挡）：${unresolvedLocal.map((r) => `${r.ref}.${r.pin}(${r.net}:${r.reason})`).slice(0, 6).join('、')}`,
+      refs: [...new Set(unresolvedLocal.map((r) => r.ref))],
+      nets: [...new Set(unresolvedLocal.map((r) => r.net))],
+    });
+  }
+
+  // 7. Direct crossings remaining
+  if ((review.access?.crossings ?? 0) > 0) {
+    issues.push({
+      code: 'crossings_present',
+      severity: 'warn',
+      summary: `当前局部仍有 ${review.access!.crossings} 处飞线交叉${review.access?.blocked?.length ? `（遮挡：${review.access.blocked.join('、')}）` : ''}`,
+      refs: review.access?.blocked ?? [],
+      nets: [],
+    });
+  }
+
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent `.eda-agent/pcb-constraints.yaml` CRUD & Scene Hydration
+// ---------------------------------------------------------------------------
+
+export interface PcbConstraintsPatch {
+  locked_refs?: PcbConstraints['locked_refs'];
+  assembly_clearances?: PcbConstraints['assembly_clearances'];
+  protected_exits?: PcbConstraints['protected_exits'];
+  priority_targets?: PcbConstraints['priority_targets'];
+  pin_name_overrides?: PcbConstraints['pin_name_overrides'];
+}
+
+export interface PcbConstraintsRemoval {
+  locked_refs?: string[];
+  assembly_clearances?: string[];
+  protected_exits?: Array<{ ref: string; pin: string; net: string }>;
+  priority_targets?: string[];
+  pin_name_overrides?: Array<{ ref: string; pin: string }>;
+}
+
+export function upsertPcbConstraints(
+  workspaceDir: string,
+  patch: PcbConstraintsPatch,
+): { path: string; constraints: PcbConstraints } {
+  const base = readPcbConstraints(workspaceDir) ?? PcbConstraintsSchema.parse({});
+
+  const lockedMap = new Map(base.locked_refs.map((x) => [x.ref.toUpperCase(), x]));
+  for (const item of patch.locked_refs ?? []) {
+    lockedMap.set(item.ref.toUpperCase(), item);
+  }
+
+  const asmMap = new Map(base.assembly_clearances.map((x) => [x.ref.toUpperCase(), x]));
+  for (const item of patch.assembly_clearances ?? []) {
+    if (item.edges_mm.every((v) => v === 0)) {
+      asmMap.delete(item.ref.toUpperCase());
+    } else {
+      asmMap.set(item.ref.toUpperCase(), item);
+    }
+  }
+
+  const exitMap = new Map(
+    base.protected_exits.map((x) => [`${x.ref.toUpperCase()}::${x.pin}::${x.net.toUpperCase()}`, x]),
+  );
+  for (const item of patch.protected_exits ?? []) {
+    exitMap.set(`${item.ref.toUpperCase()}::${item.pin}::${item.net.toUpperCase()}`, item);
+  }
+
+  const prioMap = new Map(base.priority_targets.map((x) => [x.ref.toUpperCase(), x]));
+  for (const item of patch.priority_targets ?? []) {
+    prioMap.set(item.ref.toUpperCase(), item);
+  }
+
+  const pinMap = new Map(
+    base.pin_name_overrides.map((x) => [`${x.ref.toUpperCase()}::${x.pin}`, x]),
+  );
+  for (const item of patch.pin_name_overrides ?? []) {
+    pinMap.set(`${item.ref.toUpperCase()}::${item.pin}`, item);
+  }
+
+  const saved = savePcbConstraints(workspaceDir, {
+    locked_refs: [...lockedMap.values()],
+    assembly_clearances: [...asmMap.values()],
+    protected_exits: [...exitMap.values()],
+    priority_targets: [...prioMap.values()],
+    pin_name_overrides: [...pinMap.values()],
+  });
+  return { path: saved.yamlPath, constraints: saved.constraints };
+}
+
+export function removePcbConstraints(
+  workspaceDir: string,
+  removal: PcbConstraintsRemoval,
+): { path: string; constraints: PcbConstraints } {
+  const base = readPcbConstraints(workspaceDir) ?? PcbConstraintsSchema.parse({});
+  const rmLocked = new Set((removal.locked_refs ?? []).map((r) => r.toUpperCase()));
+  const rmAsm = new Set((removal.assembly_clearances ?? []).map((r) => r.toUpperCase()));
+  const rmExit = new Set(
+    (removal.protected_exits ?? []).map(
+      (e) => `${e.ref.toUpperCase()}::${e.pin}::${e.net.toUpperCase()}`,
+    ),
+  );
+  const rmPrio = new Set((removal.priority_targets ?? []).map((r) => r.toUpperCase()));
+  const rmPin = new Set(
+    (removal.pin_name_overrides ?? []).map((p) => `${p.ref.toUpperCase()}::${p.pin}`),
+  );
+
+  const saved = savePcbConstraints(workspaceDir, {
+    locked_refs: base.locked_refs.filter((x) => !rmLocked.has(x.ref.toUpperCase())),
+    assembly_clearances: base.assembly_clearances.filter((x) => !rmAsm.has(x.ref.toUpperCase())),
+    protected_exits: base.protected_exits.filter(
+      (x) => !rmExit.has(`${x.ref.toUpperCase()}::${x.pin}::${x.net.toUpperCase()}`),
+    ),
+    priority_targets: base.priority_targets.filter((x) => !rmPrio.has(x.ref.toUpperCase())),
+    pin_name_overrides: base.pin_name_overrides.filter(
+      (x) => !rmPin.has(`${x.ref.toUpperCase()}::${x.pin}`),
+    ),
+  });
+  return { path: saved.yamlPath, constraints: saved.constraints };
+}
+
+/**
+ * Project persisted `assembly_clearances` from `.eda-agent/pcb-constraints.yaml`
+ * onto `Scene.assembly` for parts present in the current captured PCB scene.
+ */
+export function resolveAssemblyForScene(
+  scene: Scene,
+  constraints: PcbConstraints | null | undefined,
+): NonNullable<Scene['assembly']> {
+  if (!constraints?.assembly_clearances.length) return [];
+  const partByRef = new Map<string, string>();
+  for (const p of scene.parts) {
+    partByRef.set(p.ref.toUpperCase(), p.ref);
+  }
+  const out: NonNullable<Scene['assembly']> = [];
+  for (const item of constraints.assembly_clearances) {
+    const exactRef = partByRef.get(item.ref.toUpperCase());
+    if (!exactRef) continue;
+    if (!item.edges_mm.some((v) => v > 0)) continue;
+    out.push({ ref: exactRef, edges: [...item.edges_mm] });
+  }
+  return out.sort((a, b) => a.ref.localeCompare(b.ref, 'en', { numeric: true }));
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 -> Stage 4 Compressed Module Digest (`.eda-agent/pcb-modules/*.yaml`)
+// ---------------------------------------------------------------------------
+
+function safeModuleFileName(moduleId: string): string {
+  return moduleId
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'module';
+}
+
+export function savePcbModuleDigest(
+  workspaceDir: string,
+  input: unknown,
+): { yamlPath: string; relativePath: string; digest: PcbModuleDigest; yamlText: string } {
+  const digest = PcbModuleDigestSchema.parse(input);
+  const fileName = `${safeModuleFileName(digest.module_id)}.yaml`;
+  const dir = path.join(workspaceDir, PCB_MODULES_DIR_REL);
+  fs.mkdirSync(dir, { recursive: true });
+  const yamlPath = path.join(dir, fileName);
+  const yamlText = stringifyPcbModuleDigestYaml(digest);
+  fs.writeFileSync(yamlPath, yamlText, 'utf8');
+  return {
+    yamlPath,
+    relativePath: `${PCB_MODULES_DIR_REL}/${fileName}`,
+    digest,
+    yamlText,
+  };
+}
+
+export function readPcbModuleDigest(workspaceDir: string, moduleId: string): PcbModuleDigest | null {
+  const fileName = `${safeModuleFileName(moduleId)}.yaml`;
+  const filePath = path.join(workspaceDir, PCB_MODULES_DIR_REL, fileName);
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return parsePcbModuleDigestYaml(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function listPcbModuleDigests(workspaceDir: string): PcbModuleDigest[] {
+  const dir = path.join(workspaceDir, PCB_MODULES_DIR_REL);
+  if (!fs.existsSync(dir)) return [];
+  const out: PcbModuleDigest[] = [];
+  for (const entry of fs.readdirSync(dir).sort()) {
+    if (!entry.endsWith('.yaml') && !entry.endsWith('.yml')) continue;
+    try {
+      const parsed = parsePcbModuleDigestYaml(fs.readFileSync(path.join(dir, entry), 'utf8'));
+      out.push(parsed);
+    } catch {
+      /* ignore malformed yaml */
+    }
+  }
+  return out;
+}
+
+function inferDirection(dx: number, dy: number): PcbDirection {
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? 'right' : 'left';
+  }
+  return dy >= 0 ? 'top' : 'bottom';
+}
+
+export function buildModuleDigestFromReview(args: {
+  moduleId: string;
+  anchorLayer: number;
+  review: Review;
+  brief?: PcbBrief | null;
+  constraints?: PcbConstraints | null;
+  copper?: CopperPreview | null;
+  extraNotes?: string[];
+}): PcbModuleDigest {
+  const { moduleId, anchorLayer, review, brief, constraints, copper, extraNotes } = args;
+  const toMm = (nm: number) => round2(nm / 1_000_000);
+  const boxes = [
+    review.anchor.bounds,
+    ...review.moves.map((m) => m.bounds),
+    ...(review.assembly ?? []).flatMap((a) => (a.bounds ? [a.bounds] : [])),
+  ];
+  const min_x = toMm(Math.min(...boxes.map((b) => b.minXNm)));
+  const min_y = toMm(Math.min(...boxes.map((b) => b.minYNm)));
+  const max_x = toMm(Math.max(...boxes.map((b) => b.maxXNm)));
+  const max_y = toMm(Math.max(...boxes.map((b) => b.maxYNm)));
+
+  const briefNetMap = new Map(
+    (brief?.nets ?? []).map((n) => [n.name, { signal_class: n.signal_class, priority: n.priority, note: n.route_note }]),
+  );
+  const layerSide: 'top' | 'bottom' = anchorLayer === 2 ? 'bottom' : 'top';
+  const anchorCenterX = (review.anchor.bounds.minXNm + review.anchor.bounds.maxXNm) / 2;
+  const anchorCenterY = (review.anchor.bounds.minYNm + review.anchor.bounds.maxYNm) / 2;
+
+  const exit_ports: PcbModuleDigest['exit_ports'] = [];
+  const seenExit = new Set<string>();
+  for (const r of review.routes ?? []) {
+    if (r.kind !== 'exit' || !r.points.length) continue;
+    const key = `${r.ref}.${r.pin}::${r.net}`;
+    if (seenExit.has(key)) continue;
+    seenExit.add(key);
+    const start = r.points[0];
+    const end = r.points[r.points.length - 1];
+    const dx = end.xNm - start.xNm || start.xNm - anchorCenterX;
+    const dy = end.yNm - start.yNm || start.yNm - anchorCenterY;
+    const meta = briefNetMap.get(r.net) ?? classifyNetHeuristic(r.net);
+    const routeNote = 'note' in meta && typeof meta.note === 'string' ? meta.note : undefined;
+    exit_ports.push({
+      net: r.net,
+      signal_class: meta.signal_class,
+      ref: r.ref,
+      pin: r.pin,
+      x_mm: toMm(end.xNm),
+      y_mm: toMm(end.yNm),
+      layer: layerSide,
+      exit_dir: inferDirection(dx, dy),
+      priority: meta.priority,
+      clearance_ok: !r.reason,
+      ...(r.reason ? { note: `外引受阻：${r.reason}` } : routeNote ? { note: routeNote } : {}),
+    });
+  }
+
+  const localRoutes = (review.routes ?? []).filter((r) => r.kind === 'local');
+  const connectedLocalNets = [
+    ...new Set(localRoutes.filter((r) => !r.reason).map((r) => r.net)),
+  ];
+  const unresolvedNets = [
+    ...new Set([
+      ...(review.routes ?? []).filter((r) => Boolean(r.reason)).map((r) => r.net),
+      ...(copper?.segments ?? []).filter((s) => s.status === 'unsupported').map((s) => s.net),
+    ]),
+  ];
+  const preservedCopperCount = (copper?.segments ?? []).filter((s) => s.status === 'proposed').length;
+
+  const moveRefs = new Set([review.anchor.ref.toUpperCase(), ...review.moves.map((m) => m.ref.toUpperCase())]);
+  const human_notes: string[] = [];
+  for (const l of constraints?.locked_refs ?? []) {
+    if (moveRefs.has(l.ref.toUpperCase())) {
+      human_notes.push(`锁定 ${l.ref}${l.reason ? `（${l.reason}）` : ''}`);
+    }
+  }
+  for (const a of constraints?.assembly_clearances ?? []) {
+    if (moveRefs.has(a.ref.toUpperCase())) {
+      human_notes.push(`装配留空 ${a.ref} [${a.edges_mm.join(', ')}] mm${a.reason ? `（${a.reason}）` : ''}`);
+    }
+  }
+  for (const note of extraNotes ?? []) {
+    const trimmed = note.trim();
+    if (trimmed) human_notes.push(trimmed);
+  }
+
+  return PcbModuleDigestSchema.parse({
+    module_id: moduleId,
+    anchor_ref: review.anchor.ref,
+    occupied_bbox_mm: { min_x, min_y, max_x, max_y },
+    exit_ports,
+    local_copper_status: {
+      placed_count: review.moves.length,
+      connected_local_nets: connectedLocalNets,
+      unresolved_nets: unresolvedNets,
+      preserved_copper_count: preservedCopperCount,
+    },
+    human_notes,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Non-intrusive Chat -> Workbench Proposal Queue (30-min TTL)
+// ---------------------------------------------------------------------------
+
+export interface ChatPcbProposal {
+  id: string;
+  session: string;
+  ticket: string;
+  anchorRef: string;
+  createdAt: number;
+  expiresAt: number;
+  kind: 'inspection' | 'trial_edit';
+  summary: string;
+  reason?: string;
+  edit?: Edit;
+  metricsDiff?: ReviewMetricsDiff;
+  warning?: string;
+  degradations: DegradationIssue[];
+  previewPngBase64?: string;
+  status: 'pending' | 'dismissed' | 'applied';
+}
+
+export function createChatProposalStore(ttlMs = 30 * 60_000) {
+  const store = new Map<string, ChatPcbProposal>();
+
+  const prune = () => {
+    const now = Date.now();
+    for (const [id, item] of store) {
+      if (item.expiresAt <= now) store.delete(id);
+    }
+  };
+
+  return {
+    add(input: Omit<ChatPcbProposal, 'id' | 'createdAt' | 'expiresAt' | 'status'>): ChatPcbProposal {
+      prune();
+      const now = Date.now();
+      const item: ChatPcbProposal = {
+        ...input,
+        id: randomUUID(),
+        createdAt: now,
+        expiresAt: now + ttlMs,
+        status: 'pending',
+      };
+      store.set(item.id, item);
+      // Keep at most 20 recent proposals per session
+      const forSession = [...store.values()]
+        .filter((p) => p.session === item.session)
+        .sort((a, b) => b.createdAt - a.createdAt);
+      for (const stale of forSession.slice(20)) {
+        store.delete(stale.id);
+      }
+      return item;
+    },
+    list(session?: string): ChatPcbProposal[] {
+      prune();
+      return [...store.values()]
+        .filter((p) => p.status === 'pending' && (!session || p.session === session))
+        .sort((a, b) => b.createdAt - a.createdAt);
+    },
+    get(id: string): ChatPcbProposal | null {
+      prune();
+      return store.get(id) ?? null;
+    },
+    dismiss(id: string): boolean {
+      prune();
+      const item = store.get(id);
+      if (!item) return false;
+      item.status = 'dismissed';
+      return true;
+    },
+    markApplied(id: string): boolean {
+      prune();
+      const item = store.get(id);
+      if (!item) return false;
+      item.status = 'applied';
+      return true;
+    },
+  };
+}

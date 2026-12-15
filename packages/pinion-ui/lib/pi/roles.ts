@@ -212,25 +212,25 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,eda_pcb_save_brief,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.memoryEnabled ? ",search_parts_memory" : ""},ask_user`,
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,eda_pcb_save_brief,eda_pcb_constraints,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.memoryEnabled ? ",search_parts_memory" : ""},ask_user`,
     );
   } else if (role === "pcb_floorplan") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,${KNOWLEDGE_LESSON_TOOLS},ask_user`,
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,eda_pcb_constraints,${KNOWLEDGE_LESSON_TOOLS},ask_user`,
     );
   } else if (role === "pcb_layout") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.visionEnabled ? ",eda_analyze_image" : ""},ask_user`,
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,eda_pcb_inspect_selection,eda_pcb_trial_edit,eda_pcb_preview_copper,eda_pcb_constraints,eda_pcb_export_module_digest,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.visionEnabled ? ",eda_analyze_image" : ""},ask_user`,
     );
   } else if (role === "pcb_review") {
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_drc_check,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.visionEnabled ? ",eda_analyze_image" : ""},ask_user`,
+      `read,eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_component_pins,eda_drc_check,eda_query,eda_pcb_overview,eda_pcb_handoff_scan,eda_pcb_inspect_selection,eda_pcb_constraints,${KNOWLEDGE_LESSON_TOOLS}${toolFlags.visionEnabled ? ",eda_analyze_image" : ""},ask_user`,
     );
   }
 

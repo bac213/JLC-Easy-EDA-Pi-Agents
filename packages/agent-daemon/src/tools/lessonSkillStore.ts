@@ -24,7 +24,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { buildCjkBigrams, normalizeLcscId } from './partsMemoryStore.js';
 import { resolvePiHomeDir } from './toolsConfig.js';
 
-export type LessonStage = 'orchestrator' | 'selection' | 'script' | 'validate' | 'audit';
+export type LessonStage = 'orchestrator' | 'selection' | 'script' | 'validate' | 'audit' | 'pcb';
 export type LessonKind = 'pitfall' | 'guideline';
 export type LessonSeverity = 'caution' | 'blocker';
 export type LessonTrustLevel = 'candidate' | 'verified' | 'board_proven';
@@ -35,6 +35,7 @@ const VALID_LESSON_STAGES = new Set<LessonStage>([
   'script',
   'validate',
   'audit',
+  'pcb',
 ]);
 
 export interface DesignLessonRecord {

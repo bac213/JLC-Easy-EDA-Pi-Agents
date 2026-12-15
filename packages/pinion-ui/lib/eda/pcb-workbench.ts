@@ -9,7 +9,15 @@
  *   - M5+ : Stage switcher & layer visibility model
  */
 
-import type { AgentReport, Approval, Ownership, Review, RouteGuide, Scope } from "./pcb-layout";
+import type {
+  AgentReport,
+  Approval,
+  Ownership,
+  PersistedConstraintsPayload,
+  Review,
+  RouteGuide,
+  Scope,
+} from "./pcb-layout";
 
 export type PcbStageMode = "placement" | "routing" | "rules";
 
@@ -330,6 +338,7 @@ export function deriveConstraints(
   review: Review,
   lockedRefs: readonly string[],
   supplied?: PcbConstraintItem[],
+  persisted?: PersistedConstraintsPayload,
 ): PcbConstraintItem[] {
   if (supplied && supplied.length > 0) return supplied;
   const items: PcbConstraintItem[] = [
@@ -343,16 +352,55 @@ export function deriveConstraints(
       detail: "主件位置锁定，外围件围绕其焊盘求解",
     },
   ];
+  const seenLocked = new Set([review.anchor.ref.toUpperCase()]);
   for (const ref of lockedRefs) {
-    if (ref === review.anchor.ref) continue;
+    if (seenLocked.has(ref.toUpperCase())) continue;
+    seenLocked.add(ref.toUpperCase());
+    const fromPersisted = persisted?.lockedRefs.find((l) => l.ref.toUpperCase() === ref.toUpperCase());
     items.push({
       id: `lock-${ref}`,
       kind: "lock_part",
       target: ref,
       label: `人工保留 ${ref}`,
+      source: fromPersisted?.source ?? "human",
+      satisfied: true,
+      detail: fromPersisted?.reason ?? "参与过微调或已手动固定，Agent 试排禁止移动（已同步 pcb-constraints.yaml）",
+    });
+  }
+  for (const asm of review.assembly ?? []) {
+    if (!asm.edges.some((v) => v > 0)) continue;
+    items.push({
+      id: `asm-${asm.ref}`,
+      kind: "keepout",
+      target: asm.ref,
+      label: `装配留空 · ${asm.ref}`,
       source: "human",
       satisfied: true,
-      detail: "参与过微调或已手动固定，Agent 试排禁止移动",
+      detail: `上/右/下/左：[${asm.edges.join(", ")}] mm（同步 pcb-constraints.yaml）`,
+    });
+  }
+  for (const pe of persisted?.protectedExits ?? []) {
+    const blocked = (review.routes ?? []).some(
+      (r) => r.kind === "exit" && r.net === pe.net && Boolean(r.reason),
+    );
+    items.push({
+      id: `pexit-${pe.ref}-${pe.pin}-${pe.net}`,
+      kind: "protect_exit",
+      target: `${pe.ref}.${pe.pin}`,
+      label: `保护出口 · ${pe.net}`,
+      source: pe.source,
+      satisfied: !blocked,
+      detail: pe.reason ?? (pe.preferred_dir ? `推荐方向：${pe.preferred_dir}` : "受保护关键信号出口"),
+    });
+  }
+  for (const pt of persisted?.priorityTargets ?? []) {
+    items.push({
+      id: `ptarget-${pt.ref}`,
+      kind: "priority_near",
+      target: pt.ref,
+      label: `持久化优先近脚 · ${pt.ref}`,
+      source: pt.source,
+      detail: pt.reason ?? `紧贴 ${pt.target_ic}${pt.target_pin ? `.${pt.target_pin}` : ""}`,
     });
   }
   for (const p of review.priorities ?? []) {

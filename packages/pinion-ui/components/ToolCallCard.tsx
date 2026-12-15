@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { isTruncatedMessage, type AgentMessage, type ToolCallContent } from "@/lib/control/types";
 import { useI18n } from "./I18nProvider";
 import { Markdown } from "./Markdown";
+import { isPcbToolName, PcbChatToolCard } from "./pcb/PcbChatToolCard";
 
 function formatArgs(args: Record<string, unknown>): string {
   try {
@@ -87,11 +88,13 @@ export function ToolCallCard({
     return text.length > 6000 ? text.slice(0, 6000) + "\n…(truncated)" : text;
   })();
 
-  // A rendered schematic is the one result worth looking at, so a card that
-  // receives an image opens itself — unless the user already decided.
+  const isPcbCard = !running && !isError && isPcbToolName(call.name) && Boolean(resultText);
+
+  // A rendered schematic or PCB review card is worth looking at right away, so it
+  // opens itself — unless the user already decided.
   useEffect(() => {
-    if (!userToggled.current && resultImages.length > 0) setOpen(true);
-  }, [resultImages.length]);
+    if (!userToggled.current && (resultImages.length > 0 || isPcbCard)) setOpen(true);
+  }, [resultImages.length, isPcbCard]);
 
   useEffect(() => {
     if (zoom === null) return;
@@ -190,7 +193,15 @@ export function ToolCallCard({
               <div className="mb-1.5 mt-3 text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
                 {running && !result ? t("tool.liveOutput") : t("tool.result")}
               </div>
-              {resultImages.length > 0 && (
+              {isPcbCard && (
+                <PcbChatToolCard
+                  toolName={call.name}
+                  resultText={resultText}
+                  previewSrc={resultImages[0] ? imageSrc(resultImages[0]) : undefined}
+                  onOpenImage={resultImages[0] ? () => setZoom(0) : undefined}
+                />
+              )}
+              {resultImages.length > 0 && !isPcbCard && (
                 <div className="mb-2 space-y-2">
                   {resultImages.map((img, idx) => (
                     <button

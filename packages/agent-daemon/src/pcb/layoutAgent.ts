@@ -1,4 +1,4 @@
-import type { PcbBrief } from '@eda-pi/protocol';
+import type { PcbBrief, PcbConstraints } from '@eda-pi/protocol';
 import type { drawing } from './layoutService.js';
 import type { Scope } from './peripheralScope.js';
 import { editRefs, readEdit, type Edit } from './placementEdit.js';
@@ -24,6 +24,7 @@ export function localEvidence(
   locked: string[],
   sch?: SchematicSnapshot,
   brief?: PcbBrief | null,
+  constraints?: PcbConstraints | null,
 ) {
   const anchor=scene.parts.find(c=>c.ref===review.anchor.ref)!;
   const mm=(n:number)=>Math.round(n/1000)/1000;
@@ -48,6 +49,16 @@ export function localEvidence(
     : null;
   if (briefData && briefData.pinNames.size > 0) {
     names = new Map([...(briefData.pinNames.entries()), ...(names?.entries() ?? [])]);
+  }
+  if (constraints?.pin_name_overrides?.length) {
+    const merged = new Map(names?.entries() ?? []);
+    const anchorUpper = anchor.ref.toUpperCase();
+    for (const ov of constraints.pin_name_overrides) {
+      if (ov.ref.toUpperCase() === anchorUpper) {
+        merged.set(ov.pin, ov.name);
+      }
+    }
+    if (merged.size > 0) names = merged;
   }
   const localNetClasses = briefData
     ? Object.fromEntries(

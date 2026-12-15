@@ -66,8 +66,19 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
       expect(toolsArg).not.toContain("eda_mutate");
       if (role === "pcb_handoff") {
         expect(toolsArg).toContain("eda_pcb_save_brief");
+        expect(toolsArg).not.toContain("eda_pcb_trial_edit");
       } else {
         expect(toolsArg).not.toContain("eda_pcb_save_brief");
+      }
+      if (role === "pcb_layout") {
+        expect(toolsArg).toContain("eda_pcb_inspect_selection");
+        expect(toolsArg).toContain("eda_pcb_trial_edit");
+        expect(toolsArg).toContain("eda_pcb_preview_copper");
+        expect(toolsArg).toContain("eda_pcb_constraints");
+        expect(toolsArg).toContain("eda_pcb_export_module_digest");
+      } else {
+        expect(toolsArg).not.toContain("eda_pcb_trial_edit");
+        expect(toolsArg).not.toContain("eda_pcb_export_module_digest");
       }
     }
     // Legacy placeholder role ids map seamlessly onto the official 4 PCB roles

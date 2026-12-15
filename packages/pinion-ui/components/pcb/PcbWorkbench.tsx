@@ -1,14 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Cpu, FlaskConical, LoaderCircle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Cpu, FlaskConical, LoaderCircle, RefreshCw, Sparkles, X } from "lucide-react";
 import { pinion } from "@/lib/client";
 import {
+  agentEditLabel,
   chooseReview,
   ownershipRows,
   trialChoices,
   type AgentReport,
   type Approval,
+  type ChatPcbProposalItem,
   type Choice,
   type PlacementEdit,
   type Review,
@@ -75,6 +77,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
   const [patch, setPatch] = useState<{
     source: Review; data?: PcbCopperPreview; error?: string;
   }>();
+  const [chatProposals, setChatProposals] = useState<ChatPcbProposalItem[]>([]);
 
   const shell = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
@@ -127,8 +130,20 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     [lockedRefs, approval, base],
   );
   const constraints = useMemo(
-    () => (review ? deriveConstraints(review, agentLocks, extras?.constraints) : []),
-    [review, agentLocks, extras],
+    () => (review ? deriveConstraints(review, agentLocks, extras?.constraints, approval?.persistedConstraints) : []),
+    [review, agentLocks, extras, approval?.persistedConstraints],
+  );
+  const activeChatProposals = useMemo(
+    () =>
+      !isDemo && review
+        ? chatProposals.filter(
+            (p) =>
+              p.kind === "trial_edit" &&
+              Boolean(p.edit) &&
+              p.anchorRef.toUpperCase() === review.anchor.ref.toUpperCase(),
+          )
+        : [],
+    [chatProposals, isDemo, review],
   );
   const countdown = useMemo(
     () => formatTicketRemaining(approval?.expires, now, isDemo),
@@ -216,7 +231,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       );
       setChoice("best");
       setStageMode("placement");
-      setLockedRefs([result.review.anchor.ref]);
+      const persistedLocks = (result.persistedConstraints?.lockedRefs ?? []).map((l) => l.ref);
+      setLockedRefs([...new Set([result.review.anchor.ref, ...persistedLocks])]);
       newView((n) => n + 1);
       setNow(Date.now());
       setApproval(result);
@@ -233,13 +249,13 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     if (started.current) return;
     started.current = true;
     shell.current?.focus();
-    const wantsDemo =
-      initialDemo ||
-      (typeof window !== "undefined" &&
-        new URLSearchParams(window.location.search).get("demo") === "1");
+    const params =
+      typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const wantsDemo = initialDemo || params?.get("demo") === "1";
+    const preferredSession = params?.get("session")?.trim() ?? "";
     void Promise.resolve().then(() => {
       if (wantsDemo) enterDemoMode();
-      else void load("");
+      else void load(preferredSession);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -285,13 +301,89 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
+  // Non-intrusively poll pending Chat proposals for this live PCB session.
+  useEffect(() => {
+    if (isDemo || !session || stage !== "ready") return;
+    let alive = true;
+    const fetchProposals = () => {
+      void fetch(`/api/eda/pcb/proposals?session=${encodeURIComponent(session)}`, {
+        cache: "no-store",
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { proposals?: ChatPcbProposalItem[] } | null) => {
+          if (alive && Array.isArray(data?.proposals)) {
+            setChatProposals(data.proposals);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchProposals();
+    const timer = setInterval(fetchProposals, 8000);
+    window.addEventListener("focus", fetchProposals);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", fetchProposals);
+    };
+  }, [isDemo, session, stage]);
+
+  function syncConstraints(payload: Record<string, unknown>) {
+    if (isDemo) return;
+    void fetch("/api/eda/pcb/constraints", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }
+
+  function dismissChatProposal(id: string, applied = false) {
+    setChatProposals((prev) => prev.filter((p) => p.id !== id));
+    void fetch("/api/eda/pcb/proposals", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, ...(applied ? { applied: true } : {}) }),
+    }).catch(() => {});
+  }
+
+  async function previewChatProposal(proposal: ChatPcbProposalItem) {
+    if (isDemo || busy.current || !approval?.ticket || !proposal.edit || !review) return;
+    try {
+      const next = await layout.adjust(
+        approval.ticket,
+        proposal.edit,
+        false,
+        choice === "before" ? "before" : undefined,
+      );
+      setHover({ source: review, candidate: next.review });
+      setMessage(`正在对比对话建议：${agentEditLabel(proposal.edit)}（未修改当前预览，点采纳后生效）`);
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "对话建议与当前选区不兼容，已保留原案");
+    }
+  }
+
+  async function applyChatProposal(proposal: ChatPcbProposalItem) {
+    if (!proposal.edit) return;
+    setHover(undefined);
+    await adjust(proposal.edit);
+    dismissChatProposal(proposal.id, true);
+  }
+
   function toggleLock(ref: string) {
     if (busy.current || approval?.historyLocks?.includes(ref)) return;
     // A late reply was evaluated under a different set of human constraints.
     stopTrial();
+    const removing = lockedRefs.includes(ref);
     setLockedRefs((prev) =>
-      prev.includes(ref) ? prev.filter((r) => r !== ref) : [...prev, ref],
+      removing ? prev.filter((r) => r !== ref) : [...prev, ref],
     );
+    if (removing) {
+      syncConstraints({ action: "remove", locked_refs: [ref] });
+    } else {
+      syncConstraints({
+        action: "upsert",
+        locked_refs: [{ ref, source: "human", reason: "工作台人工锁定" }],
+      });
+    }
   }
 
   async function recompute(request: {ref: string; group?: true} | {ref: string; edges: number[]} | {restore: true}) {
@@ -305,7 +397,21 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         : "edges" in request
           ? await layout.clearance(approval.ticket, request.ref, request.edges)
           : await layout.toggle(approval.ticket, request.ref, request.group, choice === "before" ? "before" : undefined);
-      if ("edges" in request) setLayers(prev => ({ ...prev, occupancy: true }));
+      if ("edges" in request) {
+        setLayers(prev => ({ ...prev, occupancy: true }));
+        const stored = next.review.assembly?.find((a) => a.ref === request.ref);
+        if (stored && stored.edges.some((v) => v > 0)) {
+          syncConstraints({
+            action: "upsert",
+            assembly_clearances: [{ ref: request.ref, edges_mm: stored.edges, source: "human", reason: "工作台装配留空" }],
+          });
+        } else {
+          syncConstraints({
+            action: "remove",
+            assembly_clearances: [request.ref],
+          });
+        }
+      }
       if (base) setPrevious({ before: base, after: next.review });
       newView((n) => n + 1);
       setMessage("");
@@ -507,6 +613,61 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
           else enterDemoMode();
         }}
       />
+
+      {activeChatProposals.length > 0 && stage === "ready" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-accent/30 bg-accent/10 px-4 py-2 text-[12px]">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-accent/35 bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-medium text-accent">
+              <Sparkles size={11} />
+              来自对话的新建议{activeChatProposals.length > 1 ? ` (${activeChatProposals.length})` : ""}
+            </span>
+            <span className="truncate font-medium text-fg">
+              {activeChatProposals[0].summary}
+            </span>
+            {activeChatProposals[0].metricsDiff?.badges.slice(0, 3).map((b, i) => (
+              <span
+                key={i}
+                className="rounded border border-line bg-panel/90 px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary"
+              >
+                {b}
+              </span>
+            ))}
+            {activeChatProposals[0].warning && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-warning">
+                <AlertTriangle size={12} />
+                {activeChatProposals[0].warning}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void previewChatProposal(activeChatProposals[0])}
+              className="rounded-lg border border-line-strong bg-panel px-2.5 py-1 text-[11px] font-medium text-fg transition hover:bg-raised"
+            >
+              对比试看
+            </button>
+            <button
+              type="button"
+              onClick={() => void applyChatProposal(activeChatProposals[0])}
+              className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-fg transition hover:bg-accent-hover"
+            >
+              采纳到预览
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setHover(undefined);
+                dismissChatProposal(activeChatProposals[0].id);
+              }}
+              aria-label="忽略此对话建议"
+              className="rounded-lg p-1 text-fg-muted transition hover:bg-raised hover:text-fg"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {review && approval ? (
         <main className="flex min-h-0 flex-1 flex-col md:flex-row">

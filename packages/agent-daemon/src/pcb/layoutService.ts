@@ -1,6 +1,8 @@
-import type { PcbBrief } from '@eda-pi/protocol';
+import type { PcbBrief, PcbConstraints } from '@eda-pi/protocol';
 import { canTurn, canTurnCap, pose } from './pose.js';
 import { projectBriefForAnchor, resolveVerifiedDecouplingForScene } from './briefStore.js';
+import { resolveAssemblyForScene } from './localStageService.js';
+import { localImage } from './piLayoutAgent.js';
 import { assemblyZone, rotateEdges } from './assembly.js';
 import { editRefs, inspectEdit, readEdit, snapEdit, type Edit } from './placementEdit.js';
 import { anchorExit, measure } from './placementQuality.js';
@@ -13,7 +15,7 @@ import type { CliSessionInfo } from '../bridge/cliTransport.js';
 import { comparePeripherals, planPeripherals, preparePeripherals, type Proposal } from './peripheralPlan.js';
 import { askAdvisor, withPinNames, type PriorityAdvice, type PriorityAdvisor } from './placementPriority.js';
 import type { SchematicSnapshot } from './schematicMap.js';
-import { localEvidence, runAgent, type LayoutAgent } from './layoutAgent.js';
+import { compareTrial, localEvidence, runAgent, type LayoutAgent } from './layoutAgent.js';
 import { bomLabel, clear, expand, EDGE, GAP, requireState, type Pin, type Scene } from './scene.js';
 
 interface Cli {
@@ -136,6 +138,7 @@ export function createPcbLayout(
   schematic?: SchematicSnapshot,
   agent?: LayoutAgent,
   resolveBrief?: (scene: Scene) => PcbBrief | null | undefined,
+  resolveConstraints?: (scene: Scene) => PcbConstraints | null | undefined,
 ) {
   const pending = new Map<string, Ticket & {restore?:Ticket}>();
   const previews = new Map<string, symbol>();
@@ -194,16 +197,38 @@ export function createPcbLayout(
     const id = plan.moves.length || discovery?.allowed.size ? randomUUID() : null;
     if (id) pending.set(id, {session,target:scene.target,stamp,expires,plan,translation,discovery,advice,before});
     const brief = resolveBrief?.(scene) ?? null;
+    const constraints = resolveConstraints?.(scene) ?? null;
     const anchorBody = scene.parts.find((p) => p.ref === review.anchor.ref);
     const briefProjected = brief
       ? projectBriefForAnchor(brief, review.anchor.ref, review.moves.map((m) => m.ref), anchorBody?.pins)
       : null;
+    const relevantRefs = new Set([
+      review.anchor.ref.toUpperCase(),
+      ...review.moves.map((m) => m.ref.toUpperCase()),
+    ]);
+    const persistedConstraints = constraints
+      ? {
+          lockedRefs: constraints.locked_refs.filter((l) => relevantRefs.has(l.ref.toUpperCase())),
+          protectedExits: constraints.protected_exits.filter(
+            (e) => relevantRefs.has(e.ref.toUpperCase()),
+          ),
+          priorityTargets: constraints.priority_targets.filter(
+            (p) => relevantRefs.has(p.ref.toUpperCase()) || p.target_ic.toUpperCase() === review.anchor.ref.toUpperCase(),
+          ),
+        }
+      : null;
+    const hasPersisted =
+      persistedConstraints &&
+      (persistedConstraints.lockedRefs.length > 0 ||
+        persistedConstraints.protectedExits.length > 0 ||
+        persistedConstraints.priorityTargets.length > 0);
     return {review, ...(scope ? {scope,editDepth:0} : {}), ...(translation ? {translation:drawing(scene,translation)} : {}),
       ...(pair?.relief && before ? {relief:{...pair.relief,before:drawing(scene,before,pair)}} : {}),
       ...(briefProjected?.evidence.length ? {briefEvidence:briefProjected.evidence} : {}),
+      ...(hasPersisted ? {persistedConstraints} : {}),
       ticket:id,expires,pcb:scene.target.pcb.slice(-8)};
   }
-  return async (body: Record<string, unknown>) => {
+  const handler = async (body: Record<string, unknown>) => {
     const { action, session, ticket, tab } = body;
     function keys(...allowed: string[]) {
       requireState(Object.keys(body).every(k => k === 'action' || allowed.includes(k)), '不接受额外参数或外部位移');
@@ -228,8 +253,14 @@ export function createPcbLayout(
         checkLatest();
         requireState(tab === undefined || tab === scene.target.tab, '触发预览的 PCB 已切换');
         const brief = resolveBrief?.(scene) ?? null;
+        const constraints = resolveConstraints?.(scene) ?? null;
         const decoupling = resolveVerifiedDecouplingForScene(scene, brief);
-        const enrichedScene = decoupling.length ? { ...scene, decoupling } : scene;
+        const assembly = resolveAssemblyForScene(scene, constraints);
+        const enrichedScene: Scene = {
+          ...scene,
+          ...(decoupling.length ? { decoupling } : {}),
+          ...(assembly.length ? { assembly } : {}),
+        };
         return await issue(session,enrichedScene,stamp,body.compare === true,body.discover ? [] : undefined);
       } finally {
         if (previews.get(session) === generation) previews.delete(session);
@@ -298,7 +329,7 @@ export function createPcbLayout(
         const locked=[...new Set([...historyLocks(history),...marked])];
         const inspect=(p:Proposal)=>drawing(scene,p,inspectEdit(scene,p,root.priorities,root.feeds));
         const baseline=history.length?inspect(plan):drawing(scene,plan,root);
-        const input=localEvidence(scene,baseline,scope,locked,schematic,resolveBrief?.(scene));
+        const input=localEvidence(scene,baseline,scope,locked,schematic,resolveBrief?.(scene),resolveConstraints?.(scene));
         const result=await runAgent(agent,{provider,modelId},input,baseline,
           edit=>inspect(snapEdit(scene,plan,toggled,edit)),abort.signal);
         requireState(pending.get(ticket)===current && Date.now()<current.expires && !abort.signal.aborted,'预览已更新，建议失效');
@@ -478,4 +509,103 @@ export function createPcbLayout(
       }
     });
   };
+
+  function getTicketContext(ticket: string) {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    const scope = cache?.root.scope;
+    if (!current || !cache || !scope) return null;
+    const { scene, root, history } = cache;
+    const review = history.length
+      ? drawing(scene, current.plan, inspectEdit(scene, current.plan, root.priorities, root.feeds))
+      : drawing(scene, current.plan, root);
+    const anchorPart = scene.parts.find((p) => p.id === current.plan.anchor);
+    const brief = resolveBrief?.(scene) ?? null;
+    const constraints = resolveConstraints?.(scene) ?? null;
+    return {
+      session: current.session,
+      target: current.target,
+      stamp: current.stamp,
+      expires: current.expires,
+      scene,
+      plan: current.plan,
+      review,
+      scope,
+      anchorLayer: anchorPart?.layer ?? 1,
+      brief,
+      constraints,
+      locked: [
+        ...new Set([
+          ...historyLocks(history),
+          ...(constraints?.locked_refs.map((l) => l.ref) ?? []),
+        ]),
+      ],
+    };
+  }
+
+  async function renderTicketPreviewPng(ticket: string, reviewOverride?: ReturnType<typeof drawing>) {
+    const ctx = getTicketContext(ticket);
+    if (!ctx) return undefined;
+    try {
+      const ev = localEvidence(
+        ctx.scene,
+        reviewOverride ?? ctx.review,
+        ctx.scope,
+        ctx.locked,
+        schematic,
+        ctx.brief,
+        ctx.constraints,
+      );
+      return await localImage(ev);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function simulateTicketEdit(ticket: string, rawEdit: unknown, prior?: 'before') {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    requireState(current && cache?.root.scope, '预览票据已过期或不支持试排，请先调用 eda_pcb_inspect_selection');
+    const rawParsed = readEdit(rawEdit);
+    if (
+      rawParsed.kind !== 'move' &&
+      rawParsed.kind !== 'rotate' &&
+      rawParsed.kind !== 'swap' &&
+      rawParsed.kind !== 'batch'
+    ) {
+      throw new Error('沙盒试排仅支持 move / rotate / swap / batch 编辑操作');
+    }
+    const edit: Edit = rawParsed;
+    const { scene, root, history, toggled } = cache;
+    const basePlan = prior === 'before' && !history.length && current.before ? current.before : current.plan;
+    const inspect = (p: Proposal) => drawing(scene, p, inspectEdit(scene, p, root.priorities, root.feeds));
+    const beforeReview = history.length || prior === 'before' ? inspect(basePlan) : drawing(scene, basePlan, root);
+    const nextPlan = snapEdit(scene, basePlan, toggled, edit);
+    const afterReview = inspect(nextPlan);
+    const warning = compareTrial(beforeReview, afterReview);
+    const brief = resolveBrief?.(scene) ?? null;
+    const constraints = resolveConstraints?.(scene) ?? null;
+    const previewPngBase64 = await renderTicketPreviewPng(ticket, afterReview);
+    return {
+      session: current.session,
+      ticket,
+      anchorRef: afterReview.anchor.ref,
+      edit,
+      scene,
+      beforeReview,
+      afterReview,
+      warning,
+      brief,
+      constraints,
+      previewPngBase64,
+    };
+  }
+
+  return Object.assign(handler, {
+    getTicketContext,
+    simulateTicketEdit,
+    renderTicketPreviewPng,
+  });
 }

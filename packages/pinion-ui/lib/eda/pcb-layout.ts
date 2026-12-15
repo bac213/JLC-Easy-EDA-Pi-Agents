@@ -120,8 +120,28 @@ export type BriefEvidenceItem = {
   id: string; ref: string; pin?: string; pinName?: string; net: string;
   summary: string; source: "contract" | "schematic" | "pcb" | "inferred"; verified: boolean; gapHint?: string;
 };
+export type PersistedConstraintsPayload = {
+  lockedRefs: { ref: string; source: "human" | "circuit" | "agent"; reason?: string }[];
+  protectedExits: { ref: string; pin: string; net: string; preferred_dir?: string; source: "human" | "circuit" | "agent"; reason?: string }[];
+  priorityTargets: { ref: string; target_ic: string; target_pin?: string; source: "human" | "circuit" | "agent"; reason?: string }[];
+};
+export type ChatPcbProposalItem = {
+  id: string;
+  session: string;
+  ticket: string;
+  anchorRef: string;
+  createdAt: number;
+  expiresAt: number;
+  kind: "inspection" | "trial_edit";
+  summary: string;
+  reason?: string;
+  edit?: AgentEdit;
+  metricsDiff?: { badges: string[] };
+  warning?: string;
+  degradations: { code: string; severity: "blocker" | "warn"; summary: string }[];
+};
 export type Approval = { scope?: Scope; ticket: string | null; expires: number; review: Review; translation?: Review; relief?:Relief; pcb: string;
-  clearanceChange?: {warning:string}; briefEvidence?: BriefEvidenceItem[];
+  clearanceChange?: {warning:string}; briefEvidence?: BriefEvidenceItem[]; persistedConstraints?: PersistedConstraintsPayload;
   editDepth?:number; historyLocks?:string[]; restoredBefore?:boolean; trial?:true };
 export type Choice = "best" | "translation" | "before";
 type Metrics={missed:number;crossings:number;blocked:number;affected:number;localMm:number;bends:number;unresolved:number};

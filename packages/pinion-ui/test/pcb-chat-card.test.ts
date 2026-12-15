@@ -1,0 +1,119 @@
+import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PcbChatToolCard, isPcbToolName } from "@/components/pcb/PcbChatToolCard";
+import { deriveConstraints } from "@/lib/eda/pcb-workbench";
+import { createOfflinePcbDemoBundle } from "@/lib/eda/pcb-demo-fixture";
+import { GET as getConstraints, POST as postConstraints } from "@/app/api/eda/pcb/constraints/route";
+import { GET as getProposals, POST as postProposals } from "@/app/api/eda/pcb/proposals/route";
+
+describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
+  test("PcbChatToolCard renders trial diff, anti-degradation alerts, and workbench jump link", () => {
+    expect(isPcbToolName("eda_pcb_trial_edit")).toBe(true);
+    expect(isPcbToolName("eda_sch_place")).toBe(false);
+
+    const payload = JSON.stringify({
+      ok: true,
+      anchor_ref: "U1",
+      workbench_url: "/pcb-layout?session=s1&proposal=p1",
+      summary: "将 C88 向下微移 0.25mm 让出 MCLK 直出通道",
+      warning: null,
+      metrics_diff: {
+        badges: ["受阻邻脚出口 1 → 0", "交叉 1 → 0", "最大脚距 2.10 → 2.35 mm"],
+      },
+      degradations_after: [
+        {
+          code: "decoupling_order_inverted",
+          severity: "warn",
+          summary: "退耦内外序疑似挤反：高频小电容 C10 离 U1.14 比 C11 更远",
+        },
+      ],
+    });
+
+    const html = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_trial_edit",
+        resultText: payload,
+        previewSrc: "data:image/png;base64,iVBORw0KGgo=",
+        onOpenImage: () => {},
+      }),
+    );
+
+    expect(html).toContain("Stage 3 · 沙盒试排");
+    expect(html).toContain("U1");
+    expect(html).toContain("打开工作台审阅");
+    expect(html).toContain("/pcb-layout?session=s1&amp;proposal=p1");
+    expect(html).toContain("受阻邻脚出口 1 → 0");
+    expect(html).toContain("退耦内外序疑似挤反");
+    expect(html).toContain("data:image/png;base64");
+  });
+
+  test("PcbChatToolCard renders copper preview and compressed module digest cards", () => {
+    const copperHtml = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_preview_copper",
+        resultText: JSON.stringify({
+          ok: true,
+          proposed_count: 5,
+          unsupported_count: 1,
+          exits: 4,
+          unresolved_exits: 0,
+          rules_mm: { width: 0.15, pad_clearance: 0.15, track_clearance: 0.12, edge_clearance: 0.3 },
+        }),
+      }),
+    );
+    expect(copperHtml).toContain("M4b · 只读铜线预览");
+    expect(copperHtml).toContain("可核验铜线 5 段");
+    expect(copperHtml).toContain("线宽 0.15 mm");
+
+    const digestHtml = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_export_module_digest",
+        resultText: JSON.stringify({
+          ok: true,
+          module_id: "audio_codec",
+          anchor_ref: "U1",
+          relative_path: ".eda-agent/pcb-modules/audio_codec.yaml",
+          exit_port_count: 6,
+        }),
+      }),
+    );
+    expect(digestHtml).toContain("Stage 3 → 4 压缩摘要");
+    expect(digestHtml).toContain(".eda-agent/pcb-modules/audio_codec.yaml");
+    expect(digestHtml).toContain("6 个外引出口");
+  });
+
+  test("deriveConstraints merges persisted locked refs, assembly clearances, and protected exits", () => {
+    const { approval } = createOfflinePcbDemoBundle();
+    const review = {
+      ...approval.review,
+      assembly: [{ ref: "U1", edges: [0, 1.5, 0, 0] }],
+    };
+    const items = deriveConstraints(review, ["U1", "C95"], undefined, {
+      lockedRefs: [{ ref: "C95", source: "human", reason: "保留高频去耦位置" }],
+      protectedExits: [{ ref: "U1", pin: "16", net: "MCLK", preferred_dir: "right", source: "human" }],
+      priorityTargets: [{ ref: "C94", target_ic: "U1", target_pin: "14", source: "circuit" }],
+    });
+
+    expect(items.some((i) => i.target === "C95" && i.detail?.includes("保留高频去耦位置"))).toBe(true);
+    expect(items.some((i) => i.kind === "keepout" && i.target === "U1" && i.detail?.includes("1.5"))).toBe(true);
+    expect(items.some((i) => i.kind === "protect_exit" && i.label.includes("MCLK"))).toBe(true);
+    expect(items.some((i) => i.kind === "priority_near" && i.target === "C94")).toBe(true);
+  });
+
+  test("PCB constraints and proposals proxy routes block remote/cross-origin requests", async () => {
+    const remoteGet = new Request("http://192.168.1.10:49630/api/eda/pcb/constraints", {
+      headers: { host: "192.168.1.10:49630" },
+    });
+    expect((await getConstraints(remoteGet)).status).toBe(403);
+    expect((await getProposals(remoteGet)).status).toBe(403);
+
+    const crossOriginPost = new Request("http://127.0.0.1:49630/api/eda/pcb/constraints", {
+      method: "POST",
+      headers: { host: "127.0.0.1:49630", origin: "http://evil.example" },
+      body: JSON.stringify({ action: "read" }),
+    });
+    expect((await postConstraints(crossOriginPost)).status).toBe(403);
+    expect((await postProposals(crossOriginPost)).status).toBe(403);
+  });
+});
