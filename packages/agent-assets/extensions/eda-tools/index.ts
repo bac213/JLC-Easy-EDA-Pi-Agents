@@ -2509,9 +2509,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           30000,
           signal,
-        )) as { ok?: boolean; preview_png_base64?: string; [k: string]: unknown };
+        )) as { ok?: boolean; collision?: boolean; preview_png_base64?: string; [k: string]: unknown };
         if (!result || result.ok === false) {
-          return asTextResult(result ?? { ok: false, error: "PCB 沙盒试排失败" }, true);
+          // Geometric collision rejection includes actionable `nearest_free_offsets_mm` + `blockers`
+          // sandbox guidance; return structured feedback without raising a red tool crash error.
+          const isCrash = !result || result.collision !== true;
+          return asTextResult(result ?? { ok: false, error: "PCB 沙盒试排失败" }, isCrash);
         }
         const { preview_png_base64, ...meta } = result;
         if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {

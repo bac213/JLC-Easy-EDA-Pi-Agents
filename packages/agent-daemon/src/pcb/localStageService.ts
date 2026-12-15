@@ -17,7 +17,7 @@ import { classifyNetHeuristic, readPcbConstraints, savePcbConstraints } from './
 import type { previewCopper } from './copperPreview.js';
 import type { drawing } from './layoutService.js';
 import type { Edit } from './placementEdit.js';
-import type { Scene } from './scene.js';
+import { GAP, type Scene } from './scene.js';
 
 export const PCB_MODULES_DIR_REL = '.eda-agent/pcb-modules';
 
@@ -140,6 +140,129 @@ export function diffReviewMetrics(
     badges.push(`脚距保持 ${after.maxMm.toFixed(2)} mm · 交叉 ${after.crossings}`);
   }
   return { before, after, badges };
+}
+
+export interface AnchorRelativeGeometry {
+  coord_convention: string;
+  gap_mm: number;
+  anchor_bounds_mm: [number, number, number, number];
+  anchor_pins: Array<{ pin: string; net: string; xy_mm: [number, number] }>;
+  moves_by_ref: Map<
+    string,
+    {
+      center_mm: [number, number];
+      size_mm: [number, number];
+      bounds_mm: [number, number, number, number];
+      target_pin_xy_mm: [number, number];
+      pads: Array<{ net: string; xy_mm: [number, number] }>;
+    }
+  >;
+  nearby_obstacles: Array<{
+    ref: string;
+    center_mm: [number, number];
+    bounds_mm: [number, number, number, number];
+  }>;
+  assembly_clearances: Array<{
+    ref: string;
+    edges: number[];
+    bounds_mm: [number, number, number, number];
+  }>;
+}
+
+/**
+ * Project exact anchor-relative coordinates in mm (`+rightMm = +x`, `+upMm = +y`)
+ * so `pcb_layout` agents can compute exact non-colliding offsets without blind guessing.
+ */
+export function projectAnchorRelativeGeometry(scene: Scene, review: Review): AnchorRelativeGeometry | null {
+  const anchor = scene.parts.find((p) => p.ref === review.anchor.ref);
+  if (!anchor) return null;
+  const mm = (nm: number) => Math.round((nm / 1e6) * 100) / 100;
+  const box = (b: { minXNm: number; minYNm: number; maxXNm: number; maxYNm: number }): [number, number, number, number] => [
+    mm(b.minXNm - anchor.xNm),
+    mm(b.minYNm - anchor.yNm),
+    mm(b.maxXNm - anchor.xNm),
+    mm(b.maxYNm - anchor.yNm),
+  ];
+
+  const moveRefs = new Set(review.moves.map((m) => m.ref));
+  const usedPins = new Set<string>();
+  const moves_by_ref: AnchorRelativeGeometry['moves_by_ref'] = new Map();
+
+  let cropMinX = anchor.bounds.minXNm;
+  let cropMinY = anchor.bounds.minYNm;
+  let cropMaxX = anchor.bounds.maxXNm;
+  let cropMaxY = anchor.bounds.maxYNm;
+
+  for (const m of review.moves) {
+    usedPins.add(m.target);
+    const b = m.bounds;
+    cropMinX = Math.min(cropMinX, b.minXNm);
+    cropMinY = Math.min(cropMinY, b.minYNm);
+    cropMaxX = Math.max(cropMaxX, b.maxXNm);
+    cropMaxY = Math.max(cropMaxY, b.maxYNm);
+    moves_by_ref.set(m.ref, {
+      center_mm: [mm((b.minXNm + b.maxXNm) / 2 - anchor.xNm), mm((b.minYNm + b.maxYNm) / 2 - anchor.yNm)],
+      size_mm: [mm(b.maxXNm - b.minXNm), mm(b.maxYNm - b.minYNm)],
+      bounds_mm: box(b),
+      target_pin_xy_mm: [mm(m.tx - anchor.xNm), mm(m.ty - anchor.yNm)],
+      pads: m.pads.map((pb, idx) => ({
+        net: m.padNets[idx] ?? '',
+        xy_mm: [mm((pb.minXNm + pb.maxXNm) / 2 - anchor.xNm), mm((pb.minYNm + pb.maxYNm) / 2 - anchor.yNm)],
+      })),
+    });
+  }
+  for (const r of review.routes ?? []) {
+    if (r.ref === anchor.ref) usedPins.add(r.pin);
+  }
+  const anchor_pins = anchor.pins
+    .filter((p) => usedPins.has(p.number))
+    .map((p) => ({
+      pin: p.number,
+      net: p.net,
+      xy_mm: [mm(p.xNm - anchor.xNm), mm(p.yNm - anchor.yNm)] as [number, number],
+    }));
+
+  const marginNm = 4_000_000;
+  const nearby_obstacles = scene.parts
+    .filter((p) => p.ref !== anchor.ref && !moveRefs.has(p.ref))
+    .filter(
+      (p) =>
+        p.bounds.maxXNm >= cropMinX - marginNm &&
+        p.bounds.minXNm <= cropMaxX + marginNm &&
+        p.bounds.maxYNm >= cropMinY - marginNm &&
+        p.bounds.minYNm <= cropMaxY + marginNm,
+    )
+    .map((p) => {
+      const cx = (p.bounds.minXNm + p.bounds.maxXNm) / 2;
+      const cy = (p.bounds.minYNm + p.bounds.maxYNm) / 2;
+      return {
+        ref: p.ref,
+        center_mm: [mm(cx - anchor.xNm), mm(cy - anchor.yNm)] as [number, number],
+        bounds_mm: box(p.bounds),
+        dist: Math.hypot(cx - anchor.xNm, cy - anchor.yNm),
+      };
+    })
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 24)
+    .map(({ ref, center_mm, bounds_mm }) => ({ ref, center_mm, bounds_mm }));
+
+  const assembly_clearances = (review.assembly ?? [])
+    .filter((a): a is typeof a & { bounds: NonNullable<typeof a.bounds> } => Boolean(a.bounds))
+    .map((a) => ({
+      ref: a.ref,
+      edges: a.edges,
+      bounds_mm: box(a.bounds),
+    }));
+
+  return {
+    coord_convention: `mm relative to anchor ${anchor.ref} center (0,0); +rightMm = +x, +upMm = +y; min body gap=${mm(GAP)}mm`,
+    gap_mm: mm(GAP),
+    anchor_bounds_mm: box(anchor.bounds),
+    anchor_pins,
+    moves_by_ref,
+    nearby_obstacles,
+    assembly_clearances,
+  };
 }
 
 /**

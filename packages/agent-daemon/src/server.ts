@@ -15,7 +15,13 @@ import {
   type StateSnapshotMsg,
   type UiToDaemonMessage,
 } from '@eda-pi/protocol';
-import { capturePcbSceneReadOnly, createPcbLayout, listPcbGuiSessions } from './pcb/layoutService.js';
+import {
+  capturePcbSceneReadOnly,
+  createPcbLayout,
+  listPcbGuiSessions,
+  SnapCollisionError,
+} from './pcb/layoutService.js';
+import { editRefs } from './pcb/placementEdit.js';
 import { piLayoutAgent } from './pcb/piLayoutAgent.js';
 import { readPcbBrief, readPcbConstraints, savePcbBrief, scanProjectForPcbHandoff } from './pcb/briefStore.js';
 import {
@@ -35,6 +41,7 @@ import {
   diffReviewMetrics,
   extractReviewMetrics,
   listPcbModuleDigests,
+  projectAnchorRelativeGeometry,
   removePcbConstraints,
   savePcbModuleDigest,
   upsertPcbConstraints,
@@ -1087,9 +1094,18 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
         const ticket = reqUrl.searchParams.get('ticket')?.trim() || '';
+        const shouldRenew = reqUrl.searchParams.get('renew') === '1';
+        if (ticket && shouldRenew) {
+          pcbLayout.renewTicket(ticket);
+        }
         const ctx = ticket ? pcbLayout.getTicketContext(ticket) : null;
         if (!ctx) {
-          sendJson(404, { ok: false, error: '当前预览票据已过期或不存在，请先在工作台重新读取选区' });
+          const latestTicket = pcbLayout.getLatestTicketForSession();
+          sendJson(404, {
+            ok: false,
+            error: '当前预览票据已过期或不存在，请先在工作台重新读取选区',
+            ...(latestTicket ? { latest_ticket: latestTicket } : {}),
+          });
           return;
         }
         const workspaceDir = resolveWorkspaceForProject(ctx.scene.target.project);
@@ -1133,6 +1149,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
         if (existingCtx && existingTicket) {
           // Reuse the workbench's live ticket cleanly without retiring/invalidating it!
+          pcbLayout.renewTicket(existingTicket);
           pickedId = existingCtx.session;
           ticket = existingTicket;
           review = existingCtx.review;
@@ -1198,6 +1215,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           typeof body.source_session_id === 'string' && body.source_session_id.trim()
             ? body.source_session_id.trim()
             : undefined;
+        const geom = ctx ? projectAnchorRelativeGeometry(ctx.scene, review) : null;
         const proposal = ticket
           ? chatProposals.add({
               session: pickedId,
@@ -1206,6 +1224,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               kind: 'inspection',
               summary: `${review.anchor.ref} 局部选区快照：拟放 ${review.moves.length} 件，保留 ${review.skipped.length} 件`,
               sourceSessionId,
+              planSnapshot: ctx?.plan,
               degradations,
               previewPngBase64,
             })
@@ -1219,23 +1238,43 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           ticket,
           proposal_id: proposal?.id ?? null,
           workbench_url: workbenchUrl,
+          ...(geom ? { coord_convention: geom.coord_convention, gap_mm: geom.gap_mm } : {}),
           anchor: {
             ref: review.anchor.ref,
             name: review.anchor.name,
             dnp: review.anchor.dnp,
+            ...(geom ? { bounds_mm: geom.anchor_bounds_mm, pins: geom.anchor_pins } : {}),
           },
           metrics,
           degradations,
-          moves: review.moves.map((m) => ({
-            ref: m.ref,
-            name: partNames.get(m.ref.toUpperCase()),
-            net: m.net,
-            target_pin: m.target,
-            mm: Math.round(m.mm * 100) / 100,
-            rotation: m.rotation,
-            rotatable: m.rotatable,
-            dnp: m.dnp,
-          })),
+          moves: review.moves.map((m) => {
+            const g = geom?.moves_by_ref.get(m.ref);
+            return {
+              ref: m.ref,
+              name: partNames.get(m.ref.toUpperCase()),
+              net: m.net,
+              target_pin: m.target,
+              mm: Math.round(m.mm * 100) / 100,
+              rotation: m.rotation,
+              rotatable: m.rotatable,
+              dnp: m.dnp,
+              ...(g
+                ? {
+                    center_mm: g.center_mm,
+                    size_mm: g.size_mm,
+                    bounds_mm: g.bounds_mm,
+                    target_pin_xy_mm: g.target_pin_xy_mm,
+                    pads: g.pads,
+                  }
+                : {}),
+            };
+          }),
+          ...(geom
+            ? {
+                nearby_obstacles: geom.nearby_obstacles,
+                assembly_clearances: geom.assembly_clearances,
+              }
+            : {}),
           skipped: review.skipped.slice(0, 40),
           routes_summary: {
             local_total: (review.routes ?? []).filter((r) => r.kind === 'local').length,
@@ -1338,6 +1377,21 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           previewPngBase64: sim.previewPngBase64,
         });
         const workbenchUrl = `/pcb-layout?session=${encodeURIComponent(sim.session)}&proposal=${encodeURIComponent(proposal.id)}`;
+        const afterGeom = projectAnchorRelativeGeometry(sim.scene, sim.afterReview);
+        const touchedRefs = new Set(editRefs(sim.edit));
+        const updated_parts_geometry = afterGeom
+          ? sim.afterReview.moves
+              .filter((m) => touchedRefs.has(m.ref))
+              .map((m) => {
+                const g = afterGeom.moves_by_ref.get(m.ref);
+                return {
+                  ref: m.ref,
+                  rotation: m.rotation,
+                  mm: Math.round(m.mm * 100) / 100,
+                  ...(g ? { center_mm: g.center_mm, size_mm: g.size_mm, bounds_mm: g.bounds_mm } : {}),
+                };
+              })
+          : [];
         sendJson(200, {
           ok: true,
           proposal_id: proposal.id,
@@ -1349,6 +1403,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           workbench_url: workbenchUrl,
           edit: sim.edit,
           edits,
+          updated_parts_geometry,
           summary,
           warning: sim.warning ?? null,
           metrics_diff: cumulativeMetricsDiff,
@@ -1359,7 +1414,30 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           note: '本操作仅在沙盒内模拟并推送至工作台待审队列，未向嘉立创画布写入任何修改；可继续传入 chain_from_proposal_id 串联下一步，或传 proposal_id 给 eda_pcb_preview_copper 核验补引线。',
         });
       } catch (e) {
-        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+        if (e instanceof SnapCollisionError) {
+          sendJson(400, {
+            ok: false,
+            collision: true,
+            status: 'collision_rejected',
+            error: e.message,
+            failed_step: e.diagnosis?.failedStep ?? null,
+            part_geometry: e.diagnosis?.partGeometry ?? null,
+            blockers: e.diagnosis?.blockers ?? [],
+            nearest_free_offsets_mm: e.diagnosis?.nearestFreeOffsets ?? [],
+            note:
+              e.diagnosis?.nearestFreeOffsets.length
+                ? '沙盒碰撞拒收（未生成候选）。请直接从 nearest_free_offsets_mm 中选用合法 (rightMm, upMm) 偏移，或先用 swap / batch 移开 blockers 中的相邻器件，不要盲猜坐标。'
+                : '沙盒碰撞拒收（附近 6mm 无直达空位）。请优先尝试 swap 互换，或先移开 blockers 中的邻件再腾出空间。',
+          });
+          return;
+        }
+        const msg = e instanceof Error ? e.message : String(e);
+        const latestTicket = /已过期|不存在|失效/.test(msg) ? pcbLayout.getLatestTicketForSession() : null;
+        sendJson(400, {
+          ok: false,
+          error: msg,
+          ...(latestTicket ? { latest_ticket: latestTicket } : {}),
+        });
       }
       return;
     }
@@ -1378,7 +1456,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
           return;
         }
-        let preview: {
+        const targetProposal = proposalId ? chatProposals.get(proposalId) : null;
+        if (proposalId && (!targetProposal || targetProposal.ticket !== ticket)) {
+          sendJson(400, { ok: false, error: 'proposal_id 无效、已过期或不属于当前 ticket' });
+          return;
+        }
+        const planOverride =
+          targetProposal && targetProposal.planSnapshot
+            ? (targetProposal.planSnapshot as Parameters<typeof pcbLayout.previewCopperForPlan>[1])
+            : undefined;
+        const preview = (await pcbLayout.previewCopperForPlan(ticket, planOverride, choice)) as {
           segments: Array<{ id: string; net: string; status: string; widthMm?: number; reason?: string }>;
           exits: number;
           unresolvedExits: number;
@@ -1386,24 +1473,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           padMm: number;
           trackMm: number;
           edgeMm: number;
+          effectiveChoice?: 'best' | 'translation' | 'before';
         };
-        const targetProposal = proposalId ? chatProposals.get(proposalId) : null;
-        if (proposalId) {
-          if (!targetProposal || targetProposal.ticket !== ticket || !targetProposal.planSnapshot) {
-            sendJson(400, { ok: false, error: 'proposal_id 无效、已过期或不属于当前 ticket' });
-            return;
-          }
-          preview = (await pcbLayout.previewCopperForPlan(
-            ticket,
-            targetProposal.planSnapshot as Parameters<typeof pcbLayout.previewCopperForPlan>[1],
-          )) as typeof preview;
-        } else {
-          preview = (await pcbLayout({
-            action: 'copper',
-            ticket,
-            choice,
-          })) as typeof preview;
-        }
         const proposed = preview.segments.filter((s) => s.status === 'proposed');
         const unsupported = preview.segments.filter((s) => s.status === 'unsupported');
         const proposedNets = [...new Set(proposed.map((s) => s.net))];
@@ -1421,7 +1492,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         sendJson(200, {
           ok: true,
           ticket,
-          choice,
+          choice: preview.effectiveChoice ?? choice,
           proposal_id: targetProposal?.id ?? null,
           read_only: true,
           rules_mm: {
@@ -1441,7 +1512,20 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             : '仅做 M4b 只读同层可核验铜线预估，未向画布写入铜线。',
         });
       } catch (e) {
-        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+        const msg = e instanceof Error ? e.message : String(e);
+        const latestTicket = /过期|失效|不存在|重新读取/.test(msg)
+          ? pcbLayout.getLatestTicketForSession()
+          : null;
+        sendJson(400, {
+          ok: false,
+          error: msg,
+          ...(latestTicket
+            ? {
+                latest_ticket: latestTicket,
+                hint: '当前工作台已有更新后的 live ticket，可调用 eda_pcb_inspect_selection({ ticket: latest_ticket }) 同步后继续。',
+              }
+            : {}),
+        });
       }
       return;
     }

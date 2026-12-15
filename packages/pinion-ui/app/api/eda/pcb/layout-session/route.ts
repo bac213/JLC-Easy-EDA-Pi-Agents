@@ -65,10 +65,10 @@ function buildMultiStepMissionPrompt(args: {
     degText,
     "",
     "### 请严格按以下多步流程执行（零静默写板，每步结果均会自动同步到工作台待审队列）",
-    `1. **深度体检**：先调用 \`eda_pcb_inspect_selection({ ticket: "${args.ticket}", session: "${args.edaSession}" })\` 查看当前局部渲染图、网络权重与降质详情；如需核对反降质规范，调用 \`search_design_lessons({ stage: "pcb" })\`。`,
-    `2. **多步串联沙盒精修**：如存在时钟/关键外引受阻、退耦内外序挤反、反焊盘折返、对称通道断裂或飞线交叉，按优先级多步调用 \`eda_pcb_trial_edit\`：`,
-    `   - 第 1 步传 \`ticket: "${args.ticket}"\`；`,
-    `   - 后续每一步务必传入上一步返回的 \`chain_from_proposal_id\`，把多步优化串成一条完整链路（每步都可以看图复核效果，不满意则换方案从前一个更优节点分叉）；`,
+    `1. **深度体检与读坐标**：先调用 \`eda_pcb_inspect_selection({ ticket: "${args.ticket}", session: "${args.edaSession}" })\` 查看局部渲染图、精确主件相对坐标（\`center_mm / size_mm / bounds_mm / nearby_obstacles\`）与降质详情；如需核对反降质规范，调用 \`search_design_lessons({ stage: "pcb" })\`。`,
+    `2. **多步串联沙盒精修（严禁盲猜位移）**：依据 \`center_mm\` 与 \`nearby_obstacles\` 计算安全位移或使用 \`swap / rotate\`，按优先级多步调用 \`eda_pcb_trial_edit\`：`,
+    `   - 第 1 步传 \`ticket: "${args.ticket}"\`；后续每一步务必传入上一步返回的 \`chain_from_proposal_id\` 串成完整链路；`,
+    `   - 若遇 \`collision_rejected\`，请直接从 \`nearest_free_offsets_mm\` 中选用已验证无碰撞的 \`(rightMm, upMm)\` 或先移开 \`blockers\`，切勿反复盲试碰撞坐标；`,
     `   - 如识别到连接器/返修装配留空或关键保护出口，顺手用 \`eda_pcb_constraints\` 持久化。`,
     `3. **M4b 同层补引线核验（必须执行）**：`,
     `   - 对最终定型的多步候选调用 \`eda_pcb_preview_copper({ ticket: "${args.ticket}", proposal_id: "<最终proposal_id>" })\`（若未做摆件调整则直接传 \`ticket\` 核验原案）；`,
@@ -196,7 +196,7 @@ export async function POST(req: Request) {
   let ctx: TicketContextPayload;
   try {
     const res = await fetch(
-      daemonUrl(`/api/eda/pcb/ticket-context?ticket=${encodeURIComponent(ticket)}`),
+      daemonUrl(`/api/eda/pcb/ticket-context?ticket=${encodeURIComponent(ticket)}&renew=1`),
       { cache: "no-store", signal: AbortSignal.timeout(10_000), redirect: "error" },
     );
     ctx = (await res.json()) as TicketContextPayload;

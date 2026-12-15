@@ -12,11 +12,11 @@
      - **对称/差分通道断裂（`pair_channel_broken`）**：成对支路被拆分错位或交叉；
      - **反焊盘折返绕行（`local_route_unresolved`）**：两脚阻容焊盘背对主件导致 U 型穿腹折返，优先用 `rotate 180` 修正；
      - **装配留空被吞噬**：连接器插口、返修高件周边没有用 `eda_pcb_constraints` 登记 `assembly_clearances`。
-3. **标准工作流（多步串联沙盒精修 → M4b 同层补引线核验 → 压缩交接）**：
-   - ① `eda_pcb_inspect_selection`：看清当前局部图、信号权重、降质告警与 live `ticket`（若由工作台自动派发并给出了 live `ticket`，**务必传入 `ticket` 复用**，切勿破坏工作台当前预览）。
-   - ② `eda_pcb_trial_edit`（支持多步串联）：针对识别出的降质，逐步试算 `move / rotate / swap / batch`；第 2 步起传入上一步的 `chain_from_proposal_id` 把多步优化串成一条完整链路（每步均可看新图复核，不满意则从更优节点分叉；候选会自动同步到 `/pcb-layout` 待审栏，绝不打断人工拖拽）。
+3. **标准工作流（读坐标体检 → 多步串联沙盒精修 → M4b 同层补引线核验 → 压缩交接）**：
+   - ① `eda_pcb_inspect_selection`：看清当前局部图、信号权重、降质告警、live `ticket`，以及**精确的主件相对坐标**（`coord_convention`：`+rightMm = +x`、`+upMm = +y`、`anchor.bounds_mm`、`moves[].center_mm/size_mm/bounds_mm`、`nearby_obstacles`）。若由工作台自动派发并给出了 live `ticket`，**务必传入 `ticket` 复用**，切勿破坏工作台当前预览。
+   - ② `eda_pcb_trial_edit`（支持多步串联，**先算坐标再动手，严禁盲猜位移**）：针对识别出的降质，根据 `center_mm/bounds_mm/nearby_obstacles` 计算净空位移或旋转；第 2 步起传入上一步的 `chain_from_proposal_id` 把多步优化串成一条完整链路。如果沙盒返回 `status: "collision_rejected"`，**直接从 `nearest_free_offsets_mm` 中选用已验证无碰撞的 `(rightMm, upMm)` 偏移**，或先用 `swap` / `batch` 移开 `blockers` 中的相邻器件，绝不要反复盲试相撞坐标！
    - ③ `eda_pcb_constraints`：把已确认的锁定位号、四边装配留空 `[上,右,下,左]` mm 与受保护出口持久化到 `.eda-agent/pcb-constraints.yaml`，与工作台双向同步。
-   - ④ `eda_pcb_preview_copper`（摆件后必做补引线核验）：传入 `ticket` 与最终的 `proposal_id`，直接在多步精修后的最新位姿上做 M4b 只读同层可核验补线检查；若发现 `unsupported_count > 0` 或关键出口受阻，可再串联 1~2 步 `eda_pcb_trial_edit` 疏通并复检补引线，让工程师在工作台一键「采纳全部步骤并补引线」。
+   - ④ `eda_pcb_preview_copper`（摆件后必做补引线核验）：传入 `ticket` 与最终的 `proposal_id`（若仅核验原案，直接传 `{ ticket }` 或 `inspect` 的 `proposal_id` 均可），直接在多步精修后的最新位姿上做 M4b 只读同层可核验补线检查；若发现 `unsupported_count > 0` 或关键出口受阻，可再串联 1~2 步 `eda_pcb_trial_edit` 疏通并复检补引线，让工程师在工作台一键「采纳全部步骤并补引线」。若报错提示 `latest_ticket`，立即用 `eda_pcb_inspect_selection({ ticket: latest_ticket })` 同步最新票据。
    - ⑤ `eda_pcb_export_module_digest`：局部模块经人工确认定型后，把成果压缩为 30–60 行的 `.eda-agent/pcb-modules/<module_id>.yaml`（占区包络 + 外引出口坐标/方向/优先级），交棒给 Stage 4（`pcb_floorplan`）连通跨模组干线。
 
 【严格红线】

@@ -4,7 +4,15 @@ import { projectBriefForAnchor, resolveVerifiedDecouplingForScene } from './brie
 import { resolveAssemblyForScene } from './localStageService.js';
 import { localImage } from './piLayoutAgent.js';
 import { assemblyZone, rotateEdges } from './assembly.js';
-import { editRefs, inspectEdit, readEdit, snapEdit, type Edit } from './placementEdit.js';
+import {
+  diagnoseSnapCollision,
+  editRefs,
+  inspectEdit,
+  readEdit,
+  snapEdit,
+  type Edit,
+  type SnapCollisionDiagnosis,
+} from './placementEdit.js';
 import { anchorExit, measure } from './placementQuality.js';
 import { routeGuides } from './routeGuides.js';
 import { previewCopper } from './copperPreview.js';
@@ -37,6 +45,16 @@ type Ticket = { session: string; target: Scene['target']; stamp: string; expires
   advice?:PriorityAdvice; before?:Proposal; copper?: CopperSnapshot;
   discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>; groupChanges:Map<string,string[]>; previous?:Proposal;
     root:Prepared;history:History;fromBefore:boolean} };
+
+export class SnapCollisionError extends Error {
+  readonly collision = true;
+  readonly diagnosis: SnapCollisionDiagnosis | null;
+  constructor(message: string, diagnosis: SnapCollisionDiagnosis | null) {
+    super(message);
+    this.name = 'SnapCollisionError';
+    this.diagnosis = diagnosis;
+  }
+}
 
 export function flattenProposedCopper(
   segments: ReadonlyArray<{
@@ -301,6 +319,7 @@ export function createPcbLayout(
     if(action==='copper') {
       keys('ticket','choice');
       requireState(typeof ticket==='string','请选择当前预览');
+      for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
       const current=pending.get(ticket),cache=current?.discovery;
       requireState(current && cache,'补线预览已过期或需重新读取选区');
       const plan=body.choice==='best'?current.plan:body.choice==='translation'?current.translation:
@@ -659,6 +678,28 @@ export function createPcbLayout(
     }
   }
 
+  function renewTicket(ticket: string): boolean {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    if (!current) return false;
+    current.expires = renew(current.expires);
+    return true;
+  }
+
+  function getLatestTicketForSession(session?: string): string | null {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    let bestId: string | null = null;
+    let bestExpires = -1;
+    for (const [id, t] of pending) {
+      if (session && t.session !== session) continue;
+      if (t.expires > bestExpires) {
+        bestExpires = t.expires;
+        bestId = id;
+      }
+    }
+    return bestId;
+  }
+
   async function simulateTicketEdit(
     ticket: string,
     rawEdit: unknown,
@@ -669,6 +710,7 @@ export function createPcbLayout(
     const current = pending.get(ticket);
     const cache = current?.discovery;
     requireState(current && cache?.root.scope, '预览票据已过期或不支持试排，请先调用 eda_pcb_inspect_selection');
+    current.expires = renew(current.expires);
     const rawParsed = readEdit(rawEdit);
     if (
       rawParsed.kind !== 'move' &&
@@ -686,7 +728,18 @@ export function createPcbLayout(
     const ticketBaselineReview =
       history.length || prior === 'before' ? inspect(ticketBasePlan) : drawing(scene, ticketBasePlan, root);
     const beforeReview = basePlanOverride ? inspect(basePlanOverride) : ticketBaselineReview;
-    const nextPlan = snapEdit(scene, stepBasePlan, toggled, edit);
+    let nextPlan: Proposal;
+    try {
+      nextPlan = snapEdit(scene, stepBasePlan, toggled, edit);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isGeometricReject = /冲突|可用位置|板框|间距|吸附回原位|已在最近的网格位置/.test(msg);
+      if (isGeometricReject) {
+        const diagnosis = diagnoseSnapCollision(scene, stepBasePlan, toggled, edit);
+        throw new SnapCollisionError(msg, diagnosis);
+      }
+      throw err;
+    }
     const afterReview = inspect(nextPlan);
     const warning = compareTrial(beforeReview, afterReview);
     const brief = resolveBrief?.(scene) ?? null;
@@ -709,12 +762,30 @@ export function createPcbLayout(
     };
   }
 
-  async function previewCopperForPlan(ticket: string, planOverride?: Proposal) {
+  async function previewCopperForPlan(
+    ticket: string,
+    planOverride?: Proposal,
+    choice: 'best' | 'translation' | 'before' = 'best',
+  ) {
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     const current = pending.get(ticket);
     const cache = current?.discovery;
     requireState(current && cache, '补线预览已过期或需重新读取选区');
-    const plan = planOverride ?? current.plan;
+    current.expires = renew(current.expires);
+    const resolvedChoice: 'best' | 'translation' | 'before' = planOverride
+      ? 'best'
+      : choice === 'translation' && current.translation
+        ? 'translation'
+        : choice === 'before' && !cache.history.length && current.before
+          ? 'before'
+          : 'best';
+    const plan =
+      planOverride ??
+      (resolvedChoice === 'translation'
+        ? current.translation!
+        : resolvedChoice === 'before'
+          ? current.before!
+          : current.plan);
     requireState(plan.moves.length, '没有对应的拟放方案');
     const valid = () =>
       requireState(pending.get(ticket) === current && Date.now() < current.expires, '预览已变化，补线结果失效');
@@ -728,15 +799,22 @@ export function createPcbLayout(
     });
     valid();
     requireState(evidence?.stamp === current.stamp, '画布或选区变化，补线预览已失效');
-    const { scene, root } = cache;
-    const guides = planOverride ? inspectEdit(scene, plan, root.priorities, root.feeds) : root;
+    const { scene, root, history } = cache;
+    const guides =
+      planOverride || history.length || resolvedChoice === 'before'
+        ? inspectEdit(scene, plan, root.priorities, root.feeds)
+        : resolvedChoice === 'translation'
+          ? undefined
+          : root;
     const preview = previewCopper(scene, plan, drawing(scene, plan, guides), evidence);
     valid();
-    return preview;
+    return { ...preview, effectiveChoice: resolvedChoice };
   }
 
   return Object.assign(handler, {
     getTicketContext,
+    renewTicket,
+    getLatestTicketForSession,
     simulateTicketEdit,
     previewCopperForPlan,
     renderTicketPreviewPng,

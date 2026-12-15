@@ -19,13 +19,14 @@ const {
   extractReviewMetrics,
   listPcbModuleDigests,
   parseCapacitancePf,
+  projectAnchorRelativeGeometry,
   removePcbConstraints,
   resolveAssemblyForScene,
   savePcbModuleDigest,
   upsertPcbConstraints,
 } = await use('localStageService');
 const { readPcbConstraints } = await use('briefStore');
-const { createPcbLayout } = await use('layoutService');
+const { createPcbLayout, SnapCollisionError } = await use('layoutService');
 
 function tempWorkspace() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'eda-pcb-s2-'));
@@ -149,9 +150,43 @@ test('persistent pcb-constraints hydrate assembly/locks/pin overrides into layou
     assert.ok(diff.badges.length >= 1);
     assert.deepEqual(cliCalls, ['read']);
 
-    // Build and persist Stage 3 -> Stage 4 compressed module digest
     const ctx = layout.getTicketContext(preview.ticket);
     assert.ok(ctx);
+
+    // Verify anchor-relative geometry projection & collision diagnosis free-slot hints
+    const geom = projectAnchorRelativeGeometry(ctx.scene, ctx.review);
+    assert.ok(geom);
+    assert.equal(geom.anchor_bounds_mm.length, 4);
+    const c2Geom = geom.moves_by_ref.get('C2');
+    assert.ok(c2Geom && c2Geom.center_mm.length === 2 && c2Geom.size_mm.length === 2);
+
+    // Move C2 straight onto U1 anchor center to force a collision -> must yield SnapCollisionError with valid free-slot hints
+    let caught = null;
+    try {
+      await layout.simulateTicketEdit(preview.ticket, {
+        kind: 'move',
+        ref: 'C2',
+        rightMm: -c2Geom.center_mm[0],
+        upMm: -c2Geom.center_mm[1],
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof SnapCollisionError, 'expected SnapCollisionError on anchor overlap');
+    assert.ok(caught.diagnosis?.nearestFreeOffsets?.length > 0, 'expected nearestFreeOffsets suggestions');
+    // Applying the suggested nearest free offset must succeed immediately on the 1st try!
+    const suggestion = caught.diagnosis.nearestFreeOffsets[0];
+    const recovered = await layout.simulateTicketEdit(preview.ticket, {
+      kind: 'move',
+      ref: 'C2',
+      rightMm: suggestion.rightMm,
+      upMm: suggestion.upMm,
+    });
+    assert.equal(recovered.anchorRef, 'U1');
+    assert.equal(layout.renewTicket(preview.ticket), true);
+    assert.equal(layout.getLatestTicketForSession('s1'), preview.ticket);
+
+    // Build and persist Stage 3 -> Stage 4 compressed module digest
     const digest = buildModuleDigestFromReview({
       moduleId: 'audio_codec',
       anchorLayer: ctx.anchorLayer,

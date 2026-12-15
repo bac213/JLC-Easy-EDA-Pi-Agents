@@ -149,6 +149,204 @@ export function snapEdit(scene:Scene,plan:Proposal,toggled:string[],edit:Edit):P
   return next;
 }
 
+export interface SnapCollisionDiagnosis {
+  failedStep: Single;
+  partGeometry?: {
+    ref: string;
+    center_mm: [number, number];
+    size_mm: [number, number];
+    bounds_mm: [number, number, number, number];
+    rotation: number;
+  };
+  blockers: Array<{
+    ref: string;
+    center_mm: [number, number];
+    bounds_mm: [number, number, number, number];
+  }>;
+  nearestFreeOffsets: Array<{
+    rightMm: number;
+    upMm: number;
+    turn?: Turn;
+    distMm: number;
+    direction: string;
+  }>;
+}
+
+/**
+ * Pure read-only collision diagnostic: when `snapEdit` rejects a move/rotate/swap/batch,
+ * pinpoints the exact failing sub-step, reports anchor-relative geometry of the part and
+ * blocking neighbors, and probes up to `maxRadiusMm` for guaranteed-clear `(rightMm, upMm)`
+ * slots so multi-step PCB agents never blind-guess offsets.
+ */
+export function diagnoseSnapCollision(
+  scene: Scene,
+  plan: Proposal,
+  toggled: string[],
+  edit: Edit,
+  maxRadiusMm = 6,
+): SnapCollisionDiagnosis | null {
+  const bodies = new Map(scene.parts.map((c) => [c.id, c]));
+  const anchor = bodies.get(plan.anchor);
+  if (!anchor) return null;
+
+  let activePlan = plan;
+  let failedStep: Single;
+  if (edit.kind === 'batch') {
+    let found: Single | undefined;
+    for (const step of edit.edits) {
+      try {
+        activePlan = snapEdit(scene, activePlan, toggled, step);
+      } catch {
+        found = step;
+        break;
+      }
+    }
+    if (!found) return null;
+    failedStep = found;
+  } else {
+    failedStep = edit;
+  }
+
+  const targetMove = activePlan.moves.find((m) => m.ref === failedStep.ref);
+  if (!targetMove) return { failedStep, blockers: [], nearestFreeOffsets: [] };
+  const body = bodies.get(targetMove.id);
+  if (!body) return { failedStep, blockers: [], nearestFreeOffsets: [] };
+
+  const mm = (nm: number) => Math.round((nm / 1e6) * 100) / 100;
+  const relBox = (b: { minXNm: number; minYNm: number; maxXNm: number; maxYNm: number }): [number, number, number, number] => [
+    mm(b.minXNm - anchor.xNm),
+    mm(b.minYNm - anchor.yNm),
+    mm(b.maxXNm - anchor.xNm),
+    mm(b.maxYNm - anchor.yNm),
+  ];
+
+  const currentPose = pose(body, targetMove);
+  const partGeometry = {
+    ref: currentPose.ref,
+    center_mm: [mm(currentPose.xNm - anchor.xNm), mm(currentPose.yNm - anchor.yNm)] as [number, number],
+    size_mm: [
+      mm(currentPose.bounds.maxXNm - currentPose.bounds.minXNm),
+      mm(currentPose.bounds.maxYNm - currentPose.bounds.minYNm),
+    ] as [number, number],
+    bounds_mm: relBox(currentPose.bounds),
+    rotation: currentPose.rotation,
+  };
+
+  const rotate = failedStep.turn;
+  const turn = (((targetMove.turn ?? 0) + (rotate ?? 0)) % 360 || undefined) as Turn | undefined;
+  const canRotate = !rotate || canTurn(body) || canTurnCap(body);
+  if (!canRotate) {
+    return { failedStep, partGeometry, blockers: [], nearestFreeOffsets: [] };
+  }
+
+  const usable = expand(scene.board, -EDGE);
+  const peerMove = failedStep.kind === 'swap' ? activePlan.moves.find((m) => m.ref === failedStep.peer) : undefined;
+  const fixed = scene.parts.map((v) => ({
+    ref: v.ref,
+    box: v === anchor ? placementBox(scene, v) : v.bounds,
+  }));
+  for (const m of activePlan.moves) {
+    if (m === targetMove || m === peerMove) continue;
+    fixed.push({ ref: m.ref, box: placementBox(scene, pose(bodies.get(m.id)!, m)) });
+  }
+
+  const turnedPose = pose(body, { ...targetMove, turn });
+  const reqX = failedStep.kind === 'move' ? Math.round(failedStep.rightMm * 1e6) : 0;
+  const reqY = failedStep.kind === 'move' ? Math.round(failedStep.upMm * 1e6) : 0;
+  const envelope = placementBox(scene, turnedPose);
+  const dropBox = translate(envelope, reqX, reqY);
+  const searchRadiusNm = Math.round(maxRadiusMm * 1e6);
+  const searchWindow = expand(translate(envelope, 0, 0), searchRadiusNm + Math.hypot(reqX, reqY));
+  const localFixed = fixed.filter((v) => !clear(v.box, searchWindow, GAP));
+  const localCopper = scene.obstacles.filter((o) => !clear(o.bounds, searchWindow, GAP));
+
+  const seenBlocker = new Set<string>();
+  const blockers: SnapCollisionDiagnosis['blockers'] = [];
+  for (const v of localFixed) {
+    if (!clear(v.box, dropBox, GAP) && !seenBlocker.has(v.ref)) {
+      seenBlocker.add(v.ref);
+      blockers.push({
+        ref: v.ref || '其他器件',
+        center_mm: [
+          mm((v.box.minXNm + v.box.maxXNm) / 2 - anchor.xNm),
+          mm((v.box.minYNm + v.box.maxYNm) / 2 - anchor.yNm),
+        ],
+        bounds_mm: relBox(v.box),
+      });
+    }
+  }
+
+  // Probe coarse 0.25mm grid around current pose up to maxRadiusMm for guaranteed-clear slots.
+  const stepNm = Math.max(GRID, 250_000);
+  const maxSteps = Math.ceil(searchRadiusNm / stepNm);
+  const candidates: Array<{ rightMm: number; upMm: number; distFromReq: number; distFromCur: number; dir: string }> = [];
+  for (let ix = -maxSteps; ix <= maxSteps; ix++) {
+    const dx = ix * stepNm;
+    for (let iy = -maxSteps; iy <= maxSteps; iy++) {
+      const dy = iy * stepNm;
+      if (dx === 0 && dy === 0 && !rotate) continue;
+      if (dx * dx + dy * dy > searchRadiusNm * searchRadiusNm) continue;
+      const bounds = translate(envelope, dx, dy);
+      const solid = translate(turnedPose.bounds, dx, dy);
+      if (!contains(usable, solid)) continue;
+      if (localFixed.some((v) => !clear(v.box, bounds, GAP))) continue;
+      if (localCopper.some((o) => !clear(o.bounds, solid, GAP))) continue;
+      const dir =
+        Math.abs(dx) >= Math.abs(dy)
+          ? dx >= 0
+            ? 'right(+x)'
+            : 'left(-x)'
+          : dy >= 0
+            ? 'up(+y)'
+            : 'down(-y)';
+      candidates.push({
+        rightMm: mm(dx),
+        upMm: mm(dy),
+        distFromReq: Math.hypot(dx - reqX, dy - reqY) / 1e6,
+        distFromCur: Math.hypot(dx, dy) / 1e6,
+        dir,
+      });
+    }
+  }
+  candidates.sort((a, b) => a.distFromReq - b.distFromReq || a.distFromCur - b.distFromCur);
+
+  // Pick up to 4 diverse collision-free suggestions (best per cardinal quadrant first).
+  const picked: SnapCollisionDiagnosis['nearestFreeOffsets'] = [];
+  const usedDir = new Set<string>();
+  for (const c of candidates) {
+    if (picked.length >= 4) break;
+    if (usedDir.has(c.dir) && picked.length < 3) continue;
+    usedDir.add(c.dir);
+    picked.push({
+      rightMm: c.rightMm,
+      upMm: c.upMm,
+      ...(rotate ? { turn: rotate } : {}),
+      distMm: Math.round(c.distFromCur * 100) / 100,
+      direction: c.dir,
+    });
+  }
+  if (picked.length < 4) {
+    for (const c of candidates) {
+      if (picked.length >= 4) break;
+      if (picked.some((p) => p.rightMm === c.rightMm && p.upMm === c.upMm)) continue;
+      picked.push({
+        rightMm: c.rightMm,
+        upMm: c.upMm,
+        ...(rotate ? { turn: rotate } : {}),
+        distMm: Math.round(c.distFromCur * 100) / 100,
+        direction: c.dir,
+      });
+    }
+  }
+
+  return {
+    failedStep,
+    partGeometry,
+    blockers: blockers.slice(0, 6),
+    nearestFreeOffsets: picked,
+  };
+}
+
 // Re-evaluate the routes and priorities for this exact placement. Never run
 // a repair pass here: it might move parts the operator deliberately left alone.
 export function inspectEdit(scene:Scene,plan:Proposal,notes:PriorityNote[],feeds:FeedReview[]) {
