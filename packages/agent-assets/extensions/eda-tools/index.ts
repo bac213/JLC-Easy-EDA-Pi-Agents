@@ -2783,6 +2783,35 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
+  // 8.7 Stage 5 PCB Final Review & Full-Board Audit Tool (pcb_review & general — strictly read-only + report output)
+  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_full_audit",
+      label: "执行全板 DRC/DFM、跨 SCH/PCB 与信号完整性终审体检（Stage 5）",
+      description:
+        "Stage 5 PCB 终审专用全板体检工具：交叉核验 `.eda-agent/pcb-brief.yaml`、`.eda-agent/pcb-floorplan.yaml`、全部 `.eda-agent/pcb-modules/*.yaml` 压缩摘要、`.eda-agent/pcb-trunk-summary.yaml`、`.eda-agent/pcb-constraints.yaml`、实板几何间距/装配留空/丝印压焊盘及可选嘉立创官方 PCB DRC，自动输出签收结论（pass / needs_fix）、结构化可回派整改队列并落盘 `.eda-agent/pcb-review-report.md`。",
+      parameters: Type.Object({
+        session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+        include_pcb: Type.Optional(Type.Boolean({ description: "是否实时采集 PCB 几何做板边/间距/装配/丝印核查，默认 true" })),
+        include_official_drc: Type.Optional(Type.Boolean({ description: "是否顺带调用嘉立创官方 PCB DRC，默认 true" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/full-audit",
+          {
+            cwd: ctx.cwd,
+            session: params.session,
+            include_pcb: params.include_pcb ?? true,
+            include_official_drc: params.include_official_drc ?? true,
+          },
+          45000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   // Dynamically sync optional vision / OCR tools against tools-config.json before each turn
   // so disabled tools are completely hidden from the model and toggling in Settings takes effect live.
   pi.on("before_agent_start", () => {

@@ -26,6 +26,8 @@ import {
   readPcbFloorplan,
   savePcbFloorplan,
 } from './pcb/floorplanService.js';
+import { runPcbFullAudit, type OfficialDrcInput } from './pcb/reviewAuditService.js';
+import { getRustCoreStatus } from './pcb/rustCoreBridge.js';
 import {
   buildModuleDigestFromReview,
   createChatProposalStore,
@@ -1635,6 +1637,74 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/full-audit' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return;
+        }
+        let scene = null;
+        if (body.include_pcb !== false) {
+          const requestedSession =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          try {
+            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            scene = snap.scene;
+          } catch {
+            /* offline contract audit still works without live PCB */
+          }
+        }
+        let officialDrc: OfficialDrcInput | null = null;
+        if (body.include_official_drc !== false && bridge.getContext().connected) {
+          try {
+            const rawDrc = await bridge.callEda('pcb_Drc.check', [false, false, true], 25000);
+            if (typeof rawDrc === 'boolean') {
+              officialDrc = {
+                passed: rawDrc,
+                errorCount: rawDrc ? 0 : 1,
+                summary: rawDrc ? '嘉立创官方 PCB DRC 通过' : '嘉立创官方 PCB DRC 检出违规，请在客户端 DRC 面板查看明细',
+              };
+            } else if (Array.isArray(rawDrc)) {
+              const errors = rawDrc.filter(
+                (item) =>
+                  item &&
+                  typeof item === 'object' &&
+                  String((item as Record<string, unknown>).type ?? 'error').toLowerCase() !== 'warning',
+              );
+              const warnings = rawDrc.length - errors.length;
+              officialDrc = {
+                passed: errors.length === 0,
+                errorCount: errors.length,
+                warningCount: warnings,
+                summary: `官方 PCB DRC：${errors.length} 错误 / ${warnings} 警告`,
+              };
+            }
+          } catch {
+            /* best-effort official PCB DRC */
+          }
+        }
+        const report = runPcbFullAudit({
+          workspaceDir: cwd,
+          scene,
+          officialDrc,
+        });
+        sendJson(200, { ok: true, ...report });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/rust-core/status' && req.method === 'GET') {
+      sendJson(200, { ok: true, ...getRustCoreStatus() });
       return;
     }
 

@@ -25,6 +25,7 @@ const PCB_CARD_TOOLS = new Set([
   "eda_pcb_save_floorplan",
   "eda_pcb_load_module_digests",
   "eda_pcb_trunk_route_preview",
+  "eda_pcb_full_audit",
 ]);
 
 export function isPcbToolName(name: string): boolean {
@@ -89,6 +90,10 @@ interface ParsedPcbPayload {
   planned_count?: number;
   blocked_count?: number;
   total_vias?: number;
+  verdict?: "pass" | "needs_fix";
+  counts?: { blocker?: number; warn?: number; info?: number };
+  findings?: Array<{ severity?: "blocker" | "warn" | "info"; title?: string; detail?: string }>;
+  dispatch_queue?: Array<{ target_role?: string; target_module?: string; blocker_count?: number; warn_count?: number }>;
 }
 
 function tryParseJson(text: string): ParsedPcbPayload | null {
@@ -120,7 +125,14 @@ export function PcbChatToolCard({
   if (!data) return null;
 
   const anchorRef = data.anchor_ref ?? data.anchor?.ref ?? "";
-  const degradations = data.degradations_after ?? data.degradations ?? data.issues ?? [];
+  const auditFindings: DegradationView[] = (data.findings ?? [])
+    .filter((f) => f.severity === "blocker" || f.severity === "warn")
+    .map((f) => ({
+      severity: f.severity === "blocker" ? "blocker" : "warn",
+      summary: [f.title, f.detail].filter(Boolean).join("："),
+    }));
+  const degradations =
+    data.degradations_after ?? data.degradations ?? data.issues ?? auditFindings;
   const blockers = degradations.filter((d) => d.severity === "blocker");
   const warns = degradations.filter((d) => d.severity !== "blocker");
   const diffBadges = data.metrics_diff?.badges ?? [];
@@ -153,6 +165,15 @@ export function PcbChatToolCard({
       case "eda_pcb_load_module_digests":
       case "eda_pcb_trunk_route_preview":
         return { label: "Stage 4 · 跨模组干线", cls: "border-success/35 bg-success/12 text-success", icon: Route };
+      case "eda_pcb_full_audit":
+        return {
+          label: data.verdict === "pass" ? "Stage 5 · 终审通过" : "Stage 5 · 终审整改单",
+          cls:
+            data.verdict === "pass"
+              ? "border-success/35 bg-success/12 text-success"
+              : "border-warning/35 bg-warning/12 text-warning",
+          icon: CheckCircle2,
+        };
       default:
         return { label: "Stage 1 · PCB 交接", cls: "border-info/35 bg-info/12 text-info", icon: CircuitBoard };
     }
@@ -196,6 +217,9 @@ export function PcbChatToolCard({
     }
     if (toolName === "eda_pcb_trunk_route_preview") {
       return `跨模组干线已规划 ${data.planned_count ?? 0} 条 · 受阻 ${data.blocked_count ?? 0} 条 · 建议过孔 ${data.total_vias ?? 0} 个`;
+    }
+    if (toolName === "eda_pcb_full_audit") {
+      return `终审结论：${data.verdict === "pass" ? "PASS" : "NEEDS FIX"} · 阻断 ${data.counts?.blocker ?? 0} · 警告 ${data.counts?.warn ?? 0} · 回派单 ${data.dispatch_queue?.length ?? 0} 份（已落盘 .eda-agent/pcb-review-report.md）`;
     }
     return "PCB 沙盒分析完成（零画布写入）";
   })();

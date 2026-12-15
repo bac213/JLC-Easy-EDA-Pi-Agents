@@ -83,6 +83,22 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     expect(digestHtml).toContain("Stage 3 → 4 压缩摘要");
     expect(digestHtml).toContain(".eda-agent/pcb-modules/audio_codec.yaml");
     expect(digestHtml).toContain("6 个外引出口");
+
+    const auditHtml = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_full_audit",
+        resultText: JSON.stringify({
+          ok: true,
+          verdict: "needs_fix",
+          counts: { blocker: 2, warn: 1, info: 0 },
+          findings: [{ severity: "blocker", title: "MCLK 干线受阻", detail: "请回派整板调整" }],
+          dispatch_queue: [{ target_role: "pcb_floorplan", blocker_count: 2, warn_count: 0 }],
+        }),
+      }),
+    );
+    expect(auditHtml).toContain("Stage 5 · 终审整改单");
+    expect(auditHtml).toContain("NEEDS FIX");
+    expect(auditHtml).toContain("MCLK 干线受阻");
   });
 
   test("deriveConstraints merges persisted locked refs, assembly clearances, and protected exits", () => {

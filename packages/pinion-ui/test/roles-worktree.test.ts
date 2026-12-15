@@ -90,6 +90,12 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
         expect(toolsArg).not.toContain("eda_pcb_trial_edit");
         expect(toolsArg).not.toContain("eda_pcb_export_module_digest");
       }
+      if (role === "pcb_review") {
+        expect(toolsArg).toContain("eda_pcb_full_audit");
+        expect(toolsArg).toContain("eda_pcb_load_module_digests");
+      } else {
+        expect(toolsArg).not.toContain("eda_pcb_full_audit");
+      }
     }
     // Legacy placeholder role ids map seamlessly onto the official 4 PCB roles
     expect(buildRoleSpawnConfig("pcb_orchestrator", process.cwd(), "s-legacy-1").extraEnv.EDA_AGENT_ROLE).toBe("pcb_floorplan");
