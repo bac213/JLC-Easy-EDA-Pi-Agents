@@ -330,6 +330,8 @@ export class PinionClient {
       copper: (ticket:string, choice:Choice) => this.pcbAction<PcbCopperPreview>({action:"copper",ticket,choice}),
       adjust: (ticket:string, edit:PlacementEdit, stage=false, prior?:"before") =>
         this.pcbAction<Approval>({action:"adjust",ticket,edit,stage,prior}),
+      adoptProposal: (ticket: string, proposalId: string) =>
+        this.pcbAction<Approval>({ action: "adoptProposal", ticket, proposalId }),
       agent: (ticket:string,prior?:"before",locked?:string[]) =>
         this.pcbAction<AgentReport>({action:"agent",ticket,prior,locked}),
       startAgent: (ticket:string,prior?:"before",locked?:string[]) =>

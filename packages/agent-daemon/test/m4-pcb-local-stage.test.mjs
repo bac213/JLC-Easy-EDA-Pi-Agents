@@ -153,38 +153,53 @@ test('persistent pcb-constraints hydrate assembly/locks/pin overrides into layou
     const ctx = layout.getTicketContext(preview.ticket);
     assert.ok(ctx);
 
-    // Verify anchor-relative geometry projection & collision diagnosis free-slot hints
+    // Verify anchor-relative geometry projection & non-Klotski free-staging workflow:
+    // Step 1 intentionally drops C2 onto R1's position (temporary overlap allowed with hints!),
+    // adoptProposalPlan refuses while overlapping, Step 2 moves R1 to a free slot -> 0 overlaps,
+    // and adoptProposalPlan atomically commits the clean final pose into the live ticket!
     const geom = projectAnchorRelativeGeometry(ctx.scene, ctx.review);
     assert.ok(geom);
     assert.equal(geom.anchor_bounds_mm.length, 4);
     const c2Geom = geom.moves_by_ref.get('C2');
-    assert.ok(c2Geom && c2Geom.center_mm.length === 2 && c2Geom.size_mm.length === 2);
+    const r1Geom = geom.moves_by_ref.get('R1');
+    assert.ok(c2Geom && r1Geom);
 
-    // Move C2 straight onto U1 anchor center to force a collision -> must yield SnapCollisionError with valid free-slot hints
-    let caught = null;
-    try {
-      await layout.simulateTicketEdit(preview.ticket, {
-        kind: 'move',
-        ref: 'C2',
-        rightMm: -c2Geom.center_mm[0],
-        upMm: -c2Geom.center_mm[1],
-      });
-    } catch (err) {
-      caught = err;
-    }
-    assert.ok(caught instanceof SnapCollisionError, 'expected SnapCollisionError on anchor overlap');
-    assert.ok(caught.diagnosis?.nearestFreeOffsets?.length > 0, 'expected nearestFreeOffsets suggestions');
-    // Applying the suggested nearest free offset must succeed immediately on the 1st try!
-    const suggestion = caught.diagnosis.nearestFreeOffsets[0];
-    const recovered = await layout.simulateTicketEdit(preview.ticket, {
+    // Step 1: move C2 squarely onto R1's body (temporary movable overlap — zero Klotski error!)
+    const overlapStep = await layout.simulateTicketEdit(preview.ticket, {
       kind: 'move',
       ref: 'C2',
-      rightMm: suggestion.rightMm,
-      upMm: suggestion.upMm,
+      rightMm: r1Geom.center_mm[0] - c2Geom.center_mm[0] + 0.1,
+      upMm: r1Geom.center_mm[1] - c2Geom.center_mm[1],
     });
-    assert.equal(recovered.anchorRef, 'U1');
+    assert.equal(overlapStep.readyToAdopt, false);
+    assert.ok(overlapStep.pendingCollisions.length >= 1, 'expected temporary overlap warning');
+    assert.ok(
+      overlapStep.pendingCollisions.some((c) => c.ref === 'R1' || c.conflicts_with.includes('R1')),
+      'expected R1 listed in pendingCollisions',
+    );
+    // Final adoption gate MUST refuse while temporary overlaps remain
+    assert.throws(() => layout.adoptProposalPlan(preview.ticket, overlapStep.plan, overlapStep.edit), /重叠|间距冲突/);
+
+    // Step 2: chain from Step 1 and move R1 out of the way using its suggested free slot
+    const r1Conflict = overlapStep.pendingCollisions.find((c) => c.ref === 'R1');
+    assert.ok(r1Conflict?.nearest_free_offsets_mm?.length > 0, 'expected nearest_free_offsets_mm for R1');
+    const r1Free = r1Conflict.nearest_free_offsets_mm[0];
+    const cleanStep = await layout.simulateTicketEdit(
+      preview.ticket,
+      { kind: 'move', ref: 'R1', rightMm: r1Free.rightMm, upMm: r1Free.upMm },
+      undefined,
+      overlapStep.plan,
+    );
+    assert.equal(cleanStep.pendingCollisions.length, 0, 'expected 0 overlaps after moving R1');
+    assert.equal(cleanStep.readyToAdopt, true);
+
     assert.equal(layout.renewTicket(preview.ticket), true);
     assert.equal(layout.getLatestTicketForSession('s1'), preview.ticket);
+
+    // Atomic final adoption into the live workbench ticket (one undoable step)
+    const adopted = layout.adoptProposalPlan(preview.ticket, cleanStep.plan, cleanStep.edit);
+    assert.ok(adopted.ticket && adopted.ticket !== preview.ticket);
+    assert.equal(adopted.editDepth, 1);
 
     // Build and persist Stage 3 -> Stage 4 compressed module digest
     const digest = buildModuleDigestFromReview({

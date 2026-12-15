@@ -5,14 +5,18 @@ import { resolveAssemblyForScene } from './localStageService.js';
 import { localImage } from './piLayoutAgent.js';
 import { assemblyZone, rotateEdges } from './assembly.js';
 import {
+  applySandboxEdit,
+  auditPlanClearance,
   diagnoseSnapCollision,
   editRefs,
   inspectEdit,
   readEdit,
   snapEdit,
   type Edit,
+  type PlanClearanceConflict,
   type SnapCollisionDiagnosis,
 } from './placementEdit.js';
+import { placementPolicy } from './peripheralPolicy.js';
 import { anchorExit, measure } from './placementQuality.js';
 import { routeGuides } from './routeGuides.js';
 import { previewCopper } from './copperPreview.js';
@@ -728,18 +732,7 @@ export function createPcbLayout(
     const ticketBaselineReview =
       history.length || prior === 'before' ? inspect(ticketBasePlan) : drawing(scene, ticketBasePlan, root);
     const beforeReview = basePlanOverride ? inspect(basePlanOverride) : ticketBaselineReview;
-    let nextPlan: Proposal;
-    try {
-      nextPlan = snapEdit(scene, stepBasePlan, toggled, edit);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isGeometricReject = /冲突|可用位置|板框|间距|吸附回原位|已在最近的网格位置/.test(msg);
-      if (isGeometricReject) {
-        const diagnosis = diagnoseSnapCollision(scene, stepBasePlan, toggled, edit);
-        throw new SnapCollisionError(msg, diagnosis);
-      }
-      throw err;
-    }
+    const { plan: nextPlan, pendingCollisions } = applySandboxEdit(scene, stepBasePlan, toggled, edit);
     const afterReview = inspect(nextPlan);
     const warning = compareTrial(beforeReview, afterReview);
     const brief = resolveBrief?.(scene) ?? null;
@@ -751,6 +744,8 @@ export function createPcbLayout(
       anchorRef: afterReview.anchor.ref,
       edit,
       plan: nextPlan,
+      pendingCollisions,
+      readyToAdopt: pendingCollisions.length === 0,
       scene,
       ticketBaselineReview,
       beforeReview,
@@ -760,6 +755,61 @@ export function createPcbLayout(
       constraints,
       previewPngBase64,
     };
+  }
+
+  /**
+   * Atomically stage a daemon-owned multi-step proposal's final collision-free pose
+   * into the live workbench ticket as a single undoable history step.
+   */
+  function adoptProposalPlan(ticket: string, rawPlan: Proposal, representativeEdit?: Edit) {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    requireState(current && cache, '预览已过期或不支持采纳，请先重新读取选区');
+    const { scene, toggled, root } = cache;
+    const conflicts = auditPlanClearance(scene, rawPlan, toggled);
+    requireState(
+      conflicts.length === 0,
+      `方案仍有 ${conflicts.length} 处重叠或间距冲突（${conflicts.map((c) => c.ref).slice(0, 4).join('、')}），请先收尾消碰后再采纳`,
+    );
+    const verifiedPlan = placementPolicy(scene, toggled).checkEdits(rawPlan.moves);
+    const history = cache.history.slice();
+    requireState(history.length < 64, '本次调整已达 64 步，请撤销或重置');
+    const fallbackRef = verifiedPlan.moves[0]?.ref ?? '';
+    const recordEdit: Edit =
+      representativeEdit ?? { kind: 'move', ref: fallbackRef, rightMm: 0, upMm: 0 };
+    history.push({ edit: recordEdit, plan: verifiedPlan });
+    const guides = inspectEdit(scene, verifiedPlan, root.priorities, root.feeds);
+    const review = drawing(scene, verifiedPlan, guides);
+    current.expires = renew(current.expires);
+    const id = randomUUID();
+    const result = {
+      ticket: id,
+      expires: current.expires,
+      pcb: current.target.pcb.slice(-8),
+      review,
+      scope: root.scope,
+      editDepth: history.length,
+      historyLocks: historyLocks(history),
+      ...(current.translation ? { translation: drawing(scene, current.translation) } : {}),
+    };
+    retire(ticket);
+    pending.set(id, {
+      ...current,
+      restore: undefined,
+      plan: verifiedPlan,
+      copper: undefined,
+      discovery: { ...cache, history, fromBefore: cache.fromBefore },
+    });
+    return result;
+  }
+
+  function auditProposalPlan(ticket: string, plan: Proposal): PlanClearanceConflict[] {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    if (!current || !cache) return [];
+    return auditPlanClearance(cache.scene, plan, cache.toggled);
   }
 
   async function previewCopperForPlan(
@@ -816,6 +866,8 @@ export function createPcbLayout(
     renewTicket,
     getLatestTicketForSession,
     simulateTicketEdit,
+    adoptProposalPlan,
+    auditProposalPlan,
     previewCopperForPlan,
     renderTicketPreviewPng,
   });

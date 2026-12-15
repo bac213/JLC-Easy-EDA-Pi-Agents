@@ -148,6 +148,8 @@ export type ChatPcbProposalItem = {
   edits?: AgentEdit[];
   stepCount?: number;
   sourceSessionId?: string;
+  pendingCollisionsCount?: number;
+  readyToAdopt?: boolean;
   copperSummary?: ChatProposalCopperSummary;
   metricsDiff?: { badges: string[] };
   warning?: string;

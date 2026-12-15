@@ -739,6 +739,10 @@ export interface ChatPcbProposal {
   sourceSessionId?: string;
   /** Daemon-internal snapshot for multi-step chaining & M4b copper preview; never serialized to browser. */
   planSnapshot?: unknown;
+  /** Number of remaining temporary overlap conflicts in intermediate non-Klotski sandbox steps. */
+  pendingCollisionsCount?: number;
+  /** True only when the proposal has zero overlaps and passes final clearance validation. */
+  readyToAdopt?: boolean;
   copperSummary?: ChatProposalCopperSummary;
   metricsDiff?: ReviewMetricsDiff;
   warning?: string;

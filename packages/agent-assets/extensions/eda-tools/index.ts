@@ -2473,7 +2473,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_trial_edit",
       label: "沙盒试排单步或组合姿态并对比指标 Diff（零写板）",
       description:
-        "基于 eda_pcb_inspect_selection 返回的 ticket，在确定性几何沙盒中试算 move / rotate / swap / batch（最多 3 步）编辑操作：返回前后指标 Diff、防降质警告、局部预览图，并把候选非侵入地推送到 `/pcb-layout` 待审队列（绝不写入画布，绝不打断人工拖拽）。",
+        "基于 eda_pcb_inspect_selection 返回的 ticket，在非华容道自由沙盒中试算 move / rotate / swap / batch（最多 3 步）编辑操作：中间步骤允许临时与邻件重叠（会正常落位、渲染新图并返回 pending_collisions 提示与推荐空位），你可以继续串联 chain_from_proposal_id 把邻件挪开；收尾前把 pending_collisions 清零（ready_to_adopt=true）后再做 M4b 补引线核验与工作台一键采纳（全程零写板）。",
       parameters: Type.Object({
         ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
         edit: Type.Union([

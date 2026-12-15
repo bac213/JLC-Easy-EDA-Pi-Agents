@@ -271,6 +271,11 @@ export function PcbAgentTrialCard({
                       </span>
                     )}
                   </div>
+                  {sp.readyToAdopt === false && (sp.pendingCollisionsCount ?? 0) > 0 && (
+                    <div className="mt-1 inline-flex items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-[10.5px] text-warning">
+                      <span>整理中 · 尚有 {sp.pendingCollisionsCount} 处临时重叠待收尾消除</span>
+                    </div>
+                  )}
                   {sp.copperSummary && (
                     <div className="mt-1 inline-flex items-center gap-1 rounded border border-success/35 bg-success/10 px-1.5 py-0.5 font-mono text-[10.5px] text-success">
                       <Route size={10.5} />
@@ -285,16 +290,20 @@ export function PcbAgentTrialCard({
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
+                      disabled={sp.readyToAdopt === false}
+                      title={sp.readyToAdopt === false ? "等待 Agent 收尾消除全部临时重叠后即可一键采纳" : undefined}
                       onClick={() => onApplyProposal(sp, true)}
-                      className="btn-press inline-flex items-center gap-1 rounded-lg bg-success px-2.5 py-1 text-[11px] font-medium text-primary-fg transition hover:brightness-110"
+                      className="btn-press inline-flex items-center gap-1 rounded-lg bg-success px-2.5 py-1 text-[11px] font-medium text-primary-fg transition hover:brightness-110 disabled:opacity-45"
                     >
                       <Route size={11} />
                       <span>采纳{(sp.stepCount ?? 1) > 1 ? `全部 ${sp.stepCount} 步` : ""}并补引线</span>
                     </button>
                     <button
                       type="button"
+                      disabled={sp.readyToAdopt === false}
+                      title={sp.readyToAdopt === false ? "等待 Agent 收尾消除全部临时重叠后即可一键采纳" : undefined}
                       onClick={() => onApplyProposal(sp, false)}
-                      className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong bg-panel px-2 py-1 text-[11px] text-fg transition hover:bg-raised"
+                      className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong bg-panel px-2 py-1 text-[11px] text-fg transition hover:bg-raised disabled:opacity-45"
                     >
                       <Check size={11} />
                       <span>仅采纳摆件</span>

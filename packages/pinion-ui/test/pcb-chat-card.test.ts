@@ -275,5 +275,50 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     expect(html).toContain("2 步联动");
     expect(html).toContain("M4b 铜线 5 段可直连");
     expect(html).toContain("采纳全部 2 步并补引线");
+
+    // Intermediate non-Klotski step with temporary overlap disables adoption cleanly
+    const stagingHtml = renderToStaticMarkup(
+      createElement(PcbAgentTrialCard, {
+        running: false,
+        selected: 0,
+        onSelect: () => {},
+        showingProposal: false,
+        isDemo: false,
+        onRun: () => {},
+        onToggleView: () => {},
+        onAccept: () => {},
+        onDismiss: () => {},
+        onStartSession: () => {},
+        onStopSession: () => {},
+        onApplyProposal: () => {},
+        layoutSession: {
+          sessionId: "sess-pcb-2",
+          sessionName: "[PCB局部] CODER 多步布局与补线",
+          sessionUrl: "/?session=sess-pcb-2",
+          model: "opencode-go/kimi-k3.1-pro",
+          isStreaming: true,
+          toolCalls: 2,
+          lastToolName: "eda_pcb_trial_edit",
+        },
+        sessionProposals: [
+          {
+            id: "prop-staging",
+            session: "s1",
+            ticket: "live-ticket",
+            anchorRef: "CODER",
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 60_000,
+            kind: "trial_edit",
+            summary: "先把 R14 旋直落位",
+            stepCount: 1,
+            pendingCollisionsCount: 2,
+            readyToAdopt: false,
+            degradations: [],
+          },
+        ],
+      }),
+    );
+    expect(stagingHtml).toContain("整理中 · 尚有 2 处临时重叠待收尾消除");
+    expect(stagingHtml).toContain("disabled");
   });
 });

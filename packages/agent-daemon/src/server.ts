@@ -1371,6 +1371,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           parentProposalId: parentProposal?.id,
           sourceSessionId: sourceSessionId ?? parentProposal?.sourceSessionId,
           planSnapshot: sim.plan,
+          pendingCollisionsCount: sim.pendingCollisions.length,
+          readyToAdopt: sim.readyToAdopt,
           metricsDiff: cumulativeMetricsDiff,
           warning: sim.warning,
           degradations: afterDeg,
@@ -1404,6 +1406,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           edit: sim.edit,
           edits,
           updated_parts_geometry,
+          ready_to_adopt: sim.readyToAdopt,
+          pending_collisions_count: sim.pendingCollisions.length,
+          pending_collisions: sim.pendingCollisions,
           summary,
           warning: sim.warning ?? null,
           metrics_diff: cumulativeMetricsDiff,
@@ -1411,7 +1416,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           degradations_before: beforeDeg,
           degradations_after: afterDeg,
           preview_png_base64: sim.previewPngBase64,
-          note: '本操作仅在沙盒内模拟并推送至工作台待审队列，未向嘉立创画布写入任何修改；可继续传入 chain_from_proposal_id 串联下一步，或传 proposal_id 给 eda_pcb_preview_copper 核验补引线。',
+          note: sim.readyToAdopt
+            ? '✅ 本步已落位且全部碰撞已清零！方案已满足写板间距规范：可继续链式优化，或调用 eda_pcb_preview_copper({ ticket, proposal_id }) 核验 M4b 同层补引线。'
+            : `本步已自由落位（暂存整理中，尚有 ${sim.pendingCollisions.length} 处临时重叠待收尾消除）。请继续传入 chain_from_proposal_id 挪开冲突邻件或按 pending_collisions 中的 nearest_free_offsets_mm 消碰；全部清零后再核验 M4b 补引线。`,
         });
       } catch (e) {
         if (e instanceof SnapCollisionError) {
@@ -1465,6 +1472,19 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           targetProposal && targetProposal.planSnapshot
             ? (targetProposal.planSnapshot as Parameters<typeof pcbLayout.previewCopperForPlan>[1])
             : undefined;
+        if (planOverride) {
+          const remaining = pcbLayout.auditProposalPlan(ticket, planOverride);
+          if (remaining.length > 0) {
+            sendJson(400, {
+              ok: false,
+              collisions_remaining: true,
+              error: `该候选方案仍有 ${remaining.length} 处临时重叠未消除（${remaining.map((c) => c.ref).slice(0, 4).join('、')}），请先继续链式调整将碰撞清零后再执行 M4b 补引线核验`,
+              pending_collisions_count: remaining.length,
+              pending_collisions: remaining,
+            });
+            return;
+          }
+        }
         const preview = (await pcbLayout.previewCopperForPlan(ticket, planOverride, choice)) as {
           segments: Array<{ id: string; net: string; status: string; widthMm?: number; reason?: string }>;
           exits: number;
@@ -1701,6 +1721,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           edits: p.edits ?? (p.edit ? [p.edit] : []),
           stepCount: (p.edits ?? (p.edit ? [p.edit] : [])).length,
           sourceSessionId: p.sourceSessionId,
+          pendingCollisionsCount: p.pendingCollisionsCount ?? 0,
+          readyToAdopt: p.readyToAdopt !== false && (p.pendingCollisionsCount ?? 0) === 0,
           copperSummary: p.copperSummary,
           metricsDiff: p.metricsDiff,
           warning: p.warning,
@@ -1968,7 +1990,27 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         return;
       }
       try {
-        const result = await pcbLayout(requestObject(await readJsonBody()));
+        const bodyObj = requestObject(await readJsonBody());
+        if (bodyObj.action === 'adoptProposal') {
+          if (Object.keys(bodyObj).some((k) => !['action', 'ticket', 'proposalId'].includes(k))) {
+            throw new Error('不接受额外参数或外部位移');
+          }
+          const ticket = requestString(bodyObj.ticket, 'ticket').trim();
+          const proposalId = requestString(bodyObj.proposalId, 'proposalId').trim();
+          const proposal = chatProposals.get(proposalId);
+          if (!proposal || proposal.ticket !== ticket || !proposal.planSnapshot) {
+            throw new Error('该候选方案已过期或与当前预览票据不匹配，请重新生成');
+          }
+          const result = pcbLayout.adoptProposalPlan(
+            ticket,
+            proposal.planSnapshot as Parameters<typeof pcbLayout.adoptProposalPlan>[1],
+            proposal.edit,
+          );
+          chatProposals.markApplied(proposal.id);
+          sendJson(200, { ok: true, ...result });
+          return;
+        }
+        const result = await pcbLayout(bodyObj);
         sendJson(200, { ok: true, ...result });
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });

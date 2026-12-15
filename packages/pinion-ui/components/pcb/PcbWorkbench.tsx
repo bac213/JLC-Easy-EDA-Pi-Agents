@@ -488,7 +488,15 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
 
   async function applyChatProposal(proposal: ChatPcbProposalItem, openCopperAfter = false) {
     const chain = proposal.edits?.length ? proposal.edits : proposal.edit ? [proposal.edit] : [];
-    if (!chain.length || isDemo || busy.current || !approval?.ticket || stage !== "ready" || choice === "translation") {
+    if (
+      !chain.length ||
+      proposal.readyToAdopt === false ||
+      isDemo ||
+      busy.current ||
+      !approval?.ticket ||
+      stage !== "ready" ||
+      choice === "translation"
+    ) {
       return;
     }
     setHover(undefined);
@@ -496,21 +504,13 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     busy.current = true;
     setStage("reading");
     setMessage("");
-    let currentTicket = approval.ticket;
+    const currentTicket = approval.ticket;
     let latestApproval: Approval = approval;
     const prevBase = base;
     try {
-      for (let i = 0; i < chain.length; i++) {
-        const next = await layout.adjust(
-          currentTicket,
-          chain[i],
-          true,
-          i === 0 && choice === "before" ? "before" : undefined,
-        );
-        latestApproval = next;
-        if (!next.ticket) break;
-        currentTicket = next.ticket;
-      }
+      // Adopt the daemon-verified final collision-free pose atomically in one step
+      // (supports non-Klotski multi-step rearrangements whose intermediate steps overlapped).
+      latestApproval = await layout.adoptProposal(currentTicket, proposal.id);
       setApproval(latestApproval);
       const nextChoice: Choice = latestApproval.restoredBefore ? "before" : "best";
       setChoice(nextChoice);
@@ -820,17 +820,20 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         }}
       />
 
-      {activeChatProposals.length > 0 && stage === "ready" && (
+      {activeChatProposals.some((p) => p.readyToAdopt !== false) && stage === "ready" && (() => {
+        const readyList = activeChatProposals.filter((p) => p.readyToAdopt !== false);
+        const top = readyList[0];
+        return (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-accent/30 bg-accent/10 px-4 py-2 text-[12px]">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-accent/35 bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-medium text-accent">
               <Sparkles size={11} />
-              来自对话的新建议{activeChatProposals.length > 1 ? ` (${activeChatProposals.length})` : ""}
+              来自对话的新建议{readyList.length > 1 ? ` (${readyList.length})` : ""}
             </span>
             <span className="truncate font-medium text-fg">
-              {activeChatProposals[0].summary}
+              {top.summary}
             </span>
-            {activeChatProposals[0].metricsDiff?.badges.slice(0, 3).map((b, i) => (
+            {top.metricsDiff?.badges.slice(0, 3).map((b, i) => (
               <span
                 key={i}
                 className="rounded border border-line bg-panel/90 px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary"
@@ -838,31 +841,33 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
                 {b}
               </span>
             ))}
-            {activeChatProposals[0].warning && (
+            {top.warning && (
               <span className="inline-flex items-center gap-1 text-[11px] text-warning">
                 <AlertTriangle size={12} />
-                {activeChatProposals[0].warning}
+                {top.warning}
               </span>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {(top.stepCount ?? 1) <= 1 && (
+              <button
+                type="button"
+                onClick={() => void previewChatProposal(top)}
+                className="rounded-lg border border-line-strong bg-panel px-2.5 py-1 text-[11px] font-medium text-fg transition hover:bg-raised"
+              >
+                对比试看
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void previewChatProposal(activeChatProposals[0])}
-              className="rounded-lg border border-line-strong bg-panel px-2.5 py-1 text-[11px] font-medium text-fg transition hover:bg-raised"
-            >
-              对比试看
-            </button>
-            <button
-              type="button"
-              onClick={() => void applyChatProposal(activeChatProposals[0], true)}
+              onClick={() => void applyChatProposal(top, true)}
               className="rounded-lg bg-success px-2.5 py-1 text-[11px] font-medium text-primary-fg transition hover:brightness-110"
             >
-              采纳{(activeChatProposals[0].stepCount ?? 1) > 1 ? ` ${activeChatProposals[0].stepCount} 步` : ""}并补引线
+              采纳{(top.stepCount ?? 1) > 1 ? ` ${top.stepCount} 步` : ""}并补引线
             </button>
             <button
               type="button"
-              onClick={() => void applyChatProposal(activeChatProposals[0], false)}
+              onClick={() => void applyChatProposal(top, false)}
               className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-fg transition hover:bg-accent-hover"
             >
               仅采纳摆件
@@ -871,7 +876,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
               type="button"
               onClick={() => {
                 setHover(undefined);
-                dismissChatProposal(activeChatProposals[0].id);
+                dismissChatProposal(top.id);
               }}
               aria-label="忽略此对话建议"
               className="rounded-lg p-1 text-fg-muted transition hover:bg-raised hover:text-fg"
@@ -880,7 +885,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {review && approval ? (
         <main className="flex min-h-0 flex-1 flex-col md:flex-row">

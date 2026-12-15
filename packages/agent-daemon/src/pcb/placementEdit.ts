@@ -276,9 +276,11 @@ export function diagnoseSnapCollision(
     }
   }
 
-  // Probe coarse 0.25mm grid around current pose up to maxRadiusMm for guaranteed-clear slots.
-  const stepNm = Math.max(GRID, 250_000);
+  // Probe exact integer multiples of GRID (5 * GRID = 254_000 nm = 10 mil) so every suggested
+  // offset lands on the exact same nanometer grid slot after `snapGrid()`.
+  const stepNm = GRID * 5;
   const maxSteps = Math.ceil(searchRadiusNm / stepNm);
+  const mm3 = (nm: number) => Math.round((nm / 1e6) * 1000) / 1000;
   const candidates: Array<{ rightMm: number; upMm: number; distFromReq: number; distFromCur: number; dir: string }> = [];
   for (let ix = -maxSteps; ix <= maxSteps; ix++) {
     const dx = ix * stepNm;
@@ -300,8 +302,8 @@ export function diagnoseSnapCollision(
             ? 'up(+y)'
             : 'down(-y)';
       candidates.push({
-        rightMm: mm(dx),
-        upMm: mm(dy),
+        rightMm: mm3(dx),
+        upMm: mm3(dy),
         distFromReq: Math.hypot(dx - reqX, dy - reqY) / 1e6,
         distFromCur: Math.hypot(dx, dy) / 1e6,
         dir,
@@ -345,6 +347,288 @@ export function diagnoseSnapCollision(
     blockers: blockers.slice(0, 6),
     nearestFreeOffsets: picked,
   };
+}
+
+export interface PlanClearanceConflict {
+  ref: string;
+  conflicts_with: string[];
+  kind: 'movable_overlap' | 'anchor_or_fixed' | 'copper' | 'board_edge';
+  center_mm: [number, number];
+  nearest_free_offsets_mm: Array<{
+    rightMm: number;
+    upMm: number;
+    distMm: number;
+    direction: string;
+  }>;
+}
+
+function snapGrid(nm: number): number {
+  return Math.round(nm / GRID) * GRID;
+}
+
+/**
+ * Audit every movable part in `plan` against the exact final clearance constraints
+ * enforced by `peripheralPolicy.checkEdits()` (board outline, anchor assembly zone,
+ * original staging reservations, copper obstacles, and pairwise movable envelopes).
+ */
+export function auditPlanClearance(
+  scene: Scene,
+  plan: Proposal,
+  toggled?: string[],
+): PlanClearanceConflict[] {
+  const bodies = new Map(scene.parts.map((c) => [c.id, c]));
+  const anchor = bodies.get(plan.anchor);
+  if (!anchor) return [];
+  const mm = (nm: number) => Math.round((nm / 1e6) * 100) / 100;
+  const usable = expand(scene.board, -EDGE);
+  const movedIds = new Set(plan.moves.map((m) => m.id));
+
+  const baseBlocked = scene.parts.map((b) => ({
+    id: b.id,
+    ref: b.id === plan.anchor ? b.ref : movedIds.has(b.id) ? `${b.ref}(原位占区)` : b.ref || '固定器件',
+    isAnchorOrFixed: b.id === plan.anchor || !movedIds.has(b.id),
+    box: b.id === plan.anchor ? placementBox(scene, b) : b.bounds,
+  }));
+
+  const posedMoves = plan.moves.map((m) => {
+    const body = bodies.get(m.id)!;
+    const p = pose(body, m);
+    return { move: m, body, posed: p, envelope: placementBox(scene, p), solid: p.bounds };
+  });
+
+  const conflicts: PlanClearanceConflict[] = [];
+
+  for (let i = 0; i < posedMoves.length; i++) {
+    const item = posedMoves[i];
+    const hitMovables: string[] = [];
+    const hitFixed: string[] = [];
+    let hitCopper = false;
+    let hitBoard = false;
+
+    if (!contains(usable, item.solid)) hitBoard = true;
+    for (const b of baseBlocked) {
+      if (!clear(b.box, item.envelope, GAP)) {
+        hitFixed.push(b.ref);
+      }
+    }
+    for (let j = 0; j < posedMoves.length; j++) {
+      if (i === j) continue;
+      if (!clear(posedMoves[j].envelope, item.envelope, GAP)) {
+        hitMovables.push(posedMoves[j].move.ref);
+      }
+    }
+    if (scene.obstacles.some((o) => !clear(o.bounds, item.solid, GAP))) {
+      hitCopper = true;
+    }
+
+    if (!hitMovables.length && !hitFixed.length && !hitCopper && !hitBoard) continue;
+
+    const allWith = [
+      ...new Set([
+        ...hitMovables,
+        ...hitFixed,
+        ...(hitCopper ? ['铜线或障碍'] : []),
+        ...(hitBoard ? ['板边'] : []),
+      ]),
+    ];
+    const kind: PlanClearanceConflict['kind'] = hitBoard
+      ? 'board_edge'
+      : hitCopper
+        ? 'copper'
+        : hitMovables.length && !hitFixed.length
+          ? 'movable_overlap'
+          : 'anchor_or_fixed';
+
+    // Probe nearest guaranteed-clear offsets (within 6 mm) on exact GRID multiples (10 mil)
+    // so applying `nearest_free_offsets_mm` lands on the exact verified nanometer grid slot.
+    const freeOffsets: PlanClearanceConflict['nearest_free_offsets_mm'] = [];
+    if (conflicts.length < 8) {
+      const searchRadiusNm = 6_000_000;
+      const stepNm = GRID * 5;
+      const maxSteps = Math.ceil(searchRadiusNm / stepNm);
+      const mm3 = (nm: number) => Math.round((nm / 1e6) * 1000) / 1000;
+      const otherEnvelopes = posedMoves.filter((_, idx) => idx !== i).map((o) => o.envelope);
+      const searchWin = expand(item.envelope, searchRadiusNm);
+      const localBase = baseBlocked.filter((b) => !clear(b.box, searchWin, GAP));
+      const localOthers = otherEnvelopes.filter((b) => !clear(b, searchWin, GAP));
+      const localCopper = scene.obstacles.filter((o) => !clear(o.bounds, searchWin, GAP));
+
+      const found: Array<{ rightMm: number; upMm: number; distMm: number; direction: string }> = [];
+      for (let ix = -maxSteps; ix <= maxSteps; ix++) {
+        const dx = ix * stepNm;
+        for (let iy = -maxSteps; iy <= maxSteps; iy++) {
+          const dy = iy * stepNm;
+          if (dx === 0 && dy === 0) continue;
+          if (dx * dx + dy * dy > searchRadiusNm * searchRadiusNm) continue;
+          const env = translate(item.envelope, dx, dy);
+          const sol = translate(item.solid, dx, dy);
+          if (!contains(usable, sol)) continue;
+          if (localBase.some((b) => !clear(b.box, env, GAP))) continue;
+          if (localOthers.some((b) => !clear(b, env, GAP))) continue;
+          if (localCopper.some((o) => !clear(o.bounds, sol, GAP))) continue;
+          const direction =
+            Math.abs(dx) >= Math.abs(dy)
+              ? dx >= 0
+                ? 'right(+x)'
+                : 'left(-x)'
+              : dy >= 0
+                ? 'up(+y)'
+                : 'down(-y)';
+          found.push({
+            rightMm: mm3(dx),
+            upMm: mm3(dy),
+            distMm: Math.round((Math.hypot(dx, dy) / 1e6) * 100) / 100,
+            direction,
+          });
+        }
+      }
+      found.sort((a, b) => a.distMm - b.distMm);
+      const usedDir = new Set<string>();
+      for (const c of found) {
+        if (freeOffsets.length >= 3) break;
+        if (usedDir.has(c.direction) && freeOffsets.length < 2) continue;
+        usedDir.add(c.direction);
+        freeOffsets.push(c);
+      }
+    }
+
+    conflicts.push({
+      ref: item.move.ref,
+      conflicts_with: allWith.slice(0, 6),
+      kind,
+      center_mm: [mm(item.posed.xNm - anchor.xNm), mm(item.posed.yNm - anchor.yNm)],
+      nearest_free_offsets_mm: freeOffsets,
+    });
+  }
+
+  // Final parity check: if pairwise audit saw 0 conflicts, double-check canonical `checkEdits`.
+  if (conflicts.length === 0) {
+    try {
+      placementPolicy(scene, toggled).checkEdits(plan.moves);
+    } catch (err) {
+      conflicts.push({
+        ref: plan.moves[0]?.ref ?? 'PCB',
+        conflicts_with: [err instanceof Error ? err.message : '间距复核未通过'],
+        kind: 'anchor_or_fixed',
+        center_mm: [0, 0],
+        nearest_free_offsets_mm: [],
+      });
+    }
+  }
+
+  return conflicts;
+}
+
+/**
+ * Non-Klotski multi-step sandbox placement:
+ * - Exact/micro-snap path: apply the Agent's requested grid-snapped move/rotate/swap.
+ *   If already collision-free (or a tiny <= 0.25mm rounding micro-snap via `snapEdit` clears it
+ *   without drifting off intent), returns `pendingCollisions: []`.
+ * - Free-staging path: when the requested pose intentionally overlaps a neighbor (e.g. placing
+ *   R14 onto C85's spot before moving C85 in the next step), keeps the part EXACTLY where the
+ *   Agent requested (never shoving it 1.5mm sideways!) and returns `pendingCollisions` so the
+ *   Agent can clear neighbors on subsequent steps and enforce 0 overlaps at completion.
+ */
+export function applySandboxEdit(
+  scene: Scene,
+  plan: Proposal,
+  toggled: string[],
+  edit: Edit,
+): { plan: Proposal; pendingCollisions: PlanClearanceConflict[] } {
+  const bodies = new Map(scene.parts.map((c) => [c.id, c]));
+  const usable = expand(scene.board, -EDGE);
+  const steps: Single[] = edit.kind === 'batch' ? edit.edits : [edit];
+  let moves = plan.moves.map((m) => ({ ...m }));
+
+  const findMove = (ref: string) => {
+    const matches = moves.filter((m) => m.ref === ref);
+    requireState(matches.length === 1, '只能调整本次拟放的器件');
+    return matches[0];
+  };
+
+  const clampInsideBoard = (m: ProposedMove): ProposedMove => {
+    const body = bodies.get(m.id)!;
+    const p = pose(body, m);
+    let adjustX = 0;
+    let adjustY = 0;
+    if (p.bounds.minXNm < usable.minXNm) adjustX = Math.ceil((usable.minXNm - p.bounds.minXNm) / GRID) * GRID;
+    else if (p.bounds.maxXNm > usable.maxXNm) adjustX = -Math.ceil((p.bounds.maxXNm - usable.maxXNm) / GRID) * GRID;
+    if (p.bounds.minYNm < usable.minYNm) adjustY = Math.ceil((usable.minYNm - p.bounds.minYNm) / GRID) * GRID;
+    else if (p.bounds.maxYNm > usable.maxYNm) adjustY = -Math.ceil((p.bounds.maxYNm - usable.maxYNm) / GRID) * GRID;
+    if (!adjustX && !adjustY) return m;
+    return { ...m, dxNm: snapGrid(m.dxNm + adjustX), dyNm: snapGrid(m.dyNm + adjustY) };
+  };
+
+  for (const step of steps) {
+    const first = findMove(step.ref);
+    const bodyA = bodies.get(first.id)!;
+    if (step.turn) {
+      requireState(canTurn(bodyA) || canTurnCap(bodyA), '此封装暂不支持旋转');
+    }
+    const nextTurn = (((first.turn ?? 0) + (step.turn ?? 0)) % 360 || undefined) as Turn | undefined;
+
+    if (step.kind === 'rotate') {
+      const updated = clampInsideBoard({ ...first, ...(nextTurn ? { turn: nextTurn } : { turn: undefined }) });
+      if (!updated.turn) delete updated.turn;
+      moves = moves.map((m) => (m.id === first.id ? updated : m));
+    } else if (step.kind === 'move') {
+      const updated = clampInsideBoard({
+        ...first,
+        dxNm: snapGrid(first.dxNm + Math.round(step.rightMm * 1e6)),
+        dyNm: snapGrid(first.dyNm + Math.round(step.upMm * 1e6)),
+        ...(nextTurn ? { turn: nextTurn } : { turn: undefined }),
+      });
+      if (!updated.turn) delete updated.turn;
+      moves = moves.map((m) => (m.id === first.id ? updated : m));
+    } else if (step.kind === 'swap') {
+      const second = findMove(step.peer);
+      const bodyB = bodies.get(second.id)!;
+      const poseA = pose(bodyA, first);
+      const poseB = pose(bodyB, second);
+      const deltaAx = snapGrid(poseB.xNm - poseA.xNm);
+      const deltaAy = snapGrid(poseB.yNm - poseA.yNm);
+      const deltaBx = snapGrid(poseA.xNm - poseB.xNm);
+      const deltaBy = snapGrid(poseA.yNm - poseB.yNm);
+      const updatedA = clampInsideBoard({
+        ...first,
+        dxNm: snapGrid(first.dxNm + deltaAx),
+        dyNm: snapGrid(first.dyNm + deltaAy),
+        ...(nextTurn ? { turn: nextTurn } : { turn: undefined }),
+      });
+      if (!updatedA.turn) delete updatedA.turn;
+      const updatedB = clampInsideBoard({
+        ...second,
+        dxNm: snapGrid(second.dxNm + deltaBx),
+        dyNm: snapGrid(second.dyNm + deltaBy),
+      });
+      moves = moves.map((m) => (m.id === first.id ? updatedA : m.id === second.id ? updatedB : m));
+    }
+  }
+
+  const candidatePlan: Proposal = { ...plan, moves };
+  const exactConflicts = auditPlanClearance(scene, candidatePlan, toggled);
+  if (exactConflicts.length === 0) {
+    const canonical = placementPolicy(scene, toggled).checkEdits(candidatePlan.moves);
+    return { plan: canonical, pendingCollisions: [] };
+  }
+
+  // Allow tiny <= 0.25mm rounding micro-snap if `snapEdit` clears a minor boundary graze
+  // without drifting off the Agent's requested target position.
+  try {
+    const snapped = snapEdit(scene, plan, toggled, edit);
+    const maxDriftNm = snapped.moves.reduce((acc, sm) => {
+      const cm = candidatePlan.moves.find((m) => m.id === sm.id);
+      if (!cm) return acc;
+      return Math.max(acc, Math.hypot(sm.dxNm - cm.dxNm, sm.dyNm - cm.dyNm));
+    }, 0);
+    if (maxDriftNm <= 250_000) {
+      return { plan: snapped, pendingCollisions: [] };
+    }
+  } catch {
+    /* keep exact free-staged pose with live conflict hints */
+  }
+
+  return { plan: candidatePlan, pendingCollisions: exactConflicts };
 }
 
 // Re-evaluate the routes and priorities for this exact placement. Never run
