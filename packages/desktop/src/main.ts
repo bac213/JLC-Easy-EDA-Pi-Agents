@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, Menu, nativeImage, session, shell, Tray } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { registerPcbShortcut, showPcbLayout, unregisterPcbShortcut } from './pcbLayout';
+import { registerPcbShortcut, setPcbMainUrlHandler, showPcbLayout, unregisterPcbShortcut } from './pcbLayout';
 import { registerDesktopIpc } from './ipc';
 import { PINION_URL, ProcessManager, type DesktopServiceStatus } from './processManager';
 
@@ -45,6 +45,30 @@ function focusWindow(): void {
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+}
+
+function openInMainWindow(targetUrl: string): void {
+  if (!mainWindow || quitting || !isPinionUrl(targetUrl)) return;
+  focusWindow();
+  try {
+    const parsed = new URL(targetUrl);
+    const sessionId = parsed.searchParams.get('session')?.trim();
+    const currentUrl = mainWindow.webContents.getURL();
+    if (sessionId && isPinionUrl(currentUrl) && !new URL(currentUrl).pathname.startsWith('/pcb-layout')) {
+      const safeId = JSON.stringify(sessionId);
+      void mainWindow.webContents
+        .executeJavaScript(
+          `(() => { const id = ${safeId}; try { const u = new URL(window.location.href); u.searchParams.set('session', id); window.history.replaceState(null, '', u.pathname + u.search); } catch {} window.dispatchEvent(new CustomEvent('pinion:open-session', { detail: { sessionId: id } })); })()`,
+        )
+        .catch(() => {
+          void mainWindow?.loadURL(targetUrl).catch(console.error);
+        });
+      return;
+    }
+    void mainWindow.loadURL(targetUrl).catch(console.error);
+  } catch {
+    // ignore invalid URL
+  }
 }
 
 async function showSplash(): Promise<void> {
@@ -97,8 +121,20 @@ function createMainWindow(): BrowserWindow {
   window.once('ready-to-show', focusWindow);
   window.on('closed', () => { mainWindow = null; });
   window.webContents.setWindowOpenHandler(({ url }) => {
-    if (url === `${PINION_URL}/pcb-layout`) showPcbLayout();
-    else openExternal(url);
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin === PINION_URL && parsed.pathname === '/pcb-layout') {
+        showPcbLayout(openInMainWindow);
+        return { action: 'deny' };
+      }
+      if (parsed.origin === PINION_URL) {
+        openInMainWindow(url);
+        return { action: 'deny' };
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    openExternal(url);
     return { action: 'deny' };
   });
   window.webContents.on('will-frame-navigate', event => {
@@ -120,7 +156,7 @@ function createTray(logsDir: string): void {
   tray.setToolTip(appName);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示主窗口', click: focusWindow },
-    { label: 'PCB 外围整理', click: showPcbLayout },
+    { label: 'PCB 外围整理', click: () => showPcbLayout(openInMainWindow) },
     { label: '打开日志目录', click: () => {
       void shell.openPath(logsDir).then(error => {
         if (error) dialog.showErrorBox('无法打开日志目录', error);
@@ -169,8 +205,9 @@ async function boot(): Promise<void> {
   } catch (error) {
     console.error('无法初始化系统托盘', error);
   }
+  setPcbMainUrlHandler(openInMainWindow);
   await manager.start();
-  if (!quitting) registerPcbShortcut();
+  if (!quitting) registerPcbShortcut(openInMainWindow);
 }
 
 if (!app.requestSingleInstanceLock()) {

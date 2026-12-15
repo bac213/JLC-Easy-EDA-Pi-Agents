@@ -350,6 +350,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
                   toolCalls?: number;
                   lastToolName?: string | null;
                   lastAssistantText?: string;
+                  fullAssistantText?: string;
+                  steps?: PcbLayoutSessionState["steps"];
                   liveError?: string | null;
                 }
               | null,
@@ -364,6 +366,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
                     toolCalls: data.toolCalls ?? prev.toolCalls,
                     lastToolName: data.lastToolName ?? prev.lastToolName,
                     lastAssistantText: data.lastAssistantText || prev.lastAssistantText,
+                    fullAssistantText: data.fullAssistantText || prev.fullAssistantText,
+                    steps: Array.isArray(data.steps) ? data.steps : prev.steps,
                     error: data.liveError ?? prev.error,
                   }
                 : prev,

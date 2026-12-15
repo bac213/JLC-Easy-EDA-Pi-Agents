@@ -77,28 +77,84 @@ function buildMultiStepMissionPrompt(args: {
   ].join("\n");
 }
 
+function extractCompactToolResult(content: unknown): string {
+  if (typeof content === "string") return content.trim().replace(/\s+/g, " ").slice(0, 140);
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content as Array<{ type?: string; text?: string }>) {
+    if (item?.type === "text" && typeof item.text === "string" && item.text.trim()) {
+      parts.push(item.text.trim());
+    }
+  }
+  const raw = parts.join(" ").trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const pick =
+      (typeof parsed.error === "string" && parsed.error) ||
+      (typeof parsed.summary === "string" && parsed.summary) ||
+      (typeof parsed.proposal_summary === "string" && parsed.proposal_summary) ||
+      (typeof parsed.message === "string" && parsed.message);
+    if (pick) return pick.replace(/\s+/g, " ").slice(0, 140);
+  } catch {
+    /* plain text */
+  }
+  return raw.replace(/\s+/g, " ").slice(0, 140);
+}
+
 function summarizeSessionMessages(messages: AgentMessage[]) {
   let toolCalls = 0;
   let lastToolName: string | null = null;
   let lastAssistantText = "";
+  const steps: Array<{ id: string; tool: string; status: "done" | "error" | "running"; detail?: string }> = [];
+  const stepByCallId = new Map<string, (typeof steps)[number]>();
+
   for (const msg of messages) {
-    const m = msg as { role?: string; content?: unknown };
-    if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
-    let textBuf = "";
-    for (const block of m.content as Array<{ type?: string; name?: string; text?: string }>) {
-      if (block?.type === "toolCall") {
-        toolCalls++;
-        if (typeof block.name === "string") lastToolName = block.name;
-      } else if (block?.type === "text" && typeof block.text === "string") {
-        textBuf += block.text;
+    const m = msg as {
+      role?: string;
+      content?: unknown;
+      toolCallId?: string;
+      toolName?: string;
+      isError?: boolean;
+    };
+    if (m.role === "assistant" && Array.isArray(m.content)) {
+      let textBuf = "";
+      for (const block of m.content as Array<{
+        type?: string;
+        id?: string;
+        name?: string;
+        text?: string;
+      }>) {
+        if (block?.type === "toolCall") {
+          toolCalls++;
+          const name = typeof block.name === "string" ? block.name : "tool";
+          lastToolName = name;
+          const callId = typeof block.id === "string" && block.id ? block.id : `call-${toolCalls}`;
+          const entry = { id: callId, tool: name, status: "running" as const };
+          steps.push(entry);
+          stepByCallId.set(callId, entry);
+        } else if (block?.type === "text" && typeof block.text === "string") {
+          textBuf += block.text;
+        }
+      }
+      if (textBuf.trim()) lastAssistantText = textBuf.trim();
+    } else if (m.role === "toolResult") {
+      const target =
+        (typeof m.toolCallId === "string" ? stepByCallId.get(m.toolCallId) : undefined) ??
+        steps[steps.length - 1];
+      if (target) {
+        target.status = m.isError ? "error" : "done";
+        const detail = extractCompactToolResult(m.content);
+        if (detail) target.detail = detail;
       }
     }
-    if (textBuf.trim()) lastAssistantText = textBuf.trim();
   }
   return {
     toolCalls,
     lastToolName,
     lastAssistantText: lastAssistantText.slice(0, 600),
+    fullAssistantText: lastAssistantText.slice(0, 4000),
+    steps: steps.slice(-20).map(({ tool, status, detail }) => ({ tool, status, ...(detail ? { detail } : {}) })),
   };
 }
 

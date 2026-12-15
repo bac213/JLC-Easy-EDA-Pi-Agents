@@ -12,6 +12,14 @@ const devDaemonEntry = path.join(rootDir, 'packages', 'agent-daemon', 'dist', 'i
 const releaseDaemonEntry = path.join(rootDir, 'release', 'agent', 'dist', 'index.js');
 const daemonEntry = fs.existsSync(devDaemonEntry) ? devDaemonEntry : releaseDaemonEntry;
 const piHome = path.join(rootDir, 'release', 'agent', 'pi-home');
+const assetsDir = path.join(rootDir, 'packages', 'agent-assets');
+for (const managed of ['extensions', 'prompts', 'lessons', 'subcircuits']) {
+  const src = path.join(assetsDir, managed);
+  if (fs.existsSync(src)) {
+    fs.mkdirSync(piHome, { recursive: true });
+    fs.cpSync(src, path.join(piHome, managed), { recursive: true, force: true });
+  }
+}
 const PINION_URL = 'http://127.0.0.1:49630/';
 
 function checkHttp(url) {

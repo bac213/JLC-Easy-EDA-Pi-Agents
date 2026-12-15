@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BellRing,
@@ -60,6 +60,7 @@ function AppShellContent() {
   const { t } = useI18n();
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const pendingSessionRef = useRef<string | null>(null);
   const [newModal, setNewModal] = useState<{
     cwd: string;
     domain?: DesignDomain;
@@ -231,6 +232,7 @@ function AppShellContent() {
   const attentionPrefs = useAttentionPrefs();
   const openSession = useCallback(
     (id: string) => {
+      pendingSessionRef.current = null;
       setActiveId(id);
       if (isMobile) setSidebarOpen(false);
     },
@@ -285,6 +287,18 @@ function AppShellContent() {
     try {
       const list = await pinion.sessions.list();
       setSessions(list);
+      const urlRequested =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("session")?.trim() || null
+          : null;
+      const requested = pendingSessionRef.current ?? (!activeId ? urlRequested : null);
+      if (requested) {
+        if (list.some((item) => item.id === requested)) {
+          setActiveId(requested);
+          pendingSessionRef.current = null;
+        }
+        return;
+      }
       if (!activeId && list.length > 0) {
         setActiveId(list[0].id);
       }
@@ -292,6 +306,65 @@ function AppShellContent() {
       /* ignore */
     }
   }, [activeId]);
+
+  // Record initial `/?session=<id>` on mount so `refresh()` selects it without hydration mismatch.
+  useEffect(() => {
+    const initial = new URLSearchParams(window.location.search).get("session")?.trim();
+    if (initial) {
+      pendingSessionRef.current = initial;
+    }
+  }, []);
+
+  // Support deep-linking (`/?session=<id>`), Electron PCB panel handoff (`pinion:open-session`),
+  // and cross-tab BroadcastChannel navigation from `/pcb-layout`.
+  useEffect(() => {
+    const navigateToSession = (rawId: string | null | undefined) => {
+      const id = typeof rawId === "string" ? rawId.trim() : "";
+      if (!id) return;
+      pendingSessionRef.current = id;
+      setActiveId(id);
+      if (isMobile) setSidebarOpen(false);
+      void refresh();
+    };
+
+    const onCustomEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sessionId?: string }>).detail;
+      navigateToSession(detail?.sessionId);
+    };
+
+    const onPopState = () => {
+      const id = new URLSearchParams(window.location.search).get("session");
+      navigateToSession(id);
+    };
+
+    window.addEventListener("pinion:open-session", onCustomEvent);
+    window.addEventListener("popstate", onPopState);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        channel = new BroadcastChannel("pinion-session-nav");
+        channel.onmessage = (msg) => {
+          const data = msg.data as { type?: string; sessionId?: string } | null;
+          if (data?.type === "open-session") {
+            navigateToSession(data.sessionId);
+          }
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    return () => {
+      window.removeEventListener("pinion:open-session", onCustomEvent);
+      window.removeEventListener("popstate", onPopState);
+      try {
+        channel?.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, [isMobile, refresh]);
 
   useEffect(() => {
     void refresh();

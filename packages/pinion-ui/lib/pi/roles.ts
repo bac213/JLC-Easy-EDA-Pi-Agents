@@ -44,6 +44,45 @@ function resolvePiHomeDir(): string {
   return path.resolve(process.cwd(), "..", "..", "release", "agent", "pi-home");
 }
 
+function resolveMonorepoAssetsDir(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), "..", "agent-assets"),
+    path.resolve(process.cwd(), "packages", "agent-assets"),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "extensions", "eda-tools", "index.ts"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a managed role asset (`extensions/eda-tools/index.ts`, `prompts/<role>.md`).
+ * In monorepo checkouts, prefer live `packages/agent-assets` over a potentially stale
+ * `release/agent/pi-home` mirror; in standalone/packaged installs, read directly from `piHome`.
+ */
+export function resolveRoleAssetPath(piHome: string, ...relSegments: string[]): string {
+  const piCandidate = path.join(/*turbopackIgnore: true*/ piHome, ...relSegments);
+  const monoDir = resolveMonorepoAssetsDir();
+  if (!monoDir) return piCandidate;
+  const monoCandidate = path.join(/*turbopackIgnore: true*/ monoDir, ...relSegments);
+  if (!fs.existsSync(monoCandidate)) return piCandidate;
+  if (!fs.existsSync(piCandidate)) return monoCandidate;
+  const repoReleasePiHome = path.resolve(/*turbopackIgnore: true*/ monoDir, "..", "..", "release", "agent", "pi-home");
+  if (path.resolve(piHome).toLowerCase() === repoReleasePiHome.toLowerCase()) {
+    return monoCandidate;
+  }
+  try {
+    if (fs.statSync(monoCandidate).mtimeMs > fs.statSync(piCandidate).mtimeMs) {
+      return monoCandidate;
+    }
+  } catch {
+    /* keep piCandidate */
+  }
+  return piCandidate;
+}
+
 export interface EnabledToolFlags {
   visionEnabled: boolean;
   ocrEnabled: boolean;
@@ -106,7 +145,7 @@ export function buildRoleSpawnConfig(
 ): RoleSpawnConfig {
   const role = normalizeAgentRole(roleInput);
   const piHome = resolvePiHomeDir();
-  const extPath = path.join(piHome, "extensions", "eda-tools", "index.ts");
+  const extPath = resolveRoleAssetPath(piHome, "extensions", "eda-tools", "index.ts");
   const daemonUrl = process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620";
   const pinionUrl = process.env.PINION_UI_URL?.trim() || "http://127.0.0.1:49630";
   const boundPage = (targetPage ?? "").trim();
@@ -135,7 +174,7 @@ export function buildRoleSpawnConfig(
     return { extraCliArgs: args, extraEnv };
   }
 
-  const promptFile = path.join(piHome, "prompts", promptFilenameForRole(role));
+  const promptFile = resolveRoleAssetPath(piHome, "prompts", promptFilenameForRole(role));
 
   const args: string[] = [
     "--no-context-files",

@@ -7,6 +7,25 @@ const url = `${PINION_URL}/pcb-layout`;
 const shortcut = 'CommandOrControl+Alt+P';
 let panel: BrowserWindow | undefined;
 let registered = false;
+let openMainUrlHandler: ((targetUrl: string) => void) | undefined;
+
+function isSamePcbPage(target: string): boolean {
+  try {
+    const parsed = new URL(target);
+    return parsed.origin === PINION_URL && parsed.pathname === '/pcb-layout';
+  } catch {
+    return false;
+  }
+}
+
+function isMainPinionUrl(target: string): boolean {
+  try {
+    const parsed = new URL(target);
+    return parsed.origin === PINION_URL && parsed.pathname !== '/pcb-layout';
+  } catch {
+    return false;
+  }
+}
 
 function reveal(window: BrowserWindow, area: Electron.Rectangle) {
   if (window.isDestroyed()) return;
@@ -28,7 +47,12 @@ function centered(area: Electron.Rectangle, w: number, h: number) {
   return { width, height, x: area.x + Math.floor((area.width-width)/2), y: area.y + Math.floor((area.height-height)/2) };
 }
 
-export function showPcbLayout() {
+export function setPcbMainUrlHandler(handler?: (targetUrl: string) => void) {
+  openMainUrlHandler = handler;
+}
+
+export function showPcbLayout(onOpenMainUrl?: (targetUrl: string) => void) {
+  if (onOpenMainUrl) openMainUrlHandler = onOpenMainUrl;
   const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   if (panel && !panel.isDestroyed()) {
     reveal(panel, workArea);
@@ -41,9 +65,18 @@ export function showPcbLayout() {
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
   panel = window;
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', e => { if (e.url !== url) e.preventDefault(); });
-  window.webContents.on('will-redirect', e => { if (e.url !== url) e.preventDefault(); });
+  window.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    if (isMainPinionUrl(targetUrl)) {
+      openMainUrlHandler?.(targetUrl);
+    }
+    return { action: 'deny' };
+  });
+  window.webContents.on('will-navigate', e => {
+    if (isSamePcbPage(e.url)) return;
+    e.preventDefault();
+    if (isMainPinionUrl(e.url)) openMainUrlHandler?.(e.url);
+  });
+  window.webContents.on('will-redirect', e => { if (!isSamePcbPage(e.url)) e.preventDefault(); });
   window.webContents.on('will-attach-webview', e => e.preventDefault());
   window.on('page-title-updated', e => e.preventDefault());
   window.once('ready-to-show', () => reveal(window, workArea));
@@ -54,8 +87,9 @@ export function showPcbLayout() {
   });
 }
 
-export function registerPcbShortcut() {
-  if (!registered) registered = globalShortcut.register(shortcut, showPcbLayout);
+export function registerPcbShortcut(onOpenMainUrl?: (targetUrl: string) => void) {
+  if (onOpenMainUrl) openMainUrlHandler = onOpenMainUrl;
+  if (!registered) registered = globalShortcut.register(shortcut, () => showPcbLayout());
   if (!registered) console.warn('PCB 快捷键被占用，可从托盘打开外围整理');
 }
 export function unregisterPcbShortcut() {

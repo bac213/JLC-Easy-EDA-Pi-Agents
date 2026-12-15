@@ -232,6 +232,11 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
           toolCalls: 4,
           lastToolName: "eda_pcb_preview_copper",
           lastAssistantText: "已完成 2 步联动精修并核验 5 段 M4b 同层铜线可直连。",
+          steps: [
+            { tool: "eda_pcb_inspect_selection", status: "done", detail: "anchor U1, 2 degradations" },
+            { tool: "eda_pcb_trial_edit", status: "done", detail: "move C88" },
+            { tool: "eda_pcb_preview_copper", status: "done", detail: "5 segments verified" },
+          ],
         },
         sessionProposals: [
           {
@@ -264,6 +269,7 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     );
 
     expect(html).toContain("Agent 多步布局与补线");
+    expect(html).toContain("展开");
     expect(html).toContain("对话实况");
     expect(html).toContain("/?session=sess-pcb-1");
     expect(html).toContain("2 步联动");

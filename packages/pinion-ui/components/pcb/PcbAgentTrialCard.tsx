@@ -1,6 +1,7 @@
 "use client";
 
-import { Check, Cpu, ExternalLink, Eye, LoaderCircle, Route, Sparkles, Square, X } from "lucide-react";
+import { useState } from "react";
+import { Check, ChevronDown, ChevronUp, Cpu, ExternalLink, Eye, LoaderCircle, Route, Sparkles, Square, X } from "lucide-react";
 import {
   agentEditLabel,
   trialChoices,
@@ -62,6 +63,25 @@ export function PcbAgentTrialCard({
   const proposal = choices[selected];
   const deltas = report && proposal ? computeAgentMetricDeltas(report.baseline, proposal.metrics) : [];
   const multiActive = Boolean(layoutSession?.starting || layoutSession?.isStreaming);
+  const [traceExpanded, setTraceExpanded] = useState(false);
+
+  const openSessionLive = (sessionId: string, sessionUrl: string) => {
+    if (typeof BroadcastChannel !== "undefined" && sessionId) {
+      try {
+        const ch = new BroadcastChannel("pinion-session-nav");
+        ch.postMessage({ type: "open-session", sessionId });
+        ch.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof window !== "undefined") {
+      const opened = window.open(sessionUrl, "_blank", "noopener,noreferrer");
+      if (!opened) {
+        setTraceExpanded(true);
+      }
+    }
+  };
 
   return (
     <div className="border-b border-line bg-accent/[0.045] px-3.5 py-3 text-[12.5px]">
@@ -154,17 +174,34 @@ export function PcbAgentTrialCard({
                 {layoutSession.sessionName}
               </span>
             </div>
-            {layoutSession.sessionUrl && (
-              <a
-                href={layoutSession.sessionUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-accent/35 bg-accent/12 px-2 py-0.5 text-[10.5px] font-medium text-accent transition hover:bg-accent/20"
-              >
-                <span>对话实况</span>
-                <ExternalLink size={10} />
-              </a>
-            )}
+            <div className="flex shrink-0 items-center gap-1">
+              {(layoutSession.steps?.length || layoutSession.fullAssistantText || layoutSession.lastAssistantText) ? (
+                <button
+                  type="button"
+                  onClick={() => setTraceExpanded((v) => !v)}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-line-strong bg-raised/70 px-1.5 py-0.5 text-[10.5px] text-fg-muted transition hover:bg-raised hover:text-fg"
+                >
+                  <span>{traceExpanded ? "收起" : "展开"}</span>
+                  {traceExpanded ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+                </button>
+              ) : null}
+              {layoutSession.sessionUrl && (
+                <a
+                  href={layoutSession.sessionUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openSessionLive(layoutSession.sessionId, layoutSession.sessionUrl);
+                  }}
+                  title="在 Pinion 主窗口打开此会话实况"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-accent/35 bg-accent/12 px-2 py-0.5 text-[10.5px] font-medium text-accent transition hover:bg-accent/20"
+                >
+                  <span>对话实况</span>
+                  <ExternalLink size={10} />
+                </a>
+              )}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-fg-muted">
             <Cpu size={11} className="shrink-0 text-accent" />
@@ -183,9 +220,40 @@ export function PcbAgentTrialCard({
               {layoutSession.error}
             </div>
           )}
-          {layoutSession.lastAssistantText && (
-            <p className="line-clamp-4 whitespace-pre-wrap rounded-lg border border-line/80 bg-app/65 px-2 py-1.5 text-[11.5px] leading-relaxed text-fg-secondary">
-              {layoutSession.lastAssistantText}
+          {traceExpanded && layoutSession.steps && layoutSession.steps.length > 0 && (
+            <ol className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-line/80 bg-app/70 px-2 py-1.5 font-mono text-[10.5px]">
+              {layoutSession.steps.map((st, idx) => (
+                <li key={`${st.tool}-${idx}`} className="flex items-start gap-1.5">
+                  <span className={cn(
+                    "mt-px shrink-0",
+                    st.status === "error"
+                      ? "text-danger"
+                      : st.status === "running"
+                        ? "text-accent"
+                        : "text-success",
+                  )}>
+                    {idx + 1}.
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <span className="font-medium text-fg">{TOOL_LABELS[st.tool] ?? st.tool}</span>
+                    {st.detail && (
+                      <p className="truncate text-[10px] text-fg-subtle">{st.detail}</p>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+          {(layoutSession.fullAssistantText || layoutSession.lastAssistantText) && (
+            <p
+              className={cn(
+                "whitespace-pre-wrap rounded-lg border border-line/80 bg-app/65 px-2 py-1.5 text-[11.5px] leading-relaxed text-fg-secondary",
+                traceExpanded ? "max-h-60 overflow-y-auto" : "line-clamp-4",
+              )}
+            >
+              {traceExpanded
+                ? (layoutSession.fullAssistantText || layoutSession.lastAssistantText)
+                : layoutSession.lastAssistantText}
             </p>
           )}
           {sessionProposals.length > 0 && onApplyProposal && (

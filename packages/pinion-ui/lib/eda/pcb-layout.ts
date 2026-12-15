@@ -153,6 +153,11 @@ export type ChatPcbProposalItem = {
   warning?: string;
   degradations: { code: string; severity: "blocker" | "warn"; summary: string }[];
 };
+export type PcbLayoutSessionStep = {
+  tool: string;
+  status: "done" | "error" | "running";
+  detail?: string;
+};
 export type PcbLayoutSessionState = {
   sessionId: string;
   sessionName: string;
@@ -163,6 +168,8 @@ export type PcbLayoutSessionState = {
   toolCalls: number;
   lastToolName?: string | null;
   lastAssistantText?: string;
+  fullAssistantText?: string;
+  steps?: PcbLayoutSessionStep[];
   error?: string | null;
 };
 export type Approval = { scope?: Scope; ticket: string | null; expires: number; review: Review; translation?: Review; relief?:Relief; pcb: string;

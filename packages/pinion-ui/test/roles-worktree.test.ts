@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { buildRoleSpawnConfig } from "@/lib/pi/roles";
 
@@ -100,5 +101,19 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
     // Legacy placeholder role ids map seamlessly onto the official 4 PCB roles
     expect(buildRoleSpawnConfig("pcb_orchestrator", process.cwd(), "s-legacy-1").extraEnv.EDA_AGENT_ROLE).toBe("pcb_floorplan");
     expect(buildRoleSpawnConfig("pcb_route", process.cwd(), "s-legacy-2").extraEnv.EDA_AGENT_ROLE).toBe("pcb_layout");
+
+    // In monorepo checkouts, pcb_layout must ALWAYS resolve live eda-tools (with eda_pcb_inspect_selection)
+    // and pcb-layout.md even if release/agent/pi-home has stale assets.
+    const layoutCfg = buildRoleSpawnConfig("pcb_layout", process.cwd(), "s-live-assets");
+    const extIdx = layoutCfg.extraCliArgs.indexOf("--extension");
+    const promptIdx = layoutCfg.extraCliArgs.indexOf("--system-prompt");
+    expect(extIdx).toBeGreaterThanOrEqual(0);
+    expect(promptIdx).toBeGreaterThanOrEqual(0);
+    const extFile = layoutCfg.extraCliArgs[extIdx + 1] ?? "";
+    const promptFile = layoutCfg.extraCliArgs[promptIdx + 1] ?? "";
+    expect(fs.existsSync(extFile)).toBe(true);
+    expect(fs.existsSync(promptFile)).toBe(true);
+    expect(fs.readFileSync(extFile, "utf8")).toContain("eda_pcb_inspect_selection");
+    expect(promptFile.replace(/\\/g, "/")).toMatch(/prompts\/pcb-layout\.md$/);
   });
 });

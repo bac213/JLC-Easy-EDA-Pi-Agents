@@ -276,6 +276,12 @@ export class ProcessManager {
       });
       await this.runtimePrepared;
       env.DATABASE_URL ??= 'file:' + path.join(dataDir, 'pinion.db');
+    } else {
+      this.runtimePrepared ??= this.syncMonorepoAssets(repoDir, piHome).catch(error => {
+        this.runtimePrepared = undefined;
+        this.log('desktop', '同步开发期 agent-assets 失败：' + (error instanceof Error ? error.message : String(error)));
+      });
+      await this.runtimePrepared;
     }
 
     if (name === 'daemon') {
@@ -307,8 +313,30 @@ export class ProcessManager {
 
   private async prepareRuntime(runtimeDir: string, piHome: string, workspaces: string): Promise<void> {
     await mkdir(workspaces, { recursive: true });
+    await mkdir(piHome, { recursive: true });
     const assets = path.join(runtimeDir, 'pi-assets');
-    if (existsSync(assets)) await cp(assets, piHome, { recursive: true, force: false });
+    if (!existsSync(assets)) return;
+    // Keep user-owned files (auth.json, models.json, mcp.json, tools-config.json, memory/) intact...
+    await cp(assets, piHome, { recursive: true, force: false });
+    // ...while always refreshing managed code/prompt/lesson assets on upgrade.
+    for (const managed of ['extensions', 'prompts', 'lessons', 'subcircuits']) {
+      const src = path.join(assets, managed);
+      if (existsSync(src)) {
+        await cp(src, path.join(piHome, managed), { recursive: true, force: true });
+      }
+    }
+  }
+
+  private async syncMonorepoAssets(repoDir: string, piHome: string): Promise<void> {
+    const assets = path.join(repoDir, 'packages', 'agent-assets');
+    if (!existsSync(assets)) return;
+    await mkdir(piHome, { recursive: true });
+    for (const managed of ['extensions', 'prompts', 'lessons', 'subcircuits']) {
+      const src = path.join(assets, managed);
+      if (existsSync(src)) {
+        await cp(src, path.join(piHome, managed), { recursive: true, force: true });
+      }
+    }
   }
 
   private async launch(name: ServiceName): Promise<void> {
