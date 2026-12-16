@@ -7,6 +7,7 @@ import {
   CircleAlert,
   ClipboardList,
   LoaderCircle,
+  RefreshCw,
   ShieldAlert,
 } from "lucide-react";
 import type { PcbInspectorTab, PcbTransactionManifest } from "@/lib/eda/pcb-workbench";
@@ -22,6 +23,10 @@ export function PcbTransactionFooter({
   movesCount,
   turnsCount,
   manifest,
+  canRebind = false,
+  activeClearanceRefs = [],
+  onClearClearances,
+  onRebind,
   onClose,
   onGoToPlan,
   onConfirm,
@@ -36,6 +41,10 @@ export function PcbTransactionFooter({
   movesCount: number;
   turnsCount: number;
   manifest: PcbTransactionManifest;
+  canRebind?: boolean;
+  activeClearanceRefs?: string[];
+  onClearClearances?: () => void;
+  onRebind?: () => void;
   onClose: () => void;
   onGoToPlan: () => void;
   onConfirm: () => void;
@@ -143,6 +152,17 @@ export function PcbTransactionFooter({
           />
         </button>
 
+        {activeClearanceRefs.length > 0 && onClearClearances && stage === "ready" && !isDemo && (
+          <button
+            type="button"
+            onClick={onClearClearances}
+            title="当前生效着持久装配留空（已在画布以虚线标出），点击一键清空并重算"
+            className="btn-press inline-flex items-center gap-1 rounded-lg border border-warning/40 bg-warning/12 px-2.5 py-1.5 text-[11.5px] font-medium text-warning transition hover:bg-warning/20"
+          >
+            <span>清空留空 ({activeClearanceRefs.join("、")})</span>
+          </button>
+        )}
+
         <button
           type="button"
           disabled={loading}
@@ -152,7 +172,18 @@ export function PcbTransactionFooter({
           {stage === "ready" ? "取消" : "关闭"}
         </button>
 
-        {stage === "ready" && panel === "routes" && manifest.combinedWriteAllowed && onConfirmCombined ? (
+        {canRebind && onRebind ? (
+          <button
+            type="button"
+            disabled={loading}
+            onClick={onRebind}
+            title="保留当前摆件方案，按嘉立创最新画布重新核验无碰后继续写入"
+            className="btn-press inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-1.5 text-[12.5px] font-semibold text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+          >
+            <RefreshCw size={13.5} />
+            <span>按当前画布重新核验</span>
+          </button>
+        ) : stage === "ready" && panel === "routes" && manifest.combinedWriteAllowed && onConfirmCombined ? (
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -185,8 +216,12 @@ export function PcbTransactionFooter({
           stage !== "done" && (
             <button
               type="button"
-              disabled={!manifest.writeAllowed}
-              title={manifest.writeBlockReason ?? "将当前方案整组写入嘉立创并回读"}
+              disabled={stage !== "ready" || !manifest.writeAllowed}
+              title={
+                stage !== "ready"
+                  ? "当前方案尚未就绪，请先重新核验或重新读取"
+                  : manifest.writeBlockReason ?? "将当前方案整组写入嘉立创并回读"
+              }
               onClick={(e) => {
                 if (e.isTrusted) onConfirm();
               }}

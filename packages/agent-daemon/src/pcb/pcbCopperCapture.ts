@@ -1,6 +1,6 @@
 import { capture } from './pcbCapture.js';
 import { revision } from './pcbCanvasTx.js';
-import { assertCanvas, selectedIds, requireState, NM, type Scene } from './scene.js';
+import { assertCanvas, requireState, NM, type Scene } from './scene.js';
 
 // The 4.1.128 API exposes an untyped rule deck. Only accept the observed
 // single default table; never guess the unit, an override or a layer index.
@@ -64,8 +64,8 @@ export async function readCopperRules(d:EDA['pcb_Drc'],requested:string[]) {
 export async function copper(eda:EDA,input:{target:Scene['target'];ids:string[];stamp:string}) {
   const {target,ids}=input;
   const source=await revision(eda);
-  const {scene,stamp}=await capture(eda,target);
-  requireState(stamp===input.stamp,'画布或选区变化，补线预览已失效');
+  const {scene,stamp}=await capture(eda,{target,ignoreSelection:true});
+  requireState(stamp===input.stamp,'画布几何已变化，补线预览已失效');
   const parts=scene.parts.filter(p=>ids.includes(p.id));
   requireState(ids.length<=25 && parts.length===ids.length,'补线范围与画布不符');
   const requested=[...new Set(parts.flatMap(c=>c.pins.map(p=>p.net)).filter(Boolean))];
@@ -95,8 +95,8 @@ export async function copper(eda:EDA,input:{target:Scene['target'];ids:string[];
     a:{xNm:Math.round(l.getState_StartX()*NM),yNm:Math.round(l.getState_StartY()*NM)},
     b:{xNm:Math.round(l.getState_EndX()*NM),yNm:Math.round(l.getState_EndY()*NM)}
   }));
-  requireState(JSON.stringify(rules)===JSON.stringify(await read()) && source===await revision(eda) &&
-    JSON.stringify(scene.selected)===JSON.stringify(await selectedIds(eda)),'补线采样期间画布、规则或选区变化');
+  requireState(JSON.stringify(rules)===JSON.stringify(await read()) && source===await revision(eda),
+    '补线采样期间画布或规则变化');
   await assertCanvas(eda,target);
   return {stamp,...rules,pads,lines};
 }

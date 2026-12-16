@@ -30,6 +30,10 @@ export async function POST(req: Request) {
     typeof command.proposalId!=="string" ||
     Object.keys(command).some(k=>!["action","ticket","proposalId"].includes(k))))
     return Response.json({ok:false,error:"采纳方案只接受当前预览票据与候选编号"},{status:400});
+  if(command?.action==="rebindProposal" && (typeof command.ticket!=="string" ||
+    (command.choice!==undefined && !["best","translation","before"].includes(command.choice)) ||
+    Object.keys(command).some(k=>!["action","ticket","choice"].includes(k))))
+    return Response.json({ok:false,error:"重新核验只接受当前预览票据与方案选择"},{status:400});
   if(command?.action==="agent"){
     if(Object.keys(command).some(k=>!["action","ticket","prior","locked","background"].includes(k)) ||
       (command.background!==undefined && command.background!==true))

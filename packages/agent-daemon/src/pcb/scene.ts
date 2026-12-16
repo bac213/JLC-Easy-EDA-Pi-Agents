@@ -149,9 +149,13 @@ async function collect(eda: EDA, target: PlacementTarget) {
   return rows;
 }
 
-export async function readScene(eda: EDA, expected?: PlacementTarget): Promise<Scene> {
+export async function readScene(
+  eda: EDA,
+  expected?: PlacementTarget,
+  options?: { ignoreSelection?: boolean },
+): Promise<Scene> {
   const target = await assertCanvas(eda, expected);
-  const selected = await selectedIds(eda);
+  const selected = options?.ignoreSelection ? [] : await selectedIds(eda);
   const outlines = await eda.pcb_PrimitivePolyline.getAll(undefined, 11);
   requireState(outlines.length === 1, '只支持单个独立矩形板框');
   const outline = outlines[0], outlineId = outline.getState_PrimitiveId();
@@ -220,6 +224,8 @@ export async function readScene(eda: EDA, expected?: PlacementTarget): Promise<S
   const parts = [...bodies.values()].sort(order);
   for (const part of parts) part.pins.sort(order);
   await assertCanvas(eda, target);
-  requireState(JSON.stringify(selected) === JSON.stringify(await selectedIds(eda)), '读取期间选区已变化');
+  if (!options?.ignoreSelection) {
+    requireState(JSON.stringify(selected) === JSON.stringify(await selectedIds(eda)), '读取期间选区已变化');
+  }
   return { target, selected, board, outlineId, parts, silk: silk.sort(order), obstacles: obstacles.sort(order) };
 }

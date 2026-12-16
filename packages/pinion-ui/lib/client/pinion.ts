@@ -332,6 +332,8 @@ export class PinionClient {
         this.pcbAction<Approval>({action:"adjust",ticket,edit,stage,prior}),
       adoptProposal: (ticket: string, proposalId: string) =>
         this.pcbAction<Approval>({ action: "adoptProposal", ticket, proposalId }),
+      rebindProposal: (ticket: string, choice?: Choice) =>
+        this.pcbAction<Approval>({ action: "rebindProposal", ticket, choice }),
       agent: (ticket:string,prior?:"before",locked?:string[]) =>
         this.pcbAction<AgentReport>({action:"agent",ticket,prior,locked}),
       startAgent: (ticket:string,prior?:"before",locked?:string[]) =>

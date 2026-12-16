@@ -29,14 +29,14 @@ import { comparePeripherals, planPeripherals, preparePeripherals, type Proposal 
 import { askAdvisor, withPinNames, type PriorityAdvice, type PriorityAdvisor } from './placementPriority.js';
 import type { SchematicSnapshot } from './schematicMap.js';
 import { compareTrial, localEvidence, runAgent, type LayoutAgent } from './layoutAgent.js';
-import { bomLabel, clear, expand, EDGE, GAP, requireState, type Pin, type Scene } from './scene.js';
+import { bomLabel, clear, expand, EDGE, GAP, GRID, requireState, type Pin, type Scene } from './scene.js';
 
 interface Cli {
   callCliCommand(path: string, input?: Record<string, unknown>, timeout?: number): Promise<unknown>;
 }
 type Lock = <T>(fn: () => Promise<T>) => Promise<T>;
 type Prepared=ReturnType<typeof comparePeripherals>;
-type History={edit:Edit;plan:Proposal}[];
+type History={edit:Edit;plan:Proposal;adopted?:true}[];
 const historyLocks=(history:History)=>[...new Set(history.flatMap(({edit})=>editRefs(edit)))];
 type CopperSnapshot = {
   choice: 'best' | 'translation' | 'before';
@@ -45,7 +45,7 @@ type CopperSnapshot = {
   proposedSegments: number;
   copperDigest: string;
 };
-type Ticket = { session: string; target: Scene['target']; stamp: string; expires: number; plan: Proposal; translation?: Proposal;
+type Ticket = { session: string; target: Scene['target']; selected: string[]; stamp: string; expires: number; plan: Proposal; translation?: Proposal;
   advice?:PriorityAdvice; before?:Proposal; copper?: CopperSnapshot;
   discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>; groupChanges:Map<string,string[]>; previous?:Proposal;
     root:Prepared;history:History;fromBefore:boolean} };
@@ -195,11 +195,13 @@ export function createPcbLayout(
   resolveConstraints?: (scene: Scene) => PcbConstraints | null | undefined,
 ) {
   const pending = new Map<string, Ticket & {restore?:Ticket}>();
+  const inFlightConfirms = new Set<string>();
   const previews = new Map<string, symbol>();
   const jobs=new Map<string,AbortController>();
   const trials=new Map<string,{id:string;status:TrialStatus}>();
   function retire(id:string) {
     pending.delete(id);
+    inFlightConfirms.delete(id);
     trials.delete(id);
     jobs.get(id)?.abort();
   }
@@ -217,8 +219,18 @@ export function createPcbLayout(
     const timeout = method === 'apply' || method === 'applyCombined' ? 45000 : 20000;
     return cli.callCliCommand('invoke', { session, code, timeout, ...(args ? { args } : {}) }, timeout);
   }
-  async function snap(session: string, expected?: Scene['target'] | { launchTab: string }) {
-    const data = await invoke(session, 'capture', expected) as { scene: Scene; stamp: string };
+  async function snap(
+    session: string,
+    expected?: Scene['target'] | { launchTab: string },
+    ignoreSelection = false,
+  ) {
+    const arg = ignoreSelection
+      ? {
+          target: expected && !('launchTab' in expected) ? expected : undefined,
+          ignoreSelection: true,
+        }
+      : expected;
+    const data = await invoke(session, 'capture', arg) as { scene: Scene; stamp: string };
     requireState(data?.scene?.target?.tab && /^[0-9a-f]{64}$/.test(data.stamp), '画布快照不完整');
     return data;
   }
@@ -249,7 +261,7 @@ export function createPcbLayout(
     const discovery = pair && scope && toggled ? {scene,toggled,allowed:new Set(scope.links.map(l=>l.ref)),groupChanges,previous,
       root:pair,history:[],fromBefore:false} : undefined;
     const id = plan.moves.length || discovery?.allowed.size ? randomUUID() : null;
-    if (id) pending.set(id, {session,target:scene.target,stamp,expires,plan,translation,discovery,advice,before});
+    if (id) pending.set(id, {session,target:scene.target,selected:scene.selected.slice(),stamp,expires,plan,translation,discovery,advice,before});
     const brief = resolveBrief?.(scene) ?? null;
     const constraints = resolveConstraints?.(scene) ?? null;
     const anchorBody = scene.parts.find((p) => p.ref === review.anchor.ref);
@@ -506,6 +518,137 @@ export function createPcbLayout(
         if(previews.get(current.session)===generation) previews.delete(current.session);
       }
     }
+    if (action === 'rebindProposal') {
+      keys('ticket', 'choice');
+      requireState(typeof ticket === 'string', '请选择当前预览');
+      const current = pending.get(ticket);
+      requireState(current, '预览已过期或已使用，请重新读取');
+      requireState(!inFlightConfirms.has(ticket), '该方案正在写入，请勿重复操作');
+      const reqChoice = body.choice;
+      const chosenPlan =
+        reqChoice === 'translation' && current.translation
+          ? current.translation
+          : reqChoice === 'before' && !current.discovery?.history.length && current.before
+            ? current.before
+            : current.plan;
+      requireState(chosenPlan.moves.length, '没有可重新核验的摆件方案');
+      return lock(async () => {
+        const live = await snap(current.session, current.target, true);
+        const oldScene = current.discovery?.scene;
+        const oldAnchor = oldScene?.parts.find((p) => p.id === chosenPlan.anchor);
+        const liveAnchor = live.scene.parts.find((p) => p.id === chosenPlan.anchor);
+        requireState(liveAnchor, '目标主件在当前画布中已不存在，请重新读取选区');
+        const anchorDx = oldAnchor ? liveAnchor.xNm - oldAnchor.xNm : 0;
+        const anchorDy = oldAnchor ? liveAnchor.yNm - oldAnchor.yNm : 0;
+        const oldPartsById = new Map((oldScene?.parts ?? []).map((p) => [p.id, p]));
+        const livePartsById = new Map(live.scene.parts.map((p) => [p.id, p]));
+        const snapGridNm = (v: number) => Math.round(v / GRID) * GRID;
+        const reprojectedMoves = chosenPlan.moves
+          .map((m) => {
+            const livePart = livePartsById.get(m.id);
+            requireState(livePart, `器件 ${m.ref} 在当前画布中已不存在，请重新读取`);
+            const oldPart = oldPartsById.get(m.id);
+            if (!oldPart) return m;
+            const targetX = oldPart.xNm + m.dxNm + anchorDx;
+            const targetY = oldPart.yNm + m.dyNm + anchorDy;
+            const targetRot = (oldPart.rotation + (m.turn ?? 0) + 360) % 360;
+            const turn = ((targetRot - livePart.rotation) % 360 + 360) % 360;
+            return {
+              ...m,
+              dxNm: snapGridNm(targetX - livePart.xNm),
+              dyNm: snapGridNm(targetY - livePart.yNm),
+              ...(turn === 90 || turn === 180 || turn === 270
+                ? { turn: turn as 90 | 180 | 270 }
+                : { turn: undefined }),
+            };
+          })
+          .filter((m) => m.dxNm !== 0 || m.dyNm !== 0 || Boolean(m.turn));
+        requireState(reprojectedMoves.length > 0, '当前画布中所有器件已处于目标位置，无需写入');
+        const liveBrief = resolveBrief?.(live.scene) ?? null;
+        const liveDecoupling = chosenPlan.decoupling?.length
+          ? chosenPlan.decoupling
+          : resolveVerifiedDecouplingForScene(live.scene, liveBrief);
+        const liveAssembly = current.discovery?.scene.assembly?.length
+          ? current.discovery.scene.assembly
+          : chosenPlan.assembly;
+        const enrichedLive: Scene = {
+          ...live.scene,
+          selected: current.selected.slice(),
+          ...(liveDecoupling.length ? { decoupling: liveDecoupling } : {}),
+          ...(liveAssembly?.length ? { assembly: liveAssembly } : {}),
+        };
+        const toggled = current.discovery?.toggled;
+        const candidatePlan: Proposal = {
+          ...chosenPlan,
+          moves: reprojectedMoves,
+          ...(liveAssembly?.length ? { assembly: liveAssembly } : {}),
+          ...(liveDecoupling.length ? { decoupling: liveDecoupling } : {}),
+        };
+        const conflicts = auditPlanClearance(enrichedLive, candidatePlan, toggled);
+        requireState(
+          conflicts.length === 0,
+          `当前画布变动后与方案存在 ${conflicts.length} 处冲突（${conflicts.map((c) => c.ref).slice(0, 4).join('、')}），请重新读取选区`,
+        );
+        const verifiedPlan = placementPolicy(enrichedLive, toggled).checkEdits(reprojectedMoves);
+        const root = comparePeripherals(enrichedLive, toggled, current.discovery?.previous, current.advice);
+        const scope = root.scope;
+        const groupChanges = new Map<string, string[]>();
+        if (scope) {
+          const included = new Set(scope.links.filter((l) => l.active).map((l) => l.ref));
+          for (const { refs } of scope.groups) {
+            const missing = refs.filter((r) => !included.has(r));
+            for (const ref of refs) groupChanges.set(ref, missing.length ? missing : refs.slice());
+          }
+        }
+        const fallbackRef = verifiedPlan.moves[0]?.ref ?? '';
+        const history: History = [
+          {
+            edit: { kind: 'move', ref: fallbackRef, rightMm: 0, upMm: 0 },
+            plan: verifiedPlan,
+            adopted: true,
+          },
+        ];
+        const guides = inspectEdit(enrichedLive, verifiedPlan, root.priorities, root.feeds);
+        const review = drawing(enrichedLive, verifiedPlan, guides);
+        const nextExpires = Date.now() + lifetime;
+        const nextId = randomUUID();
+        retire(ticket);
+        pending.set(nextId, {
+          session: current.session,
+          target: enrichedLive.target,
+          selected: current.selected.slice(),
+          stamp: live.stamp,
+          expires: nextExpires,
+          plan: verifiedPlan,
+          translation: root.best !== root.base ? root.base : undefined,
+          advice: current.advice,
+          before: root.relief?.before,
+          copper: undefined,
+          discovery: scope && toggled
+            ? {
+                scene: enrichedLive,
+                toggled,
+                allowed: new Set(scope.links.map((l) => l.ref)),
+                groupChanges,
+                previous: current.discovery?.previous,
+                root,
+                history,
+                fromBefore: false,
+              }
+            : undefined,
+        });
+        return {
+          ticket: nextId,
+          expires: nextExpires,
+          pcb: enrichedLive.target.pcb.slice(-8),
+          review,
+          ...(scope ? { scope } : {}),
+          editDepth: history.length,
+          historyLocks: historyLocks(history),
+          ...(root.best !== root.base ? { translation: drawing(enrichedLive, root.base) } : {}),
+        };
+      });
+    }
     if (action === 'confirm') keys('ticket','choice');
     else if (action === 'confirmCombined') keys('ticket','choice','copperDigest');
     else if (action === 'toggle') keys('ticket','ref','group','prior');
@@ -516,7 +659,9 @@ export function createPcbLayout(
       '请求无效',
     );
     const approval = pending.get(ticket);
-    retire(ticket); // consume synchronously before any await, even on failure
+    if (action === 'cancel' || action === 'toggle') {
+      retire(ticket); // consume synchronously before any await
+    }
     if (action === 'cancel') return { cancelled: true };
     requireState(approval, '预览已过期或已使用，请重新读取');
     const toggled = approval.discovery?.toggled;
@@ -537,18 +682,24 @@ export function createPcbLayout(
         if(previews.get(approval.session)===generation) previews.delete(approval.session);
       }
     }
+    requireState(!inFlightConfirms.has(ticket), '该方案已使用或正在写入，请勿重复提交');
     const { choice } = body;
     const isCombined = action === 'confirmCombined';
-    if (isCombined) {
-      requireState(
-        (choice === 'best' || choice === 'translation' ||
-          (choice === 'before' && !approval.discovery?.history.length && !!approval.before)) &&
-          typeof body.copperDigest === 'string' && /^[0-9a-f]{64}$/.test(body.copperDigest),
-        '请先完成当前方案的补线预览后再确认组合写入',
-      );
-    } else {
-      requireState(approval.translation ? choice === 'best' || choice === 'translation' ||
-        (choice === 'before' && !approval.discovery?.history.length && !!approval.before) : choice === undefined, '请选择预览中的方案');
+    try {
+      if (isCombined) {
+        requireState(
+          (choice === 'best' || choice === 'translation' ||
+            (choice === 'before' && !approval.discovery?.history.length && !!approval.before)) &&
+            typeof body.copperDigest === 'string' && /^[0-9a-f]{64}$/.test(body.copperDigest),
+          '请先完成当前方案的补线预览后再确认组合写入',
+        );
+      } else {
+        requireState(approval.translation ? choice === 'best' || choice === 'translation' ||
+          (choice === 'before' && !approval.discovery?.history.length && !!approval.before) : choice === undefined, '请选择预览中的方案');
+      }
+    } catch (err) {
+      retire(ticket);
+      throw err;
     }
     const plan = choice === 'translation' ? approval.translation! : choice === 'before' ? approval.before! : approval.plan;
     requireState(plan.moves.length, '该方案没有变更');
@@ -563,68 +714,139 @@ export function createPcbLayout(
         '补线预览已过期或与当前摆放方案不匹配，请重新生成补线预览',
       );
     }
+    inFlightConfirms.add(ticket);
     return lock(async () => {
-      const { target, session, stamp } = approval;
-      // A long editing session must not become a long-lived write permit.
-      const expires=Math.min(approval.expires,Date.now()+60_000);
-      const live = await snap(session, target);
-      requireState(live.stamp === stamp && Date.now() < expires, '画布或选区变化，预览已失效，未写入');
-      if(approval.discovery?.scene.assembly?.length)
-        live.scene={...live.scene,assembly:approval.discovery.scene.assembly};
-      const verifiedDecoupling = approval.plan.decoupling?.length
-        ? approval.plan.decoupling
-        : approval.discovery?.scene.decoupling;
-      if(verifiedDecoupling?.length)
-        live.scene={...live.scene,decoupling:verifiedDecoupling};
-      const pair = toggled || choice === 'best' || choice === 'before'
-        ? comparePeripherals(live.scene,toggled,approval.discovery?.previous,approval.advice) : undefined;
-      let fresh = choice === 'before' ? pair?.relief?.before :
-        pair ? (choice === 'translation' ? pair.base : pair.best) : planPeripherals(live.scene);
-      const cached=approval.discovery;
-      if(cached?.history.length && choice!=='translation') {
-        fresh=cached.fromBefore?pair?.relief?.before:pair?.best;
-        requireState(fresh,'调整基线已失效，未写入');
-        for(const step of cached.history) {
-          fresh=snapEdit(live.scene,fresh,cached.toggled,step.edit);
-          requireState(JSON.stringify(fresh)===JSON.stringify(step.plan),'调整结果已变化，未写入');
-        }
-      }
-      requireState(JSON.stringify(fresh) === JSON.stringify(plan), '画布或选区变化，预览已失效，未写入');
       try {
-        // Bind the exact chosen poses (and approved copper strokes for M4c) to this snapshot across CLI serialization.
-        const edited=!!cached?.history.length && choice!=='translation';
-        if (isCombined && copperSnap) {
-          const strokes = copperSnap.strokes;
+        requireState(pending.get(ticket) === approval, '预览已过期或已使用，请重新读取');
+        const { target, session, stamp, selected } = approval;
+        // A long editing session must not become a long-lived write permit.
+        const expires = Math.min(approval.expires, Date.now() + 60_000);
+        if (Date.now() >= expires) {
+          retire(ticket);
+          throw new Error('预览已过期，未写入');
+        }
+        const live = await snap(session, target, true);
+        requireState(
+          Date.now() < expires,
+          '预览已过期，未写入',
+        );
+        requireState(
+          live.stamp === stamp,
+          '画布器件或走线在预览后发生了真实变动，预览已失效，未写入。可点击「按当前画布重新核验」保留当前方案继续写入。',
+        );
+        live.scene = {
+          ...live.scene,
+          selected: selected.slice(),
+          ...(approval.discovery?.scene.assembly?.length ? { assembly: approval.discovery.scene.assembly } : {}),
+        };
+        const verifiedDecoupling = approval.plan.decoupling?.length
+          ? approval.plan.decoupling
+          : approval.discovery?.scene.decoupling;
+        if (verifiedDecoupling?.length) {
+          live.scene = { ...live.scene, decoupling: verifiedDecoupling };
+        }
+        const cached = approval.discovery;
+        const hasAdoptedHistory = Boolean(cached?.history.some((step) => step.adopted));
+        if (cached?.history.length && choice !== 'translation' && hasAdoptedHistory) {
+          // Multi-step non-Klotski adopted proposals are verified directly against live board geometry & policy
+          // rather than replaying a single legacy snapEdit step.
+          const verified = placementPolicy(live.scene, cached.toggled).checkEdits(plan.moves);
+          requireState(JSON.stringify(verified) === JSON.stringify(plan), '调整结果与当前画布不符，未写入');
+        } else {
+          const pair = toggled || choice === 'best' || choice === 'before'
+            ? comparePeripherals(live.scene, toggled, approval.discovery?.previous, approval.advice) : undefined;
+          let fresh = choice === 'before' ? pair?.relief?.before :
+            pair ? (choice === 'translation' ? pair.base : pair.best) : planPeripherals(live.scene);
+          if (cached?.history.length && choice !== 'translation') {
+            fresh = cached.fromBefore ? pair?.relief?.before : pair?.best;
+            requireState(fresh, '调整基线已失效，未写入');
+            for (const step of cached.history) {
+              fresh = snapEdit(live.scene, fresh, cached.toggled, step.edit);
+              requireState(JSON.stringify(fresh) === JSON.stringify(step.plan), '调整结果已变化，未写入');
+            }
+          }
+          requireState(JSON.stringify(fresh) === JSON.stringify(plan), '画布几何与预览不符，未写入');
+        }
+        try {
+          // Bind the exact chosen poses (and approved copper strokes for M4c) + initial selection to this snapshot.
+          const edited = !!cached?.history.length && choice !== 'translation';
+          if (isCombined && copperSnap) {
+            const strokes = copperSnap.strokes;
+            const digest = createHash('sha256')
+              .update(
+                JSON.stringify([
+                  stamp,
+                  expires,
+                  plan,
+                  strokes,
+                  toggled,
+                  ...(edited ? [true] : []),
+                  selected,
+                ]),
+              )
+              .digest('hex');
+            const receipt = (await invoke(session, 'applyCombined', {
+              target,
+              plan,
+              strokes,
+              stamp,
+              expires,
+              digest,
+              toggled,
+              ...(edited ? { edited: true } : {}),
+              selected,
+            })) as { moved: number; addedTracks: number };
+            requireState(
+              receipt?.moved === plan.moves.length && receipt?.addedTracks === strokes.length,
+              '组合提交回执不一致',
+            );
+            retire(ticket);
+            return {
+              count: receipt.moved,
+              addedTracks: receipt.addedTracks,
+              proposedSegments: copperSnap.proposedSegments,
+            };
+          }
           const digest = createHash('sha256')
-            .update(JSON.stringify([stamp, expires, plan, strokes, toggled, ...(edited ? [true] : [])]))
+            .update(
+              JSON.stringify([
+                stamp,
+                expires,
+                plan,
+                toggled,
+                ...(edited ? [true] : []),
+                selected,
+              ]),
+            )
             .digest('hex');
-          const receipt = (await invoke(session, 'applyCombined', {
+          const count = await invoke(session, 'apply', {
             target,
             plan,
-            strokes,
             stamp,
             expires,
             digest,
             toggled,
             ...(edited ? { edited: true } : {}),
-          })) as { moved: number; addedTracks: number };
-          requireState(
-            receipt?.moved === plan.moves.length && receipt?.addedTracks === strokes.length,
-            '组合提交回执不一致',
-          );
-          return {
-            count: receipt.moved,
-            addedTracks: receipt.addedTracks,
-            proposedSegments: copperSnap.proposedSegments,
-          };
+            selected,
+          });
+          requireState(count === plan.moves.length, '提交回执不一致');
+          retire(ticket);
+          return { count };
+        } catch (error) {
+          const msg = String(error);
+          if (msg.includes('方案摘要不符') || msg.includes('候选授权不匹配')) {
+            retire(ticket);
+            throw error;
+          }
+          if (msg.includes('已整组回滚并核验') || msg.includes('未写入')) {
+            throw error;
+          }
+          // Uncertain commit state: must retire ticket so caller cannot accidentally double-write.
+          retire(ticket);
+          throw new Error(`提交状态未确认，请先检查画布，不要重试。${error}`);
         }
-        const digest = createHash('sha256').update(JSON.stringify([stamp, expires, plan, toggled,...(edited?[true]:[])])).digest('hex');
-        const count = await invoke(session, 'apply', { target, plan, stamp, expires, digest, toggled, ...(edited?{edited:true}:{}) });
-        requireState(count === plan.moves.length, '提交回执不一致');
-        return { count };
-      } catch (error) {
-        if (String(error).includes('已整组回滚并核验') || String(error).includes('未写入')) throw error;
-        throw new Error(`提交状态未确认，请先检查画布，不要重试。${error}`);
+      } finally {
+        inFlightConfirms.delete(ticket);
       }
     });
   };
@@ -778,7 +1000,7 @@ export function createPcbLayout(
     const fallbackRef = verifiedPlan.moves[0]?.ref ?? '';
     const recordEdit: Edit =
       representativeEdit ?? { kind: 'move', ref: fallbackRef, rightMm: 0, upMm: 0 };
-    history.push({ edit: recordEdit, plan: verifiedPlan });
+    history.push({ edit: recordEdit, plan: verifiedPlan, adopted: true });
     const guides = inspectEdit(scene, verifiedPlan, root.priorities, root.feeds);
     const review = drawing(scene, verifiedPlan, guides);
     current.expires = renew(current.expires);

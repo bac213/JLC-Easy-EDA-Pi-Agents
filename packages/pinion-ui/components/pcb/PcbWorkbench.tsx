@@ -235,6 +235,9 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       );
       setChoice("best");
       setStageMode("placement");
+      if (result.review.assembly?.length) {
+        setLayers((prev) => ({ ...prev, occupancy: true }));
+      }
       const persistedLocks = (result.persistedConstraints?.lockedRefs ?? []).map((l) => l.ref);
       setLockedRefs([...new Set([result.review.anchor.ref, ...persistedLocks])]);
       newView((n) => n + 1);
@@ -565,12 +568,9 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       if ("edges" in request) {
         setLayers(prev => ({ ...prev, occupancy: true }));
         const stored = next.review.assembly?.find((a) => a.ref === request.ref);
-        if (stored && stored.edges.some((v) => v > 0)) {
-          syncConstraints({
-            action: "upsert",
-            assembly_clearances: [{ ref: request.ref, edges_mm: stored.edges, source: "human", reason: "工作台装配留空" }],
-          });
-        } else {
+        // Clearing an assembly clearance removes any stale persisted entry on disk;
+        // casual non-zero trials stay session-scoped so they never silently poison future reads.
+        if (!stored || !stored.edges.some((v) => v > 0)) {
           syncConstraints({
             action: "remove",
             assembly_clearances: [request.ref],
@@ -716,6 +716,41 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     } finally {
       busy.current = false;
     }
+  }
+
+  async function rebindToLiveCanvas() {
+    if (isDemo || busy.current || !approval?.ticket || !review?.moves.length) return;
+    busy.current = true;
+    setStage("reading");
+    setMessage("");
+    setPatch(undefined);
+    try {
+      const next = await layout.rebindProposal(
+        approval.ticket,
+        approval.translation ? choice : undefined,
+      );
+      setApproval(next);
+      setChoice("best");
+      if (next.review.assembly?.length) {
+        setLayers((prev) => ({ ...prev, occupancy: true }));
+      }
+      setNow(Date.now());
+      setStage("ready");
+      setMessage("已按当前嘉立创画布重新核验无碰撞，可以直接点「确认写入」。");
+    } catch (e) {
+      setStage("error");
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  async function clearActiveClearances() {
+    if (isDemo || busy.current || !approval?.ticket) return;
+    const refs = (review?.assembly ?? []).map((a) => a.ref);
+    if (!refs.length) return;
+    syncConstraints({ action: "remove", assembly_clearances: refs });
+    await load(session);
   }
 
   async function confirmCombined() {
@@ -1039,6 +1074,17 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         movesCount={review?.moves.length ?? 0}
         turnsCount={turns}
         manifest={manifest}
+        canRebind={Boolean(
+          stage === "error" &&
+            !isDemo &&
+            approval?.ticket &&
+            review?.moves.length &&
+            now < approval.expires &&
+            (message.includes("未写入") || message.includes("已整组回滚并核验")),
+        )}
+        activeClearanceRefs={(review?.assembly ?? []).map((a) => a.ref)}
+        onClearClearances={() => void clearActiveClearances()}
+        onRebind={() => void rebindToLiveCanvas()}
         onClose={close}
         onGoToPlan={() => {
           setPatch(undefined);

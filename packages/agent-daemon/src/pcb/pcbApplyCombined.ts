@@ -31,9 +31,10 @@ export async function applyCombined(
     toggled?: string[];
     digest: string;
     edited?: true;
+    selected?: string[];
   },
 ) {
-  const { scene, stamp } = await capture(eda, input.target);
+  const { scene, stamp } = await capture(eda, { target: input.target, ignoreSelection: Boolean(input.selected) });
   requireState(stamp === input.stamp && Date.now() < input.expires, '预览已过期，未写入');
   requireState(
     Array.isArray(input.strokes) &&
@@ -50,6 +51,7 @@ export async function applyCombined(
       input.strokes,
       input.toggled,
       ...(input.edited ? [true] : []),
+      ...(input.selected ? [input.selected] : []),
     ]),
   );
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', data));
@@ -57,20 +59,19 @@ export async function applyCombined(
     Array.from(digest, (n) => n.toString(16).padStart(2, '0')).join('') === input.digest,
     '组合方案摘要不符，未写入',
   );
-  const policy = placementPolicy(
-    {
-      ...scene,
-      ...(input.plan.assembly?.length ? { assembly: input.plan.assembly } : {}),
-      ...(input.plan.decoupling?.length ? { decoupling: input.plan.decoupling } : {}),
-    },
-    input.toggled,
-  );
+  const scopedScene: Scene = {
+    ...scene,
+    ...(input.selected ? { selected: input.selected } : {}),
+    ...(input.plan.assembly?.length ? { assembly: input.plan.assembly } : {}),
+    ...(input.plan.decoupling?.length ? { decoupling: input.plan.decoupling } : {}),
+  };
+  const policy = placementPolicy(scopedScene, input.toggled);
   const verified = input.edited
     ? policy.checkEdits(input.plan.moves)
     : policy.check(() => input.plan.moves);
   requireState(JSON.stringify(verified) === JSON.stringify(input.plan), '候选授权不匹配');
 
-  const anchor = scene.parts.find((p) => p.id === verified.anchor);
+  const anchor = scopedScene.parts.find((p) => p.id === verified.anchor);
   requireState(anchor && (anchor.layer === 1 || anchor.layer === 2), '主件层别不支持同层补线');
   const strokeNets = [...new Set(input.strokes.map((s) => s.net))];
   const { rules, nets } = await readCopperRules(eda.pcb_Drc, strokeNets);
