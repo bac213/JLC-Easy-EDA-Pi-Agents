@@ -176,6 +176,8 @@ export type PcbLayoutSessionState = {
 };
 export type Approval = { scope?: Scope; ticket: string | null; expires: number; review: Review; translation?: Review; relief?:Relief; pcb: string;
   clearanceChange?: {warning:string}; briefEvidence?: BriefEvidenceItem[]; persistedConstraints?: PersistedConstraintsPayload;
+  layoutMode?: "relaxed" | "compact";
+  relaxedMetrics?: { crossings: number; blockedExits: number; crowdedPairs: number; totalWireMm: number; durationMs: number };
   editDepth?:number; historyLocks?:string[]; restoredBefore?:boolean; trial?:true };
 export type Choice = "best" | "translation" | "before";
 type Metrics={missed:number;crossings:number;blocked:number;affected:number;localMm:number;bends:number;unresolved:number};

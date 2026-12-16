@@ -13,6 +13,7 @@
   --pcb-part-locked: var(--pinion-accent);
   --pcb-copper-top: #f97316;
   --pcb-copper-bottom: #38bdf8;
+  --pcb-copper-inner: #c084fc;
   --pcb-copper-existing: color-mix(in srgb, var(--pinion-fg-subtle) 62%, transparent);
   --pcb-guide-local: var(--pinion-warning);
   --pcb-guide-exit: var(--pinion-info);
@@ -26,6 +27,7 @@ html[data-theme="light"] .pcb-workbench {
   --pcb-grid-dot: color-mix(in srgb, var(--pinion-line-strong) 82%, transparent);
   --pcb-copper-top: #ea580c;
   --pcb-copper-bottom: #0284c7;
+  --pcb-copper-inner: #9333ea;
   --pcb-copper-existing: color-mix(in srgb, var(--pinion-fg-muted) 50%, transparent);
   --pcb-obstacle-fill: color-mix(in srgb, var(--pinion-fg-muted) 16%, transparent);
 }
@@ -110,6 +112,23 @@ html[data-theme="light"] .pcb-workbench {
   stroke-linecap: round;
   stroke-linejoin: round;
   fill: none;
+}
+
+.pcb-copper-proposed-inner {
+  stroke: var(--pcb-copper-inner);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.pcb-via-ring {
+  fill: var(--pcb-copper-top);
+  stroke: var(--pinion-fg);
+  stroke-width: 1.2;
+}
+
+.pcb-via-hole {
+  fill: var(--pinion-code-bg);
 }
 
 .pcb-copper-existing {

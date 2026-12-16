@@ -4,33 +4,24 @@ import {
   CircuitBoard,
   Clock,
   FlaskConical,
-  Layers,
   Moon,
   RefreshCw,
-  Route,
-  ShieldCheck,
+  ShieldAlert,
+  SlidersHorizontal,
   Sun,
+  X,
 } from "lucide-react";
 import type { Session } from "@/lib/eda/pcb-layout";
-import type { PcbStageMode, TicketCountdown } from "@/lib/eda/pcb-workbench";
+import type { TicketCountdown } from "@/lib/eda/pcb-workbench";
 import { cn } from "@/lib/utils";
 import { useTheme } from "../ThemeProvider";
 
-const STAGES: ReadonlyArray<{
-  id: PcbStageMode;
-  label: string;
-  badge?: string;
-  icon: typeof Layers;
-}> = [
-  { id: "placement", label: "布局摆件", icon: Layers },
-  { id: "routing", label: "补线预览", badge: "M4b", icon: Route },
-  { id: "rules", label: "证据与约束", badge: "M4a+", icon: ShieldCheck },
-];
-
 export function PcbHeader({
   pcbId,
-  stageMode,
-  onStageMode,
+  layoutMode,
+  onSelectLayoutMode,
+  activeClearanceRefs = [],
+  onClearClearances,
   countdown,
   windows,
   session,
@@ -41,8 +32,10 @@ export function PcbHeader({
   onToggleDemo,
 }: {
   pcbId?: string;
-  stageMode: PcbStageMode;
-  onStageMode: (mode: PcbStageMode) => void;
+  layoutMode: "relaxed" | "compact";
+  onSelectLayoutMode?: (mode: "relaxed" | "compact") => void;
+  activeClearanceRefs?: string[];
+  onClearClearances?: () => void;
   countdown: TicketCountdown;
   windows: Session[];
   session: string;
@@ -53,9 +46,11 @@ export function PcbHeader({
   onToggleDemo: () => void;
 }) {
   const { theme, toggleTheme } = useTheme();
+  const showCountdown =
+    countdown.state === "demo" || countdown.state === "warn" || countdown.state === "expired";
 
   return (
-    <header className="glass-chrome relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b px-3.5 py-2.5 sm:px-4">
+    <header className="glass-chrome relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b px-3.5 py-2 sm:px-4">
       <div className="flex min-w-0 items-center gap-2.5">
         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-success/30 bg-success/12 text-success shadow-[0_4px_14px_-6px_var(--pinion-success)]">
           <CircuitBoard size={17} />
@@ -63,7 +58,7 @@ export function PcbHeader({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-fg">
-              PCB 工作台
+              PCB 局部布局工作台
             </h1>
             {pcbId && (
               <span className="hidden rounded-md border border-line bg-raised/80 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-fg-muted sm:inline-flex">
@@ -73,68 +68,97 @@ export function PcbHeader({
           </div>
           <p className="hidden truncate text-[10.5px] text-fg-subtle lg:block">
             {isDemo
-              ? "离线合成板演示 · CODER 外围布局与 M4b 补线原型（只读）"
-              : "固定主件 · 外围整理 · Agent 试排 · 确认后成组写入"}
+              ? "离线合成板演示（只读）"
+              : "Rust 宽松布局与 3D 走线 · Agent 多步精修 · 确认后原子写入嘉立创"}
           </p>
         </div>
       </div>
 
-      {/* Stage switcher — pre-wires M4b / M4a+ / M5 navigation */}
-      <div
-        role="group"
-        aria-label="PCB 工作台阶段"
-        className="glass-pill hidden items-center gap-0.5 rounded-xl border p-0.5 md:flex"
-      >
-        {STAGES.map((st) => {
-          const Icon = st.icon;
-          const active = stageMode === st.id;
-          return (
-            <button
-              key={st.id}
-              type="button"
-              aria-pressed={active}
-              onClick={() => onStageMode(st.id)}
-              className={cn(
-                "btn-press flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition",
-                active
-                  ? "bg-raised text-fg shadow-[0_1px_2px_var(--pinion-shadow-color)]"
-                  : "text-fg-muted hover:bg-raised/50 hover:text-fg",
-              )}
-            >
-              <Icon size={12.5} className={active ? "text-success" : "text-fg-subtle"} />
-              <span>{st.label}</span>
-              {st.badge && (
-                <span className="rounded border border-line bg-app/70 px-1 py-px font-mono text-[9px] text-fg-subtle">
-                  {st.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      {/* Relaxed vs Compact layout style switch */}
+      {!isDemo && onSelectLayoutMode && (
+        <div
+          role="group"
+          aria-label="布局松紧风格"
+          className="glass-pill inline-flex items-center gap-0.5 rounded-xl border p-0.5"
+        >
+          {(
+            [
+              {
+                id: "relaxed" as const,
+                label: "宽松好走线",
+                hint: "Rust 分层走廊 + 模拟退火松弛：优先留走线缝、不堵引脚、内小外大",
+              },
+              {
+                id: "compact" as const,
+                label: "紧凑省面积",
+                hint: "经典最短距离紧贴排布，适合空间极度紧张的小板",
+              },
+            ] as const
+          ).map((opt) => {
+            const active = layoutMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={loading}
+                aria-pressed={active}
+                title={opt.hint}
+                onClick={() => {
+                  if (!active) onSelectLayoutMode(opt.id);
+                }}
+                className={cn(
+                  "btn-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50",
+                  active
+                    ? "bg-raised text-fg shadow-[0_1px_2px_var(--pinion-shadow-color)]"
+                    : "text-fg-muted hover:bg-raised/50 hover:text-fg",
+                )}
+              >
+                {opt.id === "relaxed" && (
+                  <SlidersHorizontal size={11.5} className={active ? "text-success" : "text-fg-subtle"} />
+                )}
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Explicit active assembly-clearance warning pill (no more invisible keepout walls!) */}
+      {!isDemo && activeClearanceRefs.length > 0 && onClearClearances && (
+        <button
+          type="button"
+          disabled={loading}
+          onClick={onClearClearances}
+          title="当前对这些器件生效着装配留空（画布已以橙色虚线框标出），点击一键清空并重算"
+          className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-warning/40 bg-warning/12 px-2.5 py-1 text-[11.5px] font-medium text-warning transition hover:bg-warning/20 disabled:opacity-50"
+        >
+          <ShieldAlert size={12.5} />
+          <span>留空生效：{activeClearanceRefs.join("、")}</span>
+          <X size={11.5} />
+        </button>
+      )}
 
       <div className="ml-auto flex flex-wrap items-center gap-1.5">
-        {/* Live ticket countdown pill */}
-        <span
-          title={
-            countdown.state === "demo"
-              ? "离线演示模式无真实写板票据"
-              : "预览剩余时间。暂存调整、改归属、设置留空或启动试排会续期；确认前仍需复核画布。"
-          }
-          className={cn(
-            "inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-medium tabular-nums",
-            countdown.state === "demo"
-              ? "border-accent/35 bg-accent/12 text-accent"
-              : countdown.state === "expired"
-                ? "border-danger/35 bg-danger/12 text-danger"
-                : countdown.state === "warn"
-                  ? "border-warning/40 bg-warning/12 text-warning"
-                  : "border-line bg-raised/70 text-fg-muted",
-          )}
-        >
-          {countdown.state === "demo" ? <FlaskConical size={11.5} /> : <Clock size={11.5} />}
-          <span>{countdown.text}</span>
-        </span>
+        {showCountdown && (
+          <span
+            title={
+              countdown.state === "demo"
+                ? "离线演示模式无真实写板票据"
+                : "预览票据即将过期或已过期，点击重新读取即可续期"
+            }
+            className={cn(
+              "inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] font-medium tabular-nums",
+              countdown.state === "demo"
+                ? "border-accent/35 bg-accent/12 text-accent"
+                : countdown.state === "expired"
+                  ? "border-danger/35 bg-danger/12 text-danger"
+                  : "border-warning/40 bg-warning/12 text-warning",
+            )}
+          >
+            {countdown.state === "demo" ? <FlaskConical size={11.5} /> : <Clock size={11.5} />}
+            <span>{countdown.text}</span>
+          </span>
+        )}
 
         {!isDemo && (
           <select
@@ -155,20 +179,16 @@ export function PcbHeader({
           </select>
         )}
 
-        <button
-          type="button"
-          onClick={onToggleDemo}
-          title={isDemo ? "退出离线演示，返回读取真实嘉立创窗口" : "切换到离线合成板演示场景（只读）"}
-          className={cn(
-            "btn-press inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition",
-            isDemo
-              ? "border-accent/40 bg-accent/15 text-accent hover:bg-accent/25"
-              : "border-line-strong bg-raised/70 text-fg-secondary hover:bg-active hover:text-fg",
-          )}
-        >
-          <FlaskConical size={12.5} />
-          <span className="hidden sm:inline">{isDemo ? "退出离线演示" : "离线演示"}</span>
-        </button>
+        {isDemo && (
+          <button
+            type="button"
+            onClick={onToggleDemo}
+            className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/15 px-2.5 py-1 text-[12px] font-medium text-accent transition hover:bg-accent/25"
+          >
+            <FlaskConical size={12.5} />
+            <span>退出离线演示</span>
+          </button>
+        )}
 
         {!isDemo && (
           <button
@@ -185,7 +205,7 @@ export function PcbHeader({
         <button
           type="button"
           onClick={toggleTheme}
-          title={theme === "light" ? "切换至 Obsidian 深色主题" : "切换至 Ceramic 浅色主题"}
+          title={theme === "light" ? "切换至深色主题" : "切换至浅色主题"}
           aria-label="切换主题"
           className="btn-press inline-flex items-center justify-center rounded-lg border border-line bg-raised/70 p-1.5 text-fg-muted transition hover:bg-active hover:text-fg"
         >

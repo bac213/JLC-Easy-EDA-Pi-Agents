@@ -149,7 +149,8 @@ export interface PcbCopperPoint {
 
 export interface PcbCopperSegment {
   id: string;
-  layer: "top" | "bottom";
+  layer: "top" | "bottom" | "inner";
+  layerId?: number;
   net: string;
   widthMm: number;
   status: "proposed" | "preserved" | "unsupported";
@@ -167,14 +168,34 @@ export interface PcbCopperSegment {
   reason?: string;
 }
 
+export interface PcbCopperVia {
+  id: string;
+  connId: string;
+  net: string;
+  xNm: number;
+  yNm: number;
+  holeNm: number;
+  diameterNm: number;
+  fromLayer: number;
+  toLayer: number;
+}
+
 export interface PcbCopperPreview {
+  engine?: "rust-3d" | "ts-fallback";
+  memoryBytes?: number;
+  iterationsUsed?: number;
+  durationMs?: number;
   segments: PcbCopperSegment[];
+  vias?: PcbCopperVia[];
   exits: number;
   unresolvedExits: number;
   widthMm: number;
   trackMm: number;
   padMm: number;
   edgeMm: number;
+  viaHoleMm?: number;
+  viaDiameterMm?: number;
+  note?: string;
   copperDigest?: string;
 }
 
@@ -434,6 +455,7 @@ export interface PcbTransactionManifest {
   rotateCount: number;
   addedCopperCount: number;
   combinedCopperCount: number;
+  addedViaCount: number;
   preservedCopperCount: number;
   unsupportedCopperCount: number;
   unresolvedGuideCount: number;
@@ -449,13 +471,14 @@ export function buildTransactionManifest(opts: {
   approval: Approval | null;
   review: Review | null | undefined;
   copperSegments?: PcbCopperSegment[];
+  copperVias?: PcbCopperVia[];
   copperDigest?: string;
   stage: string;
   trial: boolean;
   isDemo: boolean;
   routing?: boolean;
 }): PcbTransactionManifest {
-  const { approval, review, copperSegments = [], copperDigest, stage, trial, isDemo } = opts;
+  const { approval, review, copperSegments = [], copperVias = [], copperDigest, stage, trial, isDemo } = opts;
   const moves = review?.moves ?? [];
   const moveCount = moves.length;
   const rotateCount = moves.filter((m) => m.to !== undefined).length;
@@ -467,10 +490,10 @@ export function buildTransactionManifest(opts: {
   let writeBlockReason: string | undefined;
   if (isDemo) {
     writeBlockReason = "离线演示模式严格只读，不会写入任何真实板卡";
-  } else if (opts.routing) {
-    writeBlockReason = "补线仅供预览。返回拟放后只能确认摆件，不写铜线。";
+  } else if (opts.routing && !copperDigest) {
+    writeBlockReason = "走线正在核验或仅为只读预览，不会写入未核验铜线。";
   } else if (trial) {
-    writeBlockReason = "正在对比 Agent 建议，请先「采纳到预览」再确认写入";
+    writeBlockReason = "正在对比建议，请先「采纳为待写方案」再确认写入";
   } else if (stage === "expired") {
     writeBlockReason = "预览票据已过期，请重新读取当前选区";
   } else if (!approval?.ticket) {
@@ -485,30 +508,32 @@ export function buildTransactionManifest(opts: {
   if (isDemo) {
     combinedWriteBlockReason = "离线演示模式严格只读，不会写入铜线";
   } else if (trial) {
-    combinedWriteBlockReason = "请先采纳当前 Agent 建议再执行 M4c 组合写入";
+    combinedWriteBlockReason = "请先采纳当前建议再一并写入走线";
   } else if (stage !== "ready") {
     combinedWriteBlockReason = "当前状态不可组合写入";
   } else if (!approval?.ticket || moveCount === 0) {
-    combinedWriteBlockReason = "当前预览无有效票据或无拟放器件";
+    combinedWriteBlockReason = "当前预览无有效票据或无拟调整器件";
   } else if (!copperDigest || proposedCopperCount === 0) {
-    combinedWriteBlockReason = "需先通过 M4b 实板规则核验生成可写同层铜线段";
+    combinedWriteBlockReason = "切到「走线」页通过实板规则核验后，可连同铜线与过孔一并写入";
   }
 
   const combinedWriteAllowed = !combinedWriteBlockReason;
+  const addedViaCount = combinedWriteAllowed ? copperVias.length : 0;
   return {
     moveCount,
     rotateCount,
     addedCopperCount: isDemo ? proposedCopperCount : 0,
     combinedCopperCount: combinedWriteAllowed ? proposedCopperCount : 0,
+    addedViaCount,
     preservedCopperCount,
     unsupportedCopperCount,
     unresolvedGuideCount,
     scopeNote:
       proposedCopperCount > 0 && isDemo
-        ? `演示清单：${moveCount} 件摆件 + ${proposedCopperCount} 条 M4b 拟增同层铜线（只读预览）`
+        ? `演示清单：${moveCount} 件摆件 + ${proposedCopperCount} 条拟增走线（只读预览）`
         : combinedWriteAllowed
-          ? `M4c 组合事务就绪：支持「仅确认摆件（${moveCount} 件）」或「原子写入摆件 + ${proposedCopperCount} 条已核验同层铜线」（SHA-256 摘要绑定）`
-          : "当前为纯摆件事务：只更新获准器件坐标与直角旋转，不写铜线、不改原理图与网表",
+          ? `组合写入就绪：可「仅写入摆件（${moveCount} 件）」或「原子写入摆件 + ${proposedCopperCount} 条铜线${addedViaCount ? ` + ${addedViaCount} 个过孔` : ""}」`
+          : "当前为纯摆件写入：只更新获准器件坐标与直角旋转，不写铜线、不改原理图与网表",
     undoNote: "确认后不自动保存，可在嘉立创 PCB 内按一次 Ctrl+Z 整组撤销",
     writeAllowed: !writeBlockReason,
     writeBlockReason,

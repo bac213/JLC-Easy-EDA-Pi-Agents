@@ -1,6 +1,7 @@
 "use client";
 
-import { ArrowRight, Cpu, Crosshair, LockKeyhole, Scan } from "lucide-react";
+import { useState } from "react";
+import { ArrowRight, ChevronDown, ChevronUp, Cpu, Crosshair, LockKeyhole, Scan } from "lucide-react";
 import {
   chooseReview,
   editWarnings,
@@ -116,6 +117,7 @@ export function PcbInspector({
   onApplyChatProposal?: (proposal: ChatPcbProposalItem, openCopper?: boolean) => void;
   onDismissChatProposal?: (id: string) => void;
 }) {
+  const [skippedOpen, setSkippedOpen] = useState(false);
   const canAgent =
     (isDemo || (Boolean(approval.ticket) && approval.editDepth !== undefined)) &&
     choice !== "translation" &&
@@ -123,17 +125,23 @@ export function PcbInspector({
     stage === "ready";
 
   const routeUnresolved = (details.routes ?? []).filter((r) => Boolean(r.reason)).length;
-  const copperPending = copperSegments.filter(s => s.status === "unsupported").length;
+  const copperPending = copperSegments.filter((s) => s.status === "unsupported").length;
+  const copperProposed = copperSegments.filter((s) => s.status === "proposed").length;
+  const activeTabId: PcbInspectorTab = panel === "skipped" ? "scope" : panel;
+  // 3 plain-Chinese workflow tabs replacing cryptic 拟放 / 归属 / 引线 / 保留
   const tabDefs: ReadonlyArray<{ id: PcbInspectorTab; label: string; count?: number; warn?: boolean }> = [
-    { id: "plan", label: "拟放", count: review.moves.length },
-    { id: "scope", label: "归属", count: Math.max(0, links.length - included) },
+    {
+      id: "scope",
+      label: "1. 范围",
+      count: links.length > 0 ? links.length : review.skipped.length || undefined,
+    },
+    { id: "plan", label: "2. 摆件", count: review.moves.length },
     {
       id: "routes",
-      label: copperSegments.length > 0 ? "引线·铜" : "引线",
-      count: copper ? copperPending || copperSegments.filter(s=>s.status==="proposed").length : routeUnresolved || details.routes?.length,
+      label: "3. 走线",
+      count: copper ? copperPending || copperProposed : routeUnresolved || details.routes?.length,
       warn: copper ? copperPending > 0 : routeUnresolved > 0,
     },
-    { id: "skipped", label: "保留", count: review.skipped.length },
   ];
 
   return (
@@ -204,14 +212,14 @@ export function PcbInspector({
           </div>
         )}
 
-        {/* 4 Extensible Inspector Tabs */}
+        {/* 3 Plain-Chinese Workflow Tabs */}
         <div
-          className="mt-2.5 grid grid-cols-4 gap-1 rounded-xl border border-line bg-app/75 p-0.5"
+          className="mt-2.5 grid grid-cols-3 gap-1 rounded-xl border border-line bg-app/75 p-0.5"
           role="tablist"
-          aria-label="外围清单"
+          aria-label="局部布局步骤"
         >
           {tabDefs.map((tab) => {
-            const activeTab = panel === tab.id;
+            const activeTab = activeTabId === tab.id;
             return (
               <button
                 key={tab.id}
@@ -419,19 +427,43 @@ export function PcbInspector({
             )}
           </>
         )}
-        {panel === "scope" && (
-          <PcbScopeEvidenceTab
-            anchorRef={review.anchor.ref}
-            scope={scope}
-            links={links}
-            included={included}
-            editDepth={approval.editDepth ?? 0}
-            canToggle={!isDemo && stage === "ready"}
-            evidence={evidence}
-            constraints={constraints}
-            onHighlight={onHighlight}
-            onToggle={onToggleOwnership}
-          />
+        {(panel === "scope" || panel === "skipped") && (
+          <div>
+            <PcbScopeEvidenceTab
+              anchorRef={review.anchor.ref}
+              scope={scope}
+              links={links}
+              included={included}
+              editDepth={approval.editDepth ?? 0}
+              canToggle={!isDemo && stage === "ready"}
+              evidence={evidence}
+              constraints={constraints}
+              onHighlight={onHighlight}
+              onToggle={onToggleOwnership}
+            />
+            {review.skipped.length > 0 && (
+              <div className="border-t border-line">
+                <button
+                  type="button"
+                  onClick={() => setSkippedOpen((v) => !v)}
+                  className="flex w-full items-center justify-between bg-raised/85 px-4 py-2 text-left text-[11.5px] font-medium text-fg-muted transition hover:text-fg"
+                >
+                  <span>未纳入调整的器件及原因（{review.skipped.length} 件）</span>
+                  {skippedOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                </button>
+                {(skippedOpen || panel === "skipped") && (
+                  <div className="divide-y divide-line/60 border-t border-line/60">
+                    {review.skipped.map((s, i) => (
+                      <div key={i} className="px-4 py-2 text-[12px]">
+                        <b className="font-mono text-fg">{s.ref}</b>
+                        <p className="mt-0.5 text-[11.5px] text-fg-muted">{s.reason}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {panel === "routes" && (
@@ -443,22 +475,6 @@ export function PcbInspector({
             copperMessage={copperMessage}
             onFocusNet={onFocusNet}
           />
-        )}
-
-        {panel === "skipped" && (
-          <div>
-            <div className="sticky top-0 z-10 bg-raised/90 px-4 py-1.5 text-[11px] font-medium text-fg-muted backdrop-blur-sm">
-              {review.skipped.length ? `保留原位（${review.skipped.length}）` : "无额外保留项"}
-            </div>
-            <div className="divide-y divide-line/60">
-              {review.skipped.map((s, i) => (
-                <div key={i} className="px-4 py-2.5 text-[12.5px]">
-                  <b className="font-mono text-fg">{s.ref}</b>
-                  <p className="mt-0.5 text-[11.5px] text-fg-muted">{s.reason}</p>
-                </div>
-              ))}
-            </div>
-          </div>
         )}
       </div>
 

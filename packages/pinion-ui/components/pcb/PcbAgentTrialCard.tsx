@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 const TOOL_LABELS: Record<string, string> = {
   eda_pcb_inspect_selection: "读取局部选区与降质体检",
   eda_pcb_trial_edit: "沙盒试排摆件",
-  eda_pcb_preview_copper: "M4b 同层补引线核验",
+  eda_pcb_preview_copper: "3D 实体走线与过孔核验",
   eda_pcb_constraints: "同步持久化约束",
   eda_pcb_export_module_digest: "导出模块压缩摘要",
   search_design_lessons: "查阅 PCB 反降质规范",
@@ -97,7 +97,7 @@ export function PcbAgentTrialCard({
               {multiActive ? <LoaderCircle size={13} className="animate-spin" /> : <Sparkles size={13} />}
               <span>{multiActive ? "多步会话执行中…" : "Agent 多步布局与补线"}</span>
             </button>
-            {multiActive && onStopSession ? (
+            {multiActive && onStopSession && (
               <button
                 type="button"
                 onClick={onStopSession}
@@ -105,17 +105,6 @@ export function PcbAgentTrialCard({
               >
                 <Square size={10} />
                 停止
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={running}
-                onClick={onRun}
-                title="仅执行单轮快速摆件试排（不建会话）"
-                className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong bg-panel/70 px-2 py-1 text-[11px] text-fg-muted transition hover:bg-raised hover:text-fg disabled:opacity-50"
-              >
-                {running ? <LoaderCircle size={11} className="animate-spin" /> : null}
-                <span>{running ? "单轮中…" : "单轮快试"}</span>
               </button>
             )}
           </>
@@ -154,8 +143,8 @@ export function PcbAgentTrialCard({
       {!running && !layoutSession && !report && !error && (
         <p className="mt-2 text-[11.5px] leading-relaxed text-fg-subtle">
           {!isDemo && onStartSession
-            ? "自动创建独立「PCB 局部布局 (pcb_layout)」会话，复用当前选区多步精修摆件、识别脚本降质并联动 M4b 同层补引线核验。"
-            : "点击后将局部器件、网络与引线发给「PCB 局部布局 (pcb_layout)」角色模型（支持视觉时附局部渲染图），在当前基线上独立复核。"}
+            ? "自动创建独立「PCB 局部布局」会话，多步自由腾挪摆件、识别脚本降质并联动 3D 实体走线核验。"
+            : "点击后模拟 Agent 对当前选区的布局审查与精修建议。"}
         </p>
       )}
 
@@ -280,7 +269,7 @@ export function PcbAgentTrialCard({
                     <div className="mt-1 inline-flex items-center gap-1 rounded border border-success/35 bg-success/10 px-1.5 py-0.5 font-mono text-[10.5px] text-success">
                       <Route size={10.5} />
                       <span>
-                        M4b 铜线 {sp.copperSummary.proposedCount} 段可直连
+                        3D 实体走线 {sp.copperSummary.proposedCount} 段可连
                         {sp.copperSummary.unsupportedCount > 0
                           ? ` · 待处理 ${sp.copperSummary.unsupportedCount}`
                           : ""}
@@ -296,7 +285,7 @@ export function PcbAgentTrialCard({
                       className="btn-press inline-flex items-center gap-1 rounded-lg bg-success px-2.5 py-1 text-[11px] font-medium text-primary-fg transition hover:brightness-110 disabled:opacity-45"
                     >
                       <Route size={11} />
-                      <span>采纳{(sp.stepCount ?? 1) > 1 ? `全部 ${sp.stepCount} 步` : ""}并补引线</span>
+                      <span>采纳为待写方案并看走线</span>
                     </button>
                     <button
                       type="button"

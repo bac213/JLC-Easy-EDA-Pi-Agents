@@ -10,48 +10,43 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
-import type { PcbInspectorTab, PcbTransactionManifest } from "@/lib/eda/pcb-workbench";
+import type { PcbTransactionManifest } from "@/lib/eda/pcb-workbench";
 import { cn } from "@/lib/utils";
 
 export function PcbTransactionFooter({
   stage,
   statusText,
+  planSourceLabel,
   loading,
   isDemo,
   isTrialView,
-  panel,
   movesCount,
   turnsCount,
   manifest,
   canRebind = false,
-  activeClearanceRefs = [],
-  onClearClearances,
   onRebind,
   onClose,
-  onGoToPlan,
   onConfirm,
   onConfirmCombined,
 }: {
   stage: string;
   statusText: string;
+  planSourceLabel?: string;
   loading: boolean;
   isDemo: boolean;
   isTrialView: boolean;
-  panel: PcbInspectorTab;
   movesCount: number;
   turnsCount: number;
   manifest: PcbTransactionManifest;
   canRebind?: boolean;
-  activeClearanceRefs?: string[];
-  onClearClearances?: () => void;
   onRebind?: () => void;
   onClose: () => void;
-  onGoToPlan: () => void;
   onConfirm: () => void;
   onConfirmCombined?: () => void;
 }) {
   const [manifestOpen, setManifestOpen] = useState(false);
   const displayCopperCount = manifest.combinedCopperCount || manifest.addedCopperCount;
+  const displayViaCount = manifest.addedViaCount || 0;
 
   return (
     <footer className="glass-chrome relative z-20 shrink-0 border-t px-4 py-2.5">
@@ -61,7 +56,7 @@ export function PcbTransactionFooter({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-semibold text-fg">
               <ClipboardList size={13.5} className="text-accent" />
-              事务变更清单（M4c 分项核验）
+              写板变更清单{planSourceLabel ? ` · ${planSourceLabel}` : ""}
             </span>
             <span
               className={cn(
@@ -72,7 +67,7 @@ export function PcbTransactionFooter({
               )}
             >
               {manifest.combinedWriteAllowed
-                ? "允许摆件+同层铜线原子写入"
+                ? `允许摆件 + 走线${displayViaCount ? " + 过孔" : ""}原子写入`
                 : manifest.writeAllowed
                   ? "允许纯摆件写入"
                   : "写保护中"}
@@ -86,8 +81,10 @@ export function PcbTransactionFooter({
               </div>
             </div>
             <div className="rounded-lg border border-line bg-app/70 px-2.5 py-1.5">
-              <div className="font-sans text-[10px] text-fg-subtle">拟新增铜线</div>
-              <div className="mt-0.5 text-fg">{displayCopperCount} 条</div>
+              <div className="font-sans text-[10px] text-fg-subtle">拟新增走线/过孔</div>
+              <div className="mt-0.5 text-fg">
+                {displayCopperCount} 线{displayViaCount ? ` / ${displayViaCount} 孔` : ""}
+              </div>
             </div>
             <div className="rounded-lg border border-line bg-app/70 px-2.5 py-1.5">
               <div className="font-sans text-[10px] text-fg-subtle">保留已有铜</div>
@@ -144,24 +141,13 @@ export function PcbTransactionFooter({
         >
           <ClipboardList size={12.5} />
           <span className="font-mono tabular-nums">
-            变更清单 · {manifest.moveCount}件/{displayCopperCount}铜
+            变更清单 · {manifest.moveCount}件/{displayCopperCount}线{displayViaCount ? `/${displayViaCount}孔` : ""}
           </span>
           <ChevronUp
             size={12}
             className={cn("transition-transform", !manifestOpen && "rotate-180")}
           />
         </button>
-
-        {activeClearanceRefs.length > 0 && onClearClearances && stage === "ready" && !isDemo && (
-          <button
-            type="button"
-            onClick={onClearClearances}
-            title="当前生效着持久装配留空（已在画布以虚线标出），点击一键清空并重算"
-            className="btn-press inline-flex items-center gap-1 rounded-lg border border-warning/40 bg-warning/12 px-2.5 py-1.5 text-[11.5px] font-medium text-warning transition hover:bg-warning/20"
-          >
-            <span>清空留空 ({activeClearanceRefs.join("、")})</span>
-          </button>
-        )}
 
         <button
           type="button"
@@ -183,35 +169,32 @@ export function PcbTransactionFooter({
             <RefreshCw size={13.5} />
             <span>按当前画布重新核验</span>
           </button>
-        ) : stage === "ready" && panel === "routes" && manifest.combinedWriteAllowed && onConfirmCombined ? (
+        ) : stage === "ready" && manifest.combinedWriteAllowed && onConfirmCombined ? (
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onGoToPlan}
+              onClick={(e) => {
+                if (e.isTrusted) onConfirm();
+              }}
               className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-raised px-3.5 py-1.5 text-[12px] font-medium text-fg transition hover:bg-active"
             >
-              仅确认摆件 ({movesCount})
+              仅写摆件 ({movesCount})
             </button>
             <button
               type="button"
-              title="将摆件与已核验同层铜线放入同一命令组原子写入，支持单次 Ctrl+Z 整组撤销"
+              title="将摆件与已核验走线/过孔放入同一命令组原子写入，支持一次 Ctrl+Z 整组撤销"
               onClick={(e) => {
                 if (e.isTrusted) onConfirmCombined();
               }}
               className="btn-press inline-flex items-center gap-1.5 rounded-lg bg-success px-4 py-1.5 text-[12.5px] font-semibold text-primary-fg transition hover:brightness-110"
             >
               <Check size={14} />
-              <span>确认摆件 + {manifest.combinedCopperCount} 条同层铜线</span>
+              <span>
+                写入摆件 + {manifest.combinedCopperCount} 线
+                {displayViaCount ? ` + ${displayViaCount} 孔` : ""}
+              </span>
             </button>
           </div>
-        ) : stage === "ready" && panel !== "plan" && movesCount > 0 ? (
-          <button
-            type="button"
-            onClick={onGoToPlan}
-            className="btn-press inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-1.5 text-[12.5px] font-semibold text-primary-fg transition hover:bg-primary-hover"
-          >
-            核对摆放 {movesCount} 件
-          </button>
         ) : (
           stage !== "done" && (
             <button
@@ -231,7 +214,7 @@ export function PcbTransactionFooter({
               <span>
                 {isDemo
                   ? "离线演示只读"
-                  : `${turnsCount ? "确认摆放" : "确认平移"}${movesCount ? ` ${movesCount} 件` : ""}`}
+                  : `${turnsCount ? "确认写入嘉立创" : "确认平移写入"}${movesCount ? ` (${movesCount} 件)` : ""}`}
               </span>
             </button>
           )

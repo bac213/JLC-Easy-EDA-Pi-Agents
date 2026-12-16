@@ -14,6 +14,7 @@ import {
 } from "@/lib/eda/pcb-layout";
 import type {
   PcbCopperSegment,
+  PcbCopperVia,
   PcbLayerKey,
   PcbLayerVisibility,
 } from "@/lib/eda/pcb-workbench";
@@ -206,11 +207,13 @@ function Routes({
 
 function CopperOverlay({
   segments,
+  vias = [],
   showProposed,
   showExisting,
   focus,
 }: {
   segments: PcbCopperSegment[];
+  vias?: PcbCopperVia[];
   showProposed: boolean;
   showExisting: boolean;
   focus: string[];
@@ -228,7 +231,9 @@ function CopperOverlay({
             ? "pcb-copper-existing"
             : seg.layer === "bottom"
               ? "pcb-copper-proposed-bottom"
-              : "pcb-copper-proposed-top";
+              : seg.layer === "inner"
+                ? "pcb-copper-proposed-inner"
+                : "pcb-copper-proposed-top";
         // Physical width in drawing units (100 units = 1 mm)
         const strokeUnits = seg.widthMm * 100;
         return (
@@ -241,6 +246,21 @@ function CopperOverlay({
           </g>
         );
       })}
+      {showProposed &&
+        vias.map((v) => {
+          const lit = focus.includes(v.net);
+          const dim = focus.length > 0 && !lit;
+          const cx = unit(v.xNm);
+          const cy = unit(-v.yNm);
+          const outerR = Math.max(12, unit(v.diameterNm / 2));
+          const holeR = Math.max(5, unit(v.holeNm / 2));
+          return (
+            <g key={v.id} data-via-net={v.net} opacity={dim ? 0.35 : 0.95}>
+              <circle cx={cx} cy={cy} r={outerR} className="pcb-via-ring" vectorEffect="non-scaling-stroke" />
+              <circle cx={cx} cy={cy} r={holeR} className="pcb-via-hole" />
+            </g>
+          );
+        })}
     </g>
   );
 }
@@ -278,6 +298,7 @@ export function PcbCanvas({
   layers,
   onToggleLayer,
   copperSegments = [],
+  copperVias = [],
   lockedRefs = [],
   historyLocks = [],
   onToggleLock,
@@ -293,6 +314,7 @@ export function PcbCanvas({
   layers: PcbLayerVisibility;
   onToggleLayer: (key: PcbLayerKey) => void;
   copperSegments?: PcbCopperSegment[];
+  copperVias?: PcbCopperVia[];
   lockedRefs?: string[];
   historyLocks?: string[];
   onToggleLock?: (ref: string) => void;
@@ -553,9 +575,10 @@ export function PcbCanvas({
             );
           })}
 
-          {copperSegments.length > 0 && (
+          {(copperSegments.length > 0 || copperVias.length > 0) && (
             <CopperOverlay
               segments={copperSegments}
+              vias={copperVias}
               showProposed={layers.proposedCopper}
               showExisting={layers.existingCopper}
               focus={focus}

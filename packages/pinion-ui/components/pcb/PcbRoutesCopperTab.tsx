@@ -117,22 +117,29 @@ export function PcbRoutesCopperTab({
         <div className="sticky top-0 z-10 flex items-center justify-between bg-raised/95 px-4 py-1.5 text-[11px] font-medium text-fg-muted">
           <span className="inline-flex items-center gap-1.5">
             <Layers size={12} className="text-success" />
-            同层补线 · 只读
+            {copper?.engine === "rust-3d" ? "3D 实体走线与过孔" : "局部实体走线预览"}
           </span>
           <span className="font-mono text-[10px] text-fg-subtle">
-            拟增 {proposed.length} · 保留 {preserved.length} · 待处理 {unsupported.length}
+            拟增 {proposed.length} 线{(copper?.vias?.length ?? 0) > 0 ? ` · ${copper?.vias?.length} 孔` : ""} · 待处理 {unsupported.length}
           </span>
         </div>
 
         {copper && (
           <div className="space-y-1 border-b border-line px-4 py-2.5 text-[11.5px] leading-relaxed text-fg-muted">
             <p className="font-mono text-fg">
-              {legs.length} 条线段 · {legs.reduce((a,b) => a+b, 0).toFixed(2)} mm · 不写板
+              {legs.length} 条实体线段 · {legs.reduce((a, b) => a + b, 0).toFixed(2)} mm
+              {(copper.vias?.length ?? 0) > 0 ? ` · ${copper.vias?.length} 个换层过孔` : " · 全同层直出"}
             </p>
-            <p className="font-mono text-fg">工程规则 · mm　线宽 {copper.widthMm}　板边 {copper.edgeMm}</p>
-            <p className="font-mono">线对焊盘 ≥ {copper.padMm}　线对线 ≥ {copper.trackMm}</p>
-            <p>外引 {copper.exits}（未解 {copper.unresolvedExits}）仅预留，不计入连通。地回流、换层和整网 DRC 未验证。</p>
-            <p>粗线为拟增铜；关闭「拟增铜」可对比黄色引线。虚影为上一步拟放位置。</p>
+            <p className="font-mono text-fg">
+              规则 (mm)：线宽 {copper.widthMm} · 焊盘距 ≥ {copper.padMm} · 线距 ≥ {copper.trackMm} · 板边 {copper.edgeMm}
+            </p>
+            <p className="font-mono text-fg-subtle">
+              外引 {copper.exits}（未解 {copper.unresolvedExits}）
+            </p>
+            {copper.note && <p className="text-[11px] text-fg-secondary">{copper.note}</p>}
+            <p className="text-[11px] text-fg-subtle">
+              橙线 = TopLayer · 蓝线 = BottomLayer · 紫线 = 内层信号 · 双环 = 换层过孔。
+            </p>
           </div>
         )}
         {copperSegments.length === 0 ? (
@@ -161,7 +168,7 @@ export function PcbRoutesCopperTab({
                   )}
                   <span className="font-mono font-semibold text-fg">{seg.net}</span>
                   <span className="rounded bg-app/70 px-1.5 py-px font-mono text-[10px] text-fg-muted">
-                    {seg.layer === "top" ? "Top" : "Bot"} · {seg.widthMm} mm
+                    {seg.layer === "top" ? "Top" : seg.layer === "bottom" ? "Bot" : `Inner${seg.layerId ? seg.layerId - 14 : ""}`} · {seg.widthMm} mm
                   </span>
                   <span
                     className={cn(

@@ -146,6 +146,19 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
       approval: { ...approval, ticket: "live-ticket" },
       review: approval.review,
       copperSegments: extras.copperSegments,
+      copperVias: [
+        {
+          id: "v1",
+          connId: "c1",
+          net: "A3V3",
+          xNm: 0,
+          yNm: 0,
+          holeNm: 250_000,
+          diameterNm: 450_000,
+          fromLayer: 1,
+          toLayer: 2,
+        },
+      ],
       copperDigest: "a".repeat(64),
       stage: "ready",
       trial: false,
@@ -154,26 +167,27 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     });
     expect(manifest.combinedWriteAllowed).toBe(true);
     expect(manifest.combinedCopperCount).toBeGreaterThan(0);
+    expect(manifest.addedViaCount).toBe(1);
 
     const html = renderToStaticMarkup(
       createElement(PcbTransactionFooter, {
         stage: "ready",
-        statusText: "已核验同层铜线",
+        statusText: "已核验 3D 走线与过孔",
+        planSourceLabel: "宽松算法初稿",
         loading: false,
         isDemo: false,
         isTrialView: false,
-        panel: "routes",
         movesCount: approval.review.moves.length,
         turnsCount: 0,
         manifest,
         onClose: () => {},
-        onGoToPlan: () => {},
         onConfirm: () => {},
         onConfirmCombined: () => {},
       }),
     );
-    expect(html).toContain("仅确认摆件");
-    expect(html).toContain(`确认摆件 + ${manifest.combinedCopperCount} 条同层铜线`);
+    expect(html).toContain("仅写摆件");
+    expect(html).toContain(`写入摆件 + ${manifest.combinedCopperCount} 线`);
+    expect(html).toContain("+ 1 孔");
 
     // Invalid confirmCombined payload rejected before reaching daemon
     const badReq = new Request("http://127.0.0.1:49630/api/eda/pcb/layout", {
@@ -269,12 +283,13 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     );
 
     expect(html).toContain("Agent 多步布局与补线");
+    expect(html).not.toContain("单轮快试");
     expect(html).toContain("展开");
     expect(html).toContain("对话实况");
     expect(html).toContain("/?session=sess-pcb-1");
     expect(html).toContain("2 步联动");
-    expect(html).toContain("M4b 铜线 5 段可直连");
-    expect(html).toContain("采纳全部 2 步并补引线");
+    expect(html).toContain("3D 实体走线 5 段可连");
+    expect(html).toContain("采纳为待写方案并看走线");
 
     // Intermediate non-Klotski step with temporary overlap disables adoption cleanly
     const stagingHtml = renderToStaticMarkup(

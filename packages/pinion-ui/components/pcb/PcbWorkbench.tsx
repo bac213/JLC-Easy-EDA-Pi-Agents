@@ -28,7 +28,6 @@ import {
   type PcbCopperPreview,
   type PcbLayerKey,
   type PcbLayerVisibility,
-  type PcbStageMode,
 } from "@/lib/eda/pcb-workbench";
 import { PcbCanvas } from "./PcbCanvas";
 import { PcbHeader } from "./PcbHeader";
@@ -69,7 +68,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     selected?: number;
   }>();
   const [panel, setPanel] = useState<PcbInspectorTab>("plan");
-  const [stageMode, setStageMode] = useState<PcbStageMode>("placement");
+  const [layoutMode, setLayoutMode] = useState<"relaxed" | "compact">("relaxed");
+  const [adoptedAgentPlan, setAdoptedAgentPlan] = useState(false);
   const [layers, setLayers] = useState<PcbLayerVisibility>(DEFAULT_PCB_LAYERS);
   const [lockedRefs, setLockedRefs] = useState<string[]>([]);
   const [demoBundle, setDemoBundle] = useState<PcbDemoBundle | null>(null);
@@ -80,7 +80,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
   }>();
   const [chatProposals, setChatProposals] = useState<ChatPcbProposalItem[]>([]);
   const [layoutSession, setLayoutSession] = useState<PcbLayoutSessionState | null>(null);
-  const [combinedReceipt, setCombinedReceipt] = useState<{ count: number; addedTracks: number } | null>(null);
+  const [combinedReceipt, setCombinedReceipt] = useState<{ count: number; addedTracks: number; addedVias?: number } | null>(null);
 
   const shell = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
@@ -110,10 +110,11 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     ? approval?.ticket : null;
   const live = ticket && patch?.source === base ? patch : undefined;
   const copperSegments = useMemo(() => extras?.copperSegments ?? live?.data?.segments ?? [], [extras, live]);
+  const copperVias = useMemo(() => live?.data?.vias ?? [], [live]);
   const copperMessage = !routing || isDemo || live?.data ? undefined
-    : pendingAdvice ? "请回到拟放，先采纳建议或保留原案，再预览补线。"
+    : pendingAdvice ? "请回到「2. 摆件」，先采纳建议或保留原案，再预览走线。"
     : !ticket ? "需要有效的摆件预览，请核对选区和票据。"
-    : live?.error ?? "正在核对当前画布、工程规则与焊盘…";
+    : live?.error ?? "正在通过 Rust 3D 网格核验走线与过孔…";
   useEffect(() => {
     if (!ticket || !base) return;
     let active = true;
@@ -158,14 +159,24 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         approval,
         review,
         copperSegments,
+        copperVias,
         copperDigest: live?.data?.copperDigest,
         stage,
         trial: Boolean(trial),
         isDemo,
-        routing,
+        routing: false,
       }),
-    [approval, review, copperSegments, live, stage, trial, isDemo, routing],
+    [approval, review, copperSegments, copperVias, live, stage, trial, isDemo],
   );
+  const planSourceLabel = isDemo
+    ? "离线演示"
+    : adoptedAgentPlan
+      ? "已采纳 Agent 方案"
+      : (approval?.editDepth ?? 0) > 0
+        ? "已手动微调"
+        : (approval?.layoutMode ?? layoutMode) === "relaxed"
+          ? "宽松算法初稿"
+          : "紧凑算法初稿";
 
   function stopTrial() {
     const job = agentJob.current;
@@ -198,7 +209,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     setApproval(bundle.approval);
     setChoice("best");
     setPanel("plan");
-    setStageMode("placement");
+    setAdoptedAgentPlan(false);
     setStage("ready");
     setMessage("");
     setLockedRefs(["U1"]);
@@ -225,16 +236,17 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       }
       setSession(id);
       const tab = new URLSearchParams(location.hash.slice(1)).get("tab") ?? undefined;
-      const result = await layout.discover(id, tab);
+      const result = await layout.discover(id, tab, layoutMode);
       setPanel(
         result.review.moves.length
           ? "plan"
           : result.scope?.links.length
             ? "scope"
-            : "skipped",
+            : "scope",
       );
       setChoice("best");
-      setStageMode("placement");
+      setAdoptedAgentPlan(false);
+      if (result.layoutMode) setLayoutMode(result.layoutMode);
       if (result.review.assembly?.length) {
         setLayers((prev) => ({ ...prev, occupancy: true }));
       }
@@ -291,16 +303,29 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     return () => window.removeEventListener("beforeunload", prevent);
   }, [stage]);
 
-  function handleStageMode(next: PcbStageMode) {
-    if (next !== "routing") setPatch(undefined);
-    setStageMode(next);
-    if (next === "placement") {
-      setPanel("plan");
-    } else if (next === "routing") {
-      setPanel("routes");
-      setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
-    } else if (next === "rules") {
-      setPanel("scope");
+  async function switchLayoutMode(nextMode: "relaxed" | "compact") {
+    setLayoutMode(nextMode);
+    if (isDemo || busy.current || !approval?.ticket || stage !== "ready") return;
+    stopTrial();
+    setHover(undefined);
+    setPatch(undefined);
+    busy.current = true;
+    setStage("reading");
+    setMessage("");
+    try {
+      const next = await layout.setLayoutMode(approval.ticket, nextMode);
+      if (base) setPrevious({ before: base, after: next.review });
+      setApproval(next);
+      setChoice("best");
+      setAdoptedAgentPlan(false);
+      newView((n) => n + 1);
+      setNow(Date.now());
+      setStage("ready");
+    } catch (e) {
+      setStage("error");
+      setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      busy.current = false;
     }
   }
 
@@ -515,6 +540,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       // (supports non-Klotski multi-step rearrangements whose intermediate steps overlapped).
       latestApproval = await layout.adoptProposal(currentTicket, proposal.id);
       setApproval(latestApproval);
+      setAdoptedAgentPlan(true);
       const nextChoice: Choice = latestApproval.restoredBefore ? "before" : "best";
       setChoice(nextChoice);
       if (prevBase) {
@@ -524,7 +550,6 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       dismissChatProposal(proposal.id, true);
       if (openCopperAfter) {
         setPatch(undefined);
-        setStageMode("routing");
         setPanel("routes");
         setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
       }
@@ -686,7 +711,6 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     if (
       isDemo ||
       trial ||
-      panel !== "plan" ||
       busy.current ||
       stage !== "ready" ||
       !approval?.ticket ||
@@ -781,7 +805,11 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       if (res.count !== review.moves.length) {
         throw Error("组合回执摆件数量不符，请检查画布，不要重试。");
       }
-      setCombinedReceipt({ count: res.count, addedTracks: res.addedTracks });
+      setCombinedReceipt({
+        count: res.count,
+        addedTracks: res.addedTracks,
+        addedVias: res.addedVias,
+      });
       setStage("done");
     } catch (e) {
       setStage("error");
@@ -806,7 +834,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     expired: "预览已过期，请重新读取。",
     cancelled: "预览已关闭。",
     done: combinedReceipt
-      ? `已原子写入 ${combinedReceipt.count} 件摆件 + ${combinedReceipt.addedTracks} 段同层铜线并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 整组撤销。`
+      ? `已原子写入 ${combinedReceipt.count} 件摆件 + ${combinedReceipt.addedTracks} 段铜线${combinedReceipt.addedVias ? ` + ${combinedReceipt.addedVias} 个过孔` : ""}并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 整组撤销。`
       : `已${turns ? "摆放" : "平移"} ${review?.moves.length} 件并回读核验。未保存，可在 PCB 中按一次 Ctrl+Z 撤销。`,
     ready:
       message ||
@@ -840,8 +868,10 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     >
       <PcbHeader
         pcbId={approval?.pcb}
-        stageMode={stageMode}
-        onStageMode={handleStageMode}
+        layoutMode={approval?.layoutMode ?? layoutMode}
+        onSelectLayoutMode={(mode) => void switchLayoutMode(mode)}
+        activeClearanceRefs={(review?.assembly ?? []).map((a) => a.ref)}
+        onClearClearances={() => void clearActiveClearances()}
         countdown={countdown}
         windows={windows}
         session={session}
@@ -935,6 +965,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             layers={layers}
             onToggleLayer={toggleLayer}
             copperSegments={copperSegments}
+            copperVias={copperVias}
             lockedRefs={agentLocks}
             historyLocks={approval.historyLocks}
             onToggleLock={!isDemo && !trial && stage === "ready" && panel === "plan" && choice !== "translation" ? toggleLock : undefined}
@@ -1001,9 +1032,9 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             onSelectPanel={(tab) => {
               if (tab !== "routes") setPatch(undefined);
               setPanel(tab);
-              if (tab === "routes") setStageMode("routing");
-              else if (tab === "scope") setStageMode("rules");
-              else setStageMode("placement");
+              if (tab === "routes") {
+                setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
+              }
             }}
             onHighlight={highlight}
             onFocusNet={focusNet}
@@ -1067,10 +1098,10 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       <PcbTransactionFooter
         stage={stage}
         statusText={statusText}
+        planSourceLabel={planSourceLabel}
         loading={loading}
         isDemo={isDemo}
         isTrialView={Boolean(trial)}
-        panel={panel}
         movesCount={review?.moves.length ?? 0}
         turnsCount={turns}
         manifest={manifest}
@@ -1082,15 +1113,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             now < approval.expires &&
             (message.includes("未写入") || message.includes("已整组回滚并核验")),
         )}
-        activeClearanceRefs={(review?.assembly ?? []).map((a) => a.ref)}
-        onClearClearances={() => void clearActiveClearances()}
         onRebind={() => void rebindToLiveCanvas()}
         onClose={close}
-        onGoToPlan={() => {
-          setPatch(undefined);
-          setPanel("plan");
-          setStageMode("placement");
-        }}
         onConfirm={() => void confirm()}
         onConfirmCombined={() => void confirmCombined()}
       />
