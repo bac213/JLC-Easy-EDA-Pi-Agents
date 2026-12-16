@@ -58,7 +58,21 @@ export async function readCopperRules(d:EDA['pcb_Drc'],requested:string[]) {
     return !diff.has(net) && rows.length===1 && rows[0].Track==='default' &&
       (!rows[0]['Net Length Range'] || rows[0]['Net Length Range']==='default') && !rows[0]['Net Length Tolerance'];
   });
-  return {rules,nets};
+  let viaSpec: { holeNm: number; diameterNm: number } | undefined;
+  try {
+    const viaDefs = Object.values(c?.Physics?.Via ?? {}).filter((v: any) => v?.isSetDefault === true);
+    if (viaDefs.length === 1 && (viaDefs[0] as RecordData)?.unit === 'mm') {
+      const form = (viaDefs[0] as RecordData).form;
+      const hole = Number(form?.holeDefaultValue ?? form?.holeDiameter ?? 0);
+      const dia = Number(form?.defaultValue ?? form?.diameter ?? 0);
+      if (Number.isFinite(hole) && Number.isFinite(dia) && hole > 0 && dia > hole && dia <= 5) {
+        viaSpec = { holeNm: Math.round(hole * 1e6), diameterNm: Math.round(dia * 1e6) };
+      }
+    }
+  } catch {
+    /* optional via rule extraction */
+  }
+  return {rules,nets,...(viaSpec?{viaSpec}:{})};
 }
 
 export async function copper(eda:EDA,input:{target:Scene['target'];ids:string[];stamp:string}) {
@@ -90,14 +104,31 @@ export async function copper(eda:EDA,input:{target:Scene['target'];ids:string[];
         near(Number(shape[angle%180?1:2]),b.maxYNm-b.minYNm)) pads.push(pin.id);
     }
   }
-  const lines=(await eda.pcb_PrimitiveLine.getAll()).filter(l=>[1,2].includes(l.getState_Layer())).map(l=>({
+  const isCopperLayer = (id: number) => id === 1 || id === 2 || (id >= 15 && id <= 44);
+  const lines=(await eda.pcb_PrimitiveLine.getAll()).filter(l=>isCopperLayer(l.getState_Layer())).map(l=>({
     id:l.getState_PrimitiveId(),net:l.getState_Net(),layer:l.getState_Layer(),width:Math.round(l.getState_LineWidth()*NM),
     a:{xNm:Math.round(l.getState_StartX()*NM),yNm:Math.round(l.getState_StartY()*NM)},
     b:{xNm:Math.round(l.getState_EndX()*NM),yNm:Math.round(l.getState_EndY()*NM)}
   }));
+  let vias: Array<{ id: string; net: string; xNm: number; yNm: number; holeNm: number; diameterNm: number }> = [];
+  try {
+    const rawVias = await eda.pcb_PrimitiveVia?.getAll?.();
+    if (Array.isArray(rawVias)) {
+      vias = rawVias.map((v) => ({
+        id: v.getState_PrimitiveId(),
+        net: v.getState_Net() ?? '',
+        xNm: Math.round(v.getState_X() * NM),
+        yNm: Math.round(v.getState_Y() * NM),
+        holeNm: Math.round(v.getState_HoleDiameter() * NM),
+        diameterNm: Math.round(v.getState_Diameter() * NM),
+      }));
+    }
+  } catch {
+    /* optional in minimal mocks */
+  }
   requireState(JSON.stringify(rules)===JSON.stringify(await read()) && source===await revision(eda),
     '补线采样期间画布或规则变化');
   await assertCanvas(eda,target);
-  return {stamp,...rules,pads,lines};
+  return {stamp,...rules,pads,lines,...(vias.length?{vias}:{})};
 }
 export type CopperEvidence=Awaited<ReturnType<typeof copper>>;

@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { BoundsNm } from './padBounds.js';
 import { solvePeripherals } from './peripheralSolver.js';
-import type { PlacementProblem, Translation } from './peripheralTypes.js';
+import type { PlacementProblem, PointNm, Translation } from './peripheralTypes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXE_NAME = process.platform === 'win32' ? 'eda-core-cli.exe' : 'eda-core-cli';
@@ -16,9 +17,12 @@ export function findEdaCoreBinary(explicitPath?: string): string | null {
   }
   const candidates = [
     process.env.EDA_CORE_BIN?.trim(),
+    path.resolve(__dirname, '../../bin', EXE_NAME),
+    path.resolve(__dirname, '../../../bin', EXE_NAME),
     path.resolve(__dirname, '../../../eda-core/target/release', EXE_NAME),
     path.resolve(__dirname, '../../../../packages/eda-core/target/release', EXE_NAME),
     path.resolve(process.cwd(), 'packages/eda-core/target/release', EXE_NAME),
+    path.resolve(process.cwd(), 'release/agent/bin', EXE_NAME),
   ].filter((p): p is string => Boolean(p));
 
   for (const candidate of candidates) {
@@ -30,9 +34,18 @@ export function findEdaCoreBinary(explicitPath?: string): string | null {
 export function getRustCoreStatus(explicitPath?: string): {
   available: boolean;
   binaryPath: string | null;
+  workerAlive: boolean;
 } {
   const binaryPath = findEdaCoreBinary(explicitPath);
-  return { available: Boolean(binaryPath), binaryPath };
+  return {
+    available: Boolean(binaryPath),
+    binaryPath,
+    workerAlive: Boolean(sharedWorker?.isAlive()),
+  };
+}
+
+function sanitizeTabField(s: string): string {
+  return s.replace(/[\r\n\t]/g, ' ');
 }
 
 function serializeProblem(problem: PlacementProblem): string {
@@ -57,58 +70,453 @@ function serializeProblem(problem: PlacementProblem): string {
   return lines.join('\n');
 }
 
+function parseSingleMoveFrame(lines: readonly string[]): Translation[] {
+  if (!lines.length) throw new Error('Empty response frame from eda-core');
+  const header = lines[0];
+  if (header.startsWith('ERR ')) {
+    throw new Error(header.slice(4));
+  }
+  if (!header.startsWith('OK ')) {
+    throw new Error(`Unexpected eda-core header: ${header}`);
+  }
+  const count = Number(header.slice(3).trim());
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error(`Invalid eda-core move count: ${header}`);
+  }
+  const moves: Translation[] = [];
+  for (let i = 1; i <= count; i++) {
+    const line = lines[i];
+    if (!line?.startsWith('MOVE ')) {
+      throw new Error(`Expected MOVE line from eda-core, got: ${line ?? 'EOF'}`);
+    }
+    const rest = line.slice(5);
+    const firstSpace = rest.indexOf(' ');
+    const secondSpace = firstSpace >= 0 ? rest.indexOf(' ', firstSpace + 1) : -1;
+    if (firstSpace < 0 || secondSpace < 0) {
+      throw new Error(`Malformed MOVE line: ${line}`);
+    }
+    const dxNm = Number(rest.slice(0, firstSpace));
+    const dyNm = Number(rest.slice(firstSpace + 1, secondSpace));
+    const id = rest.slice(secondSpace + 1);
+    if (!Number.isSafeInteger(dxNm) || !Number.isSafeInteger(dyNm) || !id) {
+      throw new Error(`Invalid MOVE values: ${line}`);
+    }
+    moves.push({ id, dxNm, dyNm });
+  }
+  return moves;
+}
+
 function parseBatchResponse(stdout: string, expectedCount: number): Translation[][] {
   const lines = stdout
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.length > 0);
   const results: Translation[][] = [];
-  let idx = 0;
-
-  while (idx < lines.length) {
-    const header = lines[idx++];
-    if (header.startsWith('ERR ')) {
-      throw new Error(header.slice(4));
+  let frame: string[] = [];
+  for (const line of lines) {
+    if (line === 'END') {
+      results.push(parseSingleMoveFrame(frame));
+      frame = [];
+    } else {
+      frame.push(line);
     }
-    if (!header.startsWith('OK ')) {
-      throw new Error(`Unexpected eda-core header: ${header}`);
-    }
-    const count = Number(header.slice(3).trim());
-    if (!Number.isSafeInteger(count) || count < 0) {
-      throw new Error(`Invalid eda-core move count: ${header}`);
-    }
-    const moves: Translation[] = [];
-    for (let i = 0; i < count; i++) {
-      const line = lines[idx++];
-      if (!line?.startsWith('MOVE ')) {
-        throw new Error(`Expected MOVE line from eda-core, got: ${line ?? 'EOF'}`);
-      }
-      const rest = line.slice(5);
-      const firstSpace = rest.indexOf(' ');
-      const secondSpace = firstSpace >= 0 ? rest.indexOf(' ', firstSpace + 1) : -1;
-      if (firstSpace < 0 || secondSpace < 0) {
-        throw new Error(`Malformed MOVE line: ${line}`);
-      }
-      const dxNm = Number(rest.slice(0, firstSpace));
-      const dyNm = Number(rest.slice(firstSpace + 1, secondSpace));
-      const id = rest.slice(secondSpace + 1);
-      if (!Number.isSafeInteger(dxNm) || !Number.isSafeInteger(dyNm) || !id) {
-        throw new Error(`Invalid MOVE values: ${line}`);
-      }
-      moves.push({ id, dxNm, dyNm });
-    }
-    const endLine = lines[idx++];
-    if (endLine !== 'END') {
-      throw new Error(`Expected END marker from eda-core, got: ${endLine ?? 'EOF'}`);
-    }
-    results.push(moves);
   }
-
   if (results.length !== expectedCount) {
     throw new Error(`eda-core returned ${results.length} results, expected ${expectedCount}`);
   }
   return results;
 }
+
+// ---------------------------------------------------------------------------
+// Persistent stdio Rust Worker (`eda-core-cli --serve`)
+// ---------------------------------------------------------------------------
+
+interface PendingFrameRequest {
+  resolve: (lines: string[]) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+class PersistentEdaCoreWorker {
+  readonly binPath: string;
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private buffer = '';
+  private currentFrame: string[] = [];
+  private queue: Array<{ payload: string; timeoutMs: number; resolve: (lines: string[]) => void; reject: (err: Error) => void }> = [];
+  private active: PendingFrameRequest | null = null;
+
+  constructor(binPath: string) {
+    this.binPath = binPath;
+  }
+
+  isAlive(): boolean {
+    return Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null);
+  }
+
+  private setRefState(ref: boolean) {
+    const p = this.proc;
+    if (!p) return;
+    const toggle = (h: unknown) => {
+      const handle = h as { ref?: () => void; unref?: () => void } | null | undefined;
+      if (ref) handle?.ref?.();
+      else handle?.unref?.();
+    };
+    toggle(p);
+    toggle(p.stdin);
+    toggle(p.stdout);
+    toggle(p.stderr);
+  }
+
+  private ensureStarted(): ChildProcessWithoutNullStreams {
+    if (this.isAlive() && this.proc) return this.proc;
+    this.buffer = '';
+    this.currentFrame = [];
+    const child = spawn(this.binPath, ['--serve'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => this.onStdout(chunk));
+    child.stderr.setEncoding('utf8');
+    child.on('error', (err) => this.handleCrash(err));
+    child.on('close', (code) => {
+      if (this.proc === child) {
+        this.proc = null;
+        this.handleCrash(new Error(`eda-core-cli worker exited (${code ?? 'signal'})`));
+      }
+    });
+    this.proc = child;
+    this.setRefState(false);
+    return child;
+  }
+
+  private handleCrash(err: Error) {
+    this.proc = null;
+    if (this.active) {
+      const a = this.active;
+      this.active = null;
+      clearTimeout(a.timer);
+      a.reject(err);
+    }
+    this.pump();
+  }
+
+  private onStdout(chunk: string) {
+    this.buffer += chunk;
+    let nl = this.buffer.indexOf('\n');
+    while (nl >= 0) {
+      const line = this.buffer.slice(0, nl).replace(/\r$/, '');
+      this.buffer = this.buffer.slice(nl + 1);
+      if (line === 'END') {
+        const frame = this.currentFrame;
+        this.currentFrame = [];
+        if (this.active) {
+          const a = this.active;
+          this.active = null;
+          clearTimeout(a.timer);
+          if (!this.queue.length) this.setRefState(false);
+          a.resolve(frame);
+          this.pump();
+        }
+      } else if (line.length > 0) {
+        this.currentFrame.push(line);
+      }
+      nl = this.buffer.indexOf('\n');
+    }
+  }
+
+  private pump() {
+    if (this.active || !this.queue.length) return;
+    const next = this.queue.shift()!;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = this.ensureStarted();
+    } catch (err) {
+      next.reject(err instanceof Error ? err : new Error(String(err)));
+      this.pump();
+      return;
+    }
+    const timer = setTimeout(() => {
+      const timedOut = this.active;
+      this.active = null;
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      this.proc = null;
+      timedOut?.reject(new Error(`eda-core worker request timed out (${next.timeoutMs} ms)`));
+      this.pump();
+    }, next.timeoutMs);
+    timer.unref?.();
+
+    this.setRefState(true);
+    this.active = { resolve: next.resolve, reject: next.reject, timer };
+    child.stdin.write(next.payload.endsWith('\n') ? next.payload : next.payload + '\n');
+  }
+
+  sendFrame(payload: string, timeoutMs = 15_000): Promise<string[]> {
+    return new Promise<string[]>((resolve, reject) => {
+      this.queue.push({ payload, timeoutMs, resolve, reject });
+      this.pump();
+    });
+  }
+
+  shutdown() {
+    const proc = this.proc;
+    this.proc = null;
+    if (proc) {
+      try {
+        proc.stdin.write('QUIT\n');
+        proc.stdin.end();
+      } catch {
+        /* ignore */
+      }
+      try {
+        proc.kill();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (this.active) {
+      clearTimeout(this.active.timer);
+      this.active.reject(new Error('eda-core worker shut down'));
+      this.active = null;
+    }
+    while (this.queue.length) {
+      this.queue.shift()!.reject(new Error('eda-core worker shut down'));
+    }
+  }
+}
+
+let sharedWorker: PersistentEdaCoreWorker | null = null;
+let exitHookRegistered = false;
+
+function getSharedWorker(binPath: string): PersistentEdaCoreWorker {
+  if (!exitHookRegistered) {
+    exitHookRegistered = true;
+    process.once('exit', () => {
+      try {
+        sharedWorker?.shutdown();
+      } catch {
+        /* ignore */
+      }
+    });
+  }
+  if (sharedWorker && sharedWorker.binPath === binPath) return sharedWorker;
+  sharedWorker?.shutdown();
+  sharedWorker = new PersistentEdaCoreWorker(binPath);
+  return sharedWorker;
+}
+
+export function shutdownRustWorker(): void {
+  sharedWorker?.shutdown();
+  sharedWorker = null;
+}
+
+export async function pingRustWorker(explicitBinPath?: string): Promise<{ ok: boolean; latencyMs: number }> {
+  const bin = findEdaCoreBinary(explicitBinPath);
+  if (!bin) return { ok: false, latencyMs: 0 };
+  const t0 = Date.now();
+  try {
+    const lines = await getSharedWorker(bin).sendFrame('PING\n', 3000);
+    return { ok: lines[0] === 'PONG', latencyMs: Date.now() - t0 };
+  } catch {
+    return { ok: false, latencyMs: Date.now() - t0 };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// M2: 3D Voxel Materialized Multi-Layer Router API
+// ---------------------------------------------------------------------------
+
+export interface Route3DObstacleInput {
+  layer: number;
+  net: string;
+  bounds: BoundsNm;
+}
+
+export interface Route3DLineInput {
+  layer: number;
+  net: string;
+  widthNm: number;
+  a: PointNm;
+  b: PointNm;
+}
+
+export interface Route3DPadInput {
+  id: string;
+  net: string;
+  layer: number;
+  center: PointNm;
+  bounds: BoundsNm;
+}
+
+export interface Route3DConnectionInput {
+  id: string;
+  net: string;
+  fromLayer: number;
+  toLayer: number;
+  fromPt: PointNm;
+  toPt: PointNm;
+  fromBounds: BoundsNm;
+  toBounds: BoundsNm;
+  priority: number;
+}
+
+export interface Route3DRequestInput {
+  window: BoundsNm;
+  usable: BoundsNm;
+  gridNm: number;
+  layers: number[];
+  trackWidthNm: number;
+  clearanceNm: number;
+  viaHoleNm: number;
+  viaDiameterNm: number;
+  allowVias: boolean;
+  obstacles: Route3DObstacleInput[];
+  existingLines: Route3DLineInput[];
+  pads: Route3DPadInput[];
+  connections: Route3DConnectionInput[];
+}
+
+export interface Route3DTrackOutput {
+  connId: string;
+  net: string;
+  layer: number;
+  widthNm: number;
+  a: PointNm;
+  b: PointNm;
+}
+
+export interface Route3DViaOutput {
+  connId: string;
+  net: string;
+  xNm: number;
+  yNm: number;
+  holeNm: number;
+  diameterNm: number;
+  fromLayer: number;
+  toLayer: number;
+}
+
+export interface Route3DUnresolvedOutput {
+  connId: string;
+  net: string;
+  reason: string;
+}
+
+export interface Route3DWorkerResult {
+  tracks: Route3DTrackOutput[];
+  vias: Route3DViaOutput[];
+  unresolved: Route3DUnresolvedOutput[];
+  memoryBytes: number;
+  iterationsUsed: number;
+  durationMs: number;
+}
+
+function serializeRoute3D(req: Route3DRequestInput): string {
+  const lines: string[] = [
+    `ROUTE3D ${req.gridNm} ${req.trackWidthNm} ${req.clearanceNm} ${req.viaHoleNm} ${req.viaDiameterNm} ${req.allowVias ? 1 : 0} ${req.layers.join(',')}`,
+    `WINDOW ${req.window.minXNm} ${req.window.minYNm} ${req.window.maxXNm} ${req.window.maxYNm}`,
+    `USABLE ${req.usable.minXNm} ${req.usable.minYNm} ${req.usable.maxXNm} ${req.usable.maxYNm}`,
+  ];
+  for (const o of req.obstacles) {
+    lines.push(
+      `OBS3D\t${o.layer}\t${sanitizeTabField(o.net)}\t${o.bounds.minXNm}\t${o.bounds.minYNm}\t${o.bounds.maxXNm}\t${o.bounds.maxYNm}`,
+    );
+  }
+  for (const l of req.existingLines) {
+    lines.push(
+      `LINE3D\t${l.layer}\t${sanitizeTabField(l.net)}\t${l.widthNm}\t${l.a.xNm}\t${l.a.yNm}\t${l.b.xNm}\t${l.b.yNm}`,
+    );
+  }
+  for (const p of req.pads) {
+    lines.push(
+      `PAD3D\t${sanitizeTabField(p.id)}\t${sanitizeTabField(p.net)}\t${p.layer}\t${p.center.xNm}\t${p.center.yNm}\t${p.bounds.minXNm}\t${p.bounds.minYNm}\t${p.bounds.maxXNm}\t${p.bounds.maxYNm}`,
+    );
+  }
+  for (const c of req.connections) {
+    lines.push(
+      `CONN3D\t${sanitizeTabField(c.id)}\t${sanitizeTabField(c.net)}\t${c.fromLayer}\t${c.toLayer}\t` +
+        `${c.fromPt.xNm}\t${c.fromPt.yNm}\t${c.toPt.xNm}\t${c.toPt.yNm}\t` +
+        `${c.fromBounds.minXNm}\t${c.fromBounds.minYNm}\t${c.fromBounds.maxXNm}\t${c.fromBounds.maxYNm}\t` +
+        `${c.toBounds.minXNm}\t${c.toBounds.minYNm}\t${c.toBounds.maxXNm}\t${c.toBounds.maxYNm}\t${c.priority}`,
+    );
+  }
+  lines.push('END');
+  return lines.join('\n');
+}
+
+function parseRoute3DFrame(lines: readonly string[], durationMs: number): Route3DWorkerResult {
+  if (!lines.length) throw new Error('Empty ROUTE3D frame from eda-core');
+  const header = lines[0];
+  if (header.startsWith('ERR ')) throw new Error(header.slice(4));
+  if (!header.startsWith('OK_ROUTE3D ')) {
+    throw new Error(`Unexpected ROUTE3D header: ${header}`);
+  }
+  const parts = header.slice('OK_ROUTE3D '.length).trim().split(/\s+/).map(Number);
+  if (parts.length < 5 || parts.some((n) => !Number.isSafeInteger(n))) {
+    throw new Error(`Malformed OK_ROUTE3D header: ${header}`);
+  }
+  const [, , , memoryBytes, iterationsUsed] = parts;
+  const tracks: Route3DTrackOutput[] = [];
+  const vias: Route3DViaOutput[] = [];
+  const unresolved: Route3DUnresolvedOutput[] = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split('\t');
+    const tag = cols[0];
+    if (tag === 'TRACK' && cols.length >= 9) {
+      tracks.push({
+        connId: cols[1],
+        net: cols[2],
+        layer: Number(cols[3]),
+        widthNm: Number(cols[4]),
+        a: { xNm: Number(cols[5]), yNm: Number(cols[6]) },
+        b: { xNm: Number(cols[7]), yNm: Number(cols[8]) },
+      });
+    } else if (tag === 'VIA' && cols.length >= 9) {
+      vias.push({
+        connId: cols[1],
+        net: cols[2],
+        xNm: Number(cols[3]),
+        yNm: Number(cols[4]),
+        holeNm: Number(cols[5]),
+        diameterNm: Number(cols[6]),
+        fromLayer: Number(cols[7]),
+        toLayer: Number(cols[8]),
+      });
+    } else if (tag === 'UNRESOLVED' && cols.length >= 4) {
+      unresolved.push({
+        connId: cols[1],
+        net: cols[2],
+        reason: cols[3],
+      });
+    }
+  }
+  return { tracks, vias, unresolved, memoryBytes, iterationsUsed, durationMs };
+}
+
+/**
+ * Route local multi-layer connections with materialized trace & via collision on the
+ * persistent Rust `eda-core` 3D voxel worker. Returns `null` when binary is unavailable.
+ */
+export async function route3DWithRustWorker(
+  req: Route3DRequestInput,
+  opts: { binPath?: string; timeoutMs?: number } = {},
+): Promise<Route3DWorkerResult | null> {
+  const bin = findEdaCoreBinary(opts.binPath);
+  if (!bin) return null;
+  const started = Date.now();
+  const payload = serializeRoute3D(req);
+  const lines = await getSharedWorker(bin).sendFrame(payload, opts.timeoutMs ?? 15_000);
+  return parseRoute3DFrame(lines, Date.now() - started);
+}
+
+// ---------------------------------------------------------------------------
+// Batch Peripheral Placement API (Persistent Worker + AbortSignal One-Shot)
+// ---------------------------------------------------------------------------
 
 export interface RustSolveOptions {
   binPath?: string;
@@ -118,9 +526,9 @@ export interface RustSolveOptions {
 }
 
 /**
- * Batch-solve 1..N `PlacementProblem`s in ONE native Rust `eda-core-cli` process
- * with AbortSignal cancellation and optional automatic fallback to TS `solvePeripherals`.
- * Every result must still be verified independently by `placementPolicy.check(...)`.
+ * Batch-solve 1..N `PlacementProblem`s in Rust `eda-core-cli`.
+ * Uses the persistent `--serve` worker (< 1 ms overhead) when no caller AbortSignal
+ * is provided, and isolated process spawn when AbortSignal cancellation is requested.
  */
 export async function solvePeripheralsBatchWithRust(
   problems: readonly PlacementProblem[],
@@ -144,10 +552,21 @@ export async function solvePeripheralsBatchWithRust(
     throw new Error('求解已取消');
   }
 
-  const payload = problems.map(serializeProblem).join('\n') + '\n';
   const timeoutMs = opts.timeoutMs ?? 15_000;
 
   try {
+    // Fast path: reuse persistent Rust worker when caller doesn't pass a custom AbortSignal
+    if (!opts.signal) {
+      const worker = getSharedWorker(bin);
+      const solutions: Translation[][] = [];
+      for (const problem of problems) {
+        const frame = await worker.sendFrame(serializeProblem(problem), timeoutMs);
+        solutions.push(parseSingleMoveFrame(frame));
+      }
+      return { engine: 'rust', solutions, durationMs: Date.now() - started };
+    }
+
+    const payload = problems.map(serializeProblem).join('\n') + '\n';
     const stdout = await new Promise<string>((resolve, reject) => {
       const child = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       let out = '';

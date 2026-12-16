@@ -103,6 +103,15 @@ if (await exists(seedVectorSrc)) {
   await fs.copyFile(seedVectorSrc, path.join(memDst, 'parts-vectors-seed.db'));
 }
 
+// 2b-3. Optional native Rust eda-core-cli hot-path worker binary
+const rustCliName = process.platform === 'win32' ? 'eda-core-cli.exe' : 'eda-core-cli';
+const rustCliSrc = path.join(rootDir, 'packages', 'eda-core', 'target', 'release', rustCliName);
+if (await exists(rustCliSrc)) {
+  const binDst = path.join(agentReleaseDir, 'bin');
+  await fs.mkdir(binDst, { recursive: true });
+  await fs.copyFile(rustCliSrc, path.join(binDst, rustCliName));
+}
+
 // 2c. Default MCP config: the selection role's allowlist names
 //     mcp__pdf_reader__*, and those tools only exist when this server is
 //     configured. Written only when absent, so a user's own mcp.json survives

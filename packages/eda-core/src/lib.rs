@@ -10,6 +10,9 @@ use std::fmt;
 #[cfg(test)]
 mod tests;
 
+pub mod router3d;
+pub mod voxel3d;
+
 /// Axis-aligned bounding box in absolute board nanometres (`minXNm`, `minYNm`, `maxXNm`, `maxYNm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BoundsNm {

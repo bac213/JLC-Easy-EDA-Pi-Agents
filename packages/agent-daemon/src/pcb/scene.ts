@@ -15,11 +15,14 @@ export type Body = PointNm & {
 // Board convention for review only. A missing BOM flag is not evidence of DNP.
 export const bomLabel = (part: Body) => part.addIntoBom === false ? { dnp: true } : {};
 export type VerifiedDecoupling = { ref: string; targetIc: string; targetPin: string; net: string };
+export type CopperLayerInfo = { id: number; name: string; signal: boolean };
 export type Scene = {
   // Local preview constraints, never part of the captured editor revision.
   assembly?: {ref:string;edges:number[]}[];
   // Verified IC <-> decoupling bindings projected from `.eda-agent/pcb-brief.yaml`.
   decoupling?: VerifiedDecoupling[];
+  // Actual copper stackup reported by EasyEDA Pro `pcb_Layer.getAllLayers()`.
+  copperLayers?: CopperLayerInfo[];
   target: PlacementTarget; selected: string[]; board: BoundsNm; outlineId: string;
   // Track ink for consent and post-write checks, never for placement or framing.
   silk: { id: string; owner: string; type: string; layer: number; locked: boolean; bounds: BoundsNm }[];
@@ -227,5 +230,31 @@ export async function readScene(
   if (!options?.ignoreSelection) {
     requireState(JSON.stringify(selected) === JSON.stringify(await selectedIds(eda)), '读取期间选区已变化');
   }
-  return { target, selected, board, outlineId, parts, silk: silk.sort(order), obstacles: obstacles.sort(order) };
+  let copperLayers: CopperLayerInfo[] | undefined;
+  try {
+    const rawLayers = await eda.pcb_Layer?.getAllLayers?.();
+    if (Array.isArray(rawLayers) && rawLayers.length) {
+      const parsed = rawLayers
+        .filter((l) => l && (l.id === 1 || l.id === 2 || (l.id >= 15 && l.id <= 44)))
+        .map((l) => ({
+          id: l.id,
+          name: l.name || (l.id === 1 ? 'TopLayer' : l.id === 2 ? 'BottomLayer' : `Inner${l.id - 14}`),
+          signal: String(l.type ?? 'SIGNAL') !== 'INTERNAL_ELECTRICAL',
+        }))
+        .sort((a, b) => a.id - b.id);
+      if (parsed.length) copperLayers = parsed;
+    }
+  } catch {
+    /* optional in older EasyEDA Pro builds or minimal mocks */
+  }
+  return {
+    target,
+    selected,
+    board,
+    outlineId,
+    ...(copperLayers ? { copperLayers } : {}),
+    parts,
+    silk: silk.sort(order),
+    obstacles: obstacles.sort(order),
+  };
 }

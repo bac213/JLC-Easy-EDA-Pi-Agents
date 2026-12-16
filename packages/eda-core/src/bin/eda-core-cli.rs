@@ -1,24 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Zero-dependency stdin/stdout batch CLI for `eda-core` integer-nanometre
-//! peripheral placement solver.
+//! Zero-dependency stdin/stdout batch & persistent `--serve` worker CLI for `eda-core`.
 //!
-//! Wire format (UTF-8 lines, supports 1..N problems per process invocation):
-//!   PROBLEM <gap_nm> <grid_nm> <max_reach_nm>
-//!   USABLE <min_x> <min_y> <max_x> <max_y>
-//!   ANCHOR <min_x> <min_y> <max_x> <max_y>
-//!   OBS <min_x> <min_y> <max_x> <max_y>
-//!   PART <min_x> <min_y> <max_x> <max_y> <pin_x> <pin_y> <target_x> <target_y> <id>
-//!   END
-//!
-//! Response per problem:
-//!   OK <count>
-//!   MOVE <dx_nm> <dy_nm> <id>
-//!   END
-//! or on validation error:
-//!   ERR <message>
-//!   END
+//! Supports:
+//! 1. Legacy & persistent `PROBLEM ... END` (compact peripheral solver)
+//! 2. `PING` -> `PONG\nEND` (health check)
+//! 3. `ROUTE3D ... END` (local 2 mil 3D voxel multi-layer materialized router)
+//! 4. `QUIT` (clean shutdown)
 
+use eda_core::router3d::{
+    route_3d_materialized, Obstacle3D, Pad3D, Route3DRequest, RouteConnection, SegmentObstacle3D,
+};
 use eda_core::{solve_peripherals, BoundsNm, Peripheral, PlacementProblem, PointNm};
 use std::io::{self, BufRead, Write};
 
@@ -26,6 +18,12 @@ fn parse_i64(tok: Option<&str>, field: &str) -> Result<i64, String> {
     tok.ok_or_else(|| format!("missing {field}"))?
         .parse::<i64>()
         .map_err(|_| format!("invalid i64 for {field}"))
+}
+
+fn parse_i32(tok: Option<&str>, field: &str) -> Result<i32, String> {
+    tok.ok_or_else(|| format!("missing {field}"))?
+        .parse::<i32>()
+        .map_err(|_| format!("invalid i32 for {field}"))
 }
 
 fn parse_box<'a>(mut it: impl Iterator<Item = &'a str>, label: &str) -> Result<BoundsNm, String> {
@@ -37,20 +35,53 @@ fn parse_box<'a>(mut it: impl Iterator<Item = &'a str>, label: &str) -> Result<B
     })
 }
 
+fn sanitize_field(s: &str) -> String {
+    s.replace(['\r', '\n', '\t'], " ")
+}
+
+enum ActiveFrame {
+    None,
+    Problem {
+        gap_nm: i64,
+        grid_nm: i64,
+        max_reach_nm: i64,
+        usable: Option<BoundsNm>,
+        anchor: Option<BoundsNm>,
+        obstacles: Vec<BoundsNm>,
+        parts: Vec<Peripheral>,
+        parse_err: Option<String>,
+    },
+    Route3D {
+        grid_nm: i64,
+        track_width_nm: i64,
+        clearance_nm: i64,
+        via_hole_nm: i64,
+        via_diameter_nm: i64,
+        allow_vias: bool,
+        layers: Vec<i32>,
+        window: Option<BoundsNm>,
+        usable: Option<BoundsNm>,
+        obstacles: Vec<Obstacle3D>,
+        existing_lines: Vec<SegmentObstacle3D>,
+        pads: Vec<Pad3D>,
+        connections: Vec<RouteConnection>,
+        parse_err: Option<String>,
+    },
+}
+
 fn main() {
+    // Accept `--serve` explicitly for persistent worker invocations (same streaming loop).
+    for arg in std::env::args().skip(1) {
+        if arg != "--serve" {
+            eprintln!("eda-core-cli: unknown argument: {arg}");
+            std::process::exit(2);
+        }
+    }
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-
-    let mut in_problem = false;
-    let mut gap_nm: i64 = 0;
-    let mut grid_nm: i64 = 0;
-    let mut max_reach_nm: i64 = 0;
-    let mut usable: Option<BoundsNm> = None;
-    let mut anchor: Option<BoundsNm> = None;
-    let mut obstacles: Vec<BoundsNm> = Vec::new();
-    let mut parts: Vec<Peripheral> = Vec::new();
-    let mut parse_err: Option<String> = None;
+    let mut frame = ActiveFrame::None;
 
     for raw_line in stdin.lock().lines() {
         let line = match raw_line {
@@ -65,134 +96,462 @@ fn main() {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed == "END" {
-            if !in_problem {
+
+        if matches!(frame, ActiveFrame::None) {
+            if trimmed == "PING" {
+                let _ = writeln!(out, "PONG\nEND");
+                let _ = out.flush();
                 continue;
             }
-            let result = if let Some(err) = parse_err.take() {
-                Err(err)
-            } else {
-                match (usable.take(), anchor.take()) {
-                    (Some(u), Some(a)) => {
-                        let problem = PlacementProblem {
-                            usable: u,
-                            anchor: a,
-                            obstacles: std::mem::take(&mut obstacles),
-                            parts: std::mem::take(&mut parts),
-                            gap_nm,
-                            grid_nm,
-                            max_reach_nm,
-                        };
-                        solve_peripherals(&problem).map_err(|e| e.message().to_string())
+            if trimmed == "QUIT" {
+                let _ = writeln!(out, "BYE\nEND");
+                let _ = out.flush();
+                break;
+            }
+        }
+
+        if trimmed == "END" {
+            match std::mem::replace(&mut frame, ActiveFrame::None) {
+                ActiveFrame::None => continue,
+                ActiveFrame::Problem {
+                    gap_nm,
+                    grid_nm,
+                    max_reach_nm,
+                    usable,
+                    anchor,
+                    obstacles,
+                    parts,
+                    parse_err,
+                } => {
+                    let result = if let Some(err) = parse_err {
+                        Err(err)
+                    } else {
+                        match (usable, anchor) {
+                            (Some(u), Some(a)) => {
+                                let problem = PlacementProblem {
+                                    usable: u,
+                                    anchor: a,
+                                    obstacles,
+                                    parts,
+                                    gap_nm,
+                                    grid_nm,
+                                    max_reach_nm,
+                                };
+                                solve_peripherals(&problem).map_err(|e| e.message().to_string())
+                            }
+                            _ => Err("missing USABLE or ANCHOR".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(moves) => {
+                            let _ = writeln!(out, "OK {}", moves.len());
+                            for m in moves {
+                                let _ = writeln!(out, "MOVE {} {} {}", m.dx_nm, m.dy_nm, m.id);
+                            }
+                            let _ = writeln!(out, "END");
+                        }
+                        Err(msg) => {
+                            let _ = writeln!(out, "ERR {}\nEND", sanitize_field(&msg));
+                        }
                     }
-                    _ => Err("missing USABLE or ANCHOR".to_string()),
+                    let _ = out.flush();
                 }
-            };
-            in_problem = false;
-            obstacles.clear();
-            parts.clear();
-            match result {
-                Ok(moves) => {
-                    let _ = writeln!(out, "OK {}", moves.len());
-                    for m in moves {
-                        let _ = writeln!(out, "MOVE {} {} {}", m.dx_nm, m.dy_nm, m.id);
+                ActiveFrame::Route3D {
+                    grid_nm,
+                    track_width_nm,
+                    clearance_nm,
+                    via_hole_nm,
+                    via_diameter_nm,
+                    allow_vias,
+                    layers,
+                    window,
+                    usable,
+                    obstacles,
+                    existing_lines,
+                    pads,
+                    connections,
+                    parse_err,
+                } => {
+                    let result = if let Some(err) = parse_err {
+                        Err(err)
+                    } else {
+                        match (window, usable) {
+                            (Some(win), Some(us)) => route_3d_materialized(&Route3DRequest {
+                                window: win,
+                                usable: us,
+                                grid_nm,
+                                layers,
+                                track_width_nm,
+                                clearance_nm,
+                                via_hole_nm,
+                                via_diameter_nm,
+                                allow_vias,
+                                obstacles,
+                                existing_lines,
+                                pads,
+                                connections,
+                            }),
+                            _ => Err("missing WINDOW or USABLE".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(res) => {
+                            let _ = writeln!(
+                                out,
+                                "OK_ROUTE3D {} {} {} {} {}",
+                                res.tracks.len(),
+                                res.vias.len(),
+                                res.unresolved.len(),
+                                res.memory_bytes,
+                                res.iterations_used
+                            );
+                            for t in res.tracks {
+                                let _ = writeln!(
+                                    out,
+                                    "TRACK\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                    sanitize_field(&t.conn_id),
+                                    sanitize_field(&t.net),
+                                    t.layer,
+                                    t.width_nm,
+                                    t.a.x_nm,
+                                    t.a.y_nm,
+                                    t.b.x_nm,
+                                    t.b.y_nm
+                                );
+                            }
+                            for v in res.vias {
+                                let _ = writeln!(
+                                    out,
+                                    "VIA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                    sanitize_field(&v.conn_id),
+                                    sanitize_field(&v.net),
+                                    v.x_nm,
+                                    v.y_nm,
+                                    v.hole_nm,
+                                    v.diameter_nm,
+                                    v.from_layer,
+                                    v.to_layer
+                                );
+                            }
+                            for u in res.unresolved {
+                                let _ = writeln!(
+                                    out,
+                                    "UNRESOLVED\t{}\t{}\t{}",
+                                    sanitize_field(&u.conn_id),
+                                    sanitize_field(&u.net),
+                                    sanitize_field(&u.reason)
+                                );
+                            }
+                            let _ = writeln!(out, "END");
+                        }
+                        Err(msg) => {
+                            let _ = writeln!(out, "ERR {}\nEND", sanitize_field(&msg));
+                        }
                     }
-                    let _ = writeln!(out, "END");
-                }
-                Err(msg) => {
-                    let clean = msg.replace(['\r', '\n'], " ");
-                    let _ = writeln!(out, "ERR {clean}\nEND");
+                    let _ = out.flush();
                 }
             }
-            let _ = out.flush();
             continue;
         }
 
-        let mut tokens = trimmed.splitn(2, ' ');
-        let tag = tokens.next().unwrap_or("");
-        let rest = tokens.next().unwrap_or("");
-
-        if tag == "PROBLEM" {
-            in_problem = true;
-            usable = None;
-            anchor = None;
-            obstacles.clear();
-            parts.clear();
-            parse_err = None;
-            let mut it = rest.split_whitespace();
-            match (
-                parse_i64(it.next(), "gap_nm"),
-                parse_i64(it.next(), "grid_nm"),
-                parse_i64(it.next(), "max_reach_nm"),
-            ) {
-                (Ok(g), Ok(gr), Ok(mr)) => {
-                    gap_nm = g;
-                    grid_nm = gr;
-                    max_reach_nm = mr;
-                }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                    parse_err = Some(e);
-                }
-            }
-            continue;
-        }
-
-        if !in_problem || parse_err.is_some() {
-            continue;
-        }
-
-        match tag {
-            "USABLE" => match parse_box(rest.split_whitespace(), "USABLE") {
-                Ok(b) => usable = Some(b),
-                Err(e) => parse_err = Some(e),
-            },
-            "ANCHOR" => match parse_box(rest.split_whitespace(), "ANCHOR") {
-                Ok(b) => anchor = Some(b),
-                Err(e) => parse_err = Some(e),
-            },
-            "OBS" => match parse_box(rest.split_whitespace(), "OBS") {
-                Ok(b) => obstacles.push(b),
-                Err(e) => parse_err = Some(e),
-            },
-            "PART" => {
-                // 8 integer coordinates followed by raw id (preserving spaces if any)
-                let mut fields = rest.splitn(9, ' ');
-                let parsed = (|| -> Result<Peripheral, String> {
-                    let bounds = BoundsNm {
-                        min_x_nm: parse_i64(fields.next(), "part.min_x")?,
-                        min_y_nm: parse_i64(fields.next(), "part.min_y")?,
-                        max_x_nm: parse_i64(fields.next(), "part.max_x")?,
-                        max_y_nm: parse_i64(fields.next(), "part.max_y")?,
-                    };
-                    let pin = PointNm {
-                        x_nm: parse_i64(fields.next(), "part.pin_x")?,
-                        y_nm: parse_i64(fields.next(), "part.pin_y")?,
-                    };
-                    let target = PointNm {
-                        x_nm: parse_i64(fields.next(), "part.target_x")?,
-                        y_nm: parse_i64(fields.next(), "part.target_y")?,
-                    };
-                    let id = fields
-                        .next()
-                        .ok_or_else(|| "missing part.id".to_string())?
-                        .trim();
-                    if id.is_empty() {
-                        return Err("empty part.id".to_string());
+        // Frame openers
+        if matches!(frame, ActiveFrame::None) {
+            let mut tokens = trimmed.splitn(2, ' ');
+            let tag = tokens.next().unwrap_or("");
+            let rest = tokens.next().unwrap_or("");
+            if tag == "PROBLEM" {
+                let mut it = rest.split_whitespace();
+                let mut parse_err = None;
+                let (mut gap_nm, mut grid_nm, mut max_reach_nm) = (0, 0, 0);
+                match (
+                    parse_i64(it.next(), "gap_nm"),
+                    parse_i64(it.next(), "grid_nm"),
+                    parse_i64(it.next(), "max_reach_nm"),
+                ) {
+                    (Ok(g), Ok(gr), Ok(mr)) => {
+                        gap_nm = g;
+                        grid_nm = gr;
+                        max_reach_nm = mr;
                     }
-                    Ok(Peripheral {
-                        id: id.to_string(),
-                        bounds,
-                        pin,
-                        target,
-                    })
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        parse_err = Some(e);
+                    }
+                }
+                frame = ActiveFrame::Problem {
+                    gap_nm,
+                    grid_nm,
+                    max_reach_nm,
+                    usable: None,
+                    anchor: None,
+                    obstacles: Vec::new(),
+                    parts: Vec::new(),
+                    parse_err,
+                };
+                continue;
+            }
+            if tag == "ROUTE3D" {
+                let mut it = rest.split_whitespace();
+                let mut parse_err = None;
+                let parsed = (|| -> Result<(i64, i64, i64, i64, i64, bool, Vec<i32>), String> {
+                    let grid_nm = parse_i64(it.next(), "grid_nm")?;
+                    let track_width_nm = parse_i64(it.next(), "track_width_nm")?;
+                    let clearance_nm = parse_i64(it.next(), "clearance_nm")?;
+                    let via_hole_nm = parse_i64(it.next(), "via_hole_nm")?;
+                    let via_diameter_nm = parse_i64(it.next(), "via_diameter_nm")?;
+                    let allow_vias = parse_i32(it.next(), "allow_vias")? != 0;
+                    let layers_csv = it.next().ok_or_else(|| "missing layers".to_string())?;
+                    let mut layers = Vec::new();
+                    for tok in layers_csv.split(',') {
+                        if !tok.is_empty() {
+                            layers.push(parse_i32(Some(tok), "layer")?);
+                        }
+                    }
+                    Ok((
+                        grid_nm,
+                        track_width_nm,
+                        clearance_nm,
+                        via_hole_nm,
+                        via_diameter_nm,
+                        allow_vias,
+                        layers,
+                    ))
                 })();
-                match parsed {
-                    Ok(p) => parts.push(p),
-                    Err(e) => parse_err = Some(e),
+                let (grid_nm, track_width_nm, clearance_nm, via_hole_nm, via_diameter_nm, allow_vias, layers) =
+                    match parsed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            parse_err = Some(e);
+                            (50_800, 150_000, 150_000, 250_000, 450_000, true, vec![1, 2])
+                        }
+                    };
+                frame = ActiveFrame::Route3D {
+                    grid_nm,
+                    track_width_nm,
+                    clearance_nm,
+                    via_hole_nm,
+                    via_diameter_nm,
+                    allow_vias,
+                    layers,
+                    window: None,
+                    usable: None,
+                    obstacles: Vec::new(),
+                    existing_lines: Vec::new(),
+                    pads: Vec::new(),
+                    connections: Vec::new(),
+                    parse_err,
+                };
+                continue;
+            }
+            continue;
+        }
+
+        // Frame body lines
+        match &mut frame {
+            ActiveFrame::None => {}
+            ActiveFrame::Problem {
+                usable,
+                anchor,
+                obstacles,
+                parts,
+                parse_err,
+                ..
+            } => {
+                if parse_err.is_some() {
+                    continue;
+                }
+                let mut tokens = trimmed.splitn(2, ' ');
+                let tag = tokens.next().unwrap_or("");
+                let rest = tokens.next().unwrap_or("");
+                match tag {
+                    "USABLE" => match parse_box(rest.split_whitespace(), "USABLE") {
+                        Ok(b) => *usable = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    },
+                    "ANCHOR" => match parse_box(rest.split_whitespace(), "ANCHOR") {
+                        Ok(b) => *anchor = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    },
+                    "OBS" => match parse_box(rest.split_whitespace(), "OBS") {
+                        Ok(b) => obstacles.push(b),
+                        Err(e) => *parse_err = Some(e),
+                    },
+                    "PART" => {
+                        let mut fields = rest.splitn(9, ' ');
+                        let parsed = (|| -> Result<Peripheral, String> {
+                            let bounds = BoundsNm {
+                                min_x_nm: parse_i64(fields.next(), "part.min_x")?,
+                                min_y_nm: parse_i64(fields.next(), "part.min_y")?,
+                                max_x_nm: parse_i64(fields.next(), "part.max_x")?,
+                                max_y_nm: parse_i64(fields.next(), "part.max_y")?,
+                            };
+                            let pin = PointNm {
+                                x_nm: parse_i64(fields.next(), "part.pin_x")?,
+                                y_nm: parse_i64(fields.next(), "part.pin_y")?,
+                            };
+                            let target = PointNm {
+                                x_nm: parse_i64(fields.next(), "part.target_x")?,
+                                y_nm: parse_i64(fields.next(), "part.target_y")?,
+                            };
+                            let id = fields
+                                .next()
+                                .ok_or_else(|| "missing part.id".to_string())?
+                                .trim();
+                            if id.is_empty() {
+                                return Err("empty part.id".to_string());
+                            }
+                            Ok(Peripheral {
+                                id: id.to_string(),
+                                bounds,
+                                pin,
+                                target,
+                            })
+                        })();
+                        match parsed {
+                            Ok(p) => parts.push(p),
+                            Err(e) => *parse_err = Some(e),
+                        }
+                    }
+                    _ => *parse_err = Some(format!("unknown directive: {tag}")),
                 }
             }
-            _ => {
-                parse_err = Some(format!("unknown directive: {tag}"));
+            ActiveFrame::Route3D {
+                window,
+                usable,
+                obstacles,
+                existing_lines,
+                pads,
+                connections,
+                parse_err,
+                ..
+            } => {
+                if parse_err.is_some() {
+                    continue;
+                }
+                if trimmed.starts_with("WINDOW ") {
+                    match parse_box(trimmed["WINDOW ".len()..].split_whitespace(), "WINDOW") {
+                        Ok(b) => *window = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else if trimmed.starts_with("USABLE ") {
+                    match parse_box(trimmed["USABLE ".len()..].split_whitespace(), "USABLE") {
+                        Ok(b) => *usable = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else {
+                    let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+                    match cols.first().copied().unwrap_or("") {
+                        "OBS3D" => {
+                            let parsed = (|| -> Result<Obstacle3D, String> {
+                                if cols.len() < 7 {
+                                    return Err("OBS3D requires 7 tab columns".to_string());
+                                }
+                                Ok(Obstacle3D {
+                                    layer: parse_i32(Some(cols[1]), "obs.layer")?,
+                                    net: cols[2].to_string(),
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[3]), "obs.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[4]), "obs.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[5]), "obs.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[6]), "obs.max_y")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(o) => obstacles.push(o),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "LINE3D" => {
+                            let parsed = (|| -> Result<SegmentObstacle3D, String> {
+                                if cols.len() < 8 {
+                                    return Err("LINE3D requires 8 tab columns".to_string());
+                                }
+                                Ok(SegmentObstacle3D {
+                                    layer: parse_i32(Some(cols[1]), "line.layer")?,
+                                    net: cols[2].to_string(),
+                                    width_nm: parse_i64(Some(cols[3]), "line.width")?,
+                                    a: PointNm {
+                                        x_nm: parse_i64(Some(cols[4]), "line.ax")?,
+                                        y_nm: parse_i64(Some(cols[5]), "line.ay")?,
+                                    },
+                                    b: PointNm {
+                                        x_nm: parse_i64(Some(cols[6]), "line.bx")?,
+                                        y_nm: parse_i64(Some(cols[7]), "line.by")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(l) => existing_lines.push(l),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "PAD3D" => {
+                            let parsed = (|| -> Result<Pad3D, String> {
+                                if cols.len() < 10 {
+                                    return Err("PAD3D requires 10 tab columns".to_string());
+                                }
+                                Ok(Pad3D {
+                                    id: cols[1].to_string(),
+                                    net: cols[2].to_string(),
+                                    layer: parse_i32(Some(cols[3]), "pad.layer")?,
+                                    center: PointNm {
+                                        x_nm: parse_i64(Some(cols[4]), "pad.cx")?,
+                                        y_nm: parse_i64(Some(cols[5]), "pad.cy")?,
+                                    },
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[6]), "pad.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[7]), "pad.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[8]), "pad.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[9]), "pad.max_y")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(p) => pads.push(p),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "CONN3D" => {
+                            let parsed = (|| -> Result<RouteConnection, String> {
+                                if cols.len() < 18 {
+                                    return Err("CONN3D requires 18 tab columns".to_string());
+                                }
+                                Ok(RouteConnection {
+                                    id: cols[1].to_string(),
+                                    net: cols[2].to_string(),
+                                    from_layer: parse_i32(Some(cols[3]), "conn.from_layer")?,
+                                    to_layer: parse_i32(Some(cols[4]), "conn.to_layer")?,
+                                    from_pt: PointNm {
+                                        x_nm: parse_i64(Some(cols[5]), "conn.fx")?,
+                                        y_nm: parse_i64(Some(cols[6]), "conn.fy")?,
+                                    },
+                                    to_pt: PointNm {
+                                        x_nm: parse_i64(Some(cols[7]), "conn.tx")?,
+                                        y_nm: parse_i64(Some(cols[8]), "conn.ty")?,
+                                    },
+                                    from_bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[9]), "conn.fb_minx")?,
+                                        min_y_nm: parse_i64(Some(cols[10]), "conn.fb_miny")?,
+                                        max_x_nm: parse_i64(Some(cols[11]), "conn.fb_maxx")?,
+                                        max_y_nm: parse_i64(Some(cols[12]), "conn.fb_maxy")?,
+                                    },
+                                    to_bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[13]), "conn.tb_minx")?,
+                                        min_y_nm: parse_i64(Some(cols[14]), "conn.tb_miny")?,
+                                        max_x_nm: parse_i64(Some(cols[15]), "conn.tb_maxx")?,
+                                        max_y_nm: parse_i64(Some(cols[16]), "conn.tb_maxy")?,
+                                    },
+                                    priority: parse_i32(Some(cols[17]), "conn.priority")?,
+                                })
+                            })();
+                            match parsed {
+                                Ok(c) => connections.push(c),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        other => *parse_err = Some(format!("unknown ROUTE3D directive: {other}")),
+                    }
+                }
             }
         }
     }

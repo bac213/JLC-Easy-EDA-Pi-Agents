@@ -19,9 +19,13 @@ import {
 import { placementPolicy } from './peripheralPolicy.js';
 import { anchorExit, measure } from './placementQuality.js';
 import { routeGuides } from './routeGuides.js';
-import { previewCopper } from './copperPreview.js';
+import {
+  flattenApprovedVias,
+  flattenProposedCopper3D,
+  previewCopperMaterialized,
+} from './copperPreview3D.js';
 import type { CopperEvidence } from './pcbCopperCapture.js';
-import type { ApprovedCopperStroke } from './pcbCanvasTx.js';
+import type { ApprovedCopperStroke, ApprovedVia } from './pcbCanvasTx.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { CliSessionInfo } from '../bridge/cliTransport.js';
@@ -42,6 +46,7 @@ type CopperSnapshot = {
   choice: 'best' | 'translation' | 'before';
   planJson: string;
   strokes: ApprovedCopperStroke[];
+  vias: ApprovedVia[];
   proposedSegments: number;
   copperDigest: string;
 };
@@ -352,18 +357,20 @@ export function createPcbLayout(
       const {scene,root,history}=cache;
       const guides=body.choice==='translation'?undefined:
         history.length?inspectEdit(scene,plan,root.priorities,root.feeds):root;
-      const preview=previewCopper(scene,plan,drawing(scene,plan,guides),evidence);
+      const preview = await previewCopperMaterialized(scene, plan, drawing(scene, plan, guides), evidence);
       valid();
       const copperChoice = body.choice as 'best' | 'translation' | 'before';
-      const strokes = flattenProposedCopper(preview.segments);
+      const strokes = flattenProposedCopper3D(preview.segments);
+      const vias = flattenApprovedVias(preview.vias);
       const planJson = JSON.stringify(plan);
       const copperDigest = createHash('sha256')
-        .update(JSON.stringify([current.stamp, copperChoice, planJson, strokes]))
+        .update(JSON.stringify([current.stamp, copperChoice, planJson, strokes, ...(vias.length ? [vias] : [])]))
         .digest('hex');
       current.copper = {
         choice: copperChoice,
         planJson,
         strokes,
+        vias,
         proposedSegments: preview.segments.filter((s) => s.status === 'proposed').length,
         copperDigest,
       };
@@ -772,6 +779,7 @@ export function createPcbLayout(
           const edited = !!cached?.history.length && choice !== 'translation';
           if (isCombined && copperSnap) {
             const strokes = copperSnap.strokes;
+            const vias = copperSnap.vias ?? [];
             const digest = createHash('sha256')
               .update(
                 JSON.stringify([
@@ -779,6 +787,7 @@ export function createPcbLayout(
                   expires,
                   plan,
                   strokes,
+                  ...(vias.length ? [vias] : []),
                   toggled,
                   ...(edited ? [true] : []),
                   selected,
@@ -789,21 +798,25 @@ export function createPcbLayout(
               target,
               plan,
               strokes,
+              ...(vias.length ? { vias } : {}),
               stamp,
               expires,
               digest,
               toggled,
               ...(edited ? { edited: true } : {}),
               selected,
-            })) as { moved: number; addedTracks: number };
+            })) as { moved: number; addedTracks: number; addedVias?: number };
             requireState(
-              receipt?.moved === plan.moves.length && receipt?.addedTracks === strokes.length,
+              receipt?.moved === plan.moves.length &&
+                receipt?.addedTracks === strokes.length &&
+                (receipt?.addedVias ?? 0) === vias.length,
               '组合提交回执不一致',
             );
             retire(ticket);
             return {
               count: receipt.moved,
               addedTracks: receipt.addedTracks,
+              addedVias: receipt.addedVias ?? 0,
               proposedSegments: copperSnap.proposedSegments,
             };
           }
@@ -1078,7 +1091,7 @@ export function createPcbLayout(
         : resolvedChoice === 'translation'
           ? undefined
           : root;
-    const preview = previewCopper(scene, plan, drawing(scene, plan, guides), evidence);
+    const preview = await previewCopperMaterialized(scene, plan, drawing(scene, plan, guides), evidence);
     valid();
     return { ...preview, effectiveChoice: resolvedChoice };
   }

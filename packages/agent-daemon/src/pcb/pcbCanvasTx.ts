@@ -8,10 +8,18 @@ import type { BoundsNm } from './padBounds.js';
 
 export type ApprovedCopperStroke = {
   net: string;
-  layer: 1 | 2;
+  layer: number;
   widthNm: number;
   a: { xNm: number; yNm: number };
   b: { xNm: number; yNm: number };
+};
+
+export type ApprovedVia = {
+  net: string;
+  xNm: number;
+  yNm: number;
+  holeNm: number;
+  diameterNm: number;
 };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -129,6 +137,8 @@ export function verifyCombinedReadback(
   plan: Proposal,
   createdIds: readonly string[],
   strokes: readonly ApprovedCopperStroke[],
+  createdViaIds: readonly string[] = [],
+  vias: readonly ApprovedVia[] = [],
 ) {
   const { selected: _bs, parts, silk, obstacles: baseObstacles, ...base } = before;
   const { selected: _rs, parts: actual, silk: ink, obstacles: nextObstacles, ...rest } = result;
@@ -176,13 +186,13 @@ export function verifyCombinedReadback(
       );
     }
   }
-  // Existing obstacles must stay 100% untouched; only exact newly created Line strokes may appear.
-  const createdSet = new Set(createdIds);
-  requireState(createdSet.size === strokes.length, '新增铜线图元数与方案不一致');
+  // Existing obstacles must stay 100% untouched; only exact newly created Line & Via primitives may appear.
+  const createdSet = new Set([...createdIds, ...createdViaIds]);
+  requireState(createdSet.size === strokes.length + vias.length, '新增铜线或过孔图元数与方案不一致');
   const preserved = nextObstacles.filter((o) => !createdSet.has(o.id));
   const added = nextObstacles.filter((o) => createdSet.has(o.id));
   requireState(same(baseObstacles, preserved), '既有铜线或障碍物发生未授权变化');
-  requireState(added.length === strokes.length, '回读新增铜线数量不符');
+  requireState(added.length === strokes.length + vias.length, '回读新增铜线或过孔数量不符');
   for (let i = 0; i < createdIds.length; i++) {
     const id = createdIds[i];
     const stroke = strokes[i];
@@ -192,19 +202,29 @@ export function verifyCombinedReadback(
       `回读新增铜线网络或层别不符：${stroke.net}`,
     );
   }
+  for (let i = 0; i < createdViaIds.length; i++) {
+    const id = createdViaIds[i];
+    const via = vias[i];
+    const obs = added.find((o) => o.id === id);
+    requireState(
+      obs && obs.type === 'Via' && obs.net === via.net,
+      `回读新增过孔网络不符：${via.net}`,
+    );
+  }
 }
 
 /**
- * M4c atomic combined transaction: executes placement moves AND verified
- * same-layer copper tracks inside ONE single EasyEDA command group so a single
- * Ctrl+Z undoes everything cleanly, with full pre- & post-commit readback.
+ * M4c/M2 atomic combined transaction: executes placement moves, verified
+ * multi-layer copper tracks, AND optional layer-switching vias inside ONE single
+ * EasyEDA command group so a single Ctrl+Z undoes everything cleanly.
  */
 export async function writeCheckedCombinedGroup(
   eda: EDA,
   base: Scene,
   plan: Proposal,
   strokes: readonly ApprovedCopperStroke[],
-): Promise<{ moved: number; addedTracks: number }> {
+  vias: readonly ApprovedVia[] = [],
+): Promise<{ moved: number; addedTracks: number; addedVias: number }> {
   const target = base.target,
     stamp = boardStateJson(base);
   requireState(plan.moves.length > 0 && strokes.length > 0, '没有可写入的摆件或补线变更');
@@ -216,7 +236,7 @@ export async function writeCheckedCombinedGroup(
   let group: string | undefined,
     committing = false;
   try {
-    group = (await doc.beginCommandGroup('Pi · 外围摆件与同层补线'))?.groupId;
+    group = (await doc.beginCommandGroup(vias.length ? 'Pi · 外围摆件与多层走线' : 'Pi · 外围摆件与同层补线'))?.groupId;
     requireState(group, '未取得命令组');
     for (const m of plan.moves) {
       const part = base.parts.find((p) => p.id === m.id)!;
@@ -237,7 +257,7 @@ export async function writeCheckedCombinedGroup(
       await guard();
       const created = await eda.pcb_PrimitiveLine.create(
         s.net,
-        s.layer,
+        s.layer as Parameters<EDA['pcb_PrimitiveLine']['create']>[1],
         s.a.xNm / NM,
         s.a.yNm / NM,
         s.b.xNm / NM,
@@ -260,12 +280,39 @@ export async function writeCheckedCombinedGroup(
       );
       createdIds.push(id);
     }
-    verifyCombinedReadback(base, await readScene(eda, target, { ignoreSelection: true }), plan, createdIds, strokes);
+    const createdViaIds: string[] = [];
+    for (const v of vias) {
+      await guard();
+      const created = await eda.pcb_PrimitiveVia.create(
+        v.net,
+        v.xNm / NM,
+        v.yNm / NM,
+        v.holeNm / NM,
+        v.diameterNm / NM,
+        0,
+        null,
+        null,
+        false,
+      );
+      requireState(created && typeof created.getState_PrimitiveId === 'function', `创建过孔失败：${v.net}`);
+      const id = created.getState_PrimitiveId();
+      requireState(
+        id &&
+          created.getState_Net() === v.net &&
+          nearTrack(created.getState_X() * NM, v.xNm) &&
+          nearTrack(created.getState_Y() * NM, v.yNm) &&
+          nearTrack(created.getState_HoleDiameter() * NM, v.holeNm) &&
+          nearTrack(created.getState_Diameter() * NM, v.diameterNm),
+        `新增过孔几何核验不符：${v.net}`,
+      );
+      createdViaIds.push(id);
+    }
+    verifyCombinedReadback(base, await readScene(eda, target, { ignoreSelection: true }), plan, createdIds, strokes, createdViaIds, vias);
     await guard();
     committing = true;
     requireState((await doc.commitCommandGroup(group)) === true, '提交回执不确定');
-    verifyCombinedReadback(base, await readScene(eda, target, { ignoreSelection: true }), plan, createdIds, strokes);
-    return { moved: plan.moves.length, addedTracks: createdIds.length };
+    verifyCombinedReadback(base, await readScene(eda, target, { ignoreSelection: true }), plan, createdIds, strokes, createdViaIds, vias);
+    return { moved: plan.moves.length, addedTracks: createdIds.length, addedVias: createdViaIds.length };
   } catch (error) {
     if (committing || !group) {
       throw new Error(`命令组状态或提交后回读不确定，请停手检查，不要重试。${error}`);
