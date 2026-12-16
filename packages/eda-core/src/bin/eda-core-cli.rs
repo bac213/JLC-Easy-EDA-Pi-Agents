@@ -81,6 +81,7 @@ enum ActiveFrame {
         obstacles: Vec<BoundsNm>,
         exit_pins: Vec<ExitPin>,
         parts: Vec<RelaxedPart>,
+        pairs: Vec<(String, String)>,
         parse_err: Option<String>,
     },
     Clearance {
@@ -287,6 +288,7 @@ fn main() {
                     obstacles,
                     exit_pins,
                     parts,
+                    pairs,
                     parse_err,
                 } => {
                     let result = if let Some(err) = parse_err {
@@ -299,6 +301,7 @@ fn main() {
                                 obstacles,
                                 exit_pins,
                                 parts,
+                                pairs,
                                 gap_nm,
                                 comfort_gap_nm,
                                 corridor_buffer_nm,
@@ -519,6 +522,7 @@ fn main() {
                     obstacles: Vec::new(),
                     exit_pins: Vec::new(),
                     parts: Vec::new(),
+                    pairs: Vec::new(),
                     parse_err,
                 };
                 continue;
@@ -767,6 +771,7 @@ fn main() {
                 obstacles,
                 exit_pins,
                 parts,
+                pairs,
                 parse_err,
                 ..
             } => {
@@ -856,6 +861,13 @@ fn main() {
                             match parsed {
                                 Ok(p) => parts.push(p),
                                 Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "RPAIR" => {
+                            if cols.len() < 3 {
+                                *parse_err = Some("RPAIR requires 3 tab columns".to_string());
+                            } else {
+                                pairs.push((cols[1].to_string(), cols[2].to_string()));
                             }
                         }
                         other => *parse_err = Some(format!("unknown RELAXED directive: {other}")),

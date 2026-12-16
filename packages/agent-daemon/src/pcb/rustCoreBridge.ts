@@ -545,6 +545,7 @@ export interface RelaxedRequestInput {
   obstacles: BoundsNm[];
   exitPins: RelaxedExitPinInput[];
   parts: RelaxedPartInput[];
+  pairs?: Array<[string, string]>;
   gapNm: number;
   comfortGapNm: number;
   corridorBufferNm: number;
@@ -591,6 +592,9 @@ function serializeRelaxed(req: RelaxedRequestInput): string {
         `${p.cxNm}\t${p.cyNm}\t${p.pin.xNm}\t${p.pin.yNm}\t${p.target.xNm}\t${p.target.yNm}\t` +
         `${hasOther}\t${ox}\t${oy}\t${p.canTurn ? 1 : 0}\t${p.canTurn180 ? 1 : 0}\t${p.isCap ? 1 : 0}\t${p.priority}`,
     );
+  }
+  for (const [idA, idB] of req.pairs ?? []) {
+    lines.push(`RPAIR\t${sanitizeTabField(idA)}\t${sanitizeTabField(idB)}`);
   }
   lines.push('END');
   return lines.join('\n');

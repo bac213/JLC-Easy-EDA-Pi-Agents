@@ -10,6 +10,12 @@ const { createPcbLayout } = await use('layoutService');
 const { capture } = await use('pcbCapture');
 const { apply } = await use('pcbApply');
 const { auditClearanceWithRustWorker, shutdownRustWorker } = await use('rustCoreBridge');
+const { buildRelaxedProposal } = await use('relaxedPlan');
+const { measure } = await use('placementQuality');
+const { clearNetlistCache, queryNetlist } = await loader.import(
+  '../src/tools/edaInspectService.ts',
+  import.meta.url,
+);
 
 test.after(() => {
   shutdownRustWorker();
@@ -264,4 +270,190 @@ test('M3: Rust clearance auditor detects overlap and returns exact 10-mil free-s
   assert.equal(conflicts[0].ref, 'C1');
   assert.ok(conflicts[0].collidesWith.includes('U1'));
   assert.ok(conflicts[0].nearestFreeOffsetsMm.length >= 1);
+});
+
+test('M3+: Rust relaxed layout rotates MLCC canTurnCap vertical on bottom edge, aligns inner edges flush, and has mixedAxes === 0', async () => {
+  const mkRect = (cx, cy, hw, hh) => ({
+    minXNm: cx - hw,
+    minYNm: cy - hh,
+    maxXNm: cx + hw,
+    maxYNm: cy + hh,
+  });
+  const mkTwoPin = (id, ref, cx, cy, n1, n2, silkOffsetNm = 0) => {
+    const hw = 700_000;
+    const hh = 400_000;
+    const frame = {
+      minXNm: cx - hw + silkOffsetNm,
+      minYNm: cy - hh,
+      maxXNm: cx + hw + silkOffsetNm,
+      maxYNm: cy + hh,
+    };
+    return {
+      id,
+      ref,
+      name: ref.startsWith('C') ? '100nF' : '100R',
+      layer: 1,
+      rotation: 0,
+      fixed: false,
+      addIntoBom: true,
+      xNm: cx,
+      yNm: cy,
+      frame,
+      bounds: frame,
+      pins: [
+        { id: `${id}-1`, number: '1', net: n1, layer: 1, xNm: cx - 450_000, yNm: cy, bounds: mkRect(cx - 450_000, cy, 180_000, 220_000) },
+        { id: `${id}-2`, number: '2', net: n2, layer: 1, xNm: cx + 450_000, yNm: cy, bounds: mkRect(cx + 450_000, cy, 180_000, 220_000) },
+      ],
+    };
+  };
+
+  const anchor = {
+    id: 'IC1',
+    ref: 'CODER',
+    name: 'CODER',
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    addIntoBom: true,
+    xNm: 0,
+    yNm: 0,
+    frame: mkRect(0, 0, 3_500_000, 3_500_000),
+    bounds: mkRect(0, 0, 3_500_000, 3_500_000),
+    pins: [
+      { id: 'ic-1', number: '1', net: 'S1', layer: 1, xNm: -2_000_000, yNm: -3_300_000, bounds: mkRect(-2_000_000, -3_300_000, 150_000, 200_000) },
+      { id: 'ic-2', number: '2', net: 'ADC_Q-', layer: 1, xNm: -700_000, yNm: -3_300_000, bounds: mkRect(-700_000, -3_300_000, 150_000, 200_000) },
+      { id: 'ic-3', number: '3', net: 'ADC_Q+', layer: 1, xNm: 700_000, yNm: -3_300_000, bounds: mkRect(700_000, -3_300_000, 150_000, 200_000) },
+      { id: 'ic-4', number: '4', net: 'S4', layer: 1, xNm: 2_000_000, yNm: -3_300_000, bounds: mkRect(2_000_000, -3_300_000, 150_000, 200_000) },
+    ],
+  };
+
+  // C85 & C88 have a 60 nm MLCC silkscreen offset (triggering canTurnCap, NOT strict canTurn!)
+  // R22 & R21 are a horizontal resistor pair on ADC_Q- / ADC_Q+ that must stand vertical side-by-side.
+  const c85 = mkTwoPin('c85', 'C85', 22_000_000, 0, 'S1', 'GND', 60);
+  const c88 = mkTwoPin('c88', 'C88', 22_000_000, 2_000_000, 'S4', 'GND', 60);
+  const r22 = mkTwoPin('r22', 'R22', 22_000_000, 4_000_000, 'ADC_Q-', 'GND', 0);
+  const r21 = mkTwoPin('r21', 'R21', 22_000_000, 6_000_000, 'ADC_Q+', 'GND', 0);
+
+  const scene = {
+    target: { project: 'p1', pcb: 'b1', tab: 't1' },
+    selected: ['IC1', 'c85', 'c88', 'r22', 'r21'],
+    board: mkRect(0, 0, 18_000_000, 18_000_000),
+    outlineId: 'out',
+    silk: [],
+    obstacles: [],
+    parts: [anchor, c85, c88, r22, r21],
+  };
+
+  const built = await buildRelaxedProposal(scene, []);
+  assert.ok(built, 'relaxed proposal built');
+  assert.equal(built.plan.moves.length, 4);
+
+  const q = measure(scene, built.plan);
+  assert.equal(q.crossings, 0, 'zero flyline crossings');
+  assert.equal(q.mixedAxes, 0, 'all bottom-edge parts share the exact vertical orientation');
+
+  // Verify C85 and C88 actually rotated 90/270 deg (NOT stuck horizontal!)
+  for (const ref of ['C85', 'C88', 'R22', 'R21']) {
+    const m = built.plan.moves.find((x) => x.ref === ref);
+    assert.ok(m, `move present for ${ref}`);
+    assert.ok(m.turn === 90 || m.turn === 270, `expected ${ref} rotated vertical, got turn=${m.turn}`);
+  }
+});
+
+test('eda_netlist_query falls back seamlessly to live PCB components & PCB JSON netlist on PCB tab', async () => {
+  // Case 1: PCB live components fallback when sch_Netlist fails on documentType === 3
+  clearNetlistCache();
+  const bridgeComps = {
+    supportsCli: () => true,
+    callEda: async (method) => {
+      if (method === 'sch_Netlist.getNetlist') throw new Error('not a schematic tab');
+      return null;
+    },
+    evalScript: async () => ({
+      ok: true,
+      mode: 'pcb_components',
+      projectId: 'proj-coder',
+      pcbName: 'MainBoard',
+      components: [
+        {
+          uniqueId: 'u-coder',
+          designator: 'CODER',
+          name: 'AK4621',
+          value: 'AK4621',
+          footprint: 'QFN-48',
+          addIntoBom: true,
+          pins: [
+            { number: '10', name: '', net: '$2N45' },
+            { number: '11', name: '', net: 'ADC_Q-' },
+          ],
+        },
+        {
+          uniqueId: 'u-r22',
+          designator: 'R22',
+          name: '100R',
+          value: '100R',
+          footprint: 'R0402',
+          addIntoBom: true,
+          pins: [
+            { number: '1', name: '', net: 'ADC_Q-' },
+            { number: '2', name: '', net: '$1N145' },
+          ],
+        },
+      ],
+    }),
+  };
+
+  const res1 = await queryNetlist(bridgeComps, {
+    designators: ['CODER'],
+    detail: 'full',
+    include_neighbors: true,
+    refresh: true,
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.netlist_source, 'pcb_components');
+  assert.equal(res1.pcb, 'MainBoard');
+  assert.equal(res1.components_matched, 1);
+  assert.equal(res1.components[0].page, 'PCB:MainBoard');
+  const adcPin = res1.components[0].pins.find((p) => p.net === 'ADC_Q-');
+  assert.ok(adcPin);
+  assert.ok(adcPin.connected_to.includes('R22.1'));
+
+  // Case 2: PCB JLCEDA JSON netlist fallback (preserves pin names!)
+  clearNetlistCache();
+  const bridgeJson = {
+    supportsCli: () => true,
+    callEda: async () => null,
+    evalScript: async () => ({
+      ok: true,
+      mode: 'pcb_netlist',
+      projectId: 'proj-coder',
+      pcbName: 'MainBoard',
+      raw: JSON.stringify({
+        projectId: 'proj-coder',
+        components: {
+          'u-coder': {
+            props: { Designator: 'CODER', Value: 'AK4621', 'Add into BOM': 'Yes' },
+            pinInfoMap: { '11': { number: '11', name: 'AINL-', net: 'ADC_Q-' } },
+          },
+          'u-r22': {
+            props: { Designator: 'R22', Value: '100R', 'Add into BOM': 'Yes' },
+            pinInfoMap: {
+              '1': { number: '1', name: '1', net: 'ADC_Q-' },
+              '2': { number: '2', name: '2', net: '$1N145' },
+            },
+          },
+        },
+      }),
+    }),
+  };
+  const res2 = await queryNetlist(bridgeJson, {
+    designators: ['CODER'],
+    detail: 'full',
+    include_neighbors: true,
+    refresh: true,
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.netlist_source, 'pcb_netlist');
+  assert.equal(res2.components[0].pins[0].name, 'AINL-');
+  clearNetlistCache();
 });

@@ -45,6 +45,8 @@ export interface ParsedNetPin {
 
 export interface ParsedNetlist {
   fetchedAt: number;
+  source: 'schematic' | 'pcb_netlist' | 'pcb_components';
+  pcbName?: string | null;
   projectId: string;
   schematicName: string | null;
   schematicPages: string[];
@@ -78,6 +80,13 @@ function parseSheetIndexFromChannelId(channelId: string): number | null {
 function resolveSheetLabel(projectId: string, sheetIndex: number | null): string {
   if (sheetIndex == null) return 'UnknownSheet';
   return getSheetMap(projectId).get(sheetIndex) ?? `Sheet#$${sheetIndex}`;
+}
+
+function resolvePageLabel(nl: ParsedNetlist, sheetIndex: number | null): string {
+  if (sheetIndex == null && nl.source !== 'schematic') {
+    return nl.pcbName ? `PCB:${nl.pcbName}` : 'PCB';
+  }
+  return resolveSheetLabel(nl.projectId, sheetIndex);
 }
 
 const SIMPLE_PASSIVE_RE = /^(R|C|L|FB)\d+/i;
@@ -208,65 +217,31 @@ async function learnSheetMappings(
   }
 }
 
-export async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<ParsedNetlist> {
-  if (!force && netlistCache && Date.now() - netlistCache.fetchedAt < NETLIST_CACHE_TTL_MS) {
-    return netlistCache;
-  }
+interface PcbFallbackComponentRow {
+  uniqueId: string;
+  designator: string;
+  name?: string;
+  value?: string;
+  manufacturer?: string;
+  manufacturerId?: string;
+  supplierId?: string;
+  footprint?: string;
+  addIntoBom?: boolean;
+  pins: Array<{ number: string; name?: string; net: string }>;
+}
 
-  const [rawRes, curSchRes, allSchRes] = await Promise.allSettled([
-    bridge.callEda('sch_Netlist.getNetlist', [], 20000),
-    bridge.callEda('dmt_Schematic.getCurrentSchematicInfo', [], 5000),
-    bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 5000),
-  ]);
+interface PcbNetlistFallbackPayload {
+  ok: boolean;
+  mode?: 'pcb_netlist' | 'pcb_components';
+  projectId?: string;
+  pcbName?: string;
+  raw?: string;
+  components?: PcbFallbackComponentRow[];
+}
 
-  if (rawRes.status === 'rejected' || typeof rawRes.value !== 'string' || !rawRes.value.trim()) {
-    throw new Error('无法获取原理图网表（请确认当前已打开原理图工程）');
-  }
-
-  const doc = JSON.parse(rawRes.value) as {
-    projectId?: string;
-    components?: Record<string, NetlistComponentEntry>;
-  };
-
-  const pageUuidToName = new Map<string, string>();
-  let schematicName: string | null = null;
-  let currentSchUuid = '';
-  const schematicPages: string[] = [];
-  if (curSchRes.status === 'fulfilled' && curSchRes.value && typeof curSchRes.value === 'object') {
-    const cs = curSchRes.value as Record<string, unknown>;
-    currentSchUuid = str(cs.uuid);
-    schematicName = str(cs.name) || null;
-    const pages = Array.isArray(cs.page) ? (cs.page as Array<Record<string, unknown>>) : [];
-    for (const p of pages) {
-      const nm = str(p.name);
-      const u = str(p.uuid);
-      if (nm) schematicPages.push(nm);
-      if (u && nm) pageUuidToName.set(u, nm);
-    }
-  }
-
-  const otherSchematics: string[] = [];
-  if (allSchRes.status === 'fulfilled' && Array.isArray(allSchRes.value)) {
-    for (const s of allSchRes.value as Array<Record<string, unknown>>) {
-      const su = str(s.uuid);
-      const sn = str(s.name);
-      const pages = Array.isArray(s.page) ? (s.page as Array<Record<string, unknown>>) : [];
-      for (const p of pages) {
-        const u = str(p.uuid);
-        const nm = str(p.name);
-        if (u && nm) pageUuidToName.set(u, nm);
-      }
-      if (currentSchUuid && su === currentSchUuid) {
-        if (!schematicName && sn) schematicName = sn;
-        continue;
-      }
-      if (sn) {
-        const pNames = pages.map((p) => str(p.name)).filter(Boolean);
-        otherSchematics.push(pNames.length ? `${sn} (${pNames.join(', ')})` : sn);
-      }
-    }
-  }
-
+function parseNetlistJsonComponents(doc: {
+  components?: Record<string, NetlistComponentEntry>;
+}): { components: ParsedComponent[]; nets: Map<string, ParsedNetPin[]> } {
   const components: ParsedComponent[] = [];
   const nets = new Map<string, ParsedNetPin[]>();
 
@@ -333,12 +308,341 @@ export async function getParsedNetlist(bridge: EdaBridge, force = false): Promis
   }
 
   components.sort((a, b) => a.designator.localeCompare(b.designator, undefined, { numeric: true }));
+  return { components, nets };
+}
+
+function buildParsedNetlistFromPcbComponents(
+  rows: PcbFallbackComponentRow[],
+  projectId: string,
+  pcbName: string | null,
+): ParsedNetlist {
+  const components: ParsedComponent[] = [];
+  const nets = new Map<string, ParsedNetPin[]>();
+
+  for (const row of rows) {
+    const designator = str(row.designator) || str(row.uniqueId);
+    if (!designator) continue;
+    const uniqueId = str(row.uniqueId) || designator;
+    const rawName = str(row.name);
+    const cleanName = rawName.startsWith('=') ? '' : rawName;
+    const mpn = str(row.manufacturerId);
+    const val = str(row.value) || cleanName;
+    const part = mpn || cleanName || val;
+    const pop = resolvePopulateFlags(row.addIntoBom ?? true, true, val, part);
+
+    // Deduplicate multi-pad pins sharing the same (pin number, net)
+    const seenPins = new Set<string>();
+    const pins: Array<{ number: string; name: string; net: string }> = [];
+    for (const p of row.pins ?? []) {
+      const pinNum = str(p.number);
+      const pinName = str(p.name);
+      const net = str(p.net);
+      if (!pinNum && !net) continue;
+      const dedupKey = `${pinNum}\u0000${net}`;
+      if (seenPins.has(dedupKey)) continue;
+      seenPins.add(dedupKey);
+      pins.push({ number: pinNum || '?', name: pinName, net });
+    }
+
+    const isSimplePassive =
+      !pop.dnp && pins.length <= 2 && SIMPLE_PASSIVE_RE.test(designator);
+
+    for (const p of pins) {
+      if (!p.net) continue;
+      let list = nets.get(p.net);
+      if (!list) {
+        list = [];
+        nets.set(p.net, list);
+      }
+      list.push({
+        designator,
+        pin: p.number,
+        pinName: p.name,
+        dnp: pop.dnp,
+        sheetIndex: null,
+        isSimplePassive,
+      });
+    }
+
+    pins.sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }));
+
+    components.push({
+      uniqueId,
+      designator,
+      sheetIndex: null,
+      part,
+      value: val && val !== part ? val : '',
+      lcsc: str(row.supplierId),
+      footprint: str(row.footprint),
+      manufacturer: str(row.manufacturer),
+      description: '',
+      datasheet: '',
+      addIntoBom: pop.addIntoBom,
+      addIntoPcb: pop.addIntoPcb,
+      dnp: pop.dnp,
+      populateStatus: pop.populateStatus,
+      isSimplePassive,
+      pins,
+    });
+  }
+
+  components.sort((a, b) => a.designator.localeCompare(b.designator, undefined, { numeric: true }));
+
+  return {
+    fetchedAt: Date.now(),
+    source: 'pcb_components',
+    pcbName,
+    projectId,
+    schematicName: null,
+    schematicPages: [],
+    otherSchematics: [],
+    components,
+    nets,
+  };
+}
+
+const PCB_NETLIST_FALLBACK_SCRIPT = `
+const doc = await eda.dmt_SelectControl?.getCurrentDocumentInfo?.();
+if (!doc || doc.documentType !== 3) {
+  return { ok: false };
+}
+const pcbInfo = await eda.dmt_Pcb?.getCurrentPcbInfo?.().catch(() => null);
+const pcbName = String(pcbInfo?.name ?? '').trim();
+const projectId = String(doc.parentProjectUuid ?? '').trim();
+
+try {
+  const nf = await eda.pcb_ManufactureData?.getNetlistFile?.('__eda_pi_netlist__', 'JLCEDA');
+  const raw = nf && typeof nf.text === 'function' ? await nf.text() : typeof nf === 'string' ? nf : '';
+  if (raw && raw.trim().startsWith('{')) {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.components && typeof parsed.components === 'object' && Object.keys(parsed.components).length > 0) {
+      return {
+        ok: true,
+        mode: 'pcb_netlist',
+        projectId: projectId || String(parsed.projectId ?? ''),
+        pcbName,
+        raw,
+      };
+    }
+  }
+} catch {}
+
+const rawComps = (await eda.pcb_PrimitiveComponent?.getAll?.()) ?? [];
+const components = [];
+for (const c of rawComps) {
+  if (!c) continue;
+  const designator = String(c.getState_Designator?.() ?? '').trim();
+  const uniqueId = String(c.getState_UniqueId?.() ?? c.getState_PrimitiveId?.() ?? '').trim();
+  if (!designator && !uniqueId) continue;
+  const other = c.getState_OtherProperty?.() ?? {};
+  const rawName = String(c.getState_Name?.() ?? '').trim();
+  const value = String(other?.Value ?? other?.value ?? (rawName && !rawName.startsWith('=') ? rawName : '')).trim();
+  const manufacturer = String(c.getState_Manufacturer?.() ?? other?.Manufacturer ?? '').trim();
+  const manufacturerId = String(c.getState_ManufacturerId?.() ?? other?.['Manufacturer Part'] ?? '').trim();
+  const supplierId = String(c.getState_SupplierId?.() ?? other?.['Supplier Part'] ?? '').trim();
+  const fp = c.getState_Footprint?.();
+  const footprint = typeof fp === 'string'
+    ? fp.trim()
+    : String(fp?.name ?? other?.['Supplier Footprint'] ?? other?.FootprintName ?? '').trim();
+  const addIntoBom = c.getState_AddIntoBom?.();
+  const rawPads = c.getState_Pads?.() ?? [];
+  const pins = [];
+  for (const p of rawPads) {
+    if (!p) continue;
+    const num = String(p.padNumber ?? '').trim();
+    const net = String(p.net ?? '').trim();
+    if (!num && !net) continue;
+    pins.push({ number: num, name: '', net });
+  }
+  components.push({
+    uniqueId: uniqueId || designator,
+    designator: designator || uniqueId,
+    name: rawName,
+    value,
+    manufacturer,
+    manufacturerId,
+    supplierId,
+    footprint,
+    addIntoBom: typeof addIntoBom === 'boolean' ? addIntoBom : true,
+    pins,
+  });
+}
+return {
+  ok: components.length > 0,
+  mode: 'pcb_components',
+  projectId,
+  pcbName,
+  components,
+};
+`;
+
+async function tryFetchPcbNetlistFallback(bridge: EdaBridge): Promise<ParsedNetlist | null> {
+  const canEval =
+    typeof bridge.evalScript === 'function' &&
+    (typeof bridge.supportsCli !== 'function' || bridge.supportsCli());
+
+  if (canEval) {
+    try {
+      const payload = await bridge.evalScript<PcbNetlistFallbackPayload>(
+        PCB_NETLIST_FALLBACK_SCRIPT,
+        undefined,
+        20000,
+      );
+      if (payload?.ok) {
+        const pcbName = str(payload.pcbName) || null;
+        if (payload.mode === 'pcb_netlist' && typeof payload.raw === 'string' && payload.raw.trim()) {
+          const doc = JSON.parse(payload.raw) as {
+            projectId?: string;
+            components?: Record<string, NetlistComponentEntry>;
+          };
+          const { components, nets } = parseNetlistJsonComponents(doc);
+          return {
+            fetchedAt: Date.now(),
+            source: 'pcb_netlist',
+            pcbName,
+            projectId: str(payload.projectId) || str(doc.projectId),
+            schematicName: null,
+            schematicPages: [],
+            otherSchematics: [],
+            components,
+            nets,
+          };
+        }
+        if (payload.mode === 'pcb_components' && Array.isArray(payload.components)) {
+          return buildParsedNetlistFromPcbComponents(
+            payload.components,
+            str(payload.projectId),
+            pcbName,
+          );
+        }
+      }
+    } catch {
+      // Fall through to callEda fallback below
+    }
+  }
+
+  // Secondary fallback for WS bridge / test mocks without evalScript
+  try {
+    const doc = (await bridge.callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 4000)) as
+      | Record<string, unknown>
+      | undefined;
+    if (!doc || doc.documentType !== 3) return null;
+    const [pcbInfo, rawComps] = await Promise.all([
+      bridge.callEda('dmt_Pcb.getCurrentPcbInfo', [], 4000).catch(() => null),
+      bridge.callEda('pcb_PrimitiveComponent.getAll', [], 10000),
+    ]);
+    if (!Array.isArray(rawComps) || rawComps.length === 0) return null;
+    const rows: PcbFallbackComponentRow[] = [];
+    for (const item of rawComps as Array<Record<string, unknown>>) {
+      if (!item || typeof item !== 'object') continue;
+      const other = (item.otherProperty && typeof item.otherProperty === 'object'
+        ? item.otherProperty
+        : {}) as Record<string, unknown>;
+      const rawPads = Array.isArray(item.pads) ? (item.pads as Array<Record<string, unknown>>) : [];
+      rows.push({
+        uniqueId: str(item.uniqueId || item.primitiveId || item.designator),
+        designator: str(item.designator || item.uniqueId),
+        name: str(item.name),
+        value: str(item.value || other.Value),
+        manufacturer: str(item.manufacturer || other.Manufacturer),
+        manufacturerId: str(item.manufacturerId || other['Manufacturer Part']),
+        supplierId: str(item.supplierId || other['Supplier Part']),
+        footprint: str(
+          typeof item.footprint === 'string'
+            ? item.footprint
+            : (item.footprint as Record<string, unknown> | undefined)?.name,
+        ),
+        addIntoBom: typeof item.addIntoBom === 'boolean' ? item.addIntoBom : true,
+        pins: rawPads.map((p) => ({
+          number: str(p.padNumber ?? p.number),
+          name: str(p.name),
+          net: str(p.net),
+        })),
+      });
+    }
+    if (!rows.length) return null;
+    return buildParsedNetlistFromPcbComponents(
+      rows,
+      str(doc.parentProjectUuid),
+      str((pcbInfo as Record<string, unknown> | null)?.name) || null,
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function getParsedNetlist(bridge: EdaBridge, force = false): Promise<ParsedNetlist> {
+  if (!force && netlistCache && Date.now() - netlistCache.fetchedAt < NETLIST_CACHE_TTL_MS) {
+    return netlistCache;
+  }
+
+  const [rawRes, curSchRes, allSchRes] = await Promise.allSettled([
+    bridge.callEda('sch_Netlist.getNetlist', [], 20000),
+    bridge.callEda('dmt_Schematic.getCurrentSchematicInfo', [], 5000),
+    bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 5000),
+  ]);
+
+  if (rawRes.status === 'rejected' || typeof rawRes.value !== 'string' || !rawRes.value.trim()) {
+    const pcbFallback = await tryFetchPcbNetlistFallback(bridge);
+    if (pcbFallback) {
+      netlistCache = pcbFallback;
+      return pcbFallback;
+    }
+    throw new Error('无法获取原理图或 PCB 网表（请确认当前已打开原理图或 PCB 工程页面）');
+  }
+
+  const doc = JSON.parse(rawRes.value) as {
+    projectId?: string;
+    components?: Record<string, NetlistComponentEntry>;
+  };
+
+  const pageUuidToName = new Map<string, string>();
+  let schematicName: string | null = null;
+  let currentSchUuid = '';
+  const schematicPages: string[] = [];
+  if (curSchRes.status === 'fulfilled' && curSchRes.value && typeof curSchRes.value === 'object') {
+    const cs = curSchRes.value as Record<string, unknown>;
+    currentSchUuid = str(cs.uuid);
+    schematicName = str(cs.name) || null;
+    const pages = Array.isArray(cs.page) ? (cs.page as Array<Record<string, unknown>>) : [];
+    for (const p of pages) {
+      const nm = str(p.name);
+      const u = str(p.uuid);
+      if (nm) schematicPages.push(nm);
+      if (u && nm) pageUuidToName.set(u, nm);
+    }
+  }
+
+  const otherSchematics: string[] = [];
+  if (allSchRes.status === 'fulfilled' && Array.isArray(allSchRes.value)) {
+    for (const s of allSchRes.value as Array<Record<string, unknown>>) {
+      const su = str(s.uuid);
+      const sn = str(s.name);
+      const pages = Array.isArray(s.page) ? (s.page as Array<Record<string, unknown>>) : [];
+      for (const p of pages) {
+        const u = str(p.uuid);
+        const nm = str(p.name);
+        if (u && nm) pageUuidToName.set(u, nm);
+      }
+      if (currentSchUuid && su === currentSchUuid) {
+        if (!schematicName && sn) schematicName = sn;
+        continue;
+      }
+      if (sn) {
+        const pNames = pages.map((p) => str(p.name)).filter(Boolean);
+        otherSchematics.push(pNames.length ? `${sn} (${pNames.join(', ')})` : sn);
+      }
+    }
+  }
+
+  const { components, nets } = parseNetlistJsonComponents(doc);
 
   const projectId = str(doc.projectId);
   await learnSheetMappings(bridge, projectId, components, pageUuidToName);
 
   netlistCache = {
     fetchedAt: Date.now(),
+    source: 'schematic',
     projectId,
     schematicName,
     schematicPages,
@@ -1473,7 +1777,7 @@ export async function queryNetlist(
     const byPage = new Map<string, { active: string[]; passives: ParsedNetPin[] }>();
     for (const p of pins) {
       if (p.dnp) sawAnyDnp = true;
-      const pageLabel = resolveSheetLabel(nl.projectId, p.sheetIndex);
+      const pageLabel = resolvePageLabel(nl, p.sheetIndex);
       let bucket = byPage.get(pageLabel);
       if (!bucket) {
         bucket = { active: [], passives: [] };
@@ -1537,7 +1841,7 @@ export async function queryNetlist(
       if (!desHit && !searchHit) continue;
       if (comp.dnp) sawAnyDnp = true;
 
-      const pageLabel = resolveSheetLabel(nl.projectId, comp.sheetIndex);
+      const pageLabel = resolvePageLabel(nl, comp.sheetIndex);
       const pinEntries =
         detail === 'full'
           ? comp.pins.map((p) => ({
@@ -1658,13 +1962,28 @@ export async function queryNetlist(
     if (lines.length > 0) netRelations = lines;
   }
 
-  const scopeInfo = {
-    schematic: nl.schematicName ?? 'current_schematic',
-    schematic_pages: nl.schematicPages,
-    ...(nl.otherSchematics.length > 0
-      ? { other_schematics_not_in_this_netlist: nl.otherSchematics }
-      : {}),
-  };
+  const scopeInfo =
+    nl.source === 'schematic'
+      ? {
+          netlist_source: nl.source,
+          schematic: nl.schematicName ?? 'current_schematic',
+          schematic_pages: nl.schematicPages,
+          ...(nl.otherSchematics.length > 0
+            ? { other_schematics_not_in_this_netlist: nl.otherSchematics }
+            : {}),
+        }
+      : {
+          netlist_source: nl.source,
+          pcb: nl.pcbName ?? 'current_pcb',
+          ...(nl.source === 'pcb_components'
+            ? {
+                pcb_netlist_note:
+                  '当前活跃页面为 PCB，已直接从实时 PCB 器件与焊盘提取完整网络连接（无需切回原理图）。若需引脚功能名（如 SCL/VREF），可再切回原理图页或参考 .eda-agent/pcb-brief.yaml。',
+              }
+            : {
+                pcb_netlist_note: '当前活跃页面为 PCB，已直接读取当前 PCB 网表（无需切回原理图）。',
+              }),
+        };
 
   // Mode 3: Default overview when no filters provided
   if (desFilter.length === 0 && netFilter.length === 0 && !searchLower) {
@@ -1673,7 +1992,7 @@ export async function queryNetlist(
       .sort((a, b) => b[1].length - a[1].length)
       .slice(0, limit)
       .map(([net, pins]) => {
-        const pageSet = new Set(pins.map((p) => resolveSheetLabel(nl.projectId, p.sheetIndex)));
+        const pageSet = new Set(pins.map((p) => resolvePageLabel(nl, p.sheetIndex)));
         const pages = Array.from(pageSet);
         const activeSample = pins
           .filter((p) => !p.isSimplePassive)
