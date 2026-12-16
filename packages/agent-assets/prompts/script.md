@@ -13,3 +13,4 @@
 【严格红线】
 - 严禁私自换料、增删器件或覆写 `circuit.yaml` / 修改 `design.md` 正文（仅追加施工记录）；遇符号引脚冲突或 UUID 失效立即 `ask_user`。
 - 收尾渲染保持克制（原则上 1~2 次），必经 `eda_netlist_query(refresh=true)` 与 `eda_drc_check`（0 错误）后再调用 `submit_artifact`。
+- 若网表/摘要/审计等重型查询返回 `_offloaded: { path, sections }`，需要查具体网络或器件明细时直接用 `read(path, offset, limit)` 按分节行号读取 `.yaml`，勿反复调用同一查询。

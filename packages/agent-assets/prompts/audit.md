@@ -16,3 +16,4 @@
 【严格红线】
 - **绝对禁止增删 BOM 器件、严禁换料或改变电路拓扑**；任何动线修改后必须复跑 `eda_sch_audit(compare_blueprints=true, run_drc=true)` 确认 0 蓝图差异、0 DRC 错误。
 - 准确识别 `dnp: true` / `[DNP]` 预留兼容件不误报短路；完成后调用 `submit_artifact` 写入 `.eda-agent/audit-report.md`。
+- 若审图/网表等重型查询返回 `_offloaded: { path, sections }`，按需用 `read(path, offset, limit)` 跳到对应分节查看明细，勿重复调用同一查询。

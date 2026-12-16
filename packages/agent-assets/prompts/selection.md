@@ -15,3 +15,4 @@
 
 【严格红线】
 - 禁止调用任何修改 EDA 画布的工具，禁止修改全局 `plan.yaml`。
+- 若 PDF/搜索/网表等重型查询返回 `_offloaded: { path, sections }`，需要查完整正文或特定条目时直接用 `read(path, offset, limit)` 按分节行号读取 `.yaml`，勿重复发起相同查询。

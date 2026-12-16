@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   CircleDashed,
+  FileArchive,
   Loader2,
   Terminal,
   TriangleAlert,
@@ -45,6 +46,27 @@ type ResultImage = { type: "image"; data: string; mimeType: string };
 
 function imageSrc(img: ResultImage): string {
   return "data:" + (img.mimeType || "image/png") + ";base64," + img.data;
+}
+
+function extractOffloadMeta(
+  text: string,
+): { path: string; original_bytes?: number; total_lines?: number } | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") || !trimmed.includes('"_offloaded"')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      _offloaded?: { path?: unknown; original_bytes?: unknown; total_lines?: unknown };
+    };
+    const off = parsed?._offloaded;
+    if (!off || typeof off.path !== "string" || !off.path) return null;
+    return {
+      path: off.path,
+      original_bytes: typeof off.original_bytes === "number" ? off.original_bytes : undefined,
+      total_lines: typeof off.total_lines === "number" ? off.total_lines : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function ToolCallCard({
@@ -89,6 +111,7 @@ export function ToolCallCard({
   })();
 
   const isPcbCard = !running && !isError && isPcbToolName(call.name) && Boolean(resultText);
+  const offloadMeta = !running && !isPcbCard ? extractOffloadMeta(resultText) : null;
 
   // A rendered schematic or PCB review card is worth looking at right away, so it
   // opens itself — unless the user already decided.
@@ -219,6 +242,18 @@ export function ToolCallCard({
                       />
                     </button>
                   ))}
+                </div>
+              )}
+              {offloadMeta && (
+                <div className="mb-2 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-raised/70 px-2.5 py-1 font-mono text-[11px] text-fg-secondary">
+                  <FileArchive size={12} className="shrink-0 text-accent" />
+                  <span>上下文卸载 → {offloadMeta.path}</span>
+                  {offloadMeta.original_bytes !== undefined && (
+                    <span className="text-fg-muted">
+                      ({(offloadMeta.original_bytes / 1024).toFixed(1)} KB
+                      {offloadMeta.total_lines !== undefined ? ` · ${offloadMeta.total_lines} 行` : ""})
+                    </span>
+                  )}
                 </div>
               )}
               {(resultText || running) && (

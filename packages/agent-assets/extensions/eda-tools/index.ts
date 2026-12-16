@@ -3,6 +3,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  compactJson,
+  maybeOffloadToolText,
+  pruneHistoricalImagesBatch,
+} from "./offload";
+import {
+  createInteractiveSlimState,
+  slimInspectSelectionResult,
+  slimTrialEditResult,
+  slimUpdatePlanResult,
+  slimVoxelResult,
+} from "./interactiveSlim";
 
 const DAEMON_URL = (process.env.EDA_DAEMON_URL || "http://127.0.0.1:49620").replace(/\/+$/, "");
 const PINION_URL = (process.env.PINION_UI_URL || "http://127.0.0.1:49630").replace(/\/+$/, "");
@@ -174,7 +186,7 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T 
 }
 
 function asTextResult(data: unknown, isError = false) {
-  const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+  const text = compactJson(data);
   return {
     content: [{ type: "text" as const, text }],
     details: typeof data === "object" && data !== null ? data : { text },
@@ -183,48 +195,63 @@ function asTextResult(data: unknown, isError = false) {
 }
 
 export default function edaToolsExtension(pi: ExtensionAPI) {
-  // 0. Context-window image pruning: keep only the most recent toolResult screenshots in LLM context
-  // so long script/selection/orchestrator sessions don't carry 5~11 historical PNGs across 50+ turns.
-  // (The `context` hook transforms only the outbound LLM payload; Pinion UI & JSONL keep all images.)
-  const MAX_RECENT_TOOL_IMAGES = AGENT_ROLE === "audit" ? 3 : 2;
-  pi.on("context", (event) => {
-    const msgs = event.messages;
-    if (!Array.isArray(msgs) || msgs.length === 0) return;
+  const interactiveState = createInteractiveSlimState();
 
-    const imageToolMsgIndices: number[] = [];
-    for (let i = 0; i < msgs.length; i++) {
-      const m = msgs[i] as { role?: string; content?: unknown };
-      if (m?.role !== "toolResult" || !Array.isArray(m.content)) continue;
-      if (m.content.some((b: unknown) => (b as { type?: string })?.type === "image")) {
-        imageToolMsgIndices.push(i);
+  // Reset stateful voxel delta baselines whenever session history is compacted or rewound
+  // so the next voxel_plan emits a clean full compact legend instead of a delta against compacted history.
+  pi.on("session_compact", () => {
+    interactiveState.voxelByTicket.clear();
+  });
+  pi.on("session_tree", () => {
+    interactiveState.voxelByTicket.clear();
+  });
+
+  // 0. Prompt-Cache-friendly epoch/batch image pruning:
+  // Instead of mutating an older message on every single 3rd+ image (which busts LLM KV cache
+  // on every image turn), accumulate up to KEEP + BATCH - 1 images and fold older ones in batches.
+  // (The `context` hook transforms only the outbound LLM payload; Pinion UI & JSONL keep all images.)
+  const KEEP_RECENT_TOOL_IMAGES = AGENT_ROLE === "audit" ? 3 : 2;
+  const IMAGE_PRUNE_BATCH_SIZE = 4;
+  pi.on("context", (event) => {
+    const nextMessages = pruneHistoricalImagesBatch(event.messages, {
+      keepRecent: KEEP_RECENT_TOOL_IMAGES,
+      batchSize: IMAGE_PRUNE_BATCH_SIZE,
+    });
+    if (!nextMessages) return;
+    return { messages: nextMessages };
+  });
+
+  // 0.5 Track B write-time context offloading for oversized static queries & MCP outputs (>8 KB):
+  // Persists full output as readable .yaml with line-numbered section index under `.eda-agent/offload/`
+  // and returns a compact valid-JSON summary + file path at tool-return time (append-only, zero KV cache bust).
+  pi.on("tool_result", (event, ctx) => {
+    const blocks = event.content;
+    if (!Array.isArray(blocks) || blocks.length === 0) return;
+
+    const textParts: string[] = [];
+    const nonTextBlocks: typeof blocks = [];
+    for (const block of blocks) {
+      if (block?.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      } else {
+        nonTextBlocks.push(block);
       }
     }
-    if (imageToolMsgIndices.length <= MAX_RECENT_TOOL_IMAGES) return;
+    if (textParts.length === 0) return;
 
-    const pruneIndices = new Set(
-      imageToolMsgIndices.slice(0, imageToolMsgIndices.length - MAX_RECENT_TOOL_IMAGES),
-    );
-    const nextMessages = msgs.map((msg, idx) => {
-      if (!pruneIndices.has(idx)) return msg;
-      const m = msg as unknown as {
-        role?: string;
-        content?: Array<{ type?: string; [k: string]: unknown }>;
-        [k: string]: unknown;
-      };
-      if (!Array.isArray(m.content)) return msg;
-      let replaced = 0;
-      const nextContent = m.content.map((block) => {
-        if (block?.type !== "image") return block;
-        replaced++;
-        return {
-          type: "text",
-          text: `[历史工具截图 #${replaced} 已自动折叠以压缩上下文；其 JSON 摘要与本地路径已保留在同条消息中，如需重看请重新渲染或读取]`,
-        };
-      });
-      return { ...m, content: nextContent } as unknown as typeof msg;
+    const combinedText = textParts.join("\n");
+    const offloaded = maybeOffloadToolText({
+      cwd: ctx.cwd,
+      sessionId: CURRENT_SESSION_ID || undefined,
+      toolName: event.toolName,
+      text: combinedText,
+      isError: event.isError,
     });
+    if (!offloaded) return;
 
-    return { messages: nextMessages };
+    return {
+      content: [{ type: "text" as const, text: offloaded.replacementText }, ...nonTextBlocks],
+    };
   });
 
   // 0A. High-level EDA project & pages overview (available to all roles)
@@ -515,7 +542,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify(meta, null, 2),
+            text: compactJson(meta),
           },
           {
             type: "image" as const,
@@ -1822,8 +1849,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           25000,
           signal,
-        )) as { ok?: boolean };
-        return asTextResult(result, result?.ok === false);
+        )) as { ok?: boolean; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result, true);
+        }
+        const slim = slimUpdatePlanResult(result);
+        return {
+          content: [{ type: "text" as const, text: compactJson(slim) }],
+          details: result,
+        };
       },
     });
   }
@@ -2439,7 +2473,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
       }),
-      async execute(_toolCallId, params, signal) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const result = (await postJson(
           "/api/eda/pcb/inspect-selection",
           {
@@ -2454,16 +2488,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           return asTextResult(result ?? { ok: false, error: "读取 PCB 局部选区失败" }, true);
         }
         const { preview_png_base64, ...meta } = result;
+        const slimMeta = slimInspectSelectionResult(meta, {
+          cwd: ctx.cwd,
+          sessionId: CURRENT_SESSION_ID || undefined,
+        });
         if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {
           return {
             content: [
-              { type: "text" as const, text: JSON.stringify(meta, null, 2) },
+              { type: "text" as const, text: compactJson(slimMeta) },
               { type: "image" as const, data: preview_png_base64, mimeType: "image/png" },
             ],
             details: meta,
           };
         }
-        return asTextResult(meta, false);
+        return {
+          content: [{ type: "text" as const, text: compactJson(slimMeta) }],
+          details: meta,
+        };
       },
     });
   }
@@ -2538,16 +2579,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           return asTextResult(result ?? { ok: false, error: "PCB 沙盒试排失败" }, isCrash);
         }
         const { preview_png_base64, ...meta } = result;
+        const slimMeta = slimTrialEditResult(meta);
         if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {
           return {
             content: [
-              { type: "text" as const, text: JSON.stringify(meta, null, 2) },
+              { type: "text" as const, text: compactJson(slimMeta) },
               { type: "image" as const, data: preview_png_base64, mimeType: "image/png" },
             ],
             details: meta,
           };
         }
-        return asTextResult(meta, false);
+        return {
+          content: [{ type: "text" as const, text: compactJson(slimMeta) }],
+          details: meta,
+        };
       },
     });
 
@@ -2609,8 +2654,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           35000,
           signal,
-        )) as { ok?: boolean };
-        return asTextResult(result, result?.ok === false);
+        )) as { ok?: boolean; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result, true);
+        }
+        const slim = slimVoxelResult(result, interactiveState, "eda_pcb_voxel_map");
+        return {
+          content: [{ type: "text" as const, text: compactJson(slim) }],
+          details: result,
+        };
       },
     });
 
@@ -2685,8 +2737,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           40000,
           signal,
-        )) as { ok?: boolean };
-        return asTextResult(result, result?.ok === false);
+        )) as { ok?: boolean; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result, true);
+        }
+        const slim = slimVoxelResult(result, interactiveState, "eda_pcb_voxel_plan");
+        return {
+          content: [{ type: "text" as const, text: compactJson(slim) }],
+          details: result,
+        };
       },
     });
 

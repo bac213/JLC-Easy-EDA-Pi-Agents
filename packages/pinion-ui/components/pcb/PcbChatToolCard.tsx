@@ -58,6 +58,13 @@ interface ParsedPcbPayload {
   };
   degradations?: DegradationView[];
   degradations_after?: DegradationView[];
+  degradations_unchanged?: boolean;
+  degradations_count?: { blocker?: number; warn?: number };
+  _offloaded?: {
+    path?: string;
+    original_bytes?: number;
+    total_lines?: number;
+  };
   proposed_count?: number;
   unsupported_count?: number;
   exits?: number;
@@ -76,8 +83,11 @@ interface ParsedPcbPayload {
     priority_targets?: unknown[];
   };
   coupling_edges?: unknown[];
+  coupling_edges_count?: number;
   power_tree?: unknown[];
+  power_tree_count?: number;
   current_macro_crossings?: unknown[];
+  current_macro_crossings_count?: number;
   zone_count?: number;
   anchor_count?: number;
   proposed_macro_crossings?: number;
@@ -87,6 +97,7 @@ interface ParsedPcbPayload {
   digest_count?: number;
   missing_modules?: string[];
   inter_module_pairs?: unknown[];
+  inter_module_pairs_count?: number;
   planned_count?: number;
   blocked_count?: number;
   total_vias?: number;
@@ -135,6 +146,10 @@ export function PcbChatToolCard({
     data.degradations_after ?? data.degradations ?? data.issues ?? auditFindings;
   const blockers = degradations.filter((d) => d.severity === "blocker");
   const warns = degradations.filter((d) => d.severity !== "blocker");
+  const unchangedDegBlocker = data.degradations_unchanged ? (data.degradations_count?.blocker ?? 0) : 0;
+  const unchangedDegWarn = data.degradations_unchanged ? (data.degradations_count?.warn ?? 0) : 0;
+  const hasUnchangedDegradations =
+    data.degradations_unchanged === true && unchangedDegBlocker + unchangedDegWarn > 0;
   const diffBadges = data.metrics_diff?.badges ?? [];
 
   const workbenchHref =
@@ -203,7 +218,10 @@ export function PcbChatToolCard({
       return `已落盘 pcb-brief.yaml · 模块 ${String(s.modules ?? 0)} · 网络 ${String(s.nets ?? 0)} · 退耦/外围 ${String(s.peripherals ?? 0)}`;
     }
     if (toolName === "eda_pcb_topology_matrix") {
-      return `耦合边 ${data.coupling_edges?.length ?? 0} 条 · 电源树 ${data.power_tree?.length ?? 0} 轨${data.current_macro_crossings ? ` · 现状宏观交叉 ${data.current_macro_crossings.length}` : ""}`;
+      const edgesLen = data.coupling_edges?.length ?? data.coupling_edges_count ?? 0;
+      const powerLen = data.power_tree?.length ?? data.power_tree_count ?? 0;
+      const crossLen = data.current_macro_crossings?.length ?? data.current_macro_crossings_count;
+      return `耦合边 ${edgesLen} 条 · 电源树 ${powerLen} 轨${crossLen !== undefined ? ` · 现状宏观交叉 ${crossLen}` : ""}`;
     }
     if (toolName === "eda_pcb_floorplan_preview" || toolName === "eda_pcb_save_floorplan") {
       const cross =
@@ -213,7 +231,8 @@ export function PcbChatToolCard({
       return `分区 ${data.zone_count ?? 0} · 主件 ${data.anchor_count ?? 0} · ${cross}${data.weighted_manhattan_mm !== undefined ? ` · 加权距 ${data.weighted_manhattan_mm} mm` : ""}`;
     }
     if (toolName === "eda_pcb_load_module_digests") {
-      return `已加载 ${data.digest_count ?? 0} 份压缩摘要 · 跨模组端口对 ${data.inter_module_pairs?.length ?? 0}${data.missing_modules?.length ? ` · 缺口模块：${data.missing_modules.join(", ")}` : ""}`;
+      const pairsLen = data.inter_module_pairs?.length ?? data.inter_module_pairs_count ?? 0;
+      return `已加载 ${data.digest_count ?? 0} 份压缩摘要 · 跨模组端口对 ${pairsLen}${data.missing_modules?.length ? ` · 缺口模块：${data.missing_modules.join(", ")}` : ""}`;
     }
     if (toolName === "eda_pcb_trunk_route_preview") {
       return `跨模组干线已规划 ${data.planned_count ?? 0} 条 · 受阻 ${data.blocked_count ?? 0} 条 · 建议过孔 ${data.total_vias ?? 0} 个`;
@@ -318,14 +337,34 @@ export function PcbChatToolCard({
           </div>
         )}
 
+        {hasUnchangedDegradations && (
+          <div className="inline-flex items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-0.5 text-[11px] text-warning">
+            <AlertTriangle size={12} />
+            <span>
+              降质项与上一步一致（阻断 {unchangedDegBlocker} · 警告 {unchangedDegWarn}）
+            </span>
+          </div>
+        )}
+
         {(toolName === "eda_pcb_inspect_selection" || toolName === "eda_pcb_trial_edit") &&
           degradations.length === 0 &&
+          !hasUnchangedDegradations &&
           !data.warning && (
             <div className="inline-flex items-center gap-1 rounded-md border border-success/30 bg-success/10 px-2 py-0.5 text-[11px] text-success">
               <CheckCircle2 size={12} />
               <span>未检出启发式降质项</span>
             </div>
           )}
+
+        {data._offloaded?.path && (
+          <div className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-line bg-app/75 px-2 py-0.5 font-mono text-[10.5px] text-fg-muted">
+            <FileArchive size={11} className="shrink-0 text-accent" />
+            <span>完整明细已卸载至 {data._offloaded.path}</span>
+            {typeof data._offloaded.original_bytes === "number" && (
+              <span>({(data._offloaded.original_bytes / 1024).toFixed(1)} KB)</span>
+            )}
+          </div>
+        )}
 
         {previewSrc && (
           <button

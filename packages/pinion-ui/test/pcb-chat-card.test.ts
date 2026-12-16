@@ -336,4 +336,42 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     expect(stagingHtml).toContain("整理中 · 尚有 2 处临时重叠待收尾消除");
     expect(stagingHtml).toContain("disabled");
   });
+
+  test("PcbChatToolCard handles slimmed degradations_unchanged and offloaded YAML summary payloads", () => {
+    const unchangedHtml = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_trial_edit",
+        resultText: JSON.stringify({
+          ok: true,
+          anchor_ref: "CODER",
+          workbench_url: "/pcb-layout?session=s1&proposal=p2",
+          summary: "[2 步联动] 微调 C83",
+          metrics_diff: { badges: ["最大脚距 7.22 → 6.10 mm"] },
+          degradations_unchanged: true,
+          degradations_count: { blocker: 2, warn: 1 },
+        }),
+      }),
+    );
+    expect(unchangedHtml).toContain("降质项与上一步一致（阻断 2 · 警告 1）");
+    expect(unchangedHtml).not.toContain("未检出启发式降质项");
+
+    const topoOffloadedHtml = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_topology_matrix",
+        resultText: JSON.stringify({
+          ok: true,
+          coupling_edges_count: 14,
+          power_tree_count: 4,
+          current_macro_crossings_count: 3,
+          _offloaded: {
+            path: ".eda-agent/offload/s1/001-eda_pcb_topology_matrix.yaml",
+            original_bytes: 18432,
+            total_lines: 320,
+          },
+        }),
+      }),
+    );
+    expect(topoOffloadedHtml).toContain("耦合边 14 条 · 电源树 4 轨 · 现状宏观交叉 3");
+    expect(topoOffloadedHtml).toContain("完整明细已卸载至 .eda-agent/offload/s1/001-eda_pcb_topology_matrix.yaml");
+  });
 });

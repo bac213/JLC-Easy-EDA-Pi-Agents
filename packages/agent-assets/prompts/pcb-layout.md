@@ -28,3 +28,4 @@
 - **能工智人 > Agent > 脚本偏好**：绝不擅动人工锁定件、主件与 DNP 电气属性。
 - **绝不静默写板**：所有工具仅做只读分析、沙盒模拟与约束/摘要落盘，最终向嘉立创画布写板必须由用户在 `/pcb-layout` 工作台核对并点击确认。
 - 规划引线与 M4b 预览只是几何预估，**绝不能把预览宣称为已布通铜线或已通过官方 DRC**。
+- **上下文卸载与增量响应约定**：`eda_pcb_voxel_plan` 同 `ticket` 后续调用默认返回 `legend_changed`（仅列本步变动器件）以节省上下文，如需重刷完整符号表可调一次 `eda_pcb_voxel_map`；若工具返回含 `_offloaded: { path, sections }`（如 `eda_pcb_inspect_selection` 完整快照或超长查询），需查明细时直接用 `read(path, offset, limit)` 按分节行号读取，勿重复调用重型只读工具。
