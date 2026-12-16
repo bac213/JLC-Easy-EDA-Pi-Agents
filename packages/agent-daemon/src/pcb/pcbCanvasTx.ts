@@ -28,7 +28,20 @@ function boardStateJson(scene: Scene): string {
   return JSON.stringify(rest);
 }
 const near = (a: number, b: number) => Math.abs(a - b) <= 5; // nm, mil serialization rounding
-const nearTrack = (a: number, b: number) => Math.abs(a - b) <= 2540; // 0.1 mil native line rounding
+const nearTrack = (a: number, b: number) => Math.abs(a - b) <= 5080; // 0.2 mil native line/via rounding
+function sameStrokeEndpoints(
+  sxNm: number,
+  syNm: number,
+  exNm: number,
+  eyNm: number,
+  a: { xNm: number; yNm: number },
+  b: { xNm: number; yNm: number },
+) {
+  return (
+    (nearTrack(sxNm, a.xNm) && nearTrack(syNm, a.yNm) && nearTrack(exNm, b.xNm) && nearTrack(eyNm, b.yNm)) ||
+    (nearTrack(sxNm, b.xNm) && nearTrack(syNm, b.yNm) && nearTrack(exNm, a.xNm) && nearTrack(eyNm, a.yNm))
+  );
+}
 function matching(expected: BoundsNm, b: BoundsNm) {
   return near(expected.minXNm, b.minXNm) && near(expected.minYNm, b.minYNm) &&
     near(expected.maxXNm, b.maxXNm) && near(expected.maxYNm, b.maxYNm);
@@ -186,30 +199,79 @@ export function verifyCombinedReadback(
       );
     }
   }
-  // Existing obstacles must stay 100% untouched; only exact newly created Line & Via primitives may appear.
-  const createdSet = new Set([...createdIds, ...createdViaIds]);
-  requireState(createdSet.size === strokes.length + vias.length, '新增铜线或过孔图元数与方案不一致');
-  const preserved = nextObstacles.filter((o) => !createdSet.has(o.id));
-  const added = nextObstacles.filter((o) => createdSet.has(o.id));
+  // Existing obstacles must stay 100% untouched; newly added primitives may ONLY be
+  // authorized Line / Via primitives matching the approved (net, layer) envelopes.
+  // Note: EasyEDA Pro can auto-merge collinear same-net lines or split a line at a T-junction
+  // under a new primitiveId, so verify by pre-existing ID preservation + authorized geometry
+  // rather than brittle 1:1 `createdIds` survival.
+  requireState(
+    new Set([...createdIds, ...createdViaIds]).size === strokes.length + vias.length,
+    '新增铜线或过孔图元数与方案不一致',
+  );
+  const baseObstacleIds = new Set(baseObstacles.map((o) => o.id));
+  const preserved = nextObstacles.filter((o) => baseObstacleIds.has(o.id));
+  const added = nextObstacles.filter((o) => !baseObstacleIds.has(o.id));
   requireState(same(baseObstacles, preserved), '既有铜线或障碍物发生未授权变化');
-  requireState(added.length === strokes.length + vias.length, '回读新增铜线或过孔数量不符');
-  for (let i = 0; i < createdIds.length; i++) {
-    const id = createdIds[i];
-    const stroke = strokes[i];
-    const obs = added.find((o) => o.id === id);
-    requireState(
-      obs && obs.type === 'Line' && obs.net === stroke.net && obs.layer === stroke.layer,
-      `回读新增铜线网络或层别不符：${stroke.net}`,
+
+  const strokeEnvelopes = new Map<string, BoundsNm>();
+  for (const s of strokes) {
+    const key = `${s.layer}\u0000${s.net}`;
+    const pad = Math.ceil(s.widthNm / 2) + 500_000;
+    const sb: BoundsNm = {
+      minXNm: Math.min(s.a.xNm, s.b.xNm) - pad,
+      minYNm: Math.min(s.a.yNm, s.b.yNm) - pad,
+      maxXNm: Math.max(s.a.xNm, s.b.xNm) + pad,
+      maxYNm: Math.max(s.a.yNm, s.b.yNm) + pad,
+    };
+    const prev = strokeEnvelopes.get(key);
+    strokeEnvelopes.set(
+      key,
+      prev
+        ? {
+            minXNm: Math.min(prev.minXNm, sb.minXNm),
+            minYNm: Math.min(prev.minYNm, sb.minYNm),
+            maxXNm: Math.max(prev.maxXNm, sb.maxXNm),
+            maxYNm: Math.max(prev.maxYNm, sb.maxYNm),
+          }
+        : sb,
     );
   }
-  for (let i = 0; i < createdViaIds.length; i++) {
-    const id = createdViaIds[i];
-    const via = vias[i];
-    const obs = added.find((o) => o.id === id);
+
+  const addedLines = added.filter((o) => o.type === 'Line');
+  const addedVias = added.filter((o) => o.type === 'Via');
+  requireState(
+    addedLines.length + addedVias.length === added.length,
+    '回读发现非铜线/过孔的未授权新增图元',
+  );
+  const seenStrokeKeys = new Set<string>();
+  for (const obs of addedLines) {
+    const key = `${obs.layer}\u0000${obs.net}`;
+    const env = strokeEnvelopes.get(key);
     requireState(
-      obs && obs.type === 'Via' && obs.net === via.net,
-      `回读新增过孔网络不符：${via.net}`,
+      env && contains(env, obs.bounds),
+      `回读新增铜线网络、层别或边界越界：${obs.net} (L${obs.layer})`,
     );
+    seenStrokeKeys.add(key);
+  }
+  for (const key of strokeEnvelopes.keys()) {
+    requireState(seenStrokeKeys.has(key), `回读缺少已批准铜线：${key.replace('\u0000', ' ')}`);
+  }
+  requireState(addedVias.length === vias.length, '回读新增过孔数量不符');
+  for (const obs of addedVias) {
+    const matched = vias.some((v) => {
+      if (v.net !== obs.net) return false;
+      const rad = Math.ceil(v.diameterNm / 2) + 500_000;
+      return contains(
+        {
+          minXNm: v.xNm - rad,
+          minYNm: v.yNm - rad,
+          maxXNm: v.xNm + rad,
+          maxYNm: v.yNm + rad,
+        },
+        obs.bounds,
+      );
+    });
+    requireState(matched, `回读新增过孔网络或位置不符：${obs.net}`);
   }
 }
 
@@ -233,6 +295,10 @@ export async function writeCheckedCombinedGroup(
   }
   await guard();
   const doc = eda.pcb_Document;
+  const baseObstacleIds = new Set(base.obstacles.map((o) => o.id));
+  const movedParts: Array<{ id: string; x: number; y: number; rotation: number }> = [];
+  const createdIds: string[] = [];
+  const createdViaIds: string[] = [];
   let group: string | undefined,
     committing = false;
   try {
@@ -242,17 +308,20 @@ export async function writeCheckedCombinedGroup(
       const part = base.parts.find((p) => p.id === m.id)!;
       await guard();
       const p = await checkPose(eda, part);
+      const origX = p.getState_X();
+      const origY = p.getState_Y();
+      const origRot = p.getState_Rotation();
       await guard();
       const expected = pose(part, m);
       await eda.pcb_PrimitiveComponent.modify(part.id, {
-        x: p.getState_X() + m.dxNm / NM,
-        y: p.getState_Y() + m.dyNm / NM,
+        x: origX + m.dxNm / NM,
+        y: origY + m.dyNm / NM,
         ...(m.turn ? { rotation: expected.rotation } : {}),
       });
+      movedParts.push({ id: part.id, x: origX, y: origY, rotation: origRot });
       await assertCanvas(eda, target);
       await checkPose(eda, expected);
     }
-    const createdIds: string[] = [];
     for (const s of strokes) {
       await guard();
       const created = await eda.pcb_PrimitiveLine.create(
@@ -267,20 +336,21 @@ export async function writeCheckedCombinedGroup(
       );
       requireState(created && typeof created.getState_PrimitiveId === 'function', `创建铜线失败：${s.net}`);
       const id = created.getState_PrimitiveId();
+      const actSx = created.getState_StartX() * NM;
+      const actSy = created.getState_StartY() * NM;
+      const actEx = created.getState_EndX() * NM;
+      const actEy = created.getState_EndY() * NM;
+      const actW = created.getState_LineWidth() * NM;
       requireState(
         id &&
           created.getState_Net() === s.net &&
           created.getState_Layer() === s.layer &&
-          nearTrack(created.getState_StartX() * NM, s.a.xNm) &&
-          nearTrack(created.getState_StartY() * NM, s.a.yNm) &&
-          nearTrack(created.getState_EndX() * NM, s.b.xNm) &&
-          nearTrack(created.getState_EndY() * NM, s.b.yNm) &&
-          nearTrack(created.getState_LineWidth() * NM, s.widthNm),
-        `新增铜线几何核验不符：${s.net}`,
+          sameStrokeEndpoints(actSx, actSy, actEx, actEy, s.a, s.b) &&
+          nearTrack(actW, s.widthNm),
+        `新增铜线几何核验不符：${s.net} (L${created.getState_Layer()}/${s.layer}, w=${Math.round(actW)}/${s.widthNm})`,
       );
       createdIds.push(id);
     }
-    const createdViaIds: string[] = [];
     for (const v of vias) {
       await guard();
       const created = await eda.pcb_PrimitiveVia.create(
@@ -296,14 +366,18 @@ export async function writeCheckedCombinedGroup(
       );
       requireState(created && typeof created.getState_PrimitiveId === 'function', `创建过孔失败：${v.net}`);
       const id = created.getState_PrimitiveId();
+      const actX = created.getState_X() * NM;
+      const actY = created.getState_Y() * NM;
+      const actHole = created.getState_HoleDiameter() * NM;
+      const actDia = created.getState_Diameter() * NM;
       requireState(
         id &&
           created.getState_Net() === v.net &&
-          nearTrack(created.getState_X() * NM, v.xNm) &&
-          nearTrack(created.getState_Y() * NM, v.yNm) &&
-          nearTrack(created.getState_HoleDiameter() * NM, v.holeNm) &&
-          nearTrack(created.getState_Diameter() * NM, v.diameterNm),
-        `新增过孔几何核验不符：${v.net}`,
+          nearTrack(actX, v.xNm) &&
+          nearTrack(actY, v.yNm) &&
+          nearTrack(actHole, v.holeNm) &&
+          nearTrack(actDia, v.diameterNm),
+        `新增过孔几何核验不符：${v.net} (hole=${Math.round(actHole)}/${v.holeNm}, dia=${Math.round(actDia)}/${v.diameterNm})`,
       );
       createdViaIds.push(id);
     }
@@ -319,8 +393,53 @@ export async function writeCheckedCombinedGroup(
     }
     try {
       await assertCanvas(eda, target);
-      requireState((await doc.rollbackCommandGroup(group)) === true, '未确认回滚');
-      requireState(boardStateJson(await readScene(eda, target, { ignoreSelection: true })) === stamp, '回滚后基线不符');
+      const rolledBack = await doc.rollbackCommandGroup(group).catch(() => false);
+      let afterRollback = await readScene(eda, target, { ignoreSelection: true });
+      // EasyEDA Pro's `@beta` rollbackCommandGroup can roll back component moves while leaking
+      // newly created Line / Via primitives (or vice versa). Explicitly clean up any leaked
+      // primitives and restore any un-reverted component poses before verifying exact baseline.
+      if (boardStateJson(afterRollback) !== stamp) {
+        const leakedLineIds = [
+          ...new Set([
+            ...afterRollback.obstacles
+              .filter((o) => !baseObstacleIds.has(o.id) && o.type === 'Line')
+              .map((o) => o.id),
+          ]),
+        ];
+        if (leakedLineIds.length > 0 && typeof eda.pcb_PrimitiveLine?.delete === 'function') {
+          await eda.pcb_PrimitiveLine.delete(leakedLineIds).catch(() => false);
+        }
+        const leakedViaIds = [
+          ...new Set([
+            ...afterRollback.obstacles
+              .filter((o) => !baseObstacleIds.has(o.id) && o.type === 'Via')
+              .map((o) => o.id),
+          ]),
+        ];
+        if (leakedViaIds.length > 0 && typeof eda.pcb_PrimitiveVia?.delete === 'function') {
+          await eda.pcb_PrimitiveVia.delete(leakedViaIds).catch(() => false);
+        }
+        for (const orig of movedParts.slice().reverse()) {
+          const basePart = base.parts.find((p) => p.id === orig.id);
+          const livePart = afterRollback.parts.find((p) => p.id === orig.id);
+          if (
+            basePart &&
+            livePart &&
+            (!near(livePart.xNm, basePart.xNm) ||
+              !near(livePart.yNm, basePart.yNm) ||
+              livePart.rotation !== basePart.rotation)
+          ) {
+            await eda.pcb_PrimitiveComponent
+              .modify(orig.id, { x: orig.x, y: orig.y, rotation: orig.rotation })
+              .catch(() => {});
+          }
+        }
+        afterRollback = await readScene(eda, target, { ignoreSelection: true });
+      }
+      requireState(
+        boardStateJson(afterRollback) === stamp,
+        rolledBack ? '回滚后基线不符' : '未确认回滚且基线未恢复',
+      );
     } catch (reason) {
       throw new Error(`无法确认回滚，请停手检查，不要重试。${reason} / ${error}`);
     }

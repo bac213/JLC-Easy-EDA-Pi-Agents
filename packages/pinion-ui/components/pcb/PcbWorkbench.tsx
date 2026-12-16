@@ -88,6 +88,8 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
   const busy = useRef(false);
   const started = useRef(false);
   const agentJob = useRef<TrialJob | null>(null);
+  const mountedRef = useRef(true);
+  const syncedFinishedSession = useRef("");
 
   const isDemo = demoBundle !== null;
   const loading = stage === "reading" || stage === "writing";
@@ -107,16 +109,17 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
 
   const extras = demoBundle?.extras;
   const routing = panel === "routes";
+  const wantsCopper = routing || layers.proposedCopper;
   const pendingAdvice = agent?.source === base && agent?.show && agent.report?.proposed;
   const activeTicket = stage === "ready" && !isDemo && !pendingAdvice && base?.moves.length
     ? approval?.ticket : null;
-  const ticket = routing ? activeTicket : null;
+  const ticket = wantsCopper ? activeTicket : null;
   // Preserve verified copper preview across tab switches as long as the underlying `base` plan is unchanged.
   const live = activeTicket && patch?.source === base ? patch : undefined;
-  const copperLoading = Boolean(routing && ticket && !live?.data && !live?.error);
+  const copperLoading = Boolean(wantsCopper && ticket && !live?.data && !live?.error);
   const copperSegments = useMemo(() => extras?.copperSegments ?? live?.data?.segments ?? [], [extras, live]);
   const copperVias = useMemo(() => live?.data?.vias ?? [], [live]);
-  const copperMessage = !routing || isDemo || live?.data ? undefined
+  const copperMessage = !wantsCopper || isDemo || live?.data ? undefined
     : pendingAdvice ? "请回到「2. 摆件」，先采纳建议或保留原案，再预览走线。"
     : !ticket ? "需要有效的摆件预览，请核对选区和票据。"
     : live?.error ?? "正在通过 Rust 3D 网格核验走线与过孔…";
@@ -248,10 +251,14 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     if (job?.id) void layout.stopAgent(job.ticket, job.id).catch(() => {});
   }
 
-  useEffect(() => () => {
-    const job = agentJob.current;
-    agentJob.current = null;
-    if (job?.id) void layout.stopAgent(job.ticket, job.id).catch(() => {});
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const job = agentJob.current;
+      agentJob.current = null;
+      if (job?.id) void layout.stopAgent(job.ticket, job.id).catch(() => {});
+    };
   }, []);
 
   function discardLiveTicket() {
@@ -448,12 +455,13 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
               | null,
           ) => {
             if (!alive || !data?.ok) return;
+            const stillStreaming = Boolean(data.isStreaming);
             setLayoutSession((prev) =>
               prev && prev.sessionId === sid
                 ? {
                     ...prev,
                     starting: false,
-                    isStreaming: Boolean(data.isStreaming),
+                    isStreaming: stillStreaming,
                     toolCalls: data.toolCalls ?? prev.toolCalls,
                     lastToolName: data.lastToolName ?? prev.lastToolName,
                     lastAssistantText: data.lastAssistantText || prev.lastAssistantText,
@@ -463,6 +471,60 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
                   }
                 : prev,
             );
+            // When the multi-step `pcb_layout` session finishes, always clear cached copper
+            // so any `route_hints` written onto the live ticket (even with zero part moves /
+            // `proposal_id === null`) are freshly routed by Rust 3D, and auto-reveal `实体铜线`
+            // + `3. 走线` when there is no pending move proposal waiting to be adopted.
+            if (!stillStreaming && !data.liveError && syncedFinishedSession.current !== sid) {
+              syncedFinishedSession.current = sid;
+              setPatch(undefined);
+              const steps = Array.isArray(data.steps) ? data.steps : [];
+              const touchedCopper =
+                steps.some(
+                  (s) =>
+                    s.tool === "eda_pcb_voxel_plan" ||
+                    s.tool === "eda_pcb_preview_copper" ||
+                    s.tool === "eda_pcb_voxel_map",
+                ) ||
+                data.lastToolName === "eda_pcb_voxel_plan" ||
+                data.lastToolName === "eda_pcb_preview_copper" ||
+                data.lastToolName === "eda_pcb_voxel_map";
+              if (touchedCopper && !isDemo && stage === "ready" && activeTicket) {
+                const anchorUpper = review?.anchor.ref.toUpperCase() ?? "";
+                if (!session) {
+                  setLayers((l) => ({ ...l, proposedCopper: true, existingCopper: true }));
+                  setPanel("routes");
+                } else {
+                  void fetch(`/api/eda/pcb/proposals?session=${encodeURIComponent(session)}`, {
+                    cache: "no-store",
+                  })
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((pData: { proposals?: ChatPcbProposalItem[] } | null) => {
+                      if (!mountedRef.current) return;
+                      const fresh = Array.isArray(pData?.proposals) ? pData.proposals : [];
+                      if (Array.isArray(pData?.proposals)) {
+                        setChatProposals(pData.proposals);
+                      }
+                      const hasPendingReadyMove = fresh.some(
+                        (p) =>
+                          p.kind === "trial_edit" &&
+                          Boolean(p.edit) &&
+                          p.readyToAdopt !== false &&
+                          (!anchorUpper || p.anchorRef.toUpperCase() === anchorUpper),
+                      );
+                      if (!hasPendingReadyMove) {
+                        setLayers((l) => ({ ...l, proposedCopper: true, existingCopper: true }));
+                        setPanel("routes");
+                      }
+                    })
+                    .catch(() => {
+                      if (!mountedRef.current) return;
+                      setLayers((l) => ({ ...l, proposedCopper: true, existingCopper: true }));
+                      setPanel("routes");
+                    });
+                }
+              }
+            }
           },
         )
         .catch(() => {});
@@ -473,6 +535,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
       alive = false;
       clearInterval(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutSession?.sessionId, layoutSession?.isStreaming]);
 
   async function startMultiStepSession() {
@@ -952,7 +1015,6 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         <PcbStepGuideStrip
           guide={stepGuide}
           onSelectTab={(tab) => {
-            if (tab !== "routes") setPatch(undefined);
             setPanel(tab);
             if (tab === "routes") {
               setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
@@ -1095,6 +1157,11 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
             copperSegments={copperSegments}
             copper={live?.data}
             copperMessage={copperMessage}
+            copperLoading={copperLoading}
+            onRefreshCopper={!isDemo && activeTicket ? () => {
+              setPatch(undefined);
+              setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
+            } : undefined}
             onSelectChoice={(next) => {
               if (next !== choice) setPatch(undefined);
               setChoice(next);
@@ -1106,7 +1173,6 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
               setChoice((prev) => (prev === "before" ? "best" : "before"));
             }}
             onSelectPanel={(tab) => {
-              if (tab !== "routes") setPatch(undefined);
               setPanel(tab);
               if (tab === "routes") {
                 setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));

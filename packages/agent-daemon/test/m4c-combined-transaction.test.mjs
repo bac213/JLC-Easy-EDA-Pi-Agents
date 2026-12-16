@@ -230,7 +230,9 @@ function makeMockEda(initialScene, opts = {}) {
         groups.rolledBack++;
         if (snapshot) {
           parts = snapshot.parts;
-          lines = snapshot.lines;
+          if (!opts.leakLinesOnRollback) {
+            lines = snapshot.lines;
+          }
           snapshot = null;
         }
         return true;
@@ -314,16 +316,44 @@ function makeMockEda(initialScene, opts = {}) {
         if (opts.failOnCreate === createCalls) {
           throw new Error('模拟底层创建铜线失败');
         }
+        const aPt = { xNm: Math.round(sx * NM), yNm: Math.round(sy * NM) };
+        const bPt = { xNm: Math.round(ex * NM), yNm: Math.round(ey * NM) };
         const entry = {
           id: `line-new-${createCalls}`,
           net,
           layer,
-          a: { xNm: Math.round(sx * NM), yNm: Math.round(sy * NM) },
-          b: { xNm: Math.round(ex * NM), yNm: Math.round(ey * NM) },
+          a: opts.swapEndpoints ? bPt : aPt,
+          b: opts.swapEndpoints ? aPt : bPt,
           widthNm: Math.round(width * NM),
         };
+        if (opts.autoMergeSameNet) {
+          const prevIdx = lines.findIndex((l) => l.net === net && l.layer === layer);
+          if (prevIdx >= 0) {
+            const prev = lines[prevIdx];
+            lines[prevIdx] = {
+              id: `line-merged-${createCalls}`,
+              net,
+              layer,
+              a: {
+                xNm: Math.min(prev.a.xNm, prev.b.xNm, entry.a.xNm, entry.b.xNm),
+                yNm: Math.min(prev.a.yNm, prev.b.yNm, entry.a.yNm, entry.b.yNm),
+              },
+              b: {
+                xNm: Math.max(prev.a.xNm, prev.b.xNm, entry.a.xNm, entry.b.xNm),
+                yNm: Math.max(prev.a.yNm, prev.b.yNm, entry.a.yNm, entry.b.yNm),
+              },
+              widthNm: entry.widthNm,
+            };
+            return wrapLine(entry);
+          }
+        }
         lines.push(entry);
         return wrapLine(entry);
+      },
+      delete: async (ids) => {
+        const drop = new Set(Array.isArray(ids) ? ids : [ids]);
+        lines = lines.filter((l) => !drop.has(l.id));
+        return true;
       },
     },
     pcb_PrimitiveArc: { getAll: async () => [] },
@@ -490,4 +520,57 @@ test('M4c confirmCombined binds copperDigest, writes placement + copper in one a
   assert.equal(failEda.groups.rolledBack, 1);
   assert.equal(failEda.getState().lines.length, 0);
   assert.equal(JSON.stringify(failEda.getState().parts), beforePartsJson);
+
+  // 6. EasyEDA Pro real-world quirk: endpoint reversal + collinear same-net line auto-merge
+  //    under a new primitiveId must still pass verifyCombinedReadback cleanly!
+  const mergeEda = makeMockEda(scene, { swapEndpoints: true, autoMergeSameNet: true });
+  const mergeReceipt = await applyCombined(mergeEda, {
+    target: scene.target,
+    stamp: liveCap.stamp,
+    plan,
+    strokes,
+    expires,
+    toggled,
+    digest: realDigest,
+  });
+  assert.equal(mergeReceipt.moved, plan.moves.length);
+  assert.equal(mergeReceipt.addedTracks, strokes.length);
+  assert.equal(mergeEda.groups.committed, 1);
+  assert.equal(mergeEda.groups.rolledBack, 0);
+
+  // 7. EasyEDA Pro `@beta` rollbackCommandGroup quirk: rolls back component moves but leaks
+  //    earlier created lines -> explicit pcb_PrimitiveLine.delete must wipe every leaked line
+  //    and verify exact baseline restore!
+  const leakyEda = makeMockEda(scene, { failOnCreate: 2, leakLinesOnRollback: true });
+  const beforeLeakyParts = JSON.stringify(leakyEda.getState().parts);
+  await assert.rejects(
+    applyCombined(leakyEda, {
+      target: scene.target,
+      stamp: liveCap.stamp,
+      plan,
+      strokes,
+      expires,
+      toggled,
+      digest: realDigest,
+    }),
+    /已整组回滚并核验/,
+  );
+  assert.equal(leakyEda.groups.rolledBack, 1);
+  assert.equal(leakyEda.getState().lines.length, 0, 'explicit fallback delete must clean all leaked copper lines');
+  assert.equal(JSON.stringify(leakyEda.getState().parts), beforeLeakyParts);
+
+  // 8. Multi-part batch edits (>3 parts, e.g. 5-part RC/clock shift) are accepted by readEdit!
+  const { readEdit } = await use('placementEdit');
+  const batch5 = readEdit({
+    kind: 'batch',
+    edits: [
+      { kind: 'move', ref: 'C94', rightMm: -0.5, upMm: 2.5 },
+      { kind: 'move', ref: 'R34', rightMm: 0, upMm: 0.5 },
+      { kind: 'move', ref: 'C96', rightMm: 0, upMm: 0.5 },
+      { kind: 'move', ref: 'C95', rightMm: 0, upMm: 1.5 },
+      { kind: 'move', ref: 'R29', rightMm: 2.0, upMm: 0 },
+    ],
+  });
+  assert.equal(batch5.kind, 'batch');
+  assert.equal(batch5.edits.length, 5);
 });

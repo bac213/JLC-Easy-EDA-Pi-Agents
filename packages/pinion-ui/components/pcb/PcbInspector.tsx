@@ -57,6 +57,8 @@ export function PcbInspector({
   copperSegments,
   copper,
   copperMessage,
+  copperLoading,
+  onRefreshCopper,
   onSelectChoice,
   onToggleRelief,
   onSelectPanel,
@@ -98,6 +100,8 @@ export function PcbInspector({
   copperSegments: PcbCopperSegment[];
   copper?: PcbCopperPreview;
   copperMessage?: string;
+  copperLoading?: boolean;
+  onRefreshCopper?: () => void;
   onSelectChoice: (choice: Choice) => void;
   onToggleRelief: () => void;
   onSelectPanel: (tab: PcbInspectorTab) => void;
@@ -473,6 +477,8 @@ export function PcbInspector({
             copperSegments={copperSegments}
             copper={copper}
             copperMessage={copperMessage}
+            copperLoading={copperLoading}
+            onRefreshCopper={onRefreshCopper}
             onFocusNet={onFocusNet}
           />
         )}

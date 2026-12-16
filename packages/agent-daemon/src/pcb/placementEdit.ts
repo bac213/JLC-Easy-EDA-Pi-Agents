@@ -23,7 +23,7 @@ export function readEdit(raw:unknown):Edit|{kind:'undo'|'reset'} {
   if(kind==='batch') {
     fields('edits');
     const items=(raw as Record<string,unknown>).edits;
-    requireState(Array.isArray(items) && items.length>=2 && items.length<=3,'一组调整限 2–3 步');
+    requireState(Array.isArray(items) && items.length>=2 && items.length<=24,'一组调整限 2–24 步');
     const edits=items.map((item):Single=>{
       requireState(item?.kind!=='batch','不允许嵌套调整');
       const step=readEdit(item);

@@ -63,8 +63,23 @@ export async function readCopperRules(d:EDA['pcb_Drc'],requested:string[]) {
     const viaDefs = Object.values(c?.Physics?.Via ?? {}).filter((v: any) => v?.isSetDefault === true);
     if (viaDefs.length === 1 && (viaDefs[0] as RecordData)?.unit === 'mm') {
       const form = (viaDefs[0] as RecordData).form;
-      const hole = Number(form?.holeDefaultValue ?? form?.holeDiameter ?? 0);
-      const dia = Number(form?.defaultValue ?? form?.diameter ?? 0);
+      const row = form?.data?.[1] ?? form?.data?.['1'];
+      const hole = Number(
+        form?.holeDefaultValue ??
+          form?.holeDiameter ??
+          row?.holeDefaultValue ??
+          row?.holeDiameter ??
+          row?.drillDefaultValue ??
+          0,
+      );
+      const dia = Number(
+        form?.defaultValue ??
+          form?.diameter ??
+          row?.defaultValue ??
+          row?.diameter ??
+          row?.outerDefaultValue ??
+          0,
+      );
       if (Number.isFinite(hole) && Number.isFinite(dia) && hole > 0 && dia > hole && dia <= 5) {
         viaSpec = { holeNm: Math.round(hole * 1e6), diameterNm: Math.round(dia * 1e6) };
       }

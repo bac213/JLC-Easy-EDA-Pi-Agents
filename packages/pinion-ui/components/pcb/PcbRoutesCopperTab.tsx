@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertCircle, CheckCircle2, Layers, Route } from "lucide-react";
+import { AlertCircle, CheckCircle2, Layers, RefreshCw, Route } from "lucide-react";
 import { editWarnings, routeSummary, type Review } from "@/lib/eda/pcb-layout";
 import type { PcbCopperPreview, PcbCopperSegment } from "@/lib/eda/pcb-workbench";
 import { cn } from "@/lib/utils";
@@ -11,6 +11,8 @@ export function PcbRoutesCopperTab({
   copperSegments,
   copper,
   copperMessage,
+  copperLoading,
+  onRefreshCopper,
   onFocusNet,
 }: {
   details: Review;
@@ -18,6 +20,8 @@ export function PcbRoutesCopperTab({
   copperSegments: PcbCopperSegment[];
   copper?: PcbCopperPreview;
   copperMessage?: string;
+  copperLoading?: boolean;
+  onRefreshCopper?: () => void;
   onFocusNet: (net: string) => void;
 }) {
   const warnings = editWarnings(details);
@@ -114,13 +118,27 @@ export function PcbRoutesCopperTab({
       </div>
 
       <div className="order-first">
-        <div className="sticky top-0 z-10 flex items-center justify-between bg-raised/95 px-4 py-1.5 text-[11px] font-medium text-fg-muted">
+        <div className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-raised/95 px-4 py-1.5 text-[11px] font-medium text-fg-muted">
           <span className="inline-flex items-center gap-1.5">
             <Layers size={12} className="text-success" />
             {copper?.engine === "rust-3d" ? "3D 实体走线与过孔" : "局部实体走线预览"}
           </span>
-          <span className="font-mono text-[10px] text-fg-subtle">
-            拟增 {proposed.length} 线{(copper?.vias?.length ?? 0) > 0 ? ` · ${copper?.vias?.length} 孔` : ""} · 待处理 {unsupported.length}
+          <span className="inline-flex items-center gap-2">
+            <span className="font-mono text-[10px] text-fg-subtle">
+              拟增 {proposed.length} 线{(copper?.vias?.length ?? 0) > 0 ? ` · ${copper?.vias?.length} 孔` : ""} · 待处理 {unsupported.length}
+            </span>
+            {onRefreshCopper && (
+              <button
+                type="button"
+                disabled={copperLoading}
+                onClick={onRefreshCopper}
+                title="拉取当前 ticket 最新 3D 走线与 route_hints"
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-panel/90 px-1.5 py-0.5 text-[10px] text-fg-secondary transition hover:border-line-strong hover:text-fg disabled:opacity-50"
+              >
+                <RefreshCw size={10} className={cn(copperLoading && "animate-spin")} />
+                重算
+              </button>
+            )}
           </span>
         </div>
 

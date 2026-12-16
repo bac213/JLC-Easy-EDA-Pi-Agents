@@ -98,7 +98,8 @@ export function flattenProposedCopper3D(
     for (let i = 1; i < seg.points.length; i++) {
       const a = seg.points[i - 1];
       const b = seg.points[i];
-      if (a.xNm === b.xNm && a.yNm === b.yNm) continue;
+      // Skip only sub-0.01mil (< 254 nm) degenerate zero-length stubs that EasyEDA Pro rounds to a single point
+      if (Math.max(Math.abs(a.xNm - b.xNm), Math.abs(a.yNm - b.yNm)) < 254) continue;
       out.push({
         net: seg.net,
         layer,

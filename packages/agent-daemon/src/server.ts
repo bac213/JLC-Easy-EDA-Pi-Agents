@@ -2328,8 +2328,10 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         sendJson(403, { ok: false, error: '仅接受 Pinion 本地请求' });
         return;
       }
+      let layoutAction = '?';
       try {
         const bodyObj = requestObject(await readJsonBody());
+        layoutAction = typeof bodyObj.action === 'string' ? bodyObj.action : '?';
         if (bodyObj.action === 'adoptProposal') {
           if (Object.keys(bodyObj).some((k) => !['action', 'ticket', 'proposalId'].includes(k))) {
             throw new Error('不接受额外参数或外部位移');
@@ -2352,7 +2354,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const result = await pcbLayout(bodyObj);
         sendJson(200, { ok: true, ...result });
       } catch (e) {
-        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+        const errMsg = e instanceof Error ? e.message : String(e);
+        console.warn(`[pcb/layout] action=${layoutAction} failed: ${errMsg}`);
+        sendJson(400, { ok: false, error: errMsg });
       }
       return;
     }
