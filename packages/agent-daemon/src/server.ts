@@ -2581,6 +2581,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const result = await withCanvasLock(() =>
             renderSchematicPage(bridge, {
               page: typeof body.page === 'string' ? body.page : undefined,
+              ref: typeof body.ref === 'string' ? body.ref : undefined,
+              neighbor_refs: Array.isArray(body.neighbor_refs)
+                ? body.neighbor_refs.filter((r): r is string => typeof r === 'string')
+                : undefined,
+              margin: typeof body.margin === 'number' && Number.isFinite(body.margin) ? body.margin : undefined,
               mode: body.mode === 'viewport' ? 'viewport' : 'full',
               width: typeof body.width === 'number' ? body.width : undefined,
               region,

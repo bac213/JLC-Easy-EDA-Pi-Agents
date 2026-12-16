@@ -17,7 +17,7 @@ import { clear, expand, GRID, requireState, type Body, type Pin, type Scene } fr
 import { inside } from './guideSearch.js';
 import { pose } from './pose.js';
 import { previewCopper } from './copperPreview.js';
-import { localSupply } from './signalGroups.js';
+import { detectLocalFilterClusters, localSupply } from './signalGroups.js';
 import type { SignalIndex } from './signalPaths.js';
 
 export type CopperLayerKind = 'top' | 'bottom' | 'inner';
@@ -302,6 +302,12 @@ export async function previewCopperMaterialized(
     }
   }
   const confirmed = (c: Body) => Boolean(c.ref && c.addIntoBom !== false);
+  const activeMoveIds = new Set(plan.moves.map((m) => m.id));
+  const filterFeedIds = new Set(
+    detectLocalFilterClusters(byNet, anchor, activeMoveIds, confirmed)
+      .map((c) => c.feed?.id)
+      .filter((id): id is string => Boolean(id)),
+  );
 
   // Group eligible moves by `(targetPinNumber, net)` so multi-part nets route as ONE clean
   // daisy-chain (e.g. CODER -> C96 -> R34, or CODER -> C85 -> C83 -> C84 -> R30) instead of
@@ -370,7 +376,7 @@ export async function previewCopperMaterialized(
     }
 
     const sup = localSupply(byNet, anchor, m.net, confirmed);
-    const isFeed = sup?.feed.id === body.id;
+    const isFeed = sup?.feed.id === body.id || filterFeedIds.has(body.id);
     const isCap = /^C\d+$/i.test(m.ref);
     const areaNm2 =
       (body.bounds.maxXNm - body.bounds.minXNm) * (body.bounds.maxYNm - body.bounds.minYNm);

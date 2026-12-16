@@ -2547,6 +2547,9 @@ export async function renderSchematicPage(
   bridge: EdaBridge,
   options: {
     page?: string;
+    ref?: string;
+    neighbor_refs?: string[];
+    margin?: number;
     mode?: 'full' | 'viewport';
     width?: number;
     region?: { minX: number; minY: number; maxX: number; maxY: number };
@@ -2588,9 +2591,212 @@ export async function renderSchematicPage(
   const currentSchematicName = str(curPage?.parentSchematicName);
 
   let targetPage: { uuid: string; name: string; schematic: string } | null = null;
+  let effectiveRegion = options.region;
+  let resolvedRef: string | undefined;
+  let resolvedNeighbors: string[] | undefined;
   const wanted = (options.page ?? '').trim();
+  const wantedRef = (options.ref ?? '').trim();
 
-  if (!wanted) {
+  // Zero-tab-switch `ref` auto-crop: locate a component (e.g. "CODER") across schematic pages
+  // via `sch_Document.getElementsInRegion` + `sch_SourcePin.getGeometry` and compute a clean
+  // local region covering the IC symbol, surrounding R/C passives, net flags, and designer notes.
+  if (wantedRef) {
+    const refUpper = wantedRef.toUpperCase();
+    const neighborSet = new Set(
+      (options.neighbor_refs ?? [])
+        .map((r) => str(r).trim().toUpperCase())
+        .filter((r) => Boolean(r) && r !== refUpper),
+    );
+    const padMargin = Math.min(Math.max(120, Math.round(options.margin ?? 380)), 1200);
+    const [projInfoRes, schListRes] = await Promise.allSettled([
+      bridge.callEda('dmt_Project.getCurrentProjectInfo', [], 5000),
+      bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], 6000),
+    ]);
+    const projectId =
+      projInfoRes.status === 'fulfilled' && projInfoRes.value && typeof projInfoRes.value === 'object'
+        ? str((projInfoRes.value as Record<string, unknown>).uuid)
+        : '';
+    const schList =
+      schListRes.status === 'fulfilled' && Array.isArray(schListRes.value)
+        ? (schListRes.value as Array<Record<string, unknown>>)
+        : [];
+    const resolveSchName = (p: { uuid: string; name: string; schematic: string }) => {
+      if (p.schematic) return p.schematic;
+      const found = schList.find(
+        (s) =>
+          Array.isArray(s.page) &&
+          (s.page as Array<Record<string, unknown>>).some((pg) => str(pg.uuid) === p.uuid),
+      );
+      return str(found?.name) || str(schList[0]?.name);
+    };
+
+    const orderedPages = (() => {
+      if (!wanted) return allPages;
+      const q = wanted.toLowerCase();
+      const first = allPages.filter(
+        (p) =>
+          p.uuid.toLowerCase() === q ||
+          `${p.schematic}/${p.name}`.toLowerCase() === q ||
+          p.name.toLowerCase() === q ||
+          p.name.toLowerCase().includes(q),
+      );
+      const rest = allPages.filter((p) => !first.includes(p));
+      return [...first, ...rest];
+    })();
+
+    const matchesRef = (des: string) => {
+      const u = des.trim().toUpperCase();
+      if (!u) return false;
+      if (u === refUpper) return true;
+      if (u.startsWith(`${refUpper}.`)) return true;
+      // Multi-unit IC suffix like U1A / U1B when searching for U1
+      if (u.length === refUpper.length + 1 && u.startsWith(refUpper) && /[A-Z]/.test(u[u.length - 1])) {
+        return true;
+      }
+      return false;
+    };
+
+    const extractElBox = (el: Record<string, unknown>) => {
+      const bbox =
+        (el.bbox && typeof el.bbox === 'object' ? (el.bbox as Record<string, unknown>) : null) ??
+        (el.bounds && typeof el.bounds === 'object' ? (el.bounds as Record<string, unknown>) : null);
+      if (bbox) {
+        const minX = Number(bbox.minX ?? bbox.left ?? bbox.x1);
+        const maxX = Number(bbox.maxX ?? bbox.right ?? bbox.x2);
+        const minY = Number(bbox.minY ?? bbox.bottom ?? bbox.y1);
+        const maxY = Number(bbox.maxY ?? bbox.top ?? bbox.y2);
+        if ([minX, maxX, minY, maxY].every(Number.isFinite)) {
+          return {
+            minX: Math.min(minX, maxX),
+            maxX: Math.max(minX, maxX),
+            minY: Math.min(minY, maxY),
+            maxY: Math.max(minY, maxY),
+          };
+        }
+      }
+      const x = Number(el.x);
+      const y = Number(el.y);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        return { minX: x - 90, maxX: x + 90, minY: y - 90, maxY: y + 90 };
+      }
+      return null;
+    };
+
+    if (projectId) {
+      for (const pg of orderedPages) {
+        const schName = resolveSchName(pg);
+        if (!schName) continue;
+        try {
+          const elemRes = (await bridge.callEda(
+            'sch_Document.getElementsInRegion',
+            [
+              {
+                projectId,
+                schematicName: schName,
+                pageName: pg.name,
+                region: { minX: -5000, minY: -5000, maxX: 10000, maxY: 10000 },
+              },
+            ],
+            10000,
+          )) as Record<string, unknown> | undefined;
+          if (!elemRes || elemRes.ok !== true || !Array.isArray(elemRes.value)) continue;
+          const elems = elemRes.value as Array<Record<string, unknown>>;
+          const matched = elems.filter((el) => str(el.type) === 'Component' && matchesRef(str(el.designator)));
+          if (!matched.length) continue;
+
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          const includeBox = (b: { minX: number; minY: number; maxX: number; maxY: number } | null) => {
+            if (!b) return;
+            minX = Math.min(minX, b.minX);
+            minY = Math.min(minY, b.minY);
+            maxX = Math.max(maxX, b.maxX);
+            maxY = Math.max(maxY, b.maxY);
+          };
+          for (const el of matched) {
+            includeBox(extractElBox(el));
+            const pid = str(el.primitiveId);
+            if (pid) {
+              try {
+                const pgRes = (await bridge.callEda(
+                  'sch_SourcePin.getGeometry',
+                  [{ projectId, schematicName: schName, pageName: pg.name, primitiveId: pid }],
+                  5000,
+                )) as Record<string, unknown> | undefined;
+                const rawPins =
+                  pgRes && pgRes.ok === true && pgRes.value && typeof pgRes.value === 'object'
+                    ? ((pgRes.value as Record<string, unknown>).pins as Array<Record<string, unknown>> | undefined)
+                    : undefined;
+                if (Array.isArray(rawPins)) {
+                  for (const pin of rawPins) {
+                    const px = Number(pin.x);
+                    const py = Number(pin.y);
+                    if (Number.isFinite(px) && Number.isFinite(py)) {
+                      minX = Math.min(minX, px);
+                      maxX = Math.max(maxX, px);
+                      minY = Math.min(minY, py);
+                      maxY = Math.max(maxY, py);
+                    }
+                  }
+                }
+              } catch {
+                /* pin geometry enrichment is optional */
+              }
+            }
+          }
+
+          if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+            const anchorCx = (minX + maxX) / 2;
+            const anchorCy = (minY + maxY) / 2;
+            const foundNeighbors: string[] = [];
+            if (neighborSet.size > 0) {
+              for (const el of elems) {
+                if (str(el.type) !== 'Component') continue;
+                const des = str(el.designator).trim();
+                if (!neighborSet.has(des.toUpperCase())) continue;
+                const nb = extractElBox(el);
+                if (!nb) continue;
+                const ncx = (nb.minX + nb.maxX) / 2;
+                const ncy = (nb.minY + nb.maxY) / 2;
+                // Only pull in nearby neighbors (within 950 sch units) so a distant decoupled part doesn't blow up zoom
+                if (Math.hypot(ncx - anchorCx, ncy - anchorCy) <= 950) {
+                  includeBox(nb);
+                  foundNeighbors.push(des);
+                }
+              }
+            }
+            targetPage = { ...pg, schematic: schName };
+            resolvedRef = str(matched[0].designator) || wantedRef;
+            if (foundNeighbors.length) resolvedNeighbors = [...new Set(foundNeighbors)];
+            if (!effectiveRegion) {
+              const effPad = foundNeighbors.length ? Math.min(padMargin, 220) : padMargin;
+              effectiveRegion = {
+                minX: Math.round(minX - effPad),
+                minY: Math.round(minY - effPad),
+                maxX: Math.round(maxX + effPad),
+                maxY: Math.round(maxY + effPad),
+              };
+            }
+            break;
+          }
+        } catch {
+          /* try next page */
+        }
+      }
+    }
+
+    if (!targetPage && !wanted) {
+      return {
+        ok: false,
+        error: `在工程全部原理图页中未定位到器件位号 "${wantedRef}"，可改传 page 参数整页查看。`,
+        available_pages: allPages.map((p) => (p.schematic ? `${p.schematic}/${p.name}` : p.name)),
+      };
+    }
+  }
+
+  if (!targetPage && !wanted) {
     if (currentPageUuid) {
       targetPage = {
         uuid: currentPageUuid,
@@ -2600,11 +2806,11 @@ export async function renderSchematicPage(
     } else {
       return {
         ok: false,
-        error: '当前未打开原理图页，请通过 page 参数指定要渲染的原理图页名称或 UUID。',
+        error: '当前未打开原理图页，请通过 ref（如 "CODER"）或 page 参数指定要渲染的原理图页。',
         available_pages: allPages.map((p) => (p.schematic ? `${p.schematic}/${p.name}` : p.name)),
       };
     }
-  } else {
+  } else if (!targetPage && wanted) {
     const q = wanted.toLowerCase();
     targetPage =
       allPages.find((p) => p.uuid.toLowerCase() === q) ??
@@ -2626,6 +2832,14 @@ export async function renderSchematicPage(
     }
   }
 
+  if (!targetPage) {
+    return {
+      ok: false,
+      error: '未找到可渲染的目标原理图页',
+      available_pages: allPages.map((p) => (p.schematic ? `${p.schematic}/${p.name}` : p.name)),
+    };
+  }
+
   let switched = false;
   try {
     const safeFileName =
@@ -2633,9 +2847,9 @@ export async function renderSchematicPage(
 
     // Fast cross-page zoomed region render via EasyEDA Pro v4.1.83+ SCH_Document.renderRegion (no tab switch needed!)
     if (
-      options.region &&
-      options.region.maxX > options.region.minX &&
-      options.region.maxY > options.region.minY
+      effectiveRegion &&
+      effectiveRegion.maxX > effectiveRegion.minX &&
+      effectiveRegion.maxY > effectiveRegion.minY
     ) {
       try {
         const [projInfo, schList] = await Promise.all([
@@ -2664,7 +2878,7 @@ export async function renderSchematicPage(
                 projectId,
                 schematicName,
                 pageName: targetPage.name,
-                region: options.region,
+                region: effectiveRegion,
                 width,
                 format: 'png',
               },
@@ -2691,8 +2905,11 @@ export async function renderSchematicPage(
             if (options.cwd && options.cwd.trim()) {
               const outDir = path.join(options.cwd.trim(), '.eda-agent', 'renders');
               await fs.mkdir(outDir, { recursive: true });
-              const tag = `${Math.round(options.region.minX)}_${Math.round(options.region.minY)}_${Math.round(options.region.maxX)}_${Math.round(options.region.maxY)}`;
-              const filePath = path.join(outDir, `${safeFileName}_region_${tag}.${ext}`);
+              const refSlug = resolvedRef
+                ? `ref_${resolvedRef.replace(/[^a-zA-Z0-9._-]+/g, '_')}_`
+                : '';
+              const tag = `${Math.round(effectiveRegion.minX)}_${Math.round(effectiveRegion.minY)}_${Math.round(effectiveRegion.maxX)}_${Math.round(effectiveRegion.maxY)}`;
+              const filePath = path.join(outDir, `${safeFileName}_${refSlug}region_${tag}.${ext}`);
               await fs.writeFile(filePath, buf);
               localPath = filePath.replace(/\\/g, '/');
             }
@@ -2702,7 +2919,9 @@ export async function renderSchematicPage(
               schematic: schematicName,
               page_uuid: targetPage.uuid,
               mode: 'region' as const,
-              region: options.region,
+              region: effectiveRegion,
+              ...(resolvedRef ? { resolved_ref: resolvedRef } : {}),
+              ...(resolvedNeighbors?.length ? { resolved_neighbors: resolvedNeighbors } : {}),
               width,
               mimeType,
               size_kb: Math.round(buf.length / 1024),

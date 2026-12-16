@@ -15,6 +15,7 @@
      - **装配留空被吞噬**：连接器插口、返修高件周边没有用 `eda_pcb_constraints` 登记 `assembly_clearances`。
 3. **标准工作流（读快照 → 看 3D 字符矩阵 → 网格摆件与布线走廊联动精修 → 压缩交接）**：
    - ① `eda_pcb_inspect_selection`：看清当前局部图、信号权重、降质告警与 live `ticket`。若由工作台自动派发并给出了 live `ticket`，**务必传入 `ticket` 复用**，切勿破坏工作台当前预览。
+   - ①.5 **按需看局部原理图（`eda_render_schematic`）**：当缺少 `.eda-agent/pcb-brief.yaml`、遇到大量 `$2N45 / $1N145` 自动网名难以分辨 RC 滤波/偏置/差分对称关系、或怀疑原理图上有文字备注（如“单点接 AGND / 靠近某脚 / DNP”）时，直接调用 **`eda_render_schematic(ref="<主IC位号>", neighbor_refs=[...])`** 跨页免切标签页裁出主件周边高清局部原理图（若当前模型不支持看图，直接把返回的 `local_path` 传给 `eda_analyze_image` 解读）。**铁律：原理图仅用于读懂电路拓扑、电流穿容顺序、对称关系与设计备注；器件真实物理焊盘位置与避障永远以 `eda_pcb_inspect_selection` 和 `eda_pcb_voxel_map` 为准，绝不可照搬原理图符号引脚方向！**
    - ② `eda_pcb_voxel_map`（**优先用三维字符矩阵看局，比猜浮点坐标准 10 倍！**）：调用后获取 Rust 2-mil 网格实时投影的多铜层（`L1(Top)` / `L2(Bottom)` / `Inner`）`0.5mm` 离散 ASCII 矩阵、器件符号表与**每根导线的网络归属**（`@`=主IC、`A..Z/a..z`=外围件、`1..9`=`$`自动网络导线、`+|-|~|*...`=真实命名网络导线且行尾直接标真实网络名如 `| +=ADC_Q+, -=ADC_Q-`、`o`=过孔、`!`=未连通线路、`v`=全层可打孔点、`.`=空闲）以及 `trace_legend` / `tracks` / `vias` 详细路径。一眼看清每根导线是哪条网络、哪条 RC 滤波链没排成一字穿心、哪条线被堵以及哪些 `v` 格点可以全层打孔换层。
    - ③ `eda_pcb_voxel_plan`（**与三维矩阵直接联动的网格摆件 + 布线走廊/过孔调整工具**，也可按需配合 `eda_pcb_trial_edit`）：
      - **按格挪件**：用 `part_moves: [{ ref, dcol, drow, turn }]` 或绝对格点 `{ ref, col, row }` 直接在离散矩阵上整理拓扑（如把 `R30 → C84 → C83 → C85 → CODER` 排成一字穿心）。支持**非华容道自由整理**——中间步允许临时重叠并提示 `pending_collisions`，收尾清零（`ready_to_adopt: true`）即可整链原子采纳！

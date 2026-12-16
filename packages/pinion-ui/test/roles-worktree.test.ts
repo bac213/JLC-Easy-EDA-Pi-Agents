@@ -67,6 +67,7 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
       expect(toolsArg).not.toContain("eda_mutate");
       if (role === "pcb_handoff") {
         expect(toolsArg).toContain("eda_pcb_save_brief");
+        expect(toolsArg).toContain("eda_render_schematic");
         expect(toolsArg).not.toContain("eda_pcb_trial_edit");
       } else {
         expect(toolsArg).not.toContain("eda_pcb_save_brief");
@@ -82,6 +83,7 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
         expect(toolsArg).not.toContain("eda_pcb_trunk_route_preview");
       }
       if (role === "pcb_layout") {
+        expect(toolsArg).toContain("eda_render_schematic");
         expect(toolsArg).toContain("eda_pcb_inspect_selection");
         expect(toolsArg).toContain("eda_pcb_trial_edit");
         expect(toolsArg).toContain("eda_pcb_preview_copper");
@@ -95,6 +97,7 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
         expect(toolsArg).not.toContain("eda_pcb_export_module_digest");
       }
       if (role === "pcb_review") {
+        expect(toolsArg).toContain("eda_render_schematic");
         expect(toolsArg).toContain("eda_pcb_full_audit");
         expect(toolsArg).toContain("eda_pcb_voxel_map");
         expect(toolsArg).toContain("eda_pcb_load_module_digests");

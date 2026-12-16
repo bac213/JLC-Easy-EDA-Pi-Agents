@@ -457,3 +457,123 @@ test('eda_netlist_query falls back seamlessly to live PCB components & PCB JSON 
   assert.equal(res2.components[0].pins[0].name, 'AINL-');
   clearNetlistCache();
 });
+
+test('Unified topology: detectLocalFilterClusters captures 1R+1C, 1R+3C and 2C banks in HF-cap-first order', async () => {
+  const { detectLocalFilterClusters } = await use('signalGroups');
+  const mkBox = (w, h) => ({ minXNm: -w / 2, minYNm: -h / 2, maxXNm: w / 2, maxYNm: h / 2 });
+  const mkPart = (id, ref, name, w, h, n1, n2) => ({
+    id,
+    ref,
+    name,
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    addIntoBom: true,
+    xNm: 0,
+    yNm: 0,
+    frame: mkBox(w, h),
+    bounds: mkBox(w, h),
+    pins: [
+      { id: `${id}-1`, number: '1', net: n1, layer: 1, xNm: 0, yNm: 0, bounds: mkBox(200_000, 200_000) },
+      { id: `${id}-2`, number: '2', net: n2, layer: 1, xNm: 0, yNm: 0, bounds: mkBox(200_000, 200_000) },
+    ],
+  });
+  const anchor = {
+    id: 'ic',
+    ref: 'CODER',
+    name: 'AK4621',
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    addIntoBom: true,
+    xNm: 0,
+    yNm: 0,
+    frame: mkBox(7_000_000, 7_000_000),
+    bounds: mkBox(7_000_000, 7_000_000),
+    pins: [
+      { id: 'ic-1', number: '1', net: '$T1', layer: 1, xNm: 0, yNm: 0, bounds: mkBox(200_000, 200_000) },
+      { id: 'ic-2', number: '2', net: '$2N45', layer: 1, xNm: 0, yNm: 0, bounds: mkBox(200_000, 200_000) },
+      { id: 'ic-3', number: '3', net: '$VCOM', layer: 1, xNm: 0, yNm: 0, bounds: mkBox(200_000, 200_000) },
+    ],
+  };
+  const c89 = mkPart('c89', 'C89', '100nF', 1_000_000, 600_000, '$T1', 'AGND');
+  const r32 = mkPart('r32', 'R32', '10R', 1_600_000, 900_000, '$T1', 'A3V3');
+  const c85 = mkPart('c85', 'C85', '100nF', 1_200_000, 700_000, '$2N45', 'AGND');
+  const c83 = mkPart('c83', 'C83', '10uF', 2_800_000, 1_800_000, '$2N45', 'AGND');
+  const c84 = mkPart('c84', 'C84', '10uF', 3_000_000, 1_900_000, '$2N45', 'AGND');
+  const r30 = mkPart('r30', 'R30', '10R', 1_600_000, 900_000, '$2N45', 'A5V_QSD');
+  const c95 = mkPart('c95', 'C95', '100nF', 1_200_000, 700_000, '$VCOM', 'AGND');
+  const c94 = mkPart('c94', 'C94', '10uF', 2_800_000, 1_800_000, '$VCOM', 'AGND');
+  const allParts = [anchor, c89, r32, c85, c83, c84, r30, c95, c94];
+  const byNet = new Map();
+  for (const body of allParts) {
+    for (const pin of body.pins) {
+      const list = byNet.get(pin.net) ?? [];
+      list.push({ body, pin });
+      byNet.set(pin.net, list);
+    }
+  }
+  const activeIds = new Set(allParts.filter((p) => p !== anchor).map((p) => p.id));
+  const clusters = detectLocalFilterClusters(byNet, anchor, activeIds);
+  assert.equal(clusters.length, 3);
+  const t1 = clusters.find((c) => c.net === '$T1');
+  const n45 = clusters.find((c) => c.net === '$2N45');
+  const vcom = clusters.find((c) => c.net === '$VCOM');
+  assert.deepEqual(t1?.orderedIds, ['c89', 'r32']);
+  assert.deepEqual(n45?.orderedIds, ['c85', 'c83', 'c84', 'r30']);
+  assert.deepEqual(vcom?.orderedIds, ['c95', 'c94']);
+});
+
+test('renderSchematicPage supports zero-tab-switch ref auto-crop from PCB tab', async () => {
+  const { renderSchematicPage } = await loader.import('../src/tools/edaInspectService.ts', import.meta.url);
+  let openedTab = false;
+  let capturedRegion = null;
+  const fakePngBase64 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64').toString('base64');
+
+  const bridge = {
+    callEda: async (method, args) => {
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { uuid: 'pcb-tab-1', documentType: 3 };
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return null;
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [{ uuid: 'pg-audio', name: 'P3_Audio_Codec', parentSchematicName: 'Schematic1' }];
+      }
+      if (method === 'dmt_Project.getCurrentProjectInfo') return { uuid: 'proj-sdr' };
+      if (method === 'dmt_Schematic.getAllSchematicsInfo') {
+        return [{ name: 'Schematic1', page: [{ uuid: 'pg-audio', name: 'P3_Audio_Codec' }] }];
+      }
+      if (method === 'sch_Document.getElementsInRegion') {
+        return {
+          ok: true,
+          value: [
+            { type: 'Component', primitiveId: 'e-coder', designator: 'CODER', x: 1000, y: 800, bbox: { minX: 900, minY: 650, maxX: 1100, maxY: 950 } },
+            { type: 'Component', primitiveId: 'e-r30', designator: 'R30', x: 700, y: 780, bbox: { minX: 660, minY: 750, maxX: 740, maxY: 810 } },
+            { type: 'Component', primitiveId: 'e-far', designator: 'R99', x: 4000, y: 3000, bbox: { minX: 3960, minY: 2970, maxX: 4040, maxY: 3030 } },
+          ],
+        };
+      }
+      if (method === 'sch_SourcePin.getGeometry') {
+        return { ok: true, value: { pins: [{ x: 880, y: 780 }, { x: 1120, y: 820 }] } };
+      }
+      if (method === 'sch_Document.renderRegion') {
+        capturedRegion = args[0].region;
+        return { ok: true, value: { __edaBlob: true, mimeType: 'image/jpeg', base64: fakePngBase64 } };
+      }
+      if (method === 'dmt_EditorControl.openDocument') {
+        openedTab = true;
+      }
+      return null;
+    },
+  };
+
+  const res = await renderSchematicPage(bridge, {
+    ref: 'CODER',
+    neighbor_refs: ['R30', 'R99'],
+    width: 1600,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(openedTab, false, 'ref auto-crop must NOT switch away from active PCB tab');
+  assert.equal(res.resolved_ref, 'CODER');
+  assert.equal(res.page, 'P3_Audio_Codec');
+  assert.deepEqual(res.resolved_neighbors, ['R30'], 'distant R99 excluded so zoom stays sharp');
+  assert.ok(capturedRegion && capturedRegion.minX < 660 && capturedRegion.maxX > 1120);
+});

@@ -34,6 +34,100 @@ export function localSupply(index:SignalIndex,anchor:Body,net:string,confirmed:C
   return {feed,caps,returnNet,supply};
 }
 
+export interface LocalFilterCluster {
+  kind: 'rc_filter' | 'cap_bank';
+  net: string;
+  /** Capacitors ordered from smallest footprint (HF cap closest to IC) to largest bulk cap. */
+  caps: Body[];
+  /** Optional series RC/LC feed resistor or ferrite bead placed outermost facing the supply rail. */
+  feed?: Body;
+  supply?: string;
+  /** Strict current-flow ordering from IC outward: `[hfCap, ..., bulkCap, feed]`. */
+  orderedIds: string[];
+}
+
+/**
+ * Unified local power/bias filter cluster detector shared by Rust relaxed layout and 3D copper routing.
+ * Recognizes:
+ * - 1-resistor/bead + 1-cap RC filters (e.g. `R32+C89`, `R33+C90`, `R34+C96`),
+ * - 1-resistor/bead + multi-cap RC/LC banks (e.g. `R30+C85+C83+C84`, `R31+C88+C86+C87`),
+ * - pure multi-cap bypass banks (e.g. `C95+C94`).
+ */
+export function detectLocalFilterClusters(
+  index: SignalIndex,
+  anchor: Body,
+  activeIds: ReadonlySet<string>,
+  confirmed: Confirmed = (c) => Boolean(c.ref && c.addIntoBom !== false),
+): LocalFilterCluster[] {
+  const clusters: LocalFilterCluster[] = [];
+  const seenNets = new Set<string>();
+
+  for (const pin of anchor.pins) {
+    const net = pin.net;
+    if (!net || seenNets.has(net) || common.test(net)) continue;
+    seenNets.add(net);
+
+    const branches = (index.get(net) ?? []).filter((e) => e.body !== anchor && activeIds.has(e.body.id));
+    if (branches.length < 2) continue;
+
+    // Also inspect all non-anchor branches on this net so we don't misclassify a multi-IC signal bus
+    const allBranches = (index.get(net) ?? []).filter((e) => e.body !== anchor);
+    const caps: Body[] = [];
+    let feed: Body | undefined;
+    let supply = '';
+    let valid = true;
+
+    for (const { body, pin: bpin } of allBranches) {
+      if (!confirmed(body) || body.pins.length !== 2) {
+        valid = false;
+        break;
+      }
+      const otherPin = body.pins.find((p) => p !== bpin);
+      const other = otherPin?.net ?? '';
+      if (/^C\d+$/i.test(body.ref) && ground.test(other)) {
+        if (activeIds.has(body.id)) caps.push(body);
+        continue;
+      }
+      if (!feed && /^(?:L|FB|R)\d+$/i.test(body.ref) && rail.test(other) && !ground.test(other)) {
+        if (activeIds.has(body.id)) {
+          feed = body;
+          supply = other;
+        }
+        continue;
+      }
+      valid = false;
+      break;
+    }
+
+    if (!valid || caps.length === 0) continue;
+    caps.sort((a, b) => {
+      const areaA = (a.bounds.maxXNm - a.bounds.minXNm) * (a.bounds.maxYNm - a.bounds.minYNm);
+      const areaB = (b.bounds.maxXNm - b.bounds.minXNm) * (b.bounds.maxYNm - b.bounds.minYNm);
+      return areaA - areaB || a.ref.localeCompare(b.ref, undefined, { numeric: true });
+    });
+
+    if (feed) {
+      clusters.push({
+        kind: 'rc_filter',
+        net,
+        caps,
+        feed,
+        supply,
+        orderedIds: [...caps.map((c) => c.id), feed.id],
+      });
+    } else if (caps.length >= 2) {
+      clusters.push({
+        kind: 'cap_bank',
+        net,
+        caps,
+        orderedIds: caps.map((c) => c.id),
+      });
+    }
+  }
+
+  return clusters;
+}
+
 function role(index:SignalIndex,anchor:Body,link:Link,confirmed:Confirmed):SignalRole|undefined {
   const {ref,net,other}=link;
   if(/^C/i.test(ref) && ground.test(other)) {

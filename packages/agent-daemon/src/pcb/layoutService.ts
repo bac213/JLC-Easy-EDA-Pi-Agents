@@ -273,14 +273,22 @@ export function createPcbLayout(
     let plan = pair?.best ?? planPeripherals(scene);
     let review = drawing(scene, plan, pair);
     if (compare && requestedMode === 'relaxed' && pair) {
-      const relaxed = await buildRelaxedProposal(scene, toggled, constraints);
+      const relaxed = await buildRelaxedProposal(scene, toggled, constraints, {
+        best: pair.best,
+        channels: pair.channels,
+      });
       requireState(previews.get(session) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
       if (relaxed && relaxed.plan.moves.length >= Math.max(1, Math.floor(pair.best.moves.length * 0.8))) {
         plan = relaxed.plan;
         effectiveMode = 'relaxed';
         relaxedMetrics = relaxed.metrics;
         const relaxedGuides = inspectEdit(scene, plan, pair.priorities, pair.feeds);
-        review = drawing(scene, plan, relaxedGuides);
+        // Preserve verified differential pair channels & bridge reservations from shared topology layer
+        const mergedGuides =
+          relaxed.channels.length && !relaxedGuides.channels.length
+            ? { ...relaxedGuides, channels: relaxed.channels }
+            : relaxedGuides;
+        review = drawing(scene, plan, mergedGuides);
       }
     }
     const translation = pair && pair.best !== pair.base ? pair.base : undefined;

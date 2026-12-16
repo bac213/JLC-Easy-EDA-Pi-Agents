@@ -417,11 +417,29 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_render_schematic",
     label: "渲染原理图页为图片",
     description:
-      "将指定原理图页（按页名如 'QSD_LO'、'Core1106' 或页 UUID；不传则渲染当前打开页）渲染为高清 PNG 图片并直接作为视觉图像返回给模型观察，同时保存到项目的 .eda-agent/renders/ 目录。非常适合目视核对电路拓扑、灰色 DNP 标记、文字注释位置、连线布局与视觉验收。",
+      "将指定原理图页或围绕某器件位号（ref，如 'CODER'、'U1'）的局部电路渲染为高清 PNG 图片，直接作为视觉图像返回并保存到 .eda-agent/renders/（纯文本模型可将返回的 local_path 传给 eda_analyze_image 解读）。传入 ref 时自动跨页定位器件及周边外围件并免切标签页直出局部高清图，非常适合 PCB 交接与局部布局按需核对 RC 滤波串流顺序、对称差分关系、文字备注与 DNP 标记。",
     parameters: Type.Object({
       page: Type.Optional(
         Type.String({
-          description: "要渲染的原理图页名称（如 'QSD_LO'、'Core1106'、'Schematic1/BPF'）或页 UUID；省略则渲染当前打开页",
+          description: "要渲染的原理图页名称（如 'QSD_LO'、'Core1106'、'Schematic1/BPF'）或页 UUID；传 ref 时可省略，自动跨页定位",
+        }),
+      ),
+      ref: Type.Optional(
+        Type.String({
+          description:
+            "可选主器件位号（如 'CODER'、'U1'）。传入后自动在原理图中定位该器件并裁剪其周围局部高清区域，无需切离当前 PCB 标签页",
+        }),
+      ),
+      neighbor_refs: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "可选同模块周边外围件位号列表（如 ['R30','C85','C83','C84']），自动并入局部裁剪框内以便看清整条支路",
+        }),
+      ),
+      margin: Type.Optional(
+        Type.Number({
+          description: "围绕 ref 裁剪的外扩原理图坐标边距（默认 380，范围 120~1200）",
+          minimum: 120,
+          maximum: 1200,
         }),
       ),
       mode: Type.Optional(
@@ -462,6 +480,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         "/api/eda/inspect/render",
         {
           page: bound.ok ? bound.page : params.page,
+          ref: params.ref,
+          neighbor_refs: params.neighbor_refs,
+          margin: params.margin,
           mode: params.mode,
           width: params.width,
           region: params.region,
