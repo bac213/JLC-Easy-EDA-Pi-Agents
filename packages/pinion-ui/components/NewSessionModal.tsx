@@ -46,6 +46,7 @@ export function NewSessionModal({
   defaultCwd,
   initialCwd,
   initialDomain,
+  initialRole,
   parentSessionId,
   parentName,
   parentDomain,
@@ -56,6 +57,7 @@ export function NewSessionModal({
   defaultCwd: string;
   initialCwd?: string;
   initialDomain?: DesignDomain;
+  initialRole?: SessionRole;
   parentSessionId?: string;
   parentName?: string;
   parentDomain?: DesignDomain;
@@ -70,7 +72,7 @@ export function NewSessionModal({
   const startDomain: DesignDomain = parentDomain ?? initialDomain ?? "sch";
   const [domain, setDomain] = useState<DesignDomain>(startDomain);
   const [agentRole, setAgentRole] = useState<SessionRole>(() =>
-    defaultRoleFor(startDomain, Boolean(parentSessionId)),
+    initialRole ?? defaultRoleFor(startDomain, Boolean(parentSessionId)),
   );
   const [roleOpen, setRoleOpen] = useState(false);
   /** null = still the generated default; a string = what the user typed. */

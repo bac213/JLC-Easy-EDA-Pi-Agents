@@ -20,11 +20,13 @@ import {
   sessionProcessStates,
   type DesignDomain,
   type EdaWorkspaceProjectsSnapshot,
+  type PcbSessionRole,
   type ProcessLimits,
   type ProjectInfo,
   type RunningProcessInfo,
   type SessionListItem,
   type SessionProcessState,
+  type SessionRole,
 } from "@/lib/control/types";
 import { MOBILE_QUERY, nextRightPanel, nextSidebarUser, type RightPanelKind } from "@/lib/layout";
 import { playAckChime, writeAttentionPrefs } from "@/lib/attention";
@@ -40,6 +42,7 @@ import { GitPanel } from "./GitPanel";
 import { MigrationModal } from "./MigrationModal";
 import { NewSessionModal } from "./NewSessionModal";
 import { PartsMemoryModal } from "./PartsMemoryModal";
+import { PcbWorkflowGuideBar } from "./pcb/PcbWorkflowGuideBar";
 import { ProcessPanel, SERVER_PROCESS_KEY } from "./ProcessPanel";
 import { SettingsModal, type NavSection } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
@@ -64,6 +67,7 @@ function AppShellContent() {
   const [newModal, setNewModal] = useState<{
     cwd: string;
     domain?: DesignDomain;
+    role?: SessionRole;
     parentSessionId?: string;
     parentName?: string;
     parentDomain?: DesignDomain;
@@ -633,6 +637,19 @@ function AppShellContent() {
           </div>
         </div>
 
+        {activeId && activeDomain === "pcb" && activeCwd && (
+          <PcbWorkflowGuideBar
+            cwd={activeCwd}
+            sessions={sessions}
+            activeSessionId={activeId}
+            activeRole={activeSession?.agentRole}
+            onOpenSession={openSession}
+            onCreateRoleSession={(role: PcbSessionRole) =>
+              setNewModal({ cwd: activeCwd, domain: "pcb", role })
+            }
+          />
+        )}
+
         {activeId ? (
           <div className="min-h-0 flex-1">
             <ChatView
@@ -761,6 +778,7 @@ function AppShellContent() {
           defaultCwd={defaultCwd}
           initialCwd={newModal.cwd}
           initialDomain={newModal.domain}
+          initialRole={newModal.role}
           parentSessionId={newModal.parentSessionId}
           parentName={newModal.parentName}
           parentDomain={newModal.parentDomain}

@@ -29,9 +29,11 @@ import {
   type PcbLayerKey,
   type PcbLayerVisibility,
 } from "@/lib/eda/pcb-workbench";
+import { deriveWorkbenchStepGuide } from "@/lib/eda/pcb-workflow";
 import { PcbCanvas } from "./PcbCanvas";
 import { PcbHeader } from "./PcbHeader";
 import { PcbInspector } from "./PcbInspector";
+import { PcbStepGuideStrip } from "./PcbStepGuideStrip";
 import { PcbTransactionFooter } from "./PcbTransactionFooter";
 import "./pcb-workbench.css";
 
@@ -177,6 +179,63 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         : (approval?.layoutMode ?? layoutMode) === "relaxed"
           ? "宽松算法初稿"
           : "紧凑算法初稿";
+  const canRebind = Boolean(
+    stage === "error" &&
+      !isDemo &&
+      approval?.ticket &&
+      review?.moves.length &&
+      now < approval.expires &&
+      (message.includes("未写入") || message.includes("已整组回滚并核验")),
+  );
+  const readyProposalsCount = useMemo(
+    () => activeChatProposals.filter((p) => p.readyToAdopt !== false).length,
+    [activeChatProposals],
+  );
+  const pendingCollisionsCount = useMemo(
+    () =>
+      activeChatProposals.reduce(
+        (max, p) => Math.max(max, p.pendingCollisionsCount ?? 0),
+        0,
+      ),
+    [activeChatProposals],
+  );
+  const stepGuide = useMemo(
+    () =>
+      deriveWorkbenchStepGuide({
+        stage,
+        panel,
+        isDemo,
+        layoutMode: approval?.layoutMode ?? layoutMode,
+        movesCount: review?.moves.length ?? 0,
+        hasAdoptedAgentPlan: adoptedAgentPlan,
+        layoutSession,
+        readyProposalsCount,
+        pendingCollisionsCount,
+        hasCopperReady: Boolean(live?.data?.copperDigest || (isDemo && copperSegments.length > 0)),
+        addedTracksCount: manifest.addedCopperCount,
+        addedViasCount: manifest.addedViaCount,
+        canRebind,
+        combinedReceipt,
+      }),
+    [
+      stage,
+      panel,
+      isDemo,
+      approval?.layoutMode,
+      layoutMode,
+      review?.moves.length,
+      adoptedAgentPlan,
+      layoutSession,
+      readyProposalsCount,
+      pendingCollisionsCount,
+      live?.data?.copperDigest,
+      copperSegments.length,
+      manifest.addedCopperCount,
+      manifest.addedViaCount,
+      canRebind,
+      combinedReceipt,
+    ],
+  );
 
   function stopTrial() {
     const job = agentJob.current;
@@ -885,6 +944,19 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         }}
       />
 
+      {review && approval && (
+        <PcbStepGuideStrip
+          guide={stepGuide}
+          onSelectTab={(tab) => {
+            if (tab !== "routes") setPatch(undefined);
+            setPanel(tab);
+            if (tab === "routes") {
+              setLayers((prev) => ({ ...prev, proposedCopper: true, existingCopper: true }));
+            }
+          }}
+        />
+      )}
+
       {activeChatProposals.some((p) => p.readyToAdopt !== false) && stage === "ready" && (() => {
         const readyList = activeChatProposals.filter((p) => p.readyToAdopt !== false);
         const top = readyList[0];
@@ -1105,14 +1177,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         movesCount={review?.moves.length ?? 0}
         turnsCount={turns}
         manifest={manifest}
-        canRebind={Boolean(
-          stage === "error" &&
-            !isDemo &&
-            approval?.ticket &&
-            review?.moves.length &&
-            now < approval.expires &&
-            (message.includes("未写入") || message.includes("已整组回滚并核验")),
-        )}
+        canRebind={canRebind}
         onRebind={() => void rebindToLiveCanvas()}
         onClose={close}
         onConfirm={() => void confirm()}
