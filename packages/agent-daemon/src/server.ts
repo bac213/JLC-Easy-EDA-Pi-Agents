@@ -1709,7 +1709,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
         if (!clearHints && !rawPartMoves.length && !rawRouteHints.length) {
-          sendJson(400, { ok: false, error: '请至少提供 part_moves、route_hints 或 clear_hints: true 之一' });
+          sendJson(400, {
+            ok: false,
+            error:
+              '请提供 part_moves（建议每次 2~5 颗件，不要同时混塞 route_hints）或单独提供 route_hints / clear_hints: true',
+          });
           return;
         }
         const parentProposal = proposalId ? chatProposals.get(proposalId) : null;

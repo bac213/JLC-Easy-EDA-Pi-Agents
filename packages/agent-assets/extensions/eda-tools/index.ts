@@ -2618,7 +2618,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_voxel_plan",
       label: "3D 网格摆件微调与布线走廊/过孔规划",
       description:
-        "与 eda_pcb_voxel_map 三维字符矩阵直接联动的离散规划工具：1) 按矩阵格点 (col/row 或 dcol/drow) 挪动/旋转外围器件（无需手算浮点毫米，支持非华容道中间重叠再消碰）；2) 直接在三维数组上为指定网络涂走线走廊 (corridor)、指定过孔换层点 (via) 或局部禁布区 (keepout)，Rust 2-mil 路由器立即重算铜线与过孔并回传更新后的三维字符矩阵，同时把走廊规划持久化到当前工作台票据供人工审阅落板。",
+        "与 eda_pcb_voxel_map 三维字符矩阵直接联动的离散规划工具：1) 按矩阵格点 (dcol/drow 或 col/row) 挪动/旋转外围器件（非华容道，中间可暂叠再消碰）；2) 在三维数组上为指定网络涂走线走廊 (corridor)、指定过孔点 (via) 或局部禁布区 (keepout)，Rust 2-mil 路由器即时重算铜线并回传最新矩阵，同时把走廊同步到工作台。⚠️ 建议分小步调用：先用 part_moves（每次 2~5 颗件）完成摆件消碰，再单独一次传 route_hints 涂走廊/过孔，避免单次混塞超长 JSON。",
       parameters: Type.Object({
         ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
         proposal_id: Type.Optional(
@@ -2633,22 +2633,18 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               dcol: Type.Optional(Type.Number({ description: "相对横向挪格数（+向右，-向左）" })),
               drow: Type.Optional(Type.Number({ description: "相对纵向挪格数（-向上，+向下）" })),
               turn: Type.Optional(
-                Type.Union([Type.Literal(90), Type.Literal(180), Type.Literal(270)], {
-                  description: "可选逆时针旋转角度",
+                Type.Number({
+                  description: "可选逆时针旋转角度，仅支持 90、180 或 270",
                 }),
               ),
             }),
-            { description: "按 3D 字符矩阵格点挪动/旋转的器件列表" },
+            { description: "按 3D 字符矩阵格点挪动/旋转的器件列表（建议每次 2~5 颗）" },
           ),
         ),
         route_hints: Type.Optional(
           Type.Array(
             Type.Object({
-              kind: Type.Union([
-                Type.Literal("corridor"),
-                Type.Literal("via"),
-                Type.Literal("keepout"),
-              ]),
+              kind: Type.String({ description: "提示类型：'corridor'（走线走廊）、'via'（过孔换层点）或 'keepout'（禁布区）" }),
               net: Type.Optional(Type.String({ description: "目标网络名（corridor / via 必填）" })),
               layer: Type.Optional(Type.Number({ description: "层号：1=顶层, 2=底层, 15..=内层, 0=全层" })),
               col: Type.Optional(Type.Number({ description: "via 目标列格号（优先选矩阵中标 v 的格子）" })),
@@ -2667,14 +2663,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 Type.String({ description: "keepout 仅放行的网络名（留空则拦截全部网络）" }),
               ),
             }),
-            { description: "涂绘在 3D 体素数组上的走线走廊、推荐过孔或局部禁布区" },
+            { description: "涂绘在 3D 体素数组上的走线走廊、推荐过孔或局部禁布区（建议在摆件消碰后单独一次调用）" },
           ),
         ),
         clear_hints: Type.Optional(
           Type.Boolean({ description: "是否先清空此前涂绘的走廊/过孔提示再应用本轮 hints，默认 false" }),
         ),
         reason: Type.Optional(Type.String({ description: "本步 3D 规划目的（中文简述，将展示给用户）" })),
-        cell_mm: Type.Optional(Type.Number({ description: "与上次 eda_pcb_voxel_map 一致的宏观格大小，默认 0.50" })),
       }),
       async execute(_toolCallId, params, signal) {
         const result = (await postJson(
@@ -2686,7 +2681,6 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             route_hints: params.route_hints,
             clear_hints: params.clear_hints,
             reason: params.reason,
-            cell_mm: params.cell_mm,
             source_session_id: process.env.PINION_SESSION_ID || undefined,
           },
           40000,
