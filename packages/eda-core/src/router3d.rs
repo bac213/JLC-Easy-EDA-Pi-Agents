@@ -194,170 +194,20 @@ fn octile_heuristic(gx: usize, gy: usize, tx: usize, ty: usize, z: usize, tz: us
     }
 }
 
-#[inline]
-fn seg_hits_box(a: PointNm, b: PointNm, r: BoundsNm) -> bool {
-    let mut lo = 0.0f64;
-    let mut hi = 1.0f64;
-    let clip = |x: i64, dx: i64, min: i64, max: i64, lo: &mut f64, hi: &mut f64| -> bool {
-        if dx == 0 {
-            return min <= x && x <= max;
-        }
-        let u = (min - x) as f64 / dx as f64;
-        let v = (max - x) as f64 / dx as f64;
-        *lo = lo.max(u.min(v));
-        *hi = hi.min(u.max(v));
-        *lo <= *hi
-    };
-    clip(a.x_nm, b.x_nm - a.x_nm, r.min_x_nm, r.max_x_nm, &mut lo, &mut hi)
-        && clip(a.y_nm, b.y_nm - a.y_nm, r.min_y_nm, r.max_y_nm, &mut lo, &mut hi)
-}
-
-/// Check whether the straight escape stub `(pt -> target)` clears every un-inflated foreign pad
-/// copper box on `layer` (allowing fine-pitch QFN pads to exit straight along their pad axis!).
-fn straight_escape_clears_foreign_pads(
-    pt: PointNm,
-    target: PointNm,
-    layer: i32,
-    own_net: &str,
-    pads: &[Pad3D],
-) -> bool {
-    for p in pads {
-        if p.net == own_net {
-            continue;
-        }
-        if p.layer != 12 && p.layer != layer {
-            continue;
-        }
-        if seg_hits_box(pt, target, p.bounds) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Find the closest voxel cell to `pt` that is legal for `net_id` on layer `z` (metric & fine-pitch QFN escape).
+/// Start A* on the pad itself. A remote free cell does not prove that the
+/// intervening stub clears obstacles or already routed copper.
 fn find_escape_cell(
     grid: &VoxelGrid3D,
     z: usize,
-    layer: i32,
     pt: PointNm,
-    other_pt: PointNm,
-    pad_bounds: BoundsNm,
-    own_net: &str,
     net_id: u16,
-    pads: &[Pad3D],
     allow_soft: bool,
 ) -> Option<(usize, usize)> {
-    let (cx, cy) = grid.world_to_cell_clamped(pt.x_nm, pt.y_nm);
-
-    // Check if cell is clear AND has at least one non-blocked neighbor so A* isn't trapped inside a pad island!
-    let has_open_neighbor = |ux: usize, uy: usize| -> bool {
-        for &(dx, dy, _) in &DIRS {
-            let nx = ux as isize + dx;
-            let ny = uy as isize + dy;
-            if nx < 0 || ny < 0 || nx >= grid.width as isize || ny >= grid.height as isize {
-                continue;
-            }
-            if !matches!(
-                grid.trace_cell_status(z, nx as usize, ny as usize, net_id, allow_soft),
-                CellStatus::Blocked
-            ) {
-                return true;
-            }
-        }
-        false
-    };
-
-    if !matches!(
-        grid.trace_cell_status(z, cx, cy, net_id, allow_soft),
-        CellStatus::Blocked
-    ) && has_open_neighbor(cx, cy)
-    {
-        return Some((cx, cy));
+    let (x, y) = grid.world_to_cell_clamped(pt.x_nm, pt.y_nm);
+    match grid.trace_cell_status(z, x, y, net_id, allow_soft) {
+        CellStatus::Blocked => None,
+        _ => Some((x, y)),
     }
-
-    // Priority 1: Fine-pitch QFN/LQFP axial escape!
-    // Probe straight along the pad's long axis (preferring the direction toward `other_pt`)
-    // out past the adjacent pads' inflated clearance halos (up to ~1.2 mm).
-    let pw = pad_bounds.max_x_nm - pad_bounds.min_x_nm;
-    let ph = pad_bounds.max_y_nm - pad_bounds.min_y_nm;
-    let primary_dirs: [(isize, isize); 4] = if pw >= ph {
-        let sx = if other_pt.x_nm >= pt.x_nm { 1 } else { -1 };
-        let sy = if other_pt.y_nm >= pt.y_nm { 1 } else { -1 };
-        [(sx, 0), (-sx, 0), (0, sy), (0, -sy)]
-    } else {
-        let sy = if other_pt.y_nm >= pt.y_nm { 1 } else { -1 };
-        let sx = if other_pt.x_nm >= pt.x_nm { 1 } else { -1 };
-        [(0, sy), (0, -sy), (sx, 0), (-sx, 0)]
-    };
-
-    for &(dx, dy) in &primary_dirs[..2] {
-        for step in 1..=24isize {
-            let nx = cx as isize + dx * step;
-            let ny = cy as isize + dy * step;
-            if nx < 0 || ny < 0 || nx >= grid.width as isize || ny >= grid.height as isize {
-                break;
-            }
-            let ux = nx as usize;
-            let uy = ny as usize;
-            if matches!(
-                grid.trace_cell_status(z, ux, uy, net_id, allow_soft),
-                CellStatus::Blocked
-            ) || !has_open_neighbor(ux, uy)
-            {
-                continue;
-            }
-            let w = grid.cell_to_world(ux, uy);
-            if straight_escape_clears_foreign_pads(pt, w, layer, own_net, pads) {
-                return Some((ux, uy));
-            }
-        }
-    }
-
-    // Priority 2: Concentric outward search up to 18 grid steps (~0.90 mm) preferring cells inside or near pad_bounds.
-    let mut best: Option<(i128, usize, usize)> = None;
-    let max_r: isize = 18;
-    for r in 1..=max_r {
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx.abs() != r && dy.abs() != r {
-                    continue;
-                }
-                let nx = cx as isize + dx;
-                let ny = cy as isize + dy;
-                if nx < 0 || ny < 0 || nx >= grid.width as isize || ny >= grid.height as isize {
-                    continue;
-                }
-                let ux = nx as usize;
-                let uy = ny as usize;
-                if matches!(
-                    grid.trace_cell_status(z, ux, uy, net_id, allow_soft),
-                    CellStatus::Blocked
-                ) || !has_open_neighbor(ux, uy)
-                {
-                    continue;
-                }
-                let w = grid.cell_to_world(ux, uy);
-                if !straight_escape_clears_foreign_pads(pt, w, layer, own_net, pads) {
-                    continue;
-                }
-                let in_pad = w.x_nm >= pad_bounds.min_x_nm
-                    && w.x_nm <= pad_bounds.max_x_nm
-                    && w.y_nm >= pad_bounds.min_y_nm
-                    && w.y_nm <= pad_bounds.max_y_nm;
-                let dist_sq = (w.x_nm - pt.x_nm) as i128 * (w.x_nm - pt.x_nm) as i128
-                    + (w.y_nm - pt.y_nm) as i128 * (w.y_nm - pt.y_nm) as i128;
-                let score = if in_pad { dist_sq / 4 } else { dist_sq };
-                if best.map_or(true, |(b_score, _, _)| score < b_score) {
-                    best = Some((score, ux, uy));
-                }
-            }
-        }
-        if best.is_some() {
-            break;
-        }
-    }
-    best.map(|(_, x, y)| (x, y))
 }
 
 struct AStarPath {
@@ -753,7 +603,7 @@ fn simplify_collinear(pts: &[PointNm]) -> Vec<PointNm> {
 
 /// Emit 1 octilinear segment if `(a, b)` is already horizontal/vertical/45°,
 /// or split an off-grid metric escape stub into a 45° + axis-aligned dogleg so
-/// EasyEDA Pro `isValidOctilinearStroke` passes 100%.
+/// EasyEDA Pro `isValidOctilinearStroke` passes 100% while preserving exact pad centers.
 fn emit_octilinear_segments(
     conn_id: &str,
     net: &str,
@@ -807,9 +657,12 @@ fn emit_octilinear_segments(
 /// Run multi-layer 3D materialized routing with PathFinder negotiated congestion.
 pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, String> {
     let mut grid = VoxelGrid3D::new(req.window, req.grid_nm, req.layers.clone())?;
-    let trace_inflate_nm = (req.track_width_nm / 2) + req.clearance_nm;
-    let trace_clear_cells = ((trace_inflate_nm + grid.grid_nm - 1) / grid.grid_nm).max(1) as usize;
-    let via_radius_nm = (req.via_diameter_nm / 2) + req.clearance_nm;
+    let trace_inflate_nm = (req.track_width_nm + 1) / 2 + req.clearance_nm;
+    // Dynamic strokes are represented by their centre lines, so both
+    // half-widths contribute to the minimum centre-to-centre distance.
+    let trace_spacing_nm = req.track_width_nm + req.clearance_nm;
+    let via_trace_spacing_nm = (req.via_diameter_nm + 1) / 2 + trace_inflate_nm;
+    let via_radius_nm = (req.via_diameter_nm + 1) / 2 + req.clearance_nm;
     let via_clear_cells = ((via_radius_nm + grid.grid_nm - 1) / grid.grid_nm).max(1) as usize;
 
     // Intern all nets into 1..=4095
@@ -864,31 +717,16 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         }
     }
 
-    // 4. Rasterize pads (inflated clearance halos first, then restore un-inflated pad interiors
-    // so fine-pitch 0.4/0.5 mm QFN pads never get sealed to FLAG_SOLID by adjacent pads!)
+    // Keep all foreign exclusions intact, including those inside a pad.
     for pad in &req.pads {
         let nid = intern(&pad.net);
-        let flags = if nid == 0 { FLAG_SOLID } else { FLAG_PAD };
+        let flags = if nid == 0 { FLAG_PAD | FLAG_SOLID } else { FLAG_PAD };
         if pad.layer == 12 {
             grid.rasterize_base_rect_all_layers(pad.bounds, trace_inflate_nm, flags, nid);
         } else if let Some(z) = grid.layer_index(pad.layer) {
             grid.rasterize_base_rect(z, pad.bounds, trace_inflate_nm, flags, nid);
         }
     }
-    for pad in &req.pads {
-        let nid = intern(&pad.net);
-        if nid == 0 {
-            continue;
-        }
-        if pad.layer == 12 {
-            for z in 0..grid.layer_count() {
-                grid.restore_pad_interior(z, pad.bounds, nid);
-            }
-        } else if let Some(z) = grid.layer_index(pad.layer) {
-            grid.restore_pad_interior(z, pad.bounds, nid);
-        }
-    }
-
     // Order connections: higher priority first, then shorter Manhattan distance first
     let mut order: Vec<usize> = (0..req.connections.len()).collect();
     order.sort_by(|&ia, &ib| {
@@ -949,18 +787,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 }
             };
 
-            let start_xy = match find_escape_cell(
-                &grid,
-                z_from,
-                conn.from_layer,
-                conn.from_pt,
-                conn.to_pt,
-                conn.from_bounds,
-                &conn.net,
-                nid,
-                &req.pads,
-                allow_soft,
-            ) {
+            let start_xy = match find_escape_cell(&grid, z_from, conn.from_pt, nid, allow_soft) {
                 Some(xy) => xy,
                 None => {
                     final_paths[ci] = None;
@@ -968,18 +795,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                     continue;
                 }
             };
-            let goal_xy = match find_escape_cell(
-                &grid,
-                z_to,
-                conn.to_layer,
-                conn.to_pt,
-                conn.from_pt,
-                conn.to_bounds,
-                &conn.net,
-                nid,
-                &req.pads,
-                allow_soft,
-            ) {
+            let goal_xy = match find_escape_cell(&grid, z_to, conn.to_pt, nid, allow_soft) {
                 Some(xy) => xy,
                 None => {
                     final_paths[ci] = None;
@@ -1009,10 +825,10 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 // Stamp trace cells & via keepouts into dynamic grid
                 for i in 0..path.cells.len() {
                     let (z, gx, gy) = path.cells[i];
-                    grid.mark_dynamic_disk(z, gx, gy, trace_clear_cells, FLAG_TRACE, nid, &mut touched);
+                    grid.mark_dynamic_disk(z, gx, gy, trace_spacing_nm, FLAG_TRACE, nid, &mut touched);
                     if i > 0 && path.cells[i].0 != path.cells[i - 1].0 {
                         for vz in 0..grid.layer_count() {
-                            grid.mark_dynamic_disk(vz, gx, gy, via_clear_cells, FLAG_VIA, nid, &mut touched);
+                            grid.mark_dynamic_disk(vz, gx, gy, via_trace_spacing_nm, FLAG_VIA, nid, &mut touched);
                         }
                     }
                 }
@@ -1220,6 +1036,124 @@ mod tests {
         assert_eq!(res.unresolved.len(), 0);
         assert!(res.tracks.iter().any(|t| t.net == "N_A"));
         assert!(res.tracks.iter().any(|t| t.net == "N_B"));
+    }
+
+    // Preserve the sub-grid offsets of the captured bottom edge. Above 40.54 mm
+    // the bounded voxel window doubles the requested 2 mil pitch.
+    fn bottom_qfn() -> Route3DRequest {
+        let window = mk_box(174_879_000, -86_000_000, 22_000_000, 8_000_000);
+        let mut pads = Vec::new();
+        let mut connections = Vec::new();
+        let y = -84_326_476;
+        for (x, net, tx, ty) in [
+            (172_629_068, "AGND", 0, 0),
+            (173_128_940, "$2N45", 171_828_000, -87_209_000),
+            (173_629_066, "ADC_Q-", 172_440_000, -91_733_000),
+            (174_128_938, "ADC_Q+", 174_319_000, -91_692_000),
+            (174_629_064, "$2N43", 175_232_000, -87_209_000),
+            (175_128_936, "AGND", 0, 0),
+        ] {
+            let from_pt = PointNm { x_nm: x, y_nm: y };
+            let from_bounds = mk_box(x, y, 140_005, 349_999);
+            pads.push(Pad3D {
+                id: x.to_string(), net: net.into(), layer: 1, center: from_pt, bounds: from_bounds,
+            });
+            if tx == 0 {
+                continue;
+            }
+            let to_pt = PointNm { x_nm: tx, y_nm: ty };
+            let to_bounds = mk_box(tx, ty, 450_000, 400_000);
+            pads.push(Pad3D {
+                id: tx.to_string(), net: net.into(), layer: 1, center: to_pt, bounds: to_bounds,
+            });
+            connections.push(RouteConnection {
+                id: net.into(), net: net.into(), from_layer: 1, to_layer: 1,
+                from_pt, to_pt, from_bounds, to_bounds, priority: 10,
+            });
+        }
+        Route3DRequest {
+            window, usable: window, grid_nm: 50_800, layers: vec![1, 2],
+            track_width_nm: 254_000, clearance_nm: 152_002,
+            via_hole_nm: 250_000, via_diameter_nm: 450_000, allow_vias: true,
+            obstacles: vec![], existing_lines: vec![], pads, connections, hints: vec![], map_spec: None,
+        }
+    }
+
+    #[test]
+    fn bottom_qfn_single_escape_survives_window_scaling() {
+        let mut req = bottom_qfn();
+        req.connections.truncate(1);
+        req.pads.retain(|p| p.center.y_nm == req.connections[0].from_pt.y_nm || p.net == "$2N45");
+        for half_width in [12_000_000, 22_000_000] {
+            req.window = mk_box(174_879_000, -86_000_000, half_width, 6_000_000);
+            let result = route_3d_materialized(&req).unwrap();
+            assert!(result.unresolved.is_empty(), "{half_width}: {:?}", result.unresolved);
+            assert!(!result.tracks.is_empty());
+        }
+    }
+
+    #[test]
+    fn qfn_escape_cannot_jump_across_a_foreign_keepout() {
+        let mut req = bottom_qfn();
+        req.connections.truncate(1);
+        req.obstacles.push(Obstacle3D {
+            layer: 0, net: String::new(), bounds: req.connections[0].from_bounds,
+        });
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.tracks.is_empty());
+        assert_eq!(result.unresolved.len(), 1);
+        assert!(result.unresolved[0].reason.contains("起点"));
+    }
+
+    #[test]
+    fn qfn_escape_preserves_real_foreign_pad_clearance() {
+        let mut req = bottom_qfn();
+        req.connections.truncate(1);
+        // Each adjacent pad starts ~0.36 mm from the centre. A 0.254 mm
+        // stroke with 0.25 mm pad clearance cannot fit even on the axis.
+        req.clearance_nm = 250_000;
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.tracks.is_empty());
+        assert_eq!(result.unresolved.len(), 1);
+    }
+
+    #[test]
+    fn qfn_adjacent_columns_four_steps_apart_still_clear() {
+        // 4 * 101600 = 406400 nm, just over the required 406002 nm.
+        let mut req = bottom_qfn();
+        let shift = |b: &mut BoundsNm| {
+            b.min_x_nm -= 34_000;
+            b.max_x_nm -= 34_000;
+        };
+        for p in &mut req.pads {
+            p.center.x_nm -= 34_000;
+            shift(&mut p.bounds);
+        }
+        for c in &mut req.connections {
+            c.from_pt.x_nm -= 34_000;
+            c.to_pt.x_nm -= 34_000;
+            shift(&mut c.from_bounds);
+            shift(&mut c.to_bounds);
+        }
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.unresolved.is_empty(), "{:?}", result.unresolved);
+    }
+
+    #[test]
+    fn bottom_qfn_four_adjacent_fanouts_reach_exact_pad_centers() {
+        let req = bottom_qfn();
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.unresolved.is_empty(), "{:?}", result.unresolved);
+        assert!(result.vias.is_empty());
+        for c in &req.connections {
+            let mut end = c.from_pt;
+            for t in result.tracks.iter().filter(|t| t.conn_id == c.id) {
+                assert_eq!(t.a, end);
+                assert_eq!(t.width_nm, req.track_width_nm);
+                end = t.b;
+            }
+            assert_eq!(end, c.to_pt);
+        }
     }
 
     #[test]

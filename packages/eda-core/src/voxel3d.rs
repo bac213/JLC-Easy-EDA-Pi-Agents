@@ -148,10 +148,19 @@ impl VoxelGrid3D {
         let min_y = bounds.min_y_nm - inflate_nm;
         let max_y = bounds.max_y_nm + inflate_nm;
 
-        let x0 = (min_x - self.origin_x_nm).div_euclid(self.grid_nm);
-        let x1 = (max_x - self.origin_x_nm + self.grid_nm - 1).div_euclid(self.grid_nm);
-        let y0 = (min_y - self.origin_y_nm).div_euclid(self.grid_nm);
-        let y1 = (max_y - self.origin_y_nm + self.grid_nm - 1).div_euclid(self.grid_nm);
+        // A pad halo is already inflated by the trace radius and clearance.
+        // Test grid *centres* against it: rounding both edges out by another
+        // cell can close the only legal column between fine-pitch neighbours.
+        // A* checks both orthogonal neighbours before stepping diagonally.
+        let (lower, upper) = if flags & FLAG_PAD != 0 {
+            (self.grid_nm - 1, 0)
+        } else {
+            (0, self.grid_nm - 1)
+        };
+        let x0 = (min_x - self.origin_x_nm + lower).div_euclid(self.grid_nm);
+        let x1 = (max_x - self.origin_x_nm + upper).div_euclid(self.grid_nm);
+        let y0 = (min_y - self.origin_y_nm + lower).div_euclid(self.grid_nm);
+        let y1 = (max_y - self.origin_y_nm + upper).div_euclid(self.grid_nm);
 
         if x1 < 0 || y1 < 0 || x0 >= self.width as i64 || y0 >= self.height as i64 {
             return;
@@ -183,33 +192,6 @@ impl VoxelGrid3D {
         }
     }
 
-    /// Restore a pad's exact un-inflated copper interior after clearance halos are rasterized,
-    /// ensuring fine-pitch QFN/LQFP pads are never sealed off to `FLAG_SOLID` by adjacent pads.
-    pub fn restore_pad_interior(&mut self, z: usize, bounds: BoundsNm, net_id: u16) {
-        if z >= self.layers.len() || net_id == 0 {
-            return;
-        }
-        let x0 = (bounds.min_x_nm - self.origin_x_nm).div_euclid(self.grid_nm);
-        let x1 = (bounds.max_x_nm - self.origin_x_nm).div_euclid(self.grid_nm);
-        let y0 = (bounds.min_y_nm - self.origin_y_nm).div_euclid(self.grid_nm);
-        let y1 = (bounds.max_y_nm - self.origin_y_nm).div_euclid(self.grid_nm);
-        if x1 < 0 || y1 < 0 || x0 >= self.width as i64 || y0 >= self.height as i64 {
-            return;
-        }
-        let gx0 = x0.max(0) as usize;
-        let gx1 = x1.min((self.width - 1) as i64) as usize;
-        let gy0 = y0.max(0) as usize;
-        let gy1 = y1.min((self.height - 1) as i64) as usize;
-        let clean_net = net_id & NET_MASK;
-        for gy in gy0..=gy1 {
-            let row = (z * self.height + gy) * self.width;
-            for gx in gx0..=gx1 {
-                self.base_cells[row + gx] = FLAG_PAD | clean_net;
-            }
-        }
-    }
-
-    /// Rasterize a rectangle across ALL signal layers (e.g. through-hole pad / via / board keepout).
     pub fn rasterize_base_rect_all_layers(
         &mut self,
         bounds: BoundsNm,
@@ -335,7 +317,7 @@ impl VoxelGrid3D {
         let dyn_val = self.dyn_cells[idx];
         if dyn_val != 0 {
             let dyn_owner = dyn_val & NET_MASK;
-            if dyn_owner != 0 && dyn_owner != clean_net {
+            if dyn_owner != clean_net || self.present_occ[idx] > 1 {
                 return if allow_soft_conflict {
                     CellStatus::SoftConflict {
                         congestion: self.congestion[idx],
@@ -392,7 +374,7 @@ impl VoxelGrid3D {
                     let dyn_val = self.dyn_cells[idx];
                     if dyn_val != 0 {
                         let dyn_owner = dyn_val & NET_MASK;
-                        if dyn_owner != 0 && dyn_owner != clean_net {
+                        if dyn_owner != clean_net || self.present_occ[idx] > 1 {
                             if !allow_soft_conflict {
                                 return None;
                             }
@@ -417,13 +399,16 @@ impl VoxelGrid3D {
         z: usize,
         gx: usize,
         gy: usize,
-        radius_cells: usize,
+        spacing_nm: i64,
         flags: u16,
         net_id: u16,
         touched: &mut Vec<usize>,
     ) {
-        let r = radius_cells as isize;
-        let r_sq = r * r;
+        // Compare in metric units, not against a rounded-up radius in cells.
+        // Legal parallel tracks can be only a fraction of a cell above the limit.
+        let r = (spacing_nm / self.grid_nm) as isize;
+        let step_sq = i128::from(self.grid_nm).pow(2);
+        let spacing_sq = i128::from(spacing_nm).pow(2);
         let clean_net = net_id & NET_MASK;
         for dy in -r..=r {
             let cy = gy as isize + dy;
@@ -431,7 +416,7 @@ impl VoxelGrid3D {
                 continue;
             }
             for dx in -r..=r {
-                if dx * dx + dy * dy > r_sq {
+                if ((dx * dx + dy * dy) as i128) * step_sq >= spacing_sq {
                     continue;
                 }
                 let cx = gx as isize + dx;

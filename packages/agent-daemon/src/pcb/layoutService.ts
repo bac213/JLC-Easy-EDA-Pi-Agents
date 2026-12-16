@@ -265,13 +265,12 @@ export function createPcbLayout(
     const advice=advisor && batch && (batch.request.groups.length || batch.request.ports.length)
       ? await askAdvisor(advisor,withPinNames(batch.request,scene,schematic)) : undefined;
     requireState(previews.get(session)===generation && expires>Date.now(),'预览已过期或已有更新的请求');
-    const pair=batch?.finish(advice);
+    let pair=batch?.finish(advice);
     const brief = resolveBrief?.(scene) ?? null;
     const constraints = resolveConstraints?.(scene) ?? null;
     let effectiveMode: LayoutMode = 'compact';
     let relaxedMetrics: { crossings: number; blockedExits: number; crowdedPairs: number; totalWireMm: number; durationMs: number } | undefined;
     let plan = pair?.best ?? planPeripherals(scene);
-    let review = drawing(scene, plan, pair);
     if (compare && requestedMode === 'relaxed' && pair) {
       const relaxed = await buildRelaxedProposal(scene, toggled, constraints, {
         best: pair.best,
@@ -282,15 +281,13 @@ export function createPcbLayout(
         plan = relaxed.plan;
         effectiveMode = 'relaxed';
         relaxedMetrics = relaxed.metrics;
-        const relaxedGuides = inspectEdit(scene, plan, pair.priorities, pair.feeds);
-        // Preserve verified differential pair channels & bridge reservations from shared topology layer
-        const mergedGuides =
-          relaxed.channels.length && !relaxedGuides.channels.length
-            ? { ...relaxedGuides, channels: relaxed.channels }
-            : relaxedGuides;
-        review = drawing(scene, plan, mergedGuides);
+        // Cache the same verified poses and guides for review, copper, edits
+        // and undo. The compact solver's relief belongs to its own baseline.
+        const guides = inspectEdit(scene, plan, pair.priorities, pair.feeds);
+        pair = { ...pair, ...guides, best: plan, relief: undefined };
       }
     }
+    const review = drawing(scene, plan, pair);
     const translation = pair && pair.best !== pair.base ? pair.base : undefined;
     const before=pair?.relief?.before;
     const scope = pair?.scope;

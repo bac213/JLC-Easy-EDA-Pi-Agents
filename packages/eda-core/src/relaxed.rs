@@ -310,6 +310,24 @@ fn build_chain_meta(req: &RelaxedRequest) -> (Vec<ChainInfo>, Vec<Option<MemberC
         });
     }
 
+    // Split multiple banks on an edge about their feed pins. The pair
+    // corridor between them need not be centred on the package.
+    for side in [Side::Top, Side::Bottom, Side::Left, Side::Right] {
+        let on_edge = |ch: &ChainInfo| ch.side == side && ch.members.len() >= 3;
+        let target = |ch: &ChainInfo| tan_coord(req.parts[ch.members[0]].target, side);
+        let mut pins = chains.iter().filter(|ch| on_edge(ch)).map(target);
+        let Some(first) = pins.next() else { continue };
+        let (lo, hi) = pins.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        if lo == hi {
+            continue;
+        }
+        for ch in chains.iter_mut().filter(|ch| on_edge(ch)) {
+            ch.wing_dir = if target(ch) <= (lo + hi) / 2 { -1 } else { 1 };
+            for &idx in &ch.members {
+                member_chain[idx].as_mut().unwrap().wing_dir = ch.wing_dir;
+            }
+        }
+    }
     (chains, member_chain)
 }
 
@@ -1167,8 +1185,10 @@ fn seed_inline_wing_chain(
                 Side::Left | Side::Bottom => edge0 - row_shift * 300_000,
                 Side::Right | Side::Top => edge0 + row_shift * 300_000,
             };
-            // Try gentle initial tangential nudges outward in `wing_dir` if the first HF cap hits a neighbor/bridge
-            for nudge_k in 0..6i64 {
+            // A wide bridge can require more than 1.25 mm of lateral
+            // displacement. Try the nearest legal whole bank before splitting.
+            let max_shift = req.max_reach_nm.min(tan_span(req.anchor, side) / 2);
+            for nudge_k in 0..=(max_shift / grid).min(128) {
                 let mut trial: Vec<(usize, PlacedState)> = Vec::with_capacity(m);
                 let mut bus_norm: Option<i64> = None;
                 let mut prev_outer_tan: Option<i64> = None;
@@ -1193,7 +1213,7 @@ fn seed_inline_wing_chain(
                         let pin_tan_off = tan_coord(rot_pin, side) - tan_center(rot_box, side);
 
                         let desired_tan_c = if pos == 0 {
-                            tan_coord(part.target, side) - pin_tan_off + wing_dir * nudge_k * 250_000
+                            tan_coord(part.target, side) - pin_tan_off + wing_dir * nudge_k * grid
                         } else {
                             let edge_t = prev_outer_tan.unwrap();
                             edge_t + wing_dir * (chan_gap + span_t / 2)
@@ -2567,5 +2587,28 @@ mod tests {
             "right wing must flow strictly inline C88 < C86 < C87 < R31, got {:?}",
             (p_c88.x_nm, p_c86.x_nm, p_c87.x_nm, p_r31.x_nm)
         );
+
+        // Both supply pins can lie to the left of the IC midpoint, with
+        // the reserved differential bridge between them (CODER.3 / .6).
+        let mut offset = req;
+        offset.obstacles[0].min_x_nm = -2_517_000;
+        offset.obstacles[0].max_x_nm = 517_000;
+        for p in &mut offset.parts {
+            if p.target.y_nm < 0 {
+                p.target.x_nm = if p.target.x_nm < 0 { -1_750_000 } else { -250_000 };
+            }
+        }
+        let (chains, membership) = build_chain_meta(&offset);
+        let (_, partners) = build_pair_indices(&offset);
+        let seeded = seed_structured_rows(&offset, &partners, &chains, &membership);
+        for (chain, direction) in chains[2..].iter().zip([-1, 1]) {
+            assert_eq!(chain.wing_dir, direction);
+            for pair in chain.members.windows(2) {
+                let (a, b) = (seeded[pair[0]], seeded[pair[1]]);
+                assert!(a.placed && b.placed);
+                assert!((b.pin.x_nm - a.pin.x_nm) * direction > 0);
+                assert!((b.pin.y_nm - a.pin.y_nm).abs() <= 400_000);
+            }
+        }
     }
 }

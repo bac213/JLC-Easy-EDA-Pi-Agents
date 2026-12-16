@@ -1,7 +1,7 @@
 import type { PcbConstraints } from '@eda-pi/protocol';
 import { placementBox } from './assembly.js';
-import { channelBounds, pairedBranches, planPairs, type PairChannel } from './pairedPlacement.js';
-import { placementPolicy, type Proposal, type ProposedMove } from './peripheralPolicy.js';
+import { pairedBranches, reserveRelaxedPairs, type PairChannel } from './pairedPlacement.js';
+import { placementPolicy, type Proposal } from './peripheralPolicy.js';
 import { peripheralScope } from './peripheralScope.js';
 import { anchorExit } from './placementQuality.js';
 import { canTurn, canTurnCap, pose } from './pose.js';
@@ -75,84 +75,37 @@ export async function buildRelaxedProposal(
   }
 
   // 1. Preserve verified differential pair channels & bridge capacitor reservations (`R13/R14`, `R22/R21`)
-  let activeChannels: PairChannel[] = [];
-  const lockedPairMoves = new Map<string, ProposedMove>();
-  const lockedPairObstacles = [] as Array<Body['bounds']>;
-  const lockedPairExitPins: RelaxedExitPinInput[] = [];
-
-  if (topologySeed?.channels?.length) {
-    activeChannels = topologySeed.channels;
-    const pairedRefSet = new Set(activeChannels.flatMap((c) => c.lanes.map((l) => l.ref.toUpperCase())));
-    for (const m of topologySeed.best.moves) {
-      if (pairedRefSet.has(m.ref.toUpperCase())) {
-        lockedPairMoves.set(m.id, m);
-      }
-    }
-  } else {
-    // Standalone call (e.g. unit test without compact baseline): detect pairs directly via `planPairs`
-    const activeMembers = active.map(({ body, pin }) => ({ id: body.id, ref: body.ref, net: pin.net }));
-    if (pairedBranches(byNet, bodies, activeMembers, anchor).length > 0) {
-      const dummySeed: Proposal = {
-        anchor: anchor.id,
-        moves: active.map(({ body, pin, target }) => ({
-          id: body.id,
-          ref: body.ref,
-          net: pin.net,
-          pin: pin.number,
-          target: target.number,
-          dxNm: 0,
-          dyNm: 0,
-        })),
-        skipped: [],
-      };
-      try {
-        const paired = planPairs(scene, dummySeed, toggled, byNet, 8);
-        if (paired.channels.length) {
-          activeChannels = paired.channels;
-          const pairedRefSet = new Set(activeChannels.flatMap((c) => c.lanes.map((l) => l.ref.toUpperCase())));
-          for (const m of paired.best.moves) {
-            if (pairedRefSet.has(m.ref.toUpperCase())) {
-              lockedPairMoves.set(m.id, m);
-            }
-          }
-        }
-      } catch {
-        /* fall back to unconstrained pair solving if planPairs cannot fit */
-      }
-    }
-  }
-
-  // Materialize locked differential pair bodies, bridge reservations, lane corridors, and outward exit rays
-  if (lockedPairMoves.size > 0) {
-    for (const ch of activeChannels) {
-      lockedPairObstacles.push(...channelBounds(ch));
-    }
-    for (const [id, m] of lockedPairMoves.entries()) {
-      const rawBody = bodies.get(id);
-      if (!rawBody) continue;
-      const posed = pose(rawBody, m);
-      lockedPairObstacles.push(placementBox(scene, posed));
-      // Protect the outward signal exit from each differential resistor's far pad (e.g. $1N145/$1N146)
-      const targetPin = anchor.pins.find((p) => p.number === m.target && p.net === m.net);
-      const outerPin = posed.pins.find((p) => p.number !== m.pin);
-      if (targetPin && outerPin) {
-        const { x, y } = anchorExit(targetPin, anchor.bounds);
-        const side = exitDirToSide(x, y);
-        lockedPairExitPins.push({ xNm: outerPin.xNm, yNm: outerPin.yNm, side });
-        // Also block a clean straight 3.5 mm exit corridor outward beyond the differential resistor
-        const halfW = 350_000;
-        const reach = 3_500_000;
-        const exitCorr =
-          side === 'left'
-            ? { minXNm: posed.bounds.minXNm - reach, maxXNm: posed.bounds.minXNm, minYNm: outerPin.yNm - halfW, maxYNm: outerPin.yNm + halfW }
-            : side === 'right'
-              ? { minXNm: posed.bounds.maxXNm, maxXNm: posed.bounds.maxXNm + reach, minYNm: outerPin.yNm - halfW, maxYNm: outerPin.yNm + halfW }
-              : side === 'bottom'
-                ? { minXNm: outerPin.xNm - halfW, maxXNm: outerPin.xNm + halfW, minYNm: posed.bounds.minYNm - reach, maxYNm: posed.bounds.minYNm }
-                : { minXNm: outerPin.xNm - halfW, maxXNm: outerPin.xNm + halfW, minYNm: posed.bounds.maxYNm, maxYNm: posed.bounds.maxYNm + reach };
-        lockedPairObstacles.push(exitCorr);
-      }
-    }
+  const preferredRefs = new Set(topologySeed?.channels.flatMap(c => c.lanes.map(l => l.ref)));
+  const { moves: lockedPairMoves, channels: activeChannels, reserved: lockedPairObstacles } =
+    reserveRelaxedPairs(
+      scene,
+      anchor,
+      active.map(({ body, pin, target }) => ({
+        id: body.id, ref: body.ref, net: pin.net, pin: pin.number, target: target.number,
+        dxNm: 0, dyNm: 0,
+      })),
+      topologySeed?.best.moves.filter(m => preferredRefs.has(m.ref)) ?? [],
+    );
+  // Rust exitPins are projected from the anchor edge. A resistor output
+  // starts farther out and may turn a corner, so reserve its actual corridor.
+  for (const [id, m] of lockedPairMoves) {
+    const posed = pose(bodies.get(id)!, m);
+    const envelope = placementBox(scene, posed);
+    if (envelope !== posed.bounds) lockedPairObstacles.push(envelope);
+    const input = posed.pins.find(p => p.number === m.pin)!;
+    const output = posed.pins.find(p => p.number !== m.pin)!;
+    const dx = Math.sign(output.xNm - input.xNm);
+    const dy = Math.sign(output.yNm - input.yNm);
+    const x = dx < 0 ? posed.bounds.minXNm : dx > 0 ? posed.bounds.maxXNm : output.xNm;
+    const y = dy < 0 ? posed.bounds.minYNm : dy > 0 ? posed.bounds.maxYNm : output.yNm;
+    const halfWidth = 350_000;
+    const reach = 3_500_000;
+    lockedPairObstacles.push({
+      minXNm: x + (dx < 0 ? -reach : 0) - Math.abs(dy) * halfWidth,
+      maxXNm: x + (dx > 0 ? reach : 0) + Math.abs(dy) * halfWidth,
+      minYNm: y + (dy < 0 ? -reach : 0) - Math.abs(dx) * halfWidth,
+      maxYNm: y + (dy > 0 ? reach : 0) + Math.abs(dx) * halfWidth,
+    });
   }
 
   const remainingActive = active.filter((a) => !lockedPairMoves.has(a.body.id));
@@ -186,7 +139,7 @@ export async function buildRelaxedProposal(
       .filter((e) => e.ref.toUpperCase() === anchor.ref.toUpperCase())
       .map((e) => e.pin),
   );
-  const exitPins: RelaxedExitPinInput[] = [...lockedPairExitPins];
+  const exitPins: RelaxedExitPinInput[] = [];
   for (const pin of anchor.pins) {
     if (!pin.net) continue;
     const isProtected = protectedExitPinSet.has(pin.number);

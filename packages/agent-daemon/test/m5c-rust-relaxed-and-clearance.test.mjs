@@ -220,10 +220,19 @@ test('M3: Rust relaxed layout engine solves, preserves mode across toggle, toggl
   assert.ok(c1Move && c2Move);
   assert.ok(c1Move.mm <= c2Move.mm + 0.2, `expected small C1 (${c1Move.mm}mm) <= bulk C2 (${c2Move.mm}mm)`);
 
+  // Both ticket reuse and undo must recover the same relaxed guides and poses.
+  assert.deepEqual(service.getTicketContext(relaxed.ticket).review, relaxed.review);
+  const edit = await service({
+    action: 'adjust', stage: true, ticket: relaxed.ticket,
+    edit: { kind: 'move', ref: 'C2', rightMm: 1, upMm: 0 },
+  });
+  const undo = await service({ action: 'adjust', stage: true, ticket: edit.ticket, edit: { kind: 'undo' } });
+  assert.deepEqual(undo.review, relaxed.review);
+
   // Instant switch to compact on existing snapshot (no recapture!)
   const compact = await service({
     action: 'setLayoutMode',
-    ticket: relaxed.ticket,
+    ticket: undo.ticket,
     layoutMode: 'compact',
   });
   assert.equal(compact.layoutMode, 'compact');
@@ -358,6 +367,86 @@ test('M3+: Rust relaxed layout rotates MLCC canTurnCap vertical on bottom edge, 
     assert.ok(m, `move present for ${ref}`);
     assert.ok(m.turn === 90 || m.turn === 270, `expected ${ref} rotated vertical, got turn=${m.turn}`);
   }
+});
+
+test('relaxed reserves the off-centre QFN pair and bridge before placing capacitor banks', async () => {
+  const { drawing } = await use('layoutService');
+  const { inspectEdit } = await use('placementEdit');
+  const { previewCopperMaterialized } = await use('copperPreview3D');
+  const { peripheralScope } = await use('peripheralScope');
+  const box = (x, y, w, h) => ({ minXNm: x - w, maxXNm: x + w, minYNm: y - h, maxYNm: y + h });
+  const pad = (ref, number, net, xNm, yNm, w, h) => ({
+    id: ref + '.' + number, number: String(number), layer: 1, net, xNm, yNm, bounds: box(xNm, yNm, w, h),
+  });
+  const body = (ref, xNm, bounds, pins) => ({
+    ref, id: ref, name: ref[0], layer: 1, xNm, yNm: 0, rotation: 0, addIntoBom: true, fixed: false,
+    bounds, frame: bounds, pins,
+  });
+  const anchor = body('CODER', 0, box(0, 0, 3_780_000, 4_190_000),
+    ['AGND', '$2N45', 'ADC_Q-', 'ADC_Q+', '$2N43', 'AGND'].map((net, i) =>
+      pad('CODER', i + 2, net, -2_250_000 + i * 500_000, -3_427_476, 140_005, 349_999)));
+  const parts = [anchor];
+  function add(ref, a, b, halfWidth = 837_000) {
+    const x = 35_000_000 + parts.length * 5_000_000;
+    parts.push(body(ref, x, box(x, 0, 1_517_000, halfWidth), [
+      pad(ref, 1, a, x - 700_000, 0, 400_000, 450_000),
+      pad(ref, 2, b, x + 700_000, 0, 400_000, 450_000),
+    ]));
+  }
+  add('R22', 'OUT-', 'ADC_Q-', 737_000);
+  add('R21', 'OUT+', 'ADC_Q+', 737_000);
+  add('C29', 'ADC_Q-', 'ADC_Q+');
+  add('C30', 'OUT-', 'TAIL-');
+  add('C28', 'OUT+', 'TAIL+');
+  for (const [head, first, last, net] of [['C85', 'C83', 'C84', '$2N45'], ['C88', 'C86', 'C87', '$2N43']]) {
+    add(head, net, 'AGND');
+    add(first, net, 'AGND', 1_250_000);
+    add(last, net, 'AGND', 1_250_000);
+  }
+  const scene = {
+    selected: ['CODER'], parts, board: box(0, 0, 30_000_000, 30_000_000), obstacles: [],
+    assembly: [{ ref: 'CODER', edges: [1, 1, 1, 1] }],
+  };
+  const toggled = peripheralScope(scene, []).scope.links.filter(l => !l.active).map(l => l.ref);
+  const built = await buildRelaxedProposal(scene, toggled);
+  assert.equal(built.plan.moves.length, 8);
+  const guides = inspectEdit(scene, built.plan, [], []);
+  assert.deepEqual(guides.unresolved, []);
+  assert.equal(guides.channels[0].bridge.ref, 'C29');
+  assert.deepEqual(built.channels, guides.channels);
+  const view = drawing(scene, built.plan, guides);
+  for (const [ref, net] of [['R22', 'ADC_Q-'], ['R21', 'ADC_Q+']]) {
+    const move = view.moves.find(m => m.ref === ref);
+    const local = view.routes.find(r => r.kind === 'local' && r.ref === ref);
+    assert.equal(local.reason, undefined);
+    assert.deepEqual(local.points.at(-1), { xNm: move.x, yNm: move.y });
+    assert.ok(!view.routes.some(r => r.kind === 'exit' && r.net === net));
+    assert.ok(view.routes.some(r => r.kind === 'exit' && r.ref === ref && !r.reason));
+  }
+  const evidence = {
+    pads: parts.flatMap(b => b.pins.map(p => p.id)), lines: [], nets: anchor.pins.map(p => p.net),
+    rules: { width: 254000, minWidth: 100000, maxWidth: 500000, pad: 152002, track: 101999, edge: 299720, other: 152002 },
+  };
+  const copper = await previewCopperMaterialized(scene, built.plan, view, evidence);
+  assert.equal(copper.engine, 'rust-3d');
+  assert.deepEqual(copper.segments.filter(s => s.status === 'unsupported'), []);
+  for (const [from, to] of [['3', 'C85'], ['4', 'R22'], ['5', 'R21'], ['6', 'C88']]) {
+    const segment = copper.segments.find(s => s.fromRef === 'CODER' && s.fromPin === from && s.toRef === to);
+    const m = view.moves.find(m => m.ref === to);
+    assert.deepEqual(segment.points[0], { xNm: m.tx, yNm: m.ty });
+    assert.deepEqual(segment.points.at(-1), { xNm: m.x, yNm: m.y });
+  }
+  for (const [a, b] of [['C85', 'C83'], ['C88', 'C86']]) {
+    assert.ok(copper.segments.some(s => s.fromRef === a && s.toRef === b));
+  }
+  const restricted = await previewCopperMaterialized(scene, built.plan, view, {
+    ...evidence, nets: evidence.nets.filter(n => n !== 'ADC_Q-'), pads: evidence.pads.filter(p => p !== 'R21.2'),
+  });
+  const adc = restricted.segments.filter(s => s.net.startsWith('ADC_Q'));
+  assert.equal(adc.length, 2);
+  assert.ok(adc.every(s => s.status === 'unsupported'));
+  assert.match(adc.find(s => s.toRef === 'R22').reason, /差分/);
+  assert.match(adc.find(s => s.toRef === 'R21').reason, /焊盘/);
 });
 
 test('eda_netlist_query falls back seamlessly to live PCB components & PCB JSON netlist on PCB tab', async () => {

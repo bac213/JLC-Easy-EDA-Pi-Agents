@@ -191,6 +191,34 @@ function templates(pair:Pair<ProposedMove>,anchor:Body,scene:Scene,fixed:BoundsN
   return trials.sort((p,q)=>p.cost-q.cost);
 }
 
+// Relaxed placement starts with an empty neighbourhood. Reserve complete
+// templates before packing the other parts. Their staging poses are not a
+// compact placement and cannot be scored or refitted by planPairs.
+export function reserveRelaxedPairs(scene:Scene, anchor:Body, members:ProposedMove[],
+    preferred:ProposedMove[]) {
+  const bodies=new Map(scene.parts.map(c=>[c.id,c]));
+  const groups=pairedBranches(nonDnpContacts(scene.parts),bodies,members,anchor);
+  const prior=new Map(preferred.map(m=>[m.id,m]));
+  const fixed=[...scene.parts.filter(c=>c!==anchor),...scene.obstacles]
+    .map(c=>c.bounds).filter(r=>!clear(scene.board,r,GAP));
+  const moves=new Map<string,ProposedMove>(), channels:PairChannel[]=[], reserved:BoundsNm[]=[];
+  // Preserve already verified templates before allocating missing pairs.
+  const seeded=(g:typeof groups[number])=>g.legs.every(l=>prior.has(l.body.id));
+  groups.sort((a,b)=>Number(seeded(b))-Number(seeded(a)));
+  for(const group of groups) {
+    const choices=templates(group,anchor,scene,[...fixed,...reserved]);
+    const trial=choices.find(t=>t.moves.every(m=>{
+      const old=prior.get(m.id);
+      return old && m.dxNm===old.dxNm && m.dyNm===old.dyNm && m.turn===old.turn;
+    }))??choices[0];
+    if(!trial) continue;
+    for(const m of trial.moves) moves.set(m.id,m);
+    channels.push(trial.channel);
+    reserved.push(...trial.reserved);
+  }
+  return {moves,channels,reserved};
+}
+
 // A wide capacitor may fit on its own side but have its connected pad
 // facing away from the chip. Retry that side once with just this pad reversed.
 function retryCap(scene:Scene,problem:PlacementProblem,solve:typeof solvePeripherals,oriented:Body[],
