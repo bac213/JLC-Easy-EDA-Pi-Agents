@@ -393,6 +393,13 @@ export interface CoarseViaPocketOutput {
   yNm: number;
 }
 
+export interface CoarseTraceLegendOutput {
+  symbol: string;
+  net: string;
+  source: 'proposed' | 'existing';
+  layers: number[];
+}
+
 export interface CoarseVoxelMapOutput {
   originXNm: number;
   originYNm: number;
@@ -401,6 +408,7 @@ export interface CoarseVoxelMapOutput {
   cols: number;
   rows: number;
   legend: CoarseLegendEntryOutput[];
+  traceLegend: CoarseTraceLegendOutput[];
   viaPockets: CoarseViaPocketOutput[];
   layerGrids: Array<{ layerId: number; rows: string[] }>;
 }
@@ -538,6 +546,7 @@ function parseRoute3DFrame(lines: readonly string[], durationMs: number): Route3
     rows: number;
   } | null = null;
   const mapLegend: CoarseLegendEntryOutput[] = [];
+  const mapTraceLegend: CoarseTraceLegendOutput[] = [];
   const mapViaPockets: CoarseViaPocketOutput[] = [];
   const mapLayerGrids: Array<{ layerId: number; rows: string[] }> = [];
   let activeLayerGrid: { layerId: number; rows: string[] } | null = null;
@@ -590,6 +599,17 @@ function parseRoute3DFrame(lines: readonly string[], durationMs: number): Route3
         col1: Number(cols[6]),
         row1: Number(cols[7]),
       });
+    } else if (tag === 'MAP_TRACE' && cols.length >= 5) {
+      mapTraceLegend.push({
+        symbol: cols[1],
+        net: cols[2],
+        source: cols[3] === 'existing' ? 'existing' : 'proposed',
+        layers: cols[4]
+          .split(',')
+          .filter(Boolean)
+          .map(Number)
+          .filter(Number.isSafeInteger),
+      });
     } else if (tag === 'MAP_VIA' && cols.length >= 5) {
       mapViaPockets.push({
         col: Number(cols[1]),
@@ -608,6 +628,7 @@ function parseRoute3DFrame(lines: readonly string[], durationMs: number): Route3
     ? {
         ...mapMeta,
         legend: mapLegend,
+        traceLegend: mapTraceLegend,
         viaPockets: mapViaPockets,
         layerGrids: mapLayerGrids,
       }

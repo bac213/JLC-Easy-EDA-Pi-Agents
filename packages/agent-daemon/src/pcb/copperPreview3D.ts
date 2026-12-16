@@ -430,10 +430,11 @@ export async function previewCopperMaterialized(
     }
   }
 
-  // Optional coarse 3D semantic map part symbols (`@` for anchor, `A..Z` / `a..z` for movable parts)
+  // Optional coarse 3D semantic map part symbols (`@` for anchor, `A..Z`/`a..z` minus `o`/`v` for movable parts,
+  // keeping digits `1..9` strictly reserved for `$...` auto-nets and `o`/`v` for vias & via pockets).
   let mapSpec: { cellNm: number; parts: CoarsePartBoxInput[] } | undefined;
   if (options.withMap) {
-    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnpqrstuwxyz';
     const mapParts: CoarsePartBoxInput[] = [
       { symbol: '@', ref: anchor.ref, layer: anchor.layer, bounds: anchor.bounds },
     ];

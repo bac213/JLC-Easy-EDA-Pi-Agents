@@ -512,7 +512,7 @@ test('M5+: previewCopperMaterialized enforces RC power-filter daisy chain (CODER
   assert.ok(hops.includes('C83->C84'), `expected C83->C84, got ${hops.join(', ')}`);
   assert.ok(hops.includes('C84->R30'), `expected C84->R30, got ${hops.join(', ')}`);
 
-  // Verify coarse 3D character matrix + discrete LLM move & hint translation
+  // Verify coarse 3D character matrix + per-wire net symbols (`1` for `$2N45`, `+`/`-` + real names for `ADC_Q+`/`ADC_Q-`)
   assert.ok(res.coarseMap, 'coarse 3D voxel map exported');
   const llmPayload = formatVoxelMapForLlm(res.coarseMap, {
     proposedTracks: proposed.length,
@@ -520,11 +520,42 @@ test('M5+: previewCopperMaterialized enforces RC power-filter daisy chain (CODER
     unresolved: [],
     proposedNets: ['$2N45'],
     activeHintsCount: 0,
+    segments: res.segments,
+    vias: res.vias,
   });
   assert.equal(llmPayload.layers.length, 2);
   assert.ok(llmPayload.layers[0].ascii.includes('@'));
-  assert.ok(llmPayload.layers[0].ascii.includes('='));
+  assert.ok(llmPayload.layers[0].ascii.includes('1'), 'auto-net $2N45 uses digit 1 on the grid');
+  assert.ok(llmPayload.layers[0].ascii.includes('1=$2N45'), 'row suffix annotates 1=$2N45');
+  assert.ok(llmPayload.trace_legend.some((t) => t.symbol === '1' && t.net === '$2N45'));
+  assert.ok(llmPayload.routing_summary.tracks?.some((t) => t.net === '$2N45' && t.path_cells.length >= 2));
   assert.ok(llmPayload.legend.some((l) => l.ref === 'R30'));
+
+  // Verify named differential nets (`ADC_Q+`, `ADC_Q-`) use `+`/`-` symbols + real net names directly on the row & legend
+  const namedPayload = formatVoxelMapForLlm(
+    {
+      ...res.coarseMap,
+      traceLegend: [
+        { symbol: '+', net: 'ADC_Q+', source: 'proposed', layers: [1] },
+        { symbol: '-', net: 'ADC_Q-', source: 'proposed', layers: [1] },
+        { symbol: '1', net: '$2N45', source: 'proposed', layers: [1] },
+      ],
+      layerGrids: [{ layerId: 1, rows: ['..++--..11..'] }],
+    },
+    {
+      proposedTracks: 3,
+      proposedVias: 0,
+      unresolved: [],
+      proposedNets: ['ADC_Q+', 'ADC_Q-', '$2N45'],
+      activeHintsCount: 0,
+    },
+  );
+  assert.ok(namedPayload.layers[0].ascii.includes('+=ADC_Q+'));
+  assert.ok(namedPayload.layers[0].ascii.includes('-=ADC_Q-'));
+  assert.ok(namedPayload.layers[0].ascii.includes('1=$2N45'));
+  assert.equal(namedPayload.trace_legend[0].display_label, 'ADC_Q+');
+  assert.equal(namedPayload.trace_legend[1].display_label, 'ADC_Q-');
+  assert.equal(namedPayload.trace_legend[2].display_label, '1($2N45)');
 
   const edit = translateGridPartMoves(
     res.coarseMap,

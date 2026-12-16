@@ -1604,6 +1604,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           unresolved,
           proposedNets: [...new Set(proposed.map((s) => s.net))],
           activeHintsCount: pcbLayout.getTicketRouteHints(ticket).length,
+          segments: preview.segments,
+          vias: preview.vias,
         });
         sendJson(200, {
           ok: true,
@@ -1785,6 +1787,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               unresolved,
               proposedNets,
               activeHintsCount,
+              segments: afterPreview.segments,
+              vias: afterPreview.vias,
             })
           : null;
 

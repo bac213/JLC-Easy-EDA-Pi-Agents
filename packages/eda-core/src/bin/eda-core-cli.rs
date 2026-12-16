@@ -306,6 +306,22 @@ fn main() {
                                         leg.row1
                                     );
                                 }
+                                for tl in cmap.trace_legend {
+                                    let layers_csv = tl
+                                        .layers
+                                        .iter()
+                                        .map(|l| l.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    let _ = writeln!(
+                                        out,
+                                        "MAP_TRACE\t{}\t{}\t{}\t{}",
+                                        tl.symbol,
+                                        sanitize_field(&tl.net),
+                                        sanitize_field(&tl.source),
+                                        layers_csv
+                                    );
+                                }
                                 for vp in cmap.via_pockets {
                                     let _ = writeln!(
                                         out,

@@ -469,12 +469,18 @@ impl VoxelGrid3D {
     /// Project the fine 2-mil 3D voxel grid into a compact multi-layer coarse semantic
     /// ASCII matrix (default 0.50 mm/cell, row 0 = visual top / maxY, col 0 = left / minX)
     /// designed specifically for LLM spatial reasoning and discrete grid planning.
+    ///
+    /// Wire net visualization:
+    /// - Auto-generated nets starting with `$` (`$2N45`, `$2N30`, ...) get concise digits `'1'..='9'`.
+    /// - Real named nets (`ADC_Q+`, `ADC_Q-`, `L0_SCL`, `A3V3`, ...) get intuitive single-char
+    ///   markers (`+`, `-`, `~`, `*`, `%`, ...) paired with their exact real names in `trace_legend`.
     pub fn export_coarse_map(
         &self,
         requested_cell_nm: i64,
         parts: &[CoarsePartBox],
         unresolved_segments: &[(PointNm, PointNm)],
         via_clear_cells: usize,
+        net_names: &[String],
     ) -> CoarseVoxelMap {
         let max_coarse_dim = 44i64;
         let fine_span_x = (self.width as i64) * self.grid_nm;
@@ -568,6 +574,103 @@ impl VoxelGrid3D {
             }
         }
 
+        // Collect every net_id that actually has trace copper (`FLAG_TRACE`) on base or dyn grids,
+        // and assign each net a collision-free character symbol:
+        // - `$...` auto nets -> '1'..'9'
+        // - real named nets -> '+' / '-' for differential +/-, else '~','*','%','&',':',';','^','/','\\'
+        let max_nid = net_names.len();
+        let mut net_has_dyn = vec![false; max_nid];
+        let mut net_has_base = vec![false; max_nid];
+        let mut net_layer_mask = vec![0u32; max_nid];
+        for z in 0..self.layers.len() {
+            let z_bit = 1u32 << (z.min(31));
+            let layer_start = z * self.height * self.width;
+            let layer_end = layer_start + self.height * self.width;
+            for idx in layer_start..layer_end {
+                let d = self.dyn_cells[idx];
+                if (d & FLAG_TRACE) != 0 {
+                    let nid = (d & NET_MASK) as usize;
+                    if nid > 0 && nid < max_nid {
+                        net_has_dyn[nid] = true;
+                        net_layer_mask[nid] |= z_bit;
+                    }
+                }
+                let b = self.base_cells[idx];
+                if (b & FLAG_TRACE) != 0 {
+                    let nid = (b & NET_MASK) as usize;
+                    if nid > 0 && nid < max_nid {
+                        net_has_base[nid] = true;
+                        net_layer_mask[nid] |= z_bit;
+                    }
+                }
+            }
+        }
+
+        let mut active_trace_nids: Vec<usize> = (1..max_nid)
+            .filter(|&nid| net_has_dyn[nid] || net_has_base[nid])
+            .collect();
+        // Deterministic ordering: newly routed (`dyn`) first, then named nets before `$` auto nets, then alphabetical
+        active_trace_nids.sort_by(|&a, &b| {
+            net_has_dyn[b]
+                .cmp(&net_has_dyn[a])
+                .then_with(|| net_names[a].starts_with('$').cmp(&net_names[b].starts_with('$')))
+                .then_with(|| net_names[a].cmp(&net_names[b]))
+        });
+
+        let mut net_symbol = vec!['='; max_nid];
+        let mut used_named_syms: Vec<char> = Vec::new();
+        let named_pool: [char; 11] = ['~', '*', '%', '&', ':', ';', '^', '/', '\\', '+', '-'];
+        let mut next_digit: u8 = b'1';
+        let mut trace_legend: Vec<CoarseTraceLegendEntry> = Vec::with_capacity(active_trace_nids.len());
+
+        for &nid in &active_trace_nids {
+            let name = &net_names[nid];
+            let sym = if name.starts_with('$') {
+                if next_digit <= b'9' {
+                    let ch = next_digit as char;
+                    next_digit += 1;
+                    ch
+                } else {
+                    '='
+                }
+            } else {
+                let lower = name.to_ascii_lowercase();
+                let preferred = if name.ends_with('+') || lower.ends_with("_p") || lower.ends_with("dp") {
+                    Some('+')
+                } else if name.ends_with('-') || lower.ends_with("_n") || lower.ends_with("dn") {
+                    Some('-')
+                } else {
+                    None
+                };
+                if let Some(p) = preferred.filter(|ch| !used_named_syms.contains(ch)) {
+                    used_named_syms.push(p);
+                    p
+                } else if let Some(&free) = named_pool.iter().find(|ch| !used_named_syms.contains(ch)) {
+                    used_named_syms.push(free);
+                    free
+                } else {
+                    '='
+                }
+            };
+            net_symbol[nid] = sym;
+            let mut layer_ids = Vec::new();
+            for (z, &lid) in self.layers.iter().enumerate() {
+                if (net_layer_mask[nid] & (1u32 << z.min(31))) != 0 {
+                    layer_ids.push(lid);
+                }
+            }
+            trace_legend.push(CoarseTraceLegendEntry {
+                symbol: sym,
+                net: name.clone(),
+                source: if net_has_dyn[nid] {
+                    "proposed".to_string()
+                } else {
+                    "existing".to_string()
+                },
+                layers: layer_ids,
+            });
+        }
+
         let mut layer_grids: Vec<(i32, Vec<String>)> = Vec::with_capacity(self.layers.len());
         for (z, &layer_id) in self.layers.iter().enumerate() {
             let mut grid_rows = Vec::with_capacity(rows);
@@ -594,9 +697,11 @@ impl VoxelGrid3D {
                         }
                     }
 
-                    // 2. Scan fine 2-mil voxels inside this coarse cell
+                    // 2. Scan fine 2-mil voxels inside this coarse cell (tracking dominant trace net_id)
                     let mut has_via = false;
                     let mut has_trace = false;
+                    let mut dyn_trace_nid: usize = 0;
+                    let mut base_trace_nid: usize = 0;
                     let mut has_solid = false;
                     let mut has_free = false;
                     for gy in gy0..=gy1 {
@@ -608,8 +713,19 @@ impl VoxelGrid3D {
                             if ((b | d) & FLAG_VIA) != 0 {
                                 has_via = true;
                             }
-                            if ((b | d) & FLAG_TRACE) != 0 {
+                            if (d & FLAG_TRACE) != 0 {
                                 has_trace = true;
+                                let nid = (d & NET_MASK) as usize;
+                                if nid > 0 && dyn_trace_nid == 0 {
+                                    dyn_trace_nid = nid;
+                                }
+                            }
+                            if (b & FLAG_TRACE) != 0 {
+                                has_trace = true;
+                                let nid = (b & NET_MASK) as usize;
+                                if nid > 0 && base_trace_nid == 0 {
+                                    base_trace_nid = nid;
+                                }
                             }
                             if (b & FLAG_SOLID) != 0 {
                                 has_solid = true;
@@ -620,12 +736,19 @@ impl VoxelGrid3D {
                         }
                     }
 
+                    let trace_nid = if dyn_trace_nid != 0 { dyn_trace_nid } else { base_trace_nid };
+                    let trace_ch = if trace_nid > 0 && trace_nid < net_symbol.len() {
+                        net_symbol[trace_nid]
+                    } else {
+                        '='
+                    };
+
                     let ch = if has_via {
                         'o'
                     } else if let Some(sym) = part_sym {
                         sym
                     } else if has_trace {
-                        '='
+                        trace_ch
                     } else if alert_cells[r * cols + c] && z == 0 {
                         '!'
                     } else if has_solid && !has_free {
@@ -652,10 +775,19 @@ impl VoxelGrid3D {
             cols,
             rows,
             legend,
+            trace_legend,
             via_pockets,
             layer_grids,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoarseTraceLegendEntry {
+    pub symbol: char,
+    pub net: String,
+    pub source: String,
+    pub layers: Vec<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -694,6 +826,7 @@ pub struct CoarseVoxelMap {
     pub cols: usize,
     pub rows: usize,
     pub legend: Vec<CoarseLegendEntry>,
+    pub trace_legend: Vec<CoarseTraceLegendEntry>,
     pub via_pockets: Vec<CoarseViaPocket>,
     pub layer_grids: Vec<(i32, Vec<String>)>,
 }

@@ -1064,7 +1064,20 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
     }
 
     let coarse_map = req.map_spec.as_ref().map(|spec| {
-        grid.export_coarse_map(spec.cell_nm, &spec.parts, &unresolved_segs, via_clear_cells)
+        let max_nid = net_ids.values().copied().max().unwrap_or(0) as usize;
+        let mut net_names = vec![String::new(); max_nid + 1];
+        for (name, &nid) in &net_ids {
+            if (nid as usize) < net_names.len() {
+                net_names[nid as usize] = name.clone();
+            }
+        }
+        grid.export_coarse_map(
+            spec.cell_nm,
+            &spec.parts,
+            &unresolved_segs,
+            via_clear_cells,
+            &net_names,
+        )
     });
 
     Ok(Route3DResult {
@@ -1295,7 +1308,9 @@ mod tests {
         assert_eq!(cmap.layer_grids.len(), 2);
         assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('@')));
         assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('A')));
-        assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('=')));
+        // Auto-generated net `$2N30` gets concise digit '1' in the 3D matrix + trace_legend
+        assert!(cmap.trace_legend.iter().any(|t| t.net == "$2N30" && t.symbol == '1'));
+        assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('1')));
         assert!(!cmap.via_pockets.is_empty(), "should report all-layer clear via pockets");
     }
 }
