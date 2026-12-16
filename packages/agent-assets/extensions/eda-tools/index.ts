@@ -2565,6 +2565,117 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
 
     pi.registerTool({
+      name: "eda_pcb_voxel_map",
+      label: "3D 体素语义字符矩阵查看（多铜层）",
+      description:
+        "由 Rust 2-mil 三维体素网格实时降采样导出 0.5mm 宏观多铜层（L1 Top / L2 Bottom / Inner）ASCII 字符矩阵、器件符号坐标对照表、未连通线路告警 (!) 与全层可打孔空位 (v)。比连续毫米浮点坐标更直观，方便规划器件挪格、走线走廊与过孔换层。严格只读，不写板。",
+      parameters: Type.Object({
+        ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
+        proposal_id: Type.Optional(
+          Type.String({ description: "可选：查看指定多步精修 proposal_id 对应的 3D 体素字符矩阵" }),
+        ),
+        cell_mm: Type.Optional(
+          Type.Number({ description: "宏观格大小（毫米），默认 0.50（范围 0.25~2.0）" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/eda/pcb/voxel-map",
+          {
+            ticket: params.ticket,
+            proposal_id: params.proposal_id,
+            cell_mm: params.cell_mm,
+          },
+          35000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_voxel_plan",
+      label: "3D 网格摆件微调与布线走廊/过孔规划",
+      description:
+        "与 eda_pcb_voxel_map 三维字符矩阵直接联动的离散规划工具：1) 按矩阵格点 (col/row 或 dcol/drow) 挪动/旋转外围器件（无需手算浮点毫米，支持非华容道中间重叠再消碰）；2) 直接在三维数组上为指定网络涂走线走廊 (corridor)、指定过孔换层点 (via) 或局部禁布区 (keepout)，Rust 2-mil 路由器立即重算铜线与过孔并回传更新后的三维字符矩阵，同时把走廊规划持久化到当前工作台票据供人工审阅落板。",
+      parameters: Type.Object({
+        ticket: Type.String({ description: "来自 eda_pcb_inspect_selection 的有效票据" }),
+        proposal_id: Type.Optional(
+          Type.String({ description: "可选：在上一步 proposal_id 基础上继续叠加网格摆件与布线调整" }),
+        ),
+        part_moves: Type.Optional(
+          Type.Array(
+            Type.Object({
+              ref: Type.String({ description: "外围器件位号，例如 C85 / R30" }),
+              col: Type.Optional(Type.Number({ description: "目标列格号（与 row 配合做绝对定位）" })),
+              row: Type.Optional(Type.Number({ description: "目标行格号（row 0 为上方，与 col 配合）" })),
+              dcol: Type.Optional(Type.Number({ description: "相对横向挪格数（+向右，-向左）" })),
+              drow: Type.Optional(Type.Number({ description: "相对纵向挪格数（-向上，+向下）" })),
+              turn: Type.Optional(
+                Type.Union([Type.Literal(90), Type.Literal(180), Type.Literal(270)], {
+                  description: "可选逆时针旋转角度",
+                }),
+              ),
+            }),
+            { description: "按 3D 字符矩阵格点挪动/旋转的器件列表" },
+          ),
+        ),
+        route_hints: Type.Optional(
+          Type.Array(
+            Type.Object({
+              kind: Type.Union([
+                Type.Literal("corridor"),
+                Type.Literal("via"),
+                Type.Literal("keepout"),
+              ]),
+              net: Type.Optional(Type.String({ description: "目标网络名（corridor / via 必填）" })),
+              layer: Type.Optional(Type.Number({ description: "层号：1=顶层, 2=底层, 15..=内层, 0=全层" })),
+              col: Type.Optional(Type.Number({ description: "via 目标列格号（优先选矩阵中标 v 的格子）" })),
+              row: Type.Optional(Type.Number({ description: "via 目标行格号" })),
+              cells: Type.Optional(
+                Type.Array(Type.Array(Type.Number()), {
+                  description: "corridor/keepout 格点序列 [[col, row], ...]",
+                }),
+              ),
+              rect: Type.Optional(
+                Type.Array(Type.Number(), {
+                  description: "corridor/keepout 矩形格区 [col0, row0, col1, row1]",
+                }),
+              ),
+              allow_net: Type.Optional(
+                Type.String({ description: "keepout 仅放行的网络名（留空则拦截全部网络）" }),
+              ),
+            }),
+            { description: "涂绘在 3D 体素数组上的走线走廊、推荐过孔或局部禁布区" },
+          ),
+        ),
+        clear_hints: Type.Optional(
+          Type.Boolean({ description: "是否先清空此前涂绘的走廊/过孔提示再应用本轮 hints，默认 false" }),
+        ),
+        reason: Type.Optional(Type.String({ description: "本步 3D 规划目的（中文简述，将展示给用户）" })),
+        cell_mm: Type.Optional(Type.Number({ description: "与上次 eda_pcb_voxel_map 一致的宏观格大小，默认 0.50" })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/eda/pcb/voxel-plan",
+          {
+            ticket: params.ticket,
+            proposal_id: params.proposal_id,
+            part_moves: params.part_moves,
+            route_hints: params.route_hints,
+            clear_hints: params.clear_hints,
+            reason: params.reason,
+            cell_mm: params.cell_mm,
+            source_session_id: process.env.PINION_SESSION_ID || undefined,
+          },
+          40000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
       name: "eda_pcb_export_module_digest",
       label: "导出 Stage 3 → Stage 4 压缩模块交接摘要",
       description:

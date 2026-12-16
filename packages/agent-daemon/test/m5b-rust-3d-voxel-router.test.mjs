@@ -410,3 +410,136 @@ test('M2: applyCombined atomically writes placement + multi-layer tracks + vias 
   assert.equal(vias.length, 1);
   assert.equal(lines.some((l) => l.layer === 15), true);
 });
+
+test('M5+: previewCopperMaterialized enforces RC power-filter daisy chain (CODER -> C85 -> C83 -> C84 -> R30) and exports 3D LLM voxel map + hint translation', async () => {
+  const { previewCopperMaterialized } = await use('copperPreview3D');
+  const { formatVoxelMapForLlm, translateGridPartMoves, translateGridRouteHints } = await use('voxelPlanService');
+
+  const mkBox = (cx, cy, hw, hh) => ({
+    minXNm: cx - hw,
+    minYNm: cy - hh,
+    maxXNm: cx + hw,
+    maxYNm: cy + hh,
+  });
+  const mkPart = (id, ref, name, cx, cy, hw, hh, p1x, p1y, n1, p2x, p2y, n2) => ({
+    id,
+    ref,
+    name,
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    addIntoBom: true,
+    xNm: cx,
+    yNm: cy,
+    frame: mkBox(cx, cy, hw, hh),
+    bounds: mkBox(cx, cy, hw, hh),
+    pins: [
+      { id: `${id}-1`, number: '1', net: n1, layer: 1, xNm: p1x, yNm: p1y, bounds: mkBox(p1x, p1y, 200_000, 200_000) },
+      { id: `${id}-2`, number: '2', net: n2, layer: 1, xNm: p2x, yNm: p2y, bounds: mkBox(p2x, p2y, 200_000, 200_000) },
+    ],
+  });
+
+  // Inline RC filter chain: A5V_QSD -> R30 (10R) -> C84 (bulk) -> C83 (bulk) -> C85 (HF small) -> CODER
+  const anchor = {
+    id: 'ic1',
+    ref: 'CODER',
+    name: 'CODER',
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    addIntoBom: true,
+    xNm: 0,
+    yNm: 0,
+    frame: mkBox(0, 0, 2_500_000, 2_500_000),
+    bounds: mkBox(0, 0, 2_500_000, 2_500_000),
+    pins: [
+      { id: 'ic1-1', number: '1', net: '$2N45', layer: 1, xNm: -1_000_000, yNm: -2_300_000, bounds: mkBox(-1_000_000, -2_300_000, 125_000, 300_000) },
+      { id: 'ic1-2', number: '2', net: 'ADJ_A', layer: 1, xNm: -1_500_000, yNm: -2_300_000, bounds: mkBox(-1_500_000, -2_300_000, 125_000, 300_000) },
+      { id: 'ic1-3', number: '3', net: 'ADJ_B', layer: 1, xNm: -500_000, yNm: -2_300_000, bounds: mkBox(-500_000, -2_300_000, 125_000, 300_000) },
+    ],
+  };
+
+  const c85 = mkPart('c85', 'C85', '100nF', -1_000_000, -4_200_000, 400_000, 700_000, -1_000_000, -3_800_000, '$2N45', -1_000_000, -4_600_000, 'AGND');
+  const c83 = mkPart('c83', 'C83', '10uF', -3_200_000, -4_200_000, 700_000, 1_100_000, -3_200_000, -3_600_000, '$2N45', -3_200_000, -4_800_000, 'AGND');
+  const c84 = mkPart('c84', 'C84', '10uF', -5_400_000, -4_200_000, 700_000, 1_100_000, -5_400_000, -3_600_000, '$2N45', -5_400_000, -4_800_000, 'AGND');
+  const r30 = mkPart('r30', 'R30', '10R', -7_600_000, -3_600_000, 700_000, 400_000, -7_100_000, -3_600_000, '$2N45', -8_100_000, -3_600_000, 'A5V_QSD');
+
+  const scene = {
+    target: { project: 'p1', pcb: 'b1', tab: 't1' },
+    selected: ['ic1', 'c85', 'c83', 'c84', 'r30'],
+    board: mkBox(0, 0, 15_000_000, 15_000_000),
+    outlineId: 'out',
+    copperLayers: [
+      { id: 1, name: 'TopLayer', signal: true },
+      { id: 2, name: 'BottomLayer', signal: true },
+    ],
+    silk: [],
+    obstacles: [],
+    parts: [anchor, c85, c83, c84, r30],
+  };
+  const plan = {
+    anchor: 'ic1',
+    moves: [
+      { id: 'c85', ref: 'C85', net: '$2N45', pin: '1', target: '1', dxNm: 0, dyNm: 0 },
+      { id: 'c83', ref: 'C83', net: '$2N45', pin: '1', target: '1', dxNm: 0, dyNm: 0 },
+      { id: 'c84', ref: 'C84', net: '$2N45', pin: '1', target: '1', dxNm: 0, dyNm: 0 },
+      { id: 'r30', ref: 'R30', net: '$2N45', pin: '1', target: '1', dxNm: 0, dyNm: 0 },
+    ],
+    skipped: [],
+  };
+  const evidence = {
+    stamp: '0'.repeat(64),
+    rules: { width: 200_000, minWidth: 150_000, maxWidth: 500_000, pad: 150_000, track: 150_000, edge: 300_000, other: 150_000 },
+    nets: ['$2N45'],
+    pads: ['ic1-1', 'c85-1', 'c83-1', 'c84-1', 'r30-1'],
+    lines: [],
+    vias: [],
+  };
+
+  const res = await previewCopperMaterialized(scene, plan, { routes: [] }, evidence, {
+    withMap: true,
+    coarseCellNm: 500_000,
+  });
+  assert.equal(res.engine, 'rust-3d');
+  const proposed = res.segments.filter((s) => s.status === 'proposed');
+  const unsupported = res.segments.filter((s) => s.status === 'unsupported');
+  assert.equal(unsupported.length, 0, 'all 4 RC daisy-chain hops must route with 0 unresolved');
+
+  // Verify strict inline daisy-chain hops: CODER->C85, C85->C83, C83->C84, C84->R30 (NO T-stub!)
+  const hops = proposed.map((s) => `${s.fromRef}->${s.toRef}`);
+  assert.ok(hops.includes('CODER->C85'), `expected CODER->C85, got ${hops.join(', ')}`);
+  assert.ok(hops.includes('C85->C83'), `expected C85->C83, got ${hops.join(', ')}`);
+  assert.ok(hops.includes('C83->C84'), `expected C83->C84, got ${hops.join(', ')}`);
+  assert.ok(hops.includes('C84->R30'), `expected C84->R30, got ${hops.join(', ')}`);
+
+  // Verify coarse 3D character matrix + discrete LLM move & hint translation
+  assert.ok(res.coarseMap, 'coarse 3D voxel map exported');
+  const llmPayload = formatVoxelMapForLlm(res.coarseMap, {
+    proposedTracks: proposed.length,
+    proposedVias: res.vias.length,
+    unresolved: [],
+    proposedNets: ['$2N45'],
+    activeHintsCount: 0,
+  });
+  assert.equal(llmPayload.layers.length, 2);
+  assert.ok(llmPayload.layers[0].ascii.includes('@'));
+  assert.ok(llmPayload.layers[0].ascii.includes('='));
+  assert.ok(llmPayload.legend.some((l) => l.ref === 'R30'));
+
+  const edit = translateGridPartMoves(
+    res.coarseMap,
+    [{ ref: 'R30', dcol: -2, drow: 1 }],
+    new Map([['R30', { xNm: r30.xNm, yNm: r30.yNm }]]),
+  );
+  assert.ok(edit && edit.kind === 'move' && edit.ref === 'R30' && edit.rightMm < 0 && edit.upMm < 0);
+
+  const hints = translateGridRouteHints(res.coarseMap, [
+    { kind: 'corridor', net: '$2N45', layer: 1, rect: [2, 2, 6, 4] },
+    { kind: 'via', net: '$2N45', col: 5, row: 5 },
+    { kind: 'keepout', layer: 1, rect: [8, 8, 9, 9], allow_net: '$2N45' },
+  ]);
+  assert.equal(hints.length, 3);
+  assert.equal(hints[0].kind, 'corridor');
+  assert.equal(hints[1].kind, 'via');
+  assert.equal(hints[2].kind, 'keepout');
+});

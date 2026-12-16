@@ -364,6 +364,47 @@ export interface Route3DConnectionInput {
   priority: number;
 }
 
+export type RouteHint3DInput =
+  | { kind: 'corridor'; net: string; layer: number; bounds: BoundsNm }
+  | { kind: 'via'; net: string; xNm: number; yNm: number }
+  | { kind: 'keepout'; layer: number; bounds: BoundsNm; allowNet?: string };
+
+export interface CoarsePartBoxInput {
+  symbol: string;
+  ref: string;
+  layer: number;
+  bounds: BoundsNm;
+}
+
+export interface CoarseLegendEntryOutput {
+  symbol: string;
+  ref: string;
+  layer: number;
+  col0: number;
+  row0: number;
+  col1: number;
+  row1: number;
+}
+
+export interface CoarseViaPocketOutput {
+  col: number;
+  row: number;
+  xNm: number;
+  yNm: number;
+}
+
+export interface CoarseVoxelMapOutput {
+  originXNm: number;
+  originYNm: number;
+  topYNm: number;
+  cellNm: number;
+  cols: number;
+  rows: number;
+  legend: CoarseLegendEntryOutput[];
+  viaPockets: CoarseViaPocketOutput[];
+  layerGrids: Array<{ layerId: number; rows: string[] }>;
+}
+
 export interface Route3DRequestInput {
   window: BoundsNm;
   usable: BoundsNm;
@@ -378,6 +419,8 @@ export interface Route3DRequestInput {
   existingLines: Route3DLineInput[];
   pads: Route3DPadInput[];
   connections: Route3DConnectionInput[];
+  hints?: RouteHint3DInput[];
+  mapSpec?: { cellNm: number; parts: CoarsePartBoxInput[] };
 }
 
 export interface Route3DTrackOutput {
@@ -413,6 +456,7 @@ export interface Route3DWorkerResult {
   memoryBytes: number;
   iterationsUsed: number;
   durationMs: number;
+  coarseMap?: CoarseVoxelMapOutput;
 }
 
 function serializeRoute3D(req: Route3DRequestInput): string {
@@ -444,6 +488,28 @@ function serializeRoute3D(req: Route3DRequestInput): string {
         `${c.toBounds.minXNm}\t${c.toBounds.minYNm}\t${c.toBounds.maxXNm}\t${c.toBounds.maxYNm}\t${c.priority}`,
     );
   }
+  for (const h of req.hints ?? []) {
+    if (h.kind === 'corridor') {
+      lines.push(
+        `HINT_CORRIDOR\t${sanitizeTabField(h.net)}\t${h.layer}\t${h.bounds.minXNm}\t${h.bounds.minYNm}\t${h.bounds.maxXNm}\t${h.bounds.maxYNm}`,
+      );
+    } else if (h.kind === 'via') {
+      lines.push(`HINT_VIA\t${sanitizeTabField(h.net)}\t${h.xNm}\t${h.yNm}`);
+    } else if (h.kind === 'keepout') {
+      lines.push(
+        `HINT_KEEPOUT\t${h.layer}\t${h.bounds.minXNm}\t${h.bounds.minYNm}\t${h.bounds.maxXNm}\t${h.bounds.maxYNm}\t${sanitizeTabField(h.allowNet ?? '')}`,
+      );
+    }
+  }
+  if (req.mapSpec) {
+    lines.push(`WITH_MAP\t${req.mapSpec.cellNm}`);
+    for (const mp of req.mapSpec.parts) {
+      lines.push(
+        `MPART\t${sanitizeTabField(mp.symbol.slice(0, 1) || '?')}\t${sanitizeTabField(mp.ref)}\t${mp.layer}\t` +
+          `${mp.bounds.minXNm}\t${mp.bounds.minYNm}\t${mp.bounds.maxXNm}\t${mp.bounds.maxYNm}`,
+      );
+    }
+  }
   lines.push('END');
   return lines.join('\n');
 }
@@ -463,6 +529,18 @@ function parseRoute3DFrame(lines: readonly string[], durationMs: number): Route3
   const tracks: Route3DTrackOutput[] = [];
   const vias: Route3DViaOutput[] = [];
   const unresolved: Route3DUnresolvedOutput[] = [];
+  let mapMeta: {
+    originXNm: number;
+    originYNm: number;
+    topYNm: number;
+    cellNm: number;
+    cols: number;
+    rows: number;
+  } | null = null;
+  const mapLegend: CoarseLegendEntryOutput[] = [];
+  const mapViaPockets: CoarseViaPocketOutput[] = [];
+  const mapLayerGrids: Array<{ layerId: number; rows: string[] }> = [];
+  let activeLayerGrid: { layerId: number; rows: string[] } | null = null;
 
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split('\t');
@@ -493,9 +571,56 @@ function parseRoute3DFrame(lines: readonly string[], durationMs: number): Route3
         net: cols[2],
         reason: cols[3],
       });
+    } else if (tag === 'MAP_META' && cols.length >= 7) {
+      mapMeta = {
+        originXNm: Number(cols[1]),
+        originYNm: Number(cols[2]),
+        topYNm: Number(cols[3]),
+        cellNm: Number(cols[4]),
+        cols: Number(cols[5]),
+        rows: Number(cols[6]),
+      };
+    } else if (tag === 'MAP_LEGEND' && cols.length >= 8) {
+      mapLegend.push({
+        symbol: cols[1],
+        ref: cols[2],
+        layer: Number(cols[3]),
+        col0: Number(cols[4]),
+        row0: Number(cols[5]),
+        col1: Number(cols[6]),
+        row1: Number(cols[7]),
+      });
+    } else if (tag === 'MAP_VIA' && cols.length >= 5) {
+      mapViaPockets.push({
+        col: Number(cols[1]),
+        row: Number(cols[2]),
+        xNm: Number(cols[3]),
+        yNm: Number(cols[4]),
+      });
+    } else if (tag === 'MAP_LAYER' && cols.length >= 3) {
+      activeLayerGrid = { layerId: Number(cols[1]), rows: [] };
+      mapLayerGrids.push(activeLayerGrid);
+    } else if (tag === 'MAP_ROW' && cols.length >= 2 && activeLayerGrid) {
+      activeLayerGrid.rows.push(cols[1]);
     }
   }
-  return { tracks, vias, unresolved, memoryBytes, iterationsUsed, durationMs };
+  const coarseMap: CoarseVoxelMapOutput | undefined = mapMeta
+    ? {
+        ...mapMeta,
+        legend: mapLegend,
+        viaPockets: mapViaPockets,
+        layerGrids: mapLayerGrids,
+      }
+    : undefined;
+  return {
+    tracks,
+    vias,
+    unresolved,
+    memoryBytes,
+    iterationsUsed,
+    durationMs,
+    ...(coarseMap ? { coarseMap } : {}),
+  };
 }
 
 /**
@@ -546,6 +671,7 @@ export interface RelaxedRequestInput {
   exitPins: RelaxedExitPinInput[];
   parts: RelaxedPartInput[];
   pairs?: Array<[string, string]>;
+  chains?: string[][];
   gapNm: number;
   comfortGapNm: number;
   corridorBufferNm: number;
@@ -595,6 +721,11 @@ function serializeRelaxed(req: RelaxedRequestInput): string {
   }
   for (const [idA, idB] of req.pairs ?? []) {
     lines.push(`RPAIR\t${sanitizeTabField(idA)}\t${sanitizeTabField(idB)}`);
+  }
+  for (const chain of req.chains ?? []) {
+    if (chain.length >= 2) {
+      lines.push(`RCHAIN\t${chain.map(sanitizeTabField).join('\t')}`);
+    }
   }
   lines.push('END');
   return lines.join('\n');

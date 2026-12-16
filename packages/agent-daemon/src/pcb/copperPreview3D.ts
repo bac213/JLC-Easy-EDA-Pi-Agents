@@ -5,15 +5,20 @@ import type { PointNm } from './peripheralTypes.js';
 import type { ApprovedCopperStroke, ApprovedVia } from './pcbCanvasTx.js';
 import {
   route3DWithRustWorker,
+  type CoarsePartBoxInput,
+  type CoarseVoxelMapOutput,
   type Route3DConnectionInput,
   type Route3DLineInput,
   type Route3DObstacleInput,
   type Route3DPadInput,
+  type RouteHint3DInput,
 } from './rustCoreBridge.js';
 import { clear, expand, GRID, requireState, type Body, type Pin, type Scene } from './scene.js';
 import { inside } from './guideSearch.js';
 import { pose } from './pose.js';
 import { previewCopper } from './copperPreview.js';
+import { localSupply } from './signalGroups.js';
+import type { SignalIndex } from './signalPaths.js';
 
 export type CopperLayerKind = 'top' | 'bottom' | 'inner';
 
@@ -66,6 +71,13 @@ export interface PreviewCopper3DResult {
   exits: number;
   unresolvedExits: number;
   note: string;
+  coarseMap?: CoarseVoxelMapOutput;
+}
+
+export interface PreviewCopper3DOptions {
+  hints?: RouteHint3DInput[];
+  withMap?: boolean;
+  coarseCellNm?: number;
 }
 
 function layerKind(layerId: number): CopperLayerKind {
@@ -117,6 +129,7 @@ export async function previewCopperMaterialized(
   plan: Proposal,
   view: ReturnType<typeof drawing>,
   data: CopperEvidence,
+  options: PreviewCopper3DOptions = {},
 ): Promise<PreviewCopper3DResult> {
   const { rules: r } = data;
   requireState(
@@ -278,6 +291,34 @@ export async function previewCopperMaterialized(
   >();
   const unsupportedSegments: PreviewCopperSegment3D[] = [];
 
+  // Build net index on posed bodies to identify RC/LC power-filter feed resistors (R30, R34, etc.)
+  const byNet: SignalIndex = new Map();
+  for (const part of scene.parts) {
+    const posedPart = placedById.get(part.id) ?? part;
+    for (const pin of posedPart.pins) {
+      if (!pin.net) continue;
+      const arr = byNet.get(pin.net) ?? [];
+      arr.push({ body: posedPart, pin });
+      byNet.set(pin.net, arr);
+    }
+  }
+  const confirmed = (c: Body) => Boolean(c.ref && c.addIntoBom !== false);
+
+  // Group eligible moves by `(targetPinNumber, net)` so multi-part nets route as ONE clean
+  // daisy-chain (e.g. CODER -> C96 -> R34, or CODER -> C85 -> C83 -> C84 -> R30) instead of
+  // fanning N overlapping tracks out of a single fine-pitch QFN pad or creating T-stubs!
+  type EligibleTerminal = {
+    move: Proposal['moves'][number];
+    body: Body;
+    partPin: Pin;
+    anchorPin: Pin;
+    areaNm2: number;
+    distNm: number;
+    isCap: boolean;
+    isFeed: boolean;
+  };
+  const groups = new Map<string, EligibleTerminal[]>();
+
   for (const m of plan.moves) {
     const body = placedById.get(m.id);
     if (!body) continue;
@@ -329,27 +370,82 @@ export async function previewCopperMaterialized(
       continue;
     }
 
-    const connId = `${anchor.ref}.${m.target}->${m.ref}.${m.pin}`;
-    connMeta.set(connId, {
-      fromRef: anchor.ref,
-      fromPin: m.target,
-      toRef: m.ref,
-      toPin: m.pin,
-      fromPt: { xNm: toPin.xNm, yNm: toPin.yNm },
-      toPt: { xNm: fromPin.xNm, yNm: fromPin.yNm },
-      layer: toPin.layer,
+    const sup = localSupply(byNet, anchor, m.net, confirmed);
+    const isFeed = sup?.feed.id === body.id;
+    const isCap = /^C\d+$/i.test(m.ref);
+    const areaNm2 =
+      (body.bounds.maxXNm - body.bounds.minXNm) * (body.bounds.maxYNm - body.bounds.minYNm);
+    const distNm = Math.hypot(fromPin.xNm - toPin.xNm, fromPin.yNm - toPin.yNm);
+    const key = `${m.target}\u0000${m.net}`;
+    const bucket = groups.get(key) ?? [];
+    bucket.push({ move: m, body, partPin: fromPin, anchorPin: toPin, areaNm2, distNm, isCap, isFeed });
+    groups.set(key, bucket);
+  }
+
+  for (const bucket of groups.values()) {
+    // Order chain strictly in current-flow order from IC outward:
+    //   1) Non-feed caps (nearest & smallest HF cap first: C85 -> C83 -> C84, or C96)
+    //   2) Any other non-feed passives by distance ascending
+    //   3) Series RC/LC power feed resistor/bead LAST (R30, R34) -> guarantees inline flow through caps!
+    const hasFeed = bucket.some((t) => t.isFeed);
+    const ordered = bucket.slice().sort((a, b) => {
+      if (a.isFeed !== b.isFeed) return a.isFeed ? 1 : -1;
+      if (hasFeed && a.isCap && b.isCap) {
+        // For RC/LC filter banks, chain nearest-to-IC cap first (usually smallest HF cap) outward toward feed
+        const distDiff = a.distNm - b.distNm;
+        if (Math.abs(distDiff) > 400_000) return distDiff;
+        return a.areaNm2 - b.areaNm2;
+      }
+      return a.distNm - b.distNm || a.move.ref.localeCompare(b.move.ref);
     });
-    connections.push({
-      id: connId,
-      net: m.net,
-      fromLayer: toPin.layer,
-      toLayer: fromPin.layer,
-      fromPt: { xNm: toPin.xNm, yNm: toPin.yNm },
-      toPt: { xNm: fromPin.xNm, yNm: fromPin.yNm },
-      fromBounds: toPin.bounds,
-      toBounds: fromPin.bounds,
-      priority: /^C\d+$/i.test(m.ref) ? 20 : 10,
+
+    // Emit sequential daisy-chain hops: anchor -> ordered[0] -> ordered[1] -> ... -> ordered[k]
+    let prevRef = anchor.ref;
+    let prevPinObj = ordered[0].anchorPin;
+    for (let idx = 0; idx < ordered.length; idx++) {
+      const cur = ordered[idx];
+      const connId = `${prevRef}.${prevPinObj.number}->${cur.move.ref}.${cur.partPin.number}`;
+      connMeta.set(connId, {
+        fromRef: prevRef,
+        fromPin: prevPinObj.number,
+        toRef: cur.move.ref,
+        toPin: cur.partPin.number,
+        fromPt: { xNm: prevPinObj.xNm, yNm: prevPinObj.yNm },
+        toPt: { xNm: cur.partPin.xNm, yNm: cur.partPin.yNm },
+        layer: prevPinObj.layer,
+      });
+      connections.push({
+        id: connId,
+        net: cur.move.net,
+        fromLayer: prevPinObj.layer,
+        toLayer: cur.partPin.layer,
+        fromPt: { xNm: prevPinObj.xNm, yNm: prevPinObj.yNm },
+        toPt: { xNm: cur.partPin.xNm, yNm: cur.partPin.yNm },
+        fromBounds: prevPinObj.bounds,
+        toBounds: cur.partPin.bounds,
+        priority: idx === 0 && cur.isCap ? 25 : cur.isCap ? 18 : 10,
+      });
+      prevRef = cur.move.ref;
+      prevPinObj = cur.partPin;
+    }
+  }
+
+  // Optional coarse 3D semantic map part symbols (`@` for anchor, `A..Z` / `a..z` for movable parts)
+  let mapSpec: { cellNm: number; parts: CoarsePartBoxInput[] } | undefined;
+  if (options.withMap) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const mapParts: CoarsePartBoxInput[] = [
+      { symbol: '@', ref: anchor.ref, layer: anchor.layer, bounds: anchor.bounds },
+    ];
+    const sortedPlaced = placed.slice().sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+    sortedPlaced.forEach((p, idx) => {
+      const sym = alphabet[idx % alphabet.length] ?? '?';
+      mapParts.push({ symbol: sym, ref: p.ref, layer: p.layer, bounds: p.bounds });
     });
+    mapSpec = {
+      cellNm: options.coarseCellNm ?? 500_000, // 0.50 mm macro cell by default
+      parts: mapParts,
+    };
   }
 
   const rustRes = await route3DWithRustWorker({
@@ -366,6 +462,8 @@ export async function previewCopperMaterialized(
     existingLines,
     pads,
     connections,
+    ...(options.hints?.length ? { hints: options.hints } : {}),
+    ...(mapSpec ? { mapSpec } : {}),
   }).catch(() => null);
 
   if (!rustRes) {
@@ -491,5 +589,6 @@ export async function previewCopperMaterialized(
     exits: exits.length,
     unresolvedExits,
     note: `Rust 3D 体素实体布线（${signalLayers.length} 层 · ${(rustRes.memoryBytes / (1024 * 1024)).toFixed(1)} MB · ${rustRes.durationMs} ms）：连通 ${routedConns}/${totalConns}，过孔 ${vias.length} 个`,
+    ...(rustRes.coarseMap ? { coarseMap: rustRes.coarseMap } : {}),
   };
 }

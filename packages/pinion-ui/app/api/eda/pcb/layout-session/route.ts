@@ -51,7 +51,7 @@ function buildMultiStepMissionPrompt(args: {
     : "- 当前尚未检出明显启发式降质，请重点检查极性、时钟直出、退耦次序与同层可布通性";
 
   return [
-    `请以 **Stage 3 PCB 局部布局与补引线工程师 (pcb_layout)** 身份，围绕当前工作台已锁定的主件 **${args.anchorRef}**${args.anchorName ? `（${args.anchorName}）` : ""} 完成**多步沙盒精修 + M4b 同层补引线核验**任务。`,
+    `请以 **Stage 3 PCB 局部布局与补引线工程师 (pcb_layout)** 身份，围绕当前工作台已锁定的主件 **${args.anchorRef}**${args.anchorName ? `（${args.anchorName}）` : ""} 完成**3D 体素网格精修 + 实体走线/过孔核验**任务。`,
     "",
     "### 当前工作台实时上下文（重要：全程复用此 live ticket，切勿重读破坏工作台票据）",
     `- 嘉立创窗口 session: \`${args.edaSession}\``,
@@ -64,16 +64,17 @@ function buildMultiStepMissionPrompt(args: {
     "### 初步检测到的关注点",
     degText,
     "",
-    "### 请严格按以下多步流程执行（零静默写板，每步结果均会自动同步到工作台待审队列）",
-    `1. **深度体检与读坐标**：先调用 \`eda_pcb_inspect_selection({ ticket: "${args.ticket}", session: "${args.edaSession}" })\` 查看局部渲染图、精确主件相对坐标（\`center_mm / size_mm / bounds_mm / nearby_obstacles\`）与降质详情；如需核对反降质规范，调用 \`search_design_lessons({ stage: "pcb" })\`。`,
-    `2. **多步串联自由整理（非华容道模式）**：依据 \`center_mm\` 与 \`nearby_obstacles\`，先把核心关键器件（对称串阻、高频退耦、时钟阻容）直接旋到/挪到理想位姿，按优先级串联调用 \`eda_pcb_trial_edit\`：`,
-    `   - 第 1 步传 \`ticket: "${args.ticket}"\`；后续每一步务必传入上一步返回的 \`chain_from_proposal_id\` 串成完整链路；`,
-    `   - **中间步骤允许临时与邻件重叠**：沙盒会直接落位、出图并给出 \`pending_collisions\` 与 \`nearest_free_offsets_mm\` 提示，下一步顺手把被占位的邻件挪开即可（无需像华容道那样每步避让）；只需在收尾核验补引线前把 \`pending_collisions\` 清零（\`ready_to_adopt: true\`）！`,
-    `   - 如识别到连接器/返修装配留空或关键保护出口，顺手用 \`eda_pcb_constraints\` 持久化。`,
-    `3. **M4b 同层补引线核验（必须执行）**：`,
-    `   - 对最终定型的多步候选调用 \`eda_pcb_preview_copper({ ticket: "${args.ticket}", proposal_id: "<最终proposal_id>" })\`（若未做摆件调整则直接传 \`ticket\` 核验原案）；`,
-    `   - 若 \`unsupported_count > 0\` 或关键外引受阻，结合未解原因再串联 1~2 步 \`eda_pcb_trial_edit\` 疏通走线通道，并再次调用 \`eda_pcb_preview_copper\` 验证，直到摆件与同层补引线都达到最佳状态。`,
-    `4. **清晰汇报**：给出简洁的中文工程结论（解决了哪些脚本降质、串联了几步操作、M4b 可核验同层铜线有几段/是否还有需人工处理的过孔或跨层项），提示工程师直接在 PCB 工作台点击「采纳并补引线」核对确认写入。`,
+    "### 请严格按以下流程执行（零静默写板，结果会自动同步到工作台待审队列与「3. 走线」）",
+    `1. **深度体检 + 查看三维字符矩阵**：`,
+    `   - 先调用 \`eda_pcb_inspect_selection({ ticket: "${args.ticket}", session: "${args.edaSession}" })\` 了解电路语义与降质告警；`,
+    `   - 紧接着调用 \`eda_pcb_voxel_map({ ticket: "${args.ticket}" })\` 读取 Rust 导出的多铜层 \`0.5mm\` 离散 3D 字符矩阵（\`@\`=主IC、\`A..Z\`=外围件、\`=\`=铜线、\`o\`=过孔、\`!\`=未连通/受阻线路、\`v\`=全层可打孔点、\`.\`=空闲），比猜浮点坐标更精准！`,
+    `2. **用 3D 网格工具做摆件与走线走廊联动精修**：调用 \`eda_pcb_voxel_plan\`（或按需配合 \`eda_pcb_trial_edit\`）：`,
+    `   - **RC/LC 供电滤波铁律**：凡是「外部电源 → 串阻/磁珠(R/FB) → 滤波电容组(C) → 芯片电源脚」，必须摆成**一字穿心直通（外部电源 → 串阻/磁珠 → 大电容 → 小高频电容贴脚 → 芯片引脚）**，让电流逐级经过每个滤波电容焊盘，绝不允许画成 T 型死支路绕开大电容；`,
+    `   - **离散格点挪件（非华容道模式）**：直接用 \`part_moves: [{ ref, dcol, drow, turn }]\` 按矩阵格点调整器件，中间步允许临时重叠，收尾清零 \`pending_collisions\`（\`ready_to_adopt: true\`）即可整链原子采纳；`,
+    `   - **3D 走线走廊 & 过孔引导**：若有线路在矩阵中标 \`!\`（如细间距引脚贴边遮挡），直接传 \`route_hints\` 在三维数组上为该网络涂 \`corridor\`（先垂直外引脱开 IC 引脚再沿空闲通道走）或在标 \`v\` 的格点放 \`via\` 换层跨障，Rust 2-mil 路由器会立刻重算并把走廊同步到工作台「3. 走线」！`,
+    `   - 如识别到连接器/返修装配留空或关键保护出口，用 \`eda_pcb_constraints\` 持久化。`,
+    `3. **最终补线核验**：确认最终 \`proposal_id\` 满足 \`pending_collisions_count === 0\` 且全部关键网络连通（若只用了 \`eda_pcb_trial_edit\`，补调一次 \`eda_pcb_preview_copper\` 或 \`eda_pcb_voxel_map\`）。`,
+    `4. **清晰汇报**：给出简洁的中文工程结论（解决了哪些降质、RC 滤波是否已一字穿心、连通了多少段铜线与过孔、是否仍有需人工核查项），提示工程师直接在 PCB 工作台点击「采纳并补引线」核对确认写入。`,
   ].join("\n");
 }
 

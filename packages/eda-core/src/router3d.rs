@@ -11,10 +11,29 @@
 //! - PathFinder rip-up & reroute: up to 4 negotiated-congestion iterations converging to 0
 //!   foreign-net conflicts on the final hard-check pass.
 
-use crate::voxel3d::{CellStatus, VoxelGrid3D, FLAG_PAD, FLAG_SOLID, FLAG_TRACE, FLAG_VIA, MAX_NET_ID};
+use crate::voxel3d::{
+    CellStatus, CoarsePartBox, CoarseVoxelMap, VoxelGrid3D, FLAG_PAD, FLAG_SOLID, FLAG_TRACE,
+    FLAG_VIA, MAX_NET_ID,
+};
 use crate::{BoundsNm, PointNm};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+
+#[derive(Debug, Clone)]
+pub enum RouteHint3D {
+    /// Prefer routing `net` through `bounds` on `layer` (lowers A* planar step cost inside corridor).
+    Corridor { net: String, layer: i32, bounds: BoundsNm },
+    /// Encourage `net` to place a layer-switching via near `(x_nm, y_nm)` (reduces via penalty nearby).
+    PreferVia { net: String, x_nm: i64, y_nm: i64 },
+    /// Temporarily block `bounds` on `layer` (`0` = all layers) for all nets except `allow_net`.
+    Keepout { layer: i32, bounds: BoundsNm, allow_net: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct CoarseMapSpec {
+    pub cell_nm: i64,
+    pub parts: Vec<CoarsePartBox>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Obstacle3D {
@@ -71,6 +90,8 @@ pub struct Route3DRequest {
     pub existing_lines: Vec<SegmentObstacle3D>,
     pub pads: Vec<Pad3D>,
     pub connections: Vec<RouteConnection>,
+    pub hints: Vec<RouteHint3D>,
+    pub map_spec: Option<CoarseMapSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +130,7 @@ pub struct Route3DResult {
     pub unresolved: Vec<UnresolvedRoute>,
     pub memory_bytes: usize,
     pub iterations_used: usize,
+    pub coarse_map: Option<CoarseVoxelMap>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -172,26 +194,129 @@ fn octile_heuristic(gx: usize, gy: usize, tx: usize, ty: usize, z: usize, tz: us
     }
 }
 
-/// Find the closest voxel cell to `pt` that is legal for `net_id` on layer `z` (metric pad escape).
+#[inline]
+fn seg_hits_box(a: PointNm, b: PointNm, r: BoundsNm) -> bool {
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let clip = |x: i64, dx: i64, min: i64, max: i64, lo: &mut f64, hi: &mut f64| -> bool {
+        if dx == 0 {
+            return min <= x && x <= max;
+        }
+        let u = (min - x) as f64 / dx as f64;
+        let v = (max - x) as f64 / dx as f64;
+        *lo = lo.max(u.min(v));
+        *hi = hi.min(u.max(v));
+        *lo <= *hi
+    };
+    clip(a.x_nm, b.x_nm - a.x_nm, r.min_x_nm, r.max_x_nm, &mut lo, &mut hi)
+        && clip(a.y_nm, b.y_nm - a.y_nm, r.min_y_nm, r.max_y_nm, &mut lo, &mut hi)
+}
+
+/// Check whether the straight escape stub `(pt -> target)` clears every un-inflated foreign pad
+/// copper box on `layer` (allowing fine-pitch QFN pads to exit straight along their pad axis!).
+fn straight_escape_clears_foreign_pads(
+    pt: PointNm,
+    target: PointNm,
+    layer: i32,
+    own_net: &str,
+    pads: &[Pad3D],
+) -> bool {
+    for p in pads {
+        if p.net == own_net {
+            continue;
+        }
+        if p.layer != 12 && p.layer != layer {
+            continue;
+        }
+        if seg_hits_box(pt, target, p.bounds) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find the closest voxel cell to `pt` that is legal for `net_id` on layer `z` (metric & fine-pitch QFN escape).
 fn find_escape_cell(
     grid: &VoxelGrid3D,
     z: usize,
+    layer: i32,
     pt: PointNm,
+    other_pt: PointNm,
     pad_bounds: BoundsNm,
+    own_net: &str,
     net_id: u16,
+    pads: &[Pad3D],
     allow_soft: bool,
 ) -> Option<(usize, usize)> {
     let (cx, cy) = grid.world_to_cell_clamped(pt.x_nm, pt.y_nm);
+
+    // Check if cell is clear AND has at least one non-blocked neighbor so A* isn't trapped inside a pad island!
+    let has_open_neighbor = |ux: usize, uy: usize| -> bool {
+        for &(dx, dy, _) in &DIRS {
+            let nx = ux as isize + dx;
+            let ny = uy as isize + dy;
+            if nx < 0 || ny < 0 || nx >= grid.width as isize || ny >= grid.height as isize {
+                continue;
+            }
+            if !matches!(
+                grid.trace_cell_status(z, nx as usize, ny as usize, net_id, allow_soft),
+                CellStatus::Blocked
+            ) {
+                return true;
+            }
+        }
+        false
+    };
+
     if !matches!(
         grid.trace_cell_status(z, cx, cy, net_id, allow_soft),
         CellStatus::Blocked
-    ) {
+    ) && has_open_neighbor(cx, cy)
+    {
         return Some((cx, cy));
     }
 
-    // Search outward up to 10 grid steps (~0.5 mm) preferring cells inside or right next to pad_bounds.
+    // Priority 1: Fine-pitch QFN/LQFP axial escape!
+    // Probe straight along the pad's long axis (preferring the direction toward `other_pt`)
+    // out past the adjacent pads' inflated clearance halos (up to ~1.2 mm).
+    let pw = pad_bounds.max_x_nm - pad_bounds.min_x_nm;
+    let ph = pad_bounds.max_y_nm - pad_bounds.min_y_nm;
+    let primary_dirs: [(isize, isize); 4] = if pw >= ph {
+        let sx = if other_pt.x_nm >= pt.x_nm { 1 } else { -1 };
+        let sy = if other_pt.y_nm >= pt.y_nm { 1 } else { -1 };
+        [(sx, 0), (-sx, 0), (0, sy), (0, -sy)]
+    } else {
+        let sy = if other_pt.y_nm >= pt.y_nm { 1 } else { -1 };
+        let sx = if other_pt.x_nm >= pt.x_nm { 1 } else { -1 };
+        [(0, sy), (0, -sy), (sx, 0), (-sx, 0)]
+    };
+
+    for &(dx, dy) in &primary_dirs[..2] {
+        for step in 1..=24isize {
+            let nx = cx as isize + dx * step;
+            let ny = cy as isize + dy * step;
+            if nx < 0 || ny < 0 || nx >= grid.width as isize || ny >= grid.height as isize {
+                break;
+            }
+            let ux = nx as usize;
+            let uy = ny as usize;
+            if matches!(
+                grid.trace_cell_status(z, ux, uy, net_id, allow_soft),
+                CellStatus::Blocked
+            ) || !has_open_neighbor(ux, uy)
+            {
+                continue;
+            }
+            let w = grid.cell_to_world(ux, uy);
+            if straight_escape_clears_foreign_pads(pt, w, layer, own_net, pads) {
+                return Some((ux, uy));
+            }
+        }
+    }
+
+    // Priority 2: Concentric outward search up to 18 grid steps (~0.90 mm) preferring cells inside or near pad_bounds.
     let mut best: Option<(i128, usize, usize)> = None;
-    let max_r: isize = 10;
+    let max_r: isize = 18;
     for r in 1..=max_r {
         for dy in -r..=r {
             for dx in -r..=r {
@@ -208,10 +333,14 @@ fn find_escape_cell(
                 if matches!(
                     grid.trace_cell_status(z, ux, uy, net_id, allow_soft),
                     CellStatus::Blocked
-                ) {
+                ) || !has_open_neighbor(ux, uy)
+                {
                     continue;
                 }
                 let w = grid.cell_to_world(ux, uy);
+                if !straight_escape_clears_foreign_pads(pt, w, layer, own_net, pads) {
+                    continue;
+                }
                 let in_pad = w.x_nm >= pad_bounds.min_x_nm
                     && w.x_nm <= pad_bounds.max_x_nm
                     && w.y_nm >= pad_bounds.min_y_nm
@@ -236,6 +365,88 @@ struct AStarPath {
     had_soft_conflict: bool,
 }
 
+struct NetHintView<'a> {
+    corridors: Vec<(usize, BoundsNm)>,
+    via_targets: Vec<PointNm>,
+    keepouts: Vec<(Option<usize>, BoundsNm)>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> NetHintView<'a> {
+    fn for_net(grid: &VoxelGrid3D, net: &str, hints: &'a [RouteHint3D]) -> Self {
+        let mut corridors = Vec::new();
+        let mut via_targets = Vec::new();
+        let mut keepouts = Vec::new();
+        for h in hints {
+            match h {
+                RouteHint3D::Corridor { net: hn, layer, bounds } if hn == net => {
+                    if *layer == 0 {
+                        for z in 0..grid.layer_count() {
+                            corridors.push((z, *bounds));
+                        }
+                    } else if let Some(z) = grid.layer_index(*layer) {
+                        corridors.push((z, *bounds));
+                    }
+                }
+                RouteHint3D::PreferVia { net: hn, x_nm, y_nm } if hn == net => {
+                    via_targets.push(PointNm { x_nm: *x_nm, y_nm: *y_nm });
+                }
+                RouteHint3D::Keepout { layer, bounds, allow_net } => {
+                    if allow_net.is_empty() || allow_net != net {
+                        let z_opt = if *layer == 0 || *layer == 12 {
+                            None
+                        } else {
+                            grid.layer_index(*layer)
+                        };
+                        if *layer == 0 || *layer == 12 || z_opt.is_some() {
+                            keepouts.push((z_opt, *bounds));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            corridors,
+            via_targets,
+            keepouts,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn in_corridor(&self, z: usize, pt: PointNm) -> bool {
+        self.corridors.iter().any(|&(cz, b)| {
+            cz == z
+                && pt.x_nm >= b.min_x_nm
+                && pt.x_nm <= b.max_x_nm
+                && pt.y_nm >= b.min_y_nm
+                && pt.y_nm <= b.max_y_nm
+        })
+    }
+
+    #[inline]
+    fn in_keepout(&self, z: usize, pt: PointNm) -> bool {
+        self.keepouts.iter().any(|&(kz, b)| {
+            kz.map_or(true, |k| k == z)
+                && pt.x_nm >= b.min_x_nm
+                && pt.x_nm <= b.max_x_nm
+                && pt.y_nm >= b.min_y_nm
+                && pt.y_nm <= b.max_y_nm
+        })
+    }
+
+    #[inline]
+    fn near_preferred_via(&self, pt: PointNm) -> bool {
+        const RADIUS_SQ: i128 = 650_000i128 * 650_000i128;
+        self.via_targets.iter().any(|v| {
+            let dx = (pt.x_nm - v.x_nm) as i128;
+            let dy = (pt.y_nm - v.y_nm) as i128;
+            dx * dx + dy * dy <= RADIUS_SQ
+        })
+    }
+}
+
 fn route_single_astar(
     grid: &VoxelGrid3D,
     start: (usize, usize, usize),
@@ -247,17 +458,22 @@ fn route_single_astar(
     allow_soft: bool,
     soft_penalty: u32,
     node_budget: usize,
+    net_hints: &NetHintView<'_>,
 ) -> Option<AStarPath> {
     let total_voxels = grid.layer_count() * grid.width * grid.height;
     let mut g_best = vec![u32::MAX; total_voxels];
     let mut parent = vec![u32::MAX; total_voxels];
     let mut heap = BinaryHeap::new();
+    let has_hints = !net_hints.corridors.is_empty()
+        || !net_hints.via_targets.is_empty()
+        || !net_hints.keepouts.is_empty();
 
     let start_idx = grid.idx(start.0, start.1, start.2);
     let goal_idx = grid.idx(goal.0, goal.1, goal.2);
     g_best[start_idx] = 0;
+    let h_via = if net_hints.via_targets.is_empty() { via_cost } else { via_cost / 4 };
     heap.push(HeapNode {
-        f_cost: octile_heuristic(start.1, start.2, goal.1, goal.2, start.0, goal.0, via_cost),
+        f_cost: octile_heuristic(start.1, start.2, goal.1, goal.2, start.0, goal.0, h_via),
         g_cost: 0,
         state: pack_state(start.0, start.1, start.2),
         dir: 8,
@@ -301,6 +517,17 @@ fn route_single_astar(
                 }
             }
 
+            let world_pt = if has_hints {
+                Some(grid.cell_to_world(ux, uy))
+            } else {
+                None
+            };
+            if let Some(w) = world_pt {
+                if n_idx != goal_idx && net_hints.in_keepout(z, w) {
+                    continue;
+                }
+            }
+
             let extra = if n_idx == goal_idx {
                 0
             } else {
@@ -321,11 +548,28 @@ fn route_single_astar(
                 // Slight bend penalty encourages clean straight/45-degree PCB traces
                 4
             };
-            let next_g = cur.g_cost.saturating_add(step_cost).saturating_add(turn_cost).saturating_add(extra);
+            // Inside an LLM-painted preferred corridor, lower step cost so A* tracks the intended 3D lane!
+            let eff_step = if let Some(w) = world_pt {
+                if net_hints.in_corridor(z, w) {
+                    (step_cost / 2).max(4)
+                } else if !net_hints.corridors.is_empty() {
+                    step_cost.saturating_add(4)
+                } else {
+                    step_cost
+                }
+            } else {
+                step_cost
+            };
+            let next_g = cur.g_cost.saturating_add(eff_step).saturating_add(turn_cost).saturating_add(extra);
             if next_g < g_best[n_idx] {
                 g_best[n_idx] = next_g;
                 parent[n_idx] = cur.state;
-                let h = octile_heuristic(ux, uy, goal.1, goal.2, z, goal.0, via_cost);
+                let h = if !net_hints.corridors.is_empty() {
+                    // Scale heuristic down proportionally when corridor bonus lowers edge costs
+                    octile_heuristic(ux, uy, goal.1, goal.2, z, goal.0, h_via) / 2
+                } else {
+                    octile_heuristic(ux, uy, goal.1, goal.2, z, goal.0, h_via)
+                };
                 heap.push(HeapNode {
                     f_cost: next_g.saturating_add(h),
                     g_cost: next_g,
@@ -343,16 +587,27 @@ fn route_single_astar(
                 } else {
                     0
                 };
+                let eff_via_cost = if !net_hints.via_targets.is_empty()
+                    && net_hints.near_preferred_via(grid.cell_to_world(gx, gy))
+                {
+                    (via_cost / 4).max(20)
+                } else {
+                    via_cost
+                };
                 for nz in 0..grid.layer_count() {
                     if nz == z {
                         continue;
                     }
                     let n_idx = grid.idx(nz, gx, gy);
-                    let next_g = cur.g_cost.saturating_add(via_cost).saturating_add(via_extra);
+                    let next_g = cur.g_cost.saturating_add(eff_via_cost).saturating_add(via_extra);
                     if next_g < g_best[n_idx] {
                         g_best[n_idx] = next_g;
                         parent[n_idx] = cur.state;
-                        let h = octile_heuristic(gx, gy, goal.1, goal.2, nz, goal.0, via_cost);
+                        let h = if !net_hints.corridors.is_empty() {
+                            octile_heuristic(gx, gy, goal.1, goal.2, nz, goal.0, h_via) / 2
+                        } else {
+                            octile_heuristic(gx, gy, goal.1, goal.2, nz, goal.0, h_via)
+                        };
                         heap.push(HeapNode {
                             f_cost: next_g.saturating_add(h),
                             g_cost: next_g,
@@ -609,7 +864,8 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         }
     }
 
-    // 4. Rasterize pads (keep pad interior owned by pad's net; foreign clearance inflated)
+    // 4. Rasterize pads (inflated clearance halos first, then restore un-inflated pad interiors
+    // so fine-pitch 0.4/0.5 mm QFN pads never get sealed to FLAG_SOLID by adjacent pads!)
     for pad in &req.pads {
         let nid = intern(&pad.net);
         let flags = if nid == 0 { FLAG_SOLID } else { FLAG_PAD };
@@ -617,6 +873,19 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
             grid.rasterize_base_rect_all_layers(pad.bounds, trace_inflate_nm, flags, nid);
         } else if let Some(z) = grid.layer_index(pad.layer) {
             grid.rasterize_base_rect(z, pad.bounds, trace_inflate_nm, flags, nid);
+        }
+    }
+    for pad in &req.pads {
+        let nid = intern(&pad.net);
+        if nid == 0 {
+            continue;
+        }
+        if pad.layer == 12 {
+            for z in 0..grid.layer_count() {
+                grid.restore_pad_interior(z, pad.bounds, nid);
+            }
+        } else if let Some(z) = grid.layer_index(pad.layer) {
+            grid.restore_pad_interior(z, pad.bounds, nid);
         }
     }
 
@@ -680,7 +949,18 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 }
             };
 
-            let start_xy = match find_escape_cell(&grid, z_from, conn.from_pt, conn.from_bounds, nid, allow_soft) {
+            let start_xy = match find_escape_cell(
+                &grid,
+                z_from,
+                conn.from_layer,
+                conn.from_pt,
+                conn.to_pt,
+                conn.from_bounds,
+                &conn.net,
+                nid,
+                &req.pads,
+                allow_soft,
+            ) {
                 Some(xy) => xy,
                 None => {
                     final_paths[ci] = None;
@@ -688,7 +968,18 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                     continue;
                 }
             };
-            let goal_xy = match find_escape_cell(&grid, z_to, conn.to_pt, conn.to_bounds, nid, allow_soft) {
+            let goal_xy = match find_escape_cell(
+                &grid,
+                z_to,
+                conn.to_layer,
+                conn.to_pt,
+                conn.from_pt,
+                conn.to_bounds,
+                &conn.net,
+                nid,
+                &req.pads,
+                allow_soft,
+            ) {
                 Some(xy) => xy,
                 None => {
                     final_paths[ci] = None;
@@ -696,6 +987,8 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                     continue;
                 }
             };
+
+            let net_hints = NetHintView::for_net(&grid, &conn.net, &req.hints);
 
             if let Some(path) = route_single_astar(
                 &grid,
@@ -708,6 +1001,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 allow_soft,
                 soft_penalty,
                 node_budget,
+                &net_hints,
             ) {
                 if path.had_soft_conflict {
                     any_soft = true;
@@ -744,6 +1038,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
     let mut vias = Vec::new();
     let mut unresolved = Vec::new();
 
+    let mut unresolved_segs: Vec<(PointNm, PointNm)> = Vec::new();
     for (ci, conn) in req.connections.iter().enumerate() {
         if let Some(cells) = &final_paths[ci] {
             extract_geometry(
@@ -757,6 +1052,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 &mut vias,
             );
         } else {
+            unresolved_segs.push((conn.from_pt, conn.to_pt));
             unresolved.push(UnresolvedRoute {
                 conn_id: conn.id.clone(),
                 net: conn.net.clone(),
@@ -767,12 +1063,17 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         }
     }
 
+    let coarse_map = req.map_spec.as_ref().map(|spec| {
+        grid.export_coarse_map(spec.cell_nm, &spec.parts, &unresolved_segs, via_clear_cells)
+    });
+
     Ok(Route3DResult {
         tracks,
         vias,
         unresolved,
         memory_bytes: grid.memory_bytes(),
         iterations_used,
+        coarse_map,
     })
 }
 
@@ -851,6 +1152,8 @@ mod tests {
                 to_bounds: p2.bounds,
                 priority: 10,
             }],
+            hints: vec![],
+            map_spec: None,
         };
 
         let res = route_3d_materialized(&req).unwrap();
@@ -897,10 +1200,102 @@ mod tests {
                     from_pt: pads[2].center, to_pt: pads[3].center, from_bounds: pads[2].bounds, to_bounds: pads[3].bounds, priority: 5,
                 },
             ],
+            hints: vec![],
+            map_spec: None,
         };
         let res = route_3d_materialized(&req).unwrap();
         assert_eq!(res.unresolved.len(), 0);
         assert!(res.tracks.iter().any(|t| t.net == "N_A"));
         assert!(res.tracks.iter().any(|t| t.net == "N_B"));
+    }
+
+    #[test]
+    fn router_3d_escapes_fine_pitch_05mm_qfn_pad_cleanly_and_exports_coarse_map() {
+        let window = mk_box(0, 0, 6_000_000, 6_000_000);
+        // Simulate 5 fine-pitch 0.50 mm QFN right-edge pads (height 0.25mm, width 0.80mm, pitch 0.50mm)
+        let mut pads = Vec::new();
+        for k in -2i64..=2i64 {
+            let cy = k * 500_000;
+            pads.push(Pad3D {
+                id: format!("QFN_{k}"),
+                net: if k == 0 { "$2N30".into() } else { format!("ADJ_{k}") },
+                layer: 1,
+                center: PointNm { x_nm: -2_000_000, y_nm: cy },
+                bounds: mk_box(-2_000_000, cy, 400_000, 125_000),
+            });
+        }
+        // Destination cap C96 slightly up-right (like CODER -> C96)
+        let c96_pad = Pad3D {
+            id: "C96_1".into(),
+            net: "$2N30".into(),
+            layer: 1,
+            center: PointNm { x_nm: 1_500_000, y_nm: 2_200_000 },
+            bounds: mk_box(1_500_000, 2_200_000, 250_000, 250_000),
+        };
+        let qfn_mid = pads[2].clone();
+        pads.push(c96_pad.clone());
+
+        let req = Route3DRequest {
+            window,
+            usable: window,
+            grid_nm: 50_800,
+            layers: vec![1, 2],
+            track_width_nm: 200_000,
+            clearance_nm: 150_000,
+            via_hole_nm: 250_000,
+            via_diameter_nm: 450_000,
+            allow_vias: true,
+            obstacles: vec![],
+            existing_lines: vec![],
+            pads,
+            connections: vec![RouteConnection {
+                id: "CODER.14->C96.1".into(),
+                net: "$2N30".into(),
+                from_layer: 1,
+                to_layer: 1,
+                from_pt: qfn_mid.center,
+                to_pt: c96_pad.center,
+                from_bounds: qfn_mid.bounds,
+                to_bounds: c96_pad.bounds,
+                priority: 20,
+            }],
+            hints: vec![RouteHint3D::Corridor {
+                net: "$2N30".into(),
+                layer: 1,
+                bounds: BoundsNm {
+                    min_x_nm: -1_000_000,
+                    min_y_nm: -200_000,
+                    max_x_nm: 2_000_000,
+                    max_y_nm: 2_600_000,
+                },
+            }],
+            map_spec: Some(CoarseMapSpec {
+                cell_nm: 500_000,
+                parts: vec![
+                    CoarsePartBox {
+                        symbol: '@',
+                        ref_name: "CODER".into(),
+                        layer: 1,
+                        bounds: mk_box(-3_500_000, 0, 1_500_000, 1_500_000),
+                    },
+                    CoarsePartBox {
+                        symbol: 'A',
+                        ref_name: "C96".into(),
+                        layer: 1,
+                        bounds: mk_box(1_800_000, 2_200_000, 600_000, 400_000),
+                    },
+                ],
+            }),
+        };
+
+        let res = route_3d_materialized(&req).unwrap();
+        assert_eq!(res.unresolved.len(), 0, "fine-pitch 0.5mm QFN pad $2N30 must escape and route cleanly!");
+        assert!(!res.tracks.is_empty());
+        let cmap = res.coarse_map.expect("coarse map returned");
+        assert_eq!(cmap.layer_grids.len(), 2);
+        assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('@')));
+        assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('A')));
+        assert!(cmap.layer_grids[0].1.iter().any(|r| r.contains('=')));
+        assert!(!cmap.via_pockets.is_empty(), "should report all-layer clear via pockets");
     }
 }

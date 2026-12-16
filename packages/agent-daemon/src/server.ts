@@ -35,6 +35,13 @@ import {
 import { runPcbFullAudit, type OfficialDrcInput } from './pcb/reviewAuditService.js';
 import { getRustCoreStatus } from './pcb/rustCoreBridge.js';
 import {
+  formatVoxelMapForLlm,
+  translateGridPartMoves,
+  translateGridRouteHints,
+  type GridPartMoveInput,
+  type GridRouteHintInput,
+} from './pcb/voxelPlanService.js';
+import {
   buildModuleDigestFromReview,
   createChatProposalStore,
   detectLayoutDegradations,
@@ -1528,8 +1535,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           proposed_nets: proposedNets,
           unsupported_items: unsupported.map((s) => ({ net: s.net, reason: s.reason ?? '需人工核实' })),
           note: targetProposal
-            ? '已完成该多步试排方案的 M4b 只读同层补引线核验（已同步附加到工作台待审卡片），未向画布写入铜线。'
-            : '仅做 M4b 只读同层可核验铜线预估，未向画布写入铜线。',
+            ? '已完成该多步试排方案的 3D 实体补引线核验（已同步附加到工作台待审卡片），未向画布写入铜线。'
+            : '仅做 3D 实体可核验铜线预估，未向画布写入铜线。',
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -1545,6 +1552,269 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
                 hint: '当前工作台已有更新后的 live ticket，可调用 eda_pcb_inspect_selection({ ticket: latest_ticket }) 同步后继续。',
               }
             : {}),
+        });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/voxel-map' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const ticket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
+        const choice =
+          body.choice === 'translation' || body.choice === 'before' ? body.choice : 'best';
+        const proposalId =
+          typeof body.proposal_id === 'string' && body.proposal_id.trim()
+            ? body.proposal_id.trim()
+            : undefined;
+        const rawCellMm = typeof body.cell_mm === 'number' && Number.isFinite(body.cell_mm) ? body.cell_mm : 0.5;
+        const coarseCellNm = Math.round(Math.max(0.25, Math.min(2.0, rawCellMm)) * 1e6);
+        if (!ticket) {
+          sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
+          return;
+        }
+        const targetProposal = proposalId ? chatProposals.get(proposalId) : null;
+        if (proposalId && (!targetProposal || targetProposal.ticket !== ticket)) {
+          sendJson(400, { ok: false, error: 'proposal_id 无效、已过期或不属于当前 ticket' });
+          return;
+        }
+        const planOverride =
+          targetProposal && targetProposal.planSnapshot
+            ? (targetProposal.planSnapshot as Parameters<typeof pcbLayout.previewCopperForPlan>[1])
+            : undefined;
+        const preview = await pcbLayout.previewCopperForPlan(ticket, planOverride, choice, {
+          withMap: true,
+          coarseCellNm,
+        });
+        if (!preview.coarseMap) {
+          sendJson(500, { ok: false, error: 'Rust 3D 体素引擎不可用，无法导出三维字符矩阵' });
+          return;
+        }
+        const proposed = preview.segments.filter((s) => s.status === 'proposed');
+        const unresolved = preview.segments
+          .filter((s) => s.status === 'unsupported')
+          .map((s) => ({
+            conn: `${s.fromRef}${s.fromPin ? '.' + s.fromPin : ''}->${s.toRef ?? ''}${s.toPin ? '.' + s.toPin : ''}`,
+            net: s.net,
+            reason: s.reason ?? '需人工核实',
+          }));
+        const formatted = formatVoxelMapForLlm(preview.coarseMap, {
+          proposedTracks: proposed.length,
+          proposedVias: preview.vias.length,
+          unresolved,
+          proposedNets: [...new Set(proposed.map((s) => s.net))],
+          activeHintsCount: pcbLayout.getTicketRouteHints(ticket).length,
+        });
+        sendJson(200, {
+          ok: true,
+          ticket,
+          proposal_id: targetProposal?.id ?? null,
+          read_only: true,
+          ...formatted,
+          tip: '结合各层 ASCII 矩阵坐标 (col, row)，调用 eda_pcb_voxel_plan 即可按格挪动器件、为未连通网络涂走线走廊 (corridor) 或指定全层可打孔点 (v -> via)。',
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const latestTicket = /过期|失效|不存在|重新读取/.test(msg)
+          ? pcbLayout.getLatestTicketForSession()
+          : null;
+        sendJson(400, {
+          ok: false,
+          error: msg,
+          ...(latestTicket ? { latest_ticket: latestTicket } : {}),
+        });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/voxel-plan' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const ticket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
+        const proposalId =
+          typeof body.proposal_id === 'string' && body.proposal_id.trim()
+            ? body.proposal_id.trim()
+            : undefined;
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+        const sourceSessionId =
+          typeof body.source_session_id === 'string' && body.source_session_id.trim()
+            ? body.source_session_id.trim()
+            : undefined;
+        const rawCellMm = typeof body.cell_mm === 'number' && Number.isFinite(body.cell_mm) ? body.cell_mm : 0.5;
+        const coarseCellNm = Math.round(Math.max(0.25, Math.min(2.0, rawCellMm)) * 1e6);
+        const clearHints = body.clear_hints === true;
+        const rawPartMoves = Array.isArray(body.part_moves) ? (body.part_moves as GridPartMoveInput[]) : [];
+        const rawRouteHints = Array.isArray(body.route_hints) ? (body.route_hints as GridRouteHintInput[]) : [];
+
+        if (!ticket) {
+          sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
+          return;
+        }
+        if (!clearHints && !rawPartMoves.length && !rawRouteHints.length) {
+          sendJson(400, { ok: false, error: '请至少提供 part_moves、route_hints 或 clear_hints: true 之一' });
+          return;
+        }
+        const parentProposal = proposalId ? chatProposals.get(proposalId) : null;
+        if (proposalId && (!parentProposal || parentProposal.ticket !== ticket)) {
+          sendJson(400, { ok: false, error: 'proposal_id 无效、已过期或不属于当前 ticket' });
+          return;
+        }
+        const basePlanOverride =
+          parentProposal && parentProposal.planSnapshot
+            ? (parentProposal.planSnapshot as Parameters<typeof pcbLayout.simulateTicketEdit>[3])
+            : undefined;
+
+        // 1. Obtain the exact coarse map coordinate frame matching the current state
+        const framePreview = await pcbLayout.previewCopperForPlan(ticket, basePlanOverride, 'best', {
+          withMap: true,
+          coarseCellNm,
+        });
+        if (!framePreview.coarseMap) {
+          sendJson(500, { ok: false, error: 'Rust 3D 体素引擎不可用' });
+          return;
+        }
+        const frameMap = framePreview.coarseMap;
+
+        // 2. Apply discrete grid part moves if requested (through the exact same non-Klotski staging path)
+        let activeProposal = parentProposal;
+        let nextPlan = basePlanOverride;
+        let pendingCollisions: Awaited<ReturnType<typeof pcbLayout.simulateTicketEdit>>['pendingCollisions'] = [];
+        let readyToAdopt = true;
+        let metricsDiff: ReturnType<typeof diffReviewMetrics> | undefined;
+
+        if (rawPartMoves.length > 0) {
+          const ctx = pcbLayout.getTicketContext(ticket);
+          if (!ctx) {
+            sendJson(400, { ok: false, error: '预览票据已过期，请先调用 eda_pcb_inspect_selection' });
+            return;
+          }
+          const partCentersByRef = new Map<string, { xNm: number; yNm: number }>();
+          const currentMoves = (basePlanOverride ?? ctx.plan).moves;
+          for (const m of currentMoves) {
+            const p = ctx.scene.parts.find((x) => x.id === m.id);
+            if (p) {
+              partCentersByRef.set(m.ref.toUpperCase(), {
+                xNm: p.xNm + m.dxNm,
+                yNm: p.yNm + m.dyNm,
+              });
+            }
+          }
+          const edit = translateGridPartMoves(frameMap, rawPartMoves, partCentersByRef);
+          if (edit) {
+            const sim = await pcbLayout.simulateTicketEdit(ticket, edit, undefined, basePlanOverride);
+            nextPlan = sim.plan;
+            pendingCollisions = sim.pendingCollisions;
+            readyToAdopt = sim.readyToAdopt;
+            const priorEdits = parentProposal?.edits ?? (parentProposal?.edit ? [parentProposal.edit] : []);
+            const edits = [...priorEdits, sim.edit];
+            const cumulativeMetricsDiff = diffReviewMetrics(
+              extractReviewMetrics(sim.ticketBaselineReview),
+              extractReviewMetrics(sim.afterReview),
+            );
+            metricsDiff = cumulativeMetricsDiff;
+            const simPartNames = new Map(
+              sim.scene.parts.filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
+            );
+            const afterDeg = detectLayoutDegradations(sim.afterReview, sim.brief, sim.constraints, simPartNames);
+            const summary = `${edits.length > 1 ? `[${edits.length} 步联动] ` : ''}${reason || `${sim.anchorRef} 3D 网格规划微调`}`;
+            if (parentProposal) chatProposals.dismiss(parentProposal.id);
+            activeProposal = chatProposals.add({
+              session: sim.session,
+              ticket: sim.ticket,
+              anchorRef: sim.anchorRef,
+              kind: 'trial_edit',
+              summary,
+              reason,
+              edit: sim.edit,
+              edits,
+              parentProposalId: parentProposal?.id,
+              sourceSessionId: sourceSessionId ?? parentProposal?.sourceSessionId,
+              planSnapshot: sim.plan,
+              pendingCollisionsCount: sim.pendingCollisions.length,
+              readyToAdopt: sim.readyToAdopt,
+              metricsDiff: cumulativeMetricsDiff,
+              warning: sim.warning,
+              degradations: afterDeg,
+              previewPngBase64: sim.previewPngBase64,
+            });
+          }
+        }
+
+        // 3. Apply 3D voxel routing hints (corridors / preferred vias / keepouts) directly to the live ticket
+        const translatedHints = translateGridRouteHints(frameMap, rawRouteHints);
+        let activeHintsCount = pcbLayout.getTicketRouteHints(ticket).length;
+        if (clearHints && translatedHints.length === 0) {
+          activeHintsCount = pcbLayout.setTicketRouteHints(ticket, [], 'clear').length;
+        } else if (clearHints && translatedHints.length > 0) {
+          activeHintsCount = pcbLayout.setTicketRouteHints(ticket, translatedHints, 'replace').length;
+        } else if (translatedHints.length > 0) {
+          activeHintsCount = pcbLayout.setTicketRouteHints(ticket, translatedHints, 'append').length;
+        }
+
+        // 4. Immediately re-run Rust 3D routing + export updated 3D character matrix
+        const afterPreview = await pcbLayout.previewCopperForPlan(ticket, nextPlan, 'best', {
+          withMap: true,
+          coarseCellNm,
+        });
+        const proposed = afterPreview.segments.filter((s) => s.status === 'proposed');
+        const unresolved = afterPreview.segments
+          .filter((s) => s.status === 'unsupported')
+          .map((s) => ({
+            conn: `${s.fromRef}${s.fromPin ? '.' + s.fromPin : ''}->${s.toRef ?? ''}${s.toPin ? '.' + s.toPin : ''}`,
+            net: s.net,
+            reason: s.reason ?? '需人工核实',
+          }));
+        const proposedNets = [...new Set(proposed.map((s) => s.net))];
+
+        if (activeProposal && readyToAdopt) {
+          chatProposals.attachCopper(activeProposal.id, {
+            proposedCount: proposed.length,
+            unsupportedCount: unresolved.length,
+            exits: afterPreview.exits,
+            unresolvedExits: afterPreview.unresolvedExits,
+            proposedNets,
+            widthMm: afterPreview.widthMm,
+            checkedAt: Date.now(),
+          });
+        }
+
+        const formatted = afterPreview.coarseMap
+          ? formatVoxelMapForLlm(afterPreview.coarseMap, {
+              proposedTracks: proposed.length,
+              proposedVias: afterPreview.vias.length,
+              unresolved,
+              proposedNets,
+              activeHintsCount,
+            })
+          : null;
+
+        sendJson(200, {
+          ok: true,
+          ticket,
+          proposal_id: activeProposal?.id ?? null,
+          ready_to_adopt: readyToAdopt,
+          pending_collisions_count: pendingCollisions.length,
+          pending_collisions: pendingCollisions,
+          ...(metricsDiff ? { metrics_diff: metricsDiff } : {}),
+          hints_applied: translatedHints.length,
+          active_hints_count: activeHintsCount,
+          ...(formatted ?? {}),
+          note:
+            pendingCollisions.length > 0
+              ? `已完成 3D 网格规划更新（尚有 ${pendingCollisions.length} 处临时重叠，请继续按网格挪开冲突邻件清零碰撞）。`
+              : unresolved.length === 0
+                ? `✅ 3D 网格规划已生效且全部 ${proposed.length} 段铜线（${afterPreview.vias.length} 过孔）已 0 冲突连通！工作台「3. 走线」已同步使用本次三维走廊规划。`
+                : `已完成 3D 网格重算：连通 ${proposed.length} 段（${afterPreview.vias.length} 过孔），仍有 ${unresolved.length} 处未连通（已在矩阵标 !），可继续涂 corridor 或在 v 格点放 via 引导。`,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const latestTicket = /过期|失效|不存在|重新读取/.test(msg)
+          ? pcbLayout.getLatestTicketForSession()
+          : null;
+        sendJson(400, {
+          ok: false,
+          error: msg,
+          ...(latestTicket ? { latest_ticket: latestTicket } : {}),
         });
       }
       return;

@@ -183,6 +183,32 @@ impl VoxelGrid3D {
         }
     }
 
+    /// Restore a pad's exact un-inflated copper interior after clearance halos are rasterized,
+    /// ensuring fine-pitch QFN/LQFP pads are never sealed off to `FLAG_SOLID` by adjacent pads.
+    pub fn restore_pad_interior(&mut self, z: usize, bounds: BoundsNm, net_id: u16) {
+        if z >= self.layers.len() || net_id == 0 {
+            return;
+        }
+        let x0 = (bounds.min_x_nm - self.origin_x_nm).div_euclid(self.grid_nm);
+        let x1 = (bounds.max_x_nm - self.origin_x_nm).div_euclid(self.grid_nm);
+        let y0 = (bounds.min_y_nm - self.origin_y_nm).div_euclid(self.grid_nm);
+        let y1 = (bounds.max_y_nm - self.origin_y_nm).div_euclid(self.grid_nm);
+        if x1 < 0 || y1 < 0 || x0 >= self.width as i64 || y0 >= self.height as i64 {
+            return;
+        }
+        let gx0 = x0.max(0) as usize;
+        let gx1 = x1.min((self.width - 1) as i64) as usize;
+        let gy0 = y0.max(0) as usize;
+        let gy1 = y1.min((self.height - 1) as i64) as usize;
+        let clean_net = net_id & NET_MASK;
+        for gy in gy0..=gy1 {
+            let row = (z * self.height + gy) * self.width;
+            for gx in gx0..=gx1 {
+                self.base_cells[row + gx] = FLAG_PAD | clean_net;
+            }
+        }
+    }
+
     /// Rasterize a rectangle across ALL signal layers (e.g. through-hole pad / via / board keepout).
     pub fn rasterize_base_rect_all_layers(
         &mut self,
@@ -439,6 +465,237 @@ impl VoxelGrid3D {
         }
         conflicts
     }
+
+    /// Project the fine 2-mil 3D voxel grid into a compact multi-layer coarse semantic
+    /// ASCII matrix (default 0.50 mm/cell, row 0 = visual top / maxY, col 0 = left / minX)
+    /// designed specifically for LLM spatial reasoning and discrete grid planning.
+    pub fn export_coarse_map(
+        &self,
+        requested_cell_nm: i64,
+        parts: &[CoarsePartBox],
+        unresolved_segments: &[(PointNm, PointNm)],
+        via_clear_cells: usize,
+    ) -> CoarseVoxelMap {
+        let max_coarse_dim = 44i64;
+        let fine_span_x = (self.width as i64) * self.grid_nm;
+        let fine_span_y = (self.height as i64) * self.grid_nm;
+        let base_step = requested_cell_nm.max(self.grid_nm);
+        let fine_per_coarse = ((base_step + self.grid_nm / 2) / self.grid_nm).max(1);
+        let min_step_for_cap =
+            ((fine_span_x.max(fine_span_y) + max_coarse_dim * self.grid_nm - 1) / (max_coarse_dim * self.grid_nm))
+                .max(1);
+        let stride = fine_per_coarse.max(min_step_for_cap) as usize;
+        let cell_nm = (stride as i64) * self.grid_nm;
+
+        let cols = ((self.width + stride - 1) / stride).max(1);
+        let rows = ((self.height + stride - 1) / stride).max(1);
+        let top_y_nm = self.origin_y_nm + (rows as i64) * cell_nm;
+
+        let world_to_col = |x_nm: i64| -> usize {
+            ((x_nm - self.origin_x_nm).div_euclid(cell_nm)).clamp(0, (cols - 1) as i64) as usize
+        };
+        let world_to_row = |y_nm: i64| -> usize {
+            let from_bottom =
+                ((y_nm - self.origin_y_nm).div_euclid(cell_nm)).clamp(0, (rows - 1) as i64) as usize;
+            rows - 1 - from_bottom
+        };
+
+        // Precompute legend entries (bounding col/row span per labeled part)
+        let mut legend: Vec<CoarseLegendEntry> = Vec::with_capacity(parts.len());
+        for p in parts {
+            let c0 = world_to_col(p.bounds.min_x_nm);
+            let c1 = world_to_col(p.bounds.max_x_nm);
+            let r0 = world_to_row(p.bounds.max_y_nm);
+            let r1 = world_to_row(p.bounds.min_y_nm);
+            legend.push(CoarseLegendEntry {
+                symbol: p.symbol,
+                ref_name: p.ref_name.clone(),
+                layer: p.layer,
+                col0: c0.min(c1),
+                row0: r0.min(r1),
+                col1: c0.max(c1),
+                row1: r0.max(r1),
+            });
+        }
+
+        // Precompute unresolved segment markers on coarse grid
+        let mut alert_cells = vec![false; rows * cols];
+        for &(a, b) in unresolved_segments {
+            let steps = 24i64;
+            for s in 0..=steps {
+                let x = a.x_nm + ((b.x_nm - a.x_nm) * s) / steps;
+                let y = a.y_nm + ((b.y_nm - a.y_nm) * s) / steps;
+                let c = world_to_col(x);
+                let r = world_to_row(y);
+                alert_cells[r * cols + c] = true;
+            }
+        }
+
+        // Precompute all-layer via-ready cells (sampled at coarse cell center)
+        let mut via_ready = vec![false; rows * cols];
+        let mut via_pockets: Vec<CoarseViaPocket> = Vec::new();
+        if self.layers.len() > 1 {
+            for r in 0..rows {
+                let fy_from_bottom = rows - 1 - r;
+                let gy = (fy_from_bottom * stride + stride / 2).min(self.height - 1);
+                for c in 0..cols {
+                    let gx = (c * stride + stride / 2).min(self.width - 1);
+                    if self.can_place_via(gx, gy, via_clear_cells, 0, false).is_some() {
+                        via_ready[r * cols + c] = true;
+                    }
+                }
+            }
+            // Collect well-spaced via pockets (stride 3 coarse cells) closest to grid center
+            let mid_c = (cols / 2) as isize;
+            let mid_r = (rows / 2) as isize;
+            let mut candidates: Vec<(isize, usize, usize, i64, i64)> = Vec::new();
+            for r in (1..rows.saturating_sub(1)).step_by(2) {
+                for c in (1..cols.saturating_sub(1)).step_by(2) {
+                    if !via_ready[r * cols + c] {
+                        continue;
+                    }
+                    let fy_from_bottom = rows - 1 - r;
+                    let gx = (c * stride + stride / 2).min(self.width - 1);
+                    let gy = (fy_from_bottom * stride + stride / 2).min(self.height - 1);
+                    let pt = self.cell_to_world(gx, gy);
+                    let d = (c as isize - mid_c).abs() + (r as isize - mid_r).abs();
+                    candidates.push((d, c, r, pt.x_nm, pt.y_nm));
+                }
+            }
+            candidates.sort_by_key(|x| x.0);
+            for (_, col, row, x_nm, y_nm) in candidates.into_iter().take(12) {
+                via_pockets.push(CoarseViaPocket { col, row, x_nm, y_nm });
+            }
+        }
+
+        let mut layer_grids: Vec<(i32, Vec<String>)> = Vec::with_capacity(self.layers.len());
+        for (z, &layer_id) in self.layers.iter().enumerate() {
+            let mut grid_rows = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut line = String::with_capacity(cols);
+                let fy_from_bottom = rows - 1 - r;
+                let gy0 = (fy_from_bottom * stride).min(self.height - 1);
+                let gy1 = ((fy_from_bottom + 1) * stride - 1).min(self.height - 1);
+                for c in 0..cols {
+                    let gx0 = (c * stride).min(self.width - 1);
+                    let gx1 = ((c + 1) * stride - 1).min(self.width - 1);
+
+                    // 1. Check labeled part occupancy on this layer (anchor '@' takes priority)
+                    let mut part_sym: Option<char> = None;
+                    for leg in &legend {
+                        if leg.layer == layer_id && c >= leg.col0 && c <= leg.col1 && r >= leg.row0 && r <= leg.row1 {
+                            if leg.symbol == '@' {
+                                part_sym = Some('@');
+                                break;
+                            }
+                            if part_sym.is_none() {
+                                part_sym = Some(leg.symbol);
+                            }
+                        }
+                    }
+
+                    // 2. Scan fine 2-mil voxels inside this coarse cell
+                    let mut has_via = false;
+                    let mut has_trace = false;
+                    let mut has_solid = false;
+                    let mut has_free = false;
+                    for gy in gy0..=gy1 {
+                        let row_off = (z * self.height + gy) * self.width;
+                        for gx in gx0..=gx1 {
+                            let idx = row_off + gx;
+                            let b = self.base_cells[idx];
+                            let d = self.dyn_cells[idx];
+                            if ((b | d) & FLAG_VIA) != 0 {
+                                has_via = true;
+                            }
+                            if ((b | d) & FLAG_TRACE) != 0 {
+                                has_trace = true;
+                            }
+                            if (b & FLAG_SOLID) != 0 {
+                                has_solid = true;
+                            }
+                            if b == 0 && d == 0 {
+                                has_free = true;
+                            }
+                        }
+                    }
+
+                    let ch = if has_via {
+                        'o'
+                    } else if let Some(sym) = part_sym {
+                        sym
+                    } else if has_trace {
+                        '='
+                    } else if alert_cells[r * cols + c] && z == 0 {
+                        '!'
+                    } else if has_solid && !has_free {
+                        '#'
+                    } else if via_ready[r * cols + c] {
+                        'v'
+                    } else if has_solid {
+                        '#'
+                    } else {
+                        '.'
+                    };
+                    line.push(ch);
+                }
+                grid_rows.push(line);
+            }
+            layer_grids.push((layer_id, grid_rows));
+        }
+
+        CoarseVoxelMap {
+            origin_x_nm: self.origin_x_nm,
+            origin_y_nm: self.origin_y_nm,
+            top_y_nm,
+            cell_nm,
+            cols,
+            rows,
+            legend,
+            via_pockets,
+            layer_grids,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoarsePartBox {
+    pub symbol: char,
+    pub ref_name: String,
+    pub layer: i32,
+    pub bounds: BoundsNm,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoarseLegendEntry {
+    pub symbol: char,
+    pub ref_name: String,
+    pub layer: i32,
+    pub col0: usize,
+    pub row0: usize,
+    pub col1: usize,
+    pub row1: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoarseViaPocket {
+    pub col: usize,
+    pub row: usize,
+    pub x_nm: i64,
+    pub y_nm: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoarseVoxelMap {
+    pub origin_x_nm: i64,
+    pub origin_y_nm: i64,
+    pub top_y_nm: i64,
+    pub cell_nm: i64,
+    pub cols: usize,
+    pub rows: usize,
+    pub legend: Vec<CoarseLegendEntry>,
+    pub via_pockets: Vec<CoarseViaPocket>,
+    pub layer_grids: Vec<(i32, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

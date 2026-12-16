@@ -12,6 +12,7 @@ import {
 } from './rustCoreBridge.js';
 import { EDGE, expand, GAP, GRID, REACH, type Body, type Scene } from './scene.js';
 import { common, type SignalIndex } from './signalPaths.js';
+import { localSupply } from './signalGroups.js';
 
 export interface RelaxedPlanBuildResult {
   engine: 'rust-relaxed';
@@ -103,6 +104,33 @@ export async function buildRelaxedProposal(
     .filter((pair) => pair.legs.length === 2)
     .map((pair) => [pair.legs[0].body.id, pair.legs[1].body.id]);
 
+  // Detect RC/LC power-filter daisy chains (`A5V -> R30 -> C84 -> C83 -> C85 -> CODER`).
+  // Enforce monotone current-flow placement: smallest HF cap closest to IC, bulk caps middle,
+  // series feed resistor/bead outermost facing external supply (never a T-stub bypass!).
+  const activeIdSet = new Set(active.map((a) => a.body.id));
+  const confirmed = (c: Body) => Boolean(c.ref && c.addIntoBom !== false);
+  const feedIdSet = new Set<string>();
+  const chains: string[][] = [];
+  const seenChainNets = new Set<string>();
+  for (const { pin } of active) {
+    if (!pin.net || seenChainNets.has(pin.net)) continue;
+    seenChainNets.add(pin.net);
+    const sup = localSupply(byNet, anchor, pin.net, confirmed);
+    if (!sup) continue;
+    const capIds = sup.caps
+      .filter((c) => activeIdSet.has(c.id))
+      .sort((a, b) => {
+        const areaA = (a.bounds.maxXNm - a.bounds.minXNm) * (a.bounds.maxYNm - a.bounds.minYNm);
+        const areaB = (b.bounds.maxXNm - b.bounds.minXNm) * (b.bounds.maxYNm - b.bounds.minYNm);
+        return areaA - areaB || a.ref.localeCompare(b.ref);
+      })
+      .map((c) => c.id);
+    if (capIds.length > 0 && activeIdSet.has(sup.feed.id)) {
+      feedIdSet.add(sup.feed.id);
+      chains.push([...capIds, sup.feed.id]);
+    }
+  }
+
   const priorityRefSet = new Set(
     (constraints?.priority_targets ?? [])
       .filter((p) => p.target_ic.toUpperCase() === anchor.ref.toUpperCase())
@@ -120,7 +148,8 @@ export async function buildRelaxedProposal(
     const isSmallCap = isCap && spanNm <= 1_800_000;
     let priority = 5;
     if (priorityRefSet.has(body.ref.toUpperCase())) priority = 30;
-    else if (isSmallCap) priority = 20;
+    else if (feedIdSet.has(body.id)) priority = -20; // RC/LC feed resistor sits outermost facing supply rail
+    else if (isSmallCap) priority = 25;
     else if (/^R\d+$/i.test(body.ref)) priority = 10;
     else if (isBulk) priority = -10;
 
@@ -159,6 +188,7 @@ export async function buildRelaxedProposal(
     exitPins,
     parts,
     pairs,
+    chains,
     gapNm: GAP,
     comfortGapNm: 550_000, // 0.55 mm neat routing channel between neighbors
     corridorBufferNm,

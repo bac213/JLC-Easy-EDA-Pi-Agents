@@ -11,8 +11,10 @@
 use eda_core::clearance::{audit_clearance, AuditFixed, AuditPart, ClearanceRequest};
 use eda_core::relaxed::{solve_relaxed, ExitPin, RelaxedPart, RelaxedRequest, Side};
 use eda_core::router3d::{
-    route_3d_materialized, Obstacle3D, Pad3D, Route3DRequest, RouteConnection, SegmentObstacle3D,
+    route_3d_materialized, CoarseMapSpec, Obstacle3D, Pad3D, Route3DRequest, RouteConnection,
+    RouteHint3D, SegmentObstacle3D,
 };
+use eda_core::voxel3d::CoarsePartBox;
 use eda_core::{solve_peripherals, BoundsNm, Peripheral, PlacementProblem, PointNm};
 use std::io::{self, BufRead, Write};
 
@@ -67,6 +69,9 @@ enum ActiveFrame {
         existing_lines: Vec<SegmentObstacle3D>,
         pads: Vec<Pad3D>,
         connections: Vec<RouteConnection>,
+        hints: Vec<RouteHint3D>,
+        map_cell_nm: Option<i64>,
+        map_parts: Vec<CoarsePartBox>,
         parse_err: Option<String>,
     },
     Relaxed {
@@ -82,6 +87,7 @@ enum ActiveFrame {
         exit_pins: Vec<ExitPin>,
         parts: Vec<RelaxedPart>,
         pairs: Vec<(String, String)>,
+        chains: Vec<Vec<String>>,
         parse_err: Option<String>,
     },
     Clearance {
@@ -196,6 +202,9 @@ fn main() {
                     existing_lines,
                     pads,
                     connections,
+                    hints,
+                    map_cell_nm,
+                    map_parts,
                     parse_err,
                 } => {
                     let result = if let Some(err) = parse_err {
@@ -216,6 +225,11 @@ fn main() {
                                 existing_lines,
                                 pads,
                                 connections,
+                                hints,
+                                map_spec: map_cell_nm.map(|cell_nm| CoarseMapSpec {
+                                    cell_nm,
+                                    parts: map_parts,
+                                }),
                             }),
                             _ => Err("missing WINDOW or USABLE".to_string()),
                         }
@@ -268,6 +282,44 @@ fn main() {
                                     sanitize_field(&u.reason)
                                 );
                             }
+                            if let Some(cmap) = res.coarse_map {
+                                let _ = writeln!(
+                                    out,
+                                    "MAP_META\t{}\t{}\t{}\t{}\t{}\t{}",
+                                    cmap.origin_x_nm,
+                                    cmap.origin_y_nm,
+                                    cmap.top_y_nm,
+                                    cmap.cell_nm,
+                                    cmap.cols,
+                                    cmap.rows
+                                );
+                                for leg in cmap.legend {
+                                    let _ = writeln!(
+                                        out,
+                                        "MAP_LEGEND\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                        leg.symbol,
+                                        sanitize_field(&leg.ref_name),
+                                        leg.layer,
+                                        leg.col0,
+                                        leg.row0,
+                                        leg.col1,
+                                        leg.row1
+                                    );
+                                }
+                                for vp in cmap.via_pockets {
+                                    let _ = writeln!(
+                                        out,
+                                        "MAP_VIA\t{}\t{}\t{}\t{}",
+                                        vp.col, vp.row, vp.x_nm, vp.y_nm
+                                    );
+                                }
+                                for (layer_id, rows) in cmap.layer_grids {
+                                    let _ = writeln!(out, "MAP_LAYER\t{}\t{}", layer_id, rows.len());
+                                    for row in rows {
+                                        let _ = writeln!(out, "MAP_ROW\t{}", row);
+                                    }
+                                }
+                            }
                             let _ = writeln!(out, "END");
                         }
                         Err(msg) => {
@@ -289,6 +341,7 @@ fn main() {
                     exit_pins,
                     parts,
                     pairs,
+                    chains,
                     parse_err,
                 } => {
                     let result = if let Some(err) = parse_err {
@@ -302,6 +355,7 @@ fn main() {
                                 exit_pins,
                                 parts,
                                 pairs,
+                                chains,
                                 gap_nm,
                                 comfort_gap_nm,
                                 corridor_buffer_nm,
@@ -485,6 +539,9 @@ fn main() {
                     existing_lines: Vec::new(),
                     pads: Vec::new(),
                     connections: Vec::new(),
+                    hints: Vec::new(),
+                    map_cell_nm: None,
+                    map_parts: Vec::new(),
                     parse_err,
                 };
                 continue;
@@ -523,6 +580,7 @@ fn main() {
                     exit_pins: Vec::new(),
                     parts: Vec::new(),
                     pairs: Vec::new(),
+                    chains: Vec::new(),
                     parse_err,
                 };
                 continue;
@@ -633,6 +691,9 @@ fn main() {
                 existing_lines,
                 pads,
                 connections,
+                hints,
+                map_cell_nm,
+                map_parts,
                 parse_err,
                 ..
             } => {
@@ -761,6 +822,93 @@ fn main() {
                                 Err(e) => *parse_err = Some(e),
                             }
                         }
+                        "HINT_CORRIDOR" => {
+                            let parsed = (|| -> Result<RouteHint3D, String> {
+                                if cols.len() < 7 {
+                                    return Err("HINT_CORRIDOR requires 7 tab columns".to_string());
+                                }
+                                Ok(RouteHint3D::Corridor {
+                                    net: cols[1].to_string(),
+                                    layer: parse_i32(Some(cols[2]), "hint.layer")?,
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[3]), "hint.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[4]), "hint.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[5]), "hint.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[6]), "hint.max_y")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(h) => hints.push(h),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "HINT_VIA" => {
+                            let parsed = (|| -> Result<RouteHint3D, String> {
+                                if cols.len() < 4 {
+                                    return Err("HINT_VIA requires 4 tab columns".to_string());
+                                }
+                                Ok(RouteHint3D::PreferVia {
+                                    net: cols[1].to_string(),
+                                    x_nm: parse_i64(Some(cols[2]), "hint.vx")?,
+                                    y_nm: parse_i64(Some(cols[3]), "hint.vy")?,
+                                })
+                            })();
+                            match parsed {
+                                Ok(h) => hints.push(h),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "HINT_KEEPOUT" => {
+                            let parsed = (|| -> Result<RouteHint3D, String> {
+                                if cols.len() < 7 {
+                                    return Err("HINT_KEEPOUT requires 7 tab columns".to_string());
+                                }
+                                Ok(RouteHint3D::Keepout {
+                                    layer: parse_i32(Some(cols[1]), "keepout.layer")?,
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[2]), "keepout.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[3]), "keepout.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[4]), "keepout.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[5]), "keepout.max_y")?,
+                                    },
+                                    allow_net: cols[6].to_string(),
+                                })
+                            })();
+                            match parsed {
+                                Ok(h) => hints.push(h),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "WITH_MAP" => {
+                            match parse_i64(cols.get(1).copied(), "map.cell_nm") {
+                                Ok(c) => *map_cell_nm = Some(c),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "MPART" => {
+                            let parsed = (|| -> Result<CoarsePartBox, String> {
+                                if cols.len() < 8 {
+                                    return Err("MPART requires 8 tab columns".to_string());
+                                }
+                                let sym = cols[1].chars().next().unwrap_or('?');
+                                Ok(CoarsePartBox {
+                                    symbol: sym,
+                                    ref_name: cols[2].to_string(),
+                                    layer: parse_i32(Some(cols[3]), "mpart.layer")?,
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[4]), "mpart.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[5]), "mpart.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[6]), "mpart.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[7]), "mpart.max_y")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(mp) => map_parts.push(mp),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
                         other => *parse_err = Some(format!("unknown ROUTE3D directive: {other}")),
                     }
                 }
@@ -772,6 +920,7 @@ fn main() {
                 exit_pins,
                 parts,
                 pairs,
+                chains,
                 parse_err,
                 ..
             } => {
@@ -868,6 +1017,13 @@ fn main() {
                                 *parse_err = Some("RPAIR requires 3 tab columns".to_string());
                             } else {
                                 pairs.push((cols[1].to_string(), cols[2].to_string()));
+                            }
+                        }
+                        "RCHAIN" => {
+                            if cols.len() < 3 {
+                                *parse_err = Some("RCHAIN requires at least 3 tab columns".to_string());
+                            } else {
+                                chains.push(cols[1..].iter().map(|s| s.to_string()).collect());
                             }
                         }
                         other => *parse_err = Some(format!("unknown RELAXED directive: {other}")),

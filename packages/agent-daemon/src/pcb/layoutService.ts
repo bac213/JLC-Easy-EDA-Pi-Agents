@@ -23,7 +23,9 @@ import {
   flattenApprovedVias,
   flattenProposedCopper3D,
   previewCopperMaterialized,
+  type PreviewCopper3DOptions,
 } from './copperPreview3D.js';
+import type { RouteHint3DInput } from './rustCoreBridge.js';
 import type { CopperEvidence } from './pcbCopperCapture.js';
 import type { ApprovedCopperStroke, ApprovedVia } from './pcbCanvasTx.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -54,6 +56,7 @@ type CopperSnapshot = {
 type LayoutMode = 'relaxed' | 'compact';
 type Ticket = { session: string; target: Scene['target']; selected: string[]; stamp: string; expires: number; plan: Proposal; translation?: Proposal;
   layoutMode?: LayoutMode;
+  routeHints?: RouteHint3DInput[];
   advice?:PriorityAdvice; before?:Proposal; copper?: CopperSnapshot;
   discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>; groupChanges:Map<string,string[]>; previous?:Proposal;
     root:Prepared;history:History;fromBefore:boolean} };
@@ -415,7 +418,13 @@ export function createPcbLayout(
       const {scene,root,history}=cache;
       const guides=body.choice==='translation'?undefined:
         history.length?inspectEdit(scene,plan,root.priorities,root.feeds):root;
-      const preview = await previewCopperMaterialized(scene, plan, drawing(scene, plan, guides), evidence);
+      const preview = await previewCopperMaterialized(
+        scene,
+        plan,
+        drawing(scene, plan, guides),
+        evidence,
+        { hints: current.routeHints },
+      );
       valid();
       const copperChoice = body.choice as 'best' | 'translation' | 'before';
       const strokes = flattenProposedCopper3D(preview.segments);
@@ -1106,10 +1115,36 @@ export function createPcbLayout(
     return auditPlanClearance(cache.scene, plan, cache.toggled);
   }
 
+  function setTicketRouteHints(
+    ticket: string,
+    hints: RouteHint3DInput[],
+    mode: 'replace' | 'append' | 'clear' = 'append',
+  ): RouteHint3DInput[] {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    requireState(current, '预览票据已过期，请重新读取选区');
+    current.expires = renew(current.expires);
+    const next =
+      mode === 'clear'
+        ? []
+        : mode === 'replace'
+          ? hints.slice()
+          : [...(current.routeHints ?? []), ...hints];
+    current.routeHints = next.slice(-64);
+    current.copper = undefined; // force fresh copper digest with updated hints
+    return current.routeHints;
+  }
+
+  function getTicketRouteHints(ticket: string): RouteHint3DInput[] {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    return pending.get(ticket)?.routeHints?.slice() ?? [];
+  }
+
   async function previewCopperForPlan(
     ticket: string,
     planOverride?: Proposal,
     choice: 'best' | 'translation' | 'before' = 'best',
+    options: PreviewCopper3DOptions = {},
   ) {
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     const current = pending.get(ticket);
@@ -1150,7 +1185,17 @@ export function createPcbLayout(
         : resolvedChoice === 'translation'
           ? undefined
           : root;
-    const preview = await previewCopperMaterialized(scene, plan, drawing(scene, plan, guides), evidence);
+    const effectiveHints = options.hints ?? current.routeHints;
+    const preview = await previewCopperMaterialized(
+      scene,
+      plan,
+      drawing(scene, plan, guides),
+      evidence,
+      {
+        ...options,
+        ...(effectiveHints?.length ? { hints: effectiveHints } : {}),
+      },
+    );
     valid();
     return { ...preview, effectiveChoice: resolvedChoice };
   }
@@ -1162,6 +1207,8 @@ export function createPcbLayout(
     simulateTicketEdit,
     adoptProposalPlan,
     auditProposalPlan,
+    setTicketRouteHints,
+    getTicketRouteHints,
     previewCopperForPlan,
     renderTicketPreviewPng,
   });

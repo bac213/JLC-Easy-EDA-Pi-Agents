@@ -85,14 +85,18 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
         expect(toolsArg).toContain("eda_pcb_inspect_selection");
         expect(toolsArg).toContain("eda_pcb_trial_edit");
         expect(toolsArg).toContain("eda_pcb_preview_copper");
+        expect(toolsArg).toContain("eda_pcb_voxel_map");
+        expect(toolsArg).toContain("eda_pcb_voxel_plan");
         expect(toolsArg).toContain("eda_pcb_constraints");
         expect(toolsArg).toContain("eda_pcb_export_module_digest");
       } else {
         expect(toolsArg).not.toContain("eda_pcb_trial_edit");
+        expect(toolsArg).not.toContain("eda_pcb_voxel_plan");
         expect(toolsArg).not.toContain("eda_pcb_export_module_digest");
       }
       if (role === "pcb_review") {
         expect(toolsArg).toContain("eda_pcb_full_audit");
+        expect(toolsArg).toContain("eda_pcb_voxel_map");
         expect(toolsArg).toContain("eda_pcb_load_module_digests");
       } else {
         expect(toolsArg).not.toContain("eda_pcb_full_audit");

@@ -61,6 +61,8 @@ pub struct RelaxedRequest {
     pub parts: Vec<RelaxedPart>,
     /// Optional symmetric/differential part pairs (indices or ids resolved via `pairs`).
     pub pairs: Vec<(String, String)>,
+    /// Optional RC/LC power-filter daisy chains ordered from IC-nearest cap -> bulk caps -> outer feed resistor.
+    pub chains: Vec<Vec<String>>,
     /// Hard minimum clearance (nm), e.g. 300_000 (0.3 mm).
     pub gap_nm: i64,
     /// Soft preferred routing channel gap between parts (nm), e.g. 550_000 (0.55 mm).
@@ -666,6 +668,48 @@ fn evaluate(
             let pb = tan_center(sb.bounds, sb.side);
             if (ta < tb && pa > pb) || (ta > tb && pa < pb) {
                 cost += 14_000.0;
+            }
+        }
+    }
+
+    // RC/LC power-filter inline daisy-chain flow:
+    // Every chain is ordered `[hf_cap_closest_to_ic, ..., bulk_cap, series_feed_resistor]`.
+    // Enforce strictly increasing distance from the IC pin (so current MUST flow through every
+    // filter cap pad on its way from the series resistor into the IC — zero T-stub bypass!)
+    // and reward compact linear collinear hops between adjacent chain members.
+    for chain_ids in &req.chains {
+        if chain_ids.len() < 2 {
+            continue;
+        }
+        let idxs: Vec<usize> = chain_ids
+            .iter()
+            .filter_map(|id| req.parts.iter().position(|p| &p.id == id))
+            .filter(|&i| states[i].placed)
+            .collect();
+        if idxs.len() < 2 {
+            continue;
+        }
+        let anchor_pin = req.parts[idxs[0]].target;
+        for k in 0..(idxs.len() - 1) {
+            let a = idxs[k];
+            let b = idxs[k + 1];
+            let sa = &states[a];
+            let sb = &states[b];
+            let da = ((sa.pin.x_nm - anchor_pin.x_nm) as f64).hypot((sa.pin.y_nm - anchor_pin.y_nm) as f64);
+            let db = ((sb.pin.x_nm - anchor_pin.x_nm) as f64).hypot((sb.pin.y_nm - anchor_pin.y_nm) as f64);
+            // Penalize T-stub inversion where an outer cap or series feed resistor sits closer to IC than inner cap
+            if db < da + 100_000.0 {
+                let deficit_mm = (da + 100_000.0 - db) / 1_000_000.0;
+                cost += 10_000.0 + deficit_mm * 2_500.0;
+            }
+            // Reward collinear straight-line daisy-chain alignment between consecutive pads
+            let hdx = (sa.pin.x_nm - sb.pin.x_nm).abs() as f64 / 1_000_000.0;
+            let hdy = (sa.pin.y_nm - sb.pin.y_nm).abs() as f64 / 1_000_000.0;
+            let hop_dist = hdx.hypot(hdy);
+            let axis_err = hdx.min(hdy);
+            cost += axis_err * 900.0;
+            if hop_dist > 3.5 {
+                cost += (hop_dist - 3.5) * 1_200.0;
             }
         }
     }
@@ -1814,6 +1858,7 @@ mod tests {
             }],
             parts,
             pairs: vec![("P2".to_string(), "P6".to_string())],
+            chains: Vec::new(),
             gap_nm: 300_000,
             comfort_gap_nm: 550_000,
             corridor_buffer_nm: 500_000,
