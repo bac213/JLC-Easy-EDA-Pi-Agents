@@ -30,6 +30,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { CliSessionInfo } from '../bridge/cliTransport.js';
 import { comparePeripherals, planPeripherals, preparePeripherals, type Proposal } from './peripheralPlan.js';
+import { buildRelaxedProposal } from './relaxedPlan.js';
 import { askAdvisor, withPinNames, type PriorityAdvice, type PriorityAdvisor } from './placementPriority.js';
 import type { SchematicSnapshot } from './schematicMap.js';
 import { compareTrial, localEvidence, runAgent, type LayoutAgent } from './layoutAgent.js';
@@ -50,7 +51,9 @@ type CopperSnapshot = {
   proposedSegments: number;
   copperDigest: string;
 };
+type LayoutMode = 'relaxed' | 'compact';
 type Ticket = { session: string; target: Scene['target']; selected: string[]; stamp: string; expires: number; plan: Proposal; translation?: Proposal;
+  layoutMode?: LayoutMode;
   advice?:PriorityAdvice; before?:Proposal; copper?: CopperSnapshot;
   discovery?: {scene: Scene; toggled: string[]; allowed: Set<string>; groupChanges:Map<string,string[]>; previous?:Proposal;
     root:Prepared;history:History;fromBefore:boolean} };
@@ -243,7 +246,16 @@ export function createPcbLayout(
   // Committed activity renews the editing session, never the canvas baseline.
   // A new selection starts fresh history. Keep only the preceding placement
   // as an incremental seed. The browser never supplies final poses.
-  async function issue(session: string, scene: Scene, stamp: string, compare: boolean, toggled?: string[], deadline?: number, previous?:Proposal) {
+  async function issue(
+    session: string,
+    scene: Scene,
+    stamp: string,
+    compare: boolean,
+    toggled?: string[],
+    deadline?: number,
+    previous?: Proposal,
+    requestedMode: LayoutMode = 'compact',
+  ) {
     const generation=previews.get(session);
     const expires = deadline===undefined?Date.now()+lifetime:renew(deadline);
     const batch=compare ? preparePeripherals(scene,toggled,previous) : undefined;
@@ -251,7 +263,23 @@ export function createPcbLayout(
       ? await askAdvisor(advisor,withPinNames(batch.request,scene,schematic)) : undefined;
     requireState(previews.get(session)===generation && expires>Date.now(),'预览已过期或已有更新的请求');
     const pair=batch?.finish(advice);
-    const plan = pair?.best ?? planPeripherals(scene), review = drawing(scene, plan, pair);
+    const brief = resolveBrief?.(scene) ?? null;
+    const constraints = resolveConstraints?.(scene) ?? null;
+    let effectiveMode: LayoutMode = 'compact';
+    let relaxedMetrics: { crossings: number; blockedExits: number; crowdedPairs: number; totalWireMm: number; durationMs: number } | undefined;
+    let plan = pair?.best ?? planPeripherals(scene);
+    let review = drawing(scene, plan, pair);
+    if (compare && requestedMode === 'relaxed' && pair) {
+      const relaxed = await buildRelaxedProposal(scene, toggled, constraints);
+      requireState(previews.get(session) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
+      if (relaxed && relaxed.plan.moves.length >= Math.max(1, Math.floor(pair.best.moves.length * 0.8))) {
+        plan = relaxed.plan;
+        effectiveMode = 'relaxed';
+        relaxedMetrics = relaxed.metrics;
+        const relaxedGuides = inspectEdit(scene, plan, pair.priorities, pair.feeds);
+        review = drawing(scene, plan, relaxedGuides);
+      }
+    }
     const translation = pair && pair.best !== pair.base ? pair.base : undefined;
     const before=pair?.relief?.before;
     const scope = pair?.scope;
@@ -266,9 +294,7 @@ export function createPcbLayout(
     const discovery = pair && scope && toggled ? {scene,toggled,allowed:new Set(scope.links.map(l=>l.ref)),groupChanges,previous,
       root:pair,history:[],fromBefore:false} : undefined;
     const id = plan.moves.length || discovery?.allowed.size ? randomUUID() : null;
-    if (id) pending.set(id, {session,target:scene.target,selected:scene.selected.slice(),stamp,expires,plan,translation,discovery,advice,before});
-    const brief = resolveBrief?.(scene) ?? null;
-    const constraints = resolveConstraints?.(scene) ?? null;
+    if (id) pending.set(id, {session,target:scene.target,selected:scene.selected.slice(),stamp,expires,plan,translation,layoutMode:effectiveMode,discovery,advice,before});
     const anchorBody = scene.parts.find((p) => p.ref === review.anchor.ref);
     const briefProjected = brief
       ? projectBriefForAnchor(brief, review.anchor.ref, review.moves.map((m) => m.ref), anchorBody?.pins)
@@ -297,6 +323,8 @@ export function createPcbLayout(
       ...(pair?.relief && before ? {relief:{...pair.relief,before:drawing(scene,before,pair)}} : {}),
       ...(briefProjected?.evidence.length ? {briefEvidence:briefProjected.evidence} : {}),
       ...(hasPersisted ? {persistedConstraints} : {}),
+      ...(compare ? { layoutMode: effectiveMode } : {}),
+      ...(relaxedMetrics ? { relaxedMetrics } : {}),
       ticket:id,expires,pcb:scene.target.pcb.slice(-8)};
   }
   const handler = async (body: Record<string, unknown>) => {
@@ -307,10 +335,15 @@ export function createPcbLayout(
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     if (action === 'sessions') { keys(); return { sessions: await sessions() }; }
     if (action === 'preview') {
-      keys('session','tab','compare','discover');
+      keys('session','tab','compare','discover','layoutMode');
       requireState(body.discover === undefined || (body.discover === true && body.compare === true), '连接遍历请求无效');
       requireState(body.compare === undefined || body.compare === true, '方案请求无效');
+      requireState(
+        body.layoutMode === undefined || body.layoutMode === 'relaxed' || body.layoutMode === 'compact',
+        '布局风格参数无效',
+      );
       requireState(typeof session === 'string' && session && (tab === undefined || typeof tab === 'string'), '请选择嘉立创窗口');
+      const reqMode: LayoutMode = body.layoutMode === 'relaxed' ? 'relaxed' : 'compact';
       // Revoke synchronously, even while queued behind another canvas operation.
       for (const [id, t] of pending) if (t.session === session) retire(id);
       const generation = Symbol();
@@ -332,9 +365,34 @@ export function createPcbLayout(
           ...(decoupling.length ? { decoupling } : {}),
           ...(assembly.length ? { assembly } : {}),
         };
-        return await issue(session,enrichedScene,stamp,body.compare === true,body.discover ? [] : undefined);
+        return await issue(session,enrichedScene,stamp,body.compare === true,body.discover ? [] : undefined,undefined,undefined,reqMode);
       } finally {
         if (previews.get(session) === generation) previews.delete(session);
+      }
+    }
+    if (action === 'setLayoutMode') {
+      keys('ticket', 'layoutMode');
+      requireState(typeof ticket === 'string', '请选择当前预览');
+      requireState(body.layoutMode === 'relaxed' || body.layoutMode === 'compact', '布局风格须为 relaxed 或 compact');
+      const current = pending.get(ticket);
+      const cache = current?.discovery;
+      requireState(current && cache, '预览已过期或不支持切换布局风格，请重新读取');
+      const generation = Symbol();
+      previews.set(current.session, generation);
+      retire(ticket);
+      try {
+        return await issue(
+          current.session,
+          cache.scene,
+          current.stamp,
+          true,
+          cache.toggled,
+          current.expires,
+          undefined,
+          body.layoutMode,
+        );
+      } finally {
+        if (previews.get(current.session) === generation) previews.delete(current.session);
       }
     }
     if(action==='copper') {
@@ -504,7 +562,7 @@ export function createPcbLayout(
       retire(ticket);
       try {
         const next=await issue(current.session,{...scene,assembly},current.stamp,true,toggled,current.expires,
-          part.id===current.plan.anchor?current.plan:undefined);
+          part.id===current.plan.anchor?current.plan:undefined,current.layoutMode ?? 'compact');
         const live=next.ticket && pending.get(next.ticket);
         requireState(live,'留空预览已失效，请重新读取');
         // Only one recovery point, no chain of superseded tickets. Restoring
@@ -684,7 +742,7 @@ export function createPcbLayout(
       const generation=Symbol();
       previews.set(approval.session,generation);
       try {
-        return await issue(approval.session,cached.scene,approval.stamp,true,[...next].sort(),approval.expires,previous);
+        return await issue(approval.session,cached.scene,approval.stamp,true,[...next].sort(),approval.expires,previous,approval.layoutMode ?? 'compact');
       } finally {
         if(previews.get(approval.session)===generation) previews.delete(approval.session);
       }
@@ -754,10 +812,11 @@ export function createPcbLayout(
         }
         const cached = approval.discovery;
         const hasAdoptedHistory = Boolean(cached?.history.some((step) => step.adopted));
-        if (cached?.history.length && choice !== 'translation' && hasAdoptedHistory) {
-          // Multi-step non-Klotski adopted proposals are verified directly against live board geometry & policy
-          // rather than replaying a single legacy snapEdit step.
-          const verified = placementPolicy(live.scene, cached.toggled).checkEdits(plan.moves);
+        const isRelaxedDirect = approval.layoutMode === 'relaxed' && choice !== 'translation';
+        if ((cached?.history.length && choice !== 'translation' && hasAdoptedHistory) || isRelaxedDirect) {
+          // Multi-step adopted proposals & Rust relaxed SA plans are verified directly against live board
+          // geometry & placementPolicy rather than replaying legacy compact heuristics.
+          const verified = placementPolicy(live.scene, cached?.toggled ?? toggled).checkEdits(plan.moves);
           requireState(JSON.stringify(verified) === JSON.stringify(plan), '调整结果与当前画布不符，未写入');
         } else {
           const pair = toggled || choice === 'best' || choice === 'before'
@@ -776,7 +835,7 @@ export function createPcbLayout(
         }
         try {
           // Bind the exact chosen poses (and approved copper strokes for M4c) + initial selection to this snapshot.
-          const edited = !!cached?.history.length && choice !== 'translation';
+          const edited = (!!cached?.history.length || approval.layoutMode === 'relaxed') && choice !== 'translation';
           if (isCombined && copperSnap) {
             const strokes = copperSnap.strokes;
             const vias = copperSnap.vias ?? [];

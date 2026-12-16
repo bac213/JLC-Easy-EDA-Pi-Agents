@@ -8,6 +8,8 @@
 //! 3. `ROUTE3D ... END` (local 2 mil 3D voxel multi-layer materialized router)
 //! 4. `QUIT` (clean shutdown)
 
+use eda_core::clearance::{audit_clearance, AuditFixed, AuditPart, ClearanceRequest};
+use eda_core::relaxed::{solve_relaxed, ExitPin, RelaxedPart, RelaxedRequest, Side};
 use eda_core::router3d::{
     route_3d_materialized, Obstacle3D, Pad3D, Route3DRequest, RouteConnection, SegmentObstacle3D,
 };
@@ -65,6 +67,29 @@ enum ActiveFrame {
         existing_lines: Vec<SegmentObstacle3D>,
         pads: Vec<Pad3D>,
         connections: Vec<RouteConnection>,
+        parse_err: Option<String>,
+    },
+    Relaxed {
+        gap_nm: i64,
+        comfort_gap_nm: i64,
+        corridor_buffer_nm: i64,
+        grid_nm: i64,
+        max_reach_nm: i64,
+        iterations: usize,
+        usable: Option<BoundsNm>,
+        anchor: Option<BoundsNm>,
+        obstacles: Vec<BoundsNm>,
+        exit_pins: Vec<ExitPin>,
+        parts: Vec<RelaxedPart>,
+        parse_err: Option<String>,
+    },
+    Clearance {
+        gap_nm: i64,
+        grid_nm: i64,
+        usable: Option<BoundsNm>,
+        fixed: Vec<AuditFixed>,
+        obstacles: Vec<BoundsNm>,
+        parts: Vec<AuditPart>,
         parse_err: Option<String>,
     },
 }
@@ -250,6 +275,125 @@ fn main() {
                     }
                     let _ = out.flush();
                 }
+                ActiveFrame::Relaxed {
+                    gap_nm,
+                    comfort_gap_nm,
+                    corridor_buffer_nm,
+                    grid_nm,
+                    max_reach_nm,
+                    iterations,
+                    usable,
+                    anchor,
+                    obstacles,
+                    exit_pins,
+                    parts,
+                    parse_err,
+                } => {
+                    let result = if let Some(err) = parse_err {
+                        Err(err)
+                    } else {
+                        match (usable, anchor) {
+                            (Some(u), Some(a)) => solve_relaxed(&RelaxedRequest {
+                                usable: u,
+                                anchor: a,
+                                obstacles,
+                                exit_pins,
+                                parts,
+                                gap_nm,
+                                comfort_gap_nm,
+                                corridor_buffer_nm,
+                                grid_nm,
+                                max_reach_nm,
+                                iterations,
+                            }),
+                            _ => Err("missing USABLE or ANCHOR".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(res) => {
+                            let _ = writeln!(
+                                out,
+                                "OK_RELAXED {} {} {} {} {}",
+                                res.moves.len(),
+                                res.crossings,
+                                res.blocked_exits,
+                                res.crowded_pairs,
+                                res.total_wire_nm
+                            );
+                            for m in res.moves {
+                                let _ = writeln!(
+                                    out,
+                                    "RMOVE\t{}\t{}\t{}\t{}",
+                                    m.dx_nm,
+                                    m.dy_nm,
+                                    m.turn,
+                                    sanitize_field(&m.id)
+                                );
+                            }
+                            let _ = writeln!(out, "END");
+                        }
+                        Err(msg) => {
+                            let _ = writeln!(out, "ERR {}\nEND", sanitize_field(&msg));
+                        }
+                    }
+                    let _ = out.flush();
+                }
+                ActiveFrame::Clearance {
+                    gap_nm,
+                    grid_nm,
+                    usable,
+                    fixed,
+                    obstacles,
+                    parts,
+                    parse_err,
+                } => {
+                    let result = if let Some(err) = parse_err {
+                        Err(err)
+                    } else {
+                        match usable {
+                            Some(u) => Ok(audit_clearance(&ClearanceRequest {
+                                usable: u,
+                                gap_nm,
+                                grid_nm,
+                                fixed,
+                                obstacles,
+                                parts,
+                            })),
+                            None => Err("missing USABLE".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(conflicts) => {
+                            let _ = writeln!(out, "OK_CLEARANCE {}", conflicts.len());
+                            for c in conflicts {
+                                let hits = c
+                                    .collides_with
+                                    .iter()
+                                    .map(|s| sanitize_field(s).replace(',', ";"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let slots = c
+                                    .nearest_free
+                                    .iter()
+                                    .map(|o| format!("{}:{}", o.right_mm_x1000, o.up_mm_x1000))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let _ = writeln!(
+                                    out,
+                                    "CONFLICT\t{}\t{}\t{}",
+                                    sanitize_field(&c.ref_name),
+                                    hits,
+                                    slots
+                                );
+                            }
+                            let _ = writeln!(out, "END");
+                        }
+                        Err(msg) => {
+                            let _ = writeln!(out, "ERR {}\nEND", sanitize_field(&msg));
+                        }
+                    }
+                    let _ = out.flush();
+                }
             }
             continue;
         }
@@ -338,6 +482,70 @@ fn main() {
                     existing_lines: Vec::new(),
                     pads: Vec::new(),
                     connections: Vec::new(),
+                    parse_err,
+                };
+                continue;
+            }
+            if tag == "RELAXED" {
+                let mut it = rest.split_whitespace();
+                let mut parse_err = None;
+                let parsed = (|| -> Result<(i64, i64, i64, i64, i64, usize), String> {
+                    Ok((
+                        parse_i64(it.next(), "gap_nm")?,
+                        parse_i64(it.next(), "comfort_gap_nm")?,
+                        parse_i64(it.next(), "corridor_buffer_nm")?,
+                        parse_i64(it.next(), "grid_nm")?,
+                        parse_i64(it.next(), "max_reach_nm")?,
+                        parse_i64(it.next(), "iterations")?.clamp(200, 6000) as usize,
+                    ))
+                })();
+                let (gap_nm, comfort_gap_nm, corridor_buffer_nm, grid_nm, max_reach_nm, iterations) =
+                    match parsed {
+                        Ok(v) => v,
+                        Err(e) => {
+                            parse_err = Some(e);
+                            (300_000, 700_000, 650_000, 50_800, 8_000_000, 2400)
+                        }
+                    };
+                frame = ActiveFrame::Relaxed {
+                    gap_nm,
+                    comfort_gap_nm,
+                    corridor_buffer_nm,
+                    grid_nm,
+                    max_reach_nm,
+                    iterations,
+                    usable: None,
+                    anchor: None,
+                    obstacles: Vec::new(),
+                    exit_pins: Vec::new(),
+                    parts: Vec::new(),
+                    parse_err,
+                };
+                continue;
+            }
+            if tag == "CLEARANCE" {
+                let mut it = rest.split_whitespace();
+                let mut parse_err = None;
+                let parsed = (|| -> Result<(i64, i64), String> {
+                    Ok((
+                        parse_i64(it.next(), "gap_nm")?,
+                        parse_i64(it.next(), "grid_nm")?,
+                    ))
+                })();
+                let (gap_nm, grid_nm) = match parsed {
+                    Ok(v) => v,
+                    Err(e) => {
+                        parse_err = Some(e);
+                        (300_000, 50_800)
+                    }
+                };
+                frame = ActiveFrame::Clearance {
+                    gap_nm,
+                    grid_nm,
+                    usable: None,
+                    fixed: Vec::new(),
+                    obstacles: Vec::new(),
+                    parts: Vec::new(),
                     parse_err,
                 };
                 continue;
@@ -550,6 +758,181 @@ fn main() {
                             }
                         }
                         other => *parse_err = Some(format!("unknown ROUTE3D directive: {other}")),
+                    }
+                }
+            }
+            ActiveFrame::Relaxed {
+                usable,
+                anchor,
+                obstacles,
+                exit_pins,
+                parts,
+                parse_err,
+                ..
+            } => {
+                if parse_err.is_some() {
+                    continue;
+                }
+                if trimmed.starts_with("USABLE ") {
+                    match parse_box(trimmed["USABLE ".len()..].split_whitespace(), "USABLE") {
+                        Ok(b) => *usable = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else if trimmed.starts_with("ANCHOR ") {
+                    match parse_box(trimmed["ANCHOR ".len()..].split_whitespace(), "ANCHOR") {
+                        Ok(b) => *anchor = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else if trimmed.starts_with("OBS ") {
+                    match parse_box(trimmed["OBS ".len()..].split_whitespace(), "OBS") {
+                        Ok(b) => obstacles.push(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else {
+                    let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+                    match cols.first().copied().unwrap_or("") {
+                        "EXIT" => {
+                            let parsed = (|| -> Result<ExitPin, String> {
+                                if cols.len() < 4 {
+                                    return Err("EXIT requires 4 tab columns".to_string());
+                                }
+                                let side = match cols[3] {
+                                    "0" | "left" => Side::Left,
+                                    "1" | "right" => Side::Right,
+                                    "2" | "bottom" => Side::Bottom,
+                                    _ => Side::Top,
+                                };
+                                Ok(ExitPin {
+                                    x_nm: parse_i64(Some(cols[1]), "exit.x")?,
+                                    y_nm: parse_i64(Some(cols[2]), "exit.y")?,
+                                    side,
+                                })
+                            })();
+                            match parsed {
+                                Ok(e) => exit_pins.push(e),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "RPART" => {
+                            let parsed = (|| -> Result<RelaxedPart, String> {
+                                if cols.len() < 20 {
+                                    return Err("RPART requires 20 tab columns".to_string());
+                                }
+                                let has_other = parse_i32(Some(cols[13]), "rpart.has_other")? != 0;
+                                let other_pin = if has_other {
+                                    Some(PointNm {
+                                        x_nm: parse_i64(Some(cols[14]), "rpart.ox")?,
+                                        y_nm: parse_i64(Some(cols[15]), "rpart.oy")?,
+                                    })
+                                } else {
+                                    None
+                                };
+                                Ok(RelaxedPart {
+                                    id: cols[1].to_string(),
+                                    net: cols[2].to_string(),
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[3]), "rpart.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[4]), "rpart.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[5]), "rpart.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[6]), "rpart.max_y")?,
+                                    },
+                                    cx_nm: parse_i64(Some(cols[7]), "rpart.cx")?,
+                                    cy_nm: parse_i64(Some(cols[8]), "rpart.cy")?,
+                                    pin: PointNm {
+                                        x_nm: parse_i64(Some(cols[9]), "rpart.px")?,
+                                        y_nm: parse_i64(Some(cols[10]), "rpart.py")?,
+                                    },
+                                    target: PointNm {
+                                        x_nm: parse_i64(Some(cols[11]), "rpart.tx")?,
+                                        y_nm: parse_i64(Some(cols[12]), "rpart.ty")?,
+                                    },
+                                    other_pin,
+                                    can_turn: parse_i32(Some(cols[16]), "rpart.can_turn")? != 0,
+                                    can_turn_180: parse_i32(Some(cols[17]), "rpart.can_turn_180")? != 0,
+                                    is_cap: parse_i32(Some(cols[18]), "rpart.is_cap")? != 0,
+                                    priority: parse_i32(Some(cols[19]), "rpart.priority")?,
+                                })
+                            })();
+                            match parsed {
+                                Ok(p) => parts.push(p),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        other => *parse_err = Some(format!("unknown RELAXED directive: {other}")),
+                    }
+                }
+            }
+            ActiveFrame::Clearance {
+                usable,
+                fixed,
+                obstacles,
+                parts,
+                parse_err,
+                ..
+            } => {
+                if parse_err.is_some() {
+                    continue;
+                }
+                if trimmed.starts_with("USABLE ") {
+                    match parse_box(trimmed["USABLE ".len()..].split_whitespace(), "USABLE") {
+                        Ok(b) => *usable = Some(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else if trimmed.starts_with("OBS ") {
+                    match parse_box(trimmed["OBS ".len()..].split_whitespace(), "OBS") {
+                        Ok(b) => obstacles.push(b),
+                        Err(e) => *parse_err = Some(e),
+                    }
+                } else {
+                    let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+                    match cols.first().copied().unwrap_or("") {
+                        "FIXED" => {
+                            let parsed = (|| -> Result<AuditFixed, String> {
+                                if cols.len() < 6 {
+                                    return Err("FIXED requires 6 tab columns".to_string());
+                                }
+                                Ok(AuditFixed {
+                                    label: cols[1].to_string(),
+                                    bounds: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[2]), "fixed.min_x")?,
+                                        min_y_nm: parse_i64(Some(cols[3]), "fixed.min_y")?,
+                                        max_x_nm: parse_i64(Some(cols[4]), "fixed.max_x")?,
+                                        max_y_nm: parse_i64(Some(cols[5]), "fixed.max_y")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(f) => fixed.push(f),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        "APART" => {
+                            let parsed = (|| -> Result<AuditPart, String> {
+                                if cols.len() < 10 {
+                                    return Err("APART requires 10 tab columns".to_string());
+                                }
+                                Ok(AuditPart {
+                                    ref_name: cols[1].to_string(),
+                                    envelope: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[2]), "apart.emin_x")?,
+                                        min_y_nm: parse_i64(Some(cols[3]), "apart.emin_y")?,
+                                        max_x_nm: parse_i64(Some(cols[4]), "apart.emax_x")?,
+                                        max_y_nm: parse_i64(Some(cols[5]), "apart.emax_y")?,
+                                    },
+                                    solid: BoundsNm {
+                                        min_x_nm: parse_i64(Some(cols[6]), "apart.smin_x")?,
+                                        min_y_nm: parse_i64(Some(cols[7]), "apart.smin_y")?,
+                                        max_x_nm: parse_i64(Some(cols[8]), "apart.smax_x")?,
+                                        max_y_nm: parse_i64(Some(cols[9]), "apart.smax_y")?,
+                                    },
+                                })
+                            })();
+                            match parsed {
+                                Ok(p) => parts.push(p),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                        other => *parse_err = Some(format!("unknown CLEARANCE directive: {other}")),
                     }
                 }
             }

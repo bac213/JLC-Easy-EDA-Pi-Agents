@@ -34,6 +34,10 @@ export async function POST(req: Request) {
     (command.choice!==undefined && !["best","translation","before"].includes(command.choice)) ||
     Object.keys(command).some(k=>!["action","ticket","choice"].includes(k))))
     return Response.json({ok:false,error:"重新核验只接受当前预览票据与方案选择"},{status:400});
+  if(command?.action==="setLayoutMode" && (typeof command.ticket!=="string" ||
+    !["relaxed","compact"].includes(command.layoutMode) ||
+    Object.keys(command).some(k=>!["action","ticket","layoutMode"].includes(k))))
+    return Response.json({ok:false,error:"布局风格只接受 relaxed 或 compact"},{status:400});
   if(command?.action==="agent"){
     if(Object.keys(command).some(k=>!["action","ticket","prior","locked","background"].includes(k)) ||
       (command.background!==undefined && command.background!==true))

@@ -322,7 +322,10 @@ export class PinionClient {
     pcbLayout: {
       sessions: () => this.pcbAction<{ sessions: PcbSession[] }>({ action: "sessions" }),
       preview: (session: string, tab?: string, compare?: true) => this.pcbAction<Approval>({ action: "preview", session, tab, compare }),
-      discover: (session: string, tab?: string) => this.pcbAction<Approval>({ action: "preview", session, tab, compare: true, discover: true }),
+      discover: (session: string, tab?: string, layoutMode: "relaxed" | "compact" = "relaxed") =>
+        this.pcbAction<Approval>({ action: "preview", session, tab, compare: true, discover: true, layoutMode }),
+      setLayoutMode: (ticket: string, layoutMode: "relaxed" | "compact") =>
+        this.pcbAction<Approval>({ action: "setLayoutMode", ticket, layoutMode }),
       toggle: (ticket: string, ref: string, group?: true, prior?: "before") => this.pcbAction<Approval>({ action: "toggle", ticket, ref, group, prior }),
       clearance: (ticket:string, ref:string, edges:number[]) =>
         this.pcbAction<Approval>({action:"clearance",ticket,ref,edges}),

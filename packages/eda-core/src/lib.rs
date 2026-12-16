@@ -10,6 +10,8 @@ use std::fmt;
 #[cfg(test)]
 mod tests;
 
+pub mod clearance;
+pub mod relaxed;
 pub mod router3d;
 pub mod voxel3d;
 
