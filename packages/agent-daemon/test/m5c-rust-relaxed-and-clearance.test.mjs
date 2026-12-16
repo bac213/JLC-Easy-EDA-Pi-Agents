@@ -576,4 +576,13 @@ test('renderSchematicPage supports zero-tab-switch ref auto-crop from PCB tab', 
   assert.equal(res.page, 'P3_Audio_Codec');
   assert.deepEqual(res.resolved_neighbors, ['R30'], 'distant R99 excluded so zoom stays sharp');
   assert.ok(capturedRegion && capturedRegion.minX < 660 && capturedRegion.maxX > 1120);
+
+  // Also verify tolerant fallback: if model only passes `neighbor_refs` without `ref`, still succeeds on 1st call!
+  const resFallback = await renderSchematicPage(bridge, {
+    neighbor_refs: ['R30', 'CODER'],
+    width: 1600,
+  });
+  assert.equal(resFallback.ok, true);
+  assert.equal(openedTab, false);
+  assert.equal(resFallback.resolved_ref, 'R30');
 });

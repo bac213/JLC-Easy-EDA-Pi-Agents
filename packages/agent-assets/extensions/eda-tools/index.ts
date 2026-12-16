@@ -417,7 +417,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_render_schematic",
     label: "渲染原理图页为图片",
     description:
-      "将指定原理图页或围绕某器件位号（ref，如 'CODER'、'U1'）的局部电路渲染为高清 PNG 图片，直接作为视觉图像返回并保存到 .eda-agent/renders/（纯文本模型可将返回的 local_path 传给 eda_analyze_image 解读）。传入 ref 时自动跨页定位器件及周边外围件并免切标签页直出局部高清图，非常适合 PCB 交接与局部布局按需核对 RC 滤波串流顺序、对称差分关系、文字备注与 DNP 标记。",
+      "将指定原理图页或围绕某器件位号（ref，如 'CODER'、'U1'）的局部电路渲染为高清 PNG 图片，直接作为视觉图像返回并保存到 .eda-agent/renders/（纯文本模型可将返回的 local_path 传给 eda_analyze_image 解读）。⚠️ 在 PCB 标签页调用时务必传入 ref（主件位号，如 'CODER'）和/或 page（可从开局上下文或 eda_pcb_inspect_selection 返回的 schematic_pages 直接获取，切勿两者都省略浪费试错）。传入 ref 时自动跨页定位器件及周边外围件并免切标签页直出局部高清图。",
     parameters: Type.Object({
       page: Type.Optional(
         Type.String({

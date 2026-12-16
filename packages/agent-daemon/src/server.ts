@@ -1120,6 +1120,27 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           ctx.scene.parts.filter((p) => p.name).map((p) => [p.ref.toUpperCase(), p.name!]),
         );
         const degradations = detectLayoutDegradations(ctx.review, ctx.brief, ctx.constraints, partNames);
+        let schematicPages: string[] = [];
+        let likelySchematicPage: string | null = null;
+        try {
+          const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 3000)) as
+            | Array<Record<string, unknown>>
+            | undefined;
+          if (Array.isArray(rawPages)) {
+            schematicPages = rawPages
+              .map((p) => (typeof p?.name === 'string' ? p.name.trim() : ''))
+              .filter(Boolean);
+            const anchorLow = ctx.review.anchor.ref.toLowerCase();
+            if (anchorLow.length >= 2) {
+              likelySchematicPage =
+                schematicPages.find((n) => n.toLowerCase() === anchorLow) ??
+                schematicPages.find((n) => n.toLowerCase().includes(anchorLow)) ??
+                null;
+            }
+          }
+        } catch {
+          /* schematic page hint is best-effort */
+        }
         sendJson(200, {
           ok: true,
           ticket,
@@ -1131,6 +1152,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           skipped_count: ctx.review.skipped.length,
           locked_refs: ctx.locked,
           has_brief: Boolean(ctx.brief),
+          ...(schematicPages.length ? { schematic_pages: schematicPages } : {}),
+          ...(likelySchematicPage ? { likely_schematic_page: likelySchematicPage } : {}),
           degradations,
         });
       } catch (e) {
@@ -1237,6 +1260,27 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             })
           : null;
         const workbenchUrl = `/pcb-layout?session=${encodeURIComponent(pickedId)}${proposal ? `&proposal=${encodeURIComponent(proposal.id)}` : ''}`;
+        let inspectSchPages: string[] = [];
+        let inspectLikelyPage: string | null = null;
+        try {
+          const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 3000)) as
+            | Array<Record<string, unknown>>
+            | undefined;
+          if (Array.isArray(rawPages)) {
+            inspectSchPages = rawPages
+              .map((p) => (typeof p?.name === 'string' ? p.name.trim() : ''))
+              .filter(Boolean);
+            const anchorLow = review.anchor.ref.toLowerCase();
+            if (anchorLow.length >= 2) {
+              inspectLikelyPage =
+                inspectSchPages.find((n) => n.toLowerCase() === anchorLow) ??
+                inspectSchPages.find((n) => n.toLowerCase().includes(anchorLow)) ??
+                null;
+            }
+          }
+        } catch {
+          /* schematic page hint is best-effort */
+        }
         sendJson(200, {
           ok: true,
           reused_live_ticket: Boolean(existingCtx),
@@ -1245,6 +1289,13 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           ticket,
           proposal_id: proposal?.id ?? null,
           workbench_url: workbenchUrl,
+          ...(inspectSchPages.length
+            ? {
+                schematic_pages: inspectSchPages,
+                ...(inspectLikelyPage ? { likely_schematic_page: inspectLikelyPage } : {}),
+                schematic_render_hint: `看局部原理图请调用 eda_render_schematic({ ref: "${review.anchor.ref}"${inspectLikelyPage ? `, page: "${inspectLikelyPage}"` : ''} })（在 PCB 页务必传 ref 或 page，不可都省略）`,
+              }
+            : {}),
           ...(geom ? { coord_convention: geom.coord_convention, gap_mm: geom.gap_mm } : {}),
           anchor: {
             ref: review.anchor.ref,

@@ -31,6 +31,8 @@ interface TicketContextPayload {
   skipped_count?: number;
   locked_refs?: string[];
   has_brief?: boolean;
+  schematic_pages?: string[];
+  likely_schematic_page?: string | null;
   degradations?: Array<{ code: string; severity: string; summary: string }>;
 }
 
@@ -42,6 +44,8 @@ function buildMultiStepMissionPrompt(args: {
   moveRefs: string[];
   lockedRefs: string[];
   hasBrief: boolean;
+  schematicPages?: string[];
+  likelySchematicPage?: string | null;
   degradations: Array<{ code: string; severity: string; summary: string }>;
   userNote?: string;
 }): string {
@@ -49,6 +53,12 @@ function buildMultiStepMissionPrompt(args: {
   const degText = args.degradations.length
     ? args.degradations.map((d) => `- [${d.severity}] ${d.summary}`).join("\n")
     : "- 当前尚未检出明显启发式降质，请重点检查极性、时钟直出、退耦次序与同层可布通性";
+  const schPagesText = args.schematicPages?.length
+    ? `${args.schematicPages.join("、")}${args.likelySchematicPage ? `（优先图页：\`${args.likelySchematicPage}\`）` : ""}`
+    : "未预先列出（可从 `eda_pcb_inspect_selection` 返回的 `schematic_pages` 读取）";
+  const renderExample = args.likelySchematicPage
+    ? `eda_render_schematic({ ref: "${args.anchorRef}", page: "${args.likelySchematicPage}", neighbor_refs: ${JSON.stringify(args.moveRefs.slice(0, 12))} })`
+    : `eda_render_schematic({ ref: "${args.anchorRef}", neighbor_refs: ${JSON.stringify(args.moveRefs.slice(0, 12))} })`;
 
   return [
     `请以 **Stage 3 PCB 局部布局与补引线工程师 (pcb_layout)** 身份，围绕当前工作台已锁定的主件 **${args.anchorRef}**${args.anchorName ? `（${args.anchorName}）` : ""} 完成**3D 体素网格精修 + 实体走线/过孔核验**任务。`,
@@ -58,6 +68,7 @@ function buildMultiStepMissionPrompt(args: {
     `- 工作台实时票据 ticket: \`${args.ticket}\``,
     `- 拟放候选位号 (${args.moveRefs.length} 件): ${args.moveRefs.join("、") || "无"}`,
     `- 人工保护/禁动位号（严禁移动）: ${lockedText}`,
+    `- 工程原理图页清单: ${schPagesText}`,
     `- 工程交接契约 pcb-brief.yaml: ${args.hasBrief ? "已存在" : "未建档（缺脚名时请明确说明不确定性）"}`,
     ...(args.userNote ? [`- 工程师补充目标: ${args.userNote}`] : []),
     "",
@@ -67,7 +78,7 @@ function buildMultiStepMissionPrompt(args: {
     "### 请严格按以下流程执行（零静默写板，结果会自动同步到工作台待审队列与「3. 走线」）",
     `1. **深度体检 + 按需看局部原理图 + 查看三维字符矩阵**：`,
     `   - 先调用 \`eda_pcb_inspect_selection({ ticket: "${args.ticket}", session: "${args.edaSession}" })\` 了解电路语义与降质告警；`,
-    `   - ${args.hasBrief ? "若仍有匿名网络（如 `$...`）或怀疑有原理图文字备注" : "当前缺少 `pcb-brief.yaml`，建议先按需"}调用 \`eda_render_schematic({ ref: "${args.anchorRef}", neighbor_refs: ${JSON.stringify(args.moveRefs.slice(0, 12))} })\`（免切 PCB 标签页直出局部高清原理图；若为纯文本模型则把 \`local_path\` 交给 \`eda_analyze_image\`）确认 RC 滤波顺序、差分对称关系与备注（注意：原理图只看拓扑，物理焊盘方位一律以 PCB 实板为准）；`,
+    `   - ${args.hasBrief ? "若仍有匿名网络（如 `$...`）或怀疑有原理图文字备注" : "当前缺少 `pcb-brief.yaml`，建议先按需"}调用 \`${renderExample}\`（⚠️ 当前在 PCB 页，务必传入 \`ref: "${args.anchorRef}"\`，有明确图页时连同 \`page\` 一起传以一次命中；免切 PCB 标签页直出局部高清图；若为纯文本模型则把 \`local_path\` 交给 \`eda_analyze_image\`；注意：原理图只看拓扑，物理焊盘方位一律以 PCB 实板为准）；`,
     `   - 紧接着调用 \`eda_pcb_voxel_map({ ticket: "${args.ticket}" })\` 读取 Rust 导出的多铜层 \`0.5mm\` 离散 3D 字符矩阵（\`@\`=主IC、\`A..Z/a..z\`=外围件、\`1..9\`=\`$\`自动网络导线、\`+|-|~|*\`=命名网络导线且行尾标真实网络名、\`o\`=过孔、\`!\`=未连通线路、\`v\`=全层可打孔点、\`.\`=空闲），比猜浮点坐标更精准！`,
     `2. **用 3D 网格工具做摆件与走线走廊联动精修**：调用 \`eda_pcb_voxel_plan\`（或按需配合 \`eda_pcb_trial_edit\`）：`,
     `   - **RC/LC 供电滤波铁律**：凡是「外部电源 → 串阻/磁珠(R/FB) → 滤波电容组(C) → 芯片电源脚」，必须摆成**一字穿心直通（外部电源 → 串阻/磁珠 → 大电容 → 小高频电容贴脚 → 芯片引脚）**，让电流逐级经过每个滤波电容焊盘，绝不允许画成 T 型死支路绕开大电容；`,
@@ -241,6 +252,8 @@ export async function POST(req: Request) {
       moveRefs: ctx.move_refs ?? [],
       lockedRefs,
       hasBrief: Boolean(ctx.has_brief),
+      schematicPages: ctx.schematic_pages ?? [],
+      likelySchematicPage: ctx.likely_schematic_page ?? null,
       degradations: ctx.degradations ?? [],
       userNote: typeof body.note === "string" ? body.note.trim() : undefined,
     });

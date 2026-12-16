@@ -2595,7 +2595,12 @@ export async function renderSchematicPage(
   let resolvedRef: string | undefined;
   let resolvedNeighbors: string[] | undefined;
   const wanted = (options.page ?? '').trim();
-  const wantedRef = (options.ref ?? '').trim();
+  const normalizedNeighbors = (options.neighbor_refs ?? [])
+    .map((r) => str(r).trim())
+    .filter(Boolean);
+  // Tolerant fallback: if caller passed `neighbor_refs` without `ref`, promote the first neighbor as anchor
+  // so it never wastes a tool round-trip when locating a local cluster from the PCB tab.
+  const wantedRef = (options.ref ?? '').trim() || normalizedNeighbors[0] || '';
 
   // Zero-tab-switch `ref` auto-crop: locate a component (e.g. "CODER") across schematic pages
   // via `sch_Document.getElementsInRegion` + `sch_SourcePin.getGeometry` and compute a clean
@@ -2603,8 +2608,8 @@ export async function renderSchematicPage(
   if (wantedRef) {
     const refUpper = wantedRef.toUpperCase();
     const neighborSet = new Set(
-      (options.neighbor_refs ?? [])
-        .map((r) => str(r).trim().toUpperCase())
+      normalizedNeighbors
+        .map((r) => r.toUpperCase())
         .filter((r) => Boolean(r) && r !== refUpper),
     );
     const padMargin = Math.min(Math.max(120, Math.round(options.margin ?? 380)), 1200);
