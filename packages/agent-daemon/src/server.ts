@@ -1587,7 +1587,12 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           coarseCellNm,
         });
         if (!preview.coarseMap) {
-          sendJson(500, { ok: false, error: 'Rust 3D 体素引擎不可用，无法导出三维字符矩阵' });
+          sendJson(500, {
+            ok: false,
+            error: preview.rustError
+              ? `Rust 3D 体素引擎执行失败：${preview.rustError}`
+              : 'Rust 3D 体素引擎不可用，无法导出三维字符矩阵',
+          });
           return;
         }
         const proposed = preview.segments.filter((s) => s.status === 'proposed');
@@ -1672,7 +1677,12 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           coarseCellNm,
         });
         if (!framePreview.coarseMap) {
-          sendJson(500, { ok: false, error: 'Rust 3D 体素引擎不可用' });
+          sendJson(500, {
+            ok: false,
+            error: framePreview.rustError
+              ? `Rust 3D 体素引擎执行失败：${framePreview.rustError}`
+              : 'Rust 3D 体素引擎不可用',
+          });
           return;
         }
         const frameMap = framePreview.coarseMap;

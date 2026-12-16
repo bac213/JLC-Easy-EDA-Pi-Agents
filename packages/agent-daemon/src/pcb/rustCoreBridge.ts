@@ -44,8 +44,8 @@ export function getRustCoreStatus(explicitPath?: string): {
   };
 }
 
-function sanitizeTabField(s: string): string {
-  return s.replace(/[\r\n\t]/g, ' ');
+function sanitizeTabField(s: string | null | undefined): string {
+  return String(s ?? '').replace(/[\r\n\t]/g, ' ');
 }
 
 function serializeProblem(problem: PlacementProblem): string {

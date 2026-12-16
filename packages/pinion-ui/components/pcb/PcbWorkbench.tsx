@@ -108,9 +108,12 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
   const extras = demoBundle?.extras;
   const routing = panel === "routes";
   const pendingAdvice = agent?.source === base && agent?.show && agent.report?.proposed;
-  const ticket = routing && stage === "ready" && !isDemo && !pendingAdvice && base?.moves.length
+  const activeTicket = stage === "ready" && !isDemo && !pendingAdvice && base?.moves.length
     ? approval?.ticket : null;
-  const live = ticket && patch?.source === base ? patch : undefined;
+  const ticket = routing ? activeTicket : null;
+  // Preserve verified copper preview across tab switches as long as the underlying `base` plan is unchanged.
+  const live = activeTicket && patch?.source === base ? patch : undefined;
+  const copperLoading = Boolean(routing && ticket && !live?.data && !live?.error);
   const copperSegments = useMemo(() => extras?.copperSegments ?? live?.data?.segments ?? [], [extras, live]);
   const copperVias = useMemo(() => live?.data?.vias ?? [], [live]);
   const copperMessage = !routing || isDemo || live?.data ? undefined
@@ -119,13 +122,14 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
     : live?.error ?? "正在通过 Rust 3D 网格核验走线与过孔…";
   useEffect(() => {
     if (!ticket || !base) return;
+    if (patch?.source === base && (patch.data || patch.error)) return;
     let active = true;
     void layout.copper(ticket, choice).then(
       data => { if (active) setPatch({ source: base, data }); },
       error => { if (active) setPatch({ source: base, error: error instanceof Error ? error.message : "补线复核失败" }); },
     );
     return () => { active = false; };
-  }, [ticket, base, choice]);
+  }, [ticket, base, choice, patch]);
   const evidence = useMemo(
     () => (review ? deriveCircuitEvidence(review, scope, extras?.evidence ?? approval?.briefEvidence) : []),
     [review, scope, extras, approval?.briefEvidence],
@@ -166,9 +170,9 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         stage,
         trial: Boolean(trial),
         isDemo,
-        routing: false,
+        routing: copperLoading,
       }),
-    [approval, review, copperSegments, copperVias, live, stage, trial, isDemo],
+    [approval, review, copperSegments, copperVias, live, stage, trial, isDemo, copperLoading],
   );
   const planSourceLabel = isDemo
     ? "离线演示"
@@ -1172,6 +1176,7 @@ export function PcbWorkbench({ initialDemo = false }: { initialDemo?: boolean })
         statusText={statusText}
         planSourceLabel={planSourceLabel}
         loading={loading}
+        copperLoading={copperLoading}
         isDemo={isDemo}
         isTrialView={Boolean(trial)}
         movesCount={review?.moves.length ?? 0}

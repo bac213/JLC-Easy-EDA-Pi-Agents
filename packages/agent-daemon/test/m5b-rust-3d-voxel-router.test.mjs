@@ -186,6 +186,7 @@ test('M2: applyCombined atomically writes placement + multi-layer tracks + vias 
         parts.map((c) => ({
           getState_PrimitiveId: () => c.id,
           getState_Designator: () => c.ref,
+          getState_PrimitiveLock: () => c.fixed,
           getState_Name: () => c.name ?? '',
           getState_Layer: () => c.layer,
           getState_Rotation: () => c.rotation,
@@ -573,4 +574,169 @@ test('M5+: previewCopperMaterialized enforces RC power-filter daisy chain (CODER
   assert.equal(hints[0].kind, 'corridor');
   assert.equal(hints[1].kind, 'via');
   assert.equal(hints[2].kind, 'keepout');
+});
+
+test('M2: readScene filters out NOT_USED (layerStatus=0) and PLANE inner layers from EasyEDA 32-layer stackup', async () => {
+  const { readScene } = await use('scene');
+  const { previewCopperMaterialized } = await use('copperPreview3D');
+  const baseScene = sample([[3.7, 1.7, 2, 1, -1]]);
+  for (const p of baseScene.parts) p.addIntoBom ??= true;
+  const toMil = (nm) => nm / NM;
+  const parts = structuredClone(baseScene.parts);
+  const docSource = [
+    `{"type":"DOCHEAD"}||{"uuid":"${baseScene.target.pcb}","docType":"PCB","seq":1}|`,
+    ...parts.map(
+      (p) =>
+        `{"type":"COMPONENT","id":"${p.id}"}||{"groupId":0,"partitionId":"","locked":${p.fixed},"attrs":{"Group ID":"","Reuse Block":"","DeviceName":"{\\"name\\":\\"${p.name ?? p.ref}\\"}"}}|`,
+    ),
+  ].join('\n');
+
+  // Real EasyEDA Pro `pcb_Layer.getAllLayers()` returns ALL 32 copper layer slots (1, 2, 15..44)
+  // with `layerStatus === 0` (`NOT_USED`) on inactive inner layers and `type === 'PLANE'` on internal planes.
+  const eda = {
+    dmt_SelectControl: {
+      getCurrentDocumentInfo: async () => ({
+        documentType: 3,
+        parentProjectUuid: baseScene.target.project,
+        uuid: baseScene.target.pcb,
+        tabId: baseScene.target.tab,
+      }),
+    },
+    dmt_Pcb: {
+      getCurrentPcbInfo: async () => ({ uuid: baseScene.target.pcb, parentProjectUuid: baseScene.target.project }),
+    },
+    pcb_SelectControl: {
+      getAllSelectedPrimitives_PrimitiveId: async () => baseScene.selected.slice(),
+    },
+    sys_FileManager: { getDocumentSource: async () => docSource },
+    pcb_Layer: {
+      getAllLayers: async () => [
+        { id: 1, name: 'TopLayer', type: 'SIGNAL', layerStatus: 1 },
+        { id: 2, name: 'BottomLayer', type: 'SIGNAL', layerStatus: 1 },
+        { id: 15, name: 'Inner1', type: 'PLANE', layerStatus: 1 },
+        { id: 16, name: 'Inner2', type: 'SIGNAL', layerStatus: 2 },
+        ...Array.from({ length: 28 }, (_, i) => ({
+          id: 17 + i,
+          name: `Inner${3 + i}`,
+          type: 'SIGNAL',
+          layerStatus: 0,
+        })),
+      ],
+    },
+    pcb_PrimitivePolyline: {
+      getAll: async () => [
+        {
+          getState_PrimitiveId: () => baseScene.outlineId,
+          getState_LineWidth: () => 0,
+          getState_Polygon: () => ({
+            getSource: () => [
+              'R',
+              toMil(baseScene.board.minXNm),
+              toMil(baseScene.board.maxYNm),
+              toMil(baseScene.board.maxXNm - baseScene.board.minXNm),
+              toMil(baseScene.board.maxYNm - baseScene.board.minYNm),
+              0,
+              0,
+            ],
+          }),
+        },
+      ],
+    },
+    pcb_PrimitiveComponent: {
+      getAll: async () =>
+        parts.map((c) => ({
+          getState_PrimitiveId: () => c.id,
+          getState_Designator: () => c.ref,
+          getState_PrimitiveLock: () => c.fixed,
+          getState_Name: () => c.name ?? '',
+          getState_Layer: () => c.layer,
+          getState_Rotation: () => c.rotation,
+          getState_X: () => toMil(c.xNm),
+          getState_Y: () => toMil(c.yNm),
+          getState_AddIntoBom: () => true,
+          getState_UniqueId: () => c.uniqueId ?? '',
+          getState_Pads: () =>
+            c.pins.map((p) => ({
+              primitiveId: p.id.slice(c.id.length),
+              padNumber: p.number,
+              net: p.net,
+            })),
+        })),
+    },
+    pcb_Primitive: {
+      findPrimitives: async () => {
+        const items = [
+          {
+            primitiveId: baseScene.outlineId,
+            type: 'Polyline',
+            layerId: 11,
+            net: '',
+            locked: false,
+            bbox: {
+              left: toMil(baseScene.board.minXNm),
+              right: toMil(baseScene.board.maxXNm),
+              bottom: toMil(baseScene.board.minYNm),
+              top: toMil(baseScene.board.maxYNm),
+            },
+          },
+          ...parts.flatMap((c) => [
+            {
+              primitiveId: c.id,
+              type: 'Component',
+              layerId: c.layer,
+              net: '',
+              locked: c.fixed,
+              bbox: { left: toMil(c.frame.minXNm), right: toMil(c.frame.maxXNm), bottom: toMil(c.frame.minYNm), top: toMil(c.frame.maxYNm) },
+            },
+            ...c.pins.map((p) => ({
+              primitiveId: p.id,
+              componentId: c.id,
+              type: 'ComponentPad',
+              layerId: p.layer,
+              net: p.net,
+              locked: c.fixed,
+              bbox: { left: toMil(p.bounds.minXNm), right: toMil(p.bounds.maxXNm), bottom: toMil(p.bounds.minYNm), top: toMil(p.bounds.maxYNm) },
+            })),
+          ]),
+        ];
+        return { items, total: items.length, hasMore: false };
+      },
+    },
+  };
+
+  const captured = await readScene(eda, baseScene.target);
+  assert.deepEqual(
+    captured.copperLayers?.map((l) => ({ id: l.id, signal: l.signal })),
+    [
+      { id: 1, signal: true },
+      { id: 2, signal: true },
+      { id: 15, signal: false },
+      { id: 16, signal: true },
+    ],
+  );
+
+  // Verify Rust 3D voxel router + coarse map export succeed cleanly on the captured 4-layer stackup (3 signal layers)
+  const plan = comparePeripherals(captured, []).best;
+  assert.ok(plan.moves.length > 0);
+  const allPads = captured.parts.flatMap((c) => c.pins.map((p) => p.id));
+  const allNets = [...new Set(plan.moves.map((m) => m.net))];
+  const evidence = {
+    stamp: '0'.repeat(64),
+    rules: { width: 200_000, minWidth: 150_000, maxWidth: 500_000, pad: 150_000, track: 150_000, edge: 300_000, other: 150_000 },
+    nets: allNets,
+    pads: allPads,
+    lines: [],
+    vias: [],
+  };
+  const res = await previewCopperMaterialized(captured, plan, { routes: [] }, evidence, {
+    withMap: true,
+    coarseCellNm: 500_000,
+  });
+  assert.equal(res.engine, 'rust-3d', `expected rust-3d, got ${res.engine} (${res.note})`);
+  assert.ok(res.coarseMap, 'coarseMap must be returned');
+  assert.deepEqual(
+    res.coarseMap.layerGrids.map((g) => g.layerId),
+    [1, 2, 16],
+    'only active non-PLANE signal layers (Top, Bottom, Inner2) enter the 3D voxel grid',
+  );
 });

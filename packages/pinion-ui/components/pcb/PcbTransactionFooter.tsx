@@ -18,6 +18,7 @@ export function PcbTransactionFooter({
   statusText,
   planSourceLabel,
   loading,
+  copperLoading = false,
   isDemo,
   isTrialView,
   movesCount,
@@ -33,6 +34,7 @@ export function PcbTransactionFooter({
   statusText: string;
   planSourceLabel?: string;
   loading: boolean;
+  copperLoading?: boolean;
   isDemo: boolean;
   isTrialView: boolean;
   movesCount: number;
@@ -169,6 +171,28 @@ export function PcbTransactionFooter({
             <RefreshCw size={13.5} />
             <span>按当前画布重新核验</span>
           </button>
+        ) : stage === "ready" && copperLoading ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={(e) => {
+                if (e.isTrusted) onConfirm();
+              }}
+              title="不等走线核验，仅将摆件坐标写入嘉立创"
+              className="btn-press inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-raised px-3.5 py-1.5 text-[12px] font-medium text-fg-secondary transition hover:bg-active hover:text-fg"
+            >
+              仅写摆件 ({movesCount})
+            </button>
+            <button
+              type="button"
+              disabled
+              title="正在通过 Rust 3D 核验走线与过孔，完成后可一并写入"
+              className="inline-flex cursor-wait items-center gap-1.5 rounded-lg bg-success/70 px-4 py-1.5 text-[12.5px] font-semibold text-primary-fg opacity-80"
+            >
+              <LoaderCircle size={14} className="animate-spin" />
+              <span>正在核验走线…</span>
+            </button>
+          </div>
         ) : stage === "ready" && manifest.combinedWriteAllowed && onConfirmCombined ? (
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -214,7 +238,7 @@ export function PcbTransactionFooter({
               <span>
                 {isDemo
                   ? "离线演示只读"
-                  : `${turnsCount ? "确认写入嘉立创" : "确认平移写入"}${movesCount ? ` (${movesCount} 件)` : ""}`}
+                  : `${turnsCount ? "仅写摆件" : "仅平移写入"}${movesCount ? ` (${movesCount} 件 · 未含走线)` : ""}`}
               </span>
             </button>
           )

@@ -114,14 +114,22 @@ export async function copper(eda:EDA,input:{target:Scene['target'];ids:string[];
   try {
     const rawVias = await eda.pcb_PrimitiveVia?.getAll?.();
     if (Array.isArray(rawVias)) {
-      vias = rawVias.map((v) => ({
-        id: v.getState_PrimitiveId(),
-        net: v.getState_Net() ?? '',
-        xNm: Math.round(v.getState_X() * NM),
-        yNm: Math.round(v.getState_Y() * NM),
-        holeNm: Math.round(v.getState_HoleDiameter() * NM),
-        diameterNm: Math.round(v.getState_Diameter() * NM),
-      }));
+      vias = rawVias
+        .map((v) => ({
+          id: String(v.getState_PrimitiveId() ?? ''),
+          net: String(v.getState_Net() ?? ''),
+          xNm: Math.round(Number(v.getState_X()) * NM),
+          yNm: Math.round(Number(v.getState_Y()) * NM),
+          holeNm: Math.round(Number(v.getState_HoleDiameter()) * NM),
+          diameterNm: Math.round(Number(v.getState_Diameter()) * NM),
+        }))
+        .filter(
+          (v) =>
+            Number.isSafeInteger(v.xNm) &&
+            Number.isSafeInteger(v.yNm) &&
+            Number.isSafeInteger(v.diameterNm) &&
+            v.diameterNm > 0,
+        );
     }
   } catch {
     /* optional in minimal mocks */

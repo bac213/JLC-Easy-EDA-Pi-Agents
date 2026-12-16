@@ -210,7 +210,7 @@ export async function readScene(
     }
     if (!r.componentId) {
       requireState(r.layerId !== 11 && r.type !== 'ComponentPad', '存在额外板框或孤立器件焊盘');
-      obstacles.push({ id, type: r.type, net: r.net, layer: r.layerId, bounds });
+      obstacles.push({ id, type: r.type, net: typeof r.net === 'string' ? r.net : '', layer: r.layerId, bounds });
       continue;
     }
     const owner = bodies.get(r.componentId);
@@ -235,12 +235,24 @@ export async function readScene(
     const rawLayers = await eda.pcb_Layer?.getAllLayers?.();
     if (Array.isArray(rawLayers) && rawLayers.length) {
       const parsed = rawLayers
-        .filter((l) => l && (l.id === 1 || l.id === 2 || (l.id >= 15 && l.id <= 44)))
-        .map((l) => ({
-          id: l.id,
-          name: l.name || (l.id === 1 ? 'TopLayer' : l.id === 2 ? 'BottomLayer' : `Inner${l.id - 14}`),
-          signal: String(l.type ?? 'SIGNAL') !== 'INTERNAL_ELECTRICAL',
-        }))
+        .filter((l) => {
+          if (!l || !(l.id === 1 || l.id === 2 || (l.id >= 15 && l.id <= 44))) return false;
+          // EasyEDA Pro `pcb_Layer.getAllLayers()` returns ALL 32 copper layer slots (1, 2, 15..44),
+          // marking inactive inner layers with `layerStatus === 0` (`EPCB_LayerStatus.NOT_USED`).
+          const status = (l as unknown as { layerStatus?: unknown }).layerStatus;
+          if (status === 0 || status === 'NOT_USED') return false;
+          return true;
+        })
+        .map((l) => {
+          const layerType = String(l.type ?? 'SIGNAL').toUpperCase();
+          // EasyEDA Pro runtime enum value for `EPCB_LayerType.INTERNAL_ELECTRICAL` is `'PLANE'`.
+          const isPlane = layerType === 'PLANE' || layerType === 'INTERNAL_ELECTRICAL';
+          return {
+            id: l.id,
+            name: l.name || (l.id === 1 ? 'TopLayer' : l.id === 2 ? 'BottomLayer' : `Inner${l.id - 14}`),
+            signal: !isPlane,
+          };
+        })
         .sort((a, b) => a.id - b.id);
       if (parsed.length) copperLayers = parsed;
     }

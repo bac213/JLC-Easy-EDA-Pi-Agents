@@ -71,6 +71,7 @@ export interface PreviewCopper3DResult {
   exits: number;
   unresolvedExits: number;
   note: string;
+  rustError?: string;
   coarseMap?: CoarseVoxelMapOutput;
 }
 
@@ -153,14 +154,12 @@ export async function previewCopperMaterialized(
   const verifiedPads = new Set(data.pads);
   const allowedNets = new Set(data.nets);
 
-  // Determine signal copper layer stack (anchor layer prioritized first)
+  // Determine active signal copper layer stack (anchor layer prioritized first, capped at Rust 16-layer limit)
   const rawSignalLayers = scene.copperLayers?.length
     ? scene.copperLayers.filter((l) => l.signal).map((l) => l.id)
     : [1, 2];
-  const signalLayers = [
-    anchorLayer,
-    ...rawSignalLayers.filter((id) => id !== anchorLayer),
-  ];
+  const uniqueSignalLayers = [...new Set([anchorLayer, ...rawSignalLayers.filter((id) => id !== anchorLayer)])];
+  const signalLayers = uniqueSignalLayers.slice(0, 16);
 
   const viaHoleNm = data.viaSpec?.holeNm ?? 250_000;
   const viaDiameterNm = data.viaSpec?.diameterNm ?? 450_000;
@@ -449,6 +448,7 @@ export async function previewCopperMaterialized(
     };
   }
 
+  let rustError: string | undefined;
   const rustRes = await route3DWithRustWorker({
     window,
     usable,
@@ -465,10 +465,14 @@ export async function previewCopperMaterialized(
     connections,
     ...(options.hints?.length ? { hints: options.hints } : {}),
     ...(mapSpec ? { mapSpec } : {}),
-  }).catch(() => null);
+  }).catch((err: unknown) => {
+    rustError = err instanceof Error ? err.message : String(err);
+    console.warn(`[copperPreview3D] Rust 3D router failed (layers=${signalLayers.join(',')}): ${rustError}`);
+    return null;
+  });
 
   if (!rustRes) {
-    // Graceful fallback to legacy single-layer TS router if Rust binary is unavailable
+    // Graceful fallback to legacy single-layer TS router if Rust binary is unavailable or rejected input
     const legacy = previewCopper(scene, plan, view, data);
     return {
       engine: 'ts-fallback',
@@ -483,7 +487,10 @@ export async function previewCopperMaterialized(
       vias: [],
       exits: legacy.exits,
       unresolvedExits: legacy.unresolvedExits,
-      note: 'TS 单层补线兜底模式（Rust 引擎不可用）',
+      note: rustError
+        ? `TS 单层补线兜底模式（Rust 3D 失败：${rustError}）`
+        : 'TS 单层补线兜底模式（Rust 引擎不可用）',
+      ...(rustError ? { rustError } : {}),
     };
   }
 
