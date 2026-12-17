@@ -56,4 +56,17 @@ tools/pcb-gnn-lab/artifacts/**/*.jsonl
 tools/pcb-gnn-lab/artifacts/**/*.pt
 tools/pcb-gnn-lab/artifacts/**/*.pth
 tools/pcb-gnn-lab/**/__pycache__/
+tools/pcb-layout-gen-lab/data/
+tools/pcb-layout-gen-lab/checkpoints*/
+tools/pcb-layout-gen-lab/artifacts/**/*.onnx
+tools/pcb-layout-gen-lab/artifacts/**/*.onnx.data
+tools/pcb-layout-gen-lab/artifacts/**/*.pt
+tools/pcb-layout-gen-lab/artifacts/**/*.pth
+tools/pcb-layout-gen-lab/artifacts/**/*.npz
+tools/pcb-layout-gen-lab/**/__pycache__/
+tools/pcb-floorplan-lab/data/
+tools/pcb-floorplan-lab/checkpoints*/
+tools/pcb-floorplan-lab/artifacts/**/*.onnx
+tools/pcb-floorplan-lab/artifacts/**/*.pt
+tools/pcb-floorplan-lab/**/__pycache__/
 *.pyc
