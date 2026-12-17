@@ -69,4 +69,12 @@ tools/pcb-floorplan-lab/checkpoints*/
 tools/pcb-floorplan-lab/artifacts/**/*.onnx
 tools/pcb-floorplan-lab/artifacts/**/*.pt
 tools/pcb-floorplan-lab/**/__pycache__/
+tools/pcb-sch-lab/data/
+tools/pcb-sch-lab/checkpoints*/
+tools/pcb-sch-lab/artifacts/**/*.onnx
+tools/pcb-sch-lab/artifacts/**/*.onnx.data
+tools/pcb-sch-lab/artifacts/**/*.pt
+tools/pcb-sch-lab/artifacts/**/*.pth
+tools/pcb-sch-lab/artifacts/**/*.npz
+tools/pcb-sch-lab/**/__pycache__/
 *.pyc
