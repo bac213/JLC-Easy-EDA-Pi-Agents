@@ -303,6 +303,59 @@ export function slimInspectSelectionResult(
     }
   }
 
+  // Compact inline GNN subcircuit prior (roles + shared-rail advisory + Top-3 templates)
+  const gnn = asObj(meta.gnn_prior);
+  if (gnn) {
+    const rolesArr = asArr(gnn.roles);
+    const rolesCompact = rolesArr.slice(0, 32).map((item) => {
+      const o = asObj(item);
+      if (!o) return String(item ?? "");
+      const tag = o.source === "rule_override" ? "*rule" : "";
+      const own = asObj(o.top_owner);
+      const ownTxt = own ? `->${String(own.ic ?? "")}.${String(own.pin ?? "")}` : "";
+      return `${String(o.ref ?? "?")}:${String(o.role ?? "?")}(${numFmt(o.confidence)}${tag})${ownTxt}`;
+    });
+    const sharedArr = asArr(gnn.shared_rail_suggestions);
+    const sharedTop = sharedArr.slice(0, 10).map((item) => {
+      const o = asObj(item);
+      if (!o) return String(item ?? "");
+      const cands = asArr(o.candidates)
+        .slice(0, 2)
+        .map((c) => {
+          const co = asObj(c);
+          return co ? `${String(co.target_ic ?? "")}.${String(co.target_pin ?? "")}(${numFmt(co.prob)})` : "";
+        })
+        .filter(Boolean)
+        .join(",");
+      return `${String(o.ref ?? "?")}(${String(o.net ?? "")})[${String(o.role ?? "")}]->${cands}`;
+    });
+    const tplsArr = asArr(gnn.top_templates);
+    const tplsTop = tplsArr.slice(0, 3).map((item) => {
+      const o = asObj(item);
+      if (!o) return String(item ?? "");
+      const rp = asObj(o.role_priors);
+      const prioBits: string[] = [];
+      if (rp) {
+        for (const key of ["hf_decoupling", "bulk_decoupling", "rc_lc_filter_feed", "dcdc_power_loop", "xtal_load_cap"]) {
+          const info = asObj(rp[key]);
+          if (info && typeof info.dist_mm_median === "number") {
+            const shortKey = key.replace("_decoupling", "").replace("_filter_feed", "").replace("_power_loop", "").replace("_load_cap", "");
+            prioBits.push(`${shortKey}=${numFmt(info.dist_mm_median)}mm`);
+          }
+        }
+      }
+      return `#${String(o.rank ?? "")} ${String(o.template_id ?? "")}(${numFmt(o.score)},${String(o.ref_ic ?? "")})${prioBits.length ? " " + prioBits.join(" ") : ""}`;
+    });
+    out.gnn_prior = {
+      engine: gnn.engine,
+      latency_ms: gnn.latency_ms,
+      ...(rolesCompact.length ? { roles_compact: rolesCompact } : {}),
+      ...(rolesArr.length > 32 ? { roles_omitted: rolesArr.length - 32 } : {}),
+      ...(sharedTop.length ? { shared_rail_top: sharedTop } : {}),
+      ...(tplsTop.length ? { templates_top: tplsTop } : {}),
+    };
+  }
+
   if (receipt) {
     out._offloaded = receipt;
   }

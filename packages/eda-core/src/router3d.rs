@@ -19,8 +19,12 @@ use crate::{BoundsNm, PointNm};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+mod smooth;
+
 #[derive(Debug, Clone)]
 pub enum RouteHint3D {
+    /// Soft underpass cost between a two-terminal component's pads.
+    Body { layer: i32, bounds: BoundsNm },
     /// Prefer routing `net` through `bounds` on `layer` (lowers A* planar step cost inside corridor).
     Corridor { net: String, layer: i32, bounds: BoundsNm },
     /// Encourage `net` to place a layer-switching via near `(x_nm, y_nm)` (reduces via penalty nearby).
@@ -299,6 +303,7 @@ impl<'a> NetHintView<'a> {
 
 fn route_single_astar(
     grid: &VoxelGrid3D,
+    conn: &RouteConnection,
     start: (usize, usize, usize),
     goal: (usize, usize, usize),
     net_id: u16,
@@ -310,6 +315,14 @@ fn route_single_astar(
     node_budget: usize,
     net_hints: &NetHintView<'_>,
 ) -> Option<AStarPath> {
+    let in_pad = |z, x, y| {
+        let p = grid.cell_to_world(x, y);
+        let near = |b: BoundsNm| {
+            p.x_nm >= b.min_x_nm - grid.grid_nm && p.x_nm <= b.max_x_nm + grid.grid_nm
+                && p.y_nm >= b.min_y_nm - grid.grid_nm && p.y_nm <= b.max_y_nm + grid.grid_nm
+        };
+        (z == start.0 && near(conn.from_bounds)) || (z == goal.0 && near(conn.to_bounds))
+    };
     let total_voxels = grid.layer_count() * grid.width * grid.height;
     let mut g_best = vec![u32::MAX; total_voxels];
     let mut parent = vec![u32::MAX; total_voxels];
@@ -395,9 +408,16 @@ fn route_single_astar(
             let turn_cost = if cur.dir == 8 || cur.dir as usize == d_idx {
                 0
             } else {
-                // Slight bend penalty encourages clean straight/45-degree PCB traces
-                4
+                // A* keeps one heading per cell. A large 45-degree bend
+                // penalty can discard a parallel escape before the halo.
+                let (px, py, _) = DIRS[cur.dir as usize];
+                if px * dx + py * dy > 0 { 2 } else { 12 }
             };
+            let diagonal = dx != 0 && dy != 0;
+            let mut preference = grid.preference_cost(z, ux, uy, net_id, diagonal);
+            if diagonal && (in_pad(z, gx, gy) || in_pad(z, ux, uy)) {
+                preference += 10;
+            }
             // Inside an LLM-painted preferred corridor, lower step cost so A* tracks the intended 3D lane!
             let eff_step = if let Some(w) = world_pt {
                 if net_hints.in_corridor(z, w) {
@@ -410,7 +430,7 @@ fn route_single_astar(
             } else {
                 step_cost
             };
-            let next_g = cur.g_cost.saturating_add(eff_step).saturating_add(turn_cost).saturating_add(extra);
+            let next_g = cur.g_cost.saturating_add(eff_step + turn_cost + preference).saturating_add(extra);
             if next_g < g_best[n_idx] {
                 g_best[n_idx] = next_g;
                 parent[n_idx] = cur.state;
@@ -721,10 +741,18 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
     for pad in &req.pads {
         let nid = intern(&pad.net);
         let flags = if nid == 0 { FLAG_PAD | FLAG_SOLID } else { FLAG_PAD };
-        if pad.layer == 12 {
-            grid.rasterize_base_rect_all_layers(pad.bounds, trace_inflate_nm, flags, nid);
-        } else if let Some(z) = grid.layer_index(pad.layer) {
-            grid.rasterize_base_rect(z, pad.bounds, trace_inflate_nm, flags, nid);
+        for z in 0..grid.layer_count() {
+            if pad.layer == 12 || grid.layers[z] == pad.layer {
+                grid.rasterize_base_rect(z, pad.bounds, trace_inflate_nm, flags, nid);
+                grid.paint_preference(z, pad.bounds, Some((nid, trace_inflate_nm)));
+            }
+        }
+    }
+    for hint in &req.hints {
+        if let RouteHint3D::Body { layer, bounds } = hint {
+            if let Some(z) = grid.layer_index(*layer) {
+                grid.paint_preference(z, *bounds, None);
+            }
         }
     }
     // Order connections: higher priority first, then shorter Manhattan distance first
@@ -808,6 +836,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
 
             if let Some(path) = route_single_astar(
                 &grid,
+                conn,
                 (z_from, start_xy.0, start_xy.1),
                 (z_to, goal_xy.0, goal_xy.1),
                 nid,
@@ -879,7 +908,24 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         }
     }
 
+    smooth::polish(req, &grid, &net_ids, &mut tracks, &vias);
     let coarse_map = req.map_spec.as_ref().map(|spec| {
+        // The map must describe the final copper, including off-grid fanouts.
+        grid.clear_dynamic();
+        let mut touched = Vec::new();
+        for track in &tracks {
+            let z = grid.layer_index(track.layer).unwrap();
+            smooth::sample_segment(track.a, track.b, grid.grid_nm, |p| {
+                let (x, y) = grid.world_to_cell_clamped(p.x_nm, p.y_nm);
+                grid.mark_dynamic_disk(z, x, y, trace_spacing_nm, FLAG_TRACE, net_ids[&track.net], &mut touched);
+            });
+        }
+        for via in &vias {
+            let (x, y) = grid.world_to_cell_clamped(via.x_nm, via.y_nm);
+            for z in 0..grid.layer_count() {
+                grid.mark_dynamic_disk(z, x, y, via_trace_spacing_nm, FLAG_VIA, net_ids[&via.net], &mut touched);
+            }
+        }
         let max_nid = net_ids.values().copied().max().unwrap_or(0) as usize;
         let mut net_names = vec![String::new(); max_nid + 1];
         for (name, &nid) in &net_ids {
@@ -916,6 +962,119 @@ mod tests {
             min_y_nm: cy - hh,
             max_x_nm: cx + hw,
             max_y_nm: cy + hh,
+        }
+    }
+
+    fn simple_link(from_pt: PointNm, to_pt: PointNm) -> Route3DRequest {
+        let window = mk_box(0, 0, 5_000_000, 3_000_000);
+        let pad = |p: PointNm| mk_box(p.x_nm, p.y_nm, 250_000, 250_000);
+        let mut req = bottom_qfn();
+        req.window = window;
+        req.usable = window;
+        req.layers = vec![1];
+        req.grid_nm = 50_000;
+        req.clearance_nm = 150_000;
+        req.track_width_nm = 200_000;
+        req.pads = [from_pt, to_pt]
+            .into_iter()
+            .map(|center| Pad3D {
+                id: center.x_nm.to_string(),
+                net: "SIG".into(),
+                layer: 1,
+                center,
+                bounds: pad(center),
+            })
+            .collect();
+        req.connections = vec![RouteConnection {
+            id: "link".into(),
+            net: "SIG".into(),
+            from_layer: 1,
+            to_layer: 1,
+            from_pt,
+            to_pt,
+            from_bounds: pad(from_pt),
+            to_bounds: pad(to_pt),
+            priority: 1,
+        }];
+        req
+    }
+
+    #[test]
+    fn foreign_pad_margin_pushes_out_but_never_closes_a_legal_lane() {
+        let mut req = simple_link(PointNm { x_nm: -3_000_000, y_nm: 0 }, PointNm { x_nm: 3_000_000, y_nm: 0 });
+        // The straight route is legal, just 50 um outside the hard halo.
+        req.pads.push(Pad3D {
+            id: "G".into(),
+            net: "AGND".into(),
+            layer: 1,
+            center: PointNm { x_nm: 0, y_nm: -700_000 },
+            bounds: mk_box(0, -700_000, 700_000, 400_000),
+        });
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.unresolved.is_empty() && !result.tracks.is_empty());
+        let near_pad = mk_box(0, -700_000, 700_000, 849_999);
+        assert!(
+            result.tracks.iter().all(|t| !crate::segment_intersects_box(t.a, t.b, near_pad)),
+            "expected at least 0.35 mm copper clearance, got {:?}",
+            result.tracks
+        );
+        req.pads.last_mut().unwrap().net = "SIG".into();
+        assert_eq!(route_3d_materialized(&req).unwrap().tracks.len(), 1);
+        req.pads.last_mut().unwrap().net = "AGND".into();
+        req.usable.max_y_nm = 260_000;
+        req.usable.min_y_nm = -260_000;
+        let forced = route_3d_materialized(&req).unwrap();
+        assert!(forced.unresolved.is_empty());
+        assert_eq!(forced.tracks.len(), 1);
+        assert_eq!(forced.tracks[0].a.y_nm, 0);
+    }
+
+    #[test]
+    fn off_grid_pad_centres_get_straight_escapes_and_one_diagonal() {
+        let a = PointNm { x_nm: -2_987_321, y_nm: -762_111 };
+        let b = PointNm { x_nm: 3_007_379, y_nm: 623_427 };
+        let req = simple_link(a, b);
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.unresolved.is_empty() && result.vias.is_empty());
+        let [first, mid, last] = result.tracks.as_slice() else { panic!("{:?}", result.tracks) };
+        assert_eq!((first.a, first.b, last.a, last.b), (a, mid.a, mid.b, b));
+        assert_eq!((mid.a.y_nm, mid.b.y_nm), (a.y_nm, b.y_nm));
+        assert!(mid.a.x_nm > a.x_nm + 250_000 && mid.b.x_nm < b.x_nm - 250_000);
+        assert_eq!(mid.b.x_nm - mid.a.x_nm, b.y_nm - a.y_nm);
+    }
+
+    #[test]
+    fn body_discourages_diagonal_underpass_and_remains_passable() {
+        let mut req = simple_link(
+            PointNm { x_nm: -3_000_000, y_nm: -1_500_000 },
+            PointNm { x_nm: 3_000_000, y_nm: 1_500_000 },
+        );
+        let body = mk_box(0, 0, 400_000, 450_000);
+        req.hints.push(RouteHint3D::Body { layer: 1, bounds: body });
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.unresolved.is_empty() && !result.tracks.is_empty());
+        assert!(result.tracks.iter().all(|t| !crate::segment_intersects_box(t.a, t.b, body)));
+        req.hints[0] = RouteHint3D::Body { layer: 1, bounds: req.window };
+        assert!(route_3d_materialized(&req).unwrap().unresolved.is_empty());
+    }
+
+    #[test]
+    fn smoothing_respects_keepouts_and_other_copper() {
+        let mut req = simple_link(PointNm { x_nm: -3_012_345, y_nm: 0 }, PointNm { x_nm: 3_001_001, y_nm: 0 });
+        let wall = mk_box(0, 0, 350_000, 800_000);
+        req.hints.push(RouteHint3D::Keepout { layer: 1, bounds: wall, allow_net: String::new() });
+        req.existing_lines.push(SegmentObstacle3D {
+            layer: 1,
+            net: "other".into(),
+            width_nm: 200_000,
+            a: PointNm { x_nm: -1_000_000, y_nm: -3_000_000 },
+            b: PointNm { x_nm: -1_000_000, y_nm: 0 },
+        });
+        let result = route_3d_materialized(&req).unwrap();
+        assert!(result.unresolved.is_empty() && !result.tracks.is_empty());
+        for t in result.tracks {
+            assert!(!crate::segment_intersects_box(t.a, t.b, wall));
+            assert!(!crate::segment_intersects_box(t.a, t.b, mk_box(-1_000_000, -1_500_000, 0, 1_849_999)));
         }
     }
 

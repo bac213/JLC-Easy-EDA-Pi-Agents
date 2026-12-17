@@ -9,6 +9,9 @@
 //! 4. `QUIT` (clean shutdown)
 
 use eda_core::clearance::{audit_clearance, AuditFixed, AuditPart, ClearanceRequest};
+use eda_core::gnn::{
+    GnnInferRequest, GnnPairInput, SubcircuitGnnEngine, NODE_FEAT_DIM, PAIR_FEAT_DIM,
+};
 use eda_core::relaxed::{solve_relaxed, ExitPin, RelaxedPart, RelaxedRequest, Side};
 use eda_core::router3d::{
     route_3d_materialized, CoarseMapSpec, Obstacle3D, Pad3D, Route3DRequest, RouteConnection,
@@ -17,6 +20,7 @@ use eda_core::router3d::{
 use eda_core::voxel3d::CoarsePartBox;
 use eda_core::{solve_peripherals, BoundsNm, Peripheral, PlacementProblem, PointNm};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 fn parse_i64(tok: Option<&str>, field: &str) -> Result<i64, String> {
     tok.ok_or_else(|| format!("missing {field}"))?
@@ -28,6 +32,17 @@ fn parse_i32(tok: Option<&str>, field: &str) -> Result<i32, String> {
     tok.ok_or_else(|| format!("missing {field}"))?
         .parse::<i32>()
         .map_err(|_| format!("invalid i32 for {field}"))
+}
+
+fn parse_f32(tok: Option<&str>, field: &str) -> Result<f32, String> {
+    let v = tok
+        .ok_or_else(|| format!("missing {field}"))?
+        .parse::<f32>()
+        .map_err(|_| format!("invalid f32 for {field}"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite f32 for {field}"));
+    }
+    Ok(v)
 }
 
 fn parse_box<'a>(mut it: impl Iterator<Item = &'a str>, label: &str) -> Result<BoundsNm, String> {
@@ -99,6 +114,16 @@ enum ActiveFrame {
         parts: Vec<AuditPart>,
         parse_err: Option<String>,
     },
+    GnnInfer {
+        top_k: usize,
+        onnx_path: Option<PathBuf>,
+        templates_jsonl_path: Option<PathBuf>,
+        template_index_path: Option<PathBuf>,
+        node_feats: Vec<[f32; NODE_FEAT_DIM]>,
+        edges: Vec<(usize, usize, usize)>,
+        pairs: Vec<GnnPairInput>,
+        parse_err: Option<String>,
+    },
 }
 
 fn main() {
@@ -114,6 +139,7 @@ fn main() {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut frame = ActiveFrame::None;
+    let mut gnn_engine: Option<SubcircuitGnnEngine> = None;
 
     for raw_line in stdin.lock().lines() {
         let line = match raw_line {
@@ -467,6 +493,97 @@ fn main() {
                     }
                     let _ = out.flush();
                 }
+                ActiveFrame::GnnInfer {
+                    top_k,
+                    onnx_path,
+                    templates_jsonl_path,
+                    template_index_path,
+                    node_feats,
+                    edges,
+                    pairs,
+                    parse_err,
+                } => {
+                    let result = (|| -> Result<eda_core::gnn::GnnInferResult, String> {
+                        if let Some(err) = parse_err {
+                            return Err(err);
+                        }
+                        let model_path = onnx_path
+                            .ok_or_else(|| "missing GMODEL directive with onnx path".to_string())?;
+                        let needs_load = match &gnn_engine {
+                            Some(eng) => !eng.matches_paths(
+                                &model_path,
+                                templates_jsonl_path.as_deref(),
+                                template_index_path.as_deref(),
+                            ),
+                            None => true,
+                        };
+                        if needs_load {
+                            gnn_engine = Some(SubcircuitGnnEngine::load(
+                                &model_path,
+                                templates_jsonl_path.as_deref(),
+                                template_index_path.as_deref(),
+                            )?);
+                        }
+                        let eng = gnn_engine
+                            .as_ref()
+                            .ok_or_else(|| "GNN engine unavailable".to_string())?;
+                        eng.infer(&GnnInferRequest {
+                            node_feats,
+                            edges,
+                            pairs,
+                            top_k,
+                        })
+                    })();
+                    match result {
+                        Ok(res) => {
+                            let _ = writeln!(
+                                out,
+                                "OK_GNN {} {} {} {}",
+                                res.role_logits.len(),
+                                res.ownership_logits.len(),
+                                res.templates.len(),
+                                res.elapsed_us
+                            );
+                            for (idx, probs) in res.role_probs.iter().enumerate() {
+                                let best = res.role_argmax[idx];
+                                let probs_str = probs
+                                    .iter()
+                                    .map(|p| format!("{p:.6}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let _ = writeln!(
+                                    out,
+                                    "GROLE\t{}\t{}\t{:.6}\t{}",
+                                    idx, best, probs[best], probs_str
+                                );
+                            }
+                            for (idx, (&logit, &prob)) in res
+                                .ownership_logits
+                                .iter()
+                                .zip(res.ownership_probs.iter())
+                                .enumerate()
+                            {
+                                let _ = writeln!(out, "GOWN\t{}\t{:.6}\t{:.6}", idx, logit, prob);
+                            }
+                            for tpl in res.templates {
+                                let _ = writeln!(
+                                    out,
+                                    "GTPL\t{}\t{:.5}\t{:.5}\t{:.5}\t{}",
+                                    tpl.rank,
+                                    tpl.score,
+                                    tpl.emb_cos,
+                                    tpl.hist_cos,
+                                    sanitize_field(&tpl.raw_json_line)
+                                );
+                            }
+                            let _ = writeln!(out, "END");
+                        }
+                        Err(msg) => {
+                            let _ = writeln!(out, "ERR {}\nEND", sanitize_field(&msg));
+                        }
+                    }
+                    let _ = out.flush();
+                }
             }
             continue;
         }
@@ -628,6 +745,25 @@ fn main() {
                 };
                 continue;
             }
+            if tag == "GNN_INFER" {
+                let top_k = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(5)
+                    .min(20);
+                frame = ActiveFrame::GnnInfer {
+                    top_k,
+                    onnx_path: None,
+                    templates_jsonl_path: None,
+                    template_index_path: None,
+                    node_feats: Vec::new(),
+                    edges: Vec::new(),
+                    pairs: Vec::new(),
+                    parse_err: None,
+                };
+                continue;
+            }
             continue;
         }
 
@@ -779,10 +915,17 @@ fn main() {
                                 if cols.len() < 10 {
                                     return Err("PAD3D requires 10 tab columns".to_string());
                                 }
+                                let layer = parse_i32(Some(cols[3]), "pad.layer")?;
+                                if cols.len() > 10 {
+                                    hints.push(RouteHint3D::Body {
+                                        layer,
+                                        bounds: parse_box(cols.iter().skip(10).copied(), "pad.body_gap")?,
+                                    });
+                                }
                                 Ok(Pad3D {
                                     id: cols[1].to_string(),
                                     net: cols[2].to_string(),
-                                    layer: parse_i32(Some(cols[3]), "pad.layer")?,
+                                    layer,
                                     center: PointNm {
                                         x_nm: parse_i64(Some(cols[4]), "pad.cx")?,
                                         y_nm: parse_i64(Some(cols[5]), "pad.cy")?,
@@ -1118,6 +1261,111 @@ fn main() {
                         }
                         other => *parse_err = Some(format!("unknown CLEARANCE directive: {other}")),
                     }
+                }
+            }
+            ActiveFrame::GnnInfer {
+                onnx_path,
+                templates_jsonl_path,
+                template_index_path,
+                node_feats,
+                edges,
+                pairs,
+                parse_err,
+                ..
+            } => {
+                if parse_err.is_some() {
+                    continue;
+                }
+                let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+                match cols.first().copied().unwrap_or("") {
+                    "GMODEL" => {
+                        if cols.len() < 2 || cols[1].trim().is_empty() {
+                            *parse_err = Some("GMODEL requires onnx path".to_string());
+                        } else {
+                            *onnx_path = Some(PathBuf::from(cols[1].trim()));
+                            *templates_jsonl_path = cols
+                                .get(2)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from);
+                            *template_index_path = cols
+                                .get(3)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from);
+                        }
+                    }
+                    "GNODE" => {
+                        if cols.len() < 1 + NODE_FEAT_DIM {
+                            *parse_err = Some(format!(
+                                "GNODE requires {} float columns",
+                                NODE_FEAT_DIM
+                            ));
+                        } else {
+                            let mut row = [0.0f32; NODE_FEAT_DIM];
+                            let mut ok = true;
+                            for i in 0..NODE_FEAT_DIM {
+                                match parse_f32(Some(cols[1 + i]), "gnode") {
+                                    Ok(v) => row[i] = v,
+                                    Err(e) => {
+                                        *parse_err = Some(e);
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                node_feats.push(row);
+                            }
+                        }
+                    }
+                    "GEDGE" => {
+                        let parsed = (|| -> Result<(usize, usize, usize), String> {
+                            if cols.len() < 4 {
+                                return Err("GEDGE requires 4 tab columns".to_string());
+                            }
+                            let rel = parse_i32(Some(cols[1]), "gedge.rel")?;
+                            let u = parse_i32(Some(cols[2]), "gedge.u")?;
+                            let v = parse_i32(Some(cols[3]), "gedge.v")?;
+                            if rel < 0 || u < 0 || v < 0 {
+                                return Err("GEDGE indices must be non-negative".to_string());
+                            }
+                            Ok((rel as usize, u as usize, v as usize))
+                        })();
+                        match parsed {
+                            Ok(e) => edges.push(e),
+                            Err(e) => *parse_err = Some(e),
+                        }
+                    }
+                    "GPAIR" => {
+                        if cols.len() < 4 + PAIR_FEAT_DIM {
+                            *parse_err = Some(format!(
+                                "GPAIR requires 3 indices + {} float columns",
+                                PAIR_FEAT_DIM
+                            ));
+                        } else {
+                            let parsed = (|| -> Result<GnnPairInput, String> {
+                                let passive_idx = parse_i64(Some(cols[1]), "gpair.p")?;
+                                let ic_idx = parse_i64(Some(cols[2]), "gpair.ic")?;
+                                let net_idx = parse_i64(Some(cols[3]), "gpair.net")?;
+                                let mut feats = [0.0f32; PAIR_FEAT_DIM];
+                                for i in 0..PAIR_FEAT_DIM {
+                                    feats[i] = parse_f32(Some(cols[4 + i]), "gpair.f")?;
+                                }
+                                Ok(GnnPairInput {
+                                    passive_idx,
+                                    ic_idx,
+                                    net_idx,
+                                    feats,
+                                })
+                            })();
+                            match parsed {
+                                Ok(p) => pairs.push(p),
+                                Err(e) => *parse_err = Some(e),
+                            }
+                        }
+                    }
+                    other => *parse_err = Some(format!("unknown GNN_INFER directive: {other}")),
                 }
             }
         }

@@ -102,6 +102,13 @@ if (await exists(seedVectorSrc)) {
   await fs.mkdir(memDst, { recursive: true });
   await fs.copyFile(seedVectorSrc, path.join(memDst, 'parts-vectors-seed.db'));
 }
+// 2b-2b. Lightweight PCB Subcircuit GNN ONNX + local topology template index (~4 MB)
+const gnnModelsSrc = path.join(assetsDir, 'models', 'pcb-gnn');
+if (await exists(gnnModelsSrc)) {
+  const modelsDst = path.join(agentReleaseDir, 'pi-home', 'models', 'pcb-gnn');
+  await fs.mkdir(modelsDst, { recursive: true });
+  await fs.cp(gnnModelsSrc, modelsDst, { recursive: true });
+}
 
 // 2b-3. Optional native Rust eda-core-cli hot-path worker binary
 const rustCliName = process.platform === 'win32' ? 'eda-core-cli.exe' : 'eda-core-cli';

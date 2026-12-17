@@ -31,16 +31,58 @@ export function findEdaCoreBinary(explicitPath?: string): string | null {
   return null;
 }
 
+export interface GnnModelAssets {
+  onnxPath: string;
+  templatesJsonlPath: string | null;
+  templateIndexBinPath: string | null;
+}
+
+/** Locate packaged ONNX subcircuit GNN + template index assets if present. */
+export function findGnnModelAssets(explicitDir?: string): GnnModelAssets | null {
+  const dirs = [
+    explicitDir?.trim(),
+    process.env.EDA_GNN_MODEL_DIR?.trim(),
+    path.resolve(__dirname, '../../../agent-assets/models/pcb-gnn'),
+    path.resolve(__dirname, '../../../../packages/agent-assets/models/pcb-gnn'),
+    path.resolve(__dirname, '../../pi-home/models/pcb-gnn'),
+    path.resolve(__dirname, '../../../pi-home/models/pcb-gnn'),
+    path.resolve(process.cwd(), 'packages/agent-assets/models/pcb-gnn'),
+    path.resolve(process.cwd(), 'release/agent/pi-home/models/pcb-gnn'),
+    path.resolve(process.cwd(), 'tools/pcb-gnn-lab/artifacts'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const dir of dirs) {
+    const onnxPath = path.join(dir, 'subcircuit_gnn.onnx');
+    if (fs.existsSync(onnxPath)) {
+      const tpl = path.join(dir, 'templates.jsonl');
+      const idx = path.join(dir, 'template_index.bin');
+      return {
+        onnxPath,
+        templatesJsonlPath: fs.existsSync(tpl) ? tpl : null,
+        templateIndexBinPath: fs.existsSync(idx) ? idx : null,
+      };
+    }
+  }
+  return null;
+}
+
 export function getRustCoreStatus(explicitPath?: string): {
   available: boolean;
   binaryPath: string | null;
   workerAlive: boolean;
+  gnnModelAvailable: boolean;
+  gnnModelPath: string | null;
+  gnnTemplatesAvailable: boolean;
 } {
   const binaryPath = findEdaCoreBinary(explicitPath);
+  const gnn = findGnnModelAssets();
   return {
     available: Boolean(binaryPath),
     binaryPath,
     workerAlive: Boolean(sharedWorker?.isAlive()),
+    gnnModelAvailable: Boolean(gnn?.onnxPath),
+    gnnModelPath: gnn?.onnxPath ?? null,
+    gnnTemplatesAvailable: Boolean(gnn?.templatesJsonlPath && gnn?.templateIndexBinPath),
   };
 }
 
@@ -345,6 +387,8 @@ export interface Route3DLineInput {
 }
 
 export interface Route3DPadInput {
+  /** Optional inter-pad body region, sent once per two-terminal part. */
+  bodyGap?: BoundsNm;
   id: string;
   net: string;
   layer: number;
@@ -484,8 +528,11 @@ function serializeRoute3D(req: Route3DRequestInput): string {
     );
   }
   for (const p of req.pads) {
+    // Trailing columns are ignored by older workers.
+    const b = p.bodyGap;
+    const gap = b ? `\t${b.minXNm}\t${b.minYNm}\t${b.maxXNm}\t${b.maxYNm}` : '';
     lines.push(
-      `PAD3D\t${sanitizeTabField(p.id)}\t${sanitizeTabField(p.net)}\t${p.layer}\t${p.center.xNm}\t${p.center.yNm}\t${p.bounds.minXNm}\t${p.bounds.minYNm}\t${p.bounds.maxXNm}\t${p.bounds.maxYNm}`,
+      `PAD3D\t${sanitizeTabField(p.id)}\t${sanitizeTabField(p.net)}\t${p.layer}\t${p.center.xNm}\t${p.center.yNm}\t${p.bounds.minXNm}\t${p.bounds.minYNm}\t${p.bounds.maxXNm}\t${p.bounds.maxYNm}${gap}`,
     );
   }
   for (const c of req.connections) {
@@ -855,6 +902,108 @@ export async function auditClearanceWithRustWorker(
     conflicts.push({ ref: cols[1], collidesWith, nearestFreeOffsetsMm });
   }
   return conflicts;
+}
+
+// ---------------------------------------------------------------------------
+// Subcircuit GNN ONNX Inference + Template Retrieval (`GNN_INFER ... END`)
+// ---------------------------------------------------------------------------
+
+export interface RustGnnPairInput {
+  passiveIdx: number;
+  icIdx: number;
+  netIdx: number;
+  feats: number[]; // length 16
+}
+
+export interface RustGnnInferRequestInput {
+  nodeFeats: number[][]; // N x 32
+  edges: Array<[number, number, number]>; // [rel 0..3, u, v]
+  pairs: RustGnnPairInput[];
+  topK?: number;
+}
+
+export interface RustGnnTemplateHit {
+  rank: number;
+  score: number;
+  embCos: number;
+  histCos: number;
+  rawJson: string;
+}
+
+export interface RustGnnInferOutput {
+  roles: Array<{ nodeIdx: number; classIdx: number; bestProb: number; probs: number[] }>;
+  ownership: Array<{ pairIdx: number; logit: number; prob: number }>;
+  templates: RustGnnTemplateHit[];
+  elapsedUs: number;
+}
+
+export async function inferSubcircuitGnnWithRustWorker(
+  req: RustGnnInferRequestInput,
+  opts: { binPath?: string; modelDir?: string; timeoutMs?: number } = {},
+): Promise<RustGnnInferOutput | null> {
+  const bin = findEdaCoreBinary(opts.binPath);
+  if (!bin) return null;
+  const assets = findGnnModelAssets(opts.modelDir);
+  if (!assets) return null;
+
+  const topK = Math.max(0, Math.min(20, Math.trunc(req.topK ?? 5)));
+  const lines: string[] = [
+    `GNN_INFER ${topK}`,
+    `GMODEL\t${sanitizeTabField(assets.onnxPath)}\t${sanitizeTabField(assets.templatesJsonlPath ?? '')}\t${sanitizeTabField(assets.templateIndexBinPath ?? '')}`,
+  ];
+  for (const row of req.nodeFeats) {
+    lines.push(`GNODE\t${row.map((v) => (Number.isFinite(v) ? Number(v).toFixed(6) : '0')).join('\t')}`);
+  }
+  for (const [rel, u, v] of req.edges) {
+    lines.push(`GEDGE\t${rel}\t${u}\t${v}`);
+  }
+  for (const p of req.pairs) {
+    lines.push(
+      `GPAIR\t${p.passiveIdx}\t${p.icIdx}\t${p.netIdx}\t${p.feats.map((v) => (Number.isFinite(v) ? Number(v).toFixed(6) : '0')).join('\t')}`,
+    );
+  }
+  lines.push('END');
+
+  const out = await getSharedWorker(bin).sendFrame(lines.join('\n'), opts.timeoutMs ?? 15_000);
+  if (!out.length) return null;
+  const header = out[0];
+  if (header.startsWith('ERR ')) throw new Error(header.slice(4));
+  if (!header.startsWith('OK_GNN ')) throw new Error(`Unexpected GNN_INFER header: ${header}`);
+
+  const hdrParts = header.split(/\s+/);
+  const elapsedUs = Number(hdrParts[4] ?? 0);
+  const roles: RustGnnInferOutput['roles'] = [];
+  const ownership: RustGnnInferOutput['ownership'] = [];
+  const templates: RustGnnTemplateHit[] = [];
+
+  for (let i = 1; i < out.length; i++) {
+    const cols = out[i].split('\t');
+    const tag = cols[0];
+    if (tag === 'GROLE' && cols.length >= 5) {
+      roles.push({
+        nodeIdx: Number(cols[1]),
+        classIdx: Number(cols[2]),
+        bestProb: Number(cols[3]),
+        probs: cols[4].split(',').map(Number),
+      });
+    } else if (tag === 'GOWN' && cols.length >= 4) {
+      ownership.push({
+        pairIdx: Number(cols[1]),
+        logit: Number(cols[2]),
+        prob: Number(cols[3]),
+      });
+    } else if (tag === 'GTPL' && cols.length >= 6) {
+      templates.push({
+        rank: Number(cols[1]),
+        score: Number(cols[2]),
+        embCos: Number(cols[3]),
+        histCos: Number(cols[4]),
+        rawJson: cols.slice(5).join('\t'),
+      });
+    }
+  }
+
+  return { roles, ownership, templates, elapsedUs };
 }
 
 // ---------------------------------------------------------------------------

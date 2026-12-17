@@ -55,6 +55,11 @@ import {
   type PcbConstraintsPatch,
   type PcbConstraintsRemoval,
 } from './pcb/localStageService.js';
+import {
+  analyzeAnchorSubcircuitGnn,
+  analyzeBoardDecouplingGnn,
+  type AnchorGnnPrior,
+} from './pcb/gnnSubcircuit.js';
 import { EdaBridge } from './bridge/edaBridge.js';
 import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
@@ -1039,6 +1044,25 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           }
         }
         const scan = scanProjectForPcbHandoff(cwd, pcbScene);
+        if (pcbScene && scan.pcb?.decoupling_candidates?.length) {
+          try {
+            const gnnHints = await analyzeBoardDecouplingGnn(pcbScene);
+            if (gnnHints.size > 0) {
+              for (const cand of scan.pcb.decoupling_candidates) {
+                const hint = gnnHints.get(cand.ref.toUpperCase());
+                if (hint) {
+                  Object.assign(cand, {
+                    gnn_role: hint.role,
+                    gnn_confidence: hint.confidence,
+                    gnn_top_owners: hint.top_owners,
+                  });
+                }
+              }
+            }
+          } catch {
+            /* GNN advisory hints are strictly best-effort */
+          }
+        }
         sendJson(200, { ok: true, ...scan, ...(pcbNote ? { pcb_note: pcbNote } : {}) });
       } catch (e) {
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
@@ -1281,6 +1305,18 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         } catch {
           /* schematic page hint is best-effort */
         }
+        let gnnPrior: AnchorGnnPrior | null = null;
+        if (ctx?.scene) {
+          try {
+            gnnPrior = await analyzeAnchorSubcircuitGnn(ctx.scene, review.anchor.ref, {
+              focusRefs: review.moves.map((m) => m.ref),
+              skippedRefs: review.skipped.map((s) => s.ref),
+              topK: 3,
+            });
+          } catch {
+            /* GNN prior is strictly best-effort */
+          }
+        }
         sendJson(200, {
           ok: true,
           reused_live_ticket: Boolean(existingCtx),
@@ -1296,6 +1332,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
                 schematic_render_hint: `看局部原理图请调用 eda_render_schematic({ ref: "${review.anchor.ref}"${inspectLikelyPage ? `, page: "${inspectLikelyPage}"` : ''} })（在 PCB 页务必传 ref 或 page，不可都省略）`,
               }
             : {}),
+          ...(gnnPrior ? { gnn_prior: gnnPrior } : {}),
           ...(geom ? { coord_convention: geom.coord_convention, gap_mm: geom.gap_mm } : {}),
           anchor: {
             ref: review.anchor.ref,

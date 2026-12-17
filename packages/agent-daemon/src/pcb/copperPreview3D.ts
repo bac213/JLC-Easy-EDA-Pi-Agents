@@ -267,6 +267,22 @@ export async function previewCopperMaterialized(
   // Collect all posed pads for anchor + moved parts
   const pads: Route3DPadInput[] = [];
   for (const part of [anchor, ...placed]) {
+    let bodyGap: Route3DPadInput['bodyGap'];
+    // Only the gap between opposing surface pads is under the body.
+    // Use the posed pads, so quarter turns and asymmetric land patterns
+    // need no footprint-name or primitive-ID heuristics.
+    if (part.pins.length === 2 && part.pins.every(p => p.layer === part.layer)) {
+      const [a, b] = part.pins.map(p => p.bounds);
+      const x0 = Math.min(a.maxXNm, b.maxXNm);
+      const x1 = Math.max(a.minXNm, b.minXNm);
+      const y0 = Math.min(a.maxYNm, b.maxYNm);
+      const y1 = Math.max(a.minYNm, b.minYNm);
+      if (x0 < x1 && y1 < y0) {
+        bodyGap = { minXNm: x0, maxXNm: x1, minYNm: y1, maxYNm: y0 };
+      } else if (y0 < y1 && x1 < x0) {
+        bodyGap = { minXNm: x1, maxXNm: x0, minYNm: y0, maxYNm: y1 };
+      }
+    }
     for (const pin of part.pins) {
       pads.push({
         id: pin.id,
@@ -274,6 +290,7 @@ export async function previewCopperMaterialized(
         layer: pin.layer,
         center: { xNm: pin.xNm, yNm: pin.yNm },
         bounds: pin.bounds,
+        ...(bodyGap && pin === part.pins[0] ? { bodyGap } : {}),
       });
     }
   }

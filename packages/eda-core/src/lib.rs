@@ -11,6 +11,7 @@ use std::fmt;
 mod tests;
 
 pub mod clearance;
+pub mod gnn;
 pub mod relaxed;
 pub mod router3d;
 pub mod voxel3d;
@@ -29,6 +30,41 @@ pub struct BoundsNm {
 pub struct PointNm {
     pub x_nm: i64,
     pub y_nm: i64,
+}
+
+#[inline]
+pub(crate) fn proper_cross(a: PointNm, b: PointNm, c: PointNm, d: PointNm) -> bool {
+    let orient = |p: PointNm, q: PointNm, r: PointNm| -> i128 {
+        let x1 = (q.x_nm - p.x_nm) as i128;
+        let y1 = (q.y_nm - p.y_nm) as i128;
+        let x2 = (r.x_nm - p.x_nm) as i128;
+        let y2 = (r.y_nm - p.y_nm) as i128;
+        x1 * y2 - y1 * x2
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+}
+
+/// Exact segment/AABB slab test matching TS `placementQuality.ts::intersects`.
+#[inline]
+pub(crate) fn segment_intersects_box(a: PointNm, b: PointNm, r: BoundsNm) -> bool {
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let clip = |x: i64, dx: i64, min: i64, max: i64, lo: &mut f64, hi: &mut f64| -> bool {
+        if dx == 0 {
+            return min <= x && x <= max;
+        }
+        let u = (min - x) as f64 / dx as f64;
+        let v = (max - x) as f64 / dx as f64;
+        *lo = lo.max(u.min(v));
+        *hi = hi.min(u.max(v));
+        *lo <= *hi
+    };
+    clip(a.x_nm, b.x_nm - a.x_nm, r.min_x_nm, r.max_x_nm, &mut lo, &mut hi)
+        && clip(a.y_nm, b.y_nm - a.y_nm, r.min_y_nm, r.max_y_nm, &mut lo, &mut hi)
 }
 
 /// Movable peripheral part tied to a fixed anchor pad.

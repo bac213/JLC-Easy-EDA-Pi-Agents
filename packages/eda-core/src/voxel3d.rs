@@ -12,8 +12,7 @@
 //! Plus a flat `Vec<u8>` historical congestion map and `Vec<u16>` current-pass occupancy
 //! counter for PathFinder negotiated-congestion rip-up & reroute.
 //!
-//! Memory footprint for a typical `30 mm × 30 mm × 4 layers` window at 2 mil (`50_800 nm`):
-//! `600 × 600 × 4 = 1.44M` voxels → `~2.88 MB` (`cells`) + `~1.44 MB` (`congestion`).
+//! Seven bytes per voxel plus two on layers with pad/body preferences.
 
 use crate::{BoundsNm, PointNm};
 
@@ -23,6 +22,11 @@ pub const FLAG_SOLID: u16 = 0x1000;
 pub const FLAG_PAD: u16 = 0x2000;
 pub const FLAG_TRACE: u16 = 0x4000;
 pub const FLAG_VIA: u16 = 0x8000;
+
+// Separate from occupancy. Bits 0..11 hold the exempt net (zero for
+// overlapping foreign halos), 12..14 the cost and 15 the body flag.
+const BODY: u16 = 0x8000;
+const BUFFER_NM: i64 = 250_000;
 
 /// Cap each horizontal dimension to keep memory strictly bounded even on huge boards.
 /// `800 × 800` at 2 mil covers `40.64 mm × 40.64 mm`.
@@ -45,6 +49,7 @@ pub struct VoxelGrid3D {
     pub congestion: Vec<u8>,
     /// Number of routed nets currently occupying each voxel in the active pass.
     pub present_occ: Vec<u16>,
+    preferences: Vec<Vec<u16>>,
 }
 
 impl VoxelGrid3D {
@@ -83,6 +88,7 @@ impl VoxelGrid3D {
             grid_nm,
             width,
             height,
+            preferences: vec![Vec::new(); layers.len()],
             layers,
             base_cells: vec![0u16; total],
             dyn_cells: vec![0u16; total],
@@ -129,6 +135,52 @@ impl VoxelGrid3D {
             + self.dyn_cells.len() * std::mem::size_of::<u16>()
             + self.congestion.len() * std::mem::size_of::<u8>()
             + self.present_occ.len() * std::mem::size_of::<u16>()
+            + self.preferences.iter().map(|v| v.len() * 2).sum::<usize>()
+    }
+
+    /// A pad's soft margin starts at the existing hard clearance. A body
+    /// covers only the region between a component's pads, on its own layer.
+    pub fn paint_preference(&mut self, z: usize, b: BoundsNm, pad: Option<(u16, i64)>) {
+        let radius = pad.map_or(0, |(_, inflate)| inflate + BUFFER_NM);
+        let (x0, y0) = self.world_to_cell_clamped(b.min_x_nm - radius, b.min_y_nm - radius);
+        let (x1, y1) = self.world_to_cell_clamped(b.max_x_nm + radius, b.max_y_nm + radius);
+        let layer = &mut self.preferences[z];
+        if layer.is_empty() {
+            layer.resize(self.width * self.height, 0);
+        }
+        for gy in y0..=y1 {
+            let y = self.origin_y_nm + gy as i64 * self.grid_nm;
+            let dy = (b.min_y_nm - y).max(y - b.max_y_nm).max(0);
+            for gx in x0..=x1 {
+                let x = self.origin_x_nm + gx as i64 * self.grid_nm;
+                let dx = (b.min_x_nm - x).max(x - b.max_x_nm).max(0);
+                let cell = &mut layer[gy * self.width + gx];
+                if let Some((net, inflate)) = pad {
+                    let distance = dx.max(dy);
+                    if distance <= inflate || distance >= radius {
+                        continue;
+                    }
+                    let strength = (1 + (radius - distance) * 6 / BUFFER_NM) as u16;
+                    let old = (*cell & !BODY) >> 12;
+                    let owner = if old == 0 || (*cell & NET_MASK) == net { net } else { 0 };
+                    *cell = (*cell & BODY) | (old.max(strength) << 12) | owner;
+                } else if dx == 0 && dy == 0 {
+                    *cell |= BODY;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn preference_cost(&self, z: usize, x: usize, y: usize, net: u16, diagonal: bool) -> u32 {
+        let layer = &self.preferences[z];
+        if layer.is_empty() {
+            return 0;
+        }
+        let cell = layer[y * self.width + x];
+        let pad = if cell & NET_MASK == net { 0 } else { (cell & !BODY) >> 12 };
+        let body = if cell & BODY == 0 { 0 } else if diagonal { 9 } else { 2 };
+        u32::from(pad) + body
     }
 
     /// Rasterize an axis-aligned rectangle into `base_cells` on a specific signal layer.
@@ -824,7 +876,7 @@ pub enum CellStatus {
 }
 
 #[inline]
-fn point_segment_dist_sq(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> i128 {
+pub(crate) fn point_segment_dist_sq(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> i128 {
     let abx = (bx - ax) as i128;
     let aby = (by - ay) as i128;
     let apx = (px - ax) as i128;

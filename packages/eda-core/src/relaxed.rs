@@ -16,7 +16,7 @@
 //! 3. **Deterministic Tidy Polish**: snaps every row's inner edges flush, centers unblocked
 //!    parts directly over their target IC pads, and equalizes routing channel widths.
 
-use crate::{BoundsNm, PointNm};
+use crate::{proper_cross, segment_intersects_box, BoundsNm, PointNm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -518,41 +518,6 @@ fn place_on_row(
     (dx, dy, bounds, pin)
 }
 
-#[inline]
-fn proper_cross(a: PointNm, b: PointNm, c: PointNm, d: PointNm) -> bool {
-    let orient = |p: PointNm, q: PointNm, r: PointNm| -> i128 {
-        let x1 = (q.x_nm - p.x_nm) as i128;
-        let y1 = (q.y_nm - p.y_nm) as i128;
-        let x2 = (r.x_nm - p.x_nm) as i128;
-        let y2 = (r.y_nm - p.y_nm) as i128;
-        x1 * y2 - y1 * x2
-    };
-    let o1 = orient(a, b, c);
-    let o2 = orient(a, b, d);
-    let o3 = orient(c, d, a);
-    let o4 = orient(c, d, b);
-    ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
-}
-
-/// Exact segment/AABB slab test matching TS `placementQuality.ts::intersects`.
-#[inline]
-fn segment_intersects_box(a: PointNm, b: PointNm, r: BoundsNm) -> bool {
-    let mut lo = 0.0f64;
-    let mut hi = 1.0f64;
-    let clip = |x: i64, dx: i64, min: i64, max: i64, lo: &mut f64, hi: &mut f64| -> bool {
-        if dx == 0 {
-            return min <= x && x <= max;
-        }
-        let u = (min - x) as f64 / dx as f64;
-        let v = (max - x) as f64 / dx as f64;
-        *lo = lo.max(u.min(v));
-        *hi = hi.min(u.max(v));
-        *lo <= *hi
-    };
-    clip(a.x_nm, b.x_nm - a.x_nm, r.min_x_nm, r.max_x_nm, &mut lo, &mut hi)
-        && clip(a.y_nm, b.y_nm - a.y_nm, r.min_y_nm, r.max_y_nm, &mut lo, &mut hi)
-}
-
 /// Exit corridor check matching TS `placementQuality.ts` (1.5 mm escape straight off the anchor edge).
 #[inline]
 fn blocks_exit_corridor(b: BoundsNm, exit: &ExitPin, anchor: BoundsNm, corridor_half_w: i64, reach: i64) -> bool {
@@ -689,6 +654,27 @@ fn build_pair_indices(req: &RelaxedRequest) -> (Vec<(usize, usize)>, Vec<Option<
         }
     }
     (pair_list, partner)
+}
+
+// A two-pad part can block its own daisy-chain hop even when every
+// other footprint is clear. Estimate the pad corridor from the pitch
+// and package width (the placement request only has pad centres).
+fn blocks_own_hop(head: &PlacedState, tail: &PlacedState) -> bool {
+    let Some(q) = head.other_pin else { return false };
+    let dx = (head.pin.x_nm - q.x_nm).abs();
+    let dy = (head.pin.y_nm - q.y_nm).abs();
+    let width = if dx > dy {
+        head.bounds.max_y_nm - head.bounds.min_y_nm
+    } else {
+        head.bounds.max_x_nm - head.bounds.min_x_nm
+    };
+    let r = (width / 2).min(dx.max(dy) / 2);
+    r > 0
+        && segment_intersects_box(
+            head.pin,
+            tail.pin,
+            BoundsNm { min_x_nm: q.x_nm - r, max_x_nm: q.x_nm + r, min_y_nm: q.y_nm - r, max_y_nm: q.y_nm + r },
+        )
 }
 
 fn evaluate(
@@ -831,9 +817,14 @@ fn evaluate(
             }
 
             // STRONG inner-edge flush alignment for same-side, same-ring neighbors!
-            // Exempt inline wing feed tips (which align their signal pad directly with the cap bus)
-            // and 3+ inline wing bulk caps (which align their signal pad bus with the HF cap).
-            let is_wing_bus_pair = mc.map_or(false, |m| m.len >= 3) || mc2.map_or(false, |m| m.len >= 3);
+            // Align the signal pads instead of the body axes for wings
+            // and for short chains turned across two rows.
+            let on_bus = |m: MemberChainPos| {
+                let ids = &chains[m.chain_idx].members;
+                m.len >= 3 || (states[ids[0]].ring != states[ids[1]].ring
+                    && !is_perpendicular_axis(&req.parts[ids[0]], states[ids[0]].turn, chains[m.chain_idx].side))
+            };
+            let is_wing_bus_pair = mc.is_some_and(on_bus) || mc2.is_some_and(on_bus);
             if s.side == s2.side && s.ring == s2.ring && !is_wing_bus_pair {
                 let edge_diff = (inner_edge(s.bounds, s.side) - inner_edge(s2.bounds, s2.side)).abs();
                 if edge_diff > req.grid_nm {
@@ -904,6 +895,9 @@ fn evaluate(
             if db < da + 100_000.0 {
                 let deficit_mm = (da + 100_000.0 - db) / 1_000_000.0;
                 cost += 35_000.0 + deficit_mm * 5_000.0;
+            }
+            if !is_wing && req.parts[a].is_cap && blocks_own_hop(sa, sb) {
+                cost += 9_000.0;
             }
             if is_wing {
                 // Enforce monotone outward expansion along `ch.wing_dir` and bus-aligned signal pads!
@@ -1847,6 +1841,184 @@ fn tidy_rows(
     }
 }
 
+struct LaneMember {
+    index: usize,
+    turn: i32,
+    offset: i64,
+}
+
+// Each chain occupies one lane. Use its combined span about the signal
+// axis, including the asymmetry introduced by turning its capacitors.
+fn short_lanes(
+    rows: &[(usize, Option<usize>)],
+    best: &[PlacedState],
+    req: &RelaxedRequest,
+    side: Side,
+    split: i64,
+    polarity: i64,
+) -> (Vec<Vec<LaneMember>>, Vec<i64>, Vec<i64>) {
+    let target = |i: usize| tan_coord(req.parts[i].target, side);
+    let mut lanes = Vec::new();
+    let mut centers = Vec::new();
+    let mut spans = Vec::new();
+    for &(a, tail) in rows {
+        let dir = if polarity != 0 {
+            polarity
+        } else if target(a) <= split {
+            -1
+        } else {
+            1
+        };
+        let mut lane = Vec::new();
+        let (mut low, mut high) = (0, 0);
+        for i in std::iter::once(a).chain(tail) {
+            let p = &req.parts[i];
+            let turn = if tail.is_none() {
+                best[i].turn
+            } else if p.is_cap {
+                preferred_wing_feed_turn(p, side, dir)
+            } else {
+                preferred_facing_turn(p, side)
+            };
+            let b = move_box(p.bounds, p.cx_nm, p.cy_nm, 0, 0, turn);
+            let pin = move_point(p.pin, p.cx_nm, p.cy_nm, 0, 0, turn);
+            let off = tan_center(b, side) - tan_coord(pin, side);
+            low = low.min(off - tan_span(b, side) / 2);
+            high = high.max(off + tan_span(b, side) / 2);
+            lane.push(LaneMember { index: i, turn, offset: off });
+        }
+        let mid = (low + high) / 2;
+        // Convert the signal-relative offsets to lane-centre offsets.
+        for member in &mut lane {
+            member.offset -= mid;
+        }
+        lanes.push(lane);
+        centers.push(target(a) + mid);
+        spans.push(high - low);
+    }
+    (lanes, centers, spans)
+}
+
+fn place_short_lanes(
+    lanes: &[Vec<LaneMember>],
+    projected: &[i64],
+    best: &[PlacedState],
+    req: &RelaxedRequest,
+    side: Side,
+    edge: i64,
+    shift: i64,
+) -> Vec<PlacedState> {
+    let gap = req.comfort_gap_nm.max(req.gap_nm + req.grid_nm);
+    let (nx, ny) = side_normal(side);
+    let mut trial = best.to_vec();
+    for (lane, center) in lanes.iter().zip(projected) {
+        let mut inner = edge;
+        for (ring, member) in lane.iter().enumerate() {
+            let LaneMember { index: i, turn, offset: off } = *member;
+            let p = &req.parts[i];
+            let (dx, dy, bounds, pin) =
+                place_on_row(p, turn, side, inner, center + off + shift * req.grid_nm, req.grid_nm);
+            trial[i] = PlacedState {
+                dx_nm: dx,
+                dy_nm: dy,
+                turn,
+                bounds,
+                pin,
+                side,
+                ring: ring as u8,
+                other_pin: p.other_pin.map(|q| move_point(q, p.cx_nm, p.cy_nm, dx, dy, turn)),
+                canonical_turn: true,
+                placed: true,
+            };
+            inner = outer_edge(bounds, side) + (nx + ny) * gap;
+        }
+    }
+    trial
+}
+
+// A single rotation rarely fits between tightly packed neighbours. Try the
+// blocked two-part chains together, projecting the row again with the new
+// widths. Keep pair reservations and existing long wings fixed.
+fn straighten_short_chains(
+    best: &mut Vec<PlacedState>,
+    req: &RelaxedRequest,
+    pairs: &[(usize, usize)],
+    chains: &[ChainInfo],
+    membership: &[Option<MemberChainPos>],
+) {
+    let paired = |i| pairs.iter().any(|&(a, b)| i == a || i == b);
+    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+        let mut rows = Vec::new();
+        let mut blocked = false;
+        for ch in chains.iter().filter(|ch| ch.side == side) {
+            let &[a, b] = ch.members.as_slice() else { continue };
+            let p = &req.parts[a];
+            if p.is_cap
+                && allowed_turns(p).len() > 1
+                && !paired(a)
+                && !paired(b)
+                && best[a].placed
+                && best[b].placed
+            {
+                blocked |= blocks_own_hop(&best[a], &best[b]);
+                rows.push((a, Some(b)));
+            }
+        }
+        if !blocked {
+            continue;
+        }
+        let target = |i: usize| tan_coord(req.parts[i].target, side);
+        let lo = rows.iter().map(|&(i, _)| target(i)).min().unwrap();
+        let hi = rows.iter().map(|&(i, _)| target(i)).max().unwrap();
+        for (i, s) in best.iter().enumerate() {
+            if s.placed && s.side == side && s.ring == 0 && membership[i].is_none() && !paired(i) {
+                rows.push((i, None));
+            }
+        }
+        rows.sort_by_key(|&(i, _)| target(i));
+        let mut score = evaluate(best, req, pairs, chains, membership);
+        let gap = req.comfort_gap_nm.max(req.gap_nm + req.grid_nm);
+        let edge = row0_edge(req.anchor, side, req.corridor_buffer_nm.max(req.gap_nm));
+        let (nx, ny) = side_normal(side);
+        // Slide outward if adjacent edges leave too little room to turn.
+        for outward in [0, 500_000, 1_000_000, 1_750_000] {
+            if rows.iter().all(|&(a, b)| b.is_none_or(|i| !blocks_own_hop(&best[a], &best[i]))) {
+                break;
+            }
+            for polarity in [0, -1, 1] {
+                let (lanes, centers, spans) = short_lanes(&rows, best, req, side, (lo + hi) / 2, polarity);
+                for pitch_gap in [gap, req.gap_nm + req.grid_nm] {
+                    let projected = project_row_1d(&centers, &spans, &vec![pitch_gap; rows.len() - 1]);
+                    // Permit the row to slide up to 12 grid steps between neighbours.
+                    for shift in -12..=12 {
+                        let trial = place_short_lanes(
+                            &lanes,
+                            &projected,
+                            best,
+                            req,
+                            side,
+                            edge + (nx + ny) * outward,
+                            shift,
+                        );
+                        if lanes.iter().flatten().any(|m| {
+                            let i = m.index;
+                            !is_hard_legal(trial[i].bounds, Some(i), None, &trial, req)
+                                || !effective_reach_ok(i, trial[i].pin, &trial, membership, req)
+                        }) {
+                            continue;
+                        }
+                        let next = evaluate(&trial, req, pairs, chains, membership);
+                        if next.0 < score.0 && next.1 <= score.1 && next.2 <= score.2 {
+                            *best = trial;
+                            score = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Run the full 3-stage neat & routability-first peripheral placement engine.
 pub fn solve_relaxed(req: &RelaxedRequest) -> Result<RelaxedResult, String> {
     if req.grid_nm <= 0 || req.gap_nm < 0 || req.max_reach_nm <= 0 {
@@ -2321,6 +2493,7 @@ pub fn solve_relaxed(req: &RelaxedRequest) -> Result<RelaxedResult, String> {
 
     // Stage 3: Deterministic tidy-up polish (flush edges, pin alignment, uniform gaps)
     tidy_rows(&mut best, &mut best_cost, req, &pairs, &chains, &member_chain);
+    straighten_short_chains(&mut best, req, &pairs, &chains, &member_chain);
 
     // Suppress unused helper warning if normal_span is kept for future multi-row depth checks
     let _ = normal_span;
@@ -2352,6 +2525,70 @@ pub fn solve_relaxed(req: &RelaxedRequest) -> Result<RelaxedResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_rc_and_two_cap_banks_do_not_block_their_own_hops() {
+        let rect = |x: i64, y: i64| BoundsNm { min_x_nm: -x, max_x_nm: x, min_y_nm: -y, max_y_nm: y };
+        let part = |id: &str, net: &str, y_nm, w, h, pitch| {
+            let is_cap = id.starts_with('C');
+            RelaxedPart {
+                id: id.into(),
+                net: net.into(),
+                bounds: rect(w, h),
+                cx_nm: 0,
+                cy_nm: 0,
+                pin: PointNm { x_nm: pitch, y_nm: 0 },
+                other_pin: Some(PointNm { x_nm: -pitch, y_nm: 0 }),
+                target: PointNm { x_nm: 3_430_000, y_nm },
+                can_turn: !is_cap,
+                can_turn_180: is_cap,
+                is_cap,
+                priority: if id == "C96" || id == "C95" { 30 } else { -10 },
+            }
+        };
+        let req = RelaxedRequest {
+            usable: rect(20_000_000, 20_000_000),
+            anchor: rect(4_780_000, 3_100_000),
+            parts: vec![
+                part("R29", "MCLK", -1_050_000, 1_461_000, 737_000, 753_000),
+                part("C95", "A", 450_000, 1_517_000, 837_000, 700_000),
+                part("C94", "A", 450_000, 2_040_000, 980_000, 1_000_000),
+                part("C96", "B", 950_000, 1_517_000, 837_000, 700_000),
+                part("R34", "B", 950_000, 1_461_000, 737_000, 753_000),
+            ],
+            chains: vec![vec!["C95".into(), "C94".into()], vec!["C96".into(), "R34".into()]],
+            pairs: vec![],
+            obstacles: vec![],
+            exit_pins: vec![],
+            grid_nm: 50_800,
+            gap_nm: 300_000,
+            comfort_gap_nm: 500_000,
+            corridor_buffer_nm: 300_000,
+            max_reach_nm: 8_000_000,
+            iterations: 1000,
+        };
+        let result = solve_relaxed(&req).unwrap();
+        assert_eq!(result.moves.len(), req.parts.len());
+        let pads = |id: &str| {
+            let p = req.parts.iter().find(|p| p.id == id).unwrap();
+            let m = result.moves.iter().find(|m| m.id == id).unwrap();
+            let moved = |q| move_point(q, 0, 0, m.dx_nm, m.dy_nm, m.turn);
+            (moved(p.pin), moved(p.other_pin.unwrap()))
+        };
+        for (head, tail) in [("C95", "C94"), ("C96", "R34")] {
+            let (p, g) = pads(head);
+            let (q, r) = pads(tail);
+            let mut exclusion = rect(650_000, 650_000);
+            exclusion = move_box(exclusion, 0, 0, g.x_nm, g.y_nm, 0);
+            assert!(!segment_intersects_box(p, q, exclusion), "{head}: {p:?} -> {q:?} near {g:?}");
+            assert!(q.x_nm - p.x_nm > (q.y_nm - p.y_nm).abs(), "{head} {p:?} {q:?}");
+            assert_eq!(p.x_nm, g.x_nm);
+            assert!((p.y_nm - q.y_nm).abs() <= req.grid_nm, "{head} {p:?} {q:?}");
+            if tail == "C94" {
+                assert_eq!((g.y_nm - p.y_nm).signum(), (r.y_nm - q.y_nm).signum());
+            }
+        }
+    }
 
     #[test]
     fn relaxed_solver_places_20_parts_fast_with_zero_collisions_and_neat_rows() {
