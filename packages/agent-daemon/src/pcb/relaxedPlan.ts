@@ -1,5 +1,6 @@
 import type { PcbConstraints } from '@eda-pi/protocol';
 import { placementBox } from './assembly.js';
+import type { AnchorGnnPrior } from './gnnSubcircuit.js';
 import { pairedBranches, reserveRelaxedPairs, type PairChannel } from './pairedPlacement.js';
 import { placementPolicy, type Proposal } from './peripheralPolicy.js';
 import { peripheralScope } from './peripheralScope.js';
@@ -54,6 +55,7 @@ export async function buildRelaxedProposal(
   toggled?: string[],
   constraints?: PcbConstraints | null,
   topologySeed?: RelaxedTopologySeed,
+  gnnPrior?: AnchorGnnPrior | null,
 ): Promise<RelaxedPlanBuildResult | null> {
   const { anchor, active } = peripheralScope(scene, toggled);
   if (!active.length) return null;
@@ -186,6 +188,9 @@ export async function buildRelaxedProposal(
       .filter((p) => p.target_ic.toUpperCase() === anchor.ref.toUpperCase())
       .map((p) => p.ref.toUpperCase()),
   );
+  const gnnRoleByRef = new Map(
+    (gnnPrior?.roles ?? []).map((r) => [r.ref.toUpperCase(), r]),
+  );
 
   const parts: RelaxedPartInput[] = remainingActive.map(({ body, pin, target }) => {
     const otherPin = body.pins.find((p) => p.id !== pin.id);
@@ -196,13 +201,44 @@ export async function buildRelaxedProposal(
     const isCap = /^C\d+$/i.test(body.ref);
     const isBulk = isCap && spanNm >= 2_200_000;
     const isSmallCap = isCap && spanNm <= 1_800_000;
+    const refUpper = body.ref.toUpperCase();
+    const gnnEntry = gnnRoleByRef.get(refUpper);
     let priority = 5;
-    if (priorityRefSet.has(body.ref.toUpperCase())) priority = 35;
+    if (priorityRefSet.has(refUpper)) priority = 35;
     else if (hfCapIdSet.has(body.id)) priority = 30; // Closest HF filter cap ALWAYS claims inner ring!
     else if (feedIdSet.has(body.id)) priority = -25; // RC/LC feed resistor NEVER steals inner ring from its own cap!
     else if (isSmallCap) priority = 25;
     else if (/^R\d+$/i.test(body.ref)) priority = 10;
     else if (isBulk) priority = -10;
+
+    // Soft GraphGPS v2 Head 4 placement prior guidance (never overrides explicit human constraints or verified filter chains)
+    if (gnnEntry && !priorityRefSet.has(refUpper) && !hfCapIdSet.has(body.id) && !feedIdSet.has(body.id)) {
+      const pp = gnnEntry.placement_prior;
+      if (
+        (gnnEntry.role === 'xtal_load_cap' ||
+          gnnEntry.role === 'diff_bridge_cap' ||
+          (gnnEntry.role === 'hf_decoupling' && gnnEntry.confidence >= 0.72)) &&
+        priority < 27
+      ) {
+        priority = Math.max(priority, pp && pp.pred_dist_mm <= 2.6 ? 27 : 24);
+      } else if (
+        gnnEntry.role === 'rc_lc_filter_feed' &&
+        gnnEntry.confidence >= 0.75 &&
+        (!pp || pp.chain_rank >= 0.65)
+      ) {
+        priority = Math.min(priority, -18);
+      } else if (
+        gnnEntry.role === 'bulk_decoupling' &&
+        gnnEntry.confidence >= 0.75 &&
+        (!pp || pp.chain_rank >= 0.4)
+      ) {
+        priority = Math.min(priority, -8);
+      } else if (gnnEntry.role === 'dcdc_power_loop' && gnnEntry.confidence >= 0.75 && priority < 22) {
+        priority = 22;
+      } else if (pp && pp.pred_dist_mm <= 2.4 && priority >= 5 && priority < 20) {
+        priority += 6;
+      }
+    }
 
     // Both `canTurn(body)` and `canTurnCap(body)` authorize 90/180/270 deg rotations in `pose.ts`.
     const rotatable = canTurn(body) || canTurnCap(body);

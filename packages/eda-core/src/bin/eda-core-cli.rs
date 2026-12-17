@@ -538,11 +538,15 @@ fn main() {
                         Ok(res) => {
                             let _ = writeln!(
                                 out,
-                                "OK_GNN {} {} {} {}",
+                                "OK_GNN {} {} {} {} {} {} {} {}",
                                 res.role_logits.len(),
                                 res.ownership_logits.len(),
                                 res.templates.len(),
-                                res.elapsed_us
+                                res.elapsed_us,
+                                res.model_info.arch,
+                                res.model_info.num_relations,
+                                res.model_info.pair_feat_dim,
+                                res.model_info.prior_dim
                             );
                             for (idx, probs) in res.role_probs.iter().enumerate() {
                                 let best = res.role_argmax[idx];
@@ -564,6 +568,27 @@ fn main() {
                                 .enumerate()
                             {
                                 let _ = writeln!(out, "GOWN\t{}\t{:.6}\t{:.6}", idx, logit, prob);
+                            }
+                            for (idx, prior) in res.placement_priors.iter().enumerate() {
+                                let raw_str = prior
+                                    .raw
+                                    .iter()
+                                    .map(|v| format!("{v:.6}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let _ = writeln!(
+                                    out,
+                                    "GPRIOR\t{}\t{:.4}\t{}\t{:.5},{:.5},{:.5}\t{:.5}\t{:.5}\t{}",
+                                    idx,
+                                    prior.pred_dist_mm,
+                                    prior.orient_argmax,
+                                    prior.orient_probs[0],
+                                    prior.orient_probs[1],
+                                    prior.orient_probs[2],
+                                    prior.chain_rank_norm,
+                                    prior.same_layer_prob,
+                                    raw_str
+                                );
                             }
                             for tpl in res.templates {
                                 let _ = writeln!(
@@ -1340,7 +1365,7 @@ fn main() {
                     "GPAIR" => {
                         if cols.len() < 4 + PAIR_FEAT_DIM {
                             *parse_err = Some(format!(
-                                "GPAIR requires 3 indices + {} float columns",
+                                "GPAIR requires 3 indices + at least {} float columns",
                                 PAIR_FEAT_DIM
                             ));
                         } else {
@@ -1348,9 +1373,10 @@ fn main() {
                                 let passive_idx = parse_i64(Some(cols[1]), "gpair.p")?;
                                 let ic_idx = parse_i64(Some(cols[2]), "gpair.ic")?;
                                 let net_idx = parse_i64(Some(cols[3]), "gpair.net")?;
-                                let mut feats = [0.0f32; PAIR_FEAT_DIM];
-                                for i in 0..PAIR_FEAT_DIM {
-                                    feats[i] = parse_f32(Some(cols[4 + i]), "gpair.f")?;
+                                let feat_len = cols.len() - 4;
+                                let mut feats = Vec::with_capacity(feat_len);
+                                for i in 0..feat_len {
+                                    feats.push(parse_f32(Some(cols[4 + i]), "gpair.f")?);
                                 }
                                 Ok(GnnPairInput {
                                     passive_idx,

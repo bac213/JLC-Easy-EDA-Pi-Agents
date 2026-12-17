@@ -214,30 +214,40 @@ test('M5d: Rust core reports packaged ONNX + 526-template assets available', () 
   assert.equal(status.gnnTemplatesAvailable, true, 'templates.jsonl + template_index.bin should be located');
 });
 
-test('M5d: Schema classifiers match training contract on anonymous LCEDA nets & custom refs', () => {
+test('M5d: Schema classifiers match v2 training contract on anonymous LCEDA nets, V_* rails & sense guards', () => {
   assert.deepEqual(classifyGnnNet('$2N45'), { isPower: false, isGnd: false });
   assert.deepEqual(classifyGnnNet('A5V'), { isPower: true, isGnd: false });
   assert.deepEqual(classifyGnnNet('+3V3'), { isPower: true, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_IMU'), { isPower: true, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_ANA'), { isPower: true, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_3V3_DIG'), { isPower: true, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_SENSE'), { isPower: false, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_DET'), { isPower: false, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_FB'), { isPower: false, isGnd: false });
+  assert.deepEqual(classifyGnnNet('V_DIV_1'), { isPower: false, isGnd: false });
   assert.deepEqual(classifyGnnNet('AGND'), { isPower: false, isGnd: true });
   assert.equal(classifyGnnComponent('CODER', 'AK5552VN', 49), 'IC');
   assert.equal(classifyGnnComponent('D_ESD1', 'USBLC6-2SC6', 2), 'TVS');
   assert.equal(classifyGnnComponent('Y1', '16MHz', 2), 'XTAL');
 });
 
-test('M5d: Stage 3 anchor ONNX inference + hybrid rule guards + template retrieval on CODER scene', async (t) => {
+test('M5d: Stage 3 anchor GraphGPS v2 inference + Head 4 physical priors + 1750-template retrieval on CODER scene', async (t) => {
   t.after(() => shutdownRustWorker());
   const scene = buildCoderAudioScene();
   const sg = extractIcSubgraphFromScene(scene, 'CODER');
   assert.ok(sg, 'should extract CODER subgraph');
   assert.ok(sg.nodeFeats.length >= 20, `expected >=20 nodes, got ${sg.nodeFeats.length}`);
+  assert.equal(sg.pairs[0].feats.length, 20, 'v2 pair_feats should have 20 dims');
 
   const prior = await analyzeAnchorSubcircuitGnn(scene, 'CODER', { topK: 3 });
   assert.ok(prior, 'Rust ONNX inference should return AnchorGnnPrior');
   assert.equal(prior.engine, 'rust_onnx_zero_dep');
-  assert.ok(prior.latency_ms < 50, `expected fast CPU inference, got ${prior.latency_ms}ms`);
+  assert.ok(prior.arch.startsWith('gps_v2'), `expected gps_v2* arch, got ${prior.arch}`);
+  assert.equal(prior.schematic_used, false);
+  assert.ok(prior.latency_ms < 80, `expected fast CPU inference, got ${prior.latency_ms}ms`);
 
   const byRef = new Map(prior.roles.map((r) => [r.ref, r]));
-  // Anonymous RC filter feed & HF/Bulk caps predicted accurately by pure GNN without net names or coords!
+  // Anonymous RC filter feed & HF/Bulk caps predicted accurately by pure GraphGPS without net names or coords!
   assert.equal(byRef.get('R30')?.role, 'rc_lc_filter_feed');
   assert.equal(byRef.get('R30')?.source, 'gnn');
   assert.equal(byRef.get('C85')?.role, 'hf_decoupling');
@@ -248,13 +258,28 @@ test('M5d: Stage 3 anchor ONNX inference + hybrid rule guards + template retriev
   assert.equal(byRef.get('C94')?.role, 'hf_decoupling');
   assert.equal(byRef.get('C95')?.role, 'bulk_decoupling');
 
+  // v2 Head 4 physical placement prior preserves inward-to-outward HF -> Bulk -> RC Feed chain ordering!
+  const pC85 = byRef.get('C85')?.placement_prior;
+  const pC83 = byRef.get('C83')?.placement_prior;
+  const pR30 = byRef.get('R30')?.placement_prior;
+  assert.ok(pC85 && pC83 && pR30, 'Head 4 placement_prior should be populated for v2 GraphGPS');
+  assert.ok(
+    pC85.pred_dist_mm < pR30.pred_dist_mm,
+    `HF cap C85 (${pC85.pred_dist_mm}mm) should be closer than RC feed R30 (${pR30.pred_dist_mm}mm)`,
+  );
+  assert.ok(
+    pC85.chain_rank < pC83.chain_rank && pC83.chain_rank < pR30.chain_rank,
+    `Expected monotonic chain_rank C85(${pC85.chain_rank}) < C83(${pC83.chain_rank}) < R30(${pR30.chain_rank})`,
+  );
+  assert.ok(pC85.same_layer_prob > 0.7, `expected same_layer_prob > 0.7, got ${pC85.same_layer_prob}`);
+
   // Hybrid crisp rule overrides trigger cleanly on diff_bridge_cap & esd_protection
   assert.equal(byRef.get('C22')?.role, 'diff_bridge_cap');
   assert.equal(byRef.get('C22')?.source, 'rule_override');
   assert.equal(byRef.get('D_ESD1')?.role, 'esd_protection');
   assert.equal(byRef.get('D_ESD1')?.source, 'rule_override');
 
-  // Top-3 templates retrieved from 526-template index with real placement priors
+  // Top-3 templates retrieved from 1,750-template 7-family index with real placement priors
   assert.equal(prior.top_templates.length, 3);
   assert.ok(prior.top_templates[0].score >= prior.top_templates[1].score);
   assert.ok(prior.top_templates[0].score > 0.65);
@@ -272,14 +297,28 @@ test('M5d: Stage 3 anchor ONNX inference + hybrid rule guards + template retriev
   assert.equal(mcuByRef.get('C_XTAL1')?.source, 'rule_override');
 });
 
-test('M5d: Stage 1 board-wide decoupling GNN advisory scan ranks multi-IC shared-rail caps', async (t) => {
+test('M5d: Stage 1 board-wide decoupling GNN advisory scan responds to schematic proximity coordinates', async (t) => {
   t.after(() => shutdownRustWorker());
   const scene = buildCoderAudioScene();
-  const hints = await analyzeBoardDecouplingGnn(scene);
-  assert.ok(hints.has('C_DVDD_HF'), 'Stage 1 should rank C_DVDD_HF');
-  assert.ok(hints.has('C_DVDD_BULK'), 'Stage 1 should rank C_DVDD_BULK');
-  const bulk = hints.get('C_DVDD_BULK');
-  assert.equal(bulk.role, 'bulk_decoupling');
-  assert.ok(bulk.top_owners.length >= 1);
-  assert.ok(bulk.top_owners[0].prob > 0.5);
+  const hintsPure = await analyzeBoardDecouplingGnn(scene);
+  assert.ok(hintsPure.has('C_DVDD_HF'), 'Stage 1 should rank C_DVDD_HF');
+  assert.ok(hintsPure.has('C_DVDD_BULK'), 'Stage 1 should rank C_DVDD_BULK');
+  assert.equal(hintsPure.get('C_DVDD_BULK').role, 'bulk_decoupling');
+  assert.equal(hintsPure.get('C_DVDD_BULK').schematic_used, false);
+
+  // Place C_DVDD_HF right next to U_MCU on sheet_mcu, while CODER sits on sheet_audio -> schematic flips ownership to U_MCU!
+  const schPlacements = [
+    { ref: 'U_MCU', sheetId: 'sheet_mcu', x: 500, y: 500, sheetDiag: 2000 },
+    { ref: 'C_DVDD_HF', sheetId: 'sheet_mcu', x: 525, y: 515, sheetDiag: 2000 },
+    { ref: 'CODER', sheetId: 'sheet_audio', x: 500, y: 500, sheetDiag: 2000 },
+    { ref: 'U_LDO', sheetId: 'sheet_pwr', x: 500, y: 500, sheetDiag: 2000 },
+    { ref: 'C_DVDD_BULK', sheetId: 'sheet_pwr', x: 520, y: 510, sheetDiag: 2000 },
+  ];
+  const hintsSch = await analyzeBoardDecouplingGnn(scene, { schPlacements });
+  const hfSch = hintsSch.get('C_DVDD_HF');
+  const bulkSch = hintsSch.get('C_DVDD_BULK');
+  assert.ok(hfSch && bulkSch);
+  assert.equal(hfSch.schematic_used, true);
+  assert.equal(hfSch.top_owners[0].target_ic, 'U_MCU', 'Schematic proximity should rank U_MCU #1 for C_DVDD_HF');
+  assert.equal(bulkSch.top_owners[0].target_ic, 'U_LDO', 'Schematic proximity should rank U_LDO #1 for C_DVDD_BULK');
 });

@@ -1339,6 +1339,121 @@ export async function resolveSourcePageIdentity(
   return null;
 }
 
+export interface ReadOnlySchPlacement {
+  ref: string;
+  sheetId: string;
+  x: number;
+  y: number;
+  sheetDiag: number;
+}
+
+/**
+ * Collect schematic component `(ref, sheetId, x, y, sheetDiag)` across up to `maxPages` pages
+ * strictly via the read-only Source API (`sch_Document.getElementsInRegion`) with ZERO tab switches.
+ * Used to feed optional schematic-proximity features (`pair_feats[16..19]`) into GraphGPS v2/v2.1.
+ * Gracefully returns an empty Map whenever the Source API is unavailable.
+ */
+export async function collectSchematicPlacementsReadOnly(
+  bridge: EdaBridge,
+  opts: { maxPages?: number; timeoutMs?: number } = {},
+): Promise<Map<string, ReadOnlySchPlacement[]>> {
+  const result = new Map<string, ReadOnlySchPlacement[]>();
+  const timeoutMs = opts.timeoutMs ?? 2500;
+  const maxPages = Math.max(1, Math.min(20, opts.maxPages ?? 12));
+  try {
+    const [projRes, schRes] = await Promise.allSettled([
+      bridge.callEda('dmt_Project.getCurrentProjectInfo', [], timeoutMs),
+      bridge.callEda('dmt_Schematic.getAllSchematicsInfo', [], timeoutMs),
+    ]);
+    const proj =
+      projRes.status === 'fulfilled' && projRes.value && typeof projRes.value === 'object'
+        ? (projRes.value as Record<string, unknown>)
+        : null;
+    const projectId = str(proj?.uuid);
+    if (!projectId) return result;
+
+    const schs =
+      schRes.status === 'fulfilled' && Array.isArray(schRes.value)
+        ? (schRes.value as Array<Record<string, unknown>>)
+        : [];
+    const pages: Array<{ schematicName: string; pageName: string; sheetId: string }> = [];
+    for (const s of schs) {
+      const schName = str(s.name);
+      const pageArr = Array.isArray(s.page) ? (s.page as Array<Record<string, unknown>>) : [];
+      for (const p of pageArr) {
+        const pName = str(p.name);
+        if (!pName) continue;
+        pages.push({
+          schematicName: schName,
+          pageName: pName,
+          sheetId: str(p.uuid) || `${schName}/${pName}`,
+        });
+        if (pages.length >= maxPages) break;
+      }
+      if (pages.length >= maxPages) break;
+    }
+    if (!pages.length) return result;
+
+    const reads = await Promise.allSettled(
+      pages.map(async (pg) => {
+        const elemRes = (await bridge.callEda(
+          'sch_Document.getElementsInRegion',
+          [
+            {
+              projectId,
+              schematicName: pg.schematicName,
+              pageName: pg.pageName,
+              region: { minX: -5000, minY: -5000, maxX: 10000, maxY: 10000 },
+            },
+          ],
+          timeoutMs,
+        )) as Record<string, unknown> | undefined;
+        if (!elemRes || elemRes.ok !== true || !Array.isArray(elemRes.value)) return [];
+        const comps: Array<{ ref: string; x: number; y: number }> = [];
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const el of elemRes.value as Array<Record<string, unknown>>) {
+          if (str(el.type) !== 'Component') continue;
+          const ref = str(el.designator);
+          const x = typeof el.x === 'number' && Number.isFinite(el.x) ? el.x : NaN;
+          const y = typeof el.y === 'number' && Number.isFinite(el.y) ? el.y : NaN;
+          if (!ref || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+          if (ref.startsWith('#')) continue;
+          comps.push({ ref, x, y });
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        const diag =
+          comps.length >= 2 ? Math.max(100, Math.hypot(maxX - minX, maxY - minY)) : 1000;
+        return comps.map((c) => ({
+          ref: c.ref,
+          sheetId: pg.sheetId,
+          x: c.x,
+          y: c.y,
+          sheetDiag: diag,
+        }));
+      }),
+    );
+
+    for (const r of reads) {
+      if (r.status !== 'fulfilled') continue;
+      for (const item of r.value) {
+        const key = item.ref.toUpperCase();
+        const arr = result.get(key) ?? [];
+        arr.push(item);
+        result.set(key, arr);
+      }
+    }
+  } catch {
+    // Strictly best-effort
+  }
+  return result;
+}
+
 function rotationFromPinSide(side?: string): number {
   const s = (side ?? '').trim().toLowerCase();
   if (s === 'right') return 0;

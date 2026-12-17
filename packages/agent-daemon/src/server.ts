@@ -67,6 +67,7 @@ import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
 import {
   buildEdaRpcHint,
   clearNetlistCache,
+  collectSchematicPlacementsReadOnly,
   createCanvasMutex,
   ensureOrCreateSchematicPage,
   ensureTargetSchematicPage,
@@ -1046,7 +1047,10 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         const scan = scanProjectForPcbHandoff(cwd, pcbScene);
         if (pcbScene && scan.pcb?.decoupling_candidates?.length) {
           try {
-            const gnnHints = await analyzeBoardDecouplingGnn(pcbScene);
+            const schPlacements = await collectSchematicPlacementsReadOnly(bridge, { maxPages: 12, timeoutMs: 2500 });
+            const gnnHints = await analyzeBoardDecouplingGnn(pcbScene, {
+              schPlacements: schPlacements.size > 0 ? schPlacements : undefined,
+            });
             if (gnnHints.size > 0) {
               for (const cand of scan.pcb.decoupling_candidates) {
                 const hint = gnnHints.get(cand.ref.toUpperCase());
@@ -1054,6 +1058,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
                   Object.assign(cand, {
                     gnn_role: hint.role,
                     gnn_confidence: hint.confidence,
+                    gnn_schematic_used: hint.schematic_used,
                     gnn_top_owners: hint.top_owners,
                   });
                 }
@@ -1308,9 +1313,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         let gnnPrior: AnchorGnnPrior | null = null;
         if (ctx?.scene) {
           try {
+            const schPlacements = await collectSchematicPlacementsReadOnly(bridge, { maxPages: 12, timeoutMs: 2000 });
             gnnPrior = await analyzeAnchorSubcircuitGnn(ctx.scene, review.anchor.ref, {
               focusRefs: review.moves.map((m) => m.ref),
               skippedRefs: review.skipped.map((s) => s.ref),
+              schPlacements: schPlacements.size > 0 ? schPlacements : undefined,
               topK: 3,
             });
           } catch {

@@ -912,12 +912,12 @@ export interface RustGnnPairInput {
   passiveIdx: number;
   icIdx: number;
   netIdx: number;
-  feats: number[]; // length 16
+  feats: number[]; // length 16 (v1) or 20 (v2/v2.1 with 4-dim schematic proximity)
 }
 
 export interface RustGnnInferRequestInput {
   nodeFeats: number[][]; // N x 32
-  edges: Array<[number, number, number]>; // [rel 0..3, u, v]
+  edges: Array<[number, number, number]>; // [rel 0..R-1, u, v]
   pairs: RustGnnPairInput[];
   topK?: number;
 }
@@ -930,10 +930,29 @@ export interface RustGnnTemplateHit {
   rawJson: string;
 }
 
+export interface RustGnnPlacementPrior {
+  nodeIdx: number;
+  predDistMm: number;
+  orientIdx: number; // 0 = radial_inward, 1 = radial_outward, 2 = tangential
+  orientProbs: [number, number, number];
+  chainRankNorm: number; // 0.0 innermost -> 1.0 outermost
+  sameLayerProb: number;
+  raw: number[];
+}
+
+export interface RustGnnModelInfo {
+  arch: string; // 'mpnn_v1' | 'gps_v2' | 'gps_v2_1'
+  numRelations: number;
+  pairFeatDim: number;
+  priorDim: number;
+}
+
 export interface RustGnnInferOutput {
   roles: Array<{ nodeIdx: number; classIdx: number; bestProb: number; probs: number[] }>;
   ownership: Array<{ pairIdx: number; logit: number; prob: number }>;
+  placementPriors: RustGnnPlacementPrior[];
   templates: RustGnnTemplateHit[];
+  modelInfo: RustGnnModelInfo;
   elapsedUs: number;
 }
 
@@ -972,8 +991,15 @@ export async function inferSubcircuitGnnWithRustWorker(
 
   const hdrParts = header.split(/\s+/);
   const elapsedUs = Number(hdrParts[4] ?? 0);
+  const modelInfo: RustGnnModelInfo = {
+    arch: hdrParts[5] ?? 'mpnn_v1',
+    numRelations: Number(hdrParts[6] ?? 4),
+    pairFeatDim: Number(hdrParts[7] ?? 16),
+    priorDim: Number(hdrParts[8] ?? 0),
+  };
   const roles: RustGnnInferOutput['roles'] = [];
   const ownership: RustGnnInferOutput['ownership'] = [];
+  const placementPriors: RustGnnPlacementPrior[] = [];
   const templates: RustGnnTemplateHit[] = [];
 
   for (let i = 1; i < out.length; i++) {
@@ -992,6 +1018,17 @@ export async function inferSubcircuitGnnWithRustWorker(
         logit: Number(cols[2]),
         prob: Number(cols[3]),
       });
+    } else if (tag === 'GPRIOR' && cols.length >= 8) {
+      const op = cols[4].split(',').map(Number);
+      placementPriors.push({
+        nodeIdx: Number(cols[1]),
+        predDistMm: Number(cols[2]),
+        orientIdx: Number(cols[3]),
+        orientProbs: [op[0] ?? 0, op[1] ?? 0, op[2] ?? 0],
+        chainRankNorm: Number(cols[5]),
+        sameLayerProb: Number(cols[6]),
+        raw: cols[7].split(',').map(Number),
+      });
     } else if (tag === 'GTPL' && cols.length >= 6) {
       templates.push({
         rank: Number(cols[1]),
@@ -1003,7 +1040,7 @@ export async function inferSubcircuitGnnWithRustWorker(
     }
   }
 
-  return { roles, ownership, templates, elapsedUs };
+  return { roles, ownership, placementPriors, templates, modelInfo, elapsedUs };
 }
 
 // ---------------------------------------------------------------------------

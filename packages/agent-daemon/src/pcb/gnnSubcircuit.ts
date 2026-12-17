@@ -79,6 +79,18 @@ const PWR_RE =
 const NON_PWR_SIGNAL_RE =
   /(det|sense|en|enable|pg|pgood|ok|fault|stat|flag|irq|int|rst|reset|clk|scl|sda|mosi|miso|tx|rx|pwm|adc|dac|led|btn|sw$|sw_|lx$|boot|bst)/i;
 
+// Fix 1 (v2): V_<domain> power-rail patterns & strict sense/control negative guards (exact port of schema_v2.py)
+const V_NON_PWR_PREFIX_RE =
+  /^v_?(?:sense|det|detect|mon|monitor|fb|feedback|div|divider|adc|dac|en|enable|pg|pgood|ok|fault|stat|status|flag|irq|int|rst|reset|clk|pwm|comp|sw|lx|boot|bst|test|meas|read|chk|check|ctrl|ctl|sig)(?:_|$|[0-9])/i;
+
+const NON_PWR_TAIL_RE =
+  /(?:_|-|\/)(?:sense|det|detect|mon|monitor|fb|feedback|div|divider|adc|en|enable|pg|pgood|fault|stat|status|flag|irq|int|rst|reset|clk|pwm|ok|chk|check|ctrl|ctl|comp|boot|bst|meas)(?:[0-9]*)$/i;
+
+const V_DOMAIN_PWR_RE =
+  /(?:^|[/_.\-\s])v_(?:imu|ana|analog|dig|digital|io|bat|batt|sys|ref|bus|mem|core|aux|rf|mcu|cpu|fpga|sensor|led|drv|driver|logic|audio|aud|amp|dac|codec|motor|mot|usb|ext|int|main|reg|ldo|pwr|power|vcc|vdd|rail|out|in|hv|lv|pos|neg|cam|disp|lcd|oled|sd|eth|can|gps|gnss|lora|ble|wifi|ser|servo|iso|buck|boost|chg|5v\d*|3v3\d*|3\.3v?|1v8\d*|1\.8v?|2v5\d*|2\.5v?|1v2\d*|1\.2v?|1v5\d*|12v\d*|24v\d*|9v\d*|15v\d*|48v\d*)(?:_[0-9a-z]+)*(?:$|[/_.\-\s])/i;
+
+const MID_NON_PWR_SEG_RE = /(?:^|_)(?:sense|det|mon|fb|div|adc|pgood|fault|irq|pwm)(?:_|$)/i;
+
 function cleanNetName(name: string): string {
   const s = name.trim().replace(/^["']|["']$/g, '');
   const slash = s.lastIndexOf('/');
@@ -88,7 +100,7 @@ function cleanNetName(name: string): string {
 
 export function classifyGnnNet(netName: string): { isPower: boolean; isGnd: boolean } {
   if (!netName) return { isPower: false, isGnd: false };
-  const raw = netName.trim().replace(/^"|"$/g, '');
+  const raw = netName.trim().replace(/^["']|["']$/g, '');
   const rawLow = raw.toLowerCase();
   if (!raw || rawLow.startsWith('unconnected-') || rawLow.startsWith('net-(') || raw.startsWith('$')) {
     return { isPower: false, isGnd: false };
@@ -96,7 +108,13 @@ export function classifyGnnNet(netName: string): { isPower: boolean; isGnd: bool
   const tail = cleanNetName(raw);
   const low = tail.toLowerCase();
   if (GND_EXACT.has(low) || GND_RE.test(tail)) {
+    if (NON_PWR_TAIL_RE.test(low) || V_NON_PWR_PREFIX_RE.test(low)) {
+      return { isPower: false, isGnd: false };
+    }
     return { isPower: false, isGnd: true };
+  }
+  if (V_NON_PWR_PREFIX_RE.test(low) || NON_PWR_TAIL_RE.test(low) || MID_NON_PWR_SEG_RE.test(low)) {
+    return { isPower: false, isGnd: false };
   }
   if (/^[+-]\d+(\.\d+)?v/.test(low) || /^[+-]\dv\d/.test(low) || /^\+?batt?\d*$/.test(low)) {
     if (!NON_PWR_SIGNAL_RE.test(tail)) {
@@ -107,6 +125,9 @@ export function classifyGnnNet(netName: string): { isPower: boolean; isGnd: bool
     if (NON_PWR_SIGNAL_RE.test(tail) && /(_en|_pg|_det|_fault|_stat|_sense|_ok|_irq|_rst|_clk|_pwm|_led)$/.test(low)) {
       return { isPower: false, isGnd: false };
     }
+    return { isPower: true, isGnd: false };
+  }
+  if (V_DOMAIN_PWR_RE.test(tail) || /^[+-]?v_?\d+(?:\.\d+)?v?$/.test(low)) {
     return { isPower: true, isGnd: false };
   }
   return { isPower: false, isGnd: false };
@@ -396,6 +417,14 @@ export interface GnnCandidateMeta {
   hopType: 1 | 2;
 }
 
+export interface SchComponentPlacement {
+  ref: string;
+  sheetId: string;
+  x: number;
+  y: number;
+  sheetDiag?: number;
+}
+
 export interface ExtractedSubgraph {
   anchorRef: string;
   nodeKinds: Array<'comp' | 'net'>;
@@ -411,6 +440,7 @@ export interface ExtractedSubgraph {
   compToNets: Map<string, Set<number>>;
   netToComps: Map<number, string[]>;
   adjSigCoupled: Map<number, Set<number>>;
+  hasSchematicCoords: boolean;
 }
 
 function unrotateToLocalMm(body: Body, pxNm: number, pyNm: number): [number, number] {
@@ -767,6 +797,7 @@ export function extractIcSubgraphFromScene(
   maxNodes = 96,
   maxPwrPassivesPerRail = 18,
   maxCompetingIcsPerRail = 6,
+  schPlacements?: ReadonlyMap<string, SchComponentPlacement[]> | readonly SchComponentPlacement[] | null,
 ): ExtractedSubgraph | null {
   const anchorUpper = anchorRef.toUpperCase();
   const { compsByRef, netsById, compToNets, netToComps, netIcPinCounts } = buildSceneIndex(
@@ -968,6 +999,54 @@ export function extractIcSubgraphFromScene(
     }
   }
 
+  // Relation 4 (future-proof for v2.1 5-relation GraphGPS; ignored harmlessly by 4-relation v2 models):
+  // Symmetric passive-pair edge linking two 2-pin passives with matching category/package/value on adjacent IC signal pins.
+  const passiveRefs = selectedComps.filter((r) => {
+    const c = compsByRef.get(r)!;
+    return PASSIVE_CATS.has(c.category) && c.pinCount === 2;
+  });
+  for (let i = 0; i < passiveRefs.length; i++) {
+    const rA = passiveRefs[i];
+    const cA = compsByRef.get(rA)!;
+    const idxA = compToIdx.get(rA)!;
+    const sigNetsA = [...(compToNets.get(rA) ?? [])].filter((nid) => {
+      const ni = netsById.get(nid);
+      return ni && !ni.isGnd && !ni.isPower;
+    });
+    if (!sigNetsA.length) continue;
+    for (let j = i + 1; j < passiveRefs.length; j++) {
+      const rB = passiveRefs[j];
+      const cB = compsByRef.get(rB)!;
+      if (cA.category !== cB.category) continue;
+      if (Math.abs(cA.lengthMm - cB.lengthMm) > 0.45 || Math.abs(cA.widthMm - cB.widthMm) > 0.35) continue;
+      if (cA.resOhm !== null && cB.resOhm !== null) {
+        if (Math.max(cA.resOhm, cB.resOhm) / Math.max(1e-6, Math.min(cA.resOhm, cB.resOhm)) > 1.25) continue;
+      } else if (cA.capF !== null && cB.capF !== null) {
+        if (Math.max(cA.capF, cB.capF) / Math.max(1e-15, Math.min(cA.capF, cB.capF)) > 1.25) continue;
+      }
+      const sigNetsB = [...(compToNets.get(rB) ?? [])].filter((nid) => {
+        const ni = netsById.get(nid);
+        return ni && !ni.isGnd && !ni.isPower;
+      });
+      let coupled = false;
+      for (const nA of sigNetsA) {
+        const adjSet = adjSigCoupled.get(nA);
+        if (!adjSet) continue;
+        for (const nB of sigNetsB) {
+          if (nA !== nB && adjSet.has(nB)) {
+            coupled = true;
+            break;
+          }
+        }
+        if (coupled) break;
+      }
+      if (coupled) {
+        const idxB = compToIdx.get(rB)!;
+        edges.push([4, idxA, idxB], [4, idxB, idxA]);
+      }
+    }
+  }
+
   const nodeFeats: number[][] = new Array(nNodes);
   for (const [ref, cidx] of compToIdx) {
     nodeFeats[cidx] = encodeCompNode(compsByRef.get(ref)!, compToNets.get(ref) ?? new Set(), netsById);
@@ -1060,6 +1139,11 @@ export function extractIcSubgraphFromScene(
       icPinsThisNet / totIcPins,
       Math.log1p(icPwrPinCount.get(icRef) ?? 0),
       ni.icCount === 1 ? 1.0 : 0.0,
+      // Schematic proximity dims [16..19] filled below when verified schematic coordinates are provided
+      0.0,
+      0.0,
+      0.0,
+      0.0,
     ];
     pairs.push({
       passiveIdx: compToIdx.get(pref)!,
@@ -1127,6 +1211,81 @@ export function extractIcSubgraphFromScene(
     }
   }
 
+  // Fill optional schematic proximity dims [16..19] identically to graph_features_v2.py
+  let hasSchematicCoords = false;
+  if (schPlacements) {
+    const schByRef = new Map<string, SchComponentPlacement[]>();
+    if (schPlacements instanceof Map) {
+      for (const [k, v] of schPlacements.entries()) {
+        schByRef.set(String(k).toUpperCase(), [...v]);
+      }
+    } else {
+      for (const item of schPlacements as readonly SchComponentPlacement[]) {
+        const key = item.ref.toUpperCase();
+        const arr = schByRef.get(key) ?? [];
+        arr.push(item);
+        schByRef.set(key, arr);
+      }
+    }
+
+    const byPassive = new Map<string, number[]>();
+    for (let k = 0; k < candidates.length; k++) {
+      const pref = candidates[k].passiveRef;
+      const arr = byPassive.get(pref) ?? [];
+      arr.push(k);
+      byPassive.set(pref, arr);
+    }
+
+    for (const [pref, ks] of byPassive) {
+      const pPls = schByRef.get(pref.toUpperCase());
+      if (!pPls?.length) continue;
+
+      const candMetrics = new Map<number, { sameSheet: number; distNorm: number; sortTier: number; sortDist: number }>();
+      const rankItems: Array<{ k: number; tier: number; dist: number }> = [];
+
+      for (const k of ks) {
+        const icPls = schByRef.get(candidates[k].icRef.toUpperCase());
+        if (!icPls?.length) continue;
+        let sameSheet = false;
+        let bestDist = Infinity;
+        let bestDiag = 363.7;
+        for (const pp of pPls) {
+          for (const ip of icPls) {
+            if (pp.sheetId === ip.sheetId) {
+              sameSheet = true;
+              const d = Math.hypot(pp.x - ip.x, pp.y - ip.y);
+              if (d < bestDist) {
+                bestDist = d;
+                bestDiag = Math.max(100.0, pp.sheetDiag ?? ip.sheetDiag ?? 1000.0);
+              }
+            }
+          }
+        }
+        const distNorm = sameSheet ? Math.min(2.0, bestDist / Math.max(10.0, bestDiag * 0.25)) : 2.0;
+        const tier = sameSheet ? 0 : 1;
+        const sortDist = sameSheet ? Math.round(bestDist * 100) / 100 : 0;
+        candMetrics.set(k, { sameSheet: sameSheet ? 1.0 : 0.0, distNorm, sortTier: tier, sortDist });
+        rankItems.push({ k, tier, dist: sortDist });
+      }
+
+      if (!candMetrics.size) continue;
+      rankItems.sort((a, b) => a.tier - b.tier || a.dist - b.dist);
+      let curRank = 0;
+      for (let idx = 0; idx < rankItems.length; idx++) {
+        if (idx > 0 && (rankItems[idx].tier !== rankItems[idx - 1].tier || rankItems[idx].dist !== rankItems[idx - 1].dist)) {
+          curRank = idx;
+        }
+        const k = rankItems[idx].k;
+        const m = candMetrics.get(k)!;
+        pairs[k].feats[16] = 1.0;
+        pairs[k].feats[17] = m.sameSheet;
+        pairs[k].feats[18] = m.distNorm;
+        pairs[k].feats[19] = 1.0 / (1.0 + curRank);
+        hasSchematicCoords = true;
+      }
+    }
+  }
+
   return {
     anchorRef: exactAnchorRef,
     nodeKinds,
@@ -1142,6 +1301,7 @@ export function extractIcSubgraphFromScene(
     compToNets,
     netToComps,
     adjSigCoupled,
+    hasSchematicCoords,
   };
 }
 
@@ -1188,6 +1348,21 @@ function checkCrispRuleOverride(sg: ExtractedSubgraph, ref: string): SubcircuitR
 // Public Stage 3 & Stage 1 Advisory APIs
 // ---------------------------------------------------------------------------
 
+export type PlacementOrientLabel = 'radial_inward' | 'radial_outward' | 'tangential';
+
+const ORIENT_LABELS: readonly PlacementOrientLabel[] = [
+  'radial_inward',
+  'radial_outward',
+  'tangential',
+];
+
+export interface GnnPlacementPrior {
+  pred_dist_mm: number;
+  orient: PlacementOrientLabel;
+  chain_rank: number; // 0.0 innermost near IC pin -> 1.0 outermost
+  same_layer_prob: number;
+}
+
 export interface GnnPassivePrediction {
   ref: string;
   role: SubcircuitRole;
@@ -1195,6 +1370,7 @@ export interface GnnPassivePrediction {
   source: 'gnn' | 'rule_override';
   gnn_role?: SubcircuitRole;
   top_owner?: { ic: string; pin: string; net: string; prob: number };
+  placement_prior?: GnnPlacementPrior;
 }
 
 export interface GnnSharedRailSuggestion {
@@ -1216,6 +1392,8 @@ export interface GnnTemplatePrior {
 
 export interface AnchorGnnPrior {
   engine: 'rust_onnx_zero_dep';
+  arch: string;
+  schematic_used: boolean;
   anchor_ref: string;
   latency_ms: number;
   nodes: number;
@@ -1260,7 +1438,7 @@ function summarizeTemplateJson(
 }
 
 /**
- * Run Rust zero-dep ONNX GNN + 526-template retrieval for a Stage 3 anchor IC.
+ * Run Rust zero-dep ONNX GraphGPS/GNN + 7-family template retrieval for a Stage 3 anchor IC.
  * Returns `null` gracefully if the Rust binary or ONNX assets are unavailable.
  */
 export async function analyzeAnchorSubcircuitGnn(
@@ -1270,11 +1448,12 @@ export async function analyzeAnchorSubcircuitGnn(
     focusRefs?: readonly string[];
     skippedRefs?: readonly string[];
     topK?: number;
+    schPlacements?: ReadonlyMap<string, SchComponentPlacement[]> | readonly SchComponentPlacement[] | null;
     binPath?: string;
     modelDir?: string;
   } = {},
 ): Promise<AnchorGnnPrior | null> {
-  const sg = extractIcSubgraphFromScene(scene, anchorRef);
+  const sg = extractIcSubgraphFromScene(scene, anchorRef, 96, 18, 6, opts.schPlacements);
   if (!sg) return null;
 
   const out = await inferSubcircuitGnnWithRustWorker(
@@ -1289,6 +1468,7 @@ export async function analyzeAnchorSubcircuitGnn(
   if (!out) return null;
 
   const roleByIdx = new Map(out.roles.map((r) => [r.nodeIdx, r]));
+  const priorByIdx = new Map(out.placementPriors.map((p) => [p.nodeIdx, p]));
   const ownersByPassive = new Map<string, Array<{ ic: string; pin: string; net: string; prob: number }>>();
   for (const own of out.ownership) {
     const meta = sg.candidates[own.pairIdx];
@@ -1326,6 +1506,15 @@ export async function analyzeAnchorSubcircuitGnn(
     const override = checkCrispRuleOverride(sg, ref);
     const finalRole = override ?? gnnRole;
     const owners = ownersByPassive.get(ref) ?? [];
+    const rawPrior = priorByIdx.get(nidx);
+    const placementPrior: GnnPlacementPrior | undefined = rawPrior
+      ? {
+          pred_dist_mm: Math.round(rawPrior.predDistMm * 100) / 100,
+          orient: ORIENT_LABELS[rawPrior.orientIdx] ?? 'tangential',
+          chain_rank: Math.round(rawPrior.chainRankNorm * 1000) / 1000,
+          same_layer_prob: Math.round(rawPrior.sameLayerProb * 1000) / 1000,
+        }
+      : undefined;
 
     const inFocus = !focusSet || focusSet.has(ref.toUpperCase()) || skippedSet.has(ref.toUpperCase());
     if (inFocus) {
@@ -1336,6 +1525,7 @@ export async function analyzeAnchorSubcircuitGnn(
         source: override ? 'rule_override' : 'gnn',
         ...(override && override !== gnnRole ? { gnn_role: gnnRole } : {}),
         ...(owners[0] ? { top_owner: owners[0] } : {}),
+        ...(placementPrior ? { placement_prior: placementPrior } : {}),
       });
     }
 
@@ -1369,6 +1559,8 @@ export async function analyzeAnchorSubcircuitGnn(
 
   return {
     engine: 'rust_onnx_zero_dep',
+    arch: out.modelInfo.arch,
+    schematic_used: sg.hasSchematicCoords && out.modelInfo.pairFeatDim >= 20,
     anchor_ref: sg.anchorRef,
     latency_ms: Math.round((out.elapsedUs / 1000) * 100) / 100,
     nodes: sg.nodeFeats.length,
@@ -1383,17 +1575,24 @@ export interface BoardDecouplingGnnHint {
   ref: string;
   role: SubcircuitRole;
   confidence: number;
+  schematic_used: boolean;
   top_owners: Array<{ target_ic: string; target_pin: string; prob: number }>;
 }
 
 /**
- * Stage 1 (`pcb_handoff`) board-wide advisory scan: runs the Rust ONNX GNN on top multi-pin
- * ICs and aggregates ranked `(target_ic, target_pin, prob)` suggestions for decoupling caps
- * on shared power rails. Purely advisory (never sets `verified: true`).
+ * Stage 1 (`pcb_handoff`) board-wide advisory scan: runs the Rust ONNX GraphGPS/GNN on top multi-pin
+ * ICs (optionally enriched with non-tab-switching schematic proximity coords) and aggregates ranked
+ * `(target_ic, target_pin, prob)` suggestions for decoupling caps on shared power rails.
+ * Purely advisory (never sets `verified: true`).
  */
 export async function analyzeBoardDecouplingGnn(
   scene: Scene,
-  opts: { maxIcs?: number; binPath?: string; modelDir?: string } = {},
+  opts: {
+    maxIcs?: number;
+    schPlacements?: ReadonlyMap<string, SchComponentPlacement[]> | readonly SchComponentPlacement[] | null;
+    binPath?: string;
+    modelDir?: string;
+  } = {},
 ): Promise<Map<string, BoardDecouplingGnnHint>> {
   const hints = new Map<string, BoardDecouplingGnnHint>();
   const { compsByRef } = buildSceneIndex(scene);
@@ -1403,11 +1602,12 @@ export async function analyzeBoardDecouplingGnn(
     .slice(0, opts.maxIcs ?? 12);
 
   const ownerScores = new Map<string, Map<string, { target_ic: string; target_pin: string; prob: number }>>();
-  const bestRole = new Map<string, { role: SubcircuitRole; confidence: number }>();
+  const bestRole = new Map<string, { role: SubcircuitRole; confidence: number; schematicUsed: boolean }>();
 
   for (const ic of ics) {
     const prior = await analyzeAnchorSubcircuitGnn(scene, ic.ref, {
       topK: 0,
+      schPlacements: opts.schPlacements,
       binPath: opts.binPath,
       modelDir: opts.modelDir,
     });
@@ -1416,7 +1616,7 @@ export async function analyzeBoardDecouplingGnn(
       const key = r.ref.toUpperCase();
       const prev = bestRole.get(key);
       if (!prev || r.confidence > prev.confidence) {
-        bestRole.set(key, { role: r.role, confidence: r.confidence });
+        bestRole.set(key, { role: r.role, confidence: r.confidence, schematicUsed: prior.schematic_used });
       }
     }
     for (const s of prior.shared_rail_suggestions) {
@@ -1438,11 +1638,12 @@ export async function analyzeBoardDecouplingGnn(
 
   for (const [key, map] of ownerScores) {
     const ranked = [...map.values()].sort((a, b) => b.prob - a.prob).slice(0, 3);
-    const rb = bestRole.get(key) ?? { role: 'hf_decoupling' as SubcircuitRole, confidence: 0 };
+    const rb = bestRole.get(key) ?? { role: 'hf_decoupling' as SubcircuitRole, confidence: 0, schematicUsed: false };
     hints.set(key, {
       ref: key,
       role: rb.role,
       confidence: rb.confidence,
+      schematic_used: rb.schematicUsed,
       top_owners: ranked,
     });
   }

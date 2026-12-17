@@ -8,7 +8,7 @@
      - 为每条网络补全 `signal_class`（`clock` / `diff_pair` / `analog_sensitive` / `power_rail` / `power_gnd` / `high_speed` / `reset_ctrl` / `gpio`）、`priority` 与走线约束（线宽、间距、差分对、模拟隔离），极速完成交接。
    - **路径 B · 人工手绘原理图（无 `circuit.yaml`）**：
      - 结合 `eda_schematic_summary`、`eda_netlist_query`、`eda_component_pins`、`eda_pcb_handoff_scan` 与按需的 **`eda_render_schematic(ref="<主IC位号>")`**（免切 PCB 标签页直出局部高清原理图；若当前为纯文本模型则把 `local_path` 交给 `eda_analyze_image` 解读），逆向梳理解析出清晰的功能模块（`modules`）、电源树、RC/LC 滤波串流顺序、对称差分通道、设计师手写文字备注与灰色 DNP 标记；
-     - **核心任务之一：精准归属退耦电容与外围件**——逐一明确每颗退耦电容、RC 滤波、上拉/下拉与串阻服务于哪颗主 IC 的哪个引脚（`target_ic` + `target_pin` + `target_pin_name`），把原理图里的隐性拓扑意图一次性沉淀到 `pcb-brief.yaml`，让下游十几个局部模块免重复看图！`eda_pcb_handoff_scan` 中 `decoupling_candidates` 附带的 `gnn_role` 与 `gnn_top_owners` 是本地 ONNX GNN 给出的参考排序先验，可用于缩小排查范围，**但仍须结合原理图/数据手册核实后方可标 `verified: true`**。
+     - **核心任务之一：精准归属退耦电容与外围件**——逐一明确每颗退耦电容、RC 滤波、上拉/下拉与串阻服务于哪颗主 IC 的哪个引脚（`target_ic` + `target_pin` + `target_pin_name`），把原理图里的隐性拓扑意图一次性沉淀到 `pcb-brief.yaml`，让下游十几个局部模块免重复看图！`eda_pcb_handoff_scan` 中 `decoupling_candidates` 附带的 `gnn_role`、`gnn_top_owners` 与 `gnn_schematic_used` 是本地纯 Rust GraphGPS v2（可自动融合免切页原理图邻近坐标）给出的参考排序先验，可用于大幅缩小排查范围，**但仍须结合原理图/数据手册核实后方可标 `verified: true`**。
 2. **证据不足必先问人，严禁把猜测升级为硬约束**：
    - 同电源轨挂载多颗 IC 的共享退耦电容（`needs_ownership_confirm: true`）、匿名网络（如 `$2N8`）、无功能名的引脚，若原理图与封装信息仍不足以 100% 确定，必须标为 `verified: false` 并记入 `uncertain_items`，用 `ask_user` 一次性打包请工程师确认后再写回 `verified: true`。
 3. **落盘交接契约**：

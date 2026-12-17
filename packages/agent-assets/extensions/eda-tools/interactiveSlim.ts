@@ -303,7 +303,7 @@ export function slimInspectSelectionResult(
     }
   }
 
-  // Compact inline GNN subcircuit prior (roles + shared-rail advisory + Top-3 templates)
+  // Compact inline GNN subcircuit prior (roles + Head 4 physical dist/chain + shared-rail advisory + Top-3 templates)
   const gnn = asObj(meta.gnn_prior);
   if (gnn) {
     const rolesArr = asArr(gnn.roles);
@@ -313,7 +313,12 @@ export function slimInspectSelectionResult(
       const tag = o.source === "rule_override" ? "*rule" : "";
       const own = asObj(o.top_owner);
       const ownTxt = own ? `->${String(own.ic ?? "")}.${String(own.pin ?? "")}` : "";
-      return `${String(o.ref ?? "?")}:${String(o.role ?? "?")}(${numFmt(o.confidence)}${tag})${ownTxt}`;
+      const pp = asObj(o.placement_prior);
+      const ppTxt =
+        pp && typeof pp.pred_dist_mm === "number"
+          ? `@${numFmt(pp.pred_dist_mm)}mm${typeof pp.chain_rank === "number" ? `#${numFmt(pp.chain_rank)}` : ""}`
+          : "";
+      return `${String(o.ref ?? "?")}:${String(o.role ?? "?")}(${numFmt(o.confidence)}${tag})${ownTxt}${ppTxt}`;
     });
     const sharedArr = asArr(gnn.shared_rail_suggestions);
     const sharedTop = sharedArr.slice(0, 10).map((item) => {
@@ -348,6 +353,8 @@ export function slimInspectSelectionResult(
     });
     out.gnn_prior = {
       engine: gnn.engine,
+      ...(typeof gnn.arch === "string" ? { arch: gnn.arch } : {}),
+      ...(typeof gnn.schematic_used === "boolean" ? { schematic_used: gnn.schematic_used } : {}),
       latency_ms: gnn.latency_ms,
       ...(rolesCompact.length ? { roles_compact: rolesCompact } : {}),
       ...(rolesArr.length > 32 ? { roles_omitted: rolesArr.length - 32 } : {}),

@@ -16,6 +16,7 @@ use std::time::Instant;
 pub const NODE_FEAT_DIM: usize = 32;
 pub const NUM_RELATIONS: usize = 4;
 pub const PAIR_FEAT_DIM: usize = 16;
+pub const PAIR_FEAT_DIM_V2: usize = 20;
 pub const NUM_ROLES: usize = 10;
 pub const GRAPH_EMB_DIM: usize = 64;
 
@@ -32,18 +33,21 @@ pub const ROLE_NAMES: [&str; NUM_ROLES] = [
     "other",
 ];
 
+pub const ORIENT_NAMES: [&str; 3] = ["radial_inward", "radial_outward", "tangential"];
+
 #[derive(Debug, Clone)]
 pub struct GnnPairInput {
     pub passive_idx: i64,
     pub ic_idx: i64,
     pub net_idx: i64,
-    pub feats: [f32; PAIR_FEAT_DIM],
+    /// Supports 16-dim (v1 pure-PCB) or 20-dim (v2/v2.1 pure-PCB + 4-dim schematic proximity).
+    pub feats: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GnnInferRequest {
     pub node_feats: Vec<[f32; NODE_FEAT_DIM]>,
-    /// Directed `(relation_0_to_3, row_idx, col_idx)` binary adjacency entries.
+    /// Directed `(relation_idx, row_idx, col_idx)` binary adjacency entries (0..num_relations).
     pub edges: Vec<(usize, usize, usize)>,
     pub pairs: Vec<GnnPairInput>,
     pub top_k: usize,
@@ -59,6 +63,33 @@ pub struct TemplateMatch {
 }
 
 #[derive(Debug, Clone)]
+pub struct NodePlacementPrior {
+    /// Raw Head 4 outputs from ONNX (`len == 6` for v2, or `>= 6` for v2.1).
+    pub raw: Vec<f32>,
+    /// Predicted pad-to-pad distance from owner IC pin (`expm1(clamp(raw[0], 0..5))`).
+    pub pred_dist_mm: f32,
+    /// 0 = radial_inward, 1 = radial_outward, 2 = tangential.
+    pub orient_argmax: usize,
+    pub orient_probs: [f32; 3],
+    /// Normalized RC/LC series chain rank (`0.0` innermost near IC pin -> `1.0` outermost).
+    pub chain_rank_norm: f32,
+    /// Probability that passive is placed on the same copper layer as owner IC.
+    pub same_layer_prob: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GnnModelInfo {
+    pub arch: &'static str,
+    pub hidden_dim: usize,
+    pub num_layers: usize,
+    pub num_relations: usize,
+    pub num_heads: usize,
+    pub pair_feat_dim: usize,
+    pub prior_dim: usize,
+    pub template_count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct GnnInferResult {
     pub role_logits: Vec<[f32; NUM_ROLES]>,
     pub role_probs: Vec<[f32; NUM_ROLES]>,
@@ -66,7 +97,9 @@ pub struct GnnInferResult {
     pub ownership_logits: Vec<f32>,
     pub ownership_probs: Vec<f32>,
     pub graph_embedding: [f32; GRAPH_EMB_DIM],
+    pub placement_priors: Vec<NodePlacementPrior>,
     pub templates: Vec<TemplateMatch>,
+    pub model_info: GnnModelInfo,
     pub elapsed_us: u64,
 }
 
@@ -74,6 +107,7 @@ pub struct GnnInferResult {
 // Minimal Zero-Dependency ONNX Protobuf Reader (ModelProto / GraphProto / TensorProto)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct RawTensor {
     dims: Vec<usize>,
     data: Vec<f32>,
@@ -312,6 +346,25 @@ fn load_onnx_graph(onnx_path: &Path) -> Result<(HashMap<String, RawTensor>, Vec<
             _ => gcur.skip_field(wire)?,
         }
     }
+    // Resolve PyTorch ONNX deduplication `Identity` aliases (e.g., norm_local.bias -> norm_attn.bias).
+    loop {
+        let mut changed = false;
+        for node in &nodes {
+            if node.op_type == "Identity" && node.inputs.len() == 1 && node.outputs.len() == 1 {
+                let src = &node.inputs[0];
+                let dst = &node.outputs[0];
+                if !tensors.contains_key(dst) {
+                    if let Some(t) = tensors.get(src).cloned() {
+                        tensors.insert(dst.clone(), t);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     Ok((tensors, nodes))
 }
 
@@ -348,7 +401,10 @@ impl LinearWeights {
                 b.dims
             ));
         }
-        let weight_io = if w.dims == [expected_in, expected_out] {
+        let is_pytorch_linear_param = weight_key.ends_with(".weight");
+        let weight_io = if is_pytorch_linear_param && w.dims == [expected_out, expected_in] {
+            transpose_2d(&w.data, expected_out, expected_in)
+        } else if w.dims == [expected_in, expected_out] {
             w.data.clone()
         } else if w.dims == [expected_out, expected_in] {
             transpose_2d(&w.data, expected_out, expected_in)
@@ -488,11 +544,44 @@ struct MpnnLayerWeights {
     norm2: LayerNormWeights,
 }
 
+struct GpsLayerWeights {
+    msg_proj: LinearWeights,
+    gate_proj: LinearWeights,
+    norm_local: LayerNormWeights,
+    q_proj: LinearWeights,
+    k_proj: LinearWeights,
+    v_proj: LinearWeights,
+    edge_bias: Vec<f32>,
+    num_heads: usize,
+    head_dim: usize,
+    attn_out_proj: LinearWeights,
+    norm_attn: LayerNormWeights,
+    ffn1: LinearWeights,
+    ffn2: LinearWeights,
+    norm_ffn: LayerNormWeights,
+}
+
+enum GnnLayerWeights {
+    Mpnn(MpnnLayerWeights),
+    Gps(GpsLayerWeights),
+}
+
+struct PriorHeadWeights {
+    prior_dim: usize,
+    prior_fc1: LinearWeights,
+    prior_norm: LayerNormWeights,
+    prior_fc2: LinearWeights,
+}
+
 struct GnnWeights {
+    arch: &'static str,
     hidden_dim: usize,
+    num_relations: usize,
+    num_heads: usize,
+    pair_feat_dim: usize,
     input_proj: LinearWeights,
     input_norm: LayerNormWeights,
-    layers: Vec<MpnnLayerWeights>,
+    layers: Vec<GnnLayerWeights>,
     role_fc1: LinearWeights,
     role_norm: LayerNormWeights,
     role_fc2: LinearWeights,
@@ -501,6 +590,7 @@ struct GnnWeights {
     own_fc2: LinearWeights,
     own_fc3: LinearWeights,
     graph_fc1: LinearWeights,
+    prior_head: Option<PriorHeadWeights>,
 }
 
 impl GnnWeights {
@@ -525,6 +615,34 @@ impl GnnWeights {
         )?;
         let input_norm = LayerNormWeights::from_tensors(&tensors, "input_norm", h)?;
 
+        let first_msg = tensors
+            .get("layers.0.msg_proj.weight")
+            .ok_or_else(|| "ONNX missing layers.0.msg_proj.weight".to_string())?;
+        if first_msg.dims.len() != 2 {
+            return Err(format!(
+                "unexpected layers.0.msg_proj.weight dims {:?}",
+                first_msg.dims
+            ));
+        }
+        let msg_in = if first_msg.dims[0] == h {
+            first_msg.dims[1]
+        } else if first_msg.dims[1] == h {
+            first_msg.dims[0]
+        } else {
+            return Err(format!(
+                "layers.0.msg_proj.weight dims {:?} incompatible with H={h}",
+                first_msg.dims
+            ));
+        };
+        if msg_in < h * 2 || msg_in % h != 0 {
+            return Err(format!(
+                "cannot infer num_relations from msg_proj in_dim={msg_in} with H={h}"
+            ));
+        }
+        let num_relations = (msg_in / h) - 1;
+
+        let is_gps = tensors.contains_key("layers.0.q_proj.weight");
+        let mut detected_heads = 0usize;
         let mut layers = Vec::new();
         let mut idx = 0usize;
         while tensors.contains_key(&format!("layers.{idx}.msg_proj.weight")) {
@@ -532,43 +650,124 @@ impl GnnWeights {
             let ffn_w = tensors
                 .get(&format!("{p}.ffn1.weight"))
                 .ok_or_else(|| format!("missing {p}.ffn1.weight"))?;
-            let ffn_dim = ffn_w.dims[0];
-            layers.push(MpnnLayerWeights {
-                msg_proj: LinearWeights::from_tensors(
-                    &tensors,
-                    &format!("{p}.msg_proj.weight"),
-                    &format!("{p}.msg_proj.bias"),
-                    h,
-                    h * (NUM_RELATIONS + 1),
-                )?,
-                gate_proj: LinearWeights::from_tensors(
-                    &tensors,
-                    &format!("{p}.gate_proj.weight"),
-                    &format!("{p}.gate_proj.bias"),
-                    h,
-                    h * 2,
-                )?,
-                norm1: LayerNormWeights::from_tensors(&tensors, &format!("{p}.norm1"), h)?,
-                ffn1: LinearWeights::from_tensors(
-                    &tensors,
-                    &format!("{p}.ffn1.weight"),
-                    &format!("{p}.ffn1.bias"),
-                    ffn_dim,
-                    h,
-                )?,
-                ffn2: LinearWeights::from_tensors(
-                    &tensors,
-                    &format!("{p}.ffn2.weight"),
-                    &format!("{p}.ffn2.bias"),
-                    h,
-                    ffn_dim,
-                )?,
-                norm2: LayerNormWeights::from_tensors(&tensors, &format!("{p}.norm2"), h)?,
-            });
+            let ffn_dim = if ffn_w.dims.len() == 2 && ffn_w.dims[1] == h {
+                ffn_w.dims[0]
+            } else if ffn_w.dims.len() == 2 && ffn_w.dims[0] == h {
+                ffn_w.dims[1]
+            } else {
+                return Err(format!("unexpected {p}.ffn1.weight dims {:?}", ffn_w.dims));
+            };
+            let msg_proj = LinearWeights::from_tensors(
+                &tensors,
+                &format!("{p}.msg_proj.weight"),
+                &format!("{p}.msg_proj.bias"),
+                h,
+                h * (num_relations + 1),
+            )?;
+            let gate_proj = LinearWeights::from_tensors(
+                &tensors,
+                &format!("{p}.gate_proj.weight"),
+                &format!("{p}.gate_proj.bias"),
+                h,
+                h * 2,
+            )?;
+            let ffn1 = LinearWeights::from_tensors(
+                &tensors,
+                &format!("{p}.ffn1.weight"),
+                &format!("{p}.ffn1.bias"),
+                ffn_dim,
+                h,
+            )?;
+            let ffn2 = LinearWeights::from_tensors(
+                &tensors,
+                &format!("{p}.ffn2.weight"),
+                &format!("{p}.ffn2.bias"),
+                h,
+                ffn_dim,
+            )?;
+            if is_gps {
+                let eb = tensors
+                    .get(&format!("{p}.edge_bias"))
+                    .ok_or_else(|| format!("missing {p}.edge_bias"))?;
+                if eb.dims.len() != 2 || eb.dims[1] != num_relations || eb.dims[0] == 0 {
+                    return Err(format!(
+                        "unexpected {p}.edge_bias dims {:?}, expected [num_heads, {num_relations}]",
+                        eb.dims
+                    ));
+                }
+                let num_heads = eb.dims[0];
+                if h % num_heads != 0 {
+                    return Err(format!(
+                        "hidden_dim={h} not divisible by num_heads={num_heads} in {p}"
+                    ));
+                }
+                detected_heads = num_heads;
+                layers.push(GnnLayerWeights::Gps(GpsLayerWeights {
+                    msg_proj,
+                    gate_proj,
+                    norm_local: LayerNormWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.norm_local"),
+                        h,
+                    )?,
+                    q_proj: LinearWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.q_proj.weight"),
+                        &format!("{p}.q_proj.bias"),
+                        h,
+                        h,
+                    )?,
+                    k_proj: LinearWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.k_proj.weight"),
+                        &format!("{p}.k_proj.bias"),
+                        h,
+                        h,
+                    )?,
+                    v_proj: LinearWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.v_proj.weight"),
+                        &format!("{p}.v_proj.bias"),
+                        h,
+                        h,
+                    )?,
+                    edge_bias: eb.data.clone(),
+                    num_heads,
+                    head_dim: h / num_heads,
+                    attn_out_proj: LinearWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.attn_out_proj.weight"),
+                        &format!("{p}.attn_out_proj.bias"),
+                        h,
+                        h,
+                    )?,
+                    norm_attn: LayerNormWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.norm_attn"),
+                        h,
+                    )?,
+                    ffn1,
+                    ffn2,
+                    norm_ffn: LayerNormWeights::from_tensors(
+                        &tensors,
+                        &format!("{p}.norm_ffn"),
+                        h,
+                    )?,
+                }));
+            } else {
+                layers.push(GnnLayerWeights::Mpnn(MpnnLayerWeights {
+                    msg_proj,
+                    gate_proj,
+                    norm1: LayerNormWeights::from_tensors(&tensors, &format!("{p}.norm1"), h)?,
+                    ffn1,
+                    ffn2,
+                    norm2: LayerNormWeights::from_tensors(&tensors, &format!("{p}.norm2"), h)?,
+                }));
+            }
             idx += 1;
         }
         if layers.is_empty() {
-            return Err("ONNX model contains 0 MPNN layers".to_string());
+            return Err("ONNX model contains 0 GNN layers".to_string());
         }
 
         let role_fc1 = LinearWeights::from_tensors(
@@ -582,18 +781,47 @@ impl GnnWeights {
         let role_fc2 =
             LinearWeights::from_tensors(&tensors, "role_fc2.weight", "role_fc2.bias", NUM_ROLES, h)?;
 
+        let own_fc1_w = tensors
+            .get("own_fc1.weight")
+            .ok_or_else(|| "missing own_fc1.weight".to_string())?;
+        if own_fc1_w.dims.len() != 2 {
+            return Err(format!("unexpected own_fc1.weight dims {:?}", own_fc1_w.dims));
+        }
+        let own_in = if own_fc1_w.dims[0] == h {
+            own_fc1_w.dims[1]
+        } else if own_fc1_w.dims[1] == h {
+            own_fc1_w.dims[0]
+        } else {
+            return Err(format!(
+                "own_fc1.weight dims {:?} incompatible with H={h}",
+                own_fc1_w.dims
+            ));
+        };
+        if own_in <= h * 5 {
+            return Err(format!(
+                "cannot infer pair_feat_dim from own_fc1 in_dim={own_in} with H={h}"
+            ));
+        }
+        let pair_feat_dim = own_in - h * 5;
+
         let own_fc1 = LinearWeights::from_tensors(
             &tensors,
             "own_fc1.weight",
             "own_fc1.bias",
             h,
-            h * 5 + PAIR_FEAT_DIM,
+            h * 5 + pair_feat_dim,
         )?;
         let own_norm = LayerNormWeights::from_tensors(&tensors, "own_norm", h)?;
         let own_fc2_w = tensors
             .get("own_fc2.weight")
             .ok_or_else(|| "missing own_fc2.weight".to_string())?;
-        let own_mid = own_fc2_w.dims[0];
+        let own_mid = if own_fc2_w.dims.len() == 2 && own_fc2_w.dims[1] == h {
+            own_fc2_w.dims[0]
+        } else if own_fc2_w.dims.len() == 2 && own_fc2_w.dims[0] == h {
+            own_fc2_w.dims[1]
+        } else {
+            return Err(format!("unexpected own_fc2.weight dims {:?}", own_fc2_w.dims));
+        };
         let own_fc2 =
             LinearWeights::from_tensors(&tensors, "own_fc2.weight", "own_fc2.bias", own_mid, h)?;
         let own_fc3 =
@@ -610,8 +838,57 @@ impl GnnWeights {
             h * 2,
         )?;
 
+        let prior_head = if let Some(pw) = tensors.get("prior_fc2.weight") {
+            let prior_dim = if pw.dims.len() == 2 && pw.dims[1] == h {
+                pw.dims[0]
+            } else if pw.dims.len() == 2 && pw.dims[0] == h {
+                pw.dims[1]
+            } else {
+                return Err(format!("unexpected prior_fc2.weight dims {:?}", pw.dims));
+            };
+            if prior_dim < 6 {
+                return Err(format!(
+                    "prior_fc2 out_dim={prior_dim} < 6 (expected at least 6 placement prior channels)"
+                ));
+            }
+            Some(PriorHeadWeights {
+                prior_dim,
+                prior_fc1: LinearWeights::from_tensors(
+                    &tensors,
+                    "prior_fc1.weight",
+                    "prior_fc1.bias",
+                    h,
+                    h + NODE_FEAT_DIM,
+                )?,
+                prior_norm: LayerNormWeights::from_tensors(&tensors, "prior_norm", h)?,
+                prior_fc2: LinearWeights::from_tensors(
+                    &tensors,
+                    "prior_fc2.weight",
+                    "prior_fc2.bias",
+                    prior_dim,
+                    h,
+                )?,
+            })
+        } else {
+            None
+        };
+
+        let arch = if is_gps {
+            if num_relations >= 5 {
+                "gps_v2_1"
+            } else {
+                "gps_v2"
+            }
+        } else {
+            "mpnn_v1"
+        };
+
         Ok(Self {
+            arch,
             hidden_dim: h,
+            num_relations,
+            num_heads: detected_heads,
+            pair_feat_dim,
             input_proj,
             input_norm,
             layers,
@@ -623,6 +900,7 @@ impl GnnWeights {
             own_fc2,
             own_fc3,
             graph_fc1,
+            prior_head,
         })
     }
 }
@@ -862,6 +1140,24 @@ impl SubcircuitGnnEngine {
             && self.template_index_path.as_deref() == template_index_path
     }
 
+    pub fn model_info(&self) -> GnnModelInfo {
+        GnnModelInfo {
+            arch: self.weights.arch,
+            hidden_dim: self.weights.hidden_dim,
+            num_layers: self.weights.layers.len(),
+            num_relations: self.weights.num_relations,
+            num_heads: self.weights.num_heads,
+            pair_feat_dim: self.weights.pair_feat_dim,
+            prior_dim: self
+                .weights
+                .prior_head
+                .as_ref()
+                .map(|p| p.prior_dim)
+                .unwrap_or(0),
+            template_count: self.templates.as_ref().map(|t| t.count).unwrap_or(0),
+        }
+    }
+
     pub fn infer(&self, req: &GnnInferRequest) -> Result<GnnInferResult, String> {
         let t0 = Instant::now();
         let n = req.node_feats.len();
@@ -869,6 +1165,7 @@ impl SubcircuitGnnEngine {
             return Err("GNN inference requires at least 1 node".to_string());
         }
         let h_dim = self.weights.hidden_dim;
+        let num_rel = self.weights.num_relations;
 
         // Flatten node_feats [N, 32]
         let mut node_flat = Vec::with_capacity(n * NODE_FEAT_DIM);
@@ -876,10 +1173,10 @@ impl SubcircuitGnnEngine {
             node_flat.extend_from_slice(row);
         }
 
-        // Build row-normalized sparse adjacency per relation (mathematically identical to dense A[4,N,N] @ h)
-        let mut raw_adj = vec![vec![Vec::<usize>::new(); n]; NUM_RELATIONS];
+        // Build row-normalized sparse adjacency per relation (mathematically identical to dense A[R,N,N] @ h)
+        let mut raw_adj = vec![vec![Vec::<usize>::new(); n]; num_rel];
         for &(rel, u, v) in &req.edges {
-            if rel < NUM_RELATIONS && u < n && v < n {
+            if rel < num_rel && u < n && v < n {
                 let row = &mut raw_adj[rel][u];
                 if !row.contains(&v) {
                     row.push(v);
@@ -892,16 +1189,27 @@ impl SubcircuitGnnEngine {
         self.weights.input_norm.apply_inplace(&mut h, n);
         silu_inplace(&mut h);
 
-        // 2. L layers of DenseRelMPNNLayer
-        let mut cat_msg = vec![0.0f32; n * h_dim * (NUM_RELATIONS + 1)];
+        // 2. L layers of MPNN (v1) or GraphGPS (v2 / v2.1)
+        let stride = h_dim * (num_rel + 1);
+        let mut cat_msg = vec![0.0f32; n * stride];
         let mut gate_in = vec![0.0f32; n * h_dim * 2];
+        let mut attn_scores = if self.weights.num_heads > 0 {
+            vec![0.0f32; n]
+        } else {
+            Vec::new()
+        };
+        let mut ctx_buf = if self.weights.num_heads > 0 {
+            vec![0.0f32; n * h_dim]
+        } else {
+            Vec::new()
+        };
+
         for layer in &self.weights.layers {
-            // cat_msg[u] = [h[u], (A_0 @ h)[u], (A_1 @ h)[u], (A_2 @ h)[u], (A_3 @ h)[u]]
-            let stride = h_dim * (NUM_RELATIONS + 1);
+            // cat_msg[u] = [h[u], (A_0 @ h)[u], ..., (A_{R-1} @ h)[u]]
             for u in 0..n {
                 let base = u * stride;
                 cat_msg[base..base + h_dim].copy_from_slice(&h[u * h_dim..(u + 1) * h_dim]);
-                for rel in 0..NUM_RELATIONS {
+                for rel in 0..num_rel {
                     let dst = &mut cat_msg[base + (rel + 1) * h_dim..base + (rel + 2) * h_dim];
                     dst.fill(0.0);
                     let nbrs = &raw_adj[rel][u];
@@ -922,28 +1230,127 @@ impl SubcircuitGnnEngine {
                 }
             }
 
-            let mut msg = layer.msg_proj.apply_batch(&cat_msg, n);
-            silu_inplace(&mut msg);
+            match layer {
+                GnnLayerWeights::Mpnn(mpnn) => {
+                    let mut msg = mpnn.msg_proj.apply_batch(&cat_msg, n);
+                    silu_inplace(&mut msg);
 
-            for u in 0..n {
-                let gbase = u * h_dim * 2;
-                gate_in[gbase..gbase + h_dim].copy_from_slice(&h[u * h_dim..(u + 1) * h_dim]);
-                gate_in[gbase + h_dim..gbase + h_dim * 2]
-                    .copy_from_slice(&msg[u * h_dim..(u + 1) * h_dim]);
-            }
-            let gate = layer.gate_proj.apply_batch(&gate_in, n);
-            for i in 0..h.len() {
-                h[i] += sigmoid_raw(gate[i]) * msg[i];
-            }
-            layer.norm1.apply_inplace(&mut h, n);
+                    for u in 0..n {
+                        let gbase = u * h_dim * 2;
+                        gate_in[gbase..gbase + h_dim]
+                            .copy_from_slice(&h[u * h_dim..(u + 1) * h_dim]);
+                        gate_in[gbase + h_dim..gbase + h_dim * 2]
+                            .copy_from_slice(&msg[u * h_dim..(u + 1) * h_dim]);
+                    }
+                    let gate = mpnn.gate_proj.apply_batch(&gate_in, n);
+                    for i in 0..h.len() {
+                        h[i] += sigmoid_raw(gate[i]) * msg[i];
+                    }
+                    mpnn.norm1.apply_inplace(&mut h, n);
 
-            let mut ffn_h = layer.ffn1.apply_batch(&h, n);
-            silu_inplace(&mut ffn_h);
-            let ffn_out = layer.ffn2.apply_batch(&ffn_h, n);
-            for i in 0..h.len() {
-                h[i] += ffn_out[i];
+                    let mut ffn_h = mpnn.ffn1.apply_batch(&h, n);
+                    silu_inplace(&mut ffn_h);
+                    let ffn_out = mpnn.ffn2.apply_batch(&ffn_h, n);
+                    for i in 0..h.len() {
+                        h[i] += ffn_out[i];
+                    }
+                    mpnn.norm2.apply_inplace(&mut h, n);
+                }
+                GnnLayerWeights::Gps(gps) => {
+                    // Branch A: Local R-relation gated MPNN (keeps `h` intact for Branch B)
+                    let mut msg = gps.msg_proj.apply_batch(&cat_msg, n);
+                    silu_inplace(&mut msg);
+                    for u in 0..n {
+                        let gbase = u * h_dim * 2;
+                        gate_in[gbase..gbase + h_dim]
+                            .copy_from_slice(&h[u * h_dim..(u + 1) * h_dim]);
+                        gate_in[gbase + h_dim..gbase + h_dim * 2]
+                            .copy_from_slice(&msg[u * h_dim..(u + 1) * h_dim]);
+                    }
+                    let gate = gps.gate_proj.apply_batch(&gate_in, n);
+                    let mut h_loc = h.clone();
+                    for i in 0..h_loc.len() {
+                        h_loc[i] += sigmoid_raw(gate[i]) * msg[i];
+                    }
+                    gps.norm_local.apply_inplace(&mut h_loc, n);
+
+                    // Branch B: Global Edge-Biased Multi-Head Self-Attention on original `h`
+                    let q = gps.q_proj.apply_batch(&h, n);
+                    let k = gps.k_proj.apply_batch(&h, n);
+                    let v = gps.v_proj.apply_batch(&h, n);
+
+                    let num_heads = gps.num_heads;
+                    let hd = gps.head_dim;
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    ctx_buf.fill(0.0);
+
+                    for head in 0..num_heads {
+                        let h_off = head * hd;
+                        let eb_off = head * num_rel;
+                        for i in 0..n {
+                            let qi = &q[i * h_dim + h_off..i * h_dim + h_off + hd];
+                            for j in 0..n {
+                                let kj = &k[j * h_dim + h_off..j * h_dim + h_off + hd];
+                                let mut dot = 0.0f32;
+                                for d in 0..hd {
+                                    dot += qi[d] * kj[d];
+                                }
+                                attn_scores[j] = dot * scale;
+                            }
+                            // Add exact sparse row-normalized structural edge bias
+                            for rel in 0..num_rel {
+                                let nbrs = &raw_adj[rel][i];
+                                if !nbrs.is_empty() {
+                                    let w = gps.edge_bias[eb_off + rel] / (nbrs.len() as f32);
+                                    for &j in nbrs {
+                                        attn_scores[j] += w;
+                                    }
+                                }
+                            }
+                            // Numerically stable row softmax
+                            let mut max_s = f32::NEG_INFINITY;
+                            for &s in &attn_scores {
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                            }
+                            let mut sum_e = 0.0f32;
+                            for s in &mut attn_scores {
+                                let e = (*s - max_s).exp();
+                                *s = e;
+                                sum_e += e;
+                            }
+                            let inv_sum = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                            let dst = &mut ctx_buf[i * h_dim + h_off..i * h_dim + h_off + hd];
+                            for j in 0..n {
+                                let p = attn_scores[j] * inv_sum;
+                                let vj = &v[j * h_dim + h_off..j * h_dim + h_off + hd];
+                                for d in 0..hd {
+                                    dst[d] += p * vj[d];
+                                }
+                            }
+                        }
+                    }
+
+                    let mut h_glob = gps.attn_out_proj.apply_batch(&ctx_buf, n);
+                    for i in 0..h_glob.len() {
+                        h_glob[i] += h[i];
+                    }
+                    gps.norm_attn.apply_inplace(&mut h_glob, n);
+
+                    // Balanced GraphGPS fusion + FFN
+                    for i in 0..h.len() {
+                        h[i] = 0.5 * (h_loc[i] + h_glob[i]);
+                    }
+                    let mut ffn_h = gps.ffn1.apply_batch(&h, n);
+                    silu_inplace(&mut ffn_h);
+                    let ffn_out = gps.ffn2.apply_batch(&ffn_h, n);
+                    for i in 0..h.len() {
+                        h[i] += ffn_out[i];
+                    }
+                    gps.norm_ffn.apply_inplace(&mut h, n);
+                }
             }
-            layer.norm2.apply_inplace(&mut h, n);
         }
 
         // 3. Head 1: Role logits [N, 10]
@@ -981,10 +1388,11 @@ impl SubcircuitGnnEngine {
 
         // 4. Head 2: Ownership logits [M]
         let m = req.pairs.len();
+        let pair_dim = self.weights.pair_feat_dim;
         let mut ownership_logits = Vec::with_capacity(m);
         let mut ownership_probs = Vec::with_capacity(m);
         if m > 0 {
-            let own_in_dim = h_dim * 5 + PAIR_FEAT_DIM;
+            let own_in_dim = h_dim * 5 + pair_dim;
             let mut own_in = vec![0.0f32; m * own_in_dim];
             for (k, p) in req.pairs.iter().enumerate() {
                 if p.passive_idx < 0
@@ -1010,7 +1418,9 @@ impl SubcircuitGnnEngine {
                     own_in[base + h_dim * 3 + d] = hp[d] * hic[d];
                     own_in[base + h_dim * 4 + d] = hp[d] * hnet[d];
                 }
-                own_in[base + h_dim * 5..base + own_in_dim].copy_from_slice(&p.feats);
+                let copy_len = p.feats.len().min(pair_dim);
+                own_in[base + h_dim * 5..base + h_dim * 5 + copy_len]
+                    .copy_from_slice(&p.feats[..copy_len]);
             }
             let mut o_h = self.weights.own_fc1.apply_batch(&own_in, m);
             self.weights.own_norm.apply_inplace(&mut o_h, m);
@@ -1045,6 +1455,32 @@ impl SubcircuitGnnEngine {
             graph_embedding[i] = g_raw[i] / g_norm;
         }
 
+        // 6. Head 4 (Optional v2 / v2.1): Physical placement prior [N, prior_dim]
+        let mut placement_priors = Vec::new();
+        if let Some(phead) = &self.weights.prior_head {
+            let pdim = phead.prior_dim;
+            let mut p_h = phead.prior_fc1.apply_batch(&r_in, n);
+            phead.prior_norm.apply_inplace(&mut p_h, n);
+            silu_inplace(&mut p_h);
+            let p_raw_flat = phead.prior_fc2.apply_batch(&p_h, n);
+            placement_priors.reserve(n);
+            for i in 0..n {
+                let slice = &p_raw_flat[i * pdim..(i + 1) * pdim];
+                let pred_dist_mm = slice[0].clamp(0.0, 5.0).exp() - 1.0;
+                let (orient_probs, orient_argmax) = softmax_3([slice[1], slice[2], slice[3]]);
+                let chain_rank_norm = sigmoid_clamped(slice[4]);
+                let same_layer_prob = sigmoid_clamped(slice[5]);
+                placement_priors.push(NodePlacementPrior {
+                    raw: slice.to_vec(),
+                    pred_dist_mm,
+                    orient_argmax,
+                    orient_probs,
+                    chain_rank_norm,
+                    same_layer_prob,
+                });
+            }
+        }
+
         let templates = match &self.templates {
             Some(index) => index.query(&graph_embedding, &passive_role_hist, req.top_k),
             None => Vec::new(),
@@ -1057,7 +1493,9 @@ impl SubcircuitGnnEngine {
             ownership_logits,
             ownership_probs,
             graph_embedding,
+            placement_priors,
             templates,
+            model_info: self.model_info(),
             elapsed_us: t0.elapsed().as_micros() as u64,
         })
     }
@@ -1094,6 +1532,32 @@ fn softmax_10(logits: &[f32; NUM_ROLES]) -> ([f32; NUM_ROLES], usize) {
     let mut probs = [0.0f32; NUM_ROLES];
     let mut sum = 0.0f32;
     for i in 0..NUM_ROLES {
+        let e = (logits[i] - max_v).exp();
+        probs[i] = e;
+        sum += e;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for p in &mut probs {
+            *p *= inv;
+        }
+    }
+    (probs, best_idx)
+}
+
+#[inline]
+fn softmax_3(logits: [f32; 3]) -> ([f32; 3], usize) {
+    let mut max_v = f32::NEG_INFINITY;
+    let mut best_idx = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > max_v {
+            max_v = v;
+            best_idx = i;
+        }
+    }
+    let mut probs = [0.0f32; 3];
+    let mut sum = 0.0f32;
+    for i in 0..3 {
         let e = (logits[i] - max_v).exp();
         probs[i] = e;
         sum += e;
@@ -1159,7 +1623,7 @@ mod tests {
                     passive_idx: 1,
                     ic_idx: 0,
                     net_idx: 2,
-                    feats: [
+                    feats: vec![
                         1.0,
                         (k as f32 + 1.0).ln(),
                         1.0,
@@ -1176,6 +1640,10 @@ mod tests {
                         1.0,
                         1.0,
                         1.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
                     ],
                 });
             }
@@ -1194,6 +1662,10 @@ mod tests {
             let emb_norm: f32 = out.graph_embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!((emb_norm - 1.0).abs() < 1e-4, "emb_norm={emb_norm}");
             assert!(out.templates[0].score >= out.templates[1].score);
+            if out.model_info.prior_dim > 0 {
+                assert_eq!(out.placement_priors.len(), n);
+                assert!(out.placement_priors[1].pred_dist_mm.is_finite());
+            }
         }
     }
 }

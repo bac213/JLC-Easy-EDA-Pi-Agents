@@ -32,6 +32,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { CliSessionInfo } from '../bridge/cliTransport.js';
 import { comparePeripherals, planPeripherals, preparePeripherals, type Proposal } from './peripheralPlan.js';
+import { analyzeAnchorSubcircuitGnn } from './gnnSubcircuit.js';
 import { buildRelaxedProposal } from './relaxedPlan.js';
 import { askAdvisor, withPinNames, type PriorityAdvice, type PriorityAdvisor } from './placementPriority.js';
 import type { SchematicSnapshot } from './schematicMap.js';
@@ -272,10 +273,20 @@ export function createPcbLayout(
     let relaxedMetrics: { crossings: number; blockedExits: number; crowdedPairs: number; totalWireMm: number; durationMs: number } | undefined;
     let plan = pair?.best ?? planPeripherals(scene);
     if (compare && requestedMode === 'relaxed' && pair) {
-      const relaxed = await buildRelaxedProposal(scene, toggled, constraints, {
-        best: pair.best,
-        channels: pair.channels,
-      });
+      const anchorBody = scene.parts.find((p) => p.id === pair!.best.anchor) ?? scene.parts[0];
+      const gnnPrior = anchorBody
+        ? await analyzeAnchorSubcircuitGnn(scene, anchorBody.ref, { topK: 0 }).catch(() => null)
+        : null;
+      const relaxed = await buildRelaxedProposal(
+        scene,
+        toggled,
+        constraints,
+        {
+          best: pair.best,
+          channels: pair.channels,
+        },
+        gnnPrior,
+      );
       requireState(previews.get(session) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
       if (relaxed && relaxed.plan.moves.length >= Math.max(1, Math.floor(pair.best.moves.length * 0.8))) {
         plan = relaxed.plan;
