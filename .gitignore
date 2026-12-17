@@ -36,3 +36,24 @@ packages/pinion-ui/data/*
 Thumbs.db
 .idea/
 .vscode/
+
+# PCB GNN Lab (raw KiCad boards, cached datasets, checkpoints & lab binary artifacts)
+tools/pcb-gnn-lab/.venv/
+tools/pcb-gnn-lab/data/raw/
+tools/pcb-gnn-lab/data/raw_*/
+tools/pcb-gnn-lab/data/external_val/
+tools/pcb-gnn-lab/data/processed/
+tools/pcb-gnn-lab/data/processed_*/
+tools/pcb-gnn-lab/data/cache/
+tools/pcb-gnn-lab/data/cache_*/
+tools/pcb-gnn-lab/checkpoints/
+tools/pcb-gnn-lab/checkpoints_*/
+tools/pcb-gnn-lab/artifacts/**/*.onnx
+tools/pcb-gnn-lab/artifacts/**/*.onnx.data
+tools/pcb-gnn-lab/artifacts/**/*.npz
+tools/pcb-gnn-lab/artifacts/**/*.bin
+tools/pcb-gnn-lab/artifacts/**/*.jsonl
+tools/pcb-gnn-lab/artifacts/**/*.pt
+tools/pcb-gnn-lab/artifacts/**/*.pth
+tools/pcb-gnn-lab/**/__pycache__/
+*.pyc

@@ -1,0 +1,439 @@
+{
+  "source_repo": "LukeVassallo/RL_PCB",
+  "license": "MIT",
+  "num_boards": 9,
+  "num_subgraphs": 9,
+  "onnx_audit": {
+    "size_bytes": 2681673,
+    "size_mb": 2.557,
+    "opsets": {
+      "ai.onnx": 17
+    },
+    "num_nodes": 228,
+    "op_types": [
+      "Add",
+      "Concat",
+      "Constant",
+      "Div",
+      "Gather",
+      "Gemm",
+      "MatMul",
+      "Mul",
+      "ReduceMean",
+      "ReduceSum",
+      "Sigmoid",
+      "Sqrt",
+      "Squeeze",
+      "Sub"
+    ]
+  },
+  "latency_cpu": {
+    "mean_ms": 0.378,
+    "p50_ms": 0.377,
+    "p95_ms": 0.53,
+    "max_ms": 0.533
+  },
+  "boards": [
+    {
+      "board_id": "bistable_oscillator_with_555_timer_and_ldo_2lyr_setup_00",
+      "kicad_version": "20171130",
+      "num_components": 6,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "U1(NE555D,8p)"
+      ]
+    },
+    {
+      "board_id": "PModBoard",
+      "kicad_version": "20171130",
+      "num_components": 5,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "U2(MPU-6050,24p)"
+      ]
+    },
+    {
+      "board_id": "tc_logger_max232",
+      "kicad_version": "20171130",
+      "num_components": 5,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "IC402(MAX3232IPWR,16p)"
+      ]
+    },
+    {
+      "board_id": "tc_logger_max31856",
+      "kicad_version": "20171130",
+      "num_components": 8,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "IC201(MAX31856MUD+,14p)"
+      ]
+    },
+    {
+      "board_id": "tc_logger_mcu",
+      "kicad_version": "20171130",
+      "num_components": 4,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "IC501(PIC18F26Q10-I_SS,28p)"
+      ]
+    },
+    {
+      "board_id": "tc_logger_silabs",
+      "kicad_version": "20171130",
+      "num_components": 8,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "IC401(CP2102N-A02-GQFN28R,29p)"
+      ]
+    },
+    {
+      "board_id": "voltage_datalogger_adc0",
+      "kicad_version": "20171130",
+      "num_components": 9,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "IC201(MCP3564R-E_ST,20p)"
+      ]
+    },
+    {
+      "board_id": "voltage_datalogger_adc2",
+      "kicad_version": "20171130",
+      "num_components": 3,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "IC202(TL071HIDBVR,5p)"
+      ]
+    },
+    {
+      "board_id": "voltage_datalogger_afe",
+      "kicad_version": "20171130",
+      "num_components": 9,
+      "num_ics_4p": 1,
+      "num_subgraphs": 1,
+      "num_segments": 0,
+      "num_vias": 0,
+      "routed_net_ratio": 0.0,
+      "ic_list": [
+        "U401(TL074,14p)"
+      ]
+    }
+  ],
+  "role_metrics": {
+    "rule": {
+      "num_passives": 44,
+      "accuracy": 0.5227,
+      "macro_f1_present": 0.3322,
+      "weighted_f1": 0.4645,
+      "present_classes": [
+        "hf_decoupling",
+        "bulk_decoupling",
+        "rc_lc_filter_feed",
+        "diff_bridge_cap",
+        "pull_bias_series",
+        "other"
+      ],
+      "per_class_f1": {
+        "hf_decoupling": 0.0,
+        "bulk_decoupling": 0.0,
+        "rc_lc_filter_feed": 0.0,
+        "diff_pair_leg": 0.0,
+        "diff_bridge_cap": 0.8,
+        "xtal_load_cap": 0.0,
+        "dcdc_power_loop": 0.0,
+        "esd_protection": 0.0,
+        "pull_bias_series": 0.8293,
+        "other": 0.3636
+      },
+      "support": {
+        "hf_decoupling": 9,
+        "bulk_decoupling": 1,
+        "rc_lc_filter_feed": 7,
+        "diff_pair_leg": 0,
+        "diff_bridge_cap": 3,
+        "xtal_load_cap": 0,
+        "dcdc_power_loop": 0,
+        "esd_protection": 0,
+        "pull_bias_series": 20,
+        "other": 4
+      }
+    },
+    "gnn_onnx": {
+      "num_passives": 44,
+      "accuracy": 0.8182,
+      "macro_f1_present": 0.6061,
+      "weighted_f1": 0.7521,
+      "present_classes": [
+        "hf_decoupling",
+        "bulk_decoupling",
+        "rc_lc_filter_feed",
+        "diff_bridge_cap",
+        "pull_bias_series",
+        "other"
+      ],
+      "per_class_f1": {
+        "hf_decoupling": 1.0,
+        "bulk_decoupling": 0.0,
+        "rc_lc_filter_feed": 0.0,
+        "diff_pair_leg": 0.0,
+        "diff_bridge_cap": 1.0,
+        "xtal_load_cap": 0.0,
+        "dcdc_power_loop": 0.0,
+        "esd_protection": 0.0,
+        "pull_bias_series": 0.9091,
+        "other": 0.7273
+      },
+      "support": {
+        "hf_decoupling": 9,
+        "bulk_decoupling": 1,
+        "rc_lc_filter_feed": 7,
+        "diff_pair_leg": 0,
+        "diff_bridge_cap": 3,
+        "xtal_load_cap": 0,
+        "dcdc_power_loop": 0,
+        "esd_protection": 0,
+        "pull_bias_series": 20,
+        "other": 4
+      }
+    },
+    "hybrid_rule_gnn": {
+      "num_passives": 44,
+      "accuracy": 0.8182,
+      "macro_f1_present": 0.6061,
+      "weighted_f1": 0.7521,
+      "present_classes": [
+        "hf_decoupling",
+        "bulk_decoupling",
+        "rc_lc_filter_feed",
+        "diff_bridge_cap",
+        "pull_bias_series",
+        "other"
+      ],
+      "per_class_f1": {
+        "hf_decoupling": 1.0,
+        "bulk_decoupling": 0.0,
+        "rc_lc_filter_feed": 0.0,
+        "diff_pair_leg": 0.0,
+        "diff_bridge_cap": 1.0,
+        "xtal_load_cap": 0.0,
+        "dcdc_power_loop": 0.0,
+        "esd_protection": 0.0,
+        "pull_bias_series": 0.9091,
+        "other": 0.7273
+      },
+      "support": {
+        "hf_decoupling": 9,
+        "bulk_decoupling": 1,
+        "rc_lc_filter_feed": 7,
+        "diff_pair_leg": 0,
+        "diff_bridge_cap": 3,
+        "xtal_load_cap": 0,
+        "dcdc_power_loop": 0,
+        "esd_protection": 0,
+        "pull_bias_series": 20,
+        "other": 4
+      }
+    }
+  },
+  "ownership_metrics": {
+    "rule": {
+      "overall_top1": 0.8333333333333334,
+      "overall_groups": 24,
+      "shared_pwr_pin_top1": 1.0,
+      "shared_pwr_pin_groups": 3,
+      "shared_pwr_ic_top1": 0.0,
+      "shared_pwr_ic_groups": 0,
+      "shared_pwr_multi_ic_pin_top1": 0.0,
+      "pair_roc_auc": 0.7124735729386892
+    },
+    "gnn_onnx": {
+      "overall_top1": 0.7916666666666666,
+      "overall_groups": 24,
+      "shared_pwr_pin_top1": 0.0,
+      "shared_pwr_pin_groups": 3,
+      "shared_pwr_ic_top1": 0.0,
+      "shared_pwr_ic_groups": 0,
+      "shared_pwr_multi_ic_pin_top1": 0.0,
+      "pair_roc_auc": 0.9402748414376321
+    }
+  },
+  "subgraphs": [
+    {
+      "board_id": "bistable_oscillator_with_555_timer_and_ldo_2lyr_setup_00",
+      "anchor_ic": "U1",
+      "ic_value": "NE555D",
+      "ic_pins": 8,
+      "num_nodes": 12,
+      "num_passives": 4,
+      "num_pairs": 12,
+      "rule_acc": 0.5,
+      "gnn_acc": 0.5,
+      "cpu_ms": 0.255,
+      "top1_template": "usb_esd_interface_0347",
+      "top1_family": "usb_esd_interface",
+      "top1_score": 0.9398,
+      "top1_ref_ic": "ESP-12E (22p)"
+    },
+    {
+      "board_id": "PModBoard",
+      "anchor_ic": "U2",
+      "ic_value": "MPU-6050",
+      "ic_pins": 24,
+      "num_nodes": 12,
+      "num_passives": 4,
+      "num_pairs": 8,
+      "rule_acc": 0.75,
+      "gnn_acc": 1.0,
+      "cpu_ms": 0.286,
+      "top1_template": "opamp_adc_frontend_0503",
+      "top1_family": "opamp_adc_frontend",
+      "top1_score": 0.9087,
+      "top1_ref_ic": "MPU-6050 (24p)"
+    },
+    {
+      "board_id": "tc_logger_max232",
+      "anchor_ic": "IC402",
+      "ic_value": "MAX3232IPWR",
+      "ic_pins": 16,
+      "num_nodes": 21,
+      "num_passives": 4,
+      "num_pairs": 6,
+      "rule_acc": 0.25,
+      "gnn_acc": 1.0,
+      "cpu_ms": 0.358,
+      "top1_template": "opamp_adc_frontend_0466",
+      "top1_family": "opamp_adc_frontend",
+      "top1_score": 0.7947,
+      "top1_ref_ic": "ADS1220xPW (16p)"
+    },
+    {
+      "board_id": "tc_logger_max31856",
+      "anchor_ic": "IC201",
+      "ic_value": "MAX31856MUD+",
+      "ic_pins": 14,
+      "num_nodes": 21,
+      "num_passives": 6,
+      "num_pairs": 15,
+      "rule_acc": 0.167,
+      "gnn_acc": 0.667,
+      "cpu_ms": 0.377,
+      "top1_template": "mcu_xtal_decoupling_0055",
+      "top1_family": "mcu_xtal_decoupling",
+      "top1_score": 0.8352,
+      "top1_ref_ic": "RP2040 (57p)"
+    },
+    {
+      "board_id": "tc_logger_mcu",
+      "anchor_ic": "IC501",
+      "ic_value": "PIC18F26Q10-I_SS",
+      "ic_pins": 28,
+      "num_nodes": 32,
+      "num_passives": 3,
+      "num_pairs": 4,
+      "rule_acc": 1.0,
+      "gnn_acc": 1.0,
+      "cpu_ms": 0.525,
+      "top1_template": "opamp_adc_frontend_0429",
+      "top1_family": "opamp_adc_frontend",
+      "top1_score": 0.8342,
+      "top1_ref_ic": "TL074 (14p)"
+    },
+    {
+      "board_id": "tc_logger_silabs",
+      "anchor_ic": "IC401",
+      "ic_value": "CP2102N-A02-GQFN28R",
+      "ic_pins": 29,
+      "num_nodes": 35,
+      "num_passives": 5,
+      "num_pairs": 9,
+      "rule_acc": 0.6,
+      "gnn_acc": 1.0,
+      "cpu_ms": 0.533,
+      "top1_template": "opamp_adc_frontend_0432",
+      "top1_family": "opamp_adc_frontend",
+      "top1_score": 0.8838,
+      "top1_ref_ic": "TL074 (14p)"
+    },
+    {
+      "board_id": "voltage_datalogger_adc0",
+      "anchor_ic": "IC201",
+      "ic_value": "MCP3564R-E_ST",
+      "ic_pins": 20,
+      "num_nodes": 27,
+      "num_passives": 8,
+      "num_pairs": 10,
+      "rule_acc": 0.0,
+      "gnn_acc": 0.5,
+      "cpu_ms": 0.437,
+      "top1_template": "usb_esd_interface_0352",
+      "top1_family": "usb_esd_interface",
+      "top1_score": 0.8905,
+      "top1_ref_ic": "TJA1051/3 (8p)"
+    },
+    {
+      "board_id": "voltage_datalogger_adc2",
+      "anchor_ic": "IC202",
+      "ic_value": "TL071HIDBVR",
+      "ic_pins": 5,
+      "num_nodes": 7,
+      "num_passives": 2,
+      "num_pairs": 3,
+      "rule_acc": 1.0,
+      "gnn_acc": 1.0,
+      "cpu_ms": 0.215,
+      "top1_template": "opamp_adc_frontend_0471",
+      "top1_family": "opamp_adc_frontend",
+      "top1_score": 0.938,
+      "top1_ref_ic": "TL084 (14p)"
+    },
+    {
+      "board_id": "voltage_datalogger_afe",
+      "anchor_ic": "U401",
+      "ic_value": "TL074",
+      "ic_pins": 14,
+      "num_nodes": 22,
+      "num_passives": 8,
+      "num_pairs": 20,
+      "rule_acc": 1.0,
+      "gnn_acc": 1.0,
+      "cpu_ms": 0.416,
+      "top1_template": "opamp_adc_frontend_0471",
+      "top1_family": "opamp_adc_frontend",
+      "top1_score": 0.975,
+      "top1_ref_ic": "TL084 (14p)"
+    }
+  ]
+}

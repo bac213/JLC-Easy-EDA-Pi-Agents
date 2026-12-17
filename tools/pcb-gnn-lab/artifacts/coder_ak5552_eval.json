@@ -1,0 +1,713 @@
+{
+  "num_nodes": 57,
+  "num_candidate_pairs": 57,
+  "coder_cpu_p50_ms": 0.892,
+  "coder_cpu_mean_ms": 0.935,
+  "coder_pt_ort_max_diff": 5.4836273193359375e-06,
+  "role_accuracy": 0.9259,
+  "role_correct": 25,
+  "role_total": 27,
+  "local_owner_accuracy": 0.96,
+  "local_owner_correct": 24,
+  "local_owner_total": 25,
+  "predictions": [
+    {
+      "ref": "R21",
+      "expected_role": "diff_pair_leg",
+      "pred_role": "pull_bias_series",
+      "confidence": 0.738,
+      "role_match": false,
+      "expected_owner": "CODER.3",
+      "pred_top_owners": "CODER.3(1.00), CODER.4(0.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "R22",
+      "expected_role": "diff_pair_leg",
+      "pred_role": "diff_pair_leg",
+      "confidence": 0.498,
+      "role_match": true,
+      "expected_owner": "CODER.4",
+      "pred_top_owners": "CODER.4(1.00), CODER.3(0.04)",
+      "owner_match": true
+    },
+    {
+      "ref": "C_BR1",
+      "expected_role": "diff_bridge_cap",
+      "pred_role": "diff_bridge_cap",
+      "confidence": 0.98,
+      "role_match": true,
+      "expected_owner": "CODER.3/4",
+      "pred_top_owners": "CODER.3(0.95), CODER.4(0.87)",
+      "owner_match": true
+    },
+    {
+      "ref": "R23",
+      "expected_role": "diff_pair_leg",
+      "pred_role": "diff_pair_leg",
+      "confidence": 0.498,
+      "role_match": true,
+      "expected_owner": "CODER.6",
+      "pred_top_owners": "CODER.6(0.99), CODER.7(0.02)",
+      "owner_match": true
+    },
+    {
+      "ref": "R24",
+      "expected_role": "diff_pair_leg",
+      "pred_role": "pull_bias_series",
+      "confidence": 0.738,
+      "role_match": false,
+      "expected_owner": "CODER.7",
+      "pred_top_owners": "CODER.7(1.00), CODER.6(0.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C_BR2",
+      "expected_role": "diff_bridge_cap",
+      "pred_role": "diff_bridge_cap",
+      "confidence": 0.981,
+      "role_match": true,
+      "expected_owner": "CODER.6/7",
+      "pred_top_owners": "CODER.7(0.94), CODER.6(0.84)",
+      "owner_match": true
+    },
+    {
+      "ref": "R30",
+      "expected_role": "rc_lc_filter_feed",
+      "pred_role": "rc_lc_filter_feed",
+      "confidence": 0.982,
+      "role_match": true,
+      "expected_owner": "CODER.2",
+      "pred_top_owners": "CODER.2 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C85",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.988,
+      "role_match": true,
+      "expected_owner": "CODER.2",
+      "pred_top_owners": "CODER.2 (p=0.99)",
+      "owner_match": true
+    },
+    {
+      "ref": "C83",
+      "expected_role": "bulk_decoupling",
+      "pred_role": "bulk_decoupling",
+      "confidence": 0.975,
+      "role_match": true,
+      "expected_owner": "CODER.2",
+      "pred_top_owners": "CODER.2 (p=0.97)",
+      "owner_match": true
+    },
+    {
+      "ref": "C84",
+      "expected_role": "bulk_decoupling",
+      "pred_role": "bulk_decoupling",
+      "confidence": 0.975,
+      "role_match": true,
+      "expected_owner": "CODER.2",
+      "pred_top_owners": "CODER.2 (p=0.97)",
+      "owner_match": true
+    },
+    {
+      "ref": "R31",
+      "expected_role": "rc_lc_filter_feed",
+      "pred_role": "rc_lc_filter_feed",
+      "confidence": 0.982,
+      "role_match": true,
+      "expected_owner": "CODER.8",
+      "pred_top_owners": "CODER.8 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C88",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.988,
+      "role_match": true,
+      "expected_owner": "CODER.8",
+      "pred_top_owners": "CODER.8 (p=0.99)",
+      "owner_match": true
+    },
+    {
+      "ref": "C86",
+      "expected_role": "bulk_decoupling",
+      "pred_role": "bulk_decoupling",
+      "confidence": 0.972,
+      "role_match": true,
+      "expected_owner": "CODER.8",
+      "pred_top_owners": "CODER.8 (p=0.97)",
+      "owner_match": true
+    },
+    {
+      "ref": "C87",
+      "expected_role": "bulk_decoupling",
+      "pred_role": "bulk_decoupling",
+      "confidence": 0.972,
+      "role_match": true,
+      "expected_owner": "CODER.8",
+      "pred_top_owners": "CODER.8 (p=0.97)",
+      "owner_match": true
+    },
+    {
+      "ref": "R32",
+      "expected_role": "rc_lc_filter_feed",
+      "pred_role": "rc_lc_filter_feed",
+      "confidence": 0.962,
+      "role_match": true,
+      "expected_owner": "CODER.40",
+      "pred_top_owners": "CODER.40 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C89",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.995,
+      "role_match": true,
+      "expected_owner": "CODER.40",
+      "pred_top_owners": "CODER.40 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "R33",
+      "expected_role": "rc_lc_filter_feed",
+      "pred_role": "rc_lc_filter_feed",
+      "confidence": 0.962,
+      "role_match": true,
+      "expected_owner": "CODER.44",
+      "pred_top_owners": "CODER.44 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C90",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.995,
+      "role_match": true,
+      "expected_owner": "CODER.44",
+      "pred_top_owners": "CODER.44 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "R34",
+      "expected_role": "rc_lc_filter_feed",
+      "pred_role": "rc_lc_filter_feed",
+      "confidence": 0.983,
+      "role_match": true,
+      "expected_owner": "CODER.14",
+      "pred_top_owners": "CODER.14 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C96",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.993,
+      "role_match": true,
+      "expected_owner": "CODER.14",
+      "pred_top_owners": "CODER.14 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C94",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.993,
+      "role_match": true,
+      "expected_owner": "CODER.19",
+      "pred_top_owners": "CODER.19 (p=1.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "C95",
+      "expected_role": "bulk_decoupling",
+      "pred_role": "bulk_decoupling",
+      "confidence": 0.997,
+      "role_match": true,
+      "expected_owner": "CODER.19",
+      "pred_top_owners": "CODER.19 (p=0.95)",
+      "owner_match": true
+    },
+    {
+      "ref": "R29",
+      "expected_role": "pull_bias_series",
+      "pred_role": "pull_bias_series",
+      "confidence": 0.995,
+      "role_match": true,
+      "expected_owner": "CODER.16",
+      "pred_top_owners": "CODER.16(0.97), U_MCU.20(0.19)",
+      "owner_match": true
+    },
+    {
+      "ref": "R37",
+      "expected_role": "pull_bias_series",
+      "pred_role": "pull_bias_series",
+      "confidence": 0.998,
+      "role_match": true,
+      "expected_owner": "CODER.26",
+      "pred_top_owners": "CODER.26(1.00), U_LDO.5(0.00), U_MCU.1(0.00)",
+      "owner_match": true
+    },
+    {
+      "ref": "R38",
+      "expected_role": "pull_bias_series",
+      "pred_role": "pull_bias_series",
+      "confidence": 0.998,
+      "role_match": true,
+      "expected_owner": "CODER.27",
+      "pred_top_owners": "U_MCU.24(0.79), CODER.27(0.63), U_LDO.5(0.00)",
+      "owner_match": false
+    },
+    {
+      "ref": "C_DVDD_HF",
+      "expected_role": "hf_decoupling",
+      "pred_role": "hf_decoupling",
+      "confidence": 0.997,
+      "role_match": true,
+      "expected_owner": "SHARED(+3V3: CODER/U_MCU)",
+      "pred_top_owners": "U_MCU.1(0.78), U_MCU.16(0.77), U_MCU.32(0.77)",
+      "owner_match": null
+    },
+    {
+      "ref": "C_DVDD_BULK",
+      "expected_role": "bulk_decoupling",
+      "pred_role": "bulk_decoupling",
+      "confidence": 0.914,
+      "role_match": true,
+      "expected_owner": "SHARED(+3V3: U_LDO/U_MCU/CODER)",
+      "pred_top_owners": "U_LDO.5(0.88), U_MCU.16(0.04), U_MCU.32(0.04)",
+      "owner_match": null
+    }
+  ],
+  "top5_templates": [
+    {
+      "rank": 1,
+      "score": 0.895,
+      "gnn_emb_cos": 0.8836,
+      "role_hist_cos": 0.9162,
+      "template_id": "opamp_adc_frontend_0513",
+      "family": "opamp_adc_frontend",
+      "ic": {
+        "value": "PMW3901MB-TXQT",
+        "pin_count": 29,
+        "pkg_mm": [
+          6.071,
+          6.071
+        ]
+      },
+      "source_repo": "engemil/engemil_pmw3901mb_hardware",
+      "license": "CERN-OHL-W-2.0",
+      "role_counts": {
+        "hf_decoupling": 3,
+        "bulk_decoupling": 3,
+        "rc_lc_filter_feed": 1,
+        "esd_protection": 1,
+        "pull_bias_series": 3
+      },
+      "placement_stats": {
+        "total_owned_passives": 11,
+        "same_layer_ratio": 1.0,
+        "hf_first_in_rc_chain_hits": 1,
+        "rc_chain_members": 6,
+        "symmetric_pair_members": 0,
+        "per_role_placement": {
+          "bulk_decoupling": {
+            "count": 3,
+            "dist_mm_median": 4.74,
+            "dist_mm_p25": 3.04,
+            "dist_mm_p75": 6.46,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "esd_protection": {
+            "count": 1,
+            "dist_mm_median": 3.37,
+            "dist_mm_p25": 3.37,
+            "dist_mm_p75": 3.37,
+            "orient_dist": {
+              "radial_pin_facing_ic": 1.0
+            }
+          },
+          "hf_decoupling": {
+            "count": 3,
+            "dist_mm_median": 3.3,
+            "dist_mm_p25": 2.48,
+            "dist_mm_p75": 4.67,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "pull_bias_series": {
+            "count": 3,
+            "dist_mm_median": 4.5,
+            "dist_mm_p25": 2.6,
+            "dist_mm_p75": 5.58,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "rc_lc_filter_feed": {
+            "count": 1,
+            "dist_mm_median": 8.94,
+            "dist_mm_p25": 8.94,
+            "dist_mm_p75": 8.94,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "rank": 2,
+      "score": 0.8798,
+      "gnn_emb_cos": 0.8874,
+      "role_hist_cos": 0.8657,
+      "template_id": "mcu_xtal_decoupling_0122",
+      "family": "mcu_xtal_decoupling",
+      "ic": {
+        "value": "STM32L476RCTx",
+        "pin_count": 64,
+        "pkg_mm": [
+          12.9,
+          12.9
+        ]
+      },
+      "source_repo": "nichlock/open-linear-scale",
+      "license": "CERN-OHL-P-2.0",
+      "role_counts": {
+        "hf_decoupling": 6,
+        "bulk_decoupling": 4,
+        "rc_lc_filter_feed": 1,
+        "diff_bridge_cap": 1,
+        "pull_bias_series": 6,
+        "other": 3
+      },
+      "placement_stats": {
+        "total_owned_passives": 21,
+        "same_layer_ratio": 1.0,
+        "hf_first_in_rc_chain_hits": 0,
+        "rc_chain_members": 0,
+        "symmetric_pair_members": 0,
+        "per_role_placement": {
+          "bulk_decoupling": {
+            "count": 4,
+            "dist_mm_median": 3.93,
+            "dist_mm_p25": 3.61,
+            "dist_mm_p75": 5.68,
+            "orient_dist": {
+              "tangential": 0.75,
+              "radial_pin_facing_ic": 0.25
+            }
+          },
+          "diff_bridge_cap": {
+            "count": 1,
+            "dist_mm_median": 5.37,
+            "dist_mm_p25": 5.37,
+            "dist_mm_p75": 5.37,
+            "orient_dist": {
+              "radial_pin_facing_ic": 1.0
+            }
+          },
+          "hf_decoupling": {
+            "count": 6,
+            "dist_mm_median": 1.65,
+            "dist_mm_p25": 1.55,
+            "dist_mm_p75": 1.65,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "other": {
+            "count": 3,
+            "dist_mm_median": 5.15,
+            "dist_mm_p25": 4.35,
+            "dist_mm_p75": 20.51,
+            "orient_dist": {
+              "tangential": 0.667,
+              "radial_pin_facing_ic": 0.333
+            }
+          },
+          "pull_bias_series": {
+            "count": 6,
+            "dist_mm_median": 11.94,
+            "dist_mm_p25": 7.01,
+            "dist_mm_p75": 13.37,
+            "orient_dist": {
+              "radial_pin_facing_ic": 0.5,
+              "tangential": 0.5
+            }
+          },
+          "rc_lc_filter_feed": {
+            "count": 1,
+            "dist_mm_median": 5.16,
+            "dist_mm_p25": 5.16,
+            "dist_mm_p75": 5.16,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "rank": 3,
+      "score": 0.8794,
+      "gnn_emb_cos": 0.9053,
+      "role_hist_cos": 0.8312,
+      "template_id": "mcu_xtal_decoupling_0100",
+      "family": "mcu_xtal_decoupling",
+      "ic": {
+        "value": "LAN8720A",
+        "pin_count": 25,
+        "pkg_mm": [
+          4.43,
+          4.43
+        ]
+      },
+      "source_repo": "MbFredys/PCB-3-Phase-Energy-Monitor",
+      "license": "CERN-OHL-W-2.0",
+      "role_counts": {
+        "hf_decoupling": 8,
+        "bulk_decoupling": 4,
+        "rc_lc_filter_feed": 5,
+        "xtal_load_cap": 2,
+        "esd_protection": 1,
+        "pull_bias_series": 14,
+        "other": 2
+      },
+      "placement_stats": {
+        "total_owned_passives": 36,
+        "same_layer_ratio": 1.0,
+        "hf_first_in_rc_chain_hits": 2,
+        "rc_chain_members": 15,
+        "symmetric_pair_members": 0,
+        "per_role_placement": {
+          "bulk_decoupling": {
+            "count": 4,
+            "dist_mm_median": 2.26,
+            "dist_mm_p25": 1.99,
+            "dist_mm_p75": 2.45,
+            "orient_dist": {
+              "radial_pin_facing_ic": 1.0
+            }
+          },
+          "esd_protection": {
+            "count": 1,
+            "dist_mm_median": 11.05,
+            "dist_mm_p25": 11.05,
+            "dist_mm_p75": 11.05,
+            "orient_dist": {
+              "radial_pin_facing_ic": 1.0
+            }
+          },
+          "hf_decoupling": {
+            "count": 8,
+            "dist_mm_median": 13.64,
+            "dist_mm_p25": 1.48,
+            "dist_mm_p75": 14.23,
+            "orient_dist": {
+              "radial_pin_facing_ic": 0.5,
+              "radial_pin_away_ic": 0.5
+            }
+          },
+          "other": {
+            "count": 2,
+            "dist_mm_median": 7.54,
+            "dist_mm_p25": 7.4,
+            "dist_mm_p75": 7.54,
+            "orient_dist": {
+              "tangential": 0.5,
+              "radial_pin_away_ic": 0.5
+            }
+          },
+          "pull_bias_series": {
+            "count": 14,
+            "dist_mm_median": 3.13,
+            "dist_mm_p25": 2.54,
+            "dist_mm_p75": 4.43,
+            "orient_dist": {
+              "radial_pin_facing_ic": 0.357,
+              "tangential": 0.643
+            }
+          },
+          "rc_lc_filter_feed": {
+            "count": 5,
+            "dist_mm_median": 6.96,
+            "dist_mm_p25": 6.75,
+            "dist_mm_p75": 8.07,
+            "orient_dist": {
+              "tangential": 0.8,
+              "radial_pin_facing_ic": 0.2
+            }
+          },
+          "xtal_load_cap": {
+            "count": 2,
+            "dist_mm_median": 8.7,
+            "dist_mm_p25": 7.47,
+            "dist_mm_p75": 8.7,
+            "orient_dist": {
+              "radial_pin_facing_ic": 0.5,
+              "radial_pin_away_ic": 0.5
+            }
+          }
+        }
+      }
+    },
+    {
+      "rank": 4,
+      "score": 0.869,
+      "gnn_emb_cos": 0.8534,
+      "role_hist_cos": 0.898,
+      "template_id": "opamp_adc_frontend_0501",
+      "family": "opamp_adc_frontend",
+      "ic": {
+        "value": "ADA4510-02",
+        "pin_count": 8,
+        "pkg_mm": [
+          6.9,
+          4.9
+        ]
+      },
+      "source_repo": "drmcnelson/Laboratory-Instrumentation-Amplifier-with-16bit-1MSPS-ADC",
+      "license": "CC-BY-4.0",
+      "role_counts": {
+        "hf_decoupling": 6,
+        "bulk_decoupling": 4,
+        "diff_pair_leg": 2,
+        "diff_bridge_cap": 2,
+        "pull_bias_series": 5
+      },
+      "placement_stats": {
+        "total_owned_passives": 19,
+        "same_layer_ratio": 1.0,
+        "hf_first_in_rc_chain_hits": 0,
+        "rc_chain_members": 0,
+        "symmetric_pair_members": 2,
+        "per_role_placement": {
+          "bulk_decoupling": {
+            "count": 4,
+            "dist_mm_median": 7.31,
+            "dist_mm_p25": 3.53,
+            "dist_mm_p75": 13.26,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "diff_bridge_cap": {
+            "count": 2,
+            "dist_mm_median": 3.58,
+            "dist_mm_p25": 3.53,
+            "dist_mm_p75": 3.58,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "diff_pair_leg": {
+            "count": 2,
+            "dist_mm_median": 10.83,
+            "dist_mm_p25": 9.56,
+            "dist_mm_p75": 10.83,
+            "orient_dist": {
+              "radial_pin_facing_ic": 0.5,
+              "tangential": 0.5
+            }
+          },
+          "hf_decoupling": {
+            "count": 6,
+            "dist_mm_median": 10.18,
+            "dist_mm_p25": 2.08,
+            "dist_mm_p75": 11.25,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "pull_bias_series": {
+            "count": 5,
+            "dist_mm_median": 2.4,
+            "dist_mm_p25": 2.18,
+            "dist_mm_p75": 3.36,
+            "orient_dist": {
+              "tangential": 0.6,
+              "radial_pin_away_ic": 0.2,
+              "radial_pin_facing_ic": 0.2
+            }
+          }
+        }
+      }
+    },
+    {
+      "rank": 5,
+      "score": 0.8687,
+      "gnn_emb_cos": 0.8599,
+      "role_hist_cos": 0.885,
+      "template_id": "opamp_adc_frontend_0460",
+      "family": "opamp_adc_frontend",
+      "ic": {
+        "value": "MCP6001T-I/LT",
+        "pin_count": 5,
+        "pkg_mm": [
+          2.55,
+          2.2
+        ]
+      },
+      "source_repo": "olin-electric-motorsports/oem-monorepo",
+      "license": "MIT",
+      "role_counts": {
+        "hf_decoupling": 1,
+        "bulk_decoupling": 1,
+        "rc_lc_filter_feed": 1,
+        "pull_bias_series": 2
+      },
+      "placement_stats": {
+        "total_owned_passives": 5,
+        "same_layer_ratio": 1.0,
+        "hf_first_in_rc_chain_hits": 0,
+        "rc_chain_members": 2,
+        "symmetric_pair_members": 0,
+        "per_role_placement": {
+          "bulk_decoupling": {
+            "count": 1,
+            "dist_mm_median": 5.97,
+            "dist_mm_p25": 5.97,
+            "dist_mm_p75": 5.97,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "hf_decoupling": {
+            "count": 1,
+            "dist_mm_median": 3.7,
+            "dist_mm_p25": 3.7,
+            "dist_mm_p75": 3.7,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "pull_bias_series": {
+            "count": 2,
+            "dist_mm_median": 4.28,
+            "dist_mm_p25": 1.83,
+            "dist_mm_p75": 4.28,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          },
+          "rc_lc_filter_feed": {
+            "count": 1,
+            "dist_mm_median": 4.08,
+            "dist_mm_p25": 4.08,
+            "dist_mm_p75": 4.08,
+            "orient_dist": {
+              "tangential": 1.0
+            }
+          }
+        }
+      }
+    }
+  ]
+}

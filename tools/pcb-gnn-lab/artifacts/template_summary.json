@@ -1,0 +1,361 @@
+{
+  "total_templates": 526,
+  "jsonl_bytes": 1384199,
+  "index_npz_bytes": 127479,
+  "total_mb": 1.442,
+  "under_3mb": true,
+  "family_stats": {
+    "audio_codec": {
+      "num_templates": 46,
+      "unique_repos": 26,
+      "role_priors": {
+        "bulk_decoupling": {
+          "samples": 83,
+          "median_dist_mm": 3.83,
+          "radial_inward_pct": 34.9,
+          "radial_outward_pct": 7.2,
+          "tangential_pct": 57.8
+        },
+        "diff_bridge_cap": {
+          "samples": 29,
+          "median_dist_mm": 2.24,
+          "radial_inward_pct": 3.4,
+          "radial_outward_pct": 3.4,
+          "tangential_pct": 93.1
+        },
+        "diff_pair_leg": {
+          "samples": 76,
+          "median_dist_mm": 3.19,
+          "radial_inward_pct": 68.4,
+          "radial_outward_pct": 7.9,
+          "tangential_pct": 23.7
+        },
+        "esd_protection": {
+          "samples": 17,
+          "median_dist_mm": 8.11,
+          "radial_inward_pct": 47.1,
+          "radial_outward_pct": 5.9,
+          "tangential_pct": 47.1
+        },
+        "hf_decoupling": {
+          "samples": 125,
+          "median_dist_mm": 2.17,
+          "radial_inward_pct": 37.6,
+          "radial_outward_pct": 18.4,
+          "tangential_pct": 44.0
+        },
+        "other": {
+          "samples": 151,
+          "median_dist_mm": 5.3,
+          "radial_inward_pct": 28.5,
+          "radial_outward_pct": 18.5,
+          "tangential_pct": 53.0
+        },
+        "pull_bias_series": {
+          "samples": 180,
+          "median_dist_mm": 5.5,
+          "radial_inward_pct": 30.0,
+          "radial_outward_pct": 13.9,
+          "tangential_pct": 56.1
+        },
+        "rc_lc_filter_feed": {
+          "samples": 50,
+          "median_dist_mm": 4.25,
+          "radial_inward_pct": 30.0,
+          "radial_outward_pct": 10.0,
+          "tangential_pct": 60.0
+        }
+      }
+    },
+    "mcu_xtal_decoupling": {
+      "num_templates": 120,
+      "unique_repos": 84,
+      "role_priors": {
+        "bulk_decoupling": {
+          "samples": 142,
+          "median_dist_mm": 3.04,
+          "radial_inward_pct": 38.7,
+          "radial_outward_pct": 1.4,
+          "tangential_pct": 59.9
+        },
+        "dcdc_power_loop": {
+          "samples": 7,
+          "median_dist_mm": 4.51,
+          "radial_inward_pct": 28.6,
+          "radial_outward_pct": 14.3,
+          "tangential_pct": 57.1
+        },
+        "diff_bridge_cap": {
+          "samples": 1,
+          "median_dist_mm": 5.37,
+          "radial_inward_pct": 100.0,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 0.0
+        },
+        "diff_pair_leg": {
+          "samples": 84,
+          "median_dist_mm": 3.37,
+          "radial_inward_pct": 83.3,
+          "radial_outward_pct": 2.4,
+          "tangential_pct": 14.3
+        },
+        "esd_protection": {
+          "samples": 22,
+          "median_dist_mm": 12.05,
+          "radial_inward_pct": 45.5,
+          "radial_outward_pct": 9.1,
+          "tangential_pct": 45.5
+        },
+        "hf_decoupling": {
+          "samples": 520,
+          "median_dist_mm": 2.65,
+          "radial_inward_pct": 41.2,
+          "radial_outward_pct": 5.6,
+          "tangential_pct": 53.3
+        },
+        "other": {
+          "samples": 299,
+          "median_dist_mm": 5.68,
+          "radial_inward_pct": 26.8,
+          "radial_outward_pct": 10.4,
+          "tangential_pct": 62.9
+        },
+        "pull_bias_series": {
+          "samples": 488,
+          "median_dist_mm": 5.35,
+          "radial_inward_pct": 44.9,
+          "radial_outward_pct": 12.1,
+          "tangential_pct": 43.0
+        },
+        "rc_lc_filter_feed": {
+          "samples": 43,
+          "median_dist_mm": 4.92,
+          "radial_inward_pct": 34.9,
+          "radial_outward_pct": 4.7,
+          "tangential_pct": 60.5
+        },
+        "xtal_load_cap": {
+          "samples": 206,
+          "median_dist_mm": 6.21,
+          "radial_inward_pct": 38.3,
+          "radial_outward_pct": 20.4,
+          "tangential_pct": 41.3
+        }
+      }
+    },
+    "dcdc_buck_boost": {
+      "num_templates": 120,
+      "unique_repos": 70,
+      "role_priors": {
+        "bulk_decoupling": {
+          "samples": 245,
+          "median_dist_mm": 3.3,
+          "radial_inward_pct": 11.4,
+          "radial_outward_pct": 15.1,
+          "tangential_pct": 73.5
+        },
+        "dcdc_power_loop": {
+          "samples": 501,
+          "median_dist_mm": 3.39,
+          "radial_inward_pct": 10.0,
+          "radial_outward_pct": 7.2,
+          "tangential_pct": 77.8
+        },
+        "diff_bridge_cap": {
+          "samples": 17,
+          "median_dist_mm": 2.1,
+          "radial_inward_pct": 58.8,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 41.2
+        },
+        "diff_pair_leg": {
+          "samples": 10,
+          "median_dist_mm": 4.14,
+          "radial_inward_pct": 20.0,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 80.0
+        },
+        "esd_protection": {
+          "samples": 10,
+          "median_dist_mm": 7.65,
+          "radial_inward_pct": 20.0,
+          "radial_outward_pct": 40.0,
+          "tangential_pct": 40.0
+        },
+        "hf_decoupling": {
+          "samples": 85,
+          "median_dist_mm": 2.25,
+          "radial_inward_pct": 14.1,
+          "radial_outward_pct": 9.4,
+          "tangential_pct": 76.5
+        },
+        "other": {
+          "samples": 182,
+          "median_dist_mm": 3.2,
+          "radial_inward_pct": 23.1,
+          "radial_outward_pct": 9.3,
+          "tangential_pct": 67.6
+        },
+        "pull_bias_series": {
+          "samples": 212,
+          "median_dist_mm": 3.74,
+          "radial_inward_pct": 27.4,
+          "radial_outward_pct": 9.0,
+          "tangential_pct": 63.7
+        },
+        "rc_lc_filter_feed": {
+          "samples": 14,
+          "median_dist_mm": 4.94,
+          "radial_inward_pct": 7.1,
+          "radial_outward_pct": 14.3,
+          "tangential_pct": 78.6
+        },
+        "xtal_load_cap": {
+          "samples": 6,
+          "median_dist_mm": 8.14,
+          "radial_inward_pct": 0.0,
+          "radial_outward_pct": 16.7,
+          "tangential_pct": 83.3
+        }
+      }
+    },
+    "usb_esd_interface": {
+      "num_templates": 120,
+      "unique_repos": 66,
+      "role_priors": {
+        "bulk_decoupling": {
+          "samples": 87,
+          "median_dist_mm": 3.46,
+          "radial_inward_pct": 21.8,
+          "radial_outward_pct": 5.7,
+          "tangential_pct": 72.4
+        },
+        "dcdc_power_loop": {
+          "samples": 1,
+          "median_dist_mm": 1.97,
+          "radial_inward_pct": 0.0,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 100.0
+        },
+        "diff_bridge_cap": {
+          "samples": 16,
+          "median_dist_mm": 3.04,
+          "radial_inward_pct": 0.0,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 100.0
+        },
+        "diff_pair_leg": {
+          "samples": 54,
+          "median_dist_mm": 3.79,
+          "radial_inward_pct": 57.4,
+          "radial_outward_pct": 7.4,
+          "tangential_pct": 35.2
+        },
+        "esd_protection": {
+          "samples": 114,
+          "median_dist_mm": 5.83,
+          "radial_inward_pct": 12.3,
+          "radial_outward_pct": 10.5,
+          "tangential_pct": 77.2
+        },
+        "hf_decoupling": {
+          "samples": 133,
+          "median_dist_mm": 2.25,
+          "radial_inward_pct": 25.6,
+          "radial_outward_pct": 12.0,
+          "tangential_pct": 62.4
+        },
+        "other": {
+          "samples": 125,
+          "median_dist_mm": 4.98,
+          "radial_inward_pct": 21.6,
+          "radial_outward_pct": 10.4,
+          "tangential_pct": 67.2
+        },
+        "pull_bias_series": {
+          "samples": 271,
+          "median_dist_mm": 4.36,
+          "radial_inward_pct": 27.7,
+          "radial_outward_pct": 13.3,
+          "tangential_pct": 59.0
+        },
+        "rc_lc_filter_feed": {
+          "samples": 14,
+          "median_dist_mm": 3.07,
+          "radial_inward_pct": 28.6,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 71.4
+        },
+        "xtal_load_cap": {
+          "samples": 19,
+          "median_dist_mm": 6.33,
+          "radial_inward_pct": 21.1,
+          "radial_outward_pct": 10.5,
+          "tangential_pct": 68.4
+        }
+      }
+    },
+    "opamp_adc_frontend": {
+      "num_templates": 120,
+      "unique_repos": 49,
+      "role_priors": {
+        "bulk_decoupling": {
+          "samples": 82,
+          "median_dist_mm": 4.74,
+          "radial_inward_pct": 30.5,
+          "radial_outward_pct": 15.9,
+          "tangential_pct": 53.7
+        },
+        "diff_bridge_cap": {
+          "samples": 126,
+          "median_dist_mm": 3.92,
+          "radial_inward_pct": 36.5,
+          "radial_outward_pct": 7.1,
+          "tangential_pct": 56.3
+        },
+        "diff_pair_leg": {
+          "samples": 60,
+          "median_dist_mm": 8.83,
+          "radial_inward_pct": 61.7,
+          "radial_outward_pct": 10.0,
+          "tangential_pct": 28.3
+        },
+        "esd_protection": {
+          "samples": 8,
+          "median_dist_mm": 17.23,
+          "radial_inward_pct": 12.5,
+          "radial_outward_pct": 0.0,
+          "tangential_pct": 87.5
+        },
+        "hf_decoupling": {
+          "samples": 200,
+          "median_dist_mm": 3.45,
+          "radial_inward_pct": 28.5,
+          "radial_outward_pct": 6.5,
+          "tangential_pct": 65.0
+        },
+        "other": {
+          "samples": 180,
+          "median_dist_mm": 6.12,
+          "radial_inward_pct": 40.6,
+          "radial_outward_pct": 10.6,
+          "tangential_pct": 48.9
+        },
+        "pull_bias_series": {
+          "samples": 656,
+          "median_dist_mm": 5.52,
+          "radial_inward_pct": 39.6,
+          "radial_outward_pct": 15.2,
+          "tangential_pct": 45.1
+        },
+        "rc_lc_filter_feed": {
+          "samples": 54,
+          "median_dist_mm": 3.59,
+          "radial_inward_pct": 24.1,
+          "radial_outward_pct": 7.4,
+          "tangential_pct": 68.5
+        }
+      }
+    }
+  }
+}
