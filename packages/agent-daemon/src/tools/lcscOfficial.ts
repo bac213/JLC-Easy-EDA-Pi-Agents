@@ -64,6 +64,8 @@ export interface LcscOfficialPart {
   stock: number;
   /** 最低阶梯参考单价（可选，来自 productPriceList / minPrice） */
   unitPrice?: number;
+  /** 立创/嘉立创 SMT 库等级（来自 productRecord.smtLabel，如 SMT基础库 / SMT优选库 / SMT扩展库） */
+  libraryType?: 'basic' | 'preferred' | 'extended';
   brand: string;
   attrs: LcscOfficialAttr[];
   datasheetUrl: string;
@@ -283,6 +285,15 @@ function extractUnitPrice(
   return undefined;
 }
 
+function extractLibraryType(record: Record<string, unknown> | null): 'basic' | 'preferred' | 'extended' | undefined {
+  const raw = pickString(record, 'smtLabel', 'libraryType').toLowerCase();
+  if (!raw) return undefined;
+  if (raw.includes('基础') || raw === 'base' || raw === 'basic') return 'basic';
+  if (raw.includes('优选') || raw.includes('prefer')) return 'preferred';
+  if (raw.includes('扩展') || raw === 'expand' || raw === 'extended') return 'extended';
+  return undefined;
+}
+
 function buildPart(
   lcscId: string,
   itemId: number,
@@ -301,6 +312,7 @@ function buildPart(
   const stockRaw = record?.stockNumber;
   const stock = typeof stockRaw === 'number' ? stockRaw : Number(stockRaw);
   const unitPrice = extractUnitPrice(webData, record);
+  const libraryType = extractLibraryType(record);
 
   return {
     lcscId,
@@ -315,6 +327,7 @@ function buildPart(
     featureBullets,
     stock: Number.isFinite(stock) ? stock : 0,
     ...(unitPrice !== undefined ? { unitPrice } : {}),
+    ...(libraryType !== undefined ? { libraryType } : {}),
     brand: pickString(brand, 'brandName', 'brandNameEn'),
     attrs: extractAttrs(webData),
     datasheetUrl: buildDatasheetUrl(webData),

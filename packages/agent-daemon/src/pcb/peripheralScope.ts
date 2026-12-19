@@ -1,8 +1,176 @@
 import { bomLabel, clear, contains, GAP, requireState, type Body, type Pin, type Scene, type VerifiedDecoupling } from './scene.js';
-
+import type { BoundsNm } from './padBounds.js';
+import { isValidRegionBox, normalizeRef, type ModuleWorkOrder } from './macroWorkOrder.js';
 import { common, ground, signalPaths, type SignalPath, type SignalIndex } from './signalPaths.js';
 import type { SignalRole, PairGroup } from './signalGroups.js';
 export { common };
+
+export function workOrderRegionBoundsNm(workOrder: ModuleWorkOrder): BoundsNm {
+  requireState(isValidRegionBox(workOrder.regionBox), `工单 ${workOrder.moduleId} 的 regionBox 无效`);
+  return {
+    minXNm: Math.round(workOrder.regionBox.minXMm * 1e6),
+    minYNm: Math.round(workOrder.regionBox.minYMm * 1e6),
+    maxXNm: Math.round(workOrder.regionBox.maxXMm * 1e6),
+    maxYNm: Math.round(workOrder.regionBox.maxYMm * 1e6),
+  };
+}
+
+export interface PassiveArrayScopeResult {
+  workOrder: ModuleWorkOrder;
+  regionBoundsNm: BoundsNm;
+  activeParts: Body[];
+  movableParts: Body[];
+  fixedParts: Body[];
+  dnpParts: Body[];
+  externalObstacleParts: Body[];
+  partById: Map<string, Body>;
+  activeRefSet: Set<string>;
+  dnpRefSet: Set<string>;
+  fixedRefSet: Set<string>;
+}
+
+/**
+ * Dedicated 2B passive_array / hybrid_bank work-order scope resolver (P1-08).
+ * Allows empty editor selection, multi-IC switch spines (e.g. U9/U10), inductors/toroids,
+ * and passives strictly within `workOrder.refs`, keeping all out-of-order and fixed parts as obstacles.
+ */
+export function passiveArrayScope(
+  scene: Scene,
+  workOrder: ModuleWorkOrder,
+  extraFixedRefs?: ReadonlyArray<string>,
+): PassiveArrayScopeResult {
+  requireState(
+    workOrder && (workOrder.archetype === 'passive_array' || workOrder.archetype === 'hybrid_bank'),
+    '阵列作用域仅适用于 passive_array / hybrid_bank 工单',
+  );
+  const regionBoundsNm = workOrderRegionBoundsNm(workOrder);
+  requireState(
+    contains(scene.board, regionBoundsNm),
+    `阵列工单 ${workOrder.moduleId} 的 regionBox 越出画布板框`,
+  );
+
+  const dnpRefSet = new Set((workOrder.dnpRefs ?? []).map(normalizeRef).filter(Boolean));
+  const activeRefSet = new Set<string>();
+  for (const r of workOrder.refs ?? []) {
+    const nr = normalizeRef(r);
+    if (!nr) continue;
+    requireState(!activeRefSet.has(nr), `阵列工单 ${workOrder.moduleId} 存在重复位号 ${r}`);
+    requireState(!dnpRefSet.has(nr), `阵列工单 ${workOrder.moduleId} 位号 ${r} 同时出现在 refs 与 dnpRefs`);
+    activeRefSet.add(nr);
+  }
+  requireState(activeRefSet.size > 0, `阵列工单 ${workOrder.moduleId} 的 refs 白名单为空`);
+
+  const extraFixedSet = new Set((extraFixedRefs ?? []).map(normalizeRef).filter(Boolean));
+  const refCounts = new Map<string, number>();
+  for (const part of scene.parts) {
+    const nr = normalizeRef(part.ref);
+    refCounts.set(nr, (refCounts.get(nr) ?? 0) + 1);
+  }
+  for (const nr of activeRefSet) {
+    requireState((refCounts.get(nr) ?? 0) <= 1, `画布中阵列工单位号 ${nr} 重复，拒绝执行`);
+  }
+
+  const activeParts: Body[] = [];
+  const movableParts: Body[] = [];
+  const fixedParts: Body[] = [];
+  const dnpParts: Body[] = [];
+  const externalObstacleParts: Body[] = [];
+  const partById = new Map<string, Body>();
+  const fixedRefSet = new Set<string>();
+  const foundActive = new Set<string>();
+
+  for (const part of scene.parts) {
+    partById.set(part.id, part);
+    const nr = normalizeRef(part.ref);
+    if (dnpRefSet.has(nr) || (activeRefSet.has(nr) && part.addIntoBom === false)) {
+      if (activeRefSet.has(nr) && part.addIntoBom === false) {
+        throw new Error(`阵列工单 ${workOrder.moduleId} 的活动位号 ${part.ref} 在画布中为 DNP (addIntoBom=false)`);
+      }
+      dnpParts.push(part);
+      continue;
+    }
+    if (activeRefSet.has(nr)) {
+      foundActive.add(nr);
+      activeParts.push(part);
+      if (part.fixed || extraFixedSet.has(nr)) {
+        fixedParts.push(part);
+        fixedRefSet.add(nr);
+      } else {
+        movableParts.push(part);
+      }
+    } else {
+      externalObstacleParts.push(part);
+    }
+  }
+
+  const missing = [...activeRefSet].filter((nr) => !foundActive.has(nr));
+  requireState(
+    missing.length === 0,
+    `阵列工单 ${workOrder.moduleId} 缺少画布器件: ${missing.join(', ')}`,
+  );
+
+  return {
+    workOrder,
+    regionBoundsNm,
+    activeParts,
+    movableParts,
+    fixedParts,
+    dnpParts,
+    externalObstacleParts,
+    partById,
+    activeRefSet,
+    dnpRefSet,
+    fixedRefSet,
+  };
+}
+
+/**
+ * Scope a Scene's selection strictly to an `ic_star` / `power_loop` work order's active refs
+ * while keeping EVERY out-of-order part in `scene.parts` as a solid obstacle (P1-06).
+ */
+export function scopeSceneToWorkOrder(scene: Scene, workOrder: ModuleWorkOrder): {
+  scopedScene: Scene;
+  regionBoundsNm: BoundsNm;
+  activeRefSet: Set<string>;
+  dnpRefSet: Set<string>;
+} {
+  const regionBoundsNm = workOrderRegionBoundsNm(workOrder);
+  requireState(
+    contains(scene.board, regionBoundsNm),
+    `工单 ${workOrder.moduleId} 的 regionBox 越出画布板框`,
+  );
+  const dnpRefSet = new Set((workOrder.dnpRefs ?? []).map(normalizeRef).filter(Boolean));
+  const activeRefSet = new Set<string>();
+  for (const r of workOrder.refs ?? []) {
+    const nr = normalizeRef(r);
+    if (!nr) continue;
+    requireState(!dnpRefSet.has(nr), `工单 ${workOrder.moduleId} 位号 ${r} 同时出现在 refs 与 dnpRefs`);
+    activeRefSet.add(nr);
+  }
+  requireState(activeRefSet.size > 0, `工单 ${workOrder.moduleId} 的 refs 白名单为空`);
+
+  const activeBodies = scene.parts.filter(
+    (p) => activeRefSet.has(normalizeRef(p.ref)) && !dnpRefSet.has(normalizeRef(p.ref)) && p.addIntoBom !== false,
+  );
+  requireState(activeBodies.length > 0, `工单 ${workOrder.moduleId} 在画布中未找到任何活动器件`);
+
+  // Restrict selection strictly to active parts belonging to this work order (never allowing out-of-order refs!)
+  const activeIdSet = new Set(activeBodies.map((b) => b.id));
+  const filteredSelected = scene.selected.filter((id) => activeIdSet.has(id));
+  const selected = filteredSelected.length >= 2 || (filteredSelected.length === 1 && activeBodies.length === 1)
+    ? filteredSelected
+    : activeBodies.map((b) => b.id).sort();
+
+  return {
+    scopedScene: {
+      ...scene,
+      selected,
+    },
+    regionBoundsNm,
+    activeRefSet,
+    dnpRefSet,
+  };
+}
 const passive = (c: Body) => /^[RC]\d+$/i.test(c.ref) && c.pins.length === 2;
 export type Link = {
   role?: SignalRole;

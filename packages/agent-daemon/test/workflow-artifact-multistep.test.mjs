@@ -193,6 +193,59 @@ test('selection finalize rejects invalid staged circuit.yaml and allows replace 
   }
 });
 
+test('selection staging is idempotent when a retry carries no new chunk', async () => {
+  const dir = await makeProjectDir();
+  try {
+    const staged = await submitModuleArtifact(dir, {
+      task_id: 'T1-power',
+      role: 'selection',
+      finalize: false,
+      write_mode: 'replace',
+      design_md: '# staged design',
+    });
+    assert.equal(staged.ok, true);
+    assert.equal(staged.finalized, false);
+
+    const retry = await submitModuleArtifact(dir, {
+      task_id: 'T1-power',
+      role: 'selection',
+      finalize: false,
+      summary: 'checkpoint retry without a new chunk',
+    });
+    assert.equal(retry.ok, true);
+    assert.equal(retry.finalized, false);
+    assert.deepEqual(retry.updated_files, []);
+    assert.match(retry.note ?? '', /保留已有暂存文件/);
+
+    const plan = await fs.readFile(path.join(dir, '.eda-agent', 'plan.yaml'), 'utf8');
+    assert.match(plan, /status: pending/);
+    const design = await fs.readFile(
+      path.join(dir, '.eda-agent', 'modules', 'T1-power', 'design.md'),
+      'utf8',
+    );
+    assert.equal(design, '# staged design\n');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('selection staging still rejects an empty first write', async () => {
+  const dir = await makeProjectDir();
+  try {
+    const empty = await submitModuleArtifact(dir, {
+      task_id: 'T1-power',
+      role: 'selection',
+      finalize: false,
+    });
+    assert.equal(empty.ok, false);
+    assert.equal(empty.finalized, false);
+    assert.match(empty.error ?? '', /circuit_yaml/);
+    assert.match(empty.error ?? '', /design_md/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('audit role supports multi-step replace + append before finalizing and archiving', async () => {
   const dir = await makeProjectDir();
   try {
@@ -228,7 +281,10 @@ test('audit role supports multi-step replace + append before finalizing and arch
     assert.match(report, /Part 1/);
     assert.match(report, /Part 2/);
     const auditsAfter = await fs.readdir(path.join(dir, '.eda-agent', 'audits'));
-    assert.equal(auditsAfter.length, 1);
+    const mdArchives = auditsAfter.filter((f) => f.endsWith('.md'));
+    const ragPacks = auditsAfter.filter((f) => f.endsWith('.rag-pack.json'));
+    assert.equal(mdArchives.length, 1);
+    assert.equal(ragPacks.length, 1);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

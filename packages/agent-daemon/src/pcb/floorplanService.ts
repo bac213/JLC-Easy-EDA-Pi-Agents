@@ -13,6 +13,39 @@ import {
 } from '@eda-pi/protocol';
 import { classifyNetHeuristic } from './briefStore.js';
 import { listPcbModuleDigests } from './localStageService.js';
+import {
+  buildMacroInputsFromScene,
+  legalizeMacroModuleBoxes,
+  runMacroFloorplanAdvisorDetailed,
+  verifyMacroModuleBoxesFeasibility,
+  type MacroAdvisorFailureKind,
+  type MacroFloorplanAdvice,
+  type MacroFloorplanAdvisorOptions,
+  type MacroModuleDraftBox,
+} from './macroFloorplanAdvisor.js';
+import {
+  isGroundNet,
+  isPowerRailNet,
+  normalizeRef,
+  reconcileBriefVsPcb,
+  round3,
+  validateWorkOrderPartition,
+  type BoardRefInfo,
+  type BoundaryEdge,
+  type BoundaryPortSpec,
+  type BriefModuleInput,
+  type BriefReconcileReport,
+  type LayoutGuidelineRef,
+  type LocalSubArchetype,
+  type ModuleSubUnitSpec,
+  type ModuleWorkOrder,
+  type PartitionValidationOptions,
+  type PcbNetInput,
+  type PcbPartInput,
+  type ReconcileOptions,
+  type WorkOrderPartitionReport,
+  type WorkOrderSignalClass,
+} from './macroWorkOrder.js';
 import type { Scene } from './scene.js';
 import { ground } from './signalPaths.js';
 
@@ -238,7 +271,7 @@ export function computeTopologyMatrix(
         .filter(
           (m) =>
             modsSet.has(m.id) &&
-            /power|psu|buck|ldo|reg|pmic|usb|in|电源/i.test(
+            /(?:^|[\s_\-/])(?:power|psu|buck|ldo|vreg|reg|pmic|dcdc|usb|pwr_in|vin|vbus|batt|charger)(?:$|[\s_\-/])|电源|供电/i.test(
               `${m.id} ${m.name} ${m.role ?? ''} ${m.isolation_note ?? ''}`,
             ),
         )
@@ -538,9 +571,15 @@ export function previewFloorplanPlacement(
       y: (info.box.min_y + info.box.max_y) / 2,
     });
   }
+  // Aggregate multi-anchor modules by geometric centroid so order never overwrites earlier anchors
+  const anchorAccum = new Map<string, { sumX: number; sumY: number; count: number }>();
   for (let i = 0; i < fp.anchors.length; i++) {
     const a = fp.anchors[i];
-    modCenter.set(a.module_id, { x: a.x_mm, y: a.y_mm });
+    const acc = anchorAccum.get(a.module_id) ?? { sumX: 0, sumY: 0, count: 0 };
+    acc.sumX += a.x_mm;
+    acc.sumY += a.y_mm;
+    acc.count += 1;
+    anchorAccum.set(a.module_id, acc);
     if (
       a.x_mm < board_mm.min_x + 0.5 ||
       a.x_mm > board_mm.max_x - 0.5 ||
@@ -574,6 +613,9 @@ export function previewFloorplanPlacement(
         });
       }
     }
+  }
+  for (const [modId, acc] of anchorAccum) {
+    modCenter.set(modId, { x: acc.sumX / acc.count, y: acc.sumY / acc.count });
   }
 
   // Evaluate proposed macro crossings & weighted Manhattan distance
@@ -1028,4 +1070,763 @@ export function previewInterModuleTrunks(args: {
     trunks,
     ...(summaryPath ? { summary_path: summaryPath } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// V4 Macro Floorplan Advisor + Top-Down Module Work-Order Reconciliation
+// ---------------------------------------------------------------------------
+
+export interface MacroFloorplanModuleSpecOverride {
+  archetype?: LocalSubArchetype;
+  boundaryPorts?: BoundaryPortSpec[];
+  subUnits?: ModuleSubUnitSpec[];
+  layoutGuidelines?: LayoutGuidelineRef[];
+  rfKeepout?: boolean;
+  isolationDomain?: string;
+  powerDomains?: string[];
+  notes?: string;
+}
+
+export type FloorplanBaselineVerificationStatus =
+  | 'verified'
+  | 'unverified_no_brief'
+  | 'failed';
+
+export interface MacroFloorplanDraftResult {
+  usedMacroNeural: boolean;
+  advisorStatus: 'ok' | MacroAdvisorFailureKind;
+  advisorReason?: string;
+  feasible: boolean;
+  feasibilityIssues: string[];
+  lockable: boolean;
+  baselineStatus: FloorplanBaselineVerificationStatus;
+  macroAdvice: MacroFloorplanAdvice | null;
+  workOrders: ModuleWorkOrder[];
+  partitionReport: WorkOrderPartitionReport;
+  briefReconcile: BriefReconcileReport | null;
+}
+
+function sceneToPcbParts(scene: Scene): PcbPartInput[] {
+  return scene.parts.map((p) => ({
+    ref: p.ref,
+    footprint: p.name ?? '',
+    name: p.name ?? '',
+    dnp: p.addIntoBom === false,
+    addIntoBom: p.addIntoBom,
+    widthMm: Math.max(0.4, (p.bounds.maxXNm - p.bounds.minXNm) / 1e6),
+    heightMm: Math.max(0.4, (p.bounds.maxYNm - p.bounds.minYNm) / 1e6),
+    pins: p.pins.map((pin) => ({ number: pin.number, net: pin.net })),
+  }));
+}
+
+function sceneToPcbNets(scene: Scene): PcbNetInput[] {
+  const byNet = new Map<string, { refs: Set<string>; pins: string[] }>();
+  for (const part of scene.parts) {
+    for (const pin of part.pins) {
+      const net = pin.net?.trim();
+      if (!net) continue;
+      let rec = byNet.get(net);
+      if (!rec) {
+        rec = { refs: new Set<string>(), pins: [] };
+        byNet.set(net, rec);
+      }
+      rec.refs.add(part.ref);
+      rec.pins.push(`${part.ref}.${pin.number}`);
+    }
+  }
+  return Array.from(byNet.entries()).map(([name, rec]) => ({
+    name,
+    refs: Array.from(rec.refs),
+    pins: rec.pins,
+  }));
+}
+
+function sceneToBoardRefs(scene: Scene): BoardRefInfo[] {
+  return scene.parts.map((p) => {
+    const wMm = Math.max(0.4, (p.bounds.maxXNm - p.bounds.minXNm) / 1e6);
+    const hMm = Math.max(0.4, (p.bounds.maxYNm - p.bounds.minYNm) / 1e6);
+    const isToroid =
+      /^L\d*/i.test(p.ref) &&
+      (/(?:toroid|t\d+-\d+|ft\d+-\d+)/i.test(p.name ?? '') || Math.max(wMm, hMm) >= 6.0);
+    return {
+      ref: p.ref,
+      widthMm: wMm,
+      heightMm: hMm,
+      dnp: p.addIntoBom === false,
+      footprint: p.name,
+      ...(isToroid ? { isToroid: true } : {}),
+    };
+  });
+}
+
+function briefToReconcileModules(brief: PcbBrief): BriefModuleInput[] {
+  const activeByMod = new Map<string, Set<string>>();
+  const dnpByMod = new Map<string, Set<string>>();
+  const refToMod = new Map<string, string>();
+  const partsByMod = new Map<string, NonNullable<BriefModuleInput['parts']>>();
+
+  for (const m of brief.modules) {
+    const s = new Set(m.anchor_refs.map(normalizeRef));
+    activeByMod.set(m.id, s);
+    dnpByMod.set(m.id, new Set<string>());
+    partsByMod.set(m.id, []);
+    for (const r of s) refToMod.set(r, m.id);
+  }
+  for (const p of brief.decoupling_and_peripherals ?? []) {
+    const targetMod = refToMod.get(normalizeRef(p.target_ic));
+    if (!targetMod) continue;
+    const nr = normalizeRef(p.ref);
+    if (p.dnp === true) {
+      dnpByMod.get(targetMod)?.add(nr);
+    } else {
+      activeByMod.get(targetMod)?.add(nr);
+    }
+    const pList = partsByMod.get(targetMod);
+    if (pList) {
+      pList.push({
+        ref: p.ref,
+        ...(p.value ? { expectedValue: p.value } : {}),
+        ...(p.dnp !== undefined ? { dnp: p.dnp } : {}),
+        ...(p.net ? { expectedNets: [p.net, ...(p.return_net ? [p.return_net] : [])] } : {}),
+        role: p.role,
+      });
+    }
+  }
+
+  const netsByMod = new Map<string, Set<string>>();
+  for (const bn of brief.nets ?? []) {
+    for (const mid of bn.module_ids ?? []) {
+      const s = netsByMod.get(mid) ?? new Set<string>();
+      s.add(bn.name);
+      netsByMod.set(mid, s);
+    }
+  }
+
+  return brief.modules.map((m) => ({
+    moduleId: m.id,
+    name: m.name,
+    refs: Array.from(activeByMod.get(m.id) ?? []),
+    dnpRefs: Array.from(dnpByMod.get(m.id) ?? []),
+    ...(partsByMod.get(m.id)?.length ? { parts: partsByMod.get(m.id) } : {}),
+    ...(netsByMod.get(m.id)?.size ? { expectedNets: Array.from(netsByMod.get(m.id)!) } : {}),
+    ...(m.power_domains?.length ? { powerDomains: m.power_domains.slice() } : {}),
+    ...(m.isolation_note ? { isolationDomain: m.isolation_note } : {}),
+  }));
+}
+
+function inferModuleArchetype(
+  moduleId: string,
+  label: string,
+  activeRefs: string[],
+  partByNormRef: Map<string, Scene['parts'][number]>,
+  briefMod?: PcbBrief['modules'][number],
+): LocalSubArchetype {
+  const hint = `${moduleId} ${label} ${briefMod?.role ?? ''} ${briefMod?.summary ?? ''}`.toLowerCase();
+  if (/(hybrid|bpf|lpf|filter_?bank|rf_?switch|mux_?bank|array_?bank)/i.test(hint)) {
+    const icCount = activeRefs.filter((r) => /^(U|IC|SW)\d*/i.test(r)).length;
+    const passiveCount = activeRefs.filter((r) => /^(L|C|R|FB)\d*/i.test(r)).length;
+    if (icCount >= 2 && passiveCount >= 2) return 'hybrid_bank';
+    if (passiveCount >= 2) return 'passive_array';
+  }
+  if (/(power|psu|buck|boost|dcdc|dc-dc|ldo|reg|pmic|charger|vrm)/i.test(hint)) {
+    return 'power_loop';
+  }
+  if (/(passive_?array|filter|toroid|attenuator|ladder|matching|bank)/i.test(hint)) {
+    const icCount = activeRefs.filter((r) => /^(U|IC|SW)\d*/i.test(r)).length;
+    return icCount >= 2 ? 'hybrid_bank' : 'passive_array';
+  }
+
+  let icCount = 0;
+  let inductorCount = 0;
+  let toroidCount = 0;
+  let passiveCount = 0;
+  for (const r of activeRefs) {
+    const p = partByNormRef.get(normalizeRef(r));
+    if (!p) continue;
+    const nr = normalizeRef(p.ref);
+    if (/^(U|IC|SW)\d*/.test(nr)) icCount += 1;
+    else if (/^L\d*/.test(nr)) {
+      inductorCount += 1;
+      passiveCount += 1;
+      const w = (p.bounds.maxXNm - p.bounds.minXNm) / 1e6;
+      const h = (p.bounds.maxYNm - p.bounds.minYNm) / 1e6;
+      if (/(?:toroid|t\d+-\d+|ft\d+-\d+)/i.test(p.name ?? '') || Math.max(w, h) >= 6.0) {
+        toroidCount += 1;
+      }
+    } else if (/^[RC]\d*|^FB\d*/.test(nr)) {
+      passiveCount += 1;
+    }
+  }
+  if (icCount >= 2 && (toroidCount >= 2 || inductorCount >= 2)) return 'hybrid_bank';
+  if (icCount === 0 && passiveCount >= 2) return 'passive_array';
+  if (inductorCount >= 1 && icCount >= 1) {
+    const hasPowerRail = activeRefs.some((r) =>
+      partByNormRef.get(normalizeRef(r))?.pins.some((pin) => isPowerRailNet(pin.net)),
+    );
+    if (hasPowerRail && /(sw|lx|ph|vout|buck|boost|pmic|reg)/i.test(activeRefs.map((r) => partByNormRef.get(normalizeRef(r))?.name ?? '').join(' '))) {
+      return 'power_loop';
+    }
+  }
+  return 'ic_star';
+}
+
+function inferBoundaryEdge(
+  fromBox: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number },
+  targetX: number,
+  targetY: number,
+): BoundaryEdge {
+  const cx = 0.5 * (fromBox.minXMm + fromBox.maxXMm);
+  const cy = 0.5 * (fromBox.minYMm + fromBox.maxYMm);
+  const dx = targetX - cx;
+  const dy = targetY - cy;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 'E' : 'W';
+  return dy >= 0 ? 'N' : 'S';
+}
+
+function deriveSubUnits(
+  archetype: LocalSubArchetype,
+  activeRefs: string[],
+  partByNormRef: Map<string, Scene['parts'][number]>,
+): ModuleSubUnitSpec[] {
+  if (archetype !== 'hybrid_bank') return [];
+  const spineRefs: string[] = [];
+  const bankRefs: string[] = [];
+  for (const r of activeRefs) {
+    const nr = normalizeRef(r);
+    const p = partByNormRef.get(nr);
+    if (/^(U|IC|SW)\d*/.test(nr) || (p && p.pins.length >= 6)) spineRefs.push(r);
+    else bankRefs.push(r);
+  }
+  const units: ModuleSubUnitSpec[] = [];
+  if (spineRefs.length > 0) {
+    units.push({
+      unitId: 'switch_spine',
+      name: '开关/控制主干',
+      archetype: 'ic_star',
+      role: 'switch_spine',
+      refs: spineRefs,
+      anchorRefs: spineRefs,
+    });
+  }
+  if (bankRefs.length > 0) {
+    units.push({
+      unitId: 'filter_bank',
+      name: '无源阵列/滤波通道',
+      archetype: 'passive_array',
+      role: 'filter_bank',
+      refs: bankRefs,
+    });
+  }
+  return units;
+}
+
+function deriveBoundaryPortsForDraft(
+  modId: string,
+  box: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number },
+  activeRefs: string[],
+  refToMod: Map<string, string>,
+  boxByMod: Map<string, { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number }>,
+  boardOutline: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number },
+  partByNormRef: Map<string, Scene['parts'][number]>,
+  brief: PcbBrief | null | undefined,
+): BoundaryPortSpec[] {
+  const briefNetByUpper = new Map<string, PcbBrief['nets'][number]>();
+  for (const bn of brief?.nets ?? []) briefNetByUpper.set(bn.name.trim().toUpperCase(), bn);
+
+  // Collect all nets touching active refs in this module + peer modules connected to each net
+  const modNetPeerMods = new Map<string, Set<string>>();
+  const modNetOriginalName = new Map<string, string>();
+  const activeSet = new Set(activeRefs.map(normalizeRef));
+
+  for (const r of activeRefs) {
+    const p = partByNormRef.get(normalizeRef(r));
+    if (!p) continue;
+    for (const pin of p.pins) {
+      const net = pin.net?.trim();
+      if (!net || isGroundNet(net)) continue;
+      const upper = net.toUpperCase();
+      if (!modNetOriginalName.has(upper)) modNetOriginalName.set(upper, net);
+      if (!modNetPeerMods.has(upper)) modNetPeerMods.set(upper, new Set<string>());
+    }
+  }
+
+  for (const part of partByNormRef.values()) {
+    const nr = normalizeRef(part.ref);
+    if (activeSet.has(nr)) continue;
+    const peerMod = refToMod.get(nr);
+    if (!peerMod || peerMod === modId) continue;
+    for (const pin of part.pins) {
+      const net = pin.net?.trim();
+      if (!net) continue;
+      const peers = modNetPeerMods.get(net.toUpperCase());
+      if (peers) peers.add(peerMod);
+    }
+  }
+
+  const ports: BoundaryPortSpec[] = [];
+  for (const [upper, peers] of modNetPeerMods.entries()) {
+    const netName = modNetOriginalName.get(upper)!;
+    const briefNet = briefNetByUpper.get(upper);
+    const isInterModule = peers.size > 0;
+    const isDeclaredExternal = Boolean(briefNet && (briefNet.module_ids.includes(modId) || briefNet.priority !== 'normal'));
+    if (!isInterModule && !isDeclaredExternal) continue;
+
+    let edge: BoundaryEdge;
+    if (peers.size > 0) {
+      let sx = 0, sy = 0, cnt = 0;
+      for (const peerId of peers) {
+        const pb = boxByMod.get(peerId);
+        if (pb) {
+          sx += 0.5 * (pb.minXMm + pb.maxXMm);
+          sy += 0.5 * (pb.minYMm + pb.maxYMm);
+          cnt += 1;
+        }
+      }
+      edge = cnt > 0 ? inferBoundaryEdge(box, sx / cnt, sy / cnt) : 'E';
+    } else {
+      // Nearest board edge
+      const dW = Math.abs(box.minXMm - boardOutline.minXMm);
+      const dE = Math.abs(boardOutline.maxXMm - box.maxXMm);
+      const dS = Math.abs(box.minYMm - boardOutline.minYMm);
+      const dN = Math.abs(boardOutline.maxYMm - box.maxYMm);
+      const m = Math.min(dW, dE, dS, dN);
+      edge = m === dN ? 'N' : m === dS ? 'S' : m === dE ? 'E' : 'W';
+    }
+
+    let direction: BoundaryPortSpec['direction'] = 'bi';
+    if (briefNet?.source_pin) {
+      const srcRef = normalizeRef(briefNet.source_pin.split('.')[0] ?? '');
+      if (activeSet.has(srcRef)) direction = 'out';
+      else if (briefNet.sink_pins.some((sp) => activeSet.has(normalizeRef(sp.split('.')[0] ?? '')))) {
+        direction = 'in';
+      }
+    }
+
+    const sigClass: WorkOrderSignalClass =
+      briefNet?.signal_class ??
+      (isPowerRailNet(netName)
+        ? 'power_rail'
+        : /^(?:ant|rf|bpf|lpf|tx_?rf|rx_?rf)/i.test(netName)
+          ? 'rf'
+          : classifyNetHeuristic(netName).signal_class);
+
+    ports.push({
+      net: netName,
+      edge,
+      direction,
+      signalClass: sigClass,
+      ...(briefNet?.route_note ? { note: briefNet.route_note } : {}),
+    });
+  }
+
+  ports.sort((a, b) => a.net.localeCompare(b.net));
+  return ports;
+}
+
+function deriveLayoutGuidelinesForModule(
+  modId: string,
+  brief: PcbBrief | null | undefined,
+  override?: MacroFloorplanModuleSpecOverride,
+  globalGuidelines?: LayoutGuidelineRef[],
+): LayoutGuidelineRef[] {
+  const out: LayoutGuidelineRef[] = [];
+  const seen = new Set<string>();
+  const add = (g: LayoutGuidelineRef) => {
+    const key = `${g.lessonId}:${g.ruleSummary}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ ...g });
+  };
+  for (const g of globalGuidelines ?? []) add(g);
+  for (const g of override?.layoutGuidelines ?? []) add(g);
+
+  const briefMod = brief?.modules.find((m) => m.id === modId);
+  if (briefMod?.isolation_note) {
+    add({
+      lessonId: `brief-isolation-${modId}`,
+      ruleSummary: briefMod.isolation_note,
+      severity: 'must',
+      stage: 'floorplan',
+    });
+  }
+  for (const bn of brief?.nets ?? []) {
+    if (bn.route_note && bn.module_ids.includes(modId)) {
+      add({
+        lessonId: `brief-net-${bn.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+        ruleSummary: `${bn.name}: ${bn.route_note}`,
+        severity: bn.priority === 'critical' ? 'must' : 'caution',
+        stage: 'layout',
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Generate a V4 P1 macro floorplan draft using optional `Macro` (`BoardFlow-HG v2.1`) neural priors,
+ * preserving moduleMap/brief grouping, archetypes, boundaryPorts, subUnits, and layoutGuidelines,
+ * running final geometry feasibility checks on EVERY branch (including fallback), and passing REAL
+ * PCB footprints & netlist into `reconcileBriefVsPcb` + `validateWorkOrderPartition` (P0-06 / P1-13).
+ */
+export async function buildMacroFloorplanDraft(
+  scene: Scene,
+  brief?: PcbBrief | null,
+  opts: MacroFloorplanAdvisorOptions & {
+    partitionOptions?: PartitionValidationOptions;
+    reconcileOptions?: ReconcileOptions;
+    moduleSpecs?: Record<string, MacroFloorplanModuleSpecOverride>;
+    layoutGuidelines?: LayoutGuidelineRef[];
+  } = {},
+): Promise<MacroFloorplanDraftResult> {
+  const boardOutline = {
+    minXMm: scene.board.minXNm / 1e6,
+    minYMm: scene.board.minYNm / 1e6,
+    maxXMm: scene.board.maxXNm / 1e6,
+    maxYMm: scene.board.maxYNm / 1e6,
+  };
+  const margin = Math.max(0.0, opts.edgeMarginMm ?? 0.8);
+  const minGap = Math.max(0.0, opts.minModuleGapMm ?? 0.8);
+
+  const advisorRes = await runMacroFloorplanAdvisorDetailed(scene, { ...opts, brief });
+  const macroAdvice = advisorRes.ok ? advisorRes.advice : null;
+  const dnpSet = new Set(scene.parts.filter((p) => p.addIntoBom === false).map((p) => normalizeRef(p.ref)));
+  const partByNormRef = new Map(scene.parts.map((p) => [normalizeRef(p.ref), p]));
+  const briefModById = new Map((brief?.modules ?? []).map((m) => [m.id, m]));
+
+  // Build draft module boxes either from Macro ONNX advice OR fallback preserving moduleMap -> brief -> topology grouping!
+  let draftModules: MacroModuleDraftBox[] = [];
+  let feasible = true;
+  const feasibilityIssues: string[] = [];
+
+  if (macroAdvice && macroAdvice.modules.length > 0) {
+    draftModules = macroAdvice.modules;
+  } else {
+    if (!advisorRes.ok && advisorRes.status === 'geometry_infeasible') {
+      feasible = false;
+      feasibilityIssues.push(advisorRes.reason);
+    }
+
+    // Fallback grouping priority: explicit moduleMap -> brief -> training topology grouping -> single board_core
+    const groupRefsMap = new Map<string, { label: string; refs: string[] }>();
+    const addToGroup = (id: string, label: string, ref: string) => {
+      let g = groupRefsMap.get(id);
+      if (!g) {
+        g = { label, refs: [] };
+        groupRefsMap.set(id, g);
+      }
+      if (!g.refs.some((r) => normalizeRef(r) === normalizeRef(ref))) {
+        g.refs.push(ref);
+      }
+    };
+
+    const refAssigned = new Map<string, string>();
+    if (brief?.modules.length) {
+      for (const bm of briefToReconcileModules(brief)) {
+        for (const r of [...bm.refs, ...(bm.dnpRefs ?? [])]) {
+          refAssigned.set(normalizeRef(r), bm.moduleId);
+        }
+      }
+    }
+    if (opts.moduleMap) {
+      for (const [r, modId] of Object.entries(opts.moduleMap)) {
+        refAssigned.set(normalizeRef(r), modId);
+      }
+    }
+
+    // If neither moduleMap nor brief covers all parts, use training-aligned topology grouping from buildMacroInputsFromScene
+    const builtForTopo = buildMacroInputsFromScene(scene, { ...opts, brief });
+    const topoModByRef = new Map<string, { id: string; label: string }>();
+    if (builtForTopo) {
+      for (let i = 0; i < builtForTopo.meta.V; i++) {
+        const ref = builtForTopo.meta.refs[i];
+        const modId = builtForTopo.meta.moduleIds[builtForTopo.meta.moduleIndexByComp[i]];
+        topoModByRef.set(normalizeRef(ref), {
+          id: modId,
+          label: builtForTopo.meta.moduleLabels[modId] ?? modId,
+        });
+      }
+    }
+
+    for (const part of scene.parts) {
+      const nr = normalizeRef(part.ref);
+      const explicitMod = refAssigned.get(nr);
+      if (explicitMod) {
+        const label = briefModById.get(explicitMod)?.name ?? explicitMod;
+        addToGroup(explicitMod, label, part.ref);
+      } else {
+        const topo = topoModByRef.get(nr);
+        if (topo) {
+          addToGroup(topo.id, topo.label, part.ref);
+        } else {
+          addToGroup('board_core', '主功能区', part.ref);
+        }
+      }
+    }
+
+    const density = Math.max(1.2, opts.densityFactor ?? 1.9);
+    const fixedPointsByModule = new Map<string, Array<{ ref: string; xMm: number; yMm: number }>>();
+    const minPartDimsByModule = new Map<string, { minDim: number; maxDim: number }>();
+    const extraLocked = new Set((opts.lockedRefs ?? []).map(normalizeRef));
+
+    const rawFallbackDrafts: MacroModuleDraftBox[] = [];
+    for (const [modId, g] of groupRefsMap.entries()) {
+      const activePartsInMod = g.refs
+        .filter((r) => !dnpSet.has(normalizeRef(r)))
+        .map((r) => partByNormRef.get(normalizeRef(r)))
+        .filter((p): p is Scene['parts'][number] => Boolean(p));
+      if (activePartsInMod.length === 0) continue;
+
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      let sumX = 0, sumY = 0, sumArea = 0, maxW = 0, maxH = 0;
+      for (const p of activePartsInMod) {
+        const w = Math.max(0.4, (p.bounds.maxXNm - p.bounds.minXNm) / 1e6);
+        const h = Math.max(0.4, (p.bounds.maxYNm - p.bounds.minYNm) / 1e6);
+        const px = p.xNm / 1e6;
+        const py = p.yNm / 1e6;
+        sumX += px;
+        sumY += py;
+        sumArea += w * h;
+        maxW = Math.max(maxW, w);
+        maxH = Math.max(maxH, h);
+        minX = Math.min(minX, p.bounds.minXNm / 1e6);
+        minY = Math.min(minY, p.bounds.minYNm / 1e6);
+        maxX = Math.max(maxX, p.bounds.maxXNm / 1e6);
+        maxY = Math.max(maxY, p.bounds.maxYNm / 1e6);
+
+        const prevReq = minPartDimsByModule.get(modId);
+        minPartDimsByModule.set(modId, {
+          minDim: Math.max(prevReq?.minDim ?? 0, Math.min(w, h)),
+          maxDim: Math.max(prevReq?.maxDim ?? 0, Math.max(w, h)),
+        });
+        if (p.fixed || extraLocked.has(normalizeRef(p.ref))) {
+          const fl = fixedPointsByModule.get(modId) ?? [];
+          fl.push({ ref: p.ref, xMm: round3(px), yMm: round3(py) });
+          fixedPointsByModule.set(modId, fl);
+        }
+      }
+
+      const cx = sumX / activePartsInMod.length;
+      const cy = sumY / activePartsInMod.length;
+      const spanW = Math.max(maxW + 1.0, maxX - minX + 1.5);
+      const spanH = Math.max(maxH + 1.0, maxY - minY + 1.5);
+      const targetArea = Math.max(4.0, sumArea * density);
+      const ratio = Math.max(0.45, Math.min(2.2, spanW / Math.max(0.5, spanH)));
+      const boxW = Math.max(spanW, Math.sqrt(targetArea * ratio));
+      const boxH = Math.max(spanH, Math.sqrt(targetArea / ratio));
+      rawFallbackDrafts.push({
+        moduleId: modId,
+        label: g.label,
+        refs: g.refs.slice(),
+        centroidXMm: round3(cx),
+        centroidYMm: round3(cy),
+        regionBox: {
+          minXMm: round3(cx - boxW * 0.5),
+          minYMm: round3(cy - boxH * 0.5),
+          maxXMm: round3(cx + boxW * 0.5),
+          maxYMm: round3(cy + boxH * 0.5),
+        },
+        estimatedAreaMm2: round3(sumArea),
+        allocatedAreaMm2: round3(boxW * boxH),
+      });
+    }
+
+    draftModules = legalizeMacroModuleBoxes(rawFallbackDrafts, boardOutline, {
+      edgeMarginMm: margin,
+      minModuleGapMm: minGap,
+      fixedPointsByModule,
+      minPartDimsByModule,
+    });
+
+    const fallbackCheck = verifyMacroModuleBoxesFeasibility(draftModules, boardOutline, {
+      edgeMarginMm: margin,
+      minModuleGapMm: minGap,
+      fixedPointsByModule,
+      minPartDimsByModule,
+    });
+    if (!fallbackCheck.feasible) {
+      feasible = false;
+      feasibilityIssues.push(...fallbackCheck.reasons);
+    }
+  }
+
+  // Attach any board DNP parts whose module wasn't included in active Macro output
+  const assignedDnp = new Set<string>();
+  const refToModFinal = new Map<string, string>();
+  const boxByModFinal = new Map<string, { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number }>();
+  for (const m of draftModules) {
+    boxByModFinal.set(m.moduleId, m.regionBox);
+    for (const r of m.refs) {
+      const nr = normalizeRef(r);
+      refToModFinal.set(nr, m.moduleId);
+      if (dnpSet.has(nr)) assignedDnp.add(nr);
+    }
+  }
+  const extraDnpByMod = new Map<string, string[]>();
+  const addExtraDnp = (modId: string, ref: string, nr: string) => {
+    if (assignedDnp.has(nr) || !boxByModFinal.has(modId)) return;
+    assignedDnp.add(nr);
+    let arr = extraDnpByMod.get(modId);
+    if (!arr) {
+      arr = [];
+      extraDnpByMod.set(modId, arr);
+    }
+    arr.push(ref);
+  };
+  if (opts.moduleMap) {
+    for (const [r, modId] of Object.entries(opts.moduleMap)) {
+      const nr = normalizeRef(r);
+      if (dnpSet.has(nr)) addExtraDnp(modId, partByNormRef.get(nr)?.ref ?? r, nr);
+    }
+  }
+  if (brief?.modules?.length) {
+    for (const bm of briefToReconcileModules(brief)) {
+      for (const r of [...bm.refs, ...(bm.dnpRefs ?? [])]) {
+        const nr = normalizeRef(r);
+        if (dnpSet.has(nr)) addExtraDnp(bm.moduleId, partByNormRef.get(nr)?.ref ?? r, nr);
+      }
+    }
+  }
+
+  const workOrders: ModuleWorkOrder[] = draftModules.map((m) => {
+    const activeRefs = m.refs.filter((r) => !dnpSet.has(normalizeRef(r)));
+    const dnpRefs = [
+      ...m.refs.filter((r) => dnpSet.has(normalizeRef(r))),
+      ...(extraDnpByMod.get(m.moduleId) ?? []),
+    ];
+    const override = opts.moduleSpecs?.[m.moduleId];
+    const briefMod = briefModById.get(m.moduleId);
+
+    const archetype =
+      override?.archetype ??
+      inferModuleArchetype(m.moduleId, m.label, activeRefs, partByNormRef, briefMod);
+    const boundaryPorts =
+      override?.boundaryPorts ??
+      deriveBoundaryPortsForDraft(
+        m.moduleId,
+        m.regionBox,
+        activeRefs,
+        refToModFinal,
+        boxByModFinal,
+        boardOutline,
+        partByNormRef,
+        brief,
+      );
+    const subUnits =
+      override?.subUnits ?? deriveSubUnits(archetype, activeRefs, partByNormRef);
+    const layoutGuidelines = deriveLayoutGuidelinesForModule(
+      m.moduleId,
+      brief,
+      override,
+      opts.layoutGuidelines,
+    );
+    const powerDomains =
+      override?.powerDomains ??
+      (briefMod?.power_domains?.length ? briefMod.power_domains.slice() : undefined);
+    const isolationDomain = override?.isolationDomain ?? briefMod?.isolation_note;
+    const rfKeepout =
+      override?.rfKeepout ??
+      (archetype === 'hybrid_bank' || /(rf|bpf|lpf|ant)/i.test(`${m.moduleId} ${m.label}`)
+        ? true
+        : undefined);
+
+    return {
+      moduleId: m.moduleId,
+      name: m.label,
+      archetype,
+      refs: activeRefs,
+      dnpRefs,
+      regionBox: m.regionBox,
+      boundaryPorts,
+      subUnits,
+      layoutGuidelines,
+      ...(rfKeepout !== undefined ? { rfKeepout } : {}),
+      ...(isolationDomain ? { isolationDomain } : {}),
+      ...(powerDomains ? { powerDomains } : {}),
+      ...(override?.notes ? { notes: override.notes } : {}),
+    };
+  });
+
+  // Pass REAL PCB parts & REAL PCB nets into both partition validation and brief reconciliation (P0-06)!
+  const pcbParts = sceneToPcbParts(scene);
+  const pcbNets = sceneToPcbNets(scene);
+
+  const partitionReport = validateWorkOrderPartition(
+    workOrders,
+    sceneToBoardRefs(scene),
+    boardOutline,
+    {
+      ...opts.partitionOptions,
+      pcbParts: opts.partitionOptions?.pcbParts ?? pcbParts,
+      pcbNets: opts.partitionOptions?.pcbNets ?? pcbNets,
+    },
+  );
+  if (!partitionReport.valid) {
+    feasible = false;
+  }
+
+  const hasValidBrief = Boolean(brief && brief.modules.length > 0);
+  const briefReconcile = hasValidBrief
+    ? reconcileBriefVsPcb(briefToReconcileModules(brief!), pcbParts, pcbNets, opts.reconcileOptions)
+    : null;
+
+  const baselineStatus: FloorplanBaselineVerificationStatus = !hasValidBrief
+    ? 'unverified_no_brief'
+    : briefReconcile!.readyForFloorplan
+      ? 'verified'
+      : 'failed';
+
+  // V2-P0-03: Unverified (no brief) or failed reconcile MUST NEVER be lockable!
+  const lockable =
+    baselineStatus === 'verified' &&
+    feasible &&
+    partitionReport.valid &&
+    Boolean(briefReconcile?.readyForFloorplan);
+
+  return {
+    usedMacroNeural: Boolean(macroAdvice),
+    advisorStatus: advisorRes.status,
+    ...(advisorRes.ok ? {} : { advisorReason: advisorRes.reason }),
+    feasible,
+    feasibilityIssues,
+    lockable,
+    baselineStatus,
+    macroAdvice,
+    workOrders,
+    partitionReport,
+    briefReconcile,
+  };
+}
+
+/**
+ * Direct V4 P1 gate helper: validates explicit `ModuleWorkOrder[]` against board refs/outline
+ * and optionally runs 1-second `reconcileBriefVsPcb` with real PCB netlist.
+ */
+export function evaluateFloorplanWorkOrders(args: {
+  workOrders: ModuleWorkOrder[];
+  boardRefs: BoardRefInfo[];
+  boardOutline: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number };
+  partitionOptions?: PartitionValidationOptions;
+  briefModules?: BriefModuleInput[];
+  pcbParts?: PcbPartInput[];
+  pcbNets?: PcbNetInput[];
+  reconcileOptions?: ReconcileOptions;
+}): {
+  partitionReport: WorkOrderPartitionReport;
+  briefReconcile: BriefReconcileReport | null;
+} {
+  const partitionReport = validateWorkOrderPartition(
+    args.workOrders,
+    args.boardRefs,
+    args.boardOutline,
+    {
+      ...args.partitionOptions,
+      ...(args.pcbNets && !args.partitionOptions?.pcbNets ? { pcbNets: args.pcbNets } : {}),
+      ...(args.pcbParts && !args.partitionOptions?.pcbParts ? { pcbParts: args.pcbParts } : {}),
+    },
+  );
+  const briefReconcile =
+    args.briefModules && args.pcbParts
+      ? reconcileBriefVsPcb(args.briefModules, args.pcbParts, args.pcbNets ?? [], args.reconcileOptions)
+      : null;
+  return { partitionReport, briefReconcile };
 }

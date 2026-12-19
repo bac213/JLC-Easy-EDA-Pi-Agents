@@ -106,6 +106,42 @@ export const MEMORY_ONNX_DEVICES: readonly MemoryOnnxDevice[] = [
 ];
 export const MEMORY_TRUST_LEVELS: readonly MemoryTrustLevel[] = ['candidate', 'verified', 'pinned'];
 
+export type NeuralExecutionDevice = 'auto' | 'cuda' | 'directml' | 'cpu';
+export const NEURAL_EXECUTION_DEVICES: readonly NeuralExecutionDevice[] = [
+  'auto',
+  'cuda',
+  'directml',
+  'cpu',
+];
+export const KNOWN_NEURAL_MODEL_IDS = [
+  'draft',
+  'draft_judge',
+  'macro',
+  'micro_fast',
+  'micro_turbo',
+  'micro_judge_balanced',
+  'micro_judge_copper',
+] as const;
+
+export interface NeuralModelsConfig {
+  enabled: boolean;
+  device: NeuralExecutionDevice;
+  vramWarnGb: number;
+  vramHardLimitGb: number;
+  idleUnloadSec: number;
+  pythonBin?: string;
+  models: Record<string, boolean>;
+}
+
+export const DEFAULT_NEURAL_CONFIG: NeuralModelsConfig = {
+  enabled: true,
+  device: 'auto',
+  vramWarnGb: 12,
+  vramHardLimitGb: 13.5,
+  idleUnloadSec: 60,
+  models: {},
+};
+
 export interface ToolsConfig {
   search: {
     provider: WebSearchPreferredProvider;
@@ -129,6 +165,7 @@ export interface ToolsConfig {
     autoFallbackScanned: boolean;
   };
   memory: PartsMemoryConfig;
+  neural?: NeuralModelsConfig;
 }
 
 export const DEFAULT_TOOLS_CONFIG: ToolsConfig = {
@@ -148,6 +185,7 @@ export const DEFAULT_TOOLS_CONFIG: ToolsConfig = {
     autoFallbackScanned: true,
   },
   memory: DEFAULT_PARTS_MEMORY_CONFIG,
+  neural: DEFAULT_NEURAL_CONFIG,
 };
 
 const VALID_SEARCH_PROVIDERS = new Set<WebSearchPreferredProvider>([
@@ -271,10 +309,11 @@ export function sanitizeToolsConfig(raw: unknown): ToolsConfig {
         typeof oRec.autoFallbackScanned === 'boolean' ? oRec.autoFallbackScanned : true,
     },
     memory: sanitizePartsMemoryConfig(rec.memory),
+    neural: sanitizeNeuralConfig(rec.neural),
   };
 }
 
-let cachedConfig: { path: string; mtimeMs: number; value: ToolsConfig } | null = null;
+let cachedConfig: { path: string; mtimeMs: number; size: number; value: ToolsConfig } | null = null;
 
 export function clearToolsConfigCache(): void {
   cachedConfig = null;
@@ -288,12 +327,17 @@ export function readToolsConfig(): ToolsConfig {
       return sanitizeToolsConfig({});
     }
     const stat = fs.statSync(cfgPath);
-    if (cachedConfig && cachedConfig.path === cfgPath && cachedConfig.mtimeMs === stat.mtimeMs) {
+    if (
+      cachedConfig &&
+      cachedConfig.path === cfgPath &&
+      cachedConfig.mtimeMs === stat.mtimeMs &&
+      cachedConfig.size === stat.size
+    ) {
       return cachedConfig.value;
     }
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     const value = sanitizeToolsConfig(parsed);
-    cachedConfig = { path: cfgPath, mtimeMs: stat.mtimeMs, value };
+    cachedConfig = { path: cfgPath, mtimeMs: stat.mtimeMs, size: stat.size, value };
     return value;
   } catch {
     return sanitizeToolsConfig({});
@@ -357,7 +401,14 @@ export function writeToolsConfig(next: ToolsConfig): ToolsConfig {
   } catch {
     existingRaw = {};
   }
-  const sanitized = sanitizeToolsConfig(next);
+  const nextRec = asObjectRecord(next);
+  const mergedInput: Record<string, unknown> = { ...existingRaw };
+  for (const [k, v] of Object.entries(nextRec)) {
+    if (v !== undefined) {
+      mergedInput[k] = v;
+    }
+  }
+  const sanitized = sanitizeToolsConfig(mergedInput);
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   fs.writeFileSync(
     cfgPath,
@@ -613,6 +664,79 @@ function clampIntWithDefault(value: unknown, fallback: number, min: number, max:
   if (rounded < min) return min;
   if (rounded > max) return max;
   return rounded;
+}
+function clampFloatWithDefault(value: unknown, fallback: number, min: number, max: number): number {
+  const num =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  if (num < min) return min;
+  if (num > max) return max;
+  return Math.round(num * 100) / 100;
+}
+const VALID_NEURAL_MODEL_IDS = new Set<string>(KNOWN_NEURAL_MODEL_IDS);
+export function sanitizeNeuralConfig(raw: unknown): NeuralModelsConfig {
+  const rec = asObjectRecord(raw);
+  const rawDev = trimOpt(rec.device)?.toLowerCase();
+  const normalizedDev = rawDev === 'dml' ? 'directml' : rawDev;
+  const device: NeuralExecutionDevice =
+    normalizedDev === 'auto' ||
+    normalizedDev === 'cuda' ||
+    normalizedDev === 'directml' ||
+    normalizedDev === 'cpu'
+      ? normalizedDev
+      : DEFAULT_NEURAL_CONFIG.device;
+  const vramWarnGb = clampFloatWithDefault(
+    rec.vramWarnGb,
+    DEFAULT_NEURAL_CONFIG.vramWarnGb,
+    2,
+    64,
+  );
+  const hardMin = Math.max(vramWarnGb, 2);
+  const hardFallback = Math.max(DEFAULT_NEURAL_CONFIG.vramHardLimitGb, hardMin);
+  const vramHardLimitGb = clampFloatWithDefault(rec.vramHardLimitGb, hardFallback, hardMin, 64);
+  const idleUnloadSec = clampIntWithDefault(
+    rec.idleUnloadSec,
+    DEFAULT_NEURAL_CONFIG.idleUnloadSec,
+    10,
+    600,
+  );
+  const pythonBin = trimOpt(rec.pythonBin);
+  const rawModels = asObjectRecord(rec.models);
+  const models: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(rawModels)) {
+    const id = k.trim();
+    if (VALID_NEURAL_MODEL_IDS.has(id) && typeof v === 'boolean') {
+      models[id] = v;
+    }
+  }
+  return {
+    enabled: asBoolWithDefault(rec.enabled, DEFAULT_NEURAL_CONFIG.enabled),
+    device,
+    vramWarnGb,
+    vramHardLimitGb,
+    idleUnloadSec,
+    ...(pythonBin ? { pythonBin } : {}),
+    models,
+  };
+}
+export function readNeuralModelsConfig(piHome?: string): NeuralModelsConfig {
+  const explicitDir = trimOpt(piHome);
+  if (explicitDir) {
+    const cfgPath = path.join(explicitDir, 'tools-config.json');
+    try {
+      if (!fs.existsSync(cfgPath)) return sanitizeNeuralConfig({});
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as unknown;
+      const rec = asObjectRecord(parsed);
+      return sanitizeNeuralConfig(rec.neural);
+    } catch {
+      return sanitizeNeuralConfig({});
+    }
+  }
+  return sanitizeNeuralConfig(readToolsConfig().neural);
 }
 const VALID_MEMORY_EMBEDDING_PROVIDERS = new Set<string>(MEMORY_EMBEDDING_PROVIDERS);
 const VALID_MEMORY_RERANKER_PROVIDERS = new Set<string>(MEMORY_RERANKER_PROVIDERS);

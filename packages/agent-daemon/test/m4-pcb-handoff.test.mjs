@@ -424,3 +424,40 @@ test('verified pcb-brief decoupling unlocks 仅电源地 caps across shared high
   assert.equal(confirmed.count, 2);
   assert.equal(lastApplyArgs?.plan?.decoupling?.length, 2);
 });
+
+test('P0 regression: scanProjectForPcbHandoff flags zero-capacitor ICs via missing_decoupling_ics', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eda-pcb-zero-cap-'));
+  try {
+    const bareIcScene = {
+      target: { pcb: 'pcb-zero-cap-12345678' },
+      board: { minXNm: 0, minYNm: 0, maxXNm: 50_000_000, maxYNm: 40_000_000 },
+      parts: [
+        {
+          id: 'u1',
+          ref: 'U1',
+          name: 'STM32G431',
+          layer: 1,
+          xNm: 25_000_000,
+          yNm: 20_000_000,
+          rotation: 0,
+          bounds: { minXNm: 20_000_000, minYNm: 15_000_000, maxXNm: 30_000_000, maxYNm: 25_000_000 },
+          pins: [
+            { pin: '1', number: '1', net: '3V3', xNm: 20_000_000, yNm: 20_000_000, layer: 1 },
+            { pin: '2', number: '2', net: 'GND', xNm: 20_000_000, yNm: 19_000_000, layer: 1 },
+            { pin: '3', number: '3', net: 'A3V3', xNm: 20_000_000, yNm: 18_000_000, layer: 1 },
+            { pin: '4', number: '4', net: 'PA0', xNm: 30_000_000, yNm: 20_000_000, layer: 1 },
+            { pin: '5', number: '5', net: 'PA1', xNm: 30_000_000, yNm: 19_000_000, layer: 1 },
+            { pin: '6', number: '6', net: 'PA2', xNm: 30_000_000, yNm: 18_000_000, layer: 1 },
+          ],
+        },
+      ],
+    };
+    const scan = scanProjectForPcbHandoff(dir, bareIcScene);
+    assert.equal(scan.pcb?.decoupling_candidates.length, 0);
+    assert.equal(scan.pcb?.missing_decoupling_ics?.length, 1);
+    assert.equal(scan.pcb?.missing_decoupling_ics?.[0].ref, 'U1');
+    assert.deepEqual(scan.pcb?.missing_decoupling_ics?.[0].power_nets.sort(), ['3V3', 'A3V3']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

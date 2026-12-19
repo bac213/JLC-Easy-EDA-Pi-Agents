@@ -574,3 +574,84 @@ test('M4c confirmCombined binds copperDigest, writes placement + copper in one a
   assert.equal(batch5.kind, 'batch');
   assert.equal(batch5.edits.length, 5);
 });
+
+test('Wave-3 S4 实测 A & C live createPcbLayout: scope conservation, unified V2 guides, deep-clone isolation, and async guideRevision CAS', async () => {
+  const { buildGuideDeltaV2 } = await use('congestionRescue');
+  const scene = sample([
+    [3.7, 1.7, 2, 1, -1],
+    [3.7, -1.7, 2, 1, -1],
+  ]);
+  for (const p of scene.parts) p.addIntoBom ??= true;
+  const stamp = crypto.createHash('sha256').update('MOCK_S4_AC_V1').digest('hex');
+
+  let allowedNetsOverride = null;
+  let copperDelayMs = 0;
+  const run = createPcbLayout(
+    {
+      async callCliCommand(cmd, p) {
+        if (cmd === 'session.list') return [{ sessionId: 's1', status: 'alive', headless: false }];
+        if (p?.code?.includes('piLayout.copper')) {
+          if (copperDelayMs > 0) await new Promise((r) => setTimeout(r, copperDelayMs));
+          const ev = makeCopperEvidence(scene, stamp);
+          if (allowedNetsOverride !== null) ev.nets = allowedNetsOverride.slice();
+          return ev;
+        }
+        return { scene: structuredClone(scene), stamp };
+      },
+    },
+    (fn) => fn(),
+  );
+
+  // --- 实测 A: Scope conservation on live createPcbLayout + real Rust CLI ---
+  const p = await run({ action: 'preview', session: 's1', compare: true, discover: true });
+  const cAll = await run({ action: 'copper', ticket: p.ticket, choice: 'best' });
+  assert.equal(cAll.verifiedClean, true);
+  assert.equal(cAll.rescueGate.state, 'verified_clean');
+  assert.match(cAll.copperDigest, /^[0-9a-f]{64}$/);
+
+  // Narrow evidence.nets to only S0 -> S1 becomes unsupported -> verifiedClean MUST be false and rescueGate != verified_clean!
+  allowedNetsOverride = ['S0'];
+  const cOne = await run({ action: 'copper', ticket: p.ticket, choice: 'best' });
+  assert.equal(cOne.verifiedClean, false);
+  assert.notEqual(cOne.rescueGate.state, 'verified_clean');
+
+  // Empty evidence.nets -> 0 strokes -> verifiedClean MUST be false AND copperDigest MUST be null!
+  allowedNetsOverride = [];
+  const cNone = await run({ action: 'copper', ticket: p.ticket, choice: 'best' });
+  assert.equal(cNone.verifiedClean, false);
+  assert.notEqual(cNone.rescueGate.state, 'verified_clean');
+  assert.equal(cNone.copperDigest, null);
+  allowedNetsOverride = null;
+
+  // --- 实测 C: Legacy 65 hints + no-op V2 delta preserves all 64 hints & deep-clones return ---
+  const legacy65 = Array.from({ length: 65 }, (_, i) => ({
+    kind: 'via',
+    net: 'S0',
+    xNm: (i + 1) * 10_000,
+    yNm: 0,
+  }));
+  const afterLegacy = run.setTicketRouteHints(p.ticket, legacy65, 'append');
+  assert.equal(afterLegacy.length, 64);
+  const st0 = run.getTicketGuideState(p.ticket);
+  assert.equal(st0.guides.length, 64);
+  assert.equal(st0.revision, 1);
+
+  // Applying a no-op delta_v2 must keep all 64 routeHints intact (never wipe to 0!)
+  const noopDelta = buildGuideDeltaV2(st0, st0.guides);
+  const st1 = run.applyTicketGuideDeltaV2(p.ticket, noopDelta);
+  assert.equal(st1.guides.length, 64);
+  assert.equal(run.getTicketRouteHints(p.ticket).length, 64);
+
+  // Mutating nested pointNm on returned GuideStateV2 must NOT corrupt ticket internal state!
+  const origX = st1.guides[0].pointNm.xNm;
+  st1.guides[0].pointNm.xNm = 999_999_999;
+  assert.equal(run.getTicketGuideState(p.ticket).guides[0].pointNm.xNm, origX);
+
+  // Async guideRevision CAS: mutating routeHints mid-flight during `action: copper` MUST reject instead of issuing stale digest!
+  copperDelayMs = 40;
+  const inflightCopper = run({ action: 'copper', ticket: p.ticket, choice: 'best' });
+  setTimeout(() => {
+    run.setTicketRouteHints(p.ticket, [{ kind: 'via', net: 'S0', xNm: 123_000, yNm: 0 }], 'replace');
+  }, 15);
+  await assert.rejects(inflightCopper, /布线引导已变化|预览或布线引导已变化/);
+});

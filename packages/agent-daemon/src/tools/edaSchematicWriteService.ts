@@ -41,6 +41,13 @@ import {
   waitForSchematicDocsConsistent,
   waitForSchematicPageInTree,
 } from './edaInspectService.js';
+import {
+  planOrthogonalSlotsFromDraft,
+  runDraftAdvisor,
+  type DraftComponentInput,
+  type DraftLayoutPrior,
+  type DraftNetInput,
+} from './schNeuralAdvisor.js';
 export { ensureTargetSchematicPage };
 
 const LCSC_SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
@@ -595,6 +602,10 @@ export interface PlaceSchematicInput {
   target_page?: string;
   /** When true, resolves and returns sheet safe area + each component's symbol dimensions/pin sides WITHOUT modifying the canvas */
   preview_only?: boolean;
+  /** Optional toggle for `Draft` (SchLayoutGPS v3) neural layout prior (default: auto on preview_only & auto-layout; degrades silently when ORT is unavailable) */
+  use_draft_prior?: boolean;
+  /** Optional tentative net connections to enrich `Draft` block clustering, signal flow & wire-vs-label policy predictions */
+  draft_nets?: DraftNetInput[];
   components?: PlaceComponentInput[];
   region_box?: {
     x?: number;
@@ -787,6 +798,8 @@ export async function placeSchematicComponents(
       eda_device_uuid?: string;
       geometry?: CompactSymbolGeometrySummary;
     }> = [];
+    const draftInputs: DraftComponentInput[] = [];
+    const previewGeomMap = new Map<string, SymbolGeometry>();
 
     for (const spec of comps) {
       const ref = str(spec.ref);
@@ -800,12 +813,48 @@ export async function placeSchematicComponents(
       if (spec.sub_part && dev.symbolUuid) {
         geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
       }
+      const resolvedRef = ref || dev.name || dev.uuid;
       previews.push({
-        ref: ref || dev.name || dev.uuid,
+        ref: resolvedRef,
         ...(lcsc ? { lcsc } : {}),
         eda_device_uuid: dev.uuid,
         ...(geom ? { geometry: formatCompactSymbolSummary(geom) } : {}),
       });
+      if (geom) previewGeomMap.set(resolvedRef, geom);
+      draftInputs.push({
+        ref: resolvedRef,
+        value: spec.value ?? dev.name,
+        libId: dev.name,
+        geometry: geom,
+      });
+    }
+
+    // Optional `Draft` (SchLayoutGPS v3) layout prior — strictly advisory, silently skipped if ORT unavailable
+    let draftPriorPayload:
+      | (DraftLayoutPrior & {
+          suggested_slots: Array<{ ref: string; x: number; y: number; rotation: 0 | 90 | 180 | 270; block_id: number }>;
+        })
+      | undefined;
+    const wantDraftPreview =
+      input.use_draft_prior === true
+        ? draftInputs.length >= 1
+        : input.use_draft_prior !== false && draftInputs.length >= 2;
+    if (wantDraftPreview) {
+      try {
+        const prior = await runDraftAdvisor(draftInputs, input.draft_nets);
+        if (prior) {
+          const suggestedSlots = planOrthogonalSlotsFromDraft(
+            prior,
+            safeArea,
+            previewCtx.obstacles,
+            suggestedStart,
+            previewGeomMap,
+          );
+          draftPriorPayload = { ...prior, suggested_slots: suggestedSlots };
+        }
+      } catch {
+        // Graceful degradation: deterministic preview proceeds unaffected
+      }
     }
 
     return {
@@ -816,6 +865,7 @@ export async function placeSchematicComponents(
       suggested_start: suggestedStart,
       ...(occupancy ? { canvas_occupancy: occupancy } : {}),
       symbols: previews,
+      ...(draftPriorPayload ? { draft_prior: draftPriorPayload } : {}),
       ...(errors.length > 0 ? { errors } : {}),
       tip: '【快落笔、禁全局脑算】请直接从 suggested_start 起步，本轮只规划并摆放第 1 个微子块（2~5 颗）→ 立刻 eda_sch_connect 连线（服务端对夹缝电源/地脚会自动向上/向下 L 形避让）→ 再按返回的 canvas_occupancy 开下一子块。同侧被隔开的电源使能脚（如 LDO 的 CE）直接单独挂同名电源符即可，勿为省符号绕线或反复心算坐标！',
     };
@@ -850,12 +900,62 @@ export async function placeSchematicComponents(
     };
   }
 
+  // Optional `Draft` auto-layout guidance when caller omits explicit (x, y) & align (never bypasses collision/grid checks!)
+  let activeComps: PlaceComponentInput[] = comps;
+  let placementDraftPrior: DraftLayoutPrior | undefined;
+  const hasAutoPlacedComps = comps.some(
+    (c) => !c.align && !(typeof c.x === 'number' && typeof c.y === 'number'),
+  );
+  if (comps.length > 0 && (hasAutoPlacedComps || input.use_draft_prior === true) && input.use_draft_prior !== false) {
+    try {
+      const autoDraftInputs: DraftComponentInput[] = [];
+      const autoGeomMap = new Map<string, SymbolGeometry>();
+      for (const spec of comps) {
+        const ref = str(spec.ref) || '(未命名)';
+        const dev = lookupDevice(spec);
+        let geom = dev?.geometry;
+        if (dev && spec.sub_part && dev.symbolUuid) {
+          geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
+        }
+        if (geom) autoGeomMap.set(ref, geom);
+        autoDraftInputs.push({
+          ref,
+          value: spec.value ?? dev?.name,
+          libId: dev?.name,
+          geometry: geom,
+        });
+      }
+      const prior = await runDraftAdvisor(autoDraftInputs, input.draft_nets);
+      if (prior) {
+        placementDraftPrior = prior;
+        if (hasAutoPlacedComps) {
+          const startHint = computeSuggestedPreviewStart(preSafeArea, preOccupancy);
+          const slots = planOrthogonalSlotsFromDraft(prior, preSafeArea, preCtx.obstacles, startHint, autoGeomMap);
+          const slotByRef = new Map(slots.map((s) => [s.ref.toUpperCase(), s]));
+          activeComps = comps.map((spec) => {
+            if (spec.align || (typeof spec.x === 'number' && typeof spec.y === 'number')) return spec;
+            const slot = slotByRef.get(str(spec.ref).toUpperCase());
+            if (!slot) return spec;
+            return {
+              ...spec,
+              x: slot.x,
+              y: slot.y,
+              rotation: typeof spec.rotation === 'number' ? spec.rotation : slot.rotation,
+            };
+          });
+        }
+      }
+    } catch {
+      // Graceful degradation: fall back to original specs
+    }
+  }
+
   // Dry-run placement simulation in memory BEFORE mutating the canvas -> block severe overlaps & title-block invasions cleanly!
-  if (comps.length > 0) {
+  if (activeComps.length > 0) {
     const virtualPinMap = new Map<string, PinLocation>(preCtx.pinMap);
     const proposedObstacles: PlacedObstacle[] = [];
 
-    for (const spec of comps) {
+    for (const spec of activeComps) {
       const ref = str(spec.ref) || '(未命名)';
       const dev = lookupDevice(spec);
       if (!dev) continue;
@@ -968,7 +1068,7 @@ export async function placeSchematicComponents(
 
   // Identify which designators are referenced by `align.to` for in-batch chained pin readbacks
   const alignTargetRefs = new Set<string>();
-  for (const s of comps) {
+  for (const s of activeComps) {
     if (s.align?.to) {
       const parsed = parsePinRef(s.align.to);
       if (parsed) alignTargetRefs.add(parsed.designator);
@@ -983,7 +1083,7 @@ export async function placeSchematicComponents(
   const placedMetaMap = new Map<string, { x: number; y: number; rotation: number; mirror: boolean }>();
   const errors: string[] = [];
 
-  for (const spec of comps) {
+  for (const spec of activeComps) {
     const ref = str(spec.ref);
     const lcsc = spec.lcsc ? normalizeLcscId(spec.lcsc) : undefined;
     const rotation = normalizeRotation90(typeof spec.rotation === 'number' ? spec.rotation : 0);
@@ -1331,6 +1431,7 @@ export async function placeSchematicComponents(
     ...(regionDescId ? { region_description_id: regionDescId } : {}),
     ...(noteIds.length > 0 ? { note_ids: noteIds } : {}),
     ...(canvasOccupancy ? { canvas_occupancy: canvasOccupancy } : {}),
+    ...(placementDraftPrior ? { draft_prior: placementDraftPrior } : {}),
     ...(layoutWarnings.length > 0 ? { layout_warnings: layoutWarnings } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };

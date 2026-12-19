@@ -13,10 +13,10 @@ import {
   resetSubcircuitStore,
   SubcircuitStore,
 } from '../dist/tools/subcircuitStore.js';
-import { LessonSkillStore } from '../dist/tools/lessonSkillStore.js';
+import { LessonSkillStore, resetLessonSkillStore } from '../dist/tools/lessonSkillStore.js';
 import { PartsMemoryStore } from '../dist/tools/partsMemoryStore.js';
 import { createPartsMemoryService, resetPartsMemoryService } from '../dist/tools/partsMemoryService.js';
-import { submitModuleArtifact } from '../dist/tools/workflowService.js';
+import { closeWorkflowResources, submitModuleArtifact } from '../dist/tools/workflowService.js';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -294,7 +294,7 @@ test('PartsMemoryStore persists datasheet facts and partitioned entity_embedding
   }
 });
 
-test('LessonSkillStore loads all 6 guideline seed cards (including PCB anti-degradation), supports stage/kind filtering, and exempts pinned guidelines from stale', () => {
+test('LessonSkillStore loads all pinned guideline seed cards (including PCB/HW Wave-4 skills), supports stage/kind filtering, and exempts pinned guidelines from stale', () => {
   const dir = makeTmpDir('lessons-seeds-');
   const seedDir = path.resolve(process.cwd(), 'packages', 'agent-assets', 'lessons');
   const resolvedSeedDir = fs.existsSync(seedDir)
@@ -302,9 +302,30 @@ test('LessonSkillStore loads all 6 guideline seed cards (including PCB anti-degr
     : path.resolve(process.cwd(), '..', 'agent-assets', 'lessons');
   const store = new LessonSkillStore({ memoryDir: dir, seedDir: resolvedSeedDir, seedDefaults: true });
   try {
-    const guidelines = store.searchLessons('', { kind: 'guideline', limit: 20 });
+    const guidelines = store.searchLessons('', { kind: 'guideline', limit: 50 });
     const ids = guidelines.map((g) => g.lesson.lesson_id).sort();
     assert.deepEqual(ids, [
+      'guideline-hw-corner-electrical-verification',
+      'guideline-hw-inrush-current-and-power-sequencing',
+      'guideline-hw-ldo-stability-esr-psrr',
+      'guideline-hw-rs485-can-industrial-bus-protection',
+      'guideline-pcb-bead-pi-damping-layout',
+      'guideline-pcb-dcdc-switching-layout',
+      'guideline-pcb-highspeed-diffpair-return-path',
+      'guideline-pcb-passive-array-signal-flow',
+      'guideline-pcb-qfn-son-dfm-reflow',
+      'guideline-pcb-rf-digital-boundary-return',
+      'guideline-pcb-thermal-pad-and-high-current',
+      'guideline-rf-24ghz-matching-and-pcb-antenna-layout',
+      'guideline-rf-bpf-switch-dnp-isolation',
+      'guideline-rf-bpf-toroid-coupling',
+      'guideline-sch-optcomp-rule-gated-completion',
+      'guideline-st-an2867-crystal-gain-drive-layout',
+      'guideline-st-an4488-stm32f4-minimum-hardware',
+      'guideline-ti-mixed-signal-grounding-and-power-filtering',
+      'guideline-ti-slva680-esd-direct-tvspath',
+      'guideline-ti-snla387-ethernet-phy-layout',
+      'guideline-ti-szza009-emi-return-loop',
       'hardware-planning-paging-spec',
       'pcb-layout-anti-degradation-spec',
       'sch-audit-boundary-spec',
@@ -318,11 +339,32 @@ test('LessonSkillStore loads all 6 guideline seed cards (including PCB anti-degr
       assert.ok(g.lesson.body.length > 100, `guideline ${g.lesson.lesson_id} should preserve full body`);
     }
 
-    // stage 过滤：pcb 阶段应命中 PCB 局部防降质规范与 5 张 PCB 避坑卡
-    const pcbLessons = store.searchLessons('', { stage: 'pcb', limit: 20 });
-    assert.ok(pcbLessons.length >= 6);
+    // Wave-4C S2: recordFeedback MUST NOT overwrite content updated_at
+    const beforeUpdatedAt = store.getLesson('pitfall-i2c-pullup-open-drain').updated_at;
+    store.recordFeedback('pitfall-i2c-pullup-open-drain', 'injected');
+    assert.equal(store.getLesson('pitfall-i2c-pullup-open-drain').updated_at, beforeUpdatedAt);
+
+    // stage 过滤：pcb 阶段应命中 PCB 局部防降质规范、TI Layout/QFN 指南与 PCB 避坑卡
+    const pcbLessons = store.searchLessons('', { stage: 'pcb', limit: 50 });
+    assert.ok(pcbLessons.length >= 12);
     assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pcb-layout-anti-degradation-spec'));
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'guideline-pcb-dcdc-switching-layout'));
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'guideline-pcb-highspeed-diffpair-return-path'));
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'guideline-pcb-thermal-pad-and-high-current'));
     assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pitfall-pcb-clock-exit-blocked'));
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pitfall-pcb-dcdc-hotloop-sw-fb-coupling'));
+
+    // 硬锚点触发：高速 USB 差分 / Buck SW+FB / 功率热焊盘 EPAD 应精确命中新增避坑卡
+    const usbChecklist = store.matchAuditChecklist(
+      { components: [{ ref: 'J1', part: 'USB-C' }], nets: { USB_DP: ['J1.A6', 'U1.12'], USB_DM: ['J1.A7', 'U1.11'] } },
+      10,
+    );
+    assert.ok(usbChecklist.some((h) => h.lesson_id === 'pitfall-pcb-diffpair-split-plane-and-skew-end'));
+    const buckChecklist = store.matchAuditChecklist(
+      { components: [{ ref: 'U2', part: 'TPS54331DR' }], nets: { SW: ['U2.8', 'L1.1'], FB: ['U2.5', 'R1.2'] } },
+      10,
+    );
+    assert.ok(buckChecklist.some((h) => h.lesson_id === 'pitfall-pcb-dcdc-hotloop-sw-fb-coupling'));
 
     // stage 过滤：audit 阶段应命中审图规范，不含 orchestrator 专属规划规范
     const auditHits = store.searchLessons('渲染 预算 动刀 边界 DRC', { stage: 'audit', limit: 5 });
@@ -581,7 +623,10 @@ test('Audit verdict=pass auto-harvests verified circuit.yaml modules into Subcir
     try {
       const saved = sub.getModule(auditRes.modules_harvested[0].module_id);
       assert.ok(saved);
-      assert.equal(saved.trust_level, 'verified');
+      // P0-02 Voyager gate: unreceipted audit harvest without electrical/live-parts evidence stays candidate
+      assert.equal(saved.trust_level, 'candidate');
+      assert.equal(auditRes.modules_harvested[0].receipt_verified, false);
+      assert.equal(auditRes.modules_harvested[0].trust_level, 'candidate');
       assert.equal(saved.domain, 'power');
       assert.equal(saved.blueprint.components[0].ref, 'U$1');
       assert.equal(saved.blueprint.components[1].ref, 'C$1');
@@ -589,12 +634,14 @@ test('Audit verdict=pass auto-harvests verified circuit.yaml modules into Subcir
       sub.close();
     }
   } finally {
-    resetSubcircuitStore();
+    closeWorkflowResources({ force: true });
+    resetSubcircuitStore({ force: true });
+    resetLessonSkillStore({ force: true });
     resetPartsMemoryService();
     if (prevPiHome === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevPiHome;
-    fs.rmSync(fakePiHome, { recursive: true, force: true });
-    fs.rmSync(projDir, { recursive: true, force: true });
+    fs.rmSync(fakePiHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(projDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -884,11 +931,39 @@ test('Seed subcircuit modules & 10 classic pitfall cards load idempotently, supp
     assert.equal(reseed.seeded, 0);
     assert.equal(reseed.skipped, allMods.length);
 
-    // Patch to board_proven + delete
-    const promoted = mods.patchModule('seed-ldo-rt9013-5v-3v3', {
+    // Unreceipted PATCH cannot elevate to board_proven (P0-02 guard); must stay candidate until receipt is committed
+    const patched = mods.patchModule('seed-ldo-rt9013-5v-3v3', {
       trust_level: 'board_proven',
       key_tradeoffs: '已打板实测温升正常',
     });
+    assert.ok(patched);
+    assert.equal(patched.trust_level, 'candidate');
+    assert.equal(patched.key_tradeoffs, '已打板实测温升正常');
+
+    // Valid VerificationReceipt bound to patched.content_hash promotes to board_proven
+    const commitRes = mods.commitVerifiedModule({
+      moduleId: 'seed-ldo-rt9013-5v-3v3',
+      sourceContentHash: patched.content_hash,
+      boardEvidenceContentHash: patched.content_hash,
+      targetTrust: 'board_proven',
+      verdict: 'pass',
+      attempts: 1,
+      verifierVersion: 'v4',
+      createdAt: Date.now(),
+      checks: {
+        yamlParsed: true,
+        circuitValidated: true,
+        electricalVerified: true,
+        livePartsVerified: true,
+        portsClosed: true,
+        boardEvidence: '已打板实测温升正常 (rev1.0)',
+        boardEvidenceContentHash: patched.content_hash,
+      },
+    });
+    assert.equal(commitRes.ok, true);
+    assert.equal(commitRes.promoted, true);
+    assert.equal(commitRes.trust_level, 'board_proven');
+    const promoted = mods.getModule('seed-ldo-rt9013-5v-3v3');
     assert.ok(promoted);
     assert.equal(promoted.trust_level, 'board_proven');
     assert.equal(promoted.key_tradeoffs, '已打板实测温升正常');

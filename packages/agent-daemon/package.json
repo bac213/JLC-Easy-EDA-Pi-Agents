@@ -5,7 +5,7 @@
   "private": true,
   "files": [
     "dist/*.js",
-    "dist/{bridge,pcb,roles,runtime,scheduler,tools}/**/*.js",
+    "dist/{bridge,ml,pcb,roles,runtime,scheduler,tools}/**/*.js",
     "src", "scripts", "test", "tsconfig.json"
   ],
   "bin": {

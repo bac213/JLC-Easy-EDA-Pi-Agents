@@ -43,6 +43,7 @@ import {
   computeEmbeddingSpaceId,
   createEmbeddingDriver,
   createRerankerDriver,
+  raceWithBudget,
   resolveApiEndpoint,
   testEmbeddingProvider,
   testRerankerProvider,
@@ -216,8 +217,17 @@ export interface HybridEntityRankOptions<T> {
   rerankThreshold?: number;
   /** Reranker 禁用或降级时的兜底分数门槛（如 0.45） */
   fallbackMinScore?: number;
-  /** 单次查询最多懒向量化多少条缺失/变更实体，避免冷启动卡顿 */
+  /**
+   * 单次查询最多懒向量化多少条缺失/变更实体，避免冷启动卡顿。
+   * P1-B2：未显式指定时 local-onnx 默认 12（对齐蒸馏包），其余 provider 默认 48。
+   */
   maxLazyEmbed?: number;
+  /** P1-B2：精排上限；未显式指定时 local-onnx 默认 min(max(limit*2,8),10)。 */
+  rerankTopM?: number;
+  /** P1-B2：query + 懒 embedding 总软超时预算（默认 local-onnx 10000ms，其余 15000ms）。 */
+  embedBudgetMs?: number;
+  /** P1-B2：精排软超时预算（默认 local-onnx 8000ms，其余 12000ms）。 */
+  rerankBudgetMs?: number;
 }
 
 export interface HybridEntityHit<T> {
@@ -230,6 +240,13 @@ export interface HybridEntityHit<T> {
 
 export interface HybridEntityRankResult<T> {
   results: Array<HybridEntityHit<T>>;
+  /** P1-B2：本次实际生效的限额/预算（便于排查降级）。 */
+  applied_limits?: {
+    max_lazy_embed: number;
+    rerank_top_m: number;
+    embed_budget_ms: number;
+    rerank_budget_ms: number;
+  };
   space_id?: string;
   reranked: boolean;
   embedded_count: number;
@@ -383,11 +400,18 @@ export class PartsMemoryService {
   private resolveCandidateSpacesForQuery(
     cfg: PartsMemoryConfig,
     queryVecDim: number,
+    activeDtype?: string | null,
   ): { primarySpaceId: string; candidateSpaces: string[] } {
-    const configuredSpaceId = computeEmbeddingSpaceId(cfg.embedding, queryVecDim);
+    // P1-B6：spaceId 反映驱动实际加载的 dtype（int8 配置回退 q4 时不再写入 int8 空间）
+    const configuredSpaceId = computeEmbeddingSpaceId(cfg.embedding, queryVecDim, activeDtype);
     const candidateSpaces: string[] = [];
+    // P1-B6 复审：驱动已报告真实 dtype 时，真实 dtype 空间固定为 primary（写回 / space_id / 持久化都用它），
+    // 旧 activeSpaceId 仅作为 secondary 兼容检索候选，避免 q4 查询向量被标记为 int8 空间。
+    if (activeDtype) {
+      candidateSpaces.push(configuredSpaceId);
+    }
     const activePref = cfg.activeSpaceId?.trim();
-    if (activePref) {
+    if (activePref && !candidateSpaces.includes(activePref)) {
       if (activePref === configuredSpaceId) {
         candidateSpaces.push(activePref);
       } else {
@@ -470,6 +494,7 @@ export class PartsMemoryService {
         const { primarySpaceId, candidateSpaces } = this.resolveCandidateSpacesForQuery(
           cfg,
           queryVec.length,
+          embedding.activeDtype,
         );
         spaceId = primarySpaceId;
         const knownSpaces = this.store.listSpaces();
@@ -884,7 +909,7 @@ export class PartsMemoryService {
       if (!vectors) return;
       const dim = vectors[0]?.length ?? 0;
       if (!dim) return;
-      const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim);
+      const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim, driver.activeDtype);
       this.store.touchSpace(spaceId, {
         provider: cfg.embedding.provider,
         modelId: cfg.embedding.modelId,
@@ -1078,7 +1103,7 @@ export class PartsMemoryService {
       if (!dim) {
         throw new Error(driver.lastError ?? 'embedding probe failed');
       }
-      const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim);
+      const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim, driver.activeDtype);
       this.store.touchSpace(spaceId, {
         provider: cfg.embedding.provider,
         modelId: cfg.embedding.modelId,
@@ -1195,7 +1220,7 @@ export class PartsMemoryService {
         const vecs = await driver.embed([text], 'doc');
         const vec = vecs?.[0];
         if (!vec || vec.length === 0) return;
-        const spaceId = computeEmbeddingSpaceId(cfg.embedding, vec.length);
+        const spaceId = computeEmbeddingSpaceId(cfg.embedding, vec.length, driver.activeDtype);
         this.store.touchSpace(spaceId, {
           provider: cfg.embedding.provider,
           modelId: cfg.embedding.modelId,
@@ -1250,20 +1275,65 @@ export class PartsMemoryService {
     }
 
     // 1. 懒加载向量索引 + 余弦相似度召回
+    //    P1-B2：对齐蒸馏包软超时与限额（local-onnx 默认懒 embedding 12 条，query+懒 embed 共享 10s 预算，
+    //    超时经 AbortSignal 取消排队任务并优雅降级为 lexical / 已有向量结果，degraded_reason 明确上报）。
     const vectorHits: Array<{ id: string; score: number }> = [];
     const vectorScoreById = new Map<string, number>();
-    if (cfg.enabled) {
-      const embedding = this.getEmbeddingDriver(cfg);
+    const embeddingDriver = cfg.enabled ? this.getEmbeddingDriver(cfg) : null;
+    const isLocalOnnxEmb = embeddingDriver?.provider === 'local-onnx';
+    const maxLazy = Math.max(0, Math.floor(opts.maxLazyEmbed ?? (isLocalOnnxEmb ? 12 : 48)));
+    const embedBudgetMs =
+      typeof opts.embedBudgetMs === 'number' && opts.embedBudgetMs > 0
+        ? opts.embedBudgetMs
+        : isLocalOnnxEmb
+          ? 10_000
+          : 15_000;
+    const rerankerDriverForLimits = cfg.enabled ? this.getRerankerDriver(cfg) : null;
+    const isLocalOnnxRr = rerankerDriverForLimits?.provider === 'local-onnx';
+    const rerankBudgetMs =
+      typeof opts.rerankBudgetMs === 'number' && opts.rerankBudgetMs > 0
+        ? opts.rerankBudgetMs
+        : isLocalOnnxRr
+          ? 8_000
+          : 12_000;
+    const rerankTopM =
+      typeof opts.rerankTopM === 'number' && opts.rerankTopM > 0
+        ? Math.floor(opts.rerankTopM)
+        : isLocalOnnxRr
+          ? Math.min(Math.max(limit * 2, 8), 10)
+          : Math.max(cfg.reranker.topK, limit * 2);
+    const appliedLimits = {
+      max_lazy_embed: maxLazy,
+      rerank_top_m: rerankTopM,
+      embed_budget_ms: embedBudgetMs,
+      rerank_budget_ms: rerankBudgetMs,
+    };
+    if (cfg.enabled && embeddingDriver) {
+      const embedding = embeddingDriver;
       if (embedding.provider !== 'disabled') {
+        const embedDeadline = Date.now() + embedBudgetMs;
+        let queryVec: number[] | undefined;
         try {
-          const qVecs = await embedding.embed([query], 'query');
-          const queryVec = qVecs?.[0];
+          const qVecs = await raceWithBudget(
+            (signal) => embedding.embed([query], 'query', { signal }),
+            embedBudgetMs,
+            'vector_query',
+          );
+          queryVec = qVecs?.[0];
           if (!queryVec || queryVec.length === 0) {
-            degraded.push(`vector: ${embedding.lastError ?? 'embedding 未返回向量'}`);
-          } else {
+            degraded.push(`vector_query: ${embedding.lastError ?? 'embedding 未返回向量'}`);
+            queryVec = undefined;
+          }
+        } catch (err) {
+          degraded.push(`vector_query: ${formatError(err)}`);
+          queryVec = undefined;
+        }
+        if (queryVec) {
+          try {
             const { primarySpaceId, candidateSpaces } = this.resolveCandidateSpacesForQuery(
               cfg,
               queryVec.length,
+              embedding.activeDtype,
             );
             spaceId = primarySpaceId;
             this.store.touchSpace(primarySpaceId, {
@@ -1277,32 +1347,42 @@ export class PartsMemoryService {
               spaceId: primarySpaceId,
               partitionKey: opts.partitionKey,
             });
-            const maxLazy = Math.max(0, opts.maxLazyEmbed ?? 48);
             const missing = opts.corpus
               .filter((d) => existingHashes.get(d.id) !== d.contentHash && d.docText.trim().length > 0)
               .slice(0, maxLazy);
             if (missing.length > 0) {
-              const docVecs = await embedding.embed(
-                missing.map((m) => m.docText),
-                'doc',
-              );
-              if (docVecs && docVecs.length === missing.length) {
-                for (let i = 0; i < missing.length; i += 1) {
-                  const vec = docVecs[i];
-                  if (!vec || vec.length === 0) continue;
-                  this.store.upsertEntityEmbedding({
-                    entityType: opts.entityType,
-                    entityId: missing[i].id,
-                    partitionKey: missing[i].partitionKey ?? opts.partitionKey,
-                    spaceId: primarySpaceId,
-                    vector: vec,
-                    quant: cfg.embedding.quantization,
-                    contentHash: missing[i].contentHash,
-                  });
-                  embeddedCount += 1;
+              try {
+                const docVecs = await raceWithBudget(
+                  (signal) =>
+                    embedding.embed(
+                      missing.map((m) => m.docText),
+                      'doc',
+                      { signal },
+                    ),
+                  Math.max(1, embedDeadline - Date.now()),
+                  'vector_docs',
+                );
+                if (docVecs && docVecs.length === missing.length) {
+                  for (let i = 0; i < missing.length; i += 1) {
+                    const vec = docVecs[i];
+                    if (!vec || vec.length === 0) continue;
+                    this.store.upsertEntityEmbedding({
+                      entityType: opts.entityType,
+                      entityId: missing[i].id,
+                      partitionKey: missing[i].partitionKey ?? opts.partitionKey,
+                      spaceId: primarySpaceId,
+                      vector: vec,
+                      quant: cfg.embedding.quantization,
+                      contentHash: missing[i].contentHash,
+                    });
+                    embeddedCount += 1;
+                  }
+                } else {
+                  degraded.push(`vector_sync: ${embedding.lastError ?? '增量向量化未返回结果'}`);
                 }
-              } else {
-                degraded.push(`vector_sync: ${embedding.lastError ?? '增量向量化未返回结果'}`);
+              } catch (err) {
+                // 懒 embedding 超时/被背压：降级使用已有向量结果，不影响 lexical 与已缓存向量召回
+                degraded.push(`vector_sync: ${formatError(err)}`);
               }
             }
             let rawVecHits: Array<{ entity_id: string; score: number }> = [];
@@ -1326,9 +1406,9 @@ export class PartsMemoryService {
               vectorScoreById.set(vh.entity_id, vh.score);
               vectorHits.push({ id: vh.entity_id, score: vh.score });
             }
+          } catch (err) {
+            degraded.push(`vector: ${formatError(err)}`);
           }
-        } catch (err) {
-          degraded.push(`vector: ${formatError(err)}`);
         }
       }
     }
@@ -1378,6 +1458,7 @@ export class PartsMemoryService {
         ...(spaceId ? { space_id: spaceId } : {}),
         reranked: false,
         embedded_count: embeddedCount,
+        applied_limits: appliedLimits,
         ...(degraded.length > 0 ? { degraded_reason: degraded } : {}),
       };
     }
@@ -1387,13 +1468,19 @@ export class PartsMemoryService {
     if (cfg.enabled) {
       const reranker = this.getRerankerDriver(cfg);
       if (reranker.provider !== 'disabled') {
-        const topK = Math.min(Math.max(cfg.reranker.topK, limit * 2), ranked.length);
+        const topK = Math.min(rerankTopM, ranked.length);
         const head = ranked.slice(0, topK);
         try {
-          const scores = await reranker.rerank(
-            query,
-            head.map((e) => e.doc.docText.slice(0, 1500)),
-            topK,
+          const scores = await raceWithBudget(
+            (signal) =>
+              reranker.rerank(
+                query,
+                head.map((e) => e.doc.docText.slice(0, 1500)),
+                topK,
+                { signal },
+              ),
+            rerankBudgetMs,
+            'rerank',
           );
           if (!scores || scores.length === 0) {
             degraded.push(`rerank: ${reranker.lastError ?? 'reranker 未返回结果'}`);
@@ -1442,6 +1529,7 @@ export class PartsMemoryService {
       ...(spaceId ? { space_id: spaceId } : {}),
       reranked,
       embedded_count: embeddedCount,
+      applied_limits: appliedLimits,
       ...(degraded.length > 0 ? { degraded_reason: degraded } : {}),
     };
   }
@@ -1495,7 +1583,10 @@ export class PartsMemoryService {
       })),
       ftsHits: [],
       limit: Math.max(1, Math.min(12, input.limit ?? 6)),
-      maxLazyEmbed: input.maxLazyEmbed ?? 24,
+      // P1-B2：local-onnx 走 hybridRankEntities 的默认 12；其余 provider 保持原 24
+      maxLazyEmbed:
+        input.maxLazyEmbed ??
+        (this.getEmbeddingDriver(this.getMemoryConfig()).provider === 'local-onnx' ? undefined : 24),
     });
     return ranked.results.map((r) => r.id);
   }
@@ -1605,7 +1696,7 @@ export class PartsMemoryService {
     const configuredSpaceId =
       embedding.provider === 'disabled'
         ? undefined
-        : computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim);
+        : computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim, embedding.activeDtype);
     const preferredSpaceId =
       this.store.resolveInferenceSpaceId(cfg.activeSpaceId, { requireSeries: true }) ??
       (configuredSpaceId
@@ -1653,7 +1744,7 @@ export class PartsMemoryService {
       const qVecs = await embedding.embed([q], 'query');
       const queryVec = qVecs?.[0];
       if (queryVec && queryVec.length > 0) {
-        const { candidateSpaces } = this.resolveCandidateSpacesForQuery(cfg, queryVec.length);
+        const { candidateSpaces } = this.resolveCandidateSpacesForQuery(cfg, queryVec.length, embedding.activeDtype);
         // Also allow explicit activeSpaceId whenever dimensions match (e.g. user pinned space manually)
         if (cfg.activeSpaceId && !candidateSpaces.includes(cfg.activeSpaceId)) {
           const chosenMeta = this.store.listSpaces().find((s) => s.space_id === cfg.activeSpaceId);
@@ -1951,7 +2042,7 @@ export class PartsMemoryService {
     const allSeries = this.store.listSeriesForIndex();
 
     const startedAt = Date.now();
-    const initialSpaceId = computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim);
+    const initialSpaceId = computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim, embedding.activeDtype);
     const seriesNote =
       allSeries.length === 0
         ? '本地暂无离线参数包系列（仅同步私有料/模组/经验卡）；如需重建公开系列向量，请先导入离线参数包 (.db)。'
@@ -1987,7 +2078,7 @@ export class PartsMemoryService {
           throw new Error(embedding.lastError || 'Embedding 模型未返回有效向量');
         }
         const dim = probeVecs[0].length;
-        const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim);
+        const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim, embedding.activeDtype);
         this.unifiedReindexJob.spaceId = spaceId;
         this.store.touchSpace(spaceId, {
           provider: cfg.embedding.provider,
@@ -2249,7 +2340,7 @@ export class PartsMemoryService {
     }
 
     const startedAt = Date.now();
-    const initialSpaceId = computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim);
+    const initialSpaceId = computeEmbeddingSpaceId(cfg.embedding, embedding.detectedDim, embedding.activeDtype);
     this.catalogReindexJob = {
       status: 'running',
       spaceId: initialSpaceId,
@@ -2270,7 +2361,7 @@ export class PartsMemoryService {
           throw new Error(embedding.lastError || 'Embedding 模型未返回有效向量');
         }
         const dim = probeVecs[0].length;
-        const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim);
+        const spaceId = computeEmbeddingSpaceId(cfg.embedding, dim, embedding.activeDtype);
         this.catalogReindexJob.spaceId = spaceId;
         this.store.touchSpace(spaceId, {
           provider: cfg.embedding.provider,
@@ -2385,7 +2476,7 @@ export class PartsMemoryService {
     const configuredSpaceId =
       driver.provider === 'disabled'
         ? undefined
-        : computeEmbeddingSpaceId(cfg.embedding, driver.detectedDim);
+        : computeEmbeddingSpaceId(cfg.embedding, driver.detectedDim, driver.activeDtype);
     const existingSpaces = this.store.listSpaces();
     const hasSpace = (id: string | undefined): boolean =>
       Boolean(id && existingSpaces.some((s) => s.space_id === id));
@@ -2414,7 +2505,7 @@ export class PartsMemoryService {
     const configuredSpaceId =
       driver.provider === 'disabled'
         ? ''
-        : computeEmbeddingSpaceId(cfg.embedding, driver.detectedDim);
+        : computeEmbeddingSpaceId(cfg.embedding, driver.detectedDim, driver.activeDtype);
     const protectedSpaceId =
       cfg.activeSpaceId?.trim() ||
       configuredSpaceId ||

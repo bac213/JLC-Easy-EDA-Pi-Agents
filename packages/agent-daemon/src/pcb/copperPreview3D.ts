@@ -7,12 +7,21 @@ import {
   route3DWithRustWorker,
   type CoarsePartBoxInput,
   type CoarseVoxelMapOutput,
+  type CongestionHeatmapV2Output,
+  type CopperVerificationV1Output,
   type Route3DConnectionInput,
   type Route3DLineInput,
   type Route3DObstacleInput,
   type Route3DPadInput,
   type RouteHint3DInput,
 } from './rustCoreBridge.js';
+import {
+  evaluateCopperReleaseGate,
+  evaluatePlacementRescueGate,
+  type CopperReleaseGateResult,
+  type PlacementRescueDecision,
+  type RescuePartSummary,
+} from './congestionRescue.js';
 import { clear, expand, GRID, requireState, type Body, type Pin, type Scene } from './scene.js';
 import { inside } from './guideSearch.js';
 import { pose } from './pose.js';
@@ -73,6 +82,11 @@ export interface PreviewCopper3DResult {
   note: string;
   rustError?: string;
   coarseMap?: CoarseVoxelMapOutput;
+  verification?: CopperVerificationV1Output;
+  congestionV2?: CongestionHeatmapV2Output;
+  rescueGate?: PlacementRescueDecision;
+  releaseGate?: CopperReleaseGateResult;
+  verifiedClean?: boolean;
 }
 
 export interface PreviewCopper3DOptions {
@@ -518,6 +532,11 @@ export async function previewCopperMaterialized(
     };
   }
 
+  const verification = rustRes.verification;
+  const verificationPass = Boolean(
+    verification && verification.complete && verification.spacingPass && verification.conflicts === 0,
+  );
+
   // Group Rust materialized tracks by (connId, layer) into contiguous polylines
   const proposedSegments: PreviewCopperSegment3D[] = [];
   const byConn = new Map<string, typeof rustRes.tracks>();
@@ -548,7 +567,7 @@ export async function previewCopperMaterialized(
         points: pts,
         checks: {
           sameLayer: runLayer === anchorLayer,
-          clearanceOk: true,
+          clearanceOk: verificationPass,
           boardEdgeOk: true,
           connected: true,
         },
@@ -604,6 +623,81 @@ export async function previewCopperMaterialized(
   const unresolvedExits = exits.filter((g) => Boolean(g.reason)).length;
   const routedConns = byConn.size;
   const totalConns = connections.length;
+  // Total unsupported items BEFORE Rust routing (excluded nets / missing pads) + Rust unresolved
+  const preExcludedUnsupportedCount = unsupportedSegments.length - rustRes.unresolved.length;
+
+  const rescueParts: RescuePartSummary[] = [
+    {
+      ref: anchor.ref,
+      layer: anchor.layer,
+      boundsNm: anchor.bounds,
+      moveable: false,
+      isAnchor: true,
+    },
+    ...placed.map((p) => ({
+      ref: p.ref,
+      layer: p.layer,
+      boundsNm: p.bounds,
+      moveable: true,
+    })),
+  ];
+  // V3.2 fix (Wave-3 S4 实测 A): if pre-excluded unsupported items or empty scope exist,
+  // include them in the unresolved/scope check so rescueGate NEVER falsely reports `verified_clean`!
+  const effectiveUnresolvedForGate =
+    preExcludedUnsupportedCount > 0
+      ? [
+          ...rustRes.unresolved,
+          ...unsupportedSegments
+            .filter((s) => !s.id.startsWith('unresolved-'))
+            .map((s) => ({
+              connId: s.id,
+              net: s.net,
+              reason: s.reason ?? '[ExcludedScope] net or pad not authorized',
+            })),
+        ]
+      : rustRes.unresolved;
+  const rescueGate =
+    totalConns === 0 && unsupportedSegments.length === 0
+      ? {
+          state: 'deferred_insufficient_evidence' as const,
+          unresolvedCount: 0,
+          totalConnections: 0,
+          hotspots: [],
+          nudgeProposals: [],
+          guideActions: ['Zero connections in routing scope; nothing verified.'],
+          reason: 'Zero connections requested in routing scope.',
+        }
+      : evaluatePlacementRescueGate({
+          totalConnections: totalConns + Math.max(0, preExcludedUnsupportedCount),
+          unresolved: effectiveUnresolvedForGate,
+          ...(rustRes.congestionV2 ? { congestionV2: rustRes.congestionV2 } : {}),
+          parts: rescueParts,
+          ...(verification && preExcludedUnsupportedCount === 0 ? { verification } : {}),
+          ...(verification && verification.conflicts !== null
+            ? { finalConflictCount: verification.conflicts }
+            : {}),
+          requireOverflowForNudge: true,
+        });
+  const proposedStrokesCount = flattenProposedCopper3D(proposedSegments).length;
+  const releaseGate = evaluateCopperReleaseGate({
+    engine: 'rust-3d',
+    requestedConnections: totalConns,
+    routedConnections: routedConns,
+    unsupportedCount: Math.max(0, preExcludedUnsupportedCount),
+    unresolvedCount: rustRes.unresolved.length,
+    proposedStrokesCount,
+    ...(verification ? { verification } : {}),
+  });
+  const verifiedClean = releaseGate.verifiedForScope;
+  const verifySuffix = !verification
+    ? ' ⚠️ 缺少 Rust VERIFY_V1 终验帧'
+    : !verificationPass
+      ? verification.complete
+        ? ` ⚠️ 终验检出 ${verification.conflicts ?? verification.conflictsLowerBound} 处间距冲突`
+        : ` ⚠️ 终验未完成 (${verification.stopReason ?? 'incomplete'})`
+      : preExcludedUnsupportedCount > 0
+        ? `（另有 ${preExcludedUnsupportedCount} 条超出准入范围未检）`
+        : '';
 
   return {
     engine: 'rust-3d',
@@ -620,7 +714,12 @@ export async function previewCopperMaterialized(
     vias,
     exits: exits.length,
     unresolvedExits,
-    note: `Rust 3D 体素实体布线（${signalLayers.length} 层 · ${(rustRes.memoryBytes / (1024 * 1024)).toFixed(1)} MB · ${rustRes.durationMs} ms）：连通 ${routedConns}/${totalConns}，过孔 ${vias.length} 个`,
+    note: `Rust 3D 体素实体布线（${signalLayers.length} 层 · ${(rustRes.memoryBytes / (1024 * 1024)).toFixed(1)} MB · ${rustRes.durationMs} ms）：连通 ${routedConns}/${totalConns}，过孔 ${vias.length} 个${verifySuffix}`,
     ...(rustRes.coarseMap ? { coarseMap: rustRes.coarseMap } : {}),
+    ...(verification ? { verification } : {}),
+    ...(rustRes.congestionV2 ? { congestionV2: rustRes.congestionV2 } : {}),
+    rescueGate,
+    releaseGate,
+    verifiedClean,
   };
 }

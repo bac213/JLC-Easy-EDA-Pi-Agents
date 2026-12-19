@@ -277,6 +277,11 @@ export interface PcbHandoffScanResult {
       only_in_circuit_yaml: string[];
       only_in_pcb: string[];
     };
+    missing_decoupling_ics?: Array<{
+      ref: string;
+      power_nets: string[];
+      reason: string;
+    }>;
   };
 }
 
@@ -428,6 +433,28 @@ export function scanProjectForPcbHandoff(
   const boardW = Math.round((pcbScene.board.maxXNm - pcbScene.board.minXNm) / 10_000) / 100;
   const boardH = Math.round((pcbScene.board.maxYNm - pcbScene.board.minYNm) / 10_000) / 100;
 
+  const railsWithDecoupling = new Set(
+    decoupling_candidates.map((c) => c.power_net.toUpperCase()),
+  );
+  const missing_decoupling_ics = anchors_and_ics
+    .filter((ic) => !ic.dnp && ic.pin_count >= 6 && ic.power_nets.length > 0)
+    .map((ic) => {
+      const uncovered = ic.power_nets.filter(
+        (rail) =>
+          classifyNetHeuristic(rail).signal_class === 'power_rail' &&
+          !railsWithDecoupling.has(rail.toUpperCase()),
+      );
+      return uncovered.length > 0
+        ? {
+            ref: ic.ref,
+            power_nets: uncovered,
+            reason: `该 IC 的供电轨 [${uncovered.join(', ')}] 在全板未发现跨电源-地退耦电容，请核查原理图是否漏装或以磁珠/RC 串联滤波接入`,
+          }
+        : null;
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .slice(0, 40);
+
   result.pcb = {
     pcb_id: pcbScene.target.pcb.slice(-8),
     board_mm: { width: boardW, height: boardH },
@@ -438,6 +465,7 @@ export function scanProjectForPcbHandoff(
     signal_passives: signal_passives.slice(0, 120),
     nets_summary,
     ...(diff_vs_contract ? { diff_vs_contract } : {}),
+    ...(missing_decoupling_ics.length > 0 ? { missing_decoupling_ics } : {}),
   };
 
   return result;

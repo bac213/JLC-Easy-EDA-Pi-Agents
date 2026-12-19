@@ -37,6 +37,7 @@ function resolveTransportMode(): BridgeTransportMode {
 
 export class EdaBridge {
   private socket: WebSocket | null = null;
+  private sockets = new Set<WebSocket>();
   private pending = new Map<string, PendingRpc>();
   private context: EdaContextInfo = {
     connected: false,
@@ -51,6 +52,8 @@ export class EdaBridge {
   private cliConnected = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private probing: Promise<boolean> | null = null;
+  private exitListener: (() => void) | null = null;
+  private closed = false;
 
   constructor(
     onStateChange: () => void,
@@ -134,23 +137,138 @@ export class EdaBridge {
    * Start lightweight background auto-detection for EasyEDA Pro built-in CLI.
    */
   startCliAutoDetect(intervalMs = 3500): void {
-    if (this.mode === 'ws') return;
+    if (this.mode === 'ws' || this.closed) return;
     if (this.pollTimer) return;
     void this.probeCliNow(true);
     this.pollTimer = setInterval(() => {
       void this.probeCliNow(true);
     }, intervalMs);
     this.pollTimer.unref?.();
-    process.once('exit', () => this.dispose());
+    if (!this.exitListener) {
+      this.exitListener = () => this.dispose();
+      process.once('exit', this.exitListener);
+    }
   }
 
+  private rejectAllPending(reason: string): void {
+    for (const [id, item] of this.pending.entries()) {
+      clearTimeout(item.timer);
+      this.pending.delete(id);
+      item.reject(new Error(reason));
+    }
+  }
+
+  private detachExitListener(): void {
+    if (this.exitListener) {
+      process.removeListener('exit', this.exitListener);
+      this.exitListener = null;
+    }
+  }
+
+  /**
+   * Synchronous cleanup: stops timers, unbinds process exit listener, rejects pending RPCs,
+   * disposes CLI transport, and actively closes all `/ws/eext` sockets (with forced `terminate()` fallback).
+   */
   dispose(): void {
+    this.closed = true;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.detachExitListener();
+    this.rejectAllPending('EdaBridge disposed');
+    const allSockets = Array.from(this.sockets);
+    if (this.socket && !this.sockets.has(this.socket)) allSockets.push(this.socket);
+    this.socket = null;
+    this.sockets.clear();
+    for (const ws of allSockets) {
+      try {
+        if (ws.readyState === 0 || ws.readyState === 1) {
+          ws.close(1001, 'daemon shutdown');
+          const killTimer = setTimeout(() => {
+            try {
+              if (ws.readyState !== 3) ws.terminate();
+            } catch {
+              /* ignore */
+            }
+          }, 150);
+          killTimer.unref?.();
+        } else if (ws.readyState === 2) {
+          ws.terminate();
+        }
+      } catch {
+        try { ws.terminate(); } catch { /* ignore */ }
+      }
+    }
     this.cli.dispose();
     this.cliConnected = false;
+  }
+
+  /**
+   * P1-19: Graceful async shutdown that closes every `/ws/eext` socket and forcefully `terminate()`s
+   * any peer that does not finish the closing handshake within `graceMs` (default 200 ms).
+   */
+  async close(opts: { graceMs?: number } = {}): Promise<void> {
+    const graceMs = Math.max(20, Math.min(5000, opts.graceMs ?? 200));
+    this.closed = true;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.detachExitListener();
+    this.rejectAllPending('EdaBridge closed');
+
+    const allSockets = Array.from(this.sockets);
+    if (this.socket && !this.sockets.has(this.socket)) allSockets.push(this.socket);
+    this.socket = null;
+    this.sockets.clear();
+
+    await Promise.all(
+      allSockets.map(
+        (ws) =>
+          new Promise<void>((resolve) => {
+            if (ws.readyState === 3) {
+              resolve();
+              return;
+            }
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              try {
+                if (ws.readyState !== 3) ws.terminate();
+              } catch {
+                /* ignore */
+              }
+              done();
+            }, graceMs);
+            timer.unref?.();
+            ws.once('close', done);
+            ws.once('error', done);
+            try {
+              ws.close(1001, 'daemon shutdown');
+            } catch {
+              try { ws.terminate(); } catch { /* ignore */ }
+              done();
+            }
+          }),
+      ),
+    );
+
+    this.cli.dispose();
+    this.cliConnected = false;
+  }
+
+  getActiveSocketCount(): number {
+    let count = 0;
+    for (const ws of this.sockets) {
+      if (ws.readyState !== 3) count += 1;
+    }
+    return count;
   }
 
   getContext(): EdaContextInfo {
@@ -209,6 +327,12 @@ export class EdaBridge {
   }
 
   attachSocket(ws: WebSocket, uiUrl: string): void {
+    if (this.closed) {
+      try { ws.close(1001, 'daemon closing'); } catch { /* ignore */ }
+      try { ws.terminate(); } catch { /* ignore */ }
+      return;
+    }
+    this.sockets.add(ws);
     this.socket = ws;
     this.refreshConnectedContext(true);
 
@@ -265,6 +389,7 @@ export class EdaBridge {
     });
 
     ws.on('close', () => {
+      this.sockets.delete(ws);
       if (this.socket === ws) {
         this.socket = null;
         this.refreshConnectedContext(true);

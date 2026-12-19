@@ -12,12 +12,16 @@ import {
   DEFAULT_PORT_START,
   EEXT_RELATIVE_PATH,
   SHELL_VERSION,
+  type PcbBrief,
   type StateSnapshotMsg,
   type UiToDaemonMessage,
 } from '@eda-pi/protocol';
 import {
+  assertWorkOrderMatchesLocked,
   capturePcbSceneReadOnly,
   createPcbLayout,
+  executeWorkOrderWithGate,
+  invalidateTicketsForBoard,
   listPcbGuiSessions,
   SnapCollisionError,
 } from './pcb/layoutService.js';
@@ -25,6 +29,7 @@ import { editRefs } from './pcb/placementEdit.js';
 import { piLayoutAgent } from './pcb/piLayoutAgent.js';
 import { readPcbBrief, readPcbConstraints, savePcbBrief, scanProjectForPcbHandoff } from './pcb/briefStore.js';
 import {
+  buildMacroFloorplanDraft,
   computeTopologyMatrix,
   loadCompressedModuleDigests,
   previewFloorplanPlacement,
@@ -33,7 +38,16 @@ import {
   savePcbFloorplan,
 } from './pcb/floorplanService.js';
 import { runPcbFullAudit, type OfficialDrcInput } from './pcb/reviewAuditService.js';
-import { getRustCoreStatus } from './pcb/rustCoreBridge.js';
+import { acquireRustWorkerLease, drainAndShutdownRustWorker, getRustCoreStatus } from './pcb/rustCoreBridge.js';
+import {
+  NEURAL_MODEL_IDS,
+  acquireNeuralModelsLease,
+  getNeuralModelStatus,
+  reloadNeuralModelRegistryFromConfig,
+  shutdownNeuralModels,
+  testNeuralRuntime,
+  type NeuralModelId,
+} from './ml/modelRegistry.js';
 import {
   formatVoxelMapForLlm,
   translateGridPartMoves,
@@ -63,7 +77,49 @@ import {
 import { EdaBridge } from './bridge/edaBridge.js';
 import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
+import {
+  AgentIdentityRegistry,
+  CANONICAL_AGENT_ROLES,
+  ROLE_PROFILES,
+  readHeaderValue,
+  type CanonicalAgentRole,
+  type ResolvedRequestIdentity,
+} from './runtime/agentIdentity.js';
 import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
+import {
+  normalizeBoardPartitionKey,
+  PcbGateScheduler,
+  PcbGateSchedulerRegistry,
+  resolveAndVerifyBoardRevisionInput,
+  validateSceneMatchesIdentity,
+  type PcbBoardIdentity,
+} from './scheduler/pcbGateScheduler.js';
+import {
+  runWorkOrderReconcileSuite,
+  type ModuleWorkOrder,
+  type WorkOrderReconcileSuiteInput,
+} from './pcb/macroWorkOrder.js';
+import {
+  planPassiveArrayLayout,
+  type PassiveArrayLayoutOptions,
+  type PlacerNet,
+  type PlacerPart,
+} from './pcb/passiveArrayPlacer.js';
+import {
+  ELECTRICAL_TIER1_TEMPLATES,
+  runElectricalVerify,
+  type ElectricalVerifyBatchRequest,
+} from './tools/electricalVerify.js';
+import {
+  formatCompactRagContext,
+  getDistilledRagPackMeta,
+  resetDistilledRagCache,
+  searchDesignSchemes,
+  searchDesignSchemesHybrid,
+  searchPairedSubmodules,
+  searchPairedSubmodulesHybrid,
+  type DistilledDomain,
+} from './tools/distilledRagPack.js';
 import {
   buildEdaRpcHint,
   clearNetlistCache,
@@ -101,18 +157,35 @@ import {
 import { fetchDatasheet, registerPartPitfallMatcher, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
 import {
+  acquireWorkflowResources,
+  closeWorkflowResources,
   readModuleArtifactSummary,
   readPlanFiles,
+  recordServerElectricalEvidence,
   savePlanFiles,
   setPlanTaskStatus,
   submitModuleArtifact,
 } from './tools/workflowService.js';
+import {
+  evaluatePcbHandoffRagGate,
+  type RagCandidate,
+  type RagPack,
+  type RagPackBudget,
+} from './tools/dualRagPacker.js';
 import { getPartsMemoryService } from './tools/partsMemoryService.js';
-import { getLcscCatalogStore, type CatalogParamFilter, type CatalogQueryScope } from './tools/lcscCatalogStore.js';
+import { getLcscCatalogStore, resetLcscCatalogStore, type CatalogParamFilter, type CatalogQueryScope } from './tools/lcscCatalogStore.js';
 import { parseQuantity, resolveCanonicalKey, resolveCatalogPrefixes } from './tools/lcscParamParser.js';
-import { getSubcircuitStore, type ModuleDomain, type ModuleTrustLevel } from './tools/subcircuitStore.js';
+import {
+  getSubcircuitStore,
+  type ModuleDomain,
+  type ModuleSourceType,
+  type ModuleTrustLevel,
+  type VerificationReceipt,
+} from './tools/subcircuitStore.js';
 import {
   getLessonSkillStore,
+  isValidLessonStage,
+  VALID_LESSON_STAGES,
   type LessonKind,
   type LessonSeverity,
   type LessonStage,
@@ -147,6 +220,45 @@ export interface DaemonOptions {
   uiDistDir?: string;
   piAgentDir?: string;
   autoOpenBrowser?: boolean;
+  /** Enforce Agent identity credentials on all RBAC-gated endpoints (defaults to process.env.EDA_STRICT_AGENT_IDENTITY === '1'). */
+  strictAgentIdentity?: boolean;
+  /** Optional control-plane secret override (otherwise loaded from EDA_CONTROL_SECRET or randomly generated and persisted to piAgentDir/.control-secret). */
+  controlSecret?: string;
+  /** Optional CLI transport override for deterministic HTTP integration tests (defaults to live EdaBridge). */
+  pcbCliOverride?: {
+    callCliCommand(path: string, input?: Record<string, unknown>, timeout?: number): Promise<unknown>;
+  };
+}
+
+export type StartDaemonOptions = DaemonOptions;
+
+class InvalidJsonBodyError extends Error {
+  constructor(message = '请求体不是合法的 JSON 对象') {
+    super(message);
+    this.name = 'InvalidJsonBodyError';
+  }
+}
+
+const ALLOWED_MODULE_SOURCE_TYPES: ReadonlySet<ModuleSourceType> = new Set<ModuleSourceType>([
+  'local',
+  'oshwhub',
+  'github_open_eda',
+  'vendor_evb',
+]);
+
+const ALLOWED_MODULE_TRUST_LEVELS: ReadonlySet<ModuleTrustLevel> = new Set<ModuleTrustLevel>([
+  'candidate',
+  'community_verified',
+  'verified',
+  'board_proven',
+]);
+
+const MAX_KNOWLEDGE_SEARCH_LIMIT = 12;
+
+function clampKnowledgeLimit(raw: unknown, fallback = 5, max = MAX_KNOWLEDGE_SEARCH_LIMIT): number {
+  return typeof raw === 'number' && Number.isFinite(raw)
+    ? Math.max(1, Math.min(max, Math.floor(raw)))
+    : fallback;
 }
 
 function requestObject(value: unknown): Record<string, unknown> {
@@ -219,7 +331,11 @@ async function resolveUiDistDir(explicit?: string): Promise<string> {
   }
 }
 
-export async function startDaemon(options: DaemonOptions): Promise<{ port: number }> {
+let activeDaemonInstances = 0;
+
+export async function startDaemon(
+  options: DaemonOptions,
+): Promise<{ port: number; close: () => Promise<void>; controlSecret: string }> {
   const uiDistDir = await resolveUiDistDir(options.uiDistDir);
   const piAgentDir =
     options.piAgentDir ??
@@ -231,9 +347,81 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     agentDir: piAgentDir,
   });
   await piRuntime.ensureAgentDir();
+
+  const strictAgentIdentity =
+    options.strictAgentIdentity ?? process.env.EDA_STRICT_AGENT_IDENTITY === '1';
+  const agentIdentityRegistry = new AgentIdentityRegistry({
+    piAgentDir,
+    controlSecret: options.controlSecret,
+  });
+
+  // V2-P1-03: Reference-counted ownership leases for shared SQLite stores, Rust worker & ORT neural models.
+  // Never register an unbounded per-startDaemon process.once('exit') hook!
+  activeDaemonInstances += 1;
+  const releaseWorkflowResources = acquireWorkflowResources();
+  const releaseRustWorkerLease = acquireRustWorkerLease();
+  const releaseNeuralModelsLease = acquireNeuralModelsLease();
+  let leasesReleased = false;
+  const releaseAllLeases = async (): Promise<void> => {
+    if (leasesReleased) return;
+    leasesReleased = true;
+    activeDaemonInstances = Math.max(0, activeDaemonInstances - 1);
+    const isLastDaemon = activeDaemonInstances === 0;
+    try { releaseWorkflowResources(); } catch { /* ignore */ }
+    try { releaseRustWorkerLease(); } catch { /* ignore */ }
+    try { releaseNeuralModelsLease(); } catch { /* ignore */ }
+    if (isLastDaemon) {
+      try { closeWorkflowResources(); } catch { /* ignore */ }
+      try { resetLcscCatalogStore(); } catch { /* ignore */ }
+      try { await drainAndShutdownRustWorker(); } catch { /* ignore */ }
+      try { await shutdownNeuralModels(); } catch { /* ignore */ }
+      try { resetDistilledRagCache(); } catch { /* ignore */ }
+    }
+  };
+
   const withCanvasLock = createCanvasMutex();
 
   const scheduler = new TaskGateScheduler(options.workspaceDir);
+  const layoutGateTickets = new Map<
+    string,
+    {
+      partitionKey: string;
+      identity: PcbBoardIdentity;
+      moduleId: string;
+      dispatchEpoch?: number;
+      boardRevision?: string;
+    }
+  >();
+  const revokedLayoutGateTickets = new Map<
+    string,
+    {
+      partitionKey: string;
+      moduleId: string;
+      reason: string;
+      revokedAt: number;
+    }
+  >();
+  const pcbGateRegistry = new PcbGateSchedulerRegistry({
+    persistPath: path.join(piAgentDir, 'pcb-gate-state.json'),
+    onBoardInvalidated: (key, reason) => {
+      invalidateTicketsForBoard(key);
+      for (const [ticketId, info] of Array.from(layoutGateTickets.entries())) {
+        if (info.partitionKey === key) {
+          layoutGateTickets.delete(ticketId);
+          if (revokedLayoutGateTickets.size >= 512) {
+            const oldest = revokedLayoutGateTickets.keys().next().value;
+            if (oldest) revokedLayoutGateTickets.delete(oldest);
+          }
+          revokedLayoutGateTickets.set(ticketId, {
+            partitionKey: key,
+            moduleId: info.moduleId,
+            reason,
+            revokedAt: Date.now(),
+          });
+        }
+      }
+    },
+  });
   const uiClients = new Set<WebSocket>();
 
   const broadcastState = (): void => {
@@ -739,7 +927,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     return null;
   };
   const pcbLayout = createPcbLayout(
-    bridge,
+    options.pcbCliOverride ?? bridge,
     withCanvasLock,
     undefined,
     undefined,
@@ -752,6 +940,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       const dir = resolveWorkspaceForProject(scene.target.project);
       return dir ? readPcbConstraints(dir) : null;
     },
+    { gateRegistry: pcbGateRegistry },
   );
   const chatProposals = createChatProposalStore();
   const getEdaEnvironment = createEdaEnvironment(bridge);
@@ -901,6 +1090,107 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     }],
   ]);
 
+  const PUBLIC_READ_ONLY_HEALTH_ENDPOINTS = new Set([
+    '/health',
+    '/api/eda/environment',
+    '/api/eda/pcb/rust-core/status',
+    '/api/eda/neural/status',
+  ]);
+  const PCB_GATE_STATUS_ROLES = [
+    'orchestrator',
+    'audit',
+    'pcb_handoff',
+    'pcb_floorplan',
+    'pcb_layout',
+    'pcb_review',
+    'general',
+  ] as const;
+  const PCB_CONSTRAINTS_READ_ROLES = [
+    'orchestrator',
+    'audit',
+    'pcb_handoff',
+    'pcb_floorplan',
+    'pcb_layout',
+    'pcb_review',
+    'general',
+  ] as const;
+  const PCB_GATE_ACTION_POLICIES: Record<
+    string,
+    { allowedRoles: readonly string[]; checkModuleScope?: boolean }
+  > = {
+    mark_brief_ready: { allowedRoles: ['audit', 'pcb_handoff', 'pcb_floorplan', 'general'] },
+    start_floorplan: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    lock_floorplan: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    lock_macro_workorders: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    dispatch_local: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    start_trunk: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    complete_trunk: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    reset: { allowedRoles: ['pcb_floorplan', 'orchestrator', 'general'] },
+    sync_board_revision: {
+      allowedRoles: ['pcb_floorplan', 'orchestrator', 'audit', 'pcb_handoff', 'pcb_review', 'general'],
+    },
+    complete_local: { allowedRoles: ['pcb_layout', 'general'], checkModuleScope: true },
+    fail_local: { allowedRoles: ['pcb_layout', 'general'], checkModuleScope: true },
+    submit_module_digest: { allowedRoles: ['pcb_layout', 'general'], checkModuleScope: true },
+    start_review: { allowedRoles: ['pcb_review', 'general'] },
+    submit_review: { allowedRoles: ['pcb_review', 'general'] },
+    complete_review: { allowedRoles: ['pcb_review', 'general'] },
+    enqueue_dispatch: { allowedRoles: ['pcb_review', 'general'] },
+    confirm_dispatch: { allowedRoles: ['orchestrator', 'pcb_review', 'general'] },
+    confirm_redispatch: { allowedRoles: ['orchestrator', 'pcb_review', 'general'] },
+  };
+  const AUTHENTICATED_GET_ROUTES = new Set([
+    '/api/eda/projects',
+    '/api/eda/pcb/brief',
+    '/api/eda/pcb/proposals',
+    '/api/eda/sch/electrical-verify',
+    '/api/workflow/plan',
+    '/api/workflow/module',
+    '/api/knowledge/modules',
+    '/api/knowledge/lessons',
+    '/api/memory/parts',
+    '/api/memory/stats',
+    '/api/memory/unified-reindex/status',
+    '/api/memory/catalog-reindex/status',
+    '/api/eda/worktrees',
+    '/api/eda/migration/state',
+    '/api/eda/migration/merge',
+  ]);
+  const READ_ONLY_POST_ROUTES = new Set([
+    '/api/knowledge/modules/search',
+    '/api/knowledge/lessons/search',
+    '/api/knowledge/dispatch-recall',
+    '/api/memory/parts/search',
+    '/api/parts/search',
+    '/api/parts/query',
+    '/api/parts/datasheet',
+    '/api/parts/ocr',
+    '/api/parts/radar',
+    '/api/vision/analyze',
+    '/api/web/search',
+    '/api/eda/cli/doc',
+    '/api/eda/pcb/overview',
+    '/api/eda/pcb/handoff/scan',
+    '/api/eda/pcb/inspect-selection',
+    '/api/eda/pcb/preview-copper',
+    '/api/eda/pcb/voxel-map',
+    '/api/eda/pcb/voxel-plan',
+    '/api/eda/pcb/topology-matrix',
+    '/api/eda/pcb/module-digests/load',
+    '/api/eda/pcb/full-audit',
+  ]);
+  const KNOWLEDGE_MODULE_RESERVED_PATHS = new Set([
+    '/api/knowledge/modules/search',
+    '/api/knowledge/modules/instantiate',
+    '/api/knowledge/modules/ingest',
+    '/api/knowledge/modules/seed',
+  ]);
+  const KNOWLEDGE_LESSON_RESERVED_PATHS = new Set([
+    '/api/knowledge/lessons/record',
+    '/api/knowledge/lessons/search',
+    '/api/knowledge/lessons/feedback',
+  ]);
+
   const ensureEdaConnected = async (): Promise<boolean> => {
     if (bridge.getContext().connected) return true;
     return await bridge.probeCliNow(true);
@@ -911,14 +1201,17 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-Eda-Identity-Token, X-Eda-Agent-Role, X-Eda-Session-Id, X-Eda-Module-Id, X-Eda-Dispatch-Epoch, X-Eda-Caller',
+    );
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
 
-    if (urlPath === '/health') {
+    if (urlPath === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
@@ -935,6 +1228,678 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    let cachedBodyState:
+      | { ok: true; value: Record<string, unknown> }
+      | { ok: false; error: unknown }
+      | null = null;
+    const readJsonBody = async (): Promise<Record<string, unknown>> => {
+      if (cachedBodyState) {
+        if (cachedBodyState.ok) return cachedBodyState.value;
+        throw cachedBodyState.error;
+      }
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+        }
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        if (!raw) {
+          cachedBodyState = { ok: true, value: {} };
+          return cachedBodyState.value;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (e) {
+          throw new InvalidJsonBodyError(`JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new InvalidJsonBodyError('请求体须为 JSON 对象');
+        }
+        cachedBodyState = { ok: true, value: parsed as Record<string, unknown> };
+        return cachedBodyState.value;
+      } catch (err) {
+        cachedBodyState = { ok: false, error: err };
+        throw err;
+      }
+    };
+
+    const resolvePcbBoardIdentity = (
+      bodyObj?: Record<string, unknown>,
+      query?: URLSearchParams,
+      fallbackSceneTarget?: { project?: string; pcb?: string } | null,
+    ): PcbBoardIdentity => {
+      const idObj =
+        bodyObj?.identity && typeof bodyObj.identity === 'object' && !Array.isArray(bodyObj.identity)
+          ? (bodyObj.identity as Record<string, unknown>)
+          : bodyObj?.gateIdentity &&
+              typeof bodyObj.gateIdentity === 'object' &&
+              !Array.isArray(bodyObj.gateIdentity)
+            ? (bodyObj.gateIdentity as Record<string, unknown>)
+            : undefined;
+      const pickStr = (...vals: unknown[]): string | undefined => {
+        for (const v of vals) {
+          if (typeof v === 'string' && v.trim()) return v.trim();
+        }
+        return undefined;
+      };
+      const workspacePath = pickStr(
+        idObj?.workspacePath,
+        idObj?.cwd,
+        bodyObj?.workspacePath,
+        bodyObj?.cwd,
+        query?.get('workspacePath'),
+        query?.get('cwd'),
+      );
+      const projectUuid = pickStr(
+        idObj?.projectUuid,
+        bodyObj?.projectUuid,
+        query?.get('projectUuid'),
+        fallbackSceneTarget?.project,
+      );
+      const pcbUuid = pickStr(
+        idObj?.pcbUuid,
+        bodyObj?.pcbUuid,
+        query?.get('pcbUuid'),
+        fallbackSceneTarget?.pcb,
+      );
+      const boardRevision = pickStr(
+        idObj?.boardRevision,
+        bodyObj?.boardRevision,
+        query?.get('boardRevision'),
+      );
+      if (!workspacePath && !projectUuid && !pcbUuid) {
+        const currentProj = projectsCache?.data.currentProjectUuid?.trim() || undefined;
+        const fallbackWs = resolveWorkspaceForProject() ?? options.workspaceDir;
+        return {
+          ...(fallbackWs ? { workspacePath: fallbackWs } : {}),
+          ...(currentProj ? { projectUuid: currentProj } : {}),
+          ...(boardRevision ? { boardRevision } : {}),
+        };
+      }
+      return {
+        ...(workspacePath ? { workspacePath } : {}),
+        ...(projectUuid ? { projectUuid } : {}),
+        ...(pcbUuid ? { pcbUuid } : {}),
+        ...(boardRevision ? { boardRevision } : {}),
+      };
+    };
+
+    const sendJson = (status: number, body: unknown): void => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    };
+
+    const extractScopeCandidates = (
+      bodyObj?: Record<string, unknown>,
+      query?: URLSearchParams,
+      ticket?: string,
+    ): { moduleIds: string[]; dispatchEpochs: number[] } => {
+      const moduleIds: string[] = [];
+      const dispatchEpochs: number[] = [];
+      const pushMod = (v: unknown) => {
+        if (typeof v === 'string' && v.trim()) {
+          const s = v.trim();
+          if (!moduleIds.includes(s)) moduleIds.push(s);
+        }
+      };
+      const pushEpoch = (v: unknown) => {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          if (!dispatchEpochs.includes(v)) dispatchEpochs.push(v);
+        } else if (typeof v === 'string' && v.trim()) {
+          const n = Number(v.trim());
+          if (Number.isFinite(n) && !dispatchEpochs.includes(n)) dispatchEpochs.push(n);
+        }
+      };
+      const payloadObj =
+        bodyObj?.payload && typeof bodyObj.payload === 'object' && !Array.isArray(bodyObj.payload)
+          ? (bodyObj.payload as Record<string, unknown>)
+          : undefined;
+      const workOrderObj =
+        bodyObj?.workOrder && typeof bodyObj.workOrder === 'object' && !Array.isArray(bodyObj.workOrder)
+          ? (bodyObj.workOrder as Record<string, unknown>)
+          : bodyObj?.work_order && typeof bodyObj.work_order === 'object' && !Array.isArray(bodyObj.work_order)
+            ? (bodyObj.work_order as Record<string, unknown>)
+            : undefined;
+      pushMod(bodyObj?.moduleId);
+      pushMod(bodyObj?.module_id);
+      pushMod(payloadObj?.moduleId);
+      pushMod(payloadObj?.module_id);
+      pushMod(workOrderObj?.moduleId);
+      pushMod(workOrderObj?.module_id);
+      pushMod(query?.get('moduleId'));
+      pushMod(query?.get('module_id'));
+      pushMod(readHeaderValue(req.headers, 'x-eda-module-id'));
+      pushEpoch(bodyObj?.dispatchEpoch);
+      pushEpoch(bodyObj?.dispatch_epoch);
+      pushEpoch(payloadObj?.dispatchEpoch);
+      pushEpoch(payloadObj?.dispatch_epoch);
+      pushEpoch(workOrderObj?.dispatchEpoch);
+      pushEpoch(workOrderObj?.dispatch_epoch);
+      pushEpoch(query?.get('dispatchEpoch'));
+      pushEpoch(query?.get('dispatch_epoch'));
+      pushEpoch(readHeaderValue(req.headers, 'x-eda-dispatch-epoch'));
+      if (ticket) {
+        const info = layoutGateTickets.get(ticket);
+        if (info) {
+          pushMod(info.moduleId);
+          pushEpoch(info.dispatchEpoch);
+        }
+      }
+      return { moduleIds, dispatchEpochs };
+    };
+
+    const enforceAgentRbac = (params: {
+      allowedRoles: readonly string[];
+      body?: Record<string, unknown>;
+      query?: URLSearchParams;
+      ticket?: string;
+      extraModuleId?: string;
+      extraDispatchEpoch?: number;
+      requireIdentityAlways?: boolean;
+      extraAllowedRoles?: readonly string[];
+      checkModuleScope?: boolean;
+    }): { ok: true; resolved: Extract<ResolvedRequestIdentity, { ok: true }> } | { ok: false } => {
+      const bodyRole = typeof params.body?.role === 'string' ? params.body.role : undefined;
+      const resolved = agentIdentityRegistry.resolveRequestIdentity(req.headers, bodyRole, {
+        ...(params.extraAllowedRoles ? { extraAllowedRoles: params.extraAllowedRoles } : {}),
+      });
+      const basePolicy = {
+        allowedRoles: params.allowedRoles,
+        requireIdentityAlways: params.requireIdentityAlways,
+        strictMode: strictAgentIdentity,
+        endpoint: urlPath,
+      };
+      if (!params.checkModuleScope) {
+        const auth = agentIdentityRegistry.authorizeEndpoint(resolved, basePolicy);
+        if (!auth.ok) {
+          sendJson(auth.status, { ok: false, code: auth.code, error: auth.error });
+          return { ok: false };
+        }
+        return { ok: true, resolved: resolved as Extract<ResolvedRequestIdentity, { ok: true }> };
+      }
+      const { moduleIds, dispatchEpochs } = extractScopeCandidates(params.body, params.query, params.ticket);
+      if (params.extraModuleId && !moduleIds.includes(params.extraModuleId)) {
+        moduleIds.push(params.extraModuleId);
+      }
+      if (
+        typeof params.extraDispatchEpoch === 'number' &&
+        Number.isFinite(params.extraDispatchEpoch) &&
+        !dispatchEpochs.includes(params.extraDispatchEpoch)
+      ) {
+        dispatchEpochs.push(params.extraDispatchEpoch);
+      }
+      const modList = moduleIds.length > 0 ? moduleIds : [undefined];
+      const epList = dispatchEpochs.length > 0 ? dispatchEpochs : [undefined];
+      for (const modId of modList) {
+        for (const ep of epList) {
+          const auth = agentIdentityRegistry.authorizeEndpoint(resolved, {
+            ...basePolicy,
+            ...(modId !== undefined ? { moduleId: modId } : {}),
+            ...(ep !== undefined ? { dispatchEpoch: ep } : {}),
+          });
+          if (!auth.ok) {
+            sendJson(auth.status, { ok: false, code: auth.code, error: auth.error });
+            return { ok: false };
+          }
+        }
+      }
+      return { ok: true, resolved: resolved as Extract<ResolvedRequestIdentity, { ok: true }> };
+    };
+
+    if (urlPath === '/api/agent/identity/register' && req.method === 'POST') {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!agentIdentityRegistry.verifyControlSecret(readHeaderValue(req.headers, 'x-eda-control-secret'))) {
+        sendJson(403, {
+          ok: false,
+          code: 'control_secret_required',
+          error: '权限拒绝：/api/agent/identity/register 仅允许携带有效控制面密钥 x-eda-control-secret 的受控主控面调用',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody();
+        const sessionId =
+          typeof body.sessionId === 'string'
+            ? body.sessionId
+            : typeof body.session_id === 'string'
+              ? body.session_id
+              : '';
+        const role = typeof body.role === 'string' ? body.role : '';
+        const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
+        const targetPage =
+          typeof body.targetPage === 'string'
+            ? body.targetPage
+            : typeof body.target_page === 'string'
+              ? body.target_page
+              : undefined;
+        const moduleId =
+          typeof body.moduleId === 'string'
+            ? body.moduleId
+            : typeof body.module_id === 'string'
+              ? body.module_id
+              : undefined;
+        const rawEpoch = body.dispatchEpoch ?? body.dispatch_epoch;
+        const dispatchEpoch =
+          typeof rawEpoch === 'number' && Number.isFinite(rawEpoch)
+            ? rawEpoch
+            : typeof rawEpoch === 'string' && rawEpoch.trim() && Number.isFinite(Number(rawEpoch))
+              ? Number(rawEpoch)
+              : undefined;
+        const rawTtl = body.ttlMs ?? body.ttl_ms;
+        const ttlMs = typeof rawTtl === 'number' && Number.isFinite(rawTtl) ? rawTtl : undefined;
+        const issued = agentIdentityRegistry.registerSession({
+          sessionId,
+          role,
+          ...(cwd ? { cwd } : {}),
+          ...(targetPage ? { targetPage } : {}),
+          ...(moduleId ? { moduleId } : {}),
+          ...(dispatchEpoch !== undefined ? { dispatchEpoch } : {}),
+          ...(ttlMs !== undefined ? { ttlMs } : {}),
+        });
+        sendJson(200, {
+          ok: true,
+          identityToken: issued.identityToken,
+          identity: issued.identity,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/agent/identity/revoke' && req.method === 'POST') {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!agentIdentityRegistry.verifyControlSecret(readHeaderValue(req.headers, 'x-eda-control-secret'))) {
+        sendJson(403, {
+          ok: false,
+          code: 'control_secret_required',
+          error: '权限拒绝：/api/agent/identity/revoke 仅允许携带有效控制面密钥 x-eda-control-secret 的受控主控面调用',
+        });
+        return;
+      }
+      try {
+        const body = await readJsonBody();
+        const sessionId =
+          typeof body.sessionId === 'string'
+            ? body.sessionId
+            : typeof body.session_id === 'string'
+              ? body.session_id
+              : undefined;
+        const identityToken =
+          typeof body.identityToken === 'string'
+            ? body.identityToken
+            : typeof body.identity_token === 'string'
+              ? body.identity_token
+              : undefined;
+        const result = agentIdentityRegistry.revokeSession({ sessionId, identityToken });
+        sendJson(200, {
+          ok: true,
+          revoked: result.revoked,
+          ...(result.revokedSessionId ? { sessionId: result.revokedSessionId } : {}),
+          ...(result.revokedJti ? { jti: result.revokedJti } : {}),
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/agent/whoami' && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      const resolved = agentIdentityRegistry.resolveRequestIdentity(req.headers);
+      if (!resolved.ok) {
+        sendJson(resolved.status, { ok: false, code: resolved.code, error: resolved.error });
+        return;
+      }
+      const rustCore = getRustCoreStatus();
+      const neuralRaw = getNeuralModelStatus();
+      const ragMeta = (() => {
+        try {
+          return getDistilledRagPackMeta();
+        } catch {
+          return null;
+        }
+      })();
+      const ragStats = (ragMeta?.stats ?? {}) as Record<string, unknown>;
+      const schemesStats = (ragStats.schemes ?? {}) as Record<string, unknown>;
+      const submodulesStats = (ragStats.submodules ?? {}) as Record<string, unknown>;
+      const ragSanitization = (ragMeta?.sanitization ?? {}) as Record<string, unknown>;
+      const runtimeHealth = {
+        rustCore: {
+          available: rustCore.available,
+          workerAlive: rustCore.workerAlive,
+          gnnModelAvailable: rustCore.gnnModelAvailable,
+          gnnTemplatesAvailable: rustCore.gnnTemplatesAvailable,
+        },
+        neuralModels: {
+          enabled: neuralRaw.enabled,
+          runtimeReady: neuralRaw.runtimeReady,
+          manifestLoaded: Boolean(neuralRaw.manifestPath),
+          providers: neuralRaw.providers,
+          modelsTotal: neuralRaw.models.length,
+          modelsPresent: neuralRaw.models.filter((m) => m.exists).length,
+          models: neuralRaw.models.map((m) => ({
+            id: m.id,
+            roster: m.roster,
+            version: m.version,
+            exists: m.exists,
+            shaVerified: m.shaVerified ?? null,
+          })),
+        },
+        distilledRag: {
+          available: Boolean(ragMeta),
+          packId: ragMeta?.pack_id ?? null,
+          schemaVersion: ragMeta?.schema_version ?? null,
+          schemesCount: typeof schemesStats.retained === 'number' ? schemesStats.retained : 0,
+          submodulesCount: typeof submodulesStats.retained === 'number' ? submodulesStats.retained : 0,
+          verifiedZeroCompetitor:
+            ragSanitization.verified_zero_competitor === true &&
+            Number(ragSanitization.competitor_hits ?? -1) === 0,
+          competitorHits: typeof ragSanitization.competitor_hits === 'number' ? ragSanitization.competitor_hits : null,
+        },
+      };
+      const id = resolved.identity;
+      const profile =
+        id && Object.prototype.hasOwnProperty.call(ROLE_PROFILES, id.role)
+          ? ROLE_PROFILES[id.role as CanonicalAgentRole]
+          : null;
+      sendJson(200, {
+        ok: true,
+        verified: resolved.verified,
+        authMode: resolved.authMode,
+        role: id?.role ?? null,
+        canonicalStage: profile?.stage ?? null,
+        canonicalStageRole: profile?.canonicalStageRole ?? null,
+        displayName:
+          profile?.displayName ?? (resolved.authMode === 'human_ui' ? 'Human Control Plane UI' : null),
+        sessionId: id?.sessionId ?? null,
+        cwd: id?.cwd ?? null,
+        targetPage: id?.targetPage ?? null,
+        moduleId: id?.moduleId ?? null,
+        dispatchEpoch: id?.dispatchEpoch ?? null,
+        allowedCapabilities: profile ? [...profile.allowedCapabilities] : [],
+        forbiddenCapabilities: profile ? [...profile.forbiddenCapabilities] : [],
+        runtimeHealth,
+      });
+      return;
+    }
+
+    // Centralized Deny-by-Default Route RBAC Dispatcher (P0-1 / P1-3 / P2-1):
+    // Exempts ONLY documented public read-only health probes (GET) and control-plane
+    // identity routes handled above. Every other /api/* route MUST pass RBAC before
+    // any handler logic or EDA connectivity check executes.
+    type DefaultRoutePolicy = {
+      allowedRoles: readonly string[];
+      requireIdentityAlways?: boolean;
+      extraAllowedRoles?: readonly string[];
+      checkModuleScope?: boolean;
+      ticket?: string;
+    };
+
+    const resolveDefaultRoutePolicy = (
+      method: string,
+      routePath: string,
+      body: Record<string, unknown> | undefined,
+      query: URLSearchParams,
+    ): DefaultRoutePolicy => {
+      const bodyTicket =
+        typeof body?.ticket === 'string' && body.ticket.trim()
+          ? body.ticket.trim()
+          : query.get('ticket')?.trim() || undefined;
+
+      if (method === 'GET') {
+        if (routePath === '/api/eda/pcb/ticket-context') {
+          return {
+            allowedRoles: ['pcb_layout', 'general'],
+            checkModuleScope: true,
+            ticket: bodyTicket,
+          };
+        }
+        if (routePath === '/api/eda/pcb/gate/status') {
+          return { allowedRoles: PCB_GATE_STATUS_ROLES };
+        }
+        if (routePath === '/api/eda/pcb/constraints') {
+          return { allowedRoles: PCB_CONSTRAINTS_READ_ROLES };
+        }
+        if (routePath === '/api/eda/pcb/layout') {
+          return { allowedRoles: ['pcb_layout', 'general'] };
+        }
+        if (
+          AUTHENTICATED_GET_ROUTES.has(routePath) ||
+          eprj3ReadRoutes.has(routePath) ||
+          (routePath.startsWith('/api/knowledge/modules/') && !KNOWLEDGE_MODULE_RESERVED_PATHS.has(routePath)) ||
+          (routePath.startsWith('/api/knowledge/lessons/') && !KNOWLEDGE_LESSON_RESERVED_PATHS.has(routePath)) ||
+          /^\/api\/memory\/parts\/[^/]+$/.test(routePath)
+        ) {
+          return { allowedRoles: CANONICAL_AGENT_ROLES };
+        }
+        return { allowedRoles: [] };
+      }
+
+      if (method === 'POST') {
+        if (routePath === '/api/knowledge/schemes/search') {
+          return { allowedRoles: ['orchestrator', 'selection', 'audit', 'pcb_handoff', 'general'] };
+        }
+        if (READ_ONLY_POST_ROUTES.has(routePath) || routePath.startsWith('/api/eda/inspect/')) {
+          return { allowedRoles: CANONICAL_AGENT_ROLES };
+        }
+        if (routePath === '/api/eda/pcb/constraints') {
+          if (body?.action === 'read') {
+            return { allowedRoles: PCB_CONSTRAINTS_READ_ROLES };
+          }
+          return { allowedRoles: ['pcb_layout', 'general'], checkModuleScope: true };
+        }
+        if (routePath === '/api/eda/pcb/handoff/save') {
+          return { allowedRoles: ['audit', 'pcb_handoff', 'general'] };
+        }
+        if (
+          routePath === '/api/eda/pcb/ticket-context' ||
+          routePath === '/api/eda/pcb/trial-edit' ||
+          routePath === '/api/eda/pcb/export-module-digest' ||
+          routePath === '/api/eda/pcb/layout'
+        ) {
+          return {
+            allowedRoles: ['pcb_layout', 'general'],
+            checkModuleScope: true,
+            ticket: bodyTicket,
+          };
+        }
+        if (
+          routePath === '/api/eda/pcb/floorplan/preview' ||
+          routePath === '/api/eda/pcb/floorplan/save' ||
+          routePath === '/api/eda/pcb/floorplan/draft' ||
+          routePath === '/api/eda/pcb/trunk-route/preview'
+        ) {
+          return { allowedRoles: ['pcb_floorplan', 'general'] };
+        }
+        if (routePath === '/api/eda/pcb/workorder/reconcile') {
+          return { allowedRoles: ['audit', 'pcb_handoff', 'pcb_floorplan', 'general'] };
+        }
+        if (routePath === '/api/eda/pcb/passive-array/plan') {
+          return { allowedRoles: ['pcb_layout', 'general'], checkModuleScope: true };
+        }
+        if (routePath === '/api/eda/pcb/gate/status') {
+          if (body?.action === undefined || body?.action === 'status') {
+            return { allowedRoles: PCB_GATE_STATUS_ROLES };
+          }
+          if (typeof body?.action === 'string') {
+            const action = body.action.trim();
+            if (action === 'record_verified_workorders') {
+              // Allow authenticated callers through to the handler's unconditional 403 forbidden_internal_action
+              // while still rejecting anonymous callers under strictAgentIdentity=true.
+              return { allowedRoles: CANONICAL_AGENT_ROLES };
+            }
+            const actionPolicy = PCB_GATE_ACTION_POLICIES[action];
+            if (actionPolicy) {
+              return {
+                allowedRoles: actionPolicy.allowedRoles,
+                checkModuleScope: actionPolicy.checkModuleScope,
+              };
+            }
+          }
+          return { allowedRoles: CANONICAL_AGENT_ROLES };
+        }
+        if (routePath === '/api/eda/rpc') {
+          const mode = body?.mode === 'mutate' ? 'mutate' : 'query';
+          return {
+            allowedRoles: mode === 'mutate' ? ['script'] : CANONICAL_AGENT_ROLES,
+            requireIdentityAlways: mode === 'mutate',
+          };
+        }
+        if (routePath === '/api/eda/sch/electrical-verify') {
+          return { allowedRoles: ['selection', 'audit', 'general'] };
+        }
+        if (routePath === '/api/eda/sch/audit') {
+          return { allowedRoles: ['audit', 'script', 'orchestrator', 'general'] };
+        }
+        if (routePath === '/api/eda/sch/tidy') {
+          return { allowedRoles: ['script', 'audit'], requireIdentityAlways: true };
+        }
+        if (routePath === '/api/eda/sch/ensure-page') {
+          return {
+            allowedRoles: ['orchestrator', 'script', 'audit', 'system'],
+            requireIdentityAlways: true,
+            extraAllowedRoles: ['system'],
+          };
+        }
+        if (routePath.startsWith('/api/eda/sch/')) {
+          const allowedRoles =
+            routePath === '/api/eda/sch/connect' || routePath === '/api/eda/sch/edit'
+              ? ['script', 'audit']
+              : ['script'];
+          return { allowedRoles, requireIdentityAlways: true };
+        }
+        if (routePath === '/api/workflow/plan') {
+          return { allowedRoles: ['orchestrator', 'general'] };
+        }
+        if (routePath === '/api/workflow/artifact' || routePath === '/api/workflow/task-status') {
+          return { allowedRoles: ['orchestrator', 'selection', 'script', 'audit', 'general'] };
+        }
+        if (routePath === '/api/knowledge/lessons/record') {
+          const rawTrust =
+            typeof body?.trust_level === 'string'
+              ? body.trust_level.trim().toLowerCase()
+              : typeof body?.trustLevel === 'string'
+                ? body.trustLevel.trim().toLowerCase()
+                : body?.kind === 'guideline'
+                  ? 'verified'
+                  : 'candidate';
+          if (rawTrust === 'verified' || rawTrust === 'board_proven') {
+            return { allowedRoles: ['audit', 'pcb_review', 'orchestrator'] };
+          }
+          return { allowedRoles: CANONICAL_AGENT_ROLES };
+        }
+        if (routePath === '/api/knowledge/lessons/feedback') {
+          return { allowedRoles: ['pcb_review', 'audit', 'orchestrator', 'general'] };
+        }
+        if (routePath === '/api/knowledge/modules/instantiate') {
+          return { allowedRoles: ['selection', 'audit', 'orchestrator', 'general'] };
+        }
+        if (routePath === '/api/knowledge/modules/ingest') {
+          return { allowedRoles: ['audit', 'orchestrator', 'selection', 'general'] };
+        }
+        if (routePath === '/api/knowledge/modules/seed') {
+          return { allowedRoles: ['orchestrator', 'general'] };
+        }
+        if (routePath.startsWith('/api/knowledge/modules/') && routePath.endsWith('/verify')) {
+          return { allowedRoles: ['audit', 'orchestrator', 'general'] };
+        }
+        if (routePath === '/api/memory/parts' || routePath === '/api/parts/datasheet-facts') {
+          return { allowedRoles: ['selection', 'audit', 'orchestrator', 'general'] };
+        }
+        if (routePath === '/api/eda/neural/reload' || routePath === '/api/eda/neural/test') {
+          return { allowedRoles: [] };
+        }
+        // Admin/maintenance mutations (memory reindex/compact/merge/restore/export/space/test,
+        // ocr/vision test, proposals/dismiss, migration/*, workspace/*, worktrees) + deny-by-default fallback:
+        return { allowedRoles: [] };
+      }
+
+      if (method === 'PATCH' || method === 'DELETE') {
+        if (
+          routePath.startsWith('/api/knowledge/modules/') &&
+          !KNOWLEDGE_MODULE_RESERVED_PATHS.has(routePath) &&
+          !routePath.endsWith('/verify')
+        ) {
+          return { allowedRoles: ['audit', 'orchestrator', 'general'] };
+        }
+        if (
+          routePath.startsWith('/api/knowledge/lessons/') &&
+          !KNOWLEDGE_LESSON_RESERVED_PATHS.has(routePath)
+        ) {
+          if (method === 'PATCH') {
+            const rawTrust =
+              typeof body?.trust_level === 'string'
+                ? body.trust_level.trim().toLowerCase()
+                : typeof body?.trustLevel === 'string'
+                  ? body.trustLevel.trim().toLowerCase()
+                  : '';
+            if (rawTrust === 'verified' || rawTrust === 'board_proven') {
+              return { allowedRoles: ['audit', 'pcb_review', 'orchestrator'] };
+            }
+          }
+          return { allowedRoles: ['audit', 'pcb_review', 'orchestrator', 'general'] };
+        }
+        // Admin/maintenance PATCH/DELETE (e.g. /api/memory/parts/:id, /api/eda/migration/staging) + fallback:
+        return { allowedRoles: [] };
+      }
+
+      // Deny-by-default fallback for any other HTTP method (e.g. PUT) under /api/*
+      return { allowedRoles: [] };
+    };
+
+    const enforceDefaultRouteRbac = async (): Promise<boolean> => {
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && PUBLIC_READ_ONLY_HEALTH_ENDPOINTS.has(urlPath)) {
+        return true;
+      }
+      if (urlPath === '/api/eda/pcb/layout') {
+        // Server-to-server only. Never inherit wildcard CORS even on 403 RBAC denials.
+        res.removeHeader('Access-Control-Allow-Origin');
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+      const isBinaryUpload =
+        method === 'POST' &&
+        urlPath === '/api/memory/merge-package' &&
+        contentType.includes('application/octet-stream');
+
+      let body: Record<string, unknown> | undefined;
+      if (method !== 'GET' && method !== 'HEAD' && !isBinaryUpload) {
+        try {
+          body = await readJsonBody();
+        } catch {
+          // Malformed JSON: still enforce header-level RBAC before letting authorized callers hit handler 400.
+          const headerPolicy = resolveDefaultRoutePolicy(method, urlPath, undefined, reqUrl.searchParams);
+          return enforceAgentRbac({
+            allowedRoles: headerPolicy.allowedRoles,
+            query: reqUrl.searchParams,
+            ticket: headerPolicy.ticket,
+            requireIdentityAlways: headerPolicy.requireIdentityAlways,
+            extraAllowedRoles: headerPolicy.extraAllowedRoles,
+            checkModuleScope: headerPolicy.checkModuleScope,
+          }).ok;
+        }
+      }
+
+      const policy = resolveDefaultRoutePolicy(method, urlPath, body, reqUrl.searchParams);
+      return enforceAgentRbac({
+        allowedRoles: policy.allowedRoles,
+        body,
+        query: reqUrl.searchParams,
+        ticket: policy.ticket,
+        requireIdentityAlways: policy.requireIdentityAlways,
+        extraAllowedRoles: policy.extraAllowedRoles,
+        checkModuleScope: policy.checkModuleScope,
+      }).ok;
+    };
+
+    if (urlPath.startsWith('/api/') && !(await enforceDefaultRouteRbac())) {
+      return;
+    }
+
     if (urlPath === '/api/eda/projects' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       const force = (req.url ?? '').includes('force=1');
@@ -943,20 +1908,6 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
-    const readJsonBody = async (): Promise<Record<string, unknown>> => {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-      }
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-    };
-
-    const sendJson = (status: number, body: unknown): void => {
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(body));
-    };
-
     if (urlPath === '/api/eda/pcb/overview' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
@@ -964,7 +1915,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           typeof body.cwd === 'string' && body.cwd.trim()
             ? body.cwd.trim()
             : resolveWorkspaceForProject();
-        const sessions = await listPcbGuiSessions(bridge).catch(() => []);
+        const sessions = await listPcbGuiSessions(options.pcbCliOverride ?? bridge).catch(() => []);
         const brief = cwd ? readPcbBrief(cwd) : null;
         let activeBoard: Record<string, unknown> | undefined;
         let captureError: string | undefined;
@@ -972,7 +1923,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
         if (sessions.length > 0 && (requestedSession || sessions.length === 1)) {
           try {
-            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
             const boardW =
               Math.round((snap.scene.board.maxXNm - snap.scene.board.minXNm) / 10_000) / 100;
             const boardH =
@@ -1038,24 +1989,39 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         let pcbNote: string | undefined;
         if (includePcb) {
           try {
-            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
             pcbScene = snap.scene;
           } catch (err) {
             pcbNote = err instanceof Error ? err.message : String(err);
           }
         }
         const scan = scanProjectForPcbHandoff(cwd, pcbScene);
-        if (pcbScene && scan.pcb?.decoupling_candidates?.length) {
+        if (
+          pcbScene &&
+          ((scan.pcb?.decoupling_candidates?.length ?? 0) > 0 ||
+            (scan.pcb?.anchors_and_ics?.length ?? 0) > 0)
+        ) {
           try {
             const schPlacements = await collectSchematicPlacementsReadOnly(bridge, { maxPages: 12, timeoutMs: 2500 });
             const gnnHints = await analyzeBoardDecouplingGnn(pcbScene, {
               schPlacements: schPlacements.size > 0 ? schPlacements : undefined,
             });
-            if (gnnHints.size > 0) {
+            if (gnnHints.size > 0 && scan.pcb) {
               for (const cand of scan.pcb.decoupling_candidates) {
                 const hint = gnnHints.get(cand.ref.toUpperCase());
                 if (hint) {
                   Object.assign(cand, {
+                    gnn_role: hint.role,
+                    gnn_confidence: hint.confidence,
+                    gnn_schematic_used: hint.schematic_used,
+                    gnn_top_owners: hint.top_owners,
+                  });
+                }
+              }
+              for (const passive of scan.pcb.signal_passives) {
+                const hint = gnnHints.get(passive.ref.toUpperCase());
+                if (hint) {
+                  Object.assign(passive, {
                     gnn_role: hint.role,
                     gnn_confidence: hint.confidence,
                     gnn_schematic_used: hint.schematic_used,
@@ -1078,6 +2044,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/pcb/handoff/save' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['audit', 'pcb_handoff', 'general'], body }).ok) {
+          return;
+        }
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim()
             ? body.cwd.trim()
@@ -1086,15 +2055,103 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
           return;
         }
+        const hasPcbRag =
+          body.pcb_rag_pack !== undefined ||
+          body.pcbRagPack !== undefined ||
+          body.pcb_rag_candidates !== undefined ||
+          body.pcbRagCandidates !== undefined;
+        let pcbRagResult: ReturnType<typeof evaluatePcbHandoffRagGate> | undefined;
+        if (hasPcbRag) {
+          const rawPack = (body.pcb_rag_pack ?? body.pcbRagPack) as RagPack | undefined;
+          const rawCandidates = (body.pcb_rag_candidates ?? body.pcbRagCandidates) as RagCandidate[] | undefined;
+          const rawBudget = (body.pcb_rag_budget ?? body.pcbRagBudget) as Partial<RagPackBudget> | undefined;
+          const ragHumanConfirmed =
+            typeof body.rag_human_confirmed === 'boolean'
+              ? body.rag_human_confirmed
+              : typeof body.ragHumanConfirmed === 'boolean'
+                ? body.ragHumanConfirmed
+                : undefined;
+          const ragConfirmedSnapshotVersion =
+            typeof body.rag_confirmed_snapshot_version === 'string'
+              ? body.rag_confirmed_snapshot_version
+              : typeof body.ragConfirmedSnapshotVersion === 'string'
+                ? body.ragConfirmedSnapshotVersion
+                : undefined;
+          pcbRagResult = evaluatePcbHandoffRagGate({
+            ...(rawPack && typeof rawPack === 'object' ? { pcbRagPack: rawPack } : {}),
+            ...(Array.isArray(rawCandidates) ? { pcbRagCandidates: rawCandidates } : {}),
+            ...(rawBudget && typeof rawBudget === 'object' ? { pcbRagBudget: rawBudget } : {}),
+            ...(ragHumanConfirmed !== undefined ? { ragHumanConfirmed } : {}),
+            ...(ragConfirmedSnapshotVersion !== undefined ? { ragConfirmedSnapshotVersion } : {}),
+          });
+          if (!pcbRagResult.gate.allowed) {
+            sendJson(409, {
+              ok: false,
+              needs_human_confirm: true,
+              error:
+                pcbRagResult.gate.reason ??
+                'PCB Handoff Dual-RAG 存在溢出硬锚或证据冲突，需人工确认快照版本后方可保存',
+              rag_pack: {
+                snapshotVersion: pcbRagResult.gate.snapshotVersion,
+                droppedIds: pcbRagResult.gate.droppedIds,
+                conflicts: pcbRagResult.gate.conflicts,
+                warnings: pcbRagResult.gate.warnings,
+                gateAllowed: false,
+                gateReason: pcbRagResult.gate.reason,
+                rejectedNonPcbCount: pcbRagResult.rejectedNonPcbCount,
+              },
+            });
+            return;
+          }
+        }
         const payload =
           typeof body.brief_yaml === 'string' && body.brief_yaml.trim()
             ? (await import('yaml')).parse(body.brief_yaml)
             : body.brief;
         const saved = savePcbBrief(cwd, payload);
+        let ragPackMeta: Record<string, unknown> | undefined;
+        if (pcbRagResult) {
+          const ragPackPath = path.join(cwd, '.eda-agent', 'pcb-handoff.rag-pack.json');
+          await fs.mkdir(path.dirname(ragPackPath), { recursive: true });
+          await fs.writeFile(
+            ragPackPath,
+            JSON.stringify(
+              {
+                snapshotVersion: pcbRagResult.gate.snapshotVersion,
+                stage: 'pcb',
+                packedIds: pcbRagResult.gate.packedIds,
+                droppedIds: pcbRagResult.gate.droppedIds,
+                dropped: pcbRagResult.pack.dropped,
+                conflicts: pcbRagResult.pack.conflicts,
+                warnings: pcbRagResult.gate.warnings,
+                needsHumanConfirm: pcbRagResult.pack.needsHumanConfirm,
+                gateAllowed: true,
+                totalChars: pcbRagResult.pack.totalChars,
+                rejectedNonPcbCount: pcbRagResult.rejectedNonPcbCount,
+                createdAt: Date.now(),
+              },
+              null,
+              2,
+            ) + '\n',
+            'utf8',
+          );
+          ragPackMeta = {
+            snapshotVersion: pcbRagResult.gate.snapshotVersion,
+            packedIds: pcbRagResult.gate.packedIds,
+            droppedIds: pcbRagResult.gate.droppedIds,
+            conflicts: pcbRagResult.gate.conflicts,
+            warnings: pcbRagResult.gate.warnings,
+            needsHumanConfirm: pcbRagResult.pack.needsHumanConfirm,
+            gateAllowed: true,
+            rejectedNonPcbCount: pcbRagResult.rejectedNonPcbCount,
+            packPath: ragPackPath.replace(/\\/g, '/'),
+          };
+        }
         sendJson(200, {
           ok: true,
           yaml_path: saved.yamlPath,
           md_path: saved.mdPath,
+          ...(ragPackMeta ? { rag_pack: ragPackMeta } : {}),
           summary: {
             source: saved.brief.source,
             project_name: saved.brief.project_name,
@@ -1126,11 +2183,26 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
-    if (urlPath === '/api/eda/pcb/ticket-context' && req.method === 'GET') {
+    if (urlPath === '/api/eda/pcb/ticket-context' && (req.method === 'GET' || req.method === 'POST')) {
       try {
         const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-        const ticket = reqUrl.searchParams.get('ticket')?.trim() || '';
-        const shouldRenew = reqUrl.searchParams.get('renew') === '1';
+        const body = req.method === 'POST' ? await readJsonBody() : undefined;
+        const ticket =
+          reqUrl.searchParams.get('ticket')?.trim() ||
+          (typeof body?.ticket === 'string' ? body.ticket.trim() : '') ||
+          '';
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['pcb_layout', 'general'],
+            body,
+            query: reqUrl.searchParams,
+            ticket: ticket || undefined,
+            checkModuleScope: true,
+          }).ok
+        ) {
+          return;
+        }
+        const shouldRenew = reqUrl.searchParams.get('renew') === '1' || body?.renew === true;
         if (ticket && shouldRenew) {
           pcbLayout.renewTicket(ticket);
         }
@@ -1401,6 +2473,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const body = await readJsonBody();
         const ticket = typeof body.ticket === 'string' ? body.ticket.trim() : '';
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['pcb_layout', 'general'],
+            body,
+            ticket: ticket || undefined,
+            checkModuleScope: true,
+          }).ok
+        ) {
+          return;
+        }
         if (!ticket) {
           sendJson(400, { ok: false, error: '缺少预览票据 ticket，请先调用 eda_pcb_inspect_selection' });
           return;
@@ -1587,19 +2669,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             return;
           }
         }
-        const preview = (await pcbLayout.previewCopperForPlan(ticket, planOverride, choice)) as {
-          segments: Array<{ id: string; net: string; status: string; widthMm?: number; reason?: string }>;
-          exits: number;
-          unresolvedExits: number;
-          widthMm: number;
-          padMm: number;
-          trackMm: number;
-          edgeMm: number;
-          effectiveChoice?: 'best' | 'translation' | 'before';
-        };
+        const preview = await pcbLayout.previewCopperForPlan(ticket, planOverride, choice);
         const proposed = preview.segments.filter((s) => s.status === 'proposed');
         const unsupported = preview.segments.filter((s) => s.status === 'unsupported');
         const proposedNets = [...new Set(proposed.map((s) => s.net))];
+        const verificationBlocked = Boolean(
+          preview.verification &&
+            (!preview.verification.complete ||
+              !preview.verification.spacingPass ||
+              preview.verification.conflicts !== 0),
+        );
         if (targetProposal) {
           chatProposals.attachCopper(targetProposal.id, {
             proposedCount: proposed.length,
@@ -1629,9 +2708,14 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           unresolved_exits: preview.unresolvedExits,
           proposed_nets: proposedNets,
           unsupported_items: unsupported.map((s) => ({ net: s.net, reason: s.reason ?? '需人工核实' })),
-          note: targetProposal
-            ? '已完成该多步试排方案的 3D 实体补引线核验（已同步附加到工作台待审卡片），未向画布写入铜线。'
-            : '仅做 3D 实体可核验铜线预估，未向画布写入铜线。',
+          ...(preview.verification ? { verification: preview.verification } : {}),
+          ...(preview.rescueGate ? { rescue_gate_state: preview.rescueGate.state } : {}),
+          verified_clean: Boolean(preview.verifiedClean),
+          note: verificationBlocked
+            ? `⚠️ Rust 3D 终验未通过（complete=${preview.verification?.complete}, conflicts=${preview.verification?.conflicts ?? preview.verification?.conflictsLowerBound}），未向画布写入铜线。`
+            : targetProposal
+              ? '已完成该多步试排方案的 3D 实体补引线核验（已同步附加到工作台待审卡片），未向画布写入铜线。'
+              : '仅做 3D 实体可核验铜线预估，未向画布写入铜线。',
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -1706,6 +2790,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           activeHintsCount: pcbLayout.getTicketRouteHints(ticket).length,
           segments: preview.segments,
           vias: preview.vias,
+          ...(preview.verification ? { verification: preview.verification } : {}),
+          ...(preview.rescueGate ? { rescueGate: preview.rescueGate } : {}),
         });
         sendJson(200, {
           ok: true,
@@ -1898,8 +2984,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               activeHintsCount,
               segments: afterPreview.segments,
               vias: afterPreview.vias,
+              ...(afterPreview.verification ? { verification: afterPreview.verification } : {}),
+              ...(afterPreview.rescueGate ? { rescueGate: afterPreview.rescueGate } : {}),
             })
           : null;
+        const afterVerificationBlocked = Boolean(
+          afterPreview.verification &&
+            (!afterPreview.verification.complete ||
+              !afterPreview.verification.spacingPass ||
+              afterPreview.verification.conflicts !== 0),
+        );
 
         sendJson(200, {
           ok: true,
@@ -1911,13 +3005,16 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           ...(metricsDiff ? { metrics_diff: metricsDiff } : {}),
           hints_applied: translatedHints.length,
           active_hints_count: activeHintsCount,
+          verified_clean: Boolean(afterPreview.verifiedClean),
           ...(formatted ?? {}),
           note:
             pendingCollisions.length > 0
               ? `已完成 3D 网格规划更新（尚有 ${pendingCollisions.length} 处临时重叠，请继续按网格挪开冲突邻件清零碰撞）。`
-              : unresolved.length === 0
-                ? `✅ 3D 网格规划已生效且全部 ${proposed.length} 段铜线（${afterPreview.vias.length} 过孔）已 0 冲突连通！工作台「3. 走线」已同步使用本次三维走廊规划。`
-                : `已完成 3D 网格重算：连通 ${proposed.length} 段（${afterPreview.vias.length} 过孔），仍有 ${unresolved.length} 处未连通（已在矩阵标 !），可继续涂 corridor 或在 v 格点放 via 引导。`,
+              : afterVerificationBlocked
+                ? `⚠️ 已完成 3D 网格重算（连通 ${proposed.length} 段，${afterPreview.vias.length} 过孔），但 Rust 终验未通过（complete=${afterPreview.verification?.complete}, conflicts=${afterPreview.verification?.conflicts ?? afterPreview.verification?.conflictsLowerBound}），请根据 rescue_gate/hotspots 调整后再采纳。`
+                : unresolved.length === 0
+                  ? `✅ 3D 网格规划已生效且全部 ${proposed.length} 段铜线（${afterPreview.vias.length} 过孔）已通过终验 0 冲突连通！工作台「3. 走线」已同步使用本次三维走廊规划。`
+                  : `已完成 3D 网格重算：连通 ${proposed.length} 段（${afterPreview.vias.length} 过孔），仍有 ${unresolved.length} 处未连通（已在矩阵标 !），可继续涂 corridor 或在 v 格点放 via 引导。`,
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -1998,6 +3095,17 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/pcb/export-module-digest' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        const initialTicket = typeof body.ticket === 'string' && body.ticket.trim() ? body.ticket.trim() : '';
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['pcb_layout', 'general'],
+            body,
+            ticket: initialTicket || undefined,
+            checkModuleScope: true,
+          }).ok
+        ) {
+          return;
+        }
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim()
             ? body.cwd.trim()
@@ -2045,6 +3153,17 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             m.anchor_refs.some((r) => r.toUpperCase() === ctx.review.anchor.ref.toUpperCase()),
           )?.id ||
           `mod_${ctx.review.anchor.ref.toLowerCase()}`;
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['pcb_layout', 'general'],
+            body,
+            ticket,
+            extraModuleId: moduleId,
+            checkModuleScope: true,
+          }).ok
+        ) {
+          return;
+        }
         let copper = null;
         if (body.include_copper === true) {
           try {
@@ -2156,7 +3275,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
             scene = snap.scene;
           } catch {
             /* best-effort live PCB read */
@@ -2178,6 +3297,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/pcb/floorplan/preview' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['pcb_floorplan', 'general'], body }).ok) {
+          return;
+        }
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim()
             ? body.cwd.trim()
@@ -2192,7 +3314,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
             scene = snap.scene;
           } catch {
             /* offline floorplan preview is fine without live PCB */
@@ -2209,6 +3331,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/pcb/floorplan/save' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['pcb_floorplan', 'general'], body }).ok) {
+          return;
+        }
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim()
             ? body.cwd.trim()
@@ -2248,6 +3373,168 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    if (urlPath === '/api/eda/pcb/floorplan/draft' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['pcb_floorplan', 'general'], body }).ok) {
+          return;
+        }
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim()
+            ? body.cwd.trim()
+            : resolveWorkspaceForProject();
+        const brief: PcbBrief | null =
+          body.brief && typeof body.brief === 'object' && !Array.isArray(body.brief)
+            ? (body.brief as PcbBrief)
+            : cwd
+              ? readPcbBrief(cwd)
+              : null;
+        let scene: Parameters<typeof buildMacroFloorplanDraft>[0] | null =
+          body.scene && typeof body.scene === 'object' && !Array.isArray(body.scene)
+            ? (body.scene as Parameters<typeof buildMacroFloorplanDraft>[0])
+            : null;
+        const idObj =
+          body.identity && typeof body.identity === 'object' && !Array.isArray(body.identity)
+            ? (body.identity as Record<string, unknown>)
+            : undefined;
+        const gateIdObj =
+          body.gateIdentity && typeof body.gateIdentity === 'object' && !Array.isArray(body.gateIdentity)
+            ? (body.gateIdentity as Record<string, unknown>)
+            : undefined;
+        const revCheck = resolveAndVerifyBoardRevisionInput({
+          top: body.boardRevision,
+          identity: idObj?.boardRevision,
+          gateIdentity: gateIdObj?.boardRevision,
+        });
+        if (!revCheck.ok) {
+          sendJson(409, { ok: false, code: revCheck.code, error: revCheck.error });
+          return;
+        }
+        const hasExplicitIdentity = Boolean(
+          idObj ||
+            gateIdObj ||
+            (typeof body.projectUuid === 'string' && body.projectUuid.trim()) ||
+            (typeof body.pcbUuid === 'string' && body.pcbUuid.trim()),
+        );
+        if (!scene) {
+          const requestedSession =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+          scene = snap.scene;
+        } else if (hasExplicitIdentity) {
+          const explicitIdentity = resolvePcbBoardIdentity(body);
+          const sceneCheck = validateSceneMatchesIdentity(scene, explicitIdentity);
+          if (!sceneCheck.ok) {
+            sendJson(409, {
+              ok: false,
+              code: sceneCheck.code,
+              error: sceneCheck.error,
+              partitionKey: normalizeBoardPartitionKey(explicitIdentity),
+            });
+            return;
+          }
+        }
+        const draftOpts: Parameters<typeof buildMacroFloorplanDraft>[2] = {
+          ...(body.moduleMap && typeof body.moduleMap === 'object' && !Array.isArray(body.moduleMap)
+            ? { moduleMap: body.moduleMap as Record<string, string> }
+            : {}),
+          ...(Array.isArray(body.lockedRefs) ? { lockedRefs: body.lockedRefs.map(String) } : {}),
+          ...(body.schematicCoords && typeof body.schematicCoords === 'object' && !Array.isArray(body.schematicCoords)
+            ? { schematicCoords: body.schematicCoords as NonNullable<Parameters<typeof buildMacroFloorplanDraft>[2]>['schematicCoords'] }
+            : {}),
+          ...(typeof body.densityFactor === 'number' ? { densityFactor: body.densityFactor } : {}),
+          ...(typeof body.minModuleGapMm === 'number' ? { minModuleGapMm: body.minModuleGapMm } : {}),
+          ...(typeof body.edgeMarginMm === 'number' ? { edgeMarginMm: body.edgeMarginMm } : {}),
+          ...(typeof body.legalizeWithRust === 'boolean' ? { legalizeWithRust: body.legalizeWithRust } : {}),
+          ...(body.partitionOptions && typeof body.partitionOptions === 'object' && !Array.isArray(body.partitionOptions)
+            ? { partitionOptions: body.partitionOptions as NonNullable<Parameters<typeof buildMacroFloorplanDraft>[2]>['partitionOptions'] }
+            : {}),
+          ...(body.reconcileOptions && typeof body.reconcileOptions === 'object' && !Array.isArray(body.reconcileOptions)
+            ? { reconcileOptions: body.reconcileOptions as NonNullable<Parameters<typeof buildMacroFloorplanDraft>[2]>['reconcileOptions'] }
+            : {}),
+          ...(body.moduleSpecs && typeof body.moduleSpecs === 'object' && !Array.isArray(body.moduleSpecs)
+            ? { moduleSpecs: body.moduleSpecs as NonNullable<Parameters<typeof buildMacroFloorplanDraft>[2]>['moduleSpecs'] }
+            : {}),
+          ...(Array.isArray(body.layoutGuidelines)
+            ? { layoutGuidelines: body.layoutGuidelines as NonNullable<Parameters<typeof buildMacroFloorplanDraft>[2]>['layoutGuidelines'] }
+            : {}),
+        };
+        const draft = await buildMacroFloorplanDraft(scene, brief, draftOpts);
+        const wantLock = body.lock === true || body.autoLock === true;
+        const identity = resolvePcbBoardIdentity(body, undefined, scene.target);
+        let verifiedWorkOrdersHash: string | undefined;
+        if (draft.lockable === true && draft.workOrders.length > 0) {
+          const rec = pcbGateRegistry.recordVerifiedWorkOrders(identity, draft.workOrders, {
+            ...(revCheck.boardRevision ? { boardRevision: revCheck.boardRevision } : {}),
+            source: 'floorplan_draft',
+          });
+          if (!rec.ok) {
+            sendJson(409, {
+              ok: false,
+              code: rec.code,
+              error: rec.error ?? '已核验工单登记被 PCB 门禁拒绝',
+              locked: false,
+              partitionKey: normalizeBoardPartitionKey(identity),
+              ...draft,
+            });
+            return;
+          }
+          verifiedWorkOrdersHash = rec.verifiedWorkOrdersHash;
+        }
+        if (wantLock) {
+          if (draft.lockable !== true) {
+            sendJson(409, {
+              ok: false,
+              code: 'draft_not_lockable',
+              error: `整板宏规划草案不可锁单 (lockable=false, baselineStatus=${draft.baselineStatus}, feasible=${draft.feasible})`,
+              locked: false,
+              ...draft,
+            });
+            return;
+          }
+          const lockExec = pcbGateRegistry.executeAction(identity, 'lock_floorplan', {
+            workOrders: draft.workOrders,
+            ...(revCheck.boardRevision ? { boardRevision: revCheck.boardRevision } : {}),
+            ...(idObj ? { identity: idObj } : {}),
+            ...(gateIdObj ? { gateIdentity: gateIdObj } : {}),
+          });
+          if (!lockExec.ok) {
+            sendJson(409, {
+              ok: false,
+              ...(lockExec.actionResult.code ? { code: lockExec.actionResult.code } : {}),
+              error: lockExec.actionResult.error ?? '锁单被 PCB 门禁拒绝',
+              locked: false,
+              partitionKey: lockExec.partitionKey,
+              lockResult: lockExec.actionResult,
+              snapshot: lockExec.snapshot,
+              ...draft,
+            });
+            return;
+          }
+          sendJson(200, {
+            ok: true,
+            locked: true,
+            partitionKey: lockExec.partitionKey,
+            ...(verifiedWorkOrdersHash ? { verifiedWorkOrdersHash } : {}),
+            lockResult: lockExec.actionResult,
+            snapshot: lockExec.snapshot,
+            ...draft,
+          });
+          return;
+        }
+        sendJson(200, {
+          ok: true,
+          ...(verifiedWorkOrdersHash
+            ? { verifiedWorkOrdersHash, partitionKey: normalizeBoardPartitionKey(identity) }
+            : {}),
+          ...draft,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
     if (urlPath === '/api/eda/pcb/module-digests/load' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
@@ -2272,6 +3559,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/pcb/trunk-route/preview' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['pcb_floorplan', 'general'], body }).ok) {
+          return;
+        }
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim()
             ? body.cwd.trim()
@@ -2311,7 +3601,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
             scene = snap.scene;
           } catch {
             /* offline contract audit still works without live PCB */
@@ -2358,8 +3648,452 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    const isStrictAnonymousHealthCaller = (): boolean => {
+      if (!strictAgentIdentity) return false;
+      const resolved = agentIdentityRegistry.resolveRequestIdentity(req.headers);
+      return !resolved.ok || !resolved.verified;
+    };
+
+    const redactHealthPaths = (val: unknown): unknown => {
+      if (typeof val === 'string') {
+        if (/^[A-Za-z]:[\\/]/.test(val) || /^\/(?:Users|home|var|opt|etc|tmp|mnt|srv)\//.test(val)) {
+          return '[redacted]';
+        }
+        return val
+          .replace(/[A-Za-z]:[\\/][^\s"'`(),;]+/g, '[redacted]')
+          .replace(/\/(?:Users|home|var|opt|etc|tmp|mnt|srv)\/[^\s"'`(),;]+/g, '[redacted]');
+      }
+      if (Array.isArray(val)) return val.map(redactHealthPaths);
+      if (val && typeof val === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (/path|dir|binary|script|python|executable|home/i.test(k)) continue;
+          out[k] = redactHealthPaths(v);
+        }
+        return out;
+      }
+      return val;
+    };
+
     if (urlPath === '/api/eda/pcb/rust-core/status' && req.method === 'GET') {
-      sendJson(200, { ok: true, ...getRustCoreStatus() });
+      const payload = { ok: true, ...getRustCoreStatus() };
+      sendJson(
+        200,
+        isStrictAnonymousHealthCaller()
+          ? { ...(redactHealthPaths(payload) as Record<string, unknown>), mode: 'health_summary', authenticated: false }
+          : payload,
+      );
+      return;
+    }
+
+    if (urlPath === '/api/eda/neural/status' && req.method === 'GET') {
+      const payload = {
+        ok: true,
+        ...getNeuralModelStatus(),
+        senseRustReady: getRustCoreStatus().available,
+      };
+      sendJson(
+        200,
+        isStrictAnonymousHealthCaller()
+          ? { ...(redactHealthPaths(payload) as Record<string, unknown>), mode: 'health_summary', authenticated: false }
+          : payload,
+      );
+      return;
+    }
+
+    if (urlPath === '/api/eda/neural/reload' && req.method === 'POST') {
+      try {
+        const status = await reloadNeuralModelRegistryFromConfig();
+        sendJson(200, {
+          ok: true,
+          ...status,
+          senseRustReady: getRustCoreStatus().available,
+        });
+      } catch (e) {
+        sendJson(500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/neural/test' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const rawModelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (rawModelId && !(NEURAL_MODEL_IDS as readonly string[]).includes(rawModelId)) {
+          sendJson(400, { ok: false, error: `未知神经模型 ID: ${rawModelId}` });
+          return;
+        }
+        const modelId = rawModelId ? (rawModelId as NeuralModelId) : undefined;
+        const result = await testNeuralRuntime(modelId ? { modelId } : undefined);
+        sendJson(200, { ...result });
+      } catch (e) {
+        const statusCode = e instanceof InvalidJsonBodyError ? 400 : 500;
+        sendJson(statusCode, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/workorder/reconcile' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['audit', 'pcb_handoff', 'pcb_floorplan', 'general'], body }).ok) {
+          return;
+        }
+        const suite = runWorkOrderReconcileSuite(body as unknown as WorkOrderReconcileSuiteInput);
+        if (suite.status === 'not_run' || suite.status === 'no_baseline') {
+          sendJson(400, { ...suite, ok: false });
+          return;
+        }
+        const idObj =
+          body.identity && typeof body.identity === 'object' && !Array.isArray(body.identity)
+            ? (body.identity as Record<string, unknown>)
+            : undefined;
+        const gateIdObj =
+          body.gateIdentity && typeof body.gateIdentity === 'object' && !Array.isArray(body.gateIdentity)
+            ? (body.gateIdentity as Record<string, unknown>)
+            : undefined;
+        const hasIdentity = Boolean(
+          idObj ||
+            gateIdObj ||
+            (typeof body.projectUuid === 'string' && body.projectUuid.trim()) ||
+            (typeof body.pcbUuid === 'string' && body.pcbUuid.trim()) ||
+            (typeof body.workspacePath === 'string' && body.workspacePath.trim()) ||
+            (typeof body.cwd === 'string' && body.cwd.trim()),
+        );
+        let verifiedWorkOrdersMeta: Record<string, unknown> | undefined;
+        if (
+          suite.status === 'passed' &&
+          hasIdentity &&
+          Array.isArray(body.workOrders) &&
+          body.workOrders.length > 0
+        ) {
+          const revCheck = resolveAndVerifyBoardRevisionInput({
+            top: body.boardRevision,
+            identity: idObj?.boardRevision,
+            gateIdentity: gateIdObj?.boardRevision,
+          });
+          if (!revCheck.ok) {
+            sendJson(409, { ...suite, ok: false, code: revCheck.code, error: revCheck.error });
+            return;
+          }
+          const identity = resolvePcbBoardIdentity(body);
+          const rec = pcbGateRegistry.recordVerifiedWorkOrders(
+            identity,
+            body.workOrders as ModuleWorkOrder[],
+            {
+              ...(revCheck.boardRevision ? { boardRevision: revCheck.boardRevision } : {}),
+              source: 'workorder_reconcile',
+            },
+          );
+          if (!rec.ok) {
+            sendJson(409, {
+              ...suite,
+              ok: false,
+              code: rec.code,
+              error: rec.error ?? '已核验工单登记被 PCB 门禁拒绝',
+            });
+            return;
+          }
+          verifiedWorkOrdersMeta = {
+            partitionKey: normalizeBoardPartitionKey(identity),
+            verifiedWorkOrdersHash: rec.verifiedWorkOrdersHash,
+            boardRevision: rec.boardRevision,
+          };
+        }
+        sendJson(200, {
+          ...suite,
+          ...(verifiedWorkOrdersMeta ? { verifiedWorkOrders: verifiedWorkOrdersMeta } : {}),
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/passive-array/plan' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['pcb_layout', 'general'], body, checkModuleScope: true }).ok) {
+          return;
+        }
+        const workOrder =
+          body.workOrder && typeof body.workOrder === 'object' && !Array.isArray(body.workOrder)
+            ? (body.workOrder as ModuleWorkOrder)
+            : null;
+        const parts = Array.isArray(body.parts) ? (body.parts as PlacerPart[]) : null;
+        const nets = Array.isArray(body.nets) ? (body.nets as PlacerNet[]) : [];
+        if (!workOrder || !parts) {
+          sendJson(400, { ok: false, error: '缺少 workOrder 或 parts 参数' });
+          return;
+        }
+        const result = planPassiveArrayLayout(
+          workOrder,
+          parts,
+          nets,
+          (body.options as PassiveArrayLayoutOptions | undefined) ?? {},
+        );
+        if (!result.ok) {
+          sendJson(422, { ok: false, error: result.message, result });
+          return;
+        }
+        sendJson(200, { ok: true, result });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/gate/status' && (req.method === 'GET' || req.method === 'POST')) {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (req.method === 'GET') {
+          if (!enforceAgentRbac({ allowedRoles: PCB_GATE_STATUS_ROLES, query: reqUrl.searchParams }).ok) {
+            return;
+          }
+          const identity = resolvePcbBoardIdentity(undefined, reqUrl.searchParams);
+          const partitionKey = normalizeBoardPartitionKey(identity);
+          const sched =
+            pcbGateRegistry.get(identity) ??
+            new PcbGateScheduler({ identity, boardRevision: identity.boardRevision });
+          sendJson(200, {
+            ok: true,
+            partitionKey,
+            snapshot: sched.getSnapshot(),
+            gates: {
+              floorplan: sched.canStartFloorplan(),
+              trunkRouting: sched.canStartTrunkRouting(),
+              finalReview: sched.canStartFinalReview(),
+            },
+            ...(reqUrl.searchParams.get('list') === '1'
+              ? { partitions: pcbGateRegistry.listPartitions() }
+              : {}),
+          });
+          return;
+        }
+
+        const body = await readJsonBody();
+        const identity = resolvePcbBoardIdentity(body, reqUrl.searchParams);
+        const partitionKey = normalizeBoardPartitionKey(identity);
+        if (body.action === undefined) {
+          if (!enforceAgentRbac({ allowedRoles: PCB_GATE_STATUS_ROLES, body, query: reqUrl.searchParams }).ok) {
+            return;
+          }
+          const sched =
+            pcbGateRegistry.get(identity) ??
+            new PcbGateScheduler({ identity, boardRevision: identity.boardRevision });
+          sendJson(200, {
+            ok: true,
+            partitionKey,
+            snapshot: sched.getSnapshot(),
+            gates: {
+              floorplan: sched.canStartFloorplan(),
+              trunkRouting: sched.canStartTrunkRouting(),
+              finalReview: sched.canStartFinalReview(),
+            },
+          });
+          return;
+        }
+
+        if (typeof body.action !== 'string') {
+          sendJson(400, { ok: false, error: 'action 必须为非空字符串', partitionKey });
+          return;
+        }
+        const action = body.action.trim();
+        if (action === 'record_verified_workorders') {
+          const existing = pcbGateRegistry.get(identity) ?? new PcbGateScheduler({ identity });
+          sendJson(403, {
+            ok: false,
+            code: 'forbidden_internal_action',
+            error:
+              '禁止从公开接口调用内部动作 record_verified_workorders；工单核验摘要仅可由服务端 /api/eda/pcb/floorplan/draft (lockable=true) 或 /api/eda/pcb/workorder/reconcile (status=passed) 内部登记',
+            partitionKey,
+            actionResult: {
+              ok: false,
+              code: 'forbidden_internal_action',
+              phase: existing.getSnapshot().phase,
+              error: '禁止从公开接口调用内部动作 record_verified_workorders',
+            },
+            snapshot: existing.getSnapshot(),
+            gates: {
+              floorplan: existing.canStartFloorplan(),
+              trunkRouting: existing.canStartTrunkRouting(),
+              finalReview: existing.canStartFinalReview(),
+            },
+          });
+          return;
+        }
+        if (action === 'status') {
+          if (!enforceAgentRbac({ allowedRoles: PCB_GATE_STATUS_ROLES, body, query: reqUrl.searchParams }).ok) {
+            return;
+          }
+          const sched =
+            pcbGateRegistry.get(identity) ??
+            new PcbGateScheduler({ identity, boardRevision: identity.boardRevision });
+          sendJson(200, {
+            ok: true,
+            partitionKey,
+            snapshot: sched.getSnapshot(),
+            gates: {
+              floorplan: sched.canStartFloorplan(),
+              trunkRouting: sched.canStartTrunkRouting(),
+              finalReview: sched.canStartFinalReview(),
+            },
+          });
+          return;
+        }
+        const actionPolicy = PCB_GATE_ACTION_POLICIES[action];
+        if (
+          !enforceAgentRbac({
+            allowedRoles: actionPolicy ? actionPolicy.allowedRoles : CANONICAL_AGENT_ROLES,
+            body,
+            query: reqUrl.searchParams,
+            checkModuleScope: actionPolicy?.checkModuleScope,
+          }).ok
+        ) {
+          return;
+        }
+        if (action !== 'sync_board_revision') {
+          const idObj =
+            body.identity && typeof body.identity === 'object' && !Array.isArray(body.identity)
+              ? (body.identity as Record<string, unknown>)
+              : undefined;
+          const gateIdObj =
+            body.gateIdentity && typeof body.gateIdentity === 'object' && !Array.isArray(body.gateIdentity)
+              ? (body.gateIdentity as Record<string, unknown>)
+              : undefined;
+          const payloadObj =
+            body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+              ? (body.payload as Record<string, unknown>)
+              : undefined;
+          const queryRev = reqUrl.searchParams.get('boardRevision') ?? undefined;
+          const revPreCheck = resolveAndVerifyBoardRevisionInput({
+            top: body.boardRevision,
+            identity: idObj?.boardRevision,
+            gateIdentity: gateIdObj?.boardRevision,
+            payload: payloadObj?.boardRevision,
+            argIdentity: queryRev ? { ...identity, boardRevision: queryRev } : identity,
+          });
+          if (!revPreCheck.ok) {
+            const existing = pcbGateRegistry.get(identity) ?? new PcbGateScheduler({ identity });
+            sendJson(409, {
+              ok: false,
+              code: revPreCheck.code,
+              error: revPreCheck.error,
+              partitionKey,
+              actionResult: { ok: false, code: revPreCheck.code, error: revPreCheck.error },
+              snapshot: existing.getSnapshot(),
+              gates: {
+                floorplan: existing.canStartFloorplan(),
+                trunkRouting: existing.canStartTrunkRouting(),
+                finalReview: existing.canStartFinalReview(),
+              },
+            });
+            return;
+          }
+        }
+        if (action === 'lock_floorplan' || action === 'lock_macro_workorders') {
+          const draftObj =
+            body.draft && typeof body.draft === 'object' && !Array.isArray(body.draft)
+              ? (body.draft as Record<string, unknown>)
+              : undefined;
+          if (body.lockable === false || draftObj?.lockable === false) {
+            const sched = pcbGateRegistry.getOrCreate(identity);
+            sendJson(409, {
+              ok: false,
+              code: 'draft_not_lockable',
+              error: '整板宏规划草案 lockable=false，禁止锁单',
+              partitionKey,
+              actionResult: { ok: false, code: 'draft_not_lockable', error: '整板宏规划草案 lockable=false，禁止锁单' },
+              snapshot: sched.getSnapshot(),
+              gates: {
+                floorplan: sched.canStartFloorplan(),
+                trunkRouting: sched.canStartTrunkRouting(),
+                finalReview: sched.canStartFinalReview(),
+              },
+            });
+            return;
+          }
+        }
+
+        const exec = pcbGateRegistry.executeAction(identity, action, body);
+        const sched = pcbGateRegistry.getOrCreate(identity);
+        const gates = {
+          floorplan: sched.canStartFloorplan(),
+          trunkRouting: sched.canStartTrunkRouting(),
+          finalReview: sched.canStartFinalReview(),
+        };
+        if (!exec.ok) {
+          const errMsg = exec.actionResult.error ?? 'PCB 门禁动作执行失败';
+          const errCode = typeof exec.actionResult.code === 'string' ? exec.actionResult.code : undefined;
+          if (errCode === 'forbidden_internal_action') {
+            sendJson(403, {
+              ok: false,
+              code: errCode,
+              error: errMsg,
+              partitionKey: exec.partitionKey,
+              actionResult: exec.actionResult,
+              snapshot: exec.snapshot,
+              gates,
+            });
+            return;
+          }
+          const isGateConflictCode =
+            errCode !== undefined &&
+            (errCode === 'board_revision_mismatch' ||
+              errCode === 'dispatch_epoch_mismatch' ||
+              errCode === 'unverified_work_orders' ||
+              errCode === 'invalid_work_orders' ||
+              errCode === 'missing_digest_artifact' ||
+              errCode === 'missing_trunk_summary_artifact' ||
+              errCode === 'missing_drc_report' ||
+              errCode === 'missing_drc_report_artifact' ||
+              errCode === 'module_not_awaiting_digest' ||
+              errCode === 'unconfirmed_layout_execution' ||
+              errCode === 'invalid_artifact_content' ||
+              errCode === 'invalid_drc_report_content' ||
+              errCode === 'drc_report_failed_or_mismatch' ||
+              errCode === 'zero_move_not_allowed' ||
+              errCode === 'client_confirm_claim_forbidden' ||
+              errCode === 'readback_not_verified' ||
+              errCode.includes('mismatch') ||
+              errCode.includes('missing_') ||
+              errCode.includes('empty_') ||
+              errCode.includes('invalid_') ||
+              errCode.includes('drc_report_') ||
+              errCode.includes('zero_move_') ||
+              errCode.includes('client_confirm_') ||
+              errCode.includes('readback_') ||
+              errCode.includes('unverified') ||
+              errCode.includes('artifact') ||
+              errCode.includes('not_awaiting') ||
+              errCode.includes('unconfirmed') ||
+              errCode.includes('required'));
+          const isBadInput =
+            !isGateConflictCode &&
+            (errMsg.includes('未知的 PCB 门禁动作') ||
+              errMsg.includes('缺少 ') ||
+              errMsg.includes('必须为'));
+          sendJson(isBadInput ? 400 : 409, {
+            ok: false,
+            ...(errCode ? { code: errCode } : {}),
+            error: errMsg,
+            partitionKey: exec.partitionKey,
+            actionResult: exec.actionResult,
+            snapshot: exec.snapshot,
+            gates,
+          });
+          return;
+        }
+        sendJson(200, {
+          ok: true,
+          partitionKey: exec.partitionKey,
+          actionResult: exec.actionResult,
+          snapshot: exec.snapshot,
+          gates,
+        });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
       return;
     }
 
@@ -2395,6 +4129,412 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           sendJson(200, { ok: true, ...result });
           return;
         }
+
+        const GATE_META_KEYS = new Set([
+          'moduleId',
+          'dispatchEpoch',
+          'identity',
+          'gateIdentity',
+          'workspacePath',
+          'cwd',
+          'projectUuid',
+          'pcbUuid',
+          'boardRevision',
+          'digestPath',
+          'autoCompleteDigest',
+          'enforceGate',
+          'confirmVerified',
+          'zeroMoveVerified',
+          'gateContext',
+        ]);
+        const stripGateMeta = (src: Record<string, unknown>): Record<string, unknown> => {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(src)) {
+            if (!GATE_META_KEYS.has(k)) out[k] = v;
+          }
+          return out;
+        };
+        const layoutIdObj =
+          bodyObj.identity && typeof bodyObj.identity === 'object' && !Array.isArray(bodyObj.identity)
+            ? (bodyObj.identity as Record<string, unknown>)
+            : undefined;
+        const layoutGateIdObj =
+          bodyObj.gateIdentity && typeof bodyObj.gateIdentity === 'object' && !Array.isArray(bodyObj.gateIdentity)
+            ? (bodyObj.gateIdentity as Record<string, unknown>)
+            : undefined;
+        const revResolved = resolveAndVerifyBoardRevisionInput({
+          top: bodyObj.boardRevision,
+          identity: layoutIdObj?.boardRevision,
+          gateIdentity: layoutGateIdObj?.boardRevision,
+        });
+        if (!revResolved.ok) {
+          sendJson(409, { ok: false, code: revResolved.code, error: revResolved.error });
+          return;
+        }
+        const boardRevision = revResolved.boardRevision;
+        const rawDigestPath =
+          typeof bodyObj.digestPath === 'string' && bodyObj.digestPath.trim()
+            ? bodyObj.digestPath.trim()
+            : undefined;
+        const isLayoutGateConflictError = (msg: string): boolean =>
+          msg.includes('work_order_mismatch_locked') ||
+          msg.includes('work_order_hash_mismatch') ||
+          msg.includes('scene_identity_mismatch') ||
+          msg.includes('missing_scene_target') ||
+          msg.includes('board_revision_mismatch') ||
+          msg.includes('dispatch_epoch_mismatch') ||
+          msg.includes('gate_partition_missing') ||
+          msg.includes('gate_phase_invalid') ||
+          msg.includes('gate_module_') ||
+          msg.includes('P2 门禁拦截') ||
+          msg.includes('门禁预检拦截') ||
+          msg.includes('预览已过期或已撤销') ||
+          msg.includes('预览已过期或已使用') ||
+          msg.includes('正在布局') ||
+          msg.includes('已达并发上限') ||
+          msg.includes('未找到已锁定工单') ||
+          msg.includes('尚未锁单');
+
+        if (bodyObj.action === 'executeWorkOrder') {
+          const moduleId = requestString(bodyObj.moduleId, 'moduleId').trim();
+          let scene: Parameters<typeof executeWorkOrderWithGate>[0]['scene'] | null =
+            bodyObj.scene && typeof bodyObj.scene === 'object' && !Array.isArray(bodyObj.scene)
+              ? (bodyObj.scene as Parameters<typeof executeWorkOrderWithGate>[0]['scene'])
+              : null;
+          if (!scene) {
+            const requestedSession =
+              typeof bodyObj.session === 'string' && bodyObj.session.trim()
+                ? bodyObj.session.trim()
+                : undefined;
+            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            scene = snap.scene;
+          }
+          const hasExplicitIdentity = Boolean(
+            layoutIdObj ||
+              layoutGateIdObj ||
+              (typeof bodyObj.projectUuid === 'string' && bodyObj.projectUuid.trim()) ||
+              (typeof bodyObj.pcbUuid === 'string' && bodyObj.pcbUuid.trim()),
+          );
+          if (hasExplicitIdentity) {
+            const explicitIdentity = resolvePcbBoardIdentity(bodyObj);
+            const explicitSceneCheck = validateSceneMatchesIdentity(scene, explicitIdentity);
+            if (!explicitSceneCheck.ok) {
+              sendJson(409, {
+                ok: false,
+                code: explicitSceneCheck.code,
+                error: explicitSceneCheck.error,
+                partitionKey: normalizeBoardPartitionKey(explicitIdentity),
+              });
+              return;
+            }
+          }
+          const identity = resolvePcbBoardIdentity(bodyObj, undefined, scene.target);
+          const partitionKey = normalizeBoardPartitionKey(identity);
+          const sched = pcbGateRegistry.get(identity);
+          if (!sched) {
+            sendJson(409, {
+              ok: false,
+              code: 'work_order_not_locked',
+              error: `P2 门禁拦截：当前板分片尚未锁定工单 ${moduleId}`,
+              partitionKey,
+            });
+            return;
+          }
+          const schedSceneCheck = validateSceneMatchesIdentity(scene, sched.identity);
+          if (!schedSceneCheck.ok) {
+            sendJson(409, {
+              ok: false,
+              code: schedSceneCheck.code,
+              error: schedSceneCheck.error,
+              partitionKey,
+              snapshot: sched.getSnapshot(),
+            });
+            return;
+          }
+          const lockedOrder = sched.getLockedMacroWorkOrder(moduleId);
+          if (!lockedOrder) {
+            sendJson(409, {
+              ok: false,
+              code: 'work_order_not_locked',
+              error: `P2 门禁拦截：未找到已锁定工单 ${moduleId}`,
+              partitionKey,
+              snapshot: sched.getSnapshot(),
+            });
+            return;
+          }
+          const suppliedWorkOrder =
+            bodyObj.workOrder && typeof bodyObj.workOrder === 'object' && !Array.isArray(bodyObj.workOrder)
+              ? (bodyObj.workOrder as ModuleWorkOrder)
+              : undefined;
+          if (suppliedWorkOrder) {
+            const woMatch = assertWorkOrderMatchesLocked(suppliedWorkOrder, lockedOrder);
+            if (!woMatch.ok) {
+              sendJson(409, {
+                ok: false,
+                code: woMatch.code,
+                error: woMatch.error,
+                partitionKey,
+                snapshot: sched.getSnapshot(),
+              });
+              return;
+            }
+          }
+          // V2-P0-05: Never forward untrusted HTTP confirmVerified/zeroMoveVerified flags!
+          const gateRes = await executeWorkOrderWithGate({
+            scheduler: sched,
+            scene,
+            moduleId,
+            ...(suppliedWorkOrder ? { workOrder: suppliedWorkOrder } : {}),
+            ...(boardRevision ? { boardRevision } : {}),
+            ...(rawDigestPath ? { digestPath: rawDigestPath } : {}),
+            ...(typeof bodyObj.autoCompleteDigest === 'boolean'
+              ? { autoCompleteDigest: bodyObj.autoCompleteDigest }
+              : {}),
+            ...(bodyObj.dispatchOptions &&
+            typeof bodyObj.dispatchOptions === 'object' &&
+            !Array.isArray(bodyObj.dispatchOptions)
+              ? {
+                  dispatchOptions: bodyObj.dispatchOptions as Parameters<
+                    typeof executeWorkOrderWithGate
+                  >[0]['dispatchOptions'],
+                }
+              : {}),
+          });
+          sendJson(gateRes.ok ? 200 : 409, {
+            ...gateRes,
+            partitionKey,
+            snapshot: sched.getSnapshot(),
+          });
+          return;
+        }
+
+        const hasWorkOrderContext =
+          bodyObj.action === 'preview' &&
+          (bodyObj.workOrder !== undefined ||
+            (typeof bodyObj.moduleId === 'string' && bodyObj.moduleId.trim().length > 0));
+        if (hasWorkOrderContext) {
+          const forwardedBody = stripGateMeta(bodyObj);
+          const rawWorkOrder =
+            bodyObj.workOrder && typeof bodyObj.workOrder === 'object' && !Array.isArray(bodyObj.workOrder)
+              ? (bodyObj.workOrder as Record<string, unknown>)
+              : undefined;
+          const targetModuleId =
+            (typeof bodyObj.moduleId === 'string' && bodyObj.moduleId.trim()) ||
+            (rawWorkOrder && typeof rawWorkOrder.moduleId === 'string' ? rawWorkOrder.moduleId.trim() : '');
+          const identity = resolvePcbBoardIdentity(bodyObj);
+          const partitionKey = normalizeBoardPartitionKey(identity);
+          if (!targetModuleId) {
+            sendJson(400, {
+              ok: false,
+              error: '携带 workOrder/moduleId 时必须提供有效的 moduleId',
+              partitionKey,
+            });
+            return;
+          }
+          const sched = pcbGateRegistry.get(identity);
+          if (!sched) {
+            sendJson(409, {
+              ok: false,
+              code: 'work_order_not_locked',
+              error: `P2 门禁拦截：当前板分片尚未锁定工单 ${targetModuleId}`,
+              partitionKey,
+            });
+            return;
+          }
+          const lockedOrder = sched.getLockedMacroWorkOrder(targetModuleId);
+          if (!lockedOrder) {
+            sendJson(409, {
+              ok: false,
+              code: 'work_order_not_locked',
+              error: `P2 门禁拦截：未找到已锁定工单 ${targetModuleId}`,
+              partitionKey,
+              snapshot: sched.getSnapshot(),
+            });
+            return;
+          }
+          if (rawWorkOrder) {
+            const woMatch = assertWorkOrderMatchesLocked(rawWorkOrder, lockedOrder);
+            if (!woMatch.ok) {
+              sendJson(409, {
+                ok: false,
+                code: woMatch.code,
+                error: woMatch.error,
+                partitionKey,
+                snapshot: sched.getSnapshot(),
+              });
+              return;
+            }
+          }
+          const rawEpoch =
+            typeof bodyObj.dispatchEpoch === 'number' && Number.isInteger(bodyObj.dispatchEpoch) && bodyObj.dispatchEpoch > 0
+              ? bodyObj.dispatchEpoch
+              : typeof req.headers['x-eda-dispatch-epoch'] === 'string' && /^\d+$/.test(req.headers['x-eda-dispatch-epoch'].trim())
+                ? Number(req.headers['x-eda-dispatch-epoch'].trim())
+                : undefined;
+          try {
+            const resultRec = await pcbLayout.previewWithGate({
+              scheduler: sched,
+              identity,
+              moduleId: targetModuleId,
+              ...(boardRevision ? { boardRevision } : {}),
+              ...(rawEpoch !== undefined && rawEpoch > 0 ? { dispatchEpoch: rawEpoch } : {}),
+              body: forwardedBody,
+            });
+            const gateInfo =
+              resultRec.gate && typeof resultRec.gate === 'object'
+                ? (resultRec.gate as { dispatchEpoch?: number; boardRevision?: string })
+                : undefined;
+            if (typeof resultRec.ticket === 'string' && resultRec.ticket) {
+              layoutGateTickets.set(resultRec.ticket, {
+                partitionKey,
+                identity,
+                moduleId: targetModuleId,
+                dispatchEpoch: gateInfo?.dispatchEpoch,
+                boardRevision: gateInfo?.boardRevision ?? boardRevision,
+              });
+            }
+            sendJson(200, {
+              ok: resultRec.ok !== undefined ? resultRec.ok : true,
+              ...resultRec,
+            });
+            return;
+          } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e);
+            console.warn(`[pcb/layout] gated preview module=${targetModuleId} failed: ${errMsg}`);
+            sendJson(isLayoutGateConflictError(errMsg) ? 409 : 400, {
+              ok: false,
+              error: errMsg,
+              partitionKey,
+              snapshot: sched.getSnapshot(),
+            });
+            return;
+          }
+        }
+
+        const ticketKey = typeof bodyObj.ticket === 'string' ? bodyObj.ticket : '';
+        const isConfirmAction = bodyObj.action === 'confirm' || bodyObj.action === 'confirmCombined';
+        const revokedGate = ticketKey && isConfirmAction ? revokedLayoutGateTickets.get(ticketKey) : undefined;
+        if (revokedGate) {
+          sendJson(409, {
+            ok: false,
+            code: 'ticket_revoked',
+            error: `门禁预检拦截：预览票据已因分片 ${revokedGate.partitionKey} ${revokedGate.reason} 失效撤销，未写入`,
+            partitionKey: revokedGate.partitionKey,
+          });
+          return;
+        }
+        const trackedGate =
+          ticketKey && (isConfirmAction || bodyObj.action === 'cancel')
+            ? layoutGateTickets.get(ticketKey)
+            : undefined;
+        if (trackedGate) {
+          const forwardedBody = stripGateMeta(bodyObj);
+          const sched = pcbGateRegistry.get(trackedGate.identity);
+          const effRev = boardRevision ?? trackedGate.boardRevision;
+          if (bodyObj.action === 'cancel') {
+            const result = await pcbLayout(forwardedBody);
+            layoutGateTickets.delete(ticketKey);
+            sched?.failLocalLayout(trackedGate.moduleId, 'user_cancelled_layout', {
+              ...(effRev ? { boardRevision: effRev } : {}),
+              dispatchEpoch: trackedGate.dispatchEpoch,
+            });
+            sendJson(200, {
+              ok: true,
+              ...result,
+              ...(sched
+                ? {
+                    gate: {
+                      partitionKey: trackedGate.partitionKey,
+                      moduleId: trackedGate.moduleId,
+                      dispatchEpoch: trackedGate.dispatchEpoch,
+                      phase: sched.getSnapshot().phase,
+                    },
+                  }
+                : {}),
+            });
+            return;
+          }
+          try {
+            const result = await pcbLayout.confirmWithGate({
+              scheduler: sched,
+              boardRevision: effRev,
+              body: forwardedBody,
+            });
+            layoutGateTickets.delete(ticketKey);
+            let completionResult: unknown;
+            if (sched && rawDigestPath && bodyObj.autoCompleteDigest !== false) {
+              completionResult = sched.completeLocalLayout(trackedGate.moduleId, {
+                digestPath: rawDigestPath,
+                digestExported: true,
+                blockedExitPorts: 0,
+                ...(effRev ? { boardRevision: effRev } : {}),
+                dispatchEpoch: trackedGate.dispatchEpoch,
+              });
+            }
+            sendJson(200, {
+              ok: true,
+              ...result,
+              ...(sched
+                ? {
+                    gate: {
+                      partitionKey: trackedGate.partitionKey,
+                      moduleId: trackedGate.moduleId,
+                      dispatchEpoch: trackedGate.dispatchEpoch,
+                      phase: sched.getSnapshot().phase,
+                      ...(completionResult !== undefined
+                        ? { completionResult }
+                        : { needsDigestExport: true }),
+                    },
+                  }
+                : {}),
+            });
+            return;
+          } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e);
+            layoutGateTickets.delete(ticketKey);
+            const isConflict = isLayoutGateConflictError(errMsg);
+            if (!isConflict) {
+              sched?.failLocalLayout(trackedGate.moduleId, errMsg, {
+                ...(effRev ? { boardRevision: effRev } : {}),
+                dispatchEpoch: trackedGate.dispatchEpoch,
+              });
+            }
+            console.warn(`[pcb/layout] gated ${layoutAction} module=${trackedGate.moduleId} failed: ${errMsg}`);
+            sendJson(isConflict ? 409 : 400, {
+              ok: false,
+              error: errMsg,
+              partitionKey: trackedGate.partitionKey,
+              ...(sched ? { snapshot: sched.getSnapshot() } : {}),
+            });
+            return;
+          }
+        }
+        if (ticketKey && isConfirmAction) {
+          const existingGateCtx = pcbLayout.getTicketGateContext(ticketKey);
+          if (existingGateCtx) {
+            const sched = existingGateCtx.identity ? pcbGateRegistry.get(existingGateCtx.identity) : undefined;
+            const effRev = boardRevision ?? existingGateCtx.boardRevision;
+            try {
+              const result = await pcbLayout.confirmWithGate({
+                scheduler: sched,
+                boardRevision: effRev,
+                body: stripGateMeta(bodyObj),
+              });
+              sendJson(200, { ok: true, ...result });
+              return;
+            } catch (e) {
+              const errMsg = e instanceof Error ? e.message : String(e);
+              sendJson(isLayoutGateConflictError(errMsg) ? 409 : 400, {
+                ok: false,
+                error: errMsg,
+                partitionKey: existingGateCtx.partitionKey,
+                ...(sched ? { snapshot: sched.getSnapshot() } : {}),
+              });
+              return;
+            }
+          }
+        }
+
         const result = await pcbLayout(bodyObj);
         sendJson(200, { ok: true, ...result });
       } catch (e) {
@@ -2431,7 +4571,21 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/environment' && req.method === 'GET') {
       try {
         const refresh = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('refresh') === '1';
-        sendJson(200, await getEdaEnvironment(refresh));
+        const env = (await getEdaEnvironment(refresh)) as Record<string, unknown>;
+        if (isStrictAnonymousHealthCaller()) {
+          const cli = env.cli && typeof env.cli === 'object' ? (env.cli as Record<string, unknown>) : undefined;
+          sendJson(200, {
+            ok: true,
+            mode: 'health_summary',
+            authenticated: false,
+            platform: env.platform ?? process.platform,
+            runMode: env.runMode ?? null,
+            connected: Boolean(bridge.getContext().connected),
+            cli: { available: Boolean(cli?.available) },
+          });
+          return;
+        }
+        sendJson(200, env);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
@@ -2458,7 +4612,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const body = await readJsonBody();
         const mode = body.mode === 'mutate' ? 'mutate' : 'query';
-        const role = typeof body.role === 'string' ? body.role : '';
+        if (
+          !enforceAgentRbac({
+            allowedRoles: mode === 'mutate' ? ['script'] : CANONICAL_AGENT_ROLES,
+            body,
+            requireIdentityAlways: mode === 'mutate',
+          }).ok
+        ) {
+          return;
+        }
 
         if (!(await ensureEdaConnected())) {
           sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
@@ -2510,10 +4672,6 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         };
 
         if (mode === 'mutate') {
-          if (role !== 'script') {
-            sendJson(403, { ok: false, error: `权限拒绝：仅脚本角色 (script) 允许调用 eda_mutate，当前角色=${role || 'unknown'}` });
-            return;
-          }
           const ops = Array.isArray(body.operations)
             ? (body.operations as Array<{ method?: string; args?: unknown[]; timeoutMs?: number }>)
             : typeof body.method === 'string'
@@ -2623,11 +4781,14 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
     if (urlPath.startsWith('/api/eda/inspect/') && req.method === 'POST') {
       try {
+        const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: CANONICAL_AGENT_ROLES, body }).ok) {
+          return;
+        }
         if (!(await ensureEdaConnected())) {
           sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
-        const body = await readJsonBody();
         if (urlPath === '/api/eda/inspect/overview') {
           sendJson(200, await getProjectOverview(bridge));
           return;
@@ -2716,13 +4877,81 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       return;
     }
 
+    if (urlPath === '/api/eda/sch/electrical-verify' && req.method === 'GET') {
+      sendJson(200, { ok: true, templates: ELECTRICAL_TIER1_TEMPLATES });
+      return;
+    }
+
+    if (urlPath === '/api/eda/sch/electrical-verify' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: ['selection', 'audit', 'general'], body }).ok) {
+          return;
+        }
+        const result = await runElectricalVerify(body as unknown as ElectricalVerifyBatchRequest);
+        if (result.validationErrors && result.validationErrors.length > 0) {
+          sendJson(400, {
+            ...result,
+            ok: false,
+            error: result.validationErrors.join('; '),
+          });
+          return;
+        }
+        const projectDir =
+          typeof body.projectDir === 'string' && body.projectDir.trim()
+            ? body.projectDir.trim()
+            : typeof body.cwd === 'string' && body.cwd.trim()
+              ? body.cwd.trim()
+              : undefined;
+        const taskId =
+          typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim() : undefined;
+        const moduleId =
+          typeof body.moduleId === 'string' && body.moduleId.trim() ? body.moduleId.trim() : undefined;
+        const contentHash =
+          typeof body.contentHash === 'string' && body.contentHash.trim()
+            ? body.contentHash.trim()
+            : typeof body.moduleContentHash === 'string' && body.moduleContentHash.trim()
+              ? body.moduleContentHash.trim()
+              : undefined;
+        const circuitYamlHash =
+          typeof body.circuitYamlHash === 'string' && body.circuitYamlHash.trim()
+            ? body.circuitYamlHash.trim()
+            : undefined;
+        const evidenceRecord = recordServerElectricalEvidence({
+          report: result,
+          ...(projectDir ? { projectDir } : {}),
+          ...(taskId ? { taskId } : {}),
+          ...(moduleId ? { moduleId } : {}),
+          ...(contentHash ? { contentHash, moduleContentHash: contentHash } : {}),
+          ...(circuitYamlHash ? { circuitYamlHash } : {}),
+        });
+        sendJson(200, {
+          ...result,
+          reportId: evidenceRecord.reportId,
+          verifiedAt: evidenceRecord.verifiedAt,
+          expiresAt: evidenceRecord.expiresAt,
+        });
+      } catch (err) {
+        sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
     if (urlPath === '/api/eda/sch/audit' && req.method === 'POST') {
       try {
+        const body = await readJsonBody();
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['audit', 'script', 'orchestrator', 'general'],
+            body,
+          }).ok
+        ) {
+          return;
+        }
         if (!(await ensureEdaConnected())) {
           sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
         }
-        const body = await readJsonBody();
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
         const result = await withCanvasLock(() =>
@@ -2733,7 +4962,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         );
         sendJson(200, result);
       } catch (err) {
-        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        const status = err instanceof InvalidJsonBodyError || err instanceof SyntaxError ? 400 : 500;
+        sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
     }
@@ -2741,12 +4971,13 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/sch/tidy' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
-        const role = typeof body.role === 'string' ? body.role : '';
-        if (role !== 'script' && role !== 'audit') {
-          sendJson(403, {
-            ok: false,
-            error: `权限拒绝：仅审计角色 (audit) 或脚本角色 (script) 允许调用保拓扑版面整修接口，当前角色=${role || 'unknown'}`,
-          });
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['script', 'audit'],
+            body,
+            requireIdentityAlways: true,
+          }).ok
+        ) {
           return;
         }
         if (!(await ensureEdaConnected())) {
@@ -2771,12 +5002,14 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath === '/api/eda/sch/ensure-page' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
-        const role = typeof body.role === 'string' ? body.role : '';
-        if (!new Set(['orchestrator', 'script', 'audit', 'system']).has(role)) {
-          sendJson(403, {
-            ok: false,
-            error: `权限拒绝：/api/eda/sch/ensure-page 不允许角色=${role || 'unknown'}`,
-          });
+        if (
+          !enforceAgentRbac({
+            allowedRoles: ['orchestrator', 'script', 'audit', 'system'],
+            body,
+            requireIdentityAlways: true,
+            extraAllowedRoles: ['system'],
+          }).ok
+        ) {
           return;
         }
         if (!(await ensureEdaConnected())) {
@@ -2799,18 +5032,21 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     if (urlPath.startsWith('/api/eda/sch/') && req.method === 'POST') {
       try {
         const body = await readJsonBody();
-        const role = typeof body.role === 'string' ? body.role : '';
         const allowedRoles =
           urlPath === '/api/eda/sch/connect' || urlPath === '/api/eda/sch/edit'
-            ? new Set(['script', 'audit'])
-            : new Set(['script']);
-        if (!allowedRoles.has(role)) {
-          sendJson(403, {
-            ok: false,
-            error: `权限拒绝：${urlPath} 仅允许 ${Array.from(allowedRoles).join('/')} 角色调用，当前角色=${role || 'unknown'}`,
-          });
+            ? ['script', 'audit']
+            : ['script'];
+        const schAuth = enforceAgentRbac({
+          allowedRoles,
+          body,
+          requireIdentityAlways: true,
+        });
+        if (!schAuth.ok) {
           return;
         }
+        const effectiveRole =
+          schAuth.resolved.identity?.role ??
+          (typeof body.role === 'string' && body.role.trim() ? body.role.trim() : 'script');
         if (!(await ensureEdaConnected())) {
           sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口（自动走内置 CLI 直连）或在扩展中重连桥接' });
           return;
@@ -2831,7 +5067,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
         if (urlPath === '/api/eda/sch/edit') {
           const result = await withCanvasLock(() =>
-            editSchematicPrimitives(bridge, { ...(body as unknown as EditSchematicInput), role }),
+            editSchematicPrimitives(bridge, { ...(body as unknown as EditSchematicInput), role: effectiveRole }),
           );
           sendJson(200, result);
           return;
@@ -3545,6 +5781,66 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           return;
         }
         if (
+          req.method === 'POST' &&
+          urlPath.startsWith('/api/knowledge/modules/') &&
+          urlPath.endsWith('/verify')
+        ) {
+          const rawMid = urlPath.slice('/api/knowledge/modules/'.length, -'/verify'.length);
+          const moduleId = decodeURIComponent(rawMid).trim();
+          if (!moduleId || moduleId.includes('/')) {
+            sendJson(400, { ok: false, error: '无效的 module_id' });
+            return;
+          }
+          const rawReceipt = (
+            body.receipt && typeof body.receipt === 'object' && !Array.isArray(body.receipt)
+              ? body.receipt
+              : body
+          ) as Record<string, unknown>;
+          const receiptModuleId =
+            typeof rawReceipt.moduleId === 'string' && rawReceipt.moduleId.trim()
+              ? rawReceipt.moduleId.trim()
+              : moduleId;
+          if (receiptModuleId !== moduleId) {
+            sendJson(400, {
+              ok: false,
+              error: `路径 module_id (${moduleId}) 与回执 moduleId (${receiptModuleId}) 不一致`,
+            });
+            return;
+          }
+          const store = getSubcircuitStore();
+          const result = store.commitVerifiedModule({
+            ...(rawReceipt as unknown as VerificationReceipt),
+            moduleId,
+          });
+          if (!result.ok) {
+            const status =
+              result.reason === 'module_not_found'
+                ? 404
+                : result.reason === 'content_hash_mismatch' ||
+                    result.reason === 'board_evidence_content_hash_mismatch'
+                  ? 409
+                  : 400;
+            sendJson(status, { ...result, module_id: moduleId });
+            return;
+          }
+          const updated = store.getModule(moduleId);
+          if (updated) {
+            getPartsMemoryService().embedEntityInBackground({
+              entityType: 'module',
+              entityId: updated.module_id,
+              partitionKey: updated.domain,
+              contentHash: updated.content_hash,
+              docText: buildModuleDocText(updated),
+            });
+          }
+          sendJson(200, {
+            ...result,
+            module_id: moduleId,
+            ...(updated ? { module: updated } : {}),
+          });
+          return;
+        }
+        if (
           urlPath.startsWith('/api/knowledge/modules/') &&
           !['/api/knowledge/modules/search', '/api/knowledge/modules/instantiate', '/api/knowledge/modules/ingest', '/api/knowledge/modules/seed'].includes(urlPath)
         ) {
@@ -3560,6 +5856,40 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             return;
           }
           if (req.method === 'PATCH') {
+            if (body.source_type !== undefined) {
+              const normSrc =
+                typeof body.source_type === 'string' ? body.source_type.trim().toLowerCase() : '';
+              if (!ALLOWED_MODULE_SOURCE_TYPES.has(normSrc as ModuleSourceType)) {
+                sendJson(400, {
+                  ok: false,
+                  error: `非法 source_type: ${String(body.source_type)}，允许值: ${Array.from(ALLOWED_MODULE_SOURCE_TYPES).join(' | ')}`,
+                });
+                return;
+              }
+            }
+            if (body.trust_level !== undefined) {
+              if (
+                typeof body.trust_level !== 'string' ||
+                !ALLOWED_MODULE_TRUST_LEVELS.has(body.trust_level as ModuleTrustLevel)
+              ) {
+                sendJson(400, {
+                  ok: false,
+                  error: `非法 trust_level: ${String(body.trust_level)}`,
+                });
+                return;
+              }
+              if (body.trust_level === 'verified' || body.trust_level === 'board_proven') {
+                sendJson(409, {
+                  ok: false,
+                  error:
+                    '禁止无验证回执直接提升至 verified / board_proven，请调用 POST /api/knowledge/modules/:id/verify 提交 VerificationReceipt',
+                  code: 'unreceipted_trust_escalation',
+                  requested_trust_level: body.trust_level,
+                  required_endpoint: `/api/knowledge/modules/${encodeURIComponent(moduleId)}/verify`,
+                });
+                return;
+              }
+            }
             const updated = store.patchModule(moduleId, {
               ...(typeof body.title === 'string' ? { title: body.title } : {}),
               ...(typeof body.domain === 'string' ? { domain: body.domain as ModuleDomain } : {}),
@@ -3600,33 +5930,105 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             return;
           }
         }
+        if (urlPath === '/api/knowledge/schemes/search' && req.method === 'POST') {
+          if (
+            !enforceAgentRbac({
+              allowedRoles: ['orchestrator', 'selection', 'audit', 'pcb_handoff', 'general'],
+              body,
+            }).ok
+          ) {
+            return;
+          }
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          const domain = typeof body.domain === 'string' && body.domain.trim()
+            ? (body.domain.trim() as DistilledDomain)
+            : undefined;
+          const limit = clampKnowledgeLimit(body.limit, 5, MAX_KNOWLEDGE_SEARCH_LIMIT);
+          const useHybrid = body.hybrid !== false;
+          const packPath = typeof body.pack_path === 'string' && body.pack_path.trim()
+            ? body.pack_path.trim()
+            : undefined;
+          const searchOpts = {
+            ...(domain ? { domain } : {}),
+            limit,
+            ...(packPath ? { packPath } : {}),
+          };
+          const res = useHybrid
+            ? await searchDesignSchemesHybrid(query, searchOpts)
+            : searchDesignSchemes(query, searchOpts);
+          const includeCompact = body.compact_context === true;
+          sendJson(200, {
+            ok: true,
+            limit,
+            max_limit: MAX_KNOWLEDGE_SEARCH_LIMIT,
+            ...res,
+            meta: getDistilledRagPackMeta(packPath),
+            ...(includeCompact ? { compact_context: formatCompactRagContext(res.hits) } : {}),
+          });
+          return;
+        }
         if (urlPath === '/api/knowledge/modules/search' && req.method === 'POST') {
           const store = getSubcircuitStore();
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           const domain = typeof body.domain === 'string' ? (body.domain as ModuleDomain) : undefined;
           const minTrust = typeof body.min_trust === 'string' ? (body.min_trust as ModuleTrustLevel) : undefined;
-          const limit = typeof body.limit === 'number' ? body.limit : 5;
+          const limit = clampKnowledgeLimit(body.limit, 5, MAX_KNOWLEDGE_SEARCH_LIMIT);
+          const includeDistilled = body.include_distilled === true || typeof body.distilled_limit === 'number';
+          const distilledLimit = clampKnowledgeLimit(body.distilled_limit, limit, MAX_KNOWLEDGE_SEARCH_LIMIT);
+          const distilledDomain =
+            typeof body.distilled_domain === 'string' && body.distilled_domain.trim()
+              ? (body.distilled_domain.trim() as DistilledDomain)
+              : undefined;
+          const fetchDistilled = async () => {
+            if (!includeDistilled) return undefined;
+            const dOpts = {
+              ...(distilledDomain ? { domain: distilledDomain } : {}),
+              limit: distilledLimit,
+            };
+            return body.distilled_hybrid === false
+              ? searchPairedSubmodules(query, dOpts)
+              : await searchPairedSubmodulesHybrid(query, dOpts);
+          };
+
           const ftsHits = store.searchModules({ query, domain, min_trust: minTrust, limit: Math.max(limit * 3, 15) });
           if (!query) {
-            sendJson(200, { ok: true, results: ftsHits.slice(0, limit) });
+            const distilled = await fetchDistilled();
+            sendJson(200, {
+              ok: true,
+              limit,
+              max_limit: MAX_KNOWLEDGE_SEARCH_LIMIT,
+              results: ftsHits.slice(0, limit),
+              ...(distilled
+                ? {
+                    distilled_limit: distilledLimit,
+                    distilled_modules: distilled.hits,
+                    distilled_total: distilled.totalCandidates,
+                  }
+                : {}),
+            });
             return;
           }
           const corpus = store.listModules({ domain, min_trust: minTrust, limit: 150 });
-          const hybrid = await getPartsMemoryService().hybridRankEntities({
-            entityType: 'module',
-            query,
-            corpus: corpus.map((m) => ({
-              id: m.module_id,
-              partitionKey: m.domain,
-              contentHash: m.content_hash,
-              docText: buildModuleDocText(m),
-              item: m,
-            })),
-            ftsHits: ftsHits.map((h) => ({ id: h.module.module_id, score: h.score })),
-            limit,
-          });
+          const [hybrid, distilled] = await Promise.all([
+            getPartsMemoryService().hybridRankEntities({
+              entityType: 'module',
+              query,
+              corpus: corpus.map((m) => ({
+                id: m.module_id,
+                partitionKey: m.domain,
+                contentHash: m.content_hash,
+                docText: buildModuleDocText(m),
+                item: m,
+              })),
+              ftsHits: ftsHits.map((h) => ({ id: h.module.module_id, score: h.score })),
+              limit,
+            }),
+            fetchDistilled(),
+          ]);
           sendJson(200, {
             ok: true,
+            limit,
+            max_limit: MAX_KNOWLEDGE_SEARCH_LIMIT,
             results: hybrid.results.map((r) => ({
               module: r.item,
               score: r.score,
@@ -3635,6 +6037,13 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             })),
             reranked: hybrid.reranked,
             ...(hybrid.degraded_reason ? { degraded_reason: hybrid.degraded_reason } : {}),
+            ...(distilled
+              ? {
+                  distilled_limit: distilledLimit,
+                  distilled_modules: distilled.hits,
+                  distilled_total: distilled.totalCandidates,
+                }
+              : {}),
           });
           return;
         }
@@ -3675,6 +6084,44 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             sendJson(400, { ok: false, error: '缺少 title 或 blueprint' });
             return;
           }
+          let normalizedSourceType: ModuleSourceType = 'local';
+          if (body.source_type !== undefined) {
+            const rawSrc =
+              typeof body.source_type === 'string' ? body.source_type.trim().toLowerCase() : '';
+            if (!ALLOWED_MODULE_SOURCE_TYPES.has(rawSrc as ModuleSourceType)) {
+              sendJson(400, {
+                ok: false,
+                error: `非法 source_type: ${String(body.source_type)}，允许值: ${Array.from(ALLOWED_MODULE_SOURCE_TYPES).join(' | ')}`,
+              });
+              return;
+            }
+            normalizedSourceType = rawSrc as ModuleSourceType;
+          }
+          let requestedTrust: ModuleTrustLevel = 'candidate';
+          if (body.trust_level !== undefined) {
+            if (
+              typeof body.trust_level !== 'string' ||
+              !ALLOWED_MODULE_TRUST_LEVELS.has(body.trust_level as ModuleTrustLevel)
+            ) {
+              sendJson(400, {
+                ok: false,
+                error: `非法 trust_level: ${String(body.trust_level)}`,
+              });
+              return;
+            }
+            if (body.trust_level === 'verified' || body.trust_level === 'board_proven') {
+              sendJson(409, {
+                ok: false,
+                error:
+                  '禁止无验证回执通过 ingest 直接写入 verified / board_proven，请先以 candidate 入库后再调用 POST /api/knowledge/modules/:id/verify 提交 VerificationReceipt',
+                code: 'unreceipted_trust_escalation',
+                requested_trust_level: body.trust_level,
+                required_endpoint: '/api/knowledge/modules/:id/verify',
+              });
+              return;
+            }
+            requestedTrust = body.trust_level as ModuleTrustLevel;
+          }
           const saved = store.upsertModule({
             module_id: typeof body.module_id === 'string' ? body.module_id : undefined,
             title: body.title,
@@ -3688,10 +6135,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             layout_hints: Array.isArray(body.layout_hints)
               ? (body.layout_hints as Parameters<typeof store.upsertModule>[0]['layout_hints'])
               : [],
-            trust_level: (typeof body.trust_level === 'string' ? body.trust_level : 'candidate') as ModuleTrustLevel,
-            source_type: (typeof body.source_type === 'string' ? body.source_type : 'local') as Parameters<
-              typeof store.upsertModule
-            >[0]['source_type'],
+            trust_level: requestedTrust,
+            source_type: normalizedSourceType,
             source_url: typeof body.source_url === 'string' ? body.source_url : '',
             source_author: typeof body.source_author === 'string' ? body.source_author : '',
             source_license: typeof body.source_license === 'string' ? body.source_license : '',
@@ -3713,9 +6158,14 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           const stageParam = reqUrl.searchParams.get('stage')?.trim() || '';
           const queryParam = reqUrl.searchParams.get('query')?.trim() || '';
           const kind = kindParam === 'guideline' || kindParam === 'pitfall' ? (kindParam as LessonKind) : undefined;
-          const stage = ['orchestrator', 'selection', 'script', 'validate', 'audit', 'pcb'].includes(stageParam)
-            ? (stageParam as LessonStage)
-            : undefined;
+          if (stageParam && !isValidLessonStage(stageParam)) {
+            sendJson(400, {
+              ok: false,
+              error: `非法 stage 参数: ${stageParam}，允许值: ${Array.from(VALID_LESSON_STAGES).join(' | ')}`,
+            });
+            return;
+          }
+          const stage = stageParam ? (stageParam as LessonStage) : undefined;
           let items = queryParam
             ? store.searchLessons(queryParam, { limit: 100, stage, kind }).map((h) => h.lesson)
             : store.listLessons(includeStale).filter((l) => {
@@ -3731,7 +6181,9 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
         if (
           urlPath.startsWith('/api/knowledge/lessons/') &&
-          !['/api/knowledge/lessons/record', '/api/knowledge/lessons/search'].includes(urlPath)
+          !['/api/knowledge/lessons/record', '/api/knowledge/lessons/search', '/api/knowledge/lessons/feedback'].includes(
+            urlPath,
+          )
         ) {
           const lessonId = decodeURIComponent(urlPath.slice('/api/knowledge/lessons/'.length)).trim();
           const store = getLessonSkillStore();
@@ -3852,6 +6304,69 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
         if (urlPath === '/api/knowledge/lessons/search' && req.method === 'POST') {
           const store = getLessonSkillStore();
+          const hasExplicitStage =
+            body.stage !== undefined && body.stage !== null && String(body.stage).trim() !== '';
+          const hasExplicitStages = body.stages !== undefined;
+          if (hasExplicitStage && typeof body.stage !== 'string') {
+            sendJson(400, { ok: false, error: 'stage 参数必须为字符串' });
+            return;
+          }
+          if (hasExplicitStages && !Array.isArray(body.stages)) {
+            sendJson(400, { ok: false, error: 'stages 参数必须为字符串数组' });
+            return;
+          }
+          const stageFilterSet = new Set<LessonStage>();
+          const invalidStages: string[] = [];
+          let stage: LessonStage | undefined;
+          if (hasExplicitStage) {
+            const norm = String(body.stage).trim();
+            if (isValidLessonStage(norm)) {
+              stage = norm;
+              stageFilterSet.add(norm);
+            } else {
+              invalidStages.push(norm);
+            }
+          }
+          let stages: LessonStage[] | undefined;
+          if (Array.isArray(body.stages) && body.stages.length > 0) {
+            stages = [];
+            for (const raw of body.stages) {
+              const norm = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
+              if (norm && isValidLessonStage(norm)) {
+                stages.push(norm);
+                stageFilterSet.add(norm);
+              } else {
+                invalidStages.push(norm || '(empty)');
+              }
+            }
+          }
+          if (
+            invalidStages.length > 0 ||
+            ((hasExplicitStage || (Array.isArray(body.stages) && body.stages.length > 0)) &&
+              stageFilterSet.size === 0)
+          ) {
+            sendJson(400, {
+              ok: false,
+              error: `非法 stage/stages 参数: ${invalidStages.join(', ') || '(empty)'}，允许值: ${Array.from(VALID_LESSON_STAGES).join(' | ')}`,
+              invalid_stages: invalidStages,
+            });
+            return;
+          }
+          const kind =
+            body.kind === 'guideline' || body.kind === 'pitfall' ? (body.kind as LessonKind) : undefined;
+          const LESSON_TRUST_RANK: Record<LessonTrustLevel, number> = {
+            candidate: 1,
+            verified: 2,
+            board_proven: 3,
+          };
+          const minTrust =
+            body.min_trust === 'candidate' ||
+            body.min_trust === 'verified' ||
+            body.min_trust === 'board_proven'
+              ? (body.min_trust as LessonTrustLevel)
+              : undefined;
+          const injectableOnly = body.injectable_only === true;
+
           const lessonId = typeof body.lesson_id === 'string' ? body.lesson_id.trim() : '';
           if (lessonId) {
             const found = store.getLesson(lessonId);
@@ -3859,25 +6374,72 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               sendJson(404, { ok: false, error: `未找到经验/规范卡片: ${lessonId}` });
               return;
             }
-            store.recordFeedback(found.lesson_id, 'adopted');
-            sendJson(200, { ok: true, total: 1, lessons: [{ ...found, score: 1 }] });
+            const nonInjectableReasons: string[] = [];
+            if (found.stale) nonInjectableReasons.push('stale');
+            if (stageFilterSet.size > 0 && !found.stages.some((s) => stageFilterSet.has(s))) {
+              nonInjectableReasons.push('stage_mismatch');
+            }
+            if (kind && found.kind !== kind) nonInjectableReasons.push('kind_mismatch');
+            if (minTrust && LESSON_TRUST_RANK[found.trust_level] < LESSON_TRUST_RANK[minTrust]) {
+              nonInjectableReasons.push('below_min_trust');
+            }
+            const isInjectable = nonInjectableReasons.length === 0;
+            // Wave-4C S2 (Reflexion audit): read-only lookup MUST NOT inflate adopted_count
+            if (injectableOnly) {
+              if (!isInjectable) {
+                sendJson(200, {
+                  ok: true,
+                  lookup_mode: 'injectable_filter',
+                  total: 0,
+                  lessons: [],
+                  filtered_out: {
+                    lesson_id: found.lesson_id,
+                    stale: found.stale,
+                    reasons: nonInjectableReasons,
+                  },
+                });
+                return;
+              }
+              sendJson(200, {
+                ok: true,
+                lookup_mode: 'injectable_filter',
+                total: 1,
+                lessons: [{ ...found, score: 1, injectable: true }],
+              });
+              return;
+            }
+            sendJson(200, {
+              ok: true,
+              lookup_mode: 'detail',
+              total: 1,
+              lessons: [
+                {
+                  ...found,
+                  score: 1,
+                  injectable: isInjectable,
+                  ...(nonInjectableReasons.length ? { non_injectable_reasons: nonInjectableReasons } : {}),
+                },
+              ],
+            });
             return;
           }
           const query = typeof body.query === 'string' ? body.query.trim() : '';
-          const stage =
-            typeof body.stage === 'string' &&
-            ['orchestrator', 'selection', 'script', 'validate', 'audit', 'pcb'].includes(body.stage)
-              ? (body.stage as LessonStage)
-              : undefined;
-          const kind =
-            body.kind === 'guideline' || body.kind === 'pitfall' ? (body.kind as LessonKind) : undefined;
           const limit =
             typeof body.limit === 'number' && Number.isFinite(body.limit)
               ? Math.max(1, Math.min(15, Math.floor(body.limit)))
               : 5;
           const includeBody = body.include_body !== false;
+          const matchesTrust = (l: { trust_level: LessonTrustLevel }) =>
+            !minTrust || LESSON_TRUST_RANK[l.trust_level] >= LESSON_TRUST_RANK[minTrust];
 
-          const ftsHits = store.searchLessons(query, { limit: Math.max(limit * 3, 15), stage, kind });
+          const ftsHits = store
+            .searchLessons(query, {
+              limit: Math.max(limit * 3, 15),
+              stage,
+              ...(stages && stages.length > 0 ? { stages } : {}),
+              kind,
+            })
+            .filter((h) => !h.lesson.stale && matchesTrust(h.lesson));
           let finalHits: Array<{
             lesson: ReturnType<typeof store.listLessons>[number];
             score: number;
@@ -3889,12 +6451,15 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
 
           if (query) {
             const exact = store.getLesson(query);
-            if (exact && !exact.stale && (!stage || exact.stages.includes(stage)) && (!kind || exact.kind === kind)) {
+            const matchesStage = (l: { stages: LessonStage[] }) =>
+              stageFilterSet.size === 0 || l.stages.some((s) => stageFilterSet.has(s));
+            if (exact && !exact.stale && matchesStage(exact) && (!kind || exact.kind === kind) && matchesTrust(exact)) {
               finalHits = [{ lesson: exact, score: 1, match_sources: ['exact_id'] }];
             } else {
               const filteredCorpus = store.listLessons(false).filter((l) => {
-                if (stage && !l.stages.includes(stage)) return false;
+                if (!matchesStage(l)) return false;
                 if (kind && l.kind !== kind) return false;
+                if (!matchesTrust(l)) return false;
                 return true;
               });
               const hybrid = await getPartsMemoryService().hybridRankEntities({
@@ -3921,12 +6486,12 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
             }
           }
 
-          for (const h of finalHits) {
-            store.recordFeedback(h.lesson.lesson_id, 'adopted');
-          }
+          // Wave-4C S2 (Reflexion audit): search results are read-only retrieval, NEVER auto-counted as adopted!
           sendJson(200, {
             ok: true,
+            lookup_mode: 'injectable_search',
             total: finalHits.length,
+            limit,
             reranked,
             ...(degradedReason ? { degraded_reason: degradedReason } : {}),
             lessons: finalHits.map((h) => ({
@@ -3938,6 +6503,7 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
               pinned: h.lesson.pinned,
               tags: h.lesson.tags,
               trust_level: h.lesson.trust_level,
+              injectable: true,
               scenario: h.lesson.scenario,
               ...(h.lesson.kind === 'guideline'
                 ? includeBody
@@ -3951,13 +6517,42 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           });
           return;
         }
+        if (urlPath === '/api/knowledge/lessons/feedback' && req.method === 'POST') {
+          if (
+            !enforceAgentRbac({
+              allowedRoles: ['pcb_review', 'audit', 'orchestrator', 'general'],
+              body,
+            }).ok
+          ) {
+            return;
+          }
+          const store = getLessonSkillStore();
+          const lessonId = typeof body.lesson_id === 'string' ? body.lesson_id.trim() : '';
+          const kind = body.kind === 'adopted' || body.kind === 'injected' ? body.kind : '';
+          if (!lessonId || !kind) {
+            sendJson(400, { ok: false, error: '缺少必填字段: lesson_id 或 kind (injected|adopted)' });
+            return;
+          }
+          const found = store.getLesson(lessonId);
+          if (!found) {
+            sendJson(404, { ok: false, error: `未找到经验/规范卡片: ${lessonId}` });
+            return;
+          }
+          const res = store.recordFeedback(lessonId, kind);
+          sendJson(200, { ok: true, lesson_id: lessonId, kind, stale: res.stale });
+          return;
+        }
         if (urlPath === '/api/knowledge/dispatch-recall' && req.method === 'POST') {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
-          const stage =
-            typeof body.stage === 'string' &&
-            ['orchestrator', 'selection', 'script', 'validate', 'audit', 'pcb'].includes(body.stage)
-              ? (body.stage as LessonStage)
-              : undefined;
+          const rawStage = typeof body.stage === 'string' ? body.stage.trim() : '';
+          if (body.stage !== undefined && body.stage !== null && rawStage !== '' && !isValidLessonStage(rawStage)) {
+            sendJson(400, {
+              ok: false,
+              error: `非法 stage 参数: ${String(body.stage)}，允许值: ${Array.from(VALID_LESSON_STAGES).join(' | ')}`,
+            });
+            return;
+          }
+          const stage = rawStage ? (rawStage as LessonStage) : undefined;
           // Reranker 生效时默认 0.55 高置信防噪音闸；Reranker 禁用/降级时兜底 0.45
           const rerankMin = typeof body.min_score === 'number' ? body.min_score : 0.55;
           const fallbackMin = typeof body.fallback_min_score === 'number' ? body.fallback_min_score : 0.45;
@@ -4082,7 +6677,11 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
         }
         sendJson(404, { ok: false, error: `Unknown knowledge endpoint: ${urlPath}` });
       } catch (err) {
-        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        const status =
+          err instanceof InvalidJsonBodyError || err instanceof SyntaxError || err instanceof RangeError
+            ? 400
+            : 500;
+        sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
     }
@@ -4268,7 +6867,8 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
       try {
         const body = await readJsonBody();
         const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
-        const taskId = typeof body.task_id === 'string' ? body.task_id : '';
+        const taskId = typeof body.task_id === 'string' && body.task_id.trim() ? body.task_id : undefined;
+        const taskIds = Array.isArray(body.task_ids) ? body.task_ids.map(String) : undefined;
         const role =
           body.role === 'selection' ||
           body.role === 'script' ||
@@ -4276,8 +6876,10 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           body.role === 'audit'
             ? body.role
             : 'selection';
+        type ArtifactInput = Parameters<typeof submitModuleArtifact>[1];
         const result = await submitModuleArtifact(cwd, {
-          task_id: taskId,
+          ...(taskId !== undefined ? { task_id: taskId } : {}),
+          ...(taskIds !== undefined ? { task_ids: taskIds } : {}),
           role,
           circuit_yaml: typeof body.circuit_yaml === 'string' ? body.circuit_yaml : undefined,
           design_md: typeof body.design_md === 'string' ? body.design_md : undefined,
@@ -4291,10 +6893,47 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
           summary: typeof body.summary === 'string' ? body.summary : '',
           write_mode: body.write_mode === 'append' ? 'append' : 'replace',
           finalize: body.finalize !== false,
+          ...(body.verification_checks &&
+          typeof body.verification_checks === 'object' &&
+          !Array.isArray(body.verification_checks)
+            ? { verification_checks: body.verification_checks as ArtifactInput['verification_checks'] }
+            : {}),
+          ...(body.electrical_report &&
+          typeof body.electrical_report === 'object' &&
+          !Array.isArray(body.electrical_report)
+            ? { electrical_report: body.electrical_report as ArtifactInput['electrical_report'] }
+            : {}),
+          ...(Array.isArray(body.electrical_reports)
+            ? { electrical_reports: body.electrical_reports as ArtifactInput['electrical_reports'] }
+            : {}),
+          ...(Array.isArray(body.lcsc_verified_parts) ||
+          (body.lcsc_verified_parts && typeof body.lcsc_verified_parts === 'object')
+            ? { lcsc_verified_parts: body.lcsc_verified_parts as ArtifactInput['lcsc_verified_parts'] }
+            : {}),
+          ...(body.audit_rag_pack &&
+          typeof body.audit_rag_pack === 'object' &&
+          !Array.isArray(body.audit_rag_pack)
+            ? { audit_rag_pack: body.audit_rag_pack as ArtifactInput['audit_rag_pack'] }
+            : {}),
+          ...(Array.isArray(body.audit_rag_candidates)
+            ? { audit_rag_candidates: body.audit_rag_candidates as ArtifactInput['audit_rag_candidates'] }
+            : {}),
+          ...(body.audit_rag_budget &&
+          typeof body.audit_rag_budget === 'object' &&
+          !Array.isArray(body.audit_rag_budget)
+            ? { audit_rag_budget: body.audit_rag_budget as ArtifactInput['audit_rag_budget'] }
+            : {}),
+          ...(typeof body.rag_human_confirmed === 'boolean'
+            ? { rag_human_confirmed: body.rag_human_confirmed }
+            : {}),
+          ...(typeof body.rag_confirmed_snapshot_version === 'string'
+            ? { rag_confirmed_snapshot_version: body.rag_confirmed_snapshot_version }
+            : {}),
         });
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
-        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        const status = err instanceof InvalidJsonBodyError || err instanceof SyntaxError ? 400 : 500;
+        sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
     }
@@ -4700,20 +7339,58 @@ export async function startDaemon(options: DaemonOptions): Promise<{ port: numbe
     });
   });
 
-  const targetPort = Number(process.env.EDA_PORT || DEFAULT_PORT_START);
+  const cliPortArg = (() => {
+    const argv = process.argv.slice(2);
+    for (let i = 0; i < argv.length; i += 1) {
+      if (argv[i] === '--port' && argv[i + 1] !== undefined) return argv[i + 1];
+      if (argv[i]?.startsWith('--port=')) return argv[i].slice('--port='.length);
+    }
+    return undefined;
+  })();
+  const rawPort =
+    cliPortArg !== undefined && cliPortArg !== ''
+      ? cliPortArg
+      : process.env.EDA_PORT !== undefined && process.env.EDA_PORT !== ''
+        ? process.env.EDA_PORT
+        : process.env.PORT !== undefined && process.env.PORT !== ''
+          ? process.env.PORT
+          : undefined;
+  const targetPort = rawPort !== undefined ? Number(rawPort) : DEFAULT_PORT_START;
   const started = await new Promise<boolean>((resolve) => {
     server.once('error', () => resolve(false));
     server.listen(targetPort, '127.0.0.1', () => resolve(true));
   });
   if (started) {
-    boundPort = targetPort;
+    const addr = server.address();
+    boundPort = typeof addr === 'object' && addr ? addr.port : targetPort;
     const uiUrl = getTargetUiUrl();
-    console.log(`[agent-daemon] Listening on http://127.0.0.1:${targetPort} (UI: ${uiUrl})`);
+    console.log(`[agent-daemon] Listening on http://127.0.0.1:${boundPort} (UI: ${uiUrl})`);
     if (options.autoOpenBrowser) {
       openDefaultBrowser(uiUrl);
     }
-    return { port: targetPort };
+    let closed = false;
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      agentIdentityRegistry.clear();
+      try { await bridge.close({ graceMs: 200 }); } catch { /* ignore */ }
+      for (const client of uiClients) {
+        try { client.terminate(); } catch { /* ignore */ }
+      }
+      uiClients.clear();
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch { /* ignore */ }
+      }
+      try { (server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.(); } catch { /* ignore */ }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await releaseAllLeases();
+    };
+    return { port: boundPort, close, controlSecret: agentIdentityRegistry.getControlSecret() };
   }
 
+  agentIdentityRegistry.clear();
+  try { await bridge.close({ graceMs: 100 }); } catch { /* ignore */ }
+  await releaseAllLeases();
   throw new Error(`Port ${targetPort} is already in use`);
 }

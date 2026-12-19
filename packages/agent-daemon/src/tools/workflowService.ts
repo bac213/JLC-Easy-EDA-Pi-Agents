@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
@@ -11,9 +12,33 @@ import {
   type PlanYaml,
 } from '@eda-pi/protocol';
 import { enqueueCatalogWriteThrough, getCachedPartMeta } from './partsService.js';
-import { getPartsMemoryService } from './partsMemoryService.js';
-import { getLessonSkillStore } from './lessonSkillStore.js';
-import { getSubcircuitStore, type ModuleDomain } from './subcircuitStore.js';
+import { getPartsMemoryService, resetPartsMemoryService } from './partsMemoryService.js';
+import { normalizeLcscId } from './partsMemoryStore.js';
+import {
+  acquireLessonSkillStoreLease,
+  getLessonSkillStore,
+  releaseLessonSkillStoreLease,
+  resetLessonSkillStore,
+} from './lessonSkillStore.js';
+import {
+  acquireSubcircuitStoreLease,
+  closeSubcircuitStore,
+  getSubcircuitStore,
+  releaseSubcircuitStoreLease,
+  type ModuleDomain,
+  type ModuleTrustLevel,
+  type VerificationReceipt,
+  type VerificationReceiptChecks,
+} from './subcircuitStore.js';
+import {
+  evaluateRagPackGate,
+  packDualRag,
+  type RagCandidate,
+  type RagPack,
+  type RagPackBudget,
+  type RagPackGateDecision,
+} from './dualRagPacker.js';
+import type { ElectricalVerdict, ElectricalVerifyBatchResponse } from './electricalVerify.js';
 import { clearToolsConfigCache, readToolsConfig } from './toolsConfig.js';
 
 function inferSubcircuitDomain(title: string, ports: CircuitYaml['ports']): ModuleDomain {
@@ -56,34 +81,678 @@ function inferRailsAndInterfaces(ports: CircuitYaml['ports']): {
   };
 }
 
-async function harvestPassedSubcircuits(
+export interface ElectricalAssertionSummary {
+  id?: string;
+  metric?: string;
+  verdict: ElectricalVerdict;
+  missingEvidence?: string[];
+}
+
+export interface ElectricalEvidenceRef {
+  /** Authoritative server-issued electrical verification record ID (via `recordServerElectricalEvidence`). */
+  reportId?: string;
+  projectDir?: string;
+  taskId?: string;
+  moduleId?: string;
+  contentHash?: string;
+  moduleContentHash?: string;
+  overallVerdict: ElectricalVerdict;
+  assertions?: ElectricalAssertionSummary[];
+  tier1?: ElectricalVerifyBatchResponse['tier1'];
+  tier2Evaluation?: ElectricalVerifyBatchResponse['tier2Evaluation'];
+  tier2Mna?: ElectricalVerifyBatchResponse['tier2Mna'];
+  missingEvidence?: string[];
+  verifierVersion?: string;
+  verifiedAt?: number;
+  expiresAt?: number;
+  report?: ElectricalVerifyBatchResponse;
+}
+
+export interface RecordedElectricalEvidence {
+  reportId: string;
+  projectDir?: string;
+  taskId?: string;
+  moduleId?: string;
+  contentHash?: string;
+  moduleContentHash?: string;
+  circuitYamlHash?: string;
+  overallVerdict: ElectricalVerdict;
+  missingEvidence: string[];
+  verifierVersion: string;
+  verifiedAt: number;
+  expiresAt: number;
+  report: ElectricalVerifyBatchResponse;
+}
+
+export const VALID_LCSC_VERIFICATION_SOURCES: ReadonlySet<string> = new Set([
+  'lcsc_api',
+  'parts_memory_verified',
+  'official_catalog',
+  'lcsc_catalog_verified',
+  'jlc_eda_live',
+]);
+
+export interface LcscVerifiedPartEvidence {
+  lcsc: string;
+  verified: boolean;
+  eda_device_uuid?: string;
+  mpn?: string;
+  contentHash?: string;
+  moduleContentHash?: string;
+  in_stock?: boolean;
+  stock?: number;
+  verifiedAt?: number;
+  expiresAt?: number;
+  source?: string;
+}
+
+export interface HarvestedModuleInfo {
+  module_id: string;
+  title: string;
+  created: boolean;
+  deduped: boolean;
+  trust_level?: ModuleTrustLevel;
+  receipt_verified?: boolean;
+  missingEvidence?: string[];
+}
+
+export interface HarvestPassedSubcircuitsOptions {
+  /** Must be explicitly `'pass'` to qualify for receipt promotion (NEVER defaults to `'pass'`). */
+  auditVerdict?: 'pass' | 'pass_with_warnings' | 'fail';
+  /** Audit scope; when `'page'`, explicit `scopedTaskId` / task list is mandatory (never scans whole project). */
+  auditScope?: 'page' | 'project';
+  /** Legacy check overrides: explicit `false` can tighten/fail a check, but bare `true` NEVER bypasses missing evidence. */
+  checks?: Partial<VerificationReceiptChecks>;
+  /** Verifiable electrical report evidence bound to project/task/module/contentHash. */
+  electricalReport?: ElectricalEvidenceRef;
+  electricalReports?: ElectricalEvidenceRef[];
+  /** Explicit per-part live LCSC verification evidence (regex `C\d+` alone is NEVER accepted). */
+  lcsc_verified_parts?: LcscVerifiedPartEvidence[] | Record<string, LcscVerifiedPartEvidence>;
+  /** Optional Dual-RAG U-shape evidence pack & human confirmation binding (P1-14). */
+  ragPack?: RagPack;
+  ragGateDecision?: RagPackGateDecision;
+  ragHumanConfirmed?: boolean;
+  ragConfirmedSnapshotVersion?: string;
+  /** Optional evidence freshness TTL in ms when `verifiedAt` is supplied (default: 24h). */
+  maxEvidenceAgeMs?: number;
+  attempts?: number;
+  verifierVersion?: string;
+  /** Target high-trust level (`verified` default; `board_proven` requires BOM-matched `boardEvidence` + `boardEvidenceContentHash`). */
+  targetTrust?: 'verified' | 'board_proven';
+  /** Explicit BOM/content hash binding for `board_proven` (may also be placed on `checks.boardEvidenceContentHash`). */
+  boardEvidenceContentHash?: string;
+}
+
+export interface HarvestPassedSubcircuitsResult {
+  harvested: HarvestedModuleInfo[];
+  warnings: string[];
+  missingEvidence: string[];
+}
+
+const DEFAULT_EVIDENCE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SERVER_ELECTRICAL_EVIDENCE_ENTRIES = 512;
+const serverElectricalEvidenceRegistry = new Map<string, RecordedElectricalEvidence>();
+
+function sanitizeEvidenceId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_\-.]/g, '_').slice(0, 80);
+}
+
+/**
+ * V2-P0-01: Record an authoritative server-side electrical verification result (e.g. from `/api/eda/sch/electrical-verify`)
+ * so subsequent audit/harvest steps can verify `reportId` against server-captured facts rather than client claims.
+ */
+export function recordServerElectricalEvidence(params: {
+  report: ElectricalVerifyBatchResponse;
+  projectDir?: string;
+  taskId?: string;
+  moduleId?: string;
+  contentHash?: string;
+  moduleContentHash?: string;
+  circuitYamlHash?: string;
+  verifierVersion?: string;
+  verifiedAt?: number;
+  expiresAt?: number;
+  reportId?: string;
+}): RecordedElectricalEvidence {
+  const now = typeof params.verifiedAt === 'number' && Number.isFinite(params.verifiedAt) ? params.verifiedAt : Date.now();
+  const reportId =
+    typeof params.reportId === 'string' && params.reportId.trim()
+      ? sanitizeEvidenceId(params.reportId.trim())
+      : `elec_${crypto.randomBytes(8).toString('hex')}`;
+  const record: RecordedElectricalEvidence = {
+    reportId,
+    ...(params.projectDir ? { projectDir: path.resolve(params.projectDir) } : {}),
+    ...(params.taskId?.trim() ? { taskId: params.taskId.trim() } : {}),
+    ...(params.moduleId?.trim() ? { moduleId: params.moduleId.trim() } : {}),
+    ...(params.contentHash?.trim() ? { contentHash: params.contentHash.trim() } : {}),
+    ...(params.moduleContentHash?.trim() ? { moduleContentHash: params.moduleContentHash.trim() } : {}),
+    ...(params.circuitYamlHash?.trim() ? { circuitYamlHash: params.circuitYamlHash.trim() } : {}),
+    overallVerdict: params.report.overallVerdict,
+    missingEvidence: Array.isArray(params.report.missingEvidence) ? [...params.report.missingEvidence] : [],
+    verifierVersion: params.verifierVersion?.trim() || 'electrical-verify-v4',
+    verifiedAt: now,
+    expiresAt:
+      typeof params.expiresAt === 'number' && Number.isFinite(params.expiresAt)
+        ? params.expiresAt
+        : now + DEFAULT_EVIDENCE_TTL_MS,
+    report: params.report,
+  };
+  if (serverElectricalEvidenceRegistry.size >= MAX_SERVER_ELECTRICAL_EVIDENCE_ENTRIES) {
+    const oldestKey = serverElectricalEvidenceRegistry.keys().next().value;
+    if (oldestKey) serverElectricalEvidenceRegistry.delete(oldestKey);
+  }
+  serverElectricalEvidenceRegistry.set(reportId, record);
+
+  if (record.projectDir) {
+    try {
+      const evDir = path.join(record.projectDir, '.eda-agent', 'evidence', 'electrical');
+      fsSync.mkdirSync(evDir, { recursive: true });
+      fsSync.writeFileSync(path.join(evDir, `${reportId}.json`), JSON.stringify(record, null, 2) + '\n', 'utf8');
+    } catch {
+      // in-memory registry still retains authoritative record
+    }
+  }
+  return record;
+}
+
+export function getServerElectricalEvidence(reportId: string, projectDir?: string): RecordedElectricalEvidence | null {
+  const safeId = sanitizeEvidenceId(String(reportId ?? '').trim());
+  if (!safeId) return null;
+  const mem = serverElectricalEvidenceRegistry.get(safeId);
+  if (mem) return mem;
+  if (projectDir) {
+    try {
+      const evPath = path.join(path.resolve(projectDir), '.eda-agent', 'evidence', 'electrical', `${safeId}.json`);
+      if (fsSync.existsSync(evPath)) {
+        const parsed = JSON.parse(fsSync.readFileSync(evPath, 'utf8')) as RecordedElectricalEvidence;
+        if (parsed && parsed.reportId === safeId && parsed.report) {
+          serverElectricalEvidenceRegistry.set(safeId, parsed);
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore corrupted/unreadable file
+    }
+  }
+  return null;
+}
+
+export function clearServerElectricalEvidence(): void {
+  serverElectricalEvidenceRegistry.clear();
+}
+
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isEvidenceExpired(
+  verifiedAt: number | undefined,
+  expiresAt: number | undefined,
+  now: number,
+  maxAgeMs: number,
+): boolean {
+  if (typeof expiresAt === 'number') {
+    if (!Number.isFinite(expiresAt) || expiresAt < now) return true;
+  }
+  if (typeof verifiedAt === 'number') {
+    if (!Number.isFinite(verifiedAt) || verifiedAt > now + 60_000) return true;
+    if (now - verifiedAt > maxAgeMs) return true;
+  }
+  return false;
+}
+
+function normalizeVerifiedPartsLookup(
+  raw?: LcscVerifiedPartEvidence[] | Record<string, LcscVerifiedPartEvidence>,
+): Map<string, LcscVerifiedPartEvidence> {
+  const map = new Map<string, LcscVerifiedPartEvidence>();
+  if (!raw) return map;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || typeof item.lcsc !== 'string') continue;
+      const id = normalizeLcscId(item.lcsc);
+      if (/^C\d+$/i.test(id)) map.set(id, { ...item, lcsc: id });
+    }
+  } else if (typeof raw === 'object') {
+    for (const [k, item] of Object.entries(raw)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = normalizeLcscId(typeof item.lcsc === 'string' && item.lcsc.trim() ? item.lcsc : k);
+      if (/^C\d+$/i.test(id)) map.set(id, { ...item, lcsc: id });
+    }
+  }
+  return map;
+}
+
+function validateTier1Reports(tier1: ElectricalVerifyBatchResponse['tier1'] | undefined): {
+  present: boolean;
+  ok: boolean;
+  missing: string[];
+} {
+  if (!Array.isArray(tier1) || tier1.length === 0) {
+    return { present: false, ok: false, missing: [] };
+  }
+  const missing: string[] = [];
+  for (const t of tier1) {
+    if (!t || typeof t !== 'object') {
+      missing.push('electrical_tier1_incomplete_or_failed');
+      continue;
+    }
+    if (t.verdict !== 'PASS') {
+      missing.push('electrical_tier1_incomplete_or_failed');
+      continue;
+    }
+    if (Array.isArray(t.missingEvidence) && t.missingEvidence.filter(Boolean).length > 0) {
+      missing.push(...t.missingEvidence.filter(Boolean).map((m) => `electrical:${m}`));
+      continue;
+    }
+    if (!Array.isArray(t.assertions) || t.assertions.length === 0) {
+      missing.push('electrical_tier1_missing_assertions');
+      continue;
+    }
+    const badAssertion = t.assertions.some(
+      (a) =>
+        !a ||
+        typeof a !== 'object' ||
+        a.verdict !== 'PASS' ||
+        (Array.isArray(a.missingEvidence) && a.missingEvidence.filter(Boolean).length > 0),
+    );
+    if (badAssertion) {
+      missing.push('electrical_tier1_assertion_failed');
+    }
+  }
+  return { present: true, ok: missing.length === 0, missing };
+}
+
+function validateTier2Reports(
+  tier2Evaluation: ElectricalVerifyBatchResponse['tier2Evaluation'] | undefined,
+  tier2Mna: ElectricalVerifyBatchResponse['tier2Mna'] | undefined,
+): { present: boolean; ok: boolean; missing: string[] } {
+  if (!tier2Evaluation && !tier2Mna) {
+    return { present: false, ok: false, missing: [] };
+  }
+  const missing: string[] = [];
+  if (tier2Evaluation) {
+    if (tier2Evaluation.verdict !== 'PASS') {
+      missing.push('electrical_tier2_mna_not_pass');
+    }
+    if (Array.isArray(tier2Evaluation.missingEvidence) && tier2Evaluation.missingEvidence.filter(Boolean).length > 0) {
+      missing.push(...tier2Evaluation.missingEvidence.filter(Boolean).map((m) => `electrical:${m}`));
+    }
+    if (!Array.isArray(tier2Evaluation.assertions) || tier2Evaluation.assertions.length === 0) {
+      missing.push('electrical_tier2_missing_assertions');
+    } else if (
+      tier2Evaluation.assertions.some(
+        (a) =>
+          !a ||
+          typeof a !== 'object' ||
+          a.verdict !== 'PASS' ||
+          (Array.isArray(a.missingEvidence) && a.missingEvidence.filter(Boolean).length > 0),
+      )
+    ) {
+      missing.push('electrical_tier2_assertion_failed');
+    }
+  } else {
+    missing.push('electrical_tier2_evaluation_missing');
+  }
+  if (tier2Mna && (!tier2Mna.ok || (Array.isArray(tier2Mna.missingEvidence) && tier2Mna.missingEvidence.filter(Boolean).length > 0))) {
+    missing.push('electrical_tier2_mna_incomplete');
+  }
+  return { present: true, ok: missing.length === 0, missing };
+}
+
+function evaluateElectricalEvidence(params: {
+  reports: ElectricalEvidenceRef[];
+  projectDir: string;
+  taskId: string;
+  moduleId: string;
+  moduleContentHash: string;
+  circuitYamlHash: string;
+  now: number;
+  maxAgeMs: number;
+}): { ok: boolean; missing: string[]; matchedVerdict?: string; matchedReportId?: string } {
+  if (params.reports.length === 0) {
+    return { ok: false, missing: ['electrical_report_missing'] };
+  }
+  const normProj = normalizePathForCompare(params.projectDir);
+  const expectedModHash = params.moduleContentHash.toLowerCase();
+  const expectedYamlHash = params.circuitYamlHash.toLowerCase();
+
+  const missing: string[] = [];
+  for (const rawRef of params.reports) {
+    if (!rawRef || typeof rawRef !== 'object') {
+      missing.push('electrical_report_invalid');
+      continue;
+    }
+
+    // V2-P0-01 (strict): Electrical verification evidence MUST carry a non-empty server-issued reportId
+    // that resolves to an authoritative record in the server ledger (memory or .eda-agent/evidence/electrical/<id>.json).
+    // Client-supplied assertions / tier1 / tier2 / overallVerdict without a verified server reportId are ALWAYS rejected!
+    const rawReportId = typeof rawRef.reportId === 'string' ? rawRef.reportId.trim() : '';
+    if (!rawReportId) {
+      missing.push('electrical_report_id_missing');
+      const rawTask = typeof rawRef.taskId === 'string' ? rawRef.taskId.trim() : '';
+      const rawMod = typeof rawRef.moduleId === 'string' ? rawRef.moduleId.trim() : '';
+      if (!rawTask && !rawMod) {
+        missing.push('electrical_report_missing_scope_binding');
+      }
+      continue;
+    }
+
+    const serverRec = getServerElectricalEvidence(rawReportId, params.projectDir);
+    if (!serverRec || !serverRec.report || typeof serverRec.report !== 'object') {
+      missing.push('electrical_report_id_not_found');
+      continue;
+    }
+
+    const refErrors: string[] = [];
+
+    // Never allow client claims to conflict with or backfill server-recorded scope/hash/verdict/report.
+    if (
+      typeof rawRef.projectDir === 'string' &&
+      rawRef.projectDir.trim() &&
+      serverRec.projectDir &&
+      normalizePathForCompare(rawRef.projectDir) !== normalizePathForCompare(serverRec.projectDir)
+    ) {
+      refErrors.push('electrical_report_scope_mismatch');
+    }
+    if (
+      typeof rawRef.taskId === 'string' &&
+      rawRef.taskId.trim() &&
+      serverRec.taskId &&
+      rawRef.taskId.trim() !== serverRec.taskId
+    ) {
+      refErrors.push('electrical_report_scope_mismatch');
+    }
+    if (
+      typeof rawRef.moduleId === 'string' &&
+      rawRef.moduleId.trim() &&
+      serverRec.moduleId &&
+      rawRef.moduleId.trim() !== serverRec.moduleId
+    ) {
+      refErrors.push('electrical_report_scope_mismatch');
+    }
+    const clientHash = (rawRef.contentHash ?? rawRef.moduleContentHash ?? '').trim().toLowerCase();
+    const serverHashCheck = (serverRec.contentHash ?? serverRec.moduleContentHash ?? serverRec.circuitYamlHash ?? '').trim().toLowerCase();
+    if (clientHash && serverHashCheck && clientHash !== serverHashCheck) {
+      refErrors.push('electrical_report_content_hash_mismatch');
+    }
+
+    // 1. Mandatory server-recorded scope/identity binding: projectDir + (taskId OR moduleId) matching current module.
+    if (!serverRec.projectDir || normalizePathForCompare(serverRec.projectDir) !== normProj) {
+      refErrors.push('electrical_report_scope_mismatch');
+    }
+    const refTaskId = typeof serverRec.taskId === 'string' ? serverRec.taskId.trim() : '';
+    const refModuleId = typeof serverRec.moduleId === 'string' ? serverRec.moduleId.trim() : '';
+    if (!refTaskId && !refModuleId) {
+      refErrors.push('electrical_report_missing_scope_binding');
+    } else {
+      if (refTaskId && refTaskId !== params.taskId) {
+        refErrors.push('electrical_report_scope_mismatch');
+      }
+      if (refModuleId && refModuleId !== params.moduleId) {
+        refErrors.push('electrical_report_scope_mismatch');
+      }
+    }
+
+    // 2. Mandatory server-recorded contentHash / moduleContentHash / circuitYamlHash binding to current module revision.
+    const hashA = typeof serverRec.contentHash === 'string' ? serverRec.contentHash.trim().toLowerCase() : '';
+    const hashB = typeof serverRec.moduleContentHash === 'string' ? serverRec.moduleContentHash.trim().toLowerCase() : '';
+    const hashC = typeof serverRec.circuitYamlHash === 'string' ? serverRec.circuitYamlHash.trim().toLowerCase() : '';
+    if (hashA && hashB && hashA !== hashB) {
+      refErrors.push('electrical_report_content_hash_mismatch');
+    }
+    const boundHash = hashA || hashB || hashC;
+    if (!boundHash) {
+      refErrors.push('electrical_report_missing_content_hash');
+    } else if (boundHash !== expectedModHash && boundHash !== expectedYamlHash) {
+      refErrors.push('electrical_report_content_hash_mismatch');
+    }
+
+    // 3. Mandatory server-recorded freshness timestamp & non-expiration.
+    if (typeof serverRec.verifiedAt !== 'number' || !Number.isFinite(serverRec.verifiedAt) || serverRec.verifiedAt <= 0) {
+      refErrors.push('electrical_report_missing_verified_at');
+    } else if (isEvidenceExpired(serverRec.verifiedAt, serverRec.expiresAt, params.now, params.maxAgeMs)) {
+      refErrors.push('electrical_report_expired');
+    }
+
+    // 4. Server-recorded overall verdict & zero missingEvidence.
+    const recMissing = Array.isArray(serverRec.missingEvidence) ? serverRec.missingEvidence.filter(Boolean) : [];
+    if (recMissing.length > 0) {
+      refErrors.push(...recMissing.map((m) => `electrical:${m}`));
+    }
+    if (serverRec.overallVerdict !== 'PASS') {
+      refErrors.push(`electrical_verdict_${String(serverRec.overallVerdict || 'missing')}`);
+    }
+
+    // 5. Mandatory server-recorded verification report body (real Tier-1 or Tier-2 evaluation passing with zero missingEvidence).
+    const srvReport = serverRec.report;
+    let hasVerifiedBody = false;
+    if (srvReport.overallVerdict !== 'PASS') {
+      refErrors.push(`electrical_report_verdict_${String(srvReport.overallVerdict || 'missing')}`);
+    }
+    if (Array.isArray(srvReport.missingEvidence) && srvReport.missingEvidence.filter(Boolean).length > 0) {
+      refErrors.push(...srvReport.missingEvidence.filter(Boolean).map((m) => `electrical:${m}`));
+    }
+    if (Array.isArray(srvReport.validationErrors) && srvReport.validationErrors.length > 0) {
+      refErrors.push('electrical_report_validation_errors');
+    }
+    const t1 = validateTier1Reports(srvReport.tier1);
+    const t2 = validateTier2Reports(srvReport.tier2Evaluation, srvReport.tier2Mna);
+    if (t1.present) {
+      if (t1.ok) hasVerifiedBody = true;
+      else refErrors.push(...t1.missing);
+    }
+    if (t2.present) {
+      if (t2.ok) hasVerifiedBody = true;
+      else refErrors.push(...t2.missing);
+    }
+    if (!t1.present && !t2.present) {
+      refErrors.push('electrical_report_missing_body');
+    }
+
+    if (refErrors.length > 0 || !hasVerifiedBody) {
+      missing.push(...(refErrors.length > 0 ? refErrors : ['electrical_report_missing_body']));
+      continue;
+    }
+
+    return {
+      ok: true,
+      missing: [],
+      matchedVerdict: serverRec.overallVerdict,
+      matchedReportId: serverRec.reportId,
+    };
+  }
+
+  return { ok: false, missing: Array.from(new Set(missing.length > 0 ? missing : ['electrical_report_invalid'])) };
+}
+
+function evaluateLivePartsEvidence(params: {
+  activeComps: CircuitYaml['components'];
+  verifiedMap: Map<string, LcscVerifiedPartEvidence>;
+  moduleContentHash: string;
+  circuitYamlHash: string;
+  now: number;
+  maxAgeMs: number;
+}): { ok: boolean; missing: string[]; verifiedLcscIds: string[] } {
+  const missing: string[] = [];
+  const verifiedLcscIds = new Set<string>();
+  const expectedModHash = params.moduleContentHash.toLowerCase();
+  const expectedYamlHash = params.circuitYamlHash.toLowerCase();
+
+  for (const comp of params.activeComps) {
+    const ref = comp.ref.trim();
+    const rawLcsc = typeof comp.lcsc === 'string' ? comp.lcsc.trim() : '';
+    const isIc = /^(U|IC)\d*/i.test(ref);
+
+    if (!rawLcsc || !/^C\d+$/i.test(rawLcsc)) {
+      missing.push(`lcsc_missing_or_invalid:${ref}`);
+      continue;
+    }
+    const lcsc = normalizeLcscId(rawLcsc);
+
+    if (isIc && (!comp.eda_device_uuid || !comp.eda_device_uuid.trim())) {
+      missing.push(`eda_device_uuid_missing:${ref}(${lcsc})`);
+    }
+
+    const ev = params.verifiedMap.get(lcsc);
+    if (!ev || ev.verified !== true) {
+      missing.push(`lcsc_live_unverified:${ref}(${lcsc})`);
+      continue;
+    }
+    // V2-P0-01: Mandatory verifiedAt (cannot be omitted!)
+    if (typeof ev.verifiedAt !== 'number' || !Number.isFinite(ev.verifiedAt) || ev.verifiedAt <= 0) {
+      missing.push(`lcsc_missing_verified_at:${ref}(${lcsc})`);
+      continue;
+    }
+    if (isEvidenceExpired(ev.verifiedAt, ev.expiresAt, params.now, params.maxAgeMs)) {
+      missing.push(`lcsc_verification_expired:${ref}(${lcsc})`);
+      continue;
+    }
+    // V2-P0-01: Mandatory real verification source (bare `{lcsc, verified:true}` is NEVER accepted!)
+    const normSource = typeof ev.source === 'string' ? ev.source.trim().toLowerCase() : '';
+    if (!normSource || !VALID_LCSC_VERIFICATION_SOURCES.has(normSource)) {
+      missing.push(`lcsc_missing_or_invalid_source:${ref}(${lcsc})`);
+      continue;
+    }
+    if (ev.in_stock === false || (typeof ev.stock === 'number' && (!Number.isFinite(ev.stock) || ev.stock <= 0))) {
+      missing.push(`lcsc_out_of_stock:${ref}(${lcsc})`);
+      continue;
+    }
+
+    // Content hash binding check (if supplied, must strictly match current module or circuit.yaml hash)
+    const evHashA = typeof ev.contentHash === 'string' ? ev.contentHash.trim().toLowerCase() : '';
+    const evHashB = typeof ev.moduleContentHash === 'string' ? ev.moduleContentHash.trim().toLowerCase() : '';
+    if (evHashA && evHashB && evHashA !== evHashB) {
+      missing.push(`lcsc_content_hash_mismatch:${ref}(${lcsc})`);
+      continue;
+    }
+    const evBoundHash = evHashA || evHashB;
+    if (evBoundHash && evBoundHash !== expectedModHash && evBoundHash !== expectedYamlHash) {
+      missing.push(`lcsc_content_hash_mismatch:${ref}(${lcsc})`);
+      continue;
+    }
+
+    const compUuid = (comp.eda_device_uuid ?? '').trim();
+    const evUuid = (ev.eda_device_uuid ?? '').trim();
+    const evMpn = (ev.mpn ?? '').trim();
+    const compPart = (comp.part ?? '').trim();
+
+    if (isIc) {
+      if (!compUuid) {
+        missing.push(`eda_device_uuid_missing:${ref}(${lcsc})`);
+        continue;
+      }
+      if (!evUuid) {
+        missing.push(`eda_device_uuid_unverified:${ref}(${lcsc})`);
+        continue;
+      }
+      if (compUuid !== evUuid) {
+        missing.push(`eda_device_uuid_mismatch:${ref}(${lcsc})`);
+        continue;
+      }
+    } else {
+      if (compUuid && evUuid && compUuid !== evUuid) {
+        missing.push(`eda_device_uuid_mismatch:${ref}(${lcsc})`);
+        continue;
+      }
+      // Require explicit part/content binding (contentHash, mpn, or eda_device_uuid)
+      if (!evBoundHash && !evMpn && !evUuid) {
+        missing.push(`lcsc_missing_part_or_content_binding:${ref}(${lcsc})`);
+        continue;
+      }
+      if (
+        compPart &&
+        evMpn &&
+        !evMpn.toLowerCase().includes(compPart.toLowerCase()) &&
+        !compPart.toLowerCase().includes(evMpn.toLowerCase())
+      ) {
+        missing.push(`lcsc_mpn_mismatch:${ref}(${lcsc})`);
+        continue;
+      }
+    }
+    verifiedLcscIds.add(lcsc);
+  }
+
+  return {
+    ok: missing.length === 0,
+    missing: Array.from(new Set(missing)),
+    verifiedLcscIds: Array.from(verifiedLcscIds),
+  };
+}
+
+export async function harvestPassedSubcircuits(
   projectDir: string,
-  scopedTaskId?: string,
-): Promise<Array<{ module_id: string; title: string; created: boolean; deduped: boolean }>> {
+  scopedTaskId?: string | string[],
+  options: HarvestPassedSubcircuitsOptions = {},
+): Promise<HarvestPassedSubcircuitsResult> {
   const modulesRoot = path.join(projectDir, '.eda-agent', 'modules');
-  if (!fsSync.existsSync(modulesRoot)) return [];
+  const warnings: string[] = [];
+  const topMissing: string[] = [];
+
+  const explicitTaskIds: string[] = Array.isArray(scopedTaskId)
+    ? scopedTaskId.map((s) => String(s ?? '').trim()).filter(Boolean)
+    : typeof scopedTaskId === 'string' && scopedTaskId.trim()
+      ? [scopedTaskId.trim()]
+      : [];
+
+  if (options.auditScope === 'page' && explicitTaskIds.length === 0) {
+    warnings.push(
+      '[harvest:scope] 页级审计缺少 task_id / task_ids 范围绑定，拒绝盲目遍历全工程子模块（请指定具体任务或使用 project 范围）',
+    );
+    return { harvested: [], warnings, missingEvidence: ['audit_task_scope'] };
+  }
+
+  if (!fsSync.existsSync(modulesRoot)) return { harvested: [], warnings, missingEvidence: topMissing };
 
   let taskDirs: string[] = [];
-  if (scopedTaskId) {
-    taskDirs = [scopedTaskId];
+  if (explicitTaskIds.length > 0) {
+    taskDirs = Array.from(new Set(explicitTaskIds));
   } else {
     try {
       const entries = await fs.readdir(modulesRoot, { withFileTypes: true });
       taskDirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-    } catch {
-      return [];
+    } catch (err) {
+      return {
+        harvested: [],
+        warnings: [`读取子模块目录失败: ${err instanceof Error ? err.message : String(err)}`],
+        missingEvidence: ['modules_dir_unreadable'],
+      };
     }
   }
 
   const subStore = getSubcircuitStore();
   const memSvc = getPartsMemoryService();
-  const harvested: Array<{ module_id: string; title: string; created: boolean; deduped: boolean }> = [];
+  const harvested: HarvestedModuleInfo[] = [];
+  const now = Date.now();
+  const maxAgeMs =
+    typeof options.maxEvidenceAgeMs === 'number' && Number.isFinite(options.maxEvidenceAgeMs) && options.maxEvidenceAgeMs > 0
+      ? options.maxEvidenceAgeMs
+      : DEFAULT_EVIDENCE_TTL_MS;
+
+  // P0-01: NEVER default `auditVerdict` to `'pass'`!
+  const auditVerdict = options.auditVerdict;
+  const electricalReports: ElectricalEvidenceRef[] = [
+    ...(options.electricalReport ? [options.electricalReport] : []),
+    ...(Array.isArray(options.electricalReports) ? options.electricalReports : []),
+  ];
+  const verifiedPartsMap = normalizeVerifiedPartsLookup(options.lcsc_verified_parts);
+
+  // P1-14: Evaluate Dual-RAG gate if provided.
+  const ragDecision: RagPackGateDecision | null =
+    options.ragGateDecision ??
+    (options.ragPack
+      ? evaluateRagPackGate(options.ragPack, {
+          humanConfirmed: options.ragHumanConfirmed,
+          confirmedSnapshotVersion: options.ragConfirmedSnapshotVersion,
+        })
+      : null);
 
   for (const dirName of taskDirs) {
     const circuitPath = path.join(modulesRoot, dirName, 'circuit.yaml');
     if (!fsSync.existsSync(circuitPath)) continue;
     try {
       const yamlText = await fs.readFile(circuitPath, 'utf8');
+      const circuitYamlHash = crypto.createHash('sha256').update(yamlText).digest('hex');
       const parsed = parseCircuitYaml(yamlText);
       const activeComps = parsed.components.filter((c) => !c.dnp);
       if (activeComps.length < 2) continue;
@@ -101,6 +770,8 @@ async function harvestPassedSubcircuits(
 
       const domain = inferSubcircuitDomain(parsed.module, parsed.ports);
       const { input_rails, output_rails, interfaces } = inferRailsAndInterfaces(parsed.ports);
+
+      // Voyager gate: ALWAYS harvest as `candidate` first; promote ONLY via atomic `commitVerifiedModule(receipt)`.
       const saved = subStore.upsertModule({
         title: parsed.module || dirName,
         domain,
@@ -128,9 +799,127 @@ async function harvestPassedSubcircuits(
           nets: parsed.nets,
           design_notes: parsed.plan_changes ?? [],
         },
-        trust_level: 'verified',
+        trust_level: 'candidate',
         source_type: 'local',
       });
+
+      const modMissing: string[] = [];
+      if (auditVerdict !== 'pass') {
+        modMissing.push('audit_verdict_pass');
+      }
+
+      const validation = validateCircuitDesign(parsed);
+      const circuitValidatedActual = validation.errors.length === 0 && !validation.validatorError;
+      if (validation.errors.length > 0) modMissing.push('circuit_validation_errors');
+      if (validation.validatorError) modMissing.push('lesson_validator_unavailable');
+
+      // Ports must exist in nets AND contain at least one concrete pin endpoint.
+      const portsClosedActual = parsed.ports.every((p) => {
+        const key = p.name.trim();
+        const eps = parsed.nets[key];
+        return Array.isArray(eps) && eps.length > 0;
+      });
+      if (!portsClosedActual) modMissing.push('ports_unclosed');
+
+      const elecEval = evaluateElectricalEvidence({
+        reports: electricalReports,
+        projectDir,
+        taskId: dirName,
+        moduleId: saved.module.module_id,
+        moduleContentHash: saved.module.content_hash,
+        circuitYamlHash,
+        now,
+        maxAgeMs,
+      });
+      if (!elecEval.ok) modMissing.push(...elecEval.missing);
+
+      const partsEval = evaluateLivePartsEvidence({
+        activeComps,
+        verifiedMap: verifiedPartsMap,
+        moduleContentHash: saved.module.content_hash,
+        circuitYamlHash,
+        now,
+        maxAgeMs,
+      });
+      if (!partsEval.ok) modMissing.push(...partsEval.missing);
+
+      if (ragDecision && !ragDecision.allowed) {
+        modMissing.push(`rag_human_confirm_required:${ragDecision.snapshotVersion}`);
+      }
+
+      const boardEvidenceHash =
+        (typeof options.checks?.boardEvidenceContentHash === 'string'
+          ? options.checks.boardEvidenceContentHash.trim()
+          : '') ||
+        (typeof options.boardEvidenceContentHash === 'string'
+          ? options.boardEvidenceContentHash.trim()
+          : '');
+      if (options.targetTrust === 'board_proven') {
+        if (!options.checks?.boardEvidence || !options.checks.boardEvidence.trim()) {
+          modMissing.push('missing_board_evidence');
+        }
+        if (!boardEvidenceHash) {
+          modMissing.push('missing_board_evidence_content_hash');
+        } else if (boardEvidenceHash !== saved.module.content_hash) {
+          modMissing.push('board_evidence_content_hash_mismatch');
+        }
+      }
+
+      // Legacy boolean checks may ONLY tighten (force false), NEVER forge true without verifiable evidence!
+      const yamlParsedOk = options.checks?.yamlParsed === false ? false : true;
+      const circuitValidatedOk = options.checks?.circuitValidated === false ? false : circuitValidatedActual;
+      const electricalVerifiedOk = options.checks?.electricalVerified === false ? false : elecEval.ok;
+      const livePartsVerifiedOk = options.checks?.livePartsVerified === false ? false : partsEval.ok;
+      const portsClosedOk = options.checks?.portsClosed === false ? false : portsClosedActual;
+      if (!yamlParsedOk) modMissing.push('yaml_parse_check_failed');
+
+      const dedupMissing = Array.from(new Set(modMissing));
+      topMissing.push(...dedupMissing);
+
+      const canPassReceipt =
+        auditVerdict === 'pass' &&
+        yamlParsedOk &&
+        circuitValidatedOk &&
+        electricalVerifiedOk &&
+        livePartsVerifiedOk &&
+        portsClosedOk &&
+        (!ragDecision || ragDecision.allowed) &&
+        dedupMissing.length === 0;
+
+      const receipt: VerificationReceipt = {
+        moduleId: saved.module.module_id,
+        sourceContentHash: saved.module.content_hash,
+        verifierVersion: options.verifierVersion ?? 'workflow-audit-v4',
+        checks: {
+          yamlParsed: yamlParsedOk,
+          circuitValidated: circuitValidatedOk,
+          electricalVerified: electricalVerifiedOk,
+          livePartsVerified: livePartsVerifiedOk,
+          portsClosed: portsClosedOk,
+          ...(options.checks?.boardEvidence ? { boardEvidence: options.checks.boardEvidence } : {}),
+          ...(boardEvidenceHash ? { boardEvidenceContentHash: boardEvidenceHash } : {}),
+        },
+        verdict: canPassReceipt ? 'pass' : 'fail',
+        attempts: options.attempts ?? 1,
+        createdAt: now,
+        ...(options.targetTrust ? { targetTrust: options.targetTrust } : {}),
+        ...(boardEvidenceHash ? { boardEvidenceContentHash: boardEvidenceHash } : {}),
+        evidenceRefs: {
+          projectDir: path.resolve(projectDir),
+          taskId: dirName,
+          ...(elecEval.matchedVerdict ? { electricalReportVerdict: elecEval.matchedVerdict } : {}),
+          verifiedLcscIds: partsEval.verifiedLcscIds,
+          ...(ragDecision ? { ragSnapshotVersion: ragDecision.snapshotVersion } : {}),
+        },
+      };
+
+      const commitRes = subStore.commitVerifiedModule(receipt);
+      if (!commitRes.ok) {
+        const missText = dedupMissing.length > 0 ? `；缺证: ${dedupMissing.join(', ')}` : '';
+        warnings.push(
+          `[harvest:${dirName}] 模块 ${saved.module.module_id} 保留为 ${commitRes.trust_level ?? saved.module.trust_level}（未满足 VerificationReceipt 门禁: ${commitRes.reason}${missText}）`,
+        );
+      }
 
       memSvc.embedEntityInBackground({
         entityType: 'module',
@@ -156,13 +945,70 @@ async function harvestPassedSubcircuits(
         title: saved.module.title,
         created: saved.created,
         deduped: saved.dedupedByTopology,
+        trust_level: commitRes.trust_level ?? saved.module.trust_level,
+        receipt_verified: commitRes.ok,
+        ...(dedupMissing.length > 0 ? { missingEvidence: dedupMissing } : {}),
       });
-    } catch {
-      // 单个模块解析失败不影响其余模块收割与审计交付
+    } catch (err) {
+      warnings.push(
+        `[harvest:${dirName}] 解析或收割子模块失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      topMissing.push(`parse_or_harvest_error:${dirName}`);
     }
   }
 
-  return harvested;
+  return { harvested, warnings, missingEvidence: Array.from(new Set(topMissing)) };
+}
+
+let workflowResourceLeaseCount = 0;
+
+/**
+ * V2-P1-03: Reference-counted ownership lease for shared workflow SQLite stores
+ * (`SubcircuitStore`, `LessonSkillStore`, `PartsMemoryService`).
+ * Multi-instance daemons in the same Node process call `acquireWorkflowResources()` on startup
+ * and invoke the returned `release()` on shutdown so shared DBs stay open until the last owner closes.
+ */
+export function acquireWorkflowResources(): () => void {
+  workflowResourceLeaseCount += 1;
+  const releaseSub = acquireSubcircuitStoreLease();
+  const releaseLesson = acquireLessonSkillStoreLease();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    workflowResourceLeaseCount = Math.max(0, workflowResourceLeaseCount - 1);
+    releaseSub();
+    releaseLesson();
+    if (workflowResourceLeaseCount === 0) {
+      resetPartsMemoryService();
+    }
+  };
+}
+
+export function releaseWorkflowResources(): void {
+  workflowResourceLeaseCount = Math.max(0, workflowResourceLeaseCount - 1);
+  releaseSubcircuitStoreLease();
+  releaseLessonSkillStoreLease();
+  if (workflowResourceLeaseCount === 0) {
+    resetPartsMemoryService();
+  }
+}
+
+export function getWorkflowResourcesLeaseCount(): number {
+  return workflowResourceLeaseCount;
+}
+
+/** Idempotent shutdown cleanup for workflow-managed SQLite stores (respects active multi-instance leases unless `force: true`). */
+export function closeWorkflowResources(opts: { force?: boolean } = {}): void {
+  if (!opts.force && workflowResourceLeaseCount > 0) {
+    return;
+  }
+  if (opts.force) {
+    workflowResourceLeaseCount = 0;
+  }
+  closeSubcircuitStore(opts);
+  resetLessonSkillStore(opts);
+  resetPartsMemoryService();
 }
 function resolveProjectNameForMemory(projectDir: string): string {
   try {
@@ -193,6 +1039,7 @@ function sanitizeTaskId(taskId: string): string {
 export interface CircuitValidationReport {
   errors: string[];
   warnings: string[];
+  validatorError?: string;
   stats: {
     components: number;
     dnp_components: number;
@@ -284,6 +1131,7 @@ export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationRe
   }
 
   // 挂载点 ③：经验 Skill 硬锚点校验（料号 + 网名词边界组合；caution 进警告，已核验 blocker 拦截提交除非显式 waiver）
+  let validatorError: string | undefined;
   try {
     const rawCircuit = circuit as unknown as { waivers?: Record<string, string> };
     const lessonHits = getLessonSkillStore().matchCircuitDesign({
@@ -301,13 +1149,16 @@ export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationRe
         warnings.push(hit.waived ? `${msg}（已豁免: ${hit.waiver_reason}）` : msg);
       }
     }
-  } catch {
-    // 经验库异常不阻断常规校验
+  } catch (err) {
+    // 经验库异常不阻断草稿保存，但显式记录 validatorError 阻止自动签发 verified 回执
+    validatorError = err instanceof Error ? err.message : String(err);
+    warnings.push(`[经验校验器异常] 无法完成经验硬锚点校验（收割将保持 candidate）: ${validatorError}`);
   }
 
   return {
     errors,
     warnings,
+    ...(validatorError ? { validatorError } : {}),
     stats: {
       components: circuit.components.length,
       dnp_components: dnpCount,
@@ -431,10 +1282,42 @@ function mergeMarkdownContent(existing: string, chunk: string, mode: ArtifactWri
   return prefix + sep + cleaned + '\n';
 }
 
+function buildDefaultAuditRagPack(budget?: Partial<RagPackBudget>): RagPack {
+  const candidates: RagCandidate[] = [];
+  try {
+    const lessons = getLessonSkillStore().listLessons(false);
+    for (const l of lessons) {
+      const stages = Array.isArray(l.stages) ? l.stages : [];
+      if (!stages.includes('audit')) continue;
+      const isBlocker = l.severity === 'blocker' && (l.trust_level === 'verified' || l.trust_level === 'board_proven');
+      candidates.push({
+        id: l.lesson_id,
+        source: 'lesson',
+        stage: 'audit',
+        score: isBlocker ? 1.0 : 0.7,
+        hard: isBlocker,
+        trustLevel: l.trust_level,
+        severity: l.severity,
+        text: `${l.title}: ${l.pitfall} -> ${l.remedy}`.slice(0, 260),
+      });
+    }
+  } catch {
+    // ignore: lesson store unavailable will be handled by validatorError
+  }
+  return packDualRag(candidates, {
+    maxItems: 8,
+    maxChars: 6000,
+    headSlots: 3,
+    tailSlots: 3,
+    ...budget,
+  });
+}
+
 export async function submitModuleArtifact(
   projectDir: string,
   input: {
     task_id?: string;
+    task_ids?: string[];
     role: AgentRole;
     circuit_yaml?: string;
     design_md?: string;
@@ -445,6 +1328,15 @@ export async function submitModuleArtifact(
     summary?: string;
     write_mode?: ArtifactWriteMode;
     finalize?: boolean;
+    verification_checks?: Partial<VerificationReceiptChecks>;
+    electrical_report?: ElectricalEvidenceRef;
+    electrical_reports?: ElectricalEvidenceRef[];
+    lcsc_verified_parts?: LcscVerifiedPartEvidence[] | Record<string, LcscVerifiedPartEvidence>;
+    audit_rag_pack?: RagPack;
+    audit_rag_candidates?: RagCandidate[];
+    audit_rag_budget?: Partial<RagPackBudget>;
+    rag_human_confirmed?: boolean;
+    rag_confirmed_snapshot_version?: string;
   },
 ): Promise<{
   ok: boolean;
@@ -460,10 +1352,22 @@ export async function submitModuleArtifact(
   archive_path?: string;
   stats?: CircuitValidationReport['stats'];
   warnings?: string[];
+  harvest_warnings?: string[];
+  missing_evidence?: string[];
+  needs_human_confirm?: boolean;
+  rag_pack?: {
+    snapshotVersion: string;
+    packedIds: string[];
+    droppedIds: string[];
+    needsHumanConfirm: boolean;
+    gateAllowed: boolean;
+    gateReason?: string;
+    packPath?: string;
+  };
   validation_errors?: string[];
   memory_ingested?: { count: number; lcsc_ids: string[] };
   memory_promoted?: string[];
-  modules_harvested?: Array<{ module_id: string; title: string; created: boolean; deduped: boolean }>;
+  modules_harvested?: HarvestedModuleInfo[];
   note?: string;
   error?: string;
 }> {
@@ -478,8 +1382,16 @@ export async function submitModuleArtifact(
       input.verdict === 'pass' || input.verdict === 'fail' || input.verdict === 'pass_with_warnings'
         ? input.verdict
         : 'pass_with_warnings';
+    const explicitTaskIds = Array.from(
+      new Set(
+        [
+          ...(typeof input.task_id === 'string' && input.task_id.trim() ? [input.task_id.trim()] : []),
+          ...(Array.isArray(input.task_ids) ? input.task_ids.map((s) => String(s ?? '').trim()).filter(Boolean) : []),
+        ],
+      ),
+    );
     const label =
-      (input.task_id || '').trim() ||
+      explicitTaskIds[0] ||
       (scope === 'project' ? 'project-audit' : `page-audit-${rawPage || 'current'}`);
     const safeSlug = label
       .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]+/g, '_')
@@ -525,11 +1437,49 @@ export async function submitModuleArtifact(
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const archivePath = path.join(auditsDir, `${safeSlug}_${stamp}.md`);
 
+    // P1-14: Build/bind & persist U-shape Dual-RAG audit evidence pack snapshot.
+    const auditRagPack: RagPack =
+      input.audit_rag_pack ??
+      (Array.isArray(input.audit_rag_candidates)
+        ? packDualRag(
+            input.audit_rag_candidates.filter((c) => c.stage === 'audit'),
+            { maxItems: 8, maxChars: 6000, headSlots: 3, tailSlots: 3, ...input.audit_rag_budget },
+          )
+        : buildDefaultAuditRagPack(input.audit_rag_budget));
+    const ragGate = evaluateRagPackGate(auditRagPack, {
+      humanConfirmed: input.rag_human_confirmed,
+      confirmedSnapshotVersion: input.rag_confirmed_snapshot_version,
+    });
+    const ragPackPath = path.join(auditsDir, `${safeSlug}_${stamp}.rag-pack.json`);
+    await fs.writeFile(
+      ragPackPath,
+      JSON.stringify(
+        {
+          snapshotVersion: ragGate.snapshotVersion,
+          scope,
+          taskIds: explicitTaskIds,
+          packedIds: ragGate.packedIds,
+          droppedIds: ragGate.droppedIds,
+          dropped: auditRagPack.dropped,
+          conflicts: auditRagPack.conflicts,
+          needsHumanConfirm: !ragGate.allowed || auditRagPack.needsHumanConfirm,
+          gateAllowed: ragGate.allowed,
+          gateReason: ragGate.reason,
+          totalChars: auditRagPack.totalChars,
+          createdAt: Date.now(),
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
     const header = [
       `# 原理图审计报告 (${scope === 'project' ? '全工程' : `图页 ${rawPage || '当前页'}`})`,
       '',
       `- **审计结论**: \`${verdict}\``,
       `- **审计时间**: ${new Date().toISOString()}`,
+      `- **证据包快照**: \`${ragGate.snapshotVersion}\` (gate=${ragGate.allowed ? 'ready' : 'needs_human_confirm'})`,
       `- **摘要**: ${summaryText || '已完成审计'}`,
       '',
     ].join('\n');
@@ -541,38 +1491,90 @@ export async function submitModuleArtifact(
     await fs.writeFile(reportPath, fullContent, 'utf8');
     await fs.writeFile(archivePath, fullContent, 'utf8');
 
-    // Audit pass => promote project parts to `verified` AND auto-harvest passed modules into SubcircuitStore (`verified`).
+    // Resolve bound task scope for page audit vs project audit (P0-01).
+    let resolvedScopedTasks: string[] | undefined;
+    const harvestWarningsList: string[] = [];
+    const missingEvidenceList: string[] = [];
+
+    if (scope === 'page') {
+      if (explicitTaskIds.length > 0) {
+        resolvedScopedTasks = explicitTaskIds;
+      } else {
+        // Page audit without explicit task_id/task_ids MUST NOT blindly traverse the whole project.
+        harvestWarningsList.push(
+          `[audit:page] 页审计 (${rawPage || 'current'}) 未绑定 task_id / task_ids，拒绝全工程盲目晋级与收割`,
+        );
+        missingEvidenceList.push('audit_task_scope');
+      }
+    } else if (explicitTaskIds.length > 0) {
+      resolvedScopedTasks = explicitTaskIds;
+    }
+
+    if (!ragGate.allowed) {
+      harvestWarningsList.push(
+        `[audit:rag-gate] Dual-RAG 证据包 ${ragGate.snapshotVersion} 存在溢出硬锚或冲突（${ragGate.reason}），暂停自动签发 verified，等待同版人工确认`,
+      );
+      missingEvidenceList.push(`rag_human_confirm_required:${ragGate.snapshotVersion}`);
+    }
+
     let memoryPromoted: string[] | undefined;
-    let modulesHarvested:
-      | Array<{ module_id: string; title: string; created: boolean; deduped: boolean }>
-      | undefined;
-    if (verdict === 'pass' || verdict === 'pass_with_warnings') {
+    let modulesHarvested: HarvestedModuleInfo[] | undefined;
+    const canPromoteParts =
+      (verdict === 'pass' || verdict === 'pass_with_warnings') &&
+      ragGate.allowed &&
+      (scope === 'project' || (resolvedScopedTasks !== undefined && resolvedScopedTasks.length > 0));
+    if (canPromoteParts) {
       try {
         clearToolsConfigCache();
         const memoryCfg = readToolsConfig().memory;
         if (memoryCfg.enabled) {
-          const promoted = getPartsMemoryService().promoteProjectPartsToVerified(
-            projectDir,
-            (input.task_id || '').trim() || undefined,
-          );
-          memoryPromoted = promoted.promoted;
+          if (resolvedScopedTasks && resolvedScopedTasks.length > 0) {
+            const promotedSet = new Set<string>();
+            for (const tid of resolvedScopedTasks) {
+              const promoted = getPartsMemoryService().promoteProjectPartsToVerified(projectDir, tid);
+              for (const id of promoted.promoted) promotedSet.add(id);
+            }
+            memoryPromoted = Array.from(promotedSet);
+          } else if (scope === 'project') {
+            const promoted = getPartsMemoryService().promoteProjectPartsToVerified(projectDir, undefined);
+            memoryPromoted = promoted.promoted;
+          }
         }
       } catch {
         // ignore: memory archive is best-effort
       }
     }
-    if (verdict === 'pass') {
+
+    if (verdict === 'pass' && (scope === 'project' || (resolvedScopedTasks && resolvedScopedTasks.length > 0))) {
       try {
-        const harvested = await harvestPassedSubcircuits(
+        const { harvested, warnings, missingEvidence } = await harvestPassedSubcircuits(
           projectDir,
-          (input.task_id || '').trim() || undefined,
+          resolvedScopedTasks,
+          {
+            auditVerdict: verdict,
+            auditScope: scope,
+            ...(input.verification_checks ? { checks: input.verification_checks } : {}),
+            ...(input.electrical_report ? { electricalReport: input.electrical_report } : {}),
+            ...(input.electrical_reports ? { electricalReports: input.electrical_reports } : {}),
+            ...(input.lcsc_verified_parts ? { lcsc_verified_parts: input.lcsc_verified_parts } : {}),
+            ragPack: auditRagPack,
+            ragGateDecision: ragGate,
+            ragHumanConfirmed: input.rag_human_confirmed,
+            ragConfirmedSnapshotVersion: input.rag_confirmed_snapshot_version,
+          },
         );
         if (harvested.length > 0) modulesHarvested = harvested;
-      } catch {
-        // ignore: subcircuit auto-harvest is best-effort
+        if (warnings.length > 0) harvestWarningsList.push(...warnings);
+        if (missingEvidence.length > 0) missingEvidenceList.push(...missingEvidence);
+      } catch (err) {
+        harvestWarningsList.push(
+          `子模块收割异常: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        missingEvidenceList.push('harvest_exception');
       }
     }
 
+    const dedupMissing = Array.from(new Set(missingEvidenceList));
     return {
       ok: true,
       finalized: true,
@@ -584,6 +1586,18 @@ export async function submitModuleArtifact(
       file_sizes: { report_md_chars: fullContent.length },
       ...(memoryPromoted ? { memory_promoted: memoryPromoted } : {}),
       ...(modulesHarvested ? { modules_harvested: modulesHarvested } : {}),
+      ...(harvestWarningsList.length > 0 ? { harvest_warnings: harvestWarningsList } : {}),
+      ...(dedupMissing.length > 0 ? { missing_evidence: dedupMissing } : {}),
+      ...(!ragGate.allowed ? { needs_human_confirm: true } : {}),
+      rag_pack: {
+        snapshotVersion: ragGate.snapshotVersion,
+        packedIds: ragGate.packedIds,
+        droppedIds: ragGate.droppedIds,
+        needsHumanConfirm: !ragGate.allowed || auditRagPack.needsHumanConfirm,
+        gateAllowed: ragGate.allowed,
+        ...(ragGate.reason ? { gateReason: ragGate.reason } : {}),
+        packPath: ragPackPath.replace(/\\/g, '/'),
+      },
       note: '审计报告已落盘至 .eda-agent/audit-report.md 并归档。',
     };
   }
@@ -611,11 +1625,41 @@ export async function submitModuleArtifact(
 
     if (!finalize) {
       if (!hasCircuit && !hasDesign) {
+        // A retry or an agent-side checkpoint may arrive after the chunk was
+        // already written by an earlier call (or by the file tool). Treat that
+        // case as an idempotent no-op instead of turning a successful staged
+        // artifact into a 400 response. An empty module still fails below so
+        // a dropped first chunk cannot be mistaken for a persisted artifact.
+        const stagedYaml = await readTextIfExists(circuitPath);
+        const stagedMd = await readTextIfExists(designPath);
+        const stagedFiles: string[] = [];
+        const stagedSizes: Record<string, number> = {};
+        if (stagedYaml.trim()) {
+          stagedFiles.push('circuit.yaml');
+          stagedSizes.circuit_yaml_chars = stagedYaml.length;
+        }
+        if (stagedMd.trim()) {
+          stagedFiles.push('design.md');
+          stagedSizes.design_md_chars = stagedMd.length;
+        }
+        if (stagedFiles.length > 0) {
+          return {
+            ok: true,
+            finalized: false,
+            task_id: safeId,
+            updated_files: [],
+            file_sizes: stagedSizes,
+            ...(stagedYaml.trim() ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
+            ...(stagedMd.trim() ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
+            note: `未提供新的分片，保留已有暂存文件 ${stagedFiles.join(' / ')}（尚未做最终校验与状态流转）。写完所有内容后请调用 submit_artifact(task_id="${safeId}", summary="...", finalize=true) 完成校验与正式交付。`,
+          };
+        }
         return {
           ok: false,
           finalized: false,
           task_id: safeId,
-          error: '分步暂存（finalize=false）时至少需提供 circuit_yaml 或 design_md 之一',
+          error:
+            '分步暂存（finalize=false）时本次请求和磁盘上都没有 circuit_yaml/design_md；首次暂存必须提供至少一项内容，已有暂存文件时才可省略本次分片',
         };
       }
       const updatedFiles: string[] = [];

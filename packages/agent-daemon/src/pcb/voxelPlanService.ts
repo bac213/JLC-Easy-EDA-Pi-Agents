@@ -1,6 +1,11 @@
 import type { PreviewCopperSegment3D, PreviewCopperVia3D } from './copperPreview3D.js';
+import type { PlacementRescueDecision } from './congestionRescue.js';
 import type { Edit } from './placementEdit.js';
-import type { CoarseVoxelMapOutput, RouteHint3DInput } from './rustCoreBridge.js';
+import type {
+  CoarseVoxelMapOutput,
+  CopperVerificationV1Output,
+  RouteHint3DInput,
+} from './rustCoreBridge.js';
 
 export interface GridPartMoveInput {
   ref: string;
@@ -90,6 +95,8 @@ export function formatVoxelMapForLlm(
     activeHintsCount: number;
     segments?: ReadonlyArray<PreviewCopperSegment3D>;
     vias?: ReadonlyArray<PreviewCopperVia3D>;
+    verification?: CopperVerificationV1Output;
+    rescueGate?: PlacementRescueDecision;
   },
 ) {
   const traceLegend = cmap.traceLegend ?? [];
@@ -185,6 +192,43 @@ export function formatVoxelMapForLlm(
       ...(tracks.length ? { tracks } : {}),
       ...(vias.length ? { vias } : {}),
       active_hints_count: routing.activeHintsCount,
+      ...(routing.verification
+        ? {
+            verification: {
+              complete: routing.verification.complete,
+              spacing_pass: routing.verification.spacingPass,
+              conflicts: routing.verification.conflicts,
+              conflicts_lower_bound: routing.verification.conflictsLowerBound,
+              expected_edges: routing.verification.expectedEdges,
+              connected_edges: routing.verification.connectedEdges,
+              ...(routing.verification.stopReason
+                ? { stop_reason: routing.verification.stopReason }
+                : {}),
+            },
+          }
+        : {}),
+      ...(routing.rescueGate
+        ? {
+            rescue_gate: {
+              state: routing.rescueGate.state,
+              reason: routing.rescueGate.reason,
+              hotspots: routing.rescueGate.hotspots.slice(0, 5).map((h) => ({
+                layer: h.layer,
+                center_mm: [round2(h.centroidNm.xNm / 1e6), round2(h.centroidNm.yNm / 1e6)],
+                peak_overflow: h.peakOverflow,
+                peak_history: h.peakHistory,
+                cell_count: h.cellCount,
+              })),
+              nudge_proposals: routing.rescueGate.nudgeProposals.slice(0, 5).map((n) => ({
+                ref: n.ref,
+                dx_mm: round2(n.dxNm / 1e6),
+                dy_mm: round2(n.dyNm / 1e6),
+                reason: n.reason,
+              })),
+              guide_actions: routing.rescueGate.guideActions.slice(0, 5),
+            },
+          }
+        : {}),
     },
   };
 }

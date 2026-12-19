@@ -180,3 +180,41 @@ test('Stage 4 loadCompressedModuleDigests & previewInterModuleTrunks route aroun
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P0 regression: power source regex avoids bare "in" false positives and multi-anchor centroid is order-invariant', () => {
+  const brief = PcbBriefSchema.parse({
+    source: 'agent_contract',
+    project_name: 'P0FloorplanRegression',
+    modules: [
+      { id: 'main_mcu', name: 'Main Controller', anchor_refs: ['U1', 'U2'], power_domains: ['3V3'], isolation_note: 'digital' },
+      { id: 'gain_amp', name: 'Audio Gain Stage', anchor_refs: ['U3'], power_domains: ['3V3'], isolation_note: 'analog' },
+      { id: 'buck_psu', name: '3V3 Buck Supply', anchor_refs: ['U4'], power_domains: ['3V3'], isolation_note: 'power' },
+    ],
+    nets: [
+      { name: '3V3', signal_class: 'power_rail', priority: 'high', source_pin: 'U4.1', sink_pins: ['U1.1', 'U2.1', 'U3.1'] },
+      { name: 'SIG_OUT', signal_class: 'analog_sensitive', priority: 'normal', source_pin: 'U1.2', sink_pins: ['U3.2'] },
+    ],
+  });
+  const topo = computeTopologyMatrix(brief, null);
+  const rail = topo.power_tree.find((p) => p.rail === '3V3');
+  assert.ok(rail);
+  assert.deepEqual(rail.source_candidates, ['buck_psu'], '"main_mcu" and "gain_amp" must not match power source regex');
+
+  const fpA = {
+    board_outline_mm: { width: 100, height: 60, min_x: 0, min_y: 0 },
+    zones: [
+      { module_id: 'main_mcu', label: 'MCU', layer: 'top', x_mm: 2, y_mm: 2, width_mm: 40, height_mm: 40 },
+      { module_id: 'gain_amp', label: 'AMP', layer: 'top', x_mm: 50, y_mm: 2, width_mm: 25, height_mm: 25 },
+    ],
+    anchors: [
+      { ref: 'U1', module_id: 'main_mcu', x_mm: 10, y_mm: 10, rotation: 0, layer: 'top' },
+      { ref: 'U2', module_id: 'main_mcu', x_mm: 30, y_mm: 30, rotation: 0, layer: 'top' },
+      { ref: 'U3', module_id: 'gain_amp', x_mm: 60, y_mm: 10, rotation: 0, layer: 'top' },
+    ],
+    inter_module_flows: [{ from_module: 'main_mcu', to_module: 'gain_amp', signal_class: 'analog_sensitive', nets: ['SIG_OUT'] }],
+  };
+  const fpB = { ...fpA, anchors: [fpA.anchors[1], fpA.anchors[0], fpA.anchors[2]] };
+  const prevA = previewFloorplanPlacement(fpA, brief);
+  const prevB = previewFloorplanPlacement(fpB, brief);
+  assert.equal(prevA.weighted_manhattan_mm, prevB.weighted_manhattan_mm);
+});

@@ -23,7 +23,18 @@ import { resolvePiHomeDir } from './toolsConfig.js';
 
 export type ModuleDomain = 'power' | 'interface' | 'mcu_min' | 'analog' | 'driver' | 'sensor' | 'other';
 export type ModuleTrustLevel = 'candidate' | 'community_verified' | 'verified' | 'board_proven';
-export type ModuleSourceType = 'local' | 'oshwhub' | 'github_kicad' | 'vendor_evb';
+export type ModuleSourceType = 'local' | 'oshwhub' | 'github_open_eda' | 'vendor_evb';
+
+export function normalizeModuleSourceType(raw: unknown): ModuleSourceType {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'local' || s === 'oshwhub' || s === 'github_open_eda' || s === 'vendor_evb') {
+    return s;
+  }
+  if (s.startsWith('github_')) {
+    return 'github_open_eda';
+  }
+  return 'local';
+}
 
 export interface ModulePortSpec {
   name: string;
@@ -144,6 +155,49 @@ export interface InstantiateModuleResult {
   warnings: string[];
 }
 
+export interface VerificationReceiptChecks {
+  yamlParsed: boolean;
+  circuitValidated: boolean;
+  electricalVerified: boolean;
+  livePartsVerified: boolean;
+  portsClosed: boolean;
+  boardEvidence?: string;
+  /** Mandatory BOM/content hash binding for `board_proven` (must strictly equal `module.content_hash`). */
+  boardEvidenceContentHash?: string;
+}
+
+export interface VerificationReceipt {
+  moduleId: string;
+  sourceContentHash: string;
+  verifierVersion: string;
+  checks: VerificationReceiptChecks;
+  verdict: 'pass' | 'fail';
+  attempts: number;
+  createdAt: number;
+  /** Target high-trust level (`verified` default; `board_proven` requires non-empty BOM-matched `checks.boardEvidence` + `boardEvidenceContentHash`). */
+  targetTrust?: 'verified' | 'board_proven';
+  /** Mandatory explicit BOM/content hash binding for `board_proven`实板证据 (may also be supplied on `checks.boardEvidenceContentHash`; must equal `sourceContentHash`). */
+  boardEvidenceContentHash?: string;
+  /** Optional structured evidence provenance tags for auditability. */
+  evidenceRefs?: {
+    projectDir?: string;
+    taskId?: string;
+    electricalReportVerdict?: string;
+    verifiedLcscIds?: string[];
+    ragSnapshotVersion?: string;
+  };
+}
+
+export interface CommitVerifiedModuleResult {
+  ok: boolean;
+  promoted: boolean;
+  idempotent?: boolean;
+  trust_level?: ModuleTrustLevel;
+  reason?: string;
+}
+
+export const MAX_VERIFICATION_ATTEMPTS = 4;
+
 const TRUST_RANK: Record<ModuleTrustLevel, number> = {
   candidate: 1,
   community_verified: 2,
@@ -183,6 +237,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS subcircuit_modules_fts USING fts5(
   domain UNINDEXED,
   search_text,
   tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS module_verification_receipts (
+  module_id TEXT NOT NULL,
+  source_content_hash TEXT NOT NULL,
+  verifier_version TEXT NOT NULL,
+  receipt_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (module_id, source_content_hash),
+  FOREIGN KEY (module_id) REFERENCES subcircuit_modules(module_id) ON DELETE CASCADE
 );
 `;
 
@@ -284,6 +348,61 @@ export function computeTopologyHash(
   return crypto.createHash('sha1').update(payload).digest('hex').slice(0, 16);
 }
 
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => canonicalJson(v)).join(',')}]`;
+  const rec = val as Record<string, unknown>;
+  const keys = Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(',')}}`;
+}
+
+function normalizeStringList(items?: readonly string[]): string[] {
+  if (!Array.isArray(items)) return [];
+  return items.map((s) => String(s).trim()).filter(Boolean);
+}
+
+export function computeCanonicalModuleContentPayload(fields: {
+  title: string;
+  domain: string;
+  summary: string;
+  key_tradeoffs?: string;
+  input_rails?: readonly string[];
+  output_rails?: readonly string[];
+  interfaces?: readonly string[];
+  blueprint: ModuleBlueprint;
+}): string {
+  return canonicalJson({
+    schema: 'subcircuit-content/v2',
+    title: String(fields.title ?? '').trim(),
+    domain: String(fields.domain ?? '').trim(),
+    summary: String(fields.summary ?? '').trim(),
+    key_tradeoffs: String(fields.key_tradeoffs ?? '').trim(),
+    input_rails: normalizeStringList(fields.input_rails),
+    output_rails: normalizeStringList(fields.output_rails),
+    interfaces: normalizeStringList(fields.interfaces),
+    blueprint: fields.blueprint,
+  });
+}
+
+/**
+ * Unified canonical content hash (full 64-hex SHA-256) shared across `upsertModule` and `patchModule`.
+ * Covers title, domain, summary, key_tradeoffs, input_rails, output_rails, interfaces, and blueprint.
+ */
+export function computeCanonicalModuleContentHash(fields: {
+  title: string;
+  domain: string;
+  summary: string;
+  key_tradeoffs?: string;
+  input_rails?: readonly string[];
+  output_rails?: readonly string[];
+  interfaces?: readonly string[];
+  blueprint: ModuleBlueprint;
+}): string {
+  return crypto.createHash('sha256').update(computeCanonicalModuleContentPayload(fields)).digest('hex');
+}
+
 function buildModuleFtsText(m: {
   title: string;
   domain: string;
@@ -304,7 +423,7 @@ function buildModuleFtsText(m: {
     m.output_rails.join(' '),
     m.interfaces.join(' '),
     m.core_lcsc_ids.join(' '),
-    m.blueprint.components.map((c) => `${c.part ?? ''} ${c.lcsc ?? ''}`).join(' '),
+    m.blueprint.components.map((c) => `${c.part ?? ''} ${c.value ?? ''} ${c.lcsc ?? ''}`).join(' '),
   ]
     .filter(Boolean)
     .join(' ');
@@ -349,23 +468,102 @@ export class SubcircuitStore {
   private closed = false;
 
   constructor(options: { dbPath?: string; memoryDir?: string; seedDefaults?: boolean; seedFilePath?: string } = {}) {
+    const isMemory = options.dbPath === ':memory:';
     const dir =
       options.memoryDir ??
-      (options.dbPath
+      (!isMemory && options.dbPath
         ? path.dirname(path.resolve(options.dbPath))
         : path.join(resolvePiHomeDir(), 'memory'));
-    this.dbPath = options.dbPath ? path.resolve(options.dbPath) : path.join(dir, 'parts-memory.db');
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    this.dbPath = isMemory
+      ? ':memory:'
+      : options.dbPath
+        ? path.resolve(options.dbPath)
+        : path.join(dir, 'parts-memory.db');
+    if (!isMemory) {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    }
     this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
     this.db.exec('PRAGMA busy_timeout = 10000');
-    this.db.exec('PRAGMA journal_mode = WAL');
-    this.db.exec('PRAGMA synchronous = NORMAL');
-    this.db.exec('PRAGMA journal_size_limit = 16777216');
-    this.db.exec('PRAGMA wal_autocheckpoint = 1000');
+    if (!isMemory) {
+      this.db.exec('PRAGMA journal_mode = WAL');
+      this.db.exec('PRAGMA synchronous = NORMAL');
+      this.db.exec('PRAGMA journal_size_limit = 16777216');
+      this.db.exec('PRAGMA wal_autocheckpoint = 1000');
+    }
     this.db.exec(SUBCIRCUIT_SCHEMA);
+    // Neutralize any legacy source_type values starting with github_ without hardcoding legacy strings.
+    this.db
+      .prepare("UPDATE subcircuit_modules SET source_type = 'github_open_eda' WHERE source_type LIKE 'github_%' AND source_type <> 'github_open_eda'")
+      .run();
+    // V2-P2-01: Normalize any legacy short (<64-hex) content_hash rows on startup and re-verify receipts.
+    this.normalizeLegacyContentHashes();
     if (options.seedDefaults === true) {
       this.seedDefaultModules(options.seedFilePath);
+    }
+  }
+
+  /**
+   * V2-P2-01: Startup migration normalizing legacy non-64-hex `content_hash` rows (e.g. old 40/16-char hashes)
+   * to full 64-hex canonical SHA-256. Any receipt whose `source_content_hash` no longer matches is invalidated
+   * and affected `verified`/`board_proven` modules are demoted to `candidate`.
+   */
+  normalizeLegacyContentHashes(): { normalized: number; demoted: number } {
+    const legacyRows = this.db
+      .prepare(
+        "SELECT * FROM subcircuit_modules WHERE length(content_hash) <> 64 OR content_hash GLOB '*[^0-9a-fA-F]*'",
+      )
+      .all() as Array<Record<string, unknown>>;
+    if (legacyRows.length === 0) return { normalized: 0, demoted: 0 };
+
+    let normalized = 0;
+    let demoted = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const rawRow of legacyRows) {
+        const rec = this.rowToRecord(rawRow);
+        const canonicalHash = computeCanonicalModuleContentHash({
+          title: rec.title,
+          domain: rec.domain,
+          summary: rec.summary,
+          key_tradeoffs: rec.key_tradeoffs,
+          input_rails: rec.input_rails,
+          output_rails: rec.output_rails,
+          interfaces: rec.interfaces,
+          blueprint: rec.blueprint,
+        });
+        let nextTrust: ModuleTrustLevel = rec.trust_level;
+        if (nextTrust === 'board_proven') {
+          if (!this.hasValidReceiptForHash(rec.module_id, canonicalHash, 'board_proven')) {
+            nextTrust = this.hasValidReceiptForHash(rec.module_id, canonicalHash, 'verified')
+              ? 'verified'
+              : 'candidate';
+          }
+        } else if (nextTrust === 'verified') {
+          if (!this.hasValidReceiptForHash(rec.module_id, canonicalHash, 'verified')) {
+            nextTrust = 'candidate';
+          }
+        }
+        if (nextTrust !== rec.trust_level) {
+          demoted += 1;
+        }
+        this.db
+          .prepare('DELETE FROM module_verification_receipts WHERE module_id = ? AND source_content_hash <> ?')
+          .run(rec.module_id, canonicalHash);
+        if (TRUST_RANK[nextTrust] < TRUST_RANK['verified']) {
+          this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(rec.module_id);
+        }
+        this.db
+          .prepare('UPDATE subcircuit_modules SET content_hash = ?, trust_level = ? WHERE module_id = ?')
+          .run(canonicalHash, nextTrust, rec.module_id);
+        normalized += 1;
+      }
+      this.db.exec('COMMIT');
+      return { normalized, demoted };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
     }
   }
 
@@ -410,6 +608,48 @@ export class SubcircuitStore {
     this.db.close();
   }
 
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  private hasValidReceiptForHash(
+    moduleId: string,
+    contentHash: string,
+    requiredTrust: 'verified' | 'board_proven',
+  ): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT receipt_json FROM module_verification_receipts
+         WHERE module_id = ? AND source_content_hash = ? LIMIT 1`,
+      )
+      .get(moduleId, contentHash) as { receipt_json?: string } | undefined;
+    if (!row?.receipt_json) return false;
+    const receipt = safeJson<VerificationReceipt | null>(row.receipt_json, null);
+    if (!receipt || receipt.verdict !== 'pass') return false;
+    const c = receipt.checks;
+    if (
+      !c ||
+      c.yamlParsed !== true ||
+      c.circuitValidated !== true ||
+      c.electricalVerified !== true ||
+      c.livePartsVerified !== true ||
+      c.portsClosed !== true
+    ) {
+      return false;
+    }
+    if (requiredTrust === 'board_proven') {
+      if (typeof c.boardEvidence !== 'string' || !c.boardEvidence.trim()) return false;
+      const hashFromChecks =
+        typeof c.boardEvidenceContentHash === 'string' ? c.boardEvidenceContentHash.trim() : '';
+      const hashFromReceipt =
+        typeof receipt.boardEvidenceContentHash === 'string' ? receipt.boardEvidenceContentHash.trim() : '';
+      if (hashFromChecks && hashFromReceipt && hashFromChecks !== hashFromReceipt) return false;
+      const effectiveBoardHash = hashFromChecks || hashFromReceipt;
+      if (!effectiveBoardHash || effectiveBoardHash !== contentHash) return false;
+    }
+    return true;
+  }
+
   private rowToRecord(r: Record<string, unknown>): SubcircuitModuleRecord {
     return {
       module_id: String(r.module_id),
@@ -425,7 +665,7 @@ export class SubcircuitStore {
       blueprint: safeJson<ModuleBlueprint>(r.blueprint_json, { ports: [], components: [], nets: {} }),
       layout_hints: safeJson<ModuleLayoutHint[]>(r.layout_hints_json, []),
       trust_level: String(r.trust_level) as ModuleTrustLevel,
-      source_type: String(r.source_type) as ModuleSourceType,
+      source_type: normalizeModuleSourceType(r.source_type),
       source_url: String(r.source_url ?? ''),
       source_author: String(r.source_author ?? ''),
       source_license: String(r.source_license ?? ''),
@@ -438,9 +678,13 @@ export class SubcircuitStore {
 
   upsertModule(input: SubcircuitUpsertInput): { module: SubcircuitModuleRecord; created: boolean; dedupedByTopology: boolean } {
     const { blueprint, layoutHints } = normalizeBlueprintRefs(input.blueprint, input.layout_hints ?? []);
-    const outputRails = input.output_rails ?? [];
-    const inputRails = input.input_rails ?? [];
-    const interfaces = input.interfaces ?? [];
+    const outputRails = normalizeStringList(input.output_rails);
+    const inputRails = normalizeStringList(input.input_rails);
+    const interfaces = normalizeStringList(input.interfaces);
+    const title = input.title.trim();
+    const summary = input.summary.trim();
+    const keyTradeoffs = (input.key_tradeoffs ?? '').trim();
+    const sourceType = normalizeModuleSourceType(input.source_type ?? 'local');
     const topologyHash = computeTopologyHash(blueprint, outputRails);
     const coreLcscIds = Array.from(
       new Set(
@@ -450,41 +694,104 @@ export class SubcircuitStore {
       ),
     );
 
-    const existingByTopo = this.db
-      .prepare('SELECT * FROM subcircuit_modules WHERE topology_hash = ? LIMIT 1')
-      .get(topologyHash) as Record<string, unknown> | undefined;
-    const existingById = input.module_id
-      ? (this.db.prepare('SELECT * FROM subcircuit_modules WHERE module_id = ?').get(input.module_id) as
-          | Record<string, unknown>
-          | undefined)
-      : undefined;
-
-    const existing = existingById ?? existingByTopo;
-    const dedupedByTopology = Boolean(!existingById && existingByTopo);
-    const moduleId = existing
-      ? String(existing.module_id)
-      : input.module_id || `mod_${input.domain}_${topologyHash.slice(0, 8)}`;
-
-    const now = Date.now();
-    const prevTrust = (existing?.trust_level as ModuleTrustLevel) ?? 'candidate';
-    const nextTrust = input.trust_level ?? prevTrust;
-    const finalTrust = TRUST_RANK[nextTrust] >= TRUST_RANK[prevTrust] ? nextTrust : prevTrust;
-
     const ftsText = buildModuleFtsText({
-      title: input.title,
+      title,
       domain: input.domain,
-      summary: input.summary,
-      key_tradeoffs: input.key_tradeoffs ?? '',
+      summary,
+      key_tradeoffs: keyTradeoffs,
       input_rails: inputRails,
       output_rails: outputRails,
       interfaces,
       core_lcsc_ids: coreLcscIds,
       blueprint,
     });
-    const contentHash = crypto.createHash('sha1').update(ftsText).digest('hex');
+    const newCanonicalPayload = computeCanonicalModuleContentPayload({
+      title,
+      domain: input.domain,
+      summary,
+      key_tradeoffs: keyTradeoffs,
+      input_rails: inputRails,
+      output_rails: outputRails,
+      interfaces,
+      blueprint,
+    });
+    const computedHash = crypto.createHash('sha256').update(newCanonicalPayload).digest('hex');
 
-    this.db.exec('BEGIN');
+    let moduleId = '';
+    let created = false;
+    let dedupedByTopology = false;
+
+    this.db.exec('BEGIN IMMEDIATE');
     try {
+      const existingByTopo = this.db
+        .prepare('SELECT * FROM subcircuit_modules WHERE topology_hash = ? LIMIT 1')
+        .get(topologyHash) as Record<string, unknown> | undefined;
+      const existingById = input.module_id
+        ? (this.db.prepare('SELECT * FROM subcircuit_modules WHERE module_id = ?').get(input.module_id) as
+            | Record<string, unknown>
+            | undefined)
+        : undefined;
+
+      const existingRow = existingById ?? existingByTopo;
+      const existing = existingRow ? this.rowToRecord(existingRow) : null;
+      created = !existing;
+      dedupedByTopology = Boolean(!existingById && existingByTopo);
+      moduleId = existing
+        ? existing.module_id
+        : input.module_id || `mod_${input.domain}_${topologyHash.slice(0, 8)}`;
+
+      const now = Date.now();
+      let contentChanged = false;
+      let contentHash = computedHash;
+      let finalTrust: ModuleTrustLevel;
+
+      if (!existing) {
+        // Generic upsert NEVER creates unreceipted verified / board_proven modules.
+        finalTrust = input.trust_level === 'community_verified' ? 'community_verified' : 'candidate';
+      } else {
+        const prevCanonicalPayload = computeCanonicalModuleContentPayload({
+          title: existing.title,
+          domain: existing.domain,
+          summary: existing.summary,
+          key_tradeoffs: existing.key_tradeoffs,
+          input_rails: existing.input_rails,
+          output_rails: existing.output_rails,
+          interfaces: existing.interfaces,
+          blueprint: existing.blueprint,
+        });
+        contentChanged = prevCanonicalPayload !== newCanonicalPayload;
+
+        if (contentChanged) {
+          // Any BOM/content/rails/interfaces change unconditionally demotes to candidate and invalidates old receipts.
+          finalTrust = 'candidate';
+          contentHash = computedHash;
+        } else {
+          // Identical content: upgrade any non-64-hex legacy hash to canonical 64-hex SHA-256 and re-verify trust.
+          const isCanonicalHex64 = /^[0-9a-f]{64}$/i.test(existing.content_hash);
+          contentHash = isCanonicalHex64 ? existing.content_hash.toLowerCase() : computedHash;
+          let validPrevTrust: ModuleTrustLevel = existing.trust_level;
+          if (validPrevTrust === 'board_proven' && !this.hasValidReceiptForHash(moduleId, contentHash, 'board_proven')) {
+            validPrevTrust = this.hasValidReceiptForHash(moduleId, contentHash, 'verified') ? 'verified' : 'candidate';
+          } else if (validPrevTrust === 'verified' && !this.hasValidReceiptForHash(moduleId, contentHash, 'verified')) {
+            validPrevTrust = 'candidate';
+          }
+
+          if (!input.trust_level) {
+            finalTrust = validPrevTrust;
+          } else if (input.trust_level === 'verified' || input.trust_level === 'board_proven') {
+            // Generic upsert NEVER grants or escalates unreceipted high trust.
+            finalTrust = validPrevTrust;
+          } else if (TRUST_RANK[input.trust_level] < TRUST_RANK[validPrevTrust]) {
+            // Explicit downgrade allowed.
+            finalTrust = input.trust_level;
+          } else if (input.trust_level === 'community_verified' && validPrevTrust === 'candidate') {
+            finalTrust = 'community_verified';
+          } else {
+            finalTrust = validPrevTrust;
+          }
+        }
+      }
+
       this.db
         .prepare(
           `INSERT INTO subcircuit_modules (
@@ -507,6 +814,7 @@ export class SubcircuitStore {
             blueprint_json = excluded.blueprint_json,
             layout_hints_json = CASE WHEN excluded.layout_hints_json <> '[]' THEN excluded.layout_hints_json ELSE subcircuit_modules.layout_hints_json END,
             trust_level = excluded.trust_level,
+            source_type = excluded.source_type,
             source_url = CASE WHEN excluded.source_url <> '' THEN excluded.source_url ELSE subcircuit_modules.source_url END,
             source_author = CASE WHEN excluded.source_author <> '' THEN excluded.source_author ELSE subcircuit_modules.source_author END,
             source_license = CASE WHEN excluded.source_license <> '' THEN excluded.source_license ELSE subcircuit_modules.source_license END,
@@ -515,10 +823,10 @@ export class SubcircuitStore {
         )
         .run(
           moduleId,
-          input.title.trim(),
+          title,
           input.domain,
-          input.summary.trim(),
-          (input.key_tradeoffs ?? '').trim(),
+          summary,
+          keyTradeoffs,
           JSON.stringify(inputRails),
           JSON.stringify(outputRails),
           JSON.stringify(interfaces),
@@ -527,13 +835,13 @@ export class SubcircuitStore {
           JSON.stringify(blueprint),
           JSON.stringify(layoutHints),
           finalTrust,
-          input.source_type ?? 'local',
+          sourceType,
           input.source_url ?? '',
           input.source_author ?? '',
           input.source_license ?? '',
-          existing ? Number(existing.use_count ?? 0) : 0,
+          existing ? existing.use_count : 0,
           contentHash,
-          existing ? Number(existing.created_at ?? now) : now,
+          existing ? existing.created_at : now,
           now,
         );
 
@@ -541,14 +849,17 @@ export class SubcircuitStore {
       this.db
         .prepare('INSERT INTO subcircuit_modules_fts (module_id, domain, search_text) VALUES (?, ?, ?)')
         .run(moduleId, input.domain, ftsText);
+      if (contentChanged || (existing && TRUST_RANK[finalTrust] < TRUST_RANK['verified'])) {
+        this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(moduleId);
+      }
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
 
     const saved = this.getModule(moduleId)!;
-    return { module: saved, created: !existing, dedupedByTopology };
+    return { module: saved, created, dedupedByTopology };
   }
 
   getModule(moduleId: string): SubcircuitModuleRecord | null {
@@ -558,14 +869,258 @@ export class SubcircuitStore {
     return row ? this.rowToRecord(row) : null;
   }
 
+  /**
+   * Direct unreceipted trust mutation is restricted to demotions (`candidate` / `community_verified`).
+   * Elevating to `verified` or `board_proven` MUST go through the atomic `commitVerifiedModule` transaction.
+   */
   promoteTrust(moduleId: string, trust: ModuleTrustLevel): boolean {
-    const res = this.db
-      .prepare('UPDATE subcircuit_modules SET trust_level = ?, updated_at = ? WHERE module_id = ?')
-      .run(trust, Date.now(), moduleId);
-    return Number(res.changes ?? 0) > 0;
+    if (trust === 'verified' || trust === 'board_proven') {
+      return false;
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare('SELECT trust_level FROM subcircuit_modules WHERE module_id = ?')
+        .get(moduleId) as { trust_level?: string } | undefined;
+      if (!existing) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      const res = this.db
+        .prepare('UPDATE subcircuit_modules SET trust_level = ?, updated_at = ? WHERE module_id = ?')
+        .run(trust, Date.now(), moduleId);
+      if (trust === 'candidate' || trust === 'community_verified') {
+        this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(moduleId);
+      }
+      this.db.exec('COMMIT');
+      return Number(res.changes ?? 0) > 0;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
   }
 
-  /** 就地更新模组元信息与信任等级（如实测打板点亮升级 board_proven、补充适用边界与取舍），同步刷新 FTS5。 */
+  /**
+   * Voyager-style atomic `VerificationReceipt` gate (`wave5_s3` §3.2):
+   * Promotes a module to `verified` (or `board_proven` when BOM-matched `checks.boardEvidence` is provided)
+   * inside a single `BEGIN IMMEDIATE` transaction that re-reads the module, verifies `sourceContentHash === content_hash`,
+   * enforces `WHERE module_id = ? AND content_hash = ?` with `changes === 1`, and writes the receipt atomically.
+   * Re-committing an identical valid receipt is idempotent ONLY when both the target trust and same-revision receipt exist.
+   */
+  commitVerifiedModule(receipt: VerificationReceipt): CommitVerifiedModuleResult {
+    const moduleId = String(receipt?.moduleId ?? '').trim();
+    if (!moduleId) return { ok: false, promoted: false, reason: 'missing_module_id' };
+
+    const desiredTrust: 'verified' | 'board_proven' =
+      receipt.targetTrust === 'board_proven' ? 'board_proven' : 'verified';
+
+    if (receipt.verdict !== 'pass') {
+      const cur = this.getModule(moduleId);
+      return { ok: false, promoted: false, ...(cur ? { trust_level: cur.trust_level } : {}), reason: 'verdict_not_pass' };
+    }
+    if (
+      typeof receipt.attempts !== 'number' ||
+      !Number.isInteger(receipt.attempts) ||
+      receipt.attempts < 1 ||
+      receipt.attempts > MAX_VERIFICATION_ATTEMPTS
+    ) {
+      const cur = this.getModule(moduleId);
+      return {
+        ok: false,
+        promoted: false,
+        ...(cur ? { trust_level: cur.trust_level } : {}),
+        reason: `attempts_out_of_range (must be integer 1..${MAX_VERIFICATION_ATTEMPTS})`,
+      };
+    }
+    if (!receipt.sourceContentHash || !String(receipt.sourceContentHash).trim()) {
+      const cur = this.getModule(moduleId);
+      return {
+        ok: false,
+        promoted: false,
+        ...(cur ? { trust_level: cur.trust_level } : {}),
+        reason: 'content_hash_mismatch',
+      };
+    }
+
+    const checks = receipt.checks;
+    const failedChecks: string[] = [];
+    if (!checks || checks.yamlParsed !== true) failedChecks.push('yamlParsed');
+    if (!checks || checks.circuitValidated !== true) failedChecks.push('circuitValidated');
+    if (!checks || checks.electricalVerified !== true) failedChecks.push('electricalVerified');
+    if (!checks || checks.livePartsVerified !== true) failedChecks.push('livePartsVerified');
+    if (!checks || checks.portsClosed !== true) failedChecks.push('portsClosed');
+    if (failedChecks.length > 0) {
+      const cur = this.getModule(moduleId);
+      return {
+        ok: false,
+        promoted: false,
+        ...(cur ? { trust_level: cur.trust_level } : {}),
+        reason: `missing_checks: ${failedChecks.join(', ')}`,
+      };
+    }
+
+    let effectiveBoardEvidenceHash: string | undefined;
+    if (desiredTrust === 'board_proven') {
+      if (typeof checks.boardEvidence !== 'string' || !checks.boardEvidence.trim()) {
+        const cur = this.getModule(moduleId);
+        return {
+          ok: false,
+          promoted: false,
+          ...(cur ? { trust_level: cur.trust_level } : {}),
+          reason: 'missing_board_evidence',
+        };
+      }
+      const hashFromChecks =
+        typeof checks.boardEvidenceContentHash === 'string' ? checks.boardEvidenceContentHash.trim() : '';
+      const hashFromReceipt =
+        typeof receipt.boardEvidenceContentHash === 'string' ? receipt.boardEvidenceContentHash.trim() : '';
+      if (hashFromChecks && hashFromReceipt && hashFromChecks !== hashFromReceipt) {
+        const cur = this.getModule(moduleId);
+        return {
+          ok: false,
+          promoted: false,
+          ...(cur ? { trust_level: cur.trust_level } : {}),
+          reason: 'board_evidence_content_hash_mismatch',
+        };
+      }
+      const boundBoardHash = hashFromChecks || hashFromReceipt;
+      if (!boundBoardHash) {
+        const cur = this.getModule(moduleId);
+        return {
+          ok: false,
+          promoted: false,
+          ...(cur ? { trust_level: cur.trust_level } : {}),
+          reason: 'missing_board_evidence_content_hash',
+        };
+      }
+      if (boundBoardHash !== receipt.sourceContentHash) {
+        const cur = this.getModule(moduleId);
+        return {
+          ok: false,
+          promoted: false,
+          ...(cur ? { trust_level: cur.trust_level } : {}),
+          reason: 'board_evidence_content_hash_mismatch',
+        };
+      }
+      effectiveBoardEvidenceHash = boundBoardHash;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare('SELECT module_id, content_hash, trust_level FROM subcircuit_modules WHERE module_id = ?')
+        .get(moduleId) as { module_id: string; content_hash: string; trust_level: ModuleTrustLevel } | undefined;
+      if (!row) {
+        this.db.exec('ROLLBACK');
+        return { ok: false, promoted: false, reason: 'module_not_found' };
+      }
+      if (row.content_hash !== receipt.sourceContentHash) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          promoted: false,
+          trust_level: row.trust_level,
+          reason: 'content_hash_mismatch',
+        };
+      }
+      if (desiredTrust === 'board_proven' && effectiveBoardEvidenceHash !== row.content_hash) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          promoted: false,
+          trust_level: row.trust_level,
+          reason: 'board_evidence_content_hash_mismatch',
+        };
+      }
+
+      const existingValid = this.hasValidReceiptForHash(moduleId, row.content_hash, desiredTrust);
+      if (existingValid && TRUST_RANK[row.trust_level] >= TRUST_RANK[desiredTrust]) {
+        this.db.exec('ROLLBACK');
+        return { ok: true, promoted: false, idempotent: true, trust_level: row.trust_level };
+      }
+
+      const nextTrust: ModuleTrustLevel =
+        TRUST_RANK[row.trust_level] > TRUST_RANK[desiredTrust] &&
+        this.hasValidReceiptForHash(moduleId, row.content_hash, 'board_proven')
+          ? row.trust_level
+          : desiredTrust;
+
+      const upd = this.db
+        .prepare(
+          'UPDATE subcircuit_modules SET trust_level = ?, updated_at = ? WHERE module_id = ? AND content_hash = ?',
+        )
+        .run(nextTrust, Date.now(), moduleId, receipt.sourceContentHash);
+      if (Number(upd.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return {
+          ok: false,
+          promoted: false,
+          trust_level: row.trust_level,
+          reason: 'concurrent_content_hash_conflict',
+        };
+      }
+
+      const normalizedReceipt: VerificationReceipt = {
+        ...receipt,
+        targetTrust: desiredTrust,
+        ...(effectiveBoardEvidenceHash
+          ? {
+              boardEvidenceContentHash: effectiveBoardEvidenceHash,
+              checks: {
+                ...receipt.checks,
+                boardEvidenceContentHash: effectiveBoardEvidenceHash,
+              },
+            }
+          : {}),
+      };
+
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO module_verification_receipts (
+            module_id, source_content_hash, verifier_version, receipt_json, created_at
+          ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          moduleId,
+          receipt.sourceContentHash,
+          String(receipt.verifierVersion || 'v4'),
+          JSON.stringify(normalizedReceipt),
+          Number.isFinite(receipt.createdAt) ? receipt.createdAt : Date.now(),
+        );
+      this.db.exec('COMMIT');
+      return { ok: true, promoted: true, idempotent: false, trust_level: nextTrust };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  /** Alias for `commitVerifiedModule` enforcing the same atomic `BEGIN IMMEDIATE` verification transaction. */
+  recordVerificationReceipt(receipt: VerificationReceipt): CommitVerifiedModuleResult {
+    return this.commitVerifiedModule(receipt);
+  }
+
+  getVerificationReceipt(moduleId: string): VerificationReceipt | null {
+    const row = this.db
+      .prepare(
+        `SELECT r.receipt_json
+         FROM module_verification_receipts r
+         JOIN subcircuit_modules m
+           ON m.module_id = r.module_id AND m.content_hash = r.source_content_hash
+         WHERE r.module_id = ?
+         ORDER BY r.created_at DESC
+         LIMIT 1`,
+      )
+      .get(moduleId) as { receipt_json?: string } | undefined;
+    return row?.receipt_json ? safeJson<VerificationReceipt | null>(row.receipt_json, null) : null;
+  }
+
+  /**
+   * 就地更新模组元信息（同步刷新 FTS5）。
+   * - 空 PATCH 不修改 content_hash 与信任等级；
+   * - 任何内容/rails/interfaces 变更统一按规范化哈希重算、强制降级为 candidate 并作废旧票据；
+   * - 严禁通过 PATCH 无回执提升至 verified / board_proven（须走 commitVerifiedModule 原子事务）。
+   */
   patchModule(
     moduleId: string,
     patch: {
@@ -579,46 +1134,102 @@ export class SubcircuitStore {
       interfaces?: string[];
     },
   ): SubcircuitModuleRecord | null {
-    const existing = this.getModule(moduleId);
-    if (!existing) return null;
-    const title = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : existing.title;
-    const domain = patch.domain ?? existing.domain;
-    const summary = typeof patch.summary === 'string' ? patch.summary.trim() : existing.summary;
-    const keyTradeoffs =
-      typeof patch.key_tradeoffs === 'string' ? patch.key_tradeoffs.trim() : existing.key_tradeoffs;
-    const trustLevel = patch.trust_level ?? existing.trust_level;
-    const inputRails = Array.isArray(patch.input_rails)
-      ? patch.input_rails.map((s) => String(s).trim()).filter(Boolean)
-      : existing.input_rails;
-    const outputRails = Array.isArray(patch.output_rails)
-      ? patch.output_rails.map((s) => String(s).trim()).filter(Boolean)
-      : existing.output_rails;
-    const interfaces = Array.isArray(patch.interfaces)
-      ? patch.interfaces.map((s) => String(s).trim()).filter(Boolean)
-      : existing.interfaces;
-    const contentHash = crypto
-      .createHash('sha256')
-      .update(`${title}|${domain}|${summary}|${keyTradeoffs}|${existing.topology_hash}|${JSON.stringify(existing.blueprint)}`)
-      .digest('hex')
-      .slice(0, 16);
-    const ftsText = buildCjkBigrams(
-      [
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rawRow = this.db
+        .prepare('SELECT * FROM subcircuit_modules WHERE module_id = ?')
+        .get(moduleId) as Record<string, unknown> | undefined;
+      if (!rawRow) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const existing = this.rowToRecord(rawRow);
+      const title = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim() : existing.title;
+      const domain = patch.domain ?? existing.domain;
+      const summary = typeof patch.summary === 'string' ? patch.summary.trim() : existing.summary;
+      const keyTradeoffs =
+        typeof patch.key_tradeoffs === 'string' ? patch.key_tradeoffs.trim() : existing.key_tradeoffs;
+      const inputRails = Array.isArray(patch.input_rails)
+        ? normalizeStringList(patch.input_rails)
+        : existing.input_rails;
+      const outputRails = Array.isArray(patch.output_rails)
+        ? normalizeStringList(patch.output_rails)
+        : existing.output_rails;
+      const interfaces = Array.isArray(patch.interfaces)
+        ? normalizeStringList(patch.interfaces)
+        : existing.interfaces;
+
+      const prevCanonical = computeCanonicalModuleContentPayload({
+        title: existing.title,
+        domain: existing.domain,
+        summary: existing.summary,
+        key_tradeoffs: existing.key_tradeoffs,
+        input_rails: existing.input_rails,
+        output_rails: existing.output_rails,
+        interfaces: existing.interfaces,
+        blueprint: existing.blueprint,
+      });
+      const nextCanonical = computeCanonicalModuleContentPayload({
         title,
         domain,
         summary,
-        keyTradeoffs,
-        inputRails.join(' '),
-        outputRails.join(' '),
-        interfaces.join(' '),
-        existing.core_lcsc_ids.join(' '),
-        existing.blueprint.components.map((c) => `${c.part ?? ''} ${c.value ?? ''} ${c.lcsc ?? ''}`).join(' '),
-      ]
-        .filter(Boolean)
-        .join(' '),
-    );
-    const now = Date.now();
-    this.db.exec('BEGIN');
-    try {
+        key_tradeoffs: keyTradeoffs,
+        input_rails: inputRails,
+        output_rails: outputRails,
+        interfaces,
+        blueprint: existing.blueprint,
+      });
+      const contentChanged = prevCanonical !== nextCanonical;
+
+      const contentHash = contentChanged
+        ? crypto.createHash('sha256').update(nextCanonical).digest('hex')
+        : existing.content_hash;
+
+      let trustLevel: ModuleTrustLevel;
+      if (contentChanged) {
+        // Content change ALWAYS demotes to candidate and invalidates old receipts.
+        trustLevel = 'candidate';
+      } else {
+        // Validate existing high trust actually has a matching receipt for existing.content_hash.
+        let validPrevTrust: ModuleTrustLevel = existing.trust_level;
+        if (validPrevTrust === 'board_proven' && !this.hasValidReceiptForHash(moduleId, existing.content_hash, 'board_proven')) {
+          validPrevTrust = this.hasValidReceiptForHash(moduleId, existing.content_hash, 'verified') ? 'verified' : 'candidate';
+        } else if (validPrevTrust === 'verified' && !this.hasValidReceiptForHash(moduleId, existing.content_hash, 'verified')) {
+          validPrevTrust = 'candidate';
+        }
+
+        if (!patch.trust_level) {
+          trustLevel = validPrevTrust;
+        } else if (patch.trust_level === 'verified' || patch.trust_level === 'board_proven') {
+          // PATCH NEVER grants or elevates unreceipted high trust.
+          trustLevel = validPrevTrust;
+        } else if (TRUST_RANK[patch.trust_level] < TRUST_RANK[validPrevTrust]) {
+          trustLevel = patch.trust_level;
+        } else if (patch.trust_level === 'community_verified' && validPrevTrust === 'candidate') {
+          trustLevel = 'community_verified';
+        } else {
+          trustLevel = validPrevTrust;
+        }
+      }
+
+      if (!contentChanged && trustLevel === existing.trust_level) {
+        // True no-op PATCH: preserve exact content_hash, trust_level, and timestamps untouched.
+        this.db.exec('ROLLBACK');
+        return existing;
+      }
+
+      const ftsText = buildModuleFtsText({
+        title,
+        domain,
+        summary,
+        key_tradeoffs: keyTradeoffs,
+        input_rails: inputRails,
+        output_rails: outputRails,
+        interfaces,
+        core_lcsc_ids: existing.core_lcsc_ids,
+        blueprint: existing.blueprint,
+      });
+      const now = Date.now();
       this.db
         .prepare(
           `UPDATE subcircuit_modules SET
@@ -644,9 +1255,12 @@ export class SubcircuitStore {
       this.db
         .prepare('INSERT INTO subcircuit_modules_fts (module_id, domain, search_text) VALUES (?, ?, ?)')
         .run(moduleId, domain, ftsText);
+      if (contentChanged || TRUST_RANK[trustLevel] < TRUST_RANK['verified']) {
+        this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(moduleId);
+      }
       this.db.exec('COMMIT');
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
     return this.getModule(moduleId);
@@ -655,14 +1269,15 @@ export class SubcircuitStore {
   deleteModule(moduleId: string): boolean {
     const id = String(moduleId ?? '').trim();
     if (!id) return false;
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      const res = this.db.prepare('DELETE FROM subcircuit_modules WHERE module_id = ?').run(id);
+      this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(id);
       this.db.prepare('DELETE FROM subcircuit_modules_fts WHERE module_id = ?').run(id);
+      const res = this.db.prepare('DELETE FROM subcircuit_modules WHERE module_id = ?').run(id);
       this.db.exec('COMMIT');
       return Number(res.changes ?? 0) > 0;
     } catch (err) {
-      this.db.exec('ROLLBACK');
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
   }
@@ -929,9 +1544,11 @@ export class SubcircuitStore {
 }
 
 let singletonSubcircuitStore: { key: string; store: SubcircuitStore } | null = null;
+let subcircuitStoreLeaseCount = 0;
+
 export function getSubcircuitStore(): SubcircuitStore {
   const key = path.join(resolvePiHomeDir(), 'memory');
-  if (!singletonSubcircuitStore || singletonSubcircuitStore.key !== key) {
+  if (!singletonSubcircuitStore || singletonSubcircuitStore.key !== key || singletonSubcircuitStore.store.isClosed()) {
     try {
       singletonSubcircuitStore?.store.close();
     } catch {
@@ -944,11 +1561,63 @@ export function getSubcircuitStore(): SubcircuitStore {
   }
   return singletonSubcircuitStore.store;
 }
-export function resetSubcircuitStore(): void {
+
+/**
+ * V2-P1-03: Reference-counted ownership lease for the shared process-wide SubcircuitStore.
+ * When multiple daemon instances share one Node process, closing instance A releases its lease
+ * without prematurely closing the SQLite connection still held by instance B; the shared DB is
+ * closed immediately when the last lease is released.
+ */
+export function acquireSubcircuitStoreLease(): () => void {
+  subcircuitStoreLeaseCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseSubcircuitStoreLease();
+  };
+}
+
+export function releaseSubcircuitStoreLease(): void {
+  subcircuitStoreLeaseCount = Math.max(0, subcircuitStoreLeaseCount - 1);
+  if (subcircuitStoreLeaseCount === 0) {
+    closeSubcircuitStore({ force: true });
+  }
+}
+
+export function getSubcircuitStoreLeaseCount(): number {
+  return subcircuitStoreLeaseCount;
+}
+
+export function commitVerifiedModule(
+  receipt: VerificationReceipt,
+  store?: SubcircuitStore,
+): CommitVerifiedModuleResult {
+  return (store ?? getSubcircuitStore()).commitVerifiedModule(receipt);
+}
+
+export function recordVerificationReceipt(
+  receipt: VerificationReceipt,
+  store?: SubcircuitStore,
+): CommitVerifiedModuleResult {
+  return commitVerifiedModule(receipt, store);
+}
+
+export function resetSubcircuitStore(opts: { force?: boolean } = {}): void {
+  if (!opts.force && subcircuitStoreLeaseCount > 0) {
+    return;
+  }
+  if (opts.force) {
+    subcircuitStoreLeaseCount = 0;
+  }
   try {
     singletonSubcircuitStore?.store.close();
   } catch {
     // ignore
   }
   singletonSubcircuitStore = null;
+}
+
+export function closeSubcircuitStore(opts: { force?: boolean } = {}): void {
+  resetSubcircuitStore(opts);
 }

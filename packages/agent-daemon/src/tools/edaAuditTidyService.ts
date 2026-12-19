@@ -38,6 +38,12 @@ import {
   moveOrModifyNetFlagOrPort,
   type PinLocation,
 } from './edaSchematicWriteService.js';
+import {
+  runDraftJudgeAdvisor,
+  type DraftJudgeComponentInput,
+  type DraftJudgePageInput,
+  type DraftJudgeReport,
+} from './schNeuralAdvisor.js';
 
 // ============================================================================
 // Basic Helpers
@@ -2145,7 +2151,86 @@ export interface AuditSchematicInput {
   grid?: 'auto' | 5 | 10;
   compare_blueprints?: boolean;
   run_drc?: boolean;
+  /** Optional toggle for `Draft-Judge` (SchCriticGNN v3) readability & Top-K worst component scoring (default: true; degrades silently when ORT is unavailable) */
+  use_draft_judge?: boolean;
   cwd?: string;
+}
+
+function buildDraftJudgePageInput(
+  pageData: CollectedPagePrimitives,
+  parsedNetlist: ParsedNetlist | null,
+): DraftJudgePageInput {
+  const rawByPid = new Map<string, Record<string, unknown>>();
+  for (const rc of pageData.rawComps) {
+    const pid = str(rc.primitiveId);
+    if (pid) rawByPid.set(pid, rc);
+  }
+  const pinsByPid = new Map<string, PinLocation[]>();
+  const pinsByRef = new Map<string, PinLocation[]>();
+  for (const p of pageData.allPins) {
+    if (p.primitiveId) {
+      const arr = pinsByPid.get(p.primitiveId) ?? [];
+      arr.push(p);
+      pinsByPid.set(p.primitiveId, arr);
+    }
+    const rKey = p.designator.toUpperCase();
+    if (rKey) {
+      const arr = pinsByRef.get(rKey) ?? [];
+      arr.push(p);
+      pinsByRef.set(rKey, arr);
+    }
+  }
+  const nlCompByRef = new Map<string, { value?: string; part?: string }>();
+  if (parsedNetlist) {
+    for (const c of parsedNetlist.components) {
+      nlCompByRef.set(c.designator.toUpperCase(), { value: c.value, part: c.part });
+    }
+  }
+
+  const components: DraftJudgeComponentInput[] = pageData.obstacles.map((ob) => {
+    const rc = rawByPid.get(ob.primitiveId);
+    const nlInfo = nlCompByRef.get(ob.ref.toUpperCase());
+    const compSub = rc?.component && typeof rc.component === 'object' ? (rc.component as Record<string, unknown>) : undefined;
+    const rawPins = pinsByPid.get(ob.primitiveId) ?? pinsByRef.get(ob.ref.toUpperCase()) ?? [];
+    return {
+      ref: ob.ref,
+      value: nlInfo?.value || str(rc?.value) || str(compSub?.name) || str(rc?.name),
+      libId: nlInfo?.part || str(compSub?.name) || str(rc?.name),
+      x: ob.x,
+      y: ob.y,
+      bodyBBox: ob.bodyBBox,
+      fullBBox: ob.fullBBox,
+      pins: rawPins.map((p) => ({
+        designator: ob.ref,
+        pinNumber: p.pinNumber,
+        pinName: p.pinName,
+        x: p.x,
+        y: p.y,
+        rotation: p.rotation,
+      })),
+    };
+  });
+
+  return {
+    components,
+    wires: pageData.wires.map((w) => ({ net: w.net, segments: w.segments })),
+    flagsAndPorts: pageData.flagsAndPorts.map((fp) => ({
+      kind: fp.kind,
+      net: fp.net,
+      x: fp.x,
+      y: fp.y,
+      rotation: fp.rotation,
+      componentName: fp.componentName,
+      textBBox: fp.bbox,
+    })),
+    standaloneLabels: pageData.standaloneNetLabels.map((lb) => ({
+      x: lb.x,
+      y: lb.y,
+      text: lb.text,
+      bbox: estimateTextBBox(lb.x, lb.y, lb.text, 10),
+    })),
+    ...(parsedNetlist ? { netPins: parsedNetlist.nets } : {}),
+  };
 }
 
 export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInput = {}) {
@@ -2173,7 +2258,9 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     page: string;
     page_uuid: string;
     geometry: ReturnType<typeof inspectPageGeometry>;
+    draft_judge?: DraftJudgeReport;
   }> = [];
+  const collectedPages: CollectedPagePrimitives[] = [];
 
   // Track NetPorts across visited pages for cross-page orphan port detection
   const portOccurrences = new Map<
@@ -2214,6 +2301,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
         });
         portOccurrences.set(key, arr);
       }
+      collectedPages.push(pageData);
       pageReports.push({
         page: pageData.pageName,
         page_uuid: pageData.pageUuid,
@@ -2258,6 +2346,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
           });
           portOccurrences.set(key, arr);
         }
+        collectedPages.push(pageData);
         pageReports.push({
           page: pageData.pageName,
           page_uuid: pageData.pageUuid,
@@ -2476,6 +2565,45 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     }
   }
 
+  // Optional `Draft-Judge` (SchCriticGNN v3) readability & Top-K worst component evaluation (graceful no-op when ORT unavailable)
+  const useDraftJudge = input.use_draft_judge !== false;
+  const pageJudgeReports: Array<{ page: string; report: DraftJudgeReport }> = [];
+  if (useDraftJudge && collectedPages.length > 0) {
+    for (let i = 0; i < collectedPages.length; i++) {
+      const pd = collectedPages[i];
+      if (pd.obstacles.length === 0) continue;
+      try {
+        const judge = await runDraftJudgeAdvisor(buildDraftJudgePageInput(pd, parsedNetlist), { topK: 5 });
+        if (judge) {
+          if (pageReports[i]) pageReports[i].draft_judge = judge;
+          pageJudgeReports.push({ page: pd.pageName, report: judge });
+        }
+      } catch {
+        // Silent degradation to deterministic audit
+      }
+    }
+  }
+  const draftJudgeAggregate =
+    pageJudgeReports.length > 0
+      ? {
+          model: 'Draft-Judge' as const,
+          model_id: 'draft_judge' as const,
+          pages_scored: pageJudgeReports.length,
+          min_readability_score: Math.min(...pageJudgeReports.map((x) => x.report.readability_score)),
+          mean_readability_score: Number(
+            (
+              pageJudgeReports.reduce((s, x) => s + x.report.readability_score, 0) /
+              pageJudgeReports.length
+            ).toFixed(4),
+          ),
+          min_readability_index: Math.min(...pageJudgeReports.map((x) => x.report.readability_index)),
+          top_k_worst: pageJudgeReports
+            .flatMap((x) => x.report.top_k_worst.map((w) => ({ page: x.page, ...w })))
+            .sort((a, b) => b.defect_score - a.defect_score || a.ref.localeCompare(b.ref))
+            .slice(0, 8),
+        }
+      : undefined;
+
   const recommendedTidyOps: string[] = [];
   if (totalOutOfSheet > 0 || totalOverlaps > 0) recommendedTidyOps.push('home_to_sheet');
   if (totalOverlaps > 0) recommendedTidyOps.push('reflow_modules');
@@ -2504,7 +2632,9 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       electrical_intent_warnings: electricalIntentWarnings,
       sheet_overflow: anyOverflow,
       recommended_tidy_ops: recommendedTidyOps,
+      ...(draftJudgeAggregate ? { draft_judge_readability_score: draftJudgeAggregate.min_readability_score } : {}),
     },
+    ...(draftJudgeAggregate ? { draft_judge: draftJudgeAggregate } : {}),
     pages: pageReports,
     electrical: {
       ...(netlistError ? { netlist_error: netlistError } : {}),
@@ -2541,6 +2671,8 @@ export interface TidySchematicInput {
   frame_descriptions?: Record<string, { title?: string; description?: string; color?: string }>;
   verify_netlist?: boolean;
   auto_rollback?: boolean;
+  /** Optional toggle for `Draft-Judge` priority guidance during tidy/reflow (default: true; degrades silently when ORT is unavailable) */
+  use_draft_judge?: boolean;
   cwd?: string;
 }
 
@@ -2711,6 +2843,46 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
 
   const notes: string[] = [...discovery.bridgeWireWarnings];
 
+  // Optional `Draft-Judge` readability scan to identify worst components & prioritize their clusters for reflow/tidy
+  let tidyDraftJudge: DraftJudgeReport | undefined;
+  let draftJudgeClusterOrder: string[] | undefined;
+  const clusterDefectScore = new Map<string, { score: number; worstRefs: string[] }>();
+  if (input.use_draft_judge !== false && pageData.obstacles.length > 0) {
+    try {
+      // Never issue an extra `sch_Netlist.getNetlist` RPC before `beforeFingerprint` — `buildDraftJudgePageInput`
+      // infers pin nets cleanly from wire segments and net flags already in `pageData`.
+      const judge = await runDraftJudgeAdvisor(buildDraftJudgePageInput(pageData, null), { topK: 8 });
+      if (judge) {
+        tidyDraftJudge = judge;
+        const worstByRef = new Map(judge.top_k_worst.map((w) => [w.ref.toUpperCase(), w]));
+        for (const cl of discovery.clusters) {
+          let maxScore = 0;
+          const hitRefs: string[] = [];
+          for (const r of cl.refs) {
+            const w = worstByRef.get(r.toUpperCase());
+            if (w) {
+              if (w.defect_score > maxScore) maxScore = w.defect_score;
+              hitRefs.push(`${w.ref}(${w.primary_defect})`);
+            }
+          }
+          clusterDefectScore.set(cl.id, { score: maxScore, worstRefs: hitRefs });
+        }
+        const ranked = discovery.clusters
+          .slice()
+          .sort((a, b) => (clusterDefectScore.get(b.id)?.score ?? 0) - (clusterDefectScore.get(a.id)?.score ?? 0));
+        if (ranked.length > 1 && (clusterDefectScore.get(ranked[0].id)?.score ?? 0) >= 0.45) {
+          draftJudgeClusterOrder = ranked.map((c) => c.id);
+          const topInfo = clusterDefectScore.get(ranked[0].id);
+          notes.push(
+            `Draft-Judge 审美优先队列（readability=${judge.readability_score}）：优先整修 ${ranked[0].id} [${(topInfo?.worstRefs ?? []).slice(0, 3).join(', ')}]`,
+          );
+        }
+      }
+    } catch {
+      // Graceful degradation to pure deterministic tidy
+    }
+  }
+
   // Phase 1: Pin-First Grid Alignment (cluster-coherent rigid snap)
   if (opSet.has('snap_grid')) {
     for (const cl of discovery.clusters) {
@@ -2747,7 +2919,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     const plan = planHomingAndReflow(layoutBoxes, pageData.safeArea, {
       mode,
       moduleGap: input.module_gap,
-      clusterOrder: input.cluster_order,
+      clusterOrder: input.cluster_order ?? (mode === 'reflow' ? draftJudgeClusterOrder : undefined),
       explicitMoves: input.explicit_moves,
     });
     notes.push(...plan.notes);
@@ -2818,6 +2990,14 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       will_sync_frames: opSet.has('sync_frames') ? discovery.clusters.length : 0,
       will_clean_orphan_wires: orphanWireIdsToClean.length,
       will_clean_orphan_rects: opSet.has('sync_frames') ? discovery.orphanRects.length : 0,
+      ...(tidyDraftJudge
+        ? {
+            draft_judge: {
+              ...tidyDraftJudge,
+              ...(draftJudgeClusterOrder ? { prioritized_clusters: draftJudgeClusterOrder } : {}),
+            },
+          }
+        : {}),
       notes,
     };
   }
@@ -3168,6 +3348,14 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         deleted_orphan_rects: deletedOrphanRects,
       },
       ...(modifyErrors.length > 0 ? { modify_errors: modifyErrors } : {}),
+      ...(tidyDraftJudge
+        ? {
+            draft_judge: {
+              ...tidyDraftJudge,
+              ...(draftJudgeClusterOrder ? { prioritized_clusters: draftJudgeClusterOrder } : {}),
+            },
+          }
+        : {}),
       notes,
     };
   } catch (err) {

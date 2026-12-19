@@ -29,7 +29,7 @@ export type LessonKind = 'pitfall' | 'guideline';
 export type LessonSeverity = 'caution' | 'blocker';
 export type LessonTrustLevel = 'candidate' | 'verified' | 'board_proven';
 
-const VALID_LESSON_STAGES = new Set<LessonStage>([
+export const VALID_LESSON_STAGES: ReadonlySet<LessonStage> = new Set<LessonStage>([
   'orchestrator',
   'selection',
   'script',
@@ -37,6 +37,10 @@ const VALID_LESSON_STAGES = new Set<LessonStage>([
   'audit',
   'pcb',
 ]);
+
+export function isValidLessonStage(value: unknown): value is LessonStage {
+  return typeof value === 'string' && VALID_LESSON_STAGES.has(value as LessonStage);
+}
 
 export interface DesignLessonRecord {
   lesson_id: string;
@@ -85,6 +89,8 @@ export interface RecordLessonInput {
 export interface SearchLessonsOptions {
   limit?: number;
   stage?: LessonStage;
+  /** Optional multi-stage filter (OR semantics); preserves full compatibility with `stage`. */
+  stages?: LessonStage[];
   kind?: LessonKind;
 }
 
@@ -782,46 +788,151 @@ export class LessonSkillStore {
     return hits;
   }
 
-  /** 挂载点 ④：edaAuditTidyService.ts 审图针对性检查清单（≤ 3 条）。 */
+  /** 挂载点 ④：edaAuditTidyService.ts 审图针对性检查清单（严格按严重度/信任度/精确命中排序后再截断）。 */
   matchAuditChecklist(
     input: CircuitDesignMatchInput,
     limit = 3,
-  ): Array<{ lesson_id: string; title: string; matched_by: string; check: string }> {
+  ): Array<{
+    lesson_id: string;
+    title: string;
+    matched_by: string;
+    check: string;
+    severity?: LessonSeverity;
+    effective_severity?: LessonSeverity;
+    trust_level?: LessonTrustLevel;
+  }> {
+    const TRUST_ORDER: Record<LessonTrustLevel, number> = {
+      board_proven: 3,
+      verified: 2,
+      candidate: 1,
+    };
     const netNames = Object.keys(input.nets ?? {});
-    const out: Array<{ lesson_id: string; title: string; matched_by: string; check: string }> = [];
+    const waivers = input.waivers ?? {};
+    const scored: Array<{
+      item: {
+        lesson_id: string;
+        title: string;
+        matched_by: string;
+        check: string;
+        severity: LessonSeverity;
+        effective_severity: LessonSeverity;
+        trust_level: LessonTrustLevel;
+      };
+      isBlocker: number;
+      trustRank: number;
+      exactHitScore: number;
+      pinned: number;
+    }> = [];
+
     for (const rule of this.compiled) {
       if (!rule.lesson.stages.includes('audit')) continue;
-      const partHit = (input.components ?? []).find(
-        (c) =>
-          (c.lcsc && rule.lcscSet.has(normalizeLcscId(c.lcsc))) ||
-          (c.part && rule.mpnRegexes.some((re) => re.test(c.part!))),
-      );
+      let lcscHitComp: CircuitDesignMatchInput['components'][number] | undefined;
+      let mpnHitComp: CircuitDesignMatchInput['components'][number] | undefined;
+      for (const c of input.components ?? []) {
+        if (!lcscHitComp && c.lcsc && rule.lcscSet.has(normalizeLcscId(c.lcsc))) {
+          lcscHitComp = c;
+        }
+        if (!mpnHitComp && c.part && rule.mpnRegexes.some((re) => re.test(c.part!))) {
+          mpnHitComp = c;
+        }
+      }
+      const partHit = lcscHitComp ?? mpnHitComp;
       const netHit = netNames.find((n) => rule.netRegexes.some((re) => re.test(n)));
       if (!partHit && !netHit) continue;
-      out.push({
-        lesson_id: rule.lesson.lesson_id,
-        title: rule.lesson.title,
-        matched_by: [partHit?.part || partHit?.lcsc, netHit].filter(Boolean).join(' + '),
-        check: `${rule.lesson.pitfall} 核查：${rule.lesson.remedy}`,
+
+      const waived = Boolean(waivers[rule.lesson.lesson_id]?.trim());
+      const effSeverity: LessonSeverity = waived ? 'caution' : effectiveSeverityOf(rule.lesson);
+      let exactHitScore = 0;
+      if (lcscHitComp) exactHitScore += 4;
+      else if (mpnHitComp) exactHitScore += 2;
+      if (netHit) exactHitScore += 2;
+      if (partHit && netHit) exactHitScore += 3;
+
+      scored.push({
+        item: {
+          lesson_id: rule.lesson.lesson_id,
+          title: rule.lesson.title,
+          matched_by: [partHit?.part || partHit?.lcsc, netHit].filter(Boolean).join(' + '),
+          check: `${rule.lesson.pitfall} 核查：${rule.lesson.remedy}`,
+          severity: rule.lesson.severity,
+          effective_severity: effSeverity,
+          trust_level: rule.lesson.trust_level,
+        },
+        isBlocker: effSeverity === 'blocker' ? 1 : 0,
+        trustRank: TRUST_ORDER[rule.lesson.trust_level] ?? 0,
+        exactHitScore,
+        pinned: rule.lesson.pinned ? 1 : 0,
       });
-      if (out.length >= limit) break;
     }
-    return out;
+
+    scored.sort((a, b) => {
+      if (a.isBlocker !== b.isBlocker) return b.isBlocker - a.isBlocker;
+      if (a.trustRank !== b.trustRank) return b.trustRank - a.trustRank;
+      if (a.exactHitScore !== b.exactHitScore) return b.exactHitScore - a.exactHitScore;
+      if (a.pinned !== b.pinned) return b.pinned - a.pinned;
+      return a.item.lesson_id.localeCompare(b.item.lesson_id);
+    });
+
+    const capped = Math.max(0, limit);
+    return scored.slice(0, capped).map((s) => s.item);
   }
 
-  /** 语义检索经验/规范卡（支持按 stage / kind 过滤，修正 BM25 方向并融合词覆盖度）。 */
+  /** 语义检索经验/规范卡（支持按 stage / stages[] / kind 过滤，修正 BM25 方向并融合词覆盖度）。 */
   searchLessons(
     query: string,
     limitOrOptions: number | SearchLessonsOptions = 3,
   ): Array<{ lesson: DesignLessonRecord; score: number }> {
     const opts: SearchLessonsOptions =
       typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions ?? {};
-    const limit = Math.max(1, Math.min(20, opts.limit ?? 3));
-    const stageFilter = opts.stage && VALID_LESSON_STAGES.has(opts.stage) ? opts.stage : undefined;
+    const limit = Math.max(1, Math.min(100, opts.limit ?? 3));
+    const hasExplicitStage = opts.stage !== undefined && opts.stage !== null && String(opts.stage).trim() !== '';
+    const hasExplicitStages = Array.isArray(opts.stages) && opts.stages.length > 0;
+    const stageSet = new Set<LessonStage>();
+    const invalidStages: string[] = [];
+    if (opts.stage !== undefined && opts.stage !== null) {
+      if (typeof opts.stage !== 'string') {
+        invalidStages.push(String(opts.stage));
+      } else {
+        const normalized = opts.stage.trim();
+        if (normalized !== '') {
+          if (isValidLessonStage(normalized)) {
+            stageSet.add(normalized);
+          } else {
+            invalidStages.push(normalized);
+          }
+        }
+      }
+    }
+    if (opts.stages !== undefined) {
+      if (!Array.isArray(opts.stages)) {
+        throw new RangeError(
+          `Invalid lesson stages filter: expected string array. Valid stages: ${Array.from(VALID_LESSON_STAGES).join(', ')}`,
+        );
+      }
+      for (const raw of opts.stages) {
+        const normalized = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
+        if (!normalized) {
+          invalidStages.push('(empty)');
+          continue;
+        }
+        if (isValidLessonStage(normalized)) {
+          stageSet.add(normalized);
+        } else {
+          invalidStages.push(normalized);
+        }
+      }
+    }
+    // V2-P2-03: Reject ANY invalid stage member even when mixed with valid stages (e.g. stage="bad" + stages=["audit"]).
+    if (invalidStages.length > 0 || ((hasExplicitStage || hasExplicitStages) && stageSet.size === 0)) {
+      const uniqueInvalid = Array.from(new Set(invalidStages));
+      throw new RangeError(
+        `Invalid lesson stage filter: ${uniqueInvalid.join(', ') || '(empty)'}. Valid stages: ${Array.from(VALID_LESSON_STAGES).join(', ')}`,
+      );
+    }
     const kindFilter = opts.kind === 'guideline' || opts.kind === 'pitfall' ? opts.kind : undefined;
 
     const matchesFilters = (lesson: DesignLessonRecord): boolean => {
-      if (stageFilter && !lesson.stages.includes(stageFilter)) return false;
+      if (stageSet.size > 0 && !lesson.stages.some((s) => stageSet.has(s))) return false;
       if (kindFilter && lesson.kind !== kindFilter) return false;
       return true;
     };
@@ -923,12 +1034,12 @@ export class LessonSkillStore {
     return scored.slice(0, limit);
   }
 
-  /** 安全栓 ④：记录注入/采纳统计，长期高注入零采纳自动标 stale 降权（guideline / pinned 豁免）。 */
+  /** 安全栓 ④：记录注入/采纳统计，长期高注入零采纳自动标 stale 降权（guideline / pinned 豁免）；不改写内容 updated_at。 */
   recordFeedback(lessonId: string, kind: 'injected' | 'adopted'): { stale: boolean } {
     const col = kind === 'adopted' ? 'adopted_count' : 'injected_count';
     this.db
-      .prepare(`UPDATE design_lessons SET ${col} = ${col} + 1, updated_at = ? WHERE lesson_id = ?`)
-      .run(Date.now(), lessonId);
+      .prepare(`UPDATE design_lessons SET ${col} = ${col} + 1 WHERE lesson_id = ?`)
+      .run(lessonId);
     const row = this.db
       .prepare('SELECT kind, pinned, injected_count, adopted_count, stale, file_path FROM design_lessons WHERE lesson_id = ?')
       .get(lessonId) as
@@ -1053,6 +1164,8 @@ export class LessonSkillStore {
 }
 
 let singletonLessonStore: { key: string; store: LessonSkillStore } | null = null;
+let lessonStoreLeaseCount = 0;
+
 export function getLessonSkillStore(): LessonSkillStore {
   const key = path.join(resolvePiHomeDir(), 'memory');
   if (!singletonLessonStore || singletonLessonStore.key !== key) {
@@ -1065,6 +1178,21 @@ export function getLessonSkillStore(): LessonSkillStore {
   }
   return singletonLessonStore.store;
 }
+export function acquireLessonSkillStoreLease(): () => void {
+  lessonStoreLeaseCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseLessonSkillStoreLease();
+  };
+}
+export function releaseLessonSkillStoreLease(): void {
+  lessonStoreLeaseCount = Math.max(0, lessonStoreLeaseCount - 1);
+  if (lessonStoreLeaseCount === 0) {
+    resetLessonSkillStore({ force: true });
+  }
+}
 export function reloadLessonSkillStoreIfLoaded(memoryDir?: string): void {
   if (!singletonLessonStore) return;
   if (memoryDir && path.resolve(singletonLessonStore.key) !== path.resolve(memoryDir)) return;
@@ -1074,7 +1202,16 @@ export function reloadLessonSkillStoreIfLoaded(memoryDir?: string): void {
     // ignore
   }
 }
-export function resetLessonSkillStore(): void {
+export function isLessonSkillStoreLoaded(): boolean {
+  return singletonLessonStore !== null;
+}
+export function resetLessonSkillStore(opts: { force?: boolean } = {}): void {
+  if (!opts.force && lessonStoreLeaseCount > 0) {
+    return;
+  }
+  if (opts.force) {
+    lessonStoreLeaseCount = 0;
+  }
   try {
     singletonLessonStore?.store.close();
   } catch {
