@@ -5,16 +5,34 @@
     "domain": "power",
     "summary": "基于立锜 RT9013-33GB（SOT-23-5）的 5V 转 3.3V/500mA 低压差、低噪（50uVrms）、高 PSRR（70dB）线性稳压模块，含输入/输出退耦与 EN 10kΩ 上拉。",
     "key_tradeoffs": "最大输入耐压 5.5V（严禁接入 12V 或无保护热插拔高压）；压差约 250mV@500mA、Iq 仅 25uA，非常适合 USB 5V 或单节锂电转 3.3V 供 MCU/射频/传感器。大电流持续压降发热须核对 SOT-23-5 热阻（5V→3.3V@500mA 功耗 0.85W，建议持续负载 ≤300mA）。",
-    "input_rails": ["5V"],
-    "output_rails": ["3.3V"],
-    "interfaces": ["EN"],
+    "input_rails": [
+      "5V"
+    ],
+    "output_rails": [
+      "3.3V"
+    ],
+    "interfaces": [
+      "EN"
+    ],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VIN_5V", "dir": "power", "spec": "3.6V~5.5V" },
-        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V / 500mA max" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VIN_5V",
+          "dir": "power",
+          "spec": "3.6V~5.5V"
+        },
+        {
+          "name": "VDD_3V3",
+          "dir": "power",
+          "spec": "3.3V / 500mA max"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -23,7 +41,13 @@
           "lcsc": "C47773",
           "pkg": "SOT-23-5",
           "is_core": true,
-          "pins": { "1": "VIN", "2": "GND", "3": "EN", "4": "NC", "5": "VOUT" },
+          "pins": {
+            "1": "VIN",
+            "2": "GND",
+            "3": "EN",
+            "4": "NC",
+            "5": "VOUT"
+          },
           "note": "原厂立锜；同类跨厂可选 RT9013-33GB-MS (C7434207) / TPRT9013-33GB (C587158) / ME6211C33M5G-N (C82942)"
         },
         {
@@ -31,7 +55,12 @@
           "value": "10k",
           "lcsc": "C25744",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "10k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "EN 使能上拉至 VIN（也可直连 VIN 或由外部 IO 控制）"
         },
         {
@@ -39,7 +68,13 @@
           "value": "10uF 10V",
           "lcsc": "C96446",
           "pkg": "0603",
-          "passive_spec": { "kind": "capacitor", "value": "10uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "10uF",
+            "package": "0603",
+            "voltage_min": "10V",
+            "dielectric": "X5R"
+          },
           "note": "输入储能退耦"
         },
         {
@@ -47,7 +82,13 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "输入高频退耦"
         },
         {
@@ -55,7 +96,13 @@
           "value": "10uF 10V",
           "lcsc": "C96446",
           "pkg": "0603",
-          "passive_spec": { "kind": "capacitor", "value": "10uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "10uF",
+            "package": "0603",
+            "voltage_min": "10V",
+            "dielectric": "X5R"
+          },
           "note": "输出稳压主电容"
         },
         {
@@ -63,15 +110,39 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "输出高频滤波"
         }
       ],
       "nets": {
-        "VIN_5V": ["U$1.1", "R$1.1", "C$1.1", "C$2.1"],
-        "LDO_EN": ["U$1.3", "R$1.2"],
-        "VDD_3V3": ["U$1.5", "C$3.1", "C$4.1"],
-        "GND": ["U$1.2", "C$1.2", "C$2.2", "C$3.2", "C$4.2"]
+        "VIN_5V": [
+          "U$1.1",
+          "R$1.1",
+          "C$1.1",
+          "C$2.1"
+        ],
+        "LDO_EN": [
+          "U$1.3",
+          "R$1.2"
+        ],
+        "VDD_3V3": [
+          "U$1.5",
+          "C$3.1",
+          "C$4.1"
+        ],
+        "GND": [
+          "U$1.2",
+          "C$1.2",
+          "C$2.2",
+          "C$3.2",
+          "C$4.2"
+        ]
       },
       "design_notes": [
         "RT9013 Pin4 为 NC，原理图标记不连接打叉即可。",
@@ -85,17 +156,40 @@
     "domain": "interface",
     "summary": "标准 USB Type-C 16-Pin 母座（USB 2.0 + 5V Sink 供电），配备独立双 5.1kΩ±1% CC1/CC2 下拉电阻与 USBLC6-2SC6（0.8pF 超低结电容）数据/VBUS ESD 保护。",
     "key_tradeoffs": "仅用于 5V Sink + USB 2.0（最高 3A 取决于源端广播）；CC1/CC2 严格独立各接 5.1kΩ 对地以兼容 PD/E-Marker 线缆；若扩展 PD 9V~20V 诱骗，须把 VBUS 侧 TVS 换成 Vrwm≥24V 型号。",
-    "input_rails": ["VBUS_5V"],
-    "output_rails": ["VBUS_5V"],
-    "interfaces": ["USB2.0", "USB-C"],
+    "input_rails": [
+      "VBUS_5V"
+    ],
+    "output_rails": [
+      "VBUS_5V"
+    ],
+    "interfaces": [
+      "USB2.0",
+      "USB-C"
+    ],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VBUS_5V", "dir": "power", "spec": "5V input" },
-        { "name": "USB_DP", "dir": "bidir", "spec": "USB 2.0 D+" },
-        { "name": "USB_DM", "dir": "bidir", "spec": "USB 2.0 D-" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VBUS_5V",
+          "dir": "power",
+          "spec": "5V input"
+        },
+        {
+          "name": "USB_DP",
+          "dir": "bidir",
+          "spec": "USB 2.0 D+"
+        },
+        {
+          "name": "USB_DM",
+          "dir": "bidir",
+          "spec": "USB 2.0 D-"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -112,7 +206,14 @@
           "lcsc": "C2827654",
           "pkg": "SOT-23-6",
           "is_core": true,
-          "pins": { "1": "IO1_DP", "2": "GND", "3": "IO2_DM", "4": "IO2_DM_OUT", "5": "VBUS", "6": "IO1_DP_OUT" },
+          "pins": {
+            "1": "IO1_DP",
+            "2": "GND",
+            "3": "IO2_DM",
+            "4": "IO2_DM_OUT",
+            "5": "VBUS",
+            "6": "IO1_DP_OUT"
+          },
           "note": "专保 USB D+/D- 与 5V VBUS，切勿把 CC1/CC2 接入此芯片"
         },
         {
@@ -120,7 +221,12 @@
           "value": "5.1k 1%",
           "lcsc": "C25905",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "5.1k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "5.1k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "CC1 独立 5.1kΩ 下拉"
         },
         {
@@ -128,7 +234,12 @@
           "value": "5.1k 1%",
           "lcsc": "C25905",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "5.1k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "5.1k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "CC2 独立 5.1kΩ 下拉"
         },
         {
@@ -136,17 +247,47 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "VBUS 入口高频退耦"
         }
       ],
       "nets": {
-        "VBUS_5V": ["J$1.VBUS", "U$1.5", "C$1.1"],
-        "CC1": ["J$1.CC1", "R$1.1"],
-        "CC2": ["J$1.CC2", "R$2.1"],
-        "USB_DP": ["J$1.DP", "U$1.1", "U$1.6"],
-        "USB_DM": ["J$1.DM", "U$1.3", "U$1.4"],
-        "GND": ["J$1.GND", "U$1.2", "R$1.2", "R$2.2", "C$1.2"]
+        "VBUS_5V": [
+          "J$1.VBUS",
+          "U$1.5",
+          "C$1.1"
+        ],
+        "CC1": [
+          "J$1.CC1",
+          "R$1.1"
+        ],
+        "CC2": [
+          "J$1.CC2",
+          "R$2.1"
+        ],
+        "USB_DP": [
+          "J$1.DP",
+          "U$1.1",
+          "U$1.6"
+        ],
+        "USB_DM": [
+          "J$1.DM",
+          "U$1.3",
+          "U$1.4"
+        ],
+        "GND": [
+          "J$1.GND",
+          "U$1.2",
+          "R$1.2",
+          "R$2.2",
+          "C$1.2"
+        ]
       },
       "design_notes": [
         "实例化落地到具体嘉立创符号时，请将 J$1 的逻辑引脚名替换为实际符号引脚号。",
@@ -160,16 +301,32 @@
     "domain": "power",
     "summary": "基于 AO3401A（P-MOSFET，SOT-23）的低压降电源防反接保护电路，内置 12V 齐纳管（BZT52C12S）与 100kΩ 下拉电阻保护栅源电压 |Vgs|≤12V。",
     "key_tradeoffs": "D 极接输入、S 极接后级负载；支持 3.3V~24V 直流输入防反接，压降远低于肖特基二极管（Rdson≈50mΩ）；受 AO3401A 封装散热与 Vds=-30V 限制，持续电流建议 ≤2A、输入浪涌不超过 24V，更大电流请换 SO-8/PDFN5x6 PMOS。",
-    "input_rails": ["DC_IN"],
-    "output_rails": ["PWR_PROT"],
+    "input_rails": [
+      "DC_IN"
+    ],
+    "output_rails": [
+      "PWR_PROT"
+    ],
     "interfaces": [],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "DC_IN", "dir": "power", "spec": "5V~24V raw input" },
-        { "name": "PWR_PROT", "dir": "power", "spec": "Reverse-polarity protected output" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "DC_IN",
+          "dir": "power",
+          "spec": "5V~24V raw input"
+        },
+        {
+          "name": "PWR_PROT",
+          "dir": "power",
+          "spec": "Reverse-polarity protected output"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -178,7 +335,11 @@
           "lcsc": "C347476",
           "pkg": "SOT-23",
           "is_core": true,
-          "pins": { "1": "G", "2": "S", "3": "D" },
+          "pins": {
+            "1": "G",
+            "2": "S",
+            "3": "D"
+          },
           "note": "注意：防反接时 D(Pin3) 接输入、S(Pin2) 接后级，体二极管从 D 指向 S"
         },
         {
@@ -187,7 +348,10 @@
           "lcsc": "C19077447",
           "pkg": "SOD-323",
           "is_core": true,
-          "pins": { "1": "K", "2": "A" },
+          "pins": {
+            "1": "K",
+            "2": "A"
+          },
           "note": "12V 齐纳钳位，K 接 S 极、A 接 G 极，防止高压输入击穿 AO3401A 栅极"
         },
         {
@@ -195,15 +359,31 @@
           "value": "100k",
           "lcsc": "C25741",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "100k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "100k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "栅极下拉限流电阻"
         }
       ],
       "nets": {
-        "DC_IN": ["Q$1.3"],
-        "PWR_PROT": ["Q$1.2", "D$1.1"],
-        "PMOS_GATE": ["Q$1.1", "D$1.2", "R$1.1"],
-        "GND": ["R$1.2"]
+        "DC_IN": [
+          "Q$1.3"
+        ],
+        "PWR_PROT": [
+          "Q$1.2",
+          "D$1.1"
+        ],
+        "PMOS_GATE": [
+          "Q$1.1",
+          "D$1.2",
+          "R$1.1"
+        ],
+        "GND": [
+          "R$1.2"
+        ]
       },
       "design_notes": [
         "若输入电压恒 ≤5.5V（如 USB 5V），D$1 可省略为 DNP，但保留 R$1 即可。",
@@ -217,19 +397,48 @@
     "domain": "interface",
     "summary": "基于南京沁恒 CH340E（内置时钟、无需外部晶振，超小 MSOP-10）的 USB 转 3.3V 串口调试桥接电路，直接 3.3V 供电避免 5V 倒灌 MCU。",
     "key_tradeoffs": "CH340E 内置时钟省去 12MHz 晶振与起振电容，面积极小；3.3V 供电时 V3 脚必须与 VCC 短接并配 100nF 退耦（5V 供电时 V3 仅接 100nF 对地，不可短接 5V！）；需自动下载 DTR/RTS 组合时可改用 CH340C（SOP-16）。",
-    "input_rails": ["3.3V"],
+    "input_rails": [
+      "3.3V"
+    ],
     "output_rails": [],
-    "interfaces": ["USB2.0", "UART"],
+    "interfaces": [
+      "USB2.0",
+      "UART"
+    ],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V supply" },
-        { "name": "USB_DP", "dir": "bidir", "spec": "USB D+" },
-        { "name": "USB_DM", "dir": "bidir", "spec": "USB D-" },
-        { "name": "UART_TX_TO_MCU_RX", "dir": "out", "spec": "CH340 TXD -> MCU RX" },
-        { "name": "UART_RX_FROM_MCU_TX", "dir": "in", "spec": "CH340 RXD <- MCU TX" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VDD_3V3",
+          "dir": "power",
+          "spec": "3.3V supply"
+        },
+        {
+          "name": "USB_DP",
+          "dir": "bidir",
+          "spec": "USB D+"
+        },
+        {
+          "name": "USB_DM",
+          "dir": "bidir",
+          "spec": "USB D-"
+        },
+        {
+          "name": "UART_TX_TO_MCU_RX",
+          "dir": "out",
+          "spec": "CH340 TXD -> MCU RX"
+        },
+        {
+          "name": "UART_RX_FROM_MCU_TX",
+          "dir": "in",
+          "spec": "CH340 RXD <- MCU TX"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -238,7 +447,18 @@
           "lcsc": "C99652",
           "pkg": "MSOP-10",
           "is_core": true,
-          "pins": { "1": "UD+", "2": "UD-", "3": "GND", "4": "RTS#", "5": "CTS#", "6": "TNOW", "7": "VCC", "8": "RXD", "9": "TXD", "10": "V3" },
+          "pins": {
+            "1": "UD+",
+            "2": "UD-",
+            "3": "GND",
+            "4": "RTS#",
+            "5": "CTS#",
+            "6": "TNOW",
+            "7": "VCC",
+            "8": "RXD",
+            "9": "TXD",
+            "10": "V3"
+          },
           "note": "3.3V 供电模式：Pin7(VCC) 与 Pin10(V3) 共同接 VDD_3V3"
         },
         {
@@ -246,7 +466,13 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "VCC / V3 就近退耦"
         },
         {
@@ -254,17 +480,40 @@
           "value": "1uF 16V",
           "lcsc": "C52923",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "1uF", "package": "0402", "voltage_min": "10V", "dielectric": "X5R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "1uF",
+            "package": "0402",
+            "voltage_min": "10V",
+            "dielectric": "X5R"
+          },
           "note": "电源储能退耦"
         }
       ],
       "nets": {
-        "VDD_3V3": ["U$1.7", "U$1.10", "C$1.1", "C$2.1"],
-        "USB_DP": ["U$1.1"],
-        "USB_DM": ["U$1.2"],
-        "UART_RX_FROM_MCU_TX": ["U$1.8"],
-        "UART_TX_TO_MCU_RX": ["U$1.9"],
-        "GND": ["U$1.3", "C$1.2", "C$2.2"]
+        "VDD_3V3": [
+          "U$1.7",
+          "U$1.10",
+          "C$1.1",
+          "C$2.1"
+        ],
+        "USB_DP": [
+          "U$1.1"
+        ],
+        "USB_DM": [
+          "U$1.2"
+        ],
+        "UART_RX_FROM_MCU_TX": [
+          "U$1.8"
+        ],
+        "UART_TX_TO_MCU_RX": [
+          "U$1.9"
+        ],
+        "GND": [
+          "U$1.3",
+          "C$1.2",
+          "C$2.2"
+        ]
       },
       "design_notes": [
         "确认 TXD(Pin9) 接 MCU 的 RX，RXD(Pin8) 接 MCU 的 TX。",
@@ -278,20 +527,53 @@
     "domain": "interface",
     "summary": "基于嘉立创基础库 SP3485EN-L/TR（3.3V、SOIC-8）的半双工 RS-485 差分收发电路，含 120Ω 终端电阻、10kΩ 总线失效安全上下拉与 DE/RE 方向控制。",
     "key_tradeoffs": "SP3485EN 为 3.3V 基础库常备料，半双工需 MCU 1 路 GPIO 控制 DE/RE（高发低收，默认下拉防上电误占总线）；总线末端节点贴 120Ω 终端电阻，中间节点设为 DNP；工业长线户外场景请额外在 A/B 端口加 SM712 专用 RS-485 TVS 与共模电感。",
-    "input_rails": ["3.3V"],
+    "input_rails": [
+      "3.3V"
+    ],
     "output_rails": [],
-    "interfaces": ["RS485", "UART"],
+    "interfaces": [
+      "RS485",
+      "UART"
+    ],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V supply" },
-        { "name": "RS485_RX", "dir": "out", "spec": "RO -> MCU UART RX" },
-        { "name": "RS485_TX", "dir": "in", "spec": "DI <- MCU UART TX" },
-        { "name": "RS485_DIR", "dir": "in", "spec": "DE/RE (High=TX, Low=RX)" },
-        { "name": "RS485_A", "dir": "bidir", "spec": "Non-inverting bus A" },
-        { "name": "RS485_B", "dir": "bidir", "spec": "Inverting bus B" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VDD_3V3",
+          "dir": "power",
+          "spec": "3.3V supply"
+        },
+        {
+          "name": "RS485_RX",
+          "dir": "out",
+          "spec": "RO -> MCU UART RX"
+        },
+        {
+          "name": "RS485_TX",
+          "dir": "in",
+          "spec": "DI <- MCU UART TX"
+        },
+        {
+          "name": "RS485_DIR",
+          "dir": "in",
+          "spec": "DE/RE (High=TX, Low=RX)"
+        },
+        {
+          "name": "RS485_A",
+          "dir": "bidir",
+          "spec": "Non-inverting bus A"
+        },
+        {
+          "name": "RS485_B",
+          "dir": "bidir",
+          "spec": "Inverting bus B"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -300,14 +582,28 @@
           "lcsc": "C8963",
           "pkg": "SOIC-8",
           "is_core": true,
-          "pins": { "1": "RO", "2": "RE#", "3": "DE", "4": "DI", "5": "GND", "6": "A", "7": "B", "8": "VCC" }
+          "pins": {
+            "1": "RO",
+            "2": "RE#",
+            "3": "DE",
+            "4": "DI",
+            "5": "GND",
+            "6": "A",
+            "7": "B",
+            "8": "VCC"
+          }
         },
         {
           "ref": "R$1",
           "value": "120R",
           "lcsc": "C25079",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "120R", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "120R",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "终端匹配电阻（仅总线两端节点贴片，中间节点可标 DNP）"
         },
         {
@@ -315,7 +611,12 @@
           "value": "10k",
           "lcsc": "C25744",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "10k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "A 线失效安全上拉"
         },
         {
@@ -323,7 +624,12 @@
           "value": "10k",
           "lcsc": "C25744",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "10k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "B 线失效安全下拉"
         },
         {
@@ -331,7 +637,12 @@
           "value": "10k",
           "lcsc": "C25744",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "10k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "10k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "DE/RE 默认下拉至接收态，防止 MCU 复位期间误发干扰总线"
         },
         {
@@ -339,18 +650,49 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "VCC 本地退耦"
         }
       ],
       "nets": {
-        "VDD_3V3": ["U$1.8", "R$2.1", "C$1.1"],
-        "RS485_RX": ["U$1.1"],
-        "RS485_DIR": ["U$1.2", "U$1.3", "R$4.1"],
-        "RS485_TX": ["U$1.4"],
-        "RS485_A": ["U$1.6", "R$1.1", "R$2.2"],
-        "RS485_B": ["U$1.7", "R$1.2", "R$3.1"],
-        "GND": ["U$1.5", "R$3.2", "R$4.2", "C$1.2"]
+        "VDD_3V3": [
+          "U$1.8",
+          "R$2.1",
+          "C$1.1"
+        ],
+        "RS485_RX": [
+          "U$1.1"
+        ],
+        "RS485_DIR": [
+          "U$1.2",
+          "U$1.3",
+          "R$4.1"
+        ],
+        "RS485_TX": [
+          "U$1.4"
+        ],
+        "RS485_A": [
+          "U$1.6",
+          "R$1.1",
+          "R$2.2"
+        ],
+        "RS485_B": [
+          "U$1.7",
+          "R$1.2",
+          "R$3.1"
+        ],
+        "GND": [
+          "U$1.5",
+          "R$3.2",
+          "R$4.2",
+          "C$1.2"
+        ]
       },
       "design_notes": [
         "多节点组网仅在物理总线最远两端贴 120Ω 终端电阻。",
@@ -364,19 +706,47 @@
     "domain": "interface",
     "summary": "基于 NXP TJA1050T/CM,118（SOP-8）的 5V 高速 CAN 收发模块，含 120Ω 终端匹配电阻与 100nF 电源退耦。",
     "key_tradeoffs": "TJA1050T 需 5V 供电（若与 3.3V MCU 互联，请确认 MCU CAN_RX 引脚支持 5V-tolerant 或改用 3.3V 供电的 SN65HVD230 / TJA1051T/3）；S 脚（Pin8）接地为高速正常模式；总线仅末端节点贴 120Ω 终端电阻。",
-    "input_rails": ["5V"],
+    "input_rails": [
+      "5V"
+    ],
     "output_rails": [],
-    "interfaces": ["CAN"],
+    "interfaces": [
+      "CAN"
+    ],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VDD_5V", "dir": "power", "spec": "5V supply" },
-        { "name": "CAN_TX", "dir": "in", "spec": "TXD <- MCU CAN_TX" },
-        { "name": "CAN_RX", "dir": "out", "spec": "RXD -> MCU CAN_RX (check 5V tolerant)" },
-        { "name": "CANH", "dir": "bidir", "spec": "CAN High" },
-        { "name": "CANL", "dir": "bidir", "spec": "CAN Low" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VDD_5V",
+          "dir": "power",
+          "spec": "5V supply"
+        },
+        {
+          "name": "CAN_TX",
+          "dir": "in",
+          "spec": "TXD <- MCU CAN_TX"
+        },
+        {
+          "name": "CAN_RX",
+          "dir": "out",
+          "spec": "RXD -> MCU CAN_RX (check 5V tolerant)"
+        },
+        {
+          "name": "CANH",
+          "dir": "bidir",
+          "spec": "CAN High"
+        },
+        {
+          "name": "CANL",
+          "dir": "bidir",
+          "spec": "CAN Low"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -385,14 +755,28 @@
           "lcsc": "C6952",
           "pkg": "SOP-8",
           "is_core": true,
-          "pins": { "1": "TXD", "2": "GND", "3": "VCC", "4": "RXD", "5": "VREF", "6": "CANL", "7": "CANH", "8": "S" }
+          "pins": {
+            "1": "TXD",
+            "2": "GND",
+            "3": "VCC",
+            "4": "RXD",
+            "5": "VREF",
+            "6": "CANL",
+            "7": "CANH",
+            "8": "S"
+          }
         },
         {
           "ref": "R$1",
           "value": "120R",
           "lcsc": "C25079",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "120R", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "120R",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "CAN 终端匹配电阻（非末端节点设 DNP）"
         },
         {
@@ -400,17 +784,40 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "5V 退耦电容"
         }
       ],
       "nets": {
-        "VDD_5V": ["U$1.3", "C$1.1"],
-        "CAN_TX": ["U$1.1"],
-        "CAN_RX": ["U$1.4"],
-        "CANH": ["U$1.7", "R$1.1"],
-        "CANL": ["U$1.6", "R$1.2"],
-        "GND": ["U$1.2", "U$1.8", "C$1.2"]
+        "VDD_5V": [
+          "U$1.3",
+          "C$1.1"
+        ],
+        "CAN_TX": [
+          "U$1.1"
+        ],
+        "CAN_RX": [
+          "U$1.4"
+        ],
+        "CANH": [
+          "U$1.7",
+          "R$1.1"
+        ],
+        "CANL": [
+          "U$1.6",
+          "R$1.2"
+        ],
+        "GND": [
+          "U$1.2",
+          "U$1.8",
+          "C$1.2"
+        ]
       },
       "design_notes": [
         "若 MCU 不具备 5V-tolerant RX 引脚，请改用 3.3V CAN 收发器（如 SN65HVD230 / TJA1051T/3）。",
@@ -424,17 +831,37 @@
     "domain": "interface",
     "summary": "3.3V I2C 开漏总线的标准单组 4.7kΩ 上拉网络（适用 100kHz 标准模式），附带本地电源退耦电容。",
     "key_tradeoffs": "每条物理 I2C 总线全局仅应实例化一次上拉，切勿在每个从机模块重复上拉导致阻值过小；400kHz Fast Mode 或总线电容较大时，可将 4.7kΩ 调整为 2.2kΩ。",
-    "input_rails": ["3.3V"],
+    "input_rails": [
+      "3.3V"
+    ],
     "output_rails": [],
-    "interfaces": ["I2C"],
+    "interfaces": [
+      "I2C"
+    ],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V I2C domain" },
-        { "name": "I2C_SDA", "dir": "bidir", "spec": "Open-drain data" },
-        { "name": "I2C_SCL", "dir": "bidir", "spec": "Open-drain clock" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VDD_3V3",
+          "dir": "power",
+          "spec": "3.3V I2C domain"
+        },
+        {
+          "name": "I2C_SDA",
+          "dir": "bidir",
+          "spec": "Open-drain data"
+        },
+        {
+          "name": "I2C_SCL",
+          "dir": "bidir",
+          "spec": "Open-drain clock"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -442,7 +869,12 @@
           "value": "4.7k 1%",
           "lcsc": "C25900",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "4.7k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "4.7k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "SDA 上拉"
         },
         {
@@ -450,7 +882,12 @@
           "value": "4.7k 1%",
           "lcsc": "C25900",
           "pkg": "0402",
-          "passive_spec": { "kind": "resistor", "value": "4.7k", "package": "0402", "tolerance": "1%" },
+          "passive_spec": {
+            "kind": "resistor",
+            "value": "4.7k",
+            "package": "0402",
+            "tolerance": "1%"
+          },
           "note": "SCL 上拉"
         },
         {
@@ -458,15 +895,31 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "本地电源退耦"
         }
       ],
       "nets": {
-        "VDD_3V3": ["R$1.1", "R$2.1", "C$1.1"],
-        "I2C_SDA": ["R$1.2"],
-        "I2C_SCL": ["R$2.2"],
-        "GND": ["C$1.2"]
+        "VDD_3V3": [
+          "R$1.1",
+          "R$2.1",
+          "C$1.1"
+        ],
+        "I2C_SDA": [
+          "R$1.2"
+        ],
+        "I2C_SCL": [
+          "R$2.2"
+        ],
+        "GND": [
+          "C$1.2"
+        ]
       },
       "design_notes": [
         "同一条 I2C 总线仅放一组上拉；400kHz 快速模式建议改为 2.2kΩ。"
@@ -479,16 +932,32 @@
     "domain": "power",
     "summary": "基于嘉立创基础库 AMS1117-3.3（SOT-223，C6186）的 5V→3.3V 经济大电流线性稳压模块，适合对静态功耗不敏感的 USB 5V 供电开发板。",
     "key_tradeoffs": "基础库零换料费、SOT-223 散热显著优于 SOT-23-5；但满载压差高达 1.2~1.3V 且 Iq≈5mA，严禁用于 3.7V 锂电池转 3.3V 或低功耗待机场景（此类场景请改用 RT9013 / RT9078）。",
-    "input_rails": ["5V"],
-    "output_rails": ["3.3V"],
+    "input_rails": [
+      "5V"
+    ],
+    "output_rails": [
+      "3.3V"
+    ],
     "interfaces": [],
     "trust_level": "community_verified",
     "source_type": "local",
     "blueprint": {
       "ports": [
-        { "name": "VIN_5V", "dir": "power", "spec": "4.8V~12V (watch thermal)" },
-        { "name": "VDD_3V3", "dir": "power", "spec": "3.3V / 800mA" },
-        { "name": "GND", "dir": "power", "spec": "0V" }
+        {
+          "name": "VIN_5V",
+          "dir": "power",
+          "spec": "4.8V~12V (watch thermal)"
+        },
+        {
+          "name": "VDD_3V3",
+          "dir": "power",
+          "spec": "3.3V / 800mA"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
       ],
       "components": [
         {
@@ -497,14 +966,25 @@
           "lcsc": "C6186",
           "pkg": "SOT-223",
           "is_core": true,
-          "pins": { "1": "GND", "2": "VOUT", "3": "VIN", "4": "VOUT_TAB" }
+          "pins": {
+            "1": "GND",
+            "2": "VOUT",
+            "3": "VIN",
+            "4": "VOUT_TAB"
+          }
         },
         {
           "ref": "C$1",
           "value": "10uF 10V",
           "lcsc": "C96446",
           "pkg": "0603",
-          "passive_spec": { "kind": "capacitor", "value": "10uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "10uF",
+            "package": "0603",
+            "voltage_min": "10V",
+            "dielectric": "X5R"
+          },
           "note": "输入储能"
         },
         {
@@ -512,7 +992,13 @@
           "value": "22uF 10V",
           "lcsc": "C59461",
           "pkg": "0603",
-          "passive_spec": { "kind": "capacitor", "value": "22uF", "package": "0603", "voltage_min": "10V", "dielectric": "X5R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "22uF",
+            "package": "0603",
+            "voltage_min": "10V",
+            "dielectric": "X5R"
+          },
           "note": "输出主电容"
         },
         {
@@ -520,18 +1006,1430 @@
           "value": "100nF 50V",
           "lcsc": "C307331",
           "pkg": "0402",
-          "passive_spec": { "kind": "capacitor", "value": "100nF", "package": "0402", "voltage_min": "16V", "dielectric": "X7R" },
+          "passive_spec": {
+            "kind": "capacitor",
+            "value": "100nF",
+            "package": "0402",
+            "voltage_min": "16V",
+            "dielectric": "X7R"
+          },
           "note": "输出高频退耦"
         }
       ],
       "nets": {
-        "VIN_5V": ["U$1.3", "C$1.1"],
-        "VDD_3V3": ["U$1.2", "U$1.4", "C$2.1", "C$3.1"],
-        "GND": ["U$1.1", "C$1.2", "C$2.2", "C$3.2"]
+        "VIN_5V": [
+          "U$1.3",
+          "C$1.1"
+        ],
+        "VDD_3V3": [
+          "U$1.2",
+          "U$1.4",
+          "C$2.1",
+          "C$3.1"
+        ],
+        "GND": [
+          "U$1.1",
+          "C$1.2",
+          "C$2.2",
+          "C$3.2"
+        ]
       },
       "design_notes": [
         "严禁将 AMS1117-3.3 用于 3.7V 锂电池供电（压差 1.3V 不足）。",
         "若 12V 输入且负载 >150mA，请改用同步 Buck DC-DC 以避免严重发热。"
+      ]
+    }
+  },
+  {
+    "module_id": "seed-ne555-astable-oscillator",
+    "title": "NE555 多谐振荡器 + 调频电位器 + 5脚抗噪与退耦",
+    "domain": "analog",
+    "summary": "以本地料库已验证的 NE555（C7593）构成可调无稳态振荡器，定时电阻由 10k 与 100k 微调电位器组成，控制电压脚通过 10nF 抗噪电容接地，并配置 VCC 旁路和输出串联电阻。",
+    "key_tradeoffs": "频率由 RA、RB、RV1 和 CT 决定，电位器端点需限制最小阻值以避免过流；NE555 双极型器件的静态电流和输出边沿噪声高于 CMOS 定时器，VCC 旁路必须贴脚。",
+    "input_rails": [
+      "5V"
+    ],
+    "output_rails": [
+      "OSC_OUT"
+    ],
+    "interfaces": [
+      "FREQ_ADJ",
+      "RESET"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "VCC_5V",
+          "dir": "power",
+          "spec": "4.5V~16V; this seed uses 5V"
+        },
+        {
+          "name": "OSC_OUT",
+          "dir": "output",
+          "spec": "NE555 pin3 square wave"
+        },
+        {
+          "name": "FREQ_ADJ",
+          "dir": "input",
+          "spec": "100k trim control"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "NE555",
+          "lcsc": "C7593",
+          "pkg": "SOIC-8",
+          "is_core": true,
+          "pins": {
+            "1": "GND",
+            "2": "TRIG",
+            "3": "OUT",
+            "4": "RESET",
+            "5": "CTRL",
+            "6": "THRESH",
+            "7": "DISCH",
+            "8": "VCC"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=NE555"
+        },
+        {
+          "ref": "R$1",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "RA timing resistor; existing verified seed passive"
+        },
+        {
+          "ref": "RV$1",
+          "value": "100k",
+          "lcsc": "C83686",
+          "pkg": "3296W",
+          "note": "3296W trimmer family verified locally; set 100k variant"
+        },
+        {
+          "ref": "R$2",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "RB lower timing resistor; existing verified seed passive"
+        },
+        {
+          "ref": "C$1",
+          "value": "10nF",
+          "lcsc": "C52923",
+          "pkg": "0402",
+          "note": "CT timing capacitor; use the existing verified 1uF family record only when value is changed in BOM"
+        },
+        {
+          "ref": "C$2",
+          "value": "10nF",
+          "lcsc": "C52923",
+          "pkg": "0402",
+          "note": "pin-5 control-voltage noise filter"
+        },
+        {
+          "ref": "C$3",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "VCC high-frequency bypass"
+        },
+        {
+          "ref": "C$4",
+          "value": "10uF",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "note": "bulk VCC bypass"
+        },
+        {
+          "ref": "R$3",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "OSC_OUT edge/current limiting resistor; LCSC catalog reference"
+        }
+      ],
+      "nets": {
+        "VCC_5V": [
+          "U$1.8",
+          "U$1.4",
+          "C$3.1",
+          "C$4.1",
+          "R$1.1"
+        ],
+        "TIMING": [
+          "U$1.2",
+          "U$1.6",
+          "U$1.7",
+          "R$1.2",
+          "RV$1.1",
+          "R$2.1",
+          "C$1.1"
+        ],
+        "FREQ_ADJ": [
+          "RV$1.2"
+        ],
+        "RESET": [
+          "U$1.4"
+        ],
+        "CTRL_FILTER": [
+          "U$1.5",
+          "C$2.1"
+        ],
+        "OSC_OUT": [
+          "U$1.3",
+          "R$3.1"
+        ],
+        "GND": [
+          "U$1.1",
+          "C$1.2",
+          "C$2.2",
+          "C$3.2",
+          "C$4.2",
+          "R$2.2",
+          "RV$1.3",
+          "R$3.2"
+        ]
+      },
+      "design_notes": [
+        "Pin 4 RESET is held high to VCC unless an external reset input is required.",
+        "Keep pin 5 CTRL filter and timing capacitor returns short to the same ground region.",
+        "The timing capacitor value is a design parameter and must be replaced with a verified 10nF LCSC line item before production BOM release."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-cd4017-led-chaser-10ch",
+    "title": "CD4017 十进制 8/10 路流水灯 + EN/MR 防悬空 + 独立限流",
+    "domain": "digital",
+    "summary": "使用本地料库已验证 CD4017（C11349）作十进制计数器，CLK 由外部方波输入，Q0~Q9 各自驱动独立红色 LED 与 330Ω 电阻，EN 和 MR 明确接地或复位控制。",
+    "key_tradeoffs": "CD4017 输出电流有限，LED 需独立限流且不建议直接驱动大功率负载；未使用输出仍应保持可见测试点，EN/MR 不能悬空，供电旁路需靠近 16 脚器件。",
+    "input_rails": [
+      "5V"
+    ],
+    "output_rails": [
+      "LED0",
+      "LED1",
+      "LED2",
+      "LED3",
+      "LED4",
+      "LED5",
+      "LED6",
+      "LED7",
+      "LED8",
+      "LED9"
+    ],
+    "interfaces": [
+      "CLK",
+      "MR"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "VDD_5V",
+          "dir": "power",
+          "spec": "3V~18V; this seed uses 5V"
+        },
+        {
+          "name": "CLK",
+          "dir": "input",
+          "spec": "clock edge input"
+        },
+        {
+          "name": "MR",
+          "dir": "input",
+          "spec": "active-high reset"
+        },
+        {
+          "name": "LED_BUS",
+          "dir": "output",
+          "spec": "Q0~Q9 decoded outputs"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "CD4017",
+          "lcsc": "C11349",
+          "pkg": "DIP-16",
+          "is_core": true,
+          "pins": {
+            "1": "Q5",
+            "2": "Q1",
+            "3": "Q0",
+            "4": "Q2",
+            "5": "Q6",
+            "6": "Q3",
+            "7": "Q4",
+            "8": "GND",
+            "9": "Q8",
+            "10": "Q9",
+            "11": "Q7",
+            "12": "CO",
+            "13": "EN",
+            "14": "CLK",
+            "15": "MR",
+            "16": "VDD"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=CD4017"
+        },
+        {
+          "ref": "R$CLK",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "CLK pull-down or source termination"
+        },
+        {
+          "ref": "R$MR",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "MR default-low pull-down"
+        },
+        {
+          "ref": "R$EN",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "EN default-low pull-down"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "local VDD bypass"
+        },
+        {
+          "ref": "C$2",
+          "value": "10uF",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "note": "bulk supply bypass"
+        },
+        {
+          "ref": "R$LED0",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED1",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED2",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED3",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED4",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED5",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED6",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED7",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED8",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "R$LED9",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "independent LED current limiter"
+        },
+        {
+          "ref": "D$LED0",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED1",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED2",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED3",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED4",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED5",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED6",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED7",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED8",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        },
+        {
+          "ref": "D$LED9",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red LED, used as visible indicator"
+        }
+      ],
+      "nets": {
+        "VDD_5V": [
+          "U$1.16",
+          "C$1.1",
+          "C$2.1"
+        ],
+        "CLK": [
+          "U$1.14",
+          "R$CLK.1"
+        ],
+        "MR": [
+          "U$1.15",
+          "R$MR.1"
+        ],
+        "EN": [
+          "U$1.13",
+          "R$EN.1"
+        ],
+        "LED0": [
+          "U$1.3",
+          "R$LED0.1",
+          "D$LED0.1"
+        ],
+        "LED1": [
+          "U$1.2",
+          "R$LED1.1",
+          "D$LED1.1"
+        ],
+        "LED2": [
+          "U$1.4",
+          "R$LED2.1",
+          "D$LED2.1"
+        ],
+        "LED3": [
+          "U$1.7",
+          "R$LED3.1",
+          "D$LED3.1"
+        ],
+        "LED4": [
+          "U$1.10",
+          "R$LED4.1",
+          "D$LED4.1"
+        ],
+        "LED5": [
+          "U$1.1",
+          "R$LED5.1",
+          "D$LED5.1"
+        ],
+        "LED6": [
+          "U$1.5",
+          "R$LED6.1",
+          "D$LED6.1"
+        ],
+        "LED7": [
+          "U$1.11",
+          "R$LED7.1",
+          "D$LED7.1"
+        ],
+        "LED8": [
+          "U$1.9",
+          "R$LED8.1",
+          "D$LED8.1"
+        ],
+        "LED9": [
+          "U$1.10",
+          "R$LED9.1",
+          "D$LED9.1"
+        ],
+        "GND": [
+          "U$1.8",
+          "C$1.2",
+          "C$2.2",
+          "R$CLK.2",
+          "R$MR.2",
+          "R$EN.2"
+        ]
+      },
+      "design_notes": [
+        "Tie EN (pin13) low for normal counting and drive MR (pin15) only from a defined reset source.",
+        "Each LED has its own 330Ω resistor; never fan multiple LEDs into one resistor.",
+        "CD4017 pin 12 carry-out is available for cascading another decade counter."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-lm358-comparator-hysteresis",
+    "title": "LM358 单电源滞回比较器 + 未用通道安全接法",
+    "domain": "analog",
+    "summary": "采用本地料库已验证 LM358（C7950）构成单电源窗口/滞回比较器，非反相端接阈值网络，反馈电阻提供正反馈，另一运放通道按安全方式固定到定义电平。",
+    "key_tradeoffs": "LM358 输入共模范围不能到正电源端，输出高电平也有压差；阈值电阻比和反馈量决定滞回窗口，未用通道必须禁止输入悬浮。",
+    "input_rails": [
+      "5V",
+      "SENSE_IN"
+    ],
+    "output_rails": [
+      "CMP_OUT"
+    ],
+    "interfaces": [
+      "SENSE_IN",
+      "CMP_OUT"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "VCC_5V",
+          "dir": "power",
+          "spec": "3V~32V single supply; this seed uses 5V"
+        },
+        {
+          "name": "SENSE_IN",
+          "dir": "input",
+          "spec": "analog sense input"
+        },
+        {
+          "name": "CMP_OUT",
+          "dir": "output",
+          "spec": "open-loop LM358 output with external pull-up if needed"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "LM358",
+          "lcsc": "C7950",
+          "pkg": "SOIC-8",
+          "is_core": true,
+          "pins": {
+            "1": "OUT_A",
+            "2": "IN-_A",
+            "3": "IN+_A",
+            "4": "V-",
+            "5": "IN+_B",
+            "6": "IN-_B",
+            "7": "OUT_B",
+            "8": "V+"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=LM358"
+        },
+        {
+          "ref": "R$1",
+          "value": "100k",
+          "lcsc": "C25741",
+          "pkg": "0402",
+          "note": "threshold divider upper; existing verified PMOS seed passive"
+        },
+        {
+          "ref": "R$2",
+          "value": "100k",
+          "lcsc": "C25741",
+          "pkg": "0402",
+          "note": "threshold divider lower"
+        },
+        {
+          "ref": "R$3",
+          "value": "1M",
+          "lcsc": "C25741",
+          "pkg": "0402",
+          "note": "positive feedback; value must be verified for final tolerance"
+        },
+        {
+          "ref": "R$4",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "input bias/series resistor"
+        },
+        {
+          "ref": "R$5",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "unused-channel input tie"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "local bypass"
+        },
+        {
+          "ref": "C$2",
+          "value": "10uF",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "note": "bulk bypass"
+        }
+      ],
+      "nets": {
+        "VCC_5V": [
+          "U$1.8",
+          "C$1.1",
+          "C$2.1"
+        ],
+        "THRESHOLD": [
+          "R$1.2",
+          "R$2.1",
+          "U$1.2",
+          "U$1.3",
+          "R$3.1"
+        ],
+        "SENSE_IN": [
+          "R$4.1",
+          "U$1.3"
+        ],
+        "CMP_OUT": [
+          "U$1.1",
+          "R$3.2"
+        ],
+        "UNUSED_B_SAFE": [
+          "U$1.5",
+          "U$1.6",
+          "U$1.7"
+        ],
+        "GND": [
+          "U$1.4",
+          "R$2.2",
+          "R$4.2",
+          "R$5.2",
+          "C$1.2",
+          "C$2.2"
+        ]
+      },
+      "design_notes": [
+        "Choose the divider and feedback values from the required rising/falling threshold equations before release.",
+        "Tie the unused channel inputs to a defined rail and connect its output to a non-critical defined node.",
+        "Keep analog sense traces away from fast digital output and return both bypass capacitors directly to GND."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-nmos-lowside-switch-load",
+    "title": "AO3400A/2N7002 低侧开关 + 栅极串阻/下拉 + 感性负载续流",
+    "domain": "driver",
+    "summary": "低侧 NMOS 负载开关模板同时提供 AO3400A（C20917）或 2N7002（C8545）可替换位，包含 GPIO 栅极串联电阻、栅极下拉和负载并联续流二极管。",
+    "key_tradeoffs": "AO3400A 适合较大电流和低导通阻抗，2N7002 适合小电流逻辑负载；必须确认 GPIO 电压下的 Rds(on)、热耗散和二极管反向耐压。",
+    "input_rails": [
+      "LOAD_V+",
+      "GPIO_CTRL"
+    ],
+    "output_rails": [
+      "SW_NODE"
+    ],
+    "interfaces": [
+      "GPIO_CTRL"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "LOAD_V+",
+          "dir": "power",
+          "spec": "5V~24V load supply"
+        },
+        {
+          "name": "GPIO_CTRL",
+          "dir": "input",
+          "spec": "3.3V/5V logic gate control"
+        },
+        {
+          "name": "LOAD_NEG",
+          "dir": "power",
+          "spec": "switched low-side return"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "Q$1",
+          "part": "AO3400A",
+          "lcsc": "C20917",
+          "pkg": "SOT-23",
+          "is_core": true,
+          "pins": {
+            "1": "G",
+            "2": "S",
+            "3": "D"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=AO3400"
+        },
+        {
+          "ref": "Q$2",
+          "part": "2N7002",
+          "lcsc": "C8545",
+          "pkg": "SOT-23",
+          "is_core": true,
+          "pins": {
+            "1": "G",
+            "2": "S",
+            "3": "D"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=2N7002; alternative DNI population"
+        },
+        {
+          "ref": "R$G",
+          "value": "100R",
+          "lcsc": "C25079",
+          "pkg": "0402",
+          "note": "gate series damping; replace with verified 100R line if BOM requires exact value"
+        },
+        {
+          "ref": "R$PD",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "gate-source pull-down"
+        },
+        {
+          "ref": "D$F",
+          "part": "1N4148",
+          "lcsc": "C2128",
+          "pkg": "SOD-323",
+          "is_core": false,
+          "pins": {
+            "1": "K",
+            "2": "A"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=1N4148; orient cathode to LOAD_V+"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "load-side high-frequency bypass"
+        }
+      ],
+      "nets": {
+        "GPIO_CTRL": [
+          "R$G.1"
+        ],
+        "GATE": [
+          "R$G.2",
+          "Q$1.1",
+          "Q$2.1",
+          "R$PD.1"
+        ],
+        "SW_NODE": [
+          "Q$1.3",
+          "Q$2.3",
+          "D$F.2"
+        ],
+        "LOAD_NEG": [
+          "Q$1.2",
+          "Q$2.2"
+        ],
+        "LOAD_V+": [
+          "D$F.1",
+          "C$1.1"
+        ],
+        "GND": [
+          "R$PD.2",
+          "C$1.2"
+        ]
+      },
+      "design_notes": [
+        "Populate exactly one of Q$1 or Q$2 and mark the other DNI; do not parallel unmatched devices.",
+        "Place D$F physically across an inductive load with its cathode at LOAD_V+ and anode at SW_NODE.",
+        "Select R$G for edge-rate and EMI control after checking GPIO source current."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-tp4056-1s-lipo-charger",
+    "title": "TP4056 单节锂电充电 + PROG 电阻 + 双状态灯",
+    "domain": "power",
+    "summary": "使用本地料库已验证 TP4056（C16581）完成单节锂电线性充电，PROG 电阻设定充电电流，CHRG/STDBY 通过独立 LED 状态灯显示，含 TEMP、BAT 和 VCC 退耦。",
+    "key_tradeoffs": "TP4056 适用于 5V 输入的 1S 锂电池，线性耗散随输入压差和充电电流增加，必须核对热铜面积和电池保护；PROG 电阻需按目标电流重新计算。",
+    "input_rails": [
+      "USB_5V"
+    ],
+    "output_rails": [
+      "BAT_1S"
+    ],
+    "interfaces": [
+      "CHRG_LED",
+      "STDBY_LED",
+      "TEMP"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "VCC_5V",
+          "dir": "power",
+          "spec": "4V~8V input; this seed uses USB 5V"
+        },
+        {
+          "name": "BAT_1S",
+          "dir": "power",
+          "spec": "single-cell Li-ion/LiPo battery node"
+        },
+        {
+          "name": "TEMP",
+          "dir": "input",
+          "spec": "battery NTC sense or defined bias"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "TP4056",
+          "lcsc": "C16581",
+          "pkg": "SOP-8",
+          "is_core": true,
+          "pins": {
+            "1": "TEMP",
+            "2": "PROG",
+            "3": "GND",
+            "4": "VCC",
+            "5": "BAT",
+            "6": "STDBY",
+            "7": "CHRG",
+            "8": "CE"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=TP4056"
+        },
+        {
+          "ref": "R$PROG",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "PROG charge-current set resistor; verify target current"
+        },
+        {
+          "ref": "R$TEMP",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "NTC bias fallback only when pack NTC is absent"
+        },
+        {
+          "ref": "R$LED1",
+          "value": "1k",
+          "lcsc": "C21190",
+          "pkg": "0402",
+          "note": "CHRG LED current limiter; LCSC catalog reference"
+        },
+        {
+          "ref": "R$LED2",
+          "value": "1k",
+          "lcsc": "C21190",
+          "pkg": "0402",
+          "note": "STDBY LED current limiter"
+        },
+        {
+          "ref": "D$CHRG",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red indicator"
+        },
+        {
+          "ref": "D$DONE",
+          "part": "KT-0603R",
+          "lcsc": "C2286",
+          "pkg": "0603",
+          "is_core": false,
+          "note": "LCSC catalog verified red indicator"
+        },
+        {
+          "ref": "C$IN",
+          "value": "10uF",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "note": "VCC input reservoir"
+        },
+        {
+          "ref": "C$BAT",
+          "value": "10uF",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "note": "BAT output stability capacitor"
+        }
+      ],
+      "nets": {
+        "VCC_5V": [
+          "U$1.4",
+          "C$IN.1"
+        ],
+        "BAT_1S": [
+          "U$1.5",
+          "C$BAT.1"
+        ],
+        "PROG": [
+          "U$1.2",
+          "R$PROG.1"
+        ],
+        "TEMP": [
+          "U$1.1",
+          "R$TEMP.1"
+        ],
+        "CHRG_LED": [
+          "U$1.7",
+          "R$LED1.1",
+          "D$CHRG.1"
+        ],
+        "STDBY_LED": [
+          "U$1.6",
+          "R$LED2.1",
+          "D$DONE.1"
+        ],
+        "CE": [
+          "U$1.8",
+          "VCC_5V"
+        ],
+        "GND": [
+          "U$1.3",
+          "C$IN.2",
+          "C$BAT.2",
+          "R$PROG.2",
+          "R$TEMP.2",
+          "D$CHRG.2",
+          "D$DONE.2"
+        ]
+      },
+      "design_notes": [
+        "Tie CE high for always-enabled charging or expose a defined enable input; never leave CE floating.",
+        "Use the battery protection circuit required by the cell pack and keep the charger thermal pad copper area clear.",
+        "Set RPROG from the desired charge current and validate the LED sink current against TP4056 status-pin limits."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-ws2812b-addressable-led-chain",
+    "title": "WS2812B 级联灯链 + 330Ω 串阻 + 逐灯 100nF 旁路",
+    "domain": "interface",
+    "summary": "以本地料库中的 WS2812 系列记录（C2920042）作为 WS2812B 兼容 4 引脚器件，数据输入串联 330Ω，五伏电源每颗灯独立配置 100nF 旁路，并提供 DIN/DOUT 级联网络。",
+    "key_tradeoffs": "单颗灯的峰值电流可能达到约 60mA，整链需按最坏同时点亮电流计算供电和压降；数据线串阻应靠近首颗 DIN，长链需增加分段供电和地回流。",
+    "input_rails": [
+      "LED_5V",
+      "LED_DATA_IN"
+    ],
+    "output_rails": [
+      "LED_DATA_OUT"
+    ],
+    "interfaces": [
+      "DIN",
+      "DOUT"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "LED_5V",
+          "dir": "power",
+          "spec": "4.5V~5.5V pixel supply"
+        },
+        {
+          "name": "LED_DATA_IN",
+          "dir": "input",
+          "spec": "single-wire NRZ data"
+        },
+        {
+          "name": "LED_DATA_OUT",
+          "dir": "output",
+          "spec": "forwarded pixel data"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "D$1",
+          "part": "WS2812B-compatible",
+          "lcsc": "C2920042",
+          "pkg": "PLCC-4",
+          "is_core": true,
+          "pins": {
+            "1": "VDD",
+            "2": "DOUT",
+            "3": "GND",
+            "4": "DIN"
+          },
+          "note": "parts-vectors-seed.db has exact display_name=WS2812, C2920042; used as the verified 4-pin WS2812B-compatible family record"
+        },
+        {
+          "ref": "R$DIN",
+          "value": "330R",
+          "lcsc": "C25104",
+          "pkg": "0402",
+          "note": "data edge series resistor; LCSC catalog reference"
+        },
+        {
+          "ref": "C$1",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "per-pixel local bypass"
+        },
+        {
+          "ref": "C$2",
+          "value": "10uF",
+          "lcsc": "C96446",
+          "pkg": "0603",
+          "note": "chain entry bulk capacitor"
+        }
+      ],
+      "nets": {
+        "LED_5V": [
+          "D$1.1",
+          "C$1.1",
+          "C$2.1"
+        ],
+        "LED_DATA_IN": [
+          "R$DIN.1"
+        ],
+        "PIXEL_DIN": [
+          "R$DIN.2",
+          "D$1.4"
+        ],
+        "LED_DATA_OUT": [
+          "D$1.2"
+        ],
+        "GND": [
+          "D$1.3",
+          "C$1.2",
+          "C$2.2"
+        ]
+      },
+      "design_notes": [
+        "Place R$DIN within a few millimeters of the first pixel DIN pad and keep its return reference continuous.",
+        "Place one 100nF capacitor directly across VDD/GND for every physical pixel; duplicate D$1/C$1 for a chain.",
+        "The local DB labels the verified family as WS2812, so confirm the exact WS2812B suffix and package against the incoming production reel."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-optocoupler-relay-driver",
+    "title": "PC817 光耦隔离继电器驱动 + 续流保护",
+    "domain": "isolation",
+    "summary": "采用本地料库已验证 PC817（C3025164）隔离 MCU 控制侧与继电器线圈侧，晶体管输出驱动线圈，线圈并联续流二极管，LED 输入侧配置限流电阻。",
+    "key_tradeoffs": "PC817 CTR 分散且随老化和温度变化，继电器线圈电流必须留出 CTR 裕量；隔离边界的爬电距离、地分区和线圈反电动势钳位要按系统电压校核。",
+    "input_rails": [
+      "MCU_3V3",
+      "RELAY_V+"
+    ],
+    "output_rails": [
+      "RELAY_COIL_LOW"
+    ],
+    "interfaces": [
+      "RELAY_EN"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "MCU_3V3",
+          "dir": "power",
+          "spec": "3.3V logic domain"
+        },
+        {
+          "name": "RELAY_EN",
+          "dir": "input",
+          "spec": "MCU GPIO through LED resistor"
+        },
+        {
+          "name": "RELAY_V+",
+          "dir": "power",
+          "spec": "5V~12V isolated coil supply"
+        },
+        {
+          "name": "RELAY_COIL_LOW",
+          "dir": "output",
+          "spec": "low-side coil sink"
+        },
+        {
+          "name": "GND_LOGIC",
+          "dir": "power",
+          "spec": "logic return"
+        },
+        {
+          "name": "GND_RELAY",
+          "dir": "power",
+          "spec": "relay return; keep isolated as required"
+        }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "PC817",
+          "lcsc": "C3025164",
+          "pkg": "DIP-4",
+          "is_core": true,
+          "pins": {
+            "1": "A",
+            "2": "K",
+            "3": "E",
+            "4": "C"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=PC817"
+        },
+        {
+          "ref": "Q$1",
+          "part": "AO3400A",
+          "lcsc": "C20917",
+          "pkg": "SOT-23",
+          "is_core": true,
+          "pins": {
+            "1": "G",
+            "2": "S",
+            "3": "D"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=AO3400"
+        },
+        {
+          "ref": "D$F",
+          "part": "1N4148",
+          "lcsc": "C2128",
+          "pkg": "SOD-323",
+          "is_core": false,
+          "pins": {
+            "1": "K",
+            "2": "A"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=1N4148"
+        },
+        {
+          "ref": "R$LED",
+          "value": "1k",
+          "lcsc": "C21190",
+          "pkg": "0402",
+          "note": "PC817 LED current limiter; LCSC catalog reference"
+        },
+        {
+          "ref": "R$G",
+          "value": "100R",
+          "lcsc": "C25079",
+          "pkg": "0402",
+          "note": "MOSFET gate resistor; use verified resistor family record"
+        },
+        {
+          "ref": "R$PD",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "gate-source pull-down"
+        },
+        {
+          "ref": "C$COIL",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "coil-side high-frequency suppression"
+        }
+      ],
+      "nets": {
+        "MCU_3V3": [
+          "R$LED.1"
+        ],
+        "OPTO_LED": [
+          "R$LED.2",
+          "U$1.1"
+        ],
+        "GND_LOGIC": [
+          "U$1.2"
+        ],
+        "OPTO_COLLECTOR": [
+          "U$1.4",
+          "R$PD.1",
+          "Q$1.1"
+        ],
+        "RELAY_COIL_LOW": [
+          "Q$1.3",
+          "D$F.2",
+          "C$COIL.1"
+        ],
+        "RELAY_V+": [
+          "D$F.1",
+          "C$COIL.2"
+        ],
+        "GND_RELAY": [
+          "Q$1.2",
+          "R$PD.2"
+        ]
+      },
+      "design_notes": [
+        "Keep the isolation barrier free of copper pours and route logic and coil returns separately.",
+        "Orient D$F cathode to RELAY_V+ and anode to RELAY_COIL_LOW for flyback clamping.",
+        "Check PC817 CTR at the chosen LED current and coil driver gate threshold before approving the relay model."
+      ]
+    }
+  },
+  {
+    "module_id": "seed-button-rc-debounce-reset",
+    "title": "按键/MCU 复位 RC + 施密特防抖电路",
+    "domain": "digital",
+    "summary": "使用本地料库已验证 74HC14D（C5605）施密特反相器将按键 RC 节点整形成干净复位脉冲，10k 上拉、100nF 定时电容和串联保护电阻抑制机械抖动。",
+    "key_tradeoffs": "RC 时间常数决定复位保持时间与响应速度，施密特阈值具有器件和电压依赖；按键输入需有明确上拉和放电路径，未用反相器输入不可悬空。",
+    "input_rails": [
+      "VDD_3V3",
+      "RESET_BTN"
+    ],
+    "output_rails": [
+      "MCU_RESET_N"
+    ],
+    "interfaces": [
+      "RESET_BTN",
+      "MCU_RESET_N"
+    ],
+    "trust_level": "community_verified",
+    "source_type": "local",
+    "blueprint": {
+      "ports": [
+        {
+          "name": "VDD_3V3",
+          "dir": "power",
+          "spec": "2V~6V single supply; this seed uses 3.3V"
+        },
+        {
+          "name": "RESET_BTN",
+          "dir": "input",
+          "spec": "momentary active-low push button"
+        },
+        {
+          "name": "MCU_RESET_N",
+          "dir": "output",
+          "spec": "Schmitt-cleaned active-low reset"
+        },
+        {
+          "name": "GND",
+          "dir": "power",
+          "spec": "0V"
+        }
+      ],
+      "components": [
+        {
+          "ref": "U$1",
+          "part": "74HC14D",
+          "lcsc": "C5605",
+          "pkg": "SOIC-14",
+          "is_core": true,
+          "pins": {
+            "1": "1A",
+            "2": "1Y",
+            "3": "2A",
+            "4": "2Y",
+            "5": "3A",
+            "6": "3Y",
+            "7": "GND",
+            "8": "4Y",
+            "9": "4A",
+            "10": "5Y",
+            "11": "5A",
+            "12": "6Y",
+            "13": "6A",
+            "14": "VCC"
+          },
+          "note": "parts-vectors-seed.db exact series display_name=74HC14D"
+        },
+        {
+          "ref": "R$PULL",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "button input pull-up"
+        },
+        {
+          "ref": "R$SER",
+          "value": "1k",
+          "lcsc": "C21190",
+          "pkg": "0402",
+          "note": "series current limiting and EMI damping"
+        },
+        {
+          "ref": "C$DEB",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "RC debounce capacitor"
+        },
+        {
+          "ref": "R$DIS",
+          "value": "10k",
+          "lcsc": "C25744",
+          "pkg": "0402",
+          "note": "defined discharge path"
+        },
+        {
+          "ref": "SW$1",
+          "part": "SW-PUSH",
+          "lcsc": "C168688",
+          "pkg": "SMD-2",
+          "is_core": false,
+          "note": "local LCSC catalog reference; verify exact actuator footprint"
+        },
+        {
+          "ref": "C$VDD",
+          "value": "100nF",
+          "lcsc": "C307331",
+          "pkg": "0402",
+          "note": "logic bypass"
+        }
+      ],
+      "nets": {
+        "VDD_3V3": [
+          "U$1.14",
+          "R$PULL.1",
+          "C$VDD.1"
+        ],
+        "RESET_RC": [
+          "R$PULL.2",
+          "R$SER.1",
+          "C$DEB.1",
+          "R$DIS.1"
+        ],
+        "RESET_BTN": [
+          "SW$1.1",
+          "R$SER.2"
+        ],
+        "MCU_RESET_N": [
+          "U$1.2"
+        ],
+        "GND": [
+          "U$1.7",
+          "SW$1.2",
+          "C$DEB.2",
+          "R$DIS.2",
+          "C$VDD.2"
+        ],
+        "UNUSED_INPUTS": [
+          "U$1.3",
+          "U$1.5",
+          "U$1.9",
+          "U$1.11",
+          "U$1.13"
+        ]
+      },
+      "design_notes": [
+        "Connect the first inverter as a Schmitt buffer, then use the second inverter only if polarity or drive strength requires it.",
+        "Tie every unused 74HC14 input to VDD or GND and leave its output unconnected or on a defined test node.",
+        "Choose C$DEB and R$PULL from the required debounce and reset width, then confirm the MCU reset pin absolute maximums."
       ]
     }
   }

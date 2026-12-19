@@ -78,5 +78,5 @@ nets:
 ## 3. 位号与落盘规则
 - **位号轻度规范**：`ref` 用简洁英文缩写 + 数字（如 `U101`、`R101`、`C101`、`Q101`、`D101`、`FB1`、`SW1`、`TVS1`、`RFC1`），禁止下划线长变量名（如 `R_LED_R`、`C_VBUS1`），功能写进 `note`。多模块推荐按百位段分段编号（`100/200/300`）防止跨页撞号。
 - **引脚精确映射**：`components` 必带已核验 `lcsc` 与 `eda_device_uuid`；`nets` 必须精确到 `位号.引脚号`（如 `U101.1`）。
-- **分步落盘防超时**：内容较长时，分 2~3 次调用 `submit_artifact`——先传 `finalize: false` 配合 `write_mode: "replace" | "append"` 写入/追加单文件，写完后再以 `finalize: true` 触发电气校验与状态流转。
+- **分步落盘防超时**：内容较长时，分 2~3 次调用 `submit_artifact`——先传 `finalize: false` 配合 `write_mode: "replace" | "append"` 写入/追加单文件，写完后再以 `finalize: true` 触发电气校验与状态流转。已经成功暂存的模块在网络重试或检查点调用中可以省略本次 `circuit_yaml/design_md`，工具会保留已有文件。首次调用仍需至少提供一项内容。
 - **蓝图修订权属**：`script` 子会话无权覆写 `circuit.yaml` 或 `design.md` 正文（仅追加施工记录）。局部修订（如极性调整、实测引脚号同步）由 `orchestrator` 直接调用 `submit_artifact` 落盘后再派发脚本。
