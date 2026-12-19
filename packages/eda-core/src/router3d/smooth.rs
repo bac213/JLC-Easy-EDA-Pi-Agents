@@ -2,14 +2,14 @@
 //! negotiated its space. Recheck each change against *all* materialized
 //! copper, including later connections and earlier accepted shortcuts.
 use super::{MaterializedTrack, MaterializedVia, Route3DRequest, RouteHint3D, VoxelGrid3D};
-use crate::{proper_cross, segment_intersects_box, voxel3d::point_segment_dist_sq};
+use crate::{proper_cross, segment_intersects_box, voxel3d::point_segment_strictly_within_dist_sq};
 use crate::{BoundsNm, PointNm};
 use std::collections::HashMap;
 
 fn close(a: PointNm, b: PointNm, c: PointNm, d: PointNm, spacing: i64) -> bool {
+    let r_sq = (spacing.max(0) as u128) * (spacing.max(0) as u128);
     let near = |p: PointNm, u: PointNm, v: PointNm| {
-        point_segment_dist_sq(p.x_nm, p.y_nm, u.x_nm, u.y_nm, v.x_nm, v.y_nm)
-            < i128::from(spacing).pow(2)
+        point_segment_strictly_within_dist_sq(p.x_nm, p.y_nm, u.x_nm, u.y_nm, v.x_nm, v.y_nm, r_sq)
     };
     proper_cross(a, b, c, d) || near(a, c, d) || near(b, c, d) || near(c, a, b) || near(d, a, b)
 }

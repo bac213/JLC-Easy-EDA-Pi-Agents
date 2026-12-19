@@ -287,7 +287,7 @@ impl VoxelGrid3D {
         let gy0 = y0.max(0) as usize;
         let gy1 = y1.min((self.height - 1) as i64) as usize;
 
-        let r_sq = (radius_nm as i128) * (radius_nm as i128);
+        let r_sq = (radius_nm.max(0) as u128) * (radius_nm.max(0) as u128);
         let clean_net = net_id & NET_MASK;
 
         for gy in gy0..=gy1 {
@@ -295,7 +295,7 @@ impl VoxelGrid3D {
             let row = (z * self.height + gy) * self.width;
             for gx in gx0..=gx1 {
                 let px = self.origin_x_nm + (gx as i64) * self.grid_nm;
-                if point_segment_dist_sq(px, py, a.x_nm, a.y_nm, b.x_nm, b.y_nm) > r_sq {
+                if !point_segment_within_dist_sq_closed(px, py, a.x_nm, a.y_nm, b.x_nm, b.y_nm, r_sq) {
                     continue;
                 }
                 let idx = row + gx;
@@ -492,6 +492,8 @@ impl VoxelGrid3D {
     }
 
     /// Bump historical congestion on every voxel occupied by > 1 distinct routed net.
+    /// Kept for legacy compatibility; `router3d` now drives congestion from exact 2x-nm
+    /// conflict witnesses via [`Self::bump_congestion_disk`] to eliminate halo false positives.
     pub fn accumulate_congestion(&mut self) -> usize {
         let mut conflicts = 0usize;
         for i in 0..self.present_occ.len() {
@@ -501,6 +503,54 @@ impl VoxelGrid3D {
             }
         }
         conflicts
+    }
+
+    /// Bump historical congestion in an exact metric disk around `(z, gx, gy)`.
+    /// Used by exact 2x-nm witness PathFinder so legal parallel track halos never incur false penalties.
+    pub fn bump_congestion_disk(
+        &mut self,
+        z: usize,
+        gx: usize,
+        gy: usize,
+        radius_nm: i64,
+        delta: u8,
+    ) {
+        if z >= self.layers.len() || delta == 0 {
+            return;
+        }
+        let r = ((radius_nm.max(self.grid_nm)) / self.grid_nm) as isize;
+        let step_sq = i128::from(self.grid_nm).pow(2);
+        let rad_sq = i128::from(radius_nm.max(self.grid_nm)).pow(2);
+        for dy in -r..=r {
+            let cy = gy as isize + dy;
+            if cy < 0 || cy >= self.height as isize {
+                continue;
+            }
+            for dx in -r..=r {
+                if ((dx * dx + dy * dy) as i128) * step_sq > rad_sq {
+                    continue;
+                }
+                let cx = gx as isize + dx;
+                if cx < 0 || cx >= self.width as isize {
+                    continue;
+                }
+                let idx = self.idx(z, cx as usize, cy as usize);
+                self.congestion[idx] = self.congestion[idx].saturating_add(delta);
+            }
+        }
+    }
+
+    /// Decay historical congestion by `rho_num8 / 8` (e.g. `7/8` under `ScheduleTier::Migrating`).
+    pub fn decay_congestion(&mut self, rho_num8: u8) {
+        if rho_num8 >= 8 {
+            return;
+        }
+        let mul = rho_num8 as u16;
+        for h in &mut self.congestion {
+            if *h > 0 {
+                *h = ((*h as u16 * mul) >> 3) as u8;
+            }
+        }
     }
 
     /// Project the fine 2-mil 3D voxel grid into a compact multi-layer coarse semantic
@@ -875,26 +925,117 @@ pub enum CellStatus {
     Blocked,
 }
 
+/// Exact 256-bit unsigned product `(hi, lo)` of two `u128` values using only safe standard Rust.
 #[inline]
-pub(crate) fn point_segment_dist_sq(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> i128 {
-    let abx = (bx - ax) as i128;
-    let aby = (by - ay) as i128;
-    let apx = (px - ax) as i128;
-    let apy = (py - ay) as i128;
-    let ab_len_sq = abx * abx + aby * aby;
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+    let a_hi = a >> 64;
+    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid1 = (ll >> 64) + (lh & 0xFFFF_FFFF_FFFF_FFFF) + (hl & 0xFFFF_FFFF_FFFF_FFFF);
+    let lo = (ll & 0xFFFF_FFFF_FFFF_FFFF) | ((mid1 & 0xFFFF_FFFF_FFFF_FFFF) << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid1 >> 64);
+    (hi, lo)
+}
+
+/// Exact division-free, overflow-safe closed distance check: `dist(P, seg(A, B))^2 <= r_sq`.
+/// Fixes both `floor(K^2 / s) <= r^2` false inclusion (e.g., `A=(0,0), B=(2,1), P=(1,2), r=1`)
+/// and `K^2` `i128` overflow on huge coordinates (Wave-4 Stream 3 Shewchuk audit).
+#[inline]
+pub(crate) fn point_segment_within_dist_sq_closed(
+    px: i64,
+    py: i64,
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    r_sq: u128,
+) -> bool {
+    let abx = i128::from(bx) - i128::from(ax);
+    let aby = i128::from(by) - i128::from(ay);
+    let apx = i128::from(px) - i128::from(ax);
+    let apy = i128::from(py) - i128::from(ay);
+    let ab_len_sq = abx.unsigned_abs() * abx.unsigned_abs() + aby.unsigned_abs() * aby.unsigned_abs();
     if ab_len_sq == 0 {
-        return apx * apx + apy * apy;
+        let d_sq = apx.unsigned_abs() * apx.unsigned_abs() + apy.unsigned_abs() * apy.unsigned_abs();
+        return d_sq <= r_sq;
     }
     let dot = apx * abx + apy * aby;
     if dot <= 0 {
-        return apx * apx + apy * apy;
+        let d_sq = apx.unsigned_abs() * apx.unsigned_abs() + apy.unsigned_abs() * apy.unsigned_abs();
+        return d_sq <= r_sq;
     }
-    if dot >= ab_len_sq {
-        let bpx = (px - bx) as i128;
-        let bpy = (py - by) as i128;
-        return bpx * bpx + bpy * bpy;
+    if dot >= 0 && (dot as u128) >= ab_len_sq {
+        let bpx = i128::from(px) - i128::from(bx);
+        let bpy = i128::from(py) - i128::from(by);
+        let d_sq = bpx.unsigned_abs() * bpx.unsigned_abs() + bpy.unsigned_abs() * bpy.unsigned_abs();
+        return d_sq <= r_sq;
     }
-    // Perpendicular distance squared = |ap × ab|^2 / |ab|^2
-    let cross = apx * aby - apy * abx;
-    (cross * cross) / ab_len_sq
+    // Exact division-free test: |ap × ab|^2 <= r_sq * |ab|^2 in 256-bit unsigned arithmetic.
+    let cross_abs = (apx * aby - apy * abx).unsigned_abs();
+    mul_u128_wide(cross_abs, cross_abs) <= mul_u128_wide(r_sq, ab_len_sq)
+}
+
+/// Exact division-free, overflow-safe strict distance check: `dist(P, seg(A, B))^2 < r_sq`.
+#[inline]
+pub(crate) fn point_segment_strictly_within_dist_sq(
+    px: i64,
+    py: i64,
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    r_sq: u128,
+) -> bool {
+    let abx = i128::from(bx) - i128::from(ax);
+    let aby = i128::from(by) - i128::from(ay);
+    let apx = i128::from(px) - i128::from(ax);
+    let apy = i128::from(py) - i128::from(ay);
+    let ab_len_sq = abx.unsigned_abs() * abx.unsigned_abs() + aby.unsigned_abs() * aby.unsigned_abs();
+    if ab_len_sq == 0 {
+        let d_sq = apx.unsigned_abs() * apx.unsigned_abs() + apy.unsigned_abs() * apy.unsigned_abs();
+        return d_sq < r_sq;
+    }
+    let dot = apx * abx + apy * aby;
+    if dot <= 0 {
+        let d_sq = apx.unsigned_abs() * apx.unsigned_abs() + apy.unsigned_abs() * apy.unsigned_abs();
+        return d_sq < r_sq;
+    }
+    if dot >= 0 && (dot as u128) >= ab_len_sq {
+        let bpx = i128::from(px) - i128::from(bx);
+        let bpy = i128::from(py) - i128::from(by);
+        let d_sq = bpx.unsigned_abs() * bpx.unsigned_abs() + bpy.unsigned_abs() * bpy.unsigned_abs();
+        return d_sq < r_sq;
+    }
+    let cross_abs = (apx * aby - apy * abx).unsigned_abs();
+    mul_u128_wide(cross_abs, cross_abs) < mul_u128_wide(r_sq, ab_len_sq)
+}
+
+#[cfg(test)]
+mod exact_dist_tests {
+    use super::*;
+
+    #[test]
+    fn exact_closed_segment_distance_avoids_floor_false_positive_and_u256_overflow() {
+        // Wave-4 S3 counterexample 1: A=(0,0), B=(2,1), P=(1,2), r=1 => true d^2 = 9/5 = 1.8 > 1
+        assert!(!point_segment_within_dist_sq_closed(1, 2, 0, 0, 2, 1, 1));
+        assert!(point_segment_within_dist_sq_closed(1, 2, 0, 0, 2, 1, 2));
+        // Exact boundary equality: A=(0,0), B=(3,4), P=(0,5) => |cross|=15, |ab|=5 => d=3 (d^2=9)
+        assert!(point_segment_within_dist_sq_closed(0, 5, 0, 0, 3, 4, 9));
+        assert!(!point_segment_within_dist_sq_closed(0, 5, 0, 0, 3, 4, 8));
+
+        // Wave-4 S3 counterexample 2: huge 2^34 coords where |cross|^2 = 2^134 overflows i128!
+        let b = 1i64 << 34;
+        let p = 1i64 << 33;
+        // Distance from (p, 0) to diagonal (0,0)-(b,b) is p / sqrt(2), so d^2 = p^2 / 2 = 2^65
+        let exact_d_sq = 1u128 << 65;
+        assert!(point_segment_within_dist_sq_closed(p, 0, 0, 0, b, b, exact_d_sq));
+        assert!(!point_segment_within_dist_sq_closed(p, 0, 0, 0, b, b, exact_d_sq - 1));
+    }
 }

@@ -10,10 +10,16 @@ use std::fmt;
 #[cfg(test)]
 mod tests;
 
+pub mod bus_plan;
 pub mod clearance;
 pub mod gnn;
+pub mod length_match;
+pub mod mna_spice;
+pub mod pathfinder;
+pub mod pcb_legalize;
 pub mod relaxed;
 pub mod router3d;
+pub mod si_pi_audit;
 pub mod voxel3d;
 
 /// Axis-aligned bounding box in absolute board nanometres (`minXNm`, `minYNm`, `maxXNm`, `maxYNm`).
