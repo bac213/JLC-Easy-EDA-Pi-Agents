@@ -1,4 +1,4 @@
-import type { PcbSessionRole } from "@/lib/control/types";
+import type { AgentRole } from "@/lib/control/types";
 import type { PcbLayoutSessionState } from "./pcb-layout";
 import type { PcbInspectorTab } from "./pcb-workbench";
 
@@ -15,7 +15,7 @@ export interface PcbWorkflowStage {
   id: PcbWorkflowStageId;
   index: 1 | 2 | 3 | 4 | 5;
   title: string;
-  role: PcbSessionRole;
+  role: AgentRole;
   roleLabel: string;
   artifactPath: string;
   agentTask: string;
@@ -28,6 +28,12 @@ export interface PcbWorkflowStage {
   updatedAt?: number | null;
 }
 
+export interface PcbWorkflowV4Runtime {
+  neuralReady: boolean;
+  rustCoreReady: boolean;
+  gatePhase?: string | null;
+}
+
 export interface PcbWorkflowStatusSnapshot {
   ok: true;
   cwd: string;
@@ -35,6 +41,7 @@ export interface PcbWorkflowStatusSnapshot {
   stages: PcbWorkflowStage[];
   recommendedStage: PcbWorkflowStageId;
   completedCount: number;
+  v4Runtime?: PcbWorkflowV4Runtime | null;
 }
 
 export interface WorkflowArtifactPresence {
@@ -51,7 +58,7 @@ interface StageSpec {
   id: PcbWorkflowStageId;
   index: 1 | 2 | 3 | 4 | 5;
   title: string;
-  role: PcbSessionRole;
+  role: AgentRole;
   roleLabel: string;
   artifactPath: string;
   agentTask: string;
@@ -64,13 +71,15 @@ const STAGE_SPECS: readonly StageSpec[] = [
   {
     id: "handoff",
     index: 1,
-    title: "交接建档",
-    role: "pcb_handoff",
-    roleLabel: "PCB 交接建档",
+    title: "终审与交接",
+    role: "audit",
+    roleLabel: "SCH 终审与 PCB 交接 (S4)",
     artifactPath: ".eda-agent/pcb-brief.yaml",
-    agentTask: "梳理原理图信号分类、电源树与每颗退耦电容归属哪颗 IC，生成交接契约。",
-    humanAction: "先启动本阶段会话，确认关键信号（时钟/高速/模拟）与退耦归属无遗漏。",
-    ctaLabel: "启动交接建档",
+    agentTask:
+      "S4 终审与交接二合一：复核原理图信号分类、电源树与每颗退耦电容归属，完成 1 秒对账并生成交接契约。",
+    humanAction:
+      "可在原理图终审（S4）中一并落盘，或直接启动 S4 终审与交接确认关键信号（时钟/高速/模拟）与退耦归属无遗漏。",
+    ctaLabel: "启动终审与交接 (S4)",
   },
   {
     id: "floorplan",
@@ -79,8 +88,9 @@ const STAGE_SPECS: readonly StageSpec[] = [
     role: "pcb_floorplan",
     roleLabel: "PCB 整板规划",
     artifactPath: ".eda-agent/pcb-floorplan.yaml",
-    agentTask: "按信号流与电源树划分整板模块分区，规划各主 IC 位置避免跨模块大交叉。",
-    humanAction: "确认主件分区方案后，在嘉立创中把各模块主 IC 大致摆放到位。",
+    agentTask:
+      "运行 Macro 整板宏规划与互斥工单切分（零重复位号/零重叠区域），规划各主 IC 分区与跨模块走廊。",
+    humanAction: "审核 Macro 分区与互斥工单并锁单后，在嘉立创中把各模块主 IC 大致摆放到位。",
     ctaLabel: "启动整板规划",
   },
   {
@@ -90,8 +100,9 @@ const STAGE_SPECS: readonly StageSpec[] = [
     role: "pcb_layout",
     roleLabel: "PCB 局部布局",
     artifactPath: ".eda-agent/pcb-modules/*.yaml",
-    agentTask: "用 Rust 宽松引擎与 3D 走线做局部摆件、识破脚本降质并支持多步微调与补线。",
-    humanAction: "在嘉立创单选一颗主 IC，打开「PCB 局部布局工作台」审核方案并确认写入。",
+    agentTask:
+      "按工单分流 2A Micro 星型 / 2B 无源阵列 / 2C 功率环，结合 Rust 宽松引擎与 3D 走线并发精修并导出封盒摘要。",
+    humanAction: "在嘉立创单选一颗主 IC，打开「PCB 局部布局工作台」按工单审核方案并确认写入。",
     ctaLabel: "打开布局工作台",
     opensWorkbench: true,
   },
@@ -102,8 +113,9 @@ const STAGE_SPECS: readonly StageSpec[] = [
     role: "pcb_floorplan",
     roleLabel: "PCB 整板规划",
     artifactPath: ".eda-agent/pcb-trunk-summary.yaml",
-    agentTask: "汇总各模块局部落板结果，连通跨模组总线与供电干线并记录关键走廊。",
-    humanAction: "在主要局部模块全部落板后，启动整板干线会话完成跨模组连通核查。",
+    agentTask:
+      "汇总各模块 P3 保护盒摘要与边界出口，连通跨模组总线与供电干线；出口受阻时精准返回需回派模块。",
+    humanAction: "在主要局部模块全部导出保护盒摘要后，启动整板干线会话完成跨模组连通核查。",
     ctaLabel: "启动跨模组干线",
   },
   {
@@ -113,8 +125,10 @@ const STAGE_SPECS: readonly StageSpec[] = [
     role: "pcb_review",
     roleLabel: "PCB 终审调优",
     artifactPath: ".eda-agent/pcb-review-report.yaml",
-    agentTask: "全板核查 DRC/DFM、回流路径、丝印与装配冲突，输出最终排查与调优报告。",
-    humanAction: "对照终审清单逐项收尾，并在嘉立创运行官方 DRC 后导出制板文件。",
+    agentTask:
+      "全板核查官方 DRC/DFM 与回流路径，回写 lessons/feedback 经验闭环，如需返工则生成人工勾选回派清单。",
+    humanAction:
+      "对照终审清单在嘉立创运行官方 DRC；若有返工项由你勾选确认后再回派，确认无误后导出制板文件。",
     ctaLabel: "启动终审调优",
   },
 ];
@@ -122,6 +136,7 @@ const STAGE_SPECS: readonly StageSpec[] = [
 export function buildWorkflowStages(
   presence: WorkflowArtifactPresence,
   cwd: string,
+  v4Runtime?: PcbWorkflowV4Runtime | null,
 ): PcbWorkflowStatusSnapshot {
   const existenceMap: Record<PcbWorkflowStageId, { exists: boolean; count?: number; mtime?: number | null }> = {
     handoff: {
@@ -175,6 +190,7 @@ export function buildWorkflowStages(
     stages,
     recommendedStage,
     completedCount,
+    ...(v4Runtime !== undefined ? { v4Runtime } : {}),
   };
 }
 

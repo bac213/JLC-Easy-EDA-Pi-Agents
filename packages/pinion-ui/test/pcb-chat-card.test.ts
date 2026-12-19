@@ -373,5 +373,39 @@ describe("Slice 2 Chat <-> PCB Workbench bridge", () => {
     );
     expect(topoOffloadedHtml).toContain("耦合边 14 条 · 电源树 4 轨 · 现状宏观交叉 3");
     expect(topoOffloadedHtml).toContain("完整明细已卸载至 .eda-agent/offload/s1/001-eda_pcb_topology_matrix.yaml");
+
+    // P2-03 & P2-R5: degradations_unchanged with missing/null/partial/negative degradations_count must NEVER throw or render green "未检出"
+    for (const badCount of [undefined, null, { warn: 0 }, { blocker: -1, warn: 0 }]) {
+      const payload: Record<string, unknown> = {
+        ok: true,
+        anchor_ref: "CODER",
+        degradations_unchanged: true,
+      };
+      if (badCount !== undefined) payload.degradations_count = badCount;
+      const unknownCountHtml = renderToStaticMarkup(
+        createElement(PcbChatToolCard, {
+          toolName: "eda_pcb_trial_edit",
+          resultText: JSON.stringify(payload),
+        }),
+      );
+      expect(unknownCountHtml).toContain("降质项与上一步一致（数量未知）");
+      expect(unknownCountHtml).not.toContain("未检出启发式降质项");
+    }
+
+    // P2-08: eda_pcb_constraints offloaded count fallback
+    const constraintsHtml = renderToStaticMarkup(
+      createElement(PcbChatToolCard, {
+        toolName: "eda_pcb_constraints",
+        resultText: JSON.stringify({
+          ok: true,
+          constraints: {
+            locked_refs_count: 5,
+            assembly_clearances_count: 3,
+            protected_exits_count: 7,
+          },
+        }),
+      }),
+    );
+    expect(constraintsHtml).toContain("锁定 5 · 装配留空 3 · 保护出口 7");
   });
 });

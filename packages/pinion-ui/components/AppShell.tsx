@@ -644,7 +644,7 @@ function AppShellContent() {
             activeSessionId={activeId}
             activeRole={activeSession?.agentRole}
             onOpenSession={openSession}
-            onCreateRoleSession={(role: PcbSessionRole) =>
+            onCreateRoleSession={(role) =>
               setNewModal({ cwd: activeCwd, domain: "pcb", role })
             }
           />

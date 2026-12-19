@@ -78,9 +78,13 @@ interface ParsedPcbPayload {
   pcb?: { total_parts?: number; total_nets?: number; decoupling_candidates?: Array<{ needs_ownership_confirm?: boolean }> };
   constraints?: {
     locked_refs?: unknown[];
+    locked_refs_count?: number;
     assembly_clearances?: unknown[];
+    assembly_clearances_count?: number;
     protected_exits?: unknown[];
+    protected_exits_count?: number;
     priority_targets?: unknown[];
+    priority_targets_count?: number;
   };
   coupling_edges?: unknown[];
   coupling_edges_count?: number;
@@ -120,6 +124,10 @@ function tryParseJson(text: string): ParsedPcbPayload | null {
   }
 }
 
+export function canParsePcbPayload(text: string): boolean {
+  return tryParseJson(text) !== null;
+}
+
 export function PcbChatToolCard({
   toolName,
   resultText,
@@ -146,10 +154,23 @@ export function PcbChatToolCard({
     data.degradations_after ?? data.degradations ?? data.issues ?? auditFindings;
   const blockers = degradations.filter((d) => d.severity === "blocker");
   const warns = degradations.filter((d) => d.severity !== "blocker");
-  const unchangedDegBlocker = data.degradations_unchanged ? (data.degradations_count?.blocker ?? 0) : 0;
-  const unchangedDegWarn = data.degradations_unchanged ? (data.degradations_count?.warn ?? 0) : 0;
+  const degCountObj =
+    data.degradations_count !== null && typeof data.degradations_count === "object"
+      ? data.degradations_count
+      : null;
+  const unchangedDegHasCount =
+    data.degradations_unchanged === true &&
+    degCountObj !== null &&
+    typeof degCountObj.blocker === "number" &&
+    Number.isInteger(degCountObj.blocker) &&
+    degCountObj.blocker >= 0 &&
+    typeof degCountObj.warn === "number" &&
+    Number.isInteger(degCountObj.warn) &&
+    degCountObj.warn >= 0;
+  const unchangedDegBlocker = unchangedDegHasCount ? degCountObj!.blocker! : 0;
+  const unchangedDegWarn = unchangedDegHasCount ? degCountObj!.warn! : 0;
   const hasUnchangedDegradations =
-    data.degradations_unchanged === true && unchangedDegBlocker + unchangedDegWarn > 0;
+    data.degradations_unchanged === true && (!unchangedDegHasCount || unchangedDegBlocker + unchangedDegWarn > 0);
   const diffBadges = data.metrics_diff?.badges ?? [];
 
   const workbenchHref =
@@ -207,7 +228,10 @@ export function PcbChatToolCard({
       return `已压缩导出 ${data.module_id ?? anchorRef} → ${data.relative_path ?? ".eda-agent/pcb-modules/"}（${data.exit_port_count ?? 0} 个外引出口）`;
     }
     if (toolName === "eda_pcb_constraints" && data.constraints) {
-      return `锁定 ${data.constraints.locked_refs?.length ?? 0} · 装配留空 ${data.constraints.assembly_clearances?.length ?? 0} · 保护出口 ${data.constraints.protected_exits?.length ?? 0}`;
+      const lockedLen = data.constraints.locked_refs_count ?? data.constraints.locked_refs?.length ?? 0;
+      const asmLen = data.constraints.assembly_clearances_count ?? data.constraints.assembly_clearances?.length ?? 0;
+      const exitLen = data.constraints.protected_exits_count ?? data.constraints.protected_exits?.length ?? 0;
+      return `锁定 ${lockedLen} · 装配留空 ${asmLen} · 保护出口 ${exitLen}`;
     }
     if (toolName === "eda_pcb_handoff_scan") {
       const uncertainCaps = (data.pcb?.decoupling_candidates ?? []).filter((c) => c.needs_ownership_confirm).length;
@@ -341,7 +365,9 @@ export function PcbChatToolCard({
           <div className="inline-flex items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-0.5 text-[11px] text-warning">
             <AlertTriangle size={12} />
             <span>
-              降质项与上一步一致（阻断 {unchangedDegBlocker} · 警告 {unchangedDegWarn}）
+              {unchangedDegHasCount
+                ? `降质项与上一步一致（阻断 ${unchangedDegBlocker} · 警告 ${unchangedDegWarn}）`
+                : "降质项与上一步一致（数量未知）"}
             </span>
           </div>
         )}

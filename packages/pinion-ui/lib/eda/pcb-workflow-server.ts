@@ -1,6 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { buildWorkflowStages, type PcbWorkflowStatusSnapshot } from "./pcb-workflow";
+import {
+  buildWorkflowStages,
+  type PcbWorkflowStatusSnapshot,
+  type PcbWorkflowV4Runtime,
+} from "./pcb-workflow";
+
+const DEFAULT_DAEMON_URL = "http://127.0.0.1:49620";
+const DEFAULT_V4_HEALTH_TIMEOUT_MS = 800;
 
 function safeFileMtime(filePath: string): number | null {
   try {
@@ -29,6 +36,87 @@ function scanModuleArtifacts(modulesDir: string): { count: number; latestMtime: 
   } catch {
     return { count: 0, latestMtime: null };
   }
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs: number,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as unknown;
+    return data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Optional live V4 daemon health probe querying `/api/eda/neural/status`,
+ * `/api/eda/pcb/rust-core/status`, and (when `cwd` is supplied) `/api/eda/pcb/gate/status`.
+ * Uses a short timeout and degrades gracefully to `null` when daemon is unreachable.
+ */
+export async function fetchDaemonV4Health(
+  daemonUrl?: string,
+  opts?: { cwd?: string; timeoutMs?: number },
+): Promise<PcbWorkflowV4Runtime | null> {
+  const baseUrl = (
+    daemonUrl?.trim() ||
+    process.env.EDA_DAEMON_URL?.trim() ||
+    DEFAULT_DAEMON_URL
+  ).replace(/\/+$/, "");
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_V4_HEALTH_TIMEOUT_MS;
+
+  const gateUrl = opts?.cwd?.trim()
+    ? `${baseUrl}/api/eda/pcb/gate/status?workspacePath=${encodeURIComponent(opts.cwd.trim())}`
+    : null;
+
+  const [neuralJson, rustJson, gateJson] = await Promise.all([
+    fetchJsonWithTimeout(`${baseUrl}/api/eda/neural/status`, timeoutMs),
+    fetchJsonWithTimeout(`${baseUrl}/api/eda/pcb/rust-core/status`, timeoutMs),
+    gateUrl ? fetchJsonWithTimeout(gateUrl, timeoutMs) : Promise.resolve(null),
+  ]);
+
+  if (!neuralJson && !rustJson) {
+    return null;
+  }
+
+  let neuralReady = false;
+  if (neuralJson && neuralJson.ok === true) {
+    if (neuralJson.enabled === false || neuralJson.runtimeReady === false) {
+      neuralReady = false;
+    } else if (neuralJson.runtimeReady === true) {
+      neuralReady = true;
+    } else if (neuralJson.enabled === true && Array.isArray(neuralJson.models)) {
+      neuralReady = neuralJson.models.some(
+        (m) => Boolean(m && typeof m === "object" && (m as { exists?: unknown }).exists === true),
+      );
+    }
+  }
+
+  const rustCoreReady = Boolean(
+    rustJson &&
+      rustJson.ok === true &&
+      (rustJson.available === true || rustJson.workerAlive === true),
+  );
+
+  const gateSnap =
+    gateJson && gateJson.ok === true && gateJson.snapshot && typeof gateJson.snapshot === "object"
+      ? (gateJson.snapshot as { phase?: unknown })
+      : null;
+  const gatePhase = typeof gateSnap?.phase === "string" ? gateSnap.phase : null;
+
+  return {
+    neuralReady,
+    rustCoreReady,
+    gatePhase,
+  };
 }
 
 /**
@@ -62,4 +150,20 @@ export function inspectPcbWorkflowStatus(cwd: string): PcbWorkflowStatusSnapshot
     },
     cwd,
   );
+}
+
+/**
+ * Async variant of `inspectPcbWorkflowStatus` that optionally enriches the snapshot
+ * with live V4 daemon runtime health (`neuralReady`, `rustCoreReady`, `gatePhase`).
+ */
+export async function inspectPcbWorkflowStatusWithV4(
+  cwd: string,
+  opts?: { daemonUrl?: string; timeoutMs?: number },
+): Promise<PcbWorkflowStatusSnapshot> {
+  const base = inspectPcbWorkflowStatus(cwd);
+  const v4Runtime = await fetchDaemonV4Health(opts?.daemonUrl, {
+    cwd,
+    timeoutMs: opts?.timeoutMs,
+  });
+  return v4Runtime ? { ...base, v4Runtime } : base;
 }

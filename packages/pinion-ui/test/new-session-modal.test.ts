@@ -176,7 +176,7 @@ describe("NewSessionModal name", () => {
       ).find((b) => (b.textContent ?? "").includes("PCB"));
       pcbBtn?.click();
     });
-    expect(nameInput().value).toBe("PCB 交接建档-CODER主板");
+    expect(nameInput().value).toBe("SCH 终审与 PCB 交接 (S4)-CODER主板");
 
     // Pick PCB Layout role
     await act(async () => {

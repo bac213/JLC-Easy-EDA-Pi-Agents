@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils";
 import { isTruncatedMessage, type AgentMessage, type ToolCallContent } from "@/lib/control/types";
 import { useI18n } from "./I18nProvider";
 import { Markdown } from "./Markdown";
-import { isPcbToolName, PcbChatToolCard } from "./pcb/PcbChatToolCard";
+import { canParsePcbPayload, isPcbToolName, PcbChatToolCard } from "./pcb/PcbChatToolCard";
 
 function formatArgs(args: Record<string, unknown>): string {
   try {
@@ -48,9 +48,9 @@ function imageSrc(img: ResultImage): string {
   return "data:" + (img.mimeType || "image/png") + ";base64," + img.data;
 }
 
-function extractOffloadMeta(
-  text: string,
-): { path: string; original_bytes?: number; total_lines?: number } | null {
+type OffloadMeta = { path: string; original_bytes?: number; total_lines?: number };
+
+function extractOffloadMeta(text: string): OffloadMeta | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith("{") || !trimmed.includes('"_offloaded"')) return null;
   try {
@@ -67,6 +67,19 @@ function extractOffloadMeta(
   } catch {
     return null;
   }
+}
+
+function extractOffloadMetas(texts: string[]): OffloadMeta[] {
+  const seen = new Set<string>();
+  const out: OffloadMeta[] = [];
+  for (const text of texts) {
+    const meta = extractOffloadMeta(text);
+    if (meta && !seen.has(meta.path)) {
+      seen.add(meta.path);
+      out.push(meta);
+    }
+  }
+  return out;
 }
 
 export function ToolCallCard({
@@ -100,18 +113,37 @@ export function ToolCallCard({
     (b): b is ResultImage => b?.type === "image" && typeof b.data === "string" && b.data.length > 0,
   );
 
-  const resultText = (() => {
-    if (liveText) return liveText;
-    if (!result) return "";
-    const text = resultBlocks
-      .filter((b) => typeof b?.text === "string")
-      .map((b) => String(b.text ?? ""))
-      .join("");
-    return text.length > 6000 ? text.slice(0, 6000) + "\n…(truncated)" : text;
+  const resultTextBlocks = resultBlocks
+    .filter((b) => typeof b?.text === "string")
+    .map((b) => String(b.text ?? ""));
+
+  // Prefer finalized `result` over stale `liveText`; separate full text (for structured JSON parsing,
+  // PCB card rendering, and per-block _offloaded extraction) from truncated <pre> display text.
+  const rawResultText = result ? resultTextBlocks.join("\n") : (liveText ?? "");
+
+  const resultText =
+    rawResultText.length > 6000 ? rawResultText.slice(0, 6000) + "\n…(truncated)" : rawResultText;
+
+  const pcbPayloadText = (() => {
+    if (running || isError || !isPcbToolName(call.name)) return null;
+    if (canParsePcbPayload(rawResultText)) return rawResultText;
+    for (const blk of resultTextBlocks) {
+      if (canParsePcbPayload(blk)) return blk;
+    }
+    return null;
   })();
 
-  const isPcbCard = !running && !isError && isPcbToolName(call.name) && Boolean(resultText);
-  const offloadMeta = !running && !isPcbCard ? extractOffloadMeta(resultText) : null;
+  const isPcbCard = pcbPayloadText !== null;
+  const offloadMetas = (() => {
+    if (running) return [];
+    const all = extractOffloadMetas(
+      resultTextBlocks.length > 0 ? resultTextBlocks : rawResultText ? [rawResultText] : [],
+    );
+    if (!isPcbCard) return all;
+    // Exclude the offload path already rendered inside PcbChatToolCard, keeping any additional receipts
+    const pcbOwnOffload = pcbPayloadText ? extractOffloadMeta(pcbPayloadText)?.path : undefined;
+    return pcbOwnOffload ? all.filter((m) => m.path !== pcbOwnOffload) : all;
+  })();
 
   // A rendered schematic or PCB review card is worth looking at right away, so it
   // opens itself — unless the user already decided.
@@ -216,10 +248,10 @@ export function ToolCallCard({
               <div className="mb-1.5 mt-3 text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
                 {running && !result ? t("tool.liveOutput") : t("tool.result")}
               </div>
-              {isPcbCard && (
+              {isPcbCard && pcbPayloadText && (
                 <PcbChatToolCard
                   toolName={call.name}
-                  resultText={resultText}
+                  resultText={pcbPayloadText}
                   previewSrc={resultImages[0] ? imageSrc(resultImages[0]) : undefined}
                   onOpenImage={resultImages[0] ? () => setZoom(0) : undefined}
                 />
@@ -244,16 +276,23 @@ export function ToolCallCard({
                   ))}
                 </div>
               )}
-              {offloadMeta && (
-                <div className="mb-2 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-raised/70 px-2.5 py-1 font-mono text-[11px] text-fg-secondary">
-                  <FileArchive size={12} className="shrink-0 text-accent" />
-                  <span>上下文卸载 → {offloadMeta.path}</span>
-                  {offloadMeta.original_bytes !== undefined && (
-                    <span className="text-fg-muted">
-                      ({(offloadMeta.original_bytes / 1024).toFixed(1)} KB
-                      {offloadMeta.total_lines !== undefined ? ` · ${offloadMeta.total_lines} 行` : ""})
-                    </span>
-                  )}
+              {offloadMetas.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {offloadMetas.map((meta) => (
+                    <div
+                      key={meta.path}
+                      className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-raised/70 px-2.5 py-1 font-mono text-[11px] text-fg-secondary"
+                    >
+                      <FileArchive size={12} className="shrink-0 text-accent" />
+                      <span>上下文卸载 → {meta.path}</span>
+                      {meta.original_bytes !== undefined && (
+                        <span className="text-fg-muted">
+                          ({(meta.original_bytes / 1024).toFixed(1)} KB
+                          {meta.total_lines !== undefined ? ` · ${meta.total_lines} 行` : ""})
+                        </span>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )}
               {(resultText || running) && (

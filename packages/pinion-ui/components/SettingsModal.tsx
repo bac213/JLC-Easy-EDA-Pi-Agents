@@ -5,6 +5,7 @@ import {
   Bot,
   Check,
   ChevronRight,
+  Cpu,
   Database,
   ExternalLink,
   FolderOpen,
@@ -25,6 +26,7 @@ import { useI18n } from "./I18nProvider";
 import { useTheme } from "./ThemeProvider";
 import { SelectDropdown } from "./SelectDropdown";
 import { ThemeSwatch } from "./ThemeMenu";
+import { NeuralModelsSettingsSection } from "./NeuralModelsSettingsSection";
 import { PartsMemorySettingsSection } from "./PartsMemorySettingsSection";
 import { ToolsSettingsSection } from "./ToolsSettingsSection";
 
@@ -93,6 +95,7 @@ export type NavSection =
   | "appearance"
   | "models"
   | "agents"
+  | "neural"
   | "tools"
   | "memory"
   | "subscriptions";
@@ -424,6 +427,7 @@ export function SettingsModal({
                 ["appearance", t("appearance.tab"), Sparkles],
                 ["models", isZh ? "模型" : "Models", Database],
                 ["agents", isZh ? "Agent 模型" : "Agent Models", Bot],
+                ["neural", isZh ? "神经模型" : "Neural Models", Cpu],
                 ["tools", isZh ? "搜索与视觉" : "Search & Vision", Globe],
                 ["memory", isZh ? "物料记忆与 RAG" : "Parts Memory & RAG", Layers],
                 ["subscriptions", isZh ? "订阅账号" : "Subscriptions", KeyRound],
@@ -492,6 +496,9 @@ export function SettingsModal({
 
             {/* SECTION: SEARCH, VISION & OCR */}
             {section === "tools" && <ToolsSettingsSection onFeedback={showToast} />}
+
+            {/* SECTION: LOCAL EDA NEURAL MODELS */}
+            {section === "neural" && <NeuralModelsSettingsSection onFeedback={showToast} />}
 
             {/* SECTION: PARTS MEMORY & HYBRID RAG */}
             {section === "memory" && (

@@ -209,7 +209,7 @@ describe("M5 workbench 4-step guide & SSR components", () => {
     );
     expect(barHtml).toContain("PCB 五阶段");
     expect(barHtml).toContain("2/5");
-    expect(barHtml).toContain("交接建档");
+    expect(barHtml).toContain("终审与交接");
     expect(barHtml).toContain("整板规划");
     expect(barHtml).toContain("局部精修");
     expect(barHtml).toContain("跨模组干线");

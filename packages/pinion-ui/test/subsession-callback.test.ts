@@ -169,4 +169,110 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     expect(auditPrompt).toContain("pass_with_warnings");
     expect(auditPrompt).toContain(".eda-agent/audit-report.md");
   });
+
+  test("formats V4 PCB stage relay wakeup prompts across handoff -> floorplan -> parallel layout -> trunk -> review", () => {
+    const handoffPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-handoff",
+      childSessionName: "[PCB交接] 交接建档",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-mark_brief_ready",
+      role: "pcb_handoff",
+      gateAction: "mark_brief_ready",
+      gatePhase: "p1_ready",
+      summary: "全板 100% 器件归属与 DNP 表已落盘",
+    });
+    expect(handoffPrompt).toContain("PCB 交接建档子会话");
+    expect(handoffPrompt).toContain('role="pcb_floorplan"');
+
+    const lockPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-fp1",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-lock_floorplan",
+      role: "pcb_floorplan",
+      gateAction: "lock_floorplan",
+      gatePhase: "p2_local_layout",
+      pendingModules: [
+        { moduleId: "mod_ic_star", status: "pending", archetype: "ic_star" },
+        { moduleId: "mod_bpf_array", status: "pending", archetype: "hybrid_bank" },
+      ],
+    });
+    expect(lockPrompt).toContain("mod_ic_star[ic_star]:pending");
+    expect(lockPrompt).toContain("mod_bpf_array[hybrid_bank]:pending");
+    expect(lockPrompt).toContain('role="pcb_layout"');
+
+    const layoutMidPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-lay1",
+      parentSessionId: "parent-orch-1",
+      taskId: "mod_ic_star",
+      role: "pcb_layout",
+      moduleId: "mod_ic_star",
+      dispatchEpoch: 1,
+      gateAction: "complete_local",
+      gatePhase: "p2_local_layout",
+    });
+    expect(layoutMidPrompt).toContain("mod_ic_star (dispatchEpoch=1)");
+    expect(layoutMidPrompt).toContain("不要轮询");
+
+    const layoutAllDonePrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-lay2",
+      parentSessionId: "parent-orch-1",
+      taskId: "mod_bpf_array",
+      role: "pcb_layout",
+      moduleId: "mod_bpf_array",
+      dispatchEpoch: 2,
+      gateAction: "complete_local",
+      gatePhase: "p3_trunk_routing",
+    });
+    expect(layoutAllDonePrompt).toContain("p3_trunk_routing");
+    expect(layoutAllDonePrompt).toContain('role="pcb_floorplan"');
+
+    const trunkBlockedPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-trunk",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-complete_trunk",
+      role: "pcb_floorplan",
+      gateAction: "complete_trunk",
+      gatePhase: "p2_local_layout",
+      blockedModules: ["mod_bpf_array"],
+    });
+    expect(trunkBlockedPrompt).toContain("出口受阻待返工模块：mod_bpf_array");
+    expect(trunkBlockedPrompt).toContain("pcb_layout");
+
+    const trunkDonePrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-trunk2",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-complete_trunk",
+      role: "pcb_floorplan",
+      gateAction: "complete_trunk",
+      gatePhase: "p4_review",
+    });
+    expect(trunkDonePrompt).toContain('role="pcb_review"');
+
+    const reviewDispatchPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-rev",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-submit_review",
+      role: "pcb_review",
+      gateAction: "submit_review",
+      gatePhase: "awaiting_user_redispatch_confirm",
+      dispatchQueue: [
+        { id: "dq-1", targetStage: "p2_local_layout", moduleId: "mod_bpf_array", reason: "磁环间距偏近" },
+      ],
+    });
+    expect(reviewDispatchPrompt).toContain("严禁静默自动回派");
+    expect(reviewDispatchPrompt).toContain("ask_user");
+    expect(reviewDispatchPrompt).toContain("confirm_redispatch");
+    expect(reviewDispatchPrompt).toContain("[dq-1]");
+
+    const reviewPassedPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-rev2",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-complete_review",
+      role: "pcb_review",
+      gateAction: "complete_review",
+      gatePhase: "passed",
+    });
+    expect(reviewPassedPrompt).toContain("passed");
+    expect(reviewPassedPrompt).toContain("制板准备就绪");
+  });
 });

@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import path from "node:path";
+import { mkdir, utimes } from "node:fs/promises";
 import { getDb } from "@/lib/db";
 import { sessions } from "@/lib/db/schema";
 import {
@@ -191,6 +193,49 @@ describe("process inventory and manual stop", () => {
     expect(again).not.toBe(client);
     await again.send({ type: "prompt", message: "back" });
     await settled;
+  });
+
+  test("refreshes changed role tools on the same session after the active turn settles", async () => {
+    const { id, cwd } = await makeRow();
+    const db = await getDb();
+    db.update(sessions).set({ agentRole: "selection" }).where(eq(sessions.id, id)).run();
+    const piHome = path.join(cwd, "pi-home");
+    const extensionDir = path.join(piHome, "extensions", "eda-tools");
+    await mkdir(extensionDir, { recursive: true });
+    const entryPath = path.join(extensionDir, "index.ts");
+    const helperPath = path.join(extensionDir, "helper.ts");
+    await Bun.write(entryPath, 'import "./helper";');
+    await Bun.write(helperPath, "export const version = 1;");
+    const newerThanBundledAssets = new Date("2100-01-01");
+    await utimes(entryPath, newerThanBundledAssets, newerThanBundledAssets);
+
+    const restore = installFakePi({ PI_CODING_AGENT_DIR: piHome, FAKE_PI_SLOW_TURN_MS: "250" });
+    try {
+      const first = await ensureClient(id);
+      expect(first.spawnArgs).toContain(entryPath);
+      const sessionFile = db.select().from(sessions).where(eq(sessions.id, id)).get()?.piSessionFile;
+      expect(sessionFile).toBeTruthy();
+      const started = waitFor(id, "agent_start");
+      const settled = waitFor(id, "agent_settled");
+      await first.send({ type: "prompt", message: "finish this turn" });
+      await started;
+      await Bun.write(helperPath, "export const version = 22;");
+      expect(await ensureClient(id)).toBe(first);
+      await settled;
+
+      const [replacement, concurrent] = await Promise.all([ensureClient(id), ensureClient(id)]);
+      expect(replacement).not.toBe(first);
+      expect(concurrent).toBe(replacement);
+      expect(first.alive).toBe(false);
+      expect(replacement.spawnArgs).toContain(sessionFile!);
+      expect(await ensureClient(id)).toBe(replacement);
+
+      const resumed = waitFor(id, "agent_settled");
+      await replacement.send({ type: "prompt", message: "continue here" });
+      await resumed;
+    } finally {
+      restore();
+    }
   });
 
   test("force kill stops the process; stopping nothing reports false", async () => {

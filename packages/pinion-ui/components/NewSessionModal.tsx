@@ -17,23 +17,23 @@ interface RoleOption {
 }
 
 const SCH_ROLE_OPTIONS: RoleOption[] = [
-  { id: "orchestrator", modelRole: "orchestrator", zh: "编排", en: "Orchestrator", hintZh: "需求拆解 · plan.yaml", hintEn: "Planning · plan.yaml" },
-  { id: "selection", modelRole: "selection", zh: "选型", en: "Selection", hintZh: "搜料 · PDF 手册 · circuit.yaml", hintEn: "Parts · PDF · circuit.yaml" },
-  { id: "script", modelRole: "script", zh: "脚本", en: "Script", hintZh: "按图画原理图 · 回读自检", hintEn: "Schematic draw · verify" },
-  { id: "audit", modelRole: "audit", zh: "审计", en: "Audit", hintZh: "出页归位 · 版面重排 · 栅格 · 全图复核", hintEn: "Homing · Reflow · Grid · Full Audit" },
+  { id: "orchestrator", modelRole: "orchestrator", zh: "编排", en: "Orchestrator", hintZh: "SCH + PCB 全链路总编排主脑 · plan.yaml · 子会话调度", hintEn: "Full-chain SCH + PCB orchestrator · plan.yaml" },
+  { id: "selection", modelRole: "selection", zh: "选型", en: "Selection", hintZh: "搜料 · PDF 手册 · MNA 电气校验 · circuit.yaml", hintEn: "Parts · PDF · MNA verify · circuit.yaml" },
+  { id: "script", modelRole: "script", zh: "脚本", en: "Script", hintZh: "按图画原理图 · Draft 先验 · 回读自检", hintEn: "Schematic draw · Draft prior · verify" },
+  { id: "audit", modelRole: "audit", zh: "终审与交接 (S4)", en: "Audit & Handoff (S4)", hintZh: "原理图终审 + PCB 交接建档二合一（audit-report + pcb-brief）", hintEn: "Unified S4 SCH audit + pcb-brief.yaml handoff" },
   { id: "general", modelRole: "general", zh: "通用", en: "General", hintZh: "自由对话", hintEn: "Freeform" },
 ];
 
 const PCB_ROLE_OPTIONS: RoleOption[] = [
-  { id: "pcb_handoff", modelRole: "pcb_handoff", zh: "PCB 交接建档", en: "PCB Handoff", hintZh: "Stage 1 · 信号分类 · IC↔退耦归属 · pcb-brief.yaml", hintEn: "Stage 1 · Signal brief & IC decoupling map" },
-  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 整板规划", en: "PCB Floorplan", hintZh: "Stage 2 & 4 · 电源树/主件分区 · 跨模组干线连线", hintEn: "Stage 2 & 4 · Floorplan & inter-module trunks" },
-  { id: "pcb_layout", modelRole: "pcb_layout", zh: "PCB 局部布局", en: "PCB Layout", hintZh: "Stage 3 · 局部信号权重 · 识破脚本降质 · 补线精修", hintEn: "Stage 3 · Local layout, anti-degradation & patch route" },
-  { id: "pcb_review", modelRole: "pcb_review", zh: "PCB 终审调优", en: "PCB Review", hintZh: "Stage 5 · 全板 DRC/DFM · 跨图排查 · 整体调优", hintEn: "Stage 5 · Full audit, DRC/DFM & global polish" },
+  { id: "audit", modelRole: "audit", zh: "SCH 终审与 PCB 交接 (S4)", en: "SCH Signoff & PCB Handoff (S4)", hintZh: "Stage 1 · 审图 + 100% 器件归属 + pcb-brief.yaml 二合一", hintEn: "Stage 1 · Unified S4 audit & pcb-brief.yaml handoff" },
+  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 整板规划", en: "PCB Floorplan", hintZh: "P1 & P3 · Macro 宏观划区锁工单 · 跨模组干线连线", hintEn: "P1 & P3 · Macro floorplan workorders & inter-module trunks" },
+  { id: "pcb_layout", modelRole: "pcb_layout", zh: "PCB 局部布局", en: "PCB Layout", hintZh: "P2 · 2A 微操 / 2B 阵列 / 2C 功率环 · 互斥工单精修", hintEn: "P2 · 2A Micro / 2B Array / 2C Power loop bound workorder" },
+  { id: "pcb_review", modelRole: "pcb_review", zh: "PCB 终审调优", en: "PCB Review", hintZh: "P4 · 五契约交叉审计 · 同版官方 DRC · 经验回写", hintEn: "P4 · 5-contract audit, official DRC & lesson feedback" },
   { id: "general", modelRole: "general", zh: "PCB 通用", en: "PCB General", hintZh: "自由问答与板级调试", hintEn: "Freeform board Q&A" },
 ];
 
 function defaultRoleFor(domain: DesignDomain, isSub: boolean): SessionRole {
-  if (domain === "pcb") return isSub ? "pcb_layout" : "pcb_handoff";
+  if (domain === "pcb") return isSub ? "pcb_layout" : "audit";
   return isSub ? "selection" : "orchestrator";
 }
 

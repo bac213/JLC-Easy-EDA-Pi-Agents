@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { inspectPcbWorkflowStatus } from "@/lib/eda/pcb-workflow-server";
+import { inspectPcbWorkflowStatusWithV4 } from "@/lib/eda/pcb-workflow-server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,7 +34,7 @@ export async function GET(req: Request) {
     return Response.json({ ok: false, error: "工作区目录不存在" }, { status: 404 });
   }
 
-  const snapshot = inspectPcbWorkflowStatus(resolved);
+  const snapshot = await inspectPcbWorkflowStatusWithV4(resolved, { timeoutMs: 400 });
   return Response.json(snapshot, {
     status: 200,
     headers: { "Cache-Control": "no-store" },

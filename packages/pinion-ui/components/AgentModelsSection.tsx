@@ -43,11 +43,11 @@ const ROLE_META: ReadonlyArray<{
   {
     id: "orchestrator",
     domain: "sch",
-    zh: "编排主会话",
-    en: "Orchestrator",
+    zh: "SCH + PCB 全链路总编排主脑",
+    en: "Full-Chain Orchestrator (SCH + PCB)",
     badgeCls: "bg-accent/15 text-accent border-accent/30",
-    descZh: "全局架构拆解、读原理图审查、维护 plan.yaml 与派发验收子会话",
-    descEn: "Architecture planning, schematic review, plan.yaml & subsession dispatch",
+    descZh: "SCH + PCB 全链路总编排主脑：需求拆解、架构规划、plan.yaml 维护与 SCH/PCB 全阶段子会话自动调度",
+    descEn: "Full-chain SCH + PCB orchestrator: planning, architecture, plan.yaml & automated subsession dispatch across SCH and PCB",
     fallbackHintZh: "留空则使用 Pi 全局默认模型",
     fallbackHintEn: "Blank uses Pi global default",
   },
@@ -76,13 +76,13 @@ const ROLE_META: ReadonlyArray<{
   {
     id: "audit",
     domain: "sch",
-    zh: "审图审计会话",
-    en: "Audit",
+    zh: "SCH 终审与 PCB 交接 (S4)",
+    en: "SCH Signoff & PCB Handoff (S4)",
     badgeCls: "bg-info/15 text-info border-info/30",
-    descZh: "图页完工整理与全工程审计（出页归位、刚体版面重排、栅格对齐、DRC 与蓝图全图复核；推荐配支持看图的强推理模型）",
-    descEn: "Page polish & full-project audit (homing, reflow, grid snap, DRC & blueprint verification; vision model recommended)",
-    fallbackHintZh: "留空则自动继承父会话模型（无父会话时用 Pi 默认）",
-    fallbackHintEn: "Blank inherits parent session model",
+    descZh: "S4 二合一角色：原理图终审与保拓扑整修（audit-report.md）+ 同步产出 PCB 交接档案（pcb-brief.yaml，含 100% 器件互斥归属、DNP 表与 Layout 规范），兼容 Agent 自画图与人工手绘图",
+    descEn: "Unified S4 role: SCH audit & polish (audit-report.md) + PCB handoff brief (pcb-brief.yaml with exclusive ownership, DNP & guidelines)",
+    fallbackHintZh: "留空则自动继承父会话模型（原 PCB 交接建档已合并至此角色）",
+    fallbackHintEn: "Blank inherits parent session model (replaces legacy standalone PCB Handoff)",
   },
   {
     id: "general",
@@ -94,17 +94,6 @@ const ROLE_META: ReadonlyArray<{
     descEn: "Unrestricted freeform chat & debugging session",
     fallbackHintZh: "留空则使用 Pi 全局默认模型",
     fallbackHintEn: "Blank uses Pi global default",
-  },
-  {
-    id: "pcb_handoff",
-    domain: "pcb",
-    zh: "PCB 交接建档",
-    en: "PCB Handoff",
-    badgeCls: "bg-info/15 text-info border-info/30",
-    descZh: "Stage 1 · 拉起既有原理图契约或扫描手绘原理图，生成信号属性与 IC↔退耦/外围归属契约（pcb-brief.yaml）",
-    descEn: "Stage 1 · Lifts existing contracts or scans hand-drawn schematics into pcb-brief.yaml (signal classes & IC decoupling ownership)",
-    fallbackHintZh: "独立 PCB 角色配置，绝不回退原理图脚本模型",
-    fallbackHintEn: "Dedicated PCB role; never falls back to SCH script",
   },
   {
     id: "pcb_floorplan",
@@ -410,11 +399,11 @@ export function AgentModelsSection({
               <span className="text-[12px] font-medium text-fg-secondary">
                 {isPcb
                   ? isZh
-                    ? "印制板设计角色（5 阶段独立配置 · 不回退脚本角色）"
-                    : "PCB Design Roles (5-stage independent config · no script fallback)"
+                    ? "印制板设计角色（P1–P4 独立配置 · 交接建档已合并至 S4 · 不回退脚本角色）"
+                    : "PCB Design Roles (P1–P4 independent config · handoff unified into S4 · no script fallback)"
                   : isZh
-                    ? "原理图设计角色"
-                    : "Schematic Design Roles"}
+                    ? "原理图与全链路调度角色"
+                    : "Orchestrator & Schematic Roles"}
               </span>
             </div>
             {domainRoles.map((role) => {

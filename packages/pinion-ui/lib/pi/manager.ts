@@ -13,7 +13,8 @@ import {
   serializeMessageForCache,
 } from "./message-cache";
 import { PiRpcClient } from "./rpc-client";
-import { buildRoleSpawnConfig } from "./roles";
+import { buildRoleSpawnConfig, normalizeAgentRole } from "./roles";
+import { registerAgentIdentity, revokeAgentIdentity } from "./identityClient";
 import type { PiEvent, RpcResponse } from "./types";
 import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control/types";
 
@@ -109,9 +110,15 @@ interface ManagedEntry {
   pendingDialogs: Map<string, PiEvent>;
 }
 
+export interface SessionIdentityScope {
+  moduleId?: string | null;
+  dispatchEpoch?: number | null;
+}
+
 declare global {
   var __pinionManaged: Map<string, ManagedEntry> | undefined;
   var __pinionInflight: Map<string, Promise<PiRpcClient>> | undefined;
+  var __pinionSessionScopes: Map<string, SessionIdentityScope> | undefined;
   var __pinionGlobalClient: PiRpcClient | undefined;
   var __pinionGlobalDetach: (() => void) | undefined;
   var __pinionGlobalStartedAt: number | undefined;
@@ -121,6 +128,41 @@ declare global {
 function managedMap(): Map<string, ManagedEntry> {
   if (!globalThis.__pinionManaged) globalThis.__pinionManaged = new Map();
   return globalThis.__pinionManaged;
+}
+
+function sessionScopeMap(): Map<string, SessionIdentityScope> {
+  if (!globalThis.__pinionSessionScopes) globalThis.__pinionSessionScopes = new Map();
+  return globalThis.__pinionSessionScopes;
+}
+
+/** Attach V4 PCB workorder scope (`moduleId` / `dispatchEpoch`) to a session before spawn. */
+export function setSessionIdentityScope(webId: string, scope: SessionIdentityScope): void {
+  const id = webId.trim();
+  if (!id) return;
+  const moduleId = scope.moduleId?.trim() || null;
+  const dispatchEpoch =
+    typeof scope.dispatchEpoch === "number" &&
+    Number.isFinite(scope.dispatchEpoch) &&
+    scope.dispatchEpoch > 0
+      ? Math.floor(scope.dispatchEpoch)
+      : null;
+  if (!moduleId && dispatchEpoch == null) {
+    sessionScopeMap().delete(id);
+    return;
+  }
+  sessionScopeMap().set(id, { moduleId, dispatchEpoch });
+}
+
+export function getSessionIdentityScope(webId: string): SessionIdentityScope | null {
+  const id = webId.trim();
+  if (!id) return null;
+  return sessionScopeMap().get(id) ?? null;
+}
+
+export function clearSessionIdentityScope(webId: string): void {
+  const id = webId.trim();
+  if (!id) return;
+  sessionScopeMap().delete(id);
 }
 
 /** Broadcast a server-side synthesized event to SSE subscribers. */
@@ -249,6 +291,7 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
   const onExit = (info: unknown) => {
     const entry = managedMap().get(webId);
     entry?.pendingDialogs.clear();
+    void revokeAgentIdentity({ sessionId: webId });
     entry?.emitter.emit("sse", {
       type: "client_exit",
       info,
@@ -340,7 +383,35 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
 
   enforceProcessCap();
 
-  const roleConfig = buildRoleSpawnConfig(row.agentRole, row.cwd, webId, row.targetPage);
+  const normalizedRole = normalizeAgentRole(row.agentRole);
+  const scope = getSessionIdentityScope(webId);
+  const moduleId = scope?.moduleId?.trim() || undefined;
+  const dispatchEpoch =
+    typeof scope?.dispatchEpoch === "number" &&
+    Number.isFinite(scope.dispatchEpoch) &&
+    scope.dispatchEpoch > 0
+      ? Math.floor(scope.dispatchEpoch)
+      : undefined;
+
+  const identityReg = webId.trim()
+    ? await registerAgentIdentity({
+        sessionId: webId,
+        role: normalizedRole,
+        cwd: row.cwd,
+        targetPage: row.targetPage ?? undefined,
+        moduleId,
+        dispatchEpoch,
+      })
+    : { ok: false };
+
+  const roleConfig = buildRoleSpawnConfig(row.agentRole, row.cwd, webId, row.targetPage, {
+    identityToken: identityReg.ok ? identityReg.identityToken : null,
+    moduleId: moduleId ?? null,
+    dispatchEpoch: dispatchEpoch ?? null,
+  });
+  const childExtraEnv: Record<string, string> = { ...roleConfig.extraEnv };
+  delete childExtraEnv.EDA_CONTROL_SECRET;
+
   const client = PiRpcClient.spawn({
     cwd: row.cwd,
     sessionFile: row.piSessionFile,
@@ -350,7 +421,7 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
     model: row.modelId,
     thinkingLevel: row.thinkingLevel,
     extraCliArgs: roleConfig.extraCliArgs,
-    extraEnv: roleConfig.extraEnv,
+    extraEnv: childExtraEnv,
   });
 
   let emitter = existing?.emitter;
@@ -503,6 +574,7 @@ export function stopProcess(
   entry.turnStartedAt = null;
   entry.pendingDialogs.clear();
   entry.detach = () => {};
+  void revokeAgentIdentity({ sessionId });
   entry.emitter.emit("sse", {
     type: "client_exit",
     reason: opts.reason ?? (opts.force ? "killed" : "stopped"),
@@ -570,6 +642,7 @@ function reapEntry(entry: ManagedEntry, reason: "idle" | "cap"): void {
   entry.turnStartedAt = null;
   entry.pendingDialogs.clear();
   entry.detach = () => {};
+  void revokeAgentIdentity({ sessionId: entry.webId });
   console.log(`[pi] reaped ${reason} process for session ${entry.webId}`);
 }
 
@@ -588,6 +661,7 @@ function ensureSweeper(): void {
 }
 
 export function destroyClient(webId: string): void {
+  clearSessionIdentityScope(webId);
   const entry = managedMap().get(webId);
   if (!entry) return;
   // Keep the SSE emitter alive briefly so the UI can observe client_exit.
@@ -597,6 +671,7 @@ export function destroyClient(webId: string): void {
   } catch {
     /* noop */
   }
+  void revokeAgentIdentity({ sessionId: webId });
   entry.emitter.emit("sse", { type: "client_exit", reason: "disposed" });
   managedMap().delete(webId);
 }

@@ -87,7 +87,12 @@ interface Harness {
   dispose: () => Promise<void>;
 }
 
-async function mount(initial: AgentMessage | null): Promise<Harness> {
+async function mount(
+  initial: AgentMessage | null,
+  callOverride: ToolCallContent = CALL,
+  defaultOpen = false,
+  liveText?: string,
+): Promise<Harness> {
   const win = installDom();
   const container = win.document.createElement("div");
   win.document.body.appendChild(container);
@@ -95,7 +100,7 @@ async function mount(initial: AgentMessage | null): Promise<Harness> {
   const { ToolCallCard } = await import("@/components/ToolCallCard");
   let root: Root | null = null;
   const render = (next: AgentMessage | null) =>
-    createElement(ToolCallCard, { call: CALL, result: next, defaultOpen: false });
+    createElement(ToolCallCard, { call: callOverride, result: next, defaultOpen, liveText });
   await act(async () => {
     root = createRoot(container as unknown as Element);
     root.render(render(initial));
@@ -216,6 +221,151 @@ describe("ToolCallCard", () => {
     try {
       await h.click(headerButton(h.container));
       expect(h.container.textContent).toContain("输出过大");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("P1-11: PCB result > 6000 chars still renders PcbChatToolCard, image preview, and offload badge", async () => {
+    const pcbCall: ToolCallContent = {
+      type: "toolCall",
+      id: "pcb-big",
+      name: "eda_pcb_inspect_selection",
+      arguments: {},
+    };
+    const bigPayload = JSON.stringify({
+      ok: true,
+      anchor: { ref: "CODER", name: "AK5552VN" },
+      workbench_url: "/pcb-layout?session=s1&proposal=p1",
+      metrics: { moveCount: 30, maxMm: 7.22, crossings: 4 },
+      degradations: [],
+      moves_compact: Array.from({ length: 80 }, (_, i) => `C${i}|100nF|$2N${i}|pin1|rot90|R|xy[-8.4,-4.3]|sz[1.6,0.8]|mm4.5|extra_pad_info_padding_text`),
+      _offloaded: {
+        path: ".eda-agent/offload/s1/001-inspect.yaml",
+        original_bytes: 28900,
+        total_lines: 420,
+      },
+    });
+    expect(bigPayload.length).toBeGreaterThan(6500);
+    const bigMsg = {
+      role: "toolResult",
+      toolCallId: "pcb-big",
+      toolName: "eda_pcb_inspect_selection",
+      content: [
+        { type: "text", text: bigPayload },
+        { type: "image", data: "AAAA", mimeType: "image/png" },
+      ],
+      timestamp: 2,
+    } as unknown as AgentMessage;
+
+    const h = await mount(bigMsg, pcbCall);
+    try {
+      expect(h.container.textContent).toContain("Stage 3 · 局部体检");
+      expect(h.container.textContent).toContain("CODER");
+      expect(h.container.textContent).toContain("完整明细已卸载至 .eda-agent/offload/s1/001-inspect.yaml");
+      expect(h.container.querySelector("img")).not.toBeNull();
+      // Raw <pre> still truncates display at 6000 chars
+      expect(h.container.textContent).toContain("…(truncated)");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("P1-11: malformed PCB JSON falls back to generic image and text instead of hiding preview", async () => {
+    const pcbCall: ToolCallContent = {
+      type: "toolCall",
+      id: "pcb-bad",
+      name: "eda_pcb_trial_edit",
+      arguments: {},
+    };
+    const badMsg = {
+      role: "toolResult",
+      toolCallId: "pcb-bad",
+      toolName: "eda_pcb_trial_edit",
+      content: [
+        { type: "text", text: '{"ok":true,"broken_json": ' },
+        { type: "image", data: "BBBB", mimeType: "image/png" },
+      ],
+      timestamp: 3,
+    } as unknown as AgentMessage;
+
+    const h = await mount(badMsg, pcbCall);
+    try {
+      expect(h.container.querySelector("img")).not.toBeNull();
+      expect(h.container.textContent).toContain("broken_json");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("P1-11: non-PCB tool > 6000 chars still renders _offloaded pill", async () => {
+    const netCall: ToolCallContent = {
+      type: "toolCall",
+      id: "net-big",
+      name: "eda_query",
+      arguments: {},
+    };
+    const bigPayload = JSON.stringify({
+      ok: true,
+      method: "sch.getAll",
+      sample: ["x".repeat(6500)],
+      _offloaded: {
+        path: ".eda-agent/offload/s1/002-eda_query.yaml",
+        original_bytes: 32000,
+        total_lines: 500,
+      },
+    });
+    expect(bigPayload.length).toBeGreaterThan(6500);
+    const bigMsg = {
+      role: "toolResult",
+      toolCallId: "net-big",
+      toolName: "eda_query",
+      content: [{ type: "text", text: bigPayload }],
+      timestamp: 4,
+    } as unknown as AgentMessage;
+
+    const h = await mount(bigMsg, netCall, true);
+    try {
+      expect(h.container.textContent).toContain("上下文卸载 → .eda-agent/offload/s1/002-eda_query.yaml");
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  test("P2-R4: multi-text-block result with structuredContent offload renders offload pill and final result overrides stale liveText", async () => {
+    const mcpCall: ToolCallContent = {
+      type: "toolCall",
+      id: "mcp-multi",
+      name: "mcp__custom__query",
+      arguments: {},
+    };
+    const multiMsg = {
+      role: "toolResult",
+      toolCallId: "mcp-multi",
+      toolName: "mcp__custom__query",
+      content: [
+        { type: "text", text: "ok" },
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: true,
+            _structured_content_offloaded: true,
+            _offloaded: {
+              path: ".eda-agent/offload/s1/003-structured.yaml",
+              original_bytes: 14200,
+              total_lines: 260,
+            },
+          }),
+        },
+      ],
+      timestamp: 5,
+    } as unknown as AgentMessage;
+
+    // Pass stale liveText alongside finalized result to confirm finalized result wins
+    const h = await mount(multiMsg, mcpCall, true, "stale streaming text without offload receipt");
+    try {
+      expect(h.container.textContent).toContain("上下文卸载 → .eda-agent/offload/s1/003-structured.yaml");
+      expect(h.container.textContent).not.toContain("stale streaming text");
     } finally {
       await h.dispose();
     }

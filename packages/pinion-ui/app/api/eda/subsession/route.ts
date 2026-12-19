@@ -3,17 +3,81 @@ import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
 import { sessions as sessionsTable } from "@/lib/db/schema";
 import { mapControlError, ok, readJson } from "@/lib/api";
-import { sessionProcessStates } from "@/lib/control/types";
-import { getPendingDialogs } from "@/lib/pi/manager";
+import {
+  normalizePcbRole,
+  sessionProcessStates,
+  type PcbSessionRole,
+} from "@/lib/control/types";
+import {
+  getPendingDialogs,
+  getSessionIdentityScope,
+  setSessionIdentityScope,
+} from "@/lib/pi/manager";
 import { scheduleParentWakeup } from "@/lib/eda/subsessionCallback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const DAEMON_URL = (process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620").replace(
-  /\/+$/,
-  "",
-);
+function getDaemonUrl(): string {
+  return (process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620").replace(/\/+$/, "");
+}
+
+type SubsessionDispatchRole = "selection" | "script" | "audit" | PcbSessionRole;
+
+function isPcbSubsessionRole(role: SubsessionDispatchRole): role is PcbSessionRole {
+  return (
+    role === "pcb_handoff" ||
+    role === "pcb_floorplan" ||
+    role === "pcb_layout" ||
+    role === "pcb_review"
+  );
+}
+
+function normalizeDispatchRole(raw?: string | null): SubsessionDispatchRole {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "script") return "script";
+  if (clean === "audit") return "audit";
+  const pcb = normalizePcbRole(clean);
+  if (pcb) return pcb;
+  return "selection";
+}
+
+interface PcbGateIdentityInput {
+  workspacePath?: string;
+  projectUuid?: string;
+  pcbUuid?: string;
+  boardRevision?: string;
+}
+
+interface PcbRegionBoxLike {
+  minXMm?: number;
+  minYMm?: number;
+  maxXMm?: number;
+  maxYMm?: number;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+}
+
+interface PcbGateModuleSnapshot {
+  moduleId: string;
+  subType?: string;
+  archetype?: string;
+  refs?: string[];
+  dnpRefs?: string[];
+  regionBox?: PcbRegionBoxLike;
+  regionBoxMm?: PcbRegionBoxLike;
+  status?: string;
+  dispatchEpoch?: number;
+}
+
+interface PcbGateStatusSnapshot {
+  phase?: string;
+  floorplanLocked?: boolean;
+  boardRevision?: string | null;
+  modules: PcbGateModuleSnapshot[];
+}
 
 interface PlanTask {
   id: string;
@@ -55,7 +119,7 @@ const LOCKED_OR_LATER = new Set(["selection_locked", "scripting", "completed"]);
 
 async function fetchDaemonPlan(cwd: string): Promise<PlanYaml | null> {
   try {
-    const res = await fetch(`${DAEMON_URL}/api/workflow/plan?cwd=${encodeURIComponent(cwd)}`, {
+    const res = await fetch(`${getDaemonUrl()}/api/workflow/plan?cwd=${encodeURIComponent(cwd)}`, {
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) return null;
@@ -69,7 +133,7 @@ async function fetchDaemonPlan(cwd: string): Promise<PlanYaml | null> {
 async function fetchDaemonModule(cwd: string, taskId: string): Promise<ModuleArtifactSummary | null> {
   try {
     const res = await fetch(
-      `${DAEMON_URL}/api/workflow/module?cwd=${encodeURIComponent(cwd)}&task_id=${encodeURIComponent(taskId)}`,
+      `${getDaemonUrl()}/api/workflow/module?cwd=${encodeURIComponent(cwd)}&task_id=${encodeURIComponent(taskId)}`,
       { signal: AbortSignal.timeout(5000) },
     );
     if (!res.ok) return null;
@@ -85,7 +149,7 @@ async function updateDaemonTaskStatus(
   status: PlanTask["status"],
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const res = await fetch(`${DAEMON_URL}/api/workflow/task-status`, {
+    const res = await fetch(`${getDaemonUrl()}/api/workflow/task-status`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cwd, task_id: taskId, status }),
@@ -95,6 +159,60 @@ async function updateDaemonTaskStatus(
     return { ok: Boolean(res.ok && data.ok), error: data.error };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function fetchDaemonPcbGateStatus(
+  identity: PcbGateIdentityInput,
+): Promise<PcbGateStatusSnapshot | null> {
+  const url = `${getDaemonUrl()}/api/eda/pcb/gate/status`;
+  const parseResponse = async (res: Response): Promise<PcbGateStatusSnapshot | null> => {
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      snapshot?: {
+        phase?: unknown;
+        floorplanLocked?: unknown;
+        boardRevision?: unknown;
+        modules?: unknown;
+      };
+    };
+    if (!data?.ok || !data.snapshot || typeof data.snapshot !== "object") return null;
+    const modules = Array.isArray(data.snapshot.modules)
+      ? (data.snapshot.modules as PcbGateModuleSnapshot[])
+      : [];
+    return {
+      phase: typeof data.snapshot.phase === "string" ? data.snapshot.phase : undefined,
+      floorplanLocked:
+        typeof data.snapshot.floorplanLocked === "boolean"
+          ? data.snapshot.floorplanLocked
+          : undefined,
+      boardRevision:
+        typeof data.snapshot.boardRevision === "string" ? data.snapshot.boardRevision : null,
+      modules,
+    };
+  };
+
+  try {
+    const first = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "status", identity }),
+      signal: AbortSignal.timeout(3000),
+    });
+    const parsedFirst = await parseResponse(first);
+    if (parsedFirst) return parsedFirst;
+
+    // Fallback for daemon versions where POST /api/eda/pcb/gate/status returns snapshot when action is omitted
+    const second = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identity }),
+      signal: AbortSignal.timeout(3000),
+    });
+    return await parseResponse(second);
+  } catch {
+    return null;
   }
 }
 
@@ -117,7 +235,7 @@ async function ensureDaemonSchematicPage(
   error?: string;
 }> {
   try {
-    const res = await fetch(`${DAEMON_URL}/api/eda/sch/ensure-page`, {
+    const res = await fetch(`${getDaemonUrl()}/api/eda/sch/ensure-page`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ role: "orchestrator", target_page: targetPage }),
@@ -154,12 +272,12 @@ function buildAuditDispatchBrief(
   const lines: string[] = [];
   const scopeDesc =
     auditScope === "project"
-      ? "全工程整体审计（跨全部分页）"
+      ? "全工程整体审计与 PCB 交接建档（S4 终审交接二合一，跨全部分页）"
       : `单页完工整理与审计${targetPage?.trim() ? `（目标页：${targetPage.trim()}）` : "（当前打开页）"}`;
   lines.push(`【派发任务】原理图审图审计：${scopeDesc}（角色：审计）`);
   lines.push("- 标准作业流（不增删 BOM 器件，但拥有完整版面/走线动手重布权）：");
   lines.push(
-    `  1. 先调 \`eda_sch_audit(scope="${auditScope}"${targetPage?.trim() ? `, page="${targetPage.trim()}"` : ""}, compare_blueprints=true, run_drc=true)\` 获取全景静态体检（出页、偏栅、重叠、导线侵入本体、DRC、跨页孤立端口、蓝图对账）；`,
+    `  1. 先调 \`eda_agent_whoami\` 确认身份，再调 \`eda_sch_audit(scope="${auditScope}"${targetPage?.trim() ? `, page="${targetPage.trim()}"` : ""}, compare_blueprints=true, run_drc=true)\` 获取全景静态体检（出页、偏栅、重叠、导线侵入本体、DRC、跨页孤立端口、蓝图对账），必要时辅以 \`eda_sch_electrical_verify\` 核验关键供电与接口电气规则；`,
   );
   lines.push(
     "  2. 整页出页/重叠/偏栅先调 `eda_sch_tidy(..., dry_run=true)` 预览，无 `sheet_overflow` 再 `dry_run=false` 执行；若 `sheet_overflow: true`，立刻调 `ask_user` 请用户拍板「放大图幅 vs 拆新页」；",
@@ -167,11 +285,123 @@ function buildAuditDispatchBrief(
   lines.push(
     "  3. 对完工图页调 `eda_render_schematic(mode=\"full\")` 肉眼看图：若发现麻花绕线、U 型自环、倒插废段、倒置/横躺旗标、局部拥挤撞字或悬空标签天线，**直接批量用 `eda_sch_edit` + `eda_sch_connect` 当场挪开重布修净**，改完重跑 `eda_sch_audit(compare_blueprints=true, run_drc=true)` 确保 0 蓝图差异与 0 DRC 错误（注意：已物理直连的局部内部自动网名 `$1Nxx` 属正常，严禁判 P1）；",
   );
-  lines.push(
-    `  4. 最后调用 \`submit_artifact(audit_scope="${auditScope}"${targetPage?.trim() ? `, target_page="${targetPage.trim()}"` : ""}, verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话。仅将真正的选型/原理硬伤或需增删换料的拓扑问题定责打回。`,
-  );
+  if (auditScope === "project") {
+    lines.push(
+      "  4. **S4 终审 + PCB 交接二合一**：全工程原理图审计达标（0 P0 阻塞且 0 DRC 错误）后，顺手调用 `eda_pcb_handoff_scan` 梳理信号分类、电源树与退耦归属，并用 `eda_pcb_save_brief` 落盘 `.eda-agent/pcb-brief.yaml` 交接契约（若板卡已同步可一并执行 `eda_pcb_workorder_reconcile` / `eda_pcb_gate` 推进 P1 门禁）；",
+    );
+    lines.push(
+      `  5. 最后调用 \`submit_artifact(audit_scope="${auditScope}", verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话（摘要中注明 \`.eda-agent/audit-report.md\` 与 \`.eda-agent/pcb-brief.yaml\` 交付状态）。仅将真正的选型/原理硬伤或需增删换料的拓扑问题定责打回。`,
+    );
+  } else {
+    lines.push(
+      `  4. 最后调用 \`submit_artifact(audit_scope="${auditScope}"${targetPage?.trim() ? `, target_page="${targetPage.trim()}"` : ""}, verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话。仅将真正的选型/原理硬伤或需增删换料的拓扑问题定责打回。`,
+    );
+  }
   if (brief?.trim()) {
     lines.push(`- 主会话补充关注点：\n  ${brief.trim()}`);
+  }
+  return lines.join("\n");
+}
+
+function formatRegionBoxSummary(box?: PcbRegionBoxLike | null): string | null {
+  if (!box || typeof box !== "object") return null;
+  if (
+    typeof box.minXMm === "number" &&
+    typeof box.minYMm === "number" &&
+    typeof box.maxXMm === "number" &&
+    typeof box.maxYMm === "number"
+  ) {
+    return `[${box.minXMm.toFixed(2)}, ${box.minYMm.toFixed(2)}] → [${box.maxXMm.toFixed(2)}, ${box.maxYMm.toFixed(2)}] mm`;
+  }
+  if (
+    typeof box.x === "number" &&
+    typeof box.y === "number" &&
+    typeof box.w === "number" &&
+    typeof box.h === "number"
+  ) {
+    return `origin=(${box.x.toFixed(2)}, ${box.y.toFixed(2)}), size=${box.w.toFixed(2)}×${box.h.toFixed(2)} mm`;
+  }
+  return null;
+}
+
+function buildPcbDispatchBrief(
+  role: PcbSessionRole,
+  opts: {
+    moduleId?: string;
+    dispatchEpoch?: number;
+    regionBox?: PcbRegionBoxLike | null;
+    refs?: string[];
+    archetype?: string;
+    gatePhase?: string;
+    brief?: string;
+  },
+): string {
+  const lines: string[] = [];
+  if (role === "pcb_layout") {
+    const modId = opts.moduleId?.trim() || "(unspecified)";
+    lines.push(`【V4 PCB 工单派发】局部精修模块：${modId}（角色：pcb_layout）`);
+    if (typeof opts.dispatchEpoch === "number" && opts.dispatchEpoch > 0) {
+      lines.push(`- 工单代次 (dispatch_epoch)：${opts.dispatchEpoch}`);
+    }
+    if (opts.archetype) {
+      lines.push(`- 模块分型：${opts.archetype}`);
+    }
+    if (opts.gatePhase) {
+      lines.push(`- 当前门禁阶段：${opts.gatePhase}`);
+    }
+    const boxText = formatRegionBoxSummary(opts.regionBox);
+    if (boxText) {
+      lines.push(`- 锁定独占区域 (region_box)：${boxText}`);
+    }
+    if (opts.refs && opts.refs.length > 0) {
+      lines.push(`- 锁定独占位号 (refs[${opts.refs.length}])：${opts.refs.join(", ")}`);
+    }
+    lines.push("- 严格执行纪律（V4 异区并发隔离红线）：");
+    lines.push(
+      "  1. 开工第一步必须先后调用 `eda_agent_whoami` 与 `eda_pcb_ticket_context`，确认签名身份、`module_id` / `dispatch_epoch` 与当前锁定工单范围；",
+    );
+    lines.push(
+      "  2. 严禁越出锁定 `region_box` 与 `refs[]` 边界，严禁触碰或抢占其他模块的器件与走廊；",
+    );
+    lines.push(
+      "  3. 按模块分型选用 V4 局部引擎：无源阵列优先 `eda_pcb_passive_array_plan`（2B），主 IC 星型/功率环使用 `eda_pcb_trial_edit` / `eda_pcb_voxel_map` / `eda_pcb_voxel_plan` / `eda_pcb_preview_copper`（2A/2C）；",
+    );
+    lines.push(
+      "  4. 局部方案确认落板后，务必调用 `eda_pcb_export_module_digest` 导出保护盒摘要并通过 `eda_pcb_gate` 汇报本工单状态。",
+    );
+  } else if (role === "pcb_handoff") {
+    lines.push("【V4 PCB 阶段派发】PCB 交接建档（角色：pcb_handoff）");
+    lines.push("- 标准作业流：");
+    lines.push("  1. 先调用 `eda_agent_whoami` 核验身份；");
+    lines.push(
+      "  2. 调用 `eda_pcb_handoff_scan` 与 `search_design_schemes` 核对原理图信号分类、电源树与退耦电容归属；",
+    );
+    lines.push(
+      "  3. 调用 `eda_pcb_save_brief` 落盘 `.eda-agent/pcb-brief.yaml`，必要时用 `eda_pcb_workorder_reconcile` 与 `eda_pcb_gate` 完成 P1 对账就绪。",
+    );
+  } else if (role === "pcb_floorplan") {
+    lines.push("【V4 PCB 阶段派发】整板宏规划与跨模组干线（角色：pcb_floorplan）");
+    lines.push("- 标准作业流：");
+    lines.push("  1. 先调用 `eda_agent_whoami` 与 `eda_pcb_gate` 确认当前门禁阶段（P1 规划 vs P3 干线）；");
+    lines.push(
+      "  2. P1 阶段调用 `eda_pcb_floorplan_draft` + `eda_pcb_workorder_reconcile` 生成并校验零重叠、零抢件互斥工单，确认后 `eda_pcb_save_floorplan` 锁单；",
+    );
+    lines.push(
+      "  3. P3 阶段调用 `eda_pcb_load_module_digests` 与 `eda_pcb_trunk_route_preview` 核查跨模组干线走廊，若发现出口受阻明确指出需回派的 `module_id`。",
+    );
+  } else {
+    lines.push("【V4 PCB 阶段派发】整板终审与经验回写（角色：pcb_review）");
+    lines.push("- 标准作业流：");
+    lines.push("  1. 先调用 `eda_agent_whoami` 与 `eda_pcb_gate` 确认进入 P4 终审门禁；");
+    lines.push(
+      "  2. 调用 `eda_pcb_full_audit` 汇总全板 DRC/DFM 与跨模组摘要，并核验嘉立创官方 PCB DRC 结果；",
+    );
+    lines.push(
+      "  3. 调用 `record_lesson_feedback` 完成经验库反馈闭环；如需返工，仅通过 `eda_pcb_gate` 提交待用户勾选确认的回派清单，严禁静默自动回派。",
+    );
+  }
+  if (opts.brief?.trim()) {
+    lines.push(`- 主会话补充指令：\n  ${opts.brief.trim()}`);
   }
   return lines.join("\n");
 }
@@ -285,18 +515,29 @@ function extractLastAssistantExcerpt(messages: unknown[]): string | null {
 
 async function appendDispatchRecall(
   dispatchPrompt: string,
-  stage: "selection" | "script" | "audit",
+  stage: SubsessionDispatchRole,
   query: string,
 ): Promise<string> {
   const cleanQuery = query.trim();
   if (!cleanQuery) return dispatchPrompt;
   try {
-    const recallRes = await fetch(`${DAEMON_URL}/api/knowledge/dispatch-recall`, {
+    const endpoint = `${getDaemonUrl()}/api/knowledge/dispatch-recall`;
+    let recallRes = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query: cleanQuery, stage }),
       signal: AbortSignal.timeout(15000),
     });
+    // Graceful fallback when daemon stage allowlist covers SCH stages only:
+    // retry without stage filter so PCB dispatches still receive dual-RAG hints.
+    if (recallRes.status === 400 && isPcbSubsessionRole(stage)) {
+      recallRes = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: cleanQuery }),
+        signal: AbortSignal.timeout(15000),
+      });
+    }
     if (!recallRes.ok) return dispatchPrompt;
     const recalled = (await recallRes.json()) as {
       parts?: Array<{
@@ -386,7 +627,12 @@ export async function POST(req: Request) {
       parent_session_id?: string;
       cwd?: string;
       task_id?: string;
-      role?: "selection" | "script" | "audit";
+      module_id?: string;
+      dispatch_epoch?: number;
+      identity?: PcbGateIdentityInput;
+      region_box?: PcbRegionBoxLike;
+      refs?: string[];
+      role?: SubsessionDispatchRole | string;
       audit_scope?: "page" | "project";
       brief?: string;
       target_page?: string;
@@ -402,6 +648,11 @@ export async function POST(req: Request) {
       design_md_path?: string;
       report_md_path?: string;
       warnings?: string[];
+      gate_action?: string;
+      gate_phase?: string;
+      pending_modules?: Array<{ moduleId: string; status?: string; dispatchEpoch?: number; archetype?: string }>;
+      blocked_modules?: string[];
+      dispatch_queue?: Array<{ id?: string; targetStage?: string; moduleId?: string; reason?: string }>;
     }>(req);
 
     const action = body.action;
@@ -427,10 +678,136 @@ export async function POST(req: Request) {
 
     if (action === "dispatch") {
       const taskId = body.task_id?.trim() || "";
-      const role =
-        body.role === "script" ? "script" : body.role === "audit" ? "audit" : "selection";
+      const role = normalizeDispatchRole(body.role);
       if (!cwd) {
         return ok({ ok: false, error: "dispatch 缺少工作目录 cwd" }, { status: 400 });
+      }
+
+      // Dedicated V4 PCB stage dispatch path (pcb_handoff / pcb_floorplan / pcb_layout / pcb_review)
+      if (isPcbSubsessionRole(role)) {
+        const requestedModuleId = body.module_id?.trim() || taskId || "";
+        if (role === "pcb_layout" && !requestedModuleId) {
+          return ok(
+            {
+              ok: false,
+              error: 'pcb_layout 派发必须提供 module_id（或 task_id）以绑定 V4 局部工单范围',
+            },
+            { status: 400 },
+          );
+        }
+
+        const explicitEpoch =
+          typeof body.dispatch_epoch === "number" &&
+          Number.isFinite(body.dispatch_epoch) &&
+          body.dispatch_epoch > 0
+            ? Math.floor(body.dispatch_epoch)
+            : undefined;
+
+        let gateStatus: PcbGateStatusSnapshot | null = null;
+        if (body.identity && typeof body.identity === "object") {
+          gateStatus = await fetchDaemonPcbGateStatus({
+            workspacePath: cwd,
+            ...body.identity,
+          });
+        }
+
+        const matchedGateModule =
+          role === "pcb_layout" && requestedModuleId
+            ? gateStatus?.modules.find((m) => m.moduleId === requestedModuleId)
+            : undefined;
+
+        const resolvedEpoch =
+          explicitEpoch ??
+          (typeof matchedGateModule?.dispatchEpoch === "number" &&
+          matchedGateModule.dispatchEpoch > 0
+            ? Math.floor(matchedGateModule.dispatchEpoch)
+            : undefined);
+        const lockedRegionBox =
+          matchedGateModule?.regionBoxMm ??
+          matchedGateModule?.regionBox ??
+          body.region_box ??
+          null;
+        const lockedRefs =
+          Array.isArray(matchedGateModule?.refs) && matchedGateModule.refs.length > 0
+            ? matchedGateModule.refs
+            : Array.isArray(body.refs)
+              ? body.refs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+              : [];
+
+        const pcbRoleTag: Record<PcbSessionRole, string> = {
+          pcb_handoff: "PCB交接",
+          pcb_floorplan: "PCB规划",
+          pcb_layout: "PCB局部",
+          pcb_review: "PCB终审",
+        };
+        const sessionTitle =
+          role === "pcb_layout"
+            ? `[${pcbRoleTag[role]}] ${requestedModuleId}`
+            : `[${pcbRoleTag[role]}] ${requestedModuleId || (role === "pcb_handoff" ? "交接建档" : role === "pcb_floorplan" ? "整板规划" : "终审调优")}`;
+
+        const created = await control.sessions.create({
+          name: sessionTitle,
+          cwd,
+          parentSessionId,
+          designDomain: "pcb",
+          agentRole: role,
+          provider: body.provider,
+          model: body.model,
+          thinkingLevel: body.thinking_level,
+        });
+
+        if (role === "pcb_layout" && requestedModuleId) {
+          setSessionIdentityScope(created.session.id, {
+            moduleId: requestedModuleId,
+            dispatchEpoch: resolvedEpoch ?? null,
+          });
+        }
+
+        let dispatchPrompt = buildPcbDispatchBrief(role, {
+          moduleId: requestedModuleId || undefined,
+          dispatchEpoch: resolvedEpoch,
+          regionBox: lockedRegionBox,
+          refs: lockedRefs,
+          archetype: matchedGateModule?.archetype ?? matchedGateModule?.subType,
+          gatePhase: gateStatus?.phase,
+          brief: body.brief,
+        });
+
+        const pcbRecallQuery = [
+          role,
+          requestedModuleId,
+          matchedGateModule?.archetype ?? matchedGateModule?.subType,
+          ...lockedRefs.slice(0, 8),
+          body.brief,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        dispatchPrompt = await appendDispatchRecall(dispatchPrompt, role, pcbRecallQuery);
+
+        const ctx = parentSessionId
+          ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
+          : { source: "ui" as const, chain: [] };
+
+        await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+
+        return ok({
+          ok: true,
+          action: "dispatch",
+          role,
+          ...(requestedModuleId ? { module_id: requestedModuleId } : {}),
+          ...(resolvedEpoch ? { dispatch_epoch: resolvedEpoch } : {}),
+          ...(gateStatus?.phase ? { gate_phase: gateStatus.phase } : {}),
+          ...(lockedRefs.length > 0 ? { locked_refs: lockedRefs } : {}),
+          session_id: created.session.id,
+          session_name: created.session.name,
+          model_resolved: {
+            provider: created.session.provider,
+            modelId: created.session.modelId,
+            thinkingLevel: created.session.thinkingLevel,
+          },
+          auto_callback_enabled: true,
+          note: `已派发 ${pcbRoleTag[role]} 子会话并挂载至侧边栏。请结束本轮等待子会话推进并避免轮询。`,
+        });
       }
 
       // Dedicated audit dispatch path: does NOT require task_id or plan.yaml
@@ -703,7 +1080,13 @@ export async function POST(req: Request) {
       const childRows = rows.filter(
         (r) =>
           r.id !== parentSessionId &&
-          (r.agentRole === "selection" || r.agentRole === "script" || r.agentRole === "audit"),
+          (r.agentRole === "selection" ||
+            r.agentRole === "script" ||
+            r.agentRole === "audit" ||
+            r.agentRole === "pcb_handoff" ||
+            r.agentRole === "pcb_floorplan" ||
+            r.agentRole === "pcb_layout" ||
+            r.agentRole === "pcb_review"),
       );
 
       const procList = (await control.processes.list()).processes;
@@ -712,12 +1095,14 @@ export async function POST(req: Request) {
 
       const subsessions = await Promise.all(
         childRows.map(async (r) => {
-          // Infer task_id from "[选型] T1-power: ..." title prefix
-          const taskMatch = r.name.match(/^\[(?:选型|脚本)\]\s*([^:：\s]+)/);
-          const inferredTaskId = taskMatch?.[1];
+          // Infer task_id from "[选型] T1-power: ..." or "[PCB局部] M1" title prefix
+          const taskMatch = r.name.match(/^\[(?:选型|脚本|PCB局部)\]\s*([^:：\s]+)/);
+          const scope = getSessionIdentityScope(r.id);
+          const inferredTaskId = scope?.moduleId ?? taskMatch?.[1];
           const task = inferredTaskId ? plan?.tasks.find((t) => t.id === inferredTaskId) : undefined;
+          const isSchRole = r.agentRole === "selection" || r.agentRole === "script";
           const artifact =
-            cwd && inferredTaskId ? await fetchDaemonModule(cwd, inferredTaskId) : null;
+            cwd && inferredTaskId && isSchRole ? await fetchDaemonModule(cwd, inferredTaskId) : null;
 
           let lastReply: string | null = null;
           try {
@@ -734,6 +1119,8 @@ export async function POST(req: Request) {
             name: r.name,
             role: r.agentRole,
             task_id: inferredTaskId ?? null,
+            ...(scope?.moduleId ? { module_id: scope.moduleId } : {}),
+            ...(scope?.dispatchEpoch ? { dispatch_epoch: scope.dispatchEpoch } : {}),
             plan_status: task?.status ?? null,
             process_state: procStates[r.id] ?? "idle",
             waiting_for_user_dialog: pendingDialogs.length > 0,
@@ -800,15 +1187,36 @@ export async function POST(req: Request) {
 
     if (action === "notify_parent") {
       const childSessionId = body.session_id?.trim() || "";
+      const rawRole = typeof body.role === "string" ? body.role.trim().toLowerCase() : "";
       const role =
-        body.role === "script" ? "script" : body.role === "audit" ? "audit" : "selection";
+        rawRole === "script" ||
+        rawRole === "audit" ||
+        rawRole === "selection" ||
+        rawRole === "pcb_handoff" ||
+        rawRole === "pcb_floorplan" ||
+        rawRole === "pcb_layout" ||
+        rawRole === "pcb_review"
+          ? rawRole
+          : "selection";
+      const isPcbRole =
+        role === "pcb_handoff" ||
+        role === "pcb_floorplan" ||
+        role === "pcb_layout" ||
+        role === "pcb_review";
       const taskId =
         body.task_id?.trim() ||
-        (role === "audit"
-          ? body.audit_scope === "project"
-            ? "project-audit"
-            : `page-audit-${body.target_page?.trim() || "current"}`
-          : "");
+        body.module_id?.trim() ||
+        (isPcbRole
+          ? body.gate_action?.trim()
+            ? `pcb-${body.gate_action.trim()}`
+            : role
+          : role === "audit"
+            ? body.gate_action?.trim()
+              ? `pcb-${body.gate_action.trim()}`
+              : body.audit_scope === "project"
+                ? "project-audit"
+                : `page-audit-${body.target_page?.trim() || "current"}`
+            : "");
       if (!childSessionId || !taskId) {
         return ok(
           { ok: false, error: "notify_parent 必须提供 session_id 与 task_id" },
@@ -846,7 +1254,9 @@ export async function POST(req: Request) {
       const effectiveCwd =
         (childRow?.cwd || cwd || "").replace(/\\/g, "/").replace(/\/+$/, "");
       const mod =
-        role !== "audit" && effectiveCwd ? await fetchDaemonModule(effectiveCwd, taskId) : null;
+        (role === "selection" || role === "script") && effectiveCwd
+          ? await fetchDaemonModule(effectiveCwd, taskId)
+          : null;
 
       const scheduled = scheduleParentWakeup({
         childSessionId,
@@ -866,12 +1276,23 @@ export async function POST(req: Request) {
         planChanges: mod?.plan_changes,
         ports: mod?.ports,
         warnings: Array.isArray(body.warnings) ? body.warnings : undefined,
+        gateAction: typeof body.gate_action === "string" ? body.gate_action.trim() : undefined,
+        gatePhase: typeof body.gate_phase === "string" ? body.gate_phase.trim() : undefined,
+        moduleId: typeof body.module_id === "string" ? body.module_id.trim() : undefined,
+        dispatchEpoch:
+          typeof body.dispatch_epoch === "number" && Number.isFinite(body.dispatch_epoch)
+            ? body.dispatch_epoch
+            : undefined,
+        pendingModules: Array.isArray(body.pending_modules) ? body.pending_modules : undefined,
+        blockedModules: Array.isArray(body.blocked_modules) ? body.blocked_modules : undefined,
+        dispatchQueue: Array.isArray(body.dispatch_queue) ? body.dispatch_queue : undefined,
       });
 
       return ok({
         ok: true,
         action: "notify_parent",
         notified: true,
+        role,
         parent_session_id: parentRow.id,
         delivery: scheduled.delivery,
       });

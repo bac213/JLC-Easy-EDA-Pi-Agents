@@ -223,7 +223,8 @@ export function resolveSessionModelForRole(
   const explicitThinking = explicit.thinkingLevel?.trim() || null;
 
   const roleMap = readAgentRoleModels(db);
-  const rolePref = roleMap[role];
+  // Scheme A S4 unification: legacy `pcb_handoff` sessions inherit unified `audit` model when unset.
+  const rolePref = roleMap[role] ?? (role === "pcb_handoff" ? roleMap.audit : undefined);
 
   let parentRow:
     | { provider: string | null; modelId: string | null; thinkingLevel: string | null }

@@ -83,6 +83,10 @@ export class PiRpcClient extends Emitter {
     return this._alive && this.proc != null && this.proc.exitCode == null;
   }
 
+  get hasPendingRequests(): boolean {
+    return this.pending.size > 0;
+  }
+
   /** OS process id of the child, or null when not running. */
   get pid(): number | null {
     return this.proc?.pid ?? null;
@@ -96,6 +100,9 @@ export class PiRpcClient extends Emitter {
     assertBunRuntime("pi-rpc");
     let proc: Bun.Subprocess;
     try {
+      const childEnv: NodeJS.ProcessEnv = { ...cleanPiEnv(), ...(this.spawnEnv ?? {}) };
+      // CRITICAL SECURITY: Never allow EDA_CONTROL_SECRET to reach any Pi child process.
+      delete childEnv.EDA_CONTROL_SECRET;
       proc = Bun.spawn(buildPiCommand(this.spawnArgs), {
         cwd: this.cwd,
         stdin: "pipe",
@@ -104,7 +111,7 @@ export class PiRpcClient extends Emitter {
         // Bun.spawn does NOT inherit post-start process.env mutations —
         // snapshot explicitly so provider keys (and test knobs) set at
         // runtime reach the child.
-        env: { ...cleanPiEnv(), ...(this.spawnEnv ?? {}) },
+        env: childEnv,
       });
     } catch (err) {
       // Bad binary or bad cwd — Bun.spawn throws synchronously.
@@ -284,6 +291,7 @@ export class PiRpcClient extends Emitter {
    * asking pi to exit gracefully (SIGTERM default).
    */
   dispose(signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
+    const exited = this.proc?.exited;
     this.failAllPending(new Error("pi client disposed"));
     for (const r of this.readers) {
       try {

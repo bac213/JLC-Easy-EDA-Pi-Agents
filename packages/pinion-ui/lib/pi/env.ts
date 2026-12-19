@@ -13,6 +13,8 @@ function resolveRealNode(): string {
 
 export function cleanPiEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // CRITICAL SECURITY: Pi agent subprocesses must NEVER inherit the control-plane secret.
+  delete env.EDA_CONTROL_SECRET;
   if (env.NODE_OPTIONS) {
     const cleaned = env.NODE_OPTIONS.replace(/(^|\s)--bun(?=\s|$)/g, "").trim();
     if (cleaned) {
@@ -28,6 +30,11 @@ export function buildPiCommand(args: string[]): string[] {
   const bin = piBinary();
   if (/\.(m?js|cjs)$/i.test(bin)) {
     return [resolveRealNode(), bin, ...args];
+  }
+  if (process.platform === "win32" && /\.tsx?$/i.test(bin)) {
+    const winBin = /^\/[A-Za-z]:\//.test(bin) ? bin.slice(1) : bin;
+    const bunExe = typeof Bun !== "undefined" ? process.execPath : "bun";
+    return [bunExe, winBin, ...args];
   }
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
     return ["cmd.exe", "/c", bin, ...args];

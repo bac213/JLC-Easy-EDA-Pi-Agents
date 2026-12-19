@@ -18,7 +18,7 @@ import {
 import {
   inferSessionDomain,
   normalizePcbRole,
-  type PcbSessionRole,
+  type AgentRole,
   type SessionListItem,
 } from "@/lib/control/types";
 import type {
@@ -48,7 +48,7 @@ export function PcbWorkflowGuideBar({
   activeSessionId: string | null;
   activeRole?: string | null;
   onOpenSession: (id: string) => void;
-  onCreateRoleSession: (role: PcbSessionRole) => void;
+  onCreateRoleSession: (role: AgentRole) => void;
   initialSnapshot?: PcbWorkflowStatusSnapshot | null;
 }) {
   const [snapshot, setSnapshot] = useState<PcbWorkflowStatusSnapshot | null>(initialSnapshot);
@@ -110,7 +110,13 @@ export function PcbWorkflowGuideBar({
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }, [sessions, cwd]);
 
-  const currentRole = normalizePcbRole(activeRole);
+  const normalizeGuideRole = (raw?: string | null): AgentRole | null => {
+    const pcb = normalizePcbRole(raw);
+    if (pcb) return pcb === "pcb_handoff" ? "audit" : pcb;
+    const v = (raw ?? "").trim().toLowerCase();
+    return v === "audit" ? "audit" : null;
+  };
+  const currentRole = normalizeGuideRole(activeRole);
 
   if (!snapshot) return null;
 
@@ -120,9 +126,9 @@ export function PcbWorkflowGuideBar({
     snapshot.stages[0];
 
   const matchingSession = workspacePcbSessions.find(
-    (s) => normalizePcbRole(s.agentRole) === focusedStage.role,
+    (s) => normalizeGuideRole(s.agentRole) === normalizeGuideRole(focusedStage.role),
   );
-  const isAlreadyInFocusedRole = currentRole === focusedStage.role;
+  const isAlreadyInFocusedRole = currentRole !== null && currentRole === normalizeGuideRole(focusedStage.role);
 
   return (
     <section
@@ -190,6 +196,30 @@ export function PcbWorkflowGuideBar({
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-1">
+          {snapshot.v4Runtime?.rustCoreReady && (
+            <span
+              title="V4 Rust 布局与 3D 走线引擎已就绪"
+              className="hidden rounded-md border border-success/30 bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success xl:inline-flex"
+            >
+              Rust 核就绪
+            </span>
+          )}
+          {snapshot.v4Runtime?.neuralReady && (
+            <span
+              title="V4 神经推理引擎已就绪"
+              className="hidden rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent xl:inline-flex"
+            >
+              神经引擎就绪
+            </span>
+          )}
+          {snapshot.v4Runtime?.gatePhase && (
+            <span
+              title={`V4 PCB 门禁当前阶段：${snapshot.v4Runtime.gatePhase}`}
+              className="hidden rounded-md border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-fg-muted 2xl:inline-flex"
+            >
+              {snapshot.v4Runtime.gatePhase}
+            </span>
+          )}
           {snapshot.hasConstraints && (
             <span
               title="当前工作区存在 .eda-agent/pcb-constraints.yaml（持久化锁定/留空约束）"
