@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -5,6 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   compactJson,
+  isAlreadyOffloadedJsonText,
   maybeOffloadToolText,
   pruneHistoricalImagesBatch,
 } from "./offload";
@@ -15,14 +17,92 @@ import {
   slimUpdatePlanResult,
   slimVoxelResult,
 } from "./interactiveSlim";
+import {
+  clearSchSlimState,
+  createSchSlimState,
+  slimComponentPinsResult,
+  slimDrcCheckResult,
+  slimNetlistQueryResult,
+  slimSchAuditResult,
+  slimSchematicSummaryResult,
+  slimSchPlaceResult,
+} from "./schSlim";
 
 const DAEMON_URL = (process.env.EDA_DAEMON_URL || "http://127.0.0.1:49620").replace(/\/+$/, "");
 const PINION_URL = (process.env.PINION_UI_URL || "http://127.0.0.1:49630").replace(/\/+$/, "");
 const AGENT_ROLE = (process.env.EDA_AGENT_ROLE || "general").trim().toLowerCase();
 const CURRENT_SESSION_ID = (process.env.EDA_SESSION_ID || "").trim();
+const IDENTITY_TOKEN = (process.env.EDA_IDENTITY_TOKEN || "").trim();
 const BOUND_TARGET_PAGE = (process.env.EDA_TARGET_PAGE || "").trim();
+const BOUND_MODULE_ID = (process.env.EDA_MODULE_ID || "").trim();
+const RAW_DISPATCH_EPOCH = Number(process.env.EDA_DISPATCH_EPOCH);
+const BOUND_DISPATCH_EPOCH =
+  Number.isInteger(RAW_DISPATCH_EPOCH) && RAW_DISPATCH_EPOCH > 0 ? RAW_DISPATCH_EPOCH : undefined;
 const ownedScriptPages = new Set<string>(BOUND_TARGET_PAGE ? [BOUND_TARGET_PAGE.toLowerCase()] : []);
 const DEFAULT_BLANK_PAGE_RE = /^(p\d+|page\s*\d+|schematic\s*page\s*\d+|原理图页\s*\d+)$/i;
+
+const CANONICAL_STAGE_BY_ROLE: Record<string, string> = {
+  orchestrator: "S1",
+  selection: "S2",
+  script: "S3",
+  audit: "S4",
+  pcb_handoff: "S4",
+  pcb_floorplan: "P1/P3",
+  pcb_layout: "P2",
+  pcb_review: "P4",
+  general: "general",
+};
+
+function resolveCanonicalStage(role: string): string {
+  return CANONICAL_STAGE_BY_ROLE[role] ?? "general";
+}
+
+/**
+ * Immutable process-level identity headers injected on every daemon / Pinion HTTP request.
+ * Model-supplied tool arguments can never overwrite these values.
+ */
+export function buildIdentityHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...(extra ?? {}),
+    "x-eda-agent-role": AGENT_ROLE,
+  };
+  if (CURRENT_SESSION_ID) {
+    headers["x-eda-session-id"] = CURRENT_SESSION_ID;
+  }
+  if (IDENTITY_TOKEN) {
+    headers["x-eda-identity-token"] = IDENTITY_TOKEN;
+  }
+  if (BOUND_MODULE_ID) {
+    headers["x-eda-module-id"] = BOUND_MODULE_ID;
+  }
+  if (BOUND_DISPATCH_EPOCH !== undefined) {
+    headers["x-eda-dispatch-epoch"] = String(BOUND_DISPATCH_EPOCH);
+  }
+  return headers;
+}
+
+function normalizeLessonStageAlias(raw: string | undefined): string | undefined {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === "pcb_handoff" || s === "pcb_floorplan" || s === "pcb_layout" || s === "pcb_review") {
+    return "pcb";
+  }
+  return s;
+}
+
+function computeModuleCircuitYamlHash(cwd: string | undefined, taskId: string | undefined): string | undefined {
+  const dir = (cwd ?? "").trim();
+  const tid = (taskId ?? "").trim();
+  if (!dir || !tid || tid.includes("..") || tid.includes("/") || tid.includes("\\")) return undefined;
+  try {
+    const circuitPath = path.join(dir, ".eda-agent", "modules", tid, "circuit.yaml");
+    if (!fs.existsSync(circuitPath)) return undefined;
+    const text = fs.readFileSync(circuitPath, "utf8");
+    return crypto.createHash("sha256").update(text).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
 
 function resolveToolsConfigPath(): string | null {
   const explicit = process.env.EDA_TOOLS_CONFIG_PATH?.trim();
@@ -82,42 +162,59 @@ function resolveBoundPage(
   return { ok: true, page: req };
 }
 
-function buildFetchSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeoutSig = AbortSignal.timeout(timeoutMs);
-  if (!signal) return timeoutSig;
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any([timeoutSig, signal]);
-  }
+function createFetchSignal(
+  timeoutMs: number,
+  signal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
   const ac = new AbortController();
-  const onAbort = () => ac.abort();
-  if (signal.aborted || timeoutSig.aborted) {
-    ac.abort();
-  } else {
-    signal.addEventListener("abort", onAbort, { once: true });
-    timeoutSig.addEventListener("abort", onAbort, { once: true });
+  const onOuterAbort = () => {
+    const reason = signal?.reason;
+    ac.abort(reason instanceof Error ? reason : new Error("操作已被用户停止"));
+  };
+  if (signal?.aborted) {
+    onOuterAbort();
+    return { signal: ac.signal, cleanup: () => {} };
   }
-  return ac.signal;
+  const timer = setTimeout(() => {
+    ac.abort(new Error(`请求超时 (${timeoutMs}ms)`));
+  }, timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  if (signal) {
+    signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onOuterAbort);
+      }
+    },
+  };
 }
 
-async function postJson(
+async function getJson(
   endpoint: string,
-  body: Record<string, unknown>,
-  timeoutMs = 25000,
+  timeoutMs = 15000,
   signal?: AbortSignal,
 ): Promise<unknown> {
   if (signal?.aborted) {
     return { ok: false, aborted: true, error: "操作已被用户停止" };
   }
+  const fetchScope = createFetchSignal(timeoutMs, signal);
   try {
     const res = await fetch(`${DAEMON_URL}${endpoint}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: buildFetchSignal(timeoutMs, signal),
+      method: "GET",
+      headers: buildIdentityHeaders({ Accept: "application/json" }),
+      signal: fetchScope.signal,
     });
     const text = await res.text();
     try {
-      return JSON.parse(text);
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !res.ok && !("status" in parsed)) {
+        return { ...parsed, status: res.status };
+      }
+      return parsed;
     } catch {
       return { ok: res.ok, status: res.status, raw: text };
     }
@@ -129,6 +226,48 @@ async function postJson(
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    fetchScope.cleanup();
+  }
+}
+
+async function postJson(
+  endpoint: string,
+  body: Record<string, unknown>,
+  timeoutMs = 25000,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: "操作已被用户停止" };
+  }
+  const fetchScope = createFetchSignal(timeoutMs, signal);
+  try {
+    const res = await fetch(`${DAEMON_URL}${endpoint}`, {
+      method: "POST",
+      headers: buildIdentityHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(body),
+      signal: fetchScope.signal,
+    });
+    const text = await res.text();
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !res.ok && !("status" in parsed)) {
+        return { ...parsed, status: res.status };
+      }
+      return parsed;
+    } catch {
+      return { ok: res.ok, status: res.status, raw: text };
+    }
+  } catch (err) {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, error: "操作已被用户停止" };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    fetchScope.cleanup();
   }
 }
 
@@ -141,16 +280,21 @@ async function postPinionJson(
   if (signal?.aborted) {
     return { ok: false, aborted: true, error: "操作已被用户停止" };
   }
+  const fetchScope = createFetchSignal(timeoutMs, signal);
   try {
     const res = await fetch(`${PINION_URL}${endpoint}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildIdentityHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body),
-      signal: buildFetchSignal(timeoutMs, signal),
+      signal: fetchScope.signal,
     });
     const text = await res.text();
     try {
-      return JSON.parse(text);
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !res.ok && !("status" in parsed)) {
+        return { ...parsed, status: res.status };
+      }
+      return parsed;
     } catch {
       return { ok: res.ok, status: res.status, raw: text };
     }
@@ -162,6 +306,8 @@ async function postPinionJson(
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    fetchScope.cleanup();
   }
 }
 
@@ -194,22 +340,53 @@ function asTextResult(data: unknown, isError = false) {
   };
 }
 
+function resolveLiveSessionId(ctx?: { sessionManager?: unknown }): string | undefined {
+  try {
+    const sm = ctx?.sessionManager as { getSessionId?: () => unknown } | undefined;
+    const live = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
+    if (typeof live === "string" && live.trim()) return live.trim();
+  } catch {
+    /* fall through to env */
+  }
+  return CURRENT_SESSION_ID || undefined;
+}
+
 export default function edaToolsExtension(pi: ExtensionAPI) {
   const interactiveState = createInteractiveSlimState();
+  const schState = createSchSlimState();
+  let baselineEpoch = 0;
 
-  // Reset stateful voxel delta baselines whenever session history is compacted or rewound
-  // so the next voxel_plan emits a clean full compact legend instead of a delta against compacted history.
-  pi.on("session_compact", () => {
+  const resetAllDeltaBaselines = () => {
+    baselineEpoch += 1;
     interactiveState.voxelByTicket.clear();
-  });
-  pi.on("session_tree", () => {
-    interactiveState.voxelByTicket.clear();
-  });
+    clearSchSlimState(schState);
+  };
 
-  // 0. Prompt-Cache-friendly epoch/batch image pruning:
-  // Instead of mutating an older message on every single 3rd+ image (which busts LLM KV cache
-  // on every image turn), accumulate up to KEEP + BATCH - 1 images and fold older ones in batches.
-  // (The `context` hook transforms only the outbound LLM payload; Pinion UI & JSONL keep all images.)
+  // Prevent late-arriving async responses from an older session/branch from polluting
+  // the new session's delta cache (P1-R5).
+  const selectSchState = (reqEpoch: number, reqSessionId: string | undefined, ctx?: { sessionManager?: unknown }) =>
+    reqEpoch === baselineEpoch && reqSessionId === resolveLiveSessionId(ctx) ? schState : createSchSlimState();
+
+  const selectInteractiveState = (
+    reqEpoch: number,
+    reqSessionId: string | undefined,
+    ctx?: { sessionManager?: unknown },
+  ) =>
+    reqEpoch === baselineEpoch && reqSessionId === resolveLiveSessionId(ctx)
+      ? interactiveState
+      : createInteractiveSlimState();
+
+  // Reset stateful delta baselines across all session lifecycle transitions
+  // (start, switch, fork, compact, tree rewind) so stale baselines never leak across branches.
+  pi.on("session_start", resetAllDeltaBaselines);
+  pi.on("session_before_switch", resetAllDeltaBaselines);
+  pi.on("session_before_fork", resetAllDeltaBaselines);
+  pi.on("session_compact", resetAllDeltaBaselines);
+  pi.on("session_tree", resetAllDeltaBaselines);
+
+  // 0. Epoch/batch image pruning:
+  // Keeps existing message prefixes immutable within each batch window (reducing KV cache resets)
+  // while also enforcing a strict total-image-block ceiling across multi-image tool results.
   const KEEP_RECENT_TOOL_IMAGES = AGENT_ROLE === "audit" ? 3 : 2;
   const IMAGE_PRUNE_BATCH_SIZE = 4;
   pi.on("context", (event) => {
@@ -222,36 +399,186 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
   });
 
   // 0.5 Track B write-time context offloading for oversized static queries & MCP outputs (>8 KB):
-  // Persists full output as readable .yaml with line-numbered section index under `.eda-agent/offload/`
-  // and returns a compact valid-JSON summary + file path at tool-return time (append-only, zero KV cache bust).
+  // Persists full output as lossless .yaml with line-numbered section index under `.eda-agent/offload/`
+  // and returns a compact valid-JSON summary + file path at tool-return time (append-only; avoids mutating prior history prefix).
   pi.on("tool_result", (event, ctx) => {
-    const blocks = event.content;
-    if (!Array.isArray(blocks) || blocks.length === 0) return;
+    const blocks = Array.isArray(event.content) ? event.content : [];
+    const sessionId = resolveLiveSessionId(ctx);
 
-    const textParts: string[] = [];
-    const nonTextBlocks: typeof blocks = [];
-    for (const block of blocks) {
-      if (block?.type === "text" && typeof block.text === "string") {
-        textParts.push(block.text);
-      } else {
-        nonTextBlocks.push(block);
+    // Guard against double-offloading when any block already carries an `_offloaded` receipt
+    if (blocks.some((b) => b?.type === "text" && typeof b.text === "string" && isAlreadyOffloadedJsonText(b.text))) {
+      return;
+    }
+
+    const hasNonText = blocks.some((b) => b?.type !== "text");
+    let changed = false;
+    let textOffloadedToYaml = false;
+    let combinedOriginalText = "";
+    let nextBlocks: typeof blocks = blocks;
+
+    if (blocks.length > 0 && !hasNonText) {
+      combinedOriginalText = blocks
+        .map((b) => (b?.type === "text" && typeof b.text === "string" ? b.text : ""))
+        .join("\n");
+      const offloaded = maybeOffloadToolText({
+        cwd: ctx.cwd,
+        sessionId,
+        toolName: event.toolName,
+        text: combinedOriginalText,
+        isError: event.isError,
+      });
+      if (offloaded) {
+        nextBlocks = [{ type: "text" as const, text: offloaded.replacementText }];
+        changed = true;
+        if (offloaded.receipt) textOffloadedToYaml = true;
+      }
+    } else if (blocks.length > 0 && hasNonText) {
+      // Preserve exact interleaving of text and image blocks (e.g. text A, image A, text B, image B)
+      const rebuilt: typeof blocks = [];
+      for (const block of blocks) {
+        if (block?.type === "text" && typeof block.text === "string") {
+          const offloaded = maybeOffloadToolText({
+            cwd: ctx.cwd,
+            sessionId,
+            toolName: event.toolName,
+            text: block.text,
+            isError: event.isError,
+          });
+          if (offloaded) {
+            rebuilt.push({ type: "text" as const, text: offloaded.replacementText });
+            changed = true;
+            if (offloaded.receipt) textOffloadedToYaml = true;
+          } else {
+            rebuilt.push(block);
+          }
+        } else {
+          rebuilt.push(block);
+        }
+      }
+      nextBlocks = rebuilt;
+    }
+
+    // Independently evaluate oversized MCP structuredContent (even if text was compactedOnly or separately offloaded!)
+    const structured = (event as { structuredContent?: unknown }).structuredContent;
+    if (structured !== undefined && structured !== null) {
+      const structuredText = compactJson(structured);
+      // Skip only when structuredContent is identical to text that was already archived to YAML
+      let duplicatesOffloadedText = false;
+      if (textOffloadedToYaml && combinedOriginalText.trim().startsWith("{")) {
+        try {
+          duplicatesOffloadedText = compactJson(JSON.parse(combinedOriginalText)) === structuredText;
+        } catch {
+          duplicatesOffloadedText = false;
+        }
+      }
+      if (!duplicatesOffloadedText) {
+        const offloaded = maybeOffloadToolText({
+          cwd: ctx.cwd,
+          sessionId,
+          toolName: event.toolName,
+          text: structuredText,
+          isError: event.isError,
+        });
+        if (offloaded && offloaded.receipt) {
+          nextBlocks = [...nextBlocks, { type: "text" as const, text: offloaded.replacementText }];
+          changed = true;
+        }
       }
     }
-    if (textParts.length === 0) return;
 
-    const combinedText = textParts.join("\n");
-    const offloaded = maybeOffloadToolText({
-      cwd: ctx.cwd,
-      sessionId: CURRENT_SESSION_ID || undefined,
-      toolName: event.toolName,
-      text: combinedText,
-      isError: event.isError,
-    });
-    if (!offloaded) return;
+    if (!changed) return;
+    return { content: nextBlocks };
+  });
 
-    return {
-      content: [{ type: "text" as const, text: offloaded.replacementText }, ...nonTextBlocks],
-    };
+  // 0.9 Agent identity self-verification & runtime health card (ALL roles — always registered)
+  pi.registerTool({
+    name: "eda_agent_whoami",
+    label: "核验当前 Agent 身份、绑定范围与运行时健康",
+    description:
+      "查询服务端对当前 Agent 进程的权威身份核验结果（角色、V4 阶段、绑定图页/模块工单/派发轮次、权限边界）及运行时健康状态（纯安全 Rust 核心、6 大神经模型与双 RAG 库在线情况）。首轮开工或需自证权限边界时调用。",
+    parameters: Type.Object({}),
+    async execute(_toolCallId, _params, signal) {
+      const canonicalStage = resolveCanonicalStage(AGENT_ROLE);
+      const localCard = {
+        role: AGENT_ROLE,
+        canonicalStage,
+        sessionId: CURRENT_SESSION_ID || null,
+        boundTargetPage: BOUND_TARGET_PAGE || null,
+        boundModuleId: BOUND_MODULE_ID || null,
+        boundDispatchEpoch: BOUND_DISPATCH_EPOCH ?? null,
+      };
+      const raw = (await getJson("/api/agent/whoami", 10000, signal)) as Record<string, unknown> | null;
+      if (raw && raw.ok === true && typeof raw.role === "string") {
+        const card = {
+          ok: true,
+          verified: Boolean(raw.verified ?? true),
+          authMode: typeof raw.authMode === "string" ? raw.authMode : IDENTITY_TOKEN ? "token" : "header",
+          role: raw.role,
+          canonicalStage: typeof raw.canonicalStage === "string" ? raw.canonicalStage : canonicalStage,
+          sessionId: (raw.sessionId as string | null | undefined) ?? localCard.sessionId,
+          boundTargetPage:
+            (raw.boundTargetPage as string | null | undefined) ??
+            (raw.targetPage as string | null | undefined) ??
+            localCard.boundTargetPage,
+          boundModuleId:
+            (raw.boundModuleId as string | null | undefined) ??
+            (raw.moduleId as string | null | undefined) ??
+            localCard.boundModuleId,
+          boundDispatchEpoch:
+            (raw.boundDispatchEpoch as number | null | undefined) ??
+            (raw.dispatchEpoch as number | null | undefined) ??
+            localCard.boundDispatchEpoch,
+          runtimeHealth: raw.runtimeHealth ?? null,
+          ...(Array.isArray(raw.allowedCapabilities) ? { allowedCapabilities: raw.allowedCapabilities } : {}),
+          ...(Array.isArray(raw.forbiddenCapabilities) ? { forbiddenCapabilities: raw.forbiddenCapabilities } : {}),
+          ...(Array.isArray(raw.allowedTools) ? { allowedTools: raw.allowedTools } : {}),
+          ...(Array.isArray(raw.forbiddenActions) ? { forbiddenActions: raw.forbiddenActions } : {}),
+        };
+        return asTextResult(card, false);
+      }
+
+      if (raw && raw.ok === false && typeof raw.status === "number" && (raw.status === 401 || raw.status === 403)) {
+        return asTextResult(
+          {
+            ok: false,
+            verified: false,
+            status: raw.status,
+            ...(typeof raw.code === "string" ? { code: raw.code } : {}),
+            ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+            ...localCard,
+          },
+          true,
+        );
+      }
+
+      // Graceful fallback when daemon lacks /api/agent/whoami or is unreachable
+      let runtimeHealth: Record<string, unknown> = { daemonReachable: false };
+      if (raw && typeof raw.status === "number" && raw.status === 404) {
+        const [rustStatus, neuralStatus] = await Promise.all([
+          getJson("/api/eda/pcb/rust-core/status", 2500, signal),
+          getJson("/api/eda/neural/status", 2500, signal),
+        ]);
+        runtimeHealth = {
+          daemonReachable: true,
+          whoamiEndpointAvailable: false,
+          rustCore: rustStatus && typeof rustStatus === "object" ? rustStatus : null,
+          neuralModels: neuralStatus && typeof neuralStatus === "object" ? neuralStatus : null,
+        };
+      } else if (raw && typeof raw.error === "string") {
+        runtimeHealth = { daemonReachable: false, error: raw.error };
+      }
+
+      return asTextResult(
+        {
+          ok: true,
+          verified: false,
+          authMode: "local_fallback",
+          ...localCard,
+          runtimeHealth,
+        },
+        false,
+      );
+    },
   });
 
   // 0A. High-level EDA project & pages overview (available to all roles)
@@ -300,7 +627,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Number({ description: "最多返回器件数，默认 120，上限 300", minimum: 10, maximum: 300 }),
       ),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const reqEpoch = baselineEpoch;
+      const reqSessionId = resolveLiveSessionId(ctx);
       const bound = resolveBoundPage(params.target_page, false);
       const result = (await postJson(
         "/api/eda/inspect/schematic",
@@ -313,8 +642,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         },
         25000,
         signal,
-      )) as { ok?: boolean };
-      return asTextResult(result, result?.ok === false);
+      )) as { ok?: boolean; [k: string]: unknown };
+      if (!result || result.ok === false) {
+        return asTextResult(result, true);
+      }
+      const targetState = selectSchState(reqEpoch, reqSessionId, ctx);
+      const slim = slimSchematicSummaryResult(result, targetState, {
+        cwd: ctx.cwd,
+        sessionId: reqSessionId,
+        filter: params.filter,
+        includeCoords: params.include_coords,
+        includeWires: params.include_wires,
+        limit: params.limit ?? 120,
+      });
+      return {
+        content: [{ type: "text" as const, text: compactJson(slim) }],
+        details: result,
+      };
     },
   });
 
@@ -358,7 +702,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Boolean({ description: "是否强制跳过 5 秒缓存重新向 EDA 拉取网表，默认 false" }),
       ),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const reqEpoch = baselineEpoch;
+      const reqSessionId = resolveLiveSessionId(ctx);
       const result = (await postJson(
         "/api/eda/inspect/netlist",
         {
@@ -373,8 +719,29 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         },
         30000,
         signal,
-      )) as { ok?: boolean };
-      return asTextResult(result, result?.ok === false);
+      )) as { ok?: boolean; [k: string]: unknown };
+      if (!result || result.ok === false) {
+        return asTextResult(result, true);
+      }
+      const targeted = Boolean(
+        (Array.isArray(params.designators) && params.designators.length > 0) ||
+          (Array.isArray(params.nets) && params.nets.length > 0) ||
+          (typeof params.search === "string" && params.search.trim().length > 0),
+      );
+      const targetState = selectSchState(reqEpoch, reqSessionId, ctx);
+      const slim = slimNetlistQueryResult(result, targetState, {
+        cwd: ctx.cwd,
+        sessionId: reqSessionId,
+        targeted,
+        detail: params.detail,
+        includeAutoNets: params.include_auto_nets,
+        limit: params.limit ?? 40,
+        refresh: params.refresh,
+      });
+      return {
+        content: [{ type: "text" as const, text: compactJson(slim) }],
+        details: result,
+      };
     },
   });
 
@@ -401,7 +768,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }),
       ),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const bound = resolveBoundPage(params.target_page, false);
       const result = (await postJson(
         "/api/eda/inspect/pins",
@@ -412,8 +779,18 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         },
         25000,
         signal,
-      )) as { ok?: boolean };
-      return asTextResult(result, result?.ok === false);
+      )) as { ok?: boolean; [k: string]: unknown };
+      if (!result || result.ok === false) {
+        return asTextResult(result, true);
+      }
+      const slim = slimComponentPinsResult(result, {
+        cwd: ctx.cwd,
+        sessionId: resolveLiveSessionId(ctx),
+      });
+      return {
+        content: [{ type: "text" as const, text: compactJson(slim) }],
+        details: result,
+      };
     },
   });
 
@@ -428,14 +805,29 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Boolean({ description: "是否启用严格模式（警告也视为不通过），默认 false" }),
       ),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const result = (await postJson(
         "/api/eda/inspect/drc",
         { strict: params.strict === true },
         25000,
         signal,
-      )) as { ok?: boolean };
-      return asTextResult(result, result?.ok === false);
+      )) as { ok?: boolean; [k: string]: unknown };
+      if (!result || result.ok === false) {
+        return asTextResult(result, true);
+      }
+      const slim = slimDrcCheckResult(result, {
+        cwd: ctx.cwd,
+        sessionId: resolveLiveSessionId(ctx),
+      });
+      const isDrcErr =
+        slim.ok === false ||
+        slim.drc_invalid_response === true ||
+        slim.drc_execution_failed === true;
+      return {
+        content: [{ type: "text" as const, text: compactJson(slim) }],
+        details: result,
+        ...(isDrcErr ? { isError: true } : {}),
+      };
     },
   });
 
@@ -621,6 +1013,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const reqEpoch = baselineEpoch;
+        const reqSessionId = resolveLiveSessionId(ctx);
         const bound = resolveBoundPage(params.page, false);
         const result = (await postJson(
           "/api/eda/sch/audit",
@@ -632,8 +1026,191 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           45000,
           signal,
-        )) as { ok?: boolean };
-        return asTextResult(result, result?.ok === false);
+        )) as { ok?: boolean; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result, true);
+        }
+        const targetState = selectSchState(reqEpoch, reqSessionId, ctx);
+        const slim = slimSchAuditResult(result, targetState, {
+          cwd: ctx.cwd,
+          sessionId: reqSessionId,
+        });
+        return {
+          content: [{ type: "text" as const, text: compactJson(slim) }],
+          details: result,
+        };
+      },
+    });
+  }
+
+  // 1B.5 Dual-tier deterministic electrical verification (Tier-1 13 worst-case calculators + Tier-2 pure safe Rust MNA)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "audit" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_sch_electrical_verify",
+      label: "原理图双级物理电气验算与 Rust MNA 仿真门禁",
+      description:
+        "纯自研零外部依赖的双级电气验证工具：Tier-1 内置 13 项最坏角解析计算器（i2c_pullup / lc_filter / rc_filter / ldo_feedback / buck_power_stage / crystal_osc / esd_stub / logic_levels / led_series / sar_adc_bucket / thermal_budget / inrush_slew / pmos_revpol）；Tier-2 纯安全 Rust 微型 MNA 线性 AC/瞬态引擎（<0.2ms，支持 SPARAM2 / PDN_Z11 / TIAN_AC / TRAN，须附带 mnaSpecs 验收指标否则仅返回 MEASURED_ONLY->UNKNOWN）。服务端签发带同版 contentHash 与有效期的权威 reportId，供 S2/S4 直接传入 submit_artifact 通过验证门禁。",
+      parameters: Type.Object({
+        cwd: Type.Optional(Type.String({ description: "可选：工程根目录，默认当前工作区" })),
+        taskId: Type.Optional(Type.String({ description: "绑定任务 ID（如 T1-power），用于服务端证据台账归属与自动哈希绑定" })),
+        moduleId: Type.Optional(Type.String({ description: "可选：绑定模块 ID" })),
+        contentHash: Type.Optional(
+          Type.String({ description: "可选：目标 circuit.yaml 内容 SHA-256 哈希（省略且提供 taskId 时自动读取已落盘 circuit.yaml 计算）" }),
+        ),
+        circuitYamlHash: Type.Optional(Type.String({ description: "可选：circuit.yaml 的 SHA-256 哈希" })),
+        template: Type.Optional(
+          Type.String({
+            description:
+              "单模板快捷调用名称（13 模板之一：i2c_pullup / lc_filter / rc_filter / ldo_feedback / buck_power_stage / crystal_osc / esd_stub / logic_levels / led_series / sar_adc_bucket / thermal_budget / inrush_slew / pmos_revpol）",
+          }),
+        ),
+        params: Type.Optional(
+          Type.Record(Type.String(), Type.Any(), {
+            description: "配合单模板 template 传入的最坏角参数对象（含 min/nom/max 区间，缺边界将严格返回 UNKNOWN）",
+          }),
+        ),
+        checks: Type.Optional(
+          Type.Array(
+            Type.Object({
+              template: Type.String({ description: "Tier-1 验算模板名" }),
+              params: Type.Record(Type.String(), Type.Any(), { description: "模板参数对象" }),
+            }),
+            { description: "批量 Tier-1 最坏角验算清单（推荐一次提交本模块所有关键子电路检查）" },
+          ),
+        ),
+        mna: Type.Optional(
+          Type.Object(
+            {
+              mode: Type.Union([
+                Type.Literal("SPARAM2"),
+                Type.Literal("PDN_Z11"),
+                Type.Literal("TIAN_AC"),
+                Type.Literal("TRAN"),
+              ]),
+              p1: Type.Number({ description: "SPARAM2/PDN_Z11/TIAN_AC: f_start_hz；TRAN: dt_s" }),
+              p2: Type.Number({ description: "SPARAM2/PDN_Z11/TIAN_AC: f_stop_hz；TRAN: t_stop_s" }),
+              p3: Type.Number({ description: "SPARAM2/PDN_Z11/TIAN_AC: n_pts；TRAN: out_stride" }),
+              elements: Type.Array(Type.Any(), { description: "MNA 线性网表元件数组（R/L/C/K/V/I/G/E/OPAMP 等）" }),
+              ports: Type.Optional(Type.Array(Type.Any(), { description: "SPARAM2/PDN_Z11 端口定义 [{ idx, nPos, nNeg, z0Ohm }]" })),
+              tianProbe: Type.Optional(
+                Type.Object({ nodeE: Type.String(), nodeF: Type.String() }, { description: "TIAN_AC 环路探针节点" }),
+              ),
+              probeNodes: Type.Optional(
+                Type.Array(Type.Object({ label: Type.String(), nodeName: Type.String() }), {
+                  description: "TRAN 瞬态观测节点列表",
+                }),
+              ),
+              missingEvidence: Type.Optional(Type.Array(Type.String())),
+              specs: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "可选：内嵌 Tier-2 MNA 验收指标" })),
+            },
+            { description: "可选：Tier-2 纯安全 Rust 微型 MNA 线性 AC 扫频或瞬态仿真请求" },
+          ),
+        ),
+        mnaSpecs: Type.Optional(
+          Type.Record(Type.String(), Type.Any(), {
+            description: "可选：显式 Tier-2 MNA 验收门槛（sparam2 / tianAc / pdnZ11 / tran），缺门槛则仅测量不放行 PASS",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const effectiveCwd = (params.cwd ?? ctx.cwd ?? "").trim() || undefined;
+        const effectiveTaskId = (params.taskId ?? process.env.EDA_TASK_ID ?? "").trim() || undefined;
+        const autoHash =
+          !params.contentHash && !params.circuitYamlHash
+            ? computeModuleCircuitYamlHash(effectiveCwd, effectiveTaskId)
+            : undefined;
+        const effectiveContentHash = params.contentHash?.trim() || params.circuitYamlHash?.trim() || autoHash;
+        const effectiveYamlHash = params.circuitYamlHash?.trim() || autoHash;
+
+        const body: Record<string, unknown> = {
+          ...(effectiveCwd ? { cwd: effectiveCwd, projectDir: effectiveCwd } : {}),
+          ...(effectiveTaskId ? { taskId: effectiveTaskId } : {}),
+          ...(params.moduleId?.trim() ? { moduleId: params.moduleId.trim() } : {}),
+          ...(effectiveContentHash ? { contentHash: effectiveContentHash } : {}),
+          ...(effectiveYamlHash ? { circuitYamlHash: effectiveYamlHash } : {}),
+          ...(params.template ? { template: params.template } : {}),
+          ...(params.params ? { params: params.params } : {}),
+          ...(Array.isArray(params.checks) ? { checks: params.checks } : {}),
+          ...(params.mna ? { mna: params.mna } : {}),
+          ...(params.mnaSpecs ? { mnaSpecs: params.mnaSpecs } : {}),
+        };
+
+        const result = (await postJson(
+          "/api/eda/sch/electrical-verify",
+          body,
+          30000,
+          signal,
+        )) as Record<string, unknown> | null;
+        if (!result || result.ok === false) {
+          return asTextResult(result ?? { ok: false, error: "电气验证调用失败" }, true);
+        }
+
+        const tier1Raw = Array.isArray(result.tier1) ? (result.tier1 as Array<Record<string, unknown>>) : [];
+        const tier1Compact = tier1Raw.map((t) => ({
+          template: t.template,
+          target: t.target,
+          verdict: t.verdict,
+          missingEvidence: Array.isArray(t.missingEvidence) && t.missingEvidence.length > 0 ? t.missingEvidence : undefined,
+          assertions: Array.isArray(t.assertions)
+            ? (t.assertions as Array<Record<string, unknown>>).map((a) => ({
+                id: a.id,
+                metric: a.metric,
+                verdict: a.verdict,
+                ...(a.worstValue !== undefined ? { worstValue: a.worstValue } : {}),
+                ...(a.limit !== undefined ? { limit: a.limit } : {}),
+                ...(a.margin !== undefined ? { margin: a.margin } : {}),
+                ...(a.unit ? { unit: a.unit } : {}),
+                detail: a.detail,
+              }))
+            : [],
+        }));
+
+        let tier2Compact: Record<string, unknown> | undefined;
+        if (result.tier2Mna || result.tier2Evaluation) {
+          const mnaRaw = (result.tier2Mna ?? {}) as Record<string, unknown>;
+          const evalRaw = (result.tier2Evaluation ?? {}) as Record<string, unknown>;
+          const stripPoints = (obj: unknown) => {
+            if (!obj || typeof obj !== "object") return undefined;
+            const { points, samples, ...rest } = obj as Record<string, unknown>;
+            return {
+              ...rest,
+              ...(Array.isArray(points) ? { pointCount: points.length } : {}),
+              ...(Array.isArray(samples) ? { sampleCount: samples.length } : {}),
+            };
+          };
+          tier2Compact = {
+            mode: mnaRaw.mode,
+            status: mnaRaw.status,
+            durationMs: mnaRaw.durationMs,
+            ...(evalRaw.verdict ? { verdict: evalRaw.verdict } : {}),
+            ...(evalRaw.measurementStatus ? { measurementStatus: evalRaw.measurementStatus } : {}),
+            ...(Array.isArray(evalRaw.assertions) ? { assertions: evalRaw.assertions } : {}),
+            ...(Array.isArray(evalRaw.missingEvidence) && evalRaw.missingEvidence.length > 0
+              ? { missingEvidence: evalRaw.missingEvidence }
+              : {}),
+            ...(mnaRaw.sparam2 ? { sparam2: stripPoints(mnaRaw.sparam2) } : {}),
+            ...(mnaRaw.pdnZ11 ? { pdnZ11: stripPoints(mnaRaw.pdnZ11) } : {}),
+            ...(mnaRaw.tianAc ? { tianAc: stripPoints(mnaRaw.tianAc) } : {}),
+            ...(mnaRaw.tran ? { tran: stripPoints(mnaRaw.tran) } : {}),
+          };
+        }
+
+        const compact = {
+          ok: true,
+          overallVerdict: result.overallVerdict,
+          reportId: result.reportId,
+          ...(effectiveContentHash ? { contentHash: effectiveContentHash } : {}),
+          ...(effectiveTaskId ? { taskId: effectiveTaskId } : {}),
+          verifiedAt: result.verifiedAt,
+          expiresAt: result.expiresAt,
+          missingEvidence: result.missingEvidence ?? [],
+          tier1: tier1Compact,
+          ...(tier2Compact ? { tier2: tier2Compact } : {}),
+        };
+        return {
+          content: [{ type: "text" as const, text: compactJson(compact) }],
+          details: result,
+        };
       },
     });
   }
@@ -817,7 +1394,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           ),
         ),
       }),
-      async execute(_toolCallId, params, signal) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const reqEpoch = baselineEpoch;
+        const reqSessionId = resolveLiveSessionId(ctx);
         const bound = resolveBoundPage(params.target_page, params.preview_only !== true);
         if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
         const result = (await postJson(
@@ -832,8 +1411,19 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           180000,
           signal,
-        )) as { ok?: boolean };
-        return asTextResult(result, result?.ok === false);
+        )) as { ok?: boolean; [k: string]: unknown };
+        if (!result || result.ok === false) {
+          return asTextResult(result, true);
+        }
+        const targetState = selectSchState(reqEpoch, reqSessionId, ctx);
+        const slim = slimSchPlaceResult(result, targetState, {
+          cwd: ctx.cwd,
+          sessionId: reqSessionId,
+        });
+        return {
+          content: [{ type: "text" as const, text: compactJson(slim) }],
+          details: result,
+        };
       },
     });
   }
@@ -1354,12 +1944,21 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         return asTextResult(result, result?.ok === false);
       },
     });
+  }
 
+  // 3.2 SCH Subcircuits & Distilled Design Schemes RAG (orchestrator, selection, audit, pcb_handoff & general)
+  if (
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "selection" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "pcb_handoff" ||
+    AGENT_ROLE === "general"
+  ) {
     pi.registerTool({
       name: "search_subcircuits",
       label: "子电路模块库检索",
       description:
-        "检索已验证的可复用子电路模块包（L1 语义索引 + L2 模板蓝图 + 适用边界与取舍）。命中合适模块后可调用 instantiate_subcircuit 实例化并自动核验实时库存。",
+        "检索已验证的可复用子电路模块包（L1 语义索引 + L2 模板蓝图 + 适用边界与配对 PCB 布局提示）。命中合适模块后，S2 可调用 instantiate_subcircuit 实例化并自动核验实时库存，S4 可核对拓扑完整性并提取配对 PCB 要点。",
       parameters: Type.Object({
         query: Type.String({ description: "电路场景描述，如 '5V转3.3V 低噪LDO'、'USB-C 5V输入ESD保护'" }),
         domain: Type.Optional(
@@ -1370,6 +1969,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             Type.Literal("analog"),
             Type.Literal("driver"),
             Type.Literal("sensor"),
+            Type.Literal("rf"),
+            Type.Literal("digital"),
             Type.Literal("other"),
           ]),
         ),
@@ -1379,7 +1980,51 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         const result = (await postJson(
           "/api/knowledge/modules/search",
           { query: params.query, domain: params.domain, limit: params.limit ?? 5 },
-          15000,
+          45000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "search_design_schemes",
+      label: "检索成熟硬件系统设计方案 RAG 库",
+      description:
+        "检索蒸馏后的成熟系统设计方案库（电源树策略、核心 IC 角色、子模块拆分、原理图与 PCB 综合工程评分及配对布局提示），供 S1 架构定型、S2 选型参考及 S4 终审交接对标。",
+      parameters: Type.Object({
+        query: Type.String({ description: "系统或子系统方案检索词，如 'ESP32-S3 电池供电 USB-C'、'HF SDR 带通滤波'" }),
+        domain: Type.Optional(
+          Type.Union([
+            Type.Literal("power"),
+            Type.Literal("interface"),
+            Type.Literal("mcu_min"),
+            Type.Literal("analog"),
+            Type.Literal("rf"),
+            Type.Literal("sensor"),
+            Type.Literal("driver"),
+            Type.Literal("other"),
+          ]),
+        ),
+        l2Category: Type.Optional(
+          Type.String({ description: "可选二级分类过滤（如 'Buck'、'LDO'、'USB-C'、'RF_Filter'）" }),
+        ),
+        limit: Type.Optional(Type.Number({ description: "返回条数，默认 5，最多 12", minimum: 1, maximum: 12 })),
+        hybrid: Type.Optional(Type.Boolean({ description: "是否启用混合检索（FTS+向量+精排），默认 true" })),
+        compact_context: Type.Optional(Type.Boolean({ description: "是否附带压缩上下文摘要，默认 false" })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/knowledge/schemes/search",
+          {
+            query: params.query,
+            domain: params.domain,
+            ...(params.l2Category ? { l2Category: params.l2Category, l2_category: params.l2Category } : {}),
+            limit: params.limit ?? 5,
+            ...(params.hybrid !== undefined ? { hybrid: params.hybrid } : {}),
+            ...(params.compact_context !== undefined ? { compact_context: params.compact_context } : {}),
+          },
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
@@ -1476,15 +2121,47 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Literal("validate"),
           Type.Literal("audit"),
           Type.Literal("pcb"),
+          Type.Literal("pcb_handoff"),
+          Type.Literal("pcb_floorplan"),
+          Type.Literal("pcb_layout"),
+          Type.Literal("pcb_review"),
         ]),
+      ),
+      stages: Type.Optional(
+        Type.Array(
+          Type.Union([
+            Type.Literal("orchestrator"),
+            Type.Literal("selection"),
+            Type.Literal("script"),
+            Type.Literal("validate"),
+            Type.Literal("audit"),
+            Type.Literal("pcb"),
+            Type.Literal("pcb_handoff"),
+            Type.Literal("pcb_floorplan"),
+            Type.Literal("pcb_layout"),
+            Type.Literal("pcb_review"),
+          ]),
+          { description: "可选多阶段联合过滤（OR 语义；pcb_* 子阶段会自动归一化为 pcb）" },
+        ),
       ),
       kind: Type.Optional(Type.Union([Type.Literal("guideline"), Type.Literal("pitfall")])),
       limit: Type.Optional(Type.Number({ description: "返回条数上限（默认 5，最大 15）" })),
       include_body: Type.Optional(Type.Boolean({ description: "规范卡是否返回完整正文（默认 true）" })),
     }),
     async execute(_toolCallId, params, signal) {
+      const normalizedStages = Array.isArray(params.stages)
+        ? Array.from(
+            new Set(
+              params.stages
+                .map((s) => normalizeLessonStageAlias(s))
+                .filter((s): s is string => Boolean(s)),
+            ),
+          )
+        : undefined;
+      const normalizedStage = normalizeLessonStageAlias(params.stage);
       const defaultStage =
-        !params.stage &&
+        !normalizedStage &&
+        (!normalizedStages || normalizedStages.length === 0) &&
         !params.lesson_id &&
         !params.query?.trim()
           ? AGENT_ROLE.startsWith("pcb_")
@@ -1492,13 +2169,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             : ["orchestrator", "selection", "script", "audit"].includes(AGENT_ROLE)
               ? AGENT_ROLE
               : undefined
-          : params.stage;
+          : normalizedStage;
       const result = (await postJson(
         "/api/knowledge/lessons/search",
         {
           query: params.query ?? "",
           lesson_id: params.lesson_id,
           stage: defaultStage,
+          ...(normalizedStages && normalizedStages.length > 0 ? { stages: normalizedStages } : {}),
           kind: params.kind,
           limit: params.limit ?? 5,
           include_body: params.include_body ?? true,
@@ -1578,8 +2256,61 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
+  // 3.45 Lesson & guideline outcome feedback loop (pcb_review, audit, orchestrator & general)
+  if (
+    AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "record_lesson_feedback",
+      label: "回写经验/规范卡片采纳与淘汰反馈",
+      description:
+        "在终审或复盘验收阶段逐条回写 `pcb-brief.yaml` 或派发召回的 `lesson_id` 实际执行结果（adopted 已采纳生效 / rejected 不适用或未采纳），驱动经验库统计与长期低效卡片自动衰减进化闭环。",
+      parameters: Type.Object({
+        lesson_id: Type.Optional(Type.String({ description: "经验/规范卡片 ID（与 lessonId 二选一，建议传 lesson_id）" })),
+        lessonId: Type.Optional(Type.String({ description: "经验/规范卡片 ID（lesson_id 的驼峰别名）" })),
+        outcome: Type.Union([Type.Literal("adopted"), Type.Literal("rejected")], {
+          description: "验收反馈结果：'adopted'（实际采纳并有效）或 'rejected'（未采纳/不适用于本板）",
+        }),
+        reason: Type.Optional(Type.String({ description: "可选：采纳证据或未采纳原因说明" })),
+        projectId: Type.Optional(Type.String({ description: "可选：工程 ID 或工程名标识" })),
+        stage: Type.Optional(Type.String({ description: "可选：反馈来源阶段（默认当前 Agent 角色）" })),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const resolvedLessonId = (params.lesson_id ?? params.lessonId ?? "").trim();
+        if (!resolvedLessonId) {
+          return asTextResult({ ok: false, error: "缺少必填参数 lesson_id / lessonId" }, true);
+        }
+        const resolvedKind = params.outcome === "adopted" ? "adopted" : "injected";
+        const result = (await postJson(
+          "/api/knowledge/lessons/feedback",
+          {
+            lesson_id: resolvedLessonId,
+            lessonId: resolvedLessonId,
+            outcome: params.outcome,
+            kind: resolvedKind,
+            ...(params.reason ? { reason: params.reason } : {}),
+            ...(params.projectId ? { projectId: params.projectId } : {}),
+            stage: params.stage ?? AGENT_ROLE,
+          },
+          15000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   // 3.5 Parts memory archive search (hybrid RAG over previously validated parts)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
+  if (
+    AGENT_ROLE === "selection" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "pcb_handoff" ||
+    AGENT_ROLE === "general"
+  ) {
     pi.registerTool({
       name: "search_parts_memory",
       label: "常用物料记忆库检索",
@@ -1868,7 +2599,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "subsession",
       label: "子会话派发与门禁验收",
       description:
-        "主会话一站式管理选型/脚本/审图审计子会话：dispatch（派发 selection/script 时自动校验 plan.yaml 门禁与依赖；派发 role='audit' 时无需 task_id，按 audit_scope='page'|'project' 拉起审图审计子会话；派发后请立即结束本轮等待自动回调，严禁循环轮询）、status（按需一次性查看子会话进度与回执摘要）、message（向子会话发返工/纠偏指令，子会话忙时自动 steer 介入）、lock（验收通过后锁定选型 selection_locked）。",
+        "主会话一站式管理全链路子会话（SCH: selection/script/audit；PCB: pcb_handoff/pcb_floorplan/pcb_layout/pcb_review）：dispatch（派发 selection/script 时自动校验 plan.yaml 门禁与依赖；派发 role='audit' 负责 S4 原理图终审与 PCB 交接建档二合一；派发 role='pcb_layout' 时可绑定互斥工单 module_id 与 dispatch_epoch 实现异区并行；派发后请立即结束本轮等待自动回调，严禁循环轮询）、status（按需一次性查看子会话进度与回执摘要）、message（向子会话发返工/纠偏指令，子会话忙时自动 steer 介入）、lock（验收通过后锁定选型 selection_locked）。",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("dispatch"),
@@ -1880,13 +2611,25 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         }),
         task_id: Type.Optional(
           Type.String({
-            description: "dispatch(selection/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit) 可省略",
+            description: "dispatch(selection/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit/pcb_*) 可省略",
           }),
         ),
         role: Type.Optional(
-          Type.Union([Type.Literal("selection"), Type.Literal("script"), Type.Literal("audit")], {
-            description: "dispatch 必填：派发角色（selection 选型 / script 脚本施工 / audit 图页或全工程审图审计）",
-          }),
+          Type.Union(
+            [
+              Type.Literal("selection"),
+              Type.Literal("script"),
+              Type.Literal("audit"),
+              Type.Literal("pcb_handoff"),
+              Type.Literal("pcb_floorplan"),
+              Type.Literal("pcb_layout"),
+              Type.Literal("pcb_review"),
+            ],
+            {
+              description:
+                "dispatch 必填：派发角色（selection S2 选型 / script S3 异页画图 / audit S4 终审交接二合一 / pcb_handoff S4 直达交接别名 / pcb_floorplan P1宏观布局与P3干线 / pcb_layout P2 互斥工单局部调优 / pcb_review P4 整体终审）",
+            },
+          ),
         ),
         audit_scope: Type.Optional(
           Type.Union([Type.Literal("page"), Type.Literal("project")], {
@@ -1896,11 +2639,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         brief: Type.Optional(
           Type.String({
             description:
-              "dispatch 可选：补充约束、用户偏好、审计关注点或位号起始建议",
+              "dispatch 可选：补充约束、用户偏好、审计关注点、PCB 模式（Mode 1/Mode 2）或位号起始建议",
           }),
         ),
         target_page: Type.Optional(
           Type.String({ description: "dispatch(script/audit) 可选：目标原理图页名称，如 P1_Power_USB" }),
+        ),
+        module_id: Type.Optional(
+          Type.String({ description: "dispatch(pcb_layout) 推荐：绑定的互斥 PCB 模块工单 ID（如 mod_bpf / mod_power）" }),
+        ),
+        dispatch_epoch: Type.Optional(
+          Type.Number({ description: "dispatch(pcb_layout) 可选：PCB 门禁签发的正整数派发轮次 dispatchEpoch" }),
         ),
         session_id: Type.Optional(
           Type.String({ description: "message 必填：目标子会话 ID（可从 status 获取）" }),
@@ -1927,6 +2676,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             audit_scope: params.audit_scope,
             brief: params.brief,
             target_page: params.target_page,
+            module_id: params.module_id,
+            dispatch_epoch: params.dispatch_epoch,
             session_id: params.session_id,
             prompt: params.prompt,
             provider: params.provider,
@@ -1957,7 +2708,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             : "提交模块产物",
       description:
         AGENT_ROLE === "selection"
-          ? "选型产物落盘与正式交付工具（支持多步分片写入，单文件可多次覆盖 replace 或追加 append，避免单次大参数触发模型超时）。流程：可先用 finalize=false 分多次写入/追加 modules/<task_id>/circuit.yaml 和 design.md（write_mode='replace'|'append'），全部写完后再调用 finalize=true（默认）执行 Zod 与电气防呆自检、流转状态至 selection_review 并唤醒主会话；内容简短时也可一次性 finalize=true 提交。"
+          ? "选型产物落盘与正式交付工具（支持多步分片写入，单文件可多次覆盖 replace 或追加 append，避免单次大参数触发模型超时）。流程：可先用 finalize=false 分多次写入/追加 modules/<task_id>/circuit.yaml 和 design.md（write_mode='replace'|'append'），全部写完后再调用 finalize=true（默认）执行 Zod 与电气防呆自检、流转状态至 selection_review 并唤醒主会话；内容简短时也可一次性 finalize=true 提交；对已经成功暂存的模块，重试或检查点调用可以省略本次分片，工具会保留现有文件。"
           : AGENT_ROLE === "orchestrator"
             ? "主会话受控修订口子：修订 modules/<task_id>/circuit.yaml 和/或 design.md（支持 write_mode='replace'|'append' 与 finalize=false 分步暂存，finalize=true 时执行 Zod 与电气自检并保持任务当前状态不变）。"
             : AGENT_ROLE === "audit"
@@ -1999,6 +2750,40 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   description: "是否正式归档并唤醒主会话：默认 true；分段写入中间步骤请传 false",
                 }),
               ),
+              electrical_report: Type.Optional(
+                Type.Union(
+                  [
+                    Type.String({ description: "服务端 eda_sch_electrical_verify 签发的 reportId 简写" }),
+                    Type.Object({
+                      reportId: Type.String({ description: "服务端签发的电气验证 reportId" }),
+                      taskId: Type.Optional(Type.String()),
+                      moduleId: Type.Optional(Type.String()),
+                      contentHash: Type.Optional(Type.String()),
+                    }),
+                  ],
+                  { description: "可选：服务端签发的物理电气验证回执（传 reportId 或带作用域对象）" },
+                ),
+              ),
+              electrical_reports: Type.Optional(
+                Type.Array(
+                  Type.Union([
+                    Type.String(),
+                    Type.Object({
+                      reportId: Type.String(),
+                      taskId: Type.Optional(Type.String()),
+                      moduleId: Type.Optional(Type.String()),
+                      contentHash: Type.Optional(Type.String()),
+                    }),
+                  ]),
+                  { description: "可选：多模块物理电气验证回执数组" },
+                ),
+              ),
+              verification_checks: Type.Optional(Type.Record(Type.String(), Type.Any())),
+              lcsc_verified_parts: Type.Optional(
+                Type.Union([Type.Array(Type.Record(Type.String(), Type.Any())), Type.Record(Type.String(), Type.Any())], {
+                  description: "可选：服务端/立创实时核验的器件库存与 UUID 证据数组（用于将收割模块晋级为 verified）",
+                }),
+              ),
             })
           : Type.Object({
               task_id: Type.String({
@@ -2025,7 +2810,40 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               finalize: Type.Optional(
                 Type.Boolean({
                   description:
-                    "是否执行最终校验、流转状态并唤醒主会话：默认 true；分步写大文件时先传 false 暂存，全部写完后再传 true 正式交付",
+                    "是否执行最终校验、流转状态并唤醒主会话：默认 true；分步写大文件时先传 false 暂存，全部写完后再传 true 正式交付；已有暂存文件时可省略本次分片做幂等重试",
+                }),
+              ),
+              electrical_report: Type.Optional(
+                Type.Union(
+                  [
+                    Type.String({ description: "服务端 eda_sch_electrical_verify 签发的 reportId 简写" }),
+                    Type.Object({
+                      reportId: Type.String({ description: "服务端签发的电气验证 reportId" }),
+                      taskId: Type.Optional(Type.String()),
+                      moduleId: Type.Optional(Type.String()),
+                      contentHash: Type.Optional(Type.String()),
+                    }),
+                  ],
+                  { description: "S2 正式交付推荐：传入 eda_sch_electrical_verify 签发的同版 reportId（缺回执将被后端拦在 candidate）" },
+                ),
+              ),
+              electrical_reports: Type.Optional(
+                Type.Array(
+                  Type.Union([
+                    Type.String(),
+                    Type.Object({
+                      reportId: Type.String(),
+                      taskId: Type.Optional(Type.String()),
+                      moduleId: Type.Optional(Type.String()),
+                      contentHash: Type.Optional(Type.String()),
+                    }),
+                  ]),
+                ),
+              ),
+              verification_checks: Type.Optional(Type.Record(Type.String(), Type.Any())),
+              lcsc_verified_parts: Type.Optional(
+                Type.Union([Type.Array(Type.Record(Type.String(), Type.Any())), Type.Record(Type.String(), Type.Any())], {
+                  description: "可选：立创实时核验器件库存与 UUID 证据数组",
                 }),
               ),
             }),
@@ -2037,6 +2855,19 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           if (m?.[1]?.trim()) resolvedTaskId = m[1].trim();
           else if (process.env.EDA_TASK_ID?.trim()) resolvedTaskId = process.env.EDA_TASK_ID.trim();
         }
+        const normalizeElecRef = (raw: unknown): Record<string, unknown> | undefined => {
+          if (typeof raw === "string" && raw.trim()) {
+            return { reportId: raw.trim(), ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}) };
+          }
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+            return raw as Record<string, unknown>;
+          }
+          return undefined;
+        };
+        const normalizedElectricalReport = normalizeElecRef(params.electrical_report);
+        const normalizedElectricalReports = Array.isArray(params.electrical_reports)
+          ? params.electrical_reports.map(normalizeElecRef).filter((x): x is Record<string, unknown> => Boolean(x))
+          : undefined;
         const result = (await postJson(
           "/api/workflow/artifact",
           {
@@ -2052,6 +2883,19 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             summary: typeof params.summary === "string" ? params.summary : "",
             write_mode: params.write_mode === "append" ? "append" : "replace",
             finalize: params.finalize !== false,
+            ...(normalizedElectricalReport ? { electrical_report: normalizedElectricalReport } : {}),
+            ...(normalizedElectricalReports && normalizedElectricalReports.length > 0
+              ? { electrical_reports: normalizedElectricalReports }
+              : {}),
+            ...(params.verification_checks &&
+            typeof params.verification_checks === "object" &&
+            !Array.isArray(params.verification_checks)
+              ? { verification_checks: params.verification_checks }
+              : {}),
+            ...(Array.isArray(params.lcsc_verified_parts) ||
+            (params.lcsc_verified_parts && typeof params.lcsc_verified_parts === "object")
+              ? { lcsc_verified_parts: params.lcsc_verified_parts }
+              : {}),
           },
           25000,
           signal,
@@ -2369,8 +3213,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
-  // 8. Stage 1 PCB Handoff & Read-Only Overview Tools (pcb_* & general — zero direct board write)
-  if (AGENT_ROLE.startsWith("pcb_") || AGENT_ROLE === "general") {
+  // 8. Stage 1 PCB Handoff & Read-Only Overview Tools (pcb_*, audit [S4 unified] & general — zero direct board write)
+  if (AGENT_ROLE.startsWith("pcb_") || AGENT_ROLE === "audit" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "eda_pcb_overview",
       label: "读取 PCB 窗口与板级概览（只读）",
@@ -2426,7 +3270,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  if (AGENT_ROLE === "pcb_handoff" || AGENT_ROLE === "general") {
+  if (AGENT_ROLE === "audit" || AGENT_ROLE === "pcb_handoff" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "eda_pcb_save_brief",
       label: "校验并落盘 PCB 交接契约 (pcb-brief.yaml + .md)",
@@ -2447,7 +3291,33 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           },
           20000,
           signal,
-        )) as { ok?: boolean };
+        )) as { ok?: boolean; parent_callback_scheduled?: boolean; [k: string]: unknown };
+        // If a pcb_handoff subsession saves pcb-brief.yaml directly, schedule parent wakeup
+        // (subsequent eda_pcb_gate(mark_brief_ready) in the same turn supersedes cleanly).
+        if (result?.ok === true && AGENT_ROLE === "pcb_handoff" && CURRENT_SESSION_ID) {
+          try {
+            const cb = (await postPinionJson(
+              "/api/eda/subsession",
+              {
+                action: "notify_parent",
+                session_id: CURRENT_SESSION_ID,
+                cwd: ctx.cwd,
+                task_id: "pcb-brief",
+                role: AGENT_ROLE,
+                gate_action: "mark_brief_ready",
+                gate_phase: "p1_ready",
+                summary: "PCB 交接契约 .eda-agent/pcb-brief.yaml 已校验落盘",
+              },
+              5000,
+              signal,
+            )) as { ok?: boolean; notified?: boolean };
+            if (cb?.notified) {
+              result.parent_callback_scheduled = true;
+            }
+          } catch {
+            // Non-fatal: brief is already persisted on disk
+          }
+        }
         return asTextResult(result, result?.ok === false);
       },
     });
@@ -2490,7 +3360,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         const { preview_png_base64, ...meta } = result;
         const slimMeta = slimInspectSelectionResult(meta, {
           cwd: ctx.cwd,
-          sessionId: CURRENT_SESSION_ID || undefined,
+          sessionId: resolveLiveSessionId(ctx),
         });
         if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {
           return {
@@ -2644,7 +3514,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Number({ description: "宏观格大小（毫米），默认 0.50（范围 0.25~2.0）" }),
         ),
       }),
-      async execute(_toolCallId, params, signal) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const reqEpoch = baselineEpoch;
+        const reqSessionId = resolveLiveSessionId(ctx);
         const result = (await postJson(
           "/api/eda/pcb/voxel-map",
           {
@@ -2658,7 +3530,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         if (!result || result.ok === false) {
           return asTextResult(result, true);
         }
-        const slim = slimVoxelResult(result, interactiveState, "eda_pcb_voxel_map");
+        const targetState = selectInteractiveState(reqEpoch, reqSessionId, ctx);
+        const slim = slimVoxelResult(result, targetState, "eda_pcb_voxel_map", {
+          cwd: ctx.cwd,
+          sessionId: reqSessionId,
+        });
         return {
           content: [{ type: "text" as const, text: compactJson(slim) }],
           details: result,
@@ -2723,7 +3599,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
         reason: Type.Optional(Type.String({ description: "本步 3D 规划目的（中文简述，将展示给用户）" })),
       }),
-      async execute(_toolCallId, params, signal) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const reqEpoch = baselineEpoch;
+        const reqSessionId = resolveLiveSessionId(ctx);
         const result = (await postJson(
           "/api/eda/pcb/voxel-plan",
           {
@@ -2741,7 +3619,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         if (!result || result.ok === false) {
           return asTextResult(result, true);
         }
-        const slim = slimVoxelResult(result, interactiveState, "eda_pcb_voxel_plan");
+        const targetState = selectInteractiveState(reqEpoch, reqSessionId, ctx);
+        const slim = slimVoxelResult(result, targetState, "eda_pcb_voxel_plan", {
+          cwd: ctx.cwd,
+          sessionId: reqSessionId,
+        });
         return {
           content: [{ type: "text" as const, text: compactJson(slim) }],
           details: result,
@@ -2780,7 +3662,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  if (AGENT_ROLE.startsWith("pcb_") || AGENT_ROLE === "general") {
+  if (AGENT_ROLE.startsWith("pcb_") || AGENT_ROLE === "audit" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "eda_pcb_constraints",
       label: "读写工程持久化 PCB 约束 (pcb-constraints.yaml)",
@@ -3025,6 +3907,527 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
+  // 8.8 V4 Top-Down Macro Floorplan Draft, Work-Order Reconcile, PCB Gate, Ticket Context & Passive Array Planner
+  const pcbIdentitySchema = Type.Optional(
+    Type.Object(
+      {
+        workspacePath: Type.Optional(Type.String({ description: "可选：工程工作区路径" })),
+        projectUuid: Type.Optional(Type.String({ description: "可选：嘉立创工程 UUID" })),
+        pcbUuid: Type.Optional(Type.String({ description: "可选：嘉立创 PCB 文档 UUID" })),
+        boardRevision: Type.Optional(Type.String({ description: "可选：板级版本号（防跨版错写）" })),
+      },
+      { description: "可选：PCB 板级分区身份标识（省略时自动绑定当前工作区/打开的工程）" },
+    ),
+  );
+
+  // 8.8A P1 Macro Floorplan Draft (pcb_floorplan & general)
+  if (AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_floorplan_draft",
+      label: "生成 V4 宏观布局先验草案与互斥工单 (Macro + Rust Legalize)",
+      description:
+        "P1 宏观布局专用工具：融合 `.eda-agent/pcb-brief.yaml`、`Macro` 神经全局低 HPWL 先验、真实封装总面积估算与纯安全 Rust `pcb_legalize` 合法化，自动生成整板分区草案与各模块互斥施工工单（`workOrders`: `refs[]` / `regionBox` / `boundaryPorts` / `subUnits[]`）；当 `lockable=true` 时服务端自动登记已核验工单摘要，可选 `lock=true` 一步锁单。",
+      parameters: Type.Object({
+        cwd: Type.Optional(Type.String({ description: "可选：工程根目录，默认当前工作区" })),
+        session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+        identity: pcbIdentitySchema,
+        boardRevision: Type.Optional(Type.String({ description: "可选：板级版本号" })),
+        moduleMap: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "可选：位号→模块 ID 显式覆盖映射" })),
+        lockedRefs: Type.Optional(Type.Array(Type.String(), { description: "可选：保持不动的板边连接器/固定位号列表" })),
+        densityFactor: Type.Optional(Type.Number({ description: "可选：模块面积膨胀系数（默认由服务端按模块类型自适应）" })),
+        minModuleGapMm: Type.Optional(Type.Number({ description: "可选：模块保护盒最小安全间距 (mm)" })),
+        edgeMarginMm: Type.Optional(Type.Number({ description: "可选：板边安全留空 (mm)" })),
+        legalizeWithRust: Type.Optional(Type.Boolean({ description: "是否调用纯安全 Rust pcb_legalize 执行确定性几何合法化，默认 true" })),
+        lock: Type.Optional(Type.Boolean({ description: "若草案 lockable=true 是否同步执行 PCB 门禁 lock_floorplan 锁单，默认 false" })),
+        moduleSpecs: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "可选：模块级子类型/隔离域补充规格" })),
+        layoutGuidelines: Type.Optional(Type.Array(Type.Any(), { description: "可选：挂载到工单的 layoutGuidelines 列表" })),
+        partitionOptions: Type.Optional(Type.Record(Type.String(), Type.Any())),
+        reconcileOptions: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/floorplan/draft",
+          {
+            cwd: params.cwd ?? ctx.cwd,
+            session: params.session,
+            identity: params.identity,
+            boardRevision: params.boardRevision,
+            moduleMap: params.moduleMap,
+            lockedRefs: params.lockedRefs,
+            densityFactor: params.densityFactor,
+            minModuleGapMm: params.minModuleGapMm,
+            edgeMarginMm: params.edgeMarginMm,
+            legalizeWithRust: params.legalizeWithRust,
+            lock: params.lock,
+            moduleSpecs: params.moduleSpecs,
+            layoutGuidelines: params.layoutGuidelines,
+            partitionOptions: params.partitionOptions,
+            reconcileOptions: params.reconcileOptions,
+          },
+          45000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 8.8B Deterministic Brief/PCB & Work-Order Partition Reconcile (audit, pcb_handoff, pcb_floorplan & general)
+  if (
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "pcb_handoff" ||
+    AGENT_ROLE === "pcb_floorplan" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_pcb_workorder_reconcile",
+      label: "1 秒确定性位号/网表与互斥工单分区对账",
+      description:
+        "纯代码确定性对账引擎：支持 (1) `briefModules` + `pcbParts` 核对 SCH 交接档案与 PCB 实板位号/封装/DNP 漂移；(2) `workOrders` + `boardRefs` + `boardOutline` 核验各模块互斥工单 100% 无漏件、零重叠、无越界。当 `workOrders` 核验通过且附带板级身份时，服务端自动登记权威 `verifiedWorkOrdersHash` 供 `eda_pcb_gate(lock_floorplan)` 锁单。",
+      parameters: Type.Object({
+        cwd: Type.Optional(Type.String({ description: "可选：工程根目录，默认当前工作区" })),
+        identity: pcbIdentitySchema,
+        boardRevision: Type.Optional(Type.String({ description: "可选：板级版本号" })),
+        briefModules: Type.Optional(Type.Array(Type.Any(), { description: "可选：pcb-brief.yaml 中的模块清单" })),
+        pcbParts: Type.Optional(Type.Array(Type.Any(), { description: "可选：实板 PCB 器件清单" })),
+        pcbNets: Type.Optional(Type.Array(Type.Any(), { description: "可选：实板 PCB 网络清单" })),
+        workOrders: Type.Optional(Type.Array(Type.Any(), { description: "可选：待核验互斥局部施工工单数组 ModuleWorkOrder[]" })),
+        boardRefs: Type.Optional(Type.Array(Type.Any(), { description: "可选：整板实有器件位号基线数组" })),
+        boardOutline: Type.Optional(Type.Any({ description: "可选：板框边界（{ minXMm, minYMm, maxXMm, maxYMm } 或 { x, y, w, h }）" })),
+        reconcileOptions: Type.Optional(Type.Record(Type.String(), Type.Any())),
+        partitionOptions: Type.Optional(Type.Record(Type.String(), Type.Any())),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/workorder/reconcile",
+          {
+            cwd: params.cwd ?? ctx.cwd,
+            identity: params.identity,
+            boardRevision: params.boardRevision,
+            briefModules: params.briefModules,
+            pcbParts: params.pcbParts,
+            pcbNets: params.pcbNets,
+            workOrders: params.workOrders,
+            boardRefs: params.boardRefs,
+            boardOutline: params.boardOutline,
+            reconcileOptions: params.reconcileOptions,
+            partitionOptions: params.partitionOptions,
+          },
+          25000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 8.8C PCB Gate State Machine Controller (orchestrator, audit, pcb_* & general; NEVER exposes internal record_verified_workorders)
+  if (
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "pcb_handoff" ||
+    AGENT_ROLE === "pcb_floorplan" ||
+    AGENT_ROLE === "pcb_layout" ||
+    AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_pcb_gate",
+      label: "查询与推进 V4 PCB 阶段门禁与互斥工单状态机",
+      description:
+        "查询或推进 PCB V4 四阶段门禁状态机（S4 交接就绪 mark_brief_ready → P1 宏观开局 start_floorplan / 锁工单 lock_floorplan → P2 异区并发派工 dispatch_local / 提交封盒摘要 submit_module_digest / 结单 complete_local / 失败上报 fail_local → P3 干线 start_trunk / complete_trunk → P4 终审 start_review / submit_review / 人工勾选回派 confirm_redispatch）。`pcb_layout` 角色省略 moduleId/dispatchEpoch 时自动使用进程绑定工单。",
+      parameters: Type.Object({
+        action: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("status"),
+              Type.Literal("sync_board_revision"),
+              Type.Literal("mark_brief_ready"),
+              Type.Literal("start_floorplan"),
+              Type.Literal("lock_floorplan"),
+              Type.Literal("dispatch_local"),
+              Type.Literal("complete_local"),
+              Type.Literal("submit_module_digest"),
+              Type.Literal("fail_local"),
+              Type.Literal("start_trunk"),
+              Type.Literal("complete_trunk"),
+              Type.Literal("start_review"),
+              Type.Literal("submit_review"),
+              Type.Literal("complete_review"),
+              Type.Literal("confirm_redispatch"),
+            ],
+            {
+              description: "门禁动作；省略或传 'status' 仅只读查询当前阶段、门禁快照与可并行工单状态",
+            },
+          ),
+        ),
+        cwd: Type.Optional(Type.String({ description: "可选：工程根目录，默认当前工作区" })),
+        identity: pcbIdentitySchema,
+        boardRevision: Type.Optional(Type.String({ description: "可选：板级版本号（sync_board_revision 时为目标版本）" })),
+        moduleId: Type.Optional(
+          Type.String({ description: "局部工单动作目标模块 ID（pcb_layout 绑定会话省略时自动注入 BOUND_MODULE_ID）" }),
+        ),
+        dispatchEpoch: Type.Optional(
+          Type.Number({ description: "派发轮次正整数（pcb_layout 绑定会话省略时自动注入 BOUND_DISPATCH_EPOCH）" }),
+        ),
+        workOrders: Type.Optional(Type.Array(Type.Any(), { description: "lock_floorplan 时提交的已核验互斥工单数组" })),
+        reconcileBaseline: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "lock_floorplan 可选对账基线" })),
+        payload: Type.Optional(
+          Type.Record(Type.String(), Type.Any(), {
+            description: "各阶段动作载荷（如 briefPath/briefHash、digestPath、trunkSummaryPath、verdict、dispatchQueue 等）",
+          }),
+        ),
+        drcReport: Type.Optional(
+          Type.Record(Type.String(), Type.Any(), {
+            description: "submit_review 时附带的同版嘉立创官方 PCB DRC 报告对象",
+          }),
+        ),
+        approvedDispatchIds: Type.Optional(
+          Type.Array(Type.String(), { description: "confirm_redispatch 时经用户勾选确认的回派队列 ID 列表" }),
+        ),
+        reason: Type.Optional(Type.String({ description: "fail_local 时的失败/阻塞原因说明" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const effectiveModuleId =
+          params.moduleId?.trim() ||
+          (AGENT_ROLE === "pcb_layout" && BOUND_MODULE_ID ? BOUND_MODULE_ID : undefined);
+        const payloadObj =
+          params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
+            ? { ...(params.payload as Record<string, unknown>) }
+            : undefined;
+        const effectiveDispatchEpoch =
+          params.dispatchEpoch ??
+          (payloadObj && typeof payloadObj.dispatchEpoch === "number" ? payloadObj.dispatchEpoch : undefined) ??
+          (AGENT_ROLE === "pcb_layout" && BOUND_DISPATCH_EPOCH !== undefined ? BOUND_DISPATCH_EPOCH : undefined);
+
+        if (payloadObj && params.drcReport && payloadObj.drcReport === undefined) {
+          payloadObj.drcReport = params.drcReport;
+        }
+        const effectiveAction = params.action && params.action !== "status" ? params.action : undefined;
+        if (String(effectiveAction ?? "") === "record_verified_workorders") {
+          return asTextResult(
+            { ok: false, code: "forbidden_internal_action", error: "禁止从公开工具调用内部动作 record_verified_workorders" },
+            true,
+          );
+        }
+        const body: Record<string, unknown> = {
+          cwd: params.cwd ?? ctx.cwd,
+          ...(params.identity ? { identity: params.identity } : {}),
+          ...(params.boardRevision ? { boardRevision: params.boardRevision } : {}),
+          ...(effectiveAction ? { action: effectiveAction } : {}),
+          ...(effectiveModuleId ? { moduleId: effectiveModuleId } : {}),
+          ...(effectiveDispatchEpoch !== undefined && (!payloadObj || payloadObj.dispatchEpoch === undefined)
+            ? { dispatchEpoch: effectiveDispatchEpoch }
+            : {}),
+          ...(Array.isArray(params.workOrders) ? { workOrders: params.workOrders } : {}),
+          ...(params.reconcileBaseline ? { reconcileBaseline: params.reconcileBaseline } : {}),
+          ...(payloadObj ? { payload: payloadObj } : {}),
+          ...(params.drcReport ? { drcReport: params.drcReport } : {}),
+          ...(Array.isArray(params.approvedDispatchIds) ? { approvedDispatchIds: params.approvedDispatchIds } : {}),
+          ...(params.reason ? { reason: params.reason } : {}),
+        };
+        const result = (await postJson("/api/eda/pcb/gate/status", body, 20000, signal)) as {
+          ok?: boolean;
+          parent_callback_scheduled?: boolean;
+          snapshot?: {
+            phase?: string;
+            modules?: Array<Record<string, unknown>>;
+            dispatchQueue?: Array<Record<string, unknown>>;
+            pendingDispatchQueue?: Array<Record<string, unknown>>;
+          };
+          actionResult?: {
+            ok?: boolean;
+            blockedModules?: string[];
+            dispatchQueue?: Array<Record<string, unknown>>;
+            reason?: string;
+            summary?: string;
+          };
+          [k: string]: unknown;
+        };
+
+        const PCB_MILESTONE_GATE_ACTIONS = new Set([
+          "mark_brief_ready",
+          "lock_floorplan",
+          "complete_local",
+          "fail_local",
+          "complete_trunk",
+          "submit_review",
+          "complete_review",
+        ]);
+        const isRelayRole =
+          AGENT_ROLE === "audit" ||
+          AGENT_ROLE === "pcb_handoff" ||
+          AGENT_ROLE === "pcb_floorplan" ||
+          AGENT_ROLE === "pcb_layout" ||
+          AGENT_ROLE === "pcb_review";
+
+        if (
+          result?.ok === true &&
+          result.actionResult?.ok !== false &&
+          effectiveAction &&
+          PCB_MILESTONE_GATE_ACTIONS.has(effectiveAction) &&
+          isRelayRole &&
+          CURRENT_SESSION_ID
+        ) {
+          try {
+            const snap = result.snapshot;
+            const rawModules = Array.isArray(snap?.modules) ? snap!.modules : [];
+            const pendingModules = rawModules
+              .filter((m) => m && typeof m === "object" && typeof m.moduleId === "string")
+              .map((m) => ({
+                moduleId: String(m.moduleId),
+                status: typeof m.status === "string" ? m.status : undefined,
+                dispatchEpoch:
+                  typeof m.dispatchEpoch === "number" && m.dispatchEpoch > 0 ? m.dispatchEpoch : undefined,
+                archetype:
+                  typeof m.archetype === "string"
+                    ? m.archetype
+                    : typeof m.subType === "string"
+                      ? m.subType
+                      : undefined,
+              }));
+            const rawQueue = Array.isArray(snap?.pendingDispatchQueue)
+              ? snap!.pendingDispatchQueue
+              : Array.isArray(snap?.dispatchQueue)
+                ? snap!.dispatchQueue
+                : Array.isArray(result.actionResult?.dispatchQueue)
+                  ? result.actionResult!.dispatchQueue!
+                  : [];
+            const dispatchQueue = rawQueue
+              .filter((q) => q && typeof q === "object")
+              .map((q) => ({
+                id: typeof q.id === "string" ? q.id : undefined,
+                targetStage:
+                  typeof q.targetStage === "string"
+                    ? q.targetStage
+                    : typeof q.target_stage === "string"
+                      ? q.target_stage
+                      : undefined,
+                moduleId:
+                  typeof q.moduleId === "string"
+                    ? q.moduleId
+                    : typeof q.module_id === "string"
+                      ? q.module_id
+                      : undefined,
+                reason: typeof q.reason === "string" ? q.reason : undefined,
+              }));
+            const blockedModules = Array.isArray(result.actionResult?.blockedModules)
+              ? result.actionResult!.blockedModules.filter((x): x is string => typeof x === "string")
+              : undefined;
+
+            const cb = (await postPinionJson(
+              "/api/eda/subsession",
+              {
+                action: "notify_parent",
+                session_id: CURRENT_SESSION_ID,
+                cwd: params.cwd ?? ctx.cwd,
+                task_id: effectiveModuleId || `pcb-${effectiveAction}`,
+                role: AGENT_ROLE,
+                gate_action: effectiveAction,
+                gate_phase: typeof snap?.phase === "string" ? snap.phase : undefined,
+                module_id: effectiveModuleId,
+                dispatch_epoch: effectiveDispatchEpoch,
+                verdict:
+                  (payloadObj && typeof payloadObj.verdict === "string" ? payloadObj.verdict : undefined) ??
+                  (snap?.phase === "passed" ? "pass" : undefined),
+                pending_modules: pendingModules.length > 0 ? pendingModules : undefined,
+                blocked_modules: blockedModules && blockedModules.length > 0 ? blockedModules : undefined,
+                dispatch_queue: dispatchQueue.length > 0 ? dispatchQueue : undefined,
+                summary:
+                  params.reason?.trim() ||
+                  (typeof result.actionResult?.summary === "string" ? result.actionResult.summary : undefined) ||
+                  `PCB 阶段动作 ${effectiveAction} 完成（phase=${snap?.phase ?? "unknown"}）`,
+              },
+              5000,
+              signal,
+            )) as { ok?: boolean; notified?: boolean };
+            if (cb?.notified) {
+              result.parent_callback_scheduled = true;
+            }
+          } catch {
+            // Non-fatal: PCB gate transition is already committed on daemon
+          }
+        }
+
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 8.8D P2 Bound Work-Order & Ticket Context Inspector (pcb_layout & general)
+  if (AGENT_ROLE === "pcb_layout" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_ticket_context",
+      label: "读取当前 P2 绑定工单疆界与预览票据上下文",
+      description:
+        "P2 局部调优开工首选工具：核验本会话绑定的互斥模块工单（`moduleId`、`dispatchEpoch`、`refs[]` 白名单、`dnpRefs[]`、`regionBox` 物理疆界、`boundaryPorts` 进出口边、`subUnits[]` 子工种及 `layoutGuidelines`），并可选查询/续期当前工作台 live `ticket` 上下文。",
+      parameters: Type.Object({
+        cwd: Type.Optional(Type.String({ description: "可选：工程根目录，默认当前工作区" })),
+        ticket: Type.Optional(Type.String({ description: "可选：工作台或 eda_pcb_inspect_selection 返回的 live ticket" })),
+        renew: Type.Optional(Type.Boolean({ description: "是否顺带续期该 ticket，默认 false" })),
+        moduleId: Type.Optional(
+          Type.String({ description: "可选：目标模块 ID（绑定工单会话默认自动使用 BOUND_MODULE_ID）" }),
+        ),
+        dispatchEpoch: Type.Optional(
+          Type.Number({ description: "可选：派发轮次（绑定工单会话默认自动使用 BOUND_DISPATCH_EPOCH）" }),
+        ),
+        identity: pcbIdentitySchema,
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const effectiveCwd = params.cwd ?? ctx.cwd;
+        const effectiveModuleId = params.moduleId?.trim() || (BOUND_MODULE_ID || undefined);
+        const effectiveDispatchEpoch = params.dispatchEpoch ?? BOUND_DISPATCH_EPOCH;
+
+        const postRes = (await postJson(
+          "/api/eda/pcb/ticket-context",
+          {
+            cwd: effectiveCwd,
+            ...(params.ticket?.trim() ? { ticket: params.ticket.trim() } : {}),
+            ...(params.renew !== undefined ? { renew: params.renew } : {}),
+            ...(effectiveModuleId ? { moduleId: effectiveModuleId } : {}),
+            ...(effectiveDispatchEpoch !== undefined ? { dispatchEpoch: effectiveDispatchEpoch } : {}),
+            ...(params.identity ? { identity: params.identity } : {}),
+          },
+          15000,
+          signal,
+        )) as Record<string, unknown> | null;
+
+        // If daemon supports POST /api/eda/pcb/ticket-context, return directly.
+        if (postRes && postRes.status !== 404 && postRes.status !== 405) {
+          return asTextResult(postRes, postRes.ok === false);
+        }
+
+        // Graceful fallback when daemon currently exposes GET /api/eda/pcb/ticket-context + POST /api/eda/pcb/gate/status.
+        let ticketInfo: Record<string, unknown> | null = null;
+        if (params.ticket?.trim()) {
+          const qs = new URLSearchParams({ ticket: params.ticket.trim() });
+          if (params.renew) qs.set("renew", "1");
+          const getRes = (await getJson(`/api/eda/pcb/ticket-context?${qs.toString()}`, 15000, signal)) as
+            | Record<string, unknown>
+            | null;
+          if (getRes && typeof getRes === "object") {
+            ticketInfo = getRes;
+          }
+        }
+
+        const gateRes = (await postJson(
+          "/api/eda/pcb/gate/status",
+          {
+            cwd: effectiveCwd,
+            ...(params.identity ? { identity: params.identity } : {}),
+          },
+          15000,
+          signal,
+        )) as {
+          ok?: boolean;
+          partitionKey?: string;
+          snapshot?: { phase?: string; modules?: Array<Record<string, unknown>> };
+        } | null;
+
+        const modules = Array.isArray(gateRes?.snapshot?.modules) ? gateRes!.snapshot!.modules : [];
+        const matchedModule = effectiveModuleId
+          ? modules.find((m) => {
+              const ord = (m.order ?? m) as Record<string, unknown>;
+              return String(ord.moduleId ?? m.moduleId ?? "") === effectiveModuleId;
+            })
+          : undefined;
+
+        const combined = {
+          ok: Boolean(ticketInfo?.ok !== false && (matchedModule || ticketInfo || gateRes?.ok)),
+          moduleId: effectiveModuleId ?? null,
+          dispatchEpoch: effectiveDispatchEpoch ?? null,
+          phase: gateRes?.snapshot?.phase ?? null,
+          partitionKey: gateRes?.partitionKey ?? null,
+          ...(matchedModule ? { workOrder: matchedModule.order ?? matchedModule, moduleState: matchedModule } : {}),
+          ...(ticketInfo ? { ticketContext: ticketInfo } : {}),
+          ...(!matchedModule && modules.length > 0
+            ? { availableModuleIds: modules.map((m) => String(((m.order ?? m) as Record<string, unknown>).moduleId ?? "")) }
+            : {}),
+        };
+        return asTextResult(combined, combined.ok === false);
+      },
+    });
+
+    // 8.8E P2-2B Deterministic Passive Array & Multi-Channel Flow Placer (pcb_layout & general)
+    pi.registerTool({
+      name: "eda_pcb_passive_array_plan",
+      label: "2B 无源链与多通道对称阵列确定性流向排布器",
+      description:
+        "P2-2B 子工种专用确定性排布工具（`passive_array` / `hybrid_bank` 滤波与阵列单元）：沿工单 `boundaryPorts` 预设流向拉直通道实现天生 0 交叉、自动分离大磁环与 SMD 翼区、强制相邻磁环 90° 正交防互感（>=3.0mm 间距）、自动识别并脱敏 DNP 兼容件，并规整开关脊柱两侧的供电小口袋。严格在工单 `regionBox` 内求解，只读预览不直接写板。",
+      parameters: Type.Object({
+        cwd: Type.Optional(Type.String({ description: "可选：工程根目录，默认当前工作区" })),
+        identity: pcbIdentitySchema,
+        moduleId: Type.Optional(
+          Type.String({ description: "可选：目标模块 ID（绑定工单会话默认自动使用 BOUND_MODULE_ID）" }),
+        ),
+        dispatchEpoch: Type.Optional(
+          Type.Number({ description: "可选：派发轮次（绑定工单会话默认自动使用 BOUND_DISPATCH_EPOCH）" }),
+        ),
+        workOrder: Type.Record(Type.String(), Type.Any(), {
+          description: "必填：互斥模块施工工单 ModuleWorkOrder（含 moduleId, archetype, refs, dnpRefs, regionBox, boundaryPorts, subUnits）",
+        }),
+        subUnit: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "可选：聚焦求解的单个 sub_unit 规格" })),
+        parts: Type.Optional(
+          Type.Array(Type.Any(), {
+            description: "待排布器件几何与引脚数组 PlacerPart[]（含 ref, widthMm, heightMm, pins[], dnp?, isToroid?, role?）",
+          }),
+        ),
+        components: Type.Optional(
+          Type.Array(Type.Any(), {
+            description: "parts 的兼容别名（传入 components 时自动映射为服务端 parts 参数）",
+          }),
+        ),
+        nets: Type.Optional(
+          Type.Array(Type.Any(), {
+            description: "可选：局部网络拓扑数组 PlacerNet[]（{ name, pins?: [{ ref, pin }] }）",
+          }),
+        ),
+        dnpRefs: Type.Optional(Type.Array(Type.String(), { description: "可选：额外标记为 DNP 脱敏的位号列表" })),
+        options: Type.Optional(
+          Type.Record(Type.String(), Type.Any(), {
+            description: "可选排布参数：dnpPolicy ('exclude'|'keep_compatible_pad'), gridMm, minClearanceMm, minToroidClearanceMm, edgeMarginMm, spineLaneGapMm",
+          }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const effectiveModuleId = params.moduleId?.trim() || (BOUND_MODULE_ID || undefined);
+        const effectiveDispatchEpoch = params.dispatchEpoch ?? BOUND_DISPATCH_EPOCH;
+        const resolvedParts = Array.isArray(params.parts)
+          ? params.parts
+          : Array.isArray(params.components)
+            ? params.components
+            : undefined;
+        if (!resolvedParts) {
+          return asTextResult({ ok: false, error: "缺少必填参数 parts（或别名 components）" }, true);
+        }
+        const workOrderPayload: Record<string, unknown> = { ...(params.workOrder as Record<string, unknown>) };
+        if (effectiveModuleId && !workOrderPayload.moduleId) {
+          workOrderPayload.moduleId = effectiveModuleId;
+        }
+        if (Array.isArray(params.dnpRefs) && params.dnpRefs.length > 0 && !Array.isArray(workOrderPayload.dnpRefs)) {
+          workOrderPayload.dnpRefs = params.dnpRefs;
+        }
+        const result = (await postJson(
+          "/api/eda/pcb/passive-array/plan",
+          {
+            cwd: params.cwd ?? ctx.cwd,
+            ...(params.identity ? { identity: params.identity } : {}),
+            ...(effectiveModuleId ? { moduleId: effectiveModuleId } : {}),
+            ...(effectiveDispatchEpoch !== undefined ? { dispatchEpoch: effectiveDispatchEpoch } : {}),
+            ...(params.subUnit ? { subUnit: params.subUnit } : {}),
+            workOrder: workOrderPayload,
+            parts: resolvedParts,
+            nets: Array.isArray(params.nets) ? params.nets : [],
+            ...(params.options ? { options: params.options } : {}),
+          },
+          30000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   // Dynamically sync optional vision / OCR tools against tools-config.json before each turn
   // so disabled tools are completely hidden from the model and toggling in Settings takes effect live.
   pi.on("before_agent_start", () => {
@@ -3051,6 +4454,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     if (
       AGENT_ROLE === "selection" ||
       AGENT_ROLE === "orchestrator" ||
+      AGENT_ROLE === "audit" ||
       AGENT_ROLE === "pcb_handoff" ||
       AGENT_ROLE === "general"
     ) {

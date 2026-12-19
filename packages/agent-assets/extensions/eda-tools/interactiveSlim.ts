@@ -1,8 +1,20 @@
-import { compactJson, utf8Bytes, writeOffloadYaml, type OffloadReceipt } from "./offload";
+import {
+  compactJson,
+  resolveTrackAThresholdBytes,
+  stableHash,
+  utf8Bytes,
+  writeOffloadYaml,
+  type OffloadReceipt,
+} from "./offload";
+
+export interface VoxelLegendEntryState {
+  hash: string;
+  compact: string;
+}
 
 export interface VoxelTicketSnapshot {
   gridSig: string;
-  legendByRef: Map<string, string>;
+  legendByRef: Map<string, VoxelLegendEntryState>;
   traceLegendSig: string;
   viaPocketsSig: string;
 }
@@ -27,8 +39,14 @@ function asArr(v: unknown): unknown[] {
 
 function numFmt(v: unknown): string {
   if (typeof v !== "number" || !Number.isFinite(v)) return "?";
-  const rounded = Math.round(v * 100) / 100;
-  return String(rounded);
+  // Preserve 1-um precision (3 decimals) so small offsets like 0.002mm never collapse to 0
+  const rounded = Math.round(v * 1000) / 1000;
+  return String(Object.is(rounded, -0) ? 0 : rounded);
+}
+
+function numberLosesPrecision(v: unknown): boolean {
+  if (typeof v !== "number" || !Number.isFinite(v)) return false;
+  return Math.abs(v - Math.round(v * 1000) / 1000) > 1e-9;
 }
 
 interface DegradationItem {
@@ -106,18 +124,41 @@ export function slimTrialEditResult(meta: Record<string, unknown>): Record<strin
     const counts = countDegradations(afterList);
     if (hasBefore) {
       const beforeList = meta.degradations_before as DegradationItem[];
-      const beforeKeys = new Set(beforeList.map(degradationKey));
-      const afterKeys = new Set(afterList.map(degradationKey));
-      const resolved = beforeList
-        .filter((d) => !afterKeys.has(degradationKey(d)))
-        .map((d) => String(d.summary ?? d.code ?? ""));
-      const added = afterList
-        .filter((d) => !beforeKeys.has(degradationKey(d)))
-        .map((d) => String(d.summary ?? d.code ?? ""));
+      // Use multiset counts so duplicate identical degradations (e.g. 2 -> 1) are never falsely reported unchanged
+      const beforeCounts = new Map<string, { count: number; label: string }>();
+      for (const d of beforeList) {
+        const key = degradationKey(d);
+        const cur = beforeCounts.get(key);
+        if (cur) cur.count += 1;
+        else beforeCounts.set(key, { count: 1, label: String(d.summary ?? d.code ?? "") });
+      }
+      const afterCounts = new Map<string, { count: number; label: string }>();
+      for (const d of afterList) {
+        const key = degradationKey(d);
+        const cur = afterCounts.get(key);
+        if (cur) cur.count += 1;
+        else afterCounts.set(key, { count: 1, label: String(d.summary ?? d.code ?? "") });
+      }
+
+      const resolved: string[] = [];
+      for (const [key, info] of beforeCounts.entries()) {
+        const diff = info.count - (afterCounts.get(key)?.count ?? 0);
+        for (let i = 0; i < diff; i++) resolved.push(info.label);
+      }
+      const added: string[] = [];
+      for (const [key, info] of afterCounts.entries()) {
+        const diff = info.count - (beforeCounts.get(key)?.count ?? 0);
+        for (let i = 0; i < diff; i++) added.push(info.label);
+      }
 
       if (resolved.length === 0 && added.length === 0) {
         out.degradations_unchanged = true;
         out.degradations_count = counts;
+        const blockerCodes = afterList
+          .filter((d) => asObj(d)?.severity === "blocker")
+          .map((d) => String(d.code ?? d.summary ?? "").slice(0, 48))
+          .filter(Boolean);
+        if (blockerCodes.length > 0) out.blocker_codes = blockerCodes;
       } else {
         out.degradations_after = afterList;
         out.degradations_diff = {
@@ -184,11 +225,44 @@ export function slimInspectSelectionResult(
   opts: { cwd: string; sessionId?: string; offloadThresholdBytes?: number },
 ): Record<string, unknown> {
   const compactOriginalBytes = utf8Bytes(compactJson(meta));
-  const threshold = opts.offloadThresholdBytes ?? 4096;
+  const threshold = opts.offloadThresholdBytes ?? resolveTrackAThresholdBytes(4096);
+
+  const anchorObj = asObj(meta.anchor);
+  const movesArr = asArr(meta.moves);
+  const skippedArr = asArr(meta.skipped);
+  const routesObj = asObj(meta.routes_summary);
+  const gnnObj = asObj(meta.gnn_prior);
+
+  const anchorPins = asArr(anchorObj?.pins);
+  const pinPrecisionLoss = anchorPins.some((p) => {
+    const xy = asObj(p)?.xy_mm;
+    return Array.isArray(xy) && (numberLosesPrecision(xy[0]) || numberLosesPrecision(xy[1]));
+  });
+  const moveLossy = movesArr.some((m) => {
+    const mo = asObj(m);
+    if (!mo) return false;
+    if (mo.pads !== undefined || mo.bounds_mm !== undefined) return true;
+    if (typeof mo.name === "string" && mo.name.length > 18) return true;
+    if (numberLosesPrecision(mo.mm)) return true;
+    if (Array.isArray(mo.center_mm) && (numberLosesPrecision(mo.center_mm[0]) || numberLosesPrecision(mo.center_mm[1]))) return true;
+    if (Array.isArray(mo.size_mm) && (numberLosesPrecision(mo.size_mm[0]) || numberLosesPrecision(mo.size_mm[1]))) return true;
+    return false;
+  });
+
+  const hasLossyReduction =
+    anchorPins.length > 24 ||
+    pinPrecisionLoss ||
+    moveLossy ||
+    skippedArr.length > 16 ||
+    asArr(routesObj?.blocked_items).length > 12 ||
+    asArr(meta.nearby_obstacles).length > 10 ||
+    asArr(meta.brief_evidence).length > 10 ||
+    asArr(gnnObj?.roles).length > 32 ||
+    asArr(gnnObj?.shared_rail_suggestions).length > 10 ||
+    asArr(gnnObj?.top_templates).length > 3;
 
   let receipt: OffloadReceipt | null = null;
-  if (compactOriginalBytes > threshold && opts.cwd) {
-    const anchorObj = asObj(meta.anchor);
+  if ((compactOriginalBytes > threshold || hasLossyReduction) && opts.cwd) {
     const anchorTag = typeof anchorObj?.ref === "string" ? anchorObj.ref : undefined;
     receipt = writeOffloadYaml({
       cwd: opts.cwd,
@@ -198,6 +272,11 @@ export function slimInspectSelectionResult(
       data: meta,
       originalBytes: compactOriginalBytes,
     });
+  }
+
+  // Lossless invariant: if lossy reduction was needed and offload failed/unavailable, keep full compact payload
+  if (hasLossyReduction && !receipt) {
+    return meta;
   }
 
   const out: Record<string, unknown> = {};
@@ -370,19 +449,21 @@ export function slimInspectSelectionResult(
   return out;
 }
 
-function formatCompactLegendEntry(item: unknown): { ref: string; compact: string } | null {
+function formatCompactLegendEntry(item: unknown): { ref: string; hash: string; compact: string } | null {
   const o = asObj(item);
   if (!o) return null;
   const ref = String(o.ref ?? o.symbol ?? "?");
   const sym = String(o.symbol ?? "?");
   const layer = o.layer !== undefined ? `L${o.layer}` : "";
+  const rot = typeof o.rotation === "number" ? `rot${o.rotation}` : "";
   const cr = Array.isArray(o.col_range) ? `${o.col_range[0]}..${o.col_range[1]}` : "";
   const rr = Array.isArray(o.row_range) ? `${o.row_range[0]}..${o.row_range[1]}` : "";
   const range = cr && rr ? `[${cr},${rr}]` : "";
   const cc = Array.isArray(o.center_cell) ? `@(${o.center_cell[0]},${o.center_cell[1]})` : "";
   return {
     ref,
-    compact: [ `${sym}:${ref}`, layer, range, cc ].filter(Boolean).join(" "),
+    hash: stableHash(o),
+    compact: [`${sym}:${ref}`, layer, rot, range, cc].filter(Boolean).join(" "),
   };
 }
 
@@ -407,12 +488,14 @@ function formatCompactViaPockets(pockets: unknown[]): Array<[number, number]> | 
   return pockets;
 }
 
-function slimRoutingSummary(raw: unknown): unknown {
+function slimRoutingSummary(raw: unknown, stripPathCells: boolean): unknown {
   const o = asObj(raw);
   if (!o) return raw;
   const out: Record<string, unknown> = {};
-  for (const k of ["proposed_tracks", "proposed_vias", "unresolved_count", "proposed_nets", "active_hints_count"]) {
-    if (o[k] !== undefined) out[k] = o[k];
+  for (const [k, v] of Object.entries(o)) {
+    if (k === "unresolved_items" || k === "tracks" || v === undefined) continue;
+    // Preserve `vias` and any other routing summary fields instead of silently dropping them
+    out[k] = v;
   }
   const unresolved = asArr(o.unresolved_items);
   if (unresolved.length > 0) {
@@ -427,18 +510,21 @@ function slimRoutingSummary(raw: unknown): unknown {
   }
   const tracks = asArr(o.tracks);
   if (tracks.length > 0) {
-    // Drop verbose `path_cells` coordinate arrays for routed tracks (already drawn in `layers` ASCII!)
-    out.tracks_compact = tracks.map((t) => {
-      const to = asObj(t);
-      if (!to) return String(t ?? "");
-      const sym = String(to.symbol ?? "");
-      const net = String(to.net ?? "");
-      const from = String(to.from ?? "");
-      const dest = String(to.to ?? "");
-      const layer = to.layer !== undefined ? `L${to.layer}` : "";
-      const st = typeof to.status === "string" && to.status !== "proposed" ? `[${to.status}]` : "";
-      return `${sym}:${net} ${from}->${dest} ${layer}${st}`.trim();
-    });
+    if (stripPathCells) {
+      out.tracks_compact = tracks.map((t) => {
+        const to = asObj(t);
+        if (!to) return String(t ?? "");
+        const sym = String(to.symbol ?? "");
+        const net = String(to.net ?? "");
+        const from = String(to.from ?? "");
+        const dest = String(to.to ?? "");
+        const layer = to.layer !== undefined ? `L${to.layer}` : "";
+        const st = typeof to.status === "string" && to.status !== "proposed" ? `[${to.status}]` : "";
+        return `${sym}:${net} ${from}->${dest} ${layer}${st}`.trim();
+      });
+    } else {
+      out.tracks = tracks;
+    }
   }
   return out;
 }
@@ -447,40 +533,78 @@ function slimRoutingSummary(raw: unknown): unknown {
  * Track A · `eda_pcb_voxel_map` & `eda_pcb_voxel_plan` stateful write-time slimmer.
  *
  * - Always keeps full `layers` ASCII matrices verbatim (zero coordinate distortion, zero extra `read` turn!)
- * - Always compacts `legend`, `trace_legend`, `via_pockets`, and `routing_summary` (strips redundant `path_cells`
- *   for already-routed tracks that are visually rendered on the ASCII grid)
- * - On subsequent `eda_pcb_voxel_plan` calls for the same `ticket` + unchanged `grid_meta`:
- *   - Omits repeated `symbol_guide` and `grid_meta.coord_convention`
- *   - Emits `legend_changed` (only moved/rotated/new parts) + `legend_unchanged_count` instead of full 25-item `legend`
- *   - Emits `trace_legend_unchanged: true` / `via_pockets_unchanged: true` when unchanged
- * - Calling `eda_pcb_voxel_map` always emits a full compact baseline and refreshes the ticket cache.
+ * - Separates lossless `stableHash` change detection from compact display (catches 180° rotations & coord_convention changes)
+ * - Updates baseline on valid empty arrays and explicitly emits `[]` when `trace_legend` / `via_pockets` clear
+ * - When `tracks` includes `path_cells` and `cwd` is supplied, saves raw snapshot to `.yaml` before dropping `path_cells`
+ *   (and falls back to keeping `tracks` if offload write fails while `cwd` was supplied)
  */
 export function slimVoxelResult(
   meta: Record<string, unknown>,
   state: InteractiveSlimState,
   toolName: "eda_pcb_voxel_map" | "eda_pcb_voxel_plan",
+  opts?: { cwd?: string; sessionId?: string },
 ): Record<string, unknown> {
   const ticket = typeof meta.ticket === "string" ? meta.ticket : "";
   const gm = asObj(meta.grid_meta);
   const gridSig = gm
-    ? JSON.stringify([gm.cell_mm, gm.cols, gm.rows, gm.origin_mm, gm.top_y_mm])
+    ? stableHash({
+        cell_mm: gm.cell_mm,
+        cols: gm.cols,
+        rows: gm.rows,
+        origin_mm: gm.origin_mm,
+        top_y_mm: gm.top_y_mm,
+        coord_convention: gm.coord_convention,
+        symbol_guide: meta.symbol_guide,
+      })
     : "";
 
+  const hasLegendField = Array.isArray(meta.legend);
   const legendEntries = asArr(meta.legend)
     .map(formatCompactLegendEntry)
-    .filter((x): x is { ref: string; compact: string } => x !== null);
-  const legendByRef = new Map<string, string>(legendEntries.map((e) => [e.ref, e.compact]));
+    .filter((x): x is { ref: string; hash: string; compact: string } => x !== null);
+  const legendByRef = new Map<string, VoxelLegendEntryState>(
+    legendEntries.map((e) => [e.ref, { hash: e.hash, compact: e.compact }]),
+  );
 
+  const hasTraceLegendField = Array.isArray(meta.trace_legend);
   const compactTraceLegend = asArr(meta.trace_legend).map(formatCompactTraceLegend);
-  const traceLegendSig = JSON.stringify(compactTraceLegend);
+  const traceLegendSig = stableHash(hasTraceLegendField ? meta.trace_legend : null);
 
+  const hasViaPocketsField = Array.isArray(meta.via_pockets);
   const compactViaPockets = formatCompactViaPockets(asArr(meta.via_pockets));
-  const viaPocketsSig = JSON.stringify(compactViaPockets);
+  const viaPocketsSig = stableHash(hasViaPocketsField ? meta.via_pockets : null);
+
+  const rsObj = asObj(meta.routing_summary);
+  const hasTrackPathCells = asArr(rsObj?.tracks).some((t) => {
+    const to = asObj(t);
+    return Boolean(to && Array.isArray(to.path_cells) && to.path_cells.length > 0);
+  });
+
+  let receipt: OffloadReceipt | null = null;
+  // Persist-before-trim: NEVER drop `path_cells` unless raw snapshot was durably persisted to YAML
+  let stripPathCells = !hasTrackPathCells;
+  if (hasTrackPathCells && opts?.cwd) {
+    receipt = writeOffloadYaml({
+      cwd: opts.cwd,
+      sessionId: opts.sessionId,
+      toolName,
+      tag: ticket.slice(0, 8) || undefined,
+      data: meta,
+      originalBytes: utf8Bytes(compactJson(meta)),
+    });
+    if (receipt) stripPathCells = true;
+  }
 
   const prev = ticket ? state.voxelByTicket.get(ticket) : undefined;
-  const isDelta = toolName === "eda_pcb_voxel_plan" && Boolean(prev) && Boolean(gridSig) && prev!.gridSig === gridSig;
+  // Require explicit `hasLegendField` so a response missing `legend` never emits fake `legend_removed`
+  const isDelta =
+    hasLegendField &&
+    toolName === "eda_pcb_voxel_plan" &&
+    Boolean(prev) &&
+    Boolean(gridSig) &&
+    prev!.gridSig === gridSig;
 
-  if (ticket && legendByRef.size > 0) {
+  if (ticket && hasLegendField) {
     if (state.voxelByTicket.size >= 16 && !state.voxelByTicket.has(ticket)) {
       const oldestKey = state.voxelByTicket.keys().next().value;
       if (oldestKey !== undefined) state.voxelByTicket.delete(oldestKey);
@@ -517,12 +641,12 @@ export function slimVoxelResult(
     if (gm) {
       out.grid_meta = { unchanged: true, cell_mm: gm.cell_mm, cols: gm.cols, rows: gm.rows };
     }
-    // Diff legend against previous snapshot
     const changed: string[] = [];
     let unchangedCount = 0;
-    for (const [ref, compact] of legendByRef.entries()) {
-      if (prev.legendByRef.get(ref) !== compact) {
-        changed.push(compact);
+    for (const [ref, entry] of legendByRef.entries()) {
+      const prevEntry = prev.legendByRef.get(ref);
+      if (!prevEntry || prevEntry.hash !== entry.hash) {
+        changed.push(entry.compact);
       } else {
         unchangedCount += 1;
       }
@@ -536,30 +660,39 @@ export function slimVoxelResult(
     if (removed.length > 0) out.legend_removed = removed;
     out.legend_unchanged_count = unchangedCount;
 
-    if (traceLegendSig === prev.traceLegendSig) {
-      out.trace_legend_unchanged = true;
-    } else if (compactTraceLegend.length > 0) {
-      out.trace_legend = compactTraceLegend;
+    if (hasTraceLegendField) {
+      if (traceLegendSig === prev.traceLegendSig) {
+        out.trace_legend_unchanged = true;
+      } else {
+        // Explicit [] when cleared from non-empty -> empty
+        out.trace_legend = compactTraceLegend;
+      }
     }
 
-    if (viaPocketsSig === prev.viaPocketsSig) {
-      out.via_pockets_unchanged = true;
-    } else if (compactViaPockets.length > 0) {
-      out.via_pockets = compactViaPockets;
+    if (hasViaPocketsField) {
+      if (viaPocketsSig === prev.viaPocketsSig) {
+        out.via_pockets_unchanged = true;
+      } else {
+        // Explicit [] when cleared from non-empty -> empty
+        out.via_pockets = compactViaPockets;
+      }
     }
   } else {
     if (meta.grid_meta !== undefined) out.grid_meta = meta.grid_meta;
     if (meta.symbol_guide !== undefined) out.symbol_guide = meta.symbol_guide;
-    if (legendEntries.length > 0) {
-      out.legend_format = "sym:ref L<layer> [c0..c1,r0..r1] @(cx,cy)";
+    if (hasLegendField) {
+      out.legend_format = "sym:ref L<layer> [rot] [c0..c1,r0..r1] @(cx,cy)";
       out.legend = legendEntries.map((e) => e.compact);
     }
-    if (compactTraceLegend.length > 0) out.trace_legend = compactTraceLegend;
-    if (compactViaPockets.length > 0) out.via_pockets = compactViaPockets;
+    if (hasTraceLegendField) out.trace_legend = compactTraceLegend;
+    if (hasViaPocketsField) out.via_pockets = compactViaPockets;
   }
 
   if (meta.routing_summary !== undefined) {
-    out.routing_summary = slimRoutingSummary(meta.routing_summary);
+    out.routing_summary = slimRoutingSummary(meta.routing_summary, stripPathCells);
+  }
+  if (receipt) {
+    out._offloaded = receipt;
   }
 
   return out;
