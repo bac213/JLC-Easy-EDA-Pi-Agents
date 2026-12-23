@@ -1,24 +1,55 @@
 "use client";
 
-import { useRef } from "react";
+import { memo, useMemo, useRef } from "react";
 import { AlertTriangle, Undo2, User } from "lucide-react";
 import { useSmoothText, useStreamFadeReveal } from "@/hooks/useSmoothStream";
+import { splitMarkdownBlocks } from "@/lib/markdown-blocks";
 import { cn } from "@/lib/utils";
 import type { AgentMessage, AssistantMessage, ToolCallContent } from "@/lib/control/types";
 import { Markdown } from "./Markdown";
 import { BashExecutionBlock, ThinkingBlock, ToolCallCard } from "./ToolCallCard";
 
-function StreamingMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+const StableMarkdownBlock = memo(function StableMarkdownBlock({ text }: { text: string }) {
+  return <Markdown text={text} />;
+});
+
+function StreamingActiveTail({ text, streaming }: { text: string; streaming: boolean }) {
   const { text: shown, active } = useSmoothText(text, streaming);
-  const boxRef = useRef<HTMLDivElement>(null);
-  useStreamFadeReveal(boxRef, shown, active);
+  const tailRef = useRef<HTMLDivElement>(null);
+  useStreamFadeReveal(tailRef, shown, active);
 
   return (
-    <div ref={boxRef} className="min-w-0 text-fg">
+    <div ref={tailRef} className="min-w-0">
       <Markdown text={shown} />
       {active && (
         <span className="streaming-caret ml-1 inline-block h-[1.05em] w-[2px] translate-y-[2px] rounded-full bg-accent shadow-[0_0_8px_var(--pinion-accent)]" />
       )}
+    </div>
+  );
+}
+
+function StreamingMarkdown({ text, streaming }: { text: string; streaming: boolean }) {
+  const split = useMemo(
+    () => (streaming ? splitMarkdownBlocks(text) : null),
+    [streaming, text],
+  );
+
+  // Settled historical messages bypass block splitting, smooth pacing, and CSS
+  // highlights completely for instant zero-overhead rendering.
+  if (!streaming || !split) {
+    return (
+      <div className="min-w-0 text-fg">
+        <Markdown text={text} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-2.5 text-fg">
+      {split.stable.map((block, idx) => (
+        <StableMarkdownBlock key={idx} text={block} />
+      ))}
+      <StreamingActiveTail key={split.stable.length} text={split.active} streaming={true} />
     </div>
   );
 }
@@ -39,37 +70,115 @@ function userText(m: AgentMessage): { text: string; hasImage: boolean } {
   return { text: "", hasImage: false };
 }
 
-export function MessageItem({
-  message,
-  toolResults,
-  toolLive,
-  streaming,
-  onRewind,
-  onBlockExpand,
-}: {
+export interface MessageItemProps {
   message: AgentMessage;
+  messageIndex?: number;
   toolResults: Map<string, AgentMessage>;
   toolLive: Record<string, { name: string; text: string }>;
   streaming?: boolean;
+  canRewind?: boolean;
+  onRewindMessage?: (
+    index: number,
+    message: AgentMessage,
+    mode: "before" | "error_recovery",
+  ) => void;
+  /** Legacy callback prop kept for direct callers/tests. */
   onRewind?: (mode: "before" | "error_recovery") => void;
   onBlockExpand?: (el: HTMLElement | null) => void;
-}) {
+  /** Whether image/PCB tool cards inside this row should auto-expand. */
+  autoExpandMedia?: boolean;
+  /** Apply offscreen CSS containment on settled non-tail historical rows. */
+  settled?: boolean;
+}
+
+function areMessageItemPropsEqual(prev: MessageItemProps, next: MessageItemProps): boolean {
+  if (
+    prev.message !== next.message ||
+    prev.messageIndex !== next.messageIndex ||
+    prev.streaming !== next.streaming ||
+    prev.canRewind !== next.canRewind ||
+    prev.onRewindMessage !== next.onRewindMessage ||
+    prev.onRewind !== next.onRewind ||
+    prev.onBlockExpand !== next.onBlockExpand ||
+    prev.autoExpandMedia !== next.autoExpandMedia ||
+    prev.settled !== next.settled
+  ) {
+    return false;
+  }
+
+  const role = (next.message as { role?: string }).role ?? "unknown";
+  if (role === "user" || role === "bashExecution") {
+    return true;
+  }
+
+  if (role === "toolResult") {
+    const id = String((next.message as { toolCallId?: unknown }).toolCallId ?? "");
+    if (!id) return true;
+    return prev.toolResults.has(id) === next.toolResults.has(id);
+  }
+
+  if (role === "assistant") {
+    if (prev.toolResults === next.toolResults && prev.toolLive === next.toolLive) {
+      return true;
+    }
+    const blocks = (next.message as AssistantMessage).content ?? [];
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i]!;
+      if (b.type !== "toolCall") continue;
+      if (prev.toolResults.get(b.id) !== next.toolResults.get(b.id)) {
+        return false;
+      }
+      const prevLive = prev.toolLive[b.id];
+      const nextLive = next.toolLive[b.id];
+      if (prevLive !== nextLive && (prevLive?.text !== nextLive?.text || prevLive?.name !== nextLive?.name)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return prev.toolResults === next.toolResults && prev.toolLive === next.toolLive;
+}
+
+export const MessageItem = memo(function MessageItem({
+  message,
+  messageIndex,
+  toolResults,
+  toolLive,
+  streaming,
+  canRewind,
+  onRewindMessage,
+  onRewind,
+  onBlockExpand,
+  autoExpandMedia = true,
+  settled = false,
+}: MessageItemProps) {
   const role = (message as { role?: string }).role ?? "unknown";
+  const allowRewind =
+    !streaming &&
+    Boolean(onRewind || (canRewind && onRewindMessage && typeof messageIndex === "number"));
+
+  const triggerRewind = (mode: "before" | "error_recovery") => {
+    if (onRewind) {
+      onRewind(mode);
+    } else if (onRewindMessage && typeof messageIndex === "number") {
+      onRewindMessage(messageIndex, message, mode);
+    }
+  };
 
   if (role === "user") {
     const { text, hasImage } = userText(message);
-    // Skip internal bash-context echoes? No — bashExecution covers those.
     return (
-      <div className="msg-user-enter group flex justify-end">
+      <div className={cn("msg-user-enter group flex justify-end", settled && "chat-msg-settled")}>
         <div
           data-glass-glare=""
           className="glass-subtle max-w-[82%] rounded-2xl rounded-br-sm border border-accent/30 bg-accent/[0.09] px-4 py-3 shadow-[0_6px_22px_-10px_var(--pinion-shadow-color)] transition duration-200 hover:border-accent/45"
         >
           <div className="mb-1 flex items-center justify-end gap-2 text-[11px] font-medium text-fg-subtle">
-            {onRewind && !streaming && (
+            {allowRewind && (
               <button
                 type="button"
-                onClick={() => onRewind("before")}
+                onClick={() => triggerRewind("before")}
                 title="回退会话到此消息之前（移除此条及后续所有记录）"
                 className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-subtle opacity-0 transition hover:bg-panel hover:text-fg group-hover:opacity-100 focus:opacity-100"
               >
@@ -105,12 +214,12 @@ export function MessageItem({
           : null;
     if (!blocks.length && !errText) return null;
     return (
-      <div className="fade-up group relative min-w-0">
-        {onRewind && !streaming && !errText && (
+      <div className={cn("fade-up group relative min-w-0", settled && "chat-msg-settled")}>
+        {allowRewind && !errText && (
           <div className="mb-1 flex justify-end opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
             <button
               type="button"
-              onClick={() => onRewind("before")}
+              onClick={() => triggerRewind("before")}
               title="回退会话到此步之前（移除此步、工具结果及后续所有记录）"
               className="inline-flex items-center gap-1 rounded-md border border-line/70 bg-panel/80 px-2 py-0.5 text-[10.5px] text-fg-subtle transition hover:border-line-strong hover:bg-raised hover:text-fg"
             >
@@ -126,10 +235,10 @@ export function MessageItem({
                 <AlertTriangle size={14} className="mt-0.5 shrink-0" />
                 <div className="min-w-0 break-all font-mono text-[12px]">{errText}</div>
               </div>
-              {onRewind && !streaming && (
+              {allowRewind && (
                 <button
                   type="button"
-                  onClick={() => onRewind("error_recovery")}
+                  onClick={() => triggerRewind("error_recovery")}
                   title="回退掉这条错误记录（若由前一条工具返回损坏内容引起，会一并清理）"
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-danger/40 bg-danger/10 px-2 py-1 text-[11px] font-medium text-danger-soft transition hover:bg-danger/20"
                 >
@@ -163,6 +272,7 @@ export function MessageItem({
                   result={toolResults.get(c.id)}
                   liveText={toolLive[c.id]?.text}
                   defaultOpen={false}
+                  autoExpandMedia={autoExpandMedia}
                   onExpand={onBlockExpand}
                 />
               ))}
@@ -186,6 +296,7 @@ export function MessageItem({
         className={cn(
           "overflow-hidden rounded-xl border text-[12px]",
           m.isError ? "border-danger/25 bg-danger/[0.04]" : "border-line/80 bg-panel/40",
+          settled && "chat-msg-settled",
         )}
       >
         <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-fg-subtle">
@@ -201,11 +312,11 @@ export function MessageItem({
 
   if (role === "bashExecution") {
     return (
-      <div className="fade-up">
+      <div className={cn("fade-up", settled && "chat-msg-settled")}>
         <BashExecutionBlock message={message} onExpand={onBlockExpand} />
       </div>
     );
   }
 
   return null;
-}
+}, areMessageItemPropsEqual);

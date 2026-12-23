@@ -373,6 +373,9 @@ export const MESSAGES = {
     "tool.reasoning": "推理",
     "tool.thinking": "思考中…",
     "tool.working": "处理中",
+    "tool.imagePreview": "预览图",
+    "tool.imageCount": "{count} 张图",
+    "tool.pcbCard": "PCB 卡片",
 
     // ACK attention (sidebar strip, sound, notifications)
     "ack.badge": "待确认",
@@ -449,6 +452,8 @@ export const MESSAGES = {
     "appearance.smoothInputDesc": "输入框光标丝滑过渡、多行平滑伸缩与发送升空反馈。",
     "appearance.reset": "恢复默认观感",
     "chat.scrollToBottom": "回到底部",
+    "chat.loadEarlier": "加载更早消息 · 还有 {count} 条",
+    "chat.loadAll": "显示全部",
     "chat.workingThinking": "正在深度思考…",
     "chat.workingTool": "正在执行 {tool}…",
     "chat.workingCompacting": "正在压缩上下文…",
@@ -870,6 +875,9 @@ export const MESSAGES = {
     "tool.reasoning": "Reasoning",
     "tool.thinking": "Thinking…",
     "tool.working": "working",
+    "tool.imagePreview": "Preview",
+    "tool.imageCount": "{count} images",
+    "tool.pcbCard": "PCB card",
 
     "ack.badge": "Needs you",
     "ack.pill": "{count} awaiting",
@@ -945,6 +953,8 @@ export const MESSAGES = {
     "appearance.smoothInputDesc": "Gliding composer caret, smooth auto-height resize, and send-lift transition.",
     "appearance.reset": "Reset appearance",
     "chat.scrollToBottom": "Jump to latest",
+    "chat.loadEarlier": "Load earlier messages · {count} more",
+    "chat.loadAll": "Show all",
     "chat.workingThinking": "Reasoning deeply…",
     "chat.workingTool": "Running {tool}…",
     "chat.workingCompacting": "Compacting context…",

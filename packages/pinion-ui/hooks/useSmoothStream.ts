@@ -14,6 +14,17 @@ import {
 } from "@/lib/smooth-stream";
 import { useAppearancePrefs } from "./useAppearance";
 
+/** Minimum interval (ms) between smooth-text state commits (~30 fps max). */
+const SMOOTH_TEXT_CADENCE_MS = 32;
+/**
+ * Maximum active-tail length eligible for per-character CSS Highlight fade-in.
+ * Beyond this threshold (e.g. a single giant unclosed code fence), bypass
+ * full-DOM TreeWalker + CSS.highlights updates so streaming stays flat-cost.
+ */
+const REVEAL_MAX_CHARS = 2400;
+/** Each of the 8 opacity buckets spans 240ms / 8 = 30ms; no need to repaint at 60 FPS. */
+const REVEAL_PAINT_CADENCE_MS = 30;
+
 function prefersReducedMotion(): boolean {
   if (typeof window === "undefined") return false;
   return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
@@ -54,18 +65,26 @@ export function useSmoothText(
     if (typeof window === "undefined" || prefersReducedMotion()) return;
 
     let raf = 0;
-    let lastTs = 0;
+    let lastCommitTs = 0;
 
     const tick = (now: number) => {
       raf = 0;
       const target = targetRef.current;
-      const dt = lastTs ? now - lastTs : 16.7;
-      lastTs = now;
 
       if (typeof document !== "undefined" && document.hidden) {
         setShownLen(target.length);
         return;
       }
+
+      const elapsed = lastCommitTs ? now - lastCommitTs : SMOOTH_TEXT_CADENCE_MS;
+      // Coalesce to ~30 fps while streaming so ReactMarkdown doesn't re-parse at 60 Hz.
+      if (lastCommitTs && streamingRef.current && elapsed < SMOOTH_TEXT_CADENCE_MS) {
+        raf = window.requestAnimationFrame(tick);
+        return;
+      }
+
+      const dt = elapsed;
+      lastCommitTs = now;
 
       let done = false;
       setShownLen((prev) => {
@@ -143,12 +162,17 @@ export function useStreamFadeReveal(
   active: boolean,
 ): void {
   const prefs = useAppearancePrefs();
-  const enabled = active && prefs.motion !== "reduced" && prefs.smoothStream;
+  const enabled =
+    active &&
+    prefs.motion !== "reduced" &&
+    prefs.smoothStream &&
+    displayedText.length <= REVEAL_MAX_CHARS;
 
   const ownerRef = useRef<symbol | null>(null);
   const prevTotalRef = useRef<number>(-1);
   const runsRef = useRef<RevealRun[]>([]);
   const rafRef = useRef<number>(0);
+  const lastPaintRef = useRef<number>(0);
 
   // Cleanup on unmount or when fade reveal turns off.
   useEffect(() => {
@@ -215,6 +239,12 @@ export function useStreamFadeReveal(
       }
 
       const now = performance.now();
+      if (lastPaintRef.current && now - lastPaintRef.current < REVEAL_PAINT_CADENCE_MS) {
+        rafRef.current = window.requestAnimationFrame(paint);
+        return;
+      }
+      lastPaintRef.current = now;
+
       const alive: RevealRun[] = [];
       for (const r of runsRef.current) {
         if (now - r.bornAt < REVEAL_DURATION_MS) alive.push(r);

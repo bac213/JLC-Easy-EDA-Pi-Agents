@@ -99,6 +99,40 @@ export interface Toast {
 
 /** How long a toast stays before auto-dismissing. */
 const TOAST_DISMISS_MS = 6000;
+/** Coalescing window (ms) for rapid high-frequency SSE snapshot events (~30 fps). */
+const STREAM_FLUSH_MS = 32;
+
+/**
+ * Reuse unchanged historical `AgentMessage` references across `refreshMessages`
+ * polls so `React.memo(MessageItem)` skips re-rendering settled rows whose JSON
+ * did not change. (Safe & fast because `?deferImages=1` keeps rows tiny.)
+ */
+function reconcileMessages(prev: AgentMessage[], next: AgentMessage[]): AgentMessage[] {
+  if (prev.length === 0 || next.length === 0) return next;
+  let allSame = prev.length === next.length;
+  const out = new Array<AgentMessage>(next.length);
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i];
+    const b = next[i]!;
+    if (
+      a &&
+      (a as { role?: unknown }).role === (b as { role?: unknown }).role &&
+      (a as { timestamp?: unknown }).timestamp === (b as { timestamp?: unknown }).timestamp
+    ) {
+      try {
+        if (JSON.stringify(a) === JSON.stringify(b)) {
+          out[i] = a;
+          continue;
+        }
+      } catch {
+        /* fall through */
+      }
+    }
+    allSame = false;
+    out[i] = b;
+  }
+  return allSame ? prev : out;
+}
 
 /**
  * Coerce a duration from JSON to a displayable number. The server contract is
@@ -133,6 +167,14 @@ export function usePiSession(sessionId: string | null) {
    */
   const [lastTurnMs, setLastTurnMs] = useState<number | null>(null);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Active sessionId guard so stale async responses from an old tab are discarded. */
+  const activeSessionRef = useRef<string | null>(sessionId);
+  useEffect(() => {
+    activeSessionRef.current = sessionId;
+  }, [sessionId]);
+  /** Dedupe concurrent `refreshMessages` fetches (with one trailing refresh if queued). */
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshQueuedRef = useRef(false);
   /** Auto-dismiss timers keyed by toast id, cancelled on dismiss / unmount. */
   const toastTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   /** Dialog IDs already answered in this session so replayed/stale events cannot resurrect them. */
@@ -150,17 +192,36 @@ export function usePiSession(sessionId: string | null) {
 
   const refreshMessages = useCallback(async () => {
     if (!sessionId) return;
-    try {
-      const data = await pinion.sessions.messages(sessionId);
-      setMessages(data.messages);
-      setHasProcess(Boolean(data.live));
-      // `live: false` alone means the session is asleep — that is normal, not
-      // an error. Only surface a message when the server reports a failure.
-      if (data.liveError) setLiveError(data.liveError);
-      else if (data.live) setLiveError(null);
-    } catch {
-      /* ignore transient */
+    if (refreshTimer.current) {
+      clearTimeout(refreshTimer.current);
+      refreshTimer.current = null;
     }
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return refreshInFlightRef.current;
+    }
+    const reqSessionId = sessionId;
+    const run = (async () => {
+      try {
+        do {
+          refreshQueuedRef.current = false;
+          const data = await pinion.sessions.messages(reqSessionId, { deferImages: true });
+          if (activeSessionRef.current !== reqSessionId) return;
+          setMessages((prev) => reconcileMessages(prev, data.messages));
+          setHasProcess(Boolean(data.live));
+          // `live: false` alone means the session is asleep — that is normal, not
+          // an error. Only surface a message when the server reports a failure.
+          if (data.liveError) setLiveError(data.liveError);
+          else if (data.live) setLiveError(null);
+        } while (refreshQueuedRef.current && activeSessionRef.current === reqSessionId);
+      } catch {
+        /* ignore transient */
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+    refreshInFlightRef.current = run;
+    return run;
   }, [sessionId]);
 
   const refreshStats = useCallback(async () => {
@@ -219,8 +280,10 @@ export function usePiSession(sessionId: string | null) {
       return;
     }
     setLoading(true);
+    const reqSessionId = sessionId;
     try {
-      const data = await pinion.sessions.get(sessionId);
+      const data = await pinion.sessions.get(reqSessionId, { deferImages: true });
+      if (activeSessionRef.current !== reqSessionId) return;
       setMeta(data.session);
       setState(data.state);
       setStats(data.stats);
@@ -234,9 +297,10 @@ export function usePiSession(sessionId: string | null) {
         compacting: Boolean(data.state?.isCompacting),
       }));
     } catch (e) {
+      if (activeSessionRef.current !== reqSessionId) return;
       setLiveError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (activeSessionRef.current === reqSessionId) setLoading(false);
     }
   }, [sessionId]);
 
@@ -269,7 +333,10 @@ export function usePiSession(sessionId: string | null) {
   // Initial load. Read-only: no pi process is started (the composer calls
   // `ensureProcess` on focus), so models/commands are fetched after spawn.
   useEffect(() => {
+    activeSessionRef.current = sessionId;
     answeredDialogIds.current.clear();
+    refreshInFlightRef.current = null;
+    refreshQueuedRef.current = false;
     setView((v) => ({ ...emptySessionView(), queue: v.queue }));
     setHasProcess(false);
     setLastTurnMs(null);
@@ -277,17 +344,77 @@ export function usePiSession(sessionId: string | null) {
   }, [sessionId, loadSession]);
 
   // Live stream. `pinion.sessions.subscribe` owns the EventSource and one
-  // projector per subscription; this hook folds the snapshot events into view
-  // state and runs the REST/toast side effects the projector deliberately
-  // does not know about.
+  // projector per subscription; this hook coalesces high-frequency snapshot
+  // deltas (`draft.updated` / `tool.updated` / `bash.updated`) to ~30 fps and
+  // flushes immediately on structural/lifecycle transitions.
   useEffect(() => {
     if (!sessionId) return;
+
+    let pendingDraft: Extract<SessionEvent, { type: "draft.updated" }> | null = null;
+    const pendingToolUpdates = new Map<string, Extract<SessionEvent, { type: "tool.updated" }>>();
+    const pendingBashUpdates = new Map<string, Extract<SessionEvent, { type: "bash.updated" }>>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushPending = (trailingEvent?: SessionEvent) => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      const draftEv = pendingDraft;
+      pendingDraft = null;
+      const toolEvs =
+        pendingToolUpdates.size > 0 ? Array.from(pendingToolUpdates.values()) : null;
+      pendingToolUpdates.clear();
+      const bashEvs =
+        pendingBashUpdates.size > 0 ? Array.from(pendingBashUpdates.values()) : null;
+      pendingBashUpdates.clear();
+
+      if (!draftEv && !toolEvs && !bashEvs && !trailingEvent) return;
+      setView((prev) => {
+        let next = prev;
+        if (draftEv) next = applySessionEvent(next, draftEv);
+        if (toolEvs) {
+          for (const te of toolEvs) next = applySessionEvent(next, te);
+        }
+        if (bashEvs) {
+          for (const be of bashEvs) next = applySessionEvent(next, be);
+        }
+        if (trailingEvent) next = applySessionEvent(next, trailingEvent);
+        return next;
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flushPending();
+      }, STREAM_FLUSH_MS);
+    };
 
     const onEvent = (ev: SessionEvent) => {
       if (ev.type === "dialog.requested" && answeredDialogIds.current.has(ev.dialog.id)) {
         return;
       }
-      setView((prev) => applySessionEvent(prev, ev));
+
+      if (ev.type === "draft.updated") {
+        pendingDraft = ev;
+        scheduleFlush();
+        return;
+      }
+      if (ev.type === "tool.updated") {
+        pendingToolUpdates.set(ev.toolCallId, ev);
+        scheduleFlush();
+        return;
+      }
+      if (ev.type === "bash.updated") {
+        pendingBashUpdates.set(ev.id, ev);
+        scheduleFlush();
+        return;
+      }
+
+      // Structural/lifecycle event: flush any buffered snapshots + this event immediately.
+      flushPending(ev);
 
       switch (ev.type) {
         case "session.ready":
@@ -365,6 +492,10 @@ export function usePiSession(sessionId: string | null) {
 
     return () => {
       off();
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       if (refreshTimer.current) {
         clearTimeout(refreshTimer.current);
         refreshTimer.current = null;
@@ -491,6 +622,7 @@ export function usePiSession(sessionId: string | null) {
     stats,
     messages: visibleMessages,
     baseMessages: messages,
+    streamingAssistant,
     toolResults,
     toolLive: view.toolLive,
     bashLive: view.bashLive,

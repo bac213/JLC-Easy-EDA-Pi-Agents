@@ -1,13 +1,21 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, useMemo, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { shouldHighlight } from "@/lib/file-browser";
 import { escapeHtml, highlightToHtml } from "@/lib/highlight";
 
-function CodeBlock({ code, language }: { code: string; language: string }) {
+const REMARK_PLUGINS = [remarkGfm];
+
+const CodeBlock = memo(function CodeBlock({
+  code,
+  language,
+}: {
+  code: string;
+  language: string;
+}) {
   const [copied, setCopied] = useState(false);
   const html = useMemo(
     () => (shouldHighlight(code.length) ? highlightToHtml(code, language || null) : escapeHtml(code)),
@@ -37,71 +45,77 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
       </pre>
     </div>
   );
+});
+
+function buildMarkdownComponents(resolveImageUrl?: (src: string) => string): Components {
+  return {
+    pre(props) {
+      // Extract raw code text for the copy button.
+      let code = "";
+      let language = "";
+      try {
+        const codeEl = Array.isArray(props.children)
+          ? (props.children as React.ReactNode[]).find(
+              (c): c is React.ReactElement<{ children?: React.ReactNode; className?: string }> =>
+                typeof c === "object" && c !== null && "props" in c,
+            )
+          : (props.children as React.ReactElement<{ children?: React.ReactNode; className?: string }>);
+        const raw = String(codeEl?.props?.children ?? "");
+        code = raw.replace(/\n$/, "");
+        const cls = String(codeEl?.props?.className ?? "");
+        const m = /language-([\w+-]+)/.exec(cls);
+        language = m?.[1] ?? "";
+      } catch {
+        /* ignore */
+      }
+      return <CodeBlock code={code} language={language} />;
+    },
+    code(props) {
+      return <code {...props} />;
+    },
+    a(props) {
+      return <a {...props} target="_blank" rel="noreferrer" />;
+    },
+    img(props) {
+      const src = props.src;
+      return (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          {...props}
+          src={typeof src === "string" && resolveImageUrl ? resolveImageUrl(src) : src}
+          alt={props.alt ?? ""}
+          loading="lazy"
+          decoding="async"
+        />
+      );
+    },
+  };
 }
+
+const DEFAULT_MARKDOWN_COMPONENTS = buildMarkdownComponents();
 
 /**
  * GFM markdown with syntax-highlighted code blocks. `resolveImageUrl`
  * (optional) rewrites relative image sources — the file browser uses it to
  * load screenshots next to the markdown being previewed.
  */
-export function Markdown({
+export const Markdown = memo(function Markdown({
   text,
   resolveImageUrl,
 }: {
   text: string;
   resolveImageUrl?: (src: string) => string;
 }) {
+  const components = useMemo(
+    () => (resolveImageUrl ? buildMarkdownComponents(resolveImageUrl) : DEFAULT_MARKDOWN_COMPONENTS),
+    [resolveImageUrl],
+  );
   if (!text) return null;
   return (
     <div className="md-body">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre(props) {
-            const child = props.children as React.ReactElement<{ children?: React.ReactNode; className?: string }> | undefined;
-            // Extract raw code text for the copy button.
-            let code = "";
-            let language = "";
-            try {
-              const codeEl = Array.isArray(props.children)
-                ? (props.children as React.ReactNode[]).find(
-                    (c): c is React.ReactElement<{ children?: React.ReactNode; className?: string }> =>
-                      typeof c === "object" && c !== null && "props" in c,
-                  )
-                : (props.children as React.ReactElement<{ children?: React.ReactNode; className?: string }>);
-              const raw = String(codeEl?.props?.children ?? "");
-              code = raw.replace(/\n$/, "");
-              const cls = String(codeEl?.props?.className ?? "");
-              const m = /language-([\w+-]+)/.exec(cls);
-              language = m?.[1] ?? "";
-            } catch {
-              /* ignore */
-            }
-            void child;
-            return <CodeBlock code={code} language={language} />;
-          },
-          code(props) {
-            return <code {...props} />;
-          },
-          a(props) {
-            return <a {...props} target="_blank" rel="noreferrer" />;
-          },
-          img(props) {
-            const src = props.src;
-            return (
-              <img
-                {...props}
-                src={typeof src === "string" && resolveImageUrl ? resolveImageUrl(src) : src}
-                alt={props.alt ?? ""}
-                loading="lazy"
-                decoding="async"
-              />
-            );
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
+});

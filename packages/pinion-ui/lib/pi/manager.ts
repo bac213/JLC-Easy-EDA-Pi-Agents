@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, asc, eq, gt, lte, sql } from "drizzle-orm";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { getDb } from "../db";
@@ -9,7 +9,6 @@ import { messages as messagesTable, sessions as sessionsTable } from "../db/sche
 import { piIdleTimeoutMs, piMaxProcesses } from "./env";
 import {
   recoverTruncatedRow,
-  serializeContentForCache,
   serializeMessageForCache,
 } from "./message-cache";
 import { PiRpcClient } from "./rpc-client";
@@ -736,31 +735,201 @@ export async function syncMessagesFromPi(webId: string): Promise<AgentMessage[]>
   return fetchAndPersist(client, webId);
 }
 
+interface PersistedMessageEntry {
+  id: number;
+  role: string;
+  timestamp: number;
+  rawBytes: number;
+  hash: bigint;
+}
+
+/**
+ * Per-DB in-memory fingerprint of cached message rows so incremental syncs
+ * (`persistMessages` on `agent_settled` / mid-turn refresh) skip unchanged
+ * prefixes and append only new tail rows instead of rewriting megabytes of
+ * historical base64 images. Keyed on the DB instance via WeakMap so tests
+ * calling `freshDb()` start with a clean cache automatically.
+ */
+const persistedCacheByDb = new WeakMap<object, Map<string, PersistedMessageEntry[]>>();
+
+function persistedCacheFor(db: object): Map<string, PersistedMessageEntry[]> {
+  let map = persistedCacheByDb.get(db);
+  if (!map) {
+    map = new Map();
+    persistedCacheByDb.set(db, map);
+  }
+  return map;
+}
+
 export async function persistMessages(webId: string, list: AgentMessage[]): Promise<void> {
   const db = await getDb();
-  db.delete(messagesTable).where(eq(messagesTable.sessionId, webId)).run();
-  if (!list.length) {
-    touchSession(webId);
-    return;
-  }
-  for (const m of list) {
+  const cacheMap = persistedCacheFor(db);
+  const now = Date.now();
+
+  const prepared = list.map((m) => {
     const role =
       typeof (m as { role?: unknown }).role === "string"
         ? String((m as { role?: unknown }).role)
         : "unknown";
-    const ts =
-      typeof (m as { timestamp?: unknown }).timestamp === "number"
-        ? Number((m as { timestamp?: unknown }).timestamp)
-        : Date.now();
+    const hasTs = typeof (m as { timestamp?: unknown }).timestamp === "number";
+    const ts = hasTs ? Number((m as { timestamp?: unknown }).timestamp) : now;
     // Structured clamping instead of a raw slice: a cut row is unparseable
     // and used to vanish from the transcript (see message-cache.ts).
-    const contentJson = serializeContentForCache((m as { content?: unknown }).content ?? null);
     const { json: rawJson } = serializeMessageForCache(m);
-    db.insert(messagesTable)
-      .values({ sessionId: webId, role, contentJson, rawJson, timestamp: ts })
+    const rawBytes = Buffer.byteLength(rawJson, "utf8");
+    const hash = BigInt(Bun.hash(rawJson));
+    return { role, ts, hasTs, rawJson, rawBytes, hash };
+  });
+
+  db.transaction((tx) => {
+    const existing = tx
+      .select({
+        id: messagesTable.id,
+        role: messagesTable.role,
+        timestamp: messagesTable.timestamp,
+        rawBytes: sql<number>`length(CAST(${messagesTable.rawJson} AS BLOB))`,
+      })
+      .from(messagesTable)
+      .where(eq(messagesTable.sessionId, webId))
+      .orderBy(asc(messagesTable.id))
+      .all();
+
+    if (prepared.length === 0) {
+      if (existing.length > 0) {
+        tx.delete(messagesTable).where(eq(messagesTable.sessionId, webId)).run();
+      }
+      cacheMap.delete(webId);
+      tx.update(sessionsTable)
+        .set({ updatedAt: now })
+        .where(eq(sessionsTable.id, webId))
+        .run();
+      return;
+    }
+
+    let cached = cacheMap.get(webId);
+    const cacheValid =
+      cached != null &&
+      cached.length === existing.length &&
+      existing.every(
+        (row, i) =>
+          row.id === cached![i]!.id &&
+          row.role === cached![i]!.role &&
+          row.timestamp === cached![i]!.timestamp &&
+          row.rawBytes === cached![i]!.rawBytes,
+      );
+
+    if (!cacheValid) {
+      const minLen = Math.min(existing.length, prepared.length);
+      let metaPrefix = 0;
+      while (metaPrefix < minLen) {
+        const row = existing[metaPrefix]!;
+        const item = prepared[metaPrefix]!;
+        if (
+          row.role === item.role &&
+          row.rawBytes === item.rawBytes &&
+          (!item.hasTs || row.timestamp === item.ts)
+        ) {
+          metaPrefix++;
+        } else {
+          break;
+        }
+      }
+
+      if (metaPrefix > 0) {
+        const rawRows = tx
+          .select({
+            id: messagesTable.id,
+            role: messagesTable.role,
+            timestamp: messagesTable.timestamp,
+            rawJson: messagesTable.rawJson,
+          })
+          .from(messagesTable)
+          .where(
+            and(
+              eq(messagesTable.sessionId, webId),
+              lte(messagesTable.id, existing[metaPrefix - 1]!.id),
+            ),
+          )
+          .orderBy(asc(messagesTable.id))
+          .all();
+        cached = rawRows.map((r) => ({
+          id: r.id,
+          role: r.role,
+          timestamp: r.timestamp,
+          rawBytes: Buffer.byteLength(r.rawJson, "utf8"),
+          hash: BigInt(Bun.hash(r.rawJson)),
+        }));
+      } else {
+        cached = [];
+      }
+    }
+
+    const maxCompare = Math.min(cached!.length, prepared.length);
+    let matchLen = 0;
+    while (matchLen < maxCompare) {
+      const prev = cached![matchLen]!;
+      const next = prepared[matchLen]!;
+      if (
+        prev.role === next.role &&
+        prev.rawBytes === next.rawBytes &&
+        prev.hash === next.hash &&
+        (!next.hasTs || prev.timestamp === next.ts)
+      ) {
+        matchLen++;
+      } else {
+        break;
+      }
+    }
+
+    // Identical transcript already persisted — skip all writes.
+    if (matchLen === existing.length && matchLen === prepared.length) {
+      cacheMap.set(webId, cached!);
+      return;
+    }
+
+    if (matchLen === 0) {
+      if (existing.length > 0) {
+        tx.delete(messagesTable).where(eq(messagesTable.sessionId, webId)).run();
+      }
+    } else if (matchLen < existing.length) {
+      const lastKeptId = existing[matchLen - 1]!.id;
+      tx.delete(messagesTable)
+        .where(and(eq(messagesTable.sessionId, webId), gt(messagesTable.id, lastKeptId)))
+        .run();
+    }
+
+    const nextCache: PersistedMessageEntry[] = cached!.slice(0, matchLen);
+
+    for (let i = matchLen; i < prepared.length; i++) {
+      const item = prepared[i]!;
+      // `content_json` is unused on read; avoid double-clamping/serializing every
+      // message content block on top of `raw_json`.
+      const inserted = tx
+        .insert(messagesTable)
+        .values({
+          sessionId: webId,
+          role: item.role,
+          contentJson: "[]",
+          rawJson: item.rawJson,
+          timestamp: item.ts,
+        })
+        .returning({ id: messagesTable.id })
+        .get();
+      nextCache.push({
+        id: inserted.id,
+        role: item.role,
+        timestamp: item.ts,
+        rawBytes: item.rawBytes,
+        hash: item.hash,
+      });
+    }
+
+    cacheMap.set(webId, nextCache);
+    tx.update(sessionsTable)
+      .set({ updatedAt: now })
+      .where(eq(sessionsTable.id, webId))
       .run();
-  }
-  touchSession(webId);
+  });
 }
 
 export async function readCachedMessages(webId: string): Promise<AgentMessage[]> {
@@ -769,6 +938,7 @@ export async function readCachedMessages(webId: string): Promise<AgentMessage[]>
     .select()
     .from(messagesTable)
     .where(eq(messagesTable.sessionId, webId))
+    .orderBy(asc(messagesTable.id))
     .all();
   const out: AgentMessage[] = [];
   for (const r of rows) {

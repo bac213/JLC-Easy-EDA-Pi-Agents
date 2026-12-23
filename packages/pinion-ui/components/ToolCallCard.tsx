@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   CheckCircle2,
   ChevronDown,
   CircleDashed,
+  CircuitBoard,
   FileArchive,
+  Image as ImageIcon,
   Loader2,
   Terminal,
   TriangleAlert,
@@ -43,10 +45,13 @@ function toolSummary(name: string, args: Record<string, unknown>): string {
   return "";
 }
 
-type ResultImage = { type: "image"; data: string; mimeType: string };
+type ResultImage =
+  | { type: "image"; data: string; mimeType?: string; url?: undefined; deferred?: false }
+  | { type: "image"; url: string; mimeType?: string; deferred?: true; data?: string };
 
 function imageSrc(img: ResultImage): string {
-  return "data:" + (img.mimeType || "image/png") + ";base64," + img.data;
+  if (typeof img.url === "string" && img.url.length > 0) return img.url;
+  return "data:" + (img.mimeType || "image/png") + ";base64," + (img.data ?? "");
 }
 
 type OffloadMeta = { path: string; original_bytes?: number; total_lines?: number };
@@ -83,17 +88,19 @@ function extractOffloadMetas(texts: string[]): OffloadMeta[] {
   return out;
 }
 
-export function ToolCallCard({
+export const ToolCallCard = memo(function ToolCallCard({
   call,
   result,
   liveText,
   defaultOpen = false,
+  autoExpandMedia = true,
   onExpand,
 }: {
   call: ToolCallContent;
   result?: AgentMessage | null;
   liveText?: string | null;
   defaultOpen?: boolean;
+  autoExpandMedia?: boolean;
   onExpand?: (el: HTMLElement | null) => void;
 }) {
   const { t, locale } = useI18n();
@@ -104,41 +111,64 @@ export function ToolCallCard({
   const userToggled = useRef(false);
   const isError = result != null && (result as { isError?: boolean }).isError === true;
   const running = !result && liveText !== undefined;
-  const summary = toolSummary(call.name, call.arguments ?? {});
+  const summary = useMemo(
+    () => toolSummary(call.name, call.arguments ?? {}),
+    [call.name, call.arguments],
+  );
   /** 汉化对照只在中文模式启用；英文模式保持原始工具名不变。 */
   const zhLabel = locale === "zh-CN" ? toolLabelZh(call.name) : undefined;
 
-  const resultBlocks = (result as {
-    content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
-  } | null)?.content ?? [];
+  const { resultImages, resultTextBlocks, rawResultText, resultText } = useMemo(() => {
+    const blocks =
+      (result as {
+        content?: Array<{
+          type?: string;
+          text?: string;
+          data?: string;
+          url?: string;
+          deferred?: boolean;
+          mimeType?: string;
+        }>;
+      } | null)?.content ?? [];
 
-  const resultImages = resultBlocks.filter(
-    (b): b is ResultImage => b?.type === "image" && typeof b.data === "string" && b.data.length > 0,
-  );
+    const imgs = blocks.filter(
+      (b): b is ResultImage =>
+        b?.type === "image" &&
+        ((typeof b.url === "string" && b.url.length > 0) ||
+          (typeof b.data === "string" && b.data.length > 0)),
+    );
 
-  const resultTextBlocks = resultBlocks
-    .filter((b) => typeof b?.text === "string")
-    .map((b) => String(b.text ?? ""));
+    const textBlocks = blocks
+      .filter((b) => typeof b?.text === "string")
+      .map((b) => String(b.text ?? ""));
 
-  // Prefer finalized `result` over stale `liveText`; separate full text (for structured JSON parsing,
-  // PCB card rendering, and per-block _offloaded extraction) from truncated <pre> display text.
-  const rawResultText = result ? resultTextBlocks.join("\n") : (liveText ?? "");
+    // Prefer finalized `result` over stale `liveText`; separate full text (for structured JSON parsing,
+    // PCB card rendering, and per-block _offloaded extraction) from truncated <pre> display text.
+    const rawText = result ? textBlocks.join("\n") : (liveText ?? "");
+    const displayText =
+      rawText.length > 6000 ? rawText.slice(0, 6000) + "\n…(truncated)" : rawText;
 
-  const resultText =
-    rawResultText.length > 6000 ? rawResultText.slice(0, 6000) + "\n…(truncated)" : rawResultText;
+    return {
+      resultImages: imgs,
+      resultTextBlocks: textBlocks,
+      rawResultText: rawText,
+      resultText: displayText,
+    };
+  }, [result, liveText]);
 
-  const pcbPayloadText = (() => {
+  const pcbPayloadText = useMemo(() => {
     if (running || isError || !isPcbToolName(call.name)) return null;
     if (canParsePcbPayload(rawResultText)) return rawResultText;
     for (const blk of resultTextBlocks) {
       if (canParsePcbPayload(blk)) return blk;
     }
     return null;
-  })();
+  }, [running, isError, call.name, rawResultText, resultTextBlocks]);
 
   const isPcbCard = pcbPayloadText !== null;
-  const offloadMetas = (() => {
-    if (running) return [];
+
+  const offloadMetas = useMemo(() => {
+    if (running || !open) return [];
     const all = extractOffloadMetas(
       resultTextBlocks.length > 0 ? resultTextBlocks : rawResultText ? [rawResultText] : [],
     );
@@ -146,13 +176,21 @@ export function ToolCallCard({
     // Exclude the offload path already rendered inside PcbChatToolCard, keeping any additional receipts
     const pcbOwnOffload = pcbPayloadText ? extractOffloadMeta(pcbPayloadText)?.path : undefined;
     return pcbOwnOffload ? all.filter((m) => m.path !== pcbOwnOffload) : all;
-  })();
+  }, [running, open, resultTextBlocks, rawResultText, isPcbCard, pcbPayloadText]);
 
-  // A rendered schematic or PCB review card is worth looking at right away, so it
-  // opens itself — unless the user already decided.
+  const formattedArgs = useMemo(
+    () => (open ? formatArgs(call.arguments ?? {}) : ""),
+    [open, call.arguments],
+  );
+
+  // Recent rendered schematics or PCB review cards open themselves automatically
+  // so the latest visual output is immediately visible, while older historical
+  // cards stay collapsed with a subtle preview badge until clicked.
   useEffect(() => {
-    if (!userToggled.current && (resultImages.length > 0 || isPcbCard)) setOpen(true);
-  }, [resultImages.length, isPcbCard]);
+    if (autoExpandMedia && !userToggled.current && (resultImages.length > 0 || isPcbCard)) {
+      setOpen(true);
+    }
+  }, [autoExpandMedia, resultImages.length, isPcbCard]);
 
   useEffect(() => {
     if (zoom === null) return;
@@ -238,6 +276,20 @@ export function ToolCallCard({
             {t("tool.running")}
           </span>
         )}
+        {!open && !running && isPcbCard && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[10.5px] font-medium text-accent">
+            <CircuitBoard size={11} />
+            {t("tool.pcbCard")}
+          </span>
+        )}
+        {!open && !running && resultImages.length > 0 && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-info/30 bg-info/10 px-2 py-0.5 text-[10.5px] font-medium text-info">
+            <ImageIcon size={11} />
+            {resultImages.length > 1
+              ? t("tool.imageCount", { count: resultImages.length })
+              : t("tool.imagePreview")}
+          </span>
+        )}
         <ChevronDown
           size={14}
           className={cn("shrink-0 text-fg-subtle transition-transform duration-200", open && "rotate-180")}
@@ -255,7 +307,7 @@ export function ToolCallCard({
             {t("tool.arguments")}
           </div>
           <pre className="overflow-x-auto rounded-lg border border-line/70 bg-code p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-secondary">
-            {formatArgs(call.arguments ?? {})}
+            {formattedArgs}
           </pre>
           {(resultText || resultImages.length > 0 || running) && (
             <>
@@ -284,6 +336,8 @@ export function ToolCallCard({
                       <img
                         src={imageSrc(img)}
                         alt={call.name + " image " + (idx + 1)}
+                        loading="lazy"
+                        decoding="async"
                         className="max-h-96 w-full object-contain"
                       />
                     </button>
@@ -332,6 +386,8 @@ export function ToolCallCard({
           <img
             src={imageSrc(resultImages[zoom])}
             alt={call.name + " image " + (zoom + 1)}
+            loading="lazy"
+            decoding="async"
             className="modal-glass-in max-h-full max-w-full rounded-xl object-contain shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           />
@@ -347,9 +403,9 @@ export function ToolCallCard({
       )}
     </div>
   );
-}
+});
 
-export function ThinkingBlock({
+export const ThinkingBlock = memo(function ThinkingBlock({
   text,
   streaming,
   onExpand,
@@ -364,7 +420,7 @@ export function ThinkingBlock({
   const { text: shown, active } = useSmoothText(text, Boolean(streaming));
   const bodyRef = useRef<HTMLDivElement>(null);
   useStreamFadeReveal(bodyRef, shown, active && open);
-  const preview = shown.replace(/\s+/g, " ").slice(0, 110);
+  const preview = !open ? shown.slice(0, 256).replace(/\s+/g, " ").slice(0, 110) : "";
   return (
     <div
       ref={cardRef}
@@ -407,9 +463,9 @@ export function ThinkingBlock({
       )}
     </div>
   );
-}
+});
 
-export function BashExecutionBlock({
+export const BashExecutionBlock = memo(function BashExecutionBlock({
   message,
   onExpand,
 }: {
@@ -456,7 +512,7 @@ export function BashExecutionBlock({
       )}
     </div>
   );
-}
+});
 
 export function PendingBadge() {
   const { t } = useI18n();

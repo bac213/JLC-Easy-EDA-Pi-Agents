@@ -41,6 +41,53 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Fast read-only check for whether `value` needs clamping (oversized text,
+ * oversized image, bigint, or circular reference). Avoids allocating cloned
+ * objects/arrays for the 99% of ordinary messages that fit within cache caps.
+ */
+function needsClamp(
+  value: unknown,
+  key: string | null,
+  parent: Record<string, unknown> | null,
+  ancestors: Set<object>,
+): boolean {
+  if (typeof value === "string") {
+    if (key === "data" && parent?.type === "image") {
+      return value.length > CACHE_MAX_IMAGE_CHARS;
+    }
+    return value.length > CACHE_MAX_TEXT_CHARS;
+  }
+  if (typeof value === "bigint") return true;
+  if (Array.isArray(value)) {
+    if (ancestors.has(value)) return true;
+    ancestors.add(value);
+    for (let i = 0; i < value.length; i++) {
+      if (needsClamp(value[i], null, null, ancestors)) {
+        ancestors.delete(value);
+        return true;
+      }
+    }
+    ancestors.delete(value);
+    return false;
+  }
+  if (isPlainObject(value)) {
+    if (ancestors.has(value)) return true;
+    ancestors.add(value);
+    for (const k in value) {
+      if (Object.prototype.hasOwnProperty.call(value, k)) {
+        if (needsClamp(value[k], k, value, ancestors)) {
+          ancestors.delete(value);
+          return true;
+        }
+      }
+    }
+    ancestors.delete(value);
+    return false;
+  }
+  return false;
+}
+
 function clamp(
   value: unknown,
   key: string | null,
@@ -111,6 +158,19 @@ function identityStub(message: unknown): Record<string, unknown> {
  * never longer than `CACHE_MAX_MESSAGE_CHARS`.
  */
 export function serializeMessageForCache(message: unknown): CacheSerializeResult {
+  // Fast zero-clone path: most messages fit well under all caps and have no
+  // cycles or BigInts, so serialize directly without deep-copying objects/images.
+  try {
+    if (!needsClamp(message, null, null, new Set())) {
+      const fastJson = JSON.stringify(message) ?? "null";
+      if (fastJson.length <= CACHE_MAX_MESSAGE_CHARS) {
+        return { json: fastJson, truncated: false };
+      }
+    }
+  } catch {
+    // Fall through to structured clamp + stub path.
+  }
+
   const state: ClampState = { truncated: false, dropImages: false, ancestors: new Set() };
   try {
     let clamped = clamp(message, null, null, state);

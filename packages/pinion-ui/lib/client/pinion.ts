@@ -130,8 +130,10 @@ export class PinionClient {
         })
       ).session,
 
-    get: (id: string): Promise<SessionDetail> =>
-      this.call<SessionDetail>(`/api/sessions/${enc(id)}`),
+    get: (id: string, opts?: { deferImages?: boolean }): Promise<SessionDetail> =>
+      this.call<SessionDetail>(
+        `/api/sessions/${enc(id)}${opts?.deferImages ? "?deferImages=1" : ""}`,
+      ),
 
     rename: async (id: string, name: string): Promise<SessionRecord> =>
       (
@@ -150,8 +152,10 @@ export class PinionClient {
         method: "POST",
       }),
 
-    messages: (id: string): Promise<SessionMessagesSnapshot> =>
-      this.call<SessionMessagesSnapshot>(`/api/sessions/${enc(id)}/messages`),
+    messages: (id: string, opts?: { deferImages?: boolean }): Promise<SessionMessagesSnapshot> =>
+      this.call<SessionMessagesSnapshot>(
+        `/api/sessions/${enc(id)}/messages${opts?.deferImages ? "?deferImages=1" : ""}`,
+      ),
 
     stats: (id: string): Promise<SessionStatsSnapshot> =>
       this.call<SessionStatsSnapshot>(`/api/sessions/${enc(id)}/stats`),

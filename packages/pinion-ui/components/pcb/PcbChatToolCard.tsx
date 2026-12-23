@@ -1,5 +1,6 @@
 "use client";
 
+import { memo, useMemo } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -155,7 +156,7 @@ export function canParsePcbPayload(text: string): boolean {
   return tryParseJson(text) !== null;
 }
 
-export function PcbChatToolCard({
+export const PcbChatToolCard = memo(function PcbChatToolCard({
   toolName,
   resultText,
   previewSrc,
@@ -166,9 +167,9 @@ export function PcbChatToolCard({
   previewSrc?: string;
   onOpenImage?: () => void;
 }) {
-  if (!isPcbToolName(toolName)) return null;
-  const data = tryParseJson(resultText);
-  if (!data) return null;
+  const isPcb = isPcbToolName(toolName);
+  const data = useMemo(() => (isPcb ? tryParseJson(resultText) : null), [isPcb, resultText]);
+  if (!isPcb || !data) return null;
 
   const anchorRef = data.anchor_ref ?? data.anchor?.ref ?? "";
   const auditFindings: DegradationView[] = (data.findings ?? [])
@@ -460,6 +461,8 @@ export function PcbChatToolCard({
             <img
               src={previewSrc}
               alt={`${anchorRef || "PCB"} 局部预览`}
+              loading="lazy"
+              decoding="async"
               className="max-h-64 w-full object-contain"
             />
           </button>
@@ -467,4 +470,4 @@ export function PcbChatToolCard({
       </div>
     </div>
   );
-}
+});

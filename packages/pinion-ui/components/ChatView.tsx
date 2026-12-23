@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type WheelEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type WheelEvent } from "react";
 import {
   ArrowDown,
   ChevronDown,
@@ -25,13 +25,23 @@ import { cn, formatDuration, truncate } from "@/lib/utils";
 import { useI18n } from "./I18nProvider";
 import { Composer, type OutgoingImage } from "./Composer";
 import { ModelPicker } from "./ModelPicker";
-import { MessageList } from "./MessageList";
+import {
+  EMPTY_TOOL_LIVE,
+  MessageList,
+  StreamingDraftMessage,
+  messageHasActiveTool,
+} from "./MessageList";
 import { MobileActionsMenu, type MobileAction } from "./MobileActionsMenu";
 import { UsageStrip } from "./TokenStats";
 import { DialogModal, Toasts } from "./Overlays";
-import { inferSessionDomain, type DesignDomain, type PiModel, type Usage } from "@/lib/control/types";
+import { inferSessionDomain, type AgentMessage, type DesignDomain, type PiModel, type Usage } from "@/lib/control/types";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+/** Initial settled transcript window for fast first-paint on large sessions. */
+const INITIAL_VISIBLE_MESSAGES = 50;
+/** Number of earlier settled messages prepended per "Load earlier" click. */
+const LOAD_MORE_MESSAGES_STEP = 50;
 
 function useAutoScroll({
   sessionId,
@@ -55,7 +65,9 @@ function useAutoScroll({
   const stick = useRef(true);
   const smoothRef = useRef(smoothFollow);
   const reducedRef = useRef(reducedMotion);
+  const streamingRef = useRef(streaming);
   const glideRaf = useRef(0);
+  const followRaf = useRef(0);
   const expandRaf = useRef(0);
   const isProgrammaticGlide = useRef(false);
   const glidingToBottom = useRef(false);
@@ -68,9 +80,18 @@ function useAutoScroll({
   useEffect(() => {
     smoothRef.current = smoothFollow;
     reducedRef.current = reducedMotion;
+    streamingRef.current = streaming;
   });
 
+  const cancelFollow = useCallback(() => {
+    if (followRaf.current && typeof window !== "undefined") {
+      window.cancelAnimationFrame(followRaf.current);
+      followRaf.current = 0;
+    }
+  }, []);
+
   const cancelGlide = useCallback(() => {
+    cancelFollow();
     if (glideRaf.current && typeof window !== "undefined") {
       window.cancelAnimationFrame(glideRaf.current);
       glideRaf.current = 0;
@@ -78,7 +99,7 @@ function useAutoScroll({
     isProgrammaticGlide.current = false;
     glidingToBottom.current = false;
     glideTargetTop.current = null;
-  }, []);
+  }, [cancelFollow]);
 
   const snapToBottom = useCallback(() => {
     cancelGlide();
@@ -91,8 +112,41 @@ function useAutoScroll({
     lastProgrammaticTop.current = el.scrollTop;
   }, [cancelGlide]);
 
+  /**
+   * Single-rAF coalesced bottom snap used while pinned during active streaming
+   * or live height growth. Avoids launching a 360ms exponential glide loop on
+   * every ResizeObserver tick (which previously caused multi-rAF layout thrash).
+   */
+  const scheduleBottomSnap = useCallback(() => {
+    if (!stick.current) return;
+    if (isProgrammaticGlide.current) return;
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      const el = ref.current;
+      if (!el) return;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = maxTop;
+      lastProgrammaticTop.current = el.scrollTop;
+      setAway((prev) => (prev ? false : prev));
+      return;
+    }
+    if (followRaf.current) return;
+    followRaf.current = window.requestAnimationFrame(() => {
+      followRaf.current = 0;
+      if (!stick.current) return;
+      const el = ref.current;
+      if (!el) return;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(maxTop - el.scrollTop) > 0.5) {
+        lastProgrammaticTop.current = maxTop;
+        el.scrollTop = maxTop;
+      }
+      setAway((prev) => (prev ? false : prev));
+    });
+  }, []);
+
   const startGlide = useCallback(
     (options?: { forceSmooth?: boolean; targetTop?: number | null }) => {
+      cancelFollow();
       const el = ref.current;
       if (!el) return;
       const specificTarget = options?.targetTop ?? null;
@@ -174,7 +228,7 @@ function useAutoScroll({
 
       glideRaf.current = window.requestAnimationFrame(step);
     },
-    [],
+    [cancelFollow],
   );
 
   // Reset on session switch: stay ready to snap cleanly to the bottom (no sweep animation)
@@ -203,10 +257,10 @@ function useAutoScroll({
       snapToBottom();
       return;
     }
-    startGlide();
-  }, [messagesCount, streaming, dialogsCount, snapToBottom, startGlide]);
+    scheduleBottomSnap();
+  }, [messagesCount, streaming, dialogsCount, snapToBottom, scheduleBottomSnap]);
 
-  // Follow growing height smoothly as streamed tokens wrap or blocks expand.
+  // Follow growing height via single-rAF coalesced bottom snap while pinned.
   useEffect(() => {
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === "undefined") return;
@@ -216,7 +270,7 @@ function useAutoScroll({
         snapToBottom();
         return;
       }
-      startGlide();
+      scheduleBottomSnap();
     });
     ro.observe(content);
     return () => {
@@ -227,7 +281,7 @@ function useAutoScroll({
         expandRaf.current = 0;
       }
     };
-  }, [snapToBottom, startGlide, cancelGlide]);
+  }, [snapToBottom, scheduleBottomSnap, cancelGlide]);
 
   const jumpToBottom = useCallback(
     (smooth = false) => {
@@ -243,6 +297,17 @@ function useAutoScroll({
     },
     [startGlide, snapToBottom],
   );
+
+  const unpinForPrepend = useCallback(() => {
+    initialSnapPending.current = false;
+    initialSnapUntil.current = 0;
+    stick.current = false;
+    cancelGlide();
+  }, [cancelGlide]);
+
+  const notifyScrollAdjusted = useCallback((scrollTop: number) => {
+    lastProgrammaticTop.current = scrollTop;
+  }, []);
 
   const onBlockExpand = useCallback(
     (cardEl: HTMLElement | null) => {
@@ -309,30 +374,43 @@ function useAutoScroll({
     // While a programmatic smooth glide is in flight, NEVER cancel on intermediate
     // downward frames — only cancel if the user actively pulls the scrollbar upward.
     if (isProgrammaticGlide.current || glideRaf.current !== 0) {
-      if (el.scrollTop < lastProgrammaticTop.current - 6) {
+      if (el.scrollTop < lastProgrammaticTop.current - 6 && dist > 8) {
         initialSnapUntil.current = 0;
         cancelGlide();
         stick.current = false;
         const nextAway = dist > 200;
         setAway((prev) => (prev === nextAway ? prev : nextAway));
+        lastProgrammaticTop.current = el.scrollTop;
       }
       return;
     }
 
     if (Date.now() < initialSnapUntil.current) {
-      if (el.scrollTop < lastProgrammaticTop.current - 6) {
+      if (el.scrollTop < lastProgrammaticTop.current - 6 && dist > 8) {
         initialSnapUntil.current = 0;
       } else {
         return;
       }
     }
 
-    const nextStick = dist < 120;
+    // Any upward scrollbar drag / keyboard scroll immediately unpins without fighting the user
+    // (guard with `dist > 8` so height shrinkage while pinned at the very bottom never unpins).
+    if (el.scrollTop < lastProgrammaticTop.current - 6 && dist > 8) {
+      cancelFollow();
+      stick.current = false;
+      const nextAway = dist > 200;
+      setAway((prev) => (prev === nextAway ? prev : nextAway));
+      lastProgrammaticTop.current = el.scrollTop;
+      return;
+    }
+
+    const pinThreshold = streamingRef.current ? 64 : 120;
+    const nextStick = dist < pinThreshold;
     stick.current = nextStick;
     const nextAway = dist > 200;
     setAway((prev) => (prev === nextAway ? prev : nextAway));
     lastProgrammaticTop.current = el.scrollTop;
-  }, [cancelGlide]);
+  }, [cancelGlide, cancelFollow]);
 
   return {
     ref,
@@ -342,6 +420,8 @@ function useAutoScroll({
     onWheel,
     jumpToBottom,
     onBlockExpand,
+    unpinForPrepend,
+    notifyScrollAdjusted,
   };
 }
 
@@ -361,6 +441,49 @@ export function ChatView({
   const s = usePiSession(sessionId);
   const reducedMotion = appearance.motion === "reduced";
   const smoothFollow = !reducedMotion && appearance.smoothStream;
+
+  // Windowed/progressive settled transcript rendering: long sessions render the
+  // most recent 50 settled messages first and prepend earlier chunks on demand
+  // while preserving scroll position. Session-scoped state resets synchronously
+  // on session switch so we never flash all 300+ rows.
+  const [windowState, setWindowState] = useState<{ sessionId: string; limit: number }>(() => ({
+    sessionId,
+    limit: INITIAL_VISIBLE_MESSAGES,
+  }));
+  const visibleLimit =
+    windowState.sessionId === sessionId ? windowState.limit : INITIAL_VISIBLE_MESSAGES;
+
+  const totalBaseMessages = s.baseMessages.length;
+  const windowStart = useMemo(() => {
+    if (!Number.isFinite(visibleLimit) || totalBaseMessages <= visibleLimit) return 0;
+    let start = Math.max(0, totalBaseMessages - visibleLimit);
+    while (
+      start > 0 &&
+      (s.baseMessages[start] as { role?: string } | undefined)?.role === "toolResult"
+    ) {
+      start--;
+    }
+    return start;
+  }, [s.baseMessages, totalBaseMessages, visibleLimit]);
+
+  const windowedBaseMessages = useMemo(
+    () => (windowStart > 0 ? s.baseMessages.slice(windowStart) : s.baseMessages),
+    [s.baseMessages, windowStart],
+  );
+
+  // Only pass `toolLive` to settled `MessageList` when a settled row actually
+  // owns an active tool call; otherwise keep a frozen empty map so settled rows
+  // never re-render while the decoupled `StreamingDraftMessage` streams tokens.
+  const settledToolLive = useMemo(() => {
+    if (Object.keys(s.toolLive).length === 0) return EMPTY_TOOL_LIVE;
+    for (let i = windowedBaseMessages.length - 1; i >= 0; i--) {
+      if (messageHasActiveTool(windowedBaseMessages[i]!, s.toolLive)) {
+        return s.toolLive;
+      }
+    }
+    return EMPTY_TOOL_LIVE;
+  }, [windowedBaseMessages, s.toolLive]);
+
   const {
     ref: scrollRef,
     contentRef: scrollContentRef,
@@ -369,15 +492,54 @@ export function ChatView({
     onWheel: handleChatWheel,
     jumpToBottom,
     onBlockExpand,
+    unpinForPrepend,
+    notifyScrollAdjusted,
   } = useAutoScroll({
     sessionId,
-    messagesCount: s.messages.length,
+    messagesCount: windowedBaseMessages.length + (s.streamingAssistant ? 1 : 0),
     loading: s.loading,
     streaming: s.streaming,
     dialogsCount: s.dialogs.length,
     smoothFollow,
     reducedMotion,
   });
+
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+
+  const loadEarlierMessages = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    unpinForPrepend();
+    setWindowState((prev) => {
+      const current = prev.sessionId === sessionId ? prev.limit : INITIAL_VISIBLE_MESSAGES;
+      return { sessionId, limit: current + LOAD_MORE_MESSAGES_STEP };
+    });
+  }, [scrollRef, unpinForPrepend, sessionId]);
+
+  const loadAllMessages = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    unpinForPrepend();
+    setWindowState({ sessionId, limit: Number.POSITIVE_INFINITY });
+  }, [scrollRef, unpinForPrepend, sessionId]);
+
+  useIsomorphicLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    if (!anchor) return;
+    prependAnchorRef.current = null;
+    const el = scrollRef.current;
+    if (!el) return;
+    const delta = el.scrollHeight - anchor.scrollHeight;
+    if (delta > 0) {
+      const nextTop = anchor.scrollTop + delta;
+      el.scrollTop = nextTop;
+      notifyScrollAdjusted(nextTop);
+    }
+  }, [sessionId, windowStart, scrollRef, notifyScrollAdjusted]);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [showCmds, setShowCmds] = useState(false);
@@ -567,26 +729,45 @@ export function ChatView({
     }
   };
 
-  const rewindMessage = (
-    index: number,
-    message: (typeof s.messages)[number],
-    mode: "before" | "error_recovery" = "before",
-  ) => {
-    if (s.streaming || s.compacting || busy) return;
-    const role = (message as { role?: string }).role;
-    const ts = (message as { timestamp?: number }).timestamp;
-    const promptText =
-      mode === "error_recovery"
-        ? "确认回退这条错误记录？（若由紧邻的前一条损坏工具结果导致，会一并清理；原记录自动留存备份）"
-        : "确认将会话回退到此消息之前？（该消息及后续所有记录将被移除，原记录自动留存备份）";
-    if (typeof window !== "undefined" && !window.confirm(promptText)) return;
-    void lifecycle("rewind", {
-      keepCount: index,
-      ...(typeof ts === "number" ? { targetTimestamp: ts } : {}),
-      ...(typeof role === "string" ? { targetRole: role } : {}),
-      mode,
-    });
-  };
+  const rewindStateRef = useRef({
+    streaming: s.streaming,
+    compacting: s.compacting,
+    busy,
+    lifecycle,
+  });
+  useEffect(() => {
+    rewindStateRef.current = {
+      streaming: s.streaming,
+      compacting: s.compacting,
+      busy,
+      lifecycle,
+    };
+  });
+
+  const rewindMessage = useCallback(
+    (
+      index: number,
+      message: AgentMessage,
+      mode: "before" | "error_recovery" = "before",
+    ) => {
+      const cur = rewindStateRef.current;
+      if (cur.streaming || cur.compacting || cur.busy) return;
+      const role = (message as { role?: string }).role;
+      const ts = (message as { timestamp?: number }).timestamp;
+      const promptText =
+        mode === "error_recovery"
+          ? "确认回退这条错误记录？（若由紧邻的前一条损坏工具结果导致，会一并清理；原记录自动留存备份）"
+          : "确认将会话回退到此消息之前？（该消息及后续所有记录将被移除，原记录自动留存备份）";
+      if (typeof window !== "undefined" && !window.confirm(promptText)) return;
+      void cur.lifecycle("rewind", {
+        keepCount: index,
+        ...(typeof ts === "number" ? { targetTimestamp: ts } : {}),
+        ...(typeof role === "string" ? { targetRole: role } : {}),
+        mode,
+      });
+    },
+    [],
+  );
 
   const rewindLastStep = () => {
     if (s.streaming || s.compacting || busy) return;
@@ -645,7 +826,7 @@ export function ChatView({
 
   const isThinkingTail = (() => {
     if (!s.streaming || liveToolName) return false;
-    const last = s.messages[s.messages.length - 1] as
+    const last = (s.streamingAssistant ?? s.baseMessages[s.baseMessages.length - 1]) as
       | { role?: string; content?: Array<{ type?: string }> }
       | undefined;
     if (!last || last.role !== "assistant" || !Array.isArray(last.content)) return false;
@@ -818,12 +999,15 @@ export function ChatView({
         onWheel={handleChatWheel}
         className="flex-1 overflow-y-auto"
       >
-        <div ref={scrollContentRef} className="mx-auto max-w-[880px] space-y-6 px-4 py-7 sm:px-7">
-          {s.loading && s.messages.length === 0 ? (
+        <div
+          ref={scrollContentRef}
+          className="chat-transcript mx-auto max-w-[880px] space-y-6 px-4 py-7 sm:px-7"
+        >
+          {s.loading && s.baseMessages.length === 0 && !s.streamingAssistant ? (
             <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-fg-subtle">
               <Loader2 size={15} className="animate-spin" /> Loading session…
             </div>
-          ) : s.messages.length === 0 && !s.streaming ? (
+          ) : s.baseMessages.length === 0 && !s.streamingAssistant && !s.streaming ? (
             <EmptyState
               cwd={s.meta?.cwd}
               modelLabel={
@@ -834,15 +1018,47 @@ export function ChatView({
               onExample={(t) => void send(t, [], "direct")}
             />
           ) : (
-            <MessageList
-              messages={s.messages}
-              toolResults={s.toolResults}
-              toolLive={s.toolLive}
-              streaming={s.streaming}
-              canRewind={!s.streaming && !s.compacting && !busy}
-              onRewindMessage={rewindMessage}
-              onBlockExpand={onBlockExpand}
-            />
+            <>
+              {windowStart > 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-2 py-1">
+                  <button
+                    type="button"
+                    onClick={loadEarlierMessages}
+                    className="btn-press inline-flex items-center gap-1.5 rounded-full border border-line-strong/80 bg-panel/85 px-3.5 py-1.5 text-[11.5px] font-medium text-fg-secondary transition hover:border-accent/50 hover:bg-raised hover:text-fg"
+                  >
+                    {t("chat.loadEarlier", { count: windowStart })}
+                  </button>
+                  {windowStart > LOAD_MORE_MESSAGES_STEP && (
+                    <button
+                      type="button"
+                      onClick={loadAllMessages}
+                      className="btn-press inline-flex items-center rounded-full border border-line/70 bg-app/70 px-3 py-1.5 text-[11px] text-fg-subtle transition hover:border-line-strong hover:text-fg-secondary"
+                    >
+                      {t("chat.loadAll")}
+                    </button>
+                  )}
+                </div>
+              )}
+              <MessageList
+                messages={windowedBaseMessages}
+                indexOffset={windowStart}
+                totalCount={totalBaseMessages}
+                toolResults={s.toolResults}
+                toolLive={settledToolLive}
+                streaming={false}
+                canRewind={!s.streaming && !s.compacting && !busy}
+                onRewindMessage={rewindMessage}
+                onBlockExpand={onBlockExpand}
+              />
+              {s.streamingAssistant && (
+                <StreamingDraftMessage
+                  message={s.streamingAssistant}
+                  toolResults={s.toolResults}
+                  toolLive={s.toolLive}
+                  onBlockExpand={onBlockExpand}
+                />
+              )}
+            </>
           )}
           {(s.streaming || s.compacting) && (
             <div className="fade-up glass-pill inline-flex items-center gap-2.5 rounded-full border border-accent/30 px-3.5 py-1.5 text-[12px] font-medium text-fg-muted">
@@ -872,7 +1088,7 @@ export function ChatView({
 
       {/* Composer + non-blocking docked extension decision card */}
       <div className="chat-bottom-veil relative shrink-0 px-4 pb-3 pt-2 sm:px-6 sm:pb-4">
-        {scrollAway && s.messages.length > 0 && (
+        {scrollAway && (s.baseMessages.length > 0 || Boolean(s.streamingAssistant)) && (
           <div className="pointer-events-none absolute inset-x-0 -top-11 z-20 flex justify-center">
             <button
               type="button"
