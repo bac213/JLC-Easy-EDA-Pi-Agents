@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  hasCachedOnnxModel,
+  resolveBundledRagModelsDir,
   resolveMemoryEmbeddingApiKey,
   resolveMemoryRerankerApiKey,
   resolvePiHomeDir,
@@ -104,7 +106,7 @@ const DEFAULT_VRAM_HARD_MIB = Math.round(13.5 * 1024);
 const VRAM_PROBE_TTL_MS = 3_000;
 const TRANSFORMERS_MODULE = '@huggingface/transformers';
 const TRANSFORMERS_INSTALL_HINT =
-  '未安装 @huggingface/transformers，无法启用本地 ONNX 模型。请执行: pnpm --filter @eda-pi/agent-daemon add @huggingface/transformers 后重启守护进程。';
+  '未安装 @huggingface/transformers，无法启用本地 ONNX 模型。请执行: bun add --cwd packages/agent-daemon @huggingface/transformers 后重启守护进程。';
 function createTimeoutSignal(
   timeoutMs: number,
   signal?: AbortSignal,
@@ -591,12 +593,26 @@ async function loadTransformers(opts?: ProviderRuntimeOptions): Promise<Record<s
     throw new Error(`${TRANSFORMERS_INSTALL_HINT} (${formatError(err)})`);
   }
 }
+export function resolveEffectiveModelsCacheDir(
+  modelId: string,
+  explicitModelsCacheDir?: string,
+): string {
+  if (explicitModelsCacheDir) return explicitModelsCacheDir;
+  const userCacheDir = path.join(resolvePiHomeDir(), 'models-cache');
+  if (hasCachedOnnxModel(userCacheDir, modelId)) return userCacheDir;
+  const bundledDir = resolveBundledRagModelsDir();
+  if (bundledDir && hasCachedOnnxModel(bundledDir, modelId)) return bundledDir;
+  return userCacheDir;
+}
 function applyTransformersEnv(
   mod: Record<string, any>,
   hfEndpoint: string | undefined,
   modelsCacheDir: string | undefined,
+  modelId?: string,
 ): string {
-  const cacheDir = modelsCacheDir ?? path.join(resolvePiHomeDir(), 'models-cache');
+  const cacheDir = modelId
+    ? resolveEffectiveModelsCacheDir(modelId, modelsCacheDir)
+    : (modelsCacheDir ?? path.join(resolvePiHomeDir(), 'models-cache'));
   const env = mod?.env;
   if (env) {
     if (hfEndpoint && hfEndpoint.trim()) {
@@ -1054,7 +1070,7 @@ class LocalOnnxEmbeddingDriver extends LocalOnnxRuntimeBase implements Embedding
     if (!this.handlePromise) {
       const attempt = (async () => {
         const mod = await loadTransformers(this.opts);
-        const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir);
+        const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir, this.cfg.modelId);
         const requested = this.requestedDevice;
         const resolve = (device: string, force: boolean): LocalOnnxLoadResolution =>
           resolveLocalOnnxLoad(cacheDir, this.cfg.modelId, 'embedding', device, force, this.cfg.quantization);
@@ -1298,7 +1314,7 @@ class LocalOnnxRerankerDriver extends LocalOnnxRuntimeBase implements RerankerDr
     if (!this.handlePromise) {
       const attempt = (async () => {
         const mod = await loadTransformers(this.opts);
-        const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir);
+        const cacheDir = applyTransformersEnv(mod, this.cfg.hfEndpoint, this.opts.modelsCacheDir, this.cfg.modelId);
         const resolve = (device: string, force: boolean): LocalOnnxLoadResolution =>
           resolveLocalOnnxLoad(cacheDir, this.cfg.modelId, 'reranker', device, force);
         let resolution = resolve(this.requestedDevice, this.forceCpuFallback);

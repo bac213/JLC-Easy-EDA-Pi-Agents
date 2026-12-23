@@ -196,6 +196,13 @@ function getModelsCacheDir(): string {
   return path.join(resolvePiHome(), "models-cache");
 }
 
+function getBundledModelsCacheDir(): string | null {
+  const explicit = trimOpt(process.env.EDA_RAG_MODELS_DIR);
+  if (explicit) return fs.existsSync(/* turbopackIgnore: true */ explicit) ? explicit : null;
+  const sibling = path.resolve(/* turbopackIgnore: true */ resolvePiHome(), "..", "..", "rag-models");
+  return fs.existsSync(/* turbopackIgnore: true */ sibling) ? sibling : null;
+}
+
 function trimOpt(v: unknown): string | undefined {
   if (typeof v !== "string") return undefined;
   const s = v.trim();
@@ -493,16 +500,27 @@ function sanitizeMemoryConfig(raw: unknown): StoredMemoryConfig {
   const eRec = asRecord(rec.embedding);
   const rRec = asRecord(rec.reranker);
   const sRec = asRecord(rec.summarizer);
+  const embModelId = trimOpt(eRec.modelId) ?? DEFAULT_MEMORY_CONFIG.embedding.modelId;
+  const rerankModelId = trimOpt(rRec.modelId) ?? DEFAULT_MEMORY_CONFIG.reranker.modelId;
+  const explicitBundledDir = trimOpt(process.env.EDA_RAG_MODELS_DIR);
+  const defaultEmbProvider: MemoryEmbeddingProvider =
+    explicitBundledDir && isModelCached(explicitBundledDir, embModelId)
+      ? "local-onnx"
+      : DEFAULT_MEMORY_CONFIG.embedding.provider;
+  const defaultRerankProvider: MemoryRerankerProvider =
+    explicitBundledDir && isModelCached(explicitBundledDir, rerankModelId)
+      ? "local-onnx"
+      : DEFAULT_MEMORY_CONFIG.reranker.provider;
   const embeddingProvider = EMBEDDING_PROVIDERS.includes(
     trimOpt(eRec.provider) as MemoryEmbeddingProvider,
   )
     ? (trimOpt(eRec.provider) as MemoryEmbeddingProvider)
-    : DEFAULT_MEMORY_CONFIG.embedding.provider;
+    : defaultEmbProvider;
   const rerankerProvider = RERANKER_PROVIDERS.includes(
     trimOpt(rRec.provider) as MemoryRerankerProvider,
   )
     ? (trimOpt(rRec.provider) as MemoryRerankerProvider)
-    : DEFAULT_MEMORY_CONFIG.reranker.provider;
+    : defaultRerankProvider;
   const rawQuant = trimOpt(eRec.quantization);
   const quantization =
     rawQuant === "fp16"
@@ -792,6 +810,7 @@ function isModelCached(cacheDir: string, modelId?: string): boolean {
 
 function toClientView(cfg: StoredMemoryConfig, presetsStore = readPresetsFile()) {
   const cacheDir = getModelsCacheDir();
+  const bundledCacheDir = getBundledModelsCacheDir();
   const { providers, providerBaseUrls } = collectInheritedProviders();
   const embProv = effectiveExternalProvider(cfg.embedding.apiProvider, cfg.embedding.baseUrl);
   const rerProv = effectiveExternalProvider(cfg.reranker.apiProvider, cfg.reranker.baseUrl);
@@ -865,9 +884,14 @@ function toClientView(cfg: StoredMemoryConfig, presetsStore = readPresetsFile())
     })),
     activePresetId: presetsStore.activePresetId,
     localModelsCached: {
-      embedding: isModelCached(cacheDir, cfg.embedding.modelId),
-      reranker: isModelCached(cacheDir, cfg.reranker.modelId),
+      embedding:
+        isModelCached(cacheDir, cfg.embedding.modelId) ||
+        Boolean(bundledCacheDir && isModelCached(bundledCacheDir, cfg.embedding.modelId)),
+      reranker:
+        isModelCached(cacheDir, cfg.reranker.modelId) ||
+        Boolean(bundledCacheDir && isModelCached(bundledCacheDir, cfg.reranker.modelId)),
       cacheDir,
+      ...(bundledCacheDir ? { bundledCacheDir } : {}),
     },
     configPath: getConfigPath(),
   };

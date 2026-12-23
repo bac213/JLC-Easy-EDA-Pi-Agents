@@ -752,21 +752,59 @@ const VALID_MEMORY_EMBEDDING_PROVIDERS = new Set<string>(MEMORY_EMBEDDING_PROVID
 const VALID_MEMORY_RERANKER_PROVIDERS = new Set<string>(MEMORY_RERANKER_PROVIDERS);
 const VALID_MEMORY_ONNX_DEVICES = new Set<string>(MEMORY_ONNX_DEVICES);
 const VALID_MEMORY_TRUST_LEVELS = new Set<string>(MEMORY_TRUST_LEVELS);
+
+export function hasCachedOnnxModel(cacheDir: string | null | undefined, modelId: string | undefined): boolean {
+  if (!cacheDir || !modelId) return false;
+  const base = path.join(cacheDir, ...modelId.split('/').filter(Boolean));
+  const checkDir = (dir: string, depth: number): boolean => {
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isFile() && /\.onnx$/i.test(entry.name)) return true;
+        if (entry.isDirectory() && depth < 2 && checkDir(path.join(dir, entry.name), depth + 1)) return true;
+      }
+    } catch {
+      // missing directory
+    }
+    return false;
+  };
+  return checkDir(path.join(base, 'onnx'), 0) || checkDir(base, 0);
+}
+
+export function resolveBundledRagModelsDir(): string | null {
+  const explicit = trimOpt(process.env.EDA_RAG_MODELS_DIR);
+  if (explicit) {
+    return fs.existsSync(explicit) ? explicit : null;
+  }
+  const sibling = path.resolve(resolvePiHomeDir(), '..', '..', 'rag-models');
+  return fs.existsSync(sibling) ? sibling : null;
+}
+
 export function sanitizePartsMemoryConfig(raw: unknown): PartsMemoryConfig {
   const rec = asObjectRecord(raw);
   const eRec = asObjectRecord(rec.embedding);
   const rRec = asObjectRecord(rec.reranker);
   const sRec = asObjectRecord(rec.summarizer);
+  const embModelId = trimOpt(eRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.embedding.modelId;
+  const rerankModelId = trimOpt(rRec.modelId) ?? DEFAULT_PARTS_MEMORY_CONFIG.reranker.modelId;
+  const explicitBundledDir = trimOpt(process.env.EDA_RAG_MODELS_DIR);
   const rawEmbProvider = trimOpt(eRec.provider)?.toLowerCase();
+  const defaultEmbProvider: MemoryEmbeddingProvider =
+    explicitBundledDir && hasCachedOnnxModel(explicitBundledDir, embModelId)
+      ? 'local-onnx'
+      : DEFAULT_PARTS_MEMORY_CONFIG.embedding.provider;
   const embeddingProvider: MemoryEmbeddingProvider =
     rawEmbProvider && VALID_MEMORY_EMBEDDING_PROVIDERS.has(rawEmbProvider)
       ? (rawEmbProvider as MemoryEmbeddingProvider)
-      : DEFAULT_PARTS_MEMORY_CONFIG.embedding.provider;
+      : defaultEmbProvider;
   const rawRerankProvider = trimOpt(rRec.provider)?.toLowerCase();
+  const defaultRerankProvider: MemoryRerankerProvider =
+    explicitBundledDir && hasCachedOnnxModel(explicitBundledDir, rerankModelId)
+      ? 'local-onnx'
+      : DEFAULT_PARTS_MEMORY_CONFIG.reranker.provider;
   const rerankerProvider: MemoryRerankerProvider =
     rawRerankProvider && VALID_MEMORY_RERANKER_PROVIDERS.has(rawRerankProvider)
       ? (rawRerankProvider as MemoryRerankerProvider)
-      : DEFAULT_PARTS_MEMORY_CONFIG.reranker.provider;
+      : defaultRerankProvider;
   const rawEmbDevice = trimOpt(eRec.device)?.toLowerCase();
   const embDevice: MemoryOnnxDevice =
     rawEmbDevice && VALID_MEMORY_ONNX_DEVICES.has(rawEmbDevice)

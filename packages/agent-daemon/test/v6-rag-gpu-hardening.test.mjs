@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from '../dist/tools/sqliteCompat.js';
 import {
   BudgetExceededError,
   DEFAULT_IDLE_UNLOAD_MS,
