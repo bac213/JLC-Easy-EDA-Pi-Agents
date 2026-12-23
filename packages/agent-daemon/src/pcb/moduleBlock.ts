@@ -19,6 +19,7 @@ import {
   obbAabbMm,
   obbCornersNm,
   pointInObbMm,
+  transformPartSubObbMm,
   type ObbMm,
   type PcbPatch,
 } from './pcbPatch.js';
@@ -143,6 +144,8 @@ export interface ModuleBlockVariant {
   partsRel: BlockPartRel[];
   localTracks?: BlockLocalTrack[];
   localVias?: BlockLocalVia[];
+  /** Provenance of `localTracks` / `localVias`: automatic sandbox `preview_route` vs explicit `script`. */
+  localCopperSource?: 'preview_route' | 'script';
   /** Millisecond Rust ROUTE3D sandbox preview routing (real pad bounds + NPTH holes + per-net copper widths). */
   previewRoute?: BlockPreviewRoute;
   intraBlockCollisions: number;
@@ -898,6 +901,842 @@ export function buildModuleBlockVariantFromPoses(args: {
     ...(args.judgeAlertCount !== undefined ? { judgeAlertCount: args.judgeAlertCount } : {}),
     ...(args.judgeSummary ? { judgeSummary: args.judgeSummary } : {}),
     ...(args.judgeAlerts?.length ? { judgeAlerts: args.judgeAlerts } : {}),
+  };
+}
+
+/**
+ * Bridge completely-routed intra-block `previewRoute` segments & vias into compact
+ * `localTracks` / `localVias` ready for rigid-body Stage 2/3 inheritance.
+ *
+ * Atomicity invariant:
+ * Any net with an entry in `previewRoute.unresolved` is EXCLUDED completely so half-routed
+ * intra-block stubs are never inherited into the real board; Stage 3 `route.rust_3d` will
+ * cleanly route those nets from scratch.
+ */
+export function previewRouteToLocalCopper(
+  previewRoute: BlockPreviewRoute | null | undefined,
+): { localTracks: BlockLocalTrack[]; localVias: BlockLocalVia[] } {
+  if (!previewRoute || !previewRoute.tracks.length) {
+    return { localTracks: [], localVias: [] };
+  }
+  const unresolvedNets = new Set(
+    (previewRoute.unresolved ?? []).map((u) => String(u.net ?? '').trim()).filter(Boolean),
+  );
+  const ptKey = (p: [number, number]) => `${Math.round(p[0] * 1000)},${Math.round(p[1] * 1000)}`;
+  const samePt = (a: [number, number], b: [number, number]) =>
+    Math.hypot(a[0] - b[0], a[1] - b[1]) <= 2e-3;
+  const isCollinear = (a: [number, number], b: [number, number], c: [number, number]) => {
+    const ux = b[0] - a[0];
+    const uy = b[1] - a[1];
+    const vx = c[0] - b[0];
+    const vy = c[1] - b[1];
+    const lu = Math.hypot(ux, uy);
+    const lv = Math.hypot(vx, vy);
+    if (lu < 1e-6 || lv < 1e-6) return true;
+    const cross = Math.abs(ux * vy - uy * vx) / (lu * lv);
+    const dot = (ux * vx + uy * vy) / (lu * lv);
+    return cross < 1e-3 && dot > 0.999;
+  };
+
+  // Group clean segments by (net, layer, widthMm) and chain contiguous paths into polylines
+  const groups = new Map<
+    string,
+    { net: string; layer: number; widthMm: number; segs: Array<[[number, number], [number, number]]> }
+  >();
+  for (const tr of previewRoute.tracks) {
+    const net = String(tr.net ?? '').trim();
+    if (!net || unresolvedNets.has(net)) continue;
+    if (Math.hypot(tr.bMm[0] - tr.aMm[0], tr.bMm[1] - tr.aMm[1]) < 1e-4) continue;
+    const layer = tr.layer === 2 ? 2 : tr.layer >= 15 && tr.layer <= 44 ? tr.layer : 1;
+    const widthMm = r4(Math.max(0.08, Math.min(20, tr.widthMm)));
+    const key = `${net}\0${layer}\0${widthMm}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { net, layer, widthMm, segs: [] };
+      groups.set(key, g);
+    }
+    g.segs.push([
+      [r4(tr.aMm[0]), r4(tr.aMm[1])],
+      [r4(tr.bMm[0]), r4(tr.bMm[1])],
+    ]);
+  }
+
+  const localTracks: BlockLocalTrack[] = [];
+  for (const g of groups.values()) {
+    const used = new Uint8Array(g.segs.length);
+    // Degree count to avoid chaining blindly through T-junctions in ways that duplicate vertices
+    const degree = new Map<string, number>();
+    for (const [a, b] of g.segs) {
+      degree.set(ptKey(a), (degree.get(ptKey(a)) ?? 0) + 1);
+      degree.set(ptKey(b), (degree.get(ptKey(b)) ?? 0) + 1);
+    }
+    for (let i = 0; i < g.segs.length; i++) {
+      if (used[i]) continue;
+      used[i] = 1;
+      const chain: Array<[number, number]> = [g.segs[i][0], g.segs[i][1]];
+      let extended = true;
+      while (extended) {
+        extended = false;
+        const tail = chain[chain.length - 1];
+        if ((degree.get(ptKey(tail)) ?? 0) <= 2) {
+          for (let j = 0; j < g.segs.length; j++) {
+            if (used[j]) continue;
+            const [sa, sb] = g.segs[j];
+            if (samePt(tail, sa)) {
+              used[j] = 1;
+              chain.push(sb);
+              extended = true;
+              break;
+            }
+            if (samePt(tail, sb)) {
+              used[j] = 1;
+              chain.push(sa);
+              extended = true;
+              break;
+            }
+          }
+        }
+        const head = chain[0];
+        if ((degree.get(ptKey(head)) ?? 0) <= 2) {
+          for (let j = 0; j < g.segs.length; j++) {
+            if (used[j]) continue;
+            const [sa, sb] = g.segs[j];
+            if (samePt(head, sb)) {
+              used[j] = 1;
+              chain.unshift(sa);
+              extended = true;
+              break;
+            }
+            if (samePt(head, sa)) {
+              used[j] = 1;
+              chain.unshift(sb);
+              extended = true;
+              break;
+            }
+          }
+        }
+      }
+      // Simplify strictly collinear interior vertices while preserving every bend
+      const simplified: Array<[number, number]> = [chain[0]];
+      for (let k = 1; k < chain.length - 1; k++) {
+        if (!isCollinear(simplified[simplified.length - 1], chain[k], chain[k + 1])) {
+          simplified.push(chain[k]);
+        }
+      }
+      simplified.push(chain[chain.length - 1]);
+      if (simplified.length >= 2) {
+        localTracks.push({
+          net: g.net,
+          layer: g.layer,
+          widthMm: g.widthMm,
+          pointsMm: simplified,
+        });
+      }
+    }
+  }
+
+  const seenVia = new Set<string>();
+  const localVias: BlockLocalVia[] = [];
+  for (const v of previewRoute.vias ?? []) {
+    const net = String(v.net ?? '').trim();
+    if (!net || unresolvedNets.has(net)) continue;
+    const xMm = r4(v.xMm);
+    const yMm = r4(v.yMm);
+    const key = `${net}\0${Math.round(xMm * 1000)}\0${Math.round(yMm * 1000)}`;
+    if (seenVia.has(key)) continue;
+    seenVia.add(key);
+    localVias.push({
+      net,
+      xMm,
+      yMm,
+      holeMm: r4(v.holeMm),
+      diameterMm: r4(v.diameterMm),
+    });
+  }
+
+  return { localTracks, localVias };
+}
+
+export interface InheritedCopperSummary {
+  enabled: boolean;
+  inheritedNets: Array<{ blockId: string; net: string; trackSegments: number; vias: number }>;
+  droppedNets: Array<{ blockId: string; net: string; reason: string }>;
+  totalTrackSegments: number;
+  totalVias: number;
+}
+
+function distPointToSegMm(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-12) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / lenSq));
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+function segsIntersect2dMm(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const cross = (ox: number, oy: number, px: number, py: number, qx: number, qy: number) =>
+    (px - ox) * (qy - oy) - (py - oy) * (qx - ox);
+  const onSeg = (ox: number, oy: number, px: number, py: number, qx: number, qy: number) =>
+    qx >= Math.min(ox, px) - 1e-9 &&
+    qx <= Math.max(ox, px) + 1e-9 &&
+    qy >= Math.min(oy, py) - 1e-9 &&
+    qy <= Math.max(oy, py) + 1e-9;
+  const d1 = cross(cx, cy, dx, dy, ax, ay);
+  const d2 = cross(cx, cy, dx, dy, bx, by);
+  const d3 = cross(ax, ay, bx, by, cx, cy);
+  const d4 = cross(ax, ay, bx, by, dx, dy);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+    return true;
+  }
+  if (Math.abs(d1) <= 1e-9 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(d2) <= 1e-9 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+  if (Math.abs(d3) <= 1e-9 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(d4) <= 1e-9 && onSeg(ax, ay, bx, by, dx, dy)) return true;
+  return false;
+}
+
+function distSegToSegMm(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): number {
+  if (segsIntersect2dMm(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
+  return Math.min(
+    distPointToSegMm(ax, ay, cx, cy, dx, dy),
+    distPointToSegMm(bx, by, cx, cy, dx, dy),
+    distPointToSegMm(cx, cy, ax, ay, bx, by),
+    distPointToSegMm(dx, dy, ax, ay, bx, by),
+  );
+}
+
+function distPointToObbMm(px: number, py: number, obb: ObbMm): number {
+  const rad = (-obb.angleDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const dx = px - obb.cx;
+  const dy = py - obb.cy;
+  const lx = dx * c - dy * s;
+  const ly = dx * s + dy * c;
+  const ex = Math.max(0, Math.abs(lx) - obb.halfW);
+  const ey = Math.max(0, Math.abs(ly) - obb.halfH);
+  return Math.hypot(ex, ey);
+}
+
+function distSegToObbMm(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  obb: ObbMm,
+): number {
+  // Transform segment endpoints into the OBB's local axis-aligned coordinate frame
+  const rad = (-obb.angleDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const dax = ax - obb.cx;
+  const day = ay - obb.cy;
+  const dbx = bx - obb.cx;
+  const dby = by - obb.cy;
+  const x0 = dax * c - day * s;
+  const y0 = dax * s + day * c;
+  const x1 = dbx * c - dby * s;
+  const y1 = dbx * s + dby * c;
+  const hw = obb.halfW;
+  const hh = obb.halfH;
+
+  // Quick inside-box test for endpoints
+  if ((Math.abs(x0) <= hw && Math.abs(y0) <= hh) || (Math.abs(x1) <= hw && Math.abs(y1) <= hh)) {
+    return 0;
+  }
+  // Exact segment-vs-AABB intersection via 4 box edges
+  const edges: Array<[number, number, number, number]> = [
+    [-hw, -hh, hw, -hh],
+    [hw, -hh, hw, hh],
+    [hw, hh, -hw, hh],
+    [-hw, hh, -hw, -hh],
+  ];
+  let best = Infinity;
+  for (const [ex0, ey0, ex1, ey1] of edges) {
+    const d = distSegToSegMm(x0, y0, x1, y1, ex0, ey0, ex1, ey1);
+    if (d === 0) return 0;
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function copperLayersOverlap(a: number, b: number): boolean {
+  if (a === 0 || a === 12 || a === 3 || b === 0 || b === 12 || b === 3) return true;
+  return a === b;
+}
+
+/**
+ * Board-wide atomic geometric & DFM safety filter for Stage 1 -> Stage 2/3 inherited block copper.
+ *
+ * Guarantees that every inherited `(blockId, net)` copper bundle satisfies:
+ * 1. Strict board polygon + mounting hole containment (`edgeClearanceMm`).
+ * 2. Zero clearance violation against ANY foreign-net physical pad or mechanical hole across ALL blocks & static parts.
+ * 3. Strict Via-in-Pad ban against ALL physical pads on the entire board (including same-net pads!).
+ * 4. Zero inter-block copper-to-copper clearance violation against accepted foreign-net tracks & vias.
+ *
+ * Atomicity: if ANY segment or via in `(blockId, net)` fails any check, the ENTIRE `(blockId, net)`
+ * bundle is cleanly dropped (never leaving partial dangling stubs), and Stage 3 `route.rust_3d`
+ * will route that net from scratch.
+ */
+export function filterSafeInheritedCopper(args: {
+  scene: Scene;
+  placedBlocks: ReadonlyArray<PlacedModuleBlock>;
+  boardBoundsNm: BoundsNm;
+  boardPolygonNm?: ReadonlyArray<PointNm>;
+  boardHolesNm?: ReadonlyArray<ReadonlyArray<PointNm>>;
+  edgeClearanceMm?: number;
+  clearanceMm?: number;
+  resolveNetClearanceMm?: (net: string) => number;
+  maxInheritedSegments?: number;
+  enforceBoardContainment?: boolean;
+}): { placedBlocks: PlacedModuleBlock[]; summary: InheritedCopperSummary } {
+  const edgeMm = Math.max(0.15, args.edgeClearanceMm ?? 0.3);
+  const edgeNm = Math.round(edgeMm * 1e6);
+  // Base clearance 0.135mm (~5.3 mil) catches real 5/6-mil violations without false drops on 2-mil diagonal corners,
+  // while `resolveNetClearanceMm` enforces stricter per-net rules (e.g. high-voltage / power nets from pcb-constraints.yaml).
+  const baseClearanceMm = Math.max(0.1, args.clearanceMm ?? 0.135);
+  const netClearanceOf = (net: string): number => {
+    const custom = args.resolveNetClearanceMm?.(net);
+    return custom !== undefined && Number.isFinite(custom) && custom > baseClearanceMm
+      ? custom
+      : baseClearanceMm;
+  };
+  const maxInheritedSegments = Math.max(100, args.maxInheritedSegments ?? 2400);
+  const enforceBoard = args.enforceBoardContainment !== false;
+  // Synthesize rectangular outer polygon when caller supplies `boardHolesNm` without explicit `boardPolygonNm` (P2-2)
+  const effectiveBoardPolyNm: ReadonlyArray<PointNm> | undefined =
+    args.boardPolygonNm && args.boardPolygonNm.length >= 3
+      ? args.boardPolygonNm
+      : args.boardHolesNm && args.boardHolesNm.length > 0
+        ? [
+            { xNm: args.boardBoundsNm.minXNm, yNm: args.boardBoundsNm.minYNm },
+            { xNm: args.boardBoundsNm.maxXNm, yNm: args.boardBoundsNm.minYNm },
+            { xNm: args.boardBoundsNm.maxXNm, yNm: args.boardBoundsNm.maxYNm },
+            { xNm: args.boardBoundsNm.minXNm, yNm: args.boardBoundsNm.maxYNm },
+          ]
+        : undefined;
+
+  // Map every moved part's final world pose across all placed blocks
+  const movedByRef = new Map<
+    string,
+    { xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2; blockId: string }
+  >();
+  for (const pb of args.placedBlocks) {
+    for (const pw of pb.partsWorld) {
+      movedByRef.set(normalizeRefKey(pw.ref), {
+        xMm: pw.xMm,
+        yMm: pw.yMm,
+        rotationDeg: pw.rotationDeg,
+        layer: pw.layer,
+        blockId: pb.blockId,
+      });
+    }
+  }
+
+  // Build exact post-move physical pads, non-pad live copper, & mechanical holes across the ENTIRE board
+  interface PhysicalFeature {
+    kind: 'pad' | 'hole' | 'copper';
+    ref: string;
+    pin?: string;
+    net: string;
+    layer: number;
+    obb: ObbMm;
+    aabb: { minX: number; minY: number; maxX: number; maxY: number };
+  }
+  const features: PhysicalFeature[] = [];
+  for (const part of args.scene.parts) {
+    if (part.addIntoBom === false) continue;
+    const moved = movedByRef.get(normalizeRefKey(part.ref));
+    for (const pin of part.pins) {
+      const obb = moved
+        ? transformPartSubObbMm(
+            part,
+            pin.bounds,
+            moved.xMm,
+            moved.yMm,
+            moved.rotationDeg,
+            moved.layer,
+          )
+        : aabbToObbMm({
+            minX: pin.bounds.minXNm / 1e6,
+            minY: pin.bounds.minYNm / 1e6,
+            maxX: pin.bounds.maxXNm / 1e6,
+            maxY: pin.bounds.maxYNm / 1e6,
+          });
+      const pinLayer =
+        pin.layer === 12 || pin.layer === 3
+          ? 12
+          : moved
+            ? moved.layer === part.layer
+              ? pin.layer === 2
+                ? 2
+                : 1
+              : pin.layer === 2
+                ? 1
+                : 2
+            : pin.layer === 2
+              ? 2
+              : 1;
+      features.push({
+        kind: 'pad',
+        ref: part.ref,
+        pin: pin.number,
+        net: pin.net,
+        layer: pinLayer,
+        obb,
+        aabb: obbAabbMm(obb),
+      });
+    }
+    for (const hole of part.holes ?? []) {
+      const obb = moved
+        ? transformPartSubObbMm(
+            part,
+            hole.bounds,
+            moved.xMm,
+            moved.yMm,
+            moved.rotationDeg,
+            moved.layer,
+          )
+        : aabbToObbMm({
+            minX: hole.bounds.minXNm / 1e6,
+            minY: hole.bounds.minYNm / 1e6,
+            maxX: hole.bounds.maxXNm / 1e6,
+            maxY: hole.bounds.maxYNm / 1e6,
+          });
+      features.push({
+        kind: 'hole',
+        ref: part.ref,
+        net: '',
+        layer: 12,
+        obb,
+        aabb: obbAabbMm(obb),
+      });
+    }
+  }
+
+  // Track accepted copper across earlier blocks to catch inter-block copper-to-copper clearance conflicts
+  interface AcceptedSeg {
+    blockId: string;
+    net: string;
+    layer: number;
+    widthMm: number;
+    ax: number;
+    ay: number;
+    bx: number;
+    by: number;
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  }
+  interface AcceptedVia {
+    blockId: string;
+    net: string;
+    xMm: number;
+    yMm: number;
+    holeMm: number;
+    diameterMm: number;
+  }
+  const acceptedSegs: AcceptedSeg[] = [];
+  const acceptedVias: AcceptedVia[] = [];
+
+  // Seed accepted copper with any pre-existing free copper tracks & vias already on the PCB canvas
+  // so inherited block copper can never short against manual/pre-routed traces or vias!
+  const exactExistingTrackIds = new Set<string>();
+  for (const tr of args.scene.tracks ?? []) {
+    exactExistingTrackIds.add(tr.id);
+    const ax = tr.a.xNm / 1e6;
+    const ay = tr.a.yNm / 1e6;
+    const bx = tr.b.xNm / 1e6;
+    const by = tr.b.yNm / 1e6;
+    acceptedSegs.push({
+      blockId: '__live_pcb__',
+      net: tr.net,
+      layer: tr.layer,
+      widthMm: Math.max(0.08, tr.widthNm / 1e6),
+      ax,
+      ay,
+      bx,
+      by,
+      minX: Math.min(ax, bx),
+      minY: Math.min(ay, by),
+      maxX: Math.max(ax, bx),
+      maxY: Math.max(ay, by),
+    });
+  }
+  for (const o of args.scene.obstacles ?? []) {
+    // Dynamic copper pours (`Pour`/`Poured`) automatically repour around added tracks & vias (P0-1)
+    if (o.type === 'BoardVoid' || o.type === 'Pour' || o.type === 'Poured' || o.layer === 11) continue;
+    if (exactExistingTrackIds.has(o.id)) continue;
+    if (o.type === 'Via') {
+      const cx = ((o.bounds.minXNm + o.bounds.maxXNm) * 0.5) / 1e6;
+      const cy = ((o.bounds.minYNm + o.bounds.maxYNm) * 0.5) / 1e6;
+      const diam = Math.max(
+        0.3,
+        Math.max(o.bounds.maxXNm - o.bounds.minXNm, o.bounds.maxYNm - o.bounds.minYNm) / 1e6,
+      );
+      acceptedVias.push({
+        blockId: '__live_pcb__',
+        net: o.net,
+        xMm: cx,
+        yMm: cy,
+        holeMm: Math.min(diam * 0.55, Math.max(0.2, diam - 0.2)),
+        diameterMm: diam,
+      });
+    } else if (o.layer === 1 || o.layer === 2 || o.layer === 12 || (o.layer >= 15 && o.layer <= 44)) {
+      const obb = aabbToObbMm({
+        minX: o.bounds.minXNm / 1e6,
+        minY: o.bounds.minYNm / 1e6,
+        maxX: o.bounds.maxXNm / 1e6,
+        maxY: o.bounds.maxYNm / 1e6,
+      });
+      const isRealPad = o.type === 'Pad' || o.type === 'ComponentPad';
+      features.push({
+        kind: isRealPad ? 'pad' : o.net ? 'copper' : 'hole',
+        ref: `live_${o.type}_${o.id.slice(0, 8)}`,
+        net: o.net,
+        layer: o.layer === 12 ? 12 : o.layer,
+        obb,
+        aabb: obbAabbMm(obb),
+      });
+    }
+  }
+
+  const inheritedNets: InheritedCopperSummary['inheritedNets'] = [];
+  const droppedNets: InheritedCopperSummary['droppedNets'] = [];
+  let totalTrackSegments = 0;
+  let totalVias = 0;
+
+  const filteredBlocks: PlacedModuleBlock[] = args.placedBlocks.map((pb) => {
+    if (!pb.localTracksWorld.length && !pb.localViasWorld.length) {
+      return pb;
+    }
+
+    // Group block copper atomically by net
+    const tracksByNet = new Map<string, BlockLocalTrack[]>();
+    const viasByNet = new Map<string, BlockLocalVia[]>();
+    const allNetKeys = new Set<string>();
+    for (const tr of pb.localTracksWorld) {
+      const net = String(tr.net ?? '').trim();
+      if (!net) continue;
+      allNetKeys.add(net);
+      const arr = tracksByNet.get(net) ?? [];
+      arr.push(tr);
+      tracksByNet.set(net, arr);
+    }
+    for (const v of pb.localViasWorld) {
+      const net = String(v.net ?? '').trim();
+      if (!net) continue;
+      allNetKeys.add(net);
+      const arr = viasByNet.get(net) ?? [];
+      arr.push(v);
+      viasByNet.set(net, arr);
+    }
+
+    const keptTracks: BlockLocalTrack[] = [];
+    const keptVias: BlockLocalVia[] = [];
+
+    for (const net of allNetKeys) {
+      const netTracks = tracksByNet.get(net) ?? [];
+      const netVias = viasByNet.get(net) ?? [];
+      const netClearMm = netClearanceOf(net);
+      const bundleSegEstimate = netTracks.reduce(
+        (acc, t) => acc + Math.max(0, t.pointsMm.length - 1),
+        0,
+      );
+      if (totalTrackSegments + bundleSegEstimate > maxInheritedSegments) {
+        droppedNets.push({
+          blockId: pb.blockId,
+          net,
+          reason: `超出单次继承段数预算 (${totalTrackSegments + bundleSegEstimate} > ${maxInheritedSegments})，留待 Stage 3 分批布线`,
+        });
+        continue;
+      }
+      let rejectReason: string | null = null;
+      const candSegs: AcceptedSeg[] = [];
+      const candVias: AcceptedVia[] = [];
+      const keptNetVias: BlockLocalVia[] = [];
+
+      // 1. Validate every track segment in this (blockId, net) bundle
+      outerTracks: for (const tr of netTracks) {
+        const hw = tr.widthMm * 0.5;
+        for (let i = 1; i < tr.pointsMm.length; i++) {
+          const [ax, ay] = tr.pointsMm[i - 1];
+          const [bx, by] = tr.pointsMm[i];
+          const segLen = Math.hypot(bx - ax, by - ay);
+          if (segLen < 1e-4) continue;
+
+          if (enforceBoard) {
+            const bMinX = args.boardBoundsNm.minXNm / 1e6 + edgeMm;
+            const bMaxX = args.boardBoundsNm.maxXNm / 1e6 - edgeMm;
+            const bMinY = args.boardBoundsNm.minYNm / 1e6 + edgeMm;
+            const bMaxY = args.boardBoundsNm.maxYNm / 1e6 - edgeMm;
+            let inside =
+              Math.min(ax, bx) - hw >= bMinX &&
+              Math.max(ax, bx) + hw <= bMaxX &&
+              Math.min(ay, by) - hw >= bMinY &&
+              Math.max(ay, by) + hw <= bMaxY;
+            if (inside && effectiveBoardPolyNm && effectiveBoardPolyNm.length >= 3) {
+              const segObb: ObbMm = {
+                cx: (ax + bx) * 0.5,
+                cy: (ay + by) * 0.5,
+                halfW: segLen * 0.5 + hw,
+                halfH: Math.max(0.02, hw),
+                angleDeg: (Math.atan2(by - ay, bx - ax) * 180) / Math.PI,
+              };
+              inside = convexPolyInsideBoardPolygonNm(
+                obbCornersNm(segObb, edgeNm),
+                effectiveBoardPolyNm,
+                args.boardHolesNm ?? [],
+              );
+            }
+            if (!inside) {
+              rejectReason = `块内导线越出板框或侵入安装孔/挖槽 (${net} @ ${ax.toFixed(1)},${ay.toFixed(1)}->${bx.toFixed(1)},${by.toFixed(1)})`;
+              break outerTracks;
+            }
+          }
+
+          // Check against ALL foreign pads, foreign live copper & mechanical holes across the board
+          for (const f of features) {
+            if ((f.kind === 'pad' || f.kind === 'copper') && f.net === net) continue;
+            if (!copperLayersOverlap(tr.layer, f.layer)) continue;
+            const effClear = Math.max(netClearMm, f.net ? netClearanceOf(f.net) : baseClearanceMm);
+            const minPadDist = hw + effClear - 0.005;
+            if (
+              Math.max(ax, bx) + minPadDist < f.aabb.minX ||
+              Math.min(ax, bx) - minPadDist > f.aabb.maxX ||
+              Math.max(ay, by) + minPadDist < f.aabb.minY ||
+              Math.min(ay, by) - minPadDist > f.aabb.maxY
+            ) {
+              continue;
+            }
+            const d = distSegToObbMm(ax, ay, bx, by, f.obb);
+            if (d < minPadDist) {
+              rejectReason =
+                f.kind === 'hole'
+                  ? `块内导线 (${net}) 与器件 ${f.ref} 定位孔/挖槽间距不足 (${d.toFixed(2)}mm)`
+                  : `块内导线 (${net}) 与异网${f.kind === 'copper' ? '铜皮' : '焊盘'} ${f.ref}${f.pin ? `.${f.pin}` : ''} (${f.net || 'NC'}) 间距不足 (${d.toFixed(2)}mm)`;
+              break outerTracks;
+            }
+          }
+
+          // Check against already-accepted foreign-net tracks & vias from other blocks
+          for (const other of acceptedSegs) {
+            if (other.net === net) continue;
+            if (!copperLayersOverlap(tr.layer, other.layer)) continue;
+            const effClear = Math.max(netClearMm, other.net ? netClearanceOf(other.net) : baseClearanceMm);
+            const reqDist = hw + other.widthMm * 0.5 + effClear - 0.005;
+            if (
+              Math.max(ax, bx) + reqDist < other.minX ||
+              Math.min(ax, bx) - reqDist > other.maxX ||
+              Math.max(ay, by) + reqDist < other.minY ||
+              Math.min(ay, by) - reqDist > other.maxY
+            ) {
+              continue;
+            }
+            const d = distSegToSegMm(ax, ay, bx, by, other.ax, other.ay, other.bx, other.by);
+            if (d < reqDist) {
+              rejectReason = `块内导线 (${net}) 与块 ${other.blockId} 异网导线 (${other.net}) 间距不足 (${d.toFixed(2)}mm)`;
+              break outerTracks;
+            }
+          }
+          for (const ov of acceptedVias) {
+            if (ov.net === net) continue;
+            const effClear = Math.max(netClearMm, ov.net ? netClearanceOf(ov.net) : baseClearanceMm);
+            const reqDist = hw + ov.diameterMm * 0.5 + effClear - 0.005;
+            const d = distPointToSegMm(ov.xMm, ov.yMm, ax, ay, bx, by);
+            if (d < reqDist) {
+              rejectReason = `块内导线 (${net}) 与块 ${ov.blockId} 异网过孔 (${ov.net}) 间距不足 (${d.toFixed(2)}mm)`;
+              break outerTracks;
+            }
+          }
+
+          candSegs.push({
+            blockId: pb.blockId,
+            net,
+            layer: tr.layer,
+            widthMm: tr.widthMm,
+            ax,
+            ay,
+            bx,
+            by,
+            minX: Math.min(ax, bx),
+            minY: Math.min(ay, by),
+            maxX: Math.max(ax, bx),
+            maxY: Math.max(ay, by),
+          });
+        }
+      }
+
+      // 2. Validate every via in this (blockId, net) bundle
+      if (!rejectReason) {
+        for (const v of netVias) {
+          const vr = v.diameterMm * 0.5;
+          if (enforceBoard) {
+            const bMinX = args.boardBoundsNm.minXNm / 1e6 + edgeMm;
+            const bMaxX = args.boardBoundsNm.maxXNm / 1e6 - edgeMm;
+            const bMinY = args.boardBoundsNm.minYNm / 1e6 + edgeMm;
+            const bMaxY = args.boardBoundsNm.maxYNm / 1e6 - edgeMm;
+            let inside =
+              v.xMm - vr >= bMinX &&
+              v.xMm + vr <= bMaxX &&
+              v.yMm - vr >= bMinY &&
+              v.yMm + vr <= bMaxY;
+            if (inside && effectiveBoardPolyNm && effectiveBoardPolyNm.length >= 3) {
+              const viaBox: BoundsNm = {
+                minXNm: Math.round((v.xMm - vr) * 1e6),
+                minYNm: Math.round((v.yMm - vr) * 1e6),
+                maxXNm: Math.round((v.xMm + vr) * 1e6),
+                maxYNm: Math.round((v.yMm + vr) * 1e6),
+              };
+              inside = boxInsideBoardPolygonNm(
+                viaBox,
+                effectiveBoardPolyNm,
+                args.boardHolesNm ?? [],
+                edgeNm,
+              );
+            }
+            if (!inside) {
+              rejectReason = `块内过孔 (${net} @ ${v.xMm.toFixed(1)},${v.yMm.toFixed(1)}) 越出板框或侵入安装孔`;
+              break;
+            }
+          }
+
+          const viaInPadReq = Math.max(v.holeMm * 0.5, vr - 0.02);
+          for (const f of features) {
+            // Same-net non-pad live copper (`kind === 'copper'`) is allowed to touch a same-net via!
+            if (f.kind === 'copper' && f.net === net) continue;
+            const effClear = Math.max(netClearMm, f.net ? netClearanceOf(f.net) : baseClearanceMm);
+            const padMargin = f.kind === 'pad' && f.net === net ? viaInPadReq : vr + effClear - 0.005;
+            if (
+              v.xMm + padMargin < f.aabb.minX ||
+              v.xMm - padMargin > f.aabb.maxX ||
+              v.yMm + padMargin < f.aabb.minY ||
+              v.yMm - padMargin > f.aabb.maxY
+            ) {
+              continue;
+            }
+            const d = distPointToObbMm(v.xMm, v.yMm, f.obb);
+            if (d < padMargin) {
+              rejectReason =
+                f.kind === 'pad' && f.net === net
+                  ? `禁止盘中孔（Via-in-Pad）：块内过孔 (${net}) 落入 ${f.ref}.${f.pin ?? ''} 焊盘`
+                  : `块内过孔 (${net}) 与异网${f.kind === 'hole' ? '孔洞' : f.kind === 'copper' ? '铜皮' : '焊盘'} ${f.ref} 间距不足 (${d.toFixed(2)}mm)`;
+              break;
+            }
+          }
+          if (rejectReason) break;
+
+          for (const other of acceptedSegs) {
+            if (other.net === net) continue;
+            const effClear = Math.max(netClearMm, other.net ? netClearanceOf(other.net) : baseClearanceMm);
+            const reqDist = vr + other.widthMm * 0.5 + effClear - 0.005;
+            const d = distPointToSegMm(v.xMm, v.yMm, other.ax, other.ay, other.bx, other.by);
+            if (d < reqDist) {
+              rejectReason = `块内过孔 (${net}) 与块 ${other.blockId} 异网导线 (${other.net}) 间距不足 (${d.toFixed(2)}mm)`;
+              break;
+            }
+          }
+          if (rejectReason) break;
+
+          let exactDuplicateSameNetVia = false;
+          for (const ov of acceptedVias) {
+            const d = Math.hypot(v.xMm - ov.xMm, v.yMm - ov.yMm);
+            if (ov.net === net) {
+              if (d <= 0.03) {
+                exactDuplicateSameNetVia = true;
+                continue;
+              }
+              const drillBreakoutReq = (v.holeMm + ov.holeMm) * 0.5 + 0.2;
+              if (d < drillBreakoutReq) {
+                rejectReason = `同网过孔孔壁间距不足（防连孔）：块内过孔 (${net}) 与块 ${ov.blockId} 同网过孔中心距仅 ${d.toFixed(2)}mm`;
+                break;
+              }
+              continue;
+            }
+            const effClear = Math.max(netClearMm, ov.net ? netClearanceOf(ov.net) : baseClearanceMm);
+            const reqDist = vr + ov.diameterMm * 0.5 + effClear - 0.005;
+            if (d < reqDist) {
+              rejectReason = `块内过孔 (${net}) 与块 ${ov.blockId} 异网过孔 (${ov.net}) 间距不足 (${d.toFixed(2)}mm)`;
+              break;
+            }
+          }
+          if (rejectReason) break;
+
+          if (!exactDuplicateSameNetVia) {
+            candVias.push({
+              blockId: pb.blockId,
+              net,
+              xMm: v.xMm,
+              yMm: v.yMm,
+              holeMm: v.holeMm,
+              diameterMm: v.diameterMm,
+            });
+            keptNetVias.push(v);
+          }
+        }
+      }
+
+      if (rejectReason) {
+        droppedNets.push({ blockId: pb.blockId, net, reason: rejectReason });
+      } else if (candSegs.length > 0 || candVias.length > 0) {
+        acceptedSegs.push(...candSegs);
+        acceptedVias.push(...candVias);
+        keptTracks.push(...netTracks);
+        keptVias.push(...keptNetVias);
+        inheritedNets.push({
+          blockId: pb.blockId,
+          net,
+          trackSegments: candSegs.length,
+          vias: candVias.length,
+        });
+        totalTrackSegments += candSegs.length;
+        totalVias += candVias.length;
+      }
+    }
+
+    return {
+      ...pb,
+      localTracksWorld: keptTracks,
+      localViasWorld: keptVias,
+    };
+  });
+
+  return {
+    placedBlocks: filteredBlocks,
+    summary: {
+      enabled: true,
+      inheritedNets,
+      droppedNets,
+      totalTrackSegments,
+      totalVias,
+    },
   };
 }
 

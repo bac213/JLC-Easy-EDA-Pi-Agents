@@ -532,6 +532,7 @@ export function createPcbPatchService(
 
       const script = await readFile(new URL('applyPatch.iife.js', scriptsBase), 'utf8');
       const code = script + '\nreturn await piLayout.applyPatch(eda, __CLI__.args);';
+      const applyTimeoutMs = Math.min(180_000, Math.max(40_000, 40_000 + validation.summary.totalOps * 25));
       const canvasResult = (await cli.callCliCommand(
         'invoke',
         {
@@ -545,9 +546,9 @@ export function createPcbPatchService(
               ? `Pi · ${args.patch.label.slice(0, 48)}`
               : 'Pi · Block-First PcbPatch',
           },
-          timeout: 40000,
+          timeout: applyTimeoutMs,
         },
-        40000,
+        applyTimeoutMs,
       )) as Record<string, unknown>;
 
       const wsKey = normalizeWsKey(args.workspaceDir ?? svcOpts.defaultWorkspaceDir);

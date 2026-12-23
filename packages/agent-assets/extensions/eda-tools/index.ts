@@ -5541,7 +5541,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Boolean({ description: "纯最小位移物理合法化模式（仅消除 OBB 碰撞与越界，绝不施加弹簧拉扯；Macro 先验默认开启，手传 seed_origins_mm 时建议传 true）" }),
         ),
         include_local_copper: Type.Optional(
-          Type.Boolean({ description: "是否一并打包块内已验证局部铜线/过孔，默认 false" }),
+          Type.Boolean({ description: "是否自动继承 Stage 1 沙盒预布好的块内安全铜线/过孔进入 staged_id 补丁（经全板板框/焊盘/禁盘中孔/跨块间距原子校验），默认 true" }),
         ),
         use_macro_prior: Type.Optional(
           Type.Boolean({ description: "是否启用 Macro ONNX 宏观先验与钉死块条件补全，默认 true" }),

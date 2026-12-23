@@ -1231,6 +1231,50 @@ export async function renderMacroPackColorPng(args: {
           drawHaloText(ctx, rc.ref, cxPx, cyPx, 'bold 10px sans-serif', '#334155', 2.5);
         }
       }
+
+      // 4b. Render verified inherited intra-block copper traces & vias inside this block
+      const localTracksWorld = pb.localTracksWorld ?? [];
+      const localViasWorld = pb.localViasWorld ?? [];
+      if (localTracksWorld.length > 0 || localViasWorld.length > 0) {
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        // Bottom layer first, Top layer on top
+        const sortedTracks = [...localTracksWorld].sort(
+          (a, b) => (a.layer === 2 ? 0 : 1) - (b.layer === 2 ? 0 : 1),
+        );
+        for (const tr of sortedTracks) {
+          if (tr.pointsMm.length < 2) continue;
+          const isBot = tr.layer === 2;
+          ctx.strokeStyle = isBot ? '#2563EB' : '#DC2626';
+          ctx.globalAlpha = isBot ? 0.55 : 0.72;
+          ctx.lineWidth = Math.max(1.2, tr.widthMm * scale);
+          ctx.beginPath();
+          tr.pointsMm.forEach(([px, py], idx) => {
+            const x = toPxX(px);
+            const y = toPxY(py);
+            if (idx === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          });
+          ctx.stroke();
+        }
+        for (const v of localViasWorld) {
+          const vx = toPxX(v.xMm);
+          const vy = toPxY(v.yMm);
+          const rOut = Math.max(2.2, (v.diameterMm * scale) / 2);
+          const rHole = Math.max(1.0, (v.holeMm * scale) / 2);
+          ctx.globalAlpha = 0.9;
+          ctx.fillStyle = '#0F172A';
+          ctx.beginPath();
+          ctx.arc(vx, vy, rOut, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.beginPath();
+          ctx.arc(vx, vy, rHole, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
     }
 
     // 5. Bundled inter-block flylines (shared non-GND ports aggregated by block pair)

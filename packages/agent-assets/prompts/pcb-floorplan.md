@@ -33,7 +33,7 @@
 2. **实板框内异形精确咬合搭积木（权重与 Agent 主导，引擎只做最小位移物理合法化）**：
    - 若用户要求把特定接口/机械件钉死在指定位置，先通过 `eda_pcb_block_build({ block_id, pinned_world_pos_mm: { xMm, yMm, rotationDeg? } })` 钉死该块；若你想手工指定全部或部分块的坐标/朝向且不想被弹簧拉扯，直接传 `seed_origins_mm` / `seed_rotations_deg` + `legalize_only: true`；
    - 调用 **`eda_pcb_block_pack`**：引擎以 **`Macro` (`BoardFlow-HG`) 整板先验 + Lock Inpainting** 为主权基准，默认仅做**最小位移 OBB 刚体避碰与板框/挖槽合法化**（绝不擅自替换已精修块的 `activeVariantId`，也绝不用 `compact_flow` 弹簧公式把舒展/对称格局强行拉扁），同时把 `compact_flow` 客观指标列在 `alternatives` 供按需切换，**直接返回高清整板色块 PNG** 与**沙箱暂存单号 `staged_id`**；
-   - 如需切换风格可传 `style: "macro_prior" | "compact_flow"`；单块卡形状时只重塑该块再秒重拼（注意：跨块布线与丝印整理须等摆件落盘到实板后再由 `pcb_review` 调用自研 Rust **`route.rust_3d` / `route.bus_plan`** 与 `silk.auto_designators` 执行——自研路由已内置禁止盘中孔 Via-in-Pad、禁止 Y 型锐角分叉、Steiner T 接与自定义线宽；**不建议使用嘉立创原生 `startAutoRouting`**）。
+   - 如需切换风格可传 `style: "macro_prior" | "compact_flow"`；单块卡形状时只重塑该块再秒重拼（`eda_pcb_block_pack` 默认已开启 **`include_local_copper: true`**，会自动将 Stage 1 沙盒预布线中经全板板框/焊盘/禁盘中孔/跨块间距校验通过的块内铜皮随块位姿直接继承进 `staged_id` 并在色块图上呈现；跨块走廊补线与丝印整理则由 `pcb_review` 在落盘后调自研 Rust **`route.rust_3d` / `route.bus_plan`** 增量完成——自研路由会自动识别已继承块内铜皮、跳过已连通块内网、内置禁盘中孔 Via-in-Pad 与零锐角 Y 叉；**不建议使用嘉立创原生 `startAutoRouting`**）。
 
 【阶段三 · 与用户拍板并移交 `pcb_review` 终审落盘】
 - 直视整板色块图确认 0 碰撞、0 越界、端口朝向与热/模数隔离合理后，向用户展示拼板格局、接口朝向与暂存单号 `staged_id` 进行讨论；用户拍板后调 **`subsession(action="dispatch", role="pcb_review", staged_id="<staged_id>", brief="...")`** 移交终审，并在 `brief` 中明确注明「用户已拍板并授权审单 0 P0 缺陷后直接落盘」（或「仅审单，落盘前仍需向用户 `ask_user` 确认」），避免重复打扰用户；

@@ -413,7 +413,8 @@ function recoverLocalBoxAtPartZeroNm(part: Body, subBox: BoundsNm): BoundsNm {
   if (Math.abs(det) > 0.15) {
     const solvedW = (bw * ac - bh * as) / det;
     const solvedH = (bh * ac - bw * as) / det;
-    if (solvedW > 0.15 * bw && solvedH > 0.15 * bh && solvedW <= bw * 1.01 && solvedH <= bh * 1.01) {
+    const diag = Math.hypot(bw, bh);
+    if (solvedW > 10_000 && solvedH > 10_000 && Math.hypot(solvedW, solvedH) <= diag * 1.01) {
       w0 = solvedW;
       h0 = solvedH;
     }

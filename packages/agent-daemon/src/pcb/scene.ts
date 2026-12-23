@@ -46,6 +46,14 @@ export type Body = PointNm & {
 export const bomLabel = (part: Body) => part.addIntoBom === false ? { dnp: true } : {};
 export type VerifiedDecoupling = { ref: string; targetIc: string; targetPin: string; net: string };
 export type CopperLayerInfo = { id: number; name: string; signal: boolean };
+export type SceneTrack = {
+  id: string;
+  net: string;
+  layer: number;
+  widthNm: number;
+  a: PointNm;
+  b: PointNm;
+};
 export type Scene = {
   // Local preview constraints, never part of the captured editor revision.
   assembly?: {ref:string;edges:number[]}[];
@@ -65,6 +73,8 @@ export type Scene = {
   // Track ink for consent and post-write checks, never for placement or framing.
   silk: { id: string; owner: string; type: string; layer: number; locked: boolean; bounds: BoundsNm }[];
   parts: Body[]; obstacles: { id: string; type: string; net: string; layer: number; bounds: BoundsNm }[];
+  /** Exact free signal-layer copper track segments (when available from `pcb_PrimitiveLine.getAll`). */
+  tracks?: SceneTrack[];
 };
 export function requireState(ok: unknown, why: string): asserts ok {
   if (!ok) throw new Error(why);
@@ -577,6 +587,53 @@ export async function readScene(
   } catch {
     /* optional in older EasyEDA Pro builds or minimal mocks */
   }
+  // Best-effort read of exact free copper track endpoints (for incremental routing & diagonal clearance).
+  // Pure read-only: gracefully omitted if mock or older client lacks `pcb_PrimitiveLine.getAll`.
+  const tracks: SceneTrack[] = [];
+  if (typeof eda.pcb_PrimitiveLine?.getAll === 'function') {
+    const freeCopperLineIds = new Set<string>();
+    for (const o of obstacles) {
+      if (o.type === 'Line' && (o.layer === 1 || o.layer === 2 || (o.layer >= 15 && o.layer <= 44))) {
+        freeCopperLineIds.add(o.id);
+      }
+    }
+    if (freeCopperLineIds.size > 0) {
+      try {
+        const rawAllLines = (await eda.pcb_PrimitiveLine.getAll()) ?? [];
+        for (const ln of rawAllLines) {
+          if (!ln || typeof ln !== 'object') continue;
+          const id = typeof ln.getState_PrimitiveId === 'function' ? String(ln.getState_PrimitiveId.call(ln) ?? '') : '';
+          if (!id || !freeCopperLineIds.has(id)) continue;
+          const sx = typeof ln.getState_StartX === 'function' ? Number(ln.getState_StartX.call(ln)) : NaN;
+          const sy = typeof ln.getState_StartY === 'function' ? Number(ln.getState_StartY.call(ln)) : NaN;
+          const ex = typeof ln.getState_EndX === 'function' ? Number(ln.getState_EndX.call(ln)) : NaN;
+          const ey = typeof ln.getState_EndY === 'function' ? Number(ln.getState_EndY.call(ln)) : NaN;
+          const wMil = typeof ln.getState_LineWidth === 'function' ? Number(ln.getState_LineWidth.call(ln)) : NaN;
+          const row = rows.get(id);
+          if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(ex) || !Number.isFinite(ey)) continue;
+          const net =
+            typeof ln.getState_Net === 'function' && typeof ln.getState_Net.call(ln) === 'string'
+              ? String(ln.getState_Net.call(ln))
+              : (row?.net ?? '');
+          const layer =
+            typeof ln.getState_Layer === 'function' && Number.isFinite(Number(ln.getState_Layer.call(ln)))
+              ? Number(ln.getState_Layer.call(ln))
+              : (row?.layerId ?? 1);
+          const widthNm = Number.isFinite(wMil) && wMil > 0 ? Math.max(50_000, nm(wMil)) : 200_000;
+          tracks.push({
+            id,
+            net: typeof net === 'string' ? net : '',
+            layer,
+            widthNm,
+            a: { xNm: nm(sx), yNm: nm(sy) },
+            b: { xNm: nm(ex), yNm: nm(ey) },
+          });
+        }
+      } catch {
+        /* optional metadata */
+      }
+    }
+  }
   const outlineIdsArr = outlineIdSet.size > 1 ? [...outlineIdSet].sort() : undefined;
   return {
     target,
@@ -593,5 +650,6 @@ export async function readScene(
     parts,
     silk: silk.sort(order),
     obstacles: obstacles.sort(order),
+    ...(tracks.length > 0 ? { tracks: tracks.sort(order) } : {}),
   };
 }

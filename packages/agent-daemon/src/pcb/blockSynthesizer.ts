@@ -975,8 +975,9 @@ export function applyNudgesToModuleBlock(
     variantId: 'v_nudged',
     label: `Nudged (${nudges.length} edits)`,
     poses,
-    localTracks: baseVariant.localTracks,
-    localVias: baseVariant.localVias,
+    // Drop pre-nudge local copper so fresh `runBlockPreviewRoute` re-generates exact traces for the nudged poses
+    localTracks: undefined,
+    localVias: undefined,
     preserveOrigin: true,
     netMeta,
   });
@@ -1051,7 +1052,16 @@ function transformBodyExactForEval(
       const ly = pin.yNm - body.yNm;
       return {
         ...pin,
-        layer: pin.layer === 12 || pin.layer === 3 ? pin.layer : targetLayer,
+        layer:
+          pin.layer === 12 || pin.layer === 3
+            ? pin.layer
+            : flipped
+              ? pin.layer === 2
+                ? 1
+                : 2
+              : pin.layer === 2
+                ? 2
+                : 1,
         xNm: Math.round(txNm + lx * cos - ly * sin),
         yNm: Math.round(tyNm + lx * sin + ly * cos),
         bounds: transformBox(pin.bounds),
@@ -1224,7 +1234,7 @@ export async function runBlockPreviewRoute(
       visited.add(bestV);
       const a = list[bestU].pin;
       const b = list[bestV].pin;
-      const mapLayer = (l: number) => (l === 2 ? 2 : 1);
+      const mapLayer = (l: number) => (l === 12 || l === 3 ? 12 : l === 2 ? 2 : 1);
       connections.push({
         id: `pv_${++connIdx}`,
         net,
@@ -1244,28 +1254,39 @@ export async function runBlockPreviewRoute(
 
   if (connections.length === 0) return undefined;
 
-  const apronNm = 4_000_000;
-  const window = {
+  const makeWindow = (apronNm: number) => ({
     minXNm: Math.round(variant.aabb.minX * 1e6) - apronNm,
     minYNm: Math.round(variant.aabb.minY * 1e6) - apronNm,
     maxXNm: Math.round(variant.aabb.maxX * 1e6) + apronNm,
     maxYNm: Math.round(variant.aabb.maxY * 1e6) + apronNm,
+  });
+  // Route tight inside a 1.2mm apron first so inherited block copper stays compact inside the block silhouette;
+  // only expand to 2.5mm if any intra-block connection could not finish inside the tight window.
+  const runAtApron = (apronNm: number) => {
+    const window = makeWindow(apronNm);
+    return route3DWithRustWorker({
+      gridNm: 50_800,
+      trackWidthNm: Math.max(100_000, minWidthNm),
+      clearanceNm: Math.max(100_000, minClearNm),
+      viaHoleNm: 250_000,
+      viaDiameterNm: 450_000,
+      allowVias: opts.allowVias !== false,
+      layers: [1, 2],
+      window,
+      usable: window,
+      obstacles,
+      existingLines: [],
+      pads,
+      connections,
+    }).catch(() => null);
   };
-  const rustRes = await route3DWithRustWorker({
-    gridNm: 50_800,
-    trackWidthNm: Math.max(100_000, minWidthNm),
-    clearanceNm: Math.max(100_000, minClearNm),
-    viaHoleNm: 250_000,
-    viaDiameterNm: 450_000,
-    allowVias: opts.allowVias !== false,
-    layers: [1, 2],
-    window,
-    usable: window,
-    obstacles,
-    existingLines: [],
-    pads,
-    connections,
-  }).catch(() => null);
+  let rustRes = await runAtApron(1_200_000);
+  if (rustRes && rustRes.unresolved.length > 0) {
+    const wider = await runAtApron(2_500_000);
+    if (wider && wider.unresolved.length < rustRes.unresolved.length) {
+      rustRes = wider;
+    }
+  }
 
   if (!rustRes) return undefined;
 
@@ -1406,8 +1427,8 @@ export async function scoreAndAutoPolishModuleBlock(
           variantId: curVariant.variantId,
           label: curVariant.label,
           poses: candidatePoses,
-          localTracks: curVariant.localTracks,
-          localVias: curVariant.localVias,
+          localTracks: undefined,
+          localVias: undefined,
           preserveOrigin: true,
           explicitPorts: curVariant.ports,
           netMeta: opts.netMeta,

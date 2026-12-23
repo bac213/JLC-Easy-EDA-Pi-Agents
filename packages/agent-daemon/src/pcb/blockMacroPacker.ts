@@ -11,7 +11,8 @@
  *   4. Edge preferences (`N/S/E/W`), thermal & analog/digital domain separation, and zero-drift pins.
  * - Compiles the winning assembly into ONE unified `PcbPatch` ready for atomic commit.
  */
-import type { PcbBrief } from '@eda-pi/protocol';
+import type { PcbBrief, PcbConstraints } from '@eda-pi/protocol';
+import { resolveNetRoutingRule } from './localStageService.js';
 import { runMacroFloorplanAdvisorDetailed } from './macroFloorplanAdvisor.js';
 import type { BoundsNm } from './padBounds.js';
 import {
@@ -19,6 +20,7 @@ import {
   compilePlacedBlocksToPcbPatch,
   computeAabbMm,
   computeNonRectPairOverlapMtv,
+  filterSafeInheritedCopper,
   renderNonRectBlocksAscii,
   rotateSideCcw,
   transformBlockVariant,
@@ -26,6 +28,7 @@ import {
   type BlockRectMm,
   type BlockRotationDeg,
   type CardinalSide,
+  type InheritedCopperSummary,
   type ModuleBlock,
   type ModuleBlockVariant,
   type PlacedModuleBlock,
@@ -59,7 +62,7 @@ export interface BlockMacroPackOptions {
    * zero spring crushing or unsolicited rotation scrambling.
    */
   legalizeOnly?: boolean;
-  /** Include verified internal local tracks/vias in the compiled `PcbPatch` (default false). */
+  /** Include verified internal local tracks/vias in the compiled `PcbPatch` (default true). */
   includeLocalCopper?: boolean;
   /** Optional board size override in mm when packing BEFORE drawing the final outline. */
   virtualBoardMm?: { width: number; height: number; originX?: number; originY?: number };
@@ -75,6 +78,8 @@ export interface BlockMacroPackOptions {
   style?: 'auto' | 'macro_prior' | 'compact_flow';
   /** Optional project brief for `Macro` semantic context. */
   brief?: PcbBrief | null;
+  /** Optional `pcb-constraints.yaml` rules (per-net clearances for inherited copper filter). */
+  constraints?: PcbConstraints | null;
   /** Additional locked refs from `pcb-constraints.yaml` passed into Macro Lock Inpainting. */
   lockedRefs?: ReadonlyArray<string>;
 }
@@ -115,6 +120,7 @@ export interface BlockMacroPackResult {
   asciiMap: string;
   legend: Array<{ symbol: string; blockId: string; rot: number; fillRatio: number; aabbMm: string }>;
   patch: PcbPatch;
+  inheritedCopper?: InheritedCopperSummary;
   warnings: string[];
   macroPrior?: MacroPriorSummary;
   boardInfo?: {
@@ -1035,21 +1041,75 @@ export function packNonRectModuleBlocks(
         }
       : undefined;
 
+  const includeLocalCopper = opts.includeLocalCopper !== false;
+  let effectivePlaced = finalPlaced;
+  let inheritedCopper: InheritedCopperSummary | undefined;
+  if (includeLocalCopper) {
+    const hasAnyLocalCopper = finalPlaced.some(
+      (pb) => pb.localTracksWorld.length > 0 || pb.localViasWorld.length > 0,
+    );
+    if (hasAnyLocalCopper) {
+      const filtered = filterSafeInheritedCopper({
+        scene,
+        placedBlocks: finalPlaced,
+        boardBoundsNm: board.boardBoundsNm,
+        boardPolygonNm: board.boardPolygonNm,
+        boardHolesNm: board.boardHolesNm,
+        edgeClearanceMm,
+        resolveNetClearanceMm: opts.constraints
+          ? (net) =>
+              resolveNetRoutingRule(net, {
+                constraints: opts.constraints,
+                defaultClearanceMm: 0.135,
+              }).clearanceMm
+          : undefined,
+        enforceBoardContainment: !opts.virtualBoardMm,
+      });
+      effectivePlaced = filtered.placedBlocks;
+      inheritedCopper = filtered.summary;
+      for (const drop of filtered.summary.droppedNets) {
+        warnings.push(
+          `块 ${drop.blockId} 网络 ${drop.net} 块内预布线因全板避让校验未通过已自动降级为 Stage 3 补线：${drop.reason}`,
+        );
+      }
+    } else {
+      inheritedCopper = {
+        enabled: true,
+        inheritedNets: [],
+        droppedNets: [],
+        totalTrackSegments: 0,
+        totalVias: 0,
+      };
+    }
+  } else {
+    inheritedCopper = {
+      enabled: false,
+      inheritedNets: [],
+      droppedNets: [],
+      totalTrackSegments: 0,
+      totalVias: 0,
+    };
+  }
+
   const { ascii, legend } = renderNonRectBlocksAscii({
     boardBoundsNm: board.boardBoundsNm,
     boardPolygonNm: board.boardPolygonNm,
     boardHolesNm: board.boardHolesNm,
-    placedBlocks: finalPlaced,
+    placedBlocks: effectivePlaced,
   });
 
-  const patch = compilePlacedBlocksToPcbPatch(finalPlaced, {
-    label: `block-pack-${finalPlaced.length}`,
-    includeLocalCopper: opts.includeLocalCopper === true,
+  const patch = compilePlacedBlocksToPcbPatch(effectivePlaced, {
+    label: `block-pack-${effectivePlaced.length}`,
+    includeLocalCopper,
   });
+  const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
+  if (sceneHasPours && ((patch.addTracks?.length ?? 0) > 0 || (patch.addVias?.length ?? 0) > 0)) {
+    patch.rebuildCopper = true;
+  }
 
   return {
     ok: evalRes.interBlockCollisions === 0 && evalRes.boardViolations === 0,
-    placedBlocks: finalPlaced,
+    placedBlocks: effectivePlaced,
     metrics: {
       interBlockCollisions: evalRes.interBlockCollisions,
       boardViolations: evalRes.boardViolations,
@@ -1065,6 +1125,7 @@ export function packNonRectModuleBlocks(
     asciiMap: ascii,
     legend,
     patch,
+    inheritedCopper,
     warnings,
     boardInfo: {
       boardBoundsNm: board.boardBoundsNm,

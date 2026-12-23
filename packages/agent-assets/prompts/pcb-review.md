@@ -12,7 +12,7 @@
 3. **原子落盘到实际 PCB（防重复询问）**：
    - 沙箱审单通过（0 P0 缺陷且 `ready_to_land === true`）后：若主会话派发 `brief` 已明确转达用户「审单通过后直接落盘」授权，直接调用 **`eda_pcb_patch(action="apply", staged_id=...)`** 原子写入实际 PCB 并记录返回的 `checkpointId`（别名 `checkpoint_id`）；否则先向用户简洁汇报核验结果（覆盖器件数、原理图一致性、`Micro-Judge` 结论与色块图要点）并调 `ask_user` 确认后再落盘；
    - 若落盘后需要撤回，随时调 `eda_pcb_patch(action="undo", checkpoint_id=...)`（LIFO 无损回滚）；
-   - **摆件落盘后的真布线（一律用自研路由，不建议用嘉立创原生 `startAutoRouting`）**：调用自研 Rust **`eda_pcb_tool_run(mode="tool", tool_id="route.rust_3d"|"route.bus_plan"|"route.tune_*"|"pour.gnd_plane"|"silk.auto_designators", params=..., apply=true)`**（已硬性禁止盘中孔 Via-in-Pad 与 Y 型锐角分叉，自动遵循 `pcb-constraints.yaml` 线宽规则与 Steiner T 接）；**不建议使用嘉立创原生 `startAutoRouting`**（易产生盘中孔与 Y 型锐角）；
+   - **摆件与块内铜皮落盘后的跨块增量布线（一律用自研路由，不建议用嘉立创原生 `startAutoRouting`）**：`staged_id` 已自动携带经全板安全校验的 Stage 1 继承块内铜皮（随 `apply` 一次性落盘），随后调用自研 Rust **`eda_pcb_tool_run(mode="tool", tool_id="route.rust_3d"|"route.bus_plan"|"route.tune_*"|"pour.gnd_plane"|"silk.auto_designators", params=..., apply=true)`**——`route.rust_3d` 默认开启增量模式（`incremental: true`），自动识别已继承的块内铜皮与过孔、跳过已连通块内网、仅补跨块未连走廊（且已硬性禁止盘中孔 Via-in-Pad 与 Y 型锐角分叉，自动遵循 `pcb-constraints.yaml` 线宽规则与 Steiner T 接）；**不建议使用嘉立创原生 `startAutoRouting`**（易产生盘中孔与 Y 型锐角）；
    - **全量开放 CLI 快速微调**：验收与修 DRC 期间若需微调个别走线/过孔/丝印/器件/铺铜或复用库 5 里的 CLI JS 微调脚本，可直接调用 **`eda_pcb_tool_run(mode="cli_script"|"tool"|"cli_doc", ...)`**，跑通的高频微调脚本也可用 `eda_pcb_tool_save(kind="cli_script")` 沉淀入库 5 RAG 复用（绝不触碰人工锁、严禁在贴片焊盘上打盘中孔 Via-in-Pad）。
 4. **实板官方详查验收 + 3 次熔断 + 经验库进化**：
    - **所有摆件与布线/铺铜/丝印全部落盘完成后**，必须实跑最终签收：
