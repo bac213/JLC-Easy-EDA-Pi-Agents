@@ -652,6 +652,8 @@ enum ActiveFrame {
         max_candidates_per_part: usize,
         max_total_checks: usize,
         usable: Option<BoundsNm>,
+        outer_polygon: Vec<PointNm>,
+        holes: Vec<Vec<PointNm>>,
         obstacles: Vec<FixedObstacleV2>,
         parts: Vec<PartV2>,
         parse_err: Option<String>,
@@ -694,8 +696,12 @@ enum ActiveFrame {
 }
 
 fn main() {
-    // Accept `--serve` explicitly for persistent worker invocations (same streaming loop).
+    // Accept `--version` (prints SemVer build version and exits) or `--serve` (persistent worker).
     for arg in std::env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("eda-core-cli {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         if arg != "--serve" {
             eprintln!("eda-core-cli: unknown argument: {arg}");
             std::process::exit(2);
@@ -731,6 +737,11 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
         if matches!(frame, ActiveFrame::None) {
             if trimmed == "PING" {
                 let _ = writeln!(out, "PONG\nEND");
+                let _ = out.flush();
+                continue;
+            }
+            if trimmed == "VERSION" {
+                let _ = writeln!(out, "VERSION {}\nEND", env!("CARGO_PKG_VERSION"));
                 let _ = out.flush();
                 continue;
             }
@@ -1464,6 +1475,8 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     max_candidates_per_part,
                     max_total_checks,
                     usable,
+                    outer_polygon,
+                    holes,
                     obstacles,
                     parts,
                     parse_err,
@@ -1473,8 +1486,8 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     } else if let Some(u) = usable {
                         let req = LegalizeRequest {
                             board: BoardV2 {
-                                outer_polygon: Vec::new(),
-                                holes: Vec::new(),
+                                outer_polygon,
+                                holes,
                                 usable_rect: u,
                                 edge_clearance_nm,
                                 part_clearance_nm,
@@ -2256,8 +2269,8 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                 let mut parse_err = None;
                 let parsed = (|| -> Result<(i64, i64, i64, i64, i64, i64, i64, i64, usize, usize), String> {
                     Ok((
-                        parse_i64(it.next(), "edge_clearance_nm")?,
-                        parse_i64(it.next(), "part_clearance_nm")?,
+                        parse_i64(it.next(), "edge_clearance_nm")?.max(0),
+                        parse_i64(it.next(), "part_clearance_nm")?.max(0),
                         parse_i64(it.next(), "grid_nm")?,
                         parse_i64(it.next(), "grid_ox_nm")?,
                         parse_i64(it.next(), "grid_oy_nm")?,
@@ -2300,6 +2313,8 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     max_candidates_per_part,
                     max_total_checks,
                     usable: None,
+                    outer_polygon: Vec::new(),
+                    holes: Vec::new(),
                     obstacles: Vec::new(),
                     parts: Vec::new(),
                     parse_err,
@@ -2516,6 +2531,18 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                                         max_y_nm: parse_i64(Some(cols[16]), "conn.tb_maxy")?,
                                     },
                                     priority: parse_i32(Some(cols[17]), "conn.priority")?,
+                                    width_nm: if cols.len() >= 19 && !cols[18].trim().is_empty() {
+                                        let w = parse_i64(Some(cols[18]), "conn.width_nm")?;
+                                        if w > 0 { Some(w) } else { None }
+                                    } else {
+                                        None
+                                    },
+                                    clearance_nm: if cols.len() >= 20 && !cols[19].trim().is_empty() {
+                                        let c = parse_i64(Some(cols[19]), "conn.clearance_nm")?;
+                                        if c >= 0 { Some(c) } else { None }
+                                    } else {
+                                        None
+                                    },
                                 })
                             })();
                             match parsed {
@@ -3125,6 +3152,8 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
             }
             ActiveFrame::Legalize {
                 usable,
+                outer_polygon,
+                holes,
                 obstacles,
                 parts,
                 parse_err,
@@ -3137,6 +3166,53 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     match parse_box(trimmed[7..].split_whitespace(), "USABLE") {
                         Ok(b) => *usable = Some(b),
                         Err(e) => *parse_err = Some(e),
+                    }
+                } else if trimmed.starts_with("BPOLY\t") || trimmed.starts_with("BHOLE\t") {
+                    const MAX_POLY_VERTS: usize = 2048;
+                    const MAX_POLY_HOLES: usize = 128;
+                    const MAX_ABS_COORD_NM: i64 = 1_000_000_000_000_000;
+                    let is_hole = trimmed.starts_with("BHOLE\t");
+                    let cols: Vec<&str> = trimmed.split('\t').skip(1).collect();
+                    if cols.len() < 6 || cols.len() % 2 != 0 {
+                        *parse_err = Some("BPOLY/BHOLE requires >= 3 coordinate pairs".to_string());
+                    } else if cols.len() / 2 > MAX_POLY_VERTS {
+                        *parse_err = Some(format!(
+                            "BPOLY/BHOLE vertex count {} exceeds limit {}",
+                            cols.len() / 2,
+                            MAX_POLY_VERTS
+                        ));
+                    } else if !is_hole && !outer_polygon.is_empty() {
+                        *parse_err = Some("duplicate BPOLY directive in LEGALIZE frame".to_string());
+                    } else if is_hole && holes.len() >= MAX_POLY_HOLES {
+                        *parse_err = Some(format!("BHOLE count exceeds limit {}", MAX_POLY_HOLES));
+                    } else {
+                        let mut pts: Vec<PointNm> = Vec::with_capacity(cols.len() / 2);
+                        let mut bad = None;
+                        for pair in cols.chunks(2) {
+                            match (parse_i64(Some(pair[0]), "poly.x"), parse_i64(Some(pair[1]), "poly.y")) {
+                                (Ok(x_nm), Ok(y_nm)) => {
+                                    if x_nm.abs() > MAX_ABS_COORD_NM || y_nm.abs() > MAX_ABS_COORD_NM {
+                                        bad = Some(format!(
+                                            "BPOLY/BHOLE coordinate ({}, {}) exceeds safe range",
+                                            x_nm, y_nm
+                                        ));
+                                        break;
+                                    }
+                                    pts.push(PointNm { x_nm, y_nm });
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    bad = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = bad {
+                            *parse_err = Some(e);
+                        } else if is_hole {
+                            holes.push(pts);
+                        } else {
+                            *outer_polygon = pts;
+                        }
                     }
                 } else if trimmed.starts_with("LOBS\t") {
                     let cols: Vec<&str> = trimmed.split('\t').collect();

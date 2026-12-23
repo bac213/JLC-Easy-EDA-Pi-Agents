@@ -4,7 +4,7 @@
 use super::{MaterializedTrack, MaterializedVia, Route3DRequest, RouteHint3D, VoxelGrid3D};
 use crate::{proper_cross, segment_intersects_box, voxel3d::point_segment_strictly_within_dist_sq};
 use crate::{BoundsNm, PointNm};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn close(a: PointNm, b: PointNm, c: PointNm, d: PointNm, spacing: i64) -> bool {
     let r_sq = (spacing.max(0) as u128) * (spacing.max(0) as u128);
@@ -18,6 +18,8 @@ struct Clearance<'a> {
     req: &'a Route3DRequest,
     layer: i32,
     net: &'a str,
+    width_nm: i64,
+    clearance_nm: i64,
     tracks: &'a [MaterializedTrack],
     vias: &'a [MaterializedVia],
 }
@@ -25,7 +27,7 @@ struct Clearance<'a> {
 impl Clearance<'_> {
     fn clear(&self, a: PointNm, b: PointNm) -> bool {
         let r = self.req;
-        let radius = (r.track_width_nm + 1) / 2 + r.clearance_nm;
+        let radius = (self.width_nm + 1) / 2 + self.clearance_nm;
         let relevant = |l| l == self.layer || l == 0 || l == 12;
         let hits = |layer, net: &str, rect: BoundsNm| {
             relevant(layer)
@@ -57,7 +59,7 @@ impl Clearance<'_> {
             && !self.tracks.iter().any(|t| {
                 t.layer == self.layer
                     && t.net != self.net
-                    && close(a, b, t.a, t.b, r.track_width_nm + r.clearance_nm)
+                    && close(a, b, t.a, t.b, radius + (t.width_nm + 1) / 2)
             })
             && !self.vias.iter().any(|v| {
                 let p = PointNm {
@@ -129,7 +131,89 @@ fn end_cost(p: PointNm, q: PointNm, adjacent: Option<&PointNm>, pad: Option<Boun
     }
 }
 
-fn score(points: &[PointNm], grid: &VoxelGrid3D, z: usize, net: u16, ends: Ends) -> i64 {
+/// True if any consecutive segment pair in `pts` forms an acute (< 90°) bend (acid trap).
+fn has_internal_acute_bend(pts: &[PointNm]) -> bool {
+    for w in pts.windows(3) {
+        let v1x = i128::from(w[1].x_nm - w[0].x_nm);
+        let v1y = i128::from(w[1].y_nm - w[0].y_nm);
+        let v2x = i128::from(w[2].x_nm - w[1].x_nm);
+        let v2y = i128::from(w[2].y_nm - w[1].y_nm);
+        if v1x * v2x + v1y * v2y < 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Outward direction vectors `(dx, dy)` of all other same-net, same-layer segments meeting `pt`.
+fn other_incident_dirs(
+    tracks: &[MaterializedTrack],
+    skip_start: usize,
+    skip_end: usize,
+    net: &str,
+    layer: i32,
+    pt: PointNm,
+) -> Vec<(i128, i128)> {
+    let mut out = Vec::new();
+    for (idx, t) in tracks.iter().enumerate() {
+        if idx >= skip_start && idx < skip_end {
+            continue;
+        }
+        if t.layer != layer || t.net != net {
+            continue;
+        }
+        if t.a == pt && t.b != pt {
+            out.push((i128::from(t.b.x_nm - pt.x_nm), i128::from(t.b.y_nm - pt.y_nm)));
+        } else if t.b == pt && t.a != pt {
+            out.push((i128::from(t.a.x_nm - pt.x_nm), i128::from(t.a.y_nm - pt.y_nm)));
+        }
+    }
+    out
+}
+
+/// True if an outward ray `ray` from a junction vertex forms an acute (< 90°) Y-fork
+/// with any other incident same-net segment ray `o` (`ray · o > 0`).
+#[inline]
+fn has_acute_junction_ray(ray: (i128, i128), others: &[(i128, i128)]) -> bool {
+    others.iter().any(|&(ox, oy)| ray.0 * ox + ray.1 * oy > 0)
+}
+
+fn has_junction_or_bend_acute(
+    pts: &[PointNm],
+    start_others: &[(i128, i128)],
+    end_others: &[(i128, i128)],
+) -> bool {
+    if pts.len() < 2 {
+        return false;
+    }
+    if has_internal_acute_bend(pts) {
+        return true;
+    }
+    let s_ray = (i128::from(pts[1].x_nm - pts[0].x_nm), i128::from(pts[1].y_nm - pts[0].y_nm));
+    if !start_others.is_empty() && has_acute_junction_ray(s_ray, start_others) {
+        return true;
+    }
+    let n = pts.len();
+    let e_ray = (
+        i128::from(pts[n - 2].x_nm - pts[n - 1].x_nm),
+        i128::from(pts[n - 2].y_nm - pts[n - 1].y_nm),
+    );
+    if !end_others.is_empty() && has_acute_junction_ray(e_ray, end_others) {
+        return true;
+    }
+    false
+}
+
+fn score(
+    points: &[PointNm],
+    grid: &VoxelGrid3D,
+    z: usize,
+    net: u16,
+    ends: Ends,
+    has_t_end: bool,
+    start_others: &[(i128, i128)],
+    end_others: &[(i128, i128)],
+) -> i64 {
     let n = points.len();
     let mut cost = end_cost(points[0], points[1], points.get(2), ends[0])
         + end_cost(
@@ -138,6 +222,10 @@ fn score(points: &[PointNm], grid: &VoxelGrid3D, z: usize, net: u16, ends: Ends)
             points.iter().rev().nth(2),
             ends[1],
         );
+    if has_junction_or_bend_acute(points, start_others, end_others) {
+        cost += 100_000;
+    }
+    let ortho_turn_pen = if has_t_end { 20 } else { 32 };
     let mut prev = None;
     for w in points.windows(2) {
         let dx = w[1].x_nm - w[0].x_nm;
@@ -145,7 +233,7 @@ fn score(points: &[PointNm], grid: &VoxelGrid3D, z: usize, net: u16, ends: Ends)
         let diagonal = dx != 0 && dy != 0;
         let len = dx.abs().max(dy.abs());
         if let Some((px, py)) = prev {
-            cost += if px * dx + py * dy > 0 { 8 } else { 40 };
+            cost += if px * dx + py * dy > 0 { 8 } else { ortho_turn_pen };
         }
         prev = Some((dx.signum(), dy.signum()));
         cost += len * if diagonal { 14 } else { 10 } / grid.grid_nm;
@@ -159,7 +247,7 @@ fn score(points: &[PointNm], grid: &VoxelGrid3D, z: usize, net: u16, ends: Ends)
 
 // Express the displacement as axis / diagonal / axis. Try several
 // positions for the diagonal to respect the space at each pad exit.
-fn shortcuts(a: PointNm, b: PointNm, ends: Ends, mut visit: impl FnMut(&[PointNm])) {
+fn shortcuts(a: PointNm, b: PointNm, ends: Ends, allow_ortho_l: bool, mut visit: impl FnMut(&[PointNm])) {
     let dx = b.x_nm - a.x_nm;
     let dy = b.y_nm - a.y_nm;
     let x = dx.abs();
@@ -203,7 +291,11 @@ fn shortcuts(a: PointNm, b: PointNm, ends: Ends, mut visit: impl FnMut(&[PointNm
             (y - lead).min(x - tail)
         };
         let max_cut = x.min(y);
-        for diag in [cut, max_cut, max_cut / 2, max_cut / 4, 3 * max_cut / 4] {
+        if allow_ortho_l || ends[0].is_none() || ends[1].is_none() {
+            // Allow pure orthogonal L-turn / T-branch stub when anchoring to a Steiner trunk, junction, or via
+            visit(&[a, corner, b]);
+        }
+        for diag in [cut, max_cut, max_cut / 2, max_cut / 4, 3 * max_cut / 4, 400_000] {
             if diag <= 0 || diag > max_cut {
                 continue;
             }
@@ -243,17 +335,21 @@ pub(super) fn polish(
     req: &Route3DRequest,
     grid: &VoxelGrid3D,
     ids: &HashMap<String, u16>,
+    pinned_junctions: &HashSet<(u16, i32, PointNm)>,
     tracks: &mut Vec<MaterializedTrack>,
     vias: &[MaterializedVia],
 ) {
     let mut start = 0;
     while start < tracks.len() {
         let first = &tracks[start];
+        let first_net_id = ids[&first.net];
         let mut end = start + 1;
         while end < tracks.len()
             && tracks[end].conn_id == first.conn_id
             && tracks[end].layer == first.layer
+            && tracks[end].width_nm == first.width_nm
             && tracks[end].a == tracks[end - 1].b
+            && !pinned_junctions.contains(&(first_net_id, first.layer, tracks[end].a))
         {
             end += 1;
         }
@@ -266,26 +362,35 @@ pub(super) fn polish(
             start = end;
             continue;
         }
-        let check = Clearance {
-            req,
-            layer: first.layer,
-            net: &first.net,
-            tracks,
-            vias,
-        };
-        let z = grid.layer_index(first.layer).unwrap();
-        let net = ids[&first.net];
-        let mut pts = vec![first.a];
-        pts.extend(tracks[start..end].iter().map(|t| t.b));
         let Some(conn) = req.connections.iter().find(|c| c.id == first.conn_id) else {
             start = end;
             continue;
         };
+        let check = Clearance {
+            req,
+            layer: first.layer,
+            net: &first.net,
+            width_nm: first.width_nm,
+            clearance_nm: conn.effective_clearance_nm(req.clearance_nm),
+            tracks,
+            vias,
+        };
+        let z = grid.layer_index(first.layer).unwrap();
+        let net = first_net_id;
+        let mut pts = vec![first.a];
+        pts.extend(tracks[start..end].iter().map(|t| t.b));
+        let start_pinned = pinned_junctions.contains(&(net, first.layer, pts[0]));
+        let end_pinned = pinned_junctions.contains(&(net, first.layer, *pts.last().unwrap()));
         let ends = [
-            (pts[0] == conn.from_pt).then_some(conn.from_bounds),
-            (pts.last() == Some(&conn.to_pt)).then_some(conn.to_bounds),
+            (!start_pinned && pts[0] == conn.from_pt).then_some(conn.from_bounds),
+            (!end_pinned && pts.last() == Some(&conn.to_pt)).then_some(conn.to_bounds),
         ];
-        let mut best = score(&pts, grid, z, net, ends);
+        let has_t_end = start_pinned || end_pinned;
+        let start_others = other_incident_dirs(tracks, start, end, &first.net, first.layer, pts[0]);
+        let end_others =
+            other_incident_dirs(tracks, start, end, &first.net, first.layer, *pts.last().unwrap());
+        let orig_acute = has_junction_or_bend_acute(&pts, &start_others, &end_others);
+        let mut best = score(&pts, grid, z, net, ends, has_t_end, &start_others, &end_others);
         // Whole run first, then just the two off-grid ends if the middle
         // must wind around an obstacle. Bound the work for long paths.
         for pass in 0..3 {
@@ -303,7 +408,9 @@ pub(super) fn polish(
                 if lo == 0 { ends[0] } else { None },
                 if hi == last { ends[1] } else { None },
             ];
-            shortcuts(pts[lo], pts[hi], local, |path| {
+            let allow_ortho_l =
+                has_t_end || !start_others.is_empty() || !end_others.is_empty();
+            shortcuts(pts[lo], pts[hi], local, allow_ortho_l, |path| {
                 let mut candidate = pts[..lo].to_vec();
                 candidate.extend_from_slice(path);
                 candidate.extend_from_slice(&pts[hi + 1..]);
@@ -312,7 +419,12 @@ pub(super) fn polish(
                 if candidate.len() < 2 || candidate.len() > pts.len().max(4) {
                     return;
                 }
-                let cost = score(&candidate, grid, z, net, ends);
+                // Never introduce an acute (< 90°) bend or Y-fork junction!
+                let cand_acute = has_junction_or_bend_acute(&candidate, &start_others, &end_others);
+                if cand_acute && !orig_acute {
+                    return;
+                }
+                let cost = score(&candidate, grid, z, net, ends, has_t_end, &start_others, &end_others);
                 if cost < best && path.windows(2).all(|w| check.clear(w[0], w[1])) {
                     improved = Some(candidate);
                     best = cost;

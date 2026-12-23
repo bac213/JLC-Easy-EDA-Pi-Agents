@@ -49,6 +49,8 @@ pub struct VoxelGrid3D {
     pub congestion: Vec<u8>,
     /// Number of routed nets currently occupying each voxel in the active pass.
     pub present_occ: Vec<u16>,
+    /// 2D XY mask (`width * height`) forbidding through-hole vias on/overlapping any physical pad (Via-in-Pad ban).
+    pub via_forbidden: Vec<u8>,
     preferences: Vec<Vec<u16>>,
 }
 
@@ -94,6 +96,7 @@ impl VoxelGrid3D {
             dyn_cells: vec![0u16; total],
             congestion: vec![0u8; total],
             present_occ: vec![0u16; total],
+            via_forbidden: vec![0u8; width * height],
         })
     }
 
@@ -135,7 +138,29 @@ impl VoxelGrid3D {
             + self.dyn_cells.len() * std::mem::size_of::<u16>()
             + self.congestion.len() * std::mem::size_of::<u8>()
             + self.present_occ.len() * std::mem::size_of::<u16>()
+            + self.via_forbidden.len() * std::mem::size_of::<u8>()
             + self.preferences.iter().map(|v| v.len() * 2).sum::<usize>()
+    }
+
+    /// Forbid placing any through-hole via whose outer copper radius (`via_radius_nm`)
+    /// would overlap `bounds` (physical pad copper), regardless of net (strict Via-in-Pad ban).
+    pub fn mark_via_forbidden_rect(&mut self, bounds: BoundsNm, via_radius_nm: i64) {
+        let rad = via_radius_nm.max(0);
+        let (x0, y0) = self.world_to_cell_clamped(bounds.min_x_nm - rad, bounds.min_y_nm - rad);
+        let (x1, y1) = self.world_to_cell_clamped(bounds.max_x_nm + rad, bounds.max_y_nm + rad);
+        let rad_sq = i128::from(rad) * i128::from(rad);
+        for gy in y0..=y1 {
+            let py = self.origin_y_nm + (gy as i64) * self.grid_nm;
+            let dy = (bounds.min_y_nm - py).max(py - bounds.max_y_nm).max(0) as i128;
+            let row = gy * self.width;
+            for gx in x0..=x1 {
+                let px = self.origin_x_nm + (gx as i64) * self.grid_nm;
+                let dx = (bounds.min_x_nm - px).max(px - bounds.max_x_nm).max(0) as i128;
+                if dx * dx + dy * dy <= rad_sq {
+                    self.via_forbidden[row + gx] = 1;
+                }
+            }
+        }
     }
 
     /// A pad's soft margin starts at the existing hard clearance. A body
@@ -402,6 +427,10 @@ impl VoxelGrid3D {
             || gx + radius_cells >= self.width
             || gy + radius_cells >= self.height
         {
+            return None;
+        }
+        // Strict Via-in-Pad ban: never drill/place a via overlapping any SMD or PTH pad (even same-net!).
+        if self.via_forbidden[gy * self.width + gx] != 0 {
             return None;
         }
         let clean_net = net_id & NET_MASK;
