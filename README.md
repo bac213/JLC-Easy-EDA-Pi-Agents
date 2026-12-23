@@ -1,14 +1,14 @@
 # JLC(Easy) EDA-Pi Agents 🐾
 
-> **当前版本：`v0.2.0-beta.1`**（[版本契约](./docs/VERSIONING.md)） · **参赛话题**：#嘉立创EDA AI生态热身赛
+> **当前版本：`v0.3.0-beta.1`**（[版本契约](./docs/VERSIONING.md)） · **参赛话题**：#嘉立创EDA AI生态热身赛
 >
-> **猫猫刚在路线图画完 0.2.0-beta.2 和 0.3.0 的大饼，作者连夜全烤熟端上主线了。**（版本号还在谦虚地标 `v0.2.0-beta.1`，代码树里已经把 **Bun 单运行时、Electron 桌面安装包、块内铜皮直承、长会话丝滑优化** 全掏出来了。）
+> **原定 `0.2.0-beta.2` 与 `0.3.0` 的全部大招已经连夜合入主线并正式定版 `v0.3.0-beta.1`：**全链路 **Bun 单运行时** + **免 Python DirectML GPU 加速** + **Electron 桌面安装包** + **块内铜皮直承** + **长会话丝滑改造**，一次端齐。
 >
 > 面向 **嘉立创 EDA 专业版（EasyEDA Pro）** 的多智能体 AI 硬件开发平台：**别让大模型“盲人摸象”画板子**——我们给它配了一整个分权设计院 + **40,112 行纯安全 Rust 物理铁律** + **7 个本地 ONNX 模型** + **免 `.eext` 的 `lceda-pro CLI` 直驱**，从选型读 PDF、画原理图、异形搭积木，一直干到 3D 体素布线和官方详细 DRC 验真。
 
-[![Version](https://img.shields.io/badge/Version-0.2.0--beta.1-f59e0b)](./docs/VERSIONING.md)
+[![Version](https://img.shields.io/badge/Version-0.3.0--beta.1-f59e0b)](./docs/VERSIONING.md)
 [![Bun](https://img.shields.io/badge/Runtime-Bun%20%E2%89%A51.4%20%C2%B7%20Zero%20Node%20in%20Release-fbf0df?logo=bun&logoColor=black)](https://bun.sh/)
-[![Desktop](https://img.shields.io/badge/Desktop-Electron%2043%20%C2%B7%20Setup%20%2F%20Portable-47848F?logo=electron&logoColor=white)](./packages/desktop)
+[![Desktop](https://img.shields.io/badge/Desktop-Electron%2043%20%C2%B7%20NSIS%20Setup%20%2F%20DEB-47848F?logo=electron&logoColor=white)](./packages/desktop)
 [![Rust](https://img.shields.io/badge/Rust-eda--core%2040k%20LOC%20%C2%B7%200%20deps-dea584?logo=rust&logoColor=white)](./packages/eda-core)
 [![EasyEDA Pro](https://img.shields.io/badge/EasyEDA%20Pro-lceda--pro%20CLI-1677FF)](https://pro.lceda.cn/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
@@ -31,7 +31,7 @@
 | **铜皮白干活** | 局部试好又扔掉，整板推倒重布 | **块内铜皮安全直承**：4 重物理安检（严禁盘中孔）+ 2.5D 并查集只补跨块线 |
 | **布线变炸弹** | 传统自动布线一顿操作盘中孔 + `<90°` 锐角分叉 | **40,112 行纯安全 Rust** `ROUTE3D`：硬禁盘中孔，消除锐角 Y 叉 |
 | **长会话卡爆** | 几张 3 MB 渲染图直接把前端卡成 PPT | 首屏只画最近 50 条 + **Markdown 稳定块缓存** + **大图延迟按需拉取** |
-| **环境折腾死** | 配齐 Node + pnpm + Python 虚拟环境才能跑模型 | **零 Node + 零 Python**：内置便携 Bun + 内置 `onnxruntime-node`（开箱直接吃 **DirectML GPU 加速**） |
+| **环境折腾死** | 配齐 Node + pnpm + Python 虚拟环境才能跑模型 | **零 Node + 零 Python**：安装包全链路内置 Bun + `onnxruntime-node`（开箱直接吃 **DirectML GPU 加速**） |
 | **Git 看天书** | EDA 随手保存一下，Diff 吐出几千行 UUID 噪声 | **`.eprj3` 语义级 Git**：滤掉保存噪声，直接看哪颗电阻挪了几毫米 |
 
 ---
@@ -42,15 +42,15 @@
 
 - ✅ **原定 `0.2.0-beta.2` & `0.3.0` 已经连夜落地进主线的功能**：
   - **Bun 单运行时统一（发版/桌面端零 Node 22 依赖）**：告别 `pnpm`，全仓切到 `bun@1.4.2`（`bun.lock` + `bunfig.toml` 隔离链接）；专门写了 [`sqliteCompat.ts`](./packages/agent-daemon/src/tools/sqliteCompat.ts) 在 Bun 下直走 `bun:sqlite`（`db.close(true)` + WAL checkpoint），治好了 Windows 下 `.db-wal` 锁死报错的祖传坑。
-  - **Electron 桌面端 & 安装包构建链已成型**：[`electron-builder.yml`](./packages/desktop/electron-builder.yml) + 离线依赖瘦身引擎（[`prune-runtime.mjs`](./scripts/prune-runtime.mjs)）+ 自动预置 INT8 量化 RAG 模型（[`fetch-rag-models.mjs`](./scripts/fetch-rag-models.mjs)），支持打 Windows NSIS 安装包 / 绿色单文件便携版 / Linux `.deb` & `AppImage` 并附 `SHA256SUMS.txt`；安装版数据存 `%APPDATA%\JLC EDA-Pi Agents\`，放个 `EDA-Pi-Data/` 或 `portable.txt` 在旁即切绿色版。
+  - **Electron 标准桌面安装包构建链已成型**：[`electron-builder.yml`](./packages/desktop/electron-builder.yml) + 离线依赖瘦身引擎（[`prune-runtime.mjs`](./scripts/prune-runtime.mjs)）+ 自动预置 INT8 量化 RAG 模型（[`fetch-rag-models.mjs`](./scripts/fetch-rag-models.mjs)），默认打包 Windows NSIS 安装包（`*-win-x64-setup.exe`）与 Linux `.deb` / `AppImage` 并附 `SHA256SUMS.txt`；装好双击桌面图标即开，用户数据默认隔离在 `%APPDATA%\JLC EDA-Pi Agents\`。
   - **块内铜皮直承 & 2.5D 增量布线**：Stage 1 试布铜皮随块进入 Stage 2，经 [`filterSafeInheritedCopper`](./packages/agent-daemon/src/pcb/moduleBlock.ts) 四重物理校验（焊盘/孔/板框/异块铜距 + 硬禁盘中孔，按模块+网络原子保留），Stage 3 [`planIncrementalNetConnections`](./packages/agent-daemon/src/pcb/blockFirstService.ts) 用 2.5D 连通性并查集跳过已连通块内网络，只拉跨块走廊！
   - **控制台长会话丝滑改造**：首屏只渲染最近 50 条（按 50 条向前翻）、流式 Markdown 闭合块 `React.memo` 缓存（[`markdown-blocks.ts`](./packages/pinion-ui/lib/markdown-blocks.ts)）、`>= 16 KB` 大图按需二进制流拉取（[`deferred-images.ts`](./packages/pinion-ui/lib/deferred-images.ts)）外加增量事务写库，不再一刷大对话就卡死。
   - **免 Python 内置 ORT 神经推理（开箱吃 DirectML GPU）**：新增 [`ort_worker.mjs`](./packages/agent-daemon/scripts/ort_worker.mjs) 直连随包自带的 `onnxruntime-node`，在 Windows 上默认自动走 **DirectML 通用 GPU 加速（AMD / Intel / NVIDIA 全通吃）→ CPU 兜底**，再也不用用户手配 Python ORT 虚拟环境（只有硬切 NVIDIA `CUDA` 时才留着 Python `ort_worker.py` 作可选通道）。
   - **原有硬核底座全部在线**：SCH 4 角色 + PCB 3 角色全链路闭环、40,112 行 `#![forbid(unsafe_code)]` 零依赖 Rust `eda-core`、7 个本地 ONNX 神经模型、CAM 色块图、1,480 整板方案 + 1,477 子电路 + 64 避坑卡 + 22 个库 5 工具 + `.eprj3` 语义级 Git。
 - 🚧 **猫猫继续老实交底的现状边界**：
-  - **版本号还没切标**：虽然功能已到位，根 `package.json` 仍标着 **`0.2.0-beta.1`**，公开 Releases 成品包也还要等正式发版切号后上架（当前仓库可自行一条 `bun run release` 本地出包）。
-  - **开发期脚本仍有 Node 身影**：最终打出的便携运行包和桌面安装包已经 **100% 零 Node、零 Python 依赖**；但如果你自己拉源码跑单元测试（`node --test` / `tsx`）或部分打包辅助脚本，开发机上仍建议留着 Node.js。
-  - **桌面打包目标目前聚焦 Win / Linux**：`electron-builder.yml` 目前配置了 Windows（NSIS / Portable）和 Linux（`.deb` / `AppImage`），macOS 签名分发还没配。
+  - **正式发版形态是标准桌面安装包**：目前主推 Windows NSIS 安装包（`*-setup.exe`）与 Linux `.deb` / `AppImage`（默认不再发行便携绿色版；如从源码构建可运行 `bun run release` 本地一键出包）。
+  - **开发期脚本仍有 Node 身影**：最终打出的桌面安装包和纯浏览器运行包（`release/`）已经 **100% 零 Node、零 Python 依赖**；但如果你自己拉源码跑单元测试（`node --test` / `tsx`）或部分打包辅助脚本，开发机上仍建议留着 Node.js。
+  - **桌面打包目标目前聚焦 Win / Linux**：`electron-builder.yml` 目前配置了 Windows（NSIS 安装包）和 Linux（`.deb` / `AppImage`），macOS 签名分发还没配。
   - **CUDA 仍需可选 Python**：开箱自带的内置 `onnxruntime-node` 已覆盖 **Windows DirectML GPU 与 CPU**；只有你想强行指定 NVIDIA **`CUDAExecutionProvider`** 时，才需要额外配一套本地 Python + `onnxruntime-gpu`（不配也能靠 DirectML / CPU 或纯确定性路径稳稳跑）。
   - **绝不越界装大师**：Rust MNA 明确是**线性小信号/瞬态**（不管压摆率削顶与磁芯饱和），沙盒色块图**绝不冒充嘉立创官方 DRC**，最终签收一律实跑官方 `detailed_drc` 和 `0` 飞线！
 
@@ -149,7 +149,7 @@ eda-pi-agent-monorepo/
 │   ├── agent-daemon/      # ⚙️ 幕后大管家 (:49620)：SCH/PCB 引擎、铜皮直承、bun:sqlite 兼容、库 5 沙盒、语义 Git
 │   ├── agent-assets/      # 🎒 猫猫军火库：7 只猫的工牌提示词、64 份血泪避坑卡、7 个 ONNX 权重、蒸馏双包
 │   ├── pinion-ui/         # 🖥️ 老板监视器 (:49630)：基于 Pinion (MIT) 魔改，带稳定块渲染/大图按需加载/语义 Git
-│   └── desktop/           # 🪟 Electron 43 桌面壳：托管双服务 + 系统托盘 + NSIS/Portable/DEB/AppImage 打包
+│   └── desktop/           # 🪟 Electron 43 桌面壳：托管双服务 + 系统托盘 + Win NSIS / Linux DEB·AppImage 安装包打包
 ├── scripts/               # 🚀 后勤搬砖队：全仓版本检查、离线裁剪 (prune-runtime)、RAG 拉取、桌面打包 (pack-release)
 ├── docs/                  # 📖 祖传武功秘籍：架构总纲、Block-First 心法、版本号铁律
 ├── legacy/eext-shell/     # 🪦 旧版 .eext 扩展小墓碑：纯命令行直驱上位后已光荣退休，仅留档考古
@@ -163,24 +163,23 @@ eda-pi-agent-monorepo/
 ## 三分钟跑起来
 
 ### 开机前先点名
-- **桌面安装包 / 便携包用户**：只需本机安装 **嘉立创 EDA 专业版 `>= 4.1.128`**（确保 `lceda-pro` CLI 在系统 `PATH` 中）——**零 Node.js、零 Python 依赖**，内置便携版 Bun、DirectML 神经推理环境（`onnxruntime-node`）与 INT8 离线 RAG 模型！
+- **桌面安装包用户**：只需本机安装 **嘉立创 EDA 专业版 `>= 4.1.128`**（确保 `lceda-pro` CLI 在系统 `PATH` 中）——**零 Node.js、零 Python 依赖**，安装包内置 Bun、DirectML 神经推理环境（`onnxruntime-node`）与 INT8 离线 RAG 模型，装完点桌面快捷方式即用！
 - **从源码自己编译 / 跑开发测试的折腾党**：
   - **Bun** `>= 1.4`（`packageManager: bun@1.4.2`，包管理、守护进程和控制台统一靠它）
   - **Node.js** `>= 22.0`（源码开发期跑 `node --test` / 部分打包脚本时用到）
   - **可选 · Rust 工具链**（不改 `packages/eda-core` 源码的话可以不装）
   - **可选 · Python + `onnxruntime-gpu`**（默认内置 `onnxruntime-node` 已自带 DirectML GPU / CPU 推理，免装 Python；只有执意要用 NVIDIA CUDA 时才需要它）
 
-### 方式 A：打桌面安装包 / 便携运行包（零 Node 依赖）
+### 方式 A：打标准桌面安装包（推荐 · 零 Node / 零 Python 依赖）
 ```bash
 # 安装工作区与控制台依赖
 bun install
 cd packages/pinion-ui && bun install --frozen-lockfile && cd ../..
 
-# 1. 打完整桌面安装包（自动打包便携 Bun + 裁剪依赖 + 拉取离线 RAG 模型 + Electron 安装包，输出到 release/dist/）
+# 1. 一键编译并打包标准桌面安装包（内置 Bun + 裁剪依赖 + 拉取离线 RAG 模型 + Electron 安装包，输出到 release/dist/）
 bun run release
-# （Windows 默认出 NSIS 安装包；想打单文件绿色便携 .exe 可跑：bun scripts/pack-release.mjs --portable）
 
-# 2. 或只打免安装便携目录版（输出至 release/，Windows 跑 .\start-eda-pi.ps1，macOS/Linux 跑 ./start-eda-pi.sh）
+# 2. 如只需免桌面壳的纯浏览器本地运行目录（输出至 release/，Windows 跑 .\start-eda-pi.ps1，macOS/Linux 跑 ./start-eda-pi.sh）
 bun run release:runtime
 ```
 
@@ -241,7 +240,7 @@ bunx tsc --noEmit
 bun test test/v6-v4-roles-subsession.test.ts test/parts-memory-ui.test.ts test/v6-distilled-panel.test.ts test/perf-session-loading.test.ts test/markdown-blocks.test.ts
 cd ../..
 
-# 4. 打包便携运行包 + Electron 桌面安装包（输出至 release/dist/）
+# 4. 一键编译运行时并打包标准桌面安装包（输出至 release/dist/）
 bun run release
 ```
 
@@ -252,10 +251,10 @@ bun run release
 - **开源数据绝不夹带私货**：
   - 随仓附带的 [`parts-vectors-seed.db`](./packages/agent-assets/memory/parts-vectors-seed.db) 只有不可逆 256 维 `int8` 向量和系列指针，没有第三方原话描述、阶梯价或库存表；
   - 蒸馏双知识包已经过脱敏和路径清洗，零本机路径、零第三方私有元数据。
-- **跨 Beta 升级 & 桌面双模式防丢数据**：
+- **跨 Beta 升级 & 安装包防丢数据**：
   - 个人配置、API Key 和本地库全部被 `.gitignore` 排除；
-  - **桌面版数据隔离**：标准安装版把数据安全存放在系统 `userData`（Windows 为 `%APPDATA%\JLC EDA-Pi Agents\`），覆盖安装绝不抹掉 API Key、对话和器件记忆；想要纯绿色移动版，只需在 `.exe` 同目录建一个 `EDA-Pi-Data/` 文件夹或放一个 `portable.txt`；
-  - **便携发版目录保护**：[`scripts/publish-release.mjs`](./scripts/publish-release.mjs) 升级时死保 `data/memory/parts-memory.db`、`release/agent/workspaces/`、`release/agent/pi-home/{auth.json,models.json,sessions/}` 与 `packages/pinion-ui/data/pinion.db` 不被覆盖。
+  - **标准桌面安装版数据隔离（升级/卸载不丢家当）**：默认只有标准桌面安装版，只读程序和数百 MB 模型留在安装目录，你的 API Key、对话记录和器件记忆库统一隔离在系统 `userData`（Windows 为 `%APPDATA%\JLC EDA-Pi Agents\`，且 `deleteAppDataOnUninstall: false`），**覆盖升级甚至卸载重装都不会抹掉配置与数据**（也不在用户目录重复拷贝大体积只读模型）；
+  - **本地运行包目录保护**：使用 `bun run release:runtime` 重建 `release/` 时，[`scripts/publish-release.mjs`](./scripts/publish-release.mjs) 会严格保留 `data/memory/parts-memory.db`、`release/agent/workspaces/`、`release/agent/pi-home/{auth.json,models.json,sessions/}` 与 `packages/pinion-ui/data/pinion.db` 不被覆盖。
 
 ---
 
@@ -267,7 +266,7 @@ bun run release
 - [x] **铁包公 Rust & 库 5 沙盒**：40,112 行纯安全 Rust（3D 体素布线 / 等长 / MNA SPICE / `Sense` GNN）+ 22 个内置工具 + 全量开放 EasyEDA CLI
 - [x] **原定 `0.2.0-beta.2` · 块内铜皮直承 & 2.5D 增量布线**：Stage 1 预览铜皮经 4 重安全门禁直承入 Stage 3，Stage 3 并查集跳过块内只拉跨块走廊（[`v12`](./packages/agent-daemon/test/v12-block-copper-inheritance.test.mjs)）
 - [x] **原定 `0.2.0-beta.2` · 控制台长会话丝滑改造**：首屏 50 条窗口、Markdown 稳定块 `React.memo` 缓存、大图按需二进制加载、增量事务持久化
-- [x] **原定 `0.3.0` · Bun 单运行时统一 & 免 Python ORT & Electron 桌面安装包链**：`bun:sqlite` 兼容层 + 内置 `onnxruntime-node`（DirectML GPU 加速）+ 离线依赖瘦身 + 预置 INT8 RAG 模型 + Win/Linux 桌面打包（发版零 Node / 零 Python 依赖）
+- [x] **`0.3.0-beta.1` · Bun 单运行时统一 & 免 Python ORT & Electron 桌面安装包链**：`bun:sqlite` 兼容层 + 内置 `onnxruntime-node`（DirectML GPU 加速）+ 离线依赖瘦身 + 预置 INT8 RAG 模型 + Win NSIS / Linux DEB 桌面安装包（发版零 Node / 零 Python 依赖）
 
 ---
 
