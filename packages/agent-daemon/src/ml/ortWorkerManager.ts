@@ -263,11 +263,13 @@ export class OrtWorkerManager {
     this.probeVram = opts.probeVramUsedBytes ?? defaultProbeVramUsedBytes;
     this.spawnWorker =
       opts.spawnWorker ??
-      ((py, script) =>
-        spawn(py, ['-u', script], {
+      ((py, script) => {
+        const isJsScript = /\.(?:m?js|cjs)$/i.test(script);
+        return spawn(py, isJsScript ? [script] : ['-u', script], {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
-        }));
+        });
+      });
   }
 
   registerModel(spec: OrtModelSpec): void {
@@ -444,6 +446,7 @@ export class OrtWorkerManager {
     ok: boolean;
     providers: string[];
     ortVersion: string | null;
+    runtimeBackend?: 'builtin-node' | 'python';
     /** P1-A3 worker session diagnostics (absent for legacy workers). */
     sessions?: {
       loadedSessions: number;
@@ -459,10 +462,15 @@ export class OrtWorkerManager {
     const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const loaded = num(h.loaded_sessions);
     const maxS = num(h.max_sessions);
+    const runtimeBackend =
+      h.runtime_backend === 'builtin-node' || h.runtime_backend === 'python'
+        ? h.runtime_backend
+        : undefined;
     return {
       ok: Boolean(h.ok),
       providers: Array.isArray(h.providers) ? (h.providers as string[]) : [],
       ortVersion: typeof h.ort_version === 'string' ? h.ort_version : null,
+      ...(runtimeBackend ? { runtimeBackend } : {}),
       ...(loaded !== null && maxS !== null
         ? {
             sessions: {

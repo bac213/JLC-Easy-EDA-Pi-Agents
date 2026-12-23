@@ -46,6 +46,7 @@ export interface NeuralRuntimeStatusView {
   modelsDir?: string | null;
   pythonCandidates?: string[];
   pythonBin?: string | null;
+  runtimeBackend?: "builtin-node" | "python" | null;
   runtimeReady?: boolean | null;
   ortVersion?: string | null;
   providers?: string[];
@@ -86,6 +87,7 @@ export interface NeuralTestResultView {
   ok: boolean;
   daemonOnline?: boolean;
   runtimeReady?: boolean | null;
+  runtimeBackend?: "builtin-node" | "python" | null;
   ortVersion?: string | null;
   pythonBin?: string | null;
   availableProviders?: string[];
@@ -144,8 +146,8 @@ const DEVICE_OPTIONS: ReadonlyArray<{
     id: "auto",
     labelZh: "自动优选 (auto)",
     labelEn: "Auto (auto)",
-    descZh: "自动优选 CUDA → DirectML → CPU",
-    descEn: "Auto-select CUDA → DirectML → CPU",
+    descZh: "默认内置免 Python (DirectML GPU → CPU)；配置 Python 后可优选 CUDA",
+    descEn: "Built-in no-Python (DirectML GPU → CPU); optional Python unlocks CUDA",
   },
   {
     id: "cuda",
@@ -529,6 +531,10 @@ export function NeuralModelsSettingsSection({
         ...(prev ?? {}),
         runtimeReady:
           normalized.runtimeReady !== undefined ? normalized.runtimeReady : (prev?.runtimeReady ?? null),
+        runtimeBackend:
+          normalized.runtimeBackend !== undefined
+            ? normalized.runtimeBackend
+            : (prev?.runtimeBackend ?? null),
         ortVersion: normalized.ortVersion ?? prev?.ortVersion ?? null,
         pythonBin: normalized.pythonBin ?? prev?.pythonBin ?? null,
         availableProviders:
@@ -594,6 +600,7 @@ export function NeuralModelsSettingsSection({
 
   const daemonOnline = runtimeStatus !== null || rustCoreStatus !== null;
   const ortVersion = testResult?.ortVersion ?? runtimeStatus?.ortVersion ?? null;
+  const runtimeBackend = testResult?.runtimeBackend ?? runtimeStatus?.runtimeBackend ?? null;
   const runtimeReady =
     testResult?.runtimeReady !== undefined
       ? testResult.runtimeReady
@@ -646,8 +653,8 @@ export function NeuralModelsSettingsSection({
             </div>
             <div className="mt-0.5 text-[11.5px] text-fg-subtle">
               {isZh
-                ? "关闭时 100% 回落确定性算法（不启动 Python ORT 工作进程）"
-                : "Falls back 100% to deterministic algorithms when disabled (no Python ORT worker spawned)"}
+                ? "默认内置 onnxruntime-node (DirectML GPU / CPU) 开箱即用；关闭时 100% 回落确定性算法"
+                : "Built-in onnxruntime-node (DirectML GPU / CPU) works out of the box; falls back 100% to deterministic algorithms when disabled"}
             </div>
           </div>
           <Switch
@@ -692,9 +699,18 @@ export function NeuralModelsSettingsSection({
                         ? "未就绪"
                         : "Unavailable"
                       : isZh
-                        ? "懒加载待命"
-                        : "Lazy standby"}
+                        ? "内置待命"
+                        : "Built-in standby"}
             </span>
+            {daemonOnline && runtimeBackend && (
+              <span className="rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10.5px] font-medium text-accent">
+                {runtimeBackend === "builtin-node"
+                  ? isZh
+                    ? "内置免 Python"
+                    : "Built-in · No Python"
+                  : "Python"}
+              </span>
+            )}
             {detectedProviders.length > 0 && (
               <span className="ml-1 inline-flex items-center gap-1">
                 {detectedProviders.map((prov) => (
@@ -871,7 +887,9 @@ export function NeuralModelsSettingsSection({
         {/* Optional Python ORT Interpreter Path */}
         <div className="mt-3">
           <label htmlFor="neural-python-bin" className={labelCls}>
-            {isZh ? "Python ORT 解释器路径（可选）" : "Python ORT Interpreter Path (optional)"}
+            {isZh
+              ? "Python ORT 解释器路径（可选 · 仅 NVIDIA CUDA 加速需要）"
+              : "Python ORT Interpreter Path (optional · NVIDIA CUDA only)"}
           </label>
           <input
             id="neural-python-bin"
@@ -880,17 +898,24 @@ export function NeuralModelsSettingsSection({
             onChange={(e) => setConfig((prev) => ({ ...prev, pythonBin: e.target.value }))}
             placeholder={
               isZh
-                ? "留空自动探测 pcb-gnn-lab/.venv → python"
-                : "Leave blank to auto-detect pcb-gnn-lab/.venv → python"
+                ? "留空即用内置 onnxruntime-node (DirectML GPU / CPU)，无需安装 Python"
+                : "Leave blank to use built-in onnxruntime-node (DirectML GPU / CPU), no Python required"
             }
             className={cn(inputCls, "font-mono")}
           />
-          {runtimeStatus?.pythonBin && (
+          {runtimeBackend === "builtin-node" ? (
+            <div className="mt-1 truncate font-mono text-[10.5px] text-fg-faint">
+              {isZh ? "当前生效运行时：" : "Active runtime: "}
+              <span className="text-fg-subtle">
+                {isZh ? "内置 onnxruntime-node（无需 Python）" : "Built-in onnxruntime-node (no Python)"}
+              </span>
+            </div>
+          ) : runtimeStatus?.pythonBin ? (
             <div className="mt-1 truncate font-mono text-[10.5px] text-fg-faint">
               {isZh ? "当前生效解释器：" : "Active interpreter: "}
               <span className="text-fg-subtle">{runtimeStatus.pythonBin}</span>
             </div>
-          )}
+          ) : null}
         </div>
 
         {/* Action Buttons */}

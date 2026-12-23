@@ -102,6 +102,8 @@ export interface NeuralInferResult {
   warning?: string;
 }
 
+export type OrtRuntimeBackend = 'builtin-node' | 'python';
+
 export interface NeuralRuntimeStatus {
   enabled: boolean;
   disabledReason?: string;
@@ -109,6 +111,7 @@ export interface NeuralRuntimeStatus {
   modelsDir: string | null;
   pythonCandidates: string[];
   pythonBin: string | null;
+  runtimeBackend?: OrtRuntimeBackend | null;
   runtimeReady: boolean | null;
   ortVersion: string | null;
   providers: OrtExecutionProvider[];
@@ -146,6 +149,7 @@ export interface NeuralRuntimeStatus {
 export interface NeuralRuntimeTestResult {
   ok: boolean;
   runtimeReady: boolean;
+  runtimeBackend?: OrtRuntimeBackend | null;
   ortVersion: string | null;
   pythonBin: string | null;
   requestedProviders: OrtExecutionProvider[];
@@ -427,6 +431,26 @@ export function validateNeuralTensorMetadata(
   return { ok: true };
 }
 
+/** Locate the built-in JS/Bun `onnxruntime-node` worker script (zero Python required). */
+export function resolveBuiltinNodeWorkerScript(): string | null {
+  const candidates = uniq([
+    path.resolve(thisDir, '../../scripts/ort_worker.mjs'),
+    path.resolve(process.cwd(), 'packages/agent-daemon/scripts/ort_worker.mjs'),
+    path.resolve(process.cwd(), 'scripts/ort_worker.mjs'),
+  ]);
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+interface OrtRuntimeCandidate {
+  backend: OrtRuntimeBackend;
+  executable: string;
+  scriptPath: string;
+  label: string;
+}
+
 export class NeuralModelRegistry {
   readonly manifestPath: string | null;
   readonly modelsDir: string | null;
@@ -436,9 +460,11 @@ export class NeuralModelRegistry {
   private readonly neuralConfig: NeuralModelsConfig;
   private readonly disabledModels: Set<string>;
   private readonly candidates: string[];
+  private readonly runtimeCandidates: OrtRuntimeCandidate[];
   private disabledReason: string | undefined;
   private manager: OrtWorkerManager | null = null;
   private activePython: string | null = null;
+  private activeBackend: OrtRuntimeBackend | null = null;
   private ortVersion: string | null = null;
   private availableProviders: string[] | undefined;
   private runtimeProbe: Promise<boolean> | null = null;
@@ -472,6 +498,7 @@ export class NeuralModelRegistry {
     this.candidates = opts.pythonBin
       ? [opts.pythonBin]
       : (opts.pythonCandidates ?? resolvePythonCandidates(this.neuralConfig.pythonBin));
+    this.runtimeCandidates = this.buildRuntimeCandidates();
     this.disabledReason =
       opts.disabled === true
         ? 'disabled by options'
@@ -536,10 +563,67 @@ export class NeuralModelRegistry {
     return { ok, actual, expected: e.sha256 };
   }
 
+  private buildRuntimeCandidates(): OrtRuntimeCandidate[] {
+    const defaultPyScript = path.resolve(thisDir, '../../scripts/ort_worker.py');
+    const explicitScript = this.opts.workerScriptPath;
+    const hasExplicitPythonOverride = Boolean(
+      this.opts.pythonBin || this.opts.pythonCandidates || explicitScript,
+    );
+    if (hasExplicitPythonOverride) {
+      const script = explicitScript ?? defaultPyScript;
+      const backend: OrtRuntimeBackend = /\.(?:m?js|cjs)$/i.test(script) ? 'builtin-node' : 'python';
+      return this.candidates.map((bin) => ({
+        backend,
+        executable: bin,
+        scriptPath: script,
+        label: backend === 'builtin-node' ? `builtin-node (${bin})` : bin,
+      }));
+    }
+
+    const builtinScript = resolveBuiltinNodeWorkerScript();
+    const builtinCandidate: OrtRuntimeCandidate | null = builtinScript
+      ? {
+          backend: 'builtin-node',
+          executable: process.execPath,
+          scriptPath: builtinScript,
+          label: 'builtin-node (onnxruntime-node)',
+        }
+      : null;
+    const pythonCandidates: OrtRuntimeCandidate[] = this.candidates.map((py) => ({
+      backend: 'python',
+      executable: py,
+      scriptPath: defaultPyScript,
+      label: py,
+    }));
+
+    const forcedBackend = (process.env.EDA_ORT_BACKEND ?? '').trim().toLowerCase();
+    if (forcedBackend === 'python') {
+      return pythonCandidates;
+    }
+    if (forcedBackend === 'builtin-node' || forcedBackend === 'node' || forcedBackend === 'bun') {
+      return builtinCandidate ? [builtinCandidate] : [];
+    }
+
+    // Prefer Python first ONLY when the user explicitly configured a Python interpreter/env
+    // or explicitly asked for NVIDIA CUDA (without DirectML). Otherwise prefer the bundled
+    // zero-Python `onnxruntime-node` worker (DirectML GPU + CPU out of the box), with Python
+    // kept as an automatic fallback.
+    const explicitUserPython = Boolean(
+      process.env.EDA_ORT_PYTHON?.trim() || this.neuralConfig.pythonBin?.trim(),
+    );
+    const wantsCudaOnly =
+      this.providers.includes('cuda') && !this.providers.includes('directml');
+    if (explicitUserPython || wantsCudaOnly) {
+      return builtinCandidate ? [...pythonCandidates, builtinCandidate] : pythonCandidates;
+    }
+    return builtinCandidate ? [builtinCandidate, ...pythonCandidates] : pythonCandidates;
+  }
+
   private spawnFactory() {
     const cpuOnly = this.providers.length === 1 && this.providers[0] === 'cpu';
-    return (py: string, script: string): ChildProcessWithoutNullStreams => {
-      const child = spawn(py, ['-u', script], {
+    return (bin: string, script: string): ChildProcessWithoutNullStreams => {
+      const isJsScript = /\.(?:m?js|cjs)$/i.test(script);
+      const child = spawn(bin, isJsScript ? [script] : ['-u', script], {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         env: {
@@ -567,15 +651,20 @@ export class NeuralModelRegistry {
     };
   }
 
-  private buildManager(pythonBin: string, timeoutMs?: number): OrtWorkerManager {
+  private buildManager(
+    executable: string,
+    timeoutMs?: number,
+    workerScriptPath?: string,
+  ): OrtWorkerManager {
     const vramWarnBytes = this.opts.vramWarnBytes ?? Math.round(this.neuralConfig.vramWarnGb * 1e9);
     const vramHardLimitBytes =
       this.opts.vramHardLimitBytes ?? Math.round(this.neuralConfig.vramHardLimitGb * 1e9);
     const idleUnloadMs =
       this.opts.idleUnloadMs ?? Math.round(this.neuralConfig.idleUnloadSec * 1000);
+    const effectiveScript = workerScriptPath ?? this.opts.workerScriptPath;
     const mgr = new OrtWorkerManager({
-      pythonBin,
-      ...(this.opts.workerScriptPath ? { workerScriptPath: this.opts.workerScriptPath } : {}),
+      pythonBin: executable,
+      ...(effectiveScript ? { workerScriptPath: effectiveScript } : {}),
       idleUnloadMs,
       vramWarnBytes,
       vramHardLimitBytes,
@@ -598,7 +687,7 @@ export class NeuralModelRegistry {
     return mgr;
   }
 
-  /** Probe python candidates in order until one answers `ping` with a real onnxruntime (failed probes retry after short cooldown). */
+  /** Probe runtime candidates in order (built-in onnxruntime-node / Python ORT) until one answers `ping` cleanly. */
   private ensureRuntime(): Promise<boolean> {
     if (this.disabledReason) return Promise.resolve(false);
     if (this.runtimeReady && this.manager) return Promise.resolve(true);
@@ -609,31 +698,37 @@ export class NeuralModelRegistry {
     }
     this.runtimeProbe = (async () => {
       const errors: string[] = [];
-      for (const py of this.candidates) {
-        if (path.isAbsolute(py) && !existsSync(py)) continue;
-        const probe = this.buildManager(py, this.opts.probeTimeoutMs ?? 15_000);
+      for (const cand of this.runtimeCandidates) {
+        if (path.isAbsolute(cand.executable) && !existsSync(cand.executable)) continue;
+        if (!existsSync(cand.scriptPath)) {
+          errors.push(`${cand.label}: worker script missing (${cand.scriptPath})`);
+          continue;
+        }
+        const probe = this.buildManager(cand.executable, this.opts.probeTimeoutMs ?? 15_000, cand.scriptPath);
         try {
           const pong = await probe.ping();
           if (pong.ok && pong.ortVersion) {
             await probe.unload('probe_done');
-            this.activePython = py;
+            const backend = pong.runtimeBackend ?? cand.backend;
+            this.activeBackend = backend;
+            this.activePython = backend === 'python' ? cand.executable : null;
             this.ortVersion = pong.ortVersion;
             this.availableProviders = pong.providers.slice();
-            this.manager = this.buildManager(py);
+            this.manager = this.buildManager(cand.executable, undefined, cand.scriptPath);
             this.runtimeReady = true;
             this.runtimeProbeFailedAt = null;
             return true;
           }
-          errors.push(`${py}: onnxruntime unavailable`);
+          errors.push(`${cand.label}: onnxruntime unavailable`);
         } catch (err) {
-          errors.push(`${py}: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+          errors.push(`${cand.label}: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
         }
         await probe.unload('probe_failed');
       }
       this.runtimeReady = false;
       this.runtimeProbeFailedAt = Date.now();
       this.runtimeProbe = null;
-      this.lastError = `no python with onnxruntime found (${errors.join(' | ').slice(0, 600)})`;
+      this.lastError = `no onnxruntime runtime available (${errors.join(' | ').slice(0, 600)})`;
       return false;
     })();
     return this.runtimeProbe;
@@ -643,9 +738,10 @@ export class NeuralModelRegistry {
     return this.disabledModels.has(id);
   }
 
-  /** Explicitly probe/ping the Python ORT runtime and refresh `availableProviders` & `ortVersion`. */
+  /** Explicitly probe/ping the active ORT runtime and refresh `availableProviders` & `ortVersion`. */
   async probeRuntime(opts: { force?: boolean } = {}): Promise<{
     runtimeReady: boolean;
+    runtimeBackend: OrtRuntimeBackend | null;
     ortVersion: string | null;
     pythonBin: string | null;
     availableProviders: string[];
@@ -653,6 +749,7 @@ export class NeuralModelRegistry {
     if (this.disabledReason) {
       return {
         runtimeReady: false,
+        runtimeBackend: null,
         ortVersion: null,
         pythonBin: null,
         availableProviders: [],
@@ -668,6 +765,7 @@ export class NeuralModelRegistry {
         if (pong.ok) {
           this.availableProviders = pong.providers.slice();
           if (pong.ortVersion) this.ortVersion = pong.ortVersion;
+          if (pong.runtimeBackend) this.activeBackend = pong.runtimeBackend;
         }
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
@@ -675,6 +773,7 @@ export class NeuralModelRegistry {
     }
     return {
       runtimeReady: Boolean(ready && this.runtimeReady),
+      runtimeBackend: this.activeBackend,
       ortVersion: this.ortVersion,
       pythonBin: this.activePython,
       availableProviders: this.availableProviders?.slice() ?? [],
@@ -800,6 +899,7 @@ export class NeuralModelRegistry {
       modelsDir: this.modelsDir,
       pythonCandidates: this.candidates.slice(),
       pythonBin: this.activePython,
+      runtimeBackend: this.activeBackend,
       runtimeReady: this.runtimeReady,
       ortVersion: this.ortVersion,
       providers: this.providers.slice(),
@@ -1110,12 +1210,13 @@ export async function testNeuralRuntime(
     return {
       ok: false,
       runtimeReady: false,
+      runtimeBackend: probe.runtimeBackend,
       ortVersion: probe.ortVersion,
       pythonBin: probe.pythonBin,
       requestedProviders,
       availableProviders: probe.availableProviders,
       vramUsedMb,
-      hint: '未检测到可用的 Python onnxruntime 运行环境，请在设置中指定正确的 Python 路径，或安装 onnxruntime / onnxruntime-directml / onnxruntime-gpu。',
+      hint: '未检测到可用的 ONNX Runtime（内置 onnxruntime-node 与 Python 均不可用），请检查安装完整性或在设置中指定 Python 路径。',
       status: reg.status(),
     };
   }
@@ -1153,16 +1254,19 @@ export async function testNeuralRuntime(
   const hasCuda = probe.availableProviders.includes('CUDAExecutionProvider');
   const hasDirectMl = probe.availableProviders.includes('DmlExecutionProvider');
   const hasGpuProvider = hasCuda || hasDirectMl;
+  const isBuiltinNode = probe.runtimeBackend === 'builtin-node';
   let hint: string | undefined;
   if (wantsGpu && !hasGpuProvider) {
-    hint =
-      '当前 Python 环境中的 onnxruntime 仅为 CPU-only（仅包含 CPUExecutionProvider），无法启用 GPU 加速；如需 GPU 推理，请安装 onnxruntime-directml（Windows 通用 GPU）或 onnxruntime-gpu（NVIDIA CUDA），保存配置后重新加载。';
+    hint = isBuiltinNode
+      ? '当前内置 onnxruntime-node 运行时仅包含 CPUExecutionProvider（非 Windows 平台或已禁用 DirectML），推理已使用 CPU；如需 NVIDIA CUDA 加速可在设置中配置安装有 onnxruntime-gpu 的 Python 路径。'
+      : '当前 Python 环境中的 onnxruntime 仅为 CPU-only（仅包含 CPUExecutionProvider），无法启用 GPU 加速；如需 GPU 推理，请安装 onnxruntime-directml（Windows 通用 GPU）或 onnxruntime-gpu（NVIDIA CUDA），保存配置后重新加载。';
   } else if (requestedProviders.includes('cuda') && !requestedProviders.includes('directml') && !hasCuda) {
-    hint =
-      '当前 Python onnxruntime 未包含 CUDAExecutionProvider，推理已自动回退；如需 CUDA 加速请安装 onnxruntime-gpu，或将推理设备改为 directml / auto。';
+    hint = isBuiltinNode
+      ? '当前正使用内置 onnxruntime-node 运行时（无需 Python，默认支持 Windows DirectML GPU / CPU），不含 CUDAExecutionProvider；如需 NVIDIA CUDA 请在设置中指定安装有 onnxruntime-gpu 的 Python 路径，或将执行后端切换为 auto / directml。'
+      : '当前 Python onnxruntime 未包含 CUDAExecutionProvider，推理已自动回退；如需 CUDA 加速请安装 onnxruntime-gpu，或将推理设备改为 directml / auto。';
   } else if (requestedProviders.includes('directml') && !requestedProviders.includes('cuda') && !hasDirectMl) {
     hint =
-      '当前 Python onnxruntime 未包含 DmlExecutionProvider，推理已自动回退；如需 DirectML 加速请安装 onnxruntime-directml，或将推理设备改为 cuda / auto。';
+      '当前 onnxruntime 运行时未包含 DmlExecutionProvider，推理已自动回退；如需 DirectML 加速请安装 onnxruntime-directml，或将推理设备改为 cuda / auto。';
   } else if (!smokeInfer && opts?.modelId && reg.isModelDisabled(opts.modelId)) {
     hint = `指定测试模型 ${opts.modelId} 已在设置中禁用，跳过冒烟推理。`;
   }
@@ -1171,6 +1275,7 @@ export async function testNeuralRuntime(
   return {
     ok,
     runtimeReady: probe.runtimeReady,
+    runtimeBackend: probe.runtimeBackend,
     ortVersion: probe.ortVersion,
     pythonBin: probe.pythonBin,
     requestedProviders,
