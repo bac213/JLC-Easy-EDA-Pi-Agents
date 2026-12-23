@@ -8,6 +8,7 @@ export type OrtModelFamily =
   | 'subcircuit_gps_large'
   | 'subcircuit_flow_v3'
   | 'pcb_critic_v2'
+  | 'pcb_critic_v3_verihgn'
   | 'sch_layout_gps_v3'
   | 'sch_critic_v3'
   | 'boardflow_hg';

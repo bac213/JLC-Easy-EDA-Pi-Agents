@@ -4,8 +4,10 @@ import {
   passiveArrayPlacementPolicy,
   placementPolicy,
   validateProposalAgainstWorkOrder,
+  verifyAndStageAnchorMove,
   type PassiveArrayTicketMeta,
   type Proposal,
+  type ProposedMove,
 } from './peripheralPolicy.js';
 import type { ModuleWorkOrder } from './macroWorkOrder.js';
 import { writeCheckedGroup } from './pcbCanvasTx.js';
@@ -26,6 +28,7 @@ export async function apply(
     mode?: 'peripheral' | 'passive_array';
     workOrder?: ModuleWorkOrder;
     arrayMeta?: PassiveArrayTicketMeta;
+    anchorMove?: ProposedMove;
   },
 ) {
   const isArrayMode = input.mode === 'passive_array';
@@ -52,6 +55,7 @@ export async function apply(
         ...(input.edited ? [true] : []),
         ...(input.selected ? [input.selected] : []),
         ...(input.workOrder ? [input.workOrder] : []),
+        ...(input.anchorMove ? [input.anchorMove] : []),
       ];
   const data = new TextEncoder().encode(JSON.stringify(digestParts));
   const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', data));
@@ -85,11 +89,20 @@ export async function apply(
     return writeCheckedGroup(eda, scene, verified);
   }
 
-  const policy = placementPolicy(scopedScene, input.toggled, input.workOrder);
+  let effectiveScene = scopedScene;
+  if (input.anchorMove) {
+    requireState(input.workOrder, '主件预落位缺少绑定工单，未写入');
+    effectiveScene = verifyAndStageAnchorMove(scopedScene, input.anchorMove, input.workOrder);
+  }
+
+  const policy = placementPolicy(effectiveScene, input.toggled, input.workOrder);
   const verified = input.edited ? policy.checkEdits(input.plan.moves) : policy.check(() => input.plan.moves);
   if (input.workOrder) {
-    validateProposalAgainstWorkOrder(scopedScene, verified, input.workOrder);
+    validateProposalAgainstWorkOrder(effectiveScene, verified, input.workOrder);
   }
   requireState(JSON.stringify(verified) === JSON.stringify(input.plan), '候选授权不匹配');
-  return writeCheckedGroup(eda, scene, verified);
+  const txPlan: Proposal = input.anchorMove
+    ? { ...verified, moves: [input.anchorMove, ...verified.moves] }
+    : verified;
+  return writeCheckedGroup(eda, scene, txPlan);
 }

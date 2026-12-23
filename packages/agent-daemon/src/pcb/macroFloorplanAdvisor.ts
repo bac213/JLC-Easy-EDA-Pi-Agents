@@ -17,6 +17,25 @@ import {
 } from '../ml/modelRegistry.js';
 import type { OrtExecutionProvider } from '../ml/ortWorkerManager.js';
 import {
+  boxInsideBoardPolygonNm,
+  pointInOrOnPolygonNm,
+  pointStrictlyInsidePolygonNm,
+  rasterizeBoardOccupancyGrid,
+  type BoardOutlineKind,
+} from './boardGeometry.js';
+import {
+  analyticalRefineMacroV21Damped,
+  buildGuillotinePartition,
+  normalizeEdgePreferenceMap,
+  scoreMacroPartitionCandidate,
+  type CanonicalBoardEdge,
+  type InterModuleCouplingPair,
+  type PartitionModuleSpec,
+  type RefinerActiveNet,
+  type RefinerDecoupSpring,
+  type ScoredPartitionCandidate,
+} from './macroRefiner.js';
+import {
   classifyNetPowerGround,
   cleanNetName,
   isValidRegionBox,
@@ -25,6 +44,7 @@ import {
   signedBoxGapMm,
   type RegionBoxMm,
 } from './macroWorkOrder.js';
+import type { PointNm } from './peripheralTypes.js';
 import { legalizePcbLayoutWithRustWorker } from './rustCoreBridge.js';
 import type { Body, Pin, Scene } from './scene.js';
 
@@ -146,6 +166,16 @@ export interface MacroFloorplanAdvice {
   componentPredictions: MacroComponentPrediction[];
   modules: MacroModuleDraftBox[];
   legalizedByRust: boolean;
+  metrics?: {
+    strategy: string;
+    refinerSteps: number;
+    meanDecoupMm: number | null;
+    overlapRatio: number;
+    macroCrossings: number;
+    weightedManhattanMm: number;
+    candidatesEvaluated: number;
+  };
+  warnings?: string[];
 }
 
 export interface MacroSchematicHint {
@@ -186,10 +216,14 @@ export interface MacroFloorplanAdvisorOptions {
   brief?: PcbBrief | null;
   /** Explicit ref -> moduleId override (takes priority over brief/topology fallback). */
   moduleMap?: Record<string, string>;
-  /** Extra refs treated as hard edge/fixed locks. */
+  /** Extra refs treated as hard edge/fixed locks (only honored if inside board outline). */
   lockedRefs?: string[];
-  /** Optional per-ref schematic placement coordinates for v2.1 SchCrossAdapter. */
-  schematicCoords?: Record<string, MacroSchematicHint>;
+  /** Soft semantic board-edge preferences keyed by component ref OR moduleId (`N`/`S`/`E`/`W` or `top`/`bottom`/`left`/`right`). */
+  edgePreferences?: Record<string, string>;
+  /** Optional per-ref schematic placement coordinates (single or multi-unit array) for v2.1 SchCrossAdapter. */
+  schematicCoords?: Record<string, MacroSchematicHint | MacroSchematicHint[]>;
+  /** Proximal `ref4_damped` refinement iterations (default 25; 0 disables refinement). */
+  refinerSteps?: number;
   /** Area expansion multiplier for module region boxes (default 1.9). */
   densityFactor?: number;
   /** Minimum separation gap between module boxes in mm (default 1.0). */
@@ -226,6 +260,17 @@ export interface BuiltMacroInputs {
     compOriginalPosMm: Array<{ xMm: number; yMm: number; rotationDeg: 0 | 90 | 180 | 270; isBottom: boolean; poseToken: number }>;
     hasSch: boolean;
     schMatchRatio: number;
+    grid8: Float32Array;
+    ignoredOutOfBoardLocks: string[];
+    activeNetsForRefiner: RefinerActiveNet[];
+    decoupSprings: RefinerDecoupSpring[];
+    heatWeights: Float32Array;
+    domainIds: Int8Array;
+    interModuleCouplings: InterModuleCouplingPair[];
+    categories: CompCategory[];
+    boardPolygon?: PointNm[];
+    boardHoles?: PointNm[][];
+    boardOutlineKind?: BoardOutlineKind;
   };
 }
 
@@ -772,6 +817,10 @@ export function buildMacroInputsFromScene(
     for (const m of opts.brief.modules) {
       moduleLabels[m.id] = m.name || m.id;
       for (const r of m.anchor_refs) refToMod.set(normalizeRef(r), m.id);
+      for (const r of m.refs ?? []) {
+        const nr = normalizeRef(r);
+        if (!refToMod.has(nr)) refToMod.set(nr, m.id);
+      }
     }
     for (const p of opts.brief.decoupling_and_peripherals ?? []) {
       const targetMod = refToMod.get(normalizeRef(p.target_ic));
@@ -842,18 +891,53 @@ export function buildMacroInputsFromScene(
   }
 
   // Locks (P1-12): separate NON-OVERRIDABLE explicit fixed constraints from training-aligned auto edge/mounting locks!
+  // Crucially, freshly SCH->PCB converted parts sitting OUTSIDE the board outline are unplaced parts,
+  // NOT valid hard locks — ignore out-of-board locks cleanly and report them so Macro places them inside the board.
   const extraLocked = new Set((opts.lockedRefs ?? []).map(normalizeRef));
   const explicitLockedFlags: boolean[] = new Array(V).fill(false);
   const autoLockedFlags: boolean[] = new Array(V).fill(false);
+  const ignoredOutOfBoardLocks: string[] = [];
   const inwardN: Array<[number, number]> = Array.from({ length: V }, () => [0, 0] as [number, number]);
   const edgeThresh = Math.max(4.5, 0.12 * Math.min(W, H));
   const autoCandidates: Array<{ priority: number; negArea: number; idx: number; nx: number; ny: number }> = [];
+
+  const boardPoly = scene.boardPolygon && scene.boardPolygon.length >= 3 ? scene.boardPolygon : undefined;
+  const boardHoles = scene.boardHoles ?? [];
+  const isPointInsideBoardShape = (xNm: number, yNm: number): boolean => {
+    if (boardPoly) {
+      const pt = { xNm: Math.round(xNm), yNm: Math.round(yNm) };
+      if (!pointInOrOnPolygonNm(pt, boardPoly)) return false;
+      if (boardHoles.some((h) => h.length >= 3 && pointStrictlyInsidePolygonNm(pt, h))) return false;
+      return true;
+    }
+    return (
+      xNm >= scene.board.minXNm &&
+      xNm <= scene.board.maxXNm &&
+      yNm >= scene.board.minYNm &&
+      yNm <= scene.board.maxYNm
+    );
+  };
+  const partEngagesBoard = (p: Body): boolean => {
+    if (isPointInsideBoardShape(p.xNm, p.yNm)) return true;
+    // Edge-overhanging connectors (USB-C / SMA / RJ45): keep locked if any pad sits inside board OR
+    // footprint bounds overlap board interior by >= 0.5 mm in both axes (never locks unplaced off-board parts)
+    if (p.pins.some((pin) => isPointInsideBoardShape(pin.xNm, pin.yNm))) return true;
+    const ovMinX = Math.max(scene.board.minXNm, p.bounds.minXNm);
+    const ovMaxX = Math.min(scene.board.maxXNm, p.bounds.maxXNm);
+    const ovMinY = Math.max(scene.board.minYNm, p.bounds.minYNm);
+    const ovMaxY = Math.min(scene.board.maxYNm, p.bounds.maxYNm);
+    if (ovMaxX - ovMinX >= 500_000 && ovMaxY - ovMinY >= 500_000) {
+      return isPointInsideBoardShape(0.5 * (ovMinX + ovMaxX), 0.5 * (ovMinY + ovMaxY));
+    }
+    return false;
+  };
 
   for (let i = 0; i < V; i++) {
     const p = activeParts[i];
     const sz = compSizesMm[i];
     const pxMm = p.xNm / 1e6;
     const pyMm = p.yNm / 1e6;
+    const insideBoard = partEngagesBoard(p);
     const dL = Math.abs(pxMm - boardMm.minXMm);
     const dR = Math.abs(boardMm.maxXMm - pxMm);
     const dB = Math.abs(pyMm - boardMm.minYMm);
@@ -864,11 +948,16 @@ export function buildMacroInputsFromScene(
 
     const isExplicit = Boolean(p.fixed || extraLocked.has(normalizeRef(p.ref)));
     if (isExplicit) {
-      explicitLockedFlags[i] = true;
-      inwardN[i] = [nx, ny];
+      if (insideBoard) {
+        explicitLockedFlags[i] = true;
+        inwardN[i] = [nx, ny];
+      } else {
+        ignoredOutOfBoardLocks.push(p.ref);
+      }
       continue;
     }
 
+    if (!insideBoard) continue;
     const isMounting = MOUNT_RE.test(normalizeRef(p.ref)) || (p.name ?? '').toLowerCase().includes('mountinghole');
     const isEdgeNear = minEdge <= edgeThresh + 0.5 * Math.max(sz.w, sz.h);
     if (isMounting) {
@@ -1062,10 +1151,11 @@ export function buildMacroInputsFromScene(
     Xu[base + 15] = netHasLockedNb[u];
   }
 
-  // Build board condition b [1, 72] (P1-10: count ALL active copper layers including internal plane layers!)
+  // Build board condition b [1, 72] (P1-10: real 8x8 polygon occupancy grid + ALL active copper layers!)
+  const grid8 = rasterizeBoardOccupancyGrid(scene.board, scene.boardPolygon, scene.boardHoles, 8);
   const bVec = new Float32Array(72);
-  for (let i = 0; i < 64; i++) bVec[i] = 1.0;
-  const availAreaMm2 = Math.max(1.0, W * H);
+  for (let i = 0; i < 64; i++) bVec[i] = grid8[i];
+  const availAreaMm2 = Math.max(1.0, scene.boardAreaMm2 ?? W * H);
   const compAreaSum = compSizesMm.reduce((acc, s) => acc + s.w * s.h, 0);
   const copperLayers = Math.max(2, scene.copperLayers?.length ?? 2);
   const lockedCount = lockedFlags.filter(Boolean).length;
@@ -1074,7 +1164,7 @@ export function buildMacroInputsFromScene(
   bVec[66] = Math.log(Math.max(D, 1.0)) / 6.0;
   bVec[67] = Math.log1p(V) / 6.0;
   bVec[68] = Math.min(2.0, compAreaSum / availAreaMm2);
-  bVec[69] = 1.0;
+  bVec[69] = Math.max(0.05, Math.min(1.0, availAreaMm2 / Math.max(1.0, W * H)));
   bVec[70] = lockedCount / V;
   bVec[71] = copperLayers / 8.0;
 
@@ -1148,11 +1238,30 @@ export function buildMacroInputsFromScene(
       paperDiag?: number;
       pinEtypes: Record<string, string>;
     }
-    const matchedByComp = new Map<number, MatchedSchItem>();
+    const normSchMap = new Map<string, MacroSchematicHint[]>();
+    for (const [k, v] of Object.entries(opts.schematicCoords)) {
+      const nk = normalizeRef(k);
+      if (!nk || !v) continue;
+      const arr = Array.isArray(v) ? v : [v];
+      const existing = normSchMap.get(nk) ?? [];
+      for (const h of arr) {
+        if (h && Number.isFinite(h.x) && Number.isFinite(h.y)) existing.push(h);
+      }
+      if (existing.length > 0) normSchMap.set(nk, existing);
+    }
+
+    const matchedByComp = new Map<number, MatchedSchItem[]>();
     for (let i = 0; i < V; i++) {
       const ref = activeParts[i].ref;
-      const hint = opts.schematicCoords[ref] ?? opts.schematicCoords[normalizeRef(ref)];
-      if (hint && Number.isFinite(hint.x) && Number.isFinite(hint.y)) {
+      const rawEntry = opts.schematicCoords[ref];
+      const hints: MacroSchematicHint[] = rawEntry
+        ? Array.isArray(rawEntry)
+          ? rawEntry
+          : [rawEntry]
+        : (normSchMap.get(normalizeRef(ref)) ?? []);
+      const validItems: MatchedSchItem[] = [];
+      for (const hint of hints) {
+        if (!hint || !Number.isFinite(hint.x) || !Number.isFinite(hint.y)) continue;
         let paperDiag: number | undefined;
         if (typeof hint.sheetDiagMm === 'number' && Number.isFinite(hint.sheetDiagMm) && hint.sheetDiagMm >= 50) {
           paperDiag = hint.sheetDiagMm;
@@ -1169,7 +1278,7 @@ export function buildMacroInputsFromScene(
           const dims = PAPER_DIMS_MM[hint.paperSize.trim().toLowerCase()];
           if (dims) paperDiag = Math.hypot(dims[0], dims[1]);
         }
-        matchedByComp.set(i, {
+        validItems.push({
           ci: i,
           x: hint.x,
           y: hint.y,
@@ -1180,17 +1289,20 @@ export function buildMacroInputsFromScene(
           pinEtypes: hint.pinEtypes ? { ...hint.pinEtypes } : {},
         });
       }
+      if (validItems.length > 0) matchedByComp.set(i, validItems);
     }
 
     const matchRatio = matchedByComp.size / Math.max(1, V);
     if (matchedByComp.size >= 4 && matchRatio >= 0.45) {
       const bySheet = new Map<string, MatchedSchItem[]>();
       const compPrimarySheet = new Map<number, string>();
-      for (const [ci, item] of matchedByComp.entries()) {
-        compPrimarySheet.set(ci, item.sheet);
-        const arr = bySheet.get(item.sheet) ?? [];
-        arr.push(item);
-        bySheet.set(item.sheet, arr);
+      for (const [ci, list] of matchedByComp.entries()) {
+        compPrimarySheet.set(ci, list[0].sheet);
+        for (const item of list) {
+          const arr = bySheet.get(item.sheet) ?? [];
+          arr.push(item);
+          bySheet.set(item.sheet, arr);
+        }
       }
 
       const nearPairs = new Map<string, number>(); // `${u}:${v}` -> w_near
@@ -1352,8 +1464,16 @@ export function buildMacroInputsFromScene(
       const compDirConf = new Float32Array(V);
       let hasDirectedEdge = false;
 
-      for (const [ci, item] of matchedByComp.entries()) {
-        const etVals = Object.values(item.pinEtypes);
+      const mergedPinEtypes = new Map<number, Record<string, string>>();
+      for (const [ci, items] of matchedByComp.entries()) {
+        const merged: Record<string, string> = {};
+        for (const it of items) {
+          for (const [pn, et] of Object.entries(it.pinEtypes)) {
+            if (et) merged[pn] = et;
+          }
+        }
+        mergedPinEtypes.set(ci, merged);
+        const etVals = Object.values(merged);
         if (etVals.length > 0) {
           const trusted = etVals.filter((et) => SCH_SRC_PIN_TYPES.has(et) || SCH_SNK_PIN_TYPES.has(et)).length;
           compDirConf[ci] = trusted / etVals.length;
@@ -1367,10 +1487,10 @@ export function buildMacroInputsFromScene(
         const srcs: number[] = [];
         const snks: number[] = [];
         for (const [ci, pnums] of cmap.entries()) {
-          const item = matchedByComp.get(ci);
-          if (!item) continue;
-          const isS = pnums.some((pn) => SCH_SRC_PIN_TYPES.has(item.pinEtypes[pn] ?? ''));
-          const isK = pnums.some((pn) => SCH_SNK_PIN_TYPES.has(item.pinEtypes[pn] ?? ''));
+          const etypes = mergedPinEtypes.get(ci);
+          if (!etypes) continue;
+          const isS = pnums.some((pn) => SCH_SRC_PIN_TYPES.has(etypes[pn] ?? ''));
+          const isK = pnums.some((pn) => SCH_SNK_PIN_TYPES.has(etypes[pn] ?? ''));
           if (isS && !isK) srcs.push(ci);
           else if (isK && !isS) snks.push(ci);
         }
@@ -1496,6 +1616,123 @@ export function buildMacroInputsFromScene(
     { name: 'has_sch', dtype: 'float32', shape: [1, 1], data: hasSchArr },
   ];
 
+  // Build ref4_damped physics descriptors: active non-GND nets, decoupling springs, heat & A/D domain IDs, inter-module couplings
+  const activeNetsForRefiner: RefinerActiveNet[] = [];
+  const cnLocalPads = new Map<string, Array<[number, number]>>();
+  const pairWeightMap = new Map<string, number>();
+
+  for (let u = 0; u < U; u++) {
+    const ncls = netClasses[u];
+    const plist = netToPads.get(activeNetNames[u])!;
+    for (const { ci, pinIdx } of plist) {
+      const lp = localGeoms[ci].padsLocal[pinIdx];
+      const key = `${ci}:${u}`;
+      const arr = cnLocalPads.get(key) ?? [];
+      arr.push([lp.lxLib, lp.lyLib]);
+      cnLocalPads.set(key, arr);
+    }
+    if (ncls !== NET_CLASS_IDX.gnd && plist.length >= 2 && plist.length <= 48) {
+      const comps: number[] = [];
+      const padLocalX: number[] = [];
+      const padLocalY: number[] = [];
+      for (const { ci, pinIdx } of plist) {
+        const lp = localGeoms[ci].padsLocal[pinIdx];
+        comps.push(ci);
+        padLocalX.push(lp.lxLib);
+        padLocalY.push(lp.lyLib);
+      }
+      activeNetsForRefiner.push({
+        comps,
+        padLocalX,
+        padLocalY,
+        weight: Math.max(0.1, NET_PRIO_MAP[ncls] ?? 0.5),
+      });
+    }
+    if (ncls !== NET_CLASS_IDX.gnd) {
+      const touchedMods = Array.from(new Set(netCompSets[u].map((ci) => moduleIds[moduleIndexByComp[ci]]))).sort();
+      const wNet =
+        ncls === NET_CLASS_IDX.clock || ncls === NET_CLASS_IDX.diff_pair
+          ? 5.0
+          : ncls === NET_CLASS_IDX.analog
+            ? 4.0
+            : ncls === NET_CLASS_IDX.bus
+              ? 3.0
+              : ncls === NET_CLASS_IDX.power
+                ? 2.5
+                : ncls === NET_CLASS_IDX.reset
+                  ? 2.0
+                  : 1.0;
+      for (let a = 0; a < touchedMods.length; a++) {
+        for (let b = a + 1; b < touchedMods.length; b++) {
+          const pk = `${touchedMods[a]}||${touchedMods[b]}`;
+          pairWeightMap.set(pk, (pairWeightMap.get(pk) ?? 0) + wNet);
+        }
+      }
+    }
+  }
+  const interModuleCouplings: InterModuleCouplingPair[] = Array.from(pairWeightMap.entries()).map(([pk, weight]) => {
+    const [modA, modB] = pk.split('||');
+    return { modA, modB, weight };
+  });
+
+  // Decoupling springs: prefer explicit brief bindings, augment with topology-detected same-module cap<->IC pairs
+  const compIdxByNormRef = new Map<string, number>();
+  for (let i = 0; i < V; i++) compIdxByNormRef.set(normalizeRef(activeParts[i].ref), i);
+  const decoupSprings: RefinerDecoupSpring[] = [];
+  const decoupSeen = new Set<string>();
+  const addDecoupSpring = (capIdx: number, icIdx: number, uIdx: number) => {
+    const key = `${capIdx}:${icIdx}:${uIdx}`;
+    if (decoupSeen.has(key)) return;
+    const co = cnLocalPads.get(`${capIdx}:${uIdx}`);
+    const io = cnLocalPads.get(`${icIdx}:${uIdx}`);
+    if (!co?.length || !io?.length) return;
+    decoupSeen.add(key);
+    decoupSprings.push({
+      capIdx,
+      icIdx,
+      capLocalX: co[0][0],
+      capLocalY: co[0][1],
+      icPadsLocal: io,
+    });
+  };
+  for (const p of opts.brief?.decoupling_and_peripherals ?? []) {
+    if (p.dnp === true) continue;
+    const capIdx = compIdxByNormRef.get(normalizeRef(p.ref));
+    const icIdx = compIdxByNormRef.get(normalizeRef(p.target_ic));
+    if (capIdx === undefined || icIdx === undefined || capIdx === icIdx) continue;
+    if (categories[capIdx] !== 'C') continue;
+    for (let u = 0; u < U; u++) {
+      if (netClasses[u] === NET_CLASS_IDX.gnd) continue;
+      if (cnLocalPads.has(`${capIdx}:${u}`) && cnLocalPads.has(`${icIdx}:${u}`)) {
+        addDecoupSpring(capIdx, icIdx, u);
+      }
+    }
+  }
+  for (let i = 0; i < V; i++) {
+    if (categories[i] !== 'C' || compGndPads[i] === 0) continue;
+    for (let u = 0; u < U; u++) {
+      if (netClasses[u] !== NET_CLASS_IDX.power) continue;
+      if (!cnLocalPads.has(`${i}:${u}`)) continue;
+      for (const ci of netCompSets[u]) {
+        if (ci === i || categories[ci] !== 'IC') continue;
+        if (moduleIndexByComp[ci] !== moduleIndexByComp[i]) continue;
+        addDecoupSpring(i, ci, u);
+      }
+    }
+  }
+
+  const heatWeights = new Float32Array(V);
+  const domainIds = new Int8Array(V);
+  for (let i = 0; i < V; i++) {
+    const cat = categories[i];
+    const comb = `${activeParts[i].name ?? ''} ${activeParts[i].ref}`.toLowerCase();
+    const isReg = cat === 'IC' && REG_KW.some((kw) => comb.includes(kw));
+    if (isReg) heatWeights[i] = 1.0;
+    else if (cat === 'IC' && uniquePinCount(activeParts[i]) >= 16) heatWeights[i] = 0.65;
+    else if (cat === 'L' && compSizesMm[i].w * compSizesMm[i].h >= 12) heatWeights[i] = 0.5;
+    domainIds[i] = compAnaHits[i] > compDigHits[i] ? 1 : compDigHits[i] > 0 ? 2 : 0;
+  }
+
   return {
     tensors,
     meta: {
@@ -1511,6 +1748,17 @@ export function buildMacroInputsFromScene(
       compOriginalPosMm,
       hasSch,
       schMatchRatio,
+      grid8,
+      ignoredOutOfBoardLocks,
+      activeNetsForRefiner,
+      decoupSprings,
+      heatWeights,
+      domainIds,
+      interModuleCouplings,
+      categories,
+      ...(scene.boardPolygon ? { boardPolygon: scene.boardPolygon } : {}),
+      ...(scene.boardHoles ? { boardHoles: scene.boardHoles } : {}),
+      ...(scene.boardOutlineKind ? { boardOutlineKind: scene.boardOutlineKind } : {}),
     },
   };
 }
@@ -1579,6 +1827,9 @@ export function verifyMacroModuleBoxesFeasibility(
     minModuleGapMm?: number;
     fixedPointsByModule?: Map<string, Array<{ ref: string; xMm: number; yMm: number }>>;
     minPartDimsByModule?: Map<string, { minDim: number; maxDim: number }>;
+    boardPolygon?: ReadonlyArray<PointNm>;
+    boardHoles?: ReadonlyArray<ReadonlyArray<PointNm>>;
+    boardOutlineKind?: BoardOutlineKind;
   } = {},
 ): MacroBoxFeasibilityResult {
   const reasons: string[] = [];
@@ -1622,6 +1873,22 @@ export function verifyMacroModuleBoxesFeasibility(
       rb.maxYMm > Math.min(boardMm.maxYMm, allowTop) + EPS_CHECK
     ) {
       reasons.push(`模块 ${m.moduleId} 的 regionBox 越出板框或边距 (${margin} mm)`);
+    }
+
+    // For concave / L-shaped / perforated boards, reject module boxes that intrude into exterior notches or interior cutouts
+    const enforcePolyBox =
+      Boolean(opts.boardPolygon && opts.boardPolygon.length >= 3) &&
+      (opts.boardOutlineKind === 'polygon' || Boolean(opts.boardHoles && opts.boardHoles.length > 0));
+    if (enforcePolyBox) {
+      const rbNm = {
+        minXNm: Math.round(rb.minXMm * 1e6),
+        minYNm: Math.round(rb.minYMm * 1e6),
+        maxXNm: Math.round(rb.maxXMm * 1e6),
+        maxYNm: Math.round(rb.maxYMm * 1e6),
+      };
+      if (!boxInsideBoardPolygonNm(rbNm, opts.boardPolygon!, opts.boardHoles ?? [], 0)) {
+        reasons.push(`模块 ${m.moduleId} 的 regionBox 落入异形板外缺口或内部开孔区域`);
+      }
     }
 
     for (const fp of fixedPts) {
@@ -1677,7 +1944,7 @@ export function legalizeMacroModuleBoxes(
     edgeMarginMm?: number;
     minModuleGapMm?: number;
     fixedPointsByModule?: Map<string, Array<{ ref: string; xMm: number; yMm: number }>>;
-    minPartDimsByModule?: Map<string, { minDim: number; maxDim: number }>;
+    minPartDimsByModule?: Map<string, { minDim: number; maxDim: number; requiredMinW?: number; requiredMinH?: number }>;
   } = {},
 ): MacroModuleDraftBox[] {
   if (drafts.length === 0) return [];
@@ -1704,16 +1971,32 @@ export function legalizeMacroModuleBoxes(
       fixedBounds = { minXMm: minX, minYMm: minY, maxXMm: maxX, maxYMm: maxY };
     }
     const reqDims = opts.minPartDimsByModule?.get(d.moduleId);
-    const minW = Math.max(0.5, reqDims?.minDim ?? 0.5, fixedBounds ? fixedBounds.maxXMm - fixedBounds.minXMm : 0);
-    const minH = Math.max(0.5, reqDims?.minDim ?? 0.5, fixedBounds ? fixedBounds.maxYMm - fixedBounds.minYMm : 0);
+    const curW = d.regionBox.maxXMm - d.regionBox.minXMm;
+    const curH = d.regionBox.maxYMm - d.regionBox.minYMm;
+    let reqW = reqDims?.requiredMinW ?? reqDims?.minDim ?? 0.5;
+    let reqH = reqDims?.requiredMinH ?? reqDims?.minDim ?? 0.5;
+    // Guarantee the longer axis ALWAYS holds maxDim (never squish an elongated pin-header below its physical length!)
+    if (reqDims && reqDims.maxDim > 0) {
+      if (reqDims.maxDim > availH + 1e-3 && reqDims.maxDim <= availW + 1e-3) {
+        reqW = Math.max(reqW, reqDims.maxDim + 0.4);
+      } else if (reqDims.maxDim > availW + 1e-3 && reqDims.maxDim <= availH + 1e-3) {
+        reqH = Math.max(reqH, reqDims.maxDim + 0.4);
+      } else if (curW >= curH) {
+        reqW = Math.max(reqW, reqDims.maxDim + 0.2);
+      } else {
+        reqH = Math.max(reqH, reqDims.maxDim + 0.2);
+      }
+    }
+    const minW = Math.max(0.5, reqW, fixedBounds ? fixedBounds.maxXMm - fixedBounds.minXMm : 0);
+    const minH = Math.max(0.5, reqH, fixedBounds ? fixedBounds.maxYMm - fixedBounds.minYMm : 0);
     return {
       moduleId: d.moduleId,
       label: d.label,
       refs: d.refs.slice(),
       cx: d.centroidXMm,
       cy: d.centroidYMm,
-      w: Math.max(minW, d.regionBox.maxXMm - d.regionBox.minXMm),
-      h: Math.max(minH, d.regionBox.maxYMm - d.regionBox.minYMm),
+      w: Math.max(minW, curW),
+      h: Math.max(minH, curH),
       estArea: d.estimatedAreaMm2,
       hasFixed: fixedPts.length > 0,
       fixedBounds,
@@ -1978,16 +2261,48 @@ export async function runMacroFloorplanAdvisorDetailed(
     compSizesMm,
     compOriginalPosMm,
     hasSch,
+    grid8,
+    ignoredOutOfBoardLocks,
+    activeNetsForRefiner,
+    decoupSprings,
+    heatWeights,
+    domainIds,
+    interModuleCouplings,
+    categories,
+    boardPolygon,
+    boardHoles,
   } = built.meta;
 
   const margin = Math.max(0.0, opts.edgeMarginMm ?? 0.8);
   const minGap = Math.max(0.0, opts.minModuleGapMm ?? 0.8);
+  const availW = Math.max(0.1, boardMm.maxXMm - boardMm.minXMm - 2 * margin);
+  const availH = Math.max(0.1, boardMm.maxYMm - boardMm.minYMm - 2 * margin);
+  const edgePrefMap = normalizeEdgePreferenceMap(opts.edgePreferences);
+  const edgePrefsByComp: Array<CanonicalBoardEdge | null> = refs.map((r, i) => {
+    const modId = moduleIds[moduleIndexByComp[i]];
+    return edgePrefMap.get(r) ?? edgePrefMap.get(normalizeRef(r)) ?? edgePrefMap.get(modId) ?? null;
+  });
+
   let latencyMs = 0;
   let providerUsed: OrtExecutionProvider | 'none' = 'none';
+  let refinerStepsRun = 0;
+  let refinerMeanDecoupMm: number | null = null;
+  let refinerOverlapRatio = 0;
+  let orientedSizesMm = compSizesMm.slice();
   const componentPredictions: MacroComponentPrediction[] = [];
+  const advisorWarnings: string[] = [];
+  if (ignoredOutOfBoardLocks.length > 0) {
+    advisorWarnings.push(
+      `已自动解除 ${ignoredOutOfBoardLocks.length} 颗位于板框外的未摆器件锁（${ignoredOutOfBoardLocks.slice(0, 8).join(', ')}），由 Macro 在板框内重新落位`,
+    );
+  }
 
   if (allExplicitlyLocked) {
-    // P1-12: All components are explicitly fixed -> keep EVERY component at its exact original pose/coords without clearing lock_mask!
+    // P1-12: All components are explicitly fixed inside board -> keep EVERY component at exact original pose/coords!
+    orientedSizesMm = compSizesMm.map((sz, i) => {
+      const odd = (compOriginalPosMm[i].poseToken & 1) === 1;
+      return odd ? { w: sz.h, h: sz.w } : { w: sz.w, h: sz.h };
+    });
     for (let i = 0; i < V; i++) {
       const orig = compOriginalPosMm[i];
       componentPredictions.push({
@@ -2054,6 +2369,9 @@ export async function runMacroFloorplanAdvisorDetailed(
     latencyMs = res.latencyMs;
     providerUsed = res.providerUsed;
 
+    const qInit = new Float32Array(V * 2);
+    const rawPoses = new Array<number>(V);
+    const halosMm: Array<[number, number, number, number]> = new Array(V);
     for (let i = 0; i < V; i++) {
       const orig = compOriginalPosMm[i];
       const haloMm: [number, number, number, number] = [0, 0, 0, 0];
@@ -2061,9 +2379,65 @@ export async function runMacroFloorplanAdvisorDetailed(
         const raw = validOut.haloData[i * 4 + h];
         haloMm[h] = round3(Math.expm1(clamp(raw, 0, 5)));
       }
+      halosMm[i] = haloMm;
 
-      // P1-12: Explicitly fixed components MUST keep exact original position & pose (NEVER clamped/shifted by edgeMarginMm!)
       if (explicitLockedFlags[i]) {
+        qInit[i * 2] = (orig.xMm - cxMm) / diagMm;
+        qInit[i * 2 + 1] = (orig.yMm - cyMm) / diagMm;
+        rawPoses[i] = orig.poseToken;
+      } else {
+        qInit[i * 2] = validOut.qData[i * 2];
+        qInit[i * 2 + 1] = validOut.qData[i * 2 + 1];
+        let bestZ = 0;
+        let bestLogit = -Infinity;
+        for (let z = 0; z < 8; z++) {
+          const lg = validOut.poseData[i * 8 + z];
+          if (lg > bestLogit) {
+            bestLogit = lg;
+            bestZ = z;
+          }
+        }
+        rawPoses[i] = bestZ;
+      }
+    }
+
+    // Run 25-step `ref4_damped` proximal analytical refinement (WA-WL + decoupling springs + 8x8 density + thermal + A/D + edge prefs)
+    const refinerSteps = opts.refinerSteps !== undefined ? opts.refinerSteps : 25;
+    const refined = analyticalRefineMacroV21Damped({
+      V,
+      boardMm,
+      cxMm,
+      cyMm,
+      diagMm,
+      qInit,
+      lockMask: explicitLockedFlags,
+      lockPosMm: compOriginalPosMm.map((o) => ({ xMm: o.xMm, yMm: o.yMm })),
+      poseTokens: rawPoses,
+      compSizesMm,
+      halosMm,
+      grid8,
+      activeNets: activeNetsForRefiner,
+      decoupSprings,
+      heatWeights,
+      domainIds,
+      edgePrefsByComp,
+      edgeMarginMm: margin,
+      steps: refinerSteps,
+    });
+    refinerStepsRun = refined.stepsRun;
+    refinerMeanDecoupMm = refined.meanDecoupMm;
+    refinerOverlapRatio = refined.overlapRatio;
+    orientedSizesMm = refined.orientedSizesMm;
+
+    const loX = boardMm.minXMm + margin;
+    const hiX = boardMm.maxXMm - margin;
+    const loY = boardMm.minYMm + margin;
+    const hiY = boardMm.maxYMm - margin;
+
+    for (let i = 0; i < V; i++) {
+      const orig = compOriginalPosMm[i];
+      if (explicitLockedFlags[i]) {
+        // P1-12: Explicitly fixed components inside board MUST keep exact original position & pose
         componentPredictions.push({
           ref: refs[i],
           moduleId: moduleIds[moduleIndexByComp[i]],
@@ -2074,100 +2448,176 @@ export async function runMacroFloorplanAdvisorDetailed(
           poseToken: orig.poseToken,
           rotationDeg: orig.rotationDeg,
           isBottom: orig.isBottom,
-          haloMm,
+          haloMm: halosMm[i],
           locked: true,
         });
         continue;
       }
-
-      const qx = validOut.qData[i * 2];
-      const qy = validOut.qData[i * 2 + 1];
-      let bestZ = 0;
-      let bestLogit = -Infinity;
-      for (let z = 0; z < 8; z++) {
-        const lg = validOut.poseData[i * 8 + z];
-        if (lg > bestLogit) {
-          bestLogit = lg;
-          bestZ = z;
-        }
-      }
-      const rawX = cxMm + qx * diagMm;
-      const rawY = cyMm + qy * diagMm;
-      const loX = boardMm.minXMm + margin;
-      const hiX = boardMm.maxXMm - margin;
-      const loY = boardMm.minYMm + margin;
-      const hiY = boardMm.maxYMm - margin;
-      const xMm = round3(loX <= hiX ? clamp(rawX, loX, hiX) : rawX);
-      const yMm = round3(loY <= hiY ? clamp(rawY, loY, hiY) : rawY);
-
+      const pos = refined.posMm[i];
+      const z = refined.poseTokens[i];
+      const xMm = round3(loX <= hiX ? clamp(pos.xMm, loX, hiX) : pos.xMm);
+      const yMm = round3(loY <= hiY ? clamp(pos.yMm, loY, hiY) : pos.yMm);
       componentPredictions.push({
         ref: refs[i],
         moduleId: moduleIds[moduleIndexByComp[i]],
         xMm,
         yMm,
-        qx: round3(qx),
-        qy: round3(qy),
-        poseToken: bestZ,
-        rotationDeg: (((bestZ & 3) * 90) as 0 | 90 | 180 | 270),
-        isBottom: Boolean(bestZ & 4),
-        haloMm,
-        locked: lockedFlags[i],
+        qx: round3((xMm - cxMm) / diagMm),
+        qy: round3((yMm - cyMm) / diagMm),
+        poseToken: z,
+        rotationDeg: (((z & 3) * 90) as 0 | 90 | 180 | 270),
+        isBottom: Boolean(z & 4),
+        haloMm: halosMm[i],
+        locked: explicitLockedFlags[i],
       });
     }
   }
 
-  // Aggregate per-component predictions into module centroids, fixed-point envelopes & minimum dimensions
+  // Aggregate refined per-component predictions into module specs, fixed-point envelopes & minimum dimensions
   const density = Math.max(1.2, opts.densityFactor ?? 1.9);
   const fixedPointsByModule = new Map<string, Array<{ ref: string; xMm: number; yMm: number }>>();
-  const minPartDimsByModule = new Map<string, { minDim: number; maxDim: number }>();
+  const minPartDimsByModule = new Map<
+    string,
+    { minDim: number; maxDim: number; requiredMinW?: number; requiredMinH?: number }
+  >();
   const byMod = new Map<
     string,
-    { preds: MacroComponentPrediction[]; sumArea: number; maxW: number; maxH: number }
+    {
+      preds: MacroComponentPrediction[];
+      weightedSumX: number;
+      weightedSumY: number;
+      weightTotal: number;
+      sumArea: number;
+      sumHaloArea: number;
+      maxW: number;
+      maxH: number;
+      edgeVotes: Map<CanonicalBoardEdge, number>;
+    }
   >();
+
   for (let i = 0; i < V; i++) {
     const pred = componentPredictions[i];
-    const entry = byMod.get(pred.moduleId) ?? { preds: [], sumArea: 0, maxW: 0, maxH: 0 };
+    const sz = orientedSizesMm[i];
+    const halo = pred.haloMm;
+    const hx = Math.min(2.0, 0.35 * (halo[0] + halo[1]));
+    const hy = Math.min(2.0, 0.35 * (halo[2] + halo[3]));
+    const partArea = sz.w * sz.h;
+    const haloPartArea = (sz.w + hx) * (sz.h + hy);
+    const cat = categories[i];
+    // Weight anchor ICs & connectors higher so tiny passives don't dominate module centroid
+    const posWeight =
+      cat === 'IC' || cat === 'CONN'
+        ? Math.max(2.5, Math.sqrt(partArea))
+        : Math.max(0.6, Math.sqrt(partArea) * 0.5);
+
+    const entry = byMod.get(pred.moduleId) ?? {
+      preds: [],
+      weightedSumX: 0,
+      weightedSumY: 0,
+      weightTotal: 0,
+      sumArea: 0,
+      sumHaloArea: 0,
+      maxW: 0,
+      maxH: 0,
+      edgeVotes: new Map<CanonicalBoardEdge, number>(),
+    };
     entry.preds.push(pred);
-    entry.sumArea += compSizesMm[i].w * compSizesMm[i].h;
-    entry.maxW = Math.max(entry.maxW, compSizesMm[i].w);
-    entry.maxH = Math.max(entry.maxH, compSizesMm[i].h);
+    entry.weightedSumX += pred.xMm * posWeight;
+    entry.weightedSumY += pred.yMm * posWeight;
+    entry.weightTotal += posWeight;
+    entry.sumArea += partArea;
+    entry.sumHaloArea += haloPartArea;
+    entry.maxW = Math.max(entry.maxW, sz.w);
+    entry.maxH = Math.max(entry.maxH, sz.h);
+    const ep = edgePrefsByComp[i];
+    if (ep) {
+      entry.edgeVotes.set(ep, (entry.edgeVotes.get(ep) ?? 0) + (cat === 'CONN' ? 3 : 1));
+    }
     byMod.set(pred.moduleId, entry);
 
-    const pMin = Math.min(compSizesMm[i].w, compSizesMm[i].h);
-    const pMax = Math.max(compSizesMm[i].w, compSizesMm[i].h);
+    const pMin = Math.min(sz.w, sz.h);
+    const pMax = Math.max(sz.w, sz.h);
     const prevReq = minPartDimsByModule.get(pred.moduleId);
+    let reqMinW = prevReq?.requiredMinW ?? 0;
+    let reqMinH = prevReq?.requiredMinH ?? 0;
+    if (pMax > availH + 1e-3 && pMax <= availW + 1e-3) {
+      reqMinW = Math.max(reqMinW, pMax + 0.5);
+    } else if (pMax > availW + 1e-3 && pMax <= availH + 1e-3) {
+      reqMinH = Math.max(reqMinH, pMax + 0.5);
+    }
     minPartDimsByModule.set(pred.moduleId, {
       minDim: Math.max(prevReq?.minDim ?? 0, pMin),
       maxDim: Math.max(prevReq?.maxDim ?? 0, pMax),
+      ...(reqMinW > 0 ? { requiredMinW: reqMinW } : {}),
+      ...(reqMinH > 0 ? { requiredMinH: reqMinH } : {}),
     });
 
     if (explicitLockedFlags[i]) {
       const fList = fixedPointsByModule.get(pred.moduleId) ?? [];
-      fList.push({ ref: pred.ref, xMm: pred.xMm, yMm: pred.yMm });
+      // Clamp containment witness onto boardMm so edge-overhanging locked connectors (e.g. USB-C at x=-1.5)
+      // never deadlock verifyMacroModuleBoxesFeasibility while componentPredictions keeps exact lock_drift=0!
+      fList.push({
+        ref: pred.ref,
+        xMm: round3(clamp(pred.xMm, boardMm.minXMm, boardMm.maxXMm)),
+        yMm: round3(clamp(pred.yMm, boardMm.minYMm, boardMm.maxYMm)),
+      });
       fixedPointsByModule.set(pred.moduleId, fList);
     }
   }
 
   const rawDrafts: MacroModuleDraftBox[] = [];
+  const partitionSpecs: PartitionModuleSpec[] = [];
+  const partitionSpecByMod = new Map<string, PartitionModuleSpec>();
+
   for (const [modId, info] of byMod.entries()) {
-    const n = info.preds.length;
-    const sumX = info.preds.reduce((s, p) => s + p.xMm, 0);
-    const sumY = info.preds.reduce((s, p) => s + p.yMm, 0);
-    const mcx = sumX / n;
-    const mcy = sumY / n;
+    const mcx = info.weightedSumX / Math.max(1e-6, info.weightTotal);
+    const mcy = info.weightedSumY / Math.max(1e-6, info.weightTotal);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const p of info.preds) {
       minX = Math.min(minX, p.xMm); maxX = Math.max(maxX, p.xMm);
       minY = Math.min(minY, p.yMm); maxY = Math.max(maxY, p.yMm);
     }
-    const targetArea = Math.max(4.0, info.sumArea * density);
+    const reqDims = minPartDimsByModule.get(modId) ?? { minDim: 1, maxDim: 1 };
+    const targetArea = Math.max(4.0, info.sumArea * density, info.sumHaloArea * Math.max(1.25, density * 0.78));
     const predW = Math.max(info.maxW, maxX - minX + 2.0);
     const predH = Math.max(info.maxH, maxY - minY + 2.0);
-    const ratio = clamp(predW / Math.max(0.5, predH), 0.45, 2.2);
-    const minNeedW = info.maxW + 1.0;
-    const minNeedH = info.maxH + 1.0;
-    const boxW = Math.max(minNeedW, predW * 0.65, Math.sqrt(targetArea * ratio), maxX - minX + 0.5);
-    const boxH = Math.max(minNeedH, predH * 0.65, Math.sqrt(targetArea / ratio), maxY - minY + 0.5);
+    // Allow elongated aspect ratios when a long component genuinely requires a board-edge strip
+    const naturalMaxRatio = Math.max(2.2, (reqDims.maxDim + 2.0) / Math.max(2.0, reqDims.minDim + 2.0));
+    const ratio = clamp(predW / Math.max(0.5, predH), 1.0 / naturalMaxRatio, naturalMaxRatio);
+    const minNeedW = Math.max(info.maxW + 0.6, reqDims.requiredMinW ?? 0);
+    const minNeedH = Math.max(info.maxH + 0.6, reqDims.requiredMinH ?? 0);
+    const boxW = Math.max(minNeedW, predW * 0.68, Math.sqrt(targetArea * ratio), maxX - minX + 0.5);
+    const boxH = Math.max(minNeedH, predH * 0.68, Math.sqrt(targetArea / ratio), maxY - minY + 0.5);
+
+    let preferredEdge: CanonicalBoardEdge | null = edgePrefMap.get(modId) ?? null;
+    if (!preferredEdge && info.edgeVotes.size > 0) {
+      let bestVotes = 0;
+      for (const [edge, votes] of info.edgeVotes.entries()) {
+        if (votes > bestVotes) {
+          bestVotes = votes;
+          preferredEdge = edge;
+        }
+      }
+    }
+
+    const spec: PartitionModuleSpec = {
+      moduleId: modId,
+      label: moduleLabels[modId] ?? modId,
+      refs: info.preds.map((p) => p.ref),
+      targetCx: mcx,
+      targetCy: mcy,
+      footprintAreaMm2: info.sumArea,
+      desiredAreaMm2: targetArea,
+      minPartDimMm: reqDims.minDim,
+      maxPartDimMm: reqDims.maxDim,
+      requiredMinWMm: Math.max(reqDims.requiredMinW ?? reqDims.minDim, 1.0),
+      requiredMinHMm: Math.max(reqDims.requiredMinH ?? reqDims.minDim, 1.0),
+      preferredEdge,
+      fixedPoints: fixedPointsByModule.get(modId) ?? [],
+    };
+    partitionSpecs.push(spec);
+    partitionSpecByMod.set(modId, spec);
+
     rawDrafts.push({
       moduleId: modId,
       label: moduleLabels[modId] ?? modId,
@@ -2185,25 +2635,100 @@ export async function runMacroFloorplanAdvisorDetailed(
     });
   }
 
-  let modules = legalizeMacroModuleBoxes(rawDrafts, boardMm, {
+  // Evaluate multi-candidate partitions: Guillotine (full-board, long-part-safe) + direct legalized Macro boxes
+  const anyExplicitFixed = fixedPointsByModule.size > 0;
+  const usableBox: RegionBoxMm = {
+    minXMm: boardMm.minXMm + margin,
+    minYMm: boardMm.minYMm + margin,
+    maxXMm: boardMm.maxXMm - margin,
+    maxYMm: boardMm.maxYMm - margin,
+  };
+
+  const candidates: ScoredPartitionCandidate[] = [];
+  const evalCandidate = (strategy: string, boxes: MacroModuleDraftBox[] | null) => {
+    if (!boxes || boxes.length !== partitionSpecs.length) return;
+    const chk = verifyMacroModuleBoxesFeasibility(boxes, boardMm, {
+      edgeMarginMm: margin,
+      minModuleGapMm: minGap,
+      fixedPointsByModule,
+      minPartDimsByModule,
+      boardPolygon,
+      boardHoles,
+      boardOutlineKind: built.meta.boardOutlineKind,
+    });
+    candidates.push(
+      scoreMacroPartitionCandidate(
+        strategy,
+        boxes,
+        partitionSpecByMod,
+        interModuleCouplings,
+        boardMm,
+        margin,
+        chk.feasible,
+        boardPolygon,
+        boardHoles,
+      ),
+    );
+  };
+
+  const directLegalized = legalizeMacroModuleBoxes(rawDrafts, boardMm, {
     edgeMarginMm: margin,
     minModuleGapMm: minGap,
     fixedPointsByModule,
     minPartDimsByModule,
   });
+  evalCandidate('macro_refined_legalized', directLegalized);
 
-  // Optional Rust `LEGALIZE` check on module macro bounding boxes (P1-12/13: lock fixed modules + post-verify ID coverage & feasibility!)
+  if (!anyExplicitFixed && partitionSpecs.length >= 1) {
+    evalCandidate('macro_guillotine_auto', buildGuillotinePartition(partitionSpecs, usableBox, minGap, 'auto'));
+    if (partitionSpecs.length >= 2) {
+      evalCandidate('macro_guillotine_h', buildGuillotinePartition(partitionSpecs, usableBox, minGap, 'horizontal_first'));
+      evalCandidate('macro_guillotine_v', buildGuillotinePartition(partitionSpecs, usableBox, minGap, 'vertical_first'));
+    }
+  }
+
+  const feasibleCands = candidates.filter((c) => c.feasible).sort((a, b) => b.totalScore - a.totalScore);
+  let winningCand = feasibleCands[0] ?? candidates[0];
+  let modules = winningCand ? winningCand.boxes : directLegalized;
+  let winningStrategy = winningCand?.strategy ?? 'macro_refined_legalized';
+
+  // Optional Rust `LEGALIZE` check on module macro bounding boxes:
+  // Pass un-inset `boardMm` with `edgeClearanceNm = margin` (eliminating double-inset!) and only accept
+  // Rust adjustments when they improve polygon containment or preserve edgeComplianceScore & totalScore.
   let legalizedByRust = false;
+  const preRustScore = scoreMacroPartitionCandidate(
+    winningStrategy,
+    modules,
+    partitionSpecByMod,
+    interModuleCouplings,
+    boardMm,
+    margin,
+    true,
+    boardPolygon,
+    boardHoles,
+  );
+  const preRustFeasible = verifyMacroModuleBoxesFeasibility(modules, boardMm, {
+    edgeMarginMm: margin,
+    minModuleGapMm: minGap,
+    fixedPointsByModule,
+    minPartDimsByModule,
+    boardPolygon,
+    boardHoles,
+    boardOutlineKind: built.meta.boardOutlineKind,
+  }).feasible;
   if (opts.legalizeWithRust !== false && modules.length >= 2) {
     try {
       const rustRes = await legalizePcbLayoutWithRustWorker({
         usable: {
-          minXNm: Math.round((boardMm.minXMm + margin) * 1e6),
-          minYNm: Math.round((boardMm.minYMm + margin) * 1e6),
-          maxXNm: Math.round((boardMm.maxXMm - margin) * 1e6),
-          maxYNm: Math.round((boardMm.maxYMm - margin) * 1e6),
+          minXNm: Math.round(boardMm.minXMm * 1e6),
+          minYNm: Math.round(boardMm.minYMm * 1e6),
+          maxXNm: Math.round(boardMm.maxXMm * 1e6),
+          maxYNm: Math.round(boardMm.maxYMm * 1e6),
         },
-        edgeClearanceNm: 100_000,
+        ...(boardPolygon && boardPolygon.length >= 3 && built.meta.boardOutlineKind !== 'rect'
+          ? { outerPolygon: boardPolygon, ...(boardHoles?.length ? { holes: boardHoles } : {}) }
+          : {}),
+        edgeClearanceNm: Math.round(margin * 1e6),
         partClearanceNm: Math.round(minGap * 1e6),
         gridNm: 100_000,
         obstacles: [],
@@ -2249,10 +2774,28 @@ export async function runMacroFloorplanAdvisorDetailed(
             minModuleGapMm: minGap,
             fixedPointsByModule,
             minPartDimsByModule,
+            boardPolygon,
+            boardHoles,
+            boardOutlineKind: built.meta.boardOutlineKind,
           });
           if (rustCheck.feasible) {
-            modules = candidateModules;
-            legalizedByRust = true;
+            const rustScore = scoreMacroPartitionCandidate(
+              winningStrategy,
+              candidateModules,
+              partitionSpecByMod,
+              interModuleCouplings,
+              boardMm,
+              margin,
+              true,
+              boardPolygon,
+              boardHoles,
+            );
+            const preservesEdgePrefs = rustScore.edgeComplianceScore >= preRustScore.edgeComplianceScore - 1e-6;
+            const nonDegrading = rustScore.totalScore >= preRustScore.totalScore - 1.5;
+            if (!preRustFeasible || (preservesEdgePrefs && nonDegrading)) {
+              modules = candidateModules;
+              legalizedByRust = true;
+            }
           }
         }
       }
@@ -2267,6 +2810,9 @@ export async function runMacroFloorplanAdvisorDetailed(
     minModuleGapMm: minGap,
     fixedPointsByModule,
     minPartDimsByModule,
+    boardPolygon,
+    boardHoles,
+    boardOutlineKind: built.meta.boardOutlineKind,
   });
   if (!finalCheck.feasible) {
     return {
@@ -2276,6 +2822,18 @@ export async function runMacroFloorplanAdvisorDetailed(
       issues: finalCheck.reasons,
     };
   }
+
+  const finalScore = scoreMacroPartitionCandidate(
+    winningStrategy,
+    modules,
+    partitionSpecByMod,
+    interModuleCouplings,
+    boardMm,
+    margin,
+    true,
+    boardPolygon,
+    boardHoles,
+  );
 
   return {
     ok: true,
@@ -2289,6 +2847,16 @@ export async function runMacroFloorplanAdvisorDetailed(
       componentPredictions,
       modules,
       legalizedByRust,
+      metrics: {
+        strategy: winningStrategy,
+        refinerSteps: refinerStepsRun,
+        meanDecoupMm: refinerMeanDecoupMm,
+        overlapRatio: refinerOverlapRatio,
+        macroCrossings: finalScore.macroCrossings,
+        weightedManhattanMm: finalScore.weightedManhattanMm,
+        candidatesEvaluated: candidates.length,
+      },
+      ...(advisorWarnings.length > 0 ? { warnings: advisorWarnings } : {}),
     },
   };
 }

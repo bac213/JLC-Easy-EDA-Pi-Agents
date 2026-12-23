@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -22,6 +23,10 @@ export interface WebPageFetchResult {
   title?: string;
   content?: string;
   truncated?: boolean;
+  total_chars?: number;
+  total_lines?: number;
+  saved_path?: string;
+  hint?: string;
   error?: string;
 }
 
@@ -32,6 +37,7 @@ export interface UnifiedWebSearchInput {
   fetch_top?: number;
   engines?: string[];
   max_content_chars?: number;
+  cwd?: string;
 }
 
 export interface UnifiedWebSearchOutput {
@@ -52,7 +58,106 @@ export interface SearchProvider {
 const DEFAULT_FREE_ENGINES = ['bing', 'sogou', 'duckduckgo', 'baidu', 'csdn'] as const;
 const MAX_SNIPPET_CHARS = 360;
 const DEFAULT_MAX_CONTENT_CHARS = 3500;
+const MAX_CONTENT_CHARS_CAP = 12000;
+const MAX_SAVED_WEB_CHARS = 512 * 1024;
 const ENGINE_TIMEOUT_MS = 8000;
+const DEEPSEEK_AUTH_COOLDOWN_MS = 15 * 60 * 1000;
+
+const deepseekCooldownByKeyHash = new Map<string, { until: number; reason: string }>();
+
+function hashKeyPrefix(key: string): string {
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 12);
+}
+
+function getDeepSeekCooldownReason(apiKey: string): string | null {
+  const entry = deepseekCooldownByKeyHash.get(hashKeyPrefix(apiKey));
+  if (!entry) return null;
+  if (Date.now() >= entry.until) {
+    deepseekCooldownByKeyHash.delete(hashKeyPrefix(apiKey));
+    return null;
+  }
+  return entry.reason;
+}
+
+function tripDeepSeekCooldown(apiKey: string, status: number): void {
+  if (status === 401 || status === 402 || status === 403) {
+    const label =
+      status === 402
+        ? 'HTTP 402（余额不足或未开通 Search 工具包，15 分钟内自动跳过）'
+        : `HTTP ${status}（鉴权/权限拒绝，15 分钟内自动跳过）`;
+    deepseekCooldownByKeyHash.set(hashKeyPrefix(apiKey), {
+      until: Date.now() + DEEPSEEK_AUTH_COOLDOWN_MS,
+      reason: label,
+    });
+  }
+}
+
+const DIRECT_TEXT_HOST_RE = /^(?:raw\.githubusercontent\.com|gist\.githubusercontent\.com|cdn\.jsdelivr\.net)$/i;
+const DIRECT_TEXT_EXT_RE = /\.(?:json|txt|md|markdown|yaml|yml|csv|xml|ini|cfg|conf|h|hpp|c|cpp|cc|py|ts|js|dts|dtsi|ld|syscfg)$/i;
+
+function isDirectTextUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (DIRECT_TEXT_HOST_RE.test(u.hostname)) return true;
+    return DIRECT_TEXT_EXT_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function inferSavedWebExtension(rawUrl: string, contentType = ''): string {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('json')) return '.json';
+  try {
+    const ext = path.extname(new URL(rawUrl).pathname).toLowerCase();
+    if (ext && /^\.(?:json|txt|md|yaml|yml|csv|xml|h|hpp|c|cpp|py|ts|js|dts|dtsi|ld)$/.test(ext)) {
+      return ext;
+    }
+  } catch {
+    // fallback
+  }
+  return '.txt';
+}
+
+function persistTruncatedWebContent(
+  cwd: string | undefined,
+  url: string,
+  fullText: string,
+  contentType = '',
+): { saved_path: string; total_chars: number; total_lines: number; hint: string } | null {
+  const dir = (cwd ?? '').trim();
+  if (!dir) return null;
+  try {
+    if (!fs.existsSync(dir)) return null;
+    const capped = fullText.length > MAX_SAVED_WEB_CHARS ? fullText.slice(0, MAX_SAVED_WEB_CHARS) : fullText;
+    const totalChars = capped.length;
+    const totalLines = capped.split('\n').length;
+    const outDir = path.join(dir, '.eda-agent', 'offload', 'web');
+    fs.mkdirSync(outDir, { recursive: true });
+    let slug = 'page';
+    try {
+      const u = new URL(url);
+      const tail = path.basename(u.pathname).replace(/\.[^.]+$/, '') || u.hostname;
+      slug = tail.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 40) || 'page';
+    } catch {
+      slug = 'page';
+    }
+    const ext = inferSavedWebExtension(url, contentType);
+    const hash = crypto.createHash('sha256').update(`${url}\n${capped.slice(0, 4096)}\n${totalChars}`).digest('hex').slice(0, 8);
+    const filename = `${slug}-${hash}${ext}`;
+    const absPath = path.join(outDir, filename);
+    fs.writeFileSync(absPath, capped, 'utf8');
+    const relPath = `.eda-agent/offload/web/${filename}`;
+    return {
+      saved_path: relPath,
+      total_chars: totalChars,
+      total_lines: totalLines,
+      hint: `正文已截断预览，完整内容已无损落盘至 ${relPath}（共 ${totalLines} 行 / ${totalChars} 字符）。请直接用 read(path="${relPath}", offset=..., limit=...) 分段精读剩余内容，勿重复抓取或误调 fetch_datasheet。`,
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface OpenWebSearchRuntime {
   services: {
@@ -113,11 +218,17 @@ function cleanText(raw: string | undefined, maxLen: number): string {
   return `${compact.slice(0, Math.max(0, maxLen - 3))}...`;
 }
 
-function cleanMarkdown(raw: string | undefined, maxLen: number): { text: string; truncated: boolean } {
-  if (!raw) return { text: '', truncated: false };
-  const normalized = raw.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  if (normalized.length <= maxLen) return { text: normalized, truncated: false };
-  return { text: `${normalized.slice(0, maxLen)}\n...(truncated)`, truncated: true };
+function cleanMarkdown(
+  raw: string | undefined,
+  maxLen: number,
+  preserveRawLayout = false,
+): { text: string; fullText: string; truncated: boolean } {
+  if (!raw) return { text: '', fullText: '', truncated: false };
+  const normalized = preserveRawLayout
+    ? raw.replace(/\r\n/g, '\n').trim()
+    : raw.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (normalized.length <= maxLen) return { text: normalized, fullText: normalized, truncated: false };
+  return { text: `${normalized.slice(0, maxLen)}\n...(truncated)`, fullText: normalized, truncated: true };
 }
 
 /**
@@ -198,6 +309,7 @@ async function searchDeepSeek(
     }),
   });
   if (!res.ok) {
+    tripDeepSeekCooldown(apiKey, res.status);
     throw new Error(`DeepSeek Search HTTP ${res.status}`);
   }
   const json = (await res.json()) as {
@@ -224,7 +336,12 @@ async function fetchDeepSeekPage(
   apiKey: string,
   url: string,
   maxChars: number,
+  cwd?: string,
 ): Promise<WebPageFetchResult> {
+  const cooldownReason = getDeepSeekCooldownReason(apiKey);
+  if (cooldownReason) {
+    return { url, ok: false, source: 'deepseek', error: `DeepSeek Fetch ${cooldownReason}` };
+  }
   try {
     const res = await fetch('https://api.deepseek.com/v1/tools/fetch', {
       method: 'POST',
@@ -236,11 +353,13 @@ async function fetchDeepSeekPage(
       body: JSON.stringify({ url }),
     });
     if (!res.ok) {
+      tripDeepSeekCooldown(apiKey, res.status);
       return { url, ok: false, source: 'deepseek', error: `DeepSeek Fetch HTTP ${res.status}` };
     }
     const json = (await res.json()) as { title?: string; content?: string; markdown?: string };
     const raw = json.content || json.markdown || '';
-    const { text, truncated } = cleanMarkdown(raw, maxChars);
+    const { text, fullText, truncated } = cleanMarkdown(raw, maxChars);
+    const saved = truncated ? persistTruncatedWebContent(cwd, url, fullText) : null;
     return {
       url,
       ok: Boolean(text),
@@ -248,6 +367,7 @@ async function fetchDeepSeekPage(
       ...(json.title ? { title: cleanText(json.title, 160) } : {}),
       content: text,
       truncated,
+      ...(saved ?? {}),
       ...(!text ? { error: '页面内容为空' } : {}),
     };
   } catch (err) {
@@ -308,7 +428,10 @@ async function searchBingDirectFallback(query: string, limit: number): Promise<W
       description?: string;
     }>;
   };
-  const url = `https://cn.bing.com/search?q=${encodeURIComponent(query)}&setlang=zh-CN&ensearch=0`;
+  const hasCjk = /[\u4e00-\u9fff]/.test(query);
+  const url = hasCjk
+    ? `https://cn.bing.com/search?q=${encodeURIComponent(query)}&setlang=zh-CN&ensearch=0`
+    : `https://cn.bing.com/search?q=${encodeURIComponent(query)}&ensearch=1`;
   const res = await fetch(url, {
     signal: AbortSignal.timeout(ENGINE_TIMEOUT_MS),
     redirect: 'follow',
@@ -316,7 +439,7 @@ async function searchBingDirectFallback(query: string, limit: number): Promise<W
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Accept-Language': hasCjk ? 'zh-CN,zh;q=0.9,en;q=0.8' : 'en-US,en;q=0.9,zh-CN;q=0.6',
     },
   });
   if (!res.ok) throw new Error(`cn.bing HTTP ${res.status}`);
@@ -339,7 +462,10 @@ async function searchBingDirectFallback(query: string, limit: number): Promise<W
  */
 function hasQueryRelevance(query: string, results: WebSearchResult[]): boolean {
   if (results.length === 0) return false;
-  const cleaned = query.replace(/\bsite:[^\s]+/gi, ' ').trim();
+  const cleaned = query
+    .replace(/\bsite:[^\s]+/gi, ' ')
+    .replace(/["'“”‘’`]/g, ' ')
+    .trim();
   const tokens = cleaned
     .split(/[\s,，、/|+()（）-]+/)
     .map((t) => t.trim().toLowerCase())
@@ -413,6 +539,7 @@ async function runOpenWebSearchEngine(
 async function fetchPageWithOpenWebSearch(
   url: string,
   maxChars: number,
+  cwd?: string,
 ): Promise<WebPageFetchResult> {
   const runtime = await getOpenWebSearchRuntime();
   if (!runtime) {
@@ -439,7 +566,7 @@ async function fetchPageWithOpenWebSearch(
     } else {
       rawRes = await runtime.services.fetchWeb.execute({
         url,
-        maxChars: Math.min(maxChars + 500, 12000),
+        maxChars: cwd ? 60000 : Math.min(maxChars + 500, MAX_CONTENT_CHARS_CAP),
         readability: true,
         includeLinks: false,
       });
@@ -459,7 +586,8 @@ async function fetchPageWithOpenWebSearch(
         '';
     }
 
-    const { text, truncated } = cleanMarkdown(rawText, maxChars);
+    const { text, fullText, truncated } = cleanMarkdown(rawText, maxChars);
+    const saved = truncated ? persistTruncatedWebContent(cwd, url, fullText) : null;
     return {
       url,
       ok: Boolean(text),
@@ -467,6 +595,7 @@ async function fetchPageWithOpenWebSearch(
       ...(title ? { title } : {}),
       content: text,
       truncated,
+      ...(saved ?? {}),
       ...(!text ? { error: '未能提取到有效正文' } : {}),
     };
   } catch (err) {
@@ -482,6 +611,7 @@ async function fetchPageWithOpenWebSearch(
 async function fetchPageDirectFallback(
   url: string,
   maxChars: number,
+  cwd?: string,
 ): Promise<WebPageFetchResult> {
   try {
     const parsed = new URL(url);
@@ -502,7 +632,7 @@ async function fetchPageDirectFallback(
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-        Accept: 'text/markdown,text/plain,text/html;q=0.9,*/*;q=0.8',
+        Accept: 'application/json,text/markdown,text/plain,text/html;q=0.9,*/*;q=0.8',
       },
     });
     if (!res.ok) {
@@ -520,7 +650,8 @@ async function fetchPageDirectFallback(
     const raw = await res.text();
     let extracted = raw;
     let title: string | undefined;
-    if (ct.includes('html') || /^\s*<!doctype\s+html|<html[\s>]/i.test(raw)) {
+    const isHtml = ct.includes('html') || /^\s*<!doctype\s+html|<html[\s>]/i.test(raw);
+    if (isHtml) {
       const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
       if (m) title = cleanText(m[1], 160);
       extracted = raw
@@ -534,7 +665,9 @@ async function fetchPageDirectFallback(
         .replace(/&lt;/g, '<')
         .replace(/&gt;/g, '>');
     }
-    const { text, truncated } = cleanMarkdown(extracted, maxChars);
+    const preserveLayout = !isHtml;
+    const { text, fullText, truncated } = cleanMarkdown(extracted, maxChars, preserveLayout);
+    const saved = truncated ? persistTruncatedWebContent(cwd, url, fullText, ct) : null;
     return {
       url,
       ok: Boolean(text),
@@ -542,6 +675,7 @@ async function fetchPageDirectFallback(
       ...(title ? { title } : {}),
       content: text,
       truncated,
+      ...(saved ?? {}),
       ...(!text ? { error: '未能提取到有效正文' } : {}),
     };
   } catch (err) {
@@ -554,14 +688,23 @@ async function fetchPageDirectFallback(
   }
 }
 
-export async function fetchWebPage(url: string, maxChars = DEFAULT_MAX_CONTENT_CHARS): Promise<WebPageFetchResult> {
+export async function fetchWebPage(
+  url: string,
+  maxChars = DEFAULT_MAX_CONTENT_CHARS,
+  cwd?: string,
+): Promise<WebPageFetchResult> {
+  // Fast path: raw GitHub / JSON / code / plaintext files bypass HTML scrapers and DeepSeek Fetch directly
+  if (isDirectTextUrl(url)) {
+    const directFirst = await fetchPageDirectFallback(url, maxChars, cwd);
+    if (directFirst.ok) return directFirst;
+  }
   const dsKey = resolveDeepSeekApiKey();
-  if (dsKey) {
-    const dsRes = await fetchDeepSeekPage(dsKey, url, maxChars);
+  if (dsKey && !getDeepSeekCooldownReason(dsKey)) {
+    const dsRes = await fetchDeepSeekPage(dsKey, url, maxChars, cwd);
     if (dsRes.ok) return dsRes;
   }
   const owsRes = await Promise.race([
-    fetchPageWithOpenWebSearch(url, maxChars),
+    fetchPageWithOpenWebSearch(url, maxChars, cwd),
     new Promise<WebPageFetchResult>((resolve) =>
       setTimeout(
         () => resolve({ url, ok: false, source: 'open-websearch', error: 'open-websearch fetch timed out' }),
@@ -570,7 +713,7 @@ export async function fetchWebPage(url: string, maxChars = DEFAULT_MAX_CONTENT_C
     ),
   ]);
   if (owsRes.ok) return owsRes;
-  const directRes = await fetchPageDirectFallback(url, maxChars);
+  const directRes = await fetchPageDirectFallback(url, maxChars, cwd);
   return directRes.ok ? directRes : owsRes;
 }
 
@@ -598,7 +741,8 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
   const query = (input.query ?? '').trim();
   const limit = Math.min(Math.max(1, input.limit ?? 5), 10);
   const fetchTop = Math.min(Math.max(0, input.fetch_top ?? 0), 2);
-  const maxContentChars = Math.min(Math.max(500, input.max_content_chars ?? DEFAULT_MAX_CONTENT_CHARS), 8000);
+  const maxContentChars = Math.min(Math.max(500, input.max_content_chars ?? DEFAULT_MAX_CONTENT_CHARS), MAX_CONTENT_CHARS_CAP);
+  const cwd = input.cwd?.trim() || undefined;
   const explicitFetchUrls = Array.isArray(input.fetch_urls)
     ? input.fetch_urls.map((u) => String(u).trim()).filter((u) => /^https?:\/\//i.test(u)).slice(0, 3)
     : [];
@@ -610,7 +754,7 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
   // URL-only fetch mode
   if (!query && explicitFetchUrls.length > 0) {
     const pages = await Promise.all(
-      explicitFetchUrls.map((u) => fetchWebPage(u, maxContentChars)),
+      explicitFetchUrls.map((u) => fetchWebPage(u, maxContentChars, cwd)),
     );
     return {
       ok: pages.some((p) => p.ok),
@@ -658,6 +802,11 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
           tried.push({ provider: 'deepseek', status: 'error', reason: '未配置 DEEPSEEK_API_KEY' });
           continue;
         }
+        const cooldownReason = getDeepSeekCooldownReason(dsKey);
+        if (cooldownReason) {
+          tried.push({ provider: 'deepseek', status: 'error', reason: `已熔断跳过: ${cooldownReason}` });
+          continue;
+        }
         hits = await searchDeepSeek(dsKey, query, limit, false);
       } else if (engine === 'tavily') {
         if (!tavilyKey) {
@@ -701,6 +850,23 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
     }
   }
 
+  // Fallback retry once without exact quotes when all engines returned 0 results
+  if (collected.length === 0 && /["“”]/.test(query)) {
+    const relaxedQuery = query.replace(/["“”]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (relaxedQuery && relaxedQuery !== query) {
+      try {
+        const directHits = await searchBingDirectFallback(relaxedQuery, limit);
+        if (directHits.length > 0 && hasQueryRelevance(relaxedQuery, directHits)) {
+          collected = dedupeResults(directHits, limit);
+          providerUsed = 'bing(unquoted)';
+          tried.push({ provider: 'bing(unquoted)', status: 'ok', count: collected.length });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
   // Optional one-shot content fetch (either explicit fetch_urls or top N search results)
   const urlsToFetch =
     explicitFetchUrls.length > 0
@@ -711,7 +877,7 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
 
   let fetchedPages: WebPageFetchResult[] | undefined;
   if (urlsToFetch.length > 0) {
-    fetchedPages = await Promise.all(urlsToFetch.map((u) => fetchWebPage(u, maxContentChars)));
+    fetchedPages = await Promise.all(urlsToFetch.map((u) => fetchWebPage(u, maxContentChars, cwd)));
   }
 
   return {

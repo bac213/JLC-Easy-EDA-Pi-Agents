@@ -1,0 +1,1458 @@
+/**
+ * Stage 1 · Board-Free Local Block Synthesizer (`ModuleBlock`).
+ *
+ * Completely decoupled from the real PCB board outline: every module is synthesized in a
+ * clean virtual `(0, 0)` local coordinate frame so out-of-board footprints, guessed red boxes,
+ * and cross-module collisions NEVER interfere with local placement quality.
+ *
+ * Outputs exact non-rectangular `ModuleBlock`s with real `collisionRects[]`, real external
+ * boundary `ports[]`, and multi-shape `variants[]` for Stage 2 Macro Tetris packing.
+ */
+import type { PcbConstraints } from '@eda-pi/protocol';
+import { classifyGnnNet } from './gnnSubcircuit.js';
+import { resolveNetRoutingRule } from './localStageService.js';
+import {
+  buildMicroHybridProposal,
+  evaluateProposalWithMicroJudge,
+  type MicroJudgeDefectAlert,
+  type MicroPlacerOptions,
+} from './microLayoutPlacer.js';
+import {
+  buildModuleBlockVariantFromPoses,
+  type BlockJudgeAlert,
+  type BlockPortSpec,
+  type BlockPreviewRoute,
+  type BlockRotationDeg,
+  type CardinalSide,
+  type ModuleBlock,
+  type ModuleBlockVariant,
+} from './moduleBlock.js';
+import { computeMovedPartBoundsNm, normalizeAngleDeg, normalizeRefKey } from './pcbPatch.js';
+import type { Proposal } from './peripheralPolicy.js';
+import { pose } from './pose.js';
+import {
+  route3DWithRustWorker,
+  type Route3DConnectionInput,
+  type Route3DObstacleInput,
+  type Route3DPadInput,
+} from './rustCoreBridge.js';
+import type { Body, Pin, Scene } from './scene.js';
+
+export interface BlockPartNudge {
+  ref: string;
+  dxMm?: number;
+  dyMm?: number;
+  xMm?: number;
+  yMm?: number;
+  /** Relative CCW rotation delta in degrees (90 / 180 / 270 / -90). */
+  rotateDeg?: number;
+  /** Absolute rotation in degrees (0 / 90 / 180 / 270). */
+  rotationDeg?: number;
+  layer?: 1 | 2;
+}
+
+export type BuiltinBlockStrategy =
+  | 'block.ic_star_micro'
+  | 'block.passive_array'
+  | 'block.power_loop'
+  | 'block.edge_connector_bank'
+  | 'block.circular_array';
+
+export interface SynthesizeBlockOptions {
+  blockId: string;
+  title?: string;
+  refs: string[];
+  anchorRef?: string;
+  edgePreference?: CardinalSide | null;
+  domain?: ModuleBlock['domain'];
+  heatWeight?: number;
+  netMeta?: Record<string, { signal_class?: string; priority?: 'critical' | 'high' | 'normal' | 'low' }>;
+  /** Optional persisted project constraints (`net_rules`, `priority_targets`, etc.). */
+  constraints?: PcbConstraints | null;
+  /** Strategy-specific tuning parameters. */
+  params?: Record<string, unknown>;
+}
+
+const r4 = (n: number) => Math.round(n * 10000) / 10000;
+const finiteNum = (v: unknown, fallback: number): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+/** Exact bounds offsets around component insertion point (handles asymmetric / pin-1 origin footprints!). */
+function bodyOffsetsMm(b: Body): { left: number; right: number; bottom: number; top: number; w: number; h: number } {
+  const left = (b.xNm - b.bounds.minXNm) / 1e6;
+  const right = (b.bounds.maxXNm - b.xNm) / 1e6;
+  const bottom = (b.yNm - b.bounds.minYNm) / 1e6;
+  const top = (b.bounds.maxYNm - b.yNm) / 1e6;
+  return {
+    left,
+    right,
+    bottom,
+    top,
+    w: Math.max(0.6, left + right),
+    h: Math.max(0.6, bottom + top),
+  };
+}
+
+function resolveModuleBodies(scene: Scene, refs: readonly string[]): Body[] {
+  const byRef = new Map<string, Body>();
+  for (const p of scene.parts) byRef.set(normalizeRefKey(p.ref), p);
+  const out: Body[] = [];
+  const seen = new Set<string>();
+  for (const r of refs) {
+    const k = normalizeRefKey(r);
+    if (!k || seen.has(k)) continue;
+    const body = byRef.get(k);
+    if (body) {
+      seen.add(k);
+      out.push(body);
+    }
+  }
+  return out;
+}
+
+function pickDefaultAnchor(bodies: readonly Body[], explicitAnchorRef?: string): Body {
+  if (explicitAnchorRef) {
+    const found = bodies.find((b) => normalizeRefKey(b.ref) === normalizeRefKey(explicitAnchorRef));
+    if (found) return found;
+  }
+  // Prefer highest pin-count IC / active component, then largest footprint area
+  return [...bodies].sort((a, b) => {
+    const icA = /^(?:U|IC)\d*/i.test(a.ref) ? 1 : 0;
+    const icB = /^(?:U|IC)\d*/i.test(b.ref) ? 1 : 0;
+    if (icA !== icB) return icB - icA;
+    if (a.pins.length !== b.pins.length) return b.pins.length - a.pins.length;
+    const areaA = (a.bounds.maxXNm - a.bounds.minXNm) * (a.bounds.maxYNm - a.bounds.minYNm);
+    const areaB = (b.bounds.maxXNm - b.bounds.minXNm) * (b.bounds.maxYNm - b.bounds.minYNm);
+    return areaB - areaA;
+  })[0];
+}
+
+function translateBodyNm(b: Body, dxNm: number, dyNm: number): Body {
+  return {
+    ...b,
+    xNm: b.xNm + dxNm,
+    yNm: b.yNm + dyNm,
+    frame: {
+      minXNm: b.frame.minXNm + dxNm,
+      minYNm: b.frame.minYNm + dyNm,
+      maxXNm: b.frame.maxXNm + dxNm,
+      maxYNm: b.frame.maxYNm + dyNm,
+    },
+    bounds: {
+      minXNm: b.bounds.minXNm + dxNm,
+      minYNm: b.bounds.minYNm + dyNm,
+      maxXNm: b.bounds.maxXNm + dxNm,
+      maxYNm: b.bounds.maxYNm + dyNm,
+    },
+    pins: b.pins.map((p) => ({
+      ...p,
+      xNm: p.xNm + dxNm,
+      yNm: p.yNm + dyNm,
+      bounds: {
+        minXNm: p.bounds.minXNm + dxNm,
+        minYNm: p.bounds.minYNm + dyNm,
+        maxXNm: p.bounds.maxXNm + dxNm,
+        maxYNm: p.bounds.maxYNm + dyNm,
+      },
+    })),
+    ...(b.holes?.length
+      ? {
+          holes: b.holes.map((h) => ({
+            ...h,
+            bounds: {
+              minXNm: h.bounds.minXNm + dxNm,
+              minYNm: h.bounds.minYNm + dyNm,
+              maxXNm: h.bounds.maxXNm + dxNm,
+              maxYNm: h.bounds.maxYNm + dyNm,
+            },
+          })),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Create a clean, board-free virtual local Scene centered at `(0, 0)` with a generous
+ * 240 × 240 mm virtual canvas and the module anchor parked at `(0, 0)`.
+ * Peripherals are staged cleanly in a non-overlapping local ring around the anchor so
+ * `Micro` / `RELAXED` never trip on out-of-board positions or collisions from LCEDA import!
+ */
+function buildVirtualLocalSceneForModule(
+  scene: Scene,
+  bodies: readonly Body[],
+  anchor: Body,
+): Scene {
+  const halfNm = 120_000_000; // ±120 mm virtual canvas
+  const anchorDx = -anchor.xNm;
+  const anchorDy = -anchor.yNm;
+  const anchorLocal = { ...translateBodyNm(anchor, anchorDx, anchorDy), fixed: false };
+
+  const aw = (anchor.bounds.maxXNm - anchor.bounds.minXNm) / 1e6;
+  const ah = (anchor.bounds.maxYNm - anchor.bounds.minYNm) / 1e6;
+  const ringRadiusMm = Math.max(6, Math.hypot(aw, ah) * 0.65 + 4);
+
+  const others = bodies.filter((b) => b.id !== anchor.id);
+  const localParts: Body[] = [anchorLocal];
+
+  for (let i = 0; i < others.length; i++) {
+    const p = others[i];
+    const ang = (2 * Math.PI * i) / Math.max(1, others.length);
+    const txNm = Math.round(ringRadiusMm * Math.cos(ang) * 1e6);
+    const tyNm = Math.round(ringRadiusMm * Math.sin(ang) * 1e6);
+    localParts.push({
+      ...translateBodyNm(p, txNm - p.xNm, tyNm - p.yNm),
+      fixed: false,
+    });
+  }
+
+  return {
+    ...scene,
+    board: { minXNm: -halfNm, minYNm: -halfNm, maxXNm: halfNm, maxYNm: halfNm },
+    boardOutlineKind: 'rect',
+    boardPolygon: [
+      { xNm: -halfNm, yNm: -halfNm },
+      { xNm: halfNm, yNm: -halfNm },
+      { xNm: halfNm, yNm: halfNm },
+      { xNm: -halfNm, yNm: halfNm },
+    ],
+    boardHoles: [],
+    selected: localParts.map((p) => p.id),
+    parts: localParts,
+    obstacles: [],
+    silk: [],
+  };
+}
+
+/**
+ * Fallback deterministic pin-aware radial packing when `Micro` isn't applicable
+ * (e.g. single-part block, connector + 2 ESD diodes without standard IC star nets).
+ */
+function buildPinAwareCompactPoses(
+  bodies: readonly Body[],
+  anchor: Body,
+  gapMm = 0.55,
+): Array<{ ref: string; xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2 }> {
+  const placed: Array<{
+    ref: string;
+    xMm: number;
+    yMm: number;
+    rotationDeg: number;
+    layer: 1 | 2;
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  }> = [];
+
+  const addPlaced = (b: Body, xMm: number, yMm: number, rotDeg: number) => {
+    // Keep existing orientation bounds (deltaRot === 0) without double-swapping w/h!
+    const off = bodyOffsetsMm(b);
+    placed.push({
+      ref: b.ref,
+      xMm: r4(xMm),
+      yMm: r4(yMm),
+      rotationDeg: rotDeg,
+      layer: b.layer === 2 ? 2 : 1,
+      minX: xMm - off.left,
+      minY: yMm - off.bottom,
+      maxX: xMm + off.right,
+      maxY: yMm + off.top,
+    });
+  };
+
+  addPlaced(anchor, 0, 0, normalizeAngleDeg(anchor.rotation));
+  const anchorPinByNet = new Map<string, { x: number; y: number }>();
+  for (const pin of anchor.pins) {
+    if (!pin.net) continue;
+    anchorPinByNet.set(pin.net, {
+      x: (pin.xNm - anchor.xNm) / 1e6,
+      y: (pin.yNm - anchor.yNm) / 1e6,
+    });
+  }
+
+  const fitsOffsets = (
+    cx: number,
+    cy: number,
+    off: { left: number; right: number; bottom: number; top: number },
+  ): boolean => {
+    const minX = cx - off.left;
+    const minY = cy - off.bottom;
+    const maxX = cx + off.right;
+    const maxY = cy + off.top;
+    for (const o of placed) {
+      if (
+        !(
+          maxX + gapMm <= o.minX + 1e-6 ||
+          o.maxX + gapMm <= minX + 1e-6 ||
+          maxY + gapMm <= o.minY + 1e-6 ||
+          o.maxY + gapMm <= minY + 1e-6
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const others = bodies.filter((b) => b.id !== anchor.id);
+  for (const b of others) {
+    // Target point: average of anchor pins sharing a non-GND net with `b`
+    let tx = 0;
+    let ty = 0;
+    let cnt = 0;
+    for (const pin of b.pins) {
+      if (!pin.net || /^(?:gnd|agnd|dgnd|pgnd|vss)$/i.test(pin.net)) continue;
+      const ap = anchorPinByNet.get(pin.net);
+      if (ap) {
+        tx += ap.x;
+        ty += ap.y;
+        cnt++;
+      }
+    }
+    if (cnt > 0) {
+      tx /= cnt;
+      ty /= cnt;
+    }
+
+    const off = bodyOffsetsMm(b);
+    const rot = normalizeAngleDeg(b.rotation);
+    let chosen: { x: number; y: number } | null = null;
+    for (let ring = 1; ring <= 40 && !chosen; ring++) {
+      const step = 0.6;
+      const dist = ring * step;
+      let bestDist = Infinity;
+      for (let k = 0; k < 24; k++) {
+        const ang = (2 * Math.PI * k) / 24;
+        const cx = r4(tx + dist * Math.cos(ang));
+        const cy = r4(ty + dist * Math.sin(ang));
+        if (!fitsOffsets(cx, cy, off)) continue;
+        const score = Math.hypot(cx - tx, cy - ty) + 0.15 * Math.hypot(cx, cy);
+        if (score < bestDist) {
+          bestDist = score;
+          chosen = { x: cx, y: cy };
+        }
+      }
+    }
+    addPlaced(b, chosen?.x ?? placed.length * 3, chosen?.y ?? 0, rot);
+  }
+
+  return placed.map(({ ref, xMm, yMm, rotationDeg, layer }) => ({ ref, xMm, yMm, rotationDeg, layer }));
+}
+
+/**
+ * Builtin `block.ic_star_micro`: runs real `Micro + Micro-Judge + Rust RELAXED` in a
+ * board-free local `(0, 0)` canvas, returning a non-rectangular `ModuleBlock` with
+ * winning + Corridor-NMS alternate variants!
+ */
+export async function synthesizeIcStarMicroBlock(
+  scene: Scene,
+  opts: SynthesizeBlockOptions & {
+    microTier?: MicroPlacerOptions['tier'];
+    judgeMode?: MicroPlacerOptions['judgeMode'];
+  },
+): Promise<ModuleBlock> {
+  const bodies = resolveModuleBodies(scene, opts.refs);
+  if (bodies.length === 0) {
+    throw new Error(`模块 ${opts.blockId} 在当前 PCB 快照中未找到任何有效器件`);
+  }
+  const anchor = pickDefaultAnchor(bodies, opts.anchorRef);
+  const virtualScene = buildVirtualLocalSceneForModule(scene, bodies, anchor);
+  const variants: ModuleBlockVariant[] = [];
+  let microStatus: ModuleBlock['microStatus'] = bodies.length >= 2 ? 'fallback_compact' : 'not_applicable';
+  let microFallbackReason: string | undefined;
+
+  if (bodies.length >= 2) {
+    try {
+      const res = await buildMicroHybridProposal(virtualScene, undefined, {
+        tier: opts.microTier ?? 'fast',
+        judgeMode: opts.judgeMode ?? 'balanced',
+        moduleScope: { anchorRef: anchor.ref, refs: bodies.map((b) => b.ref) },
+        constraints: opts.constraints ?? null,
+      });
+      if (res?.plan) {
+        microStatus = 'neural_winner';
+        const mapAlerts = (alerts?: ReadonlyArray<MicroJudgeDefectAlert>): BlockJudgeAlert[] | undefined =>
+          alerts?.length
+            ? alerts.map((a) => ({
+                code: a.defect,
+                ref: a.ref,
+                severity: a.severity === 'high' ? 'error' : 'warn',
+                message: a.hint,
+                suggestedAction:
+                  a.defect === 'pad_polarity_flipped' || a.defect === 'self_gnd_blocking'
+                    ? 'rotate 180°'
+                    : undefined,
+              }))
+            : undefined;
+
+        const proposalToVariant = (
+          plan: typeof res.plan,
+          variantId: string,
+          label: string,
+          judgeScore?: number,
+          judgeAlertCount?: number,
+          judgeSummary?: string,
+          judgeAlerts?: BlockJudgeAlert[],
+        ): ModuleBlockVariant => {
+          const moveById = new Map(plan.moves.map((m) => [m.id, m]));
+          const poses = virtualScene.parts.map((vp) => {
+            const m = moveById.get(vp.id);
+            const moved = m ? pose(vp, m) : vp;
+            return {
+              ref: moved.ref,
+              xMm: r4(moved.xNm / 1e6),
+              yMm: r4(moved.yNm / 1e6),
+              rotationDeg: normalizeAngleDeg(moved.rotation),
+              layer: (moved.layer === 2 ? 2 : 1) as 1 | 2,
+            };
+          });
+          return buildModuleBlockVariantFromPoses({
+            scene,
+            variantId,
+            label,
+            poses,
+            netMeta: opts.netMeta,
+            judgeScore,
+            judgeAlertCount,
+            judgeSummary,
+            judgeAlerts,
+          });
+        };
+
+        variants.push(
+          proposalToVariant(
+            res.plan,
+            'v_micro_best',
+            `Micro winner (${res.micro.winnerSource})`,
+            res.winnerJudge?.pref_score,
+            res.winnerJudge?.alerts?.length,
+            res.winnerJudge ? `${res.winnerJudge.status} (pref=${res.winnerJudge.pref_score}, alerts=${res.winnerJudge.alerts.length})` : undefined,
+            mapAlerts(res.winnerJudge?.alerts),
+          ),
+        );
+
+        for (let i = 0; i < Math.min(2, res.alternates?.length ?? 0); i++) {
+          const alt = res.alternates![i];
+          variants.push(
+            proposalToVariant(
+              alt.plan,
+              `v_alt_${i + 1}`,
+              alt.label,
+              alt.judgeReport?.pref_score ?? alt.comp?.prefScore ?? undefined,
+              alt.judgeReport?.alerts?.length,
+              alt.judgeReport
+                ? `${alt.judgeReport.status} (pref=${alt.judgeReport.pref_score}, alerts=${alt.judgeReport.alerts.length})`
+                : undefined,
+              mapAlerts(alt.judgeReport?.alerts),
+            ),
+          );
+        }
+      } else {
+        microFallbackReason = 'Micro neural runtime returned no legal candidate';
+      }
+    } catch (err) {
+      microFallbackReason = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  if (variants.length === 0) {
+    const fallbackPoses = buildPinAwareCompactPoses(bodies, anchor);
+    variants.push(
+      buildModuleBlockVariantFromPoses({
+        scene,
+        variantId: 'v_compact_fallback',
+        label: 'Deterministic pin-aware compact',
+        poses: fallbackPoses,
+        netMeta: opts.netMeta,
+      }),
+    );
+  }
+
+  return {
+    blockId: opts.blockId,
+    title: opts.title ?? opts.blockId,
+    strategy: 'block.ic_star_micro',
+    refs: bodies.map((b) => b.ref),
+    anchorRef: anchor.ref,
+    edgePreference: opts.edgePreference ?? null,
+    domain: opts.domain ?? 'digital',
+    heatWeight: opts.heatWeight ?? 0,
+    activeVariantId: variants[0].variantId,
+    variants,
+    microStatus,
+    ...(microFallbackReason ? { microFallbackReason } : {}),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Builtin `block.passive_array`: deterministic multi-row & single-row linear passive/IO bank
+ * (emits BOTH compact multi-row and linear wide variants for Macro Tetris choice!).
+ */
+export function synthesizePassiveArrayBlock(
+  scene: Scene,
+  opts: SynthesizeBlockOptions,
+): ModuleBlock {
+  const bodies = resolveModuleBodies(scene, opts.refs);
+  if (bodies.length === 0) {
+    throw new Error(`模块 ${opts.blockId} 未找到任何有效器件`);
+  }
+  const gapMm = Math.max(0.25, finiteNum(opts.params?.gap_mm, 0.55));
+  const sorted = [...bodies].sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+
+  const packGrid = (cols: number, variantId: string, label: string): ModuleBlockVariant => {
+    const poses: Array<{ ref: string; xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2 }> = [];
+    let curX = 0;
+    let curY = 0;
+    let rowMaxH = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const b = sorted[i];
+      const col = i % cols;
+      if (col === 0 && i > 0) {
+        curX = 0;
+        curY -= rowMaxH + gapMm;
+        rowMaxH = 0;
+      }
+      const off = bodyOffsetsMm(b);
+      poses.push({
+        ref: b.ref,
+        xMm: r4(curX + off.left),
+        yMm: r4(curY - off.top),
+        rotationDeg: normalizeAngleDeg(b.rotation),
+        layer: b.layer === 2 ? 2 : 1,
+      });
+      curX += off.w + gapMm;
+      if (off.h > rowMaxH) rowMaxH = off.h;
+    }
+    return buildModuleBlockVariantFromPoses({
+      scene,
+      variantId,
+      label,
+      poses,
+      netMeta: opts.netMeta,
+    });
+  };
+
+  const explicitCols = Number(opts.params?.cols);
+  const compactCols =
+    Number.isFinite(explicitCols) && explicitCols >= 1
+      ? Math.round(explicitCols)
+      : Math.max(1, Math.ceil(Math.sqrt(sorted.length)));
+  const variants: ModuleBlockVariant[] = [
+    packGrid(compactCols, 'v_grid', `Compact ${compactCols}-col array`),
+  ];
+  if (sorted.length > 2 && compactCols !== sorted.length) {
+    variants.push(packGrid(sorted.length, 'v_strip', 'Single-row linear strip'));
+  }
+
+  return {
+    blockId: opts.blockId,
+    title: opts.title ?? opts.blockId,
+    strategy: 'block.passive_array',
+    refs: sorted.map((b) => b.ref),
+    edgePreference: opts.edgePreference ?? null,
+    domain: opts.domain ?? 'neutral',
+    heatWeight: opts.heatWeight ?? 0,
+    activeVariantId: variants[0].variantId,
+    variants,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Builtin `block.power_loop`: straight through-flow power stage (VIN -> Cin -> IC/L -> Cout -> VOUT)
+ * combining `Micro` (when available) with hot-loop linear through-flow ordering.
+ */
+export async function synthesizePowerLoopBlock(
+  scene: Scene,
+  opts: SynthesizeBlockOptions,
+): Promise<ModuleBlock> {
+  const bodies = resolveModuleBodies(scene, opts.refs);
+  if (bodies.length === 0) {
+    throw new Error(`电源模块 ${opts.blockId} 未找到任何有效器件`);
+  }
+  const anchor = pickDefaultAnchor(bodies, opts.anchorRef);
+  const gapMm = Math.max(0.3, finiteNum(opts.params?.gap_mm, 0.6));
+
+  // Order parts: input caps / fuse -> IC -> inductor/diode -> output caps -> feedback resistors
+  const rankPart = (b: Body): number => {
+    if (b.id === anchor.id) return 2;
+    const netNames = b.pins.map((p) => p.net.toUpperCase()).join(' ');
+    if (/VBUS|VIN|VBAT|5V|12V|24V/.test(netNames) && /^C/i.test(b.ref)) return 1;
+    if (/^L|^D|^FB/i.test(b.ref)) return 3;
+    if (/^C/i.test(b.ref)) return 4;
+    return 5;
+  };
+  const ordered = [...bodies].sort((a, b) => rankPart(a) - rankPart(b) || a.ref.localeCompare(b.ref));
+  const poses: Array<{ ref: string; xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2 }> = [];
+  let xCursor = 0;
+  for (const b of ordered) {
+    const off = bodyOffsetsMm(b);
+    poses.push({
+      ref: b.ref,
+      xMm: r4(xCursor + off.left),
+      yMm: r4((off.bottom - off.top) * 0.5),
+      rotationDeg: normalizeAngleDeg(b.rotation),
+      layer: b.layer === 2 ? 2 : 1,
+    });
+    xCursor += off.w + gapMm;
+  }
+
+  const flowVariant = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: 'v_power_throughflow',
+    label: 'Hot-loop through-flow',
+    poses,
+    netMeta: opts.netMeta,
+  });
+
+  const variants: ModuleBlockVariant[] = [flowVariant];
+  // Also include Micro star variant if applicable so Macro Packer can pick whichever fits better!
+  if (bodies.length >= 3) {
+    try {
+      const microBlock = await synthesizeIcStarMicroBlock(scene, {
+        ...opts,
+        anchorRef: anchor.ref,
+        domain: 'power',
+      });
+      if (microBlock.variants[0] && microBlock.variants[0].intraBlockCollisions === 0) {
+        variants.unshift({
+          ...microBlock.variants[0],
+          variantId: 'v_power_micro',
+          label: 'Micro hot-loop star',
+        });
+      }
+    } catch {
+      /* keep through-flow variant */
+    }
+  }
+
+  return {
+    blockId: opts.blockId,
+    title: opts.title ?? opts.blockId,
+    strategy: 'block.power_loop',
+    refs: bodies.map((b) => b.ref),
+    anchorRef: anchor.ref,
+    edgePreference: opts.edgePreference ?? null,
+    domain: opts.domain ?? 'power',
+    heatWeight: opts.heatWeight ?? 0.8,
+    activeVariantId: variants[0].variantId,
+    variants,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Builtin `block.edge_connector_bank`: aligns connectors/buttons/LEDs cleanly along one edge
+ * with assembly clearance and explicit `edgePreference`.
+ */
+export function synthesizeEdgeConnectorBankBlock(
+  scene: Scene,
+  opts: SynthesizeBlockOptions,
+): ModuleBlock {
+  const bodies = resolveModuleBodies(scene, opts.refs);
+  if (bodies.length === 0) {
+    throw new Error(`边缘接口模块 ${opts.blockId} 未找到任何有效器件`);
+  }
+  const edge: CardinalSide =
+    opts.edgePreference ??
+    ((['N', 'S', 'E', 'W'].includes(String(opts.params?.edge ?? '').toUpperCase())
+      ? String(opts.params?.edge).toUpperCase()
+      : 'S') as CardinalSide);
+  const gapMm = Math.max(0.5, finiteNum(opts.params?.gap_mm, 1.2));
+  const sorted = [...bodies].sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+
+  const vertical = edge === 'E' || edge === 'W';
+  const poses: Array<{ ref: string; xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2 }> = [];
+  let cursor = 0;
+  for (const b of sorted) {
+    const off = bodyOffsetsMm(b);
+    if (vertical) {
+      poses.push({
+        ref: b.ref,
+        xMm: r4((off.left - off.right) * 0.5),
+        yMm: r4(cursor + off.bottom),
+        rotationDeg: normalizeAngleDeg(b.rotation),
+        layer: b.layer === 2 ? 2 : 1,
+      });
+      cursor += off.h + gapMm;
+    } else {
+      poses.push({
+        ref: b.ref,
+        xMm: r4(cursor + off.left),
+        yMm: r4((off.bottom - off.top) * 0.5),
+        rotationDeg: normalizeAngleDeg(b.rotation),
+        layer: b.layer === 2 ? 2 : 1,
+      });
+      cursor += off.w + gapMm;
+    }
+  }
+
+  const variant = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: `v_edge_${edge}`,
+    label: `Edge bank (${edge})`,
+    poses,
+    netMeta: opts.netMeta,
+  });
+
+  return {
+    blockId: opts.blockId,
+    title: opts.title ?? opts.blockId,
+    strategy: 'block.edge_connector_bank',
+    refs: sorted.map((b) => b.ref),
+    edgePreference: edge,
+    domain: opts.domain ?? 'io',
+    heatWeight: opts.heatWeight ?? 0,
+    activeVariantId: variant.variantId,
+    variants: [variant],
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Builtin `block.circular_array`: arranges components along a circle or arc (e.g. LED ring).
+ * Because `collisionRects[]` stores each individual component's rect, the hollow center stays
+ * 100% open — Macro Tetris packing can place an MCU block or mounting hole INSIDE the ring!
+ */
+export function synthesizeCircularArrayBlock(
+  scene: Scene,
+  opts: SynthesizeBlockOptions,
+): ModuleBlock {
+  const bodies = resolveModuleBodies(scene, opts.refs);
+  if (bodies.length === 0) {
+    throw new Error(`环形阵列模块 ${opts.blockId} 未找到任何有效器件`);
+  }
+  const sorted = [...bodies].sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+  const startDeg = Number.isFinite(Number(opts.params?.start_deg)) ? Number(opts.params?.start_deg) : 0;
+  const endDeg = Number.isFinite(Number(opts.params?.end_deg)) ? Number(opts.params?.end_deg) : 360;
+  const inward = opts.params?.inward !== false;
+
+  // Estimate safe minimum radius if caller omitted `radius_mm`
+  const maxPartSpan = Math.max(
+    ...sorted.map((b) =>
+      Math.hypot(
+        (b.bounds.maxXNm - b.bounds.minXNm) / 1e6,
+        (b.bounds.maxYNm - b.bounds.minYNm) / 1e6,
+      ),
+    ),
+  );
+  const autoRadius = Math.max(4, ((maxPartSpan + 0.8) * sorted.length) / (2 * Math.PI));
+  const radiusMm =
+    Number.isFinite(Number(opts.params?.radius_mm)) && Number(opts.params?.radius_mm) > 0
+      ? Number(opts.params?.radius_mm)
+      : r4(autoRadius);
+
+  const span = endDeg - startDeg;
+  const closed = Math.abs(Math.abs(span) - 360) < 1e-6;
+  const step = closed ? span / sorted.length : sorted.length > 1 ? span / (sorted.length - 1) : 0;
+
+  const poses = sorted.map((b, i) => {
+    const ang = startDeg + step * i;
+    const rad = (ang * Math.PI) / 180;
+    const rot = normalizeAngleDeg(inward ? ang + 180 : ang);
+    return {
+      ref: b.ref,
+      xMm: r4(radiusMm * Math.cos(rad)),
+      yMm: r4(radiusMm * Math.sin(rad)),
+      rotationDeg: rot,
+      layer: (b.layer === 2 ? 2 : 1) as 1 | 2,
+    };
+  });
+
+  const variant = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: `v_ring_r${Math.round(radiusMm)}`,
+    label: `Circular array R=${radiusMm.toFixed(1)}mm (${sorted.length} parts)`,
+    poses,
+    netMeta: opts.netMeta,
+  });
+
+  return {
+    blockId: opts.blockId,
+    title: opts.title ?? opts.blockId,
+    strategy: 'block.circular_array',
+    refs: sorted.map((b) => b.ref),
+    edgePreference: opts.edgePreference ?? null,
+    domain: opts.domain ?? 'io',
+    heatWeight: opts.heatWeight ?? 0,
+    activeVariantId: variant.variantId,
+    variants: [variant],
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Upgrade a Library 5 sandbox script output (`blockBuilder.build(...)`) into a validated,
+ * exact non-rectangular `ModuleBlock`.
+ */
+export function buildBlockFromSandboxDraft(args: {
+  scene: Scene;
+  blockId: string;
+  strategy: string;
+  draft: Record<string, unknown>;
+  title?: string;
+  anchorRef?: string;
+  edgePreference?: CardinalSide | null;
+  domain?: ModuleBlock['domain'];
+  netMeta?: SynthesizeBlockOptions['netMeta'];
+}): ModuleBlock {
+  const rawParts = Array.isArray(args.draft.parts)
+    ? (args.draft.parts as Array<Record<string, unknown>>)
+    : [];
+  if (rawParts.length === 0) {
+    throw new Error('沙盒脚本未产出任何 block.parts 器件落位');
+  }
+  const poses: Array<{ ref: string; xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2 }> = [];
+  for (const rp of rawParts) {
+    const ref = typeof rp.ref === 'string' ? rp.ref.trim() : '';
+    const xMm = Number(rp.xMm ?? rp.x);
+    const yMm = Number(rp.yMm ?? rp.y);
+    const rotationDeg = Number(rp.rotationDeg ?? rp.rotation ?? 0);
+    const layer = Number(rp.layer ?? 1) === 2 ? 2 : 1;
+    if (!ref || !Number.isFinite(xMm) || !Number.isFinite(yMm) || !Number.isFinite(rotationDeg)) {
+      throw new Error(`沙盒脚本产出的器件位姿非法：${JSON.stringify(rp)}`);
+    }
+    poses.push({ ref, xMm, yMm, rotationDeg, layer });
+  }
+
+  const explicitPorts: BlockPortSpec[] = [];
+  if (Array.isArray(args.draft.ports)) {
+    for (const rawPort of args.draft.ports as Array<Record<string, unknown>>) {
+      if (!rawPort || typeof rawPort !== 'object') continue;
+      const net = typeof rawPort.net === 'string' ? rawPort.net.trim() : '';
+      if (!net) continue;
+      const lx = Number(rawPort.localXMm ?? rawPort.xMm ?? rawPort.x ?? 0);
+      const ly = Number(rawPort.localYMm ?? rawPort.yMm ?? rawPort.y ?? 0);
+      const sideRaw = typeof rawPort.side === 'string' ? rawPort.side.trim().toUpperCase() : '';
+      const side: CardinalSide =
+        sideRaw === 'N' || sideRaw === 'S' || sideRaw === 'E' || sideRaw === 'W'
+          ? (sideRaw as CardinalSide)
+          : Math.abs(lx) >= Math.abs(ly)
+            ? lx >= 0
+              ? 'E'
+              : 'W'
+            : ly >= 0
+              ? 'N'
+              : 'S';
+      explicitPorts.push({
+        net,
+        side,
+        localXMm: Number.isFinite(lx) ? r4(lx) : 0,
+        localYMm: Number.isFinite(ly) ? r4(ly) : 0,
+        ...(typeof rawPort.signalClass === 'string' && rawPort.signalClass.trim()
+          ? { signalClass: rawPort.signalClass.trim() }
+          : {}),
+        ...(rawPort.priority === 'critical' ||
+        rawPort.priority === 'high' ||
+        rawPort.priority === 'normal' ||
+        rawPort.priority === 'low'
+          ? { priority: rawPort.priority }
+          : {}),
+        ...(Array.isArray(rawPort.pins)
+          ? { pins: rawPort.pins.map((p) => String(p)).filter(Boolean).slice(0, 8) }
+          : {}),
+      });
+    }
+  }
+
+  const variant = buildModuleBlockVariantFromPoses({
+    scene: args.scene,
+    variantId: typeof args.draft.variantId === 'string' ? args.draft.variantId : 'v_script_1',
+    label: typeof args.draft.label === 'string' ? args.draft.label : `Script (${args.strategy})`,
+    poses,
+    ...(explicitPorts.length ? { explicitPorts } : {}),
+    netMeta: args.netMeta,
+  });
+  if (variant.partsRel.length === 0) {
+    throw new Error('沙盒脚本产出的位号均未在当前 PCB 快照中找到');
+  }
+
+  const rawEdge =
+    args.edgePreference ??
+    (typeof args.draft.edgePreference === 'string' &&
+    ['N', 'S', 'E', 'W'].includes(args.draft.edgePreference.toUpperCase())
+      ? (args.draft.edgePreference.toUpperCase() as CardinalSide)
+      : null);
+
+  return {
+    blockId: args.blockId,
+    title: args.title ?? (typeof args.draft.title === 'string' ? args.draft.title : args.blockId),
+    strategy: args.strategy,
+    refs: variant.partsRel.map((p) => p.ref),
+    ...(args.anchorRef ? { anchorRef: args.anchorRef } : {}),
+    edgePreference: rawEdge,
+    domain: args.domain ?? 'neutral',
+    heatWeight: Number.isFinite(Number(args.draft.heatWeight)) ? Number(args.draft.heatWeight) : 0,
+    activeVariantId: variant.variantId,
+    variants: [variant],
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Automatically infer the best default Stage 1 block strategy when the caller omits `strategy`.
+ * Weight-first: ANY multi-part module with an IC/regulator/connector anchor (including Buck/Boost
+ * power blocks!) defaults to `block.ic_star_micro` so `Micro + Micro-Judge` leads rather than a
+ * legacy hardcoded script. Deterministic helpers (`block.power_loop`, `block.passive_array`,
+ * `block.edge_connector_bank`) remain explicitly selectable whenever the Agent requests them.
+ */
+export function inferBlockStrategy(
+  scene: Scene,
+  refs: ReadonlyArray<string>,
+  anchorRef?: string,
+): BuiltinBlockStrategy {
+  const bodies = resolveModuleBodies(scene, refs);
+  if (bodies.length === 0) return 'block.ic_star_micro';
+  const hasActiveOrMultiPinAnchor =
+    Boolean(anchorRef) ||
+    bodies.some((b) => /^(U|IC|MCU|DSP|FPGA|VR|REG|Q|M|T)\d/i.test(b.ref) && b.pins.length >= 3) ||
+    bodies.some((b) => b.pins.length >= 4);
+  if (hasActiveOrMultiPinAnchor && bodies.length >= 2) {
+    return 'block.ic_star_micro';
+  }
+  const edgePartCount = bodies.filter((b) => /^(J|P|CN|CON|USB|SW|KEY|BTN|LED|D)\d/i.test(b.ref)).length;
+  if (edgePartCount >= Math.max(1, Math.ceil(bodies.length * 0.6))) {
+    return 'block.edge_connector_bank';
+  }
+  return 'block.passive_array';
+}
+
+/**
+ * Apply lightweight per-component nudges (`dxMm`, `dyMm`, `rotateDeg`, `rotationDeg`, `layer`)
+ * directly onto an existing `ModuleBlock` active variant — no script rewrite needed!
+ */
+export function applyNudgesToModuleBlock(
+  scene: Scene,
+  block: ModuleBlock,
+  nudges: ReadonlyArray<BlockPartNudge>,
+  netMeta?: SynthesizeBlockOptions['netMeta'],
+): ModuleBlock {
+  const baseVariant =
+    block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
+  if (!baseVariant) {
+    throw new Error(`ModuleBlock ${block.blockId} 缺少有效 variant，无法微调`);
+  }
+  const nudgeMap = new Map<string, BlockPartNudge>();
+  for (const n of nudges) {
+    const key = normalizeRefKey(n.ref);
+    if (key) nudgeMap.set(key, n);
+  }
+  const poses = baseVariant.partsRel.map((pr) => {
+    const n = nudgeMap.get(normalizeRefKey(pr.ref));
+    if (!n) {
+      return {
+        ref: pr.ref,
+        xMm: pr.xMm,
+        yMm: pr.yMm,
+        rotationDeg: pr.rotationDeg,
+        layer: pr.layer,
+      };
+    }
+    const xMm =
+      typeof n.xMm === 'number' && Number.isFinite(n.xMm)
+        ? n.xMm
+        : pr.xMm + (typeof n.dxMm === 'number' && Number.isFinite(n.dxMm) ? n.dxMm : 0);
+    const yMm =
+      typeof n.yMm === 'number' && Number.isFinite(n.yMm)
+        ? n.yMm
+        : pr.yMm + (typeof n.dyMm === 'number' && Number.isFinite(n.dyMm) ? n.dyMm : 0);
+    const rotationDeg =
+      typeof n.rotationDeg === 'number' && Number.isFinite(n.rotationDeg)
+        ? normalizeAngleDeg(n.rotationDeg)
+        : normalizeAngleDeg(
+            pr.rotationDeg +
+              (typeof n.rotateDeg === 'number' && Number.isFinite(n.rotateDeg) ? n.rotateDeg : 0),
+          );
+    const layer: 1 | 2 = n.layer === 1 || n.layer === 2 ? n.layer : pr.layer;
+    return { ref: pr.ref, xMm: r4(xMm), yMm: r4(yMm), rotationDeg, layer };
+  });
+
+  const nudgedVariant = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: 'v_nudged',
+    label: `Nudged (${nudges.length} edits)`,
+    poses,
+    localTracks: baseVariant.localTracks,
+    localVias: baseVariant.localVias,
+    preserveOrigin: true,
+    netMeta,
+  });
+
+  const keptOthers = block.variants.filter((v) => v.variantId !== 'v_nudged');
+  return {
+    ...block,
+    activeVariantId: nudgedVariant.variantId,
+    variants: [nudgedVariant, ...keptOthers].slice(0, 4),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function transformBodyExactForEval(
+  body: Body,
+  targetXMm: number,
+  targetYMm: number,
+  targetRotDeg: number,
+  targetLayer: 1 | 2,
+): Body {
+  const rot = normalizeAngleDeg(targetRotDeg);
+  const origRot = normalizeAngleDeg(body.rotation);
+  const flipped = targetLayer !== body.layer;
+  const effRot = flipped
+    ? (((rot + origRot) % 360) + 360) % 360
+    : (((rot - origRot) % 360) + 360) % 360;
+  const rad = (effRot * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const txNm = Math.round(targetXMm * 1e6);
+  const tyNm = Math.round(targetYMm * 1e6);
+
+  const transformBox = (box: Body['bounds']): Body['bounds'] => {
+    const corners: Array<[number, number]> = [
+      [box.minXNm - body.xNm, box.minYNm - body.yNm],
+      [box.maxXNm - body.xNm, box.minYNm - body.yNm],
+      [box.maxXNm - body.xNm, box.maxYNm - body.yNm],
+      [box.minXNm - body.xNm, box.maxYNm - body.yNm],
+    ];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [cx0, cy0] of corners) {
+      const lx = flipped ? -cx0 : cx0;
+      const rx = txNm + lx * cos - cy0 * sin;
+      const ry = tyNm + lx * sin + cy0 * cos;
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+    }
+    return {
+      minXNm: Math.round(minX),
+      minYNm: Math.round(minY),
+      maxXNm: Math.round(maxX),
+      maxYNm: Math.round(maxY),
+    };
+  };
+
+  const moved = computeMovedPartBoundsNm(body, targetXMm, targetYMm, rot, targetLayer);
+  return {
+    ...body,
+    xNm: txNm,
+    yNm: tyNm,
+    rotation: rot,
+    layer: targetLayer,
+    bounds: moved.bounds,
+    frame: transformBox(body.frame),
+    pins: body.pins.map((pin) => {
+      const lx = flipped ? -(pin.xNm - body.xNm) : pin.xNm - body.xNm;
+      const ly = pin.yNm - body.yNm;
+      return {
+        ...pin,
+        layer: pin.layer === 12 || pin.layer === 3 ? pin.layer : targetLayer,
+        xNm: Math.round(txNm + lx * cos - ly * sin),
+        yNm: Math.round(tyNm + lx * sin + ly * cos),
+        bounds: transformBox(pin.bounds),
+      };
+    }),
+    ...(body.holes?.length
+      ? {
+          holes: body.holes.map((h) => ({
+            ...h,
+            bounds: transformBox(h.bounds),
+          })),
+        }
+      : {}),
+  };
+}
+
+function variantToVirtualEvalPlan(
+  scene: Scene,
+  block: ModuleBlock,
+  variant: ModuleBlockVariant,
+): { virtualScene: Scene; plan: Proposal; anchor: Body } | null {
+  const bodies = resolveModuleBodies(scene, block.refs);
+  if (bodies.length < 2) return null;
+  const anchor = pickDefaultAnchor(bodies, block.anchorRef);
+  const relByRef = new Map(variant.partsRel.map((p) => [normalizeRefKey(p.ref), p]));
+  const anchorRel = relByRef.get(normalizeRefKey(anchor.ref));
+  const oxMm = anchorRel?.xMm ?? 0;
+  const oyMm = anchorRel?.yMm ?? 0;
+
+  // Pre-transform anchor AND any flipped / non-cardinal parts directly in the virtual scene
+  // so Micro-Judge evaluates exact rotated anchor frame, X-mirrored bottom pads, and exact layer!
+  const baseVirtual = buildVirtualLocalSceneForModule(scene, bodies, anchor);
+  const transformedParts: Body[] = baseVirtual.parts.map((vp) => {
+    const rel = relByRef.get(normalizeRefKey(vp.ref));
+    if (!rel) return vp;
+    if (vp.id === anchor.id) {
+      return transformBodyExactForEval(vp, 0, 0, rel.rotationDeg, rel.layer);
+    }
+    const targetXMm = rel.xMm - oxMm;
+    const targetYMm = rel.yMm - oyMm;
+    const rawDelta = (((normalizeAngleDeg(rel.rotationDeg) - normalizeAngleDeg(vp.rotation)) % 360) + 360) % 360;
+    const snapped = ((Math.round(rawDelta / 90) * 90) % 360 + 360) % 360;
+    const isCardinal = Math.abs(rawDelta - snapped) < 0.5 || Math.abs(rawDelta - 360) < 0.5;
+    if (rel.layer !== vp.layer || !isCardinal) {
+      return transformBodyExactForEval(vp, targetXMm, targetYMm, rel.rotationDeg, rel.layer);
+    }
+    return vp;
+  });
+
+  const virtualScene: Scene = { ...baseVirtual, parts: transformedParts };
+  const moves: Proposal['moves'] = [];
+  for (const vp of virtualScene.parts) {
+    if (vp.id === anchor.id) continue;
+    const rel = relByRef.get(normalizeRefKey(vp.ref));
+    if (!rel) continue;
+    const targetXNm = Math.round((rel.xMm - oxMm) * 1e6);
+    const targetYNm = Math.round((rel.yMm - oyMm) * 1e6);
+    const rawDelta = (((normalizeAngleDeg(rel.rotationDeg) - normalizeAngleDeg(vp.rotation)) % 360) + 360) % 360;
+    const snapped = ((Math.round(rawDelta / 90) * 90) % 360 + 360) % 360;
+    const turn = snapped === 90 || snapped === 180 || snapped === 270 ? (snapped as 90 | 180 | 270) : undefined;
+    moves.push({
+      id: vp.id,
+      ref: vp.ref,
+      dxNm: targetXNm - vp.xNm,
+      dyNm: targetYNm - vp.yNm,
+      ...(turn ? { turn } : {}),
+      net: vp.pins.find((p) => p.net)?.net ?? '',
+      pin: vp.pins[0]?.number ?? '1',
+      target: anchor.ref,
+    });
+  }
+  const plan: Proposal = {
+    anchor: anchor.id,
+    moves,
+    skipped: [],
+  };
+  return { virtualScene, plan, anchor };
+}
+
+/**
+ * Millisecond sandbox preview router for a single `ModuleBlockVariant`:
+ * runs real Rust `ROUTE3D` over transformed physical pad rectangles, footprint-internal
+ * NPTH holes/slots (`body.holes[]`), and resolved per-net copper widths/clearances!
+ */
+export async function runBlockPreviewRoute(
+  scene: Scene,
+  block: ModuleBlock,
+  variant: ModuleBlockVariant,
+  opts: {
+    constraints?: PcbConstraints | null;
+    netWidthsMm?: Record<string, number> | null;
+    netClearancesMm?: Record<string, number> | null;
+    allowVias?: boolean;
+  } = {},
+): Promise<BlockPreviewRoute | undefined> {
+  if (!variant.partsRel.length) return undefined;
+  const partByRef = new Map<string, Body>();
+  for (const p of scene.parts) partByRef.set(normalizeRefKey(p.ref), p);
+
+  const localBodies: Body[] = [];
+  for (const rel of variant.partsRel) {
+    const body = partByRef.get(normalizeRefKey(rel.ref));
+    if (!body) continue;
+    localBodies.push(transformBodyExactForEval(body, rel.xMm, rel.yMm, rel.rotationDeg, rel.layer));
+  }
+  if (!localBodies.length) return undefined;
+
+  const pads: Route3DPadInput[] = [];
+  const obstacles: Route3DObstacleInput[] = [];
+  const padsByNet = new Map<string, Array<{ part: Body; pin: Pin }>>();
+
+  for (const b of localBodies) {
+    for (const pin of b.pins) {
+      const padLayer = pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer === 2 ? 2 : 1;
+      pads.push({
+        id: `${b.ref}.${pin.number}`,
+        net: pin.net,
+        layer: padLayer,
+        center: { xNm: pin.xNm, yNm: pin.yNm },
+        bounds: pin.bounds,
+      });
+      if (pin.net && !classifyGnnNet(pin.net).isGnd) {
+        const arr = padsByNet.get(pin.net) ?? [];
+        arr.push({ part: b, pin });
+        padsByNet.set(pin.net, arr);
+      }
+    }
+    for (const hole of b.holes ?? []) {
+      obstacles.push({ layer: 12, net: '', bounds: hole.bounds });
+    }
+  }
+
+  const connections: Route3DConnectionInput[] = [];
+  const netWidthsMm: Record<string, number> = {};
+  let minWidthNm = 200_000;
+  let minClearNm = 152_000;
+  let connIdx = 0;
+
+  const sortedNets = [...padsByNet.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [net, list] of sortedNets) {
+    if (list.length < 2) continue;
+    const rule = resolveNetRoutingRule(net, {
+      constraints: opts.constraints,
+      overrideWidthsMm: opts.netWidthsMm,
+      overrideClearancesMm: opts.netClearancesMm,
+    });
+    netWidthsMm[net] = rule.widthMm;
+    if (rule.widthNm < minWidthNm) minWidthNm = rule.widthNm;
+    if (rule.clearanceNm < minClearNm) minClearNm = rule.clearanceNm;
+    const isPower = classifyGnnNet(net).isPower;
+
+    // Prim's MST over all pads of this net inside the block (including same-part dual pads e.g. J1 VBUS_IN)
+    const visited = new Set<number>([0]);
+    while (visited.size < list.length) {
+      let bestU = -1;
+      let bestV = -1;
+      let bestD = Infinity;
+      for (const u of visited) {
+        for (let v = 0; v < list.length; v++) {
+          if (visited.has(v)) continue;
+          const d = Math.hypot(list[u].pin.xNm - list[v].pin.xNm, list[u].pin.yNm - list[v].pin.yNm);
+          if (d < bestD) {
+            bestD = d;
+            bestU = u;
+            bestV = v;
+          }
+        }
+      }
+      if (bestU < 0 || bestV < 0) break;
+      visited.add(bestV);
+      const a = list[bestU].pin;
+      const b = list[bestV].pin;
+      const mapLayer = (l: number) => (l === 2 ? 2 : 1);
+      connections.push({
+        id: `pv_${++connIdx}`,
+        net,
+        fromLayer: mapLayer(a.layer),
+        toLayer: mapLayer(b.layer),
+        fromPt: { xNm: a.xNm, yNm: a.yNm },
+        toPt: { xNm: b.xNm, yNm: b.yNm },
+        fromBounds: a.bounds,
+        toBounds: b.bounds,
+        // Let narrow signals claim clean direct top exits first while wider power trunks bridge cleanly under-body
+        priority: isPower ? 10 : 15,
+        widthNm: rule.widthNm,
+        clearanceNm: rule.clearanceNm,
+      });
+    }
+  }
+
+  if (connections.length === 0) return undefined;
+
+  const apronNm = 4_000_000;
+  const window = {
+    minXNm: Math.round(variant.aabb.minX * 1e6) - apronNm,
+    minYNm: Math.round(variant.aabb.minY * 1e6) - apronNm,
+    maxXNm: Math.round(variant.aabb.maxX * 1e6) + apronNm,
+    maxYNm: Math.round(variant.aabb.maxY * 1e6) + apronNm,
+  };
+  const rustRes = await route3DWithRustWorker({
+    gridNm: 50_800,
+    trackWidthNm: Math.max(100_000, minWidthNm),
+    clearanceNm: Math.max(100_000, minClearNm),
+    viaHoleNm: 250_000,
+    viaDiameterNm: 450_000,
+    allowVias: opts.allowVias !== false,
+    layers: [1, 2],
+    window,
+    usable: window,
+    obstacles,
+    existingLines: [],
+    pads,
+    connections,
+  }).catch(() => null);
+
+  if (!rustRes) return undefined;
+
+  const routedIds = new Set(rustRes.tracks.map((t) => t.connId));
+  let wireNm = 0;
+  const tracks = rustRes.tracks.map((t) => {
+    wireNm += Math.hypot(t.b.xNm - t.a.xNm, t.b.yNm - t.a.yNm);
+    return {
+      net: t.net,
+      layer: t.layer,
+      widthMm: r4(t.widthNm / 1e6),
+      aMm: [r4(t.a.xNm / 1e6), r4(t.a.yNm / 1e6)] as [number, number],
+      bMm: [r4(t.b.xNm / 1e6), r4(t.b.yNm / 1e6)] as [number, number],
+    };
+  });
+  const vias = rustRes.vias.map((v) => ({
+    net: v.net,
+    xMm: r4(v.xNm / 1e6),
+    yMm: r4(v.yNm / 1e6),
+    holeMm: r4(v.holeNm / 1e6),
+    diameterMm: r4(v.diameterNm / 1e6),
+  }));
+  const unresolved = rustRes.unresolved.map((u) => ({ net: u.net, reason: u.reason }));
+
+  return {
+    engine: 'rust-3d',
+    routedConns: routedIds.size,
+    totalConns: connections.length,
+    viaCount: vias.length,
+    totalWirelengthMm: r4(wireNm / 1e6),
+    durationMs: rustRes.durationMs,
+    netWidthsMm,
+    tracks,
+    vias,
+    unresolved,
+  };
+}
+
+function toBlockJudgeAlerts(alerts?: ReadonlyArray<MicroJudgeDefectAlert>): BlockJudgeAlert[] {
+  if (!alerts?.length) return [];
+  return alerts.map((a) => ({
+    code: a.defect,
+    ref: a.ref,
+    severity: a.severity === 'high' ? 'error' : 'warn',
+    message: a.hint,
+    suggestedAction:
+      a.defect === 'pad_polarity_flipped' || a.defect === 'self_gnd_blocking'
+        ? 'rotate 180°'
+        : undefined,
+  }));
+}
+
+/**
+ * Seamless full-block `Micro-Judge` guardrail + 1-round deterministic Auto-Polish:
+ * - Evaluates ANY block's active variant (regardless of strategy, script, or nudges).
+ * - When `autoPolish !== false` and `Micro-Judge` flags `pad_polarity_flipped` or
+ *   `self_gnd_blocking` on rotatable 2-pin passives (`R/C/FB/L`), tries a 180° flip
+ *   and adopts it ONLY if judge score strictly improves (or alert count drops) with
+ *   zero additional intra-block collisions.
+ */
+export async function scoreAndAutoPolishModuleBlock(
+  scene: Scene,
+  block: ModuleBlock,
+  opts: {
+    judgeMode?: 'balanced' | 'copper';
+    autoPolish?: boolean;
+    netMeta?: SynthesizeBlockOptions['netMeta'];
+    constraints?: PcbConstraints | null;
+  } = {},
+): Promise<{ block: ModuleBlock; autoPolishedRefs: string[] }> {
+  const activeIdx = Math.max(
+    0,
+    block.variants.findIndex((v) => v.variantId === block.activeVariantId),
+  );
+  const active = block.variants[activeIdx];
+  if (!active || active.partsRel.length < 2) {
+    return { block, autoPolishedRefs: [] };
+  }
+
+  const runJudge = async (variant: ModuleBlockVariant) => {
+    const built = variantToVirtualEvalPlan(scene, block, variant);
+    if (!built) return null;
+    try {
+      return await evaluateProposalWithMicroJudge(built.virtualScene, built.plan, {
+        judgeMode: opts.judgeMode ?? 'balanced',
+        moduleScope: { anchorRef: built.anchor.ref, refs: block.refs },
+        constraints: opts.constraints ?? null,
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  let curVariant: ModuleBlockVariant = active;
+  let evaluated = await runJudge(curVariant);
+  if (evaluated) {
+    const rep = evaluated.report;
+    curVariant = {
+      ...curVariant,
+      judgeScore: rep.pref_score,
+      judgeAlertCount: rep.alerts.length,
+      judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${rep.alerts.length})`,
+      judgeAlerts: toBlockJudgeAlerts(rep.alerts),
+    };
+  }
+
+  const autoPolishedRefs: string[] = [];
+  // Never silently mutate Agent or Micro poses unless caller explicitly opts in (`autoPolish === true`)!
+  if (opts.autoPolish === true && evaluated && evaluated.report.alerts.length > 0) {
+    const bodyByRef = new Map(scene.parts.map((p) => [normalizeRefKey(p.ref), p]));
+    const anchorKey = block.anchorRef ? normalizeRefKey(block.anchorRef) : '';
+    const flippable = new Set<string>();
+    for (const al of evaluated.report.alerts) {
+      if (al.defect !== 'pad_polarity_flipped' && al.defect !== 'self_gnd_blocking') continue;
+      const rk = normalizeRefKey(al.ref);
+      if (!rk || rk === anchorKey) continue;
+      const body = bodyByRef.get(rk);
+      if (!body || body.fixed || body.pins.length !== 2) continue;
+      if (/^(R|C|FB|L)\d/i.test(body.ref)) {
+        flippable.add(rk);
+      }
+    }
+
+    if (flippable.size > 0) {
+      const tryFlipSet = async (flipSet: ReadonlySet<string>): Promise<boolean> => {
+        const candidatePoses = curVariant.partsRel.map((pr) => {
+          const rk = normalizeRefKey(pr.ref);
+          return {
+            ref: pr.ref,
+            xMm: pr.xMm,
+            yMm: pr.yMm,
+            rotationDeg: flipSet.has(rk) ? normalizeAngleDeg(pr.rotationDeg + 180) : pr.rotationDeg,
+            layer: pr.layer,
+          };
+        });
+        const candVariant = buildModuleBlockVariantFromPoses({
+          scene,
+          variantId: curVariant.variantId,
+          label: curVariant.label,
+          poses: candidatePoses,
+          localTracks: curVariant.localTracks,
+          localVias: curVariant.localVias,
+          preserveOrigin: true,
+          explicitPorts: curVariant.ports,
+          netMeta: opts.netMeta,
+        });
+        if (candVariant.intraBlockCollisions > curVariant.intraBlockCollisions) return false;
+        const candEval = await runJudge(candVariant);
+        if (
+          candEval &&
+          evaluated &&
+          (candEval.report.pref_score > evaluated.report.pref_score + 0.005 ||
+            candEval.report.alerts.length < evaluated.report.alerts.length)
+        ) {
+          evaluated = candEval;
+          const rep = candEval.report;
+          curVariant = {
+            ...candVariant,
+            judgeScore: rep.pref_score,
+            judgeAlertCount: rep.alerts.length,
+            judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${rep.alerts.length}, auto-polished)`,
+            judgeAlerts: toBlockJudgeAlerts(rep.alerts),
+          };
+          for (const pr of curVariant.partsRel) {
+            if (flipSet.has(normalizeRefKey(pr.ref)) && !autoPolishedRefs.includes(pr.ref)) {
+              autoPolishedRefs.push(pr.ref);
+            }
+          }
+          return true;
+        }
+        return false;
+      };
+
+      // Try batch flip first; if batch does not improve and >1 flagged passives, fall back to greedy single-part trials
+      const batchOk = await tryFlipSet(flippable);
+      if (!batchOk && flippable.size > 1) {
+        for (const rk of flippable) {
+          await tryFlipSet(new Set([rk]));
+        }
+      }
+    }
+  }
+
+  const nextVariants = block.variants.slice();
+  nextVariants[activeIdx] = curVariant;
+  return {
+    block: { ...block, variants: nextVariants },
+    autoPolishedRefs,
+  };
+}

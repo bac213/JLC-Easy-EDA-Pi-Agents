@@ -12,6 +12,7 @@ import {
   normalizeJlcpcbDetail,
   searchParts,
 } from '../dist/tools/partsService.js';
+import { encodeRpcArgs } from '../dist/bridge/cliTransport.js';
 
 test('normalizeJlcpcbDetail maps JLCPCB component JSON to LCSC detail shape with direct file PDF first', () => {
   const normalized = normalizeJlcpcbDetail({
@@ -299,5 +300,114 @@ test('fetchDatasheet surfaces real detail network errors instead of misleading æ
     globalThis.fetch = origFetch;
     clearPartDetailCache();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('encodeRpcArgs trims trailing undefined and preserves interior undefined slots across JSON serialization', () => {
+  assert.deepEqual(encodeRpcArgs(['0402', undefined, undefined]), ['0402']);
+  const encoded = encodeRpcArgs(['0402', undefined, undefined, undefined, 12, 1]);
+  const roundTripped = JSON.parse(JSON.stringify(encoded));
+  assert.equal(roundTripped[0], '0402');
+  assert.deepEqual(roundTripped[1], { __edaUndefined: true });
+  assert.deepEqual(roundTripped[2], { __edaUndefined: true });
+  assert.deepEqual(roundTripped[3], { __edaUndefined: true });
+  assert.equal(roundTripped[4], 12);
+  assert.equal(roundTripped[5], 1);
+
+  // Decode logic mirrors CALL_EDA_WRAPPER_CODE / CALL_EDA_BATCH_WRAPPER_CODE
+  const decoded = roundTripped.map((v) =>
+    v && typeof v === 'object' && v.__edaUndefined === true ? undefined : v,
+  );
+  assert.deepEqual(decoded, ['0402', undefined, undefined, undefined, 12, 1]);
+
+  // Genuine null arguments remain untouched
+  const withNull = JSON.parse(JSON.stringify(encodeRpcArgs(['title', null, undefined, 12])));
+  const decodedNull = withNull.map((v) =>
+    v && typeof v === 'object' && v.__edaUndefined === true ? undefined : v,
+  );
+  assert.deepEqual(decodedNull, ['title', null, undefined, 12]);
+});
+
+test('searchParts does not fall back to lib_Device.search when batchSearchDevices succeeds with empty hits, and returns null footprint on getByLcscIds failure', async () => {
+  clearPartDetailCache();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('pro.lceda.cn/api/eda/product/search')) {
+      return new Response(JSON.stringify({ result: { productList: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('wmsc.lcsc.com/ftps/wm/product/detail')) {
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          result: {
+            productModel: 'MOCK-PART',
+            brandNameEn: 'MOCK',
+            encapStandard: '0805',
+            stockNumber: 1000,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const calledMethods = [];
+  const mockBridge = {
+    getContext: () => ({ connected: true }),
+    callEda: async (method, args) => {
+      calledMethods.push({ method, args });
+      if (method === 'lib_Device.batchSearchDevices') {
+        return [];
+      }
+      if (method === 'lib_Device.getByLcscIds') {
+        throw new Error('EDA RPC timeout');
+      }
+      return null;
+    },
+  };
+
+  try {
+    await searchParts(mockBridge, {
+      query: 'PPTC 0.25A 0805 resettable fuse',
+      limit: 6,
+      include_radar: false,
+    });
+    assert.equal(
+      calledMethods.filter((c) => c.method === 'lib_Device.search').length,
+      0,
+      'Must not call legacy lib_Device.search when batchSearchDevices is supported and returned []',
+    );
+
+    calledMethods.length = 0;
+    await searchParts(mockBridge, {
+      query: '1uF 0805 25V X7R',
+      basic_only: true,
+      limit: 6,
+      include_radar: false,
+    });
+    assert.equal(
+      calledMethods.filter((c) => c.method === 'lib_Device.batchSearchDevices').length,
+      2,
+      'Should retry batchSearchDevices without basic suffix before giving up',
+    );
+    assert.equal(
+      calledMethods.filter((c) => c.method === 'lib_Device.search').length,
+      0,
+    );
+
+    const batchRes = await searchParts(mockBridge, {
+      lcsc_ids: ['C9876543'],
+      inspect_eda_lib: false,
+    });
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.results[0].has_eda_footprint, null);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearPartDetailCache();
   }
 });

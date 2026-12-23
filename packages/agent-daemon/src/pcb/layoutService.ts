@@ -20,11 +20,19 @@ import {
   passiveArrayPlacementPolicy,
   placementPolicy,
   validateProposalAgainstWorkOrder,
+  verifyAndStageAnchorMove,
   type PassiveArrayTicketMeta,
   type ProposedMove,
 } from './peripheralPolicy.js';
-import { scopeSceneToWorkOrder } from './peripheralScope.js';
+import {
+  scopeSceneToWorkOrder,
+  stageWorkOrderAnchorForSandbox,
+  type FloorplanAnchorHint,
+  type ModuleAnchorSummary,
+  type VirtualAnchorMoveSpec,
+} from './peripheralScope.js';
 import { anchorExit, measure } from './placementQuality.js';
+import { ensureLivePcbTabActive, isNoPcbOpenError } from './pcbPatchService.js';
 import { routeGuides } from './routeGuides.js';
 import {
   flattenApprovedVias,
@@ -52,11 +60,22 @@ import { analyzeAnchorSubcircuitGnn } from './gnnSubcircuit.js';
 import { buildRelaxedProposal } from './relaxedPlan.js';
 import {
   buildMicroHybridProposal,
+  diffMicroJudgeReports,
+  evaluateProposalWithMicroJudge,
+  type MicroAlternateCandidate,
+  type MicroCanonicalSample,
+  type MicroJudgeDiffReport,
   type MicroJudgeMode,
+  type MicroJudgeReport,
   type MicroPlacementMetadata,
   type MicroTierRequest,
 } from './microLayoutPlacer.js';
 import { coerceMacroWorkOrder, normalizeRef, round3, type ModuleWorkOrder } from './macroWorkOrder.js';
+import {
+  estimateRecommendedBoardSizesMm,
+  type BoardOutlineShape,
+  type BoardSizeRecommendation,
+} from './boardGeometry.js';
 import {
   computeCanonicalWorkOrderHash,
   normalizeBoardPartitionKey,
@@ -143,9 +162,19 @@ type Ticket = { session: string; target: Scene['target']; selected: string[]; st
   ticketKind?: 'peripheral' | 'passive_array';
   workOrder?: ModuleWorkOrder;
   arrayMeta?: PassiveArrayTicketMeta;
+  arrayScene?: Scene;
+  virtualAnchorMove?: VirtualAnchorMoveSpec;
+  moduleAnchors?: ModuleAnchorSummary[];
+  selectedAnchorRef?: string;
+  floorplanAnchors?: ReadonlyArray<FloorplanAnchorHint>;
   gateContext?: PcbLayoutTicketGateContext;
   layoutMode?: LayoutMode;
   microConfig?: MicroConfig;
+  microMetrics?: MicroPlacementMetadata;
+  microSample?: MicroCanonicalSample;
+  microSampleConstraintsSig?: string;
+  microJudge?: MicroJudgeReport;
+  microAlternates?: MicroAlternateCandidate[];
   routeHints?: RouteHint3DInput[];
   guideRevision?: number;
   guidesV2?: GuideV2[];
@@ -298,11 +327,215 @@ export async function capturePcbSceneReadOnly(
   );
   const script = await readFile(new URL('capture.iife.js', scripts), 'utf8');
   const code = script + `\nreturn await piLayout.capture(eda, __CLI__.args);`;
-  const data = (await lock(() =>
-    cli.callCliCommand('invoke', { session: picked.id, code, timeout: 20000 }, 20000),
-  )) as { scene: Scene; stamp: string };
+  const data = (await lock(async () => {
+    const runOnce = () =>
+      cli.callCliCommand('invoke', { session: picked.id, code, timeout: 20000 }, 20000) as Promise<{
+        scene: Scene;
+        stamp: string;
+      }>;
+    try {
+      return await runOnce();
+    } catch (err) {
+      if (!isNoPcbOpenError(err)) throw err;
+      const ens = await ensureLivePcbTabActive(cli, picked.id, { allowCreate: false });
+      if (!ens.ok) throw err;
+      return await runOnce();
+    }
+  })) as { scene: Scene; stamp: string };
   requireState(data?.scene?.target?.tab && /^[0-9a-f]{64}$/.test(data.stamp), '画布快照不完整');
   return { session: picked.id, title: picked.title, scene: data.scene, stamp: data.stamp };
+}
+
+export interface PcbUnoutlinedProbeResult {
+  session: string;
+  title: string;
+  pcb_id: string;
+  pcb_uuid: string;
+  project_uuid: string;
+  has_board_outline: boolean;
+  outline_status: 'missing' | 'invalid_or_unclosed';
+  outline_primitive_count: number;
+  part_count: number;
+  active_part_count: number;
+  dnp_part_count: number;
+  total_footprint_area_mm2: number;
+  max_part_span_mm: number;
+  recommended_board_sizes_mm: BoardSizeRecommendation[];
+}
+
+/**
+ * Lightweight read-only probe used by `eda_pcb_overview` when a PCB document is
+ * open in EasyEDA Pro but has no valid closed outline on Layer 11 yet.
+ */
+export async function probePcbWithoutOutline(
+  cli: Cli,
+  lock: Lock,
+  preferredSession?: string,
+): Promise<PcbUnoutlinedProbeResult | null> {
+  const alive = await listPcbGuiSessions(cli);
+  const picked = preferredSession
+    ? alive.find((s) => s.id === preferredSession)
+    : alive.length === 1
+      ? alive[0]
+      : undefined;
+  if (!picked) return null;
+
+  const code = `
+    const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+    if (!doc || doc.documentType !== 3 || !doc.parentProjectUuid || !doc.uuid) {
+      return { isPcb: false };
+    }
+    const polys = (await eda.pcb_PrimitivePolyline.getAll(undefined, 11)) || [];
+    const lines = typeof eda.pcb_PrimitiveLine?.getAll === 'function'
+      ? ((await eda.pcb_PrimitiveLine.getAll(undefined, 11)) || []) : [];
+    const arcs = typeof eda.pcb_PrimitiveArc?.getAll === 'function'
+      ? ((await eda.pcb_PrimitiveArc.getAll(undefined, 11)) || []) : [];
+    const freeOutlineIds = new Set();
+    let oc;
+    do {
+      const page = await eda.pcb_Primitive.findPrimitives({
+        layers: [11],
+        types: ['Polyline', 'Line', 'Arc', 'Region', 'Fill'],
+        limit: 1000,
+        cursor: oc,
+      });
+      for (const item of page.items || []) {
+        if (item.layerId === 11 && !item.componentId) freeOutlineIds.add(item.primitiveId);
+      }
+      oc = page.nextCursor;
+    } while (oc);
+    const freeCount =
+      polys.filter((p) => freeOutlineIds.has(p.getState_PrimitiveId())).length +
+      lines.filter((l) => freeOutlineIds.has(l.getState_PrimitiveId())).length +
+      arcs.filter((a) => freeOutlineIds.has(a.getState_PrimitiveId())).length;
+    const comps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+    const bboxById = new Map();
+    let cursor;
+    do {
+      const page = await eda.pcb_Primitive.findPrimitives({ types: ['Component'], limit: 1000, cursor });
+      for (const item of page.items || []) {
+        if (item.primitiveId && item.bbox) bboxById.set(item.primitiveId, item.bbox);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    let totalAreaMm2 = 0;
+    let maxSpanMm = 0;
+    let dnpCount = 0;
+    for (const c of comps) {
+      const bom = typeof c.getState_AddIntoBom === 'function' ? c.getState_AddIntoBom() : true;
+      if (bom === false) { dnpCount++; continue; }
+      const bb = bboxById.get(c.getState_PrimitiveId());
+      if (bb && Number.isFinite(bb.left) && Number.isFinite(bb.right) && Number.isFinite(bb.top) && Number.isFinite(bb.bottom)) {
+        const wMm = Math.abs(bb.right - bb.left) * 0.0254;
+        const hMm = Math.abs(bb.top - bb.bottom) * 0.0254;
+        totalAreaMm2 += Math.max(0.25, wMm * hMm);
+        maxSpanMm = Math.max(maxSpanMm, wMm, hMm);
+      }
+    }
+    return {
+      isPcb: true,
+      projectUuid: doc.parentProjectUuid,
+      pcbUuid: doc.uuid,
+      outlinePrimitiveCount: freeCount,
+      partCount: comps.length,
+      dnpCount,
+      totalAreaMm2: Math.round(totalAreaMm2 * 100) / 100,
+      maxSpanMm: Math.round(maxSpanMm * 100) / 100,
+    };
+  `;
+  const raw = (await lock(() =>
+    cli.callCliCommand('invoke', { session: picked.id, code, timeout: 12000 }, 12000),
+  )) as {
+    isPcb?: boolean;
+    projectUuid?: string;
+    pcbUuid?: string;
+    outlinePrimitiveCount?: number;
+    partCount?: number;
+    dnpCount?: number;
+    totalAreaMm2?: number;
+    maxSpanMm?: number;
+  };
+  if (!raw?.isPcb || !raw.pcbUuid || !raw.projectUuid) return null;
+  const totalArea = Number(raw.totalAreaMm2 ?? 0);
+  const maxSpan = Number(raw.maxSpanMm ?? 0);
+  const partCount = Number(raw.partCount ?? 0);
+  const dnpCount = Number(raw.dnpCount ?? 0);
+  const freeOutlineCount = Number(raw.outlinePrimitiveCount ?? 0);
+  return {
+    session: picked.id,
+    title: picked.title,
+    pcb_id: raw.pcbUuid.slice(-8),
+    pcb_uuid: raw.pcbUuid,
+    project_uuid: raw.projectUuid,
+    has_board_outline: freeOutlineCount > 0,
+    outline_status: freeOutlineCount === 0 ? 'missing' : 'invalid_or_unclosed',
+    outline_primitive_count: freeOutlineCount,
+    part_count: partCount,
+    active_part_count: Math.max(0, partCount - dnpCount),
+    dnp_part_count: dnpCount,
+    total_footprint_area_mm2: totalArea,
+    max_part_span_mm: maxSpan,
+    recommended_board_sizes_mm: estimateRecommendedBoardSizesMm(totalArea, maxSpan),
+  };
+}
+
+export interface ApplyPcbBoardOutlineRequest {
+  shape: BoardOutlineShape;
+  widthMm: number;
+  heightMm: number;
+  originXMm?: number;
+  originYMm?: number;
+  cornerMm?: number;
+  lineWidthMm?: number;
+  replaceExisting?: boolean;
+  preferredSession?: string;
+}
+
+/**
+ * Draw or replace a rectangular / rounded-rectangle / 45°-chamfered PCB outline
+ * on Layer 11 (Board Outline) via the bundled `applyOutline.iife.js` script.
+ */
+export async function applyPcbBoardOutline(
+  cli: Cli,
+  lock: Lock,
+  req: ApplyPcbBoardOutlineRequest,
+): Promise<Record<string, unknown>> {
+  const alive = await listPcbGuiSessions(cli);
+  requireState(alive.length > 0, '未找到运行中的嘉立创专业版窗口');
+  const picked = req.preferredSession
+    ? alive.find((s) => s.id === req.preferredSession)
+    : alive.length === 1
+      ? alive[0]
+      : undefined;
+  requireState(
+    picked,
+    req.preferredSession
+      ? '指定的嘉立创窗口已关闭或不存在'
+      : `检测到 ${alive.length} 个嘉立创窗口，请先传入 session 参数指定目标窗口`,
+  );
+  const script = await readFile(new URL('applyOutline.iife.js', scripts), 'utf8');
+  const args = {
+    shape: req.shape,
+    widthMm: req.widthMm,
+    heightMm: req.heightMm,
+    ...(req.originXMm !== undefined ? { originXMm: req.originXMm } : {}),
+    ...(req.originYMm !== undefined ? { originYMm: req.originYMm } : {}),
+    ...(req.cornerMm !== undefined ? { cornerMm: req.cornerMm } : {}),
+    ...(req.lineWidthMm !== undefined ? { lineWidthMm: req.lineWidthMm } : {}),
+    ...(req.replaceExisting === true ? { replaceExisting: true } : {}),
+  };
+  const code = script + `\nreturn await piLayout.applyOutline(eda, __CLI__.args);`;
+  const data = (await lock(() =>
+    cli.callCliCommand('invoke', { session: picked.id, code, args, timeout: 25000 }, 25000),
+  )) as Record<string, unknown>;
+  if (!data || typeof data !== 'object') {
+    throw new Error('板框绘制脚本未返回有效结果');
+  }
+  return {
+    session: picked.id,
+    title: picked.title,
+    ...data,
+  };
 }
 
 export interface WorkOrderDispatchResult {
@@ -320,7 +553,7 @@ export interface WorkOrderDispatchResult {
   };
 }
 
-function scenePartToPlacerPart(part: Scene['parts'][number], dnpSet: Set<string>): PlacerPart {
+export function scenePartToPlacerPart(part: Scene['parts'][number], dnpSet: Set<string>): PlacerPart {
   const rad = (-part.rotation * Math.PI) / 180;
   const c = Math.cos(rad);
   const s = Math.sin(rad);
@@ -417,6 +650,8 @@ export async function planModuleByWorkOrder(
     microConfig?: MicroConfig;
     constraints?: PcbConstraints | null;
     toggled?: string[];
+    anchorRef?: string;
+    floorplanAnchors?: ReadonlyArray<FloorplanAnchorHint>;
   } = {},
 ): Promise<WorkOrderDispatchResult> {
   const workOrder = coerceMacroWorkOrder(rawWorkOrder as unknown as Record<string, unknown>);
@@ -439,7 +674,34 @@ export async function planModuleByWorkOrder(
       }
     }
     const nets: PlacerNet[] = Array.from(netMap.entries()).map(([name, pins]) => ({ name, pins }));
-    const passiveArrayResult = planPassiveArrayLayout(workOrder, parts, nets, opts.passiveArrayOptions);
+    const activeRefSet = new Set(workOrder.refs.map(normalizeRef));
+    const externalObstacles = [
+      ...scene.parts
+        .filter((p) => {
+          const nr = normalizeRef(p.ref);
+          return !activeRefSet.has(nr) || dnpSet.has(nr) || p.addIntoBom === false;
+        })
+        .map((p) => ({
+          minXMm: p.bounds.minXNm / 1_000_000,
+          minYMm: p.bounds.minYNm / 1_000_000,
+          maxXMm: p.bounds.maxXNm / 1_000_000,
+          maxYMm: p.bounds.maxYNm / 1_000_000,
+        })),
+      ...scene.obstacles.map((o) => ({
+        minXMm: o.bounds.minXNm / 1_000_000,
+        minYMm: o.bounds.minYNm / 1_000_000,
+        maxXMm: o.bounds.maxXNm / 1_000_000,
+        maxYMm: o.bounds.maxYNm / 1_000_000,
+      })),
+    ];
+    const passiveArrayOptions = {
+      ...opts.passiveArrayOptions,
+      externalObstacles: [
+        ...(opts.passiveArrayOptions?.externalObstacles ?? []),
+        ...externalObstacles,
+      ],
+    };
+    const passiveArrayResult = planPassiveArrayLayout(workOrder, parts, nets, passiveArrayOptions);
     const plan = passiveArrayResult.ok
       ? passiveArrayResultToProposal(scene, passiveArrayResult)
       : { anchor: '', moves: [], skipped: [] };
@@ -457,8 +719,12 @@ export async function planModuleByWorkOrder(
     };
   }
 
-  // P1-06: `ic_star` / `power_loop` -> strictly scope selection to workOrder.refs (keeping out-of-order parts as obstacles!)
-  const { scopedScene } = scopeSceneToWorkOrder(scene, workOrder);
+  // P1-06 + Plan A: `ic_star` / `power_loop` -> stage anchor inside regionBox (if off-board or multi-anchor) and scope selection strictly to workOrder.refs!
+  const { stagedScene: scopedScene } = stageWorkOrderAnchorForSandbox(scene, workOrder, {
+    anchorRef: opts.anchorRef,
+    floorplanAnchors: opts.floorplanAnchors,
+    discover: opts.toggled !== undefined,
+  });
   const pair = comparePeripherals(scopedScene, opts.toggled);
   const anchorBody = scopedScene.parts.find((p) => p.id === pair.best.anchor) ?? scopedScene.parts[0];
   const gnnPrior = anchorBody
@@ -470,6 +736,7 @@ export async function planModuleByWorkOrder(
     opts.constraints ?? null,
     { best: pair.best, channels: pair.channels },
     gnnPrior,
+    workOrder,
   ).catch(() => null);
 
   const filterWorkOrderValid = (candidate: Proposal | null | undefined): Proposal | null => {
@@ -485,25 +752,44 @@ export async function planModuleByWorkOrder(
 
   let chosen = relaxed;
   let microMetrics: MicroPlacementMetadata | undefined;
+  let microUsed = false;
   if (opts.microConfig?.enabled !== false && (relaxed?.plan.moves.length ?? pair.best.moves.length) >= 2) {
     const hybrid = await buildMicroHybridProposal(scopedScene, opts.toggled, {
       tier: opts.microConfig?.tier ?? 'auto',
       judgeMode: opts.microConfig?.judgeMode ?? 'balanced',
+      workOrder,
       relaxedBumper: relaxed,
       constraints: opts.constraints ?? null,
       topologySeed: { best: pair.best, channels: pair.channels },
       gnnPrior,
     }).catch(() => null);
     if (hybrid) {
-      microMetrics = hybrid.micro;
+      const minMoves = Math.max(1, Math.floor(pair.best.moves.length * 0.8));
       const validHybrid = filterWorkOrderValid(hybrid.plan);
-      if (validHybrid && validHybrid.moves.length >= Math.max(1, Math.floor(pair.best.moves.length * 0.8))) {
+      if (validHybrid && validHybrid.moves.length >= minMoves) {
+        microMetrics = hybrid.micro;
+        microUsed = true;
         chosen = {
           engine: 'rust-relaxed',
           plan: validHybrid,
           channels: hybrid.channels,
           metrics: hybrid.metrics,
         };
+      } else if (hybrid.alternates?.length) {
+        for (const alt of hybrid.alternates) {
+          const validAlt = filterWorkOrderValid(alt.plan);
+          if (validAlt && validAlt.moves.length >= minMoves) {
+            microMetrics = { ...hybrid.micro, winnerLabel: alt.label, winnerSource: alt.source };
+            microUsed = true;
+            chosen = {
+              engine: 'rust-relaxed',
+              plan: validAlt,
+              channels: alt.channels,
+              metrics: alt.metrics,
+            };
+            break;
+          }
+        }
       }
     }
   }
@@ -514,6 +800,7 @@ export async function planModuleByWorkOrder(
     validChosen && validChosen.moves.length >= Math.max(1, Math.floor(pair.best.moves.length * 0.8))
       ? validChosen
       : validPairBest;
+  const keepMicroMetrics = microUsed && validBase === validChosen ? microMetrics : undefined;
 
   if (!validBase) {
     // Hard fail if no proposal satisfies work-order refs/DNP/regionBox constraints!
@@ -531,7 +818,6 @@ export async function planModuleByWorkOrder(
       engine: 'micro_relaxed',
       archetype: workOrder.archetype,
       plan: safePlan,
-      ...(microMetrics ? { microMetrics } : {}),
     };
   }
 
@@ -539,8 +825,8 @@ export async function planModuleByWorkOrder(
     engine: 'micro_relaxed',
     archetype: workOrder.archetype,
     plan: validBase,
-    ...(microMetrics ? { microMetrics } : {}),
-    ...(chosen?.metrics ? { relaxedMetrics: chosen.metrics } : {}),
+    ...(keepMicroMetrics ? { microMetrics: keepMicroMetrics } : {}),
+    ...(chosen?.metrics && validBase === validChosen ? { relaxedMetrics: chosen.metrics } : {}),
   };
 }
 
@@ -1119,6 +1405,8 @@ export function createPcbLayout(
   const pending = new Map<string, Ticket & {restore?:Ticket}>();
   const inFlightConfirms = new Set<string>();
   const previews = new Map<string, symbol>();
+  const previewScopeKey = (session: string, moduleId?: string): string =>
+    moduleId && moduleId.trim() ? `${session}::${moduleId.trim()}` : session;
   const jobs=new Map<string,AbortController>();
   const trials=new Map<string,{id:string;status:TrialStatus}>();
   function retire(id:string) {
@@ -1205,15 +1493,25 @@ export function createPcbLayout(
     microConfig?: MicroConfig,
     workOrder?: ModuleWorkOrder,
     gateContext?: PcbLayoutTicketGateContext,
+    stagingOpts?: {
+      anchorRef?: string;
+      floorplanAnchors?: ReadonlyArray<FloorplanAnchorHint>;
+      preservedVirtualAnchorMove?: VirtualAnchorMoveSpec;
+      preservedModuleAnchors?: ModuleAnchorSummary[];
+    },
   ) {
-    const generation=previews.get(session);
+    const scopeKey = previewScopeKey(
+      session,
+      (workOrder as { moduleId?: string } | undefined)?.moduleId ?? gateContext?.moduleId,
+    );
+    const generation=previews.get(scopeKey);
     const expires = deadline===undefined?Date.now()+lifetime:renew(deadline);
     const normWorkOrder = workOrder
       ? coerceMacroWorkOrder(workOrder as unknown as Record<string, unknown>)
       : undefined;
     if (normWorkOrder && (normWorkOrder.archetype === 'passive_array' || normWorkOrder.archetype === 'hybrid_bank')) {
       const dispatched = await planModuleByWorkOrder(scene, normWorkOrder);
-      requireState(previews.get(session) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
+      requireState(previews.get(scopeKey) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
       const paRes = dispatched.passiveArrayResult;
       const fixedRefs = scene.parts
         .filter((p) => p.fixed && normWorkOrder.refs.some((r) => normalizeRef(r) === normalizeRef(p.ref)))
@@ -1278,6 +1576,7 @@ export function createPcbLayout(
           ticketKind: 'passive_array',
           workOrder: normWorkOrder,
           arrayMeta,
+          arrayScene: scene,
           ...(gateContext ? { gateContext: { ...gateContext } } : {}),
           layoutMode: 'relaxed',
           microConfig,
@@ -1296,18 +1595,48 @@ export function createPcbLayout(
       };
     }
 
-    // P1-06: For `ic_star` / `power_loop` work orders, scope scene strictly to workOrder.refs while preserving out-of-order parts as obstacles!
-    const workScene = normWorkOrder ? scopeSceneToWorkOrder(scene, normWorkOrder).scopedScene : scene;
+    // P1-06 + Plan A: For `ic_star` / `power_loop` work orders, stage anchor into regionBox if off-board or multi-anchor,
+    // strictly scoping selection to workOrder.refs while keeping all other parts as solid obstacles!
+    let workScene = scene;
+    let virtualAnchorMove: VirtualAnchorMoveSpec | undefined = stagingOpts?.preservedVirtualAnchorMove;
+    let moduleAnchors: ModuleAnchorSummary[] | undefined = stagingOpts?.preservedModuleAnchors;
+    let selectedAnchorRef: string | undefined = stagingOpts?.anchorRef;
+    const floorplanAnchors = stagingOpts?.floorplanAnchors;
+    if (normWorkOrder) {
+      if (stagingOpts?.preservedVirtualAnchorMove) {
+        workScene = scopeSceneToWorkOrder(scene, normWorkOrder).scopedScene;
+      } else {
+        const staged = stageWorkOrderAnchorForSandbox(scene, normWorkOrder, {
+          anchorRef: stagingOpts?.anchorRef,
+          floorplanAnchors: stagingOpts?.floorplanAnchors,
+          discover: toggled !== undefined,
+        });
+        workScene = staged.stagedScene;
+        virtualAnchorMove = staged.virtualAnchorMove;
+        moduleAnchors = staged.moduleAnchors;
+        selectedAnchorRef = staged.selectedAnchorRef ?? selectedAnchorRef;
+      }
+    }
     const batch=compare ? preparePeripherals(workScene,toggled,previous) : undefined;
     const advice=advisor && batch && (batch.request.groups.length || batch.request.ports.length)
       ? await askAdvisor(advisor,withPinNames(batch.request,workScene,schematic)) : undefined;
-    requireState(previews.get(session)===generation && expires>Date.now(),'预览已过期或已有更新的请求');
+    requireState(previews.get(scopeKey)===generation && expires>Date.now(),'预览已过期或已有更新的请求');
     let pair=batch?.finish(advice);
     const brief = resolveBrief?.(workScene) ?? null;
     const constraints = resolveConstraints?.(workScene) ?? null;
+    const microConstraintsSig = (c: PcbConstraints | null | undefined): string =>
+      JSON.stringify({
+        ex: (c?.protected_exits ?? []).map((e) => `${e.ref}:${e.pin}`).sort(),
+        pr: (c?.priority_targets ?? []).map((p) => `${p.target_ic}:${p.ref}`).sort(),
+      });
     let effectiveMode: LayoutMode = 'compact';
     let relaxedMetrics: { crossings: number; blockedExits: number; crowdedPairs: number; totalWireMm: number; durationMs: number } | undefined;
     let microMetrics: MicroPlacementMetadata | undefined;
+    let microSample: MicroCanonicalSample | undefined;
+    let microSampleConstraintsSig: string | undefined;
+    let microJudge: MicroJudgeReport | undefined;
+    let microAlternates: MicroAlternateCandidate[] | undefined;
+    let hybridPlanAdopted = false;
     let plan = pair?.best ?? planPeripherals(workScene);
     if (compare && requestedMode === 'relaxed' && pair) {
       const anchorBody = workScene.parts.find((p) => p.id === pair!.best.anchor) ?? workScene.parts[0];
@@ -1323,8 +1652,9 @@ export function createPcbLayout(
           channels: pair.channels,
         },
         gnnPrior,
+        normWorkOrder ?? null,
       );
-      requireState(previews.get(session) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
+      requireState(previews.get(scopeKey) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
 
       const explicitMicro =
         microConfig?.enabled === true ||
@@ -1334,18 +1664,25 @@ export function createPcbLayout(
         microConfig?.enabled !== false &&
         (explicitMicro || (relaxed?.plan.moves.length ?? pair.best.moves.length) >= 2);
       let chosen = relaxed;
+      let pendingHybridJudge: MicroJudgeReport | undefined;
+      let pendingHybridAlternates: MicroAlternateCandidate[] | undefined;
       if (wantMicro) {
         const hybrid = await buildMicroHybridProposal(workScene, toggled, {
           tier: microConfig?.tier ?? 'auto',
           judgeMode: microConfig?.judgeMode ?? 'balanced',
+          workOrder: normWorkOrder ?? null,
           relaxedBumper: relaxed,
           constraints,
           topologySeed: { best: pair.best, channels: pair.channels },
           gnnPrior,
         }).catch(() => null);
-        requireState(previews.get(session) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
+        requireState(previews.get(scopeKey) === generation && expires > Date.now(), '预览已过期或已有更新的请求');
         if (hybrid) {
           microMetrics = hybrid.micro;
+          microSample = hybrid.sample;
+          if (microSample) microSampleConstraintsSig = microConstraintsSig(constraints);
+          pendingHybridJudge = hybrid.winnerJudge;
+          pendingHybridAlternates = hybrid.alternates;
           if (hybrid.plan.moves.length >= Math.max(1, Math.floor(pair.best.moves.length * 0.8))) {
             chosen = {
               engine: 'rust-relaxed',
@@ -1353,6 +1690,7 @@ export function createPcbLayout(
               channels: hybrid.channels,
               metrics: hybrid.metrics,
             };
+            hybridPlanAdopted = true;
           }
         }
       }
@@ -1361,13 +1699,24 @@ export function createPcbLayout(
         plan = chosen.plan;
         effectiveMode = 'relaxed';
         relaxedMetrics = chosen.metrics;
+        if (hybridPlanAdopted) {
+          microJudge = pendingHybridJudge;
+        }
+        if (pendingHybridAlternates?.length) {
+          microAlternates = pendingHybridAlternates;
+        }
         const guides = inspectEdit(workScene, plan, pair.priorities, pair.feeds);
         pair = { ...pair, ...guides, best: plan, relief: undefined };
+      } else {
+        // Hybrid/relaxed failed the 80% move threshold -> stayed compact; never attach mismatched Judge/Alternates!
+        microJudge = undefined;
+        microAlternates = undefined;
       }
     }
 
     // P1-06: Enforce work-order refs, DNP exclusion, and full rotated-bounds regionBox containment BEFORE issuing ticket!
     if (normWorkOrder) {
+      const preFilterCount = plan.moves.length;
       const legalMoves = plan.moves.filter((m) => {
         try {
           validateProposalAgainstWorkOrder(workScene, { ...plan, moves: [m] }, normWorkOrder);
@@ -1376,8 +1725,23 @@ export function createPcbLayout(
           return false;
         }
       });
+      if (legalMoves.length !== preFilterCount) {
+        // Moves were stripped -> invalidate cached microJudge so Micro-Judge evaluates the actual filtered plan
+        microJudge = undefined;
+      }
       plan = placementPolicy(workScene, toggled, normWorkOrder).checkEdits(legalMoves);
       validateProposalAgainstWorkOrder(workScene, plan, normWorkOrder);
+      if (microAlternates?.length) {
+        microAlternates = microAlternates.filter((alt) => {
+          try {
+            const checked = placementPolicy(workScene, toggled, normWorkOrder).checkEdits(alt.plan.moves);
+            validateProposalAgainstWorkOrder(workScene, checked, normWorkOrder);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+      }
       if (pair) {
         const guides = inspectEdit(workScene, plan, pair.priorities, pair.feeds);
         pair = { ...pair, ...guides, best: plan, relief: undefined };
@@ -1385,6 +1749,7 @@ export function createPcbLayout(
     }
 
     const review = drawing(workScene, plan, pair);
+    if (!selectedAnchorRef) selectedAnchorRef = review.anchor.ref;
     const translation = !normWorkOrder && pair && pair.best !== pair.base ? pair.base : undefined;
     const before=pair?.relief?.before;
     const scope = pair?.scope;
@@ -1398,9 +1763,35 @@ export function createPcbLayout(
     }
     const discovery = pair && scope && toggled ? {scene: workScene,toggled,allowed:new Set(scope.links.map(l=>l.ref)),groupChanges,previous,
       root:pair,history:[],fromBefore:false} : undefined;
-    const id = plan.moves.length || discovery?.allowed.size ? randomUUID() : null;
-    if (id) pending.set(id, {session,target:workScene.target,selected:workScene.selected.slice(),stamp,expires,plan,translation,ticketKind:'peripheral',workOrder:normWorkOrder,...(gateContext ? { gateContext: { ...gateContext } } : {}),layoutMode:effectiveMode,microConfig,discovery,advice,before});
-    const anchorBody = scene.parts.find((p) => p.ref === review.anchor.ref);
+    const id = plan.moves.length || virtualAnchorMove || discovery?.allowed.size ? randomUUID() : null;
+    if (id) {
+      pending.set(id, {
+        session,
+        target: workScene.target,
+        selected: workScene.selected.slice(),
+        stamp,
+        expires,
+        plan,
+        translation,
+        ticketKind: 'peripheral',
+        workOrder: normWorkOrder,
+        ...(virtualAnchorMove ? { virtualAnchorMove } : {}),
+        ...(moduleAnchors ? { moduleAnchors } : {}),
+        ...(selectedAnchorRef ? { selectedAnchorRef } : {}),
+        ...(floorplanAnchors?.length ? { floorplanAnchors } : {}),
+        ...(gateContext ? { gateContext: { ...gateContext } } : {}),
+        layoutMode: effectiveMode,
+        microConfig,
+        ...(microMetrics ? { microMetrics } : {}),
+        ...(microSample ? { microSample, microSampleConstraintsSig } : {}),
+        ...(microJudge ? { microJudge } : {}),
+        ...(microAlternates?.length ? { microAlternates } : {}),
+        discovery,
+        advice,
+        before,
+      });
+    }
+    const anchorBody = workScene.parts.find((p) => p.ref === review.anchor.ref);
     const briefProjected = brief
       ? projectBriefForAnchor(brief, review.anchor.ref, review.moves.map((m) => m.ref), anchorBody?.pins)
       : null;
@@ -1431,6 +1822,9 @@ export function createPcbLayout(
       ...(compare ? { layoutMode: effectiveMode } : {}),
       ...(relaxedMetrics ? { relaxedMetrics } : {}),
       ...(microMetrics ? { microMetrics } : {}),
+      ...(microJudge ? { microJudge } : {}),
+      ...(virtualAnchorMove ? { virtualAnchorMove } : {}),
+      ...(moduleAnchors?.length ? { moduleAnchors } : {}),
       ticket:id,expires,pcb:scene.target.pcb.slice(-8)};
   }
   type InternalCallOpts = {
@@ -1447,7 +1841,7 @@ export function createPcbLayout(
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     if (action === 'sessions') { keys(); return { sessions: await sessions() }; }
     if (action === 'preview') {
-      keys('session','tab','compare','discover','layoutMode','microEnabled','microTier','microJudgeMode','workOrder');
+      keys('session','tab','compare','discover','layoutMode','microEnabled','microTier','microJudgeMode','workOrder','anchorRef','floorplanAnchors');
       requireState(body.discover === undefined || (body.discover === true && body.compare === true), '连接遍历请求无效');
       requireState(body.compare === undefined || body.compare === true, '方案请求无效');
       requireState(
@@ -1473,11 +1867,22 @@ export function createPcbLayout(
               ...(body.microJudgeMode !== undefined ? { judgeMode: body.microJudgeMode as MicroJudgeMode } : {}),
             }
           : undefined;
-      // Revoke synchronously, even while queued behind another canvas operation.
-      for (const [id, t] of pending) if (t.session === session) retire(id);
+      const previewModId =
+        internalOpts?.gateContext?.moduleId ??
+        (body.workOrder && typeof body.workOrder === 'object' && typeof (body.workOrder as Record<string, unknown>).moduleId === 'string'
+          ? String((body.workOrder as Record<string, unknown>).moduleId).trim()
+          : undefined);
+      const scopeKey = previewScopeKey(session, previewModId);
+      // Revoke synchronously ONLY within the same scope (per-module in V4 parallel P2; whole-session in legacy V3).
+      for (const [id, t] of pending) {
+        const tMod = t.workOrder?.moduleId ?? t.gateContext?.moduleId;
+        if (t.session === session && (previewModId ? tMod === previewModId : !tMod)) {
+          retire(id);
+        }
+      }
       const generation = Symbol();
-      previews.set(session, generation);
-      const checkLatest = () => requireState(previews.get(session) === generation, '已有更新的预览请求');
+      previews.set(scopeKey, generation);
+      const checkLatest = () => requireState(previews.get(scopeKey) === generation, '已有更新的预览请求');
       try {
         const { scene, stamp } = await lock(() => {
           checkLatest();
@@ -1525,6 +1930,11 @@ export function createPcbLayout(
             }
           }
         }
+        const reqAnchorRef =
+          typeof body.anchorRef === 'string' && body.anchorRef.trim() ? body.anchorRef.trim() : undefined;
+        const reqFloorplanAnchors = Array.isArray(body.floorplanAnchors)
+          ? (body.floorplanAnchors as FloorplanAnchorHint[])
+          : undefined;
         const issued = await issue(
           session,
           enrichedScene,
@@ -1537,6 +1947,9 @@ export function createPcbLayout(
           microCfg,
           reqWorkOrder,
           effectiveGateContext,
+          reqAnchorRef || reqFloorplanAnchors
+            ? { anchorRef: reqAnchorRef, floorplanAnchors: reqFloorplanAnchors }
+            : undefined,
         );
         const issuedRec = issued as Record<string, unknown>;
         if (gateScheduler && effectiveGateContext?.moduleId) {
@@ -1606,7 +2019,7 @@ export function createPcbLayout(
         }
         return issued;
       } finally {
-        if (previews.get(session) === generation) previews.delete(session);
+        if (previews.get(scopeKey) === generation) previews.delete(scopeKey);
       }
     }
     if (action === 'setLayoutMode') {
@@ -1634,11 +2047,12 @@ export function createPcbLayout(
               ...(body.microJudgeMode !== undefined ? { judgeMode: body.microJudgeMode as MicroJudgeMode } : {}),
             }
           : current.microConfig;
+      const modeScopeKey = previewScopeKey(current.session, current.workOrder?.moduleId ?? current.gateContext?.moduleId);
       const generation = Symbol();
-      previews.set(current.session, generation);
-      retire(ticket);
+      previews.set(modeScopeKey, generation);
       try {
-        return await issue(
+        // Only retire the old live ticket AFTER `issue(...)` succeeds so errors never destroy the active ticket!
+        const next = await issue(
           current.session,
           cache.scene,
           current.stamp,
@@ -1650,9 +2064,17 @@ export function createPcbLayout(
           nextMicroCfg,
           current.workOrder,
           current.gateContext,
+          {
+            ...(current.selectedAnchorRef ? { anchorRef: current.selectedAnchorRef } : {}),
+            ...(current.floorplanAnchors?.length ? { floorplanAnchors: current.floorplanAnchors } : {}),
+            ...(current.virtualAnchorMove ? { preservedVirtualAnchorMove: current.virtualAnchorMove } : {}),
+            ...(current.moduleAnchors ? { preservedModuleAnchors: current.moduleAnchors } : {}),
+          },
         );
+        retire(ticket);
+        return next;
       } finally {
-        if (previews.get(current.session) === generation) previews.delete(current.session);
+        if (previews.get(modeScopeKey) === generation) previews.delete(modeScopeKey);
       }
     }
     if(action==='copper') {
@@ -1818,7 +2240,7 @@ export function createPcbLayout(
         ...(current.translation?{translation:drawing(scene,current.translation)}:{}),
         ...(!history.length && root.relief?{relief:{...root.relief,before:drawing(scene,root.relief.before,root)}}:{})};
       retire(ticket);
-      pending.set(id,{...current,restore:undefined,plan,discovery:{...cache,history,fromBefore:!!history.length && fromBefore}});
+      pending.set(id,{...current,restore:undefined,plan,microJudge:undefined,discovery:{...cache,history,fromBefore:!!history.length && fromBefore}});
       return result;
     }
     if(action==='restoreClearance') {
@@ -1851,12 +2273,19 @@ export function createPcbLayout(
       const edges=rotateEdges(body.edges,-(part.rotation+(move?.turn??0)));
       const assembly=(scene.assembly??[]).filter(r=>r.ref!==ref);
       if(edges.some(Boolean)) assembly.push({ref:part.ref,edges});
+      const clearanceScopeKey = previewScopeKey(current.session, current.workOrder?.moduleId ?? current.gateContext?.moduleId);
       const generation=Symbol();
-      previews.set(current.session,generation);
+      previews.set(clearanceScopeKey,generation);
       retire(ticket);
       try {
         const next=await issue(current.session,{...scene,assembly},current.stamp,true,toggled,current.expires,
-          part.id===current.plan.anchor?current.plan:undefined,current.layoutMode ?? 'compact',current.microConfig);
+          part.id===current.plan.anchor?current.plan:undefined,current.layoutMode ?? 'compact',current.microConfig,current.workOrder,current.gateContext,
+          {
+            ...(current.selectedAnchorRef ? { anchorRef: current.selectedAnchorRef } : {}),
+            ...(current.floorplanAnchors?.length ? { floorplanAnchors: current.floorplanAnchors } : {}),
+            ...(current.virtualAnchorMove ? { preservedVirtualAnchorMove: current.virtualAnchorMove } : {}),
+            ...(current.moduleAnchors ? { preservedModuleAnchors: current.moduleAnchors } : {}),
+          });
         const live=next.ticket && pending.get(next.ticket);
         requireState(live,'留空预览已失效，请重新读取');
         // Only one recovery point, no chain of superseded tickets. Restoring
@@ -1874,7 +2303,7 @@ export function createPcbLayout(
           missed.length && '原有 '+missed.length+' 条引线未保留'].filter(Boolean).join('；');
         return {...next,clearanceChange:{warning}};
       } finally {
-        if(previews.get(current.session)===generation) previews.delete(current.session);
+        if(previews.get(clearanceScopeKey)===generation) previews.delete(clearanceScopeKey);
       }
     }
     if (action === 'rebindProposal') {
@@ -2039,12 +2468,31 @@ export function createPcbLayout(
       requireState(changes,'器件不在可批量纳入的信号组内');
       const next = new Set(cached.toggled);
       for (const item of changes) if (!next.delete(item)) next.add(item);
+      const toggleScopeKey = previewScopeKey(approval.session, approval.workOrder?.moduleId ?? approval.gateContext?.moduleId);
       const generation=Symbol();
-      previews.set(approval.session,generation);
+      previews.set(toggleScopeKey,generation);
       try {
-        return await issue(approval.session,cached.scene,approval.stamp,true,[...next].sort(),approval.expires,previous,approval.layoutMode ?? 'compact',approval.microConfig,approval.workOrder,approval.gateContext);
+        return await issue(
+          approval.session,
+          cached.scene,
+          approval.stamp,
+          true,
+          [...next].sort(),
+          approval.expires,
+          previous,
+          approval.layoutMode ?? 'compact',
+          approval.microConfig,
+          approval.workOrder,
+          approval.gateContext,
+          {
+            ...(approval.selectedAnchorRef ? { anchorRef: approval.selectedAnchorRef } : {}),
+            ...(approval.floorplanAnchors?.length ? { floorplanAnchors: approval.floorplanAnchors } : {}),
+            ...(approval.virtualAnchorMove ? { preservedVirtualAnchorMove: approval.virtualAnchorMove } : {}),
+            ...(approval.moduleAnchors ? { preservedModuleAnchors: approval.moduleAnchors } : {}),
+          },
+        );
       } finally {
-        if(previews.get(approval.session)===generation) previews.delete(approval.session);
+        if(previews.get(toggleScopeKey)===generation) previews.delete(toggleScopeKey);
       }
     }
     requireState(!inFlightConfirms.has(ticket), '该方案已使用或正在写入，请勿重复提交');
@@ -2067,7 +2515,20 @@ export function createPcbLayout(
       throw err;
     }
     const plan = choice === 'translation' ? approval.translation! : choice === 'before' ? approval.before! : approval.plan;
-    requireState(plan.moves.length, '该方案没有变更');
+    const virtualAnchorMoveSpec = approval.virtualAnchorMove;
+    const anchorMovePayload: ProposedMove | undefined = virtualAnchorMoveSpec
+      ? {
+          id: virtualAnchorMoveSpec.id,
+          dxNm: virtualAnchorMoveSpec.dxNm,
+          dyNm: virtualAnchorMoveSpec.dyNm,
+          ...(virtualAnchorMoveSpec.turn ? { turn: virtualAnchorMoveSpec.turn } : {}),
+          ref: virtualAnchorMoveSpec.ref,
+          net: virtualAnchorMoveSpec.net,
+          pin: virtualAnchorMoveSpec.pin,
+          target: virtualAnchorMoveSpec.target,
+        }
+      : undefined;
+    requireState(plan.moves.length || anchorMovePayload, '该方案没有变更');
     const copperSnap = isCombined ? approval.copper : undefined;
     if (isCombined) {
       requireState(
@@ -2175,28 +2636,33 @@ export function createPcbLayout(
         } else {
           const hasAdoptedHistory = Boolean(cached?.history.some((step) => step.adopted));
           const isRelaxedDirect = approval.layoutMode === 'relaxed' && choice !== 'translation';
+          let effectiveLiveScene = live.scene;
+          if (anchorMovePayload) {
+            requireState(approval.workOrder, '主件虚拟预落位缺少绑定工单，未写入');
+            effectiveLiveScene = verifyAndStageAnchorMove(live.scene, anchorMovePayload, approval.workOrder);
+          }
           if (
             (cached?.history.length && choice !== 'translation' && hasAdoptedHistory) ||
             isRelaxedDirect ||
             approval.workOrder
           ) {
-            const verified = placementPolicy(live.scene, cached?.toggled ?? toggled, approval.workOrder).checkEdits(
+            const verified = placementPolicy(effectiveLiveScene, cached?.toggled ?? toggled, approval.workOrder).checkEdits(
               plan.moves,
             );
             if (approval.workOrder) {
-              validateProposalAgainstWorkOrder(live.scene, verified, approval.workOrder);
+              validateProposalAgainstWorkOrder(effectiveLiveScene, verified, approval.workOrder);
             }
             requireState(JSON.stringify(verified) === JSON.stringify(plan), '调整结果与当前画布不符，未写入');
           } else {
             const pair = toggled || choice === 'best' || choice === 'before'
-              ? comparePeripherals(live.scene, toggled, approval.discovery?.previous, approval.advice) : undefined;
+              ? comparePeripherals(effectiveLiveScene, toggled, approval.discovery?.previous, approval.advice) : undefined;
             let fresh = choice === 'before' ? pair?.relief?.before :
-              pair ? (choice === 'translation' ? pair.base : pair.best) : planPeripherals(live.scene);
+              pair ? (choice === 'translation' ? pair.base : pair.best) : planPeripherals(effectiveLiveScene);
             if (cached?.history.length && choice !== 'translation') {
               fresh = cached.fromBefore ? pair?.relief?.before : pair?.best;
               requireState(fresh, '调整基线已失效，未写入');
               for (const step of cached.history) {
-                fresh = snapEdit(live.scene, fresh, cached.toggled, step.edit);
+                fresh = snapEdit(effectiveLiveScene, fresh, cached.toggled, step.edit);
                 requireState(JSON.stringify(fresh) === JSON.stringify(step.plan), '调整结果已变化，未写入');
               }
             }
@@ -2253,6 +2719,7 @@ export function createPcbLayout(
             retire(ticket);
             return { count, ticketKind: 'passive_array' as const, moduleId: approval.workOrder.moduleId };
           }
+          const expectedMoveCount = plan.moves.length + (anchorMovePayload ? 1 : 0);
           if (isCombined && copperSnap) {
             const strokes = copperSnap.strokes;
             const vias = copperSnap.vias ?? [];
@@ -2267,6 +2734,8 @@ export function createPcbLayout(
                   toggled,
                   ...(edited ? [true] : []),
                   selected,
+                  ...(approval.workOrder ? [approval.workOrder] : []),
+                  ...(anchorMovePayload ? [anchorMovePayload] : []),
                 ]),
               )
               .digest('hex');
@@ -2281,9 +2750,11 @@ export function createPcbLayout(
               toggled,
               ...(edited ? { edited: true } : {}),
               selected,
+              ...(approval.workOrder ? { workOrder: approval.workOrder } : {}),
+              ...(anchorMovePayload ? { anchorMove: anchorMovePayload } : {}),
             })) as { moved: number; addedTracks: number; addedVias?: number };
             requireState(
-              receipt?.moved === plan.moves.length &&
+              receipt?.moved === expectedMoveCount &&
                 receipt?.addedTracks === strokes.length &&
                 (receipt?.addedVias ?? 0) === vias.length,
               '组合提交回执不一致',
@@ -2307,6 +2778,7 @@ export function createPcbLayout(
                 ...(edited ? [true] : []),
                 selected,
                 ...(approval.workOrder ? [approval.workOrder] : []),
+                ...(anchorMovePayload ? [anchorMovePayload] : []),
               ]),
             )
             .digest('hex');
@@ -2320,8 +2792,9 @@ export function createPcbLayout(
             ...(edited ? { edited: true } : {}),
             selected,
             ...(approval.workOrder ? { workOrder: approval.workOrder } : {}),
+            ...(anchorMovePayload ? { anchorMove: anchorMovePayload } : {}),
           });
-          requireState(count === plan.moves.length, '提交回执不一致');
+          requireState(count === expectedMoveCount, '提交回执不一致');
           recordConfirmIfGated(Number(count));
           retire(ticket);
           return { count };
@@ -2347,9 +2820,45 @@ export function createPcbLayout(
   function getTicketContext(ticket: string) {
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     const current = pending.get(ticket);
-    const cache = current?.discovery;
+    if (!current) return null;
+    if (current.ticketKind === 'passive_array' && current.arrayScene) {
+      const scene = current.arrayScene;
+      const review = drawing(scene, current.plan);
+      const anchorPart = scene.parts.find((p) => p.id === current.plan.anchor);
+      const brief = resolveBrief?.(scene) ?? null;
+      const constraints = resolveConstraints?.(scene) ?? null;
+      return {
+        session: current.session,
+        target: current.target,
+        stamp: current.stamp,
+        expires: current.expires,
+        scene,
+        plan: current.plan,
+        review,
+        scope: { single: false, outline: false, overLimit: false, links: [], groups: [] },
+        anchorLayer: anchorPart?.layer ?? 1,
+        brief,
+        constraints,
+        locked: [
+          ...new Set([
+            ...(current.arrayMeta?.fixedRefs ?? []),
+            ...(constraints?.locked_refs.map((l) => l.ref) ?? []),
+          ]),
+        ],
+        ticketKind: current.ticketKind,
+        workOrder: current.workOrder,
+        virtualAnchorMove: current.virtualAnchorMove,
+        moduleAnchors: current.moduleAnchors,
+        layoutMode: current.layoutMode ?? 'relaxed',
+        microConfig: current.microConfig,
+        microMetrics: current.microMetrics,
+        microJudge: current.microJudge,
+        microAlternates: current.microAlternates?.map((a) => a.label),
+      };
+    }
+    const cache = current.discovery;
     const scope = cache?.root.scope;
-    if (!current || !cache || !scope) return null;
+    if (!cache || !scope) return null;
     const { scene, root, history } = cache;
     const review = history.length
       ? drawing(scene, current.plan, inspectEdit(scene, current.plan, root.priorities, root.feeds))
@@ -2375,6 +2884,179 @@ export function createPcbLayout(
           ...(constraints?.locked_refs.map((l) => l.ref) ?? []),
         ]),
       ],
+      ticketKind: current.ticketKind ?? 'peripheral',
+      workOrder: current.workOrder,
+      virtualAnchorMove: current.virtualAnchorMove,
+      moduleAnchors: current.moduleAnchors,
+      layoutMode: current.layoutMode ?? 'compact',
+      microConfig: current.microConfig,
+      microMetrics: current.microMetrics,
+      microJudge: current.microJudge,
+      microAlternates: current.microAlternates?.map((a) => a.label),
+    };
+  }
+
+  /**
+   * Millisecond live `Micro-Judge` evaluation for a live sandbox ticket (and optional edited `Proposal`).
+   * Reuses cached `current.microSample` when constraints have not changed so `voxel_plan` / `trial_edit` loops pay ~2–5 ms.
+   */
+  async function evaluateTicketMicroJudge(
+    ticket: string,
+    planOverride?: Proposal,
+    opts: {
+      compareWithPlan?: Proposal;
+      judgeMode?: MicroJudgeMode;
+    } = {},
+  ): Promise<{ report: MicroJudgeReport; diff?: MicroJudgeDiffReport } | null> {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    if (!current || !cache) return null;
+    const judgeMode: MicroJudgeMode = opts.judgeMode ?? current.microConfig?.judgeMode ?? 'balanced';
+    const targetPlan = planOverride ?? current.plan;
+    const constraints = resolveConstraints?.(cache.scene) ?? null;
+    const curConstraintsSig = JSON.stringify({
+      ex: (constraints?.protected_exits ?? []).map((e) => `${e.ref}:${e.pin}`).sort(),
+      pr: (constraints?.priority_targets ?? []).map((p) => `${p.target_ic}:${p.ref}`).sort(),
+    });
+    if (current.microSample && current.microSampleConstraintsSig !== curConstraintsSig) {
+      // Persisted constraints changed while ticket was live -> invalidate cached sample & baseline report
+      current.microSample = undefined;
+      current.microJudge = undefined;
+      current.microSampleConstraintsSig = undefined;
+    }
+
+    // Fast path: reuse cached baseline report when evaluating unchanged ticket plan with same judge mode
+    const expectedJudgeId = judgeMode === 'copper' ? 'micro_judge_copper' : 'micro_judge_balanced';
+    if (
+      !planOverride &&
+      !opts.compareWithPlan &&
+      current.microJudge &&
+      current.microJudge.judge_model_id === expectedJudgeId
+    ) {
+      return { report: current.microJudge };
+    }
+
+    const afterEval = await evaluateProposalWithMicroJudge(cache.scene, targetPlan, {
+      sample: current.microSample ?? null,
+      toggled: cache.toggled,
+      constraints,
+      workOrder: current.workOrder ?? null,
+      judgeMode,
+    }).catch(() => null);
+    if (!afterEval) return null;
+    if (!current.microSample) {
+      current.microSample = afterEval.sample;
+      current.microSampleConstraintsSig = curConstraintsSig;
+    }
+    if (!planOverride && current.microJudge?.judge_model_id !== expectedJudgeId) {
+      current.microJudge = afterEval.report;
+    }
+
+    if (!opts.compareWithPlan) {
+      return { report: afterEval.report };
+    }
+
+    let beforeReport: MicroJudgeReport | null = null;
+    if (
+      opts.compareWithPlan === current.plan &&
+      current.microJudge &&
+      current.microJudge.judge_model_id === expectedJudgeId
+    ) {
+      beforeReport = current.microJudge;
+    } else {
+      const beforeEval = await evaluateProposalWithMicroJudge(cache.scene, opts.compareWithPlan, {
+        sample: current.microSample,
+        toggled: cache.toggled,
+        constraints,
+        workOrder: current.workOrder ?? null,
+        judgeMode,
+      }).catch(() => null);
+      beforeReport = beforeEval?.report ?? null;
+    }
+    return {
+      report: afterEval.report,
+      diff: diffMicroJudgeReports(beforeReport, afterEval.report),
+    };
+  }
+
+  /** Resolve the exact `Proposal` corresponding to a preview `choice` (`best` / `translation` / `before`). */
+  function resolveTicketPlanForChoice(ticket: string, choice: 'best' | 'translation' | 'before'): Proposal | undefined {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    if (!current) return undefined;
+    if (choice === 'translation') return current.translation ?? current.plan;
+    if (choice === 'before' && !current.discovery?.history.length) return current.before ?? current.plan;
+    return current.plan;
+  }
+
+  /**
+   * Atomically switch a live sandbox ticket to one of its pre-verified Micro showdown finalists
+   * (e.g. Corridor-NMS Top-2 diverse candidate or `relaxed_bumper`) with zero neural recomputation.
+   * Retires the old ticket ID and mints a fresh ticket ID while updating `cache.root` and clearing
+   * stale copper/routeHints/history so workbench `adjust`, in-flight `copper`, and `chatProposals` never race!
+   */
+  function switchTicketMicroCandidate(ticket: string, candidateLabel: string) {
+    for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const current = pending.get(ticket);
+    const cache = current?.discovery;
+    requireState(current && cache, '预览票据已过期或不支持候选切换，请重新读取选区');
+    const alts = current.microAlternates ?? [];
+    requireState(alts.length > 0, '当前票据没有可供切换的 Micro 候选方案');
+    const needle = candidateLabel.trim().toLowerCase();
+    const matched = alts.find((a) => a.label.toLowerCase() === needle);
+    requireState(
+      matched,
+      `未找到候选方案 "${candidateLabel}"，可选值：${alts.map((a) => a.label).join(', ')}`,
+    );
+
+    const verifiedPlan = placementPolicy(cache.scene, cache.toggled, current.workOrder).checkEdits(matched.plan.moves);
+    if (current.workOrder) {
+      validateProposalAgainstWorkOrder(cache.scene, verifiedPlan, current.workOrder);
+    }
+    const guides = inspectEdit(cache.scene, verifiedPlan, cache.root.priorities, cache.root.feeds);
+    const nextRoot = { ...cache.root, ...guides, best: verifiedPlan, relief: undefined };
+    const review = drawing(cache.scene, verifiedPlan, nextRoot);
+    const nextExpires = renew(current.expires);
+    const nextMicroMetrics = current.microMetrics
+      ? {
+          ...current.microMetrics,
+          winnerLabel: matched.label,
+          winnerSource: matched.source,
+          neuralBeatRelaxed: matched.source !== 'relaxed_bumper',
+        }
+      : undefined;
+    const nextTicketId = randomUUID();
+    retire(ticket);
+    pending.set(nextTicketId, {
+      ...current,
+      expires: nextExpires,
+      plan: verifiedPlan,
+      layoutMode: 'relaxed',
+      restore: undefined,
+      before: undefined,
+      translation: undefined,
+      copper: undefined,
+      routeHints: undefined,
+      guidesV2: undefined,
+      guideRulesHash: undefined,
+      guideRevision: (current.guideRevision ?? 0) + 1,
+      microMetrics: nextMicroMetrics,
+      microJudge: matched.judgeReport,
+      discovery: {
+        ...cache,
+        root: nextRoot,
+        history: [],
+        fromBefore: false,
+      },
+    });
+    return {
+      ticket: nextTicketId,
+      previousTicket: ticket,
+      switchedTo: matched.label,
+      review,
+      microMetrics: nextMicroMetrics,
+      microJudge: matched.judgeReport,
     };
   }
 
@@ -2405,12 +3087,17 @@ export function createPcbLayout(
     return true;
   }
 
-  function getLatestTicketForSession(session?: string): string | null {
+  function getLatestTicketForSession(session?: string, moduleId?: string): string | null {
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
+    const modFilter = moduleId?.trim() || '';
     let bestId: string | null = null;
     let bestExpires = -1;
     for (const [id, t] of pending) {
       if (session && t.session !== session) continue;
+      if (modFilter) {
+        const tMod = t.workOrder?.moduleId ?? t.gateContext?.moduleId ?? '';
+        if (tMod !== modFilter) continue;
+      }
       if (t.expires > bestExpires) {
         bestExpires = t.expires;
         bestId = id;
@@ -2458,6 +3145,7 @@ export function createPcbLayout(
       ticket,
       anchorRef: afterReview.anchor.ref,
       edit,
+      stepBasePlan,
       plan: nextPlan,
       pendingCollisions,
       readyToAdopt: pendingCollisions.length === 0,
@@ -2517,6 +3205,7 @@ export function createPcbLayout(
       restore: undefined,
       plan: verifiedPlan,
       copper: undefined,
+      microJudge: undefined,
       discovery: { ...cache, history, fromBefore: cache.fromBefore },
     });
     return result;
@@ -2672,13 +3361,14 @@ export function createPcbLayout(
     for (const [id, t] of pending) if (t.expires <= Date.now()) retire(id);
     const current = pending.get(ticket);
     const cache = current?.discovery;
-    requireState(current && cache, '补线预览已过期或需重新读取选区');
+    const arrayScene = current?.ticketKind === 'passive_array' ? current.arrayScene : undefined;
+    requireState(current && (cache || arrayScene), '补线预览已过期或需重新读取选区');
     current.expires = renew(current.expires);
     const resolvedChoice: 'best' | 'translation' | 'before' = planOverride
       ? 'best'
       : choice === 'translation' && current.translation
         ? 'translation'
-        : choice === 'before' && !cache.history.length && current.before
+        : choice === 'before' && !cache?.history.length && current.before
           ? 'before'
           : 'best';
     const plan =
@@ -2701,13 +3391,14 @@ export function createPcbLayout(
     });
     valid();
     requireState(evidence?.stamp === current.stamp, '画布或选区变化，补线预览已失效');
-    const { scene, root, history } = cache;
-    const guides =
-      planOverride || history.length || resolvedChoice === 'before'
-        ? inspectEdit(scene, plan, root.priorities, root.feeds)
+    const scene = cache ? cache.scene : arrayScene!;
+    const guides = cache
+      ? planOverride || cache.history.length || resolvedChoice === 'before'
+        ? inspectEdit(scene, plan, cache.root.priorities, cache.root.feeds)
         : resolvedChoice === 'translation'
           ? undefined
-          : root;
+          : cache.root
+      : undefined;
     const effectiveHints = options.hints ?? current.routeHints;
     const preview = await previewCopperMaterialized(
       scene,
@@ -2778,6 +3469,12 @@ export function createPcbLayout(
     } else {
       const dispatched = args.scheduler.dispatchLocalLayout(args.moduleId, {
         ...(args.boardRevision ? { boardRevision: args.boardRevision } : {}),
+        ...(args.dispatchEpoch !== undefined &&
+        existingMod?.status === 'needs_rework' &&
+        existingMod.needsReworkReason === 'crashed_recovery' &&
+        existingMod.dispatchEpoch === args.dispatchEpoch
+          ? { resumeDispatchEpoch: args.dispatchEpoch }
+          : {}),
       });
       if (!dispatched.ok || dispatched.dispatchEpoch === undefined) {
         throw new Error(dispatched.error ?? `P2 门禁拦截：无法派发模块 ${args.moduleId}`);
@@ -2875,6 +3572,9 @@ export function createPcbLayout(
     getTicketGateContext,
     previewWithGate,
     confirmWithGate,
+    evaluateTicketMicroJudge,
+    resolveTicketPlanForChoice,
+    switchTicketMicroCandidate,
     invalidateTicketsForBoard: invalidateLocalTicketsForBoard,
   });
 }

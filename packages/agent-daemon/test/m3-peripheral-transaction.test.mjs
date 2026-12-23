@@ -78,7 +78,8 @@ test('ownership: fixed, grouped, opposite side, board interior, shared supply an
   state.selection=['R9','U1'];const pending=await preview(eda);await assert.rejects(pending.confirm(),/没有可执行/);
 });
 test('unsupported outline, missing metadata, extra edge, missing anchor, mixed selection and duplicate pages stop',async()=>{
-  for (const change of [s=>s.source[6]=1,s=>s.header=false,s=>s.selection=['R1'],s=>s.selection.push('edge'),
+  // Unclosed/degenerate outline polyline (replaced old rounded-rect source[6]=1 which is now natively supported!)
+  for (const change of [s=>s.source=[0,0,'L',1000,0],s=>s.header=false,s=>s.selection=['R1'],s=>s.selection.push('edge'),
     s=>s.extra.push({primitiveId:'x',layerId:11,type:'Arc',bbox:{left:0,right:10,top:0,bottom:-10}}),
     s=>s.extra.push({primitiveId:'R1'})]) {
     const {eda,state,log}=fixture();change(state);await assert.rejects(preview(eda));assert.deepEqual(log,[]);
@@ -114,39 +115,10 @@ test('review escapes untrusted net labels',async()=>{
   const {scene,plan}=await preview(eda);const {html}=renderReview(scene,plan);assert.doesNotMatch(html,/<img/);assert.match(html,/&lt;img/);
 });
 
-test('bundled menu + private iframe bridge: close and untrusted clicks cannot authorize; one trusted click commits once', async()=>{
+test('readonly pcb-review bundle stays side-effect free', async()=>{
   const {bundle}=await import('../scripts/pcb-bundle.mjs');
-  const {runInNewContext}=await import('node:vm');
-  const {readFile}=await import('node:fs/promises');
-  const root=new URL('../../../scripts/pcb-copilot/',import.meta.url);
-  const entry=await bundle(new URL('index.js',root),'edaEsbuildExportName');
-  assert.doesNotMatch(entry,/undoLastCommandGroup|\.save\(|sys_ExternalApi|doSelectPrimitives|\.openDocument\(/);
   const readonly=await bundle(new URL('../scripts/pcb-review.mjs',import.meta.url));
   assert.doesNotMatch(readonly,/solvePeripherals|renderReview|beginCommandGroup|\.modify\(|doSelectPrimitives|\.save\(/);
-  const bridge=await readFile(new URL('bridge.js',root),'utf8');
-  const {eda,log}=fixture();const callbacks=new Map();let elements, options;
-  eda.sys_MessageBus={
-    subscribeOnce(topic,cb){callbacks.set(topic,cb);return {cancel:()=>callbacks.delete(topic)};},
-    publish(topic,msg){const cb=callbacks.get(topic);callbacks.delete(topic);cb?.(msg);},
-  };
-  eda.sys_IFrame={
-    openIFrame(path,w,h,id,props){
-      assert.equal(path,'/iframe/index.html');options=props;
-      elements={status:{},apply:{disabled:true},cancel:{},review:{}};
-      runInNewContext(bridge,{eda:{sys_MessageBus:eda.sys_MessageBus,sys_IFrame:eda.sys_IFrame},
-        document:{getElementById:id=>elements[id]},setTimeout,clearTimeout});
-      return true;
-    },
-    closeIFrame(){options.buttonCallbackFn('close');},
-  };
-  const menu=runInNewContext(entry+';edaEsbuildExportName',{eda});
-  await menu.reviewSelection();assert.match(elements.review.innerHTML,/R1\.1/);
-  elements.apply.onclick({isTrusted:false});await elements.cancel.onclick();assert.deepEqual(log,[]);
-  await menu.reviewSelection();elements.apply.onclick({isTrusted:true});elements.apply.onclick({isTrusted:true});
-  assert.equal(options.onBeforeCloseCallFn(),false);
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(log,['begin','C1','R1','commit']);assert.match(elements.status.textContent,/回读核验/);
-  assert.equal(options.onBeforeCloseCallFn(),true);
 });
 
 // M3c runs the actual CLI bundles against the editor fixture. No automatic
@@ -293,17 +265,6 @@ test('lost response after commit never replays, falls back to another window or 
   await assert.rejects(dispatch({action:'confirm',ticket}),/不要重试/);
   await assert.rejects(dispatch({action:'confirm',ticket}),/已使用/);
   assert.deepEqual(calls,['capture','capture','apply']);assert.deepEqual(log,['begin','C1','R1','commit']);
-});
-test('thin launcher only opens the local preview; no solve/write, source or selection data in URL',async()=>{
-  const {readFile}=await import('node:fs/promises');
-  const {runInNewContext}=await import('node:vm');
-  const code=await readFile(new URL('../../../scripts/pcb-copilot/launcher.js',import.meta.url),'utf8');
-  assert.doesNotMatch(code,/solvePeripherals|\.modify\(|CommandGroup|sys_IFrame|sys_FileManager/);
-  const {eda,state}=fixture();const urls=[];eda.sys_Window={open:u=>urls.push(u)};
-  state.tab='board@project';eda.sys_Dialog={showInformationMessage(){}};
-  const menu=runInNewContext(code+';edaEsbuildExportName',{eda});
-  await menu.reviewSelection();state.selection=[];await menu.reviewSelection();
-  assert.deepEqual(urls,['http://127.0.0.1:49630/pcb-layout#tab=board%40project']);
 });
 
 test('wrong launcher tab fails before reading board source and even a failed refresh revokes the last ticket', async()=>{

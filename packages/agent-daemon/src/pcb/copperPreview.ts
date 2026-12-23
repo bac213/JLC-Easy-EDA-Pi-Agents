@@ -77,9 +77,10 @@ export function previewCopper(scene:Scene,plan:Proposal,view:ReturnType<typeof d
       // 0.2 mil per side when checking them against new copper.
       tracks.push({...l,width:l.width+10160});
     } else {
-      // Includes vias, regions, keepouts and unrecognised copper. Bounding
+      // Includes vias, regions, keepouts, board voids, and unrecognised copper. Bounding
       // boxes intentionally over-block; unsupported shapes are never deleted.
-      fixed.push(expand(o.bounds,r.other+radius));
+      const padMargin = o.type === 'BoardVoid' || o.layer === 11 ? r.edge : r.other;
+      fixed.push(expand(o.bounds, padMargin + radius));
     }
     if(o.net) occupiedNets.add(o.net);
   }

@@ -4,8 +4,9 @@ import {
   scopeSceneToWorkOrder,
   workOrderRegionBoundsNm,
 } from './peripheralScope.js';
+import { boxInsideBoardPolygonNm } from './boardGeometry.js';
 import { placementBox } from './assembly.js';
-import { canTurn, canTurnCap, moveBox, movePoint, type Motion } from './pose.js';
+import { canTurn, canTurnCap, moveBox, movePoint, pose, type Motion } from './pose.js';
 import { clear, contains, EDGE, expand, GAP, GRID, REACH, requireState,
   type Scene, type VerifiedDecoupling } from './scene.js';
 import type { BoundsNm } from './padBounds.js';
@@ -51,6 +52,13 @@ function intersectBounds(a: BoundsNm, b: BoundsNm): BoundsNm {
  * Verifies every moved ref belongs to `workOrder.refs`, is NOT DNP, is NOT fixed, and its FULL ROTATED bounding box
  * stays strictly inside both `workOrder.regionBox` and `scene.board`.
  */
+function fitsSceneBoardPolygon(scene: Scene, bounds: BoundsNm, edgeMarginNm: number): boolean {
+  if (!scene.boardPolygon || scene.boardPolygon.length < 3 || scene.boardOutlineKind === 'rect') {
+    return true;
+  }
+  return boxInsideBoardPolygonNm(bounds, scene.boardPolygon, scene.boardHoles ?? [], edgeMarginNm);
+}
+
 export function validateProposalAgainstWorkOrder(
   scene: Scene,
   plan: Proposal,
@@ -82,10 +90,64 @@ export function validateProposalAgainstWorkOrder(
         `工单越界拦截：器件 ${body.ref} 旋转后包围框超出模块 ${workOrder.moduleId} 的 regionBox`,
       );
     }
-    if (!contains(scene.board, movedBounds)) {
+    if (!contains(scene.board, movedBounds) || !fitsSceneBoardPolygon(scene, movedBounds, 0)) {
       throw new PlacementConflict(`工单越界拦截：器件 ${body.ref} 旋转后包围框超出板框`);
     }
   }
+}
+
+/**
+ * Symmetrically verify and apply a single virtual anchor pre-placement move onto a real Scene
+ * for both daemon `confirm` and EasyEDA browser `apply` / `applyCombined` (Plan A).
+ * Enforces workOrder whitelist, DNP/fixed protection, GRID alignment, regionBox/boardUsable bounds,
+ * and zero collision against all other real-canvas parts and obstacles.
+ */
+export function verifyAndStageAnchorMove(
+  scene: Scene,
+  anchorMove: ProposedMove,
+  workOrder: ModuleWorkOrder,
+): Scene {
+  validateProposalAgainstWorkOrder(
+    scene,
+    { anchor: anchorMove.id, moves: [anchorMove], skipped: [] },
+    workOrder,
+  );
+  const anchor = scene.parts.find((p) => p.id === anchorMove.id);
+  requireState(anchor && !anchor.fixed, `主件 ${anchorMove.ref} 不存在或已锁定，无法预落位`);
+  requireState(
+    Number.isSafeInteger(anchorMove.dxNm) &&
+      Number.isSafeInteger(anchorMove.dyNm) &&
+      anchorMove.dxNm % GRID === 0 &&
+      anchorMove.dyNm % GRID === 0,
+    `主件 ${anchor.ref} 预落位坐标非有效栅格整数`,
+  );
+  requireState(
+    anchorMove.turn === undefined ||
+      anchorMove.turn === 90 ||
+      anchorMove.turn === 180 ||
+      anchorMove.turn === 270,
+    `主件 ${anchor.ref} 预落位旋转角度非法`,
+  );
+  const boardUsable = expand(scene.board, -EDGE);
+  const regionBoundsNm = workOrderRegionBoundsNm(workOrder);
+  const movedBounds = moveBox(anchor.bounds, anchor, anchorMove);
+  if (!contains(regionBoundsNm, movedBounds)) {
+    throw new PlacementConflict(`主件 ${anchor.ref} 预落位超出工单 ${workOrder.moduleId} regionBox`);
+  }
+  if (!contains(boardUsable, movedBounds) || !fitsSceneBoardPolygon(scene, movedBounds, EDGE)) {
+    throw new PlacementConflict(`主件 ${anchor.ref} 预落位超出可用板框或板边间距不足`);
+  }
+  if (!scene.parts.every((p) => p.id === anchor.id || clear(p.bounds, movedBounds, GAP))) {
+    throw new PlacementConflict(`主件 ${anchor.ref} 预落位与现有器件碰撞或净距不足`);
+  }
+  if (!scene.obstacles.every((o) => clear(o.bounds, movedBounds, GAP))) {
+    throw new PlacementConflict(`主件 ${anchor.ref} 预落位与走线或障碍物碰撞`);
+  }
+  const stagedAnchor = pose(anchor, anchorMove);
+  return {
+    ...scene,
+    parts: scene.parts.map((p) => (p.id === anchor.id ? stagedAnchor : p)),
+  };
 }
 
 /**
@@ -114,6 +176,7 @@ export function passiveArrayPlacementPolicy(
     const externalBounds = [
       ...scope.externalObstacleParts.map((p) => p.bounds),
       ...scope.fixedParts.map((p) => p.bounds),
+      ...scope.dnpParts.map((p) => p.bounds),
     ];
 
     const movedById = new Map<string, { body: (typeof scene.parts)[number]; move: ProposedMove; bounds: BoundsNm }>();
@@ -135,7 +198,7 @@ export function passiveArrayPlacementPolicy(
       if (!contains(scope.regionBoundsNm, movedBounds)) {
         throw new PlacementConflict(`阵列确认拦截：器件 ${body.ref} 旋转后越出工单 ${workOrder.moduleId} regionBox`);
       }
-      if (!contains(boardUsable, movedBounds)) {
+      if (!contains(boardUsable, movedBounds) || !fitsSceneBoardPolygon(scene, movedBounds, EDGE)) {
         throw new PlacementConflict(`阵列确认拦截：器件 ${body.ref} 超出可用板框或板边边距不足`);
       }
       if (!externalBounds.every((b) => clear(b, movedBounds, clearanceNm))) {
@@ -270,7 +333,7 @@ function validate(scene: Scene, anchor: string, problem: PlacementProblem,
     const envelope = moveBox(c.bounds,body,motion);
     const bounds = moveBox(body.bounds, body, motion);
     if(!blocked.every(b=>clear(b,envelope,GAP))) throw new PlacementConflict('候选未通过占用或装配留空复核');
-    if(!contains(problem.usable,bounds)) throw new PlacementConflict('候选超出可用板框或板边间距不足');
+    if(!contains(problem.usable,bounds) || !fitsSceneBoardPolygon(scene, bounds, EDGE)) throw new PlacementConflict('候选超出可用板框或板边间距不足');
     if(!scene.obstacles.every(o=>clear(o.bounds,bounds,GAP))) throw new PlacementConflict('候选与铜线或独立障碍间距不足');
     blocked.push(envelope);
     labels.delete(id);

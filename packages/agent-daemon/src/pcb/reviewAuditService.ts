@@ -3,6 +3,7 @@ import path from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { PcbBrief, PcbConstraints, PcbFloorplan, PcbModuleDigest } from '@eda-pi/protocol';
 import { assemblyZone } from './assembly.js';
+import { boxInsideBoardPolygonNm } from './boardGeometry.js';
 import { readPcbBrief, readPcbConstraints } from './briefStore.js';
 import {
   PCB_TRUNK_SUMMARY_YAML_REL,
@@ -334,7 +335,7 @@ export function runPcbFullAudit(args: {
     }
     const heavyViaCritical = trunkSummary.trunks.filter(
       (t) =>
-        (t.priority === 'critical' || t.signal_class === 'clock' || t.signal_class === 'analog_sensitive') &&
+        (t.priority === 'critical' || t.signal_class === 'clock' || t.signal_class === 'analog_sensitive' || t.signal_class === 'rf') &&
         (t.via_count ?? 0) > 2,
     );
     if (heavyViaCritical.length) {
@@ -357,8 +358,14 @@ export function runPcbFullAudit(args: {
       (p) => p.addIntoBom !== false && !clear(p.bounds, scene.board, 0),
     );
 
-    // 5a. Board edge clearance
-    const edgeViolators = boardParts.filter((p) => !contains(usable, p.bounds));
+    // 5a. Board edge & polygon/cutout clearance
+    const hasCustomPoly =
+      Boolean(scene.boardPolygon && scene.boardPolygon.length >= 3 && scene.boardOutlineKind !== 'rect');
+    const edgeViolators = boardParts.filter(
+      (p) =>
+        !contains(usable, p.bounds) ||
+        (hasCustomPoly && !boxInsideBoardPolygonNm(p.bounds, scene.boardPolygon!, scene.boardHoles ?? [], EDGE)),
+    );
     if (edgeViolators.length) {
       add({
         category: 'dfm_clearance',

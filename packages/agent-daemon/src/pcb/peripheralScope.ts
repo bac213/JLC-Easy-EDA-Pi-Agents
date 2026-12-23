@@ -1,5 +1,6 @@
-import { bomLabel, clear, contains, GAP, requireState, type Body, type Pin, type Scene, type VerifiedDecoupling } from './scene.js';
+import { bomLabel, clear, contains, EDGE, expand, GAP, GRID, requireState, type Body, type Pin, type Scene, type VerifiedDecoupling } from './scene.js';
 import type { BoundsNm } from './padBounds.js';
+import { moveBox, pose, type Motion, type Turn } from './pose.js';
 import { isValidRegionBox, normalizeRef, type ModuleWorkOrder } from './macroWorkOrder.js';
 import { common, ground, signalPaths, type SignalPath, type SignalIndex } from './signalPaths.js';
 import type { SignalRole, PairGroup } from './signalGroups.js';
@@ -157,9 +158,15 @@ export function scopeSceneToWorkOrder(scene: Scene, workOrder: ModuleWorkOrder):
   // Restrict selection strictly to active parts belonging to this work order (never allowing out-of-order refs!)
   const activeIdSet = new Set(activeBodies.map((b) => b.id));
   const filteredSelected = scene.selected.filter((id) => activeIdSet.has(id));
-  const selected = filteredSelected.length >= 2 || (filteredSelected.length === 1 && activeBodies.length === 1)
-    ? filteredSelected
-    : activeBodies.map((b) => b.id).sort();
+  const hasSelectedInBoardAnchor = filteredSelected.some((id) => {
+    const b = activeBodies.find((p) => p.id === id);
+    return Boolean(b && !passive(b) && contains(scene.board, b.bounds));
+  });
+  const selected =
+    filteredSelected.length >= 2 ||
+    (filteredSelected.length === 1 && (activeBodies.length === 1 || hasSelectedInBoardAnchor))
+      ? filteredSelected
+      : activeBodies.map((b) => b.id).sort();
 
   return {
     scopedScene: {
@@ -169,6 +176,344 @@ export function scopeSceneToWorkOrder(scene: Scene, workOrder: ModuleWorkOrder):
     regionBoundsNm,
     activeRefSet,
     dnpRefSet,
+  };
+}
+
+export interface FloorplanAnchorHint {
+  ref: string;
+  x_mm: number;
+  y_mm: number;
+  rotation?: number;
+}
+
+export interface ModuleAnchorSummary {
+  ref: string;
+  name?: string;
+  pin_count: number;
+  in_board: boolean;
+  in_region: boolean;
+  x_mm: number;
+  y_mm: number;
+  planned_mm?: { x: number; y: number; rotation?: number };
+}
+
+export interface VirtualAnchorMoveSpec {
+  id: string;
+  dxNm: number;
+  dyNm: number;
+  turn?: Turn;
+  ref: string;
+  net: string;
+  pin: string;
+  target: string;
+  source: 'floorplan' | 'region_center';
+  targetXMm: number;
+  targetYMm: number;
+}
+
+export interface WorkOrderSandboxStagingResult {
+  stagedScene: Scene;
+  regionBoundsNm: BoundsNm;
+  activeRefSet: Set<string>;
+  dnpRefSet: Set<string>;
+  selectedAnchorRef: string;
+  virtualAnchorMove?: VirtualAnchorMoveSpec;
+  moduleAnchors: ModuleAnchorSummary[];
+}
+
+function intersectBoundsNm(a: BoundsNm, b: BoundsNm): BoundsNm {
+  return {
+    minXNm: Math.max(a.minXNm, b.minXNm),
+    minYNm: Math.max(a.minYNm, b.minYNm),
+    maxXNm: Math.min(a.maxXNm, b.maxXNm),
+    maxYNm: Math.min(a.maxYNm, b.maxYNm),
+  };
+}
+
+/**
+ * Plan A · V4 Work-Order Zero-Selection Sandbox Stager for `ic_star` / `power_loop` modules.
+ *
+ * 1. Never requires manual EasyEDA canvas box-selection (`scene.selected` can be empty).
+ * 2. Preserves the existing single-in-board-anchor fast path untouched when `anchorRef` is omitted
+ *    and the work order already has a single non-passive anchor placed inside `scene.board`.
+ * 3. When components are still outside the board outline (right after SCH -> PCB conversion) OR
+ *    a module contains multiple non-passive anchors (e.g., USB `J1` + LDO `U1` + ESD `U2`):
+ *    - Picks the requested `anchorRef` or the primary IC/anchor in `workOrder.refs`;
+ *    - If the chosen anchor is outside `regionBox` / `boardUsable`, computes a collision-free
+ *      grid-aligned virtual pre-placement inside `intersect(boardUsable, regionBox)` (preferring
+ *      P1 `pcb-floorplan.yaml` anchor coordinates, falling back to region center spiral search);
+ *    - Scopes `stagedScene.selected` strictly to `[anchor.id, ...activePassivesInWorkOrder]` so
+ *      `peripheralScope` sees exactly 1 in-board anchor while keeping all sibling/external parts
+ *      as solid obstacles.
+ */
+export function stageWorkOrderAnchorForSandbox(
+  scene: Scene,
+  workOrder: ModuleWorkOrder,
+  opts: {
+    anchorRef?: string;
+    floorplanAnchors?: ReadonlyArray<FloorplanAnchorHint>;
+    discover?: boolean;
+  } = {},
+): WorkOrderSandboxStagingResult {
+  const regionBoundsNm = workOrderRegionBoundsNm(workOrder);
+  requireState(
+    contains(scene.board, regionBoundsNm),
+    `工单 ${workOrder.moduleId} 的 regionBox 越出画布板框`,
+  );
+  const dnpRefSet = new Set((workOrder.dnpRefs ?? []).map(normalizeRef).filter(Boolean));
+  const activeRefSet = new Set<string>();
+  for (const r of workOrder.refs ?? []) {
+    const nr = normalizeRef(r);
+    if (!nr) continue;
+    requireState(!dnpRefSet.has(nr), `工单 ${workOrder.moduleId} 位号 ${r} 同时出现在 refs 与 dnpRefs`);
+    activeRefSet.add(nr);
+  }
+  requireState(activeRefSet.size > 0, `工单 ${workOrder.moduleId} 的 refs 白名单为空`);
+
+  const activeBodies = scene.parts.filter(
+    (p) =>
+      activeRefSet.has(normalizeRef(p.ref)) &&
+      !dnpRefSet.has(normalizeRef(p.ref)) &&
+      p.addIntoBom !== false,
+  );
+  requireState(activeBodies.length > 0, `工单 ${workOrder.moduleId} 在画布中未找到任何活动器件`);
+
+  const hintByRef = new Map<string, FloorplanAnchorHint>();
+  for (const h of opts.floorplanAnchors ?? []) {
+    const nr = normalizeRef(h.ref);
+    if (nr && Number.isFinite(h.x_mm) && Number.isFinite(h.y_mm)) {
+      hintByRef.set(nr, h);
+    }
+  }
+
+  const nonPassives = activeBodies.filter((b) => !passive(b));
+  const activePassives = activeBodies.filter((b) => passive(b));
+  const anchorCandidates = nonPassives.length > 0 ? nonPassives : activeBodies;
+
+  const anchorRank = (b: Body): number => {
+    const nr = normalizeRef(b.ref);
+    const isIc = /^(U|IC)\d*/.test(nr);
+    const hasHint = hintByRef.has(nr);
+    return (isIc ? 10000 : 0) + (hasHint ? 1000 : 0) + b.pins.length * 10;
+  };
+  const sortedAnchors = anchorCandidates.slice().sort((a, b) => {
+    const diff = anchorRank(b) - anchorRank(a);
+    if (diff !== 0) return diff;
+    return a.ref.localeCompare(b.ref, undefined, { numeric: true });
+  });
+
+  const moduleAnchors: ModuleAnchorSummary[] = sortedAnchors.map((b) => {
+    const hint = hintByRef.get(normalizeRef(b.ref));
+    return {
+      ref: b.ref,
+      ...(b.name ? { name: b.name } : {}),
+      pin_count: b.pins.length,
+      in_board: contains(scene.board, b.bounds),
+      in_region: contains(regionBoundsNm, b.bounds),
+      x_mm: Math.round((b.xNm / 1e6) * 1000) / 1000,
+      y_mm: Math.round((b.yNm / 1e6) * 1000) / 1000,
+      ...(hint
+        ? {
+            planned_mm: {
+              x: hint.x_mm,
+              y: hint.y_mm,
+              ...(hint.rotation !== undefined ? { rotation: hint.rotation } : {}),
+            },
+          }
+        : {}),
+    };
+  });
+
+  const requestedAnchorNorm = opts.anchorRef ? normalizeRef(opts.anchorRef) : '';
+  const discoverMode = opts.discover === true;
+  const inBoardAnchors = sortedAnchors.filter((b) => contains(scene.board, b.bounds));
+  const inBoardIcs = activeBodies.filter((b) => /^U\d/i.test(b.ref) && contains(scene.board, b.bounds));
+  const icCount = activeBodies.filter((b) => /^U\d/i.test(b.ref)).length;
+
+  // Existing V4 fast path aligned with `peripheralScope(scene, toggled)`:
+  // - discover=false: `anchors = selected.filter(isIc)` needs 1 in-board U-IC & >=2 selected parts.
+  // - discover=true:  `anchors = inside.filter(!passive)` needs 1 in-board non-passive anchor.
+  const canUseFastPath =
+    !requestedAnchorNorm &&
+    (discoverMode
+      ? inBoardAnchors.length === 1
+      : inBoardIcs.length === 1 && icCount === 1 && activeBodies.length >= 2);
+  if (canUseFastPath) {
+    const scoped = scopeSceneToWorkOrder(scene, workOrder);
+    return {
+      stagedScene: scoped.scopedScene,
+      regionBoundsNm: scoped.regionBoundsNm,
+      activeRefSet: scoped.activeRefSet,
+      dnpRefSet: scoped.dnpRefSet,
+      selectedAnchorRef: (discoverMode ? inBoardAnchors[0] : inBoardIcs[0]).ref,
+      moduleAnchors,
+    };
+  }
+
+  let targetAnchor: Body | undefined;
+  if (requestedAnchorNorm) {
+    targetAnchor = activeBodies.find((b) => normalizeRef(b.ref) === requestedAnchorNorm);
+    requireState(
+      targetAnchor,
+      `指定主件 ${opts.anchorRef} 不在工单 ${workOrder.moduleId} 的活跃白名单 (${workOrder.refs.join(', ')}) 中`,
+    );
+  } else if (inBoardAnchors.length >= 1) {
+    targetAnchor = inBoardAnchors[0];
+  } else {
+    targetAnchor = sortedAnchors[0];
+  }
+
+  const boardUsable = expand(scene.board, -EDGE);
+  const usableBox = intersectBoundsNm(boardUsable, regionBoundsNm);
+  requireState(
+    usableBox.minXNm < usableBox.maxXNm && usableBox.minYNm < usableBox.maxYNm,
+    `工单 ${workOrder.moduleId} 在板框内可用区域过小`,
+  );
+
+  let virtualAnchorMove: VirtualAnchorMoveSpec | undefined;
+  let stagedParts = scene.parts;
+
+  if (!contains(usableBox, targetAnchor.bounds)) {
+    requireState(
+      !targetAnchor.fixed,
+      `主件 ${targetAnchor.ref} 已锁定且位于工单 ${workOrder.moduleId} 区域或板框之外，无法在沙盒内虚拟预落位`,
+    );
+
+    const hint = hintByRef.get(normalizeRef(targetAnchor.ref));
+    let desiredTurn: Turn | undefined;
+    if (hint?.rotation !== undefined && Number.isFinite(hint.rotation)) {
+      const delta = ((((Math.round(hint.rotation / 90) * 90 - Math.round(targetAnchor.rotation)) % 360) + 360) % 360);
+      if (delta === 90 || delta === 180 || delta === 270) {
+        desiredTurn = delta;
+      }
+    }
+
+    const otherPartBounds = scene.parts
+      .filter((p) => p.id !== targetAnchor!.id)
+      .map((p) => p.bounds);
+    const obstacleBounds = scene.obstacles.map((o) => o.bounds);
+
+    const tryPose = (centerXNm: number, centerYNm: number, turn?: Turn): Motion | null => {
+      const rotBoundsAtOrigin = moveBox(targetAnchor!.bounds, targetAnchor!, {
+        dxNm: 0,
+        dyNm: 0,
+        ...(turn ? { turn } : {}),
+      });
+      // Clamp desired center so rotated bounds stay inside usableBox
+      const offMinX = rotBoundsAtOrigin.minXNm - targetAnchor!.xNm;
+      const offMaxX = rotBoundsAtOrigin.maxXNm - targetAnchor!.xNm;
+      const offMinY = rotBoundsAtOrigin.minYNm - targetAnchor!.yNm;
+      const offMaxY = rotBoundsAtOrigin.maxYNm - targetAnchor!.yNm;
+      const minAllowX = usableBox.minXNm - offMinX;
+      const maxAllowX = usableBox.maxXNm - offMaxX;
+      const minAllowY = usableBox.minYNm - offMinY;
+      const maxAllowY = usableBox.maxYNm - offMaxY;
+      if (minAllowX > maxAllowX || minAllowY > maxAllowY) return null;
+
+      const clampedX = Math.max(minAllowX, Math.min(maxAllowX, centerXNm));
+      const clampedY = Math.max(minAllowY, Math.min(maxAllowY, centerYNm));
+      const dxNm = Math.round((clampedX - targetAnchor!.xNm) / GRID) * GRID;
+      const dyNm = Math.round((clampedY - targetAnchor!.yNm) / GRID) * GRID;
+      const motion: Motion = { dxNm, dyNm, ...(turn ? { turn } : {}) };
+      const movedBounds = moveBox(targetAnchor!.bounds, targetAnchor!, motion);
+      if (!contains(usableBox, movedBounds)) return null;
+      if (!otherPartBounds.every((b) => clear(b, movedBounds, GAP))) return null;
+      if (!obstacleBounds.every((b) => clear(b, movedBounds, GAP))) return null;
+      return motion;
+    };
+
+    const seedXNm = hint ? Math.round(hint.x_mm * 1e6) : Math.round((usableBox.minXNm + usableBox.maxXNm) / 2);
+    const seedYNm = hint ? Math.round(hint.y_mm * 1e6) : Math.round((usableBox.minYNm + usableBox.maxYNm) / 2);
+    const source: 'floorplan' | 'region_center' = hint ? 'floorplan' : 'region_center';
+
+    const turnsToTry: Array<Turn | undefined> = desiredTurn ? [desiredTurn, undefined, 90, 180, 270] : [undefined, 90, 180, 270];
+    const dedupTurns = Array.from(new Set(turnsToTry));
+
+    let chosenMotion: Motion | null = null;
+    for (const t of dedupTurns) {
+      chosenMotion = tryPose(seedXNm, seedYNm, t);
+      if (chosenMotion) break;
+    }
+
+    if (!chosenMotion) {
+      // Spiral / coarse grid scan inside usableBox around seed
+      const stepNm = 500_000; // 0.5 mm (10x GRID)
+      const maxSpanX = usableBox.maxXNm - usableBox.minXNm;
+      const maxSpanY = usableBox.maxYNm - usableBox.minYNm;
+      const maxSteps = Math.min(80, Math.ceil(Math.max(maxSpanX, maxSpanY) / stepNm) + 2);
+      outer: for (const t of dedupTurns) {
+        for (let r = 1; r <= maxSteps; r++) {
+          const d = r * stepNm;
+          const ringPoints: Array<[number, number]> = [
+            [seedXNm + d, seedYNm],
+            [seedXNm - d, seedYNm],
+            [seedXNm, seedYNm + d],
+            [seedXNm, seedYNm - d],
+            [seedXNm + d, seedYNm + d],
+            [seedXNm - d, seedYNm + d],
+            [seedXNm + d, seedYNm - d],
+            [seedXNm - d, seedYNm - d],
+          ];
+          for (const [cx, cy] of ringPoints) {
+            const m = tryPose(cx, cy, t);
+            if (m) {
+              chosenMotion = m;
+              break outer;
+            }
+          }
+        }
+      }
+    }
+
+    requireState(
+      chosenMotion,
+      `工单 ${workOrder.moduleId} 的 regionBox 内无法为主件 ${targetAnchor.ref} 找到无碰撞落位（请检查板框尺寸或该区域已摆器件）`,
+    );
+
+    const stagedAnchor = pose(targetAnchor, chosenMotion);
+    const primaryPin = targetAnchor.pins.find((p) => p.net) ?? targetAnchor.pins[0];
+    virtualAnchorMove = {
+      id: targetAnchor.id,
+      dxNm: chosenMotion.dxNm,
+      dyNm: chosenMotion.dyNm,
+      ...(chosenMotion.turn ? { turn: chosenMotion.turn } : {}),
+      ref: targetAnchor.ref,
+      net: primaryPin?.net ?? '',
+      pin: primaryPin?.number ?? '1',
+      target: primaryPin?.number ?? '1',
+      source,
+      targetXMm: Math.round((stagedAnchor.xNm / 1e6) * 1000) / 1000,
+      targetYMm: Math.round((stagedAnchor.yNm / 1e6) * 1000) / 1000,
+    };
+    stagedParts = scene.parts.map((p) => (p.id === targetAnchor!.id ? stagedAnchor : p));
+  }
+
+  // Strictly select focused anchor + compatible peripherals so multi-anchor modules never trigger
+  // peripheralScope's single-anchor error (in non-discover mode, keep non-U parts like L/D/R/C so selected.length >= 2).
+  const focusedSelected = discoverMode
+    ? [
+        targetAnchor.id,
+        ...activePassives.filter((p) => p.id !== targetAnchor!.id).map((p) => p.id),
+      ]
+    : [
+        targetAnchor.id,
+        ...activeBodies
+          .filter((p) => p.id !== targetAnchor!.id && !/^U\d/i.test(p.ref))
+          .map((p) => p.id),
+      ];
+
+  return {
+    stagedScene: {
+      ...scene,
+      parts: stagedParts,
+      selected: focusedSelected,
+    },
+    regionBoundsNm,
+    activeRefSet,
+    dnpRefSet,
+    selectedAnchorRef: targetAnchor.ref,
+    ...(virtualAnchorMove ? { virtualAnchorMove } : {}),
+    moduleAnchors,
   };
 }
 const passive = (c: Body) => /^[RC]\d+$/i.test(c.ref) && c.pins.length === 2;

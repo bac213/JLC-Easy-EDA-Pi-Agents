@@ -51,10 +51,12 @@ export function capBanks(anchor:Body,placed:Body[],moves:Map<string,Proposal['mo
   const caps=placed.flatMap(c=>{
     const m=moves.get(c.id)!;
     if(!/^C\d+$/i.test(c.ref) || c.addIntoBom!==true || protectedNets?.has(m.net)) return [];
-    const pin=c.pins.find(p=>p.number===m.pin)!;
+    const pin=c.pins.find(p=>p.number===m.pin) ?? c.pins[0];
+    if(!pin) return [];
     const ret=c.pins.find(p=>p!==pin);
     if(!ret || !ground.test(ret.net)) return [];
-    const target=anchor.pins.find(p=>p.number===m.target && p.net===m.net)!;
+    const target=anchor.pins.find(p=>p.number===m.target && p.net===m.net) ?? anchor.pins.find(p=>p.number===m.target);
+    if(!target) return [];
     const {x,y}=anchorExit(target,anchor.bounds);
     const reversed=x*(pin.xNm-ret.xNm)+y*(pin.yNm-ret.yNm)>0;
     return [{c,pin,target,x,y,rail:ret.net,reversed}];
@@ -117,21 +119,28 @@ export function measure(scene:Scene, plan:Proposal, blockedIds?:Set<string>, blo
   }
   const sides = new Map<string,number[]>();
   for (const m of plan.moves) {
-    const c=parts.find(c=>c.id===m.id)!;
-    const a=c.pins.find(p=>p.number===m.pin && p.net===m.net)!;
-    const b=anchor.pins.find(p=>p.number===m.target && p.net===m.net)!;
-    const d=Math.round(distance(a,b)); totalNm+=d; maxNm=Math.max(maxNm,d);
-    const hit = (r:BoundsNm)=>intersects(a,b,r);
-    if (scene.obstacles.some(o=>hit(o.bounds)) || parts.some(p=>p===anchor || p===c ?
-      p.pins.some(q=>q.net!==m.net && hit(q.bounds)) : hit(p.bounds))) {
-      blocked++;
-      blockedIds?.add(m.id);
+    const c=parts.find(c=>c.id===m.id);
+    if (!c) continue;
+    const a=c.pins.find(p=>p.number===m.pin && p.net===m.net) ?? c.pins.find(p=>p.number===m.pin) ?? c.pins[0];
+    const b=anchor.pins.find(p=>p.number===m.target && p.net===m.net) ?? anchor.pins.find(p=>p.number===m.target) ?? anchor.pins[0];
+    if (a && b) {
+      const d=Math.round(distance(a,b)); totalNm+=d; maxNm=Math.max(maxNm,d);
+      const hit = (r:BoundsNm)=>intersects(a,b,r);
+      // Allow legal under-body copper routing: only foreign pads & footprint drill holes (NPTH/slots/vias) block sightlines!
+      if (scene.obstacles.some(o=>hit(o.bounds)) || parts.some(p=>
+        p.pins.some(q=>q.net!==m.net && hit(q.bounds)) ||
+        (p.holes ?? []).some(h=>hit(h.bounds)))) {
+        blocked++;
+        blockedIds?.add(m.id);
+      }
     }
-    const r=c.bounds, u=anchor.bounds;
-    const side=r.minXNm>=u.maxXNm?'right':r.maxXNm<=u.minXNm?'left':r.minYNm>=u.maxYNm?'top':'bottom';
-    const axes=sides.get(side)??[0,0];
-    axes[Math.abs(c.pins[0].xNm-c.pins[1].xNm)>Math.abs(c.pins[0].yNm-c.pins[1].yNm)?0:1]++;
-    sides.set(side,axes);
+    if (c.pins.length >= 2) {
+      const r=c.bounds, u=anchor.bounds;
+      const side=r.minXNm>=u.maxXNm?'right':r.maxXNm<=u.minXNm?'left':r.minYNm>=u.maxYNm?'top':'bottom';
+      const axes=sides.get(side)??[0,0];
+      axes[Math.abs(c.pins[0].xNm-c.pins[1].xNm)>Math.abs(c.pins[0].yNm-c.pins[1].yNm)?0:1]++;
+      sides.set(side,axes);
+    }
   }
   return { count:plan.moves.length, maxNm, totalNm, blocked, escapeBlocked, crossings,
     bankCostNm:capBanks(anchor,placed,moves).bankCostNm,

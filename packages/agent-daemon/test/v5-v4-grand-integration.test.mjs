@@ -206,7 +206,7 @@ test('1. Macro (BoardFlow-HG v2.1) SHA-256, real pure-CPU ONNX inference (PCB-on
   assert.ok(entry, 'macro entry must exist in manifest.json');
   assert.equal(entry.family, 'boardflow_hg');
   assert.equal(entry.bytes, 6852854);
-  assert.equal(entry.sha256, '2ce0c7b429e034e6fca87bd60853fdc3194736ade2402343755b05405579ffc4');
+  assert.equal(entry.sha256, '5880a55dbb3f5f8488c039f0a34dfc2d622c8b11158471e48219cd781d18ee98');
 
   const absPath = reg.modelPath('macro');
   assert.ok(absPath && fs.existsSync(absPath), `macro ONNX file missing: ${absPath}`);

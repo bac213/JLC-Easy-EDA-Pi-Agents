@@ -46,12 +46,20 @@ export interface CompactSymbolGeometrySummary {
 
 export interface SheetSafeArea {
   has_sheet: boolean;
-  /** 图幅标签：以实际图框几何为准（无法测量时才回退到标题栏文本） */
+  /** 图幅标签：以实际图框几何或页面宽高属性为准（无法测量时才回退到标题栏文本） */
   page_size?: string;
-  /** page_size 的来源：实测图纸符号几何 / 标题栏元数据文本 / 默认值 */
-  page_size_source?: 'sheet_symbol_geometry' | 'title_block_text' | 'default';
-  /** 实测图框尺寸（10mil 单位），仅在测量成功时给出 */
+  /** page_size 的来源：实测图纸符号几何 / 图页宽高属性(Width×Height) / 标题栏元数据文本 / 默认值 */
+  page_size_source?:
+    | 'sheet_symbol_geometry'
+    | 'title_block_dimensions'
+    | 'title_block_text'
+    | 'default';
+  /** 实测或属性声明的图框尺寸（10mil 单位），在明确可得时给出 */
   sheet_size?: { width: number; height: number };
+  /** 是否显示右下角明细表 */
+  show_title_block?: boolean;
+  /** 是否显示图纸外边框 */
+  show_border?: boolean;
   /** 标题栏 / 图纸属性里的图页尺寸文本（可能与实际图框不一致） */
   page_size_text?: string;
   /** 文本与实际图框不一致时的说明 */
@@ -623,7 +631,7 @@ export function formatCompactSymbolSummary(geom: SymbolGeometry): CompactSymbolG
 // Standard EasyEDA Pro Schematic Sheet Sizes & Safe Drawable Area
 // ============================================================================
 
-interface SheetPreset {
+export interface SheetPreset {
   width: number;
   height: number;
   margin: number;
@@ -634,8 +642,8 @@ interface SheetPreset {
 // Dimensions in EasyEDA Pro schematic units (10 mil = 0.254 mm)
 // A4 = 1170x825 per @jlceda/pro-api-types ("图页尺寸是硬约束（如 A4 = 1170×825，单位 10mil）");
 // A3 = 1655x1170 measured live via lib_Symbol.getGeometry on a real A3 page.
-// These presets are only a fallback + label matcher: real frame geometry wins whenever measurable.
-const SHEET_PRESETS: Record<string, SheetPreset> = {
+// These presets are only a fallback + label matcher: real frame geometry / Width×Height attrs win whenever available.
+export const SHEET_PRESETS: Record<string, SheetPreset> = {
   A4: { width: 1170, height: 825, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
   A3: { width: 1655, height: 1170, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
   A2: { width: 2335, height: 1650, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
@@ -643,6 +651,47 @@ const SHEET_PRESETS: Record<string, SheetPreset> = {
   A0: { width: 4675, height: 3305, margin: 25, titleBlockWidth: 665, titleBlockHeight: 165 },
   LETTER: { width: 1100, height: 850, margin: 25, titleBlockWidth: 520, titleBlockHeight: 155 },
 };
+
+function isExplicitlyDisabledFlag(v: unknown): boolean {
+  if (v === false || v === 0) return true;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === '0' || s === 'false' || s === 'no' || s === 'off';
+  }
+  return false;
+}
+
+function extractTitleBlockDimensions(
+  sheetComp: Record<string, unknown> | undefined,
+  pageInfo: Record<string, unknown> | null | undefined,
+): { width: number; height: number } | undefined {
+  const tb =
+    pageInfo?.titleBlockData && typeof pageInfo.titleBlockData === 'object'
+      ? (pageInfo.titleBlockData as Record<string, { value?: unknown }>)
+      : undefined;
+  const sheetOther =
+    sheetComp?.otherProperty && typeof sheetComp.otherProperty === 'object'
+      ? (sheetComp.otherProperty as Record<string, unknown>)
+      : undefined;
+
+  const parseDim = (v: unknown): number => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return NaN;
+  };
+
+  const wCandidates = [tb?.Width?.value, sheetOther?.Width];
+  const hCandidates = [tb?.Height?.value, sheetOther?.Height];
+  const width = wCandidates.map(parseDim).find((n) => Number.isFinite(n) && n >= SHEET_MIN_DIMENSION);
+  const height = hCandidates.map(parseDim).find((n) => Number.isFinite(n) && n >= SHEET_MIN_DIMENSION);
+  if (width !== undefined && height !== undefined) {
+    return { width: roundHalf(width), height: roundHalf(height) };
+  }
+  return undefined;
+}
 
 function detectPageSizeKey(
   sheetComp: Record<string, unknown> | undefined,
@@ -661,12 +710,12 @@ function detectPageSizeKey(
       ? (pageInfo.titleBlockData as Record<string, { value?: unknown }>)
       : undefined;
 
-  // NOTE: these are user-editable metadata texts, NOT the drawn frame size.
+  // Prefer border `Size` over title-block text `Page Size` (in EasyEDA Pro, `Page Size` often stays stale "A4").
   const candidates = [
-    sheetOther?.['Page Size'],
-    sheetOther?.['Size'],
-    tb?.['Page Size']?.value,
     tb?.['Size']?.value,
+    sheetOther?.['Size'],
+    sheetOther?.['Page Size'],
+    tb?.['Page Size']?.value,
     sheetSub?.name,
     tb?.Symbol?.value,
     tb?.Device?.value,
@@ -804,11 +853,28 @@ export function computeSheetSafeArea(
   frame?: SheetFrameMeasurement | null,
 ): SheetSafeArea {
   const sheetComp = rawComps.find((c) => String(c.componentType ?? '').trim() === 'sheet');
-  const showTitleBlock = pageInfo?.showTitleBlock !== false;
+  const tb =
+    pageInfo?.titleBlockData && typeof pageInfo.titleBlockData === 'object'
+      ? (pageInfo.titleBlockData as Record<string, { value?: unknown }>)
+      : undefined;
+  const sheetOther =
+    sheetComp?.otherProperty && typeof sheetComp.otherProperty === 'object'
+      ? (sheetComp.otherProperty as Record<string, unknown>)
+      : undefined;
 
-  if (!sheetComp && !showTitleBlock) {
+  const showTitleBlock =
+    pageInfo?.showTitleBlock !== false &&
+    !isExplicitlyDisabledFlag(tb?.['Title Block']?.value) &&
+    !isExplicitlyDisabledFlag(sheetOther?.['Title Block']);
+  const showBorder =
+    !isExplicitlyDisabledFlag(tb?.Border?.value) && !isExplicitlyDisabledFlag(sheetOther?.Border);
+
+  const tbDims = extractTitleBlockDimensions(sheetComp, pageInfo);
+  if (!sheetComp && !showTitleBlock && !tbDims) {
     return {
       has_sheet: false,
+      show_title_block: false,
+      show_border: showBorder,
       ...(occupiedBBox ? { occupied_bbox: occupiedBBox } : {}),
     };
   }
@@ -825,13 +891,16 @@ export function computeSheetSafeArea(
     frame.height > 0
       ? frame
       : undefined;
-  const measuredKey = measured ? matchSheetPresetKey(measured.width, measured.height) : undefined;
+  const effectiveDims = measured ?? tbDims;
+  const measuredKey = effectiveDims
+    ? matchSheetPresetKey(effectiveDims.width, effectiveDims.height)
+    : undefined;
 
-  // Real frame geometry wins; metadata text is only a fallback when measurement is unavailable.
-  const presetKey = (measured ? measuredKey : textKey) ?? 'A4';
+  // Priority: real symbol geometry -> page Width/Height attributes -> Size/Page Size text -> A4 fallback.
+  const presetKey = (effectiveDims ? measuredKey : textKey) ?? 'A4';
   const preset = SHEET_PRESETS[presetKey] ?? SHEET_PRESETS.A4;
-  const sheetWidth = measured ? measured.width : preset.width;
-  const sheetHeight = measured ? measured.height : preset.height;
+  const sheetWidth = effectiveDims ? effectiveDims.width : preset.width;
+  const sheetHeight = effectiveDims ? effectiveDims.height : preset.height;
 
   const sheetBBox: BBox = {
     minX: roundHalf(sx),
@@ -863,26 +932,37 @@ export function computeSheetSafeArea(
     maxY: roundHalf(drawableBBox.maxY - 15),
   };
 
-  const pageSizeLabel = measured
+  const pageSizeLabel = effectiveDims
     ? (measuredKey ?? `自定义(${roundHalf(sheetWidth)}x${roundHalf(sheetHeight)})`)
     : (textKey ?? 'A4');
-  const textMismatch = Boolean(measured && textKey && textKey !== measuredKey);
+  const pageSizeSource: SheetSafeArea['page_size_source'] = measured
+    ? 'sheet_symbol_geometry'
+    : tbDims
+      ? 'title_block_dimensions'
+      : textKey
+        ? 'title_block_text'
+        : 'default';
+  const textMismatch = Boolean(effectiveDims && textKey && textKey !== measuredKey);
 
   return {
     has_sheet: true,
     page_size: pageSizeLabel,
-    page_size_source: measured ? 'sheet_symbol_geometry' : textKey ? 'title_block_text' : 'default',
-    ...(measured
+    page_size_source: pageSizeSource,
+    show_title_block: showTitleBlock,
+    show_border: showBorder,
+    ...(effectiveDims
       ? { sheet_size: { width: roundHalf(sheetWidth), height: roundHalf(sheetHeight) } }
       : {}),
     ...(textMismatch
       ? {
           page_size_text: textKey,
-          note: `标题栏/图纸属性里的图页尺寸文本为 ${textKey}，但实际图框为 ${roundHalf(sheetWidth)}×${roundHalf(sheetHeight)}（${measuredKey ?? '自定义幅面'}），已按实际图框计算安全区；该文本只是元数据，如需一致请在 EDA 图页属性里把"尺寸"改为 ${measuredKey ?? '实际幅面'}。`,
+          note: `标题栏/图纸属性里的图页尺寸文本为 ${textKey}，但实际图框为 ${roundHalf(sheetWidth)}×${roundHalf(sheetHeight)}（${measuredKey ?? '自定义幅面'}），已按实际图框计算安全区；可调用 eda_sch_edit(action="update_page") 同步图页属性。`,
         }
       : {}),
-    coord_system: '+X 向右, +Y 向上（y=0 在页面底部/标题栏，y 越大越靠上方）',
-    estimated: !measured,
+    coord_system: showTitleBlock
+      ? '+X 向右, +Y 向上（y=0 在页面底部/标题栏，y 越大越靠上方）'
+      : '+X 向右, +Y 向上（明细表已关闭，底部全宽均可绘图，y 越大越靠上方）',
+    estimated: !effectiveDims,
     sheet_bbox: sheetBBox,
     drawable_bbox: drawableBBox,
     ...(titleBlockBBox ? { title_block_bbox: titleBlockBBox } : {}),
@@ -1109,9 +1189,11 @@ export function checkHardPlacementCollisions(
 export interface CanvasOccupancySummary {
   occupied_bbox: [number, number, number, number];
   next_right_origin?: [number, number];
+  next_left_origin?: [number, number];
   next_above_origin?: [number, number];
   next_below_origin?: [number, number];
   suggest_new_page?: boolean;
+  suggest_enlarge_sheet?: string;
   tip: string;
 }
 
@@ -1138,6 +1220,15 @@ export function computeCanvasOccupancy(
     }
   }
 
+  const leftX = Math.round((union.minX - 260) / 10) * 10;
+  let nextLeft: [number, number] | undefined;
+  if (db && leftX >= db.minX + 140) {
+    const safeY = tb && leftX >= tb.minX - 60 && midY <= tb.maxY + 140 ? Math.max(midY, tb.maxY + 180) : midY;
+    if (safeY <= db.maxY - 100 && safeY >= db.minY + 100) {
+      nextLeft = [leftX, safeY];
+    }
+  }
+
   const colX = Math.round((Math.max(db ? db.minX + 140 : 140, union.minX + 80)) / 10) * 10;
   const aboveY = Math.round((union.maxY + 240) / 10) * 10;
   let nextAbove: [number, number] | undefined;
@@ -1151,28 +1242,46 @@ export function computeCanvasOccupancy(
     nextBelow = [colX, belowY];
   }
 
-  const sheetW = db ? db.maxX - db.minX : 1100;
-  const sheetH = db ? db.maxY - db.minY : 760;
+  const sheetW = db ? db.maxX - db.minX : 1605;
+  const sheetH = db ? db.maxY - db.minY : 1120;
   const occupiedRatio =
     ((union.maxX - union.minX) * (union.maxY - union.minY)) / Math.max(1, sheetW * sheetH);
-  const suggestNewPage = (!nextRight && !nextAbove && !nextBelow) || occupiedRatio > 0.55;
+  const suggestNewPage = (!nextRight && !nextLeft && !nextAbove && !nextBelow) || occupiedRatio > 0.55;
+
+  const curPageSize = (safeArea.page_size ?? '').toUpperCase();
+  const nextLargerSize =
+    curPageSize === 'A4' || curPageSize === 'LETTER'
+      ? 'A3'
+      : curPageSize === 'A3'
+        ? 'A2'
+        : curPageSize === 'A2'
+          ? 'A1'
+          : undefined;
 
   const spots: string[] = [];
   if (nextRight) spots.push(`右侧 (${nextRight[0]}, ${nextRight[1]})`);
+  if (nextLeft) spots.push(`左侧 (${nextLeft[0]}, ${nextLeft[1]})`);
   if (nextAbove) spots.push(`上方 (${nextAbove[0]}, ${nextAbove[1]})`);
   if (nextBelow) spots.push(`下方 (${nextBelow[0]}, ${nextBelow[1]})`);
 
-  const tip =
-    spots.length > 0 && !suggestNewPage
-      ? `当前占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]；画布免费请大方留白，下一块可优先从 ${spots.join(' 或 ')} 起步（跨模块留白 >= 220，绝不重叠；不够宽敞可直接建新页）。`
-      : '当前页已较充实，强烈建议调用 eda_sch_edit(action="create_page") 新建原理图页继续绘制新模块（电源/地符号与同名端口天然跨页互通），绝不要硬塞挤在同一页！';
+  let tip: string;
+  if (spots.length > 0 && !suggestNewPage) {
+    tip = `当前占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]，下一块可优先从 ${spots.join(' 或 ')} 起步（跨模块留白 >= 220，避免重叠；空间不足可调 eda_sch_edit(action="update_page") 放大图幅）。`;
+  } else if (nextLargerSize) {
+    const tbHint = safeArea.show_title_block !== false ? ', show_title_block: false' : '';
+    tip = `当前 ${safeArea.page_size ?? 'A4'} 图幅空间已偏紧，优先调用 eda_sch_edit(action="update_page", page_properties={ page_size: "${nextLargerSize}"${tbHint} }) 扩大本页图幅${safeArea.show_title_block !== false ? '并关闭明细表' : ''}；仅在需拆分独立子模块时才用 create_page 建新页！`;
+  } else {
+    tip = '当前页已较充实，可调用 eda_sch_edit(action="update_page") 扩大图幅或 create_page 新建专属子页（电源/地符号与同名端口天然跨页互通），绝不要硬塞挤在同一页！';
+  }
 
   return {
     occupied_bbox: [union.minX, union.minY, union.maxX, union.maxY],
     ...(nextRight ? { next_right_origin: nextRight } : {}),
+    ...(nextLeft ? { next_left_origin: nextLeft } : {}),
     ...(nextAbove ? { next_above_origin: nextAbove } : {}),
     ...(nextBelow ? { next_below_origin: nextBelow } : {}),
     ...(suggestNewPage ? { suggest_new_page: true } : {}),
+    ...(suggestNewPage && nextLargerSize ? { suggest_enlarge_sheet: nextLargerSize } : {}),
     tip,
   };
 }
@@ -2214,19 +2323,19 @@ export function routeOrthogonalWire(
   }
 
   // Fast-path 1: Clean direct collinear straight wire ONLY when both pins genuinely face each other
-  // (or have no pin direction) and the direct line is completely obstacle/pin/wire clear.
+  // (or have no pin direction) AND the direct line is completely obstacle/pin/wire clear.
   const isCollinear = Math.abs(p1.x - p2.x) < 0.01 || Math.abs(p1.y - p2.y) < 0.01;
   if (isCollinear && Math.hypot(p2.x - p1.x, p2.y - p1.y) > 0.01) {
-    let dirOk = true;
-    if (p1.hasPinDirection) {
-      const v1 = dirVectorFromRotation(p1.rotation);
-      if ((p2.x - p1.x) * v1.dx + (p2.y - p1.y) * v1.dy <= 0.01) dirOk = false;
-    }
-    if (dirOk && p2.hasPinDirection) {
-      const v2 = dirVectorFromRotation(p2.rotation);
-      if ((p1.x - p2.x) * v2.dx + (p1.y - p2.y) * v2.dy <= 0.01) dirOk = false;
-    }
-    if (dirOk) {
+    const dot1 = p1.hasPinDirection
+      ? (p2.x - p1.x) * dirVectorFromRotation(p1.rotation).dx +
+        (p2.y - p1.y) * dirVectorFromRotation(p1.rotation).dy
+      : 1;
+    const dot2 = p2.hasPinDirection
+      ? (p1.x - p2.x) * dirVectorFromRotation(p2.rotation).dx +
+        (p1.y - p2.y) * dirVectorFromRotation(p2.rotation).dy
+      : 1;
+    const facingEachOther = dot1 > 0.01 && dot2 > 0.01;
+    if (facingEachOther) {
       const clearBody = bodyObstacles.every((obs) => !segmentIntersectsRect(p1, p2, obs));
       const clearPins = forbiddenPins.every((fp) => !pointOnSegment(fp, p1, p2, 0.5));
       const clearWires = avoidWireSegments.every(

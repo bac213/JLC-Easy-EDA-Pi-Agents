@@ -23,11 +23,19 @@ const {
   runDraftAdvisor,
   runDraftJudgeAdvisor,
   planOrthogonalSlotsFromDraft,
+  compileDraftBlueprintWithJudge,
+  evaluateLiveDraftJudgeFeedback,
+  checkManualPlacementPolarity,
+  normalizeDraftNets,
   CRITIC_DEFECT_MODES,
   PIN_AXIS_CLASSES,
   NET_POLICY_CLASSES,
 } = await use('../src/tools/schNeuralAdvisor.ts');
-const { placeSchematicComponents } = await use('../src/tools/edaSchematicWriteService.ts');
+const {
+  placeSchematicComponents,
+  connectSchematicNets,
+  clearDraftBlueprintCache,
+} = await use('../src/tools/edaSchematicWriteService.ts');
 const { auditSchematic, tidySchematic } = await use('../src/tools/edaAuditTidyService.ts');
 const {
   buildMicroSampleFromScene,
@@ -631,13 +639,14 @@ test('Task 5 (Corridor-NMS & Auto-Tier): Enforces >= 1.5 mm diversity deduplicat
   assert.equal(nms.nmsTriggered, true);
   assert.ok(nms.pairDistanceMm >= 1.5);
 
-  // Auto-tier escalation: 6-part standard IC -> fast (K=8), 11-part dense fine-pitch IC -> turbo (K=12)
+  // Auto-tier escalation: unified K=12 model -> fast (NMS Top-2) vs dense fine-pitch IC -> turbo (NMS Top-4)
   const simpleScene = makeSyntheticSubcircuitScene(0);
   const simpleSample = buildMicroSampleFromScene(simpleScene);
   assert.ok(simpleSample);
   const tSimple = selectMicroTier(simpleSample, 'auto');
   assert.equal(tSimple.tier, 'fast');
-  assert.equal(tSimple.k, 8);
+  assert.equal(tSimple.k, 12);
+  assert.equal(tSimple.routeTopK, 2);
   assert.equal(tSimple.flowModelId, 'micro_fast');
 
   const denseScene = makeSyntheticSubcircuitScene(5);
@@ -646,6 +655,7 @@ test('Task 5 (Corridor-NMS & Auto-Tier): Enforces >= 1.5 mm diversity deduplicat
   const tDense = selectMicroTier(denseSample, 'auto');
   assert.equal(tDense.tier, 'turbo');
   assert.equal(tDense.k, 12);
+  assert.equal(tDense.routeTopK, 4);
   assert.equal(tDense.flowModelId, 'micro_turbo');
 
   // Strict physical comparator order: zero collision > routedConns > fewer vias > shorter wire
@@ -694,9 +704,9 @@ test('Task 5 (All 4 Micro/Micro-Judge ONNX Models): Real CPU end-to-end fast (K=
   assert.equal(fastRes.micro.tier, 'fast');
   assert.equal(fastRes.micro.flowModelId, 'micro_fast');
   assert.equal(fastRes.micro.judgeModelId, 'micro_judge_balanced');
-  assert.equal(fastRes.micro.kSampled, 8);
+  assert.equal(fastRes.micro.kSampled, 12);
   assert.ok(fastRes.micro.kLegalized >= 1);
-  assert.ok(fastRes.micro.candidates.length >= 2, 'must compare neural finalists + relaxed bumper');
+  assert.ok(fastRes.micro.candidates.length >= 2 && fastRes.micro.candidates.length <= 3, 'fast compares NMS Top-2 + relaxed bumper');
   assert.ok(['micro_fast', 'relaxed_bumper'].includes(fastRes.micro.winnerSource));
   assert.ok(fastRes.micro.candidates.every((c) => c.physical.collisionFree), '100% zero collision');
   assert.ok(fastRes.micro.candidates.some((c) => c.source === 'relaxed_bumper'), 'RELAXED bumper must participate');
@@ -714,6 +724,7 @@ test('Task 5 (All 4 Micro/Micro-Judge ONNX Models): Real CPU end-to-end fast (K=
   assert.equal(turboRes.micro.judgeModelId, 'micro_judge_copper');
   assert.equal(turboRes.micro.kSampled, 12);
   assert.ok(turboRes.micro.kLegalized >= 1);
+  assert.ok(turboRes.micro.candidates.length >= Math.min(4, turboRes.micro.kLegalized) + 1, 'turbo compares NMS Top-4 + relaxed bumper');
   assert.ok(['micro_turbo', 'relaxed_bumper'].includes(turboRes.micro.winnerSource));
   assert.ok(turboRes.micro.candidates.every((c) => c.physical.collisionFree), '100% zero collision');
 
@@ -820,7 +831,7 @@ test('Task 5 Service Integration: createPcbLayout supports microTier/microJudgeM
   assert.equal(prevMicro.layoutMode, 'relaxed');
   assert.ok(prevMicro.microMetrics, 'microMetrics must be returned when microEnabled=true');
   assert.equal(prevMicro.microMetrics.tier, 'fast');
-  assert.equal(prevMicro.microMetrics.kSampled, 8);
+  assert.equal(prevMicro.microMetrics.kSampled, 12);
   assert.equal(prevMicro.review.moves.length, 2);
 
   // 2. Preview with microEnabled: false skips neural loop cleanly
@@ -835,4 +846,230 @@ test('Task 5 Service Integration: createPcbLayout supports microTier/microJudgeM
   assert.equal(prevOff.layoutMode, 'relaxed');
   assert.equal(prevOff.microMetrics, undefined);
   assert.equal(prevOff.review.moves.length, 2);
+});
+
+// ============================================================================
+// 8. SCH Draft + Draft-Judge Co-Pilot Regression Suite (String Nets, G5 Pose,
+//    Virtual Sandbox Judge, Page Cache Auto-Adoption, Live Micro-Critic)
+// ============================================================================
+
+test('SCH Draft Co-Pilot: string-format draft_nets, anchor-first left->right order, G5 polarity, virtual Draft-Judge & page cache adoption', async () => {
+  clearDraftBlueprintCache();
+
+  // 1. normalizeDraftNets accepts BOTH tool-schema string arrays ("U1.5") and object pairs ({ ref, pin })
+  const normalized = normalizeDraftNets([
+    { name: 'VBUS_5V', pins: ['J1.A4B9', 'U1.3', { ref: 'C1', pin: '1' }] },
+    { name: 'GND', pins: ['J1:A1B12', 'C1.2', 'U1.1'] },
+  ]);
+  assert.equal(normalized.length, 2);
+  assert.deepEqual(normalized[0].pins, [
+    { ref: 'J1', pin: 'A4B9' },
+    { ref: 'U1', pin: '3' },
+    { ref: 'C1', pin: '1' },
+  ]);
+
+  const mk2Pin = (id) => ({
+    symbolUuid: id,
+    bodyBBox: { minX: -10, minY: -5, maxX: 10, maxY: 5 },
+    fullBBox: { minX: -20, minY: -10, maxX: 20, maxY: 10 },
+    twoPinOrientation: 'horizontal',
+    pins: [
+      { pinNumber: '1', pinName: '1', x: -20, y: 0, rotation: 180, side: 'left', length: 10 },
+      { pinNumber: '2', pinName: '2', x: 20, y: 0, rotation: 0, side: 'right', length: 10 },
+    ],
+  });
+  const j1Geom = {
+    symbolUuid: 'j1',
+    bodyBBox: { minX: -30, minY: -60, maxX: 30, maxY: 60 },
+    fullBBox: { minX: -30, minY: -60, maxX: 50, maxY: 60 },
+    pins: [
+      { pinNumber: 'A4B9', pinName: 'VBUS', x: 50, y: 40, rotation: 0, side: 'right', length: 20, direction: 'power_out' },
+      { pinNumber: 'A6', pinName: 'DP', x: 50, y: 10, rotation: 0, side: 'right', length: 20, direction: 'bidirectional' },
+      { pinNumber: 'A7', pinName: 'DM', x: 50, y: 0, rotation: 0, side: 'right', length: 20, direction: 'bidirectional' },
+      { pinNumber: 'A5', pinName: 'CC1', x: 50, y: -20, rotation: 0, side: 'right', length: 20, direction: 'passive' },
+      { pinNumber: 'B5', pinName: 'CC2', x: 50, y: -30, rotation: 0, side: 'right', length: 20, direction: 'passive' },
+      { pinNumber: 'A1B12', pinName: 'GND', x: 50, y: -50, rotation: 0, side: 'right', length: 20, direction: 'power_in' },
+    ],
+  };
+  const u1Geom = {
+    symbolUuid: 'u1',
+    bodyBBox: { minX: -30, minY: -20, maxX: 30, maxY: 20 },
+    fullBBox: { minX: -50, minY: -40, maxX: 50, maxY: 20 },
+    pins: [
+      { pinNumber: '3', pinName: 'VIN', x: -50, y: 0, rotation: 180, side: 'left', length: 20, direction: 'power_in' },
+      { pinNumber: '2', pinName: 'VOUT', x: 50, y: 0, rotation: 0, side: 'right', length: 20, direction: 'power_out' },
+      { pinNumber: '1', pinName: 'GND', x: 0, y: -40, rotation: 270, side: 'bottom', length: 20, direction: 'power_in' },
+    ],
+  };
+  const geomMap = new Map([
+    ['J1', j1Geom],
+    ['U1', u1Geom],
+    ['R1', mk2Pin('r1')],
+    ['R2', mk2Pin('r2')],
+    ['C1', mk2Pin('c1')],
+    ['C4', mk2Pin('c4')],
+    ['R3', mk2Pin('r3')],
+    ['D2', mk2Pin('d2')],
+  ]);
+  const comps = [
+    { ref: 'J1', value: 'USB-C', libId: 'USB-C', geometry: j1Geom },
+    { ref: 'R1', value: '5.1k', libId: 'R', geometry: geomMap.get('R1') },
+    { ref: 'R2', value: '5.1k', libId: 'R', geometry: geomMap.get('R2') },
+    { ref: 'U1', value: 'AMS1117-3.3', libId: 'LDO', geometry: u1Geom },
+    { ref: 'C1', value: '10uF', libId: 'C', geometry: geomMap.get('C1') },
+    { ref: 'C4', value: '22uF', libId: 'C', geometry: geomMap.get('C4') },
+    { ref: 'R3', value: '1k', libId: 'R', geometry: geomMap.get('R3') },
+    { ref: 'D2', value: 'LED_GREEN', libId: 'LED', geometry: geomMap.get('D2') },
+  ];
+  const netsStr = [
+    { name: 'VBUS_5V', pins: ['J1.A4B9', 'C1.1', 'U1.3'] },
+    { name: 'VDD_3V3', pins: ['U1.2', 'C4.1', 'R3.1'] },
+    { name: 'GND', pins: ['J1.A1B12', 'R1.2', 'R2.2', 'C1.2', 'U1.1', 'C4.2', 'D2.2'] },
+    { name: 'USB_CC1', pins: ['J1.A5', 'R1.1'] },
+    { name: 'USB_CC2', pins: ['J1.B5', 'R2.1'] },
+    { name: 'LED_A', pins: ['R3.2', 'D2.1'] },
+    { name: 'MCU_USB_DP', pins: ['J1.A6'] },
+  ];
+
+  // 2. Full pre-write Draft + Virtual Draft-Judge blueprint compiler
+  const bp = await compileDraftBlueprintWithJudge({
+    components: comps,
+    nets: netsStr,
+    safeArea: { has_sheet: true, show_title_block: false, recommended_main_area: { minX: 40, minY: 40, maxX: 1615, maxY: 1130 } },
+    existingObstacles: [],
+    geomByRef: geomMap,
+  });
+  assert.ok(bp, 'compileDraftBlueprintWithJudge must succeed on string-format draft_nets');
+  assert.equal(bp.model, 'Draft+Draft-Judge');
+  assert.ok(bp.virtual_judge && bp.virtual_judge.candidates_evaluated >= 2, 'virtual Draft-Judge must score >=2 candidates');
+  assert.ok(bp.micro_blocks.every((mb) => mb.refs.length <= 8), 'every micro_block must respect MAX_MICRO_BLOCK_BATCH');
+
+  const slotOf = (r) => bp.suggested_slots.find((s) => s.ref === r);
+  const sJ1 = slotOf('J1');
+  const sU1 = slotOf('U1');
+  const sR3 = slotOf('R3');
+  const sD2 = slotOf('D2');
+  const sC1 = slotOf('C1');
+  const sC4 = slotOf('C4');
+  assert.ok(sJ1 && sU1 && sR3 && sD2 && sC1 && sC4);
+  // Strict left -> right signal flow: USB-C inlet -> LDO -> LED indicator!
+  assert.ok(sJ1.x < sU1.x, `J1 (${sJ1.x}) must be strictly LEFT of U1 (${sU1.x})`);
+  assert.ok(sU1.x < sR3.x, `U1 (${sU1.x}) must be strictly LEFT of LED chain R3 (${sR3.x})`);
+  // LED vertical stack: R3 above D2 on same X!
+  assert.equal(sR3.x, sD2.x, 'R3 and D2 must share X column');
+  assert.ok(sR3.y > sD2.y, `R3 (${sR3.y}) must sit ABOVE D2 (${sD2.y})`);
+  // G5 polarity invariant: horizontal pin1(-20,0)/pin2(+20,0) -> rot=270 puts pin1 TOP (+Y) & pin2 BOTTOM (-Y)
+  assert.equal(sC1.rotation, 270, 'C1 must rotate 270° so pin 1 (VBUS_5V) is TOP and pin 2 (GND) is BOTTOM');
+  assert.equal(sC4.rotation, 270, 'C4 must rotate 270° so pin 1 (VDD_3V3) is TOP and pin 2 (GND) is BOTTOM');
+  // Wiring guide separates power flags, direct wires, and cross-page NetPorts
+  assert.ok(bp.wiring_guide.power_flags.some((p) => p.net === 'VBUS_5V'));
+  assert.ok(bp.wiring_guide.direct_wires.some((d) => d.net === 'USB_CC1'));
+  assert.ok(bp.wiring_guide.net_ports.some((p) => p.net === 'MCU_USB_DP'));
+
+  // 3. Instant manual polarity check catches upside-down 2-pin cap (rot=90 puts pin1 BOTTOM, pin2 TOP!)
+  const badPol = checkManualPlacementPolarity('C1', geomMap.get('C1'), 90, false, netsStr);
+  assert.ok(badPol && badPol.includes('电源脚朝下倒立'), `expected polarity inversion warning, got: ${badPol}`);
+  const goodPol = checkManualPlacementPolarity('C1', geomMap.get('C1'), 270, false, netsStr);
+  assert.equal(goodPol, null);
+});
+
+test('SCH Live Draft-Judge: unnamed wire-to-flag net propagation, top-edge 180° GND guard & connectSchematicNets micro-critic', async () => {
+  clearDraftBlueprintCache();
+
+  // 1. Live Draft-Judge catches upside-down 2-pin cap connected ONLY via unnamed wires to VCC/GND flags (no netPins!)
+  const invertedCapPage = {
+    components: [
+      {
+        ref: 'U1', value: 'LDO', libId: 'LDO', x: 200, y: 500,
+        bodyBBox: { minX: 170, minY: 480, maxX: 230, maxY: 520 },
+        fullBBox: { minX: 150, minY: 460, maxX: 250, maxY: 520 },
+        pins: [
+          { designator: 'U1', pinNumber: '3', x: 150, y: 500, rotation: 180 },
+          { designator: 'U1', pinNumber: '2', x: 250, y: 500, rotation: 0 },
+          { designator: 'U1', pinNumber: '1', x: 200, y: 460, rotation: 270 },
+        ],
+      },
+      {
+        ref: 'C1', value: '100nF', libId: 'C', x: 320, y: 480,
+        bodyBBox: { minX: 315, minY: 470, maxX: 325, maxY: 490 },
+        fullBBox: { minX: 310, minY: 460, maxX: 330, maxY: 500 },
+        pins: [
+          // Upside-down: top pin goes to GND, bottom pin goes to +3V3!
+          { designator: 'C1', pinNumber: '2', x: 320, y: 500, rotation: 90 },
+          { designator: 'C1', pinNumber: '1', x: 320, y: 460, rotation: 270 },
+        ],
+      },
+    ],
+    wires: [
+      // Unnamed wires connecting pins to netflags!
+      { segments: [[{ x: 320, y: 500 }, { x: 320, y: 520 }]] },
+      { segments: [[{ x: 320, y: 460 }, { x: 320, y: 440 }]] },
+      { segments: [[{ x: 200, y: 460 }, { x: 200, y: 440 }]] },
+      { segments: [[{ x: 250, y: 500 }, { x: 270, y: 500 }]] },
+    ],
+    flagsAndPorts: [
+      { kind: 'netflag', net: 'GND', x: 320, y: 520, rotation: 180, componentName: 'GND' },
+      { kind: 'netflag', net: '+3V3', x: 320, y: 440, rotation: 180, componentName: 'VCC' },
+      { kind: 'netflag', net: 'GND', x: 200, y: 440, rotation: 0, componentName: 'GND' },
+      { kind: 'netflag', net: '+3V3', x: 270, y: 500, rotation: 0, componentName: 'VCC' },
+    ],
+  };
+  const invFb = await evaluateLiveDraftJudgeFeedback(invertedCapPage, { alertThreshold: 0.5 });
+  assert.ok(invFb, 'evaluateLiveDraftJudgeFeedback must return feedback');
+  assert.ok(
+    invFb.alerts.some((a) => a.ref === 'C1' && a.defect === 'power_gnd_inverted' && a.suggested_rotation_delta === 180),
+    `expected C1 power_gnd_inverted alert with 180° hint, got: ${JSON.stringify(invFb.alerts)}`,
+  );
+
+  // 2. End-to-end connectSchematicNets emits compact live draft_judge feedback and degrades cleanly when ORT disabled
+  const liveComps = [
+    { primitiveId: 'cJ1', componentType: 'part', designator: 'J1', name: 'CONN_2', x: 200, y: 500, rotation: 0 },
+    { primitiveId: 'cR1', componentType: 'part', designator: 'R1', name: '10k', x: 320, y: 500, rotation: 0 },
+  ];
+  const livePins = {
+    cJ1: [
+      { primitiveId: 'p1', pinNumber: '1', pinName: 'SIG', x: 230, y: 510, rotation: 0 },
+      { primitiveId: 'p2', pinNumber: '2', pinName: 'GND', x: 230, y: 490, rotation: 0 },
+    ],
+    cR1: [
+      { primitiveId: 'p3', pinNumber: '1', pinName: '1', x: 300, y: 510, rotation: 180 },
+      { primitiveId: 'p4', pinNumber: '2', pinName: '2', x: 340, y: 510, rotation: 0 },
+    ],
+  };
+  const liveWires = [];
+  let wSeq = 0;
+  const mockBridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg_live', name: 'P1_Live' };
+      if (method === 'sch_PrimitiveComponent.getAll') return liveComps;
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') return livePins[args[0]] ?? [];
+      if (method === 'sch_PrimitiveWire.getAll') return liveWires;
+      if (method === 'sch_PrimitiveWire.create') {
+        const w = { primitiveId: `w${++wSeq}`, line: args[0], net: args[1] ?? '' };
+        liveWires.push(w);
+        return w;
+      }
+      return true;
+    },
+  };
+
+  const connRes = await connectSchematicNets(mockBridge, {
+    wires: [{ from: 'J1.1', to: 'R1.1' }],
+  });
+  assert.equal(connRes.ok, true);
+  assert.ok(connRes.draft_judge, 'connectSchematicNets must attach live draft_judge micro-critic feedback');
+  assert.ok(typeof connRes.draft_judge.readability_index === 'number');
+  assert.ok(['clean', 'minor', 'needs_attention'].includes(connRes.draft_judge.status));
+
+  // Graceful degradation when ORT disabled
+  await configureNeuralModelRegistry({ disabled: true });
+  try {
+    const connOff = await connectSchematicNets(mockBridge, {
+      wires: [{ from: 'J1.1', to: 'R1.1' }],
+    });
+    assert.equal(connOff.ok, true);
+    assert.equal(connOff.draft_judge, undefined);
+  } finally {
+    await configureNeuralModelRegistry({ disabled: false });
+  }
 });

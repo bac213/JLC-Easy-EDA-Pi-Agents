@@ -36,10 +36,35 @@ interface PendingJsonRpc {
   timer: NodeJS.Timeout;
 }
 
+const EDA_UNDEFINED_SENTINEL = { __edaUndefined: true } as const;
+
+/**
+ * Prepare RPC argument arrays for JSON-RPC transport without silently turning
+ * `undefined` slots into `null` (which breaks JS default parameters inside
+ * EasyEDA Pro, e.g. `lib_Device.search(key, undefined, ...)` -> `path 错误: null`).
+ * - Trailing `undefined` slots are trimmed cleanly.
+ * - Interior `undefined` slots are encoded with `{ __edaUndefined: true }` and
+ *   restored to real `undefined` inside `CALL_EDA*_WRAPPER_CODE` before `fn.apply`.
+ */
+export function encodeRpcArgs(args: unknown[]): unknown[] {
+  let end = args.length;
+  while (end > 0 && args[end - 1] === undefined) {
+    end -= 1;
+  }
+  const encoded: unknown[] = new Array(end);
+  for (let i = 0; i < end; i++) {
+    encoded[i] = args[i] === undefined ? EDA_UNDEFINED_SENTINEL : args[i];
+  }
+  return encoded;
+}
+
 const CALL_EDA_WRAPPER_CODE = `
 const payload = (__CLI__ && __CLI__.args) || {};
 const methodPath = String(payload.methodPath || '');
-const args = Array.isArray(payload.args) ? payload.args : [];
+const rawArgs = Array.isArray(payload.args) ? payload.args : [];
+const args = rawArgs.map((v) =>
+  v && typeof v === 'object' && v.__edaUndefined === true ? undefined : v
+);
 const segments = methodPath.split('.').filter(Boolean);
 if (segments.length === 0) throw new Error('Empty methodPath');
 
@@ -161,7 +186,10 @@ const serialize = async (val) => {
 const runOne = async (item) => {
   try {
     const methodPath = String((item && item.methodPath) || '');
-    const args = Array.isArray(item && item.args) ? item.args : [];
+    const rawArgs = Array.isArray(item && item.args) ? item.args : [];
+    const args = rawArgs.map((v) =>
+      v && typeof v === 'object' && v.__edaUndefined === true ? undefined : v
+    );
     const segments = methodPath.split('.').filter(Boolean);
     if (segments.length === 0) throw new Error('Empty methodPath');
     let parent = eda;
@@ -298,6 +326,8 @@ export class CliMcpTransport {
   private serverVersion: string | null = null;
   private startingPromise: Promise<void> | null = null;
   private cachedSession: CliSessionInfo | null = null;
+  /** Short-TTL blacklist of sessions that recently returned SESSION_DEAD so stale session.list entries aren't hammered repeatedly. */
+  private deadSessions = new Map<string, number>();
   private lastError: string | null = null;
   private disposed = false;
   private microBatch: QueuedEdaCall[] = [];
@@ -353,7 +383,27 @@ export class CliMcpTransport {
   dispose(): void {
     this.disposed = true;
     this.cachedSession = null;
+    this.deadSessions.clear();
     this.cleanupProcess('disposed');
+  }
+
+  private markSessionDead(sessionId: string): void {
+    if (!sessionId) return;
+    const now = Date.now();
+    for (const [k, exp] of this.deadSessions.entries()) {
+      if (exp <= now) this.deadSessions.delete(k);
+    }
+    this.deadSessions.set(sessionId, now + 15_000);
+  }
+
+  private isSessionDeadMarked(sessionId: string): boolean {
+    const exp = this.deadSessions.get(sessionId);
+    if (exp === undefined) return false;
+    if (exp <= Date.now()) {
+      this.deadSessions.delete(sessionId);
+      return false;
+    }
+    return true;
   }
 
   private sendJsonRpc(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -560,20 +610,32 @@ export class CliMcpTransport {
    * Discover & cache active EasyEDA Pro editor session (prefers user-opened GUI window).
    */
   async probeSession(forceRefresh = false): Promise<CliSessionInfo | null> {
-    if (!forceRefresh && this.cachedSession?.sessionId) {
+    if (
+      !forceRefresh &&
+      this.cachedSession?.sessionId &&
+      !this.isSessionDeadMarked(this.cachedSession.sessionId)
+    ) {
       return this.cachedSession;
     }
     try {
       const raw = await this.callCliCommand('session.list', {}, 6000);
       const list = Array.isArray(raw) ? (raw as CliSessionInfo[]) : [];
-      const alive = list.filter((s) => s && typeof s.sessionId === 'string' && s.status !== 'dead');
+      const nonDead = list.filter((s) => s && typeof s.sessionId === 'string' && s.status !== 'dead');
+      const alive = nonDead.filter((s) => !this.isSessionDeadMarked(s.sessionId));
       const preferred =
         alive.find((s) => s.origin === 'user') ??
         alive.find((s) => !s.headless) ??
         alive[0] ??
         null;
       this.cachedSession = preferred;
-      this.lastError = preferred ? null : '未检测到已打开的嘉立创EDA专业版窗口会话';
+      if (preferred) {
+        this.lastError = null;
+      } else if (nonDead.length > 0) {
+        this.lastError =
+          '当前嘉立创 EDA 渲染会话已失效（SESSION_DEAD，原工程标签页已关闭或重载），请在嘉立创 EDA 中重新打开/激活目标工程图页后重试';
+      } else {
+        this.lastError = '未检测到已打开的嘉立创EDA专业版窗口会话';
+      }
       return preferred;
     } catch (err) {
       this.cachedSession = null;
@@ -601,11 +663,13 @@ export class CliMcpTransport {
     timeoutMs = 15000,
   ): Promise<T> {
     return await this.serializeInvoke(async () => {
+      let lastSessionId = '';
       const runOnce = async (forceRefresh: boolean): Promise<T> => {
         const session = await this.probeSession(forceRefresh);
         if (!session?.sessionId) {
           throw new Error(this.lastError ?? 'EasyEDA Pro CLI 未发现活跃编辑器窗口');
         }
+        lastSessionId = session.sessionId;
         const input: Record<string, unknown> = {
           session: session.sessionId,
           code,
@@ -614,13 +678,18 @@ export class CliMcpTransport {
         if (args !== undefined) {
           input.args = args;
         }
-        return (await this.callCliCommand('invoke', input, timeoutMs)) as T;
+        const res = (await this.callCliCommand('invoke', input, timeoutMs)) as T;
+        this.deadSessions.delete(session.sessionId);
+        return res;
       };
 
       try {
         return await runOnce(false);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        if (/SESSION_DEAD|render is gone/i.test(msg) && lastSessionId) {
+          this.markSessionDead(lastSessionId);
+        }
         // If cached session closed or restarted, refresh session list once and retry!
         if (/session|not\s*found|closed|disconnected|bridge|EPIPE|进程断开/i.test(msg)) {
           this.cachedSession = null;
@@ -639,14 +708,20 @@ export class CliMcpTransport {
 
     if (batch.length === 1) {
       const item = batch[0];
-      this.evalScript(CALL_EDA_WRAPPER_CODE, { methodPath: item.methodPath, args: item.args }, item.timeoutMs)
-        .then(item.resolve, item.reject);
+      this.evalScript(
+        CALL_EDA_WRAPPER_CODE,
+        { methodPath: item.methodPath, args: encodeRpcArgs(item.args) },
+        item.timeoutMs,
+      ).then(item.resolve, item.reject);
       return;
     }
 
     const maxTimeout = batch.reduce((acc, item) => Math.max(acc, item.timeoutMs), 15000);
     const hasWrite = batch.some((item) => WRITE_METHOD_HINT_RE.test(item.methodPath));
-    const calls = batch.map((item) => ({ methodPath: item.methodPath, args: item.args }));
+    const calls = batch.map((item) => ({
+      methodPath: item.methodPath,
+      args: encodeRpcArgs(item.args),
+    }));
 
     this.evalScript<Array<{ ok: boolean; value?: unknown; error?: string }>>(
       CALL_EDA_BATCH_WRAPPER_CODE,

@@ -4,16 +4,23 @@ import { GRID, requireState, type Body, type Scene } from './scene.js';
 // seen from above, so a CCW quarter turn moves the right margin to the top.
 export function rotateEdges(edges:unknown,angle:number) {
   requireState(Array.isArray(edges) && edges.length===4 &&
-    edges.every(n=>Number.isFinite(n) && n>=0 && n<=10),'四边留空须为 0–10 mm');
-  requireState(Number.isInteger(angle/90),'装配留空仅支持直角姿态');
-  const offset=((angle/90)%4+4)%4;
+    edges.every(n=>Number.isFinite(n) && n>=0 && n<=100),'四边留空须为 0–100 mm');
+  const quarterTurns = Number.isInteger(angle / 90) ? angle / 90 : Math.round(angle / 90);
+  const offset=((quarterTurns%4)+4)%4;
   return edges.map((_,i)=>Math.round(edges[(i+offset)%4]*1e6)/1e6);
 }
 
 export function assemblyZone(scene:Pick<Scene,'assembly'>,body:Body) {
-  const rule=scene.assembly?.find(r=>r.ref===body.ref);
-  if(!rule) return;
-  const edges=rotateEdges(rule.edges,body.rotation);
+  const refKey = body.ref.toUpperCase();
+  const rules=(scene.assembly??[]).filter(r=>r.ref.toUpperCase()===refKey);
+  if(!rules.length) return;
+  const edges: [number, number, number, number] = [0, 0, 0, 0];
+  for (const rule of rules) {
+    const rot = rotateEdges(rule.edges, body.rotation);
+    for (let i = 0; i < 4; i++) {
+      if (rot[i] > edges[i]) edges[i] = rot[i];
+    }
+  }
   const [top,right,bottom,left]=edges.map(n=>Math.round(n*1e6));
   const b=body.bounds;
   return {ref:body.ref,edges,bounds:{

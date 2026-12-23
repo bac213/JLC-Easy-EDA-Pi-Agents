@@ -357,7 +357,7 @@ test('slimUpdatePlanResult omits full plan echo while keeping paths and task sum
   assert.equal(slim.tasks_summary[0].id, 'T1-power');
 });
 
-test('Track B maybeOffloadToolText offloads >8KB static JSON & MCP text to YAML, skips Track A & read', () => {
+test('Track B maybeOffloadToolText offloads >16KB static JSON & MCP text to YAML, skips Track A & read', () => {
   const cwd = tempWorkspace();
   resetOffloadSequenceForTest();
   try {
@@ -417,7 +417,7 @@ test('Track B maybeOffloadToolText offloads >8KB static JSON & MCP text to YAML,
     assert.equal(stub2.pcb.decoupling_candidates[0].gnn_top_owners.length, 1);
 
     // 3. Oversized plain-text MCP PDF read -> offloaded to .yaml
-    const bigPdfText = Array.from({ length: 160 }, (_, i) => `Page 12 Line ${i + 1}: Absolute Maximum Ratings VDD = 3.6V, Imax = 500mA`).join('\n');
+    const bigPdfText = Array.from({ length: 160 }, (_, i) => `Page 12 Line ${i + 1}: Absolute Maximum Ratings VDD = 3.6V, Imax = 500mA, Tj = -40..+125C, Tstg = -65..+150C, ESD HBM = 2kV`).join('\n');
     const off3 = maybeOffloadToolText({
       cwd,
       sessionId: 'sess-trackb',
@@ -524,7 +524,7 @@ test('eda-tools extension registers hooks cleanly and tool_result offloads overs
     const bigText = JSON.stringify({
       ok: true,
       method: 'sch_PrimitiveComponent.getAll',
-      data: Array.from({ length: 200 }, (_, i) => ({ id: i, ref: `R${i}`, value: '10k', footprint: 'R0402' })),
+      data: Array.from({ length: 200 }, (_, i) => ({ id: i, ref: `R${i}`, value: '10k', footprint: 'R0402', lcsc: `C${100000 + i}`, desc: 'chip resistor 10k 1% 0402' })),
     });
     const res = toolResultHandler(
       {
@@ -542,6 +542,100 @@ test('eda-tools extension registers hooks cleanly and tool_result offloads overs
     assert.equal(parsed.item_count, 200);
     assert.ok(parsed._offloaded?.path?.endsWith('.yaml'));
     assert.ok(fs.existsSync(path.join(cwd, parsed._offloaded.path)));
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('tool_result intercepts built-in read on PDF binaries and redirects to pdf_reader tools', () => {
+  const cwd = tempWorkspace();
+  resetOffloadSequenceForTest();
+  try {
+    const handlers = new Map();
+    const tools = [];
+    const mockPi = {
+      on(event, fn) {
+        if (!handlers.has(event)) handlers.set(event, []);
+        handlers.get(event).push(fn);
+      },
+      registerTool(def) {
+        tools.push(def);
+      },
+      getActiveTools() {
+        return tools.map((t) => t.name);
+      },
+      setActiveTools() {},
+    };
+    const registerExt = typeof extMod.default === 'function' ? extMod.default : extMod.default?.default;
+    registerExt(mockPi);
+    const toolResultHandler = handlers.get('tool_result')[0];
+
+    const pdfGarbage = '%PDF-1.7\n%\u00e2\u00e3\u00cf\u00d3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n\u0000\u0001\u0002binary';
+
+    // 1) Raw binary from built-in read -> whole result replaced + flagged as error
+    const raw = toolResultHandler(
+      {
+        type: 'tool_result',
+        toolName: 'read',
+        toolCallId: 'call-pdf-1',
+        input: { path: '.eda-agent/datasheets/TPS5430.pdf' },
+        content: [{ type: 'text', text: pdfGarbage }],
+        isError: false,
+      },
+      { cwd },
+    );
+    assert.ok(raw, 'expected the PDF guard to replace the result');
+    assert.equal(raw.isError, true, 'intercepted PDF read must be flagged as an error');
+    assert.equal(raw.content.length, 1);
+    const text = raw.content[0].text;
+    assert.ok(!text.includes('endobj'), 'binary PDF body must not survive into context');
+    assert.ok(text.includes('mcp__pdf_reader__read'), 'redirect must name mcp__pdf_reader__read');
+    assert.ok(text.includes('mcp__pdf_reader__inspect'), 'redirect must name mcp__pdf_reader__inspect');
+    assert.ok(text.includes('fetch_datasheet'), 'redirect must name fetch_datasheet');
+    assert.ok(text.includes('.eda-agent/datasheets/TPS5430.pdf'), 'redirect should echo the attempted path');
+    assert.equal(fs.existsSync(path.join(cwd, '.eda-agent/offload')), false, 'guard must run before offloading');
+
+    // 2) Line-number prefixed output from read must still be detected
+    const numbered = toolResultHandler(
+      {
+        type: 'tool_result',
+        toolName: 'read',
+        toolCallId: 'call-pdf-2',
+        input: { path: 'datasheet.pdf' },
+        content: [{ type: 'text', text: '     1\u2192%PDF-1.4\n     2\u2192%garbage' }],
+        isError: false,
+      },
+      { cwd },
+    );
+    assert.ok(numbered?.isError === true, 'line-numbered PDF output must also be intercepted');
+
+    // 3) Normal text reads stay untouched
+    const plain = toolResultHandler(
+      {
+        type: 'tool_result',
+        toolName: 'read',
+        toolCallId: 'call-yaml',
+        input: { path: '.eda-agent/plan.yaml' },
+        content: [{ type: 'text', text: 'modules:\n  - id: power\n' }],
+        isError: false,
+      },
+      { cwd },
+    );
+    assert.equal(plain, undefined, 'plain text reads must not be intercepted');
+
+    // 4) Guard is scoped to built-in read only (MCP pdf_reader output passes through)
+    const mcp = toolResultHandler(
+      {
+        type: 'tool_result',
+        toolName: 'mcp__pdf_reader__read',
+        toolCallId: 'call-mcp',
+        input: {},
+        content: [{ type: 'text', text: '<!-- page 1 -->\nPin Configuration\n%PDF- mentioned in prose' }],
+        isError: false,
+      },
+      { cwd },
+    );
+    assert.equal(mcp, undefined, 'MCP pdf_reader results must not be intercepted');
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
@@ -1205,7 +1299,7 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
   resetOffloadSequenceForTest();
   try {
     // 1. P1-08: isError=true with structured error object MUST emit ok: false & preserve error
-    const bigErr = JSON.stringify({ error: { code: 'E_FAIL', message: 'boom' }, data: 'x'.repeat(15000) });
+    const bigErr = JSON.stringify({ error: { code: 'E_FAIL', message: 'boom' }, data: 'x'.repeat(30000) });
     const offErr = maybeOffloadToolText({ cwd, sessionId: 'tb', toolName: 'eda_query', text: bigErr, isError: true });
     assert.ok(offErr);
     const errStub = JSON.parse(offErr.replacementText);
@@ -1219,7 +1313,7 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
       zone_count: 4,
       anchor_count: 6,
       issues: [
-        ...Array.from({ length: 12 }, (_, i) => ({ severity: 'warn', code: `w${i}`, summary: `warn ${i} ` + 'z'.repeat(700) })),
+        ...Array.from({ length: 12 }, (_, i) => ({ severity: 'warn', code: `w${i}`, summary: `warn ${i} ` + 'z'.repeat(1500) })),
         { severity: 'blocker', code: 'b13', summary: 'CRITICAL OVERLAP BLOCKER #13' },
       ],
     };
@@ -1231,12 +1325,12 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
     assert.equal(fpStub.issues_total, 13);
     assert.ok(fpStub.issues.some((i) => i.code === 'b13'));
 
-    // 3. P2-06: Pretty JSON > 8KB that compacts below 8KB gets compacted WITHOUT creating any YAML file!
+    // 3. P2-06: Pretty JSON > 16KB that compacts below 16KB gets compacted WITHOUT creating any YAML file!
     const offloadDirBefore = fs.existsSync(path.join(cwd, '.eda-agent', 'offload'))
       ? fs.readdirSync(path.join(cwd, '.eda-agent', 'offload'), { recursive: true }).length
       : 0;
-    const prettySmall = JSON.stringify({ ok: true, items: Array.from({ length: 40 }, (_, i) => ({ a: i, b: [1, 2, 3, 4] })) }, null, 10);
-    assert.ok(prettySmall.length > 8192);
+    const prettySmall = JSON.stringify({ ok: true, items: Array.from({ length: 60 }, (_, i) => ({ a: i, b: [1, 2, 3, 4] })) }, null, 10);
+    assert.ok(prettySmall.length > 16384);
     const compactOnly = maybeOffloadToolText({ cwd, sessionId: 'tb', toolName: 'eda_query', text: prettySmall });
     assert.ok(compactOnly);
     assert.equal(compactOnly.compactedOnly, true);
@@ -1292,7 +1386,7 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
         content: [
           { type: 'text', text: 'short caption A' },
           { type: 'image', data: 'IMG_A', mimeType: 'image/png' },
-          { type: 'text', text: 'Long page B text: ' + 'detail '.repeat(2000) },
+          { type: 'text', text: 'Long page B text: ' + 'detail '.repeat(3000) },
           { type: 'image', data: 'IMG_B', mimeType: 'image/png' },
         ],
         isError: false,
@@ -1317,7 +1411,7 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
         input: {},
         content: [
           { type: 'text', text: '{"ok":true,"_offloaded":{"path":".eda-agent/offload/x/1.yaml"}}' },
-          { type: 'text', text: 'x'.repeat(10000) },
+          { type: 'text', text: 'x'.repeat(20000) },
         ],
         isError: false,
       },
@@ -1333,7 +1427,7 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
         toolCallId: 'c-sc',
         input: {},
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: { items: Array.from({ length: 300 }, (_, i) => ({ id: i, desc: 'payload_data_' + i })) },
+        structuredContent: { items: Array.from({ length: 300 }, (_, i) => ({ id: i, desc: 'payload_data_' + i + '_' + 'p'.repeat(40) })) },
         isError: false,
       },
       { cwd },
@@ -1744,9 +1838,9 @@ test('P2-R2: tool_result still offloads oversized structuredContent when text wa
   });
   const toolResultHook = hooks.get('tool_result');
   try {
-    // Pretty JSON > 8KB that compacts to < 8KB (compactedOnly) + distinct oversized structuredContent
-    const prettyText = JSON.stringify({ ok: true, items: Array.from({ length: 120 }, (_, i) => ({ a: i })) }, null, 10);
-    assert.ok(utf8Bytes(prettyText) > 8192);
+    // Pretty JSON > 16KB that compacts to < 16KB (compactedOnly) + distinct oversized structuredContent
+    const prettyText = JSON.stringify({ ok: true, items: Array.from({ length: 240 }, (_, i) => ({ a: i })) }, null, 10);
+    assert.ok(utf8Bytes(prettyText) > 16384);
     const scRes = toolResultHook(
       {
         type: 'tool_result',
@@ -1755,14 +1849,14 @@ test('P2-R2: tool_result still offloads oversized structuredContent when text wa
         input: {},
         content: [{ type: 'text', text: prettyText }],
         structuredContent: {
-          records: Array.from({ length: 300 }, (_, i) => ({ id: i, detail: `structured_payload_${i}` })),
+          records: Array.from({ length: 300 }, (_, i) => ({ id: i, detail: `structured_payload_${i}`, note: 'n'.repeat(40) })),
         },
         isError: false,
       },
       { cwd },
     );
     assert.ok(scRes?.content?.length === 2, 'must keep compacted text AND append structuredContent receipt');
-    assert.equal(JSON.parse(scRes.content[0].text).items.length, 120);
+    assert.equal(JSON.parse(scRes.content[0].text).items.length, 240);
     const scReceipt = JSON.parse(scRes.content[1].text);
     assert.equal(scReceipt.records_count, 300);
     assert.ok(scReceipt._offloaded.path.endsWith('.yaml'));

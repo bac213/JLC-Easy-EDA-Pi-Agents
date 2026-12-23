@@ -643,6 +643,7 @@ test('P1-17 + P1-18 + P2-05: rustCoreBridge validates MNA elements/frames, 0-pro
   assert.equal(badKind.ok, false);
   assert.equal(badKind.status, 'unsupported');
   assert.match(badKind.error, /Unsupported MNA element kind/);
+  assert.match(badKind.error, /valid kinds:.*R.*C.*L/);
 
   const badProp = await runMnaSimRust({
     mode: 'TRAN',
@@ -654,6 +655,7 @@ test('P1-17 + P1-18 + P2-05: rustCoreBridge validates MNA elements/frames, 0-pro
   assert.equal(badProp.ok, false);
   assert.equal(badProp.status, 'unsupported');
   assert.match(badProp.error, /Unsupported field "pulse"/);
+  assert.match(badProp.error, /allowed fields for V:.*dcV/);
 
   // P1-18 / Track-1 P1-16: Synthetic bad frames MUST be rejected!
   const unknownMode = parseMnaSimResponseFrame('TRAN', ['OK_MNA_SIM FUTURE 2 3']);

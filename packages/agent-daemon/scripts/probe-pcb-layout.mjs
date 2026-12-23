@@ -76,10 +76,7 @@ async function run() {
   }
   const { html, ...summary } = await review(scene, refs);
   if (!html) throw Error('未收到预览');
-  const template = await readFile(new URL('scripts/pcb-copilot/index.html',root),'utf8');
-  const page = template.replace('id="review">', () => 'id="review">' + html)
-    .replace('正在读取预览…', `只读 · ${refs ? '模拟选区' : '当前选区'} · 未写入画布。目标脚距离不是走线长度，不替代官方 DRC。`)
-    .replace(/<button[^]*<\/footer>/,'</footer>');
+  const page = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>PCB 只读预览</title></head><body><p>只读 · ${refs ? '模拟选区' : '当前选区'} · 未写入画布。目标脚距离不是走线长度，不替代官方 DRC。</p><main id="review">${html}</main></body></html>`;
   await mkdir(new URL('tmp/',root),{recursive:true});
   const out = new URL(`tmp/pcb-review-${Date.now()}.html`,root);
   await writeFile(out,page,{flag:'wx'});

@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import {
+  normalizeLayoutGuidelineRef,
   reconcileBriefVsPcb,
   validateWorkOrderPartition,
   type BoardOutlineInput,
@@ -288,6 +289,8 @@ export interface PcbLocalDispatchOptions {
   refsOverride?: string[];
   regionBoxOverride?: RegionBoxInput;
   boardRevision?: string;
+  /** Optional safe resume of the exact prior `dispatchEpoch` ONLY when recovering from `crashed_recovery`. */
+  resumeDispatchEpoch?: number;
 }
 
 export interface PcbLocalDispatchResult {
@@ -691,13 +694,8 @@ export function normalizeToGateWorkOrder(order: ModuleWorkOrder): NormalizedGate
 
   const layoutGuidelines: LayoutGuidelineRef[] = Array.isArray(order?.layoutGuidelines)
     ? order.layoutGuidelines
-        .filter((g): g is LayoutGuidelineRef => Boolean(g && typeof g === 'object' && typeof g.lessonId === 'string' && g.lessonId.trim()))
-        .map((g) => ({
-          lessonId: g.lessonId.trim(),
-          ruleSummary: String(g.ruleSummary ?? ''),
-          severity: g.severity === 'caution' ? 'caution' : 'must',
-          stage: g.stage === 'floorplan' || g.stage === 'review' ? g.stage : 'layout',
-        }))
+        .map((g, idx) => normalizeLayoutGuidelineRef(g, idx, 'layout'))
+        .filter((g): g is LayoutGuidelineRef => g !== null)
     : [];
 
   const lessonIdSet = new Set<string>();
@@ -956,6 +954,18 @@ function pickNonEmptyStr(...vals: unknown[]): string | undefined {
  * V2-P0-02: Verifies that `scene.target.{project/projectUuid, pcb/pcbUuid}` strictly matches
  * the targeted board partition identity (prevents cross-board proj-B/pcb-B payloads completing proj-A).
  */
+export function isPcbUuidSuffixAlias(a?: string | null, b?: string | null): boolean {
+  const x = String(a ?? '').trim().toLowerCase();
+  const y = String(b ?? '').trim().toLowerCase();
+  if (!x || !y) return false;
+  if (x === y) return true;
+  // Strictly tolerate ONLY the legacy 8-hex-char `.slice(-8)` display pcb_id vs full (>=12 hex/uuid) pcbUuid.
+  const isHexLike = (s: string) => /^[0-9a-f-]+$/i.test(s);
+  if (x.length === 8 && y.length >= 12 && isHexLike(x) && isHexLike(y) && y.endsWith(x)) return true;
+  if (y.length === 8 && x.length >= 12 && isHexLike(x) && isHexLike(y) && x.endsWith(y)) return true;
+  return false;
+}
+
 export function validateSceneMatchesIdentity(
   scene: { target?: SceneTargetLike } | null | undefined,
   identity: PcbBoardIdentity | null | undefined,
@@ -1002,7 +1012,7 @@ export function validateSceneMatchesIdentity(
       error: `scene_identity_mismatch: 跨板场景拦截！scene.target.project=${sceneProjectUuid ?? '(missing)'} 与分片 projectUuid=${idProject} 不一致`,
     };
   }
-  if (idPcb && scenePcbUuid !== idPcb) {
+  if (idPcb && (!scenePcbUuid || !isPcbUuidSuffixAlias(scenePcbUuid, idPcb))) {
     return {
       ok: false,
       code: 'scene_identity_mismatch',
@@ -2050,7 +2060,8 @@ export class PcbGateScheduler {
     if (!this.briefReady) {
       return {
         allowed: false,
-        reason: 'P1 门禁拦截：必须先由终审交接官完成 pcb-brief.yaml (briefReady === true) 才允许启动 floorplan',
+        reason:
+          'P1 start_floorplan 门禁拦截：尚未完成实板对账与 mark_brief_ready (briefReady === true)。若尚未生成 .eda-agent/pcb-brief.yaml，请先派发 S4 audit；若 pcb-brief.yaml 已落盘仅待转 PCB/开板对账，请先确认用户已完成「原理图转 PCB + 绘制单个矩形板框 + 打开 PCB」，随后直接派发 pcb_floorplan（P1 启动后可先执行实板对账与 mark_brief_ready 再调用 start_floorplan）。',
       };
     }
     if (this.blockingDriftCount > 0) {
@@ -2363,11 +2374,19 @@ export class PcbGateScheduler {
       };
     }
     const mod = this.modules.get(moduleId)!;
-    this.jobEpoch += 1;
+    const isCrashedSameEpochResume =
+      mod.status === 'needs_rework' &&
+      mod.needsReworkReason === 'crashed_recovery' &&
+      mod.dispatchEpoch > 0 &&
+      opts.resumeDispatchEpoch !== undefined &&
+      opts.resumeDispatchEpoch === mod.dispatchEpoch;
+    if (!isCrashedSameEpochResume) {
+      this.jobEpoch += 1;
+      mod.runCount += 1;
+      mod.dispatchEpoch = this.jobEpoch;
+    }
     mod.status = 'running';
     mod.needsReworkReason = null;
-    mod.runCount += 1;
-    mod.dispatchEpoch = this.jobEpoch;
     mod.digestExported = false;
     mod.blockedExitPorts = 0;
     mod.blockedPortNames = [];
@@ -3802,7 +3821,7 @@ export class PcbGateScheduler {
       const rep = boardRevision ? { ...payload, boardRevision } : payload;
       return this.submitFinalReview(rep as unknown as PcbFinalReviewSubmission);
     }
-    if (act === 'confirm_redispatch') {
+    if (act === 'confirm_redispatch' || act === 'confirm_dispatch') {
       const ids = Array.isArray(body.approvedDispatchIds)
         ? body.approvedDispatchIds.map(String)
         : Array.isArray(payload.approvedDispatchIds)
@@ -4130,16 +4149,143 @@ export class PcbGateSchedulerRegistry {
     }
   }
 
+  private normalizeWs(ws?: string): string {
+    const rawWs = String(ws ?? '').trim();
+    return rawWs ? path.resolve(rawWs).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : '';
+  }
+
+  /**
+   * Resolve an existing partition for `identity` without breaking multi-board isolation:
+   * 1. Exact key match (unless it is an untouched bare `ws=...|proj=|pcb=` placeholder while a
+   *    single more-specific active partition exists for the exact same workspace).
+   * 2. Legacy 8-hex-char `pcb_id` suffix alias match (same workspace & project, one is 8-char suffix of >=12-char full UUID).
+   * 3. Bare workspace-only lookup (both `projectUuid` & `pcbUuid` omitted): resolve to the unique
+   *    more-specific partition in that workspace if exactly one exists.
+   */
+  resolvePartition(identity: PcbBoardIdentity): {
+    key: string;
+    scheduler: PcbGateScheduler;
+    upgradedFromSuffix?: boolean;
+    upgradedFromBareWs?: boolean;
+  } | undefined {
+    const key = normalizeBoardPartitionKey(identity);
+    const normWs = this.normalizeWs(identity.workspacePath);
+    const reqProj = String(identity.projectUuid ?? '').trim();
+    const reqPcb = String(identity.pcbUuid ?? '').trim();
+    const isBareWsQuery = Boolean(normWs && !reqProj && !reqPcb);
+
+    const exact = this.partitions.get(key);
+    if (exact) {
+      if (isBareWsQuery) {
+        const snap = exact.getSnapshot();
+        const isUntouchedPlaceholder =
+          snap.phase === 'awaiting_brief' &&
+          !snap.briefReady &&
+          snap.boardRevision === null &&
+          snap.historyCount === 0;
+        if (isUntouchedPlaceholder) {
+          const specificMatches = Array.from(this.partitions.entries()).filter(([, sched]) => {
+            const sNormWs = this.normalizeWs(sched.identity.workspacePath);
+            const hasSpecific = Boolean(sched.identity.projectUuid?.trim() || sched.identity.pcbUuid?.trim());
+            return sNormWs === normWs && hasSpecific;
+          });
+          if (specificMatches.length === 1) {
+            return { key: specificMatches[0][0], scheduler: specificMatches[0][1] };
+          }
+        }
+      }
+      return { key, scheduler: exact };
+    }
+
+    // Step 2: 8-hex-char suffix alias match for pcbUuid within same workspace (+ same projectUuid if both present)
+    if (reqPcb) {
+      const suffixMatches: Array<[string, PcbGateScheduler]> = [];
+      for (const [k, sched] of this.partitions.entries()) {
+        const sNormWs = this.normalizeWs(sched.identity.workspacePath);
+        if (normWs !== sNormWs) continue;
+        const sProj = String(sched.identity.projectUuid ?? '').trim();
+        if (reqProj && sProj && reqProj !== sProj) continue;
+        const sPcb = String(sched.identity.pcbUuid ?? '').trim();
+        if (!sPcb) continue;
+        if (isPcbUuidSuffixAlias(reqPcb, sPcb)) {
+          suffixMatches.push([k, sched]);
+        }
+      }
+      if (suffixMatches.length === 1) {
+        const [matchedKey, sched] = suffixMatches[0];
+        return { key: matchedKey, scheduler: sched, upgradedFromSuffix: true };
+      }
+    }
+
+    // Step 3: Bare workspace lookup (no projectUuid & no pcbUuid provided) -> unique specific partition in same workspace
+    if (isBareWsQuery) {
+      const specificMatches = Array.from(this.partitions.entries()).filter(([, sched]) => {
+        const sNormWs = this.normalizeWs(sched.identity.workspacePath);
+        const hasSpecific = Boolean(sched.identity.projectUuid?.trim() || sched.identity.pcbUuid?.trim());
+        return sNormWs === normWs && hasSpecific;
+      });
+      if (specificMatches.length === 1) {
+        return { key: specificMatches[0][0], scheduler: specificMatches[0][1] };
+      }
+    }
+
+    // Step 4: Specific (ws, proj, pcb) lookup when ONLY a bare workspace partition exists for `normWs`
+    // (fixes split-brain deadlock when `eda_pcb_gate(mark_brief_ready)` runs before PCB UUID is known,
+    // followed by `eda_pcb_floorplan_draft` resolving `scene.target` -> specific `(ws, proj, pcb)`!).
+    if (!isBareWsQuery && normWs) {
+      const bareKey = normalizeBoardPartitionKey({ workspacePath: identity.workspacePath });
+      const bareSched = this.partitions.get(bareKey);
+      if (bareSched) {
+        const otherSpecificCount = Array.from(this.partitions.values()).filter((sched) => {
+          const sNormWs = this.normalizeWs(sched.identity.workspacePath);
+          const hasSpecific = Boolean(sched.identity.projectUuid?.trim() || sched.identity.pcbUuid?.trim());
+          return sNormWs === normWs && hasSpecific;
+        }).length;
+        if (otherSpecificCount === 0) {
+          return { key: bareKey, scheduler: bareSched, upgradedFromBareWs: true };
+        }
+      }
+    }
+
+    return undefined;
+  }
+
   get(identity: PcbBoardIdentity): PcbGateScheduler | undefined {
-    return this.partitions.get(normalizeBoardPartitionKey(identity));
+    return this.resolvePartition(identity)?.scheduler;
   }
 
   getOrCreate(
     identity: PcbBoardIdentity,
     opts: Omit<PcbGateSchedulerOptions, 'identity' | 'onStateChange'> = {},
   ): PcbGateScheduler {
-    const key = normalizeBoardPartitionKey(identity);
-    let sched = this.partitions.get(key);
+    const resolved = this.resolvePartition(identity);
+    let sched = resolved?.scheduler;
+    if (sched && resolved) {
+      // If an existing 8-char suffix or bare-workspace partition is now accessed with the fuller
+      // (projectUuid, pcbUuid), canonicalize & upgrade its key in place without losing gate phase!
+      const incomingPcb = String(identity.pcbUuid ?? '').trim();
+      const existingPcb = String(sched.identity.pcbUuid ?? '').trim();
+      const incomingProj = String(identity.projectUuid ?? '').trim();
+      const existingProj = String(sched.identity.projectUuid ?? '').trim();
+      const shouldUpgradeKey =
+        (resolved.upgradedFromSuffix &&
+          ((incomingPcb.length > existingPcb.length && isPcbUuidSuffixAlias(incomingPcb, existingPcb)) ||
+            (Boolean(incomingProj) && !existingProj))) ||
+        (resolved.upgradedFromBareWs && Boolean(incomingProj || incomingPcb));
+      if (shouldUpgradeKey) {
+        if (incomingPcb && (resolved.upgradedFromBareWs || incomingPcb.length > existingPcb.length)) {
+          sched.identity.pcbUuid = incomingPcb;
+        }
+        if (incomingProj && !existingProj) sched.identity.projectUuid = incomingProj;
+        const nextKey = normalizeBoardPartitionKey(sched.identity);
+        if (nextKey !== resolved.key && !this.partitions.has(nextKey)) {
+          this.partitions.delete(resolved.key);
+          this.partitions.set(nextKey, sched);
+          this.persist();
+        }
+      }
+    }
+    const key = sched ? normalizeBoardPartitionKey(sched.identity) : normalizeBoardPartitionKey(identity);
     if (!sched) {
       sched = new PcbGateScheduler({
         maxConcurrentLocal: opts.maxConcurrentLocal ?? this.defaultMaxConcurrentLocal,
@@ -4272,7 +4418,7 @@ export class PcbGateSchedulerRegistry {
       const syncRes = sched.setBoardRevision(targetRev);
       return {
         ok: true,
-        partitionKey: key,
+        partitionKey: normalizeBoardPartitionKey(sched.identity),
         actionResult: { ok: true, ...syncRes },
         snapshot: sched.getSnapshot(),
       };
@@ -4306,6 +4452,7 @@ export class PcbGateSchedulerRegistry {
     }
 
     const sched = this.getOrCreate(identity);
+    const resolvedKey = normalizeBoardPartitionKey(sched.identity);
     const mergedBody: Record<string, unknown> =
       revResolved.boardRevision !== undefined
         ? { ...body, boardRevision: revResolved.boardRevision }
@@ -4313,7 +4460,7 @@ export class PcbGateSchedulerRegistry {
     const res = sched.executeAction(act, mergedBody) as { ok: boolean; code?: string; error?: string; phase?: PcbGatePhase; [k: string]: unknown };
     return {
       ok: Boolean(res.ok),
-      partitionKey: key,
+      partitionKey: resolvedKey,
       actionResult: res,
       snapshot: sched.getSnapshot(),
     };
@@ -4379,6 +4526,60 @@ export class PcbGateSchedulerRegistry {
         } catch {
           skippedCount += 1;
         }
+      }
+
+      // Collapse any legacy 8-hex-char suffix duplicate partition into its full-UUID sibling in the same workspace
+      // so restarted daemons never carry split-brain duplicates from prior releases.
+      const phaseRank: Record<PcbGatePhase, number> = {
+        awaiting_brief: 0,
+        p1_ready: 1,
+        p1_floorplan: 2,
+        p2_local_layout: 3,
+        p3_trunk_routing: 4,
+        p4_review: 5,
+        awaiting_user_redispatch_confirm: 6,
+        manual_intervention_required: 6,
+        passed: 7,
+      };
+      let deduplicated = false;
+      const keysSnap = Array.from(this.partitions.keys());
+      for (const shortKey of keysSnap) {
+        const shortSched = this.partitions.get(shortKey);
+        if (!shortSched) continue;
+        const shortPcb = String(shortSched.identity.pcbUuid ?? '').trim();
+        if (shortPcb.length !== 8 || !/^[0-9a-f]+$/i.test(shortPcb)) continue;
+        const shortWs = this.normalizeWs(shortSched.identity.workspacePath);
+        const shortProj = String(shortSched.identity.projectUuid ?? '').trim();
+        const fullSibling = Array.from(this.partitions.entries()).find(([fk, fsSched]) => {
+          if (fk === shortKey) return false;
+          if (this.normalizeWs(fsSched.identity.workspacePath) !== shortWs) return false;
+          const fProj = String(fsSched.identity.projectUuid ?? '').trim();
+          if (shortProj && fProj && shortProj !== fProj) return false;
+          const fPcb = String(fsSched.identity.pcbUuid ?? '').trim();
+          return fPcb.length >= 12 && isPcbUuidSuffixAlias(shortPcb, fPcb);
+        });
+        if (!fullSibling) continue;
+        const [fullKey, fullSched] = fullSibling;
+        const shortSnap = shortSched.getSnapshot();
+        const fullSnap = fullSched.getSnapshot();
+        const shortBetter =
+          phaseRank[shortSnap.phase] > phaseRank[fullSnap.phase] ||
+          (phaseRank[shortSnap.phase] === phaseRank[fullSnap.phase] &&
+            shortSnap.historyCount > fullSnap.historyCount);
+        if (shortBetter) {
+          shortSched.identity.pcbUuid = fullSched.identity.pcbUuid;
+          if (!shortSched.identity.projectUuid && fullSched.identity.projectUuid) {
+            shortSched.identity.projectUuid = fullSched.identity.projectUuid;
+          }
+          this.partitions.set(fullKey, shortSched);
+        }
+        this.partitions.delete(shortKey);
+        deduplicated = true;
+      }
+      if (deduplicated) {
+        this.suppressPersist = false;
+        this.persist();
+        this.suppressPersist = true;
       }
     } catch {
       /* corrupted file treated as empty on startup */

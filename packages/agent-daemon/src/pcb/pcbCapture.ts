@@ -8,15 +8,24 @@ import { revision } from './pcbCanvasTx.js';
 // proposal — the initial selection is instead bound separately in the write digest.
 export async function capture(
   eda: EDA,
-  expected?: Scene['target'] | { launchTab: string } | { target?: Scene['target']; ignoreSelection?: boolean },
+  expected?:
+    | Scene['target']
+    | { launchTab: string }
+    | { target?: Scene['target']; ignoreSelection?: boolean; allowMissingOutline?: boolean },
 ) {
-  const opts = expected && 'ignoreSelection' in expected ? expected : undefined;
+  const opts =
+    expected && ('ignoreSelection' in expected || 'allowMissingOutline' in expected)
+      ? expected
+      : undefined;
   const targetArg = opts ? opts.target : (expected as Scene['target'] | { launchTab: string } | undefined);
   const launched = targetArg && 'launchTab' in targetArg;
   const target = await assertCanvas(eda, launched ? undefined : targetArg);
   if (launched) requireState(target.tab === targetArg.launchTab, '触发预览的 PCB 已切换');
   const original = await revision(eda);
-  const scene = await readScene(eda, target, { ignoreSelection: opts?.ignoreSelection });
+  const scene = await readScene(eda, target, {
+    ignoreSelection: opts?.ignoreSelection,
+    allowMissingOutline: opts?.allowMissingOutline,
+  });
   requireState(original === await revision(eda), '采样期间文档变化，请重新预览');
   const { selected: _selected, ...boardState } = scene;
   const bytes = new TextEncoder().encode(JSON.stringify(boardState) + '\n' + original);

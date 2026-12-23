@@ -250,6 +250,16 @@ export function resolvePiHomeDir(): string {
   return fromCwd;
 }
 
+/**
+ * 持久记忆目录（parts-memory.db / parts-vectors.db / lessons）。
+ * 优先 `EDA_MEMORY_DIR`（可放在 release/ 之外，避免重新打包时被清空），否则 `<pi-home>/memory`。
+ */
+export function resolveMemoryDir(): string {
+  const configured = process.env.EDA_MEMORY_DIR?.trim();
+  if (configured) return path.resolve(configured);
+  return path.join(resolvePiHomeDir(), 'memory');
+}
+
 export function getToolsConfigPath(): string {
   return path.join(resolvePiHomeDir(), 'tools-config.json');
 }

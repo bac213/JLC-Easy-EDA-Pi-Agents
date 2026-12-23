@@ -140,9 +140,9 @@ test('SubcircuitStore normalizes refs, ignores passive vendor lcsc in topology_h
     });
     assert.equal(saved.created, true);
 
-    // 实例化：已有 U101 -> 自动避让到 200 段；模拟两颗料缺货 -> 电容推基础库替身 C1525，核心 IC 弹雷达 RT9078
+    // 实例化（默认全局连续顺延，不再默认跳 100/200/300 百位段）：已有 U1/R1/R2 -> U2 / C1；模拟缺货推替身 & 雷达
     const inst = await mods.instantiateModule(saved.module.module_id, {
-      existing_refs: ['U101', 'R101'],
+      existing_refs: ['U1', 'R1', 'R2'],
       catalogStore: catalog,
       verifyLiveParts: async () =>
         new Map([
@@ -150,11 +150,21 @@ test('SubcircuitStore normalizes refs, ignores passive vendor lcsc in topology_h
           ['C5137468', { stock: 0, library_type: 'extended' }],
         ]),
     });
-    assert.equal(inst.ref_block_start, 200);
-    assert.equal(inst.components[0].ref, 'U201');
-    assert.equal(inst.components[1].ref, 'C201');
+    assert.equal(inst.ref_block_start, 0);
+    assert.equal(inst.components[0].ref, 'U2');
+    assert.equal(inst.components[1].ref, 'C1');
     assert.equal(inst.components[1].suggested_passive_substitutes[0].lcsc_id, 'C1525');
     assert.equal(inst.components[0].suggested_ic_radar[0].lcsc_id, 'C180820');
+
+    // 显式指定 ref_block_start=100 时仍兼容百位段避让（已有 U101 -> 200 段 U201/C201）
+    const instBlock = await mods.instantiateModule(saved.module.module_id, {
+      ref_block_start: 100,
+      existing_refs: ['U101', 'R101'],
+      catalogStore: catalog,
+    });
+    assert.equal(instBlock.ref_block_start, 200);
+    assert.equal(instBlock.components[0].ref, 'U201');
+    assert.equal(instBlock.components[1].ref, 'C201');
   } finally {
     mods.close();
     catalog.close();
@@ -327,6 +337,7 @@ test('LessonSkillStore loads all pinned guideline seed cards (including PCB/HW W
       'guideline-ti-snla387-ethernet-phy-layout',
       'guideline-ti-szza009-emi-return-loop',
       'hardware-planning-paging-spec',
+      'pcb-easyeda-cli-spec',
       'pcb-layout-anti-degradation-spec',
       'sch-audit-boundary-spec',
       'sch-wiring-and-layout-spec',
@@ -347,7 +358,10 @@ test('LessonSkillStore loads all pinned guideline seed cards (including PCB/HW W
     // stage 过滤：pcb 阶段应命中 PCB 局部防降质规范、TI Layout/QFN 指南与 PCB 避坑卡
     const pcbLessons = store.searchLessons('', { stage: 'pcb', limit: 50 });
     assert.ok(pcbLessons.length >= 12);
+    assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pcb-easyeda-cli-spec'));
     assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'pcb-layout-anti-degradation-spec'));
+    const cliHits = store.searchLessons('easyeda-cli cli_script mil getState', { stage: 'pcb', limit: 10 });
+    assert.ok(cliHits.some((h) => h.lesson.lesson_id === 'pcb-easyeda-cli-spec'), 'easyeda-cli search should recall pcb-easyeda-cli-spec');
     assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'guideline-pcb-dcdc-switching-layout'));
     assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'guideline-pcb-highspeed-diffpair-return-path'));
     assert.ok(pcbLessons.some((h) => h.lesson.lesson_id === 'guideline-pcb-thermal-pad-and-high-current'));

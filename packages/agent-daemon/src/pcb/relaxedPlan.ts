@@ -1,9 +1,10 @@
 import type { PcbConstraints } from '@eda-pi/protocol';
 import { placementBox } from './assembly.js';
 import type { AnchorGnnPrior } from './gnnSubcircuit.js';
+import { normalizeRef, type ModuleWorkOrder } from './macroWorkOrder.js';
 import { pairedBranches, reserveRelaxedPairs, type PairChannel } from './pairedPlacement.js';
 import { placementPolicy, type Proposal } from './peripheralPolicy.js';
-import { peripheralScope } from './peripheralScope.js';
+import { peripheralScope, scopeSceneToWorkOrder, workOrderRegionBoundsNm } from './peripheralScope.js';
 import { anchorExit } from './placementQuality.js';
 import { canTurn, canTurnCap, pose } from './pose.js';
 import {
@@ -56,12 +57,34 @@ export async function buildRelaxedProposal(
   constraints?: PcbConstraints | null,
   topologySeed?: RelaxedTopologySeed,
   gnnPrior?: AnchorGnnPrior | null,
+  workOrder?: ModuleWorkOrder | null,
 ): Promise<RelaxedPlanBuildResult | null> {
-  const { anchor, active } = peripheralScope(scene, toggled);
+  const effectiveScene = workOrder ? scopeSceneToWorkOrder(scene, workOrder).scopedScene : scene;
+  const scoped = peripheralScope(effectiveScene, toggled);
+  const anchor = scoped.anchor;
+  const woRefs = workOrder ? new Set((workOrder.refs ?? []).map(normalizeRef).filter(Boolean)) : null;
+  const woDnp = workOrder ? new Set((workOrder.dnpRefs ?? []).map(normalizeRef).filter(Boolean)) : null;
+  const active = workOrder
+    ? scoped.active.filter(({ body }) => {
+        const nr = normalizeRef(body.ref);
+        return (!woRefs || woRefs.has(nr)) && (!woDnp || !woDnp.has(nr)) && body.addIntoBom !== false;
+      })
+    : scoped.active;
   if (!active.length) return null;
 
-  const usable = expand(scene.board, -EDGE);
-  const anchorBox = placementBox(scene, anchor);
+  const boardUsable = expand(effectiveScene.board, -EDGE);
+  let usable = boardUsable;
+  if (workOrder) {
+    const reg = workOrderRegionBoundsNm(workOrder);
+    usable = {
+      minXNm: Math.max(boardUsable.minXNm, reg.minXNm),
+      minYNm: Math.max(boardUsable.minYNm, reg.minYNm),
+      maxXNm: Math.min(boardUsable.maxXNm, reg.maxXNm),
+      maxYNm: Math.min(boardUsable.maxYNm, reg.maxYNm),
+    };
+    if (usable.minXNm >= usable.maxXNm || usable.minYNm >= usable.maxYNm) return null;
+  }
+  const anchorBox = placementBox(effectiveScene, anchor);
 
   // Build full PCB net index for pair & filter cluster detection
   const byNet: SignalIndex = new Map();
@@ -297,7 +320,7 @@ export async function buildRelaxedProposal(
   ];
 
   try {
-    const verified = placementPolicy(scene, toggled).checkEdits(mergedMoves);
+    const verified = placementPolicy(scene, toggled, workOrder ?? undefined).checkEdits(mergedMoves);
     return {
       engine: 'rust-relaxed',
       plan: verified,

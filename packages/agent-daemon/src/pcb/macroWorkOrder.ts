@@ -1,4 +1,5 @@
-import { PcbSignalClassSchema, type PcbSignalClass } from '@eda-pi/protocol';
+import { PcbSignalClassSchema, type PcbBrief, type PcbSignalClass } from '@eda-pi/protocol';
+import type { Scene } from './scene.js';
 
 // ============================================================================
 // V4 Top-Down Macro Work Order Contracts
@@ -209,11 +210,27 @@ export function normalizeRegionBoxMm(input: AnyRegionBoxInput | null | undefined
       maxYMm: Number(b.maxYMm),
     };
   }
-  const xywh = input as { x?: unknown; y?: unknown; w?: unknown; h?: unknown };
+  if ('minX' in input || 'maxX' in input || 'minY' in input || 'maxY' in input) {
+    const b = input as { minX?: unknown; minY?: unknown; maxX?: unknown; maxY?: unknown };
+    return {
+      minXMm: Number(b.minX),
+      minYMm: Number(b.minY),
+      maxXMm: Number(b.maxX),
+      maxYMm: Number(b.maxY),
+    };
+  }
+  const xywh = input as {
+    x?: unknown;
+    y?: unknown;
+    w?: unknown;
+    h?: unknown;
+    width?: unknown;
+    height?: unknown;
+  };
   const x = Number(xywh.x);
   const y = Number(xywh.y);
-  const w = Number(xywh.w);
-  const h = Number(xywh.h);
+  const w = Number(xywh.w ?? xywh.width);
+  const h = Number(xywh.h ?? xywh.height);
   return { minXMm: x, minYMm: y, maxXMm: x + w, maxYMm: y + h };
 }
 
@@ -1345,7 +1362,36 @@ export function reconcileBriefVsPcb(
   const briefPartExpectations = new Map<string, { moduleId: string; spec: BriefPartExpectation }>();
   const displayRefByNorm = new Map<string, string>();
 
-  for (const mod of briefModules) {
+  const normalizedBriefModules: BriefModuleInput[] = (Array.isArray(briefModules) ? briefModules : [])
+    .filter((m): m is BriefModuleInput => Boolean(m && typeof m === 'object'))
+    .map((rawMod) => {
+      const rec = rawMod as unknown as Record<string, unknown>;
+      const moduleId = String(rawMod.moduleId ?? rec.id ?? '').trim() || 'unnamed';
+      const refsSrc = Array.isArray(rawMod.refs)
+        ? rawMod.refs
+        : Array.isArray(rec.anchor_refs)
+          ? (rec.anchor_refs as unknown[])
+          : [];
+      const dnpSrc = Array.isArray(rawMod.dnpRefs)
+        ? rawMod.dnpRefs
+        : Array.isArray(rec.dnp_refs)
+          ? (rec.dnp_refs as unknown[])
+          : [];
+      const powerSrc = Array.isArray(rawMod.powerDomains)
+        ? rawMod.powerDomains
+        : Array.isArray(rec.power_domains)
+          ? (rec.power_domains as unknown[])
+          : undefined;
+      return {
+        ...rawMod,
+        moduleId,
+        refs: refsSrc.filter((x): x is string => typeof x === 'string'),
+        dnpRefs: dnpSrc.filter((x): x is string => typeof x === 'string'),
+        ...(powerSrc ? { powerDomains: powerSrc.filter((x): x is string => typeof x === 'string') } : {}),
+      };
+    });
+
+  for (const mod of normalizedBriefModules) {
     for (const r of mod.refs) {
       const nr = normalizeRef(r);
       if (!nr) continue;
@@ -1362,7 +1408,8 @@ export function reconcileBriefVsPcb(
       if (!list.includes(mod.moduleId)) list.push(mod.moduleId);
       briefDnpOwners.set(nr, list);
     }
-    for (const spec of mod.parts ?? []) {
+    for (const spec of Array.isArray(mod.parts) ? mod.parts : []) {
+      if (!spec || typeof spec.ref !== 'string') continue;
       const nr = normalizeRef(spec.ref);
       if (!nr) continue;
       displayRefByNorm.set(nr, spec.ref.trim());
@@ -1571,7 +1618,7 @@ export function reconcileBriefVsPcb(
         nets: partNets,
         question: `PCB 中出现未归属的新位号 ${pcbPart.ref}${pcbPart.footprint ? ` (${pcbPart.footprint})` : ''}，连接网络 [${partNets.join(', ') || '无'}]，请指定所属功能模块或标记为 DNP。`,
         suggestedActions: [
-          ...briefModules.slice(0, 4).map((m) => `分配到模块 ${m.moduleId}`),
+          ...normalizedBriefModules.slice(0, 4).map((m) => `分配到模块 ${m.moduleId}`),
           `标记 ${pcbPart.ref} 为 DNP 兼容件`,
         ],
       });
@@ -1640,7 +1687,7 @@ export function reconcileBriefVsPcb(
   }
 
   // 8. Net drift checks (module expectedNets + per-part expectedNets + powerDomains)
-  for (const mod of briefModules) {
+  for (const mod of normalizedBriefModules) {
     const modActiveNormRefs = new Set(mod.refs.map(normalizeRef).filter(Boolean));
     const modActualNets = new Set<string>();
     for (const nr of modActiveNormRefs) {
@@ -1808,6 +1855,188 @@ export interface WorkOrderReconcileSuiteInput {
   partitionOptions?: PartitionValidationOptions;
 }
 
+/**
+ * Project a validated `.eda-agent/pcb-brief.yaml` into deterministic `BriefModuleInput[]`,
+ * merging `anchor_refs`, `refs`, `dnp_refs`, and `decoupling_and_peripherals` while cleanly
+ * separating DNP components from active `refs` so live board reconcile never false-alarms.
+ */
+export function buildBriefModulesFromPcbBrief(brief: PcbBrief): BriefModuleInput[] {
+  const globalDnp = new Set<string>();
+  for (const r of brief.dnp_refs ?? []) {
+    const nr = normalizeRef(r);
+    if (nr) globalDnp.add(nr);
+  }
+  for (const m of brief.modules ?? []) {
+    for (const r of m.dnp_refs ?? []) {
+      const nr = normalizeRef(r);
+      if (nr) globalDnp.add(nr);
+    }
+  }
+  for (const p of brief.decoupling_and_peripherals ?? []) {
+    if (p.dnp === true) {
+      const nr = normalizeRef(p.ref);
+      if (nr) globalDnp.add(nr);
+    }
+  }
+
+  // First-seen owner map ONLY for assigning unowned `decoupling_and_peripherals`;
+  // explicit cross-module duplicate declarations across `brief.modules[]` are preserved
+  // so `reconcileBriefVsPcb` still catches genuine duplicate ownership!
+  const explicitOwner = new Map<string, string>();
+  const modActive = new Map<string, string[]>();
+  const modDnp = new Map<string, string[]>();
+  const modParts = new Map<string, NonNullable<BriefModuleInput['parts']>>();
+
+  const addRefToModule = (modId: string, rawRef: string, forceDnp = false) => {
+    const trimmed = rawRef.trim();
+    const nr = normalizeRef(trimmed);
+    if (!nr) return;
+    const isDnp = forceDnp || globalDnp.has(nr);
+    const targetMap = isDnp ? modDnp : modActive;
+    const list = targetMap.get(modId) ?? [];
+    if (!list.some((x) => normalizeRef(x) === nr)) list.push(trimmed);
+    targetMap.set(modId, list);
+  };
+
+  for (const m of brief.modules ?? []) {
+    modActive.set(m.id, []);
+    modDnp.set(m.id, []);
+    modParts.set(m.id, []);
+    for (const r of m.dnp_refs ?? []) {
+      const nr = normalizeRef(r);
+      if (nr && !explicitOwner.has(nr)) explicitOwner.set(nr, m.id);
+      addRefToModule(m.id, r, true);
+    }
+    for (const r of m.refs ?? []) {
+      const nr = normalizeRef(r);
+      if (nr && !explicitOwner.has(nr)) explicitOwner.set(nr, m.id);
+      addRefToModule(m.id, r, false);
+    }
+    for (const r of m.anchor_refs ?? []) {
+      const nr = normalizeRef(r);
+      if (nr && !explicitOwner.has(nr)) explicitOwner.set(nr, m.id);
+      addRefToModule(m.id, r, false);
+    }
+  }
+
+  const splitPeripheralNets = (raw?: string): string[] => {
+    if (!raw || typeof raw !== 'string') return [];
+    return raw
+      .split(/[/,;]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !/\s/.test(s));
+  };
+
+  for (const p of brief.decoupling_and_peripherals ?? []) {
+    const nr = normalizeRef(p.ref);
+    if (!nr) continue;
+    // Respect explicit module ownership if the part is already declared in a module (e.g. U2 in T1-power
+    // protecting U3 in T2-mcu); otherwise attach to target_ic's module.
+    const owner = explicitOwner.get(nr) ?? explicitOwner.get(normalizeRef(p.target_ic));
+    if (!owner) continue;
+    if (!explicitOwner.has(nr)) {
+      explicitOwner.set(nr, owner);
+      addRefToModule(owner, p.ref, p.dnp === true);
+    }
+    const expNets = Array.from(
+      new Set([...splitPeripheralNets(p.net), ...splitPeripheralNets(p.return_net)]),
+    );
+    const list = modParts.get(owner);
+    if (list) {
+      list.push({
+        ref: p.ref.trim(),
+        ...(p.value ? { expectedValue: p.value } : {}),
+        ...(p.dnp !== undefined ? { dnp: p.dnp } : {}),
+        ...(expNets.length > 0 ? { expectedNets: expNets } : {}),
+        ...(p.role ? { role: p.role } : {}),
+      });
+    }
+  }
+
+  const netsByMod = new Map<string, Set<string>>();
+  for (const bn of brief.nets ?? []) {
+    const nName = bn.name?.trim();
+    if (!nName) continue;
+    for (const mid of bn.module_ids ?? []) {
+      const s = netsByMod.get(mid) ?? new Set<string>();
+      s.add(nName);
+      netsByMod.set(mid, s);
+    }
+  }
+
+  return (brief.modules ?? []).map((m) => ({
+    moduleId: m.id,
+    name: m.name,
+    refs: modActive.get(m.id) ?? [],
+    dnpRefs: modDnp.get(m.id) ?? [],
+    ...(modParts.get(m.id)?.length ? { parts: modParts.get(m.id) } : {}),
+    ...(netsByMod.get(m.id)?.size ? { expectedNets: Array.from(netsByMod.get(m.id)!) } : {}),
+    powerDomains: m.power_domains ?? [],
+    ...(m.isolation_note ? { isolationDomain: m.isolation_note } : {}),
+  }));
+}
+
+/**
+ * Project a live EasyEDA Pro `Scene` into authoritative reconcile baselines
+ * (`pcbParts`, `pcbNets`, `boardRefs`, `boardOutline`) without asking the LLM to copy parts.
+ */
+export function buildPcbBaselineFromScene(scene: Scene): {
+  pcbParts: PcbPartInput[];
+  pcbNets: PcbNetInput[];
+  boardRefs: BoardRefInfo[];
+  boardOutline: RegionBoxMm;
+} {
+  const netPinsMap = new Map<string, string[]>();
+  const pcbParts: PcbPartInput[] = [];
+  const boardRefs: BoardRefInfo[] = [];
+
+  for (const part of scene.parts) {
+    const ref = part.ref.trim();
+    if (!ref) continue;
+    const widthMm = Math.round(((part.bounds.maxXNm - part.bounds.minXNm) / 1_000_000) * 1000) / 1000;
+    const heightMm = Math.round(((part.bounds.maxYNm - part.bounds.minYNm) / 1_000_000) * 1000) / 1000;
+    const pins: PcbPinInput[] = [];
+    for (const pin of part.pins) {
+      const net = (pin.net ?? '').trim();
+      pins.push({ number: String(pin.number ?? ''), net });
+      if (net) {
+        const list = netPinsMap.get(net) ?? [];
+        list.push(`${ref}.${pin.number}`);
+        netPinsMap.set(net, list);
+      }
+    }
+    pcbParts.push({
+      ref,
+      ...(part.name ? { name: part.name } : {}),
+      ...(part.addIntoBom !== undefined ? { addIntoBom: part.addIntoBom } : {}),
+      ...(part.addIntoBom === false ? { dnp: true } : {}),
+      pins,
+      widthMm,
+      heightMm,
+    });
+    boardRefs.push({
+      ref,
+      ...(part.addIntoBom === false ? { dnp: true } : {}),
+      widthMm,
+      heightMm,
+    });
+  }
+
+  const pcbNets: PcbNetInput[] = Array.from(netPinsMap.entries()).map(([name, pins]) => ({
+    name,
+    pins,
+  }));
+
+  const boardOutline: RegionBoxMm = {
+    minXMm: Math.round((scene.board.minXNm / 1_000_000) * 1000) / 1000,
+    minYMm: Math.round((scene.board.minYNm / 1_000_000) * 1000) / 1000,
+    maxXMm: Math.round((scene.board.maxXNm / 1_000_000) * 1000) / 1000,
+    maxYMm: Math.round((scene.board.maxYNm / 1_000_000) * 1000) / 1000,
+  };
+
+  return { pcbParts, pcbNets, boardRefs, boardOutline };
+}
+
 export interface WorkOrderReconcileSuiteResult {
   ok: boolean;
   status: ReconcileStatus;
@@ -1933,6 +2162,63 @@ const SIDE_TO_EDGE: Record<string, BoundaryEdge> = {
 };
 
 /**
+ * Safely normalize any raw `layoutGuidelines` entry (structured object, plain string,
+ * or accidentally char-spread `{ "0": "P", "1": "r", ... }` object) into a clean
+ * `LayoutGuidelineRef`. Never spreads a raw string into indexed character keys.
+ */
+export function normalizeLayoutGuidelineRef(
+  raw: unknown,
+  fallbackIndex = 0,
+  defaultStage: LayoutGuidelineRef['stage'] = 'layout',
+): LayoutGuidelineRef | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    return {
+      lessonId: `inline-guideline-${fallbackIndex + 1}`,
+      ruleSummary: trimmed,
+      severity: 'caution',
+      stage: defaultStage,
+    };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const keys = Object.keys(rec);
+  // Recover from legacy char-spread string objects: { "0": "P", "1": "r", ... }
+  if (keys.length >= 4 && keys.every((k) => /^\d+$/.test(k))) {
+    const joined = keys
+      .map((k) => [Number(k), String(rec[k] ?? '')] as const)
+      .sort((a, b) => a[0] - b[0])
+      .map(([, ch]) => ch)
+      .join('')
+      .trim();
+    if (!joined) return null;
+    return {
+      lessonId: `inline-guideline-${fallbackIndex + 1}`,
+      ruleSummary: joined,
+      severity: 'caution',
+      stage: defaultStage,
+    };
+  }
+  const summaryCandidate = String(
+    rec.ruleSummary ?? rec.rule_summary ?? rec.summary ?? rec.rule ?? rec.text ?? rec.title ?? '',
+  ).trim();
+  const lessonIdCandidate = String(rec.lessonId ?? rec.lesson_id ?? rec.id ?? '').trim();
+  const lessonId =
+    lessonIdCandidate || (summaryCandidate ? `inline-guideline-${fallbackIndex + 1}` : '');
+  if (!lessonId) return null;
+  return {
+    lessonId,
+    ruleSummary: summaryCandidate,
+    severity: rec.severity === 'caution' ? 'caution' : 'must',
+    stage:
+      rec.stage === 'floorplan' || rec.stage === 'review' || rec.stage === 'layout'
+        ? rec.stage
+        : defaultStage,
+  };
+}
+
+/**
  * Normalize either a Macro `ModuleWorkOrder` or a Gate-style work order into canonical `ModuleWorkOrder`
  * without losing `archetype`/`subType`, `boundaryPorts`, `subUnits`, `dnpRefs`, `layoutGuidelines`, or isolation metadata.
  */
@@ -2022,18 +2308,9 @@ export function coerceMacroWorkOrder(raw: Record<string, unknown>): ModuleWorkOr
 
   const layoutGuidelines: LayoutGuidelineRef[] = [];
   if (Array.isArray(raw.layoutGuidelines)) {
-    for (const g of raw.layoutGuidelines) {
-      if (!g || typeof g !== 'object') continue;
-      const rec = g as Record<string, unknown>;
-      const lessonId = String(rec.lessonId ?? '').trim();
-      if (!lessonId) continue;
-      layoutGuidelines.push({
-        lessonId,
-        ruleSummary: String(rec.ruleSummary ?? ''),
-        severity: rec.severity === 'caution' ? 'caution' : 'must',
-        stage:
-          rec.stage === 'floorplan' || rec.stage === 'review' ? rec.stage : 'layout',
-      });
+    for (let idx = 0; idx < raw.layoutGuidelines.length; idx++) {
+      const norm = normalizeLayoutGuidelineRef(raw.layoutGuidelines[idx], idx, 'layout');
+      if (norm) layoutGuidelines.push(norm);
     }
   } else if (Array.isArray(raw.lessonIds)) {
     for (const lid of raw.lessonIds) {

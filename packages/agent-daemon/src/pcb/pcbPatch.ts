@@ -1,0 +1,1210 @@
+/**
+ * Unified `PcbPatch` protocol, offline physical validator, inverse-patch undo generator,
+ * and problem-fingerprint 3-strike circuit breaker for the Block-First Level 3 PCB path.
+ *
+ * Every mutation engine (Macro Tetris block packing, Rust ROUTE3D/BUS_PLAN/TUNE_*,
+ * Library 5 scripts, or direct agent refinements) emits a standard `PcbPatch`.
+ * Nothing touches the live EasyEDA Pro canvas before passing locked-ref + physical validation.
+ */
+import crypto from 'node:crypto';
+import { boxInsideBoardPolygonNm, convexPolyInsideBoardPolygonNm } from './boardGeometry.js';
+import type { BoundsNm } from './padBounds.js';
+import { moveBox } from './pose.js';
+import { clear, contains, EDGE, expand, NM, type Body, type Scene } from './scene.js';
+
+export interface PcbPartMoveOp {
+  ref: string;
+  id?: string;
+  xMm: number;
+  yMm: number;
+  rotationDeg?: number;
+  /** Copper side: 1 = Top, 2 = Bottom. Omit to preserve current layer. */
+  layer?: 1 | 2;
+}
+
+export interface PcbTrackAddOp {
+  net: string;
+  layer: number;
+  widthMm: number;
+  /** Polyline vertices in mm (length >= 2). Each adjacent pair becomes one track segment. */
+  pointsMm: Array<[number, number]>;
+  lock?: boolean;
+}
+
+export interface PcbViaAddOp {
+  net: string;
+  xMm: number;
+  yMm: number;
+  holeMm: number;
+  diameterMm: number;
+}
+
+export interface PcbPourAddOp {
+  net: string;
+  layer: number;
+  polygonMm: Array<[number, number]>;
+  fillMethod?: 'solid' | 'grid';
+  preserveSilos?: boolean;
+  pourName?: string;
+  priority?: number;
+  lineWidthMm?: number;
+}
+
+export interface PcbFillAddOp {
+  net?: string;
+  layer: number;
+  polygonMm: Array<[number, number]>;
+  fillMode?: 'solid' | 'grid';
+  lineWidthMm?: number;
+}
+
+export interface PcbDesignatorMoveOp {
+  ref: string;
+  xMm: number;
+  yMm: number;
+  rotationDeg?: number;
+}
+
+export interface PcbPatch {
+  label?: string;
+  source?: 'block_pack' | 'library_tool' | 'sandbox_script' | 'agent_direct' | 'undo';
+  moveParts?: PcbPartMoveOp[];
+  addTracks?: PcbTrackAddOp[];
+  deleteTrackIds?: string[];
+  addVias?: PcbViaAddOp[];
+  deleteViaIds?: string[];
+  addPours?: PcbPourAddOp[];
+  deletePourIds?: string[];
+  addFills?: PcbFillAddOp[];
+  deleteFillIds?: string[];
+  rebuildCopper?: boolean;
+  moveDesignators?: PcbDesignatorMoveOp[];
+}
+
+export interface PcbPatchValidationOptions {
+  /** Additional locked designators (e.g. from `.eda-agent/pcb-constraints.yaml`). */
+  lockedRefs?: Iterable<string>;
+  /** Minimum part-to-part clearance in mm (default 0.20 mm). */
+  minClearanceMm?: number;
+  /** Minimum board-edge clearance in mm (default EDGE = 0.50 mm). */
+  edgeClearanceMm?: number;
+  /** Enforce that every moved part lies inside boardPolygon/board bounds (default true). */
+  enforceBoardContainment?: boolean;
+  /** Skip collision check ONLY for verified undo restores of pre-existing canvas states. */
+  skipCollisionCheck?: boolean;
+  /** Allow placing vias directly inside SMD/PTH pads (default false: strict Via-in-Pad DFM ban). */
+  allowViaInPad?: boolean;
+  /** Maximum operations allowed in one patch (default 4000). */
+  maxOps?: number;
+}
+
+export interface PcbPatchValidationResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  summary: {
+    moveParts: number;
+    addTrackSegments: number;
+    deleteTracks: number;
+    addVias: number;
+    deleteVias: number;
+    addPours: number;
+    deletePours: number;
+    addFills: number;
+    deleteFills: number;
+    moveDesignators: number;
+    rebuildCopper: boolean;
+    totalOps: number;
+  };
+  /** Pre-computed inverse move/designator patch (created primitive IDs are appended post-write). */
+  inversePatch: PcbPatch;
+  transformedBoundsByRef: Record<string, BoundsNm>;
+}
+
+export function normalizeRefKey(ref: string): string {
+  return String(ref ?? '').trim().toUpperCase();
+}
+
+export function normalizeAngleDeg(deg: number): number {
+  const r = ((Math.round(deg) % 360) + 360) % 360;
+  return r === 360 ? 0 : r;
+}
+
+export function isValidCopperLayer(layer: number): boolean {
+  return layer === 1 || layer === 2 || (Number.isInteger(layer) && layer >= 15 && layer <= 44);
+}
+
+/**
+ * Compute exact transformed bounds for a component moved to `(xMm, yMm, rotationDeg, layer)`.
+ * Uses EasyEDA Pro's Y-up CCW convention for arbitrary angles (exact 90° steps via `moveBox`,
+ * general angle via 4-corner rotation around insertion point + optional X-mirror when flipping side).
+ */
+export interface ObbMm {
+  cx: number;
+  cy: number;
+  halfW: number;
+  halfH: number;
+  /** CCW rotation angle in degrees (Y-up coordinate system), normalized to [0, 360). */
+  angleDeg: number;
+}
+
+export interface ObbPairCollisionMtv {
+  colliding: boolean;
+  intersecting: boolean;
+  distanceMm: number;
+  /** Minimum translation vector pushing OBB A clear of OBB B (including `gapMm`). */
+  mtvXMm: number;
+  mtvYMm: number;
+  approxOverlapAreaMm2: number;
+}
+
+export function isNonCardinalAngleDeg(deg: number): boolean {
+  const norm = normalizeAngleDeg(deg);
+  const rem = norm % 90;
+  return rem > 0.05 && 90 - rem > 0.05;
+}
+
+export function obbCornersMm(obb: ObbMm, padMm = 0): Array<[number, number]> {
+  const hw = Math.max(0.01, obb.halfW + padMm);
+  const hh = Math.max(0.01, obb.halfH + padMm);
+  const rad = (obb.angleDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const ux = c * hw;
+  const uy = s * hw;
+  const vx = -s * hh;
+  const vy = c * hh;
+  return [
+    [obb.cx - ux - vx, obb.cy - uy - vy],
+    [obb.cx + ux - vx, obb.cy + uy - vy],
+    [obb.cx + ux + vx, obb.cy + uy + vy],
+    [obb.cx - ux + vx, obb.cy - uy + vy],
+  ];
+}
+
+export function obbCornersNm(obb: ObbMm, padNm = 0): Array<{ xNm: number; yNm: number }> {
+  return obbCornersMm(obb, padNm / 1e6).map(([x, y]) => ({
+    xNm: Math.round(x * 1e6),
+    yNm: Math.round(y * 1e6),
+  }));
+}
+
+export function obbAabbMm(obb: ObbMm): { minX: number; minY: number; maxX: number; maxY: number } {
+  const rad = (obb.angleDeg * Math.PI) / 180;
+  const ac = Math.abs(Math.cos(rad));
+  const as = Math.abs(Math.sin(rad));
+  const ex = obb.halfW * ac + obb.halfH * as;
+  const ey = obb.halfW * as + obb.halfH * ac;
+  return {
+    minX: obb.cx - ex,
+    minY: obb.cy - ey,
+    maxX: obb.cx + ex,
+    maxY: obb.cy + ey,
+  };
+}
+
+export function aabbToObbMm(b: { minX: number; minY: number; maxX: number; maxY: number }): ObbMm {
+  return {
+    cx: (b.minX + b.maxX) * 0.5,
+    cy: (b.minY + b.maxY) * 0.5,
+    halfW: Math.max(0.01, (b.maxX - b.minX) * 0.5),
+    halfH: Math.max(0.01, (b.maxY - b.minY) * 0.5),
+    angleDeg: 0,
+  };
+}
+
+export function pointInObbMm(x: number, y: number, obb: ObbMm, tolMm = 0): boolean {
+  const dx = x - obb.cx;
+  const dy = y - obb.cy;
+  const rad = (obb.angleDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const lx = dx * c + dy * s;
+  const ly = -dx * s + dy * c;
+  return Math.abs(lx) <= obb.halfW + tolMm + 1e-6 && Math.abs(ly) <= obb.halfH + tolMm + 1e-6;
+}
+
+function closestPointOnSegment2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): [number, number] {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const len2 = abx * abx + aby * aby;
+  if (len2 <= 1e-12) return [ax, ay];
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / len2));
+  return [ax + abx * t, ay + aby * t];
+}
+
+/**
+ * Exact 2D OBB-vs-OBB clearance & Minimum Translation Vector (SAT + exact Euclidean edge distance).
+ * - O(1) AABB broad-phase skip.
+ * - 4-axis Separating Axis Theorem (exact for arbitrary tilt angles like 36°/72° LED rings).
+ * - Exact polygon-to-polygon Euclidean distance when non-intersecting within `gapMm` (zero corner inflation).
+ */
+export function computeObbPairCollisionMtvMm(
+  a: ObbMm,
+  b: ObbMm,
+  gapMm: number,
+): ObbPairCollisionMtv {
+  const ab = obbAabbMm(a);
+  const bb = obbAabbMm(b);
+  if (
+    ab.maxX + gapMm <= bb.minX + 1e-6 ||
+    bb.maxX + gapMm <= ab.minX + 1e-6 ||
+    ab.maxY + gapMm <= bb.minY + 1e-6 ||
+    bb.maxY + gapMm <= ab.minY + 1e-6
+  ) {
+    return { colliding: false, intersecting: false, distanceMm: gapMm, mtvXMm: 0, mtvYMm: 0, approxOverlapAreaMm2: 0 };
+  }
+
+  const radA = (a.angleDeg * Math.PI) / 180;
+  const cA = Math.cos(radA);
+  const sA = Math.sin(radA);
+  const radB = (b.angleDeg * Math.PI) / 180;
+  const cB = Math.cos(radB);
+  const sB = Math.sin(radB);
+
+  const dx = a.cx - b.cx;
+  const dy = a.cy - b.cy;
+
+  const axes: Array<[number, number]> = [
+    [cA, sA],
+    [-sA, cA],
+    [cB, sB],
+    [-sB, cB],
+  ];
+
+  let maxSep = -Infinity;
+  let bestAxisX = 1;
+  let bestAxisY = 0;
+
+  for (const [ax, ay] of axes) {
+    const centerDist = Math.abs(dx * ax + dy * ay);
+    const projA =
+      a.halfW * Math.abs(cA * ax + sA * ay) + a.halfH * Math.abs(-sA * ax + cA * ay);
+    const projB =
+      b.halfW * Math.abs(cB * ax + sB * ay) + b.halfH * Math.abs(-sB * ax + cB * ay);
+    const sep = centerDist - (projA + projB);
+    if (sep >= gapMm - 1e-6) {
+      return { colliding: false, intersecting: false, distanceMm: sep, mtvXMm: 0, mtvYMm: 0, approxOverlapAreaMm2: 0 };
+    }
+    if (sep > maxSep) {
+      maxSep = sep;
+      const sign = dx * ax + dy * ay >= 0 ? 1 : -1;
+      bestAxisX = ax * sign;
+      bestAxisY = ay * sign;
+    }
+  }
+
+  // Case 1: Strictly intersecting (all 4 SAT axes overlap)
+  if (maxSep <= 0) {
+    const push = -maxSep + gapMm;
+    const minSpan = Math.min(a.halfW * 2, a.halfH * 2, b.halfW * 2, b.halfH * 2);
+    return {
+      colliding: true,
+      intersecting: true,
+      distanceMm: 0,
+      mtvXMm: bestAxisX * push,
+      mtvYMm: bestAxisY * push,
+      approxOverlapAreaMm2: Math.max(0.01, push * Math.max(0.1, minSpan)),
+    };
+  }
+
+  // Case 2: Separated along >= 1 axis with 0 < sep < gapMm -> exact Euclidean polygon-to-polygon distance
+  const ptsA = obbCornersMm(a);
+  const ptsB = obbCornersMm(b);
+  let bestDist2 = Infinity;
+  let pushDirX = bestAxisX;
+  let pushDirY = bestAxisY;
+
+  for (let i = 0; i < 4; i++) {
+    const [pax, pay] = ptsA[i];
+    for (let j = 0; j < 4; j++) {
+      const [b0x, b0y] = ptsB[j];
+      const [b1x, b1y] = ptsB[(j + 1) % 4];
+      const [qx, qy] = closestPointOnSegment2D(pax, pay, b0x, b0y, b1x, b1y);
+      const vx = pax - qx;
+      const vy = pay - qy;
+      const d2 = vx * vx + vy * vy;
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        if (d2 > 1e-12) {
+          const d = Math.sqrt(d2);
+          pushDirX = vx / d;
+          pushDirY = vy / d;
+        }
+      }
+    }
+  }
+  for (let j = 0; j < 4; j++) {
+    const [pbx, pby] = ptsB[j];
+    for (let i = 0; i < 4; i++) {
+      const [a0x, a0y] = ptsA[i];
+      const [a1x, a1y] = ptsA[(i + 1) % 4];
+      const [qx, qy] = closestPointOnSegment2D(pbx, pby, a0x, a0y, a1x, a1y);
+      const vx = qx - pbx;
+      const vy = qy - pby;
+      const d2 = vx * vx + vy * vy;
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        if (d2 > 1e-12) {
+          const d = Math.sqrt(d2);
+          pushDirX = vx / d;
+          pushDirY = vy / d;
+        }
+      }
+    }
+  }
+
+  const dist = Math.sqrt(bestDist2);
+  if (dist >= gapMm - 1e-5) {
+    return { colliding: false, intersecting: false, distanceMm: dist, mtvXMm: 0, mtvYMm: 0, approxOverlapAreaMm2: 0 };
+  }
+  const push = gapMm - dist;
+  const minSpan = Math.min(a.halfW * 2, a.halfH * 2, b.halfW * 2, b.halfH * 2);
+  return {
+    colliding: true,
+    intersecting: false,
+    distanceMm: dist,
+    mtvXMm: pushDirX * push,
+    mtvYMm: pushDirY * push,
+    approxOverlapAreaMm2: Math.max(0.001, push * Math.max(0.1, minSpan)),
+  };
+}
+
+/**
+ * Recover a part's unrotated local bounding box (centered in part-local frame at `part.rotation = 0`)
+ * so rotating an already-tilted component (e.g. a 36° LED from a live capture) NEVER double-inflates its box!
+ */
+function recoverLocalBoxAtPartZeroNm(part: Body, subBox: BoundsNm): BoundsNm {
+  const origRot = normalizeAngleDeg(part.rotation);
+  const rawCx = (subBox.minXNm + subBox.maxXNm) * 0.5 - part.xNm;
+  const rawCy = (subBox.minYNm + subBox.maxYNm) * 0.5 - part.yNm;
+  const bw = Math.max(10_000, subBox.maxXNm - subBox.minXNm);
+  const bh = Math.max(10_000, subBox.maxYNm - subBox.minYNm);
+
+  if (!isNonCardinalAngleDeg(origRot)) {
+    return {
+      minXNm: subBox.minXNm - part.xNm,
+      minYNm: subBox.minYNm - part.yNm,
+      maxXNm: subBox.maxXNm - part.xNm,
+      maxYNm: subBox.maxYNm - part.yNm,
+    };
+  }
+
+  // Rotate center back by -origRot into component's intrinsic 0° frame
+  const radInv = (-origRot * Math.PI) / 180;
+  const ci = Math.cos(radInv);
+  const si = Math.sin(radInv);
+  const lcx = rawCx * ci - rawCy * si;
+  const lcy = rawCx * si + rawCy * ci;
+
+  // Analytically invert AABB inflation: Bw = W|c| + H|s|, Bh = W|s| + H|c|
+  const ac = Math.abs(Math.cos((origRot * Math.PI) / 180));
+  const as = Math.abs(Math.sin((origRot * Math.PI) / 180));
+  const det = ac * ac - as * as; // cos(2*theta)
+  let w0 = bw;
+  let h0 = bh;
+  if (Math.abs(det) > 0.15) {
+    const solvedW = (bw * ac - bh * as) / det;
+    const solvedH = (bh * ac - bw * as) / det;
+    if (solvedW > 0.15 * bw && solvedH > 0.15 * bh && solvedW <= bw * 1.01 && solvedH <= bh * 1.01) {
+      w0 = solvedW;
+      h0 = solvedH;
+    }
+  } else if (subBox === part.bounds && part.pins.length >= 2) {
+    // Near 45° fallback: derive exact unrotated span from rotated pins
+    let minPx = Infinity;
+    let maxPx = -Infinity;
+    let minPy = Infinity;
+    let maxPy = -Infinity;
+    for (const p of part.pins) {
+      const dx = p.xNm - part.xNm;
+      const dy = p.yNm - part.yNm;
+      const rx = dx * ci - dy * si;
+      const ry = dx * si + dy * ci;
+      const padR = Math.min(p.bounds.maxXNm - p.bounds.minXNm, p.bounds.maxYNm - p.bounds.minYNm) * 0.5;
+      if (rx - padR < minPx) minPx = rx - padR;
+      if (rx + padR > maxPx) maxPx = rx + padR;
+      if (ry - padR < minPy) minPy = ry - padR;
+      if (ry + padR > maxPy) maxPy = ry + padR;
+    }
+    if (Number.isFinite(minPx) && maxPx > minPx && maxPy > minPy) {
+      w0 = Math.min(bw, Math.max(maxPx - minPx, bw * 0.45));
+      h0 = Math.min(bh, Math.max(maxPy - minPy, bh * 0.45));
+    }
+  }
+
+  return {
+    minXNm: Math.round(lcx - w0 * 0.5),
+    minYNm: Math.round(lcy - h0 * 0.5),
+    maxXNm: Math.round(lcx + w0 * 0.5),
+    maxYNm: Math.round(lcy + h0 * 0.5),
+  };
+}
+
+/**
+ * Exact OBB representation of an existing unmoved `Body` at its current pose on the captured scene.
+ */
+export function bodyCurrentObbMm(part: Body): ObbMm {
+  const origRot = normalizeAngleDeg(part.rotation);
+  if (!isNonCardinalAngleDeg(origRot)) {
+    return aabbToObbMm({
+      minX: part.bounds.minXNm / 1e6,
+      minY: part.bounds.minYNm / 1e6,
+      maxX: part.bounds.maxXNm / 1e6,
+      maxY: part.bounds.maxYNm / 1e6,
+    });
+  }
+  const local0 = recoverLocalBoxAtPartZeroNm(part, part.bounds);
+  const cxLocal = (local0.minXNm + local0.maxXNm) * 0.5;
+  const cyLocal = (local0.minYNm + local0.maxYNm) * 0.5;
+  const rad = (origRot * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return {
+    cx: (part.xNm + cxLocal * c - cyLocal * s) / 1e6,
+    cy: (part.yNm + cxLocal * s + cyLocal * c) / 1e6,
+    halfW: Math.max(0.05, ((local0.maxXNm - local0.minXNm) * 0.5) / 1e6),
+    halfH: Math.max(0.05, ((local0.maxYNm - local0.minYNm) * 0.5) / 1e6),
+    angleDeg: origRot,
+  };
+}
+
+/**
+ * Compute exact transformed sub-box OBB (for rotated pads, holes, or component body)
+ * using the exact non-commutative flip+rotation rule of EasyEDA Pro!
+ */
+export function transformPartSubObbMm(
+  part: Body,
+  subBox: BoundsNm,
+  targetXMm: number,
+  targetYMm: number,
+  targetRotationDeg?: number,
+  targetLayer?: 1 | 2,
+): ObbMm {
+  const nextLayer = targetLayer ?? (part.layer === 2 ? 2 : 1);
+  const flipped = nextLayer !== part.layer;
+  const origRot = normalizeAngleDeg(part.rotation);
+  const nextRot = targetRotationDeg !== undefined ? normalizeAngleDeg(targetRotationDeg) : origRot;
+
+  const wasNonCardinal = isNonCardinalAngleDeg(origRot);
+  let localBox = wasNonCardinal
+    ? recoverLocalBoxAtPartZeroNm(part, subBox)
+    : {
+        minXNm: subBox.minXNm - part.xNm,
+        minYNm: subBox.minYNm - part.yNm,
+        maxXNm: subBox.maxXNm - part.xNm,
+        maxYNm: subBox.maxYNm - part.yNm,
+      };
+  if (flipped) {
+    localBox = {
+      minXNm: -localBox.maxXNm,
+      minYNm: localBox.minYNm,
+      maxXNm: -localBox.minXNm,
+      maxYNm: localBox.maxYNm,
+    };
+  }
+
+  const effRot = wasNonCardinal
+    ? nextRot
+    : flipped
+      ? (((nextRot + origRot) % 360) + 360) % 360
+      : (((nextRot - origRot) % 360) + 360) % 360;
+
+  const lcx = ((localBox.minXNm + localBox.maxXNm) * 0.5) / 1e6;
+  const lcy = ((localBox.minYNm + localBox.maxYNm) * 0.5) / 1e6;
+  const halfW0 = Math.max(0.01, ((localBox.maxXNm - localBox.minXNm) * 0.5) / 1e6);
+  const halfH0 = Math.max(0.01, ((localBox.maxYNm - localBox.minYNm) * 0.5) / 1e6);
+
+  const rad = (effRot * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const cx = targetXMm + lcx * cos - lcy * sin;
+  const cy = targetYMm + lcx * sin + lcy * cos;
+
+  if (Math.abs(effRot) < 0.05 || Math.abs(effRot - 360) < 0.05 || Math.abs(effRot - 180) < 0.05) {
+    return { cx, cy, halfW: halfW0, halfH: halfH0, angleDeg: 0 };
+  }
+  if (Math.abs(effRot - 90) < 0.05 || Math.abs(effRot - 270) < 0.05) {
+    return { cx, cy, halfW: halfH0, halfH: halfW0, angleDeg: 0 };
+  }
+  return { cx, cy, halfW: halfW0, halfH: halfH0, angleDeg: normalizeAngleDeg(effRot) };
+}
+
+export function computeMovedPartBoundsNm(
+  part: Body,
+  targetXMm: number,
+  targetYMm: number,
+  targetRotationDeg?: number,
+  targetLayer?: 1 | 2,
+): { bounds: BoundsNm; obb: ObbMm; rotationDeg: number; layer: number; flipped: boolean } {
+  const nextXNm = Math.round(targetXMm * 1e6);
+  const nextYNm = Math.round(targetYMm * 1e6);
+  const nextLayer = targetLayer ?? (part.layer === 2 ? 2 : 1);
+  const flipped = nextLayer !== part.layer;
+  const origRot = normalizeAngleDeg(part.rotation);
+  const nextRot = targetRotationDeg !== undefined ? normalizeAngleDeg(targetRotationDeg) : origRot;
+  const obb = transformPartSubObbMm(part, part.bounds, targetXMm, targetYMm, nextRot, nextLayer);
+  // Exact non-commutative composition:
+  // Unflipped: R(nextRot - origRot) * R(origRot) * F = R(nextRot) * F
+  // Flipped across X: R(nextRot) * M_x * R(-origRot) * (R(origRot) * F) = R(nextRot + origRot) * M_x * localBox
+  const effRot = flipped
+    ? (((nextRot + origRot) % 360) + 360) % 360
+    : (((nextRot - origRot) % 360) + 360) % 360;
+
+  if (!isNonCardinalAngleDeg(origRot) && (effRot === 0 || effRot === 90 || effRot === 180 || effRot === 270)) {
+    let localBox: BoundsNm = {
+      minXNm: part.bounds.minXNm - part.xNm,
+      minYNm: part.bounds.minYNm - part.yNm,
+      maxXNm: part.bounds.maxXNm - part.xNm,
+      maxYNm: part.bounds.maxYNm - part.yNm,
+    };
+    if (flipped) {
+      localBox = {
+        minXNm: -localBox.maxXNm,
+        minYNm: localBox.minYNm,
+        maxXNm: -localBox.minXNm,
+        maxYNm: localBox.maxYNm,
+      };
+    }
+    const worldBefore: BoundsNm = {
+      minXNm: part.xNm + localBox.minXNm,
+      minYNm: part.yNm + localBox.minYNm,
+      maxXNm: part.xNm + localBox.maxXNm,
+      maxYNm: part.yNm + localBox.maxYNm,
+    };
+    const bounds = moveBox(
+      worldBefore,
+      { xNm: part.xNm, yNm: part.yNm },
+      {
+        dxNm: nextXNm - part.xNm,
+        dyNm: nextYNm - part.yNm,
+        ...(effRot !== 0 ? { turn: effRot as 90 | 180 | 270 } : {}),
+      },
+    );
+    return { bounds, obb, rotationDeg: nextRot, layer: nextLayer, flipped };
+  }
+
+  // Tight AABB derived from exact OBB corners (never double-inflates previously tilted parts!)
+  const aabb = obbAabbMm(obb);
+  return {
+    bounds: {
+      minXNm: Math.round(aabb.minX * 1e6),
+      minYNm: Math.round(aabb.minY * 1e6),
+      maxXNm: Math.round(aabb.maxX * 1e6),
+      maxYNm: Math.round(aabb.maxY * 1e6),
+    },
+    obb,
+    rotationDeg: nextRot,
+    layer: nextLayer,
+    flipped,
+  };
+}
+
+/**
+ * Transform an arbitrary child sub-box (e.g. pad `bounds` or footprint drill `hole.bounds`)
+ * using the exact same non-commutative flip+rotation rule as `computeMovedPartBoundsNm`.
+ */
+export function transformPartSubBoxNm(
+  part: Body,
+  subBox: BoundsNm,
+  targetXMm: number,
+  targetYMm: number,
+  targetRotationDeg?: number,
+  targetLayer?: 1 | 2,
+): BoundsNm {
+  const nextXNm = Math.round(targetXMm * 1e6);
+  const nextYNm = Math.round(targetYMm * 1e6);
+  const nextLayer = targetLayer ?? (part.layer === 2 ? 2 : 1);
+  const flipped = nextLayer !== part.layer;
+  const origRot = normalizeAngleDeg(part.rotation);
+  const nextRot = targetRotationDeg !== undefined ? normalizeAngleDeg(targetRotationDeg) : origRot;
+  const effRot = flipped
+    ? (((nextRot + origRot) % 360) + 360) % 360
+    : (((nextRot - origRot) % 360) + 360) % 360;
+
+  let localBox: BoundsNm = {
+    minXNm: subBox.minXNm - part.xNm,
+    minYNm: subBox.minYNm - part.yNm,
+    maxXNm: subBox.maxXNm - part.xNm,
+    maxYNm: subBox.maxYNm - part.yNm,
+  };
+  if (flipped) {
+    localBox = {
+      minXNm: -localBox.maxXNm,
+      minYNm: localBox.minYNm,
+      maxXNm: -localBox.minXNm,
+      maxYNm: localBox.maxYNm,
+    };
+  }
+  if (effRot === 0 || effRot === 90 || effRot === 180 || effRot === 270) {
+    const worldBefore: BoundsNm = {
+      minXNm: part.xNm + localBox.minXNm,
+      minYNm: part.yNm + localBox.minYNm,
+      maxXNm: part.xNm + localBox.maxXNm,
+      maxYNm: part.yNm + localBox.maxYNm,
+    };
+    return moveBox(
+      worldBefore,
+      { xNm: part.xNm, yNm: part.yNm },
+      {
+        dxNm: nextXNm - part.xNm,
+        dyNm: nextYNm - part.yNm,
+        ...(effRot !== 0 ? { turn: effRot as 90 | 180 | 270 } : {}),
+      },
+    );
+  }
+  const rad = (effRot * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const corners: Array<[number, number]> = [
+    [localBox.minXNm, localBox.minYNm],
+    [localBox.maxXNm, localBox.minYNm],
+    [localBox.maxXNm, localBox.maxYNm],
+    [localBox.minXNm, localBox.maxYNm],
+  ];
+  let minXNm = Infinity;
+  let minYNm = Infinity;
+  let maxXNm = -Infinity;
+  let maxYNm = -Infinity;
+  for (const [lx, ly] of corners) {
+    const rx = nextXNm + Math.round(lx * cos - ly * sin);
+    const ry = nextYNm + Math.round(lx * sin + ly * cos);
+    if (rx < minXNm) minXNm = rx;
+    if (ry < minYNm) minYNm = ry;
+    if (rx > maxXNm) maxXNm = rx;
+    if (ry > maxYNm) maxYNm = ry;
+  }
+  return { minXNm, minYNm, maxXNm, maxYNm };
+}
+
+function layersCollide(layerA: number, layerB: number, hasThruA: boolean, hasThruB: boolean): boolean {
+  if (hasThruA || hasThruB) return true;
+  if (layerA === 3 || layerB === 3) return true;
+  return layerA === layerB;
+}
+
+function hasThroughHolePin(part: Body): boolean {
+  return part.pins.some((p) => p.layer === 12 || p.layer === 3 || (p.layer !== 1 && p.layer !== 2));
+}
+
+export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult['summary'] {
+  const moveParts = Array.isArray(patch.moveParts) ? patch.moveParts.length : 0;
+  const addTrackSegments = Array.isArray(patch.addTracks)
+    ? patch.addTracks.reduce(
+        (acc, t) => acc + (Array.isArray(t?.pointsMm) && t.pointsMm.length >= 2 ? t.pointsMm.length - 1 : 0),
+        0,
+      )
+    : 0;
+  const deleteTracks = Array.isArray(patch.deleteTrackIds) ? patch.deleteTrackIds.length : 0;
+  const addVias = Array.isArray(patch.addVias) ? patch.addVias.length : 0;
+  const deleteVias = Array.isArray(patch.deleteViaIds) ? patch.deleteViaIds.length : 0;
+  const addPours = Array.isArray(patch.addPours) ? patch.addPours.length : 0;
+  const deletePours = Array.isArray(patch.deletePourIds) ? patch.deletePourIds.length : 0;
+  const addFills = Array.isArray(patch.addFills) ? patch.addFills.length : 0;
+  const deleteFills = Array.isArray(patch.deleteFillIds) ? patch.deleteFillIds.length : 0;
+  const moveDesignators = Array.isArray(patch.moveDesignators) ? patch.moveDesignators.length : 0;
+  const rebuildCopper = patch.rebuildCopper === true;
+  const totalOps =
+    moveParts +
+    addTrackSegments +
+    deleteTracks +
+    addVias +
+    deleteVias +
+    addPours +
+    deletePours +
+    addFills +
+    deleteFills +
+    moveDesignators +
+    (rebuildCopper ? 1 : 0);
+  return {
+    moveParts,
+    addTrackSegments,
+    deleteTracks,
+    addVias,
+    deleteVias,
+    addPours,
+    deletePours,
+    addFills,
+    deleteFills,
+    moveDesignators,
+    rebuildCopper,
+    totalOps,
+  };
+}
+
+/**
+ * Validate a `PcbPatch` strictly offline against a captured `Scene`:
+ * 1. Zero mutation of `PrimitiveLock === true` or `lockedRefs`.
+ * 2. Finite numeric parameters, valid copper layers, bounded op counts.
+ * 3. Exact board-polygon / hole containment and pairwise component clearance checks.
+ * 4. Emits an exact `inversePatch` for rollback snapshots.
+ */
+export function validatePcbPatchOffline(
+  scene: Scene,
+  patch: PcbPatch,
+  opts: PcbPatchValidationOptions = {},
+): PcbPatchValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const summary = countPatchOperations(patch);
+  const maxOps = Math.max(1, Number.isFinite(opts.maxOps) ? opts.maxOps! : 4000);
+  const gapNm = Math.max(0, Math.round((Number.isFinite(opts.minClearanceMm) ? opts.minClearanceMm! : 0.2) * 1e6));
+  const edgeNm = Math.max(0, Math.round((Number.isFinite(opts.edgeClearanceMm) ? opts.edgeClearanceMm! : EDGE / 1e6) * 1e6));
+  const enforceBoard = opts.enforceBoardContainment !== false;
+  const skipCollision = opts.skipCollisionCheck === true && patch.source === 'undo';
+
+  if (summary.totalOps === 0) {
+    errors.push('PcbPatch 为空：未包含任何有效写操作');
+  }
+  if (summary.totalOps > maxOps) {
+    errors.push(`PcbPatch 操作总数 ${summary.totalOps} 超出上限 ${maxOps}`);
+  }
+
+  const lockedSet = new Set<string>();
+  if (opts.lockedRefs) {
+    for (const r of opts.lockedRefs) {
+      const k = normalizeRefKey(r);
+      if (k) lockedSet.add(k);
+    }
+  }
+  const partByRef = new Map<string, Body>();
+  const partById = new Map<string, Body>();
+  for (const p of scene.parts) {
+    partByRef.set(normalizeRefKey(p.ref), p);
+    partById.set(p.id, p);
+  }
+
+  const inverseMoves: PcbPartMoveOp[] = [];
+  const seenMoveIds = new Set<string>();
+  const movedState = new Map<
+    string,
+    { part: Body; op: PcbPartMoveOp; bounds: BoundsNm; obb: ObbMm; layer: number; thru: boolean }
+  >();
+  const transformedBoundsByRef: Record<string, BoundsNm> = {};
+
+  for (const op of patch.moveParts ?? []) {
+    if (!op || typeof op !== 'object') {
+      errors.push('moveParts 包含非法空元素');
+      continue;
+    }
+    const key = normalizeRefKey(op.ref);
+    const part = (op.id ? partById.get(op.id) : undefined) ?? partByRef.get(key);
+    if (!part) {
+      errors.push(`moveParts 目标器件不存在：${op.ref}`);
+      continue;
+    }
+    if (seenMoveIds.has(part.id)) {
+      errors.push(`moveParts 重复移动同一器件：${part.ref}`);
+      continue;
+    }
+    seenMoveIds.add(part.id);
+    if (part.fixed || lockedSet.has(normalizeRefKey(part.ref))) {
+      const reasonTag = lockedSet.has(normalizeRefKey(part.ref))
+        ? 'pcb-constraints.yaml locked_refs'
+        : part.fixedReason === 'group_or_reuse'
+          ? '嘉立创编组/复用块成员'
+          : part.fixedReason === 'child_lock'
+            ? '封装子图元 PrimitiveLock'
+            : 'PrimitiveLock';
+      errors.push(`硬安全阀拦截：禁止移动已锁定器件 ${part.ref}（来源：${reasonTag}）`);
+      continue;
+    }
+    if (!Number.isFinite(op.xMm) || !Number.isFinite(op.yMm)) {
+      errors.push(`器件 ${part.ref} 目标坐标非有限数`);
+      continue;
+    }
+    if (op.rotationDeg !== undefined && !Number.isFinite(op.rotationDeg)) {
+      errors.push(`器件 ${part.ref} 旋转角非有限数`);
+      continue;
+    }
+    if (op.layer !== undefined && op.layer !== 1 && op.layer !== 2) {
+      errors.push(`器件 ${part.ref} 目标层别必须为 1 (Top) 或 2 (Bottom)`);
+      continue;
+    }
+
+    const moved = computeMovedPartBoundsNm(part, op.xMm, op.yMm, op.rotationDeg, op.layer);
+    movedState.set(part.id, {
+      part,
+      op,
+      bounds: moved.bounds,
+      obb: moved.obb,
+      layer: moved.layer,
+      thru: hasThroughHolePin(part),
+    });
+    transformedBoundsByRef[part.ref] = moved.bounds;
+
+    inverseMoves.push({
+      ref: part.ref,
+      id: part.id,
+      xMm: Math.round((part.xNm / 1e6) * 10000) / 10000,
+      yMm: Math.round((part.yNm / 1e6) * 10000) / 10000,
+      rotationDeg: normalizeAngleDeg(part.rotation),
+      layer: part.layer === 2 ? 2 : 1,
+    });
+  }
+
+  // Board containment & pairwise clearance on all moved parts
+  const usableBoard = expand(scene.board, -edgeNm);
+  const usePoly =
+    Array.isArray(scene.boardPolygon) &&
+    scene.boardPolygon.length >= 3 &&
+    (scene.boardOutlineKind !== 'rect' || (scene.boardHoles?.length ?? 0) > 0);
+  const movedList = [...movedState.values()];
+
+  const gapMm = gapNm / 1e6;
+  const otherObbCache = new Map<string, ObbMm>();
+  const getOtherObb = (part: Body): ObbMm => {
+    let obb = otherObbCache.get(part.id);
+    if (!obb) {
+      obb = bodyCurrentObbMm(part);
+      otherObbCache.set(part.id, obb);
+    }
+    return obb;
+  };
+
+  for (const item of movedList) {
+    if (enforceBoard) {
+      const inRect = contains(usableBoard, item.bounds);
+      const inPoly = !usePoly
+        ? true
+        : isNonCardinalAngleDeg(item.obb.angleDeg)
+          ? convexPolyInsideBoardPolygonNm(obbCornersNm(item.obb, edgeNm), scene.boardPolygon!, scene.boardHoles ?? [])
+          : boxInsideBoardPolygonNm(item.bounds, scene.boardPolygon!, scene.boardHoles ?? [], edgeNm);
+      if (!inRect || !inPoly) {
+        errors.push(
+          `器件 ${item.part.ref} 越出板框安全边界（需留板边 ${Math.round(edgeNm / 1000) / 1000} mm）或侵入挖槽`,
+        );
+      }
+    }
+
+    if (skipCollision || item.part.addIntoBom === false) continue;
+    // Check against unmoved parts on colliding layers (exact OBB clearance for tilted parts!)
+    for (const other of scene.parts) {
+      if (movedState.has(other.id)) continue;
+      if (other.addIntoBom === false) continue;
+      if (!layersCollide(item.layer, other.layer, item.thru, hasThroughHolePin(other))) continue;
+      if (!clear(item.bounds, other.bounds, gapNm)) {
+        const useObb = isNonCardinalAngleDeg(item.obb.angleDeg) || isNonCardinalAngleDeg(other.rotation);
+        if (!useObb || computeObbPairCollisionMtvMm(item.obb, getOtherObb(other), gapMm).colliding) {
+          errors.push(`器件 ${item.part.ref} 与未移动器件 ${other.ref} 发生碰撞或间距不足`);
+        }
+      }
+    }
+  }
+
+  // Pairwise check among moved parts (exact OBB clearance for tilted parts!)
+  if (!skipCollision) {
+    for (let i = 0; i < movedList.length; i++) {
+      const a = movedList[i];
+      if (a.part.addIntoBom === false) continue;
+      for (let j = i + 1; j < movedList.length; j++) {
+        const b = movedList[j];
+        if (b.part.addIntoBom === false) continue;
+        if (!layersCollide(a.layer, b.layer, a.thru, b.thru)) continue;
+        if (!clear(a.bounds, b.bounds, gapNm)) {
+          const useObb = isNonCardinalAngleDeg(a.obb.angleDeg) || isNonCardinalAngleDeg(b.obb.angleDeg);
+          if (!useObb || computeObbPairCollisionMtvMm(a.obb, b.obb, gapMm).colliding) {
+            errors.push(`器件 ${a.part.ref} 与 ${b.part.ref} 碰撞或间距小于 ${(gapNm / 1e6).toFixed(2)} mm`);
+          }
+        }
+      }
+    }
+  }
+
+  // Validate tracks
+  for (let idx = 0; idx < (patch.addTracks ?? []).length; idx++) {
+    const tr = patch.addTracks![idx];
+    if (!tr || typeof tr.net !== 'string' || !tr.net.trim()) {
+      errors.push(`addTracks[${idx}] 缺少有效网络名 net`);
+      continue;
+    }
+    if (!isValidCopperLayer(tr.layer)) {
+      errors.push(`addTracks[${idx}] (${tr.net}) 非法铜层 ${tr.layer}`);
+    }
+    if (!Number.isFinite(tr.widthMm) || tr.widthMm < 0.08 || tr.widthMm > 20) {
+      errors.push(`addTracks[${idx}] (${tr.net}) 线宽 ${tr.widthMm} mm 超出合法范围 [0.08, 20]`);
+    }
+    if (!Array.isArray(tr.pointsMm) || tr.pointsMm.length < 2) {
+      errors.push(`addTracks[${idx}] (${tr.net}) 至少需要 2 个路径点`);
+      continue;
+    }
+    for (const pt of tr.pointsMm) {
+      if (!Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+        errors.push(`addTracks[${idx}] (${tr.net}) 存在非法坐标点`);
+        break;
+      }
+    }
+  }
+
+  // Validate vias (including strict Via-in-Pad ban unless explicitly enabled)
+  const validVias = (patch.addVias ?? []).filter(
+    (v) =>
+      v &&
+      typeof v.net === 'string' &&
+      v.net.trim() &&
+      Number.isFinite(v.xMm) &&
+      Number.isFinite(v.yMm) &&
+      Number.isFinite(v.holeMm) &&
+      Number.isFinite(v.diameterMm),
+  );
+  const padCheckList: Array<{ ref: string; pin: string; obb: ObbMm }> = [];
+  if (validVias.length > 0 && opts.allowViaInPad !== true) {
+    for (const part of scene.parts) {
+      if (part.addIntoBom === false) continue;
+      const moved = movedState.get(part.id);
+      for (const pin of part.pins) {
+        const obb = moved
+          ? transformPartSubObbMm(
+              part,
+              pin.bounds,
+              moved.op.xMm,
+              moved.op.yMm,
+              moved.op.rotationDeg,
+              moved.op.layer,
+            )
+          : aabbToObbMm({
+              minX: pin.bounds.minXNm / 1e6,
+              minY: pin.bounds.minYNm / 1e6,
+              maxX: pin.bounds.maxXNm / 1e6,
+              maxY: pin.bounds.maxYNm / 1e6,
+            });
+        padCheckList.push({ ref: part.ref, pin: pin.number, obb });
+      }
+    }
+  }
+  const pointToObbDistMm = (px: number, py: number, obb: ObbMm): number => {
+    const rad = (-obb.angleDeg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const dx = px - obb.cx;
+    const dy = py - obb.cy;
+    const lx = dx * c - dy * s;
+    const ly = dx * s + dy * c;
+    const ex = Math.max(0, Math.abs(lx) - obb.halfW);
+    const ey = Math.max(0, Math.abs(ly) - obb.halfH);
+    return Math.hypot(ex, ey);
+  };
+  for (let idx = 0; idx < (patch.addVias ?? []).length; idx++) {
+    const v = patch.addVias![idx];
+    if (!v || typeof v.net !== 'string' || !v.net.trim()) {
+      errors.push(`addVias[${idx}] 缺少有效网络名 net`);
+      continue;
+    }
+    if (!Number.isFinite(v.xMm) || !Number.isFinite(v.yMm)) {
+      errors.push(`addVias[${idx}] (${v.net}) 坐标非有限数`);
+      continue;
+    }
+    if (!Number.isFinite(v.holeMm) || !Number.isFinite(v.diameterMm) || v.holeMm < 0.1 || v.diameterMm <= v.holeMm || v.diameterMm > 4.0) {
+      errors.push(`addVias[${idx}] (${v.net}) 孔径/外径规格非法 (${v.holeMm}/${v.diameterMm} mm)`);
+      continue;
+    }
+    if (opts.allowViaInPad !== true && padCheckList.length > 0) {
+      const viaClearMm = Math.max(v.holeMm * 0.5, v.diameterMm * 0.5 - 0.02);
+      for (const pad of padCheckList) {
+        if (pointToObbDistMm(v.xMm, v.yMm, pad.obb) < viaClearMm) {
+          errors.push(
+            `禁止盘中孔（Via-in-Pad）：addVias[${idx}] (${v.net} @ ${v.xMm.toFixed(2)},${v.yMm.toFixed(2)}) 与器件 ${pad.ref} 焊盘 ${pad.pin} 重叠`,
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  // Validate pours & fills
+  for (let idx = 0; idx < (patch.addPours ?? []).length; idx++) {
+    const p = patch.addPours![idx];
+    if (!p || typeof p !== 'object') {
+      errors.push(`addPours[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (typeof p.net !== 'string' || !p.net.trim()) {
+      errors.push(`addPours[${idx}] 缺少有效铺铜网络 net`);
+    }
+    if (!isValidCopperLayer(p.layer)) {
+      errors.push(`addPours[${idx}] 非法铜层 ${p.layer}`);
+    }
+    if (!Array.isArray(p.polygonMm) || p.polygonMm.length < 3) {
+      errors.push(`addPours[${idx}] 铺铜多边形至少需要 3 个顶点`);
+    } else if (p.polygonMm.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]))) {
+      errors.push(`addPours[${idx}] 铺铜多边形包含非法坐标`);
+    }
+  }
+  for (let idx = 0; idx < (patch.addFills ?? []).length; idx++) {
+    const f = patch.addFills![idx];
+    if (!f || typeof f !== 'object') {
+      errors.push(`addFills[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (!isValidCopperLayer(f.layer)) {
+      errors.push(`addFills[${idx}] 非法铜层 ${f.layer}`);
+    }
+    if (!Array.isArray(f.polygonMm) || f.polygonMm.length < 3) {
+      errors.push(`addFills[${idx}] 静态填充区域至少需要 3 个顶点`);
+    } else if (f.polygonMm.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]))) {
+      errors.push(`addFills[${idx}] 静态填充多边形包含非法坐标`);
+    }
+  }
+
+  // Validate designator moves: hard-reject moving designator of any locked part!
+  for (const dm of patch.moveDesignators ?? []) {
+    if (!dm || typeof dm !== 'object' || typeof dm.ref !== 'string' || !dm.ref.trim() || !Number.isFinite(dm.xMm) || !Number.isFinite(dm.yMm)) {
+      errors.push(`moveDesignators 参数非法：${dm?.ref ?? '?'}`);
+      continue;
+    }
+    if (dm.rotationDeg !== undefined && !Number.isFinite(dm.rotationDeg)) {
+      errors.push(`moveDesignators 旋转角非法：${dm.ref}`);
+      continue;
+    }
+    const key = normalizeRefKey(dm.ref);
+    const part = partByRef.get(key);
+    if (part && (part.fixed || lockedSet.has(key))) {
+      errors.push(`硬安全阀拦截：禁止移动已锁定器件 ${part.ref} 的位号丝印`);
+    } else if (!part) {
+      warnings.push(`moveDesignators 目标位号 ${dm.ref} 未在当前快照器件表中找到`);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors: errors.slice(0, 40),
+    warnings,
+    summary,
+    inversePatch: {
+      label: `undo:${patch.label ?? 'patch'}`,
+      source: 'undo',
+      ...(inverseMoves.length ? { moveParts: inverseMoves } : {}),
+      ...(patch.rebuildCopper || (patch.addPours?.length ?? 0) > 0 ? { rebuildCopper: true } : {}),
+    },
+    transformedBoundsByRef,
+  };
+}
+
+/**
+ * Convert mm coordinate to EasyEDA Pro native mil (exact rounding to 0.001 mil).
+ */
+export function mmToEasyEdaMil(mm: number): number {
+  return Math.round(((mm * 1e6) / NM) * 1000) / 1000;
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Problem-Fingerprint 3-Strike Circuit Breaker (replaces heavy G5)
+// ---------------------------------------------------------------------------
+
+export interface CircuitBreakerEntry {
+  fingerprint: string;
+  category: string;
+  attempts: number;
+  stagnantStrikes: number;
+  bestMetric: number;
+  lastMetric: number;
+  maxStrikes: number;
+  tripped: boolean;
+  lastSummary?: string;
+  updatedAt: number;
+}
+
+export function computeProblemFingerprint(input: {
+  stage: string;
+  category: string;
+  refs?: readonly string[];
+  nets?: readonly string[];
+}): string {
+  const normRefs = [...new Set((input.refs ?? []).map(normalizeRefKey).filter(Boolean))].sort();
+  const normNets = [...new Set((input.nets ?? []).map((n) => String(n ?? '').trim().toUpperCase()).filter(Boolean))].sort();
+  const payload = JSON.stringify({
+    s: input.stage.trim().toLowerCase(),
+    c: input.category.trim().toLowerCase(),
+    r: normRefs,
+    n: normNets,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+/**
+ * Tracks consecutive non-improving fix attempts per `(workspace, problemFingerprint)`.
+ * Default limit: 3 stagnant strikes -> trips and signals the agent to stop looping and ask the user.
+ */
+export class ProblemCircuitBreaker {
+  private readonly entries = new Map<string, CircuitBreakerEntry>();
+
+  recordAttempt(args: {
+    workspaceKey: string;
+    stage: string;
+    category: string;
+    refs?: readonly string[];
+    nets?: readonly string[];
+    /** Lower is better (e.g. DRC error count, collision count, unrouted count). */
+    metric: number;
+    summary?: string;
+    maxStrikes?: number;
+  }): CircuitBreakerEntry {
+    const fingerprint = computeProblemFingerprint(args);
+    const key = `${args.workspaceKey}::${fingerprint}`;
+    const maxStrikes = Math.max(1, args.maxStrikes ?? 3);
+    const prev = this.entries.get(key);
+    const metric = Number.isFinite(args.metric) ? args.metric : Number.MAX_SAFE_INTEGER;
+
+    if (!prev) {
+      const next: CircuitBreakerEntry = {
+        fingerprint,
+        category: args.category,
+        attempts: 1,
+        stagnantStrikes: metric <= 0 ? 0 : 1,
+        bestMetric: metric,
+        lastMetric: metric,
+        maxStrikes,
+        tripped: false,
+        lastSummary: args.summary,
+        updatedAt: Date.now(),
+      };
+      this.entries.set(key, next);
+      return next;
+    }
+
+    const improved = metric < prev.bestMetric;
+    const bestMetric = improved ? metric : prev.bestMetric;
+    const stagnantStrikes = metric <= 0 ? 0 : improved ? 0 : prev.stagnantStrikes + 1;
+    const tripped = stagnantStrikes >= maxStrikes;
+    const next: CircuitBreakerEntry = {
+      ...prev,
+      attempts: prev.attempts + 1,
+      stagnantStrikes,
+      bestMetric,
+      lastMetric: metric,
+      maxStrikes,
+      tripped,
+      lastSummary: args.summary ?? prev.lastSummary,
+      updatedAt: Date.now(),
+    };
+    this.entries.set(key, next);
+    return next;
+  }
+
+  getStatus(workspaceKey: string): CircuitBreakerEntry[] {
+    const prefix = `${workspaceKey}::`;
+    const out: CircuitBreakerEntry[] = [];
+    for (const [k, v] of this.entries) {
+      if (k.startsWith(prefix)) out.push(v);
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  reset(workspaceKey: string, fingerprint?: string): void {
+    if (fingerprint) {
+      this.entries.delete(`${workspaceKey}::${fingerprint}`);
+      return;
+    }
+    const prefix = `${workspaceKey}::`;
+    for (const k of [...this.entries.keys()]) {
+      if (k.startsWith(prefix)) this.entries.delete(k);
+    }
+  }
+}

@@ -13,7 +13,7 @@ import {
   type PcbPriority,
   type PcbSignalClass,
 } from '@eda-pi/protocol';
-import { classifyNetHeuristic, readPcbConstraints, savePcbConstraints } from './briefStore.js';
+import { classifyNetHeuristic, readPcbConstraints, readPcbConstraintsStrict, savePcbConstraints } from './briefStore.js';
 import type { previewCopper } from './copperPreview.js';
 import type { drawing } from './layoutService.js';
 import type { Edit } from './placementEdit.js';
@@ -62,6 +62,7 @@ export interface ReviewMetricsDiff {
 const HIGH_PRIORITY_CLASSES = new Set<PcbSignalClass>([
   'clock',
   'diff_pair',
+  'rf',
   'high_speed',
   'analog_sensitive',
 ]);
@@ -431,6 +432,7 @@ export interface PcbConstraintsPatch {
   protected_exits?: PcbConstraints['protected_exits'];
   priority_targets?: PcbConstraints['priority_targets'];
   pin_name_overrides?: PcbConstraints['pin_name_overrides'];
+  net_rules?: PcbConstraints['net_rules'];
 }
 
 export interface PcbConstraintsRemoval {
@@ -439,25 +441,74 @@ export interface PcbConstraintsRemoval {
   protected_exits?: Array<{ ref: string; pin: string; net: string }>;
   priority_targets?: string[];
   pin_name_overrides?: Array<{ ref: string; pin: string }>;
+  net_rules?: string[];
 }
 
 export function upsertPcbConstraints(
   workspaceDir: string,
   patch: PcbConstraintsPatch,
 ): { path: string; constraints: PcbConstraints } {
-  const base = readPcbConstraints(workspaceDir) ?? PcbConstraintsSchema.parse({});
+  // Use strict reader so a malformed existing pcb-constraints.yaml NEVER gets silently wiped to `{}`!
+  const base = readPcbConstraintsStrict(workspaceDir) ?? PcbConstraintsSchema.parse({});
 
   const lockedMap = new Map(base.locked_refs.map((x) => [x.ref.toUpperCase(), x]));
   for (const item of patch.locked_refs ?? []) {
     lockedMap.set(item.ref.toUpperCase(), item);
   }
 
-  const asmMap = new Map(base.assembly_clearances.map((x) => [x.ref.toUpperCase(), x]));
-  for (const item of patch.assembly_clearances ?? []) {
-    if (item.edges_mm.every((v) => v === 0)) {
-      asmMap.delete(item.ref.toUpperCase());
+  const asmMap = new Map<string, PcbConstraints['assembly_clearances'][number]>();
+  for (const existing of base.assembly_clearances) {
+    const key = existing.ref.toUpperCase();
+    const prev = asmMap.get(key);
+    if (!prev) {
+      asmMap.set(key, existing);
     } else {
-      asmMap.set(item.ref.toUpperCase(), item);
+      const mergedEdges: [number, number, number, number] = [
+        Math.max(prev.edges_mm[0], existing.edges_mm[0]),
+        Math.max(prev.edges_mm[1], existing.edges_mm[1]),
+        Math.max(prev.edges_mm[2], existing.edges_mm[2]),
+        Math.max(prev.edges_mm[3], existing.edges_mm[3]),
+      ];
+      const reasons = [prev.reason, existing.reason].filter((r): r is string => Boolean(r?.trim()));
+      const uniqReasons = [...new Set(reasons)];
+      asmMap.set(key, {
+        ref: prev.ref,
+        edges_mm: mergedEdges,
+        source: prev.source === 'human' || existing.source === 'human' ? 'human' : existing.source,
+        ...(uniqReasons.length ? { reason: uniqReasons.join('；') } : {}),
+      });
+    }
+  }
+  // Aggregate duplicate refs within the SAME patch by element-wise max so two entries for e.g. J1
+  // ([2,2,2,2] and [0,0,0,12]) combine cleanly into [2,2,2,12] instead of dropping the first one!
+  const patchAsmMerged = new Map<string, PcbConstraints['assembly_clearances'][number]>();
+  for (const item of patch.assembly_clearances ?? []) {
+    const key = item.ref.toUpperCase();
+    const prev = patchAsmMerged.get(key);
+    if (!prev) {
+      patchAsmMerged.set(key, item);
+    } else {
+      const mergedEdges: [number, number, number, number] = [
+        Math.max(prev.edges_mm[0], item.edges_mm[0]),
+        Math.max(prev.edges_mm[1], item.edges_mm[1]),
+        Math.max(prev.edges_mm[2], item.edges_mm[2]),
+        Math.max(prev.edges_mm[3], item.edges_mm[3]),
+      ];
+      const reasons = [prev.reason, item.reason].filter((r): r is string => Boolean(r?.trim()));
+      const uniqReasons = [...new Set(reasons)];
+      patchAsmMerged.set(key, {
+        ref: item.ref,
+        edges_mm: mergedEdges,
+        source: prev.source === 'human' || item.source === 'human' ? 'human' : item.source,
+        ...(uniqReasons.length ? { reason: uniqReasons.join('；') } : {}),
+      });
+    }
+  }
+  for (const [key, item] of patchAsmMerged.entries()) {
+    if (item.edges_mm.every((v) => v === 0)) {
+      asmMap.delete(key);
+    } else {
+      asmMap.set(key, item);
     }
   }
 
@@ -480,12 +531,21 @@ export function upsertPcbConstraints(
     pinMap.set(`${item.ref.toUpperCase()}::${item.pin}`, item);
   }
 
+  const netRuleMap = new Map(
+    (base.net_rules ?? []).map((x) => [x.net.trim().toUpperCase(), x]),
+  );
+  for (const item of patch.net_rules ?? []) {
+    const key = item.net.trim().toUpperCase();
+    if (key) netRuleMap.set(key, { ...item, net: item.net.trim() });
+  }
+
   const saved = savePcbConstraints(workspaceDir, {
     locked_refs: [...lockedMap.values()],
     assembly_clearances: [...asmMap.values()],
     protected_exits: [...exitMap.values()],
     priority_targets: [...prioMap.values()],
     pin_name_overrides: [...pinMap.values()],
+    net_rules: [...netRuleMap.values()],
   });
   return { path: saved.yamlPath, constraints: saved.constraints };
 }
@@ -494,7 +554,7 @@ export function removePcbConstraints(
   workspaceDir: string,
   removal: PcbConstraintsRemoval,
 ): { path: string; constraints: PcbConstraints } {
-  const base = readPcbConstraints(workspaceDir) ?? PcbConstraintsSchema.parse({});
+  const base = readPcbConstraintsStrict(workspaceDir) ?? PcbConstraintsSchema.parse({});
   const rmLocked = new Set((removal.locked_refs ?? []).map((r) => r.toUpperCase()));
   const rmAsm = new Set((removal.assembly_clearances ?? []).map((r) => r.toUpperCase()));
   const rmExit = new Set(
@@ -505,6 +565,9 @@ export function removePcbConstraints(
   const rmPrio = new Set((removal.priority_targets ?? []).map((r) => r.toUpperCase()));
   const rmPin = new Set(
     (removal.pin_name_overrides ?? []).map((p) => `${p.ref.toUpperCase()}::${p.pin}`),
+  );
+  const rmNetRule = new Set(
+    (removal.net_rules ?? []).map((n) => n.trim().toUpperCase()).filter(Boolean),
   );
 
   const saved = savePcbConstraints(workspaceDir, {
@@ -517,8 +580,154 @@ export function removePcbConstraints(
     pin_name_overrides: base.pin_name_overrides.filter(
       (x) => !rmPin.has(`${x.ref.toUpperCase()}::${x.pin}`),
     ),
+    net_rules: (base.net_rules ?? []).filter((x) => !rmNetRule.has(x.net.trim().toUpperCase())),
   });
   return { path: saved.yamlPath, constraints: saved.constraints };
+}
+
+export interface ResolvedNetRoutingRule {
+  widthMm: number;
+  clearanceMm: number;
+  widthNm: number;
+  clearanceNm: number;
+  source: 'override' | 'net_rule' | 'power_default' | 'default';
+  matchedPattern?: string;
+  impedanceOhm?: number;
+  diffGapMm?: number;
+  viaDiameterMm?: number;
+  viaHoleMm?: number;
+}
+
+const POWER_RAIL_NET_RE =
+  /^(?:vbus|vcc|vdd|vin|vout|vbat|vsys|avdd|dvdd|pvdd|vcore|vddio|pwr|power|3v3|5v|12v|24v|\+\d|\d+v\d?)|(?:_5v|_3v3|_12v|_24v|_vbus|_vin|_vout|_pwr|_vcc|_vdd|_vbat)$/i;
+const GND_NET_RE = /^(?:gnd|agnd|dgnd|pgnd|sgnd|vss|avss|dvss|gnd\d*|earth|com)$/i;
+
+function matchPatternScore(netUpper: string, patternRaw: string): number {
+  const pat = patternRaw.trim().toUpperCase();
+  if (!pat) return -1;
+  if (pat === netUpper) return 10_000 + pat.length;
+  if (pat.endsWith('*')) {
+    const prefix = pat.slice(0, -1);
+    if (prefix.length > 0 && netUpper.startsWith(prefix)) {
+      return 1000 + prefix.length;
+    }
+  }
+  if (pat.startsWith('*')) {
+    const suffix = pat.slice(1);
+    if (suffix.length > 0 && netUpper.endsWith(suffix)) {
+      return 500 + suffix.length;
+    }
+  }
+  return -1;
+}
+
+function pickBestNumericRecord(
+  netUpper: string,
+  map?: Record<string, number> | null,
+): { value: number; pattern: string } | null {
+  if (!map) return null;
+  let bestScore = -1;
+  let bestVal = 0;
+  let bestPat = '';
+  for (const [pat, rawVal] of Object.entries(map)) {
+    const val = Number(rawVal);
+    if (!Number.isFinite(val) || val <= 0) continue;
+    const score = matchPatternScore(netUpper, pat);
+    if (score > bestScore) {
+      bestScore = score;
+      bestVal = val;
+      bestPat = pat;
+    }
+  }
+  return bestScore >= 0 ? { value: bestVal, pattern: bestPat } : null;
+}
+
+/**
+ * Resolve effective per-net trace width and copper clearance for Rust `ROUTE3D` and sandbox previews.
+ * Priority: explicit per-call `overrideWidthsMm/overrideClearancesMm` > persisted `pcb-constraints.yaml net_rules`
+ * (exact match > longest prefix/suffix `*` glob) > smart power-rail default (0.40 mm) > general signal default (0.20 mm).
+ */
+export function resolveNetRoutingRule(
+  netName: string,
+  opts: {
+    constraints?: PcbConstraints | null;
+    overrideWidthsMm?: Record<string, number> | null;
+    overrideClearancesMm?: Record<string, number> | null;
+    defaultWidthMm?: number;
+    defaultClearanceMm?: number;
+    powerDefaultWidthMm?: number;
+    usePowerSmartDefault?: boolean;
+  } = {},
+): ResolvedNetRoutingRule {
+  const clampW = (v: number) => Math.round(Math.max(0.1, Math.min(10, v)) * 10000) / 10000;
+  const clampC = (v: number) => Math.round(Math.max(0.1, Math.min(5, v)) * 10000) / 10000;
+  const defaultWidthMm = clampW(Number.isFinite(opts.defaultWidthMm) ? opts.defaultWidthMm! : 0.2);
+  const defaultClearanceMm = clampC(Number.isFinite(opts.defaultClearanceMm) ? opts.defaultClearanceMm! : 0.15);
+  const powerDefaultWidthMm = clampW(
+    Number.isFinite(opts.powerDefaultWidthMm) ? opts.powerDefaultWidthMm! : Math.max(0.4, defaultWidthMm),
+  );
+  const netUpper = (netName ?? '').trim().toUpperCase();
+
+  // 1. Persisted `pcb-constraints.yaml net_rules` (exact > longest glob)
+  let bestRule: PcbConstraints['net_rules'][number] | null = null;
+  let bestRuleScore = -1;
+  for (const rule of opts.constraints?.net_rules ?? []) {
+    const score = matchPatternScore(netUpper, rule.net);
+    if (score > bestRuleScore) {
+      bestRuleScore = score;
+      bestRule = rule;
+    }
+  }
+
+  // 2. Call-level override maps (`net_widths_mm` / `net_clearances_mm`)
+  const ovW = pickBestNumericRecord(netUpper, opts.overrideWidthsMm);
+  const ovC = pickBestNumericRecord(netUpper, opts.overrideClearancesMm);
+
+  let widthMm = defaultWidthMm;
+  let clearanceMm = defaultClearanceMm;
+  let source: ResolvedNetRoutingRule['source'] = 'default';
+  let matchedPattern: string | undefined;
+
+  if (ovW) {
+    widthMm = clampW(ovW.value);
+    source = 'override';
+    matchedPattern = ovW.pattern;
+  } else if (bestRule) {
+    widthMm = clampW(bestRule.width_mm);
+    source = 'net_rule';
+    matchedPattern = bestRule.net;
+  } else if (
+    opts.usePowerSmartDefault !== false &&
+    netUpper &&
+    !GND_NET_RE.test(netUpper) &&
+    POWER_RAIL_NET_RE.test(netUpper)
+  ) {
+    widthMm = powerDefaultWidthMm;
+    source = 'power_default';
+  }
+
+  if (ovC) {
+    clearanceMm = clampC(ovC.value);
+    if (source === 'default') {
+      source = 'override';
+      matchedPattern = ovC.pattern;
+    }
+  } else if (bestRule && typeof bestRule.clearance_mm === 'number' && Number.isFinite(bestRule.clearance_mm)) {
+    clearanceMm = clampC(bestRule.clearance_mm);
+  }
+
+  return {
+    widthMm,
+    clearanceMm,
+    widthNm: Math.round(widthMm * 1e6),
+    clearanceNm: Math.round(clearanceMm * 1e6),
+    source,
+    ...(matchedPattern ? { matchedPattern } : {}),
+    ...(bestRule?.impedance_ohm !== undefined ? { impedanceOhm: bestRule.impedance_ohm } : {}),
+    ...(bestRule?.diff_gap_mm !== undefined ? { diffGapMm: bestRule.diff_gap_mm } : {}),
+    ...(bestRule?.via_diameter_mm !== undefined ? { viaDiameterMm: bestRule.via_diameter_mm } : {}),
+    ...(bestRule?.via_hole_mm !== undefined ? { viaHoleMm: bestRule.via_hole_mm } : {}),
+  };
 }
 
 /**

@@ -51,6 +51,7 @@ export interface ElectricalTemplateReport {
   assertions: ElectricalAssertion[];
   missingEvidence: string[];
   validationErrors?: string[];
+  expectedSchema?: string;
   scopeLimitations: string[];
 }
 
@@ -86,6 +87,58 @@ function isValidSignedInterval(iv: MinMaxInterval | undefined): iv is MinMaxInte
   return true;
 }
 
+/** Cap for echoed payloads so a rejected value can never flood the report. */
+const MAX_ECHOED_VALUE_CHARS = 120;
+
+function truncateForMessage(text: string): string {
+  return text.length > MAX_ECHOED_VALUE_CHARS ? `${text.slice(0, MAX_ECHOED_VALUE_CHARS)}…` : text;
+}
+
+function safeJson(v: unknown): string {
+  try {
+    return JSON.stringify(v) ?? String(v);
+  } catch {
+    return String(v);
+  }
+}
+
+/** Type-tagged echo of a rejected value, e.g. `array ["0.255","1.02"]` / `string "1.50"`. */
+function describeReceivedValue(v: unknown): string {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return `array ${truncateForMessage(safeJson(v))}`;
+  const t = typeof v;
+  if (t === 'string') return `string ${truncateForMessage(safeJson(v))}`;
+  if (t === 'number' || t === 'boolean') return `${t} ${String(v)}`;
+  if (t === 'object') return `object ${truncateForMessage(safeJson(v))}`;
+  return t;
+}
+
+/** Shape hint appended to scalar-field errors: models keep passing [min,max] arrays or quoted numbers. */
+const SCALAR_SHAPE_HINT =
+  'pass ONE bare JSON number here (no quotes, no [min, max] array; only interval fields use {min, nom?, max})';
+
+/**
+ * Explain exactly why an interval was rejected, so the caller can fix the shape in one retry
+ * instead of guessing. Returns a reason string; the accept/reject decision stays in isValidInterval.
+ */
+function explainIntervalIssue(iv: unknown, requirePositive: boolean | null): string {
+  if (!iv || typeof iv !== 'object' || Array.isArray(iv)) {
+    return 'expected an interval object {min, nom?, max} with numeric bounds (do not pass a [min, max] array)';
+  }
+  const o = iv as { min?: unknown; nom?: unknown; max?: unknown };
+  if (typeof o.min !== 'number' || typeof o.max !== 'number') {
+    return 'expected {min, nom?, max} where min and max are bare JSON numbers (no quotes; do not pass a [min, max] array)';
+  }
+  if (!Number.isFinite(o.min) || !Number.isFinite(o.max)) return 'min and max must be finite numbers';
+  if (o.min > o.max) return `min (${o.min}) must be <= max (${o.max})`;
+  if (o.nom !== undefined && (typeof o.nom !== 'number' || !Number.isFinite(o.nom))) {
+    return 'nom must be a bare finite JSON number when provided';
+  }
+  if (requirePositive === true && o.min <= 0) return `positive interval required, got min=${o.min}`;
+  if (requirePositive === false && o.min < 0) return `non-negative interval required, got min=${o.min}`;
+  return 'invalid interval';
+}
+
 function checkRequiredNumber(
   v: unknown,
   field: string,
@@ -104,7 +157,9 @@ function checkRequiredNumber(
         ? isFiniteNonNeg(v)
         : isFiniteNumber(v);
   if (!ok) {
-    invalid.push(`${field}: expected finite ${constraint === 'positive' ? '> 0' : constraint === 'nonneg' ? '>= 0' : 'number'}, got ${String(v)}`);
+    invalid.push(
+      `${field}: expected a finite number ${constraint === 'positive' ? '> 0' : constraint === 'nonneg' ? '>= 0' : ''}, got ${describeReceivedValue(v)} — ${SCALAR_SHAPE_HINT}`,
+    );
     return false;
   }
   return true;
@@ -127,7 +182,7 @@ function checkOptionalNumber(
           : isFiniteNumber(v);
   if (!ok) {
     invalid.push(
-      `${field}: invalid optional value (${constraint === 'unit_open_closed' ? 'must be in (0, 1]' : constraint}), got ${String(v)}`,
+      `${field}: expected a finite number ${constraint === 'unit_open_closed' ? 'in (0, 1] ' : constraint === 'positive' ? '> 0 ' : constraint === 'nonneg' ? '>= 0 ' : ''}when provided, got ${describeReceivedValue(v)} — omit the field instead of passing a placeholder; ${SCALAR_SHAPE_HINT}`,
     );
     return false;
   }
@@ -146,7 +201,7 @@ function checkRequiredInterval(
     return false;
   }
   if (!isValidInterval(iv, requirePositive)) {
-    invalid.push(`${field}: invalid ${requirePositive ? 'positive' : 'non-negative'} min/max interval`);
+    invalid.push(`${field}: ${explainIntervalIssue(iv, requirePositive)}; got ${describeReceivedValue(iv)}`);
     return false;
   }
   return true;
@@ -164,7 +219,9 @@ function checkOptionalInterval(
       ? isValidSignedInterval(iv)
       : isValidInterval(iv, mode === 'positive');
   if (!ok) {
-    invalid.push(`${field}: invalid optional ${mode} min/max interval`);
+    invalid.push(
+      `${field}: ${explainIntervalIssue(iv, mode === 'signed' ? null : mode === 'positive')} (optional field: omit it when unknown); got ${describeReceivedValue(iv)}`,
+    );
     return false;
   }
   return true;
@@ -1982,6 +2039,218 @@ function normalizeTemplateName(raw: string): ElectricalTemplateName | null {
   return aliases[key] ?? null;
 }
 
+export const ELECTRICAL_TEMPLATE_SCHEMAS: Readonly<Record<ElectricalTemplateName, string>> = Object.freeze({
+  i2c_pullup:
+    'net:str, vpuV:iv, pullupResistorsOhm:iv[], busCapacitancePf?:iv, maxRiseTimeNs:num, volMaxV:num, iolGuaranteedMa?:num (iv={min,nom?,max})',
+  lc_filter:
+    'target:str, inductanceH:num, capacitanceF:num, loadResistanceOhm?:num, targetCutoffHz?:iv, maxPeakingDb?:num',
+  rc_filter:
+    'target:str, resistorOhm:iv, effectiveCapF:iv, sourceResistanceOhm?:iv, loadResistanceOhm?:iv, targetCutoffHz:iv',
+  ldo_feedback:
+    'target:str, vrefV:iv, rTopOhm:iv, rBotOhm:iv, ifbA?:iv, vinV:iv, vdropMaxV?:num, ioutMaxA?:num, igndMaxA?:num, targetVoutV:iv, maxPowerW?:num',
+  buck_power_stage:
+    'target:str, vrefV:iv, rTopOhm:iv, rBotOhm:iv, vinV:iv, inductanceH:iv, fswHz:iv, ioutMaxA:num, targetVoutV:iv, inductorIsatA?:num, minIsatRatio?:num, efficiencyEta?:num, maxDutyCycle?:num, ilimMinA?:num, coutEffectiveF?:iv, esrMaxOhm?:num, maxRippleVpp?:num, loadDumpDeltaIA?:num, maxLoadDumpOvershootV?:num',
+  crystal_osc:
+    'target:str, freqHz:num, clSpecPf:num, cl1Pf:num, cl2Pf:num, cStrayPf:iv, c0Pf:num, esrMaxOhm:num, rExtOhm?:num, gmAV?:num, gmCritMaxAV?:num, minGainMargin?:num, iqRmsA?:num, dlCrystalMaxW?:num',
+  esd_stub:
+    'target:str, vbrTvsV:num, rDynTvsOhm:num, iEsdPeakA:num, diDtAs:num, lStubNh:num, lGndNh:num, protectedIcAbsMaxV?:num',
+  logic_levels:
+    'target:str, vohMinV:num, volMaxV:num, vihMinV:num, vilMaxV:num, vddDriverMaxV:num, vinAbsMaxReceiverV:num, minNoiseMarginV?:num',
+  led_series:
+    'target:str, vsV:iv, vfV:iv, vDriverDropV?:iv, rOhm:iv, maxLedCurrentMa:num, rRatedPowerW:num, powerDerating?:num',
+  sar_adc_bucket:
+    'target:str, resolutionBits:num, sampleRateHz:num, tConvMaxS:num, tAcqDeviceMinS?:num, rFltOhm:iv, rSourceOhm?:iv, cFltEffectiveF:iv, cShF:num, targetCutoffHz?:iv',
+  thermal_budget:
+    'target:str, powerMaxW:num, tjMaxC:num, safetyMarginC?:num, ambientMaxC?:num, thetaJaCW?:num, thetaJcCW?:num, thetaCsCW?:num, thetaSaCW?:num, measuredTopTempC?:num, psiJtCW?:num',
+  inrush_slew:
+    'target:str, vRailV:iv, cLoadF?:iv, riseTimeS?:iv, maxInrushA:num',
+  pmos_revpol:
+    'target:str, vinV:iv, vZenerClampV?:iv, vgsAbsMaxV:num, vgsFullOnReqV:num, iLoadMaxA:num, rdsOnMaxOhm:num, maxPowerW:num',
+});
+
+const STRICT_NUMERIC_STRING_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const TIER1_STRING_PARAM_KEYS = new Set([
+  'target',
+  'net',
+  'label',
+  'note',
+  'description',
+  'template',
+  'missingEvidence',
+]);
+const MNA_ELEMENT_NUMERIC_KEYS = new Set([
+  'ohm',
+  'farad',
+  'vInit',
+  'esrOhm',
+  'eslH',
+  'henry',
+  'rSerOhm',
+  'qFactor',
+  'dcV',
+  'acRe',
+  'acIm',
+  'dcA',
+  'gmS',
+  'gain',
+  'rmOhm',
+  'couplingK',
+]);
+
+function coerceStrictNumericString(v: unknown): unknown {
+  if (typeof v !== 'string') return v;
+  const trimmed = v.trim();
+  if (!trimmed || !STRICT_NUMERIC_STRING_RE.test(trimmed)) return v;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : v;
+}
+
+function coerceIntervalObjectStrings(v: unknown): unknown {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+  const o = v as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...o };
+  if ('min' in out) out.min = coerceStrictNumericString(out.min);
+  if ('nom' in out) out.nom = coerceStrictNumericString(out.nom);
+  if ('max' in out) out.max = coerceStrictNumericString(out.max);
+  return out;
+}
+
+/**
+ * Normalize strict finite numeric strings inside untyped tool-call `params`
+ * (some LLM gateways serialize numbers inside `Type.Any()` / `Record<string, any>` schemas as strings).
+ * Arrays (e.g. `[min, max]` misuse) and unit-suffixed strings (e.g. `"10k"`) remain untouched so
+ * strict shape validation still catches them with actionable errors.
+ */
+export function normalizeTier1Params(params: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (TIER1_STRING_PARAM_KEYS.has(key)) {
+      out[key] = value;
+    } else if (typeof value === 'string') {
+      out[key] = coerceStrictNumericString(value);
+    } else if (Array.isArray(value)) {
+      const isObjectArray =
+        value.length > 0 && value.every((item) => item !== null && typeof item === 'object' && !Array.isArray(item));
+      out[key] = isObjectArray ? value.map((item) => coerceIntervalObjectStrings(item)) : value;
+    } else if (value && typeof value === 'object') {
+      out[key] = coerceIntervalObjectStrings(value);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export function normalizeMnaAcceptanceSpec(spec?: MnaAcceptanceSpec): MnaAcceptanceSpec | undefined {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return spec;
+  const out: MnaAcceptanceSpec = { ...spec };
+  if (out.pdnZ11 && typeof out.pdnZ11 === 'object' && !Array.isArray(out.pdnZ11)) {
+    out.pdnZ11 = {
+      ...out.pdnZ11,
+      maxImpedanceOhm: coerceStrictNumericString(out.pdnZ11.maxImpedanceOhm) as number | undefined,
+    };
+  }
+  if (out.sparam2 && typeof out.sparam2 === 'object' && !Array.isArray(out.sparam2)) {
+    out.sparam2 = {
+      ...out.sparam2,
+      ...(out.sparam2.f0Hz !== undefined ? { f0Hz: coerceIntervalObjectStrings(out.sparam2.f0Hz) as MinMaxInterval } : {}),
+      ...(out.sparam2.minBandwidthHz !== undefined
+        ? { minBandwidthHz: coerceStrictNumericString(out.sparam2.minBandwidthHz) as number }
+        : {}),
+      ...(out.sparam2.maxIlF0Db !== undefined
+        ? { maxIlF0Db: coerceStrictNumericString(out.sparam2.maxIlF0Db) as number }
+        : {}),
+      ...(out.sparam2.maxS11F0Db !== undefined
+        ? { maxS11F0Db: coerceStrictNumericString(out.sparam2.maxS11F0Db) as number }
+        : {}),
+      ...(out.sparam2.maxRippleDb !== undefined
+        ? { maxRippleDb: coerceStrictNumericString(out.sparam2.maxRippleDb) as number }
+        : {}),
+    };
+  }
+  if (out.tianAc && typeof out.tianAc === 'object' && !Array.isArray(out.tianAc)) {
+    out.tianAc = {
+      ...out.tianAc,
+      ...(out.tianAc.minPhaseMarginDeg !== undefined
+        ? { minPhaseMarginDeg: coerceStrictNumericString(out.tianAc.minPhaseMarginDeg) as number }
+        : {}),
+      ...(out.tianAc.minGainMarginDb !== undefined
+        ? { minGainMarginDb: coerceStrictNumericString(out.tianAc.minGainMarginDb) as number }
+        : {}),
+      ...(out.tianAc.f0dbHz !== undefined
+        ? { f0dbHz: coerceIntervalObjectStrings(out.tianAc.f0dbHz) as MinMaxInterval }
+        : {}),
+      ...(out.tianAc.maxRevDb !== undefined
+        ? { maxRevDb: coerceStrictNumericString(out.tianAc.maxRevDb) as number }
+        : {}),
+    };
+  }
+  if (out.tran && typeof out.tran === 'object' && !Array.isArray(out.tran)) {
+    out.tran = {
+      ...out.tran,
+      ...(Array.isArray(out.tran.probeSpecs)
+        ? {
+            probeSpecs: out.tran.probeSpecs.map((ps) => {
+              if (!ps || typeof ps !== 'object' || Array.isArray(ps)) return ps;
+              return {
+                ...ps,
+                ...(ps.vFinal !== undefined ? { vFinal: coerceIntervalObjectStrings(ps.vFinal) as MinMaxInterval } : {}),
+                ...(ps.maxOvershootPct !== undefined
+                  ? { maxOvershootPct: coerceStrictNumericString(ps.maxOvershootPct) as number }
+                  : {}),
+                ...(ps.maxSettle12bS !== undefined
+                  ? { maxSettle12bS: coerceStrictNumericString(ps.maxSettle12bS) as number }
+                  : {}),
+                ...(ps.maxSettle16bS !== undefined
+                  ? { maxSettle16bS: coerceStrictNumericString(ps.maxSettle16bS) as number }
+                  : {}),
+              };
+            }),
+          }
+        : {}),
+    };
+  }
+  return out;
+}
+
+export function normalizeMnaRequest(
+  mna: MnaSimRequestInput & { specs?: MnaAcceptanceSpec },
+): MnaSimRequestInput & { specs?: MnaAcceptanceSpec } {
+  if (!mna || typeof mna !== 'object' || Array.isArray(mna)) return mna;
+  const out: MnaSimRequestInput & { specs?: MnaAcceptanceSpec } = {
+    ...mna,
+    p1: coerceStrictNumericString(mna.p1) as number,
+    p2: coerceStrictNumericString(mna.p2) as number,
+    p3: coerceStrictNumericString(mna.p3) as number,
+  };
+  if (Array.isArray(mna.elements)) {
+    out.elements = mna.elements.map((elem) => {
+      if (!elem || typeof elem !== 'object' || Array.isArray(elem)) return elem;
+      const cloned: Record<string, unknown> = { ...(elem as Record<string, unknown>) };
+      for (const key of Object.keys(cloned)) {
+        if (MNA_ELEMENT_NUMERIC_KEYS.has(key)) {
+          cloned[key] = coerceStrictNumericString(cloned[key]);
+        }
+      }
+      return cloned as MnaSimRequestInput['elements'][number];
+    });
+  }
+  if (Array.isArray(mna.ports)) {
+    out.ports = mna.ports.map((port) => {
+      if (!port || typeof port !== 'object' || Array.isArray(port)) return port;
+      return {
+        ...port,
+        idx: coerceStrictNumericString(port.idx) as 1 | 2,
+        z0Ohm: coerceStrictNumericString(port.z0Ohm) as number,
+      };
+    });
+  }
+  if (mna.specs !== undefined) {
+    out.specs = normalizeMnaAcceptanceSpec(mna.specs);
+  }
+  return out;
+}
+
 /**
  * Dispatch any of the 13 Tier-1 worst-case analytical electrical verification templates by name.
  */
@@ -1990,53 +2259,66 @@ export function runElectricalVerifyTemplate(
   params: Record<string, unknown>,
 ): ElectricalTemplateReport {
   const name = normalizeTemplateName(template);
+  const coercedParams = normalizeTier1Params(params);
   let report: ElectricalTemplateReport;
   switch (name) {
-    case 'i2c_pullup':
-      report = verifyI2cPullup(params as unknown as I2cPullupInput);
+    case 'i2c_pullup': {
+      const normalizedParams =
+        typeof coercedParams.net !== 'string' && typeof coercedParams.target === 'string'
+          ? { ...coercedParams, net: coercedParams.target }
+          : coercedParams;
+      report = verifyI2cPullup(normalizedParams as unknown as I2cPullupInput);
       break;
+    }
     case 'lc_filter':
-      report = verifyLcFilter(params as unknown as LcFilterInput);
+      report = verifyLcFilter(coercedParams as unknown as LcFilterInput);
       break;
     case 'rc_filter':
-      report = verifyRcFilter(params as unknown as RcFilterInput);
+      report = verifyRcFilter(coercedParams as unknown as RcFilterInput);
       break;
     case 'ldo_feedback':
-      report = verifyLdoFeedback(params as unknown as LdoFbInput);
+      report = verifyLdoFeedback(coercedParams as unknown as LdoFbInput);
       break;
     case 'buck_power_stage':
-      report = verifyBuckPowerStage(params as unknown as BuckFbInput);
+      report = verifyBuckPowerStage(coercedParams as unknown as BuckFbInput);
       break;
     case 'crystal_osc':
-      report = verifyCrystalOscillator(params as unknown as CrystalOscInput);
+      report = verifyCrystalOscillator(coercedParams as unknown as CrystalOscInput);
       break;
     case 'esd_stub':
-      report = verifyEsdStubOvershoot(params as unknown as EsdStubInput);
+      report = verifyEsdStubOvershoot(coercedParams as unknown as EsdStubInput);
       break;
     case 'logic_levels':
-      report = verifyLogicLevels(params as unknown as LogicLevelsInput);
+      report = verifyLogicLevels(coercedParams as unknown as LogicLevelsInput);
       break;
     case 'led_series':
-      report = verifyLedSeries(params as unknown as LedSeriesInput);
+      report = verifyLedSeries(coercedParams as unknown as LedSeriesInput);
       break;
     case 'sar_adc_bucket':
-      report = verifySarAdcChargeBucket(params as unknown as SarAdcBucketInput);
+      report = verifySarAdcChargeBucket(coercedParams as unknown as SarAdcBucketInput);
       break;
     case 'thermal_budget':
-      report = verifyThermalBudget(params as unknown as ThermalBudgetInput);
+      report = verifyThermalBudget(coercedParams as unknown as ThermalBudgetInput);
       break;
     case 'inrush_slew':
-      report = verifyInrushCurrent(params as unknown as InrushSlewInput);
+      report = verifyInrushCurrent(coercedParams as unknown as InrushSlewInput);
       break;
     case 'pmos_revpol':
-      report = verifyPmosReversePolarity(params as unknown as PmosRevPolInput);
+      report = verifyPmosReversePolarity(coercedParams as unknown as PmosRevPolInput);
       break;
     default:
       throw new Error(
         `Unknown electrical verification template: "${template}". Supported: ${ELECTRICAL_TIER1_TEMPLATES.join(', ')}`,
       );
   }
-  return { ...report, tier: 'TIER1_ANALYTICAL' };
+  const hasInputIssues =
+    (report.validationErrors && report.validationErrors.length > 0) ||
+    report.missingEvidence.length > 0;
+  return {
+    ...report,
+    tier: 'TIER1_ANALYTICAL',
+    ...(hasInputIssues ? { expectedSchema: ELECTRICAL_TEMPLATE_SCHEMAS[name] } : {}),
+  };
 }
 
 export interface MnaAcceptanceSpec {
@@ -2441,9 +2723,13 @@ export async function runElectricalVerify(
   let tier2Mna: MnaSimResultOutput | undefined;
   let tier2Evaluation: MnaTier2Evaluation | undefined;
   if (req.mna) {
-    const { specs: inlineSpecs, ...mnaReq } = req.mna;
+    const normalizedMna = normalizeMnaRequest(req.mna);
+    const { specs: inlineSpecs, ...mnaReq } = normalizedMna;
     tier2Mna = await runMnaSimRust(mnaReq, req.binPath ? { binPath: req.binPath } : {});
-    tier2Evaluation = evaluateMnaAcceptance(tier2Mna, req.mnaSpecs ?? inlineSpecs);
+    tier2Evaluation = evaluateMnaAcceptance(
+      tier2Mna,
+      normalizeMnaAcceptanceSpec(req.mnaSpecs) ?? inlineSpecs,
+    );
   }
 
   const allVerdicts: ElectricalVerdict[] = tier1.map((r) => r.verdict);

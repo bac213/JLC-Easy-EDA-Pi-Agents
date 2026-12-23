@@ -34,7 +34,7 @@ import {
   refreshPartFtsRow,
   type PartProjectUsage,
 } from './partsMemoryStore.js';
-import {
+import { resolveMemoryDir,
   resolvePiHomeDir,
   type MemoryTrustLevel,
   type PartTrustLevel,
@@ -486,7 +486,7 @@ export class LcscCatalogStore {
       options.memoryDir ??
       (options.dbPath
         ? path.dirname(path.resolve(options.dbPath))
-        : path.join(resolvePiHomeDir(), 'memory'));
+        : resolveMemoryDir());
     this.dbPath = options.dbPath ? path.resolve(options.dbPath) : path.join(dir, 'parts-memory.db');
     const dbDir = path.dirname(this.dbPath);
     fs.mkdirSync(dbDir, { recursive: true });

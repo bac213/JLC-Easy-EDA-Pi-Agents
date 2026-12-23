@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import {
+import { resolveMemoryDir,
   resolvePiHomeDir,
   type MemoryTrustLevel,
   type MemoryVectorQuant,
@@ -907,6 +907,8 @@ CREATE TABLE IF NOT EXISTS parts (
   trust_level TEXT NOT NULL DEFAULT 'catalog',
   blacklisted INTEGER NOT NULL DEFAULT 0,
   eda_device_uuid TEXT NOT NULL DEFAULT '',
+  has_footprint INTEGER,
+  footprint_uuid TEXT NOT NULL DEFAULT '',
   datasheet_path TEXT NOT NULL DEFAULT '',
   value TEXT NOT NULL DEFAULT '',
   pins_json TEXT NOT NULL DEFAULT '{}',
@@ -1091,6 +1093,8 @@ CREATE TABLE IF NOT EXISTS parts (
   trust_level TEXT NOT NULL DEFAULT 'catalog',
   blacklisted INTEGER NOT NULL DEFAULT 0,
   eda_device_uuid TEXT NOT NULL DEFAULT '',
+  has_footprint INTEGER,
+  footprint_uuid TEXT NOT NULL DEFAULT '',
   datasheet_path TEXT NOT NULL DEFAULT '',
   value TEXT NOT NULL DEFAULT '',
   pins_json TEXT NOT NULL DEFAULT '{}',
@@ -2246,6 +2250,18 @@ export function ensureUnifiedCoreSchemaAndMigrate(
 
   coreDb.exec(UNIFIED_CORE_SCHEMA);
 
+  const partCols = listColumns(coreDb, 'parts', 'main');
+  const partAdditions: Array<[string, string]> = [
+    ['has_footprint', 'INTEGER'],
+    ['footprint_uuid', "TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [col, def] of partAdditions) {
+    if (partCols.size > 0 && !partCols.has(col)) {
+      coreDb.exec(`ALTER TABLE parts ADD COLUMN ${col} ${def}`);
+    }
+  }
+  coreDb.exec('CREATE INDEX IF NOT EXISTS idx_parts_has_fp ON parts(has_footprint)');
+
   // Ensure newer design_lessons columns exist on pre-existing DBs
   const lessonCols = listColumns(coreDb, 'design_lessons', 'main');
   const lessonAdditions: Array<[string, string]> = [
@@ -2487,7 +2503,7 @@ export class PartsMemoryStore {
   constructor(options: { memoryDir?: string; seedVectorPath?: string; seedVectors?: boolean } = {}) {
     this.explicitDir = Boolean(options.memoryDir);
     this.configuredSeedPath = options.seedVectorPath;
-    this.memoryDir = options.memoryDir ?? path.join(resolvePiHomeDir(), 'memory');
+    this.memoryDir = options.memoryDir ?? resolveMemoryDir();
     fs.mkdirSync(this.memoryDir, { recursive: true });
     this.coreDbPath = path.join(this.memoryDir, 'parts-memory.db');
     this.vectorDbPath = path.join(this.memoryDir, 'parts-vectors.db');

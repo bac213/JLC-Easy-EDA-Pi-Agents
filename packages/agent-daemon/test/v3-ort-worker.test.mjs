@@ -146,9 +146,13 @@ test('OrtWorkerManager enforces SHA-256 verification, 13.5 GB CPU downgrade, bin
 });
 
 test('Real ort_worker.py CPU smoke check on production subcircuit_gnn.onnx (skips cleanly if no ORT venv)', async (t) => {
-  const venvPy = path.resolve(__dirname, '../../../tools/pcb-gnn-lab/.venv/Scripts/python.exe');
+  const venvPy = [
+    path.resolve(__dirname, '../../../.venv-ort/Scripts/python.exe'),
+    path.resolve(__dirname, '../../../.venv/Scripts/python.exe'),
+    path.resolve(__dirname, '../../../tools/pcb-gnn-lab/.venv/Scripts/python.exe'),
+  ].find((p) => existsSync(p));
   const prodOnnx = path.resolve(__dirname, '../../agent-assets/models/pcb-gnn/subcircuit_gnn.onnx');
-  if (!existsSync(venvPy) || !existsSync(prodOnnx)) {
+  if (!venvPy || !existsSync(prodOnnx)) {
     t.skip('No local ORT venv or production ONNX available');
     return;
   }

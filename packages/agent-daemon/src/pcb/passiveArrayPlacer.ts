@@ -1,13 +1,16 @@
 import {
+  coerceMacroWorkOrder,
   isGroundNet,
   isPowerRailNet,
   isValidRegionBox,
   normalizeNet,
   normalizeRef,
+  normalizeRegionBoxMm,
   regionHeightMm,
   regionWidthMm,
   round3,
   signedBoxGapMm,
+  type AnyRegionBoxInput,
   type BoundaryEdge,
   type ModuleWorkOrder,
   type RegionBoxMm,
@@ -162,6 +165,8 @@ export interface PassiveArrayLayoutOptions extends ExtractChannelsOptions {
   largeWingPreference?: 'left' | 'right' | 'auto';
   /** Minimum clearance from signal trunk axis to outward shunt capacitor inner edge (mm). Default: 0.4 mm. */
   shuntTrunkOffsetMm?: number;
+  /** Optional external canvas obstacle boxes (e.g. unmoved DNP footprints or out-of-order parts) to avoid inside regionBox. */
+  externalObstacles?: ReadonlyArray<RegionBoxMm>;
 }
 
 export interface PlacedPinWorld {
@@ -537,6 +542,36 @@ function buildPlacedComponent(
 }
 
 /** Merge external `PlacerNet[]` into part pins (backfilling blank pin nets and detecting contradictions, P1-07). */
+function normalizeRawPlacerPin(rawPin: PlacerPin | Record<string, unknown>, fallbackIdx: number): PlacerPin {
+  const rec = rawPin as unknown as Record<string, unknown>;
+  const numCandidate = rec.number ?? rec.pin ?? rec.pad ?? rec.id ?? rec.name;
+  const num = String(numCandidate ?? fallbackIdx + 1).trim() || String(fallbackIdx + 1);
+  const dx = Number(rec.dxMm ?? rec.xMm ?? rec.x ?? 0);
+  const dy = Number(rec.dyMm ?? rec.yMm ?? rec.y ?? 0);
+  return {
+    number: num,
+    net: typeof rec.net === 'string' ? rec.net : String(rec.net ?? ''),
+    dxMm: Number.isFinite(dx) ? dx : 0,
+    dyMm: Number.isFinite(dy) ? dy : 0,
+    ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
+  };
+}
+
+function normalizeRawPlacerPart(rawPart: PlacerPart): PlacerPart {
+  const rec = rawPart as unknown as Record<string, unknown>;
+  const wRaw = Number(rec.widthMm ?? rec.width ?? rec.w ?? 0);
+  const hRaw = Number(rec.heightMm ?? rec.height ?? rec.h ?? 0);
+  const rawPins = Array.isArray(rec.pins) ? rec.pins : [];
+  return {
+    ...rawPart,
+    widthMm: Number.isFinite(wRaw) && wRaw > 0 ? wRaw : rawPart.widthMm,
+    heightMm: Number.isFinite(hRaw) && hRaw > 0 ? hRaw : rawPart.heightMm,
+    pins: rawPins.map((p, idx) =>
+      normalizeRawPlacerPin((p ?? {}) as Record<string, unknown>, idx),
+    ),
+  };
+}
+
 function mergeAndVerifyPartNets(
   parts: ReadonlyArray<PlacerPart>,
   nets: ReadonlyArray<PlacerNet>,
@@ -544,25 +579,27 @@ function mergeAndVerifyPartNets(
   mergedParts: PlacerPart[];
   conflicts: Array<{ ref: string; pin: string; partNet: string; netlistNet: string }>;
 } {
+  const normalizedParts = parts.map((p) => normalizeRawPlacerPart(p));
   if (!nets || nets.length === 0) {
-    return { mergedParts: parts.slice(), conflicts: [] };
+    return { mergedParts: normalizedParts, conflicts: [] };
   }
   const netByRefPin = new Map<string, string>();
   for (const netRec of nets) {
     const netName = normalizeNet(netRec.name);
     if (!netName) continue;
     for (const entry of netRec.pins ?? []) {
-      const nr = normalizeRef(entry.ref);
-      const pn = String(entry.pin ?? '').trim();
+      const eRec = entry as unknown as Record<string, unknown>;
+      const nr = normalizeRef(String(eRec.ref ?? ''));
+      const pn = String(eRec.pin ?? eRec.number ?? eRec.pad ?? eRec.id ?? '').trim();
       if (!nr || !pn) continue;
       netByRefPin.set(`${nr}.${pn}`, netName);
     }
   }
   if (netByRefPin.size === 0) {
-    return { mergedParts: parts.slice(), conflicts: [] };
+    return { mergedParts: normalizedParts, conflicts: [] };
   }
   const conflicts: Array<{ ref: string; pin: string; partNet: string; netlistNet: string }> = [];
-  const mergedParts = parts.map((p) => {
+  const mergedParts = normalizedParts.map((p) => {
     const nr = normalizeRef(p.ref);
     let mutated = false;
     const nextPins = p.pins.map((pin) => {
@@ -651,11 +688,12 @@ function inferBoundaryFlowEdges(workOrder: ModuleWorkOrder): {
  * compatible parts never perturb signal paths or cause power-domain misjudgment.
  */
 export function extractPassiveChannels(
-  workOrder: ModuleWorkOrder,
+  rawWorkOrder: ModuleWorkOrder,
   parts: ReadonlyArray<PlacerPart>,
   nets: ReadonlyArray<PlacerNet> = [],
   options: ExtractChannelsOptions = {},
 ): ExtractedPassiveNetwork {
+  const workOrder = coerceMacroWorkOrder(rawWorkOrder as unknown as Record<string, unknown>);
   const dnpPolicy: DnpPolicy = options.dnpPolicy ?? 'exclude';
   const toroidThreshold = options.toroidDiameterThresholdMm ?? 6.0;
 
@@ -1625,11 +1663,16 @@ function compileChannelLane(
  * - Built-in zero-tolerance AABB collision check + exact geometric crossing audit.
  */
 export function planPassiveArrayLayout(
-  workOrder: ModuleWorkOrder,
+  rawWorkOrder: ModuleWorkOrder,
   parts: ReadonlyArray<PlacerPart>,
   nets: ReadonlyArray<PlacerNet> = [],
   options: PassiveArrayLayoutOptions = {},
 ): PassiveArrayLayoutResult {
+  const rawBox = (rawWorkOrder as unknown as { regionBox?: AnyRegionBoxInput })?.regionBox;
+  const workOrder: ModuleWorkOrder = {
+    ...coerceMacroWorkOrder(rawWorkOrder as unknown as Record<string, unknown>),
+    regionBox: normalizeRegionBoxMm(rawBox),
+  };
   const gridMm = options.gridMm ?? 0.05;
   const minClearanceMm = options.minClearanceMm ?? 0.6;
   const minToroidClearanceMm = options.minToroidClearanceMm ?? 3.0;
@@ -2085,7 +2128,7 @@ export function planPassiveArrayLayout(
     placedByNormRef.set(normalizeRef(pc.ref), pc);
   };
 
-  // Pre-collect fixed parts' exact footprints so movable parts can avoid them as hard obstacles (P1-07)
+  // Pre-collect fixed parts' exact footprints & external canvas obstacles (e.g. unmoved DNP pads) as hard obstacles (P1-07)
   const fixedObstacles: Array<{ normRef: string; bounds: RegionBoxMm }> = [];
   for (const [nr, p] of partByNormRef.entries()) {
     if (p.fixed === true && Number.isFinite(p.xMm) && Number.isFinite(p.yMm)) {
@@ -2101,6 +2144,13 @@ export function planPassiveArrayLayout(
         },
       });
     }
+  }
+  if (Array.isArray(options.externalObstacles)) {
+    options.externalObstacles.forEach((b, idx) => {
+      if (isValidRegionBox(b)) {
+        fixedObstacles.push({ normRef: `__ext_${idx}`, bounds: b });
+      }
+    });
   }
 
   const placeMovableOrFixed = (
@@ -2131,21 +2181,27 @@ export function planPassiveArrayLayout(
     const isClearOfFixed = (pc: PlacedComponent) =>
       fixedObstacles.every(
         (obs) => obs.normRef === nr || signedBoxGapMm(pc.bounds, obs.bounds) >= minClearanceMm - 1e-3,
-      ) && boxInsideRegion(pc.bounds, regionBox, 1e-3);
+      ) &&
+      placements.every((prev) => {
+        if (normalizeRef(prev.ref) === nr) return true;
+        const reqGap = pc.isToroid && prev.isToroid ? minToroidClearanceMm : minClearanceMm;
+        return signedBoxGapMm(pc.bounds, prev.bounds) >= reqGap - 1e-3;
+      }) &&
+      boxInsideRegion(pc.bounds, regionBox, 1e-3);
 
     const primary = buildAt(proposedFlow, proposedLat);
     if (fixedObstacles.length === 0 || isClearOfFixed(primary)) {
       return primary;
     }
-    // Try bounded flow/lateral nudges around fixed obstacles to keep legal clearance inside regionBox
+    // Try bounded flow/lateral nudges around fixed/external obstacles (prefer flow-axis shift to keep lane alignment)
     const step = Math.max(gridMm, 0.25);
     const maxOffset = Math.max(availFlowMm, availLatMm) * 0.35;
     for (let dist = step; dist <= maxOffset; dist += step) {
       for (const [df, dl] of [
-        [0, dist],
-        [0, -dist],
         [dist, 0],
         [-dist, 0],
+        [0, dist],
+        [0, -dist],
       ]) {
         const cand = buildAt(proposedFlow + df, proposedLat + dl);
         if (isClearOfFixed(cand)) return cand;
@@ -2358,6 +2414,143 @@ export function planPassiveArrayLayout(
           preserveExactCoords: true,
         }),
       );
+    }
+  }
+
+  // Deterministic general-IO / remaining-parts shelf & proximity fallback:
+  // Handles hybrid_bank / passive_array modules whose active parts include general GPIO headers,
+  // tactile switches, LEDs, and pull-up/limit resistors that do not form RF series filter chains.
+  // Strictly respects `regionBox` + `edgeMarginMm` + `minClearanceMm` + `minToroidClearanceMm` + fixed parts.
+  const remainingActiveParts: PlacerPart[] = [];
+  for (const [nr, p] of partByNormRef.entries()) {
+    if (!placedByNormRef.has(nr) && p.fixed !== true) {
+      remainingActiveParts.push(p);
+    }
+  }
+  if (remainingActiveParts.length > 0) {
+    const toroidThresh = options.toroidDiameterThresholdMm ?? 6.0;
+    const innerBox: RegionBoxMm = {
+      minXMm: regionBox.minXMm + edgeMarginMm,
+      minYMm: regionBox.minYMm + edgeMarginMm,
+      maxXMm: regionBox.maxXMm - edgeMarginMm,
+      maxYMm: regionBox.maxYMm - edgeMarginMm,
+    };
+    const rolePriority = (p: PlacerPart): number => {
+      const refU = normalizeRef(p.ref);
+      if (p.role === 'connector' || /^(J|P|CN|USB|H)\d*/.test(refU)) return 0;
+      if (p.role === 'switch' || p.role === 'ic' || /^(U|IC|SW)\d*/.test(refU)) return 1;
+      return 2;
+    };
+    remainingActiveParts.sort((a, b) => {
+      const pa = rolePriority(a);
+      const pb = rolePriority(b);
+      if (pa !== pb) return pa - pb;
+      const areaDiff = b.widthMm * b.heightMm - a.widthMm * a.heightMm;
+      if (Math.abs(areaDiff) > 1e-3) return areaDiff;
+      return a.ref.localeCompare(b.ref, undefined, { numeric: true });
+    });
+
+    const isFreeCandidate = (cand: PlacedComponent): boolean => {
+      if (!boxInsideRegion(cand.bounds, innerBox, 1e-3)) return false;
+      for (const existing of placements) {
+        const reqGap =
+          cand.isToroid && existing.isToroid
+            ? Math.max(minClearanceMm, minToroidClearanceMm)
+            : minClearanceMm;
+        const gap = signedBoxGapMm(cand.bounds, existing.bounds);
+        if (gap < reqGap - 1e-4) return false;
+      }
+      return true;
+    };
+
+    const findBestSlot = (part: PlacerPart): PlacedComponent | null => {
+      const isTor = isToroidPart(part, toroidThresh);
+      const partNets = new Set(
+        part.pins.map((pin) => normalizeNet(pin.net)).filter((n) => n && !isGroundNet(n)),
+      );
+      // Preferred target center: average of already-placed net-connected peers, else region edge/center
+      let prefX = originX;
+      let prefY = originY;
+      let peerCount = 0;
+      if (partNets.size > 0) {
+        let sx = 0;
+        let sy = 0;
+        for (const placed of placements) {
+          const shares = placed.pins.some((pp) => partNets.has(normalizeNet(pp.net)));
+          if (shares) {
+            sx += placed.xMm;
+            sy += placed.yMm;
+            peerCount += 1;
+          }
+        }
+        if (peerCount > 0) {
+          prefX = sx / peerCount;
+          prefY = sy / peerCount;
+        }
+      }
+      // Connectors prefer outer edge of regionBox
+      const preferOuterEdge = rolePriority(part) === 0;
+      if (preferOuterEdge && peerCount === 0) {
+        prefX = innerBox.minXMm + (innerBox.maxXMm - innerBox.minXMm) * 0.5;
+        prefY = innerBox.minYMm + Math.min(part.widthMm, part.heightMm) * 0.5;
+      }
+
+      const orientCandidates: RotationDeg[] =
+        availWidthMm >= availHeightMm
+          ? part.widthMm >= part.heightMm
+            ? [0, 90]
+            : [90, 0]
+          : part.heightMm >= part.widthMm
+            ? [0, 90]
+            : [90, 0];
+
+      const stepMm = Math.max(gridMm, Math.min(1.0, Math.max(0.25, minClearanceMm * 0.5)));
+      let bestCand: PlacedComponent | null = null;
+      let bestScore = Infinity;
+
+      for (const rot of orientCandidates) {
+        const w = rot === 90 || rot === 270 ? part.heightMm : part.widthMm;
+        const h = rot === 90 || rot === 270 ? part.widthMm : part.heightMm;
+        const minCx = snapUpToGrid(innerBox.minXMm + w / 2, gridMm);
+        const maxCx = Math.floor((innerBox.maxXMm - w / 2) / gridMm) * gridMm;
+        const minCy = snapUpToGrid(innerBox.minYMm + h / 2, gridMm);
+        const maxCy = Math.floor((innerBox.maxYMm - h / 2) / gridMm) * gridMm;
+        if (minCx > maxCx + 1e-4 || minCy > maxCy + 1e-4) continue;
+
+        const xs: number[] = [];
+        for (let x = minCx; x <= maxCx + 1e-4; x += stepMm) xs.push(cleanMm(x));
+        if (xs.length === 0 || Math.abs(xs[xs.length - 1] - maxCx) > 1e-3) xs.push(cleanMm(maxCx));
+        const ys: number[] = [];
+        for (let y = minCy; y <= maxCy + 1e-4; y += stepMm) ys.push(cleanMm(y));
+        if (ys.length === 0 || Math.abs(ys[ys.length - 1] - maxCy) > 1e-3) ys.push(cleanMm(maxCy));
+
+        for (const y of ys) {
+          for (const x of xs) {
+            const cand = buildPlacedComponent(part, x, y, rot, gridMm, {
+              role: 'aux',
+              wing: 'center',
+              isToroid: isTor,
+            });
+            if (!isFreeCandidate(cand)) continue;
+            const dist = Math.hypot(cand.xMm - prefX, cand.yMm - prefY);
+            const rotPenalty = rot === orientCandidates[0] ? 0 : 0.15;
+            const score = dist + rotPenalty;
+            if (score < bestScore) {
+              bestScore = score;
+              bestCand = cand;
+            }
+          }
+        }
+        if (bestCand && preferOuterEdge) break;
+      }
+      return bestCand;
+    };
+
+    for (const part of remainingActiveParts) {
+      const placed = findBestSlot(part);
+      if (placed) {
+        registerPlaced(placed);
+      }
     }
   }
 

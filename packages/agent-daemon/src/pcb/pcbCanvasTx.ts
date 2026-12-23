@@ -1,3 +1,4 @@
+import { boxInsideBoardPolygonNm } from './boardGeometry.js';
 import { moveBox, pose } from './pose.js';
 import { placementBox } from './assembly.js';
 import type { Proposal } from './peripheralPlan.js';
@@ -80,7 +81,11 @@ export function verifyReadback(before: Scene, result: Scene, plan: Proposal) {
         requireState(actual.every(c=>c===b || clear(c.id===plan.anchor || moves.has(c.id)
           ? placementBox(plan,c) : c.bounds,zone,GAP)),`回读装配留空不符：${a.ref}`);
       }
-      requireState(contains(usable, b.bounds) && actual.every(c => c === b || clear(c.bounds, b.bounds, GAP)) &&
+      const polyOk =
+        !before.boardPolygon || before.boardPolygon.length < 3 || before.boardOutlineKind === 'rect'
+          ? true
+          : boxInsideBoardPolygonNm(b.bounds, before.boardPolygon, before.boardHoles ?? [], EDGE);
+      requireState(contains(usable, b.bounds) && polyOk && actual.every(c => c === b || clear(c.bounds, b.bounds, GAP)) &&
         result.obstacles.every(o => clear(o.bounds, b.bounds, GAP)), `回读间距不符：${a.ref}`);
     }
   }
@@ -191,8 +196,13 @@ export function verifyCombinedReadback(
           `回读装配留空不符：${a.ref}`,
         );
       }
+      const polyOk =
+        !before.boardPolygon || before.boardPolygon.length < 3 || before.boardOutlineKind === 'rect'
+          ? true
+          : boxInsideBoardPolygonNm(b.bounds, before.boardPolygon, before.boardHoles ?? [], EDGE);
       requireState(
         contains(usable, b.bounds) &&
+          polyOk &&
           actual.every((c) => c === b || clear(c.bounds, b.bounds, GAP)) &&
           baseObstacles.every((o) => clear(o.bounds, b.bounds, GAP)),
         `回读间距不符：${a.ref}`,

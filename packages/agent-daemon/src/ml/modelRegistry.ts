@@ -1,15 +1,16 @@
 /**
- * Unified neural model registry (roster: `tools/MODEL_ROSTER.md`).
+ * Unified neural model registry (`packages/agent-assets/models/manifest.json`).
  *
  * Wraps the persistent ORT binary-frame worker (`OrtWorkerManager` + `scripts/ort_worker.py`) behind a
  * lazy singleton and the packaged `packages/agent-assets/models/manifest.json`:
  *
- *   draft                 -> Draft        (SchLayoutGPS v3)
- *   draft_judge           -> Draft-Judge  (SchCriticGNN v3)
- *   micro_fast            -> Micro v3.5 Full-120   (fast tier, K=8)
- *   micro_turbo           -> Micro v3.6 DoMinO     (turbo tier, K=12)
- *   micro_judge_balanced  -> Micro-Judge v2.6 DAgger-3
- *   micro_judge_copper    -> Micro-Judge v2.7 ListCal (extreme copper mode)
+ *   draft                 -> Draft        (SchLayoutGPS v3.3 3-CAD Scratch)
+ *   draft_judge           -> Draft-Judge  (SchCriticGNN v3.3 3-CAD Scratch)
+ *   macro                 -> Macro        (BoardFlow-HG v2.5 3-CAD Scratch)
+ *   micro_fast            -> Micro v4.0 3-CAD Scratch (fast tier, K=12, NMS Top-2)
+ *   micro_turbo           -> Micro v4.0 3-CAD Scratch (turbo tier, K=12, NMS Top-4)
+ *   micro_judge_balanced  -> Micro-Judge v3.1 VeriHGN Balanced
+ *   micro_judge_copper    -> Micro-Judge v3.1 VeriHGN Copper (extreme copper mode)
  *
  * Contract (graceful degradation, never throws): every public call resolves; callers receive
  * `{ ok: false, code, error }` when Python / onnxruntime / the model file is missing, disabled, times out
@@ -199,24 +200,32 @@ function uniq(list: Array<string | undefined | null>): string[] {
   return out;
 }
 
-/** Locate the packaged neural model manifest (prefers runtime `pi-home/models` for standalone releases). */
+/**
+ * Locate the packaged neural model manifest.
+ * - Explicit env overrides (`EDA_NEURAL_MODEL_DIR`, `EDA_PI_HOME`, `PI_CODING_AGENT_DIR`) always win first
+ *   (so standalone `release/` launchers and test fixtures bind cleanly to their own `pi-home/models`).
+ * - In monorepo source checkouts without explicit env overrides, prefer live `packages/agent-assets/models`
+ *   ahead of `release/agent/pi-home/models` (matching `findGnnModelAssets()` in `rustCoreBridge.ts` and
+ *   preventing split-brain between new Sense weights and stale release ORT weights).
+ */
 export function findNeuralModelManifest(explicit?: string): string | null {
-  let piHomeModels: string | undefined;
+  const explicitPiHome = process.env.EDA_PI_HOME?.trim() || process.env.PI_CODING_AGENT_DIR?.trim();
+  let fallbackPiHomeModels: string | undefined;
   try {
     const piHome = resolvePiHomeDir();
-    if (piHome) piHomeModels = path.resolve(piHome, 'models');
+    if (piHome) fallbackPiHomeModels = path.resolve(piHome, 'models');
   } catch {
     // ignore
   }
   const dirs = uniq([
     process.env.EDA_NEURAL_MODEL_DIR,
-    process.env.EDA_PI_HOME ? path.resolve(process.env.EDA_PI_HOME, 'models') : undefined,
-    piHomeModels,
-    path.resolve(thisDir, '../../pi-home/models'),
-    path.resolve(thisDir, '../../../pi-home/models'),
+    explicitPiHome ? path.resolve(explicitPiHome, 'models') : undefined,
     path.resolve(thisDir, '../../../agent-assets/models'),
     path.resolve(thisDir, '../../../../packages/agent-assets/models'),
     path.resolve(process.cwd(), 'packages/agent-assets/models'),
+    path.resolve(thisDir, '../../pi-home/models'),
+    path.resolve(thisDir, '../../../pi-home/models'),
+    fallbackPiHomeModels,
     path.resolve(process.cwd(), 'release/agent/pi-home/models'),
   ]);
   const files = uniq([explicit, ...dirs.map((d) => path.join(d, 'manifest.json'))]);
@@ -232,6 +241,10 @@ export function resolvePythonCandidates(configuredPythonBin?: string): string[] 
   const roots = uniq([path.resolve(thisDir, '../../../..'), process.cwd(), path.resolve(process.cwd(), '../..')]);
   const venvs: string[] = [];
   for (const root of roots) {
+    for (const localVenv of ['.venv-ort', '.venv']) {
+      const p = path.join(root, localVenv, exe);
+      if (existsSync(p)) venvs.push(p);
+    }
     for (const lab of ['pcb-layout-gen-lab', 'pcb-gnn-lab', 'pcb-sch-lab', 'pcb-macro-lab']) {
       const p = path.join(root, 'tools', lab, '.venv', exe);
       if (existsSync(p)) venvs.push(p);

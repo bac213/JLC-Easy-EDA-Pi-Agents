@@ -125,8 +125,16 @@ components:
     pins:
       "1": "1"
       "2": "2"
+  - ref: R2
+    value: 10k
+    pkg: 0402
+    pins:
+      "1": "1"
+      "2": "2"
 nets:
-  VBUS_5V: ["U1.1", "U1.3"]
+  VBUS_5V: ["U1.1"]
+  PWR_EN: ["U1.3", "R2.1"]
+  USB_DP: ["R2.2"]
   VDD_3V3: ["U1.5", "R1.1"]
   GND: ["U1.2", "R1.2"]
 ports:
@@ -204,6 +212,101 @@ tasks:
     const badRes = await savePlanFiles(tmpDir, { plan_yaml: partialYaml, plan_md: '# Plan\n' });
     assert.equal(badRes.ok, false);
     assert.match(badRes.error ?? '', /canvas_region\.y/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('selection submit_artifact rejects signal ports missing from nets while allowing passthrough power ports', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-port-nets-guard-'));
+  try {
+    // 1. Signal ports (CAN_TX / SPI_SCLK) missing in nets must be hard-rejected
+    const missingSignalsYaml = `
+task_id: "T2-mcu-core"
+module: "MSPM0G3507 最小系统"
+components:
+  - ref: U1
+    part: "MSPM0G3507"
+    pkg: "LQFP-64"
+    lcsc: "C22389960"
+    eda_device_uuid: "uuid-mcu"
+    pins:
+      "5": "PA12_CAN_TX"
+      "6": "PA13_CAN_RX"
+      "40": "VDD"
+      "41": "VSS"
+nets:
+  VDD_3V3: ["U1.40"]
+  GND: ["U1.41"]
+ports:
+  - name: "VDD_3V3"
+    dir: "power"
+  - name: "GND"
+    dir: "power"
+  - name: "CAN_TX"
+    dir: "out"
+  - name: "CAN_RX"
+    dir: "in"
+`;
+    const badRes = await submitModuleArtifact(tmpDir, {
+      task_id: 'T2-mcu-core',
+      role: 'selection',
+      finalize: true,
+      summary: 'missing signal nets',
+      circuit_yaml: missingSignalsYaml,
+    });
+    assert.equal(badRes.ok, false);
+    assert.ok(
+      Array.isArray(badRes.validation_errors) &&
+        badRes.validation_errors.some((e) => e.includes('对外信号端口未落网') && e.includes('CAN_TX') && e.includes('CAN_RX')),
+      `expected missing signal port hard error, got: ${JSON.stringify(badRes)}`,
+    );
+
+    // 2. Once signal ports are wired in nets, a passthrough power port (VBUS_5V) not in nets is allowed with warning
+    const validWithPassthroughYaml = `
+task_id: "T2-mcu-core"
+module: "MSPM0G3507 最小系统"
+components:
+  - ref: U1
+    part: "MSPM0G3507"
+    pkg: "LQFP-64"
+    lcsc: "C22389960"
+    eda_device_uuid: "uuid-mcu"
+    pins:
+      "5": "PA12_CAN_TX"
+      "6": "PA13_CAN_RX"
+      "40": "VDD"
+      "41": "VSS"
+nets:
+  VDD_3V3: ["U1.40"]
+  GND: ["U1.41"]
+  CAN_TX: ["U1.5"]
+  CAN_RX: ["U1.6"]
+ports:
+  - name: "VDD_3V3"
+    dir: "power"
+  - name: "GND"
+    dir: "power"
+  - name: "VBUS_5V"
+    dir: "power"
+    spec: "来自 T1，仅供 T4 排针使用，本页不消耗"
+  - name: "CAN_TX"
+    dir: "out"
+  - name: "CAN_RX"
+    dir: "in"
+`;
+    const okRes = await submitModuleArtifact(tmpDir, {
+      task_id: 'T2-mcu-core',
+      role: 'selection',
+      finalize: true,
+      summary: 'all signals wired, VBUS passthrough',
+      circuit_yaml: validWithPassthroughYaml,
+    });
+    assert.equal(okRes.ok, true, `expected ok=true, got: ${JSON.stringify(okRes)}`);
+    assert.ok(
+      Array.isArray(okRes.warnings) && okRes.warnings.some((w) => w.includes('VBUS_5V')),
+      `expected passthrough power warning, got: ${JSON.stringify(okRes.warnings)}`,
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

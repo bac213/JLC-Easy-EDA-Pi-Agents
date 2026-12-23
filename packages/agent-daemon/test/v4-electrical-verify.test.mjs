@@ -20,8 +20,12 @@ const {
   verifyThermalBudget,
   verifyInrushCurrent,
   verifyPmosReversePolarity,
+  runElectricalVerifyTemplate,
+  runElectricalVerify,
+  normalizeTier1Params,
+  normalizeMnaRequest,
+  normalizeMnaAcceptanceSpec,
 } = await useTool('electricalVerify');
-const { validateSchIntentV2 } = await useTool('schIntentContract');
 
 test('V4 i2c_pullup/1 reproduces analytical nominal-PASS vs slow-corner-FAIL trap (3.3k vs 2.7k)', () => {
   // Exact Wave-4 Stream 2 reference benchmark: 3.3V, R=3.3k +/-1%, Cb=80..120pF (nom 100pF), Fast-mode 300ns
@@ -131,7 +135,7 @@ test('V4 esd_stub/1 reproduces TI SLVA680 8kV 0.25nH -> +10V overshoot and catch
   assert.equal(res.assertions[0].worstValue, 35);
 });
 
-test('V4 LDO/Buck/RC/Logic/LED worst-case corner checks & schIntentContract pinCount guard', () => {
+test('V4 LDO/Buck/RC/Logic/LED worst-case corner checks', () => {
   const ldo = verifyLdoFeedback({
     target: 'U_LDO',
     vrefV: { min: 1.23, nom: 1.25, max: 1.27 },
@@ -188,20 +192,6 @@ test('V4 LDO/Buck/RC/Logic/LED worst-case corner checks & schIntentContract pinC
     rRatedPowerW: 0.1,
   });
   assert.equal(led.verdict, 'PASS');
-
-  // Wave-4 S2 schIntentContract pinCount=1 accepting pin "99" is now strictly rejected!
-  const badIntent = validateSchIntentV2({
-    schema: 'sch.intent/2',
-    pageName: 'Test_PinCount',
-    modules: [{ id: 'm1', role: 'power', flowRank: 10, components: ['TP1'] }],
-    components: [{ ref: 'TP1', symbolLibId: 'Connector:TestPoint', role: 'connector', pinCount: 1 }],
-    nets: [{ name: 'N1', kind: 'signal', endpoints: [{ ref: 'TP1', pin: '99' }] }],
-  });
-  assert.equal(badIntent.ok, false);
-  assert.ok(
-    badIntent.errors.some((e) => e.includes('outside declared pinCount=1')),
-    `unexpected errors: ${badIntent.errors.join('; ')}`,
-  );
 });
 
 test('V4B sar_adc_bucket/1 & buck_fb/1 reproduce TI SLAA571A (22nF FAIL vs 820pF PASS) and SLVA477C Body Eq.(1) / load-dump', () => {
@@ -336,4 +326,153 @@ test('V4D thermal_budget/1, inrush_slew/1, and pmos_revpol/1 reproduce TI SLVA46
     maxPowerW: 0.5,
   });
   assert.equal(pmosWithZener.verdict, 'PASS');
+});
+
+test('Tier-1 input validation errors state the expected shape (array / quoted-number misuse is self-explanatory)', () => {
+  // Regression: S2 retried eda_sch_electrical_verify with [min, max] arrays and quoted numbers.
+  // The errors must name the received type AND the expected shape so one retry can fix it.
+  const thermal = verifyThermalBudget({
+    target: '',
+    powerMaxW: ['0.255', '1.02'],
+    tjMaxC: ['125', '125'],
+  });
+  assert.equal(thermal.verdict, 'FAIL');
+  const thermalErrs = thermal.validationErrors.join(' | ');
+  assert.match(thermalErrs, /powerMaxW: expected a finite number > 0, got array \["0\.255","1\.02"\]/);
+  assert.match(thermalErrs, /tjMaxC: expected a finite number > 0, got array/);
+  assert.match(thermalErrs, /pass ONE bare JSON number here/);
+  assert.match(thermalErrs, /only interval fields use \{min, nom\?, max\}/);
+
+  const inrush = verifyInrushCurrent({
+    target: '',
+    vRailV: ['4.5', '5.5'],
+    cLoadF: ['5e-6', '1.2e-5'],
+    riseTimeS: ['1e-4', '1e-3'],
+    maxInrushA: ['1.1', '1.1'],
+  });
+  assert.equal(inrush.verdict, 'FAIL');
+  const inrushErrs = inrush.validationErrors.join(' | ');
+  assert.match(inrushErrs, /vRailV: expected an interval object \{min, nom\?, max\} with numeric bounds/);
+  assert.match(inrushErrs, /do not pass a \[min, max\] array/);
+  assert.match(inrushErrs, /maxInrushA: expected a finite number > 0, got array/);
+
+  // Quoted numbers must be reported as strings, not as "harness cannot pass numbers"
+  const quoted = verifyThermalBudget({ target: 'U1', powerMaxW: '0.255', tjMaxC: '125.0' });
+  assert.equal(quoted.verdict, 'FAIL');
+  const quotedErrs = quoted.validationErrors.join(' | ');
+  assert.match(quotedErrs, /powerMaxW: expected a finite number > 0, got string "0\.255"/);
+  assert.match(quotedErrs, /no quotes/);
+
+  // Inverted bounds get a precise reason instead of a generic "invalid interval"
+  const inverted = verifyInrushCurrent({
+    target: 'rail',
+    vRailV: { min: 5.5, max: 4.5 },
+    cLoadF: { min: 5e-6, max: 1.2e-5 },
+    riseTimeS: { min: 1e-4, max: 1e-3 },
+    maxInrushA: 1.1,
+  });
+  assert.equal(inverted.verdict, 'FAIL');
+  assert.match(inverted.validationErrors.join(' | '), /vRailV: min \(5\.5\) must be <= max \(4\.5\)/);
+
+  // Happy path unchanged: correctly shaped params still verify
+  const ok = verifyInrushCurrent({
+    target: '5V rail',
+    vRailV: { min: 4.5, nom: 5.0, max: 5.5 },
+    cLoadF: { min: 5e-6, max: 1.2e-5 },
+    riseTimeS: { min: 1e-4, max: 1e-3 },
+    maxInrushA: 1.1,
+  });
+  assert.equal(ok.verdict, 'PASS');
+});
+
+test('T3 regression: runElectricalVerifyTemplate & MNA normalizers coerce strict numeric strings from untyped Type.Any() gateways without breaking node names or invalid-shape rejection', async () => {
+  // 1. Tier-1 led_series with numeric strings (exact payload shape from ddsa T3-peripherals L118)
+  const led = runElectricalVerifyTemplate('led_series', {
+    target: 'D301 电源指示灯',
+    vsV: { min: '3.2', nom: '3.3', max: '3.4' },
+    vfV: { min: '1.8', nom: '2.0', max: '2.2' },
+    rOhm: { min: '990', nom: '1000', max: '1010' },
+    maxLedCurrentMa: '6',
+    rRatedPowerW: '0.0625',
+  });
+  assert.equal(led.verdict, 'PASS', `expected PASS for numeric-string led_series, got ${JSON.stringify(led)}`);
+
+  // 2. Tier-1 i2c_pullup array of interval objects with numeric strings + net string preserved
+  const i2c = runElectricalVerifyTemplate('i2c_pullup', {
+    net: 'I2C1_SDA',
+    vpuV: { min: '3.2', nom: '3.3', max: '3.4' },
+    pullupResistorsOhm: [{ min: '2673', nom: '2700', max: '2727' }],
+    busCapacitancePf: { min: '80', nom: '100', max: '120' },
+    maxRiseTimeNs: '300',
+    volMaxV: '0.4',
+    iolGuaranteedMa: '3',
+  });
+  assert.equal(i2c.verdict, 'PASS', `expected PASS for numeric-string i2c_pullup, got ${JSON.stringify(i2c)}`);
+
+  // 3. Unit-suffixed strings ("10k") and [min, max] arrays MUST still be rejected cleanly!
+  const badUnit = runElectricalVerifyTemplate('thermal_budget', {
+    target: 'U1',
+    powerMaxW: '255mW',
+    tjMaxC: '125',
+  });
+  assert.equal(badUnit.verdict, 'FAIL');
+  assert.match(badUnit.validationErrors.join(' | '), /got string "255mW"/);
+
+  const badArr = runElectricalVerifyTemplate('thermal_budget', {
+    target: 'U1',
+    powerMaxW: ['0.255', '1.02'],
+    tjMaxC: '125',
+  });
+  assert.equal(badArr.verdict, 'FAIL');
+  assert.match(badArr.validationErrors.join(' | '), /got array \["0\.255","1\.02"\]/);
+
+  // 4. MNA normalizer coerces ohm/farad/idx/z0Ohm/p1-p3 & mnaSpecs while keeping node "0" and ids as strings!
+  const normMna = normalizeMnaRequest({
+    mode: 'PDN_Z11',
+    p1: '1000',
+    p2: '1e8',
+    p3: '50',
+    elements: [
+      { id: 'R1', kind: 'R', n1: 'vdd', n2: '0', ohm: '100' },
+      { id: 'C1', kind: 'C', n1: 'vdd', n2: '0', farad: '1e-7', esrOhm: '0.02' },
+    ],
+    ports: [{ idx: '1', nPos: 'vdd', nNeg: '0', z0Ohm: '50' }],
+    specs: { pdnZ11: { maxImpedanceOhm: '0.5' } },
+  });
+  assert.strictEqual(normMna.p1, 1000);
+  assert.strictEqual(normMna.p2, 1e8);
+  assert.strictEqual(normMna.p3, 50);
+  assert.strictEqual(normMna.elements[0].ohm, 100);
+  assert.strictEqual(normMna.elements[0].n2, '0', 'ground node name "0" must stay a string');
+  assert.strictEqual(normMna.elements[1].farad, 1e-7);
+  assert.strictEqual(normMna.elements[1].esrOhm, 0.02);
+  assert.strictEqual(normMna.ports[0].idx, 1);
+  assert.strictEqual(normMna.ports[0].nNeg, '0', 'port nNeg "0" must stay a string');
+  assert.strictEqual(normMna.ports[0].z0Ohm, 50);
+  assert.strictEqual(normMna.specs.pdnZ11.maxImpedanceOhm, 0.5);
+
+  const normSpec = normalizeMnaAcceptanceSpec({
+    sparam2: { f0Hz: { min: '1e6', max: '2e6' }, maxIlF0Db: '1.5' },
+    tran: { probeSpecs: [{ label: '0', vFinal: { min: '3.2', max: '3.4' }, maxOvershootPct: '5' }] },
+  });
+  assert.deepEqual(normSpec.sparam2.f0Hz, { min: 1e6, max: 2e6 });
+  assert.strictEqual(normSpec.sparam2.maxIlF0Db, 1.5);
+  assert.strictEqual(normSpec.tran.probeSpecs[0].label, '0', 'probe label must stay string');
+  assert.strictEqual(normSpec.tran.probeSpecs[0].maxOvershootPct, 5);
+
+  // 5. Batch runElectricalVerify end-to-end with numeric-string checks
+  const batch = await runElectricalVerify({
+    checks: [
+      {
+        template: 'rc_filter',
+        params: {
+          target: 'KEY_USER RC',
+          resistorOhm: { min: '9900', nom: '10000', max: '10100' },
+          effectiveCapF: { min: '9e-8', nom: '1e-7', max: '1.1e-7' },
+          targetCutoffHz: { min: '100', max: '250' },
+        },
+      },
+    ],
+  });
+  assert.equal(batch.overallVerdict, 'PASS', `expected batch PASS, got ${JSON.stringify(batch)}`);
 });

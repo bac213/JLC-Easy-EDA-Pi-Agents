@@ -258,7 +258,7 @@ export async function previewCopperMaterialized(
       });
     } else {
       obstacles.push({
-        layer: o.type === 'Via' ? 12 : o.layer,
+        layer: o.type === 'Via' || o.type === 'BoardVoid' || o.layer === 11 ? 12 : o.layer,
         net: o.net,
         bounds: o.bounds,
       });

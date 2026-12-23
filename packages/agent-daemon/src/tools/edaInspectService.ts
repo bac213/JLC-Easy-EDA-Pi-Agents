@@ -2,7 +2,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { deflateSync, inflateRawSync, inflateSync } from 'node:zlib';
 import type { EdaBridge } from '../bridge/edaBridge.js';
-import { computeSheetSafeAreaLive, getSymbolGeometry, type BBox } from './edaGeometry.js';
+import {
+  computeSheetSafeAreaLive,
+  getSymbolGeometry,
+  matchSheetPresetKey,
+  roundHalf,
+  SHEET_PRESETS,
+  type BBox,
+  type SheetSafeArea,
+} from './edaGeometry.js';
 
 interface NetlistPinInfo {
   name?: string;
@@ -789,16 +797,36 @@ export async function getProjectOverview(bridge: EdaBridge) {
   };
 }
 
+export class CanvasLockCancelledError extends Error {
+  constructor(message = 'Client disconnected before acquiring canvas lock') {
+    super(message);
+    this.name = 'CanvasLockCancelledError';
+  }
+}
+
 /**
  * Lightweight FIFO async mutex for serializing EasyEDA Pro active-tab operations.
  * EasyEDA Pro has a single global active document tab across all RPC calls; wrapping each
  * atomic tool call (ensureTargetSchematicPage + read/write) in this mutex guarantees multiple
  * concurrent script subsessions on different pages NEVER race or draw onto each other's sheet!
+ *
+ * When `opts.isCancelled()` returns true by the time a queued request reaches the front of the
+ * mutex (e.g. HTTP client already aborted or timed out), the callback is skipped immediately
+ * instead of needlessly occupying the lock and blocking live requests behind it.
  */
-export function createCanvasMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
+export function createCanvasMutex(): <T>(
+  fn: () => Promise<T>,
+  opts?: { isCancelled?: () => boolean },
+) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve();
-  return <T>(fn: () => Promise<T>): Promise<T> => {
-    const run = tail.then(fn, fn);
+  return <T>(fn: () => Promise<T>, opts?: { isCancelled?: () => boolean }): Promise<T> => {
+    const runNext = () => {
+      if (opts?.isCancelled?.()) {
+        throw new CanvasLockCancelledError();
+      }
+      return fn();
+    };
+    const run = tail.then(runNext, runNext);
     tail = run.then(
       () => undefined,
       () => undefined,
@@ -1003,15 +1031,493 @@ export async function renameSchematicPageVerified(
   };
 }
 
+export interface SchematicPageTitleBlockFieldPatch {
+  value: string | number | boolean;
+  showTitle?: boolean;
+  showValue?: boolean;
+}
+
+export interface SchematicPagePropertiesInput {
+  /** Preset sheet size: A4 / A3 / A2 / A1 / A0 / LETTER / Custom */
+  page_size?: string;
+  /** Sheet width in schematic 10mil units (e.g. A3 = 1655, A4 = 1170) */
+  width?: number;
+  /** Sheet height in schematic 10mil units (e.g. A3 = 1170, A4 = 825) */
+  height?: number;
+  /** Show or hide the bottom-right title block (明细表). Newly created pages default to false. */
+  show_title_block?: boolean;
+  /** Show or hide the drawing border (边框). */
+  show_border?: boolean;
+  /** Title block corner position (e.g. "3" = bottom-right / 右下). */
+  title_block_position?: string;
+  /** Border zone/region start corner (e.g. "1" = top-left / 左上). */
+  region_start?: string;
+  /** Horizontal border zone count (X轴分区数量). */
+  x_region_count?: number;
+  /** Vertical border zone count (Y轴分区数量). */
+  y_region_count?: number;
+  /** Border blade width in 10mil units (刃带宽, e.g. 10 = 0.1inch). */
+  blade_width?: number;
+  /** Border color hex string (e.g. "#A000" or ""). */
+  border_color?: string;
+  /** Arbitrary title block fields (Company, Version, Drawed, Reviewed, Part Number, Name, Description, Page Size, etc.) */
+  title_block_fields?: Record<
+    string,
+    string | number | boolean | SchematicPageTitleBlockFieldPatch
+  >;
+}
+
+export const DEFAULT_NEW_PAGE_PROPERTIES: SchematicPagePropertiesInput = {
+  page_size: 'A3',
+  show_title_block: false,
+};
+
+function normalizePageSizeRequest(raw?: string): {
+  presetKey?: string;
+  canonicalName?: string;
+  isCustom?: boolean;
+  error?: string;
+} {
+  if (raw === undefined) return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  const upper = trimmed.toUpperCase();
+  if (upper === 'CUSTOM' || trimmed === '自定义') {
+    return { canonicalName: 'Custom', isCustom: true };
+  }
+  if (SHEET_PRESETS[upper]) {
+    return {
+      presetKey: upper,
+      canonicalName: upper === 'LETTER' ? 'Letter' : upper,
+    };
+  }
+  return {
+    error: `不支持的图幅尺寸 "${raw}"（合法值：A4 / A3 / A2 / A1 / A0 / LETTER / Custom）`,
+  };
+}
+
+function readTitleBlockNum(
+  tb: Record<string, { value?: unknown }> | undefined,
+  key: string,
+): number | undefined {
+  const v = tb?.[key]?.value;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+/**
+ * Configure schematic page properties (sheet size, width/height, border, title block visibility & fields)
+ * via EasyEDA Pro's `dmt_Schematic.modifySchematicPageTitleBlock` with active-page switching,
+ * 3-field normalization, defensive fallback across EDA kernel versions, and read-back verification.
+ */
+export async function configureSchematicPageProperties(
+  bridge: EdaBridge,
+  targetPage: string | undefined,
+  props: SchematicPagePropertiesInput,
+  opts: { skipPageSwitch?: boolean } = {},
+): Promise<{
+  ok: boolean;
+  page_uuid?: string;
+  page_name?: string;
+  applied_keys?: string[];
+  show_title_block?: boolean;
+  page_size?: string;
+  width?: number;
+  height?: number;
+  show_border?: boolean;
+  canvas?: SheetSafeArea;
+  warning?: string;
+  error?: string;
+}> {
+  if (!props || typeof props !== 'object') {
+    return { ok: false, error: 'update_page 缺少 page_properties 参数对象' };
+  }
+
+  const sizeNorm = normalizePageSizeRequest(props.page_size);
+  if (sizeNorm.error) {
+    return { ok: false, error: sizeNorm.error };
+  }
+  if (props.width !== undefined && (!Number.isFinite(props.width) || props.width < 300)) {
+    return { ok: false, error: `图页宽度 width=${String(props.width)} 无效（需 >= 300，单位 10mil；如 A3=1655）` };
+  }
+  if (props.height !== undefined && (!Number.isFinite(props.height) || props.height < 300)) {
+    return { ok: false, error: `图页高度 height=${String(props.height)} 无效（需 >= 300，单位 10mil；如 A3=1170）` };
+  }
+
+  const hasAnyProp =
+    sizeNorm.canonicalName !== undefined ||
+    props.width !== undefined ||
+    props.height !== undefined ||
+    props.show_title_block !== undefined ||
+    props.show_border !== undefined ||
+    props.title_block_position !== undefined ||
+    props.region_start !== undefined ||
+    props.x_region_count !== undefined ||
+    props.y_region_count !== undefined ||
+    props.blade_width !== undefined ||
+    props.border_color !== undefined ||
+    (props.title_block_fields !== undefined && Object.keys(props.title_block_fields).length > 0);
+
+  if (!hasAnyProp) {
+    return {
+      ok: false,
+      error:
+        'update_page 至少需要提供一个图页属性（page_size / width / height / show_title_block / show_border / title_block_position / region_start / x_region_count / y_region_count / blade_width / border_color / title_block_fields）',
+    };
+  }
+
+  let pageUuid = '';
+  let pageName = '';
+  let pageInfo: Record<string, unknown> | undefined;
+
+  if (!opts.skipPageSwitch && targetPage?.trim()) {
+    const sw = await ensureTargetSchematicPage(bridge, targetPage.trim());
+    if (!sw.ok) {
+      return { ok: false, error: sw.error ?? `无法切换到目标图页 "${targetPage.trim()}"` };
+    }
+    pageUuid = str(sw.pageUuid);
+    pageName = str(sw.pageName);
+    pageInfo = sw.pageInfo ?? undefined;
+  } else {
+    try {
+      const cur = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (cur && typeof cur === 'object') {
+        pageInfo = cur;
+        pageUuid = str(cur.uuid);
+        pageName = str(cur.name);
+      }
+    } catch {
+      // Non-fatal on minimal mocks
+    }
+  }
+
+  const readLatestPageInfo = async (): Promise<Record<string, unknown> | undefined> => {
+    if (pageUuid) {
+      try {
+        const info = (await bridge.callEda('dmt_Schematic.getSchematicPageInfo', [pageUuid], 6000)) as
+          | Record<string, unknown>
+          | undefined;
+        if (info && typeof info === 'object') return info;
+      } catch {
+        // Fallback below
+      }
+    }
+    try {
+      const cur = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (cur && typeof cur === 'object') return cur;
+    } catch {
+      // Ignore on minimal mocks
+    }
+    return undefined;
+  };
+
+  if (!pageInfo) {
+    pageInfo = await readLatestPageInfo();
+    if (pageInfo) {
+      pageUuid = pageUuid || str(pageInfo.uuid);
+      pageName = pageName || str(pageInfo.name);
+    }
+  }
+
+  const existingTb =
+    pageInfo?.titleBlockData && typeof pageInfo.titleBlockData === 'object'
+      ? (pageInfo.titleBlockData as Record<
+          string,
+          { showTitle?: unknown; showValue?: unknown; value?: unknown }
+        >)
+      : undefined;
+
+  const getVisibility = (
+    key: string,
+    defaultShowValue = false,
+  ): { showTitle: boolean; showValue: boolean } => {
+    const cur = existingTb?.[key];
+    return {
+      showTitle: cur?.showTitle === true,
+      showValue: typeof cur?.showValue === 'boolean' ? cur.showValue : defaultShowValue,
+    };
+  };
+
+  type TbEntry = { showTitle: boolean; showValue: boolean; value: unknown };
+  const tbData: Record<string, TbEntry> = {};
+
+  let targetWidth: number | undefined;
+  let targetHeight: number | undefined;
+
+  if (sizeNorm.presetKey) {
+    const preset = SHEET_PRESETS[sizeNorm.presetKey];
+    targetWidth = roundHalf(props.width ?? preset.width);
+    targetHeight = roundHalf(props.height ?? preset.height);
+    tbData['Size'] = { showTitle: false, showValue: false, value: sizeNorm.canonicalName };
+    tbData['Page Size'] = { ...getVisibility('Page Size', false), value: sizeNorm.canonicalName };
+    tbData['Width'] = { showTitle: false, showValue: false, value: targetWidth };
+    tbData['Height'] = { showTitle: false, showValue: false, value: targetHeight };
+  } else {
+    if (sizeNorm.isCustom) {
+      tbData['Size'] = { showTitle: false, showValue: false, value: 'Custom' };
+    }
+    if (props.width !== undefined) {
+      targetWidth = roundHalf(props.width);
+      tbData['Width'] = { showTitle: false, showValue: false, value: targetWidth };
+    }
+    if (props.height !== undefined) {
+      targetHeight = roundHalf(props.height);
+      tbData['Height'] = { showTitle: false, showValue: false, value: targetHeight };
+    }
+    if (targetWidth !== undefined && targetHeight !== undefined && !sizeNorm.isCustom) {
+      const matched = matchSheetPresetKey(targetWidth, targetHeight);
+      if (matched) {
+        const canonical = matched === 'LETTER' ? 'Letter' : matched;
+        tbData['Size'] = { showTitle: false, showValue: false, value: canonical };
+        tbData['Page Size'] = { ...getVisibility('Page Size', false), value: canonical };
+      }
+    }
+  }
+
+  if (props.show_border !== undefined) {
+    tbData['Border'] = { showTitle: false, showValue: false, value: props.show_border ? '1' : '0' };
+  }
+  if (props.title_block_position !== undefined && props.title_block_position.trim() !== '') {
+    tbData['Title Block Position'] = {
+      showTitle: false,
+      showValue: false,
+      value: props.title_block_position.trim(),
+    };
+  }
+  if (props.region_start !== undefined && props.region_start.trim() !== '') {
+    tbData['Region Start'] = {
+      showTitle: false,
+      showValue: false,
+      value: props.region_start.trim(),
+    };
+  }
+  if (props.x_region_count !== undefined && Number.isFinite(props.x_region_count)) {
+    tbData['X Region Count'] = {
+      showTitle: false,
+      showValue: false,
+      value: Math.max(1, Math.round(props.x_region_count)),
+    };
+  }
+  if (props.y_region_count !== undefined && Number.isFinite(props.y_region_count)) {
+    tbData['Y Region Count'] = {
+      showTitle: false,
+      showValue: false,
+      value: Math.max(1, Math.round(props.y_region_count)),
+    };
+  }
+  if (props.blade_width !== undefined && Number.isFinite(props.blade_width)) {
+    tbData['Blade Width'] = {
+      showTitle: false,
+      showValue: false,
+      value: Math.max(0, roundHalf(props.blade_width)),
+    };
+  }
+  if (props.border_color !== undefined) {
+    tbData['Color'] = { showTitle: false, showValue: false, value: props.border_color.trim() };
+  }
+
+  if (props.title_block_fields) {
+    for (const [rawKey, rawVal] of Object.entries(props.title_block_fields)) {
+      const key = rawKey.trim();
+      if (!key || rawVal === undefined) continue;
+      if (typeof rawVal === 'object' && rawVal !== null && 'value' in rawVal) {
+        const baseVis = getVisibility(key, true);
+        tbData[key] = {
+          showTitle: typeof rawVal.showTitle === 'boolean' ? rawVal.showTitle : baseVis.showTitle,
+          showValue: typeof rawVal.showValue === 'boolean' ? rawVal.showValue : baseVis.showValue,
+          value: rawVal.value,
+        };
+      } else {
+        tbData[key] = {
+          ...getVisibility(key, true),
+          value: rawVal,
+        };
+      }
+    }
+  }
+
+  const showTitleBlockArg =
+    typeof props.show_title_block === 'boolean' ? props.show_title_block : undefined;
+
+  const invokeModify = async (
+    showTb: boolean | undefined,
+    data: Record<string, TbEntry> | undefined,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const hasData = Boolean(data && Object.keys(data).length > 0);
+    if (showTb === undefined && !hasData) return { ok: true };
+    const args: unknown[] = hasData ? [showTb, data] : [showTb];
+    try {
+      const res = await bridge.callEda('dmt_Schematic.modifySchematicPageTitleBlock', args, 10000);
+      if (res === false) {
+        return { ok: false, error: 'dmt_Schematic.modifySchematicPageTitleBlock 返回 false' };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const warnings: string[] = [];
+  let appliedKeys = Object.keys(tbData);
+  let writeRes = await invokeModify(showTitleBlockArg, appliedKeys.length > 0 ? tbData : undefined);
+
+  // Defensive fallbacks for EasyEDA Pro kernel strictness on `Size` / `Width` / `Height`:
+  if (!writeRes.ok && appliedKeys.length > 0) {
+    // Fallback 1: if `Size` + `Width`/`Height` together triggered TypeError/INVALID_PARAM, send `Size` without Width/Height
+    if (tbData['Size'] && (tbData['Width'] || tbData['Height'])) {
+      const withoutWH: Record<string, TbEntry> = { ...tbData };
+      delete withoutWH['Width'];
+      delete withoutWH['Height'];
+      const retry1 = await invokeModify(showTitleBlockArg, withoutWH);
+      if (retry1.ok) {
+        writeRes = retry1;
+        appliedKeys = Object.keys(withoutWH);
+      }
+    }
+    // Fallback 2: if `Size` itself was rejected (e.g. Custom / Letter casing), send `Width`/`Height` + remaining fields without `Size`
+    if (!writeRes.ok && tbData['Size']) {
+      const withoutSize: Record<string, TbEntry> = { ...tbData };
+      delete withoutSize['Size'];
+      const retry2 = await invokeModify(showTitleBlockArg, withoutSize);
+      if (retry2.ok) {
+        writeRes = retry2;
+        appliedKeys = Object.keys(withoutSize);
+        warnings.push(`Size 键未被当前 EDA 内核接受，已回退通过 Width/Height 更新图幅`);
+      }
+    }
+    // Fallback 3: apply `showTitleBlock` standalone if combined call failed
+    if (!writeRes.ok && showTitleBlockArg !== undefined) {
+      const retry3 = await invokeModify(showTitleBlockArg, undefined);
+      if (retry3.ok) {
+        warnings.push(
+          `明细表可见性已更新为 ${showTitleBlockArg}，但部分图页属性未写入：${writeRes.error ?? '未知错误'}`,
+        );
+        writeRes = retry3;
+        appliedKeys = [];
+      }
+    }
+  }
+
+  if (!writeRes.ok) {
+    return {
+      ok: false,
+      ...(pageUuid ? { page_uuid: pageUuid } : {}),
+      ...(pageName ? { page_name: pageName } : {}),
+      error: `修改图页属性失败：${writeRes.error ?? '未知错误'}`,
+    };
+  }
+
+  // Read back & self-heal if EasyEDA Pro accepted `Size` without updating `Width`/`Height` (or vice versa)
+  let afterInfo = await readLatestPageInfo();
+  const afterTb =
+    afterInfo?.titleBlockData && typeof afterInfo.titleBlockData === 'object'
+      ? (afterInfo.titleBlockData as Record<string, { value?: unknown }>)
+      : undefined;
+
+  if (targetWidth !== undefined && targetHeight !== undefined && afterTb) {
+    const readW = readTitleBlockNum(afterTb, 'Width');
+    const readH = readTitleBlockNum(afterTb, 'Height');
+    if (
+      readW !== undefined &&
+      readH !== undefined &&
+      (Math.abs(readW - targetWidth) > 20 || Math.abs(readH - targetHeight) > 20)
+    ) {
+      const whFix = await invokeModify(undefined, {
+        Width: { showTitle: false, showValue: false, value: targetWidth },
+        Height: { showTitle: false, showValue: false, value: targetHeight },
+      });
+      if (whFix.ok) {
+        if (!appliedKeys.includes('Width')) appliedKeys.push('Width');
+        if (!appliedKeys.includes('Height')) appliedKeys.push('Height');
+        afterInfo = (await readLatestPageInfo()) ?? afterInfo;
+      } else {
+        warnings.push(
+          `回读尺寸仍为 ${readW}×${readH}（期望 ${targetWidth}×${targetHeight}），补写 Width/Height 失败：${whFix.error ?? ''}`,
+        );
+      }
+    }
+  }
+
+  if (
+    showTitleBlockArg !== undefined &&
+    afterInfo &&
+    typeof afterInfo.showTitleBlock === 'boolean' &&
+    afterInfo.showTitleBlock !== showTitleBlockArg
+  ) {
+    const tbFix = await invokeModify(showTitleBlockArg, {
+      'Title Block': { showTitle: false, showValue: false, value: showTitleBlockArg ? '1' : '0' },
+    });
+    if (tbFix.ok) {
+      afterInfo = (await readLatestPageInfo()) ?? afterInfo;
+    }
+  }
+
+  const finalInfo = afterInfo ?? pageInfo;
+  const finalTb =
+    finalInfo?.titleBlockData && typeof finalInfo.titleBlockData === 'object'
+      ? (finalInfo.titleBlockData as Record<string, { value?: unknown }>)
+      : undefined;
+
+  let canvas: SheetSafeArea | undefined;
+  try {
+    const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    canvas = await computeSheetSafeAreaLive(
+      bridge,
+      Array.isArray(rawComps) ? rawComps : [],
+      finalInfo,
+    );
+  } catch {
+    // Non-fatal on mocks that don't expose getAll
+  }
+
+  const finalWidth = readTitleBlockNum(finalTb, 'Width') ?? canvas?.sheet_size?.width ?? targetWidth;
+  const finalHeight = readTitleBlockNum(finalTb, 'Height') ?? canvas?.sheet_size?.height ?? targetHeight;
+  const finalShowTitleBlock =
+    typeof finalInfo?.showTitleBlock === 'boolean'
+      ? finalInfo.showTitleBlock
+      : (canvas?.show_title_block ?? showTitleBlockArg);
+  const finalShowBorder =
+    finalTb?.Border !== undefined
+      ? String(finalTb.Border.value ?? '1').trim() !== '0'
+      : (canvas?.show_border ?? props.show_border);
+
+  return {
+    ok: true,
+    ...(pageUuid ? { page_uuid: pageUuid } : {}),
+    ...(pageName ? { page_name: pageName } : {}),
+    applied_keys: showTitleBlockArg !== undefined ? ['showTitleBlock', ...appliedKeys] : appliedKeys,
+    ...(finalShowTitleBlock !== undefined ? { show_title_block: finalShowTitleBlock } : {}),
+    ...(canvas?.page_size ? { page_size: canvas.page_size } : sizeNorm.canonicalName ? { page_size: sizeNorm.canonicalName } : {}),
+    ...(finalWidth !== undefined ? { width: finalWidth } : {}),
+    ...(finalHeight !== undefined ? { height: finalHeight } : {}),
+    ...(finalShowBorder !== undefined ? { show_border: finalShowBorder } : {}),
+    ...(canvas ? { canvas } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
+  };
+}
+
 /**
  * Schematic "worktree" provisioner: ensure `targetPage` exists before launching a script subsession.
  * 1. Reuses exact matching existing page (by UUID or name);
  * 2. Else if a default blank page (e.g. "P1" with 0 parts & 0 wires) exists, renames and reuses it;
  * 3. Else creates a brand new schematic page with `targetPage` name, waiting on DMT_Project.waitForReady.
+ * Newly created or blank-reused pages are automatically configured to A3 (1655×1170) with title block hidden
+ * unless explicit `pageProperties` overrides are supplied.
  */
 export async function ensureOrCreateSchematicPage(
   bridge: EdaBridge,
   targetPage: string,
+  pageProperties?: SchematicPagePropertiesInput,
 ): Promise<{
   ok: boolean;
   action?: 'reused' | 'renamed_blank' | 'created' | 'reused_blank_unrenamed' | 'created_unrenamed';
@@ -1019,12 +1525,47 @@ export async function ensureOrCreateSchematicPage(
   pageUuid?: string;
   requestedName?: string;
   renameWarning?: string;
+  pageConfig?: {
+    applied: boolean;
+    page_size?: string;
+    width?: number;
+    height?: number;
+    show_title_block?: boolean;
+    warning?: string;
+  };
   error?: string;
 }> {
   const desired = targetPage.trim();
   if (!desired) {
     return { ok: false, error: 'ensureOrCreateSchematicPage 需要非空的 target_page 名称' };
   }
+
+  const applyPageDefaultsBestEffort = async (
+    pageUuid: string,
+    propsToApply: SchematicPagePropertiesInput,
+  ) => {
+    try {
+      const cfg = await configureSchematicPageProperties(bridge, pageUuid, propsToApply, {
+        skipPageSwitch: true,
+      });
+      if (cfg.ok) {
+        return {
+          applied: true,
+          ...(cfg.page_size ? { page_size: cfg.page_size } : {}),
+          ...(cfg.width !== undefined ? { width: cfg.width } : {}),
+          ...(cfg.height !== undefined ? { height: cfg.height } : {}),
+          ...(cfg.show_title_block !== undefined ? { show_title_block: cfg.show_title_block } : {}),
+          ...(cfg.warning ? { warning: cfg.warning } : {}),
+        };
+      }
+      return { applied: false, warning: cfg.error };
+    } catch (err) {
+      return {
+        applied: false,
+        warning: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
 
   const rawPages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 8000)) as
     | Array<Record<string, unknown>>
@@ -1037,13 +1578,36 @@ export async function ensureOrCreateSchematicPage(
     pages.find((p) => str(p.name).toLowerCase() === desiredLow);
 
   if (exact) {
+    const exactUuid = str(exact.uuid);
+    let pageConfig:
+      | {
+          applied: boolean;
+          page_size?: string;
+          width?: number;
+          height?: number;
+          show_title_block?: boolean;
+          warning?: string;
+        }
+      | undefined;
+    if (pageProperties && Object.keys(pageProperties).length > 0 && exactUuid) {
+      const sw = await ensureTargetSchematicPage(bridge, exactUuid);
+      if (sw.ok) {
+        pageConfig = await applyPageDefaultsBestEffort(exactUuid, pageProperties);
+      }
+    }
     return {
       ok: true,
       action: 'reused',
       pageName: str(exact.name) || desired,
-      pageUuid: str(exact.uuid),
+      pageUuid: exactUuid,
+      ...(pageConfig ? { pageConfig } : {}),
     };
   }
+
+  const effectiveNewPageProps: SchematicPagePropertiesInput = {
+    ...DEFAULT_NEW_PAGE_PROPERTIES,
+    ...(pageProperties ?? {}),
+  };
 
   // Check if there is a default empty blank page ("P1" / "Page1" / leftover empty "P2") we can cleanly rename and reuse
   const blankCandidates = pages.filter((p) => DEFAULT_BLANK_PAGE_NAME_RE.test(str(p.name)));
@@ -1066,6 +1630,7 @@ export async function ensureOrCreateSchematicPage(
       wRes.status === 'fulfilled' && Array.isArray(wRes.value) ? wRes.value.length : 1;
     if (partCount === 0 && wireCount === 0) {
       const renamed = await renameSchematicPageVerified(bridge, candUuid, desired);
+      const pageConfig = await applyPageDefaultsBestEffort(candUuid, effectiveNewPageProps);
       clearNetlistCache();
       if (!renamed.ok) {
         const fallbackName = renamed.actualName || str(blankCandidate.name) || 'P1';
@@ -1076,6 +1641,7 @@ export async function ensureOrCreateSchematicPage(
           pageUuid: candUuid,
           requestedName: desired,
           renameWarning: renamed.error ?? `空白页重命名为 "${desired}" 失败，已回退绑定真实存在的空白页 "${fallbackName}"`,
+          pageConfig,
         };
       }
       return {
@@ -1083,6 +1649,7 @@ export async function ensureOrCreateSchematicPage(
         action: 'renamed_blank',
         pageName: renamed.actualName || desired,
         pageUuid: candUuid,
+        pageConfig,
       };
     }
   }
@@ -1126,6 +1693,7 @@ export async function ensureOrCreateSchematicPage(
   await new Promise((r) => setTimeout(r, 350));
 
   const renamed = await renameSchematicPageVerified(bridge, newPageUuid, desired);
+  const pageConfig = await applyPageDefaultsBestEffort(newPageUuid, effectiveNewPageProps);
   clearNetlistCache();
   if (!renamed.ok) {
     const fallbackName = renamed.actualName || newPageUuid;
@@ -1136,6 +1704,7 @@ export async function ensureOrCreateSchematicPage(
       pageUuid: newPageUuid,
       requestedName: desired,
       renameWarning: renamed.error ?? `新建页重命名为 "${desired}" 失败，已回退绑定真实存在的新建页 "${fallbackName}"`,
+      pageConfig,
     };
   }
 
@@ -1144,6 +1713,7 @@ export async function ensureOrCreateSchematicPage(
     action: 'created',
     pageName: renamed.actualName || desired,
     pageUuid: newPageUuid,
+    pageConfig,
   };
 }
 
@@ -1463,6 +2033,75 @@ function rotationFromPinSide(side?: string): number {
   return 0;
 }
 
+async function captureActivePcbTabSnapshot(
+  bridge: EdaBridge,
+): Promise<{ uuid: string; tabId?: string } | null> {
+  try {
+    const doc = (await bridge.callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 4000)) as
+      | Record<string, unknown>
+      | undefined;
+    if (doc && Number(doc.documentType) === 3) {
+      const uuid = str(doc.uuid);
+      const tabId = str(doc.tabId) || undefined;
+      if (uuid) return { uuid, tabId };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function restorePcbTabSnapshot(
+  bridge: EdaBridge,
+  snap: { uuid: string; tabId?: string } | null,
+): Promise<boolean> {
+  if (!snap?.uuid) return false;
+  try {
+    const cur = (await bridge
+      .callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 4000)
+      .catch(() => null)) as Record<string, unknown> | null;
+    if (cur && Number(cur.documentType) === 3 && str(cur.uuid) === snap.uuid) {
+      return false;
+    }
+    if (snap.tabId) {
+      await bridge.callEda('dmt_EditorControl.activateDocument', [snap.tabId], 5000).catch(() => {});
+      const afterAct = (await bridge
+        .callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 3000)
+        .catch(() => null)) as Record<string, unknown> | null;
+      if (afterAct && Number(afterAct.documentType) === 3 && str(afterAct.uuid) === snap.uuid) {
+        return true;
+      }
+    }
+    const openRes = await bridge
+      .callEda('dmt_EditorControl.openDocument', [snap.uuid], 8000)
+      .catch(() => undefined);
+    if (typeof openRes === 'string' && openRes.trim()) {
+      await bridge.callEda('dmt_EditorControl.activateDocument', [openRes.trim()], 5000).catch(() => {});
+    }
+    await bridge
+      .callEda('dmt_EditorControl.waitForDocumentReady', [snap.uuid, 6000], 7000)
+      .catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveFirstSchematicPageUuid(bridge: EdaBridge): Promise<string | null> {
+  try {
+    const pages = (await bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 5000)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    if (Array.isArray(pages)) {
+      const first = pages.find((p) => str(p?.uuid));
+      if (first) return str(first.uuid);
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 export async function getSchematicPageSummary(
   bridge: EdaBridge,
   options: {
@@ -1473,107 +2112,57 @@ export async function getSchematicPageSummary(
     limit?: number;
   } = {},
 ) {
-  let curPage: Record<string, unknown> | null = null;
-  let rawComps: Array<Record<string, unknown>> = [];
-  let rawTexts: Array<Record<string, unknown>> = [];
-  let rawWires: unknown[] = [];
-  let readViaSourceCrossPage = false;
-
-  // Cross-page fast path via SCH_Document.getElementsInRegion (no tab switch needed when reading non-active page!)
-  if (options.target_page?.trim()) {
-    try {
-      const curActive = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
-        | Record<string, unknown>
-        | undefined;
-      const wantedLow = options.target_page.trim().toLowerCase();
-      const isAlreadyActive =
-        curActive &&
-        (str(curActive.uuid).toLowerCase() === wantedLow ||
-          str(curActive.name).toLowerCase() === wantedLow);
-
-      if (!isAlreadyActive) {
-        const srcId = await resolveSourcePageIdentity(bridge, options.target_page);
-        if (srcId) {
-          const elemRes = (await bridge.callEda(
-            'sch_Document.getElementsInRegion',
-            [
-              {
-                projectId: srcId.projectId,
-                schematicName: srcId.schematicName,
-                pageName: srcId.pageName,
-                region: { minX: -5000, minY: -5000, maxX: 10000, maxY: 10000 },
-              },
-            ],
-            10000,
-          )) as Record<string, unknown> | undefined;
-
-          if (elemRes && elemRes.ok === true && Array.isArray(elemRes.value)) {
-            const elems = elemRes.value as Array<Record<string, unknown>>;
-            curPage =
-              srcId.pageInfo ?? {
-                uuid: srcId.pageUuid,
-                name: srcId.pageName,
-                parentSchematicName: srcId.schematicName,
-              };
-            for (const el of elems) {
-              const t = str(el.type);
-              if (t === 'Component') {
-                rawComps.push({ ...el, componentType: 'part' });
-              } else if (t === 'NetFlag') {
-                rawComps.push({ ...el, componentType: 'netflag' });
-              } else if (t === 'NetPort') {
-                rawComps.push({ ...el, componentType: 'netport' });
-              } else if (t === 'Wire') {
-                rawWires.push(el);
-              } else if (t === 'Text') {
-                rawTexts.push(el);
-              }
-            }
-            readViaSourceCrossPage = true;
-          }
-        }
-      }
-    } catch {
-      // Fall back to standard active-tab switch below
-    }
-  }
-
-  if (!readViaSourceCrossPage) {
-    if (options.target_page?.trim()) {
-      const sw = await ensureTargetSchematicPage(bridge, options.target_page);
+  const pcbTabSnap = await captureActivePcbTabSnapshot(bridge);
+  try {
+    let curPage: Record<string, unknown> | null = null;
+    let rawComps: Array<Record<string, unknown>> = [];
+    let rawTexts: Array<Record<string, unknown>> = [];
+    let rawWires: unknown[] = [];
+    // NOTE: Do NOT shortcut `getSchematicPageSummary` through `sch_Document.getElementsInRegion`!
+    // Official EasyEDA Pro SDK (`ESCH_SourceElementType.NET_FLAG`) explicitly omits `NETPORT`,
+    // omits component Value/LCSC/Footprint metadata, and uses `text` instead of `content` —
+    // returning `netports_unique: 0` on multi-page concurrent runs and misleading agents into
+    // thinking their NetPorts vanished. Because `/api/eda/inspect/schematic` is already serialized
+    // under `withCanvasLock`, switching to `target_page` and reading live primitives is fast (~0.4s)
+    // and guarantees 100% complete parts, netflags, netports, texts, wires, and title-block canvas bounds.
+    // When invoked while EasyEDA Pro is currently on a PCB tab, temporarily switch to the target (or first)
+    // schematic page and automatically restore the PCB tab in `finally`!
+    const effectiveTargetPage =
+      options.target_page?.trim() || (pcbTabSnap ? (await resolveFirstSchematicPageUuid(bridge)) ?? '' : '');
+    if (effectiveTargetPage) {
+      const sw = await ensureTargetSchematicPage(bridge, effectiveTargetPage);
       if (!sw.ok) {
-        return { ok: false, error: sw.error ?? `切换至原理图页 "${options.target_page}" 失败` };
+        return { ok: false, error: sw.error ?? `切换至原理图页 "${effectiveTargetPage}" 失败` };
       }
     }
 
-    const [curPageRes, compsRes, textsRes, wiresRes] = await Promise.allSettled([
-      bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
-      bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000),
-      bridge.callEda('sch_PrimitiveText.getAll', [], 6000),
-      bridge.callEda('sch_PrimitiveWire.getAll', [], 8000),
-    ]);
+  const [curPageRes, compsRes, textsRes, wiresRes] = await Promise.allSettled([
+    bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
+    bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000),
+    bridge.callEda('sch_PrimitiveText.getAll', [], 6000),
+    bridge.callEda('sch_PrimitiveWire.getAll', [], 8000),
+  ]);
 
-    if (compsRes.status === 'rejected') {
-      return {
-        ok: false,
-        error: `读取当前原理图页失败（请确认当前窗口已打开原理图页）: ${compsRes.reason instanceof Error ? compsRes.reason.message : String(compsRes.reason)}`,
-      };
-    }
-
-    curPage =
-      curPageRes.status === 'fulfilled' && curPageRes.value && typeof curPageRes.value === 'object'
-        ? (curPageRes.value as Record<string, unknown>)
-        : null;
-    rawComps = Array.isArray(compsRes.value)
-      ? (compsRes.value as Array<Record<string, unknown>>)
-      : [];
-    rawTexts =
-      textsRes.status === 'fulfilled' && Array.isArray(textsRes.value)
-        ? (textsRes.value as Array<Record<string, unknown>>)
-        : [];
-    rawWires =
-      wiresRes.status === 'fulfilled' && Array.isArray(wiresRes.value) ? wiresRes.value : [];
+  if (compsRes.status === 'rejected') {
+    return {
+      ok: false,
+      error: `读取当前原理图页失败（请确认当前窗口已打开原理图页）: ${compsRes.reason instanceof Error ? compsRes.reason.message : String(compsRes.reason)}`,
+    };
   }
+
+  curPage =
+    curPageRes.status === 'fulfilled' && curPageRes.value && typeof curPageRes.value === 'object'
+      ? (curPageRes.value as Record<string, unknown>)
+      : null;
+  rawComps = Array.isArray(compsRes.value)
+    ? (compsRes.value as Array<Record<string, unknown>>)
+    : [];
+  rawTexts =
+    textsRes.status === 'fulfilled' && Array.isArray(textsRes.value)
+      ? (textsRes.value as Array<Record<string, unknown>>)
+      : [];
+  rawWires =
+    wiresRes.status === 'fulfilled' && Array.isArray(wiresRes.value) ? wiresRes.value : [];
 
   const filterLower = (options.filter ?? '').trim().toLowerCase();
   const includeCoords = options.include_coords === true;
@@ -1732,7 +2321,7 @@ export async function getSchematicPageSummary(
 
   const texts = rawTexts
     .map((t) => {
-      const content = str(t.content);
+      const content = str(t.content) || str(t.text);
       if (!content) return null;
       const mentioned: string[] = [];
       const seen = new Set<string>();
@@ -1825,6 +2414,9 @@ export async function getSchematicPageSummary(
     ...(wiresSummary ? { wires: wiresSummary } : {}),
     texts,
   };
+  } finally {
+    await restorePcbTabSnapshot(bridge, pcbTabSnap);
+  }
 }
 
 export async function queryNetlist(
@@ -2161,9 +2753,12 @@ export async function queryNetlist(
 
 export async function runDrcCheck(
   bridge: EdaBridge,
-  options: { strict?: boolean } = {},
+  options: { strict?: boolean; target_page?: string } = {},
 ) {
+  const pcbTabSnap = await captureActivePcbTabSnapshot(bridge);
+  try {
   const strict = options.strict === true;
+  const targetPageReq = (options.target_page ?? '').trim();
   const [drcRes, pagesRes] = await Promise.allSettled([
     bridge.callEda('sch_Drc.check', [strict, false, true], 20000),
     bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000),
@@ -2177,13 +2772,33 @@ export async function runDrcCheck(
   }
 
   const pageMap = new Map<string, string>();
+  const targetPageLabels = new Set<string>();
+  const targetPageUuids = new Set<string>();
+  let resolvedTargetPageName: string | undefined;
   if (pagesRes.status === 'fulfilled' && Array.isArray(pagesRes.value)) {
+    const reqLow = targetPageReq.toLowerCase();
     for (const p of pagesRes.value as Array<Record<string, unknown>>) {
       const u = str(p.uuid);
       const n = str(p.name);
       const sch = str(p.parentSchematicName);
-      if (u && n) pageMap.set(u, sch ? `${sch}/${n}` : n);
+      const fullLabel = sch && n ? `${sch}/${n}` : n;
+      if (u && n) pageMap.set(u, fullLabel);
+      if (
+        reqLow &&
+        (u.toLowerCase() === reqLow ||
+          n.toLowerCase() === reqLow ||
+          fullLabel.toLowerCase() === reqLow)
+      ) {
+        if (u) targetPageUuids.add(u.toLowerCase());
+        if (n) targetPageLabels.add(n.toLowerCase());
+        if (fullLabel) targetPageLabels.add(fullLabel.toLowerCase());
+        resolvedTargetPageName = fullLabel || n || u;
+      }
     }
+  }
+  if (targetPageReq && targetPageLabels.size === 0) {
+    targetPageLabels.add(targetPageReq.toLowerCase());
+    resolvedTargetPageName = targetPageReq;
   }
 
   const rawList = Array.isArray(drcRes.value)
@@ -2198,6 +2813,21 @@ export async function runDrcCheck(
 
   const errors: DrcEntry[] = [];
   const warnings: DrcEntry[] = [];
+  const targetErrors: DrcEntry[] = [];
+  const otherPageErrors: DrcEntry[] = [];
+  const targetWarnings: DrcEntry[] = [];
+
+  const matchesTargetPage = (sheetUuid: string, pageLabel?: string): boolean => {
+    if (!targetPageReq) return false;
+    if (sheetUuid && targetPageUuids.has(sheetUuid.toLowerCase())) return true;
+    if (pageLabel) {
+      const low = pageLabel.toLowerCase();
+      if (targetPageLabels.has(low)) return true;
+      const tail = low.includes('/') ? low.slice(low.lastIndexOf('/') + 1) : low;
+      if (targetPageLabels.has(tail)) return true;
+    }
+    return false;
+  };
 
   for (const row of rawList) {
     const type = str(row.type).toLowerCase();
@@ -2217,19 +2847,49 @@ export async function runDrcCheck(
       };
     });
     const entry: DrcEntry = { rule, count: rawPrims.length, items };
-    if (type === 'error' || type === 'fatalerror') errors.push(entry);
+    const isErr = type === 'error' || type === 'fatalerror';
+    if (isErr) errors.push(entry);
     else warnings.push(entry);
+
+    if (targetPageReq) {
+      const onTarget: Array<{ page?: string; name?: string; primitiveId?: string }> = [];
+      const onOther: Array<{ page?: string; name?: string; primitiveId?: string }> = [];
+      for (const p of rawPrims) {
+        const sheetUuid = str(p.sheet);
+        const page = pageMap.get(sheetUuid) ?? (sheetUuid || undefined);
+        const item = {
+          ...(page ? { page } : {}),
+          ...(str(p.name) ? { name: str(p.name) } : {}),
+          ...(str(p.primitiveId) ? { primitiveId: str(p.primitiveId) } : {}),
+        };
+        if (matchesTargetPage(sheetUuid, page)) onTarget.push(item);
+        else onOther.push(item);
+      }
+      if (isErr) {
+        if (onTarget.length > 0) targetErrors.push({ rule, count: onTarget.length, items: onTarget.slice(0, 30) });
+        if (onOther.length > 0) otherPageErrors.push({ rule, count: onOther.length, items: onOther.slice(0, 30) });
+      } else if (onTarget.length > 0) {
+        targetWarnings.push({ rule, count: onTarget.length, items: onTarget.slice(0, 30) });
+      }
+    }
   }
 
   const passed = strict
     ? errors.length === 0 && warnings.length === 0
     : errors.length === 0;
+  const targetPagePassed = targetPageReq
+    ? strict
+      ? targetErrors.length === 0 && targetWarnings.length === 0
+      : targetErrors.length === 0
+    : undefined;
   const status = passed ? '通过' : '不通过';
-  const summary = passed
-    ? warnings.length > 0
-      ? `通过（0 条错误，${warnings.length} 类警告）`
-      : '通过（无错误、无警告）'
-    : `不通过（${errors.length} 类错误，${warnings.length} 类警告）`;
+  const summary = targetPageReq
+    ? `${resolvedTargetPageName ?? targetPageReq} 页${targetPagePassed ? '通过' : '不通过'}（本页 ${targetErrors.length} 类错误 / ${targetWarnings.length} 类警告；全工程共 ${errors.length} 类错误 / ${warnings.length} 类警告${otherPageErrors.length > 0 ? '，含其他并行图页错误' : ''}）`
+    : passed
+      ? warnings.length > 0
+        ? `通过（0 条错误，${warnings.length} 类警告）`
+        : '通过（无错误、无警告）'
+      : `不通过（${errors.length} 类错误，${warnings.length} 类警告）`;
 
   return {
     ok: true,
@@ -2241,7 +2901,20 @@ export async function runDrcCheck(
     warning_count: warnings.length,
     errors,
     warnings,
+    ...(targetPageReq
+      ? {
+          target_page: resolvedTargetPageName ?? targetPageReq,
+          target_page_passed: targetPagePassed,
+          target_page_error_count: targetErrors.length,
+          target_page_warning_count: targetWarnings.length,
+          target_page_errors: targetErrors,
+          other_pages_error_count: otherPageErrors.length,
+        }
+      : {}),
   };
+  } finally {
+    await restorePcbTabSnapshot(bridge, pcbTabSnap);
+  }
 }
 
 interface SerializedEdaBlob {
@@ -2701,6 +3374,7 @@ export async function renderSchematicPage(
   }));
 
   const currentDocUuid = str(curDoc?.uuid);
+  const currentDocTabId = str(curDoc?.tabId);
   const currentPageUuid = str(curPage?.uuid);
   const currentPageName = str(curPage?.name);
   const currentSchematicName = str(curPage?.parentSchematicName);
@@ -3162,9 +3836,22 @@ export async function renderSchematicPage(
       error: `渲染原理图页失败: ${err instanceof Error ? err.message : String(err)}`,
     };
   } finally {
-    if (switched && restoreTab && currentDocUuid) {
+    if (switched && restoreTab && (currentDocTabId || currentDocUuid)) {
       try {
-        await bridge.callEda('dmt_EditorControl.openDocument', [currentDocUuid], 8000);
+        if (currentDocTabId) {
+          await bridge.callEda('dmt_EditorControl.activateDocument', [currentDocTabId], 5000).catch(() => {});
+        }
+        if (currentDocUuid) {
+          const openRes = await bridge.callEda('dmt_EditorControl.openDocument', [currentDocUuid], 8000);
+          if (typeof openRes === 'string' && openRes.trim()) {
+            await bridge
+              .callEda('dmt_EditorControl.activateDocument', [openRes.trim()], 5000)
+              .catch(() => {});
+          }
+          await bridge
+            .callEda('dmt_EditorControl.waitForDocumentReady', [currentDocUuid, 5000], 6000)
+            .catch(() => {});
+        }
       } catch {
         /* ignore restore failure */
       }
@@ -3183,20 +3870,25 @@ export async function getComponentPins(
     return { ok: false, error: '请至少提供一个 designators（如 ["U3"]）或 primitive_ids' };
   }
 
-  if (options.target_page?.trim()) {
+  const pcbTabSnap = await captureActivePcbTabSnapshot(bridge);
+  try {
+  const effectiveTargetPage =
+    options.target_page?.trim() || (pcbTabSnap ? (await resolveFirstSchematicPageUuid(bridge)) ?? '' : '');
+  if (effectiveTargetPage) {
     // Fast cross-page pin read via SCH_Document.getElementsInRegion + SCH_SourcePin.getGeometry (no tab switch!)
     try {
       const curActive = (await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000)) as
         | Record<string, unknown>
         | undefined;
-      const wantedLow = options.target_page.trim().toLowerCase();
+      const wantedLow = effectiveTargetPage.toLowerCase();
       const isAlreadyActive =
+        !pcbTabSnap &&
         curActive &&
         (str(curActive.uuid).toLowerCase() === wantedLow ||
           str(curActive.name).toLowerCase() === wantedLow);
 
       if (!isAlreadyActive) {
-        const srcId = await resolveSourcePageIdentity(bridge, options.target_page);
+        const srcId = await resolveSourcePageIdentity(bridge, effectiveTargetPage);
         if (srcId) {
           const elemRes = (await bridge.callEda(
             'sch_Document.getElementsInRegion',
@@ -3298,9 +3990,9 @@ export async function getComponentPins(
       // Fallback to active-tab switch below
     }
 
-    const sw = await ensureTargetSchematicPage(bridge, options.target_page);
+    const sw = await ensureTargetSchematicPage(bridge, effectiveTargetPage);
     if (!sw.ok) {
-      return { ok: false, error: sw.error ?? `切换至原理图页 "${options.target_page}" 失败` };
+      return { ok: false, error: sw.error ?? `切换至原理图页 "${effectiveTargetPage}" 失败` };
     }
   }
 
@@ -3460,6 +4152,9 @@ export async function getComponentPins(
   );
 
   return { ok: true, components: results };
+  } finally {
+    await restorePcbTabSnapshot(bridge, pcbTabSnap);
+  }
 }
 
 /**

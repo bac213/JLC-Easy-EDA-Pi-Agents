@@ -26,19 +26,25 @@ import {
   type NeuralModelRegistry,
 } from '../ml/modelRegistry.js';
 import { placementBox } from './assembly.js';
+import { boxInsideBoardPolygonNm } from './boardGeometry.js';
 import {
   classifyGnnComponent,
   classifyGnnNet,
   COMP_CATEGORIES,
   parseCapacitanceF,
+  parseFrequencyHz,
+  parseInductanceH,
   parseResistanceOhm,
   ROLE_CLASSES,
   type AnchorGnnPrior,
   type CompCategory,
 } from './gnnSubcircuit.js';
+import { normalizeRef, type ModuleWorkOrder } from './macroWorkOrder.js';
+import { resolveNetRoutingRule } from './localStageService.js';
 import { pairedBranches, type PairChannel } from './pairedPlacement.js';
-import { placementPolicy, type Placement, type Proposal } from './peripheralPolicy.js';
-import { peripheralScope } from './peripheralScope.js';
+import type { BoundsNm } from './padBounds.js';
+import { placementPolicy, validateProposalAgainstWorkOrder, type Placement, type Proposal } from './peripheralPolicy.js';
+import { peripheralScope, scopeSceneToWorkOrder, workOrderRegionBoundsNm } from './peripheralScope.js';
 import { anchorExit, measure } from './placementQuality.js';
 import { canTurn, canTurnCap, moveBox, movePoint, pose, type Turn } from './pose.js';
 import { buildRelaxedProposal, type RelaxedPlanBuildResult, type RelaxedTopologySeed } from './relaxedPlan.js';
@@ -69,6 +75,19 @@ export const MICRO_TS_EMBED_DIM = 32;
 export const MICRO_MU_OUTWARD = 0.22;
 export const MICRO_SIGMA_XY = 0.16;
 export const MICRO_NMS_MIN_L2_MM = 1.5;
+export const MICRO_DEFECT_CLASSES = [
+  'rc_t_stub',
+  'decoupling_order_inverted',
+  'decoupling_pushed_far',
+  'diff_symmetry_broken',
+  'pad_polarity_flipped',
+  'self_gnd_blocking',
+  'clock_exit_blocked',
+  'misaligned',
+] as const;
+export type MicroDefectClass = (typeof MICRO_DEFECT_CLASSES)[number];
+export const MICRO_DEFECT_WARN_THRESHOLD = 0.45;
+export const MICRO_DEFECT_HIGH_THRESHOLD = 0.68;
 
 const COMP_CAT_TO_IDX: Record<CompCategory, number> = Object.fromEntries(
   COMP_CATEGORIES.map((c, i) => [c, i]),
@@ -93,6 +112,13 @@ export type MicroTierEffective = 'fast' | 'turbo';
 export type MicroJudgeMode = 'balanced' | 'copper';
 export type MicroWinnerSource = 'micro_fast' | 'micro_turbo' | 'relaxed_bumper';
 
+export interface MicroModuleScope {
+  /** Anchor component designator inside the module (can be IC `U*`, connector `J*`, etc.). */
+  anchorRef: string;
+  /** All component designators belonging to this local module (anchor + movable members). */
+  refs: string[];
+}
+
 export interface MicroPlacerOptions {
   /** Tier policy: `'auto'` (default, upgrades on dense/complex subcircuits), `'fast'` (K=8 v3.5), `'turbo'` (K=12 v3.6) */
   tier?: MicroTierRequest;
@@ -108,6 +134,12 @@ export interface MicroPlacerOptions {
   nmsMinL2Mm?: number;
   /** Deterministic PRNG seed (default: 42) */
   seed?: number;
+  /** Late-stage DoMinO damped projection weight (defaults to 0.25 on `turbo`, 0 on `fast`) */
+  dampedAlpha?: number;
+  /** Optional locked P2 module work order (enforces regionBox inside Rust LEGALIZE & TS fallback) */
+  workOrder?: ModuleWorkOrder | null;
+  /** Optional Block-First generic module scope (works for any anchor e.g. `J1`/`U1` and any part type in board-free virtual sandbox). */
+  moduleScope?: MicroModuleScope | null;
   /** Optional pre-built RELAXED bumper so `layoutService` avoids solving RELAXED twice */
   relaxedBumper?: RelaxedPlanBuildResult | null;
   /** Optional topology seed & constraints forwarded when building RELAXED bumper */
@@ -116,6 +148,60 @@ export interface MicroPlacerOptions {
   gnnPrior?: AnchorGnnPrior | null;
   /** Injectable registry for testing / graceful degradation */
   registry?: NeuralModelRegistry;
+}
+
+export interface MicroJudgeDefectAlert {
+  ref: string;
+  defect: MicroDefectClass;
+  prob: number;
+  severity: 'high' | 'warn';
+  target_pin: string;
+  hint: string;
+}
+
+export interface MicroJudgeReport {
+  status: 'clean' | 'warnings' | 'defects';
+  judge_model_id: 'micro_judge_balanced' | 'micro_judge_copper';
+  layout_score: number;
+  pref_score: number;
+  pred_routed_ratio: number;
+  pred_vias: number;
+  alerts: MicroJudgeDefectAlert[];
+  /** Internal untruncated alert keys (`ref:defect`) for exact diffing without top-K truncation drift. */
+  allAlertKeys?: string[];
+  latency_ms: number;
+}
+
+export interface MicroJudgeDiffReport {
+  status: 'clean' | 'warnings' | 'defects';
+  judge_model_id: 'micro_judge_balanced' | 'micro_judge_copper';
+  layout_score: number;
+  score_delta: number;
+  pref_score: number;
+  pref_delta: number;
+  pred_routed_ratio: number;
+  pred_vias: number;
+  resolved_alerts: string[];
+  new_alerts: MicroJudgeDefectAlert[];
+  alerts: MicroJudgeDefectAlert[];
+  latency_ms: number;
+}
+
+export interface MicroAlternateCandidate {
+  label: string;
+  source: MicroWinnerSource;
+  candIndex: number;
+  plan: Proposal;
+  channels: PairChannel[];
+  metrics: {
+    crossings: number;
+    blockedExits: number;
+    crowdedPairs: number;
+    totalWireMm: number;
+    durationMs: number;
+  };
+  comp: MicroCandidateComparison;
+  judgeReport?: MicroJudgeReport;
 }
 
 export interface MicroPhysicalEval {
@@ -178,6 +264,12 @@ export interface MicroPlacementResult {
     durationMs: number;
   };
   micro: MicroPlacementMetadata;
+  /** Cached canonical sample so downstream voxel_plan / trial_edit can run millisecond Micro-Judge updates. */
+  sample?: MicroCanonicalSample;
+  /** Decoded 8-class hardware defect report for the winning layout. */
+  winnerJudge?: MicroJudgeReport;
+  /** All verified showdown finalists (Top-2 diverse Micro candidates + RELAXED bumper) for instant zero-recompute switching. */
+  alternates?: MicroAlternateCandidate[];
 }
 
 export interface MicroMovablePartMeta {
@@ -216,6 +308,8 @@ export interface MicroCanonicalSample {
   fixedPose: Float32Array;
   adj: Float32Array;
   minAnchorPinPitchNm: number;
+  /** True when extracted via Block-First generic `buildMicroSampleForModule` (bypasses legacy `peripheralScope` U*-only & out-of-board restrictions). */
+  isModuleScope?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +351,59 @@ function normLog10Res(resOhm: number | null): [number, number] {
   if (resOhm === null || resOhm <= 0) return [0, 0];
   const v = (Math.log10(resOhm) - 2.0) / 2.0;
   return [1.0, Math.max(-3.0, Math.min(3.0, v))];
+}
+
+function normLog10Ind(indH: number | null): [number, number] {
+  if (indH === null || indH <= 0) return [0, 0];
+  const v = (Math.log10(indH) + 6.0) / 2.0;
+  return [1.0, Math.max(-3.0, Math.min(3.0, v))];
+}
+
+function normLog10Freq(freqHz: number | null): [number, number] {
+  if (freqHz === null || freqHz <= 0) return [0, 0];
+  const v = (Math.log10(freqHz) - 7.0) / 2.0;
+  return [1.0, Math.max(-3.0, Math.min(3.0, v))];
+}
+
+function sigmoid(x: number): number {
+  if (x >= 20) return 1.0;
+  if (x <= -20) return 0.0;
+  return 1.0 / (1.0 + Math.exp(-x));
+}
+
+function logitProb(p: number): number {
+  const clamped = Math.max(1e-3, Math.min(1 - 1e-3, p));
+  return Math.max(-5.0, Math.min(5.0, Math.log(clamped / (1.0 - clamped))));
+}
+
+function intersectBoundsNm(a: BoundsNm, b: BoundsNm): BoundsNm {
+  return {
+    minXNm: Math.max(a.minXNm, b.minXNm),
+    minYNm: Math.max(a.minYNm, b.minYNm),
+    maxXNm: Math.min(a.maxXNm, b.maxXNm),
+    maxYNm: Math.min(a.maxYNm, b.maxYNm),
+  };
+}
+
+function computeStrictUsableBounds(scene: Scene, workOrder?: ModuleWorkOrder | null): BoundsNm | null {
+  const boardUsable = expand(scene.board, -EDGE);
+  if (boardUsable.minXNm >= boardUsable.maxXNm || boardUsable.minYNm >= boardUsable.maxYNm) {
+    return null;
+  }
+  if (!workOrder) return boardUsable;
+  const reg = workOrderRegionBoundsNm(workOrder);
+  const clipped = intersectBoundsNm(boardUsable, reg);
+  if (clipped.minXNm < clipped.maxXNm && clipped.minYNm < clipped.maxYNm) {
+    return clipped;
+  }
+  return null;
+}
+
+function fitsSceneBoardPolygon(scene: Scene, bounds: BoundsNm, edgeMarginNm: number): boolean {
+  if (!scene.boardPolygon || scene.boardPolygon.length < 3 || scene.boardOutlineKind === 'rect') {
+    return true;
+  }
+  return boxInsideBoardPolygonNm(bounds, scene.boardPolygon, scene.boardHoles ?? [], edgeMarginNm);
 }
 
 function worldNmToIcLocalMm(
@@ -370,14 +517,180 @@ export function assembleFullPoseForCritic(
 // 1. Scene -> Canonical Micro Sample Extractor (exact 72-dim / 66-dim alignment)
 // ---------------------------------------------------------------------------
 
+type RawActiveMicroItem = {
+  body: Body;
+  pin: Pin;
+  target: Pin;
+};
+
+/**
+ * Generic Block-First `Micro` / `Micro-Judge` sample extractor for ANY functional module
+ * (anchor may be `U*`, `J*` Type-C, `Q*`, etc.; movable parts may be 2-pin or multi-pin
+ * `R/C/L/D/F/LED/RV/Q/...` staged inside a board-free virtual sandbox or live PCB).
+ *
+ * Unlike legacy `peripheralScope`, NEVER drops parts due to non-`U*` anchor, in-board position,
+ * or non-`R/C` designator. Uses 1-hop -> multi-hop BFS within the module -> GND -> anchor.pins[0]
+ * to assign every movable part a meaningful anchor target pad.
+ */
+export function buildMicroSampleForModule(
+  scene: Scene,
+  moduleScope: MicroModuleScope,
+  constraints?: PcbConstraints | null,
+  gnnPrior?: AnchorGnnPrior | null,
+): MicroCanonicalSample | null {
+  const refSet = new Set(moduleScope.refs.map(normalizeRef).filter(Boolean));
+  if (refSet.size < 2) return null;
+
+  const moduleBodies = scene.parts.filter((p) => p.addIntoBom !== false && refSet.has(normalizeRef(p.ref)));
+  if (moduleBodies.length < 2) return null;
+
+  const anchorRefNorm = normalizeRef(moduleScope.anchorRef);
+  const anchor =
+    moduleBodies.find((p) => normalizeRef(p.ref) === anchorRefNorm) ??
+    [...moduleBodies].sort((a, b) => b.pins.length - a.pins.length)[0];
+  if (!anchor || anchor.pins.length === 0) return null;
+
+  const movBodies = moduleBodies.filter((p) => p.id !== anchor.id && p.pins.length > 0);
+  if (movBodies.length === 0) return null;
+
+  const isGndNet = (net: string): boolean => !net || classifyGnnNet(net).isGnd;
+
+  // Map every anchor net -> anchor pins on that net
+  const anchorPinsByNet = new Map<string, Pin[]>();
+  for (const ap of anchor.pins) {
+    if (!ap.net) continue;
+    const arr = anchorPinsByNet.get(ap.net) ?? [];
+    arr.push(ap);
+    anchorPinsByNet.set(ap.net, arr);
+  }
+
+  // Build module-internal non-GND net adjacency for multi-hop target pin resolution
+  // (e.g. `J1 --VBUS_IN--> F1 --VBUS_5V--> D1, C1, C2, C3` lets D1/C1/C2/C3 target J1's VBUS_IN pad!)
+  const modNetToBodies = new Map<string, Array<{ body: Body; pin: Pin }>>();
+  for (const b of moduleBodies) {
+    for (const p of b.pins) {
+      if (!p.net || isGndNet(p.net)) continue;
+      const arr = modNetToBodies.get(p.net) ?? [];
+      arr.push({ body: b, pin: p });
+      modNetToBodies.set(p.net, arr);
+    }
+  }
+
+  // BFS from anchor non-GND pins to discover shortest hop distance & inherited anchor pin per body
+  const hopAnchorTarget = new Map<string, { target: Pin; viaPin: Pin; hops: number }>();
+  const queue: Array<{ body: Body; target: Pin; hops: number }> = [];
+
+  for (const mb of movBodies) {
+    // 1-hop direct non-GND net shared with anchor (prefer non-common signal over power net)
+    let bestDirect: { pin: Pin; target: Pin; score: number } | null = null;
+    for (const mp of mb.pins) {
+      if (!mp.net || isGndNet(mp.net)) continue;
+      const aps = anchorPinsByNet.get(mp.net);
+      if (!aps?.length) continue;
+      const isSig = !classifyGnnNet(mp.net).isPower;
+      for (const ap of aps) {
+        const dist = Math.hypot(mp.xNm - ap.xNm, mp.yNm - ap.yNm);
+        const sc = (isSig ? 1e12 : 0) - dist;
+        if (!bestDirect || sc > bestDirect.score) {
+          bestDirect = { pin: mp, target: ap, score: sc };
+        }
+      }
+    }
+    if (bestDirect) {
+      hopAnchorTarget.set(mb.id, { target: bestDirect.target, viaPin: bestDirect.pin, hops: 1 });
+      queue.push({ body: mb, target: bestDirect.target, hops: 1 });
+    }
+  }
+
+  // Expand 2..4 hops across module-internal non-GND nets
+  let qHead = 0;
+  while (qHead < queue.length) {
+    const cur = queue[qHead++];
+    if (cur.hops >= 4) continue;
+    for (const p of cur.body.pins) {
+      if (!p.net || isGndNet(p.net)) continue;
+      const peers = modNetToBodies.get(p.net) ?? [];
+      for (const peer of peers) {
+        if (peer.body.id === anchor.id || hopAnchorTarget.has(peer.body.id)) continue;
+        hopAnchorTarget.set(peer.body.id, { target: cur.target, viaPin: peer.pin, hops: cur.hops + 1 });
+        queue.push({ body: peer.body, target: cur.target, hops: cur.hops + 1 });
+      }
+    }
+  }
+
+  const rawActive: RawActiveMicroItem[] = [];
+  for (const mb of movBodies) {
+    const resolved = hopAnchorTarget.get(mb.id);
+    if (resolved) {
+      rawActive.push({ body: mb, pin: resolved.viaPin, target: resolved.target });
+      continue;
+    }
+    // Fallback: shared GND pad on anchor, or nearest non-GND pad on mb -> anchor.pins[0]
+    let fallbackPin = mb.pins.find((p) => p.net && !isGndNet(p.net)) ?? mb.pins[0];
+    let fallbackTarget = anchor.pins[0];
+    let bestD = Infinity;
+    for (const mp of mb.pins) {
+      if (!mp.net) continue;
+      const aps = anchorPinsByNet.get(mp.net);
+      if (!aps?.length) continue;
+      for (const ap of aps) {
+        const d = Math.hypot(mp.xNm - ap.xNm, mp.yNm - ap.yNm);
+        if (d < bestD) {
+          bestD = d;
+          fallbackPin = mp;
+          fallbackTarget = ap;
+        }
+      }
+    }
+    rawActive.push({ body: mb, pin: fallbackPin, target: fallbackTarget });
+  }
+
+  return assembleMicroSampleFromActive(scene, anchor, rawActive, constraints, gnnPrior, true);
+}
+
 export function buildMicroSampleFromScene(
   scene: Scene,
   toggled?: string[],
   constraints?: PcbConstraints | null,
   gnnPrior?: AnchorGnnPrior | null,
+  workOrder?: ModuleWorkOrder | null,
 ): MicroCanonicalSample | null {
-  const { anchor, active } = peripheralScope(scene, toggled);
-  if (!active.length) return null;
+  let effectiveScene = scene;
+  let anchor: Body;
+  let rawActive: RawActiveMicroItem[];
+  try {
+    if (workOrder) {
+      effectiveScene = scopeSceneToWorkOrder(scene, workOrder).scopedScene;
+    }
+    const scoped = peripheralScope(effectiveScene, toggled);
+    anchor = scoped.anchor;
+    rawActive = scoped.active;
+  } catch {
+    return null;
+  }
+  if (workOrder) {
+    const activeRefSet = new Set((workOrder.refs ?? []).map(normalizeRef).filter(Boolean));
+    const dnpRefSet = new Set((workOrder.dnpRefs ?? []).map(normalizeRef).filter(Boolean));
+    if (!activeRefSet.has(normalizeRef(anchor.ref))) return null;
+    rawActive = rawActive.filter(({ body }) => {
+      const nr = normalizeRef(body.ref);
+      return activeRefSet.has(nr) && !dnpRefSet.has(nr) && body.addIntoBom !== false;
+    });
+  }
+  if (!rawActive.length) return null;
+
+  return assembleMicroSampleFromActive(scene, anchor, rawActive, constraints, gnnPrior, false);
+}
+
+function assembleMicroSampleFromActive(
+  scene: Scene,
+  anchor: Body,
+  rawActive: RawActiveMicroItem[],
+  constraints?: PcbConstraints | null,
+  gnnPrior?: AnchorGnnPrior | null,
+  isModuleScope = false,
+): MicroCanonicalSample | null {
+  if (!rawActive.length) return null;
 
   const anchorCxNm = Math.round((anchor.bounds.minXNm + anchor.bounds.maxXNm) / 2);
   const anchorCyNm = Math.round((anchor.bounds.minYNm + anchor.bounds.maxYNm) / 2);
@@ -391,8 +704,19 @@ export function buildMicroSampleFromScene(
   const anchorHMm = rotMod === 90 ? aWWorldMm : aHWorldMm;
   const anchorHw: [number, number] = [anchorWMm * 0.1, anchorHMm * 0.1];
 
-  // Build PCB net index for pair & filter chain extraction
+  // Deterministically sort movable passives by intrinsic IC pin angle + ref (zero placement leakage, matching `layout_tensors.py:304`)
+  const active = rawActive
+    .map((item) => {
+      const [pxMm, pyMm] = worldNmToIcLocalMm(item.target.xNm, item.target.yNm, anchorCxNm, anchorCyNm, anchorRotDeg);
+      const pinAngle = Math.atan2(pyMm, pxMm);
+      return { item, pinAngleRounded: Math.round(pinAngle * 1e4) / 1e4 };
+    })
+    .sort((a, b) => a.pinAngleRounded - b.pinAngleRounded || a.item.body.ref.localeCompare(b.item.body.ref))
+    .map((x) => x.item);
+
+  // Build PCB net index for pair, filter chain, and true global net-degree extraction (`graph_features.py:264-290`)
   const byNet: SignalIndex = new Map();
+  const netCompDegree = new Map<string, Set<string>>();
   const bodies = new Map<string, Body>();
   for (const body of scene.parts) {
     bodies.set(body.id, body);
@@ -401,8 +725,45 @@ export function buildMicroSampleFromScene(
       const arr = byNet.get(pin.net) ?? [];
       arr.push({ body, pin });
       byNet.set(pin.net, arr);
+      let cset = netCompDegree.get(pin.net);
+      if (!cset) {
+        cset = new Set();
+        netCompDegree.set(pin.net, cset);
+      }
+      cset.add(body.id);
     }
   }
+
+  const fillNetSummary32 = (base: number, body: Body) => {
+    const cNets = new Set<string>();
+    for (const p of body.pins) {
+      if (p.net) cNets.add(p.net);
+    }
+    const degs: number[] = [];
+    let touchesPwr = false;
+    let touchesGnd = false;
+    let touchesSig = false;
+    let sigNetCnt = 0;
+    for (const nname of cNets) {
+      const deg = netCompDegree.get(nname)?.size ?? 1;
+      degs.push(deg);
+      const cls = classifyGnnNet(nname);
+      if (cls.isPower) touchesPwr = true;
+      else if (cls.isGnd) touchesGnd = true;
+      else {
+        touchesSig = true;
+        sigNetCnt += 1;
+      }
+    }
+    cond72[base + 24] = touchesPwr ? 1.0 : 0.0;
+    cond72[base + 25] = touchesGnd ? 1.0 : 0.0;
+    cond72[base + 26] = degs.length > 0 ? Math.log1p(Math.max(...degs)) : 0.0;
+    cond72[base + 27] = degs.length > 0 ? Math.log1p(Math.min(...degs)) : 0.0;
+    cond72[base + 28] = Math.log1p(cNets.size);
+    cond72[base + 29] = cNets.size > 0 && !touchesSig ? 1.0 : 0.0;
+    cond72[base + 30] = touchesSig ? 1.0 : 0.0;
+    cond72[base + 31] = body.pins.length === 2 && sigNetCnt >= 2 ? 1.0 : 0.0;
+  };
 
   // Min anchor pin pitch (for automatic turbo tier escalation on fine-pitch ICs)
   let minPitchNm = Infinity;
@@ -469,15 +830,28 @@ export function buildMicroSampleFromScene(
     if (exitPinsRaw.length >= 12) break;
   }
 
-  // Fixed nearby obstacles (up to 12 nearest non-anchor, non-active parts within 25 mm)
+  // Fixed context obstacles (<= 12: prioritize signal-connected IC/CONN/XTAL <= 35 mm, else nearby <= 15 mm; matching `layout_tensors.py:338-375`)
+  const movSigNets = new Set<string>();
+  for (const { body, pin } of active) {
+    for (const p of [pin, body.pins.find((q) => q.id !== pin.id)]) {
+      if (!p?.net) continue;
+      const cls = classifyGnnNet(p.net);
+      if (!cls.isPower && !cls.isGnd) movSigNets.add(p.net);
+    }
+  }
   const fixedObsRaw = scene.parts
-    .filter((p) => p.id !== anchor.id && !activeIdSet.has(p.id))
-    .map((p) => ({
-      part: p,
-      dist: Math.hypot(p.xNm - anchorCxNm, p.yNm - anchorCyNm),
-    }))
-    .filter((x) => x.dist <= 25_000_000)
-    .sort((a, b) => a.dist - b.dist)
+    .filter((p) => p.id !== anchor.id && !activeIdSet.has(p.id) && p.addIntoBom !== false)
+    .map((p) => {
+      const obCxNm = Math.round((p.bounds.minXNm + p.bounds.maxXNm) / 2);
+      const obCyNm = Math.round((p.bounds.minYNm + p.bounds.maxYNm) / 2);
+      const distMm = Math.hypot(obCxNm - anchorCxNm, obCyNm - anchorCyNm) / 1e6;
+      const catOb = classifyGnnComponent(p.ref, p.name ?? '', p.pins.length);
+      const sharesSig = p.pins.some((pin) => pin.net && movSigNets.has(pin.net));
+      const isSigCtx = (catOb === 'IC' || catOb === 'CONN' || catOb === 'XTAL') && sharesSig;
+      return { part: p, distMm, isSigCtx };
+    })
+    .filter((x) => x.distMm <= (x.isSigCtx ? 35.0 : 15.0))
+    .sort((a, b) => Number(b.isSigCtx) - Number(a.isSigCtx) || a.distMm - b.distMm || a.part.ref.localeCompare(b.part.ref))
     .slice(0, 12)
     .map((x) => x.part);
 
@@ -496,18 +870,18 @@ export function buildMicroSampleFromScene(
   );
   const gnnRoleByRef = new Map((gnnPrior?.roles ?? []).map((r) => [r.ref.toUpperCase(), r]));
 
-  // Node 0: Anchor IC
+  // Node 0: Anchor IC (pass `forceAnchorIc = true` matching `gnnSubcircuit.ts:537` & `layout_tensors.py:393`)
   {
     const base = 0;
-    cond72[base + 0] = 1.0; // IC
-    cond72[base + 10] = anchor.pins.length >= 16 ? 1.0 : 0.0;
+    const anchorCat = classifyGnnComponent(anchor.ref, anchor.name ?? '', anchor.pins.length, true);
+    cond72[base + (COMP_CAT_TO_IDX[anchorCat] ?? 0)] = 1.0;
+    cond72[base + 10] = anchorCat === 'IC' && anchor.pins.length >= 16 ? 1.0 : 0.0;
     cond72[base + 11] = Math.log1p(Math.max(anchorWMm, anchorHMm));
     cond72[base + 12] = Math.log1p(Math.min(anchorWMm, anchorHMm));
     cond72[base + 13] = Math.min(anchorWMm, anchorHMm) / Math.max(anchorWMm, anchorHMm, 0.1);
     cond72[base + 14] = Math.log1p(Math.max(1, anchor.pins.length));
-    cond72[base + 24] = 1.0;
-    cond72[base + 25] = 1.0;
-    cond72[base + 30] = 1.0;
+    cond72[base + 15] = anchor.pins.length === 2 ? 1.0 : 0.0;
+    fillNetSummary32(base, anchor);
     cond72[base + 32] = 1.0; // node_type = anchor
     cond72[base + 36] = anchorHw[0];
     cond72[base + 37] = anchorHw[1];
@@ -555,6 +929,7 @@ export function buildMicroSampleFromScene(
     if (priorityRefSet.has(refUp)) priority = 35;
     else if (hfSet.has(i)) priority = 30;
     else if (feedSet.has(i)) priority = -25;
+    else if (bulkSet.has(i)) priority = -10;
     else if (isSmallCap) priority = 25;
     else if (/^R\d+$/i.test(body.ref)) priority = 10;
     else if (isBulkCap) priority = -10;
@@ -567,13 +942,14 @@ export function buildMicroSampleFromScene(
     const outNy = nyLocal / nNorm;
 
     const tNetCls = classifyGnnNet(pin.net);
-    const oNetCls = classifyGnnNet(otherPin?.net ?? '');
-    const touchesSig = (!tNetCls.isPower && !tNetCls.isGnd) || (!oNetCls.isPower && !oNetCls.isGnd);
-    const [capHas, capNorm] = normLog10Cap(parseCapacitanceF(body.name ?? ''));
-    const [resHas, resNorm] = normLog10Res(parseResistanceOhm(body.name ?? ''));
+    const [capHas, capNorm] = normLog10Cap(cat === 'C' ? parseCapacitanceF(body.name ?? '') : null);
+    const [resHas, resNorm] = normLog10Res(cat === 'R' || cat === 'FB' ? parseResistanceOhm(body.name ?? '') : null);
+    const [indHas, indNorm] = normLog10Ind(cat === 'L' ? parseInductanceH(body.name ?? '') : null);
+    const [freqHas, freqNorm] = normLog10Freq(cat === 'XTAL' ? parseFrequencyHz(body.name ?? '') : null);
 
-    // node_feats_32 [0..31]
+    // node_feats_32 [0..31] (exact parity with `graph_features.py::_encode_comp_node`)
     cond72[base + (COMP_CAT_TO_IDX[cat] ?? 8)] = 1.0;
+    cond72[base + 10] = cat === 'IC' && body.pins.length >= 16 ? 1.0 : 0.0;
     cond72[base + 11] = Math.log1p(Math.max(0.1, bodyLenMm));
     cond72[base + 12] = Math.log1p(Math.max(0.1, bodyWidMm));
     cond72[base + 13] = bodyWidMm / Math.max(bodyLenMm, 0.1);
@@ -583,12 +959,11 @@ export function buildMicroSampleFromScene(
     cond72[base + 17] = capNorm;
     cond72[base + 18] = resHas;
     cond72[base + 19] = resNorm;
-    cond72[base + 24] = tNetCls.isPower || oNetCls.isPower ? 1.0 : 0.0;
-    cond72[base + 25] = tNetCls.isGnd || oNetCls.isGnd ? 1.0 : 0.0;
-    cond72[base + 28] = Math.log1p(2);
-    cond72[base + 29] = touchesSig ? 0.0 : 1.0;
-    cond72[base + 30] = touchesSig ? 1.0 : 0.0;
-    cond72[base + 31] = !tNetCls.isPower && !tNetCls.isGnd && !oNetCls.isPower && !oNetCls.isGnd ? 1.0 : 0.0;
+    cond72[base + 20] = indHas;
+    cond72[base + 21] = indNorm;
+    cond72[base + 22] = freqHas;
+    cond72[base + 23] = freqNorm;
+    fillNetSummary32(base, body);
 
     // node_type [32..35] -> movable = idx 1 -> col 33
     cond72[base + 33] = 1.0;
@@ -609,15 +984,41 @@ export function buildMicroSampleFromScene(
     cond72[base + 48] = anchorHw[0];
     cond72[base + 49] = anchorHw[1];
 
-    // gnn_priors [50..65] (from Sense GNN if available, else zero)
+    // gnn_priors [50..65] (exact 16-dim parity with `layout_tensors.py::compute_gnn_priors_for_samples`:
+    //   [50..59] = full 10-class softmax role_probs
+    //   [60..65] = clipped raw Head-4 prior [log1p(dist), orient_logits(3), chain_rank_logit, same_layer_logit])
     const gnnEntry = gnnRoleByRef.get(refUp);
     if (gnnEntry) {
-      const rIdx = ROLE_TO_IDX[gnnEntry.role] ?? 9;
-      cond72[base + 50 + rIdx] = Math.max(0.1, Math.min(1.0, gnnEntry.confidence));
+      if (Array.isArray(gnnEntry.role_probs) && gnnEntry.role_probs.length === 10) {
+        for (let r = 0; r < 10; r++) {
+          const v = gnnEntry.role_probs[r];
+          cond72[base + 50 + r] = Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+        }
+      } else {
+        const rIdx = ROLE_TO_IDX[gnnEntry.role] ?? 9;
+        const conf = Math.max(0.1, Math.min(1.0, gnnEntry.confidence));
+        const rem = (1.0 - conf) / 9.0;
+        for (let r = 0; r < 10; r++) {
+          cond72[base + 50 + r] = r === rIdx ? conf : rem;
+        }
+      }
       const pp = gnnEntry.placement_prior;
       if (pp) {
-        cond72[base + 60] = Math.max(-5, Math.min(5, pp.pred_dist_mm / 5.0));
-        cond72[base + 61] = Math.max(-5, Math.min(5, pp.chain_rank));
+        if (Array.isArray(pp.raw_prior) && pp.raw_prior.length >= 6) {
+          for (let d = 0; d < 6; d++) {
+            const v = pp.raw_prior[d];
+            cond72[base + 60 + d] = Number.isFinite(v) ? Math.max(-5.0, Math.min(5.0, v)) : 0.0;
+          }
+        } else {
+          // Exact inverse fallback when raw logits are absent (e.g. unit-test mocks)
+          cond72[base + 60] = Math.max(-5.0, Math.min(5.0, Math.log1p(Math.max(0, pp.pred_dist_mm))));
+          const oIdx = pp.orient === 'radial_inward' ? 0 : pp.orient === 'radial_outward' ? 1 : 2;
+          cond72[base + 61] = oIdx === 0 ? 1.5 : -1.5;
+          cond72[base + 62] = oIdx === 1 ? 1.5 : -1.5;
+          cond72[base + 63] = oIdx === 2 ? 1.5 : -1.5;
+          cond72[base + 64] = logitProb(pp.chain_rank);
+          cond72[base + 65] = logitProb(pp.same_layer_prob);
+        }
       }
     }
 
@@ -633,8 +1034,8 @@ export function buildMicroSampleFromScene(
       bodyWidMm,
       padSpanMm,
       priority,
-      rotatable: canTurn(body) || canTurnCap(body),
-      canTurn180: canTurnCap(body),
+      rotatable: isModuleScope ? !body.fixed : canTurn(body) || canTurnCap(body),
+      canTurn180: isModuleScope ? !body.fixed && body.pins.length === 2 : canTurnCap(body),
       isCap,
     });
   }
@@ -716,37 +1117,41 @@ export function buildMicroSampleFromScene(
     const ob = fixedObsRaw[j];
     const niNode = 1 + nP + nExit + j;
     const base = niNode * MICRO_COND_DIM_FLOW;
-    const obCxNm = Math.round((ob.bounds.minXNm + ob.bounds.maxXNm) / 2);
-    const obCyNm = Math.round((ob.bounds.minYNm + ob.bounds.maxYNm) / 2);
-    const [cxMm, cyMm] = worldNmToIcLocalMm(obCxNm, obCyNm, anchorCxNm, anchorCyNm, anchorRotDeg);
-    const wMm = Math.max(0.3, (ob.bounds.maxXNm - ob.bounds.minXNm) / 1e6);
-    const hMm = Math.max(0.3, (ob.bounds.maxYNm - ob.bounds.minYNm) / 1e6);
+    const cornersLocal = [
+      worldNmToIcLocalMm(ob.bounds.minXNm, ob.bounds.minYNm, anchorCxNm, anchorCyNm, anchorRotDeg),
+      worldNmToIcLocalMm(ob.bounds.minXNm, ob.bounds.maxYNm, anchorCxNm, anchorCyNm, anchorRotDeg),
+      worldNmToIcLocalMm(ob.bounds.maxXNm, ob.bounds.minYNm, anchorCxNm, anchorCyNm, anchorRotDeg),
+      worldNmToIcLocalMm(ob.bounds.maxXNm, ob.bounds.maxYNm, anchorCxNm, anchorCyNm, anchorRotDeg),
+    ];
+    const ox0 = Math.min(...cornersLocal.map((c) => c[0]));
+    const oy0 = Math.min(...cornersLocal.map((c) => c[1]));
+    const ox1 = Math.max(...cornersLocal.map((c) => c[0]));
+    const oy1 = Math.max(...cornersLocal.map((c) => c[1]));
+    const cxMm = 0.5 * (ox0 + ox1);
+    const cyMm = 0.5 * (oy0 + oy1);
+    const wMm = Math.max(0.3, ox1 - ox0);
+    const hMm = Math.max(0.3, oy1 - oy0);
     const catOb = classifyGnnComponent(ob.ref, ob.name ?? '', ob.pins.length);
-    let hasP = false, hasG = false, hasS = false;
-    const onets = new Set<string>();
-    for (const p of ob.pins) {
-      if (!p.net) continue;
-      onets.add(p.net);
-      const cls = classifyGnnNet(p.net);
-      if (cls.isPower) hasP = true;
-      else if (cls.isGnd) hasG = true;
-      else hasS = true;
-    }
+    const [capHasOb, capNormOb] = normLog10Cap(catOb === 'C' ? parseCapacitanceF(ob.name ?? '') : null);
+    const [resHasOb, resNormOb] = normLog10Res(catOb === 'R' || catOb === 'FB' ? parseResistanceOhm(ob.name ?? '') : null);
+    const [indHasOb, indNormOb] = normLog10Ind(catOb === 'L' ? parseInductanceH(ob.name ?? '') : null);
+    const [freqHasOb, freqNormOb] = normLog10Freq(catOb === 'XTAL' ? parseFrequencyHz(ob.name ?? '') : null);
     cond72[base + (COMP_CAT_TO_IDX[catOb] ?? 8)] = 1.0;
-    cond72[base + 10] = ob.pins.length >= 16 ? 1.0 : 0.0;
+    cond72[base + 10] = catOb === 'IC' && ob.pins.length >= 16 ? 1.0 : 0.0;
     cond72[base + 11] = Math.log1p(Math.max(wMm, hMm));
     cond72[base + 12] = Math.log1p(Math.min(wMm, hMm));
     cond72[base + 13] = Math.min(wMm, hMm) / Math.max(wMm, hMm, 0.1);
     cond72[base + 14] = Math.log1p(Math.max(1, ob.pins.length));
     cond72[base + 15] = ob.pins.length === 2 ? 1.0 : 0.0;
-    if (hasP) cond72[base + 24] = 1.0;
-    if (hasG) cond72[base + 25] = 1.0;
-    if (onets.size > 0) {
-      cond72[base + 28] = Math.log1p(onets.size);
-      cond72[base + 29] = hasS ? 0.0 : 1.0;
-      cond72[base + 30] = hasS ? 1.0 : 0.0;
-      cond72[base + 31] = hasS && !hasP && !hasG ? 1.0 : 0.0;
-    }
+    cond72[base + 16] = capHasOb;
+    cond72[base + 17] = capNormOb;
+    cond72[base + 18] = resHasOb;
+    cond72[base + 19] = resNormOb;
+    cond72[base + 20] = indHasOb;
+    cond72[base + 21] = indNormOb;
+    cond72[base + 22] = freqHasOb;
+    cond72[base + 23] = freqNormOb;
+    fillNetSummary32(base, ob);
     cond72[base + 35] = 1.0; // node_type = fixed_obstacle
     cond72[base + 36] = Math.max(0.03, wMm * 0.1);
     cond72[base + 37] = Math.max(0.03, hMm * 0.1);
@@ -812,11 +1217,13 @@ export function buildMicroSampleFromScene(
     }
   }
 
-  // Relation 3: adjacent pin proximity (<= 1.8 mm -> 0.18 in scaled coords)
+  // Relation 3: adjacent DIFFERENT IC pins proximity (<= 1.8 mm -> 0.18 in scaled coords; matching `layout_tensors.py:518-528`)
   for (let i = 0; i < nP; i++) {
     const pxI = cond72[(1 + i) * MICRO_COND_DIM_FLOW + 39];
     const pyI = cond72[(1 + i) * MICRO_COND_DIM_FLOW + 40];
+    const pinI = movParts[i].target.number;
     for (let j = i + 1; j < nP; j++) {
+      if (movParts[j].target.number === pinI) continue;
       const pxJ = cond72[(1 + j) * MICRO_COND_DIM_FLOW + 39];
       const pyJ = cond72[(1 + j) * MICRO_COND_DIM_FLOW + 40];
       if (Math.hypot(pxI - pxJ, pyI - pyJ) <= 0.18) addBi(3, 1 + i, 1 + j);
@@ -825,6 +1232,15 @@ export function buildMicroSampleFromScene(
       const pxE = cond72[(1 + nP + j) * MICRO_COND_DIM_FLOW + 39];
       const pyE = cond72[(1 + nP + j) * MICRO_COND_DIM_FLOW + 40];
       if (Math.hypot(pxI - pxE, pyI - pyE) <= 0.18) addBi(3, 1 + i, 1 + nP + j);
+    }
+  }
+  for (let a = 0; a < nExit; a++) {
+    const pxA = cond72[(1 + nP + a) * MICRO_COND_DIM_FLOW + 39];
+    const pyA = cond72[(1 + nP + a) * MICRO_COND_DIM_FLOW + 40];
+    for (let b = a + 1; b < nExit; b++) {
+      const pxB = cond72[(1 + nP + b) * MICRO_COND_DIM_FLOW + 39];
+      const pyB = cond72[(1 + nP + b) * MICRO_COND_DIM_FLOW + 40];
+      if (Math.hypot(pxA - pxB, pyA - pyB) <= 0.18) addBi(3, 1 + nP + a, 1 + nP + b);
     }
   }
   // Relation 4: symmetric pairs
@@ -872,6 +1288,7 @@ export function buildMicroSampleFromScene(
     fixedPose,
     adj,
     minAnchorPinPitchNm: Number.isFinite(minPitchNm) ? minPitchNm : 1_270_000,
+    ...(isModuleScope ? { isModuleScope: true } : {}),
   };
 }
 
@@ -882,14 +1299,32 @@ export function buildMicroSampleFromScene(
 export function selectMicroTier(
   sample: MicroCanonicalSample,
   requested: MicroTierRequest = 'auto',
-): { tier: MicroTierEffective; k: number; flowModelId: 'micro_fast' | 'micro_turbo'; reason: string } {
+): {
+  tier: MicroTierEffective;
+  k: number;
+  routeTopK: number;
+  flowModelId: 'micro_fast' | 'micro_turbo';
+  reason: string;
+} {
   if (requested === 'fast') {
-    return { tier: 'fast', k: 8, flowModelId: 'micro_fast', reason: 'explicit fast tier (K=8, Micro v3.5 Full-120)' };
+    return {
+      tier: 'fast',
+      k: 12,
+      routeTopK: 2,
+      flowModelId: 'micro_fast',
+      reason: 'explicit fast tier (K=12, NMS Top-2, Micro v4.0 3-CAD Scratch)',
+    };
   }
   if (requested === 'turbo') {
-    return { tier: 'turbo', k: 12, flowModelId: 'micro_turbo', reason: 'explicit turbo tier (K=12, Micro v3.6 DoMinO)' };
+    return {
+      tier: 'turbo',
+      k: 12,
+      routeTopK: 4,
+      flowModelId: 'micro_turbo',
+      reason: 'explicit turbo tier (K=12, NMS Top-4, Micro v4.0 3-CAD Scratch)',
+    };
   }
-  // Auto-upgrade heuristic for dense/complex subcircuits
+  // Auto-upgrade heuristic for dense/complex subcircuits (same K=12 unified model; escalates Rust ROUTE3D showdown Top-2 -> Top-4)
   const denseFinePitch = sample.minAnchorPinPitchNm <= 650_000 && sample.nMov >= 6;
   const highPeripheralCount = sample.nMov >= 10;
   const highPinIc = sample.anchor.pins.length >= 24 && sample.nMov >= 6;
@@ -903,15 +1338,17 @@ export function selectMicroTier(
     return {
       tier: 'turbo',
       k: 12,
+      routeTopK: 4,
       flowModelId: 'micro_turbo',
-      reason: `auto-upgraded to turbo (${reasons.join(', ')})`,
+      reason: `auto-upgraded to turbo NMS Top-4 (${reasons.join(', ')})`,
     };
   }
   return {
     tier: 'fast',
-    k: 8,
+    k: 12,
+    routeTopK: 2,
     flowModelId: 'micro_fast',
-    reason: `default fast tier (n_mov=${sample.nMov}, ic_pins=${sample.anchor.pins.length})`,
+    reason: `default fast tier NMS Top-2 (n_mov=${sample.nMov}, ic_pins=${sample.anchor.pins.length})`,
   };
 }
 
@@ -936,6 +1373,10 @@ export async function sampleMicroFlowCtmc(
     unmaskSteps?: number;
     seed?: number;
     sameLayerQuota?: number;
+    /** Late-stage DoMinO damped projection weight (paper7 §4.2, default 0; turbo uses 0.25) */
+    dampedAlpha?: number;
+    /** Optional lightweight legalizer projection callback `(ki, y5U) => yLeg` used at steps `unmaskSteps` & `steps - 2`. */
+    dampedProjector?: (ki: number, y5U: Float32Array) => Float32Array | null | Promise<Float32Array | null>;
     registry?: NeuralModelRegistry;
   },
 ): Promise<MicroSampledBatch | null> {
@@ -1053,12 +1494,55 @@ export async function sampleMicroFlowCtmc(
       }
     }
 
-    // 2D Euler step (only movable nodes update)
+    // 2D Euler step + optional late-stage DoMinO damped projection at k = unmaskSteps, steps - 2 (paper7 §4.2)
+    const dampedAlpha = opts.dampedAlpha ?? 0;
+    const shouldDamp =
+      dampedAlpha > 0 &&
+      Boolean(opts.dampedProjector) &&
+      (step === unmaskSteps || step === steps - 2) &&
+      zCur.every((row) => {
+        for (let i = 0; i < nMov; i++) if (row[i] >= MICRO_NUM_POSE_TOKENS) return false;
+        return true;
+      });
+    const uCleanByK: Float32Array[] | null = shouldDamp ? [] : null;
+    if (shouldDamp && uCleanByK) {
+      for (let ki = 0; ki < k; ki++) {
+        const y5U = new Float32Array(nMov * 5);
+        for (let i = 0; i < nMov; i++) {
+          const off = (ki * nTot + (1 + i)) * 2;
+          const [c, s, lay] = zRelToCosSinLayer(zCur[ki][i]);
+          y5U[i * 5 + 0] = xy[off + 0] + (1.0 - tK) * velXy[off + 0];
+          y5U[i * 5 + 1] = xy[off + 1] + (1.0 - tK) * velXy[off + 1];
+          y5U[i * 5 + 2] = c;
+          y5U[i * 5 + 3] = s;
+          y5U[i * 5 + 4] = lay;
+        }
+        uCleanByK.push(y5U);
+      }
+    }
+
     for (let ki = 0; ki < k; ki++) {
       for (let i = 0; i < nMov; i++) {
         const off = (ki * nTot + (1 + i)) * 2;
         xy[off + 0] += h * velXy[off + 0];
         xy[off + 1] += h * velXy[off + 1];
+      }
+    }
+
+    if (shouldDamp && uCleanByK && opts.dampedProjector) {
+      const denom = Math.max(h, 1.0 - tK);
+      const dampScale = (dampedAlpha * h) / denom;
+      for (let ki = 0; ki < k; ki++) {
+        const uClean = uCleanByK[ki];
+        const yLeg = await opts.dampedProjector(ki, uClean);
+        if (!yLeg || yLeg.length < nMov * 5) continue;
+        for (let i = 0; i < nMov; i++) {
+          const off = (ki * nTot + (1 + i)) * 2;
+          const dx = Math.max(-0.4, Math.min(0.4, yLeg[i * 5 + 0] - uClean[i * 5 + 0]));
+          const dy = Math.max(-0.4, Math.min(0.4, yLeg[i * 5 + 1] - uClean[i * 5 + 1]));
+          xy[off + 0] += dampScale * dx;
+          xy[off + 1] += dampScale * dy;
+        }
       }
     }
   }
@@ -1101,11 +1585,9 @@ function chooseTurnForDirection(
   if (!meta.rotatable) return undefined;
   const body = meta.body;
   const pin = meta.pin;
-  const allowedTurns: Array<Turn | undefined> = meta.canTurn180
-    ? [undefined, 90, 180, 270]
-    : [undefined, 90, 180, 270];
+  const allowedTurns: Array<Turn | undefined> = [undefined, 90, 180, 270];
 
-  // Polarity guard: prefer target pad facing anchor target pin
+  // Polarity guard: only flip 180° when the predicted direction strongly points target pad away from anchor pin
   const vx = meta.target.xNm - desiredWorldCxNm;
   const vy = meta.target.yNm - desiredWorldCyNm;
   const vn = Math.hypot(vx, vy);
@@ -1123,15 +1605,138 @@ function chooseTurnForDirection(
     const px = pMoved.xNm - body.xNm;
     const py = pMoved.yNm - body.yNm;
     const pn = Math.hypot(px, py) || 1;
+    // Preserve learned Micro orientation (0.85) with gentle target-pin tie-break (0.15)
     const alignFlow = (px / pn) * targetCos + (py / pn) * targetSin;
     const alignPin = vn > 100_000 ? (px / pn) * (vx / vn) + (py / pn) * (vy / vn) : 0;
-    const sc = alignFlow * 0.6 + alignPin * 0.4;
+    const sc = alignFlow * 0.85 + alignPin * 0.15;
     if (sc > bestScore) {
       bestScore = sc;
       bestTurn = t;
     }
   }
   return bestTurn;
+}
+
+/**
+ * Zero-IPC lightweight 2D projection for DoMinO late-stage damped projection (`step = 12, 14`).
+ * Pushes overlapping parts clear of the anchor IC, fixed obstacles, and already-placed higher-priority
+ * peers while clamping inside `strictUsable` (`scene.board ∩ workOrder.regionBox`).
+ */
+function fastDampedProjectCandidateY5(
+  scene: Scene,
+  sample: MicroCanonicalSample,
+  y5U: Float32Array,
+  workOrder?: ModuleWorkOrder | null,
+): Float32Array | null {
+  const nP = sample.nMov;
+  if (nP <= 0) return null;
+  const strictUsable = computeStrictUsableBounds(scene, workOrder);
+  if (!strictUsable) return null;
+  const anchorEnv = placementBox(scene, sample.anchor);
+  const gapNm = GAP;
+  const clampSafe = (val: number, min: number, max: number, half: number): number => {
+    const lo = min + half;
+    const hi = max - half;
+    return lo <= hi ? Math.max(lo, Math.min(hi, val)) : Math.round((min + max) / 2);
+  };
+
+  const activeIds = new Set(sample.movParts.map((m) => m.body.id));
+  const order = Array.from({ length: nP }, (_, idx) => idx).sort(
+    (a, b) => (sample.movParts[b]?.priority ?? 0) - (sample.movParts[a]?.priority ?? 0) || a - b,
+  );
+  // Seed with anchor IC + ALL fixed/external parts + scene obstacles (copper/keepouts/BoardVoid)
+  const placedBoxes: BoundsNm[] = [
+    anchorEnv,
+    ...scene.parts.filter((p) => p.id !== sample.anchor.id && !activeIds.has(p.id)).map((p) => p.bounds),
+    ...scene.obstacles.map((o) => o.bounds),
+  ];
+  const out = new Float32Array(y5U);
+  const rad = (sample.anchorRotDeg * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+
+  for (const idx of order) {
+    const meta = sample.movParts[idx];
+    const [pxMm, pyMm] = meta.targetPinLocalMm;
+    const cxMm = pxMm + y5U[idx * 5 + 0] * 10.0;
+    const cyMm = pyMm + y5U[idx * 5 + 1] * 10.0;
+    const cr = y5U[idx * 5 + 2];
+    const sr = y5U[idx * 5 + 3];
+    const env0 = placementBox(scene, meta.body);
+    const envSpanX = (env0.maxXNm - env0.minXNm) / 1e6;
+    const envSpanY = (env0.maxYNm - env0.minYNm) / 1e6;
+    const envLen = Math.max(meta.bodyLenMm, envSpanX, envSpanY);
+    const envWid = Math.max(meta.bodyWidMm, Math.min(envSpanX, envSpanY));
+    const isHorizLocal = Math.abs(cr) >= Math.abs(sr);
+    const localW = isHorizLocal ? envLen : envWid;
+    const localH = isHorizLocal ? envWid : envLen;
+    const halfWNm = Math.round(0.5 * (absCos * localW + absSin * localH) * 1e6);
+    const halfHNm = Math.round(0.5 * (absSin * localW + absCos * localH) * 1e6);
+
+    const worldPt = icLocalMmToWorldNm(cxMm, cyMm, sample.anchorCxNm, sample.anchorCyNm, sample.anchorRotDeg);
+    let wx = clampSafe(worldPt.xNm, strictUsable.minXNm, strictUsable.maxXNm, halfWNm);
+    let wy = clampSafe(worldPt.yNm, strictUsable.minYNm, strictUsable.maxYNm, halfHNm);
+
+    // Up to 6 micro-relaxation passes with exact 4-direction MTV (exits even full containment in 1 step!)
+    for (let iter = 0; iter < 6; iter++) {
+      let moved = false;
+      for (const box of placedBoxes) {
+        const minX = wx - halfWNm;
+        const maxX = wx + halfWNm;
+        const minY = wy - halfHNm;
+        const maxY = wy + halfHNm;
+        const overlapX = Math.min(maxX, box.maxXNm) - Math.max(minX, box.minXNm) + gapNm;
+        const overlapY = Math.min(maxY, box.maxYNm) - Math.max(minY, box.minYNm) + gapNm;
+        if (overlapX > 0 && overlapY > 0) {
+          const pushLeft = maxX - box.minXNm + gapNm;
+          const pushRight = box.maxXNm - minX + gapNm;
+          const pushDown = maxY - box.minYNm + gapNm;
+          const pushUp = box.maxYNm - minY + gapNm;
+          const candidates: Array<{ nx: number; ny: number; cost: number }> = [
+            { nx: wx - pushLeft, ny: wy, cost: pushLeft },
+            { nx: wx + pushRight, ny: wy, cost: pushRight },
+            { nx: wx, ny: wy - pushDown, cost: pushDown },
+            { nx: wx, ny: wy + pushUp, cost: pushUp },
+          ].sort((a, b) => a.cost - b.cost);
+
+          let chosen = candidates[0];
+          for (const cand of candidates) {
+            const cnx = clampSafe(cand.nx, strictUsable.minXNm, strictUsable.maxXNm, halfWNm);
+            const cny = clampSafe(cand.ny, strictUsable.minYNm, strictUsable.maxYNm, halfHNm);
+            const candBox: BoundsNm = {
+              minXNm: cnx - halfWNm,
+              maxXNm: cnx + halfWNm,
+              minYNm: cny - halfHNm,
+              maxYNm: cny + halfHNm,
+            };
+            if (fitsSceneBoardPolygon(scene, candBox, EDGE)) {
+              chosen = { nx: cnx, ny: cny, cost: cand.cost };
+              break;
+            }
+          }
+          const nextX = clampSafe(chosen.nx, strictUsable.minXNm, strictUsable.maxXNm, halfWNm);
+          const nextY = clampSafe(chosen.ny, strictUsable.minYNm, strictUsable.maxYNm, halfHNm);
+          if (nextX !== wx || nextY !== wy) {
+            wx = nextX;
+            wy = nextY;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    placedBoxes.push({
+      minXNm: wx - halfWNm,
+      maxXNm: wx + halfWNm,
+      minYNm: wy - halfHNm,
+      maxYNm: wy + halfHNm,
+    });
+    const [newLx, newLy] = worldNmToIcLocalMm(wx, wy, sample.anchorCxNm, sample.anchorCyNm, sample.anchorRotDeg);
+    out[idx * 5 + 0] = Math.max(-2.0, Math.min(2.0, (newLx - pxMm) * 0.1));
+    out[idx * 5 + 1] = Math.max(-2.0, Math.min(2.0, (newLy - pyMm) * 0.1));
+  }
+  return out;
 }
 
 function turnToPoseToken(turn: Turn | undefined): number {
@@ -1154,10 +1759,16 @@ function projectMotionsFallbackTs(
   scene: Scene,
   sample: MicroCanonicalSample,
   initialMotions: Placement[],
+  workOrder?: ModuleWorkOrder | null,
 ): Placement[] {
-  const usable = expand(scene.board, -EDGE);
-  // Reserve all original part footprints (matching `peripheralPolicy.ts::validate`) + anchor assembly envelope
-  const blocked = scene.parts.map((b) => (b.id === sample.anchor.id ? placementBox(scene, b) : b.bounds));
+  const usable = computeStrictUsableBounds(scene, workOrder);
+  if (!usable) return [];
+  const movIdSet = new Set(sample.movParts.map((m) => m.body.id));
+  // Reserve anchor envelope + fixed/external parts. In legacy peripheral mode, also reserve staging boxes
+  // to match `peripheralPolicy.ts::validate`; in Block-First `moduleScope`, movable parts vacate their virtual ring!
+  const blocked = scene.parts
+    .filter((b) => !sample.isModuleScope || b.id === sample.anchor.id || !movIdSet.has(b.id))
+    .map((b) => (b.id === sample.anchor.id ? placementBox(scene, b) : b.bounds));
   const sceneObs = scene.obstacles.map((o) => o.bounds);
 
   // Place higher-priority parts first
@@ -1176,6 +1787,7 @@ function projectMotionsFallbackTs(
       const env = moveBox(env0, body, cand);
       const solid = moveBox(body.bounds, body, cand);
       if (!contains(usable, solid)) return false;
+      if (!fitsSceneBoardPolygon(scene, solid, EDGE)) return false;
       if (!blocked.every((b) => clear(b, env, GAP))) return false;
       if (!sceneObs.every((o) => clear(o, solid, GAP))) return false;
       blocked.push(env);
@@ -1192,7 +1804,7 @@ function projectMotionsFallbackTs(
     const stepNm = GRID * 4;
     let placed = false;
     const turnsToTry: Array<Turn | undefined> = meta.rotatable
-      ? [m.turn, m.turn === 90 ? undefined : 90, m.turn === 180 ? 270 : 180, m.turn === 270 ? 90 : 270]
+      ? [m.turn, ...([undefined, 90, 180, 270] as const).filter((t) => t !== m.turn)]
       : [m.turn];
 
     for (let ring = 1; ring <= 32 && !placed; ring++) {
@@ -1228,6 +1840,7 @@ async function legalizeMicroCandidate(
   toggled: string[] | undefined,
   sample: MicroCanonicalSample,
   y5Raw: Float32Array,
+  workOrder?: ModuleWorkOrder | null,
 ): Promise<{ plan: Proposal; yLeg: Float32Array; engine: 'rust-pcb-legalize' | 'ts-legalize' } | null> {
   const nP = sample.nMov;
   const decodedLocal: Array<{ cxMm: number; cyMm: number; c: number; s: number }> = [];
@@ -1258,29 +1871,38 @@ async function legalizeMicroCandidate(
     const worldPt = icLocalMmToWorldNm(d.cxMm, d.cyMm, sample.anchorCxNm, sample.anchorCyNm, sample.anchorRotDeg);
     const [wCos, wSin] = rotateVec2(d.c, d.s, sample.anchorRotDeg);
     const turn = chooseTurnForDirection(meta, wCos, wSin, worldPt.xNm, worldPt.yNm);
-    const dxNm = Math.round((worldPt.xNm - meta.body.xNm) / GRID) * GRID;
-    const dyNm = Math.round((worldPt.yNm - meta.body.yNm) / GRID) * GRID;
+    // Align rotated bounding-box center to `worldPt` (handles symmetric AND pin-1-origin asymmetric footprints cleanly)
+    const rotBounds0 = moveBox(meta.body.bounds, meta.body, { dxNm: 0, dyNm: 0, ...(turn ? { turn } : {}) });
+    const refXNm = Math.round((rotBounds0.minXNm + rotBounds0.maxXNm) / 2);
+    const refYNm = Math.round((rotBounds0.minYNm + rotBounds0.maxYNm) / 2);
+    const dxNm = Math.round((worldPt.xNm - refXNm) / GRID) * GRID;
+    const dyNm = Math.round((worldPt.yNm - refYNm) / GRID) * GRID;
     proposedMotions.push({ id: meta.body.id, dxNm, dyNm, ...(turn ? { turn } : {}) });
   }
 
   // Primary path: pure safe-Rust `pcb_legalize::project_pcb_layout`
+  // All `rustObs` use `layerMask: 3` (`LAYER_THROUGH`) and `targetAnchorLayer: 1` to match:
+  //   1. `pose 0..3 -> LAYER_TOP (1)` in `pcb_legalize.rs` (including Bottom-layer anchors where `allowBottomFlip=false`)
+  //   2. Layer-agnostic 2D clearance enforced by `peripheralPolicy.ts:334,336` across all `scene.parts`/`scene.obstacles`.
   const anchorEnv = placementBox(scene, sample.anchor);
+  const movIdSet = new Set(sample.movParts.map((m) => m.body.id));
   const rustObs: RustLegalizeObstacleInput[] = [
-    { id: sample.anchor.id, bounds: anchorEnv, layerMask: sample.anchorLayer === 2 ? 2 : 1, blocksVia: true },
-    // Reserve original staging boxes of all non-anchor parts (matching `placementPolicy` invariant!)
+    { id: sample.anchor.id, bounds: anchorEnv, layerMask: 3, blocksVia: true },
+    // In legacy mode reserve original staging boxes (matching `placementPolicy` invariant);
+    // in Block-First `moduleScope` only external non-module parts are fixed obstacles!
     ...scene.parts
-      .filter((p) => p.id !== sample.anchor.id)
+      .filter((p) => p.id !== sample.anchor.id && (!sample.isModuleScope || !movIdSet.has(p.id)))
       .map((p) => ({
         id: `orig_${p.id}`,
         bounds: p.bounds,
-        layerMask: p.layer === 2 ? 2 : 1,
+        layerMask: 3,
         blocksVia: false,
       })),
     ...scene.obstacles.map((o) => ({
       id: `obs_${o.id}`,
       bounds: o.bounds,
-      layerMask: o.layer === 2 ? 2 : o.layer === 1 ? 1 : 3,
-      blocksVia: o.type === 'Via',
+      layerMask: 3,
+      blocksVia: o.type === 'Via' || o.type === 'BoardVoid' || o.layer === 11,
     })),
   ];
 
@@ -1311,29 +1933,104 @@ async function legalizeMicroCandidate(
       allowBottomFlip: false,
       targetPadId: meta.pin.number,
       targetAnchorPt: { xNm: meta.target.xNm, yNm: meta.target.yNm },
-      targetAnchorLayer: sample.anchorLayer === 2 ? 2 : 1,
+      targetAnchorLayer: 1,
       maxTargetReachNm: REACH * 2,
     };
   });
 
-  const policy = placementPolicy(scene, toggled);
+  const strictUsable = computeStrictUsableBounds(scene, workOrder);
+  if (!strictUsable) return null;
+
+  let policy: ReturnType<typeof placementPolicy> | null = null;
+  if (!sample.isModuleScope) {
+    try {
+      policy = placementPolicy(scene, toggled, workOrder ?? undefined);
+    } catch {
+      return null;
+    }
+  }
+
+  const verifyMotions = (motions: Placement[]): Proposal | null => {
+    if (policy) {
+      try {
+        return policy.checkEdits(motions);
+      } catch {
+        return null;
+      }
+    }
+    // Generic Block-First zero-collision verifier (no U*-only / out-of-board peripheralScope restriction)
+    const metaById = new Map(sample.movParts.map((m) => [m.body.id, m]));
+    const extParts = scene.parts.filter((p) => p.id !== sample.anchor.id && !movIdSet.has(p.id));
+    const placedEnvs: BoundsNm[] = [anchorEnv, ...extParts.map((p) => p.bounds)];
+    const movesOut: Proposal['moves'] = [];
+    for (const m of motions) {
+      const meta = metaById.get(m.id);
+      if (!meta) continue;
+      const env0 = placementBox(scene, meta.body);
+      const env = moveBox(env0, meta.body, m);
+      const solid = moveBox(meta.body.bounds, meta.body, m);
+      if (!contains(strictUsable, solid) || !fitsSceneBoardPolygon(scene, solid, EDGE)) return null;
+      if (!placedEnvs.every((b) => clear(b, env, GAP))) return null;
+      if (!scene.obstacles.every((o) => clear(o.bounds, solid, GAP))) return null;
+      placedEnvs.push(env);
+      movesOut.push({
+        id: meta.body.id,
+        ref: meta.body.ref,
+        dxNm: m.dxNm,
+        dyNm: m.dyNm,
+        ...(m.turn ? { turn: m.turn } : {}),
+        net: meta.pin.net,
+        pin: meta.pin.number,
+        target: meta.target.number,
+      });
+    }
+    if (movesOut.length === 0) return null;
+    return {
+      anchor: sample.anchor.id,
+      moves: movesOut,
+      skipped: [],
+    };
+  };
+
   let verifiedPlan: Proposal | null = null;
   let usedEngine: 'rust-pcb-legalize' | 'ts-legalize' = 'rust-pcb-legalize';
 
-  const rustRes = await legalizePcbLayoutWithRustWorker({
-    usable: scene.board,
-    edgeClearanceNm: EDGE,
-    partClearanceNm: GAP,
-    gridNm: GRID,
-    gridOrigin: { xNm: sample.movParts[0]?.body.xNm ?? 0, yNm: sample.movParts[0]?.body.yNm ?? 0 },
-    searchRadiusNm: 6_000_000,
-    maxCandidatesPerPart: 512,
-    maxTotalChecks: 40_000,
-    obstacles: rustObs,
-    parts: rustParts,
-  }).catch(() => null);
+  // Exact usable box for Rust LEGALIZE: Rust insets `usable` by `edgeClearanceNm`, so pre-expanding
+  // `strictUsable = expand(board, -EDGE) ∩ workOrder.regionBox` by `+EDGE` makes Rust enforce the
+  // exact `regionBox` interior edges without double-insetting while keeping `EDGE` clearance on `outerPolygon`!
+  const runRustLegalizeAttempt = async (phasePadNm: number): Promise<Proposal | null> => {
+    const paddedUsable =
+      phasePadNm > 0
+        ? {
+            minXNm: strictUsable.minXNm + phasePadNm,
+            minYNm: strictUsable.minYNm + phasePadNm,
+            maxXNm: strictUsable.maxXNm - phasePadNm,
+            maxYNm: strictUsable.maxYNm - phasePadNm,
+          }
+        : strictUsable;
+    if (paddedUsable.minXNm >= paddedUsable.maxXNm || paddedUsable.minYNm >= paddedUsable.maxYNm) {
+      return null;
+    }
+    const rustUsableRect = workOrder ? expand(paddedUsable, EDGE) : phasePadNm > 0 ? expand(paddedUsable, EDGE) : scene.board;
+    const rustRes = await legalizePcbLayoutWithRustWorker({
+      usable: rustUsableRect,
+      ...(scene.boardPolygon && scene.boardPolygon.length >= 3 && scene.boardOutlineKind !== 'rect'
+        ? { outerPolygon: scene.boardPolygon, ...(scene.boardHoles?.length ? { holes: scene.boardHoles } : {}) }
+        : {}),
+      edgeClearanceNm: EDGE,
+      partClearanceNm: GAP + phasePadNm,
+      gridNm: GRID,
+      gridOrigin: { xNm: sample.movParts[0]?.body.xNm ?? 0, yNm: sample.movParts[0]?.body.yNm ?? 0 },
+      searchRadiusNm: 6_000_000,
+      maxCandidatesPerPart: 512,
+      maxTotalChecks: 40_000,
+      obstacles: rustObs,
+      parts: rustParts,
+    }).catch(() => null);
 
-  if (rustRes && rustRes.status === 'feasible' && rustRes.placements.length === nP) {
+    if (!rustRes || rustRes.status !== 'feasible' || rustRes.placements.length !== nP) {
+      return null;
+    }
     const byId = new Map(rustRes.placements.map((p) => [p.id, p]));
     const rustMotions: Placement[] = [];
     for (const meta of sample.movParts) {
@@ -1345,23 +2042,25 @@ async function legalizeMicroCandidate(
       const turn = meta.rotatable ? poseTokenToTurn(lp.pose) : undefined;
       rustMotions.push({ id: meta.body.id, dxNm, dyNm, ...(turn ? { turn } : {}) });
     }
-    try {
-      verifiedPlan = policy.checkEdits(rustMotions);
-      usedEngine = 'rust-pcb-legalize';
-    } catch {
-      verifiedPlan = null;
-    }
+    return verifyMotions(rustMotions);
+  };
+
+  verifiedPlan = await runRustLegalizeAttempt(0);
+  if (!verifiedPlan) {
+    // Retry once with ±GRID/2 clearance cushion when per-part grid phases differ near tight packs/edges
+    verifiedPlan = await runRustLegalizeAttempt(Math.ceil(GRID / 2));
+  }
+  if (verifiedPlan) {
+    usedEngine = 'rust-pcb-legalize';
   }
 
   // Fallback TS zero-collision projector (when Rust CLI missing or per-part grid origins differ)
   if (!verifiedPlan) {
-    const tsMotions = projectMotionsFallbackTs(scene, sample, proposedMotions);
+    const tsMotions = projectMotionsFallbackTs(scene, sample, proposedMotions, workOrder);
     if (tsMotions.length >= Math.max(1, Math.floor(nP * 0.8))) {
-      try {
-        verifiedPlan = policy.checkEdits(tsMotions);
+      verifiedPlan = verifyMotions(tsMotions);
+      if (verifiedPlan) {
         usedEngine = 'ts-legalize';
-      } catch {
-        verifiedPlan = null;
       }
     }
   }
@@ -1420,12 +2119,21 @@ export function proposalToCanonicalY5(
 // 5. Micro-Judge Scoring & Corridor-NMS Top-2 (`>= 1.5 mm` Position Diversity)
 // ---------------------------------------------------------------------------
 
+export interface MicroJudgeRawScore {
+  layoutScore: number;
+  prefScore: number;
+  physAux: [number, number];
+  /** Per-movable-node 8-class defect probabilities (`[nMov * 8]`, sigmoid of `node_defect_logits[1..1+nMov]`). */
+  nodeDefectProbs: Float32Array;
+  latencyMs: number;
+}
+
 export async function scoreWithMicroJudge(
   sample: MicroCanonicalSample,
   yLeg: Float32Array,
   judgeModelId: 'micro_judge_balanced' | 'micro_judge_copper',
   opts: { registry?: NeuralModelRegistry } = {},
-): Promise<{ layoutScore: number; prefScore: number; physAux: [number, number]; latencyMs: number } | null> {
+): Promise<MicroJudgeRawScore | null> {
   const reg = opts.registry ?? getNeuralModelRegistry();
   const fullPose = assembleFullPoseForCritic(sample, yLeg);
   const res = await reg.inferModel(judgeModelId, [
@@ -1437,12 +2145,215 @@ export async function scoreWithMicroJudge(
   const ls = res.outputs.layout_score?.data;
   const ps = res.outputs.pref_score?.data;
   const pa = res.outputs.phys_aux?.data;
+  const dl = res.outputs.node_defect_logits?.data;
   if (!ls || ls.length < 1) return null;
+  const layoutScore = Number(ls[0]);
+  if (!Number.isFinite(layoutScore)) return null;
+  const rawPref = ps && ps.length >= 1 ? Number(ps[0]) : layoutScore;
+  const prefScore = Number.isFinite(rawPref) ? rawPref : layoutScore;
+  const pa0 = pa && pa.length >= 1 ? Number(pa[0]) : 0;
+  const pa1 = pa && pa.length >= 2 ? Number(pa[1]) : 0;
+  const physAux: [number, number] = [Number.isFinite(pa0) ? pa0 : 0, Number.isFinite(pa1) ? pa1 : 0];
+
+  const numDef = MICRO_DEFECT_CLASSES.length;
+  const nodeDefectProbs = new Float32Array(sample.nMov * numDef);
+  if (dl && dl.length >= (1 + sample.nMov) * numDef) {
+    for (let i = 0; i < sample.nMov; i++) {
+      const srcOff = (1 + i) * numDef;
+      const dstOff = i * numDef;
+      for (let d = 0; d < numDef; d++) {
+        const logit = Number(dl[srcOff + d]);
+        nodeDefectProbs[dstOff + d] = Number.isFinite(logit) ? sigmoid(logit) : 0;
+      }
+    }
+  }
+
   return {
-    layoutScore: Number(ls[0]),
-    prefScore: ps && ps.length >= 1 ? Number(ps[0]) : Number(ls[0]),
-    physAux: [pa && pa.length >= 1 ? Number(pa[0]) : 0, pa && pa.length >= 2 ? Number(pa[1]) : 0],
-    latencyMs: res.latencyMs,
+    layoutScore,
+    prefScore,
+    physAux,
+    nodeDefectProbs,
+    latencyMs: Number.isFinite(res.latencyMs) ? res.latencyMs : 0,
+  };
+}
+
+function defectHintForPart(
+  defect: MicroDefectClass,
+  ref: string,
+  anchorRef: string,
+  targetPin: string,
+): string {
+  const pinTag = `${anchorRef}.${targetPin}`;
+  switch (defect) {
+    case 'rc_t_stub':
+      return `${ref} 疑似形成 RC/LC 滤波 T 型旁路，请摆成一字穿心直通（外源→串阻/磁珠→大容→小容→${pinTag}）`;
+    case 'decoupling_order_inverted':
+      return `${ref} 与同轨退耦电容内外顺序倒置，请让高频小容贴近 ${pinTag}、大容靠外`;
+    case 'decoupling_pushed_far':
+      return `${ref} 距目标脚 ${pinTag} 偏远，建议向内贴近以缩短供电/信号回路`;
+    case 'diff_symmetry_broken':
+      return `${ref} 所在成对/差分通道对称性受损，请对齐两臂间距与朝向`;
+    case 'pad_polarity_flipped':
+      return `${ref} 目标信号焊盘背对 ${pinTag}，优先原地旋转 180° 避免交叉折返`;
+    case 'self_gnd_blocking':
+      return `${ref} 自家 GND 焊盘横挡在直通路径上，建议旋转 90°/180° 使 GND 朝外让出走廊`;
+    case 'clock_exit_blocked':
+      return `${ref} 挤占了相邻时钟/高速引脚直出走廊，请侧移或外退让出直出通道`;
+    case 'misaligned':
+      return `${ref} 局部排列凌乱或与邻件过密，建议微调对齐格点以拓宽走线通道`;
+  }
+}
+
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+/** Decode raw `Micro-Judge` scores + 8-class per-node defect probabilities into an actionable report for Agent & UI. */
+export function buildMicroJudgeReport(
+  sample: MicroCanonicalSample,
+  raw: MicroJudgeRawScore,
+  judgeModelId: 'micro_judge_balanced' | 'micro_judge_copper',
+  opts: {
+    warnThreshold?: number;
+    highThreshold?: number;
+    maxAlerts?: number;
+  } = {},
+): MicroJudgeReport {
+  const warnTh = opts.warnThreshold ?? MICRO_DEFECT_WARN_THRESHOLD;
+  const highTh = opts.highThreshold ?? MICRO_DEFECT_HIGH_THRESHOLD;
+  const maxAlerts = opts.maxAlerts ?? 6;
+  const numDef = MICRO_DEFECT_CLASSES.length;
+  const alerts: MicroJudgeDefectAlert[] = [];
+  const allAlertKeys: string[] = [];
+
+  for (let i = 0; i < sample.nMov; i++) {
+    const meta = sample.movParts[i];
+    if (!meta) continue;
+    const base = i * numDef;
+    // Track ALL defects above threshold in `allAlertKeys` (for truncation-free diffing),
+    // while displaying up to 2 highest-confidence defects per component so noisy duplicates don't flood alerts.
+    const perPart: Array<{ d: number; prob: number }> = [];
+    for (let d = 0; d < numDef; d++) {
+      const prob = raw.nodeDefectProbs[base + d] ?? 0;
+      if (prob >= warnTh) {
+        perPart.push({ d, prob });
+        allAlertKeys.push(`${meta.body.ref}:${MICRO_DEFECT_CLASSES[d]}`);
+      }
+    }
+    perPart.sort((a, b) => b.prob - a.prob);
+    for (const hit of perPart.slice(0, 2)) {
+      const defect = MICRO_DEFECT_CLASSES[hit.d];
+      alerts.push({
+        ref: meta.body.ref,
+        defect,
+        prob: round3(hit.prob),
+        severity: hit.prob >= highTh ? 'high' : 'warn',
+        target_pin: meta.target.number,
+        hint: defectHintForPart(defect, meta.body.ref, sample.anchor.ref, meta.target.number),
+      });
+    }
+  }
+
+  alerts.sort((a, b) => (a.severity === b.severity ? b.prob - a.prob : a.severity === 'high' ? -1 : 1));
+  const hasHigh = alerts.some((a) => a.severity === 'high');
+  const status: MicroJudgeReport['status'] = hasHigh
+    ? 'defects'
+    : alerts.length > 0
+      ? 'warnings'
+      : 'clean';
+  const topAlerts = alerts.slice(0, Math.max(0, maxAlerts));
+
+  const safeLs = Number.isFinite(raw.layoutScore) ? raw.layoutScore : 0;
+  const safePs = Number.isFinite(raw.prefScore) ? raw.prefScore : safeLs;
+  const safePa0 = Number.isFinite(raw.physAux[0]) ? raw.physAux[0] : 0;
+  const safePa1 = Number.isFinite(raw.physAux[1]) ? raw.physAux[1] : 0;
+  const safeLatency = Number.isFinite(raw.latencyMs) ? Math.max(0, Math.round(raw.latencyMs)) : 0;
+  const predRoutedRatio = round3(Math.max(0, Math.min(1, safePa0)));
+  const predVias = Math.round(Math.max(0, Math.expm1(Math.max(0, Math.min(4, safePa1)))) * 100) / 100;
+
+  return {
+    status,
+    judge_model_id: judgeModelId,
+    layout_score: round3(safeLs),
+    pref_score: round3(safePs),
+    pred_routed_ratio: predRoutedRatio,
+    pred_vias: predVias,
+    alerts: topAlerts,
+    allAlertKeys,
+    latency_ms: safeLatency,
+  };
+}
+
+/**
+ * Millisecond live `Micro-Judge` evaluation for any local `Proposal` (used by `inspect-selection`,
+ * `voxel-map`, `voxel-plan`, and `trial-edit`). Reuses cached `sample` when provided for ~2–5 ms latency.
+ */
+export async function evaluateProposalWithMicroJudge(
+  scene: Scene,
+  plan: Proposal,
+  opts: {
+    sample?: MicroCanonicalSample | null;
+    toggled?: string[];
+    constraints?: PcbConstraints | null;
+    gnnPrior?: AnchorGnnPrior | null;
+    workOrder?: ModuleWorkOrder | null;
+    moduleScope?: MicroModuleScope | null;
+    judgeMode?: MicroJudgeMode;
+    registry?: NeuralModelRegistry;
+  } = {},
+): Promise<{ report: MicroJudgeReport; sample: MicroCanonicalSample } | null> {
+  const sample =
+    opts.sample ??
+    (opts.moduleScope
+      ? buildMicroSampleForModule(scene, opts.moduleScope, opts.constraints ?? null, opts.gnnPrior ?? null)
+      : buildMicroSampleFromScene(scene, opts.toggled, opts.constraints ?? null, opts.gnnPrior ?? null, opts.workOrder ?? null));
+  if (!sample) return null;
+  const judgeModelId: 'micro_judge_balanced' | 'micro_judge_copper' =
+    opts.judgeMode === 'copper' ? 'micro_judge_copper' : 'micro_judge_balanced';
+  const y5 = proposalToCanonicalY5(scene, sample, plan);
+  const raw = await scoreWithMicroJudge(sample, y5, judgeModelId, { registry: opts.registry });
+  if (!raw) return null;
+  return {
+    report: buildMicroJudgeReport(sample, raw, judgeModelId),
+    sample,
+  };
+}
+
+/** Compare two `Micro-Judge` reports (before -> after a `voxel_plan` or `trial_edit` move). */
+export function diffMicroJudgeReports(
+  before: MicroJudgeReport | null | undefined,
+  after: MicroJudgeReport,
+): MicroJudgeDiffReport {
+  const alertKey = (a: MicroJudgeDefectAlert) => `${a.ref}:${a.defect}`;
+  const beforeKeys = new Set<string>(before?.allAlertKeys ?? (before?.alerts ?? []).map(alertKey));
+  const afterKeys = new Set<string>(after.allAlertKeys ?? after.alerts.map(alertKey));
+  const afterByKey = new Map<string, MicroJudgeDefectAlert>(after.alerts.map((a) => [alertKey(a), a]));
+
+  const resolved_alerts: string[] = [];
+  for (const key of beforeKeys) {
+    if (!afterKeys.has(key)) resolved_alerts.push(key);
+  }
+  const new_alerts: MicroJudgeDefectAlert[] = [];
+  for (const key of afterKeys) {
+    if (!beforeKeys.has(key)) {
+      const hit = afterByKey.get(key);
+      if (hit) new_alerts.push(hit);
+    }
+  }
+
+  return {
+    status: after.status,
+    judge_model_id: after.judge_model_id,
+    layout_score: after.layout_score,
+    score_delta: before ? round3(after.layout_score - before.layout_score) : 0,
+    pref_score: after.pref_score,
+    pref_delta: before ? round3(after.pref_score - before.pref_score) : 0,
+    pred_routed_ratio: after.pred_routed_ratio,
+    pred_vias: after.pred_vias,
+    resolved_alerts,
+    new_alerts,
+    alerts: after.alerts,
+    latency_ms: after.latency_ms,
   };
 }
 
@@ -1496,6 +2407,61 @@ export function selectCorridorNmsTop2(
   };
 }
 
+/**
+ * Generalized Corridor-NMS Top-K selector (`topK = 2` for fast tier, `topK = 4` for turbo tier).
+ * Pass 1 greedily picks diverse finalists separated by `>= minL2Mm` from every already-selected finalist;
+ * Pass 2 fills any remaining slots up to `min(topK, yLegs.length)` by descending Micro-Judge score.
+ */
+export function selectCorridorNmsTopK(
+  yLegs: readonly Float32Array[],
+  scores: readonly number[],
+  nMov: number,
+  topK: number,
+  minL2Mm = MICRO_NMS_MIN_L2_MM,
+): { indices: number[]; nmsTriggered: boolean; pairDistanceMm: number } {
+  const kOut = Math.max(1, Math.min(topK, yLegs.length));
+  if (yLegs.length === 0) return { indices: [], nmsTriggered: false, pairDistanceMm: 0 };
+  if (kOut === 1) {
+    const ord = Array.from({ length: yLegs.length }, (_, i) => i).sort((a, b) => scores[b] - scores[a] || a - b);
+    return { indices: [ord[0]], nmsTriggered: false, pairDistanceMm: 0 };
+  }
+  const nms2 = selectCorridorNmsTop2(yLegs, scores, nMov, minL2Mm);
+  if (kOut === 2) {
+    const indices = nms2.firstIdx === nms2.secondIdx ? [nms2.firstIdx] : [nms2.firstIdx, nms2.secondIdx];
+    return { indices, nmsTriggered: nms2.nmsTriggered, pairDistanceMm: nms2.pairDistanceMm };
+  }
+
+  const ord = Array.from({ length: yLegs.length }, (_, i) => i).sort((a, b) => scores[b] - scores[a] || a - b);
+  const meanDistMm = (a: Float32Array, b: Float32Array): number => {
+    if (nMov <= 0) return 0;
+    let sum = 0;
+    for (let p = 0; p < nMov; p++) {
+      const dx = a[p * 5 + 0] - b[p * 5 + 0];
+      const dy = a[p * 5 + 1] - b[p * 5 + 1];
+      sum += Math.hypot(dx, dy);
+    }
+    return (sum / nMov) * 10.0;
+  };
+
+  const chosen: number[] = [ord[0]];
+  // Pass 1: diverse corridor picks (>= minL2Mm from all already-chosen finalists)
+  for (let k = 1; k < ord.length && chosen.length < kOut; k++) {
+    const ci = ord[k];
+    if (chosen.every((prev) => meanDistMm(yLegs[ci], yLegs[prev]) >= minL2Mm)) {
+      chosen.push(ci);
+    }
+  }
+  // Pass 2: backfill remaining slots by descending Micro-Judge score
+  for (let k = 1; k < ord.length && chosen.length < kOut; k++) {
+    const ci = ord[k];
+    if (!chosen.includes(ci)) chosen.push(ci);
+  }
+  const topOrderPrefix = ord.slice(0, chosen.length);
+  const nmsTriggered = chosen.some((idx, pos) => idx !== topOrderPrefix[pos]);
+  const pairDistanceMm = chosen.length >= 2 ? Number(meanDistMm(yLegs[chosen[1]], yLegs[chosen[0]]).toFixed(3)) : 0;
+  return { indices: chosen, nmsTriggered, pairDistanceMm };
+}
+
 // ---------------------------------------------------------------------------
 // 6. Real Rust `ROUTE3D` Physical Truth Showdown
 // ---------------------------------------------------------------------------
@@ -1508,10 +2474,18 @@ export function selectCorridorNmsTop2(
 export async function evaluateProposalWithRustRoute3D(
   scene: Scene,
   plan: Proposal,
+  opts: {
+    constraints?: PcbConstraints | null;
+    netWidthsMm?: Record<string, number> | null;
+    netClearancesMm?: Record<string, number> | null;
+    includeInternalMst?: boolean;
+  } = {},
 ): Promise<MicroPhysicalEval> {
   const started = Date.now();
   const bodies = new Map(scene.parts.map((p) => [p.id, p]));
-  const anchor = bodies.get(plan.anchor);
+  const anchor =
+    bodies.get(plan.anchor) ??
+    scene.parts.find((p) => normalizeRef(p.ref) === normalizeRef(plan.anchor));
   if (!anchor) {
     return {
       collisionFree: false,
@@ -1556,26 +2530,49 @@ export async function evaluateProposalWithRustRoute3D(
   const usable = expand(scene.board, -(EDGE + Math.ceil(trackWidthNm / 2)));
 
   const obstacles: Route3DObstacleInput[] = [];
+  const pads: Route3DPadInput[] = [];
+
+  // Push real pads + footprint-internal NPTH holes/vias/cutouts (NOT solid part bodies!)
+  // so under-body routing (e.g. Type-C VBUS bridge between SMD pins and NPTH pegs) works physically!
   for (const part of scene.parts) {
     if (selectedIds.has(part.id)) continue;
     if (clear(part.bounds, window, clearanceNm + trackWidthNm)) continue;
-    obstacles.push({ layer: part.layer === 1 || part.layer === 2 ? part.layer : 0, net: '', bounds: part.bounds });
+    for (const pin of part.pins) {
+      if (clear(pin.bounds, window, clearanceNm + trackWidthNm)) continue;
+      pads.push({
+        id: pin.id,
+        net: pin.net,
+        layer: pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer,
+        center: { xNm: pin.xNm, yNm: pin.yNm },
+        bounds: pin.bounds,
+      });
+    }
+    for (const hole of part.holes ?? []) {
+      if (clear(hole.bounds, window, clearanceNm + trackWidthNm)) continue;
+      obstacles.push({ layer: 12, net: '', bounds: hole.bounds });
+    }
   }
   for (const o of scene.obstacles) {
     if (clear(o.bounds, window, clearanceNm + trackWidthNm)) continue;
-    obstacles.push({ layer: o.type === 'Via' ? 12 : o.layer, net: o.net, bounds: o.bounds });
+    obstacles.push({
+      layer: o.type === 'Via' || o.type === 'BoardVoid' || o.layer === 11 ? 12 : o.layer,
+      net: o.net,
+      bounds: o.bounds,
+    });
   }
 
-  const pads: Route3DPadInput[] = [];
   for (const part of [anchor, ...placed]) {
     for (const pin of part.pins) {
       pads.push({
         id: pin.id,
         net: pin.net,
-        layer: pin.layer,
+        layer: pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer,
         center: { xNm: pin.xNm, yNm: pin.yNm },
         bounds: pin.bounds,
       });
+    }
+    for (const hole of part.holes ?? []) {
+      obstacles.push({ layer: 12, net: '', bounds: hole.bounds });
     }
   }
 
@@ -1621,24 +2618,92 @@ export async function evaluateProposalWithRustRoute3D(
 
   const connections: Route3DConnectionInput[] = [];
   let hpwlMm = 0;
-  for (const terms of groups.values()) {
-    terms.sort((a, b) => Number(a.isFeed) - Number(b.isFeed) || Number(b.isCap) - Number(a.isCap) || a.distNm - b.distNm);
-    let prevPad = terms[0].anchorPin;
-    for (let idx = 0; idx < terms.length; idx++) {
-      const t = terms[idx];
-      hpwlMm += (Math.abs(t.partPin.xNm - prevPad.xNm) + Math.abs(t.partPin.yNm - prevPad.yNm)) / 1e6;
-      connections.push({
-        id: `m-${t.move.ref}-${t.move.pin}-${idx}`,
-        net: t.move.net,
-        fromLayer: prevPad.layer,
-        toLayer: t.partPin.layer,
-        fromPt: { xNm: prevPad.xNm, yNm: prevPad.yNm },
-        toPt: { xNm: t.partPin.xNm, yNm: t.partPin.yNm },
-        fromBounds: prevPad.bounds,
-        toBounds: t.partPin.bounds,
-        priority: t.isCap ? 20 : 10,
-      });
-      prevPad = t.partPin;
+  const resolveConnRule = (net: string) =>
+    resolveNetRoutingRule(net, {
+      constraints: opts.constraints,
+      overrideWidthsMm: opts.netWidthsMm,
+      overrideClearancesMm: opts.netClearancesMm,
+      defaultWidthMm: trackWidthNm / 1e6,
+      defaultClearanceMm: clearanceNm / 1e6,
+    });
+
+  if (opts.includeInternalMst) {
+    // Full-module Prim MST over ALL non-GND multi-pad nets across `[anchor, ...placed]`
+    // (captures multi-hop power chains like `F1 -> D1 -> C1..C3` AND same-part dual pads like `J1.A4B9 <-> J1.B4A9`!)
+    const modPadsByNet = new Map<string, Array<{ part: Body; pin: Pin }>>();
+    for (const part of [anchor, ...placed]) {
+      for (const pin of part.pins) {
+        if (!pin.net || classifyGnnNet(pin.net).isGnd) continue;
+        const arr = modPadsByNet.get(pin.net) ?? [];
+        arr.push({ part, pin });
+        modPadsByNet.set(pin.net, arr);
+      }
+    }
+    let idx = 0;
+    for (const [net, list] of modPadsByNet.entries()) {
+      if (list.length < 2) continue;
+      const rule = resolveConnRule(net);
+      const isPower = classifyGnnNet(net).isPower;
+      const visited = new Set<number>([0]);
+      while (visited.size < list.length) {
+        let bestU = -1;
+        let bestV = -1;
+        let bestD = Infinity;
+        for (const u of visited) {
+          for (let v = 0; v < list.length; v++) {
+            if (visited.has(v)) continue;
+            const d = Math.hypot(list[u].pin.xNm - list[v].pin.xNm, list[u].pin.yNm - list[v].pin.yNm);
+            if (d < bestD) {
+              bestD = d;
+              bestU = u;
+              bestV = v;
+            }
+          }
+        }
+        if (bestU < 0 || bestV < 0) break;
+        visited.add(bestV);
+        const a = list[bestU].pin;
+        const b = list[bestV].pin;
+        hpwlMm += (Math.abs(b.xNm - a.xNm) + Math.abs(b.yNm - a.yNm)) / 1e6;
+        const mapLayer = (l: number) => (l === 12 || l === 3 ? anchorLayer : signalLayers.includes(l) ? l : anchorLayer);
+        connections.push({
+          id: `mm-${++idx}`,
+          net,
+          fromLayer: mapLayer(a.layer),
+          toLayer: mapLayer(b.layer),
+          fromPt: { xNm: a.xNm, yNm: a.yNm },
+          toPt: { xNm: b.xNm, yNm: b.yNm },
+          fromBounds: a.bounds,
+          toBounds: b.bounds,
+          priority: isPower ? 12 : 15,
+          widthNm: rule.widthNm,
+          clearanceNm: rule.clearanceNm,
+        });
+      }
+    }
+  } else {
+    for (const terms of groups.values()) {
+      terms.sort((a, b) => Number(a.isFeed) - Number(b.isFeed) || Number(b.isCap) - Number(a.isCap) || a.distNm - b.distNm);
+      let prevPad = terms[0].anchorPin;
+      for (let idx = 0; idx < terms.length; idx++) {
+        const t = terms[idx];
+        const rule = resolveConnRule(t.move.net);
+        hpwlMm += (Math.abs(t.partPin.xNm - prevPad.xNm) + Math.abs(t.partPin.yNm - prevPad.yNm)) / 1e6;
+        connections.push({
+          id: `m-${t.move.ref}-${t.move.pin}-${idx}`,
+          net: t.move.net,
+          fromLayer: prevPad.layer,
+          toLayer: t.partPin.layer,
+          fromPt: { xNm: prevPad.xNm, yNm: prevPad.yNm },
+          toPt: { xNm: t.partPin.xNm, yNm: t.partPin.yNm },
+          fromBounds: prevPad.bounds,
+          toBounds: t.partPin.bounds,
+          priority: t.isCap ? 20 : 10,
+          widthNm: rule.widthNm,
+          clearanceNm: rule.clearanceNm,
+        });
+        prevPad = t.partPin;
+      }
     }
   }
 
@@ -1707,6 +2772,51 @@ export async function evaluateProposalWithRustRoute3D(
  *   1. Zero collisions (`collisionFree`)
  *   2. Higher routed copper connection count (`routedConns`)
  *   3. Fewer vias (`-numVias`)
+/**
+ * Compare two Step-5 showdown candidates when both neural (`Micro` + `Micro-Judge`) and fallback
+ * (`relaxed_bumper`) proposals have been evaluated by objective Rust `ROUTE3D`:
+ *   1. Hard physical legality first: `collisionFree` > more `routedConns`.
+ *   2. Avoid severe via regressions (> 1 extra via vs peer).
+ *   3. Among legally equivalent candidates, let `Micro-Judge` (`prefScore`, fewer high-severity alerts)
+ *      and neural `Micro` lead — NEVER let legacy `relaxed_bumper` win ties or veto `Micro` over tiny
+ *      sub-millimeter wirelength differences!
+ *   4. Tie-breaker: fewer vias > shorter copper wirelength.
+ */
+export function compareShowdownCandidate(
+  a: { physical: MicroPhysicalEval; source: MicroWinnerSource; prefScore: number | null; highAlerts?: number },
+  b: { physical: MicroPhysicalEval; source: MicroWinnerSource; prefScore: number | null; highAlerts?: number },
+): number {
+  if (a.physical.collisionFree !== b.physical.collisionFree) return a.physical.collisionFree ? 1 : -1;
+  if (a.physical.routedConns !== b.physical.routedConns) return a.physical.routedConns - b.physical.routedConns;
+  const viaDiff = b.physical.numVias - a.physical.numVias;
+  // Only treat via count as a hard override when one candidate needs >= 2 fewer vias than the other
+  if (Math.abs(viaDiff) >= 2) return viaDiff;
+
+  const aIsNeural = a.source !== 'relaxed_bumper';
+  const bIsNeural = b.source !== 'relaxed_bumper';
+  if (a.prefScore !== null && b.prefScore !== null) {
+    const aHigh = a.highAlerts ?? 0;
+    const bHigh = b.highAlerts ?? 0;
+    // Prefer fewer high-severity Micro-Judge alerts when prefScore is comparable
+    if (aHigh !== bHigh && Math.abs(a.prefScore - b.prefScore) <= 0.25) {
+      return bHigh - aHigh;
+    }
+    const dp = a.prefScore - b.prefScore;
+    if (Math.abs(dp) > 0.02) return dp;
+  }
+  // Never let legacy relaxed_bumper beat a neural Micro finalist on a tie or minor wirelength noise
+  if (aIsNeural !== bIsNeural && viaDiff === 0) return aIsNeural ? 1 : -1;
+  if (viaDiff !== 0) return viaDiff;
+  const dw = b.physical.wirelengthMm - a.physical.wirelengthMm;
+  if (Math.abs(dw) > 1e-4) return dw;
+  return aIsNeural === bIsNeural ? 0 : aIsNeural ? 1 : -1;
+}
+
+/**
+ * Pure objective physical comparison helper (kept exported for tests & diagnostics):
+ *   1. `collisionFree`
+ *   2. More `routedConns`
+ *   3. Fewer `numVias`
  *   4. Shorter copper wirelength (`-wirelengthMm`)
  */
 export function comparePhysicalEval(a: MicroPhysicalEval, b: MicroPhysicalEval): number {
@@ -1734,14 +2844,38 @@ export async function buildMicroHybridProposal(
   const tStart = Date.now();
   const reg = opts.registry ?? getNeuralModelRegistry();
 
-  // Always obtain the deterministic Rust `RELAXED` bumper first (or reuse caller's prebuilt bumper)
-  const relaxed =
+  // Obtain deterministic Rust `RELAXED` bumper in legacy peripheral mode; in generic Block-First
+  // `moduleScope` (non-U* anchors / multi-pin peripherals in virtual sandbox), skip legacy RELAXED unless supplied.
+  const rawRelaxed =
     opts.relaxedBumper !== undefined
       ? opts.relaxedBumper
-      : await buildRelaxedProposal(scene, toggled, opts.constraints, opts.topologySeed, opts.gnnPrior);
+      : opts.moduleScope
+        ? null
+        : await buildRelaxedProposal(
+            scene,
+            toggled,
+            opts.constraints,
+            opts.topologySeed,
+            opts.gnnPrior,
+            opts.workOrder ?? null,
+          );
+  // Enforce workOrder legality on `relaxedBumper` BEFORE showdown/alternates/fallback so an out-of-region
+  // bumper can NEVER beat legal Micro candidates or poison `alternates`!
+  let relaxed = rawRelaxed;
+  if (relaxed && opts.workOrder && !opts.moduleScope) {
+    try {
+      const checked = placementPolicy(scene, toggled, opts.workOrder).checkEdits(relaxed.plan.moves);
+      validateProposalAgainstWorkOrder(scene, checked, opts.workOrder);
+      relaxed = { ...relaxed, plan: checked };
+    } catch {
+      relaxed = null;
+    }
+  }
 
   const tExtract0 = Date.now();
-  const sample = buildMicroSampleFromScene(scene, toggled, opts.constraints, opts.gnnPrior);
+  const sample = opts.moduleScope
+    ? buildMicroSampleForModule(scene, opts.moduleScope, opts.constraints, opts.gnnPrior)
+    : buildMicroSampleFromScene(scene, toggled, opts.constraints, opts.gnnPrior, opts.workOrder ?? null);
   const tExtract = Date.now() - tExtract0;
 
   if (!sample) {
@@ -1816,18 +2950,26 @@ export async function buildMicroHybridProposal(
     };
   };
 
-  // Step 1: Batched K-candidate sampling with `Micro` (v3.5 fast or v3.6 turbo)
+  // Step 1: Batched K=12 sampling with unified `Micro v4.0` + late-stage damped projection (`0.25`)
+  const effectiveDampedAlpha = opts.dampedAlpha !== undefined ? opts.dampedAlpha : 0.25;
   const sampled = await sampleMicroFlowCtmc(sample, tierInfo.flowModelId, {
     k,
     steps: opts.steps ?? 16,
     unmaskSteps: opts.unmaskSteps ?? 12,
     seed: opts.seed ?? 42,
     sameLayerQuota: k, // EasyEDA Pro Placement moves stay on anchor layer (zero unauthorized bottom flips)
+    dampedAlpha: effectiveDampedAlpha,
+    ...(effectiveDampedAlpha > 0
+      ? {
+          dampedProjector: (_ki: number, y5U: Float32Array) =>
+            fastDampedProjectCandidateY5(scene, sample, y5U, opts.workOrder ?? null),
+        }
+      : {}),
     registry: reg,
   });
   if (!sampled) return makeFallback(`ORT/Micro (${tierInfo.flowModelId}) unavailable`);
 
-  // Step 2: Legalize ALL K candidates via pure safe-Rust `pcb_legalize` + `placementPolicy` verifier
+  // Step 2: Legalize ALL K candidates via pure safe-Rust `pcb_legalize` + `placementPolicy` verifier (strictly inside workOrder.regionBox!)
   const tLeg0 = Date.now();
   const legalized: Array<{
     candIndex: number;
@@ -1836,7 +2978,7 @@ export async function buildMicroHybridProposal(
     legalizeEngine: 'rust-pcb-legalize' | 'ts-legalize';
   }> = [];
   for (let ki = 0; ki < sampled.candidatesY5.length; ki++) {
-    const leg = await legalizeMicroCandidate(scene, toggled, sample, sampled.candidatesY5[ki]);
+    const leg = await legalizeMicroCandidate(scene, toggled, sample, sampled.candidatesY5[ki], opts.workOrder ?? null);
     if (leg) {
       legalized.push({
         candIndex: ki,
@@ -1851,13 +2993,15 @@ export async function buildMicroHybridProposal(
     return makeFallback('no legalized neural candidates passed hard zero-collision check', sampled.totalFlowMs, tLeg);
   }
 
-  // Step 3: Score all legalized candidates with `Micro-Judge` (`v2.6-45` or `v2.7-ListCal`)
+  // Step 3: Score all legalized candidates with `Micro-Judge` (`v2.6-45` or `v2.7-ListCal`, preserving 8-class defect probs!)
   const tJudge0 = Date.now();
   const judgeScores: number[] = [];
   const prefScores: Array<number | null> = [];
+  const rawJudgeResults: Array<MicroJudgeRawScore | null> = [];
   let judgeAvailable = true;
   for (const item of legalized) {
     const sc = await scoreWithMicroJudge(sample, item.yLeg, judgeModelId, { registry: reg });
+    rawJudgeResults.push(sc);
     if (!sc) {
       judgeAvailable = false;
       judgeScores.push(0);
@@ -1869,33 +3013,38 @@ export async function buildMicroHybridProposal(
   }
   const tJudge = Date.now() - tJudge0;
 
-  // Step 4: Corridor-NMS Top-2 (`>= 1.5 mm` position diversity)
-  const nms = selectCorridorNmsTop2(
+  // Step 4: Corridor-NMS Top-K (`fast`: Top-2, `turbo`: Top-4, `>= 1.5 mm` position diversity)
+  const nms = selectCorridorNmsTopK(
     legalized.map((l) => l.yLeg),
     judgeScores,
     sample.nMov,
+    tierInfo.routeTopK,
     nmsMinL2Mm,
   );
-  const finalistIndices =
-    nms.firstIdx === nms.secondIdx ? [nms.firstIdx] : [nms.firstIdx, nms.secondIdx];
+  const finalistIndices = nms.indices;
 
-  // Step 5: Real Rust `ROUTE3D` physical truth showdown: Top-2 neural finalists + 1 `RELAXED` bumper
+  // Step 5: Real Rust `ROUTE3D` physical truth showdown: Top-K neural finalists + 1 `RELAXED` bumper
   const tRoute0 = Date.now();
   const showdown: Array<{
     comp: MicroCandidateComparison;
     plan: Proposal;
     channels: PairChannel[];
     metrics: MicroPlacementResult['metrics'];
+    judgeReport?: MicroJudgeReport;
   }> = [];
 
   for (let rank = 0; rank < finalistIndices.length; rank++) {
     const idx = finalistIndices[rank];
     const item = legalized[idx];
-    const phys = await evaluateProposalWithRustRoute3D(scene, item.plan);
+    const phys = await evaluateProposalWithRustRoute3D(scene, item.plan, {
+      constraints: opts.constraints,
+      includeInternalMst: Boolean(sample.isModuleScope),
+    });
     const qual = measure(scene, item.plan);
+    const rawJudge = rawJudgeResults[idx];
     showdown.push({
       comp: {
-        label: rank === 0 ? `${tierInfo.flowModelId}_top1_k${item.candIndex}` : `${tierInfo.flowModelId}_nms2_k${item.candIndex}`,
+        label: rank === 0 ? `${tierInfo.flowModelId}_top1_k${item.candIndex}` : `${tierInfo.flowModelId}_nms${rank + 1}_k${item.candIndex}`,
         source: tierInfo.flowModelId,
         candIndex: item.candIndex,
         criticScore: judgeAvailable ? Number(judgeScores[idx].toFixed(4)) : null,
@@ -1912,6 +3061,7 @@ export async function buildMicroHybridProposal(
         totalWireMm: phys.wirelengthMm,
         durationMs: phys.routeMs,
       },
+      ...(rawJudge ? { judgeReport: buildMicroJudgeReport(sample, rawJudge, judgeModelId) } : {}),
     });
   }
 
@@ -1919,7 +3069,10 @@ export async function buildMicroHybridProposal(
   if (relaxed) {
     const rY5 = proposalToCanonicalY5(scene, sample, relaxed.plan);
     const rJudge = judgeAvailable ? await scoreWithMicroJudge(sample, rY5, judgeModelId, { registry: reg }) : null;
-    const rPhys = await evaluateProposalWithRustRoute3D(scene, relaxed.plan);
+    const rPhys = await evaluateProposalWithRustRoute3D(scene, relaxed.plan, {
+      constraints: opts.constraints,
+      includeInternalMst: Boolean(sample.isModuleScope),
+    });
     relaxedEntry = {
       comp: {
         label: 'relaxed_bumper',
@@ -1933,30 +3086,52 @@ export async function buildMicroHybridProposal(
       plan: relaxed.plan,
       channels: relaxed.channels,
       metrics: relaxed.metrics,
+      ...(rJudge ? { judgeReport: buildMicroJudgeReport(sample, rJudge, judgeModelId) } : {}),
     };
     showdown.push(relaxedEntry);
   }
   const tRoute = Date.now() - tRoute0;
 
-  // Strict physical truth adjudication: RELAXED bumper is the baseline champion; a neural finalist wins
-  // strictly when it beats RELAXED on (zero collisions > routedConns > fewer vias > shorter wirelength).
-  let winner = relaxedEntry ?? showdown[0];
+  // Weight-first + objective physical legality adjudication:
+  // Hard physical legality (0 collisions, max routed connections, no severe >=2 via regression) is respected
+  // objectively; among legal candidates, Micro + Micro-Judge lead instead of legacy RELAXED bumper winning ties.
+  const showdownKey = (entry: (typeof showdown)[number]) => ({
+    physical: entry.comp.physical,
+    source: entry.comp.source,
+    prefScore: entry.comp.prefScore,
+    highAlerts: (entry.judgeReport?.alerts ?? []).filter((a) => a.severity === 'high').length,
+  });
+  let winner = showdown[0] ?? relaxedEntry!;
   for (const entry of showdown) {
     if (entry === winner) continue;
-    if (comparePhysicalEval(entry.comp.physical, winner.comp.physical) > 0) {
+    if (compareShowdownCandidate(showdownKey(entry), showdownKey(winner)) > 0) {
       winner = entry;
     }
   }
 
   const neuralBeatRelaxed =
     winner.comp.source !== 'relaxed_bumper' &&
-    (!relaxedEntry || comparePhysicalEval(winner.comp.physical, relaxedEntry.comp.physical) > 0);
+    (!relaxedEntry || compareShowdownCandidate(showdownKey(winner), showdownKey(relaxedEntry)) > 0);
+
+  const alternates: MicroAlternateCandidate[] = showdown.map((s) => ({
+    label: s.comp.label,
+    source: s.comp.source,
+    candIndex: s.comp.candIndex,
+    plan: s.plan,
+    channels: s.channels,
+    metrics: s.metrics,
+    comp: s.comp,
+    ...(s.judgeReport ? { judgeReport: s.judgeReport } : {}),
+  }));
 
   return {
     engine: winner.comp.source === 'relaxed_bumper' ? 'rust-relaxed-fallback' : 'micro-hybrid',
     plan: winner.plan,
     channels: winner.channels,
     metrics: winner.metrics,
+    sample,
+    ...(winner.judgeReport ? { winnerJudge: winner.judgeReport } : {}),
+    alternates,
     micro: {
       tier: tierInfo.tier,
       tierReason: tierInfo.reason,

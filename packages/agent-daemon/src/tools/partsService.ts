@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -20,6 +21,7 @@ import { resolvePiHomeDir } from './toolsConfig.js';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
+const LCSC_SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
 
 export type LibraryTier = 'basic' | 'preferred' | 'extended' | 'unknown';
 
@@ -1183,6 +1185,7 @@ export async function searchParts(
         description: typeof item.description === 'string' ? item.description : undefined,
         edaDeviceUuid: typeof item.uuid === 'string' ? item.uuid : undefined,
         edaSymbolUuid: extractEdaSymbolUuid(syntheticItem),
+        edaLibraryUuid: LCSC_SYSTEM_LIBRARY_UUID,
         edaFootprintName: fpInfo.footprintName,
         hasEdaFootprint: Boolean(item.footprint) || fpInfo.hasFootprint,
       });
@@ -1211,33 +1214,57 @@ export async function searchParts(
       : searchQueryWithPkg;
     const siblingWd = includeRadar ? deriveSiblingQuery(trimmedQuery) : null;
 
-    // 优先尝试 JLCEDA Pro v4.1.103+ 的 lib_Device.batchSearchDevices（一次 RPC 同时查主词 + 一跳兄弟前缀），失败自动降级 lib_Device.search
+    // 优先尝试 JLCEDA Pro v4.1.103+ 的 lib_Device.batchSearchDevices（一次 RPC 同时查主词 + 一跳兄弟前缀），
+    // 仅在接口不可用（旧版/全离线抛错）时降级 lib_Device.search；若因追加 basic 后零命中，改用去 basic 的主词复查一次 batchSearchDevices。
     const edaDiscoveryPromise = (async () => {
       if (!edaConnected) return { mode: 'none' as const, data: null as unknown };
+      const mainLimit = Math.min(10, Math.max(cappedLimit, 6));
       const batchQueries: Array<{ wd: string; limit: number; offset?: number }> = [
-        { wd: batchMainWd, limit: Math.min(10, Math.max(cappedLimit, 6)) },
+        { wd: batchMainWd, limit: mainLimit },
       ];
       if (siblingWd && siblingWd.toLowerCase() !== trimmedQuery.toLowerCase()) {
         batchQueries.push({ wd: siblingWd, limit: 8 });
       }
+      let batchSupported = false;
       try {
         const groups = await bridge.callEda(
           'lib_Device.batchSearchDevices',
           [{ uid: 'lcsc', queries: batchQueries }],
           7000,
         );
-        if (Array.isArray(groups) && groups.length > 0) {
-          return { mode: 'batch' as const, data: groups };
+        if (Array.isArray(groups)) {
+          batchSupported = true;
+          if (groups.length > 0) {
+            return { mode: 'batch' as const, data: groups };
+          }
+          if (batchMainWd !== searchQueryWithPkg) {
+            const retryGroups = await bridge.callEda(
+              'lib_Device.batchSearchDevices',
+              [{ uid: 'lcsc', queries: [{ wd: searchQueryWithPkg, limit: mainLimit }] }],
+              7000,
+            );
+            if (Array.isArray(retryGroups) && retryGroups.length > 0) {
+              return { mode: 'batch' as const, data: retryGroups };
+            }
+          }
+          return { mode: 'batch' as const, data: [] };
         }
       } catch {
         // 旧版客户端或全离线模式回退 lib_Device.search
       }
-      const legacy = await bridge.callEda(
-        'lib_Device.search',
-        [searchQueryWithPkg, undefined, undefined, undefined, edaFetchLimit, 1],
-        7000,
-      );
-      return { mode: 'legacy' as const, data: legacy };
+      if (batchSupported) {
+        return { mode: 'batch' as const, data: [] };
+      }
+      try {
+        const legacy = await bridge.callEda(
+          'lib_Device.search',
+          [searchQueryWithPkg, undefined, undefined, undefined, edaFetchLimit, 1],
+          7000,
+        );
+        return { mode: 'legacy' as const, data: legacy };
+      } catch {
+        return { mode: 'none' as const, data: null };
+      }
     })();
 
     // 官方国内主站搜索（pro.lceda.cn）：15s 超时 + 1 次重试，支持中文/冷门料/实时库存/阶梯价/UUID/电参
@@ -1328,6 +1355,7 @@ export async function searchParts(
           if (parsed.description && !existing.description) existing.description = parsed.description;
           if (parsed.edaDeviceUuid && !existing.edaDeviceUuid) existing.edaDeviceUuid = parsed.edaDeviceUuid;
           if (parsed.edaSymbolUuid && !existing.edaSymbolUuid) existing.edaSymbolUuid = parsed.edaSymbolUuid;
+          if (parsed.edaDeviceUuid && !existing.edaLibraryUuid) existing.edaLibraryUuid = LCSC_SYSTEM_LIBRARY_UUID;
           if (parsed.edaFootprintName && !existing.edaFootprintName) existing.edaFootprintName = parsed.edaFootprintName;
           if (parsed.hasEdaFootprint && !existing.hasEdaFootprint) existing.hasEdaFootprint = parsed.hasEdaFootprint;
           if (!existing.proLcedaDetail) existing.proLcedaDetail = parsed.detailRecord;
@@ -1343,6 +1371,7 @@ export async function searchParts(
             description: parsed.description,
             edaDeviceUuid: parsed.edaDeviceUuid,
             edaSymbolUuid: parsed.edaSymbolUuid,
+            ...(parsed.edaDeviceUuid ? { edaLibraryUuid: LCSC_SYSTEM_LIBRARY_UUID } : {}),
             edaFootprintName: parsed.edaFootprintName,
             hasEdaFootprint: parsed.hasEdaFootprint,
             proLcedaDetail: parsed.detailRecord,
@@ -1418,6 +1447,7 @@ export async function searchParts(
       (isBatchMode && seeds.length <= 6));
 
   // Verify real EDA library device & footprint + batch-inspect symbol pins in parallel with LCSC detail enrichment
+  let edaBatchLookupFailed = false;
   const edaEnrichPromise = (async (): Promise<Map<string, string[]>> => {
     const pinMap = new Map<string, string[]>();
     if (!edaConnected) return pinMap;
@@ -1425,7 +1455,7 @@ export async function searchParts(
     const missingEda = seeds.filter((s) => !s.edaDeviceUuid).map((s) => s.lcscId);
     if (missingEda.length > 0) {
       try {
-        const found = await bridge.callEda('lib_Device.getByLcscIds', [missingEda], 7000);
+        const found = await bridge.callEda('lib_Device.getByLcscIds', [missingEda], 10000);
         if (Array.isArray(found)) {
           for (const item of found as Array<Record<string, unknown>>) {
             const code = extractEdaLcscCode(item);
@@ -1446,7 +1476,8 @@ export async function searchParts(
           }
         }
       } catch {
-        // Leave hasEdaFootprint undefined if EDA RPC fails
+        // Leave hasEdaFootprint unknown (null) if EDA RPC fails or times out
+        edaBatchLookupFailed = true;
       }
     }
 
@@ -1551,7 +1582,7 @@ export async function searchParts(
           has_eda_footprint:
             seed.hasEdaFootprint !== undefined
               ? Boolean(seed.hasEdaFootprint)
-              : edaConnected
+              : edaConnected && !edaBatchLookupFailed
                 ? false
                 : null,
           ...(seed.edaDeviceUuid ? { eda_device_uuid: seed.edaDeviceUuid } : {}),
@@ -2360,6 +2391,74 @@ async function resolveMpnFallback(
   return { mpn: '', brand: '' };
 }
 
+const NON_PDF_EXPLICIT_URL_EXTS = new Set([
+  'json',
+  'html',
+  'htm',
+  'txt',
+  'md',
+  'markdown',
+  'yaml',
+  'yml',
+  'xml',
+  'csv',
+  'tsv',
+  'js',
+  'mjs',
+  'cjs',
+  'ts',
+  'tsx',
+  'css',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'svg',
+  'dts',
+  'dtsi',
+  'h',
+  'c',
+  'cpp',
+  'py',
+  'sh',
+  'zip',
+  'tar',
+  'gz',
+]);
+
+export function detectNonPdfExplicitUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const match = /\.([a-z0-9]{1,10})$/i.exec(parsed.pathname);
+    if (!match) return null;
+    const ext = match[1].toLowerCase();
+    return NON_PDF_EXPLICIT_URL_EXTS.has(ext) ? `.${ext}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export function deriveExplicitPdfUrlFileKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const hash = crypto.createHash('sha1').update(trimmed).digest('hex').slice(0, 8);
+  let stem = 'doc';
+  try {
+    const parsed = new URL(trimmed);
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const last = segments[segments.length - 1] ?? '';
+    const cleaned = last
+      .replace(/\.pdf$/i, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+    if (cleaned) stem = cleaned;
+  } catch {
+    // keep default 'doc'
+  }
+  return `url_${stem}_${hash}`;
+}
+
 export async function fetchDatasheet(
   projectDir: string,
   input: string | FetchDatasheetOptions,
@@ -2380,7 +2479,23 @@ export async function fetchDatasheet(
   const normalizedLcsc = isLcscCode ? normalizeLcscId(rawLcsc) : '';
   let mpn = (opts.mpn ?? '').trim() || (!isLcscCode ? rawLcsc : '');
 
-  const fileKeyBase = (normalizedLcsc || mpn || 'datasheet')
+  if (hasExplicitUrl) {
+    const nonPdfExt = detectNonPdfExplicitUrl(explicitUrl);
+    if (nonPdfExt) {
+      return {
+        ok: false,
+        lcsc_id: normalizedLcsc || '',
+        ...(mpn ? { mpn } : {}),
+        error: `pdf_url 指向非 PDF 文件 (${nonPdfExt})，fetch_datasheet 仅支持下载 PDF 数据手册；读取 JSON/网页/代码原文请改用 web_search(fetch_urls=["${explicitUrl}"])（超长文本会自动落盘至 saved_path 供 read 分段读取）。`,
+      };
+    }
+  }
+
+  const fileKeyBase = (
+    normalizedLcsc ||
+    mpn ||
+    (hasExplicitUrl ? deriveExplicitPdfUrlFileKey(explicitUrl) : 'datasheet')
+  )
     .replace(/[^a-zA-Z0-9._-]+/g, '_')
     .slice(0, 64);
   const fileKey = preferOfficial && normalizedLcsc ? `${fileKeyBase}_official` : fileKeyBase;

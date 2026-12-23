@@ -11,6 +11,70 @@ import {
 const MAX_OCR_PAGES_PER_CALL = 12;
 const MAX_VISION_PDF_PAGES_PER_CALL = 6;
 const MISTRAL_SLICE_THRESHOLD_BYTES = 6 * 1024 * 1024;
+const UNEXPANDED_MISTRAL_TABLE_REF_RE = /!?\[[^\]]*\]\(\s*tbl-\d+\.(?:md|html)\s*\)/i;
+const MISTRAL_LOCAL_IMAGE_LINK_RE = /!\[([^\]]*)\]\(\s*([a-zA-Z0-9._-]+\.(?:jpe?g|png|webp|gif))\s*\)/gi;
+
+export interface MistralOcrTable {
+  id?: string;
+  content?: string;
+  markdown?: string;
+  format?: string;
+}
+
+export interface MistralOcrPage {
+  index?: number;
+  markdown?: string;
+  tables?: MistralOcrTable[];
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function hasUnexpandedMistralTableRefs(markdown: string): boolean {
+  return UNEXPANDED_MISTRAL_TABLE_REF_RE.test(markdown);
+}
+
+/**
+ * Inline Mistral OCR `page.tables` into `page.markdown` so table references such as
+ * `[tbl-0.md](tbl-0.md)` expand into real Markdown tables instead of broken file links,
+ * and replace non-persisted local image references (`![img-0.jpeg](img-0.jpeg)`) with a
+ * plain-text hint pointing to `mcp__pdf_reader__inspect`.
+ */
+export function renderMistralOcrPageMarkdown(page: MistralOcrPage): string {
+  let md = (page.markdown ?? '').trim();
+  const tables = Array.isArray(page.tables) ? page.tables : [];
+  const unusedTables: string[] = [];
+
+  for (const tbl of tables) {
+    const id = typeof tbl?.id === 'string' ? tbl.id.trim() : '';
+    const body = String(tbl?.content ?? tbl?.markdown ?? '').trim();
+    if (!body) continue;
+    if (id && md) {
+      const refRe = new RegExp(`!?\\[[^\\]]*\\]\\(\\s*${escapeRegExp(id)}\\s*\\)`, 'g');
+      if (refRe.test(md)) {
+        md = md.replace(refRe, () => `\n\n${body}\n\n`);
+        continue;
+      }
+    }
+    unusedTables.push(body);
+  }
+
+  if (unusedTables.length > 0) {
+    md = md ? `${md}\n\n${unusedTables.join('\n\n')}` : unusedTables.join('\n\n');
+  }
+
+  if (md) {
+    md = md.replace(
+      MISTRAL_LOCAL_IMAGE_LINK_RE,
+      (_m, alt: string, file: string) =>
+        `[图示 ${alt && alt !== file ? `${alt} (${file})` : file} 未以图片文件落盘；如需查看引脚图/框图原图，请调用 mcp__pdf_reader__inspect]`,
+    );
+    md = md.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  return md;
+}
 
 export type PdfTransportMode =
   | 'mistral_ocr'
@@ -230,15 +294,18 @@ export async function ocrDatasheetPages(params: {
   const stem = path.basename(pdfPath, path.extname(pdfPath));
   const cachePath = path.join(path.dirname(pdfPath), `${stem}_ocr_p${pageTag}.md`);
   if (!params.force_refresh && fs.existsSync(cachePath)) {
-    const markdown = fs.readFileSync(cachePath, 'utf8');
-    return {
-      ok: true,
-      cached: true,
-      cache_path: cachePath,
-      model: cfg.ocr.modelId,
-      pages_extracted: pageList,
-      markdown,
-    };
+    const cachedMd = fs.readFileSync(cachePath, 'utf8');
+    // Automatically bypass legacy broken Mistral OCR cache files containing unexpanded `[tbl-N.md](tbl-N.md)` links.
+    if (!hasUnexpandedMistralTableRefs(cachedMd)) {
+      return {
+        ok: true,
+        cached: true,
+        cache_path: cachePath,
+        model: cfg.ocr.modelId,
+        pages_extracted: pageList,
+        markdown: cachedMd,
+      };
+    }
   }
 
   let markdown = '';
@@ -302,7 +369,7 @@ export async function ocrDatasheetPages(params: {
     }
     const json = (await res.json()) as {
       model?: string;
-      pages?: Array<{ index?: number; markdown?: string }>;
+      pages?: MistralOcrPage[];
     };
     usedModel = json.model || model;
     const chunks: string[] = [];
@@ -314,7 +381,7 @@ export async function ocrDatasheetPages(params: {
           : typeof p.index === 'number'
             ? p.index + 1
             : undefined;
-      const md = (p.markdown ?? '').trim();
+      const md = renderMistralOcrPageMarkdown(p);
       if (!md) continue;
       chunks.push(pageNum ? `## Page ${pageNum}\n\n${md}` : md);
     }
@@ -513,8 +580,12 @@ export async function analyzeImageWithVision(params: {
     };
   }
 
+  const isPdfRequest = Boolean(params.pdf_path?.trim() || params.lcsc_id?.trim());
   const promptText =
-    params.prompt?.trim() || '请详细检查这张硬件原理图/芯片手册页面中的文字、引脚与连接关系。';
+    params.prompt?.trim() ||
+    (isPdfRequest
+      ? '请精准提取此芯片数据手册页面中的引脚编号/名称、极限耐压、推荐工作条件与典型应用电路连接关系，不确定项请明确标注。'
+      : '请检查这张硬件原理图/版图截图的电气连接与可读性，重点排查：器件或丝印叠压、导线穿件、裸引脚尖端零引出直角折弯、朝下倒置电源符号、网络标签压盖器件本体或引脚数字、竖线穿过端口文字、以及模块外框/备注重叠（注意：顶部边缘引脚或干线上方竖放器件的朝上 180° GND 属正常画法，不视为缺陷）。');
 
   // Mode A: PDF pages (auto-routes native PDF slice vs rendered PNG pages based on model capability!)
   if (params.pdf_path?.trim() || params.lcsc_id?.trim()) {

@@ -86,11 +86,34 @@ export function savePcbBrief(
   return { brief, yamlPath, mdPath };
 }
 
+export function readPcbConstraintsStrict(workspaceDir: string): PcbConstraints | null {
+  const file = safeResolveAgentFile(workspaceDir, PCB_CONSTRAINTS_YAML_REL);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return parsePcbConstraintsYaml(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`现有 ${PCB_CONSTRAINTS_YAML_REL} 解析或 Schema 校验失败，已拒绝静默覆盖（请先修复 YAML）：${detail}`);
+  }
+}
+
+export function inspectPcbConstraintsFile(workspaceDir: string): {
+  constraints: PcbConstraints | null;
+  parseError?: string;
+} {
+  try {
+    return { constraints: readPcbConstraintsStrict(workspaceDir) };
+  } catch (err) {
+    return {
+      constraints: null,
+      parseError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function readPcbConstraints(workspaceDir: string): PcbConstraints | null {
   try {
-    const file = safeResolveAgentFile(workspaceDir, PCB_CONSTRAINTS_YAML_REL);
-    if (!fs.existsSync(file)) return null;
-    return parsePcbConstraintsYaml(fs.readFileSync(file, 'utf8'));
+    return readPcbConstraintsStrict(workspaceDir);
   } catch {
     return null;
   }
@@ -240,6 +263,8 @@ export interface PcbHandoffScanResult {
   contracts: ContractScanSummary;
   pcb?: {
     pcb_id: string;
+    pcb_uuid?: string;
+    project_uuid?: string;
     board_mm: { width: number; height: number };
     total_parts: number;
     total_nets: number;
@@ -457,6 +482,8 @@ export function scanProjectForPcbHandoff(
 
   result.pcb = {
     pcb_id: pcbScene.target.pcb.slice(-8),
+    pcb_uuid: pcbScene.target.pcb,
+    project_uuid: pcbScene.target.project,
     board_mm: { width: boardW, height: boardH },
     total_parts: pcbScene.parts.length,
     total_nets: netPins.size,

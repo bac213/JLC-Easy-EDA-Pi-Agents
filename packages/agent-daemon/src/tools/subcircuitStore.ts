@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { buildCjkBigrams, normalizeLcscId } from './partsMemoryStore.js';
 import { getLcscCatalogStore, type RadarNeighborItem } from './lcscCatalogStore.js';
-import { resolvePiHomeDir } from './toolsConfig.js';
+import { resolveMemoryDir, resolvePiHomeDir } from './toolsConfig.js';
 
 export type ModuleDomain = 'power' | 'interface' | 'mcu_min' | 'analog' | 'driver' | 'sensor' | 'other';
 export type ModuleTrustLevel = 'candidate' | 'community_verified' | 'verified' | 'board_proven';
@@ -473,7 +473,7 @@ export class SubcircuitStore {
       options.memoryDir ??
       (!isMemory && options.dbPath
         ? path.dirname(path.resolve(options.dbPath))
-        : path.join(resolvePiHomeDir(), 'memory'));
+        : resolveMemoryDir());
     this.dbPath = isMemory
       ? ':memory:'
       : options.dbPath
@@ -1385,7 +1385,7 @@ export class SubcircuitStore {
 
   /**
    * 实例化子电路模块：
-   * 1. 分配不冲突的百位段位号（如 200 → U201 / R201 / C201）；
+   * 1. 默认按已占用位号每前缀连续顺延分配（如已有 U1/R1~R3/C1~C5 → 自动分配 U2 / R4 / C6）；仅显式传入 ref_block_start >= 100 时才按百位段分配；
    * 2. 调用实时核验器检查库存/价格/UUID（绝不信任历史静态库存）；
    * 3. 缺货时自动联动库 1/2：被动件查同规格基础库替身，核心 IC 拉 5–8 条选型雷达。
    */
@@ -1407,28 +1407,63 @@ export class SubcircuitStore {
       throw new Error(`Subcircuit module not found: ${moduleId}`);
     }
 
-    // 计算不冲突的百位段（如 100 / 200 / 300...）
-    const usedHundreds = new Set<number>();
-    for (const ref of opts.existing_refs ?? []) {
-      const m = /(\d+)$/.exec(ref.trim());
-      if (m) {
-        const n = Number(m[1]);
-        if (n >= 100) usedHundreds.add(Math.floor(n / 100) * 100);
-      }
-    }
-    let blockStart = opts.ref_block_start && opts.ref_block_start >= 100 ? opts.ref_block_start : 100;
-    while (usedHundreds.has(blockStart)) {
-      blockStart += 100;
-    }
-
     const refMap: Record<string, string> = {};
-    const prefixCounter = new Map<string, number>();
-    for (const c of mod.blueprint.components) {
-      const m = /^([A-Za-z]+)\$?(\d+)?/.exec(c.ref.trim());
-      const prefix = (m ? m[1] : 'X').toUpperCase();
-      const idx = (prefixCounter.get(prefix) ?? 0) + 1;
-      prefixCounter.set(prefix, idx);
-      refMap[c.ref] = `${prefix}${blockStart + idx}`;
+    let blockStart = 0;
+
+    if (typeof opts.ref_block_start === 'number' && Number.isFinite(opts.ref_block_start) && opts.ref_block_start >= 100) {
+      // 仅在调用方显式指定百位段时启用分段模式
+      const usedHundreds = new Set<number>();
+      for (const ref of opts.existing_refs ?? []) {
+        const m = /(\d+)$/.exec(ref.trim());
+        if (m) {
+          const n = Number(m[1]);
+          if (n >= 100) usedHundreds.add(Math.floor(n / 100) * 100);
+        }
+      }
+      blockStart = Math.floor(opts.ref_block_start / 100) * 100;
+      while (usedHundreds.has(blockStart)) {
+        blockStart += 100;
+      }
+      const prefixCounter = new Map<string, number>();
+      for (const c of mod.blueprint.components) {
+        const m = /^([A-Za-z]+)\$?(\d+)?/.exec(c.ref.trim());
+        const prefix = (m ? m[1] : 'X').toUpperCase();
+        const idx = (prefixCounter.get(prefix) ?? 0) + 1;
+        prefixCounter.set(prefix, idx);
+        refMap[c.ref] = `${prefix}${blockStart + idx}`;
+      }
+    } else {
+      // 默认全局连续顺延（每前缀从 max + 1 起，跳过已占用号，彻底消除 100/200/300 空洞与冗余字符）
+      const occupiedByPrefix = new Map<string, Set<number>>();
+      const maxByPrefix = new Map<string, number>();
+      for (const rawRef of opts.existing_refs ?? []) {
+        const m = /^([A-Za-z]+)(\d+)$/.exec(rawRef.trim());
+        if (!m) continue;
+        const prefix = m[1].toUpperCase();
+        const num = Number(m[2]);
+        if (!Number.isFinite(num) || num <= 0) continue;
+        let set = occupiedByPrefix.get(prefix);
+        if (!set) {
+          set = new Set<number>();
+          occupiedByPrefix.set(prefix, set);
+        }
+        set.add(num);
+        if (num > (maxByPrefix.get(prefix) ?? 0)) {
+          maxByPrefix.set(prefix, num);
+        }
+      }
+      const nextByPrefix = new Map<string, number>();
+      for (const c of mod.blueprint.components) {
+        const m = /^([A-Za-z]+)\$?(\d+)?/.exec(c.ref.trim());
+        const prefix = (m ? m[1] : 'X').toUpperCase();
+        const occupied = occupiedByPrefix.get(prefix);
+        let candidate = nextByPrefix.get(prefix) ?? ((maxByPrefix.get(prefix) ?? 0) + 1);
+        while (occupied?.has(candidate)) {
+          candidate += 1;
+        }
+        nextByPrefix.set(prefix, candidate + 1);
+        refMap[c.ref] = `${prefix}${candidate}`;
+      }
     }
 
     // 实时核验所有涉及的 LCSC 料号
@@ -1547,7 +1582,7 @@ let singletonSubcircuitStore: { key: string; store: SubcircuitStore } | null = n
 let subcircuitStoreLeaseCount = 0;
 
 export function getSubcircuitStore(): SubcircuitStore {
-  const key = path.join(resolvePiHomeDir(), 'memory');
+  const key = resolveMemoryDir();
   if (!singletonSubcircuitStore || singletonSubcircuitStore.key !== key || singletonSubcircuitStore.store.isClosed()) {
     try {
       singletonSubcircuitStore?.store.close();

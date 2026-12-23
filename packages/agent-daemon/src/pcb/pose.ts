@@ -64,5 +64,6 @@ export function moveBox(b: BoundsNm, origin: PointNm, m: Motion): BoundsNm {
 export function pose(c: Body, m: Motion): Body {
   return { ...c, ...movePoint(c,c,m), rotation:m.turn ? (c.rotation+m.turn)%360 : c.rotation,
     frame:moveBox(c.frame,c,m), bounds:moveBox(c.bounds,c,m),
-    pins:c.pins.map(p=>({...p,...movePoint(p,c,m),bounds:moveBox(p.bounds,c,m)})) };
+    pins:c.pins.map(p=>({...p,...movePoint(p,c,m),bounds:moveBox(p.bounds,c,m)})),
+    ...(c.holes?.length ? { holes: c.holes.map(h=>({...h,bounds:moveBox(h.bounds,c,m)})) } : {}) };
 }

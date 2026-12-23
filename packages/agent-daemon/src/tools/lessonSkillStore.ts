@@ -22,7 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { buildCjkBigrams, normalizeLcscId } from './partsMemoryStore.js';
-import { resolvePiHomeDir } from './toolsConfig.js';
+import { resolveMemoryDir, resolvePiHomeDir } from './toolsConfig.js';
 
 export type LessonStage = 'orchestrator' | 'selection' | 'script' | 'validate' | 'audit' | 'pcb';
 export type LessonKind = 'pitfall' | 'guideline';
@@ -417,7 +417,7 @@ export class LessonSkillStore {
       options.memoryDir ??
       (options.dbPath
         ? path.dirname(path.resolve(options.dbPath))
-        : path.join(resolvePiHomeDir(), 'memory'));
+        : resolveMemoryDir());
     this.dbPath = options.dbPath ? path.resolve(options.dbPath) : path.join(dir, 'parts-memory.db');
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.lessonsDir = options.lessonsDir ?? path.join(dir, 'lessons');
@@ -1167,7 +1167,7 @@ let singletonLessonStore: { key: string; store: LessonSkillStore } | null = null
 let lessonStoreLeaseCount = 0;
 
 export function getLessonSkillStore(): LessonSkillStore {
-  const key = path.join(resolvePiHomeDir(), 'memory');
+  const key = resolveMemoryDir();
   if (!singletonLessonStore || singletonLessonStore.key !== key) {
     try {
       singletonLessonStore?.store.close();

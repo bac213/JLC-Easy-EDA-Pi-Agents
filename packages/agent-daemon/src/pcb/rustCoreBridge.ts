@@ -628,6 +628,10 @@ export interface Route3DConnectionInput {
   fromBounds: BoundsNm;
   toBounds: BoundsNm;
   priority: number;
+  /** Optional per-connection copper trace width in nm (defaults to ROUTE3D header width). */
+  widthNm?: number;
+  /** Optional per-connection copper clearance in nm (defaults to ROUTE3D header clearance). */
+  clearanceNm?: number;
 }
 
 export type RouteHint3DInput =
@@ -795,11 +799,17 @@ function serializeRoute3D(req: Route3DRequestInput): string {
     );
   }
   for (const c of req.connections) {
+    const hasWidth = typeof c.widthNm === 'number' && Number.isFinite(c.widthNm) && c.widthNm > 0;
+    const hasClear = typeof c.clearanceNm === 'number' && Number.isFinite(c.clearanceNm) && c.clearanceNm > 0;
+    const extraCols =
+      hasWidth || hasClear
+        ? `\t${hasWidth ? Math.round(c.widthNm!) : req.trackWidthNm}${hasClear ? `\t${Math.round(c.clearanceNm!)}` : ''}`
+        : '';
     lines.push(
       `CONN3D\t${sanitizeTabField(c.id)}\t${sanitizeTabField(c.net)}\t${c.fromLayer}\t${c.toLayer}\t` +
         `${c.fromPt.xNm}\t${c.fromPt.yNm}\t${c.toPt.xNm}\t${c.toPt.yNm}\t` +
         `${c.fromBounds.minXNm}\t${c.fromBounds.minYNm}\t${c.fromBounds.maxXNm}\t${c.fromBounds.maxYNm}\t` +
-        `${c.toBounds.minXNm}\t${c.toBounds.minYNm}\t${c.toBounds.maxXNm}\t${c.toBounds.maxYNm}\t${c.priority}`,
+        `${c.toBounds.minXNm}\t${c.toBounds.minYNm}\t${c.toBounds.maxXNm}\t${c.toBounds.maxYNm}\t${c.priority}${extraCols}`,
     );
   }
   for (const h of req.hints ?? []) {
@@ -1788,6 +1798,10 @@ export interface RustLegalizePartInput {
 
 export interface RustLegalizeRequestInput {
   usable: BoundsNm;
+  /** Optional exact board outer polygon vertices in nm (for chamfered / rounded / irregular outlines). */
+  outerPolygon?: PointNm[];
+  /** Optional interior board cutouts / holes in nm. */
+  holes?: PointNm[][];
   edgeClearanceNm: number;
   partClearanceNm: number;
   gridNm: number;
@@ -1837,6 +1851,23 @@ export async function legalizePcbLayoutWithRustWorker(
       `${Math.round(req.searchRadiusNm ?? 6_000_000)} ${Math.round(req.maxCandidatesPerPart ?? 512)} ${Math.round(req.maxTotalChecks ?? 40_000)}`,
     `USABLE ${Math.round(req.usable.minXNm)} ${Math.round(req.usable.minYNm)} ${Math.round(req.usable.maxXNm)} ${Math.round(req.usable.maxYNm)}`,
   ];
+  if (req.outerPolygon && req.outerPolygon.length >= 3) {
+    const validOuter = req.outerPolygon.every((pt) => Number.isFinite(pt.xNm) && Number.isFinite(pt.yNm));
+    if (validOuter) {
+      const coords = req.outerPolygon
+        .flatMap((pt) => [String(Math.round(pt.xNm)), String(Math.round(pt.yNm))])
+        .join('\t');
+      lines.push(`BPOLY\t${coords}`);
+    }
+  }
+  for (const hole of req.holes ?? []) {
+    if (hole.length >= 3 && hole.every((pt) => Number.isFinite(pt.xNm) && Number.isFinite(pt.yNm))) {
+      const coords = hole
+        .flatMap((pt) => [String(Math.round(pt.xNm)), String(Math.round(pt.yNm))])
+        .join('\t');
+      lines.push(`BHOLE\t${coords}`);
+    }
+  }
   for (const o of req.obstacles) {
     lines.push(
       `LOBS\t${sanitizeTabField(o.id)}\t${Math.round(o.bounds.minXNm)}\t${Math.round(o.bounds.minYNm)}\t` +
@@ -3036,7 +3067,7 @@ export function serializeMnaSimRequest(
       return {
         ok: false,
         status: 'unsupported',
-        error: `Unsupported MNA element kind "${kind}" at elements[${idx}] (never silently dropped)`,
+        error: `Unsupported MNA element kind "${kind}" at elements[${idx}] (never silently dropped; valid kinds: ${Object.keys(ALLOWED_MNA_KEYS).join(', ')})`,
       };
     }
     const allowed = ALLOWED_MNA_KEYS[kind as MnaElementInput['kind']];
@@ -3045,7 +3076,7 @@ export function serializeMnaSimRequest(
         return {
           ok: false,
           status: 'unsupported',
-          error: `Unsupported field "${k}" on MNA element ${String(rawEl.id ?? idx)} (${kind})`,
+          error: `Unsupported field "${k}" on MNA element ${String(rawEl.id ?? idx)} (${kind}); allowed fields for ${kind}: ${Array.from(allowed).join(', ')}`,
         };
       }
     }

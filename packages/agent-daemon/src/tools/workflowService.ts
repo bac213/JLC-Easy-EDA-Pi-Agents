@@ -821,8 +821,25 @@ export async function harvestPassedSubcircuits(
       });
       if (!portsClosedActual) modMissing.push('ports_unclosed');
 
+      const elecReportsForMod: ElectricalEvidenceRef[] = [...electricalReports];
+      const savedElecPath = path.join(modulesRoot, dirName, 'electrical-reports.json');
+      if (fsSync.existsSync(savedElecPath)) {
+        try {
+          const parsedSaved = JSON.parse(await fs.readFile(savedElecPath, 'utf8'));
+          if (Array.isArray(parsedSaved)) {
+            for (const item of parsedSaved) {
+              if (item && typeof item === 'object' && typeof (item as { reportId?: unknown }).reportId === 'string') {
+                elecReportsForMod.push(item as ElectricalEvidenceRef);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed optional receipts file
+        }
+      }
+
       const elecEval = evaluateElectricalEvidence({
-        reports: electricalReports,
+        reports: elecReportsForMod,
         projectDir,
         taskId: dirName,
         moduleId: saved.module.module_id,
@@ -1048,12 +1065,108 @@ export interface CircuitValidationReport {
   };
 }
 
-export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationReport {
+const VERBOSE_PASSIVE_VALUE_SPEC_RE =
+  /(?:^|\s)(?:\d+(?:\.\d+)?\s*(?:m?V|kV)|±?\d+(?:\.\d+)?%|X[578][RSTU]|C0G|NP0|Y5V|±?\d+\s*ppm(?:\/[°℃]C)?|\d+(?:\.\d+)?\s*m?W)(?=$|\s|[,;/])/i;
+
+function splitRefPrefixAndNumber(ref: string): { prefix: string; num: number } | null {
+  const m = /^([A-Za-z]+)(\d+)$/.exec(ref.trim());
+  if (!m) return null;
+  const num = Number(m[2]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return { prefix: m[1].toUpperCase(), num };
+}
+
+export async function collectWorkspaceExistingRefs(
+  projectDir: string,
+  excludeTaskId?: string,
+): Promise<{
+  ownerByRef: Map<string, string>;
+  occupiedNumsByPrefix: Map<string, Set<number>>;
+}> {
+  const ownerByRef = new Map<string, string>();
+  const occupiedNumsByPrefix = new Map<string, Set<number>>();
+  const modsDir = path.join(projectDir, '.eda-agent', 'modules');
+  let entries: string[];
+  try {
+    entries = await fs.readdir(modsDir);
+  } catch {
+    return { ownerByRef, occupiedNumsByPrefix };
+  }
+  const excludeNorm = excludeTaskId?.trim().toLowerCase();
+  for (const name of entries) {
+    if (excludeNorm && name.toLowerCase() === excludeNorm) continue;
+    const circuitPath = path.join(modsDir, name, 'circuit.yaml');
+    try {
+      const raw = await fs.readFile(circuitPath, 'utf8');
+      const parsed = parseCircuitYaml(raw);
+      const taskLabel = parsed.task_id || name;
+      if (excludeNorm && taskLabel.toLowerCase() === excludeNorm) continue;
+      for (const comp of parsed.components) {
+        const ref = comp.ref.trim();
+        if (!ref) continue;
+        const up = ref.toUpperCase();
+        if (!ownerByRef.has(up)) ownerByRef.set(up, taskLabel);
+        const split = splitRefPrefixAndNumber(ref);
+        if (split) {
+          let set = occupiedNumsByPrefix.get(split.prefix);
+          if (!set) {
+            set = new Set<number>();
+            occupiedNumsByPrefix.set(split.prefix, set);
+          }
+          set.add(split.num);
+        }
+      }
+    } catch {
+      // Skip incomplete or malformed module directories
+    }
+  }
+  return { ownerByRef, occupiedNumsByPrefix };
+}
+
+export function validateCircuitDesign(
+  circuit: CircuitYaml,
+  options?: {
+    existingRefsByOtherModules?: Map<string, string>;
+    occupiedNumsByPrefix?: Map<string, Set<number>>;
+  },
+): CircuitValidationReport {
   const errors: string[] = [];
   const warnings: string[] = [];
 
   const compByRef = new Map<string, CircuitYaml['components'][number]>();
   const duplicateRefs = new Set<string>();
+  const otherRefOwners = options?.existingRefsByOtherModules;
+  const occupiedByPrefix = new Map<string, Set<number>>();
+  if (options?.occupiedNumsByPrefix) {
+    for (const [k, v] of options.occupiedNumsByPrefix.entries()) {
+      occupiedByPrefix.set(k, new Set(v));
+    }
+  }
+  for (const comp of circuit.components) {
+    const split = splitRefPrefixAndNumber(comp.ref);
+    if (split) {
+      let set = occupiedByPrefix.get(split.prefix);
+      if (!set) {
+        set = new Set<number>();
+        occupiedByPrefix.set(split.prefix, set);
+      }
+      set.add(split.num);
+    }
+  }
+  const suggestNextSequentialRef = (ref: string): string | null => {
+    const split = splitRefPrefixAndNumber(ref);
+    if (!split) return null;
+    const set = occupiedByPrefix.get(split.prefix) ?? new Set<number>();
+    let maxNum = 0;
+    for (const n of set) {
+      if (n > maxNum) maxNum = n;
+    }
+    let candidate = Math.max(1, maxNum + 1);
+    while (set.has(candidate)) candidate += 1;
+    set.add(candidate);
+    occupiedByPrefix.set(split.prefix, set);
+    return `${split.prefix}${candidate}`;
+  };
   let dnpCount = 0;
 
   for (const comp of circuit.components) {
@@ -1064,6 +1177,23 @@ export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationRe
       compByRef.set(ref, comp);
     }
     if (comp.dnp) dnpCount += 1;
+
+    if (otherRefOwners) {
+      const ownerTask = otherRefOwners.get(ref.toUpperCase());
+      if (ownerTask) {
+        const nextHint = suggestNextSequentialRef(ref);
+        errors.push(
+          `跨模块位号冲突: ${ref} 已被模块 "${ownerTask}" 占用${nextHint ? `，请顺延改用 ${nextHint}（同步更新 nets 中的 ${ref}.*）` : ''}（严禁跨页重号）`,
+        );
+      }
+    }
+
+    if (comp.value && /^(R|C|L|FB)\d+/i.test(ref) && VERBOSE_PASSIVE_VALUE_SPEC_RE.test(comp.value.trim())) {
+      const shortVal = comp.value.trim().split(/[\s,;/]+/)[0] || comp.value.trim();
+      warnings.push(
+        `器件 ${ref} 的 value="${comp.value.trim()}" 夹带了耐压/精度/介质等冗余参数（易导致原理图丝印过宽叠字与 ATTRMATCHCODE 警告）；请将 value 精简为纯标称值（如 "${shortVal}"），其余规格写入 note。`,
+      );
+    }
 
     const isIc = /^(U|IC)\d*/i.test(ref);
     if (!comp.dnp && isIc && (!comp.lcsc || !comp.eda_device_uuid)) {
@@ -1124,10 +1254,35 @@ export function validateCircuitDesign(circuit: CircuitYaml): CircuitValidationRe
     }
   }
 
+  const PASSTHROUGH_PORT_SPEC_RE =
+    /(?:过路|透传|直通|不消耗|不接入|未在本页|仅供(?:其他|下游|其它|T\d+)|pass[\s-]?through|feed[\s-]?through|unused\s+on\s+this\s+page)/i;
+  const POWER_PORT_NAME_RE =
+    /^(?:VBUS|VIN|VOUT|VCC|VDD|VSS|GND|AGND|DGND|PGND|VBAT|VSYS|AVDD|DVDD|\+?\d+(?:V\d*|\.\d+V)|(?:3V3|5V|12V|24V|1V8|2V5)(?:_[A-Z0-9]+)?)$/i;
+  const missingSignalPorts: string[] = [];
   for (const port of circuit.ports) {
     if (!Object.prototype.hasOwnProperty.call(circuit.nets, port.name)) {
-      warnings.push(`对外端口 ports.${port.name} 未出现在 nets 连接表中`);
+      const specText = String(port.spec ?? '').trim();
+      const isPassthrough =
+        PASSTHROUGH_PORT_SPEC_RE.test(specText) ||
+        (port.dir === 'power' &&
+          (POWER_PORT_NAME_RE.test(port.name.trim()) ||
+            !specText ||
+            /power|电源|供电|地/i.test(specText)));
+      if (isPassthrough) {
+        warnings.push(
+          `过路/电源端口 ports.${port.name} 未出现在 nets 连接表中（若本页确实不接入任何器件引脚则属预期）`,
+        );
+      } else {
+        missingSignalPorts.push(port.name);
+      }
     }
+  }
+  if (missingSignalPorts.length > 0) {
+    const preview = missingSignalPorts.slice(0, 12).join(', ');
+    const extra = missingSignalPorts.length > 12 ? ` 等共 ${missingSignalPorts.length} 个` : '';
+    errors.push(
+      `对外信号端口未落网: ${preview}${extra} 已声明在 ports 中但未出现在 nets 连接表（会导致脚本阶段漏放 NetPort 造成跨页悬空）。请将每个本页实际连接的信号端口落到具体器件引脚（如 CAN_TX: ["U1.5"]）；若确属本页不接入器件的纯过路电源轨，请将 dir 设为 "power" 或在 spec 中注明“过路/本页不消耗”。`,
+    );
   }
 
   // 挂载点 ③：经验 Skill 硬锚点校验（料号 + 网名词边界组合；caution 进警告，已核验 blocker 拦截提交除非显式 waiver）
@@ -1352,6 +1507,7 @@ export async function submitModuleArtifact(
   archive_path?: string;
   stats?: CircuitValidationReport['stats'];
   warnings?: string[];
+  staging_warnings?: string[];
   harvest_warnings?: string[];
   missing_evidence?: string[];
   needs_human_confirm?: boolean;
@@ -1664,12 +1820,45 @@ export async function submitModuleArtifact(
       }
       const updatedFiles: string[] = [];
       const fileSizes: Record<string, number> = {};
+      const stagingWarnings: string[] = [];
       if (hasCircuit) {
         const existingYaml = writeMode === 'append' ? await readTextIfExists(circuitPath) : '';
         const mergedYaml = mergeYamlContent(existingYaml, input.circuit_yaml!, writeMode);
-        await fs.writeFile(circuitPath, mergedYaml, 'utf8');
+        let stagedYamlToWrite = mergedYaml;
+
+        // Non-blocking schema & cross-module precheck on staging; when the staged YAML is a complete
+        // circuit (components + nets present) and parses cleanly, canonicalize immediately so
+        // `eda_sch_electrical_verify` hashes the EXACT same bytes that `finalize=true` will persist
+        // (eliminating electrical_report_content_hash_mismatch at S4!). Keep incomplete mid-stream
+        // chunks verbatim so subsequent `write_mode="append"` calls still append under `components:`.
+        try {
+          const parsedDraft = parseCircuitYaml(mergedYaml);
+          const hasCompleteSections =
+            parsedDraft.components.length > 0 && Object.keys(parsedDraft.nets ?? {}).length > 0;
+          if (hasCompleteSections) {
+            stagedYamlToWrite = stringifyCircuitYaml(parsedDraft);
+          }
+          if (writeMode === 'replace') {
+            const wsRefs = await collectWorkspaceExistingRefs(projectDir, safeId);
+            const draftReport = validateCircuitDesign(parsedDraft, {
+              existingRefsByOtherModules: wsRefs.ownerByRef,
+              occupiedNumsByPrefix: wsRefs.occupiedNumsByPrefix,
+            });
+            for (const errMsg of draftReport.errors) {
+              stagingWarnings.push(`[预检错误] ${errMsg}`);
+            }
+            for (const warnMsg of draftReport.warnings) {
+              stagingWarnings.push(`[预检告警] ${warnMsg}`);
+            }
+          }
+        } catch (err) {
+          if (writeMode === 'replace') {
+            stagingWarnings.push(`[schema预检] ${formatYamlValidationError(err)}`);
+          }
+        }
+        await fs.writeFile(circuitPath, stagedYamlToWrite, 'utf8');
         updatedFiles.push('circuit.yaml');
-        fileSizes.circuit_yaml_chars = mergedYaml.length;
+        fileSizes.circuit_yaml_chars = stagedYamlToWrite.length;
       }
       if (hasDesign) {
         const existingMd = writeMode === 'append' ? await readTextIfExists(designPath) : '';
@@ -1678,6 +1867,10 @@ export async function submitModuleArtifact(
         updatedFiles.push('design.md');
         fileSizes.design_md_chars = mergedMd.length;
       }
+      const stagingHint =
+        stagingWarnings.length > 0
+          ? ` 暂存预检发现 ${stagingWarnings.length} 项问题（见 staging_warnings），建议先修正再跑 eda_sch_electrical_verify，避免终签失败重算哈希。`
+          : '';
       return {
         ok: true,
         finalized: false,
@@ -1686,7 +1879,8 @@ export async function submitModuleArtifact(
         file_sizes: fileSizes,
         ...(hasCircuit ? { circuit_yaml_path: circuitPath.replace(/\\/g, '/') } : {}),
         ...(hasDesign ? { design_md_path: designPath.replace(/\\/g, '/') } : {}),
-        note: `已按 ${writeMode} 暂存 ${updatedFiles.join(' / ')}（尚未做最终校验与状态流转）。写完所有内容后请调用 submit_artifact(task_id="${safeId}", summary="...", finalize=true) 完成校验与正式交付。`,
+        ...(stagingWarnings.length > 0 ? { staging_warnings: stagingWarnings } : {}),
+        note: `已按 ${writeMode} 暂存 ${updatedFiles.join(' / ')}（尚未做最终校验与状态流转）。${stagingHint}写完所有内容后请调用 submit_artifact(task_id="${safeId}", summary="...", finalize=true) 完成校验与正式交付。`,
       };
     }
 
@@ -1716,7 +1910,11 @@ export async function submitModuleArtifact(
       };
     }
 
-    const report = validateCircuitDesign(parsedCircuit);
+    const wsRefs = await collectWorkspaceExistingRefs(projectDir, safeId);
+    const report = validateCircuitDesign(parsedCircuit, {
+      existingRefsByOtherModules: wsRefs.ownerByRef,
+      occupiedNumsByPrefix: wsRefs.occupiedNumsByPrefix,
+    });
     if (report.errors.length > 0) {
       return {
         ok: false,
@@ -1730,7 +1928,27 @@ export async function submitModuleArtifact(
     }
 
     const normalizedYaml = stringifyCircuitYaml(parsedCircuit);
-    await fs.writeFile(circuitPath, normalizedYaml, 'utf8');
+    if (hasCircuit || existingYaml !== normalizedYaml) {
+      await fs.writeFile(circuitPath, normalizedYaml, 'utf8');
+    }
+
+    // Persist S2 electrical verification receipt references so downstream S4 audit can auto-verify
+    // and promote passing subcircuits without requiring manual reportId re-entry.
+    const submittedElecReports: ElectricalEvidenceRef[] = [
+      ...(input.electrical_report ? [input.electrical_report] : []),
+      ...(Array.isArray(input.electrical_reports) ? input.electrical_reports : []),
+    ].filter((r) => Boolean(r && typeof r.reportId === 'string' && r.reportId.trim()));
+    if (submittedElecReports.length > 0) {
+      try {
+        await fs.writeFile(
+          path.join(modDir, 'electrical-reports.json'),
+          JSON.stringify(submittedElecReports, null, 2),
+          'utf8',
+        );
+      } catch {
+        // non-fatal
+      }
+    }
 
     const existingMd = await readTextIfExists(designPath);
     let finalMd: string;
@@ -1913,7 +2131,11 @@ export async function submitModuleArtifact(
           error: `circuit.yaml 校验失败: ${formatYamlValidationError(err)}`,
         };
       }
-      const report = validateCircuitDesign(parsedCircuit);
+      const wsRefs = await collectWorkspaceExistingRefs(projectDir, safeId);
+      const report = validateCircuitDesign(parsedCircuit, {
+        existingRefsByOtherModules: wsRefs.ownerByRef,
+        occupiedNumsByPrefix: wsRefs.occupiedNumsByPrefix,
+      });
       if (report.errors.length > 0) {
         return {
           ok: false,

@@ -30,6 +30,7 @@ import {
   placeSchematicComponents,
 } from '../dist/tools/edaSchematicWriteService.js';
 import {
+  CanvasLockCancelledError,
   createCanvasMutex,
   ensureOrCreateSchematicPage,
   getComponentPins,
@@ -1469,12 +1470,23 @@ test('EdaBridge prefers CLI transport when available, falls back seamlessly to W
   assert.equal(bridge.getTransportInfo().activeTransport, 'none');
 });
 
-test('cross-page getSchematicPageSummary & getComponentPins use SCH_Document.getElementsInRegion without switching tabs', async () => {
+test('cross-page getComponentPins uses zero-tab-switch Source API while getSchematicPageSummary reads full NetPorts/Texts/Value AND createCanvasMutex skips cancelled waiters', async () => {
   let switchCalls = 0;
+  let activePageUuid = 'pg-2';
   const mockBridge = {
     async callEda(method, args) {
       if (method === 'dmt_Project.getCurrentProjectInfo') return { uuid: 'proj-1' };
-      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg-2', name: 'P2_Breath' };
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return activePageUuid === 'pg-1'
+          ? { uuid: 'pg-1', name: 'P1_Power', parentSchematicName: 'Schematic1' }
+          : { uuid: 'pg-2', name: 'P2_Breath', parentSchematicName: 'Schematic1' };
+      }
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [
+          { uuid: 'pg-1', name: 'P1_Power', parentSchematicName: 'Schematic1' },
+          { uuid: 'pg-2', name: 'P2_Breath', parentSchematicName: 'Schematic1' },
+        ];
+      }
       if (method === 'dmt_Schematic.getAllSchematicsInfo') {
         return [{
           name: 'Schematic1',
@@ -1486,7 +1498,37 @@ test('cross-page getSchematicPageSummary & getComponentPins use SCH_Document.get
       }
       if (method === 'dmt_EditorControl.openDocument') {
         switchCalls++;
+        activePageUuid = args[0];
         return true;
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [
+          {
+            componentType: 'part',
+            primitiveId: 'cU1',
+            designator: 'U1',
+            x: 670,
+            y: 600,
+            rotation: 0,
+            otherProperty: { Value: 'MSPM0G3507', 'Supplier Part': 'C22389960' },
+          },
+          { componentType: 'netflag', primitiveId: 'f1', net: 'GND', x: 300, y: 400, rotation: 0 },
+          {
+            componentType: 'netport',
+            primitiveId: 'np1',
+            net: 'BP_J1_2',
+            x: 330,
+            y: 610,
+            rotation: 0,
+            otherProperty: { Description: 'netport-bi' },
+          },
+        ];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') {
+        return [{ primitiveId: 'w1', net: 'VBUS', line: [190, 550, 300, 550] }];
+      }
+      if (method === 'sch_PrimitiveText.getAll') {
+        return [{ primitiveId: 't1', content: '电源模块说明', x: 100, y: 700 }];
       }
       if (method === 'sch_Document.getElementsInRegion') {
         assert.equal(args[0].pageName, 'P1_Power');
@@ -1522,13 +1564,7 @@ test('cross-page getSchematicPageSummary & getComponentPins use SCH_Document.get
     },
   };
 
-  const sum = await getSchematicPageSummary(mockBridge, { target_page: 'P1_Power', include_wires: true });
-  assert.equal(sum.ok, true);
-  assert.equal(sum.page.name, 'P1_Power');
-  assert.equal(sum.counts.parts_total, 1);
-  assert.equal(sum.counts.wires, 1);
-  assert.equal(switchCalls, 0, 'cross-page summary must NOT switch active tab when getElementsInRegion succeeds');
-
+  // 1. getComponentPins stays zero-tab-switch via Source API
   const pins = await getComponentPins(mockBridge, { target_page: 'P1_Power', designators: ['U1'] });
   assert.equal(pins.ok, true);
   assert.equal(pins.via, 'source_no_tab_switch');
@@ -1536,6 +1572,51 @@ test('cross-page getSchematicPageSummary & getComponentPins use SCH_Document.get
   assert.equal(pins.components[0].pins[0].side, 'left');
   assert.deepEqual(pins.components[0].body_bbox, { minX: 630, minY: 520, maxX: 710, maxY: 670 });
   assert.equal(switchCalls, 0, 'cross-page getComponentPins must NOT switch active tab');
+
+  // 2. getSchematicPageSummary switches to target_page instead of lossy getElementsInRegion so NetPorts/Texts/Value are never dropped!
+  const sum = await getSchematicPageSummary(mockBridge, { target_page: 'P1_Power', include_wires: true, include_coords: true });
+  assert.equal(sum.ok, true);
+  assert.equal(sum.page.name, 'P1_Power');
+  assert.equal(sum.counts.parts_total, 1);
+  assert.equal(sum.counts.netports_unique, 1, 'NetPorts must NEVER be silently dropped on cross-page summary');
+  assert.equal(sum.netports[0].name, 'BP_J1_2');
+  assert.equal(sum.parts[0].lcsc, 'C22389960');
+  assert.equal(sum.texts.length, 1);
+  assert.equal(sum.counts.wires, 1);
+  assert.equal(switchCalls, 1);
+
+  // 3. createCanvasMutex skips cancelled queued waiters immediately without blocking later live callers
+  const withLock = createCanvasMutex();
+  let releaseFirst;
+  const firstHold = new Promise((r) => { releaseFirst = r; });
+  const executed = [];
+  let cancelledFlag = false;
+
+  const p1 = withLock(async () => {
+    executed.push('first');
+    await firstHold;
+    return 'ok1';
+  });
+  const p2 = withLock(
+    async () => {
+      executed.push('should-not-run');
+      return 'bad';
+    },
+    { isCancelled: () => cancelledFlag },
+  );
+  const p3 = withLock(async () => {
+    executed.push('third');
+    return 'ok3';
+  });
+
+  // Simulate HTTP client #2 timing out / disconnecting while waiting behind #1
+  cancelledFlag = true;
+  releaseFirst();
+
+  assert.equal(await p1, 'ok1');
+  await assert.rejects(p2, (err) => err instanceof CanvasLockCancelledError);
+  assert.equal(await p3, 'ok3');
+  assert.deepEqual(executed, ['first', 'third']);
 });
 
 test('eda_sch_connect marks no_connect pins via SCH_SourcePin.setNoConnect AND analyzeElectricalIntent flags E008/I001/I002', async () => {
@@ -1749,4 +1830,215 @@ test('ensureOrCreateSchematicPage falls back cleanly to real blank page when Eas
   assert.equal(res.requestedName, 'P2_Breath_Clock');
   assert.ok(res.renameWarning && res.renameWarning.includes('ret=false'));
   assert.ok(openCalls >= 1, 'should attempt openDocument before retrying rejected rename');
+});
+
+test('tidySchematic(reannotate) spatially renumbers multi-page disordered refs (L->R, T->B) via two-phase rename and syncs circuit.yaml', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-reannotate-'));
+  try {
+    const mod1Dir = path.join(dir, '.eda-agent', 'modules', 'T1-power');
+    const mod2Dir = path.join(dir, '.eda-agent', 'modules', 'T2-mcu');
+    await fs.mkdir(mod1Dir, { recursive: true });
+    await fs.mkdir(mod2Dir, { recursive: true });
+    await fs.writeFile(
+      path.join(mod1Dir, 'circuit.yaml'),
+      [
+        'task_id: T1-power',
+        'module: Power',
+        'ports:',
+        '  - name: VDD_3V3',
+        '    dir: power',
+        'components:',
+        '  - ref: C105',
+        '    value: 100nF',
+        '    lcsc: C307331',
+        '    pkg: "0402"',
+        '  - ref: C104',
+        '    value: 10uF',
+        '    lcsc: C96446',
+        '    pkg: "0603"',
+        '  - ref: U101',
+        '    part: TLV76733',
+        '    lcsc: C2848334',
+        '    pkg: WSON-6',
+        'nets:',
+        '  VDD_3V3: ["U101.1", "C105.1", "C104.1"]',
+        '  GND: ["U101.3", "C105.2", "C104.2"]',
+      ].join('\n'),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(mod2Dir, 'circuit.yaml'),
+      [
+        'task_id: T2-mcu',
+        'module: MCU',
+        'ports:',
+        '  - name: VDD_3V3',
+        '    dir: power',
+        'components:',
+        '  - ref: U201',
+        '    part: MCU',
+        '    lcsc: C22389960',
+        '    pkg: LQFP-64',
+        '  - ref: C201',
+        '    value: 100nF',
+        '    lcsc: C307331',
+        '    pkg: "0402"',
+        'nets:',
+        '  VDD_3V3: ["U201.1", "C201.1"]',
+        '  GND: ["U201.2", "C201.2"]',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const pages = {
+      'pg-1': {
+        name: 'P1_Power',
+        comps: [
+          { primitiveId: 'p_c105', componentType: 'part', designator: 'C105', x: 900, y: 490 },
+          { primitiveId: 'p_c104', componentType: 'part', designator: 'C104', x: 1000, y: 490 },
+          { primitiveId: 'p_u101', componentType: 'part', designator: 'U101', x: 800, y: 540 },
+        ],
+      },
+      'pg-2': {
+        name: 'P2_MCU',
+        comps: [
+          { primitiveId: 'p_u201', componentType: 'part', designator: 'U201', x: 400, y: 500 },
+          { primitiveId: 'p_c201', componentType: 'part', designator: 'C201', x: 520, y: 500 },
+        ],
+      },
+    };
+    let activePg = 'pg-1';
+    const modifyLog = [];
+
+    const mockBridge = {
+      async callEda(method, args) {
+        if (method === 'dmt_Schematic.getCurrentSchematicPageInfo' || method === 'dmt_EditorControl.getCurrentDocumentInfo') {
+          return { uuid: activePg, name: pages[activePg].name };
+        }
+        if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+          return Object.entries(pages).map(([uuid, p]) => ({ uuid, name: p.name }));
+        }
+        if (method === 'dmt_EditorControl.openDocument') {
+          activePg = args[0];
+          return activePg;
+        }
+        if (method === 'sch_PrimitiveComponent.getAll') {
+          return pages[activePg].comps;
+        }
+        if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') return [];
+        if (method === 'sch_PrimitiveWire.getAll') return [];
+        if (method === 'sch_PrimitiveText.getAll') return [];
+        if (method === 'sch_PrimitiveRectangle.getAll') return [];
+        if (method === 'sch_PrimitivePolygon.getAll') return [];
+        if (method === 'sch_PrimitiveComponent.modify') {
+          const [pid, patch] = args;
+          modifyLog.push({ pg: activePg, pid, designator: patch.designator });
+          const hit = pages[activePg].comps.find((c) => c.primitiveId === pid);
+          if (hit && patch.designator) hit.designator = patch.designator;
+          return hit;
+        }
+        return true;
+      },
+    };
+
+    // 1. Dry-run preview across project
+    const preview = await tidySchematic(mockBridge, {
+      operations: ['reannotate'],
+      reannotate_scope: 'project',
+      dry_run: true,
+      verify_netlist: false,
+      cwd: dir,
+    });
+    assert.equal(preview.ok, true);
+    assert.equal(preview.reannotate_preview.renamed_count, 5);
+    // C105 (x=900) is left of C104 (x=1000) -> C105 becomes C1, C104 becomes C2, C201 on page 2 becomes C3!
+    assert.deepEqual(preview.reannotate_preview.ref_map, {
+      U101: 'U1',
+      C105: 'C1',
+      C104: 'C2',
+      U201: 'U2',
+      C201: 'C3',
+    });
+    assert.equal(modifyLog.length, 0, 'dry_run must not modify canvas');
+
+    // 2. Execute reannotate + verify two-phase rename & atomic circuit.yaml sync
+    const applied = await tidySchematic(mockBridge, {
+      operations: ['reannotate'],
+      reannotate_scope: 'project',
+      dry_run: false,
+      verify_netlist: false,
+      cwd: dir,
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.reannotate.renamed_count, 5);
+    assert.equal(applied.reannotate.circuit_yamls_updated.length, 2);
+    assert.ok(modifyLog.some((m) => String(m.designator).startsWith('ZZTMP')), 'must perform collision-free two-phase rename');
+    assert.deepEqual(
+      pages['pg-1'].comps.map((c) => c.designator),
+      ['C1', 'C2', 'U1'],
+    );
+    assert.deepEqual(
+      pages['pg-2'].comps.map((c) => c.designator),
+      ['U2', 'C3'],
+    );
+    assert.equal(activePg, 'pg-1', 'must restore original active page');
+
+    const yaml1 = await fs.readFile(path.join(mod1Dir, 'circuit.yaml'), 'utf8');
+    const yaml2 = await fs.readFile(path.join(mod2Dir, 'circuit.yaml'), 'utf8');
+    assert.match(yaml1, /ref: C1/);
+    assert.match(yaml1, /ref: C2/);
+    assert.match(yaml1, /ref: U1/);
+    assert.match(yaml1, /C1\.1/);
+    assert.match(yaml1, /U1\.1/);
+    assert.doesNotMatch(yaml1, /C105|C104|U101/);
+    assert.match(yaml2, /ref: U2/);
+    assert.match(yaml2, /ref: C3/);
+    assert.match(yaml2, /C3\.1/);
+    assert.doesNotMatch(yaml2, /U201|C201/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('tidySchematic overflow error recommends eda_sch_edit(update_page) and never prints empty split brackets', async () => {
+  const mockBridge = {
+    async callEda(method) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg-a4', name: 'P2_MCU_Core', showTitleBlock: true };
+      }
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') {
+        return [{ uuid: 'pg-a4', name: 'P2_MCU_Core', showTitleBlock: true }];
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [
+          { primitiveId: 'sh1', componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } },
+          // One single huge cluster (width=1050, height=700) that cannot fit A4 + title block
+          { primitiveId: 'pU1', componentType: 'part', designator: 'U1', x: 550, y: 450, rotation: 0 },
+        ];
+      }
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        return [
+          { pinNumber: '1', pinName: 'L', x: 30, y: 100, rotation: 180 },
+          { pinNumber: '2', pinName: 'R', x: 1080, y: 800, rotation: 0 },
+        ];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      if (method === 'sch_PrimitiveRectangle.getAll') return [];
+      if (method === 'sch_PrimitiveText.getAll') return [];
+      if (method === 'sch_PrimitivePolygon.getAll') return [];
+      if (method === 'sch_PrimitiveAttribute.getAll') return [];
+      return [];
+    },
+  };
+
+  const res = await tidySchematic(mockBridge, {
+    operations: ['home_to_sheet'],
+    dry_run: true,
+    verify_netlist: false,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.sheet_overflow, true);
+  assert.equal(res.suggested_sheet_size, 'A3');
+  assert.match(res.error ?? '', /eda_sch_edit\(action="update_page"/);
+  assert.doesNotMatch(res.error ?? '', /拆分 \[\]/, 'must not emit empty 拆分 [] when no split clusters exist');
 });

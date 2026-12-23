@@ -11,6 +11,11 @@ import {
   type PcbPriority,
   type PcbSignalClass,
 } from '@eda-pi/protocol';
+import {
+  boxInsideBoardPolygonNm,
+  pointInOrOnPolygonNm,
+  pointStrictlyInsidePolygonNm,
+} from './boardGeometry.js';
 import { classifyNetHeuristic } from './briefStore.js';
 import { listPcbModuleDigests } from './localStageService.js';
 import {
@@ -22,10 +27,20 @@ import {
   type MacroFloorplanAdvice,
   type MacroFloorplanAdvisorOptions,
   type MacroModuleDraftBox,
+  type MacroSchematicHint,
 } from './macroFloorplanAdvisor.js';
 import {
+  buildGuillotinePartition,
+  normalizeEdgePreferenceMap,
+  renderAsciiFloorplanMap,
+  type CanonicalBoardEdge,
+  type PartitionModuleSpec,
+} from './macroRefiner.js';
+import {
+  buildBriefModulesFromPcbBrief,
   isGroundNet,
   isPowerRailNet,
+  normalizeLayoutGuidelineRef,
   normalizeRef,
   reconcileBriefVsPcb,
   round3,
@@ -43,6 +58,7 @@ import {
   type PcbNetInput,
   type PcbPartInput,
   type ReconcileOptions,
+  type RegionBoxMm,
   type WorkOrderPartitionReport,
   type WorkOrderSignalClass,
 } from './macroWorkOrder.js';
@@ -52,12 +68,216 @@ import { ground } from './signalPaths.js';
 export const PCB_FLOORPLAN_YAML_REL = '.eda-agent/pcb-floorplan.yaml';
 export const PCB_FLOORPLAN_MD_REL = '.eda-agent/pcb-floorplan.md';
 export const PCB_TRUNK_SUMMARY_YAML_REL = '.eda-agent/pcb-trunk-summary.yaml';
+export const SCH_LAYOUT_HINTS_REL = '.eda-agent/sch-layout-hints.json';
+
+export interface CachedDraftScope {
+  projectUuid?: string;
+  pcbUuid?: string;
+  boardRevision?: string;
+}
+
+export interface CachedDraftEntry {
+  savedAt: number;
+  workspaceKey: string;
+  projectUuid: string;
+  pcbUuid: string;
+  boardRevision?: string;
+  draft: MacroFloorplanDraftResult;
+}
+
+const MAX_CACHED_DRAFTS = 16;
+const DRAFT_CACHE_TTL_MS = 30 * 60 * 1000;
+const latestMacroDraftCache = new Map<string, CachedDraftEntry>();
+
+function normalizeWorkspaceKey(workspaceDir: string): string {
+  const trimmed = workspaceDir.trim();
+  if (!trimmed) return '';
+  const resolved = path.resolve(trimmed).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function buildDraftCacheKey(workspaceDir: string, scope?: CachedDraftScope): string {
+  const ws = normalizeWorkspaceKey(workspaceDir);
+  if (!ws) return '';
+  const proj = String(scope?.projectUuid ?? '').trim();
+  const pcb = String(scope?.pcbUuid ?? '').trim();
+  return `${ws}::${proj}::${pcb}`;
+}
+
+export function cacheLatestMacroDraft(
+  workspaceDir: string,
+  draft: MacroFloorplanDraftResult,
+  scope?: CachedDraftScope,
+): void {
+  const ws = normalizeWorkspaceKey(workspaceDir);
+  if (!ws) return;
+  const proj = String(scope?.projectUuid ?? '').trim();
+  const pcb = String(scope?.pcbUuid ?? '').trim();
+  const key = buildDraftCacheKey(workspaceDir, { projectUuid: proj, pcbUuid: pcb });
+  if (!key) return;
+  if (latestMacroDraftCache.has(key)) latestMacroDraftCache.delete(key);
+  latestMacroDraftCache.set(key, {
+    savedAt: Date.now(),
+    workspaceKey: ws,
+    projectUuid: proj,
+    pcbUuid: pcb,
+    ...(scope?.boardRevision ? { boardRevision: scope.boardRevision } : {}),
+    draft,
+  });
+  while (latestMacroDraftCache.size > MAX_CACHED_DRAFTS) {
+    const oldest = latestMacroDraftCache.keys().next().value;
+    if (oldest !== undefined) latestMacroDraftCache.delete(oldest);
+    else break;
+  }
+}
+
+export function getCachedLatestMacroDraft(
+  workspaceDir: string,
+  scope?: CachedDraftScope,
+): MacroFloorplanDraftResult | null {
+  const ws = normalizeWorkspaceKey(workspaceDir);
+  if (!ws) return null;
+  const reqProj = String(scope?.projectUuid ?? '').trim();
+  const reqPcb = String(scope?.pcbUuid ?? '').trim();
+  const now = Date.now();
+  const isFresh = (e: CachedDraftEntry) =>
+    now - e.savedAt <= DRAFT_CACHE_TTL_MS &&
+    e.draft.feasible &&
+    e.draft.partitionReport.valid;
+
+  const exactKey = buildDraftCacheKey(workspaceDir, { projectUuid: reqProj, pcbUuid: reqPcb });
+  const exact = latestMacroDraftCache.get(exactKey);
+  if (exact && isFresh(exact)) {
+    if (scope?.boardRevision && exact.boardRevision && scope.boardRevision !== exact.boardRevision) {
+      return null;
+    }
+    return exact.draft;
+  }
+
+  // Fallback ONLY when caller did not specify a conflicting pcbUuid and exactly one fresh cached board exists for this workspace
+  if (!reqPcb) {
+    const matches = Array.from(latestMacroDraftCache.values()).filter(
+      (e) =>
+        e.workspaceKey === ws &&
+        isFresh(e) &&
+        (!reqProj || !e.projectUuid || e.projectUuid === reqProj) &&
+        (!scope?.boardRevision || !e.boardRevision || e.boardRevision === scope.boardRevision),
+    );
+    if (matches.length === 1) {
+      return matches[0].draft;
+    }
+  }
+  return null;
+}
+
+export function invalidateCachedMacroDraft(workspaceDir: string, pcbUuid?: string): number {
+  const ws = normalizeWorkspaceKey(workspaceDir);
+  if (!ws) return 0;
+  const reqPcb = String(pcbUuid ?? '').trim();
+  let removed = 0;
+  for (const [k, entry] of Array.from(latestMacroDraftCache.entries())) {
+    if (entry.workspaceKey !== ws) continue;
+    if (reqPcb && entry.pcbUuid && entry.pcbUuid !== reqPcb) continue;
+    latestMacroDraftCache.delete(k);
+    removed += 1;
+  }
+  return removed;
+}
+
+export function readOnlyPlacementsToMacroHints(
+  placements: Map<string, Array<{ ref: string; sheetId: string; x: number; y: number; sheetDiag: number }>>,
+): Record<string, MacroSchematicHint | MacroSchematicHint[]> {
+  // EasyEDA schematic canvas units are 10-mil (0.254 mm); convert to mm so default symbol
+  // sizes (5.08 mm) & paper-diagonal floors (>= 250 mm) match BoardFlow-HG v2.1 training scale!
+  const TEN_MIL_TO_MM = 0.254;
+  const out: Record<string, MacroSchematicHint | MacroSchematicHint[]> = {};
+  for (const [refKey, list] of placements.entries()) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    const ref = (list[0]?.ref || refKey).trim();
+    if (!ref) continue;
+    const hints: MacroSchematicHint[] = [];
+    for (const p of list) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      const diagMm =
+        Number.isFinite(p.sheetDiag) && p.sheetDiag > 0
+          ? Math.max(250, Math.round(p.sheetDiag * TEN_MIL_TO_MM * 100) / 100)
+          : undefined;
+      hints.push({
+        x: Math.round(p.x * TEN_MIL_TO_MM * 100) / 100,
+        y: Math.round(p.y * TEN_MIL_TO_MM * 100) / 100,
+        sheetId: p.sheetId,
+        ...(diagMm ? { sheetDiagMm: diagMm } : {}),
+      });
+    }
+    if (hints.length === 1) out[ref] = hints[0];
+    else if (hints.length > 1) out[ref] = hints;
+  }
+  return out;
+}
+
+export function saveSchematicLayoutHints(
+  workspaceDir: string,
+  hints: Record<string, MacroSchematicHint | MacroSchematicHint[]>,
+  projectUuid?: string,
+): string | null {
+  if (!workspaceDir || Object.keys(hints).length === 0) return null;
+  try {
+    const filePath = path.join(workspaceDir, SCH_LAYOUT_HINTS_REL);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify(
+        {
+          schema_version: 'sch-layout-hints/v1',
+          updated_at: new Date().toISOString(),
+          ...(projectUuid ? { project_uuid: projectUuid } : {}),
+          hints,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    return filePath;
+  } catch {
+    return null;
+  }
+}
+
+export function loadSchematicLayoutHints(
+  workspaceDir: string,
+  expectedProjectUuid?: string,
+): Record<string, MacroSchematicHint | MacroSchematicHint[]> | null {
+  if (!workspaceDir) return null;
+  const filePath = path.join(workspaceDir, SCH_LAYOUT_HINTS_REL);
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+      project_uuid?: string;
+      hints?: Record<string, MacroSchematicHint | MacroSchematicHint[]>;
+    };
+    if (
+      expectedProjectUuid &&
+      raw?.project_uuid &&
+      raw.project_uuid.trim() !== expectedProjectUuid.trim()
+    ) {
+      return null;
+    }
+    if (raw?.hints && typeof raw.hints === 'object' && Object.keys(raw.hints).length > 0) {
+      return raw.hints;
+    }
+  } catch {
+    // Ignore corrupt optional cache
+  }
+  return null;
+}
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 const SIGNAL_WEIGHT: Record<PcbSignalClass, number> = {
   clock: 5,
   diff_pair: 5,
+  rf: 5,
   high_speed: 4,
   analog_sensitive: 4,
   power_rail: 3,
@@ -195,6 +415,10 @@ export function computeTopologyMatrix(
     moduleIds.add(mod.id);
     for (const ref of mod.anchor_refs) {
       refToModule.set(ref.toUpperCase(), mod.id);
+    }
+    for (const ref of mod.refs ?? []) {
+      const up = ref.toUpperCase();
+      if (!refToModule.has(up)) refToModule.set(up, mod.id);
     }
   }
   for (const p of brief.decoupling_and_peripherals) {
@@ -521,6 +745,14 @@ export function previewFloorplanPlacement(
         }
       : { min_x: 0, min_y: 0, max_x: 100, max_y: 100 };
 
+  const scenePoly =
+    scene?.boardPolygon && scene.boardPolygon.length >= 3 && scene.boardOutlineKind !== 'rect'
+      ? scene.boardPolygon
+      : undefined;
+  const sceneHoles = scene?.boardHoles ?? [];
+  const enforceStrictZonePoly =
+    Boolean(scenePoly) && (scene?.boardOutlineKind === 'polygon' || sceneHoles.length > 0);
+
   const zoneBoxes = new Map<string, { box: BoxMm; layer: string; label: string }>();
   for (const z of fp.zones) {
     const zb: BoxMm = {
@@ -530,16 +762,31 @@ export function previewFloorplanPlacement(
       max_y: z.y_mm + z.height_mm,
     };
     zoneBoxes.set(z.module_id, { box: zb, layer: z.layer, label: z.label });
-    if (
+    const outOfBbox =
       zb.min_x < board_mm.min_x - 0.01 ||
       zb.min_y < board_mm.min_y - 0.01 ||
       zb.max_x > board_mm.max_x + 0.01 ||
-      zb.max_y > board_mm.max_y + 0.01
-    ) {
+      zb.max_y > board_mm.max_y + 0.01;
+    const outOfPoly =
+      enforceStrictZonePoly &&
+      !boxInsideBoardPolygonNm(
+        {
+          minXNm: Math.round(zb.min_x * 1e6),
+          minYNm: Math.round(zb.min_y * 1e6),
+          maxXNm: Math.round(zb.max_x * 1e6),
+          maxYNm: Math.round(zb.max_y * 1e6),
+        },
+        scenePoly!,
+        sceneHoles,
+        0,
+      );
+    if (outOfBbox || outOfPoly) {
       issues.push({
         code: 'zone_out_of_board',
         severity: 'blocker',
-        summary: `模块分区 ${z.module_id}（${z.label}）超出板框范围`,
+        summary: outOfPoly
+          ? `模块分区 ${z.module_id}（${z.label}）侵入异形板外缺口或内部开孔区域`
+          : `模块分区 ${z.module_id}（${z.label}）超出板框范围`,
       });
     }
   }
@@ -580,12 +827,25 @@ export function previewFloorplanPlacement(
     acc.sumY += a.y_mm;
     acc.count += 1;
     anchorAccum.set(a.module_id, acc);
-    if (
+    const anchorOutOfBbox =
       a.x_mm < board_mm.min_x + 0.5 ||
       a.x_mm > board_mm.max_x - 0.5 ||
       a.y_mm < board_mm.min_y + 0.5 ||
-      a.y_mm > board_mm.max_y - 0.5
-    ) {
+      a.y_mm > board_mm.max_y - 0.5;
+    const anchorOutOfPoly =
+      Boolean(scenePoly) &&
+      !boxInsideBoardPolygonNm(
+        {
+          minXNm: Math.round((a.x_mm - 0.25) * 1e6),
+          minYNm: Math.round((a.y_mm - 0.25) * 1e6),
+          maxXNm: Math.round((a.x_mm + 0.25) * 1e6),
+          maxYNm: Math.round((a.y_mm + 0.25) * 1e6),
+        },
+        scenePoly!,
+        sceneHoles,
+        250_000,
+      );
+    if (anchorOutOfBbox || anchorOutOfPoly) {
       issues.push({
         code: 'anchor_out_of_board',
         severity: 'blocker',
@@ -845,7 +1105,7 @@ export interface TrunkRoutePreviewResult {
 
 function recommendedTrunkWidthMm(sig: PcbSignalClass): number {
   if (sig === 'power_rail') return 0.5;
-  if (sig === 'clock' || sig === 'analog_sensitive') return 0.2;
+  if (sig === 'clock' || sig === 'analog_sensitive' || sig === 'rf') return 0.2;
   return 0.15;
 }
 
@@ -1094,6 +1354,7 @@ export type FloorplanBaselineVerificationStatus =
 
 export interface MacroFloorplanDraftResult {
   usedMacroNeural: boolean;
+  usedSchematicPriors: boolean;
   advisorStatus: 'ok' | MacroAdvisorFailureKind;
   advisorReason?: string;
   feasible: boolean;
@@ -1104,6 +1365,10 @@ export interface MacroFloorplanDraftResult {
   workOrders: ModuleWorkOrder[];
   partitionReport: WorkOrderPartitionReport;
   briefReconcile: BriefReconcileReport | null;
+  suggestedFloorplan?: PcbFloorplan | null;
+  floorplanQuality?: FloorplanPreviewResult | null;
+  asciiMap?: string;
+  warnings?: string[];
 }
 
 function sceneToPcbParts(scene: Scene): PcbPartInput[] {
@@ -1159,59 +1424,30 @@ function sceneToBoardRefs(scene: Scene): BoardRefInfo[] {
   });
 }
 
-function briefToReconcileModules(brief: PcbBrief): BriefModuleInput[] {
-  const activeByMod = new Map<string, Set<string>>();
-  const dnpByMod = new Map<string, Set<string>>();
-  const refToMod = new Map<string, string>();
-  const partsByMod = new Map<string, NonNullable<BriefModuleInput['parts']>>();
+function uniquePinCountPart(part?: Scene['parts'][number]): number {
+  if (!part) return 0;
+  const nums = new Set(part.pins.map((p) => String(p.number ?? '').trim()).filter(Boolean));
+  return nums.size > 0 ? nums.size : part.pins.length;
+}
 
-  for (const m of brief.modules) {
-    const s = new Set(m.anchor_refs.map(normalizeRef));
-    activeByMod.set(m.id, s);
-    dnpByMod.set(m.id, new Set<string>());
-    partsByMod.set(m.id, []);
-    for (const r of s) refToMod.set(r, m.id);
+function isRfSwitchIcPart(ref: string, part?: Scene['parts'][number]): boolean {
+  const nr = normalizeRef(ref);
+  if (!/^SW\d+/.test(nr)) return false;
+  if (!part) return false;
+  const name = part.name ?? '';
+  // Reject tactile / mechanical switches (even 6-pad tact with 2 GND shield tabs or 8-pin DIP switches)
+  if (/(tact|push|button|slide|dip|toggle|rocker|key|encoder|microswitch|momentary|按键|微动|拨码)/i.test(name)) {
+    return false;
   }
-  for (const p of brief.decoupling_and_peripherals ?? []) {
-    const targetMod = refToMod.get(normalizeRef(p.target_ic));
-    if (!targetMod) continue;
-    const nr = normalizeRef(p.ref);
-    if (p.dnp === true) {
-      dnpByMod.get(targetMod)?.add(nr);
-    } else {
-      activeByMod.get(targetMod)?.add(nr);
-    }
-    const pList = partsByMod.get(targetMod);
-    if (pList) {
-      pList.push({
-        ref: p.ref,
-        ...(p.value ? { expectedValue: p.value } : {}),
-        ...(p.dnp !== undefined ? { dnp: p.dnp } : {}),
-        ...(p.net ? { expectedNets: [p.net, ...(p.return_net ? [p.return_net] : [])] } : {}),
-        role: p.role,
-      });
-    }
+  if (/(mux|rf|spst|spdt|sp3t|sp4t|sp6t|sp8t|analog|pe42|sky13|hgm|hmc\d|bgs\d|masw|as179|mxd|cg21|ts5a)/i.test(name)) {
+    return true;
   }
-
-  const netsByMod = new Map<string, Set<string>>();
-  for (const bn of brief.nets ?? []) {
-    for (const mid of bn.module_ids ?? []) {
-      const s = netsByMod.get(mid) ?? new Set<string>();
-      s.add(bn.name);
-      netsByMod.set(mid, s);
-    }
-  }
-
-  return brief.modules.map((m) => ({
-    moduleId: m.id,
-    name: m.name,
-    refs: Array.from(activeByMod.get(m.id) ?? []),
-    dnpRefs: Array.from(dnpByMod.get(m.id) ?? []),
-    ...(partsByMod.get(m.id)?.length ? { parts: partsByMod.get(m.id) } : {}),
-    ...(netsByMod.get(m.id)?.size ? { expectedNets: Array.from(netsByMod.get(m.id)!) } : {}),
-    ...(m.power_domains?.length ? { powerDomains: m.power_domains.slice() } : {}),
-    ...(m.isolation_note ? { isolationDomain: m.isolation_note } : {}),
-  }));
+  const uniqPins = uniquePinCountPart(part);
+  if (uniqPins >= 6) return true;
+  // 2-5 pin SMD RF switch IC heuristic: IC package + RF/ANT net
+  const isSmdIcPkg = /(sot|sc-?70|qfn|dfn|son|msop|tssop)/i.test(name);
+  const hasRfNet = part.pins.some((p) => /^(?:ant|rf|tx_?rf|rx_?rf|bpf|lpf)/i.test(p.net ?? ''));
+  return isSmdIcPkg && hasRfNet;
 }
 
 function inferModuleArchetype(
@@ -1222,17 +1458,33 @@ function inferModuleArchetype(
   briefMod?: PcbBrief['modules'][number],
 ): LocalSubArchetype {
   const hint = `${moduleId} ${label} ${briefMod?.role ?? ''} ${briefMod?.summary ?? ''}`.toLowerCase();
-  if (/(hybrid|bpf|lpf|filter_?bank|rf_?switch|mux_?bank|array_?bank)/i.test(hint)) {
-    const icCount = activeRefs.filter((r) => /^(U|IC|SW)\d*/i.test(r)).length;
-    const passiveCount = activeRefs.filter((r) => /^(L|C|R|FB)\d*/i.test(r)).length;
+  const countRealIcs = () =>
+    activeRefs.filter((r) => {
+      const nr = normalizeRef(r);
+      return /^(?:U|IC)\d+/.test(nr) || isRfSwitchIcPart(r, partByNormRef.get(nr));
+    }).length;
+  const countPassives = () => activeRefs.filter((r) => /^(?:L|C|R|FB)\d+/i.test(r)).length;
+  const hasConnectorRef = () => activeRefs.some((r) => /^(?:J|P|CN|CON|USB|SWD)\d+/i.test(r));
+
+  if (/(bpf|lpf|filter_?bank|rf_?switch|mux_?bank|array_?bank)/i.test(hint)) {
+    const icCount = countRealIcs();
+    const passiveCount = countPassives();
     if (icCount >= 2 && passiveCount >= 2) return 'hybrid_bank';
+    if (passiveCount >= 2) return 'passive_array';
+  }
+  if (/(hybrid)/i.test(hint)) {
+    const icCount = countRealIcs();
+    const passiveCount = countPassives();
+    if (icCount >= 2 && passiveCount >= 2) return 'hybrid_bank';
+    // Connectors + tactile switches + LED + pullup resistors are general IO / header banks, not RF filter banks
+    if (hasConnectorRef() && icCount === 0) return 'ic_star';
     if (passiveCount >= 2) return 'passive_array';
   }
   if (/(power|psu|buck|boost|dcdc|dc-dc|ldo|reg|pmic|charger|vrm)/i.test(hint)) {
     return 'power_loop';
   }
   if (/(passive_?array|filter|toroid|attenuator|ladder|matching|bank)/i.test(hint)) {
-    const icCount = activeRefs.filter((r) => /^(U|IC|SW)\d*/i.test(r)).length;
+    const icCount = countRealIcs();
     return icCount >= 2 ? 'hybrid_bank' : 'passive_array';
   }
 
@@ -1244,8 +1496,8 @@ function inferModuleArchetype(
     const p = partByNormRef.get(normalizeRef(r));
     if (!p) continue;
     const nr = normalizeRef(p.ref);
-    if (/^(U|IC|SW)\d*/.test(nr)) icCount += 1;
-    else if (/^L\d*/.test(nr)) {
+    if (/^(?:U|IC)\d+/.test(nr) || isRfSwitchIcPart(p.ref, p)) icCount += 1;
+    else if (/^L\d+/.test(nr)) {
       inductorCount += 1;
       passiveCount += 1;
       const w = (p.bounds.maxXNm - p.bounds.minXNm) / 1e6;
@@ -1253,12 +1505,14 @@ function inferModuleArchetype(
       if (/(?:toroid|t\d+-\d+|ft\d+-\d+)/i.test(p.name ?? '') || Math.max(w, h) >= 6.0) {
         toroidCount += 1;
       }
-    } else if (/^[RC]\d*|^FB\d*/.test(nr)) {
+    } else if (/^(?:R|C|FB)\d+/.test(nr)) {
       passiveCount += 1;
     }
   }
   if (icCount >= 2 && (toroidCount >= 2 || inductorCount >= 2)) return 'hybrid_bank';
-  if (icCount === 0 && passiveCount >= 2) return 'passive_array';
+  if (icCount === 0 && passiveCount >= 2 && !hasConnectorRef()) {
+    return 'passive_array';
+  }
   if (inductorCount >= 1 && icCount >= 1) {
     const hasPowerRail = activeRefs.some((r) =>
       partByNormRef.get(normalizeRef(r))?.pins.some((pin) => isPowerRailNet(pin.net)),
@@ -1294,7 +1548,7 @@ function deriveSubUnits(
   for (const r of activeRefs) {
     const nr = normalizeRef(r);
     const p = partByNormRef.get(nr);
-    if (/^(U|IC|SW)\d*/.test(nr) || (p && p.pins.length >= 6)) spineRefs.push(r);
+    if (/^(?:U|IC)\d+/.test(nr) || isRfSwitchIcPart(r, p) || (p && uniquePinCountPart(p) >= 6)) spineRefs.push(r);
     else bankRefs.push(r);
   }
   const units: ModuleSubUnitSpec[] = [];
@@ -1427,18 +1681,20 @@ function deriveLayoutGuidelinesForModule(
   modId: string,
   brief: PcbBrief | null | undefined,
   override?: MacroFloorplanModuleSpecOverride,
-  globalGuidelines?: LayoutGuidelineRef[],
+  globalGuidelines?: ReadonlyArray<LayoutGuidelineRef | string | Record<string, unknown>>,
 ): LayoutGuidelineRef[] {
   const out: LayoutGuidelineRef[] = [];
   const seen = new Set<string>();
-  const add = (g: LayoutGuidelineRef) => {
+  const add = (raw: LayoutGuidelineRef | string | Record<string, unknown> | unknown) => {
+    const g = normalizeLayoutGuidelineRef(raw, out.length, 'floorplan');
+    if (!g) return;
     const key = `${g.lessonId}:${g.ruleSummary}`;
     if (seen.has(key)) return;
     seen.add(key);
     out.push({ ...g });
   };
   for (const g of globalGuidelines ?? []) add(g);
-  for (const g of override?.layoutGuidelines ?? []) add(g);
+  for (const g of (override?.layoutGuidelines as ReadonlyArray<unknown> | undefined) ?? []) add(g);
 
   const briefMod = brief?.modules.find((m) => m.id === modId);
   if (briefMod?.isolation_note) {
@@ -1521,7 +1777,7 @@ export async function buildMacroFloorplanDraft(
 
     const refAssigned = new Map<string, string>();
     if (brief?.modules.length) {
-      for (const bm of briefToReconcileModules(brief)) {
+      for (const bm of buildBriefModulesFromPcbBrief(brief)) {
         for (const r of [...bm.refs, ...(bm.dnpRefs ?? [])]) {
           refAssigned.set(normalizeRef(r), bm.moduleId);
         }
@@ -1565,10 +1821,17 @@ export async function buildMacroFloorplanDraft(
 
     const density = Math.max(1.2, opts.densityFactor ?? 1.9);
     const fixedPointsByModule = new Map<string, Array<{ ref: string; xMm: number; yMm: number }>>();
-    const minPartDimsByModule = new Map<string, { minDim: number; maxDim: number }>();
+    const minPartDimsByModule = new Map<
+      string,
+      { minDim: number; maxDim: number; requiredMinW?: number; requiredMinH?: number }
+    >();
     const extraLocked = new Set((opts.lockedRefs ?? []).map(normalizeRef));
+    const edgePrefMap = normalizeEdgePreferenceMap(opts.edgePreferences);
+    const availW = Math.max(0.1, boardOutline.maxXMm - boardOutline.minXMm - 2 * margin);
+    const availH = Math.max(0.1, boardOutline.maxYMm - boardOutline.minYMm - 2 * margin);
 
     const rawFallbackDrafts: MacroModuleDraftBox[] = [];
+    const fallbackSpecs: PartitionModuleSpec[] = [];
     for (const [modId, g] of groupRefsMap.entries()) {
       const activePartsInMod = g.refs
         .filter((r) => !dnpSet.has(normalizeRef(r)))
@@ -1578,41 +1841,86 @@ export async function buildMacroFloorplanDraft(
 
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       let sumX = 0, sumY = 0, sumArea = 0, maxW = 0, maxH = 0;
+      let prefEdge: CanonicalBoardEdge | null = edgePrefMap.get(modId) ?? null;
       for (const p of activePartsInMod) {
         const w = Math.max(0.4, (p.bounds.maxXNm - p.bounds.minXNm) / 1e6);
         const h = Math.max(0.4, (p.bounds.maxYNm - p.bounds.minYNm) / 1e6);
         const px = p.xNm / 1e6;
         const py = p.yNm / 1e6;
-        sumX += px;
-        sumY += py;
+        const boardPolyFb = scene.boardPolygon && scene.boardPolygon.length >= 3 ? scene.boardPolygon : undefined;
+        const boardHolesFb = scene.boardHoles ?? [];
+        const ptInBoardFb = (xNm: number, yNm: number) => {
+          if (boardPolyFb) {
+            const pt = { xNm: Math.round(xNm), yNm: Math.round(yNm) };
+            return (
+              pointInOrOnPolygonNm(pt, boardPolyFb) &&
+              !boardHolesFb.some((hh) => hh.length >= 3 && pointStrictlyInsidePolygonNm(pt, hh))
+            );
+          }
+          return (
+            xNm >= scene.board.minXNm &&
+            xNm <= scene.board.maxXNm &&
+            yNm >= scene.board.minYNm &&
+            yNm <= scene.board.maxYNm
+          );
+        };
+        const ovMinX = Math.max(scene.board.minXNm, p.bounds.minXNm);
+        const ovMaxX = Math.min(scene.board.maxXNm, p.bounds.maxXNm);
+        const ovMinY = Math.max(scene.board.minYNm, p.bounds.minYNm);
+        const ovMaxY = Math.min(scene.board.maxYNm, p.bounds.maxYNm);
+        const insideBoard =
+          ptInBoardFb(p.xNm, p.yNm) ||
+          p.pins.some((pin) => ptInBoardFb(pin.xNm, pin.yNm)) ||
+          (ovMaxX - ovMinX >= 500_000 &&
+            ovMaxY - ovMinY >= 500_000 &&
+            ptInBoardFb(0.5 * (ovMinX + ovMaxX), 0.5 * (ovMinY + ovMaxY)));
+        const clampedPx = Math.max(boardOutline.minXMm, Math.min(boardOutline.maxXMm, px));
+        const clampedPy = Math.max(boardOutline.minYMm, Math.min(boardOutline.maxYMm, py));
+        sumX += insideBoard ? clampedPx : 0.5 * (boardOutline.minXMm + boardOutline.maxXMm);
+        sumY += insideBoard ? clampedPy : 0.5 * (boardOutline.minYMm + boardOutline.maxYMm);
         sumArea += w * h;
         maxW = Math.max(maxW, w);
         maxH = Math.max(maxH, h);
-        minX = Math.min(minX, p.bounds.minXNm / 1e6);
-        minY = Math.min(minY, p.bounds.minYNm / 1e6);
-        maxX = Math.max(maxX, p.bounds.maxXNm / 1e6);
-        maxY = Math.max(maxY, p.bounds.maxYNm / 1e6);
+        if (insideBoard) {
+          minX = Math.min(minX, Math.max(boardOutline.minXMm, p.bounds.minXNm / 1e6));
+          minY = Math.min(minY, Math.max(boardOutline.minYMm, p.bounds.minYNm / 1e6));
+          maxX = Math.max(maxX, Math.min(boardOutline.maxXMm, p.bounds.maxXNm / 1e6));
+          maxY = Math.max(maxY, Math.min(boardOutline.maxYMm, p.bounds.maxYNm / 1e6));
+        }
+        if (!prefEdge) {
+          prefEdge = edgePrefMap.get(p.ref) ?? edgePrefMap.get(normalizeRef(p.ref)) ?? null;
+        }
 
+        const pMin = Math.min(w, h);
+        const pMax = Math.max(w, h);
         const prevReq = minPartDimsByModule.get(modId);
+        let reqMinW = prevReq?.requiredMinW ?? 0;
+        let reqMinH = prevReq?.requiredMinH ?? 0;
+        if (pMax > availH + 1e-3 && pMax <= availW + 1e-3) reqMinW = Math.max(reqMinW, pMax + 0.5);
+        else if (pMax > availW + 1e-3 && pMax <= availH + 1e-3) reqMinH = Math.max(reqMinH, pMax + 0.5);
         minPartDimsByModule.set(modId, {
-          minDim: Math.max(prevReq?.minDim ?? 0, Math.min(w, h)),
-          maxDim: Math.max(prevReq?.maxDim ?? 0, Math.max(w, h)),
+          minDim: Math.max(prevReq?.minDim ?? 0, pMin),
+          maxDim: Math.max(prevReq?.maxDim ?? 0, pMax),
+          ...(reqMinW > 0 ? { requiredMinW: reqMinW } : {}),
+          ...(reqMinH > 0 ? { requiredMinH: reqMinH } : {}),
         });
-        if (p.fixed || extraLocked.has(normalizeRef(p.ref))) {
+        if (insideBoard && (p.fixed || extraLocked.has(normalizeRef(p.ref)))) {
           const fl = fixedPointsByModule.get(modId) ?? [];
-          fl.push({ ref: p.ref, xMm: round3(px), yMm: round3(py) });
+          fl.push({ ref: p.ref, xMm: round3(clampedPx), yMm: round3(clampedPy) });
           fixedPointsByModule.set(modId, fl);
         }
       }
 
+      const reqDims = minPartDimsByModule.get(modId) ?? { minDim: 1, maxDim: 1 };
       const cx = sumX / activePartsInMod.length;
       const cy = sumY / activePartsInMod.length;
-      const spanW = Math.max(maxW + 1.0, maxX - minX + 1.5);
-      const spanH = Math.max(maxH + 1.0, maxY - minY + 1.5);
+      const spanW = Number.isFinite(minX) ? Math.max(maxW + 1.0, maxX - minX + 1.5) : maxW + 1.5;
+      const spanH = Number.isFinite(minY) ? Math.max(maxH + 1.0, maxY - minY + 1.5) : maxH + 1.5;
       const targetArea = Math.max(4.0, sumArea * density);
-      const ratio = Math.max(0.45, Math.min(2.2, spanW / Math.max(0.5, spanH)));
-      const boxW = Math.max(spanW, Math.sqrt(targetArea * ratio));
-      const boxH = Math.max(spanH, Math.sqrt(targetArea / ratio));
+      const maxRatio = Math.max(2.2, (reqDims.maxDim + 2.0) / Math.max(2.0, reqDims.minDim + 2.0));
+      const ratio = Math.max(1 / maxRatio, Math.min(maxRatio, spanW / Math.max(0.5, spanH)));
+      const boxW = Math.max(reqDims.requiredMinW ?? 0, spanW, Math.sqrt(targetArea * ratio));
+      const boxH = Math.max(reqDims.requiredMinH ?? 0, spanH, Math.sqrt(targetArea / ratio));
       rawFallbackDrafts.push({
         moduleId: modId,
         label: g.label,
@@ -1628,20 +1936,62 @@ export async function buildMacroFloorplanDraft(
         estimatedAreaMm2: round3(sumArea),
         allocatedAreaMm2: round3(boxW * boxH),
       });
+      fallbackSpecs.push({
+        moduleId: modId,
+        label: g.label,
+        refs: g.refs.slice(),
+        targetCx: cx,
+        targetCy: cy,
+        footprintAreaMm2: sumArea,
+        desiredAreaMm2: targetArea,
+        minPartDimMm: reqDims.minDim,
+        maxPartDimMm: reqDims.maxDim,
+        requiredMinWMm: Math.max(reqDims.requiredMinW ?? reqDims.minDim, 1.0),
+        requiredMinHMm: Math.max(reqDims.requiredMinH ?? reqDims.minDim, 1.0),
+        preferredEdge: prefEdge,
+        fixedPoints: fixedPointsByModule.get(modId) ?? [],
+      });
     }
 
-    draftModules = legalizeMacroModuleBoxes(rawFallbackDrafts, boardOutline, {
-      edgeMarginMm: margin,
-      minModuleGapMm: minGap,
-      fixedPointsByModule,
-      minPartDimsByModule,
-    });
+    const usableFallback: RegionBoxMm = {
+      minXMm: boardOutline.minXMm + margin,
+      minYMm: boardOutline.minYMm + margin,
+      maxXMm: boardOutline.maxXMm - margin,
+      maxYMm: boardOutline.maxYMm - margin,
+    };
+    const guilFallback =
+      fixedPointsByModule.size === 0 && fallbackSpecs.length >= 1
+        ? buildGuillotinePartition(fallbackSpecs, usableFallback, minGap, 'auto')
+        : null;
+    const guilOk =
+      guilFallback &&
+      verifyMacroModuleBoxesFeasibility(guilFallback, boardOutline, {
+        edgeMarginMm: margin,
+        minModuleGapMm: minGap,
+        fixedPointsByModule,
+        minPartDimsByModule,
+        boardPolygon: scene.boardPolygon,
+        boardHoles: scene.boardHoles,
+        boardOutlineKind: scene.boardOutlineKind,
+      }).feasible;
+
+    draftModules = guilOk
+      ? guilFallback!
+      : legalizeMacroModuleBoxes(rawFallbackDrafts, boardOutline, {
+          edgeMarginMm: margin,
+          minModuleGapMm: minGap,
+          fixedPointsByModule,
+          minPartDimsByModule,
+        });
 
     const fallbackCheck = verifyMacroModuleBoxesFeasibility(draftModules, boardOutline, {
       edgeMarginMm: margin,
       minModuleGapMm: minGap,
       fixedPointsByModule,
       minPartDimsByModule,
+      boardPolygon: scene.boardPolygon,
+      boardHoles: scene.boardHoles,
+      boardOutlineKind: scene.boardOutlineKind,
     });
     if (!fallbackCheck.feasible) {
       feasible = false;
@@ -1679,7 +2029,7 @@ export async function buildMacroFloorplanDraft(
     }
   }
   if (brief?.modules?.length) {
-    for (const bm of briefToReconcileModules(brief)) {
+    for (const bm of buildBriefModulesFromPcbBrief(brief)) {
       for (const r of [...bm.refs, ...(bm.dnpRefs ?? [])]) {
         const nr = normalizeRef(r);
         if (dnpSet.has(nr)) addExtraDnp(bm.moduleId, partByNormRef.get(nr)?.ref ?? r, nr);
@@ -1725,7 +2075,7 @@ export async function buildMacroFloorplanDraft(
     const isolationDomain = override?.isolationDomain ?? briefMod?.isolation_note;
     const rfKeepout =
       override?.rfKeepout ??
-      (archetype === 'hybrid_bank' || /(rf|bpf|lpf|ant)/i.test(`${m.moduleId} ${m.label}`)
+      (/(rf|bpf|lpf|ant|lna|mixer|vco|balun)/i.test(`${m.moduleId} ${m.label} ${briefMod?.isolation_note ?? ''}`)
         ? true
         : undefined);
 
@@ -1766,7 +2116,7 @@ export async function buildMacroFloorplanDraft(
 
   const hasValidBrief = Boolean(brief && brief.modules.length > 0);
   const briefReconcile = hasValidBrief
-    ? reconcileBriefVsPcb(briefToReconcileModules(brief!), pcbParts, pcbNets, opts.reconcileOptions)
+    ? reconcileBriefVsPcb(buildBriefModulesFromPcbBrief(brief!), pcbParts, pcbNets, opts.reconcileOptions)
     : null;
 
   const baselineStatus: FloorplanBaselineVerificationStatus = !hasValidBrief
@@ -1782,8 +2132,203 @@ export async function buildMacroFloorplanDraft(
     partitionReport.valid &&
     Boolean(briefReconcile?.readyForFloorplan);
 
+  // Synthesize a ready-to-use `pcb-floorplan/v1` contract + preview quality + ASCII visualization
+  let suggestedFloorplan: PcbFloorplan | null = null;
+  let floorplanQuality: FloorplanPreviewResult | null = null;
+  let asciiMap: string | undefined;
+
+  if (workOrders.length > 0) {
+    const predByNormRef = new Map(
+      (macroAdvice?.componentPredictions ?? []).map((p) => [normalizeRef(p.ref), p]),
+    );
+    const clampSafeRange = (val: number, lo: number, hi: number) =>
+      lo <= hi ? Math.max(lo, Math.min(hi, val)) : 0.5 * (lo + hi);
+    const boardSafeMinX = boardOutline.minXMm + 0.55;
+    const boardSafeMaxX = boardOutline.maxXMm - 0.55;
+    const boardSafeMinY = boardOutline.minYMm + 0.55;
+    const boardSafeMaxY = boardOutline.maxYMm - 0.55;
+    const zones: PcbFloorplan['zones'] = workOrders.map((wo) => {
+      const zx = round2(Math.max(boardOutline.minXMm, wo.regionBox.minXMm));
+      const zy = round2(Math.max(boardOutline.minYMm, wo.regionBox.minYMm));
+      const zMaxX = round2(Math.min(boardOutline.maxXMm, wo.regionBox.maxXMm));
+      const zMaxY = round2(Math.min(boardOutline.maxYMm, wo.regionBox.maxYMm));
+      return {
+        module_id: wo.moduleId,
+        label: wo.name || wo.moduleId,
+        x_mm: zx,
+        y_mm: zy,
+        width_mm: round2(Math.max(0.5, zMaxX - zx)),
+        height_mm: round2(Math.max(0.5, zMaxY - zy)),
+        layer: 'top',
+        ...(wo.isolationDomain ? { keepout_note: wo.isolationDomain } : {}),
+      };
+    });
+
+    const anchors: PcbFloorplan['anchors'] = [];
+    const seenAnchor = new Set<string>();
+    const minAnchorSepMm = 3.1;
+    const scenePolySyn =
+      scene.boardPolygon && scene.boardPolygon.length >= 3 && scene.boardOutlineKind !== 'rect'
+        ? scene.boardPolygon
+        : undefined;
+    const sceneHolesSyn = scene.boardHoles ?? [];
+    for (const wo of workOrders) {
+      const rb = wo.regionBox;
+      const candRefs = wo.refs
+        .filter((r) => {
+          const nr = normalizeRef(r);
+          const p = partByNormRef.get(nr);
+          return (
+            /^(?:U|IC|J|P|CN|CON|USB|SWD|Y|X|T|K)\d+/.test(nr) ||
+            isRfSwitchIcPart(r, p) ||
+            (p !== undefined && uniquePinCountPart(p) >= 4)
+          );
+        })
+        .slice(0, 6);
+      const chosen = candRefs.length > 0 ? candRefs : wo.refs.slice(0, 2);
+      const loX = Math.max(boardSafeMinX, rb.minXMm + 0.5);
+      const hiX = Math.min(boardSafeMaxX, rb.maxXMm - 0.5);
+      const loY = Math.max(boardSafeMinY, rb.minYMm + 0.5);
+      const hiY = Math.min(boardSafeMaxY, rb.maxYMm - 0.5);
+      let placedForModule = 0;
+
+      for (let idx = 0; idx < chosen.length; idx++) {
+        const ref = chosen[idx];
+        const nr = normalizeRef(ref);
+        if (seenAnchor.has(nr)) continue;
+        seenAnchor.add(nr);
+        const pred = predByNormRef.get(nr);
+        const layer: 'top' | 'bottom' = pred?.isBottom ? 'bottom' : 'top';
+        const baseX = clampSafeRange(pred ? pred.xMm : 0.5 * (rb.minXMm + rb.maxXMm), loX, hiX);
+        const baseY = clampSafeRange(pred ? pred.yMm : 0.5 * (rb.minYMm + rb.maxYMm), loY, hiY);
+
+        const isSpotValid = (cx: number, cy: number): boolean => {
+          if (anchors.some((a) => a.layer === layer && Math.hypot(a.x_mm - cx, a.y_mm - cy) < minAnchorSepMm)) {
+            return false;
+          }
+          if (scenePolySyn) {
+            return boxInsideBoardPolygonNm(
+              {
+                minXNm: Math.round((cx - 0.25) * 1e6),
+                minYNm: Math.round((cy - 0.25) * 1e6),
+                maxXNm: Math.round((cx + 0.25) * 1e6),
+                maxYNm: Math.round((cy + 0.25) * 1e6),
+              },
+              scenePolySyn,
+              sceneHolesSyn,
+              250_000,
+            );
+          }
+          return true;
+        };
+
+        let ax = round2(baseX);
+        let ay = round2(baseY);
+        let foundSpot = isSpotValid(ax, ay);
+        // Spiral outward from immutable (baseX, baseY) at radii 3.4, 6.2, 9.5 mm
+        const radii = [3.4, 6.2, 9.5];
+        for (const radius of radii) {
+          if (foundSpot) break;
+          for (let step = 0; step < 12; step++) {
+            const angle = (step * Math.PI) / 6;
+            const candX = round2(clampSafeRange(baseX + Math.cos(angle) * radius, loX, hiX));
+            const candY = round2(clampSafeRange(baseY + Math.sin(angle) * radius, loY, hiY));
+            if (isSpotValid(candX, candY)) {
+              ax = candX;
+              ay = candY;
+              foundSpot = true;
+              break;
+            }
+          }
+        }
+        // Keep >= 1 anchor per module; skip extra crowded anchors in tiny zones so preview stays valid
+        if (!foundSpot && placedForModule > 0) continue;
+        placedForModule += 1;
+        anchors.push({
+          ref,
+          module_id: wo.moduleId,
+          x_mm: ax,
+          y_mm: ay,
+          rotation_deg: pred?.rotationDeg ?? 0,
+          layer,
+          fixed: false,
+          rationale: pred
+            ? `Macro+ref4_damped 预测落位 (${pred.rotationDeg}°)`
+            : '分区中心初始宏观锚点',
+        });
+      }
+    }
+
+    let topo: TopologyMatrixResult | null = null;
+    if (brief) {
+      try {
+        topo = computeTopologyMatrix(brief, scene);
+      } catch {
+        topo = null;
+      }
+    }
+    const powerTree: PcbFloorplan['power_tree'] = [];
+    for (const pt of topo?.power_tree ?? []) {
+      const rawFrom = pt.source_candidates[0]?.split('.')[0]?.trim();
+      const fromRef = rawFrom || anchors[0]?.ref || 'J1';
+      const toRefs = Array.from(
+        new Set(
+          (brief?.nets ?? [])
+            .filter((n) => n.name.toUpperCase() === pt.rail.toUpperCase())
+            .flatMap((n) => (Array.isArray(n.sink_pins) ? n.sink_pins : []).map((sp) => sp.split('.')[0]))
+            .filter((r) => r && normalizeRef(r) !== normalizeRef(fromRef)),
+        ),
+      );
+      if (toRefs.length > 0) {
+        powerTree.push({ rail: pt.rail, from_ref: fromRef, to_refs: toRefs });
+      }
+    }
+    const interModuleFlows: PcbFloorplan['inter_module_flows'] = (topo?.coupling_edges ?? [])
+      .slice(0, 12)
+      .map((e) => ({
+        from_module: e.from_module,
+        to_module: e.to_module,
+        nets: e.nets.slice(0, 24),
+        signal_class: e.signal_classes[0] ?? 'misc',
+      }));
+
+    try {
+      const candidateFp = PcbFloorplanSchema.parse({
+        schema_version: 'pcb-floorplan/v1',
+        board_outline_mm: {
+          width: round2(boardOutline.maxXMm - boardOutline.minXMm),
+          height: round2(boardOutline.maxYMm - boardOutline.minYMm),
+          min_x: round2(boardOutline.minXMm),
+          min_y: round2(boardOutline.minYMm),
+          max_x: round2(boardOutline.maxXMm),
+          max_y: round2(boardOutline.maxYMm),
+        },
+        power_tree: powerTree,
+        zones,
+        anchors,
+        inter_module_flows: interModuleFlows,
+        notes: macroAdvice
+          ? `由 Macro (BoardFlow-HG v2.1${macroAdvice.usedSchematicPriors ? ' + SCH先验' : ''} + ref4_damped, 策略=${macroAdvice.metrics?.strategy ?? 'auto'}) 自动合成`
+          : '由几何回退分箱自动合成',
+      });
+      suggestedFloorplan = candidateFp;
+      floorplanQuality = previewFloorplanPlacement(candidateFp, brief, scene);
+    } catch {
+      suggestedFloorplan = null;
+      floorplanQuality = null;
+    }
+
+    asciiMap = renderAsciiFloorplanMap(
+      boardOutline,
+      workOrders.map((wo) => ({ moduleId: wo.moduleId, regionBox: wo.regionBox })),
+      anchors.map((a) => ({ ref: a.ref, xMm: a.x_mm, yMm: a.y_mm })),
+      scene.boardOutlineKind ?? 'rect',
+    );
+  }
+
   return {
     usedMacroNeural: Boolean(macroAdvice),
+    usedSchematicPriors: Boolean(macroAdvice?.usedSchematicPriors),
     advisorStatus: advisorRes.status,
     ...(advisorRes.ok ? {} : { advisorReason: advisorRes.reason }),
     feasible,
@@ -1794,6 +2339,10 @@ export async function buildMacroFloorplanDraft(
     workOrders,
     partitionReport,
     briefReconcile,
+    ...(suggestedFloorplan ? { suggestedFloorplan } : {}),
+    ...(floorplanQuality ? { floorplanQuality } : {}),
+    ...(asciiMap ? { asciiMap } : {}),
+    ...(macroAdvice?.warnings?.length ? { warnings: macroAdvice.warnings } : {}),
   };
 }
 

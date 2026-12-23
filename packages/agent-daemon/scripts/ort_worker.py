@@ -278,9 +278,33 @@ def write_frame(stream, header: Dict[str, Any], payload: bytes = b"") -> None:
     stream.flush()
 
 
+def _detach_ipc_stdout():
+    """Detach binary IPC stdout from OS fd 1 and redirect fd 1 + sys.stdout to stderr.
+
+    ONNX Runtime's Python/C++ EP fallback logs (e.g. `***** EP Error *****` on CUDA fallback)
+    write directly to stdout/fd 1, which otherwise corrupts the length-prefixed binary IPC stream.
+    """
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        ipc_fd = os.dup(1)
+        os.dup2(2, 1)
+        if sys.platform == "win32":
+            import msvcrt  # local import for POSIX portability
+
+            msvcrt.setmode(ipc_fd, os.O_BINARY)
+        ipc_stream = os.fdopen(ipc_fd, "wb", buffering=0)
+        sys.stdout = sys.stderr
+        return ipc_stream
+    except Exception:
+        return sys.stdout.buffer
+
+
 def main() -> int:
     stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
+    stdout = _detach_ipc_stdout()
     sessions = SessionCache()
     preload_gpu_runtime_dlls()
 

@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { resolvePiHomeDir } from './toolsConfig.js';
+import { resolveMemoryDir, resolvePiHomeDir } from './toolsConfig.js';
 
 export const DISTILLED_PACK_VECTORS_TABLE = 'distilled_pack_vectors';
 
@@ -79,7 +79,7 @@ export class DistilledPackVectorStore implements DistilledPackVectorStoreLike {
   static open(memoryDir?: string): DistilledPackVectorStore | null {
     let db: DatabaseSync | null = null;
     try {
-      const dir = memoryDir ?? path.join(resolvePiHomeDir(), 'memory');
+      const dir = memoryDir ?? resolveMemoryDir();
       fs.mkdirSync(dir, { recursive: true });
       const dbPath = path.join(dir, 'parts-vectors.db');
       db = new DatabaseSync(dbPath);

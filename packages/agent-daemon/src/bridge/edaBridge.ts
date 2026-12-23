@@ -402,11 +402,15 @@ export class EdaBridge {
       return Promise.reject(new Error('EasyEDA Pro 扩展桥接未连接'));
     }
     const id = `rpc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let trimmedEnd = args.length;
+    while (trimmedEnd > 0 && args[trimmedEnd - 1] === undefined) {
+      trimmedEnd -= 1;
+    }
     const req: EdaRpcRequestMsg = {
       type: 'eda_rpc_request',
       id,
       methodPath,
-      args,
+      args: trimmedEnd === args.length ? args : args.slice(0, trimmedEnd),
       timeoutMs,
     };
 

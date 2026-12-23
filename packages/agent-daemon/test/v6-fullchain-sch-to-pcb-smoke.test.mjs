@@ -1793,7 +1793,8 @@ test('L1 Full-Chain SCH-to-PCB End-to-End Smoke Test (S1->S2->S4->P1->P2[2A+2B]-
     assert.equal(bpfPrev.data.gate?.dispatchEpoch, bpfEpoch);
     let bpfAppliedMoves = 0;
     if (bpfPrev.data.ticket) {
-      const bpfConf = await requestJson(
+      // Block-First security invariant: pcb_layout MUST NOT autonomously confirm live-PCB writes!
+      const bpfAgentDenied = await requestJson(
         'POST',
         '/api/eda/pcb/layout',
         {
@@ -1803,6 +1804,23 @@ test('L1 Full-Chain SCH-to-PCB End-to-End Smoke Test (S1->S2->S4->P1->P2[2A+2B]-
           boardRevision,
         },
         { 'x-pinion-pcb': '1', ...layoutBpfAgent.buildIdentityHeaders() },
+      );
+      assert.equal(bpfAgentDenied.status, 403, `pcb_layout MUST be blocked from autonomous live confirm`);
+      // Human confirmation via Pinion UI control-plane secret succeeds cleanly
+      const bpfConf = await requestJson(
+        'POST',
+        '/api/eda/pcb/layout',
+        {
+          action: 'confirm',
+          ticket: bpfPrev.data.ticket,
+          identity: boardIdentity,
+          boardRevision,
+        },
+        {
+          'x-pinion-pcb': '1',
+          'x-eda-caller': 'human_ui',
+          'x-eda-control-secret': daemon.controlSecret,
+        },
       );
       assert.equal(bpfConf.status, 200, `2B apply.iife.js confirm failed: ${JSON.stringify(bpfConf.data)}`);
       assert.equal(bpfConf.data.ok, true);

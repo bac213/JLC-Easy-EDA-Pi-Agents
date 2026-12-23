@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CircuitYaml } from '@eda-pi/protocol';
 import type { PartSearchResult } from './partsService.js';
-import {
+import { resolveMemoryDir,
   clearToolsConfigCache,
   readToolsConfig,
   resolveEmbeddingBaseUrl,
@@ -2706,7 +2706,7 @@ export function createPartsMemoryService(
 }
 let singleton: { key: string; service: PartsMemoryService } | null = null;
 export function getPartsMemoryService(): PartsMemoryService {
-  const memoryDir = path.join(resolvePiHomeDir(), 'memory');
+  const memoryDir = resolveMemoryDir();
   if (!singleton || singleton.key !== memoryDir) {
     try {
       singleton?.service.close();

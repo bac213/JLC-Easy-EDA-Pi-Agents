@@ -1361,6 +1361,8 @@ export interface GnnPlacementPrior {
   orient: PlacementOrientLabel;
   chain_rank: number; // 0.0 innermost near IC pin -> 1.0 outermost
   same_layer_prob: number;
+  /** Raw 6-dim Head-4 ONNX prior outputs `[log1p(dist), orient_logits(3), chain_logit, same_layer_logit]` for Micro. */
+  raw_prior?: number[];
 }
 
 export interface GnnPassivePrediction {
@@ -1369,6 +1371,8 @@ export interface GnnPassivePrediction {
   confidence: number;
   source: 'gnn' | 'rule_override';
   gnn_role?: SubcircuitRole;
+  /** Full 10-class softmax role probability vector from Sense GNN (`ROLE_CLASSES` order) for Micro `cond_feats[50..59]`. */
+  role_probs?: number[];
   top_owner?: { ic: string; pin: string; net: string; prob: number };
   placement_prior?: GnnPlacementPrior;
 }
@@ -1513,6 +1517,9 @@ export async function analyzeAnchorSubcircuitGnn(
           orient: ORIENT_LABELS[rawPrior.orientIdx] ?? 'tangential',
           chain_rank: Math.round(rawPrior.chainRankNorm * 1000) / 1000,
           same_layer_prob: Math.round(rawPrior.sameLayerProb * 1000) / 1000,
+          ...(Array.isArray(rawPrior.raw) && rawPrior.raw.length >= 6
+            ? { raw_prior: rawPrior.raw.slice(0, 6).map((v) => (Number.isFinite(v) ? v : 0)) }
+            : {}),
         }
       : undefined;
 
@@ -1524,6 +1531,9 @@ export async function analyzeAnchorSubcircuitGnn(
         confidence: override ? 0.98 : gnnConf,
         source: override ? 'rule_override' : 'gnn',
         ...(override && override !== gnnRole ? { gnn_role: gnnRole } : {}),
+        ...(Array.isArray(rawRole?.probs) && rawRole!.probs.length === ROLE_CLASSES.length
+          ? { role_probs: rawRole!.probs.map((v) => (Number.isFinite(v) ? v : 0)) }
+          : {}),
         ...(owners[0] ? { top_owner: owners[0] } : {}),
         ...(placementPrior ? { placement_prior: placementPrior } : {}),
       });

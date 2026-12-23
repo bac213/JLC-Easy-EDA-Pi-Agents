@@ -25,7 +25,7 @@ import {
   type DistilledPackVectorEntry,
   type DistilledPackVectorStoreLike,
 } from './partsVectorStore.js';
-import {
+import { resolveMemoryDir,
   readToolsConfig,
   resolvePiHomeDir,
   type MemoryEmbeddingProvider,
@@ -410,7 +410,7 @@ function resolveVectorStore(opts: DistilledHybridSearchOptions): DistilledPackVe
   try {
     const dir = opts.vectorMemoryDir
       ? path.resolve(opts.vectorMemoryDir)
-      : path.join(resolvePiHomeDir(), 'memory');
+      : resolveMemoryDir();
     if (persistentStoreCache.has(dir)) return persistentStoreCache.get(dir) ?? null;
     const store = openDistilledPackVectorStore(dir);
     persistentStoreCache.set(dir, store);
@@ -1465,6 +1465,140 @@ export function formatCompactRagContext(
     total += block.length + 1;
   }
   return lines.join('\n');
+}
+
+export type DistilledBrowseCollection = 'submodules' | 'schemes';
+
+export interface DistilledBrowseOptions {
+  collection?: DistilledBrowseCollection;
+  query?: string;
+  domain?: string;
+  l2Category?: string;
+  limit?: number;
+  offset?: number;
+  /** When set, return the single full record (no list). */
+  id?: string;
+  packPath?: string;
+}
+
+export interface DistilledBrowseItem {
+  id: string;
+  title: string;
+  domain: string;
+  family: string;
+  l2_category: string;
+  fine_topology: string;
+  composite: number;
+  pcb_grade: number;
+  sch_grade: number;
+  anchor_ic_value: string | null;
+  summary_zh: string;
+  tags: string[];
+}
+
+export interface DistilledBrowseResult {
+  available: boolean;
+  collection: DistilledBrowseCollection;
+  packVersion: string | null;
+  generatedAt: string | null;
+  /** 当前筛选后的总数（分页前）。 */
+  total: number;
+  /** 整个集合的总数。 */
+  collectionTotal: number;
+  offset: number;
+  limit: number;
+  facets: { domains: Record<string, number>; l2: Record<string, number> };
+  items: DistilledBrowseItem[];
+  /** Only for `id` lookups — the full distilled record. */
+  record?: DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord | null;
+}
+
+/**
+ * 只读浏览蒸馏包（供 UI 面板列表 / 详情使用）。
+ * - 无 query：按 composite 降序分页；有 query：沿用词法检索（searchDesignSchemes / searchPairedSubmodules）排序。
+ * - 绝不向外暴露本地绝对路径；缺包时返回 available=false 的空结果而不是抛错。
+ */
+export function browseDistilledPack(opts: DistilledBrowseOptions = {}): DistilledBrowseResult {
+  const collection: DistilledBrowseCollection = opts.collection === 'schemes' ? 'schemes' : 'submodules';
+  const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50) || 50));
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0) || 0);
+  const pack = loadPack(opts.packPath);
+  const empty: DistilledBrowseResult = {
+    available: false,
+    collection,
+    packVersion: null,
+    generatedAt: null,
+    total: 0,
+    collectionTotal: 0,
+    offset,
+    limit,
+    facets: { domains: {}, l2: {} },
+    items: [],
+  };
+  if (!pack.available) return empty;
+  const index = (collection === 'schemes' ? pack.schemes : pack.submodules) as CollectionIndex<
+    DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord
+  >;
+  const toItem = (rec: DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord): DistilledBrowseItem => ({
+    id: rec.id,
+    title: rec.title,
+    domain: rec.domain,
+    family: rec.family,
+    l2_category: rec.l2_category,
+    fine_topology: rec.fine_topology,
+    composite: Number(rec.scores?.composite ?? 0),
+    pcb_grade: Number(rec.scores?.pcb ?? 0),
+    sch_grade: Number(rec.scores?.sch ?? 0),
+    anchor_ic_value: rec.anchor_ic?.value ?? null,
+    summary_zh: rec.summary_zh ?? '',
+    tags: Array.isArray(rec.tags) ? rec.tags.slice(0, 12) : [],
+  });
+  const base: DistilledBrowseResult = {
+    ...empty,
+    available: true,
+    packVersion: pack.meta?.schema_version ?? null,
+    generatedAt: pack.meta?.generated_at ?? null,
+    collectionTotal: index.docs.length,
+  };
+  const wantedId = opts.id?.trim();
+  if (wantedId) {
+    const doc = index.docById.get(wantedId);
+    return { ...base, total: doc ? 1 : 0, items: doc ? [toItem(doc.record)] : [], record: doc?.record ?? null };
+  }
+
+  const domainFilter = opts.domain?.trim() || '';
+  const l2Filter = opts.l2Category?.trim() || '';
+  const query = opts.query?.trim() || '';
+  let records: Array<DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord>;
+  if (query) {
+    const ids: string[] =
+      collection === 'schemes'
+        ? searchDesignSchemes(query, { limit: 400, packPath: opts.packPath }).hits.map((h) => h.id)
+        : searchPairedSubmodules(query, { limit: 400, packPath: opts.packPath }).hits.map((h) => h.id);
+    records = ids
+      .map((id) => index.docById.get(id)?.record)
+      .filter((r): r is DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord => Boolean(r));
+  } else {
+    records = index.docs
+      .map((d) => d.record)
+      .sort((a, b) => Number(b.scores?.composite ?? 0) - Number(a.scores?.composite ?? 0));
+  }
+  // Facets are computed on the query-matched set BEFORE domain/l2 narrowing so pills keep their counts.
+  const domains: Record<string, number> = {};
+  const l2: Record<string, number> = {};
+  for (const r of records) {
+    domains[r.domain] = (domains[r.domain] ?? 0) + 1;
+    if (!domainFilter || r.domain === domainFilter) l2[r.l2_category] = (l2[r.l2_category] ?? 0) + 1;
+  }
+  const filtered = records.filter(
+    (r) => (!domainFilter || r.domain === domainFilter) && (!l2Filter || r.l2_category === l2Filter),
+  );
+  return {
+    ...base,
+    total: filtered.length,
+    facets: { domains, l2 },
+    items: filtered.slice(offset, offset + limit).map(toItem),
+  };
 }
 
 export function getDistilledRagPackMeta(packPath?: string): DistilledRagPackMeta | null {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeLayoutCollisions,
+  computeCanvasOccupancy,
   computeSheetSafeArea,
   computeSheetSafeAreaLive,
   fetchSheetFrameMeasurement,
@@ -13,12 +14,18 @@ import {
   transformLocalPoint,
 } from '../dist/tools/edaGeometry.js';
 import {
+  configureSchematicPageProperties,
+  ensureOrCreateSchematicPage,
+} from '../dist/tools/edaInspectService.js';
+import { CliMcpTransport } from '../dist/bridge/cliTransport.js';
+import {
   analyzeHorizontalPinCrowding,
   classifyPowerOrGroundNet,
   computeSuggestedPreviewStart,
   connectSchematicNets,
   editSchematicPrimitives,
   flagRotationAlongWire,
+  normalizeManualWireChains,
   placeSchematicComponents,
   portRotationAlongWire,
 } from '../dist/tools/edaSchematicWriteService.js';
@@ -233,6 +240,20 @@ function createMockBridge() {
         { pinId: 'p5', pinNumber: '5', pinName: 'VOUT', x: 40, y: 10, rotation: 0, side: 'right', length: 10 },
       ],
     },
+    'sym-2x10': {
+      uuid: 'sym-2x10',
+      bodyBBox: { minX: -20, minY: -55, maxX: 20, maxY: 55 },
+      fullBBox: { minX: -40, minY: -55, maxX: 40, maxY: 55 },
+      pins: Array.from({ length: 10 }, (_, row) => {
+        const y = 45 - row * 10;
+        const leftNum = String(row * 2 + 1);
+        const rightNum = String(row * 2 + 2);
+        return [
+          { pinId: `pl${leftNum}`, pinNumber: leftNum, pinName: leftNum, x: -40, y, rotation: 180, side: 'left', length: 20 },
+          { pinId: `pr${rightNum}`, pinNumber: rightNum, pinName: rightNum, x: 40, y, rotation: 0, side: 'right', length: 20 },
+        ];
+      }).flat(),
+    },
   };
 
   const DEVICES = {
@@ -240,6 +261,7 @@ function createMockBridge() {
     C20002: { uuid: 'dev-r', libraryUuid: 'lib-sys', symbolUuid: 'sym-2pin', name: 'MOCK_R', otherProperty: { 'Supplier Part': 'C20002' } },
     C30003: { uuid: 'dev-c', libraryUuid: 'lib-sys', symbolUuid: 'sym-2pin', name: 'MOCK_C', otherProperty: { 'Supplier Part': 'C30003' } },
     C40004: { uuid: 'dev-ldo', libraryUuid: 'lib-sys', symbolUuid: 'sym-ldo', name: 'MOCK_LDO', otherProperty: { 'Supplier Part': 'C40004' } },
+    C92266: { uuid: 'dev-2x10', libraryUuid: 'lib-sys', symbolUuid: 'sym-2x10', name: 'DS1023-2*10SF11', otherProperty: { 'Supplier Part': 'C92266' } },
   };
 
   const DEV_BY_UUID = Object.fromEntries(Object.values(DEVICES).map((d) => [d.uuid, d]));
@@ -321,12 +343,14 @@ function createMockBridge() {
         const sym = SYMBOLS[c._symbolUuid];
         return sym.pins.map((p) => {
           const w = transformLocalPoint(p.x, p.y, c.x, c.y, c.rotation, c.mirror);
+          const mirroredRot =
+            c.mirror && (p.rotation === 0 || p.rotation === 180) ? (p.rotation + 180) % 360 : p.rotation;
           return {
             pinNumber: p.pinNumber,
             pinName: p.pinName,
             x: w.x,
             y: w.y,
-            rotation: (p.rotation + c.rotation) % 360,
+            rotation: (mirroredRot + c.rotation) % 360,
           };
         });
       }
@@ -366,8 +390,20 @@ function createMockBridge() {
       }
       if (method === 'sch_PrimitiveText.create') {
         const tid = `txt${seq++}`;
-        createdTexts.push({ id: tid, x: args[0], y: args[1], text: args[2], color: args[4] });
+        createdTexts.push({ id: tid, primitiveId: tid, x: args[0], y: args[1], content: args[2], text: args[2], color: args[4] });
         return { primitiveId: tid };
+      }
+      if (method === 'sch_PrimitiveText.getAll') {
+        return createdTexts.map((t) => ({ primitiveId: t.id, x: t.x, y: t.y, content: t.content ?? t.text }));
+      }
+      if (method === 'sch_PrimitiveText.modify') {
+        const [tid, patch] = args;
+        const t = createdTexts.find((item) => item.id === tid);
+        if (!t) throw new Error('Text not found');
+        if (typeof patch?.x === 'number') t.x = patch.x;
+        if (typeof patch?.y === 'number') t.y = patch.y;
+        if (typeof patch?.content === 'string') { t.content = patch.content; t.text = patch.content; }
+        return t;
       }
       return undefined;
     },
@@ -579,23 +615,10 @@ test('eda_sch_connect auto-coalesces adjacent same-net pins and supports L-bend 
   assert.ok(res.canvas_occupancy?.next_right_origin);
 });
 
-test('eda_sch_place enforces micro-block batch limit (<=8), connect-first pacing, and dry-run collision blocking', async () => {
+test('eda_sch_place allows large batches & unblocked pacing with aesthetic reminder while keeping dry-run collision blocking', async () => {
   const bridge = createMockBridge();
 
-  // 1. >8 components in one batch -> blocked before touching canvas
-  const tooMany = await placeSchematicComponents(bridge, {
-    components: Array.from({ length: 9 }, (_, i) => ({
-      ref: `R${i + 1}`,
-      lcsc: 'C20002',
-      x: 100 + i * 80,
-      y: 600,
-    })),
-  });
-  assert.equal(tooMany.ok, false);
-  assert.equal(tooMany.blocked_by_pacing, true);
-  assert.equal(bridge.placedComps.size, 0);
-
-  // 2. Dry-run collision blocking: overlapping body & title-block invasion both blocked with ZERO canvas pollution!
+  // 1. Dry-run collision blocking: overlapping body & title-block invasion both blocked with ZERO canvas pollution!
   const overlapBatch = await placeSchematicComponents(bridge, {
     components: [
       { ref: 'U1', lcsc: 'C10001', x: 300, y: 500 },
@@ -614,6 +637,25 @@ test('eda_sch_place enforces micro-block batch limit (<=8), connect-first pacing
   assert.ok(titleBlockBatch.collisions.some((c) => c.includes('标题栏')));
   assert.equal(bridge.placedComps.size, 0);
 
+  // 2. >8 components in one batch -> ALLOWED (no blocked_by_pacing!) with non-blocking aesthetic_review_reminder
+  const bigBatchBridge = createMockBridge();
+  const largeBatch = await placeSchematicComponents(bigBatchBridge, {
+    components: Array.from({ length: 10 }, (_, i) => ({
+      ref: `R${i + 1}`,
+      lcsc: 'C20002',
+      x: 100 + (i % 5) * 140,
+      y: 620 - Math.floor(i / 5) * 160,
+    })),
+  });
+  assert.equal(largeBatch.ok, true, `>8 components MUST succeed without pacing block: ${JSON.stringify(largeBatch)}`);
+  assert.equal(largeBatch.placed_count, 10);
+  assert.equal(largeBatch.blocked_by_pacing, undefined);
+  assert.ok(
+    typeof largeBatch.aesthetic_review_reminder === 'string' &&
+      largeBatch.aesthetic_review_reminder.includes('复核'),
+    'large batch should return a soft aesthetic review reminder',
+  );
+
   // 3. Place clean micro-block 1 (4 components) -> succeeds and returns canvas_occupancy
   const block1 = await placeSchematicComponents(bridge, {
     components: [
@@ -627,32 +669,22 @@ test('eda_sch_place enforces micro-block batch limit (<=8), connect-first pacing
   assert.equal(block1.placed_count, 4);
   assert.ok(block1.canvas_occupancy?.next_right_origin);
 
-  // 4. Attempting to dump block 2 (3 components) BEFORE wiring block 1 (wires===0) -> blocked!
-  const block2Premature = await placeSchematicComponents(bridge, {
+  // 4. Placing block 2 (3 components) BEFORE wiring block 1 (wires===0) -> ALLOWED with soft aesthetic reminder!
+  const block2Unwired = await placeSchematicComponents(bridge, {
     components: [
       { ref: 'U2', lcsc: 'C10001', x: 700, y: 500 },
       { ref: 'C2', lcsc: 'C30003', x: 840, y: 500 },
       { ref: 'C3', lcsc: 'C30003', x: 920, y: 500 },
     ],
   });
-  assert.equal(block2Premature.ok, false);
-  assert.equal(block2Premature.blocked_by_pacing, true);
-  assert.equal(bridge.placedComps.size, 4);
-
-  // 5. After connecting block 1, placing block 2 at generous whitespace succeeds!
-  await connectSchematicNets(bridge, {
-    wires: [{ from: 'R1.2', to: 'U1.1' }],
-    flags: [{ pins: ['U1.3', 'U1.4'], net: 'GND' }],
-  });
-  const block2Ok = await placeSchematicComponents(bridge, {
-    components: [
-      { ref: 'U2', lcsc: 'C10001', x: 700, y: 500 },
-      { ref: 'C2', lcsc: 'C30003', x: 840, y: 500 },
-      { ref: 'C3', lcsc: 'C30003', x: 920, y: 500 },
-    ],
-  });
-  assert.equal(block2Ok.ok, true);
-  assert.equal(block2Ok.placed_count, 3);
+  assert.equal(block2Unwired.ok, true);
+  assert.equal(block2Unwired.placed_count, 3);
+  assert.equal(block2Unwired.blocked_by_pacing, undefined);
+  assert.ok(
+    typeof block2Unwired.aesthetic_review_reminder === 'string' &&
+      block2Unwired.aesthetic_review_reminder.includes('美观'),
+  );
+  assert.equal(bridge.placedComps.size, 7);
 });
 
 test('eda_sch_connect coalesces adjacent pins even with varied stubs AND deduplicates repeated flags across calls', async () => {
@@ -1261,4 +1293,889 @@ test('tryTBranchFlagOffWire aligns Power flag with existing perpendicular corner
   assert.ok(vsysFlag, 'VSYS_RAW power flag should be created');
   assert.equal(vsysFlag.x, 630, `VSYS_RAW should align straight above existing vertical corner x=630 (+ cross), got x=${vsysFlag.x}`);
   assert.ok(vsysFlag.y > 680, `VSYS_RAW should sit above rail y=680, got y=${vsysFlag.y}`);
+});
+
+test('T1 regressions: mirror+align, canonical library Value preservation, flush perpendicular pin straight wire, free stub-tip flag, rail bend_y, and local VBUS_IN label', async () => {
+  // 1. mirror:true + align in same batch must NOT miscompute pin rotation into component body
+  const b1 = createMockBridge();
+  const mirrorRes = await placeSchematicComponents(b1, {
+    components: [
+      { ref: 'U1', lcsc: 'C10001', x: 240, y: 480, mirror: true },
+      { ref: 'R1', lcsc: 'C20002', rotation: 0, align: { my_pin: '1', to: 'U1.1', gap: 60 } },
+    ],
+  });
+  assert.equal(mirrorRes.ok, true, `mirror+align should not trigger false collision: ${JSON.stringify(mirrorRes)}`);
+  assert.equal(mirrorRes.placed_count, 2);
+  const r1Placed = mirrorRes.placed.find((p) => p.ref === 'R1');
+  const u1Placed = mirrorRes.placed.find((p) => p.ref === 'U1');
+  assert.ok(r1Placed.x > u1Placed.x + 50, `mirrored left-side pin U1.1 should face right so R1 lands right of U1, got R1.x=${r1Placed.x}, U1.x=${u1Placed.x}`);
+
+  // 2. Official LCSC library device with canonical Value preserves short Value unless force_value:true
+  const b2 = createMockBridge();
+  const origCallEda = b2.callEda.bind(b2);
+  const valueModifies = [];
+  b2.callEda = async (method, args, timeout) => {
+    if (method === 'lib_Device.getByLcscIds') {
+      const res = await origCallEda(method, args, timeout);
+      return res.map((item) =>
+        item.otherProperty?.['Supplier Part'] === 'C30003'
+          ? { ...item, otherProperty: { ...item.otherProperty, Value: '100nF' } }
+          : item,
+      );
+    }
+    if (method === 'sch_PrimitiveComponent.modify' && args?.[1]?.otherProperty?.Value) {
+      valueModifies.push(args[1].otherProperty.Value);
+    }
+    return origCallEda(method, args, timeout);
+  };
+  const valRes = await placeSchematicComponents(b2, {
+    components: [
+      { ref: 'C1', lcsc: 'C30003', x: 300, y: 500, value: '100nF 50V X7R' },
+      { ref: 'C2', lcsc: 'C30003', x: 380, y: 500, value: '470nF', force_value: true },
+    ],
+  });
+  assert.equal(valRes.ok, true);
+  assert.deepEqual(valueModifies, ['470nF'], 'C1 must keep canonical library Value without modify; C2 with force_value:true must write 470nF');
+  assert.ok(valRes.value_notices?.some((n) => n.includes('C1') && n.includes('100nF')));
+
+  // 3. Flush perpendicular passive pin (R2.2 pointing 270° DOWN at y=550, U2.1 pointing 180° LEFT at y=550):
+  // NEVER bend 90° directly off a bare pin tip with zero green lead-out wire; keep strict outward lead-out
+  // AND emit an actionable placement warning telling the agent to lift R2 +10~20 for a clean T/+ junction.
+  const b3 = createMockBridge();
+  await placeSchematicComponents(b3, {
+    components: [
+      { ref: 'U2', lcsc: 'C40004', x: 840, y: 540 }, // pin 1 on left at (800, 550, 180°)
+      { ref: 'R2', lcsc: 'C20002', rotation: 270, x: 740, y: 570 }, // pin 2 at (740, 550, 270° DOWN)
+    ],
+  });
+  const flushConn = await connectSchematicNets(b3, {
+    wires: [{ from: 'U2.1', to: 'R2.2', net: 'LDO_EN' }],
+  });
+  assert.equal(flushConn.ok, true);
+  assert.ok(
+    flushConn.style_warnings?.some((w) => w.includes('引脚同高平齐告警') && w.includes('上移 +10~20')),
+    `expected actionable 引脚同高平齐告警 warning, got ${JSON.stringify(flushConn.style_warnings)}`,
+  );
+  // First segment leaving R2.2@(740,550,270°) must leave vertically along pin axis (x=740, y<550), never straight horizontal off pin tip
+  const flushSegs = b3.createdWires.flatMap((w) => (Array.isArray(w.line[0]) ? w.line : [w.line]));
+  assert.ok(
+    flushSegs.some(
+      (s) =>
+        (s[0] === 740 && s[1] === 550 && s[2] === 740 && s[3] < 550) ||
+        (s[2] === 740 && s[3] === 550 && s[0] === 740 && s[1] < 550),
+    ),
+    `expected vertical outward lead-out from R2.2@(740,550,270°), got ${JSON.stringify(flushSegs)}`,
+  );
+
+  // 4. Free open vertical stub tip coordinate flag ("610,550", stub:0) caps UP (rot=0) without sideways 避线分支
+  const b4 = createMockBridge();
+  await placeSchematicComponents(b4, {
+    components: [{ ref: 'R3', lcsc: 'C20002', rotation: 0, x: 570, y: 530 }], // R3.2@(590,530,0°)
+  });
+  await connectSchematicNets(b4, {
+    wires: [
+      { from: 'R3.2', to: '700,530' },
+      { from: '610,530', to: '610,550' },
+    ],
+  });
+  const tipFlagRes = await connectSchematicNets(b4, {
+    flags: [{ net: 'VBUS_5V', pin: '610,550', stub: 0, type: 'VCC' }],
+  });
+  assert.equal(tipFlagRes.ok, true);
+  assert.equal(tipFlagRes.created_flags?.[0]?.x, 610);
+  assert.equal(tipFlagRes.created_flags?.[0]?.y, 550);
+  assert.equal(tipFlagRes.created_flags?.[0]?.rotation, 0, 'open upward stub tip must cap straight UP (rot=0)');
+  assert.ok(!tipFlagRes.style_corrections?.some((s) => s.includes('避线分支')));
+
+  // 5. Explicit bend_y off a pin already on an unlabeled horizontal rail wire produces ZERO 旗标碰撞警告
+  const b5 = createMockBridge();
+  await placeSchematicComponents(b5, {
+    components: [{ ref: 'R4', lcsc: 'C20002', rotation: 0, x: 570, y: 530 }], // R4.2@(590,530,0°)
+  });
+  const railBendRes = await connectSchematicNets(b5, {
+    wires: [{ from: 'R4.2', to: '760,530' }],
+    flags: [{ net: 'VBUS_5V', pin: 'R4.2', stub: 20, bend_y: 20, type: 'VCC' }],
+  });
+  assert.equal(railBendRes.ok, true);
+  assert.equal(railBendRes.created_flags?.[0]?.x, 610);
+  assert.equal(railBendRes.created_flags?.[0]?.y, 550);
+  assert.ok(
+    !railBendRes.style_warnings?.some((w) => w.includes('旗标碰撞警告')),
+    `unexpected false flag collision warning: ${JSON.stringify(railBendRes.style_warnings)}`,
+  );
+
+  // 6. Local intermediate power wire label VBUS_IN is preserved when no VBUS_IN flag exists, while VBUS_5V is still stripped
+  const b6 = createMockBridge();
+  await placeSchematicComponents(b6, {
+    components: [
+      { ref: 'R5', lcsc: 'C20002', rotation: 0, x: 300, y: 530 },
+      { ref: 'R6', lcsc: 'C20002', rotation: 0, x: 420, y: 530 },
+      { ref: 'R7', lcsc: 'C20002', rotation: 0, x: 540, y: 530 },
+    ],
+  });
+  const lblRes = await connectSchematicNets(b6, {
+    wires: [
+      { from: 'R5.2', to: 'R6.1', net: 'VBUS_IN' },
+      { from: 'R6.2', to: 'R7.1', net: 'VBUS_5V' },
+    ],
+  });
+  assert.equal(lblRes.ok, true);
+  assert.equal(b6.createdWires[0].net, 'VBUS_IN', 'local intermediate power rail VBUS_IN should keep its wire label');
+  assert.equal(b6.createdWires[1].net ?? '', '', 'global power rail VBUS_5V should still omit blue wire text label');
+});
+
+test('T2 script regression: A3 default + title block off + update_page + Width/Height detection + occupancy + ghost timeout recovery + SESSION_DEAD blacklist', async () => {
+  // 1. computeSheetSafeArea reads titleBlockData Width×Height (1655×1170) even when Size/Page Size is stale "A4",
+  // and releases bottom-right area when showTitleBlock=false or Title Block='0'
+  const a3NoTb = computeSheetSafeArea(
+    [{ componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } }],
+    {
+      showTitleBlock: false,
+      titleBlockData: {
+        'Page Size': { showTitle: false, showValue: false, value: 'A4' },
+        Size: { showTitle: false, showValue: false, value: 'A4' },
+        Width: { showTitle: null, showValue: null, value: 1655 },
+        Height: { showTitle: null, showValue: null, value: 1170 },
+        Border: { showTitle: null, showValue: null, value: '1' },
+        'Title Block': { showTitle: null, showValue: null, value: '0' },
+      },
+    },
+  );
+  assert.equal(a3NoTb.page_size, 'A3');
+  assert.equal(a3NoTb.page_size_source, 'title_block_dimensions');
+  assert.equal(a3NoTb.show_title_block, false);
+  assert.equal(a3NoTb.show_border, true);
+  assert.equal(a3NoTb.title_block_bbox, undefined, 'hidden title block must not reserve bottom-right keepout');
+  assert.equal(a3NoTb.recommended_main_area?.minY, 40, 'recommended_main_area must reclaim bottom strip when title block is off');
+  assert.deepEqual(a3NoTb.sheet_bbox, { minX: 0, minY: 0, maxX: 1655, maxY: 1170 });
+
+  // 2. Placing a single 64-pin MCU (290×330) on A3 without title block must NOT trigger suggest_new_page,
+  // whereas on A4 it must suggest enlarging sheet via update_page instead of blindly forcing create_page
+  const mcuObstacle = {
+    ref: 'U201',
+    primitiveId: 'p-mcu',
+    x: 560,
+    y: 500,
+    rotation: 0,
+    mirror: false,
+    bodyBBox: { minX: 430, minY: 340, maxX: 700, maxY: 670 },
+    fullBBox: { minX: 420, minY: 340, maxX: 710, maxY: 670 },
+    pinCount: 64,
+  };
+  const occA3 = computeCanvasOccupancy([mcuObstacle], a3NoTb);
+  assert.ok(occA3);
+  assert.equal(occA3.suggest_new_page, undefined, '1 MCU on A3 must leave ample room without suggest_new_page');
+  assert.ok(occA3.next_right_origin, 'A3 must have right corridor');
+  assert.ok(occA3.next_above_origin, 'A3 must have upper corridor');
+
+  const a4WithTb = computeSheetSafeArea(
+    [{ componentType: 'sheet', x: 0, y: 0, otherProperty: { 'Page Size': 'A4' } }],
+    { showTitleBlock: true },
+  );
+  const occA4 = computeCanvasOccupancy([mcuObstacle], a4WithTb);
+  assert.equal(occA4?.suggest_new_page, true);
+  assert.equal(occA4?.suggest_enlarge_sheet, 'A3');
+  assert.match(occA4?.tip ?? '', /update_page/);
+
+  // 3. ensureOrCreateSchematicPage auto-applies A3 + showTitleBlock=false on newly created & blank pages,
+  // and editSchematicPrimitives(action='update_page') edits page properties with TypeError fallback + readback sync
+  const pagesState = [
+    {
+      uuid: 'pg-blank',
+      name: 'P1',
+      parentSchematicUuid: 'sch-1',
+      showTitleBlock: true,
+      titleBlockData: {
+        Size: { showTitle: null, showValue: null, value: 'A4' },
+        'Page Size': { showTitle: false, showValue: false, value: 'A4' },
+        Width: { showTitle: null, showValue: null, value: 1170 },
+        Height: { showTitle: null, showValue: null, value: 825 },
+        Border: { showTitle: null, showValue: null, value: '1' },
+        'Title Block': { showTitle: null, showValue: null, value: '1' },
+      },
+    },
+  ];
+  let activeUuid = 'pg-blank';
+  let rejectCombinedSizeWH = true;
+  const titleBlockCalls = [];
+
+  const pageBridge = {
+    async callEda(method, args = []) {
+      const active = pagesState.find((p) => p.uuid === activeUuid) ?? pagesState[0];
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return pagesState.map((p) => structuredClone(p));
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return structuredClone(active);
+      if (method === 'dmt_Schematic.getSchematicPageInfo') {
+        const hit = pagesState.find((p) => p.uuid === args[0]);
+        return hit ? structuredClone(hit) : undefined;
+      }
+      if (method === 'dmt_EditorControl.openDocument') {
+        activeUuid = args[0];
+        return true;
+      }
+      if (method === 'dmt_EditorControl.waitForDocumentReady') return true;
+      if (method === 'dmt_Project.waitForReady') return true;
+      if (method === 'dmt_Schematic.modifySchematicPageName') {
+        const hit = pagesState.find((p) => p.uuid === args[0]);
+        if (hit) hit.name = args[1];
+        return true;
+      }
+      if (method === 'dmt_Schematic.createSchematicPage') {
+        const newUuid = `pg-new-${pagesState.length + 1}`;
+        pagesState.push({
+          uuid: newUuid,
+          name: `P${pagesState.length + 1}`,
+          parentSchematicUuid: 'sch-1',
+          showTitleBlock: true,
+          titleBlockData: {
+            Size: { showTitle: null, showValue: null, value: 'A4' },
+            'Page Size': { showTitle: false, showValue: false, value: 'A4' },
+            Width: { showTitle: null, showValue: null, value: 1170 },
+            Height: { showTitle: null, showValue: null, value: 825 },
+            Border: { showTitle: null, showValue: null, value: '1' },
+            'Title Block': { showTitle: null, showValue: null, value: '1' },
+          },
+        });
+        return newUuid;
+      }
+      if (method === 'dmt_Schematic.modifySchematicPageTitleBlock') {
+        const [showTb, tbData] = args;
+        titleBlockCalls.push({ page: active.name, showTb, keys: tbData ? Object.keys(tbData) : [] });
+        // Simulate strict EDA kernel throwing TypeError when Size + Width/Height are passed together
+        if (rejectCombinedSizeWH && tbData?.Size && (tbData?.Width || tbData?.Height)) {
+          throw new TypeError('INVALID_PARAM: Size cannot be combined with Width/Height');
+        }
+        if (typeof showTb === 'boolean') {
+          active.showTitleBlock = showTb;
+          active.titleBlockData['Title Block'] = { showTitle: false, showValue: false, value: showTb ? '1' : '0' };
+        }
+        if (tbData && typeof tbData === 'object') {
+          for (const [k, v] of Object.entries(tbData)) {
+            assert.equal(typeof v.showTitle, 'boolean', `${k}.showTitle must be boolean`);
+            assert.equal(typeof v.showValue, 'boolean', `${k}.showValue must be boolean`);
+            active.titleBlockData[k] = { ...v };
+          }
+        }
+        return true;
+      }
+      if (method === 'sch_PrimitiveComponent.getAll') {
+        return [{ primitiveId: 'sh-1', componentType: 'sheet', x: 0, y: 0 }];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      return undefined;
+    },
+  };
+
+  // Provisioning blank P1 -> renames to P2_MCU_Core AND auto-configures A3 + showTitleBlock=false
+  // (also exercises TypeError fallback + readback Width/Height self-heal!)
+  const prov = await ensureOrCreateSchematicPage(pageBridge, 'P2_MCU_Core');
+  assert.equal(prov.ok, true);
+  assert.equal(prov.action, 'renamed_blank');
+  assert.equal(prov.pageConfig?.applied, true);
+  assert.equal(prov.pageConfig?.page_size, 'A3');
+  assert.equal(prov.pageConfig?.width, 1655);
+  assert.equal(prov.pageConfig?.height, 1170);
+  assert.equal(prov.pageConfig?.show_title_block, false);
+
+  // Explicit update_page via eda_sch_edit (resize to A2, hide border, set Company)
+  rejectCombinedSizeWH = false;
+  const upd = await editSchematicPrimitives(pageBridge, {
+    action: 'update_page',
+    target_page: 'P2_MCU_Core',
+    page_properties: {
+      page_size: 'A2',
+      show_title_block: false,
+      show_border: false,
+      blade_width: 15,
+      border_color: '#2266AA',
+      title_block_fields: { Company: 'Acme Labs' },
+    },
+  });
+  assert.equal(upd.ok, true);
+  assert.equal(upd.action, 'update_page');
+  assert.equal(upd.page_size, 'A2');
+  assert.equal(upd.width, 2335);
+  assert.equal(upd.height, 1650);
+  assert.equal(upd.show_title_block, false);
+  assert.equal(upd.show_border, false);
+  assert.equal(upd.canvas?.page_size, 'A2');
+  assert.equal(pagesState[0].titleBlockData.Company?.value, 'Acme Labs');
+  assert.equal(pagesState[0].titleBlockData['Blade Width']?.value, 15);
+  assert.equal(pagesState[0].titleBlockData.Color?.value, '#2266AA');
+
+  // Invalid page_size must be cleanly rejected
+  const badSize = await configureSchematicPageProperties(pageBridge, 'P2_MCU_Core', { page_size: 'B99' });
+  assert.equal(badSize.ok, false);
+  assert.match(badSize.error ?? '', /不支持的图幅尺寸/);
+
+  // 4. placeSchematicComponents recovers ghost `U?` when sch_PrimitiveComponent.create times out after rendering
+  const bTimeout = createMockBridge();
+  const origTimeoutCall = bTimeout.callEda.bind(bTimeout);
+  let timedOutOnce = false;
+  bTimeout.callEda = async (method, args, timeout) => {
+    if (method === 'sch_PrimitiveComponent.create' && !timedOutOnce) {
+      timedOutOnce = true;
+      // Simulate EasyEDA Pro finishing creation in the background as unnamed `U?` right as CLI times out
+      await origTimeoutCall(method, args, timeout);
+      const allNow = Array.from(bTimeout.placedComps.values());
+      const last = allNow[allNow.length - 1];
+      if (last) last.designator = 'U?';
+      throw new Error('[REQUEST_TIMEOUT] invoke timed out after 24750ms');
+    }
+    return origTimeoutCall(method, args, timeout);
+  };
+  const recovered = await placeSchematicComponents(bTimeout, {
+    components: [{ ref: 'U201', lcsc: 'C40004', x: 500, y: 500 }],
+  });
+  assert.equal(recovered.ok, true, `expected ghost recovery ok, got errors=${JSON.stringify(recovered.errors)}`);
+  assert.equal(recovered.placed_count, 1);
+  assert.equal(recovered.placed[0].ref, 'U201');
+  const finalPlaced = Array.from(bTimeout.placedComps.values());
+  assert.equal(finalPlaced.length, 1, 'must adopt the ghost instead of creating a duplicate');
+  assert.equal(finalPlaced[0].designator, 'U201');
+
+  // 5. CliMcpTransport blacklists SESSION_DEAD sessionId and switches to another alive session (or fails fast with clear guidance)
+  const transport = new CliMcpTransport(null);
+  const invokedSessions = [];
+  let availableSessions = [
+    { sessionId: 'sess-dead', origin: 'user', status: 'active', title: 'ddsa' },
+    { sessionId: 'sess-alive', origin: 'user', status: 'active', title: 'ddsa' },
+  ];
+  transport.callCliCommand = async (cmd, input) => {
+    if (cmd === 'session.list') return availableSessions;
+    if (cmd === 'invoke') {
+      invokedSessions.push(input.session);
+      if (input.session === 'sess-dead') {
+        throw new Error("[SESSION_DEAD] session 'sess-dead' render is gone; create a new session");
+      }
+      return { ok: true, from: input.session };
+    }
+    return null;
+  };
+  const switched = await transport.evalScript('return 1;');
+  assert.deepEqual(switched, { ok: true, from: 'sess-alive' });
+  assert.deepEqual(invokedSessions, ['sess-dead', 'sess-alive'], 'must blacklist sess-dead and fail over to sess-alive');
+
+  // When ONLY the dead session remains in stale session.list, must NOT hammer sess-dead again
+  availableSessions = [{ sessionId: 'sess-dead', origin: 'user', status: 'active', title: 'ddsa' }];
+  transport.cachedSession = null;
+  await assert.rejects(
+    () => transport.evalScript('return 2;'),
+    /SESSION_DEAD|重新打开/,
+  );
+  assert.deepEqual(invokedSessions, ['sess-dead', 'sess-alive'], 'must not invoke blacklisted sess-dead again');
+});
+
+test('T2 hairpin regression: normalizeManualWireChains & eda_sch_connect eliminate off-grid micro-steps and 180° hairpin backtracks on HFXOUT/LFXIN/LFXOUT', async () => {
+  // Exact geometry captured from T2-mcu-core L142!
+  const pinLookup = {
+    'U201.46': { x: 625, y: 480, rotation: 0, hasPinDirection: true },
+    'U201.43': { x: 625, y: 450, rotation: 0, hasPinDirection: true },
+    'U201.44': { x: 625, y: 460, rotation: 0, hasPinDirection: true },
+    'C206.1': { x: 990, y: 490, rotation: 180, hasPinDirection: true }, // points LEFT
+    'Y201.3': { x: 950, y: 490, rotation: 0, hasPinDirection: true },
+    'C207.1': { x: 860, y: 280, rotation: 0, hasPinDirection: true },
+    'Y202.1': { x: 880, y: 280, rotation: 180, hasPinDirection: true }, // points LEFT
+    'Y202.2': { x: 920, y: 280, rotation: 0, hasPinDirection: true }, // points RIGHT
+    'C208.1': { x: 950, y: 280, rotation: 180, hasPinDirection: true },
+  };
+  const resolveEp = (spec) => {
+    const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(spec);
+    if (m) return { x: Number(m[1]), y: Number(m[2]), rotation: 0, hasPinDirection: false };
+    return pinLookup[spec] ?? null;
+  };
+
+  // Existing horizontal trunks: Y201.3(950,490)-C206.1(990,490) (len 40) & C207.1(860,280)-Y202.1(880,280) (len 20)
+  const existingWires = [
+    { a: { x: 950, y: 490 }, b: { x: 990, y: 490 } },
+    { a: { x: 860, y: 280 }, b: { x: 880, y: 280 } },
+    { a: { x: 920, y: 280 }, b: { x: 950, y: 280 } },
+  ];
+  const r202Body = { minX: 845, minY: 235, maxX: 875, maxY: 245 };
+
+  const res = normalizeManualWireChains(
+    [
+      // Top red circle: HFXOUT (y=512 off-grid + x=990 directly above LEFT-pointing C206.1)
+      { from: 'U201.46', to: '840,480' },
+      { from: '840,480', to: '840,512' },
+      { from: '840,512', to: '990,512' },
+      { from: '990,512', to: 'C206.1' },
+      // Bottom red circle: LFXIN (x=865, y=255 off-grid + overshoot below Y202 + x=880 below LEFT-pointing Y202.1)
+      { from: 'U201.43', to: '865,450' },
+      { from: '865,450', to: '865,255' },
+      { from: '865,255', to: '880,255' },
+      { from: '880,255', to: 'Y202.1' },
+      // Adjacent LFXOUT (x=877, y=235 off-grid + R202 at y=240 + x=920 below RIGHT-pointing Y202.2)
+      { from: 'U201.44', to: '877,460' },
+      { from: '877,460', to: '877,235' },
+      { from: '877,235', to: '920,235' },
+      { from: '920,235', to: 'Y202.2' },
+    ],
+    {
+      resolveEndpoint: resolveEp,
+      anchoredPoints: [],
+      bodyObstacles: [r202Body],
+      forbiddenPins: Object.values(pinLookup),
+      existingWires,
+    },
+  );
+
+  // 1. HFXOUT: y=512 snapped to 510 AND corner (990,510) pulled back to (970,510) -> ZERO hairpin & ZERO 2-unit step!
+  const hfxoutWires = res.wires.filter((w) => ['U201.46', '840,480', '840,510', '970,510', 'C206.1'].includes(w.from) || w.to === 'C206.1');
+  assert.deepEqual(
+    hfxoutWires.map((w) => [w.from, w.to]),
+    [
+      ['U201.46', '840,480'],
+      ['840,480', '840,510'],
+      ['840,510', '970,510'],
+      ['970,510', 'C206.1'],
+    ],
+  );
+
+  // 2. LFXIN: snapped to x=870, bottom jog collapsed, vertical overshoot below y=280 folded -> straight (870,450) -> Y202.1!
+  const lfxinWires = res.wires.filter((w) => w.from === 'U201.43' || w.to === 'Y202.1');
+  assert.deepEqual(
+    lfxinWires.map((w) => [w.from, w.to]),
+    [
+      ['U201.43', '870,450'],
+      ['870,450', 'Y202.1'],
+    ],
+  );
+
+  // 3. LFXOUT: x=877 must NOT snap onto x=880 (would short onto Y202.1@(880,280)!), while y=235 snaps to 240
+  // (clear of R202 maxX=875) AND x=920 extends outward to 930 for a clean vertical rise into Y202.2!
+  const lfxoutWires = res.wires.filter(
+    (w) => ['U201.44', '877,460', '877,240', '930,240'].includes(w.from) || w.to === 'Y202.2',
+  );
+  assert.deepEqual(
+    lfxoutWires.map((w) => [w.from, w.to]),
+    [
+      ['U201.44', '877,460'],
+      ['877,460', '877,240'],
+      ['877,240', '930,240'],
+      ['930,240', 'Y202.2'],
+    ],
+  );
+
+  // 4. Safety: anchored coordinates (e.g. a flag sitting on (990,512)) must NEVER be moved
+  const anchoredRes = normalizeManualWireChains(
+    [
+      { from: '840,512', to: '990,512' },
+      { from: '990,512', to: 'C206.1' },
+    ],
+    {
+      resolveEndpoint: resolveEp,
+      anchoredPoints: [{ x: 990, y: 512 }],
+      bodyObstacles: [],
+      forbiddenPins: Object.values(pinLookup),
+      existingWires,
+    },
+  );
+  assert.equal(anchoredRes.wires[1].from, '990,512', 'anchored waypoint must remain untouched');
+
+  // 5. E2E through connectSchematicNets: verify routed segments for HFXOUT contain ZERO y=512 micro-step and ZERO x>970 backtracking!
+  const b = createMockBridge();
+  await placeSchematicComponents(b, {
+    components: [
+      { ref: 'R1', lcsc: 'C20002', rotation: 0, x: 400, y: 490 }, // R1.2@(420,490,0°)
+      { ref: 'C1', lcsc: 'C30003', rotation: 0, x: 480, y: 490 }, // C1.1@(460,490,180° LEFT)
+    ],
+  });
+  await connectSchematicNets(b, { wires: [{ from: 'R1.2', to: 'C1.1' }] }); // len=40 trunk [420..460, 490]
+  const preWireCount = b.createdWires.length;
+  const connRes = await connectSchematicNets(b, {
+    wires: [
+      { from: '320,512', to: '460,512' },
+      { from: '460,512', to: 'C1.1' },
+    ],
+  });
+  assert.equal(connRes.ok, true);
+  const newLines = b.createdWires.slice(preWireCount).map((w) => w.line);
+  const allCoords = newLines.flatMap((ln) => (Array.isArray(ln[0]) ? ln : [ln]));
+  // Must have zero off-grid y=512 and zero overshoot to x=460 on the upper bar!
+  for (const seg of allCoords) {
+    assert.notEqual(seg[1], 512, `unexpected off-grid y=512 in ${JSON.stringify(seg)}`);
+    assert.notEqual(seg[3], 512, `unexpected off-grid y=512 in ${JSON.stringify(seg)}`);
+    if (seg[1] === 510 && seg[3] === 510) {
+      assert.ok(Math.max(seg[0], seg[2]) <= 440, `upper horizontal wire must stop cleanly at x=440 without overshooting to 460: ${JSON.stringify(seg)}`);
+    }
+  }
+});
+
+test('T3 port-clearance regression: adjacent horizontal ports extend cleanly past pull-up wires (both direct and T-tapped) instead of Z-jogging or rotating 90°', async () => {
+  // Case A (ddsa Screenshot 2): R307 vertical wire at x=800 (80 units left of U301 left pins at x=880)
+  // Previously blocked candidates capped at 80 -> SPI_CS Z-jogged down below GND and SPI_MISO rotated 90° vertical!
+  const bA = createMockBridge();
+  await placeSchematicComponents(bA, {
+    components: [
+      { ref: 'U301', lcsc: 'C40004', x: 920, y: 370 }, // pins: 1@(880,380,180°), 2@(880,370,180°), 3@(880,360,180°)
+      { ref: 'R306', lcsc: 'C20002', rotation: 270, x: 880, y: 450 }, // pin 2@(880,430,270°)
+      { ref: 'R307', lcsc: 'C20002', rotation: 270, x: 800, y: 450 }, // pin 2@(800,430,270°)
+    ],
+  });
+  const resA = await connectSchematicNets(bA, {
+    wires: [
+      { from: 'R306.2', to: 'U301.1', style: 'direct' },
+      { from: 'R307.2', to: 'U301.3', style: 'L_VH' },
+    ],
+    ports: [
+      { net: 'SPI_CS', pin: 'U301.1', dir: 'IN' },
+      { net: 'SPI_MISO', pin: 'U301.2', dir: 'OUT' },
+    ],
+  });
+  assert.equal(resA.ok, true);
+  const csA = bA.createdPorts.find((p) => p.net === 'SPI_CS');
+  const misoA = bA.createdPorts.find((p) => p.net === 'SPI_MISO');
+  assert.ok(csA && misoA, 'both SPI_CS and SPI_MISO ports must be created');
+  assert.equal(csA.y, 380, `SPI_CS must stay horizontal on y=380 (no Z-jog), got y=${csA.y}`);
+  assert.equal(misoA.y, 370, `SPI_MISO must stay horizontal on y=370 (no 90° vertical bend), got y=${misoA.y}`);
+  assert.equal(csA.x, misoA.x, `SPI_CS (${csA.x}) and SPI_MISO (${misoA.x}) must align at the same X`);
+  assert.ok(csA.x <= 790, `ports must extend cleanly left past R307 vertical wire at x=800, got x=${csA.x}`);
+
+  // Case B (Ideal Screenshot 3): R306 offset left at x=840 T-tapping U301.1's horizontal wire at (840, 380)
+  // SPI_CS must continue straight horizontally past (840, 380) and past R307(x=800) to align with SPI_MISO!
+  const bB = createMockBridge();
+  await placeSchematicComponents(bB, {
+    components: [
+      { ref: 'U301', lcsc: 'C40004', x: 920, y: 370 },
+      { ref: 'R306', lcsc: 'C20002', rotation: 270, x: 840, y: 450 },
+      { ref: 'R307', lcsc: 'C20002', rotation: 270, x: 800, y: 450 },
+    ],
+  });
+  const resB = await connectSchematicNets(bB, {
+    wires: [
+      { from: 'R306.2', to: 'U301.1', style: 'L_VH' },
+      { from: 'R307.2', to: 'U301.3', style: 'L_VH' },
+    ],
+    ports: [
+      { net: 'SPI_CS', pin: 'U301.1', dir: 'IN' },
+      { net: 'SPI_MISO', pin: 'U301.2', dir: 'OUT' },
+    ],
+  });
+  assert.equal(resB.ok, true);
+  const csB = bB.createdPorts.find((p) => p.net === 'SPI_CS');
+  const misoB = bB.createdPorts.find((p) => p.net === 'SPI_MISO');
+  assert.ok(csB && misoB);
+  assert.equal(csB.y, 380, `T-tapped SPI_CS must continue horizontally on y=380, got y=${csB.y}`);
+  assert.equal(misoB.y, 370, `SPI_MISO must stay horizontally aligned on y=370, got y=${misoB.y}`);
+  assert.equal(csB.x, misoB.x, `SPI_CS (${csB.x}) and SPI_MISO (${misoB.x}) must align at the same X`);
+  assert.ok(csB.x <= 790, `T-tapped SPI_CS must extend past x=800, got x=${csB.x}`);
+  // Must NOT duplicate the already-drawn [840, 380] <-> [880, 380] segment when extending SPI_CS!
+  const allSegsB = bB.createdWires.flatMap((w) => (Array.isArray(w.line[0]) ? w.line : [w.line]));
+  const csOverlaps = allSegsB.filter(
+    (s) => s[1] === 380 && s[3] === 380 && Math.min(s[0], s[2]) <= 840 && Math.max(s[0], s[2]) >= 880,
+  );
+  assert.equal(csOverlaps.length, 1, `should draw [840,380]-[880,380] only once without duplicate overlap: ${JSON.stringify(allSegsB)}`);
+});
+
+test('T4 script regressions: upright 2x10 header flags outside ports, zero wire-through-label cuts (J405/R403), text_updates + H? modify, and LCSC retry', async () => {
+  // 1. BoosterPack 2x10 headers J401/J402 with simultaneous signal ports + power/GND flags:
+  //    VCC flags (J401.1, J401.11) stay upright UP (rot=0); middle GND (J401.12) stays upright DOWN (rot=0) outside ports;
+  //    top-boundary GND (J402.1) cleanly escapes UP (rot=180) into open sky with zero crossings and zero warning!
+  const b1 = createMockBridge();
+  await placeSchematicComponents(b1, {
+    components: [
+      { ref: 'J401', lcsc: 'C92266', x: 260, y: 565 }, // left pins x=220, right pins x=300, y=610..520
+      { ref: 'J402', lcsc: 'C92266', x: 860, y: 565 }, // left pins x=820, right pins x=900, y=610..520
+    ],
+  });
+  const ports = [];
+  for (const pinNum of [3, 5, 7, 9]) ports.push({ pin: `J401.${pinNum}`, net: `BP_J1_${pinNum}`, dir: 'BI' });
+  for (const pinNum of [13, 15, 17, 19]) ports.push({ pin: `J401.${pinNum}`, net: `BP_J3_${pinNum + 10}`, dir: 'BI' });
+  for (const pinNum of [2, 4, 6, 8, 10]) ports.push({ pin: `J401.${pinNum}`, net: `BP_J1_${pinNum}`, dir: 'BI' });
+  for (const pinNum of [14, 16, 18, 20]) ports.push({ pin: `J401.${pinNum}`, net: `BP_J3_${pinNum + 10}`, dir: 'BI' });
+  for (const pinNum of [3, 5, 7, 9]) ports.push({ pin: `J402.${pinNum}`, net: `BP_J2_${21 - pinNum}`, dir: 'BI' });
+  const c1 = await connectSchematicNets(b1, {
+    ports,
+    flags: [
+      { pin: 'J401.1', net: 'VDD_3V3', type: 'VCC' },
+      { pin: 'J401.11', net: 'VBUS_5V', type: 'VCC' },
+      { pin: 'J401.12', net: 'GND', type: 'GND' },
+      { pin: 'J402.1', net: 'GND', type: 'GND' },
+    ],
+  });
+  assert.equal(c1.ok, true);
+  const flagBySource = Object.fromEntries(c1.created_flags.map((f) => [f.source, f]));
+  assert.equal(flagBySource['J401.1'].rotation, 0, 'J401.1 VDD_3V3 must point UP (rot=0)');
+  assert.equal(flagBySource['J401.11'].rotation, 0, `J401.11 VBUS_5V must point UP (rot=0, never 180°), got ${JSON.stringify(flagBySource['J401.11'])}`);
+  assert.ok(flagBySource['J401.11'].x <= 100, `J401.11 VBUS_5V should step outside BP_J1_* ports, got x=${flagBySource['J401.11'].x}`);
+  assert.equal(flagBySource['J401.12'].rotation, 0, 'J401.12 GND must point DOWN (rot=0)');
+  assert.ok(flagBySource['J401.12'].x >= 420, `J401.12 GND should step outside BP_J3_* ports, got x=${flagBySource['J401.12'].x}`);
+  assert.equal(flagBySource['J402.1'].rotation, 180, `top-boundary J402.1 GND should escape cleanly UP (rot=180) into open sky, got ${JSON.stringify(flagBySource['J402.1'])}`);
+  assert.ok(flagBySource['J402.1'].y > 610, `top-boundary J402.1 GND should sit cleanly above J402 top pin (y=610), got y=${flagBySource['J402.1'].y}`);
+  assert.ok(!(c1.style_warnings ?? []).some((w) => w.includes('倒立')), `top-boundary upward GND must not trigger inverted warning: ${JSON.stringify(c1.style_warnings)}`);
+
+  // 2. Adjacent power pins (J405.1=VBUS_5V, J405.2=VDD_3V3): J405.2 vertical wire must NOT cut through J405.1's VBUS_5V text box!
+  const b2 = createMockBridge();
+  await placeSchematicComponents(b2, {
+    components: [{ ref: 'J405', lcsc: 'C40004', x: 880, y: 300 }], // left pins: 1@(840,310), 2@(840,300), 3@(840,290)
+  });
+  const c2 = await connectSchematicNets(b2, {
+    flags: [
+      { pin: 'J405.1', net: 'VBUS_5V', type: 'VCC' },
+      { pin: 'J405.2', net: 'VDD_3V3', type: 'VCC' },
+      { pin: 'J405.3', net: 'GND', type: 'GND' },
+    ],
+  });
+  assert.equal(c2.ok, true);
+  const fVbus = c2.created_flags.find((f) => f.source === 'J405.1');
+  const fVdd = c2.created_flags.find((f) => f.source === 'J405.2');
+  assert.ok(fVbus && fVdd);
+  assert.equal(fVbus.rotation, 0);
+  assert.equal(fVdd.rotation, 0);
+  assert.ok(
+    Math.abs(fVdd.x - fVbus.x) >= 30,
+    `J405.2 VDD_3V3 (x=${fVdd.x}) must clear J405.1 VBUS_5V label width (x=${fVbus.x}) instead of slicing through text`,
+  );
+
+  // 3. R403.1 vertical pull-up under BSL_UART_TX NetPort text: auto Z-jog avoids slicing through NetPort text!
+  const b3 = createMockBridge();
+  await placeSchematicComponents(b3, {
+    components: [
+      { ref: 'R401', lcsc: 'C20002', x: 500, y: 380, rotation: 0 }, // pin 1@(480,380,180°)
+      { ref: 'R403', lcsc: 'C20002', x: 340, y: 340, rotation: 270 }, // pin 1@(340,360,90° UP)
+    ],
+  });
+  // Place BSL_UART_TX port at (410, 380) extending LEFT across x=300..410, y=375.5..384.5 — directly above R403.1@(340,360)!
+  const c3 = await connectSchematicNets(b3, {
+    ports: [{ pin: 'R401.1', net: 'BSL_UART_TX', dir: 'OUT', stub: 70 }],
+    flags: [{ pin: 'R403.1', net: 'VDD_3V3', type: 'VCC' }],
+  });
+  assert.equal(c3.ok, true);
+  const fR403 = c3.created_flags.find((f) => f.source === 'R403.1');
+  assert.ok(fR403);
+  assert.equal(fR403.rotation, 0, 'R403.1 VDD_3V3 must stay upright (rot=0)');
+  assert.notEqual(fR403.x, 340, `R403.1 VDD_3V3 must jog around BSL_UART_TX text instead of slicing straight up at x=340`);
+
+  // 4. eda_sch_edit(modify): supports text_updates, auto-detects text primitive_id inside updates[], AND matches H? via otherProperty.Designator!
+  const b4 = createMockBridge();
+  const placed4 = await placeSchematicComponents(b4, {
+    components: [{ ref: 'R1', lcsc: 'C20002', x: 400, y: 400 }],
+    notes: [{ x: 100, y: 700, text: '旧注释' }],
+  });
+  assert.equal(placed4.ok, true);
+  const txtId = placed4.note_ids[0];
+  // Simulate an unannotated ghost whose c.designator is "" while otherProperty.Designator is "H?"
+  const ghostComp = b4.placedComps.get(placed4.placed[0].primitive_id);
+  ghostComp.designator = '';
+  ghostComp.otherProperty.Designator = 'H?';
+
+  const edit4a = await editSchematicPrimitives(b4, {
+    action: 'modify',
+    updates: [
+      { designator: 'H?', new_designator: 'J403' },
+      { primitive_id: txtId, x: 160, y: 770 },
+    ],
+  });
+  assert.equal(edit4a.ok, true, `H? + text primitive_id modify should succeed, got ${JSON.stringify(edit4a)}`);
+  assert.equal(ghostComp.designator, 'J403');
+  assert.equal(b4.createdTexts[0].x, 160);
+  assert.equal(b4.createdTexts[0].y, 770);
+
+  const edit4b = await editSchematicPrimitives(b4, {
+    action: 'modify',
+    text_updates: [{ text_id: txtId, x: 200, y: 790, content: '已更新中文注释' }],
+  });
+  assert.equal(edit4b.ok, true);
+  assert.equal(b4.createdTexts[0].x, 200);
+  assert.equal(b4.createdTexts[0].content, '已更新中文注释');
+
+  // 5. fetchDevicesByLcscIdsChunked retries transient timeout and surfaces persistent RPC error cleanly
+  let lcscCalls = 0;
+  const b5 = createMockBridge();
+  const origCall = b5.callEda.bind(b5);
+  b5.callEda = async (method, args) => {
+    if (method === 'lib_Device.getByLcscIds') {
+      lcscCalls++;
+      if (lcscCalls === 1) throw new Error('REQUEST_TIMEOUT: transient busy');
+    }
+    return origCall(method, args);
+  };
+  const prevRetry = await placeSchematicComponents(b5, {
+    preview_only: true,
+    components: [{ ref: 'R1', lcsc: 'C20002' }],
+  });
+  assert.equal(prevRetry.ok, true, `transient LCSC lookup timeout must retry and succeed, got ${JSON.stringify(prevRetry)}`);
+  assert.equal(prevRetry.symbols.length, 1);
+  assert.ok(lcscCalls >= 2);
+
+  const b6 = createMockBridge();
+  const origCall6 = b6.callEda.bind(b6);
+  b6.callEda = async (method, args) => {
+    if (method === 'lib_Device.getByLcscIds') throw new Error('REQUEST_TIMEOUT: cloud offline');
+    return origCall6(method, args);
+  };
+  const prevFail = await placeSchematicComponents(b6, {
+    preview_only: true,
+    components: [{ ref: 'R1', lcsc: 'C20002' }],
+  });
+  assert.equal(prevFail.ok, false);
+  assert.ok(
+    prevFail.errors.some((e) => e.includes('REQUEST_TIMEOUT: cloud offline')),
+    `persistent RPC error must be surfaced instead of silently swallowed: ${JSON.stringify(prevFail.errors)}`,
+  );
+});
+
+test('T3 CAN-FD regressions: upward 180° GND allowed without warning, direct pin-tip 90° guard, zero-cross ports (J301/U302), and 10-grid + silkscreen clearance', async () => {
+  // 1. Vertical TVS D305 above CANH with upward 180° GND must be allowed cleanly with ZERO upside-down warning!
+  const b1 = createMockBridge();
+  await placeSchematicComponents(b1, {
+    components: [
+      { ref: 'D305', lcsc: 'C20002', x: 450, y: 620, rotation: 270 }, // pin 1@(450,640,90° UP), pin 2@(450,600,270° DOWN)
+    ],
+  });
+  const c1 = await connectSchematicNets(b1, {
+    flags: [{ pin: 'D305.1', net: 'GND', type: 'GND' }],
+  });
+  assert.equal(c1.ok, true);
+  assert.equal(c1.created_flags[0].rotation, 180, 'vertical upward GND pin gets clean 180° upward GND');
+  assert.ok(
+    !(c1.style_warnings ?? []).some((w) => w.includes('倒立')),
+    `upward 180° GND must NOT emit inverted warning, got ${JSON.stringify(c1.style_warnings)}`,
+  );
+
+  // 2. Pin-axis guard for style:'direct' on R309.2 -> R310.1 -> C304.1, D305.2 -> 470,600, and 220,500 -> D306.2:
+  //    MUST downgrade flush 90° pin-tip bends to outward orthogonal routing + warn, while keeping valid direct trunks untouched!
+  const b2 = createMockBridge();
+  await placeSchematicComponents(b2, {
+    components: [
+      { ref: 'R309', lcsc: 'C20002', x: 400, y: 380, rotation: 0 }, // 1@(380,380,180°), 2@(420,380,0° RIGHT)
+      { ref: 'R310', lcsc: 'C20002', x: 400, y: 320, rotation: 180 }, // 1@(420,320,0° RIGHT), 2@(380,320,180°)
+      { ref: 'C304', lcsc: 'C30003', x: 420, y: 280, rotation: 270 }, // 1@(420,300,90° UP), 2@(420,260,270° DOWN)
+      { ref: 'D304', lcsc: 'C20002', x: 300, y: 550, rotation: 90 }, // 2@(300,570,90° UP), 1@(300,530,270° DOWN)
+      { ref: 'D305', lcsc: 'C20002', x: 450, y: 660, rotation: 0 }, // 1@(430,660,180°), 2@(470,660,0° RIGHT)
+      { ref: 'D306', lcsc: 'C20002', x: 450, y: 480, rotation: 90 }, // 2@(450,500,90° UP), 1@(450,460,270° DOWN)
+    ],
+  });
+  const c2 = await connectSchematicNets(b2, {
+    wires: [
+      { from: 'R309.2', to: 'R310.1', style: 'direct' }, // both pins point 0° RIGHT -> must lead outward, NOT flush x=420!
+      { from: 'R310.1', to: 'C304.1', style: 'direct' }, // R310.1 0° vs C304.1 90° -> must NOT drop flush at x=420 + must warn!
+      { from: 'D305.2', to: '470,600', style: 'direct' }, // D305.2 0° RIGHT -> must NOT drop flush at x=470!
+      { from: '220,500', to: 'D306.2', style: 'direct' }, // rail hitting D306.2 90° UP flush at y=500 -> must downgrade + warn!
+      { from: 'D304.2', to: '300,600', style: 'direct' }, // valid forward collinear pin wire -> stays straight direct!
+      { from: '470,600', to: '630,600', style: 'direct' }, // valid coord-to-coord trunk -> stays straight direct!
+    ],
+  });
+  assert.equal(c2.ok, true);
+  const segs2 = b2.createdWires.flatMap((w) => (Array.isArray(w.line[0]) ? w.line : [w.line]));
+  // Forbidden flush bare-tip segments must NOT exist
+  assert.ok(
+    !segs2.some((s) => s[0] === 420 && s[2] === 420 && Math.min(s[1], s[3]) === 320 && Math.max(s[1], s[3]) === 380),
+    `R309.2->R310.1 must NOT draw flush vertical drop at x=420: ${JSON.stringify(segs2)}`,
+  );
+  assert.ok(
+    !segs2.some((s) => s[0] === 470 && s[2] === 470 && Math.min(s[1], s[3]) === 600 && Math.max(s[1], s[3]) === 660),
+    `D305.2->(470,600) must NOT draw flush vertical drop at x=470: ${JSON.stringify(segs2)}`,
+  );
+  assert.ok(
+    !segs2.some((s) => s[1] === 500 && s[3] === 500 && Math.min(s[0], s[2]) === 220 && Math.max(s[0], s[2]) === 450),
+    `(220,500)->D306.2 must NOT slam horizontally flush into vertical D306.2 tip: ${JSON.stringify(segs2)}`,
+  );
+  // Valid forward pin wire & coord trunk MUST remain untouched direct segments
+  assert.ok(
+    segs2.some((s) => s[0] === 300 && s[1] === 570 && s[2] === 300 && s[3] === 600),
+    `valid forward D304.2->(300,600) direct wire must be preserved: ${JSON.stringify(segs2)}`,
+  );
+  assert.ok(
+    segs2.some((s) => s[0] === 470 && s[1] === 600 && s[2] === 630 && s[3] === 600),
+    `valid coord trunk (470,600)->(630,600) direct wire must be preserved: ${JSON.stringify(segs2)}`,
+  );
+  assert.ok(
+    (c2.style_corrections ?? []).some((m) => m.includes('顺向出线保护')),
+    `expected 顺向出线保护 correction, got ${JSON.stringify(c2.style_corrections)}`,
+  );
+  assert.ok(
+    (c2.style_warnings ?? []).some((m) => m.includes('D306.2')),
+    `expected flush pin-tip warning for D306.2, got ${JSON.stringify(c2.style_warnings)}`,
+  );
+
+  // 3. J301 right-side CANH (y=560) & CANL (y=550, with existing horizontal wire):
+  //    CANL T-branch must go DOWN into open space (y < 550) instead of hopping across CANH to y=580!
+  const b3 = createMockBridge();
+  await placeSchematicComponents(b3, {
+    components: [
+      // Mirror C40004 so pins 1/2/3 face RIGHT (0°) at x=160, y=560/550/540
+      { ref: 'J301', lcsc: 'C40004', x: 120, y: 550, mirror: true },
+    ],
+  });
+  const c3 = await connectSchematicNets(b3, {
+    wires: [{ from: 'J301.2', to: '220,550', style: 'direct' }],
+    ports: [
+      { net: 'CANH', pin: 'J301.1', dir: 'BI' },
+      { net: 'CANL', pin: 'J301.2', dir: 'BI' },
+    ],
+  });
+  assert.equal(c3.ok, true);
+  const pCanh = b3.createdPorts.find((p) => p.net === 'CANH');
+  const pCanl = b3.createdPorts.find((p) => p.net === 'CANL');
+  assert.ok(pCanh && pCanl, 'both CANH and CANL ports must be created');
+  assert.ok(
+    pCanl.y < pCanh.y,
+    `CANL (y=${pCanl.y}) must branch cleanly BELOW CANH (y=${pCanh.y}) without crossing over it!`,
+  );
+
+  // 4. U302 right-side CAN_TX (y=570) & CAN_RX (y=560) with horizontal C303@(900,550):
+  //    Must preserve CAN_TX above CAN_RX, keep all wire coords on 10-grid (no x=805!), and NOT overlap C303 top silkscreen!
+  const b4 = createMockBridge();
+  await placeSchematicComponents(b4, {
+    components: [
+      { ref: 'U302', lcsc: 'C40004', x: 750, y: 560, mirror: true }, // right pins: 1@(790,570,0°), 2@(790,560,0°), 3@(790,550,0°)
+      { ref: 'C303', lcsc: 'C30003', x: 900, y: 550, rotation: 0 }, // horizontal body x=884..916, top Ref silkscreen y=557..568
+    ],
+  });
+  const c4 = await connectSchematicNets(b4, {
+    wires: [{ from: 'U302.3', to: 'C303.1', style: 'direct' }],
+    ports: [
+      { net: 'CAN_TX', pin: 'U302.1', dir: 'IN' },
+      { net: 'CAN_RX', pin: 'U302.2', dir: 'OUT' },
+    ],
+    flags: [
+      { net: 'VDD_3V3', pin: 'U302.3', type: 'VCC' },
+      { net: 'GND', pin: 'C303.2', type: 'GND' },
+    ],
+  });
+  assert.equal(c4.ok, true);
+  const pTx = b4.createdPorts.find((p) => p.net === 'CAN_TX');
+  const pRx = b4.createdPorts.find((p) => p.net === 'CAN_RX');
+  assert.ok(pTx && pRx, 'both CAN_TX and CAN_RX ports must be created');
+  assert.equal(pTx.y, 570, `CAN_TX must stay on y=570, got y=${pTx.y}`);
+  assert.equal(pRx.y, 560, `CAN_RX must stay below CAN_TX on y=560 (never flipped above!), got y=${pRx.y}`);
+  assert.ok(pTx.x <= 800, `CAN_TX (x=${pTx.x}) must pull back to clear C303 top silkscreen at x>=884`);
+  assert.ok(
+    (c4.style_warnings ?? []).some((w) => w.includes('端口走廊拥挤告警') && w.includes('C303')),
+    `squeezed port corridor must name blocking part C303 in style_warnings, got ${JSON.stringify(c4.style_warnings)}`,
+  );
+  const allCoords4 = b4.createdWires.flatMap((w) => (Array.isArray(w.line[0]) ? w.line.flat() : w.line));
+  assert.ok(
+    allCoords4.every((v) => Math.abs(v % 10) < 0.01),
+    `all port/wire coordinates must stay on strict 10-grid (zero half-grid x=805): ${JSON.stringify(allCoords4)}`,
+  );
+
+  // 5. Once C303 is shifted right to x=960 (>=140 from U302 right pins at x=790), CAN_TX/CAN_RX sit comfortably
+  //    at default stub=30 (x=820) with ZERO corridor blocker warnings!
+  const b5 = createMockBridge();
+  await placeSchematicComponents(b5, {
+    components: [
+      { ref: 'U302', lcsc: 'C40004', x: 750, y: 560, mirror: true },
+      { ref: 'C303', lcsc: 'C30003', x: 960, y: 550, rotation: 0 },
+    ],
+  });
+  const c5 = await connectSchematicNets(b5, {
+    wires: [{ from: 'U302.3', to: 'C303.1', style: 'direct' }],
+    ports: [
+      { net: 'CAN_TX', pin: 'U302.1', dir: 'IN' },
+      { net: 'CAN_RX', pin: 'U302.2', dir: 'OUT' },
+    ],
+    flags: [
+      { net: 'VDD_3V3', pin: 'U302.3', type: 'VCC' },
+      { net: 'GND', pin: 'C303.2', type: 'GND' },
+    ],
+  });
+  assert.equal(c5.ok, true);
+  assert.equal(b5.createdPorts.find((p) => p.net === 'CAN_TX')?.x, 820);
+  assert.equal(b5.createdPorts.find((p) => p.net === 'CAN_RX')?.x, 820);
+  assert.ok(
+    !(c5.style_warnings ?? []).some((w) => w.includes('端口走廊拥挤告警')),
+    `spacious C303 at x=960 must emit zero corridor blocker warnings, got ${JSON.stringify(c5.style_warnings)}`,
+  );
 });

@@ -1,16 +1,46 @@
 import type {} from '@jlceda/pro-api-types';
+import {
+  buildBoardVoidObstaclesNm,
+  isAxisAlignedRectPolygon,
+  parseEasyEdaArcSegmentNm,
+  parseEasyEdaLineSegmentNm,
+  parseEasyEdaPolygonSourceNm,
+  stitchOutlinePathsToLoopsNm,
+  type BoardOutlineKind,
+  type ParsedOutlinePathNm,
+} from './boardGeometry.js';
 import type { BoundsNm } from './padBounds.js';
 import type { PointNm } from './peripheralTypes.js';
 import type { PlacementTarget } from './placementIr.js';
 
 export const NM = 25400;
 export const GAP = 300_000, EDGE = 500_000, GRID = 50_800, REACH = 8_000_000;
-export type Pin = PointNm & { id: string; number: string; net: string; layer: number; bounds: BoundsNm };
+export type Pin = PointNm & {
+  id: string;
+  number: string;
+  net: string;
+  layer: number;
+  bounds: BoundsNm;
+  /** Optional physical drill hole dimensions in nm for PTH/NPTH pads (captured when EasyEDA exposes `getState_Hole`). */
+  holeWidthNm?: number;
+  holeHeightNm?: number;
+  metallized?: boolean;
+};
+export type BodyHole = {
+  id: string;
+  layer: number;
+  kind: 'npth' | 'slot' | 'via' | 'cutout';
+  bounds: BoundsNm;
+};
+export type BodyFixedReason = 'primitive_lock' | 'child_lock' | 'child_copper' | 'group_or_reuse';
 export type Body = PointNm & {
   id: string; ref: string; name?: string; layer: number; rotation: number; fixed: boolean;
+  fixedReason?: BodyFixedReason;
   addIntoBom?: boolean; uniqueId?: string;
   // Component.bbox for display; bounds adds non-silkscreen child geometry for clearance.
   frame: BoundsNm; bounds: BoundsNm; pins: Pin[];
+  /** Internal mechanical drill holes / NPTH positioning pegs / slots / footprint vias that move atomically with the footprint. */
+  holes?: BodyHole[];
 };
 // Board convention for review only. A missing BOM flag is not evidence of DNP.
 export const bomLabel = (part: Body) => part.addIntoBom === false ? { dnp: true } : {};
@@ -24,6 +54,14 @@ export type Scene = {
   // Actual copper stackup reported by EasyEDA Pro `pcb_Layer.getAllLayers()`.
   copperLayers?: CopperLayerInfo[];
   target: PlacementTarget; selected: string[]; board: BoundsNm; outlineId: string;
+  /** True only when `readScene(..., { allowMissingOutline: true })` captured an outline-less fresh PCB for sandbox-only Block-First synthesis. */
+  outlineMissing?: boolean;
+  /** Optional exact outline metadata (populated for rounded_rect / chamfered / irregular polygon outlines). */
+  outlineIds?: string[];
+  boardOutlineKind?: BoardOutlineKind;
+  boardPolygon?: PointNm[];
+  boardHoles?: PointNm[][];
+  boardAreaMm2?: number;
   // Track ink for consent and post-write checks, never for placement or framing.
   silk: { id: string; owner: string; type: string; layer: number; locked: boolean; bounds: BoundsNm }[];
   parts: Body[]; obstacles: { id: string; type: string; net: string; layer: number; bounds: BoundsNm }[];
@@ -155,19 +193,227 @@ async function collect(eda: EDA, target: PlacementTarget) {
 export async function readScene(
   eda: EDA,
   expected?: PlacementTarget,
-  options?: { ignoreSelection?: boolean },
+  options?: { ignoreSelection?: boolean; allowMissingOutline?: boolean },
 ): Promise<Scene> {
   const target = await assertCanvas(eda, expected);
   const selected = options?.ignoreSelection ? [] : await selectedIds(eda);
-  const outlines = await eda.pcb_PrimitivePolyline.getAll(undefined, 11);
-  requireState(outlines.length === 1, '只支持单个独立矩形板框');
-  const outline = outlines[0], outlineId = outline.getState_PrimitiveId();
   const rows = await collect(eda, target);
-  const edge = rows.get(outlineId);
-  requireState(edge && !edge.componentId && edge.layerId === 11, '未找到独立板框');
-  const board = rectangle(outline.getState_Polygon().getSource(), outline.getState_LineWidth(), edge.bbox);
+
+  // Collect all free (non-component) Layer 11 board outline primitives: Polylines, Lines, and Arcs
+  const rawPolylines = (await eda.pcb_PrimitivePolyline.getAll(undefined, 11)) ?? [];
+  const rawLines =
+    typeof eda.pcb_PrimitiveLine?.getAll === 'function'
+      ? ((await eda.pcb_PrimitiveLine.getAll(undefined, 11)) ?? [])
+      : [];
+  const rawArcs =
+    typeof eda.pcb_PrimitiveArc?.getAll === 'function'
+      ? ((await eda.pcb_PrimitiveArc.getAll(undefined, 11)) ?? [])
+      : [];
+
+  const freePolylines = rawPolylines
+    .filter((p) => {
+      const r = rows.get(p.getState_PrimitiveId());
+      return Boolean(r && !r.componentId && r.layerId === 11);
+    })
+    .sort((a, b) => a.getState_PrimitiveId().localeCompare(b.getState_PrimitiveId()));
+  const freeLines = rawLines
+    .filter((l) => {
+      const r = rows.get(l.getState_PrimitiveId());
+      return Boolean(r && !r.componentId && r.layerId === 11);
+    })
+    .sort((a, b) => a.getState_PrimitiveId().localeCompare(b.getState_PrimitiveId()));
+  const freeArcs = rawArcs
+    .filter((a) => {
+      const r = rows.get(a.getState_PrimitiveId());
+      return Boolean(r && !r.componentId && r.layerId === 11);
+    })
+    .sort((a, b) => a.getState_PrimitiveId().localeCompare(b.getState_PrimitiveId()));
+
+  const outlineIdSet = new Set<string>();
+  for (const p of freePolylines) outlineIdSet.add(p.getState_PrimitiveId());
+  for (const l of freeLines) outlineIdSet.add(l.getState_PrimitiveId());
+  for (const a of freeArcs) outlineIdSet.add(a.getState_PrimitiveId());
+  const outlineMissing = outlineIdSet.size === 0;
+  if (outlineMissing && !options?.allowMissingOutline) {
+    requireState(false, '未找到板框（边框层 Layer 11 为空）');
+  }
+
+  let board: BoundsNm;
+  let outlineId: string;
+  let boardOutlineKind: BoardOutlineKind = 'rect';
+  let boardPolygon: PointNm[] | undefined;
+  let boardHoles: PointNm[][] | undefined;
+  let boardAreaMm2: number | undefined;
+  let voidObstacles: Scene['obstacles'] = [];
+
+  if (outlineMissing) {
+    // Placeholder 100x100 mm virtual canvas in EasyEDA's standard top-left (0,0) -> -Y quadrant
+    // for board-free Phase 1 local block synthesis before the user confirms the real board outline.
+    outlineId = '__missing_outline__';
+    board = { minXNm: 0, minYNm: -100_000_000, maxXNm: 100_000_000, maxYNm: 0 };
+  } else {
+    // Fast path: single plain axis-aligned unrounded rectangle preserves 100% legacy stamp & behavior
+    const singlePoly =
+      freePolylines.length === 1 && freeLines.length === 0 && freeArcs.length === 0
+        ? freePolylines[0]
+        : null;
+    const singleSrc = singlePoly ? singlePoly.getState_Polygon().getSource() : null;
+    const isPlainRectFastPath =
+      Boolean(singlePoly) &&
+      Array.isArray(singleSrc) &&
+      singleSrc.length === 7 &&
+      singleSrc[0] === 'R' &&
+      singleSrc[5] === 0 &&
+      singleSrc[6] === 0;
+
+    if (isPlainRectFastPath && singlePoly) {
+      outlineId = singlePoly.getState_PrimitiveId();
+      const edge = rows.get(outlineId)!;
+      board = rectangle(singleSrc, singlePoly.getState_LineWidth(), edge.bbox);
+    } else {
+    const parsedPaths: ParsedOutlinePathNm[] = [];
+    const bboxMatchesRow = (pts: ReadonlyArray<PointNm>, primId: string, lineWidthMil: number): boolean => {
+      const row = rows.get(primId);
+      if (!row?.bbox || pts.length === 0) return true;
+      const rBox = box(row.bbox);
+      let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity;
+      for (const pt of pts) {
+        if (pt.xNm < pMinX) pMinX = pt.xNm;
+        if (pt.yNm < pMinY) pMinY = pt.yNm;
+        if (pt.xNm > pMaxX) pMaxX = pt.xNm;
+        if (pt.yNm > pMaxY) pMaxY = pt.yNm;
+      }
+      const halfStrokeNm = Math.max(0, Math.round((Number.isFinite(lineWidthMil) ? lineWidthMil : 10) * NM * 0.5));
+      const tolNm = halfStrokeNm + 300_000;
+      return (
+        Math.abs(pMinX - rBox.minXNm) <= tolNm &&
+        Math.abs(pMaxX - rBox.maxXNm) <= tolNm &&
+        Math.abs(pMinY - rBox.minYNm) <= tolNm &&
+        Math.abs(pMaxY - rBox.maxYNm) <= tolNm
+      );
+    };
+
+    for (const poly of freePolylines) {
+      const polyId = poly.getState_PrimitiveId();
+      const polyObj = poly.getState_Polygon();
+      const src = polyObj.getSource();
+      const srcParsed = parseEasyEdaPolygonSourceNm(src);
+      let parsed: ParsedOutlinePathNm | null = null;
+      // Prefer official EasyEDA discretize() for arcs/rounded/complex polylines ONLY when its bbox
+      // agrees with EasyEDA's own primitive bbox (guards against SVG Y-down flips in @beta discretize())
+      if (
+        typeof polyObj.discretize === 'function' &&
+        !(Array.isArray(src) && src[0] === 'R' && Number(src[5] ?? 0) === 0 && Number(src[6] ?? 0) === 0)
+      ) {
+        try {
+          const pts = await polyObj.discretize({ tolerance: 4 });
+          if (Array.isArray(pts) && pts.length >= 3) {
+            const nmPts = pts
+              .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+              .map((pt) => ({ xNm: nm(pt.x), yNm: nm(pt.y) }));
+            if (nmPts.length >= 3 && bboxMatchesRow(nmPts, polyId, poly.getState_LineWidth())) {
+              const first = nmPts[0];
+              const last = nmPts[nmPts.length - 1];
+              const closed =
+                Math.hypot(first.xNm - last.xNm, first.yNm - last.yNm) <= 150_000 ||
+                Boolean(srcParsed?.closed) ||
+                (Array.isArray(src) && (src[0] === 'R' || src[0] === 'CIRCLE'));
+              const isRoundedR =
+                Array.isArray(src) && src[0] === 'R' && Number(src[5] ?? 0) === 0 && Number(src[6] ?? 0) > 0;
+              parsed = {
+                points: nmPts,
+                closed,
+                kind: isRoundedR ? 'rounded_rect' : 'polygon',
+                ...(isRoundedR ? { cornerRadiusMm: Math.round(Number(src[6]) * 0.0254 * 1000) / 1000 } : {}),
+              };
+            }
+          }
+        } catch {
+          // Fall back to deterministic pure-TS parser
+        }
+      }
+      if (!parsed) {
+        parsed = srcParsed;
+      }
+      requireState(parsed, '无法解析边框层多边形图元');
+      requireState(
+        bboxMatchesRow(parsed.points, polyId, poly.getState_LineWidth()),
+        '边框层多边形解析包络与嘉立创图元 bbox 不一致',
+      );
+      parsedPaths.push(parsed);
+    }
+    for (const line of freeLines) {
+      const parsed = parseEasyEdaLineSegmentNm(
+        line.getState_StartX(),
+        line.getState_StartY(),
+        line.getState_EndX(),
+        line.getState_EndY(),
+      );
+      if (parsed) parsedPaths.push(parsed);
+    }
+    for (const arc of freeArcs) {
+      const parsed = parseEasyEdaArcSegmentNm(
+        arc.getState_StartX(),
+        arc.getState_StartY(),
+        arc.getState_EndX(),
+        arc.getState_EndY(),
+        arc.getState_ArcAngle(),
+      );
+      if (parsed) parsedPaths.push(parsed);
+    }
+
+    const stitched = stitchOutlinePathsToLoopsNm(parsedPaths);
+    requireState(
+      stitched && stitched.allClosed && stitched.outer.length >= 3,
+      '边框层（Layer 11）未形成单个闭合有效板框（请确保外框首尾闭合，且不存在多块分离板框）',
+    );
+    board = stitched.bbox;
+    outlineId =
+      freePolylines[0]?.getState_PrimitiveId() ??
+      freeLines[0]?.getState_PrimitiveId() ??
+      freeArcs[0]!.getState_PrimitiveId();
+    boardOutlineKind = stitched.kind;
+    boardAreaMm2 = stitched.areaMm2;
+    if (stitched.kind !== 'rect' || stitched.holes.length > 0 || !isAxisAlignedRectPolygon(stitched.outer)) {
+      boardPolygon = stitched.outer;
+      boardHoles = stitched.holes;
+      const voidBoxes = buildBoardVoidObstaclesNm(board, stitched.outer, stitched.holes);
+      voidObstacles = voidBoxes.map((bounds, idx) => ({
+        id: `__board_void_${idx}`,
+        type: 'BoardVoid',
+        net: '',
+        layer: 11,
+        bounds,
+      }));
+    }
+    }
+  }
   const {free,names} = componentMetadata(await eda.sys_FileManager.getDocumentSource(), target.pcb);
   const bodies = new Map<string, Body>(), contacts = new Map<string, string>();
+  const padDrillMeta = new Map<string, { holeWidthNm?: number; holeHeightNm?: number; metallized?: boolean }>();
+  const parseHoleDimsNm = (raw: unknown): { holeWidthNm?: number; holeHeightNm?: number } => {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      const d = nm(raw);
+      return { holeWidthNm: d, holeHeightNm: d };
+    }
+    if (Array.isArray(raw)) {
+      const nums = raw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      if (nums.length >= 2) return { holeWidthNm: nm(nums[0]), holeHeightNm: nm(nums[1]) };
+      if (nums.length === 1) {
+        const d = nm(nums[0]);
+        return { holeWidthNm: d, holeHeightNm: d };
+      }
+    }
+    if (raw && typeof raw === 'object') {
+      const rec = raw as Record<string, unknown>;
+      const w = Number(rec.width ?? rec.diameter ?? rec.d ?? rec.x ?? 0);
+      const h = Number(rec.height ?? rec.diameter ?? rec.d ?? rec.y ?? w);
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+        return { holeWidthNm: nm(w), holeHeightNm: nm(h) };
+      }
+    }
+    return {};
+  };
   for (const part of await eda.pcb_PrimitiveComponent.getAll()) {
     const id = part.getState_PrimitiveId(), r = rows.get(id), layer = part.getState_Layer(), rotation = part.getState_Rotation();
     requireState(r?.type === 'Component' && r.layerId === layer && r.locked === part.getState_PrimitiveLock() &&
@@ -175,10 +421,15 @@ export async function readScene(
     const frame = box(r.bbox);
     const bom = part.getState_AddIntoBom?.();
     const uniqueId = part.getState_UniqueId?.();
+    const fixedReason: BodyFixedReason | undefined = r.locked
+      ? 'primitive_lock'
+      : !free.has(id)
+        ? 'group_or_reuse'
+        : undefined;
     const body: Body = { id, name: displayName(part,names.get(id)), ref: part.getState_Designator() ?? '', layer, rotation, xNm: nm(part.getState_X()),
       addIntoBom: typeof bom === 'boolean' ? bom : undefined,
       uniqueId: typeof uniqueId === 'string' && uniqueId.trim() ? uniqueId : undefined,
-      yNm: nm(part.getState_Y()), fixed: r.locked || !free.has(id), frame, bounds: frame, pins: [] };
+      yNm: nm(part.getState_Y()), fixed: Boolean(fixedReason), ...(fixedReason ? { fixedReason } : {}), frame, bounds: frame, pins: [] };
     bodies.set(id, body);
     const pads = part.getState_Pads();
     requireState(Array.isArray(pads), '器件缺少触点');
@@ -188,13 +439,39 @@ export async function readScene(
         (pin.type === 'ComponentPad' || pin.type === 'Via'), '触点归属或网络不符');
       contacts.set(key, pad.padNumber);
     }
+    // Best-effort read of exact pad drill hole & metallization metadata when available in EasyEDA Pro
+    const getAllPinsFn = (part as unknown as { getAllPins?: () => Promise<unknown[]> }).getAllPins;
+    if (typeof getAllPinsFn === 'function') {
+      try {
+        const detailedPins = await getAllPinsFn.call(part);
+        if (Array.isArray(detailedPins)) {
+          for (const dp of detailedPins) {
+            if (!dp || typeof dp !== 'object') continue;
+            const rec = dp as Record<string, (() => unknown) | undefined>;
+            const dpId = typeof rec.getState_PrimitiveId === 'function' ? String(rec.getState_PrimitiveId() ?? '') : '';
+            if (!dpId) continue;
+            const key = contacts.has(dpId) ? dpId : contacts.has(id + dpId) ? id + dpId : '';
+            if (!key) continue;
+            const holeRaw = typeof rec.getState_Hole === 'function' ? rec.getState_Hole() : undefined;
+            const metRaw = typeof rec.getState_Metallization === 'function' ? rec.getState_Metallization() : undefined;
+            const dims = parseHoleDimsNm(holeRaw);
+            const metallized = typeof metRaw === 'boolean' ? metRaw : undefined;
+            if (dims.holeWidthNm || metallized !== undefined) {
+              padDrillMeta.set(key, { ...dims, ...(metallized !== undefined ? { metallized } : {}) });
+            }
+          }
+        }
+      } catch {
+        // Optional metadata: ignore on older clients or test mocks
+      }
+    }
   }
-  const obstacles: Scene['obstacles'] = [], silk: Scene['silk'] = [];
+  const obstacles: Scene['obstacles'] = [...voidObstacles], silk: Scene['silk'] = [];
   // Explicit artwork only. Never relax pads, vias, copper text or unknown layers.
   const artwork = new Set<string>(['Attribute','String','Line','Arc','Polyline','Fill','Region','Image','Dimension']);
   for (const r of rows.values()) {
     const id = r.primitiveId;
-    if (id === outlineId) continue;
+    if (outlineIdSet.has(id)) continue;
     if (r.type === 'Component') { requireState(bodies.has(id), '器件快照不完整'); continue; }
     // Invisible attributes may be points at the origin or at the text anchor.
     if (r.type === 'Attribute' && r.bbox.left === r.bbox.right && r.bbox.top === r.bbox.bottom && Number.isFinite(r.bbox.left) && Number.isFinite(r.bbox.top)) continue;
@@ -203,7 +480,10 @@ export async function readScene(
       if (r.componentId) {
         const owner = bodies.get(r.componentId);
         requireState(owner, '丝印归属缺失');
-        if (r.locked) owner.fixed = true;
+        if (r.locked) {
+          owner.fixed = true;
+          owner.fixedReason ??= 'child_lock';
+        }
       }
       silk.push({ id, owner: r.componentId ?? '', type: r.type, layer: r.layerId, locked: r.locked, bounds });
       continue;
@@ -216,11 +496,49 @@ export async function readScene(
     const owner = bodies.get(r.componentId);
     requireState(owner, '封装图元归属缺失');
     owner.bounds = union(owner.bounds, bounds);
-    if (r.locked || r.layerId === 11 || r.layerId === 12 || r.type === 'Via' || r.type === 'Line' || r.type === 'Arc') owner.fixed = true;
+    // Explicit `PrimitiveLock` OR embedded signal-layer copper traces / footprint vias lock the parent component;
+    // normal footprint mechanical holes (NPTH pegs/slots on layer 12), board-edge alignment marks (layer 11),
+    // and non-copper assembly/silk graphics move atomically with `pcb_PrimitiveComponent.modify`.
+    const isEmbeddedCopperOrVia =
+      r.type === 'Via' ||
+      ((r.layerId === 1 || r.layerId === 2 || (r.layerId >= 15 && r.layerId <= 44)) &&
+        r.type !== 'ComponentPad');
+    if (r.locked) {
+      owner.fixed = true;
+      owner.fixedReason ??= 'child_lock';
+    } else if (isEmbeddedCopperOrVia) {
+      owner.fixed = true;
+      owner.fixedReason ??= 'child_copper';
+    }
+    // Capture footprint-internal drill holes / NPTH positioning pegs / slots / vias so ROUTE3D and visual render
+    // know exact copper keepouts inside component footprints while allowing legal under-body routing around them!
+    const isFootprintHole =
+      (r.layerId === 12 && r.type !== 'ComponentPad') ||
+      r.type === 'Via' ||
+      (r.layerId === 11 && (r.type === 'Region' || r.type === 'Fill' || r.type === 'Polyline'));
+    if (isFootprintHole) {
+      const bw = Math.max(1, bounds.maxXNm - bounds.minXNm);
+      const bh = Math.max(1, bounds.maxYNm - bounds.minYNm);
+      const aspect = Math.max(bw, bh) / Math.min(bw, bh);
+      const kind: BodyHole['kind'] =
+        r.type === 'Via'
+          ? 'via'
+          : r.layerId === 11
+            ? 'cutout'
+            : aspect > 1.3
+              ? 'slot'
+              : 'npth';
+      owner.holes ??= [];
+      owner.holes.push({ id, layer: r.layerId, kind, bounds });
+    }
     if (r.type === 'ComponentPad') {
       const number = contacts.get(id);
       requireState(number && typeof r.net === 'string', '缺少脚号或网络');
+      const drill = padDrillMeta.get(id);
       owner.pins.push({ id, number, net: r.net, layer: r.layerId, bounds,
+        ...(drill?.holeWidthNm ? { holeWidthNm: drill.holeWidthNm } : {}),
+        ...(drill?.holeHeightNm ? { holeHeightNm: drill.holeHeightNm } : {}),
+        ...(drill?.metallized !== undefined ? { metallized: drill.metallized } : {}),
         xNm: Math.round((bounds.minXNm + bounds.maxXNm) / 2), yNm: Math.round((bounds.minYNm + bounds.maxYNm) / 2) });
     }
   }
@@ -259,11 +577,18 @@ export async function readScene(
   } catch {
     /* optional in older EasyEDA Pro builds or minimal mocks */
   }
+  const outlineIdsArr = outlineIdSet.size > 1 ? [...outlineIdSet].sort() : undefined;
   return {
     target,
     selected,
     board,
     outlineId,
+    ...(outlineMissing ? { outlineMissing: true } : {}),
+    ...(outlineIdsArr ? { outlineIds: outlineIdsArr } : {}),
+    ...(boardOutlineKind !== 'rect' ? { boardOutlineKind } : {}),
+    ...(boardPolygon ? { boardPolygon } : {}),
+    ...(boardHoles && boardHoles.length > 0 ? { boardHoles } : {}),
+    ...(boardAreaMm2 !== undefined ? { boardAreaMm2 } : {}),
     ...(copperLayers ? { copperLayers } : {}),
     parts,
     silk: silk.sort(order),
