@@ -1,125 +1,388 @@
 {
   "schema": "eda-pi.neural-models.v1",
-  "roster": "tools/MODEL_ROSTER.md",
   "note": "Paths are relative to this manifest. `pcb-gnn/` (Sense) is served by the Rust zero-dep ONNX engine and intentionally not listed here. Neural models only emit priors/candidates/rankings; deterministic legalizers and Rust ROUTE3D keep the final veto.",
   "models": [
     {
       "id": "draft",
       "roster_name": "Draft",
       "family": "sch_layout_gps_v3",
-      "version": "v3",
+      "version": "v3.3-3cad-scratch",
       "path": "sch/sch_layout_gps_v3.onnx",
       "bytes": 7398843,
-      "sha256": "2628427a3e2fdfcb4a1869590683b7ac7b332590c16f1d578aa01bc8d0482383",
-      "source": "tools/pcb-sch-lab/artifacts/v3/sch_layout_gps_v3.onnx",
-      "inputs": { "node_feats": ["N", 44], "adj": [8, "N", "N"], "pin_side_feats": ["N", 12] },
-      "outputs": { "block_pair_logits": ["N", "N"], "flow_coords": ["N", 2], "pin_axis_logits": ["N", 8], "net_policy_logits": ["N", 3], "slot_prior": ["N", 8] }
+      "sha256": "08cb469eeb87f7507dd27736d7c3ddb1771d5029d49f2bb3ae280b963aef606a",
+      "source": "ml-hub/02_draft/candidates/draft_v33_scratch/sch_layout_gps_v3.onnx",
+      "inputs": {
+        "node_feats": [
+          "N",
+          44
+        ],
+        "adj": [
+          8,
+          "N",
+          "N"
+        ],
+        "pin_side_feats": [
+          "N",
+          12
+        ]
+      },
+      "outputs": {
+        "block_pair_logits": [
+          "N",
+          "N"
+        ],
+        "flow_coords": [
+          "N",
+          2
+        ],
+        "pin_axis_logits": [
+          "N",
+          8
+        ],
+        "net_policy_logits": [
+          "N",
+          3
+        ],
+        "slot_prior": [
+          "N",
+          8
+        ]
+      }
     },
     {
       "id": "draft_judge",
       "roster_name": "Draft-Judge",
       "family": "sch_critic_v3",
-      "version": "v3",
+      "version": "v3.3-3cad-scratch",
       "path": "sch/sch_critic_gnn_v3.onnx",
       "bytes": 4300846,
-      "sha256": "96539a6d9bd35d124d7d55c6d9b5feab865f60baa76086d8399f125b4ffa6313",
-      "source": "tools/pcb-sch-lab/artifacts/v3/sch_critic_gnn_v3.onnx",
-      "inputs": { "geom_node_feats": ["N", 36], "geom_adj": [5, "N", "N"] },
-      "outputs": { "readability_score": [1], "node_defect_logits": ["N", 6] }
+      "sha256": "8a549db2bb478aee73df84a36a2c5ed598f67318016fd22eec19622d1cbb2335",
+      "source": "ml-hub/02_draft/candidates/draft_judge_v33_scratch/sch_critic_gnn_v3.onnx",
+      "inputs": {
+        "geom_node_feats": [
+          "N",
+          36
+        ],
+        "geom_adj": [
+          5,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "readability_score": [
+          1
+        ],
+        "node_defect_logits": [
+          "N",
+          6
+        ]
+      }
     },
     {
       "id": "micro_fast",
       "roster_name": "Micro",
       "family": "subcircuit_flow_v3",
-      "version": "v3.5-full120",
+      "version": "v4.0-3cad-scratch-top2",
       "tier": "fast",
-      "path": "micro/subcircuit_flow_v35_grpo_full120.onnx",
+      "path": "micro/flow_v40_3cad_scratch.onnx",
       "bytes": 8847987,
-      "sha256": "6de8b3b294480f615b68b6af70ba4eef80db1ec31db34bcaa59a8fd7b2307a31",
-      "source": "tools/pcb-layout-gen-lab/artifacts/v3_phase35_full120/subcircuit_flow_v35_grpo_full120.onnx",
-      "inputs": { "cond_feats": ["N", 72], "fixed_pose": ["N", 5], "mov_xy_t": ["K", "N", 2], "mov_z_oh": ["K", "N", 9], "ts_embed": [1, 32], "adj": [6, "N", "N"] },
-      "outputs": { "vel_xy": ["K", "N", 2], "pose_logits": ["K", "N", 8] }
+      "sha256": "46f589d631df89343dc790f7b8209ca18783db3298a161bc2be30fdfadb472a0",
+      "source": "ml-hub/04_micro/candidates/micro_v40_turbo_scratch/micro_v40_turbo_scratch_3cad.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          72
+        ],
+        "fixed_pose": [
+          "N",
+          5
+        ],
+        "mov_xy_t": [
+          "K",
+          "N",
+          2
+        ],
+        "mov_z_oh": [
+          "K",
+          "N",
+          9
+        ],
+        "ts_embed": [
+          1,
+          32
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "vel_xy": [
+          "K",
+          "N",
+          2
+        ],
+        "pose_logits": [
+          "K",
+          "N",
+          8
+        ]
+      }
     },
     {
       "id": "micro_turbo",
       "roster_name": "Micro",
       "family": "subcircuit_flow_v3",
-      "version": "v3.6-grpo-domino",
+      "version": "v4.0-3cad-scratch-top4",
       "tier": "turbo",
-      "path": "micro/flow_v36_grpo_domino.onnx",
+      "path": "micro/flow_v40_3cad_scratch.onnx",
       "bytes": 8847987,
-      "sha256": "5eb6d91c8b41180d7ec0c19ca47f6c9fc55687155254ec27b52a071cd334c882",
-      "source": "tools/pcb-layout-gen-lab/artifacts/v36_beat_human/flow_v36_grpo_domino.onnx",
-      "inputs": { "cond_feats": ["N", 72], "fixed_pose": ["N", 5], "mov_xy_t": ["K", "N", 2], "mov_z_oh": ["K", "N", 9], "ts_embed": [1, 32], "adj": [6, "N", "N"] },
-      "outputs": { "vel_xy": ["K", "N", 2], "pose_logits": ["K", "N", 8] }
+      "sha256": "46f589d631df89343dc790f7b8209ca18783db3298a161bc2be30fdfadb472a0",
+      "source": "ml-hub/04_micro/candidates/micro_v40_turbo_scratch/micro_v40_turbo_scratch_3cad.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          72
+        ],
+        "fixed_pose": [
+          "N",
+          5
+        ],
+        "mov_xy_t": [
+          "K",
+          "N",
+          2
+        ],
+        "mov_z_oh": [
+          "K",
+          "N",
+          9
+        ],
+        "ts_embed": [
+          1,
+          32
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "vel_xy": [
+          "K",
+          "N",
+          2
+        ],
+        "pose_logits": [
+          "K",
+          "N",
+          8
+        ]
+      }
     },
     {
       "id": "micro_judge_balanced",
       "roster_name": "Micro-Judge",
-      "family": "pcb_critic_v2",
-      "version": "v2.6-dagger3",
-      "path": "micro/pcb_layout_critic_v26_dagger3.onnx",
-      "bytes": 5211524,
-      "sha256": "47ffd9ff91501eab94d53a3047fb536a52a44dbc5a9ba9dda2252301a21ec167",
-      "source": "tools/pcb-layout-gen-lab/artifacts/v3_phase35/pcb_layout_critic_v26_dagger3.onnx",
-      "inputs": { "cond_feats": ["N", 66], "pose": ["N", 5], "adj": [6, "N", "N"] },
-      "outputs": { "layout_score": [1], "node_defect_logits": ["N", 8], "phys_aux": [2], "pref_score": [1] }
+      "family": "pcb_critic_v3_verihgn",
+      "version": "v3.1-verihgn-bal-scratch",
+      "path": "micro/critic_v31_verihgn_bal.onnx",
+      "bytes": 5364422,
+      "sha256": "5c88a441037f39245789be4fd6e3441c2dd15594603ed44c4b7d247861534e7b",
+      "source": "ml-hub/04_micro/candidates/micro_judge_v31_verihgn_bal_scratch/micro_judge_v31_verihgn_bal_scratch.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          66
+        ],
+        "pose": [
+          "N",
+          5
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "layout_score": [
+          1
+        ],
+        "node_defect_logits": [
+          "N",
+          8
+        ],
+        "phys_aux": [
+          2
+        ],
+        "pref_score": [
+          1
+        ]
+      }
     },
     {
       "id": "micro_judge_copper",
       "roster_name": "Micro-Judge",
-      "family": "pcb_critic_v2",
-      "version": "v2.7-listcal",
-      "path": "micro/critic_v27_listcal.onnx",
-      "bytes": 5211524,
-      "sha256": "7e644d5a1e25cd19a55dc43a1584c7df105905ee3efbfa18746ff6b65e48968a",
-      "source": "tools/pcb-layout-gen-lab/artifacts/v36_beat_human/critic_v27_listcal.onnx",
-      "inputs": { "cond_feats": ["N", 66], "pose": ["N", 5], "adj": [6, "N", "N"] },
-      "outputs": { "layout_score": [1], "node_defect_logits": ["N", 8], "phys_aux": [2], "pref_score": [1] }
+      "family": "pcb_critic_v3_verihgn",
+      "version": "v3.1-verihgn-cu-scratch",
+      "path": "micro/critic_v31_verihgn_cu.onnx",
+      "bytes": 5364422,
+      "sha256": "2773d0173e9f0c46b45787045cf805df5e580d4b13bfd1d3ebc1cdb38f2c4777",
+      "source": "ml-hub/04_micro/candidates/micro_judge_v31_verihgn_cu_scratch/micro_judge_v31_verihgn_cu_scratch.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          66
+        ],
+        "pose": [
+          "N",
+          5
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "layout_score": [
+          1
+        ],
+        "node_defect_logits": [
+          "N",
+          8
+        ],
+        "phys_aux": [
+          2
+        ],
+        "pref_score": [
+          1
+        ]
+      }
     },
     {
       "id": "macro",
       "roster_name": "Macro",
       "family": "boardflow_hg",
-      "version": "v2.1-sch-compact",
+      "version": "v2.5-3cad-scratch",
       "path": "macro/boardflow_hg_v21_sch_compact.onnx",
       "bytes": 6852854,
-      "sha256": "2ce0c7b429e034e6fca87bd60853fdc3194736ade2402343755b05405579ffc4",
-      "source": "tools/pcb-macro-lab/v21_closure/artifacts/boardflow_hg_v21_sch_compact.onnx",
+      "sha256": "5880a55dbb3f5f8488c039f0a34dfc2d622c8b11158471e48219cd781d18ee98",
+      "source": "ml-hub/03_macro/candidates/macro_v25_scratch/boardflow_hg_v21_sch_compact.onnx",
       "inputs": {
-        "Xv": ["V", 32],
-        "Xu": ["U", 16],
-        "Xp": ["P", 16],
-        "b": ["B", 72],
-        "pad_comp": ["P"],
-        "pad_role": ["P", 3],
-        "pad_to_nc": ["P"],
-        "nc_comp": ["M_nc"],
-        "nc_net": ["M_nc"],
-        "nc_to_nm": ["M_nc"],
-        "nm_net": ["M_nm"],
-        "nc_same_mod_cnt": ["M_nc"],
-        "net_type": ["U"],
-        "net_deg_pad": ["U"],
-        "net_deg_comp": ["U"],
-        "net_deg_mod": ["U"],
-        "group": ["V"],
-        "mod_board_id": ["K"],
-        "node_board_id": ["V"],
-        "lock_mask": ["V"],
-        "q_lock": ["V", 2],
-        "pose_lock": ["V"],
-        "Xs": ["V", 12],
-        "sch_valid": ["V", 1],
-        "sch_q": ["V", 1],
-        "sch_edge_index": [2, "E"],
-        "sch_edge_attr": ["E", 6],
-        "has_sch": ["B", 1]
+        "Xv": [
+          "V",
+          32
+        ],
+        "Xu": [
+          "U",
+          16
+        ],
+        "Xp": [
+          "P",
+          16
+        ],
+        "b": [
+          "B",
+          72
+        ],
+        "pad_comp": [
+          "P"
+        ],
+        "pad_role": [
+          "P",
+          3
+        ],
+        "pad_to_nc": [
+          "P"
+        ],
+        "nc_comp": [
+          "M_nc"
+        ],
+        "nc_net": [
+          "M_nc"
+        ],
+        "nc_to_nm": [
+          "M_nc"
+        ],
+        "nm_net": [
+          "M_nm"
+        ],
+        "nc_same_mod_cnt": [
+          "M_nc"
+        ],
+        "net_type": [
+          "U"
+        ],
+        "net_deg_pad": [
+          "U"
+        ],
+        "net_deg_comp": [
+          "U"
+        ],
+        "net_deg_mod": [
+          "U"
+        ],
+        "group": [
+          "V"
+        ],
+        "mod_board_id": [
+          "K"
+        ],
+        "node_board_id": [
+          "V"
+        ],
+        "lock_mask": [
+          "V"
+        ],
+        "q_lock": [
+          "V",
+          2
+        ],
+        "pose_lock": [
+          "V"
+        ],
+        "Xs": [
+          "V",
+          12
+        ],
+        "sch_valid": [
+          "V",
+          1
+        ],
+        "sch_q": [
+          "V",
+          1
+        ],
+        "sch_edge_index": [
+          2,
+          "E"
+        ],
+        "sch_edge_attr": [
+          "E",
+          6
+        ],
+        "has_sch": [
+          "B",
+          1
+        ]
       },
       "outputs": {
-        "q_pred": ["V", 2],
-        "pose_logits": ["V", 8],
-        "halo_log_pred": ["V", 4]
+        "q_pred": [
+          "V",
+          2
+        ],
+        "pose_logits": [
+          "V",
+          8
+        ],
+        "halo_log_pred": [
+          "V",
+          4
+        ]
       }
     }
   ]
