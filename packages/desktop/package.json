@@ -1,7 +1,7 @@
 {
   "name": "@eda-pi/desktop",
   "productName": "JLC EDA-Pi Agents",
-  "version": "0.2.0-beta.1",
+  "version": "0.3.0-beta.1",
   "private": true,
   "description": "Desktop shell for JLC EDA-Pi Agents",
   "author": "EDA-Pi Agents contributors",

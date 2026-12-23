@@ -13,7 +13,7 @@
   - 预发布频道：`-alpha.N`（内部联调）→ `-beta.N`（公开/内测 Beta）→ `-rc.N`（发布候选，仅修阻断项）。
 
 ### 单一真相源与全包锁步（Lockstep）
-唯一真相源为仓库根 [package.json](../package.json) 的 `version` 字段，由 [scripts/version.mjs](../scripts/version.mjs) 统一读写与门禁校验（`pnpm run version:check` 在 `pnpm run release` 前自动执行）：
+唯一真相源为仓库根 [package.json](../package.json) 的 `version` 字段，由 [scripts/version.mjs](../scripts/version.mjs) 统一读写与门禁校验（`bun run version:check` 在 `bun run release` 前自动执行）：
 
 1. `package.json`
 2. `packages/protocol/package.json`
@@ -25,8 +25,8 @@
 
 同步升版命令：
 ```bash
-pnpm run version:set 0.2.0-beta.2
-pnpm run version:check
+bun run version:set 0.3.0-beta.1
+bun run version:check
 ```
 
 ---
@@ -41,4 +41,4 @@ pnpm run version:check
    - 由 `packages/agent-assets/models/manifest.json` 按模型独立治理版本号与 `sha256`（`Draft`、`Draft-Judge`、`Macro`、`Micro`、`Micro-Judge` 及 Rust `Sense`），发版时汇总写入 `release/manifest.json`。
 3. **蒸馏知识包与用户持久化数据**：
    - `distilled-rag-pack.json` 独立维护 `schema_version`（当前 `4.0.0`）。
-   - **升级保护契约**：跨 Beta 升级时，用户私有资产与运行目录（`data/memory/parts-memory.db`、`parts-vectors.db`、`release/agent/workspaces/`、`release/agent/pi-home/{auth.json,models.json,sessions}`、`packages/pinion-ui/data/pinion.db`）**严禁被覆盖或清空**。
+   - **升级保护契约**：默认发行形态为 **标准桌面发行安装包（Windows NSIS `*-setup.exe` / Linux `.deb`，全链路内置 Bun + 零 Python `onnxruntime-node` DirectML/CPU + 离线 Embedding/Reranker 引擎，产出至 `release/dist/` 并附 `SHA256SUMS.txt`）**。跨 Beta 升级时，用户私有资产与运行目录（桌面安装版默认 `%APPDATA%\JLC EDA-Pi Agents\` 或显式 `portable.txt` / `EDA-Pi-Data\`，以及源码运行态的 `data/memory/parts-memory.db`、`parts-vectors.db`、`release/agent/workspaces/`、`release/agent/pi-home/{auth.json,models.json,sessions}`、`packages/pinion-ui/data/pinion.db`）**严禁被覆盖或清空**。

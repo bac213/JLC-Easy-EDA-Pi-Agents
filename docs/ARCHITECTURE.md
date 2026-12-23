@@ -254,17 +254,14 @@ nets:
 
 ---
 
-## 8. 统一构建与同步更新闭环
+## 8. 统一构建与默认桌面安装包发行闭环
 
-1. **统一版本号**：根目录 `package.json` 维护统一版本，构建时写入 `release/manifest.json`、`eext-shell/extension.json` 与 `agent-daemon`。
-2. **一键打包**：`pnpm run release` = `pnpm run build`（依次编译 `protocol` → `eext-shell`（打包 `.eext`）→ `agent-daemon`）+ `node scripts/bundle-release.mjs`。后者会：
-   - `pnpm deploy` 出守护进程及其生产依赖（含内置 `@earendil-works/pi-coding-agent`）；
-   - 在 `packages/pinion-ui` 执行 `bun run build`（Next `output: "standalone"`，`outputFileTracingRoot` 锁定到该包，避免把仓库其它内容与 pi 凭据追踪进产物），把 standalone 产物、`.next/static` 收拢到 `release/pinion/`，并剔除本地 `.env`；
-   - `scripts/fetch-bun.mjs` 下载对应平台/架构的官方便携 Bun，校验 SHA-256 并自检版本后放到 `release/bun/`；
-   - 写出 `manifest.json`（含 `bundledBunVersion`、`consoleRelativePath`、`launcherRelativePath`）与 `start-eda-pi.ps1`。
-   - 打包先在临时目录组装，成功后才更新发布文件。物料库、会话、工作区和 Pinion 数据库留在原路径。验证时可用 `--out-dir <临时目录>` 或 `RELEASE_DIR` 指定独立输出。
-3. **启动**：`node scripts/launch.mjs`（或双击 `start-eda-pi.ps1`）按需拉起守护进程（`127.0.0.1:49620` 已在监听则跳过），用包内 Bun 启动 `pinion/server.js`，轮询 `/api/health` 通过后打开浏览器；`PINION_HOST`/`PINION_PORT` 可覆盖默认 `127.0.0.1:49630`，`EDA_NO_BROWSER=1` 可只起服务不开浏览器。守护进程本身不再托管前端，访问其静态路径会提示改用上述启动器。
-4. **运行时自检与同步更新**：
-   - 在 Web UI 点击「检查更新」后，`agent-daemon` 同步更新自身、Web UI 静态资源以及相对路径 `./ext/eda-pi-bridge.eext`；
-   - 若 `.eext` 壳版本号未变更，重启本地服务后直接生效，**无需重新导入 `.eext`**；
-   - 仅当 `shellVersion` 变更时，UI 顶部弹出横幅并展示 `./ext/eda-pi-bridge.eext` 绝对路径，引导用户一键覆盖导入。
+1. **统一版本号**：根目录 `package.json` 维护统一版本（`bun run version:check` 校验全仓 7 处清单锁步），构建时写入 `release/manifest.json`。
+2. **默认一键发行**：`bun run release` = `bun run release:runtime`（编译 `protocol` → `agent-daemon` + `scripts/bundle-release.mjs` 精简运行时、构建 `pinion-ui` standalone、准备便携 `bun.exe` 与离线 Embedding/Reranker 模型）+ `bun run build:desktop` + `scripts/pack-release.mjs`（调用 `electron-builder` 离线封装标准桌面安装包并输出到 `release/dist/`）：
+   - `scripts/prune-runtime.mjs` 负责跨平台二进制裁剪与安全瘦身（剔除 `onnxruntime-web`、非目标平台 `onnxruntime-node`/`koffi`、`@img/sharp-*` 轻量桩、`pdf-lib`/`pdfjs-dist` 冗余构建、`.map`/`.d.ts`、Pinion 泄露源码及 Electron 多余语言包），`agent/node_modules` 与桌面壳共享同一精简管线；
+   - `packages/desktop/scripts/stage-runtime.cjs` 离线部署精简运行时、内置零 Python `ort_worker.mjs` + `onnxruntime-node`（DirectML GPU / CPU）、离线 Embedding/Reranker 引擎、Rust `eda-core-cli`、嘉立创桥接扩展 `.eext` 及默认原生 `anymd` `mcp.json`，零网络依赖；
+   - 最终产出标准桌面发行安装包 `release/dist/JLC-EDA-Pi-Agents-<version>-win-x64-setup.exe`（Linux 为 `.deb`，另保留可选 `--portable` 便携打包开关）及 `release/dist/SHA256SUMS.txt`，同步写入 `release/manifest.json`（含 `distribution: "electron-installer"`、`runtime: "bun"` 与 `installerArtifact` 摘要）。
+3. **零 Node / 零 Python 启动与数据目录隔离**：
+   - 桌面壳、`agent-daemon`、`pinion/server.js`、Pi 子进程、7 个自研 ONNX 神经模型（`ort_worker.mjs` + `onnxruntime-node` DirectML/CPU）、离线 RAG 引擎（`embeddinggemma-2-ONNX` + `gte-multilingual-reranker-base`）与 `pdf_reader` MCP 全部运行在内置 `bun.exe` / 原生二进制上，安装完成直接双击桌面快捷方式打开，不依赖系统 Node.js、pnpm 或 Python（仅 NVIDIA CUDA 高级加速可选配置 Python）；
+   - 安装目录仅放只读程序与大体积模型资产，用户可写数据默认隔离存放在 `%APPDATA%\JLC EDA-Pi Agents`（跨升级/卸载保留，且不重复拷贝数百 MB 只读模型）；若在程序同目录放置 `portable.txt` 或 `EDA-Pi-Data/` 目录也可按需切换为绿色便携数据目录。
+   - 若仅需纯浏览器无桌面壳启动，可在 `release/` 目录运行 `start-eda-pi.cmd` / `start-eda-pi.ps1` / `start-eda-pi.sh`（同样完全使用内置 `bun` 运行时）。
