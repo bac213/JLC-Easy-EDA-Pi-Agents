@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+.venv/
+.venv-ort/
 
 # Build & release outputs
 dist/
@@ -17,6 +19,8 @@ tmp/
 
 # Local runtime state & databases
 .eda-agent/
+data/memory/
+packages/agent-daemon/pi-home/
 packages/pinion-ui/data/*
 !packages/pinion-ui/data/.gitkeep
 *.db
@@ -37,44 +41,7 @@ Thumbs.db
 .idea/
 .vscode/
 
-# PCB GNN Lab (raw KiCad boards, cached datasets, checkpoints & lab binary artifacts)
-tools/pcb-gnn-lab/.venv/
-tools/pcb-gnn-lab/data/raw/
-tools/pcb-gnn-lab/data/raw_*/
-tools/pcb-gnn-lab/data/external_val/
-tools/pcb-gnn-lab/data/processed/
-tools/pcb-gnn-lab/data/processed_*/
-tools/pcb-gnn-lab/data/cache/
-tools/pcb-gnn-lab/data/cache_*/
-tools/pcb-gnn-lab/checkpoints/
-tools/pcb-gnn-lab/checkpoints_*/
-tools/pcb-gnn-lab/artifacts/**/*.onnx
-tools/pcb-gnn-lab/artifacts/**/*.onnx.data
-tools/pcb-gnn-lab/artifacts/**/*.npz
-tools/pcb-gnn-lab/artifacts/**/*.bin
-tools/pcb-gnn-lab/artifacts/**/*.jsonl
-tools/pcb-gnn-lab/artifacts/**/*.pt
-tools/pcb-gnn-lab/artifacts/**/*.pth
-tools/pcb-gnn-lab/**/__pycache__/
-tools/pcb-layout-gen-lab/data/
-tools/pcb-layout-gen-lab/checkpoints*/
-tools/pcb-layout-gen-lab/artifacts/**/*.onnx
-tools/pcb-layout-gen-lab/artifacts/**/*.onnx.data
-tools/pcb-layout-gen-lab/artifacts/**/*.pt
-tools/pcb-layout-gen-lab/artifacts/**/*.pth
-tools/pcb-layout-gen-lab/artifacts/**/*.npz
-tools/pcb-layout-gen-lab/**/__pycache__/
-tools/pcb-floorplan-lab/data/
-tools/pcb-floorplan-lab/checkpoints*/
-tools/pcb-floorplan-lab/artifacts/**/*.onnx
-tools/pcb-floorplan-lab/artifacts/**/*.pt
-tools/pcb-floorplan-lab/**/__pycache__/
-tools/pcb-sch-lab/data/
-tools/pcb-sch-lab/checkpoints*/
-tools/pcb-sch-lab/artifacts/**/*.onnx
-tools/pcb-sch-lab/artifacts/**/*.onnx.data
-tools/pcb-sch-lab/artifacts/**/*.pt
-tools/pcb-sch-lab/artifacts/**/*.pth
-tools/pcb-sch-lab/artifacts/**/*.npz
-tools/pcb-sch-lab/**/__pycache__/
+# Local ML hub & Python caches
+ml-hub/
+__pycache__/
 *.pyc
