@@ -64,113 +64,209 @@ const FALLBACK_CATALOG_CODES = {
   '色环/插件电感': '010323',
   '磁珠': '01171512',
   '贴片磁珠': '01171512',
+  'NTC热敏电阻': '013625',
+  '超级电容': '010212',
+  '法拉电容': '010212',
+  '铝电解电容': '010203',
+  '贴片电解电容': '010204',
 };
 
 const SERIES_TARGETS = [
-  // 1. 厚声 UNI-ROYAL 1% 厚膜（主力铺满 E96）
-  { kw: '0402WGF', pages: 16, fallbackCat: '010106' },
-  { kw: '0603WAF', pages: 16, fallbackCat: '010106' },
-  { kw: '0805W8F', pages: 14, fallbackCat: '010106' },
-  { kw: '1206W4F', pages: 12, fallbackCat: '010106' },
-  { kw: '0201WMF', pages: 4, fallbackCat: '010106' },
-  { kw: '25121WF', pages: 4, fallbackCat: '010106' },
-  // 2. 国巨 YAGEO 厚膜
-  { kw: 'RC0402FR-07', pages: 4, fallbackCat: '010106' },
-  { kw: 'RC0603FR-07', pages: 4, fallbackCat: '010106' },
-  { kw: 'RC0805FR-07', pages: 3, fallbackCat: '010106' },
-  { kw: 'RC1206FR-07', pages: 3, fallbackCat: '010106' },
+  // 1. 厚声 UNI-ROYAL 1% 厚膜（主力铺满 E96，覆盖 0201~2512）
+  { kw: '0402WGF', pages: 18, fallbackCat: '010106' },
+  { kw: '0603WAF', pages: 18, fallbackCat: '010106' },
+  { kw: '0805W8F', pages: 18, fallbackCat: '010106' },
+  { kw: '1206W4F', pages: 16, fallbackCat: '010106' },
+  { kw: '0201WMF', pages: 10, fallbackCat: '010106' },
+  { kw: '2010W2F', pages: 4, fallbackCat: '010106' },
+  { kw: '25121WF', pages: 8, fallbackCat: '010106' },
+  // 2. 国巨 YAGEO 厚膜（全封装补充 + 车规）
+  { kw: 'RC0201FR-07', pages: 4, fallbackCat: '010106' },
+  { kw: 'RC0402FR-07', pages: 6, fallbackCat: '010106' },
+  { kw: 'RC0603FR-07', pages: 6, fallbackCat: '010106' },
+  { kw: 'RC0805FR-07', pages: 6, fallbackCat: '010106' },
+  { kw: 'RC1206FR-07', pages: 6, fallbackCat: '010106' },
+  { kw: 'RC2512FK-07', pages: 4, fallbackCat: '010106' },
   // 3. 精密低温漂薄膜电阻（0.1% / 10~25ppm）
-  { kw: 'RT0402', pages: 2, fallbackCat: '010106' },
-  { kw: 'RT0603', pages: 3, fallbackCat: '010106' },
-  { kw: 'RT0805', pages: 2, fallbackCat: '010106' },
-  { kw: 'ERA2A', pages: 1, fallbackCat: '010106' },
-  { kw: 'ERA3A', pages: 2, fallbackCat: '010106' },
-  { kw: 'AR02BTC', pages: 1, fallbackCat: '010106' },
-  { kw: 'AR03BTC', pages: 2, fallbackCat: '010106' },
-  { kw: 'AR05BTC', pages: 1, fallbackCat: '010106' },
-  { kw: 'RG1608', pages: 1, fallbackCat: '010106' },
-  // 4. 毫欧合金采样 / 车规 / 抗浪涌 / 高压电阻
-  { kw: 'RL0603', pages: 1, fallbackCat: '010120' },
-  { kw: 'RL1206', pages: 2, fallbackCat: '010120' },
-  { kw: 'LR2512', pages: 2, fallbackCat: '010120' },
-  { kw: 'WSL2512', pages: 1, fallbackCat: '010120' },
-  { kw: 'CS2512', pages: 1, fallbackCat: '010120' },
-  { kw: 'STE2512', pages: 1, fallbackCat: '010120' },
+  { kw: 'RT0402', pages: 4, fallbackCat: '010106' },
+  { kw: 'RT0603', pages: 4, fallbackCat: '010106' },
+  { kw: 'RT0805', pages: 4, fallbackCat: '010106' },
+  { kw: 'RT1206', pages: 3, fallbackCat: '010106' },
+  { kw: 'ERA2A', pages: 2, fallbackCat: '010106' },
+  { kw: 'ERA3A', pages: 3, fallbackCat: '010106' },
+  { kw: 'ERA6A', pages: 2, fallbackCat: '010106' },
+  { kw: 'AR02BTC', pages: 2, fallbackCat: '010106' },
+  { kw: 'AR03BTC', pages: 3, fallbackCat: '010106' },
+  { kw: 'AR05BTC', pages: 2, fallbackCat: '010106' },
+  { kw: 'RG1608', pages: 2, fallbackCat: '010106' },
+  { kw: 'RN73', pages: 2, fallbackCat: '010106' },
+  // 4. 毫欧合金采样 / 车规 / 抗浪涌 / 高压 / 排阻 / NTC / 电位器
+  { kw: 'RL0603', pages: 2, fallbackCat: '010120' },
+  { kw: 'RL0805', pages: 2, fallbackCat: '010120' },
+  { kw: 'RL1206', pages: 3, fallbackCat: '010120' },
+  { kw: 'RL2512', pages: 3, fallbackCat: '010120' },
+  { kw: 'LR1206', pages: 2, fallbackCat: '010120' },
+  { kw: 'LR2512', pages: 3, fallbackCat: '010120' },
+  { kw: 'WSL1206', pages: 2, fallbackCat: '010120' },
+  { kw: 'WSL2512', pages: 2, fallbackCat: '010120' },
+  { kw: 'CS1206', pages: 2, fallbackCat: '010120' },
+  { kw: 'CS2512', pages: 2, fallbackCat: '010120' },
+  { kw: 'STE2512', pages: 2, fallbackCat: '010120' },
   { kw: 'AC0402FR', pages: 2, fallbackCat: '010106' },
   { kw: 'AC0603FR', pages: 2, fallbackCat: '010106' },
-  { kw: 'ESR03', pages: 1, fallbackCat: '010106' },
-  { kw: 'RVC0603', pages: 1, fallbackCat: '010106' },
-  // 5. MLCC 陶瓷电容系列（三星/村田/国巨/TDK/三环 × C0G/X7R/X5R/车规/射频）
-  { kw: 'CL05B', pages: 3, fallbackCat: '010201' },
-  { kw: 'CL05C', pages: 3, fallbackCat: '010201' },
-  { kw: 'CL05A', pages: 2, fallbackCat: '010201' },
-  { kw: 'CL10B', pages: 3, fallbackCat: '010201' },
-  { kw: 'CL10C', pages: 2, fallbackCat: '010201' },
-  { kw: 'CL10A', pages: 2, fallbackCat: '010201' },
-  { kw: 'CL21B', pages: 3, fallbackCat: '010201' },
-  { kw: 'CL21A', pages: 2, fallbackCat: '010201' },
-  { kw: 'CL31B', pages: 2, fallbackCat: '010201' },
-  { kw: 'GRM155', pages: 3, fallbackCat: '010201' },
-  { kw: 'GRM188', pages: 3, fallbackCat: '010201' },
-  { kw: 'GRM21B', pages: 2, fallbackCat: '010201' },
-  { kw: 'GCM155', pages: 2, fallbackCat: '010201' },
-  { kw: 'GCM188', pages: 2, fallbackCat: '010201' },
-  { kw: 'GJM155', pages: 2, fallbackCat: '010201' },
-  { kw: 'CC0402', pages: 2, fallbackCat: '010201' },
-  { kw: 'CC0603', pages: 2, fallbackCat: '010201' },
+  { kw: 'ESR03', pages: 2, fallbackCat: '010106' },
+  { kw: 'RVC0603', pages: 2, fallbackCat: '010106' },
+  { kw: '4D02WG', pages: 2, fallbackCat: '010103' },
+  { kw: '4D03WG', pages: 2, fallbackCat: '010103' },
+  { kw: 'YC124', pages: 2, fallbackCat: '010103' },
+  { kw: 'YC164', pages: 2, fallbackCat: '010103' },
+  { kw: 'NCP15', pages: 2, fallbackCat: '013625' },
+  { kw: 'NCP18', pages: 2, fallbackCat: '013625' },
+  { kw: 'SDNT1005', pages: 2, fallbackCat: '013625' },
+  { kw: 'SDNT1608', pages: 2, fallbackCat: '013625' },
+  { kw: '3296W', pages: 2, fallbackCat: '010109' },
+  { kw: 'TC33X', pages: 2, fallbackCat: '010109' },
+  // 5. MLCC 陶瓷电容系列（三星/村田/国巨/TDK/太阳诱电/三环/风华 × 0201~1210 + 高压 + 车规 + 射频）
+  { kw: 'CL03A', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL03B', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL03C', pages: 3, fallbackCat: '010201' },
+  { kw: 'GRM033', pages: 4, fallbackCat: '010201' },
+  { kw: 'CC0201', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL05B', pages: 4, fallbackCat: '010201' },
+  { kw: 'CL05C', pages: 4, fallbackCat: '010201' },
+  { kw: 'CL05A', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL10B', pages: 4, fallbackCat: '010201' },
+  { kw: 'CL10C', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL10A', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL21B', pages: 4, fallbackCat: '010201' },
+  { kw: 'CL21C', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL21A', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL31B', pages: 4, fallbackCat: '010201' },
+  { kw: 'CL31A', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL32B', pages: 3, fallbackCat: '010201' },
+  { kw: 'CL32A', pages: 2, fallbackCat: '010201' },
+  { kw: 'GRM155', pages: 5, fallbackCat: '010201' },
+  { kw: 'GRM188', pages: 5, fallbackCat: '010201' },
+  { kw: 'GRM21B', pages: 4, fallbackCat: '010201' },
+  { kw: 'GRM31C', pages: 4, fallbackCat: '010201' },
+  { kw: 'GRM32E', pages: 3, fallbackCat: '010201' },
+  { kw: 'GCM155', pages: 3, fallbackCat: '010201' },
+  { kw: 'GCM188', pages: 3, fallbackCat: '010201' },
+  { kw: 'GJM155', pages: 3, fallbackCat: '010201' },
+  { kw: 'CC0402', pages: 4, fallbackCat: '010201' },
+  { kw: 'CC0603', pages: 4, fallbackCat: '010201' },
+  { kw: 'CC0805', pages: 4, fallbackCat: '010201' },
+  { kw: 'CC1206', pages: 4, fallbackCat: '010201' },
   { kw: 'AC0603KR', pages: 2, fallbackCat: '010201' },
-  { kw: 'CGA3', pages: 2, fallbackCat: '010201' },
-  { kw: 'TCC0402', pages: 2, fallbackCat: '010201' },
-  { kw: 'TCC0603', pages: 2, fallbackCat: '010201' },
-  // 6. 固态 / 钽 / 薄膜电容
-  { kw: 'TAJA', pages: 1, fallbackCat: '010202' },
-  { kw: 'TAJB', pages: 1, fallbackCat: '010202' },
-  { kw: 'TPSB', pages: 1, fallbackCat: '010202' },
-  { kw: 'ECAS', pages: 1, fallbackCat: '010216' },
-  { kw: 'CBB22', pages: 1, fallbackCat: '010214' },
+  { kw: 'C1005X', pages: 3, fallbackCat: '010201' },
+  { kw: 'C1608X', pages: 3, fallbackCat: '010201' },
+  { kw: 'C2012X', pages: 3, fallbackCat: '010201' },
+  { kw: 'C3216X', pages: 3, fallbackCat: '010201' },
+  { kw: 'CGA3', pages: 3, fallbackCat: '010201' },
+  { kw: 'CGA4', pages: 2, fallbackCat: '010201' },
+  { kw: 'TCC0402', pages: 3, fallbackCat: '010201' },
+  { kw: 'TCC0603', pages: 3, fallbackCat: '010201' },
+  { kw: 'TCC0805', pages: 3, fallbackCat: '010201' },
+  { kw: 'TCC1206', pages: 3, fallbackCat: '010201' },
+  { kw: '1206 1kV 贴片电容', pages: 2, fallbackCat: '010201' },
+  { kw: '1206 2kV 贴片电容', pages: 2, fallbackCat: '010201' },
+  { kw: '1210 100V 贴片电容', pages: 2, fallbackCat: '010201' },
+  // 6. 铝电解 / 固态聚合物 / 钽 / 薄膜 / 安规 / 超级电容
+  { kw: 'RVT 贴片铝电解', pages: 4, fallbackCat: '010204' },
+  { kw: '贴片铝电解电容', pages: 5, fallbackCat: '010204' },
+  { kw: '直插铝电解电容', pages: 5, fallbackCat: '010203' },
+  { kw: 'EEEFK', pages: 2, fallbackCat: '010204' },
+  { kw: '固态电解电容', pages: 4, fallbackCat: '010216' },
+  { kw: 'ECAS', pages: 2, fallbackCat: '010216' },
+  { kw: 'SVPF', pages: 2, fallbackCat: '010216' },
+  { kw: 'SEPC', pages: 2, fallbackCat: '010216' },
+  { kw: 'TAJA', pages: 3, fallbackCat: '010202' },
+  { kw: 'TAJB', pages: 3, fallbackCat: '010202' },
+  { kw: 'TAJC', pages: 2, fallbackCat: '010202' },
+  { kw: 'TPSB', pages: 2, fallbackCat: '010202' },
+  { kw: 'T491', pages: 3, fallbackCat: '010202' },
+  { kw: 'CBB22', pages: 3, fallbackCat: '010214' },
+  { kw: 'MKP62', pages: 2, fallbackCat: '010209' },
+  { kw: '安规电容 X2', pages: 3, fallbackCat: '010209' },
+  { kw: '安规电容 Y2', pages: 2, fallbackCat: '010209' },
+  { kw: '超级电容 法拉电容', pages: 3, fallbackCat: '010212' },
   // 7. 高频射频 / 功率 / 一体成型电感 & 磁珠共模
   { kw: '1210POC', pages: 2, fallbackCat: '010302' },
-  { kw: 'LQW15AN', pages: 3, fallbackCat: '010302' },
-  { kw: 'LQW18AN', pages: 2, fallbackCat: '010302' },
-  { kw: 'LQG15HS', pages: 2, fallbackCat: '010302' },
-  { kw: 'LQG15HN', pages: 2, fallbackCat: '010302' },
-  { kw: 'LQM18FN', pages: 1, fallbackCat: '010302' },
-  { kw: 'SDCL1005', pages: 2, fallbackCat: '010302' },
+  { kw: '0402CS', pages: 3, fallbackCat: '010302' },
+  { kw: '0603CS', pages: 3, fallbackCat: '010302' },
+  { kw: 'LQW15AN', pages: 4, fallbackCat: '010302' },
+  { kw: 'LQW18AN', pages: 3, fallbackCat: '010302' },
+  { kw: 'LQG15HS', pages: 3, fallbackCat: '010302' },
+  { kw: 'LQG15HN', pages: 3, fallbackCat: '010302' },
+  { kw: 'LQM18FN', pages: 2, fallbackCat: '010302' },
+  { kw: 'LQH32', pages: 2, fallbackCat: '010305' },
+  { kw: 'DFE2520', pages: 2, fallbackCat: '010324' },
+  { kw: 'SDCL0603', pages: 3, fallbackCat: '010302' },
+  { kw: 'SDCL1005', pages: 3, fallbackCat: '010302' },
+  { kw: 'MLG0603', pages: 3, fallbackCat: '010302' },
+  { kw: 'MLG1005', pages: 3, fallbackCat: '010302' },
   { kw: 'VHF100505', pages: 2, fallbackCat: '010302' },
-  { kw: 'SWPA3015S', pages: 2, fallbackCat: '010305' },
-  { kw: 'SWPA4020S', pages: 2, fallbackCat: '010305' },
-  { kw: 'SWPA5040S', pages: 2, fallbackCat: '010305' },
-  { kw: 'SWPA6045S', pages: 2, fallbackCat: '010305' },
-  { kw: 'MWSA0402', pages: 2, fallbackCat: '010324' },
-  { kw: 'MWSA0603', pages: 2, fallbackCat: '010324' },
-  { kw: 'FXL0420', pages: 2, fallbackCat: '010324' },
-  { kw: 'FXL0530', pages: 2, fallbackCat: '010324' },
-  { kw: 'FNR4030S', pages: 2, fallbackCat: '010305' },
-  { kw: 'NR3015', pages: 2, fallbackCat: '010305' },
-  { kw: 'IHLP2525', pages: 2, fallbackCat: '010324' },
-  { kw: 'XAL4020', pages: 2, fallbackCat: '010324' },
-  { kw: 'CDRH127', pages: 2, fallbackCat: '010305' },
-  { kw: 'BLM15', pages: 2, fallbackCat: '01171512' },
-  { kw: 'BLM18', pages: 2, fallbackCat: '01171512' },
-  { kw: 'UPZ1608', pages: 2, fallbackCat: '01171512' },
-  { kw: 'DLW21SN', pages: 2, fallbackCat: '010315' },
+  { kw: 'SWPA2520S', pages: 3, fallbackCat: '010305' },
+  { kw: 'SWPA3015S', pages: 3, fallbackCat: '010305' },
+  { kw: 'SWPA4018S', pages: 3, fallbackCat: '010305' },
+  { kw: 'SWPA4020S', pages: 3, fallbackCat: '010305' },
+  { kw: 'SWPA5040S', pages: 3, fallbackCat: '010305' },
+  { kw: 'SWPA6045S', pages: 3, fallbackCat: '010305' },
+  { kw: 'SWPA8040S', pages: 3, fallbackCat: '010305' },
+  { kw: 'WPN2520', pages: 2, fallbackCat: '010305' },
+  { kw: 'MWSA0402', pages: 3, fallbackCat: '010324' },
+  { kw: 'MWSA0503', pages: 3, fallbackCat: '010324' },
+  { kw: 'MWSA0603', pages: 3, fallbackCat: '010324' },
+  { kw: 'MWSA1004', pages: 3, fallbackCat: '010324' },
+  { kw: 'FXL0420', pages: 3, fallbackCat: '010324' },
+  { kw: 'FXL0530', pages: 3, fallbackCat: '010324' },
+  { kw: 'FXL0630', pages: 3, fallbackCat: '010324' },
+  { kw: 'FNR3015S', pages: 2, fallbackCat: '010305' },
+  { kw: 'FNR4030S', pages: 3, fallbackCat: '010305' },
+  { kw: 'FNR6045S', pages: 3, fallbackCat: '010305' },
+  { kw: 'NR3015', pages: 3, fallbackCat: '010305' },
+  { kw: 'NR4018', pages: 2, fallbackCat: '010305' },
+  { kw: 'NR6045', pages: 2, fallbackCat: '010305' },
+  { kw: 'VLS2520', pages: 2, fallbackCat: '010305' },
+  { kw: 'SLF7045', pages: 2, fallbackCat: '010305' },
+  { kw: 'IHLP2525', pages: 3, fallbackCat: '010324' },
+  { kw: 'IHLP4040', pages: 2, fallbackCat: '010324' },
+  { kw: 'XAL4020', pages: 3, fallbackCat: '010324' },
+  { kw: 'XAL5030', pages: 2, fallbackCat: '010324' },
+  { kw: 'CDRH5D28', pages: 2, fallbackCat: '010305' },
+  { kw: 'CDRH127', pages: 3, fallbackCat: '010305' },
+  { kw: 'BLM03', pages: 2, fallbackCat: '01171512' },
+  { kw: 'BLM15', pages: 3, fallbackCat: '01171512' },
+  { kw: 'BLM18', pages: 3, fallbackCat: '01171512' },
+  { kw: 'BLM21', pages: 2, fallbackCat: '01171512' },
+  { kw: 'MPZ1608', pages: 2, fallbackCat: '01171512' },
+  { kw: 'GZ1608', pages: 2, fallbackCat: '01171512' },
+  { kw: 'UPZ1608', pages: 3, fallbackCat: '01171512' },
+  { kw: 'DLW21SN', pages: 3, fallbackCat: '010315' },
+  { kw: 'DLW31SN', pages: 2, fallbackCat: '010315' },
+  { kw: 'ACM2012', pages: 2, fallbackCat: '010315' },
+  { kw: 'ACM4520', pages: 2, fallbackCat: '010315' },
 ];
 
 function parseArgs(argv) {
   const args = {
-    dbPath: path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'parts-memory.db'),
+    dbPath: path.join(repoRoot, 'data', 'memory', 'parts-memory.db'),
     concurrency: 2,
-    delayMs: 420,
-    gapLimit: 360,
+    delayMs: 360,
+    gapLimit: 1200,
+    maxNew: 20000,
     skipGaps: false,
+    noPack: false,
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--db' && argv[i + 1]) args.dbPath = path.resolve(argv[++i]);
     else if (a === '--concurrency' && argv[i + 1]) args.concurrency = Math.max(1, Math.min(4, Number(argv[++i]) || 2));
-    else if (a === '--delay-ms' && argv[i + 1]) args.delayMs = Math.max(200, Number(argv[++i]) || 420);
-    else if (a === '--gap-limit' && argv[i + 1]) args.gapLimit = Math.max(0, Number(argv[++i]) || 360);
+    else if (a === '--delay-ms' && argv[i + 1]) args.delayMs = Math.max(180, Number(argv[++i]) || 360);
+    else if (a === '--gap-limit' && argv[i + 1]) args.gapLimit = Math.max(0, Number(argv[++i]) || 1200);
+    else if (a === '--max-new' && argv[i + 1]) args.maxNew = Math.max(100, Number(argv[++i]) || 20000);
     else if (a === '--skip-gaps') args.skipGaps = true;
+    else if (a === '--no-pack') args.noPack = true;
   }
   return args;
 }
@@ -474,7 +570,7 @@ async function main() {
   let taskIdx = 0;
 
   async function worker() {
-    while (taskIdx < pageTasks.length && !tripped) {
+    while (taskIdx < pageTasks.length && !tripped && newParts < args.maxNew) {
       const idx = taskIdx++;
       const task = pageTasks[idx];
       if (exhaustedKw.has(task.kw)) continue;
@@ -484,12 +580,24 @@ async function main() {
         exhaustedKw.add(task.kw);
       }
       for (const raw of list) {
+        if (newParts >= args.maxNew) break;
         const mapped = mapProLcedaItemToOfficialPart(raw, catalogNameMap, task.fallbackCat);
         if (!mapped) continue;
         if (seenInRun.has(mapped.part.lcscId)) continue;
         seenInRun.add(mapped.part.lcscId);
         const existed = existingIds.has(mapped.part.lcscId);
-        if (existed) continue;
+        if (existed) {
+          if (mapped.extra.library_type === 'basic' || mapped.extra.library_type === 'preferred') {
+            try {
+              store.db
+                .prepare("UPDATE parts SET library_type = ? WHERE lcsc_id = ? AND library_type IN ('unknown', 'extended')")
+                .run(mapped.extra.library_type, mapped.part.lcscId);
+            } catch {
+              // ignore
+            }
+          }
+          continue;
+        }
         await safeUpsert(mapped.part, mapped.extra);
         existingIds.add(mapped.part.lcscId);
         upserted += 1;
@@ -497,7 +605,7 @@ async function main() {
       }
       if (requests % 25 === 0) {
         const sec = ((Date.now() - t0) / 1000).toFixed(1);
-        console.log(`[Stage A] 请求 ${requests}/${pageTasks.length} | 新增=${newParts} | 更新=${upserted} | ${sec}s`);
+        console.log(`[Stage A] 请求 ${requests}/${pageTasks.length} | 新增=${newParts}/${args.maxNew} | 更新=${upserted} | ${sec}s`);
       }
       await sleep(args.delayMs);
     }
@@ -506,13 +614,18 @@ async function main() {
   await Promise.all(Array.from({ length: args.concurrency }, () => worker()));
   console.log(`[Stage A 完成] 请求=${requests} | 新增=${newParts} | 写入=${upserted} | 耗时=${((Date.now() - t0) / 1000).toFixed(1)}s`);
 
-  // Stage B: 扫描 0402/0603/0805/1206 在 E96 阻值（10Ω~1MΩ + 0Ω）的覆盖率并精准补缺
-  if (!args.skipGaps && !tripped && args.gapLimit > 0) {
-    const pkgs = ['0402', '0603', '0805', '1206'];
+  // Stage B: 扫描 0402/0603/0805/1206 在 E96 + 0201/2512 在 E24 阻值的覆盖率并精准补缺
+  if (!args.skipGaps && !tripped && args.gapLimit > 0 && newParts < args.maxNew) {
+    const E24_BASE = [1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0, 3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1];
+    const pkgs = ['0402', '0603', '0805', '1206', '0201', '2512'];
     const decades = [10, 100, 1000, 10000, 100000];
-    const targetOhms = [0, 1, 1.5, 2.2, 3.3, 4.7, 5.1, 6.8, 7.5, 8.2, 1e6];
+    const targetE96Ohms = [0, 1, 1.5, 2.2, 3.3, 4.7, 5.1, 6.8, 7.5, 8.2, 1e6];
     for (const d of decades) {
-      for (const b of E96_BASE) targetOhms.push(Number((b * d).toPrecision(3)));
+      for (const b of E96_BASE) targetE96Ohms.push(Number((b * d).toPrecision(3)));
+    }
+    const targetE24Ohms = [0, 1, 2.2, 4.7, 1e6];
+    for (const d of decades) {
+      for (const b of E24_BASE) targetE24Ohms.push(Number((b * d).toPrecision(2)));
     }
     // 查询现有各封装已覆盖阻值
     const ro = new DatabaseSync(args.dbPath, { readOnly: true });
@@ -533,9 +646,10 @@ async function main() {
 
     const gaps = [];
     for (const pkg of pkgs) {
+      const targets = pkg === '0201' || pkg === '2512' ? targetE24Ohms : targetE96Ohms;
       const have = existingByPkg.get(pkg) || [];
       let covered = 0;
-      for (const ohm of targetOhms) {
+      for (const ohm of targets) {
         const hit = have.some((v) =>
           ohm === 0 ? v === 0 : Math.abs(v - ohm) <= Math.max(1e-6, ohm * 0.012),
         );
@@ -545,15 +659,15 @@ async function main() {
           gaps.push({ pkg, ohm, label: formatOhmQuery(ohm) });
         }
       }
-      console.log(`[E96 检查] ${pkg}: 已覆盖 ${covered}/${targetOhms.length} (${((covered / targetOhms.length) * 100).toFixed(1)}%)`);
+      console.log(`[${pkg === '0201' || pkg === '2512' ? 'E24' : 'E96'} 检查] ${pkg}: 已覆盖 ${covered}/${targets.length} (${((covered / targets.length) * 100).toFixed(1)}%)`);
     }
 
     const toFill = gaps.slice(0, args.gapLimit);
-    console.log(`[Stage B] 待补 E96 缺口: ${toFill.length}/${gaps.length} 个`);
+    console.log(`[Stage B] 待补阻值缺口: ${toFill.length}/${gaps.length} 个`);
     let gapIdx = 0;
     let gapAdded = 0;
     async function gapWorker() {
-      while (gapIdx < toFill.length && !tripped) {
+      while (gapIdx < toFill.length && !tripped && newParts < args.maxNew) {
         const g = toFill[gapIdx++];
         const { list } = await fetchProLcedaPage(`${g.label} ${g.pkg} 1% 贴片电阻`, 1, 5);
         for (const raw of list.slice(0, 2)) {
@@ -583,14 +697,16 @@ async function main() {
   const afterStats = store.getStats();
   store.close();
 
-  // 收敛单文件（DELETE + VACUUM）
-  const packDb = new DatabaseSync(args.dbPath);
-  try {
-    packDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    packDb.exec('PRAGMA journal_mode = DELETE;');
-    packDb.exec('VACUUM;');
-  } finally {
-    packDb.close();
+  // 收敛单文件（DELETE + VACUUM，除非 --no-pack）
+  if (!args.noPack) {
+    const packDb = new DatabaseSync(args.dbPath);
+    try {
+      packDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      packDb.exec('PRAGMA journal_mode = DELETE;');
+      packDb.exec('VACUUM;');
+    } finally {
+      packDb.close();
+    }
   }
 
   const sizeMB = (fs.statSync(args.dbPath).size / 1024 / 1024).toFixed(2);

@@ -262,7 +262,7 @@ nets:
    - 在 `packages/pinion-ui` 执行 `bun run build`（Next `output: "standalone"`，`outputFileTracingRoot` 锁定到该包，避免把仓库其它内容与 pi 凭据追踪进产物），把 standalone 产物、`.next/static` 收拢到 `release/pinion/`，并剔除本地 `.env`；
    - `scripts/fetch-bun.mjs` 下载对应平台/架构的官方便携 Bun，校验 SHA-256 并自检版本后放到 `release/bun/`；
    - 写出 `manifest.json`（含 `bundledBunVersion`、`consoleRelativePath`、`launcherRelativePath`）与 `start-eda-pi.ps1`。
-   - 打包会**先清空目标目录**，因此验证时请用 `RELEASE_DIR=<临时目录>` 覆盖，避免动到正在使用的 `release/`。
+   - 打包先在临时目录组装，成功后才更新发布文件。物料库、会话、工作区和 Pinion 数据库留在原路径。验证时可用 `--out-dir <临时目录>` 或 `RELEASE_DIR` 指定独立输出。
 3. **启动**：`node scripts/launch.mjs`（或双击 `start-eda-pi.ps1`）按需拉起守护进程（`127.0.0.1:49620` 已在监听则跳过），用包内 Bun 启动 `pinion/server.js`，轮询 `/api/health` 通过后打开浏览器；`PINION_HOST`/`PINION_PORT` 可覆盖默认 `127.0.0.1:49630`，`EDA_NO_BROWSER=1` 可只起服务不开浏览器。守护进程本身不再托管前端，访问其静态路径会提示改用上述启动器。
 4. **运行时自检与同步更新**：
    - 在 Web UI 点击「检查更新」后，`agent-daemon` 同步更新自身、Web UI 静态资源以及相对路径 `./ext/eda-pi-bridge.eext`；

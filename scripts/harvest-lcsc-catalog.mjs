@@ -40,114 +40,181 @@ const officialMod = await import(`file:///${repoRoot.replace(/\\/g, '/')}/packag
 const parserMod = await import(`file:///${repoRoot.replace(/\\/g, '/')}/packages/agent-daemon/dist/tools/lcscParamParser.js`);
 
 // ============================================================================
-// Priority 0：音频/SDR/射频全频点晶振与 TCXO + 薄弱领域补丁（永远排在队列最前）
+// Priority 0：音频/SDR/射频全频点晶振与 TCXO + 极薄核心域（传感器/ADC-DAC/74逻辑/电机/无线）
 // ============================================================================
 const PRIORITY_GAP_SEEDS = [
-  // 音频 / SDR / 射频 / 以太网 / USB 关键频点（无源 + 有源 + TCXO + 差分）
-  '49.152MHz', '49.152MHz 晶振', '49.152MHz 有源晶振', '49.152MHz TCXO',
-  '45.1584MHz', '24.576MHz', '24.576MHz 晶振', '22.5792MHz', '12.288MHz', '11.2896MHz',
-  '38.4MHz', '38.4MHz TCXO', '32MHz 晶振', '40MHz 晶振', '40MHz TCXO', '48MHz 晶振',
-  '50MHz 有源晶振', '61.44MHz', '64MHz 晶振', '80MHz 有源晶振', '100MHz 有源晶振',
-  '122.88MHz', '125MHz 有源晶振', '156.25MHz', '27MHz 晶振', '19.2MHz TCXO',
-  '26MHz TCXO', '16.368MHz', '16.369MHz', '10MHz TCXO', '32.768kHz 有源晶振',
-  '温补晶振 TCXO', '压控晶振 VCXO', '差分晶振 LVDS', '恒温晶振 OCXO',
-  // 薄弱品类 1：保险丝 / PPTC / 压敏 / 气体放电管
-  '贴片保险丝', '自恢复保险丝 PPTC', '压敏电阻', '气体放电管',
-  // 薄弱品类 2：高频连接器 / 开关 / 网口 / 磁件
-  'TYPE-C 母座 16P', 'TYPE-C 母座 24P', 'FPC连接器 0.5mm', 'FPC连接器 1.0mm',
+  // 极薄域 1：传感器全品类（当前仅 56 颗，最高优先级补齐！）
+  '温湿度传感器 SHT', 'SHT40', 'SHT30', 'AHT20', '温度传感器 I2C', 'TMP117', 'TMP102', 'DS18B20', 'MAX31865', 'MAX31855',
+  '六轴陀螺仪 IMU', 'ICM42688', 'BMI270', 'BMI088', 'LSM6DSO', 'MPU6050', 'QMI8658', '三轴加速度计 ADXL', 'LIS3DH',
+  '磁力计 地磁传感器', 'QMC5883', 'MMC5603', 'LIS3MDL', 'BMM150',
+  '气压传感器 BMP', 'BMP280', 'BMP388', 'BME280', 'BME680', 'SPL06', 'MS5611', '压力传感器',
+  '磁编码器 AS5600', 'AS5047', 'MT6701', '霍尔传感器', 'DRV5055', 'TMAG5170',
+  '光照传感器 BH1750', 'VEML7700', 'OPT3001', 'ToF 测距传感器 VL53L', 'APDS9960',
+  '电流传感器 ACS712', 'TMCS1100', 'INA226', 'INA228', 'INA219', 'INA240',
+  'MEMS 麦克风 I2S', 'INMP441', 'ICS-43434', '气体传感器 SGP40', 'SCD40', '红外测温 MLX90614', '称重传感器 HX711', 'CS1237',
+  // 极薄域 2：高精度/高速 ADC & DAC & 基准源（当前仅 85 颗）
+  '24位 ADC', 'ADS1256', 'ADS1220', 'ADS124S08', 'ADS1299', 'AD7124', 'AD7190', 'AD7606', 'ADS1115', 'ADS8688',
+  '高速 ADC AD9226', 'AD9280', 'AD9238', 'MS9280', 'DAC8562', 'DAC80501', 'AD5689', 'AD9708', 'AD9767', 'MCP4725', 'MCP4728',
+  '数字电位器', '电压基准源 REF50', 'REF3033', 'ADR4525', 'LM4040',
+  // 极薄域 3：74 逻辑门 / 缓冲驱动 / 触发器 / 电平转换（当前仅 130 颗）
+  'SN74LVC1G', 'SN74LVC2G', 'SN74AUP1G', 'SN74HC', 'SN74HCT', 'SN74AHC', 'SN74AVC', 'SN74AXC',
+  '74HC595', '74HC165', '74HC138', '74HC245', '74HC14', '74LVC245', 'NC7SZ', 'CD4051', 'CD74HC4067',
+  'TXS0104', 'TXS0108', 'TXB0104', 'TXU0104', 'PCA9306', '电平转换芯片',
+  // 极薄域 4：电机驱动 / 栅极驱动 / 显示驱动 / 继电器（当前仅 175 颗）
+  'TMC2209', 'TMC2208', 'TMC5160', 'DRV8825', 'DRV8833', 'DRV8871', 'DRV8874', 'TB6612', 'AT8236', 'DRV8316', 'DRV8323', 'MP6540',
+  'FD6288', 'EG2133', 'IR2104', 'IR2110', 'UCC27524', 'UCC21520', 'NSI6602', '隔离栅极驱动',
+  'ST7789', 'ILI9341', 'SSD1306', 'LT8912', 'GT911', 'PCA9685', 'IS31FL', 'PT4115', 'TPS61165',
+  '信号继电器 5V', '功率继电器 5V', '功率继电器 12V', '光耦继电器 AQY210', '固态继电器',
+  // 极薄域 5：主流 & 新世代 MCU / FPGA / 无线模组
+  'MSPM0G', 'MSPM0L', 'STM32G4', 'STM32H7', 'STM32H5', 'STM32U5', 'STM32F4', 'STM32F1', 'STM32G0', 'STM32WB',
+  'ESP32-S3', 'ESP32-C3', 'ESP32-C6', 'ESP32-P4', 'RP2040', 'RP2350', 'NRF52840', 'NRF52832',
+  'GD32F4', 'GD32F3', 'CH32V003', 'CH32V203', 'CH32V307', 'CH582', 'AT32F435', 'PY32F002', 'STC8H', 'STC32G',
+  'GW1N', 'GW2A', 'XC7A', 'EP4CE', 'ICE40', 'ECP5',
+  'SX1262', 'SX1268', 'LLCC68', 'DW3000', 'CC1101', 'ATGM336H', 'GNSS 定位模块', 'BLE 蓝牙模块', 'WiFi 模组', '4G Cat1 模组',
+  // 音频 / SDR / 射频关键频点与编解码
+  '49.152MHz', '45.1584MHz', '24.576MHz', '22.5792MHz', '12.288MHz', '38.4MHz TCXO', '40MHz TCXO', '26MHz TCXO', '19.2MHz TCXO', '10MHz TCXO',
+  'ES8311', 'ES8388', 'WM8960', 'PCM5102', 'PCM1808', 'AK4493', 'AK5552', 'CS4344', 'TLV320AIC', 'MAX98357', 'TPA3116', 'TAS5805',
+  'AD9833', 'AD9910', 'AD9959', 'ADF4351', 'LMX2594', 'SI5351', 'AD8307', 'AD8318', 'AD8367', 'PE4302', 'PE4312', 'HMC', 'SKY13', 'SPF5189', 'BGA28',
+  // 常用接插件与保护
+  'TYPE-C 母座 16P', 'TYPE-C 母座 24P', 'FPC连接器 0.5mm', 'FPC连接器 1.0mm', '板对板连接器 0.5mm',
   'JST XH2.54', 'JST PH2.0', 'JST GH1.25', 'JST SH1.0', 'SMA 射频连接器', 'IPEX 座',
-  'RJ45 网络接口', '网络变压器', 'TF卡座', 'SIM卡座', 'HDMI 接口', '音频插座 3.5mm',
-  '轻触开关 贴片', '拨码开关', '排针 2.54mm', '排母 2.54mm', '接线端子',
-  // 薄弱品类 3：SPI NOR / NAND Flash / PSRAM / FRAM / eMMC
-  'W25Q128', 'W25Q64', 'W25Q32', 'W25Q256', 'GD25Q', 'MX25L', 'P25Q', 'W25N01',
-  'APS6404', 'ESP-PSRAM', 'FM24CL', 'MB85RC', 'eMMC',
-  // 薄弱品类 4：音频编解码 / 高清显示驱动 / 栅极驱动 / 射频前端
-  'ES8311', 'ES8388', 'WM8960', 'WM8978', 'PCM5102', 'PCM1808', 'CS4344', 'AK4493', 'TLV320AIC',
-  'ST7789', 'ILI9341', 'SSD1306', 'LT8912', 'IR2104', 'EG2104', 'FD6288', 'UCC275',
-  'SAW滤波器', '陶瓷滤波器', '巴伦 Balun', '定向耦合器', '射频开关', '低噪声放大器 LNA',
+  'RJ45 网络接口', '网络变压器', 'TF卡座', 'SIM卡座', 'HDMI 接口', '3.5mm 音频座',
+  '贴片保险丝 0603', '贴片保险丝 1206', '自恢复保险丝 PPTC', '轻触开关 贴片', '旋转编码器 EC11',
 ];
 
 // ============================================================================
-// 12 大硬件工程域深度翻页关键词池（--deep-eda 按域 Round-Robin 交错翻页）
+// jlcsearch.tscircuit.com 全 62 类结构化列表路由（用于快速扫全基础库/优选库与薄弱主动品类）
+// ============================================================================
+const JLCSEARCH_TYPED_ROUTES = [
+  // 基础库 & 高频被动/分立
+  '/resistors/list.json', '/resistor_arrays/list.json', '/capacitors/list.json', '/potentiometers/list.json',
+  '/diodes/list.json', '/mosfets/list.json', '/bjt_transistors/list.json', '/fuses/list.json', '/leds/list.json',
+  // 极薄主动域：传感器 / ADC-DAC / MCU-FPGA / 无线 / 驱动 / 继电器 / 接口
+  '/gyroscopes/list.json', '/accelerometers/list.json', '/gas_sensors/list.json', '/optical_sensors/list.json',
+  '/photo_diodes/list.json', '/microphones/list.json', '/adcs/list.json', '/dacs/list.json',
+  '/microcontrollers/list.json', '/arm_processors/list.json', '/risc_v_processors/list.json',
+  '/linux_capable_processors/list.json', '/fpgas/list.json', '/npu_chips/list.json',
+  '/ble_chips/list.json', '/ble_modules/list.json', '/wifi_modules/list.json',
+  '/stepper_motor_drivers/list.json', '/relays/list.json', '/switches/list.json', '/buzzers/list.json',
+  '/ldos/list.json', '/voltage_regulators/list.json', '/boost_converters/list.json', '/buck_boost_converters/list.json',
+  '/led_drivers/list.json', '/led_with_ic/list.json', '/lcd_drivers/list.json', '/tft_display_drivers/list.json', '/oled_display/list.json',
+  '/io_expanders/list.json', '/analog_switches/list.json', '/analog_multiplexers/list.json', '/ethernet_controllers/list.json',
+  '/drams/list.json', '/psrams/list.json',
+  // 常用接插件
+  '/usb_c_connectors/list.json', '/micro_usb_connectors/list.json', '/hdmi_ports/list.json',
+  '/fpc_connectors/list.json', '/jst_connectors/list.json', '/wire_to_board_connectors/list.json',
+  '/headers/list.json', '/barrel_jacks/list.json', '/battery_holders/list.json',
+  '/spring_clamp_terminal_blocks/list.json', '/pcie_m2_connectors/list.json',
+];
+
+const JLCSEARCH_WEAK_ACTIVE_ROUTES = new Set([
+  '/gyroscopes/list.json', '/accelerometers/list.json', '/gas_sensors/list.json', '/optical_sensors/list.json',
+  '/photo_diodes/list.json', '/microphones/list.json', '/adcs/list.json', '/dacs/list.json',
+  '/microcontrollers/list.json', '/arm_processors/list.json', '/risc_v_processors/list.json',
+  '/linux_capable_processors/list.json', '/fpgas/list.json', '/npu_chips/list.json',
+  '/ble_chips/list.json', '/ble_modules/list.json', '/wifi_modules/list.json',
+  '/stepper_motor_drivers/list.json', '/relays/list.json', '/switches/list.json', '/buzzers/list.json',
+  '/ldos/list.json', '/voltage_regulators/list.json', '/boost_converters/list.json', '/buck_boost_converters/list.json',
+  '/led_drivers/list.json', '/lcd_drivers/list.json', '/tft_display_drivers/list.json', '/oled_display/list.json',
+  '/io_expanders/list.json', '/analog_switches/list.json', '/analog_multiplexers/list.json', '/ethernet_controllers/list.json',
+  '/mosfets/list.json', '/diodes/list.json', '/bjt_transistors/list.json', '/fuses/list.json',
+  '/usb_c_connectors/list.json', '/fpc_connectors/list.json', '/jst_connectors/list.json',
+  '/wire_to_board_connectors/list.json', '/headers/list.json', '/battery_holders/list.json',
+  '/drams/list.json', '/psrams/list.json',
+]);
+
+// ============================================================================
+// 12 大均衡硬件工程域深度翻页关键词池（主动件/传感器/接插件/时钟全覆盖，无源 E96 交由 harvest-passive-e96 专采）
 // ============================================================================
 const DEEP_EDA_BUCKETS = {
+  sensors_mems: [
+    '温湿度传感器', '温度传感器 I2C', '温度传感器 SPI', '数字温度传感器', '热电偶放大器', '铂电阻 RTD',
+    '六轴陀螺仪 IMU', '三轴加速度计', '三轴陀螺仪', '磁力计 地磁传感器', '气压传感器', '绝压传感器', '差压传感器',
+    '霍尔开关', '线性霍尔传感器', '磁编码器', '光照传感器', '颜色传感器', '接近传感器', 'ToF 激光测距',
+    '电流传感器 霍尔', 'MEMS 麦克风', '驻极体麦克风', '气体传感器 VOC', 'CO2 传感器', '红外热电堆传感器',
+    '超声波传感器', '雷达传感器 24G', '触摸检测芯片', '电容触摸 IC', '称重传感器 ADC', '光电开关 槽型光耦',
+  ],
+  adc_dac_precision: [
+    'ADC 模数转换器', '24位 ADC', '16位 ADC', '12位 ADC', '高速 ADC', '音频 ADC', '差分 ADC',
+    'DAC 数模转换器', '16位 DAC', '12位 DAC', '高速 DAC', '电流输出 DAC', '音频 DAC',
+    '数字电位器 I2C', '数字电位器 SPI', '串联电压基准', '并联电压基准', '精密电压基准源',
+    '仪表放大器', '可编程增益放大器 PGA', '跨阻放大器', '隔离放大器', '真有效值转换器', '模拟乘法器',
+  ],
+  logic_74_level: [
+    '74LVC 逻辑门', '74LVC1G 单门', '74HC 逻辑门', '74HCT 逻辑门', '74AHC 逻辑门', '74AUP 低功耗逻辑',
+    '缓冲器 驱动器 74', '总线收发器 74', '施密特触发器 74', 'D触发器 74', '计数器 分频器 74',
+    '译码器 编码器 74', '移位寄存器 74HC595', '移位寄存器 74HC165', '多路选择器 74', '锁存器 74',
+    '双向电平转换', 'I2C 电平转换', '单向电平转换', '总线开关 74CBTLV', 'CD40 逻辑芯片', '555 定时器',
+  ],
   power_ldo_dcdc: [
-    'LDO 稳压', '低压差线性稳压器', '超低噪声 LDO', 'DC-DC 降压', '同步降压转换器',
-    'DC-DC 升压', '升降压转换器', '锂电池充电芯片', '充电管理 IC', '负载开关',
-    '理想二极管', '电压基准源', '电源监控 复位芯片', 'PWM控制器', 'AC-DC 开关电源',
-    '热插拔控制器', 'PoE 供电', 'PMIC 电源管理', '电荷泵', '隔离电源模块',
+    'LDO 稳压', '低压差线性稳压器', '超低噪声 LDO', '低静态电流 LDO', '负压 LDO', '高压 LDO',
+    'DC-DC 降压', '同步降压转换器', '异步降压转换器', '高压降压 DC-DC', 'DC-DC 升压', '同步升压转换器',
+    '升降压转换器 Buck-Boost', '反激 PWM 控制器', 'AC-DC 开关电源芯片', '电荷泵 负压',
+    '锂电池充电芯片', '多节锂电池充电', '电池保护芯片', '电量计芯片', '快充协议芯片', '移动电源管理 IC',
+    '负载开关', '限流开关', '理想二极管控制器', '电源多路复用器', '电子保险丝 eFuse', '热插拔控制器',
+    '电源监控 复位芯片', '看门狗芯片', 'PoE 受电 PD 芯片', 'PMIC 电源管理', '隔离 DC-DC 模块',
+  ],
+  analog_opamp_audio: [
+    '运算放大器', '轨到轨运放', '低噪声运放', '高速运放', '精密零漂移运放', '高压运放', '微功耗运放',
+    'FET 输入运放', '全差分运放', '电流反馈运放', '电流检测放大器', '高边电流检测',
+    '电压比较器', '高速比较器', '低功耗比较器', '窗口比较器',
+    '模拟开关', '多路复用器', '高速视频开关', '音频功率放大器', 'D类音频功放', 'AB类音频功放',
+    '耳机放大器', '音频编解码器 CODEC', '麦克风前置放大器', 'DSP 音频处理器', '电子音量控制',
+  ],
+  mcu_fpga_wireless: [
+    'STM32', 'GD32', 'AT32', 'APM32', 'CH32V', 'CH32', 'PY32', 'MM32', 'CW32', 'HK32', 'STC8', 'STC32',
+    'ESP32', 'ESP32-S3', 'ESP32-C3', 'ESP32-C6', 'RP2040', 'NRF52', 'MSPM0', 'MSP430', 'TMS320',
+    'ATMEGA', 'ATTINY', 'PIC16', 'PIC18', 'ATSAMD', 'LPC', 'MIMXRT', 'S32K', 'RA4', 'RA6',
+    'FPGA', 'CPLD', '高云 FPGA', 'Xilinx FPGA', 'Altera FPGA', 'Lattice FPGA', 'RISC-V 单片机',
+    '蓝牙 BLE 芯片', '蓝牙 BLE 模块', 'WiFi 芯片', 'WiFi 模组', 'LoRa 射频芯片', 'LoRa 模块',
+    '2.4G 无线收发芯片', 'Sub-1G 无线收发', 'UWB 定位芯片', 'GNSS GPS 定位模块', 'NFC RFID 读卡芯片', '4G 通信模组',
+  ],
+  motor_led_display_relay: [
+    '步进电机驱动', '静音步进驱动 TMC', '有刷直流电机驱动', 'H桥电机驱动', '无刷电机驱动 BLDC',
+    '半桥栅极驱动', '全桥栅极驱动', '低边栅极驱动', '隔离栅极驱动', '达林顿阵列驱动',
+    '恒流 LED 驱动', '降压 LED 驱动', '升压背光驱动', '多通道 LED 驱动', 'RGB LED 驱动', 'PWM 调光芯片',
+    '数码管驱动', 'OLED 显示驱动', 'LCD 显示驱动', 'TFT 显示驱动', '视频转换芯片 HDMI', '电容触摸控制器',
+    '信号继电器', '功率继电器 5V', '功率继电器 12V', '功率继电器 24V', '光耦继电器 MOS', '固态继电器 SSR',
   ],
   discretes_protection: [
-    'MOSFET N沟道', 'MOSFET P沟道', '双MOSFET', '功率MOSFET', '氮化镓 GaN', 'IGBT',
-    'NPN 三极管', 'PNP 三极管', '数字三极管', '肖特基二极管', '快恢复二极管',
-    '开关二极管', '稳压二极管 齐纳', '整流桥', 'TVS 瞬态抑制', 'ESD 静电保护',
-    '低电容 ESD', '可控硅 晶闸管', '晶体管输出光耦', '高速光耦', '固态继电器 光耦继电器',
-  ],
-  analog_audio_adc: [
-    '运算放大器', '轨到轨运放', '低噪声运放', '高速运放', '精密零漂移运放',
-    '电压比较器', '仪表放大器', '电流检测放大器', 'ADC 模数转换器', '24位 ADC',
-    '高速 ADC', 'DAC 数模转换器', '模拟开关', '多路复用器', '音频功率放大器',
-    'D类音频功放', '音频编解码器', '数字电位器', '电压跟随器', '隔离放大器',
-  ],
-  mcu_fpga_memory: [
-    'STM32', 'GD32', 'ESP32', 'CH32V', 'AT32', 'APM32', 'NRF52', 'RP2040',
-    'MSP430', 'PIC16', 'ATMEGA', 'STC8', 'LPC17', 'MIMXRT', 'PY32', 'MM32',
-    'FPGA', 'CPLD', 'NOR FLASH', 'NAND FLASH', 'EEPROM I2C', 'FRAM 铁电',
-    'PSRAM', 'SDRAM', 'DDR3', '实时时钟 RTC', '加密芯片 安全芯片',
-  ],
-  rf_clock_sdr: [
-    '无源晶振 3225', '无源晶振 2016', '无源晶振 2520', '有源晶振 3225', '有源晶振 2520',
-    '温补晶振 2520', '温补晶振 3225', '压控晶振', '差分晶振', '时钟发生器',
-    '锁相环 PLL', '频率合成器', '时钟缓冲器', '时钟分配器', '射频放大器 LNA',
-    '射频开关 SPDT', '射频衰减器', '混频器', '检波器', '声表面滤波器 SAW',
-    '带通滤波器', '低通滤波器', '巴伦变压器', '陶瓷天线 2.4G', 'LoRa 射频芯片',
+    'MOSFET N沟道', 'MOSFET P沟道', '双 N沟道 MOSFET', '互补 N+P MOSFET', '功率 MOSFET', '小信号 MOSFET',
+    '氮化镓 GaN HEMT', '碳化硅 SiC MOSFET', 'IGBT 单管', '结型场效应管 JFET',
+    'NPN 三极管', 'PNP 三极管', '数字三极管', '达林顿三极管', '射频三极管',
+    '肖特基二极管', '快恢复二极管', '超快恢复二极管', '开关二极管', '稳压二极管 齐纳', '整流二极管', '整流桥', '变容二极管', 'PIN 二极管',
+    'TVS 瞬态抑制二极管', 'ESD 静电保护', '低电容 ESD', 'USB ESD 保护', 'CAN ESD 保护',
+    '可控硅 晶闸管', '双向可控硅 TRIAC', '一次性贴片保险丝', '自恢复保险丝 PPTC', '压敏电阻', '气体放电管 GDT',
   ],
   interface_comm_iso: [
-    'USB转串口', 'USB HUB 集线器', 'USB PD 协议', 'Type-C 控制器', 'USB 开关',
-    'CAN 收发器', 'RS485 收发器', 'RS232 收发器', '以太网 PHY', '以太网控制器',
-    '数字隔离器', '隔离485', '隔离CAN', 'I2C 电平转换', '总线电平转换',
-    '74LVC', '74HC', '74AHC', '74AVC', '74AXC', '74CBTLV', '74CB3Q',
-    '移位寄存器', 'I2C IO扩展', 'I2C 多路复用', '蓝牙 BLE 芯片', 'WiFi 模组', 'GNSS GPS 定位',
+    'USB转串口', 'USB转I2C SPI', 'USB HUB 集线器', 'USB PD 协议芯片', 'Type-C 控制器', 'USB 高速开关', 'USB 重定时器',
+    'CAN 收发器', 'CAN FD 收发器', 'CAN 控制器', 'RS485 收发器', 'RS422 收发器', 'RS232 收发器', 'LIN 收发器',
+    '以太网 PHY', '千兆以太网 PHY', '以太网控制器 SPI', '以太网交换芯片',
+    '数字隔离器 2通道', '数字隔离器 4通道', '隔离 485 收发器', '隔离 CAN 收发器', '隔离 I2C', '隔离 ADC',
+    '晶体管输出光耦', '高速逻辑光耦', '达林顿光耦', '可控硅光耦',
+    'I2C IO 扩展器', 'SPI IO 扩展器', 'I2C 多路复用器', 'LVDS 收发器', 'HDMI 重驱动', 'MIPI 开关', 'PCIe 开关',
   ],
-  motor_led_display_sensor: [
-    '步进电机驱动', '直流电机驱动', '无刷电机驱动 BLDC', '半桥栅极驱动', '全桥驱动',
-    '恒流 LED 驱动', '背光驱动', '数码管驱动', 'OLED 显示驱动', 'LCD 驱动',
-    '温湿度传感器', '温度传感器 I2C', '气压传感器', '六轴陀螺仪 IMU', '三轴加速度计',
-    '磁力计 地磁传感器', '霍尔传感器', '电流传感器', '光照传感器', '距离传感器 ToF',
-    'MEMS 麦克风', '热电偶放大器', '压力传感器', '称重传感器 ADC',
+  rf_clock_sdr: [
+    '无源晶振 3225', '无源晶振 2016', '无源晶振 2520', '无源晶振 32.768kHz', '圆柱晶振',
+    '有源晶振 3225', '有源晶振 2520', '有源晶振 5032', '温补晶振 TCXO', '压控晶振 VCXO', '恒温晶振 OCXO', '差分晶振 LVDS',
+    '硅振荡器 MEMS', '时钟发生器', '时钟缓冲器', '时钟分配器', '锁相环 PLL', '频率合成器', '直接数字频率合成 DDS',
+    '射频低噪声放大器 LNA', '射频功率放大器 PA', '射频增益模块', '射频开关 SPDT', '射频开关 SP4T',
+    '射频衰减器', '数控衰减器', '射频混频器', '正交调制解调器', '射频检波器 对数放大器',
+    '声表面滤波器 SAW', '陶瓷带通滤波器', '低通滤波器 射频', '巴伦变压器 Balun', '定向耦合器', '功分器', '陶瓷天线 2.4G', '陶瓷天线 GPS',
   ],
-  resistors_all: [
-    '贴片电阻 0201 1%', '贴片电阻 0402 1%', '贴片电阻 0402 0.1%', '贴片电阻 0603 1%',
-    '贴片电阻 0603 0.1%', '贴片电阻 0805 1%', '贴片电阻 1206 1%', '贴片电阻 2010 1%',
-    '贴片电阻 2512 1%', '合金采样电阻 2512', '合金采样电阻 1206', '薄膜精密电阻 0.1%',
-    '低温漂电阻 25ppm', '高压厚膜电阻', '插件金属膜电阻 1W', '插件金属膜电阻 2W',
-    '绕线电阻 5W', '水泥电阻 5W', '贴片排阻 0402', '贴片排阻 0603',
-    'NTC 热敏电阻', 'PTC 热敏电阻', '贴片电位器', '多圈精密电位器 3296W',
-  ],
-  capacitors_all: [
-    '贴片电容 0201', '贴片电容 0402 C0G', '贴片电容 0402 X7R', '贴片电容 0402 X5R',
-    '贴片电容 0603 C0G', '贴片电容 0603 X7R', '贴片电容 0603 X5R', '贴片电容 0805 X7R',
-    '贴片电容 0805 X5R', '贴片电容 1206 X7R', '贴片电容 1206 100V', '高压贴片电容 1kV',
-    '高压贴片电容 2kV', '贴片铝电解电容', '直插铝电解电容', '固态电解电容',
-    '贴片钽电容', '安规电容 X2', '安规电容 Y2', '薄膜电容 CBB', '超级电容 法拉电容',
-  ],
-  inductors_magnetics: [
-    '一体成型电感 0420', '一体成型电感 0630', '一体成型电感 1040', '贴片功率电感 SWPA',
-    '屏蔽功率电感', '高频叠层电感 0402', '绕线射频电感 0402', '绕线射频电感 0603',
-    '功率电感 10uH', '功率电感 22uH', '功率电感 47uH', '功率电感 100uH',
-    '宽带电感 POC', '共模电感 USB', '共模电感 CAN', '共模电感 电源',
-    '贴片磁珠 0402', '贴片磁珠 0603', '贴片磁珠 0805', '大电流磁珠',
-    '工字电感', '磁环电感', '音频变压器', '反激变压器',
+  memory_rtc_security: [
+    'NOR FLASH SPI', 'QSPI NOR FLASH', 'NAND FLASH SPI', 'EEPROM I2C', 'EEPROM SPI',
+    'FRAM 铁电存储器', 'PSRAM 伪静态', 'SRAM 静态存储器', 'SDRAM', 'DDR3', 'DDR4', 'eMMC 存储',
+    '实时时钟 RTC I2C', '高精度 RTC', '加密认证芯片', '安全元件 SE', '智能卡接口芯片',
   ],
   connectors_electromech: [
-    'TYPE-C 母座', 'USB-A 接口', 'Micro USB', 'FPC 连接器 0.5mm', 'FPC 连接器 1.0mm',
-    '板对板连接器 BTB', 'XH2.54 针座', 'PH2.0 针座', 'GH1.25 针座', 'SH1.0 针座',
-    'MX1.25 针座', '排针 2.54', '排母 2.54', '简牛座 牛角座', 'SMA 连接器',
-    'IPEX 天线座', 'BNC 连接器', 'RJ45 网口', 'HDMI 母座', 'TF 卡座 MicroSD',
-    'SIM 卡座', '3.5mm 音频座', 'DC 电源插座', '接线端子 3.81mm', '接线端子 5.08mm',
-    '轻触开关', '拨动开关', '拨码开关', '船型开关', '电磁继电器 5V', '电磁继电器 12V',
-    '贴片蜂鸣器', '电池座 18650', '纽扣电池座 CR2032', '弹簧针 Pogo Pin',
-    '贴片保险丝 0603', '贴片保险丝 1206', '自恢复保险丝 1206', '压敏电阻 14D', '气体放电管',
+    'TYPE-C 母座 16P', 'TYPE-C 母座 24P', 'TYPE-C 6P 供电', 'USB-A 母座', 'Micro USB', 'Mini USB',
+    'FPC 连接器 0.5mm', 'FPC 连接器 1.0mm', '板对板连接器 0.5mm', '板对板连接器 0.8mm',
+    'XH2.54 针座', 'PH2.0 针座', 'GH1.25 针座', 'SH1.0 针座', 'MX1.25 针座', 'ZH1.5 针座', 'HY2.0 针座',
+    '排针 2.54mm', '排母 2.54mm', '排针 1.27mm', '简牛座 牛角座', '贴片排针',
+    'SMA 射频连接器', 'IPEX 天线座', 'BNC 连接器', 'MMCX 连接器',
+    'RJ45 网口', '带变压器 RJ45', '网络变压器', 'HDMI 母座', 'Mini HDMI', 'TF 卡座 MicroSD', 'SIM 卡座',
+    '3.5mm 音频座', 'DC 电源插座', '接线端子 3.81mm', '接线端子 5.08mm', 'XT30 XT60 连接器',
+    '轻触开关 贴片', '侧按轻触开关', '拨动开关', '拨码开关', '船型开关', '旋转编码器 EC11', '五向导航开关',
+    '贴片蜂鸣器', '电池座 18650', '纽扣电池座 CR2032', '弹簧针 Pogo Pin', '贴片 LED 0603', '贴片 LED 0402', 'RGB LED', '红外发射管 接收管',
   ],
 };
 
@@ -242,12 +309,14 @@ function parseArgs(argv) {
     maxPerSubSeries: 0,
     perSeed: 8,
     concurrency: 2,
-    delayMs: 650,
+    delayMs: 420,
     pack: false,
     useEda: false,
     deepEda: false,
+    proEda: false,
     edaPages: 10,
     edaPageSize: 100,
+    proPages: 6,
     passivesOnly: false,
     priorityOnly: false,
     skipP0: false,
@@ -268,6 +337,9 @@ function parseArgs(argv) {
     } else if (a === '--deep-eda') {
       args.deepEda = true;
       args.useEda = true;
+      args.proEda = true;
+    } else if (a === '--pro-eda') {
+      args.proEda = true;
     } else if (a === '--use-eda') {
       args.useEda = true;
     } else if (a === '--passives-only') {
@@ -296,24 +368,26 @@ function parseArgs(argv) {
     } else if (a === '--max-db-mb' && argv[i + 1]) {
       args.maxDbMb = Math.max(10, Number(argv[++i]) || 500);
     } else if (a === '--max-per-series' && argv[i + 1]) {
-      args.maxPerSubSeries = Math.max(1, Number(argv[++i]) || 8);
+      args.maxPerSubSeries = Math.max(1, Number(argv[++i]) || 12);
     } else if (a === '--per-seed' && argv[i + 1]) {
       args.perSeed = Math.max(1, Math.min(50, Number(argv[++i]) || 8));
     } else if (a === '--eda-pages' && argv[i + 1]) {
       args.edaPages = Math.max(1, Math.min(30, Number(argv[++i]) || 10));
+    } else if (a === '--pro-pages' && argv[i + 1]) {
+      args.proPages = Math.max(1, Math.min(20, Number(argv[++i]) || 6));
     } else if (a === '--eda-page-size' && argv[i + 1]) {
       args.edaPageSize = Math.max(10, Math.min(100, Number(argv[++i]) || 100));
     } else if (a === '--concurrency' && argv[i + 1]) {
-      args.concurrency = Math.max(1, Math.min(5, Number(argv[++i]) || 3));
+      args.concurrency = Math.max(1, Math.min(6, Number(argv[++i]) || 3));
     } else if (a === '--delay-ms' && argv[i + 1]) {
-      args.delayMs = Math.max(50, Number(argv[++i]) || 180);
+      args.delayMs = Math.max(50, Number(argv[++i]) || 280);
     }
   }
   if (!args.limit) {
-    args.limit = args.deepEda ? 120000 : args.priorityOnly ? 600 : 2500;
+    args.limit = args.deepEda || args.proEda ? 120000 : args.priorityOnly ? 600 : 2500;
   }
   if (!args.maxPerSubSeries) {
-    args.maxPerSubSeries = args.deepEda ? 8 : 5;
+    args.maxPerSubSeries = args.deepEda || args.proEda ? 12 : 6;
   }
   return args;
 }
@@ -522,6 +596,7 @@ function loadExistingSeriesCounts(dbPath) {
 
 const args = parseArgs(process.argv);
 const store = new catalogMod.LcscCatalogStore(args.dbPath ? { dbPath: path.resolve(args.dbPath) } : {});
+store.db.exec('PRAGMA busy_timeout = 15000;');
 const resolvedDbPath = store.dbPath;
 const softByteLimit = Math.floor(args.maxDbMb * 0.92 * 1024 * 1024);
 
@@ -650,6 +725,7 @@ try {
       skippedZeroStockRC: 0,
       waf: 0,
       rateLimited: 0,
+      cooldowns: 0,
       fail: 0,
       stoppedBySize: false,
       stoppedByRateLimit: false,
@@ -659,17 +735,31 @@ try {
     let claimed = 0;
     let consecutiveBlocked = 0;
     let consecutiveFails = 0;
+    let cooldownUntil = 0;
     const shouldStopAll = () =>
       stopRequested ||
       stats.stoppedBySize ||
       stats.stoppedByRateLimit ||
       (!args.discoverOnly && claimed >= args.limit);
 
+    const upgradeTierStmt = store.db.prepare(
+      "UPDATE parts SET library_type = ? WHERE lcsc_id = ? AND ((? = 'basic' AND library_type <> 'basic') OR (? = 'preferred' AND library_type IN ('unknown', 'extended')))",
+    );
+    let tierUpgraded = 0;
+
     const enqueueCandidate = (isPriority, rawCode, meta, rawClass = '') => {
       const id = isRealLcscCandidate(rawCode, rawClass);
       if (!id) {
         if (rawCode) rejectedPseudo += 1;
         return;
+      }
+      if (meta?.library_type === 'basic' || meta?.library_type === 'preferred') {
+        try {
+          const chg = upgradeTierStmt.run(meta.library_type, id, meta.library_type, meta.library_type);
+          if (chg?.changes > 0) tierUpgraded += 1;
+        } catch {
+          // ignore
+        }
       }
       if (seenDiscovered.has(id)) return;
       seenDiscovered.add(id);
@@ -707,10 +797,97 @@ try {
         const r = await fetch(url, { signal: AbortSignal.timeout(12_000) });
         if (!r.ok) return [];
         const j = await r.json();
-        return Array.isArray(j.components) ? j.components : [];
+        if (Array.isArray(j.components)) return j.components;
+        const firstKey = Object.keys(j || {}).find((k) => Array.isArray(j[k]));
+        return firstKey ? j[firstKey] : [];
       } catch {
         return [];
       }
+    };
+
+    const PRO_UA =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    let proRateHits = 0;
+    let proTripped = false;
+    const fetchProLcedaPage = async (keyword, currPage, pageSize = 30) => {
+      if (proTripped) return { list: [], total: 0 };
+      const url = `https://pro.lceda.cn/api/eda/product/search?keyword=${encodeURIComponent(keyword)}&pageSize=${pageSize}&currPage=${currPage}`;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const res = await fetch(url, {
+            headers: {
+              'User-Agent': PRO_UA,
+              Referer: 'https://pro.lceda.cn/',
+              Accept: 'application/json,text/plain,*/*',
+            },
+            signal: AbortSignal.timeout(14_000),
+          });
+          if (res.status === 403 || res.status === 405 || res.status === 429) {
+            proRateHits += 1;
+            if (proRateHits >= 6) {
+              proTripped = true;
+              console.log(`[pro-discover] 触发风控熔断 (HTTP ${res.status} x ${proRateHits})，切回 EDA 客户端继续发现`);
+              return { list: [], total: 0 };
+            }
+            await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+            continue;
+          }
+          if (!res.ok) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+          const txt = await res.text();
+          if (!txt.trim().startsWith('{')) {
+            proRateHits += 1;
+            if (proRateHits >= 6) {
+              proTripped = true;
+              return { list: [], total: 0 };
+            }
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          const json = JSON.parse(txt);
+          const list = Array.isArray(json?.result?.productList) ? json.result.productList : [];
+          const total = Number(json?.result?.total ?? list.length);
+          proRateHits = Math.max(0, proRateHits - 1);
+          return { list, total };
+        } catch {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        }
+      }
+      return { list: [], total: 0 };
+    };
+
+    const ingestProLcedaList = (list, isPriority) => {
+      let added = 0;
+      for (const raw of list) {
+        const code = String(raw.code ?? raw.number ?? '').trim();
+        if (!code) continue;
+        const devAttrs =
+          raw.device_info && typeof raw.device_info === 'object' && raw.device_info.attributes
+            ? raw.device_info.attributes
+            : {};
+        const cls = String(raw['JLCPCB Part Class'] ?? devAttrs['JLCPCB Part Class'] ?? '').toLowerCase();
+        const itemId = Number(raw.id ?? 0);
+        const before = seenDiscovered.size;
+        enqueueCandidate(
+          isPriority,
+          code,
+          {
+            library_type:
+              cls.includes('basic') || cls.includes('基础')
+                ? 'basic'
+                : cls.includes('prefer') || cls.includes('优选')
+                  ? 'preferred'
+                  : 'extended',
+            package: String(raw.standard ?? devAttrs['Supplier Footprint'] ?? ''),
+            ...(Number.isFinite(itemId) && itemId > 0 ? { itemId } : {}),
+          },
+          cls,
+        );
+        if (seenDiscovered.size > before) added += 1;
+      }
+      return added;
     };
 
     const ingestEdaSettled = (settled, isPriority, exhaustedKw, pageSize) => {
@@ -774,8 +951,70 @@ try {
 
         const exhaustedPrio = new Set();
 
-        // Phase P0: 音频/SDR 晶振（49.152MHz 等）与薄弱品类，3 词一组并行首发（--skip-p0 可直接切入 11 域深翻页）
-        if (edaCtx && !args.skipP0 && !shouldStopAll()) {
+        // Phase P0A: 扫全 jlcsearch 全部 56 个分类路由的基础库 (is_basic) + 优选库 (is_preferred) + 极薄主动品类 Top 现货
+        if (!args.skipP0 && !shouldStopAll()) {
+          console.log(`[discover] P0A 扫描 jlcsearch ${JLCSEARCH_TYPED_ROUTES.length} 个结构化路由（基础库 + 优选库 + 极薄主动域）...`);
+          const routeTasks = [];
+          for (const route of JLCSEARCH_TYPED_ROUTES) {
+            routeTasks.push({ url: `https://jlcsearch.tscircuit.com${route}?is_basic=true&limit=500`, tier: 'basic', prio: true });
+            routeTasks.push({ url: `https://jlcsearch.tscircuit.com${route}?is_preferred=true&limit=500`, tier: 'preferred', prio: true });
+            if (JLCSEARCH_WEAK_ACTIVE_ROUTES.has(route)) {
+              routeTasks.push({ url: `https://jlcsearch.tscircuit.com${route}?limit=500`, tier: 'unknown', prio: false });
+            }
+          }
+          let rIdx = 0;
+          const jlcTypedWorker = async () => {
+            while (rIdx < routeTasks.length && !shouldStopAll()) {
+              const t = routeTasks[rIdx++];
+              const comps = await fetchJlc(t.url);
+              for (const c of comps) {
+                if (!c?.lcsc) continue;
+                const lt =
+                  t.tier === 'basic' || c.is_basic
+                    ? 'basic'
+                    : t.tier === 'preferred' || c.is_preferred
+                      ? 'preferred'
+                      : 'extended';
+                enqueueCandidate(t.prio, `C${c.lcsc}`, {
+                  library_type: lt,
+                  package: typeof c.package === 'string' ? c.package : '',
+                });
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: 4 }, () => jlcTypedWorker()));
+          saveQueueCache();
+          console.log(
+            `[discover] P0A 完成: 累计发现=${seenDiscovered.size} (优先队列=${priorityQueue.length}, 普通队列=${normalQueue.length}, 已升级库等级=${tierUpgraded})`,
+          );
+        }
+
+        // Phase P0B: 极薄核心域（传感器/ADC-DAC/74逻辑/电机/MCU/音频射频）用 pro.lceda.cn 直拉第 1~2 页（自带 itemId 免查 wmsc！）
+        if (args.proEda && !args.skipP0 && !shouldStopAll()) {
+          console.log(`[pro-discover] P0B 优先拉取 ${PRIORITY_GAP_SEEDS.length} 个薄弱与高频词 (含 itemId 直通)...`);
+          let pIdx = 0;
+          const proP0Worker = async () => {
+            while (pIdx < PRIORITY_GAP_SEEDS.length && !shouldStopAll() && !proTripped) {
+              const kw = PRIORITY_GAP_SEEDS[pIdx++];
+              const { list, total } = await fetchProLcedaPage(kw, 1, 30);
+              ingestProLcedaList(list, true);
+              if (total > 30 && list.length >= 25 && !shouldStopAll() && !proTripped) {
+                await new Promise((r) => setTimeout(r, 260));
+                const p2 = await fetchProLcedaPage(kw, 2, 30);
+                ingestProLcedaList(p2.list, true);
+              }
+              await new Promise((r) => setTimeout(r, 260));
+            }
+          };
+          await Promise.all(Array.from({ length: 2 }, () => proP0Worker()));
+          saveQueueCache();
+          console.log(
+            `[pro-discover] P0B 完成: 累计发现=${seenDiscovered.size} (待采=${priorityQueue.length + normalQueue.length}, 已滤伪料=${rejectedPseudo})`,
+          );
+        }
+
+        // Phase P0C: 若未启用 proEda，则退回 JLCEDA Pro 客户端跑 Priority 0
+        if (!args.proEda && edaCtx && !args.skipP0 && !shouldStopAll()) {
           const p0Size = args.deepEda ? Math.min(80, args.edaPageSize) : 30;
           console.log(
             `[eda-discover] P0 优先发射 ${PRIORITY_GAP_SEEDS.length} 个音频/SDR晶振与薄弱词 (3并发×${p0Size}条)...`,
@@ -870,11 +1109,54 @@ try {
           }
         }
 
-        // Phase P2 (--deep-eda): 按页深度 BFS（先扫全 11 域第 1 页 -> 第 2 页 -> ... -> 第 N 页），保证各域全程高度均衡！
-        if (edaCtx && args.deepEda && !shouldStopAll()) {
+        // Phase P2A (--pro-eda): 用 pro.lceda.cn 按 12 域横向交错深度翻页（直接附带 itemId，HTTP 采集省一半请求！）
+        if (args.proEda && !proTripped && !shouldStopAll()) {
           const bucketEntries = Object.entries(DEEP_EDA_BUCKETS);
           const maxKwLen = Math.max(...bucketEntries.map(([, list]) => list.length));
-          // 把 11 个工程域的词横向交错排成一列，每取 5 个就同时覆盖 5 个不同硬件领域！
+          const interleavedDomainKws = [];
+          for (let idx = 0; idx < maxKwLen; idx += 1) {
+            for (const [bucketName, list] of bucketEntries) {
+              if (idx < list.length) interleavedDomainKws.push({ kw: list[idx], bucket: bucketName });
+            }
+          }
+          const exhaustedPro = new Set();
+          for (let page = 1; page <= args.proPages && !shouldStopAll() && !proTripped; page += 1) {
+            const pageTasks = interleavedDomainKws.filter((x) => !exhaustedPro.has(x.kw));
+            if (pageTasks.length === 0) break;
+            console.log(
+              `[pro-discover] P2A 12域交错深翻第 ${page}/${args.proPages} 页: ${pageTasks.length} 词 × 30 条 (含 itemId 直通)...`,
+            );
+            const before = seenDiscovered.size;
+            let idx = 0;
+            let doneCnt = 0;
+            const proWorker = async () => {
+              while (idx < pageTasks.length && !shouldStopAll() && !proTripped) {
+                const task = pageTasks[idx++];
+                const { list, total } = await fetchProLcedaPage(task.kw, page, 30);
+                const added = ingestProLcedaList(list, false);
+                if (list.length < 25 || page * 30 >= total || (page >= 2 && added < 4)) {
+                  exhaustedPro.add(task.kw);
+                }
+                doneCnt += 1;
+                if (doneCnt % 40 === 0) saveQueueCache();
+                await new Promise((r) => setTimeout(r, 280));
+              }
+            };
+            await Promise.all(Array.from({ length: 2 }, () => proWorker()));
+            saveQueueCache();
+            const addedThisLayer = seenDiscovered.size - before;
+            console.log(
+              `[pro-discover] P2A 第 ${page} 页完成: +${addedThisLayer} 新候选 (累计=${seenDiscovered.size}, 待采=${priorityQueue.length + normalQueue.length}, 已耗尽=${exhaustedPro.size}/${interleavedDomainKws.length})`,
+            );
+            if (page >= 2 && addedThisLayer < 200) break;
+          }
+        }
+
+        // Phase P2B (--deep-eda): 补充 JLCEDA Pro 客户端深度 BFS（仅在队列余量不足目标时补挖深页）
+        if (edaCtx && args.deepEda && !shouldStopAll() && priorityQueue.length + normalQueue.length < Math.max(5000, args.limit - processed)) {
+          const bucketEntries = Object.entries(DEEP_EDA_BUCKETS);
+          const maxKwLen = Math.max(...bucketEntries.map(([, list]) => list.length));
+          // 把 12 个工程域的词横向交错排成一列，每取 5 个就同时覆盖 5 个不同硬件领域！
           const interleavedDomainKws = [];
           for (let idx = 0; idx < maxKwLen; idx += 1) {
             for (const [bucketName, list] of bucketEntries) {
@@ -972,6 +1254,10 @@ try {
 
     const worker = async () => {
       while (!stats.stoppedBySize && !stats.stoppedByRateLimit && !stopRequested) {
+        if (cooldownUntil > Date.now()) {
+          await new Promise((r) => setTimeout(r, Math.min(2000, cooldownUntil - Date.now())));
+          continue;
+        }
         const next = popNext();
         if (!next) {
           if (producerDone || claimed >= args.limit) break;
@@ -1009,20 +1295,42 @@ try {
           }
         }
 
-        const cachedItemId = store.getCachedItemId(lcscId) ?? undefined;
-        const { part, wafBlocked, rateLimited, error } = await officialMod.fetchOfficialPartWithDiag(lcscId, {
+        const metaItemId = Number(meta?.itemId ?? 0) > 0 ? Number(meta.itemId) : undefined;
+        const cachedItemId = metaItemId ?? store.getCachedItemId(lcscId) ?? undefined;
+        let diag = await officialMod.fetchOfficialPartWithDiag(lcscId, {
           itemId: cachedItemId,
           timeoutMs: 12_000,
           maxAttempts: 2,
           skipEasyedaFallback: true,
         });
+        // 若发现队列携带的 itemId 偶发失效（非风控错误），回退一次 wmsc 复查
+        if (!diag.part && metaItemId && !diag.wafBlocked && !diag.rateLimited) {
+          diag = await officialMod.fetchOfficialPartWithDiag(lcscId, {
+            timeoutMs: 12_000,
+            maxAttempts: 2,
+            skipEasyedaFallback: true,
+          });
+        }
+        const { part, wafBlocked, rateLimited, error } = diag;
         processed += 1;
 
         if (rateLimited || wafBlocked) {
           if (rateLimited) stats.rateLimited += 1;
           if (wafBlocked) stats.waf += 1;
+          if (cooldownUntil > Date.now()) continue;
           consecutiveBlocked += 1;
           consecutiveFails += 1;
+          if (consecutiveBlocked >= 3 && stats.cooldowns < 3) {
+            stats.cooldowns += 1;
+            args.delayMs = Math.min(1500, Math.round(args.delayMs * 1.4));
+            cooldownUntil = Date.now() + 45_000;
+            consecutiveBlocked = 0;
+            consecutiveFails = 0;
+            console.log(
+              `[cooldown] 连续命中限流/WAF，全部工作协程礼貌暂停 45s 并将间隔放慢至 ${args.delayMs}ms（第 ${stats.cooldowns}/3 次冷却）...`,
+            );
+            continue;
+          }
           if (consecutiveBlocked >= 5) {
             stats.stoppedByRateLimit = true;
             console.log(
@@ -1107,10 +1415,17 @@ try {
     if (stopRequested) stats.stoppedBySignal = true;
 
     const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+    console.log('[finalize] 正在重建全量有源 + 无源系列索引 (rebuildSeriesIndex)...');
+    const rebuilt = store.rebuildSeriesIndex();
+    console.log('[finalize] 系列索引重建完成:', rebuilt);
+    if (args.compactFts) {
+      const ftsRes = store.rebuildCompactFts({ purgeCustomerSmt: true });
+      console.log('[finalize] FTS 紧凑重建完成:', ftsRes);
+    }
     const finalStats = store.getStats();
     const curBytes = getDbTotalBytes(resolvedDbPath);
     const curMb = (curBytes / (1024 * 1024)).toFixed(2);
-    console.log(`[done] 耗时 ${elapsed}s | 本轮结果:`, stats, '| 当前库:', {
+    console.log(`[done] 耗时 ${elapsed}s | 本轮结果:`, stats, '| 库等级升级:', tierUpgraded, '| 当前库:', {
       ...finalStats,
       sizeMb: Number(curMb),
       kbPerPart: finalStats.totalParts > 0 ? Number((curBytes / 1024 / finalStats.totalParts).toFixed(2)) : 0,

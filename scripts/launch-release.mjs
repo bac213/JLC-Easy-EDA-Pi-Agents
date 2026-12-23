@@ -5,10 +5,12 @@
  * Everything it needs sits next to it: `agent/` (daemon + bundled pi),
  * `pinion/` (Next standalone server) and `bun/` (portable Bun runtime).
  *
- * Env: PINION_HOST, PINION_PORT (default 127.0.0.1:49630), and
- * EDA_NO_BROWSER=1 to start the services without opening a browser window.
+ * Env: PINION_HOST, PINION_PORT (default 127.0.0.1:49630),
+ * EDA_NO_BROWSER=1 to start the services without opening a browser window, and
+ * EDA_STRICT_AGENT_IDENTITY=1 to opt into strict deny-by-default RBAC for non-human callers.
  */
 import { execSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -33,6 +35,13 @@ const piCli = path.join(
   'cli.js',
 );
 const dbFile = path.join(pinionDir, 'data', 'pinion.db');
+// Persistent parts memory lives OUTSIDE release/ (default: <repo>/data/memory) so rebuilding the
+// bundle can never wipe it. Override with EDA_MEMORY_DIR; falls back to pi-home/memory.
+const externalMemoryDir = path.resolve(rootDir, '..', 'data', 'memory');
+const memoryDir =
+  process.env.EDA_MEMORY_DIR?.trim() ||
+  (fs.existsSync(path.join(externalMemoryDir, 'parts-memory.db')) ? externalMemoryDir : path.join(piHome, 'memory'));
+console.log(`[eda-pi] parts memory dir: ${memoryDir}`);
 
 const port = Number(process.env.PINION_PORT?.trim() || 49630);
 const host = process.env.PINION_HOST?.trim() || '127.0.0.1';
@@ -98,9 +107,21 @@ if (await checkHttp(`http://127.0.0.1:${port}/api/health`)) {
 const env = {
   ...process.env,
   NODE_ENV: 'production',
+  // Identity mode posture:
+  // - `EDA_CONTROL_SECRET` enables signed per-session agent identity tokens and authenticates
+  //   the Pinion human control plane (`x-eda-caller: human_ui`) by default.
+  // - Set `EDA_STRICT_AGENT_IDENTITY=1` to opt into strict deny-by-default RBAC for non-human
+  //   callers (only `/health`, `/api/eda/environment`, `/api/eda/pcb/rust-core/status`, and
+  //   `/api/eda/neural/status` remain open as public read-only health probes).
+  EDA_CONTROL_SECRET: process.env.EDA_CONTROL_SECRET?.trim() || crypto.randomBytes(32).toString('hex'),
   EDA_PI_HOME: piHome,
+  EDA_MEMORY_DIR: memoryDir,
   PI_CODING_AGENT_DIR: piHome,
+  EDA_NEURAL_MODEL_DIR: process.env.EDA_NEURAL_MODEL_DIR?.trim() || path.join(piHome, 'models'),
+  EDA_DISTILLED_RAG_PACK_PATH:
+    process.env.EDA_DISTILLED_RAG_PACK_PATH?.trim() || path.join(piHome, 'subcircuits', 'distilled-rag-pack.json'),
   EDA_UI_URL: url,
+  EDA_PORT: String(daemonPort),
   PINION_PORT: String(port),
   PORT: String(port),
   HOSTNAME: host,

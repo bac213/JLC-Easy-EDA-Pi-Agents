@@ -1,18 +1,11 @@
 {
   "name": "pinion",
-  "version": "0.1.0",
+  "version": "0.2.0-beta.1",
   "private": true,
-  "description": "Single-user web GUI for the Pi coding agent (JSON-RPC mode)",
+  "description": "EDA Pi agent web console (adapted from Pinion for JLC EDA-Pi Agents)",
   "license": "MIT",
-  "author": "Suyash Mohan",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/suyashmohan/pinion.git"
-  },
-  "homepage": "https://github.com/suyashmohan/pinion#readme",
-  "bugs": {
-    "url": "https://github.com/suyashmohan/pinion/issues"
-  },
+  "author": "Suyash Mohan (adapted by JLC EDA-Pi Agents contributors)",
+  "homepage": "https://github.com/bac213/JLC-Easy-EDA-Pi-Agents",
   "keywords": [
     "pi",
     "pi-coding-agent",

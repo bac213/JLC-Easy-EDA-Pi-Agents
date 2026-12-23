@@ -27,7 +27,7 @@ const provMod = await import(`file:///${repoRoot.replace(/\\/g, '/')}/packages/a
 const cfgMod = await import(`file:///${repoRoot.replace(/\\/g, '/')}/packages/agent-daemon/dist/tools/toolsConfig.js`);
 
 function parseArgs(argv) {
-  const defaultUnifiedDb = path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'parts-memory.db');
+  const defaultUnifiedDb = path.join(repoRoot, 'data', 'memory', 'parts-memory.db');
   const defaultLegacyDb = path.join(repoRoot, 'release', 'agent', 'pi-home', 'memory', 'lcsc-catalog.db');
   const args = {
     catalogDb: fs.existsSync(defaultUnifiedDb) ? defaultUnifiedDb : defaultLegacyDb,
@@ -36,6 +36,7 @@ function parseArgs(argv) {
     batchSize: 64,
     quant: 'int8',
     dimensions: 256,
+    device: process.platform === 'win32' ? 'webgpu' : 'cpu',
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -43,6 +44,7 @@ function parseArgs(argv) {
     else if (a === '--out' && argv[i + 1]) args.outDb = path.resolve(argv[++i]);
     else if (a === '--models-cache' && argv[i + 1]) args.modelsCacheDir = path.resolve(argv[++i]);
     else if (a === '--batch-size' && argv[i + 1]) args.batchSize = Math.max(8, Math.min(256, Number(argv[++i]) || 64));
+    else if (a === '--device' && argv[i + 1]) args.device = String(argv[++i]).trim().toLowerCase();
   }
   return args;
 }
@@ -90,9 +92,11 @@ const embedCfg = {
   modelId: 'onnx-community/embeddinggemma-2-ONNX',
   dimensions: args.dimensions,
   quantization: args.quant,
+  device: args.device,
 };
 
 const driver = provMod.createEmbeddingDriver(embedCfg, { modelsCacheDir: args.modelsCacheDir });
+console.log(`[export-vectors] 请求加速设备: ${embedCfg.device} | batchSize=${args.batchSize} | dim=${args.dimensions} | quant=${args.quant}`);
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vec-seed-'));
 const tmpStore = new storeMod.PartsMemoryStore({ memoryDir: tmpDir, seedVectors: false });
 
@@ -225,9 +229,19 @@ try {
       embedded += 1;
     }
 
-    if ((i + batch.length) % 256 === 0 || i + batch.length >= pendingRows.length) {
-      const sec = ((Date.now() - t0) / 1000).toFixed(1);
-      console.log(`[export-vectors] 进度 新算 ${embedded}/${pendingRows.length} (总计 ${reused + embedded}/${seriesRows.length}, ${sec}s)`);
+    if (i === 0) {
+      console.log(
+        `[export-vectors] 首个 batch 完成 | 实际设备=${driver.activeDevice ?? 'unknown'} (${driver.activeDtype ?? 'unknown'})${driver.fallbackWarning ? ` | 告警=${driver.fallbackWarning}` : ''}`,
+      );
+    }
+
+    if ((i + batch.length) % 512 === 0 || i + batch.length >= pendingRows.length) {
+      const sec = (Date.now() - t0) / 1000;
+      const rate = embedded / Math.max(0.1, sec);
+      const etaMin = ((pendingRows.length - embedded) / Math.max(0.1, rate) / 60).toFixed(1);
+      console.log(
+        `[export-vectors] 进度 新算 ${embedded}/${pendingRows.length} (总计 ${reused + embedded}/${seriesRows.length} | ${sec.toFixed(1)}s | ${rate.toFixed(1)}/s | ETA ${etaMin}m)`,
+      );
     }
   }
 
