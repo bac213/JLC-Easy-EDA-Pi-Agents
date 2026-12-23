@@ -162,7 +162,11 @@ function AppShellContent() {
     return parts[parts.length - 1] ?? "";
   }, [newModal, mergedProjects]);
   const [defaultCwd, setDefaultCwd] = useState("");
-  const [piInfo, setPiInfo] = useState<{ piVersion: string | null; piAvailable: boolean } | null>(null);
+  const [piInfo, setPiInfo] = useState<{
+    appVersion?: string | null;
+    piVersion: string | null;
+    piAvailable: boolean;
+  } | null>(null);
   // Tri-state: null = follow the CSS default (drawer hidden on mobile,
   // panel shown on desktop). Identical on server and first client render,
   // so no hydration mismatch; explicit only after user interaction.
@@ -377,7 +381,11 @@ function AppShellContent() {
       .get()
       .then((health) => {
         setDefaultCwd(health.defaultCwd);
-        setPiInfo({ piVersion: health.piVersion, piAvailable: health.piAvailable });
+        setPiInfo({
+          appVersion: health.appVersion ?? null,
+          piVersion: health.piVersion,
+          piAvailable: health.piAvailable,
+        });
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -517,12 +525,19 @@ function AppShellContent() {
             <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-primary text-primary-fg shadow-[0_2px_10px_-2px_var(--pinion-shadow-color)] transition-transform duration-200 group-hover/brand:scale-105">
               <Bot size={13} />
             </span>
-            Pinion
+            EDA Pi agent
           </span>
           <span className="hidden items-center gap-1.5 sm:inline-flex">
             <span className="text-[11.5px] text-fg-subtle">{t("app.subtitle")}</span>
-            <span className="glass-pill rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-fg-subtle">
-              {piInfo?.piVersion ?? "pi --mode rpc"}
+            <span
+              className="glass-pill rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-fg-subtle"
+              title={
+                piInfo?.piVersion
+                  ? `EDA Pi agent ${piInfo.appVersion ? `v${piInfo.appVersion}` : ""} · Pi CLI ${piInfo.piVersion}`.trim()
+                  : undefined
+              }
+            >
+              {piInfo?.appVersion ? `v${piInfo.appVersion}` : (piInfo?.piVersion ?? "pi --mode rpc")}
             </span>
           </span>
           {piInfo && !piInfo.piAvailable && (

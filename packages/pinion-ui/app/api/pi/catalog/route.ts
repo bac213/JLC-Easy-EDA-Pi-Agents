@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import pkg from "../../../../package.json";
 import { NextResponse } from "next/server";
 
 export const runtime = "nodejs";
@@ -82,7 +83,7 @@ async function loadModelsDevCatalog(forceRefresh = false): Promise<{
 
   const res = await fetch(MODELS_DEV_URL, {
     signal: AbortSignal.timeout(15000),
-    headers: { "User-Agent": "eda-pi-agent/0.1.0" },
+    headers: { "User-Agent": `eda-pi-agent/${typeof pkg.version === "string" ? pkg.version : "0.0.0"}` },
   });
   if (!res.ok) {
     throw new Error(`models.dev 返回 HTTP ${res.status}`);

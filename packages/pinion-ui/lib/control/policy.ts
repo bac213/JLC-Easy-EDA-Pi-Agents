@@ -10,7 +10,7 @@
 import { ControlError } from "./errors";
 import type { CallContext } from "./types";
 
-export const DEFAULT_SUPERVISOR_FANOUT = 3;
+export const DEFAULT_SUPERVISOR_FANOUT = 6;
 
 export type MutatingKind = "prompt" | "bash" | "lifecycle";
 

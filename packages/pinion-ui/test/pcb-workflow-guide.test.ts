@@ -97,6 +97,38 @@ describe("M5 PCB workflow status API & artifact scanner", () => {
       expect(full.stages.every((s) => s.status === "done")).toBe(true);
     });
   });
+
+  test("scans Block-First .eda-agent/pcb-blocks and pcb-staged and recommends review before apply", () => {
+    withTempDir((dir) => {
+      const edaDir = path.join(dir, ".eda-agent");
+      const blocksDir = path.join(edaDir, "pcb-blocks");
+      const stagedDir = path.join(edaDir, "pcb-staged");
+      fs.mkdirSync(blocksDir, { recursive: true });
+      fs.mkdirSync(stagedDir, { recursive: true });
+      fs.writeFileSync(path.join(edaDir, "pcb-brief.yaml"), "schema_version: pcb-brief/v1\n", "utf8");
+      fs.writeFileSync(path.join(blocksDir, "T1-power.json"), JSON.stringify({ block_id: "T1-power" }), "utf8");
+      fs.writeFileSync(
+        path.join(stagedDir, "stg-001.json"),
+        JSON.stringify({ staged_id: "stg-001", status: "pending_review" }),
+        "utf8",
+      );
+
+      const pendingReview = inspectPcbWorkflowStatus(dir);
+      expect(pendingReview.recommendedStage).toBe("review");
+      expect(pendingReview.completedCount).toBe(4);
+      expect(pendingReview.stages[2].artifactCount).toBe(1);
+      expect(pendingReview.stages[4].status).toBe("recommended");
+
+      fs.writeFileSync(
+        path.join(stagedDir, "stg-001.json"),
+        JSON.stringify({ staged_id: "stg-001", status: "applied" }),
+        "utf8",
+      );
+      const applied = inspectPcbWorkflowStatus(dir);
+      expect(applied.completedCount).toBe(5);
+      expect(applied.stages.every((s) => s.status === "done")).toBe(true);
+    });
+  });
 });
 
 describe("M5 workbench 4-step guide & SSR components", () => {
@@ -210,7 +242,7 @@ describe("M5 workbench 4-step guide & SSR components", () => {
     expect(barHtml).toContain("PCB 五阶段");
     expect(barHtml).toContain("2/5");
     expect(barHtml).toContain("终审与交接");
-    expect(barHtml).toContain("整板规划");
+    expect(barHtml).toContain("PCB 编排与宏观布局");
     expect(barHtml).toContain("局部精修");
     expect(barHtml).toContain("跨模组干线");
     expect(barHtml).toContain("终审调优");

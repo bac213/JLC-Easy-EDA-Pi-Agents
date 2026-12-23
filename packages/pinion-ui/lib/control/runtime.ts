@@ -100,6 +100,8 @@ function responseError(res: RpcResponse, fallback: string): ControlError {
 
 export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
   const { host, policy } = deps;
+  /** Tracks active supervisor-initiated turns per (fromSessionId::targetSessionId) so steer interventions reuse the live slot instead of double-counting fan-out. */
+  const activeSupervisedPairs = new Map<string, number>();
 
   function guard(ctx: CallContext, id: string, kind: MutatingKind): void {
     policy.assertAllowed(ctx, id, kind);
@@ -141,16 +143,24 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
       if (!message && !(input.images?.length)) {
         throw new ControlError("bad_request", "Message is required", { status: 400 });
       }
-      guard(ctx, id, "prompt");
+      const mode: NonNullable<PromptInput["mode"]> = input.mode ?? "prompt";
+      const supervised = ctx.source === "supervisor" && Boolean(ctx.fromSessionId);
+      const pairKey = supervised ? `${ctx.fromSessionId}::${id}` : null;
+      const isSteerIntervention = input.streamingBehavior === "steer" || mode === "steer";
+      const reusingActiveTargetSlot = Boolean(
+        isSteerIntervention && pairKey && (activeSupervisedPairs.get(pairKey) ?? 0) > 0,
+      );
+
+      // Steer intervention on a child that already holds an active supervisor turn from this
+      // parent still enforces self-prompt / cycle guards, but reuses its existing fan-out slot.
+      guard(ctx, id, reusingActiveTargetSlot ? "lifecycle" : "prompt");
       // Never log message text (prompt bodies stay out of logs).
-      console.log(`[control] prompt session=${id} mode=${input.mode ?? "prompt"}`);
+      console.log(`[control] prompt session=${id} mode=${mode}`);
       const session = await host.ensure(id);
 
       const send = () => session.prompt({ ...input, message });
-      const mode: NonNullable<PromptInput["mode"]> = input.mode ?? "prompt";
 
-      const supervised = ctx.source === "supervisor" && Boolean(ctx.fromSessionId);
-      if (!supervised) {
+      if (!supervised || reusingActiveTargetSlot) {
         const res = await send();
         if (!res.success) throw mapPromptFailure(res, mode);
         return { response: res };
@@ -166,6 +176,11 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
       const release = () => {
         if (done) return;
         done = true;
+        if (pairKey) {
+          const nextPair = (activeSupervisedPairs.get(pairKey) ?? 0) - 1;
+          if (nextPair <= 0) activeSupervisedPairs.delete(pairKey);
+          else activeSupervisedPairs.set(pairKey, nextPair);
+        }
         releaseSlot();
         off();
       };
@@ -173,6 +188,9 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
         if (ev.type === "agent_settled" || ev.type === "client_exit") release();
       });
       releaseSlot = policy.acquirePrompt(ctx);
+      if (pairKey) {
+        activeSupervisedPairs.set(pairKey, (activeSupervisedPairs.get(pairKey) ?? 0) + 1);
+      }
 
       try {
         const res = await send();

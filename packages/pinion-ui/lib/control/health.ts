@@ -5,6 +5,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import pkg from "../../package.json";
 import { buildPiCommand, cleanPiEnv, defaultCwd, piBinary } from "@/lib/pi/env";
 import { ControlError } from "./errors";
 import { enrichModelsWithCapabilities } from "./modelCapabilities";
@@ -71,6 +72,7 @@ export function createHealthService(deps: ControlDeps): HealthService {
       const version = await piVersion();
       return {
         app: "Pinion",
+        appVersion: typeof pkg.version === "string" ? pkg.version : undefined,
         piBinary: piBinary(),
         piVersion: version,
         piAvailable: version != null,

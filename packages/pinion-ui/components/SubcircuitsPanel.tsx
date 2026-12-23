@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useI18n } from "./I18nProvider";
+import { DistilledPackBrowser } from "./DistilledPackBrowser";
 import { cn } from "@/lib/utils";
 
 type ModuleDomain = "power" | "interface" | "mcu_min" | "analog" | "driver" | "sensor" | "other";
@@ -74,7 +75,7 @@ const TRUST_ORDER: ReadonlyArray<ModuleTrustLevel> = [
   "candidate",
 ];
 
-export function SubcircuitsPanel({
+function HandCraftedModulesPanel({
   onCountChange,
   onToast,
 }: {
@@ -631,6 +632,56 @@ export function SubcircuitsPanel({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * 子电路面板：「模块库」（手工 / 种子 / 审图收割，可编辑信任等级）与「蒸馏包」（GPT 精标蒸馏的只读设计方案 + 子电路）。
+ * 蒸馏包与 agent 检索（search_subcircuits / search_design_schemes）使用同一份包。
+ */
+export function SubcircuitsPanel({
+  onCountChange,
+  onToast,
+}: {
+  onCountChange?: (count: number) => void;
+  onToast?: (msg: string) => void;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale === "zh-CN";
+  const [view, setView] = useState<"modules" | "distilled">("modules");
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="shrink-0 border-b border-line px-4 pt-2">
+        <div className="inline-flex gap-1">
+          {(
+            [
+              { id: "modules", zh: "模块库（可编辑）", en: "Modules (editable)" },
+              { id: "distilled", zh: "蒸馏包（只读）", en: "Distilled pack (read-only)" },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setView(t.id)}
+              className={cn(
+                "rounded-t-lg border-b-2 px-3 py-1.5 text-[12px] transition",
+                view === t.id
+                  ? "border-accent font-medium text-accent"
+                  : "border-transparent text-fg-subtle hover:text-fg",
+              )}
+            >
+              {isZh ? t.zh : t.en}
+            </button>
+          ))}
+        </div>
+      </div>
+      {view === "modules" ? (
+        <HandCraftedModulesPanel onCountChange={onCountChange} onToast={onToast} />
+      ) : (
+        <DistilledPackBrowser onToast={onToast} />
+      )}
     </div>
   );
 }

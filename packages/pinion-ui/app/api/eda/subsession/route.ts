@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
@@ -13,10 +15,36 @@ import {
   getSessionIdentityScope,
   setSessionIdentityScope,
 } from "@/lib/pi/manager";
+import { resolveControlSecret } from "@/lib/pi/identityClient";
+import { normalizeAgentRole } from "@/lib/pi/roles";
 import { scheduleParentWakeup } from "@/lib/eda/subsessionCallback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+function normCwdPath(p: string): string {
+  const clean = p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
+function buildDaemonInternalHeaders(json = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (json) headers["Content-Type"] = "application/json";
+  const secret = resolveControlSecret();
+  if (secret) {
+    headers["x-eda-caller"] = "human_ui";
+    headers["x-eda-control-secret"] = secret;
+  }
+  return headers;
+}
+
+function handoffInFlightMap(): Map<string, boolean> {
+  const g = globalThis as typeof globalThis & { __pinionPcbHandoffInFlight?: Map<string, boolean> };
+  if (!g.__pinionPcbHandoffInFlight) {
+    g.__pinionPcbHandoffInFlight = new Map();
+  }
+  return g.__pinionPcbHandoffInFlight;
+}
 
 function getDaemonUrl(): string {
   return (process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620").replace(/\/+$/, "");
@@ -94,6 +122,7 @@ interface PlanTask {
     | "selection_locked"
     | "scripting"
     | "completed";
+  target_page?: string;
   canvas_region?: { x: number; y: number; width: number; height: number };
 }
 
@@ -117,9 +146,32 @@ interface ModuleArtifactSummary {
 const SELECTION_ACTIVE_STATUSES = new Set(["selecting", "waiting_user", "selection_review"]);
 const LOCKED_OR_LATER = new Set(["selection_locked", "scripting", "completed"]);
 
+declare global {
+  var __pinionScriptDispatchInFlight: Map<string, string> | undefined;
+}
+
+function scriptDispatchLockMap(): Map<string, string> {
+  if (!globalThis.__pinionScriptDispatchInFlight) {
+    globalThis.__pinionScriptDispatchInFlight = new Map();
+  }
+  return globalThis.__pinionScriptDispatchInFlight;
+}
+
+async function countFileLinesSafe(filePath?: string | null): Promise<number | undefined> {
+  if (!filePath?.trim()) return undefined;
+  try {
+    const content = await fs.readFile(filePath, "utf8");
+    if (!content) return 0;
+    return content.split(/\r?\n/).length;
+  } catch {
+    return undefined;
+  }
+}
+
 async function fetchDaemonPlan(cwd: string): Promise<PlanYaml | null> {
   try {
     const res = await fetch(`${getDaemonUrl()}/api/workflow/plan?cwd=${encodeURIComponent(cwd)}`, {
+      headers: buildDaemonInternalHeaders(false),
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) return null;
@@ -134,7 +186,7 @@ async function fetchDaemonModule(cwd: string, taskId: string): Promise<ModuleArt
   try {
     const res = await fetch(
       `${getDaemonUrl()}/api/workflow/module?cwd=${encodeURIComponent(cwd)}&task_id=${encodeURIComponent(taskId)}`,
-      { signal: AbortSignal.timeout(5000) },
+      { headers: buildDaemonInternalHeaders(false), signal: AbortSignal.timeout(5000) },
     );
     if (!res.ok) return null;
     return (await res.json()) as ModuleArtifactSummary;
@@ -151,7 +203,7 @@ async function updateDaemonTaskStatus(
   try {
     const res = await fetch(`${getDaemonUrl()}/api/workflow/task-status`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonInternalHeaders(true),
       body: JSON.stringify({ cwd, task_id: taskId, status }),
       signal: AbortSignal.timeout(5000),
     });
@@ -196,7 +248,7 @@ async function fetchDaemonPcbGateStatus(
   try {
     const first = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonInternalHeaders(true),
       body: JSON.stringify({ action: "status", identity }),
       signal: AbortSignal.timeout(3000),
     });
@@ -206,7 +258,7 @@ async function fetchDaemonPcbGateStatus(
     // Fallback for daemon versions where POST /api/eda/pcb/gate/status returns snapshot when action is omitted
     const second = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonInternalHeaders(true),
       body: JSON.stringify({ identity }),
       signal: AbortSignal.timeout(3000),
     });
@@ -232,12 +284,20 @@ async function ensureDaemonSchematicPage(
   pageUuid?: string;
   requestedName?: string;
   renameWarning?: string;
+  pageConfig?: {
+    applied: boolean;
+    page_size?: string;
+    width?: number;
+    height?: number;
+    show_title_block?: boolean;
+    warning?: string;
+  };
   error?: string;
 }> {
   try {
     const res = await fetch(`${getDaemonUrl()}/api/eda/sch/ensure-page`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonInternalHeaders(true),
       body: JSON.stringify({ role: "orchestrator", target_page: targetPage }),
       signal: AbortSignal.timeout(30000),
     });
@@ -248,6 +308,14 @@ async function ensureDaemonSchematicPage(
       pageUuid?: string;
       requestedName?: string;
       renameWarning?: string;
+      pageConfig?: {
+        applied: boolean;
+        page_size?: string;
+        width?: number;
+        height?: number;
+        show_title_block?: boolean;
+        warning?: string;
+      };
       error?: string;
     };
     return {
@@ -257,6 +325,7 @@ async function ensureDaemonSchematicPage(
       pageUuid: data.pageUuid,
       requestedName: data.requestedName,
       renameWarning: data.renameWarning,
+      pageConfig: data.pageConfig,
       error: data.error,
     };
   } catch (err) {
@@ -268,37 +337,22 @@ function buildAuditDispatchBrief(
   auditScope: "page" | "project",
   targetPage?: string,
   brief?: string,
+  pageTaskIds?: string[],
 ): string {
   const lines: string[] = [];
   const scopeDesc =
     auditScope === "project"
-      ? "全工程整体审计与 PCB 交接建档（S4 终审交接二合一，跨全部分页）"
+      ? "全工程整体审计与 PCB 交接建档（S4，跨全部分页，含 `.eda-agent/pcb-brief.yaml`）"
       : `单页完工整理与审计${targetPage?.trim() ? `（目标页：${targetPage.trim()}）` : "（当前打开页）"}`;
-  lines.push(`【派发任务】原理图审图审计：${scopeDesc}（角色：审计）`);
-  lines.push("- 标准作业流（不增删 BOM 器件，但拥有完整版面/走线动手重布权）：");
-  lines.push(
-    `  1. 先调 \`eda_agent_whoami\` 确认身份，再调 \`eda_sch_audit(scope="${auditScope}"${targetPage?.trim() ? `, page="${targetPage.trim()}"` : ""}, compare_blueprints=true, run_drc=true)\` 获取全景静态体检（出页、偏栅、重叠、导线侵入本体、DRC、跨页孤立端口、蓝图对账），必要时辅以 \`eda_sch_electrical_verify\` 核验关键供电与接口电气规则；`,
-  );
-  lines.push(
-    "  2. 整页出页/重叠/偏栅先调 `eda_sch_tidy(..., dry_run=true)` 预览，无 `sheet_overflow` 再 `dry_run=false` 执行；若 `sheet_overflow: true`，立刻调 `ask_user` 请用户拍板「放大图幅 vs 拆新页」；",
-  );
-  lines.push(
-    "  3. 对完工图页调 `eda_render_schematic(mode=\"full\")` 肉眼看图：若发现麻花绕线、U 型自环、倒插废段、倒置/横躺旗标、局部拥挤撞字或悬空标签天线，**直接批量用 `eda_sch_edit` + `eda_sch_connect` 当场挪开重布修净**，改完重跑 `eda_sch_audit(compare_blueprints=true, run_drc=true)` 确保 0 蓝图差异与 0 DRC 错误（注意：已物理直连的局部内部自动网名 `$1Nxx` 属正常，严禁判 P1）；",
-  );
-  if (auditScope === "project") {
-    lines.push(
-      "  4. **S4 终审 + PCB 交接二合一**：全工程原理图审计达标（0 P0 阻塞且 0 DRC 错误）后，顺手调用 `eda_pcb_handoff_scan` 梳理信号分类、电源树与退耦归属，并用 `eda_pcb_save_brief` 落盘 `.eda-agent/pcb-brief.yaml` 交接契约（若板卡已同步可一并执行 `eda_pcb_workorder_reconcile` / `eda_pcb_gate` 推进 P1 门禁）；",
-    );
-    lines.push(
-      `  5. 最后调用 \`submit_artifact(audit_scope="${auditScope}", verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话（摘要中注明 \`.eda-agent/audit-report.md\` 与 \`.eda-agent/pcb-brief.yaml\` 交付状态）。仅将真正的选型/原理硬伤或需增删换料的拓扑问题定责打回。`,
-    );
-  } else {
-    lines.push(
-      `  4. 最后调用 \`submit_artifact(audit_scope="${auditScope}"${targetPage?.trim() ? `, target_page="${targetPage.trim()}"` : ""}, verdict, report_md, summary)\` 落盘 \`.eda-agent/audit-report.md\` 并回调主会话。仅将真正的选型/原理硬伤或需增删换料的拓扑问题定责打回。`,
-    );
+  lines.push(`【派发任务】原理图审计：${scopeDesc}`);
+  if (auditScope === "page" && pageTaskIds && pageTaskIds.length > 0) {
+    lines.push(`- 关联任务 ID（submit_artifact 必填）：${pageTaskIds.join(", ")}`);
+  }
+  if (targetPage?.trim()) {
+    lines.push(`- 目标图页：${targetPage.trim()}`);
   }
   if (brief?.trim()) {
-    lines.push(`- 主会话补充关注点：\n  ${brief.trim()}`);
+    lines.push(`- 补充关注点：\n  ${brief.trim()}`);
   }
   return lines.join("\n");
 }
@@ -329,6 +383,7 @@ function buildPcbDispatchBrief(
   opts: {
     moduleId?: string;
     dispatchEpoch?: number;
+    stagedId?: string;
     regionBox?: PcbRegionBoxLike | null;
     refs?: string[];
     archetype?: string;
@@ -339,71 +394,71 @@ function buildPcbDispatchBrief(
   const lines: string[] = [];
   if (role === "pcb_layout") {
     const modId = opts.moduleId?.trim() || "(unspecified)";
-    lines.push(`【V4 PCB 工单派发】局部精修模块：${modId}（角色：pcb_layout）`);
-    if (typeof opts.dispatchEpoch === "number" && opts.dispatchEpoch > 0) {
-      lines.push(`- 工单代次 (dispatch_epoch)：${opts.dispatchEpoch}`);
-    }
-    if (opts.archetype) {
-      lines.push(`- 模块分型：${opts.archetype}`);
-    }
-    if (opts.gatePhase) {
-      lines.push(`- 当前门禁阶段：${opts.gatePhase}`);
-    }
-    const boxText = formatRegionBoxSummary(opts.regionBox);
-    if (boxText) {
-      lines.push(`- 锁定独占区域 (region_box)：${boxText}`);
-    }
+    lines.push(`【PCB 局部成块】模块：${modId}（纯沙盒 \`eda_pcb_block_build\`，写入绑定 \`block_id="${modId}"\`）`);
     if (opts.refs && opts.refs.length > 0) {
-      lines.push(`- 锁定独占位号 (refs[${opts.refs.length}])：${opts.refs.join(", ")}`);
+      lines.push(`- 器件清单 (${opts.refs.length})：${opts.refs.join(", ")}`);
     }
-    lines.push("- 严格执行纪律（V4 异区并发隔离红线）：");
-    lines.push(
-      "  1. 开工第一步必须先后调用 `eda_agent_whoami` 与 `eda_pcb_ticket_context`，确认签名身份、`module_id` / `dispatch_epoch` 与当前锁定工单范围；",
-    );
-    lines.push(
-      "  2. 严禁越出锁定 `region_box` 与 `refs[]` 边界，严禁触碰或抢占其他模块的器件与走廊；",
-    );
-    lines.push(
-      "  3. 按模块分型选用 V4 局部引擎：无源阵列优先 `eda_pcb_passive_array_plan`（2B），主 IC 星型/功率环使用 `eda_pcb_trial_edit` / `eda_pcb_voxel_map` / `eda_pcb_voxel_plan` / `eda_pcb_preview_copper`（2A/2C）；",
-    );
-    lines.push(
-      "  4. 局部方案确认落板后，务必调用 `eda_pcb_export_module_digest` 导出保护盒摘要并通过 `eda_pcb_gate` 汇报本工单状态。",
-    );
+    lines.push("- 完成后简洁汇报最终尺寸、`fill_ratio`、四向出线口、预览布线与 `Micro-Judge` 结论并结束本轮。");
   } else if (role === "pcb_handoff") {
-    lines.push("【V4 PCB 阶段派发】PCB 交接建档（角色：pcb_handoff）");
-    lines.push("- 标准作业流：");
-    lines.push("  1. 先调用 `eda_agent_whoami` 核验身份；");
-    lines.push(
-      "  2. 调用 `eda_pcb_handoff_scan` 与 `search_design_schemes` 核对原理图信号分类、电源树与退耦电容归属；",
-    );
-    lines.push(
-      "  3. 调用 `eda_pcb_save_brief` 落盘 `.eda-agent/pcb-brief.yaml`，必要时用 `eda_pcb_workorder_reconcile` 与 `eda_pcb_gate` 完成 P1 对账就绪。",
-    );
+    lines.push("【PCB 交接建档】请扫描并落盘 `.eda-agent/pcb-brief.yaml`。");
   } else if (role === "pcb_floorplan") {
-    lines.push("【V4 PCB 阶段派发】整板宏规划与跨模组干线（角色：pcb_floorplan）");
-    lines.push("- 标准作业流：");
-    lines.push("  1. 先调用 `eda_agent_whoami` 与 `eda_pcb_gate` 确认当前门禁阶段（P1 规划 vs P3 干线）；");
-    lines.push(
-      "  2. P1 阶段调用 `eda_pcb_floorplan_draft` + `eda_pcb_workorder_reconcile` 生成并校验零重叠、零抢件互斥工单，确认后 `eda_pcb_save_floorplan` 锁单；",
-    );
-    lines.push(
-      "  3. P3 阶段调用 `eda_pcb_load_module_digests` 与 `eda_pcb_trunk_route_preview` 核查跨模组干线走廊，若发现出口受阻明确指出需回派的 `module_id`。",
-    );
+    lines.push("【PCB 编排接棒】请直接接管本工程 PCB 阶段（查览/同步实板 → 局部成块 → 定板框与宏观拼板 → 移交 `pcb_review` 终审落盘）。");
   } else {
-    lines.push("【V4 PCB 阶段派发】整板终审与经验回写（角色：pcb_review）");
-    lines.push("- 标准作业流：");
-    lines.push("  1. 先调用 `eda_agent_whoami` 与 `eda_pcb_gate` 确认进入 P4 终审门禁；");
-    lines.push(
-      "  2. 调用 `eda_pcb_full_audit` 汇总全板 DRC/DFM 与跨模组摘要，并核验嘉立创官方 PCB DRC 结果；",
-    );
-    lines.push(
-      "  3. 调用 `record_lesson_feedback` 完成经验库反馈闭环；如需返工，仅通过 `eda_pcb_gate` 提交待用户勾选确认的回派清单，严禁静默自动回派。",
-    );
+    lines.push("【PCB 终审与落盘】");
+    if (opts.stagedId) {
+      lines.push(`- 待审沙箱暂存单 (staged_id)：${opts.stagedId}`);
+    }
+    lines.push("- 请先调 `eda_pcb_patch(action=\"review_staged\")` 核验原理图一致性、物理底线与人工锁，通过后按授权落盘并完成实板收口验收。");
   }
   if (opts.brief?.trim()) {
-    lines.push(`- 主会话补充指令：\n  ${opts.brief.trim()}`);
+    lines.push(`- 补充要求：\n  ${opts.brief.trim()}`);
   }
   return lines.join("\n");
+}
+
+async function summarizeWorkspaceRefOccupancy(
+  cwd: string,
+  excludeTaskId?: string,
+): Promise<string | null> {
+  const modsDir = path.join(cwd, ".eda-agent", "modules");
+  let entries: string[];
+  try {
+    entries = await fs.readdir(modsDir);
+  } catch {
+    return null;
+  }
+  const maxByPrefix = new Map<string, number>();
+  const excludeNorm = excludeTaskId?.trim().toLowerCase();
+  for (const name of entries) {
+    if (excludeNorm && name.toLowerCase() === excludeNorm) continue;
+    try {
+      const text = await fs.readFile(path.join(modsDir, name, "circuit.yaml"), "utf8");
+      for (const line of text.split(/\r?\n/)) {
+        const m = /^\s*-\s*ref:\s*["']?([A-Za-z]+)(\d+)["']?\s*$/.exec(line);
+        if (!m) continue;
+        const prefix = m[1].toUpperCase();
+        const num = Number(m[2]);
+        if (Number.isFinite(num) && num > (maxByPrefix.get(prefix) ?? 0)) {
+          maxByPrefix.set(prefix, num);
+        }
+      }
+    } catch {
+      // ignore missing/incomplete module dirs
+    }
+  }
+  if (maxByPrefix.size === 0) return null;
+  const order = ["U", "J", "R", "C", "L", "D", "Q", "F", "FB", "Y", "SW", "TP"];
+  const prefixes = Array.from(maxByPrefix.keys()).sort((a, b) => {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return a.localeCompare(b);
+  });
+  const usedSummary = prefixes.map((p) => `${p}1~${p}${maxByPrefix.get(p)}`).join("、");
+  const nextSummary = prefixes.map((p) => `${p}${(maxByPrefix.get(p) ?? 0) + 1}`).join("、");
+  return `已有模块位号占用（${usedSummary}）→ 本模块请从 ${nextSummary} 起连续顺延编号（新前缀从 1 起，严禁跨页重号，勿使用 100/200/300 百位段跳号）`;
 }
 
 function buildDispatchBrief(
@@ -418,6 +473,7 @@ function buildDispatchBrief(
     requestedName?: string;
     renameWarning?: string;
   } | null,
+  refOccupancyHint?: string | null,
 ): string {
   const lines: string[] = [];
   if (role === "selection") {
@@ -435,15 +491,23 @@ function buildDispatchBrief(
     for (const dep of task.depends_on) {
       lines.push(`  - 前置模块：.eda-agent/modules/${dep}/circuit.yaml`);
     }
+    if (refOccupancyHint) {
+      lines.push(`- 全局位号顺延提示（防跨页撞号）：${refOccupancyHint}`);
+    } else {
+      lines.push("- 位号与标称值规范：按标准短位号从 1 起连续编号（`U1/R1/C1/J1...`，勿用 `100/200/300` 百位段）；阻容 `value` 仅填纯标称值（如 `100nF`、`10k`），耐压/介质/精度写进 `note`。");
+    }
     if (brief?.trim()) {
       lines.push(`- 主会话补充约束：\n  ${brief.trim()}`);
     }
     lines.push("- 交付契约：");
     lines.push("  1. 发现方案硬伤、缺货或需工程取舍时，直接调 `ask_user` 请用户拍板，并写入 `plan_changes`；");
     lines.push(
-      `  2. 完成后调用 \`submit_artifact(task_id="${task.id}", circuit_yaml, design_md, summary)\` 过电气防呆自检并落盘；`,
+      `  2. 先用 \`submit_artifact(task_id="${task.id}", circuit_yaml=..., design_md=..., finalize=false)\` 暂存规范蓝图，再调用 \`eda_sch_electrical_verify(taskId="${task.id}", checks=[...])\` 完成关键子电路最坏角物理验算（无 FAIL；晋级 \`verified\` 需 PASS）；`,
     );
-    lines.push("  3. 最终回复给出克制摘要：核心器件与基础库状态、对外端口、plan_changes 与注意事项。");
+    lines.push(
+      `  3. 验算通过后，**无需重复传一遍未改动的 \`circuit_yaml\`**，直接调 \`submit_artifact(task_id="${task.id}", summary, finalize=true, electrical_report=...)\` 完成最终校验与落盘；`,
+    );
+    lines.push("  4. 最终回复给出克制摘要：核心器件与基础库状态、电气验算结果、对外端口、plan_changes 与注意事项。");
   } else {
     lines.push(`【派发任务】${task.id}：${task.title}（角色：脚本施工）`);
     lines.push("- 唯一施工蓝图（请先用 read 读取，禁止擅自改料）：");
@@ -461,7 +525,7 @@ function buildDispatchBrief(
                   pageProvisioned?.action === "created_unrenamed"
                 ? `（嘉立创 EDA 暂未接受改名为 "${pageProvisioned.requestedName ?? ""}"，服务端已直接为你绑定真实存在的空白专属页 "${targetPage.trim()}"，直接在此页施工即可，无需反复改名或新建页）`
                 : "";
-      lines.push(`- 专属隔离图页（已底层强绑定 EDA_TARGET_PAGE，严禁越界修改其他模块页面；支持多页并行施工）${provNote}：`);
+      lines.push(`- 专属隔离图页（已底层强绑定 EDA_TARGET_PAGE，严禁越界修改其他模块页面；新建/空白页默认配置为 A3 且关闭明细表，如需调大图幅/开关边框或明细表可直接调用 \`eda_sch_edit(action="update_page", page_properties={...})\`）${provNote}：`);
       lines.push(
         `  - target_page: ${targetPage.trim()}${pageProvisioned?.pageUuid ? ` (uuid=${pageProvisioned.pageUuid})` : ""}`,
       );
@@ -471,21 +535,21 @@ function buildDispatchBrief(
       }
     } else if (task.canvas_region) {
       const r = task.canvas_region;
-      lines.push("- 目标页与空间提示（底线是绝不与已有模块重叠且留白 >= 220；当前页不够宽敞直接新建图页 `create_page`）：");
+      lines.push("- 目标页与空间提示（底线是绝不与已有模块重叠且留白 >= 220；当前页不够宽敞优先 `eda_sch_edit(action=\"update_page\")` 放大图幅，仅确需拆独立子模块时再 `create_page`）：");
       lines.push(`  - 软性方位提示（以 preview_only 返回的 suggested_start / canvas_occupancy 为准自由舒展）: 约 (${r.x}, ${r.y}) 附近`);
     } else {
-      lines.push("- 画布空间原则：直接以 `preview_only` 返回的 `suggested_start` / `occupied_bbox` 留白 >= 220 自由舒展；页满直接 `eda_sch_edit(action=\"create_page\")` 新建原理图页，整页版面后续交 `audit` 重排。");
+      lines.push("- 画布空间原则：以 `preview_only` 返回的 `suggested_start` / `canvas_occupancy` 留白 >= 220 自由舒展；空间偏紧优先用 `eda_sch_edit(action=\"update_page\", page_properties={ page_size: \"A3\"|\"A2\", show_title_block: false })` 放大本页图幅（勿随意新建计划外分页），整页版面后续交 `audit` 重排。");
     }
-    lines.push("- 施工节奏（防过度思考 & 反屎山连线）：先跑一次 `preview_only=true`，本轮只规划并落笔第 1 个微子块（2~5 颗）→ 立刻连线，严禁脑算全模块坐标；同页信号优先物理导线直连、克制网络标签（禁止悬空短线天线，已直连的局部内部节点无需贴网名）；上拉电阻竖放节点正上方挂朝上电源；批量合并 `edit`/`connect` 调用。");
+    lines.push("- 施工节奏（`Draft + Draft-Judge` 自动协同流）：开工先调一次 `eda_sch_place(preview_only=true, components=[...本模块器件], draft_nets=[...网表简表])` 触发神经 `Draft` 预编译 `draft_plan`（自动拆出 ≤ 6~8 颗的 `micro_blocks`、预计算对齐坐标并给出 `wiring_guide`）。随后按 `draft_plan.micro_blocks` 分批放置（**直接省略 `x`/`y`/`rotation` 自动继承缓存坐标**，勿自行脑算坐标或用 `align` 零引出把脚尖贴死），每放完一批立刻按 `wiring_guide` 批量 `eda_sch_connect`（同页近距物理直连、跨子块/跨页用方向准确的 `ports`、电源/地用 `flags`）；每次连线后紧盯即时返回的 `draft_judge` 缺陷提示并顺手修净（多一段正交走廊线无惩罚，严禁裸脚尖直折穿字或标签压盖器件）。");
     if (brief?.trim()) {
       lines.push(`- 主会话补充约束：\n  ${brief.trim()}`);
     }
     lines.push("- 交付契约：");
-    lines.push("  1. 严格按 circuit.yaml 放置器件、回读真实引脚坐标、连线与贴网络标签（上拉电阻顶端就近挂电源符，不要绕远拉长线）；");
-    lines.push("  2. 模块全部摆完连好线后，在空间允许时用 `eda_sch_place(region_box={auto_fit:true, refs:[...本模块全部位号], title, description})` 加上模块外框与简明描述；");
+    lines.push("  1. 严格按 `circuit.yaml` 放置与连线，直接消费 `eda_sch_place` 返回的精确引脚坐标；电源符朝上、常规 GND 朝下（顶部边缘脚或干线上方竖放器件允许朝上 `180°` GND）；");
+    lines.push("  2. 模块全部摆完连好线后，在空间允许时用 `eda_sch_place(region_box={auto_fit:true, refs:[...本模块全部位号], title, description})` 加上中文标题/简述模块外框（仅型号/位号/网络名/封装与单位保留英文）；");
     lines.push("  3. 若器件库符号引脚或 UUID 与蓝图不符，立刻调 `ask_user` 停机询问；");
     lines.push(
-      `  4. 完工后跑 \`eda_render_schematic\` + \`eda_netlist_query(refresh=true)\` + \`eda_drc_check\` 自检，调 \`submit_artifact(task_id="${task.id}", summary)\` 交卷。`,
+      `  4. 完工后跑 \`eda_render_schematic\` + \`eda_netlist_query(refresh=true)\` + \`eda_drc_check\`（核对本页 \`target_page_passed: true\`，他页未施工错误忽略）自检，调 \`submit_artifact(task_id="${task.id}", summary, design_md=...)\` 交卷。`,
     );
   }
   return lines.join("\n");
@@ -522,22 +586,15 @@ async function appendDispatchRecall(
   if (!cleanQuery) return dispatchPrompt;
   try {
     const endpoint = `${getDaemonUrl()}/api/knowledge/dispatch-recall`;
-    let recallRes = await fetch(endpoint, {
+    // Normalize pcb_* subsession roles to canonical "pcb" lesson stage so daemon never 400s
+    // or falls back to unfiltered recall that leaks SCH-only lessons into PCB prompts!
+    const recallStage = isPcbSubsessionRole(stage) ? "pcb" : stage;
+    const recallRes = await fetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: cleanQuery, stage }),
+      headers: buildDaemonInternalHeaders(true),
+      body: JSON.stringify({ query: cleanQuery, stage: recallStage }),
       signal: AbortSignal.timeout(15000),
     });
-    // Graceful fallback when daemon stage allowlist covers SCH stages only:
-    // retry without stage filter so PCB dispatches still receive dual-RAG hints.
-    if (recallRes.status === 400 && isPcbSubsessionRole(stage)) {
-      recallRes = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: cleanQuery }),
-        signal: AbortSignal.timeout(15000),
-      });
-    }
     if (!recallRes.ok) return dispatchPrompt;
     const recalled = (await recallRes.json()) as {
       parts?: Array<{
@@ -623,12 +680,13 @@ async function appendDispatchRecall(
 export async function POST(req: Request) {
   try {
     const body = await readJson<{
-      action?: "dispatch" | "status" | "message" | "lock" | "notify_parent";
+      action?: "dispatch" | "handoff_to_pcb" | "status" | "message" | "lock" | "notify_parent";
       parent_session_id?: string;
       cwd?: string;
       task_id?: string;
       module_id?: string;
       dispatch_epoch?: number;
+      staged_id?: string;
       identity?: PcbGateIdentityInput;
       region_box?: PcbRegionBoxLike;
       refs?: string[];
@@ -636,6 +694,7 @@ export async function POST(req: Request) {
       audit_scope?: "page" | "project";
       brief?: string;
       target_page?: string;
+      rework?: boolean;
       session_id?: string;
       prompt?: string;
       provider?: string;
@@ -656,24 +715,225 @@ export async function POST(req: Request) {
     }>(req);
 
     const action = body.action;
-    const parentSessionId = body.parent_session_id?.trim() || null;
+    const effectiveBrief = body.brief?.trim() || body.prompt?.trim() || undefined;
+    const headerSessionId = req.headers.get("x-eda-session-id")?.trim() || null;
+    const headerRoleRaw = req.headers.get("x-eda-agent-role")?.trim() || null;
+    const controlSecret = resolveControlSecret();
+    const isHumanUi = Boolean(
+      controlSecret &&
+        req.headers.get("x-eda-caller") === "human_ui" &&
+        req.headers.get("x-eda-control-secret") === controlSecret,
+    );
+
+    const bodyParentSessionId = body.parent_session_id?.trim() || null;
+    if (
+      !isHumanUi &&
+      action !== "notify_parent" &&
+      headerSessionId &&
+      bodyParentSessionId &&
+      headerSessionId !== bodyParentSessionId
+    ) {
+      return ok(
+        { ok: false, code: "session_id_mismatch", error: "请求头会话 ID 与 parent_session_id 不一致" },
+        { status: 403 },
+      );
+    }
+    const parentSessionId =
+      action === "notify_parent"
+        ? bodyParentSessionId
+        : (headerSessionId || bodyParentSessionId);
+
     const rawCwd = body.cwd?.trim() || "";
     let cwd = rawCwd.replace(/\\/g, "/").replace(/\/+$/, "");
 
+    let callerRole: string | null = null;
     if (parentSessionId) {
       const db = await getDb();
       const parentRow = db
-        .select({ cwd: sessionsTable.cwd })
+        .select({ cwd: sessionsTable.cwd, agentRole: sessionsTable.agentRole })
         .from(sessionsTable)
         .where(eq(sessionsTable.id, parentSessionId))
         .get();
       if (parentRow?.cwd) {
         cwd = parentRow.cwd.replace(/\\/g, "/").replace(/\/+$/, "");
       }
+      callerRole = parentRow?.agentRole ? normalizeAgentRole(parentRow.agentRole) : null;
+    }
+    if (!callerRole && headerRoleRaw && !isHumanUi) {
+      callerRole = normalizeAgentRole(headerRoleRaw);
     }
 
     if (!action) {
-      return ok({ ok: false, error: "缺少 action（支持 dispatch / status / message / lock）" }, { status: 400 });
+      return ok(
+        { ok: false, error: "缺少 action（支持 dispatch / handoff_to_pcb / status / message / lock）" },
+        { status: 400 },
+      );
+    }
+
+    // In strict identity mode, reject unauthenticated mutating actions lacking both human_ui secret and caller session
+    if (
+      process.env.EDA_STRICT_AGENT_IDENTITY === "1" &&
+      !isHumanUi &&
+      !callerRole &&
+      action !== "status" &&
+      action !== "notify_parent"
+    ) {
+      return ok(
+        { ok: false, code: "missing_agent_identity", error: "严格身份模式下 subsession 写入动作必须携带有效会话身份" },
+        { status: 403 },
+      );
+    }
+
+    // Peer handoff: SCH Orchestrator -> independent top-level PCB Orchestrator (`pcb_floorplan`, parentSessionId = null, designDomain = "pcb")
+    const isHandoffToPcb =
+      action === "handoff_to_pcb" ||
+      (action === "dispatch" &&
+        normalizeDispatchRole(body.role) === "pcb_floorplan" &&
+        callerRole !== "pcb_floorplan");
+
+    if (isHandoffToPcb) {
+      if (callerRole === "pcb_floorplan") {
+        return ok(
+          {
+            ok: false,
+            code: "self_handoff_forbidden",
+            error: "当前会话本身就是顶层 PCB 编排主脑，无需再次拉起 pcb_floorplan；请直接在本会话推进板框/基础属性、局部成块、宏观非矩形拼板或派发 pcb_layout / pcb_review。",
+          },
+          { status: 403 },
+        );
+      }
+      if (!isHumanUi && callerRole !== null && callerRole !== "orchestrator" && callerRole !== "general") {
+        return ok(
+          {
+            ok: false,
+            code: "role_boundary_violation",
+            error: `角色 ${callerRole} 无权调用 handoff_to_pcb 拉起顶层 PCB 编排主脑（仅限 SCH orchestrator / general / 人工 UI）。`,
+          },
+          { status: 403 },
+        );
+      }
+      if (!cwd) {
+        return ok({ ok: false, error: "handoff_to_pcb 缺少工作目录 cwd" }, { status: 400 });
+      }
+
+      const handoffKey = normCwdPath(cwd);
+      const inFlight = handoffInFlightMap();
+      if (inFlight.get(handoffKey)) {
+        return ok(
+          {
+            ok: false,
+            code: "handoff_in_progress",
+            error: "当前工程已有正在执行的 handoff_to_pcb 交接请求，请勿重复并发拉起 PCB 编排主会话。",
+          },
+          { status: 409 },
+        );
+      }
+      inFlight.set(handoffKey, true);
+
+      try {
+        const db = await getDb();
+        const existingPcbRoots = db
+          .select()
+          .from(sessionsTable)
+          .all()
+          .filter(
+            (r) =>
+              normCwdPath(r.cwd) === handoffKey &&
+              normalizeAgentRole(r.agentRole) === "pcb_floorplan" &&
+              !r.parentSessionId &&
+              r.id !== parentSessionId,
+          )
+          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+        const procStates = sessionProcessStates((await control.processes.list()).processes);
+        const reusableRoot =
+          body.rework === true
+            ? undefined
+            : (existingPcbRoots.find((r) => {
+                const st = procStates[r.id];
+                return st === "working" || st === "awaiting" || st === "idle";
+              }) ?? existingPcbRoots[0]);
+
+        const gateStatus = await fetchDaemonPcbGateStatus({
+          workspacePath: cwd,
+          ...(body.identity && typeof body.identity === "object" ? body.identity : {}),
+        });
+        let dispatchPrompt = buildPcbDispatchBrief("pcb_floorplan", {
+          gatePhase: gateStatus?.phase,
+          brief: effectiveBrief,
+        });
+        dispatchPrompt = await appendDispatchRecall(
+          dispatchPrompt,
+          "pcb_floorplan",
+          ["pcb_floorplan", "board_outline", "macro", effectiveBrief].filter(Boolean).join(" "),
+        );
+
+        if (reusableRoot) {
+          const ctx = parentSessionId
+            ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
+            : { source: "ui" as const, chain: [] };
+          await control.sessions.prompt(
+            reusableRoot.id,
+            { message: dispatchPrompt, streamingBehavior: "steer" },
+            ctx,
+          );
+          return ok({
+            ok: true,
+            action: action === "handoff_to_pcb" ? "handoff_to_pcb" : "dispatch",
+            handed_off: true,
+            reused_existing: true,
+            role: "pcb_floorplan",
+            design_domain: "pcb",
+            parent_session_id: null,
+            session_id: reusableRoot.id,
+            session_name: reusableRoot.name,
+            auto_callback_enabled: false,
+            note: "已唤醒侧边栏「PCB」分组下已有的顶层「PCB 编排」主会话接棒。SCH 编排已完成原理图交接，请向用户简洁汇报成果并提示切到「PCB 编排」会话继续，随后退场。",
+          });
+        }
+
+        const projectLabel = path.basename(cwd) || "整板规划";
+        const created = await control.sessions.create({
+          name: `[PCB编排] ${projectLabel}`,
+          cwd,
+          parentSessionId: null,
+          designDomain: "pcb",
+          agentRole: "pcb_floorplan",
+          provider: body.provider,
+          model: body.model,
+          thinkingLevel: body.thinking_level,
+        });
+
+        const ctx = parentSessionId
+          ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
+          : { source: "ui" as const, chain: [] };
+        try {
+          await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+        } catch (promptErr) {
+          await control.sessions.delete(created.session.id).catch(() => {});
+          throw promptErr;
+        }
+
+        return ok({
+          ok: true,
+          action: action === "handoff_to_pcb" ? "handoff_to_pcb" : "dispatch",
+          handed_off: true,
+          reused_existing: false,
+          role: "pcb_floorplan",
+          design_domain: "pcb",
+          parent_session_id: null,
+          session_id: created.session.id,
+          session_name: created.session.name,
+          model_resolved: {
+            provider: created.session.provider,
+            modelId: created.session.modelId,
+            thinkingLevel: created.session.thinkingLevel,
+          },
+          auto_callback_enabled: false,
+          note: "已在侧边栏「PCB」分组下启动同档独立顶层「PCB 编排」主会话接棒（由其与用户协商板框、统筹 Block-First 局部成块、宏观非矩形拼板并移交 pcb_review 终审落盘）。SCH 编排已完成全部原理图阶段职责，请向用户简洁汇报交付成果并提示切换至「PCB 编排」会话继续，随后干净退场。",
+        });
+      } finally {
+        inFlight.delete(handoffKey);
+      }
     }
 
     if (action === "dispatch") {
@@ -682,57 +942,95 @@ export async function POST(req: Request) {
       if (!cwd) {
         return ok({ ok: false, error: "dispatch 缺少工作目录 cwd" }, { status: 400 });
       }
+      if (!isHumanUi && callerRole !== null) {
+        if (callerRole === "pcb_floorplan") {
+          if (role === "selection" || role === "script" || role === "pcb_floorplan") {
+            return ok(
+              {
+                ok: false,
+                code: "pcb_orchestrator_role_scope",
+                error: `PCB 编排主脑无权派发 ${role} 角色；仅允许派发 pcb_layout、pcb_review（或外部手绘图缺 pcb-brief.yaml 时派发全工程 audit）。`,
+              },
+              { status: 403 },
+            );
+          }
+          if (role === "audit") {
+            const briefExists = await fs
+              .access(path.join(cwd, ".eda-agent", "pcb-brief.yaml"))
+              .then(() => true)
+              .catch(() => false);
+            const scope = body.audit_scope === "page" || body.target_page?.trim() ? "page" : "project";
+            if (briefExists || scope !== "project") {
+              return ok(
+                {
+                  ok: false,
+                  code: "pcb_orchestrator_role_scope",
+                  error: briefExists
+                    ? "当前工程已存在 .eda-agent/pcb-brief.yaml，PCB 编排主脑无需也不得再派发 SCH audit 改图。"
+                    : "PCB 编排主脑仅可在缺少 pcb-brief.yaml 时派发 audit_scope=\"project\" 补建档，不可派发单页 SCH 审计。",
+                },
+                { status: 403 },
+              );
+            }
+          }
+        } else if (callerRole === "orchestrator") {
+          if (role === "pcb_layout" || role === "pcb_review") {
+            return ok(
+              {
+                ok: false,
+                code: "sch_orchestrator_role_scope",
+                error: `SCH 编排主脑 (orchestrator) 无权直接派发 ${role}；原理图终审建档后请调用 subsession(action="handoff_to_pcb", brief="...") 交棒给独立顶层「PCB 编排」主会话 (pcb_floorplan) 统筹下游 PCB 子会话。`,
+              },
+              { status: 403 },
+            );
+          }
+        } else if (callerRole !== "general") {
+          return ok(
+            {
+              ok: false,
+              code: "role_boundary_violation",
+              error: `执行角色 ${callerRole} 无权派发下级子会话 ${role}（仅限 orchestrator / pcb_floorplan / general）。`,
+            },
+            { status: 403 },
+          );
+        }
+      }
 
-      // Dedicated V4 PCB stage dispatch path (pcb_handoff / pcb_floorplan / pcb_layout / pcb_review)
+      // Dedicated V4 PCB stage dispatch path (pcb_floorplan / pcb_layout / pcb_review; legacy pcb_handoff superseded by S4 audit)
       if (isPcbSubsessionRole(role)) {
+        if (role === "pcb_handoff") {
+          const briefExists = await fs
+            .access(path.join(cwd, ".eda-agent", "pcb-brief.yaml"))
+            .then(() => true)
+            .catch(() => false);
+          return ok(
+            {
+              ok: false,
+              code: "deprecated_role_superseded",
+              recommended_role: briefExists ? "pcb_floorplan" : "audit",
+              error: briefExists
+                ? '门禁拦截：PCB 交接（pcb_handoff）已被 S4 终审（audit）取代，且 `.eda-agent/pcb-brief.yaml` 已落盘，禁止再派发 pcb_handoff！请直接调用 `subsession(action="handoff_to_pcb")` 拉起顶层「PCB 编排」（`pcb_floorplan`）接棒协商板框与宏观布局。'
+                : '门禁拦截：PCB 交接（pcb_handoff）已被 S4 终审与交接官（`role="audit"`, `audit_scope="project"`）统一取代，禁止再单独派发 pcb_handoff。请改派 `subsession(action="dispatch", role="audit", audit_scope="project")` 一次完成终审与 `.eda-agent/pcb-brief.yaml` 建档。',
+            },
+            { status: 409 },
+          );
+        }
         const requestedModuleId = body.module_id?.trim() || taskId || "";
         if (role === "pcb_layout" && !requestedModuleId) {
           return ok(
             {
               ok: false,
-              error: 'pcb_layout 派发必须提供 module_id（或 task_id）以绑定 V4 局部工单范围',
+              error: 'pcb_layout 派发必须提供 module_id（或 task_id）以绑定局部拼块模块 ID',
             },
             { status: 400 },
           );
         }
 
-        const explicitEpoch =
-          typeof body.dispatch_epoch === "number" &&
-          Number.isFinite(body.dispatch_epoch) &&
-          body.dispatch_epoch > 0
-            ? Math.floor(body.dispatch_epoch)
-            : undefined;
-
-        let gateStatus: PcbGateStatusSnapshot | null = null;
-        if (body.identity && typeof body.identity === "object") {
-          gateStatus = await fetchDaemonPcbGateStatus({
-            workspacePath: cwd,
-            ...body.identity,
-          });
-        }
-
-        const matchedGateModule =
-          role === "pcb_layout" && requestedModuleId
-            ? gateStatus?.modules.find((m) => m.moduleId === requestedModuleId)
-            : undefined;
-
-        const resolvedEpoch =
-          explicitEpoch ??
-          (typeof matchedGateModule?.dispatchEpoch === "number" &&
-          matchedGateModule.dispatchEpoch > 0
-            ? Math.floor(matchedGateModule.dispatchEpoch)
-            : undefined);
-        const lockedRegionBox =
-          matchedGateModule?.regionBoxMm ??
-          matchedGateModule?.regionBox ??
-          body.region_box ??
-          null;
-        const lockedRefs =
-          Array.isArray(matchedGateModule?.refs) && matchedGateModule.refs.length > 0
-            ? matchedGateModule.refs
-            : Array.isArray(body.refs)
-              ? body.refs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
-              : [];
+        // Block-First lean dispatch: ZERO legacy pcbGate / dispatchEpoch / regionBox bureaucracy!
+        // Only bind `moduleId` write isolation onto `pcb_layout` so parallel subsessions never clobber each other.
+        const lockedRefs = Array.isArray(body.refs)
+          ? body.refs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+          : [];
 
         const pcbRoleTag: Record<PcbSessionRole, string> = {
           pcb_handoff: "PCB交接",
@@ -743,7 +1041,7 @@ export async function POST(req: Request) {
         const sessionTitle =
           role === "pcb_layout"
             ? `[${pcbRoleTag[role]}] ${requestedModuleId}`
-            : `[${pcbRoleTag[role]}] ${requestedModuleId || (role === "pcb_handoff" ? "交接建档" : role === "pcb_floorplan" ? "整板规划" : "终审调优")}`;
+            : `[${pcbRoleTag[role]}] ${requestedModuleId || (role === "pcb_floorplan" ? "整板规划" : "终审调优")}`;
 
         const created = await control.sessions.create({
           name: sessionTitle,
@@ -759,26 +1057,23 @@ export async function POST(req: Request) {
         if (role === "pcb_layout" && requestedModuleId) {
           setSessionIdentityScope(created.session.id, {
             moduleId: requestedModuleId,
-            dispatchEpoch: resolvedEpoch ?? null,
+            dispatchEpoch: null,
           });
         }
 
+        const requestedStagedId = body.staged_id?.trim() || undefined;
         let dispatchPrompt = buildPcbDispatchBrief(role, {
           moduleId: requestedModuleId || undefined,
-          dispatchEpoch: resolvedEpoch,
-          regionBox: lockedRegionBox,
+          stagedId: requestedStagedId,
           refs: lockedRefs,
-          archetype: matchedGateModule?.archetype ?? matchedGateModule?.subType,
-          gatePhase: gateStatus?.phase,
-          brief: body.brief,
+          brief: effectiveBrief,
         });
 
         const pcbRecallQuery = [
           role,
           requestedModuleId,
-          matchedGateModule?.archetype ?? matchedGateModule?.subType,
           ...lockedRefs.slice(0, 8),
-          body.brief,
+          effectiveBrief,
         ]
           .filter(Boolean)
           .join(" ");
@@ -788,16 +1083,20 @@ export async function POST(req: Request) {
           ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
           : { source: "ui" as const, chain: [] };
 
-        await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+        try {
+          await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+        } catch (promptErr) {
+          await control.sessions.delete(created.session.id).catch(() => {});
+          throw promptErr;
+        }
 
         return ok({
           ok: true,
           action: "dispatch",
           role,
           ...(requestedModuleId ? { module_id: requestedModuleId } : {}),
-          ...(resolvedEpoch ? { dispatch_epoch: resolvedEpoch } : {}),
-          ...(gateStatus?.phase ? { gate_phase: gateStatus.phase } : {}),
-          ...(lockedRefs.length > 0 ? { locked_refs: lockedRefs } : {}),
+          ...(requestedStagedId ? { staged_id: requestedStagedId } : {}),
+          ...(lockedRefs.length > 0 ? { refs: lockedRefs } : {}),
           session_id: created.session.id,
           session_name: created.session.name,
           model_resolved: {
@@ -836,14 +1135,36 @@ export async function POST(req: Request) {
           thinkingLevel: body.thinking_level,
         });
 
-        let dispatchPrompt = buildAuditDispatchBrief(auditScope, targetPage, body.brief);
-        const auditRecallQuery = [label, targetPage, body.brief].filter(Boolean).join(" ");
+        // Resolve task_id(s) belonging to targetPage from plan.yaml so single-page audit
+        // can bind exact task scope for part promotion & subcircuit harvesting (no audit_task_scope failure).
+        let pageTaskIds: string[] = [];
+        if (auditScope === "page") {
+          if (taskId) {
+            pageTaskIds = [taskId];
+          } else if (targetPage) {
+            const planForAudit = await fetchDaemonPlan(cwd);
+            if (planForAudit?.tasks?.length) {
+              const normPage = targetPage.toLowerCase();
+              pageTaskIds = planForAudit.tasks
+                .filter((t) => (t.target_page ?? "").trim().toLowerCase() === normPage)
+                .map((t) => t.id);
+            }
+          }
+        }
+
+        let dispatchPrompt = buildAuditDispatchBrief(auditScope, targetPage, effectiveBrief, pageTaskIds);
+        const auditRecallQuery = [label, targetPage, effectiveBrief].filter(Boolean).join(" ");
         dispatchPrompt = await appendDispatchRecall(dispatchPrompt, "audit", auditRecallQuery);
         const ctx = parentSessionId
           ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
           : { source: "ui" as const, chain: [] };
 
-        await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+        try {
+          await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+        } catch (promptErr) {
+          await control.sessions.delete(created.session.id).catch(() => {});
+          throw promptErr;
+        }
 
         return ok({
           ok: true,
@@ -887,12 +1208,40 @@ export async function POST(req: Request) {
       }
 
       // Gate checks
-      if (role === "selection") {
-        if (task.status !== "pending") {
+      const isRework = body.rework === true;
+      const prevStatus = task.status;
+
+      // Synchronous per-workspace lock for script dispatch so two concurrent script dispatches
+      // issued in the same orchestrator turn can never slip past the single-canvas gate together.
+      let releaseScriptDispatchLock: (() => void) | null = null;
+      if (role === "script") {
+        const lockMap = scriptDispatchLockMap();
+        const lockKey = cwd.toLowerCase();
+        const inflightTaskId = lockMap.get(lockKey);
+        if (inflightTaskId) {
           return ok(
             {
               ok: false,
-              error: `任务 ${taskId} 当前状态为 ${task.status}，不可重复派发选型（若需返工请对已有子会话调用 action="message"）。`,
+              error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃脚本施工子会话（防止跨页切页竞态与画布锁排队超时）。任务 ${inflightTaskId} 正在派发脚本施工中，请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
+            },
+            { status: 409 },
+          );
+        }
+        lockMap.set(lockKey, taskId);
+        releaseScriptDispatchLock = () => {
+          if (lockMap.get(lockKey) === taskId) {
+            lockMap.delete(lockKey);
+          }
+        };
+      }
+
+      try {
+      if (role === "selection") {
+        if (task.status !== "pending" && !isRework) {
+          return ok(
+            {
+              ok: false,
+              error: `任务 ${taskId} 当前状态为 ${task.status}，不可重复派发选型（若需继续原会话请调 action="message"；若旧会话过长/需新开子会话返工，请传 rework=true）。`,
             },
             { status: 400 },
           );
@@ -945,24 +1294,80 @@ export async function POST(req: Request) {
             { status: 409 },
           );
         }
-        if (
-          task.status !== "selection_locked" &&
-          task.status !== "selection_review" &&
-          task.status !== "completed"
-        ) {
-          return ok(
-            {
-              ok: false,
-              error: `任务 ${taskId} 当前状态为 ${task.status}，请先验收并锁定选型（action="lock"）后再派发脚本。`,
-            },
-            { status: 409 },
-          );
-        }
         if (task.status === "selection_review") {
           return ok(
             {
               ok: false,
               error: `任务 ${taskId} 处于 selection_review，请先审阅产物并调用 subsession(action="lock", task_id="${taskId}") 锁定选型后再派发脚本。`,
+            },
+            { status: 409 },
+          );
+        }
+        // Query sibling script sessions in the same workspace once for both:
+        // (1) single active script-session gate (Plan A: exclusive LCEDA Pro canvas)
+        // (2) allowing re-dispatch of a previously stopped/exited script session for this task
+        const db = await getDb();
+        const normWs = normCwdPath(cwd);
+        const siblingRows = db
+          .select({
+            id: sessionsTable.id,
+            name: sessionsTable.name,
+            cwd: sessionsTable.cwd,
+            agentRole: sessionsTable.agentRole,
+            targetPage: sessionsTable.targetPage,
+          })
+          .from(sessionsTable)
+          .all()
+          .filter((r) => normCwdPath(r.cwd) === normWs);
+        const procStates = sessionProcessStates((await control.processes.list()).processes);
+        const activeOtherScript = siblingRows.find((r) => {
+          if (r.agentRole !== "script") return false;
+          const m = r.name.match(/^\[脚本\]\s*([^:：\s]+)/);
+          const otherTaskId = m?.[1] ?? "";
+          if (otherTaskId === taskId) return false;
+          return procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0;
+        });
+        if (activeOtherScript) {
+          const otherTaskMatch = activeOtherScript.name.match(/^\[脚本\]\s*([^:：\s]+)/);
+          const otherTaskLabel = otherTaskMatch?.[1] || activeOtherScript.name;
+          return ok(
+            {
+              ok: false,
+              error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃脚本施工子会话（防止跨页切页竞态与画布锁排队超时）。当前施工中：${otherTaskLabel}（子会话 ${activeOtherScript.id}${activeOtherScript.targetPage ? `，图页 ${activeOtherScript.targetPage}` : ""}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
+            },
+            { status: 409 },
+          );
+        }
+
+        let allowStoppedScripting = false;
+        if (task.status === "scripting") {
+          if (isRework) {
+            allowStoppedScripting = true;
+          } else {
+            // Allow re-dispatching when a previous script session stopped/exited without calling submit_artifact
+            const hasLiveWorkingScript = siblingRows.some((r) => {
+              if (r.agentRole !== "script") return false;
+              const m = r.name.match(/^\[脚本\]\s*([^:：\s]+)/);
+              return (
+                m?.[1] === taskId &&
+                (procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0)
+              );
+            });
+            allowStoppedScripting = !hasLiveWorkingScript;
+          }
+        }
+        if (
+          task.status !== "selection_locked" &&
+          task.status !== "completed" &&
+          !allowStoppedScripting
+        ) {
+          return ok(
+            {
+              ok: false,
+              error:
+                task.status === "scripting"
+                  ? `任务 ${taskId} 已有正在运行中的脚本子会话；如需中断重来请传 rework=true 或先用 action="message" 介入。`
+                  : `任务 ${taskId} 当前状态为 ${task.status}，请先验收并锁定选型（action="lock"）后再派发脚本。`,
             },
             { status: 409 },
           );
@@ -981,8 +1386,9 @@ export async function POST(req: Request) {
         renameWarning?: string;
       } | null = null;
       let pageProvisionWarning: string | null = null;
-      if (role === "script" && body.target_page?.trim()) {
-        const reqPage = body.target_page.trim();
+      const requestedTargetPage = (body.target_page?.trim() || task.target_page?.trim() || "");
+      if (role === "script" && requestedTargetPage) {
+        const reqPage = requestedTargetPage;
         const prov = await ensureDaemonSchematicPage(reqPage);
         if (prov.ok && prov.pageName) {
           boundTargetPage = prov.pageName;
@@ -1020,20 +1426,30 @@ export async function POST(req: Request) {
         thinkingLevel: body.thinking_level,
       });
 
+      setSessionIdentityScope(created.session.id, {
+        taskId: task.id,
+        ...(role === "script" && pageProvisioned?.pageUuid
+          ? { targetPageUuid: pageProvisioned.pageUuid }
+          : {}),
+      });
+
       const nextStatus: PlanTask["status"] = role === "selection" ? "selecting" : "scripting";
       await updateDaemonTaskStatus(cwd, task.id, nextStatus);
 
+      const refOccupancyHint =
+        role === "selection" ? await summarizeWorkspaceRefOccupancy(cwd, task.id) : null;
       let dispatchPrompt = buildDispatchBrief(
         task,
         role,
-        body.brief,
-        boundTargetPage ?? body.target_page,
+        effectiveBrief,
+        boundTargetPage ?? requestedTargetPage,
         pageProvisioned,
+        refOccupancyHint,
       );
 
       // 挂载点 ①：派发 selection / script 任务书时走统一向量+Reranker 阈值闸动态召回（未达阈值注入 0 条）
       if (role === "selection" || role === "script") {
-        const recallQuery = [task.title, ...(task.in_scope ?? []), body.brief]
+        const recallQuery = [task.title, ...(task.in_scope ?? []), effectiveBrief]
           .filter(Boolean)
           .join(" ");
         dispatchPrompt = await appendDispatchRecall(dispatchPrompt, role, recallQuery);
@@ -1042,7 +1458,14 @@ export async function POST(req: Request) {
         ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
         : { source: "ui" as const, chain: [] };
 
-      await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+      try {
+        await control.sessions.prompt(created.session.id, { message: dispatchPrompt }, ctx);
+      } catch (promptErr) {
+        // Prevent orphan 0-message sessions and stuck `selecting`/`scripting` status on startup failure
+        await control.sessions.delete(created.session.id).catch(() => {});
+        await updateDaemonTaskStatus(cwd, task.id, prevStatus).catch(() => {});
+        throw promptErr;
+      }
 
       return ok({
         ok: true,
@@ -1063,18 +1486,26 @@ export async function POST(req: Request) {
         auto_callback_enabled: true,
         note: `已派发${roleTag}子会话并挂载至侧边栏二级菜单。子会话提交交付物（submit_artifact）后系统会自动回调唤醒你——现在请立即结束本轮回复，向用户简要汇报已派发的任务即可，严禁循环轮询 subsession(action="status") 或反复 read 尚未生成的 circuit.yaml。`,
       });
+      } finally {
+        releaseScriptDispatchLock?.();
+      }
     }
 
     if (action === "status") {
       const db = await getDb();
+      const normWs = cwd ? normCwdPath(cwd) : "";
       const rows = parentSessionId
         ? db
             .select()
             .from(sessionsTable)
             .where(eq(sessionsTable.parentSessionId, parentSessionId))
             .all()
-        : cwd
-          ? db.select().from(sessionsTable).where(eq(sessionsTable.cwd, cwd)).all()
+        : normWs
+          ? db
+              .select()
+              .from(sessionsTable)
+              .all()
+              .filter((r) => normCwdPath(r.cwd) === normWs)
           : [];
 
       const childRows = rows.filter(
@@ -1113,26 +1544,40 @@ export async function POST(req: Request) {
           }
 
           const pendingDialogs = getPendingDialogs(r.id);
+          const procState = procStates[r.id] ?? "idle";
+          const isEmptyShell =
+            !lastReply && procState !== "working" && pendingDialogs.length === 0;
+          const planChangesCount = artifact?.plan_changes?.length ?? 0;
 
           return {
             session_id: r.id,
             name: r.name,
             role: r.agentRole,
             task_id: inferredTaskId ?? null,
+            ...(r.targetPage ? { target_page: r.targetPage } : {}),
             ...(scope?.moduleId ? { module_id: scope.moduleId } : {}),
             ...(scope?.dispatchEpoch ? { dispatch_epoch: scope.dispatchEpoch } : {}),
             plan_status: task?.status ?? null,
-            process_state: procStates[r.id] ?? "idle",
+            process_state: procState,
             waiting_for_user_dialog: pendingDialogs.length > 0,
+            ...(isEmptyShell ? { empty_shell: true } : {}),
             model: r.modelId ? `${r.provider ? `${r.provider}/` : ""}${r.modelId}` : null,
-            ...(artifact?.exists
+            ...(!isEmptyShell && artifact?.exists
               ? {
                   artifact: {
                     circuit_yaml: artifact.circuit_yaml_path,
                     design_md: artifact.design_md_path,
                     stats: artifact.stats,
-                    plan_changes: artifact.plan_changes,
-                    ports: artifact.ports,
+                    plan_changes_count: planChangesCount,
+                    ...(task?.status === "selection_review" &&
+                    Array.isArray(artifact.plan_changes) &&
+                    artifact.plan_changes.length > 0
+                      ? {
+                          plan_changes_preview: artifact.plan_changes
+                            .slice(0, 3)
+                            .map((c) => (c.length > 100 ? `${c.slice(0, 97)}...` : c)),
+                        }
+                      : {}),
                     ...(artifact.error ? { error: artifact.error } : {}),
                   },
                 }
@@ -1144,20 +1589,39 @@ export async function POST(req: Request) {
 
       const waitingDialogSubs = subsessions.filter((s) => s.waiting_for_user_dialog);
       const workingSubs = subsessions.filter((s) => s.process_state === "working");
+      const activeScriptTasks = Array.from(
+        new Set(
+          subsessions
+            .filter(
+              (s) =>
+                s.role === "script" &&
+                (s.process_state === "working" || s.waiting_for_user_dialog),
+            )
+            .map((s) => s.task_id)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      );
       const statusHint =
         waitingDialogSubs.length > 0
           ? `子会话 ${waitingDialogSubs.map((s) => s.task_id || s.session_id).join("、")} 正等待用户在侧边栏子会话中拍板决策卡，请先结束本轮提醒用户处理，不要轮询。`
           : workingSubs.length > 0
-            ? "子会话仍在后台推进，调用 submit_artifact 提交交付物后系统会自动回调唤醒主会话，请立即结束本轮等待自动回调，严禁循环轮询。"
+            ? "子会话仍在后台推进，本轮完成后系统会自动回调唤醒主会话，请立即结束本轮等待自动回调，严禁循环轮询。"
             : undefined;
 
       return ok({
         ok: true,
         action: "status",
+        concurrency: {
+          active_selection_task:
+            plan?.tasks.find((t) => SELECTION_ACTIVE_STATUSES.has(t.status))?.id ?? null,
+          active_script_tasks: activeScriptTasks,
+          working_count: workingSubs.length,
+        },
         plan_tasks: (plan?.tasks ?? []).map((t) => ({
           id: t.id,
           title: t.title,
           status: t.status,
+          ...(t.target_page ? { target_page: t.target_page } : {}),
           depends_on: t.depends_on,
         })),
         subsessions,
@@ -1167,9 +1631,27 @@ export async function POST(req: Request) {
 
     if (action === "message") {
       const sessionId = body.session_id?.trim() || "";
-      const prompt = body.prompt?.trim() || "";
+      const prompt = body.prompt?.trim() || body.brief?.trim() || "";
       if (!sessionId || !prompt) {
         return ok({ ok: false, error: "message 必须提供 session_id 与 prompt" }, { status: 400 });
+      }
+      if (!isHumanUi && parentSessionId) {
+        const db = await getDb();
+        const targetRow = db
+          .select({ id: sessionsTable.id, parentSessionId: sessionsTable.parentSessionId })
+          .from(sessionsTable)
+          .where(eq(sessionsTable.id, sessionId))
+          .get();
+        if (!targetRow || targetRow.parentSessionId !== parentSessionId) {
+          return ok(
+            {
+              ok: false,
+              code: "session_ownership_violation",
+              error: `会话 ${parentSessionId} 无权向非直属子会话 ${sessionId} 注入指令`,
+            },
+            { status: 403 },
+          );
+        }
       }
       const ctx = parentSessionId
         ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
@@ -1181,13 +1663,38 @@ export async function POST(req: Request) {
         action: "message",
         session_id: sessionId,
         auto_callback_enabled: true,
-        note: "已向子会话发送指令（若子会话正忙将自动以 steer 介入）。子会话提交交付物后会自动回调唤醒你，请先结束本轮不要轮询。",
+        note: "已向子会话发送指令（若子会话正忙将自动以 steer 介入）。子会话完成本轮交付后会自动回调唤醒你，请先结束本轮不要轮询。",
       });
     }
 
     if (action === "notify_parent") {
       const childSessionId = body.session_id?.trim() || "";
-      const rawRole = typeof body.role === "string" ? body.role.trim().toLowerCase() : "";
+      if (!isHumanUi && headerSessionId && childSessionId && headerSessionId !== childSessionId) {
+        return ok(
+          { ok: false, code: "session_id_mismatch", error: "notify_parent 的 session_id 与调用者会话不匹配" },
+          { status: 403 },
+        );
+      }
+      const db = await getDb();
+      const childRow = childSessionId
+        ? db
+            .select({
+              id: sessionsTable.id,
+              name: sessionsTable.name,
+              cwd: sessionsTable.cwd,
+              agentRole: sessionsTable.agentRole,
+              parentSessionId: sessionsTable.parentSessionId,
+            })
+            .from(sessionsTable)
+            .where(eq(sessionsTable.id, childSessionId))
+            .get()
+        : undefined;
+
+      const rawRole = childRow?.agentRole
+        ? normalizeAgentRole(childRow.agentRole)
+        : typeof body.role === "string"
+          ? body.role.trim().toLowerCase()
+          : "";
       const role =
         rawRole === "script" ||
         rawRole === "audit" ||
@@ -1224,19 +1731,8 @@ export async function POST(req: Request) {
         );
       }
 
-      const db = await getDb();
-      const childRow = db
-        .select({
-          id: sessionsTable.id,
-          name: sessionsTable.name,
-          cwd: sessionsTable.cwd,
-          parentSessionId: sessionsTable.parentSessionId,
-        })
-        .from(sessionsTable)
-        .where(eq(sessionsTable.id, childSessionId))
-        .get();
-
-      const resolvedParentId = childRow?.parentSessionId?.trim() || parentSessionId || null;
+      // If childRow exists in DB, strictly trust its DB parentSessionId (never let a root session inject via body.parent_session_id)
+      const resolvedParentId = childRow ? (childRow.parentSessionId?.trim() || null) : (parentSessionId || null);
       if (!resolvedParentId || resolvedParentId === childSessionId) {
         return ok({ ok: true, action: "notify_parent", notified: false, reason: "no_parent_session" });
       }
@@ -1258,10 +1754,14 @@ export async function POST(req: Request) {
           ? await fetchDaemonModule(effectiveCwd, taskId)
           : null;
 
+      const resolvedDesignMdPath = body.design_md_path || mod?.design_md_path;
+      const designMdLines = await countFileLinesSafe(resolvedDesignMdPath);
+
       const scheduled = scheduleParentWakeup({
         childSessionId,
         childSessionName: childRow?.name,
         parentSessionId: parentRow.id,
+        parentRole: normalizeAgentRole(parentRow.agentRole),
         taskId,
         role,
         summary: body.summary,
@@ -1271,7 +1771,8 @@ export async function POST(req: Request) {
         targetPage: body.target_page,
         reportMdPath: body.report_md_path,
         circuitYamlPath: body.circuit_yaml_path || mod?.circuit_yaml_path,
-        designMdPath: body.design_md_path || mod?.design_md_path,
+        designMdPath: resolvedDesignMdPath,
+        ...(typeof designMdLines === "number" ? { designMdLines } : {}),
         stats: mod?.stats,
         planChanges: mod?.plan_changes,
         ports: mod?.ports,
@@ -1299,6 +1800,16 @@ export async function POST(req: Request) {
     }
 
     if (action === "lock") {
+      if (!isHumanUi && callerRole !== null && callerRole !== "orchestrator" && callerRole !== "general") {
+        return ok(
+          {
+            ok: false,
+            code: "role_boundary_violation",
+            error: `角色 ${callerRole} 无权执行 SCH plan.yaml 选型锁单（仅限 SCH orchestrator / general）。`,
+          },
+          { status: 403 },
+        );
+      }
       const taskId = body.task_id?.trim() || "";
       if (!taskId || !cwd) {
         return ok({ ok: false, error: "lock 必须提供 task_id 与 cwd" }, { status: 400 });
@@ -1341,7 +1852,7 @@ export async function POST(req: Request) {
           ports: mod.ports,
         },
         unlocked_next_selection_tasks: nextReady,
-        note: `任务 ${taskId} 选型已锁定！现在可以派发 ${taskId} 的脚本施工子会话，或开启下一个已解锁的选型任务。`,
+        note: `任务 ${taskId} 选型已锁定！若当前无其他运行中的脚本施工子会话（单画布同一时间仅运行 1 个脚本），可派发 ${taskId} 的脚本施工；同时可并行开启下一个已解锁的选型任务。`,
       });
     }
 

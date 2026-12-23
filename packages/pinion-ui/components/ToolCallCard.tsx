@@ -18,6 +18,7 @@ import { useSmoothText, useStreamFadeReveal } from "@/hooks/useSmoothStream";
 import { cn } from "@/lib/utils";
 import { isTruncatedMessage, type AgentMessage, type ToolCallContent } from "@/lib/control/types";
 import { useI18n } from "./I18nProvider";
+import { toolLabelZh } from "@/lib/tool-labels";
 import { Markdown } from "./Markdown";
 import { canParsePcbPayload, isPcbToolName, PcbChatToolCard } from "./pcb/PcbChatToolCard";
 
@@ -95,7 +96,7 @@ export function ToolCallCard({
   defaultOpen?: boolean;
   onExpand?: (el: HTMLElement | null) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const [zoom, setZoom] = useState<number | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -104,6 +105,8 @@ export function ToolCallCard({
   const isError = result != null && (result as { isError?: boolean }).isError === true;
   const running = !result && liveText !== undefined;
   const summary = toolSummary(call.name, call.arguments ?? {});
+  /** 汉化对照只在中文模式启用；英文模式保持原始工具名不变。 */
+  const zhLabel = locale === "zh-CN" ? toolLabelZh(call.name) : undefined;
 
   const resultBlocks = (result as {
     content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
@@ -210,9 +213,20 @@ export function ToolCallCard({
         {/* Both parts are flex items so the summary can actually shrink; an
             inline truncate span overflowed the card on narrow screens. */}
         <span className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="max-w-[60%] shrink-0 truncate rounded-md border border-line/70 bg-panel/90 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-fg">
-            {call.name}
+          <span
+            title={zhLabel ? `${zhLabel}（${call.name}）` : call.name}
+            className={cn(
+              "max-w-[60%] shrink-0 truncate rounded-md border border-line/70 bg-panel/90 px-1.5 py-0.5 text-[11.5px] font-medium text-fg",
+              zhLabel ? "tool-name-zh" : "font-mono",
+            )}
+          >
+            {zhLabel ?? call.name}
           </span>
+          {zhLabel && (
+            <span className="hidden max-w-[30%] shrink-0 truncate font-mono text-[10.5px] text-fg-faint lg:inline">
+              {call.name}
+            </span>
+          )}
           {summary && (
             <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg-muted">
               {summary}

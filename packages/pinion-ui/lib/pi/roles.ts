@@ -26,7 +26,7 @@ export function normalizeAgentRole(raw?: string | null): AgentRole {
 function promptFilenameForRole(role: AgentRole): string {
   switch (role) {
     case "pcb_handoff":
-      return "pcb-handoff.md";
+      return "audit.md";
     case "pcb_floorplan":
       return "pcb-floorplan.md";
     case "pcb_layout":
@@ -98,7 +98,7 @@ export function roleAssetRevision(role: AgentRole): string {
   if (promptFile) files.add(promptFile);
   try {
     for (const entry of fs.readdirSync(extensionDir, { recursive: true })) {
-      files.add(path.join(extensionDir, entry));
+      files.add(path.join(extensionDir, String(entry)));
     }
   } catch {
     // The extension may not have been installed yet. Its presence is checked below.
@@ -167,6 +167,8 @@ export interface RoleSpawnOptions {
   identityToken?: string | null;
   moduleId?: string | null;
   dispatchEpoch?: number | null;
+  targetPageUuid?: string | null;
+  taskId?: string | null;
 }
 
 export function buildRoleSpawnConfig(
@@ -182,6 +184,8 @@ export function buildRoleSpawnConfig(
   const daemonUrl = process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620";
   const pinionUrl = process.env.PINION_UI_URL?.trim() || "http://127.0.0.1:49630";
   const boundPage = (targetPage ?? "").trim();
+  const boundPageUuid = (options?.targetPageUuid ?? "").trim();
+  const taskId = (options?.taskId ?? "").trim();
   const identityToken = (options?.identityToken ?? "").trim();
   const moduleId = (options?.moduleId ?? "").trim();
   const dispatchEpoch =
@@ -204,6 +208,8 @@ export function buildRoleSpawnConfig(
     EDA_CONTROL_SECRET: "",
     ...(sessionId ? { EDA_SESSION_ID: sessionId } : {}),
     ...(boundPage ? { EDA_TARGET_PAGE: boundPage } : {}),
+    ...(boundPageUuid ? { EDA_TARGET_PAGE_UUID: boundPageUuid } : {}),
+    ...(taskId ? { EDA_TASK_ID: taskId } : {}),
     ...(identityToken ? { EDA_IDENTITY_TOKEN: identityToken } : {}),
     ...(moduleId ? { EDA_MODULE_ID: moduleId } : {}),
     ...(dispatchEpoch ? { EDA_DISPATCH_EPOCH: dispatchEpoch } : {}),
@@ -248,6 +254,7 @@ export function buildRoleSpawnConfig(
   const EDA_READ_TOOLS = fullReadToolsList.join(",");
   const ORCHESTRATOR_READ_TOOLS = "eda_project_overview,eda_schematic_summary,eda_netlist_query,eda_query";
   const SELECTION_READ_TOOLS = "eda_project_overview,eda_schematic_summary,eda_netlist_query";
+  const KNOWLEDGE_LESSON_READ_TOOL = "search_design_lessons";
   const KNOWLEDGE_LESSON_TOOLS = "search_design_lessons,record_design_lesson";
 
   // Strict per-role V4 tool allowlist + MCP isolation (unified lessons/ replaces legacy --skill)
@@ -269,7 +276,6 @@ export function buildRoleSpawnConfig(
         "web_search",
         "update_plan",
         "subsession",
-        "eda_pcb_gate",
         "submit_artifact",
         "ask_user",
       ].join(","),
@@ -285,11 +291,11 @@ export function buildRoleSpawnConfig(
       "instantiate_subcircuit",
       "record_datasheet_fact",
       "eda_sch_electrical_verify",
-      "search_design_lessons",
-      "record_design_lesson",
+      KNOWLEDGE_LESSON_READ_TOOL,
       "fetch_datasheet",
       ...(toolFlags.memoryEnabled ? ["search_parts_memory"] : []),
       ...(toolFlags.ocrEnabled ? ["ocr_datasheet_pages"] : []),
+      ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
       "web_search",
       "submit_artifact",
       "ask_user",
@@ -303,7 +309,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_TOOLS},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+      `read,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
     );
   } else if (role === "audit") {
     // S4 unified SCH final audit + PCB handoff officer (no eda_sch_place / no eda_mutate)
@@ -328,8 +334,6 @@ export function buildRoleSpawnConfig(
         "eda_pcb_handoff_scan",
         "eda_pcb_save_brief",
         "eda_pcb_constraints",
-        "eda_pcb_workorder_reconcile",
-        "eda_pcb_gate",
         "submit_artifact",
         "ask_user",
       ].join(","),
@@ -355,7 +359,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_constraints",
         "eda_pcb_workorder_reconcile",
         "eda_pcb_gate",
-        KNOWLEDGE_LESSON_TOOLS,
+        KNOWLEDGE_LESSON_READ_TOOL,
         ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
         ...(toolFlags.memoryEnabled ? ["search_parts_memory"] : []),
         "ask_user",
@@ -368,22 +372,19 @@ export function buildRoleSpawnConfig(
       [
         "read",
         "eda_agent_whoami",
-        "eda_project_overview",
         "eda_schematic_summary",
         "eda_netlist_query",
-        "eda_query",
         "eda_pcb_overview",
-        "eda_pcb_handoff_scan",
         "eda_pcb_constraints",
-        "eda_pcb_topology_matrix",
-        "eda_pcb_floorplan_draft",
-        "eda_pcb_floorplan_preview",
-        "eda_pcb_save_floorplan",
-        "eda_pcb_workorder_reconcile",
-        "eda_pcb_load_module_digests",
-        "eda_pcb_trunk_route_preview",
-        "eda_pcb_gate",
-        KNOWLEDGE_LESSON_TOOLS,
+        "eda_pcb_set_board_outline",
+        "eda_pcb_block_build",
+        "eda_pcb_block_pack",
+        "eda_pcb_tool_search",
+        "eda_pcb_tool_spec",
+        "eda_pcb_tool_run",
+        "eda_pcb_tool_save",
+        "subsession",
+        KNOWLEDGE_LESSON_READ_TOOL,
         "ask_user",
       ].join(","),
     );
@@ -394,26 +395,17 @@ export function buildRoleSpawnConfig(
       [
         "read",
         "eda_agent_whoami",
-        "eda_project_overview",
         "eda_schematic_summary",
         "eda_netlist_query",
         "eda_component_pins",
-        "eda_render_schematic",
-        "eda_query",
         "eda_pcb_overview",
-        "eda_pcb_handoff_scan",
-        "eda_pcb_ticket_context",
-        "eda_pcb_inspect_selection",
-        "eda_pcb_passive_array_plan",
-        "eda_pcb_trial_edit",
-        "eda_pcb_preview_copper",
-        "eda_pcb_voxel_map",
-        "eda_pcb_voxel_plan",
         "eda_pcb_constraints",
-        "eda_pcb_export_module_digest",
-        "eda_pcb_gate",
-        KNOWLEDGE_LESSON_TOOLS,
-        ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
+        "eda_pcb_block_build",
+        "eda_pcb_tool_search",
+        "eda_pcb_tool_spec",
+        "eda_pcb_tool_run",
+        "eda_pcb_tool_save",
+        KNOWLEDGE_LESSON_READ_TOOL,
         "ask_user",
       ].join(","),
     );
@@ -424,25 +416,19 @@ export function buildRoleSpawnConfig(
       [
         "read",
         "eda_agent_whoami",
-        "eda_project_overview",
         "eda_schematic_summary",
         "eda_netlist_query",
         "eda_component_pins",
-        "eda_render_schematic",
         "eda_drc_check",
-        "eda_query",
         "eda_pcb_overview",
-        "eda_pcb_handoff_scan",
-        "eda_pcb_inspect_selection",
-        "eda_pcb_voxel_map",
         "eda_pcb_constraints",
-        "eda_pcb_topology_matrix",
-        "eda_pcb_load_module_digests",
-        "eda_pcb_full_audit",
-        "eda_pcb_gate",
+        "eda_pcb_patch",
+        "eda_pcb_tool_search",
+        "eda_pcb_tool_spec",
+        "eda_pcb_tool_run",
+        "eda_pcb_tool_save",
         KNOWLEDGE_LESSON_TOOLS,
         "record_lesson_feedback",
-        ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
         "ask_user",
       ].join(","),
     );

@@ -84,14 +84,14 @@ const STAGE_SPECS: readonly StageSpec[] = [
   {
     id: "floorplan",
     index: 2,
-    title: "整板规划",
+    title: "PCB 编排与宏观布局",
     role: "pcb_floorplan",
-    roleLabel: "PCB 整板规划",
+    roleLabel: "PCB 编排",
     artifactPath: ".eda-agent/pcb-floorplan.yaml",
     agentTask:
-      "运行 Macro 整板宏规划与互斥工单切分（零重复位号/零重叠区域），规划各主 IC 分区与跨模块走廊。",
-    humanAction: "审核 Macro 分区与互斥工单并锁单后，在嘉立创中把各模块主 IC 大致摆放到位。",
-    ctaLabel: "启动整板规划",
+      "同档顶层 PCB 编排主脑：与用户协商板框（绘制矩形/圆角/倒角框或承接异形板框），运行 Macro + ref4_damped + 原理图先验交互讨论宏观分区、签发互斥工单并调度 P2/P3/P4。",
+    humanAction: "在 PCB 编排会话中确认板框形态、讨论并拍板 Macro 宏观布局方案。",
+    ctaLabel: "启动 PCB 编排",
   },
   {
     id: "local_layout",
@@ -111,7 +111,7 @@ const STAGE_SPECS: readonly StageSpec[] = [
     index: 4,
     title: "跨模组干线",
     role: "pcb_floorplan",
-    roleLabel: "PCB 整板规划",
+    roleLabel: "PCB 编排",
     artifactPath: ".eda-agent/pcb-trunk-summary.yaml",
     agentTask:
       "汇总各模块 P3 保护盒摘要与边界出口，连通跨模组总线与供电干线；出口受阻时精准返回需回派模块。",
@@ -124,7 +124,7 @@ const STAGE_SPECS: readonly StageSpec[] = [
     title: "终审调优",
     role: "pcb_review",
     roleLabel: "PCB 终审调优",
-    artifactPath: ".eda-agent/pcb-review-report.yaml",
+    artifactPath: ".eda-agent/pcb-review-report.md",
     agentTask:
       "全板核查官方 DRC/DFM 与回流路径，回写 lessons/feedback 经验闭环，如需返工则生成人工勾选回派清单。",
     humanAction:

@@ -27,7 +27,7 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
     expect(toolsArg).not.toContain("eda_mutate");
   });
 
-  test("omits legacy --skill for all roles and allows search_design_lessons + record_design_lesson", () => {
+  test("omits legacy --skill for all roles and restricts record_design_lesson to reviewer/coordinator roles", () => {
     for (const role of ["orchestrator", "selection", "script", "audit"] as const) {
       const cfg = buildRoleSpawnConfig(role, process.cwd(), `sess-${role}`);
       expect(cfg.extraCliArgs).not.toContain("--skill");
@@ -36,7 +36,11 @@ describe("buildRoleSpawnConfig worktree & audit capabilities", () => {
       expect(toolsIdx).toBeGreaterThanOrEqual(0);
       const toolsArg = cfg.extraCliArgs[toolsIdx + 1] ?? "";
       expect(toolsArg).toContain("search_design_lessons");
-      expect(toolsArg).toContain("record_design_lesson");
+      if (role === "orchestrator" || role === "audit") {
+        expect(toolsArg).toContain("record_design_lesson");
+      } else {
+        expect(toolsArg).not.toContain("record_design_lesson");
+      }
     }
 
     const orchTools = buildRoleSpawnConfig("orchestrator", process.cwd(), "s-o").extraCliArgs;

@@ -81,7 +81,8 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     await waitTicks(60);
     expect(calls.length).toBe(1);
     expect(calls[0].message).toContain("脚本施工子会话");
-    expect(calls[0].message).toContain("eda_drc_check");
+    expect(calls[0].message).toContain("eda_schematic_summary");
+    expect(calls[0].message).not.toContain("eda_drc_check");
 
     // Late agent_settled must not trigger a second wakeup
     bus.emit("ev", { type: "agent_settled" } satisfies PiEvent);
@@ -182,7 +183,20 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       summary: "全板 100% 器件归属与 DNP 表已落盘",
     });
     expect(handoffPrompt).toContain("PCB 交接建档子会话");
-    expect(handoffPrompt).toContain('role="pcb_floorplan"');
+    expect(handoffPrompt).toContain('action="handoff_to_pcb"');
+
+    // Regression: pcb_floorplan calling mark_brief_ready mid-flight must NOT tell orchestrator to dispatch a duplicate pcb_floorplan
+    const floorplanMidBriefPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-pcb-fp-mid",
+      childSessionName: "[PCB规划] 整板规划",
+      parentSessionId: "parent-orch-1",
+      taskId: "pcb-mark_brief_ready",
+      role: "pcb_floorplan",
+      gateAction: "mark_brief_ready",
+      gatePhase: "p1_ready",
+    });
+    expect(floorplanMidBriefPrompt).toContain("请勿重复派发");
+    expect(floorplanMidBriefPrompt).not.toContain('subsession(action="dispatch", role="pcb_floorplan")');
 
     const lockPrompt = buildParentWakeupPrompt({
       childSessionId: "child-pcb-fp1",
@@ -274,5 +288,226 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     });
     expect(reviewPassedPrompt).toContain("passed");
     expect(reviewPassedPrompt).toContain("制板准备就绪");
+  });
+
+  test("active child streaming events reset the idle fallback timer so parent is not woken prematurely", async () => {
+    const bus = new Emitter();
+    const calls: Array<{ parentId: string; message: string }> = [];
+
+    scheduleParentWakeup(
+      {
+        ...BASE_PAYLOAD,
+        childSessionId: "child-streaming-debounce",
+        designMdLines: 271,
+        warnings: ["w1", "w2", "w3", "w4", "w5", "w6"],
+      },
+      {
+        isChildLive: () => true,
+        subscribeChild: (_id, fn) => bus.on("ev", fn),
+        getChildLastReply: async () => "已完成二次补写并正式收尾。",
+        promptParent: async (parentId, message) => {
+          calls.push({ parentId, message });
+        },
+        fallbackDelayMs: 50,
+        maxFallbackMs: 400,
+      },
+    );
+
+    // Keep emitting streaming activity every 25ms for ~100ms (> fallbackDelayMs=50ms)
+    for (let i = 0; i < 4; i++) {
+      await waitTicks(25);
+      bus.emit("ev", { type: "message_update" } as PiEvent);
+    }
+    // Must still NOT have fired prematurely while child is streaming
+    expect(calls.length).toBe(0);
+
+    // Once child actually settles, parent wakes once with full metadata
+    bus.emit("ev", { type: "agent_settled" } satisfies PiEvent);
+    await waitTicks(20);
+    expect(calls.length).toBe(1);
+    expect(calls[0].message).toContain("共 271 行");
+    expect(calls[0].message).toContain("共 6 条，以下展示前 4 条");
+    expect(calls[0].message).toContain("已完成二次补写并正式收尾。");
+  });
+
+  test("peer PCB Orchestrator callbacks: full-project audit directs handoff_to_pcb and pcb_floorplan parent runs P3 directly", () => {
+    const auditDone = buildParentWakeupPrompt({
+      childSessionId: "child-audit-full",
+      childSessionName: "[审计] 全工程终审",
+      parentSessionId: "parent-sch-orch",
+      parentRole: "orchestrator",
+      taskId: "project-audit",
+      role: "audit",
+      summary: "全工程终审通过，已写入 .eda-agent/pcb-brief.yaml",
+      newStatus: "completed",
+    });
+    expect(auditDone).toContain("handoff_to_pcb");
+    expect(auditDone).toContain("退场");
+
+    const pcbOrchP3 = buildParentWakeupPrompt({
+      childSessionId: "child-p2-t3",
+      childSessionName: "[PCB 局部] T3-io",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "T3-io",
+      role: "pcb_layout",
+      gateAction: "complete_local",
+      gatePhase: "p3_trunk_routing",
+    });
+    expect(pcbOrchP3).toContain("eda_pcb_block_pack");
+    expect(pcbOrchP3).not.toContain("eda_pcb_gate");
+    expect(pcbOrchP3).not.toContain('role="pcb_floorplan"');
+
+    // Red-Team P0 regression: audit child calling mark_brief_ready under pcb_floorplan MUST NOT instruct 403 self-dispatch or phantom eda_pcb_gate!
+    const markBriefToPcbOrch = buildParentWakeupPrompt({
+      childSessionId: "child-audit-brief",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "pcb-mark_brief_ready",
+      role: "audit",
+      gateAction: "mark_brief_ready",
+      gatePhase: "p1_ready",
+    });
+    expect(markBriefToPcbOrch).toContain("eda_pcb_block_build");
+    expect(markBriefToPcbOrch).not.toContain("eda_pcb_gate");
+    expect(markBriefToPcbOrch).not.toContain('subsession(action="dispatch", role="pcb_floorplan")');
+  });
+
+  test("Block-First callbacks (block_ready / layout_feedback / review_landed / review_feedback) never emit phantom V4 gate tools and respect hasPendingDialog", async () => {
+    const blockReadyMsg = buildParentWakeupPrompt({
+      childSessionId: "child-bf-lay-1",
+      childSessionName: "[PCB局部] T1-power",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "T1-power",
+      moduleId: "T1-power",
+      role: "pcb_layout",
+      gateAction: "block_ready",
+      verdict: "pass",
+      summary: "模块拼块 T1-power 已构建落盘 · 8 件 · 填充率 68% · Micro-Judge 通过",
+    });
+    expect(blockReadyMsg).toContain("T1-power");
+    expect(blockReadyMsg).toContain("eda_pcb_block_pack");
+    expect(blockReadyMsg).not.toContain("eda_pcb_gate");
+
+    const layoutFeedbackMsg = buildParentWakeupPrompt({
+      childSessionId: "child-bf-lay-2",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "T2-mcu",
+      moduleId: "T2-mcu",
+      role: "pcb_layout",
+      gateAction: "layout_feedback",
+      verdict: "needs_review",
+      summary: "局部成块子会话 (T2-mcu) 本轮已结束但尚未提交新拼块",
+    });
+    expect(layoutFeedbackMsg).toContain("尚未提交收敛拼块");
+    expect(layoutFeedbackMsg).not.toContain("已落盘至");
+    expect(layoutFeedbackMsg).not.toContain("eda_pcb_gate");
+
+    const reviewRejectMsg = buildParentWakeupPrompt({
+      childSessionId: "child-bf-rev-1",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "stg-001",
+      role: "pcb_review",
+      gateAction: "review_feedback",
+      verdict: "fail",
+      summary: "沙箱暂存单 stg-001 终审未通过",
+    });
+    expect(reviewRejectMsg).toContain("cli.import_changes");
+    expect(reviewRejectMsg).toContain('action="message"');
+    expect(reviewRejectMsg).toContain("prompt=");
+    expect(reviewRejectMsg).not.toContain("eda_pcb_gate");
+
+    // Regression: audit under pcb_floorplan MUST branch on verdict=fail vs pass (never blindly run cli.import_changes on fail!)
+    const fpAuditFail = buildParentWakeupPrompt({
+      childSessionId: "child-fp-audit-fail",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "project-audit",
+      role: "audit",
+      auditScope: "project",
+      verdict: "fail",
+      summary: "原理图缺少去耦电容",
+    });
+    expect(fpAuditFail).toContain("严禁强行转板");
+    expect(fpAuditFail).not.toContain('tool_id="cli.import_changes"');
+
+    const fpAuditPass = buildParentWakeupPrompt({
+      childSessionId: "child-fp-audit-pass",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "project-audit",
+      role: "audit",
+      auditScope: "project",
+      verdict: "pass",
+      summary: "原理图终审通过",
+    });
+    expect(fpAuditPass).toContain("cli.import_changes");
+
+    // Regression: project audit under SCH orchestrator guides handoff_to_pcb
+    const orchAuditPass = buildParentWakeupPrompt({
+      childSessionId: "child-orch-audit-pass",
+      parentSessionId: "root-sch-orch",
+      parentRole: "orchestrator",
+      taskId: "project-audit",
+      role: "audit",
+      auditScope: "project",
+      verdict: "pass",
+      summary: "全工程原理图终审通过",
+    });
+    expect(orchAuditPass).toContain("handoff_to_pcb");
+
+    const reviewLandedMsg = buildParentWakeupPrompt({
+      childSessionId: "child-bf-rev-2",
+      parentSessionId: "root-pcb-orch",
+      parentRole: "pcb_floorplan",
+      taskId: "stg-002",
+      role: "pcb_review",
+      gateAction: "review_landed",
+      verdict: "pass",
+      summary: "实板详细 DRC 核验通过（0 错误）",
+    });
+    expect(reviewLandedMsg).toContain("原子落盘至实际 PCB");
+    expect(reviewLandedMsg).not.toContain("eda_pcb_gate");
+
+    // Verify hasPendingDialog defers fallback wakeup while user is viewing ask_user card
+    let dialogOpen = true;
+    const woke: string[] = [];
+    const emitRef: { fn: ((ev: { type: string }) => void) | null } = { fn: null };
+    scheduleParentWakeup(
+      {
+        childSessionId: "child-dialog-guard",
+        parentSessionId: "root-pcb-orch",
+        parentRole: "pcb_floorplan",
+        taskId: "stg-dialog",
+        role: "pcb_review",
+        gateAction: "review_landed",
+        verdict: "pass",
+      },
+      {
+        isChildLive: () => true,
+        hasPendingDialog: () => dialogOpen,
+        subscribeChild: (_id, fn) => {
+          emitRef.fn = fn;
+          return () => {
+            emitRef.fn = null;
+          };
+        },
+        getChildLastReply: async () => "已确认落盘",
+        promptParent: async (_pid, msg) => {
+          woke.push(msg);
+        },
+        fallbackDelayMs: 20,
+        maxFallbackMs: 40,
+      },
+    );
+    await new Promise((r) => setTimeout(r, 70));
+    expect(woke.length).toBe(0);
+    dialogOpen = false;
+    emitRef.fn?.({ type: "agent_settled" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(woke.length).toBe(1);
   });
 });

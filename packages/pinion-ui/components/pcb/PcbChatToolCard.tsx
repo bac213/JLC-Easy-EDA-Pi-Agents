@@ -13,6 +13,9 @@ import {
 import { cn } from "@/lib/utils";
 
 const PCB_CARD_TOOLS = new Set([
+  "eda_pcb_overview",
+  "eda_pcb_set_board_outline",
+  "eda_pcb_floorplan_draft",
   "eda_pcb_inspect_selection",
   "eda_pcb_trial_edit",
   "eda_pcb_preview_copper",
@@ -109,6 +112,30 @@ interface ParsedPcbPayload {
   counts?: { blocker?: number; warn?: number; info?: number };
   findings?: Array<{ severity?: "blocker" | "warn" | "info"; title?: string; detail?: string }>;
   dispatch_queue?: Array<{ target_role?: string; target_module?: string; blocker_count?: number; warn_count?: number }>;
+  // P0/P1 PCB Orchestrator & Macro fields
+  active_board?: {
+    has_board_outline?: boolean;
+    outline_status?: string;
+    board_outline_kind?: string;
+    part_count?: number;
+    board_mm?: { width?: number; height?: number };
+    total_footprint_area_mm2?: number;
+    recommended_board_sizes_mm?: Array<{ label?: string; widthMm?: number; heightMm?: number }>;
+  };
+  shape?: string;
+  cornerMm?: number;
+  board_mm?: { width?: number; height?: number };
+  boardOutlineKind?: string;
+  usedMacroNeural?: boolean;
+  usedSchematicPriors?: boolean;
+  feasible?: boolean;
+  lockable?: boolean;
+  baselineStatus?: string;
+  asciiMap?: string;
+  modules?: Array<{ moduleId?: string }>;
+  workOrders?: Array<{ moduleId?: string }>;
+  macroAdvice?: { metrics?: { strategy?: string; refinerSteps?: number; macroCrossings?: number } };
+  metrics_macro?: { strategy?: string; refinerSteps?: number; macroCrossings?: number };
 }
 
 function tryParseJson(text: string): ParsedPcbPayload | null {
@@ -194,10 +221,16 @@ export function PcbChatToolCard({
         return { label: "Stage 3 → 4 压缩摘要", cls: "border-accent/35 bg-accent/12 text-accent", icon: FileArchive };
       case "eda_pcb_constraints":
         return { label: "持久化约束同步", cls: "border-info/35 bg-info/12 text-info", icon: LockKeyhole };
+      case "eda_pcb_overview":
+        return { label: "P0 · PCB 实板概览", cls: "border-info/35 bg-info/12 text-info", icon: CircuitBoard };
+      case "eda_pcb_set_board_outline":
+        return { label: "P0 · 板框绘制", cls: "border-accent/35 bg-accent/12 text-accent", icon: CircuitBoard };
+      case "eda_pcb_floorplan_draft":
+        return { label: "P1 · Macro 宏观草案", cls: "border-accent/35 bg-accent/12 text-accent", icon: Sparkles };
       case "eda_pcb_topology_matrix":
       case "eda_pcb_floorplan_preview":
       case "eda_pcb_save_floorplan":
-        return { label: "Stage 2 · 整板规划", cls: "border-accent/35 bg-accent/12 text-accent", icon: CircuitBoard };
+        return { label: "P1 · 整板规划", cls: "border-accent/35 bg-accent/12 text-accent", icon: CircuitBoard };
       case "eda_pcb_load_module_digests":
       case "eda_pcb_trunk_route_preview":
         return { label: "Stage 4 · 跨模组干线", cls: "border-success/35 bg-success/12 text-success", icon: Route };
@@ -246,6 +279,24 @@ export function PcbChatToolCard({
       const powerLen = data.power_tree?.length ?? data.power_tree_count ?? 0;
       const crossLen = data.current_macro_crossings?.length ?? data.current_macro_crossings_count;
       return `耦合边 ${edgesLen} 条 · 电源树 ${powerLen} 轨${crossLen !== undefined ? ` · 现状宏观交叉 ${crossLen}` : ""}`;
+    }
+    if (toolName === "eda_pcb_overview" && data.active_board) {
+      const ab = data.active_board;
+      if (ab.has_board_outline && ab.board_mm) {
+        return `实板就绪 · ${ab.board_mm.width ?? 0}×${ab.board_mm.height ?? 0} mm（${ab.board_outline_kind ?? "rect"}）· 器件 ${ab.part_count ?? 0}`;
+      }
+      const rec = ab.recommended_board_sizes_mm?.[1] ?? ab.recommended_board_sizes_mm?.[0];
+      return `板框未就绪（${ab.outline_status ?? "missing"}）· 器件 ${ab.part_count ?? 0}${rec ? ` · 推荐参考 ${rec.widthMm}×${rec.heightMm} mm` : ""}`;
+    }
+    if (toolName === "eda_pcb_set_board_outline" && data.board_mm) {
+      return `板框已绘制并回读 · ${data.board_mm.width ?? 0}×${data.board_mm.height ?? 0} mm · ${data.shape ?? data.boardOutlineKind ?? "rect"}${data.cornerMm ? `（倒/圆角 ${data.cornerMm} mm）` : ""}`;
+    }
+    if (toolName === "eda_pcb_floorplan_draft") {
+      const modCount = data.modules?.length ?? data.workOrders?.length ?? 0;
+      const mode = data.usedMacroNeural
+        ? `Macro+ref4${data.usedSchematicPriors ? "+SCH" : ""}`
+        : "几何回退";
+      return `${mode} · ${modCount} 模块 · ${data.feasible ? "几何可行" : "不可行"} · ${data.lockable ? "可锁单" : `基线:${data.baselineStatus ?? "待核对"}`}`;
     }
     if (toolName === "eda_pcb_floorplan_preview" || toolName === "eda_pcb_save_floorplan") {
       const cross =
@@ -301,6 +352,12 @@ export function PcbChatToolCard({
 
       <div className="space-y-2 px-3 py-2.5">
         <div className="text-[12px] font-medium leading-relaxed text-fg">{headline}</div>
+
+        {typeof data.asciiMap === "string" && data.asciiMap.trim() && (
+          <pre className="overflow-x-auto rounded-lg border border-line bg-app/80 p-2 font-mono text-[10px] leading-tight text-fg-secondary">
+            {data.asciiMap}
+          </pre>
+        )}
 
         {diffBadges.length > 0 && (
           <div className="flex flex-wrap gap-1.5">

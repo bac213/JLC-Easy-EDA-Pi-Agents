@@ -168,11 +168,11 @@ export function createSessionService(
       const storedRole =
         designDomain === "pcb"
           ? parsedPcbRole ??
-            (rawRole === "general"
-              ? "general"
+            (rawRole === "general" || rawRole === "audit"
+              ? rawRole
               : parentSessionId
                 ? "pcb_layout"
-                : "pcb_handoff")
+                : "pcb_floorplan")
           : normalizeAgentRole(rawRole || (parentSessionId ? "selection" : "orchestrator"));
       const runtimeRole = normalizeAgentRole(storedRole);
       const targetPage = input.targetPage?.trim() || null;

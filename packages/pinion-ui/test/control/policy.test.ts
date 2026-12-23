@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import { getDb } from "@/lib/db";
 import { sessions } from "@/lib/db/schema";
 import { createControlPlane } from "@/lib/control";
-import { createPolicyEngine } from "@/lib/control/policy";
+import { createPolicyEngine, DEFAULT_SUPERVISOR_FANOUT } from "@/lib/control/policy";
 import type { CallContext } from "@/lib/control/types";
 import { UI_CTX } from "@/lib/control/types";
 import { destroyClient, stopProcess } from "@/lib/pi/manager";
@@ -180,5 +180,34 @@ describe("policy: fan-out", () => {
     await plane.sessions.prompt(b, { message: "fast2" }, ctx);
     await plane.sessions.prompt(b, { message: "fast3" }, ctx);
     expect(policy.inFlight(a)).toBe(0);
+  });
+
+  test("default fan-out is 6 and steer intervention on an active child reuses its slot without double-counting", async () => {
+    expect(DEFAULT_SUPERVISOR_FANOUT).toBe(6);
+
+    fakePi({ FAKE_PI_SLOW_TURN_MS: "500" });
+    const policy = createPolicyEngine({ fanout: 2 });
+    const plane = createControlPlane({ policy });
+    const sup = await seed("steer-sup");
+    const child1 = await seed("steer-child-1");
+    const child2 = await seed("steer-child-2");
+    const ctx = supervisor(sup);
+
+    // Fill both slots with two distinct running children
+    await plane.sessions.prompt(child1, { message: "start-1" }, ctx);
+    await plane.sessions.prompt(child2, { message: "start-2" }, ctx);
+    expect(policy.inFlight(sup)).toBe(2);
+
+    // Steering an already-active child must NOT collide with fanout=2 or increment inFlight
+    await plane.sessions.prompt(
+      child1,
+      { message: "steer-fix", streamingBehavior: "steer" },
+      ctx,
+    );
+    expect(policy.inFlight(sup)).toBe(2);
+
+    // Wait for both active children to settle: slots return cleanly to 0
+    await Bun.sleep(900);
+    expect(policy.inFlight(sup)).toBe(0);
   });
 });

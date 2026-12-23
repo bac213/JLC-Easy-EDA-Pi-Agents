@@ -1515,3 +1515,13 @@ html[data-motion="reduced"] .text-shimmer-sweep {
     transform: none;
   }
 }
+
+/*
+ * 中文工具名徽章：--font-mono 里没有任何 CJK 字体，中文只能回退到系统等宽中文字形，
+ * 又宽又难看；这里显式指定各平台观感最好的 UI 中文字体。
+ */
+.tool-name-zh {
+  font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+    "Microsoft YaHei", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: 0.02em;
+}

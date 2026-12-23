@@ -74,6 +74,12 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (globalThis.__pinionPendingParentWakeups) {
+    for (const pending of globalThis.__pinionPendingParentWakeups.values()) {
+      pending.cancel();
+    }
+    globalThis.__pinionPendingParentWakeups.clear();
+  }
   for (const id of liveSessionIds.splice(0)) destroyClient(id);
   stopProcess(null);
   restoreFakePi?.();
@@ -111,7 +117,7 @@ describe("V4 per-role tool allowlists & spawn env security", () => {
 
     const orch = extractToolsList("orchestrator");
     expect(orch).toContain("search_design_schemes");
-    expect(orch).toContain("eda_pcb_gate");
+    expect(orch).not.toContain("eda_pcb_gate");
     expect(orch).toContain("record_lesson_feedback");
     expect(orch).not.toContain("eda_render_schematic");
     expect(orch).not.toContain("eda_sch_audit");
@@ -143,12 +149,12 @@ describe("V4 per-role tool allowlists & spawn env security", () => {
       "eda_pcb_handoff_scan",
       "eda_pcb_save_brief",
       "eda_pcb_constraints",
-      "eda_pcb_workorder_reconcile",
-      "eda_pcb_gate",
       "record_lesson_feedback",
     ]) {
       expect(audit).toContain(expectedTool);
     }
+    expect(audit).not.toContain("eda_pcb_workorder_reconcile");
+    expect(audit).not.toContain("eda_pcb_gate");
     expect(audit).not.toContain("eda_sch_place");
     expect(audit).not.toContain("eda_mutate");
 
@@ -161,20 +167,34 @@ describe("V4 per-role tool allowlists & spawn env security", () => {
     expect(handoff).not.toContain("eda_sch_place");
 
     const floorplan = extractToolsList("pcb_floorplan");
-    expect(floorplan).toContain("eda_pcb_floorplan_draft");
-    expect(floorplan).toContain("eda_pcb_workorder_reconcile");
-    expect(floorplan).toContain("eda_pcb_gate");
+    expect(floorplan).toContain("eda_pcb_set_board_outline");
+    expect(floorplan).toContain("eda_pcb_block_build");
+    expect(floorplan).toContain("eda_pcb_block_pack");
+    expect(floorplan).toContain("eda_pcb_tool_run");
+    expect(floorplan).toContain("subsession");
+    expect(floorplan).not.toContain("eda_pcb_patch");
+    expect(floorplan).not.toContain("eda_pcb_floorplan_draft");
+    expect(floorplan).not.toContain("eda_pcb_gate");
     expect(floorplan).not.toContain("eda_mutate");
 
     const layout = extractToolsList("pcb_layout");
-    expect(layout).toContain("eda_pcb_ticket_context");
-    expect(layout).toContain("eda_pcb_passive_array_plan");
-    expect(layout).toContain("eda_pcb_gate");
+    expect(layout).toContain("eda_pcb_block_build");
+    expect(layout).toContain("eda_pcb_tool_run");
+    expect(layout).toContain("eda_pcb_tool_save");
+    expect(layout).not.toContain("eda_pcb_patch");
+    expect(layout).not.toContain("eda_pcb_block_pack");
+    expect(layout).not.toContain("eda_pcb_ticket_context");
+    expect(layout).not.toContain("eda_pcb_gate");
     expect(layout).not.toContain("eda_mutate");
 
     const review = extractToolsList("pcb_review");
-    expect(review).toContain("eda_pcb_gate");
+    expect(review).toContain("eda_pcb_patch");
+    expect(review).not.toContain("eda_pcb_block_pack");
+    expect(review).toContain("eda_pcb_tool_run");
+    expect(review).toContain("eda_schematic_summary");
+    expect(review).toContain("eda_netlist_query");
     expect(review).toContain("record_lesson_feedback");
+    expect(review).not.toContain("eda_pcb_gate");
     expect(review).not.toContain("eda_mutate");
   });
 
@@ -412,8 +432,26 @@ describe("manager & subsession V4 PCB workorder integration", () => {
       port: 0,
       async fetch(req) {
         const url = new URL(req.url);
-        const body = (await req.json()) as Record<string, unknown>;
+        const body =
+          req.method === "GET" || req.method === "HEAD"
+            ? {}
+            : ((await req.json().catch(() => ({}))) as Record<string, unknown>);
         calls.push({ path: url.pathname, body });
+
+        if (url.pathname === "/api/workflow/plan") {
+          return Response.json({
+            ok: true,
+            plan: {
+              project: "Demo",
+              version: 1,
+              tasks: [
+                { id: "T1-power", module: "Power", target_page: "P1_Power", status: "completed", depends_on: [], gate_mode: "after_completed" },
+                { id: "T2-ldo", module: "LDO", target_page: "P1_Power", status: "completed", depends_on: [], gate_mode: "after_completed" },
+                { id: "T3-mcu", module: "MCU", target_page: "P2_MCU", status: "completed", depends_on: [], gate_mode: "after_completed" },
+              ],
+            },
+          });
+        }
 
         if (url.pathname === "/api/agent/identity/register") {
           return Response.json({ ok: true, identityToken: `tok-${String(body.sessionId)}` });
@@ -477,13 +515,35 @@ describe("manager & subsession V4 PCB workorder integration", () => {
       const badRes = await postSubsession(badReq);
       expect(badRes.status).toBe(400);
 
-      // 2. Valid pcb_layout dispatch with parent + identity -> fetches gate status, binds scope, recalls RAG
+      // 2a. SCH orchestrator MUST be 403-blocked from directly dispatching pcb_layout (must use handoff_to_pcb)
       const orchParent = await control.sessions.create({
-        name: "[编排] PCB测试父会话",
+        name: "[编排] SCH父会话",
         cwd,
         agentRole: "orchestrator",
       });
       liveSessionIds.push(orchParent.session.id);
+
+      const deniedLayoutReq = new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "dispatch",
+          role: "pcb_layout",
+          module_id: "M1_BUCK",
+          parent_session_id: orchParent.session.id,
+          cwd,
+        }),
+      });
+      const deniedLayoutRes = await postSubsession(deniedLayoutReq);
+      expect(deniedLayoutRes.status).toBe(403);
+
+      // 2b. Valid pcb_layout dispatch with pcb_floorplan parent + identity -> fetches gate status, binds scope, recalls RAG with stage="pcb"
+      const pcbParent = await control.sessions.create({
+        name: "[PCB整板规划] PCB测试父会话",
+        cwd,
+        agentRole: "pcb_floorplan",
+      });
+      liveSessionIds.push(pcbParent.session.id);
 
       const layoutReq = new Request("http://127.0.0.1:49630/api/eda/subsession", {
         method: "POST",
@@ -492,7 +552,7 @@ describe("manager & subsession V4 PCB workorder integration", () => {
           action: "dispatch",
           role: "pcb_layout",
           module_id: "M1_BUCK",
-          parent_session_id: orchParent.session.id,
+          parent_session_id: pcbParent.session.id,
           cwd,
           identity: { projectUuid: "proj-1", pcbUuid: "pcb-1" },
           brief: "优先压缩 Buck 功率环",
@@ -521,9 +581,15 @@ describe("manager & subsession V4 PCB workorder integration", () => {
         dispatchEpoch: 5,
       });
 
-      // Verify daemon calls: gate status, dispatch-recall, and identity/register with scope
+      // Verify daemon calls: gate status, dispatch-recall (normalized stage="pcb"), and identity/register with scope
       expect(calls.some((c) => c.path === "/api/eda/pcb/gate/status")).toBe(true);
-      expect(calls.some((c) => c.path === "/api/knowledge/dispatch-recall")).toBe(true);
+      expect(
+        calls.some(
+          (c) =>
+            c.path === "/api/knowledge/dispatch-recall" &&
+            c.body.stage === "pcb",
+        ),
+      ).toBe(true);
       expect(
         calls.some(
           (c) =>
@@ -534,23 +600,23 @@ describe("manager & subsession V4 PCB workorder integration", () => {
         ),
       ).toBe(true);
 
-      // Verify the prompt actually delivered to the pcb_layout child contains V4 instructions + RAG recall
+      // Verify the prompt actually delivered to the pcb_layout child contains Block-First instructions + RAG recall
       const layoutMsgs = await control.sessions.getMessages(childId);
       const layoutPromptText = JSON.stringify(layoutMsgs.messages);
       expect(layoutPromptText).toContain("eda_agent_whoami");
-      expect(layoutPromptText).toContain("eda_pcb_ticket_context");
-      expect(layoutPromptText).toContain("region_box");
+      expect(layoutPromptText).toContain("eda_pcb_block_build");
+      expect(layoutPromptText).toContain("M1_BUCK");
       expect(layoutPromptText).toContain("U1, L1, C1, C2");
       expect(layoutPromptText).toContain("Buck SW 节点面积最小化");
 
-      // 2b. Verify PCB notify_parent triggers automatic parent wakeup with PCB role & gate metadata
+      // 2c. Verify PCB notify_parent triggers automatic parent wakeup with PCB role & gate metadata
       const notifyReq = new Request("http://127.0.0.1:49630/api/eda/subsession", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "notify_parent",
           session_id: childId,
-          parent_session_id: orchParent.session.id,
+          parent_session_id: pcbParent.session.id,
           cwd,
           role: "pcb_layout",
           module_id: "M1_BUCK",
@@ -570,7 +636,53 @@ describe("manager & subsession V4 PCB workorder integration", () => {
       expect(notifyEnv.data.ok).toBe(true);
       expect(notifyEnv.data.notified).toBe(true);
       expect(notifyEnv.data.role).toBe("pcb_layout");
-      expect(notifyEnv.data.parent_session_id).toBe(orchParent.session.id);
+      expect(notifyEnv.data.parent_session_id).toBe(pcbParent.session.id);
+
+      // 2d. Verify single-page audit auto-resolves task_ids from plan.yaml into dispatch brief
+      fs.mkdirSync(path.join(cwd, ".eda-agent"), { recursive: true });
+      fs.writeFileSync(
+        path.join(cwd, ".eda-agent", "plan.yaml"),
+        [
+          "project: Demo",
+          "tasks:",
+          "  - id: T1-power",
+          "    module: Power",
+          "    page: P1_Power",
+          "    status: done",
+          "  - id: T2-ldo",
+          "    module: LDO",
+          "    page: P1_Power",
+          "    status: done",
+          "  - id: T3-mcu",
+          "    module: MCU",
+          "    page: P2_MCU",
+          "    status: done",
+        ].join("\n"),
+        "utf8",
+      );
+      const pageAuditReq = new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "dispatch",
+          role: "audit",
+          audit_scope: "page",
+          target_page: "P1_Power",
+          cwd,
+        }),
+      });
+      const pageAuditRes = await postSubsession(pageAuditReq);
+      expect(pageAuditRes.status).toBe(200);
+      const pageAuditEnv = (await pageAuditRes.json()) as { ok: boolean; data: Record<string, unknown> };
+      const pageAuditId = String(pageAuditEnv.data.session_id);
+      liveSessionIds.push(pageAuditId);
+      const pageAuditMsgs = await control.sessions.getMessages(pageAuditId);
+      const pageAuditPromptText = JSON.stringify(pageAuditMsgs.messages);
+      expect(pageAuditPromptText).toContain("T1-power");
+      expect(pageAuditPromptText).toContain("T2-ldo");
+      expect(pageAuditPromptText).not.toContain("T3-mcu");
+      expect(pageAuditPromptText).toContain("task_ids");
+      expect(pageAuditPromptText).toContain("P1_Power");
 
       // 3. S4 unified audit dispatch with project scope mentions both audit-report.md and pcb-brief.yaml
       const auditReq = new Request("http://127.0.0.1:49630/api/eda/subsession", {
@@ -606,7 +718,7 @@ describe("manager & subsession V4 PCB workorder integration", () => {
     } finally {
       server.stop(true);
     }
-  });
+  }, 15_000);
 });
 
 describe("pcb-workflow V4 enrichment & backwards compatibility", () => {
@@ -722,7 +834,6 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
     { role: "selection", promptFile: "selection.md" },
     { role: "script", promptFile: "script.md" },
     { role: "audit", promptFile: "audit.md" },
-    { role: "pcb_handoff", promptFile: "pcb-handoff.md" },
     { role: "pcb_floorplan", promptFile: "pcb-floorplan.md" },
     { role: "pcb_layout", promptFile: "pcb-layout.md" },
     { role: "pcb_review", promptFile: "pcb-review.md" },
@@ -942,7 +1053,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
         expect(visionLines).toMatch(/开启|可用时/);
         expect(visionLines).toMatch(/未开启/);
         expect(visionLines).toMatch(
-          /eda_pcb_handoff_scan|eda_schematic_summary|eda_netlist_query|eda_pcb_inspect_selection|eda_pcb_voxel_map|eda_pcb_preview_copper/,
+          /eda_pcb_handoff_scan|eda_schematic_summary|eda_netlist_query|eda_pcb_inspect_selection|eda_pcb_voxel_map|eda_pcb_preview_copper|mcp__pdf_reader__inspect/,
         );
         // Must never keep legacy unconditional vision call phrasing
         expect(promptText).not.toContain("纯文本模型把 `local_path` 交 `eda_analyze_image`");
@@ -962,7 +1073,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
       }
     }
 
-    expect(visionPromptCount).toBeGreaterThanOrEqual(2);
+    expect(visionPromptCount).toBeGreaterThanOrEqual(1);
     expect(ocrPromptCount).toBeGreaterThanOrEqual(1);
 
     // 2. Memory disabled: visionEnabled=false, ocrEnabled=false, memoryEnabled=false
@@ -985,6 +1096,527 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
         expect(memLines).toMatch(/未开启|跳过/);
       }
     }
-    expect(memoryPromptCount).toBeGreaterThanOrEqual(4);
+    expect(memoryPromptCount).toBeGreaterThanOrEqual(3);
   });
+
+  test("bidirectional roles.ts ↔ eda-tools/index.ts registration, vision role guard, and lesson/tool description hygiene", () => {
+    const { toolsByRole } = parseRegisteredExtensionTools();
+    const allEnabledPiHome = createPiHomeWithFlags({ vision: true, ocr: true, memory: true });
+    process.env.PI_CODING_AGENT_DIR = allEnabledPiHome;
+
+    // 1. Every non-MCP tool listed in roles.ts --tools for a role must actually be registered in eda-tools/index.ts
+    for (const { role } of SPECIALIZED_ROLE_PROMPTS) {
+      const allowlist = extractToolsList(role).filter((t) => !t.startsWith("mcp__"));
+      const registered = toolsByRole.get(role)!;
+      for (const tool of allowlist) {
+        expect(
+          registered.has(tool),
+          `[${role}] roles.ts --tools allows \`${tool}\`, but eda-tools/index.ts does not register it for "${role}"`,
+        ).toBe(true);
+      }
+    }
+    expect(toolsByRole.get("pcb_review")!.has("eda_pcb_voxel_map")).toBe(true);
+    expect(toolsByRole.get("orchestrator")!.has("eda_sch_audit")).toBe(false);
+
+    // 2. eda-tools/index.ts hygiene: role-gated vision toggle, no stale Stage 1-5 labels, no 10-grid unit bug or inverted GND ban
+    const extSrc = fs.readFileSync(EDA_TOOLS_INDEX, "utf8");
+    const hookIdx = extSrc.indexOf('pi.on("before_agent_start"');
+    expect(hookIdx).toBeGreaterThan(0);
+    const hookSrc = extSrc.slice(hookIdx);
+    expect(hookSrc).toMatch(/AGENT_ROLE === "selection"[\s\S]*eda_analyze_image/);
+    expect(extSrc).not.toContain("引脚顺向出线>=10格");
+    expect(extSrc).not.toContain("倒置 VCC/GND");
+    expect(extSrc).not.toContain("纯文本模型可将返回的 local_path 传给 eda_analyze_image 解读");
+    expect(extSrc).not.toMatch(/label:\s*"[^"]*Stage\s*[1-5][^"]*"/);
+
+    // 3. All lessons/*.md have valid stages (no invalid "planning") and no leaked internal paper/code jargon
+    const validStages = new Set([
+      "orchestrator",
+      "selection",
+      "script",
+      "validate",
+      "audit",
+      "pcb",
+      "pcb_handoff",
+      "pcb_floorplan",
+      "pcb_layout",
+      "pcb_review",
+    ]);
+    const lessonsDir = path.join(AGENT_ASSETS_DIR, "lessons");
+    const lessonFiles = fs.readdirSync(lessonsDir).filter((f) => f.endsWith(".md"));
+    expect(lessonFiles.length).toBeGreaterThanOrEqual(60);
+    for (const fn of lessonFiles) {
+      const text = fs.readFileSync(path.join(lessonsDir, fn), "utf8");
+      const stageMatch = text.match(/^stages:\s*\[([^\]]*)\]/m);
+      expect(stageMatch, `${fn} missing stages frontmatter`).toBeTruthy();
+      const stages = stageMatch![1]
+        .split(",")
+        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+      expect(stages.length, `${fn} has empty stages`).toBeGreaterThan(0);
+      for (const st of stages) {
+        expect(validStages.has(st), `${fn} contains invalid stage "${st}"`).toBe(true);
+      }
+      expect(text, `${fn} leaked arXiv citation`).not.toContain("arXiv:");
+      expect(text, `${fn} leaked internal function validateSchIntentV2`).not.toContain("validateSchIntentV2");
+    }
+  });
+});
+
+describe("SCH orchestrator Plan A single-script gate & compact status payload", () => {
+  test("blocks concurrent second script dispatch while another script is working, allows parallel selection, and omits bloated ports from status", async () => {
+    await freshDb();
+    restoreFakePi = installFakePi({ FAKE_PI_SLOW_TURN_MS: "5000" });
+
+    const cwd = await makeTempDir();
+    tempDirs.push(cwd);
+
+    const taskStatuses: Record<string, string> = {
+      "T1-power": "selection_locked",
+      "T2-mcu": "selection_locked",
+      "T3-periph": "pending",
+    };
+    const hugePorts = Array.from({ length: 50 }, (_, idx) => `BP_SIG_${idx + 1} (inout: long description for port ${idx + 1})`);
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/workflow/plan") {
+          return Response.json({
+            ok: true,
+            plan: {
+              project: "SerialScriptTest",
+              version: 1,
+              tasks: [
+                {
+                  id: "T1-power",
+                  title: "Power",
+                  in_scope: ["LDO"],
+                  out_of_scope: [],
+                  depends_on: [],
+                  gate_mode: "after_selection_locked",
+                  status: taskStatuses["T1-power"],
+                  target_page: "P1_Power",
+                },
+                {
+                  id: "T2-mcu",
+                  title: "MCU",
+                  in_scope: ["MCU"],
+                  out_of_scope: [],
+                  depends_on: ["T1-power"],
+                  gate_mode: "after_selection_locked",
+                  status: taskStatuses["T2-mcu"],
+                  target_page: "P2_MCU",
+                },
+                {
+                  id: "T3-periph",
+                  title: "Peripherals",
+                  in_scope: ["LED"],
+                  out_of_scope: [],
+                  depends_on: ["T2-mcu"],
+                  gate_mode: "after_selection_locked",
+                  status: taskStatuses["T3-periph"],
+                  target_page: "P3_Periph",
+                },
+              ],
+            },
+          });
+        }
+        if (url.pathname === "/api/workflow/module") {
+          const tid = url.searchParams.get("task_id") || "T1-power";
+          return Response.json({
+            ok: true,
+            exists: tid !== "T3-periph",
+            circuit_yaml_path: `${cwd}/.eda-agent/modules/${tid}/circuit.yaml`,
+            design_md_path: `${cwd}/.eda-agent/modules/${tid}/design.md`,
+            stats: { components: 12, dnp_components: 0, nets: 55, ports: hugePorts.length },
+            plan_changes: ["change-1", "change-2"],
+            ports: hugePorts,
+          });
+        }
+        if (url.pathname === "/api/workflow/task-status") {
+          const b = (await req.json()) as { task_id?: string; status?: string };
+          if (b.task_id && b.status) taskStatuses[b.task_id] = b.status;
+          return Response.json({ ok: true });
+        }
+        if (url.pathname === "/api/eda/sch/ensure-page") {
+          const b = (await req.json()) as { target_page?: string };
+          return Response.json({
+            ok: true,
+            action: "created",
+            page_name: b.target_page || "P1_Power",
+            pageName: b.target_page || "P1_Power",
+            page_uuid: `uuid-${b.target_page || "P1"}`,
+            pageUuid: `uuid-${b.target_page || "P1"}`,
+          });
+        }
+        if (url.pathname === "/api/knowledge/dispatch-recall") {
+          return Response.json({ ok: true, injected: [] });
+        }
+        if (url.pathname === "/api/agent/identity/register" || url.pathname === "/api/agent/identity/revoke") {
+          return Response.json({ ok: true });
+        }
+        return Response.json({ ok: false }, { status: 404 });
+      },
+    });
+
+    process.env.EDA_DAEMON_URL = `http://127.0.0.1:${server.port}`;
+
+    try {
+      const parent = await control.sessions.create({
+        name: "编排-SerialScriptTest",
+        cwd,
+        agentRole: "orchestrator",
+      });
+      liveSessionIds.push(parent.session.id);
+
+      // 1. Dispatch first script (T1-power) -> succeeds and starts working
+      const s1Res = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "dispatch",
+            role: "script",
+            task_id: "T1-power",
+            parent_session_id: parent.session.id,
+            cwd,
+          }),
+        }),
+      );
+      expect(s1Res.status).toBe(200);
+      const s1Body = (await s1Res.json()) as { ok: boolean; data: Record<string, unknown> };
+      expect(s1Body.data.ok).toBe(true);
+      liveSessionIds.push(String(s1Body.data.session_id));
+
+      // 2. While T1-power script is working, dispatching a second script (T2-mcu) MUST be blocked with 409
+      const s2Res = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "dispatch",
+            role: "script",
+            task_id: "T2-mcu",
+            parent_session_id: parent.session.id,
+            cwd,
+          }),
+        }),
+      );
+      expect(s2Res.status).toBe(409);
+      const s2Body = (await s2Res.json()) as { ok: boolean; data: { ok: boolean; error: string } };
+      expect(s2Body.data.ok).toBe(false);
+      expect(s2Body.data.error).toContain("单画布独占会话");
+      expect(s2Body.data.error).toContain("T1-power");
+
+      // 3. Meanwhile, dispatching a selection task (T3-periph) in parallel with the working script MUST succeed
+      const selRes = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "dispatch",
+            role: "selection",
+            task_id: "T3-periph",
+            parent_session_id: parent.session.id,
+            cwd,
+          }),
+        }),
+      );
+      expect(selRes.status).toBe(200);
+      const selBody = (await selRes.json()) as { ok: boolean; data: Record<string, unknown> };
+      expect(selBody.data.ok).toBe(true);
+      liveSessionIds.push(String(selBody.data.session_id));
+
+      // 4. action="status" returns compact payload with concurrency & target_page, and WITHOUT bloated ports array
+      const stRes = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "status",
+            parent_session_id: parent.session.id,
+            cwd,
+          }),
+        }),
+      );
+      expect(stRes.status).toBe(200);
+      const stRaw = await stRes.text();
+      expect(stRaw).not.toContain("BP_SIG_1");
+      const stJson = JSON.parse(stRaw) as {
+        ok: boolean;
+        data: {
+          concurrency: { active_selection_task: string | null; active_script_tasks: string[]; working_count: number };
+          plan_tasks: Array<{ id: string; target_page?: string }>;
+          subsessions: Array<{ artifact?: Record<string, unknown> }>;
+        };
+      };
+      expect(stJson.data.concurrency.active_selection_task).toBe("T3-periph");
+      expect(stJson.data.concurrency.active_script_tasks).toEqual(["T1-power"]);
+      expect(stJson.data.plan_tasks.find((t) => t.id === "T1-power")?.target_page).toBe("P1_Power");
+      for (const s of stJson.data.subsessions) {
+        if (s.artifact) {
+          expect("ports" in s.artifact).toBe(false);
+        }
+      }
+
+      // Let slow fake-pi turns settle cleanly before teardown
+      await Bun.sleep(200);
+    } finally {
+      server.stop(true);
+    }
+  }, 20_000);
+
+  test("blocks deprecated pcb_handoff dispatch with 409 (routing to audit before brief or pcb_floorplan after brief) and hides it from subsession tool schema", async () => {
+    await freshDb();
+    const cwd = await makeTempDir();
+    tempDirs.push(cwd);
+
+    // 1. Without .eda-agent/pcb-brief.yaml -> 409 recommends S4 audit
+    const r1 = await postSubsession(
+      new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "dispatch", role: "pcb_handoff", cwd }),
+      }),
+    );
+    expect(r1.status).toBe(409);
+    const j1 = (await r1.json()) as { data: { ok: boolean; code?: string; recommended_role?: string; error?: string } };
+    expect(j1.data.ok).toBe(false);
+    expect(j1.data.code).toBe("deprecated_role_superseded");
+    expect(j1.data.recommended_role).toBe("audit");
+
+    // 2. With .eda-agent/pcb-brief.yaml already saved by S4 audit -> 409 recommends P1 pcb_floorplan
+    fs.mkdirSync(path.join(cwd, ".eda-agent"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".eda-agent", "pcb-brief.yaml"), "schema_version: pcb-brief/v1\n", "utf8");
+    const r2 = await postSubsession(
+      new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "dispatch", role: "pcb_handoff", cwd }),
+      }),
+    );
+    expect(r2.status).toBe(409);
+    const j2 = (await r2.json()) as { data: { ok: boolean; code?: string; recommended_role?: string; error?: string } };
+    expect(j2.data.ok).toBe(false);
+    expect(j2.data.code).toBe("deprecated_role_superseded");
+    expect(j2.data.recommended_role).toBe("pcb_floorplan");
+    expect(j2.data.error).toContain("pcb_floorplan");
+
+    // 3. subsession tool role enum in eda-tools/index.ts no longer offers pcb_handoff
+    const extSrc = fs.readFileSync(
+      path.resolve(import.meta.dir, "..", "..", "agent-assets", "extensions", "eda-tools", "index.ts"),
+      "utf8",
+    );
+    const subStart = extSrc.indexOf('name: "subsession"');
+    const subEnd = extSrc.indexOf('name: "submit_artifact"', subStart);
+    expect(subStart).toBeGreaterThan(0);
+    expect(extSrc.slice(subStart, subEnd)).not.toContain('Type.Literal("pcb_handoff")');
+  });
+
+  test("handoff_to_pcb spawns peer root PCB Orchestrator (parentSessionId=null, designDomain=pcb), deduplicates, and enforces pcb_floorplan dispatch boundaries", async () => {
+    await freshDb();
+    const cwd = await makeTempDir();
+    tempDirs.push(cwd);
+    fs.mkdirSync(path.join(cwd, ".eda-agent"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".eda-agent", "pcb-brief.yaml"), "schema_version: pcb-brief/v1\nproject_name: APM32\n", "utf8");
+
+    restoreFakePi = await installFakePi({ replyText: "PCB 编排已就位" });
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/agent/identity/register") {
+          const body = (await req.json()) as Record<string, unknown>;
+          return Response.json({
+            ok: true,
+            identityToken: `tok-${String(body.sessionId)}-${String(body.role)}`,
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    process.env.EDA_DAEMON_URL = `http://127.0.0.1:${server.port}`;
+    process.env.EDA_CONTROL_SECRET = "secret-v7-peer";
+
+    try {
+      const schParent = await control.sessions.create({
+        cwd,
+        name: "编排-APM32",
+        agentRole: "orchestrator",
+        designDomain: "sch",
+      });
+      liveSessionIds.push(schParent.session.id);
+
+      // 1. handoff_to_pcb spawns a TOP-LEVEL root pcb_floorplan session in PCB domain
+      const h1 = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "handoff_to_pcb",
+            parent_session_id: schParent.session.id,
+            cwd,
+            prompt: "全工程终审已通过，请与用户商讨板框与宏观布局。",
+          }),
+        }),
+      );
+      expect(h1.status).toBe(200);
+      const j1 = (await h1.json()) as { ok: boolean; data: Record<string, unknown> };
+      expect(j1.data.ok).toBe(true);
+      expect(j1.data.handed_off).toBe(true);
+      expect(j1.data.reused_existing).toBe(false);
+      expect(j1.data.design_domain).toBe("pcb");
+      expect(j1.data.role).toBe("pcb_floorplan");
+      const pcbRootId = String(j1.data.session_id);
+      liveSessionIds.push(pcbRootId);
+
+      // Verify DB row is genuinely a root session (parentSessionId === null) in PCB domain!
+      const db = await getDb();
+      const rows = db.select().from(sessionsTable).all();
+      const pcbRow = rows.find((r) => r.id === pcbRootId);
+      expect(pcbRow).toBeDefined();
+      expect(pcbRow?.parentSessionId).toBeNull();
+      expect(pcbRow?.designDomain).toBe("pcb");
+      expect(pcbRow?.agentRole).toBe("pcb_floorplan");
+
+      // 2. Duplicate handoff_to_pcb without rework=true reuses the existing root PCB Orchestrator
+      const h2 = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "handoff_to_pcb",
+            parent_session_id: schParent.session.id,
+            cwd,
+          }),
+        }),
+      );
+      expect(h2.status).toBe(200);
+      const j2 = (await h2.json()) as { ok: boolean; data: Record<string, unknown> };
+      expect(j2.data.reused_existing).toBe(true);
+      expect(j2.data.session_id).toBe(pcbRootId);
+
+      // 3. Caller-role boundaries: pcb_floorplan CANNOT dispatch SCH selection/script or nested pcb_floorplan!
+      for (const forbiddenRole of ["selection", "script", "pcb_floorplan"]) {
+        const bad = await postSubsession(
+          new Request("http://127.0.0.1:49630/api/eda/subsession", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "dispatch",
+              role: forbiddenRole,
+              task_id: `forbidden-${forbiddenRole}`,
+              parent_session_id: pcbRootId,
+              cwd,
+            }),
+          }),
+        );
+        expect(bad.status).toBe(403);
+        const bj = (await bad.json()) as { data: { ok: boolean; code?: string } };
+        expect(bj.data.ok).toBe(false);
+        expect(bj.data.code).toBe("pcb_orchestrator_role_scope");
+      }
+
+      // 4. pcb_floorplan CAN dispatch pcb_review as its own child under PCB domain
+      const rev = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "dispatch",
+            role: "pcb_review",
+            task_id: "P4-review",
+            parent_session_id: pcbRootId,
+            cwd,
+            prompt: "执行 P4 终审",
+          }),
+        }),
+      );
+      expect(rev.status).toBe(200);
+      const rj = (await rev.json()) as { data: Record<string, unknown> };
+      expect(rj.data.ok).toBe(true);
+      const revId = String(rj.data.session_id);
+      liveSessionIds.push(revId);
+      const revRow = db.select().from(sessionsTable).all().find((r) => r.id === revId);
+      expect(revRow?.parentSessionId).toBe(pcbRootId);
+      expect(revRow?.designDomain).toBe("pcb");
+
+      // 5. Red-Team P0/P1 regression: pcb_floorplan CANNOT call lock, CANNOT message non-child sessions,
+      // CANNOT dispatch audit when pcb-brief.yaml exists, AND when pcb-brief.yaml is absent dispatching
+      // audit spawns a REAL agentRole="audit" child (NOT silently corrupted into "pcb_layout"!).
+      const lockAttempt = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "lock",
+            task_id: "T1-power",
+            parent_session_id: pcbRootId,
+            cwd,
+          }),
+        }),
+      );
+      expect(lockAttempt.status).toBe(403);
+
+      const crossMsg = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "message",
+            session_id: schParent.session.id,
+            parent_session_id: pcbRootId,
+            prompt: "hijack sch parent",
+          }),
+        }),
+      );
+      expect(crossMsg.status).toBe(403);
+
+      const auditWhenBriefExists = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "dispatch",
+            role: "audit",
+            audit_scope: "project",
+            parent_session_id: pcbRootId,
+            cwd,
+          }),
+        }),
+      );
+      expect(auditWhenBriefExists.status).toBe(403);
+
+      // Remove pcb-brief.yaml -> external hand-drawn schematic onboarding -> pcb_floorplan dispatches REAL audit child!
+      fs.unlinkSync(path.join(cwd, ".eda-agent", "pcb-brief.yaml"));
+      const auditFresh = await postSubsession(
+        new Request("http://127.0.0.1:49630/api/eda/subsession", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "dispatch",
+            role: "audit",
+            audit_scope: "project",
+            parent_session_id: pcbRootId,
+            cwd,
+          }),
+        }),
+      );
+      expect(auditFresh.status).toBe(200);
+      const aj = (await auditFresh.json()) as { data: Record<string, unknown> };
+      const auditChildId = String(aj.data.session_id);
+      liveSessionIds.push(auditChildId);
+      const auditRow = db.select().from(sessionsTable).all().find((r) => r.id === auditChildId);
+      expect(auditRow?.agentRole).toBe("audit");
+      expect(auditRow?.parentSessionId).toBe(pcbRootId);
+      expect(auditRow?.designDomain).toBe("pcb");
+
+      await Bun.sleep(150);
+    } finally {
+      server.stop(true);
+    }
+  }, 20_000);
 });

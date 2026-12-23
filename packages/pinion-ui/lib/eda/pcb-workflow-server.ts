@@ -119,22 +119,78 @@ export async function fetchDaemonV4Health(
   };
 }
 
+function scanJsonDir(dirPath: string): {
+  count: number;
+  latestMtime: number | null;
+  latestAppliedMtime: number | null;
+} {
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    let count = 0;
+    let latestMtime: number | null = null;
+    let latestAppliedMtime: number | null = null;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      count += 1;
+      const full = path.join(dirPath, entry.name);
+      const mtime = safeFileMtime(full);
+      if (mtime !== null && (latestMtime === null || mtime > latestMtime)) {
+        latestMtime = mtime;
+      }
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as { status?: string };
+        if (parsed?.status === "applied" && mtime !== null) {
+          if (latestAppliedMtime === null || mtime > latestAppliedMtime) {
+            latestAppliedMtime = mtime;
+          }
+        }
+      } catch {
+        /* ignore malformed staged json */
+      }
+    }
+    return { count, latestMtime, latestAppliedMtime };
+  } catch {
+    return { count: 0, latestMtime: null, latestAppliedMtime: null };
+  }
+}
+
 /**
  * Pure read-only inspection of `<cwd>/.eda-agent/` artifacts for the 5-stage PCB workflow.
+ * Supports BOTH legacy V4 YAML artifacts AND Block-First `.eda-agent/pcb-blocks/*.json` / `pcb-staged/*.json`.
  */
 export function inspectPcbWorkflowStatus(cwd: string): PcbWorkflowStatusSnapshot {
   const edaDir = path.join(cwd, ".eda-agent");
   const handoffMtime = safeFileMtime(path.join(edaDir, "pcb-brief.yaml"));
-  const floorplanMtime = safeFileMtime(path.join(edaDir, "pcb-floorplan.yaml"));
-  const modules = scanModuleArtifacts(path.join(edaDir, "pcb-modules"));
-  const trunkMtime = safeFileMtime(path.join(edaDir, "pcb-trunk-summary.yaml"));
+  const legacyFloorplanMtime = safeFileMtime(path.join(edaDir, "pcb-floorplan.yaml"));
+  const legacyModules = scanModuleArtifacts(path.join(edaDir, "pcb-modules"));
+  const blocks = scanJsonDir(path.join(edaDir, "pcb-blocks"));
+  const staged = scanJsonDir(path.join(edaDir, "pcb-staged"));
+  const legacyTrunkMtime = safeFileMtime(path.join(edaDir, "pcb-trunk-summary.yaml"));
 
   const reviewYaml = safeFileMtime(path.join(edaDir, "pcb-review-report.yaml"));
   const reviewMd = safeFileMtime(path.join(edaDir, "pcb-review-report.md"));
-  const reviewMtime =
+  const legacyReviewMtime =
     reviewYaml !== null && reviewMd !== null
       ? Math.max(reviewYaml, reviewMd)
       : (reviewYaml ?? reviewMd);
+
+  const isBlockFirstMode =
+    legacyFloorplanMtime === null &&
+    legacyTrunkMtime === null &&
+    (blocks.count > 0 || staged.count > 0);
+  const floorplanMtime = legacyFloorplanMtime ?? staged.latestMtime;
+  const moduleFilesCount = Math.max(legacyModules.count, blocks.count);
+  const latestModuleMtime =
+    legacyModules.latestMtime !== null && blocks.latestMtime !== null
+      ? Math.max(legacyModules.latestMtime, blocks.latestMtime)
+      : (legacyModules.latestMtime ?? blocks.latestMtime);
+  // In Block-First mode, once `eda_pcb_block_pack` stages a `pending_review` patch,
+  // trunk packing is complete so the next recommended stage is cleanly `review` (`pcb_review`).
+  // `review` itself only turns `done` once a staged patch has `status === "applied"`.
+  const trunkMtime = isBlockFirstMode
+    ? staged.latestMtime
+    : (legacyTrunkMtime ?? staged.latestAppliedMtime);
+  const reviewMtime = legacyReviewMtime ?? staged.latestAppliedMtime;
 
   const hasConstraints = safeFileMtime(path.join(edaDir, "pcb-constraints.yaml")) !== null;
 
@@ -142,8 +198,8 @@ export function inspectPcbWorkflowStatus(cwd: string): PcbWorkflowStatusSnapshot
     {
       handoffMtime,
       floorplanMtime,
-      moduleFilesCount: modules.count,
-      latestModuleMtime: modules.latestMtime,
+      moduleFilesCount,
+      latestModuleMtime,
       trunkMtime,
       reviewMtime,
       hasConstraints,

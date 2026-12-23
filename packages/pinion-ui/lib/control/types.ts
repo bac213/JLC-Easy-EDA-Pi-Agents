@@ -511,6 +511,7 @@ export interface DialogAnswer {
 /** Response payload of `GET /api/health`. */
 export interface HealthSnapshot {
   app: "Pinion";
+  appVersion?: string;
   piBinary: string;
   piVersion: string | null;
   piAvailable: boolean;

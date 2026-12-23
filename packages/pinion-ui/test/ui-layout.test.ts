@@ -26,7 +26,7 @@ import { renderToString } from "react-dom/server";
 import { ChatView } from "@/components/ChatView";
 import { FileBrowser } from "@/components/FileBrowser";
 import { Sidebar } from "@/components/Sidebar";
-import type { ProjectListItem, SessionListItem } from "@/lib/client-api";
+import type { ProjectInfo as ProjectListItem, SessionListItem } from "@/lib/control/types";
 
 function attrsOf(html: string, tag: string): string {
   const m = new RegExp(`<${tag}\\b([^>]*)>`).exec(html);

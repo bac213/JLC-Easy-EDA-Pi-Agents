@@ -972,18 +972,19 @@ function HeaderDomainPill({ domain }: { domain: DesignDomain }) {
 }
 
 function HeaderRolePill({ role }: { role?: string | null }) {
+  const { t } = useI18n();
   if (!role || role === "general") return null;
   const map: Record<string, { label: string; cls: string }> = {
-    orchestrator: { label: "编排", cls: "border-accent/25 bg-accent/10 text-accent" },
-    selection: { label: "选型", cls: "border-warning/30 bg-warning/10 text-warning" },
-    script: { label: "脚本", cls: "border-success/30 bg-success/10 text-success" },
-    audit: { label: "审计", cls: "border-info/30 bg-info/10 text-info" },
-    pcb_handoff: { label: "PCB 交接", cls: "border-info/30 bg-info/10 text-info" },
-    pcb_floorplan: { label: "PCB 整板", cls: "border-accent/25 bg-accent/10 text-accent" },
-    pcb_layout: { label: "PCB 布局", cls: "border-success/30 bg-success/10 text-success" },
-    pcb_review: { label: "PCB 终审", cls: "border-warning/30 bg-warning/10 text-warning" },
-    pcb_orchestrator: { label: "PCB 整板", cls: "border-accent/25 bg-accent/10 text-accent" },
-    pcb_route: { label: "PCB 布局", cls: "border-success/30 bg-success/10 text-success" },
+    orchestrator: { label: t("sidebar.roleOrchestrator"), cls: "border-accent/25 bg-accent/10 text-accent" },
+    selection: { label: t("sidebar.roleSelection"), cls: "border-warning/30 bg-warning/10 text-warning" },
+    script: { label: t("sidebar.roleScript"), cls: "border-success/30 bg-success/10 text-success" },
+    audit: { label: t("sidebar.roleAudit"), cls: "border-info/30 bg-info/10 text-info" },
+    pcb_handoff: { label: t("sidebar.rolePcbHandoff"), cls: "border-info/30 bg-info/10 text-info" },
+    pcb_floorplan: { label: t("sidebar.rolePcbFloorplan"), cls: "border-accent/25 bg-accent/10 text-accent" },
+    pcb_layout: { label: t("sidebar.rolePcbLayout"), cls: "border-success/30 bg-success/10 text-success" },
+    pcb_review: { label: t("sidebar.rolePcbReview"), cls: "border-warning/30 bg-warning/10 text-warning" },
+    pcb_orchestrator: { label: t("sidebar.rolePcbFloorplan"), cls: "border-accent/25 bg-accent/10 text-accent" },
+    pcb_route: { label: t("sidebar.rolePcbLayout"), cls: "border-success/30 bg-success/10 text-success" },
   };
   const meta = map[role];
   if (!meta) return null;

@@ -4,8 +4,8 @@ import { DARK_THEME, themeBootScript } from "@/lib/themes";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Pinion — Pi Agent Console",
-  description: "Single-user web GUI for the Pi coding agent (JSON-RPC mode).",
+  title: "EDA Pi agent — Pi Agent Console",
+  description: "EDA Pi agent web console for JLC(Easy) EDA Pro (JSON-RPC mode).",
 };
 
 export const viewport: Viewport = {

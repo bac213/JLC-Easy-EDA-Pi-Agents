@@ -14,6 +14,7 @@ import {
 } from "./message-cache";
 import { PiRpcClient } from "./rpc-client";
 import { buildRoleSpawnConfig, normalizeAgentRole } from "./roles";
+import { ensurePdfReaderMcpServer } from "./mcp-config";
 import { registerAgentIdentity, revokeAgentIdentity } from "./identityClient";
 import type { PiEvent, RpcResponse } from "./types";
 import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control/types";
@@ -113,6 +114,8 @@ interface ManagedEntry {
 export interface SessionIdentityScope {
   moduleId?: string | null;
   dispatchEpoch?: number | null;
+  targetPageUuid?: string | null;
+  taskId?: string | null;
 }
 
 declare global {
@@ -146,11 +149,18 @@ export function setSessionIdentityScope(webId: string, scope: SessionIdentitySco
     scope.dispatchEpoch > 0
       ? Math.floor(scope.dispatchEpoch)
       : null;
-  if (!moduleId && dispatchEpoch == null) {
+  const targetPageUuid = scope.targetPageUuid?.trim() || null;
+  const taskId = scope.taskId?.trim() || null;
+  if (!moduleId && dispatchEpoch == null && !targetPageUuid && !taskId) {
     sessionScopeMap().delete(id);
     return;
   }
-  sessionScopeMap().set(id, { moduleId, dispatchEpoch });
+  sessionScopeMap().set(id, {
+    moduleId,
+    dispatchEpoch,
+    ...(targetPageUuid ? { targetPageUuid } : {}),
+    ...(taskId ? { taskId } : {}),
+  });
 }
 
 export function getSessionIdentityScope(webId: string): SessionIdentityScope | null {
@@ -408,9 +418,19 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
     identityToken: identityReg.ok ? identityReg.identityToken : null,
     moduleId: moduleId ?? null,
     dispatchEpoch: dispatchEpoch ?? null,
+    targetPageUuid: scope?.targetPageUuid ?? null,
+    taskId: scope?.taskId ?? null,
   });
   const childExtraEnv: Record<string, string> = { ...roleConfig.extraEnv };
   delete childExtraEnv.EDA_CONTROL_SECRET;
+
+  // The bundled pdf_reader MCP entry ships a session-relative launcher path that only resolves from
+  // release/agent/workspaces/<uuid>; sessions run in the user's project dir, so repair it before spawn.
+  try {
+    ensurePdfReaderMcpServer();
+  } catch {
+    /* non-fatal: a broken mcp.json must never block a session */
+  }
 
   const client = PiRpcClient.spawn({
     cwd: row.cwd,

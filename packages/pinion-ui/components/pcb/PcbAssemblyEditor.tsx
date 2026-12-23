@@ -61,7 +61,7 @@ function Margins({ edges, disabled, apply }: {
   edges: number[]; disabled: boolean; apply: (values: number[]) => void;
 }) {
   const [draft, setDraft] = useState(() => edges.map(String));
-  const valid = draft.every(s => s !== "" && Number(s) >= 0 && Number(s) <= 10);
+  const valid = draft.every(s => s !== "" && Number(s) >= 0 && Number(s) <= 100);
   const changed = draft.some((s, i) => Number(s) !== edges[i]);
   return (
     <form onSubmit={e => {
@@ -74,7 +74,7 @@ function Margins({ edges, disabled, apply }: {
             {d}
             <input
               aria-label={d + "侧额外留空 mm"}
-              type="number" min="0" max="10" step="any" disabled={disabled}
+              type="number" min="0" max="100" step="any" disabled={disabled}
               value={draft[i]}
               onChange={e => setDraft(draft.map((v, j) => i === j ? e.target.value : v))}
               className="mt-0.5 w-full rounded-md border border-line bg-app px-1 py-1 font-mono text-fg focus:border-accent"
@@ -83,7 +83,7 @@ function Margins({ edges, disabled, apply }: {
         ))}
       </div>
       <div className="flex items-center justify-between gap-2">
-        <span className="text-fg-muted">{valid ? "0–10 mm" : "请填 0–10 mm"}</span>
+        <span className="text-fg-muted">{valid ? "0–100 mm" : "请填 0–100 mm"}</span>
         <button type="button" disabled={disabled} onClick={() => setDraft(zero.map(String))}
           className="ml-auto text-fg-muted hover:text-fg disabled:opacity-50">清零</button>
         <button type="submit" disabled={disabled || !valid || !changed}

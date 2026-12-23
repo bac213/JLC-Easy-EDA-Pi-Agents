@@ -1,5 +1,5 @@
 import { control } from "@/lib/control";
-import { getLiveClient, subscribe } from "@/lib/pi/manager";
+import { getLiveClient, getPendingDialogs, subscribe } from "@/lib/pi/manager";
 import type { PiEvent } from "@/lib/pi/types";
 
 export type CallbackSubsessionRole =
@@ -29,12 +29,14 @@ export interface ArtifactCallbackPayload {
   childSessionId: string;
   childSessionName?: string;
   parentSessionId: string;
+  parentRole?: string | null;
   taskId: string;
   role: CallbackSubsessionRole;
   summary?: string;
   newStatus?: string;
   circuitYamlPath?: string;
   designMdPath?: string;
+  designMdLines?: number;
   reportMdPath?: string;
   auditScope?: "page" | "project";
   targetPage?: string;
@@ -55,10 +57,12 @@ export interface ArtifactCallbackPayload {
 
 export interface ParentWakeupDeps {
   isChildLive?: (childId: string) => boolean;
+  hasPendingDialog?: (childId: string) => boolean;
   subscribeChild?: (childId: string, fn: (ev: PiEvent) => void) => () => void;
   getChildLastReply?: (childId: string) => Promise<string | null>;
   promptParent?: (parentId: string, message: string) => Promise<void>;
   fallbackDelayMs?: number;
+  maxFallbackMs?: number;
 }
 
 interface PendingWakeup {
@@ -114,25 +118,33 @@ export function buildParentWakeupPrompt(
     script: "脚本施工子会话",
     audit: "审图审计子会话",
     pcb_handoff: "PCB 交接建档子会话",
-    pcb_floorplan: "PCB 整板规划/干线子会话",
-    pcb_layout: "PCB 局部调优子会话",
-    pcb_review: "PCB 整体终审子会话",
+    pcb_floorplan: "PCB 编排与宏观拼板子会话",
+    pcb_layout: "PCB 局部成块子会话",
+    pcb_review: "PCB 终审落盘子会话",
   };
   const roleLabel = roleLabelMap[payload.role] ?? "子会话";
 
+  const isBlockFirstPcbCallback =
+    payload.gateAction === "block_ready" ||
+    payload.gateAction === "layout_feedback" ||
+    payload.gateAction === "review_landed" ||
+    payload.gateAction === "review_feedback";
+
   const lines: string[] = [
-    `【系统自动回调】${roleLabel}已完成交付并提交产物，现自动唤醒主会话进行验收与下游推进：`,
+    `【系统自动回调】${roleLabel}已完成本轮处理，现自动唤醒主会话进行验收与下游推进：`,
     payload.role === "audit" && !payload.gateAction
       ? `- 审计范围：${payload.auditScope === "project" ? "全工程整体审计" : `图页完工审计${payload.targetPage ? ` (${payload.targetPage})` : ""}`}`
       : isPcbCallback && payload.moduleId
-        ? `- 模块 ID：${payload.moduleId}${payload.dispatchEpoch ? ` (dispatchEpoch=${payload.dispatchEpoch})` : ""}`
+        ? `- 模块 ID：${payload.moduleId}`
         : `- 任务 ID：${payload.taskId}`,
     `- 子会话：${payload.childSessionName ? `${payload.childSessionName} (${payload.childSessionId})` : payload.childSessionId}`,
-    isPcbCallback
-      ? `- PCB 门禁状态：action=${payload.gateAction ?? "milestone"} → phase=${payload.gatePhase ?? payload.newStatus ?? "updated"}`
-      : payload.role === "audit"
-        ? `- 审计结论：${payload.verdict ?? payload.newStatus ?? "pass_with_warnings"}`
-        : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
+    isBlockFirstPcbCallback
+      ? `- PCB 回调状态：action=${payload.gateAction}${payload.verdict ? ` · verdict=${payload.verdict}` : ""}`
+      : isPcbCallback
+        ? `- PCB 状态：${payload.verdict ?? payload.gateAction ?? payload.newStatus ?? "updated"}`
+        : payload.role === "audit"
+          ? `- 审计结论：${payload.verdict ?? payload.newStatus ?? "pass_with_warnings"}`
+          : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
   ];
 
   if (payload.pendingModules && payload.pendingModules.length > 0) {
@@ -164,7 +176,11 @@ export function buildParentWakeupPrompt(
     lines.push(`- 蓝图文件：${payload.circuitYamlPath}`);
   }
   if (payload.designMdPath) {
-    lines.push(`- 设计说明：${payload.designMdPath}`);
+    const linesSuffix =
+      typeof payload.designMdLines === "number" && payload.designMdLines > 0
+        ? `（共 ${payload.designMdLines} 行）`
+        : "";
+    lines.push(`- 设计说明：${payload.designMdPath}${linesSuffix}`);
   }
   if (payload.stats) {
     const s = payload.stats;
@@ -182,7 +198,11 @@ export function buildParentWakeupPrompt(
     }
   }
   if (payload.warnings && payload.warnings.length > 0) {
-    lines.push(`- 交付自检提示：${payload.warnings.slice(0, 4).join("；")}`);
+    const countLabel =
+      payload.warnings.length > 4
+        ? `（共 ${payload.warnings.length} 条，以下展示前 4 条）`
+        : "";
+    lines.push(`- 交付自检提示${countLabel}：${payload.warnings.slice(0, 4).join("；")}`);
   }
   if (payload.summary?.trim()) {
     lines.push(`- 交付摘要：${payload.summary.trim()}`);
@@ -191,89 +211,101 @@ export function buildParentWakeupPrompt(
     lines.push(`- 子会话最终回复摘录：${lastReplyExcerpt.trim()}`);
   }
 
+  const normalizedParentRole =
+    payload.parentRole === "pcb_orchestrator"
+      ? "pcb_floorplan"
+      : payload.parentRole?.trim().toLowerCase() || null;
+
   lines.push("");
   if (isPcbCallback) {
-    if (payload.role === "pcb_handoff" || payload.gateAction === "mark_brief_ready") {
-      lines.push(
-        `PCB 交接档案 \`.eda-agent/pcb-brief.yaml\` 已就绪。请先调 \`eda_pcb_gate(action="status")\` 确认处于 \`p1_ready\`，` +
-          `随后调用 \`subsession(action="dispatch", role="pcb_floorplan")\` 启动 P1 宏观布局（Mode 1）划区并签发互斥工单；派发后立即结束本轮等待自动回调，不要轮询。`,
-      );
-    } else if (payload.role === "pcb_floorplan" && payload.gateAction === "lock_floorplan") {
-      lines.push(
-        `P1 宏观布局已锁定互斥工单。请先调 \`eda_pcb_gate(action="status")\` 与 \`dispatch_local\` 为可并行模块分配 \`dispatchEpoch\`，` +
-          `再调用 \`subsession(action="dispatch", role="pcb_layout", module_id=..., dispatch_epoch=...)\` 异区并行派发局部调优（最多 3 个互斥模块并行）；派发后立即结束本轮等待自动回调。`,
-      );
-    } else if (payload.role === "pcb_layout") {
-      if (payload.gateAction === "fail_local") {
+    if (
+      payload.role === "pcb_handoff" ||
+      (payload.gateAction === "mark_brief_ready" && payload.role !== "pcb_floorplan")
+    ) {
+      if (normalizedParentRole === "pcb_floorplan") {
         lines.push(
-          `局部模块 \`${payload.moduleId ?? payload.taskId}\` 上报执行失败/阻塞。请调 \`eda_pcb_gate(action="status")\` 查看阻塞原因并决定重派或通过 \`ask_user\` 交由人工介入。`,
-        );
-      } else if (payload.gatePhase === "p3_trunk_routing") {
-        lines.push(
-          `全部局部模块已完成真实画布回读并封盒导出压缩摘要，门禁已进入 \`p3_trunk_routing\`。` +
-            `请立即调用 \`subsession(action="dispatch", role="pcb_floorplan")\` 启动 P3 跨模组干线连接（Mode 2，只读 \`pcb-modules/*.yaml\` 摘要）；派发后立即结束本轮等待自动回调。`,
+          `前置 S4 审计/交接已完成，\`.eda-agent/pcb-brief.yaml\` 已就绪。` +
+            `请直接在本 PCB 编排会话中调用 \`eda_pcb_overview\` 与 \`eda_pcb_tool_run(mode="tool", tool_id="cli.import_changes")\` 同步实板，` +
+            `随后按 Block-First 流程推进局部成块 (\`eda_pcb_block_build\`)、定板框与宏观搭积木 (\`eda_pcb_block_pack\`)（切勿重复派发 \`pcb_floorplan\`）。`,
         );
       } else {
         lines.push(
-          `局部模块 \`${payload.moduleId ?? payload.taskId}\` 已结单。请调 \`eda_pcb_gate(action="status")\` 检查是否还有待派发的 \`pending\` 互斥模块（若有空位则继续派发 \`pcb_layout\`），` +
-            `若其余并行模块仍在运行则简报进展并立即结束本轮等待下次自动回调，不要轮询。`,
+          `PCB 交接档案 \`.eda-agent/pcb-brief.yaml\` 已就绪。请直接调用 \`subsession(action="handoff_to_pcb")\`（同档顶层交接，\`auto_callback_enabled: false\`）` +
+            `在侧边栏「PCB」分组下拉起独立「PCB 编排」主会话接棒，随后向用户简洁汇报成果并干净退场（无需等待回调，严禁轮询）。`,
         );
       }
-    } else if (payload.role === "pcb_floorplan" && payload.gateAction === "complete_trunk") {
-      if (payload.blockedModules && payload.blockedModules.length > 0) {
+    } else if (payload.role === "pcb_floorplan") {
+      lines.push(
+        `PCB 编排进度已更新，请查看摘要继续推进或等待后续回调。`,
+      );
+    } else if (payload.role === "pcb_layout") {
+      const modId = payload.moduleId ?? payload.taskId;
+      if (payload.gateAction === "block_ready") {
+        const needsCheck = payload.verdict && payload.verdict !== "pass";
         lines.push(
-          `P3 干线发现受阻出口模块（${payload.blockedModules.join(", ")}）。请调 \`eda_pcb_gate(action="status")\` 核对受阻原因并定向派发对应 \`pcb_layout\` 模块返工，派发后结束本轮等待自动回调。`,
+          `局部拼块 \`${modId}\` 已落盘至 \`.eda-agent/pcb-blocks/${modId}.json\`${needsCheck ? `（状态：\`${payload.verdict}\`，请先核查摘要中的碰撞/Micro-Judge 提示，按需 \`subsession(action="message", session_id="${payload.childSessionId}", ...)\` 指导返工或亲自 \`eda_pcb_block_build\` 微调）` : "（已收敛）"}。` +
+            `请调 \`eda_pcb_block_build(action="list")\` / \`subsession(action="status")\` 检查其余模块；齐备后直接 \`eda_pcb_block_pack\` 拼板。`,
+        );
+      } else if (payload.gateAction === "layout_feedback" || payload.gateAction === "fail_local") {
+        lines.push(
+          `局部成块子会话 \`${modId}\` 本轮已回报（\`${payload.verdict ?? payload.gateAction}\`）。请结合摘要按需用 \`subsession(action="message", session_id="${payload.childSessionId}", ...)\` 跟进或调 \`ask_user\`。`,
         );
       } else {
         lines.push(
-          `P3 跨模组干线已完成并落盘 \`.eda-agent/pcb-trunk-summary.yaml\`，门禁已进入 \`p4_review\`。` +
-            `请立即调用 \`subsession(action="dispatch", role="pcb_review")\` 启动 P4 整体终审（五契约交叉审计 + 同版官方 DRC + 经验回写）；派发后立即结束本轮等待自动回调。`,
+          `局部模块 \`${modId}\` 本轮已回报。请调 \`eda_pcb_block_build(action="list")\` / \`subsession(action="status")\` 检查进度，齐备后直接 \`eda_pcb_block_pack\` 拼板。`,
         );
       }
     } else if (payload.role === "pcb_review") {
-      if (payload.gatePhase === "passed") {
+      if (payload.gateAction === "review_landed") {
+        const hasDrcIssues = payload.verdict === "needs_fix" || payload.verdict === "fail";
         lines.push(
-          `P4 整体终审与同版官方 DRC 已全部通过（\`passed\`）！请用 \`read\` 核对 \`.eda-agent/pcb-review-report.md\` 后向用户汇报全链路验收通过与制板准备就绪。`,
+          hasDrcIssues
+            ? `\`pcb_review\` 已落盘但实板复核存在待修项（\`${payload.verdict}\`），请按摘要决定重修或让 \`pcb_review\` 回滚/复查。`
+            : `\`pcb_review\` 已完成终审并落盘实板（${payload.verdict ?? "pass"}），请向用户简洁汇报结果。`,
         );
-      } else if (
-        payload.gatePhase === "awaiting_user_redispatch_confirm" ||
-        (payload.dispatchQueue && payload.dispatchQueue.length > 0)
-      ) {
+      } else if (payload.gateAction === "review_feedback") {
         lines.push(
-          `P4 终审生成了返工队列并进入 \`awaiting_user_redispatch_confirm\` 暂停态。**严禁静默自动回派！**` +
-            `请立即用 \`ask_user\` 列出返工项请用户勾选确认，待用户确认后再调用 \`eda_pcb_gate(action="confirm_redispatch", approvedDispatchIds=[...])\` 精准回派对应阶段/模块。`,
-        );
-      } else if (payload.gatePhase === "manual_intervention_required") {
-        lines.push(
-          `P4 终审已达最大自动收敛轮次（2 轮），门禁转为 \`manual_intervention_required\`。请阅读 \`.eda-agent/pcb-review-report.md\` 并向用户清楚汇报残余问题，交由人工接管微调。`,
+          `\`pcb_review\` 审单已回报（\`${payload.verdict ?? "needs_rework"}\`）。请按摘要定向修正拼块、重跑 \`eda_pcb_block_pack\` 再交复审（若属原理图/BOM 漂移，先 \`cli.import_changes\` 或 \`ask_user\` 请用户在 SCH 修改）。`,
         );
       } else {
         lines.push(
-          `P4 终审状态已更新（\`${payload.gatePhase ?? "p4_review"}\`）。请先调 \`eda_pcb_gate(action="status")\` 与 \`read\` 审阅终审报告再决定下一步。`,
+          `\`pcb_review\` 本轮已回报（\`${payload.verdict ?? payload.gatePhase ?? "updated"}\`），请查看摘要决定下一步。`,
         );
       }
     } else {
       lines.push(
-        `请先调 \`eda_pcb_gate(action="status")\` 确认当前 PCB 阶段并推进下游子会话；派发后立即结束本轮等待下次自动回调，不要轮询。`,
+        `请调 \`subsession(action="status")\` 与 \`eda_pcb_block_build(action="list")\` 核对进度并推进下一步，派发后立即结束本轮等待回调。`,
       );
     }
   } else if (payload.role === "selection") {
     lines.push(
       `请立即用 \`read\` 审阅 \`.eda-agent/modules/${payload.taskId}/circuit.yaml\` 与 \`design.md\`：` +
         `若有用户已拍板的 \`plan_changes\`，先调用 \`update_plan\` 同步并协调下游接口；` +
-        `验收通过后调用 \`subsession(action="lock", task_id="${payload.taskId}")\` 锁定选型，并按流水线派发脚本施工子会话（及下一已解锁选型任务，若无阻塞）。` +
+        `验收通过后调用 \`subsession(action="lock", task_id="${payload.taskId}")\` 锁定选型；若当前无其他运行中的脚本施工子会话（单画布同一时间仅运行 1 个脚本），可派发本任务脚本施工，同时可并行派发下一已解锁选型任务。` +
         `派发完新子会话后请立即结束本轮等待下次自动回调，不要轮询。`,
     );
   } else if (payload.role === "audit") {
-    lines.push(
-      `请立即用 \`read\` 审阅 \`.eda-agent/audit-report.md\`：` +
-        `若结论为 \`pass\`（或仅剩无害 P2 提示），即可向用户汇报图页/全工程验收通过；` +
-        `若为全工程 S4 终审且已同步落盘 \`.eda-agent/pcb-brief.yaml\`（调 \`eda_pcb_gate(action="status")\` 确认为 \`p1_ready\`），可直接调用 \`subsession(action="dispatch", role="pcb_floorplan")\` 进入 PCB 宏观布局阶段；` +
-        `若发现 P0 电气错线、缺件或单模块内部穿模需拆线重画，请按报告指明的归属 \`task_id\` 定向通过 \`subsession(action="message")\` 或 \`dispatch\` 安排 \`script\` / \`selection\` 返工，派发后立即结束本轮等待自动回调。`,
-    );
+    if (normalizedParentRole === "pcb_floorplan") {
+      if (payload.verdict === "fail") {
+        lines.push(
+          `外部手绘图 S4 审计结论为 \`fail\`（存在阻断电气错误或未解问题），**严禁强行转板！**请阅读上述审计摘要与 \`.eda-agent/audit-report.md\`，通过 \`ask_user\` 向用户说明阻断项，待原理图修正后再继续。`,
+        );
+      } else {
+        lines.push(
+          `外部手绘图 S4 审计与交接建档已完成（verdict=\`${payload.verdict ?? "pass"}\`）并落盘 \`.eda-agent/pcb-brief.yaml\`。请调 \`eda_pcb_overview\` 与 \`eda_pcb_tool_run(mode="tool", tool_id="cli.import_changes")\` 同步实板，随后推进 Block-First 局部成块与宏观搭积木。`,
+        );
+      }
+    } else {
+      lines.push(
+        `请立即用 \`read\` 审阅 \`.eda-agent/audit-report.md\`：` +
+          `若结论为 \`pass\`（或仅剩无害 P2 提示），即可向用户汇报图页/全工程验收通过；` +
+          `若为全工程 S4 终审且已同步落盘 \`.eda-agent/pcb-brief.yaml\`，**严禁再派 \`pcb_handoff\` 或重复派 \`audit\`，也不要在 SCH 主会话里操心板框或 PCB 细节**——直接调用 \`subsession(action="handoff_to_pcb", brief="...附关键设计摘要、电源/接口约束与推荐尺寸...")\` 在侧边栏「PCB」分组下自动拉起同档独立「PCB 编排」主会话接棒，随后向用户简洁汇报原理图已收口并干净退场；` +
+          `若发现 P0 电气错线、缺件或单模块内部穿模需拆线重画，请按报告指明的归属 \`task_id\` 定向通过 \`subsession(action="message")\` 或 \`dispatch\` 安排 \`script\` / \`selection\` 返工，派发后立即结束本轮等待自动回调。`,
+      );
+    }
   } else {
     lines.push(
-      `请用 \`read\` 核对 \`.eda-agent/modules/${payload.taskId}/design.md\` 末尾施工验收记录（必要时可调 \`eda_drc_check\` 或 \`eda_schematic_summary\` 抽查），` +
+      `请用 \`read\` 核对 \`.eda-agent/modules/${payload.taskId}/design.md\` 末尾施工验收记录（必要时可调 \`eda_schematic_summary\` 或 \`eda_netlist_query\` 抽查），` +
         `确认无遗留阻塞后向用户汇报验收结果并按需推进下一个待执行任务；若派发了新子会话请立即结束本轮等待自动回调。`,
     );
   }
@@ -281,7 +313,19 @@ export function buildParentWakeupPrompt(
   return lines.join("\n");
 }
 
-const DEFAULT_FALLBACK_MS = 12_000;
+const DEFAULT_FALLBACK_MS = 45_000;
+const ACTIVE_CHILD_STREAM_EVENTS = new Set<string>([
+  "agent_start",
+  "turn_start",
+  "turn_end",
+  "message_start",
+  "message_update",
+  "message_end",
+  "tool_execution_start",
+  "tool_execution_update",
+  "tool_execution_end",
+  "extension_ui_request",
+]);
 
 /**
  * Schedule an automatic parent-orchestrator wakeup once the subsession finishes
@@ -295,6 +339,7 @@ export function scheduleParentWakeup(
   deps: ParentWakeupDeps = {},
 ): { scheduled: true; delivery: "immediate" | "on_child_settle" } {
   const isChildLive = deps.isChildLive ?? ((id) => Boolean(getLiveClient(id)));
+  const hasPendingDialog = deps.hasPendingDialog ?? ((id) => getPendingDialogs(id).length > 0);
   const subscribeChild = deps.subscribeChild ?? subscribe;
   const getChildLastReply =
     deps.getChildLastReply ??
@@ -319,6 +364,10 @@ export function scheduleParentWakeup(
     typeof deps.fallbackDelayMs === "number" && deps.fallbackDelayMs >= 0
       ? deps.fallbackDelayMs
       : DEFAULT_FALLBACK_MS;
+  const maxFallbackMs =
+    typeof deps.maxFallbackMs === "number" && deps.maxFallbackMs >= fallbackDelayMs
+      ? deps.maxFallbackMs
+      : Math.max(fallbackDelayMs * 4, fallbackDelayMs >= 1_000 ? 180_000 : 200);
 
   const map = pendingWakeupsMap();
   // Replace any un-fired wakeup for the same child session with the latest submission
@@ -327,11 +376,16 @@ export function scheduleParentWakeup(
   let settled = false;
   let unsub: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cleanup = () => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
+    }
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
     }
     if (unsub) {
       unsub();
@@ -368,6 +422,35 @@ export function scheduleParentWakeup(
     })();
   };
 
+  const armIdleFallbackTimer = () => {
+    if (settled) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (settled) return;
+      if (hasPendingDialog(payload.childSessionId)) {
+        // Child is awaiting a human `ask_user` decision card; do not prematurely wake parent.
+        armIdleFallbackTimer();
+        return;
+      }
+      trigger();
+    }, fallbackDelayMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  };
+
+  const armMaxFallbackTimer = () => {
+    if (settled) return;
+    if (maxTimer) clearTimeout(maxTimer);
+    maxTimer = setTimeout(() => {
+      if (settled) return;
+      if (hasPendingDialog(payload.childSessionId)) {
+        armMaxFallbackTimer();
+        return;
+      }
+      trigger();
+    }, maxFallbackMs);
+    (maxTimer as unknown as { unref?: () => void }).unref?.();
+  };
+
   if (!isChildLive(payload.childSessionId)) {
     queueMicrotask(trigger);
     return { scheduled: true, delivery: "immediate" };
@@ -388,11 +471,16 @@ export function scheduleParentWakeup(
       } else {
         trigger();
       }
+      return;
+    }
+    if (ACTIVE_CHILD_STREAM_EVENTS.has(ev.type)) {
+      // Child is still streaming its wrap-up or second submit; slide the idle fallback window.
+      armIdleFallbackTimer();
     }
   });
 
-  timer = setTimeout(trigger, fallbackDelayMs);
-  (timer as unknown as { unref?: () => void }).unref?.();
+  armIdleFallbackTimer();
+  armMaxFallbackTimer();
 
   return { scheduled: true, delivery: "on_child_settle" };
 }
