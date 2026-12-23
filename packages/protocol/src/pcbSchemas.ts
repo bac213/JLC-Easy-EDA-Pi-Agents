@@ -5,6 +5,7 @@ export const PcbSignalClassSchema = z.enum([
   'clock',
   'diff_pair',
   'analog_sensitive',
+  'rf',
   'power_rail',
   'power_gnd',
   'high_speed',
@@ -43,12 +44,33 @@ export type PcbConstraintSource = z.infer<typeof PcbConstraintSourceSchema>;
 // Stage 1: .eda-agent/pcb-brief.yaml (Handoff & Net-Intent Single Source of Truth)
 // ---------------------------------------------------------------------------
 
+export const PcbModuleArchetypeSchema = z.enum([
+  'ic_star',
+  'passive_array',
+  'power_loop',
+  'hybrid_bank',
+]);
+export type PcbModuleArchetype = z.infer<typeof PcbModuleArchetypeSchema>;
+
+export const PcbModuleGuidelineSchema = z.union([
+  z.string().min(1),
+  z.object({
+    lesson_id: z.string().min(1).optional(),
+    rule: z.string().min(1),
+  }),
+]);
+export type PcbModuleGuideline = z.infer<typeof PcbModuleGuidelineSchema>;
+
 export const PcbBriefModuleSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   role: z.string().default(''),
+  archetype: PcbModuleArchetypeSchema.optional(),
   anchor_refs: z.array(z.string().min(1)).default([]),
+  refs: z.array(z.string().min(1)).default([]),
+  dnp_refs: z.array(z.string().min(1)).default([]),
   power_domains: z.array(z.string()).default([]),
+  layout_guidelines: z.array(PcbModuleGuidelineSchema).default([]),
   isolation_note: z.string().optional(),
   summary: z.string().optional(),
 });
@@ -115,6 +137,7 @@ export const PcbBriefSchema = z.object({
   decoupling_and_peripherals: z.array(PcbBriefPeripheralSchema).default([]),
   pin_functions: z.array(PcbPinFunctionSchema).default([]),
   uncertain_items: z.array(PcbUncertainItemSchema).default([]),
+  dnp_refs: z.array(z.string().min(1)).default([]),
   notes: z.string().optional(),
 });
 export type PcbBrief = z.infer<typeof PcbBriefSchema>;
@@ -251,10 +274,10 @@ export const PcbConstraintsSchema = z.object({
       z.object({
         ref: z.string().min(1),
         edges_mm: z.tuple([
-          z.number().min(0).max(10),
-          z.number().min(0).max(10),
-          z.number().min(0).max(10),
-          z.number().min(0).max(10),
+          z.number().min(0).max(100),
+          z.number().min(0).max(100),
+          z.number().min(0).max(100),
+          z.number().min(0).max(100),
         ]),
         source: PcbConstraintSourceSchema.default('human'),
         reason: z.string().optional(),
@@ -294,8 +317,24 @@ export const PcbConstraintsSchema = z.object({
       }),
     )
     .default([]),
+  net_rules: z
+    .array(
+      z.object({
+        net: z.string().min(1),
+        width_mm: z.number().min(0.08).max(10),
+        clearance_mm: z.number().min(0.08).max(5).optional(),
+        impedance_ohm: z.number().positive().max(500).optional(),
+        diff_gap_mm: z.number().min(0.08).max(5).optional(),
+        via_diameter_mm: z.number().min(0.25).max(4).optional(),
+        via_hole_mm: z.number().min(0.1).max(3).optional(),
+        source: z.enum(['human', 'agent', 'brief']).default('agent'),
+        reason: z.string().optional(),
+      }),
+    )
+    .default([]),
 });
 export type PcbConstraints = z.infer<typeof PcbConstraintsSchema>;
+export type PcbNetRule = PcbConstraints['net_rules'][number];
 
 // ---------------------------------------------------------------------------
 // YAML Serialization & Markdown Rendering Helpers
@@ -355,10 +394,20 @@ export function renderPcbBriefMarkdown(brief: PcbBrief): string {
   if (brief.modules.length === 0) {
     lines.push('_暂未划分模块。_', '');
   } else {
-    lines.push('| 模块 ID | 名称 | 核心主件 | 供电域 | 隔离 / 备注 |', '| --- | --- | --- | --- | --- |');
+    lines.push('| 模块 ID | 名称 | 子类型 | 核心主件 | 全量归属位号 / DNP | 供电域 | 隔离 / 约束 |', '| --- | --- | --- | --- | --- | --- | --- |');
     for (const m of brief.modules) {
+      const refSummary = [
+        m.refs.length > 0 ? m.refs.join(', ') : '',
+        m.dnp_refs.length > 0 ? `DNP: ${m.dnp_refs.join(', ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('；') || '—';
+      const guideSummary = m.layout_guidelines
+        .map((g) => (typeof g === 'string' ? g : `${g.lesson_id ? `[${g.lesson_id}] ` : ''}${g.rule}`))
+        .join('；');
+      const noteCol = [m.isolation_note, m.summary, guideSummary].filter(Boolean).join('；') || '—';
       lines.push(
-        `| \`${m.id}\` | ${m.name} | ${m.anchor_refs.join(', ') || '—'} | ${m.power_domains.join(', ') || '—'} | ${m.isolation_note || m.summary || '—'} |`,
+        `| \`${m.id}\` | ${m.name} | ${m.archetype ? `\`${m.archetype}\`` : '—'} | ${m.anchor_refs.join(', ') || '—'} | ${refSummary} | ${m.power_domains.join(', ') || '—'} | ${noteCol} |`,
       );
     }
     lines.push('');
