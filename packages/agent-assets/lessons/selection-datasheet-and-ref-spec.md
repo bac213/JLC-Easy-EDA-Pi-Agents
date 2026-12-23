@@ -19,7 +19,7 @@ net_patterns: []
 > 适用场景：选型子会话执行器件检索、结构化参数过滤、选型雷达比对、PDF 手册精读与知识沉淀时查阅。
 
 ## 1. 四步查库顺序（从复用与硬指标到现货核验）
-1. **复用已验证资产**：经典功能电路先查 `search_subcircuits`（命中可用 `instantiate_subcircuit` 自动分配不冲突百位段并实时核验库存与缺货替身）；常用私藏验证料先查 `search_parts_memory(query, package?, basic_only?, verified_only?)`。
+1. **复用已验证资产**：经典功能电路先查 `search_subcircuits`（命中可用 `instantiate_subcircuit` 按已有模块自动连续顺延分配不冲突短位号并实时核验库存与缺货替身）；当记忆库已开启且 `search_parts_memory` 在当前可用工具中时，再查 `search_parts_memory(query, package?, basic_only?, verified_only?)`（未开启时直接跳过）。
 2. **硬性电气指标走强品类 SQL**：涉及压差、噪声、PSRR、静态电流、容值/耐压、输入输出比值（如 `8/2`）等硬约束时，优先调 `query_parts_catalog(catalog, filters, package?, basic_only?, sort_by?)`（严格按 `catalog_code` 隔离，关注返回的 `unknown_counts`）。
 3. **在线核验现货 + 读懂 `related_radar`**：
    - `search_parts` 关键词保持简短精准（2~3 词），单轮并行控制在 2~4 次以内；
@@ -40,5 +40,5 @@ net_patterns: []
 - `design.md` 必须列出：选型对比表、手册页码摘录（如 `p.4 Pinout`、`p.11 Typical Application`）、外围计算与注意事项；严禁凭记忆编造引脚号或参数。
 - **知识反哺**：
   - 手册核验出官网缺失的关键指标（如噪声/压差/使能阈值）或单料暗坑 → 调 `record_datasheet_fact(lcsc_id, param_name, value_text, page_ref, quote, caveat?)` 留档；
-  - 提炼出跨器件通用禁忌或工程规范 → 调 `record_design_lesson` 沉淀为 Markdown 卡片。
+  - 跨器件通用禁忌或工程规范写入 `design.md`，交由 S4 终审或主会话验收后统一沉淀经验卡（选型阶段不直接写通用经验库）。
 - 详细 YAML 格式、位号与分步 `submit_artifact` 规则见规范卡 `yaml-contracts`。

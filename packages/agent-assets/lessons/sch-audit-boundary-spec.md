@@ -29,13 +29,13 @@ net_patterns: []
 ## 3. 动刀边界与直接放行清单（抓大放小，严禁显微镜强迫症）
 - **直接放行（不要动线）**：
   - 0 DRC、0 蓝图硬伤、整页可读（原理图只为易懂易读，不按 PCB 紧贴思维挑刺）；
-  - 顶脚水平 GND 向开阔上方零交叉逃逸（如 Type-C/IC 顶脚）；
+  - 顶部边缘地脚（如 Type-C/IC/排针顶脚）或干线上方竖放器件的朝上 `180°` GND 零交叉逃逸；
   - 蓝图对账以**引脚拓扑连通等价**为准，同页物理直连的局部内部节点保留自动网名（`$1Nxx`）完全合格，严禁判 P1 逼补贴网络标号；
   - 旗标文字轻微挨近蓝色虚线模块外框时，优先仅跑 `eda_sch_tidy(operations=["sync_frames"])` 扩框或记 P2，**严禁为此挪动已连好的电源/地旗标**（极易改出浮空 DRC）。
 - **当场批量修净**：
-  - 器件出框/压标题栏、器件本体重叠、导线横穿器件本体（`wire_intrusion_issues`）、短路/断网、明显麻花绕线、悬空 `NET` 网络标号天线（跨区普通信号应改用 `ports` 网络端口）、严重文字叠压看不清、0 脚孤立废线。
+  - 器件出框/压标题栏、器件本体重叠、导线横穿器件本体（`wire_intrusion_issues`）、短路/断网、明显麻花绕线、裸脚尖零引出直折穿字、朝下倒置电源旗标（VCC/VDD）、网络标签压盖器件/引脚数字或竖线穿端口文字、悬空 `NET` 网络标号天线（跨区普通信号应改用 `ports` 网络端口）、严重文字叠压看不清、0 脚孤立废线。
   - 优先合并批量调 `eda_sch_tidy` 或 `eda_sch_edit` + `eda_sch_connect` 一次修完；**绝对红线：严禁增删 BOM 器件、严禁换料或改变电路拓扑**；改动后必复跑 1 次 `eda_sch_audit(compare_blueprints=true, run_drc=true)` 确保 0 差异、0 DRC。
-- **真溢页才打断用户**：仅当 `eda_sch_tidy(dry_run=true)` 实测 `sheet_overflow: true` 时，才 `ask_user` 请用户在「放大图幅」或「拆页」间拍板。
+- **溢页优先扩图、真需拆页才打断用户**：若 `eda_sch_tidy(dry_run=true)` 实测 `sheet_overflow: true` 且当前图幅小于 A2（如 A4/A3），优先直接调用 `eda_sch_edit(action="update_page", page_properties={ page_size: suggested_sheet_size, show_title_block: false })` 扩大图幅并关闭明细表后重试整修；仅在扩图仍溢页或确需把独立模块拆分至新页时，才 `ask_user` 请用户拍板。
 
 ## 4. 硬件工程复核与 4 节审计报告
 - 核对电源域、关键保护（如 USB-C `CC1/CC2`、TVS 极性、防反接/保护板）、LDO/DC-DC 滤波回路、跨页端口配对（拼写一致）；准确识别并尊重 `dnp: true` / `[DNP]` 预留兼容件，不误报短路。

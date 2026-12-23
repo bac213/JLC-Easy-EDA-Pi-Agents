@@ -249,6 +249,8 @@ export function slimInspectSelectionResult(
     return false;
   });
 
+  const microSummaryObj = asObj(meta.micro_summary);
+  const microJudgeObj = asObj(meta.micro_judge);
   const hasLossyReduction =
     anchorPins.length > 24 ||
     pinPrecisionLoss ||
@@ -259,7 +261,9 @@ export function slimInspectSelectionResult(
     asArr(meta.brief_evidence).length > 10 ||
     asArr(gnnObj?.roles).length > 32 ||
     asArr(gnnObj?.shared_rail_suggestions).length > 10 ||
-    asArr(gnnObj?.top_templates).length > 3;
+    asArr(gnnObj?.top_templates).length > 3 ||
+    Boolean(microSummaryObj) ||
+    asArr(microJudgeObj?.alerts).length > 4;
 
   let receipt: OffloadReceipt | null = null;
   if ((compactOriginalBytes > threshold || hasLossyReduction) && opts.cwd) {
@@ -283,6 +287,14 @@ export function slimInspectSelectionResult(
   const passthroughKeys = [
     "ok",
     "reused_live_ticket",
+    "layout_mode",
+    "switched_candidate",
+    "work_order_mode",
+    "module_id",
+    "dispatch_epoch",
+    "work_order_engine",
+    "virtual_anchor_move",
+    "module_anchors",
     "session",
     "session_title",
     "ticket",
@@ -303,6 +315,53 @@ export function slimInspectSelectionResult(
     if (meta[k] !== undefined && meta[k] !== null) {
       out[k] = meta[k];
     }
+  }
+
+  // Compact Micro + Micro-Judge neural showdown summary
+  const microObj = asObj(meta.micro_summary);
+  if (microObj) {
+    const cands = asArr(microObj.candidates).map((c) => {
+      const co = asObj(c);
+      if (!co) return String(c ?? "");
+      const scoreTxt = co.critic_score !== null && co.critic_score !== undefined ? `judge=${numFmt(co.critic_score)}` : "";
+      const routeTxt = co.routed ? `cu=${String(co.routed)}` : "";
+      const viaTxt = co.vias !== undefined ? `via=${String(co.vias)}` : "";
+      const wireTxt = co.wire_mm !== undefined ? `wl=${numFmt(co.wire_mm)}mm` : "";
+      return [String(co.label ?? "?"), scoreTxt, routeTxt, viaTxt, wireTxt].filter(Boolean).join("|");
+    });
+    out.micro_summary = {
+      tier: microObj.tier,
+      flow_model_id: microObj.flow_model_id,
+      judge_model_id: microObj.judge_model_id,
+      k: `${String(microObj.k_legalized ?? 0)}/${String(microObj.k_sampled ?? 0)}`,
+      winner_label: microObj.winner_label,
+      winner_source: microObj.winner_source,
+      neural_beat_relaxed: microObj.neural_beat_relaxed,
+      ...(microObj.nms_triggered ? { nms_pair_distance_mm: microObj.nms_pair_distance_mm } : {}),
+      ...(microObj.fallback_reason ? { fallback_reason: microObj.fallback_reason } : {}),
+      ...(cands.length > 0 ? { candidates_compact: cands } : {}),
+    };
+  }
+
+  // Compact Micro-Judge report (keep status/scores + top 4 concise alerts so payload stays well under 5 KB)
+  if (microJudgeObj) {
+    const rawAlerts = asArr(microJudgeObj.alerts);
+    const alertsCompact = rawAlerts.slice(0, 4).map((a) => {
+      const ao = asObj(a);
+      if (!ao) return String(a ?? "");
+      return `${String(ao.ref ?? "?")}:${String(ao.defect ?? "?")}(${numFmt(ao.prob)},${String(ao.severity ?? "warn")})@${String(ao.target_pin ?? "")} ${String(ao.hint ?? "").slice(0, 48)}`.trim();
+    });
+    out.micro_judge = {
+      status: microJudgeObj.status,
+      judge_model_id: microJudgeObj.judge_model_id,
+      layout_score: microJudgeObj.layout_score,
+      pref_score: microJudgeObj.pref_score,
+      pred_routed_ratio: microJudgeObj.pred_routed_ratio,
+      pred_vias: microJudgeObj.pred_vias,
+      ...(alertsCompact.length > 0 ? { alerts_compact: alertsCompact } : {}),
+      ...(rawAlerts.length > 4 ? { alerts_omitted: rawAlerts.length - 4 } : {}),
+      latency_ms: microJudgeObj.latency_ms,
+    };
   }
 
   // Keep non-empty optional lists

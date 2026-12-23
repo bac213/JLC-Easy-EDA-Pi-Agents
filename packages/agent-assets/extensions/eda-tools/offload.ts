@@ -2,7 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export const DEFAULT_OFFLOAD_THRESHOLD_BYTES = 8192;
+/**
+ * Track B (generic write-time offload) default threshold.
+ * 16384 keeps single-page fetches (web_search / PDF page reads, capped at 3500 chars ≈ 4–11KB)
+ * inline so the agent does not pay an extra read() round for content it is about to read anyway,
+ * while multi-page dumps (>= 16KB) still offload for on-demand section reads.
+ * Track A per-tool thresholds (4096 / 5120 / 6144 / 8192 in schSlim & interactiveSlim) are unaffected.
+ */
+export const DEFAULT_OFFLOAD_THRESHOLD_BYTES = 16384;
 
 const PROCESS_INSTANCE_ID = crypto.randomBytes(3).toString("hex");
 
@@ -825,30 +832,102 @@ export function buildOffloadedJsonSummary(
 
     case "subsession": {
       const data = asObj(parsed.data);
-      const children = asArr(data?.children ?? data?.sessions ?? parsed.children);
+      const children = asArr(
+        parsed.subsessions ?? data?.subsessions ?? data?.children ?? data?.sessions ?? parsed.children,
+      );
+      const planTasks = asArr(parsed.plan_tasks ?? data?.plan_tasks);
+      const concurrency = parsed.concurrency ?? data?.concurrency;
+      const noteText = parsed.note ?? data?.note ?? parsed.summary ?? data?.summary;
+      const hintText = parsed.hint ?? data?.hint;
       return {
         ...base,
         action: parsed.action ?? data?.action,
         task_id: parsed.task_id ?? data?.task_id,
         session_id: parsed.session_id ?? data?.session_id,
+        role: parsed.role ?? data?.role,
+        ...(parsed.handed_off !== undefined ? { handed_off: parsed.handed_off } : {}),
+        ...(parsed.reused_existing !== undefined ? { reused_existing: parsed.reused_existing } : {}),
         status: parsed.status ?? data?.status,
-        summary: truncateStr(parsed.summary ?? data?.summary ?? "", 400) || undefined,
+        ...(concurrency ? { concurrency } : {}),
+        ...(noteText ? { note: truncateStr(noteText, 400) } : {}),
+        ...(hintText ? { hint: truncateStr(hintText, 300) } : {}),
+        ...(planTasks.length > 0
+          ? {
+              plan_tasks_count: planTasks.length,
+              plan_tasks: planTasks.slice(0, 16),
+            }
+          : {}),
         ...(children.length > 0
           ? {
               children_count: children.length,
-              children_summary: children.slice(0, 12).map((c) => {
+              subsessions: children.slice(0, 16).map((c) => {
                 const o = asObj(c);
                 if (!o) return truncateStr(c, 80);
                 return {
                   id: o.id ?? o.session_id,
+                  name: o.name,
                   role: o.role ?? o.agent_role,
                   task_id: o.task_id,
-                  status: o.status,
+                  module_id: o.module_id,
+                  dispatch_epoch: o.dispatch_epoch,
+                  process_state: o.process_state ?? o.status,
+                  plan_status: o.plan_status,
+                  waiting_for_user_dialog: o.waiting_for_user_dialog,
                   target_page: o.target_page,
                 };
               }),
             }
           : {}),
+      };
+    }
+
+    case "eda_pcb_overview": {
+      const ab = asObj(parsed.active_board);
+      return {
+        ...base,
+        connected: parsed.connected,
+        pcb_sessions_count: asArr(parsed.pcb_sessions).length,
+        ...(parsed.workbench_url ? { workbench_url: parsed.workbench_url } : {}),
+        ...(parsed.notice ? { notice: parsed.notice } : {}),
+        ...(ab
+          ? {
+              active_board: {
+                session: ab.session,
+                title: ab.title,
+                pcb_id: ab.pcb_id,
+                pcb_uuid: ab.pcb_uuid,
+                project_uuid: ab.project_uuid,
+                has_board_outline: ab.has_board_outline,
+                outline_status: ab.outline_status,
+                board_outline_kind: ab.board_outline_kind,
+                board_mm: ab.board_mm,
+                part_count: ab.part_count,
+                active_part_count: ab.active_part_count,
+                dnp_part_count: ab.dnp_part_count,
+                total_footprint_area_mm2: ab.total_footprint_area_mm2,
+                max_part_span_mm: ab.max_part_span_mm,
+                recommended_board_sizes_mm: ab.recommended_board_sizes_mm,
+                selected_count: asArr(ab.selected_refs).length,
+                selected_refs: asArr(ab.selected_refs).slice(0, 16),
+              },
+            }
+          : {}),
+      };
+    }
+
+    case "eda_pcb_set_board_outline": {
+      return {
+        ...base,
+        shape: parsed.shape,
+        boardOutlineKind: parsed.boardOutlineKind,
+        cornerMm: parsed.cornerMm,
+        replacedCount: parsed.replacedCount,
+        board_mm: parsed.board_mm,
+        polygonVertices: parsed.polygonVertices,
+        voidObstaclesCount: parsed.voidObstaclesCount,
+        partCount: parsed.partCount,
+        ...(parsed.code ? { code: parsed.code } : {}),
+        ...(parsed.existingCount !== undefined ? { existingCount: parsed.existingCount } : {}),
       };
     }
 
@@ -883,7 +962,9 @@ export function buildOffloadedJsonSummary(
           const o = asObj(c)!;
           return {
             ref: o.ref,
-            net: o.net,
+            power_net: o.power_net ?? o.net,
+            ...(o.return_net ? { return_net: o.return_net } : {}),
+            ...(Array.isArray(o.shared_ics_on_rail) ? { shared_ics_on_rail: o.shared_ics_on_rail.slice(0, 6) } : {}),
             needs_ownership_confirm: true,
             ...(o.gnn_role !== undefined ? { gnn_role: o.gnn_role } : {}),
             ...(Array.isArray(o.gnn_top_owners) ? { gnn_top_owners: o.gnn_top_owners.slice(0, 2) } : {}),
@@ -893,16 +974,19 @@ export function buildOffloadedJsonSummary(
       return {
         ...base,
         detected_source: parsed.detected_source,
-        workbench_url: parsed.workbench_url,
-        summary: parsed.summary,
-        ...(parsed.gnn_schematic_used !== undefined ? { gnn_schematic_used: parsed.gnn_schematic_used } : {}),
+        ...(parsed.has_existing_brief !== undefined ? { has_existing_brief: parsed.has_existing_brief } : {}),
+        ...(parsed.pcb_note ? { pcb_note: parsed.pcb_note } : {}),
+        ...(parsed.diff_vs_contract ? { diff_vs_contract: parsed.diff_vs_contract } : {}),
+        ...(parsed.summary ? { summary: parsed.summary } : {}),
         pcb: pcb
           ? {
               total_parts: pcb.total_parts,
               total_nets: pcb.total_nets,
-              ...(pcb.gnn_schematic_used !== undefined ? { gnn_schematic_used: pcb.gnn_schematic_used } : {}),
               decoupling_candidates_count: caps.length,
               decoupling_candidates: uncertainCaps,
+              ...(Array.isArray(pcb.missing_decoupling_ics)
+                ? { missing_decoupling_ics: pcb.missing_decoupling_ics.slice(0, 12) }
+                : {}),
             }
           : undefined,
       };
@@ -937,15 +1021,110 @@ export function buildOffloadedJsonSummary(
       };
     }
 
+    case "eda_pcb_floorplan_draft": {
+      const workOrders = asArr(parsed.workOrders);
+      const macroAdvice = asObj(parsed.macroAdvice);
+      const partitionReport = asObj(parsed.partitionReport);
+      const briefReconcile = asObj(parsed.briefReconcile);
+      const floorplanQuality = asObj(parsed.floorplanQuality);
+      const budgets = asArr(partitionReport?.moduleBudgets);
+      const budgetByMod = new Map<string, Record<string, unknown>>();
+      for (const b of budgets) {
+        const bo = asObj(b);
+        if (bo && typeof bo.moduleId === "string") budgetByMod.set(bo.moduleId, bo);
+      }
+      const suggestedFp = asObj(parsed.suggestedFloorplan);
+      const fpAnchors = asArr(suggestedFp?.anchors);
+      const modulesCompact = workOrders.slice(0, 12).map((wo) => {
+        const w = asObj(wo) ?? {};
+        const modId = String(w.moduleId ?? "");
+        const rb = asObj(w.regionBox);
+        const bud = budgetByMod.get(modId);
+        const modAnchors = fpAnchors
+          .map((a) => asObj(a))
+          .filter((a) => a && a.module_id === modId)
+          .slice(0, 4)
+          .map((a) => `${String(a!.ref)}@(${a!.x_mm},${a!.y_mm},${a!.rotation_deg ?? 0}°)`);
+        return {
+          moduleId: modId,
+          name: w.name,
+          archetype: w.archetype,
+          refsCount: asArr(w.refs).length,
+          dnpCount: asArr(w.dnpRefs).length,
+          regionBox: rb,
+          ...(bud ? { utilizationRatio: bud.utilizationRatio, fitsAreaBudget: bud.fitsAreaBudget } : {}),
+          ...(modAnchors.length > 0 ? { topAnchors: modAnchors } : {}),
+        };
+      });
+      const issuesRaw = asArr(parsed.feasibilityIssues);
+      const partIssues = asArr(partitionReport?.issues);
+      return {
+        ...base,
+        usedMacroNeural: parsed.usedMacroNeural,
+        usedSchematicPriors: parsed.usedSchematicPriors,
+        advisorStatus: parsed.advisorStatus,
+        ...(parsed.advisorReason ? { advisorReason: parsed.advisorReason } : {}),
+        feasible: parsed.feasible,
+        lockable: parsed.lockable,
+        baselineStatus: parsed.baselineStatus,
+        ...(parsed.locked !== undefined ? { locked: parsed.locked } : {}),
+        ...(parsed.verifiedWorkOrdersHash ? { verifiedWorkOrdersHash: parsed.verifiedWorkOrdersHash } : {}),
+        ...(parsed.partitionKey ? { partitionKey: parsed.partitionKey } : {}),
+        ...(parsed.savedFloorplan ? { savedFloorplan: parsed.savedFloorplan } : {}),
+        ...(macroAdvice?.metrics ? { metrics: macroAdvice.metrics } : {}),
+        ...(floorplanQuality
+          ? {
+              floorplanQuality: {
+                valid: floorplanQuality.valid,
+                proposed_macro_crossings: floorplanQuality.proposed_macro_crossings,
+                weighted_manhattan_mm: floorplanQuality.weighted_manhattan_mm,
+                issues_count: asArr(floorplanQuality.issues).length,
+                ...(asArr(floorplanQuality.issues).length > 0
+                  ? { issues: asArr(floorplanQuality.issues).slice(0, 6) }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(parsed.saveFloorplanError ? { saveFloorplanError: parsed.saveFloorplanError } : {}),
+        ...(parsed.asciiMap ? { asciiMap: parsed.asciiMap } : {}),
+        modules: modulesCompact,
+        ...(workOrders.length > modulesCompact.length ? { modules_omitted: workOrders.length - modulesCompact.length } : {}),
+        ...(issuesRaw.length > 0 ? { feasibilityIssues: issuesRaw.slice(0, 8) } : {}),
+        ...(partIssues.length > 0 ? { partitionIssues: partIssues.slice(0, 6) } : {}),
+        ...(briefReconcile
+          ? {
+              briefReconcileSummary: {
+                readyForFloorplan: briefReconcile.readyForFloorplan,
+                status: briefReconcile.status,
+                blockerCount: briefReconcile.blockerCount,
+                warningCount: briefReconcile.warningCount,
+              },
+            }
+          : {}),
+        ...(Array.isArray(parsed.warnings) && parsed.warnings.length > 0 ? { warnings: parsed.warnings.slice(0, 6) } : {}),
+        tip:
+          parsed.lockable === true
+            ? "草案可锁单！确认与用户讨论满意后，推荐直接调用 eda_pcb_floorplan_draft({ save_floorplan: true, lock: true, ...同参数 }) 一次完成落盘与锁单（或依次调 eda_pcb_save_floorplan({ use_latest_draft: true }) + eda_pcb_gate({ action:'lock_floorplan', use_latest_draft: true })）；如需调整某接口/模块方位，传 edgePreferences（如 { J1:'W', J2:'S' }）重跑草案。"
+            : "若需调整方位可传 edgePreferences 重跑；详细 workOrders 与 suggestedFloorplan 已写入 _offloaded 文件。",
+      };
+    }
+
     case "eda_pcb_floorplan_preview":
     case "eda_pcb_save_floorplan":
     case "eda_pcb_trunk_route_preview": {
-      const issuesRaw = asArr(parsed.issues);
+      const issuesRaw = asArr(parsed.issues ?? parsed.warnings);
       const partitioned = partitionSeverityIssues(issuesRaw, 5, 20);
       return {
         ...base,
         summary: parsed.summary,
         workbench_url: parsed.workbench_url,
+        ...(parsed.yaml_path ? { yaml_path: parsed.yaml_path } : {}),
+        ...(parsed.md_path ? { md_path: parsed.md_path } : {}),
+        ...(parsed.summary_path ? { summary_path: parsed.summary_path } : {}),
+        ...(Array.isArray(parsed.missing_modules) && parsed.missing_modules.length > 0
+          ? { missing_modules: parsed.missing_modules }
+          : {}),
+        ...(parsed.power_tree_count !== undefined ? { power_tree_count: parsed.power_tree_count } : {}),
         zone_count: parsed.zone_count,
         anchor_count: parsed.anchor_count,
         baseline_macro_crossings: parsed.baseline_macro_crossings,

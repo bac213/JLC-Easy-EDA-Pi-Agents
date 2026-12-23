@@ -2,7 +2,7 @@
 lesson_id: guideline-hw-inrush-current-and-power-sequencing
 kind: guideline
 title: "上电浪涌电流、压摆率与电源时序联合校核"
-stages: ["planning","selection","validate","audit"]
+stages: ["orchestrator","selection","validate","audit"]
 severity: caution
 trust_level: verified
 pinned: true

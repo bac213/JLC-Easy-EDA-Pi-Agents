@@ -885,7 +885,16 @@ export function slimDrcCheckResult(
     ...(result.summary !== undefined ? { summary: result.summary } : {}),
     error_count: isNonNegativeInt(result.error_count) ? result.error_count : errors.length,
     warning_count: isNonNegativeInt(result.warning_count) ? result.warning_count : warnings.length,
+    ...(typeof result.target_page === "string" ? { target_page: result.target_page } : {}),
+    ...(typeof result.target_page_passed === "boolean" ? { target_page_passed: result.target_page_passed } : {}),
+    ...(isNonNegativeInt(result.target_page_error_count) ? { target_page_error_count: result.target_page_error_count } : {}),
+    ...(isNonNegativeInt(result.target_page_warning_count) ? { target_page_warning_count: result.target_page_warning_count } : {}),
+    ...(isNonNegativeInt(result.other_pages_error_count) ? { other_pages_error_count: result.other_pages_error_count } : {}),
   };
+  const targetErrors = asArr(result.target_page_errors);
+  if (targetErrors.length > 0) {
+    out.target_page_errors = targetErrors.map((e) => formatCompactDrcGroup(e, true, null).text);
+  }
   if (errors.length > 0) {
     out.errors = errors.map((e) => formatCompactDrcGroup(e, true, null).text);
   }
@@ -1122,6 +1131,7 @@ export function slimSchAuditResult(
     ...(result.scope !== undefined ? { scope: result.scope } : {}),
     ...(result.pages_audited !== undefined ? { pages_audited: result.pages_audited } : {}),
     ...(result.summary !== undefined ? { summary: result.summary } : {}),
+    ...(result.draft_judge !== undefined ? { draft_judge: result.draft_judge } : {}),
     ...(slimPages.length > 0 ? { pages: slimPages } : {}),
     ...(slimElec && Object.keys(slimElec).length > 0 ? { electrical: slimElec } : {}),
   };
@@ -1194,6 +1204,16 @@ export function slimSchPlaceResult(
       page: result.page,
       ...(result.canvas !== undefined ? { canvas: result.canvas } : {}),
       ...(result.suggested_start !== undefined ? { suggested_start: result.suggested_start } : {}),
+      ...(result.canvas_occupancy !== undefined ? { canvas_occupancy: result.canvas_occupancy } : {}),
+      // Prefer the structured Agent-ready `draft_plan` inline (omitting raw float `draft_prior` bloat;
+      // full raw prior remains in `details` / offloaded `.yaml`). Fall back to `draft_prior` if `draft_plan` absent.
+      ...(result.draft_plan !== undefined
+        ? { draft_plan: result.draft_plan }
+        : result.draft_prior !== undefined
+          ? { draft_prior: result.draft_prior }
+          : {}),
+      ...(result.draft_prior_warning !== undefined ? { draft_prior_warning: result.draft_prior_warning } : {}),
+      ...(Array.isArray(result.errors) && result.errors.length > 0 ? { errors: result.errors } : {}),
       symbols_total: rawSyms.length,
     };
 
@@ -1212,11 +1232,13 @@ export function slimSchPlaceResult(
     return out;
   }
 
-  // Actual placement: keep live `placed`, `canvas_occupancy`, `layout_warnings` 100% intact
+  // Actual placement: keep live `placed`, `adopted_draft_slots`, `canvas_occupancy`, `layout_warnings` 100% intact
   const alreadySeenPlace = state.seenActualPlaceTipPages.has(pageKey);
   addBoundedSet(state.seenActualPlaceTipPages, pageKey);
-  if (!alreadySeenPlace) return result;
   const out = { ...result };
-  delete out.tip;
+  if (alreadySeenPlace) delete out.tip;
+  if (out.adopted_draft_slots !== undefined && out.draft_prior !== undefined) {
+    delete out.draft_prior;
+  }
   return out;
 }

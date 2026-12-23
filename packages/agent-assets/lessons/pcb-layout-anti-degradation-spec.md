@@ -1,7 +1,7 @@
 ---
 lesson_id: pcb-layout-anti-degradation-spec
 kind: guideline
-title: "PCB 局部布局信号权重与反脚本降质审查规范（Stage 3）"
+title: "PCB 局部布局信号权重与反脚本降质审查规范（P2）"
 stages: ["pcb"]
 severity: caution
 trust_level: verified
@@ -14,7 +14,7 @@ catalog_codes: []
 net_patterns: []
 ---
 
-# PCB 局部布局信号权重与反脚本降质审查规范（Stage 3）
+# PCB 局部布局信号权重与反脚本降质审查规范（P2）
 
 ## 1. 核心原则：Layout 不是把网络连上那么简单
 自动布局/布线脚本通常只优化几何代理分数（最小引脚距离和、最少当前飞线交叉），**不理解电气权重与可制造性**。在审查脚本候选或自己构造 `eda_pcb_trial_edit` 方案时，必须按以下优先级排序，绝不允许为了缩短 0.2~0.5 mm 的低速脚距牺牲高权重信号：
@@ -35,5 +35,5 @@ net_patterns: []
 - **降质 ⑥**：细间距 IC 引脚贴边走线被相邻焊盘/器件遮挡判连不上（在三维矩阵标 `!`）→ **先用 `eda_pcb_voxel_map` 看各层空位，再用 `eda_pcb_voxel_plan` 先垂直外引出走廊、挪格或指定全层可打孔点 `v` 换层绕通**。
 - **降质 ⑦**：无充分证据猜测共享电源轨退耦电容属于哪颗 IC 或哪个多 VDD 引脚 → **回查 `.eda-agent/pcb-brief.yaml` 并请人确认**。
 
-## 3. Stage 3 → Stage 4 压缩交接规范
+## 3. P2 → P3 压缩交接规范
 局部块经人工在 `/pcb-layout` 审阅定型后，调用 `eda_pcb_export_module_digest` 导出精简 `.eda-agent/pcb-modules/<module_id>.yaml`（仅保留占区包络 + 外引出口坐标/方向/优先级 + 锁定备注），切勿把冗长微调历史直接扔给整板跨模组连线 Agent。

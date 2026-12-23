@@ -2,7 +2,7 @@
 lesson_id: yaml-contracts
 kind: guideline
 title: "双文件落盘契约规范（plan.yaml / circuit.yaml / design.md 与位号约束）"
-stages: ["orchestrator","selection","script","validate","audit"]
+stages: ["orchestrator","selection","script","validate","audit","pcb"]
 severity: caution
 trust_level: verified
 pinned: true
@@ -28,6 +28,7 @@ version: 1
 tasks:
   - id: T1-power
     title: "5V 转 3.3V 电源模块"
+    target_page: "P1_Power_USB"
     in_scope:
       - "USB Type-C 5V 输入保护与 ESD"
       - "5V 转 3.3V/500mA LDO 稳压及输入输出退耦"
@@ -58,25 +59,40 @@ ports:
   - name: GND
     dir: power
 components:
-  - ref: U101
+  - ref: U1
     part: "ME6211C33M5G-N"
     lcsc: "C82942"
     eda_device_uuid: "<从 search_parts 获取的真实 UUID>"
     pkg: "SOT-23-5"
     note: "3.3V 500mA LDO"
-  - ref: C101
-    value: "1uF 16V X5R"
+  - ref: C1
+    value: "1uF"
     lcsc: "C52923"
     pkg: "0402"
-    note: "输入退耦，紧邻 VIN"
+    note: "输入退耦（16V X5R），紧邻 VIN"
 nets:
-  VBUS_5V: ["U101.1", "U101.3", "C101.1"]
-  GND: ["U101.2", "C101.2"]
-  VDD_3V3: ["U101.5"]
+  VBUS_5V: ["U1.1", "U1.3", "C1.1"]
+  GND: ["U1.2", "C1.2"]
+  VDD_3V3: ["U1.5"]
 ```
 
-## 3. 位号与落盘规则
-- **位号轻度规范**：`ref` 用简洁英文缩写 + 数字（如 `U101`、`R101`、`C101`、`Q101`、`D101`、`FB1`、`SW1`、`TVS1`、`RFC1`），禁止下划线长变量名（如 `R_LED_R`、`C_VBUS1`），功能写进 `note`。多模块推荐按百位段分段编号（`100/200/300`）防止跨页撞号。
-- **引脚精确映射**：`components` 必带已核验 `lcsc` 与 `eda_device_uuid`；`nets` 必须精确到 `位号.引脚号`（如 `U101.1`）。
+## 3. 位号、标称值与落盘规则
+- **全局连续短位号（禁止百位段跳号）**：`ref` 用简洁英文缩写 + 连续短序号（如 `U1`、`R1`、`C1`、`Q1`、`D1`、`FB1`、`SW1`、`TP1`），禁止下划线长变量名（如 `R_LED_R`、`C_VBUS1`），也**不要使用 `100/200/300` 百位段跳号**（会拉宽阻容丝印并制造空洞）。多模块按已有模块各前缀最大号顺延接续（派发简报与 `instantiate_subcircuit` 会自动给出下一可用号，`submit_artifact` 会拦截跨模块撞号）；全板完工后还可在 S4 终审用 `eda_sch_tidy(operations=["reannotate"])` 按图面从左到右统一重排并原子回写 `circuit.yaml`。
+- **纯标称 `value`（严禁把全部参数堆进 `value`）**：被动件 `value` **只写纯净标称值**（如 `"100nF"`、`"10uF"`、`"5.1k"`、`"10k"`），严禁把耐压/材质/精度/温漂塞进 `value`（如 `"100nF 50V X7R"`、`"5.1k 1%"` 会造成原理图宽字叠字并触发立创 EDA `ATTRMATCHCODE` 警告）；耐压、介质、精度、封装与功能一律写进 `note`。
+- **端口方向枚举、落网硬门禁与引脚精确映射**：`ports[].dir` 规范取值为 `in` / `out` / `inout` / `power`（模拟/基准/无源端口写 `inout`）；**所有非电源信号 `ports` 必须在 `nets` 中有同名条目及真实落网引脚，否则 `submit_artifact` 硬拦截报错**（仅本页不消耗的过路/透传电源轨如 `VBUS_5V` 可在 `spec` 注明“透传/过路/不消耗”作为非阻断提示放行）；`components` 必带已核验 `lcsc` 与 `eda_device_uuid`；`nets` 必须精确到 `位号.引脚号`（如 `U1.1`）。
 - **分步落盘防超时**：内容较长时，分 2~3 次调用 `submit_artifact`——先传 `finalize: false` 配合 `write_mode: "replace" | "append"` 写入/追加单文件，写完后再以 `finalize: true` 触发电气校验与状态流转。已经成功暂存的模块在网络重试或检查点调用中可以省略本次 `circuit_yaml/design_md`，工具会保留已有文件。首次调用仍需至少提供一项内容。
 - **蓝图修订权属**：`script` 子会话无权覆写 `circuit.yaml` 或 `design.md` 正文（仅追加施工记录）。局部修订（如极性调整、实测引脚号同步）由 `orchestrator` 直接调用 `submit_artifact` 落盘后再派发脚本。
+
+## 4. PCB 交接与宏规划契约：`.eda-agent/pcb-brief.yaml` 与 `pcb-floorplan.yaml`
+
+- 调用 `eda_pcb_save_brief` / `eda_pcb_floorplan_preview` / `eda_pcb_save_floorplan` 时**优先直接传结构化 JSON 对象参数 `brief` / `floorplan`**（由服务端自动校验并序列化为合法 YAML，彻底避免手写长 YAML 缩进错位）；严禁编造 Schema 之外的顶层字段（额外说明统一写入顶层 `notes`）。
+- **`pcb-brief/v1` 精确字段骨架**：
+  - `schema_version`: `"pcb-brief/v1"`
+  - `source`: `"agent_contract" | "human_schematic" | "hybrid"`（**必须是枚举字符串，非对象**）
+  - `project_name`: 工程名（必填）；`pcb_id?`；`dnp_refs?: string[]`；`notes?`
+  - `modules`: `[{ id, name, role?, archetype?: "ic_star"|"passive_array"|"power_loop"|"hybrid_bank", anchor_refs: string[], refs: string[], dnp_refs?: string[], power_domains?: string[], layout_guidelines?: (string | { lesson_id?, rule })[], isolation_note?, summary? }]`
+  - `nets`: `[{ name, signal_class: "clock"|"diff_pair"|"analog_sensitive"|"rf"|"power_rail"|"power_gnd"|"high_speed"|"reset_ctrl"|"gpio"|"misc", priority: "critical"|"high"|"normal"|"low", module_ids?, source_pin?, sink_pins?, current_ma?, trace_width_mm?, clearance_mm?, diff_peer?, route_note? }]`
+  - `decoupling_and_peripherals`: `[{ ref, value?, role: "decoupling"|"series"|"pullup"|"pulldown"|"rc_filter"|"bias"|"feed"|"termination"|"other", target_ic, target_pin?, target_pin_name?, net(必填), return_net?, priority_near?, dnp?, verified, uncertain_reason? }]`
+  - `pin_functions`: `[{ ref, pin, name, net?, note? }]`
+  - `uncertain_items`: `[{ id, target(必填), question(必填), candidates?, resolved_answer?, verified }]`
+- **`pcb-floorplan/v1` 精确字段骨架**：`schema_version: "pcb-floorplan/v1"`、`board_outline_mm?: { width, height, min_x?, min_y?, max_x?, max_y? }`、`power_tree: [{ rail, from_ref, to_refs, max_current_ma?, note? }]`、`zones: [{ module_id, label, x_mm, y_mm, width_mm, height_mm, layer?: "top"|"bottom"|"both", keepout_note? }]`、`anchors: [{ ref, module_id, x_mm, y_mm, rotation_deg?, layer?: "top"|"bottom", fixed?, rationale? }]`、`inter_module_flows: [{ from_module, to_module, nets, signal_class?, preferred_corridor?, note? }]`、`notes?`。
