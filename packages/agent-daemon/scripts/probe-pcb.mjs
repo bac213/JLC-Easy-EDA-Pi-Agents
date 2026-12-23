@@ -7,7 +7,7 @@ import { componentDiff, referenceChain, snapshotCode, topologyCode, placementCod
 import { analyzeTopology } from './pcb-topology.mjs';
 
 const help = `M2c/M3a · 只读 PCB 画布探针（不切页、不改选区、不写工程）
-用法: pnpm probe:pcb [选项]
+用法: bun run probe:pcb [选项]
   --list           列出可用的可视会话 ID，不读取画布
   --session ID     指定会话；多个窗口时必填
   --net            单选带网络的直线/圆弧时读取同网线、弧、过孔

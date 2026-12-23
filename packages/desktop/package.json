@@ -1,5 +1,6 @@
 {
   "name": "@eda-pi/desktop",
+  "productName": "JLC EDA-Pi Agents",
   "version": "0.2.0-beta.1",
   "private": true,
   "description": "Desktop shell for JLC EDA-Pi Agents",
@@ -9,12 +10,16 @@
   "type": "commonjs",
   "main": "dist/main.js",
   "scripts": {
-    "dev": "pnpm run build && electron . --dev",
-    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/splash.html', 'dist/splash.html')\"",
+    "dev": "bun run build && electron . --dev",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs'); fs.copyFileSync('src/splash.html','dist/splash.html'); if (fs.existsSync('build/icon.png')) fs.copyFileSync('build/icon.png','dist/icon.png');\"",
     "start": "electron .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "pack:win": "pnpm run build && electron-builder --win",
-    "pack:linux": "pnpm run build && electron-builder --linux"
+    "pack:win": "bun run build && electron-builder --win nsis",
+    "pack:win:nsis": "bun run pack:win",
+    "pack:win:portable": "bun run build && electron-builder --win portable",
+    "pack:win:dir": "bun run build && electron-builder --win dir",
+    "pack:linux": "bun run build && electron-builder --linux deb",
+    "pack:linux:appimage": "bun run build && electron-builder --linux AppImage"
   },
   "devDependencies": {
     "@types/node": "22.10.0",

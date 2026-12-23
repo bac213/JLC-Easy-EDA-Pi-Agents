@@ -46,7 +46,7 @@ console.log(`[eda-pi] parts memory dir: ${memoryDir}`);
 const port = Number(process.env.PINION_PORT?.trim() || 49630);
 const host = process.env.PINION_HOST?.trim() || '127.0.0.1';
 const url = `http://127.0.0.1:${port}/`;
-const daemonPort = 49620;
+const daemonPort = Number(process.env.EDA_PORT?.trim() || 49620);
 
 function checkHttp(target) {
   return new Promise((resolve) => {
@@ -93,7 +93,7 @@ for (const [label, file] of [
 ]) {
   if (!fs.existsSync(file)) {
     console.error(`[eda-pi] missing ${label}: ${file}`);
-    console.error('[eda-pi] The release bundle looks incomplete — rebuild it with `pnpm run release`.');
+    console.error('[eda-pi] The release bundle looks incomplete — rebuild it with `bun run release`.');
     process.exit(1);
   }
 }
@@ -118,6 +118,9 @@ const env = {
   EDA_MEMORY_DIR: memoryDir,
   PI_CODING_AGENT_DIR: piHome,
   EDA_NEURAL_MODEL_DIR: process.env.EDA_NEURAL_MODEL_DIR?.trim() || path.join(piHome, 'models'),
+  ...(fs.existsSync(path.join(rootDir, 'rag-models'))
+    ? { EDA_RAG_MODELS_DIR: process.env.EDA_RAG_MODELS_DIR?.trim() || path.join(rootDir, 'rag-models') }
+    : {}),
   EDA_DISTILLED_RAG_PACK_PATH:
     process.env.EDA_DISTILLED_RAG_PACK_PATH?.trim() || path.join(piHome, 'subcircuits', 'distilled-rag-pack.json'),
   EDA_UI_URL: url,
@@ -126,8 +129,10 @@ const env = {
   PORT: String(port),
   HOSTNAME: host,
   DATABASE_URL: `file:${dbFile}`,
+  EDA_BUN_BINARY: bunPath,
   PI_BINARY: piCli,
-  PI_NODE_BINARY: process.execPath,
+  PI_RUNTIME_BINARY: bunPath,
+  PI_NODE_BINARY: bunPath,
   PI_DEFAULT_CWD: workspaces,
 };
 
@@ -148,10 +153,10 @@ process.on('exit', () => {
   for (const child of children) killTree(child.pid);
 });
 
-// 1. EasyEDA bridge daemon (skipped when one is already listening).
+// 1. EasyEDA bridge daemon on the bundled Bun runtime (skipped when already listening).
 if (!(await checkHttp(`http://127.0.0.1:${daemonPort}/health`))) {
-  console.log(`[eda-pi] Starting EasyEDA bridge daemon (127.0.0.1:${daemonPort})...`);
-  children.push(spawn(process.execPath, [daemonEntry], { cwd: rootDir, env, stdio: 'inherit' }));
+  console.log(`[eda-pi] Starting EasyEDA bridge daemon on Bun (127.0.0.1:${daemonPort})...`);
+  children.push(spawn(bunPath, [daemonEntry], { cwd: rootDir, env, stdio: 'inherit' }));
 }
 
 // 2. Pinion console on the bundled Bun runtime.

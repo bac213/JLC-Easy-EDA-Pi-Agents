@@ -59,7 +59,7 @@ export function showPcbLayout(onOpenMainUrl?: (targetUrl: string) => void) {
     return;
   }
   const window = new BrowserWindow({
-    title: 'Pinion · PCB 外围整理', ...centered(workArea, 1000, 690),
+    title: 'EDA Pi Agent · PCB 外围整理', ...centered(workArea, 1000, 690),
     minWidth: Math.min(workArea.width, 760), minHeight: Math.min(workArea.height, 500),
     show: false, autoHideMenuBar: true, alwaysOnTop: true, backgroundColor: '#0b0e14',
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },

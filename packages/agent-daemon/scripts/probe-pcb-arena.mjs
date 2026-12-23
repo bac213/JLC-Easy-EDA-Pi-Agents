@@ -98,6 +98,6 @@ async function run() {
 }
 
 if (process.argv.length !== 2) {
-  console.error('Usage: pnpm probe:arena (only a newly generated headless project is allowed)');
+  console.error('Usage: bun run probe:arena (only a newly generated headless project is allowed)');
   process.exitCode = 1;
 } else run().catch(error => { console.error(error.stderr || error.message); process.exitCode = 1; });

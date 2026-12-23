@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from '../dist/tools/sqliteCompat.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { register } from 'tsx/esm/api';
@@ -1859,8 +1859,9 @@ test('V2-P2-04: parseTuneBusResponseFrame preserves exact i128 strings & rejects
 
 test('V2-P1-04: bundle-release.mjs --out-dir stages isolated standalone bundle without touching repo release/lockfile and verifies cold HTTP daemon boot + CPU Macro + distilled RAG from root cwd', async () => {
   const tmpOutDir = path.join(os.tmpdir(), `rt2-standalone-bundle-${Date.now()}-${process.pid}`);
-  const lockfilePath = path.join(REPO_ROOT, 'pnpm-lock.yaml');
+  const lockfilePath = path.join(REPO_ROOT, 'bun.lock');
   const lockBefore = fs.existsSync(lockfilePath) ? fs.readFileSync(lockfilePath) : null;
+  assert.ok(lockBefore, 'expected root bun.lock to exist');
 
   try {
     execFileSync(
@@ -1870,10 +1871,8 @@ test('V2-P1-04: bundle-release.mjs --out-dir stages isolated standalone bundle w
     );
 
     // Repo lockfile MUST remain byte-for-byte untouched!
-    if (lockBefore) {
-      const lockAfter = fs.readFileSync(lockfilePath);
-      assert.equal(Buffer.compare(lockBefore, lockAfter), 0, 'bundle-release --out-dir must never modify pnpm-lock.yaml');
-    }
+    const lockAfter = fs.readFileSync(lockfilePath);
+    assert.equal(Buffer.compare(lockBefore, lockAfter), 0, 'bundle-release --out-dir must never modify bun.lock');
 
     // Verify all critical runtime files physically exist inside the isolated bundle
     const agentDir = path.join(tmpOutDir, 'agent');

@@ -41,11 +41,11 @@ function cli(args, input) {
 async function run() {
   const { values } = parseArgs({ options: { session:{type:'string'}, simulate:{type:'string'}, help:{type:'boolean'},
     snapshot:{type:'boolean'}, map:{type:'string'} } });
-  if (values.help) return console.log('pnpm probe:layout [--session ID] [--simulate U1,R2,C3 | --snapshot | --map PCB快照路径]  仅预览，不改选区、不写画布');
+  if (values.help) return console.log('bun run probe:layout [--session ID] [--simulate U1,R2,C3 | --snapshot | --map PCB快照路径]  仅预览，不改选区、不写画布');
   if ([values.snapshot,values.map,values.simulate].filter(v=>v!==undefined).length>1 || values.map==='') throw Error('请指定一种预览或采集模式');
   const sessions = cli(['session','list']).filter(s => s.status === 'alive' && s.headless === false &&
     (!values.session || s.sessionId === values.session));
-  if (sessions.length !== 1) throw Error('请用 pnpm probe:pcb --list 查看会话，指定 --session ID');
+  if (sessions.length !== 1) throw Error('请用 bun run probe:pcb --list 查看会话，指定 --session ID');
   if (values.map) {
     const {scene,version}=JSON.parse(await readFile(values.map,'utf8'));
     if (version!==1 || !scene?.target?.pcb || !scene.target.project || !scene.parts?.some(p=>p.uniqueId))

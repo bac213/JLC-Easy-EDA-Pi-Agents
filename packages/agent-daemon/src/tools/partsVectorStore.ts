@@ -10,7 +10,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './sqliteCompat.js';
 import { resolveMemoryDir, resolvePiHomeDir } from './toolsConfig.js';
 
 export const DISTILLED_PACK_VECTORS_TABLE = 'distilled_pack_vectors';

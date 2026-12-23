@@ -6,6 +6,12 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchBun } from './fetch-bun.mjs';
+import { fetchRagModels } from './fetch-rag-models.mjs';
+import {
+  pruneAgentNodeModules,
+  prunePinionStandalone,
+  stageAgentProductionNodeModules,
+} from './prune-runtime.mjs';
 import { publishRelease } from './publish-release.mjs';
 
 async function sha256File(filePath) {
@@ -104,160 +110,7 @@ process.on('exit', (code) => {
 await fs.mkdir(path.join(releaseDir, 'ext'), { recursive: true });
 await fs.mkdir(path.join(releaseDir, 'scripts'), { recursive: true });
 
-// 1. Stage agent-daemon with its installed production dependencies. The
-//    dereferenced package tree can move with the release, and avoids pnpm
-//    deploy's production-only changes to the workspace installation.
-function isMatchingPlatform(pkgJson) {
-  if (Array.isArray(pkgJson.os) && pkgJson.os.length > 0) {
-    const neg = pkgJson.os.filter((x) => typeof x === 'string' && x.startsWith('!')).map((x) => x.slice(1));
-    const pos = pkgJson.os.filter((x) => typeof x === 'string' && !x.startsWith('!'));
-    if (neg.includes(process.platform)) return false;
-    if (pos.length > 0 && !pos.includes(process.platform)) return false;
-  }
-  if (Array.isArray(pkgJson.cpu) && pkgJson.cpu.length > 0) {
-    const neg = pkgJson.cpu.filter((x) => typeof x === 'string' && x.startsWith('!')).map((x) => x.slice(1));
-    const pos = pkgJson.cpu.filter((x) => typeof x === 'string' && !x.startsWith('!'));
-    if (neg.includes(process.arch)) return false;
-    if (pos.length > 0 && !pos.includes(process.arch)) return false;
-  }
-  return true;
-}
-
-function resolveInstalledPkgDir(depName, fromDir) {
-  // 1. Walk ancestor `node_modules/<depName>/package.json` (handles pnpm `.pnpm/<pkg>/node_modules` AND packages
-  //    whose `"exports"` does not expose `./package.json`).
-  let cur = fromDir;
-  while (true) {
-    const candPkg = path.join(cur, 'node_modules', depName, 'package.json');
-    if (fsSync.existsSync(candPkg)) {
-      return fsSync.realpathSync(path.dirname(candPkg));
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  // 2. Fallback via createRequire resolution + upward package.json lookup
-  try {
-    const req = createRequire(path.join(fromDir, 'package.json'));
-    const entry = req.resolve(depName);
-    let dir = path.dirname(entry);
-    while (true) {
-      const pj = path.join(dir, 'package.json');
-      if (fsSync.existsSync(pj)) {
-        try {
-          const parsed = JSON.parse(fsSync.readFileSync(pj, 'utf8'));
-          if (parsed?.name === depName) return fsSync.realpathSync(dir);
-        } catch {
-          /* continue walking */
-        }
-      }
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  } catch {
-    /* optional/uninstalled dependency */
-  }
-  return null;
-}
-
-async function stageAgentProductionNodeModules(srcPackageDirs, targetNodeModulesDir) {
-  await fs.mkdir(targetNodeModulesDir, { recursive: true });
-  const topStaged = new Map(); // depName -> realDir
-  const copyTasks = []; // { realDir, dstDir }
-  const scheduledDst = new Set();
-  const expandedRealAtDst = new Set();
-
-  const enqueueCopy = (realDir, dstDir) => {
-    const normDst = path.resolve(dstDir);
-    if (scheduledDst.has(normDst)) return;
-    scheduledDst.add(normDst);
-    copyTasks.push({ realDir, dstDir: normDst });
-  };
-
-  const queue = [];
-  for (const pkgRoot of srcPackageDirs) {
-    const pkgPath = path.join(pkgRoot, 'package.json');
-    if (!fsSync.existsSync(pkgPath)) continue;
-    const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf8'));
-    for (const [depName, spec] of Object.entries(pkg.dependencies ?? {})) {
-      if (typeof spec === 'string' && spec.startsWith('workspace:')) continue;
-      queue.push({ depName, fromDir: pkgRoot, parentDstDir: null, optional: false });
-    }
-  }
-
-  while (queue.length > 0) {
-    const { depName, fromDir, parentDstDir, optional } = queue.shift();
-    const realDir = resolveInstalledPkgDir(depName, fromDir);
-    if (!realDir) {
-      if (!optional) {
-        throw new Error(`[bundle-release] Unable to resolve required production dependency "${depName}" from ${fromDir}`);
-      }
-      continue;
-    }
-    const subPkgPath = path.join(realDir, 'package.json');
-    let subPkg = {};
-    try {
-      subPkg = JSON.parse(fsSync.readFileSync(subPkgPath, 'utf8'));
-    } catch {
-      continue;
-    }
-    if (optional && !isMatchingPlatform(subPkg)) continue;
-
-    let dstDir;
-    if (!topStaged.has(depName)) {
-      topStaged.set(depName, realDir);
-      dstDir = path.join(targetNodeModulesDir, depName);
-    } else if (topStaged.get(depName) === realDir) {
-      dstDir = path.join(targetNodeModulesDir, depName);
-    } else if (parentDstDir) {
-      // Version conflict in pnpm graph: nest alternate version under parent package's own node_modules
-      dstDir = path.join(parentDstDir, 'node_modules', depName);
-    } else {
-      dstDir = path.join(targetNodeModulesDir, depName);
-    }
-
-    enqueueCopy(realDir, dstDir);
-
-    const expandKey = `${realDir}::${dstDir}`;
-    if (expandedRealAtDst.has(expandKey)) continue;
-    expandedRealAtDst.add(expandKey);
-
-    for (const subName of Object.keys(subPkg.dependencies ?? {})) {
-      queue.push({ depName: subName, fromDir: realDir, parentDstDir: dstDir, optional: false });
-    }
-    for (const subName of Object.keys(subPkg.optionalDependencies ?? {})) {
-      queue.push({ depName: subName, fromDir: realDir, parentDstDir: dstDir, optional: true });
-    }
-    for (const peerName of Object.keys(subPkg.peerDependencies ?? {})) {
-      // Only include peer dependencies if actually resolved in this package's pnpm context
-      queue.push({ depName: peerName, fromDir: realDir, parentDstDir: dstDir, optional: true });
-    }
-  }
-
-  const concurrency = 12;
-  let idx = 0;
-  const worker = async () => {
-    while (idx < copyTasks.length) {
-      const task = copyTasks[idx++];
-      await fs.mkdir(path.dirname(task.dstDir), { recursive: true });
-      await fs.cp(task.realDir, task.dstDir, {
-        recursive: true,
-        dereference: true,
-        filter: (src) => {
-          if (src === task.realDir) return true;
-          const rel = path.relative(task.realDir, src);
-          const firstSeg = rel.split(path.sep)[0];
-          // Never copy pnpm sibling `node_modules` inside a package dir; transitive deps are staged explicitly.
-          return firstSeg !== 'node_modules';
-        },
-      });
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, copyTasks.length)) }, () => worker()));
-  return copyTasks.length;
-}
-
+// 1. Stage agent-daemon with its installed production dependencies and prune unused bloat.
 await fs.mkdir(agentReleaseDir, { recursive: true });
 const daemonPkg = JSON.parse(await fs.readFile(path.join(daemonSrcDir, 'package.json'), 'utf-8'));
 const distSrc = path.join(daemonSrcDir, 'dist');
@@ -268,31 +121,47 @@ const distDirectories = new Set(['bridge', 'ml', 'pcb', 'roles', 'runtime', 'sch
 await fs.cp(distSrc, path.join(agentReleaseDir, 'dist'), {
   recursive: true,
   filter: (src) => {
-    const first = path.relative(distSrc, src).split(path.sep)[0];
-    return !first || distDirectories.has(first) || first.endsWith('.js');
+    if (src === distSrc) return true;
+    const rel = path.relative(distSrc, src);
+    const first = rel.split(path.sep)[0];
+    if (!first) return true;
+    if (fsSync.statSync(src).isDirectory()) return distDirectories.has(first);
+    return src.endsWith('.js') || src.endsWith('.iife.txt');
   },
 });
-for (const name of ['package.json', 'scripts', ...(cli.agentOnly ? [] : ['src', 'test', 'tsconfig.json'])]) {
+for (const name of ['package.json', 'scripts']) {
   await fs.cp(path.join(daemonSrcDir, name), path.join(agentReleaseDir, name), { recursive: true });
 }
 const protoSrc = path.join(rootDir, 'packages', 'protocol');
 const protoDst = path.join(agentReleaseDir, 'node_modules', '@eda-pi', 'protocol');
 await fs.mkdir(protoDst, { recursive: true });
 await fs.copyFile(path.join(protoSrc, 'package.json'), path.join(protoDst, 'package.json'));
-await fs.cp(path.join(protoSrc, 'dist'), path.join(protoDst, 'dist'), { recursive: true });
-const stagedPkgCount = await stageAgentProductionNodeModules([daemonSrcDir, protoSrc], path.join(agentReleaseDir, 'node_modules'));
-console.log(`[bundle-release] Staged ${stagedPkgCount} dereferenced runtime packages.`);
+await fs.cp(path.join(protoSrc, 'dist'), path.join(protoDst, 'dist'), {
+  recursive: true,
+  filter: (src) => fsSync.statSync(src).isDirectory() || src.endsWith('.js'),
+});
+const agentNodeModulesDir = path.join(agentReleaseDir, 'node_modules');
+const stagedPkgCount = await stageAgentProductionNodeModules([daemonSrcDir, protoSrc], agentNodeModulesDir);
+const agentPruneStats = await pruneAgentNodeModules(agentNodeModulesDir);
+console.log(
+  `[bundle-release] Staged ${stagedPkgCount} packages & pruned agent/node_modules: ` +
+    `${agentPruneStats.beforeMb} MB (${agentPruneStats.beforeFiles} files) -> ` +
+    `${agentPruneStats.afterMb} MB (${agentPruneStats.afterFiles} files), saved ${agentPruneStats.savedMb} MB.`,
+);
 
-// 1b. Guarantee `scripts/ort_worker.py` is always staged inside `agent/scripts/` (required for neural ORT runtime).
-const ortWorkerSrc = path.join(daemonSrcDir, 'scripts', 'ort_worker.py');
-const ortWorkerDst = path.join(agentReleaseDir, 'scripts', 'ort_worker.py');
-if (await exists(ortWorkerSrc)) {
-  await fs.mkdir(path.dirname(ortWorkerDst), { recursive: true });
-  if (!(await exists(ortWorkerDst))) {
-    await fs.copyFile(ortWorkerSrc, ortWorkerDst);
+// 1b. Guarantee BOTH built-in `scripts/ort_worker.mjs` (zero-Python DirectML/CPU default)
+//     and optional `scripts/ort_worker.py` (Python CUDA fallback) are staged inside `agent/scripts/`.
+for (const workerName of ['ort_worker.mjs', 'ort_worker.py']) {
+  const ortWorkerSrc = path.join(daemonSrcDir, 'scripts', workerName);
+  const ortWorkerDst = path.join(agentReleaseDir, 'scripts', workerName);
+  if (await exists(ortWorkerSrc)) {
+    await fs.mkdir(path.dirname(ortWorkerDst), { recursive: true });
+    if (!(await exists(ortWorkerDst))) {
+      await fs.copyFile(ortWorkerSrc, ortWorkerDst);
+    }
+  } else {
+    throw new Error(`[bundle-release] Missing required ORT worker script: ${ortWorkerSrc}`);
   }
-} else {
-  throw new Error(`[bundle-release] Missing required ORT worker script: ${ortWorkerSrc}`);
 }
 
 // 2. Create isolated pi-home directory inside the standalone bundle, plus the
@@ -394,8 +263,22 @@ if (await exists(rustCliSrc)) {
 //     mcp__pdf_reader__*, and those tools only exist when this server is
 //     configured. Written only when absent, so a user's own mcp.json survives
 //     a build that no longer starts from an empty pi-home.
+const ANYMD_PLATFORMS = {
+  'darwin-arm64': 'darwin-arm64',
+  'darwin-x64': 'darwin-x64',
+  'linux-x64': 'linux-x64-gnu',
+  'linux-arm64': 'linux-arm64-gnu',
+  'win32-x64': 'win32-x64-msvc',
+};
 const mcpPath = path.join(agentReleaseDir, 'pi-home', 'mcp.json');
 if (!(await exists(mcpPath))) {
+  const platKey = ANYMD_PLATFORMS[`${process.platform}-${process.arch}`];
+  const anymdExe = process.platform === 'win32' ? 'anymd.exe' : 'anymd';
+  const bunBinName = process.platform === 'win32' ? 'bun.exe' : 'bun';
+  const stagedNativeAnymd = platKey
+    ? path.join(agentReleaseDir, 'node_modules', '@sylphx', `anymd-${platKey}`, anymdExe)
+    : null;
+  const useNativeAnymd = Boolean(stagedNativeAnymd && (await exists(stagedNativeAnymd)));
   await fs.writeFile(
     mcpPath,
     JSON.stringify(
@@ -403,11 +286,15 @@ if (!(await exists(mcpPath))) {
         $schema: 'https://pi.dev/schemas/mcp.schema.json',
         mcpServers: {
           pdf_reader: {
-            command: 'node',
             // Portable default only. Sessions actually run in the user's project
-            // directory, so pinion rewrites this to an absolute launcher path
-            // before spawning pi (packages/pinion-ui/lib/pi/mcp-config.ts).
-            args: ['../../node_modules/@sylphx/pdf-reader-mcp/bin/pdf-reader-mcp.js'],
+            // directory, so pinion rewrites this to an absolute path before
+            // spawning pi (packages/pinion-ui/lib/pi/mcp-config.ts).
+            command: useNativeAnymd
+              ? `../../node_modules/@sylphx/anymd-${platKey}/${anymdExe}`
+              : `../../../bun/${bunBinName}`,
+            args: useNativeAnymd
+              ? []
+              : ['../../node_modules/@sylphx/pdf-reader-mcp/bin/pdf-reader-mcp.js'],
             // `direct` declares the tools to the model. The default, `codemode`,
             // leaves them reachable only from codemode scripts, and the selection
             // role's allowlist has neither codemode nor tool_search.
@@ -423,7 +310,7 @@ if (!(await exists(mcpPath))) {
   );
 }
 
-let bunVersion = 'skipped-agent-only';
+let bunVersion = (await fs.readFile(path.join(outputDir, 'bun', '.bun-version'), 'utf8').catch(() => '')).trim() || 'skipped-agent-only';
 if (!cli.agentOnly) {
   // 3. Build the Pinion console and stage its standalone server
   console.log('[bundle-release] building the Pinion console (Next standalone)...');
@@ -488,8 +375,19 @@ if (!cli.agentOnly) {
   }
   // The console's SQLite file lives here (DATABASE_URL in scripts/launch-release.mjs).
   await fs.mkdir(path.join(pinionReleaseDir, 'data'), { recursive: true });
+  const pinionPruneStats = await prunePinionStandalone(pinionReleaseDir);
+  console.log(
+    `[bundle-release] Pruned pinion standalone: ` +
+      `${pinionPruneStats.beforeMb} MB (${pinionPruneStats.beforeFiles} files) -> ` +
+      `${pinionPruneStats.afterMb} MB (${pinionPruneStats.afterFiles} files), saved ${pinionPruneStats.savedMb} MB.`,
+  );
 
-  // 4. Fetch the portable Bun runtime the console needs (verified against SHASUMS256.txt)
+  // 4. Fetch the portable Bun runtime the console needs (verified against SHASUMS256.txt).
+  //    Reuse an already-verified binary in `outputDir/bun` when present so rebuilds stay fast & offline-friendly.
+  const cachedBunDir = path.join(outputDir, 'bun');
+  if (await exists(path.join(cachedBunDir, '.bun-version'))) {
+    await fs.cp(cachedBunDir, bunReleaseDir, { recursive: true });
+  }
   console.log('[bundle-release] fetching the portable Bun runtime...');
   await fetchBun(bunReleaseDir);
   bunVersion = (await fs.readFile(path.join(bunReleaseDir, '.bun-version'), 'utf8')).trim();
@@ -505,7 +403,7 @@ if (await exists(eextSource)) {
 } else {
   console.warn(
     `[bundle-release] skipped ./ext/eda-pi-bridge.eext: ${path.relative(rootDir, eextSource)} not found. ` +
-      'Run `pnpm run build:eext-legacy` first to ship the legacy bridge extension.',
+      'Run `bun run build:eext-legacy` first to ship the legacy bridge extension.',
   );
 }
 
@@ -521,9 +419,52 @@ await fs.copyFile(
 
 await fs.writeFile(
   path.join(releaseDir, 'start-eda-pi.ps1'),
-  `$env:EDA_PI_HOME = Join-Path $PSScriptRoot "agent\\pi-home"\nnode (Join-Path $PSScriptRoot "scripts\\launch.mjs")\n`,
+  [
+    '$ErrorActionPreference = "Stop"',
+    '$bun = Join-Path $PSScriptRoot "bun\\bun.exe"',
+    'if (-not (Test-Path $bun)) { $bun = Join-Path $PSScriptRoot "bun\\bun" }',
+    'if (-not (Test-Path $bun)) { throw "Missing bundled Bun runtime under $PSScriptRoot\\bun" }',
+    '$env:EDA_PI_HOME = Join-Path $PSScriptRoot "agent\\pi-home"',
+    '& $bun (Join-Path $PSScriptRoot "scripts\\launch.mjs") @args',
+    '',
+  ].join('\n'),
   'utf-8',
 );
+
+await fs.writeFile(
+  path.join(releaseDir, 'start-eda-pi.cmd'),
+  [
+    '@echo off',
+    'setlocal',
+    'set "ROOT=%~dp0"',
+    'set "EDA_PI_HOME=%ROOT%agent\\pi-home"',
+    'if not exist "%ROOT%bun\\bun.exe" (',
+    '  echo [eda-pi] Missing bundled Bun runtime: "%ROOT%bun\\bun.exe"',
+    '  pause',
+    '  exit /b 1',
+    ')',
+    '"%ROOT%bun\\bun.exe" "%ROOT%scripts\\launch.mjs" %*',
+    '',
+  ].join('\r\n'),
+  'utf-8',
+);
+
+const startShPath = path.join(releaseDir, 'start-eda-pi.sh');
+await fs.writeFile(
+  startShPath,
+  [
+    '#!/usr/bin/env sh',
+    'set -eu',
+    'ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+    'export EDA_PI_HOME="$ROOT/agent/pi-home"',
+    'exec "$ROOT/bun/bun" "$ROOT/scripts/launch.mjs" "$@"',
+    '',
+  ].join('\n'),
+  'utf-8',
+);
+if (process.platform !== 'win32') {
+  await fs.chmod(startShPath, 0o755);
+}
 
 const rootPkg = JSON.parse(await fs.readFile(path.join(rootDir, 'package.json'), 'utf-8'));
 
@@ -566,6 +507,27 @@ try {
 }
 const hasLegacyEext = await exists(eextTarget);
 
+// 6b. Stage offline Embedding + Reranker ONNX models into outputDir/rag-models
+//     (in-place idempotent cache outside stageDir to avoid copying ~670 MB every build).
+let ragModelsSummary = null;
+const ragModelsDir = path.join(outputDir, 'rag-models');
+if (!cli.agentOnly && process.env.EDA_SKIP_RAG_MODELS !== '1') {
+  const ragManifest = await fetchRagModels(ragModelsDir, { rootDir });
+  ragModelsSummary = {
+    schema: ragManifest.schema,
+    relativePath: './rag-models',
+    totalBytes: ragManifest.totalBytes,
+    models: ragManifest.models.map((m) => ({
+      role: m.role,
+      modelId: m.modelId,
+      dtype: m.dtype,
+      quantization: m.quantization,
+      ...(m.dimensions ? { dimensions: m.dimensions } : {}),
+      bytes: m.bytes,
+    })),
+  };
+}
+
 // 7. Write unified release manifest.json
 await fs.writeFile(
   path.join(releaseDir, 'manifest.json'),
@@ -579,8 +541,10 @@ await fs.writeFile(
       rustCoreVersion,
       ragPackVersion,
       neuralModels: neuralModelsSummary,
+      ...(ragModelsSummary ? { ragModels: ragModelsSummary } : {}),
       bundledPiPackage: '@earendil-works/pi-coding-agent',
       bundledPiVersion: daemonPkg.dependencies['@earendil-works/pi-coding-agent'],
+      runtime: 'bun',
       bundledBunVersion: bunVersion,
       ...(hasLegacyEext ? { shellVersion: rootPkg.version, eextRelativePath: './ext/eda-pi-bridge.eext' } : {}),
       piHomeRelativePath: './agent/pi-home',

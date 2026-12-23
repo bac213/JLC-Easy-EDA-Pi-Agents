@@ -5,6 +5,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ensurePdfReaderMcpServer } from "@/lib/pi/mcp-config";
 
 const originalBin = process.env.EDA_PDF_READER_MCP_BIN;
+const originalRuntime = process.env.PI_RUNTIME_BINARY;
+const originalNode = process.env.PI_NODE_BINARY;
 
 function makePiHome(mcp: unknown): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pinion-mcp-"));
@@ -16,9 +18,9 @@ function makePiHome(mcp: unknown): string {
   return dir;
 }
 
-function makeLauncher(): string {
+function makeLauncher(name = "pdf-reader-mcp.js"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pinion-mcp-bin-"));
-  const file = path.join(dir, "pdf-reader-mcp.js");
+  const file = path.join(dir, name);
   fs.writeFileSync(file, "// fake launcher\n", "utf8");
   return file;
 }
@@ -30,10 +32,14 @@ function readCfg(piHome: string): Record<string, any> {
 afterEach(() => {
   if (originalBin === undefined) delete process.env.EDA_PDF_READER_MCP_BIN;
   else process.env.EDA_PDF_READER_MCP_BIN = originalBin;
+  if (originalRuntime === undefined) delete process.env.PI_RUNTIME_BINARY;
+  else process.env.PI_RUNTIME_BINARY = originalRuntime;
+  if (originalNode === undefined) delete process.env.PI_NODE_BINARY;
+  else process.env.PI_NODE_BINARY = originalNode;
 });
 
 describe("ensurePdfReaderMcpServer", () => {
-  test("rewrites the session-relative launcher to an absolute path and preserves everything else", () => {
+  test("rewrites legacy node + relative launcher to Bun runtime + absolute path and preserves everything else", () => {
     const launcher = makeLauncher();
     process.env.EDA_PDF_READER_MCP_BIN = launcher;
     const piHome = makePiHome({
@@ -54,6 +60,7 @@ describe("ensurePdfReaderMcpServer", () => {
     expect(res.launcherPath).toBe(launcher);
 
     const cfg = readCfg(piHome);
+    expect(cfg.mcpServers.pdf_reader.command).toBe(process.execPath);
     expect(cfg.mcpServers.pdf_reader.args[0]).toBe(launcher);
     expect(path.isAbsolute(cfg.mcpServers.pdf_reader.args[0])).toBe(true);
     expect(cfg.mcpServers.pdf_reader.exposure).toBe("direct");
@@ -61,17 +68,65 @@ describe("ensurePdfReaderMcpServer", () => {
     expect(cfg.mcpServers.other).toEqual({ command: "npx", args: ["-y", "some-server"] });
   });
 
-  test("leaves an already usable absolute launcher untouched (no rewrite)", () => {
+  test("migrates legacy node command even when the JS launcher path is already absolute", () => {
     const launcher = makeLauncher();
+    process.env.EDA_PDF_READER_MCP_BIN = launcher;
     const piHome = makePiHome({
       mcpServers: { pdf_reader: { command: "node", args: [launcher], exposure: "direct" } },
     });
-    const before = fs.readFileSync(path.join(piHome, "mcp.json"), "utf8");
 
     const res = ensurePdfReaderMcpServer(piHome);
-    expect(res.changed).toBe(false);
-    expect(res.outcome).toBe("already-usable");
-    expect(fs.readFileSync(path.join(piHome, "mcp.json"), "utf8")).toBe(before);
+    expect(res.changed).toBe(true);
+    expect(res.outcome).toBe("repaired");
+    const cfg = readCfg(piHome);
+    expect(cfg.mcpServers.pdf_reader.command).toBe(process.execPath);
+    expect(cfg.mcpServers.pdf_reader.args).toEqual([launcher]);
+  });
+
+  test("prefers direct native anymd binary with empty args when configured/present", () => {
+    const nativeName = process.platform === "win32" ? "anymd.exe" : "anymd";
+    const nativeBin = makeLauncher(nativeName);
+    process.env.EDA_PDF_READER_MCP_BIN = nativeBin;
+    const piHome = makePiHome({
+      mcpServers: {
+        pdf_reader: {
+          command: "node",
+          args: ["../../node_modules/@sylphx/pdf-reader-mcp/bin/pdf-reader-mcp.js"],
+          exposure: "direct",
+        },
+      },
+    });
+
+    const res = ensurePdfReaderMcpServer(piHome);
+    expect(res.changed).toBe(true);
+    expect(res.outcome).toBe("repaired");
+    expect(res.launcherPath).toBe(nativeBin);
+    const cfg = readCfg(piHome);
+    expect(cfg.mcpServers.pdf_reader.command).toBe(nativeBin);
+    expect(cfg.mcpServers.pdf_reader.args).toEqual([]);
+  });
+
+  test("leaves an already usable Bun or direct native launcher untouched (no rewrite)", () => {
+    const launcher = makeLauncher();
+    const piHomeBun = makePiHome({
+      mcpServers: { pdf_reader: { command: process.execPath, args: [launcher], exposure: "direct" } },
+    });
+    const beforeBun = fs.readFileSync(path.join(piHomeBun, "mcp.json"), "utf8");
+    const resBun = ensurePdfReaderMcpServer(piHomeBun);
+    expect(resBun.changed).toBe(false);
+    expect(resBun.outcome).toBe("already-usable");
+    expect(fs.readFileSync(path.join(piHomeBun, "mcp.json"), "utf8")).toBe(beforeBun);
+
+    const nativeName = process.platform === "win32" ? "anymd.exe" : "anymd";
+    const nativeBin = makeLauncher(nativeName);
+    const piHomeNative = makePiHome({
+      mcpServers: { pdf_reader: { command: nativeBin, args: [], exposure: "direct" } },
+    });
+    const beforeNative = fs.readFileSync(path.join(piHomeNative, "mcp.json"), "utf8");
+    const resNative = ensurePdfReaderMcpServer(piHomeNative);
+    expect(resNative.changed).toBe(false);
+    expect(resNative.outcome).toBe("already-usable");
+    expect(fs.readFileSync(path.join(piHomeNative, "mcp.json"), "utf8")).toBe(beforeNative);
   });
 
   test("repairs a stale absolute path that no longer exists", () => {
@@ -89,6 +144,7 @@ describe("ensurePdfReaderMcpServer", () => {
     const res = ensurePdfReaderMcpServer(piHome);
     expect(res.outcome).toBe("repaired");
     const cfg = readCfg(piHome);
+    expect(cfg.mcpServers.pdf_reader.command).toBe(process.execPath);
     expect(cfg.mcpServers.pdf_reader.args[0]).toBe(launcher);
     // Missing exposure/description get safe defaults instead of being dropped.
     expect(cfg.mcpServers.pdf_reader.exposure).toBe("direct");

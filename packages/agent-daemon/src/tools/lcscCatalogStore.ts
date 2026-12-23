@@ -10,7 +10,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './sqliteCompat.js';
 import {
   normalizeLcscId as normalizeOfficialId,
   type LcscOfficialPart,

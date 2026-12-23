@@ -65,11 +65,20 @@ if (await checkHttp('http://127.0.0.1:49630/api/health')) {
   process.exit(0);
 }
 
+const bundledBun = path.join(rootDir, 'release', 'bun', process.platform === 'win32' ? 'bun.exe' : 'bun');
+const bunExe = fs.existsSync(bundledBun)
+  ? bundledBun
+  : typeof globalThis.Bun !== 'undefined'
+    ? process.execPath
+    : 'bun';
 const sharedEnv = {
   ...process.env,
   EDA_UI_URL: PINION_URL,
   EDA_PI_HOME: piHome,
   PI_CODING_AGENT_DIR: piHome,
+  EDA_BUN_BINARY: bunExe,
+  PI_RUNTIME_BINARY: bunExe,
+  PI_NODE_BINARY: bunExe,
 };
 
 const children = [];
@@ -93,27 +102,34 @@ process.on('exit', () => {
   }
 });
 
-// 1. Start EasyEDA bridge daemon attached to this same terminal (no extra window)
+// 1. Start EasyEDA bridge daemon on Bun attached to this same terminal (no extra window)
 if (!(await checkHttp('http://127.0.0.1:49620/health'))) {
-  console.log('[eda-pi] Starting EasyEDA bridge daemon (127.0.0.1:49620)...');
-  const daemon = spawn(process.execPath, [daemonEntry], {
-    cwd: rootDir,
-    env: sharedEnv,
-    stdio: 'inherit',
-  });
+  console.log('[eda-pi] Starting EasyEDA bridge daemon on Bun (127.0.0.1:49620)...');
+  const daemon =
+    process.platform === 'win32' && bunExe === 'bun'
+      ? spawn('cmd.exe', ['/c', 'bun', daemonEntry], {
+          cwd: rootDir,
+          env: sharedEnv,
+          stdio: 'inherit',
+        })
+      : spawn(bunExe, [daemonEntry], {
+          cwd: rootDir,
+          env: sharedEnv,
+          stdio: 'inherit',
+        });
   children.push(daemon);
 }
 
 // 2. Start Pinion Web UI attached to this same terminal (no extra window)
 console.log('[eda-pi] Starting Pinion Web UI (http://127.0.0.1:49630)...');
 const pinion =
-  process.platform === 'win32'
+  process.platform === 'win32' && bunExe === 'bun'
     ? spawn('cmd.exe', ['/c', 'bun', 'run', 'dev'], {
         cwd: pinionDir,
         env: sharedEnv,
         stdio: 'inherit',
       })
-    : spawn('bun', ['run', 'dev'], {
+    : spawn(bunExe, ['run', 'dev'], {
         cwd: pinionDir,
         env: sharedEnv,
         stdio: 'inherit',

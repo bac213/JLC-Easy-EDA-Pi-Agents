@@ -1,0 +1,6 @@
+[install]
+# Explicit isolated linker keeps workspace dependencies strictly scoped (matching pnpm):
+# - Prevents desktop devDependencies (electron, electron-builder) from hoisting into root
+#   and accidentally leaking into `scripts/prune-runtime.mjs` daemon staging.
+# - Preserves per-package `node_modules/` links for TypeScript & `packages/agent-assets`.
+linker = "isolated"

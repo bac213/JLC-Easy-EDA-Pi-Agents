@@ -2,17 +2,26 @@
   "name": "eda-pi-agent-monorepo",
   "version": "0.2.0-beta.1",
   "private": true,
-  "packageManager": "pnpm@12.4.1",
+  "packageManager": "bun@1.4.2",
+  "workspaces": [
+    "packages/*",
+    "!packages/pinion-ui"
+  ],
+  "trustedDependencies": [
+    "electron",
+    "esbuild"
+  ],
   "scripts": {
     "version:check": "node scripts/version.mjs check",
     "version:set": "node scripts/version.mjs set",
-    "build:protocol": "pnpm --filter @eda-pi/protocol build",
+    "build:protocol": "bun run --filter @eda-pi/protocol build",
     "build:eext-legacy": "node legacy/eext-shell/scripts/build-eext.mjs",
-    "build:daemon": "pnpm --filter @eda-pi/agent-daemon build",
-    "build:desktop": "pnpm --filter @eda-pi/desktop build",
-    "build": "pnpm build:protocol && pnpm build:daemon",
-    "release": "pnpm run version:check && pnpm run build && node scripts/bundle-release.mjs",
-    "typecheck": "pnpm -r run typecheck && pnpm run typecheck:assets",
+    "build:daemon": "bun run --filter @eda-pi/agent-daemon build",
+    "build:desktop": "bun run --filter @eda-pi/desktop build",
+    "build": "bun run build:protocol && bun run build:daemon",
+    "release:runtime": "bun run version:check && bun run build && node scripts/bundle-release.mjs",
+    "release": "bun run release:runtime && bun run build:desktop && node scripts/pack-release.mjs",
+    "typecheck": "bun run --filter @eda-pi/protocol typecheck && bun run --filter @eda-pi/agent-daemon typecheck && bun run --filter @eda-pi/desktop typecheck && bun run typecheck:assets",
     "typecheck:assets": "tsc -p packages/agent-assets/tsconfig.json --noEmit",
     "eval:eda": "node packages/agent-daemon/scripts/eval-schematic-engine.mjs",
     "eval:layout": "node packages/agent-daemon/scripts/eval-pcb-placement.mjs",
@@ -21,8 +30,8 @@
     "probe:layout": "node packages/agent-daemon/scripts/probe-pcb-layout.mjs",
     "probe:arena": "node packages/agent-daemon/scripts/probe-pcb-arena.mjs",
     "probe:pcb": "node packages/agent-daemon/scripts/probe-pcb.mjs",
-    "dev:daemon": "pnpm --filter @eda-pi/agent-daemon dev",
-    "dev:desktop": "pnpm --filter @eda-pi/desktop dev"
+    "dev:daemon": "bun run --filter @eda-pi/agent-daemon dev",
+    "dev:desktop": "bun run --filter @eda-pi/desktop dev"
   },
   "devDependencies": {
     "typescript": "^5.7.3"

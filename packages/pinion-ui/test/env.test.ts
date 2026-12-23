@@ -1,10 +1,29 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { defaultCwd, extraArgs, piBinary, piIdleTimeoutMs, piMaxProcesses, rpcTimeoutMs } from "@/lib/pi/env";
+import {
+  buildPiCommand,
+  defaultCwd,
+  extraArgs,
+  piBinary,
+  piIdleTimeoutMs,
+  piMaxProcesses,
+  resolveJsRuntime,
+  rpcTimeoutMs,
+} from "@/lib/pi/env";
 
 const saved = { ...process.env };
 
 afterEach(() => {
-  for (const k of ["PI_BINARY", "PI_DEFAULT_CWD", "PINION_DEFAULT_CWD", "PI_EXTRA_ARGS", "PI_RPC_TIMEOUT_MS", "PI_IDLE_TIMEOUT_MS", "PI_MAX_PI_PROCESSES"]) {
+  for (const k of [
+    "PI_BINARY",
+    "PI_RUNTIME_BINARY",
+    "PI_NODE_BINARY",
+    "PI_DEFAULT_CWD",
+    "PINION_DEFAULT_CWD",
+    "PI_EXTRA_ARGS",
+    "PI_RPC_TIMEOUT_MS",
+    "PI_IDLE_TIMEOUT_MS",
+    "PI_MAX_PI_PROCESSES",
+  ]) {
     delete process.env[k];
   }
   Object.assign(process.env, saved);
@@ -15,6 +34,28 @@ describe("piBinary", () => {
     expect(piBinary()).toBe("pi");
     process.env.PI_BINARY = "  /opt/pi  ";
     expect(piBinary()).toBe("/opt/pi");
+  });
+});
+
+describe("buildPiCommand & resolveJsRuntime", () => {
+  test("defaults JS entrypoints to current Bun executable instead of Node", () => {
+    delete process.env.PI_RUNTIME_BINARY;
+    delete process.env.PI_NODE_BINARY;
+    process.env.PI_BINARY = "/bundle/agent/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+    expect(resolveJsRuntime()).toBe(process.execPath);
+    expect(buildPiCommand(["--mode", "rpc"])).toEqual([
+      process.execPath,
+      "/bundle/agent/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      "--mode",
+      "rpc",
+    ]);
+  });
+
+  test("honors PI_RUNTIME_BINARY over PI_NODE_BINARY", () => {
+    process.env.PI_NODE_BINARY = "/custom/bun-legacy";
+    expect(resolveJsRuntime()).toBe("/custom/bun-legacy");
+    process.env.PI_RUNTIME_BINARY = "/custom/bun-new";
+    expect(resolveJsRuntime()).toBe("/custom/bun-new");
   });
 });
 

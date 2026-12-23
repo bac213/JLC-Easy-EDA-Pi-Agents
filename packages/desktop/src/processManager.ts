@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import { existsSync, createWriteStream, type WriteStream } from 'node:fs';
-import { cp, mkdir } from 'node:fs/promises';
+import { copyFile, cp, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -119,6 +120,7 @@ export class ProcessManager {
     daemon: { status: { state: 'checking', ownership: null, error: null } },
     pinion: { status: { state: 'checking', ownership: null, error: null } },
   };
+  private readonly controlSecret = process.env.EDA_CONTROL_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
   private readonly logs: string[] = [];
   private logFile?: WriteStream;
   private polling?: ReturnType<typeof setTimeout>;
@@ -247,7 +249,9 @@ export class ProcessManager {
     const workspaces = path.resolve(piHome, '..', 'workspaces');
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      EDA_CONTROL_SECRET: this.controlSecret,
       EDA_PI_HOME: piHome,
+      EDA_MEMORY_DIR: process.env.EDA_MEMORY_DIR?.trim() || path.join(piHome, 'memory'),
       PI_CODING_AGENT_DIR: piHome,
       EDA_TRANSPORT: 'cli',
       EDA_PORT: '49620',
@@ -263,10 +267,32 @@ export class ProcessManager {
     const agentDir = runtimeDir
       ? path.join(runtimeDir, 'agent')
       : path.join(repoDir, 'packages', 'agent-daemon');
+    if (runtimeDir) {
+      // Point read-only bundled assets directly at packaged runtime/pi-assets so first boot
+      // never duplicates ~120 MB of ONNX weights / distilled RAG pack / vector seed into userData.
+      const assetsDir = path.join(runtimeDir, 'pi-assets');
+      const modelsDir = path.join(assetsDir, 'models');
+      const gnnDir = path.join(modelsDir, 'pcb-gnn');
+      const ragPack = path.join(assetsDir, 'subcircuits', 'distilled-rag-pack.json');
+      const seedVec = path.join(assetsDir, 'memory', 'parts-vectors-seed.db');
+      const ragModelsDir = path.join(runtimeDir, 'rag-models');
+      const rustBin = path.join(agentDir, 'bin', process.platform === 'win32' ? 'eda-core-cli.exe' : 'eda-core-cli');
+      if (existsSync(modelsDir)) env.EDA_NEURAL_MODEL_DIR ??= modelsDir;
+      if (existsSync(gnnDir)) env.EDA_GNN_MODEL_DIR ??= gnnDir;
+      if (existsSync(ragPack)) env.EDA_DISTILLED_RAG_PACK_PATH ??= ragPack;
+      if (existsSync(seedVec)) env.EDA_SEED_VECTOR_PATH ??= seedVec;
+      if (existsSync(ragModelsDir)) env.EDA_RAG_MODELS_DIR ??= ragModelsDir;
+      if (existsSync(rustBin)) env.EDA_CORE_BIN ??= rustBin;
+    }
+    const bundledBun = path.join(runtimeDir ?? path.join(repoDir, 'release'), 'bun',
+      process.platform === 'win32' ? 'bun.exe' : 'bun');
+    const bunExecutable = runtimeDir ? bundledBun : existsSync(bundledBun) ? bundledBun : 'bun';
+    env.EDA_BUN_BINARY ??= bunExecutable;
     const piEntry = path.join(agentDir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js');
     if (existsSync(piEntry)) {
       env.PI_BINARY ??= piEntry;
-      env.PI_NODE_BINARY ??= 'node';
+      env.PI_RUNTIME_BINARY ??= bunExecutable;
+      env.PI_NODE_BINARY ??= bunExecutable;
     }
 
     if (runtimeDir) {
@@ -287,12 +313,17 @@ export class ProcessManager {
     if (name === 'daemon') {
       const entry = path.join(agentDir, 'dist', 'index.js');
       if (!existsSync(entry)) throw new Error('找不到 daemon 构建产物 ' + entry);
-      return { executable: 'node', args: [entry], cwd: runtimeDir ? workspaces : repoDir, env };
+      if (runtimeDir && !existsSync(bundledBun)) {
+        throw new Error('打包资源缺少当前平台的 Bun 运行时');
+      }
+      const cwd = runtimeDir ? workspaces : repoDir;
+      if (process.platform === 'win32' && bunExecutable === 'bun') {
+        return { executable: 'cmd.exe', args: ['/d', '/c', 'bun', entry], cwd, env };
+      }
+      return { executable: bunExecutable, args: [entry], cwd, env };
     }
 
-    const bundledBun = path.join(runtimeDir ?? path.join(repoDir, 'release'), 'bun',
-      process.platform === 'win32' ? 'bun.exe' : 'bun');
-    const executable = runtimeDir ? bundledBun : existsSync(bundledBun) ? bundledBun : 'bun';
+    const executable = bunExecutable;
     if (runtimeDir) {
       const cwd = path.join(runtimeDir, 'pinion');
       if (!existsSync(path.join(cwd, 'server.js')) || !existsSync(bundledBun)) {
@@ -313,17 +344,31 @@ export class ProcessManager {
 
   private async prepareRuntime(runtimeDir: string, piHome: string, workspaces: string): Promise<void> {
     await mkdir(workspaces, { recursive: true });
-    await mkdir(piHome, { recursive: true });
+    await mkdir(path.join(piHome, 'memory'), { recursive: true });
     const assets = path.join(runtimeDir, 'pi-assets');
     if (!existsSync(assets)) return;
-    // Keep user-owned files (auth.json, models.json, mcp.json, tools-config.json, memory/) intact...
-    await cp(assets, piHome, { recursive: true, force: false });
-    // ...while always refreshing managed code/prompt/lesson assets on upgrade.
-    for (const managed of ['extensions', 'prompts', 'lessons', 'subcircuits']) {
+    // Keep user-owned files (auth.json, models.json, mcp.json, tools-config.json, memory/) intact,
+    // while always refreshing lightweight managed code/prompt/lesson/subcircuit assets on upgrade.
+    // Heavy read-only assets (models/, memory/parts-vectors-seed.db, distilled-rag-pack.json) are
+    // consumed directly in-place from runtime/pi-assets via env vars without duplicating disk space.
+    for (const managed of ['extensions', 'prompts', 'lessons']) {
       const src = path.join(assets, managed);
       if (existsSync(src)) {
         await cp(src, path.join(piHome, managed), { recursive: true, force: true });
       }
+    }
+    const subcircuitsSrc = path.join(assets, 'subcircuits');
+    if (existsSync(subcircuitsSrc)) {
+      await cp(subcircuitsSrc, path.join(piHome, 'subcircuits'), {
+        recursive: true,
+        force: true,
+        filter: (src) => path.basename(src) !== 'distilled-rag-pack.json',
+      });
+    }
+    const defaultMcp = path.join(assets, 'mcp.json');
+    const targetMcp = path.join(piHome, 'mcp.json');
+    if (existsSync(defaultMcp) && !existsSync(targetMcp)) {
+      await copyFile(defaultMcp, targetMcp);
     }
   }
 

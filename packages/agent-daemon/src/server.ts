@@ -9393,7 +9393,7 @@ export async function startDaemon(
         res.end(indexData);
       } catch {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('The daemon does not serve a UI. Start the console: `node scripts/launch.mjs` (release) or `node scripts/launch-pinion.mjs` (repo).');
+        res.end('The daemon does not serve a UI. Start the console: `bun scripts/launch.mjs` (release) or `bun scripts/launch-pinion.mjs` (repo).');
       }
     }
   });

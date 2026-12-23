@@ -17,7 +17,7 @@
     "baseUrl": ".",
     "paths": {
       "@earendil-works/pi-coding-agent": ["../agent-daemon/node_modules/@earendil-works/pi-coding-agent"],
-      "typebox": ["../../node_modules/.pnpm/node_modules/typebox"]
+      "typebox": ["../../node_modules/.bun/node_modules/typebox"]
     }
   },
   "include": ["extensions/**/*.ts"]

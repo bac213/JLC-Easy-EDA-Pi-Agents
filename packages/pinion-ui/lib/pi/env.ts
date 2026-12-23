@@ -2,13 +2,11 @@ export function piBinary(): string {
   return process.env.PI_BINARY?.trim() || "pi";
 }
 
-function resolveRealNode(): string {
-  const explicit = process.env.PI_NODE_BINARY?.trim();
+export function resolveJsRuntime(): string {
+  const explicit = process.env.PI_RUNTIME_BINARY?.trim() || process.env.PI_NODE_BINARY?.trim();
   if (explicit) return explicit;
-  const found = typeof Bun !== "undefined" ? Bun.which("node") : null;
-  if (found && !/bun/i.test(found)) return found;
-  if (process.platform === "win32") return "C:\\Program Files\\nodejs\\node.exe";
-  return "/usr/bin/node";
+  if (typeof Bun !== "undefined" && process.execPath) return process.execPath;
+  return process.platform === "win32" ? "bun.exe" : "bun";
 }
 
 export function cleanPiEnv(): NodeJS.ProcessEnv {
@@ -29,12 +27,11 @@ export function cleanPiEnv(): NodeJS.ProcessEnv {
 export function buildPiCommand(args: string[]): string[] {
   const bin = piBinary();
   if (/\.(m?js|cjs)$/i.test(bin)) {
-    return [resolveRealNode(), bin, ...args];
+    return [resolveJsRuntime(), bin, ...args];
   }
   if (process.platform === "win32" && /\.tsx?$/i.test(bin)) {
     const winBin = /^\/[A-Za-z]:\//.test(bin) ? bin.slice(1) : bin;
-    const bunExe = typeof Bun !== "undefined" ? process.execPath : "bun";
-    return [bunExe, winBin, ...args];
+    return [resolveJsRuntime(), winBin, ...args];
   }
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
     return ["cmd.exe", "/c", bin, ...args];

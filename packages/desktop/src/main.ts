@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, Menu, nativeImage, session, shell, Tray } from 'electron';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { registerPcbShortcut, setPcbMainUrlHandler, showPcbLayout, unregisterPcbShortcut } from './pcbLayout';
@@ -9,6 +10,35 @@ const appName = 'JLC EDA-Pi Agents';
 const lowMemMode = process.env.EDA_DESKTOP_LOW_MEM === '1' || process.argv.includes('--low-mem');
 const splashPath = path.join(__dirname, 'splash.html');
 const splashUrl = pathToFileURL(splashPath).href;
+const appIconPath = path.join(__dirname, 'icon.png');
+
+function configureDataPaths(): void {
+  const explicit = process.env.EDA_DATA_DIR?.trim();
+  if (explicit) {
+    const resolved = path.resolve(explicit);
+    app.setPath('userData', resolved);
+    app.setPath('logs', path.join(resolved, 'logs'));
+    return;
+  }
+  if (!app.isPackaged) return;
+  // Standard installed desktop apps keep user data in OS userData (%APPDATA%/JLC EDA-Pi Agents),
+  // preserving API keys, sessions, and parts memory across installer upgrades.
+  // Opt-in local data mode is still supported if `EDA-Pi-Data/` or `portable.txt` sits next to the exe.
+  const exeDir = process.env.PORTABLE_EXECUTABLE_DIR?.trim() || path.dirname(app.getPath('exe'));
+  const siblingData = path.join(exeDir, 'EDA-Pi-Data');
+  if (existsSync(siblingData) || existsSync(path.join(exeDir, 'portable.txt'))) {
+    app.setPath('userData', siblingData);
+    app.setPath('logs', path.join(siblingData, 'logs'));
+  }
+}
+
+function loadAppIcon() {
+  if (existsSync(appIconPath)) {
+    const img = nativeImage.createFromPath(appIconPath);
+    if (!img.isEmpty()) return img;
+  }
+  return undefined;
+}
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | undefined;
 let manager: ProcessManager | undefined;
@@ -103,6 +133,7 @@ function restartServices(): Promise<DesktopServiceStatus> {
 function createMainWindow(): BrowserWindow {
   const window = new BrowserWindow({
     title: appName,
+    icon: loadAppIcon(),
     width: 1180,
     height: 820,
     minWidth: 720,
@@ -149,25 +180,43 @@ function createMainWindow(): BrowserWindow {
   return window;
 }
 
-function createTray(logsDir: string): void {
-  // Embedded PNG keeps the tray available without an installed icon theme.
+function createTray(dataDir: string, logsDir: string, extDir?: string): void {
+  // Embedded PNG keeps the tray available when packaged icon.png is absent.
   const icon = nativeImage.createFromBuffer(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAEG0lEQVR4AQEQBO/7AAAAAAAAAAAAAAAAAAAAAAAjS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8AAAAAAAAAAAAAAAAAI0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8AAAAAAAAAAAAjS5P/I0uT/yNLk/8jS5P/I0uT/+vz//8jS5P/6/P//yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAAAAAAI0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/6/P//yNLk//r8///I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAjS5P/I0uT/yNLk/8jS5P/I0uT/+vz///r8///6/P//+vz///r8///I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/ACNLk/8jS5P/I0uT/+vz///r8///6/P//yNLk/8jS5P/I0uT/+vz///r8///6/P//yNLk/8jS5P/I0uT/yNLk/8AI0uT/yNLk/8jS5P/I0uT/yNLk//r8///I0uT/+vz//8jS5P/6/P//yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAjS5P/I0uT/yNLk//r8///6/P//+vz//8jS5P/I0uT/yNLk//r8///6/P//+vz//8jS5P/I0uT/yNLk/8jS5P/ACNLk/8jS5P/I0uT/yNLk/8jS5P/6/P//+vz///r8///6/P//+vz//8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8AI0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/6/P//yNLk//r8///I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAjS5P/I0uT/yNLk/8jS5P/I0uT/yNLk//r8///I0uT/+vz//8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/AAAAAAAjS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAAAAAAAAAAACNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/AAAAAAAAAAAAAAAAACNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjS5P/I0uT/yNLk/8jS5P/I0uT/yNLk/8jS5P/I0uT/wAAAAAAAAAAAAAAAAAAAAATLv1s/BKVmAAAAABJRU5ErkJggg==', 'base64'));
-  tray = new Tray(icon);
+  tray = new Tray(loadAppIcon()?.resize({ width: 16, height: 16 }) ?? icon);
   tray.setToolTip(appName);
-  tray.setContextMenu(Menu.buildFromTemplate([
+  const menuItems: Electron.MenuItemConstructorOptions[] = [
     { label: '显示主窗口', click: focusWindow },
     { label: 'PCB 外围整理', click: () => showPcbLayout(openInMainWindow) },
+    { label: '打开数据目录', click: () => {
+      void shell.openPath(dataDir).then(error => {
+        if (error) dialog.showErrorBox('无法打开数据目录', error);
+      }).catch(console.error);
+    } },
     { label: '打开日志目录', click: () => {
       void shell.openPath(logsDir).then(error => {
         if (error) dialog.showErrorBox('无法打开日志目录', error);
       }).catch(console.error);
     } },
+  ];
+  if (extDir && existsSync(path.join(extDir, 'eda-pi-bridge.eext'))) {
+    menuItems.push({
+      label: '打开桥接扩展目录 (.eext)',
+      click: () => {
+        void shell.openPath(extDir).then(error => {
+          if (error) dialog.showErrorBox('无法打开扩展目录', error);
+        }).catch(console.error);
+      },
+    });
+  }
+  menuItems.push(
     { label: '重启后台服务', click: () => {
       void restartServices().catch(error => dialog.showErrorBox('重启后台服务失败', String(error)));
     } },
     { type: 'separator' },
     { label: '退出', click: () => app.quit() },
-  ]));
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(menuItems));
   tray.on('click', focusWindow);
 }
 
@@ -175,9 +224,11 @@ async function boot(): Promise<void> {
   if (quitting) return;
   const dataDir = app.getPath('userData');
   const logsDir = app.getPath('logs');
+  const runtimeDir = app.isPackaged ? path.join(process.resourcesPath, 'runtime') : undefined;
+  const extDir = runtimeDir ? path.join(runtimeDir, 'ext') : path.resolve(__dirname, '..', '..', '..', 'release', 'ext');
   manager = new ProcessManager({
     repoDir: path.resolve(__dirname, '..', '..', '..'),
-    runtimeDir: app.isPackaged ? path.join(process.resourcesPath, 'runtime') : undefined,
+    runtimeDir,
     dataDir,
     logsDir,
     preferDev: process.argv.includes('--dev'),
@@ -201,7 +252,7 @@ async function boot(): Promise<void> {
   await showSplash();
   if (quitting) return;
   try {
-    createTray(logsDir);
+    createTray(dataDir, logsDir, extDir);
   } catch (error) {
     console.error('无法初始化系统托盘', error);
   }
@@ -210,10 +261,12 @@ async function boot(): Promise<void> {
   if (!quitting) registerPcbShortcut(openInMainWindow);
 }
 
+app.setName(appName);
+configureDataPaths();
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.setName(appName);
   if (lowMemMode) {
     app.disableHardwareAcceleration();
     app.commandLine.appendSwitch('force-prefers-reduced-motion');

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -1951,9 +1952,48 @@ function formatPageRange(from?: number, to?: number): string {
   return `p.${from}`;
 }
 
-function resolveAnymdBinPath(): string | null {
+const ANYMD_PLATFORMS: Record<string, string> = {
+  'darwin-arm64': 'darwin-arm64',
+  'darwin-x64': 'darwin-x64',
+  'linux-x64': 'linux-x64-gnu',
+  'linux-arm64': 'linux-arm64-gnu',
+  'win32-x64': 'win32-x64-msvc',
+};
+
+function resolveAnymdCommand(): { command: string; prefixArgs: string[] } | null {
+  const override = process.env.ANYMD_BIN?.trim() || process.env.ANYMD_RUST_BIN?.trim();
+  if (override && fsSync.existsSync(override)) {
+    return { command: override, prefixArgs: [] };
+  }
+
+  // Prefer executing the native Rust `anymd` binary directly: avoids JS runtime startup
+  // overhead, requires neither Node nor Bun shims, and avoids Windows `spawnSync` pipe stalls.
+  const platKey = ANYMD_PLATFORMS[`${process.platform}-${process.arch}`];
+  const exe = process.platform === 'win32' ? 'anymd.exe' : 'anymd';
+  if (platKey) {
+    try {
+      const mcpPkg = require.resolve('@sylphx/pdf-reader-mcp/package.json');
+      const anymdPkg = createRequire(mcpPkg).resolve('@sylphx/anymd/package.json');
+      const nativeBin = createRequire(anymdPkg).resolve(`@sylphx/anymd-${platKey}/${exe}`);
+      if (fsSync.existsSync(nativeBin)) {
+        return { command: nativeBin, prefixArgs: [] };
+      }
+    } catch {
+      // Fall back to direct resolve or JS launcher below.
+    }
+    try {
+      const nativeBin = require.resolve(`@sylphx/anymd-${platKey}/${exe}`);
+      if (fsSync.existsSync(nativeBin)) {
+        return { command: nativeBin, prefixArgs: [] };
+      }
+    } catch {
+      // Fall back to JS launcher below.
+    }
+  }
+
   try {
-    return require.resolve('@sylphx/pdf-reader-mcp/bin/pdf-reader-mcp.js');
+    const jsLauncher = require.resolve('@sylphx/pdf-reader-mcp/bin/pdf-reader-mcp.js');
+    return { command: process.execPath, prefixArgs: [jsLauncher] };
   } catch {
     return null;
   }
@@ -1964,14 +2004,14 @@ async function extractPdfNavigation(localPath: string): Promise<{
   key_sections?: DatasheetSectionHint[];
   outline?: string[];
 }> {
-  const binPath = resolveAnymdBinPath();
-  if (!binPath) return {};
+  const anymdCmd = resolveAnymdCommand();
+  if (!anymdCmd) return {};
 
   try {
     const { stdout } = await execFileAsync(
-      process.execPath,
-      [binPath, 'outline', localPath, '--format', 'json'],
-      { timeout: 6000, maxBuffer: 2 * 1024 * 1024 },
+      anymdCmd.command,
+      [...anymdCmd.prefixArgs, 'outline', localPath, '--format', 'json'],
+      { timeout: 10000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
     );
     const parsed = JSON.parse(stdout) as { nodes?: AnymdOutlineNode[] };
     const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : [];

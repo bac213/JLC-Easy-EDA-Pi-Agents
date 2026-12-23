@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from '../dist/tools/sqliteCompat.js';
 import { LcscCatalogStore } from '../dist/tools/lcscCatalogStore.js';
 import { extractSeriesMetadata } from '../dist/tools/lcscParamParser.js';
 import { sanitizePartsMemoryConfig } from '../dist/tools/toolsConfig.js';

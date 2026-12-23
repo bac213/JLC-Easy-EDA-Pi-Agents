@@ -6,6 +6,9 @@ node_modules/
 # Build & release outputs
 dist/
 build/
+!packages/desktop/build/
+!packages/desktop/build/icon.ico
+!packages/desktop/build/icon.png
 out/
 target/
 .next/

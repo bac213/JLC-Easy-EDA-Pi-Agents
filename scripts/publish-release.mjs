@@ -15,6 +15,22 @@ const firstInstallOnly = new Set([
 const runtimeDirectories = new Set(['agent/workspaces', 'agent/migration-staging', 'pinion/data']);
 const piHomeAssets = new Set(['extensions', 'lessons', 'memory', 'models', 'prompts', 'subcircuits', 'mcp.json']);
 
+async function renameWithRetry(from, to) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err?.code !== 'EPERM' && err?.code !== 'EBUSY' && err?.code !== 'EACCES') throw err;
+      if (attempt === 6) throw err;
+      await new Promise((r) => setTimeout(r, attempt * 250));
+    }
+  }
+  throw lastErr;
+}
+
 async function lstat(file) {
   try {
     return await fs.lstat(file);
@@ -70,11 +86,11 @@ export async function publishRelease(stage, output, backup) {
       const saved = Boolean(await lstat(to));
       if (saved) {
         await fs.mkdir(path.dirname(previous), { recursive: true });
-        await fs.rename(to, previous);
+        await renameWithRetry(to, previous);
       }
       const move = { from, to, previous, saved, installed: false };
       moved.push(move);
-      await fs.rename(from, to);
+      await renameWithRetry(from, to);
       move.installed = true;
     }
   }
@@ -85,8 +101,8 @@ export async function publishRelease(stage, output, backup) {
     const rollbackErrors = [];
     for (const move of moved.reverse()) {
       try {
-        if (move.installed) await fs.rename(move.to, move.from);
-        if (move.saved) await fs.rename(move.previous, move.to);
+        if (move.installed) await renameWithRetry(move.to, move.from);
+        if (move.saved) await renameWithRetry(move.previous, move.to);
       } catch (rollbackError) {
         rollbackErrors.push(rollbackError);
       }

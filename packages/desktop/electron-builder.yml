@@ -1,17 +1,33 @@
 appId: com.jlc.eda.pi.agents
 productName: JLC EDA-Pi Agents
+compression: normal
 directories:
+  buildResources: build
   output: dist/installers
 files:
   - dist/*.js
   - dist/splash.html
+  - dist/icon.png
   - package.json
 afterPack: ./scripts/stage-runtime.cjs
 extraResources:
   - from: ../agent-daemon/dist
     to: runtime/agent/dist
     filter:
-      - '**/*.js'
+      - '*.js'
+      - 'bridge/**/*.js'
+      - 'ml/**/*.js'
+      - 'pcb/**/*.js'
+      - 'pcb/**/*.iife.txt'
+      - 'roles/**/*.js'
+      - 'runtime/**/*.js'
+      - 'scheduler/**/*.js'
+      - 'tools/**/*.js'
+  - from: ../agent-daemon/scripts
+    to: runtime/agent/scripts
+    filter:
+      - ort_worker.mjs
+      - ort_worker.py
   - from: ../../release/pinion
     to: runtime/pinion
     filter:
@@ -26,21 +42,52 @@ extraResources:
     filter:
       - bun
       - bun.exe
+      - .bun-version
   - from: ../agent-assets
     to: runtime/pi-assets
     filter:
       - extensions/**
       - prompts/**
       - lessons/**
+      - subcircuits/**
+      - models/**
       - memory/parts-vectors-seed.db
+  - from: ../../release/ext
+    to: runtime/ext
+    filter:
+      - '*.eext'
+  - from: ../../release/rag-models
+    to: runtime/rag-models
+    filter:
+      - '**/*'
 win:
+  icon: build/icon.ico
   target:
-    - nsis
-    - portable
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  artifactName: JLC-EDA-Pi-Agents-${version}-win-${arch}-setup.${ext}
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: JLC EDA-Pi Agents
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true
+  uninstallDisplayName: JLC EDA-Pi Agents ${version}
+portable:
+  artifactName: JLC-EDA-Pi-Agents-${version}-win-${arch}-portable.${ext}
 linux:
+  icon: build/icon.png
   target:
-    - AppImage
     - deb
+    - AppImage
   category: Development
 deb:
   maintainer: bac213 <bac213@users.noreply.github.com>

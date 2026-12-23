@@ -115,7 +115,7 @@ if (cmd === 'show') {
     for (const d of drifted) {
       console.error(`  - ${d.file}: "${d.version}"`);
     }
-    console.error(`Run: pnpm run version:set ${rootVer}`);
+    console.error(`Run: bun run version:set ${rootVer}`);
     process.exit(1);
   }
   console.log(`[version:check] OK: ${rows.length}/${rows.length} manifests synced at ${rootVer} (channel=${parseChannel(rootVer)})`);

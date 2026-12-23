@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './sqliteCompat.js';
 import { resolveMemoryDir,
   resolvePiHomeDir,
   type MemoryTrustLevel,
@@ -1240,6 +1240,8 @@ export function resolveDefaultVectorSeedPath(memoryDir: string, explicitDir: boo
   const localSeed = path.join(memoryDir, 'parts-vectors-seed.db');
   if (fs.existsSync(localSeed)) return localSeed;
   if (!explicitDir) {
+    const envSeed = process.env.EDA_SEED_VECTOR_PATH?.trim();
+    if (envSeed && fs.existsSync(envSeed)) return envSeed;
     try {
       const here = path.dirname(fileURLToPath(import.meta.url));
       const assetSeed = path.resolve(here, '..', '..', '..', 'agent-assets', 'memory', 'parts-vectors-seed.db');
