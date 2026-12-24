@@ -378,9 +378,33 @@ fn base_line_clear(
     true
 }
 
+fn base_octilinear_clear(
+    grid: &VoxelGrid3D,
+    z: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    net_id: u16,
+    allow_soft: bool,
+) -> bool {
+    let dx = x1 as isize - x0 as isize;
+    let dy = y1 as isize - y0 as isize;
+    let adx = dx.abs();
+    let ady = dy.abs();
+    if adx == 0 || ady == 0 || adx == ady {
+        return base_line_clear(grid, z, x0, y0, x1, y1, net_id, allow_soft);
+    }
+    let diag = adx.min(ady);
+    let mx = (x0 as isize + dx.signum() * diag) as usize;
+    let my = (y0 as isize + dy.signum() * diag) as usize;
+    base_line_clear(grid, z, x0, y0, mx, my, net_id, allow_soft)
+        && base_line_clear(grid, z, mx, my, x1, y1, net_id, allow_soft)
+}
+
 /// Start A* on the pad itself when the full trace width fits there.
-/// For wider traces leaving a fine-pitch pad (e.g. 0.5 mm power trace exiting a 0.35 mm Type-C pad),
-/// find the nearest full-width-clear escape cell(s) reachable by a clean base-width neck-down stub.
+/// For wider traces leaving a fine-pitch pad (e.g. 0.5-1.2 mm power trace exiting a 0.35 mm pad),
+/// find the nearest full-width-clear escape cell(s) reachable by a clean base-width octilinear neck-down stub.
 fn find_escape_cells(
     grid: &VoxelGrid3D,
     z: usize,
@@ -411,7 +435,7 @@ fn find_escape_cells(
         .map(|&(ox, oy)| ox.abs().max(oy.abs()))
         .max()
         .unwrap_or(1);
-    let max_r = (extra_r + 8).min(24);
+    let max_r = (extra_r + 16).min(48);
     let w = grid.width as isize;
     let h = grid.height as isize;
     // Keep up to 1 closest escape cell per directional sector (+X, -X, +Y, -Y)
@@ -445,7 +469,7 @@ fn find_escape_cells(
                 ) {
                     continue;
                 }
-                if !base_line_clear(grid, z, px, py, ux, uy, net_id, allow_soft) {
+                if !base_octilinear_clear(grid, z, px, py, ux, uy, net_id, allow_soft) {
                     continue;
                 }
                 sector_best[sector] = Some((ux, uy));
@@ -1257,8 +1281,26 @@ fn extract_geometry(
             track_width_nm
         }
     };
-    let start_stub_w = pad_stub_width(conn.from_bounds);
-    let end_stub_w = pad_stub_width(conn.to_bounds);
+    let (from_px, from_py) = grid.world_to_cell_clamped(conn.from_pt.x_nm, conn.from_pt.y_nm);
+    let (to_px, to_py) = grid.world_to_cell_clamped(conn.to_pt.x_nm, conn.to_pt.y_nm);
+    let from_escaped = !routed.start_is_trunk
+        && cells
+            .first()
+            .map_or(false, |&(_, gx, gy)| gx != from_px || gy != from_py);
+    let to_escaped = !routed.end_is_trunk
+        && cells
+            .last()
+            .map_or(false, |&(_, gx, gy)| gx != to_px || gy != to_py);
+    let start_stub_w = if from_escaped && track_width_nm > base_track_width_nm {
+        base_track_width_nm
+    } else {
+        pad_stub_width(conn.from_bounds)
+    };
+    let end_stub_w = if to_escaped && track_width_nm > base_track_width_nm {
+        base_track_width_nm
+    } else {
+        pad_stub_width(conn.to_bounds)
+    };
 
     // Group consecutive cells on the same layer into planar polylines, emitting vias at layer switches.
     let mut seg_start = 0usize;
@@ -1429,11 +1471,32 @@ fn emit_octilinear_segments(
 /// Run multi-layer 3D materialized routing with PathFinder negotiated congestion.
 pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, String> {
     let mut grid = VoxelGrid3D::new(req.window, req.grid_nm, req.layers.clone())?;
-    let base_track_width_nm = req
+    let min_conn_width_nm = req
         .connections
         .iter()
         .map(|c| c.effective_width_nm(req.track_width_nm))
         .fold(req.track_width_nm.max(1), i64::min);
+    // Keep base voxel grid at a fine-pitch neck-down floor (<= 0.15 mm) whenever fat power
+    // traces (> 0.20 mm) touch narrower pads or are wide power trunks (>= 0.35 mm), so
+    // `find_escape_cells` can legally neck-down out of fine-pitch QFN/SOT pads before widening.
+    let needs_neck_down = req.connections.iter().any(|c| {
+        let cw = c.effective_width_nm(req.track_width_nm);
+        if cw <= 200_000 {
+            return false;
+        }
+        let from_min = (c.from_bounds.max_x_nm - c.from_bounds.min_x_nm)
+            .abs()
+            .min((c.from_bounds.max_y_nm - c.from_bounds.min_y_nm).abs());
+        let to_min = (c.to_bounds.max_x_nm - c.to_bounds.min_x_nm)
+            .abs()
+            .min((c.to_bounds.max_y_nm - c.to_bounds.min_y_nm).abs());
+        (from_min > 0 && from_min < cw) || (to_min > 0 && to_min < cw) || cw >= 350_000
+    });
+    let base_track_width_nm = if needs_neck_down {
+        min_conn_width_nm.min(150_000)
+    } else {
+        min_conn_width_nm
+    };
     let base_clearance_nm = req
         .connections
         .iter()
@@ -1579,9 +1642,12 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // Via penalty equivalent to ~2.0 mm detour so same-layer direct routes always win when unobstructed
+    // Via penalty equivalent to ~2.0 mm detour so same-layer direct routes always win when unobstructed.
+    // Scale A* expansion budget with copper layer count (up to 8+ layers) so cross-board
+    // multi-layer detours converge instead of prematurely hitting BudgetExceeded at 180k pops.
     let via_cost = ((2_000_000 / grid.grid_nm).max(10) as u32) * 10;
-    let node_budget = 180_000usize;
+    let extra_layers = grid.layer_count().saturating_sub(2);
+    let node_budget = (240_000usize + extra_layers * 90_000usize).min(650_000usize);
 
     // Helper: convert candidate grid paths into collinear-collapsed primitives for exact 2x-nm witness checking.
     let paths_to_primitives = |g: &VoxelGrid3D,
@@ -4064,5 +4130,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn single_fat_power_net_auto_necks_down_from_fine_pitch_pad() {
+        // Reproduce real HiFi board VSYS failure: single 1.2 mm power net exiting a 0.3 mm x 0.6 mm
+        // fine-pitch QFN pad flanked by 0.65 mm-pitch neighbor pads on both sides!
+        let win = mk_box(0, 0, 6_000_000, 4_000_000);
+        let pad_at = |x: i64, y: i64| mk_box(x, y, 150_000, 300_000);
+        let p_src = PointNm { x_nm: -2_000_000, y_nm: 0 };
+        let p_dst = PointNm { x_nm: 3_000_000, y_nm: 0 };
+        let dst_bounds = mk_box(3_000_000, 0, 500_000, 500_000);
+        let req = Route3DRequest {
+            window: win,
+            usable: win,
+            grid_nm: 50_800,
+            layers: vec![1, 2, 16],
+            track_width_nm: 1_200_000, // 1.2 mm fat power net only!
+            clearance_nm: 150_000,
+            via_hole_nm: 300_000,
+            via_diameter_nm: 600_000,
+            allow_vias: true,
+            obstacles: vec![],
+            existing_lines: vec![],
+            pads: vec![
+                Pad3D { id: "U1.L".into(), net: "SIG_L".into(), layer: 1, center: PointNm { x_nm: -2_650_000, y_nm: 0 }, bounds: pad_at(-2_650_000, 0) },
+                Pad3D { id: "U1.VSYS".into(), net: "VSYS".into(), layer: 1, center: p_src, bounds: pad_at(-2_000_000, 0) },
+                Pad3D { id: "U1.R".into(), net: "SIG_R".into(), layer: 1, center: PointNm { x_nm: -1_350_000, y_nm: 0 }, bounds: pad_at(-1_350_000, 0) },
+                Pad3D { id: "C1.1".into(), net: "VSYS".into(), layer: 1, center: p_dst, bounds: dst_bounds },
+            ],
+            connections: vec![RouteConnection {
+                id: "c_vsys".into(),
+                net: "VSYS".into(),
+                from_layer: 1,
+                to_layer: 1,
+                from_pt: p_src,
+                to_pt: p_dst,
+                from_bounds: pad_at(-2_000_000, 0),
+                to_bounds: dst_bounds,
+                priority: 10,
+                width_nm: Some(1_200_000),
+                clearance_nm: Some(150_000),
+            }],
+            hints: vec![],
+            map_spec: None,
+        };
+        let res = route_3d_materialized(&req).unwrap();
+        assert!(res.unresolved.is_empty(), "fat VSYS trace must auto-neck-down cleanly: {:?}", res.unresolved);
+        assert!(res.tracks.iter().any(|t| t.width_nm == 150_000), "must emit safe neck-down escape stub");
+        assert!(res.tracks.iter().any(|t| t.width_nm == 1_200_000), "must widen back to 1.2mm trunk");
+        assert_eq!(res.verification.conflicts, Some(0), "must have 0 copper conflicts: {:?}", res.verification);
+    }
+
+    #[test]
+    fn eight_layer_stackup_routes_through_inner_layers_when_outer_blocked() {
+        // 8-layer board: Top(1), Bottom(2), Inner1..Inner6(15..20). Block L1, L2, L15, L16, L17, L18, L20
+        // with solid walls across x=0 so only L19 (Inner5) is open!
+        let win = mk_box(0, 0, 6_000_000, 3_000_000);
+        let wall = mk_box(0, 0, 400_000, 3_000_000);
+        let blocked_layers = [1, 2, 15, 16, 17, 18, 20];
+        let obstacles: Vec<Obstacle3D> = blocked_layers
+            .iter()
+            .map(|&layer| Obstacle3D { layer, net: "BLOCK".into(), bounds: wall })
+            .collect();
+        let p_a = PointNm { x_nm: -4_000_000, y_nm: 0 };
+        let p_b = PointNm { x_nm: 4_000_000, y_nm: 0 };
+        let pad_box = |p: PointNm| mk_box(p.x_nm, p.y_nm, 300_000, 300_000);
+        let req = Route3DRequest {
+            window: win,
+            usable: win,
+            grid_nm: 50_800,
+            layers: vec![1, 2, 15, 16, 17, 18, 19, 20],
+            track_width_nm: 150_000,
+            clearance_nm: 150_000,
+            via_hole_nm: 300_000,
+            via_diameter_nm: 600_000,
+            allow_vias: true,
+            obstacles,
+            existing_lines: vec![],
+            pads: vec![
+                Pad3D { id: "A".into(), net: "SIG8".into(), layer: 1, center: p_a, bounds: pad_box(p_a) },
+                Pad3D { id: "B".into(), net: "SIG8".into(), layer: 1, center: p_b, bounds: pad_box(p_b) },
+            ],
+            connections: vec![RouteConnection {
+                id: "c8".into(),
+                net: "SIG8".into(),
+                from_layer: 1,
+                to_layer: 1,
+                from_pt: p_a,
+                to_pt: p_b,
+                from_bounds: pad_box(p_a),
+                to_bounds: pad_box(p_b),
+                priority: 10,
+                width_nm: None,
+                clearance_nm: None,
+            }],
+            hints: vec![],
+            map_spec: None,
+        };
+        let res = route_3d_materialized(&req).unwrap();
+        assert!(res.unresolved.is_empty(), "8-layer route must escape through open Inner5(19): {:?}", res.unresolved);
+        assert!(res.tracks.iter().any(|t| t.layer == 19), "must route across Layer 19 (Inner5)");
+        assert!(res.vias.len() >= 2, "must drop vias from L1 to L19 and back");
+        assert_eq!(res.verification.conflicts, Some(0));
     }
 }

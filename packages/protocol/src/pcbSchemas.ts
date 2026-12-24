@@ -260,6 +260,7 @@ export type PcbModuleDigest = z.infer<typeof PcbModuleDigestSchema>;
 
 export const PcbConstraintsSchema = z.object({
   schema_version: z.literal('pcb-constraints/v1').default('pcb-constraints/v1'),
+  assembly_sides: z.enum(['single_top', 'double_sided']).optional(),
   locked_refs: z
     .array(
       z.object({
