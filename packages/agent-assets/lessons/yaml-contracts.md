@@ -76,9 +76,15 @@ nets:
   VDD_3V3: ["U1.5"]
 ```
 
-## 3. 位号、标称值与落盘规则
+## 3. 位号、标称值、网络命名与落盘规则
 - **全局连续短位号（禁止百位段跳号）**：`ref` 用简洁英文缩写 + 连续短序号（如 `U1`、`R1`、`C1`、`Q1`、`D1`、`FB1`、`SW1`、`TP1`），禁止下划线长变量名（如 `R_LED_R`、`C_VBUS1`），也**不要使用 `100/200/300` 百位段跳号**（会拉宽阻容丝印并制造空洞）。多模块按已有模块各前缀最大号顺延接续（派发简报与 `instantiate_subcircuit` 会自动给出下一可用号，`submit_artifact` 会拦截跨模块撞号）；全板完工后还可在 S4 终审用 `eda_sch_tidy(operations=["reannotate"])` 按图面从左到右统一重排并原子回写 `circuit.yaml`。
 - **纯标称 `value`（严禁把全部参数堆进 `value`）**：被动件 `value` **只写纯净标称值**（如 `"100nF"`、`"10uF"`、`"5.1k"`、`"10k"`），严禁把耐压/材质/精度/温漂塞进 `value`（如 `"100nF 50V X7R"`、`"5.1k 1%"` 会造成原理图宽字叠字并触发立创 EDA `ATTRMATCHCODE` 警告）；耐压、介质、精度、封装与功能一律写进 `note`。
+- **网络命名契约（决定下游自动识别标准电源/地/负压符号与直连干线）**：
+  - **正电源轨**：统一用标准前缀 `VCC_*` / `VDD_*` / `AVDD_*` / `DVDD_*` / `VBUS_*` / `VBAT_*` / `VSYS_*` 或电压名 `+5V` / `+3V3` / `3V3`（如 `VDD_3V3`、`AVDD_5V`、`DVDD_1V8`、`VBAT_RAW`）；**避免** `V1V8`、`VA_5V` 等非标准缩写前缀（否则下游 `eda_sch_connect` 无法自动识别为电源符号）。
+  - **负电源轨**：统一用 `VEE_*` / `VNEG_*` / `-5V` / `-12V`（如 `VEE_5V`、`VNEG_5V`、`-5V_ANA`）；**切勿**起成 `VAN_5V`（易误判为正 5V）。
+  - **地网络（按符号域区分）**：通用/数字地用 `GND`、`DGND`、`GND_*`、`*_GND`（如 `GND_BAT`，勿用 `BAT_NEG`）；模拟地用 `AGND`、`AGND_*`、`*_AGND`（如 `AGND_DAC`）；功率/大地用 `PGND`、`PGND_*`、`*_PGND`、`PE`。
+  - **局部串联/滤波中间节点**：磁珠→电感中间点、开关节点、反馈节点等仅同子块内部直连的节点，带 `_MID` / `_SW` / `_FB` / `_FILT` / `_NODE` 后缀且**不**列入 `ports`（如 `AVDD_5V_MID`、`BOOST_SW`），由下游直接物理连线。
+  - **控制/检测/普通信号**：必须带明确信号后缀（`_EN`、`_PG`、`_DET`、`_SENSE`、`_FAULT`、`_RST`、`_RSTB`、`_N`、`_CLK`、`_SCL`、`_SDA`、`_TX`、`_RX`、`_OUT`、`_IN`，如 `VBAT_SENSE`、`LBO_N`、`DAC_RSTB`），避免与电源前缀冲突。
 - **端口方向枚举、落网硬门禁与引脚精确映射**：`ports[].dir` 规范取值为 `in` / `out` / `inout` / `power`（模拟/基准/无源端口写 `inout`）；**所有非电源信号 `ports` 必须在 `nets` 中有同名条目及真实落网引脚，否则 `submit_artifact` 硬拦截报错**（仅本页不消耗的过路/透传电源轨如 `VBUS_5V` 可在 `spec` 注明“透传/过路/不消耗”作为非阻断提示放行）；`components` 必带已核验 `lcsc` 与 `eda_device_uuid`；`nets` 必须精确到 `位号.引脚号`（如 `U1.1`）。
 - **分步落盘防超时**：内容较长时，分 2~3 次调用 `submit_artifact`——先传 `finalize: false` 配合 `write_mode: "replace" | "append"` 写入/追加单文件，写完后再以 `finalize: true` 触发电气校验与状态流转。已经成功暂存的模块在网络重试或检查点调用中可以省略本次 `circuit_yaml/design_md`，工具会保留已有文件。首次调用仍需至少提供一项内容。
 - **蓝图修订权属**：`script` 子会话无权覆写 `circuit.yaml` 或 `design.md` 正文（仅追加施工记录）。局部修订（如极性调整、实测引脚号同步）由 `orchestrator` 直接调用 `submit_artifact` 落盘后再派发脚本。

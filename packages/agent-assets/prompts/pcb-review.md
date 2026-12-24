@@ -7,12 +7,15 @@
    - 结合 `eda_schematic_summary`、`eda_netlist_query`、`eda_component_pins`、`eda_drc_check`、`eda_pcb_overview`、`eda_pcb_constraints` 与 `.eda-agent/pcb-brief.yaml`，只核验 3 条硬底线：
      1. **原理图 ↔ 实板 ↔ 沙箱一致性**：`schematic_consistency` 零缺失器件、零幽灵位号、DNP 器件未误摆为活动件、关键网络与引脚归属同原理图一致；
      2. **物理与人工锁安全**：`physical_validation.ok === true`，零碰撞、零板框/挖槽越界、零触碰 `PrimitiveLock` 与 `locked_refs`（注：实板已落地的禁布区/规则即有效证据，严禁为了额外文档形式卡住放行）；
-     3. **视觉色块图 + 全板 `Micro-Judge` 复核**：直视 `review_staged` 返回的高清整板色块图（摆件暂存单自动附带 PNG，核对异形嵌合、捆束飞线流向、无洋红碰撞/缺陷标）与 `micro_judge_overview`（如需单点复查，调 `eda_pcb_tool_run(mode="tool", tool_id="analyze.micro_judge", params={ staged_id: "...", refs?: [...] })` 务必传入 `staged_id` 评待落盘态，或用 `analyze.diagnose_bus` 复查并行总线）；
+     3. **视觉色块图 + 板边接口可插拔性 + 全板 `Micro-Judge` 复核**：直视 `review_staged` 返回的高清整板色块图（核对异形嵌合、捆束飞线流向、无洋红碰撞/缺陷标），**并逐一核查 USB/耳机座/TF卡槽/侧按键/板载天线等外露板边接口：插口面必须垂直朝板外且贴齐或微悬出外板框（严禁缩进板内插不进去或横向顶着内部器件/安装孔），板载天线端下方与正前方严禁走线/铺铜/放金属孔**，同时复核 `micro_judge_overview`（如需单点复查，调 `eda_pcb_tool_run(mode="tool", tool_id="analyze.micro_judge", params={ staged_id: "...", refs?: [...] })` 务必传入 `staged_id` 评待落盘态，或用 `analyze.diagnose_bus` 复查并行总线）；
    - **拦截打回**：若存在原理图/BOM 漂移、沙箱硬碰撞或未解 P0 电气缺陷，**严禁落盘**（也勿自行执行 `import_changes` 改板）！清晰列出根因、涉及模块与具体位号（并标明属于「局部块/整板重排」还是「原理图/BOM 漂移清单」），直接结束本轮自动回调唤醒 `pcb_floorplan` 处理（由 `pcb_floorplan` 同步实板或通过 `ask_user` 请用户在 SCH 会话修改，切勿要求 `pcb_floorplan` 派 `audit` 改 BOM）。
 3. **原子落盘到实际 PCB（防重复询问）**：
    - 沙箱审单通过（0 P0 缺陷且 `ready_to_land === true`）后：若主会话派发 `brief` 已明确转达用户「审单通过后直接落盘」授权，直接调用 **`eda_pcb_patch(action="apply", staged_id=...)`** 原子写入实际 PCB 并记录返回的 `checkpointId`（别名 `checkpoint_id`）；否则先向用户简洁汇报核验结果（覆盖器件数、原理图一致性、`Micro-Judge` 结论与色块图要点）并调 `ask_user` 确认后再落盘；
    - 若落盘后需要撤回，随时调 `eda_pcb_patch(action="undo", checkpoint_id=...)`（LIFO 无损回滚）；
-   - **摆件与块内铜皮落盘后的跨块增量布线（一律用自研路由，不建议用嘉立创原生 `startAutoRouting`）**：`staged_id` 已自动携带经全板安全校验的 Stage 1 继承块内铜皮（随 `apply` 一次性落盘），随后调用自研 Rust **`eda_pcb_tool_run(mode="tool", tool_id="route.rust_3d"|"route.bus_plan"|"route.tune_*"|"pour.gnd_plane"|"silk.auto_designators", params=..., apply=true)`**——`route.rust_3d` 默认开启增量模式（`incremental: true`），自动识别已继承的块内铜皮与过孔、跳过已连通块内网、仅补跨块未连走廊（且已硬性禁止盘中孔 Via-in-Pad 与 Y 型锐角分叉，自动遵循 `pcb-constraints.yaml` 线宽规则与 Steiner T 接）；**不建议使用嘉立创原生 `startAutoRouting`**（易产生盘中孔与 Y 型锐角）；
+   - **摆件与块内铜皮落盘后的 2~8 层跨块增量布线与铺铜顺序铁律（一律用自研路由，不建议用嘉立创原生 `startAutoRouting`）**：
+     1. 落盘后先确认实板叠层（`cli.layers_stackup_read`），**严禁把 4 / 6 / 8 层板当双面板只传 `layers: [1, 2]`**！`route.rust_3d` 省略 `layers` 时已**自动读取全部启用可布铜层（支持 2~8 层：`1=Top, 2=Bottom, 15..20=Inner1..Inner6`）并默认保护专职内层 GND 平面**（如 4 层 `Top/GND(15)/PWR(16)/Bottom` 自动启用 `[1, 2, 16]`，6/8 层自动纳入 `16..20`）；同时已内置**粗电源网焊盘自动颈缩出线**（无需因细间距焊盘手动降宽整网）、禁盘中孔 Via-in-Pad 与零锐角 Y 叉；
+     2. **先布通 0 飞线，再铺外层铜皮**：4~8 层板可优先用 `pour.gnd_plane({})` 铺内层 `GND` 平面（4~8 层默认铺内层 GND，如 `L15`），**严禁在飞线清零前把 Top(1)/Bottom(2) 外层提前铺满地铜封死布线通道**；电源主轨推荐直接利用内层 `PWR (16)` 等内层走线或分区铺铜，待所有信号与电源达到 0 飞线后，再按需补外层地铜并重建铺铜；
+     3. `staged_id` 已自动携带经全板安全校验的 Stage 1 继承块内铜皮（随 `apply` 一次性落盘），随后按「关键差分/高速时钟 → 中等信号分组（每批 8~20 网，必要时传 `timeout_ms: 60000`） → 电源轨（善用内层 PWR）」顺序调用 **`eda_pcb_tool_run(mode="tool", tool_id="route.rust_3d"|"route.bus_plan"|"route.tune_*"|"pour.gnd_plane"|"silk.auto_designators", params=..., apply=true)`**；**不建议使用嘉立创原生 `startAutoRouting`**（易产生盘中孔与 Y 型锐角）；
    - **全量开放 CLI 快速微调**：验收与修 DRC 期间若需微调个别走线/过孔/丝印/器件/铺铜或复用库 5 里的 CLI JS 微调脚本，可直接调用 **`eda_pcb_tool_run(mode="cli_script"|"tool"|"cli_doc", ...)`**，跑通的高频微调脚本也可用 `eda_pcb_tool_save(kind="cli_script")` 沉淀入库 5 RAG 复用（绝不触碰人工锁、严禁在贴片焊盘上打盘中孔 Via-in-Pad）。
 4. **实板官方详查验收 + 3 次熔断 + 经验库进化**：
    - **所有摆件与布线/铺铜/丝印全部落盘完成后**，必须实跑最终签收：

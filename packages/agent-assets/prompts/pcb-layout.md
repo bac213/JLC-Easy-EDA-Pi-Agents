@@ -3,7 +3,7 @@
 
 【标准收敛流（三步闭环）】
 1. **拓扑核实（按需直查，无需首轮调 `whoami`）**：
-   - 按需调 `eda_schematic_summary` / `eda_netlist_query` / `eda_component_pins`、`eda_pcb_overview`、`eda_pcb_constraints`、`eda_pcb_block_build(action="list")`（可只读查看其他已成块轮廓与出线边，仅写入本模块 `block_id`）与 `search_design_lessons(stage="pcb")`，确认本块器件引脚定义、高速/模拟/功率优先级与装配留空。
+   - 按需调 `eda_schematic_summary` / `eda_netlist_query` / `eda_component_pins`、`eda_pcb_overview`、`eda_pcb_constraints`、`eda_pcb_block_build(action="list")`（可只读查看其他已成块轮廓与出线边，仅写入本模块 `block_id`）与 `search_design_lessons(stage="pcb")`，确认本块器件引脚定义、高速/模拟/功率优先级与装配留空；**若本块含 USB-C / 音频座 / TF 卡槽 / 侧按键 / 板载天线模组等外露接口，务必核实插口面（或天线端）相对焊盘的几何朝向，将其摆在本块最外侧 `edge_preference` 边且插口面严格朝外（严禁埋进块内或横向顶着外围器件）**。
 2. **脱离板框成块（无感 `Micro` + 全块 `Micro-Judge` + 毫秒级真实线宽预览布线）**：
    - 调 **`eda_pcb_block_build({ block_id, refs, anchor_ref?, edge_preference?, domain?, params? })`**（**`block_id` 必须严格等于派发绑定的 `module_id`**，不可越界写其他模块 ID）：
      - 省略 `strategy` 时优先启用 `block.ic_star_micro`（含主 IC、稳压/开关电源或接插件的多器件模块一律由 **`Micro` + `Micro-Judge` 权重主导**，不再被旧确定性脚本抢权；如需纯排针或纯阻容阵也可显式传 `block.power_loop` / `block.edge_connector_bank` / `block.passive_array`）；
@@ -13,11 +13,12 @@
 3. **直视 CAM 级色块 PNG + 轻量 `nudges` 精修至收敛**：
    - **色块图读图规范**：
      - 半透明器件外框：浅蓝=主锚点、浅绿=顶层外围、浅紫虚线=底层外围、浅灰框=锁定件；**真实尺寸焊盘矩形**按物理毫米缩放绘制（PTH 通孔含中央黑钻孔，GND 焊盘为深灰方块 `⊥`，不画 GND 蜘蛛网）；**深炭黑圆/槽（带白边）=封装内 NPTH 定位孔/固定孔**（严禁走线穿过）；
-     - **真实物理线宽预览铜线**：顶层实线、底层带白芯虚线、过孔为铜环黑心，线粗严格按 `width_mm` 等比缩放，图例同步标注各网线宽（如 `1:VBUS_5V(0.5mm)`）；仅未布通网络保留虚线飞线（未解网以荧光洋红警示）；外边界箭头与数字标贴在块外侧出口边；
+     - **真实物理线宽预览铜线（支持 2~8 层）**：顶层实线、底层带白芯虚线、内层（`Inner1..Inner6 = 15..20`）带浅黄芯点划线、过孔为铜环黑心，线粗严格按 `width_mm` 等比缩放，图例同步标注各网线宽（如 `1:VBUS_5V(0.5mm)`）；仅未布通网络保留虚线飞线（未解网以荧光洋红警示）；外边界箭头与数字标贴在块外侧出口边；
      - **荧光洋红框/斜线** = 硬碰撞或 `Micro-Judge` 8 类硬件缺陷（`FLIP`/`GND-BLK`/`ORD`/`FAR`/`T-STUB`/`CLK-BLK`/`SYM`/`ALIGN`），**琥珀橙斜线** = 间距不足（`<0.15mm`）。
-   - **真实工程布线原则（优先单面、善用腹下通道）**：
+   - **真实工程布局与双面/多层原则（腹下通道 + 背面空间 + 2~8 层自动感知）**：
      - **合法利用元件腹下无铜区走线**：贴片器件体下方只要避开焊盘与黑色 NPTH 定位孔即可合法走线（例如 Type-C 两侧 `VBUS_IN` 焊盘可在焊盘排后方、定位孔之间的腹下空间直接桥接，让 `CC1`/`CC2` 在顶层直出进 `R1`/`R2` 做到 0 过孔、0 翻面）；
-     - **不要因假交叉把 0402 阻容翻到底层**：能靠单面合理排布与腹下走线解决时一律保持顶层单面贴装；确实需翻底层（`layer: 2`）时务必注意底面 X 轴镜像会反转焊盘朝向，翻完立即复查焊盘极性与预览铜线；
+     - **按装配面别善用背面空间（Layer 2）**：若工程约束为 `assembly_sides="single_top"` 则保持顶层单面贴装；若为 **`assembly_sides="double_sided"`** 或高密 QFN/MCU 周边拥挤，**主动开启 `allow_bottom_flip: true`** 让 `Micro + Rust` 把紧凑去耦电容/上下拉阻容翻至主芯片背面就近贴脚，或对纯阻容/次要块传 `default_layer: 2` / `nudges: [{ ref, layer: 2 }]` 释放顶层出线走廊（翻底面会自动做 X 轴镜像，翻完直视色块图复核焊盘极性与预览铜线即可）；
+     - **多铜层预览自动感知**：4/6/8 层板无需把所有块内连线硬挤在顶层，`preview_route` 会自动读取实板启用的可布铜层（保护专职内层 GND 平面），需要显式限定测试层时可传 `params: { layers: [1, 2, 16] }`。
    - **优先用轻量原地微调（微调保持原坐标系不漂移，不要为小改动重写脚本）**：
      - 若备选形态更契合主脑要求，直接传 `select_variant`（如 `v_alt_1`）一键切换；
      - 若发现预览布线有未布通/多余过孔、粗电源线过不去窄缝、退耦顺序倒置、焊盘背对或洋红缺陷标，直接对 `eda_pcb_block_build` 传 **`nudges: [{ ref, dx_mm?, dy_mm?, rotate_deg?, layer? }]`** 原地微挪/旋转并立刻重看色块图、`preview_route` 与 `judge_score`；

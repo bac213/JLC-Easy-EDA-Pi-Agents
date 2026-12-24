@@ -1384,7 +1384,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       label: "保拓扑版面整修引擎（归位/重排/栅格/外框）",
       description: canReannotate
         ? "确定性保拓扑几何整修引擎：以「功能模块岛」为刚体原子平移器件+内部导线+旗标+端口+注释（自动保护跨模块桥接线不断线），内置整修前后网表不变量 Diff 门禁与自动回滚！支持 operations 任意组合：home_to_sheet（出页与撞标题栏模块刚体归位）、reflow_modules（全页宽松 2D 重排与居中）、snap_grid（Pin-First 真实引脚栅格对齐，避开半格器件陷阱）、sync_frames（按新位置自动重绘整齐模块外框+标题+简述并清残框）、clean_orphan_wires（仅清理0脚孤立废线）、reannotate（按图页顺序与从左到右/从上到下空间顺序两阶段无冲突连续重排位号 U1/R1/C1...，并原子同步更新所有模块 circuit.yaml）。强烈建议先传 dry_run=true 预览方案；若报 sheet_overflow=true 绝不强压叠图，当前图幅小于 A2（如 A4/A3）时优先调 eda_sch_edit(action='update_page', page_properties={ page_size: suggested_sheet_size, show_title_block: false }) 放大图幅后重试，若已扩图仍溢页或需拆页再调 ask_user 请用户拍板。"
-        : "确定性保拓扑单页几何整修引擎（仅限本专属页：home_to_sheet / reflow_modules / snap_grid / sync_frames / clean_orphan_wires，内置整修前后网表不变量 Diff 门禁与自动回滚；不提供跨页 reannotate）。建议先传 dry_run=true 预览。",
+        : "确定性保拓扑单页几何整修引擎（仅限本专属页：home_to_sheet / reflow_modules / snap_grid / sync_frames / clean_orphan_wires，内置整修前后网表不变量 Diff 门禁与自动回滚）。施工期可在无墙无限草稿桌上放心舒展画各子块，全部连线完工后调用 `operations=['reflow_modules']` 即可按物理连通子块自动扩图幅（A3→A2→A1）并整块平移居中排齐！",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({
@@ -1437,7 +1437,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           }),
         ),
         module_gap: Type.Optional(
-          Type.Number({ description: "重排时模块外框之间的目标间距（10 mil 单位），默认 110" }),
+          Type.Number({ description: "重排时模块外框之间的目标间距（10 mil 单位），reflow_modules 默认 150 留足呼吸感" }),
+        ),
+        auto_enlarge_sheet: Type.Optional(
+          Type.Boolean({ description: "reflow_modules 超出当前图幅时是否自动升级标准图幅（如 A3→A2→A1）并整块居中排齐，默认 true" }),
+        ),
+        split_subclusters: Type.Optional(
+          Type.Boolean({ description: "单模块页执行 reflow_modules 时是否按物理连通子块独立切分排齐（默认 true）" }),
         ),
         cluster_order: Type.Optional(
           Type.Array(Type.String(), {
@@ -1649,7 +1655,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_connect",
       label: "原理图避障连线与汇流旗标",
       description:
-        "声明式批量连线与挂旗标（支持 script 施工与 audit 挪件后重布；连线末尾自动执行毫秒级 `Draft-Judge` 实时微裁判，及时回报 `readability_index` 与倒立/穿件/撞字等定向修复建议）。规范：(1) 电源/地一律放 flags 挂标准 Power/GND 符号（严禁对电源/地用 ports/NET 标签或 eda_mutate；电源符朝上正立勿倒置，顶部边缘脚或干线上方竖放器件允许朝上 180° GND）；(2) 同页近距信号优先物理导线直连（已直连的局部内部节点保留自动网名即可），跨子块/跨页普通信号一律用方向准确的 ports（网络端口 IN/OUT/BI），不要用 NET 网络标号飞线；(3) 引脚顺向出线>=10单位（1格）防尖端90°直折、避让已放旗标与端口文字、防冗余U型自环、旗标/端口方向对齐与夹缝 L 形避让均由服务端自动完成，日常留空 style/rotation/stub/bend_y。",
+        "声明式批量连线与挂旗标（支持 script 施工与 audit 挪件后重布；连线末尾自动执行毫秒级 `Draft-Judge` 实时微裁判）。规范：(1) 同子块功率/滤波链（如电感→滤波电容排→测试点）可将水平输出脚与竖直电容排一起传进 `flags.pins` 自动汇成一根共享横干线 + 1 个电源符，或物理直连后在末端补挂 1 个旗标（已连线引脚可直接挂旗标）；(2) 电源/地用 flags 挂标准 Power/GND 符号，方向自然顺线对齐即可（不强求竖直朝上/朝下；多子单元如双运放支持 `U8.1:4` 精准寻址，传 `U8.8` 自动为各子单元就近挂符）；(3) 同页近距信号优先物理导线直连，跨子块/跨页普通信号一律用方向准确的 ports（IN/OUT/BI），避免手拆产生无终端的悬空纯坐标残线；日常留空 style/rotation/stub/bend_y。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -1678,11 +1684,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         flags: Type.Optional(
           Type.Array(
             Type.Object({
-              pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.2'（多引脚共享旗标请用 pins）" })),
+              pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.2' 或多子单元精准寻址 'U8.1:4'（多引脚共享干线/旗标请用 pins）" })),
               pins: Type.Optional(
                 Type.Array(Type.String(), {
                   description:
-                    "多个同网引脚共享同一条汇流母线与唯一一个电源/地/网标符号，如 ['J1.1','J1.2','J1.3','J1.4','J1.B1A12'] 或 ['C7.2','C8.2','C9.2']",
+                    "多个同网引脚共享同一条汇流干线与唯一一个电源/地符号（支持同侧引脚如 ['C7.2','C8.2','C9.2']，也支持水平输出脚+右侧竖直滤波电容排如 ['L2.2','C9.1','C10.1','C11.1','TP4.1'] 自动穿成一根连续横干线）",
                 }),
               ),
               net: Type.String({ description: "电源或地网络名，如 'GND'、'VCC_5V'、'VDD_3V3'" }),
@@ -1710,7 +1716,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               bend_y: Type.Optional(
                 Type.Number({
                   description:
-                    "可选水平引出后的竖直直角拐弯偏移（10 mil 单位，正值向上拐如 40 适合 VCC/顶脚 GND，负值向下拐如 -50 适合夹缝 GND 跨过下方导线）",
+                    "可选水平引出后的竖直直角拐弯偏移（10 mil 单位，仅在夹缝避让确有需要时传；日常请留空让符号自然顺线对齐，无需为强掰竖直而手动传值）",
                 }),
               ),
               rotation: Type.Optional(
@@ -4297,6 +4303,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           : {}),
         ...(canWriteAny
           ? {
+              assembly_sides: Type.Optional(
+                Type.Union([Type.Literal("single_top"), Type.Literal("double_sided")], {
+                  description:
+                    "贴片面别策略：single_top（仅顶面贴片）或 double_sided（允许双面贴片，自动解锁背面去耦/阻容翻面与底面次要块）",
+                }),
+              ),
               assembly_clearances: Type.Optional(
                 Type.Union(
                   [
@@ -5363,6 +5375,18 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         auto_polish: Type.Optional(
           Type.Boolean({ description: "是否启用 1 轮确定性反装自修（Micro-Judge 发现反装时自动试旋 180° 择优），默认 false（绝不私自改动权重或你的位姿，仅如实上报 Micro-Judge 告警）" }),
         ),
+        allow_bottom_flip: Type.Optional(
+          Type.Boolean({
+            description:
+              "是否允许 Micro + Rust pcb_legalize 自动将紧凑型去耦电容/上下拉阻容翻至底层（Layer 2）就近贴芯片背面；省略时自动遵循 pcb-constraints.yaml 中的 assembly_sides（double_sided 时自动开启）",
+          }),
+        ),
+        default_layer: Type.Optional(
+          Type.Union([Type.Literal(1), Type.Literal(2)], {
+            description:
+              "可选：指定本块 SMD 器件默认摆放面（1=顶层，2=底层）；传入 2 可一键将次要/阻容模块翻到底面，在宏观拼板中与顶面 SMD 模块正反叠放互不碰撞",
+          }),
+        ),
         title: Type.Optional(Type.String({ description: "可选：模块中文名称" })),
         anchor_ref: Type.Optional(Type.String({ description: "可选：主 IC 位号" })),
         edge_preference: Type.Optional(
@@ -5998,7 +6022,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               ),
             }
           : {}),
-        timeout_ms: Type.Optional(Type.Number({ description: "超时毫秒数（沙盒 100~5000，CLI 2000~45000）" })),
+        timeout_ms: Type.Optional(Type.Number({ description: "超时毫秒数（沙盒 100~5000，CLI 2000~45000，route.rust_3d 5000~90000）" })),
         session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -6006,6 +6030,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           AGENT_ROLE === "pcb_layout" && BOUND_MODULE_ID && !(typeof params.block_id === "string" && params.block_id.trim())
             ? BOUND_MODULE_ID
             : undefined;
+        const innerParamTimeout =
+          params.params && typeof params.params === "object" && typeof (params.params as Record<string, unknown>).timeout_ms === "number"
+            ? Number((params.params as Record<string, unknown>).timeout_ms)
+            : undefined;
+        const requestedTimeout =
+          typeof params.timeout_ms === "number"
+            ? params.timeout_ms
+            : innerParamTimeout ?? (params.tool_id === "route.rust_3d" ? 45000 : 40000);
+        const httpTimeoutMs = Math.max(65000, Math.min(120000, requestedTimeout + 20000));
         const result = (await postJson(
           "/api/eda/pcb/tools/run",
           {
@@ -6014,7 +6047,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...(defaultBlockId ? { block_id: defaultBlockId } : {}),
             ...(!canApplyTool ? { apply: false } : {}),
           },
-          60000,
+          httpTimeoutMs,
           signal,
         )) as Record<string, unknown>;
         const { preview_png_base64, ...rest } = result ?? {};

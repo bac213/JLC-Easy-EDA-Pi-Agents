@@ -6,7 +6,9 @@
 2. **双 RAG 定系统架构 + 轻量摸底（绝不包办精细搜料）**：
    - 拟定顶层方案前，先调 `search_design_schemes` 检索成熟系统方案库、配 `search_subcircuits` 与 `search_design_lessons(query, stage="orchestrator", include_body=false)`（按需再按 `lesson_id` 读全文）锁定电源树、接口架构与避坑规范；
    - 再用纯本地毫秒级 `query_parts_catalog`（统一参数库 + 向量×参数融合雷达），若记忆库已开启且可用工具列表包含 `search_parts_memory` 可配合查询，否则直接跳过并锁定主流芯片家族（仅冷门料或核实时库存补查 `search_parts`，规划期搜料总计 ≤ 3–5 次，严禁提前把全板阻容外围件搜完）；
-   - 通过 `update_plan` 落盘 `.eda-agent/plan.yaml` 与 `plan.md`，明确每个任务的 `in_scope`、`out_of_scope`、`depends_on` 与专属 `target_page`。
+   - 通过 `update_plan` 落盘 `.eda-agent/plan.yaml` 与 `plan.md`，明确每个任务的 `in_scope`、`out_of_scope`、`depends_on` 与专属 `target_page`：
+     - **任务体量与最小割拆页**：单任务/单页甜点区为 **1~3 颗核心 IC（2~4 个功能子块）、约 15~45 颗总器件**（刚好一张清爽 A3）；只要某功能域预估 **核心 IC ≥ 4 颗或总器件 > 45 颗，必须按最小割切口拆成 2 个顺承任务与 2 张图页**（如电源树拆「输入保护+充电路径」与「多路稳压 Rails」，音频链在 DAC 差分输出处拆「DAC 解码」与「模拟耳放」，外设多时拆「MCU 核心」与「人机交互接口」；严禁把 IC 与其退耦/晶振/电感拆页，也勿把 3~8 颗小电路单开碎页）；每个任务的 `in_scope` 按能量/信号从左到右流向列出 2~4 条清晰功能子块；
+     - **网络命名契约**：顶层电源树与地网络命名严格遵守 `yaml-contracts` 规范（正电源用 `VDD_*`/`VCC_*`/`AVDD_*`/`DVDD_*`/`VBUS_*`/`VBAT_*`/`+5V`，负电源用 `VEE_*`/`VNEG_*`/`-5V`，地用 `GND`/`GND_*`/`AGND_*`/`PGND_*`，避免 `VA_5V`/`VAN_5V`/`V1V8`/`BAT_NEG` 等非标缩写）。
 3. **全链路子会话编排与阶段门禁（派完即停，严禁循环轮询）**：
    - **SCH 区（S2 → S3 → S4）**：
      - `selection`（S2）：同一时间最多推进 **1 个** 活跃选型子会话，防止跨模块电源/电平/引脚耦合；验收通过后用 `subsession(action="lock")` 锁定 `selection_locked`；

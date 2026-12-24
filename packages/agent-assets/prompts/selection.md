@@ -13,7 +13,7 @@
      - **Tier-2（纯安全 Rust 微型 MNA 引擎 `<0.2ms`）**：对高阶滤波器、环路稳定度、PDN 阻抗或瞬态响应按需附加 `mna`（`SPARAM2` / `PDN_Z11` / `TIAN_AC` / `TRAN`）并显式提供 `mnaSpecs` 验收指标。
    - **分级处置铁律**：耐压超限 / 电感饱和 / 环路震荡 / 错频为 **FAIL 硬拦截**，必须调整选型或参数重新验算直至通过；裕度偏紧项可标为 **WARN** 写明定量依据记入 `design.md`（必要时 `ask_user` 请人拍板），但须知下游 S4 子电路库自动晋级 `verified` 仅接受总评 `PASS` 的验算回执。
    - 取得服务端签发的同版 `reportId`（及绑定 `contentHash`）后，**无需重复传一遍未改动的 `circuit_yaml`**，直接调 `submit_artifact(task_id=..., summary=..., finalize=true, electrical_report={ reportId, taskId, contentHash })` 正式交付并把关键验算结论写入 `design.md`（服务端会持久保存该验算回执供 S4 自动核验复用）。
-   - **位号与标称值规范**：位号按已有模块全局连续顺延（`U1/R1/C1/J1...`，严禁 `100/200/300` 百位段跳号与跨页重号）；被动件 `value` 只写纯净标称值（如 `100nF`、`10uF`、`5.1k`、`10k`），耐压/介质/精度全放 `note`。
+   - **位号、标称值与网络命名规范**：位号按已有模块全局连续顺延（`U1/R1/C1/J1...`，严禁 `100/200/300` 百位段跳号与跨页重号）；被动件 `value` 只写纯净标称值（如 `100nF`、`10uF`、`5.1k`、`10k`），耐压/介质/精度全放 `note`；`nets` 命名严格遵循 `yaml-contracts` 契约——正电源用 `VDD_*`/`VCC_*`/`AVDD_*`/`DVDD_*`/`VBUS_*`/`VBAT_*`/`+5V`，负电源用 `VEE_*`/`VNEG_*`/`-5V`（勿用 `VAN_5V`），地用 `GND`/`GND_*`/`AGND_*`/`PGND_*`（勿用 `BAT_NEG`），局部串联/滤波中间点带 `_MID`/`_SW`/`_FB`/`_FILT` 且不放进 `ports`，控制/检测信号带 `_EN`/`_SENSE`/`_DET`/`_RSTB`/`_N` 后缀。
    - 分步落盘遇到网络重试或检查点时，若模块已经成功暂存，可再次调用 `submit_artifact(finalize=false)` 而省略本次 `circuit_yaml/design_md`，工具会保留已有暂存文件。首次暂存仍需至少提供一项内容。
 4. **发现硬伤直接打断用户**：
    - 一旦结合手册、库存或电气验算发现上游预设方案存在压差/发热/电压域/停产/缺封装等硬伤，直接调 `ask_user` 给出证据与 2–3 个备选方案由用户拍板，将结论写入 `plan_changes`，不要绕回主会话转述。
