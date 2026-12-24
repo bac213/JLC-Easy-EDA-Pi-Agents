@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -159,6 +159,7 @@ export function SettingsModal({
   const [catalogProviders, setCatalogProviders] = useState<CatalogProvider[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogUpdatedAt, setCatalogUpdatedAt] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogQuery, setCatalogQuery] = useState("");
   const [selectedCatalogId, setSelectedCatalogId] = useState("minimax-cn-coding-plan");
   const [catalogApiKey, setCatalogApiKey] = useState("");
@@ -168,6 +169,20 @@ export function SettingsModal({
   const [usageBlocks, setUsageBlocks] = useState<UsageBlock[]>([]);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageFetchedAt, setUsageFetchedAt] = useState<string | null>(null);
+  const [usageError, setUsageError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const catalogAutoLoadedRef = useRef(false);
+  const catalogReqSeqRef = useRef(0);
+  const usageAutoLoadedRef = useRef(false);
+  const usageReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -195,58 +210,87 @@ export function SettingsModal({
   }, [loadConfig]);
 
   const loadCatalog = useCallback(async (refresh = false) => {
+    const seq = ++catalogReqSeqRef.current;
     setCatalogLoading(true);
+    setCatalogError(null);
     try {
       const res = await fetch(`/api/pi/catalog${refresh ? "?refresh=1" : ""}`, {
         cache: "no-store",
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          providers?: CatalogProvider[];
-          updatedAt?: string;
-        };
+      const data = (await res.json().catch(() => null)) as {
+        providers?: CatalogProvider[];
+        updatedAt?: string;
+        error?: string;
+      } | null;
+      if (!mountedRef.current || seq !== catalogReqSeqRef.current) return;
+      if (res.ok && data) {
         const list = data.providers ?? [];
         setCatalogProviders(list);
         setCatalogUpdatedAt(data.updatedAt ?? null);
-        if (list.length > 0 && !list.some((p) => p.id === selectedCatalogId)) {
-          setSelectedCatalogId(list[0].id);
-        }
+        setSelectedCatalogId((prev) =>
+          list.length > 0 && !list.some((p) => p.id === prev) ? list[0].id : prev,
+        );
+      } else {
+        setCatalogError(data?.error || `HTTP ${res.status}`);
       }
+    } catch (err) {
+      if (!mountedRef.current || seq !== catalogReqSeqRef.current) return;
+      setCatalogError(err instanceof Error ? err.message : String(err));
     } finally {
-      setCatalogLoading(false);
+      if (mountedRef.current && seq === catalogReqSeqRef.current) {
+        setCatalogLoading(false);
+      }
     }
-  }, [selectedCatalogId]);
+  }, []);
 
   const loadUsage = useCallback(async (refresh = false) => {
+    const seq = ++usageReqSeqRef.current;
     setUsageLoading(true);
+    setUsageError(null);
     try {
       const res = await fetch(`/api/pi/usage${refresh ? "?refresh=1" : ""}`, {
         cache: "no-store",
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          blocks?: UsageBlock[];
-          fetchedAt?: string;
-        };
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        blocks?: UsageBlock[];
+        fetchedAt?: string;
+        error?: string;
+      } | null;
+      if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
+      if (res.ok && data && data.ok !== false) {
         setUsageBlocks(data.blocks ?? []);
         setUsageFetchedAt(data.fetchedAt ?? null);
+      } else {
+        setUsageError(data?.error || `HTTP ${res.status}`);
       }
+    } catch (err) {
+      if (!mountedRef.current || seq !== usageReqSeqRef.current) return;
+      setUsageError(err instanceof Error ? err.message : String(err));
     } finally {
-      setUsageLoading(false);
+      if (mountedRef.current && seq === usageReqSeqRef.current) {
+        setUsageLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (editorMode === "catalog" && catalogProviders.length === 0 && !catalogLoading) {
+    if (editorMode === "catalog" && !catalogAutoLoadedRef.current) {
+      catalogAutoLoadedRef.current = true;
       void loadCatalog(false);
     }
-  }, [editorMode, catalogProviders.length, catalogLoading, loadCatalog]);
+  }, [editorMode, loadCatalog]);
 
   useEffect(() => {
-    if (section === "subscriptions" && usageBlocks.length === 0 && !usageLoading) {
+    if (section === "subscriptions" && !usageAutoLoadedRef.current) {
+      usageAutoLoadedRef.current = true;
       void loadUsage(false);
     }
-  }, [section, usageBlocks.length, usageLoading, loadUsage]);
+  }, [section, loadUsage]);
+
+  const visibleUsageBlocks = usageBlocks.filter(
+    (b) => b.status === "ok" || b.status === "rejected" || b.status === "error",
+  );
 
   const filteredCatalog = catalogProviders.filter((p) => {
     const q = catalogQuery.trim().toLowerCase();
@@ -720,6 +764,11 @@ export function SettingsModal({
                           {isZh ? "同步最新" : "Sync"}
                         </button>
                       </div>
+                      {catalogError && (
+                        <div className="rounded-xl border border-warning/35 bg-warning/10 px-3 py-2 text-[11.5px] text-warning-soft">
+                          {isZh ? `目录同步失败：${catalogError}` : `Catalog sync failed: ${catalogError}`}
+                        </div>
+                      )}
 
                       <div>
                         <input
@@ -1031,15 +1080,32 @@ export function SettingsModal({
                     </button>
                   </div>
 
-                  {usageLoading && usageBlocks.length === 0 ? (
-                    <div className="py-4 text-center text-[12px] text-fg-subtle">
+                  {usageLoading && visibleUsageBlocks.length === 0 && !usageFetchedAt ? (
+                    <div className="flex min-h-[56px] items-center justify-center text-center text-[12px] text-fg-subtle">
                       {isZh ? "正在查询各订阅剩余额度..." : "Checking subscription quotas..."}
+                    </div>
+                  ) : usageError && visibleUsageBlocks.length === 0 ? (
+                    <div className="flex min-h-[56px] items-center rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-3 text-[12px] text-warning-soft">
+                      {isZh
+                        ? `订阅用量查询失败：${usageError}`
+                        : `Failed to check subscription quotas: ${usageError}`}
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {usageBlocks
-                        .filter((b) => b.status === "ok" || b.status === "rejected" || b.status === "error")
-                        .map((b) => (
+                      {usageError && (
+                        <div className="rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-2 text-[11.5px] text-warning-soft">
+                          {isZh
+                            ? `刷新失败：${usageError}`
+                            : `Refresh failed: ${usageError}`}
+                        </div>
+                      )}
+                      {visibleUsageBlocks.map((b) => {
+                        const bodyLines =
+                          b.lines.length > 1 &&
+                          b.lines[0].toLowerCase().startsWith(b.name.toLowerCase())
+                            ? b.lines.slice(1)
+                            : b.lines;
+                        return (
                           <div
                             key={b.name}
                             className="rounded-xl border border-line bg-panel/70 px-3.5 py-2.5"
@@ -1061,17 +1127,19 @@ export function SettingsModal({
                                   : b.hint || b.detail || b.status}
                               </span>
                             </div>
-                            {b.lines.length > 0 && (
+                            {bodyLines.length > 0 && (
                               <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-fg-secondary">
-                                {b.lines.slice(1).join("\n") || b.lines.join("\n")}
+                                {bodyLines.join("\n")}
                               </pre>
                             )}
+                            {b.status === "ok" && b.hint && (
+                              <p className="mt-1 text-[11px] text-fg-faint">{b.hint}</p>
+                            )}
                           </div>
-                        ))}
-                      {usageBlocks.filter(
-                        (b) => b.status === "ok" || b.status === "rejected" || b.status === "error",
-                      ).length === 0 && (
-                        <div className="rounded-xl border border-dashed border-line px-3.5 py-3 text-[12px] text-fg-subtle">
+                        );
+                      })}
+                      {visibleUsageBlocks.length === 0 && (
+                        <div className="flex min-h-[56px] items-center rounded-xl border border-dashed border-line px-3.5 py-3 text-[12px] text-fg-subtle">
                           {isZh
                             ? "暂未检测到可查询额度的订阅账号（普通按量 Key 不会计入订阅窗口）。配置 Coding Plan 或完成 OAuth 登录后点击刷新即可显示。"
                             : "No active subscription meters detected yet."}

@@ -19,6 +19,15 @@ const nextConfig: NextConfig = {
   // the whole repo (including `release/agent/pi-home` credentials) into the
   // standalone output and nested `server.js` under `packages/pinion-ui/`.
   outputFileTracingRoot: import.meta.dirname,
+  // `app/api/pi/usage/route.ts` loads `pi-usage-meters/extensions/core.js` via
+  // runtime dynamic import so Turbopack does not bundle its peer deps; include
+  // the self-contained core file explicitly in standalone traces.
+  outputFileTracingIncludes: {
+    "/api/pi/usage": [
+      "./node_modules/pi-usage-meters/package.json",
+      "./node_modules/pi-usage-meters/extensions/core.js",
+    ],
+  },
   ...(allowedDevOrigins.length ? { allowedDevOrigins } : {}),
   // No serverExternalPackages needed: sqlite comes from the Bun runtime
   // itself (`bun:sqlite`), not from a native npm addon.

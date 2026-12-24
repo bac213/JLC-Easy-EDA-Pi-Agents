@@ -346,6 +346,19 @@ if (!cli.agentOnly) {
       await fs.cp(source, path.join(pinionReleaseDir, 'node_modules', name), { recursive: true });
     }
   }
+  // `app/api/pi/usage/route.ts` imports `pi-usage-meters/extensions/core.js` at runtime
+  // to avoid bundling its peer deps; guarantee the file is always staged alongside server.js.
+  const usageMetersSrc = path.join(pinionDir, 'node_modules', 'pi-usage-meters');
+  const usageMetersDst = path.join(pinionReleaseDir, 'node_modules', 'pi-usage-meters');
+  if (await exists(path.join(usageMetersSrc, 'extensions', 'core.js'))) {
+    await fs.mkdir(path.join(usageMetersDst, 'extensions'), { recursive: true });
+    for (const relFile of ['package.json', 'LICENSE', path.join('extensions', 'core.js')]) {
+      const from = path.join(usageMetersSrc, relFile);
+      if (await exists(from)) {
+        await fs.copyFile(from, path.join(usageMetersDst, relFile));
+      }
+    }
+  }
   // Next traces a developer's local `.env` into the standalone output. The
   // launcher supplies every variable the console needs, and a release must
   // not carry machine-specific absolute paths, so drop them here.

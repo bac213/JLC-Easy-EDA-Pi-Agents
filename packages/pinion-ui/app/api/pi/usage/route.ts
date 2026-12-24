@@ -6,18 +6,33 @@ import { NextResponse } from "next/server";
 type UsageLoaderFn = (ctx: unknown, refresh?: boolean) => Promise<unknown>;
 let cachedLoaderPromise: Promise<UsageLoaderFn> | null = null;
 
+async function resolveCorePath(): Promise<string> {
+  const rel = path.join("node_modules", "pi-usage-meters", "extensions", "core.js");
+  const candidates = [
+    path.join(process.cwd(), rel),
+    path.resolve(process.cwd(), "packages", "pinion-ui", rel),
+    path.resolve(process.cwd(), "..", rel),
+    path.resolve(process.cwd(), "..", "..", rel),
+  ];
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(
+    `pi-usage-meters runtime module not found (searched from ${process.cwd()})`,
+  );
+}
+
 async function getUsageLoader(): Promise<UsageLoaderFn> {
   if (!cachedLoaderPromise) {
     cachedLoaderPromise = (async () => {
       // Load at runtime so Turbopack does not try to bundle pi-usage-meters'
       // transitive peer dep (@earendil-works/pi-coding-agent -> quickjs-wasi).
-      const corePath = path.join(
-        process.cwd(),
-        "node_modules",
-        "pi-usage-meters",
-        "extensions",
-        "core.js",
-      );
+      const corePath = await resolveCorePath();
       const dynamicImport = new Function("u", "return import(u)") as (
         u: string,
       ) => Promise<{ createUsageLoader: (opts: unknown) => UsageLoaderFn }>;
@@ -31,7 +46,10 @@ async function getUsageLoader(): Promise<UsageLoaderFn> {
           return auth[provider] ?? null;
         },
       });
-    })();
+    })().catch((err) => {
+      cachedLoaderPromise = null;
+      throw err;
+    });
   }
   return cachedLoaderPromise;
 }
@@ -62,7 +80,7 @@ async function readJsonSafe<T>(filePath: string, fallback: T): Promise<T> {
 
 const DEFAULT_BASE_URLS: Record<string, string> = {
   minimax: "https://api.minimax.io/anthropic",
-  "minimax-cn": "https://api.minimax.cn/anthropic",
+  "minimax-cn": "https://api.minimaxi.com/anthropic",
   zai: "https://api.z.ai/api/paas/v4",
   "zai-coding-cn": "https://open.bigmodel.cn/api/coding/paas/v4",
   anthropic: "https://api.anthropic.com",
@@ -130,11 +148,15 @@ export async function GET(req: Request) {
       modelRegistry: {
         getProvider(providerId: string) {
           const found = resolveKeyFor(providerId);
+          const baseUrl =
+            found?.baseUrl ??
+            modelsDoc.providers?.[providerId]?.baseUrl ??
+            DEFAULT_BASE_URLS[providerId];
+          const models = baseUrl ? [{ baseUrl }] : [];
           return {
-            baseUrl:
-              found?.baseUrl ??
-              modelsDoc.providers?.[providerId]?.baseUrl ??
-              DEFAULT_BASE_URLS[providerId],
+            baseUrl,
+            getModels: () => models,
+            getAllModels: () => models,
           };
         },
         async getProviderAuth(providerId: string) {
@@ -152,20 +174,23 @@ export async function GET(req: Request) {
       fetchedAt?: string;
       blocks?: Array<{
         name: string;
-        status: string;
+        status?: string;
         lines?: string[];
         hint?: string;
         detail?: string;
       }>;
     };
 
-    const blocks = (data.blocks ?? []).map((b) => ({
-      name: b.name,
-      status: b.status,
-      lines: Array.isArray(b.lines) ? b.lines.map((l) => stripAnsi(l).trim()) : [],
-      hint: b.hint,
-      detail: b.detail,
-    }));
+    const blocks = (data.blocks ?? []).map((b) => {
+      const lines = Array.isArray(b.lines) ? b.lines.map((l) => stripAnsi(l).trim()) : [];
+      return {
+        name: b.name,
+        status: b.status ?? (lines.length > 0 ? "ok" : "nodata"),
+        lines,
+        hint: b.hint,
+        detail: b.detail,
+      };
+    });
 
     const googleUltra = auth["google-ai-ultra"];
     if (
