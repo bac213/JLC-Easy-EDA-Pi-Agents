@@ -465,10 +465,17 @@ export class LessonSkillStore {
         continue;
       }
       for (const file of files) {
+        const src = path.join(seedDir, file);
         const dst = path.join(this.lessonsDir, file);
-        if (fs.existsSync(dst)) continue;
         try {
-          fs.copyFileSync(path.join(seedDir, file), dst);
+          if (fs.existsSync(dst)) {
+            // Refresh built-in seed lessons whenever the shipped source file is newer than the cached copy
+            // (so dev edits & release upgrades take effect immediately without overwriting newer user edits).
+            const srcStat = fs.statSync(src);
+            const dstStat = fs.statSync(dst);
+            if (srcStat.mtimeMs <= dstStat.mtimeMs + 1000) continue;
+          }
+          fs.copyFileSync(src, dst);
         } catch {
           // ignore unreadable seed file
         }

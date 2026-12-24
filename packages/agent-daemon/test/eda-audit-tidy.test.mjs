@@ -1168,11 +1168,19 @@ test('schematic worktree isolation: ensureOrCreateSchematicPage, FIFO createCanv
   assert.equal(activeUuid, p2.pageUuid);
 });
 
-test('0.1-inch 2D grid A* forbids 180-degree hair-spikes on horizontal-to-flush-vertical pins & snaps all turns to 10-grid', () => {
-  // Exact P1_Power_USB regression: U1.1 (610,630, LEFT 180°) -> R6.1 (420,630, UP 90°)
-  const route = routeOrthogonalWire(
+test('0.1-inch 2D grid A* allows clean collinear perpendicular tap AND forbids 180-degree hair-spikes on offset routes', () => {
+  // Flush collinear tap: U1.1 (610,630, LEFT 180°) -> R6.1 (420,630, UP 90°) connects straight cleanly without ear detour
+  const flushRoute = routeOrthogonalWire(
     { x: 610, y: 630, rotation: 180, hasPinDirection: true },
     { x: 420, y: 630, rotation: 90, hasPinDirection: true },
+  );
+  const flushSegs = Array.isArray(flushRoute[0]) ? flushRoute : [flushRoute];
+  assert.deepEqual(flushSegs, [[610, 630, 420, 630]]);
+
+  // Offset horizontal-to-vertical pins: U1.1 (610,630, LEFT 180°) -> R6.1 (420,610, UP 90°)
+  const route = routeOrthogonalWire(
+    { x: 610, y: 630, rotation: 180, hasPinDirection: true },
+    { x: 420, y: 610, rotation: 90, hasPinDirection: true },
   );
   const segs = Array.isArray(route[0]) ? route : [route];
   assert.ok(segs.length >= 2, `expected routed polyline, got ${JSON.stringify(segs)}`);

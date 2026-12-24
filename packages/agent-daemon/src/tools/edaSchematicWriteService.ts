@@ -6,12 +6,14 @@ import {
   computeCanvasOccupancy,
   computeSheetSafeAreaLive,
   dirVectorFromRotation,
+  discoverSymbolSubParts,
   expandBBox,
   formatCompactSymbolSummary,
   getSymbolGeometry,
   mergeBBoxes,
   normalizeRotation90,
   pointOnSegment,
+  resolveSubPartShorthand,
   roundHalf,
   routeOrthogonalWire,
   SCHEMATIC_GRID,
@@ -37,6 +39,8 @@ import {
   DEFAULT_NEW_PAGE_PROPERTIES,
   ensureOrCreateSchematicPage,
   ensureTargetSchematicPage,
+  fetchAllSchematicComponents,
+  fetchAllSchematicWires,
   renameSchematicPageVerified,
   resolveSourcePageIdentity,
   waitForProjectTreeReady,
@@ -62,7 +66,8 @@ import {
   type LiveDraftJudgeFeedback,
   type NormalizedDraftNet,
 } from './schNeuralAdvisor.js';
-export { ensureTargetSchematicPage };
+import { classifyPowerOrGroundNet } from './schNetClassifier.js';
+export { classifyPowerOrGroundNet, ensureTargetSchematicPage };
 
 const LCSC_SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
 const LCSC_ID_RE = /^C\d{3,}$/i;
@@ -427,21 +432,84 @@ async function fetchPinsForPrimitive(
   }
 }
 
-function registerPinsInMap(pinMap: Map<string, PinLocation>, pins: PinLocation[]): void {
+function extractSubPartUnitIndex(subPartName?: string): number | null {
+  if (!subPartName) return null;
+  const m = /\.(\d+)$/.exec(subPartName.trim());
+  if (m) return Number(m[1]);
+  const ml = /\.([A-Z])$/i.exec(subPartName.trim());
+  if (ml) return ml[1].toUpperCase().charCodeAt(0) - 64;
+  return null;
+}
+
+function registerPinsInMap(
+  pinMap: Map<string, PinLocation>,
+  pins: PinLocation[],
+  opts?: { subPartName?: string; pinMapAll?: Map<string, PinLocation[]> },
+): void {
+  const unitIdx = extractSubPartUnitIndex(opts?.subPartName);
+  const unitLetter = unitIdx && unitIdx >= 1 && unitIdx <= 26 ? String.fromCharCode(64 + unitIdx) : undefined;
+  const pushAll = (key: string, pin: PinLocation) => {
+    if (!opts?.pinMapAll) return;
+    const arr = opts.pinMapAll.get(key) ?? [];
+    if (!arr.some((p) => p.primitiveId === pin.primitiveId && p.pinNumber === pin.pinNumber)) {
+      arr.push(pin);
+      opts.pinMapAll.set(key, arr);
+    }
+  };
+
   for (const pin of pins) {
     const des = pin.designator.toUpperCase();
+    const pid = pin.primitiveId;
     if (pin.pinNumber) {
+      const numUp = pin.pinNumber.toUpperCase();
       pinMap.set(`${des}.${pin.pinNumber}`, pin);
-      pinMap.set(`${des}.${pin.pinNumber.toUpperCase()}`, pin);
+      pinMap.set(`${des}.${numUp}`, pin);
+      pushAll(`${des}.${pin.pinNumber}`, pin);
+      pushAll(`${des}.${numUp}`, pin);
+      if (pid) {
+        pinMap.set(`${pid.toUpperCase()}.${pin.pinNumber}`, pin);
+        pinMap.set(`${pid.toUpperCase()}.${numUp}`, pin);
+      }
+      if (unitIdx) {
+        pinMap.set(`${des}.${unitIdx}:${pin.pinNumber}`, pin);
+        pinMap.set(`${des}.${unitIdx}:${numUp}`, pin);
+      }
+      if (unitLetter) {
+        pinMap.set(`${des}${unitLetter}.${pin.pinNumber}`, pin);
+        pinMap.set(`${des}${unitLetter}.${numUp}`, pin);
+      }
     }
-    if (pin.pinName && !pinMap.has(`${des}.${pin.pinName.toUpperCase()}`)) {
-      pinMap.set(`${des}.${pin.pinName.toUpperCase()}`, pin);
+    if (pin.pinName) {
+      const nameUp = pin.pinName.toUpperCase();
+      if (!pinMap.has(`${des}.${nameUp}`)) {
+        pinMap.set(`${des}.${nameUp}`, pin);
+      }
+      pushAll(`${des}.${nameUp}`, pin);
+      if (unitIdx && !pinMap.has(`${des}.${unitIdx}:${nameUp}`)) {
+        pinMap.set(`${des}.${unitIdx}:${nameUp}`, pin);
+      }
+      if (unitLetter && !pinMap.has(`${des}${unitLetter}.${nameUp}`)) {
+        pinMap.set(`${des}${unitLetter}.${nameUp}`, pin);
+      }
     }
   }
 }
 
 function lookupPinInMap(pinMap: Map<string, PinLocation>, spec: string): PinLocation | null {
-  const parsed = parsePinRef(spec);
+  const cleaned = spec.trim();
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0 && colonIdx < cleaned.length - 1) {
+    const left = cleaned.slice(0, colonIdx).trim().toUpperCase();
+    const right = cleaned.slice(colonIdx + 1).trim();
+    return (
+      pinMap.get(`${left}:${right}`) ??
+      pinMap.get(`${left}:${right.toUpperCase()}`) ??
+      pinMap.get(`${left}.${right}`) ??
+      pinMap.get(`${left}.${right.toUpperCase()}`) ??
+      null
+    );
+  }
+  const parsed = parsePinRef(cleaned);
   if (!parsed) return null;
   return (
     pinMap.get(`${parsed.designator}.${parsed.pin}`) ??
@@ -711,18 +779,15 @@ export async function collectPageGeometryContext(
   rawComps: Array<Record<string, unknown>>;
   obstacles: PlacedObstacle[];
   pinMap: Map<string, PinLocation>;
+  pinMapAll: Map<string, PinLocation[]>;
   allPins: PinLocation[];
 }> {
-  const rawComps =
-    rawCompsInput ??
-    (((await bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000)) as
-      | Array<Record<string, unknown>>
-      | undefined) ??
-      []);
+  const rawComps = rawCompsInput ?? (await fetchAllSchematicComponents(bridge));
   const comps = Array.isArray(rawComps) ? rawComps : [];
   const partComps = comps.filter((c) => str(c.componentType) === 'part');
 
   const pinMap = new Map<string, PinLocation>();
+  const pinMapAll = new Map<string, PinLocation[]>();
   const allPins: PinLocation[] = [];
   const obstacles: PlacedObstacle[] = [];
 
@@ -757,7 +822,7 @@ export async function collectPageGeometryContext(
       const rot = normalizeRotation90(Number(c.rotation ?? 0));
       const mirror = Boolean(c.mirror);
       const pins = await fetchPinsForPrimitive(bridge, pid, des);
-      registerPinsInMap(pinMap, pins);
+      registerPinsInMap(pinMap, pins, { subPartName: str(c.subPartName) || undefined, pinMapAll });
       for (const p of pins) allPins.push(p);
 
       const lcsc = extractDeviceLcsc(c);
@@ -787,7 +852,7 @@ export async function collectPageGeometryContext(
     }),
   );
 
-  return { rawComps: comps, obstacles, pinMap, allPins };
+  return { rawComps: comps, obstacles, pinMap, pinMapAll, allPins };
 }
 
 // ============================================================================
@@ -878,38 +943,40 @@ export interface SuggestedStartHint {
 export function computeSuggestedPreviewStart(
   safeArea: SheetSafeArea,
   occupancy?: CanvasOccupancySummary,
+  plannedComponentCount?: number,
 ): SuggestedStartHint {
   if (occupancy) {
-    if (occupancy.suggest_new_page) {
-      return {
-        suggest_new_page: true,
-        note: occupancy.suggest_enlarge_sheet
-          ? `当前页 (${safeArea.page_size ?? 'A4'}) 净空偏紧，可先调 eda_sch_edit(action="update_page", page_properties={ page_size: "${occupancy.suggest_enlarge_sheet}", show_title_block: false }) 放大图幅并关闭明细表；若需独立拆页再调 create_page。`
-          : '当前页净空已较满，建议调用 eda_sch_edit(action="update_page") 扩大图幅或 create_page 新建原理图页后再起步。',
-      };
-    }
     const pick =
       occupancy.next_right_origin ??
-      occupancy.next_left_origin ??
       occupancy.next_above_origin ??
-      occupancy.next_below_origin;
+      occupancy.next_below_origin ??
+      occupancy.next_left_origin;
     if (pick) {
       return {
         x: snapGrid(pick[0], 10),
         y: snapGrid(pick[1], 10),
-        note: '页内已有器件，请直接从此净空起点开启当前 1 个微子块（2~5 颗）并连线，勿提前脑算后续子块坐标。',
+        note: '页内已有器件，请直接从此宽敞起点继续开启当前微子块（2~5 颗）并连线；施工期为无墙无限草稿桌，不必为了塞进当前图框挤压器件，全部连线完工后可调用 eda_sch_tidy(operations=["reflow"]) 自动扩图幅并整块排齐。',
       };
     }
+    // Wall-free infinite draft desk fallback: never force cramming when current sheet box is full!
+    const ob = occupancy.occupied_bbox;
+    return {
+      x: snapGrid(ob[2] + 280, 10),
+      y: snapGrid(ob[3] - Math.min(200, (ob[3] - ob[1]) * 0.25), 10),
+      note: '当前图框已较满，已为你分配右侧无墙草稿区起点继续舒展画图（严禁挤压器件！），全部连线完工后调用 eda_sch_tidy(operations=["reflow"]) 会自动升级图幅并整块平移居中排齐。',
+    };
   }
   const area =
     safeArea.recommended_main_area ??
     safeArea.drawable_bbox ?? { minX: 40, minY: 40, maxX: 1615, maxY: 1130 };
   const x = snapGrid(Math.min(area.maxX - 160, area.minX + 120), 10);
-  const y = snapGrid(area.minY + (area.maxY - area.minY) * 0.58, 10);
+  // Release top 40% of canvas on multi-block pages (>10 parts -> 0.80*H instead of 0.58*H)!
+  const yRatio = typeof plannedComponentCount === 'number' && plannedComponentCount > 10 ? 0.80 : 0.65;
+  const y = snapGrid(area.minY + (area.maxY - area.minY) * yRatio, 10);
   return {
     x,
     y,
-    note: '空白页推荐第 1 个微子块主干器件起步坐标：直接落笔当前 2~5 颗并连线，严禁在第一笔前心算全模块所有子块坐标。',
+    note: '空白页推荐第 1 个微子块主干器件起步坐标（已释放顶部画布区域）：直接落笔当前 2~5 颗并连线，无需为了省空间挤成一团；完工后可由 eda_sch_tidy(operations=["reflow"]) 整块排齐。',
   };
 }
 
@@ -1024,7 +1091,7 @@ export async function placeSchematicComponents(
       pageCheck.pageInfo,
     );
     const occupancy = computeCanvasOccupancy(previewCtx.obstacles, safeArea);
-    const suggestedStart = computeSuggestedPreviewStart(safeArea, occupancy);
+    const suggestedStart = computeSuggestedPreviewStart(safeArea, occupancy, comps.length);
     const errors: string[] = [...lcscRpcErrors];
     const previews: Array<{
       ref: string;
@@ -1043,15 +1110,20 @@ export async function placeSchematicComponents(
         errors.push(`${ref || '(未命名)'}: 无法解析器件（lcsc=${lcsc ?? '无'}）`);
         continue;
       }
+      const subParts = dev.symbolUuid
+        ? await discoverSymbolSubParts(bridge, dev.symbolUuid, dev.libraryUuid)
+        : [];
+      const resolvedSubPart = resolveSubPartShorthand(spec.sub_part, subParts, dev.name);
       let geom = dev.geometry;
-      if (spec.sub_part && dev.symbolUuid) {
-        geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
+      if (resolvedSubPart && dev.symbolUuid) {
+        geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, resolvedSubPart)) ?? geom;
       }
       const resolvedRef = ref || dev.name || dev.uuid;
       previews.push({
         ref: resolvedRef,
         ...(lcsc ? { lcsc } : {}),
         eda_device_uuid: dev.uuid,
+        ...(subParts.length > 1 ? { sub_parts: subParts } : {}),
         ...(geom ? { geometry: formatCompactSymbolSummary(geom) } : {}),
       });
       if (geom) previewGeomMap.set(resolvedRef, geom);
@@ -1272,7 +1344,7 @@ export async function placeSchematicComponents(
         if (prior) {
           placementDraftPrior = prior;
           if (unresolvedAutoCount > 0) {
-            const startHint = computeSuggestedPreviewStart(preSafeArea, preOccupancy);
+            const startHint = computeSuggestedPreviewStart(preSafeArea, preOccupancy, autoDraftInputs.length);
             const slots = planOrthogonalSlotsFromDraft(prior, preSafeArea, preCtx.obstacles, startHint, autoGeomMap, {
               components: autoDraftInputs,
               nets: activeDraftNetsForCheck,
@@ -1469,9 +1541,14 @@ export async function placeSchematicComponents(
       continue;
     }
 
+    const subPartsForPlace =
+      spec.sub_part && dev.symbolUuid
+        ? await discoverSymbolSubParts(bridge, dev.symbolUuid, dev.libraryUuid)
+        : [];
+    const resolvedSubPart = resolveSubPartShorthand(spec.sub_part, subPartsForPlace, dev.name);
     let geom = dev.geometry;
-    if (spec.sub_part && dev.symbolUuid) {
-      geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, spec.sub_part)) ?? geom;
+    if (resolvedSubPart && dev.symbolUuid) {
+      geom = (await getSymbolGeometry(bridge, dev.symbolUuid, dev.libraryUuid, resolvedSubPart)) ?? geom;
     }
 
     let x: number;
@@ -1543,7 +1620,7 @@ export async function placeSchematicComponents(
             { uuid: dev.uuid, libraryUuid: dev.libraryUuid },
             x,
             y,
-            spec.sub_part || undefined,
+            resolvedSubPart || undefined,
             edaCreateRotation,
             mirror,
             addIntoBom,
@@ -1557,9 +1634,7 @@ export async function placeSchematicComponents(
         // leaving an unnamed `U?` ghost at (x, y) that blocks retries. Check the canvas and adopt it!
         if (/REQUEST_TIMEOUT|timed\s*out|超时/i.test(msg)) {
           await new Promise((r) => setTimeout(r, 400));
-          const afterRaw = (await bridge
-            .callEda('sch_PrimitiveComponent.getAll', [], 8000)
-            .catch(() => undefined)) as Array<Record<string, unknown>> | undefined;
+          const afterRaw = await fetchAllSchematicComponents(bridge, { types: ['part'] }).catch(() => undefined);
           if (Array.isArray(afterRaw)) {
             const ghost = afterRaw.find((c) => {
               if (str(c.componentType).toLowerCase() !== 'part') return false;
@@ -1913,41 +1988,6 @@ export interface ConnectSchematicInput {
   no_connect?: string[];
   /** Optional toggle for live post-connect `Draft-Judge` micro-critic (default: true; degrades silently if ORT unavailable) */
   use_draft_judge?: boolean;
-}
-
-const SIGNAL_SUFFIX_RE =
-  /(?:_|^)(?:EN|EN\d*|DET|SENSE|SNS|ADC|MON|FB|PG|PGOOD|GOOD|OK|FLT|FAULT|INT|IRQ|RST|RESET|KEY|BTN|SW|CTRL|SEL|FLAG|STAT|CHG|NTC|TS|UVLO|OVP|OCP|PWM|CLK|SCL|SDA|TX|RX|MOSI|MISO|CS|CE|SHDN|SYNC|MODE|LIM|ILIM|ISET|TMR|ITERM)$/i;
-
-/**
- * Strictly classify whether a net name represents a Power or Ground rail.
- * Returns null for ordinary signal nets (including control/sense signals like VBUS_DET, PWR_EN, VBAT_ADC).
- */
-export function classifyPowerOrGroundNet(net: string): 'VCC' | 'GND' | 'AGND' | 'PGND' | null {
-  const up = net.trim().toUpperCase();
-  if (!up) return null;
-
-  if (/^(AGND|AVSS|GNDA|GND_A|GND_ANA|ANALOG_GND)$/.test(up)) return 'AGND';
-  if (/^(PGND|PE|EARTH|CHASSIS|SHIELD|GNDP|GND_P|GND_PWR|POWER_GND)$/.test(up)) return 'PGND';
-  if (/^(GND|DGND|SGND|VSS|GNDD|GND_.*|.*_GND)$/.test(up)) return 'GND';
-
-  // Exclude control / detect / feedback / sense signal names before matching power rail patterns
-  if (SIGNAL_SUFFIX_RE.test(up)) return null;
-
-  if (/^[+-]?\d+(?:\.\d+)?V\d*$/.test(up) || /^[+-]?[ADP]?\d+V\d+$/.test(up)) {
-    return 'VCC';
-  }
-  if (
-    /^[+-]?(?:VCC|VDD|VBUS|VBAT|VIN|VOUT|VSYS|VCORE|VPP|VEE|VUSB|VCHG|VPWR|BATT|VBATT|SYS_IN|SYS_PWR|SYS_5V|SYS_3V3|PWR_IN|PWR_OUT|PWR_5V|PWR_3V3|POWER)(?:$|[_0-9A-Z])/.test(
-      up,
-    )
-  ) {
-    return 'VCC';
-  }
-  if (/(?:_VCC|_VDD|_VBUS|_VBAT|_VSYS|_PWR|_POWER|_3V3|_5V|_1V8|_2V5|_12V|_24V|_3\.3V|_5\.0V)$/.test(up)) {
-    return 'VCC';
-  }
-
-  return null;
 }
 
 function inferFlagType(net: string, explicit?: FlagSpecInput['type']): 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET' {
@@ -2698,14 +2738,23 @@ export async function connectSchematicNets(
     return true;
   };
 
+  // Wall-free infinite draft desk support: if any component on the page sits outside the right/top sheet border
+  // during active construction, allow flags & ports on the draft desk (+X / +Y) while strictly protecting the
+  // left/bottom sheet origin border (minX/minY) and title block keepout!
+  const hasRightTopDraftDeskParts = Boolean(
+    sheetDrawable &&
+      obstacles.some(
+        (o) =>
+          o.fullBBox.maxX > sheetDrawable.maxX - 40 ||
+          o.fullBBox.maxY > sheetDrawable.maxY - 40,
+      ),
+  );
   const isPointInsideSheet = (x: number, y: number): boolean => {
     if (sheetDrawable) {
-      if (
-        x < sheetDrawable.minX + 5 ||
-        x > sheetDrawable.maxX - 5 ||
-        y < sheetDrawable.minY + 5 ||
-        y > sheetDrawable.maxY - 5
-      ) {
+      if (x < sheetDrawable.minX + 5 || y < sheetDrawable.minY + 5) {
+        return false;
+      }
+      if (!hasRightTopDraftDeskParts && (x > sheetDrawable.maxX - 5 || y > sheetDrawable.maxY - 5)) {
         return false;
       }
     }
@@ -2727,6 +2776,42 @@ export async function connectSchematicNets(
     const hit = lookupPinInMap(pinMap, spec);
     if (!hit) return null;
     return { x: hit.x, y: hit.y, rotation: hit.rotation, hasPinDirection: true };
+  };
+
+  /**
+   * Resolve a flag pin reference; if a plain designator.pin (e.g. `U8.8`) matches multiple sub-parts
+   * of the SAME multi-part component (`U8.1` and `U8.2` both having pin `8`), return ALL sub-part
+   * endpoints so each sub-unit receives its own clean local power flag (preventing `NUMBERTOPIN` DRC
+   * errors and ugly cross-sheet vertical wires).
+   */
+  const resolveFlagEndpoints = (spec: string): RouteEndpoint[] => {
+    const coord = parseCoordEndpoint(spec);
+    if (coord) return [coord];
+    const cleaned = spec.trim();
+    if (!cleaned.includes(':')) {
+      const parsed = parsePinRef(cleaned);
+      if (parsed) {
+        const hits =
+          pageCtx.pinMapAll.get(`${parsed.designator}.${parsed.pin}`) ??
+          pageCtx.pinMapAll.get(`${parsed.designator}.${parsed.pin.toUpperCase()}`);
+        if (hits && hits.length > 1) {
+          const uniqByPid = new Map<string, PinLocation>();
+          for (const h of hits) {
+            if (!uniqByPid.has(h.primitiveId)) uniqByPid.set(h.primitiveId, h);
+          }
+          if (uniqByPid.size > 1) {
+            return Array.from(uniqByPid.values()).map((h) => ({
+              x: h.x,
+              y: h.y,
+              rotation: h.rotation,
+              hasPinDirection: true,
+            }));
+          }
+        }
+      }
+    }
+    const single = resolveEndpoint(cleaned);
+    return single ? [single] : [];
   };
 
   const wireIds: string[] = [];
@@ -2755,9 +2840,7 @@ export async function connectSchematicNets(
   }
   const drawnWires: TrackedWireSegment[] = [];
   try {
-    const existingRawWires = (await bridge.callEda('sch_PrimitiveWire.getAll', [], 8000)) as
-      | Array<Record<string, unknown>>
-      | undefined;
+    const existingRawWires = await fetchAllSchematicWires(bridge);
     if (Array.isArray(existingRawWires)) {
       for (const rw of existingRawWires) {
         const wNet = str(rw.net).toUpperCase() || undefined;
@@ -3034,6 +3117,19 @@ export async function connectSchematicNets(
 
   // 1. Obstacle-aware orthogonal pin-to-pin wires
   const allPinPoints: Point2D[] = allPins.map((p) => ({ x: p.x, y: p.y }));
+  const allPinExitGates: Array<{ pinX: number; pinY: number; x: number; y: number; axis: 'H' | 'V' }> = [];
+  for (const p of allPins) {
+    const v = dirVectorFromRotation(p.rotation);
+    if (v.dx !== 0 || v.dy !== 0) {
+      allPinExitGates.push({
+        pinX: p.x,
+        pinY: p.y,
+        x: roundHalf(p.x + v.dx * SCHEMATIC_GRID),
+        y: roundHalf(p.y + v.dy * SCHEMATIC_GRID),
+        axis: v.dx !== 0 ? 'H' : 'V',
+      });
+    }
+  }
   const pinCountByPrim = new Map<string, number>();
   for (const o of obstacles) pinCountByPrim.set(o.primitiveId, o.pinCount);
   const pinByCoordKey = new Map<string, PinLocation>();
@@ -3082,6 +3178,7 @@ export async function connectSchematicNets(
       for (let j = 0; j < drawnWires.length; j++) {
         if (visited.has(j)) continue;
         const nxt = drawnWires[j];
+        if (cur.net && nxt.net && cur.net !== nxt.net) continue;
         if (
           pointOnSegment(cur.a, nxt.a, nxt.b, 0.5) ||
           pointOnSegment(cur.b, nxt.a, nxt.b, 0.5) ||
@@ -3215,9 +3312,15 @@ export async function connectSchematicNets(
       }
     }
 
-    // Anti-redundant U-loop guard: if p1 and p2 are already physically connected by existing wires
-    // and no new net label is being requested, skip drawing a duplicate parallel detour wire.
-    if (!wireNetLabel && w.style !== 'direct' && arePointsConnectedByDrawnWires(p1, p2)) {
+    // Anti-redundant U-loop guard: ONLY skip when BOTH endpoints are real component pins already
+    // physically connected by existing wires (never skip explicit coordinate corridor segments!).
+    if (
+      !wireNetLabel &&
+      w.style !== 'direct' &&
+      p1.hasPinDirection &&
+      p2.hasPinDirection &&
+      arePointsConnectedByDrawnWires(p1, p2)
+    ) {
       styleCorrections.push(
         `防自环跳过: ${w.from} 与 ${w.to} 已存在物理连通导线，已跳过重复拉线以避免产生冗余 U 形并联环。`,
       );
@@ -3272,10 +3375,10 @@ export async function connectSchematicNets(
         ? (p1.x - p2.x) * dirVectorFromRotation(p2.rotation).dx +
           (p1.y - p2.y) * dirVectorFromRotation(p2.rotation).dy
         : 1;
-      if (!rawCollinear || d1Raw <= 0.01 || d2Raw <= 0.01) {
+      if (!rawCollinear || d1Raw < -0.01 || d2Raw < -0.01 || (d1Raw <= 0.01 && d2Raw <= 0.01)) {
         effectiveStyle = undefined;
         styleCorrections.push(
-          `顺向出线保护: ${w.from} -> ${w.to} 的 style='direct' 会从裸引脚尖端直接 90° 贴身折弯/斜连/穿字，已自动改为正交顺向出线路由（日常请留空 style 由引擎自动避障）。`,
+          `顺向出线保护: ${w.from} -> ${w.to} 的 style='direct' 会向器件本体回折或斜连，已自动改为正交路由（日常请留空 style 由引擎自动避障）。`,
         );
       }
     }
@@ -3298,61 +3401,57 @@ export async function connectSchematicNets(
 
     try {
       const labelWidthHint = wireNetLabel ? Math.max(40, Math.min(90, wireNetLabel.length * 5.5)) : 0;
-
-      // Detect flush perpendicular pin-tip alignment:
-      // 1) Pin <-> Pin (e.g. R304.2(270°) flush with R305.1(180°), or R310.1(0°) flush with C304.1(90°))
-      // 2) Pin <-> Coord (e.g. horizontal rail (220,500) hitting vertical D306.2(450,500,90°) flush at dy=0,
-      //    or D305.2(470,660,0°) dropping vertically onto (470,600) with zero horizontal lead-out)
-      // NEVER bend 90° directly off a bare pin tip with zero green lead-out wire; keep strict pin-axis lead-out
-      // AND emit an actionable placement warning so the agent offsets the passive by 10~20 to form a clean T/+ junction.
-      const isCollinearFlush =
-        (Math.abs(routeStart.x - routeEnd.x) < 0.01 || Math.abs(routeStart.y - routeEnd.y) < 0.01) &&
-        Math.hypot(routeEnd.x - routeStart.x, routeEnd.y - routeStart.y) > 0.01;
-      if (isCollinearFlush && (routeStart.hasPinDirection || routeEnd.hasPinDirection)) {
-        const d1 = routeStart.hasPinDirection
-          ? (routeEnd.x - routeStart.x) * dirVectorFromRotation(routeStart.rotation).dx +
-            (routeEnd.y - routeStart.y) * dirVectorFromRotation(routeStart.rotation).dy
-          : 1;
-        const d2 = routeEnd.hasPinDirection
-          ? (routeStart.x - routeEnd.x) * dirVectorFromRotation(routeEnd.rotation).dx +
-            (routeStart.y - routeEnd.y) * dirVectorFromRotation(routeEnd.rotation).dy
-          : 1;
-        const p1Perp = routeStart.hasPinDirection && d2 > 0.01 && Math.abs(d1) <= 0.01;
-        const p2Perp = routeEnd.hasPinDirection && d1 > 0.01 && Math.abs(d2) <= 0.01;
-        if (p1Perp || p2Perp) {
-          const perpPt = p1Perp ? routeStart : routeEnd;
-          const perpMeta = pinByCoordKey.get(`${perpPt.x},${perpPt.y}`);
-          const perpObs = perpMeta ? obstacles.find((o) => o.primitiveId === perpMeta.primitiveId) : undefined;
-          const otherHasPinDir = p1Perp ? routeEnd.hasPinDirection : routeStart.hasPinDirection;
-          if (!perpObs || perpObs.pinCount <= 2 || !otherHasPinDir) {
-            const perpLabel = perpMeta ? `${perpMeta.designator}.${perpMeta.pinNumber}` : (p1Perp ? w.from : w.to);
-            const faceLabel = p1Perp ? (routeStart === p1 ? w.to : w.from) : (routeStart === p1 ? w.from : w.to);
-            const pVec = dirVectorFromRotation(perpPt.rotation);
-            const nudgeDesc =
-              Math.abs(pVec.dy) > 0.5
-                ? pVec.dy < 0
-                  ? '上移 +10~20'
-                  : '下移 -10~20'
-                : pVec.dx < 0
-                  ? '右移 +10~20'
-                  : '左移 -10~20';
-            styleWarnings.push(
-              `引脚同高平齐告警: ${perpLabel} 与 ${faceLabel} 正交脚尖同高平齐，缺少 10~20 绿线引出段（路由器保持严禁脚尖直接 90° 贴身折弯，因此已强制顺向引出绕弯）。请调用 eda_sch_edit(action="modify", cleanup_wires=true) 将 ${perpMeta?.designator ?? perpLabel} ${nudgeDesc}（或改用 align 自动退让 20，或将目标拐点沿引脚外推 20），留出可见短绿线再汇入干净的 T/十字节点。`,
-            );
-          }
-        }
-      }
+      const pinExitGuards = allPinExitGates
+        .filter(
+          (g) =>
+            (Math.abs(g.pinX - p1.x) > 0.5 || Math.abs(g.pinY - p1.y) > 0.5) &&
+            (Math.abs(g.pinX - p2.x) > 0.5 || Math.abs(g.pinY - p2.y) > 0.5),
+        )
+        .map((g) => ({ x: g.x, y: g.y, axis: g.axis }));
 
       const line = routeOrthogonalWire(routeStart, routeEnd, {
         style: effectiveStyle,
         bodyObstacles,
         forbiddenPins: allPinPoints,
+        forbiddenPinExits: pinExitGuards,
         avoidWireSegments: avoidWires,
         targetTrunkSegments,
         softPenaltyBoxes: textSoftBoxes,
         preferHorizontalForLabelWidth: labelWidthHint,
       });
+
+      // Instant 0ms local physical short check (catches Pass-2 fallback OR manual `style:'direct'` collinear/T-junction shorts immediately!)
+      const newSegs = extractRawWireSegments(line);
+      let detectedShortHint: string | null = null;
+      for (const [sa, sb] of newSegs) {
+        for (const [wa, wb] of avoidWires) {
+          if (segmentsFormUnintendedJunction(sa, sb, wa, wb, 0.5)) {
+            detectedShortHint = `与异网既有导线 (${wa.x},${wa.y})-(${wb.x},${wb.y}) 共线重叠或误 T 接`;
+            break;
+          }
+        }
+        if (detectedShortHint) break;
+        for (const fp of allPinPoints) {
+          if (
+            (Math.abs(fp.x - p1.x) <= 0.5 && Math.abs(fp.y - p1.y) <= 0.5) ||
+            (Math.abs(fp.x - p2.x) <= 0.5 && Math.abs(fp.y - p2.y) <= 0.5)
+          ) {
+            continue;
+          }
+          if (pointOnSegment(fp, sa, sb, 0.5)) {
+            detectedShortHint = `擦碰无关引脚 (${fp.x},${fp.y})`;
+            break;
+          }
+        }
+        if (detectedShortHint) break;
+      }
+
       await createWireSeg(line, wireNetLabel, rawWireNet);
+      if (detectedShortHint) {
+        styleWarnings.push(
+          `物理短路告警: 导线 ${w.from} -> ${w.to} ${detectedShortHint}，极可能造成不同网络物理短路！请立刻删改该导线或错开通道重连。`,
+        );
+      }
     } catch (err) {
       errors.push(`wire ${w.from} -> ${w.to}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -3960,8 +4059,22 @@ export async function connectSchematicNets(
           : 20;
 
     if (kind === 'NET') {
-      const sx = roundHalf(ep.x + vec.dx * stubLen);
-      const sy = roundHalf(ep.y + vec.dy * stubLen);
+      // Collision-safe stub length for NET-label fallback so a 50-unit vertical wire NEVER
+      // punches straight into a neighboring component pin below/above (preventing T3 DAC_AGND-style shorts)!
+      const netStubCandidates = Array.from(
+        new Set([stubLen, 30, 20, 10].filter((s) => s > 0 && s <= stubLen)),
+      );
+      let safeStub = 10;
+      for (const cand of netStubCandidates) {
+        const cx = roundHalf(ep.x + vec.dx * cand);
+        const cy = roundHalf(ep.y + vec.dy * cand);
+        if (segmentClearForStub(ep, ep, { x: cx, y: cy }, net)) {
+          safeStub = cand;
+          break;
+        }
+      }
+      const sx = roundHalf(ep.x + vec.dx * safeStub);
+      const sy = roundHalf(ep.y + vec.dy * safeStub);
       await createWireSeg([ep.x, ep.y, sx, sy], net, net);
       return;
     }
@@ -4145,23 +4258,72 @@ export async function connectSchematicNets(
         sidePinsForBend.length > 1
           ? analyzeHorizontalPinCrowding(ep.y, sidePinsForBend.map((p) => p.y), kind)
           : null;
+      const staggeredBendStubs = Array.from(
+        new Set([
+          Math.max(10, stubLen),
+          stubLen + 20,
+          stubLen + 40,
+          stubLen + 60,
+          stubLen + 80,
+          stubLen + 100,
+          20,
+          30,
+          40,
+          50,
+          60,
+          80,
+          100,
+          120,
+          10,
+        ]),
+      );
       if (
         await tryAutoLBend(
-          crowdingForBend?.bendCandidates ?? [snappedBendY, -snappedBendY, 30, -30, 50, -50],
-          [Math.max(10, stubLen), 20, 30, 40, 10],
+          crowdingForBend?.bendCandidates ?? [snappedBendY, -snappedBendY, 30, -30, 50, -50, 70, -70],
+          staggeredBendStubs,
           Boolean(crowdingForBend?.isTopBoundaryPin),
         )
       ) {
         styleCorrections.push(
-          `旗标避让: ${sourceLabel ?? '引脚'}(${net}) 指定的 stub=${stubLen}, bend_y=${snappedBendY} 发生碰撞，已自动调整至无冲突空旷位置。`,
+          `旗标避让: ${sourceLabel ?? '引脚'}(${net}) 指定的 stub=${stubLen}, bend_y=${snappedBendY} 发生碰撞，已自动阶梯错列调整至无冲突空旷位置。`,
         );
         return;
       }
 
-      // Last resort: place as requested but emit explicit warning so stacked flags / wire crossings are visible
+      // Safe fallback 1: try pure straight-outward staggered stub (no vertical leg that could merge into another net's vertical bus!)
+      const straightRot = resolveAlignedFlagRot(kind, ep.rotation, rotOpt, true, sourceLabel, net);
+      for (const sCand of [20, 30, 40, 50, 60, 80, 100, 120]) {
+        const sx = roundHalf(ep.x + vec.dx * sCand);
+        const sy = roundHalf(ep.y + vec.dy * sCand);
+        if (
+          segmentClearForStub(ep, ep, { x: sx, y: sy }, net) &&
+          !hasHardAnchorShort([ep], sx, sy, net) &&
+          !hasFlagCollision(ep, kind, sx, sy, straightRot, net)
+        ) {
+          await createWireSeg([ep.x, ep.y, sx, sy], undefined, net);
+          await createFlagAt(kind, net, sx, sy, straightRot, sourceLabel);
+          styleCorrections.push(
+            `旗标避让: ${sourceLabel ?? '引脚'}(${net}) 的 bend_y=${snappedBendY} 竖向通道已被异网占用，已改为水平错列直出 stub=${sCand} 防短路。`,
+          );
+          return;
+        }
+      }
+
+      // Last resort: ONLY place at requested (cornerX, tipY) if the wire itself is electrically short-free!
       const tipY = roundHalf(ep.y + snappedBendY);
       const bendWireDir = snappedBendY > 0 ? 90 : 270;
       const bendRot = resolveAlignedFlagRot(kind, bendWireDir, rotOpt, true, sourceLabel, net);
+      const reqBendEps: Point2D[] = horizAlreadyOnOwnRail ? [ep, cornerPt] : [ep];
+      const reqBendElecSafe =
+        (horizAlreadyOnOwnRail || segmentClearForStub(ep, ep, cornerPt, net)) &&
+        segmentClearForStub(reqBendEps, cornerPt, { x: cornerX, y: tipY }, net) &&
+        !hasHardAnchorShort(reqBendEps, cornerX, tipY, net);
+      if (!reqBendElecSafe) {
+        errors.push(
+          `短路拦截: ${sourceLabel ?? '引脚'}(${net}) 指定的 stub=${stubLen}, bend_y=${snappedBendY} 会与已有异网竖线/引脚在 x=${cornerX} 共线短路，已拒绝落线；请删掉旧残线或传不同 stub 错开列宽。`,
+        );
+        return;
+      }
       await createWireSeg(
         [
           [ep.x, ep.y, cornerX, ep.y],
@@ -4279,7 +4441,9 @@ export async function connectSchematicNets(
             crowding.isCrowded &&
             (await tryAutoLBend(
               crowding.bendCandidates,
-              crowding.isTopBoundaryPin || crowding.isBottomBoundaryPin ? [20, 30, 40, 10] : [10, 20, 30, 40],
+              crowding.isTopBoundaryPin || crowding.isBottomBoundaryPin
+                ? [20, 30, 40, 50, 60, 80, 10, 100]
+                : [20, 30, 40, 50, 60, 80, 100, 10],
               crowding.isTopBoundaryPin,
             ))
           ) {
@@ -4624,7 +4788,7 @@ export async function connectSchematicNets(
     }
   };
 
-  // Helper: place flag(s) across resolved pin list (auto-grouping by outward direction)
+  // Helper: place flag(s) across resolved pin list (supports mixed horizontal-feeder + vertical-cap-row shared rail!)
   const placeFlagEndpoints = async (
     resolved: RouteEndpoint[],
     rawRefs: string[],
@@ -4639,6 +4803,7 @@ export async function connectSchematicNets(
       await placeSinglePinFlag(resolved[0], net, kind, stubOpt, rotOpt, label, bendYOpt);
       return;
     }
+
     const byRot = new Map<number, RouteEndpoint[]>();
     for (const ep of resolved) {
       const r = normalizeRotation90(ep.rotation);
@@ -4646,6 +4811,81 @@ export async function connectSchematicNets(
       arr.push(ep);
       byRot.set(r, arr);
     }
+
+    // Shared horizontal rail fast-path (e.g. L2.2(0° right) + C9.1/C10.1/C11.1/TP4.1(90° up) -> ONE continuous rail + 1 flag!):
+    // Eliminates shattering a local filter/power chain into 3 isolated power flags.
+    if (kind === 'VCC' && byRot.size === 2 && byRot.has(90) && (byRot.has(0) || byRot.has(180))) {
+      const vertUp = byRot.get(90)!;
+      const horizDir: 0 | 180 = byRot.has(0) ? 0 : 180;
+      const horizGroup = byRot.get(horizDir)!;
+      if (horizGroup.length === 1 && vertUp.length >= 1) {
+        const feeder = horizGroup[0];
+        const minVx = Math.min(...vertUp.map((g) => g.x));
+        const maxVx = Math.max(...vertUp.map((g) => g.x));
+        const maxVy = Math.max(...vertUp.map((g) => g.y));
+        const minVy = Math.min(...vertUp.map((g) => g.y));
+        const feederOnCorrectSide =
+          (horizDir === 0 && feeder.x < minVx - 0.5) || (horizDir === 180 && feeder.x > maxVx + 0.5);
+        const yCloseEnough = feeder.y >= minVy - 20 && feeder.y <= maxVy + 80;
+        if (feederOnCorrectSide && yCloseEnough) {
+          const trunkY = roundHalf(feeder.y >= maxVy ? feeder.y : maxVy + 20);
+          const railMinX = Math.min(feeder.x, minVx);
+          const railMaxX = Math.max(feeder.x, maxVx);
+          const outerX = horizDir === 0 ? maxVx : minVx;
+          const feederCornerX = roundHalf(feeder.x + (horizDir === 0 ? 10 : -10));
+          const feederNeedsStep = Math.abs(feeder.y - trunkY) > 0.5;
+          const trunkStartX = feederNeedsStep ? feederCornerX : feeder.x;
+          const railStartX = Math.min(trunkStartX, minVx);
+          const railEndX = Math.max(trunkStartX, maxVx);
+
+          const feederOk = !feederNeedsStep
+            ? true
+            : segmentClearForStub(resolved, feeder, { x: feederCornerX, y: feeder.y }, net) &&
+              segmentClearForStub(resolved, { x: feederCornerX, y: feeder.y }, { x: feederCornerX, y: trunkY }, net);
+          const trunkOk = segmentClearForStub(
+            resolved,
+            { x: railStartX, y: trunkY },
+            { x: railEndX, y: trunkY },
+            net,
+          );
+          const dropsOk = vertUp.every(
+            (ep) =>
+              Math.abs(ep.y - trunkY) <= 0.5 ||
+              segmentClearForStub(resolved, ep, { x: ep.x, y: trunkY }, net),
+          );
+          const flagTipY = roundHalf(trunkY + 20);
+          const flagRot = resolveAlignedFlagRot(kind, 90, rotOpt, true, label, net);
+          const flagOk =
+            segmentClearForStub(resolved, { x: outerX, y: trunkY }, { x: outerX, y: flagTipY }, net) &&
+            !hasFlagCollision(resolved, kind, outerX, flagTipY, flagRot, net);
+
+          if (feederOk && trunkOk && dropsOk && flagOk && isPointInsideSheet(railMinX, trunkY) && isPointInsideSheet(railMaxX, flagTipY)) {
+            if (feederNeedsStep) {
+              await createWireSeg(
+                [
+                  [feeder.x, feeder.y, feederCornerX, feeder.y],
+                  [feederCornerX, feeder.y, feederCornerX, trunkY],
+                ],
+                undefined,
+                net,
+              );
+            }
+            if (railEndX - railStartX > 0.01) {
+              await createWireSeg([railStartX, trunkY, railEndX, trunkY], undefined, net);
+            }
+            for (const ep of vertUp) {
+              if (Math.abs(ep.y - trunkY) > 0.5) {
+                await createWireSeg([ep.x, ep.y, ep.x, trunkY], undefined, net);
+              }
+            }
+            await createWireSeg([outerX, trunkY, outerX, flagTipY], undefined, net);
+            await createFlagAt(kind, net, outerX, flagTipY, flagRot, label);
+            return;
+          }
+        }
+      }
+    }
+
     for (const [rot, grp] of byRot.entries()) {
       if (grp.length === 1) {
         await placeSinglePinFlag(grp[0], net, kind, stubOpt, rotOpt, label, bendYOpt);
@@ -4682,6 +4922,11 @@ export async function connectSchematicNets(
       );
     }
     const kind = inferFlagType(net, f.type);
+    if (kind === 'NET' && !f.type) {
+      styleWarnings.push(
+        `网络 '${net}' 未命中标准电源/地命名规范（如 VDD_*/AVDD_*/VEE_*/GND/AGND_*），已按导线网名标号处理；若为电源/地请改用规范名或显式传 type='VCC'|'GND'|'AGND'|'PGND'。`,
+      );
+    }
     const rawRefs = Array.from(
       new Set([...(f.pin ? [f.pin] : []), ...(Array.isArray(f.pins) ? f.pins : [])].map((s) => s.trim()).filter(Boolean)),
     );
@@ -4692,12 +4937,29 @@ export async function connectSchematicNets(
 
     const resolved: RouteEndpoint[] = [];
     const validRefs: string[] = [];
+    let multiSubPartExpanded = false;
     for (const refStr of rawRefs) {
-      const ep = resolveEndpoint(refStr);
-      if (!ep) {
+      const eps = resolveFlagEndpoints(refStr);
+      if (eps.length === 0) {
         errors.push(`flag ${refStr} (${net}): 未找到引脚 "${refStr}"`);
+      } else if (eps.length > 1) {
+        // Multi-part component sharing the same designator+pin (e.g. U8.1 & U8.2 both having pin 8):
+        // emit one independent local flag task per sub-part so they stay locally decoupled without cross-sheet long wires!
+        multiSubPartExpanded = true;
+        for (const ep of eps) {
+          pendingFlagTasks.push({
+            net,
+            kind,
+            resolved: [ep],
+            rawRefs: [refStr],
+            stub: f.stub,
+            rotation: f.rotation,
+            bend_y: f.bend_y,
+            explicitGroup: false,
+          });
+        }
       } else {
-        resolved.push(ep);
+        resolved.push(eps[0]);
         validRefs.push(refStr);
       }
     }
@@ -4711,7 +4973,7 @@ export async function connectSchematicNets(
       stub: f.stub,
       rotation: f.rotation,
       bend_y: f.bend_y,
-      explicitGroup: resolved.length > 1,
+      explicitGroup: !multiSubPartExpanded && resolved.length > 1,
     });
   }
 
@@ -5460,14 +5722,44 @@ export async function connectSchematicNets(
     }
   }
 
-  // Note: upward 180° GND is valid & clean (e.g. top-edge IC/header pins or vertical TVS above a bus rail),
-  // so do NOT warn on upward GND (which previously frightened agents into flipping vertical TVS parts sideways!).
-  // Only warn when a Power (VCC) symbol points downward upside-down.
-  if (upsideDownVccRefs.length > 0) {
-    const uniq = Array.from(new Set(upsideDownVccRefs)).slice(0, 8);
-    styleWarnings.push(
-      `画风提示: ${uniq.join('、')} 的电源符号朝下倒立；请遵守「上正下负」，调整器件朝向使电源符号在上方朝上。`,
-    );
+  // Rigid power/GND orientation nagging removed: horizontal flags, upward GND, and downward
+  // negative/op-amp supply flags are all valid schematic conventions.
+  void upsideDownGndRefs;
+  void upsideDownVccRefs;
+
+  // Detect unlabeled blind dangling coordinate wire tails created in this call (e.g. `Q3.1 -> 880,600` when taps end at 820)
+  const coordWireCandidates: Point2D[] = [];
+  for (const w of wires) {
+    if (w.net?.trim()) continue;
+    const c1 = parseCoordEndpoint(w.from);
+    const c2 = parseCoordEndpoint(w.to);
+    if (c1) coordWireCandidates.push({ x: c1.x, y: c1.y });
+    if (c2) coordWireCandidates.push({ x: c2.x, y: c2.y });
+  }
+  if (coordWireCandidates.length > 0 && drawnWires.length > 0) {
+    const reportedStubs = new Set<string>();
+    for (const pt of coordWireCandidates) {
+      const key = `${pt.x},${pt.y}`;
+      if (reportedStubs.has(key)) continue;
+      if (allPinPoints.some((p) => samePt(p, pt))) continue;
+      if (existingCanvasFlags.some((f) => samePt(f, pt))) continue;
+      if (usedFlagBoxes.some((fb) => fb.anchor != null && samePt(fb.anchor, pt))) continue;
+      let touchCount = 0;
+      let onInterior = false;
+      for (const dw of drawnWires) {
+        if (samePt(dw.a, pt) || samePt(dw.b, pt)) {
+          touchCount++;
+        } else if (pointOnSegment(pt, dw.a, dw.b, 0.5)) {
+          onInterior = true;
+        }
+      }
+      if (touchCount === 1 && !onInterior) {
+        reportedStubs.add(key);
+        styleWarnings.push(
+          `悬空线尾告警: 无标签导线端点 (${pt.x},${pt.y}) 未连接任何引脚/旗标/端口，存在悬空残线，请截短至最近 T 节点或删改。`,
+        );
+      }
+    }
   }
 
   // Process intentional No-Connect (NC) pins via official SCH_SourcePin.setNoConnect (v4.1.116+) or sch_PrimitivePin.modify fallback
@@ -5575,8 +5867,8 @@ export async function connectSchematicNets(
   if (input.use_draft_judge !== false && obstacles.length >= 2 && createdTotal > 0) {
     try {
       const [postCompsRaw, postWiresRaw] = await Promise.all([
-        bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000).catch(() => pageCtx.rawComps),
-        bridge.callEda('sch_PrimitiveWire.getAll', [], 8000).catch(() => []),
+        fetchAllSchematicComponents(bridge).catch(() => pageCtx.rawComps),
+        fetchAllSchematicWires(bridge).catch(() => []),
       ]);
       const compsArr = Array.isArray(postCompsRaw) ? (postCompsRaw as Array<Record<string, unknown>>) : pageCtx.rawComps;
       const wiresArr = Array.isArray(postWiresRaw) ? (postWiresRaw as Array<Record<string, unknown>>) : [];
@@ -6070,8 +6362,8 @@ export async function editSchematicPrimitives(
       // Safety check: open target page and verify it has 0 parts and 0 wires before deleting
       await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
       const [cRes, wRes] = await Promise.allSettled([
-        bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000),
-        bridge.callEda('sch_PrimitiveWire.getAll', [], 6000),
+        fetchAllSchematicComponents(bridge, { types: ['part'] }),
+        fetchAllSchematicWires(bridge),
       ]);
       const partCount =
         cRes.status === 'fulfilled' && Array.isArray(cRes.value)
@@ -6099,9 +6391,7 @@ export async function editSchematicPrimitives(
   const pageCheck = await ensureTargetSchematicPage(bridge, input.target_page);
   if (!pageCheck.ok) return { ok: false, error: pageCheck.error };
 
-  const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000)) as
-    | Array<Record<string, unknown>>
-    | undefined;
+  const rawComps = await fetchAllSchematicComponents(bridge);
   const comps = Array.isArray(rawComps) ? rawComps : [];
   const pidByDes = new Map<string, string>();
   const compByPid = new Map<string, Record<string, unknown>>();
@@ -6120,7 +6410,17 @@ export async function editSchematicPrimitives(
     const updates = Array.isArray(input.updates) ? input.updates : [];
     const wireUpdates = Array.isArray(input.wire_updates) ? input.wire_updates : [];
     const textUpdates = Array.isArray(input.text_updates) ? input.text_updates : [];
+    const strayDeleteCount =
+      (Array.isArray(input.primitive_ids) ? input.primitive_ids.length : 0) +
+      (Array.isArray(input.wire_ids) ? input.wire_ids.length : 0);
+    const strayDeleteMsg =
+      strayDeleteCount > 0
+        ? `参数误用: action='modify' 不会删除顶层 primitive_ids/wire_ids（共传入 ${strayDeleteCount} 项）；删除图元或导线请单独调用 action='delete'。`
+        : null;
     if (updates.length === 0 && wireUpdates.length === 0 && textUpdates.length === 0) {
+      if (strayDeleteMsg) {
+        return { ok: false, error: strayDeleteMsg, errors: [strayDeleteMsg] };
+      }
       return { ok: false, error: 'modify 必须提供 updates、wire_updates 或 text_updates 数组' };
     }
     const modified: Array<{
@@ -6136,6 +6436,9 @@ export async function editSchematicPrimitives(
     const wireModified: Array<{ wire_id: string; net?: string }> = [];
     const textModified: Array<{ text_id: string; x?: number; y?: number; content?: string }> = [];
     const errors: string[] = [];
+    if (strayDeleteMsg) {
+      errors.push(strayDeleteMsg);
+    }
 
     // Lazily inspect page text primitives when text_updates is provided OR when any updates[].primitive_id
     // is not a component/flag/port (so moving a note/title via updates=[{primitive_id, x, y}] works seamlessly!).
@@ -6187,9 +6490,7 @@ export async function editSchematicPrimitives(
     let cleanedStaleFlags = 0;
     if (input.cleanup_wires !== false && movedPidSet.size > 0) {
       try {
-        const rawWires = (await bridge.callEda('sch_PrimitiveWire.getAll', [], 8000)) as
-          | Array<Record<string, unknown>>
-          | undefined;
+        const rawWires = await fetchAllSchematicWires(bridge);
         const wireRecords = (Array.isArray(rawWires) ? rawWires : [])
           .map((w) => ({
             id: str(w.primitiveId || w.id),
@@ -6449,10 +6750,18 @@ export async function editSchematicPrimitives(
           registerPinsInMap(alignPinMap, finalPins);
         }
 
+        const finalRotation =
+          typeof baseProps.rotation === 'number'
+            ? (baseProps.rotation as number)
+            : typeof existing?.rotation === 'number'
+              ? normalizeRotation90(existing.rotation)
+              : undefined;
+
         modified.push({
           ref,
           primitive_id: pid,
           ...(moved ? { x: finalX, y: finalY } : {}),
+          ...(moved && finalRotation !== undefined ? { rotation: finalRotation } : {}),
           ...(finalPins ? { pins: finalPins.map(formatCompactPin) } : {}),
         });
       } catch (err) {
@@ -6519,7 +6828,7 @@ export async function editSchematicPrimitives(
       try {
         const [postCtx, postWiresRaw] = await Promise.all([
           collectPageGeometryContext(bridge),
-          bridge.callEda('sch_PrimitiveWire.getAll', [], 8000).catch(() => []),
+          fetchAllSchematicWires(bridge).catch(() => []),
         ]);
         const postSafeArea = await computeSheetSafeAreaLive(bridge, postCtx.rawComps, pageCheck.pageInfo);
         layoutWarnings = analyzeLayoutCollisions(postCtx.obstacles, postSafeArea, [], movedRefs);
@@ -6556,7 +6865,7 @@ export async function editSchematicPrimitives(
       try {
         const [postCtx, postWiresRaw] = await Promise.all([
           collectPageGeometryContext(bridge),
-          bridge.callEda('sch_PrimitiveWire.getAll', [], 8000).catch(() => []),
+          fetchAllSchematicWires(bridge).catch(() => []),
         ]);
         const wiresArr = Array.isArray(postWiresRaw) ? (postWiresRaw as Array<Record<string, unknown>>) : [];
         if (postCtx.obstacles.length >= 2 && wiresArr.length > 0) {
@@ -6641,6 +6950,106 @@ export async function editSchematicPrimitives(
     const deleted = { components: 0, wires: 0, texts: 0, rects: 0 };
     const errors: string[] = [];
 
+    // When deleting netflag/netport primitives, also auto-clean any dedicated dead-end stub wires
+    // that only existed to connect 1 pin (or T-tap) to those deleted flags/ports (prevents ghost stubs
+    // and catastrophic shorts when re-placing flags with new stubs/bend_y!).
+    const deletedFlagPts: Point2D[] = [];
+    for (const cid of compIds) {
+      const c = compByPid.get(cid);
+      const ct = str(c?.componentType).toLowerCase();
+      if (c && (ct === 'netflag' || ct === 'netport')) {
+        const fx = Number(c.x);
+        const fy = Number(c.y);
+        if (Number.isFinite(fx) && Number.isFinite(fy)) {
+          deletedFlagPts.push({ x: roundHalf(fx), y: roundHalf(fy) });
+        }
+      }
+    }
+    let cleanedFlagStubWires = 0;
+    if (deletedFlagPts.length > 0) {
+      try {
+        const rawWires = await fetchAllSchematicWires(bridge);
+        const explicitDelWires = new Set(wireIds);
+        const allWireRecords = rawWires
+          .map((w) => ({
+            id: str(w.primitiveId),
+            segs: extractRawWireSegments(w.line),
+          }))
+          .filter((w) => w.id && w.segs.length > 0 && !explicitDelWires.has(w.id));
+
+        const touchesDeletedFlag = (segs: Array<[Point2D, Point2D]>): boolean =>
+          deletedFlagPts.some((fp) => segs.some(([a, b]) => pointOnSegment(fp, a, b, 0.8)));
+
+        const candidateStubWires = allWireRecords.filter((w) => touchesDeletedFlag(w.segs));
+        if (candidateStubWires.length > 0) {
+          // Gather surviving anchors (surviving flags/ports + pins of surviving parts)
+          const survivingAnchors: Point2D[] = [];
+          const survivingPartPids: string[] = [];
+          for (const c of comps) {
+            const cid = str(c.primitiveId);
+            if (!cid || compIds.has(cid)) continue;
+            const ct = str(c.componentType).toLowerCase();
+            if (ct === 'netflag' || ct === 'netport') {
+              const x = Number(c.x);
+              const y = Number(c.y);
+              if (Number.isFinite(x) && Number.isFinite(y)) survivingAnchors.push({ x: roundHalf(x), y: roundHalf(y) });
+            } else if (ct !== 'sheet' && ct !== 'drawing') {
+              survivingPartPids.push(cid);
+            }
+          }
+          // Only fetch pins of surviving parts whose rough bbox is near candidate stub wires
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const w of candidateStubWires) {
+            for (const [a, b] of w.segs) {
+              minX = Math.min(minX, a.x, b.x);
+              minY = Math.min(minY, a.y, b.y);
+              maxX = Math.max(maxX, a.x, b.x);
+              maxY = Math.max(maxY, a.y, b.y);
+            }
+          }
+          const nearPartPids = survivingPartPids.filter((cid) => {
+            const c = compByPid.get(cid);
+            const cx = Number(c?.x ?? 0);
+            const cy = Number(c?.y ?? 0);
+            return cx >= minX - 240 && cx <= maxX + 240 && cy >= minY - 240 && cy <= maxY + 240;
+          });
+          await Promise.all(
+            nearPartPids.map(async (cid) => {
+              const pins = await fetchPinsForPrimitive(bridge, cid, str(compByPid.get(cid)?.designator));
+              for (const p of pins) survivingAnchors.push({ x: p.x, y: p.y });
+            }),
+          );
+
+          const otherWires = allWireRecords.filter((w) => !touchesDeletedFlag(w.segs));
+          for (const cand of candidateStubWires) {
+            // Count distinct surviving anchors touching this wire
+            const hitAnchorKeys = new Set<string>();
+            for (const ap of survivingAnchors) {
+              if (cand.segs.some(([a, b]) => pointOnSegment(ap, a, b, 0.8))) {
+                hitAnchorKeys.add(`${roundHalf(ap.x)},${roundHalf(ap.y)}`);
+              }
+            }
+            if (hitAnchorKeys.size >= 2) continue; // Shared rail between >=2 surviving pins/flags: MUST preserve!
+            // Count distinct non-candidate wires touched by this wire
+            let touchedOtherWireCount = 0;
+            for (const ow of otherWires) {
+              const touches = cand.segs.some(([a, b]) =>
+                ow.segs.some(([c, d]) => segmentsFormUnintendedJunction(a, b, c, d, 0.8)),
+              );
+              if (touches) touchedOtherWireCount++;
+            }
+            // Safe to delete if purely a dead-end stub (<=1 surviving pin/anchor and does not bridge >=2 other wires)
+            if (touchedOtherWireCount + hitAnchorKeys.size <= 1) {
+              wireIds.push(cand.id);
+              cleanedFlagStubWires++;
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: continue deleting explicitly requested primitives
+      }
+    }
+
     if (wireIds.length > 0) {
       try {
         await bridge.callEda('sch_PrimitiveWire.delete', [wireIds], 8000);
@@ -6679,6 +7088,12 @@ export async function editSchematicPrimitives(
       ok: errors.length === 0,
       action: 'delete',
       deleted,
+      ...(cleanedFlagStubWires > 0
+        ? {
+            cleaned_flag_stub_wires: cleanedFlagStubWires,
+            notice: `删除旗标/端口时已顺带清理 ${cleanedFlagStubWires} 条孤立短引线，避免残留悬空桩引发重挂短路。`,
+          }
+        : {}),
       ...(errors.length > 0 ? { errors } : {}),
     };
   }

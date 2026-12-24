@@ -5,6 +5,7 @@ import type { EdaBridge } from '../bridge/edaBridge.js';
 import {
   computeSheetSafeAreaLive,
   getSymbolGeometry,
+  isExplicitlyDisabledFlag,
   matchSheetPresetKey,
   roundHalf,
   SHEET_PRESETS,
@@ -167,9 +168,9 @@ async function learnSheetMappings(
   }
 
   const [curPageRes, curCompsRes, drcRes] = await Promise.allSettled([
-    bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 4000),
-    bridge.callEda('sch_PrimitiveComponent.getAll', [], 6000),
-    bridge.callEda('sch_Drc.check', [false, false, true], 8000),
+    bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
+    fetchAllSchematicComponents(bridge, { types: ['part'] }),
+    bridge.callEda('sch_Drc.check', [false, false, true], 12000),
   ]);
 
   // Source 1: Learn current active page's sheetIndex via designator majority vote
@@ -661,6 +662,76 @@ export async function getParsedNetlist(bridge: EdaBridge, force = false): Promis
   return netlistCache;
 }
 
+const SCH_GET_ALL_TIMEOUT_MS = 25000;
+const SCH_WIRES_GET_ALL_TIMEOUT_MS = 20000;
+const RPC_TIMEOUT_RE = /REQUEST_TIMEOUT|timed\s*out|超时/i;
+
+/**
+ * Fetch schematic components on the active page with generous timeout (25s) and automatic
+ * chunked `getAllPrimitiveId` + `get` fallback when `sch_PrimitiveComponent.getAll` times out
+ * on dense 70+ component pages (e.g. DAC/MCU sheets with 130+ parts+flags+ports).
+ */
+export async function fetchAllSchematicComponents(
+  bridge: EdaBridge,
+  opts: { timeoutMs?: number; types?: Array<'part' | 'netflag' | 'netport' | 'sheet'> } = {},
+): Promise<Array<Record<string, unknown>>> {
+  const timeoutMs = opts.timeoutMs ?? SCH_GET_ALL_TIMEOUT_MS;
+  try {
+    const raw = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], timeoutMs)) as
+      | Array<Record<string, unknown>>
+      | undefined;
+    return Array.isArray(raw) ? raw : [];
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!RPC_TIMEOUT_RE.test(msg)) throw err;
+
+    // Fallback: enumerate primitive IDs by component type and fetch in small parallel batches
+    const types = opts.types ?? ['part', 'netflag', 'netport', 'sheet'];
+    const idSet = new Set<string>();
+    for (const t of types) {
+      try {
+        const ids = (await bridge.callEda('sch_PrimitiveComponent.getAllPrimitiveId', [t], 8000)) as
+          | string[]
+          | undefined;
+        if (Array.isArray(ids)) {
+          for (const id of ids) {
+            if (typeof id === 'string' && id.trim()) idSet.add(id.trim());
+          }
+        }
+      } catch {
+        // Skip unsupported type or transient failure; continue with remaining types
+      }
+    }
+    if (idSet.size === 0) throw err;
+
+    const ids = Array.from(idSet);
+    const out: Array<Record<string, unknown>> = [];
+    const CONCURRENCY = 12;
+    for (let i = 0; i < ids.length; i += CONCURRENCY) {
+      const batch = ids.slice(i, i + CONCURRENCY);
+      const settled = await Promise.allSettled(
+        batch.map((id) => bridge.callEda('sch_PrimitiveComponent.get', [id], 6000)),
+      );
+      for (const s of settled) {
+        if (s.status === 'fulfilled' && s.value && typeof s.value === 'object') {
+          out.push(s.value as Record<string, unknown>);
+        }
+      }
+    }
+    return out;
+  }
+}
+
+export async function fetchAllSchematicWires(
+  bridge: EdaBridge,
+  timeoutMs = SCH_WIRES_GET_ALL_TIMEOUT_MS,
+): Promise<Array<Record<string, unknown>>> {
+  const raw = (await bridge.callEda('sch_PrimitiveWire.getAll', [], timeoutMs)) as
+    | Array<Record<string, unknown>>
+    | undefined;
+  return Array.isArray(raw) ? raw : [];
+}
+
 export function clearNetlistCache(): void {
   netlistCache = null;
 }
@@ -673,9 +744,9 @@ export async function getProjectOverview(bridge: EdaBridge) {
       bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
       bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000),
       bridge.callEda('dmt_Pcb.getAllPcbsInfo', [], 6000),
-      bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000),
-      bridge.callEda('sch_PrimitiveWire.getAll', [], 8000),
-      bridge.callEda('sch_PrimitiveText.getAll', [], 6000),
+      fetchAllSchematicComponents(bridge),
+      fetchAllSchematicWires(bridge),
+      bridge.callEda('sch_PrimitiveText.getAll', [], 8000),
     ]);
 
   const proj =
@@ -1282,8 +1353,19 @@ export async function configureSchematicPageProperties(
     }
   }
 
+  const currentBorderDisabled = isExplicitlyDisabledFlag(existingTb?.Border?.value);
   if (props.show_border !== undefined) {
-    tbData['Border'] = { showTitle: false, showValue: false, value: props.show_border ? '1' : '0' };
+    const wantDisabled = !props.show_border;
+    // EasyEDA Pro's `modifySchematicPageTitleBlock` can accidentally toggle Border OFF when re-sending
+    // `{ showTitle: false, showValue: false, value: '1' }` on a page whose border is ALREADY visible!
+    // Skip writing `Border` when already in the requested state; otherwise preserve showValue=true.
+    if (wantDisabled !== currentBorderDisabled) {
+      tbData['Border'] = {
+        showTitle: false,
+        showValue: props.show_border,
+        value: props.show_border ? '1' : '0',
+      };
+    }
   }
   if (props.title_block_position !== undefined && props.title_block_position.trim() !== '') {
     tbData['Title Block Position'] = {
@@ -1460,6 +1542,35 @@ export async function configureSchematicPageProperties(
     }
   }
 
+  // Self-heal Border visibility if caller explicitly requested show_border and readback still disagrees
+  if (props.show_border !== undefined && afterInfo) {
+    const curAfterTb =
+      afterInfo.titleBlockData && typeof afterInfo.titleBlockData === 'object'
+        ? (afterInfo.titleBlockData as Record<string, { value?: unknown }>)
+        : undefined;
+    const readBorderEnabled = !isExplicitlyDisabledFlag(curAfterTb?.Border?.value);
+    if (readBorderEnabled !== props.show_border) {
+      for (const candidateVal of props.show_border ? [true, 1, '1'] : [false, 0, '0']) {
+        const borderFix = await invokeModify(undefined, {
+          Border: { showTitle: false, showValue: props.show_border, value: candidateVal },
+        });
+        if (!borderFix.ok) continue;
+        const refreshed = await readLatestPageInfo();
+        if (refreshed) {
+          afterInfo = refreshed;
+          const refTb =
+            refreshed.titleBlockData && typeof refreshed.titleBlockData === 'object'
+              ? (refreshed.titleBlockData as Record<string, { value?: unknown }>)
+              : undefined;
+          if (!isExplicitlyDisabledFlag(refTb?.Border?.value) === props.show_border) {
+            if (!appliedKeys.includes('Border')) appliedKeys.push('Border');
+            break;
+          }
+        }
+      }
+    }
+  }
+
   const finalInfo = afterInfo ?? pageInfo;
   const finalTb =
     finalInfo?.titleBlockData && typeof finalInfo.titleBlockData === 'object'
@@ -1468,9 +1579,7 @@ export async function configureSchematicPageProperties(
 
   let canvas: SheetSafeArea | undefined;
   try {
-    const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
-      | Array<Record<string, unknown>>
-      | undefined;
+    const rawComps = await fetchAllSchematicComponents(bridge);
     canvas = await computeSheetSafeAreaLive(
       bridge,
       Array.isArray(rawComps) ? rawComps : [],
@@ -1617,8 +1726,8 @@ export async function ensureOrCreateSchematicPage(
     const sw = await ensureTargetSchematicPage(bridge, candUuid);
     if (!sw.ok) continue;
     const [cRes, wRes] = await Promise.allSettled([
-      bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000),
-      bridge.callEda('sch_PrimitiveWire.getAll', [], 6000),
+      fetchAllSchematicComponents(bridge, { types: ['part'] }),
+      fetchAllSchematicWires(bridge),
     ]);
     const partCount =
       cRes.status === 'fulfilled' && Array.isArray(cRes.value)
@@ -2138,9 +2247,9 @@ export async function getSchematicPageSummary(
 
   const [curPageRes, compsRes, textsRes, wiresRes] = await Promise.allSettled([
     bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
-    bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000),
-    bridge.callEda('sch_PrimitiveText.getAll', [], 6000),
-    bridge.callEda('sch_PrimitiveWire.getAll', [], 8000),
+    fetchAllSchematicComponents(bridge),
+    bridge.callEda('sch_PrimitiveText.getAll', [], 8000),
+    fetchAllSchematicWires(bridge),
   ]);
 
   if (compsRes.status === 'rejected') {
@@ -3996,17 +4105,33 @@ export async function getComponentPins(
     }
   }
 
-  const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 10000)) as
-    | Array<Record<string, unknown>>
-    | undefined;
-  const comps = Array.isArray(rawComps) ? rawComps : [];
-
-  const targets = comps.filter((c) => {
-    if (str(c.componentType) !== 'part') return false;
-    const id = str(c.primitiveId);
-    const des = str(c.designator).toUpperCase();
-    return wantedIds.has(id) || wantedDes.has(des);
-  });
+  // Fast path: when caller supplies explicit primitive_ids only, fetch them directly without scanning the whole page
+  let targets: Array<Record<string, unknown>> = [];
+  if (wantedIds.size > 0 && wantedDes.size === 0) {
+    const directRes = await Promise.allSettled(
+      Array.from(wantedIds).map((id) => bridge.callEda('sch_PrimitiveComponent.get', [id], 6000)),
+    );
+    const directHits = directRes
+      .filter(
+        (r): r is PromiseFulfilledResult<Record<string, unknown>> =>
+          r.status === 'fulfilled' && Boolean(r.value) && typeof r.value === 'object',
+      )
+      .map((r) => r.value)
+      .filter((c) => str(c.componentType) === 'part' || Boolean(str(c.designator)));
+    if (directHits.length > 0) {
+      targets = directHits;
+    }
+  }
+  if (targets.length === 0) {
+    const rawComps = await fetchAllSchematicComponents(bridge, { types: ['part'] });
+    const comps = Array.isArray(rawComps) ? rawComps : [];
+    targets = comps.filter((c) => {
+      if (str(c.componentType) !== 'part') return false;
+      const id = str(c.primitiveId);
+      const des = str(c.designator).toUpperCase();
+      return wantedIds.has(id) || wantedDes.has(des);
+    });
+  }
 
   if (targets.length === 0) {
     // Fallback: if caller passed unplaced library device UUIDs into primitive_ids, inspect their symbol pins directly
@@ -4131,9 +4256,11 @@ export async function getComponentPins(
         str(comp.manufacturerId) || str(comp.name),
       );
 
+      const subPart = str(comp.subPartName) || undefined;
       return {
         designator,
         primitiveId,
+        ...(subPart ? { sub_part: subPart } : {}),
         x: comp.x,
         y: comp.y,
         rotation: comp.rotation,

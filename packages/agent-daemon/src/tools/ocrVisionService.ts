@@ -585,7 +585,7 @@ export async function analyzeImageWithVision(params: {
     params.prompt?.trim() ||
     (isPdfRequest
       ? '请精准提取此芯片数据手册页面中的引脚编号/名称、极限耐压、推荐工作条件与典型应用电路连接关系，不确定项请明确标注。'
-      : '请检查这张硬件原理图/版图截图的电气连接与可读性，重点排查：器件或丝印叠压、导线穿件、裸引脚尖端零引出直角折弯、朝下倒置电源符号、网络标签压盖器件本体或引脚数字、竖线穿过端口文字、以及模块外框/备注重叠（注意：顶部边缘引脚或干线上方竖放器件的朝上 180° GND 属正常画法，不视为缺陷）。');
+      : '请检查这张硬件原理图/版图截图的电气连接与可读性，重点排查：器件或丝印叠压、导线穿件、悬空线尾（盲端灰点）、网络标签压盖器件本体或引脚数字、竖线穿过端口文字、以及模块外框/备注重叠。');
 
   // Mode A: PDF pages (auto-routes native PDF slice vs rendered PNG pages based on model capability!)
   if (params.pdf_path?.trim() || params.lcsc_id?.trim()) {

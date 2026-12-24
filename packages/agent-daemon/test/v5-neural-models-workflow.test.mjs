@@ -966,9 +966,9 @@ test('SCH Draft Co-Pilot: string-format draft_nets, anchor-first left->right ord
   assert.ok(bp.wiring_guide.direct_wires.some((d) => d.net === 'USB_CC1'));
   assert.ok(bp.wiring_guide.net_ports.some((p) => p.net === 'MCU_USB_DP'));
 
-  // 3. Instant manual polarity check catches upside-down 2-pin cap (rot=90 puts pin1 BOTTOM, pin2 TOP!)
+  // 3. Manual placement polarity nag is disabled (no rigid orientation nagging)
   const badPol = checkManualPlacementPolarity('C1', geomMap.get('C1'), 90, false, netsStr);
-  assert.ok(badPol && badPol.includes('电源脚朝下倒立'), `expected polarity inversion warning, got: ${badPol}`);
+  assert.equal(badPol, null);
   const goodPol = checkManualPlacementPolarity('C1', geomMap.get('C1'), 270, false, netsStr);
   assert.equal(goodPol, null);
 });

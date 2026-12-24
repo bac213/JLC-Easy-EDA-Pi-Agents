@@ -570,9 +570,9 @@ test('eda_sch_connect enforces power/ground symbol guardrails and avoids flag/po
   // R1 is a 2-pin horizontal resistor with pin1 facing 180° left -> auto horizontal GND (rot=270°)
   assert.equal(r1GndFlag?.rot, 270);
 
-  // 4. Verify style_corrections and upside-down GND style_warnings are present
+  // 4. Verify style_corrections present and NO rigid upside-down power/GND orientation nag is emitted
   assert.ok(Array.isArray(res.style_corrections) && res.style_corrections.length >= 4);
-  assert.ok(Array.isArray(res.style_warnings) && res.style_warnings.some((w) => w.includes('倒立')));
+  assert.ok(!((res.style_warnings ?? []).some((w) => w.includes('倒立'))), `should not nag rigid orientation warning, got ${JSON.stringify(res.style_warnings)}`);
 });
 
 test('eda_sch_connect auto-coalesces adjacent same-net pins and supports L-bend squeezed-pin avoidance', async () => {
@@ -1040,7 +1040,7 @@ test('adjacent 10-mil pitch same-side NetPorts align perfectly parallel AND regi
   assert.equal(bridge.createdTexts.length, 2);
 });
 
-test('multi-pin port with opposite-facing nearby pins connects with 1 wire + 1 sideways NetPort (no body stab) AND warns on upside-down VCC', async () => {
+test('multi-pin port with opposite-facing nearby pins connects with 1 wire + 1 sideways NetPort (no body stab) without rigid VCC orientation nag', async () => {
   const bridge = createMockBridge();
 
   // Exact T4 U4.2 (DOWN 270°) facing R30.1 (UP 90°) scenario:
@@ -1055,7 +1055,7 @@ test('multi-pin port with opposite-facing nearby pins connects with 1 wire + 1 s
 
   const conn = await connectSchematicNets(bridge, {
     flags: [
-      // Upside-down VCC on downward R1.2 -> must warn about 上正下负!
+      // Downward R1.2 VCC flag: natural pin-aligned placement without rigid orientation nag
       { pin: 'R1.2', net: 'VDD_3V3', type: 'VCC' },
     ],
     ports: [
@@ -1070,10 +1070,10 @@ test('multi-pin port with opposite-facing nearby pins connects with 1 wire + 1 s
   assert.equal(dqPorts.length, 1, `expected 1 clean T-branched ONEWIRE_DQ port, got ${dqPorts.length}`);
   assert.notEqual(dqPorts[0].x, 500, `port must branch sideways off x=500, got (${dqPorts[0].x},${dqPorts[0].y})`);
 
-  // Upside-down VCC warning must fire
+  // Rigid power orientation nag has been removed
   assert.ok(
-    conn.style_warnings?.some((w) => w.includes('上正下负')),
-    `expected 上正下负 warning for upside-down VCC, got: ${JSON.stringify(conn.style_warnings)}`,
+    !(conn.style_warnings ?? []).some((w) => w.includes('上正下负') || w.includes('朝下倒置')),
+    `should not emit rigid VCC orientation warning, got: ${JSON.stringify(conn.style_warnings)}`,
   );
 });
 
@@ -1183,12 +1183,15 @@ test('analyzeHorizontalPinCrowding & computeSuggestedPreviewStart support fast m
   assert.equal(startEmpty.y % 10, 0);
   assert.ok(startEmpty.x >= 100 && startEmpty.y >= 400);
 
+  // Wall-free infinite draft desk: when current sheet is full, suggest spacious right draft-desk coordinates
+  // instead of pressuring agent to cram parts inside the old border!
   const startOverflow = computeSuggestedPreviewStart(safe, {
     occupied_bbox: [50, 220, 1080, 760],
     suggest_new_page: true,
     tip: 'full',
   });
-  assert.equal(startOverflow.suggest_new_page, true);
+  assert.ok(typeof startOverflow.x === 'number' && startOverflow.x > 1080, `expected wall-free right draft coord > 1080, got ${JSON.stringify(startOverflow)}`);
+  assert.ok(startOverflow.note.includes('reflow'));
 });
 
 test('E2E: crowded LDO sandwich pins auto L-bend (GND down / VCC up) without manual bend_y AND preview_only returns suggested_start', async () => {
@@ -1339,8 +1342,7 @@ test('T1 regressions: mirror+align, canonical library Value preservation, flush 
   assert.ok(valRes.value_notices?.some((n) => n.includes('C1') && n.includes('100nF')));
 
   // 3. Flush perpendicular passive pin (R2.2 pointing 270° DOWN at y=550, U2.1 pointing 180° LEFT at y=550):
-  // NEVER bend 90° directly off a bare pin tip with zero green lead-out wire; keep strict outward lead-out
-  // AND emit an actionable placement warning telling the agent to lift R2 +10~20 for a clean T/+ junction.
+  // Connect cleanly straight collinear along y=550 without ugly ear/arch detour or 引脚同高平齐告警.
   const b3 = createMockBridge();
   await placeSchematicComponents(b3, {
     components: [
@@ -1353,18 +1355,15 @@ test('T1 regressions: mirror+align, canonical library Value preservation, flush 
   });
   assert.equal(flushConn.ok, true);
   assert.ok(
-    flushConn.style_warnings?.some((w) => w.includes('引脚同高平齐告警') && w.includes('上移 +10~20')),
-    `expected actionable 引脚同高平齐告警 warning, got ${JSON.stringify(flushConn.style_warnings)}`,
+    !(flushConn.style_warnings ?? []).some((w) => w.includes('引脚同高平齐告警')),
+    `should NOT emit 引脚同高平齐告警 warning, got ${JSON.stringify(flushConn.style_warnings)}`,
   );
-  // First segment leaving R2.2@(740,550,270°) must leave vertically along pin axis (x=740, y<550), never straight horizontal off pin tip
+  // Straight collinear segment along y=550 from U2.1@(800,550) to R2.2@(740,550) without ugly vertical ear detour
   const flushSegs = b3.createdWires.flatMap((w) => (Array.isArray(w.line[0]) ? w.line : [w.line]));
-  assert.ok(
-    flushSegs.some(
-      (s) =>
-        (s[0] === 740 && s[1] === 550 && s[2] === 740 && s[3] < 550) ||
-        (s[2] === 740 && s[3] === 550 && s[0] === 740 && s[1] < 550),
-    ),
-    `expected vertical outward lead-out from R2.2@(740,550,270°), got ${JSON.stringify(flushSegs)}`,
+  assert.deepEqual(
+    flushSegs,
+    [[800, 550, 740, 550]],
+    `expected clean straight collinear segment without ear detour, got ${JSON.stringify(flushSegs)}`,
   );
 
   // 4. Free open vertical stub tip coordinate flag ("610,550", stub:0) caps UP (rot=0) without sideways 避线分支
@@ -2058,18 +2057,15 @@ test('T3 CAN-FD regressions: upward 180° GND allowed without warning, direct pi
   });
   assert.equal(c2.ok, true);
   const segs2 = b2.createdWires.flatMap((w) => (Array.isArray(w.line[0]) ? w.line : [w.line]));
-  // Forbidden flush bare-tip segments must NOT exist
+  // Parallel same-side stacked pins (R309.2 -> R310.1, both 0° RIGHT) MUST still lead outward, NOT flush x=420
   assert.ok(
     !segs2.some((s) => s[0] === 420 && s[2] === 420 && Math.min(s[1], s[3]) === 320 && Math.max(s[1], s[3]) === 380),
     `R309.2->R310.1 must NOT draw flush vertical drop at x=420: ${JSON.stringify(segs2)}`,
   );
+  // Explicit direct collinear T-tap (220,500)->D306.2 and D305.2->(470,600) are now cleanly permitted without ugly ear detours or 引脚同高平齐告警
   assert.ok(
-    !segs2.some((s) => s[0] === 470 && s[2] === 470 && Math.min(s[1], s[3]) === 600 && Math.max(s[1], s[3]) === 660),
-    `D305.2->(470,600) must NOT draw flush vertical drop at x=470: ${JSON.stringify(segs2)}`,
-  );
-  assert.ok(
-    !segs2.some((s) => s[1] === 500 && s[3] === 500 && Math.min(s[0], s[2]) === 220 && Math.max(s[0], s[2]) === 450),
-    `(220,500)->D306.2 must NOT slam horizontally flush into vertical D306.2 tip: ${JSON.stringify(segs2)}`,
+    segs2.some((s) => s[1] === 500 && s[3] === 500 && Math.min(s[0], s[2]) === 220 && Math.max(s[0], s[2]) === 450),
+    `(220,500)->D306.2 direct collinear T-tap should remain clean straight segment: ${JSON.stringify(segs2)}`,
   );
   // Valid forward pin wire & coord trunk MUST remain untouched direct segments
   assert.ok(
@@ -2082,11 +2078,11 @@ test('T3 CAN-FD regressions: upward 180° GND allowed without warning, direct pi
   );
   assert.ok(
     (c2.style_corrections ?? []).some((m) => m.includes('顺向出线保护')),
-    `expected 顺向出线保护 correction, got ${JSON.stringify(c2.style_corrections)}`,
+    `expected 顺向出线保护 correction on R309.2->R310.1, got ${JSON.stringify(c2.style_corrections)}`,
   );
   assert.ok(
-    (c2.style_warnings ?? []).some((m) => m.includes('D306.2')),
-    `expected flush pin-tip warning for D306.2, got ${JSON.stringify(c2.style_warnings)}`,
+    !(c2.style_warnings ?? []).some((m) => m.includes('引脚同高平齐告警')),
+    `should NOT emit 引脚同高平齐告警, got ${JSON.stringify(c2.style_warnings)}`,
   );
 
   // 3. J301 right-side CANH (y=560) & CANL (y=550, with existing horizontal wire):

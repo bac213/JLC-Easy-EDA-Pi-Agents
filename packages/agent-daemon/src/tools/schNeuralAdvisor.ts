@@ -107,73 +107,20 @@ export const CRITIC_NUM_RELATIONS = 5;
 export const SCH_GRID_MM = 2.54;
 export const EDA_UNIT_TO_MM = 0.254; // 1 EasyEDA 10-mil schematic unit = 0.254 mm
 
-// ---------------------------------------------------------------------------
-// Universal Net & Component Classifiers (exact port of `sch_schema.py`)
-// ---------------------------------------------------------------------------
+import {
+  classifySchNetCanonical,
+  cleanSchNetName,
+  isLocalSeriesRailNet,
+} from './schNetClassifier.js';
+export { cleanSchNetName };
 
-const GND_EXACT = new Set([
-  'gnd', 'agnd', 'dgnd', 'pgnd', 'sgnd', 'cgnd', 'egnd', 'fgnd', 'hgnd', 'lgnd',
-  'vss', 'avss', 'dvss', 'pvss', 'gnda', 'gndd', 'gndp', 'gnds', 'gnd_a', 'gnd_d',
-  'gnd_p', 'gnd_iso', 'gnd_pwr', 'gnd_ref', 'gnd_earth', 'earth', 'chassis',
-  '0v', '0v0', 'com', 'gnd1', 'gnd2', 'gnd3', 'gnd_usb', 'gnd_audio', 'gnd_ana',
-  'gnd_dig', 'vssa', 'vssd', 'vss_a', 'vss_d', 'gnd_hv', 'gnd_lv', 'gnd_sys',
-  'gnd_bat', 'bat-', 'vbat-', 'vin-', 'vout-', 'pgnd1', 'pgnd2', 'gndpwr',
-]);
-
-const GND_RE =
-  /(^|[/_.\-\s])(gnd|agnd|dgnd|pgnd|sgnd|vss|avss|dvss|pvss|vssa|vssd|earth|chassis|0v)([0-9a-z]*$|[/_.\-\s])/i;
-
-const NEG_RAIL_RE =
-  /(^|[/_.\s])(-[0-9]+(\.[0-9]+)?v[0-9a-z]*|vee[0-9a-z]*|avee[0-9a-z]*|vneg[0-9a-z]*|-vcc|-vdd)($|[/_.\s])/i;
-
-const PWR_RE =
-  /(^|[/_.\-\s])(vcc[0-9a-z]*|vdd[0-9a-z]*|avdd[0-9a-z]*|dvdd[0-9a-z]*|pvdd[0-9a-z]*|iovdd[0-9a-z]*|avcc[0-9a-z]*|dvcc[0-9a-z]*|vdda[0-9a-z]*|vddd[0-9a-z]*|vddio[0-9a-z]*|vddcore[0-9a-z]*|vbat[0-9a-z]*|batt[0-9a-z]*|bat\+|vbus[0-9a-z]*|vin[0-9a-z]*|vout[0-9a-z]*|vsys[0-9a-z]*|vreg[0-9a-z]*|vref[0-9a-z]*|vcca[0-9a-z]*|vccb[0-9a-z]*|vcore[0-9a-z]*|vaux[0-9a-z]*|vusb[0-9a-z]*|vled[0-9a-z]*|vmot[0-9a-z]*|vdrv[0-9a-z]*|vpp|vee|avss_n|pwr[0-9a-z]*|power[0-9a-z]*|rail[0-9a-z]*|5v[0-9a-z]*|3v3[0-9a-z]*|3\.3v[0-9a-z]*|1v8[0-9a-z]*|1\.8v[0-9a-z]*|2v5[0-9a-z]*|2\.5v[0-9a-z]*|1v2[0-9a-z]*|1\.2v[0-9a-z]*|1v5[0-9a-z]*|12v[0-9a-z]*|24v[0-9a-z]*|9v[0-9a-z]*|15v[0-9a-z]*|48v[0-9a-z]*|a3v3|d3v3|a5v|d5v|\+[0-9]+(\.[0-9]+)?v[0-9a-z]*|-[0-9]+(\.[0-9]+)?v[0-9a-z]*|\+3v3[0-9a-z]*|\+5v[0-9a-z]*|\+12v[0-9a-z]*|\+1v8[0-9a-z]*|\+2v5[0-9a-z]*|-5v[0-9a-z]*|-12v[0-9a-z]*|-15v[0-9a-z]*)($|[/_.\-\s])/i;
-
-const NON_PWR_SIGNAL_RE =
-  /(det|sense|en|enable|pg|pgood|ok|fault|stat|flag|irq|int|rst|reset|clk|scl|sda|mosi|miso|tx|rx|pwm|adc|dac|led|btn|sw$|sw_|lx$|boot|bst)/i;
-
+// Universal Net & Component Classifiers (backed by single-source `schNetClassifier.ts`)
 const BUS_PROTO_RE =
   /(sda|scl|mosi|miso|sck|sclk|nss|cs|spi|i2c|uart|tx|rx|usb|dp|dm|d\+|d-|can|rs485|eth|rgmii|rmii|mdio|hdmi|mipi|lvds|gpio|pa\d|pb\d|pc\d|pd\d|pe\d|clk|clock|xtal|osc|rst|reset|nrst|boot|swdio|swclk|jtag|tdo|tdi|tms|tck|pwm|adc|dac|irq|int|en$|enable|pgood|fault|led)/i;
 
-export function cleanSchNetName(name: string): string {
-  if (!name) return '';
-  const s = name.trim().replace(/^["']+|["']+$/g, '');
-  const idx = s.lastIndexOf('/');
-  if (idx >= 0 && idx < s.length - 1) return s.slice(idx + 1);
-  return s;
-}
-
 export function classifySchNet(netName: string): { isPower: boolean; isGnd: boolean; isNegRail: boolean } {
-  if (!netName) return { isPower: false, isGnd: false, isNegRail: false };
-  const raw = netName.trim().replace(/^"+|"+$/g, '');
-  const rawLow = raw.toLowerCase();
-  if (!raw || rawLow.startsWith('unconnected-') || rawLow.startsWith('net-(') || raw.startsWith('$')) {
-    return { isPower: false, isGnd: false, isNegRail: false };
-  }
-  const tail = cleanSchNetName(raw);
-  const low = tail.toLowerCase();
-  if (low === 'pwr_flag') return { isPower: false, isGnd: false, isNegRail: false };
-  if (GND_EXACT.has(low) || GND_RE.test(tail)) {
-    return { isPower: false, isGnd: true, isNegRail: false };
-  }
-  if (NEG_RAIL_RE.test(tail) && !NON_PWR_SIGNAL_RE.test(tail)) {
-    return { isPower: true, isGnd: false, isNegRail: true };
-  }
-  if (/^[+-]\d+(\.\d+)?v/.test(low) || /^[+-]\dv\d/.test(low) || /^\+?batt?\d*$/.test(low)) {
-    if (!NON_PWR_SIGNAL_RE.test(tail)) {
-      return { isPower: true, isGnd: false, isNegRail: low.startsWith('-') };
-    }
-  }
-  if (PWR_RE.test(tail)) {
-    if (
-      NON_PWR_SIGNAL_RE.test(tail) &&
-      /(_en|_pg|_det|_fault|_stat|_sense|_ok|_irq|_rst|_clk|_pwm|_led)$/.test(low)
-    ) {
-      return { isPower: false, isGnd: false, isNegRail: false };
-    }
-    return { isPower: true, isGnd: false, isNegRail: false };
-  }
-  return { isPower: false, isGnd: false, isNegRail: false };
+  const res = classifySchNetCanonical(netName);
+  return { isPower: res.isPower, isGnd: res.isGnd, isNegRail: res.isNegRail };
 }
 
 export function classifySchComponent(ref: string, value: string, libId: string, pinCount: number): SchCategory {
@@ -463,7 +410,7 @@ export interface DraftMicroBlockPlan {
 }
 
 export interface DraftWiringGuide {
-  power_flags: Array<{ net: string; pins: string[] }>;
+  power_flags: Array<{ net: string; pins: string[]; chain_wire?: boolean; hint?: string }>;
   direct_wires: Array<{ net: string; pins: string[]; confidence: number }>;
   net_ports: Array<{ net: string; pins: string[]; confidence: number; reason?: string }>;
 }
@@ -480,10 +427,11 @@ export interface LiveDraftJudgeFeedback {
   model: 'Draft-Judge';
   readability_score: number;
   readability_index: number;
-  status: 'clean' | 'minor' | 'needs_attention';
+  status: 'clean' | 'minor' | 'needs_attention' | 'partial_wiring';
   latency_ms: number;
   alerts: DraftJudgeAlert[];
   wiring_advisories?: string[];
+  note?: string;
 }
 
 export interface DraftCompiledBlueprint {
@@ -1478,70 +1426,32 @@ function chooseSymbolInvariantPose(
 
   const f0 = transformLocalPoint(lp0.x, lp0.y, 0, 0, bestRot, false);
   const f1 = transformLocalPoint(lp1.x, lp1.y, 0, 0, bestRot, false);
+  const nativeVert = Math.abs(lp1.y - lp0.y) > Math.abs(lp1.x - lp0.x);
+  const nativeTag = nativeVert ? `（该库符号原生竖放，rotation=${bestRot}°）` : '';
   const p0Tag = `${p0.number}脚${p0.netName ? `(${p0.netName})` : ''}`;
   const p1Tag = `${p1.number}脚${p1.netName ? `(${p1.netName})` : ''}`;
   const poseNote = wantVertical
     ? f0.y >= f1.y
-      ? `竖放: ${p0Tag}朝上, ${p1Tag}朝下`
-      : `竖放: ${p1Tag}朝上, ${p0Tag}朝下`
+      ? `竖放: ${p0Tag}朝上, ${p1Tag}朝下${nativeTag}`
+      : `竖放: ${p1Tag}朝上, ${p0Tag}朝下${nativeTag}`
     : f0.x <= f1.x
-      ? `横放: ${p0Tag}朝左, ${p1Tag}朝右`
-      : `横放: ${p1Tag}朝左, ${p0Tag}朝右`;
+      ? `横放: ${p0Tag}朝左, ${p1Tag}朝右${nativeTag}`
+      : `横放: ${p1Tag}朝左, ${p0Tag}朝右${nativeTag}`;
 
   return { rotation: bestRot, poseNote, polarityVerified };
 }
 
 /**
- * Instant zero-cost polarity check when the agent manually specifies rotation/mirror for a 2-pin part.
- * Returns a Chinese warning string if a 2-pin passive is placed upside-down (Power below GND / GND above signal).
+ * Optional manual placement polarity check — rigid power/GND orientation enforcement is disabled so
+ * agents and engineers can orient symbols freely according to schematic clarity.
  */
 export function checkManualPlacementPolarity(
-  ref: string,
-  geom: SymbolGeometry | undefined,
-  rotation: number,
-  mirror: boolean,
-  nets?: readonly DraftNetInput[],
+  _ref: string,
+  _geom: SymbolGeometry | undefined,
+  _rotation: number,
+  _mirror: boolean,
+  _nets?: readonly DraftNetInput[],
 ): string | null {
-  if (!geom || geom.pins.length !== 2 || !nets || nets.length === 0) return null;
-  const norm = normalizeDraftNets(nets);
-  const refUp = ref.trim().toUpperCase();
-  const pinNet = new Map<string, string>();
-  for (const en of norm) {
-    for (const ep of en.pins) {
-      if (ep.ref.toUpperCase() === refUp) {
-        pinNet.set(ep.pin.toUpperCase(), en.name);
-      }
-    }
-  }
-  if (pinNet.size === 0) return null;
-
-  const [gp0, gp1] = geom.pins;
-  const n0Name = pinNet.get(gp0.pinNumber.toUpperCase()) ?? pinNet.get(gp0.pinName.toUpperCase()) ?? '';
-  const n1Name = pinNet.get(gp1.pinNumber.toUpperCase()) ?? pinNet.get(gp1.pinName.toUpperCase()) ?? '';
-  if (!n0Name && !n1Name) return null;
-
-  const c0 = classifySchNet(n0Name);
-  const c1 = classifySchNet(n1Name);
-  const rot = normalizeRotation90(rotation);
-  const w0 = transformLocalPoint(gp0.x, gp0.y, 0, 0, rot, mirror);
-  const w1 = transformLocalPoint(gp1.x, gp1.y, 0, 0, rot, mirror);
-
-  // Only flag vertical placements where polarity is clearly inverted (+Y is UP in EasyEDA!)
-  if (Math.abs(w0.y - w1.y) <= Math.abs(w0.x - w1.x) + 1) return null;
-
-  const p0Pwr = c0.isPower && !c0.isNegRail;
-  const p1Pwr = c1.isPower && !c1.isNegRail;
-  const p0Gnd = c0.isGnd || c0.isNegRail;
-  const p1Gnd = c1.isGnd || c1.isNegRail;
-
-  if ((p0Pwr && w0.y < w1.y - 1) || (p1Pwr && w1.y < w0.y - 1)) {
-    const recRot = normalizeRotation90(rot + 180);
-    return `${ref} 电源脚朝下倒立（${p0Pwr ? `${gp0.pinNumber}脚=${n0Name}` : `${gp1.pinNumber}脚=${n1Name}`} 位于下方）；建议改用 rotation=${recRot} 让电源脚朝上`;
-  }
-  if ((p0Gnd && !p1Gnd && w0.y > w1.y + 1) || (p1Gnd && !p0Gnd && w1.y > w0.y + 1)) {
-    const recRot = normalizeRotation90(rot + 180);
-    return `${ref} 接地脚朝上倒立（${p0Gnd ? `${gp0.pinNumber}脚=${n0Name}` : `${gp1.pinNumber}脚=${n1Name}`} 位于上方）；除非刻意做干线上方朝上 GND，建议改用 rotation=${recRot} 让地脚朝下`;
-  }
   return null;
 }
 
@@ -1732,13 +1642,16 @@ function orderLogicalBlocks(
 
   return orderedIds.map((block_id) => {
     const items = blockGroups.get(block_id) ?? [];
-    // Inside a block: primary multi-pin anchors first (CONN -> largest IC -> downstream IC), then satellites
+    const hasLargeIc = items.some((it) => it.category === 'IC' && (compsByRef.get(it.ref)?.pins.length ?? 0) >= 16);
+    // Inside a block: primary multi-pin anchors first (large >=16-pin MCU/DAC IC beats CONN so TF/OLED sockets
+    // never steal the block anchor from the main MCU; for small power/interface blocks, CONN still leads left->right).
     const sortedItems = items.slice().sort((a, b) => {
       const pa = compsByRef.get(a.ref)?.pins.length ?? 0;
       const pb = compsByRef.get(b.ref)?.pins.length ?? 0;
       const rankOf = (it: DraftComponentPrior, pCnt: number): number => {
-        if (it.weave_role === 'anchor' && it.category === 'CONN') return 0;
-        if (it.weave_role === 'anchor' && pCnt >= 3) return 1;
+        if (hasLargeIc && it.category === 'IC' && pCnt >= 16) return 0;
+        if (it.weave_role === 'anchor' && it.category === 'CONN') return hasLargeIc ? 1 : 0;
+        if (it.weave_role === 'anchor' && pCnt >= 3) return hasLargeIc ? 1 : 1;
         if (it.weave_role === 'downstream_ic' && pCnt >= 3) return 2;
         if (it.weave_role === 'series_rail_top') return 3;
         if (it.weave_role === 'series_rail_bottom') return 4;
@@ -2051,7 +1964,9 @@ export function planOrthogonalSlotsFromDraft(
   const usableW = Math.max(300, area.maxX - area.minX - 100);
   const usableH = Math.max(240, area.maxY - area.minY - 80);
   const startX = snap10(startHint?.x ?? Math.min(area.maxX - 240, area.minX + 140));
-  const startY = snap10(startHint?.y ?? area.minY + usableH * 0.62);
+  // Release top 40% of schematic canvas on multi-block / >10-part pages so Row 1 starts near 80% height instead of 58~62%
+  const defaultStartYRatio = prior.components.length > 10 || prior.blocks.length >= 3 ? 0.80 : 0.66;
+  const startY = snap10(startHint?.y ?? area.minY + usableH * defaultStartYRatio);
 
   const placedMap = new Map<string, { x: number; y: number; rotation: 0 | 90 | 180 | 270; box: BBox }>();
   const results: DraftPlannedSlot[] = [];
@@ -2069,6 +1984,7 @@ export function planOrthogonalSlotsFromDraft(
     const tx = snap10(targetX);
     const ty = snap10(targetY);
 
+    // Pass 1: prefer free slot inside current sheet safe area
     for (let ring = 0; ring <= 24; ring++) {
       const offsets: Array<[number, number]> =
         ring === 0
@@ -2093,9 +2009,31 @@ export function planOrthogonalSlotsFromDraft(
         }
       }
     }
-    // Relax padding once before clamping
-    const clampedX = snap10(Math.max(area.minX + 60, Math.min(area.maxX - 60, tx)));
-    const clampedY = snap10(Math.max(area.minY + 60, Math.min(area.maxY - 60, ty)));
+    // Pass 2 (Wall-free draft desk): if sheet is full, expand cleanly outside sheet walls without overlapping!
+    for (let ring = 0; ring <= 24; ring++) {
+      const offsets: Array<[number, number]> =
+        ring === 0
+          ? [[0, 0]]
+          : [
+              [ring * stepX, 0],
+              [0, -ring * stepY],
+              [ring * stepX, -ring * stepY],
+              [0, ring * stepY],
+              [-ring * stepX, 0],
+            ];
+      for (const [ox, oy] of offsets) {
+        const cx = snap10(tx + ox);
+        const cy = snap10(ty + oy);
+        if (cx < 40 || cy < 40) continue;
+        const box = bboxForPlacedSymbol(cx, cy, rot, geom);
+        if (!overlapsAny(box, Math.max(15, Math.round(pad * 0.7)))) {
+          occupied.push(box);
+          return { x: cx, y: cy, box };
+        }
+      }
+    }
+    const clampedX = snap10(Math.max(40, tx));
+    const clampedY = snap10(Math.max(40, ty));
     const box = bboxForPlacedSymbol(clampedX, clampedY, rot, geom);
     occupied.push(box);
     return { x: clampedX, y: clampedY, box };
@@ -2106,12 +2044,6 @@ export function planOrthogonalSlotsFromDraft(
   let rowMinY = startY;
 
   for (const blk of prior.blocks) {
-    // Wrap to a lower row cleanly if approaching right edge of safeArea
-    if (cursorX > area.maxX - 280 && results.length > 0) {
-      cursorX = snap10(area.minX + 140);
-      rowAnchorY = snap10(Math.max(area.minY + 140, rowMinY - Math.round(160 * scale)));
-    }
-
     const blkRefs = blk.refs.filter((r) => byRef.has(r));
     if (blkRefs.length === 0) continue;
 
@@ -2124,6 +2056,14 @@ export function planOrthogonalSlotsFromDraft(
       return !isXtalSat && (c?.pins.length ?? g?.pins.length ?? 0) >= 3;
     });
     const satRefs = blkRefs.filter((r) => !multiPinRefs.includes(r));
+
+    // Estimate block width before placing so large IC blocks (e.g. 16-pin charger + 20 peripherals) wrap early
+    // to a clean new row instead of jamming against the right sheet wall!
+    const estBlockW = Math.min(760, Math.max(280, multiPinRefs.length * 200 + Math.min(satRefs.length, 10) * 45));
+    if (cursorX + estBlockW > area.maxX - 30 && results.length > 0) {
+      cursorX = snap10(area.minX + 140);
+      rowAnchorY = snap10(rowMinY - Math.round(220 * scale));
+    }
 
     const blkBoxes: BBox[] = [];
     const blockStartX = cursorX;
@@ -2152,7 +2092,7 @@ export function planOrthogonalSlotsFromDraft(
         targetX = snap10(targetX + Math.round(leftReserve * scale));
       }
 
-      // If this is a downstream multi-pin IC in the same block (e.g. U2 ESD fed by J1), align to shared pins!
+      // If this is a downstream multi-pin IC in the same block (e.g. D1 ESD fed by J1), align to ACTUAL shared pin side!
       if (ai > 0 && built) {
         const myComp = compByRef.get(ref);
         const prevRef = multiPinRefs[ai - 1];
@@ -2161,10 +2101,11 @@ export function planOrthogonalSlotsFromDraft(
         if (myComp && prevPlaced) {
           const prevPortSides = portBearingSides.get(prevRef);
           const extraPortGap = prevPortSides?.has('R') ? 80 : 0;
-          targetX = snap10(prevPlaced.box.maxX + Math.round((160 + extraPortGap) * scale) + halfW);
 
-          // Align vertically to mean Y of shared signal pins on previous anchor
+          // Align vertically to mean Y of shared signal pins on previous anchor AND detect whether prev's shared pins face LEFT or RIGHT!
           const sharedYs: number[] = [];
+          const sharedOutDxs: number[] = [];
+          const sharedOutDys: number[] = [];
           for (const sp of myComp.pins) {
             if (!sp.netName) continue;
             const net = netByName.get(sp.netName);
@@ -2174,11 +2115,33 @@ export function planOrthogonalSlotsFromDraft(
             for (const pp of prevComp.pins) {
               if (pp.netName === sp.netName) {
                 const wp = worldPinForPlacedSymbol(prevPlaced.x, prevPlaced.y, prevPlaced.rotation, pp.number, prevGeom);
-                if (wp) sharedYs.push(wp.y);
+                if (wp) {
+                  sharedYs.push(wp.y);
+                  const pv = dirVectorFromRotation(wp.rotation);
+                  sharedOutDxs.push(pv.dx);
+                  sharedOutDys.push(pv.dy);
+                }
               }
             }
           }
-          if (sharedYs.length > 0) {
+          const meanDx =
+            sharedOutDxs.length > 0 ? sharedOutDxs.reduce((a, b) => a + b, 0) / sharedOutDxs.length : 1;
+          const meanDy =
+            sharedOutDys.length > 0 ? sharedOutDys.reduce((a, b) => a + b, 0) / sharedOutDys.length : 0;
+          if (meanDx < -0.5) {
+            // Previous component's shared signal pins ALL face LEFT (e.g. TYPE-C-16PIN J1 -> D1 ESD): place to the LEFT instead of behind its back!
+            const leftCandidateX = snap10(prevPlaced.box.minX - Math.round((160 + extraPortGap) * scale) - halfW);
+            targetX = leftCandidateX >= area.minX + 60
+              ? leftCandidateX
+              : snap10(prevPlaced.box.maxX + Math.round((160 + extraPortGap) * scale) + halfW);
+          } else if (meanDy < -0.5 && Math.abs(meanDx) < 0.3) {
+            // Shared pins exit BOTTOM of main IC (e.g. MCU bottom pins -> TF socket J4): place BELOW instead of horizontally across!
+            targetX = snap10(prevPlaced.x);
+            targetY = snap10(prevPlaced.box.minY - Math.round(180 * scale));
+          } else {
+            targetX = snap10(prevPlaced.box.maxX + Math.round((160 + extraPortGap) * scale) + halfW);
+          }
+          if (sharedYs.length > 0 && !(meanDy < -0.5 && Math.abs(meanDx) < 0.3)) {
             targetY = snap10(sharedYs.reduce((a, b) => a + b, 0) / sharedYs.length);
           }
         }
@@ -2538,6 +2501,30 @@ function buildDraftWiringGuide(
     if (pinStrings.length === 0) continue;
 
     if (net.isPower || net.isGnd || net.isNegRail) {
+      const ptsPwr = net.compIndices
+        .map((ci) => slotByRef.get(built.comps[ci].ref.toUpperCase()))
+        .filter((s): s is DraftPlannedSlot => Boolean(s));
+      const pwrBlockSpan = new Set(ptsPwr.map((p) => p.block_id)).size;
+
+      // Local series/filter midpoint node (e.g. FB1.2 -> L2.1 `AVDD_5V_MID`, or 2-pin local intermediate power node):
+      // connect directly with a physical wire instead of splitting into isolated power flags!
+      if (!net.isGnd && isLocalSeriesRailNet(net.name) && net.compIndices.length <= 3 && pwrBlockSpan <= 1) {
+        directWires.push({ net: net.name, pins: pinStrings, confidence: 0.95 });
+        continue;
+      }
+
+      // Single-block local power/filter chain (e.g. L2 -> C9..C11 -> TP4 or U1.5 / R2.2 / C1.1):
+      // advise continuous rail wire with a single power symbol at the outer end instead of scattering flags!
+      if (!net.isGnd && net.compIndices.length >= 2 && net.compIndices.length <= 6 && pwrBlockSpan <= 1) {
+        powerFlags.push({
+          net: net.name,
+          pins: pinStrings,
+          chain_wire: true,
+          hint: '同子块功率/滤波链优先连成一根连续干线（合并传进 flags.pins 或物理直连），仅在干线外端挂 1 个电源符号',
+        });
+        continue;
+      }
+
       powerFlags.push({ net: net.name, pins: pinStrings });
       continue;
     }
@@ -3588,6 +3575,8 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
 
   const compPinPts: Array<Set<string>> = comps.map((c) => new Set(c.pins.map((sp) => ptKey(sp.xMm, sp.yMm))));
   const pinSegMap: number[][] = comps.map(() => []);
+  const clusterCrossCnt = new Map<number, number>();
+  const clusterWireLen = new Map<number, number>();
   for (let si = 0; si < wireSegs.length; si++) {
     const [x1, y1, x2, y2] = wireSegs[si];
     const ka = ptKey(x1, y1);
@@ -3595,7 +3584,26 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
     for (let ci = 0; ci < nC; ci++) {
       if (compPinPts[ci].has(ka) || compPinPts[ci].has(kb)) pinSegMap[ci].push(si);
     }
+    const cid = clusterOfPoint(x1, y1) || clusterOfPoint(x2, y2);
+    if (cid > 0) {
+      clusterCrossCnt.set(cid, (clusterCrossCnt.get(cid) ?? 0) + segCrossCnt[si]);
+      clusterWireLen.set(cid, (clusterWireLen.get(cid) ?? 0) + Math.abs(x2 - x1) + Math.abs(y2 - y1));
+    }
   }
+  // Identify global power/GND clusters so per-component corridor crossing aggregation focuses on signal spaghetti
+  const pwrClusterSet = new Set<number>();
+  for (const kn of netByName.values()) {
+    if (kn.isPower || kn.isGnd) {
+      for (const cid of kn.clusterIds) pwrClusterSet.add(cid);
+    }
+  }
+  const compSigClusters: Array<Set<number>> = comps.map((c) => {
+    const set = new Set<number>();
+    for (const sp of c.pins) {
+      if (sp.clusterId > 0 && !pwrClusterSet.has(sp.clusterId)) set.add(sp.clusterId);
+    }
+    return set;
+  });
 
   const pwrByCluster = new Map<number, KPwr[]>();
   for (const pw of pwrSymbols) {
@@ -3651,26 +3659,9 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
     feats[b + 10] = c.category === 'CONN' || c.category === 'D' || c.category === 'Q' || c.category === 'L' ? 1.0 : 0.0;
 
     // [11..14]: Mode 0 Power/GND orientation
-    let wrongPwrFlag = 0, totPwrFlag = 0, inv2PinPwr = 0, pwrPinDown = 0, gndPinUp = 0;
-    for (const sp of c.pins) {
-      const nearPwrs = sp.clusterId > 0
-        ? (pwrByCluster.get(sp.clusterId) ?? [])
-        : pwrSymbols.filter((pw) => Math.hypot(pw.xMm - sp.xMm, pw.yMm - sp.yMm) <= 10.0);
-      for (const pw of nearPwrs) {
-        if (Math.hypot(pw.xMm - sp.xMm, pw.yMm - sp.yMm) > 35.0) continue;
-        totPwrFlag++;
-        if (pw.isGnd || pw.isNegRail) {
-          if (!(pw.dirDy > 0.3 && Math.abs(pw.dirDy) >= Math.abs(pw.dirDx) * 0.8)) wrongPwrFlag++;
-        } else if (pw.isPower) {
-          if (!(pw.dirDy < -0.3 && Math.abs(pw.dirDy) >= Math.abs(pw.dirDx) * 0.8)) wrongPwrFlag++;
-        }
-      }
-      const no = sp.netName ? netByName.get(sp.netName) : undefined;
-      if (no) {
-        if (no.isPower && !no.isNegRail && sp.outDy > 0.5) pwrPinDown++;
-        if ((no.isGnd || no.isNegRail) && sp.outDy < -0.5) gndPinUp++;
-      }
-    }
+    // Do NOT rigidly penalize sideways (90°/270°) flags, upward GND, or downward negative/bottom IC power flags.
+    // Only flag genuinely upside-down 2-pin positive-supply-below-GND parts (e.g. C1 with GND on top, +3V3 below).
+    let inv2PinPwr = 0, pwrPinDown = 0, gndPinUp = 0;
     if (c.pins.length === 2) {
       const [p0, p1] = c.pins;
       const no0 = p0.netName ? netByName.get(p0.netName) : undefined;
@@ -3678,13 +3669,16 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       if (no0 && no1) {
         const p0Pwr = no0.isPower && !no0.isNegRail;
         const p1Pwr = no1.isPower && !no1.isNegRail;
-        const p0Gnd = no0.isGnd || no0.isNegRail;
-        const p1Gnd = no1.isGnd || no1.isNegRail;
-        if ((p0Pwr && p0.yMm > p1.yMm + 1.0) || (p1Pwr && p1.yMm > p0.yMm + 1.0)) inv2PinPwr = 1.0;
-        if ((p0Gnd && p0.yMm < p1.yMm - 1.0) || (p1Gnd && p1.yMm < p0.yMm - 1.0)) inv2PinPwr = 1.0;
+        const p0Gnd = no0.isGnd;
+        const p1Gnd = no1.isGnd;
+        if ((p0Pwr && p1Gnd && p0.yMm > p1.yMm + 1.0) || (p1Pwr && p0Gnd && p1.yMm > p0.yMm + 1.0)) {
+          inv2PinPwr = 1.0;
+          pwrPinDown = 1;
+          gndPinUp = 1;
+        }
       }
     }
-    feats[b + 11] = wrongPwrFlag / Math.max(1, totPwrFlag);
+    feats[b + 11] = inv2PinPwr;
     feats[b + 12] = inv2PinPwr;
     feats[b + 13] = Math.min(1.0, pwrPinDown / Math.max(1, c.pins.length));
     feats[b + 14] = Math.min(1.0, gndPinUp / Math.max(1, c.pins.length));
@@ -3733,12 +3727,17 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       const [x1, y1, x2, y2] = wireSegs[si];
       incWireLen += Math.abs(x2 - x1) + Math.abs(y2 - y1);
     }
+    let clusterSigLen = 0;
+    for (const cid of compSigClusters[ci]) {
+      clusterSigLen += clusterWireLen.get(cid) ?? 0;
+    }
+    incWireLen = Math.max(incWireLen, clusterSigLen);
     feats[b + 19] = Math.min(1.0, tornLbls / 3.0);
     feats[b + 20] = Math.min(1.0, longWires / 2.0);
     feats[b + 21] = lblNets / Math.max(1, totSigNets);
     feats[b + 22] = Math.min(1.0, Math.log1p(incWireLen) / 6.0);
 
-    // [23..26]: Mode 3 Wire through body / overlap / 4-way / crossings
+    // [23..26]: Mode 3 Wire through body / overlap / 4-way / crossings (includes mid-corridor multi-segment signal crossings!)
     let wtb = 0;
     for (const [x1, y1, x2, y2] of wireSegs) {
       if (compPinPts[ci].has(ptKey(x1, y1)) || compPinPts[ci].has(ptKey(x2, y2))) continue;
@@ -3749,7 +3748,12 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       if (cj !== ci && boxOverlapMm(c.bodyBox, comps[cj].bodyBox, 0.5)) compOv++;
     }
     const near4Way = fourWayPts.filter(([jx, jy]) => Math.hypot(jx - c.xMm, jy - c.yMm) < 28.0).length;
-    const incCross = pinSegMap[ci].reduce((acc, si) => acc + segCrossCnt[si], 0);
+    const pinCross = pinSegMap[ci].reduce((acc, si) => acc + segCrossCnt[si], 0);
+    let clusterCross = 0;
+    for (const cid of compSigClusters[ci]) {
+      clusterCross += clusterCrossCnt.get(cid) ?? 0;
+    }
+    const incCross = Math.max(pinCross, clusterCross);
     feats[b + 23] = Math.min(1.0, wtb / 3.0);
     feats[b + 24] = Math.min(1.0, compOv / 2.0);
     feats[b + 25] = Math.min(1.0, near4Way / 2.0);
@@ -3938,75 +3942,50 @@ export async function runDraftJudgeAdvisor(
 }
 
 /**
- * Determine whether a `power_gnd_inverted` alert on `ref` is ONLY caused by a legitimate top-edge
- * upward 180° GND symbol (which our EasyEDA drawing spec explicitly permits) rather than an actual
- * upside-down 2-pin part or downward power symbol.
+ * Check whether a 2-pin vertical part is genuinely upside-down (positive power pin strictly below GND pin).
+ * All other symbol/flag orientations (horizontal flags, upward GND, downward negative rails, IC pins)
+ * are allowed without forced orientation alerts.
  */
-function isLegitimateUpwardGndOnly(ref: string, page: DraftJudgePageInput): boolean {
-  const comp = page.components.find((c) => c.ref.toUpperCase() === ref.toUpperCase());
-  if (!comp) return false;
-
-  // Check if any nearby power (non-GND) flag points DOWN -> ALWAYS a real defect!
-  for (const fp of page.flagsAndPorts ?? []) {
-    if (fp.kind !== 'netflag') continue;
-    const cls = classifySchNet(fp.net);
-    const isGnd = cls.isGnd || cls.isNegRail || (fp.componentName ?? '').toLowerCase().includes('ground');
-    if (isGnd) continue;
-    const nearComp = comp.pins.some((p) => Math.hypot(fp.x - p.x, fp.y - p.y) <= 100);
-    if (!nearComp) continue;
-    const pwrOut = normalizeRotation90(fp.rotation + 90);
-    if (pwrOut === 270) return false; // downward power flag is strictly bad!
-  }
-
-  // Check if a 2-pin part has Power pin strictly below other pin -> ALWAYS a real defect!
-  if (comp.pins.length === 2) {
-    const [p0, p1] = comp.pins;
-    const resolvePinNet = (p: DraftJudgePinInput): string => {
-      if (p.netName) return p.netName;
-      if (page.netPins) {
-        for (const [net, entries] of page.netPins.entries()) {
-          if (entries.some((e) => e.designator.toUpperCase() === comp.ref.toUpperCase() && e.pin.toUpperCase() === p.pinNumber.toUpperCase())) {
-            return net;
-          }
+function isGenuinelyInvertedTwoPinCap(comp: DraftJudgeComponentInput | undefined, page?: DraftJudgePageInput): boolean {
+  if (!comp || comp.pins.length !== 2) return false;
+  const [p0, p1] = comp.pins;
+  if (Math.abs(p0.y - p1.y) <= Math.abs(p0.x - p1.x) + 1) return false;
+  const resolvePinNet = (p: DraftJudgePinInput): string => {
+    if (p.netName) return p.netName;
+    if (page?.netPins) {
+      for (const [net, entries] of page.netPins.entries()) {
+        if (entries.some((e) => e.designator.toUpperCase() === comp.ref.toUpperCase() && e.pin.toUpperCase() === p.pinNumber.toUpperCase())) {
+          return net;
         }
       }
-      // Also check nearby netflags directly on or stub-connected to this pin
-      for (const fp of page.flagsAndPorts ?? []) {
-        if (fp.kind === 'netflag' && Math.hypot(fp.x - p.x, fp.y - p.y) <= 60) {
-          return fp.net;
-        }
+    }
+    for (const fp of page?.flagsAndPorts ?? []) {
+      if (fp.kind === 'netflag' && Math.hypot(fp.x - p.x, fp.y - p.y) <= 45) {
+        return fp.net;
       }
-      return '';
-    };
-    const c0 = classifySchNet(resolvePinNet(p0));
-    const c1 = classifySchNet(resolvePinNet(p1));
-    const p0Pwr = c0.isPower && !c0.isNegRail;
-    const p1Pwr = c1.isPower && !c1.isNegRail;
-    // EasyEDA +Y UP: power pin BELOW other pin is strictly bad
-    if ((p0Pwr && p0.y < p1.y - 5) || (p1Pwr && p1.y < p0.y - 5)) return false;
-    // Power + GND 2-pin cap upside down (GND above Power) is strictly bad
-    const p0Gnd = c0.isGnd || c0.isNegRail;
-    const p1Gnd = c1.isGnd || c1.isNegRail;
-    if ((p0Pwr && p1Gnd && p1.y > p0.y + 5) || (p1Pwr && p0Gnd && p0.y > p1.y + 5)) return false;
-  }
+    }
+    return '';
+  };
+  const c0 = classifySchNet(resolvePinNet(p0));
+  const c1 = classifySchNet(resolvePinNet(p1));
+  const p0Pwr = c0.isPower && !c0.isNegRail;
+  const p1Pwr = c1.isPower && !c1.isNegRail;
+  return (p0Pwr && c1.isGnd && p0.y < p1.y - 5) || (p1Pwr && c0.isGnd && p1.y < p0.y - 5);
+}
 
-  // For multi-pin ICs/connectors with a top-edge GND pin (y >= top 25% of pins) and upward 180° GND flag -> legitimate!
-  if (comp.pins.length >= 3) {
-    const maxY = Math.max(...comp.pins.map((p) => p.y));
-    const minY = Math.min(...comp.pins.map((p) => p.y));
-    const topThreshold = maxY - Math.max(20, (maxY - minY) * 0.25);
-    const hasTopUpGnd = (page.flagsAndPorts ?? []).some((fp) => {
-      if (fp.kind !== 'netflag') return false;
-      const cls = classifySchNet(fp.net);
-      const isGnd = cls.isGnd || cls.isNegRail || (fp.componentName ?? '').toLowerCase().includes('ground');
-      if (!isGnd) return false;
-      const gndOut = normalizeRotation90(fp.rotation + 270);
-      if (gndOut !== 90) return false; // pointing UP (180° GND)
-      return comp.pins.some((p) => p.y >= topThreshold && Math.hypot(fp.x - p.x, fp.y - p.y) <= 80);
-    });
-    if (hasTopUpGnd) return true;
+/** Check whether a component already has at least one wire or flag attached (avoid noisy alerts on unwired parts mid-build). */
+function componentHasAnyConnection(comp: DraftJudgeComponentInput | undefined, page?: DraftJudgePageInput): boolean {
+  if (!comp || !page) return true;
+  for (const p of comp.pins) {
+    for (const w of page.wires) {
+      for (const [a, b] of w.segments) {
+        if (Math.hypot(a.x - p.x, a.y - p.y) <= 2 || Math.hypot(b.x - p.x, b.y - p.y) <= 2) return true;
+      }
+    }
+    for (const fp of page.flagsAndPorts ?? []) {
+      if (Math.hypot(fp.x - p.x, fp.y - p.y) <= 35) return true;
+    }
   }
-
   return false;
 }
 
@@ -4021,11 +4000,19 @@ export function translateDraftJudgeAlerts(
   const alerts: DraftJudgeAlert[] = [];
   for (const w of report.top_k_worst) {
     if (w.defect_score < threshold) continue;
-    if (w.primary_defect === 'power_gnd_inverted' && page && isLegitimateUpwardGndOnly(w.ref, page)) {
+
+    const comp = page?.components.find((c) => c.ref.toUpperCase() === w.ref.toUpperCase());
+
+    // Suppress rigid power/GND flag orientation alerts; only keep genuinely upside-down 2-pin Power-below-GND parts.
+    if (w.primary_defect === 'power_gnd_inverted') {
+      if (page && !isGenuinelyInvertedTwoPinCap(comp, page)) continue;
+    }
+
+    // Suppress partial-build alignment noise on components that have not been wired yet.
+    if (w.primary_defect === 'symmetry_or_alignment_broken' && page && !componentHasAnyConnection(comp, page)) {
       continue;
     }
 
-    const comp = page?.components.find((c) => c.ref.toUpperCase() === w.ref.toUpperCase());
     const isTwoPin = comp ? comp.pins.length === 2 : undefined;
 
     let fixHint: string;
@@ -4034,9 +4021,9 @@ export function translateDraftJudgeAlerts(
       case 'power_gnd_inverted':
         if (isTwoPin) {
           suggestedRotDelta = 180;
-          fixHint = `${w.ref} 疑似电源/地上下倒置：请核对电源脚朝上、地脚朝下，可用 eda_sch_edit 旋转 180° 后重连`;
+          fixHint = `${w.ref} 电源脚与地脚上下倒置（电源在下方、地在上），如非刻意布局可用 eda_sch_edit 旋转 180°`;
         } else {
-          fixHint = `${w.ref} 周边电源/地符号朝向异常：确保电源符朝上正立（勿倒挂），地符常规朝下`;
+          continue;
         }
         break;
       case 'wire_through_body_or_4way_cross':
@@ -4119,12 +4106,19 @@ export async function evaluateLiveDraftJudgeFeedback(
     }
   }
 
+  // Avoid falsely marking partially-wired pages as `needs_attention` OR showing contradictory low score + `clean`
+  const wiredCount = page.components.filter((c) => componentHasAnyConnection(c, page)).length;
+  const isPartiallyWired = page.components.length >= 4 && wiredCount < page.components.length * 0.7;
   const status: LiveDraftJudgeFeedback['status'] =
-    alerts.length > 0 || report.readability_index < 45
+    alerts.length > 0
       ? 'needs_attention'
-      : report.readability_index < 62
-        ? 'minor'
-        : 'clean';
+      : isPartiallyWired
+        ? 'partial_wiring'
+        : report.readability_index < 45
+          ? 'needs_attention'
+          : report.readability_index < 62
+            ? 'minor'
+            : 'clean';
 
   return {
     model: 'Draft-Judge',
@@ -4133,6 +4127,9 @@ export async function evaluateLiveDraftJudgeFeedback(
     status,
     latency_ms: report.latency_ms,
     alerts,
+    ...(isPartiallyWired && alerts.length === 0
+      ? { note: `当前仅连线 ${wiredCount}/${page.components.length} 颗器件（施工中），待主要连线完工后 readability_index 才反映最终版面质量。` }
+      : {}),
     ...(wiringAdvisories.length > 0 ? { wiring_advisories: wiringAdvisories.slice(0, 4) } : {}),
   };
 }

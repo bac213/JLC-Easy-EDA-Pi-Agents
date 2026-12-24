@@ -577,6 +577,120 @@ export async function getSymbolGeometry(
   return geom;
 }
 
+const symbolSubPartsCache = new Map<string, string[]>();
+
+/**
+ * Extract sub-part names (e.g. `["OPA1662AIDR.1", "OPA1662AIDR.2"]`) from raw `.esym` JSONL source.
+ */
+export function extractEsymSubPartNames(source: string): string[] {
+  if (!source || typeof source !== 'string') return [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of source.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    // Format A: EasyEDA JSON array lines `["PART", "OPA1662AIDR.1", {...}]`
+    if (trimmed.startsWith('[')) {
+      try {
+        const arr = JSON.parse(trimmed) as unknown[];
+        if (arr[0] === 'PART' && typeof arr[1] === 'string' && arr[1].trim()) {
+          const n = arr[1].trim();
+          if (!seen.has(n)) {
+            seen.add(n);
+            names.push(n);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    // Format B: `head||body|` JSONL with `{"type":"PART"}`
+    const sep = trimmed.indexOf('||');
+    if (sep <= 0) continue;
+    try {
+      const head = JSON.parse(trimmed.slice(0, sep)) as { type?: string; id?: string };
+      if (head.type !== 'PART') continue;
+      const bodyEnd = trimmed.endsWith('|') ? trimmed.length - 1 : trimmed.length;
+      const body = JSON.parse(trimmed.slice(sep + 2, bodyEnd)) as Record<string, unknown>;
+      const cand = String(body.name ?? body.subPartName ?? body.id ?? head.id ?? '').trim();
+      if (cand && !seen.has(cand)) {
+        seen.add(cand);
+        names.push(cand);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return names;
+}
+
+/**
+ * Discover available sub-part names for a library symbol (cached). Returns >1 entries for multi-part ICs.
+ */
+export async function discoverSymbolSubParts(
+  bridge: EdaBridge,
+  symbolUuid: string,
+  libraryUuid?: string,
+): Promise<string[]> {
+  if (!symbolUuid) return [];
+  const key = `${libraryUuid ?? ''}:${symbolUuid}`;
+  const cached = symbolSubPartsCache.get(key);
+  if (cached) return cached;
+  let names: string[] = [];
+  try {
+    const source = await bridge.callEda(
+      'lib_Symbol.getDocumentSource',
+      libraryUuid ? [symbolUuid, libraryUuid] : [symbolUuid],
+      5000,
+    );
+    if (typeof source === 'string' && source) {
+      names = extractEsymSubPartNames(source);
+    }
+  } catch {
+    // Non-fatal
+  }
+  if (symbolSubPartsCache.size >= SYMBOL_GEOM_CACHE_MAX) {
+    const oldest = symbolSubPartsCache.keys().next().value;
+    if (oldest) symbolSubPartsCache.delete(oldest);
+  }
+  symbolSubPartsCache.set(key, names);
+  return names;
+}
+
+/**
+ * Resolve shorthand `sub_part` inputs (`"1"`, `"2"`, `"A"`, `"B"`, `".2"`) to the exact EasyEDA
+ * sub-part name (e.g. `"OPA1662AIDR.2"`) using discovered symbol sub-parts or device name.
+ */
+export function resolveSubPartShorthand(
+  requested: string | undefined,
+  availableSubParts: readonly string[],
+  deviceName?: string,
+): string | undefined {
+  const raw = requested?.trim();
+  if (!raw) return undefined;
+  const exact = availableSubParts.find((s) => s.toLowerCase() === raw.toLowerCase());
+  if (exact) return exact;
+
+  // Map numeric ("1", "2", ".2") or letter ("A", "B", ".B") shorthand to 1-based index
+  let idx = -1;
+  const cleaned = raw.replace(/^\./, '').toUpperCase();
+  if (/^\d+$/.test(cleaned)) {
+    idx = Number(cleaned) - 1;
+  } else if (/^[A-Z]$/.test(cleaned)) {
+    idx = cleaned.charCodeAt(0) - 65;
+  }
+  if (idx >= 0) {
+    if (idx < availableSubParts.length) return availableSubParts[idx];
+    const suffixHit = availableSubParts.find((s) => s.endsWith(`.${idx + 1}`));
+    if (suffixHit) return suffixHit;
+    if (deviceName && deviceName.trim()) {
+      return `${deviceName.trim()}.${idx + 1}`;
+    }
+  }
+  return raw;
+}
+
 export function formatCompactPinLabels(geom: SymbolGeometry): string[] {
   return geom.pins
     .slice(0, 128)
@@ -652,7 +766,7 @@ export const SHEET_PRESETS: Record<string, SheetPreset> = {
   LETTER: { width: 1100, height: 850, margin: 25, titleBlockWidth: 520, titleBlockHeight: 155 },
 };
 
-function isExplicitlyDisabledFlag(v: unknown): boolean {
+export function isExplicitlyDisabledFlag(v: unknown): boolean {
   if (v === false || v === 0) return true;
   if (typeof v === 'string') {
     const s = v.trim().toLowerCase();
@@ -1058,12 +1172,17 @@ export function analyzeLayoutCollisions(
         );
       } else if (
         o.fullBBox.minX < db.minX ||
+        o.fullBBox.minY < db.minY
+      ) {
+        warnings.push(
+          `超出图框左/下边界: ${o.ref} 超出 ${safeArea.page_size ?? 'A4'} 可绘区 (${db.minX}..${db.maxX}, ${db.minY}..${db.maxY})`,
+        );
+      } else if (
         o.fullBBox.maxX > db.maxX ||
-        o.fullBBox.minY < db.minY ||
         o.fullBBox.maxY > db.maxY
       ) {
         warnings.push(
-          `超出图框安全区: ${o.ref} 超出 ${safeArea.page_size ?? 'A4'} 可绘区 (${db.minX}..${db.maxX}, ${db.minY}..${db.maxY})`,
+          `暂落于图框外草稿区: ${o.ref} 当前位于 ${safeArea.page_size ?? 'A4'} 右/上边界外（施工期无墙草稿桌允许继续舒展画图，全部连线完工后调用 eda_sch_tidy(operations=["reflow_modules"]) 自动扩图幅并整块平移排齐）`,
         );
       }
     }
@@ -1172,12 +1291,14 @@ export function checkHardPlacementCollisions(
       } else if (
         db &&
         (prop.fullBBox.minX < db.minX + 5 ||
-          prop.fullBBox.maxX > db.maxX - 5 ||
-          prop.fullBBox.minY < db.minY + 5 ||
-          prop.fullBBox.maxY > db.maxY - 5)
+          prop.fullBBox.minY < db.minY + 5)
       ) {
+        // Only hard-block the left/bottom sheet origin edge (prevents negative/off-origin coords).
+        // Right (+X) and top (+Y) borders remain wall-free during active construction so agents never
+        // cram components into a corner; post-build `eda_sch_tidy(operations=["reflow_modules"])`
+        // auto-enlarges the sheet and centers all rigid blocks cleanly!
         blockers.push(
-          `贴边越界: ${prop.ref} 引脚外框 [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 超出 ${safeArea.page_size ?? 'A4'} 图框安全边界 [${db.minX + 5}..${db.maxX - 5}, ${db.minY + 5}..${db.maxY - 5}]`,
+          `贴边越界: ${prop.ref} 引脚外框 [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 越过 ${safeArea.page_size ?? 'A4'} 左/下安全边界 (minX>=${db.minX + 5}, minY>=${db.minY + 5})`,
         );
       }
     }
@@ -1266,12 +1387,12 @@ export function computeCanvasOccupancy(
 
   let tip: string;
   if (spots.length > 0 && !suggestNewPage) {
-    tip = `当前占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]，下一块可优先从 ${spots.join(' 或 ')} 起步（跨模块留白 >= 220，避免重叠；空间不足可调 eda_sch_edit(action="update_page") 放大图幅）。`;
+    tip = `当前占用 [${union.minX}..${union.maxX}, ${union.minY}..${union.maxY}]，下一块可优先从 ${spots.join(' 或 ')} 起步（跨模块留白 >= 220；施工期为无墙无限草稿桌，不必为了塞进当前图框挤压器件，全部连线完工后可调用 eda_sch_tidy(operations=["reflow_modules"]) 自动扩图幅并整块平移排齐）。`;
   } else if (nextLargerSize) {
     const tbHint = safeArea.show_title_block !== false ? ', show_title_block: false' : '';
-    tip = `当前 ${safeArea.page_size ?? 'A4'} 图幅空间已偏紧，优先调用 eda_sch_edit(action="update_page", page_properties={ page_size: "${nextLargerSize}"${tbHint} }) 扩大本页图幅${safeArea.show_title_block !== false ? '并关闭明细表' : ''}；仅在需拆分独立子模块时才用 create_page 建新页！`;
+    tip = `施工期为无墙无限草稿桌：当前 ${safeArea.page_size ?? 'A4'} 图幅内空位较满，请继续向右侧 (${rightX}, ${midY}) 或宽敞空地舒展画图（严禁挤压器件！）；全部连线完工后直接调用 eda_sch_tidy(operations=["reflow_modules"]) 自动扩至 ${nextLargerSize} 并整块居中排齐（也可随时调 eda_sch_edit(action="update_page", page_properties={ page_size: "${nextLargerSize}"${tbHint} })）。`;
   } else {
-    tip = '当前页已较充实，可调用 eda_sch_edit(action="update_page") 扩大图幅或 create_page 新建专属子页（电源/地符号与同名端口天然跨页互通），绝不要硬塞挤在同一页！';
+    tip = `施工期为无墙无限草稿桌：可继续向右侧 (${rightX}, ${midY}) 舒展画图，全部连线完工后由 eda_sch_tidy(operations=["reflow_modules"]) 整块居中排齐，绝不要硬塞挤成一团！`;
   }
 
   return {
@@ -1575,6 +1696,8 @@ const CELL_AVOID_VERTEX = 8;
 const CELL_NEAR_WIRE = 16;
 const CELL_TEXT_SOFT = 32;
 const CELL_TRUNK_GOAL = 64;
+const CELL_PIN_EXIT_H = 128;
+const CELL_PIN_EXIT_V = 256;
 
 function dirIndexFromVector(dx: number, dy: number): number {
   if (Math.abs(dx) >= Math.abs(dy)) {
@@ -1768,6 +1891,7 @@ function runGridAStar(
   options: {
     bodyObstacles: BBox[];
     forbiddenPins: Point2D[];
+    forbiddenPinExits?: Array<{ x: number; y: number; axis: 'H' | 'V' }>;
     avoidWireSegments: Array<[Point2D, Point2D]>;
     targetTrunkSegments: Array<[Point2D, Point2D]>;
     softPenaltyBoxes: BBox[];
@@ -1779,6 +1903,7 @@ function runGridAStar(
   const {
     bodyObstacles,
     forbiddenPins,
+    forbiddenPinExits = [],
     avoidWireSegments,
     targetTrunkSegments,
     softPenaltyBoxes,
@@ -1865,7 +1990,7 @@ function runGridAStar(
   const H = maxGy - minGy + 1;
   if (W <= 0 || H <= 0 || W * H > 60000) return null;
 
-  const flags = new Uint8Array(W * H);
+  const flags = new Uint16Array(W * H);
   const inBounds = (gx: number, gy: number) => gx >= minGx && gx <= maxGx && gy >= minGy && gy <= maxGy;
   const cellIdx = (gx: number, gy: number) => (gy - minGy) * W + (gx - minGx);
 
@@ -1911,6 +2036,20 @@ function runGridAStar(
     const px = Math.round(p2.x / GRID);
     const py = Math.round(p2.y / GRID);
     if (inBounds(px, py)) flags[cellIdx(px, py)] |= CELL_BLOCKED;
+  }
+
+  // 2b. Rasterize unrelated pin 1-grid exit gates (prevents parking a 90° corner or collinear run right in front of an adjacent IC pin!)
+  if (forbiddenPinExits.length > 0) {
+    const ownGateKeys = new Set<string>();
+    for (const s of starts) ownGateKeys.add(`${s.gx},${s.gy}`);
+    for (const g of goals) ownGateKeys.add(`${g.gx},${g.gy}`);
+    for (const ex of forbiddenPinExits) {
+      const gx = Math.round(ex.x / GRID);
+      const gy = Math.round(ex.y / GRID);
+      if (Math.abs(ex.x - gx * GRID) > 2.5 || Math.abs(ex.y - gy * GRID) > 2.5) continue;
+      if (!inBounds(gx, gy) || ownGateKeys.has(`${gx},${gy}`)) continue;
+      flags[cellIdx(gx, gy)] |= ex.axis === 'H' ? CELL_PIN_EXIT_H : CELL_PIN_EXIT_V;
+    }
   }
 
   // 3. Rasterize foreign wires (avoid collinear overlap & T-junctions; allow clean perpendicular X-crossings!)
@@ -2154,6 +2293,10 @@ function runGridAStar(
       if (isTurn && (cf & (CELL_AVOID_H | CELL_AVOID_V | CELL_AVOID_VERTEX)) !== 0) {
         if (strictObstacles) continue;
       }
+      // Cannot park a 90-degree corner right on an unrelated pin's mandatory 1-grid exit gate!
+      if (isTurn && (cf & (CELL_PIN_EXIT_H | CELL_PIN_EXIT_V)) !== 0) {
+        if (strictObstacles) continue;
+      }
 
       const ngx = gx + DIR_DX[nd];
       const ngy = gy + DIR_DY[nd];
@@ -2164,7 +2307,10 @@ function runGridAStar(
       const isHorizStep = nd === 0 || nd === 2;
 
       let stepCost = isHorizStep ? STEP_H : STEP_V;
-      if (isTurn) stepCost += BEND_COST;
+      if (isTurn) {
+        stepCost += BEND_COST;
+        if ((cf & (CELL_PIN_EXIT_H | CELL_PIN_EXIT_V)) !== 0) stepCost += 18000;
+      }
 
       if ((nf & CELL_BLOCKED) !== 0) {
         if (strictObstacles) continue;
@@ -2181,6 +2327,13 @@ function runGridAStar(
       if (!isHorizStep && (nf & CELL_AVOID_V) !== 0) {
         if (strictObstacles) continue;
         stepCost += 80000;
+      }
+      // Protect unrelated pin exit gates from collinear blocking (and gently discourage cutting across their vestibule)
+      if ((isHorizStep && (nf & CELL_PIN_EXIT_H) !== 0) || (!isHorizStep && (nf & CELL_PIN_EXIT_V) !== 0)) {
+        if (strictObstacles) continue;
+        stepCost += 18000;
+      } else if ((nf & (CELL_PIN_EXIT_H | CELL_PIN_EXIT_V)) !== 0) {
+        stepCost += 180;
       }
       // Clean perpendicular X-crossing over an on-grid foreign wire
       if ((isHorizStep && (nf & CELL_AVOID_V) !== 0) || (!isHorizStep && (nf & CELL_AVOID_H) !== 0)) {
@@ -2288,6 +2441,7 @@ export function routeOrthogonalWire(
     style?: 'L_HV' | 'L_VH' | 'direct';
     bodyObstacles?: BBox[];
     forbiddenPins?: Point2D[];
+    forbiddenPinExits?: Array<{ x: number; y: number; axis: 'H' | 'V' }>;
     avoidWireSegments?: Array<[Point2D, Point2D]>;
     targetTrunkSegments?: Array<[Point2D, Point2D]>;
     softPenaltyBoxes?: BBox[];
@@ -2307,6 +2461,7 @@ export function routeOrthogonalWire(
       (Math.abs(fp.x - p1.x) > 0.5 || Math.abs(fp.y - p1.y) > 0.5) &&
       (Math.abs(fp.x - p2.x) > 0.5 || Math.abs(fp.y - p2.y) > 0.5),
   );
+  const forbiddenPinExits = options.forbiddenPinExits ?? [];
 
   // Explicit L_HV or L_VH override when caller specifically asked for it
   if (options.style === 'L_HV') {
@@ -2334,8 +2489,13 @@ export function routeOrthogonalWire(
       ? (p1.x - p2.x) * dirVectorFromRotation(p2.rotation).dx +
         (p1.y - p2.y) * dirVectorFromRotation(p2.rotation).dy
       : 1;
-    const facingEachOther = dot1 > 0.01 && dot2 > 0.01;
-    if (facingEachOther) {
+    // Fast-path 1: Clean direct collinear straight wire when endpoints face each other OR form a clean
+    // collinear T-tap onto a perpendicular pin tip (at least one side faces along the line, neither
+    // plunges backward into its own body) AND the straight line is completely obstacle/pin/wire clear.
+    // Keeps strict outward lead-out when BOTH pins are parallel-perpendicular (e.g. stacked same-side IC pins).
+    const facingOrCleanPerpTap =
+      dot1 >= -0.01 && dot2 >= -0.01 && (dot1 > 0.01 || dot2 > 0.01);
+    if (facingOrCleanPerpTap) {
       const clearBody = bodyObstacles.every((obs) => !segmentIntersectsRect(p1, p2, obs));
       const clearPins = forbiddenPins.every((fp) => !pointOnSegment(fp, p1, p2, 0.5));
       const clearWires = avoidWireSegments.every(
@@ -2353,6 +2513,7 @@ export function routeOrthogonalWire(
   const strictPath = runGridAStar(p1, p2, {
     bodyObstacles,
     forbiddenPins,
+    forbiddenPinExits,
     avoidWireSegments,
     targetTrunkSegments,
     softPenaltyBoxes,
@@ -2367,6 +2528,7 @@ export function routeOrthogonalWire(
   const relaxedPath = runGridAStar(p1, p2, {
     bodyObstacles,
     forbiddenPins,
+    forbiddenPinExits,
     avoidWireSegments,
     targetTrunkSegments,
     softPenaltyBoxes,

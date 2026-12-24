@@ -19,6 +19,7 @@ import {
   pointOnSegment,
   roundHalf,
   segmentIntersectsRect,
+  SHEET_PRESETS,
   type BBox,
   type PlacedObstacle,
   type Point2D,
@@ -26,6 +27,9 @@ import {
 } from './edaGeometry.js';
 import {
   clearNetlistCache,
+  configureSchematicPageProperties,
+  fetchAllSchematicComponents,
+  fetchAllSchematicWires,
   getParsedNetlist,
   resolveSourcePageIdentity,
   runDrcCheck,
@@ -1150,24 +1154,74 @@ function suggestSheetSizeForClusters(
   gap: number,
   padSide: number,
   padTop: number,
+  showTitleBlock = true,
 ): string {
   for (const preset of SHEET_SIZE_ORDER) {
     const fakeSafe: SheetSafeArea = {
       has_sheet: true,
       page_size: preset.name,
+      show_title_block: showTitleBlock,
       drawable_bbox: { minX: 25, minY: 25, maxX: preset.width - 25, maxY: preset.height - 25 },
-      title_block_bbox: {
-        minX: preset.width - 25 - 665,
-        minY: 25,
-        maxX: preset.width - 25,
-        maxY: 190,
-      },
+      ...(showTitleBlock
+        ? {
+            title_block_bbox: {
+              minX: preset.width - 25 - 665,
+              minY: 25,
+              maxX: preset.width - 25,
+              maxY: 190,
+            },
+          }
+        : {}),
     };
     if (packRowsInSheet(items, fakeSafe, gap, padSide, padTop).fits) {
       return preset.name;
     }
   }
   return 'A0（或拆分为多张原理图页）';
+}
+
+/**
+ * Order independent physical clusters in natural schematic reading flow (left -> right, top -> bottom):
+ * power/signal inlets (connectors, VBUS/VBAT) -> charging/core ICs -> downstream regulators/peripherals.
+ */
+function orderClustersByElectricalFlow(
+  clusters: DiscoveredCluster[],
+  pageData: CollectedPagePrimitives,
+): string[] {
+  const fpById = new Map(pageData.flagsAndPorts.map((fp) => [fp.primitiveId, fp]));
+  const obsById = new Map(pageData.obstacles.map((o) => [o.primitiveId, o]));
+  const rankOf = (cl: DiscoveredCluster): [number, number, number] => {
+    const hasConnector = cl.refs.some((r) => /^J\d+/i.test(r));
+    const fps = cl.flagPortIds
+      .map((id) => fpById.get(id))
+      .filter((x): x is PageFlagPortItem => Boolean(x));
+    const flagNets = fps.map((fp) => fp.net.toUpperCase());
+    const hasInletPower = flagNets.some((n) => /^(VBUS|VIN|VBAT|DC_IN|PWR_IN|5V_IN)/.test(n));
+    const hasMidPower = flagNets.some((n) => /^(VSYS|VCC_PRE|VCHG)/.test(n));
+    const hasInPort = fps.some((fp) => fp.kind === 'netport' && fp.direction === 'IN');
+    const hasOutPort = fps.some((fp) => fp.kind === 'netport' && fp.direction === 'OUT');
+    const maxPins = cl.componentIds.reduce((m, id) => Math.max(m, obsById.get(id)?.pinCount ?? 0), 0);
+
+    let tier = 2;
+    if (hasConnector && hasInletPower) tier = 0;
+    else if (hasConnector && !hasOutPort) tier = 0;
+    else if (hasInletPower && hasMidPower) tier = 1;
+    else if (hasInPort && !hasOutPort) tier = 1;
+    else if (maxPins >= 16) tier = 2;
+    else if (hasOutPort && !hasInPort) tier = 3;
+    else if (hasConnector && hasOutPort) tier = 4;
+
+    const yBand = -Math.round(cl.contentBBox.maxY / 300);
+    return [tier, yBand, cl.contentBBox.minX];
+  };
+  return clusters
+    .slice()
+    .sort((a, b) => {
+      const ra = rankOf(a);
+      const rb = rankOf(b);
+      return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2] || a.id.localeCompare(b.id);
+    })
+    .map((c) => c.id);
 }
 
 export function planHomingAndReflow(
@@ -1366,7 +1420,13 @@ export function planHomingAndReflow(
   }
 
   // Genuine sheet overflow — NEVER cram/overlap!
-  const suggestedSize = suggestSheetSizeForClusters(ordered, Math.max(80, requestedGap), padSide, padTop);
+  const suggestedSize = suggestSheetSizeForClusters(
+    ordered,
+    Math.max(80, requestedGap),
+    padSide,
+    padTop,
+    safeArea.show_title_block !== false,
+  );
   // Suggest splitting out trailing/peripheral clusters until remaining clusters fit
   const splitCandidates: string[] = [];
   const remaining = [...ordered];
@@ -1608,7 +1668,7 @@ async function collectFullPagePrimitives(
   const [geomCtx, rawWiresRes, rawRectsRes, rawTextsRes, rawPolysRes, rawAttrsRes] =
     await Promise.all([
       collectPageGeometryContext(bridge),
-      bridge.callEda('sch_PrimitiveWire.getAll', [], 10000).catch(() => []),
+      fetchAllSchematicWires(bridge).catch(() => []),
       bridge.callEda('sch_PrimitiveRectangle.getAll', [], 8000).catch(() => []),
       bridge.callEda('sch_PrimitiveText.getAll', [], 8000).catch(() => []),
       bridge.callEda('sch_PrimitivePolygon.getAll', [], 8000).catch(() => []),
@@ -1933,16 +1993,50 @@ function inspectPageGeometry(
   // Component body collisions
   const componentCollisions = analyzeLayoutCollisions(page.obstacles, page.safeArea);
 
-  // Style warnings: upside-down VCC/GND, vertical labeled wires, text-over-body, missing frames
+  // Style warnings: vertical labeled wires, text-over-body, dangling blind wire stubs, missing frames
+  // (Rigid power/GND flag orientation warnings removed so engineers/agents can orient rails naturally.)
   const styleWarnings: string[] = [];
-  for (const fp of page.flagsAndPorts) {
-    if (fp.kind !== 'netflag') continue;
-    const powerKind = classifyPowerOrGroundNet(fp.net);
-    if (powerKind === 'VCC' && fp.rotation === 180) {
-      styleWarnings.push(`电源旗标 ${fp.net} (${fp.primitiveId}) 在 (${fp.x},${fp.y}) 朝下倒置，建议遵守「上正下负」`);
+  void classifyPowerOrGroundNet;
+  const danglingWireStubs: Array<{ wire_id: string; x: number; y: number }> = [];
+  {
+    const allSegs: Array<{ wireId: string; hasLabel: boolean; a: Point2D; b: Point2D }> = [];
+    for (const w of page.wires) {
+      const hasLabel = Boolean(w.net && !AUTO_NET_RE.test(w.net));
+      for (const [a, b] of w.segments) {
+        if (Math.hypot(a.x - b.x, a.y - b.y) > 0.5) {
+          allSegs.push({ wireId: w.primitiveId, hasLabel, a, b });
+        }
+      }
     }
-    // Note: upward 180° GND is permissible (e.g. top-edge pins or vertical TVS above a bus rail);
-    // do not warn on upward GND so agents don't flip clean vertical passives/TVS sideways.
+    const anchorPts: Point2D[] = [
+      ...page.allPins.map((p) => ({ x: p.x, y: p.y })),
+      ...page.flagsAndPorts.map((fp) => ({ x: fp.x, y: fp.y })),
+      ...page.standaloneNetLabels.map((lb) => ({ x: lb.x, y: lb.y })),
+    ];
+    const seenStubKey = new Set<string>();
+    const nearEq = (p1: Point2D, p2: Point2D) => Math.abs(p1.x - p2.x) <= 0.6 && Math.abs(p1.y - p2.y) <= 0.6;
+    for (const seg of allSegs) {
+      if (seg.hasLabel) continue;
+      for (const ep of [seg.a, seg.b]) {
+        const key = `${roundHalf(ep.x)},${roundHalf(ep.y)}`;
+        if (seenStubKey.has(key)) continue;
+        if (anchorPts.some((ap) => nearEq(ap, ep))) continue;
+        let deg = 0;
+        let onInterior = false;
+        for (const other of allSegs) {
+          if (nearEq(other.a, ep) || nearEq(other.b, ep)) {
+            deg++;
+          } else if (pointOnSegment(ep, other.a, other.b, 0.6)) {
+            onInterior = true;
+          }
+        }
+        if (deg === 1 && !onInterior) {
+          seenStubKey.add(key);
+          danglingWireStubs.push({ wire_id: seg.wireId, x: roundHalf(ep.x), y: roundHalf(ep.y) });
+          styleWarnings.push(`悬空线尾: 导线 ${seg.wireId} 端点 (${roundHalf(ep.x)},${roundHalf(ep.y)}) 未连接任何引脚/旗标/端口，请截短或删除`);
+        }
+      }
+    }
   }
   for (const w of page.wires) {
     if (!w.net || AUTO_NET_RE.test(w.net) || w.segments.length === 0) continue;
@@ -2005,6 +2099,7 @@ function inspectPageGeometry(
     cluster_spacing_issues: clusterSpacingIssues,
     component_warnings: componentCollisions,
     orphan_wire_ids: discovery.orphanWires.map((w) => w.primitiveId),
+    dangling_wire_stubs: danglingWireStubs,
     orphan_rect_ids: discovery.orphanRects.map((r) => r.primitiveId),
     wire_intrusion_issues: wireIntrusionIssues,
     bridge_wire_warnings: discovery.bridgeWireWarnings,
@@ -2467,6 +2562,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     0,
   );
   const totalOrphanWires = pageReports.reduce((s, r) => s + r.geometry.orphan_wire_ids.length, 0);
+  const totalDanglingWireStubs = pageReports.reduce((s, r) => s + r.geometry.dangling_wire_stubs.length, 0);
   const totalWireIntrusions = pageReports.reduce((s, r) => s + r.geometry.wire_intrusion_issues.length, 0);
   const anyOverflow = pageReports.some((r) => r.geometry.sheet_overflow);
 
@@ -2643,6 +2739,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       off_grid_clusters: totalOffGrid,
       overlapping_cluster_pairs: totalOverlaps,
       orphan_wires: totalOrphanWires,
+      dangling_wire_stubs: totalDanglingWireStubs,
       wire_intrusion_issues: totalWireIntrusions,
       electrical_intent_errors: electricalIntentErrors,
       electrical_intent_warnings: electricalIntentWarnings,
@@ -2692,6 +2789,10 @@ export interface TidySchematicInput {
   reannotate_scope?: 'page' | 'project';
   /** Optional toggle for `Draft-Judge` priority guidance during tidy/reflow (default: true; degrades silently when ORT is unavailable) */
   use_draft_judge?: boolean;
+  /** When `reflow_modules` overflows the current sheet, automatically enlarge sheet size (A3->A2->A1) before packing instead of failing (default: true for reflow_modules) */
+  auto_enlarge_sheet?: boolean;
+  /** When `reflow_modules` runs on a single-module page, split into independent physical connected sub-blocks so every subcircuit can be neatly arranged (default: true for reflow_modules) */
+  split_subclusters?: boolean;
   cwd?: string;
 }
 
@@ -2861,9 +2962,7 @@ export async function runSchematicReannotation(
         await bridge.callEda('dmt_EditorControl.openDocument', [pg.uuid], 8000);
         activeUuid = pg.uuid;
       }
-      const rawComps = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as
-        | Array<Record<string, unknown>>
-        | undefined;
+      const rawComps = await fetchAllSchematicComponents(bridge, { types: ['part'] });
       const byRef = new Map<string, LogicalPart>();
       for (const c of Array.isArray(rawComps) ? rawComps : []) {
         if (str(c.componentType) !== 'part') continue;
@@ -3229,6 +3328,16 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     target.pageName || 'CurrentPage',
     target.pageUuid || '',
   );
+  // For post-build `reflow_modules` on a single-task page (e.g. 7 independent power subcircuits on P1_Power),
+  // discover independent physical connected sub-blocks instead of collapsing the entire page into 1 immovable blueprint monolith!
+  const pageRefsSet = new Set(pageData.obstacles.map((o) => o.ref.toUpperCase()));
+  const matchedBlueprintsOnPage = blueprints.filter((bp) =>
+    bp.refs.some((r) => pageRefsSet.has(r.toUpperCase())),
+  );
+  const shouldSplitSubclusters =
+    opSet.has('reflow_modules') &&
+    input.split_subclusters !== false &&
+    matchedBlueprintsOnPage.length <= 1;
   const discovery = discoverClusters({
     obstacles: pageData.obstacles,
     pins: pageData.allPins,
@@ -3237,7 +3346,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     rectangles: pageData.rectangles,
     texts: pageData.texts,
     polygons: pageData.polygons,
-    blueprintModules: blueprints,
+    blueprintModules: shouldSplitSubclusters ? [] : blueprints,
   });
 
   // Accumulate per-cluster total rigid-body shift (dx, dy)
@@ -3312,6 +3421,8 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     suggested_sheet_size?: string;
     suggested_split_clusters?: string[];
   } = { sheet_overflow: false };
+  let enlargedSheetTo: string | undefined;
+  let effectiveSafeArea: SheetSafeArea = pageData.safeArea;
 
   if (opSet.has('reflow_modules') || opSet.has('home_to_sheet') || (input.explicit_moves?.length ?? 0) > 0) {
     const mode: 'home_only' | 'reflow' = opSet.has('reflow_modules') ? 'reflow' : 'home_only';
@@ -3324,13 +3435,92 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       };
     });
 
-    const plan = planHomingAndReflow(layoutBoxes, pageData.safeArea, {
+    const defaultReflowOrder =
+      mode === 'reflow'
+        ? shouldSplitSubclusters
+          ? orderClustersByElectricalFlow(discovery.clusters, pageData)
+          : draftJudgeClusterOrder
+        : undefined;
+    const effectiveGap =
+      input.module_gap ?? (mode === 'reflow' && discovery.clusters.length >= 2 ? 150 : undefined);
+
+    let plan = planHomingAndReflow(layoutBoxes, effectiveSafeArea, {
       mode,
-      moduleGap: input.module_gap,
-      clusterOrder: input.cluster_order ?? (mode === 'reflow' ? draftJudgeClusterOrder : undefined),
+      moduleGap: effectiveGap,
+      clusterOrder: input.cluster_order ?? defaultReflowOrder,
       explicitMoves: input.explicit_moves,
     });
     notes.push(...plan.notes);
+
+    // Wall-free draft desk payoff: when `reflow_modules` overflows the current sheet and a standard larger sheet
+    // (A3 -> A2 -> A1 -> A0) cleanly fits all rigid blocks with generous breathing room, auto-enlarge the sheet!
+    const allowAutoEnlarge = opSet.has('reflow_modules') && input.auto_enlarge_sheet !== false;
+    const suggestedPresetKey = plan.suggested_sheet_size?.trim().toUpperCase();
+    const canAutoEnlargeTo =
+      allowAutoEnlarge &&
+      plan.sheet_overflow &&
+      suggestedPresetKey &&
+      suggestedPresetKey in SHEET_PRESETS
+        ? suggestedPresetKey
+        : undefined;
+
+    if (canAutoEnlargeTo) {
+      const preset = SHEET_PRESETS[canAutoEnlargeTo];
+      const nextSafeArea: SheetSafeArea = {
+        ...effectiveSafeArea,
+        has_sheet: true,
+        page_size: canAutoEnlargeTo,
+        show_title_block: false,
+        sheet_size: { width: preset.width, height: preset.height },
+        sheet_bbox: { minX: 0, minY: 0, maxX: preset.width, maxY: preset.height },
+        drawable_bbox: {
+          minX: preset.margin,
+          minY: preset.margin,
+          maxX: preset.width - preset.margin,
+          maxY: preset.height - preset.margin,
+        },
+        recommended_main_area: {
+          minX: preset.margin + 15,
+          minY: preset.margin + 15,
+          maxX: preset.width - preset.margin - 15,
+          maxY: preset.height - preset.margin - 15,
+        },
+        title_block_bbox: undefined,
+      };
+      const enlargedPlan = planHomingAndReflow(layoutBoxes, nextSafeArea, {
+        mode,
+        moduleGap: effectiveGap,
+        clusterOrder: input.cluster_order ?? defaultReflowOrder,
+        explicitMoves: input.explicit_moves,
+      });
+      if (!enlargedPlan.sheet_overflow) {
+        if (!dryRun) {
+          const updRes = await configureSchematicPageProperties(
+            bridge,
+            pageData.pageName,
+            { page_size: canAutoEnlargeTo, show_title_block: false },
+            { skipPageSwitch: true },
+          );
+          if (updRes.ok) {
+            enlargedSheetTo = canAutoEnlargeTo;
+            effectiveSafeArea = updRes.canvas ?? nextSafeArea;
+            plan = enlargedPlan;
+            notes.push(
+              `已自动将图幅从 ${pageData.safeArea.page_size ?? 'A4'} 升级为 ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
+            );
+          } else {
+            notes.push(`尝试自动升级图幅至 ${canAutoEnlargeTo} 失败：${updRes.error ?? '未知错误'}`);
+          }
+        } else {
+          enlargedSheetTo = canAutoEnlargeTo;
+          effectiveSafeArea = nextSafeArea;
+          plan = enlargedPlan;
+          notes.push(
+            `[dry_run] 执行时将自动把图幅升级至 ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
+          );
+        }
+      }
+    }
 
     if (plan.sheet_overflow) {
       overflowInfo = {
@@ -3405,7 +3595,8 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       ok: reannotatePreview ? reannotatePreview.ok : true,
       dry_run: true,
       page: pageData.pageName,
-      sheet_size: pageData.safeArea.page_size,
+      sheet_size: effectiveSafeArea.page_size,
+      ...(enlargedSheetTo ? { would_enlarge_sheet_to: enlargedSheetTo } : {}),
       ...overflowInfo,
       planned_moves: plannedMoves,
       will_sync_frames: opSet.has('sync_frames') ? discovery.clusters.length : 0,
@@ -3863,7 +4054,8 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       ok: true,
       dry_run: false,
       page: pageData.pageName,
-      sheet_size: pageData.safeArea.page_size,
+      sheet_size: effectiveSafeArea.page_size,
+      ...(enlargedSheetTo ? { enlarged_sheet_to: enlargedSheetTo } : {}),
       netlist_verified: Boolean(beforeFingerprint),
       netlist_equivalent: netlistDiff ? netlistDiff.equivalent : undefined,
       moves_applied: plannedMoves,
