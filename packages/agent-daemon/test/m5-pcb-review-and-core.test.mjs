@@ -666,7 +666,7 @@ test('PcbGateSchedulerRegistry reloadFromDisk folds legacy 8-char suffix duplica
   }
 });
 
-test('readScene keeps through-hole ComponentPad (layer 12) and non-copper assembly Line movable while keeping locked/Via/copper-Line fixed', async () => {
+test('readScene keeps through-hole ComponentPad (layer 12), non-copper assembly Line, and footprint-embedded copper movable while capturing embedded copper in body.holes[]', async () => {
   const { readScene } = await use('scene');
   const box = (cx, cy, hx, hy) => ({ left: cx - hx, right: cx + hx, top: cy + hy, bottom: cy - hy });
   const parts = [
@@ -737,5 +737,9 @@ test('readScene keeps through-hole ComponentPad (layer 12) and non-copper assemb
   assert.ok(j2);
   assert.equal(j2.fixed, false, 'Through-hole pin header J2 (layer 12 ComponentPad + layer 48 Line) must NOT be forced fixed');
   assert.ok(j9);
-  assert.equal(j9.fixed, true, 'Component with embedded copper Line on layer 1 MUST remain fixed');
+  assert.equal(j9.fixed, false, 'Component with unlocked footprint-embedded copper Line on layer 1 moves atomically and must NOT be falsely locked');
+  assert.ok(
+    Array.isArray(j9.holes) && j9.holes.some((h) => h.kind === 'copper' && h.layer === 1 && h.net === 'PA1'),
+    'Footprint-embedded copper Line on layer 1 must be captured into body.holes[] for physical copper clearance',
+  );
 });

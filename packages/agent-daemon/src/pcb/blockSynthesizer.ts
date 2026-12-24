@@ -27,7 +27,7 @@ import {
   type ModuleBlock,
   type ModuleBlockVariant,
 } from './moduleBlock.js';
-import { computeMovedPartBoundsNm, normalizeAngleDeg, normalizeRefKey } from './pcbPatch.js';
+import { computeMovedPartBoundsNm, isBoardEdgeOverhangPart, normalizeAngleDeg, normalizeRefKey } from './pcbPatch.js';
 import type { Proposal } from './peripheralPolicy.js';
 import { pose } from './pose.js';
 import {
@@ -36,7 +36,7 @@ import {
   type Route3DObstacleInput,
   type Route3DPadInput,
 } from './rustCoreBridge.js';
-import type { Body, Pin, Scene } from './scene.js';
+import { resolveDefaultRoutingLayers, type Body, type Pin, type Scene } from './scene.js';
 
 export interface BlockPartNudge {
   ref: string;
@@ -67,8 +67,12 @@ export interface SynthesizeBlockOptions {
   domain?: ModuleBlock['domain'];
   heatWeight?: number;
   netMeta?: Record<string, { signal_class?: string; priority?: 'critical' | 'high' | 'normal' | 'low' }>;
-  /** Optional persisted project constraints (`net_rules`, `priority_targets`, etc.). */
+  /** Optional persisted project constraints (`net_rules`, `priority_targets`, `assembly_sides`, etc.). */
   constraints?: PcbConstraints | null;
+  /** Allow ONNX Micro + Rust `pcb_legalize` to flip eligible small SMD passives onto Bottom (Layer 2). */
+  allowBottomFlip?: boolean;
+  /** Optional target SMD placement layer for the block (`1` = Top, `2` = Bottom). */
+  defaultLayer?: 1 | 2;
   /** Strategy-specific tuning parameters. */
   params?: Record<string, unknown>;
 }
@@ -370,6 +374,7 @@ export async function synthesizeIcStarMicroBlock(
         judgeMode: opts.judgeMode ?? 'balanced',
         moduleScope: { anchorRef: anchor.ref, refs: bodies.map((b) => b.ref) },
         constraints: opts.constraints ?? null,
+        ...(opts.allowBottomFlip !== undefined ? { allowBottomFlip: opts.allowBottomFlip } : {}),
       });
       if (res?.plan) {
         microStatus = 'neural_winner';
@@ -991,6 +996,34 @@ export function applyNudgesToModuleBlock(
   };
 }
 
+/**
+ * Flip all non-locked, non-through-hole, non-edge-connector SMD parts in a block's active variant
+ * to `targetLayer` (`1` = Top, `2` = Bottom) while keeping exact X-mirrored footprints and layer-aware
+ * collision rectangles so Top and Bottom blocks can overlap cleanly in Stage 2 Macro packing!
+ */
+export function flipBlockSmdToLayer(
+  scene: Scene,
+  block: ModuleBlock,
+  targetLayer: 1 | 2,
+  netMeta?: SynthesizeBlockOptions['netMeta'],
+): ModuleBlock {
+  const active = block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
+  if (!active) return block;
+  const byRef = new Map<string, Body>();
+  for (const p of scene.parts) byRef.set(normalizeRefKey(p.ref), p);
+  const nudges: BlockPartNudge[] = [];
+  for (const pr of active.partsRel) {
+    if (pr.layer === targetLayer) continue;
+    const body = byRef.get(normalizeRefKey(pr.ref));
+    if (!body || body.fixed) continue;
+    if (body.pins.some((p) => p.layer === 12 || p.layer === 3)) continue;
+    if (targetLayer === 2 && isBoardEdgeOverhangPart(body)) continue;
+    nudges.push({ ref: pr.ref, layer: targetLayer });
+  }
+  if (nudges.length === 0) return block;
+  return applyNudgesToModuleBlock(scene, block, nudges, netMeta);
+}
+
 function transformBodyExactForEval(
   body: Body,
   targetXMm: number,
@@ -1071,6 +1104,14 @@ function transformBodyExactForEval(
       ? {
           holes: body.holes.map((h) => ({
             ...h,
+            layer:
+              h.kind === 'copper' && flipped
+                ? h.layer === 2
+                  ? 1
+                  : h.layer === 1
+                    ? 2
+                    : h.layer
+                : h.layer,
             bounds: transformBox(h.bounds),
           })),
         }
@@ -1155,6 +1196,7 @@ export async function runBlockPreviewRoute(
     netWidthsMm?: Record<string, number> | null;
     netClearancesMm?: Record<string, number> | null;
     allowVias?: boolean;
+    layers?: ReadonlyArray<number>;
   } = {},
 ): Promise<BlockPreviewRoute | undefined> {
   if (!variant.partsRel.length) return undefined;
@@ -1190,7 +1232,11 @@ export async function runBlockPreviewRoute(
       }
     }
     for (const hole of b.holes ?? []) {
-      obstacles.push({ layer: 12, net: '', bounds: hole.bounds });
+      obstacles.push({
+        layer: hole.kind === 'copper' ? hole.layer : 12,
+        net: hole.net ?? '',
+        bounds: hole.bounds,
+      });
     }
   }
 
@@ -1260,18 +1306,28 @@ export async function runBlockPreviewRoute(
     maxXNm: Math.round(variant.aabb.maxX * 1e6) + apronNm,
     maxYNm: Math.round(variant.aabb.maxY * 1e6) + apronNm,
   });
+  // Auto-detect active routing copper layers (2~8 layers: Top 1, Bottom 2, Inner1..Inner6 15..20,
+  // preserving dedicated inner GND reference planes intact unless explicitly requested).
+  const previewLayers = resolveDefaultRoutingLayers(scene, {
+    ...(opts.layers?.length ? { requestedLayers: opts.layers } : {}),
+  });
+  const hasWidePreviewConn = connections.some((c) => (c.widthNm ?? minWidthNm) > 200_000);
+  const previewBaseWidthNm = hasWidePreviewConn
+    ? Math.max(100_000, Math.min(minWidthNm, 150_000))
+    : Math.max(100_000, minWidthNm);
+
   // Route tight inside a 1.2mm apron first so inherited block copper stays compact inside the block silhouette;
   // only expand to 2.5mm if any intra-block connection could not finish inside the tight window.
   const runAtApron = (apronNm: number) => {
     const window = makeWindow(apronNm);
     return route3DWithRustWorker({
       gridNm: 50_800,
-      trackWidthNm: Math.max(100_000, minWidthNm),
+      trackWidthNm: previewBaseWidthNm,
       clearanceNm: Math.max(100_000, minClearNm),
       viaHoleNm: 250_000,
       viaDiameterNm: 450_000,
       allowVias: opts.allowVias !== false,
-      layers: [1, 2],
+      layers: previewLayers,
       window,
       usable: window,
       obstacles,

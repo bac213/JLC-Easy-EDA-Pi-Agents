@@ -29,7 +29,9 @@ export type Pin = PointNm & {
 export type BodyHole = {
   id: string;
   layer: number;
-  kind: 'npth' | 'slot' | 'via' | 'cutout';
+  kind: 'npth' | 'slot' | 'via' | 'cutout' | 'copper';
+  /** Optional electrical net of footprint-internal via or embedded copper (e.g. GND thermal vias inside WSON EP pad). */
+  net?: string;
   bounds: BoundsNm;
 };
 export type BodyFixedReason = 'primitive_lock' | 'child_lock' | 'child_copper' | 'group_or_reuse';
@@ -39,13 +41,102 @@ export type Body = PointNm & {
   addIntoBom?: boolean; uniqueId?: string;
   // Component.bbox for display; bounds adds non-silkscreen child geometry for clearance.
   frame: BoundsNm; bounds: BoundsNm; pins: Pin[];
-  /** Internal mechanical drill holes / NPTH positioning pegs / slots / footprint vias that move atomically with the footprint. */
+  /** Internal mechanical drill holes / NPTH positioning pegs / slots / footprint thermal vias / embedded copper that move atomically with the footprint. */
   holes?: BodyHole[];
 };
 // Board convention for review only. A missing BOM flag is not evidence of DNP.
 export const bomLabel = (part: Body) => part.addIntoBom === false ? { dnp: true } : {};
 export type VerifiedDecoupling = { ref: string; targetIc: string; targetPin: string; net: string };
 export type CopperLayerInfo = { id: number; name: string; signal: boolean };
+/** Open multi-layer stackup support up to 8 copper layers: Top(1), Bottom(2), Inner1..Inner6(15..20). */
+export const MAX_SUPPORTED_COPPER_LAYERS = 8;
+export const MAX_SUPPORTED_INNER_LAYER_ID = 20;
+
+export function isSupportedCopperLayerId(id: number): boolean {
+  return id === 1 || id === 2 || (Number.isInteger(id) && id >= 15 && id <= MAX_SUPPORTED_INNER_LAYER_ID);
+}
+
+const DEDICATED_GND_NAME_RE = /^(?:[adp]?gnd|ground|gnd[_-]?\d*|vss)$/i;
+
+/**
+ * Identify an inner copper layer (15..20) acting as a dedicated GND reference plane:
+ * - marked `PLANE`/`INTERNAL_ELECTRICAL` (`signal === false`), OR
+ * - named `GND`/`AGND`/`DGND`/`PGND`/`GROUND`, OR
+ * - already carries a dynamic `GND` Pour on the board.
+ */
+export function isDedicatedGndPlaneLayer(scene: Pick<Scene, 'obstacles'>, layer: CopperLayerInfo): boolean {
+  if (layer.id < 15) return false;
+  if (!layer.signal) return true;
+  if (DEDICATED_GND_NAME_RE.test(layer.name.trim())) return true;
+  return (scene.obstacles ?? []).some(
+    (o) =>
+      (o.type === 'Pour' || o.type === 'Poured') &&
+      o.layer === layer.id &&
+      DEDICATED_GND_NAME_RE.test((o.net ?? '').trim()),
+  );
+}
+
+/**
+ * Resolve active routing copper layers (2~8 layers: Top=1, Bottom=2, Inner1..Inner6=15..20).
+ * - Respects explicit `requestedLayers` when provided (filtered to supported 2~8 layer IDs).
+ * - Otherwise auto-detects from `scene.copperLayers`, preserving dedicated inner GND reference
+ *   planes intact unless `includeDedicatedGndPlanes` is true (e.g. 4L Top/GND/PWR/Bottom -> [1, 2, 16]).
+ */
+export function resolveDefaultRoutingLayers(
+  scene: Pick<Scene, 'copperLayers' | 'obstacles'>,
+  opts?: {
+    requestedLayers?: ReadonlyArray<number>;
+    includeDedicatedGndPlanes?: boolean;
+    maxLayers?: number;
+  },
+): number[] {
+  const maxLayers = Math.max(1, Math.min(MAX_SUPPORTED_COPPER_LAYERS, opts?.maxLayers ?? MAX_SUPPORTED_COPPER_LAYERS));
+  if (opts?.requestedLayers && opts.requestedLayers.length > 0) {
+    const explicit = [...new Set(opts.requestedLayers.filter((n) => isSupportedCopperLayerId(n)))];
+    if (explicit.length > 0) return explicit.slice(0, maxLayers);
+  }
+  const copper = (scene.copperLayers ?? []).filter((l) => isSupportedCopperLayerId(l.id));
+  if (copper.length === 0) return [1, 2];
+
+  const includeGndPlanes = opts?.includeDedicatedGndPlanes === true;
+  const routable = copper
+    .filter((l) => {
+      if (l.id === 1 || l.id === 2) return true;
+      if (!l.signal) return false;
+      if (!includeGndPlanes && isDedicatedGndPlaneLayer(scene, l)) return false;
+      return true;
+    })
+    .map((l) => l.id);
+
+  // Order outer layers first (Top 1, Bottom 2), then inner layers ascending (15..20)
+  const ordered = [...new Set(routable)].sort((a, b) => {
+    const rank = (x: number) => (x === 1 ? 0 : x === 2 ? 1 : x);
+    return rank(a) - rank(b);
+  });
+  return ordered.length > 0 ? ordered.slice(0, maxLayers) : [1, 2];
+}
+
+/**
+ * Resolve default GND pour layer(s):
+ * - 2-layer board: [2] (Bottom GND pour).
+ * - 4/6/8-layer board: dedicated inner GND plane layer(s) (e.g. [15]), avoiding sealing outer signal layers prematurely.
+ */
+export function resolveDefaultGndPourLayers(
+  scene: Pick<Scene, 'copperLayers' | 'obstacles'>,
+  requestedLayers?: ReadonlyArray<number>,
+): number[] {
+  if (requestedLayers && requestedLayers.length > 0) {
+    const explicit = [...new Set(requestedLayers.filter((n) => isSupportedCopperLayerId(n)))];
+    if (explicit.length > 0) return explicit;
+  }
+  const inner = (scene.copperLayers ?? []).filter((l) => l.id >= 15 && l.id <= MAX_SUPPORTED_INNER_LAYER_ID);
+  if (inner.length > 0) {
+    const gndNamed = inner.filter((l) => DEDICATED_GND_NAME_RE.test(l.name.trim()) || !l.signal);
+    if (gndNamed.length > 0) return gndNamed.map((l) => l.id);
+    return [inner[0].id];
+  }
+  return [2];
+}
 export type SceneTrack = {
   id: string;
   net: string;
@@ -506,25 +597,25 @@ export async function readScene(
     const owner = bodies.get(r.componentId);
     requireState(owner, '封装图元归属缺失');
     owner.bounds = union(owner.bounds, bounds);
-    // Explicit `PrimitiveLock` OR embedded signal-layer copper traces / footprint vias lock the parent component;
-    // normal footprint mechanical holes (NPTH pegs/slots on layer 12), board-edge alignment marks (layer 11),
-    // and non-copper assembly/silk graphics move atomically with `pcb_PrimitiveComponent.modify`.
-    const isEmbeddedCopperOrVia =
-      r.type === 'Via' ||
-      ((r.layerId === 1 || r.layerId === 2 || (r.layerId >= 15 && r.layerId <= 44)) &&
-        r.type !== 'ComponentPad');
+    // Only explicit `PrimitiveLock` on the component/child or EasyEDA group/reuse membership locks a component.
+    // All footprint-internal geometry (`r.componentId === owner.id`) — including WSON/QFN EP thermal vias (`Via`),
+    // module PCB antenna copper (`Line`/`Fill`/`Region`/`Polyline` on copper layers), NPTH pegs/slots (layer 12),
+    // board-edge alignment marks (layer 11), and assembly/silk graphics — moves atomically with
+    // `pcb_PrimitiveComponent.modify`, so NEVER falsely mark such components `fixed = true`!
+    // Instead, record footprint-internal vias, holes, cutouts, and embedded copper in `owner.holes` so
+    // `ROUTE3D`, inherited-copper validation, and visual render enforce exact physical clearances.
     if (r.locked) {
       owner.fixed = true;
       owner.fixedReason ??= 'child_lock';
-    } else if (isEmbeddedCopperOrVia) {
-      owner.fixed = true;
-      owner.fixedReason ??= 'child_copper';
     }
-    // Capture footprint-internal drill holes / NPTH positioning pegs / slots / vias so ROUTE3D and visual render
-    // know exact copper keepouts inside component footprints while allowing legal under-body routing around them!
+    const isEmbeddedCopper =
+      r.type !== 'ComponentPad' &&
+      r.type !== 'Via' &&
+      (r.layerId === 1 || r.layerId === 2 || (r.layerId >= 15 && r.layerId <= 44));
     const isFootprintHole =
       (r.layerId === 12 && r.type !== 'ComponentPad') ||
       r.type === 'Via' ||
+      isEmbeddedCopper ||
       (r.layerId === 11 && (r.type === 'Region' || r.type === 'Fill' || r.type === 'Polyline'));
     if (isFootprintHole) {
       const bw = Math.max(1, bounds.maxXNm - bounds.minXNm);
@@ -533,13 +624,22 @@ export async function readScene(
       const kind: BodyHole['kind'] =
         r.type === 'Via'
           ? 'via'
-          : r.layerId === 11
-            ? 'cutout'
-            : aspect > 1.3
-              ? 'slot'
-              : 'npth';
+          : isEmbeddedCopper
+            ? 'copper'
+            : r.layerId === 11
+              ? 'cutout'
+              : aspect > 1.3
+                ? 'slot'
+                : 'npth';
+      const holeNet = typeof r.net === 'string' && r.net.trim() ? r.net.trim() : undefined;
       owner.holes ??= [];
-      owner.holes.push({ id, layer: r.layerId, kind, bounds });
+      owner.holes.push({
+        id,
+        layer: r.layerId,
+        kind,
+        ...(holeNet ? { net: holeNet } : {}),
+        bounds,
+      });
     }
     if (r.type === 'ComponentPad') {
       const number = contacts.get(id);

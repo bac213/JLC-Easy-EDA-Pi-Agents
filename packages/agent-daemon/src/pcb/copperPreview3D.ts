@@ -22,7 +22,7 @@ import {
   type PlacementRescueDecision,
   type RescuePartSummary,
 } from './congestionRescue.js';
-import { clear, expand, GRID, requireState, type Body, type Pin, type Scene } from './scene.js';
+import { clear, expand, GRID, requireState, resolveDefaultRoutingLayers, type Body, type Pin, type Scene } from './scene.js';
 import { inside } from './guideSearch.js';
 import { pose } from './pose.js';
 import { previewCopper } from './copperPreview.js';
@@ -169,12 +169,9 @@ export async function previewCopperMaterialized(
   const verifiedPads = new Set(data.pads);
   const allowedNets = new Set(data.nets);
 
-  // Determine active signal copper layer stack (anchor layer prioritized first, capped at Rust 16-layer limit)
-  const rawSignalLayers = scene.copperLayers?.length
-    ? scene.copperLayers.filter((l) => l.signal).map((l) => l.id)
-    : [1, 2];
-  const uniqueSignalLayers = [...new Set([anchorLayer, ...rawSignalLayers.filter((id) => id !== anchorLayer)])];
-  const signalLayers = uniqueSignalLayers.slice(0, 16);
+  // Determine active signal copper layer stack (2~8 layers, preserving dedicated inner GND plane)
+  const rawSignalLayers = resolveDefaultRoutingLayers(scene);
+  const signalLayers = [...new Set([anchorLayer, ...rawSignalLayers.filter((id) => id !== anchorLayer)])].slice(0, 8);
 
   const viaHoleNm = data.viaSpec?.holeNm ?? 250_000;
   const viaDiameterNm = data.viaSpec?.diameterNm ?? 450_000;

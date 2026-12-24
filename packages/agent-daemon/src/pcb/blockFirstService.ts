@@ -30,6 +30,7 @@ import {
 import {
   applyNudgesToModuleBlock,
   buildBlockFromSandboxDraft,
+  flipBlockSmdToLayer,
   inferBlockStrategy,
   runBlockPreviewRoute,
   scoreAndAutoPolishModuleBlock,
@@ -80,7 +81,7 @@ import {
   type TuneDiffRequestInput,
   type TuneSingleRequestInput,
 } from './rustCoreBridge.js';
-import { EDGE, expand, type Scene } from './scene.js';
+import { EDGE, expand, resolveDefaultGndPourLayers, resolveDefaultRoutingLayers, type Scene } from './scene.js';
 
 const PCB_BLOCKS_DIR_REL = '.eda-agent/pcb-blocks';
 const PCB_STAGED_DIR_REL = '.eda-agent/pcb-staged';
@@ -447,15 +448,21 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       required: ['nets'],
       properties: {
         nets: { type: 'array', items: { type: 'string' }, description: '待布线网络名列表' },
-        layers: { type: 'array', items: { type: 'number' }, description: '允许铜层，默认 [1, 2]' },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description:
+            '允许铜层（开放支持 2~8 层：1=Top, 2=Bottom, 15..20=Inner1..Inner6）；省略时自动从实板叠层读取全部启用可布铜层（默认保护专职内层 GND 平面，如 4 层 Top/GND/PWR/Bottom 自动启用 [1, 2, 16]）',
+        },
         track_width_mm: { type: 'number', description: '默认线宽 mm，默认 0.20' },
         clearance_mm: { type: 'number', description: '默认间距 mm，默认 0.15' },
-        net_widths_mm: { type: 'object', description: '按网络名或前缀通配覆写线宽 mm（如 {"VBUS*": 0.5, "CC*": 0.18}），优先级高于 pcb-constraints.yaml net_rules' },
+        net_widths_mm: { type: 'object', description: '按网络名或前缀通配覆写线宽 mm（如 {"VBUS*": 0.5, "CC*": 0.18}），优先级高于 pcb-constraints.yaml net_rules；粗电源网在细间距焊盘端会自动颈缩出线' },
         net_clearances_mm: { type: 'object', description: '按网络名或前缀通配覆写间距 mm（如 {"VBUS*": 0.2}）' },
         allow_vias: { type: 'boolean', description: '是否允许打过孔换层，默认 true' },
         via_hole_mm: { type: 'number', description: '过孔内径 mm，默认 0.30' },
         via_diameter_mm: { type: 'number', description: '过孔外径 mm，默认 0.60' },
         lock_tracks: { type: 'boolean', description: '是否为关键网导线加锁，默认 false' },
+        timeout_ms: { type: 'number', description: '单次路由超时毫秒数（默认 45000，范围 5000~90000）' },
         incremental: {
           type: 'boolean',
           description: '是否开启增量布线（默认 true）：自动识别实板上已继承的块内铜皮与既有过孔，跳过已连通的块内网，仅补跨块未连走廊',
@@ -499,7 +506,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
                 },
               },
             },
-            availableLayers: { type: 'array', items: { type: 'number' }, description: '可用信号层号列表，如 [1, 2]' },
+            availableLayers: { type: 'array', items: { type: 'number' }, description: '可用信号层号列表（支持 2~8 层，如 [1, 2] 或 [1, 2, 16, 17]）' },
             laneWidthNm: { type: 'number', description: '线宽 nm（如 150000 = 0.15mm）' },
             clearanceNm: { type: 'number', description: '线间距 nm（如 150000 = 0.15mm）' },
             viaDiameterNm: { type: 'number', description: '过孔外径 nm（如 600000 = 0.6mm）' },
@@ -620,7 +627,11 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       type: 'object',
       properties: {
         net: { type: 'string', description: '铺铜网络名，默认 GND' },
-        layers: { type: 'array', items: { type: 'number' }, description: '铺铜层列表，默认 [2]（可填 [1, 2]）' },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '铺铜层列表（2~8 层：1=Top, 2=Bottom, 15..20=Inner1..Inner6）；省略时 2 层板默认 [2]，4~8 层板默认铺内层 GND 平面（如 [15]），避免过早封死外层走线',
+        },
         inset_mm: { type: 'number', description: '相对板框内缩距离 mm，默认 0.5' },
         fill_method: { type: 'string', enum: ['solid', 'grid'] },
       },
@@ -674,7 +685,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
           },
           description: 'BusLaneInput[]',
         },
-        available_layers: { type: 'array', items: { type: 'number' }, description: '可用信号层，默认 [1, 2]' },
+        available_layers: { type: 'array', items: { type: 'number' }, description: '可用信号层（支持 2~8 层），省略时自动从实板叠层读取' },
       },
     },
     returns_spec: 'BusCrossingDiagnosisOutput（inversions, lisLength, twoLayerSameSideViaLowerBound, planarBackboneLanes）',
@@ -1431,6 +1442,7 @@ async function buildRoute3DPatchFromScene(
   existingTracksRespected: number;
   durationMs: number;
   netWidthsMm: Record<string, number>;
+  layersUsed: number[];
 }> {
   const nets = Array.isArray(params.nets)
     ? (params.nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
@@ -1438,10 +1450,13 @@ async function buildRoute3DPatchFromScene(
   if (nets.length === 0) {
     throw new Error('route.rust_3d 需要非空 nets[] 网络列表');
   }
-  const layers = Array.isArray(params.layers)
+  const explicitLayers = Array.isArray(params.layers)
     ? (params.layers as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1)
-    : [1, 2];
-  const effectiveLayers = layers.length ? layers : [1, 2];
+    : undefined;
+  const effectiveLayers = resolveDefaultRoutingLayers(scene, {
+    ...(explicitLayers?.length ? { requestedLayers: explicitLayers } : {}),
+  });
+  const routeTimeoutMs = Math.max(5_000, Math.min(90_000, finiteOr(params.timeout_ms, 45_000)));
   const explicitTrackWidth = params.track_width_mm !== undefined;
   const trackWidthMm = Math.max(0.1, Math.min(5, finiteOr(params.track_width_mm, 0.2)));
   const clearanceMm = Math.max(0.1, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
@@ -1469,7 +1484,7 @@ async function buildRoute3DPatchFromScene(
 
   const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
   const allPads: Array<{ id: string; net: string; layer: number; center: { xNm: number; yNm: number }; bounds: Scene['parts'][number]['pins'][number]['bounds'] }> = [];
-  // P0-1: Exclude dynamic copper pours (`Pour`/`Poured`) so Layer 2 remains routable and repours automatically
+  // P0-1: Exclude dynamic copper pours (`Pour`/`Poured`) so copper layers remain routable and repour automatically
   const allObstacles: Array<{ layer: number; net: string; bounds: Scene['board'] }> = scene.obstacles
     .filter((o) => !exactTrackIds.has(o.id) && o.type !== 'Pour' && o.type !== 'Poured')
     .map((o) => ({
@@ -1490,7 +1505,11 @@ async function buildRoute3DPatchFromScene(
       });
     }
     for (const hole of part.holes ?? []) {
-      allObstacles.push({ layer: 12, net: '', bounds: hole.bounds });
+      allObstacles.push({
+        layer: hole.kind === 'copper' ? hole.layer : 12,
+        net: hole.net ?? '',
+        bounds: hole.bounds,
+      });
     }
   }
 
@@ -1522,36 +1541,140 @@ async function buildRoute3DPatchFromScene(
       existingTracksRespected: existingLines.length,
       durationMs: 0,
       netWidthsMm: plan.resolvedNetWidthsMm,
+      layersUsed: effectiveLayers,
     };
   }
 
   const usable = expand(scene.board, -EDGE);
-  const res = await route3DWithRustWorker({
-    gridNm: 50_800,
-    trackWidthNm: Math.max(100_000, plan.minConnWidthNm),
-    clearanceNm: Math.max(100_000, plan.minConnClearNm),
-    viaHoleNm: Math.round(viaHoleMm * 1e6),
-    viaDiameterNm: Math.round(viaDiamMm * 1e6),
-    allowVias,
-    layers: effectiveLayers,
-    window: scene.board,
-    usable,
-    obstacles: allObstacles,
-    existingLines,
-    pads: allPads,
-    connections: plan.connections,
-  });
+  // Keep grid base width at a fine-pitch neck-down floor (<= 0.15 mm) whenever wide power nets are present
+  const hasWideConn = plan.connections.some((c) => (c.widthNm ?? plan.minConnWidthNm) > 200_000);
+  const gridBaseWidthNm = hasWideConn
+    ? Math.max(100_000, Math.min(plan.minConnWidthNm, 150_000))
+    : Math.max(100_000, plan.minConnWidthNm);
+
+  // Adaptive tight routing window (+14 mm apron around target connections, clamped to board)
+  // speeds up regional multi-layer batches dramatically; falls back to full board if cropped run leaves unresolved edges.
+  let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
+  for (const c of plan.connections) {
+    cMinX = Math.min(cMinX, c.fromBounds.minXNm, c.toBounds.minXNm);
+    cMinY = Math.min(cMinY, c.fromBounds.minYNm, c.toBounds.minYNm);
+    cMaxX = Math.max(cMaxX, c.fromBounds.maxXNm, c.toBounds.maxXNm);
+    cMaxY = Math.max(cMaxY, c.fromBounds.maxYNm, c.toBounds.maxYNm);
+  }
+  const APRON_NM = 14_000_000;
+  const croppedWindow = {
+    minXNm: Math.max(scene.board.minXNm, cMinX - APRON_NM),
+    minYNm: Math.max(scene.board.minYNm, cMinY - APRON_NM),
+    maxXNm: Math.min(scene.board.maxXNm, cMaxX + APRON_NM),
+    maxYNm: Math.min(scene.board.maxYNm, cMaxY + APRON_NM),
+  };
+  const boardArea = Math.max(1, (scene.board.maxXNm - scene.board.minXNm) * (scene.board.maxYNm - scene.board.minYNm));
+  const cropArea = Math.max(1, (croppedWindow.maxXNm - croppedWindow.minXNm) * (croppedWindow.maxYNm - croppedWindow.minYNm));
+  const useCropped = cropArea < boardArea * 0.72;
+  const initialWindow = useCropped ? croppedWindow : scene.board;
+
+  const boxOverlaps = (a: Scene['board'], b: Scene['board']) =>
+    a.maxXNm >= b.minXNm && a.minXNm <= b.maxXNm && a.maxYNm >= b.minYNm && a.minYNm <= b.maxYNm;
+  const filterForWindow = (
+    win: Scene['board'],
+    lines: typeof existingLines,
+    obs: typeof allObstacles,
+    pads: typeof allPads,
+  ) => {
+    if (win === scene.board) return { lines, obs, pads };
+    const ext = expand(win, 2_000_000);
+    return {
+      lines: lines.filter((l) => {
+        const lxMin = Math.min(l.a.xNm, l.b.xNm) - l.widthNm;
+        const lxMax = Math.max(l.a.xNm, l.b.xNm) + l.widthNm;
+        const lyMin = Math.min(l.a.yNm, l.b.yNm) - l.widthNm;
+        const lyMax = Math.max(l.a.yNm, l.b.yNm) + l.widthNm;
+        return lxMax >= ext.minXNm && lxMin <= ext.maxXNm && lyMax >= ext.minYNm && lyMin <= ext.maxYNm;
+      }),
+      obs: obs.filter((o) => boxOverlaps(o.bounds, ext)),
+      pads: pads.filter((p) => boxOverlaps(p.bounds, ext)),
+    };
+  };
+
+  const initFiltered = filterForWindow(initialWindow, existingLines, allObstacles, allPads);
+  let res = await route3DWithRustWorker(
+    {
+      gridNm: 50_800,
+      trackWidthNm: gridBaseWidthNm,
+      clearanceNm: Math.max(100_000, plan.minConnClearNm),
+      viaHoleNm: Math.round(viaHoleMm * 1e6),
+      viaDiameterNm: Math.round(viaDiamMm * 1e6),
+      allowVias,
+      layers: effectiveLayers,
+      window: initialWindow,
+      usable,
+      obstacles: initFiltered.obs,
+      existingLines: initFiltered.lines,
+      pads: initFiltered.pads,
+      connections: plan.connections,
+    },
+    { timeoutMs: routeTimeoutMs },
+  );
   if (!res) {
     throw new Error('Rust eda-core-cli 二进制不可用，无法执行 route.rust_3d');
   }
 
-  const allTracks = [...res.tracks];
-  const allVias = [...res.vias];
+  let allTracks = [...res.tracks];
+  let allVias = [...res.vias];
   let totalDurationMs = res.durationMs;
+  let remainingUnresolved = res.unresolved;
+
+  // If cropped regional window left unresolved connections (e.g. needed a wider detour), retry them on full board!
+  if (useCropped && remainingUnresolved.length > 0) {
+    const unresolvedIdSet = new Set(remainingUnresolved.map((u) => u.connId));
+    const retryConns = plan.connections.filter((c) => unresolvedIdSet.has(c.id));
+    if (retryConns.length > 0) {
+      const runningLines = [
+        ...existingLines,
+        ...allTracks.map((t) => ({ layer: t.layer, net: t.net, widthNm: t.widthNm, a: t.a, b: t.b })),
+      ];
+      const runningObs = [
+        ...allObstacles,
+        ...allVias.map((v) => {
+          const vr = Math.round(v.diameterNm * 0.5);
+          return {
+            layer: 12,
+            net: v.net,
+            bounds: { minXNm: v.xNm - vr, minYNm: v.yNm - vr, maxXNm: v.xNm + vr, maxYNm: v.yNm + vr },
+          };
+        }),
+      ];
+      const fullRetry = await route3DWithRustWorker(
+        {
+          gridNm: 50_800,
+          trackWidthNm: gridBaseWidthNm,
+          clearanceNm: Math.max(100_000, plan.minConnClearNm),
+          viaHoleNm: Math.round(viaHoleMm * 1e6),
+          viaDiameterNm: Math.round(viaDiamMm * 1e6),
+          allowVias,
+          layers: effectiveLayers,
+          window: scene.board,
+          usable,
+          obstacles: runningObs,
+          existingLines: runningLines,
+          pads: allPads,
+          connections: retryConns,
+        },
+        { timeoutMs: routeTimeoutMs },
+      );
+      if (fullRetry) {
+        totalDurationMs += fullRetry.durationMs;
+        allTracks.push(...fullRetry.tracks);
+        allVias.push(...fullRetry.vias);
+        remainingUnresolved = fullRetry.unresolved;
+      }
+    }
+  }
+
   const finalUnresolved: Array<{ id: string; net: string; reason: string }> = [];
 
   // P1-3: Alternate-pad fallback for multi-pad islands when the closest pad was boxed in by Stage-1 traces
-  if (res.unresolved.length > 0 && plan.alternateConnections.size > 0) {
+  if (remainingUnresolved.length > 0 && plan.alternateConnections.size > 0) {
     const runningExistingLines = [
       ...existingLines,
       ...allTracks.map((t) => ({
@@ -1578,25 +1701,31 @@ async function buildRoute3DPatchFromScene(
         };
       }),
     ];
-    for (const u of res.unresolved) {
+    for (const u of remainingUnresolved) {
       const alts = plan.alternateConnections.get(u.connId) ?? [];
       let rescued = false;
       for (const altConn of alts) {
-        const retryRes = await route3DWithRustWorker({
-          gridNm: 50_800,
-          trackWidthNm: Math.max(100_000, altConn.widthNm ?? plan.minConnWidthNm),
-          clearanceNm: Math.max(100_000, altConn.clearanceNm ?? plan.minConnClearNm),
-          viaHoleNm: Math.round(viaHoleMm * 1e6),
-          viaDiameterNm: Math.round(viaDiamMm * 1e6),
-          allowVias,
-          layers: effectiveLayers,
-          window: scene.board,
-          usable,
-          obstacles: runningObstacles,
-          existingLines: runningExistingLines,
-          pads: allPads,
-          connections: [altConn],
-        });
+        const altWidthNm = altConn.widthNm ?? plan.minConnWidthNm;
+        const altBaseWidthNm =
+          altWidthNm > 200_000 ? Math.max(100_000, Math.min(altWidthNm, 150_000)) : Math.max(100_000, altWidthNm);
+        const retryRes = await route3DWithRustWorker(
+          {
+            gridNm: 50_800,
+            trackWidthNm: altBaseWidthNm,
+            clearanceNm: Math.max(100_000, altConn.clearanceNm ?? plan.minConnClearNm),
+            viaHoleNm: Math.round(viaHoleMm * 1e6),
+            viaDiameterNm: Math.round(viaDiamMm * 1e6),
+            allowVias,
+            layers: effectiveLayers,
+            window: scene.board,
+            usable,
+            obstacles: runningObstacles,
+            existingLines: runningExistingLines,
+            pads: allPads,
+            connections: [altConn],
+          },
+          { timeoutMs: routeTimeoutMs },
+        );
         if (retryRes) {
           totalDurationMs += retryRes.durationMs;
           if (retryRes.unresolved.length === 0 && retryRes.tracks.length > 0) {
@@ -1623,7 +1752,7 @@ async function buildRoute3DPatchFromScene(
       }
     }
   } else {
-    for (const u of res.unresolved) {
+    for (const u of remainingUnresolved) {
       finalUnresolved.push({ id: u.connId, net: u.net, reason: u.reason });
     }
   }
@@ -1661,14 +1790,15 @@ async function buildRoute3DPatchFromScene(
     existingTracksRespected: existingLines.length,
     durationMs: totalDurationMs,
     netWidthsMm: plan.resolvedNetWidthsMm,
+    layersUsed: effectiveLayers,
   };
 }
 
 function buildGndPlanePourPatch(scene: Scene, params: Record<string, unknown>): PcbPatch {
   const net = typeof params.net === 'string' && params.net.trim() ? params.net.trim() : 'GND';
-  const layers = Array.isArray(params.layers)
+  const explicitLayers = Array.isArray(params.layers)
     ? (params.layers as unknown[]).map(Number).filter((n) => n === 1 || n === 2 || (n >= 15 && n <= 44))
-    : [2];
+    : undefined;
   const insetMm = Math.max(0.2, Math.min(5, finiteOr(params.inset_mm, 0.5)));
   const fillMethod = params.fill_method === 'grid' ? 'grid' : 'solid';
 
@@ -1686,7 +1816,7 @@ function buildGndPlanePourPatch(scene: Scene, params: Record<string, unknown>): 
     [minX, maxY],
   ];
 
-  const targetLayers = layers.length ? layers : [2];
+  const targetLayers = resolveDefaultGndPourLayers(scene, explicitLayers);
   return {
     label: `pour-${net}-L${targetLayers.join('+')}`,
     source: 'library_tool',
@@ -2211,6 +2341,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
           edgePreference: edgePref,
           microTier: params.micro_tier === 'turbo' ? 'turbo' : 'fast',
           judgeMode: params.judge_mode === 'copper' ? 'copper' : 'balanced',
+          allowBottomFlip: typeof params.allow_bottom_flip === 'boolean' ? params.allow_bottom_flip : undefined,
+          defaultLayer: params.default_layer === 1 || params.default_layer === 2 ? (params.default_layer as 1 | 2) : undefined,
           netMeta,
           constraints,
           params,
@@ -2267,6 +2399,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         const meta = {
           routed_segments: routed.routedSegments,
           via_count: routed.viaCount,
+          layers_used: routed.layersUsed,
           unresolved: routed.unresolved,
           already_routed_nets: routed.alreadyRoutedNets,
           skipped_intra_block_edges: routed.skippedIntraBlockEdges,
@@ -2470,8 +2603,10 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         if (lanes.length === 0) throw new Error('analyze.diagnose_bus 缺少非空 lanes[]');
         const rawLayers = Array.isArray(params.available_layers)
           ? (params.available_layers as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 64)
-          : [1, 2];
-        const layers = rawLayers.length ? rawLayers : [1, 2];
+          : undefined;
+        const layers = resolveDefaultRoutingLayers(scene, {
+          ...(rawLayers?.length ? { requestedLayers: rawLayers } : {}),
+        });
         const diag = await diagnoseBusWindowWithRustWorker(lanes, layers);
         return { resultKind: 'analyze', analysis: diag };
       }
@@ -2596,6 +2731,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
     nudges?: BlockPartNudge[];
     select_variant?: string;
     auto_polish?: boolean;
+    allow_bottom_flip?: boolean;
+    default_layer?: 1 | 2;
     title?: string;
     anchor_ref?: string;
     edge_preference?: CardinalSide | null;
@@ -2637,6 +2774,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
       explicitRefs.length === 0 &&
       !(Array.isArray(req.nudges) && req.nudges.length > 0) &&
       !req.select_variant &&
+      req.default_layer === undefined &&
+      req.allow_bottom_flip === undefined &&
       (req.pinned_world_pos_mm !== undefined ||
         req.edge_preference !== undefined ||
         req.domain !== undefined ||
@@ -2651,9 +2790,10 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
       existingBlock &&
       !req.script?.trim() &&
       !req.strategy?.trim() &&
-      (req.select_variant || (Array.isArray(req.nudges) && req.nudges.length > 0))
+      req.allow_bottom_flip === undefined &&
+      (req.select_variant || (Array.isArray(req.nudges) && req.nudges.length > 0) || req.default_layer !== undefined)
     ) {
-      // Compose select_variant FIRST, then nudges cleanly!
+      // Compose select_variant FIRST, then default_layer flip, then explicit nudges cleanly!
       block = existingBlock;
       if (req.select_variant) {
         const foundVar = block.variants.find((v) => v.variantId === req.select_variant);
@@ -2663,6 +2803,9 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
           );
         }
         block = { ...block, activeVariantId: foundVar.variantId, createdAt: new Date().toISOString() };
+      }
+      if (req.default_layer === 1 || req.default_layer === 2) {
+        block = flipBlockSmdToLayer(scene, block, req.default_layer, netMeta);
       }
       if (Array.isArray(req.nudges) && req.nudges.length > 0) {
         block = applyNudgesToModuleBlock(scene, block, req.nudges, netMeta);
@@ -2746,6 +2889,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
           ...(req.title ? { title: req.title } : {}),
           ...(req.anchor_ref ? { anchor_ref: req.anchor_ref } : {}),
           ...(req.edge_preference ? { edge_preference: req.edge_preference } : {}),
+          ...(typeof req.allow_bottom_flip === 'boolean' ? { allow_bottom_flip: req.allow_bottom_flip } : {}),
+          ...(req.default_layer === 1 || req.default_layer === 2 ? { default_layer: req.default_layer } : {}),
         };
         try {
           const out = await executeBuiltinTool(runtime.builtin_key ?? strategy, scene, execParams, req.workspaceDir);
@@ -2765,6 +2910,9 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
           );
         }
         block = { ...block, activeVariantId: foundVar.variantId, createdAt: new Date().toISOString() };
+      }
+      if (req.default_layer === 1 || req.default_layer === 2) {
+        block = flipBlockSmdToLayer(scene, block, req.default_layer, netMeta);
       }
       if (Array.isArray(req.nudges) && req.nudges.length > 0) {
         block = applyNudgesToModuleBlock(scene, block, req.nudges, netMeta);
@@ -2810,11 +2958,15 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
       );
       const activeVar = block.variants[activeIdx];
       if (activeVar) {
+        const previewExplicitLayers = Array.isArray(req.params?.layers)
+          ? (req.params!.layers as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1)
+          : undefined;
         const previewRoute = await runBlockPreviewRoute(scene, block, activeVar, {
           constraints,
           netWidthsMm: parseNumericMap(req.params?.net_widths_mm),
           netClearancesMm: parseNumericMap(req.params?.net_clearances_mm),
           allowVias: req.params?.allow_vias !== false,
+          ...(previewExplicitLayers?.length ? { layers: previewExplicitLayers } : {}),
         });
         if (previewRoute) {
           const nextVariants = block.variants.slice();

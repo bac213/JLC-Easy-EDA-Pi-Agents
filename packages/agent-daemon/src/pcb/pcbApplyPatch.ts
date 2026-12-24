@@ -304,7 +304,9 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       };
       requireState(typeof pourApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitivePour.create');
       for (const p of patch.addPours!) {
-        const poly = eda.pcb_MathPolygon.createPolygon(buildPolygonSourceMil(p.polygonMm) as TPCB_PolygonSourceArray);
+        const poly = await eda.pcb_MathPolygon.createPolygon(
+          buildPolygonSourceMil(p.polygonMm) as TPCB_PolygonSourceArray,
+        );
         requireState(poly, `无法构造铺铜多边形：net=${p.net}`);
         const fillMethod = p.fillMethod === 'grid' ? '90grid' : 'solid';
         const created = await pourApi.create(
@@ -331,7 +333,9 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       };
       requireState(typeof fillApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitiveFill.create');
       for (const f of patch.addFills!) {
-        const poly = eda.pcb_MathPolygon.createPolygon(buildPolygonSourceMil(f.polygonMm) as TPCB_PolygonSourceArray);
+        const poly = await eda.pcb_MathPolygon.createPolygon(
+          buildPolygonSourceMil(f.polygonMm) as TPCB_PolygonSourceArray,
+        );
         requireState(poly, '无法构造静态填充多边形');
         const fillModeNum = f.fillMode === 'grid' ? 1 : 0;
         const created = await fillApi.create(

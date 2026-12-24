@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createBlockFirstService } from '../dist/pcb/blockFirstService.js';
 import { createPcbPatchService } from '../dist/pcb/pcbPatchService.js';
 import {
@@ -10,8 +11,10 @@ import {
   upsertPcbConstraints,
   removePcbConstraints,
 } from '../dist/pcb/localStageService.js';
-import { buildMicroSampleForModule } from '../dist/pcb/microLayoutPlacer.js';
-import { runBlockPreviewRoute } from '../dist/pcb/blockSynthesizer.js';
+import { buildMicroSampleForModule, isAutoBottomFlipEligible } from '../dist/pcb/microLayoutPlacer.js';
+import { flipBlockSmdToLayer, runBlockPreviewRoute } from '../dist/pcb/blockSynthesizer.js';
+import { applyPatch } from '../dist/pcb/pcbApplyPatch.js';
+import { pose } from '../dist/pcb/pose.js';
 import { renderLocalBlockColorPng, renderMacroPackColorPng } from '../dist/pcb/blockVisualRenderer.js';
 import {
   computeObbPairCollisionMtvMm,
@@ -23,7 +26,11 @@ import {
   computeNonRectPairOverlapMtv,
   transformBlockVariant,
 } from '../dist/pcb/moduleBlock.js';
-import { readScene } from '../dist/pcb/scene.js';
+import {
+  readScene,
+  resolveDefaultGndPourLayers,
+  resolveDefaultRoutingLayers,
+} from '../dist/pcb/scene.js';
 import { startDaemon } from '../dist/server.js';
 import { drainAndShutdownRustWorker } from '../dist/pcb/rustCoreBridge.js';
 import { shutdownNeuralModels } from '../dist/ml/modelRegistry.js';
@@ -309,6 +316,147 @@ test('1. scene.ts: Type-C footprint NPTH holes & Layer 11 lines are captured int
   assert.ok(h1, 'H1 must be captured');
   assert.equal(h1.fixed, true, 'Explicitly locked H1 must remain fixed=true');
   assert.equal(h1.fixedReason, 'primitive_lock');
+});
+
+test('1b. scene.ts & pcbPatch.ts: WSON/QFN footprint thermal vias (e.g. U5 LP38798) and embedded copper do NOT falsely lock the component', async () => {
+  const { validatePcbPatchOffline } = await import('../dist/pcb/pcbPatch.js');
+  const projUuid = 'proj-wson-u5';
+  const pcbUuid = 'pcb-wson-u5';
+  const tabId = 'tab-wson-u5';
+  const u5Id = '2995836675ac35fe';
+  const antId = 'esp32_ant_000001';
+  const childLockId = 'child_lock_00001';
+
+  const items = [
+    { primitiveId: 'outline_1', type: 'Polyline', layerId: 11, net: '', locked: false, bbox: { left: 0, bottom: 0, right: 3000, top: 2000 } },
+    // U5: LP38798 WSON-12 with EP thermal pad + 4 built-in footprint thermal vias (e20..e23, unlocked, GND)
+    { primitiveId: u5Id, type: 'Component', layerId: 1, net: '', locked: false, bbox: { left: 1000, bottom: 800, right: 1160, top: 960 } },
+    { primitiveId: `${u5Id}e19`, componentId: u5Id, type: 'ComponentPad', layerId: 1, net: 'GND', locked: false, bbox: { left: 1030, bottom: 830, right: 1130, top: 930 } },
+    { primitiveId: `${u5Id}e20`, componentId: u5Id, type: 'Via', layerId: 12, net: 'GND', locked: false, bbox: { left: 1050, bottom: 850, right: 1070, top: 870 } },
+    { primitiveId: `${u5Id}e21`, componentId: u5Id, type: 'Via', layerId: 12, net: 'GND', locked: false, bbox: { left: 1090, bottom: 850, right: 1110, top: 870 } },
+    { primitiveId: `${u5Id}e22`, componentId: u5Id, type: 'Via', layerId: 12, net: 'GND', locked: false, bbox: { left: 1050, bottom: 890, right: 1070, top: 910 } },
+    { primitiveId: `${u5Id}e23`, componentId: u5Id, type: 'Via', layerId: 12, net: 'GND', locked: false, bbox: { left: 1090, bottom: 890, right: 1110, top: 910 } },
+    // Module with footprint-embedded Layer 1 PCB antenna copper
+    { primitiveId: antId, type: 'Component', layerId: 1, net: '', locked: false, bbox: { left: 1500, bottom: 800, right: 1800, top: 1100 } },
+    { primitiveId: `${antId}p1`, componentId: antId, type: 'ComponentPad', layerId: 1, net: 'GND', locked: false, bbox: { left: 1510, bottom: 810, right: 1550, top: 850 } },
+    { primitiveId: `${antId}ant`, componentId: antId, type: 'Polyline', layerId: 1, net: 'RF_ANT', locked: false, bbox: { left: 1520, bottom: 1020, right: 1780, top: 1080 } },
+    // Component with an explicitly locked child primitive -> MUST remain fixed with child_lock
+    { primitiveId: childLockId, type: 'Component', layerId: 1, net: '', locked: false, bbox: { left: 400, bottom: 400, right: 500, top: 500 } },
+    { primitiveId: `${childLockId}p1`, componentId: childLockId, type: 'ComponentPad', layerId: 1, net: 'VDD', locked: true, bbox: { left: 420, bottom: 420, right: 480, top: 480 } },
+  ];
+
+  const docSource = [
+    `${JSON.stringify({ type: 'DOCHEAD' })}||${JSON.stringify({ uuid: pcbUuid, docType: 'PCB' })}|`,
+    ...[u5Id, antId, childLockId].map((cid) =>
+      `${JSON.stringify({ type: 'COMPONENT', id: cid })}||${JSON.stringify({
+        groupId: 0,
+        partitionId: '',
+        locked: false,
+        attrs: { 'Group ID': '', 'Reuse Block': '', DeviceName: JSON.stringify({ name: cid }) },
+      })}|`,
+    ),
+  ].join('\n');
+
+  const fakeEda = {
+    dmt_SelectControl: { async getCurrentDocumentInfo() { return { documentType: 3, parentProjectUuid: projUuid, uuid: pcbUuid, tabId }; } },
+    dmt_Pcb: { async getCurrentPcbInfo() { return { uuid: pcbUuid, parentProjectUuid: projUuid }; } },
+    pcb_SelectControl: { async getAllSelectedPrimitives_PrimitiveId() { return []; } },
+    sys_FileManager: { async getDocumentSource() { return docSource; } },
+    pcb_Primitive: { async findPrimitives() { return { total: items.length, items, hasMore: false, nextCursor: undefined }; } },
+    pcb_PrimitivePolyline: {
+      async getAll() {
+        return [{ getState_PrimitiveId: () => 'outline_1', getState_LineWidth: () => 0, getState_Polygon: () => ({ getSource: () => ['R', 0, 2000, 3000, 2000, 0, 0] }) }];
+      },
+    },
+    pcb_PrimitiveComponent: {
+      async getAll() {
+        return [
+          {
+            getState_PrimitiveId: () => u5Id,
+            getState_Designator: () => 'U5',
+            getState_Name: () => 'LP38798SDX-ADJ',
+            getState_Layer: () => 1,
+            getState_Rotation: () => 0,
+            getState_X: () => 1080,
+            getState_Y: () => 880,
+            getState_PrimitiveLock: () => false,
+            getState_AddIntoBom: () => true,
+            getState_Pads: () => [
+              { primitiveId: 'e19', padNumber: '13', net: 'GND' },
+              { primitiveId: 'e20', padNumber: 'e20', net: 'GND' },
+              { primitiveId: 'e21', padNumber: 'e21', net: 'GND' },
+              { primitiveId: 'e22', padNumber: 'e22', net: 'GND' },
+              { primitiveId: 'e23', padNumber: 'e23', net: 'GND' },
+            ],
+          },
+          {
+            getState_PrimitiveId: () => antId,
+            getState_Designator: () => 'U7',
+            getState_Name: () => 'ESP32-S3-WROOM',
+            getState_Layer: () => 1,
+            getState_Rotation: () => 0,
+            getState_X: () => 1650,
+            getState_Y: () => 950,
+            getState_PrimitiveLock: () => false,
+            getState_AddIntoBom: () => true,
+            getState_Pads: () => [{ primitiveId: 'p1', padNumber: '1', net: 'GND' }],
+          },
+          {
+            getState_PrimitiveId: () => childLockId,
+            getState_Designator: () => 'U9',
+            getState_Name: () => 'LOCKED_CHILD',
+            getState_Layer: () => 1,
+            getState_Rotation: () => 0,
+            getState_X: () => 450,
+            getState_Y: () => 450,
+            getState_PrimitiveLock: () => false,
+            getState_AddIntoBom: () => true,
+            getState_Pads: () => [{ primitiveId: 'p1', padNumber: '1', net: 'VDD' }],
+          },
+        ];
+      },
+    },
+    pcb_Layer: {
+      async getAllLayers() {
+        return [{ id: 1, name: 'TopLayer', type: 'SIGNAL', layerStatus: 1 }, { id: 2, name: 'BottomLayer', type: 'SIGNAL', layerStatus: 1 }];
+      },
+    },
+  };
+
+  const scene = await readScene(fakeEda, undefined, { ignoreSelection: true });
+  const u5 = scene.parts.find((p) => p.ref === 'U5');
+  const u7 = scene.parts.find((p) => p.ref === 'U7');
+  const u9 = scene.parts.find((p) => p.ref === 'U9');
+
+  assert.ok(u5, 'U5 must be captured');
+  assert.equal(u5.fixed, false, 'WSON-12 U5 with built-in EP thermal vias MUST NOT be falsely locked!');
+  assert.equal(u5.fixedReason, undefined);
+  assert.equal(u5.holes?.filter((h) => h.kind === 'via').length, 4, 'All 4 footprint thermal vias must be captured in holes[]');
+  assert.equal(u5.holes?.[0]?.net, 'GND', 'Footprint thermal via net must be preserved');
+
+  assert.ok(u7, 'U7 must be captured');
+  assert.equal(u7.fixed, false, 'Module U7 with embedded Layer 1 antenna copper MUST NOT be falsely locked!');
+  assert.equal(u7.holes?.filter((h) => h.kind === 'copper' && h.layer === 1 && h.net === 'RF_ANT').length, 1);
+
+  assert.ok(u9, 'U9 must be captured');
+  assert.equal(u9.fixed, true, 'Component with explicitly locked child pad must stay fixed=true');
+  assert.equal(u9.fixedReason, 'child_lock');
+
+  // validatePcbPatchOffline must allow moving U5 and U7 cleanly
+  const okMove = validatePcbPatchOffline(scene, {
+    moveParts: [
+      { ref: 'U5', xMm: 22, yMm: 22, rotationDeg: 90, layer: 1 },
+      { ref: 'U7', xMm: 55, yMm: 25, rotationDeg: 0, layer: 1 },
+    ],
+  });
+  assert.equal(okMove.ok, true, `Moving U5 and U7 should pass offline patch validation: ${okMove.errors.join('; ')}`);
+
+  // Explicitly child-locked U9 must still be rejected with the exact child_lock reason (never mislabeled)
+  const blockedU9 = validatePcbPatchOffline(scene, {
+    moveParts: [{ ref: 'U9', xMm: 18, yMm: 18 }],
+  });
+  assert.equal(blockedU9.ok, false);
+  assert.match(blockedU9.errors[0], /封装子图元 PrimitiveLock/);
 });
 
 test('2. net_rules persistence, wildcard priority & pcb_floorplan RBAC isolation', async () => {
@@ -915,5 +1063,395 @@ test('6. Radial 10-LED + 10-R ring renders true tilted OBBs, tilted pads & route
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
     await drainAndShutdownRustWorker().catch(() => {});
+  }
+});
+
+test('10. Board-edge interface overhang DFM & pitfall-pcb-edge-connector-flush-orientation skill seed', async () => {
+  const { validatePcbPatchOffline, isBoardEdgeOverhangPart } = await import('../dist/pcb/pcbPatch.js');
+  const { checkNonRectInsideBoard, buildModuleBlockVariantFromPoses } = await import('../dist/pcb/moduleBlock.js');
+  const { LessonSkillStore } = await import('../dist/tools/lessonSkillStore.js');
+
+  // 10a. Verify built-in pitfall skill seeds cleanly & matches USB / 耳机座 / 板边 queries
+  const tmpMem = makeTmpDir('v10-edge-skill-');
+  const seedDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../agent-assets/lessons');
+  let store;
+  try {
+    store = new LessonSkillStore({
+      dbPath: path.join(tmpMem, 'lessons.db'),
+      lessonsDir: path.join(tmpMem, 'lessons'),
+      seedDir,
+    });
+    const card = store.getLesson('pitfall-pcb-edge-connector-flush-orientation');
+    assert.ok(card, 'pitfall-pcb-edge-connector-flush-orientation must seed automatically');
+    assert.equal(card.pinned, true);
+    assert.equal(card.severity, 'blocker');
+    assert.ok(card.stages.includes('pcb'));
+    const hits = store.searchLessons('USB Type-C 板边 贴外框 耳机座 朝向', { stage: 'pcb', limit: 5 });
+    assert.ok(
+      hits.some((h) => h.lesson.lesson_id === 'pitfall-pcb-edge-connector-flush-orientation'),
+      'Edge connector pitfall skill must be retrievable via PCB search',
+    );
+  } finally {
+    try { store?.close?.(); } catch { /* ignore */ }
+    try { fs.rmSync(tmpMem, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+
+  // 10b. Verify USB-C (J1) & 3.5mm Jack (J5) flush/overhanging board outline pass while pads stay inside >=0.2mm
+  const board = { minXNm: 0, minYNm: -58_000_000, maxXNm: 95_000_000, maxYNm: 0 };
+  const boardPolygon = [
+    { xNm: 0, yNm: -58_000_000 },
+    { xNm: 95_000_000, yNm: -58_000_000 },
+    { xNm: 95_000_000, yNm: 0 },
+    { xNm: 0, yNm: 0 },
+  ];
+  // Top-left M2.5 mounting hole centered at (4, -4), 3mm square keepout
+  const holeMH1 = [
+    { xNm: 2_500_000, yNm: -5_500_000 },
+    { xNm: 5_500_000, yNm: -5_500_000 },
+    { xNm: 5_500_000, yNm: -2_500_000 },
+    { xNm: 2_500_000, yNm: -2_500_000 },
+  ];
+  const j1 = {
+    id: 'p_j1',
+    ref: 'J1',
+    name: 'TYPE-C-16P',
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    xNm: 20_000_000,
+    yNm: -10_000_000,
+    // Body extends +3.5mm toward +Y (front lip) and -3.5mm toward -Y (rear pins)
+    frame: { minXNm: 15_500_000, minYNm: -13_500_000, maxXNm: 24_500_000, maxYNm: -6_500_000 },
+    bounds: { minXNm: 15_500_000, minYNm: -13_500_000, maxXNm: 24_500_000, maxYNm: -6_500_000 },
+    pins: [
+      // Rear SMD pins at y - 2.6mm (5.1mm behind front lip!)
+      { id: 'j1_vbus', number: 'A4B9', net: 'VBUS_5V', layer: 1, xNm: 18_000_000, yNm: -12_600_000, bounds: { minXNm: 17_700_000, minYNm: -13_100_000, maxXNm: 18_300_000, maxYNm: -12_100_000 } },
+      // Front shell PTH pad at y + 1.0mm (2.5mm behind front lip!)
+      { id: 'j1_sh1', number: 'SH1', net: 'GND', layer: 12, xNm: 16_000_000, yNm: -9_000_000, bounds: { minXNm: 15_600_000, minYNm: -9_500_000, maxXNm: 16_400_000, maxYNm: -8_500_000 } },
+    ],
+  };
+  const r1 = {
+    id: 'p_r1',
+    ref: 'R1',
+    name: '5.1k',
+    layer: 1,
+    rotation: 0,
+    fixed: false,
+    xNm: 40_000_000,
+    yNm: -10_000_000,
+    frame: { minXNm: 39_000_000, minYNm: -10_500_000, maxXNm: 41_000_000, maxYNm: -9_500_000 },
+    bounds: { minXNm: 39_000_000, minYNm: -10_500_000, maxXNm: 41_000_000, maxYNm: -9_500_000 },
+    pins: [
+      { id: 'r1_1', number: '1', net: 'CC1', layer: 1, xNm: 39_500_000, yNm: -10_000_000, bounds: { minXNm: 39_200_000, minYNm: -10_300_000, maxXNm: 39_800_000, maxYNm: -9_700_000 } },
+    ],
+  };
+  const scene = {
+    target: { project: 'p', pcb: 'b', tab: 't' },
+    selected: [],
+    board,
+    boardOutlineKind: 'polygon',
+    boardPolygon,
+    boardHoles: [holeMH1],
+    outlineId: 'o1',
+    silk: [],
+    obstacles: [],
+    parts: [j1, r1],
+  };
+
+  assert.equal(isBoardEdgeOverhangPart(j1), true);
+  assert.equal(isBoardEdgeOverhangPart(r1), false);
+
+  // Move J1 to y = -2.3mm -> front lip at +1.2mm (overhanging North edge by 1.2mm!), front shell pad top at -0.8mm (safely inside >= 0.2mm!)
+  const overhangOk = validatePcbPatchOffline(
+    scene,
+    { moveParts: [{ ref: 'J1', xMm: 20, yMm: -2.3, rotationDeg: 0, layer: 1 }] },
+    { enforceBoardContainment: true, edgeClearanceMm: 0.5 },
+  );
+  assert.equal(overhangOk.ok, true, `USB-C with 1.2mm front-lip overhang & pads >=0.8mm inside MUST pass: ${overhangOk.errors.join('; ')}`);
+
+  // Push J1 too far north (y = -1.4mm -> front shell pad top at +0.1mm OUTSIDE board) -> MUST reject!
+  const padOut = validatePcbPatchOffline(
+    scene,
+    { moveParts: [{ ref: 'J1', xMm: 20, yMm: -1.4, rotationDeg: 0, layer: 1 }] },
+    { enforceBoardContainment: true, edgeClearanceMm: 0.5 },
+  );
+  assert.equal(padOut.ok, false, 'USB-C whose copper pad crosses board edge MUST still be rejected');
+
+  // Move J1 onto interior mounting hole MH1 (x = 4, y = -4) -> MUST reject!
+  const hitHole = validatePcbPatchOffline(
+    scene,
+    { moveParts: [{ ref: 'J1', xMm: 4, yMm: -4, rotationDeg: 0, layer: 1 }] },
+    { enforceBoardContainment: true, edgeClearanceMm: 0.5 },
+  );
+  assert.equal(hitHole.ok, false, 'Board-edge connector intruding into interior mounting hole MUST still be rejected');
+
+  // Regular resistor R1 poking past 0.5mm edge clearance (y = -0.7mm -> top at -0.2mm < 0.5mm) -> MUST still reject!
+  const r1TooClose = validatePcbPatchOffline(
+    scene,
+    { moveParts: [{ ref: 'R1', xMm: 40, yMm: -0.7, rotationDeg: 0, layer: 1 }] },
+    { enforceBoardContainment: true, edgeClearanceMm: 0.5 },
+  );
+  assert.equal(r1TooClose.ok, false, 'Regular resistor violating 0.5mm edge clearance MUST still be rejected');
+
+  // ModuleBlockVariant marks J1 collisionRect with allowEdgeOverhang=true so pinned block passes checkNonRectInsideBoard
+  const variant = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: 'v_j1_edge',
+    label: 'J1 Flush Edge',
+    poses: [{ ref: 'J1', xMm: 20, yMm: -2.3, rotationDeg: 0, layer: 1 }],
+    preserveOrigin: true,
+  });
+  assert.equal(variant.collisionRects[0].allowEdgeOverhang, true);
+  assert.equal(
+    checkNonRectInsideBoard(variant.collisionRects, board, boardPolygon, [holeMH1], 0.5, { allowPinnedOverhangMm: 4.0 }).inside,
+    true,
+    'Pinned USB-C overhanging outer edge by 1.2mm must pass checkNonRectInsideBoard',
+  );
+});
+
+test('11. 2~8 layer auto-stackup routing, fat power neck-down, async pour await, and dual-sided bottom placement/packing', async () => {
+  // 1) Layer stackup resolution up to 8 copper layers (Top=1, Bottom=2, Inner1..Inner6=15..20)
+  const scene2L = {
+    copperLayers: [
+      { id: 1, name: 'Top Layer', signal: true },
+      { id: 2, name: 'Bottom Layer', signal: true },
+    ],
+    obstacles: [],
+  };
+  assert.deepEqual(resolveDefaultRoutingLayers(scene2L), [1, 2]);
+  assert.deepEqual(resolveDefaultGndPourLayers(scene2L), [2]);
+
+  const scene4L = {
+    copperLayers: [
+      { id: 1, name: 'Top Layer', signal: true },
+      { id: 2, name: 'Bottom Layer', signal: true },
+      { id: 15, name: 'GND', signal: true },
+      { id: 16, name: 'PWR', signal: true },
+    ],
+    obstacles: [],
+  };
+  // 4-layer Top/GND(15)/PWR(16)/Bottom preserves dedicated GND plane L15 and opens L16 for routing!
+  assert.deepEqual(resolveDefaultRoutingLayers(scene4L), [1, 2, 16]);
+  assert.deepEqual(resolveDefaultGndPourLayers(scene4L), [15]);
+
+  const scene8L = {
+    copperLayers: [
+      { id: 1, name: 'Top Layer', signal: true },
+      { id: 2, name: 'Bottom Layer', signal: true },
+      { id: 15, name: 'GND1', signal: true },
+      { id: 16, name: 'Inner2', signal: true },
+      { id: 17, name: 'Inner3', signal: true },
+      { id: 18, name: 'GND2', signal: false },
+      { id: 19, name: 'Inner5', signal: true },
+      { id: 20, name: 'PWR', signal: true },
+      { id: 21, name: 'Inner7', signal: true }, // > 8L capped out
+    ],
+    obstacles: [],
+  };
+  assert.deepEqual(resolveDefaultRoutingLayers(scene8L), [1, 2, 16, 17, 19, 20]);
+  assert.deepEqual(resolveDefaultGndPourLayers(scene8L), [15, 18]);
+
+  // 2) Async createPolygon await in applyPcbPatch (regression for pour.gnd_plane primitiveId crash)
+  let receivedPolyObj = null;
+  const mockEda = {
+    dmt_SelectControl: {
+      getCurrentDocumentInfo: async () => ({ documentType: 3, parentProjectUuid: 'p', uuid: 'b', tabId: 't' }),
+    },
+    dmt_Pcb: {
+      getCurrentPcbInfo: async () => ({ parentProjectUuid: 'p', uuid: 'b' }),
+    },
+    pcb_PrimitiveComponent: {
+      getAll: async () => [],
+    },
+    pcb_MathPolygon: {
+      createPolygon: async (src) => ({ __resolvedPoly: true, src }),
+    },
+    pcb_PrimitivePour: {
+      create: async (_net, _layer, poly) => {
+        receivedPolyObj = poly;
+        if (!poly || poly.__resolvedPoly !== true) {
+          throw new Error("Cannot read properties of undefined (reading 'primitiveId')");
+        }
+        return { getState_PrimitiveId: () => 'pour_ok_1' };
+      },
+      rebuildAllCopperRegions: async () => true,
+    },
+  };
+  const pourApplyRes = await applyPatch(mockEda, {
+    target: { project: 'p', pcb: 'b', tab: 't' },
+    patch: {
+      label: 'test-async-pour',
+      addPours: [{ net: 'GND', layer: 15, polygonMm: [[1, -1], [20, -1], [20, -20], [1, -20]], fillMethod: 'solid' }],
+      rebuildCopper: true,
+    },
+  });
+  assert.equal(pourApplyRes.ok, true);
+  assert.equal(receivedPolyObj?.__resolvedPoly, true, 'applyPcbPatch MUST await createPolygon() before pcb_PrimitivePour.create()');
+  assert.deepEqual(pourApplyRes.createdPourIds, ['pour_ok_1']);
+
+  // 3) Live route.rust_3d on 8L board + single fat 1.2mm VSYS net escaping fine-pitch pad + 4L pour default
+  const tmpWs = makeTmpDir('v10-8layer-dual-');
+  try {
+    const up = upsertPcbConstraints(tmpWs, {
+      assembly_sides: 'double_sided',
+      net_rules: [{ net: 'VSYS', width_mm: 1.2, clearance_mm: 0.15, source: 'agent' }],
+    });
+    assert.equal(up.constraints.assembly_sides, 'double_sided');
+
+    const padAt = (cx, cy, w, h) => boxMm(cx, cy, w, h);
+    const u1 = {
+      id: 'u1',
+      ref: 'U1',
+      name: 'QFN_PWR',
+      layer: 1,
+      xNm: mm(10),
+      yNm: mm(-10),
+      rotation: 0,
+      fixed: false,
+      addIntoBom: true,
+      frame: boxMm(10, -10, 4, 4),
+      bounds: boxMm(10, -10, 4, 4),
+      pins: [
+        { id: 'u1_1', number: '1', net: 'SIG_L', layer: 1, xNm: mm(9.35), yNm: mm(-10), bounds: padAt(9.35, -10, 0.3, 0.6) },
+        { id: 'u1_2', number: '2', net: 'VSYS', layer: 1, xNm: mm(10.0), yNm: mm(-10), bounds: padAt(10.0, -10, 0.3, 0.6) },
+        { id: 'u1_3', number: '3', net: 'SIG_R', layer: 1, xNm: mm(10.65), yNm: mm(-10), bounds: padAt(10.65, -10, 0.3, 0.6) },
+      ],
+    };
+    const c1 = {
+      id: 'c1',
+      ref: 'C1',
+      name: '100nF_0402',
+      layer: 1,
+      xNm: mm(20),
+      yNm: mm(-10),
+      rotation: 0,
+      fixed: false,
+      addIntoBom: true,
+      frame: boxMm(20, -10, 1.4, 0.8),
+      bounds: boxMm(20, -10, 1.4, 0.8),
+      pins: [
+        { id: 'c1_1', number: '1', net: 'VSYS', layer: 1, xNm: mm(19.5), yNm: mm(-10), bounds: padAt(19.5, -10, 0.5, 0.7) },
+        { id: 'c1_2', number: '2', net: 'GND', layer: 1, xNm: mm(20.5), yNm: mm(-10), bounds: padAt(20.5, -10, 0.5, 0.7) },
+      ],
+    };
+    const j1 = {
+      id: 'j1',
+      ref: 'J1',
+      name: 'TYPE-C-16P',
+      layer: 1,
+      xNm: mm(30),
+      yNm: mm(-5),
+      rotation: 0,
+      fixed: false,
+      addIntoBom: true,
+      frame: boxMm(30, -5, 9, 7),
+      bounds: boxMm(30, -5, 9, 7),
+      pins: [{ id: 'j1_1', number: '1', net: 'VBUS', layer: 1, xNm: mm(30), yNm: mm(-7), bounds: padAt(30, -7, 0.4, 0.8) }],
+    };
+
+    assert.equal(isAutoBottomFlipEligible(c1), true, 'Compact 0402 cap must be eligible for auto bottom flip');
+    assert.equal(isAutoBottomFlipEligible(u1), false, 'IC U1 must NOT be auto-flipped to bottom');
+    assert.equal(isAutoBottomFlipEligible(j1), false, 'USB-C connector J1 must NOT be auto-flipped to bottom');
+
+    // Verify exact X-mirror & layer flip in pose()
+    const c1Bot = pose(c1, { dxNm: 0, dyNm: 0, layer: 2 });
+    assert.equal(c1Bot.layer, 2);
+    assert.equal(c1Bot.pins[0].layer, 2);
+    assert.equal(c1Bot.pins[0].xNm, mm(20.5), 'Flipping Top->Bottom must mirror pad X across origin');
+    assert.equal(c1Bot.pins[1].xNm, mm(19.5));
+
+    // Block L1 and L2 across x=15mm so VSYS MUST escape via neck-down and cross via inner L16(PWR)!
+    const sceneRoutable4L = {
+      target: { project: 'p4', pcb: 'b4', tab: 't4' },
+      outlineId: 'o4',
+      board: { minXNm: 0, minYNm: mm(-25), maxXNm: mm(40), maxYNm: 0 },
+      boardOutlineKind: 'rect',
+      copperLayers: scene4L.copperLayers,
+      selected: [],
+      silk: [],
+      obstacles: [
+        { id: 'wall_l1', type: 'Line', layer: 1, net: 'WALL', bounds: { minXNm: mm(14.5), minYNm: mm(-24), maxXNm: mm(15.5), maxYNm: mm(-1) } },
+        { id: 'wall_l2', type: 'Line', layer: 2, net: 'WALL', bounds: { minXNm: mm(14.5), minYNm: mm(-24), maxXNm: mm(15.5), maxYNm: mm(-1) } },
+      ],
+      parts: [u1, c1],
+    };
+
+    const patchSvc = createPcbPatchService(null, async (_s, fn) => fn());
+    const bf = createBlockFirstService({ patchService: patchSvc });
+
+    // route.rust_3d with NO explicit layers on 4L board must auto-pick [1, 2, 16], neck down 1.2mm VSYS, and cross on L16!
+    const routeRes = await bf.runTool({
+      mode: 'tool',
+      tool_id: 'route.rust_3d',
+      params: { nets: ['VSYS'] },
+      apply: false,
+      workspaceDir: tmpWs,
+      sceneOverride: sceneRoutable4L,
+    });
+    assert.equal(routeRes.ok, true, `4L auto-layer + 1.2mm neck-down route.rust_3d failed: ${JSON.stringify(routeRes)}`);
+    assert.deepEqual(routeRes.meta.layers_used, [1, 2, 16]);
+    assert.equal(routeRes.meta.unresolved.length, 0, `VSYS must resolve with 0 unresolved: ${JSON.stringify(routeRes.meta.unresolved)}`);
+    const routeStaged = JSON.parse(fs.readFileSync(path.join(tmpWs, '.eda-agent/pcb-staged', `${routeRes.staged_id}.json`), 'utf8'));
+    assert.ok(
+      routeStaged.patch.addTracks.some((t) => t.layer === 16),
+      'VSYS must route through Inner2 PWR layer (16) when L1 & L2 are blocked',
+    );
+
+    // pour.gnd_plane with NO explicit layers on 4L board must target Layer 15 (GND plane), NOT Bottom L2!
+    const pourRes = await bf.runTool({
+      mode: 'tool',
+      tool_id: 'pour.gnd_plane',
+      params: {},
+      apply: false,
+      workspaceDir: tmpWs,
+      sceneOverride: sceneRoutable4L,
+    });
+    assert.equal(pourRes.ok, true);
+    const pourStaged = JSON.parse(fs.readFileSync(path.join(tmpWs, '.eda-agent/pcb-staged', `${pourRes.staged_id}.json`), 'utf8'));
+    assert.deepEqual(pourStaged.patch.addPours.map((p) => p.layer), [15]);
+
+    // 4) Dual-sided block build (`default_layer: 2`) + Top/Bottom overlapping Macro pack = 0 collisions!
+    const dualScene = {
+      ...sceneRoutable4L,
+      obstacles: [],
+      parts: [u1, c1],
+    };
+    const bTop = await bf.buildBlock({
+      block_id: 'blk_top_ic',
+      refs: ['U1'],
+      strategy: 'block.passive_array',
+      pinned_world_pos_mm: { xMm: 20, yMm: -12, rotationDeg: 0 },
+      workspaceDir: tmpWs,
+      sceneOverride: dualScene,
+    });
+    assert.equal(bTop.ok, true);
+
+    const bBot = await bf.buildBlock({
+      block_id: 'blk_bot_cap',
+      refs: ['C1'],
+      strategy: 'block.passive_array',
+      default_layer: 2,
+      pinned_world_pos_mm: { xMm: 20, yMm: -12, rotationDeg: 0 },
+      workspaceDir: tmpWs,
+      sceneOverride: dualScene,
+    });
+    assert.equal(bBot.ok, true);
+
+    const packed = await bf.packBlocks({
+      block_ids: ['blk_top_ic', 'blk_bot_cap'],
+      options: { legalizeOnly: true, interBlockGapMm: 0.3, edgeClearanceMm: 0.5 },
+      apply: false,
+      workspaceDir: tmpWs,
+      sceneOverride: dualScene,
+    });
+    assert.equal(packed.ok, true, `Top IC + Bottom Cap overlapping at same XY MUST pass packing: ${JSON.stringify(packed.validation_errors)}`);
+    assert.equal(packed.packed.metrics.interBlockCollisions, 0);
+    assert.equal(packed.validation_ok, true);
+    const movedC1 = packed.patch.moveParts.find((m) => m.ref === 'C1');
+    assert.equal(movedC1?.layer, 2, 'C1 must be staged on Bottom Layer 2');
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    await drainAndShutdownRustWorker().catch(() => {});
+    await shutdownNeuralModels().catch(() => {});
   }
 });

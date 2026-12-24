@@ -13,6 +13,7 @@ import {
   aabbToObbMm,
   computeMovedPartBoundsNm,
   computeObbPairCollisionMtvMm,
+  isBoardEdgeOverhangPart,
   isNonCardinalAngleDeg,
   normalizeAngleDeg,
   normalizeRefKey,
@@ -40,6 +41,8 @@ export interface BlockRectMm {
   /** 1 = Top, 2 = Bottom, 3 = Both/Through-hole. */
   layer?: number;
   kind?: 'part' | 'corridor';
+  /** True for board-edge mating connectors / side switches / PCB-antenna modules allowed to sit flush or overhang outer edge. */
+  allowEdgeOverhang?: boolean;
 }
 
 export interface BlockAabbMm {
@@ -251,6 +254,7 @@ export function rotateRectCcwMm(rect: BlockRectMm, rotDeg: BlockRotationDeg): Bl
       ...(rect.ref ? { ref: rect.ref } : {}),
       ...(rect.layer !== undefined ? { layer: rect.layer } : {}),
       ...(rect.kind ? { kind: rect.kind } : {}),
+      ...(rect.allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
     };
   }
   const [x1, y1] = rotatePointCcwMm(rect.minX, rect.minY, rotDeg);
@@ -263,6 +267,7 @@ export function rotateRectCcwMm(rect: BlockRectMm, rotDeg: BlockRotationDeg): Bl
     ...(rect.ref ? { ref: rect.ref } : {}),
     ...(rect.layer !== undefined ? { layer: rect.layer } : {}),
     ...(rect.kind ? { kind: rect.kind } : {}),
+    ...(rect.allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
   };
 }
 
@@ -284,6 +289,7 @@ export function translateRectMm(rect: BlockRectMm, dx: number, dy: number): Bloc
     ...(rect.ref ? { ref: rect.ref } : {}),
     ...(rect.layer !== undefined ? { layer: rect.layer } : {}),
     ...(rect.kind ? { kind: rect.kind } : {}),
+    ...(rect.allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
   };
 }
 
@@ -578,12 +584,14 @@ export function checkNonRectInsideBoard(
   boardPolygonNm?: ReadonlyArray<PointNm>,
   boardHolesNm?: ReadonlyArray<ReadonlyArray<PointNm>>,
   edgeClearanceMm = EDGE / 1e6,
+  opts?: { allowPinnedOverhangMm?: number },
 ): { inside: boolean; violatingRectCount: number; clampDxMm: number; clampDyMm: number } {
   const edgeNm = Math.round(edgeClearanceMm * 1e6);
   const minXMm = (boardBoundsNm.minXNm + edgeNm) / 1e6;
   const minYMm = (boardBoundsNm.minYNm + edgeNm) / 1e6;
   const maxXMm = (boardBoundsNm.maxXNm - edgeNm) / 1e6;
   const maxYMm = (boardBoundsNm.maxYNm - edgeNm) / 1e6;
+  const overhangMm = Math.max(0, opts?.allowPinnedOverhangMm ?? 0);
 
   const hasPoly = Boolean(boardPolygonNm && boardPolygonNm.length >= 3);
   const holes = boardHolesNm ?? [];
@@ -595,15 +603,47 @@ export function checkNonRectInsideBoard(
   let clampNegY = 0;
 
   for (const rc of rects) {
-    let ok = rc.minX >= minXMm - 1e-5 && rc.maxX <= maxXMm + 1e-5 && rc.minY >= minYMm - 1e-5 && rc.maxY <= maxYMm + 1e-5;
-    if (rc.minX < minXMm) clampPosX = Math.max(clampPosX, minXMm - rc.minX);
-    if (rc.maxX > maxXMm) clampNegX = Math.min(clampNegX, maxXMm - rc.maxX);
-    if (rc.minY < minYMm) clampPosY = Math.max(clampPosY, minYMm - rc.minY);
-    if (rc.maxY > maxYMm) clampNegY = Math.min(clampNegY, maxYMm - rc.maxY);
+    const canFlushOrOverhang = Boolean(rc.allowEdgeOverhang);
+    const effMinX = canFlushOrOverhang ? (boardBoundsNm.minXNm / 1e6) - overhangMm : minXMm;
+    const effMinY = canFlushOrOverhang ? (boardBoundsNm.minYNm / 1e6) - overhangMm : minYMm;
+    const effMaxX = canFlushOrOverhang ? (boardBoundsNm.maxXNm / 1e6) + overhangMm : maxXMm;
+    const effMaxY = canFlushOrOverhang ? (boardBoundsNm.maxYNm / 1e6) + overhangMm : maxYMm;
+    let ok =
+      rc.minX >= effMinX - 1e-5 &&
+      rc.maxX <= effMaxX + 1e-5 &&
+      rc.minY >= effMinY - 1e-5 &&
+      rc.maxY <= effMaxY + 1e-5;
+    if (rc.minX < effMinX) clampPosX = Math.max(clampPosX, effMinX - rc.minX);
+    if (rc.maxX > effMaxX) clampNegX = Math.min(clampNegX, effMaxX - rc.maxX);
+    if (rc.minY < effMinY) clampPosY = Math.max(clampPosY, effMinY - rc.minY);
+    if (rc.maxY > effMaxY) clampNegY = Math.min(clampNegY, effMaxY - rc.maxY);
 
-    if (ok && hasPoly) {
+    if (ok && canFlushOrOverhang && overhangMm > 0) {
+      // Pinned overhang connector: still strictly guard against interior mounting holes/cutouts!
+      if (holes.length > 0) {
+        const outerGuardPoly: PointNm[] = [
+          { xNm: Math.round(effMinX * 1e6), yNm: Math.round(effMinY * 1e6) },
+          { xNm: Math.round(effMaxX * 1e6), yNm: Math.round(effMinY * 1e6) },
+          { xNm: Math.round(effMaxX * 1e6), yNm: Math.round(effMaxY * 1e6) },
+          { xNm: Math.round(effMinX * 1e6), yNm: Math.round(effMaxY * 1e6) },
+        ];
+        const holeGuardNm = Math.min(edgeNm, 200_000);
+        if (rc.obb) {
+          ok = convexPolyInsideBoardPolygonNm(obbCornersNm(rc.obb, holeGuardNm), outerGuardPoly, holes);
+        } else {
+          const bNm: BoundsNm = {
+            minXNm: Math.round(rc.minX * 1e6),
+            minYNm: Math.round(rc.minY * 1e6),
+            maxXNm: Math.round(rc.maxX * 1e6),
+            maxYNm: Math.round(rc.maxY * 1e6),
+          };
+          ok = boxInsideBoardPolygonNm(bNm, outerGuardPoly, holes, holeGuardNm);
+        }
+      }
+    } else if (ok && hasPoly) {
+      const polyEdgeNm = canFlushOrOverhang ? 0 : edgeNm;
       if (rc.obb) {
-        ok = convexPolyInsideBoardPolygonNm(obbCornersNm(rc.obb, edgeNm), boardPolygonNm!, holes);
+        ok = convexPolyInsideBoardPolygonNm(obbCornersNm(rc.obb, polyEdgeNm), boardPolygonNm!, holes);
       } else {
         const bNm: BoundsNm = {
           minXNm: Math.round(rc.minX * 1e6),
@@ -611,7 +651,7 @@ export function checkNonRectInsideBoard(
           maxXNm: Math.round(rc.maxX * 1e6),
           maxYNm: Math.round(rc.maxY * 1e6),
         };
-        ok = boxInsideBoardPolygonNm(bNm, boardPolygonNm!, holes, edgeNm);
+        ok = boxInsideBoardPolygonNm(bNm, boardPolygonNm!, holes, polyEdgeNm);
       }
     }
     if (!ok) violatingRectCount++;
@@ -756,6 +796,7 @@ export function buildModuleBlockVariantFromPoses(args: {
     ref: rp.body.ref,
     layer: rp.body.pins.some((p) => p.layer === 12 || p.layer === 3) ? 3 : rp.layer,
     kind: 'part',
+    ...(isBoardEdgeOverhangPart(rp.body) ? { allowEdgeOverhang: true } : {}),
   }));
   const rawAabb = computeAabbMm(rawRects);
   const cx = args.preserveOrigin ? 0 : r4((rawAabb.minX + rawAabb.maxX) * 0.5);
@@ -1329,11 +1370,21 @@ export function filterSafeInheritedCopper(args: {
             maxX: hole.bounds.maxXNm / 1e6,
             maxY: hole.bounds.maxYNm / 1e6,
           });
+      const holeLayer =
+        hole.kind === 'copper'
+          ? moved && moved.layer !== part.layer
+            ? hole.layer === 2
+              ? 1
+              : hole.layer === 1
+                ? 2
+                : hole.layer
+            : hole.layer
+          : 12;
       features.push({
-        kind: 'hole',
+        kind: hole.kind === 'copper' ? 'copper' : 'hole',
         ref: part.ref,
-        net: '',
-        layer: 12,
+        net: hole.net ?? '',
+        layer: holeLayer,
         obb,
         aabb: obbAabbMm(obb),
       });
@@ -1524,7 +1575,7 @@ export function filterSafeInheritedCopper(args: {
 
           // Check against ALL foreign pads, foreign live copper & mechanical holes across the board
           for (const f of features) {
-            if ((f.kind === 'pad' || f.kind === 'copper') && f.net === net) continue;
+            if (f.net && f.net === net) continue;
             if (!copperLayersOverlap(tr.layer, f.layer)) continue;
             const effClear = Math.max(netClearMm, f.net ? netClearanceOf(f.net) : baseClearanceMm);
             const minPadDist = hw + effClear - 0.005;

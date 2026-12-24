@@ -35,7 +35,8 @@ export interface SandboxPinSnapshot {
 export interface SandboxHoleSnapshot {
   id: string;
   layer: number;
-  kind: 'npth' | 'slot' | 'via' | 'cutout';
+  kind: 'npth' | 'slot' | 'via' | 'cutout' | 'copper';
+  net?: string;
   xMm: number;
   yMm: number;
   widthMm: number;
@@ -238,6 +239,7 @@ export function buildSandboxPcbSnapshot(
         id: h.id,
         layer: h.layer,
         kind: h.kind,
+        ...(h.net ? { net: h.net } : {}),
         xMm: round4((hMinX + hMaxX) / 2),
         yMm: round4((hMinY + hMaxY) / 2),
         widthMm: round4(hMaxX - hMinX),

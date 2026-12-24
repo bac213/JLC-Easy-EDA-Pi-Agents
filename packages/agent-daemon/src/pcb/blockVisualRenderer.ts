@@ -424,7 +424,7 @@ export async function renderLocalBlockColorPng(args: {
         gnd: boolean;
       }>;
       holes: Array<{
-        kind: 'npth' | 'slot' | 'via' | 'cutout';
+        kind: 'npth' | 'slot' | 'via' | 'cutout' | 'copper';
         obb: ObbMm;
       }>;
     }> = [];
@@ -567,14 +567,14 @@ export async function renderLocalBlockColorPng(args: {
         if (isNonCardinalAngleDeg(obb.angleDeg)) {
           ctx.rotate((-obb.angleDeg * Math.PI) / 180);
         }
-        ctx.fillStyle = '#1E293B';
+        ctx.fillStyle = hole.kind === 'copper' ? '#B45309' : '#1E293B';
         ctx.strokeStyle = '#FFFFFF';
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        if (Math.abs(hw - hh) <= Math.max(hw, hh) * 0.25) {
+        if (hole.kind !== 'copper' && Math.abs(hw - hh) <= Math.max(hw, hh) * 0.25) {
           ctx.arc(0, 0, Math.max(3, Math.min(hw, hh) / 2), 0, Math.PI * 2);
         } else if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(-hw / 2, -hh / 2, hw, hh, Math.min(hw, hh) / 2);
+          ctx.roundRect(-hw / 2, -hh / 2, hw, hh, hole.kind === 'copper' ? 2 : Math.min(hw, hh) / 2);
         } else {
           ctx.rect(-hw / 2, -hh / 2, hw, hh);
         }
@@ -653,12 +653,14 @@ export async function renderLocalBlockColorPng(args: {
     const unresolvedNets = new Set<string>((previewRoute?.unresolved ?? []).map((u) => u.net));
     if (previewRoute && previewRoute.tracks.length > 0) {
       const longestSegByNet = new Map<string, { len: number; x: number; y: number }>();
-      // Draw Bottom-layer traces first so Top-layer traces sit cleanly on top
-      const orderedTracks = [...previewRoute.tracks].sort((a, b) => (b.layer === 2 ? -1 : 1) - (a.layer === 2 ? -1 : 1));
+      // Draw Bottom-layer traces first, then Inner layers (15..20), then Top-layer traces on top
+      const layerDrawOrder = (l: number) => (l === 2 ? 0 : l >= 15 ? 1 + (l - 15) : 100);
+      const orderedTracks = [...previewRoute.tracks].sort((a, b) => layerDrawOrder(a.layer) - layerDrawOrder(b.layer));
       for (const tr of orderedTracks) {
         previewRoutedNets.add(tr.net);
         const meta = netMetaByName.get(tr.net);
         const color = meta?.color ?? '#0284C7';
+        const isInner = tr.layer >= 15 && tr.layer <= 44;
         const ax = toPxX(tr.aMm[0]);
         const ay = toPxY(tr.aMm[1]);
         const bx = toPxX(tr.bMm[0]);
@@ -670,17 +672,20 @@ export async function renderLocalBlockColorPng(args: {
         ctx.lineJoin = 'round';
         ctx.strokeStyle = color;
         ctx.lineWidth = strokePx;
-        ctx.globalAlpha = tr.layer === 2 ? 0.68 : 0.86;
+        ctx.globalAlpha = tr.layer === 2 ? 0.68 : isInner ? 0.78 : 0.86;
         if (tr.layer === 2) {
           ctx.setLineDash([Math.max(5, strokePx * 1.4), Math.max(3, strokePx * 0.9)]);
+        } else if (isInner) {
+          // Dash-dot pattern distinguishes inner copper layers (Inner1..Inner6 = L15..L20)
+          ctx.setLineDash([Math.max(8, strokePx * 2.0), Math.max(2.5, strokePx * 0.7), Math.max(2, strokePx * 0.6), Math.max(2.5, strokePx * 0.7)]);
         }
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
         ctx.stroke();
-        if (tr.layer === 2) {
+        if (tr.layer === 2 || isInner) {
           ctx.setLineDash([]);
-          ctx.strokeStyle = '#FFFFFF';
+          ctx.strokeStyle = isInner ? '#FEF08A' : '#FFFFFF';
           ctx.lineWidth = Math.max(0.8, strokePx * 0.22);
           ctx.globalAlpha = 0.7;
           ctx.beginPath();
@@ -1394,6 +1399,7 @@ export async function renderMacroPackColorPng(args: {
         args.boardPolygonNm,
         args.boardHolesNm,
         edgeMm,
+        pb.pinned ? { allowPinnedOverhangMm: 4.0 } : undefined,
       );
       if (!chk.inside) {
         const ax1 = toPxX(pb.aabb.minX);

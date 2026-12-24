@@ -129,7 +129,7 @@ export function measure(scene:Scene, plan:Proposal, blockedIds?:Set<string>, blo
       // Allow legal under-body copper routing: only foreign pads & footprint drill holes (NPTH/slots/vias) block sightlines!
       if (scene.obstacles.some(o=>hit(o.bounds)) || parts.some(p=>
         p.pins.some(q=>q.net!==m.net && hit(q.bounds)) ||
-        (p.holes ?? []).some(h=>hit(h.bounds)))) {
+        (p.holes ?? []).some(h=>!(h.net && h.net === m.net) && hit(h.bounds)))) {
         blocked++;
         blockedIds?.add(m.id);
       }

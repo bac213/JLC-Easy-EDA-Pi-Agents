@@ -427,6 +427,7 @@ export function detectLayoutDegradations(
 // ---------------------------------------------------------------------------
 
 export interface PcbConstraintsPatch {
+  assembly_sides?: PcbConstraints['assembly_sides'];
   locked_refs?: PcbConstraints['locked_refs'];
   assembly_clearances?: PcbConstraints['assembly_clearances'];
   protected_exits?: PcbConstraints['protected_exits'];
@@ -539,7 +540,9 @@ export function upsertPcbConstraints(
     if (key) netRuleMap.set(key, { ...item, net: item.net.trim() });
   }
 
+  const nextAssemblySides = patch.assembly_sides ?? base.assembly_sides;
   const saved = savePcbConstraints(workspaceDir, {
+    ...(nextAssemblySides ? { assembly_sides: nextAssemblySides } : {}),
     locked_refs: [...lockedMap.values()],
     assembly_clearances: [...asmMap.values()],
     protected_exits: [...exitMap.values()],
@@ -571,6 +574,7 @@ export function removePcbConstraints(
   );
 
   const saved = savePcbConstraints(workspaceDir, {
+    ...(base.assembly_sides ? { assembly_sides: base.assembly_sides } : {}),
     locked_refs: base.locked_refs.filter((x) => !rmLocked.has(x.ref.toUpperCase())),
     assembly_clearances: base.assembly_clearances.filter((x) => !rmAsm.has(x.ref.toUpperCase())),
     protected_exits: base.protected_exits.filter(

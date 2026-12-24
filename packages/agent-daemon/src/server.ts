@@ -3905,6 +3905,9 @@ export async function startDaemon(
                   source: !item?.source || item.source === 'human' ? fallback : item.source,
                 }));
           const patch: PcbConstraintsPatch = {
+            ...(body.assembly_sides === 'single_top' || body.assembly_sides === 'double_sided'
+              ? { assembly_sides: body.assembly_sides }
+              : {}),
             ...(Array.isArray(body.locked_refs)
               ? { locked_refs: sanitizeAgentSource(body.locked_refs, 'agent') as PcbConstraintsPatch['locked_refs'] }
               : {}),
@@ -4673,6 +4676,8 @@ export async function startDaemon(
           nudges: nudges?.length ? nudges : undefined,
           select_variant: typeof body.select_variant === 'string' ? body.select_variant.trim() : undefined,
           auto_polish: typeof body.auto_polish === 'boolean' ? body.auto_polish : undefined,
+          allow_bottom_flip: typeof body.allow_bottom_flip === 'boolean' ? body.allow_bottom_flip : undefined,
+          default_layer: body.default_layer === 1 || body.default_layer === 2 ? (body.default_layer as 1 | 2) : undefined,
           title: typeof body.title === 'string' ? body.title : undefined,
           anchor_ref: typeof body.anchor_ref === 'string' ? body.anchor_ref : undefined,
           edge_preference: edgePref,

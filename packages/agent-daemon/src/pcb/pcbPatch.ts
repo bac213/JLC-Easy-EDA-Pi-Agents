@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import { boxInsideBoardPolygonNm, convexPolyInsideBoardPolygonNm } from './boardGeometry.js';
 import type { BoundsNm } from './padBounds.js';
+import type { PointNm } from './peripheralTypes.js';
 import { moveBox } from './pose.js';
 import { clear, contains, EDGE, expand, NM, type Body, type Scene } from './scene.js';
 
@@ -747,6 +748,34 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
  * 3. Exact board-polygon / hole containment and pairwise component clearance checks.
  * 4. Emits an exact `inversePatch` for rollback snapshots.
  */
+const EDGE_OVERHANG_REF_RE = /^(?:J|CN|CON|USB|JK|SW|BTN|KEY|ANT|BT|RF)\d*$/i;
+const EDGE_OVERHANG_NAME_RE =
+  /(?:TYPE[\s_-]?C|USB|HDMI|RJ45|ETHERNET|AUDIO|JACK|PJ-?3\d{2}|HEADPHONE|EARPHONE|MICRO[\s_-]?SD|TF[\s_-]?CARD|SD[\s_-]?CARD|CARD[\s_-]?SLOT|BARREL|DC[\s_-]?JACK|SMA|BNC|RP-?SMA|WROOM|WROVER|ESP32|ESP8266|NRF52|PCB[\s_-]?ANT|ANTENNA|TACTILE|SLIDE[\s_-]?SW|TOGGLE|ENCODER)/i;
+export const MAX_EDGE_OVERHANG_MM = 4.0;
+const MAX_EDGE_OVERHANG_NM = Math.round(MAX_EDGE_OVERHANG_MM * 1e6);
+const EDGE_OVERHANG_PAD_CLEARANCE_NM = 200_000; // 0.20 mm JLCPCB pad-to-board-edge minimum
+
+/**
+ * Identify board-edge mating connectors, side switches, and PCB-antenna modules whose
+ * mechanical front lip / barrel / antenna nose is physically designed to sit flush (`0 mm`)
+ * or protrude cleanly across the outer PCB edge while keeping all copper pads safely inside.
+ */
+export function isBoardEdgeOverhangPart(part: Pick<Body, 'ref' | 'name'>): boolean {
+  const ref = String(part.ref ?? '').trim();
+  const name = String(part.name ?? '').trim();
+  return EDGE_OVERHANG_REF_RE.test(ref) || (Boolean(name) && EDGE_OVERHANG_NAME_RE.test(name));
+}
+
+function obbToBoundsNm(obb: ObbMm): BoundsNm {
+  const ab = obbAabbMm(obb);
+  return {
+    minXNm: Math.round(ab.minX * 1e6),
+    minYNm: Math.round(ab.minY * 1e6),
+    maxXNm: Math.round(ab.maxX * 1e6),
+    maxYNm: Math.round(ab.maxY * 1e6),
+  };
+}
+
 export function validatePcbPatchOffline(
   scene: Scene,
   patch: PcbPatch,
@@ -813,7 +842,9 @@ export function validatePcbPatchOffline(
           ? '嘉立创编组/复用块成员'
           : part.fixedReason === 'child_lock'
             ? '封装子图元 PrimitiveLock'
-            : 'PrimitiveLock';
+            : part.fixedReason === 'child_copper'
+              ? '封装内嵌铜皮/散热过孔'
+              : 'PrimitiveLock';
       errors.push(`硬安全阀拦截：禁止移动已锁定器件 ${part.ref}（来源：${reasonTag}）`);
       continue;
     }
@@ -872,15 +903,70 @@ export function validatePcbPatchOffline(
 
   for (const item of movedList) {
     if (enforceBoard) {
-      const inRect = contains(usableBoard, item.bounds);
-      const inPoly = !usePoly
-        ? true
-        : isNonCardinalAngleDeg(item.obb.angleDeg)
-          ? convexPolyInsideBoardPolygonNm(obbCornersNm(item.obb, edgeNm), scene.boardPolygon!, scene.boardHoles ?? [])
-          : boxInsideBoardPolygonNm(item.bounds, scene.boardPolygon!, scene.boardHoles ?? [], edgeNm);
-      if (!inRect || !inPoly) {
+      const allowOverhang = isBoardEdgeOverhangPart(item.part) && item.part.pins.length > 0;
+      let boardOk: boolean;
+      if (allowOverhang) {
+        // Board-edge connectors / RF antenna modules may sit flush (0 mm) or overhang the OUTER board
+        // outline by up to MAX_EDGE_OVERHANG_MM (4.0 mm), provided:
+        // 1) Mechanical body stays within outer envelope + MAX_EDGE_OVERHANG_NM (never floating off-board);
+        // 2) Every copper pad stays strictly inside the board outline by >= min(edgeNm, 0.20 mm) & clear of holes;
+        // 3) Mechanical body never intrudes into interior mounting holes / board cutouts.
+        const padEdgeNm = Math.min(edgeNm, EDGE_OVERHANG_PAD_CLEARANCE_NM);
+        const usablePadRect = expand(scene.board, -padEdgeNm);
+        const maxOuterRect = expand(scene.board, MAX_EDGE_OVERHANG_NM);
+        let ok = contains(maxOuterRect, item.bounds);
+        if (ok && (scene.boardHoles?.length ?? 0) > 0) {
+          const outerHoleGuardPoly: PointNm[] = [
+            { xNm: maxOuterRect.minXNm, yNm: maxOuterRect.minYNm },
+            { xNm: maxOuterRect.maxXNm, yNm: maxOuterRect.minYNm },
+            { xNm: maxOuterRect.maxXNm, yNm: maxOuterRect.maxYNm },
+            { xNm: maxOuterRect.minXNm, yNm: maxOuterRect.maxYNm },
+          ];
+          ok = isNonCardinalAngleDeg(item.obb.angleDeg)
+            ? convexPolyInsideBoardPolygonNm(obbCornersNm(item.obb, padEdgeNm), outerHoleGuardPoly, scene.boardHoles!)
+            : boxInsideBoardPolygonNm(item.bounds, outerHoleGuardPoly, scene.boardHoles!, padEdgeNm);
+        }
+        if (ok) {
+          for (const pin of item.part.pins) {
+            const padObb = transformPartSubObbMm(
+              item.part,
+              pin.bounds,
+              item.op.xMm,
+              item.op.yMm,
+              item.op.rotationDeg ?? item.part.rotation,
+              item.layer === 2 ? 2 : 1,
+            );
+            const padBounds = obbToBoundsNm(padObb);
+            if (!contains(usablePadRect, padBounds)) {
+              ok = false;
+              break;
+            }
+            if (usePoly) {
+              const padInPoly = isNonCardinalAngleDeg(padObb.angleDeg)
+                ? convexPolyInsideBoardPolygonNm(obbCornersNm(padObb, padEdgeNm), scene.boardPolygon!, scene.boardHoles ?? [])
+                : boxInsideBoardPolygonNm(padBounds, scene.boardPolygon!, scene.boardHoles ?? [], padEdgeNm);
+              if (!padInPoly) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        }
+        boardOk = ok;
+      } else {
+        const inRect = contains(usableBoard, item.bounds);
+        const inPoly = !usePoly
+          ? true
+          : isNonCardinalAngleDeg(item.obb.angleDeg)
+            ? convexPolyInsideBoardPolygonNm(obbCornersNm(item.obb, edgeNm), scene.boardPolygon!, scene.boardHoles ?? [])
+            : boxInsideBoardPolygonNm(item.bounds, scene.boardPolygon!, scene.boardHoles ?? [], edgeNm);
+        boardOk = inRect && inPoly;
+      }
+      if (!boardOk) {
         errors.push(
-          `器件 ${item.part.ref} 越出板框安全边界（需留板边 ${Math.round(edgeNm / 1000) / 1000} mm）或侵入挖槽`,
+          allowOverhang
+            ? `板边接口器件 ${item.part.ref} 焊盘越出板框安全铜距（需留 ≥ 0.2 mm）、悬出超限（> ${MAX_EDGE_OVERHANG_MM} mm）或侵入安装孔/挖槽`
+            : `器件 ${item.part.ref} 越出板框安全边界（需留板边 ${Math.round(edgeNm / 1000) / 1000} mm）或侵入挖槽`,
         );
       }
     }

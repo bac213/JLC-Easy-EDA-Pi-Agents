@@ -3,7 +3,7 @@ import type { PointNm } from './peripheralTypes.js';
 import type { Body } from './scene.js';
 
 export type Turn = 90 | 180 | 270;
-export type Motion = { dxNm: number; dyNm: number; turn?: Turn };
+export type Motion = { dxNm: number; dyNm: number; turn?: Turn; layer?: 1 | 2 };
 
 // Deliberately narrow rotation support until asymmetric and bottom footprints
 // have been exercised in the editor. Never infer pin interchangeability.
@@ -43,27 +43,58 @@ export function facingTurn(c:Body,p:PointNm,x:number,y:number):Turn|0|undefined 
 }
 
 // Editor coordinates: Y up; a positive rotation is CCW around the insertion
-// point. Apply the displacement AFTER rotation, including for remote text.
-export function movePoint(p: PointNm, origin: PointNm, m: Motion): PointNm {
-  const x = p.xNm - origin.xNm, y = p.yNm - origin.yNm;
+// point. When flipping Top <-> Bottom (`flipX = true`), mirror X about origin
+// BEFORE applying `m.turn` to match EasyEDA Pro & Rust `pcb_legalize` (`R(k) * M`).
+export function movePoint(p: PointNm, origin: PointNm, m: Motion, flipX = false): PointNm {
+  const rawX = p.xNm - origin.xNm;
+  const x = flipX ? -rawX : rawX;
+  const y = p.yNm - origin.yNm;
   const u = origin.xNm + m.dxNm, v = origin.yNm + m.dyNm;
   switch (m.turn) {
     case 90: return { xNm:u-y, yNm:v+x };
     case 180: return { xNm:u-x, yNm:v-y };
     case 270: return { xNm:u+y, yNm:v-x };
-    case undefined: return { xNm:p.xNm+m.dxNm, yNm:p.yNm+m.dyNm };
+    case undefined: return { xNm:u+x, yNm:v+y };
     default: throw Error('非法旋转');
   }
 }
-export function moveBox(b: BoundsNm, origin: PointNm, m: Motion): BoundsNm {
-  const a = movePoint({xNm:b.minXNm,yNm:b.minYNm},origin,m);
-  const z = movePoint({xNm:b.maxXNm,yNm:b.maxYNm},origin,m);
+export function moveBox(b: BoundsNm, origin: PointNm, m: Motion, flipX = false): BoundsNm {
+  const a = movePoint({xNm:b.minXNm,yNm:b.minYNm},origin,m,flipX);
+  const z = movePoint({xNm:b.maxXNm,yNm:b.maxYNm},origin,m,flipX);
   return { minXNm:Math.min(a.xNm,z.xNm), maxXNm:Math.max(a.xNm,z.xNm),
     minYNm:Math.min(a.yNm,z.yNm), maxYNm:Math.max(a.yNm,z.yNm) };
 }
 export function pose(c: Body, m: Motion): Body {
-  return { ...c, ...movePoint(c,c,m), rotation:m.turn ? (c.rotation+m.turn)%360 : c.rotation,
-    frame:moveBox(c.frame,c,m), bounds:moveBox(c.bounds,c,m),
-    pins:c.pins.map(p=>({...p,...movePoint(p,c,m),bounds:moveBox(p.bounds,c,m)})),
-    ...(c.holes?.length ? { holes: c.holes.map(h=>({...h,bounds:moveBox(h.bounds,c,m)})) } : {}) };
+  const nextLayer = m.layer ?? (c.layer === 2 ? 2 : 1);
+  const flipped = nextLayer !== c.layer;
+  const turnDeg = m.turn ?? 0;
+  // Dihedral identity: R(turnDeg) * M * R(origRot) = R(turnDeg - origRot) * M
+  const nextRot = flipped
+    ? (((turnDeg - c.rotation) % 360) + 360) % 360
+    : (((c.rotation + turnDeg) % 360) + 360) % 360;
+  const flipCopperLayer = (ly: number) =>
+    !flipped ? ly : ly === 1 ? 2 : ly === 2 ? 1 : ly;
+  return {
+    ...c,
+    ...movePoint(c, c, m, flipped),
+    layer: nextLayer,
+    rotation: nextRot,
+    frame: moveBox(c.frame, c, m, flipped),
+    bounds: moveBox(c.bounds, c, m, flipped),
+    pins: c.pins.map((p) => ({
+      ...p,
+      layer: p.layer === 12 || p.layer === 3 ? p.layer : flipCopperLayer(p.layer),
+      ...movePoint(p, c, m, flipped),
+      bounds: moveBox(p.bounds, c, m, flipped),
+    })),
+    ...(c.holes?.length
+      ? {
+          holes: c.holes.map((h) => ({
+            ...h,
+            layer: h.kind === 'copper' ? flipCopperLayer(h.layer) : h.layer,
+            bounds: moveBox(h.bounds, c, m, flipped),
+          })),
+        }
+      : {}),
+  };
 }

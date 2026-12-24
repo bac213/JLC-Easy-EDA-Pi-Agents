@@ -37,6 +37,7 @@ import {
   bodyCurrentObbMm,
   computeMovedPartBoundsNm,
   isNonCardinalAngleDeg,
+  MAX_EDGE_OVERHANG_MM,
   normalizeAngleDeg,
   normalizeRefKey,
   type PcbPatch,
@@ -345,6 +346,7 @@ function evaluatePlacedLayout(
       boardPolygonNm,
       boardHolesNm,
       edgeClearanceMm,
+      pb.pinned ? { allowPinnedOverhangMm: MAX_EDGE_OVERHANG_MM } : undefined,
     );
     boardViolations += chk.violatingRectCount;
     if (pb.edgePreference === 'W') edgePenalty += Math.max(0, pb.aabb.minX - bMinX);
@@ -928,6 +930,7 @@ export function packNonRectModuleBlocks(
         board.boardPolygonNm,
         board.boardHolesNm,
         edgeClearanceMm,
+        pb.pinned ? { allowPinnedOverhangMm: MAX_EDGE_OVERHANG_MM } : undefined,
       ).inside;
       const badStatic =
         staticObstacles !== null &&
