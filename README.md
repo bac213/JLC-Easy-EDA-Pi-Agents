@@ -1,6 +1,6 @@
 # JLC(Easy) EDA-Pi Agents 🐾
 
-> **当前版本：`v0.3.1-beta.1`**（[版本契约](./docs/VERSIONING.md)） · **参赛话题**：#嘉立创EDA AI生态热身赛
+> **当前版本：`v0.3.1-beta.1`**（[版本契约](./docs/VERSIONING.md) · [📦 下载桌面安装包](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.1-beta.1)） · **参赛话题**：#嘉立创EDA AI生态热身赛
 >
 > **喵！别再让纯文本大模型拿着记事本手敲坐标画板子了——猫猫给它配了一整个设计院，外加 40,281 行纯安全 Rust 物理铁律。**
 >
@@ -49,7 +49,7 @@
   - **Electron 标准桌面安装包链 & 离线 INT8 RAG**：支持 Windows NSIS 安装包（`*-setup.exe`）与 Linux `.deb` / `AppImage`，内嵌离线 `embeddinggemma-2-ONNX` + `gte-multilingual-reranker-base`。
   - **Block-First 铜皮直承 & 丝滑长会话**：Stage 1 预览铜皮经 4 重安检（硬禁盘中孔）直接继承进 Stage 3，Stage 3 用 2.5D 并查集跳过块内只拉跨块线；前端首屏 50 条窗口 + Markdown 稳定块缓存 + 大图延迟拉取 + `.eprj3` 语义级 Git。
 - 🚧 **猫猫继续老实交底的现状边界**：
-  - **正式发版形态是标准桌面安装包**：主推 Windows NSIS 安装包（`*-setup.exe`）与 Linux `.deb` / `AppImage`（不再发行便携绿色版；如需自行本地打包，一条 `bun run release` 搞定）。
+  - **正式发版形态是标准桌面安装包**：Windows 用户直接去 [GitHub Releases](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases) 下载 `*-setup.exe` 安装即可（不再发行便携绿色版）；Linux 暂未直接上传成品包，可按下方方式 B 运行 `bun run release` 本地出 `.deb` / `AppImage`。
   - **源码开发期仍建议备着 Node 22**：最终打出的桌面安装包和 `release/` 运行包已经 **100% 零 Node、零 Python 依赖**；但拉源码跑 `node --test` 回归测试和部分构建脚本时仍会用到 Node。
   - **桌面打包目标聚焦 Win / Linux**：`electron-builder.yml` 目前配好了 Windows 与 Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠 DirectML / CPU 跑）。
   - **绝不越界装大师**：Rust MNA 明确是**线性小信号/瞬态**（不管压摆率削顶与磁芯饱和），沙盒色块图**绝不冒充嘉立创官方 DRC**，最终签收一律实跑官方 `detailed_drc` 和 `0` 飞线！
@@ -163,14 +163,19 @@ eda-pi-agent-monorepo/
 ## 🚀 三分钟跑起来
 
 ### 开机前先点名
-- **桌面安装包用户**：只需本机安装 **嘉立创 EDA 专业版 `>= 4.1.128`**（确保 `lceda-pro` CLI 在系统 `PATH` 中）——**零 Node.js、零 Python 依赖**，安装包内置 Bun、DirectML 神经推理环境（`onnxruntime-node`）与 INT8 离线 RAG 模型，装完点桌面快捷方式即用！
+- **直接装桌面版的用户（推荐）**：只需本机安装 **嘉立创 EDA 专业版 `>= 4.1.128`**（确保 `lceda-pro` CLI 在系统 `PATH` 中）——**不用装 Node.js、不用装 Bun、也不用装 Python**，安装包全给你塞齐了！
 - **从源码自己编译 / 跑开发测试的折腾党**：
   - **Bun** `>= 1.4`（`packageManager: bun@1.4.2`，包管理、守护进程和控制台统一靠它）
   - **Node.js** `>= 22.0`（源码开发期跑 `node --test` / 部分打包脚本时用到）
   - **可选 · Rust 工具链**（不改 `packages/eda-core` 源码的话可以不装）
   - **可选 · Python + `onnxruntime-gpu`**（默认内置 `onnxruntime-node` 已自带 DirectML GPU / CPU 推理，免装 Python；只有执意要用 NVIDIA CUDA 时才需要它）
 
-### 方式 A：打标准桌面安装包（推荐 · 零 Node / 零 Python 依赖）
+### 方式 A：直接下载桌面安装包（最省事首选 · 双击就用）
+1. 前往 [**GitHub Releases**](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.1-beta.1) 下载 `JLC-EDA-Pi-Agents-0.3.1-beta.1-win-x64-setup.exe`（可按同页 `SHA256SUMS.txt` 校验文件完整性）；
+2. 确认电脑里已安装 **嘉立创 EDA 专业版（EasyEDA Pro `>= 4.1.128`）**；
+3. 双击 `.exe` 一路下一步装好，点桌面快捷方式直接开机——内含便携 Bun、免 Python DirectML GPU 加速引擎、7 个排版 ONNX 模型、离线 INT8 RAG 双模型、蒸馏知识库与纯 Rust 内核，覆盖升级也不丢你的配置和记忆库！
+
+### 方式 B：从源码自己打桌面安装包（或纯浏览器运行目录）
 ```bash
 # 安装工作区与控制台依赖
 bun install
@@ -183,7 +188,7 @@ bun run release
 bun run release:runtime
 ```
 
-### 方式 B：源码开发模式一键拉起
+### 方式 C：源码开发模式一键拉起
 ```bash
 # 1. 装依赖，编出 protocol 和 agent-daemon
 bun install
