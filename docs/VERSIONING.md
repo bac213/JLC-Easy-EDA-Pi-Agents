@@ -25,7 +25,7 @@
 
 同步升版命令：
 ```bash
-bun run version:set 0.3.0-beta.1
+bun run version:set 0.3.1-beta.1
 bun run version:check
 ```
 
