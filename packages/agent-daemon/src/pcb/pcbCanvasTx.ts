@@ -158,8 +158,8 @@ export function verifyCombinedReadback(
   createdViaIds: readonly string[] = [],
   vias: readonly ApprovedVia[] = [],
 ) {
-  const { selected: _bs, parts, silk, obstacles: baseObstacles, ...base } = before;
-  const { selected: _rs, parts: actual, silk: ink, obstacles: nextObstacles, ...rest } = result;
+  const { selected: _bs, parts, silk, obstacles: baseObstacles, tracks: _bt, ...base } = before;
+  const { selected: _rs, parts: actual, silk: ink, obstacles: nextObstacles, tracks: _rt, ...rest } = result;
   requireState(same(base, rest) && parts.length === actual.length, '板框、障碍物或器件数变化');
   const usable = expand(before.board, -EDGE);
   const moves = new Map(plan.moves.map((m) => [m.id, m]));
@@ -332,35 +332,7 @@ export async function writeCheckedCombinedGroup(
       await assertCanvas(eda, target);
       await checkPose(eda, expected);
     }
-    for (const s of strokes) {
-      await guard();
-      const created = await eda.pcb_PrimitiveLine.create(
-        s.net,
-        s.layer as Parameters<EDA['pcb_PrimitiveLine']['create']>[1],
-        s.a.xNm / NM,
-        s.a.yNm / NM,
-        s.b.xNm / NM,
-        s.b.yNm / NM,
-        s.widthNm / NM,
-        false,
-      );
-      requireState(created && typeof created.getState_PrimitiveId === 'function', `创建铜线失败：${s.net}`);
-      const id = created.getState_PrimitiveId();
-      const actSx = created.getState_StartX() * NM;
-      const actSy = created.getState_StartY() * NM;
-      const actEx = created.getState_EndX() * NM;
-      const actEy = created.getState_EndY() * NM;
-      const actW = created.getState_LineWidth() * NM;
-      requireState(
-        id &&
-          created.getState_Net() === s.net &&
-          created.getState_Layer() === s.layer &&
-          sameStrokeEndpoints(actSx, actSy, actEx, actEy, s.a, s.b) &&
-          nearTrack(actW, s.widthNm),
-        `新增铜线几何核验不符：${s.net} (L${created.getState_Layer()}/${s.layer}, w=${Math.round(actW)}/${s.widthNm})`,
-      );
-      createdIds.push(id);
-    }
+    // Match PcbPatch: register layer changes before terminating tracks on their centers.
     for (const v of vias) {
       await guard();
       const created = await eda.pcb_PrimitiveVia.create(
@@ -390,6 +362,35 @@ export async function writeCheckedCombinedGroup(
         `新增过孔几何核验不符：${v.net} (hole=${Math.round(actHole)}/${v.holeNm}, dia=${Math.round(actDia)}/${v.diameterNm})`,
       );
       createdViaIds.push(id);
+    }
+    for (const s of strokes) {
+      await guard();
+      const created = await eda.pcb_PrimitiveLine.create(
+        s.net,
+        s.layer as Parameters<EDA['pcb_PrimitiveLine']['create']>[1],
+        s.a.xNm / NM,
+        s.a.yNm / NM,
+        s.b.xNm / NM,
+        s.b.yNm / NM,
+        s.widthNm / NM,
+        false,
+      );
+      requireState(created && typeof created.getState_PrimitiveId === 'function', `创建铜线失败：${s.net}`);
+      const id = created.getState_PrimitiveId();
+      const actSx = created.getState_StartX() * NM;
+      const actSy = created.getState_StartY() * NM;
+      const actEx = created.getState_EndX() * NM;
+      const actEy = created.getState_EndY() * NM;
+      const actW = created.getState_LineWidth() * NM;
+      requireState(
+        id &&
+          created.getState_Net() === s.net &&
+          created.getState_Layer() === s.layer &&
+          sameStrokeEndpoints(actSx, actSy, actEx, actEy, s.a, s.b) &&
+          nearTrack(actW, s.widthNm),
+        `新增铜线几何核验不符：${s.net} (L${created.getState_Layer()}/${s.layer}, w=${Math.round(actW)}/${s.widthNm})`,
+      );
+      createdIds.push(id);
     }
     verifyCombinedReadback(base, await readScene(eda, target, { ignoreSelection: true }), plan, createdIds, strokes, createdViaIds, vias);
     await guard();

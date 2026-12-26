@@ -44,6 +44,7 @@ import {
   signedBoxGapMm,
   type RegionBoxMm,
 } from './macroWorkOrder.js';
+import { isBoardEdgeOverhangPart } from './pcbPatch.js';
 import type { PointNm } from './peripheralTypes.js';
 import { legalizePcbLayoutWithRustWorker } from './rustCoreBridge.js';
 import type { Body, Pin, Scene } from './scene.js';
@@ -155,6 +156,14 @@ export interface MacroModuleDraftBox {
   regionBox: RegionBoxMm;
   estimatedAreaMm2: number;
   allocatedAreaMm2: number;
+  /** Recommended assembly side derived from Macro ONNX `isBottom` votes and `assemblySides`. */
+  recommendedSide?: 'top' | 'bottom' | 'mixed';
+  /** Component refs Macro predicted on Bottom (Layer 2). */
+  bottomCandidateRefs?: string[];
+  /** Sum of footprint areas (mm²) predicted on Top (Layer 1). */
+  topAreaMm2?: number;
+  /** Sum of footprint areas (mm²) predicted on Bottom (Layer 2). */
+  bottomAreaMm2?: number;
 }
 
 export interface MacroFloorplanAdvice {
@@ -166,6 +175,10 @@ export interface MacroFloorplanAdvice {
   componentPredictions: MacroComponentPrediction[];
   modules: MacroModuleDraftBox[];
   legalizedByRust: boolean;
+  /** Total component footprint area / usable single-side board area in percent. */
+  singleSideDensityPct?: number;
+  /** Assembly side policy used during Macro inference (`single_top` or `double_sided`). */
+  assemblySides?: 'single_top' | 'double_sided';
   metrics?: {
     strategy: string;
     refinerSteps: number;
@@ -232,9 +245,14 @@ export interface MacroFloorplanAdvisorOptions {
   edgeMarginMm?: number;
   /** Attempt Rust `LEGALIZE` pass on module anchors when available (default true). */
   legalizeWithRust?: boolean;
+  /** Assembly side policy: `'single_top'` masks ONNX `pose_logits` argmax to Top (`z < 4`); `'double_sided'` preserves Bottom (`z >= 4`) predictions. */
+  assemblySides?: 'single_top' | 'double_sided';
   /** Custom registry (primarily for unit tests). */
   registry?: NeuralModelRegistry;
 }
+
+/** Alias for `MacroFloorplanAdvisorOptions`. */
+export type MacroAdvisorOptions = MacroFloorplanAdvisorOptions;
 
 export interface BuiltMacroInputs {
   tensors: NeuralInputTensor[];
@@ -268,6 +286,7 @@ export interface BuiltMacroInputs {
     domainIds: Int8Array;
     interModuleCouplings: InterModuleCouplingPair[];
     categories: CompCategory[];
+    compHasThtOrEdgeConn: boolean[];
     boardPolygon?: PointNm[];
     boardHoles?: PointNm[][];
     boardOutlineKind?: BoardOutlineKind;
@@ -360,19 +379,39 @@ function classifyMacroNet(netName: string, degComp: number): number {
   return NET_CLASS_IDX.signal;
 }
 
-function quantizePoseToken(rotationDeg: number, isBottom: boolean): number {
-  const norm = (((Math.round(rotationDeg / 90) * 90) % 360) + 360) % 360;
+/**
+ * Convert EasyEDA Pro native `(rotationDeg, isBottom)` (`A_EDA(rot, 2) = R(rot) * M_y`)
+ * to the 3-CAD / Paper 7 model canonical pose token `z = k + 4*b` (`A_z = R(k*90°) * M_x^b`).
+ * Since `R(rot) * M_y === R(rot + 180°) * M_x`, Bottom layer adds 180° modulo 360°.
+ */
+export function quantizePoseToken(edaRotationDeg: number, isBottom: boolean): number {
+  const canonDeg = isBottom ? edaRotationDeg + 180 : edaRotationDeg;
+  const norm = (((Math.round(canonDeg / 90) * 90) % 360) + 360) % 360;
   const k = Math.round(norm / 90) & 3;
   return (isBottom ? 4 : 0) | k;
 }
 
-function invContinuousPose(dx: number, dy: number, rotDeg: number, isBottom: boolean): [number, number] {
-  const rad = (-rotDeg * Math.PI) / 180;
+/**
+ * Convert a model canonical pose token `z = k + 4*b` (`A_z = R(k*90°) * M_x^b`)
+ * back to EasyEDA Pro native rotation degrees (`A_EDA(rot, 2) = R(rot) * M_y`).
+ */
+export function poseTokenToEdaRotationDeg(poseToken: number): 0 | 90 | 180 | 270 {
+  const isBottom = Boolean(poseToken & 4);
+  const deg = (((poseToken & 3) * 90 + (isBottom ? 180 : 0)) % 360 + 360) % 360;
+  return deg as 0 | 90 | 180 | 270;
+}
+
+/**
+ * Invert EasyEDA Pro native world offset `(dx, dy)` back to library-local `(lx, ly)` at `(layer=1, rot=0)`.
+ * On Bottom (`isBottom = true`): `M_y * R(-edaRotDeg) === M_x * R(-(edaRotDeg + 180°))`.
+ */
+export function invContinuousPose(dx: number, dy: number, edaRotDeg: number, isBottom: boolean): [number, number] {
+  const rad = (-edaRotDeg * Math.PI) / 180;
   const c = Math.cos(rad);
   const s = Math.sin(rad);
-  let rx = dx * c - dy * s;
-  const ry = dx * s + dy * c;
-  if (isBottom) rx = -rx;
+  const rx = dx * c - dy * s;
+  let ry = dx * s + dy * c;
+  if (isBottom) ry = -ry;
   return [rx, ry];
 }
 
@@ -724,6 +763,17 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+function polygonAreaMm2(poly: ReadonlyArray<PointNm>): number {
+  if (poly.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    sum += (a.xNm / 1e6) * (b.yNm / 1e6) - (b.xNm / 1e6) * (a.yNm / 1e6);
+  }
+  return Math.abs(sum) * 0.5;
+}
+
 /**
  * Build the exact 28-tensor ONNX input pack for `BoardFlow-HG v2.1 Compact` from a PCB `Scene`.
  * Returns `null` when the board has fewer than 2 components or 0 active connected pads.
@@ -750,12 +800,15 @@ export function buildMacroInputsFromScene(
   const cy = 0.5 * (boardMm.minYMm + boardMm.maxYMm);
 
   const categories: CompCategory[] = activeParts.map(classifyComponentCategory);
+  const compHasThtOrEdgeConn: boolean[] = activeParts.map(
+    (p) => p.pins.some((pin) => isThroughHolePad(pin) || pin.layer === 3) || isBoardEdgeOverhangPart(p),
+  );
   const localGeoms = activeParts.map(computeLocalGeometry);
   const compSizesMm: Array<{ w: number; h: number }> = localGeoms.map((g) => ({ w: g.wMm, h: g.hMm }));
   const compOriginalPosMm = activeParts.map((p) => {
     const isBottom = p.layer === 2;
     const poseToken = quantizePoseToken(p.rotation, isBottom);
-    const rotationDeg = (((poseToken & 3) * 90) as 0 | 90 | 180 | 270);
+    const rotationDeg = poseTokenToEdaRotationDeg(poseToken);
     return {
       xMm: round3(p.xNm / 1e6),
       yMm: round3(p.yNm / 1e6),
@@ -1756,6 +1809,7 @@ export function buildMacroInputsFromScene(
       domainIds,
       interModuleCouplings,
       categories,
+      compHasThtOrEdgeConn,
       ...(scene.boardPolygon ? { boardPolygon: scene.boardPolygon } : {}),
       ...(scene.boardHoles ? { boardHoles: scene.boardHoles } : {}),
       ...(scene.boardOutlineKind ? { boardOutlineKind: scene.boardOutlineKind } : {}),
@@ -2269,10 +2323,13 @@ export async function runMacroFloorplanAdvisorDetailed(
     domainIds,
     interModuleCouplings,
     categories,
+    compHasThtOrEdgeConn,
     boardPolygon,
     boardHoles,
   } = built.meta;
 
+  const singleTopOnly = opts.assemblySides === 'single_top';
+  const effectiveAssemblySides: 'single_top' | 'double_sided' = singleTopOnly ? 'single_top' : 'double_sided';
   const margin = Math.max(0.0, opts.edgeMarginMm ?? 0.8);
   const minGap = Math.max(0.0, opts.minModuleGapMm ?? 0.8);
   const availW = Math.max(0.1, boardMm.maxXMm - boardMm.minXMm - 2 * margin);
@@ -2388,9 +2445,10 @@ export async function runMacroFloorplanAdvisorDetailed(
       } else {
         qInit[i * 2] = validOut.qData[i * 2];
         qInit[i * 2 + 1] = validOut.qData[i * 2 + 1];
+        const maxZ = singleTopOnly ? 4 : 8;
         let bestZ = 0;
         let bestLogit = -Infinity;
-        for (let z = 0; z < 8; z++) {
+        for (let z = 0; z < maxZ; z++) {
           const lg = validOut.poseData[i * 8 + z];
           if (lg > bestLogit) {
             bestLogit = lg;
@@ -2465,7 +2523,7 @@ export async function runMacroFloorplanAdvisorDetailed(
         qx: round3((xMm - cxMm) / diagMm),
         qy: round3((yMm - cyMm) / diagMm),
         poseToken: z,
-        rotationDeg: (((z & 3) * 90) as 0 | 90 | 180 | 270),
+        rotationDeg: poseTokenToEdaRotationDeg(z),
         isBottom: Boolean(z & 4),
         haloMm: halosMm[i],
         locked: explicitLockedFlags[i],
@@ -2488,6 +2546,10 @@ export async function runMacroFloorplanAdvisorDetailed(
       weightedSumY: number;
       weightTotal: number;
       sumArea: number;
+      topArea: number;
+      bottomArea: number;
+      bottomCandidateRefs: string[];
+      hasThtOrEdgeConn: boolean;
       sumHaloArea: number;
       maxW: number;
       maxH: number;
@@ -2495,6 +2557,7 @@ export async function runMacroFloorplanAdvisorDetailed(
     }
   >();
 
+  let totalCompArea = 0;
   for (let i = 0; i < V; i++) {
     const pred = componentPredictions[i];
     const sz = orientedSizesMm[i];
@@ -2503,7 +2566,9 @@ export async function runMacroFloorplanAdvisorDetailed(
     const hy = Math.min(2.0, 0.35 * (halo[2] + halo[3]));
     const partArea = sz.w * sz.h;
     const haloPartArea = (sz.w + hx) * (sz.h + hy);
+    totalCompArea += partArea;
     const cat = categories[i];
+    const isThtOrEdge = Boolean(compHasThtOrEdgeConn[i]) || (cat === 'CONN' && Boolean(edgePrefsByComp[i]));
     // Weight anchor ICs & connectors higher so tiny passives don't dominate module centroid
     const posWeight =
       cat === 'IC' || cat === 'CONN'
@@ -2516,6 +2581,10 @@ export async function runMacroFloorplanAdvisorDetailed(
       weightedSumY: 0,
       weightTotal: 0,
       sumArea: 0,
+      topArea: 0,
+      bottomArea: 0,
+      bottomCandidateRefs: [],
+      hasThtOrEdgeConn: false,
       sumHaloArea: 0,
       maxW: 0,
       maxH: 0,
@@ -2526,6 +2595,15 @@ export async function runMacroFloorplanAdvisorDetailed(
     entry.weightedSumY += pred.yMm * posWeight;
     entry.weightTotal += posWeight;
     entry.sumArea += partArea;
+    if (pred.isBottom) {
+      entry.bottomArea += partArea;
+      entry.bottomCandidateRefs.push(pred.ref);
+    } else {
+      entry.topArea += partArea;
+    }
+    if (isThtOrEdge) {
+      entry.hasThtOrEdgeConn = true;
+    }
     entry.sumHaloArea += haloPartArea;
     entry.maxW = Math.max(entry.maxW, sz.w);
     entry.maxH = Math.max(entry.maxH, sz.h);
@@ -2566,10 +2644,33 @@ export async function runMacroFloorplanAdvisorDetailed(
   }
 
   const rawDrafts: MacroModuleDraftBox[] = [];
+  const sideMetaByMod = new Map<
+    string,
+    Pick<MacroModuleDraftBox, 'recommendedSide' | 'bottomCandidateRefs' | 'topAreaMm2' | 'bottomAreaMm2'>
+  >();
   const partitionSpecs: PartitionModuleSpec[] = [];
   const partitionSpecByMod = new Map<string, PartitionModuleSpec>();
 
   for (const [modId, info] of byMod.entries()) {
+    const bottomRatio = info.preds.length > 0 ? info.bottomCandidateRefs.length / info.preds.length : 0;
+    const hasLockedTop = info.preds.some((p) => p.locked && !p.isBottom);
+    const recommendedSide: 'top' | 'bottom' | 'mixed' = singleTopOnly
+      ? 'top'
+      : info.bottomCandidateRefs.length === 0
+        ? 'top'
+        : bottomRatio >= 0.7 && !info.hasThtOrEdgeConn && !hasLockedTop
+          ? 'bottom'
+          : 'mixed';
+    const sideMeta: Pick<
+      MacroModuleDraftBox,
+      'recommendedSide' | 'bottomCandidateRefs' | 'topAreaMm2' | 'bottomAreaMm2'
+    > = {
+      recommendedSide,
+      bottomCandidateRefs: info.bottomCandidateRefs.slice(),
+      topAreaMm2: round3(info.topArea),
+      bottomAreaMm2: round3(info.bottomArea),
+    };
+    sideMetaByMod.set(modId, sideMeta);
     const mcx = info.weightedSumX / Math.max(1e-6, info.weightTotal);
     const mcy = info.weightedSumY / Math.max(1e-6, info.weightTotal);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -2632,6 +2733,7 @@ export async function runMacroFloorplanAdvisorDetailed(
       },
       estimatedAreaMm2: round3(info.sumArea),
       allocatedAreaMm2: round3(boxW * boxH),
+      ...sideMeta,
     });
   }
 
@@ -2835,6 +2937,19 @@ export async function runMacroFloorplanAdvisorDetailed(
     boardHoles,
   );
 
+  const enrichedModules: MacroModuleDraftBox[] = modules.map((m) => {
+    const sideMeta = sideMetaByMod.get(m.moduleId);
+    return sideMeta ? { ...m, ...sideMeta } : m;
+  });
+
+  const rawRectAvailArea = Math.max(0.01, availW * availH);
+  const holesAreaMm2 = (boardHoles ?? []).reduce((s, h) => s + polygonAreaMm2(h), 0);
+  const availBoardArea =
+    boardPolygon && boardPolygon.length >= 3 && built.meta.boardOutlineKind !== 'rect'
+      ? Math.max(0.01, Math.min(rawRectAvailArea, polygonAreaMm2(boardPolygon) - holesAreaMm2))
+      : Math.max(0.01, rawRectAvailArea - holesAreaMm2);
+  const singleSideDensityPct = round3((totalCompArea / availBoardArea) * 100);
+
   return {
     ok: true,
     status: 'ok',
@@ -2845,8 +2960,10 @@ export async function runMacroFloorplanAdvisorDetailed(
       usedSchematicPriors: hasSch,
       boardMm,
       componentPredictions,
-      modules,
+      modules: enrichedModules,
       legalizedByRust,
+      singleSideDensityPct,
+      assemblySides: effectiveAssemblySides,
       metrics: {
         strategy: winningStrategy,
         refinerSteps: refinerStepsRun,

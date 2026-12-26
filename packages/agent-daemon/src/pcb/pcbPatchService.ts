@@ -29,13 +29,17 @@ import {
   type PcbPatchValidationResult,
   type PcbTrackAddOp,
   type PcbViaAddOp,
+  type PcbViaModifyOp,
 } from './pcbPatch.js';
 import { requireState, type Scene } from './scene.js';
 
 export interface PcbPatchCli {
   callCliCommand(path: string, input?: Record<string, unknown>, timeout?: number): Promise<unknown>;
 }
-export type PcbPatchLock = <T>(fn: () => Promise<T>) => Promise<T>;
+export type PcbPatchLock = <T>(
+  fn: () => Promise<T>,
+  opts?: { operation?: string; acquireTimeoutMs?: number },
+) => Promise<T>;
 
 export interface PcbPatchServiceOptions {
   /** Authoritative project-bound constraints resolver (cannot be bypassed by caller `cwd`). */
@@ -46,7 +50,7 @@ export interface PcbPatchServiceOptions {
 
 const scriptsBase = new URL('./', import.meta.url);
 const MAX_UNDO_HISTORY = 30;
-const SAFE_EXPORT_FILENAME_RE = /^[a-zA-Z0-9_.-]{1,120}$/;
+const SAFE_EXPORT_FILENAME_RE = /^[^\x00-\x1f/\\<>:"|?*]{1,160}$/;
 const SAFE_DOC_SEARCH_RE = /^[A-Za-z0-9][A-Za-z0-9_.\s-]{1,79}$/;
 const SAFE_DOC_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_.]{0,79}$/;
 const MAX_CLI_SCRIPT_BYTES = 32 * 1024;
@@ -172,12 +176,14 @@ export function auditCliScriptSource(
     if (re.test(stripped)) return { ok: false, error: `CLI 脚本安全拦截：${reason}` };
   }
   if (opts.readOnly) {
-    if (
-      /(?:\?\.|\.)\s*(create|modify|delete|remove|set|setState_\w*|done|update|import|save|clear|move|rotate|paste|add|rebuild\w*|autoRouting|startAutoRouting)\s*\(/i.test(
-        stripped,
-      )
-    ) {
-      return { ok: false, error: '只读 CLI 脚本禁止调用写入/修改类 API' };
+    const writeMatch = stripped.match(
+      /\beda\s*(?:\?\.|\.)\s*[A-Za-z0-9_]+\s*(?:\?\.|\.)\s*(create|modify|delete|remove|set|setState_\w*|done|update|import\w*|save\w*|clear|move\w*|rotate\w*|paste|add\w*|rebuild\w*|autoRouting|startAutoRouting)\s*\(/i,
+    );
+    if (writeMatch) {
+      return {
+        ok: false,
+        error: `只读 CLI 脚本禁止调用写入/修改类 API（命中：${writeMatch[0].trim()}）`,
+      };
     }
   }
   // Full EasyEDA CLI is open (no EasyEDA API capability restrictions on components/tracks/vias/pours/
@@ -374,9 +380,19 @@ function resolveSafeExportDir(baseWorkspaceDir: string, requestedOutputDir?: str
     fs.mkdirSync(rootExports, { recursive: true });
     return rootExports;
   }
-  const candidate = path.isAbsolute(requestedOutputDir.trim())
-    ? path.resolve(requestedOutputDir.trim())
-    : path.resolve(rootExports, requestedOutputDir.trim());
+  const rawReq = requestedOutputDir.trim();
+  const normRel = rawReq.replace(/\\/g, '/').replace(/^\.\//, '');
+  let candidate: string;
+  if (path.isAbsolute(rawReq)) {
+    candidate = path.resolve(rawReq);
+  } else if (
+    normRel === '.eda-agent/pcb-exports' ||
+    normRel.startsWith('.eda-agent/pcb-exports/')
+  ) {
+    candidate = path.resolve(baseWorkspaceDir, rawReq);
+  } else {
+    candidate = path.resolve(rootExports, rawReq);
+  }
   const rel = path.relative(rootExports, candidate);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error('安全拦截：export output_dir 必须位于当前工程 .eda-agent/pcb-exports 目录内');
@@ -437,7 +453,10 @@ export function createPcbPatchService(
     preferredSession?: string,
     opts?: { allowMissingOutline?: boolean },
   ) {
-    return lock(() => captureLiveSceneUnlocked(preferredSession, opts));
+    return lock(() => captureLiveSceneUnlocked(preferredSession, opts), {
+      operation: 'pcb_capture',
+      acquireTimeoutMs: 15_000,
+    });
   }
 
   /**
@@ -532,7 +551,9 @@ export function createPcbPatchService(
 
       const script = await readFile(new URL('applyPatch.iife.js', scriptsBase), 'utf8');
       const code = script + '\nreturn await piLayout.applyPatch(eda, __CLI__.args);';
-      const applyTimeoutMs = Math.min(180_000, Math.max(40_000, 40_000 + validation.summary.totalOps * 25));
+      // Primitive writes are awaited serially in a single undoable command group.
+      // Budget capture separately in the HTTP caller; 813 ops exceeded 60 s on v4.1.
+      const applyTimeoutMs = Math.min(240_000, 45_000 + validation.summary.totalOps * 150);
       const canvasResult = (await cli.callCliCommand(
         'invoke',
         {
@@ -550,6 +571,7 @@ export function createPcbPatchService(
         },
         applyTimeoutMs,
       )) as Record<string, unknown>;
+      requireState(canvasResult?.ok === true, 'PcbPatch 提交回执异常，请先核对现场，禁止重复落盘');
 
       const wsKey = normalizeWsKey(args.workspaceDir ?? svcOpts.defaultWorkspaceDir);
       let checkpointId: string | undefined;
@@ -572,6 +594,9 @@ export function createPcbPatchService(
         const deletedViaSnapshots = Array.isArray(canvasResult?.deletedViaSnapshots)
           ? (canvasResult.deletedViaSnapshots as PcbViaAddOp[])
           : [];
+        const previousVias = Array.isArray(canvasResult?.previousVias)
+          ? (canvasResult.previousVias as PcbViaModifyOp[])
+          : [];
         const previousDesignators = Array.isArray(canvasResult?.previousDesignators)
           ? (canvasResult.previousDesignators as PcbDesignatorMoveOp[])
           : [];
@@ -580,6 +605,7 @@ export function createPcbPatchService(
           ...validation.inversePatch,
           ...(createdTrackIds.length ? { deleteTrackIds: createdTrackIds } : {}),
           ...(createdViaIds.length ? { deleteViaIds: createdViaIds } : {}),
+          ...(previousVias.length ? { modifyVias: previousVias } : {}),
           ...(createdPourIds.length ? { deletePourIds: createdPourIds } : {}),
           ...(createdFillIds.length ? { deleteFillIds: createdFillIds } : {}),
           ...(deletedTrackSnapshots.length ? { addTracks: deletedTrackSnapshots } : {}),
@@ -617,7 +643,7 @@ export function createPcbPatchService(
         },
         canvasResult,
       };
-    });
+    }, { operation: 'pcb_patch_apply', acquireTimeoutMs: 25_000 });
   }
 
   /**
@@ -696,8 +722,8 @@ export function createPcbPatchService(
       if (opPayload.fileName !== undefined) {
         const fn = opPayload.fileName.trim();
         requireState(
-          SAFE_EXPORT_FILENAME_RE.test(fn) && !fn.includes('..'),
-          `安全拦截：非法导出文件名 "${fn}"（禁止路径分隔符与 ..）`,
+          fn.length > 0 && fn !== '.' && fn !== '..' && !fn.includes('..') && SAFE_EXPORT_FILENAME_RE.test(fn),
+          `安全拦截：非法导出文件名：禁止路径分隔符、.. 及 <>:"|?* 字符（"${fn}"）`,
         );
         opPayload.fileName = fn;
       }
@@ -731,6 +757,38 @@ export function createPcbPatchService(
         return retried;
       }
     })) as Record<string, unknown>;
+    if (
+      opPayload.action === 'export' &&
+      result &&
+      result.needsHostSave === true &&
+      typeof result.fileBase64 === 'string' &&
+      opPayload.outputDir
+    ) {
+      const rawName =
+        (typeof opPayload.fileName === 'string' && opPayload.fileName.trim()) ||
+        (typeof result.fileName === 'string' && result.fileName.trim()) ||
+        `${opPayload.exportKind ?? 'export'}.bin`;
+      const safeFileName = path.basename(rawName).replace(/[\x00-\x1f/\\<>:"|?*]/g, '_');
+      requireState(
+        safeFileName.length > 0 &&
+          safeFileName !== '.' &&
+          safeFileName !== '..' &&
+          !safeFileName.includes('..') &&
+          SAFE_EXPORT_FILENAME_RE.test(safeFileName),
+        `非法导出文件名：禁止路径分隔符、.. 及 <>:"|?* 字符（"${rawName}"）`,
+      );
+      const fullPath = path.join(opPayload.outputDir, safeFileName);
+      const relCheck = path.relative(opPayload.outputDir, fullPath);
+      requireState(!relCheck.startsWith('..') && !path.isAbsolute(relCheck), '安全拦截：导出目标路径越界');
+      fs.mkdirSync(opPayload.outputDir, { recursive: true });
+      const buf = Buffer.from(result.fileBase64, 'base64');
+      fs.writeFileSync(fullPath, buf);
+      result.savedPath = fullPath;
+      result.savedBy = 'host_fs';
+      if (typeof result.size !== 'number') result.size = buf.length;
+      delete result.fileBase64;
+      delete result.needsHostSave;
+    }
     return {
       session: picked.id,
       title: picked.title,
@@ -905,7 +963,29 @@ return await (async (__rawEda, __userArgs) => {
           if (__groupId && ((nsName === 'pcb_Document' && method === 'save') || (nsName === 'dmt_EditorControl' && method === 'closeDocument'))) {
             await __commitActiveGroup();
           }
-          const out = await orig.apply(target, callArgs);
+          let out;
+          try {
+            out = await orig.apply(target, callArgs);
+          } catch (callErr) {
+            const callMsg = callErr instanceof Error ? callErr.message : String(callErr ?? '');
+            const isNullMap =
+              nsName.startsWith('pcb_Primitive') &&
+              (method === 'getAll' || method === 'getAllPrimitiveId') &&
+              /Cannot read properties of null.*map|reading 'map'/i.test(callMsg);
+            if (!isNullMap) throw callErr;
+            await new Promise((r) => setTimeout(r, 250));
+            if (__rawEda && __rawEda.dmt_SelectControl && typeof __rawEda.dmt_SelectControl.getCurrentDocumentInfo === 'function') {
+              await __rawEda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => {});
+            }
+            try {
+              out = await orig.apply(target, callArgs);
+            } catch (retryErr) {
+              const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr ?? '');
+              throw new Error(
+                'EasyEDA Pro 图元缓存暂未就绪（' + nsName + '.' + method + ' 自动重试 1 次仍抛出 null.map；常见于刚铺铜/切换标签页瞬间，请稍后重试或改用 eda.pcb_Primitive.findPrimitives）：' + retryMsg,
+              );
+            }
+          }
           return __wrapPrimitive(nsName, out);
         };
       },
@@ -948,17 +1028,22 @@ return await (async (__rawEda, __userArgs) => {
   }
 })(eda, (__CLI__ && __CLI__.args) || {});
 `;
-    const result = (await lock(() =>
-      cli.callCliCommand(
-        'invoke',
-        {
-          session: picked.id,
-          code: wrappedCode,
-          args: args.params ?? {},
-          timeout: timeoutMs,
-        },
-        timeoutMs,
-      ),
+    const result = (await lock(
+      () =>
+        cli.callCliCommand(
+          'invoke',
+          {
+            session: picked.id,
+            code: wrappedCode,
+            args: args.params ?? {},
+            timeout: timeoutMs,
+          },
+          timeoutMs,
+        ),
+      {
+        operation: isReadOnly ? 'cli_script_readonly' : 'cli_script_write',
+        acquireTimeoutMs: isReadOnly ? 12_000 : 20_000,
+      },
     )) as Record<string, unknown>;
     return {
       ok: true,

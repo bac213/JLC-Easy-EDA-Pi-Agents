@@ -50,6 +50,7 @@ import { canTurn, canTurnCap, moveBox, movePoint, pose, type Turn } from './pose
 import { buildRelaxedProposal, type RelaxedPlanBuildResult, type RelaxedTopologySeed } from './relaxedPlan.js';
 import {
   legalizePcbLayoutWithRustWorker,
+  DEFAULT_VIA_SPEC_NM,
   route3DWithRustWorker,
   type Route3DConnectionInput,
   type Route3DObstacleInput,
@@ -1376,6 +1377,8 @@ export async function sampleMicroFlowCtmc(
     unmaskSteps?: number;
     seed?: number;
     sameLayerQuota?: number;
+    /** Optional per-part mask controlling whether movable part `i` may sample opposite-layer poses `4..7` when `ki >= sameLayerQuota`. */
+    partAllowOppositeLayer?: ReadonlyArray<boolean>;
     /** Late-stage DoMinO damped projection weight (paper7 §4.2, default 0; turbo uses 0.25) */
     dampedAlpha?: number;
     /** Optional lightweight legalizer projection callback `(ki, y5U) => yLeg` used at steps `unmaskSteps` & `steps - 2`. */
@@ -1422,9 +1425,12 @@ export async function sampleMicroFlowCtmc(
 
   // Discrete pose tokens start masked (8)
   const zCur: Int32Array[] = Array.from({ length: k }, () => new Int32Array(nMov).fill(MICRO_MASK_POSE_TOKEN));
-  // Legal pose mask per (ki, i): first `sameLayerQuota` trajectories restrict to same-layer {0..3}
-  const legalMask = (ki: number): boolean[] => {
-    const allowOpp = ki >= sameLayerQuota;
+  // Legal pose mask per (ki, i): first `sameLayerQuota` trajectories restrict to same-layer {0..3};
+  // when `partAllowOppositeLayer` is provided, ineligible parts stay same-layer even for `ki >= sameLayerQuota`.
+  const legalMask = (ki: number, partIdx: number): boolean[] => {
+    const allowOpp =
+      ki >= sameLayerQuota &&
+      (opts.partAllowOppositeLayer ? Boolean(opts.partAllowOppositeLayer[partIdx]) : true);
     return [true, true, true, true, allowOpp, allowOpp, allowOpp, allowOpp];
   };
 
@@ -1465,10 +1471,10 @@ export async function sampleMicroFlowCtmc(
       const forceAll = sNext >= 1.0 - 1e-9;
       const pReveal = forceAll ? 1.0 : (sNext - sK) / Math.max(1e-6, 1.0 - sK);
       for (let ki = 0; ki < k; ki++) {
-        const lm = legalMask(ki);
         for (let i = 0; i < nMov; i++) {
           if (zCur[ki][i] !== MICRO_MASK_POSE_TOKEN) continue;
           if (!forceAll && rng.next() >= pReveal) continue;
+          const lm = legalMask(ki, i);
           const lOff = (ki * nTot + (1 + i)) * 8;
           const rowLogits = Array.from(poseLogits.subarray(lOff, lOff + 8));
           if (ki === 0) {
@@ -1584,6 +1590,7 @@ function chooseTurnForDirection(
   desiredWorldSin: number,
   desiredWorldCxNm: number,
   desiredWorldCyNm: number,
+  flipped = false,
 ): Turn | undefined {
   if (!meta.rotatable) return undefined;
   const body = meta.body;
@@ -1604,7 +1611,7 @@ function chooseTurnForDirection(
   let bestTurn: Turn | undefined = undefined;
   let bestScore = -Infinity;
   for (const t of allowedTurns) {
-    const pMoved = movePoint(pin, body, { dxNm: 0, dyNm: 0, ...(t ? { turn: t } : {}) });
+    const pMoved = movePoint(pin, body, { dxNm: 0, dyNm: 0, ...(t ? { turn: t } : {}) }, flipped);
     const px = pMoved.xNm - body.xNm;
     const py = pMoved.yNm - body.yNm;
     const pn = Math.hypot(px, py) || 1;
@@ -1778,6 +1785,39 @@ export function isAutoBottomFlipEligible(body: Body): boolean {
   return Math.max(wMm, hMm) <= 4.5 && Math.min(wMm, hMm) <= 3.5;
 }
 
+type BottomFlipPolicyMode = 'off' | 'decoupling_only' | 'all_passives';
+
+const HIGH_PIN_IC_ANCHOR_REF_RE = /^(U|IC|MCU|DSP|FPGA|SOC)/i;
+
+function isPartDirectlyConnectedToAnchor(body: Body, anchor: Body): boolean {
+  const anchorNonGndNets = new Set<string>();
+  for (const ap of anchor.pins) {
+    if (ap.net && !classifyGnnNet(ap.net).isGnd) {
+      anchorNonGndNets.add(ap.net);
+    }
+  }
+  if (anchorNonGndNets.size === 0) return false;
+  for (const p of body.pins) {
+    if (p.net && anchorNonGndNets.has(p.net)) return true;
+  }
+  return false;
+}
+
+function isMovPartBottomFlipEligible(
+  meta: MicroMovablePartMeta,
+  anchor: Body,
+  mode: BottomFlipPolicyMode,
+): boolean {
+  if (mode === 'off') return false;
+  if (!isAutoBottomFlipEligible(meta.body)) return false;
+  if (mode === 'all_passives') return true;
+  // Auto double-sided mode (`opts.allowBottomFlip === undefined`):
+  // restrict automatic backside stacking strictly to small SMD decoupling capacitors directly connected to the anchor IC.
+  const isCap = meta.isCap || /^C\d/i.test(meta.body.ref);
+  if (!isCap) return false;
+  return isPartDirectlyConnectedToAnchor(meta.body, anchor);
+}
+
 function bodyLayerMask(b: Body, overrideLayer?: 1 | 2): number {
   if (b.pins.some((p) => p.layer === 12 || p.layer === 3)) return 3;
   const ly = overrideLayer ?? (b.layer === 2 ? 2 : 1);
@@ -1791,6 +1831,7 @@ function projectMotionsFallbackTs(
   initialMotions: Placement[],
   workOrder?: ModuleWorkOrder | null,
   allowBottomFlip = false,
+  partAllowFlip?: ReadonlyArray<boolean>,
 ): Placement[] {
   const usable = computeStrictUsableBounds(scene, workOrder);
   if (!usable) return [];
@@ -1824,7 +1865,9 @@ function projectMotionsFallbackTs(
     const meta = sample.movParts[idx];
     const body = meta.body;
     const env0 = placementBox(scene, body);
-    const canFlip = allowBottomFlip && isAutoBottomFlipEligible(body);
+    const canFlip =
+      allowBottomFlip &&
+      (partAllowFlip ? Boolean(partAllowFlip[idx]) : isAutoBottomFlipEligible(body));
     const primaryLayer: 1 | 2 = m.layer ?? (body.layer === 2 ? 2 : 1);
     const layersToTry: Array<1 | 2> = canFlip
       ? primaryLayer === 2
@@ -1910,6 +1953,7 @@ async function legalizeMicroCandidate(
   y5Raw: Float32Array,
   workOrder?: ModuleWorkOrder | null,
   allowBottomFlip = false,
+  partAllowFlip?: ReadonlyArray<boolean>,
 ): Promise<{ plan: Proposal; yLeg: Float32Array; engine: 'rust-pcb-legalize' | 'ts-legalize' } | null> {
   const nP = sample.nMov;
   const decodedLocal: Array<{ cxMm: number; cyMm: number; c: number; s: number; sameLayerSign: number }> = [];
@@ -1939,14 +1983,16 @@ async function legalizeMicroCandidate(
   for (let i = 0; i < nP; i++) {
     const meta = sample.movParts[i];
     const d = decodedLocal[i];
-    const canFlip = allowBottomFlip && isAutoBottomFlipEligible(meta.body);
+    const canFlip =
+      allowBottomFlip &&
+      (partAllowFlip ? Boolean(partAllowFlip[i]) : isAutoBottomFlipEligible(meta.body));
     const wantBottom = canFlip ? (anchorIsBottom ? d.sameLayerSign >= 0 : d.sameLayerSign < 0) : meta.body.layer === 2;
     const targetLayer: 1 | 2 = wantBottom ? 2 : 1;
     const flipped = targetLayer !== meta.body.layer;
     const worldPt = icLocalMmToWorldNm(d.cxMm, d.cyMm, sample.anchorCxNm, sample.anchorCyNm, sample.anchorRotDeg);
     const [wCos, wSin] = rotateVec2(d.c, d.s, sample.anchorRotDeg);
-    const turn = chooseTurnForDirection(meta, wCos, wSin, worldPt.xNm, worldPt.yNm);
-    // Align rotated (and optionally X-mirrored) bounding-box center to `worldPt`
+    const turn = chooseTurnForDirection(meta, wCos, wSin, worldPt.xNm, worldPt.yNm, flipped);
+    // Align rotated (and optionally Y-mirrored M_y) bounding-box center to `worldPt`
     const rotBounds0 = moveBox(meta.body.bounds, meta.body, { dxNm: 0, dyNm: 0, ...(turn ? { turn } : {}) }, flipped);
     const refXNm = Math.round((rotBounds0.minXNm + rotBounds0.maxXNm) / 2);
     const refYNm = Math.round((rotBounds0.minYNm + rotBounds0.maxYNm) / 2);
@@ -1992,25 +2038,46 @@ async function legalizeMicroCandidate(
     })),
   ];
 
+  // Bridge EasyEDA native `M_y` offsets <-> Rust `pcb_legalize` Paper-7 `M_x` protocol:
+  // For parts already on Bottom (`origIsBottom`), pre-mirror X so Rust's `M_x` cancels on
+  // same-layer moves; whenever a part flips across sides (`flipped`), EasyEDA `turn` and
+  // Rust `k` differ by exact ±180° (`(k + 2) & 3`) since `R(k*90°)*M_x === R((k+2)*90°)*M_y`.
   const rustParts: RustLegalizePartInput[] = sample.movParts.map((meta, i) => {
     const m = proposedMotions[i];
+    const origIsBottom = meta.body.layer === 2;
     const env = placementBox(scene, meta.body);
-    const localCourtyard = {
+    const rawCourtyard = {
       minXNm: env.minXNm - meta.body.xNm,
       minYNm: env.minYNm - meta.body.yNm,
       maxXNm: env.maxXNm - meta.body.xNm,
       maxYNm: env.maxYNm - meta.body.yNm,
     };
-    const canFlip = allowBottomFlip && isAutoBottomFlipEligible(meta.body);
-    const wantBottom = m.layer === 2 || (m.layer === undefined && meta.body.layer === 2);
-    const basePose = turnToPoseToken(m.turn) | (canFlip && wantBottom ? 4 : 0);
+    const localCourtyard = origIsBottom
+      ? {
+          minXNm: -rawCourtyard.maxXNm,
+          minYNm: rawCourtyard.minYNm,
+          maxXNm: -rawCourtyard.minXNm,
+          maxYNm: rawCourtyard.maxYNm,
+        }
+      : rawCourtyard;
+    const canFlip =
+      allowBottomFlip &&
+      (partAllowFlip ? Boolean(partAllowFlip[i]) : isAutoBottomFlipEligible(meta.body));
+    const wantBottom = m.layer === 2 || (m.layer === undefined && origIsBottom);
+    const targetBottom = canFlip ? wantBottom : origIsBottom;
+    const flipped = targetBottom !== origIsBottom;
+    const turnK = turnToPoseToken(m.turn);
+    const rustK = flipped ? (turnK + 2) & 3 : turnK;
+    const basePose = rustK | (targetBottom ? 4 : 0);
     const legalPoseMask = canFlip
       ? meta.rotatable
         ? 0b1111_1111
-        : 0b0001_0001
+        : (1 << (origIsBottom ? 4 : 0)) | (1 << (origIsBottom ? 2 : 6))
       : meta.rotatable
-        ? 0b0000_1111
-        : 0b0000_0001;
+        ? origIsBottom
+          ? 0b1111_0000
+          : 0b0000_1111
+        : 1 << (origIsBottom ? 4 : 0);
     return {
       id: meta.body.id,
       proposedOrigin: { xNm: meta.body.xNm + m.dxNm, yNm: meta.body.yNm + m.dyNm },
@@ -2019,13 +2086,16 @@ async function legalizeMicroCandidate(
       locked: false,
       isThroughHole: meta.body.pins.some((p) => p.layer === 12 || p.layer === 3),
       localCourtyard,
-      pads: meta.body.pins.map((p) => ({
-        padId: p.number,
-        net: p.net,
-        offsetXNm: p.xNm - meta.body.xNm,
-        offsetYNm: p.yNm - meta.body.yNm,
-        isThroughHole: p.layer === 12 || p.layer === 3,
-      })),
+      pads: meta.body.pins.map((p) => {
+        const dx = p.xNm - meta.body.xNm;
+        return {
+          padId: p.number,
+          net: p.net,
+          offsetXNm: origIsBottom ? -dx : dx,
+          offsetYNm: p.yNm - meta.body.yNm,
+          isThroughHole: p.layer === 12 || p.layer === 3,
+        };
+      }),
       allowBottomFlip: canFlip,
       targetPadId: meta.pin.number,
       targetAnchorPt: { xNm: meta.target.xNm, yNm: meta.target.yNm },
@@ -2148,21 +2218,28 @@ async function legalizeMicroCandidate(
     }
     const byId = new Map(rustRes.placements.map((p) => [p.id, p]));
     const rustMotions: Placement[] = [];
-    for (const meta of sample.movParts) {
+    for (let i = 0; i < sample.movParts.length; i++) {
+      const meta = sample.movParts[i];
       const lp = byId.get(meta.body.id);
       if (!lp) continue;
       // Snap delta to exact GRID multiple relative to original body origin for `placementPolicy`
       const dxNm = snapToGridNm(lp.origin.xNm, meta.body.xNm, GRID) - meta.body.xNm;
       const dyNm = snapToGridNm(lp.origin.yNm, meta.body.yNm, GRID) - meta.body.yNm;
-      const turn = meta.rotatable ? poseTokenToTurn(lp.pose) : undefined;
       const lpIsBottom = (lp.pose & 4) !== 0;
-      const targetLayer: 1 | 2 = allowBottomFlip && isAutoBottomFlipEligible(meta.body) ? (lpIsBottom ? 2 : 1) : (meta.body.layer === 2 ? 2 : 1);
+      const canFlip =
+        allowBottomFlip &&
+        (partAllowFlip ? Boolean(partAllowFlip[i]) : isAutoBottomFlipEligible(meta.body));
+      const targetLayer: 1 | 2 = canFlip ? (lpIsBottom ? 2 : 1) : (meta.body.layer === 2 ? 2 : 1);
+      const flipped = targetLayer !== meta.body.layer;
+      const rustK = lp.pose & 3;
+      const edaTurnK = flipped ? (rustK + 2) & 3 : rustK;
+      const turn = meta.rotatable ? poseTokenToTurn(edaTurnK) : undefined;
       rustMotions.push({
         id: meta.body.id,
         dxNm,
         dyNm,
         ...(turn ? { turn } : {}),
-        ...(targetLayer !== meta.body.layer ? { layer: targetLayer } : {}),
+        ...(flipped ? { layer: targetLayer } : {}),
       });
     }
     return verifyMotions(rustMotions);
@@ -2179,7 +2256,7 @@ async function legalizeMicroCandidate(
 
   // Fallback TS zero-collision projector (when Rust CLI missing or per-part grid origins differ)
   if (!verifiedPlan) {
-    const tsMotions = projectMotionsFallbackTs(scene, sample, proposedMotions, workOrder, allowBottomFlip);
+    const tsMotions = projectMotionsFallbackTs(scene, sample, proposedMotions, workOrder, allowBottomFlip, partAllowFlip);
     if (tsMotions.length >= Math.max(1, Math.floor(nP * 0.8))) {
       verifiedPlan = verifyMotions(tsMotions);
       if (verifiedPlan) {
@@ -2807,6 +2884,8 @@ export async function evaluateProposalWithRustRoute3D(
           priority: isPower ? 12 : 15,
           widthNm: rule.widthNm,
           clearanceNm: rule.clearanceNm,
+          viaHoleNm: rule.viaHoleNm,
+          viaDiameterNm: rule.viaDiameterNm,
         });
       }
     }
@@ -2830,6 +2909,8 @@ export async function evaluateProposalWithRustRoute3D(
           priority: t.isCap ? 20 : 10,
           widthNm: rule.widthNm,
           clearanceNm: rule.clearanceNm,
+          viaHoleNm: rule.viaHoleNm,
+          viaDiameterNm: rule.viaDiameterNm,
         });
         prevPad = t.partPin;
       }
@@ -2849,12 +2930,13 @@ export async function evaluateProposalWithRustRoute3D(
     };
   }
 
+  const defaultBoardVia = resolveConnRule('');
   const rustRes = await route3DWithRustWorker({
     gridNm: GRID,
     trackWidthNm,
     clearanceNm,
-    viaHoleNm: 250_000,
-    viaDiameterNm: 450_000,
+    viaHoleNm: defaultBoardVia.viaHoleNm,
+    viaDiameterNm: defaultBoardVia.viaDiameterNm,
     allowVias: signalLayers.length > 1,
     layers: signalLayers,
     window,
@@ -3080,19 +3162,37 @@ export async function buildMicroHybridProposal(
   };
 
   // Step 1: Batched K=12 sampling with unified `Micro v4.0` + late-stage damped projection (`0.25`)
-  // When double-sided assembly is enabled (`allowBottomFlip` or `constraints.assembly_sides === 'double_sided'`),
-  // reserve half the batch for same-side and release the other half to sample true dual-side poses (`pose 4..7`),
-  // letting Micro-Judge + Rust ROUTE3D showdown pick whichever actually routes cleaner!
-  const allowBottomFlip =
-    opts.allowBottomFlip === true ||
-    (opts.allowBottomFlip !== false && opts.constraints?.assembly_sides === 'double_sided');
+  // Double-sided bottom-flip policy:
+  // - `opts.allowBottomFlip === false`: strictly disabled.
+  // - `opts.allowBottomFlip === true`: explicitly enabled for all `isAutoBottomFlipEligible` passives.
+  // - `opts.allowBottomFlip === undefined`: auto-enabled ONLY when `constraints.assembly_sides === 'double_sided'`
+  //   AND the module anchor is a high-pin-count IC (>= 16 pins, U/IC/MCU/DSP/FPGA/SOC), restricted strictly to
+  //   small SMD decoupling capacitors directly connected to the anchor IC.
+  const explicitBottomFlip = opts.allowBottomFlip === true;
+  const isHighPinIcAnchor =
+    sample.anchor.pins.length >= 16 && HIGH_PIN_IC_ANCHOR_REF_RE.test(sample.anchor.ref);
+  const autoDecouplingBottomFlip =
+    opts.allowBottomFlip === undefined &&
+    opts.constraints?.assembly_sides === 'double_sided' &&
+    isHighPinIcAnchor;
+  const bottomFlipMode: BottomFlipPolicyMode = explicitBottomFlip
+    ? 'all_passives'
+    : autoDecouplingBottomFlip
+      ? 'decoupling_only'
+      : 'off';
+  const partAllowFlip = sample.movParts.map((m) =>
+    isMovPartBottomFlipEligible(m, sample.anchor, bottomFlipMode),
+  );
+  const allowBottomFlip = bottomFlipMode !== 'off' && partAllowFlip.some(Boolean);
+  const sameLayerQuota = allowBottomFlip ? Math.max(1, Math.floor(k / 2)) : k;
   const effectiveDampedAlpha = opts.dampedAlpha !== undefined ? opts.dampedAlpha : 0.25;
   const sampled = await sampleMicroFlowCtmc(sample, tierInfo.flowModelId, {
     k,
     steps: opts.steps ?? 16,
     unmaskSteps: opts.unmaskSteps ?? 12,
     seed: opts.seed ?? 42,
-    sameLayerQuota: allowBottomFlip ? Math.max(1, Math.floor(k / 2)) : k,
+    sameLayerQuota,
+    ...(allowBottomFlip ? { partAllowOppositeLayer: partAllowFlip } : {}),
     dampedAlpha: effectiveDampedAlpha,
     ...(effectiveDampedAlpha > 0
       ? {
@@ -3113,13 +3213,15 @@ export async function buildMicroHybridProposal(
     legalizeEngine: 'rust-pcb-legalize' | 'ts-legalize';
   }> = [];
   for (let ki = 0; ki < sampled.candidatesY5.length; ki++) {
+    const candAllowBottomFlip = allowBottomFlip && ki >= sameLayerQuota;
     const leg = await legalizeMicroCandidate(
       scene,
       toggled,
       sample,
       sampled.candidatesY5[ki],
       opts.workOrder ?? null,
-      allowBottomFlip,
+      candAllowBottomFlip,
+      candAllowBottomFlip ? partAllowFlip : undefined,
     );
     if (leg) {
       legalized.push({
@@ -3163,7 +3265,44 @@ export async function buildMicroHybridProposal(
     tierInfo.routeTopK,
     nmsMinL2Mm,
   );
-  const finalistIndices = nms.indices;
+  const finalistIndices = [...nms.indices];
+
+  // Same-side showdown floor: when double-sided candidates were sampled (`sameLayerQuota < k`),
+  // guarantee that at least one purely same-side legalized candidate reaches Step 5 `ROUTE3D`
+  // head-to-head showdown instead of letting double-sided candidates monopolize every NMS slot.
+  if (allowBottomFlip && sameLayerQuota < k && legalized.length > 0) {
+    const anchorLayer: 1 | 2 = sample.anchorLayer === 2 ? 2 : 1;
+    const origLayerById = new Map<string, 1 | 2>(
+      sample.movParts.map((m) => [m.body.id, m.body.layer === 2 ? 2 : 1]),
+    );
+    const isPurelySameSide = (item: (typeof legalized)[number]): boolean => {
+      if (item.candIndex < sameLayerQuota) return true;
+      return item.plan.moves.every((mv) => {
+        const finalLayer: 1 | 2 = mv.layer ?? origLayerById.get(mv.id) ?? anchorLayer;
+        return finalLayer === anchorLayer;
+      });
+    };
+    const hasSameSideFinalist = finalistIndices.some((idx) => isPurelySameSide(legalized[idx]));
+    if (!hasSameSideFinalist) {
+      let bestSameIdx = -1;
+      let bestSameScore = -Infinity;
+      for (let idx = 0; idx < legalized.length; idx++) {
+        if (!isPurelySameSide(legalized[idx])) continue;
+        const sc = judgeAvailable ? judgeScores[idx] : -idx;
+        if (sc > bestSameScore) {
+          bestSameScore = sc;
+          bestSameIdx = idx;
+        }
+      }
+      if (bestSameIdx >= 0 && !finalistIndices.includes(bestSameIdx)) {
+        if (finalistIndices.length >= tierInfo.routeTopK && tierInfo.routeTopK >= 2) {
+          finalistIndices[finalistIndices.length - 1] = bestSameIdx;
+        } else {
+          finalistIndices.push(bestSameIdx);
+        }
+      }
+    }
+  }
 
   // Step 5: Real Rust `ROUTE3D` physical truth showdown: Top-K neural finalists + 1 `RELAXED` bumper
   const tRoute0 = Date.now();

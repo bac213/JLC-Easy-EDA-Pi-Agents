@@ -43,12 +43,14 @@ export function facingTurn(c:Body,p:PointNm,x:number,y:number):Turn|0|undefined 
 }
 
 // Editor coordinates: Y up; a positive rotation is CCW around the insertion
-// point. When flipping Top <-> Bottom (`flipX = true`), mirror X about origin
-// BEFORE applying `m.turn` to match EasyEDA Pro & Rust `pcb_legalize` (`R(k) * M`).
-export function movePoint(p: PointNm, origin: PointNm, m: Motion, flipX = false): PointNm {
-  const rawX = p.xNm - origin.xNm;
-  const x = flipX ? -rawX : rawX;
-  const y = p.yNm - origin.yNm;
+// point. EasyEDA Pro's native Bottom layer (`layer = 2`) mirrors Y about origin
+// BEFORE CCW rotation: `A_EDA(rot, 2) = R(rot) * M_y` (verified 15/15 on live
+// v4.1 boards; equivalent to `R(rot + 180°) * M_x` in the 3-CAD / Paper 7 model
+// protocol). When flipping Top <-> Bottom (`flipY = true`), mirror Y first.
+export function movePoint(p: PointNm, origin: PointNm, m: Motion, flipY = false): PointNm {
+  const x = p.xNm - origin.xNm;
+  const rawY = p.yNm - origin.yNm;
+  const y = flipY ? -rawY : rawY;
   const u = origin.xNm + m.dxNm, v = origin.yNm + m.dyNm;
   switch (m.turn) {
     case 90: return { xNm:u-y, yNm:v+x };
@@ -58,17 +60,74 @@ export function movePoint(p: PointNm, origin: PointNm, m: Motion, flipX = false)
     default: throw Error('非法旋转');
   }
 }
-export function moveBox(b: BoundsNm, origin: PointNm, m: Motion, flipX = false): BoundsNm {
-  const a = movePoint({xNm:b.minXNm,yNm:b.minYNm},origin,m,flipX);
-  const z = movePoint({xNm:b.maxXNm,yNm:b.maxYNm},origin,m,flipX);
+export function moveBox(b: BoundsNm, origin: PointNm, m: Motion, flipY = false): BoundsNm {
+  const a = movePoint({xNm:b.minXNm,yNm:b.minYNm},origin,m,flipY);
+  const z = movePoint({xNm:b.maxXNm,yNm:b.maxYNm},origin,m,flipY);
   return { minXNm:Math.min(a.xNm,z.xNm), maxXNm:Math.max(a.xNm,z.xNm),
     minYNm:Math.min(a.yNm,z.yNm), maxYNm:Math.max(a.yNm,z.yNm) };
 }
+
+export interface PartRelativeTransform {
+  flipped: boolean;
+  effRotDeg: number;
+  cos: number;
+  sin: number;
+}
+
+function exactCosSinDeg(deg: number): [number, number] {
+  const d = ((deg % 360) + 360) % 360;
+  if (d === 0) return [1, 0];
+  if (d === 90) return [0, 1];
+  if (d === 180) return [-1, 0];
+  if (d === 270) return [0, -1];
+  const rad = (d * Math.PI) / 180;
+  return [Math.cos(rad), Math.sin(rad)];
+}
+
+/**
+ * Exact relative transform mapping EasyEDA Pro native offsets from
+ * `(origLayer, origRotDeg)` to `(targetLayer, targetRotDeg)` under
+ * `A_EDA(rot, 1) = R(rot)` and `A_EDA(rot, 2) = R(rot) * M_y`.
+ * Apply `M_y` (`dy -> -dy`) first when `flipped` is true, then CCW rotate by `effRotDeg`.
+ */
+export function computePartRelativeTransform(
+  origLayer: number,
+  origRotDeg: number,
+  targetLayer: 1 | 2,
+  targetRotDeg: number,
+): PartRelativeTransform {
+  const orig = ((origRotDeg % 360) + 360) % 360;
+  const next = ((targetRotDeg % 360) + 360) % 360;
+  const flipped = targetLayer !== (origLayer === 2 ? 2 : 1);
+  // Dihedral identity: R(next) * M_y * R(-orig) = R(next + orig) * M_y
+  const effRotDeg = flipped ? (next + orig) % 360 : (((next - orig) % 360) + 360) % 360;
+  const [cos, sin] = exactCosSinDeg(effRotDeg);
+  return { flipped, effRotDeg, cos, sin };
+}
+
+export function transformPartOffset(
+  dx: number,
+  dy: number,
+  xf: PartRelativeTransform,
+): [number, number] {
+  const ly = xf.flipped ? -dy : dy;
+  return [dx * xf.cos - ly * xf.sin, dx * xf.sin + ly * xf.cos];
+}
+
+export function mirrorBoundsY(b: BoundsNm): BoundsNm {
+  return {
+    minXNm: b.minXNm,
+    minYNm: -b.maxYNm,
+    maxXNm: b.maxXNm,
+    maxYNm: -b.minYNm,
+  };
+}
+
 export function pose(c: Body, m: Motion): Body {
   const nextLayer = m.layer ?? (c.layer === 2 ? 2 : 1);
   const flipped = nextLayer !== c.layer;
   const turnDeg = m.turn ?? 0;
-  // Dihedral identity: R(turnDeg) * M * R(origRot) = R(turnDeg - origRot) * M
+  // Dihedral identity: R(turnDeg) * M_y * R(origRot) = R(turnDeg - origRot) * M_y
   const nextRot = flipped
     ? (((turnDeg - c.rotation) % 360) + 360) % 360
     : (((c.rotation + turnDeg) % 360) + 360) % 360;

@@ -22,6 +22,7 @@ import {
   type BlockJudgeAlert,
   type BlockPortSpec,
   type BlockPreviewRoute,
+  type BlockRectMm,
   type BlockRotationDeg,
   type CardinalSide,
   type ModuleBlock,
@@ -29,8 +30,9 @@ import {
 } from './moduleBlock.js';
 import { computeMovedPartBoundsNm, isBoardEdgeOverhangPart, normalizeAngleDeg, normalizeRefKey } from './pcbPatch.js';
 import type { Proposal } from './peripheralPolicy.js';
-import { pose } from './pose.js';
+import { computePartRelativeTransform, pose, transformPartOffset } from './pose.js';
 import {
+  DEFAULT_VIA_SPEC_NM,
   route3DWithRustWorker,
   type Route3DConnectionInput,
   type Route3DObstacleInput,
@@ -73,6 +75,10 @@ export interface SynthesizeBlockOptions {
   allowBottomFlip?: boolean;
   /** Optional target SMD placement layer for the block (`1` = Top, `2` = Bottom). */
   defaultLayer?: 1 | 2;
+  /** Optional nearby already-placed block rectangles (block-local mm) treated as obstacles during Stage-1 layout/preview routing. */
+  neighborObstacles?: ReadonlyArray<BlockRectMm>;
+  /** Optional nearby already-placed bodies (block-local coordinates) whose pads/holes act as obstacles during Stage-1 preview routing. */
+  neighborParts?: ReadonlyArray<Body>;
   /** Strategy-specific tuning parameters. */
   params?: Record<string, unknown>;
 }
@@ -187,6 +193,7 @@ function buildVirtualLocalSceneForModule(
   scene: Scene,
   bodies: readonly Body[],
   anchor: Body,
+  neighborObstacles?: ReadonlyArray<BlockRectMm>,
 ): Scene {
   const halfNm = 120_000_000; // ±120 mm virtual canvas
   const anchorDx = -anchor.xNm;
@@ -211,6 +218,35 @@ function buildVirtualLocalSceneForModule(
     });
   }
 
+  const virtualObstacles: Scene['obstacles'] = [];
+  if (neighborObstacles?.length) {
+    for (let i = 0; i < neighborObstacles.length; i++) {
+      const obs = neighborObstacles[i];
+      if (
+        !Number.isFinite(obs.minX) ||
+        !Number.isFinite(obs.minY) ||
+        !Number.isFinite(obs.maxX) ||
+        !Number.isFinite(obs.maxY) ||
+        obs.maxX <= obs.minX ||
+        obs.maxY <= obs.minY
+      ) {
+        continue;
+      }
+      virtualObstacles.push({
+        id: `neighbor_obs_${i}`,
+        type: 'Keepout',
+        net: '',
+        layer: obs.layer === 1 ? 1 : obs.layer === 2 ? 2 : 12,
+        bounds: {
+          minXNm: Math.round(obs.minX * 1e6),
+          minYNm: Math.round(obs.minY * 1e6),
+          maxXNm: Math.round(obs.maxX * 1e6),
+          maxYNm: Math.round(obs.maxY * 1e6),
+        },
+      });
+    }
+  }
+
   return {
     ...scene,
     board: { minXNm: -halfNm, minYNm: -halfNm, maxXNm: halfNm, maxYNm: halfNm },
@@ -224,7 +260,7 @@ function buildVirtualLocalSceneForModule(
     boardHoles: [],
     selected: localParts.map((p) => p.id),
     parts: localParts,
-    obstacles: [],
+    obstacles: virtualObstacles,
     silk: [],
   };
 }
@@ -362,7 +398,7 @@ export async function synthesizeIcStarMicroBlock(
     throw new Error(`模块 ${opts.blockId} 在当前 PCB 快照中未找到任何有效器件`);
   }
   const anchor = pickDefaultAnchor(bodies, opts.anchorRef);
-  const virtualScene = buildVirtualLocalSceneForModule(scene, bodies, anchor);
+  const virtualScene = buildVirtualLocalSceneForModule(scene, bodies, anchor, opts.neighborObstacles);
   const variants: ModuleBlockVariant[] = [];
   let microStatus: ModuleBlock['microStatus'] = bodies.length >= 2 ? 'fallback_compact' : 'not_applicable';
   let microFallbackReason: string | undefined;
@@ -998,7 +1034,7 @@ export function applyNudgesToModuleBlock(
 
 /**
  * Flip all non-locked, non-through-hole, non-edge-connector SMD parts in a block's active variant
- * to `targetLayer` (`1` = Top, `2` = Bottom) while keeping exact X-mirrored footprints and layer-aware
+ * to `targetLayer` (`1` = Top, `2` = Bottom) while keeping exact Y-mirrored (`M_y`) footprints and layer-aware
  * collision rectangles so Top and Bottom blocks can overlap cleanly in Stage 2 Macro packing!
  */
 export function flipBlockSmdToLayer(
@@ -1033,13 +1069,7 @@ function transformBodyExactForEval(
 ): Body {
   const rot = normalizeAngleDeg(targetRotDeg);
   const origRot = normalizeAngleDeg(body.rotation);
-  const flipped = targetLayer !== body.layer;
-  const effRot = flipped
-    ? (((rot + origRot) % 360) + 360) % 360
-    : (((rot - origRot) % 360) + 360) % 360;
-  const rad = (effRot * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
+  const xf = computePartRelativeTransform(body.layer, origRot, targetLayer, rot);
   const txNm = Math.round(targetXMm * 1e6);
   const tyNm = Math.round(targetYMm * 1e6);
 
@@ -1055,9 +1085,9 @@ function transformBodyExactForEval(
     let maxX = -Infinity;
     let maxY = -Infinity;
     for (const [cx0, cy0] of corners) {
-      const lx = flipped ? -cx0 : cx0;
-      const rx = txNm + lx * cos - cy0 * sin;
-      const ry = tyNm + lx * sin + cy0 * cos;
+      const [ox, oy] = transformPartOffset(cx0, cy0, xf);
+      const rx = txNm + ox;
+      const ry = tyNm + oy;
       if (rx < minX) minX = rx;
       if (rx > maxX) maxX = rx;
       if (ry < minY) minY = ry;
@@ -1081,22 +1111,21 @@ function transformBodyExactForEval(
     bounds: moved.bounds,
     frame: transformBox(body.frame),
     pins: body.pins.map((pin) => {
-      const lx = flipped ? -(pin.xNm - body.xNm) : pin.xNm - body.xNm;
-      const ly = pin.yNm - body.yNm;
+      const [ox, oy] = transformPartOffset(pin.xNm - body.xNm, pin.yNm - body.yNm, xf);
       return {
         ...pin,
         layer:
           pin.layer === 12 || pin.layer === 3
             ? pin.layer
-            : flipped
+            : xf.flipped
               ? pin.layer === 2
                 ? 1
                 : 2
               : pin.layer === 2
                 ? 2
                 : 1,
-        xNm: Math.round(txNm + lx * cos - ly * sin),
-        yNm: Math.round(tyNm + lx * sin + ly * cos),
+        xNm: Math.round(txNm + ox),
+        yNm: Math.round(tyNm + oy),
         bounds: transformBox(pin.bounds),
       };
     }),
@@ -1105,7 +1134,7 @@ function transformBodyExactForEval(
           holes: body.holes.map((h) => ({
             ...h,
             layer:
-              h.kind === 'copper' && flipped
+              h.kind === 'copper' && xf.flipped
                 ? h.layer === 2
                   ? 1
                   : h.layer === 1
@@ -1133,7 +1162,7 @@ function variantToVirtualEvalPlan(
   const oyMm = anchorRel?.yMm ?? 0;
 
   // Pre-transform anchor AND any flipped / non-cardinal parts directly in the virtual scene
-  // so Micro-Judge evaluates exact rotated anchor frame, X-mirrored bottom pads, and exact layer!
+  // so Micro-Judge evaluates exact rotated anchor frame, Y-mirrored (`M_y`) bottom pads, and exact layer!
   const baseVirtual = buildVirtualLocalSceneForModule(scene, bodies, anchor);
   const transformedParts: Body[] = baseVirtual.parts.map((vp) => {
     const rel = relByRef.get(normalizeRefKey(vp.ref));
@@ -1195,8 +1224,16 @@ export async function runBlockPreviewRoute(
     constraints?: PcbConstraints | null;
     netWidthsMm?: Record<string, number> | null;
     netClearancesMm?: Record<string, number> | null;
+    viaHoleMm?: number;
+    viaDiameterMm?: number;
+    netViaHolesMm?: Record<string, number> | null;
+    netViaDiametersMm?: Record<string, number> | null;
     allowVias?: boolean;
     layers?: ReadonlyArray<number>;
+    /** Optional nearby already-placed block rectangles (block-local mm) respected as copper/via obstacles. */
+    neighborObstacles?: ReadonlyArray<BlockRectMm>;
+    /** Optional nearby already-placed bodies (block-local coordinates) whose pads/holes act as obstacles. */
+    neighborParts?: ReadonlyArray<Body>;
   } = {},
 ): Promise<BlockPreviewRoute | undefined> {
   if (!variant.partsRel.length) return undefined;
@@ -1214,8 +1251,10 @@ export async function runBlockPreviewRoute(
   const pads: Route3DPadInput[] = [];
   const obstacles: Route3DObstacleInput[] = [];
   const padsByNet = new Map<string, Array<{ part: Body; pin: Pin }>>();
+  const localRefSet = new Set<string>();
 
   for (const b of localBodies) {
+    localRefSet.add(normalizeRefKey(b.ref));
     for (const pin of b.pins) {
       const padLayer = pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer === 2 ? 2 : 1;
       pads.push({
@@ -1240,10 +1279,67 @@ export async function runBlockPreviewRoute(
     }
   }
 
+  // Inject optional nearby already-placed block obstacles & neighbor parts (respecting layers & nets)
+  for (const obs of opts.neighborObstacles ?? []) {
+    if (
+      !Number.isFinite(obs.minX) ||
+      !Number.isFinite(obs.minY) ||
+      !Number.isFinite(obs.maxX) ||
+      !Number.isFinite(obs.maxY) ||
+      obs.maxX <= obs.minX ||
+      obs.maxY <= obs.minY
+    ) {
+      continue;
+    }
+    obstacles.push({
+      layer: obs.layer === 1 ? 1 : obs.layer === 2 ? 2 : 12,
+      net: '',
+      bounds: {
+        minXNm: Math.round(obs.minX * 1e6),
+        minYNm: Math.round(obs.minY * 1e6),
+        maxXNm: Math.round(obs.maxX * 1e6),
+        maxYNm: Math.round(obs.maxY * 1e6),
+      },
+    });
+  }
+  for (const np of opts.neighborParts ?? []) {
+    if (localRefSet.has(normalizeRefKey(np.ref))) continue;
+    for (const pin of np.pins) {
+      const padLayer = pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer === 2 ? 2 : 1;
+      pads.push({
+        id: `nbr_${np.ref}.${pin.number}`,
+        net: pin.net,
+        layer: padLayer,
+        center: { xNm: pin.xNm, yNm: pin.yNm },
+        bounds: pin.bounds,
+      });
+    }
+    for (const hole of np.holes ?? []) {
+      obstacles.push({
+        layer: hole.kind === 'copper' ? hole.layer : 12,
+        net: hole.net ?? '',
+        bounds: hole.bounds,
+      });
+    }
+    if (np.pins.length === 0) {
+      obstacles.push({
+        layer: np.layer === 2 ? 2 : np.layer === 1 ? 1 : 12,
+        net: '',
+        bounds: np.bounds,
+      });
+    }
+  }
+
   const connections: Route3DConnectionInput[] = [];
   const netWidthsMm: Record<string, number> = {};
-  let minWidthNm = 200_000;
-  let minClearNm = 152_000;
+  const netViasMm: Record<string, { holeMm: number; diameterMm: number }> = {};
+  let minWidthNm = Infinity;
+  let minClearNm = Infinity;
+  const defaultViaRule = resolveNetRoutingRule('', {
+    constraints: opts.constraints,
+    defaultViaHoleMm: opts.viaHoleMm,
+    defaultViaDiameterMm: opts.viaDiameterMm,
+  });
   let connIdx = 0;
 
   const sortedNets = [...padsByNet.entries()].sort((a, b) => a[0].localeCompare(b[0]));
@@ -1253,8 +1349,13 @@ export async function runBlockPreviewRoute(
       constraints: opts.constraints,
       overrideWidthsMm: opts.netWidthsMm,
       overrideClearancesMm: opts.netClearancesMm,
+      overrideViaHolesMm: opts.netViaHolesMm,
+      overrideViaDiametersMm: opts.netViaDiametersMm,
+      defaultViaHoleMm: opts.viaHoleMm,
+      defaultViaDiameterMm: opts.viaDiameterMm,
     });
     netWidthsMm[net] = rule.widthMm;
+    netViasMm[net] = { holeMm: rule.viaHoleMm, diameterMm: rule.viaDiameterMm };
     if (rule.widthNm < minWidthNm) minWidthNm = rule.widthNm;
     if (rule.clearanceNm < minClearNm) minClearNm = rule.clearanceNm;
     const isPower = classifyGnnNet(net).isPower;
@@ -1294,6 +1395,8 @@ export async function runBlockPreviewRoute(
         priority: isPower ? 10 : 15,
         widthNm: rule.widthNm,
         clearanceNm: rule.clearanceNm,
+        viaHoleNm: rule.viaHoleNm,
+        viaDiameterNm: rule.viaDiameterNm,
       });
     }
   }
@@ -1311,10 +1414,14 @@ export async function runBlockPreviewRoute(
   const previewLayers = resolveDefaultRoutingLayers(scene, {
     ...(opts.layers?.length ? { requestedLayers: opts.layers } : {}),
   });
-  const hasWidePreviewConn = connections.some((c) => (c.widthNm ?? minWidthNm) > 200_000);
+  const resolvedMinWidthNm = Number.isFinite(minWidthNm) ? minWidthNm : 200_000;
+  const resolvedMinClearNm = Number.isFinite(minClearNm) ? minClearNm : 152_000;
+  const hasWidePreviewConn = connections.some((c) => (c.widthNm ?? resolvedMinWidthNm) > 200_000);
   const previewBaseWidthNm = hasWidePreviewConn
-    ? Math.max(100_000, Math.min(minWidthNm, 150_000))
-    : Math.max(100_000, minWidthNm);
+    ? Math.max(100_000, Math.min(resolvedMinWidthNm, 150_000))
+    : Math.max(100_000, resolvedMinWidthNm);
+  const effectiveViaHoleNm = Math.max(100_000, defaultViaRule.viaHoleNm);
+  const effectiveViaDiamNm = Math.max(effectiveViaHoleNm + 100_000, defaultViaRule.viaDiameterNm);
 
   // Route tight inside a 1.2mm apron first so inherited block copper stays compact inside the block silhouette;
   // only expand to 2.5mm if any intra-block connection could not finish inside the tight window.
@@ -1323,9 +1430,9 @@ export async function runBlockPreviewRoute(
     return route3DWithRustWorker({
       gridNm: 50_800,
       trackWidthNm: previewBaseWidthNm,
-      clearanceNm: Math.max(100_000, minClearNm),
-      viaHoleNm: 250_000,
-      viaDiameterNm: 450_000,
+      clearanceNm: Math.max(100_000, resolvedMinClearNm),
+      viaHoleNm: effectiveViaHoleNm,
+      viaDiameterNm: effectiveViaDiamNm,
       allowVias: opts.allowVias !== false,
       layers: previewLayers,
       window,
@@ -1375,6 +1482,7 @@ export async function runBlockPreviewRoute(
     totalWirelengthMm: r4(wireNm / 1e6),
     durationMs: rustRes.durationMs,
     netWidthsMm,
+    netViasMm,
     tracks,
     vias,
     unresolved,

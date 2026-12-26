@@ -105,10 +105,70 @@ export async function applyOutline(eda: EDA, input: ApplyBoardOutlineInput) {
   const existingCount = freePolylines.length + freeLines.length + freeArcs.length;
 
   if (existingCount > 0 && input.replaceExisting !== true) {
+    let existingCaptured: Awaited<ReturnType<typeof capture>> | undefined;
+    let existingBoardMm:
+      | { min_x: number; min_y: number; max_x: number; max_y: number; width: number; height: number }
+      | undefined;
+    let existingKind: string | undefined;
+    try {
+      existingCaptured = await capture(eda, { target, ignoreSelection: true });
+      const eb = existingCaptured.scene.board;
+      existingKind = existingCaptured.scene.boardOutlineKind ?? 'rect';
+      existingBoardMm = {
+        min_x: Math.round((eb.minXNm / 1e6) * 1000) / 1000,
+        min_y: Math.round((eb.minYNm / 1e6) * 1000) / 1000,
+        max_x: Math.round((eb.maxXNm / 1e6) * 1000) / 1000,
+        max_y: Math.round((eb.maxYNm / 1e6) * 1000) / 1000,
+        width: Math.round(((eb.maxXNm - eb.minXNm) / 1e6) * 1000) / 1000,
+        height: Math.round(((eb.maxYNm - eb.minYNm) / 1e6) * 1000) / 1000,
+      };
+    } catch {
+      /* ignore capture failure on malformed existing outline; fall through to 409 */
+    }
+
+    const ox = Number.isFinite(input.originXMm) ? input.originXMm! : 0;
+    const oy = Number.isFinite(input.originYMm) ? input.originYMm! : 0;
+    const tolMm = 0.08;
+    const bboxMatches =
+      existingBoardMm !== undefined &&
+      Math.abs(existingBoardMm.min_x - ox) <= tolMm &&
+      Math.abs(existingBoardMm.max_x - (ox + input.widthMm)) <= tolMm &&
+      Math.abs(existingBoardMm.min_y - (oy - input.heightMm)) <= tolMm &&
+      Math.abs(existingBoardMm.max_y - oy) <= tolMm;
+    const kindMatches =
+      input.shape === 'rect'
+        ? existingKind === 'rect'
+        : input.shape === 'rounded_rect'
+          ? existingKind === 'rounded_rect' || existingKind === 'polygon'
+          : existingKind === 'polygon';
+
+    if (bboxMatches && kindMatches && existingBoardMm) {
+      return {
+        ok: true,
+        idempotent: true,
+        commit_state: 'COMMITTED',
+        action: 'set_board_outline',
+        shape: input.shape,
+        boardOutlineKind: existingKind ?? 'rect',
+        cornerMm: effectiveCornerMm,
+        replacedCount: 0,
+        board_mm: existingBoardMm,
+        polygonVertices: existingCaptured?.scene.boardPolygon?.length ?? 4,
+        voidObstaclesCount:
+          existingCaptured?.scene.obstacles.filter((o) => o.type === 'BoardVoid').length ?? 0,
+        partCount: existingCaptured?.scene.parts.length ?? 0,
+        target: existingCaptured?.scene.target ?? target,
+        ...(existingCaptured?.stamp ? { stamp: existingCaptured.stamp } : {}),
+        note: '目标板框已存在且几何一致（幂等命中，未重复绘制）',
+      };
+    }
+
     return {
       ok: false,
       code: 'outline_already_exists',
       existingCount,
+      ...(existingBoardMm ? { existing_board_mm: existingBoardMm } : {}),
+      ...(existingKind ? { existing_board_outline_kind: existingKind } : {}),
       error: `当前 PCB 边框层（Layer 11）已存在 ${existingCount} 条板框图元。为防止覆盖用户已有/异形板框，默认拒绝覆盖；若用户明确同意替换现有板框，请传入 replace_existing=true。`,
     };
   }
@@ -194,6 +254,7 @@ export async function applyOutline(eda: EDA, input: ApplyBoardOutlineInput) {
   const board = verified.scene.board;
   return {
     ok: true,
+    commit_state: 'COMMITTED',
     primitiveId: createdId,
     shape: input.shape,
     boardOutlineKind: verified.scene.boardOutlineKind ?? 'rect',

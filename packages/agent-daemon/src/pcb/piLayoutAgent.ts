@@ -68,9 +68,9 @@ export function piLayoutAgent(home:string):LayoutAgent {
     signal.throwIfAborted();
     // Pi attaches provider-specific routing headers. This opaque ID lives
     // for one inference and never refers to a canvas, ticket or chat.
-    // Custom Pi catalogs can omit the adaptive flag for MiniMax M3.1.
+    // Custom Pi catalogs can omit the adaptive flag for MiniMax M3.1/M4 or DeepSeek-Flash.
     // Scope compatibility to this request and leave the registry untouched.
-    const selected=model.api==='anthropic-messages' && /^MiniMax-M3\.1(?:-|$)/i.test(model.id)
+    const selected=model.api==='anthropic-messages' && /^(?:MiniMax-M(?:3\.1|4)|DeepSeek-Flash)(?:-|$)/i.test(model.id)
       ? {...model,compat:{...model.compat,forceAdaptiveThinking:true}} : model;
     const answer=await runtime.completeSimple(selected,{systemPrompt:instruction,
       messages:[{role:'user',content,timestamp:Date.now()}]},

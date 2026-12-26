@@ -616,6 +616,62 @@ function isSimplePolygonNm(poly: ReadonlyArray<PointNm>): boolean {
   return true;
 }
 
+// Intersect adjacent inward-offset edges. A change of topology (pinched neck,
+// disappearing edge, multiple islands) needs a polygon clipper, never a bbox pour.
+export function insetBoardOutlineNm(outline: readonly PointNm[], insetNm: number): PointNm[] {
+  if (!Number.isFinite(insetNm) || insetNm <= 0) throw new Error('无效的铺铜内缩距离');
+  const pts: PointNm[] = [];
+  for (const { xNm, yNm } of outline) {
+    if (!Number.isSafeInteger(xNm) || !Number.isSafeInteger(yNm)) throw new Error('板框顶点坐标无效');
+    const prev = pts[pts.length - 1];
+    if (!prev || xNm !== prev.xNm || yNm !== prev.yNm) pts.push({ xNm, yNm });
+  }
+  const last = pts[pts.length - 1];
+  if (last && last.xNm === pts[0].xNm && last.yNm === pts[0].yNm) pts.pop();
+  const outer = ensureCcwPolygon(pts);
+  if (!(signedPolygonAreaMm2(outer) > 0) || !isSimplePolygonNm(outer)) throw new Error('板框多边形退化或自交');
+  const n = outer.length;
+  const normals = outer.map((a, i) => {
+    const b = outer[(i + 1) % n];
+    const dx = b.xNm - a.xNm;
+    const dy = b.yNm - a.yNm;
+    const len = Math.hypot(dx, dy);
+    return { x: -dy / len, y: dx / len };
+  });
+  const invalid = '板框过小或内缩后轮廓发生折返或自交，请减小铺铜内缩距离';
+  const inner = outer.map((p, i) => {
+    const u = normals[(i + n - 1) % n];
+    const v = normals[i];
+    const denom = 1 + u.x * v.x + u.y * v.y;
+    if (denom < 1e-9) throw new Error(invalid);
+    return {
+      xNm: Math.round(p.xNm + (u.x + v.x) * insetNm / denom),
+      yNm: Math.round(p.yNm + (u.y + v.y) * insetNm / denom),
+    };
+  });
+  if (!(signedPolygonAreaMm2(inner) > 0) || !isSimplePolygonNm(inner) ||
+      !pointStrictlyInsidePolygonNm(inner[0], outer)) throw new Error(invalid);
+  const distanceToEdge = (p: PointNm, a: PointNm, b: PointNm) => {
+    const dx = b.xNm - a.xNm;
+    const dy = b.yNm - a.yNm;
+    const px = p.xNm - a.xNm;
+    const py = p.yNm - a.yNm;
+    const t = Math.max(0, Math.min(1, (px * dx + py * dy) / (dx * dx + dy * dy)));
+    return Math.hypot(px - t * dx, py - t * dy);
+  };
+  for (let i = 0; i < n; i++) {
+    const a = inner[i], b = inner[(i + 1) % n];
+    if ((b.xNm - a.xNm) * normals[i].y - (b.yNm - a.yNm) * normals[i].x <= 0) throw new Error(invalid);
+    for (let j = 0; j < n; j++) {
+      const c = outer[j], d = outer[(j + 1) % n];
+      // Check both directions, including concave corners. Allow 2 nm for dual-endpoint integer rounding.
+      if (segmentsProperlyIntersectNm(a, b, c, d) || distanceToEdge(a, c, d) < insetNm - 2 ||
+          distanceToEdge(c, a, b) < insetNm - 2) throw new Error(invalid);
+    }
+  }
+  return inner;
+}
+
 function canonicalizeCcwPolygon(pts: ReadonlyArray<PointNm>): PointNm[] {
   const ccw = ensureCcwPolygon(pts);
   if (ccw.length <= 1) return ccw;

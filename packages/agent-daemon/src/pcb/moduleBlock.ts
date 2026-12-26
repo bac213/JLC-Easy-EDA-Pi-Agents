@@ -25,6 +25,7 @@ import {
   type PcbPatch,
 } from './pcbPatch.js';
 import type { PointNm } from './peripheralTypes.js';
+import { computePartRelativeTransform, transformPartOffset } from './pose.js';
 import { EDGE, type Body, type Scene } from './scene.js';
 
 export type CardinalSide = 'N' | 'S' | 'E' | 'W';
@@ -38,11 +39,20 @@ export interface BlockRectMm {
   /** Exact Oriented Bounding Box for arbitrary-angle rotated components (e.g. radial LEDs at 36°/72°). */
   obb?: ObbMm;
   ref?: string;
+  /** Base component designator shared by body + THT pin/hole sub-rects of a mixed SMD+THT part. */
+  ownerRef?: string;
   /** 1 = Top, 2 = Bottom, 3 = Both/Through-hole. */
   layer?: number;
-  kind?: 'part' | 'corridor';
+  kind?: 'part' | 'corridor' | 'hole';
   /** True for board-edge mating connectors / side switches / PCB-antenna modules allowed to sit flush or overhang outer edge. */
   allowEdgeOverhang?: boolean;
+}
+
+export interface BlockIntraCollisionPair {
+  refA: string;
+  refB: string;
+  layer: 'top' | 'bottom' | 'both';
+  overlapAreaMm2: number;
 }
 
 export interface BlockAabbMm {
@@ -126,6 +136,8 @@ export interface BlockPreviewRoute {
   durationMs: number;
   /** Actual resolved copper width (mm) used per routed net. */
   netWidthsMm: Record<string, number>;
+  /** Actual resolved via `{ holeMm, diameterMm }` used per routed net. */
+  netViasMm?: Record<string, { holeMm: number; diameterMm: number }>;
   tracks: BlockPreviewRouteTrack[];
   vias: BlockPreviewRouteVia[];
   unresolved: Array<{ net: string; reason: string }>;
@@ -152,6 +164,7 @@ export interface ModuleBlockVariant {
   /** Millisecond Rust ROUTE3D sandbox preview routing (real pad bounds + NPTH holes + per-net copper widths). */
   previewRoute?: BlockPreviewRoute;
   intraBlockCollisions: number;
+  intraBlockCollisionPairs?: BlockIntraCollisionPair[];
   judgeScore?: number;
   judgeAlertCount?: number;
   judgeSummary?: string;
@@ -203,6 +216,7 @@ export interface PlacedModuleBlock {
     rotationDeg: number;
     layer: 1 | 2;
   }>;
+  localCopperSource?: ModuleBlockVariant['localCopperSource'];
   localTracksWorld: BlockLocalTrack[];
   localViasWorld: BlockLocalVia[];
 }
@@ -252,6 +266,7 @@ export function rotateRectCcwMm(rect: BlockRectMm, rotDeg: BlockRotationDeg): Bl
       maxY: r4(ab.maxY),
       obb: nextObb,
       ...(rect.ref ? { ref: rect.ref } : {}),
+      ...(rect.ownerRef ? { ownerRef: rect.ownerRef } : {}),
       ...(rect.layer !== undefined ? { layer: rect.layer } : {}),
       ...(rect.kind ? { kind: rect.kind } : {}),
       ...(rect.allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
@@ -265,6 +280,7 @@ export function rotateRectCcwMm(rect: BlockRectMm, rotDeg: BlockRotationDeg): Bl
     maxX: Math.max(x1, x2),
     maxY: Math.max(y1, y2),
     ...(rect.ref ? { ref: rect.ref } : {}),
+    ...(rect.ownerRef ? { ownerRef: rect.ownerRef } : {}),
     ...(rect.layer !== undefined ? { layer: rect.layer } : {}),
     ...(rect.kind ? { kind: rect.kind } : {}),
     ...(rect.allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
@@ -287,6 +303,7 @@ export function translateRectMm(rect: BlockRectMm, dx: number, dy: number): Bloc
         }
       : {}),
     ...(rect.ref ? { ref: rect.ref } : {}),
+    ...(rect.ownerRef ? { ownerRef: rect.ownerRef } : {}),
     ...(rect.layer !== undefined ? { layer: rect.layer } : {}),
     ...(rect.kind ? { kind: rect.kind } : {}),
     ...(rect.allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
@@ -357,10 +374,152 @@ export function computeRectsUnionAreaMm2(rects: ReadonlyArray<BlockRectMm>): num
       area += dx * coveredY;
     }
   }
+  const tiltedBodiesByOwner = new Map<string, BlockRectMm[]>();
   for (const rc of tiltedRects) {
+    if (rc.kind === 'hole') continue;
+    const owner = getCollisionRectOwnerKey(rc);
+    if (!owner) continue;
+    const arr = tiltedBodiesByOwner.get(owner);
+    if (arr) arr.push(rc);
+    else tiltedBodiesByOwner.set(owner, [rc]);
+  }
+  for (const rc of tiltedRects) {
+    if (rc.kind === 'hole') {
+      const owner = getCollisionRectOwnerKey(rc);
+      const bodies = owner ? tiltedBodiesByOwner.get(owner) : undefined;
+      if (bodies?.some((b) => b.obb && pointInObbMm(rc.obb!.cx, rc.obb!.cy, b.obb))) {
+        continue;
+      }
+    }
     area += 4 * rc.obb!.halfW * rc.obb!.halfH;
   }
   return r4(area);
+}
+
+/**
+ * Normalize the owning component key for a `BlockRectMm` so body + THT sub-rects
+ * belonging to the same physical component (e.g. `J1` and `J1:THT.S1`) never self-collide.
+ */
+export function getCollisionRectOwnerKey(rect: Pick<BlockRectMm, 'ownerRef' | 'ref'>): string {
+  const raw = rect.ownerRef ?? rect.ref ?? '';
+  if (!raw) return '';
+  const colonIdx = raw.indexOf(':');
+  const base = colonIdx >= 0 ? raw.slice(0, colonIdx) : raw;
+  return normalizeRefKey(base);
+}
+
+/**
+ * Emit exact layer-aware collision rects for one component at `(xMm, yMm, rotationDeg, layer)`:
+ * - Pure SMD component: 1 rect on `layer` (`1` or `2`).
+ * - Pure through-hole component (no SMD pads, all pins THT or standalone mounting hole):
+ *   1 full-body rect on `layer: 3` (blocks both sides).
+ * - Mixed SMD+THT component (e.g. USB-C connector `J1`, shielded jack, SMD header with THT
+ *   mounting tabs / NPTH pegs): 1 main body rect on assembly `layer` (`1` or `2`) PLUS tight
+ *   `layer: 3` (`kind: 'hole'`) sub-rects for each THT pin (`pin.layer === 12 || 3`) and each
+ *   through-board hole (`body.holes` excluding single-layer `copper`), freeing the underside
+ *   between mounting tabs for opposite-side components!
+ */
+export function buildPartCollisionRectsMm(
+  body: Body,
+  xMm: number,
+  yMm: number,
+  rotationDeg: number,
+  layer: 1 | 2,
+  precomputed?: { boundsMm: { minX: number; minY: number; maxX: number; maxY: number }; obbMm?: ObbMm },
+): BlockRectMm[] {
+  const rotDeg = normalizeAngleDeg(rotationDeg);
+  let boundsMm = precomputed?.boundsMm;
+  let obbMm = precomputed?.obbMm;
+  if (!boundsMm) {
+    const moved = computeMovedPartBoundsNm(body, xMm, yMm, rotDeg, layer);
+    boundsMm = {
+      minX: r4(moved.bounds.minXNm / 1e6),
+      minY: r4(moved.bounds.minYNm / 1e6),
+      maxX: r4(moved.bounds.maxXNm / 1e6),
+      maxY: r4(moved.bounds.maxYNm / 1e6),
+    };
+    obbMm = isNonCardinalAngleDeg(moved.obb.angleDeg)
+      ? {
+          cx: r4(moved.obb.cx),
+          cy: r4(moved.obb.cy),
+          halfW: r4(moved.obb.halfW),
+          halfH: r4(moved.obb.halfH),
+          angleDeg: r4(moved.obb.angleDeg),
+        }
+      : undefined;
+  }
+
+  const allowEdgeOverhang = isBoardEdgeOverhangPart(body);
+  const thtPins = body.pins.filter((p) => p.layer === 12 || p.layer === 3);
+  const smdPins = body.pins.filter((p) => p.layer === 1 || p.layer === 2);
+  const thruHoles = (body.holes ?? []).filter((h) => h.kind !== 'copper');
+  const hasThtFeatures = thtPins.length > 0 || thruHoles.length > 0;
+  const isPureTht = smdPins.length === 0 && hasThtFeatures;
+  const isMixedSmdTht = smdPins.length > 0 && hasThtFeatures;
+
+  if (!isMixedSmdTht) {
+    return [
+      {
+        ...boundsMm,
+        ...(obbMm ? { obb: obbMm } : {}),
+        ref: body.ref,
+        ownerRef: body.ref,
+        layer: isPureTht ? 3 : layer,
+        kind: 'part',
+        ...(allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
+      },
+    ];
+  }
+
+  const out: BlockRectMm[] = [
+    {
+      ...boundsMm,
+      ...(obbMm ? { obb: obbMm } : {}),
+      ref: body.ref,
+      ownerRef: body.ref,
+      layer,
+      kind: 'part',
+      ...(allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
+    },
+  ];
+
+  const emitSubThruRect = (subBox: BoundsNm, subRef: string) => {
+    const subObbRaw = transformPartSubObbMm(body, subBox, xMm, yMm, rotDeg, layer);
+    const subAabb = obbAabbMm(subObbRaw);
+    const subObb: ObbMm | undefined = isNonCardinalAngleDeg(subObbRaw.angleDeg)
+      ? {
+          cx: r4(subObbRaw.cx),
+          cy: r4(subObbRaw.cy),
+          halfW: r4(subObbRaw.halfW),
+          halfH: r4(subObbRaw.halfH),
+          angleDeg: r4(subObbRaw.angleDeg),
+        }
+      : undefined;
+    out.push({
+      minX: r4(subAabb.minX),
+      minY: r4(subAabb.minY),
+      maxX: r4(subAabb.maxX),
+      maxY: r4(subAabb.maxY),
+      ...(subObb ? { obb: subObb } : {}),
+      ref: subRef,
+      ownerRef: body.ref,
+      layer: 3,
+      kind: 'hole',
+      ...(allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
+    });
+  };
+
+  for (const pin of thtPins) {
+    emitSubThruRect(pin.bounds, `${body.ref}:THT.${pin.number}`);
+  }
+  for (let hi = 0; hi < thruHoles.length; hi++) {
+    const h = thruHoles[hi];
+    emitSubThruRect(
+      h.bounds,
+      `${body.ref}:${h.kind.toUpperCase()}${thruHoles.length > 1 ? `.${hi + 1}` : ''}`,
+    );
+  }
+  return out;
 }
 
 /**
@@ -429,6 +588,7 @@ export function transformBlockVariant(
     fillRatio: variant.fillRatio,
     ports,
     partsWorld,
+    localCopperSource: variant.localCopperSource,
     localTracksWorld,
     localViasWorld,
   };
@@ -768,36 +928,28 @@ export function buildModuleBlockVariantFromPoses(args: {
         }
       : undefined;
 
-    // Transform each pin with the exact same non-commutative flip+rotation rule as computeMovedPartBoundsNm
-    const origRot = normalizeAngleDeg(body.rotation);
-    const flipped = layer !== body.layer;
-    const effRot = flipped
-      ? (((rotDeg + origRot) % 360) + 360) % 360
-      : (((rotDeg - origRot) % 360) + 360) % 360;
-    const rad = (effRot * Math.PI) / 180;
-    const cos = Math.cos(rad);
-    const sin = Math.sin(rad);
+    // Transform each pin with EasyEDA Pro's exact native M_y flip+rotation rule
+    const xf = computePartRelativeTransform(body.layer, normalizeAngleDeg(body.rotation), layer, rotDeg);
     const pinsMm = body.pins.map((pin) => {
-      let lx = (pin.xNm - body.xNm) / 1e6;
-      const ly = (pin.yNm - body.yNm) / 1e6;
-      if (flipped) lx = -lx;
-      const rx = item.xMm + lx * cos - ly * sin;
-      const ry = item.yMm + lx * sin + ly * cos;
-      return { net: pin.net, pin: pin.number, xMm: r4(rx), yMm: r4(ry) };
+      const [ox, oy] = transformPartOffset((pin.xNm - body.xNm) / 1e6, (pin.yNm - body.yNm) / 1e6, xf);
+      return { net: pin.net, pin: pin.number, xMm: r4(item.xMm + ox), yMm: r4(item.yMm + oy) };
     });
 
     rawParts.push({ body, xMm: item.xMm, yMm: item.yMm, rotationDeg: rotDeg, layer, boundsMm, ...(obbMm ? { obbMm } : {}), pinsMm });
   }
 
-  // Normalize centroid to (0, 0) unless `preserveOrigin` is requested (e.g. incremental `nudges`)
-  const rawRects: BlockRectMm[] = rawParts.map((rp) => ({
-    ...rp.boundsMm,
-    ...(rp.obbMm ? { obb: rp.obbMm } : {}),
-    ref: rp.body.ref,
-    layer: rp.body.pins.some((p) => p.layer === 12 || p.layer === 3) ? 3 : rp.layer,
-    kind: 'part',
-    ...(isBoardEdgeOverhangPart(rp.body) ? { allowEdgeOverhang: true } : {}),
-  }));
+  // Normalize centroid to (0, 0) unless `preserveOrigin` is requested (e.g. incremental `nudges`).
+  // Mixed SMD+THT packages (e.g. USB-C connectors) emit their main body on assembly layer only
+  // plus tight `layer: 3` rects for each THT pin and NPTH/slot hole.
+  const rawRects: BlockRectMm[] = [];
+  for (const rp of rawParts) {
+    rawRects.push(
+      ...buildPartCollisionRectsMm(rp.body, rp.xMm, rp.yMm, rp.rotationDeg, rp.layer, {
+        boundsMm: rp.boundsMm,
+        obbMm: rp.obbMm,
+      }),
+    );
+  }
   const rawAabb = computeAabbMm(rawRects);
   const cx = args.preserveOrigin ? 0 : r4((rawAabb.minX + rawAabb.maxX) * 0.5);
   const cy = args.preserveOrigin ? 0 : r4((rawAabb.minY + rawAabb.maxY) * 0.5);
@@ -832,13 +984,18 @@ export function buildModuleBlockVariantFromPoses(args: {
       : {}),
   }));
 
-  // Count intra-block collisions (exact OBB clearance for tilted parts + layer compatibility)
+  // Count intra-block collisions (exact OBB clearance for tilted parts + layer compatibility).
+  // Never collide two sub-rects belonging to the same physical component (e.g. J1 body vs J1:THT.S1).
   const intraGap = Math.max(0, args.intraGapMm ?? 0.15);
   let intraBlockCollisions = 0;
+  const intraBlockCollisionPairs: BlockIntraCollisionPair[] = [];
   for (let i = 0; i < collisionRects.length; i++) {
     const a = collisionRects[i];
+    const ownerA = getCollisionRectOwnerKey(a);
     for (let j = i + 1; j < collisionRects.length; j++) {
       const b = collisionRects[j];
+      const ownerB = getCollisionRectOwnerKey(b);
+      if (ownerA && ownerB && ownerA === ownerB) continue;
       const la = a.layer ?? 3;
       const lb = b.layer ?? 3;
       if (la !== 3 && lb !== 3 && la !== lb) continue;
@@ -850,12 +1007,34 @@ export function buildModuleBlockVariantFromPoses(args: {
           b.maxY + intraGap <= a.minY + 1e-6
         )
       ) {
+        let overlapArea = 0;
+        let hit = false;
         if (a.obb || b.obb) {
-          if (computeObbPairCollisionMtvMm(a.obb ?? aabbToObbMm(a), b.obb ?? aabbToObbMm(b), intraGap).colliding) {
-            intraBlockCollisions++;
+          const ov = computeObbPairCollisionMtvMm(
+            a.obb ?? aabbToObbMm(a),
+            b.obb ?? aabbToObbMm(b),
+            intraGap,
+          );
+          if (ov.colliding) {
+            hit = true;
+            overlapArea = ov.approxOverlapAreaMm2;
           }
         } else {
+          hit = true;
+          const ovW = Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX) + intraGap);
+          const ovH = Math.max(0, Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY) + intraGap);
+          overlapArea = ovW * ovH;
+        }
+        if (hit) {
           intraBlockCollisions++;
+          const colLayer: 'top' | 'bottom' | 'both' =
+            la === 3 && lb === 3 ? 'both' : la === 2 || lb === 2 ? 'bottom' : 'top';
+          intraBlockCollisionPairs.push({
+            refA: a.ref ?? `rect_${i}`,
+            refB: b.ref ?? `rect_${j}`,
+            layer: colLayer,
+            overlapAreaMm2: r4(overlapArea),
+          });
         }
       }
     }
@@ -938,6 +1117,7 @@ export function buildModuleBlockVariantFromPoses(args: {
     ...(localTracks?.length ? { localTracks } : {}),
     ...(localVias?.length ? { localVias } : {}),
     intraBlockCollisions,
+    ...(intraBlockCollisionPairs.length > 0 ? { intraBlockCollisionPairs } : {}),
     ...(args.judgeScore !== undefined ? { judgeScore: args.judgeScore } : {}),
     ...(args.judgeAlertCount !== undefined ? { judgeAlertCount: args.judgeAlertCount } : {}),
     ...(args.judgeSummary ? { judgeSummary: args.judgeSummary } : {}),
@@ -1516,6 +1696,17 @@ export function filterSafeInheritedCopper(args: {
     for (const net of allNetKeys) {
       const netTracks = tracksByNet.get(net) ?? [];
       const netVias = viasByNet.get(net) ?? [];
+      // Cached auto-routes from the previous 0.45/0.25 preset were clearance-checked
+      // at that size. Defer the whole local net instead of resizing only its vias.
+      if (pb.localCopperSource === 'preview_route' &&
+          netVias.some(v => v.diameterMm === 0.45 && v.holeMm === 0.25)) {
+        droppedNets.push({
+          blockId: pb.blockId,
+          net,
+          reason: '缓存预布线使用旧版 0.45/0.25 mm 过孔，请重新生成块内预布线或在全板补线',
+        });
+        continue;
+      }
       const netClearMm = netClearanceOf(net);
       const bundleSegEstimate = netTracks.reduce(
         (acc, t) => acc + Math.max(0, t.pointsMm.length - 1),

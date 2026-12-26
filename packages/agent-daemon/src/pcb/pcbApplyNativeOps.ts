@@ -22,6 +22,9 @@ export interface NativePcbOpInput {
   schematicUuid?: string;
   force?: boolean;
   includeGroups?: boolean;
+  filterNet?: string;
+  filterType?: string;
+  maxViolations?: number;
   maxRatlines?: number;
   mode3d?: boolean;
   zoomRegionMm?: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number };
@@ -161,49 +164,102 @@ async function handleDetailedDrc(eda: EDA, input: NativePcbOpInput) {
         : Array.isArray(raw.errors)
           ? (raw.errors as Array<Record<string, unknown>>)
           : [];
-      const rawErrorCount =
-        typeof raw.errorCount === 'number'
-          ? raw.errorCount
-          : typeof raw.errorsCount === 'number'
-            ? raw.errorsCount
-            : groups.reduce((acc, g) => {
-                const sev = String(g.severity ?? g.level ?? 'error').toLowerCase();
-                if (sev.includes('warn')) return acc;
-                const items = Array.isArray(g.items) ? g.items.length : 1;
-                return acc + items;
-              }, 0);
-      const rawWarnCount =
-        typeof raw.warningCount === 'number'
-          ? raw.warningCount
-          : groups.reduce((acc, g) => {
-              const sev = String(g.severity ?? g.level ?? '').toLowerCase();
-              if (!sev.includes('warn')) return acc;
-              const items = Array.isArray(g.items) ? g.items.length : 1;
-              return acc + items;
-            }, 0);
-      const groupViolationCount = (g: Record<string, unknown>): number => {
-        if (typeof g.count === 'number' && Number.isFinite(g.count)) return g.count;
-        if (Array.isArray(g.items)) return g.items.length;
-        if (Array.isArray(g.errors)) return g.errors.length;
-        if (Array.isArray(g.violations)) return g.violations.length;
-        return 0;
-      };
+      const count = (value: unknown) =>
+        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      const isWarning = (v: Record<string, unknown>) =>
+        String(v.severity ?? v.level ?? '').toLowerCase().includes('warn');
+      const groupViolationCount = (g: Record<string, unknown>): number =>
+        count(g.count) ?? [g.items, g.errors, g.violations].find(Array.isArray)?.length ?? 1;
+
+      // v4.1 group counts describe rule groups, not individual violations.
+      const violations = Array.isArray(raw.violations) ? raw.violations as Record<string, unknown>[] : undefined;
+      const byType = new Map<string, number>();
+      for (const violation of violations ?? []) {
+        const type = String(violation.errorType ?? violation.ruleName ?? 'UNKNOWN');
+        byType.set(type, (byType.get(type) ?? 0) + 1);
+      }
+      const reportedTotal = count(raw.totalCount);
+      const reportedErrors = count(raw.errorCount) ?? count(raw.errorsCount);
+      const warningCount = count(raw.warningCount) ?? violations?.filter(isWarning).length ??
+        groups.filter(isWarning).reduce((n, g) => n + groupViolationCount(g), 0);
+      const legacyErrors = reportedErrors ?? groups.filter(g => !isWarning(g))
+        .reduce((n, g) => n + groupViolationCount(g), 0);
+      const totalCount = reportedTotal ?? violations?.length ?? (legacyErrors + warningCount);
+      const errorCount = Math.max(0, totalCount - warningCount, reportedErrors ?? 0);
+      const state = String(raw.state ?? '').toLowerCase();
+      const failedItems = count(raw.failedItems) ?? 0;
+      const hasResult = reportedTotal !== undefined || violations !== undefined || reportedErrors !== undefined ||
+        Array.isArray(raw.errors) || Array.isArray(raw.groups) || typeof raw.passed === 'boolean';
+      const complete = hasResult && failedItems === 0 && (!state || state === 'passed' || state === 'failed') &&
+        (raw.failedItems === undefined || count(raw.failedItems) !== undefined) &&
+        (raw.totalCount === undefined || reportedTotal !== undefined) &&
+        totalCount >= (violations?.length ?? 0) && totalCount >= errorCount + warningCount;
       // Prioritize non-zero violation groups first so real DRC errors (Via-in-Pad, Acute Angle, etc.)
       // are NEVER truncated behind 12+ zero-count groups!
       const sortedGroups = [...groups].sort((a, b) => groupViolationCount(b) - groupViolationCount(a));
       const nonEmptyGroupCount = sortedGroups.filter((g) => groupViolationCount(g) > 0).length;
-      const passed =
-        typeof raw.passed === 'boolean'
-          ? raw.passed && rawErrorCount === 0
-          : String(raw.state ?? '').toLowerCase() !== 'failed' && rawErrorCount === 0;
+
+      // Apply optional post-summary filtering AFTER full-board totals / byType are computed.
+      const filterNetNorm = typeof input.filterNet === 'string' ? input.filterNet.trim().toLowerCase() : '';
+      const filterTypeNorm = typeof input.filterType === 'string' ? input.filterType.trim().toLowerCase() : '';
+      const isFiltered = Boolean(filterNetNorm || filterTypeNorm);
+      const rawMaxViolations =
+        typeof input.maxViolations === 'number' && Number.isFinite(input.maxViolations)
+          ? input.maxViolations
+          : 40;
+      const maxViolations = Math.max(1, Math.min(200, Math.floor(rawMaxViolations)));
+
+      const matchesNet = (v: Record<string, unknown>): boolean => {
+        if (!filterNetNorm) return true;
+        const fields: string[] = [];
+        for (const k of ['net', 'netName', 'message', 'description']) {
+          if (v[k] !== undefined && v[k] !== null) fields.push(String(v[k]));
+        }
+        for (const k of ['objects', 'primitives']) {
+          if (v[k] !== undefined && v[k] !== null) {
+            try {
+              fields.push(JSON.stringify(v[k]));
+            } catch {
+              /* ignore unserializable field */
+            }
+          }
+        }
+        return fields.some((f) => f.toLowerCase().includes(filterNetNorm));
+      };
+      const matchesType = (v: Record<string, unknown>): boolean => {
+        if (!filterTypeNorm) return true;
+        const fields = [v.errorType, v.ruleName]
+          .filter((x) => x !== undefined && x !== null)
+          .map((x) => String(x).toLowerCase());
+        return fields.some((f) => f === filterTypeNorm || f.includes(filterTypeNorm));
+      };
+
+      const filteredViolations =
+        violations && isFiltered
+          ? violations.filter((v) => matchesNet(v) && matchesType(v))
+          : violations;
+      const violationsTruncated = isFiltered
+        ? (violations ? violations.length < totalCount : false) ||
+          (filteredViolations?.length ?? 0) > maxViolations
+        : (violations ? violations.length < totalCount : false) || totalCount > maxViolations;
+
       return {
         ok: true,
         action: 'detailed_drc',
         api: 'checkDetailed',
-        passed,
-        errorCount: rawErrorCount,
-        warningCount: rawWarnCount,
+        passed: complete && raw.passed !== false && state !== 'failed' && errorCount === 0,
+        state: raw.state,
+        complete,
+        failedItems,
+        totalCount,
+        errorCount,
+        warningCount,
+        byType: Object.fromEntries(byType),
+        ...(isFiltered ? { filteredCount: filteredViolations?.length ?? 0 } : {}),
+        violations: filteredViolations?.slice(0, maxViolations),
+        violationsTruncated,
         nonEmptyGroupCount,
+        groupCountNote: 'groups[].count 为规则分组计数，实际违规总条数请以 totalCount / errorCount / byType 为准',
         groups: sortedGroups.slice(0, 60),
         rawSummary: typeof raw.summary === 'string' ? raw.summary : undefined,
       };
@@ -218,6 +274,8 @@ async function handleDetailedDrc(eda: EDA, input: NativePcbOpInput) {
     ok: true,
     action: 'detailed_drc',
     api: 'check',
+    complete: true,
+    totalCount: errorCount,
     passed,
     errorCount,
     warningCount: 0,
@@ -227,7 +285,7 @@ async function handleDetailedDrc(eda: EDA, input: NativePcbOpInput) {
 }
 
 async function handleRatlines(eda: EDA, input: NativePcbOpInput) {
-  await assertCanvas(eda);
+  const target = await assertCanvas(eda);
   const pcbDoc = eda.pcb_Document as unknown as {
     getCalculatingRatlineStatus?: () => Promise<unknown>;
     startCalculatingRatline?: () => Promise<unknown>;
@@ -235,72 +293,80 @@ async function handleRatlines(eda: EDA, input: NativePcbOpInput) {
   };
   requireState(typeof pcbDoc?.getRatlines === 'function', '当前 EDA 版本不支持 pcb_Document.getRatlines');
 
-  try {
-    const st = await pcbDoc.getCalculatingRatlineStatus?.();
-    const statusText = typeof st === 'string' ? st.toLowerCase() : String((st as Record<string, unknown>)?.status ?? '').toLowerCase();
-    if (!statusText || statusText === 'inactive' || statusText === 'idle' || statusText === 'false') {
-      await pcbDoc.startCalculatingRatline?.();
-      await sleepMs(200);
-    }
-  } catch {
-    /* best effort */
+  const st = await pcbDoc.getCalculatingRatlineStatus?.();
+  const stObj = typeof st === 'object' && st ? (st as Record<string, unknown>) : undefined;
+  const rawStatus = stObj
+    ? (stObj.status ?? stObj.calculating ?? stObj.active ?? '')
+    : (st ?? '');
+  const statusText = String(rawStatus).toLowerCase();
+  if (statusText === 'inactive' || statusText === 'idle' || statusText === 'false' ||
+      (!statusText && pcbDoc.startCalculatingRatline)) {
+    requireState(pcbDoc.startCalculatingRatline && await pcbDoc.startCalculatingRatline() !== false,
+      '飞线计算未启用，无法确认全板连通性');
+    await sleepMs(200);
   }
 
-  const cap = Math.max(50, Math.min(2000, Math.round(input.maxRatlines ?? 500)));
-  const items: Array<Record<string, unknown>> = [];
+  // Bound only the detail payload. Even maxRatlines=0 must query all nets.
+  const cap = Math.max(0, Math.min(120, Math.floor(input.maxRatlines ?? 120)));
+  const ratlines: Array<Record<string, unknown>> = [];
+  const byNet = new Map<string, number>();
+  const zeroLengthByNet = new Map<string, number>();
+  const cursors = new Set<string>();
   let cursor: string | undefined;
-  let truncated = false;
-
-  for (let page = 0; page < 8; page++) {
-    const res = await pcbDoc.getRatlines(cursor ? { cursor, limit: Math.min(500, cap - items.length) } : { limit: Math.min(500, cap) });
-    if (Array.isArray(res)) {
-      for (const r of res) {
-        if (items.length >= cap) {
-          truncated = true;
-          break;
-        }
-        if (r && typeof r === 'object') items.push(r as Record<string, unknown>);
-      }
-      break;
+  let expected: number | undefined;
+  let unroutedCount = 0;
+  let zeroLengthCount = 0;
+  for (;;) {
+    const res = await pcbDoc.getRatlines(cursor ? { cursor, limit: 500 } : { limit: 500 });
+    requireState(res && typeof res === 'object', '飞线读取无有效回执，无法确认全板连通性');
+    const page = res as Record<string, unknown>;
+    const list = Array.isArray(res) ? res : page.items ?? page.ratlines;
+    requireState(Array.isArray(list), '飞线分页缺少明细，无法确认全板连通性');
+    if (typeof page.total === 'number') {
+      requireState(expected === undefined || expected === page.total, '读取中飞线总数变化，请重新核验');
+      expected = page.total;
     }
-    if (res && typeof res === 'object') {
-      const obj = res as Record<string, unknown>;
-      const list = Array.isArray(obj.items)
-        ? obj.items
-        : Array.isArray(obj.ratlines)
-          ? obj.ratlines
-          : [];
-      for (const r of list) {
-        if (items.length >= cap) {
-          truncated = true;
-          break;
-        }
-        if (r && typeof r === 'object') items.push(r as Record<string, unknown>);
+    for (const item of list) {
+      requireState(item && typeof item === 'object', '飞线明细无效，请重新核验');
+      const net = String(item.net ?? item.netName ?? 'UNKNOWN');
+      byNet.set(net, (byNet.get(net) ?? 0) + 1);
+      unroutedCount++;
+      // Coincident endpoints (within 0.001 mil float jitter) can still be disconnected across layers.
+      const isZeroLen =
+        (typeof item.length === 'number' && Number.isFinite(item.length) && item.length <= 1e-3) ||
+        (Number.isFinite(item.start?.x) && Number.isFinite(item.start?.y) &&
+          Number.isFinite(item.end?.x) && Number.isFinite(item.end?.y) &&
+          Math.hypot(item.start.x - item.end.x, item.start.y - item.end.y) <= 1e-3);
+      if (isZeroLen) {
+        zeroLengthCount++;
+        zeroLengthByNet.set(net, (zeroLengthByNet.get(net) ?? 0) + 1);
       }
-      const next = typeof obj.nextCursor === 'string' && obj.nextCursor ? obj.nextCursor : undefined;
-      if (!next || items.length >= cap) {
-        if (next) truncated = true;
-        break;
-      }
-      cursor = next;
-    } else {
-      break;
+      if (ratlines.length < cap) ratlines.push(item);
     }
+    const next = typeof page.nextCursor === 'string' ? page.nextCursor : '';
+    if (page.hasMore === false || (!next && page.hasMore !== true)) break;
+    requireState(next && !cursors.has(next) && list.length > 0, '飞线分页未完成或游标重复，请重新核验');
+    cursors.add(next);
+    cursor = next;
   }
-
-  const byNet: Record<string, number> = {};
-  for (const r of items) {
-    const net = String(r.net ?? r.netName ?? 'UNKNOWN');
-    byNet[net] = (byNet[net] ?? 0) + 1;
-  }
-
+  await assertCanvas(eda, target);
+  requireState(expected === undefined || expected === unroutedCount, '飞线分页数量不完整，请重新核验');
   return {
     ok: true,
     action: 'ratlines',
-    unroutedCount: items.length,
-    truncated,
-    byNet,
-    ratlines: items.slice(0, 120),
+    complete: true,
+    unroutedCount,
+    truncated: unroutedCount > ratlines.length,
+    byNet: Object.fromEntries(byNet),
+    zeroLengthCount,
+    zeroLengthByNet: Object.fromEntries(zeroLengthByNet),
+    ...(zeroLengthCount > 0
+      ? {
+          zeroLengthHint:
+            "检出零长度飞线（多为换层过孔未与走线连通）：EasyEDA Pro v4.1 须先建过孔再建走线，且走线端点坐标需与过孔中心 mil 3 位小数一致；优先使用 eda_pcb_patch(action='apply') 投放过孔与走线",
+        }
+      : {}),
+    ratlines,
   };
 }
 
@@ -310,6 +376,7 @@ async function handleScreenshot(eda: EDA, input: NativePcbOpInput) {
   const baseTabId = (docInfo as unknown as { tabId?: string })?.tabId;
   const ctrl = eda.dmt_EditorControl as unknown as {
     zoomToAll?: (tabId?: string) => Promise<unknown>;
+    zoomToAllPrimitives?: (tabId?: string) => Promise<unknown>;
     zoomToRegion?: (l: number, r: number, t: number, b: number, tabId?: string) => Promise<unknown>;
     openPcb3DPreview?: (tabId?: string) => Promise<string | undefined>;
     waitForDocumentReady?: (tabId: string) => Promise<unknown>;
@@ -319,6 +386,7 @@ async function handleScreenshot(eda: EDA, input: NativePcbOpInput) {
 
   let targetTab = baseTabId;
   let opened3dTab: string | undefined;
+  let zoomApplied = false;
 
   try {
     if (input.mode3d === true) {
@@ -331,15 +399,41 @@ async function handleScreenshot(eda: EDA, input: NativePcbOpInput) {
       }
     } else if (input.zoomRegionMm && typeof ctrl?.zoomToRegion === 'function') {
       const zr = input.zoomRegionMm;
-      await ctrl.zoomToRegion(toMil(zr.minXMm), toMil(zr.maxXMm), toMil(zr.maxYMm), toMil(zr.minYMm), targetTab);
-      await sleepMs(150);
+      const left = toMil(Math.min(zr.minXMm, zr.maxXMm));
+      const right = toMil(Math.max(zr.minXMm, zr.maxXMm));
+      const top = toMil(Math.max(zr.minYMm, zr.maxYMm));
+      const bottom = toMil(Math.min(zr.minYMm, zr.maxYMm));
+      const attempts: Array<() => Promise<unknown>> = [
+        () => ctrl.zoomToRegion!(left, right, top, bottom, targetTab),
+        ...(targetTab ? [() => ctrl.zoomToRegion!(left, right, top, bottom)] : []),
+        () => ctrl.zoomToRegion!(left, right, bottom, top, targetTab),
+        ...(targetTab ? [() => ctrl.zoomToRegion!(left, right, bottom, top)] : []),
+      ];
+      for (const tryZoom of attempts) {
+        try {
+          const zRes = await tryZoom();
+          if (zRes !== false) {
+            zoomApplied = true;
+            break;
+          }
+        } catch {
+          /* retry next signature / active tab */
+        }
+      }
+      await sleepMs(350);
+    } else if (typeof ctrl?.zoomToAllPrimitives === 'function') {
+      await ctrl.zoomToAllPrimitives(targetTab).catch(() => undefined);
+      await sleepMs(200);
     } else if (typeof ctrl?.zoomToAll === 'function') {
-      await ctrl.zoomToAll(targetTab);
-      await sleepMs(150);
+      await ctrl.zoomToAll(targetTab).catch(() => undefined);
+      await sleepMs(200);
     }
 
     requireState(typeof ctrl?.getCurrentRenderedAreaImage === 'function', '当前版本不支持 getCurrentRenderedAreaImage');
-    const rawImg = await ctrl.getCurrentRenderedAreaImage(targetTab);
+    let rawImg = await ctrl.getCurrentRenderedAreaImage(targetTab);
+    if (!rawImg && targetTab) {
+      rawImg = await ctrl.getCurrentRenderedAreaImage();
+    }
     let dataUrl = '';
     if (typeof rawImg === 'string') {
       dataUrl = rawImg;
@@ -356,6 +450,8 @@ async function handleScreenshot(eda: EDA, input: NativePcbOpInput) {
       ok: true,
       action: 'screenshot',
       mode: input.mode3d === true ? '3d' : '2d',
+      zoomApplied,
+      ...(input.zoomRegionMm ? { zoomRegionMm: input.zoomRegionMm } : {}),
       hasImage: dataUrl.length > 0,
       imageBytesApprox: Math.round((dataUrl.length * 3) / 4),
       dataUrl,
@@ -406,25 +502,76 @@ async function handleExport(eda: EDA, input: NativePcbOpInput) {
   const sysFs = eda.sys_FileSystem as unknown as {
     saveFileToFileSystem?: (dir: string, f: unknown, name: string) => Promise<unknown>;
   };
+  const resolvedFileName = input.fileName?.trim() || (file as { name?: string })?.name || defaultName;
+  const reportedSize =
+    typeof (file as { size?: number })?.size === 'number' ? (file as { size: number }).size : undefined;
   let savedPath: string | null = null;
-  if (input.outputDir && typeof sysFs?.saveFileToFileSystem === 'function') {
-    const fileName = input.fileName?.trim() || (file as { name?: string })?.name || defaultName;
-    const rawDir = input.outputDir;
-    const dirUri =
-      rawDir.endsWith('/') || rawDir.endsWith('\\')
-        ? rawDir
-        : `${rawDir}${rawDir.includes('\\') ? '\\' : '/'}`;
-    const saved = await sysFs.saveFileToFileSystem(dirUri, file, fileName);
-    requireState(saved === true, `导出文件落盘失败：${dirUri}${fileName}`);
-    savedPath = `${rawDir.replace(/[\\/]+$/, '')}/${fileName}`;
+
+  if (input.outputDir) {
+    let saved = false;
+    if (typeof sysFs?.saveFileToFileSystem === 'function') {
+      const rawDir = input.outputDir;
+      const dirUri =
+        rawDir.endsWith('/') || rawDir.endsWith('\\')
+          ? rawDir
+          : `${rawDir}${rawDir.includes('\\') ? '\\' : '/'}`;
+      try {
+        saved = (await sysFs.saveFileToFileSystem(dirUri, file, resolvedFileName)) === true;
+      } catch {
+        saved = false;
+      }
+      if (saved) {
+        savedPath = `${rawDir.replace(/[\\/]+$/, '')}/${resolvedFileName}`;
+      }
+    }
+
+    if (!saved) {
+      const MAX_HOST_SAVE_BYTES = 25 * 1024 * 1024;
+      let buf: Uint8Array | null = null;
+      if (file && typeof file === 'object' && typeof (file as Blob).arrayBuffer === 'function') {
+        buf = new Uint8Array(await (file as Blob).arrayBuffer());
+      } else if (file instanceof Uint8Array) {
+        buf = file;
+      } else if (file instanceof ArrayBuffer) {
+        buf = new Uint8Array(file);
+      } else if (typeof file === 'string') {
+        buf = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(file) : null;
+      }
+      requireState(buf !== null, `导出文件落盘失败且无法提取二进制内容：${resolvedFileName}`);
+      requireState(
+        buf.length <= MAX_HOST_SAVE_BYTES,
+        `导出文件超过 25 MB 宿主回传上限（${buf.length} 字节），且 saveFileToFileSystem 未成功落盘`,
+      );
+      const chunks: string[] = [];
+      for (let i = 0; i < buf.length; i += 0x8000) {
+        chunks.push(String.fromCharCode(...buf.subarray(i, Math.min(i + 0x8000, buf.length))));
+      }
+      const fileBase64 =
+        typeof btoa === 'function'
+          ? btoa(chunks.join(''))
+          : typeof Buffer !== 'undefined'
+            ? Buffer.from(buf).toString('base64')
+            : '';
+      requireState(fileBase64.length > 0 || buf.length === 0, `导出文件 Base64 编码失败：${resolvedFileName}`);
+      return {
+        ok: true,
+        action: 'export',
+        kind,
+        fileName: resolvedFileName,
+        size: reportedSize ?? buf.length,
+        savedPath: null,
+        needsHostSave: true,
+        fileBase64,
+      };
+    }
   }
 
   return {
     ok: true,
     action: 'export',
     kind,
-    fileName: (file as { name?: string })?.name ?? defaultName,
-    size: typeof (file as { size?: number })?.size === 'number' ? (file as { size: number }).size : undefined,
+    fileName: resolvedFileName,
+    size: reportedSize,
     savedPath,
   };
 }

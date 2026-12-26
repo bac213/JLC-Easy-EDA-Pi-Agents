@@ -4,6 +4,7 @@ import type { Proposal } from './peripheralPolicy.js';
 import type { PointNm } from './peripheralTypes.js';
 import type { ApprovedCopperStroke, ApprovedVia } from './pcbCanvasTx.js';
 import {
+  DEFAULT_VIA_SPEC_NM,
   route3DWithRustWorker,
   type CoarsePartBoxInput,
   type CoarseVoxelMapOutput,
@@ -173,8 +174,8 @@ export async function previewCopperMaterialized(
   const rawSignalLayers = resolveDefaultRoutingLayers(scene);
   const signalLayers = [...new Set([anchorLayer, ...rawSignalLayers.filter((id) => id !== anchorLayer)])].slice(0, 8);
 
-  const viaHoleNm = data.viaSpec?.holeNm ?? 250_000;
-  const viaDiameterNm = data.viaSpec?.diameterNm ?? 450_000;
+  const viaHoleNm = data.viaSpec?.holeNm ?? DEFAULT_VIA_SPEC_NM.holeNm;
+  const viaDiameterNm = data.viaSpec?.diameterNm ?? DEFAULT_VIA_SPEC_NM.diameterNm;
   const allowVias = signalLayers.length > 1;
 
   // Compute tight local window around anchor + all placed parts (+ 8 mm margin), clipped to board

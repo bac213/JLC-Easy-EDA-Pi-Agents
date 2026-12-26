@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { boxInsideBoardPolygonNm, convexPolyInsideBoardPolygonNm } from './boardGeometry.js';
 import type { BoundsNm } from './padBounds.js';
 import type { PointNm } from './peripheralTypes.js';
-import { moveBox } from './pose.js';
+import { mirrorBoundsY, moveBox } from './pose.js';
 import { clear, contains, EDGE, expand, NM, type Body, type Scene } from './scene.js';
 
 export interface PcbPartMoveOp {
@@ -38,6 +38,13 @@ export interface PcbViaAddOp {
   yMm: number;
   holeMm: number;
   diameterMm: number;
+}
+
+export interface PcbViaModifyOp {
+  id: string;
+  holeMm: number;
+  diameterMm: number;
+  net?: string;
 }
 
 export interface PcbPourAddOp {
@@ -73,6 +80,7 @@ export interface PcbPatch {
   addTracks?: PcbTrackAddOp[];
   deleteTrackIds?: string[];
   addVias?: PcbViaAddOp[];
+  modifyVias?: PcbViaModifyOp[];
   deleteViaIds?: string[];
   addPours?: PcbPourAddOp[];
   deletePourIds?: string[];
@@ -108,6 +116,7 @@ export interface PcbPatchValidationResult {
     addTrackSegments: number;
     deleteTracks: number;
     addVias: number;
+    modifyVias?: number;
     deleteVias: number;
     addPours: number;
     deletePours: number;
@@ -138,7 +147,7 @@ export function isValidCopperLayer(layer: number): boolean {
 /**
  * Compute exact transformed bounds for a component moved to `(xMm, yMm, rotationDeg, layer)`.
  * Uses EasyEDA Pro's Y-up CCW convention for arbitrary angles (exact 90° steps via `moveBox`,
- * general angle via 4-corner rotation around insertion point + optional X-mirror when flipping side).
+ * general angle via 4-corner rotation around insertion point + optional Y-mirror `M_y` when flipping side).
  */
 export interface ObbMm {
   cx: number;
@@ -505,12 +514,7 @@ export function transformPartSubObbMm(
         maxYNm: subBox.maxYNm - part.yNm,
       };
   if (flipped) {
-    localBox = {
-      minXNm: -localBox.maxXNm,
-      minYNm: localBox.minYNm,
-      maxXNm: -localBox.minXNm,
-      maxYNm: localBox.maxYNm,
-    };
+    localBox = mirrorBoundsY(localBox);
   }
 
   const effRot = wasNonCardinal
@@ -553,9 +557,9 @@ export function computeMovedPartBoundsNm(
   const origRot = normalizeAngleDeg(part.rotation);
   const nextRot = targetRotationDeg !== undefined ? normalizeAngleDeg(targetRotationDeg) : origRot;
   const obb = transformPartSubObbMm(part, part.bounds, targetXMm, targetYMm, nextRot, nextLayer);
-  // Exact non-commutative composition:
+  // Exact non-commutative composition (EasyEDA Pro native Bottom = R(rot) * M_y):
   // Unflipped: R(nextRot - origRot) * R(origRot) * F = R(nextRot) * F
-  // Flipped across X: R(nextRot) * M_x * R(-origRot) * (R(origRot) * F) = R(nextRot + origRot) * M_x * localBox
+  // Flipped across X-axis (M_y): R(nextRot) * M_y * R(-origRot) * (R(origRot) * F) = R(nextRot + origRot) * M_y * localBox
   const effRot = flipped
     ? (((nextRot + origRot) % 360) + 360) % 360
     : (((nextRot - origRot) % 360) + 360) % 360;
@@ -568,12 +572,7 @@ export function computeMovedPartBoundsNm(
       maxYNm: part.bounds.maxYNm - part.yNm,
     };
     if (flipped) {
-      localBox = {
-        minXNm: -localBox.maxXNm,
-        minYNm: localBox.minYNm,
-        maxXNm: -localBox.minXNm,
-        maxYNm: localBox.maxYNm,
-      };
+      localBox = mirrorBoundsY(localBox);
     }
     const worldBefore: BoundsNm = {
       minXNm: part.xNm + localBox.minXNm,
@@ -638,12 +637,7 @@ export function transformPartSubBoxNm(
     maxYNm: subBox.maxYNm - part.yNm,
   };
   if (flipped) {
-    localBox = {
-      minXNm: -localBox.maxXNm,
-      minYNm: localBox.minYNm,
-      maxXNm: -localBox.minXNm,
-      maxYNm: localBox.maxYNm,
-    };
+    localBox = mirrorBoundsY(localBox);
   }
   if (effRot === 0 || effRot === 90 || effRot === 180 || effRot === 270) {
     const worldBefore: BoundsNm = {
@@ -706,6 +700,7 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     : 0;
   const deleteTracks = Array.isArray(patch.deleteTrackIds) ? patch.deleteTrackIds.length : 0;
   const addVias = Array.isArray(patch.addVias) ? patch.addVias.length : 0;
+  const modifyVias = Array.isArray(patch.modifyVias) ? patch.modifyVias.length : 0;
   const deleteVias = Array.isArray(patch.deleteViaIds) ? patch.deleteViaIds.length : 0;
   const addPours = Array.isArray(patch.addPours) ? patch.addPours.length : 0;
   const deletePours = Array.isArray(patch.deletePourIds) ? patch.deletePourIds.length : 0;
@@ -718,6 +713,7 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     addTrackSegments +
     deleteTracks +
     addVias +
+    modifyVias +
     deleteVias +
     addPours +
     deletePours +
@@ -730,6 +726,7 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     addTrackSegments,
     deleteTracks,
     addVias,
+    ...(modifyVias > 0 ? { modifyVias } : {}),
     deleteVias,
     addPours,
     deletePours,
@@ -1102,6 +1099,26 @@ export function validatePcbPatchOffline(
           break;
         }
       }
+    }
+  }
+
+  for (let idx = 0; idx < (patch.modifyVias ?? []).length; idx++) {
+    const mv = patch.modifyVias![idx];
+    if (!mv || typeof mv.id !== 'string' || !mv.id.trim()) {
+      errors.push(`modifyVias[${idx}] 缺少有效过孔图元 id`);
+      continue;
+    }
+    if (
+      !Number.isFinite(mv.holeMm) ||
+      !Number.isFinite(mv.diameterMm) ||
+      mv.holeMm < 0.1 ||
+      mv.holeMm > 3.0 ||
+      mv.diameterMm > 4.0 ||
+      mv.diameterMm < mv.holeMm + 0.1 - 1e-6
+    ) {
+      errors.push(
+        `modifyVias[${idx}] (${mv.id}) 过孔内外径非法 (${mv.holeMm}/${mv.diameterMm} mm；须满足 0.10≤内径≤3.00 且 外径≥内径+0.10 mm)`,
+      );
     }
   }
 

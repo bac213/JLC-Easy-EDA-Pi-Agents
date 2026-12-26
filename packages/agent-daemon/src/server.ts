@@ -152,6 +152,7 @@ import {
 } from './tools/distilledRagPack.js';
 import {
   buildEdaRpcHint,
+  CanvasLockBusyError,
   CanvasLockCancelledError,
   clearNetlistCache,
   collectSchematicPlacementsReadOnly,
@@ -167,12 +168,19 @@ import {
 } from './tools/edaInspectService.js';
 import {
   connectSchematicNets,
+  readPhysicalPinGroups,
   editSchematicPrimitives,
   placeSchematicComponents,
   type ConnectSchematicInput,
   type EditSchematicInput,
   type PlaceSchematicInput,
 } from './tools/edaSchematicWriteService.js';
+import {
+  commitSchBlockSandbox,
+  sandboxSchBlock,
+  type SchBlockCommitInput,
+  type SchBlockSandboxInput,
+} from './tools/schBlockSandbox.js';
 import {
   auditSchematic,
   tidySchematic,
@@ -1816,6 +1824,10 @@ export async function startDaemon(
           }
           const touchesLocks = body?.locked_refs !== undefined;
           const hasDesignConstraintFields =
+            body?.assembly_sides !== undefined ||
+            body?.default_via_hole_mm !== undefined ||
+            body?.default_via_diameter_mm !== undefined ||
+            body?.default_via === true ||
             Array.isArray(body?.net_rules) ||
             Array.isArray(body?.assembly_clearances) ||
             Array.isArray(body?.protected_exits) ||
@@ -1870,7 +1882,7 @@ export async function startDaemon(
         if (routePath === '/api/eda/pcb/blocks/build') {
           return {
             allowedRoles: ['pcb_floorplan', 'pcb_layout', 'general'],
-            checkModuleScope: body?.action !== 'list',
+            checkModuleScope: body?.action !== 'list' && !(body?.action === 'delete' && body?.clear_all === true),
           };
         }
         if (routePath === '/api/eda/pcb/tools/save') {
@@ -3908,6 +3920,12 @@ export async function startDaemon(
             ...(body.assembly_sides === 'single_top' || body.assembly_sides === 'double_sided'
               ? { assembly_sides: body.assembly_sides }
               : {}),
+            ...(typeof body.default_via_hole_mm === 'number' && Number.isFinite(body.default_via_hole_mm)
+              ? { default_via_hole_mm: body.default_via_hole_mm }
+              : {}),
+            ...(typeof body.default_via_diameter_mm === 'number' && Number.isFinite(body.default_via_diameter_mm)
+              ? { default_via_diameter_mm: body.default_via_diameter_mm }
+              : {}),
             ...(Array.isArray(body.locked_refs)
               ? { locked_refs: sanitizeAgentSource(body.locked_refs, 'agent') as PcbConstraintsPatch['locked_refs'] }
               : {}),
@@ -4071,6 +4089,7 @@ export async function startDaemon(
             }
           }
           const removal: PcbConstraintsRemoval = {
+            ...(body.default_via === true ? { default_via: true } : {}),
             ...(Array.isArray(body.locked_refs) ? { locked_refs: body.locked_refs } : {}),
             ...(Array.isArray(body.assembly_clearances) ? { assembly_clearances: body.assembly_clearances } : {}),
             ...(Array.isArray(body.protected_exits) ? { protected_exits: body.protected_exits } : {}),
@@ -4499,17 +4518,26 @@ export async function startDaemon(
         const requestedSession =
           typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
         const replaceExisting = body.replace_existing === true || body.replaceExisting === true;
-        const result = await applyPcbBoardOutline(options.pcbCliOverride ?? bridge, withCanvasLock, {
-          shape,
-          widthMm,
-          heightMm,
-          ...(originXRaw !== undefined && Number.isFinite(Number(originXRaw)) ? { originXMm: Number(originXRaw) } : {}),
-          ...(originYRaw !== undefined && Number.isFinite(Number(originYRaw)) ? { originYMm: Number(originYRaw) } : {}),
-          ...(cornerMm !== undefined && Number.isFinite(cornerMm) ? { cornerMm } : {}),
-          ...(lineWidthRaw !== undefined && Number.isFinite(Number(lineWidthRaw)) ? { lineWidthMm: Number(lineWidthRaw) } : {}),
-          replaceExisting,
-          preferredSession: requestedSession,
-        });
+        const result = await applyPcbBoardOutline(
+          options.pcbCliOverride ?? bridge,
+          (fn) =>
+            withCanvasLock(fn, {
+              operation: 'set_board_outline',
+              acquireTimeoutMs: 15_000,
+              isCancelled: isClientDisconnected,
+            }),
+          {
+            shape,
+            widthMm,
+            heightMm,
+            ...(originXRaw !== undefined && Number.isFinite(Number(originXRaw)) ? { originXMm: Number(originXRaw) } : {}),
+            ...(originYRaw !== undefined && Number.isFinite(Number(originYRaw)) ? { originYMm: Number(originYRaw) } : {}),
+            ...(cornerMm !== undefined && Number.isFinite(cornerMm) ? { cornerMm } : {}),
+            ...(lineWidthRaw !== undefined && Number.isFinite(Number(lineWidthRaw)) ? { lineWidthMm: Number(lineWidthRaw) } : {}),
+            replaceExisting,
+            preferredSession: requestedSession,
+          },
+        );
         if (result.ok === false) {
           sendJson(409, result);
           return;
@@ -4544,7 +4572,30 @@ export async function startDaemon(
         }
         sendJson(200, result);
       } catch (e) {
-        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+        if (e instanceof CanvasLockBusyError) {
+          sendJson(503, {
+            ok: false,
+            code: 'CANVAS_BUSY',
+            commit_state: 'NOT_COMMITTED',
+            holder_operation: e.holderOperation,
+            held_for_ms: e.heldForMs,
+            waited_ms: e.waitedMs,
+            queue_depth: e.queueDepth,
+            error: e.message,
+          });
+          return;
+        }
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/time[ -]?out|timed out|超时/i.test(msg)) {
+          sendJson(504, {
+            ok: false,
+            code: 'WRITE_UNCONFIRMED',
+            commit_state: 'UNCONFIRMED',
+            error: `${msg}（板框写入可能已落盘；重调同尺寸参数将触发几何幂等返回 COMMITTED，或先调 cli.board_outline_read 回读）`,
+          });
+          return;
+        }
+        sendJson(400, { ok: false, error: msg });
       }
       return;
     }
@@ -4576,7 +4627,7 @@ export async function startDaemon(
         const rbac = enforceAgentRbac({
           allowedRoles: ['pcb_floorplan', 'pcb_layout', 'general'],
           body,
-          checkModuleScope: body.action !== 'list',
+          checkModuleScope: body.action !== 'list' && !(body.action === 'delete' && body.clear_all === true),
         });
         if (!rbac.ok) {
           return;
@@ -4594,6 +4645,30 @@ export async function startDaemon(
         const cwd = resolveTrustedPcbCwd(body, rbac.resolved);
         if (body.action === 'list') {
           sendJson(200, { ok: true, blocks: blockFirst.listBlocks(cwd) });
+          return;
+        }
+        if (body.action === 'delete') {
+          if (callerRole === 'pcb_layout' && body.clear_all === true) {
+            sendJson(403, {
+              ok: false,
+              code: 'role_forbidden_action',
+              error: '权限拦截：pcb_layout 禁止 clear_all 清空全工程拼块缓存，仅可删除自身绑定模块',
+            });
+            return;
+          }
+          const del = blockFirst.deleteBlocks({
+            workspaceDir: cwd,
+            block_id:
+              typeof body.block_id === 'string'
+                ? body.block_id
+                : typeof body.blockId === 'string'
+                  ? body.blockId
+                  : undefined,
+            block_ids: Array.isArray(body.block_ids) ? (body.block_ids as string[]) : undefined,
+            clear_all: body.clear_all === true,
+            allowedModuleId: callerRole === 'pcb_layout' ? boundModuleId : undefined,
+          });
+          sendJson(200, del);
           return;
         }
         const blockId =
@@ -4684,6 +4759,9 @@ export async function startDaemon(
           domain: typeof body.domain === 'string' ? (body.domain as ModuleBlock['domain']) : undefined,
           heat_weight: typeof body.heat_weight === 'number' && Number.isFinite(body.heat_weight) ? body.heat_weight : undefined,
           pinned_world_pos_mm: pinnedWorldPosMm,
+          neighbor_block_ids: Array.isArray(body.neighbor_block_ids)
+            ? (body.neighbor_block_ids as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : undefined,
           params:
             body.params && typeof body.params === 'object' && !Array.isArray(body.params)
               ? (body.params as Record<string, unknown>)
@@ -4781,11 +4859,35 @@ export async function startDaemon(
           ...(virtualBoardMm ? { virtualBoardMm } : {}),
           ...(seedOriginsMm ? { seedOriginsMm } : {}),
           ...(seedRotationsDeg ? { seedRotationsDeg } : {}),
+          ...(Array.isArray(body.pinned_block_ids)
+            ? {
+                pinnedBlockIds: (body.pinned_block_ids as unknown[])
+                  .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                  .map((x) => x.trim()),
+              }
+            : {}),
           ...(typeof body.steps === 'number' && Number.isFinite(body.steps) ? { steps: body.steps } : {}),
         };
+        const zoomRegionMm =
+          body.zoom_region_mm && typeof body.zoom_region_mm === 'object' && !Array.isArray(body.zoom_region_mm)
+            ? (() => {
+                const z = body.zoom_region_mm as Record<string, unknown>;
+                const minXMm = Number(z.minXMm ?? z.min_x_mm);
+                const minYMm = Number(z.minYMm ?? z.min_y_mm);
+                const maxXMm = Number(z.maxXMm ?? z.max_x_mm);
+                const maxYMm = Number(z.maxYMm ?? z.max_y_mm);
+                return Number.isFinite(minXMm) && Number.isFinite(minYMm) && Number.isFinite(maxXMm) && Number.isFinite(maxYMm)
+                  ? { minXMm, minYMm, maxXMm, maxYMm }
+                  : undefined;
+              })()
+            : undefined;
         const result = await blockFirst.packBlocks({
           block_ids: Array.isArray(body.block_ids) ? (body.block_ids as string[]) : undefined,
           options: opts,
+          ...(zoomRegionMm ? { zoom_region_mm: zoomRegionMm } : {}),
+          ...(typeof body.include_local_copper_visual === 'boolean'
+            ? { include_local_copper_visual: body.include_local_copper_visual }
+            : {}),
           apply: wantsApply,
           workspaceDir: cwd,
           session: typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined,
@@ -4795,6 +4897,7 @@ export async function startDaemon(
           applied: result.applied ?? false,
           ...(result.staged_id ? { staged_id: result.staged_id } : {}),
           ...(result.checkpoint_id ? { checkpoint_id: result.checkpoint_id } : {}),
+          diagnostics: result.diagnostics,
           metrics: result.packed.metrics,
           ...(result.packed.macroPrior ? { macro_prior: result.packed.macroPrior } : {}),
           ...(body.include_ascii === true ? { ascii_map: result.packed.asciiMap, legend: result.packed.legend } : {}),
@@ -4809,6 +4912,7 @@ export async function startDaemon(
             variant_id: pb.variantId,
             origin_mm: [pb.originXMm, pb.originYMm],
             rotation_deg: pb.rotationDeg,
+            pinned: pb.pinned,
             fill_ratio: pb.fillRatio,
             aabb_mm: pb.aabb,
             collision_rect_count: pb.collisionRects.length,
@@ -4842,8 +4946,22 @@ export async function startDaemon(
           return;
         }
         if (action === 'review_staged') {
+          const zoomRegionMm =
+            body.zoom_region_mm && typeof body.zoom_region_mm === 'object' && !Array.isArray(body.zoom_region_mm)
+              ? (() => {
+                  const z = body.zoom_region_mm as Record<string, unknown>;
+                  const minXMm = Number(z.minXMm ?? z.min_x_mm);
+                  const minYMm = Number(z.minYMm ?? z.min_y_mm);
+                  const maxXMm = Number(z.maxXMm ?? z.max_x_mm);
+                  const maxYMm = Number(z.maxYMm ?? z.max_y_mm);
+                  return Number.isFinite(minXMm) && Number.isFinite(minYMm) && Number.isFinite(maxXMm) && Number.isFinite(maxYMm)
+                    ? { minXMm, minYMm, maxXMm, maxYMm }
+                    : undefined;
+                })()
+              : undefined;
           const rev = await blockFirst.reviewStagedPatch({
             staged_id: typeof body.staged_id === 'string' ? body.staged_id : undefined,
+            ...(zoomRegionMm ? { zoom_region_mm: zoomRegionMm } : {}),
             workspaceDir: cwd,
             session,
           });
@@ -4893,6 +5011,9 @@ export async function startDaemon(
             ...(typeof body.schematic_uuid === 'string' ? { schematicUuid: body.schematic_uuid } : {}),
             ...(typeof body.force === 'boolean' ? { force: body.force } : {}),
             ...(typeof body.include_groups === 'boolean' ? { includeGroups: body.include_groups } : {}),
+            ...(typeof body.filter_net === 'string' && body.filter_net.trim() ? { filterNet: body.filter_net.trim() } : {}),
+            ...(typeof body.filter_type === 'string' && body.filter_type.trim() ? { filterType: body.filter_type.trim() } : {}),
+            ...(typeof body.limit === 'number' && Number.isFinite(body.limit) ? { maxViolations: body.limit } : {}),
             ...(typeof body.max_ratlines === 'number' ? { maxRatlines: body.max_ratlines } : {}),
             ...(typeof body.mode_3d === 'boolean' ? { mode3d: body.mode_3d } : {}),
             ...(body.zoom_region_mm && typeof body.zoom_region_mm === 'object' && !Array.isArray(body.zoom_region_mm)
@@ -4965,6 +5086,19 @@ export async function startDaemon(
         });
         sendJson(200, res);
       } catch (e) {
+        if (e instanceof CanvasLockBusyError) {
+          sendJson(503, {
+            ok: false,
+            code: 'CANVAS_BUSY',
+            commit_state: 'NOT_COMMITTED',
+            holder_operation: e.holderOperation,
+            held_for_ms: e.heldForMs,
+            waited_ms: e.waitedMs,
+            queue_depth: e.queueDepth,
+            error: e.message,
+          });
+          return;
+        }
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
       return;
@@ -5024,7 +5158,7 @@ export async function startDaemon(
         }
         const spec = blockFirst.getToolSpec(toolId, wantsSource);
         if (!spec) {
-          sendJson(404, { ok: false, error: `库 5 未找到工具：${toolId}` });
+          sendJson(404, { ok: false, error: `PCB 脚本工具库未找到工具：${toolId}` });
           return;
         }
         sendJson(200, { ok: true, spec });
@@ -5081,6 +5215,19 @@ export async function startDaemon(
         });
         sendJson(result.ok === false ? 400 : 200, result);
       } catch (e) {
+        if (e instanceof CanvasLockBusyError) {
+          sendJson(503, {
+            ok: false,
+            code: 'CANVAS_BUSY',
+            commit_state: 'NOT_COMMITTED',
+            holder_operation: e.holderOperation,
+            held_for_ms: e.heldForMs,
+            waited_ms: e.waitedMs,
+            queue_depth: e.queueDepth,
+            error: e.message,
+          });
+          return;
+        }
         sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
       }
       return;
@@ -6852,16 +6999,24 @@ export async function startDaemon(
           return;
         }
         if (urlPath === '/api/eda/inspect/netlist') {
-          const result = await queryNetlist(bridge, {
+          const options = {
             designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
             nets: Array.isArray(body.nets) ? body.nets.map(String) : undefined,
             search: typeof body.search === 'string' ? body.search : undefined,
-            detail: body.detail === 'full' ? 'full' : 'compact',
+            detail: body.detail === 'full' ? 'full' as const : 'compact' as const,
             include_neighbors: body.include_neighbors !== false,
             include_auto_nets: body.include_auto_nets === true,
             limit: typeof body.limit === 'number' ? body.limit : undefined,
             refresh: body.refresh === true,
-          });
+          };
+          const target = typeof body.physical_page === 'string' ? body.physical_page.trim() : '';
+          const result = target && options.designators?.length
+            ? await withReqCanvasLock(async () => {
+                const physical = await readPhysicalPinGroups(bridge, target, options.designators!);
+                const netlist = await queryNetlist(bridge, { ...options, refresh: true, full_designators: true });
+                return { ...netlist, physical };
+              })
+            : await queryNetlist(bridge, options);
           sendJson(200, result);
           return;
         }
@@ -7129,6 +7284,19 @@ export async function startDaemon(
         if (urlPath === '/api/eda/sch/place') {
           const result = await withReqCanvasLock(() =>
             placeSchematicComponents(bridge, body as unknown as PlaceSchematicInput),
+          );
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/sch/block-sandbox') {
+          // Pure in-memory local block sandbox + PNG preview (0 EasyEDA canvas writes, no lock needed)
+          const result = await sandboxSchBlock(body as unknown as SchBlockSandboxInput);
+          sendJson(200, result);
+          return;
+        }
+        if (urlPath === '/api/eda/sch/block-commit') {
+          const result = await withReqCanvasLock(() =>
+            commitSchBlockSandbox(bridge, body as unknown as SchBlockCommitInput),
           );
           sendJson(200, result);
           return;
@@ -9466,6 +9634,8 @@ export async function startDaemon(
           ? process.env.PORT
           : undefined;
   const targetPort = rawPort !== undefined ? Number(rawPort) : DEFAULT_PORT_START;
+  // Exceed client PCB write HTTP timeout (330 s) so long serial canvas patches never drop mid-flight.
+  server.requestTimeout = 360_000;
   const started = await new Promise<boolean>((resolve) => {
     server.once('error', () => resolve(false));
     server.listen(targetPort, '127.0.0.1', () => resolve(true));

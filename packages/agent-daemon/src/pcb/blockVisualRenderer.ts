@@ -32,6 +32,7 @@ import {
   type ObbMm,
 } from './pcbPatch.js';
 import type { PointNm } from './peripheralTypes.js';
+import { computePartRelativeTransform, transformPartOffset } from './pose.js';
 import type { Body, Scene } from './scene.js';
 
 export interface ColorBlockRenderResult {
@@ -45,11 +46,20 @@ export interface ColorBlockRenderResult {
     rot: number;
     fillRatio: number;
     aabbMm: string;
+    sideTag?: 'T' | 'B' | 'T+B';
   }>;
+  collisionLegend?: Array<{
+    id: string;
+    blockA: string;
+    blockB: string;
+    layer: 'top' | 'bottom' | 'both';
+    overlapMm: string;
+  }>;
+  powerRailsSummary?: string;
 }
 
 const GND_RE = /^(gnd|agnd|dgnd|pgnd|vss|avss|dvss|gnd\d*|0v|earth|chassis)$/i;
-const PWR_RE = /^(\+?\d+(\.\d+)?v\d*|\+?\dv\d+|vcc|vdd|vdda|vddd|vbus|vin|vout|vbat|vsys|avdd|dvdd|pwr|3v3|5v|12v|1v8|2v5)/i;
+const PWR_RE = /^([+-]?\d+(\.\d+)?v\d*|[+-]?\dv\d+|vcc|vdd|vee|vdda|vddd|avee|dvee|vbus|vin|vout|vbat|vsys|avdd|dvdd|pwr|3v3|5v|12v|1v8|2v5)/i;
 const CLK_DIFF_RE = /(clk|clock|xtal|osc|mclk|bclk|sclk|lrclk|hse|lse|xin|xout|usb_d[pm]|d[+-]$|dp$|dm$|tx[pn]$|rx[pn]$|can[hl]$|lvds|diff)/i;
 const BUS_RE = /(spi|i2c|uart|sda|scl|mosi|miso|txd|rxd|swdio|swclk|jtag|sdio|qspi|i2s|csn?|nss)/i;
 const ANA_RF_RE = /(vref|adc|dac|ain|aout|ana|analog|rf|ant|mic|aud|spk|opamp|sense|if_|lo_)/i;
@@ -192,8 +202,86 @@ function drawRulers(
   ctx.textBaseline = 'top';
   ctx.fillStyle = '#64748B';
   ctx.font = '10px sans-serif';
-  ctx.fillText('mm', 8, plotTop - 16);
+  ctx.fillText('mm', Math.max(8, plotLeft - 46), plotTop - 16);
   ctx.restore();
+}
+
+function drawPanelTitleBar(
+  ctx: any,
+  x: number,
+  y: number,
+  title: string,
+  accentColor: string,
+): void {
+  ctx.save();
+  ctx.fillStyle = accentColor;
+  ctx.fillRect(x, y - 8, 4, 16);
+  ctx.fillStyle = '#0F172A';
+  ctx.font = 'bold 13px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, x + 10, y);
+  ctx.restore();
+}
+
+function wrapLegendTokens(
+  ctx: any,
+  prefix: string,
+  tokens: ReadonlyArray<string>,
+  maxWidth: number,
+  font = '12px sans-serif',
+  sep = '  ',
+): string[] {
+  ctx.save();
+  ctx.font = font;
+  if (tokens.length === 0) {
+    ctx.restore();
+    return [prefix];
+  }
+  const lines: string[] = [];
+  let current = prefix;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const joiner = current === prefix ? (prefix === '' || prefix.endsWith(' ') ? '' : ' ') : sep;
+    const candidate = `${current}${joiner}${tok}`;
+    if (current !== '' && current !== prefix && ctx.measureText(candidate).width > maxWidth) {
+      lines.push(current);
+      current = `    ${tok}`;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) lines.push(current);
+  ctx.restore();
+  return lines;
+}
+
+function wrapBlockSwatchRows<T>(
+  ctx: any,
+  items: ReadonlyArray<T>,
+  labelOf: (item: T) => string,
+  maxWidth: number,
+  font = 'bold 11px sans-serif',
+): Array<Array<{ item: T; label: string; entryW: number }>> {
+  ctx.save();
+  ctx.font = font;
+  const rows: Array<Array<{ item: T; label: string; entryW: number }>> = [];
+  let row: Array<{ item: T; label: string; entryW: number }> = [];
+  let rowW = 0;
+  for (const item of items) {
+    const label = labelOf(item);
+    const entryW = 16 + ctx.measureText(label).width + 12;
+    if (row.length > 0 && rowW + entryW > maxWidth) {
+      rows.push(row);
+      row = [];
+      rowW = 0;
+    }
+    row.push({ item, label, entryW });
+    rowW += entryW;
+  }
+  if (row.length > 0) rows.push(row);
+  ctx.restore();
+  return rows;
 }
 
 function drawPillBadge(
@@ -326,6 +414,8 @@ function computeMstEdges(pts: ReadonlyArray<{ x: number; y: number }>): Array<[n
 
 /**
  * Render a local `ModuleBlock` active variant as a crisp multimodal color-block PNG.
+ * Automatically renders side-by-side `TOP (L1) | BOTTOM (L2 · 透视同向)` dual panels when
+ * the block contains BOTH Top (`layer === 1`) and Bottom (`layer === 2`) parts.
  */
 export async function renderLocalBlockColorPng(args: {
   block: ModuleBlock;
@@ -342,57 +432,9 @@ export async function renderLocalBlockColorPng(args: {
       args.block.variants[0];
     if (!variant || variant.partsRel.length === 0) return null;
 
-    const widthPx = 960;
-    const heightPx = 760;
-    const canvas = createCanvas(widthPx, heightPx);
-    const ctx = canvas.getContext('2d');
-
-    // Clean drafting background
-    ctx.fillStyle = '#F8FAFC';
-    ctx.fillRect(0, 0, widthPx, heightPx);
-
-    const plotLeft = 56;
-    const plotTop = 48;
-    const plotRight = widthPx - 28;
-    const plotBottom = heightPx - 88;
-    const plotW = plotRight - plotLeft;
-    const plotH = plotBottom - plotTop;
-
-    const padMarginMm = Math.max(1.8, Math.max(variant.aabb.width, variant.aabb.height) * 0.14);
-    const minX = variant.aabb.minX - padMarginMm;
-    const maxX = variant.aabb.maxX + padMarginMm;
-    const minY = variant.aabb.minY - padMarginMm;
-    const maxY = variant.aabb.maxY + padMarginMm;
-    const spanX = Math.max(4, maxX - minX);
-    const spanY = Math.max(4, maxY - minY);
-    const scale = Math.min(plotW / spanX, plotH / spanY);
-    const cxMm = (minX + maxX) / 2;
-    const cyMm = (minY + maxY) / 2;
-    const toPxX = (xMm: number) => plotLeft + plotW / 2 + (xMm - cxMm) * scale;
-    const toPxY = (yMm: number) => plotTop + plotH / 2 - (yMm - cyMm) * scale;
-
-    // Header bar
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 15px sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    const judgePart =
-      variant.judgeScore !== undefined
-        ? ` | Judge=${variant.judgeScore.toFixed(2)} (${variant.judgeAlertCount ?? 0} alerts)`
-        : '';
-    const routePart = variant.previewRoute
-      ? ` | Route=${variant.previewRoute.routedConns}/${variant.previewRoute.totalConns} ${variant.previewRoute.viaCount}via`
-      : '';
-    ctx.fillText(
-      `BLOCK ${args.block.blockId} [${args.block.strategy}]  ${variant.aabb.width.toFixed(1)}×${variant.aabb.height.toFixed(1)}mm  fill=${Math.round(variant.fillRatio * 100)}%${judgePart}${routePart}`,
-      plotLeft,
-      18,
-    );
-
-    // Drafting area fill & mm rulers
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(plotLeft, plotTop, plotW, plotH);
-    drawRulers(ctx, plotLeft, plotTop, plotW, plotH, minX, maxX, minY, maxY, toPxX, toPxY);
+    const hasTopParts = variant.partsRel.some((p) => p.layer === 1);
+    const hasBottomParts = variant.partsRel.some((p) => p.layer === 2);
+    const isDualPanel = hasTopParts && hasBottomParts;
 
     // Resolve body lookup & transformed physical pads + footprint NPTH holes
     const partByRef = new Map<string, Body>();
@@ -405,7 +447,10 @@ export async function renderLocalBlockColorPng(args: {
       if (pt.signalClass) portSignalClass.set(pt.net, pt.signalClass);
     }
 
-    const netPadCoords = new Map<string, Array<{ xMm: number; yMm: number; ref: string }>>();
+    const netPadCoords = new Map<
+      string,
+      Array<{ xMm: number; yMm: number; ref: string; partLayer: 1 | 2; isPth: boolean }>
+    >();
     const renderedParts: Array<{
       ref: string;
       rel: (typeof variant.partsRel)[number];
@@ -442,20 +487,11 @@ export async function renderLocalBlockColorPng(args: {
           ? transformPartSubObbMm(body, body.bounds, rel.xMm, rel.yMm, rel.rotationDeg, rel.layer)
           : aabbToObbMm(rel.localBoundsMm));
       if (body) {
-        const origRot = normalizeAngleDeg(body.rotation);
-        const flipped = rel.layer !== body.layer;
-        const effRot = flipped
-          ? (((rel.rotationDeg + origRot) % 360) + 360) % 360
-          : (((rel.rotationDeg - origRot) % 360) + 360) % 360;
-        const rad = (effRot * Math.PI) / 180;
-        const cos = Math.cos(rad);
-        const sin = Math.sin(rad);
+        const xf = computePartRelativeTransform(body.layer, normalizeAngleDeg(body.rotation), rel.layer, rel.rotationDeg);
         for (const pin of body.pins) {
-          let lx = (pin.xNm - body.xNm) / 1e6;
-          const ly = (pin.yNm - body.yNm) / 1e6;
-          if (flipped) lx = -lx;
-          const pxMm = rel.xMm + lx * cos - ly * sin;
-          const pyMm = rel.yMm + lx * sin + ly * cos;
+          const [ox, oy] = transformPartOffset((pin.xNm - body.xNm) / 1e6, (pin.yNm - body.yNm) / 1e6, xf);
+          const pxMm = rel.xMm + ox;
+          const pyMm = rel.yMm + oy;
           const padObb = transformPartSubObbMm(body, pin.bounds, rel.xMm, rel.yMm, rel.rotationDeg, rel.layer);
           const net = (pin.net ?? '').trim();
           const gnd = Boolean(net && isGndNet(net));
@@ -473,7 +509,7 @@ export async function renderLocalBlockColorPng(args: {
           });
           if (net && !gnd) {
             const arr = netPadCoords.get(net) ?? [];
-            arr.push({ xMm: pxMm, yMm: pyMm, ref: rel.ref });
+            arr.push({ xMm: pxMm, yMm: pyMm, ref: rel.ref, partLayer: rel.layer, isPth });
             netPadCoords.set(net, arr);
           }
         }
@@ -518,367 +554,78 @@ export async function renderLocalBlockColorPng(args: {
       netLegend.push({ id: i + 1, net: item.net, category: style.label, color: style.color });
     }
 
-    // 1. Draw semi-transparent true rotated OBB component outlines so tilted parts & under-body routing stay crystal clear
-    for (const rp of renderedParts) {
-      const obb = rp.bodyObb;
-      const cxPx = toPxX(obb.cx);
-      const cyPx = toPxY(obb.cy);
-      const w = Math.max(8, obb.halfW * 2 * scale);
-      const h = Math.max(8, obb.halfH * 2 * scale);
+    // Measure dynamic multi-row bottom legend so zero nets are ever truncated
+    const widthPx = isDualPanel ? 1440 : 960;
+    const measureCtx = createCanvas(16, 16).getContext('2d');
+    const widthByNet = variant.previewRoute?.netWidthsMm ?? {};
+    const netTokens = netLegend.map((n) => {
+      const w = widthByNet[n.net];
+      return w !== undefined ? `${n.id}:${n.net}(${w}mm)` : `${n.id}:${n.net}`;
+    });
+    const netLines =
+      netTokens.length > 0
+        ? wrapLegendTokens(measureCtx, 'Nets:', netTokens, widthPx - 36, '12px sans-serif')
+        : ['Nets: (no internal non-GND signal nets)'];
 
-      ctx.save();
-      ctx.translate(cxPx, cyPx);
-      if (isNonCardinalAngleDeg(obb.angleDeg)) {
-        ctx.rotate((-obb.angleDeg * Math.PI) / 180);
-      }
-      if (rp.isLocked) {
-        ctx.fillStyle = 'rgba(226, 232, 240, 0.45)';
-        ctx.strokeStyle = '#475569';
-        ctx.lineWidth = 2.2;
-      } else if (rp.isAnchor) {
-        ctx.fillStyle = 'rgba(219, 234, 254, 0.35)';
-        ctx.strokeStyle = '#1D4ED8';
-        ctx.lineWidth = 2.4;
-      } else if (rp.rel.layer === 2) {
-        ctx.fillStyle = 'rgba(237, 233, 254, 0.42)';
-        ctx.strokeStyle = '#6D28D9';
-        ctx.lineWidth = 2;
-        ctx.setLineDash([5, 3]);
-      } else {
-        ctx.fillStyle = 'rgba(220, 252, 231, 0.42)';
-        ctx.strokeStyle = '#15803D';
-        ctx.lineWidth = 2;
-      }
-      ctx.fillRect(-w / 2, -h / 2, w, h);
-      ctx.strokeRect(-w / 2, -h / 2, w, h);
-      ctx.restore();
-    }
+    const plotTop = isDualPanel ? 74 : 48;
+    const plotH = isDualPanel ? 586 : 624;
+    const legendTopGap = 14;
+    const legendH = Math.max(isDualPanel ? 86 : 74, 16 + 22 + netLines.length * 18 + 12);
+    const heightPx = plotTop + plotH + legendTopGap + legendH;
 
-    // 1b. Draw footprint-internal NPTH positioning holes / slots / cutouts (true rotated orientation)
-    for (const rp of renderedParts) {
-      for (const hole of rp.holes) {
-        const obb = hole.obb;
-        const hcx = toPxX(obb.cx);
-        const hcy = toPxY(obb.cy);
-        const hw = Math.max(5, obb.halfW * 2 * scale);
-        const hh = Math.max(5, obb.halfH * 2 * scale);
-        ctx.save();
-        ctx.translate(hcx, hcy);
-        if (isNonCardinalAngleDeg(obb.angleDeg)) {
-          ctx.rotate((-obb.angleDeg * Math.PI) / 180);
-        }
-        ctx.fillStyle = hole.kind === 'copper' ? '#B45309' : '#1E293B';
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        if (hole.kind !== 'copper' && Math.abs(hw - hh) <= Math.max(hw, hh) * 0.25) {
-          ctx.arc(0, 0, Math.max(3, Math.min(hw, hh) / 2), 0, Math.PI * 2);
-        } else if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(-hw / 2, -hh / 2, hw, hh, hole.kind === 'copper' ? 2 : Math.min(hw, hh) / 2);
-        } else {
-          ctx.rect(-hw / 2, -hh / 2, hw, hh);
-        }
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
+    const canvas = createCanvas(widthPx, heightPx);
+    const ctx = canvas.getContext('2d');
 
-    // 2. Draw exact rotated physical pad rectangles (SMD filled rect; PTH copper rect + inner dark drill circle)
-    for (const rp of renderedParts) {
-      for (const pad of rp.pads) {
-        const px = toPxX(pad.xMm);
-        const py = toPxY(pad.yMm);
-        const obb = pad.obb;
-        const pcx = toPxX(obb.cx);
-        const pcy = toPxY(obb.cy);
-        const rw = Math.max(4.5, obb.halfW * 2 * scale);
-        const rh = Math.max(4.5, obb.halfH * 2 * scale);
-        const meta = pad.net ? netMetaByName.get(pad.net) : undefined;
-        const padFill = pad.gnd ? '#334155' : meta ? meta.color : '#94A3B8';
+    // Clean drafting background
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, widthPx, heightPx);
 
-        ctx.save();
-        ctx.translate(pcx, pcy);
-        if (isNonCardinalAngleDeg(obb.angleDeg)) {
-          ctx.rotate((-obb.angleDeg * Math.PI) / 180);
-        }
-        ctx.fillStyle = padFill;
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        const cornerR = pad.isPth ? Math.min(rw, rh) * 0.42 : Math.min(2.2, Math.min(rw, rh) * 0.2);
-        if (typeof ctx.roundRect === 'function') {
-          ctx.roundRect(-rw / 2, -rh / 2, rw, rh, cornerR);
-        } else {
-          ctx.rect(-rw / 2, -rh / 2, rw, rh);
-        }
-        ctx.fill();
-        ctx.stroke();
+    const panels: Array<{
+      mode: 'all' | 'top' | 'bottom';
+      plotLeft: number;
+      plotW: number;
+      title?: string;
+      accent: string;
+    }> = isDualPanel
+      ? [
+          { mode: 'top', plotLeft: 56, plotW: 650, title: 'TOP (L1)', accent: '#1D4ED8' },
+          { mode: 'bottom', plotLeft: 770, plotW: 650, title: 'BOTTOM (L2 · Thru-View)', accent: '#6D28D9' },
+        ]
+      : [{ mode: 'all', plotLeft: 56, plotW: widthPx - 84, accent: '#1D4ED8' }];
 
-        if (pad.isPth) {
-          const drillW = pad.holeWMm ? Math.max(2.6, pad.holeWMm * scale) : Math.max(2.6, Math.min(rw, rh) * 0.52);
-          const drillH = pad.holeHMm ? Math.max(2.6, pad.holeHMm * scale) : drillW;
-          ctx.fillStyle = '#0F172A';
-          ctx.beginPath();
-          if (Math.abs(drillW - drillH) <= Math.max(drillW, drillH) * 0.2) {
-            ctx.arc(0, 0, Math.min(drillW, drillH) / 2, 0, Math.PI * 2);
-          } else if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(-drillW / 2, -drillH / 2, drillW, drillH, Math.min(drillW, drillH) / 2);
-          } else {
-            ctx.rect(-drillW / 2, -drillH / 2, drillW, drillH);
-          }
-          ctx.fill();
-        }
-        ctx.restore();
+    const padMarginMm = Math.max(1.8, Math.max(variant.aabb.width, variant.aabb.height) * 0.14);
+    const minX = variant.aabb.minX - padMarginMm;
+    const maxX = variant.aabb.maxX + padMarginMm;
+    const minY = variant.aabb.minY - padMarginMm;
+    const maxY = variant.aabb.maxY + padMarginMm;
+    const spanX = Math.max(4, maxX - minX);
+    const spanY = Math.max(4, maxY - minY);
+    const scale = Math.min(panels[0].plotW / spanX, plotH / spanY);
+    const cxMm = (minX + maxX) / 2;
+    const cyMm = (minY + maxY) / 2;
 
-        if (pad.gnd) {
-          const r = Math.max(2.6, Math.min(5.5, Math.min(rw, rh) * 0.36));
-          ctx.save();
-          ctx.strokeStyle = '#FFFFFF';
-          ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          ctx.moveTo(px - r * 0.7, py + r * 0.25);
-          ctx.lineTo(px + r * 0.7, py + r * 0.25);
-          ctx.moveTo(px, py - r * 0.65);
-          ctx.lineTo(px, py + r * 0.25);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-    }
+    // Header bar
+    ctx.fillStyle = '#0F172A';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const judgePart =
+      variant.judgeScore !== undefined
+        ? ` | Judge=${variant.judgeScore.toFixed(2)} (${variant.judgeAlertCount ?? 0} alerts)`
+        : '';
+    const routePart = variant.previewRoute
+      ? ` | Route=${variant.previewRoute.routedConns}/${variant.previewRoute.totalConns} ${variant.previewRoute.viaCount}via`
+      : '';
+    const dualTag = isDualPanel ? '  [DUAL-SIDE T+B]' : '';
+    ctx.fillText(
+      `BLOCK ${args.block.blockId} [${args.block.strategy ?? 'block'}]${dualTag}  ${variant.aabb.width.toFixed(1)}×${variant.aabb.height.toFixed(1)}mm  fill=${Math.round(variant.fillRatio * 100)}%${judgePart}${routePart}`,
+      panels[0].plotLeft,
+      18,
+    );
 
-    // 3. Draw real physical-width Rust ROUTE3D preview copper traces + vias (when available)
     const previewRoute = variant.previewRoute;
-    const previewRoutedNets = new Set<string>();
+    const previewRoutedNets = new Set<string>((previewRoute?.tracks ?? []).map((t) => t.net));
     const unresolvedNets = new Set<string>((previewRoute?.unresolved ?? []).map((u) => u.net));
-    if (previewRoute && previewRoute.tracks.length > 0) {
-      const longestSegByNet = new Map<string, { len: number; x: number; y: number }>();
-      // Draw Bottom-layer traces first, then Inner layers (15..20), then Top-layer traces on top
-      const layerDrawOrder = (l: number) => (l === 2 ? 0 : l >= 15 ? 1 + (l - 15) : 100);
-      const orderedTracks = [...previewRoute.tracks].sort((a, b) => layerDrawOrder(a.layer) - layerDrawOrder(b.layer));
-      for (const tr of orderedTracks) {
-        previewRoutedNets.add(tr.net);
-        const meta = netMetaByName.get(tr.net);
-        const color = meta?.color ?? '#0284C7';
-        const isInner = tr.layer >= 15 && tr.layer <= 44;
-        const ax = toPxX(tr.aMm[0]);
-        const ay = toPxY(tr.aMm[1]);
-        const bx = toPxX(tr.bMm[0]);
-        const by = toPxY(tr.bMm[1]);
-        const strokePx = Math.max(1.8, tr.widthMm * scale);
-
-        ctx.save();
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.strokeStyle = color;
-        ctx.lineWidth = strokePx;
-        ctx.globalAlpha = tr.layer === 2 ? 0.68 : isInner ? 0.78 : 0.86;
-        if (tr.layer === 2) {
-          ctx.setLineDash([Math.max(5, strokePx * 1.4), Math.max(3, strokePx * 0.9)]);
-        } else if (isInner) {
-          // Dash-dot pattern distinguishes inner copper layers (Inner1..Inner6 = L15..L20)
-          ctx.setLineDash([Math.max(8, strokePx * 2.0), Math.max(2.5, strokePx * 0.7), Math.max(2, strokePx * 0.6), Math.max(2.5, strokePx * 0.7)]);
-        }
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-        if (tr.layer === 2 || isInner) {
-          ctx.setLineDash([]);
-          ctx.strokeStyle = isInner ? '#FEF08A' : '#FFFFFF';
-          ctx.lineWidth = Math.max(0.8, strokePx * 0.22);
-          ctx.globalAlpha = 0.7;
-          ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          ctx.lineTo(bx, by);
-          ctx.stroke();
-        }
-        ctx.restore();
-
-        const len = Math.hypot(bx - ax, by - ay);
-        const curBest = longestSegByNet.get(tr.net);
-        if (!curBest || len > curBest.len) {
-          longestSegByNet.set(tr.net, { len, x: (ax + bx) / 2, y: (ay + by) / 2 });
-        }
-      }
-
-      // Draw preview vias (copper ring + dark drill center)
-      for (const via of previewRoute.vias) {
-        const vx = toPxX(via.xMm);
-        const vy = toPxY(via.yMm);
-        const outerR = Math.max(3.5, (via.diameterMm * scale) / 2);
-        const innerR = Math.max(1.6, (via.holeMm * scale) / 2);
-        const meta = netMetaByName.get(via.net);
-        ctx.save();
-        ctx.fillStyle = meta?.color ?? '#0284C7';
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(vx, vy, outerR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = '#0F172A';
-        ctx.beginPath();
-        ctx.arc(vx, vy, innerR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-
-      // Crisp white-pill net numbers placed on each preview-routed net's longest copper segment
-      for (const [net, seg] of longestSegByNet.entries()) {
-        const meta = netMetaByName.get(net);
-        if (meta && seg.len >= 16) {
-          drawPillBadge(ctx, seg.x, seg.y, String(meta.id), meta.color);
-        }
-      }
-    }
-
-    // 3b. Draw internal non-GND MST flylines ONLY for nets without full preview routing
-    for (const [net, meta] of netMetaByName.entries()) {
-      const hasFullPreview = previewRoutedNets.has(net) && !unresolvedNets.has(net);
-      if (hasFullPreview) continue;
-      const pads = netPadCoords.get(net);
-      if (!pads || pads.length < 2) continue;
-      const pts = pads.map((p) => ({ x: toPxX(p.xMm), y: toPxY(p.yMm), ref: p.ref }));
-      const edges = computeMstEdges(pts);
-      ctx.save();
-      ctx.strokeStyle = unresolvedNets.has(net) ? '#FF006E' : meta.color;
-      ctx.lineWidth = meta.category === 'power' ? 2.4 : 1.9;
-      ctx.setLineDash(unresolvedNets.has(net) ? [4, 4] : meta.dashed ? [7, 4] : []);
-      let longestLen = -1;
-      let badgePt: { x: number; y: number } | null = null;
-      for (const [u, v] of edges) {
-        const a = pts[u];
-        const b = pts[v];
-        ctx.beginPath();
-        if (a.ref === b.ref) {
-          // Gentle curved arc for unrouted same-part dual pads (avoids misleading straight bar over intermediate pins)
-          const mx = (a.x + b.x) / 2;
-          const my = (a.y + b.y) / 2;
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const len = Math.hypot(dx, dy) || 1;
-          const bulge = Math.min(22, Math.max(10, len * 0.25));
-          const cx = mx - (dy / len) * bulge;
-          const cy = my + (dx / len) * bulge;
-          ctx.moveTo(a.x, a.y);
-          ctx.quadraticCurveTo(cx, cy, b.x, b.y);
-        } else {
-          ctx.moveTo(a.x, a.y);
-          ctx.lineTo(b.x, b.y);
-        }
-        ctx.stroke();
-        const len = Math.hypot(b.x - a.x, b.y - a.y);
-        if (len > longestLen) {
-          longestLen = len;
-          badgePt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        }
-      }
-      ctx.restore();
-      if (badgePt && longestLen >= 18) {
-        drawPillBadge(ctx, badgePt.x, badgePt.y, String(meta.id), unresolvedNets.has(net) ? '#FF006E' : meta.color);
-      }
-    }
-
-    // 4. Draw external boundary port exit arrows anchored cleanly onto the block's OUTER exit edge (never covering interior pads!)
-    const usedPortSlots: Array<{ x: number; y: number }> = [];
-    for (const port of variant.ports) {
-      const meta = netMetaByName.get(port.net);
-      const color = meta?.color ?? '#0284C7';
-      const anchorXMm =
-        port.side === 'E'
-          ? variant.aabb.maxX
-          : port.side === 'W'
-            ? variant.aabb.minX
-            : Math.max(variant.aabb.minX, Math.min(variant.aabb.maxX, port.localXMm));
-      const anchorYMm =
-        port.side === 'N'
-          ? variant.aabb.maxY
-          : port.side === 'S'
-            ? variant.aabb.minY
-            : Math.max(variant.aabb.minY, Math.min(variant.aabb.maxY, port.localYMm));
-      let px = toPxX(anchorXMm);
-      let py = toPxY(anchorYMm);
-      for (const prev of usedPortSlots) {
-        if (Math.hypot(px - prev.x, py - prev.y) < 18) {
-          if (port.side === 'E' || port.side === 'W') py += 20;
-          else px += 20;
-        }
-      }
-      usedPortSlots.push({ x: px, y: py });
-      const dx = port.side === 'E' ? 16 : port.side === 'W' ? -16 : 0;
-      const dy = port.side === 'S' ? 16 : port.side === 'N' ? -16 : 0;
-      ctx.save();
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(px, py);
-      ctx.lineTo(px + dx, py + dy);
-      ctx.stroke();
-      ctx.restore();
-      if (meta) {
-        drawPillBadge(ctx, px + dx * 1.55, py + dy * 1.55, String(meta.id), color, '#FFFFFF', color);
-      }
-    }
-
-    // 5. Highlight collisions & clearance violations using exact OBB SAT + Euclidean clearance (zero AABB false positives on tilted parts!)
-    const rects = variant.collisionRects;
-    const intraGapMm = 0.15;
-    for (let i = 0; i < rects.length; i++) {
-      for (let j = i + 1; j < rects.length; j++) {
-        const a = rects[i];
-        const b = rects[j];
-        const la = a.layer ?? 3;
-        const lb = b.layer ?? 3;
-        if ((la === 1 && lb === 2) || (la === 2 && lb === 1)) continue;
-        const aabbHit = !(
-          a.maxX + intraGapMm <= b.minX + 1e-6 ||
-          b.maxX + intraGapMm <= a.minX + 1e-6 ||
-          a.maxY + intraGapMm <= b.minY + 1e-6 ||
-          b.maxY + intraGapMm <= a.minY + 1e-6
-        );
-        if (!aabbHit) continue;
-        let hardOverlap = false;
-        let centerXMm = (Math.max(a.minX, b.minX) + Math.min(a.maxX, b.maxX)) * 0.5;
-        let centerYMm = (Math.max(a.minY, b.minY) + Math.min(a.maxY, b.maxY)) * 0.5;
-        if (a.obb || b.obb) {
-          const obbA = a.obb ?? aabbToObbMm(a);
-          const obbB = b.obb ?? aabbToObbMm(b);
-          const ov = computeObbPairCollisionMtvMm(obbA, obbB, intraGapMm);
-          if (!ov.colliding) continue;
-          hardOverlap = ov.intersecting;
-          centerXMm = (obbA.cx + obbB.cx) * 0.5;
-          centerYMm = (obbA.cy + obbB.cy) * 0.5;
-        } else {
-          const ox1 = Math.max(a.minX, b.minX);
-          const oy1 = Math.max(a.minY, b.minY);
-          const ox2 = Math.min(a.maxX, b.maxX);
-          const oy2 = Math.min(a.maxY, b.maxY);
-          hardOverlap = ox2 > ox1 + 0.01 && oy2 > oy1 + 0.01;
-        }
-        const ox1 = Math.max(a.minX, b.minX);
-        const oy1 = Math.max(a.minY, b.minY);
-        const ox2 = Math.min(a.maxX, b.maxX);
-        const oy2 = Math.min(a.maxY, b.maxY);
-        const hasBox = !a.obb && !b.obb && hardOverlap;
-        const x1 = hasBox ? toPxX(ox1) : toPxX(centerXMm) - 6;
-        const y1 = hasBox ? toPxY(oy2) : toPxY(centerYMm) - 6;
-        const w = Math.max(10, hasBox ? toPxX(ox2) - x1 : 12);
-        const h = Math.max(10, hasBox ? toPxY(oy1) - y1 : 12);
-        drawHatchedRect(
-          ctx,
-          x1,
-          y1,
-          w,
-          h,
-          hardOverlap ? 'rgba(255,0,110,0.24)' : 'rgba(245,158,11,0.28)',
-          hardOverlap ? '#FF006E' : '#D97706',
-          hardOverlap ? '#FF006E' : '#D97706',
-          widthPx,
-          heightPx,
-        );
-      }
-    }
 
     const alerts = [...(variant.judgeAlerts ?? []), ...(args.extraAlerts ?? [])];
     const alertsByRef = new Map<string, BlockJudgeAlert[]>();
@@ -888,74 +635,530 @@ export async function renderLocalBlockColorPng(args: {
       arr.push(al);
       alertsByRef.set(k, arr);
     }
-    for (const rp of renderedParts) {
-      const hit = alertsByRef.get(normalizeRefKey(rp.ref));
-      if (!hit || hit.length === 0) continue;
-      const obb = rp.bodyObb;
-      const b = rp.rel.localBoundsMm;
-      const w = Math.max(14, obb.halfW * 2 * scale + 6);
-      const h = Math.max(14, obb.halfH * 2 * scale + 6);
-      ctx.save();
-      ctx.translate(toPxX(obb.cx), toPxY(obb.cy));
-      if (isNonCardinalAngleDeg(obb.angleDeg)) {
-        ctx.rotate((-obb.angleDeg * Math.PI) / 180);
-      }
-      ctx.strokeStyle = '#FF006E';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(-w / 2, -h / 2, w, h);
-      ctx.restore();
-      const shortTag = ALERT_SHORT_CODE[hit[0].code] ?? hit[0].code.slice(0, 6).toUpperCase();
-      drawPillBadge(ctx, toPxX((b.minX + b.maxX) / 2), toPxY(b.maxY) - 11, shortTag, '#FF006E', '#FFFFFF', '#FF006E');
-    }
 
-    // 6. Component designator labels (adaptive size + greedy overlap nudge for tiny 0402 parts)
-    const placedLabels: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
-    for (const rp of renderedParts) {
-      const b = rp.rel.localBoundsMm;
-      let cx = toPxX((b.minX + b.maxX) / 2);
-      let cy = toPxY((b.minY + b.maxY) / 2);
-      const boxW = Math.abs(toPxX(b.maxX) - toPxX(b.minX));
-      const boxH = Math.abs(toPxY(b.minY) - toPxY(b.maxY));
-      const label = rp.rel.layer === 2 ? `${rp.ref}[B]` : rp.ref;
-      const fontSize = rp.isAnchor ? 16 : Math.min(boxW, boxH) >= 34 ? 13 : 11;
-      const estW = label.length * fontSize * 0.65 + 4;
-      const estH = fontSize + 4;
-      const overlapsPlaced = (px: number, py: number) =>
-        placedLabels.some(
-          (pl) => !(px + estW / 2 <= pl.x1 || px - estW / 2 >= pl.x2 || py + estH / 2 <= pl.y1 || py - estH / 2 >= pl.y2),
-        );
-      if (overlapsPlaced(cx, cy)) {
-        const offsets: Array<[number, number]> = [
-          [0, -estH],
-          [0, estH],
-          [estW * 0.6, 0],
-          [-estW * 0.6, 0],
-        ];
-        for (const [ox, oy] of offsets) {
-          if (!overlapsPlaced(cx + ox, cy + oy)) {
-            cx += ox;
-            cy += oy;
-            break;
+    const renderPanel = (panel: (typeof panels)[number]) => {
+      const { mode, plotLeft, plotW } = panel;
+      const toPxX = (xMm: number) => plotLeft + plotW / 2 + (xMm - cxMm) * scale;
+      const toPxY = (yMm: number) => plotTop + plotH / 2 - (yMm - cyMm) * scale;
+      const activeLayer: 1 | 2 | null = mode === 'top' ? 1 : mode === 'bottom' ? 2 : null;
+      const ghostLayer: 1 | 2 | null = mode === 'top' ? 2 : mode === 'bottom' ? 1 : null;
+
+      if (panel.title) {
+        drawPanelTitleBar(ctx, plotLeft, 44, panel.title, panel.accent);
+      }
+
+      // Drafting area fill & mm rulers
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(plotLeft, plotTop, plotW, plotH);
+      drawRulers(ctx, plotLeft, plotTop, plotW, plotH, minX, maxX, minY, maxY, toPxX, toPxY);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, plotTop, plotW, plotH);
+      ctx.clip();
+
+      // 0. In dual-panel mode, draw opposite-side parts FIRST as very faint light-gray dotted reference outlines
+      if (ghostLayer !== null) {
+        for (const rp of renderedParts) {
+          if (rp.rel.layer !== ghostLayer) continue;
+          const obb = rp.bodyObb;
+          const cxPx = toPxX(obb.cx);
+          const cyPx = toPxY(obb.cy);
+          const w = Math.max(8, obb.halfW * 2 * scale);
+          const h = Math.max(8, obb.halfH * 2 * scale);
+          ctx.save();
+          ctx.translate(cxPx, cyPx);
+          if (isNonCardinalAngleDeg(obb.angleDeg)) {
+            ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+          }
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
+          ctx.strokeStyle = '#CBD5E1';
+          ctx.lineWidth = 1.3;
+          ctx.setLineDash([3, 3]);
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+          ctx.strokeRect(-w / 2, -h / 2, w, h);
+          ctx.restore();
+        }
+      }
+
+      // 1. Draw active-side semi-transparent true rotated OBB component outlines
+      for (const rp of renderedParts) {
+        if (activeLayer !== null && rp.rel.layer !== activeLayer) continue;
+        const obb = rp.bodyObb;
+        const cxPx = toPxX(obb.cx);
+        const cyPx = toPxY(obb.cy);
+        const w = Math.max(8, obb.halfW * 2 * scale);
+        const h = Math.max(8, obb.halfH * 2 * scale);
+
+        ctx.save();
+        ctx.translate(cxPx, cyPx);
+        if (isNonCardinalAngleDeg(obb.angleDeg)) {
+          ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+        }
+        if (rp.isLocked) {
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.45)';
+          ctx.strokeStyle = '#475569';
+          ctx.lineWidth = 2.2;
+        } else if (rp.isAnchor) {
+          ctx.fillStyle = 'rgba(219, 234, 254, 0.35)';
+          ctx.strokeStyle = '#1D4ED8';
+          ctx.lineWidth = 2.4;
+        } else if (rp.rel.layer === 2) {
+          ctx.fillStyle = 'rgba(237, 233, 254, 0.42)';
+          ctx.strokeStyle = '#6D28D9';
+          ctx.lineWidth = 2;
+          if (mode === 'all') ctx.setLineDash([5, 3]);
+        } else {
+          ctx.fillStyle = 'rgba(220, 252, 231, 0.42)';
+          ctx.strokeStyle = '#15803D';
+          ctx.lineWidth = 2;
+        }
+        ctx.fillRect(-w / 2, -h / 2, w, h);
+        ctx.strokeRect(-w / 2, -h / 2, w, h);
+        ctx.restore();
+      }
+
+      // 1b. Draw footprint-internal NPTH positioning holes / slots / cutouts (through-board holes appear on both panels)
+      for (const rp of renderedParts) {
+        for (const hole of rp.holes) {
+          if (activeLayer !== null && hole.kind === 'copper' && rp.rel.layer !== activeLayer) continue;
+          const obb = hole.obb;
+          const hcx = toPxX(obb.cx);
+          const hcy = toPxY(obb.cy);
+          const hw = Math.max(5, obb.halfW * 2 * scale);
+          const hh = Math.max(5, obb.halfH * 2 * scale);
+          ctx.save();
+          ctx.translate(hcx, hcy);
+          if (isNonCardinalAngleDeg(obb.angleDeg)) {
+            ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+          }
+          ctx.fillStyle = hole.kind === 'copper' ? '#B45309' : '#1E293B';
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          if (hole.kind !== 'copper' && Math.abs(hw - hh) <= Math.max(hw, hh) * 0.25) {
+            ctx.arc(0, 0, Math.max(3, Math.min(hw, hh) / 2), 0, Math.PI * 2);
+          } else if (typeof ctx.roundRect === 'function') {
+            ctx.roundRect(-hw / 2, -hh / 2, hw, hh, hole.kind === 'copper' ? 2 : Math.min(hw, hh) / 2);
+          } else {
+            ctx.rect(-hw / 2, -hh / 2, hw, hh);
+          }
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 2. Draw exact rotated physical pad rectangles (active SMD pads + all THT pads)
+      for (const rp of renderedParts) {
+        const isActivePart = activeLayer === null || rp.rel.layer === activeLayer;
+        for (const pad of rp.pads) {
+          if (!isActivePart && !pad.isPth) continue;
+          const px = toPxX(pad.xMm);
+          const py = toPxY(pad.yMm);
+          const obb = pad.obb;
+          const pcx = toPxX(obb.cx);
+          const pcy = toPxY(obb.cy);
+          const rw = Math.max(4.5, obb.halfW * 2 * scale);
+          const rh = Math.max(4.5, obb.halfH * 2 * scale);
+          const meta = pad.net ? netMetaByName.get(pad.net) : undefined;
+          const padFill = pad.gnd ? '#334155' : meta ? meta.color : '#94A3B8';
+
+          ctx.save();
+          ctx.translate(pcx, pcy);
+          if (isNonCardinalAngleDeg(obb.angleDeg)) {
+            ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+          }
+          ctx.fillStyle = padFill;
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          const cornerR = pad.isPth ? Math.min(rw, rh) * 0.42 : Math.min(2.2, Math.min(rw, rh) * 0.2);
+          if (typeof ctx.roundRect === 'function') {
+            ctx.roundRect(-rw / 2, -rh / 2, rw, rh, cornerR);
+          } else {
+            ctx.rect(-rw / 2, -rh / 2, rw, rh);
+          }
+          ctx.fill();
+          ctx.stroke();
+
+          if (pad.isPth) {
+            const drillW = pad.holeWMm ? Math.max(2.6, pad.holeWMm * scale) : Math.max(2.6, Math.min(rw, rh) * 0.52);
+            const drillH = pad.holeHMm ? Math.max(2.6, pad.holeHMm * scale) : drillW;
+            ctx.fillStyle = '#0F172A';
+            ctx.beginPath();
+            if (Math.abs(drillW - drillH) <= Math.max(drillW, drillH) * 0.2) {
+              ctx.arc(0, 0, Math.min(drillW, drillH) / 2, 0, Math.PI * 2);
+            } else if (typeof ctx.roundRect === 'function') {
+              ctx.roundRect(-drillW / 2, -drillH / 2, drillW, drillH, Math.min(drillW, drillH) / 2);
+            } else {
+              ctx.rect(-drillW / 2, -drillH / 2, drillW, drillH);
+            }
+            ctx.fill();
+          }
+          ctx.restore();
+
+          if (pad.gnd) {
+            const r = Math.max(2.6, Math.min(5.5, Math.min(rw, rh) * 0.36));
+            ctx.save();
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.moveTo(px - r * 0.7, py + r * 0.25);
+            ctx.lineTo(px + r * 0.7, py + r * 0.25);
+            ctx.moveTo(px, py - r * 0.65);
+            ctx.lineTo(px, py + r * 0.25);
+            ctx.stroke();
+            ctx.restore();
           }
         }
       }
-      placedLabels.push({ x1: cx - estW / 2, y1: cy - estH / 2, x2: cx + estW / 2, y2: cy + estH / 2 });
-      drawHaloText(ctx, label, cx, cy, `bold ${fontSize}px sans-serif`, '#0F172A', 3.5);
+
+      // 3. Draw real physical-width Rust ROUTE3D preview copper traces + vias
+      if (previewRoute && previewRoute.tracks.length > 0) {
+        const longestSegByNet = new Map<string, { len: number; x: number; y: number }>();
+        const panelTracks = previewRoute.tracks.filter((tr) => {
+          if (mode === 'all') return true;
+          const isInner = tr.layer >= 15 && tr.layer <= 44;
+          if (isInner) return true;
+          return mode === 'top' ? tr.layer === 1 : tr.layer === 2;
+        });
+        // Draw inner/background layers first, then active outer layer on top
+        const layerDrawOrder = (l: number) => {
+          if (mode === 'bottom') return l === 2 ? 100 : l >= 15 ? 1 + (l - 15) : 0;
+          return l === 2 ? 0 : l >= 15 ? 1 + (l - 15) : 100;
+        };
+        const orderedTracks = [...panelTracks].sort((a, b) => layerDrawOrder(a.layer) - layerDrawOrder(b.layer));
+        for (const tr of orderedTracks) {
+          const meta = netMetaByName.get(tr.net);
+          const color = meta?.color ?? '#0284C7';
+          const isInner = tr.layer >= 15 && tr.layer <= 44;
+          const isDashedBottom = mode === 'all' && tr.layer === 2;
+          const ax = toPxX(tr.aMm[0]);
+          const ay = toPxY(tr.aMm[1]);
+          const bx = toPxX(tr.bMm[0]);
+          const by = toPxY(tr.bMm[1]);
+          const strokePx = Math.max(1.8, tr.widthMm * scale);
+
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = strokePx;
+          ctx.globalAlpha = isDashedBottom ? 0.68 : isInner ? 0.78 : 0.86;
+          if (isDashedBottom) {
+            ctx.setLineDash([Math.max(5, strokePx * 1.4), Math.max(3, strokePx * 0.9)]);
+          } else if (isInner) {
+            ctx.setLineDash([
+              Math.max(8, strokePx * 2.0),
+              Math.max(2.5, strokePx * 0.7),
+              Math.max(2, strokePx * 0.6),
+              Math.max(2.5, strokePx * 0.7),
+            ]);
+          }
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(bx, by);
+          ctx.stroke();
+          if (isDashedBottom || isInner) {
+            ctx.setLineDash([]);
+            ctx.strokeStyle = isInner ? '#FEF08A' : '#FFFFFF';
+            ctx.lineWidth = Math.max(0.8, strokePx * 0.22);
+            ctx.globalAlpha = 0.7;
+            ctx.beginPath();
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          const len = Math.hypot(bx - ax, by - ay);
+          const curBest = longestSegByNet.get(tr.net);
+          if (!curBest || len > curBest.len) {
+            longestSegByNet.set(tr.net, { len, x: (ax + bx) / 2, y: (ay + by) / 2 });
+          }
+        }
+
+        // Draw preview vias on both panels (through-vias align 1:1 horizontally across Top & Bottom!)
+        for (const via of previewRoute.vias) {
+          const vx = toPxX(via.xMm);
+          const vy = toPxY(via.yMm);
+          const outerR = Math.max(3.5, (via.diameterMm * scale) / 2);
+          const innerR = Math.max(1.6, (via.holeMm * scale) / 2);
+          const meta = netMetaByName.get(via.net);
+          ctx.save();
+          ctx.fillStyle = meta?.color ?? '#0284C7';
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(vx, vy, outerR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#0F172A';
+          ctx.beginPath();
+          ctx.arc(vx, vy, innerR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        for (const [net, seg] of longestSegByNet.entries()) {
+          const meta = netMetaByName.get(net);
+          if (meta && seg.len >= 16) {
+            drawPillBadge(ctx, seg.x, seg.y, String(meta.id), meta.color);
+          }
+        }
+      }
+
+      // 3b. Draw internal non-GND MST flylines ONLY for nets without full preview routing
+      for (const [net, meta] of netMetaByName.entries()) {
+        const hasFullPreview = previewRoutedNets.has(net) && !unresolvedNets.has(net);
+        if (hasFullPreview) continue;
+        const pads = netPadCoords.get(net);
+        if (!pads || pads.length < 2) continue;
+        if (activeLayer !== null && !pads.some((p) => p.partLayer === activeLayer || p.isPth)) continue;
+        const pts = pads.map((p) => ({
+          x: toPxX(p.xMm),
+          y: toPxY(p.yMm),
+          ref: p.ref,
+          onActive: activeLayer === null || p.partLayer === activeLayer || p.isPth,
+        }));
+        const edges = computeMstEdges(pts);
+        ctx.save();
+        ctx.strokeStyle = unresolvedNets.has(net) ? '#FF006E' : meta.color;
+        let longestLen = -1;
+        let badgePt: { x: number; y: number } | null = null;
+        for (const [u, v] of edges) {
+          const a = pts[u];
+          const b = pts[v];
+          if (activeLayer !== null && !a.onActive && !b.onActive) continue;
+          const isCrossSide = activeLayer !== null && (!a.onActive || !b.onActive);
+          ctx.lineWidth = isCrossSide ? 1.5 : meta.category === 'power' ? 2.4 : 1.9;
+          ctx.globalAlpha = isCrossSide ? 0.45 : 1.0;
+          ctx.setLineDash(
+            unresolvedNets.has(net)
+              ? [4, 4]
+              : isCrossSide
+                ? [3, 3]
+                : meta.dashed
+                  ? [7, 4]
+                  : [],
+          );
+          ctx.beginPath();
+          if (a.ref === b.ref) {
+            const mx = (a.x + b.x) / 2;
+            const my = (a.y + b.y) / 2;
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const len = Math.hypot(dx, dy) || 1;
+            const bulge = Math.min(22, Math.max(10, len * 0.25));
+            const cx = mx - (dy / len) * bulge;
+            const cy = my + (dx / len) * bulge;
+            ctx.moveTo(a.x, a.y);
+            ctx.quadraticCurveTo(cx, cy, b.x, b.y);
+          } else {
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+          }
+          ctx.stroke();
+          const len = Math.hypot(b.x - a.x, b.y - a.y);
+          if (len > longestLen) {
+            longestLen = len;
+            badgePt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+          }
+        }
+        ctx.restore();
+        if (badgePt && longestLen >= 18) {
+          drawPillBadge(ctx, badgePt.x, badgePt.y, String(meta.id), unresolvedNets.has(net) ? '#FF006E' : meta.color);
+        }
+      }
+
+      // 4. Draw external boundary port exit arrows anchored cleanly onto outer exit edge
+      const usedPortSlots: Array<{ x: number; y: number }> = [];
+      for (const port of variant.ports) {
+        if (activeLayer !== null) {
+          const pads = netPadCoords.get(port.net);
+          if (pads && pads.length > 0 && !pads.some((p) => p.partLayer === activeLayer || p.isPth)) {
+            continue;
+          }
+        }
+        const meta = netMetaByName.get(port.net);
+        const color = meta?.color ?? '#0284C7';
+        const anchorXMm =
+          port.side === 'E'
+            ? variant.aabb.maxX
+            : port.side === 'W'
+              ? variant.aabb.minX
+              : Math.max(variant.aabb.minX, Math.min(variant.aabb.maxX, port.localXMm));
+        const anchorYMm =
+          port.side === 'N'
+            ? variant.aabb.maxY
+            : port.side === 'S'
+              ? variant.aabb.minY
+              : Math.max(variant.aabb.minY, Math.min(variant.aabb.maxY, port.localYMm));
+        let px = toPxX(anchorXMm);
+        let py = toPxY(anchorYMm);
+        for (const prev of usedPortSlots) {
+          if (Math.hypot(px - prev.x, py - prev.y) < 18) {
+            if (port.side === 'E' || port.side === 'W') py += 20;
+            else px += 20;
+          }
+        }
+        usedPortSlots.push({ x: px, y: py });
+        const dx = port.side === 'E' ? 16 : port.side === 'W' ? -16 : 0;
+        const dy = port.side === 'S' ? 16 : port.side === 'N' ? -16 : 0;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px + dx, py + dy);
+        ctx.stroke();
+        ctx.restore();
+        if (meta) {
+          drawPillBadge(ctx, px + dx * 1.55, py + dy * 1.55, String(meta.id), color, '#FFFFFF', color);
+        }
+      }
+
+      // 5. Highlight collisions & clearance violations on this panel's active layer
+      const rects = variant.collisionRects;
+      const intraGapMm = 0.15;
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i];
+          const b = rects[j];
+          const la = a.layer ?? 3;
+          const lb = b.layer ?? 3;
+          if ((la === 1 && lb === 2) || (la === 2 && lb === 1)) continue;
+          if (activeLayer === 1 && (la === 2 || lb === 2)) continue;
+          if (activeLayer === 2 && (la === 1 || lb === 1)) continue;
+          const aabbHit = !(
+            a.maxX + intraGapMm <= b.minX + 1e-6 ||
+            b.maxX + intraGapMm <= a.minX + 1e-6 ||
+            a.maxY + intraGapMm <= b.minY + 1e-6 ||
+            b.maxY + intraGapMm <= a.minY + 1e-6
+          );
+          if (!aabbHit) continue;
+          let hardOverlap = false;
+          let centerXMm = (Math.max(a.minX, b.minX) + Math.min(a.maxX, b.maxX)) * 0.5;
+          let centerYMm = (Math.max(a.minY, b.minY) + Math.min(a.maxY, b.maxY)) * 0.5;
+          if (a.obb || b.obb) {
+            const obbA = a.obb ?? aabbToObbMm(a);
+            const obbB = b.obb ?? aabbToObbMm(b);
+            const ov = computeObbPairCollisionMtvMm(obbA, obbB, intraGapMm);
+            if (!ov.colliding) continue;
+            hardOverlap = ov.intersecting;
+            centerXMm = (obbA.cx + obbB.cx) * 0.5;
+            centerYMm = (obbA.cy + obbB.cy) * 0.5;
+          } else {
+            const ox1 = Math.max(a.minX, b.minX);
+            const oy1 = Math.max(a.minY, b.minY);
+            const ox2 = Math.min(a.maxX, b.maxX);
+            const oy2 = Math.min(a.maxY, b.maxY);
+            hardOverlap = ox2 > ox1 + 0.01 && oy2 > oy1 + 0.01;
+          }
+          const ox1 = Math.max(a.minX, b.minX);
+          const oy1 = Math.max(a.minY, b.minY);
+          const ox2 = Math.min(a.maxX, b.maxX);
+          const oy2 = Math.min(a.maxY, b.maxY);
+          const hasBox = !a.obb && !b.obb && hardOverlap;
+          const x1 = hasBox ? toPxX(ox1) : toPxX(centerXMm) - 6;
+          const y1 = hasBox ? toPxY(oy2) : toPxY(centerYMm) - 6;
+          const w = Math.max(10, hasBox ? toPxX(ox2) - x1 : 12);
+          const h = Math.max(10, hasBox ? toPxY(oy1) - y1 : 12);
+          drawHatchedRect(
+            ctx,
+            x1,
+            y1,
+            w,
+            h,
+            hardOverlap ? 'rgba(255,0,110,0.24)' : 'rgba(245,158,11,0.28)',
+            hardOverlap ? '#FF006E' : '#D97706',
+            hardOverlap ? '#FF006E' : '#D97706',
+            widthPx,
+            heightPx,
+          );
+        }
+      }
+
+      // 5b. Judge defect alerts on active parts
+      for (const rp of renderedParts) {
+        if (activeLayer !== null && rp.rel.layer !== activeLayer) continue;
+        const hit = alertsByRef.get(normalizeRefKey(rp.ref));
+        if (!hit || hit.length === 0) continue;
+        const obb = rp.bodyObb;
+        const b = rp.rel.localBoundsMm;
+        const w = Math.max(14, obb.halfW * 2 * scale + 6);
+        const h = Math.max(14, obb.halfH * 2 * scale + 6);
+        ctx.save();
+        ctx.translate(toPxX(obb.cx), toPxY(obb.cy));
+        if (isNonCardinalAngleDeg(obb.angleDeg)) {
+          ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+        }
+        ctx.strokeStyle = '#FF006E';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(-w / 2, -h / 2, w, h);
+        ctx.restore();
+        const shortTag = ALERT_SHORT_CODE[hit[0].code] ?? hit[0].code.slice(0, 6).toUpperCase();
+        drawPillBadge(ctx, toPxX((b.minX + b.maxX) / 2), toPxY(b.maxY) - 11, shortTag, '#FF006E', '#FFFFFF', '#FF006E');
+      }
+
+      // 6. Component designator labels (active side only in dual-panel mode)
+      const placedLabels: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+      for (const rp of renderedParts) {
+        if (activeLayer !== null && rp.rel.layer !== activeLayer) continue;
+        const b = rp.rel.localBoundsMm;
+        let cx = toPxX((b.minX + b.maxX) / 2);
+        let cy = toPxY((b.minY + b.maxY) / 2);
+        const boxW = Math.abs(toPxX(b.maxX) - toPxX(b.minX));
+        const boxH = Math.abs(toPxY(b.minY) - toPxY(b.maxY));
+        const label = rp.rel.layer === 2 ? `${rp.ref}[B]` : rp.ref;
+        const fontSize = rp.isAnchor ? 16 : Math.min(boxW, boxH) >= 34 ? 13 : 11;
+        const estW = label.length * fontSize * 0.65 + 4;
+        const estH = fontSize + 4;
+        const overlapsPlaced = (px: number, py: number) =>
+          placedLabels.some(
+            (pl) => !(px + estW / 2 <= pl.x1 || px - estW / 2 >= pl.x2 || py + estH / 2 <= pl.y1 || py - estH / 2 >= pl.y2),
+          );
+        if (overlapsPlaced(cx, cy)) {
+          const offsets: Array<[number, number]> = [
+            [0, -estH],
+            [0, estH],
+            [estW * 0.6, 0],
+            [-estW * 0.6, 0],
+          ];
+          for (const [ox, oy] of offsets) {
+            if (!overlapsPlaced(cx + ox, cy + oy)) {
+              cx += ox;
+              cy += oy;
+              break;
+            }
+          }
+        }
+        placedLabels.push({ x1: cx - estW / 2, y1: cy - estH / 2, x2: cx + estW / 2, y2: cy + estH / 2 });
+        drawHaloText(ctx, label, cx, cy, `bold ${fontSize}px sans-serif`, '#0F172A', 3.5);
+      }
+
+      ctx.restore();
+    };
+
+    for (const panel of panels) {
+      renderPanel(panel);
     }
 
-    // 7. Bottom compact legend bar
+    // 7. Shared bottom multi-row legend bar (zero truncation)
+    const legendY0 = heightPx - legendH;
     ctx.fillStyle = '#F1F5F9';
-    ctx.fillRect(0, heightPx - 74, widthPx, 74);
+    ctx.fillRect(0, legendY0, widthPx, legendH);
     ctx.strokeStyle = '#CBD5E1';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, heightPx - 74);
-    ctx.lineTo(widthPx, heightPx - 74);
+    ctx.moveTo(0, legendY0);
+    ctx.lineTo(widthPx, legendY0);
     ctx.stroke();
 
     // Row 1: Functional color key
     let lx = 18;
-    const ly1 = heightPx - 54;
+    const ly1 = legendY0 + 18;
     const keyItems: Array<[string, string]> = [
       ['#D32F2F', 'PWR'],
       ['#1565C0', 'CLK/DIFF'],
@@ -965,6 +1168,7 @@ export async function renderLocalBlockColorPng(args: {
       ['#334155', 'GND(pad)'],
       ['#1E293B', 'NPTH(hole)'],
       ['#FF006E', 'ALERT/COLLISION'],
+      ...(isDualPanel ? ([['#CBD5E1', 'Ghost(Opp-Side)']] as Array<[string, string]>) : []),
     ];
     for (const [col, txt] of keyItems) {
       ctx.fillStyle = col;
@@ -977,25 +1181,16 @@ export async function renderLocalBlockColorPng(args: {
       lx += 24 + ctx.measureText(txt).width + 8;
     }
 
-    // Row 2: Numbered net legend (including resolved physical copper widths when previewRoute is active)
-    const widthByNet = variant.previewRoute?.netWidthsMm ?? {};
-    const legendStr = netLegend
-      .slice(0, 20)
-      .map((n) => {
-        const w = widthByNet[n.net];
-        return w !== undefined ? `${n.id}:${n.net}(${w}mm)` : `${n.id}:${n.net}`;
-      })
-      .join('  ');
+    // Row 2..N: Numbered net legend (un-truncated multi-row wrap)
     ctx.fillStyle = '#334155';
     ctx.font = '12px sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(
-      legendStr ? `Nets: ${legendStr}` : 'Nets: (no internal non-GND signal nets)',
-      18,
-      heightPx - 24,
-      widthPx - 36,
-    );
+    let netY = legendY0 + 42;
+    for (const line of netLines) {
+      ctx.fillText(line, 18, netY);
+      netY += 18;
+    }
 
     const pngBase64 = canvas.toBuffer('image/png').toString('base64');
     return { pngBase64, widthPx, heightPx, netLegend };
@@ -1005,10 +1200,121 @@ export async function renderLocalBlockColorPng(args: {
   }
 }
 
+const MACRO_LARGE_REF_RE = /^(?:U|IC|MCU|DSP|FPGA|SOC|J|CN|USB|P|CON|CONN|MOD|DISP|OLED|LCD|ANT|BAT|RLY|T|SW|KEY)\d/i;
+const MACRO_BUNDLE_CATEGORY_PRIORITY: Record<NetCategory, number> = {
+  clock_diff: 5,
+  analog_rf: 4,
+  bus: 3,
+  io: 2,
+  power: 1,
+};
+const MAX_LABELED_MACRO_BUNDLES = 16;
+
+function computeBlockNetMstPairs(
+  blockIndices: ReadonlyArray<number>,
+  portsByBlock: Map<number, Array<{ xMm: number; yMm: number; signalClass?: string }>>,
+): Array<{
+  aIdx: number;
+  bIdx: number;
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  dist: number;
+  signalClass?: string;
+}> {
+  const n = blockIndices.length;
+  if (n < 2) return [];
+  const closestPair = (uIdx: number, vIdx: number) => {
+    const puList = portsByBlock.get(uIdx) ?? [];
+    const pvList = portsByBlock.get(vIdx) ?? [];
+    let best = {
+      ax: 0,
+      ay: 0,
+      bx: 0,
+      by: 0,
+      dist: Infinity,
+      signalClass: undefined as string | undefined,
+    };
+    for (const pu of puList) {
+      for (const pv of pvList) {
+        const d = Math.hypot(pu.xMm - pv.xMm, pu.yMm - pv.yMm);
+        if (d < best.dist) {
+          best = {
+            ax: pu.xMm,
+            ay: pu.yMm,
+            bx: pv.xMm,
+            by: pv.yMm,
+            dist: d,
+            signalClass: pu.signalClass ?? pv.signalClass,
+          };
+        }
+      }
+    }
+    return best;
+  };
+
+  const inTree = new Uint8Array(n);
+  inTree[0] = 1;
+  const out: Array<{
+    aIdx: number;
+    bIdx: number;
+    ax: number;
+    ay: number;
+    bx: number;
+    by: number;
+    dist: number;
+    signalClass?: string;
+  }> = [];
+
+  for (let step = 1; step < n; step++) {
+    let bestU = -1;
+    let bestV = -1;
+    let bestEdge = {
+      ax: 0,
+      ay: 0,
+      bx: 0,
+      by: 0,
+      dist: Infinity,
+      signalClass: undefined as string | undefined,
+    };
+    for (let u = 0; u < n; u++) {
+      if (!inTree[u]) continue;
+      for (let v = 0; v < n; v++) {
+        if (inTree[v]) continue;
+        const e = closestPair(blockIndices[u], blockIndices[v]);
+        if (e.dist < bestEdge.dist) {
+          bestEdge = e;
+          bestU = u;
+          bestV = v;
+        }
+      }
+    }
+    if (bestU < 0 || bestV < 0) break;
+    inTree[bestV] = 1;
+    const lo = Math.min(blockIndices[bestU], blockIndices[bestV]);
+    const hi = Math.max(blockIndices[bestU], blockIndices[bestV]);
+    const swapped = blockIndices[bestU] > blockIndices[bestV];
+    out.push({
+      aIdx: lo,
+      bIdx: hi,
+      ax: swapped ? bestEdge.bx : bestEdge.ax,
+      ay: swapped ? bestEdge.by : bestEdge.ay,
+      bx: swapped ? bestEdge.ax : bestEdge.bx,
+      by: swapped ? bestEdge.ay : bestEdge.by,
+      dist: bestEdge.dist,
+      signalClass: bestEdge.signalClass,
+    });
+  }
+  return out;
+}
+
 /**
  * Render Stage 2 Macro non-rectangular Tetris packing as a crisp multimodal color-block PNG.
  * Paints ONLY exact compound `collisionRects[]` (never fake AABBs!), mounting holes/cutouts,
- * bundled inter-block flylines with counts (`×4`), and magenta collision highlights.
+ * purified MST/bundled inter-block flylines (zero power spiderweb & zero orphan badges),
+ * automatic side-by-side TOP/BOTTOM dual panels when double-sided, precise sub-rect magenta
+ * collision overlays (`C1..CN`), and a dynamic un-truncated multi-row legend.
  */
 export async function renderMacroPackColorPng(args: {
   boardBoundsNm: BoundsNm;
@@ -1019,398 +1325,254 @@ export async function renderMacroPackColorPng(args: {
   interBlockGapMm?: number;
   edgeClearanceMm?: number;
   headerNote?: string;
+  /** Optional viewport clamp in board mm (adds ~4% margin and enables zoomed high-res detail). */
+  zoomRegionMm?: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number };
+  /** Show inherited intra-block local copper (defaults to `false` in full-board macro view; auto-`true` when zoomed in <= 40mm). */
+  includeLocalCopper?: boolean;
+  /** Show small passive refs inside macro blocks (defaults to `false` in full-board macro view; auto-`true` when zoomed in <= 40mm). */
+  includePassiveRefs?: boolean;
 }): Promise<ColorBlockRenderResult | null> {
   try {
     const { createCanvas } = await import('@napi-rs/canvas');
-    const widthPx = 1040;
-    const heightPx = 800;
-    const canvas = createCanvas(widthPx, heightPx);
-    const ctx = canvas.getContext('2d');
 
-    ctx.fillStyle = '#E2E8F0';
-    ctx.fillRect(0, 0, widthPx, heightPx);
-
-    const plotLeft = 58;
-    const plotTop = 50;
-    const plotRight = widthPx - 28;
-    const plotBottom = heightPx - 92;
-    const plotW = plotRight - plotLeft;
-    const plotH = plotBottom - plotTop;
-
-    let minX = args.boardBoundsNm.minXNm / 1e6;
-    let minY = args.boardBoundsNm.minYNm / 1e6;
-    let maxX = args.boardBoundsNm.maxXNm / 1e6;
-    let maxY = args.boardBoundsNm.maxYNm / 1e6;
-    for (const pb of args.placedBlocks) {
-      if (pb.aabb.minX < minX) minX = pb.aabb.minX;
-      if (pb.aabb.minY < minY) minY = pb.aabb.minY;
-      if (pb.aabb.maxX > maxX) maxX = pb.aabb.maxX;
-      if (pb.aabb.maxY > maxY) maxY = pb.aabb.maxY;
-    }
-    const pad = Math.max(3, Math.max(maxX - minX, maxY - minY) * 0.08);
-    minX -= pad;
-    maxX += pad;
-    minY -= pad;
-    maxY += pad;
-    const scale = Math.min(plotW / Math.max(10, maxX - minX), plotH / Math.max(10, maxY - minY));
-    const cxMm = (minX + maxX) / 2;
-    const cyMm = (minY + maxY) / 2;
-    const toPxX = (xMm: number) => plotLeft + plotW / 2 + (xMm - cxMm) * scale;
-    const toPxY = (yMm: number) => plotTop + plotH / 2 - (yMm - cyMm) * scale;
-
-    // Header
-    const bw = (args.boardBoundsNm.maxXNm - args.boardBoundsNm.minXNm) / 1e6;
-    const bh = (args.boardBoundsNm.maxYNm - args.boardBoundsNm.minYNm) / 1e6;
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 15px sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(
-      `MACRO PACK  Board ${bw.toFixed(1)}×${bh.toFixed(1)}mm  Blocks=${args.placedBlocks.length}${args.headerNote ? `  | ${args.headerNote}` : ''}`,
-      plotLeft,
-      19,
+    const zr = args.zoomRegionMm;
+    const hasZoom = Boolean(
+      zr &&
+        Number.isFinite(zr.minXMm) &&
+        Number.isFinite(zr.maxXMm) &&
+        Number.isFinite(zr.minYMm) &&
+        Number.isFinite(zr.maxYMm) &&
+        zr.maxXMm > zr.minXMm &&
+        zr.maxYMm > zr.minYMm,
     );
+    const rawZoomSpanMm = hasZoom ? Math.max(zr!.maxXMm - zr!.minXMm, zr!.maxYMm - zr!.minYMm) : Infinity;
+    const isTightZoom = hasZoom && rawZoomSpanMm <= 40;
+    const showLocalCopper = args.includeLocalCopper ?? isTightZoom;
+    const showPassiveRefs = args.includePassiveRefs ?? isTightZoom;
 
-    // Outer drafting viewport
-    ctx.fillStyle = '#F1F5F9';
-    ctx.fillRect(plotLeft, plotTop, plotW, plotH);
+    // Classify per-block assembly sides and detect board-level double-sidedness
+    const blockSideTags: Array<'T' | 'B' | 'T+B'> = args.placedBlocks.map((pb) => {
+      const hasBot = pb.collisionRects.some((r) => r.layer === 2);
+      const hasTop = pb.collisionRects.some((r) => r.layer === undefined || r.layer === 1 || r.layer === 3 || r.layer === 12);
+      if (hasBot && hasTop) return 'T+B';
+      if (hasBot) return 'B';
+      return 'T';
+    });
+    const hasAnyTop = blockSideTags.some((s) => s === 'T' || s === 'T+B');
+    const hasAnyBot = blockSideTags.some((s) => s === 'B' || s === 'T+B');
+    const isDoubleSided = hasAnyTop && hasAnyBot;
+    const isDualPanel = isDoubleSided && !hasZoom;
 
-    // 1. Board outline interior (clean white)
-    ctx.save();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 2.6;
-    ctx.beginPath();
-    if (args.boardPolygonNm && args.boardPolygonNm.length >= 3) {
-      args.boardPolygonNm.forEach((pt, idx) => {
-        const px = toPxX(pt.xNm / 1e6);
-        const py = toPxY(pt.yNm / 1e6);
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.closePath();
-    } else {
-      const bx1 = toPxX(args.boardBoundsNm.minXNm / 1e6);
-      const by1 = toPxY(args.boardBoundsNm.maxYNm / 1e6);
-      const bx2 = toPxX(args.boardBoundsNm.maxXNm / 1e6);
-      const by2 = toPxY(args.boardBoundsNm.minYNm / 1e6);
-      ctx.rect(bx1, by1, bx2 - bx1, by2 - by1);
-    }
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-
-    drawRulers(ctx, plotLeft, plotTop, plotW, plotH, minX, maxX, minY, maxY, toPxX, toPxY);
-
-    // 2. Mounting holes / cutouts (dark slate hatched)
-    for (const hole of args.boardHolesNm ?? []) {
-      if (hole.length < 3) continue;
-      ctx.save();
-      ctx.beginPath();
-      let hMinX = Infinity;
-      let hMinY = Infinity;
-      let hMaxX = -Infinity;
-      let hMaxY = -Infinity;
-      hole.forEach((pt, idx) => {
-        const px = toPxX(pt.xNm / 1e6);
-        const py = toPxY(pt.yNm / 1e6);
-        if (px < hMinX) hMinX = px;
-        if (px > hMaxX) hMaxX = px;
-        if (py < hMinY) hMinY = py;
-        if (py > hMaxY) hMaxY = py;
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.closePath();
-      ctx.fillStyle = '#475569';
-      ctx.fill();
-      ctx.clip();
-      ctx.strokeStyle = '#94A3B8';
-      ctx.lineWidth = 1.4;
-      const chMinX = Math.max(plotLeft, hMinX);
-      const chMaxX = Math.min(plotRight, hMaxX);
-      const chMinY = Math.max(plotTop, hMinY);
-      const chMaxY = Math.min(plotBottom, hMaxY);
-      for (let d = -(chMaxY - chMinY), iter = 0; d < chMaxX - chMinX + (chMaxY - chMinY) && iter < 400; d += 7, iter++) {
-        ctx.beginPath();
-        ctx.moveTo(chMinX + d, chMinY);
-        ctx.lineTo(chMinX + d - (chMaxY - chMinY), chMaxY);
-        ctx.stroke();
-      }
-      ctx.restore();
-      ctx.save();
-      ctx.strokeStyle = '#0F172A';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      hole.forEach((pt, idx) => {
-        const px = toPxX(pt.xNm / 1e6);
-        const py = toPxY(pt.yNm / 1e6);
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.closePath();
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 3. Static obstacles (locked/unblocked parts — draw exact rotated OBB when tilted)
-    for (const obs of args.staticObstacles ?? []) {
-      const obb = obs.obb ?? aabbToObbMm(obs);
-      const cxPx = toPxX(obb.cx);
-      const cyPx = toPxY(obb.cy);
-      const w = Math.max(4, obb.halfW * 2 * scale);
-      const h = Math.max(4, obb.halfH * 2 * scale);
-      ctx.save();
-      ctx.translate(cxPx, cyPx);
-      if (isNonCardinalAngleDeg(obb.angleDeg)) {
-        ctx.rotate((-obb.angleDeg * Math.PI) / 180);
-      }
-      ctx.fillStyle = '#CBD5E1';
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 1.4;
-      ctx.fillRect(-w / 2, -h / 2, w, h);
-      ctx.strokeRect(-w / 2, -h / 2, w, h);
-      ctx.restore();
-      if (obs.ref && w >= 18) {
-        drawHaloText(ctx, obs.ref, cxPx, cyPx, 'bold 10px sans-serif', '#475569', 2.5);
-      }
-    }
-
-    // 4. Paint ONLY true compound `collisionRects[]` for each block (NEVER fake AABB!)
-    const blockLegend: NonNullable<ColorBlockRenderResult['blockLegend']> = [];
-    for (let i = 0; i < args.placedBlocks.length; i++) {
-      const pb = args.placedBlocks[i];
+    // Build block legend entries
+    const blockLegend: NonNullable<ColorBlockRenderResult['blockLegend']> = args.placedBlocks.map((pb, i) => {
       const pal = BLOCK_PALETTE[i % BLOCK_PALETTE.length];
-      blockLegend.push({
+      return {
         blockId: pb.blockId,
         color: pal.stroke,
         rot: pb.rotationDeg,
         fillRatio: pb.fillRatio,
         aabbMm: `${pb.aabb.width.toFixed(1)}×${pb.aabb.height.toFixed(1)}mm`,
-      });
+        ...(isDoubleSided ? { sideTag: blockSideTags[i] } : {}),
+      };
+    });
 
-      // Faint AABB guide corner ticks only if non-rectangular (fillRatio < 0.85) so concavity is obvious
-      if (pb.fillRatio < 0.85) {
-        ctx.save();
-        ctx.strokeStyle = pal.stroke;
-        ctx.globalAlpha = 0.25;
-        ctx.setLineDash([4, 4]);
-        ctx.lineWidth = 1;
-        const ax1 = toPxX(pb.aabb.minX);
-        const ay1 = toPxY(pb.aabb.maxY);
-        ctx.strokeRect(ax1, ay1, toPxX(pb.aabb.maxX) - ax1, toPxY(pb.aabb.minY) - ay1);
-        ctx.restore();
-      }
-
-      let anchorRectIdx = 0;
-      let bestRectArea = -1;
-      for (let ri = 0; ri < pb.collisionRects.length; ri++) {
-        const r = pb.collisionRects[ri];
-        const a = (r.maxX - r.minX) * (r.maxY - r.minY);
-        if (a > bestRectArea) {
-          bestRectArea = a;
-          anchorRectIdx = ri;
-        }
-      }
-
-      for (let ri = 0; ri < pb.collisionRects.length; ri++) {
-        const rc = pb.collisionRects[ri];
-        const obb = rc.obb ?? aabbToObbMm(rc);
-        const cxPx = toPxX(obb.cx);
-        const cyPx = toPxY(obb.cy);
-        const w = Math.max(5, obb.halfW * 2 * scale);
-        const h = Math.max(5, obb.halfH * 2 * scale);
-        ctx.save();
-        ctx.translate(cxPx, cyPx);
-        if (isNonCardinalAngleDeg(obb.angleDeg)) {
-          ctx.rotate((-obb.angleDeg * Math.PI) / 180);
-        }
-        ctx.fillStyle = pal.fill;
-        ctx.strokeStyle = pal.stroke;
-        ctx.lineWidth = 2;
-        if (rc.layer === 2) ctx.setLineDash([5, 3]);
-        ctx.fillRect(-w / 2, -h / 2, w, h);
-        ctx.strokeRect(-w / 2, -h / 2, w, h);
-        ctx.restore();
-        if (ri !== anchorRectIdx && rc.ref && Math.max(w, h) >= 24 && Math.min(w, h) >= 14) {
-          drawHaloText(ctx, rc.ref, cxPx, cyPx, 'bold 10px sans-serif', '#334155', 2.5);
-        }
-      }
-
-      // 4b. Render verified inherited intra-block copper traces & vias inside this block
-      const localTracksWorld = pb.localTracksWorld ?? [];
-      const localViasWorld = pb.localViasWorld ?? [];
-      if (localTracksWorld.length > 0 || localViasWorld.length > 0) {
-        ctx.save();
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        // Bottom layer first, Top layer on top
-        const sortedTracks = [...localTracksWorld].sort(
-          (a, b) => (a.layer === 2 ? 0 : 1) - (b.layer === 2 ? 0 : 1),
-        );
-        for (const tr of sortedTracks) {
-          if (tr.pointsMm.length < 2) continue;
-          const isBot = tr.layer === 2;
-          ctx.strokeStyle = isBot ? '#2563EB' : '#DC2626';
-          ctx.globalAlpha = isBot ? 0.55 : 0.72;
-          ctx.lineWidth = Math.max(1.2, tr.widthMm * scale);
-          ctx.beginPath();
-          tr.pointsMm.forEach(([px, py], idx) => {
-            const x = toPxX(px);
-            const y = toPxY(py);
-            if (idx === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          });
-          ctx.stroke();
-        }
-        for (const v of localViasWorld) {
-          const vx = toPxX(v.xMm);
-          const vy = toPxY(v.yMm);
-          const rOut = Math.max(2.2, (v.diameterMm * scale) / 2);
-          const rHole = Math.max(1.0, (v.holeMm * scale) / 2);
-          ctx.globalAlpha = 0.9;
-          ctx.fillStyle = '#0F172A';
-          ctx.beginPath();
-          ctx.arc(vx, vy, rOut, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = '#FFFFFF';
-          ctx.beginPath();
-          ctx.arc(vx, vy, rHole, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-    }
-
-    // 5. Bundled inter-block flylines (shared non-GND ports aggregated by block pair)
-    const netToBlocks = new Map<
+    // Aggregate inter-block connectivity:
+    // - Global power nets (>= 3 blocks) omitted from flylines and summarized in footer (`powerRailsSummary`)
+    // - 2-block power links rendered as thin dashed rose/crimson links with lower priority
+    // - Non-power nets fanning out to >= 4 blocks bundled via MST instead of K_N spiderweb
+    const netToBlockPorts = new Map<
       string,
-      Array<{ bIdx: number; xMm: number; yMm: number; signalClass?: string }>
+      Map<number, Array<{ xMm: number; yMm: number; signalClass?: string }>>
     >();
     for (let i = 0; i < args.placedBlocks.length; i++) {
       const pb = args.placedBlocks[i];
       for (const pt of pb.ports) {
         if (!pt.net || isGndNet(pt.net)) continue;
-        const arr = netToBlocks.get(pt.net) ?? [];
-        arr.push({ bIdx: i, xMm: pt.worldXMm, yMm: pt.worldYMm, signalClass: pt.signalClass });
-        netToBlocks.set(pt.net, arr);
+        let bMap = netToBlockPorts.get(pt.net);
+        if (!bMap) {
+          bMap = new Map();
+          netToBlockPorts.set(pt.net, bMap);
+        }
+        const arr = bMap.get(i) ?? [];
+        arr.push({ xMm: pt.worldXMm, yMm: pt.worldYMm, signalClass: pt.signalClass });
+        bMap.set(i, arr);
       }
     }
 
-    const pairBundles = new Map<
-      string,
-      {
-        aIdx: number;
-        bIdx: number;
-        nets: string[];
-        bestCat: NetCategory;
-        bestPrio: number;
-        ax: number;
-        ay: number;
-        bx: number;
-        by: number;
-        bestDist: number;
-      }
-    >();
+    type PairBundleRecord = {
+      aIdx: number;
+      bIdx: number;
+      nets: string[];
+      bestCat: NetCategory;
+      bestMacroPrio: number;
+      hasSignalNet: boolean;
+      ax: number;
+      ay: number;
+      bx: number;
+      by: number;
+      bestDist: number;
+    };
+    const pairBundles = new Map<string, PairBundleRecord>();
+    const omittedPowerRails: Array<{ net: string; blockCount: number }> = [];
 
-    for (const [net, entries] of netToBlocks.entries()) {
-      for (let i = 0; i < entries.length; i++) {
-        for (let j = i + 1; j < entries.length; j++) {
-          const e1 = entries[i];
-          const e2 = entries[j];
-          if (e1.bIdx === e2.bIdx) continue;
-          const lo = Math.min(e1.bIdx, e2.bIdx);
-          const hi = Math.max(e1.bIdx, e2.bIdx);
-          const key = `${lo}:${hi}`;
-          const cat = classifyNetCategory(net, e1.signalClass ?? e2.signalClass);
-          const prio = NET_CATEGORY_STYLE[cat].priority;
-          const dist = Math.hypot(e1.xMm - e2.xMm, e1.yMm - e2.yMm);
-          const cur = pairBundles.get(key);
-          if (!cur) {
-            pairBundles.set(key, {
-              aIdx: lo,
-              bIdx: hi,
-              nets: [net],
-              bestCat: cat,
-              bestPrio: prio,
-              ax: e1.xMm,
-              ay: e1.yMm,
-              bx: e2.xMm,
-              by: e2.yMm,
-              bestDist: dist,
-            });
-          } else {
-            if (!cur.nets.includes(net)) cur.nets.push(net);
-            if (prio > cur.bestPrio) {
-              cur.bestPrio = prio;
-              cur.bestCat = cat;
+    const addPairEdge = (
+      aIdx: number,
+      bIdx: number,
+      net: string,
+      cat: NetCategory,
+      ax: number,
+      ay: number,
+      bx: number,
+      by: number,
+      dist: number,
+    ) => {
+      const lo = Math.min(aIdx, bIdx);
+      const hi = Math.max(aIdx, bIdx);
+      const key = `${lo}:${hi}`;
+      const macroPrio = MACRO_BUNDLE_CATEGORY_PRIORITY[cat];
+      const cur = pairBundles.get(key);
+      if (!cur) {
+        pairBundles.set(key, {
+          aIdx: lo,
+          bIdx: hi,
+          nets: [net],
+          bestCat: cat,
+          bestMacroPrio: macroPrio,
+          hasSignalNet: cat !== 'power',
+          ax: aIdx <= bIdx ? ax : bx,
+          ay: aIdx <= bIdx ? ay : by,
+          bx: aIdx <= bIdx ? bx : ax,
+          by: aIdx <= bIdx ? by : ay,
+          bestDist: dist,
+        });
+      } else {
+        if (!cur.nets.includes(net)) cur.nets.push(net);
+        if (cat !== 'power') cur.hasSignalNet = true;
+        if (macroPrio > cur.bestMacroPrio) {
+          cur.bestMacroPrio = macroPrio;
+          cur.bestCat = cat;
+        }
+        if (dist < cur.bestDist) {
+          cur.bestDist = dist;
+          cur.ax = aIdx <= bIdx ? ax : bx;
+          cur.ay = aIdx <= bIdx ? ay : by;
+          cur.bx = aIdx <= bIdx ? bx : ax;
+          cur.by = aIdx <= bIdx ? by : ay;
+        }
+      }
+    };
+
+    for (const [net, blockMap] of netToBlockPorts.entries()) {
+      const bIds = [...blockMap.keys()].sort((a, b) => a - b);
+      if (bIds.length < 2) continue;
+      let firstSigClass: string | undefined;
+      for (const pts of blockMap.values()) {
+        for (const p of pts) {
+          if (p.signalClass) {
+            firstSigClass = p.signalClass;
+            break;
+          }
+        }
+        if (firstSigClass) break;
+      }
+      const cat = classifyNetCategory(net, firstSigClass);
+
+      if (cat === 'power' && bIds.length >= 3) {
+        omittedPowerRails.push({ net, blockCount: bIds.length });
+        continue;
+      }
+
+      if (cat !== 'power' && bIds.length >= 4) {
+        const mstEdges = computeBlockNetMstPairs(bIds, blockMap);
+        for (const e of mstEdges) {
+          addPairEdge(e.aIdx, e.bIdx, net, cat, e.ax, e.ay, e.bx, e.by, e.dist);
+        }
+        continue;
+      }
+
+      // 2-block power link or 2..3-block signal net: pick closest port pair per block pair
+      for (let i = 0; i < bIds.length; i++) {
+        for (let j = i + 1; j < bIds.length; j++) {
+          const u = bIds[i];
+          const v = bIds[j];
+          const puList = blockMap.get(u) ?? [];
+          const pvList = blockMap.get(v) ?? [];
+          let bestDist = Infinity;
+          let ax = 0;
+          let ay = 0;
+          let bx = 0;
+          let by = 0;
+          for (const pu of puList) {
+            for (const pv of pvList) {
+              const d = Math.hypot(pu.xMm - pv.xMm, pu.yMm - pv.yMm);
+              if (d < bestDist) {
+                bestDist = d;
+                ax = pu.xMm;
+                ay = pu.yMm;
+                bx = pv.xMm;
+                by = pv.yMm;
+              }
             }
-            if (dist < cur.bestDist) {
-              cur.bestDist = dist;
-              cur.ax = e1.xMm;
-              cur.ay = e1.yMm;
-              cur.bx = e2.xMm;
-              cur.by = e2.yMm;
-            }
+          }
+          if (Number.isFinite(bestDist)) {
+            addPairEdge(u, v, net, cat, ax, ay, bx, by, bestDist);
           }
         }
       }
     }
 
-    const netLegend: ColorBlockRenderResult['netLegend'] = [];
-    let bundleIdx = 0;
-    for (const b of pairBundles.values()) {
-      bundleIdx++;
-      const style = NET_CATEGORY_STYLE[b.bestCat];
-      const x1 = toPxX(b.ax);
-      const y1 = toPxY(b.ay);
-      const x2 = toPxX(b.bx);
-      const y2 = toPxY(b.by);
-      ctx.save();
-      ctx.strokeStyle = style.color;
-      ctx.lineWidth = Math.min(5, 1.8 + b.nets.length * 0.6);
-      ctx.globalAlpha = 0.85;
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
-      ctx.restore();
-      const label = b.nets.length > 1 ? `[${bundleIdx}]×${b.nets.length}` : `[${bundleIdx}]`;
-      drawPillBadge(ctx, (x1 + x2) / 2, (y1 + y2) / 2, label, style.color);
-      netLegend.push({
-        id: bundleIdx,
-        net:
-          b.nets.length > 2
-            ? `${b.nets[0]},${b.nets[1]}+${b.nets.length - 2}`
-            : b.nets.join(','),
-        category: style.label,
-        color: style.color,
-      });
-    }
+    omittedPowerRails.sort((a, b) => b.blockCount - a.blockCount || a.net.localeCompare(b.net));
+    const powerRailsSummary =
+      omittedPowerRails.length > 0
+        ? `PWR rails omitted from flylines: ${omittedPowerRails.map((r) => `${r.net}(${r.blockCount})`).join(', ')}`
+        : undefined;
 
-    // 6. Highlight inter-block collisions & board violations in fluorescent magenta
+    const sortedBundles = [...pairBundles.values()].sort(
+      (a, b) =>
+        b.bestMacroPrio - a.bestMacroPrio ||
+        b.nets.length - a.nets.length ||
+        a.bestDist - b.bestDist ||
+        a.aIdx - b.aIdx ||
+        a.bIdx - b.bIdx,
+    );
+    const labeledBundles = sortedBundles.slice(0, MAX_LABELED_MACRO_BUNDLES);
+    const minorBundles = sortedBundles.slice(MAX_LABELED_MACRO_BUNDLES);
+
+    const netLegend: ColorBlockRenderResult['netLegend'] = labeledBundles.map((b, idx) => {
+      const style = NET_CATEGORY_STYLE[b.bestCat];
+      const netStr =
+        b.nets.length > 2 ? `${b.nets[0]},${b.nets[1]}+${b.nets.length - 2}` : b.nets.join(',');
+      return {
+        id: idx + 1,
+        net: netStr,
+        category: style.label,
+        color: !b.hasSignalNet ? '#E11D48' : style.color,
+      };
+    });
+
+    // Pre-compute precise sub-rect collision highlights & `collisionLegend`
     const gapMm = args.interBlockGapMm ?? 1.0;
     const edgeMm = args.edgeClearanceMm ?? 0.5;
+    type SubCollisionBox = {
+      minX: number;
+      minY: number;
+      maxX: number;
+      maxY: number;
+      layer: 'top' | 'bottom' | 'both';
+    };
+    type CollisionRecord = {
+      id: string;
+      blockA: string;
+      blockB: string;
+      layer: 'top' | 'bottom' | 'both';
+      overlapMm: string;
+      boxes: SubCollisionBox[];
+      anchorXMm: number;
+      anchorYMm: number;
+    };
+    const collisionRecords: CollisionRecord[] = [];
     for (let i = 0; i < args.placedBlocks.length; i++) {
       const pb = args.placedBlocks[i];
-      const chk = checkNonRectInsideBoard(
-        pb.collisionRects,
-        args.boardBoundsNm,
-        args.boardPolygonNm,
-        args.boardHolesNm,
-        edgeMm,
-        pb.pinned ? { allowPinnedOverhangMm: 4.0 } : undefined,
-      );
-      if (!chk.inside) {
-        const ax1 = toPxX(pb.aabb.minX);
-        const ay1 = toPxY(pb.aabb.maxY);
-        ctx.save();
-        ctx.strokeStyle = '#FF006E';
-        ctx.lineWidth = 3.5;
-        ctx.strokeRect(ax1, ay1, toPxX(pb.aabb.maxX) - ax1, toPxY(pb.aabb.minY) - ay1);
-        ctx.restore();
-        drawPillBadge(ctx, (ax1 + toPxX(pb.aabb.maxX)) / 2, ay1 - 8, 'OUT', '#FF006E', '#FFFFFF', '#FF006E');
-      }
       for (let j = i + 1; j < args.placedBlocks.length; j++) {
         const other = args.placedBlocks[j];
         const mtv = computeNonRectPairOverlapMtv(
@@ -1421,87 +1583,759 @@ export async function renderMacroPackColorPng(args: {
           gapMm,
           { layerAware: true },
         );
-        if (mtv.colliding) {
+        if (!mtv.colliding) continue;
+
+        let hasTopHit = false;
+        let hasBotHit = false;
+        let bestHardArea = -1;
+        let bestHardW = 0;
+        let bestHardH = 0;
+        let maxGapPen = 0;
+        const boxes: SubCollisionBox[] = [];
+
+        for (const ra of pb.collisionRects) {
+          const la = ra.layer ?? 3;
+          for (const rb of other.collisionRects) {
+            const lb = rb.layer ?? 3;
+            if (la !== 3 && lb !== 3 && la !== lb) continue;
+            const pushR = rb.maxX + gapMm - ra.minX;
+            const pushL = ra.maxX + gapMm - rb.minX;
+            const pushU = rb.maxY + gapMm - ra.minY;
+            const pushD = ra.maxY + gapMm - rb.minY;
+            if (pushR <= 1e-6 || pushL <= 1e-6 || pushU <= 1e-6 || pushD <= 1e-6) continue;
+            if (ra.obb || rb.obb) {
+              const ov = computeObbPairCollisionMtvMm(ra.obb ?? aabbToObbMm(ra), rb.obb ?? aabbToObbMm(rb), gapMm);
+              if (!ov.colliding) continue;
+            }
+
+            let boxLayer: 'top' | 'bottom' | 'both' = 'both';
+            if (la === 1 || lb === 1) {
+              hasTopHit = true;
+              boxLayer = 'top';
+            } else if (la === 2 || lb === 2) {
+              hasBotHit = true;
+              boxLayer = 'bottom';
+            } else {
+              hasTopHit = true;
+              hasBotHit = true;
+              boxLayer = 'both';
+            }
+
+            const ix1 = Math.max(ra.minX, rb.minX);
+            const iy1 = Math.max(ra.minY, rb.minY);
+            const ix2 = Math.min(ra.maxX, rb.maxX);
+            const iy2 = Math.min(ra.maxY, rb.maxY);
+            if (ix2 > ix1 + 0.01 && iy2 > iy1 + 0.01) {
+              const w = ix2 - ix1;
+              const h = iy2 - iy1;
+              if (w * h > bestHardArea) {
+                bestHardArea = w * h;
+                bestHardW = w;
+                bestHardH = h;
+              }
+              boxes.push({ minX: ix1, minY: iy1, maxX: ix2, maxY: iy2, layer: boxLayer });
+            } else {
+              const pen = Math.min(pushR, pushL, pushU, pushD);
+              if (pen > maxGapPen) maxGapPen = pen;
+              const cx = (ix1 + ix2) * 0.5;
+              const cy = (iy1 + iy2) * 0.5;
+              const halfX = Math.max(0.25, Math.abs(ix2 - ix1) * 0.5);
+              const halfY = Math.max(0.25, Math.abs(iy2 - iy1) * 0.5);
+              boxes.push({
+                minX: cx - halfX,
+                minY: cy - halfY,
+                maxX: cx + halfX,
+                maxY: cy + halfY,
+                layer: boxLayer,
+              });
+            }
+          }
+        }
+
+        const layer: 'top' | 'bottom' | 'both' =
+          hasTopHit && hasBotHit ? 'both' : hasBotHit ? 'bottom' : 'top';
+        if (boxes.length === 0) {
           const ox1 = Math.max(pb.aabb.minX, other.aabb.minX);
           const oy1 = Math.max(pb.aabb.minY, other.aabb.minY);
           const ox2 = Math.min(pb.aabb.maxX, other.aabb.maxX);
           const oy2 = Math.min(pb.aabb.maxY, other.aabb.maxY);
-          const cx = toPxX((ox1 + ox2) / 2);
-          const cy = toPxY((oy1 + oy2) / 2);
-          drawPillBadge(ctx, cx, cy, 'COLLIDE', '#FF006E', '#FFFFFF', '#FF006E');
+          const cx = (ox1 + ox2) * 0.5;
+          const cy = (oy1 + oy2) * 0.5;
+          boxes.push({
+            minX: Math.min(ox1, ox2, cx - 0.3),
+            minY: Math.min(oy1, oy2, cy - 0.3),
+            maxX: Math.max(ox1, ox2, cx + 0.3),
+            maxY: Math.max(oy1, oy2, cy + 0.3),
+            layer,
+          });
         }
+        let anchorBox = boxes[0];
+        let bestAnchorArea = -1;
+        for (const bx of boxes) {
+          const a = (bx.maxX - bx.minX) * (bx.maxY - bx.minY);
+          if (a > bestAnchorArea) {
+            bestAnchorArea = a;
+            anchorBox = bx;
+          }
+        }
+        const overlapMm =
+          bestHardArea > 0
+            ? `${bestHardW.toFixed(1)}×${bestHardH.toFixed(1)}mm`
+            : `gap-${Math.max(0.05, maxGapPen).toFixed(2)}mm`;
+
+        collisionRecords.push({
+          id: `C${collisionRecords.length + 1}`,
+          blockA: pb.blockId,
+          blockB: other.blockId,
+          layer,
+          overlapMm,
+          boxes,
+          anchorXMm: (anchorBox.minX + anchorBox.maxX) * 0.5,
+          anchorYMm: (anchorBox.minY + anchorBox.maxY) * 0.5,
+        });
       }
     }
 
-    // 7. Block ID badges anchored on largest real sub-rect (never floating in hollow ring hole!)
+    const collisionLegend: NonNullable<ColorBlockRenderResult['collisionLegend']> = collisionRecords.map(
+      ({ id, blockA, blockB, layer, overlapMm }) => ({ id, blockA, blockB, layer, overlapMm }),
+    );
+
+    // Measure dynamic multi-row bottom legend (ZERO truncation for all blocks & all labeled bundles!)
+    const widthPx = isDualPanel ? 1440 : 1040;
+    const measureCtx = createCanvas(16, 16).getContext('2d');
+    const blockRows = wrapBlockSwatchRows(
+      measureCtx,
+      blockLegend,
+      (item) =>
+        `${item.blockId}${item.sideTag ? `[${item.sideTag}]` : ''}(${item.rot}° ${Math.round(item.fillRatio * 100)}%)`,
+      widthPx - 36,
+      'bold 11px sans-serif',
+    );
+    const bundleTokens = netLegend.map((n) => `[${n.id}]${n.net}`);
+    const bundleLines =
+      bundleTokens.length > 0
+        ? wrapLegendTokens(measureCtx, 'Inter-block bundles:', bundleTokens, widthPx - 36, '12px sans-serif')
+        : ['Inter-block bundles: (none)'];
+    const powerLines =
+      omittedPowerRails.length > 0
+        ? wrapLegendTokens(
+            measureCtx,
+            'PWR rails omitted from flylines:',
+            omittedPowerRails.map((r) => `${r.net}(${r.blockCount})`),
+            widthPx - 36,
+            '11.5px sans-serif',
+            ', ',
+          )
+        : [];
+    const collisionLines =
+      collisionLegend.length > 0
+        ? wrapLegendTokens(
+            measureCtx,
+            'Collisions:',
+            collisionLegend.map(
+              (c) =>
+                `${c.id}: ${c.blockA}↔${c.blockB}(${c.layer === 'top' ? 'Top' : c.layer === 'bottom' ? 'Bot' : 'Both'} ${c.overlapMm})`,
+            ),
+            widthPx - 36,
+            'bold 11.5px sans-serif',
+          )
+        : [];
+
+    const rowHBlock = 19;
+    const rowHText = 17;
+    const neededLegendH =
+      14 +
+      Math.max(1, blockRows.length) * rowHBlock +
+      4 +
+      bundleLines.length * rowHText +
+      (powerLines.length > 0 ? 4 + powerLines.length * rowHText : 0) +
+      (collisionLines.length > 0 ? 4 + collisionLines.length * rowHText : 0) +
+      10;
+
+    const plotTop = isDualPanel ? 74 : 50;
+    const plotH = isDualPanel ? 586 : 658;
+    const legendTopGap = 14;
+    const legendH = Math.max(isDualPanel ? 86 : 78, neededLegendH);
+    const heightPx = plotTop + plotH + legendTopGap + legendH;
+
+    const canvas = createCanvas(widthPx, heightPx);
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#E2E8F0';
+    ctx.fillRect(0, 0, widthPx, heightPx);
+
+    const panels: Array<{
+      mode: 'all' | 'top' | 'bottom';
+      plotLeft: number;
+      plotW: number;
+      title?: string;
+      accent: string;
+    }> = isDualPanel
+      ? [
+          { mode: 'top', plotLeft: 56, plotW: 650, title: 'TOP (L1)', accent: '#1D4ED8' },
+          { mode: 'bottom', plotLeft: 770, plotW: 650, title: 'BOTTOM (L2 · Thru-View)', accent: '#6D28D9' },
+        ]
+      : [{ mode: 'all', plotLeft: 58, plotW: widthPx - 86, accent: '#1D4ED8' }];
+
+    // Compute world viewport bounds (either tight zoom clamp or full board + placed blocks)
+    let minX = args.boardBoundsNm.minXNm / 1e6;
+    let minY = args.boardBoundsNm.minYNm / 1e6;
+    let maxX = args.boardBoundsNm.maxXNm / 1e6;
+    let maxY = args.boardBoundsNm.maxYNm / 1e6;
+    if (hasZoom && zr) {
+      const spanX = zr.maxXMm - zr.minXMm;
+      const spanY = zr.maxYMm - zr.minYMm;
+      const padX = Math.max(0.4, spanX * 0.04);
+      const padY = Math.max(0.4, spanY * 0.04);
+      minX = zr.minXMm - padX;
+      maxX = zr.maxXMm + padX;
+      minY = zr.minYMm - padY;
+      maxY = zr.maxYMm + padY;
+    } else {
+      for (const pb of args.placedBlocks) {
+        if (pb.aabb.minX < minX) minX = pb.aabb.minX;
+        if (pb.aabb.minY < minY) minY = pb.aabb.minY;
+        if (pb.aabb.maxX > maxX) maxX = pb.aabb.maxX;
+        if (pb.aabb.maxY > maxY) maxY = pb.aabb.maxY;
+      }
+      const pad = Math.max(3, Math.max(maxX - minX, maxY - minY) * 0.08);
+      minX -= pad;
+      maxX += pad;
+      minY -= pad;
+      maxY += pad;
+    }
+    const minSpan = hasZoom ? 2 : 10;
+    const scale = Math.min(panels[0].plotW / Math.max(minSpan, maxX - minX), plotH / Math.max(minSpan, maxY - minY));
+    const cxMm = (minX + maxX) / 2;
+    const cyMm = (minY + maxY) / 2;
+
+    // Header
+    const bw = (args.boardBoundsNm.maxXNm - args.boardBoundsNm.minXNm) / 1e6;
+    const bh = (args.boardBoundsNm.maxYNm - args.boardBoundsNm.minYNm) / 1e6;
+    ctx.fillStyle = '#0F172A';
+    ctx.font = 'bold 15px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const zoomTag = hasZoom && zr
+      ? `MACRO ZOOM [${zr.minXMm.toFixed(1)}..${zr.maxXMm.toFixed(1)}, ${zr.minYMm.toFixed(1)}..${zr.maxYMm.toFixed(1)}mm]`
+      : `MACRO PACK  Board ${bw.toFixed(1)}×${bh.toFixed(1)}mm`;
+    const dualTag = isDualPanel ? '  [DUAL-SIDE TOP/BOT]' : '';
+    ctx.fillText(
+      `${zoomTag}${dualTag}  Blocks=${args.placedBlocks.length}${args.headerNote ? `  | ${args.headerNote}` : ''}`,
+      panels[0].plotLeft,
+      19,
+    );
+
+    // Pre-check board containment violations once
+    const outOfBoardBlockSet = new Set<number>();
     for (let i = 0; i < args.placedBlocks.length; i++) {
       const pb = args.placedBlocks[i];
-      const pal = BLOCK_PALETTE[i % BLOCK_PALETTE.length];
-      let anchorRect = pb.collisionRects[0];
-      let bestArea = -1;
-      for (const rc of pb.collisionRects) {
-        const area = (rc.maxX - rc.minX) * (rc.maxY - rc.minY);
-        if (area > bestArea) {
-          bestArea = area;
-          anchorRect = rc;
-        }
-      }
-      const lx = anchorRect ? toPxX((anchorRect.minX + anchorRect.maxX) / 2) : toPxX(pb.originXMm);
-      const ly = anchorRect ? toPxY((anchorRect.minY + anchorRect.maxY) / 2) : toPxY(pb.originYMm);
-      const tag = `${pb.blockId}${pb.rotationDeg ? ` ${pb.rotationDeg}°` : ''}`;
-      drawPillBadge(ctx, lx, ly, tag, pal.stroke, '#FFFFFF', pal.badge);
+      const chk = checkNonRectInsideBoard(
+        pb.collisionRects,
+        args.boardBoundsNm,
+        args.boardPolygonNm,
+        args.boardHolesNm,
+        edgeMm,
+        pb.pinned ? { allowPinnedOverhangMm: 4.0 } : undefined,
+      );
+      if (!chk.inside) outOfBoardBlockSet.add(i);
     }
 
-    // 8. Bottom legend bar
+    const renderMacroPanel = (panel: (typeof panels)[number]) => {
+      const { mode, plotLeft, plotW } = panel;
+      const plotRight = plotLeft + plotW;
+      const plotBottom = plotTop + plotH;
+      const toPxX = (xMm: number) => plotLeft + plotW / 2 + (xMm - cxMm) * scale;
+      const toPxY = (yMm: number) => plotTop + plotH / 2 - (yMm - cyMm) * scale;
+      const isRectActiveOnPanel = (layer?: number): boolean => {
+        if (mode === 'all') return true;
+        if (layer === undefined || layer === 3 || layer === 12) return true;
+        return mode === 'top' ? layer === 1 : layer === 2;
+      };
+
+      if (panel.title) {
+        drawPanelTitleBar(ctx, plotLeft, 44, panel.title, panel.accent);
+      }
+
+      // Outer drafting viewport
+      ctx.fillStyle = '#F1F5F9';
+      ctx.fillRect(plotLeft, plotTop, plotW, plotH);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, plotTop, plotW, plotH);
+      ctx.clip();
+
+      // 1. Board outline interior (clean white)
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#0F172A';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      if (args.boardPolygonNm && args.boardPolygonNm.length >= 3) {
+        args.boardPolygonNm.forEach((pt, idx) => {
+          const px = toPxX(pt.xNm / 1e6);
+          const py = toPxY(pt.yNm / 1e6);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+      } else {
+        const bx1 = toPxX(args.boardBoundsNm.minXNm / 1e6);
+        const by1 = toPxY(args.boardBoundsNm.maxYNm / 1e6);
+        const bx2 = toPxX(args.boardBoundsNm.maxXNm / 1e6);
+        const by2 = toPxY(args.boardBoundsNm.minYNm / 1e6);
+        ctx.rect(bx1, by1, bx2 - bx1, by2 - by1);
+      }
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // 2. Mounting holes / cutouts (dark slate hatched)
+      for (const hole of args.boardHolesNm ?? []) {
+        if (hole.length < 3) continue;
+        ctx.save();
+        ctx.beginPath();
+        let hMinX = Infinity;
+        let hMinY = Infinity;
+        let hMaxX = -Infinity;
+        let hMaxY = -Infinity;
+        hole.forEach((pt, idx) => {
+          const px = toPxX(pt.xNm / 1e6);
+          const py = toPxY(pt.yNm / 1e6);
+          if (px < hMinX) hMinX = px;
+          if (px > hMaxX) hMaxX = px;
+          if (py < hMinY) hMinY = py;
+          if (py > hMaxY) hMaxY = py;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.fillStyle = '#475569';
+        ctx.fill();
+        ctx.clip();
+        ctx.strokeStyle = '#94A3B8';
+        ctx.lineWidth = 1.4;
+        const chMinX = Math.max(plotLeft, hMinX);
+        const chMaxX = Math.min(plotRight, hMaxX);
+        const chMinY = Math.max(plotTop, hMinY);
+        const chMaxY = Math.min(plotBottom, hMaxY);
+        for (let d = -(chMaxY - chMinY), iter = 0; d < chMaxX - chMinX + (chMaxY - chMinY) && iter < 400; d += 7, iter++) {
+          ctx.beginPath();
+          ctx.moveTo(chMinX + d, chMinY);
+          ctx.lineTo(chMinX + d - (chMaxY - chMinY), chMaxY);
+          ctx.stroke();
+        }
+        ctx.restore();
+        ctx.save();
+        ctx.strokeStyle = '#0F172A';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        hole.forEach((pt, idx) => {
+          const px = toPxX(pt.xNm / 1e6);
+          const py = toPxY(pt.yNm / 1e6);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 3. Static obstacles (ghosted if on opposite side in dual-panel mode)
+      for (const obs of args.staticObstacles ?? []) {
+        const obb = obs.obb ?? aabbToObbMm(obs);
+        const cxPx = toPxX(obb.cx);
+        const cyPx = toPxY(obb.cy);
+        const w = Math.max(4, obb.halfW * 2 * scale);
+        const h = Math.max(4, obb.halfH * 2 * scale);
+        const active = isRectActiveOnPanel(obs.layer);
+        ctx.save();
+        ctx.translate(cxPx, cyPx);
+        if (isNonCardinalAngleDeg(obb.angleDeg)) {
+          ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+        }
+        if (active) {
+          ctx.fillStyle = '#CBD5E1';
+          ctx.strokeStyle = '#64748B';
+          ctx.lineWidth = 1.4;
+        } else {
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
+          ctx.strokeStyle = '#CBD5E1';
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([3, 3]);
+        }
+        ctx.fillRect(-w / 2, -h / 2, w, h);
+        ctx.strokeRect(-w / 2, -h / 2, w, h);
+        ctx.restore();
+        if (active && obs.ref && (showPassiveRefs ? w >= 18 : w >= 28)) {
+          drawHaloText(ctx, obs.ref, cxPx, cyPx, 'bold 10px sans-serif', '#475569', 2.5);
+        }
+      }
+
+      // 4a. In dual-panel mode, paint opposite-side block sub-rects FIRST as faint light-gray dotted reference outlines
+      if (mode !== 'all') {
+        for (let i = 0; i < args.placedBlocks.length; i++) {
+          const pb = args.placedBlocks[i];
+          for (const rc of pb.collisionRects) {
+            if (isRectActiveOnPanel(rc.layer)) continue;
+            const obb = rc.obb ?? aabbToObbMm(rc);
+            const cxPx = toPxX(obb.cx);
+            const cyPx = toPxY(obb.cy);
+            const w = Math.max(5, obb.halfW * 2 * scale);
+            const h = Math.max(5, obb.halfH * 2 * scale);
+            ctx.save();
+            ctx.translate(cxPx, cyPx);
+            if (isNonCardinalAngleDeg(obb.angleDeg)) {
+              ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+            }
+            ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
+            ctx.strokeStyle = '#CBD5E1';
+            ctx.lineWidth = 1.2;
+            ctx.setLineDash([3, 3]);
+            ctx.fillRect(-w / 2, -h / 2, w, h);
+            ctx.strokeRect(-w / 2, -h / 2, w, h);
+            ctx.restore();
+          }
+        }
+      }
+
+      // 4b. Paint ONLY true compound `collisionRects[]` for each block (NEVER fake AABB!)
+      for (let i = 0; i < args.placedBlocks.length; i++) {
+        const pb = args.placedBlocks[i];
+        const pal = BLOCK_PALETTE[i % BLOCK_PALETTE.length];
+        const activeRectIndices: number[] = [];
+        let anchorRectIdx = -1;
+        let bestRectArea = -1;
+        for (let ri = 0; ri < pb.collisionRects.length; ri++) {
+          const r = pb.collisionRects[ri];
+          if (!isRectActiveOnPanel(r.layer)) continue;
+          activeRectIndices.push(ri);
+          const a = (r.maxX - r.minX) * (r.maxY - r.minY);
+          if (a > bestRectArea) {
+            bestRectArea = a;
+            anchorRectIdx = ri;
+          }
+        }
+        if (activeRectIndices.length === 0) continue;
+
+        // Faint AABB guide only if non-rectangular (fillRatio < 0.85) so concavity is obvious
+        if (pb.fillRatio < 0.85 && mode === 'all') {
+          ctx.save();
+          ctx.strokeStyle = pal.stroke;
+          ctx.globalAlpha = 0.25;
+          ctx.setLineDash([4, 4]);
+          ctx.lineWidth = 1;
+          const ax1 = toPxX(pb.aabb.minX);
+          const ay1 = toPxY(pb.aabb.maxY);
+          ctx.strokeRect(ax1, ay1, toPxX(pb.aabb.maxX) - ax1, toPxY(pb.aabb.minY) - ay1);
+          ctx.restore();
+        }
+
+        for (const ri of activeRectIndices) {
+          const rc = pb.collisionRects[ri];
+          const obb = rc.obb ?? aabbToObbMm(rc);
+          const cxPx = toPxX(obb.cx);
+          const cyPx = toPxY(obb.cy);
+          const w = Math.max(5, obb.halfW * 2 * scale);
+          const h = Math.max(5, obb.halfH * 2 * scale);
+          ctx.save();
+          ctx.translate(cxPx, cyPx);
+          if (isNonCardinalAngleDeg(obb.angleDeg)) {
+            ctx.rotate((-obb.angleDeg * Math.PI) / 180);
+          }
+          ctx.fillStyle = pal.fill;
+          ctx.strokeStyle = pal.stroke;
+          ctx.lineWidth = 2;
+          if (mode === 'all' && rc.layer === 2) ctx.setLineDash([5, 3]);
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+          ctx.strokeRect(-w / 2, -h / 2, w, h);
+          ctx.restore();
+
+          if (rc.ref && ri !== anchorRectIdx) {
+            const allowRefText = showPassiveRefs
+              ? Math.max(w, h) >= 20 && Math.min(w, h) >= 11
+              : MACRO_LARGE_REF_RE.test(rc.ref) && Math.max(w, h) >= 34 && Math.min(w, h) >= 16;
+            if (allowRefText) {
+              drawHaloText(ctx, rc.ref, cxPx, cyPx, 'bold 10px sans-serif', '#334155', 2.5);
+            }
+          }
+        }
+
+        // 4c. Optional inherited intra-block copper traces & vias (disabled by default in full-board macro view; auto-enabled on tight zoom!)
+        if (showLocalCopper) {
+          const localTracksWorld = pb.localTracksWorld ?? [];
+          const localViasWorld = pb.localViasWorld ?? [];
+          if (localTracksWorld.length > 0 || localViasWorld.length > 0) {
+            ctx.save();
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            const filteredTracks = localTracksWorld.filter((tr) => {
+              if (mode === 'all') return true;
+              if (tr.layer >= 15 && tr.layer <= 44) return true;
+              return mode === 'top' ? tr.layer === 1 : tr.layer === 2;
+            });
+            const sortedTracks = [...filteredTracks].sort(
+              (a, b) => (a.layer === 2 ? 0 : 1) - (b.layer === 2 ? 0 : 1),
+            );
+            for (const tr of sortedTracks) {
+              if (tr.pointsMm.length < 2) continue;
+              const isBot = tr.layer === 2;
+              ctx.strokeStyle = isBot ? '#2563EB' : '#DC2626';
+              ctx.globalAlpha = isBot ? (mode === 'bottom' ? 0.78 : 0.55) : 0.72;
+              ctx.lineWidth = Math.max(1.2, tr.widthMm * scale);
+              ctx.beginPath();
+              tr.pointsMm.forEach(([px, py], idx) => {
+                const x = toPxX(px);
+                const y = toPxY(py);
+                if (idx === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+              });
+              ctx.stroke();
+            }
+            for (const v of localViasWorld) {
+              const vx = toPxX(v.xMm);
+              const vy = toPxY(v.yMm);
+              const rOut = Math.max(2.2, (v.diameterMm * scale) / 2);
+              const rHole = Math.max(1.0, (v.holeMm * scale) / 2);
+              ctx.globalAlpha = 0.9;
+              ctx.fillStyle = '#0F172A';
+              ctx.beginPath();
+              ctx.arc(vx, vy, rOut, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.fillStyle = '#FFFFFF';
+              ctx.beginPath();
+              ctx.arc(vx, vy, rHole, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+        }
+      }
+
+      // 5. Purified bundled inter-block flylines (minor unlabeled links first, then top-16 labeled bundles)
+      const bundleVisibleOnPanel = (b: PairBundleRecord): boolean => {
+        if (mode !== 'bottom') return true;
+        return blockSideTags[b.aIdx] !== 'T' || blockSideTags[b.bIdx] !== 'T';
+      };
+
+      for (const b of minorBundles) {
+        if (!bundleVisibleOnPanel(b)) continue;
+        const style = NET_CATEGORY_STYLE[b.bestCat];
+        ctx.save();
+        ctx.strokeStyle = !b.hasSignalNet ? '#E11D48' : style.color;
+        ctx.lineWidth = 1.2;
+        ctx.globalAlpha = 0.28;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(toPxX(b.ax), toPxY(b.ay));
+        ctx.lineTo(toPxX(b.bx), toPxY(b.by));
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      for (let bi = 0; bi < labeledBundles.length; bi++) {
+        const b = labeledBundles[bi];
+        if (!bundleVisibleOnPanel(b)) continue;
+        const bundleId = bi + 1;
+        const isP2PPowerOnly = !b.hasSignalNet;
+        const style = NET_CATEGORY_STYLE[b.bestCat];
+        const strokeColor = isP2PPowerOnly ? '#E11D48' : style.color;
+        const x1 = toPxX(b.ax);
+        const y1 = toPxY(b.ay);
+        const x2 = toPxX(b.bx);
+        const y2 = toPxY(b.by);
+        ctx.save();
+        ctx.strokeStyle = strokeColor;
+        if (isP2PPowerOnly) {
+          ctx.lineWidth = 1.6;
+          ctx.globalAlpha = 0.72;
+          ctx.setLineDash([5, 4]);
+        } else {
+          ctx.lineWidth = Math.min(4.8, 1.8 + b.nets.length * 0.55);
+          ctx.globalAlpha = 0.86;
+        }
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.restore();
+        const label = b.nets.length > 1 ? `[${bundleId}]×${b.nets.length}` : `[${bundleId}]`;
+        drawPillBadge(ctx, (x1 + x2) / 2, (y1 + y2) / 2, label, strokeColor);
+      }
+
+      // 6. Highlight board outline violations (`OUT`) & precise sub-rect inter-block collisions (`C1..CN`)
+      for (const idx of outOfBoardBlockSet) {
+        const pb = args.placedBlocks[idx];
+        if (mode === 'bottom' && blockSideTags[idx] === 'T') continue;
+        if (mode === 'top' && blockSideTags[idx] === 'B') continue;
+        const ax1 = toPxX(pb.aabb.minX);
+        const ay1 = toPxY(pb.aabb.maxY);
+        ctx.save();
+        ctx.strokeStyle = '#FF006E';
+        ctx.lineWidth = 3.2;
+        ctx.strokeRect(ax1, ay1, toPxX(pb.aabb.maxX) - ax1, toPxY(pb.aabb.minY) - ay1);
+        ctx.restore();
+        drawPillBadge(ctx, (ax1 + toPxX(pb.aabb.maxX)) / 2, ay1 - 8, 'OUT', '#FF006E', '#FFFFFF', '#FF006E');
+      }
+
+      const badgeOffsets: ReadonlyArray<[number, number]> = [
+        [20, -16],
+        [-20, -16],
+        [20, 16],
+        [-20, 16],
+      ];
+      for (let ci = 0; ci < collisionRecords.length; ci++) {
+        const rec = collisionRecords[ci];
+        if (mode === 'top' && rec.layer === 'bottom') continue;
+        if (mode === 'bottom' && rec.layer === 'top') continue;
+
+        let drewBox = false;
+        for (const bx of rec.boxes) {
+          if (mode === 'top' && bx.layer === 'bottom') continue;
+          if (mode === 'bottom' && bx.layer === 'top') continue;
+          const x1 = toPxX(bx.minX);
+          const y1 = toPxY(bx.maxY);
+          const rawW = toPxX(bx.maxX) - x1;
+          const rawH = toPxY(bx.minY) - y1;
+          const w = Math.max(10, rawW);
+          const h = Math.max(10, rawH);
+          const cx = x1 + rawW * 0.5;
+          const cy = y1 + rawH * 0.5;
+          drawHatchedRect(
+            ctx,
+            cx - w * 0.5,
+            cy - h * 0.5,
+            w,
+            h,
+            'rgba(255,0,110,0.28)',
+            '#FF006E',
+            '#FF006E',
+            widthPx,
+            heightPx,
+          );
+          drewBox = true;
+        }
+        if (!drewBox) continue;
+
+        const anchorPxX = toPxX(rec.anchorXMm);
+        const anchorPxY = toPxY(rec.anchorYMm);
+        const [ox, oy] = badgeOffsets[ci % badgeOffsets.length];
+        const badgeX = Math.max(plotLeft + 18, Math.min(plotRight - 18, anchorPxX + ox));
+        const badgeY = Math.max(plotTop + 12, Math.min(plotBottom - 12, anchorPxY + oy));
+        ctx.save();
+        ctx.strokeStyle = '#FF006E';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(anchorPxX, anchorPxY);
+        ctx.lineTo(badgeX, badgeY);
+        ctx.stroke();
+        ctx.restore();
+        drawPillBadge(ctx, badgeX, badgeY, rec.id, '#FF006E', '#FFFFFF', '#FF006E');
+      }
+
+      // 7. Block ID badges anchored on largest active sub-rect (never floating in hollow ring hole!)
+      for (let i = 0; i < args.placedBlocks.length; i++) {
+        const pb = args.placedBlocks[i];
+        const sideTag = blockSideTags[i];
+        if (mode === 'top' && sideTag === 'B') continue;
+        if (mode === 'bottom' && sideTag === 'T') continue;
+        const pal = BLOCK_PALETTE[i % BLOCK_PALETTE.length];
+        let anchorRect: BlockRectMm | undefined;
+        let bestArea = -1;
+        for (const rc of pb.collisionRects) {
+          if (!isRectActiveOnPanel(rc.layer)) continue;
+          const area = (rc.maxX - rc.minX) * (rc.maxY - rc.minY);
+          if (area > bestArea) {
+            bestArea = area;
+            anchorRect = rc;
+          }
+        }
+        const lx = anchorRect ? toPxX((anchorRect.minX + anchorRect.maxX) / 2) : toPxX(pb.originXMm);
+        const ly = anchorRect ? toPxY((anchorRect.minY + anchorRect.maxY) / 2) : toPxY(pb.originYMm);
+        const rotStr = pb.rotationDeg ? ` ${pb.rotationDeg}°` : '';
+        const sideStr = isDoubleSided ? ` [${sideTag}]` : '';
+        const tag = `${pb.blockId}${rotStr}${sideStr}`;
+        drawPillBadge(ctx, lx, ly, tag, pal.stroke, '#FFFFFF', pal.badge);
+      }
+
+      ctx.restore();
+
+      // Draw crisp rulers & panel frame outside clip so ticks/numbers are never obscured
+      drawRulers(ctx, plotLeft, plotTop, plotW, plotH, minX, maxX, minY, maxY, toPxX, toPxY);
+    };
+
+    for (const panel of panels) {
+      renderMacroPanel(panel);
+    }
+
+    // 8. Dynamic un-truncated multi-row bottom legend bar
+    const legendY0 = heightPx - legendH;
     ctx.fillStyle = '#F8FAFC';
-    ctx.fillRect(0, heightPx - 78, widthPx, 78);
+    ctx.fillRect(0, legendY0, widthPx, legendH);
     ctx.strokeStyle = '#CBD5E1';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, heightPx - 78);
-    ctx.lineTo(widthPx, heightPx - 78);
+    ctx.moveTo(0, legendY0);
+    ctx.lineTo(widthPx, legendY0);
     ctx.stroke();
 
-    let bx = 18;
-    const by1 = heightPx - 56;
-    const maxLegendX = widthPx - 24;
-    for (const item of blockLegend) {
-      const label = `${item.blockId}(${item.rot}° ${Math.round(item.fillRatio * 100)}%)`;
-      ctx.font = 'bold 11px sans-serif';
-      const entryW = 22 + ctx.measureText(label).width + 10;
-      if (bx + entryW > maxLegendX) {
-        ctx.fillStyle = '#64748B';
+    let curY = legendY0 + 18;
+    for (const row of blockRows) {
+      let bx = 18;
+      for (const cell of row) {
+        ctx.fillStyle = cell.item.color;
+        ctx.fillRect(bx, curY - 6, 12, 12);
+        ctx.fillStyle = '#0F172A';
+        ctx.font = 'bold 11px sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText('...', bx, by1);
-        break;
+        ctx.fillText(cell.label, bx + 16, curY);
+        bx += cell.entryW;
       }
-      ctx.fillStyle = item.color;
-      ctx.fillRect(bx, by1 - 6, 12, 12);
-      ctx.fillStyle = '#0F172A';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, bx + 16, by1);
-      bx += entryW;
+      curY += rowHBlock;
     }
 
-    const bundleStr = netLegend
-      .slice(0, 8)
-      .map((n) => `[${n.id}]${n.net}`)
-      .join('  ');
+    curY += 4;
     ctx.fillStyle = '#334155';
     ctx.font = '12px sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(
-      bundleStr ? `Inter-block bundles: ${bundleStr}` : 'Inter-block bundles: (none)',
-      18,
-      heightPx - 24,
-      widthPx - 36,
-    );
+    for (const line of bundleLines) {
+      ctx.fillText(line, 18, curY);
+      curY += rowHText;
+    }
+
+    if (powerLines.length > 0) {
+      curY += 4;
+      ctx.fillStyle = '#9F1239';
+      ctx.font = '11.5px sans-serif';
+      for (const line of powerLines) {
+        ctx.fillText(line, 18, curY);
+        curY += rowHText;
+      }
+    }
+
+    if (collisionLines.length > 0) {
+      curY += 4;
+      ctx.fillStyle = '#BE123C';
+      ctx.font = 'bold 11.5px sans-serif';
+      for (const line of collisionLines) {
+        ctx.fillText(line, 18, curY);
+        curY += rowHText;
+      }
+    }
 
     const pngBase64 = canvas.toBuffer('image/png').toString('base64');
-    return { pngBase64, widthPx, heightPx, netLegend, blockLegend };
+    return {
+      pngBase64,
+      widthPx,
+      heightPx,
+      netLegend,
+      blockLegend,
+      collisionLegend,
+      ...(powerRailsSummary ? { powerRailsSummary } : {}),
+    };
   } catch (err) {
     console.warn('[blockVisualRenderer] renderMacroPackColorPng failed:', err instanceof Error ? err.message : String(err));
     return null;

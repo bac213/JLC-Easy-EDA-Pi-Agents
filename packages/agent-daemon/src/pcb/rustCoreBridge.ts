@@ -594,6 +594,9 @@ export async function pingRustWorker(explicitBinPath?: string): Promise<{ ok: bo
 // M2: 3D Voxel Materialized Multi-Layer Router API
 // ---------------------------------------------------------------------------
 
+// Same fallback for block synthesis, placement scoring, previews and full-board routing.
+export const DEFAULT_VIA_SPEC_NM = { holeNm: 300_000, diameterNm: 600_000 } as const;
+
 export interface Route3DObstacleInput {
   layer: number;
   net: string;
@@ -632,6 +635,10 @@ export interface Route3DConnectionInput {
   widthNm?: number;
   /** Optional per-connection copper clearance in nm (defaults to ROUTE3D header clearance). */
   clearanceNm?: number;
+  /** Optional per-connection via drill hole diameter in nm (defaults to ROUTE3D header viaHoleNm). */
+  viaHoleNm?: number;
+  /** Optional per-connection via outer pad diameter in nm (defaults to ROUTE3D header viaDiameterNm). */
+  viaDiameterNm?: number;
 }
 
 export type RouteHint3DInput =
@@ -801,10 +808,18 @@ function serializeRoute3D(req: Route3DRequestInput): string {
   for (const c of req.connections) {
     const hasWidth = typeof c.widthNm === 'number' && Number.isFinite(c.widthNm) && c.widthNm > 0;
     const hasClear = typeof c.clearanceNm === 'number' && Number.isFinite(c.clearanceNm) && c.clearanceNm > 0;
-    const extraCols =
-      hasWidth || hasClear
-        ? `\t${hasWidth ? Math.round(c.widthNm!) : req.trackWidthNm}${hasClear ? `\t${Math.round(c.clearanceNm!)}` : ''}`
-        : '';
+    const hasViaHole = typeof c.viaHoleNm === 'number' && Number.isFinite(c.viaHoleNm) && c.viaHoleNm > 0;
+    const hasViaDiam = typeof c.viaDiameterNm === 'number' && Number.isFinite(c.viaDiameterNm) && c.viaDiameterNm > 0;
+    let extraCols = '';
+    if (hasViaHole || hasViaDiam) {
+      const wCol = hasWidth ? Math.round(c.widthNm!) : req.trackWidthNm;
+      const cCol = hasClear ? Math.round(c.clearanceNm!) : req.clearanceNm;
+      const vhCol = hasViaHole ? Math.round(c.viaHoleNm!) : req.viaHoleNm;
+      const vdCol = hasViaDiam ? Math.round(c.viaDiameterNm!) : req.viaDiameterNm;
+      extraCols = `\t${wCol}\t${cCol}\t${vhCol}\t${vdCol}`;
+    } else if (hasWidth || hasClear) {
+      extraCols = `\t${hasWidth ? Math.round(c.widthNm!) : req.trackWidthNm}${hasClear ? `\t${Math.round(c.clearanceNm!)}` : ''}`;
+    }
     lines.push(
       `CONN3D\t${sanitizeTabField(c.id)}\t${sanitizeTabField(c.net)}\t${c.fromLayer}\t${c.toLayer}\t` +
         `${c.fromPt.xNm}\t${c.fromPt.yNm}\t${c.toPt.xNm}\t${c.toPt.yNm}\t` +

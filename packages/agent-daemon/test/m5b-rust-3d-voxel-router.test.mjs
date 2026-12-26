@@ -241,6 +241,7 @@ test('M2: applyCombined atomically writes placement + multi-layer tracks + vias 
     pcb_PrimitiveVia: {
       getAll: async () => [],
       create: async (net, x, y, holeDiameter, diameter) => {
+        assert.equal(lines.length, 0, "vias must exist before tracks are written");
         const id = `via_${vias.length + 1}`;
         const rec = { id, net, x, y, holeDiameter, diameter };
         vias.push(rec);
@@ -502,6 +503,11 @@ test('M5+: previewCopperMaterialized enforces RC power-filter daisy chain (CODER
     coarseCellNm: 500_000,
   });
   assert.equal(res.engine, 'rust-3d');
+  assert.deepEqual([res.viaDiameterMm, res.viaHoleMm], [0.6, 0.3]);
+  const custom = await previewCopperMaterialized(scene, plan, { routes: [] }, {
+    ...evidence, viaSpec: { diameterNm: 800_000, holeNm: 400_000 },
+  });
+  assert.deepEqual([custom.viaDiameterMm, custom.viaHoleMm], [0.8, 0.4]);
   const proposed = res.segments.filter((s) => s.status === 'proposed');
   const unsupported = res.segments.filter((s) => s.status === 'unsupported');
   assert.equal(unsupported.length, 0, 'all 4 RC daisy-chain hops must route with 0 unresolved');

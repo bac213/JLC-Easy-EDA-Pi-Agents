@@ -1353,12 +1353,16 @@ test('11. 2~8 layer auto-stackup routing, fat power neck-down, async pour await,
     assert.equal(isAutoBottomFlipEligible(u1), false, 'IC U1 must NOT be auto-flipped to bottom');
     assert.equal(isAutoBottomFlipEligible(j1), false, 'USB-C connector J1 must NOT be auto-flipped to bottom');
 
-    // Verify exact X-mirror & layer flip in pose()
+    // Verify EasyEDA Pro native Y-mirror (M_y) & layer flip in pose():
+    // At rot=0, horizontal pads keep X while vertical offset (dy) mirrors across origin Y.
     const c1Bot = pose(c1, { dxNm: 0, dyNm: 0, layer: 2 });
     assert.equal(c1Bot.layer, 2);
     assert.equal(c1Bot.pins[0].layer, 2);
-    assert.equal(c1Bot.pins[0].xNm, mm(20.5), 'Flipping Top->Bottom must mirror pad X across origin');
-    assert.equal(c1Bot.pins[1].xNm, mm(19.5));
+    assert.equal(c1Bot.pins[0].xNm, mm(19.5), 'EasyEDA native M_y keeps pad X at rot=0');
+    assert.equal(c1Bot.pins[1].xNm, mm(20.5));
+    const c1Bot90 = pose(c1, { dxNm: 0, dyNm: 0, turn: 90, layer: 2 });
+    assert.equal(c1Bot90.pins[0].yNm, mm(-10.5), 'R(90) * M_y rotates (dx=-0.5, dy=0) to (0, -0.5)');
+    assert.equal(c1Bot90.pins[1].yNm, mm(-9.5));
 
     // Block L1 and L2 across x=15mm so VSYS MUST escape via neck-down and cross via inner L16(PWR)!
     const sceneRoutable4L = {

@@ -24,6 +24,8 @@ export interface SandboxPinSnapshot {
   layer: number;
   xMm: number;
   yMm: number;
+  dxMm: number;
+  dyMm: number;
   widthMm: number;
   heightMm: number;
   boundsMm: { minX: number; minY: number; maxX: number; maxY: number };
@@ -50,6 +52,7 @@ export interface SandboxPartSnapshot {
   name: string;
   layer: number;
   rotation: number;
+  rotationDeg: number;
   locked: boolean;
   lockedReason?: string;
   dnp: boolean;
@@ -222,6 +225,8 @@ export function buildSandboxPcbSnapshot(
         layer: pin.layer,
         xMm: px,
         yMm: py,
+        dxMm: round4((pin.xNm - p.xNm) / 1e6),
+        dyMm: round4((pin.yNm - p.yNm) / 1e6),
         widthMm: round4(pMaxX - pMinX),
         heightMm: round4(pMaxY - pMinY),
         boundsMm: { minX: pMinX, minY: pMinY, maxX: pMaxX, maxY: pMaxY },
@@ -260,6 +265,7 @@ export function buildSandboxPcbSnapshot(
       name: p.name ?? '',
       layer: p.layer,
       rotation: p.rotation,
+      rotationDeg: p.rotation,
       locked: isLocked,
       ...(isLocked && lockedReason ? { lockedReason } : {}),
       dnp: p.addIntoBom === false,
@@ -601,17 +607,179 @@ const VM_REALM_SDK_JS = `
     },
   });
 
+  function round4(n) {
+    return Math.round(n * 10000) / 10000;
+  }
+
+  function normDeg(deg) {
+    const d = Number(deg);
+    if (!Number.isFinite(d)) return 0;
+    return ((d % 360) + 360) % 360;
+  }
+
+  function exactCosSinDeg(deg) {
+    const d = normDeg(deg);
+    if (d === 0) return [1, 0];
+    if (d === 90) return [0, 1];
+    if (d === 180) return [-1, 0];
+    if (d === 270) return [0, -1];
+    const rad = (d * Math.PI) / 180;
+    return [Math.cos(rad), Math.sin(rad)];
+  }
+
+  // Exact EasyEDA Pro native M_y relative transform (identical to pose.ts):
+  // A_EDA(rot, 1) = R(rot), A_EDA(rot, 2) = R(rot) * M_y where M_y(x, y) = (x, -y).
+  // Same-layer delta: R(targetRot - origRot).
+  // Cross-layer transition (Top<->Bottom): R(targetRot + origRot) * M_y.
+  function computePartRelativeTransform(origLayer, origRotDeg, targetLayer, targetRotDeg) {
+    const orig = normDeg(origRotDeg);
+    const next = normDeg(targetRotDeg);
+    const flipped = (Number(targetLayer) === 2 ? 2 : 1) !== (Number(origLayer) === 2 ? 2 : 1);
+    const effRotDeg = flipped ? (next + orig) % 360 : (((next - orig) % 360) + 360) % 360;
+    const cs = exactCosSinDeg(effRotDeg);
+    return { flipped, effRotDeg, cos: cs[0], sin: cs[1] };
+  }
+
+  function transformPartOffset(dx, dy, xf) {
+    const ly = xf.flipped ? -dy : dy;
+    return [dx * xf.cos - ly * xf.sin, dx * xf.sin + ly * xf.cos];
+  }
+
+  function findPartAndPin(ref, pinNumber, callerName) {
+    const refKey = String(ref == null ? '' : ref).trim().toUpperCase();
+    if (!refKey || !Object.hasOwn(partByRef, refKey)) {
+      throw new Error(callerName + ': 未找到器件 ' + String(ref));
+    }
+    const part = partByRef[refKey];
+    const pinStr = String(pinNumber == null ? '' : pinNumber).trim();
+    if (!pinStr) {
+      throw new Error(callerName + ': 引脚编号不能为空（器件 ' + part.ref + '）');
+    }
+    let pin = null;
+    for (let i = 0; i < part.pins.length; i++) {
+      if (String(part.pins[i].number).trim() === pinStr) {
+        pin = part.pins[i];
+        break;
+      }
+    }
+    if (!pin) {
+      const pinUpper = pinStr.toUpperCase();
+      for (let i = 0; i < part.pins.length; i++) {
+        if (String(part.pins[i].number).trim().toUpperCase() === pinUpper) {
+          pin = part.pins[i];
+          break;
+        }
+      }
+    }
+    if (!pin) {
+      const avail = part.pins.slice(0, 12).map((p) => p.number).join(', ');
+      throw new Error(
+        callerName + ': 器件 ' + part.ref + ' 未找到引脚 "' + pinStr + '"（可用引脚: ' + avail + '）',
+      );
+    }
+    return { part, pin };
+  }
+
+  function computePinOffsetRaw(part, pin, rotationDeg, layer) {
+    const targetLayer = Number(layer) === 2 ? 2 : 1;
+    const origLayer = Number(part.layer) === 2 ? 2 : 1;
+    const origRot = part.rotationDeg !== undefined ? part.rotationDeg : part.rotation;
+    const xf = computePartRelativeTransform(origLayer, origRot, targetLayer, rotationDeg);
+    const rawDx = pin.dxMm !== undefined ? Number(pin.dxMm) : (Number(pin.xMm) - Number(part.xMm));
+    const rawDy = pin.dyMm !== undefined ? Number(pin.dyMm) : (Number(pin.yMm) - Number(part.yMm));
+    return transformPartOffset(rawDx, rawDy, xf);
+  }
+
   const blockParts = [];
+  function placePartInternal(ref, xMm, yMm, rotationDeg, layer) {
+    bumpOp(1);
+    blockParts.push({
+      ref: String(ref),
+      xMm: Number(xMm),
+      yMm: Number(yMm),
+      rotationDeg: Number(rotationDeg),
+      layer: Number(layer) === 2 ? 2 : 1,
+    });
+  }
+
   const blockBuilder = Object.freeze({
     place(ref, xMm, yMm, rotationDeg = 0, layer = 1) {
-      bumpOp(1);
-      blockParts.push({
-        ref: String(ref),
-        xMm: Number(xMm),
-        yMm: Number(yMm),
-        rotationDeg: Number(rotationDeg),
-        layer: Number(layer) === 2 ? 2 : 1,
-      });
+      placePartInternal(ref, xMm, yMm, rotationDeg, layer);
+    },
+    getPinOffset(ref, pinNumber, rotationDeg = 0, layer = 1) {
+      const rotNum = Number(rotationDeg);
+      if (!Number.isFinite(rotNum)) {
+        throw new Error('getPinOffset: rotationDeg 必须为有限数值');
+      }
+      const targetLayer = Number(layer) === 2 ? 2 : 1;
+      const found = findPartAndPin(ref, pinNumber, 'getPinOffset');
+      const off = computePinOffsetRaw(found.part, found.pin, rotNum, targetLayer);
+      const dxMm = round4(off[0]);
+      const dyMm = round4(off[1]);
+      const angleDeg = Math.hypot(off[0], off[1]) < 1e-9
+        ? 0
+        : round4((((Math.atan2(off[1], off[0]) * 180) / Math.PI) % 360 + 360) % 360);
+      return { dxMm, dyMm, angleDeg };
+    },
+    placeByPin(ref, pinNumber, targetPinXMm, targetPinYMm, optsOrRot = 0, layerArg) {
+      const tx = Number(targetPinXMm);
+      const ty = Number(targetPinYMm);
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+        throw new Error('placeByPin: targetPinXMm / targetPinYMm 必须为有限数值');
+      }
+      const found = findPartAndPin(ref, pinNumber, 'placeByPin');
+      let resolvedLayer = 1;
+      let resolvedRot = 0;
+      if (optsOrRot !== null && typeof optsOrRot === 'object') {
+        resolvedLayer = optsOrRot.layer !== undefined
+          ? (Number(optsOrRot.layer) === 2 ? 2 : 1)
+          : (layerArg !== undefined ? (Number(layerArg) === 2 ? 2 : 1) : 1);
+        if (optsOrRot.rotationDeg !== undefined) {
+          const r = Number(optsOrRot.rotationDeg);
+          if (!Number.isFinite(r)) {
+            throw new Error('placeByPin: rotationDeg 必须为有限数值');
+          }
+          resolvedRot = normDeg(r);
+        } else if (optsOrRot.facingDeg !== undefined) {
+          const f = Number(optsOrRot.facingDeg);
+          if (!Number.isFinite(f)) {
+            throw new Error('placeByPin: facingDeg 必须为有限数值');
+          }
+          const base = computePinOffsetRaw(found.part, found.pin, 0, resolvedLayer);
+          if (Math.hypot(base[0], base[1]) < 1e-6) {
+            resolvedRot = normDeg(f);
+          } else {
+            const basePinAngleDeg = normDeg((Math.atan2(base[1], base[0]) * 180) / Math.PI);
+            const rawRot = normDeg(f - basePinAngleDeg);
+            const nearestCardinal = (((Math.round(rawRot / 90) * 90) % 360) + 360) % 360;
+            let diff = Math.abs(rawRot - nearestCardinal);
+            if (diff > 180) diff = 360 - diff;
+            resolvedRot = diff <= 1.0 ? nearestCardinal : round4(rawRot);
+          }
+        } else {
+          resolvedRot = 0;
+        }
+      } else {
+        const r = optsOrRot !== undefined ? Number(optsOrRot) : 0;
+        if (!Number.isFinite(r)) {
+          throw new Error('placeByPin: rotationDeg 必须为有限数值');
+        }
+        resolvedRot = normDeg(r);
+        resolvedLayer = Number(layerArg) === 2 ? 2 : 1;
+      }
+      const off = computePinOffsetRaw(found.part, found.pin, resolvedRot, resolvedLayer);
+      const originX = round4(tx - off[0]);
+      const originY = round4(ty - off[1]);
+      placePartInternal(found.part.ref, originX, originY, resolvedRot, resolvedLayer);
+      return {
+        ref: found.part.ref,
+        xMm: originX,
+        yMm: originY,
+        rotationDeg: resolvedRot,
+        layer: resolvedLayer,
+        pinXMm: round4(tx),
+        pinYMm: round4(ty),
+      };
     },
     build(meta = {}) {
       return {

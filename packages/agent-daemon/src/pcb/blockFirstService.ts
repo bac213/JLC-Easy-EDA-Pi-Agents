@@ -47,11 +47,15 @@ import {
   type ColorBlockRenderResult,
 } from './blockVisualRenderer.js';
 import { readPcbBrief, readPcbConstraints } from './briefStore.js';
+import { analyzeNetBottleneck } from './bottleneckAnalyzer.js';
 import { resolveNetRoutingRule } from './localStageService.js';
 import { evaluateProposalWithMicroJudge } from './microLayoutPlacer.js';
 import {
   previewRouteToLocalCopper,
+  transformBlockVariant,
+  translateRectMm,
   type BlockPreviewRoute,
+  type BlockRectMm,
   type CardinalSide,
   type ModuleBlock,
   type ModuleBlockVariant,
@@ -69,6 +73,7 @@ import {
 } from './pcbToolSandbox.js';
 import {
   diagnoseBusWindowWithRustWorker,
+  DEFAULT_VIA_SPEC_NM,
   route3DWithRustWorker,
   runBusPlanRust,
   runTuneBusRust,
@@ -81,6 +86,7 @@ import {
   type TuneDiffRequestInput,
   type TuneSingleRequestInput,
 } from './rustCoreBridge.js';
+import { insetBoardOutlineNm } from './boardGeometry.js';
 import { EDGE, expand, resolveDefaultGndPourLayers, resolveDefaultRoutingLayers, type Scene } from './scene.js';
 
 const PCB_BLOCKS_DIR_REL = '.eda-agent/pcb-blocks';
@@ -96,7 +102,7 @@ export interface StagedPcbPatchRecord {
   created_at: string;
   source: string;
   label: string;
-  status: 'pending_review' | 'applied' | 'superseded';
+  status: 'pending_review' | 'applying' | 'unconfirmed' | 'applied' | 'superseded';
   applied_checkpoint_id?: string;
   scene_stamp?: string;
   validation_ok: boolean;
@@ -416,21 +422,54 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     kind: 'block',
     category: 'block_synth',
     title: '环形 / 圆弧径向阵列成块器（中空异形块）',
-    summary: '沿圆周或圆弧径向排布 LED/传感器等器件，中心保持中空允许宏观搭积木内嵌其它模块或安装孔',
+    summary:
+      '沿圆周或圆弧径向排布单器件环形阵（如 LED1~LED16），圆心固定为局部 (0,0)、0° 指向 +X 并按逆时针递增，中心保持中空允许宏观搭积木内嵌其他模块或安装孔；若每级含多个跟随器件（如 LED+三极管+阻容径向同构单元），请用内联 script + blockBuilder.place / placeByPin 编写（注意 block_pack 块级刚体旋转仅支持 0/90/180/270°，非 90° 步进径向环必须在块内直接算好各件角度）',
     tags: ['block', 'circular', 'ring', 'led', 'radial', 'hollow', 'non_rect'],
     builtin_key: 'block.circular_array',
     params_schema: {
       type: 'object',
       required: ['block_id', 'refs'],
       properties: {
-        block_id: { type: 'string' },
-        refs: { type: 'array', items: { type: 'string' } },
-        radius_mm: { type: 'number', description: '可选：半径 mm，省略自动估算最小无碰撞半径' },
-        start_deg: { type: 'number', description: '起始角度，默认 0' },
-        end_deg: { type: 'number', description: '终止角度，默认 360' },
-        inward: { type: 'boolean', description: '是否朝向圆心，默认 true' },
+        block_id: { type: 'string', description: '拼块 ID，如 RING_LEDS' },
+        refs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '待排布器件位号列表（内部按自然序 LED1, LED2, ... 排序依次落位）',
+        },
+        radius_mm: {
+          type: 'number',
+          description: '圆环半径 mm（相对局部原点 (0,0)）；省略时按最大器件外径自动估算最小无碰撞半径',
+        },
+        start_deg: {
+          type: 'number',
+          description:
+            '起始角（度，数学极坐标：0°=+X 右，90°=+Y 上/12点，180°=-X 左，270°=-Y 下/6点）；正跨度逆时针、负跨度顺时针（如 12点顺时针满圆传 start_deg=90, end_deg=-270），默认 0',
+        },
+        end_deg: {
+          type: 'number',
+          description: '终止角（度，|end_deg - start_deg| === 360 时按闭合圆 N 等分不重叠首尾），默认 360',
+        },
+        inward: {
+          type: 'boolean',
+          description: '器件径向朝向：true（默认）rotationDeg = angle + 180°（朝向圆心）；false rotationDeg = angle（朝外）',
+        },
       },
     },
+    examples: [
+      {
+        title: '16 颗 LED 沿半径 36 mm 圆环从 12 点顺时针排布并朝向圆心',
+        params: {
+          block_id: 'RING_LEDS',
+          refs: ['LED1', 'LED2', 'LED3', 'LED4'],
+          radius_mm: 36,
+          start_deg: 90,
+          end_deg: -270,
+          inward: true,
+        },
+      },
+    ],
+    notes:
+      '几何约定：圆心=(0,0)，x = R*cos(ang), y = R*sin(ang)。block_pack 块级刚体旋转仅支持 0/90/180/270°，任意径向角度（如 22.5°）须在本工具或沙盒脚本内计算。',
     returns_spec: '中空异形 ModuleBlock（fillRatio 极低，中心区域不产生虚假碰撞）',
   },
 
@@ -459,8 +498,10 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
         net_widths_mm: { type: 'object', description: '按网络名或前缀通配覆写线宽 mm（如 {"VBUS*": 0.5, "CC*": 0.18}），优先级高于 pcb-constraints.yaml net_rules；粗电源网在细间距焊盘端会自动颈缩出线' },
         net_clearances_mm: { type: 'object', description: '按网络名或前缀通配覆写间距 mm（如 {"VBUS*": 0.2}）' },
         allow_vias: { type: 'boolean', description: '是否允许打过孔换层，默认 true' },
-        via_hole_mm: { type: 'number', description: '过孔内径 mm，默认 0.30' },
-        via_diameter_mm: { type: 'number', description: '过孔外径 mm，默认 0.60' },
+        via_hole_mm: { type: 'number', description: '默认过孔钻孔内径 mm（省略时继承 pcb-constraints.yaml 的 default_via_hole_mm 或默认 0.30；支持 0.10~3.00）' },
+        via_diameter_mm: { type: 'number', description: '默认过孔外径 mm（省略时继承 default_via_diameter_mm 或默认 0.60；须 ≥ 内径 + 0.10 mm）' },
+        net_via_holes_mm: { type: 'object', description: '按网络名或通配覆写过孔内径 mm（如 {"VBUS*": 0.40, "USB_*": 0.20}），优先级高于 pcb-constraints.yaml net_rules' },
+        net_via_diameters_mm: { type: 'object', description: '按网络名或通配覆写过孔外径 mm（如 {"VBUS*": 0.80, "USB_*": 0.35}），优先级高于 pcb-constraints.yaml net_rules' },
         lock_tracks: { type: 'boolean', description: '是否为关键网导线加锁，默认 false' },
         timeout_ms: { type: 'number', description: '单次路由超时毫秒数（默认 45000，范围 5000~90000）' },
         incremental: {
@@ -469,7 +510,52 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
         },
       },
     },
-    returns_spec: 'PcbPatch（addTracks + addVias）、already_routed_nets 已连通跳过清单及 unresolved 未布通明细',
+    returns_spec: 'PcbPatch（addTracks + addVias）、already_routed_nets 已连通跳过清单、net_widths_mm / net_vias_mm 生效规格及 unresolved 未布通明细',
+  },
+  {
+    tool_id: 'via.resize',
+    kind: 'patch',
+    category: 'routing',
+    title: '实板过孔内外径批量修改器（支持按网络/通配/全板 + 原子撤销）',
+    summary: '按网络名/通配模式、图元 ID 或全板批量调整实板已有过孔的钻孔内径（hole_mm）与外径（diameter_mm），自动核验焊环底线、保护锁定过孔并支持无损撤销',
+    tags: ['via', 'resize', 'hole', 'diameter', 'drill', 'copper', 'jlc'],
+    builtin_key: 'via.resize',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：待修改过孔的网络名或通配列表（如 ["VBUS*", "VCC_5V"]）；与 via_ids 均省略时默认匹配全板过孔',
+        },
+        via_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：精确指定待修改的过孔图元 primitiveId 列表',
+        },
+        via_hole_mm: {
+          type: 'number',
+          description: '目标过孔钻孔内径 mm（0.10~3.00，如 JLC 2层标准 0.30、4/6/8层紧凑 0.20、极限 0.15；省略时按 pcb-constraints.yaml 自动解析）',
+        },
+        via_diameter_mm: {
+          type: 'number',
+          description: '目标过孔外径 mm（0.20~4.00，须 ≥ 内径 + 0.10 mm；如 0.60 / 0.50 / 0.40 / 0.35 / 0.25）',
+        },
+        net_via_holes_mm: {
+          type: 'object',
+          description: '可选：按网络名或通配分别指定钻孔内径 mm（如 {"VBUS*": 0.40, "*": 0.20}）',
+        },
+        net_via_diameters_mm: {
+          type: 'object',
+          description: '可选：按网络名或通配分别指定外径 mm（如 {"VBUS*": 0.80, "*": 0.35}）',
+        },
+        rebuild_copper: {
+          type: 'boolean',
+          description: '改完后是否自动重建铺铜（当实板已有铺铜时默认 true）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（modifyVias[]，含改前/改后规格统计与原子撤销点）',
   },
   {
     tool_id: 'route.bus_plan',
@@ -709,13 +795,36 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     },
     returns_spec: 'MicroJudgeReport（status, pref_score, alert_count, alerts[], summary）',
   },
+  {
+    tool_id: 'analyze.bottleneck',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '单网最大可通间隙（Widest-Path 瓶颈）与阻挡器件诊断',
+    summary:
+      '基于实板实时几何在多铜层求解指定未通网络的最大可通间隙（Widest-Path），直接给出瓶颈坐标、实测最大净距、是否可通过局部降距/收颈通过，以及卡死起点/瓶颈处的具体阻挡器件与走线清单（免手写 A*/泛洪脚本）',
+    tags: ['analyze', 'bottleneck', 'widest_path', 'clearance', 'escape', 'routing', '瓶颈', '逃逸', '阻挡'],
+    builtin_key: 'analyze.bottleneck',
+    params_schema: {
+      type: 'object',
+      required: ['net'],
+      properties: {
+        net: { type: 'string', description: '待诊断网络名（如 START_OUT / CLK_A）' },
+        required_clearance_mm: { type: 'number', description: '目标约束间距 mm（省略时自动读取 pcb-constraints.yaml 或 0.20）' },
+        min_drc_clearance_mm: { type: 'number', description: '板级最小工艺间距 mm，默认 0.15' },
+        track_width_mm: { type: 'number', description: '走线宽度 mm（省略时自动读取约束或 0.20）' },
+        via_diameter_mm: { type: 'number', description: '过孔外径 mm，默认 0.60' },
+        grid_step_mm: { type: 'number', description: '可选网格步长 mm，默认 0.15' },
+      },
+    },
+    returns_spec: 'BottleneckAnalysisResult（status, widestClearanceMm, bottleneckPoint, blockers[], chokepointBlockers[], sourcePadBlockers[], recommendation）',
+  },
   // ---- Built-in High-Frequency EasyEDA CLI Recipes (kind = 'cli_script') ----
   {
     tool_id: 'cli.open_or_switch_pcb',
     kind: 'cli_script',
     category: 'cli',
     title: '自动打开或切回 PCB 画布界面（CLI 全功能脚本 + 教学范例）',
-    summary: '自动检查当前嘉立创标签页，若停留在原理图/其他页则自动打开并激活本工程 PCB 画布（无 PCB 时可选自动创建）；同时作为库 5 标准 CLI 脚本教学范例，可用 eda_pcb_tool_spec(include_source=true) 查看源码写法',
+    summary: '自动检查当前嘉立创标签页，若停留在原理图/其他页则自动打开并激活本工程 PCB 画布（无 PCB 时可选自动创建）；同时作为 PCB 脚本工具库标准 CLI 脚本教学范例，可用 eda_pcb_tool_spec(include_source=true) 查看源码写法',
     tags: ['cli', 'pcb', 'open', 'switch', 'tab', 'document', 'create', '切回PCB', '打开PCB', '切换画布', '教学范例'],
     builtin_key: 'cli.open_or_switch_pcb',
     script_source: OPEN_OR_SWITCH_PCB_CLI_SCRIPT,
@@ -813,6 +922,26 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     returns_spec: 'total、lockedCount、dnpCount 及精简器件清单',
   },
   {
+    tool_id: 'cli.components_geometry_read',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取实板器件实体外框、完整焊盘几何与最紧器件间隙 Top-N（只读 CLI）',
+    summary:
+      '一键聚合 findPrimitives(Component) 真实外框 bbox（mm）与 Pad.getAll() 完整焊盘几何（x/y/w/h/layer/rotation，自动避开 getState_Pads 截断 ID 陷阱），并可选输出同层最紧器件间隙 Top-N，供终审精准核验装配间距与板边净距',
+    tags: ['cli', 'components', 'bounds', 'bbox', 'pads', 'clearance', 'gap', 'geometry', '外框', '焊盘', '间隙', '只读'],
+    builtin_key: 'cli.components_geometry_read',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '可选：仅返回指定位号列表的完整外框与焊盘明细' },
+        include_pads: { type: 'boolean', description: '是否附带每颗器件的完整焊盘坐标/尺寸列表，默认传 refs 时为 true，全板时为 false' },
+        top_tightest_gaps: { type: 'number', description: '返回全板同层最紧器件外框间隙 Top-N，默认 12（0 关闭）' },
+        limit: { type: 'number', description: '器件明细最大条数，默认 80' },
+      },
+    },
+    returns_spec: 'total、components[{ref, footprint, layer, xMm, yMm, rotationDeg, boundsMm, pads[]}] 与 tightestGaps[]',
+  },
+  {
     tool_id: 'cli.drc_ratlines_read',
     kind: 'cli_script',
     category: 'cli',
@@ -826,7 +955,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
         max_ratlines: { type: 'number', description: '返回飞线明细上限，默认 100' },
       },
     },
-    returns_spec: 'unroutedCount、ratlinesSample 与 drcSummary',
+    returns_spec: '全板 unroutedCount、byNet、zeroLengthByNet，另附 ratlinesSample 与 drcSummary',
   },
 ];
 
@@ -933,6 +1062,7 @@ function summarizeBlock(block: ModuleBlock) {
                   wirelength_mm: active.previewRoute.totalWirelengthMm,
                   duration_ms: active.previewRoute.durationMs,
                   net_widths_mm: active.previewRoute.netWidthsMm,
+                  ...(active.previewRoute.netViasMm ? { net_vias_mm: active.previewRoute.netViasMm } : {}),
                   ...(active.previewRoute.unresolved.length
                     ? { unresolved: active.previewRoute.unresolved }
                     : {}),
@@ -1113,8 +1243,12 @@ export function planIncrementalNetConnections(
     constraints?: ReturnType<typeof readPcbConstraints>;
     overrideWidthsMm?: Record<string, number>;
     overrideClearancesMm?: Record<string, number>;
+    overrideViaHolesMm?: Record<string, number>;
+    overrideViaDiametersMm?: Record<string, number>;
     defaultWidthMm: number;
     defaultClearanceMm: number;
+    defaultViaHoleMm?: number;
+    defaultViaDiameterMm?: number;
     usePowerSmartDefault: boolean;
     incremental?: boolean;
   },
@@ -1124,6 +1258,7 @@ export function planIncrementalNetConnections(
   alreadyRoutedNets: string[];
   skippedIntraBlockEdges: number;
   resolvedNetWidthsMm: Record<string, number>;
+  resolvedNetViasMm: Record<string, { holeMm: number; diameterMm: number }>;
   minConnWidthNm: number;
   minConnClearNm: number;
   eligibleNetCount: number;
@@ -1192,6 +1327,7 @@ export function planIncrementalNetConnections(
   let skippedIntraBlockEdges = 0;
   let eligibleNetCount = 0;
   const resolvedNetWidthsMm: Record<string, number> = {};
+  const resolvedNetViasMm: Record<string, { holeMm: number; diameterMm: number }> = {};
   let minConnWidthNm = Infinity;
   let minConnClearNm = Infinity;
   let connIdx = 0;
@@ -1212,11 +1348,16 @@ export function planIncrementalNetConnections(
       constraints: opts.constraints,
       overrideWidthsMm: opts.overrideWidthsMm,
       overrideClearancesMm: opts.overrideClearancesMm,
+      overrideViaHolesMm: opts.overrideViaHolesMm,
+      overrideViaDiametersMm: opts.overrideViaDiametersMm,
       defaultWidthMm: opts.defaultWidthMm,
       defaultClearanceMm: opts.defaultClearanceMm,
+      defaultViaHoleMm: opts.defaultViaHoleMm,
+      defaultViaDiameterMm: opts.defaultViaDiameterMm,
       usePowerSmartDefault: opts.usePowerSmartDefault,
     });
     resolvedNetWidthsMm[net] = rule.widthMm;
+    resolvedNetViasMm[net] = { holeMm: rule.viaHoleMm, diameterMm: rule.viaDiameterMm };
 
     const padCount = list.length;
     const netTracks = incremental ? (exactTracksByNet.get(net) ?? []) : [];
@@ -1404,6 +1545,8 @@ export function planIncrementalNetConnections(
           priority: 1,
           widthNm: rule.widthNm,
           clearanceNm: rule.clearanceNm,
+          viaHoleNm: rule.viaHoleNm,
+          viaDiameterNm: rule.viaDiameterNm,
         };
       };
       connections.push(makeConn(pairs[0]));
@@ -1422,6 +1565,7 @@ export function planIncrementalNetConnections(
     alreadyRoutedNets,
     skippedIntraBlockEdges,
     resolvedNetWidthsMm,
+    resolvedNetViasMm,
     minConnWidthNm: Number.isFinite(minConnWidthNm) ? minConnWidthNm : Math.round(opts.defaultWidthMm * 1e6),
     minConnClearNm: Number.isFinite(minConnClearNm) ? minConnClearNm : Math.round(opts.defaultClearanceMm * 1e6),
     eligibleNetCount,
@@ -1442,6 +1586,7 @@ async function buildRoute3DPatchFromScene(
   existingTracksRespected: number;
   durationMs: number;
   netWidthsMm: Record<string, number>;
+  netViasMm: Record<string, { holeMm: number; diameterMm: number }>;
   layersUsed: number[];
 }> {
   const nets = Array.isArray(params.nets)
@@ -1458,16 +1603,31 @@ async function buildRoute3DPatchFromScene(
   });
   const routeTimeoutMs = Math.max(5_000, Math.min(90_000, finiteOr(params.timeout_ms, 45_000)));
   const explicitTrackWidth = params.track_width_mm !== undefined;
-  const trackWidthMm = Math.max(0.1, Math.min(5, finiteOr(params.track_width_mm, 0.2)));
-  const clearanceMm = Math.max(0.1, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
-  const viaHoleMm = Math.max(0.15, Math.min(1.5, finiteOr(params.via_hole_mm, 0.3)));
-  const viaDiamMm = Math.max(viaHoleMm + 0.2, Math.min(3.0, finiteOr(params.via_diameter_mm, 0.6)));
+  const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.2)));
+  const clearanceMm = Math.max(0.08, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
+  const explicitViaHoleMm =
+    typeof params.via_hole_mm === 'number' && Number.isFinite(params.via_hole_mm) && params.via_hole_mm > 0
+      ? params.via_hole_mm
+      : undefined;
+  const explicitViaDiamMm =
+    typeof params.via_diameter_mm === 'number' && Number.isFinite(params.via_diameter_mm) && params.via_diameter_mm > 0
+      ? params.via_diameter_mm
+      : undefined;
   const allowVias = params.allow_vias !== false;
   const lockTracks = params.lock_tracks === true;
   const incremental = params.incremental !== false;
   const overrideWidthsMm = parseNumericMap(params.net_widths_mm);
   const overrideClearancesMm = parseNumericMap(params.net_clearances_mm);
+  const overrideViaHolesMm = parseNumericMap(params.net_via_holes_mm);
+  const overrideViaDiametersMm = parseNumericMap(params.net_via_diameters_mm);
   const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+  const defaultViaRule = resolveNetRoutingRule('', {
+    constraints,
+    defaultViaHoleMm: explicitViaHoleMm,
+    defaultViaDiameterMm: explicitViaDiamMm,
+  });
+  const viaHoleMm = defaultViaRule.viaHoleMm;
+  const viaDiamMm = defaultViaRule.viaDiameterMm;
 
   // Pass exact existing track capsules via `existingLines` and exclude their IDs from bloated AABB `obstacles`
   const exactTrackIds = new Set<string>();
@@ -1518,8 +1678,12 @@ async function buildRoute3DPatchFromScene(
     constraints,
     overrideWidthsMm,
     overrideClearancesMm,
+    overrideViaHolesMm,
+    overrideViaDiametersMm,
     defaultWidthMm: trackWidthMm,
     defaultClearanceMm: clearanceMm,
+    defaultViaHoleMm: explicitViaHoleMm,
+    defaultViaDiameterMm: explicitViaDiamMm,
     usePowerSmartDefault: !explicitTrackWidth,
     incremental,
   });
@@ -1541,6 +1705,7 @@ async function buildRoute3DPatchFromScene(
       existingTracksRespected: existingLines.length,
       durationMs: 0,
       netWidthsMm: plan.resolvedNetWidthsMm,
+      netViasMm: plan.resolvedNetViasMm,
       layersUsed: effectiveLayers,
     };
   }
@@ -1790,7 +1955,106 @@ async function buildRoute3DPatchFromScene(
     existingTracksRespected: existingLines.length,
     durationMs: totalDurationMs,
     netWidthsMm: plan.resolvedNetWidthsMm,
+    netViasMm: plan.resolvedNetViasMm,
     layersUsed: effectiveLayers,
+  };
+}
+
+function matchesNetGlobList(netName: string, patterns: ReadonlyArray<string>): boolean {
+  const upper = (netName ?? '').trim().toUpperCase();
+  for (const raw of patterns) {
+    const pat = raw.trim().toUpperCase();
+    if (!pat) continue;
+    if (pat === '*' || pat === upper) return true;
+    if (pat.endsWith('*') && upper.startsWith(pat.slice(0, -1))) return true;
+    if (pat.startsWith('*') && upper.endsWith(pat.slice(1))) return true;
+  }
+  return false;
+}
+
+function buildViaResizePatchFromScene(
+  scene: Scene,
+  params: Record<string, unknown>,
+  workspaceDir?: string,
+): {
+  patch: PcbPatch;
+  matchedCount: number;
+  summaryByNet: Record<string, { count: number; holeMm: number; diameterMm: number }>;
+} {
+  const netPatterns = Array.isArray(params.nets)
+    ? (params.nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+    : [];
+  const viaIdSet = new Set(
+    Array.isArray(params.via_ids)
+      ? (params.via_ids as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+      : [],
+  );
+  const explicitHoleMm =
+    typeof params.via_hole_mm === 'number' && Number.isFinite(params.via_hole_mm) && params.via_hole_mm > 0
+      ? params.via_hole_mm
+      : undefined;
+  const explicitDiamMm =
+    typeof params.via_diameter_mm === 'number' && Number.isFinite(params.via_diameter_mm) && params.via_diameter_mm > 0
+      ? params.via_diameter_mm
+      : undefined;
+  const overrideHolesMm = parseNumericMap(params.net_via_holes_mm);
+  const overrideDiamsMm = parseNumericMap(params.net_via_diameters_mm);
+  const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+
+  if (
+    explicitHoleMm !== undefined &&
+    explicitDiamMm !== undefined &&
+    explicitDiamMm < explicitHoleMm + 0.1 - 1e-6
+  ) {
+    throw new Error(
+      `via.resize 规格非法：外径 ${explicitDiamMm} mm 必须至少比钻孔内径 ${explicitHoleMm} mm 大 0.10 mm（单边焊环 ≥ 0.05 mm）`,
+    );
+  }
+
+  const allVias = (scene.obstacles ?? []).filter((o) => o.type === 'Via' && Boolean(o.id));
+  const matched = allVias.filter((v) => {
+    if (viaIdSet.size > 0 && !viaIdSet.has(v.id)) return false;
+    if (netPatterns.length > 0 && !matchesNetGlobList(v.net, netPatterns)) return false;
+    return true;
+  });
+
+  const modifyVias: NonNullable<PcbPatch['modifyVias']> = [];
+  const summaryByNet: Record<string, { count: number; holeMm: number; diameterMm: number }> = {};
+  for (const v of matched) {
+    const rule = resolveNetRoutingRule(v.net, {
+      constraints,
+      overrideViaHolesMm: overrideHolesMm,
+      overrideViaDiametersMm: overrideDiamsMm,
+      defaultViaHoleMm: explicitHoleMm,
+      defaultViaDiameterMm: explicitDiamMm,
+    });
+    modifyVias.push({
+      id: v.id,
+      holeMm: rule.viaHoleMm,
+      diameterMm: rule.viaDiameterMm,
+      ...(v.net ? { net: v.net } : {}),
+    });
+    const key = v.net || '(no-net)';
+    const prev = summaryByNet[key];
+    summaryByNet[key] = {
+      count: (prev?.count ?? 0) + 1,
+      holeMm: rule.viaHoleMm,
+      diameterMm: rule.viaDiameterMm,
+    };
+  }
+
+  const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
+  const rebuildCopper =
+    params.rebuild_copper === false ? false : params.rebuild_copper === true || (sceneHasPours && modifyVias.length > 0);
+  return {
+    patch: {
+      label: `via-resize-${modifyVias.length}-vias`,
+      source: 'library_tool',
+      ...(modifyVias.length ? { modifyVias } : {}),
+      ...(rebuildCopper ? { rebuildCopper: true } : {}),
+    },
+    matchedCount: modifyVias.length,
+    summaryByNet,
   };
 }
 
@@ -1802,19 +2066,13 @@ function buildGndPlanePourPatch(scene: Scene, params: Record<string, unknown>): 
   const insetMm = Math.max(0.2, Math.min(5, finiteOr(params.inset_mm, 0.5)));
   const fillMethod = params.fill_method === 'grid' ? 'grid' : 'solid';
 
-  const minX = r4(scene.board.minXNm / 1e6 + insetMm);
-  const minY = r4(scene.board.minYNm / 1e6 + insetMm);
-  const maxX = r4(scene.board.maxXNm / 1e6 - insetMm);
-  const maxY = r4(scene.board.maxYNm / 1e6 - insetMm);
-  if (minX >= maxX || minY >= maxY) {
-    throw new Error('当前板框过小，内缩后无法生成有效铺铜区域');
-  }
-  const rectPoly: Array<[number, number]> = [
-    [minX, minY],
-    [maxX, minY],
-    [maxX, maxY],
-    [minX, maxY],
+  const { minXNm, minYNm, maxXNm, maxYNm } = scene.board;
+  const outline = scene.boardPolygon ?? [
+    { xNm: minXNm, yNm: minYNm }, { xNm: maxXNm, yNm: minYNm },
+    { xNm: maxXNm, yNm: maxYNm }, { xNm: minXNm, yNm: maxYNm },
   ];
+  const polygonMm = insetBoardOutlineNm(outline, insetMm * 1e6)
+    .map<[number, number]>(({ xNm, yNm }) => [xNm / 1e6, yNm / 1e6]);
 
   const targetLayers = resolveDefaultGndPourLayers(scene, explicitLayers);
   return {
@@ -1823,7 +2081,7 @@ function buildGndPlanePourPatch(scene: Scene, params: Record<string, unknown>): 
     addPours: targetLayers.map((layer) => ({
       net,
       layer,
-      polygonMm: rectPoly,
+      polygonMm,
       fillMethod,
       pourName: `PI_${net}_L${layer}`,
       priority: 1,
@@ -2046,16 +2304,17 @@ export function createBlockFirstService(args: {
       .map(({ patch: _p, placed_blocks: _pb, ...meta }) => meta);
   }
 
-  function markStagedPatchApplied(
+  function updateStagedStatus(
     workspaceDir: string | undefined,
     stagedId: string,
+    status: StagedPcbPatchRecord['status'],
     checkpointId?: string,
   ): void {
     const existing = loadStagedPatch(workspaceDir, stagedId);
     if (!existing) return;
     const updated: StagedPcbPatchRecord = {
       ...existing,
-      status: 'applied',
+      status,
       ...(checkpointId ? { applied_checkpoint_id: checkpointId } : {}),
     };
     if (workspaceDir) {
@@ -2197,6 +2456,133 @@ for (const c of (Array.isArray(comps) ? comps : [])) {
 return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, returned: items.length, components: items };`;
         return args.patchService.runCliScript({ script, params, session, readOnly: true });
       }
+      case 'cli.components_geometry_read': {
+        const script = `
+const MIL = 0.0254;
+const r3 = (n) => Math.round(n * 1000) / 1000;
+const comps = eda.pcb_PrimitiveComponent?.getAll ? await eda.pcb_PrimitiveComponent.getAll() : [];
+const bboxById = new Map();
+if (typeof eda.pcb_Primitive?.findPrimitives === 'function') {
+  let cursor;
+  do {
+    const page = await eda.pcb_Primitive.findPrimitives({ types: ['Component'], limit: 1000, cursor });
+    for (const item of (page?.items || [])) {
+      if (item?.primitiveId && item?.bbox) bboxById.set(String(item.primitiveId), item.bbox);
+    }
+    cursor = page?.nextCursor;
+  } while (cursor);
+}
+const filterSet = Array.isArray(args.refs) && args.refs.length ? new Set(args.refs.map((r) => String(r).trim().toUpperCase())) : null;
+const includePads = typeof args.include_pads === 'boolean' ? args.include_pads : Boolean(filterSet);
+const topGapsN = typeof args.top_tightest_gaps === 'number' ? Math.max(0, Math.min(40, Math.floor(args.top_tightest_gaps))) : 12;
+const lim = typeof args.limit === 'number' && args.limit > 0 ? Math.min(200, Math.floor(args.limit)) : 80;
+let allPads = [];
+if (includePads && typeof eda.pcb_PrimitivePad?.getAll === 'function') {
+  const rawPads = (await eda.pcb_PrimitivePad.getAll()) || [];
+  allPads = rawPads.map((p) => {
+    let net = '';
+    try { net = String(p.getState_Net?.() ?? ''); } catch {}
+    let pd = null;
+    try { pd = p.getState_Pad?.(); } catch {}
+    const wMm = Array.isArray(pd) && Number.isFinite(Number(pd[1])) ? r3(Number(pd[1]) * MIL) : null;
+    const hMm = Array.isArray(pd) && Number.isFinite(Number(pd[2])) ? r3(Number(pd[2]) * MIL) : null;
+    const xMm = r3(Number(p.getState_X?.() ?? 0) * MIL);
+    const yMm = r3(Number(p.getState_Y?.() ?? 0) * MIL);
+    const pid = String(p.getState_PrimitiveId?.() ?? '');
+    const compId = String(p.getState_ComponentId?.() ?? p.componentId ?? '');
+    return {
+      pid,
+      compId,
+      num: String(p.getState_PadNumber?.() ?? ''),
+      net,
+      layer: Number(p.getState_Layer?.() ?? 1),
+      xMm,
+      yMm,
+      wMm,
+      hMm,
+      rotationDeg: Number(p.getState_Rotation?.() ?? 0),
+    };
+  });
+}
+const allBoxes = [];
+const items = [];
+for (const c of (Array.isArray(comps) ? comps : [])) {
+  const pid = String(c.getState_PrimitiveId ? c.getState_PrimitiveId() : (c.primitiveId ?? ''));
+  const ref = String(c.getState_Designator ? c.getState_Designator() : (c.designator ?? '')).trim();
+  const layer = Number(c.getState_Layer ? c.getState_Layer() : (c.layer ?? 1));
+  const xMm = r3(Number(c.getState_X ? c.getState_X() : (c.x ?? 0)) * MIL);
+  const yMm = r3(Number(c.getState_Y ? c.getState_Y() : (c.y ?? 0)) * MIL);
+  const rotationDeg = Number(c.getState_Rotation ? c.getState_Rotation() : (c.rotation ?? 0));
+  const bom = c.getState_AddIntoBom ? c.getState_AddIntoBom() : c.addIntoBom;
+  const dnp = bom === false;
+  let footprint = '';
+  try { footprint = String(c.getState_FootprintName?.() ?? c.getState_Footprint?.()?.name ?? c.footprintName ?? ''); } catch {}
+  const bb = bboxById.get(pid);
+  const boundsMm = bb && Number.isFinite(bb.left) && Number.isFinite(bb.right) && Number.isFinite(bb.top) && Number.isFinite(bb.bottom)
+    ? {
+        minX: r3(Math.min(bb.left, bb.right) * MIL),
+        maxX: r3(Math.max(bb.left, bb.right) * MIL),
+        minY: r3(Math.min(bb.top, bb.bottom) * MIL),
+        maxY: r3(Math.max(bb.top, bb.bottom) * MIL),
+      }
+    : null;
+  if (!dnp && boundsMm) {
+    allBoxes.push({ ref, layer, b: boundsMm });
+  }
+  if (filterSet && !filterSet.has(ref.toUpperCase())) continue;
+  if (items.length < lim) {
+    let pads;
+    if (includePads) {
+      let shortPids = [];
+      try {
+        const sp = c.getState_Pads ? c.getState_Pads() : [];
+        if (Array.isArray(sp)) shortPids = sp.map((x) => String(x?.primitiveId ?? '')).filter(Boolean);
+      } catch {}
+      const matched = allPads.filter((p) => {
+        if (p.compId && pid && p.compId === pid) return true;
+        if (shortPids.length && shortPids.some((s) => p.pid === s || p.pid.endsWith(s))) {
+          if (!boundsMm) return true;
+          return p.xMm >= boundsMm.minX - 0.5 && p.xMm <= boundsMm.maxX + 0.5 && p.yMm >= boundsMm.minY - 0.5 && p.yMm <= boundsMm.maxY + 0.5;
+        }
+        if (boundsMm && (p.layer === layer || p.layer === 12 || p.layer === 3)) {
+          return p.xMm >= boundsMm.minX - 0.15 && p.xMm <= boundsMm.maxX + 0.15 && p.yMm >= boundsMm.minY - 0.15 && p.yMm <= boundsMm.maxY + 0.15;
+        }
+        return false;
+      });
+      pads = matched.map(({ num, net, layer: pl, xMm: px, yMm: py, wMm, hMm, rotationDeg: pr }) => ({
+        num, net, layer: pl, xMm: px, yMm: py, wMm, hMm, rotationDeg: pr,
+      }));
+    }
+    items.push({ ref, footprint, layer, xMm, yMm, rotationDeg, dnp, boundsMm, ...(pads ? { pads } : {}) });
+  }
+}
+const tightestGaps = [];
+if (topGapsN > 0) {
+  for (let i = 0; i < allBoxes.length; i++) {
+    for (let j = i + 1; j < allBoxes.length; j++) {
+      const a = allBoxes[i], b = allBoxes[j];
+      if (a.layer !== b.layer) continue;
+      const dx = Math.max(0, Math.max(a.b.minX - b.b.maxX, b.b.minX - a.b.maxX));
+      const dy = Math.max(0, Math.max(a.b.minY - b.b.maxY, b.b.minY - a.b.maxY));
+      const gapMm = dx === 0 && dy === 0 ? -Math.min(
+        Math.min(a.b.maxX, b.b.maxX) - Math.max(a.b.minX, b.b.minX),
+        Math.min(a.b.maxY, b.b.maxY) - Math.max(a.b.minY, b.b.minY),
+      ) : Math.hypot(dx, dy);
+      if (gapMm < 2.0) {
+        tightestGaps.push({ refA: a.ref, refB: b.ref, layer: a.layer, gapMm: r3(gapMm) });
+      }
+    }
+  }
+  tightestGaps.sort((a, b) => a.gapMm - b.gapMm);
+}
+return {
+  total: Array.isArray(comps) ? comps.length : 0,
+  returned: items.length,
+  components: items,
+  tightestGaps: tightestGaps.slice(0, topGapsN),
+};`;
+        return args.patchService.runCliScript({ script, params, session, readOnly: true });
+      }
       case 'cli.drc_ratlines_read': {
         const [rats, drc] = await Promise.all([
           args.patchService.runNativeOp({
@@ -2222,10 +2608,20 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         });
         return {
           ok: true,
-          unroutedCount: typeof rats.unroutedCount === 'number' ? rats.unroutedCount : ratList.length,
+          unroutedCount: rats.unroutedCount,
+          complete: rats.complete,
+          byNet: rats.byNet,
+          zeroLengthCount: rats.zeroLengthCount,
+          zeroLengthByNet: rats.zeroLengthByNet,
+          truncated: Number(rats.unroutedCount) > Math.min(ratList.length, 30),
           ratlinesSample: ratList.slice(0, 30),
           drcSummary: {
             passed: drc.passed,
+            complete: drc.complete,
+            state: drc.state,
+            failedItems: drc.failedItems,
+            totalCount: drc.totalCount,
+            byType: drc.byType,
             errorCount: drc.errorCount,
             warningCount: drc.warningCount,
             groups: (nonEmptyDrcGroups.length > 0 ? nonEmptyDrcGroups : drcGroups).slice(0, 24),
@@ -2279,6 +2675,90 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
       for (const [k, v] of mem) merged.set(normalizeIdMapKey(k), v);
     }
     return [...merged.values()].sort((a, b) => a.blockId.localeCompare(b.blockId));
+  }
+
+  function deleteBlocks(req: {
+    workspaceDir?: string;
+    block_id?: string;
+    block_ids?: string[];
+    clear_all?: boolean;
+    allowedModuleId?: string;
+  }): {
+    ok: true;
+    action: 'delete';
+    deleted_block_ids: string[];
+    not_found_block_ids: string[];
+    remaining_block_ids: string[];
+  } {
+    const wsKey = normalizeWsKey(req.workspaceDir);
+    const allBefore = loadAllBlocks(req.workspaceDir);
+    let targets: string[] = [];
+    if (req.clear_all === true) {
+      if (req.allowedModuleId) {
+        throw new Error('权限拦截：pcb_layout 仅允许删除自身绑定的 module_id 拼块，禁止 clear_all 清空全工程拼块');
+      }
+      targets = allBefore.map((b) => b.blockId);
+    } else {
+      const rawIds = [
+        ...(typeof req.block_id === 'string' && req.block_id.trim() ? [req.block_id.trim()] : []),
+        ...(Array.isArray(req.block_ids)
+          ? req.block_ids.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim())
+          : []),
+      ];
+      targets = [...new Set(rawIds)];
+      if (targets.length === 0) {
+        throw new Error('delete 缺少目标 block_id / block_ids（或传 clear_all=true 清空历史块缓存）');
+      }
+      for (const id of targets) {
+        const clean = assertValidBlockId(id);
+        if (req.allowedModuleId && normalizeIdMapKey(clean) !== normalizeIdMapKey(req.allowedModuleId)) {
+          throw new Error(`权限拦截：pcb_layout 仅允许删除自身绑定的模块 "${req.allowedModuleId}"，不可删除 "${clean}"`);
+        }
+      }
+    }
+
+    const mem = memoryBlocks.get(wsKey);
+    const deleted: string[] = [];
+    const notFound: string[] = [];
+    for (const rawId of targets) {
+      const cleanId = assertValidBlockId(rawId);
+      const normKey = normalizeIdMapKey(cleanId);
+      let existed = false;
+      if (mem && mem.has(normKey)) {
+        mem.delete(normKey);
+        existed = true;
+      }
+      if (req.workspaceDir) {
+        const fullPath = safeBlockFilePath(req.workspaceDir, cleanId);
+        if (fs.existsSync(fullPath)) {
+          fs.unlinkSync(fullPath);
+          existed = true;
+        } else {
+          // Case-insensitive match on Windows / case-variant file names inside .eda-agent/pcb-blocks
+          const dir = path.resolve(req.workspaceDir, PCB_BLOCKS_DIR_REL);
+          if (fs.existsSync(dir)) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+              const stem = entry.name.slice(0, -5);
+              if (normalizeIdMapKey(stem) === normKey) {
+                fs.unlinkSync(path.join(dir, entry.name));
+                existed = true;
+              }
+            }
+          }
+        }
+      }
+      if (existed) deleted.push(cleanId);
+      else notFound.push(cleanId);
+    }
+
+    return {
+      ok: true,
+      action: 'delete',
+      deleted_block_ids: deleted,
+      not_found_block_ids: notFound,
+      remaining_block_ids: loadAllBlocks(req.workspaceDir).map((b) => b.blockId),
+    };
   }
 
   function getLockedRefs(scene: Scene | undefined, workspaceDir?: string): string[] {
@@ -2396,16 +2876,48 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
       }
       case 'route.rust_3d': {
         const routed = await buildRoute3DPatchFromScene(scene, params, workspaceDir);
+        let bottleneckDiagnostics: Array<Record<string, unknown>> | undefined;
+        if (routed.unresolved.length > 0) {
+          const constraintsForDiag = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+          const uniqueNets = [...new Set(routed.unresolved.map((u) => u.net).filter(Boolean))].slice(0, 6);
+          const defaultClearMm =
+            typeof params.clearance_mm === 'number' && Number.isFinite(params.clearance_mm)
+              ? params.clearance_mm
+              : undefined;
+          const netClearOverride = parseNumericMap(params.net_clearances_mm);
+          bottleneckDiagnostics = uniqueNets.map((net) => {
+            const rule = resolveNetRoutingRule(net, { constraints: constraintsForDiag });
+            const widthMm = routed.netWidthsMm[net] ?? rule.widthMm;
+            const reqClrMm = netClearOverride?.[net] ?? defaultClearMm ?? rule.clearanceMm;
+            const diag = analyzeNetBottleneck(scene, {
+              net,
+              requiredClearanceMm: reqClrMm,
+              minDrcClearanceMm: Math.min(0.15, reqClrMm),
+              trackWidthMm: widthMm,
+            });
+            return {
+              net: diag.net,
+              status: diag.status,
+              widest_clearance_mm: diag.widestClearanceMm,
+              required_clearance_mm: diag.requiredClearanceMm,
+              bottleneck_point: diag.bottleneck,
+              blockers: diag.blockers.slice(0, 5),
+              recommendation: diag.recommendation,
+            };
+          });
+        }
         const meta = {
           routed_segments: routed.routedSegments,
           via_count: routed.viaCount,
           layers_used: routed.layersUsed,
           unresolved: routed.unresolved,
+          ...(bottleneckDiagnostics?.length ? { bottleneck_diagnostics: bottleneckDiagnostics } : {}),
           already_routed_nets: routed.alreadyRoutedNets,
           skipped_intra_block_edges: routed.skippedIntraBlockEdges,
           existing_tracks_respected: routed.existingTracksRespected,
           duration_ms: routed.durationMs,
           net_widths_mm: routed.netWidthsMm,
+          net_vias_mm: routed.netViasMm,
         };
         if (routed.routedSegments === 0 && routed.viaCount === 0 && routed.unresolved.length === 0) {
           return {
@@ -2421,6 +2933,29 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         return {
           resultKind: 'patch',
           patch: routed.patch,
+          meta,
+        };
+      }
+      case 'via.resize': {
+        const resized = buildViaResizePatchFromScene(scene, params, workspaceDir);
+        const meta = {
+          matched_vias: resized.matchedCount,
+          summary_by_net: resized.summaryByNet,
+        };
+        if (resized.matchedCount === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'no_matching_vias',
+              message: '当前实板未找到符合筛选条件的过孔，未生成修改补丁。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: resized.patch,
           meta,
         };
       }
@@ -2711,6 +3246,37 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         );
         return { resultKind: 'analyze', analysis: evaluated?.report ?? { status: 'unavailable' } };
       }
+      case 'analyze.bottleneck': {
+        const targetNet = typeof params.net === 'string' ? params.net.trim() : '';
+        if (!targetNet) {
+          throw new Error('analyze.bottleneck 缺少必填参数 net');
+        }
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const rule = resolveNetRoutingRule(targetNet, { constraints });
+        const diag = analyzeNetBottleneck(scene, {
+          net: targetNet,
+          requiredClearanceMm:
+            typeof params.required_clearance_mm === 'number' && Number.isFinite(params.required_clearance_mm)
+              ? params.required_clearance_mm
+              : rule.clearanceMm,
+          minDrcClearanceMm:
+            typeof params.min_drc_clearance_mm === 'number' && Number.isFinite(params.min_drc_clearance_mm)
+              ? params.min_drc_clearance_mm
+              : 0.15,
+          trackWidthMm:
+            typeof params.track_width_mm === 'number' && Number.isFinite(params.track_width_mm)
+              ? params.track_width_mm
+              : rule.widthMm,
+          viaDiameterMm:
+            typeof params.via_diameter_mm === 'number' && Number.isFinite(params.via_diameter_mm)
+              ? params.via_diameter_mm
+              : rule.viaDiameterMm,
+          ...(typeof params.grid_step_mm === 'number' && Number.isFinite(params.grid_step_mm)
+            ? { gridStepMm: params.grid_step_mm }
+            : {}),
+        });
+        return { resultKind: 'analyze', analysis: diag };
+      }
       default:
         throw new Error(`未知内置工具 builtin_key: ${builtinKey}`);
     }
@@ -2739,6 +3305,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
     domain?: ModuleBlock['domain'];
     heat_weight?: number;
     pinned_world_pos_mm?: ModuleBlock['pinnedWorldPosMm'];
+    neighbor_block_ids?: string[];
     params?: Record<string, unknown>;
     workspaceDir?: string;
     session?: string;
@@ -2851,10 +3418,10 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
           })();
       const runtime = toolStore.getRuntimeL3(strategy);
       if (!runtime) {
-        throw new Error(`未在库 5 中找到成块工具：${strategy}（请先用 eda_pcb_tool_search 检索）`);
+        throw new Error(`未在 PCB 脚本工具库中找到成块工具：${strategy}（请先用 eda_pcb_tool_search 检索）`);
       }
       if (runtime.disabled) {
-        throw new Error(`库 5 工具 ${strategy} 已被禁用`);
+        throw new Error(`PCB 脚本工具库工具 ${strategy} 已被禁用`);
       }
       if (runtime.kind !== 'block') {
         throw new Error(`工具 ${strategy} 类型为 "${runtime.kind}"，不是成块工具 (kind="block")`);
@@ -2868,7 +3435,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         });
         toolStore.recordUsage(strategy, Boolean(sb.ok && sb.blockDraft));
         if (!sb.ok || !sb.blockDraft) {
-          throw new Error(sb.error ?? `库 5 脚本工具 ${strategy} 未返回有效 ModuleBlock`);
+          throw new Error(sb.error ?? `PCB 脚本工具库脚本工具 ${strategy} 未返回有效 ModuleBlock`);
         }
         block = buildBlockFromSandboxDraft({
           scene,
@@ -2961,12 +3528,45 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         const previewExplicitLayers = Array.isArray(req.params?.layers)
           ? (req.params!.layers as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1)
           : undefined;
+        let neighborObstacles: BlockRectMm[] | undefined;
+        if (Array.isArray(req.neighbor_block_ids) && req.neighbor_block_ids.length > 0 && block.pinnedWorldPosMm) {
+          const allSaved = loadAllBlocks(req.workspaceDir);
+          const ox = block.pinnedWorldPosMm.xMm;
+          const oy = block.pinnedWorldPosMm.yMm;
+          const nbRects: BlockRectMm[] = [];
+          for (const nbId of req.neighbor_block_ids) {
+            const nb = allSaved.find((b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(nbId));
+            if (!nb || !nb.pinnedWorldPosMm) continue;
+            const nbVar = nb.variants.find((v) => v.variantId === nb.activeVariantId) ?? nb.variants[0];
+            if (!nbVar) continue;
+            const nbPlaced = transformBlockVariant(
+              nb,
+              nbVar,
+              nb.pinnedWorldPosMm.xMm,
+              nb.pinnedWorldPosMm.yMm,
+              nb.pinnedWorldPosMm.rotationDeg ?? 0,
+            );
+            for (const rc of nbPlaced.collisionRects) {
+              nbRects.push(translateRectMm(rc, -ox, -oy));
+            }
+          }
+          if (nbRects.length > 0) neighborObstacles = nbRects;
+        }
         const previewRoute = await runBlockPreviewRoute(scene, block, activeVar, {
           constraints,
           netWidthsMm: parseNumericMap(req.params?.net_widths_mm),
           netClearancesMm: parseNumericMap(req.params?.net_clearances_mm),
+          ...(typeof req.params?.via_hole_mm === 'number' && Number.isFinite(req.params.via_hole_mm)
+            ? { viaHoleMm: req.params.via_hole_mm }
+            : {}),
+          ...(typeof req.params?.via_diameter_mm === 'number' && Number.isFinite(req.params.via_diameter_mm)
+            ? { viaDiameterMm: req.params.via_diameter_mm }
+            : {}),
+          netViaHolesMm: parseNumericMap(req.params?.net_via_holes_mm),
+          netViaDiametersMm: parseNumericMap(req.params?.net_via_diameters_mm),
           allowVias: req.params?.allow_vias !== false,
           ...(previewExplicitLayers?.length ? { layers: previewExplicitLayers } : {}),
+          ...(neighborObstacles?.length ? { neighborObstacles } : {}),
         });
         if (previewRoute) {
           const nextVariants = block.variants.slice();
@@ -3012,6 +3612,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
   async function packBlocks(req: {
     block_ids?: string[];
     options?: BlockMacroPackOptions;
+    zoom_region_mm?: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number };
+    include_local_copper_visual?: boolean;
     apply?: boolean;
     workspaceDir?: string;
     session?: string;
@@ -3019,6 +3621,13 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
   }): Promise<{
     ok: boolean;
     packed: Omit<BlockMacroPackResult, 'patch'>;
+    diagnostics: {
+      collisions: BlockMacroPackResult['collisionPairs'];
+      board_violations: BlockMacroPackResult['boardViolationBlocks'];
+      side_utilization: BlockMacroPackResult['sideUtilization'];
+      displacements: BlockMacroPackResult['displacements'];
+      inherited_copper_dropped: Array<{ blockId: string; net: string; reason: string }>;
+    };
     patch_summary: ReturnType<typeof validatePcbPatchOffline>['summary'];
     validation_ok: boolean;
     validation_errors: string[];
@@ -3032,6 +3641,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
       height_px: number;
       nets: ColorBlockRenderResult['netLegend'];
       blocks?: ColorBlockRenderResult['blockLegend'];
+      collisions?: ColorBlockRenderResult['collisionLegend'];
+      power_rails_summary?: string;
     };
     patch: PcbPatch;
   }> {
@@ -3069,10 +3680,20 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
     const packed = await packNonRectModuleBlocksWithMacroPrior(scene, chosen, {
       ...(req.options ?? {}),
       ...(effectiveVirtualBoardMm ? { virtualBoardMm: effectiveVirtualBoardMm } : {}),
+      ...(constraints?.assembly_sides && !req.options?.assemblySides
+        ? { assemblySides: constraints.assembly_sides }
+        : {}),
       brief,
       constraints,
       lockedRefs,
     });
+    const diagnostics = {
+      collisions: packed.collisionPairs,
+      board_violations: packed.boardViolationBlocks,
+      side_utilization: packed.sideUtilization,
+      displacements: packed.displacements,
+      inherited_copper_dropped: packed.inheritedCopper?.droppedNets ?? [],
+    };
     if (scene.outlineMissing) {
       packed.warnings.unshift(
         '实板尚未绘制板框（Layer 11 为空），本次已按虚拟试拼板框推演并给出 metrics.recommendedBoardMm；请先经 ask_user 与用户确认后调 eda_pcb_set_board_outline 画实板框，再重跑 eda_pcb_block_pack 生成待审 staged_id。',
@@ -3093,6 +3714,10 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
           staticObstacles: packed.boardInfo.staticObstacles,
           interBlockGapMm: req.options?.interBlockGapMm,
           edgeClearanceMm: req.options?.edgeClearanceMm,
+          ...(req.zoom_region_mm ? { zoomRegionMm: req.zoom_region_mm } : {}),
+          ...(typeof req.include_local_copper_visual === 'boolean'
+            ? { includeLocalCopper: req.include_local_copper_visual }
+            : {}),
           headerNote: packed.macroPrior
             ? `style=${packed.macroPrior.styleChosen}${packed.macroPrior.used ? ' (Macro ONNX)' : ''}`
             : undefined,
@@ -3110,6 +3735,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         return {
           ok: false,
           packed: restPacked,
+          diagnostics,
           patch_summary: validation.summary,
           validation_ok: validation.ok,
           validation_errors: validation.errors,
@@ -3122,6 +3748,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
                   height_px: rendered.heightPx,
                   nets: rendered.netLegend,
                   blocks: rendered.blockLegend,
+                  ...(rendered.collisionLegend?.length ? { collisions: rendered.collisionLegend } : {}),
+                  ...(rendered.powerRailsSummary ? { power_rails_summary: rendered.powerRailsSummary } : {}),
                 },
               }
             : {}),
@@ -3142,6 +3770,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         return {
           ok: false,
           packed: restPacked,
+          diagnostics,
           patch_summary: res.validation.summary,
           validation_ok: false,
           validation_errors: res.validation.errors,
@@ -3154,6 +3783,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
                   height_px: rendered.heightPx,
                   nets: rendered.netLegend,
                   blocks: rendered.blockLegend,
+                  ...(rendered.collisionLegend?.length ? { collisions: rendered.collisionLegend } : {}),
+                  ...(rendered.powerRailsSummary ? { power_rails_summary: rendered.powerRailsSummary } : {}),
                 },
               }
             : {}),
@@ -3181,6 +3812,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
     return {
       ok: packed.ok && validation.ok,
       packed: restPacked,
+      diagnostics,
       patch_summary: validation.summary,
       validation_ok: validation.ok,
       validation_errors: validation.errors,
@@ -3194,6 +3826,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
               height_px: rendered.heightPx,
               nets: rendered.netLegend,
               blocks: rendered.blockLegend,
+              ...(rendered.collisionLegend?.length ? { collisions: rendered.collisionLegend } : {}),
+              ...(rendered.powerRailsSummary ? { power_rails_summary: rendered.powerRailsSummary } : {}),
             },
           }
         : {}),
@@ -3337,6 +3971,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
    */
   async function reviewStagedPatch(req: {
     staged_id?: string;
+    zoom_region_mm?: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number };
     workspaceDir?: string;
     session?: string;
     sceneOverride?: Scene;
@@ -3448,11 +4083,12 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         staticObstacles: staticObs,
         interBlockGapMm: 1.0,
         edgeClearanceMm: 0.5,
+        ...(req.zoom_region_mm ? { zoomRegionMm: req.zoom_region_mm } : {}),
         headerNote: `REVIEW ${staged.staged_id} (${staged.status})`,
       });
     }
 
-    const readyToLand = val.ok && sch.ok && staged.status !== 'applied';
+    const readyToLand = val.ok && sch.ok && (staged.status === 'pending_review' || staged.status === 'superseded');
     return {
       ok: true,
       verdict: readyToLand ? 'pass' : 'fail',
@@ -3493,6 +4129,8 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
               height_px: rendered.heightPx,
               nets: rendered.netLegend,
               blocks: rendered.blockLegend,
+              ...(rendered.collisionLegend?.length ? { collisions: rendered.collisionLegend } : {}),
+              ...(rendered.powerRailsSummary ? { power_rails_summary: rendered.powerRailsSummary } : {}),
             },
           }
         : {}),
@@ -3520,33 +4158,56 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
         error: `沙箱暂存单 ${staged.staged_id} 已于此前落盘（checkpoint=${staged.applied_checkpoint_id ?? 'unknown'}），禁止重复落盘`,
       };
     }
-    const scene = await resolveScene(undefined, req.session);
-    const sch = checkSchematicConsistencyForPatch(scene, staged.patch, req.workspaceDir);
-    if (!sch.ok) {
+    if (staged.status === 'applying' || staged.status === 'unconfirmed') {
       return {
-        ok: false,
-        staged_id: staged.staged_id,
-        error: `原理图一致性核验未通过，拒绝落盘：${sch.errors.join('；')}`,
-        schematic_consistency: sch,
+        ok: false, status: staged.status, staged_id: staged.staged_id,
+        error: `暂存单状态为 ${staged.status}，拒绝重复写入，请先查询 list_staged 并核对实板`,
       };
     }
-    const res = await args.patchService.applyPatch({
-      patch: staged.patch,
-      workspaceDir: req.workspaceDir,
-      session: req.session,
-      options: {
-        enforceBoardContainment: req.enforce_board_containment,
-        minClearanceMm: req.min_clearance_mm ?? DEFAULT_CLEARANCE_MM,
-      },
-    });
-    if (res.ok) {
-      markStagedPatchApplied(req.workspaceDir, staged.staged_id, res.checkpointId);
+    // Reserve before the first await. A client disconnect does not cancel the EDA command.
+    updateStagedStatus(req.workspaceDir, staged.staged_id, 'applying');
+    let finalStatus: StagedPcbPatchRecord['status'] = staged.status;
+    let checkpointId: string | undefined;
+    let writing = false;
+    try {
+      const scene = await resolveScene(undefined, req.session);
+      const sch = checkSchematicConsistencyForPatch(scene, staged.patch, req.workspaceDir);
+      if (!sch.ok) {
+        return {
+          ok: false,
+          staged_id: staged.staged_id,
+          error: `原理图一致性核验未通过，拒绝落盘：${sch.errors.join('；')}`,
+          schematic_consistency: sch,
+        };
+      }
+      writing = true;
+      const res = await args.patchService.applyPatch({
+        patch: staged.patch,
+        workspaceDir: req.workspaceDir,
+        session: req.session,
+        options: {
+          enforceBoardContainment: req.enforce_board_containment,
+          minClearanceMm: req.min_clearance_mm ?? DEFAULT_CLEARANCE_MM,
+        },
+      });
+      if (res.ok) {
+        finalStatus = 'applied';
+        checkpointId = res.checkpointId;
+      }
+      return {
+        ...res,
+        ...(res.checkpointId ? { checkpoint_id: res.checkpointId } : {}),
+        staged_id: staged.staged_id,
+      };
+    } catch (err) {
+      if (writing && /time[ -]?out|timed out|超时|回执异常|回滚未确认|disconnected|连接断开/i.test(String(err))) {
+        finalStatus = 'unconfirmed';
+        throw new Error(`暂存单 ${staged.staged_id} 写入结果未确认，请核对实板和撤销记录，禁止直接重试。原始错误 ${String(err)}`);
+      }
+      throw err;
+    } finally {
+      updateStagedStatus(req.workspaceDir, staged.staged_id, finalStatus, checkpointId);
     }
-    return {
-      ...res,
-      ...(res.checkpointId ? { checkpoint_id: res.checkpointId } : {}),
-      staged_id: staged.staged_id,
-    };
   }
 
   /**
@@ -3675,6 +4336,14 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
               constraints,
               netWidthsMm: parseNumericMap(req.params?.net_widths_mm),
               netClearancesMm: parseNumericMap(req.params?.net_clearances_mm),
+              ...(typeof req.params?.via_hole_mm === 'number' && Number.isFinite(req.params.via_hole_mm)
+                ? { viaHoleMm: req.params.via_hole_mm }
+                : {}),
+              ...(typeof req.params?.via_diameter_mm === 'number' && Number.isFinite(req.params.via_diameter_mm)
+                ? { viaDiameterMm: req.params.via_diameter_mm }
+                : {}),
+              netViaHolesMm: parseNumericMap(req.params?.net_via_holes_mm),
+              netViaDiametersMm: parseNumericMap(req.params?.net_via_diameters_mm),
               allowVias: req.params?.allow_vias !== false,
             });
             if (previewRoute) {
@@ -3781,10 +4450,10 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
     }
     const runtime = toolStore.getRuntimeL3(toolId);
     if (!runtime) {
-      throw new Error(`库 5 中未找到工具：${toolId}`);
+      throw new Error(`PCB 脚本工具库中未找到工具：${toolId}`);
     }
     if (runtime.disabled) {
-      throw new Error(`库 5 工具 ${toolId} 已被禁用`);
+      throw new Error(`PCB 脚本工具库工具 ${toolId} 已被禁用`);
     }
 
     // Saved or builtin `cli_script`
@@ -3819,7 +4488,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
 
     if (runtime.source === 'script' && runtime.script_source) {
       if (runtime.status !== 'verified') {
-        throw new Error(`库 5 脚本工具 ${toolId} 尚未通过沙盒自测验证（status=${runtime.status}），禁止直接执行`);
+        throw new Error(`PCB 脚本工具库脚本工具 ${toolId} 尚未通过沙盒自测验证（status=${runtime.status}），禁止直接执行`);
       }
       const res = await runTool({
         mode: 'sandbox',
@@ -3881,6 +4550,14 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
               constraints,
               netWidthsMm: parseNumericMap(params.net_widths_mm),
               netClearancesMm: parseNumericMap(params.net_clearances_mm),
+              ...(typeof params.via_hole_mm === 'number' && Number.isFinite(params.via_hole_mm)
+                ? { viaHoleMm: params.via_hole_mm }
+                : {}),
+              ...(typeof params.via_diameter_mm === 'number' && Number.isFinite(params.via_diameter_mm)
+                ? { viaDiameterMm: params.via_diameter_mm }
+                : {}),
+              netViaHolesMm: parseNumericMap(params.net_via_holes_mm),
+              netViaDiametersMm: parseNumericMap(params.net_via_diameters_mm),
               allowVias: params.allow_vias !== false,
             });
             if (previewRoute) {
@@ -4103,6 +4780,7 @@ return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, 
     listBlocks: (workspaceDir?: string) => loadAllBlocks(workspaceDir).map(summarizeBlock),
     getBlock: (workspaceDir: string | undefined, blockId: string) =>
       loadAllBlocks(workspaceDir).find((b) => b.blockId === blockId) ?? null,
+    deleteBlocks,
     listStagedPatches,
     loadStagedPatch,
     reviewStagedPatch,

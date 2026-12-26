@@ -428,6 +428,8 @@ export function detectLayoutDegradations(
 
 export interface PcbConstraintsPatch {
   assembly_sides?: PcbConstraints['assembly_sides'];
+  default_via_hole_mm?: PcbConstraints['default_via_hole_mm'];
+  default_via_diameter_mm?: PcbConstraints['default_via_diameter_mm'];
   locked_refs?: PcbConstraints['locked_refs'];
   assembly_clearances?: PcbConstraints['assembly_clearances'];
   protected_exits?: PcbConstraints['protected_exits'];
@@ -437,6 +439,7 @@ export interface PcbConstraintsPatch {
 }
 
 export interface PcbConstraintsRemoval {
+  default_via?: boolean;
   locked_refs?: string[];
   assembly_clearances?: string[];
   protected_exits?: Array<{ ref: string; pin: string; net: string }>;
@@ -541,8 +544,12 @@ export function upsertPcbConstraints(
   }
 
   const nextAssemblySides = patch.assembly_sides ?? base.assembly_sides;
+  const nextDefaultViaHoleMm = patch.default_via_hole_mm ?? base.default_via_hole_mm;
+  const nextDefaultViaDiameterMm = patch.default_via_diameter_mm ?? base.default_via_diameter_mm;
   const saved = savePcbConstraints(workspaceDir, {
     ...(nextAssemblySides ? { assembly_sides: nextAssemblySides } : {}),
+    ...(nextDefaultViaHoleMm !== undefined ? { default_via_hole_mm: nextDefaultViaHoleMm } : {}),
+    ...(nextDefaultViaDiameterMm !== undefined ? { default_via_diameter_mm: nextDefaultViaDiameterMm } : {}),
     locked_refs: [...lockedMap.values()],
     assembly_clearances: [...asmMap.values()],
     protected_exits: [...exitMap.values()],
@@ -575,6 +582,12 @@ export function removePcbConstraints(
 
   const saved = savePcbConstraints(workspaceDir, {
     ...(base.assembly_sides ? { assembly_sides: base.assembly_sides } : {}),
+    ...(!removal.default_via && base.default_via_hole_mm !== undefined
+      ? { default_via_hole_mm: base.default_via_hole_mm }
+      : {}),
+    ...(!removal.default_via && base.default_via_diameter_mm !== undefined
+      ? { default_via_diameter_mm: base.default_via_diameter_mm }
+      : {}),
     locked_refs: base.locked_refs.filter((x) => !rmLocked.has(x.ref.toUpperCase())),
     assembly_clearances: base.assembly_clearances.filter((x) => !rmAsm.has(x.ref.toUpperCase())),
     protected_exits: base.protected_exits.filter(
@@ -598,8 +611,11 @@ export interface ResolvedNetRoutingRule {
   matchedPattern?: string;
   impedanceOhm?: number;
   diffGapMm?: number;
-  viaDiameterMm?: number;
-  viaHoleMm?: number;
+  viaDiameterMm: number;
+  viaHoleMm: number;
+  viaDiameterNm: number;
+  viaHoleNm: number;
+  viaSource: 'override' | 'net_rule' | 'call_default' | 'board_default' | 'default';
 }
 
 const POWER_RAIL_NET_RE =
@@ -647,9 +663,63 @@ function pickBestNumericRecord(
 }
 
 /**
- * Resolve effective per-net trace width and copper clearance for Rust `ROUTE3D` and sandbox previews.
- * Priority: explicit per-call `overrideWidthsMm/overrideClearancesMm` > persisted `pcb-constraints.yaml net_rules`
+ * Pair and clamp via inner hole and outer pad diameter against physical annular-ring limits
+ * (absolute floor `diameter >= hole + 0.10 mm`, matching JLCPCB 4+L 0.15/0.25 mm min;
+ * auto-derives a safe 0.10 mm single-side annular ring when only one side is specified).
+ */
+export function resolveViaSpecMm(opts: {
+  holeMm?: number;
+  diameterMm?: number;
+  fallbackHoleMm?: number;
+  fallbackDiameterMm?: number;
+} = {}): { viaHoleMm: number; viaDiameterMm: number; viaHoleNm: number; viaDiameterNm: number } {
+  const r4 = (v: number) => Math.round(v * 10000) / 10000;
+  const clampHole = (v: number) => r4(Math.max(0.1, Math.min(3.0, v)));
+  const clampDiam = (v: number) => r4(Math.max(0.2, Math.min(4.0, v)));
+
+  const hasHole = typeof opts.holeMm === 'number' && Number.isFinite(opts.holeMm) && opts.holeMm > 0;
+  const hasDiam = typeof opts.diameterMm === 'number' && Number.isFinite(opts.diameterMm) && opts.diameterMm > 0;
+  const fbHole =
+    typeof opts.fallbackHoleMm === 'number' && Number.isFinite(opts.fallbackHoleMm) && opts.fallbackHoleMm > 0
+      ? clampHole(opts.fallbackHoleMm)
+      : 0.3;
+  const fbDiam =
+    typeof opts.fallbackDiameterMm === 'number' && Number.isFinite(opts.fallbackDiameterMm) && opts.fallbackDiameterMm > 0
+      ? clampDiam(opts.fallbackDiameterMm)
+      : 0.6;
+
+  let viaHoleMm: number;
+  let viaDiameterMm: number;
+  if (hasHole && hasDiam) {
+    viaHoleMm = clampHole(opts.holeMm!);
+    viaDiameterMm = clampDiam(Math.max(viaHoleMm + 0.1, opts.diameterMm!));
+  } else if (hasHole) {
+    viaHoleMm = clampHole(opts.holeMm!);
+    // Pair with standard 0.10 mm single-side annular ring (+0.20 mm total), e.g. 0.20->0.40, 0.30->0.50
+    viaDiameterMm = clampDiam(viaHoleMm + 0.2);
+  } else if (hasDiam) {
+    viaDiameterMm = clampDiam(opts.diameterMm!);
+    viaHoleMm = clampHole(Math.min(viaDiameterMm - 0.1, Math.max(0.15, viaDiameterMm - 0.2)));
+  } else {
+    viaHoleMm = fbHole;
+    viaDiameterMm = clampDiam(Math.max(viaHoleMm + 0.1, fbDiam));
+  }
+
+  return {
+    viaHoleMm,
+    viaDiameterMm,
+    viaHoleNm: Math.round(viaHoleMm * 1e6),
+    viaDiameterNm: Math.round(viaDiameterMm * 1e6),
+  };
+}
+
+/**
+ * Resolve effective per-net trace width, copper clearance, and via inner/outer diameter for Rust `ROUTE3D`
+ * and sandbox previews.
+ * Priority (trace): explicit per-call `overrideWidthsMm/overrideClearancesMm` > persisted `pcb-constraints.yaml net_rules`
  * (exact match > longest prefix/suffix `*` glob) > smart power-rail default (0.40 mm) > general signal default (0.20 mm).
+ * Priority (via): explicit per-call `overrideViaHolesMm/overrideViaDiametersMm` > persisted `net_rules[].via_*`
+ * > explicit call scalar `defaultViaHoleMm/defaultViaDiameterMm` > persisted `constraints.default_via_*` > `0.30 / 0.60 mm`.
  */
 export function resolveNetRoutingRule(
   netName: string,
@@ -657,14 +727,18 @@ export function resolveNetRoutingRule(
     constraints?: PcbConstraints | null;
     overrideWidthsMm?: Record<string, number> | null;
     overrideClearancesMm?: Record<string, number> | null;
+    overrideViaHolesMm?: Record<string, number> | null;
+    overrideViaDiametersMm?: Record<string, number> | null;
     defaultWidthMm?: number;
     defaultClearanceMm?: number;
+    defaultViaHoleMm?: number;
+    defaultViaDiameterMm?: number;
     powerDefaultWidthMm?: number;
     usePowerSmartDefault?: boolean;
   } = {},
 ): ResolvedNetRoutingRule {
-  const clampW = (v: number) => Math.round(Math.max(0.1, Math.min(10, v)) * 10000) / 10000;
-  const clampC = (v: number) => Math.round(Math.max(0.1, Math.min(5, v)) * 10000) / 10000;
+  const clampW = (v: number) => Math.round(Math.max(0.08, Math.min(10, v)) * 10000) / 10000;
+  const clampC = (v: number) => Math.round(Math.max(0.08, Math.min(5, v)) * 10000) / 10000;
   const defaultWidthMm = clampW(Number.isFinite(opts.defaultWidthMm) ? opts.defaultWidthMm! : 0.2);
   const defaultClearanceMm = clampC(Number.isFinite(opts.defaultClearanceMm) ? opts.defaultClearanceMm! : 0.15);
   const powerDefaultWidthMm = clampW(
@@ -683,9 +757,11 @@ export function resolveNetRoutingRule(
     }
   }
 
-  // 2. Call-level override maps (`net_widths_mm` / `net_clearances_mm`)
+  // 2. Call-level override maps (`net_widths_mm` / `net_clearances_mm` / `net_via_holes_mm` / `net_via_diameters_mm`)
   const ovW = pickBestNumericRecord(netUpper, opts.overrideWidthsMm);
   const ovC = pickBestNumericRecord(netUpper, opts.overrideClearancesMm);
+  const ovViaHole = pickBestNumericRecord(netUpper, opts.overrideViaHolesMm);
+  const ovViaDiam = pickBestNumericRecord(netUpper, opts.overrideViaDiametersMm);
 
   let widthMm = defaultWidthMm;
   let clearanceMm = defaultClearanceMm;
@@ -696,7 +772,7 @@ export function resolveNetRoutingRule(
     widthMm = clampW(ovW.value);
     source = 'override';
     matchedPattern = ovW.pattern;
-  } else if (bestRule) {
+  } else if (bestRule && typeof bestRule.width_mm === 'number' && Number.isFinite(bestRule.width_mm)) {
     widthMm = clampW(bestRule.width_mm);
     source = 'net_rule';
     matchedPattern = bestRule.net;
@@ -720,6 +796,55 @@ export function resolveNetRoutingRule(
     clearanceMm = clampC(bestRule.clearance_mm);
   }
 
+  // Resolve board-level fallback via spec -> call scalar default -> per-net rule -> per-net override
+  const boardVia = resolveViaSpecMm({
+    holeMm: opts.constraints?.default_via_hole_mm,
+    diameterMm: opts.constraints?.default_via_diameter_mm,
+    fallbackHoleMm: 0.3,
+    fallbackDiameterMm: 0.6,
+  });
+  const hasBoardVia =
+    opts.constraints?.default_via_hole_mm !== undefined || opts.constraints?.default_via_diameter_mm !== undefined;
+  const hasCallVia =
+    (typeof opts.defaultViaHoleMm === 'number' && Number.isFinite(opts.defaultViaHoleMm)) ||
+    (typeof opts.defaultViaDiameterMm === 'number' && Number.isFinite(opts.defaultViaDiameterMm));
+  const callVia = hasCallVia
+    ? resolveViaSpecMm({
+        holeMm: opts.defaultViaHoleMm,
+        diameterMm: opts.defaultViaDiameterMm,
+        fallbackHoleMm: boardVia.viaHoleMm,
+        fallbackDiameterMm: boardVia.viaDiameterMm,
+      })
+    : boardVia;
+
+  let viaResolved = callVia;
+  let viaSource: ResolvedNetRoutingRule['viaSource'] = hasCallVia
+    ? 'call_default'
+    : hasBoardVia
+      ? 'board_default'
+      : 'default';
+
+  const hasRuleVia =
+    (typeof bestRule?.via_hole_mm === 'number' && Number.isFinite(bestRule.via_hole_mm)) ||
+    (typeof bestRule?.via_diameter_mm === 'number' && Number.isFinite(bestRule.via_diameter_mm));
+  if (ovViaHole || ovViaDiam) {
+    viaResolved = resolveViaSpecMm({
+      holeMm: ovViaHole?.value ?? (hasRuleVia ? bestRule?.via_hole_mm : undefined),
+      diameterMm: ovViaDiam?.value ?? (hasRuleVia ? bestRule?.via_diameter_mm : undefined),
+      fallbackHoleMm: callVia.viaHoleMm,
+      fallbackDiameterMm: callVia.viaDiameterMm,
+    });
+    viaSource = 'override';
+  } else if (hasRuleVia) {
+    viaResolved = resolveViaSpecMm({
+      holeMm: bestRule?.via_hole_mm,
+      diameterMm: bestRule?.via_diameter_mm,
+      fallbackHoleMm: callVia.viaHoleMm,
+      fallbackDiameterMm: callVia.viaDiameterMm,
+    });
+    viaSource = 'net_rule';
+  }
+
   return {
     widthMm,
     clearanceMm,
@@ -729,8 +854,11 @@ export function resolveNetRoutingRule(
     ...(matchedPattern ? { matchedPattern } : {}),
     ...(bestRule?.impedance_ohm !== undefined ? { impedanceOhm: bestRule.impedance_ohm } : {}),
     ...(bestRule?.diff_gap_mm !== undefined ? { diffGapMm: bestRule.diff_gap_mm } : {}),
-    ...(bestRule?.via_diameter_mm !== undefined ? { viaDiameterMm: bestRule.via_diameter_mm } : {}),
-    ...(bestRule?.via_hole_mm !== undefined ? { viaHoleMm: bestRule.via_hole_mm } : {}),
+    viaDiameterMm: viaResolved.viaDiameterMm,
+    viaHoleMm: viaResolved.viaHoleMm,
+    viaDiameterNm: viaResolved.viaDiameterNm,
+    viaHoleNm: viaResolved.viaHoleNm,
+    viaSource,
   };
 }
 

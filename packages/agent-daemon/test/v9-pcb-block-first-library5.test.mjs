@@ -343,12 +343,14 @@ test('3. Library 5 progressive L1/L2/L3 RAG + isolated Worker sandbox security, 
   const store = new PcbToolLibraryStore(dbPath);
   try {
     const count = store.registerBuiltins(BUILTIN_PCB_TOOLS);
-    assert.equal(count, 22, 'All 22 built-in Library 5 tools (14 solvers + 8 CLI recipes including cli.open_or_switch_pcb) must register');
+    assert.equal(count, 25, 'All 25 built-in Library 5 tools (16 solvers + 9 CLI recipes including via.resize, analyze.bottleneck & cli.components_geometry_read) must register');
     for (const cliId of [
       'cli.open_or_switch_pcb',
       'cli.layers_stackup_read',
       'cli.components_summary_read',
+      'cli.components_geometry_read',
       'cli.drc_ratlines_read',
+      'analyze.bottleneck',
     ]) {
       assert.ok(store.getSpecL2(cliId), `Built-in read-only CLI recipe ${cliId} must be registered in Library 5`);
     }
@@ -1406,11 +1408,11 @@ test('6. Red-Team regressions: pure-VM realm isolation, comment-strip bypass, ex
     pins: [],
   };
   const flipped = computeMovedPartBoundsNm(asymTop90, 20, 20, 90, 2);
-  // True R(90°) * M_x * [0..10]x[0..2] = [-2..0]x[-10..0] -> world [18..20]x[10..20]
-  assert.equal(flipped.bounds.minXNm, mm(18));
-  assert.equal(flipped.bounds.maxXNm, mm(20));
-  assert.equal(flipped.bounds.minYNm, mm(10));
-  assert.equal(flipped.bounds.maxYNm, mm(20));
+  // EasyEDA Pro native bottom mirror M_y: R(90°) * M_y * [0..10]x[0..2] = R(90°) * [0..10]x[-2..0] = [0..2]x[0..10] -> world [20..22]x[20..30]
+  assert.equal(flipped.bounds.minXNm, mm(20));
+  assert.equal(flipped.bounds.maxXNm, mm(22));
+  assert.equal(flipped.bounds.minYNm, mm(20));
+  assert.equal(flipped.bounds.maxYNm, mm(30));
 
   // P0-8: Exact Minkowski MTV for small rect inside large rect pushes full clearance distance (not min(wA,wB))
   const mtv = computeNonRectPairOverlapMtv(

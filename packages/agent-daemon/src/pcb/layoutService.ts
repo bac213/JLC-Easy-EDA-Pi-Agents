@@ -526,7 +526,7 @@ export async function applyPcbBoardOutline(
   };
   const code = script + `\nreturn await piLayout.applyOutline(eda, __CLI__.args);`;
   const data = (await lock(() =>
-    cli.callCliCommand('invoke', { session: picked.id, code, args, timeout: 25000 }, 25000),
+    cli.callCliCommand('invoke', { session: picked.id, code, args, timeout: 45000 }, 45000),
   )) as Record<string, unknown>;
   if (!data || typeof data !== 'object') {
     throw new Error('板框绘制脚本未返回有效结果');

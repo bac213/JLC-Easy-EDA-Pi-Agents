@@ -11,7 +11,7 @@
  *    (including `deletePourIds` / `deleteFillIds`).
  * 5. Checks `rollbackCommandGroup(groupId) === true`, with manual cleanup fallback if rollback fails.
  */
-import type { PcbDesignatorMoveOp, PcbPatch, PcbTrackAddOp, PcbViaAddOp } from './pcbPatch.js';
+import type { PcbDesignatorMoveOp, PcbPatch, PcbTrackAddOp, PcbViaAddOp, PcbViaModifyOp } from './pcbPatch.js';
 import { assertCanvas, NM, requireState, type Scene } from './scene.js';
 
 export interface ApplyPatchBundleInput {
@@ -55,12 +55,16 @@ function isPrimLocked(obj: unknown): boolean {
 }
 
 function buildPolygonSourceMil(pointsMm: ReadonlyArray<[number, number]>): unknown[] {
-  const src: unknown[] = [];
-  for (let i = 0; i < pointsMm.length; i++) {
-    const [xMm, yMm] = pointsMm[i];
-    if (i === 0) src.push(toMil(xMm), toMil(yMm));
-    else src.push('L', toMil(xMm), toMil(yMm));
-  }
+  const points = pointsMm.filter(([x, y], i) =>
+    i === 0 || x !== pointsMm[i - 1][0] || y !== pointsMm[i - 1][1]);
+  const last = points[points.length - 1];
+  if (last && last[0] === points[0][0] && last[1] === points[0][1]) points.pop();
+  requireState(points.length >= 3 && points.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y)),
+    '铺铜多边形需要至少三个有效顶点');
+  const src: unknown[] = [toMil(points[0][0]), toMil(points[0][1])];
+  for (const [x, y] of points.slice(1)) src.push('L', toMil(x), toMil(y));
+  // v4.1 expects the last line command to close the ring explicitly.
+  src.push(src[0], src[1]);
   return src;
 }
 
@@ -175,6 +179,55 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
     }
   }
 
+  const previousVias: PcbViaModifyOp[] = [];
+  const resolvedModVias: Array<{ id: string; holeMil: number; diameterMil: number; prevHoleMil: number; prevDiameterMil: number }> = [];
+  if ((patch.modifyVias?.length ?? 0) > 0) {
+    const viaApi = eda.pcb_PrimitiveVia as unknown as {
+      get?: (ids: string | string[]) => Promise<unknown>;
+      modify?: (id: string, prop: Record<string, unknown>) => Promise<unknown>;
+    };
+    requireState(typeof viaApi?.modify === 'function', '当前 EDA 版本不支持 pcb_PrimitiveVia.modify');
+    const modIds = patch.modifyVias!.map((mv) => mv.id).filter(Boolean);
+    const byId = new Map<string, Record<string, (() => unknown) | undefined>>();
+    if (typeof viaApi?.get === 'function' && modIds.length > 0) {
+      const got = await viaApi.get(modIds);
+      const list = Array.isArray(got) ? got : got ? [got] : [];
+      for (const item of list) {
+        const pid = extractPrimitiveId(item);
+        if (pid) byId.set(pid, item as Record<string, (() => unknown) | undefined>);
+      }
+    }
+    for (const mv of patch.modifyVias!) {
+      const existing = byId.get(mv.id);
+      if (existing) {
+        requireState(!isPrimLocked(existing), `禁止修改已锁定过孔：${mv.id}`);
+        const prevHoleMil = Number(existing.getState_HoleDiameter?.() ?? 12);
+        const prevDiamMil = Number(existing.getState_Diameter?.() ?? 24);
+        previousVias.push({
+          id: mv.id,
+          holeMm: toMm(prevHoleMil),
+          diameterMm: toMm(prevDiamMil),
+          ...(typeof existing.getState_Net === 'function' ? { net: String(existing.getState_Net() ?? '') } : {}),
+        });
+        resolvedModVias.push({
+          id: mv.id,
+          holeMil: toMil(mv.holeMm),
+          diameterMil: toMil(mv.diameterMm),
+          prevHoleMil,
+          prevDiameterMil: prevDiamMil,
+        });
+      } else {
+        resolvedModVias.push({
+          id: mv.id,
+          holeMil: toMil(mv.holeMm),
+          diameterMil: toMil(mv.diameterMm),
+          prevHoleMil: toMil(mv.holeMm),
+          prevDiameterMil: toMil(mv.diameterMm),
+        });
+      }
+    }
+  }
+
   const doc = eda.pcb_Document;
   const canGroup = typeof doc?.beginCommandGroup === 'function';
   let groupId: string | undefined;
@@ -186,6 +239,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
   const createdFillIds: string[] = [];
   const previousDesignators: PcbDesignatorMoveOp[] = [];
   const appliedMoveRefs: typeof resolvedMoves = [];
+  const appliedModVias: typeof resolvedModVias = [];
   let deletedTracks = 0;
   let deletedVias = 0;
   let deletedPours = 0;
@@ -252,7 +306,39 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       }
     }
 
-    // 3. Add tracks
+    // 3. Register vias before terminating tracks on their centers (hole before diameter).
+    if ((patch.addVias?.length ?? 0) > 0) {
+      await assertCanvas(eda, target);
+      for (const v of patch.addVias!) {
+        const created = await eda.pcb_PrimitiveVia.create(
+          v.net,
+          toMil(v.xMm),
+          toMil(v.yMm),
+          toMil(v.holeMm),
+          toMil(v.diameterMm),
+        );
+        const cid = extractPrimitiveId(created);
+        requireState(cid, `过孔创建失败：net=${v.net}`);
+        createdViaIds.push(cid);
+      }
+    }
+
+    // 3b. Modify existing vias (hole & outer pad diameter)
+    if (resolvedModVias.length > 0) {
+      await assertCanvas(eda, target);
+      const viaApi = eda.pcb_PrimitiveVia as unknown as {
+        modify: (id: string, prop: Record<string, unknown>) => Promise<unknown>;
+      };
+      for (const mv of resolvedModVias) {
+        await viaApi.modify(mv.id, {
+          holeDiameter: mv.holeMil,
+          diameter: mv.diameterMil,
+        });
+        appliedModVias.push(mv);
+      }
+    }
+
+    // 4. Add tracks
     if ((patch.addTracks?.length ?? 0) > 0) {
       await assertCanvas(eda, target);
       for (const tr of patch.addTracks!) {
@@ -279,23 +365,6 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       }
     }
 
-    // 4. Add vias (holeDiameter before outer diameter)
-    if ((patch.addVias?.length ?? 0) > 0) {
-      await assertCanvas(eda, target);
-      for (const v of patch.addVias!) {
-        const created = await eda.pcb_PrimitiveVia.create(
-          v.net,
-          toMil(v.xMm),
-          toMil(v.yMm),
-          toMil(v.holeMm),
-          toMil(v.diameterMm),
-        );
-        const cid = extractPrimitiveId(created);
-        requireState(cid, `过孔创建失败：net=${v.net}`);
-        createdViaIds.push(cid);
-      }
-    }
-
     // 5. Add dynamic copper pours (official v4.1 enum: 'solid' | '90grid')
     if ((patch.addPours?.length ?? 0) > 0) {
       await assertCanvas(eda, target);
@@ -318,6 +387,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           p.pourName ?? '',
           p.priority ?? 0,
           toMil(p.lineWidthMm ?? 0.254),
+          false, // primitiveLock
         );
         const cid = extractPrimitiveId(created);
         requireState(cid, `动态铺铜创建失败：net=${p.net} layer=${p.layer}`);
@@ -413,6 +483,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       if (typeof pourApi?.rebuildAllCopperRegions === 'function') {
         await pourApi.rebuildAllCopperRegions();
         copperRebuilt = true;
+        await new Promise((r) => setTimeout(r, 200));
       }
     }
 
@@ -420,6 +491,9 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       await assertCanvas(eda, target);
       committing = true;
       requireState((await doc.commitCommandGroup(groupId)) === true, '命令组提交回执不确定');
+      if (copperRebuilt) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
     }
 
     return {
@@ -428,6 +502,8 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       movedParts: resolvedMoves.length,
       createdTrackIds,
       createdViaIds,
+      modifiedVias: appliedModVias.length,
+      previousVias,
       createdPourIds,
       createdFillIds,
       deletedTracks,
@@ -452,6 +528,17 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           // Best-effort manual cleanup if command group rollback failed or was unavailable
           if (createdTrackIds.length) await eda.pcb_PrimitiveLine.delete(createdTrackIds as never);
           if (createdViaIds.length) await eda.pcb_PrimitiveVia.delete(createdViaIds as never);
+          const viaApiRb = eda.pcb_PrimitiveVia as unknown as {
+            modify?: (id: string, prop: Record<string, unknown>) => Promise<unknown>;
+          };
+          if (appliedModVias.length && typeof viaApiRb?.modify === 'function') {
+            for (const mv of appliedModVias.reverse()) {
+              await viaApiRb.modify(mv.id, {
+                holeDiameter: mv.prevHoleMil,
+                diameter: mv.prevDiameterMil,
+              });
+            }
+          }
           const pourApi = eda.pcb_PrimitivePour as unknown as { delete?: (ids: string[]) => Promise<unknown> };
           if (createdPourIds.length && typeof pourApi?.delete === 'function') await pourApi.delete(createdPourIds);
           const fillApi = eda.pcb_PrimitiveFill as unknown as { delete?: (ids: string[]) => Promise<unknown> };
