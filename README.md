@@ -1,12 +1,12 @@
 # JLC(Easy) EDA-Pi Agents 🐾
 
-> **当前版本：`v0.3.1-beta.1`**（[版本契约](./docs/VERSIONING.md) · [📦 下载桌面安装包](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.1-beta.1)） · **参赛话题**：#嘉立创EDA AI生态热身赛
+> **当前版本：`v0.3.1-beta.2`**（[版本契约](./docs/VERSIONING.md) · 源码过渡版：暂撤预置安装包与 SCH/PCB ONNX 权重，全新底座将于 `v0.3.2-beta.1` 上线） · **参赛话题**：#嘉立创EDA AI生态热身赛
 >
-> **喵！别再让纯文本大模型拿着记事本手敲坐标画板子了——猫猫给它配了一整个设计院，外加 40,281 行纯安全 Rust 物理铁律。**
+> **喵！别再让纯文本大模型拿着记事本手敲坐标画板子了——猫猫给它配了一整个设计院，外加纯安全 Rust 物理铁律。**
 >
-> 面向 **嘉立创 EDA 专业版（EasyEDA Pro）** 的多智能体 AI 硬件开发平台：把 **7 只分权打工猫 + 7 个本地 ONNX 神经模型 + 零第三方依赖纯安全 Rust 内核 + 免 `.eext` 的 `lceda-pro CLI` 直驱** 拧成一条流水线——从搜料啃 PDF、画原理图、异形搭积木，一路干到 2~8 层自动叠层 3D 体素布线、铺铜丝印与官方详细 DRC 验真。
+> 面向 **嘉立创 EDA 专业版（EasyEDA Pro）** 的多智能体 AI 硬件开发平台：把 **7 只分权打工猫 + 确定性布局合法化与可选本地 ONNX 神经推理框架 + 零第三方依赖纯安全 Rust 内核 + 免 `.eext` 的 `lceda-pro CLI` 直驱** 拧成一条流水线——从搜料啃 PDF、画原理图、异形搭积木，一路干到 2~8 层自动叠层 3D 体素布线、铺铜丝印与官方详细 DRC 验真。
 
-[![Version](https://img.shields.io/badge/Version-0.3.1--beta.1-f59e0b)](./docs/VERSIONING.md)
+[![Version](https://img.shields.io/badge/Version-0.3.1--beta.2-f59e0b)](./docs/VERSIONING.md)
 [![Bun](https://img.shields.io/badge/Runtime-Bun%20%E2%89%A51.4%20%C2%B7%20Zero%20Node%20in%20Release-fbf0df?logo=bun&logoColor=black)](https://bun.sh/)
 [![Desktop](https://img.shields.io/badge/Desktop-Electron%2043%20%C2%B7%20NSIS%20Setup%20%2F%20DEB-47848F?logo=electron&logoColor=white)](./packages/desktop)
 [![Rust](https://img.shields.io/badge/Rust-eda--core%2040.2k%20LOC%20%C2%B7%200%20deps-dea584?logo=rust&logoColor=white)](./packages/eda-core)
@@ -35,23 +35,21 @@
 
 ---
 
-## 📦 猫猫坦白局：`v0.3.1-beta.1` 都攒了些啥真本事？
+## 📦 猫猫坦白局：`v0.3.1-beta.2` 都攒了些啥真本事？
 
 > 猫猫守则第一条：**能跑的绝不藏着掖着，还没补齐的边角也绝不硬吹。**
 
-- ✅ **这波 `v0.3.1-beta.1` 新添的猫爪硬补丁**：
-  - **原理图「无墙无限草稿桌」+ 物理短路秒拦截**：施工期在右/上方空地放心舒展画各子块，完工后一条 `eda_sch_tidy(operations=["reflow_modules"])` 自动按物理连通子块扩图幅（A3→A2→A1）整块居中；新增 `Pin-exit` 门禁防止 USB-C 密集引脚四脚交叉短路，手动撞线 `0ms` 立即告警，统一 [`schNetClassifier.ts`](./packages/agent-daemon/src/tools/schNetClassifier.ts) 认准正压/负压/三类地，按最小割拆页告别 70+ 颗器件巨无霸单页。
-  - **PCB 2~8 层自动叠层 + 双面贴片 + 板边接口不“害羞缩头”**：支持 `single_top` / `double_sided` 贴片面别约束（只自动翻小阻容，不乱翻直插和外露接口）；Rust [`router3d.rs`](./packages/eda-core/src/router3d.rs) 新练成**八向颈缩逃逸术**（`0.5~1.2 mm` 大电流粗电源线从 `0.35 mm` 细焊盘先细腰出线再加粗）；新增置顶 Blocker 卡 [`pitfall-pcb-edge-connector-flush-orientation`](./packages/agent-assets/lessons/pitfall-pcb-edge-connector-flush-orientation.md) 专盯 USB-C / 耳机座 / TF 卡槽 / 侧按键 / 板载天线**插口面垂直朝外贴齐或合法悬出（`≤ 4.0 mm`）板框**，再也不用担心“板子焊好了线插不进去”；顺手修掉 WSON/QFN 散热过孔误锁。
-  - **控制台细节止痒**：修掉 [`SettingsModal.tsx`](./packages/pinion-ui/components/SettingsModal.tsx)「订阅用量 / 目录」失败或空数据时疯狂自循环拉取的抽搐 bug，并在 standalone 打包中稳稳追踪带上 `pi-usage-meters`。
-- ✅ **一路攒下来的全部硬核家当**：
-  - **Bun 单运行时大一统（安装包零 Node 22 依赖）**：告别 `pnpm`，全仓统一到 `bun@1.4.2`（`bun.lock` + `bunfig.toml`），配合 [`sqliteCompat.ts`](./packages/agent-daemon/src/tools/sqliteCompat.ts) 在 Windows 下用 `bun:sqlite` 彻底治好 `.db-wal` 文件锁死。
-  - **免 Python 内置 ORT + DirectML 通用 GPU 加速**：[`ort_worker.mjs`](./packages/agent-daemon/scripts/ort_worker.mjs) + `onnxruntime-node` 开箱直吃 **DirectML GPU 加速（AMD / Intel / NVIDIA 全通吃）→ CPU 自动兜底**。
-  - **Electron 标准桌面安装包链 & 离线 INT8 RAG**：支持 Windows NSIS 安装包（`*-setup.exe`）与 Linux `.deb` / `AppImage`，内嵌离线 `embeddinggemma-2-ONNX` + `gte-multilingual-reranker-base`。
-  - **Block-First 铜皮直承 & 丝滑长会话**：Stage 1 预览铜皮经 4 重安检（硬禁盘中孔）直接继承进 Stage 3，Stage 3 用 2.5D 并查集跳过块内只拉跨块线；前端首屏 50 条窗口 + Markdown 稳定块缓存 + 大图延迟拉取 + `.eprj3` 语义级 Git。
-- 🚧 **猫猫继续老实交底的现状边界**：
-  - **正式发版形态是标准桌面安装包**：Windows 用户直接去 [GitHub Releases](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases) 下载 `*-setup.exe` 安装即可（不再发行便携绿色版）；Linux 暂未直接上传成品包，可按下方方式 B 运行 `bun run release` 本地出 `.deb` / `AppImage`。
-  - **源码开发期仍建议备着 Node 22**：最终打出的桌面安装包和 `release/` 运行包已经 **100% 零 Node、零 Python 依赖**；但拉源码跑 `node --test` 回归测试和部分构建脚本时仍会用到 Node。
-  - **桌面打包目标聚焦 Win / Linux**：`electron-builder.yml` 目前配好了 Windows 与 Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠 DirectML / CPU 跑）。
+- ✅ **这波 `v0.3.1-beta.2` 新添的硬补丁**：
+  - **原理图块级本地沙盒 & 连通性/审美加固**：新增 [`schBlockSandbox.ts`](./packages/agent-daemon/src/tools/schBlockSandbox.ts)、[`schBlocks.ts`](./packages/agent-assets/extensions/eda-tools/schBlocks.ts) 与 [`schScriptAgent.ts`](./packages/agent-assets/extensions/eda-tools/schScriptAgent.ts)，先在纯内存虚拟桥中迭代校验、渲染带坐标轴与红框的高 DPI 预览图，通过后再 1:1 原子落盘并按需右上扩幅；同步打磨 `edaGeometry.ts`、`edaSchematicWriteService.ts` 与 `edaAuditTidyService.ts`。
+  - **PCB 多层瓶颈分析器 & 逐连接过孔规格**：新增 [`bottleneckAnalyzer.ts`](./packages/agent-daemon/src/pcb/bottleneckAnalyzer.ts) 多层最宽路径瓶颈与遮挡分析，并在 [`eda-core-cli.rs`](./packages/eda-core/src/bin/eda-core-cli.rs) / [`router3d.rs`](./packages/eda-core/src/router3d.rs) 打通 `via_hole_nm` / `via_diameter_nm` 逐连接过孔尺寸透传；同步加固 Block-First、双面贴片人体工学、PCB 审查与 CAM 渲染管线。
+  - **控制台模型能力与回调可靠性**：新增 [`modelsConfig.ts`](./packages/pinion-ui/lib/pi/modelsConfig.ts) 保护内置 Provider / Coding Plan 思考深度元数据，升级 [`ModelPicker.tsx`](./packages/pinion-ui/components/ModelPicker.tsx) 思考等级悬停滑块，并在 [`subsessionCallback.ts`](./packages/pinion-ui/lib/eda/subsessionCallback.ts) 引入实时 `processState` 防止子会话仍在 `working` 时误触发完成回调。
+  - **第三方声明全面扩编**：[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) 补齐上游项目、运行时、依赖包、RAG 模型、原厂应用笔记、学术算法与 AI 协作者致谢。
+- ✅ **`v0.3.1-beta.1` 延续下来的硬补丁**：
+  - **原理图「无墙无限草稿桌」+ 物理短路秒拦截**：`eda_sch_tidy(operations=["reflow_modules"])` 自动按连通子块扩幅居中；`Pin-exit` 门禁防止密集引脚交叉短路，手动撞线 `0ms` 告警，统一 [`schNetClassifier.ts`](./packages/agent-daemon/src/tools/schNetClassifier.ts)。
+  - **PCB 2~8 层自动叠层 + 双面贴片 + 板边接口不“害羞缩头”**：支持 `single_top` / `double_sided` 约束、八向颈缩逃逸术与 [`pitfall-pcb-edge-connector-flush-orientation`](./packages/agent-assets/lessons/pitfall-pcb-edge-connector-flush-orientation.md)。
+- 🚧 **猫猫老实交底的现状边界**：
+  - **暂撤安装包与预置 SCH/PCB ONNX 权重**：`v0.3.1-beta.2` 仅推送源码与 Tag，仓库暂不含预编译桌面安装包与 `packages/agent-assets/models/` 下的 7 个 ONNX 权重及 `pcb-gnn/` 模板（[`manifest.json`](./packages/agent-assets/models/manifest.json) 暂置空数组），**全新底座模型将在 `v0.3.2-beta.1` 回归**。无权重期间，所有确定性排布合法化器、原理图沙盒与纯 Rust `ROUTE3D` 仍照常工作并平滑降级。
+  - **源码开发期仍需准备 Bun `>= 1.4` 与 Node 22**：桌面打包目标聚焦 Win / Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠内置 DirectML / CPU 跑离线 RAG 模型）。
   - **绝不越界装大师**：Rust MNA 明确是**线性小信号/瞬态**（不管压摆率削顶与磁芯饱和），沙盒色块图**绝不冒充嘉立创官方 DRC**，最终签收一律实跑官方 `detailed_drc` 和 `0` 飞线！
 
 ---
@@ -92,7 +90,7 @@
 ### 🦀 2. 7 个本地 ONNX 神经模型 × 40,281 行纯安全 Rust
 **AI 负责出点子与挑刺，纯 Rust 死死捏住最终物理否决权。**
 
-- **6 大模型家族 · 7 个本地 ONNX**（默认内置免 Python `onnxruntime-node`：Windows DirectML GPU → CPU 自动级联；可选 Python 解锁 CUDA）：
+- **6 大模型家族 · 7 个本地 ONNX 槽位**（`v0.3.1-beta.2` 源码暂不随仓附带权重，待 `v0.3.2-beta.1` 新底座上线；运行时内置免 Python `onnxruntime-node`：Windows DirectML GPU → CPU 自动级联，可选 Python 解锁 CUDA，缺失权重自动平滑降级到确定性规则引擎）：
   - **`Sense`**（`subcircuit_gnn.onnx` + `1,680` 条实板模板，**纯 Rust 零依赖推理**）：电路角色识别与退耦归属提示；
   - **`Draft` / `Draft-Judge`**：原理图排布先验 + 实时抓导线穿件、电源倒立、撞字；
   - **`Macro`**（`BoardFlow-HG`）：异构图全板引导 + 顺着人工锁件补全其余位置；
@@ -119,7 +117,7 @@
 flowchart TD
     User["🧑‍🔧 你（甲方拍板大王）"] <--> Desktop["🖥️ Electron 43 桌面壳 & 控制台 (:49630)<br/>Next.js 16 + Bun · 数据隔离 · 丝滑长会话 & 语义 Git"]
     Desktop <--> Pi["🐾 7 只打工猫 (Pi Coding Agent)<br/>SCH 4 只画原理图 + PCB 3 只搭积木"]
-    Pi <--> Assets["🎒 猫猫百宝箱 (agent-assets)<br/>7 份工牌 · 65 份踩坑小本本 · 7 个 ONNX · 蒸馏双包"]
+    Pi <--> Assets["🎒 猫猫百宝箱 (agent-assets)<br/>7 份工牌 · 65 份踩坑小本本 · 模型清单(v0.3.2待上) · 蒸馏双包"]
     Assets <--> Daemon["⚙️ 幕后苦力 Daemon (:49620)<br/>Bun 1.4+ (bun:sqlite) · 调度 · 沙盒 · RAG · 语义 Git"]
 
     subgraph Engines["苦力的四大法宝"]
@@ -147,7 +145,7 @@ eda-pi-agent-monorepo/
 │   ├── protocol/          # 📜 交通法规：跨进程暗号 & plan/circuit/PCB 的 Zod 死契约（含 assembly_sides）
 │   ├── eda-core/          # 🦀 铁面黑猫 Rust（40,281 行零依赖）：3D 颈缩布线、等长、碰撞、MNA 和 Sense 识图
 │   ├── agent-daemon/      # ⚙️ 幕后大管家 (:49620)：SCH/PCB 引擎、铜皮直承、bun:sqlite 兼容、库 5 沙盒、语义 Git
-│   ├── agent-assets/      # 🎒 猫猫军火库：7 只猫的工牌提示词、65 份血泪避坑卡、7 个 ONNX 权重、蒸馏双包
+│   ├── agent-assets/      # 🎒 猫猫军火库：7 只猫的工牌提示词、65 份血泪避坑卡、模型清单（权重待 v0.3.2-beta.1）、蒸馏双包
 │   ├── pinion-ui/         # 🖥️ 老板监视器 (:49630)：基于 Pinion (MIT) 魔改，带稳定块渲染/大图按需加载/语义 Git
 │   └── desktop/           # 🪟 Electron 43 桌面壳：托管双服务 + 系统托盘 + Win NSIS / Linux DEB·AppImage 安装包打包
 ├── scripts/               # 🚀 后勤搬砖队：全仓版本检查、离线裁剪 (prune-runtime)、RAG 拉取、桌面打包 (pack-release)
@@ -170,10 +168,8 @@ eda-pi-agent-monorepo/
   - **可选 · Rust 工具链**（不改 `packages/eda-core` 源码的话可以不装）
   - **可选 · Python + `onnxruntime-gpu`**（默认内置 `onnxruntime-node` 已自带 DirectML GPU / CPU 推理，免装 Python；只有执意要用 NVIDIA CUDA 时才需要它）
 
-### 方式 A：直接下载桌面安装包（最省事首选 · 双击就用）
-1. 前往 [**GitHub Releases**](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.1-beta.1) 下载 `JLC-EDA-Pi-Agents-0.3.1-beta.1-win-x64-setup.exe`（可按同页 `SHA256SUMS.txt` 校验文件完整性）；
-2. 确认电脑里已安装 **嘉立创 EDA 专业版（EasyEDA Pro `>= 4.1.128`）**；
-3. 双击 `.exe` 一路下一步装好，点桌面快捷方式直接开机——内含便携 Bun、免 Python DirectML GPU 加速引擎、7 个排版 ONNX 模型、离线 INT8 RAG 双模型、蒸馏知识库与纯 Rust 内核，覆盖升级也不丢你的配置和记忆库！
+### 方式 A：预编译桌面安装包（暂撤，待 `v0.3.2-beta.1` 恢复）
+> `v0.3.1-beta.2` 暂不提供 GitHub Releases 预编译 `.exe` 安装包与预置 SCH/PCB ONNX 权重，全新底座模型就绪后将在 **`v0.3.2-beta.1`** 恢复提供。现阶段请先使用下方方式 B 或方式 C 从源码启动（无权重时确定性布局合法化、SCH 本地沙盒与纯 Rust `ROUTE3D` 均正常运行）。
 
 ### 方式 B：从源码自己打桌面安装包（或纯浏览器运行目录）
 ```bash
@@ -275,6 +271,8 @@ bun run release
 - [x] **`0.2.0-beta.2` 目标 · 控制台长会话丝滑改造**：首屏 50 条窗口、Markdown 稳定块 `React.memo` 缓存、大图按需二进制加载、增量事务持久化
 - [x] **`0.3.0-beta.1` · Bun 单运行时统一 & 免 Python ORT & Electron 桌面安装包链**：`bun:sqlite` 兼容层 + 内置 `onnxruntime-node`（DirectML GPU 加速）+ 离线依赖瘦身 + 预置 INT8 RAG 模型 + Win NSIS / Linux DEB 桌面安装包（发版零 Node / 零 Python 依赖）
 - [x] **`0.3.1-beta.1` · SCH 防翻车加固 + PCB 多层/双面/外露接口 & 颈缩出线**：统一网络分类 + `Pin-exit`/0ms 短路门禁 + `reflow_modules` 自动扩幅 + 2~8 层自动叠层与 `single_top`/`double_sided` 双面贴片 + 外露接口贴齐/悬出 + Rust 八向颈缩逃逸 + 设置页订阅用量修复
+- [x] **`0.3.1-beta.2` · SCH 块级沙盒 + PCB 瓶颈分析 & 逐连接过孔 + 模型元数据修复**：`schBlockSandbox` 本地沙盒原子落盘、`bottleneckAnalyzer` 最宽路径诊断、`via_hole_nm`/`via_diameter_nm` 透传、`ModelPicker`/`modelsConfig` 修复、`subsessionCallback` 防误报、完整 `THIRD_PARTY_NOTICES.md`；暂撤安装包与预置权重
+- [ ] **`0.3.2-beta.1` · 全新底座模型回归 & 桌面安装包恢复**：随新训练底座上线并恢复预置权重与安装包分发
 
 ---
 
