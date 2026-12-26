@@ -732,6 +732,30 @@ export function buildOffloadedJsonSummary(
   if (typeof parsed.warning === "string" && parsed.warning) base.warning = parsed.warning;
   if (typeof parsed.tip === "string" && parsed.tip) base.tip = truncateStr(parsed.tip, 220);
 
+  // Truncate detail rows only. The generic object preview drops nets after key 12.
+  if ((toolName === "eda_pcb_patch" && (parsed.action === "ratlines" || parsed.action === "detailed_drc")) ||
+      (toolName === "eda_pcb_tool_run" && parsed.tool_id === "cli.drc_ratlines_read")) {
+    const drc = asObj(parsed.drcSummary);
+    return {
+      ...base,
+      action: parsed.action,
+      tool_id: parsed.tool_id,
+      complete: parsed.complete,
+      unroutedCount: parsed.unroutedCount,
+      byNet: parsed.byNet,
+      zeroLengthCount: parsed.zeroLengthCount,
+      zeroLengthByNet: parsed.zeroLengthByNet,
+      ...(typeof parsed.unroutedCount === "number" ? { truncated: parsed.unroutedCount > 0 } : {}),
+      ...(drc ? { drcSummary: { ...drc, groups: undefined } } : {}),
+      ...(parsed.action === "detailed_drc" ? {
+        api: parsed.api, state: parsed.state, passed: parsed.passed, failedItems: parsed.failedItems,
+        totalCount: parsed.totalCount, errorCount: parsed.errorCount, warningCount: parsed.warningCount,
+        byType: parsed.byType, nonEmptyGroupCount: parsed.nonEmptyGroupCount,
+        violationsTruncated: Number(parsed.totalCount) > 0,
+      } : {}),
+    };
+  }
+
   switch (toolName) {
     case "eda_sch_tidy": {
       return {

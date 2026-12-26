@@ -19,8 +19,8 @@ net_patterns: []
 > 适用场景：脚本子会话在嘉立创 EDA 专业版摆件、连线、加外框及审计局部重布时查阅。
 
 ## 1. 微子块施工流（`Draft` 骨架 + `Draft-Judge` 实时护航）
-- 先 `read` 目标模块的 `circuit.yaml` 与 `design.md`，再调一次 `eda_sch_place(preview_only=true, components=[...], draft_nets=[...])` 看清安全区、真实符号引脚与内置 **`Draft + Draft-Judge` 预审施工蓝图 `draft_plan`**（含 `micro_blocks`、G5 正立极性朝向、走廊坐标/`align_hint` 与 `wiring_guide`，且服务端已按页缓存）。
-- 按 `draft_plan.micro_blocks` 逐块边摆边连（`eda_sch_place` → `eda_sch_connect`）：省略 `x/y/rotation` 可直接继承本页缓存的已校验坐标与朝向，也可手写 `x/y` 或 `align` 微调；每次 `eda_sch_connect` 末尾都会自动跑毫秒级 `Draft-Judge` 实时微裁判，若返回 `draft_judge.alerts`（如 2 脚件倒立、导线穿件、撞字），当场合并进一次 `eda_sch_edit` 修净后再开下一块。
+- 脚本新任务先调 `eda_sch_place(preview_only=true, direct_nets=[...])` 自动读取绑定蓝图。仅列出明确要求物理直连的内部网。恢复会话先用 `block_action="status"` 核对进度。
+- 只处理回执中的 block。place 时用 `eda_sch_place(block_action="place", block_id=当前编号)`，connect 时按 wiring 局部连线，deferred_nets 由后续块处理。工具在推进前核对已施工块的网表和线段连通性。review 时按 electrical_issues 和实际回执局部修复，再用 `block_action="reviewed"` 加当前编号复验。回读失败时只重试验收。verify 时做整页验收。没有 block 时先查已放器件，再按功能逐批补画。
 - 局部修改批量合并进一次 `eda_sch_edit`，不要每改 1 条线就跑 `eda_netlist_query` 或 `eda_sch_audit`；查图元 ID 用一次 `eda_schematic_summary(include_coords=true, include_wires=true)`。
 - 新建/空白页默认已设为 **A3（`1655×1170`）且关闭明细表**。**施工期采用「无墙无限草稿桌」**：允许先在图框右/上方宽敞空地舒展画好每个独立功能子块，绝不为硬塞进当前窄框挤压器件；全部连线完工后直接调用一次 `eda_sch_tidy(operations=["reflow_modules"])` 即可按物理连通子块自动扩图幅（A3→A2→A1）并整块平移居中排齐（网表 100% 不变）。
 
@@ -37,7 +37,7 @@ net_patterns: []
    - 已绑定立创 LCSC 库器件落位时**省略 `value` 覆写**（服务端也会自动保留库自带的规范短值如 `100nF`/`5.1kΩ`），切勿强行写入 `"100nF 50V X7R"` 这类超长规格串，避免叠字与 `ATTRMATCHCODE` 警告。
 
 ## 3. 干净连线语义（跨区用网络端口，不用网络标号）
-- 电源/地一律放 `flags`（全局跨页互通，同侧同网多脚合并进 `pins: [...]`）；删改旗标直接按返回里的 `created_flags`（含坐标和来源引脚）定位 ID。
+- 电源/地一律放 `flags`（全局跨页互通，按器件分组，同侧相邻同网脚可合并进 `pins: [...]`，紧邻且对齐的滤波电容排可共享电源轨）；删改旗标直接按返回里的 `created_flags`（含坐标和来源引脚）定位 ID。
 - **跨子块及跨页普通信号一律用方向准确的 `ports`（网络端口 `IN`/`OUT`/`BI`），不要用 `NET` 网络标号**；特别是**大 MCU（≥16 脚）与独立外设子块（TF 卡、OLED、按键阵列等）即使在同页也应遵循 `wiring_guide.net_ports` 用 `ports` 解耦**（ESD 紧跟其保护的连接器/按键组成独立子块），严禁拉满屏跨越多个子块的绿色蜘蛛网；空脚传 `no_connect` 打叉。
 - 同页近距信号优先物理导线直连，已直连的局部内部节点（串阻两端、分压中点、栅极驱动等）保留自动网名更干净，不要插悬空 `NET` 标签天线。
 - 日常留空 `style`/`rotation`/`stub`/`bend_y`，同页连线**直接传器件引脚 `from: "U1.46", to: "C6.1"`** 由 `eda_sch_connect` 内置 0.1 inch 网格引擎自动顺向引出、避障、T 接与夹缝逃逸，避免手拆偏栅格 `"x,y"` 坐标段（手绘坐标总线修改后注意截齐到最外侧接入点，别留悬空线尾）。

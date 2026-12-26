@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerSchScript } from "./schScriptAgent";
 import { Type } from "typebox";
 import {
   compactJson,
@@ -434,6 +435,14 @@ function resolveLiveSessionId(ctx?: { sessionManager?: unknown }): string | unde
 }
 
 export default function edaToolsExtension(pi: ExtensionAPI) {
+  const script = AGENT_ROLE === "script"
+    ? registerSchScript(pi, postJson, BOUND_TARGET_PAGE, BOUND_TARGET_PAGE_UUID, process.env.EDA_TASK_ID?.trim() ?? "")
+    : undefined;
+  const schematicWrite = (page: string | undefined, cwd: string, signal?: AbortSignal, changesDrawing = true) =>
+    (url: string, data: Record<string, unknown>, timeout: number) =>
+      script && changesDrawing
+        ? script.mutate(url, data, timeout, { page, cwd, signal })
+        : postJson(url, data, timeout, signal);
   const interactiveState = createInteractiveSlimState();
   const schState = createSchSlimState();
   let baselineEpoch = 0;
@@ -508,6 +517,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       }
     }
 
+    // Keep the per-block continuation visible even on a large wiring receipt.
+    if (script && event.toolName === "eda_sch_connect" && (event.details as { block?: unknown })?.block) return;
     // Guard against double-offloading when any block already carries an `_offloaded` receipt
     if (blocks.some((b) => b?.type === "text" && typeof b.text === "string" && isAlreadyOffloadedJsonText(b.text))) {
       return;
@@ -1185,6 +1196,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               "单模板快捷调用名称（13 模板之一：i2c_pullup / lc_filter / rc_filter / ldo_feedback / buck_power_stage / crystal_osc / esd_stub / logic_levels / led_series / sar_adc_bucket / thermal_budget / inrush_slew / pmos_revpol）",
           }),
         ),
+        neighbor_block_ids: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "可选：已通过 pinned_world_pos_mm 定位的邻块 ID 列表，预览布线会自动避开邻块碰撞体，降低 Stage-2 全板校验降级率",
+          }),
+        ),
         params: Type.Optional(
           Type.Record(Type.String(), Type.Any(), {
             description:
@@ -1481,7 +1497,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const bound = resolveBoundPage(params.target_page, true, ctx.cwd);
         if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
-        const result = (await postJson(
+        const write = schematicWrite(bound.page, ctx.cwd, signal, !params.dry_run);
+        const result = (await write(
           "/api/eda/sch/tidy",
           {
             ...params,
@@ -1490,7 +1507,6 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             cwd: ctx.cwd,
           },
           120000,
-          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -1521,8 +1537,27 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_place",
       label: "原理图几何预查与对齐放器件",
       description:
-        "支持两种模式：(1) preview_only=true（先跑一次，强烈推荐附带 draft_nets 激活 Draft+Draft-Judge 联合蓝图编译）：不改画布，返回安全区 canvas、待摆器件真实尺寸与引脚分布，以及经 Draft 拓扑规划 + 虚拟 Draft-Judge 沙盒选优的页级施工蓝图 `draft_plan`（含参考分块 `micro_blocks`、G5 极性校验朝向、大走廊坐标/align_hint 与 `wiring_guide`），并自动缓存在本页；(2) 摆放器件（不限制单批颗数与连线节拍，批量摆放后请结合 Draft-Judge 与渲染图复核版面是否舒展美观）：落件时**省略 `x/y/rotation` 即可自动继承本页缓存的 `Draft+Draft-Judge` 已校验坐标与极性朝向**，也可显式传 `x/y` 或 `align:{my_pin,to,gap:50~80}` 局部微调（竖直件挂水平干线上下、水平件挂竖直干线两侧时服务端自动垂直退让 20 留短绿线；若 IC 同侧既挂 NetPort 又接水平阻容，gap 须 >= 140）。写前自动拦截物理重叠/标题栏侵入并校验 2 脚件电源/地极性，摆完返回精确引脚坐标、layout_warnings 及 canvas_occupancy。",
+        "新任务先 preview_only=true，自动读取锁定 circuit.yaml 并规划左下起步往右上生长的独立功能块（跨块默认 NetPort，direct_nets 仅列同块短线网）。每块优先用 block_action=sandbox 在内存沙盒跑真实 A* 走线并看局部图（可传 components 微调坐标/角度或 wire_paths 调折线，毫秒重渲零画布污染），满意直接 block_action=commit 一次落盘到预计槽位并自动验收推进！也兼容旧式 block_action=place + eda_sch_connect。notes、region_box 可独立调用。",
       parameters: Type.Object({
+        block_action: Type.Optional(stringEnum(["status", "sandbox", "commit", "place", "reviewed"] as const,
+          "status 查断点；sandbox 纯内存跑当前块真实走线+旗标+端口并出局部预览 PNG（零写入，可带 components 微调坐标/旋转）；commit 把验收好的当前块一次性 1:1 落盘并核验网表；place 仅落当前块器件（旧路径）；reviewed 修复后刷新网表复验。")),
+        block_id: Type.Optional(Type.Integer({ minimum: 1, description: "sandbox/commit/place/reviewed 必填，使用最新回执的 block_id" })),
+        wire_paths: Type.Optional(
+          Type.Array(
+            Type.Object({
+              net: Type.String({ description: "要手工指定折线的局部网络名" }),
+              points: Type.Array(Type.Array(Type.Number(), { minItems: 2, maxItems: 2 }), {
+                minItems: 2,
+                description: "正交折点序列 [[x1,y1],[x2,y2],...]",
+              }),
+            }),
+            { description: "可选（sandbox/commit 专用）：手工指定某条局部线的折点路径以取代自动 A* 绕线" },
+          ),
+        ),
+        force: Type.Optional(Type.Boolean({ description: "可选（commit 专用）：默认 false，仅确认豁免非致命告警时传 true" })),
+        block_title: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块简洁中文标题，落盘时自动绘于蓝色虚线框左上角，如 '电源输入与滤波'、'时基产生'、'复位与校时按键消抖'" })),
+        block_description: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块一行简明中文功能说明，落盘时自动绘于标题下方，如 'Type-C 5V 输入 | TVS 保护 | 磁珠滤波 | CC1/CC2 独立 5.1k 下拉'" })),
+        direct_nets: Type.Optional(Type.Array(Type.String(), { description: "预览时传入同块内部必须物理直连的短线网名（跨逻辑块信号一律用 NetPort 端口互联，勿塞进 direct_nets）" })),
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
         ),
@@ -1616,32 +1651,55 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         const reqSessionId = resolveLiveSessionId(ctx);
         const bound = resolveBoundPage(params.target_page, params.preview_only !== true, ctx.cwd);
         if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
-        const result = (await postJson(
-          "/api/eda/sch/place",
-          {
-            role: AGENT_ROLE,
-            target_page: bound.page,
-            preview_only: params.preview_only,
-            ...(params.use_draft_prior !== undefined ? { use_draft_prior: params.use_draft_prior } : {}),
-            ...(Array.isArray(params.draft_nets) ? { draft_nets: params.draft_nets } : {}),
-            components: params.components,
-            region_box: params.region_box,
-            notes: params.notes,
-          },
-          180000,
-          signal,
-        )) as { ok?: boolean; [k: string]: unknown };
-        if (!result || result.ok === false) {
-          return asTextResult(result, true);
+        const result = await script!.place(params, { cwd: ctx.cwd, signal, page: bound.page });
+        const previewImg =
+          result && typeof result.preview_png_base64 === "string" && result.preview_png_base64.length > 0
+            ? result.preview_png_base64
+            : undefined;
+        const cleanResult = previewImg
+          ? (() => {
+              const { preview_png_base64: _drop, ...rest } = result;
+              return rest;
+            })()
+          : result;
+        if (!cleanResult || cleanResult.ok === false) {
+          if (previewImg) {
+            return {
+              content: [
+                { type: "text" as const, text: compactJson(cleanResult) },
+                { type: "image" as const, data: previewImg, mimeType: "image/png" },
+              ],
+              details: cleanResult,
+              isError: true,
+            };
+          }
+          return asTextResult(cleanResult, true);
+        }
+        if (previewImg) {
+          return {
+            content: [
+              { type: "text" as const, text: compactJson(cleanResult) },
+              { type: "image" as const, data: previewImg, mimeType: "image/png" },
+            ],
+            details: cleanResult,
+          };
         }
         const targetState = selectSchState(reqEpoch, reqSessionId, ctx);
-        const slim = slimSchPlaceResult(result, targetState, {
+        const slim = slimSchPlaceResult(cleanResult, targetState, {
           cwd: ctx.cwd,
           sessionId: reqSessionId,
         });
+        if (cleanResult.block && cleanResult.preview_only) {
+          // Full geometry remains in details and the historical YAML, not in the next model request.
+          const { ok, page, canvas, symbols_total, preview_only } = slim;
+          return {
+            content: [{ type: "text" as const, text: compactJson({ ok, page, canvas, symbols_total, preview_only, block: cleanResult.block }) }],
+            details: cleanResult,
+          };
+        }
         return {
           content: [{ type: "text" as const, text: compactJson(slim) }],
-          details: result,
+          details: cleanResult,
         };
       },
     });
@@ -1655,7 +1713,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_sch_connect",
       label: "原理图避障连线与汇流旗标",
       description:
-        "声明式批量连线与挂旗标（支持 script 施工与 audit 挪件后重布；连线末尾自动执行毫秒级 `Draft-Judge` 实时微裁判）。规范：(1) 同子块功率/滤波链（如电感→滤波电容排→测试点）可将水平输出脚与竖直电容排一起传进 `flags.pins` 自动汇成一根共享横干线 + 1 个电源符，或物理直连后在末端补挂 1 个旗标（已连线引脚可直接挂旗标）；(2) 电源/地用 flags 挂标准 Power/GND 符号，方向自然顺线对齐即可（不强求竖直朝上/朝下；多子单元如双运放支持 `U8.1:4` 精准寻址，传 `U8.8` 自动为各子单元就近挂符）；(3) 同页近距信号优先物理导线直连，跨子块/跨页普通信号一律用方向准确的 ports（IN/OUT/BI），避免手拆产生无终端的悬空纯坐标残线；日常留空 style/rotation/stub/bend_y。",
+        "批量连线与挂旗标。物理直连用 nets 或 wires，多脚网可自动生成共享干线和 T 接。flags 和 ports 按器件分组，同器件同侧相邻脚可共用引出，紧邻的滤波电容排可共用电源轨。无安全通道时检查 errors，移开障碍后只补未接项。分块施工以 block.phase 为准，创建成功和 Draft-Judge 评分均不能代替电气验收。",
       parameters: Type.Object({
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则操作当前页" }),
@@ -1668,17 +1726,31 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               net: Type.Optional(
                 Type.String({
                   description:
-                    "可选普通信号导线注释网名。跨子块/跨页普通信号请一律用 ports（网络端口）而非网络标号飞线；严禁用于电源/地网络（电源/地请用 flags 挂标准电源/地符号）",
+                    "可选普通信号导线注释网名。跨页普通信号用 ports，内部物理直连可省略 net；严禁用于电源/地网络（电源/地请用 flags 挂标准电源/地符号）",
                 }),
               ),
               style: Type.Optional(
                 Type.Union([Type.Literal("L_HV"), Type.Literal("L_VH"), Type.Literal("direct")], {
                   description:
-                    "日常强烈建议留空让 A* 自动顺向引出与避障；direct 仅限纯坐标走廊段（'x1,y1'->'x2,y2'）或正面对向引脚直线直连，严禁用于裸引脚尖端 90° 贴身折弯（服务端会自动降级回顺向路由）",
+                    "日常建议留空让 A* 自动顺向引出与避障；纯坐标正交走廊段（'x1,y1'->'x2,y2'）与同朝向并联电容排水平/竖直直连（如 C28.1->C29.1）会忠实直画不绕偏",
                 }),
               ),
             }),
-            { description: "引脚间正交连线清单（自动避让器件本体与其他引脚）" },
+            { description: "引脚间正交连线清单（自动避让器件本体与其他引脚；3+ 脚信号网更推荐用 nets）" },
+          ),
+        ),
+        nets: Type.Optional(
+          Type.Array(
+            Type.Object({
+              net: Type.Optional(
+                Type.String({ description: "可选普通信号网名（如 'CC1'）；局部无名短网可省略" }),
+              ),
+              pins: Type.Array(Type.String(), {
+                minItems: 2,
+                description: "同一张信号网的 2 个及以上引脚（如 ['J1.A5','R1.1','D2.1']），引擎自动生成最短共享干线与 T 接",
+              }),
+            }),
+            { description: "声明式多引脚信号网清单（免手算裸坐标碎片，一次自动出干线+T 接；电源/地请用 flags.pins）" },
           ),
         ),
         flags: Type.Optional(
@@ -1688,7 +1760,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               pins: Type.Optional(
                 Type.Array(Type.String(), {
                   description:
-                    "多个同网引脚共享同一条汇流干线与唯一一个电源/地符号（支持同侧引脚如 ['C7.2','C8.2','C9.2']，也支持水平输出脚+右侧竖直滤波电容排如 ['L2.2','C9.1','C10.1','C11.1','TP4.1'] 自动穿成一根连续横干线）",
+                    "同器件相邻电源或地脚。紧邻且对齐的滤波电容排也可共享电源轨。远距离器件分别挂符。",
                 }),
               ),
               net: Type.String({ description: "电源或地网络名，如 'GND'、'VCC_5V'、'VDD_3V3'" }),
@@ -1734,7 +1806,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             Type.Object({
               pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.3'" })),
               pins: Type.Optional(
-                Type.Array(Type.String(), { description: "多个同网引脚汇流后共享唯一一个端口" }),
+                Type.Array(Type.String(), { description: "同一器件的同网引脚，按侧就近引出，通道受阻时分开挂端口" }),
               ),
               net: Type.String({ description: "端口网络名，如 'EN_3V3'" }),
               dir: Type.Optional(
@@ -1776,12 +1848,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const bound = resolveBoundPage(params.target_page, true, ctx.cwd);
         if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
+        if (script) {
+          const receipt = await script.connect(params, { cwd: ctx.cwd, signal, page: bound.page });
+          return asTextResult(receipt, receipt.ok === false);
+        }
         const result = (await postJson(
           "/api/eda/sch/connect",
           {
             role: AGENT_ROLE,
             target_page: bound.page,
             wires: params.wires,
+            nets: params.nets,
             flags: params.flags,
             ports: params.ports,
             no_connect: params.no_connect,
@@ -1966,7 +2043,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ? { ok: true as const, page: rawTarget }
             : resolveBoundPage(rawTarget, !isSwitchOnly, ctx.cwd);
         if (!bound.ok) return asTextResult({ ok: false, error: bound.error }, true);
-        const result = (await postJson(
+        const write = schematicWrite(bound.page, ctx.cwd, signal, !isSwitchOnly && !isPageCreation && !isUpdatePage);
+        const result = (await write(
           "/api/eda/sch/edit",
           {
             role: AGENT_ROLE,
@@ -1991,7 +2069,6 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...(params.use_draft_judge !== undefined ? { use_draft_judge: params.use_draft_judge } : {}),
           },
           120000,
-          signal,
         )) as {
           ok?: boolean;
           pageName?: string;
@@ -2046,9 +2123,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           { minItems: 1, description: "按顺序执行的写操作列表" },
         ),
       }),
-      async execute(_toolCallId, params, signal) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const bound = resolveBoundPage(undefined, true);
-        const result = (await postJson(
+        const write = schematicWrite(bound.ok ? bound.page : undefined, ctx.cwd, signal);
+        const result = (await write(
           "/api/eda/rpc",
           {
             mode: "mutate",
@@ -2057,7 +2135,6 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             operations: params.operations,
           },
           60000,
-          signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
       },
@@ -2963,10 +3040,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   Type.Literal("dispatch"),
                   Type.Literal("status"),
                   Type.Literal("message"),
+                  Type.Literal("close"),
                 ],
                 {
                   description:
-                    "操作类型：dispatch（派发 pcb_layout / pcb_review 或缺失 brief 时的 project audit）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）",
+                    "操作类型：dispatch（派发 pcb_layout / pcb_review 或缺失 brief 时的 project audit）、status（查子会话进度与回执，默认隐藏已关闭子会话）、message（向直属子会话发返工/跟进指令）、close（归档/关闭废弃或已完成子会话，避免污染列表）",
                 },
               )
             : Type.Union(
@@ -2976,10 +3054,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   Type.Literal("status"),
                   Type.Literal("message"),
                   Type.Literal("lock"),
+                  Type.Literal("close"),
                 ],
                 {
                   description:
-                    "操作类型：dispatch（派发子会话）、handoff_to_pcb（SCH 交棒 PCB：在 PCB 分组下新建独立顶层 PCB 编排主会话，SCH 编排随后退场）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）、lock（SCH 验收锁定选型）",
+                    "操作类型：dispatch（派发子会话）、handoff_to_pcb（SCH 交棒 PCB：在 PCB 分组下新建独立顶层 PCB 编排主会话，SCH 编排随后退场）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）、lock（SCH 验收锁定选型）、close（归档/关闭废弃子会话）",
                 },
               ),
         task_id: Type.Optional(
@@ -3077,10 +3156,19 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             }
           : {}),
         session_id: Type.Optional(
-          Type.String({ description: "message 必填：目标子会话 ID（可从 status 获取）" }),
+          Type.String({ description: "message / close 必填：目标子会话 ID（可从 status 获取）" }),
         ),
         prompt: Type.Optional(
           Type.String({ description: "message 必填：发给子会话的返工/补充指令" }),
+        ),
+        reason: Type.Optional(
+          Type.String({ description: "close 可选：归档关闭原因说明（如「已回退工程并重开新终审」）" }),
+        ),
+        force: Type.Optional(
+          Type.Boolean({ description: "close 可选：目标子会话仍在 working/awaiting 时是否强制中止并关闭，默认 false" }),
+        ),
+        include_closed: Type.Optional(
+          Type.Boolean({ description: "status 可选：是否同时返回已 close 归档的历史子会话，默认 false" }),
         ),
         provider: Type.Optional(
           Type.String({ description: "dispatch / handoff_to_pcb 可选：临时覆盖角色默认 Provider" }),
@@ -3109,6 +3197,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             region_box: params.region_box,
             session_id: params.session_id,
             prompt: params.prompt,
+            reason: params.reason,
+            force: params.force,
+            include_closed: params.include_closed,
             provider: params.provider,
             model: params.model,
           },
@@ -3335,6 +3426,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 ),
               }),
       async execute(_toolCallId, params: Record<string, unknown>, signal, _onUpdate, ctx) {
+        const unfinished = params.finalize !== false && await script?.beforeSubmit({ cwd: ctx.cwd, signal });
+        if (unfinished) return asTextResult(unfinished, true);
         let resolvedTaskId = typeof params.task_id === "string" ? params.task_id.trim() : "";
         if (!resolvedTaskId && AGENT_ROLE !== "audit") {
           const yamlText = typeof params.circuit_yaml === "string" ? params.circuit_yaml : "";
@@ -4309,6 +4402,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                     "贴片面别策略：single_top（仅顶面贴片）或 double_sided（允许双面贴片，自动解锁背面去耦/阻容翻面与底面次要块）",
                 }),
               ),
+              default_via_hole_mm: Type.Optional(
+                Type.Number({
+                  description:
+                    "整板默认过孔钻孔内径 mm（0.10~3.00，如嘉立创 2 层免费标准推荐 0.30、4/6/8 层紧凑推荐 0.20、4+层工艺极限 0.15；未设时默认 0.30）",
+                }),
+              ),
+              default_via_diameter_mm: Type.Optional(
+                Type.Number({
+                  description:
+                    "整板默认过孔外径/焊盘 mm（0.20~4.00，须至少比内径大 0.10 mm；如 0.30/0.60、0.30/0.50、0.20/0.40、0.20/0.35、0.15/0.25；未设时默认 0.60）",
+                }),
+              ),
+              default_via: Type.Optional(
+                Type.Boolean({
+                  description: "仅 action=remove 时传入 true，用于清除整板默认过孔内外径配置并恢复 0.30/0.60 mm 默认值",
+                }),
+              ),
               assembly_clearances: Type.Optional(
                 Type.Union(
                   [
@@ -4370,20 +4480,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   [
                     Type.Array(
                       Type.Object({
-                        net: Type.String({ description: "精确网络名或通配模式（如 VBUS_5V / VBUS* / USB_D*）" }),
-                        width_mm: Type.Number({ description: "目标线宽 mm（如电源 0.4~1.0，普通信号 0.15~0.25）" }),
+                        net: Type.String({ description: "精确网络名或通配模式（如 VBUS_5V / VBUS* / USB_D* / *）" }),
+                        width_mm: Type.Optional(Type.Number({ description: "可选目标线宽 mm（如电源 0.4~1.0，普通信号 0.15~0.25；仅改过孔内外径时可省略）" })),
                         clearance_mm: Type.Optional(Type.Number({ description: "可选安全间距 mm（默认 0.15）" })),
                         impedance_ohm: Type.Optional(Type.Number({ description: "可选单端/差分阻抗目标（Ω，如 50 / 90 / 100）" })),
                         diff_gap_mm: Type.Optional(Type.Number({ description: "可选差分线对内间距 mm" })),
-                        via_diameter_mm: Type.Optional(Type.Number({ description: "可选推荐过孔外径 mm" })),
-                        via_hole_mm: Type.Optional(Type.Number({ description: "可选推荐过孔钻孔 mm" })),
+                        via_hole_mm: Type.Optional(Type.Number({ description: "可选按网络/通配指定过孔钻孔内径 mm（如信号 0.20、大电流电源 0.30~0.40）" })),
+                        via_diameter_mm: Type.Optional(Type.Number({ description: "可选按网络/通配指定过孔外径 mm（须至少比内径大 0.10 mm，如 0.35/0.40/0.60/0.80）" })),
                         source: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("brief"), Type.Literal("human")])),
-                        reason: Type.Optional(Type.String({ description: "可选工程依据（如 2A 载流 / USB 90Ω 差分）" })),
+                        reason: Type.Optional(Type.String({ description: "可选工程依据（如 2A 载流 / USB 90Ω 差分 / JLC 4层 0.20/0.35 过孔）" })),
                       }),
                     ),
                     Type.Array(Type.String({ description: "action=remove 时传入待删除的 net 模式名列表" })),
                   ],
-                  { description: "按网络或通配符配置线宽/间距/阻抗规则（upsert 传对象数组；remove 传字符串数组）" },
+                  { description: "按网络或通配符配置线宽/间距/阻抗/过孔内外径规则（upsert 传对象数组；remove 传字符串数组）" },
                 ),
               ),
             }
@@ -4634,7 +4744,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_set_board_outline",
       label: "绘制或替换 PCB 矩形/圆角/倒角板框（边框层 Layer 11）",
       description:
-        "PCB 编排专用板框绘制工具：在用户明确确认板框尺寸与倒角方式后，直接在嘉立创当前打开的 PCB 边框层（Layer 11）绘制直角矩形 (`rect`)、圆角矩形 (`rounded_rect`) 或 45° 斜角倒角矩形 (`chamfered_rect`)，并自动回读验证几何与器件数。严禁覆盖用户已有或异形板框（检测到现有板框默认拒绝，仅在用户明确要求替换时传 `replace_existing: true`）。",
+        "PCB 编排专用板框绘制工具：在用户明确确认板框尺寸与倒角方式后，直接在嘉立创当前打开的 PCB 边框层（Layer 11）绘制直角矩形 (`rect`)、圆角矩形 (`rounded_rect`) 或 45° 斜角倒角矩形 (`chamfered_rect`)，并自动回读验证几何与器件数。支持几何幂等：若目标板框已存在且尺寸/形态一致（≤0.08 mm），直接返回 ok=true, idempotent=true, commit_state='COMMITTED' 而非报错；仅当现有板框不同且未传 replace_existing=true 时拒绝覆盖。",
       parameters: Type.Object({
         shape: Type.Union(
           [Type.Literal("rect"), Type.Literal("rounded_rect"), Type.Literal("chamfered_rect")],
@@ -4675,9 +4785,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...(params.replace_existing === true ? { replace_existing: true } : {}),
             ...(params.session ? { session: params.session } : {}),
           },
-          30000,
+          60000,
           signal,
-        )) as { ok?: boolean };
+        )) as Record<string, unknown>;
+        describeUnconfirmedWrite(result);
         return asTextResult(result, result?.ok === false);
       },
     });
@@ -5287,6 +5398,18 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
 
   // 8.9 Block-First Level 3 & Library 5 Executable Tool RAG (Converged Orthogonal Tool Surface)
   let pcbTurnParentNotified = false;
+  // Cover scene capture, validation, and a serial canvas invoke of up to 240 s.
+  const pcbWriteTimeoutMs = 330_000;
+  function describeUnconfirmedWrite(result: Record<string, unknown>) {
+    if (result?.code === "CANVAS_BUSY" || result?.commit_state === "NOT_COMMITTED") {
+      return;
+    }
+    if (result?.ok === false && /time[ -]?out|timed out|超时|fetch failed/i.test(String(result.error))) {
+      result.write_unconfirmed = true;
+      result.commit_state = "UNCONFIRMED";
+      result.recovery = "写入可能仍在执行。先查 list_staged、list_undo 或 cli.board_outline_read 核对实板，确认结果前不要盲目重放写入。";
+    }
+  }
   let pcbTurnPendingPassReview = false;
   let pcbTurnLastBlockId = BOUND_MODULE_ID || "";
   let pcbTurnLastStagedId = "";
@@ -5337,22 +5460,31 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_block_build",
       label: "局部异形成块或单块重塑（ModuleBlock）",
       description:
-        "Block-First 局部成块工具：脱离板框在纯局部坐标系 (0,0) 为单个功能模块生成边界清晰的异形大拼块 ModuleBlock（精确子矩形碰撞体 collisionRects[]、真实凹凸边界出线口 ports[]、fillRatio 与多变体，绝不用假外接矩形替代）。自动无感运行 Micro + Micro-Judge + 毫秒级 Rust ROUTE3D 真实线宽沙盒预览布线（识别真实焊盘大小、封装内 NPTH 定位孔与元件腹下走线通道，按每网线宽/间距检查真实铜皮体积碰撞），返回 CAM 级语义色块 PNG。支持库 5 内置成块器、已沉淀脚本、内联沙盒 script 或原地微调 nudges（微调保持原坐标系不漂移）；传 action=\"list\" 查看全部已构建拼块。",
+        "Block-First 局部成块工具：脱离板框在纯局部坐标系 (0,0) 为单个功能模块生成边界清晰的异形大拼块 ModuleBlock（精确子矩形碰撞体 collisionRects[]、真实凹凸边界出线口 ports[]、fillRatio 与多变体，绝不用假外接矩形替代）。自动无感运行 Micro + Micro-Judge + 毫秒级 Rust ROUTE3D 真实线宽沙盒预览布线（识别真实焊盘大小、封装内 NPTH 定位孔与元件腹下走线通道，按每网线宽/间距检查真实铜皮体积碰撞），返回 CAM 级语义色块 PNG。支持 PCB 脚本工具库内置成块器、已沉淀脚本、内联沙盒 script 或原地微调 nudges（微调保持原坐标系不漂移）；传 action=\"list\" 查看全部已构建拼块。",
       parameters: Type.Object({
         action: Type.Optional(
-          Type.Union([Type.Literal("build"), Type.Literal("list")], {
-            description: "build（默认：构建/重塑拼块）或 list（列出已构建拼块）",
+          Type.Union([Type.Literal("build"), Type.Literal("list"), Type.Literal("delete")], {
+            description: "build（默认：构建/重塑拼块）、list（列出已构建拼块）或 delete（删除过期历史块缓存，支持 block_id / block_ids / clear_all）",
           }),
         ),
         block_id: Type.Optional(Type.String({ description: "模块拼块 ID，如 T1-power / T2-mcu / T3-io" })),
+        block_ids: Type.Optional(
+          Type.Array(Type.String(), { description: "action=delete 可选：批量删除的拼块 ID 列表" }),
+        ),
+        clear_all: Type.Optional(
+          Type.Boolean({ description: "action=delete 可选（仅 pcb_floorplan/general）：设为 true 清空当前工程 .eda-agent/pcb-blocks 全部历史缓存块" }),
+        ),
         refs: Type.Optional(
           Type.Array(Type.String(), { description: "块内器件位号列表（省略时自动从 pcb-brief.yaml 按 block_id 查找）" }),
         ),
         strategy: Type.Optional(
-          Type.String({ description: "可选：库 5 成块工具 ID（如 block.ic_star_micro / block.power_loop / block.edge_connector_bank / block.passive_array / block.circular_array）；省略时自动按器件特征选择最优策略" }),
+          Type.String({ description: "可选：PCB 脚本工具库成块工具 ID（如 block.ic_star_micro / block.power_loop / block.edge_connector_bank / block.passive_array / block.circular_array）；省略时自动按器件特征选择最优策略" }),
         ),
         script: Type.Optional(
-          Type.String({ description: "可选：内联沙盒 JS 脚本（通过 blockBuilder.place(...) + return blockBuilder.build() 产出异形拼块）" }),
+          Type.String({
+            description:
+              "可选：内联沙盒 JS 脚本。支持 blockBuilder.place(ref, xMm, yMm, rotationDeg, layer)、blockBuilder.placeByPin(ref, pinNum, pinXMm, pinYMm, { facingDeg?, rotationDeg?, layer? }) 与 blockBuilder.getPinOffset(ref, pinNum, rotationDeg, layer) + return blockBuilder.build()。底层(layer=2)严格采用 EasyEDA Pro 原生 Y 轴镜像 M_y（先 y=-y 再逆时针转 rotationDeg），优先用 placeByPin 免手算镜像坐标。",
+          }),
         ),
         nudges: Type.Optional(
           Type.Array(
@@ -5378,7 +5510,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         allow_bottom_flip: Type.Optional(
           Type.Boolean({
             description:
-              "是否允许 Micro + Rust pcb_legalize 自动将紧凑型去耦电容/上下拉阻容翻至底层（Layer 2）就近贴芯片背面；省略时自动遵循 pcb-constraints.yaml 中的 assembly_sides（double_sided 时自动开启）",
+              "是否允许 Micro + Rust pcb_legalize 自动将块内小阻容翻至底层（Layer 2）叠放；省略时默认单面舒展（仅当整板 double_sided 且主锚点为 ≥16 引脚 IC 时自动允许直连去耦电容翻背），需要强开全块阻容双面混叠时显式传 true",
           }),
         ),
         default_layer: Type.Optional(
@@ -5426,10 +5558,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               ),
             }
           : {}),
+        neighbor_block_ids: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "可选：已通过 pinned_world_pos_mm 定位的邻块 ID 列表，预览布线会自动避开邻块碰撞体，降低 Stage-2 全板校验降级率",
+          }),
+        ),
         params: Type.Optional(
           Type.Record(Type.String(), Type.Any(), {
             description:
-              "传递给成块策略、脚本或预览布线的参数对象（支持 net_widths_mm 如 {\"VBUS*\": 0.5, \"CC*\": 0.18}、net_clearances_mm、preview_route: false、allow_vias: false、micro_tier、judge_mode 等）",
+              "传递给成块策略、脚本或预览布线的参数对象（支持 net_widths_mm 如 {\"VBUS*\": 0.5, \"CC*\": 0.18}、net_clearances_mm、via_hole_mm、via_diameter_mm、net_via_holes_mm、net_via_diameters_mm、preview_route: false、allow_vias: false、micro_tier、judge_mode 等）",
           }),
         ),
         session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
@@ -5456,6 +5593,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           AGENT_ROLE === "pcb_layout" &&
           CURRENT_SESSION_ID &&
           (params.action ?? "build") !== "list" &&
+          params.action !== "delete" &&
           rest?.ok === true
         ) {
           const blockObj =
@@ -5544,7 +5682,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_block_pack",
       label: "宏观异形搭积木拼板（Macro + 非矩形沙箱色块图）",
       description:
-        "Block-First 宏观搭积木沙箱工具：以 Macro ONNX 整板先验（含已钉死块 Lock Inpainting）及 Agent 给定坐标为主权基准，仅做最小位移 OBB 刚体避碰与异形板框/挖槽合法化（严禁擅自替换已精修块的 activeVariantId 或强行拉扁格局）；compact_flow 作为透明对比项与无权重兜底保留。直接返回高清语义色块 PNG 与暂存单号 staged_id。",
+        "Block-First 宏观搭积木沙箱工具：以 Macro ONNX 整板先验（含已钉死块 Lock Inpainting）及 Agent 给定坐标为主权基准，仅做最小位移 OBB 刚体避碰与异形板框/挖槽合法化（块级刚体旋转仅支持 0/90/180/270°；任意径向角度须在块内计算）。存在底面器件时自动渲染左右并排 TOP/BOTTOM 双面高清色块图（去全局电源蜘蛛网、标明精准碰撞编号 C1..CN），顶层返回 diagnostics（碰撞对/越界/正反面利用率/逐块位移 displacement_mm/降级铜皮明细）与暂存单号 staged_id。",
       parameters: Type.Object({
         block_ids: Type.Optional(
           Type.Array(Type.String(), { description: "可选：指定参与拼板的 block_id 列表，省略则拼合全部已构建拼块" }),
@@ -5597,7 +5735,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Record(
             Type.String(),
             Type.Union([Type.Literal(0), Type.Literal(90), Type.Literal(180), Type.Literal(270)]),
-            { description: "可选：指定各拼块的初始刚体旋转角 (0/90/180/270°)" },
+            { description: "可选：指定各拼块的初始刚体旋转角（块级刚体旋转仅支持 0/90/180/270°）" },
+          ),
+        ),
+        pinned_block_ids: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "可选：本次拼板硬钉不动的 block_id 列表（配合 seed_origins_mm / seed_rotations_deg 零位移锁死，无需改写块文件）",
+          }),
+        ),
+        zoom_region_mm: Type.Optional(
+          Type.Object(
+            {
+              minXMm: Type.Number(),
+              minYMm: Type.Number(),
+              maxXMm: Type.Number(),
+              maxYMm: Type.Number(),
+            },
+            { description: "可选：仅将宏观预览 PNG 局部放大裁剪到指定毫米视口，便于核查板边接口与毫米级间隙" },
           ),
         ),
         ...(canApplyPack
@@ -5610,6 +5764,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const isWrite = canApplyPack && params.apply === true;
         const result = (await postJson(
           "/api/eda/pcb/blocks/pack",
           {
@@ -5617,9 +5772,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...params,
             ...(!canApplyPack ? { apply: false } : {}),
           },
-          60000,
+          isWrite ? pcbWriteTimeoutMs : 60000,
           signal,
         )) as Record<string, unknown>;
+        if (isWrite) describeUnconfirmedWrite(result);
         const { preview_png_base64, ...rest } = result ?? {};
         if (typeof preview_png_base64 === "string" && preview_png_base64.length > 0) {
           return {
@@ -5674,15 +5830,21 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         schematic_uuid: Type.Optional(Type.String({ description: "action=import_changes 可选指定原理图 UUID" })),
         force: Type.Optional(Type.Boolean({ description: "action=import_changes 是否强制免弹窗同步，默认 true" })),
         include_groups: Type.Optional(Type.Boolean({ description: "action=detailed_drc 是否按违规分组返回，默认 true" })),
-        max_ratlines: Type.Optional(Type.Number({ description: "action=ratlines 返回最大飞线条数，默认 500" })),
+        filter_net: Type.Optional(Type.String({ description: "action=detailed_drc 可选：按网络名过滤返回的违规明细（不影响全板 totalCount/byType）" })),
+        filter_type: Type.Optional(Type.String({ description: "action=detailed_drc 可选：按违规类型/规则名过滤返回的违规明细" })),
+        limit: Type.Optional(Type.Number({ description: "action=detailed_drc 可选：返回违规明细上限（1~200，默认 40）" })),
+        max_ratlines: Type.Optional(Type.Number({ description: "action=ratlines 仅限制明细样本（0~120，默认 120），unroutedCount 和 byNet 始终统计全板" })),
         mode_3d: Type.Optional(Type.Boolean({ description: "action=screenshot 是否截取 3D 预览，默认 false (2D)" })),
         zoom_region_mm: Type.Optional(
-          Type.Object({
-            minXMm: Type.Number(),
-            minYMm: Type.Number(),
-            maxXMm: Type.Number(),
-            maxYMm: Type.Number(),
-          }),
+          Type.Object(
+            {
+              minXMm: Type.Number(),
+              minYMm: Type.Number(),
+              maxXMm: Type.Number(),
+              maxYMm: Type.Number(),
+            },
+            { description: "action=screenshot 或 review_staged 可选：放大到指定毫米局部区域，核对板边间隙与精细焊盘" },
+          ),
         ),
         export_kind: Type.Optional(
           Type.Union([
@@ -5706,15 +5868,17 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const isWrite = params.action === "apply" || params.action === "undo";
         const result = (await postJson(
           "/api/eda/pcb/patch",
           {
             cwd: ctx.cwd,
             ...params,
           },
-          60000,
+          isWrite ? pcbWriteTimeoutMs : 60000,
           signal,
         )) as Record<string, unknown>;
+        if (isWrite) describeUnconfirmedWrite(result);
         const { preview_png_base64, imageBase64, base64, dataUrl, ...rest } = result ?? {};
         if (AGENT_ROLE === "pcb_review" && CURRENT_SESSION_ID) {
           const stagedId =
@@ -5780,14 +5944,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                     : typeof rest.total_errors === "number"
                       ? rest.total_errors
                       : undefined;
-              const drcFailed = rest.passed === false || (typeof errCount === "number" && errCount > 0);
+              const drcFailed = rest.complete === false || rest.passed !== true || errCount !== 0;
               if (drcFailed) {
                 gateAction = "review_feedback";
                 verdict = "needs_fix";
                 summary =
                   typeof errCount === "number" && errCount > 0
                     ? `实板详细 DRC 检测到 ${errCount} 项错误，请查看详情并安排处理`
-                    : `实板详细 DRC 未通过，请查看详情并安排处理`;
+                    : `实板详细 DRC 未通过或检查不完整，请查看详情并安排处理`;
               } else if (typeof errCount === "number") {
                 verdict = "pass";
                 summary = `实板详细 DRC 核验通过（0 错误）`;
@@ -5877,9 +6041,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
   ) {
     pi.registerTool({
       name: "eda_pcb_tool_search",
-      label: "检索库 5 可执行 PCB 工具与 CLI 脚本索引（L1 渐进）",
+      label: "检索 PCB 脚本工具库索引（L1 渐进）",
       description:
-        "库 5（可执行工具 RAG）L1 轻量检索：按关键字、类别或类型（block / patch / analyze / cli_script）检索内置 Rust/神经求解器、高频 CLI 复合脚本与已沉淀脚本，仅返回极短摘要与使用统计（零上下文污染）。",
+        "PCB 脚本工具库（可执行工具 RAG）L1 轻量检索：按关键字、类别或类型（block / patch / analyze / cli_script）检索内置 Rust/神经求解器、高频 CLI 复合脚本与已沉淀脚本，仅返回极短摘要与使用统计（零上下文污染）。",
       parameters: Type.Object({
         query: Type.Optional(Type.String({ description: "中英文检索词，如 差分等长 / 环形 LED / 铺铜 / 转板 / 叠层 / 规则" })),
         kind: Type.Optional(
@@ -5908,11 +6072,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
 
     pi.registerTool({
       name: "eda_pcb_tool_spec",
-      label: "读取库 5 工具调用契约与参数 Schema（L2）",
+      label: "读取 PCB 脚本工具库调用契约与参数 Schema（L2）",
       description:
-        "库 5 L2 契约按需加载：命中 tool_id 后读取其参数 JSON Schema、返回值约定、前置条件与示例；常规调用默认不返回 L3 源码，传 include_source=true 可查阅脚本源码（推荐先看 cli.open_or_switch_pcb 学习全功能 EasyEDA CLI 脚本写法）。",
+        "PCB 脚本工具库 L2 契约按需加载：命中 tool_id 后读取其参数 JSON Schema、返回值约定、前置条件与示例；常规调用默认不返回 L3 源码，传 include_source=true 可查阅脚本源码（推荐先看 cli.open_or_switch_pcb 学习全功能 EasyEDA CLI 脚本写法）。",
       parameters: Type.Object({
-        tool_id: Type.String({ description: "库 5 工具 ID，如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / block.circular_array" }),
+        tool_id: Type.String({ description: "PCB 脚本工具库工具 ID，如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / via.resize / block.circular_array" }),
         include_source: Type.Optional(Type.Boolean({ description: "是否附带脚本源码（用于学习 CLI 教学范例或调试/改写脚本），默认 false" })),
       }),
       async execute(_toolCallId, params, signal) {
@@ -5934,13 +6098,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     const canApplyTool = AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general";
     const toolRunDesc =
       AGENT_ROLE === "pcb_layout"
-        ? "库 5 L3 局部纯沙盒执行器（仅限 block 局部成块与 analyze 只读诊断，严禁生成整板补丁或写实板）：1) mode='tool'（传 tool_id）：运行库 5 成块器（如 block.circular_array / block.ic_star_micro）或只读诊断（analyze.micro_judge，支持传 block_id）；2) mode='sandbox'（传 script）：在隔离纯 VM 沙盒用只读 pcb/geometry/blockBuilder 产出本绑定模块的 ModuleBlock（自动返回局部色块 PNG）或只读诊断。"
+        ? "PCB 脚本工具库 L3 局部纯沙盒执行器（仅限 block 局部成块与 analyze 只读诊断，严禁生成整板补丁或写实板）：1) mode='tool'（传 tool_id）：运行 PCB 脚本工具库成块器（如 block.circular_array / block.ic_star_micro）或只读诊断（analyze.micro_judge，支持传 block_id）；2) mode='sandbox'（传 script）：在隔离纯 VM 沙盒用只读 pcb/geometry/blockBuilder 产出本绑定模块的 ModuleBlock（自动返回局部色块 PNG）或只读诊断。"
         : AGENT_ROLE === "pcb_review"
-          ? "库 5 L3 终审、实板布线/铺铜/丝印与全量开放 EasyEDA CLI 执行器（支持 tool / cli_doc / cli_script）：1) mode='tool'（传 tool_id）：运行分析工具（analyze.micro_judge / analyze.diagnose_bus）、库 5 内置或已沉淀的全部 CLI JS 微调脚本（cli.open_or_switch_pcb / cli.board_info / cli.*），以及布线/等长/铺铜/丝印工具（route.rust_3d / route.bus_plan / route.tune_* / pour.gnd_plane / silk.auto_designators，传 apply=true 原子落盘）；2) mode='cli_doc'：三步渐进查本机客户端权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放 EasyEDA CLI 实机接口（覆盖切屏、器件/走线/过孔/铺铜/丝印/安装孔/禁布区/规则/原生能力等全部 API，便于快速精准微调与 DRC 收敛；仅守宿主机文件边界与禁止删工程/删板底线）。"
-          : "库 5 L3 与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用库 5 RAG 包装好的高频 CLI JS 脚本（cli.open_or_switch_pcb [切回/建板+CLI教学范例] / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.drc_ratlines_read 及所有已沉淀的快速微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：按 easyeda-cli 守则三步渐进查本机权威 API/格式文档（严禁全库 dump）；3) mode='cli_script'（传 script，无需先保存）：全量开放实机 EasyEDA CLI 接口（绝非只读、不阉割任何 EasyEDA API！覆盖打开/切屏/建板、视口、叠层/规则/安装孔/禁布区，以及通过 JS 脚本对器件/走线/过孔/铺铜/丝印/原生能力的快速微调；运行在 async (eda, args) => { ... return ...; } 中，eda.* 前缀小写如 eda.dmt_EditorControl / eda.pcb_Layer，坐标单位 mil，取值用 getState_*()，仅守宿主机文件边界与禁止删工程/删板底线）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
+          ? "PCB 脚本工具库 L3 终审、实板布线/铺铜/丝印与全量开放 EasyEDA CLI 执行器（支持 tool / cli_doc / cli_script）：1) mode='tool'（传 tool_id）：运行分析工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck）、PCB 脚本工具库内置或已沉淀的全部 CLI JS 微调脚本（cli.open_or_switch_pcb / cli.board_info / cli.components_geometry_read / cli.*），以及布线/过孔改径/等长/铺铜/丝印工具（route.rust_3d / route.bus_plan / route.tune_* / via.resize / pour.gnd_plane / silk.auto_designators，传 apply=true 原子落盘）；2) mode='cli_doc'：三步渐进查本机客户端权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放 EasyEDA CLI 实机接口（覆盖切屏、器件/走线/过孔/铺铜/丝印/安装孔/禁布区/规则/原生能力等全部 API，便于快速精准微调与 DRC 收敛；仅守宿主机文件边界与禁止删工程/删板底线）。"
+          : "PCB 脚本工具库 L3 与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用 PCB 脚本工具库包装好的高频 CLI JS 脚本（cli.open_or_switch_pcb [切回/建板+CLI教学范例] / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀的快速微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：按 easyeda-cli 守则三步渐进查本机权威 API/格式文档（严禁全库 dump）；3) mode='cli_script'（传 script，无需先保存）：全量开放实机 EasyEDA CLI 接口（绝非只读、不阉割任何 EasyEDA API！覆盖打开/切屏/建板、视口、叠层/规则/安装孔/禁布区，以及通过 JS 脚本对器件/走线/过孔/铺铜/丝印/原生能力的快速微调；运行在 async (eda, args) => { ... return ...; } 中，eda.* 前缀小写如 eda.dmt_EditorControl / eda.pcb_Layer，坐标单位 mil，取值用 getState_*()，仅守宿主机文件边界与禁止删工程/删板底线）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
     pi.registerTool({
       name: "eda_pcb_tool_run",
-      label: "统一执行器（库 5 工具 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
+      label: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
       description: toolRunDesc,
       parameters: Type.Object({
         mode: Type.Optional(
@@ -5966,14 +6130,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   ],
                   {
                     description:
-                      "执行模式：tool（执行库 5 分析/补丁/全部 CLI JS 脚本）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本：用于快速精准微调）",
+                      "执行模式：tool（执行 PCB 脚本工具库分析/补丁/全部 CLI JS 脚本）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本：用于快速精准微调）",
                   },
                 )
               : Type.Union([Type.Literal("tool"), Type.Literal("sandbox")], {
                   description: "执行模式：tool（按 tool_id 自动路由）/ sandbox（离线沙盒 JS）",
                 }),
         ),
-        tool_id: Type.Optional(Type.String({ description: "mode=tool 时必传：库 5 工具 ID（如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / analyze.micro_judge）" })),
+        tool_id: Type.Optional(Type.String({ description: "mode=tool 时必传：PCB 脚本工具库工具 ID（如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / via.resize / analyze.micro_judge）" })),
         ...(canSandbox || canCliScript
           ? {
               script: Type.Optional(
@@ -5984,6 +6148,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               ),
             }
           : {}),
+        neighbor_block_ids: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "可选：已通过 pinned_world_pos_mm 定位的邻块 ID 列表，预览布线会自动避开邻块碰撞体，降低 Stage-2 全板校验降级率",
+          }),
+        ),
         params: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "传递给工具或脚本的参数对象（cli_script 里对应 args）" })),
         ...(canCliDoc
           ? {
@@ -6039,6 +6208,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ? params.timeout_ms
             : innerParamTimeout ?? (params.tool_id === "route.rust_3d" ? 45000 : 40000);
         const httpTimeoutMs = Math.max(65000, Math.min(120000, requestedTimeout + 20000));
+        const isWrite = canApplyTool && params.apply === true;
         const result = (await postJson(
           "/api/eda/pcb/tools/run",
           {
@@ -6047,9 +6217,10 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...(defaultBlockId ? { block_id: defaultBlockId } : {}),
             ...(!canApplyTool ? { apply: false } : {}),
           },
-          httpTimeoutMs,
+          isWrite ? pcbWriteTimeoutMs + httpTimeoutMs : httpTimeoutMs,
           signal,
         )) as Record<string, unknown>;
+        if (isWrite) describeUnconfirmedWrite(result);
         const { preview_png_base64, ...rest } = result ?? {};
         if (
           AGENT_ROLE === "pcb_layout" &&
@@ -6110,7 +6281,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               verdict: hasUnresolved ? "needs_fix" : "pass",
               summary: hasUnresolved
                 ? `pcb_review 通过 ${tid} 落盘了部分布线，但仍有 ${unresolved.length} 条网络未布通，请查看详情`
-                : `pcb_review 已通过库 5 工具 ${tid} 校验并原子落盘至实际 PCB`,
+                : `pcb_review 已通过 PCB 脚本工具库工具 ${tid} 校验并原子落盘至实际 PCB`,
             },
             signal,
           );
@@ -6141,13 +6312,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     const canSavePatch = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     pi.registerTool({
       name: "eda_pcb_tool_save",
-      label: "校验并沉淀可复用 PCB 沙盒/CLI 脚本入库 5",
+      label: "校验并沉淀可复用沙盒/CLI 脚本入 PCB 脚本工具库",
       description:
         canSaveCli && canSaveSandbox
-          ? "将跑通的 PCB 沙盒脚本（block / patch / analyze）或全功能实机快速微调 CLI JS 脚本（cli_script）经安全审计与校验后沉淀为库 5 verified 工具，下次 1 步检索复用。"
+          ? "将跑通的 PCB 沙盒脚本（block / patch / analyze）或全功能实机快速微调 CLI JS 脚本（cli_script）经安全审计与校验后沉淀为 PCB 脚本工具库 verified 工具，下次 1 步检索复用。"
           : canSaveCli
-            ? "将跑通的全功能实机快速微调 CLI JS 脚本（cli_script）经安全审计与校验后沉淀为库 5 verified 工具，供后续快速微调 1 步检索复用。"
-            : "将跑通的纯局部沙盒脚本（block / analyze）经安全审计与校验后沉淀为库 5 verified 工具，下次 1 步检索复用。",
+            ? "将跑通的全功能实机快速微调 CLI JS 脚本（cli_script）经安全审计与校验后沉淀为 PCB 脚本工具库 verified 工具，供后续快速微调 1 步检索复用。"
+            : "将跑通的纯局部沙盒脚本（block / analyze）经安全审计与校验后沉淀为 PCB 脚本工具库 verified 工具，下次 1 步检索复用。",
       parameters: Type.Object({
         tool_id: Type.String({ description: "唯一工具 ID（小写字母开头，推荐 script.<name> 或 cli.<name>，禁覆盖内置工具）" }),
         kind:

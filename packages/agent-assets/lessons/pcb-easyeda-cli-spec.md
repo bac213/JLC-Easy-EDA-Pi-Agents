@@ -7,7 +7,7 @@ severity: caution
 trust_level: verified
 pinned: true
 stale: false
-tags: ["PCB","CLI","easyeda-cli","cli_doc","cli_script","API","mil","getState","安装孔","禁布区","叠层","规则","库5","eda_pcb_tool_run"]
+tags: ["PCB","CLI","easyeda-cli","cli_doc","cli_script","API","mil","getState","安装孔","禁布区","叠层","规则","PCB脚本工具库","eda_pcb_tool_run"]
 lcsc_ids: []
 mpn_patterns: []
 catalog_codes: []
@@ -16,23 +16,23 @@ net_patterns: []
 
 # 嘉立创 EasyEDA Pro CLI 接口规范、运行时契约与避坑手册
 
-> 适用角色：`pcb_floorplan` 与 `pcb_review`（均拥有**全量开放 EasyEDA CLI** 查文档 + 即写即跑 `cli_script` + 库 5 RAG JS 脚本读写与快速微调能力）。
+> 适用角色：`pcb_floorplan` 与 `pcb_review`（均拥有**全量开放 EasyEDA CLI** 查文档 + 即写即跑 `cli_script` + PCB 脚本工具库 RAG JS 脚本读写与快速微调能力）。
 
-## 1. 三步决策流：先搜库 5 → 再渐进查文档 → 即写即跑（无需先保存）
+## 1. 三步决策流：先搜 PCB 脚本工具库 → 再渐进查文档 → 即写即跑（无需先保存）
 
-1. **优先 1 步复用库 5 打包脚本**（免手写样板 JS）：
+1. **优先 1 步复用 PCB 脚本工具库打包脚本**（免手写样板 JS）：
    - 先用 `eda_pcb_tool_search`（L1）检索，命中后直接 `eda_pcb_tool_run(mode="tool", tool_id="cli.<name>")`。
    - 内置 8 个开箱即用 CLI 脚本：
      - 自主切屏/建板 + CLI 教学范例：`cli.open_or_switch_pcb`（支持 `eda_pcb_tool_spec(tool_id="cli.open_or_switch_pcb", include_source=true)` 查看标准 CLI 源码写法）
      - 同步网表：`cli.import_changes`（自动反查原理图 UUID、建板/切屏并同步至 PCB）
      - 6 个高频查询：`cli.board_info`（板名/层数/对象计数）、`cli.board_outline_read`（精确板框/安装孔/挖槽，无板框安全返回 `has_outline: false`）、`cli.layers_stackup_read`（启用铜层与叠层列表）、`cli.design_rules_summary`（当前 DRC 规则概况）、`cli.components_summary_read`（器件位号/层/坐标/旋转/锁定与 DNP 统计）、`cli.drc_ratlines_read`（飞线数与在线 DRC 概况）。
-2. **库 5 未命中时，严格按三步渐进查本机权威文档（严禁凭记忆猜签名、严禁空参全库 dump）**：
+2. **PCB 脚本工具库未命中时，严格按三步渐进查本机权威文档（严禁凭记忆猜签名、严禁空参全库 dump）**：
    - 第 1 步关键词检索：`eda_pcb_tool_run(mode="cli_doc", doc_target="api", doc_search="<english_keyword>")`（至少 2 字符；查文件结构时传 `doc_target="format"`）
    - 第 2 步查类方法列表：`eda_pcb_tool_run(mode="cli_doc", doc_class="<ClassName>")`（如 `PCB_Layer`、`PCB_PrimitiveHole`、`PCB_Drc`、`DMT_Board`）
    - 第 3 步查单个方法完整签名：`eda_pcb_tool_run(mode="cli_doc", doc_class="<ClassName>", doc_method="<methodName>")`
 3. **核实签名后直接即写即跑，无需先 `eda_pcb_tool_save`**：
    - 临时或一次性任务：直接调 `eda_pcb_tool_run(mode="cli_script", script="...", params={...}, read_only=true|false)` 立即在实机执行。
-   - 仅当某个多步脚本已验证跑通且后续新板会反复复用时，再事后调 `eda_pcb_tool_save(kind="cli_script", tool_id="cli.<name>", ...)` 沉淀入库 5，下次 1 步搜出复用。
+   - 仅当某个多步脚本已验证跑通且后续新板会反复复用时，再事后调 `eda_pcb_tool_save(kind="cli_script", tool_id="cli.<name>", ...)` 沉淀入 PCB 脚本工具库，下次 1 步搜出复用。
 
 ## 2. `mode="cli_script"` 运行时契约（避免首轮撞报错）
 
@@ -70,7 +70,7 @@ net_patterns: []
 - **全量开放（`pcb_floorplan` 与 `pcb_review` 均可用）**：
   - 全部文档与视口控制：`dmt_SelectControl`、`dmt_EditorControl`（打开/切换/激活文档）、`dmt_Board`、`dmt_Pcb`；
   - 全部板级配置：叠层 (`pcb_Layer`)、DRC 规则 (`pcb_Drc`)、机械安装孔 (`pcb_PrimitiveHole`)、挖槽/禁布区 (`pcb_PrimitiveRegion`)、板框与属性文字；
-  - 全部实板图元快速微调与原生能力：`pcb_PrimitiveComponent`（器件快调）、`pcb_PrimitiveLine / Track / Arc / Via / Pour / Fill / String`（导线/过孔/铺铜/丝印快调）、`pcb_Document.startAutoRouting` 等，均可通过即写即跑 `mode="cli_script"` 或沉淀到库 5 RAG 的 JS 脚本快速执行；
+  - 全部实板图元快速微调与原生能力：`pcb_PrimitiveComponent`（器件快调）、`pcb_PrimitiveLine / Track / Arc / Via / Pour / Fill / String`（导线/过孔/铺铜/丝印快调）、`pcb_Document.startAutoRouting` 等，均可通过即写即跑 `mode="cli_script"` 或沉淀到 PCB 脚本工具库 RAG 的 JS 脚本快速执行；
 - **唯一安全底线（静态 + 运行时双拦截）**：
   - 禁止 JS 沙箱逃逸（`eval`/`Function`/`process`/`require`/`window`/`Proxy`）、禁止 `sys_FileSystem` 写/删本地文件、禁止 `dmt_Project/dmt_Board` 删工程/删板、禁止手调 `begin/commit/rollbackCommandGroup`（由外层自动托管事务）；
   - 工程纪律：绝不通过 CLI 修改人工锁定件（`PrimitiveLock` / `locked_refs`）。

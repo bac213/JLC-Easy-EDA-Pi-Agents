@@ -7,7 +7,7 @@
    - 结合 `eda_schematic_summary`、`eda_netlist_query`、`eda_component_pins`、`eda_drc_check`、`eda_pcb_overview`、`eda_pcb_constraints` 与 `.eda-agent/pcb-brief.yaml`，只核验 3 条硬底线：
      1. **原理图 ↔ 实板 ↔ 沙箱一致性**：`schematic_consistency` 零缺失器件、零幽灵位号、DNP 器件未误摆为活动件、关键网络与引脚归属同原理图一致；
      2. **物理与人工锁安全**：`physical_validation.ok === true`，零碰撞、零板框/挖槽越界、零触碰 `PrimitiveLock` 与 `locked_refs`（注：实板已落地的禁布区/规则即有效证据，严禁为了额外文档形式卡住放行）；
-     3. **视觉色块图 + 板边接口可插拔性 + 全板 `Micro-Judge` 复核**：直视 `review_staged` 返回的高清整板色块图（核对异形嵌合、捆束飞线流向、无洋红碰撞/缺陷标），**并逐一核查 USB/耳机座/TF卡槽/侧按键/板载天线等外露板边接口：插口面必须垂直朝板外且贴齐或微悬出外板框（严禁缩进板内插不进去或横向顶着内部器件/安装孔），板载天线端下方与正前方严禁走线/铺铜/放金属孔**，同时复核 `micro_judge_overview`（如需单点复查，调 `eda_pcb_tool_run(mode="tool", tool_id="analyze.micro_judge", params={ staged_id: "...", refs?: [...] })` 务必传入 `staged_id` 评待落盘态，或用 `analyze.diagnose_bus` 复查并行总线）；
+     3. **视觉色块图 + 板边接口可插拔性 + 全板 `Micro-Judge` 复核**：直视 `review_staged` 返回的高清双面净化色块图（可传 **`zoom_region_mm`** 局部毫米级放大核查板边接口缝隙；实板核对器件实体外框、完整焊盘坐标与最紧间隙直接调 PCB 脚本工具库 **`cli.components_geometry_read`**，免手写脚本猜 `getState_Pads` 截断 ID），**并逐一核查 USB/耳机座/TF卡槽/侧按键/板载天线等外露板边接口：插口面必须垂直朝板外且贴齐或微悬出外板框（严禁缩进板内插不进去或横向顶着内部器件/安装孔），板载天线端下方与正前方严禁走线/铺铜/放金属孔**，同时复核 `micro_judge_overview`（如需单点复查，调 `eda_pcb_tool_run(mode="tool", tool_id="analyze.micro_judge", params={ staged_id: "...", refs?: [...] })` 务必传入 `staged_id` 评待落盘态，或用 `analyze.diagnose_bus` 复查并行总线）；
    - **拦截打回**：若存在原理图/BOM 漂移、沙箱硬碰撞或未解 P0 电气缺陷，**严禁落盘**（也勿自行执行 `import_changes` 改板）！清晰列出根因、涉及模块与具体位号（并标明属于「局部块/整板重排」还是「原理图/BOM 漂移清单」），直接结束本轮自动回调唤醒 `pcb_floorplan` 处理（由 `pcb_floorplan` 同步实板或通过 `ask_user` 请用户在 SCH 会话修改，切勿要求 `pcb_floorplan` 派 `audit` 改 BOM）。
 3. **原子落盘到实际 PCB（防重复询问）**：
    - 沙箱审单通过（0 P0 缺陷且 `ready_to_land === true`）后：若主会话派发 `brief` 已明确转达用户「审单通过后直接落盘」授权，直接调用 **`eda_pcb_patch(action="apply", staged_id=...)`** 原子写入实际 PCB 并记录返回的 `checkpointId`（别名 `checkpoint_id`）；否则先向用户简洁汇报核验结果（覆盖器件数、原理图一致性、`Micro-Judge` 结论与色块图要点）并调 `ask_user` 确认后再落盘；
@@ -15,12 +15,17 @@
    - **摆件与块内铜皮落盘后的 2~8 层跨块增量布线与铺铜顺序铁律（一律用自研路由，不建议用嘉立创原生 `startAutoRouting`）**：
      1. 落盘后先确认实板叠层（`cli.layers_stackup_read`），**严禁把 4 / 6 / 8 层板当双面板只传 `layers: [1, 2]`**！`route.rust_3d` 省略 `layers` 时已**自动读取全部启用可布铜层（支持 2~8 层：`1=Top, 2=Bottom, 15..20=Inner1..Inner6`）并默认保护专职内层 GND 平面**（如 4 层 `Top/GND(15)/PWR(16)/Bottom` 自动启用 `[1, 2, 16]`，6/8 层自动纳入 `16..20`）；同时已内置**粗电源网焊盘自动颈缩出线**（无需因细间距焊盘手动降宽整网）、禁盘中孔 Via-in-Pad 与零锐角 Y 叉；
      2. **先布通 0 飞线，再铺外层铜皮**：4~8 层板可优先用 `pour.gnd_plane({})` 铺内层 `GND` 平面（4~8 层默认铺内层 GND，如 `L15`），**严禁在飞线清零前把 Top(1)/Bottom(2) 外层提前铺满地铜封死布线通道**；电源主轨推荐直接利用内层 `PWR (16)` 等内层走线或分区铺铜，待所有信号与电源达到 0 飞线后，再按需补外层地铜并重建铺铜；
-     3. `staged_id` 已自动携带经全板安全校验的 Stage 1 继承块内铜皮（随 `apply` 一次性落盘），随后按「关键差分/高速时钟 → 中等信号分组（每批 8~20 网，必要时传 `timeout_ms: 60000`） → 电源轨（善用内层 PWR）」顺序调用 **`eda_pcb_tool_run(mode="tool", tool_id="route.rust_3d"|"route.bus_plan"|"route.tune_*"|"pour.gnd_plane"|"silk.auto_designators", params=..., apply=true)`**；**不建议使用嘉立创原生 `startAutoRouting`**（易产生盘中孔与 Y 型锐角）；
-   - **全量开放 CLI 快速微调**：验收与修 DRC 期间若需微调个别走线/过孔/丝印/器件/铺铜或复用库 5 里的 CLI JS 微调脚本，可直接调用 **`eda_pcb_tool_run(mode="cli_script"|"tool"|"cli_doc", ...)`**，跑通的高频微调脚本也可用 `eda_pcb_tool_save(kind="cli_script")` 沉淀入库 5 RAG 复用（绝不触碰人工锁、严禁在贴片焊盘上打盘中孔 Via-in-Pad）。
+     3. `staged_id` 已自动携带经全板安全校验的 Stage 1 继承块内铜皮（随 `apply` 一次性落盘），随后按「关键差分/高速时钟 → 中等信号分组（每批 8~20 网，必要时传 `timeout_ms: 60000`） → 电源轨（善用内层 PWR）」顺序调用 **`eda_pcb_tool_run(mode="tool", tool_id="route.rust_3d"|"route.bus_plan"|"route.tune_*"|"via.resize"|"pour.gnd_plane"|"silk.auto_designators", params=..., apply=true)`**；**不建议使用嘉立创原生 `startAutoRouting`**（易产生盘中孔与 Y 型锐角）；
+     4. **过孔内外径与嘉立创（JLCPCB）工艺能力守则**：`route.rust_3d` 自动继承 `pcb-constraints.yaml` 的整板默认（`default_via_hole_mm` / `default_via_diameter_mm`）与按网络 `net_rules[].via_*` 过孔尺寸，也可单次传 `via_hole_mm` / `via_diameter_mm` / `net_via_holes_mm` / `net_via_diameters_mm` 混合布设不同尺寸过孔；若需批量修改实板已有过孔内外径，直接调 PCB 脚本工具库 **`via.resize`**（支持按 `nets` 通配、`via_ids` 或全板原子修改并自动可撤销）。选型参考：**2 层板**免费标准最小过孔 `0.30/0.45 mm`（推荐 `0.30/0.60` 或 `0.30/0.50 mm`，<0.30 mm 钻孔会加价），线宽/距极限 `0.10 mm (4 mil)`；**4 层板**推荐 `0.20/0.40 mm`（紧凑可用 `0.20/0.35 mm`，工厂极限 `0.15/0.25 mm`），线宽/距极限 `0.09~0.10 mm (3.5~4 mil)`；**6/8 层板**支持至 `0.15/0.25 mm`（免费标配沉金 + 树脂塞孔盘中孔），线宽/距极限 `0.09 mm (3.5 mil)`；单边焊环极限 `0.05 mm`（外径 ≥ 内径 + 0.10 mm），大电流电源轨建议 `0.30/0.60 mm` 多孔并联或 `0.40/0.80 mm`。
+   - **全量开放 CLI 快速微调与走线几何红线**：验收与修 DRC 期间若需微调个别走线/过孔/丝印/器件/铺铜或复用 PCB 脚本工具库里的 CLI JS 微调脚本，可直接调用 **`eda_pcb_tool_run(mode="cli_script"|"tool"|"cli_doc", ...)`**，跑通的高频微调脚本也可用 `eda_pcb_tool_save(kind="cli_script")` 沉淀入 PCB 脚本工具库 RAG 复用（绝不触碰人工锁、严禁在贴片焊盘上打盘中孔 Via-in-Pad）：
+     - **严禁任意角度手搓拉直线**：任何情况下都**严禁用 `cli_script` 做任意角度拉直线（Line-of-Sight string-pulling）画出非 0°/45°/90° 的怪角度长斜线**！所有手工补线段必须严格遵守 **0° / 45° / 90°** 规范折线；
+     - **单网未通先查瓶颈诊断**：若 `route.rust_3d` 报 `BudgetExceeded` 未收敛，直接查看返回的 `bottleneck_diagnostics` 或调 PCB 脚本工具库 **`analyze.bottleneck({ net })`** 瞬间拿到最大可通间隙（Widest-Path）与具体阻挡器件/走线——若已硬堵死或仅剩极窄夹缝，优先微调阻挡器件/重布或打回重排，绝不强拉丑陋斜线过关；
+     - **EasyEDA Pro v4.1 过孔连通顺序铁律**：手工投放换层走线时，**必须先建过孔（优先经 `eda_pcb_patch(action="apply")`），再建端点严格对齐过孔中心的走线**，避免后建过孔不入连通图导致零长度飞线。
 4. **实板官方详查验收 + 3 次熔断 + 经验库进化**：
    - **所有摆件与布线/铺铜/丝印全部落盘完成后**，必须实跑最终签收：
-     - **`eda_pcb_patch(action="ratlines")`**（核验全板剩余飞线，目标 0 飞线）；
-     - **`eda_pcb_patch(action="detailed_drc")`**（嘉立创官方详细分组 DRC，严禁把沙箱校验或离线估算宣称为已通过官方 DRC！）；
+     - 写入超时或回执丢失时，先查 `list_staged`、`list_undo` 和当前实板。`applied` 表示已落盘，`applying` 或 `unconfirmed` 期间禁止重放写入。
+     - **`eda_pcb_patch(action="ratlines")`** 用全板 `byNet` 逐网核对。明细只给样本，`truncated` 表示样本截断。零长度飞线也算未通，按 `zeroLengthByNet` 排查换层、过孔和端点。只有 `complete=true` 且 `unroutedCount=0` 才能报布通。
+     - **`eda_pcb_patch(action="detailed_drc")`** 按 `totalCount` 和 `byType` 排查违规，分组数不能代替违规数；支持传 `filter_net`、`filter_type`、`limit`（最高 200）精准筛选明细。只有官方回执 `complete=true`、`passed=true` 且 `errorCount=0` 才能报 DRC 通过。
      - 按需调 **`eda_pcb_patch(action="screenshot")`** 直视 2D/3D 真板截图复核丝印与可焊性；
    - 若官方 DRC 仍有违例，配合 `eda_pcb_patch(action="record_attempt", ...)` 记录问题指纹——**同类错误连续 3 次未收敛（返回 `tripped === true` / `entry.tripped === true`）立刻停手向用户汇报或打回重修，严禁死循环空转！**
    - 对照 `.eda-agent/pcb-brief.yaml` 中附带 `lesson_id` 的 `layout_guidelines`（以及本轮召回的经验卡）逐条验收落地效果，**必调 `record_lesson_feedback`**（及按需 `record_design_lesson`）完成经验库闭环；
