@@ -952,6 +952,8 @@ test('eda_sch_connect locks wire net labels to horizontal segments AND forbids p
       { ref: 'U1', lcsc: 'C10001', x: 400, y: 400 },
       { ref: 'C10', lcsc: 'C30003', x: 240, y: 425, rotation: 0 },
       { ref: 'R11', lcsc: 'C20002', x: 280, y: 325, rotation: 0 },
+      { ref: 'R12', lcsc: 'C20002', x: 550, y: 425, rotation: 0 },
+      { ref: 'R13', lcsc: 'C20002', x: 710, y: 425, rotation: 0 },
     ],
   });
 
@@ -959,14 +961,15 @@ test('eda_sch_connect locks wire net labels to horizontal segments AND forbids p
     wires: [
       { from: 'C10.2', to: 'U1.1' },
       { from: 'R11.2', to: 'U1.2', net: 'USB_DM_CH340' },
+      { from: 'R12.2', to: 'R13.1' },
     ],
     flags: [
       // Attempting to place VDD_3V3 inline on the C10.2 -> U1.1 horizontal wire (exact Image 2 bug!)
       { pin: 'C10.2', net: 'VDD_3V3', stub: 10 },
     ],
     ports: [
-      // Attempting to place a NetPort inline on the C10.2 -> U1.1 horizontal wire (e.g. J1.B6 -> D1.1)
-      { pin: 'U1.1', net: 'TEST_PORT', dir: 'BI', stub: 10 },
+      // Use a separate horizontal wire. Sharing C10.2 -> U1.1 with VDD_3V3 would be a short.
+      { pin: 'R13.1', net: 'TEST_PORT', dir: 'BI', stub: 10 },
     ],
   });
   assert.equal(res.ok, true);
@@ -987,7 +990,7 @@ test('eda_sch_connect locks wire net labels to horizontal segments AND forbids p
   // 3. TEST_PORT MUST NOT sit inline on y=425; it must T-branch cleanly off the wire (y !== 425)!
   const port = bridge.createdPorts.find((p) => p.net === 'TEST_PORT');
   assert.ok(port, 'TEST_PORT must be created');
-  assert.notEqual(port.y, 425, `TEST_PORT must NOT sit inline on y=425 wire, got (${port.x},${port.y})`);
+  assert.notEqual(port.y, 430, `TEST_PORT must NOT sit inline on y=430 wire, got (${port.x},${port.y})`);
 
   // 4. Verify style_corrections explains the automatic T-branching
   assert.ok(
@@ -1926,7 +1929,8 @@ test('T4 script regressions: upright 2x10 header flags outside ports, zero wire-
     `J405.2 VDD_3V3 (x=${fVdd.x}) must clear J405.1 VBUS_5V label width (x=${fVbus.x}) instead of slicing through text`,
   );
 
-  // 3. R403.1 vertical pull-up under BSL_UART_TX NetPort text: auto Z-jog avoids slicing through NetPort text!
+  // 3. R403.1 vertical pull-up under BSL_UART_TX NetPort text: keeps straight vertical geometry (no ugly sideways Z-crank!)
+  //    and honestly reports crowding/text-cut warning so the agent widens spacing instead of hiding behind a crank handle.
   const b3 = createMockBridge();
   await placeSchematicComponents(b3, {
     components: [
@@ -1943,7 +1947,11 @@ test('T4 script regressions: upright 2x10 header flags outside ports, zero wire-
   const fR403 = c3.created_flags.find((f) => f.source === 'R403.1');
   assert.ok(fR403);
   assert.equal(fR403.rotation, 0, 'R403.1 VDD_3V3 must stay upright (rot=0)');
-  assert.notEqual(fR403.x, 340, `R403.1 VDD_3V3 must jog around BSL_UART_TX text instead of slicing straight up at x=340`);
+  assert.equal(fR403.x, 340, 'R403.1 VDD_3V3 must stay straight vertical without ugly sideways Z-crank');
+  assert.ok(
+    (c3.style_warnings ?? []).some((w) => w.includes('穿字') || w.includes('拥挤')),
+    `R403.1 under BSL_UART_TX must emit honest crowding/text-cut warning, got ${JSON.stringify(c3.style_warnings)}`,
+  );
 
   // 4. eda_sch_edit(modify): supports text_updates, auto-detects text primitive_id inside updates[], AND matches H? via otherProperty.Designator!
   const b4 = createMockBridge();

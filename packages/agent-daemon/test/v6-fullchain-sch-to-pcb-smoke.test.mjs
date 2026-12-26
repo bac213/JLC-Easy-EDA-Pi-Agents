@@ -614,6 +614,8 @@ test('L1 Full-Chain SCH-to-PCB End-to-End Smoke Test (S1->S2->S4->P1->P2[2A+2B]-
         await loader.import('../../agent-assets/extensions/eda-tools/offload.ts', import.meta.url);
         await loader.import('../../agent-assets/extensions/eda-tools/interactiveSlim.ts', import.meta.url);
         await loader.import('../../agent-assets/extensions/eda-tools/schSlim.ts', import.meta.url);
+        await loader.import('../../agent-assets/extensions/eda-tools/schBlocks.ts', import.meta.url);
+        await loader.import('../../agent-assets/extensions/eda-tools/schScriptAgent.ts', import.meta.url);
         const mod = await loader.import(
           '../../agent-assets/extensions/eda-tools/index.ts',
           import.meta.url,

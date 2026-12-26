@@ -62,6 +62,7 @@ const MAX_CONTENT_CHARS_CAP = 12000;
 const MAX_SAVED_WEB_CHARS = 512 * 1024;
 const ENGINE_TIMEOUT_MS = 8000;
 const DEEPSEEK_AUTH_COOLDOWN_MS = 15 * 60 * 1000;
+const DEEPSEEK_NETWORK_COOLDOWN_MS = 3 * 60 * 1000;
 
 const deepseekCooldownByKeyHash = new Map<string, { until: number; reason: string }>();
 
@@ -80,16 +81,26 @@ function getDeepSeekCooldownReason(apiKey: string): string | null {
 }
 
 function tripDeepSeekCooldown(apiKey: string, status: number): void {
-  if (status === 401 || status === 402 || status === 403) {
+  if (status === 401 || status === 402 || status === 403 || status === 404 || status === 410) {
     const label =
       status === 402
         ? 'HTTP 402（余额不足或未开通 Search 工具包，15 分钟内自动跳过）'
-        : `HTTP ${status}（鉴权/权限拒绝，15 分钟内自动跳过）`;
+        : status === 404 || status === 410
+          ? `HTTP ${status}（Search 工具接口不可用，15 分钟内自动跳过）`
+          : `HTTP ${status}（鉴权/权限拒绝，15 分钟内自动跳过）`;
     deepseekCooldownByKeyHash.set(hashKeyPrefix(apiKey), {
       until: Date.now() + DEEPSEEK_AUTH_COOLDOWN_MS,
       reason: label,
     });
   }
+}
+
+function tripDeepSeekNetworkCooldown(apiKey: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  deepseekCooldownByKeyHash.set(hashKeyPrefix(apiKey), {
+    until: Date.now() + DEEPSEEK_NETWORK_COOLDOWN_MS,
+    reason: `网络不可达/超时（${cleanText(msg, 60)}，3 分钟内自动跳过）`,
+  });
 }
 
 const DIRECT_TEXT_HOST_RE = /^(?:raw\.githubusercontent\.com|gist\.githubusercontent\.com|cdn\.jsdelivr\.net)$/i;
@@ -295,19 +306,25 @@ async function searchDeepSeek(
   limit: number,
   needContent = false,
 ): Promise<WebSearchResult[]> {
-  const res = await fetch('https://api.deepseek.com/v1/tools/search', {
-    method: 'POST',
-    signal: AbortSignal.timeout(12000),
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      query: query.slice(0, 128),
-      count: Math.min(Math.max(1, limit), 20),
-      need_content: needContent,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch('https://api.deepseek.com/v1/tools/search', {
+      method: 'POST',
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        query: query.slice(0, 128),
+        count: Math.min(Math.max(1, limit), 20),
+        need_content: needContent,
+      }),
+    });
+  } catch (err) {
+    tripDeepSeekNetworkCooldown(apiKey, err);
+    throw err;
+  }
   if (!res.ok) {
     tripDeepSeekCooldown(apiKey, res.status);
     throw new Error(`DeepSeek Search HTTP ${res.status}`);

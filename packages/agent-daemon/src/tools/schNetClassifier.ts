@@ -16,6 +16,9 @@ export interface ClassifiedSchNet {
 const SIGNAL_SUFFIX_RE =
   /(?:_|^)(?:EN|EN\d*|DET|SENSE|SNS|ADC|MON|FB|PG|PGOOD|GOOD|OK|FLT|FAULT|INT|IRQ|RST|RSTB|RESET|KEY|BTN|SW|CTRL|SEL|FLAG|STAT|CHG|NTC|TS|UVLO|OVP|OCP|PWM|CLK|SCL|SDA|TX|RX|MOSI|MISO|CS|CE|SHDN|SYNC|MODE|LIM|ILIM|ISET|TMR|ITERM|LED)$/i;
 
+const NON_RAIL_INDICATOR_RE =
+  /^(?:LED\d*|IND|STAT|BTN|KEY|SW|EN)_PWR(?:_[A-Z0-9]+)?$/i;
+
 const LOCAL_SERIES_RAIL_SUFFIX_RE =
   /(?:_MID|_SW|_LX|_FB|_FILT|_NODE|_STAGE\d*|_BOOT|_BST)$/i;
 
@@ -60,8 +63,8 @@ export function classifySchNetCanonical(netName: string): ClassifiedSchNet {
     return { isPower: false, isGnd: true, isNegRail: false, railKind: 'GND' };
   }
 
-  // 2. Exclude control / detect / feedback / sense / clock / reset signals
-  if (SIGNAL_SUFFIX_RE.test(up)) {
+  // 2. Exclude control / detect / feedback / sense / clock / reset signals and LED/button `*_PWR` nodes
+  if (SIGNAL_SUFFIX_RE.test(up) || NON_RAIL_INDICATOR_RE.test(up)) {
     return { isPower: false, isGnd: false, isNegRail: false, railKind: null };
   }
 

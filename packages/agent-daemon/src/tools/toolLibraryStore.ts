@@ -419,7 +419,7 @@ export class PcbToolLibraryStore {
       );
     }
     if (!input.summary?.trim() || !input.title?.trim()) {
-      throw new Error('保存库 5 工具必须提供 title 与 summary');
+      throw new Error('保存 PCB 脚本工具库工具必须提供 title 与 summary');
     }
     if (!input.script_source?.trim()) {
       throw new Error('保存脚本工具必须提供非空 script_source');

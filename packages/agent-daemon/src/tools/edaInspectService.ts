@@ -869,11 +869,56 @@ export async function getProjectOverview(bridge: EdaBridge) {
 }
 
 export class CanvasLockCancelledError extends Error {
+  readonly code = 'CANVAS_LOCK_CANCELLED';
   constructor(message = 'Client disconnected before acquiring canvas lock') {
     super(message);
     this.name = 'CanvasLockCancelledError';
   }
 }
+
+export class CanvasLockBusyError extends Error {
+  readonly code = 'CANVAS_BUSY';
+  readonly holderOperation: string;
+  readonly heldForMs: number;
+  readonly waitedMs: number;
+  readonly queueDepth: number;
+  constructor(info: {
+    holderOperation: string;
+    heldForMs: number;
+    waitedMs: number;
+    queueDepth: number;
+    requestedOperation?: string;
+  }) {
+    const reqPart = info.requestedOperation ? `（等待操作：${info.requestedOperation}）` : '';
+    super(
+      `[CANVAS_BUSY] EasyEDA 画布事务锁正被「${info.holderOperation}」占用（已耗时 ${Math.round(info.heldForMs)} ms，队列 ${info.queueDepth}），等待 ${Math.round(info.waitedMs)} ms 超时且未触碰画布${reqPart}；请稍后重试，勿误判为写失败。`,
+    );
+    this.name = 'CanvasLockBusyError';
+    this.holderOperation = info.holderOperation;
+    this.heldForMs = info.heldForMs;
+    this.waitedMs = info.waitedMs;
+    this.queueDepth = info.queueDepth;
+  }
+}
+
+export interface CanvasMutexOptions {
+  isCancelled?: () => boolean;
+  /** Short human-readable label for diagnostics when another caller hits CANVAS_BUSY. */
+  operation?: string;
+  /** Optional wait cap before acquiring the mutex; rejects with `CanvasLockBusyError` (`CANVAS_BUSY`, never mutates canvas). */
+  acquireTimeoutMs?: number;
+}
+
+export interface CanvasMutexSnapshot {
+  busy: boolean;
+  holderOperation: string | null;
+  heldForMs: number;
+  queueDepth: number;
+}
+
+export type CanvasMutexFn = (<T>(fn: () => Promise<T>, opts?: CanvasMutexOptions) => Promise<T>) & {
+  getStatus: () => CanvasMutexSnapshot;
+};
 
 /**
  * Lightweight FIFO async mutex for serializing EasyEDA Pro active-tab operations.
@@ -881,29 +926,89 @@ export class CanvasLockCancelledError extends Error {
  * atomic tool call (ensureTargetSchematicPage + read/write) in this mutex guarantees multiple
  * concurrent script subsessions on different pages NEVER race or draw onto each other's sheet!
  *
- * When `opts.isCancelled()` returns true by the time a queued request reaches the front of the
- * mutex (e.g. HTTP client already aborted or timed out), the callback is skipped immediately
- * instead of needlessly occupying the lock and blocking live requests behind it.
+ * Enhancements:
+ * - Tracks live holder operation & elapsed hold duration (`getStatus()`).
+ * - Supports `opts.acquireTimeoutMs` to fail fast with structured `CanvasLockBusyError` (`CANVAS_BUSY`)
+ *   BEFORE invoking `fn()`, making busy-lock contention strictly distinguishable from in-flight
+ *   `WRITE_UNCONFIRMED` timeouts.
+ * - Skips cancelled/timed-out queued callbacks immediately so stale callers never occupy the lock.
  */
-export function createCanvasMutex(): <T>(
-  fn: () => Promise<T>,
-  opts?: { isCancelled?: () => boolean },
-) => Promise<T> {
+export function createCanvasMutex(): CanvasMutexFn {
   let tail: Promise<unknown> = Promise.resolve();
-  return <T>(fn: () => Promise<T>, opts?: { isCancelled?: () => boolean }): Promise<T> => {
-    const runNext = () => {
-      if (opts?.isCancelled?.()) {
-        throw new CanvasLockCancelledError();
+  let holderOperation: string | null = null;
+  let holderStartedAt = 0;
+  let queuedCount = 0;
+
+  const mutex = (<T>(fn: () => Promise<T>, opts?: CanvasMutexOptions): Promise<T> => {
+    const reqOp = opts?.operation?.trim() || 'eda_canvas_op';
+    const enqueuedAt = Date.now();
+    queuedCount++;
+    let waitTimedOut = false;
+    let acquireTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resultPromise = new Promise<T>((resolve, reject) => {
+      const clearTimer = () => {
+        if (acquireTimer) {
+          clearTimeout(acquireTimer);
+          acquireTimer = null;
+        }
+      };
+
+      if (
+        typeof opts?.acquireTimeoutMs === 'number' &&
+        Number.isFinite(opts.acquireTimeoutMs) &&
+        opts.acquireTimeoutMs > 0
+      ) {
+        acquireTimer = setTimeout(() => {
+          waitTimedOut = true;
+          clearTimer();
+          reject(
+            new CanvasLockBusyError({
+              holderOperation: holderOperation ?? 'unknown_canvas_op',
+              heldForMs: holderStartedAt > 0 ? Date.now() - holderStartedAt : 0,
+              waitedMs: Date.now() - enqueuedAt,
+              queueDepth: Math.max(0, queuedCount - 1),
+              requestedOperation: reqOp,
+            }),
+          );
+        }, opts.acquireTimeoutMs);
       }
-      return fn();
-    };
-    const run = tail.then(runNext, runNext);
-    tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
-  };
+
+      const runNext = async () => {
+        queuedCount = Math.max(0, queuedCount - 1);
+        clearTimer();
+        if (waitTimedOut) return;
+        if (opts?.isCancelled?.()) {
+          reject(new CanvasLockCancelledError());
+          return;
+        }
+        holderOperation = reqOp;
+        holderStartedAt = Date.now();
+        try {
+          const value = await fn();
+          resolve(value);
+        } catch (err) {
+          reject(err);
+        } finally {
+          holderOperation = null;
+          holderStartedAt = 0;
+        }
+      };
+
+      tail = tail.then(runNext, runNext);
+    });
+
+    return resultPromise;
+  }) as CanvasMutexFn;
+
+  mutex.getStatus = (): CanvasMutexSnapshot => ({
+    busy: holderOperation !== null,
+    holderOperation,
+    heldForMs: holderStartedAt > 0 ? Date.now() - holderStartedAt : 0,
+    queueDepth: queuedCount,
+  });
+
+  return mutex;
 }
 
 const DEFAULT_BLANK_PAGE_NAME_RE = /^(p\d+|page\s*\d+|schematic\s*page\s*\d+|原理图页\s*\d+)$/i;
@@ -2345,8 +2450,10 @@ export async function getSchematicPageSummary(
         if (!hay.includes(filterLower)) continue;
       }
 
+      const subPart = str(c.subPartName) || undefined;
       const item: Record<string, unknown> = {
         designator,
+        ...(subPart ? { sub_part: subPart } : {}),
         part,
         ...(value && value !== part ? { value } : {}),
         ...(lcsc ? { lcsc } : {}),
@@ -2537,6 +2644,7 @@ export async function queryNetlist(
     detail?: 'compact' | 'full';
     include_neighbors?: boolean;
     include_auto_nets?: boolean;
+    full_designators?: boolean;
     limit?: number;
     refresh?: boolean;
   } = {},
@@ -2700,7 +2808,7 @@ export async function queryNetlist(
           : {}),
         pins: pinEntries,
       });
-      if (matchedComponents.length >= limit) break;
+      if (matchedComponents.length >= limit && !(options.full_designators && desFilter.length && !searchLower)) break;
     }
   }
 

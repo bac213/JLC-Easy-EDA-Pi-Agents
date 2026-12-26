@@ -13,6 +13,9 @@ import {
   bboxGap,
   bboxesOverlap,
   computeSheetSafeAreaLive,
+  countWireCrossingSites,
+  detectPinExitBends,
+  estimateSchematicTextBBox,
   expandBBox,
   mergeBBoxes,
   normalizeRotation90,
@@ -21,9 +24,11 @@ import {
   segmentIntersectsRect,
   SHEET_PRESETS,
   type BBox,
+  type PinExitBendIssue,
   type PlacedObstacle,
   type Point2D,
   type SheetSafeArea,
+  type WireCrossingStats,
 } from './edaGeometry.js';
 import {
   clearNetlistCache,
@@ -120,21 +125,6 @@ function shiftBBox(b: BBox, dx: number, dy: number): BBox {
     minY: roundHalf(b.minY + dy),
     maxX: roundHalf(b.maxX + dx),
     maxY: roundHalf(b.maxY + dy),
-  };
-}
-
-function estimateTextBBox(x: number, y: number, content: string, fontSize = 10): BBox {
-  const lines = content.split(/\r?\n/);
-  const maxLen = lines.reduce((m, l) => Math.max(m, l.length), 1);
-  const charW = Math.max(4, fontSize * 0.58);
-  const lineH = Math.max(10, fontSize * 1.35);
-  const w = Math.min(480, Math.max(15, maxLen * charW));
-  const h = Math.max(10, lines.length * lineH);
-  return {
-    minX: roundHalf(x),
-    minY: roundHalf(y - h * 0.2),
-    maxX: roundHalf(x + w),
-    maxY: roundHalf(y + h * 0.9),
   };
 }
 
@@ -1794,7 +1784,7 @@ async function collectFullPagePrimitives(
       x: roundHalf(x),
       y: roundHalf(y),
       fontSize,
-      bbox: estimateTextBBox(x, y, content, fontSize),
+      bbox: estimateSchematicTextBBox(x, y, content, fontSize),
     });
   }
 
@@ -2058,6 +2048,12 @@ function inspectPageGeometry(
     styleWarnings.push(`以下模块尚无外框与说明标注: ${unframedClusters.join(', ')}`);
   }
 
+  // Objective readability telemetry:
+  // 1) Pin-exit sharp 90° bend / reverse lead-out right at pin tip (S-22)
+  // 2) Interior 90° wire crossings (informational only — clean crossings are allowed when visually tidy)
+  const pinExitBends: PinExitBendIssue[] = detectPinExitBends(page.allPins, page.wires);
+  const wireCrossings: WireCrossingStats = countWireCrossingSites(page.wires);
+
   // Check if current sheet fits all clusters comfortably.
   // If every cluster already sits cleanly inside the sheet with zero overlaps, do NOT falsely report
   // sheet_overflow=true from a hypothetical wide-gap reflow preview!
@@ -2103,6 +2099,9 @@ function inspectPageGeometry(
     orphan_rect_ids: discovery.orphanRects.map((r) => r.primitiveId),
     wire_intrusion_issues: wireIntrusionIssues,
     bridge_wire_warnings: discovery.bridgeWireWarnings,
+    pin_exit_bends: pinExitBends.slice(0, 30),
+    pin_exit_bends_count: pinExitBends.length,
+    wire_crossings: wireCrossings,
     style_warnings: styleWarnings,
   };
 }
@@ -2112,29 +2111,128 @@ function inspectPageGeometry(
 // ============================================================================
 
 export interface ElectricalIntentIssue {
-  code: 'E008' | 'I001' | 'I002';
+  code: 'E008' | 'E009' | 'E010' | 'E011' | 'I001' | 'I002' | 'I003' | 'I004';
   severity: 'error' | 'warning';
   net?: string;
   refs: string[];
   detail: string;
 }
 
+export interface AuditPageFlagRecord {
+  kind: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET';
+  net: string;
+  x: number;
+  y: number;
+}
+
+export type SchematicAuditVerdict = 'passed' | 'passed_with_open_items' | 'incomplete';
+
 const SHUNT_CLAMP_DIODE_RE = /(?:PESD|ESD|TVS|SMAJ|SMBJ|SMCJ|SMF|ZENER|BZT|BZV|MMBZ|BAV|1N4148|1N5819|SS14|SS34|BAT54|SCHOTTKY)/i;
 const LED_PART_RE = /(?:^LED\d+|\bLED\b|KT-0603|KT-0805|GL0805|XL-1608|WS2812|0603[RGBWY]|0805[RGBWY])/i;
 const POLARIZED_CAP_RE = /(?:ELEC|TANT|电解|钽电容|ALUM|CPOL)/i;
 const ANODE_OR_POS_PIN_RE = /^(?:A|ANODE|\+|POS|POSITIVE)$/i;
 const IC_SUPPLY_PIN_RE = /^(?:VCC|VDD|AVDD|DVDD|IOVDD|VDDIO|VSYS|VIN|VBAT|V\+|\+5V|\+3V3|\+3\.3V)$/i;
+const STRICT_GND_PIN_RE = /^(?:GND|AGND|PGND|DGND|VSS|AVSS|DVSS|PVSS|GNDA|GNDP|0V)$/i;
 const GROUND_NET_RE = /^(?:GND|AGND|PGND|DGND|VSS|GNDA|GNDP|0V)$/i;
+const TWO_PIN_SHORT_EXEMPT_REF_RE = /^(?:TP|MH|H|FID|JP|NT|SJ)\d*$/i;
+const TWO_PIN_SHORT_EXEMPT_PART_RE = /(?:JUMPER|NET.?TIE|SHORT|SHUNT|TEST.?POINT|FIDUCIAL)/i;
+const OPTO_ISOLATOR_RE = /\b(?:PC817|EL817|LTV-?817|TLP185|TLP291|TLP521|6N137|HCPL|ADUM\d|ISO7\d|ISO6\d|CA-?IS\d|NSI8\d|SI86\d|OPTO|OPTOCOUPLER)\b|光耦|数字隔离/i;
+const OPTO_PRI_PIN_RE = /^(?:A|K|ANODE|CATHODE|LED_?[AK]?|VDD1|VCC1|GND1|VSS1|IN1|VIN1|TX1|RX1)$/i;
+const OPTO_SEC_PIN_RE = /^(?:C|E|COL|COLLECTOR|EMIT|EMITTER|VDD2|VCC2|GND2|VSS2|OUT2|VOUT2|TX2|RX2)$/i;
+const TYPEC_CONN_RE = /(?:TYPE-?C|USB-?C|USBC)/i;
+const TYPEC_CC_PIN_RE = /^CC[12]$/i;
+const OPEN_DRAIN_PIN_RE = /^(?:N?FAULT|N?INT\d*|IRQ\d*|PGOOD|PG|I2C\d*_(?:SCL|SDA)|SCL\d*|SDA\d*)$/i;
+const MCU_NRST_PIN_RE = /^(?:N?RST|RESET|NRESET|MCLR)$/i;
+const EXPLICIT_VOLTAGE_TOKEN_RE = /(?:^|[_\-+\s])(?:\d+(?:\.\d+)?V|\d+V\d+|\d+_\d+V|V\d+(?:\.\d+)?|V\d+_\d+|\d+(?:\.\d+)?MV)(?:$|[_\-\sA-Z])/i;
+const UNNAMED_REF_RAIL_RE = /^(?:VREF\+?$|AREF$|VREFP$|VREF_(?:ANA|DAC|ADC|INT|EXT)$)/i;
+
+function isGroundNetName(netName: string): boolean {
+  const n = netName.trim();
+  return Boolean(n) && (GROUND_NET_RE.test(n) || classifyPowerOrGroundNet(n) === 'GND');
+}
 
 /**
- * Pure electrical-intent gate inspired by EasyEDA official checks:
+ * Detect power/reference rails whose net names carry no explicit numeric voltage token (e.g. `VCC`, `VDD`,
+ * `AVDD`, `VBAT`, `VREF`, `VIN`, `VOUT`) so review reports never silently assume rail voltages.
+ */
+export function detectUnnamedVoltagePowerRails(netlist: ParsedNetlist): string[] {
+  const unnamed = new Set<string>();
+  for (const [netName, pins] of netlist.nets.entries()) {
+    const clean = netName.trim();
+    if (!clean || AUTO_NET_RE.test(clean)) continue;
+    if (!pins.some((p) => !p.dnp)) continue;
+    const isSupplyOrRef = classifyPowerOrGroundNet(clean) === 'VCC' || UNNAMED_REF_RAIL_RE.test(clean);
+    if (!isSupplyOrRef) continue;
+    if (!EXPLICIT_VOLTAGE_TOKEN_RE.test(clean)) {
+      unnamed.add(clean);
+    }
+  }
+  return Array.from(unnamed).sort();
+}
+
+export function computeSchematicAuditVerdict(params: {
+  netlistError?: string;
+  drcRequested: boolean;
+  drcChecked: boolean;
+  drcErrors: number;
+  drcWarnings: number;
+  bpHardIssues: number;
+  electricalIntentErrors: number;
+  electricalIntentWarnings: number;
+  outOfSheet: number;
+  overlaps: number;
+  wireIntrusions: number;
+  officialOverlaps: number;
+  danglingPorts: number;
+  danglingWireStubs: number;
+  orphanWires: number;
+  pinExitBends: number;
+  unnamedVoltageRails: readonly string[];
+}): { verdict: SchematicAuditVerdict; blockers: string[]; open_items: string[] } {
+  const blockers: string[] = [];
+  const openItems: string[] = [];
+
+  if (params.netlistError) blockers.push(`网表采集失败: ${params.netlistError}`);
+  if (params.drcRequested && !params.drcChecked) blockers.push('官方 DRC 请求执行但未成功返回结果');
+  if (params.drcErrors > 0) blockers.push(`官方 DRC 存在 ${params.drcErrors} 项错误`);
+  if (params.bpHardIssues > 0) blockers.push(`蓝图对账存在 ${params.bpHardIssues} 项硬差异（缺件/连线不符）`);
+  if (params.electricalIntentErrors > 0) blockers.push(`自动电气扫描检出 ${params.electricalIntentErrors} 项硬件错误（E008~E011/I001）`);
+  if (params.outOfSheet > 0) blockers.push(`存在 ${params.outOfSheet} 个模块超出图幅或压占标题栏`);
+  if (params.overlaps > 0) blockers.push(`存在 ${params.overlaps} 对重叠模块`);
+  if (params.wireIntrusions > 0) blockers.push(`存在 ${params.wireIntrusions} 处导线穿件本体`);
+  if (params.officialOverlaps > 0) blockers.push(`官方叠压检查报出 ${params.officialOverlaps} 处器件叠压`);
+
+  if (!params.drcRequested) openItems.push('本轮跳过了官方 DRC（run_drc=false）');
+  if (params.drcWarnings > 0) openItems.push(`官方 DRC 存在 ${params.drcWarnings} 项警告待分诊`);
+  if (params.electricalIntentWarnings > 0) openItems.push(`自动电气扫描存在 ${params.electricalIntentWarnings} 项告警（I002~I004）待确认`);
+  if (params.danglingPorts > 0) openItems.push(`存在 ${params.danglingPorts} 个疑似悬空 NetPort`);
+  if (params.danglingWireStubs > 0) openItems.push(`存在 ${params.danglingWireStubs} 处无终点悬空线尾`);
+  if (params.orphanWires > 0) openItems.push(`存在 ${params.orphanWires} 根孤立废线`);
+  if (params.pinExitBends > 0) openItems.push(`存在 ${params.pinExitBends} 处引脚脚尖急折/反折（S-22）待核对`);
+  if (params.unnamedVoltageRails.length > 0) {
+    openItems.push(`以下电源轨未在网名中标明电压值，需核实额定电压与降额: [${params.unnamedVoltageRails.join(', ')}]`);
+  }
+
+  const verdict: SchematicAuditVerdict =
+    blockers.length > 0 ? 'incomplete' : openItems.length > 0 ? 'passed_with_open_items' : 'passed';
+  return { verdict, blockers, open_items: openItems };
+}
+
+/**
+ * Pure deterministic electrical-intent gate:
  * - E008: Two or more strict Output pins driving the same net (bus / driver contention).
+ * - E009: Non-DNP 2-pin component has both pins shorted onto the exact same net.
+ * - E010: Power supply rail directly shorted to GND (on component pins or co-located flags).
+ * - E011: Optocoupler / digital isolator primary & secondary sides share the same GND net (isolation defeat).
  * - I001: Polarized LED anode or electrolytic/tantalum '+' pin wired directly to GND (polarity reversal; TVS/ESD/Zener exempt).
  * - I002: Multi-pin IC (>=6 pins) supply rail has zero decoupling capacitors bridging that rail to GND.
+ * - I003: USB Type-C connector CC1/CC2 missing pulldown resistor to GND (and not routed to a PD IC).
+ * - I004: Typical open-drain pin (nFAULT/INT/IRQ/SCL/SDA/PGOOD) missing pull-up to VCC, or MCU NRST left floating.
  */
 export function analyzeElectricalIntent(
   netlist: ParsedNetlist,
   pinDirectionMap?: Map<string, string>,
+  pageFlags?: readonly AuditPageFlagRecord[],
 ): ElectricalIntentIssue[] {
   const issues: ElectricalIntentIssue[] = [];
   const compByDes = new Map(netlist.components.map((c) => [c.designator.toUpperCase(), c]));
@@ -2246,6 +2344,214 @@ export function analyzeElectricalIntent(
     });
   }
 
+  // E009: Non-DNP 2-pin component has both pins shorted onto the exact same net
+  for (const comp of netlist.components) {
+    if (comp.dnp || comp.pins.length !== 2) continue;
+    const des = comp.designator.trim();
+    const descHay = `${des} ${comp.part ?? ''} ${comp.value ?? ''} ${comp.description ?? ''}`;
+    if (TWO_PIN_SHORT_EXEMPT_REF_RE.test(des) || TWO_PIN_SHORT_EXEMPT_PART_RE.test(descHay)) continue;
+    const n0 = comp.pins[0].net.trim();
+    const n1 = comp.pins[1].net.trim();
+    if (n0 && n1 && n0.toUpperCase() === n1.toUpperCase()) {
+      issues.push({
+        code: 'E009',
+        severity: 'error',
+        net: n0,
+        refs: [des],
+        detail: `二端器件自短接 (E009): ${des} 的两个引脚 (${comp.pins[0].number}, ${comp.pins[1].number}) 均连在了同一网络 "${n0}" 上，请核对连线或网络名！`,
+      });
+    }
+  }
+
+  // E010: Direct power-to-ground short (on same component's supply+ground pins, or co-located/same-net VCC & GND flags)
+  const seenE010Nets = new Set<string>();
+  for (const comp of netlist.components) {
+    if (comp.dnp || comp.pins.length < 2) continue;
+    const supplyNets = new Map<string, string[]>();
+    const gndNets = new Map<string, string[]>();
+    for (const p of comp.pins) {
+      const net = p.net.trim();
+      const pn = p.name.trim();
+      if (!net || !pn) continue;
+      const nUp = net.toUpperCase();
+      if (IC_SUPPLY_PIN_RE.test(pn)) {
+        const arr = supplyNets.get(nUp) ?? [];
+        arr.push(`${p.number}(${pn})`);
+        supplyNets.set(nUp, arr);
+      } else if (STRICT_GND_PIN_RE.test(pn)) {
+        const arr = gndNets.get(nUp) ?? [];
+        arr.push(`${p.number}(${pn})`);
+        gndNets.set(nUp, arr);
+      }
+    }
+    for (const [nUp, sPins] of supplyNets.entries()) {
+      const gPins = gndNets.get(nUp);
+      if (!gPins) continue;
+      if (seenE010Nets.has(`${comp.designator.toUpperCase()}:${nUp}`)) continue;
+      seenE010Nets.add(`${comp.designator.toUpperCase()}:${nUp}`);
+      issues.push({
+        code: 'E010',
+        severity: 'error',
+        net: nUp,
+        refs: [comp.designator],
+        detail: `电源与地直接短接 (E010): 器件 ${comp.designator} 的供电引脚 [${sPins.join(', ')}] 与接地引脚 [${gPins.join(', ')}] 连在同一网络 "${nUp}" 上！`,
+      });
+    }
+  }
+  if (pageFlags && pageFlags.length >= 2) {
+    const vccFlags = pageFlags.filter((f) => f.kind === 'VCC');
+    const gndFlags = pageFlags.filter((f) => f.kind === 'GND' || f.kind === 'AGND' || f.kind === 'PGND');
+    for (const vf of vccFlags) {
+      for (const gf of gndFlags) {
+        const sameSpot = Math.abs(vf.x - gf.x) <= 1 && Math.abs(vf.y - gf.y) <= 1;
+        const sameNet = Boolean(vf.net && gf.net && vf.net.trim().toUpperCase() === gf.net.trim().toUpperCase());
+        if (!sameSpot && !sameNet) continue;
+        const key = `FLAG:${vf.net.toUpperCase()}:${gf.net.toUpperCase()}:${roundHalf(vf.x)},${roundHalf(vf.y)}`;
+        if (seenE010Nets.has(key)) continue;
+        seenE010Nets.add(key);
+        issues.push({
+          code: 'E010',
+          severity: 'error',
+          net: vf.net || gf.net,
+          refs: [],
+          detail: `电源与地旗标短接 (E010): 电源旗标 "${vf.net || 'VCC'}" 与地旗标 "${gf.net || gf.kind}" ${sameSpot ? `重合于 (${roundHalf(vf.x)},${roundHalf(vf.y)})` : '绑定至同一网络'}，将导致电源对地短路！`,
+        });
+      }
+    }
+  }
+
+  // E011: Optocoupler / digital isolator primary & secondary sides share the same GND net
+  for (const comp of netlist.components) {
+    if (comp.dnp || comp.pins.length < 4) continue;
+    const des = comp.designator.trim();
+    const descHay = `${comp.part ?? ''} ${comp.value ?? ''} ${comp.description ?? ''}`;
+    const hasOptoPinNames =
+      comp.pins.some((p) => /^(?:A|ANODE|LED_?A)$/i.test(p.name.trim())) &&
+      comp.pins.some((p) => /^(?:C|COL|COLLECTOR|E|EMIT|EMITTER)$/i.test(p.name.trim()));
+    const isOptoOrIso = OPTO_ISOLATOR_RE.test(descHay) || (comp.pins.length === 4 && /^(?:U|OC|OP|ISO)\d+$/i.test(des) && hasOptoPinNames);
+    if (!isOptoOrIso) continue;
+
+    const priGnds = new Set<string>();
+    const secGnds = new Set<string>();
+    for (const p of comp.pins) {
+      const net = p.net.trim();
+      if (!net || !isGroundNetName(net)) continue;
+      const pn = p.name.trim();
+      const num = p.number.trim();
+      const isPri = OPTO_PRI_PIN_RE.test(pn) || (comp.pins.length === 4 && (num === '1' || num === '2'));
+      const isSec = OPTO_SEC_PIN_RE.test(pn) || (comp.pins.length === 4 && (num === '3' || num === '4'));
+      if (isPri && !isSec) priGnds.add(net.toUpperCase());
+      else if (isSec && !isPri) secGnds.add(net.toUpperCase());
+    }
+    for (const sharedGnd of priGnds) {
+      if (secGnds.has(sharedGnd)) {
+        issues.push({
+          code: 'E011',
+          severity: 'error',
+          net: sharedGnd,
+          refs: [des],
+          detail: `隔离器件原副边共地 (E011): 光耦/隔离器 ${des} 的原边与副边共同接到了同一个地网 "${sharedGnd}"，隔离失效！请确认是否误用同一地符号。`,
+        });
+      }
+    }
+  }
+
+  // Helper: check if a resistor on `netName` bridges to GND or VCC
+  const netHasResistorTo = (netName: string, targetKind: 'GND' | 'VCC'): boolean => {
+    const netUp = netName.trim().toUpperCase();
+    const netPins = netlist.nets.get(netName) ?? Array.from(netlist.nets.entries()).find(([k]) => k.trim().toUpperCase() === netUp)?.[1];
+    if (!netPins) return false;
+    for (const np of netPins) {
+      if (np.dnp) continue;
+      const peer = compByDes.get(np.designator.toUpperCase());
+      if (!peer || peer.dnp) continue;
+      if (!/^(?:R|RN|RP)\d+$/i.test(peer.designator)) continue;
+      for (const op of peer.pins) {
+        const on = op.net.trim();
+        if (!on || on.toUpperCase() === netUp) continue;
+        if (targetKind === 'GND' && isGroundNetName(on)) return true;
+        if (targetKind === 'VCC' && classifyPowerOrGroundNet(on) === 'VCC') return true;
+      }
+    }
+    return false;
+  };
+
+  // I003: USB Type-C CC1/CC2 missing pulldown resistor to GND (and not routed to an active PD/USB IC)
+  for (const comp of netlist.components) {
+    if (comp.dnp) continue;
+    const des = comp.designator.trim();
+    const descHay = `${des} ${comp.part ?? ''} ${comp.value ?? ''} ${comp.description ?? ''}`;
+    const ccPins = comp.pins.filter((p) => TYPEC_CC_PIN_RE.test(p.name.trim()));
+    if (ccPins.length === 0) continue;
+    if (!/^(?:J|USB|CN|CON|P)\d+$/i.test(des) && !TYPEC_CONN_RE.test(descHay)) continue;
+
+    const badCcPins: string[] = [];
+    for (const cp of ccPins) {
+      const net = cp.net.trim();
+      if (!net) {
+        badCcPins.push(`${cp.number}(${cp.name.trim()})[悬空]`);
+        continue;
+      }
+      if (netHasResistorTo(net, 'GND')) continue;
+      const netPins = netlist.nets.get(net) ?? [];
+      const hasPdOrControllerIc = netPins.some((np) => !np.dnp && np.designator.toUpperCase() !== des.toUpperCase() && /^U\d+$/i.test(np.designator));
+      if (!hasPdOrControllerIc) {
+        badCcPins.push(`${cp.number}(${cp.name.trim()})->${net}`);
+      }
+    }
+    if (badCcPins.length > 0) {
+      issues.push({
+        code: 'I003',
+        severity: 'warning',
+        refs: [des],
+        detail: `Type-C CC 脚缺下拉 (I003): ${des} 的 [${badCcPins.join(', ')}] 未检测到对 GND 下拉电阻（如 5.1kΩ）也未接入 PD 控制芯片，C-to-C 线供电可能无法出 5V！`,
+      });
+    }
+  }
+
+  // I004: Typical open-drain pins missing pull-up to VCC, or MCU NRST left floating
+  const seenOpenDrainNets = new Set<string>();
+  for (const comp of netlist.components) {
+    if (comp.dnp || !/^U\d+$/i.test(comp.designator) || comp.pins.length < 4) continue;
+    const des = comp.designator.trim();
+    for (const p of comp.pins) {
+      const pn = p.name.trim();
+      const net = p.net.trim();
+      if (!pn) continue;
+
+      if (comp.pins.length >= 16 && MCU_NRST_PIN_RE.test(pn)) {
+        const netPins = net ? (netlist.nets.get(net) ?? []).filter((x) => !x.dnp) : [];
+        if (!net || netPins.length <= 1) {
+          issues.push({
+            code: 'I004',
+            severity: 'warning',
+            ...(net ? { net } : {}),
+            refs: [des],
+            detail: `MCU 复位脚悬空 (I004): ${des}.${p.number}(${pn}) 未连接外部上拉/去耦/复位电路，请核实芯片是否内置复位电路或有意留空。`,
+          });
+        }
+        continue;
+      }
+
+      if (!net || !OPEN_DRAIN_PIN_RE.test(pn)) continue;
+      if (classifyPowerOrGroundNet(net) || isGroundNetName(net)) continue;
+      const nUp = net.toUpperCase();
+      if (seenOpenDrainNets.has(nUp)) continue;
+      const netPins = (netlist.nets.get(net) ?? []).filter((x) => !x.dnp);
+      if (netPins.length < 2) continue;
+      if (!netHasResistorTo(net, 'VCC')) {
+        seenOpenDrainNets.add(nUp);
+        issues.push({
+          code: 'I004',
+          severity: 'warning',
+          net,
+          refs: Array.from(new Set(netPins.map((x) => x.designator))),
+          detail: `开漏/I2C 引脚缺上拉电阻 (I004): 网络 "${net}"（含 ${des}.${p.number} ${pn}）未检测到对电源轨的上拉电阻（若确认依赖 MCU 内部上拉或外部模块上拉可忽略）。`,
+        });
+      }
+    }
+  }
+
   return issues;
 }
 
@@ -2331,7 +2637,7 @@ function buildDraftJudgePageInput(
       x: lb.x,
       y: lb.y,
       text: lb.text,
-      bbox: estimateTextBBox(lb.x, lb.y, lb.text, 10),
+      bbox: estimateSchematicTextBBox(lb.x, lb.y, lb.text, 10),
     })),
     ...(parsedNetlist ? { netPins: parsedNetlist.nets } : {}),
   };
@@ -2564,8 +2870,17 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
   const totalOrphanWires = pageReports.reduce((s, r) => s + r.geometry.orphan_wire_ids.length, 0);
   const totalDanglingWireStubs = pageReports.reduce((s, r) => s + r.geometry.dangling_wire_stubs.length, 0);
   const totalWireIntrusions = pageReports.reduce((s, r) => s + r.geometry.wire_intrusion_issues.length, 0);
+  const totalPinExitBends = pageReports.reduce((s, r) => s + r.geometry.pin_exit_bends_count, 0);
+  const totalCrossingSites = pageReports.reduce((s, r) => s + r.geometry.wire_crossings.crossing_sites, 0);
+  const totalWireSegments = pageReports.reduce((s, r) => s + r.geometry.wire_crossings.total_wire_segments, 0);
+  const aggregateWireCrossings: WireCrossingStats = {
+    crossing_sites: totalCrossingSites,
+    total_wire_segments: totalWireSegments,
+    crossing_ratio: totalWireSegments > 0 ? Number((totalCrossingSites / totalWireSegments).toFixed(4)) : 0,
+  };
   const anyOverflow = pageReports.some((r) => r.geometry.sheet_overflow);
 
+  const drcChecked = Boolean(drc && 'ok' in drc && drc.ok === true);
   const drcErrors = drc && 'error_count' in drc ? (drc.error_count ?? 0) : 0;
   const drcWarnings = drc && 'warning_count' in drc ? (drc.warning_count ?? 0) : 0;
   const bpHardIssues =
@@ -2642,11 +2957,50 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     }
   }
 
+  const allPageFlags: AuditPageFlagRecord[] = collectedPages.flatMap((pd) =>
+    pd.flagsAndPorts
+      .filter((fp) => fp.kind === 'netflag')
+      .map((fp) => {
+        const railKind = classifyPowerOrGroundNet(fp.net);
+        const flagKind: AuditPageFlagRecord['kind'] =
+          railKind === 'GND' || isGroundNetName(fp.net) || /gnd|vss/i.test(fp.componentName)
+            ? 'GND'
+            : railKind === 'VCC' || /power|vcc|vdd/i.test(fp.componentName)
+              ? 'VCC'
+              : 'NET';
+        return {
+          kind: flagKind,
+          net: fp.net,
+          x: fp.x,
+          y: fp.y,
+        };
+      }),
+  );
   const electricalIntentIssues = parsedNetlist
-    ? analyzeElectricalIntent(parsedNetlist, pinDirectionMap)
+    ? analyzeElectricalIntent(parsedNetlist, pinDirectionMap, allPageFlags)
     : [];
   const electricalIntentErrors = electricalIntentIssues.filter((i) => i.severity === 'error').length;
   const electricalIntentWarnings = electricalIntentIssues.filter((i) => i.severity === 'warning').length;
+  const unnamedVoltageRails = parsedNetlist ? detectUnnamedVoltagePowerRails(parsedNetlist) : [];
+  const verdictInfo = computeSchematicAuditVerdict({
+    netlistError,
+    drcRequested: shouldRunDrc,
+    drcChecked,
+    drcErrors,
+    drcWarnings,
+    bpHardIssues,
+    electricalIntentErrors,
+    electricalIntentWarnings,
+    outOfSheet: totalOutOfSheet,
+    overlaps: totalOverlaps,
+    wireIntrusions: totalWireIntrusions,
+    officialOverlaps: officialOverlaps.length,
+    danglingPorts: danglingPorts.length,
+    danglingWireStubs: totalDanglingWireStubs,
+    orphanWires: totalOrphanWires,
+    pinExitBends: totalPinExitBends,
+    unnamedVoltageRails,
+  });
 
   // 挂载点 ④：按 BOM + 网名提取 ≤ 3 条针对性审图经验清单
   let lessonChecklist: Array<{ lesson_id: string; title: string; matched_by: string; check: string }> = [];
@@ -2730,6 +3084,9 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
     scope,
     pages_audited: pageReports.length,
     summary: {
+      audit_verdict: verdictInfo.verdict,
+      ...(verdictInfo.blockers.length > 0 ? { blockers: verdictInfo.blockers } : {}),
+      ...(verdictInfo.open_items.length > 0 ? { open_items: verdictInfo.open_items } : {}),
       drc_errors: drcErrors,
       drc_warnings: drcWarnings,
       blueprint_hard_issues: bpHardIssues,
@@ -2741,8 +3098,11 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       orphan_wires: totalOrphanWires,
       dangling_wire_stubs: totalDanglingWireStubs,
       wire_intrusion_issues: totalWireIntrusions,
+      pin_exit_bends: totalPinExitBends,
+      wire_crossings: aggregateWireCrossings,
       electrical_intent_errors: electricalIntentErrors,
       electrical_intent_warnings: electricalIntentWarnings,
+      ...(unnamedVoltageRails.length > 0 ? { unnamed_voltage_rails: unnamedVoltageRails } : {}),
       sheet_overflow: anyOverflow,
       recommended_tidy_ops: recommendedTidyOps,
       ...(draftJudgeAggregate ? { draft_judge_readability_score: draftJudgeAggregate.min_readability_score } : {}),
@@ -2754,6 +3114,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       drc,
       dangling_ports: danglingPorts,
       single_pin_nets: singlePinNets.slice(0, 40),
+      ...(unnamedVoltageRails.length > 0 ? { unnamed_voltage_rails: unnamedVoltageRails } : {}),
       ...(electricalIntentIssues.length > 0 ? { electrical_intent_issues: electricalIntentIssues } : {}),
       ...(lessonChecklist.length > 0 ? { lesson_checklist: lessonChecklist } : {}),
       ...(officialOverlaps.length > 0 ? { official_overlaps: officialOverlaps } : {}),
@@ -3442,7 +3803,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
           : draftJudgeClusterOrder
         : undefined;
     const effectiveGap =
-      input.module_gap ?? (mode === 'reflow' && discovery.clusters.length >= 2 ? 150 : undefined);
+      input.module_gap ?? (mode === 'reflow' && discovery.clusters.length >= 2 ? 95 : undefined);
 
     let plan = planHomingAndReflow(layoutBoxes, effectiveSafeArea, {
       mode,
@@ -3452,17 +3813,28 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     });
     notes.push(...plan.notes);
 
-    // Wall-free draft desk payoff: when `reflow_modules` overflows the current sheet and a standard larger sheet
-    // (A3 -> A2 -> A1 -> A0) cleanly fits all rigid blocks with generous breathing room, auto-enlarge the sheet!
+    // Wall-free draft desk payoff:
+    // 1) When `reflow_modules` overflows the current sheet, auto-enlarge to the tightest standard sheet (A3 -> A2 -> A1 -> A0).
+    // 2) When the current sheet is oversized (e.g. A2/A1 with huge empty margins) and all real post-wiring blocks
+    //    fit cleanly inside A3 with generous breathing room (>= 95 gap), right-size back to A3 so no half-page desert remains!
     const allowAutoEnlarge = opSet.has('reflow_modules') && input.auto_enlarge_sheet !== false;
     const suggestedPresetKey = plan.suggested_sheet_size?.trim().toUpperCase();
+    const currentSizeKey = (effectiveSafeArea.page_size ?? '').trim().toUpperCase();
+    const canAutoRightSizeToA3 =
+      allowAutoEnlarge &&
+      !plan.sheet_overflow &&
+      !(Array.isArray(input.explicit_moves) && input.explicit_moves.length > 0) &&
+      (currentSizeKey === 'A2' || currentSizeKey === 'A1') &&
+      'A3' in SHEET_PRESETS;
     const canAutoEnlargeTo =
       allowAutoEnlarge &&
       plan.sheet_overflow &&
       suggestedPresetKey &&
       suggestedPresetKey in SHEET_PRESETS
         ? suggestedPresetKey
-        : undefined;
+        : canAutoRightSizeToA3
+          ? 'A3'
+          : undefined;
 
     if (canAutoEnlargeTo) {
       const preset = SHEET_PRESETS[canAutoEnlargeTo];
@@ -3493,7 +3865,11 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         clusterOrder: input.cluster_order ?? defaultReflowOrder,
         explicitMoves: input.explicit_moves,
       });
-      if (!enlargedPlan.sheet_overflow) {
+      const meetsRightSizeBar =
+        !enlargedPlan.sheet_overflow &&
+        (!canAutoRightSizeToA3 || enlargedPlan.used_gap >= Math.min(90, effectiveGap ?? 95));
+      if (meetsRightSizeBar) {
+        const verb = canAutoRightSizeToA3 ? '收紧适配为' : '升级为';
         if (!dryRun) {
           const updRes = await configureSchematicPageProperties(
             bridge,
@@ -3506,17 +3882,17 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
             effectiveSafeArea = updRes.canvas ?? nextSafeArea;
             plan = enlargedPlan;
             notes.push(
-              `已自动将图幅从 ${pageData.safeArea.page_size ?? 'A4'} 升级为 ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
+              `已自动将图幅从 ${pageData.safeArea.page_size ?? 'A4'} ${verb} ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
             );
           } else {
-            notes.push(`尝试自动升级图幅至 ${canAutoEnlargeTo} 失败：${updRes.error ?? '未知错误'}`);
+            notes.push(`尝试自动调整图幅至 ${canAutoEnlargeTo} 失败：${updRes.error ?? '未知错误'}`);
           }
         } else {
           enlargedSheetTo = canAutoEnlargeTo;
           effectiveSafeArea = nextSafeArea;
           plan = enlargedPlan;
           notes.push(
-            `[dry_run] 执行时将自动把图幅升级至 ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
+            `[dry_run] 执行时将自动把图幅${verb} ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
           );
         }
       }

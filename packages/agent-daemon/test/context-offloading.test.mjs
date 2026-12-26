@@ -11,6 +11,8 @@ test.after(() => loader.unregister());
 const offloadMod = await loader.import('../../agent-assets/extensions/eda-tools/offload.ts', import.meta.url);
 const slimMod = await loader.import('../../agent-assets/extensions/eda-tools/interactiveSlim.ts', import.meta.url);
 const schSlimMod = await loader.import('../../agent-assets/extensions/eda-tools/schSlim.ts', import.meta.url);
+await loader.import('../../agent-assets/extensions/eda-tools/schBlocks.ts', import.meta.url);
+await loader.import('../../agent-assets/extensions/eda-tools/schScriptAgent.ts', import.meta.url);
 const extMod = await loader.import('../../agent-assets/extensions/eda-tools/index.ts', import.meta.url);
 // Hard-require YAML parser so round-trip fidelity can NEVER be silently skipped
 const yamlPkg = await import('../../protocol/node_modules/yaml/dist/index.js');

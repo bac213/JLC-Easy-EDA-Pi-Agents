@@ -2068,30 +2068,78 @@ interface OfficialPdfCandidate {
   url: string;
 }
 
-const TRUSTED_VENDOR_DOMAINS: ReadonlyArray<{ vendor: string; hostPart: string }> = [
-  { vendor: 'TI', hostPart: 'ti.com' },
-  { vendor: 'ST', hostPart: 'st.com' },
-  { vendor: 'ADI', hostPart: 'analog.com' },
-  { vendor: 'NXP', hostPart: 'nxp.com' },
-  { vendor: 'Nexperia', hostPart: 'nexperia.com' },
-  { vendor: 'onsemi', hostPart: 'onsemi.com' },
-  { vendor: 'Diodes', hostPart: 'diodes.com' },
-  { vendor: 'Espressif', hostPart: 'espressif.com' },
-  { vendor: 'Microchip', hostPart: 'microchip.com' },
-  { vendor: 'Infineon', hostPart: 'infineon.com' },
-  { vendor: 'Sensirion', hostPart: 'sensirion.com' },
-  { vendor: 'Bosch', hostPart: 'bosch-sensortec.com' },
-  { vendor: 'Rohm', hostPart: 'rohm.com' },
-  { vendor: 'Vishay', hostPart: 'vishay.com' },
-  { vendor: 'MPS', hostPart: 'monolithicpower.com' },
-  { vendor: 'Richtek', hostPart: 'richtek.com' },
-  { vendor: 'Winbond', hostPart: 'winbond.com' },
-  { vendor: 'Semtech', hostPart: 'semtech.com' },
-  { vendor: 'GigaDevice', hostPart: 'gigadevice.com' },
-  { vendor: 'SGMICRO', hostPart: 'sg-micro.com' },
-  { vendor: 'WCH', hostPart: 'wch.cn' },
-  { vendor: 'LCSC', hostPart: 'datasheet.lcsc.com' },
+const TRUSTED_VENDOR_DOMAINS: ReadonlyArray<{ vendor: string; hostPart: string; tier?: 'official' | 'mirror' }> = [
+  { vendor: 'TI', hostPart: 'ti.com', tier: 'official' },
+  { vendor: 'ST', hostPart: 'st.com', tier: 'official' },
+  { vendor: 'ADI', hostPart: 'analog.com', tier: 'official' },
+  { vendor: 'Renesas', hostPart: 'renesas.com', tier: 'official' },
+  { vendor: 'NXP', hostPart: 'nxp.com', tier: 'official' },
+  { vendor: 'Nexperia', hostPart: 'nexperia.com', tier: 'official' },
+  { vendor: 'onsemi', hostPart: 'onsemi.com', tier: 'official' },
+  { vendor: 'Diodes', hostPart: 'diodes.com', tier: 'official' },
+  { vendor: 'Espressif', hostPart: 'espressif.com', tier: 'official' },
+  { vendor: 'Microchip', hostPart: 'microchip.com', tier: 'official' },
+  { vendor: 'Infineon', hostPart: 'infineon.com', tier: 'official' },
+  { vendor: 'Sensirion', hostPart: 'sensirion.com', tier: 'official' },
+  { vendor: 'Bosch', hostPart: 'bosch-sensortec.com', tier: 'official' },
+  { vendor: 'Rohm', hostPart: 'rohm.com', tier: 'official' },
+  { vendor: 'Vishay', hostPart: 'vishay.com', tier: 'official' },
+  { vendor: 'MPS', hostPart: 'monolithicpower.com', tier: 'official' },
+  { vendor: 'Richtek', hostPart: 'richtek.com', tier: 'official' },
+  { vendor: 'Winbond', hostPart: 'winbond.com', tier: 'official' },
+  { vendor: 'Semtech', hostPart: 'semtech.com', tier: 'official' },
+  { vendor: 'GigaDevice', hostPart: 'gigadevice.com', tier: 'official' },
+  { vendor: 'SGMICRO', hostPart: 'sg-micro.com', tier: 'official' },
+  { vendor: 'WCH', hostPart: 'wch.cn', tier: 'official' },
+  { vendor: 'DigiKey', hostPart: 'media.digikey.com', tier: 'mirror' },
+  { vendor: 'LCSC', hostPart: 'datasheet.lcsc.com', tier: 'mirror' },
 ];
+
+const BOT_GATED_DISTRIBUTOR_HOSTS = ['mouser.com', 'mouser.cn', 'arrow.com', 'farnell.com', 'element14.com'] as const;
+
+export function isDirectPdfSearchUrl(url: string): boolean {
+  const lowerUrl = url.trim().toLowerCase();
+  return (
+    lowerUrl.endsWith('.pdf') ||
+    lowerUrl.includes('.pdf?') ||
+    lowerUrl.includes('/lit/ds/') ||
+    lowerUrl.includes('/resource/en/datasheet/') ||
+    lowerUrl.includes('/document/dst/') ||
+    lowerUrl.includes('/document/dsh/') ||
+    lowerUrl.includes('ww1.microchip.com/downloads/') ||
+    lowerUrl.includes('infineon.com/dgdl/')
+  );
+}
+
+export function rankSearchedPdfCandidates(
+  results: ReadonlyArray<{ url?: string }>,
+): Array<OfficialPdfCandidate & { score: number }> {
+  const scored: Array<OfficialPdfCandidate & { score: number }> = [];
+  const seen = new Set<string>();
+  for (const r of results) {
+    const url = r.url?.trim();
+    if (!url || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    let host = '';
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    if (!isDirectPdfSearchUrl(url)) continue;
+    seen.add(url);
+
+    const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
+    const isBotGated = BOT_GATED_DISTRIBUTOR_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+    const score = trusted ? (trusted.tier === 'mirror' ? 7 : 10) : isBotGated ? 0 : 2;
+    scored.push({
+      vendor: trusted?.vendor ?? host,
+      url,
+      score,
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
 
 /**
  * Derive progressively stripped part base names (e.g. TPS61023DRLR -> [TPS61023DRLR, TPS61023],
@@ -2305,6 +2353,9 @@ async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdf
   const searchTerms = buildPartBaseVariants(mpn).slice(0, 2);
   if (searchTerms.length === 0) return [];
 
+  const merged: Array<OfficialPdfCandidate & { score: number }> = [];
+  const seenUrls = new Set<string>();
+
   for (const term of searchTerms) {
     try {
       const res = await unifiedWebSearch({
@@ -2313,40 +2364,85 @@ async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdf
       });
       if (!res.ok || res.results.length === 0) continue;
 
-      const scored: Array<OfficialPdfCandidate & { score: number }> = [];
-      for (const r of res.results) {
-        const url = r.url?.trim();
-        if (!url || !/^https?:\/\//i.test(url)) continue;
-        let host = '';
-        try {
-          host = new URL(url).hostname.toLowerCase();
-        } catch {
-          continue;
-        }
-        const lowerUrl = url.toLowerCase();
-        const isDirectPdf =
-          lowerUrl.endsWith('.pdf') ||
-          lowerUrl.includes('.pdf?') ||
-          lowerUrl.includes('/lit/ds/') ||
-          lowerUrl.includes('/resource/en/datasheet/');
-        if (!isDirectPdf) continue;
-
-        const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
-        scored.push({
-          vendor: trusted?.vendor ?? host,
-          url,
-          score: trusted ? 10 : 1,
-        });
+      const ranked = rankSearchedPdfCandidates(res.results);
+      for (const item of ranked) {
+        if (seenUrls.has(item.url)) continue;
+        seenUrls.add(item.url);
+        merged.push(item);
       }
-      if (scored.length > 0) {
-        scored.sort((a, b) => b.score - a.score);
-        return scored.slice(0, 4).map(({ vendor, url }) => ({ vendor, url }));
+
+      // Only stop early if we already found at least 1 high-confidence official/mirror PDF (never stop on a lone Mouser hit!)
+      if (merged.some((c) => c.score >= 7)) {
+        break;
       }
     } catch {
       continue;
     }
   }
-  return [];
+
+  merged.sort((a, b) => b.score - a.score);
+  return merged.slice(0, 6).map(({ vendor, url }) => ({ vendor, url }));
+}
+
+async function resolveLcscIdsByMpnFallback(mpn: string): Promise<string[]> {
+  const variants = buildPartBaseVariants(mpn).slice(0, 2);
+  if (variants.length === 0) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const addId = (id: string) => {
+    const norm = normalizeLcscId(id);
+    if (!norm || !LCSC_ID_RE.test(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    found.push(norm);
+  };
+
+  // 1. Local SQLite catalog (0ms)
+  try {
+    const store = getLcscCatalogStore();
+    for (const term of variants) {
+      const qr = store.queryCatalog({ query: term, limit: 6 });
+      const upperTerm = term.toUpperCase();
+      for (const item of qr.results) {
+        const modelUp = (item.model || '').trim().toUpperCase();
+        if (modelUp && (modelUp === upperTerm || modelUp.startsWith(upperTerm))) {
+          addId(item.lcsc_id);
+        }
+      }
+      if (found.length >= 2) break;
+    }
+  } catch {
+    // ignore local store lookup error
+  }
+
+  // 2. Domestic official pro.lceda.cn search fallback
+  if (found.length < 2) {
+    for (const term of variants) {
+      try {
+        const res = await fetch(
+          `https://pro.lceda.cn/api/eda/product/search?keyword=${encodeURIComponent(term)}&pageSize=6&currPage=1`,
+          {
+            headers: { 'User-Agent': BROWSER_UA, Referer: 'https://pro.lceda.cn/' },
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+        if (!res.ok) continue;
+        const json = (await res.json()) as { result?: { productList?: Array<Record<string, unknown>> } };
+        const upperTerm = term.toUpperCase();
+        for (const raw of json.result?.productList ?? []) {
+          const parsed = parseProLcedaProduct(raw);
+          if (!parsed) continue;
+          const modelUp = (parsed.mpn || '').trim().toUpperCase();
+          if (modelUp && (modelUp === upperTerm || modelUp.startsWith(upperTerm))) {
+            addId(parsed.code);
+          }
+        }
+        if (found.length >= 2) break;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return found.slice(0, 3);
 }
 
 function extractDetailPdfCandidates(detail: Record<string, unknown> | null): OfficialPdfCandidate[] {
@@ -2708,7 +2804,7 @@ export async function fetchDatasheet(
     }
 
     // Final fallback: discover official PDF URL via unifiedWebSearch for other vendors
-    // (Microchip, Infineon, Sensirion, Bosch, Rohm, Vishay, MPS, GigaDevice, SGMICRO, Winbond, Semtech, etc.)
+    // (Renesas, Microchip, Infineon, Sensirion, Bosch, Rohm, Vishay, MPS, GigaDevice, SGMICRO, Winbond, Semtech, etc.)
     if (!downloadedBuf && mpn && !hasExplicitUrl) {
       const searched = await discoverOfficialPdfViaWebSearch(mpn);
       for (const c of searched) {
@@ -2722,6 +2818,35 @@ export async function fetchDatasheet(
           break;
         }
         errors.push(`${c.vendor}: ${res.reason}`);
+      }
+    }
+
+    // Pure-MPN LCSC fallback: when caller only passed `mpn` (no `lcsc_id`) and official/web sources all failed,
+    // resolve a matching LCSC C-number from local catalog / pro.lceda.cn and try LCSC/JLCPCB PDF mirrors.
+    if (!downloadedBuf && !normalizedLcsc && mpn && !hasExplicitUrl && !preferOfficial) {
+      const resolvedLcscIds = await resolveLcscIdsByMpnFallback(mpn);
+      for (const fbLcsc of resolvedLcscIds) {
+        const [wmscFb, jlcFb] = await Promise.all([
+          fetchWmscLcscDetailWithDiag(fbLcsc, 2),
+          fetchJlcpcbDetailWithDiag(fbLcsc, 2),
+        ]);
+        const fbCandidates = [
+          ...extractDetailPdfCandidates(wmscFb.detail),
+          ...extractDetailPdfCandidates(jlcFb.detail),
+        ];
+        for (const c of fbCandidates) {
+          if (seenUrls.has(c.url)) continue;
+          seenUrls.add(c.url);
+          const res = await tryDownloadValidPdf(c.url, 16000, 0, { maxAttempts: 2, retryOn5xx: true });
+          if (res.ok) {
+            downloadedBuf = res.buf;
+            sourceLabel = `${c.vendor}(${fbLcsc})`;
+            sourceUrl = res.resolvedUrl || c.url;
+            break;
+          }
+          errors.push(`${c.vendor}(${fbLcsc}): ${res.reason}`);
+        }
+        if (downloadedBuf) break;
       }
     }
 

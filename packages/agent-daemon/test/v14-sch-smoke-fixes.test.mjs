@@ -282,7 +282,7 @@ test('4. Shared horizontal power/filter rail coalesces horizontal feeder + verti
 
 test('5. Anti-U-loop guard does NOT falsely skip coord-to-pin corridor wires (T2 TP12 regression)', async () => {
   const createdWires = [
-    // Unrelated foreign-net horizontal wire passing near (400,420) and (440,420)
+    // The original fixture runs directly over both endpoints. Reject the short first.
     { primitiveId: 'w_other', line: [380, 420, 460, 420], net: 'OTHER_NET' },
   ];
   let seq = 0;
@@ -313,9 +313,13 @@ test('5. Anti-U-loop guard does NOT falsely skip coord-to-pin corridor wires (T2
     },
   };
 
-  const res = await connectSchematicNets(mockBridge, {
-    wires: [{ from: '400,420', to: 'R16.1', net: 'BT_SIG' }],
-  });
+  const corridor = { wires: [{ from: '400,420', to: 'R16.1', net: 'BT_SIG' }] };
+  const blocked = await connectSchematicNets(mockBridge, corridor);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.errors.join(' '), /短接/);
+  assert.equal(createdWires.length, 1);
+  createdWires[0].line = [380, 440, 460, 440];
+  const res = await connectSchematicNets(mockBridge, corridor);
   assert.equal(res.ok, true);
   assert.ok(!(res.style_corrections ?? []).some((s) => s.includes('防自环跳过')), 'coord->pin corridor must not be skipped');
   assert.equal(res.created.wires, 1, 'coord->pin wire must actually be created');
@@ -625,7 +629,7 @@ test('10. Pin-exit gate guard prevents USB-C J1 B7/A6/A7/B6 interleaved D+/D- fo
   assert.equal(overlap.length, 0, `D+ and D- wires must NOT physically short! segs=${JSON.stringify(allSegs)}`);
 });
 
-test('11. Instant 0ms 物理短路告警 fires when manual direct wire overlaps foreign wire', async () => {
+test('11. Manual direct foreign-wire overlap is rejected before writing', async () => {
   const createdWires = [{ primitiveId: 'w_ivrn', line: [560, 750, 560, 960], net: '' }];
   let seq = 0;
   const mockBridge = {
@@ -657,14 +661,13 @@ test('11. Instant 0ms 物理短路告警 fires when manual direct wire overlaps 
   assert.equal(res2.ok, true);
 
   // Clean interior collinear hit: start at (560, 700) [not on w_ivrn] -> end at (560, 980) [not on w_ivrn], overlapping [560,750..960]
+  const before = createdWires.length;
   const res3 = await connectSchematicNets(mockBridge, {
     wires: [{ from: '560,700', to: '560,980', style: 'direct' }],
   });
-  assert.equal(res3.ok, true);
-  assert.ok(
-    (res3.style_warnings ?? []).some((w) => w.includes('物理短路告警')),
-    `expected instant 物理短路告警 for collinear foreign-wire overlap, got ${JSON.stringify(res3.style_warnings)}`,
-  );
+  assert.equal(res3.ok, false);
+  assert.match(res3.errors.join(' '), /短路拦截/);
+  assert.equal(createdWires.length, before);
 });
 
 test('12. Delete netflag cleans dedicated stub wire (preserving shared rails) AND bend_y staggers adjacent pins without shorting', async () => {

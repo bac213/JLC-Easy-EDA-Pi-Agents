@@ -24,7 +24,10 @@ import {
 } from '../ml/modelRegistry.js';
 import {
   dirVectorFromRotation,
+  estimateDraftComponentEnvelope,
+  mergeBBoxes,
   normalizeRotation90,
+  roundHalf,
   transformLocalBBox,
   transformLocalPoint,
   type BBox,
@@ -1047,8 +1050,6 @@ function extractWeavePatterns(
   const patterns = new Map<number, WeavePatternInfo>();
   const nC = comps.length;
   const netByName = new Map(nets.map((n) => [n.name, n]));
-  const multiPinIndices = comps.filter((c) => c.pins.length >= 3).map((c) => c.idx);
-  const multiPinSet = new Set(multiPinIndices);
 
   const compSigNets: InternalDraftNet[][] = Array.from({ length: nC }, () => []);
   const compPwrNets: InternalDraftNet[][] = Array.from({ length: nC }, () => []);
@@ -1068,6 +1069,20 @@ function extractWeavePatterns(
       }
     }
   }
+
+  // Functional 2-terminal multi-pin leaves (e.g. 4-pin tactile switches SW1/SW2 with 1 signal net + GND/PWR):
+  // never promote these to top-level IC anchors — keep them attached right on their signal pin branch!
+  const isTwoTerminalLeafMultiPin = (ci: number): boolean => {
+    const c = comps[ci];
+    if (!c || c.pins.length < 3 || c.pins.length > 6) return false;
+    if (c.category === 'IC' || c.category === 'CONN' || c.category === 'XTAL') return false;
+    return compSigNets[ci].length === 1 && (compHasPwr[ci] || compHasGnd[ci]);
+  };
+
+  const multiPinIndices = comps
+    .filter((c) => c.pins.length >= 3 && !isTwoTerminalLeafMultiPin(c.idx))
+    .map((c) => c.idx);
+  const multiPinSet = new Set(multiPinIndices);
 
   const findAnchorPinOnNet = (
     anchorIdx: number,
@@ -1248,6 +1263,64 @@ function extractWeavePatterns(
     }
   }
 
+  // 4b. Direct 1-hop leaf switches/shunts (e.g. 4-pin tactile switch directly on MCU GPIO + GND)
+  //     and 2-hop series branch leaves (e.g. SW1 -> R6 -> U3.5, SW2 -> R8 -> U3.9, C11 -> R10/Y1 -> U1.10)
+  for (const c of comps) {
+    const ci = c.idx;
+    if (patterns.has(ci)) continue;
+    const isLeafMulti = isTwoTerminalLeafMultiPin(ci);
+    if (!isLeafMulti && c.pins.length !== 2) continue;
+    if (!(compHasPwr[ci] || compHasGnd[ci]) || compSigNets[ci].length !== 1) continue;
+
+    const snet = compSigNets[ci][0];
+    // 1-hop direct to primary multi-pin anchor (for leaf switches skipped by the 2-pin loop)
+    if (isLeafMulti) {
+      const ancCands = snet.compIndices.filter((x) => multiPinSet.has(x));
+      if (ancCands.length > 0) {
+        ancCands.sort((a, b) => comps[b].pins.length - comps[a].pins.length || a - b);
+        const anc = ancCands[0];
+        const ap = findAnchorPinOnNet(anc, snet.name);
+        patterns.set(ci, {
+          role: compHasPwr[ci] ? 'shunt_pullup' : 'shunt_pulldown',
+          anchorIdx: anc,
+          anchorRef: comps[anc].ref,
+          anchorPinNumber: ap.pinNumber,
+          anchorPinSide: ap.pinSide,
+          signalNet: snet.name,
+          powerNet: compPwrNets[ci][0]?.name,
+        });
+        continue;
+      }
+    }
+
+    // 2-hop: leaf attached through a series_passive or XTAL to a primary anchor
+    const seriesPeers = snet.compIndices.filter((x) => {
+      if (x === ci) return false;
+      const xp = patterns.get(x);
+      return Boolean(xp && xp.anchorIdx !== undefined && (xp.role === 'series_passive' || comps[x]?.category === 'XTAL'));
+    });
+    if (seriesPeers.length > 0) {
+      // Prefer explicit series_passive resistor over crystal when both share the intermediate node
+      seriesPeers.sort((a, b) => {
+        const aIsRes = comps[a]?.category === 'R' ? 0 : 1;
+        const bIsRes = comps[b]?.category === 'R' ? 0 : 1;
+        return aIsRes - bIsRes || a - b;
+      });
+      const midIdx = seriesPeers[0];
+      const midPat = patterns.get(midIdx)!;
+      patterns.set(ci, {
+        role: compHasPwr[ci] ? 'shunt_pullup' : 'shunt_pulldown',
+        anchorIdx: midPat.anchorIdx,
+        anchorRef: midPat.anchorRef,
+        anchorPinNumber: midPat.anchorPinNumber,
+        anchorPinSide: midPat.anchorPinSide,
+        pairIdx: midIdx,
+        signalNet: midPat.signalNet ?? snet.name,
+        powerNet: compPwrNets[ci][0]?.name,
+      });
+    }
+  }
+
   // Also tag multi-pin parts: crystals ('XTAL') attached to an IC become satellites of that IC;
   // other multi-pin parts are anchors / downstream ICs.
   for (const ancIdx of multiPinIndices) {
@@ -1284,21 +1357,38 @@ function extractWeavePatterns(
     });
   }
 
-  // If a load capacitor (shunt_pulldown) shares its signal net with a crystal (XTAL), attach it directly to the crystal!
+  // If a load capacitor (shunt_pulldown) shares its signal net with a multi-pin crystal (XTAL), attach it directly to the crystal!
   for (const [ci, pinfo] of patterns.entries()) {
-    if (pinfo.role !== 'shunt_pulldown' || !pinfo.signalNet) continue;
+    if (pinfo.role !== 'shunt_pulldown' || !pinfo.signalNet || pinfo.pairIdx !== undefined) continue;
     const snet = netByName.get(pinfo.signalNet);
     if (!snet) continue;
     const xtalIdx = snet.compIndices.find((x) => x !== ci && comps[x]?.category === 'XTAL');
     if (xtalIdx !== undefined) {
-      const ap = findAnchorPinOnNet(xtalIdx, pinfo.signalNet);
-      patterns.set(ci, {
-        ...pinfo,
-        anchorIdx: xtalIdx,
-        anchorRef: comps[xtalIdx].ref,
-        anchorPinNumber: ap.pinNumber,
-        anchorPinSide: ap.pinSide ?? 'B',
-      });
+      if (comps[xtalIdx].pins.length >= 3) {
+        const ap = findAnchorPinOnNet(xtalIdx, pinfo.signalNet);
+        patterns.set(ci, {
+          ...pinfo,
+          anchorIdx: xtalIdx,
+          anchorRef: comps[xtalIdx].ref,
+          anchorPinNumber: ap.pinNumber,
+          anchorPinSide: ap.pinSide ?? 'B',
+        });
+      } else {
+        // 2-pin XTAL stays inside its IC's pin branch; pair load cap ONLY when it is on the far side of XTAL
+        // (i.e. NOT already directly on the IC's signal net like C10 on XTAL_IN!)
+        const xPat = patterns.get(xtalIdx);
+        if (xPat?.anchorIdx !== undefined && pinfo.signalNet !== xPat.signalNet) {
+          patterns.set(ci, {
+            ...pinfo,
+            anchorIdx: xPat.anchorIdx,
+            anchorRef: xPat.anchorRef,
+            anchorPinNumber: xPat.anchorPinNumber,
+            anchorPinSide: xPat.anchorPinSide,
+            pairIdx: xtalIdx,
+            signalNet: xPat.signalNet ?? pinfo.signalNet,
+          });
+        }
+      }
     }
   }
 
@@ -1323,6 +1413,26 @@ function chooseSymbolInvariantPose(
   bridgePreferVertical?: boolean,
 ): { rotation: 0 | 90 | 180 | 270; poseNote: string; polarityVerified: boolean } {
   if (c.pins.length !== 2) {
+    // Orient functional 2-terminal leaf switches (e.g. 4-pin tactile buttons) so signal pins face their anchor/series resistor
+    if (
+      pattern &&
+      (pattern.role === 'shunt_pulldown' || pattern.role === 'shunt_pullup') &&
+      (pattern.anchorPinSide === 'L' || pattern.anchorPinSide === 'R')
+    ) {
+      const sigSides = new Set<AttachSide>();
+      for (const sp of c.pins) {
+        if (!sp.netName) continue;
+        const n = netByName.get(sp.netName);
+        if (n && !n.isPower && !n.isGnd && !n.isNegRail) sigSides.add(sp.libSide);
+      }
+      // On LEFT side of IC, signal pin should face RIGHT ('R') toward R_series/IC; if lib puts signal on 'L', flip 180°!
+      if (pattern.anchorPinSide === 'L' && sigSides.has('L') && !sigSides.has('R')) {
+        return { rotation: 180, poseNote: '按键水平翻转 180°（信号脚朝右对准支路，地脚朝左外引）', polarityVerified: true };
+      }
+      if (pattern.anchorPinSide === 'R' && sigSides.has('R') && !sigSides.has('L')) {
+        return { rotation: 180, poseNote: '按键水平翻转 180°（信号脚朝左对准支路，地脚朝右外引）', polarityVerified: true };
+      }
+    }
     return { rotation: 0, poseNote: '多引脚器件保持默认正立 0°', polarityVerified: true };
   }
 
@@ -1464,6 +1574,7 @@ function clusterDraftBlocks(
   patterns: ReadonlyMap<number, WeavePatternInfo>,
   threshold = 0.52,
   maxBlockSize = 24,
+  portPolicyNetNames?: ReadonlySet<string>,
 ): number[] {
   const nC = comps.length;
   if (nC <= 1) return nC === 1 ? [0] : [];
@@ -1477,6 +1588,12 @@ function clusterDraftBlocks(
     }
     return x;
   };
+  const isPrimaryAnchor = (ci: number): boolean => {
+    const p = patterns.get(ci);
+    if (p?.role === 'anchor') return true;
+    const c = comps[ci];
+    return Boolean(c && c.pins.length >= 3 && c.category !== 'XTAL' && !p?.anchorIdx);
+  };
   const union = (u: number, v: number, allowLarge = false) => {
     const ru = find(u);
     const rv = find(v);
@@ -1486,14 +1603,19 @@ function clusterDraftBlocks(
     sizes[ru] += sizes[rv];
   };
 
-  // 1. High-affinity signal-connected component pairs from Draft's block_pair_logits
+  // 1. High-affinity signal-connected component pairs from Draft's block_pair_logits.
+  //    Never fuse two independent primary IC/CONN anchors solely across a NetPort-policy net
+  //    (e.g. U1 CD4060 <-> U2 74HC74 via CLK_2HZ port, U2 <-> U3 via SYS_RST_N port):
+  //    keeping port-coupled functional modules in distinct logical blocks prevents mega-block crowding!
   const pairs: Array<{ p: number; u: number; v: number }> = [];
   for (const net of nets) {
     if (net.isPower || net.isGnd || net.compIndices.length > 10) continue;
+    const isPortNet = Boolean(portPolicyNetNames?.has(net.name));
     for (let a = 0; a < net.compIndices.length; a++) {
       for (let b = a + 1; b < net.compIndices.length; b++) {
         const u = net.compIndices[a];
         const v = net.compIndices[b];
+        if (isPortNet && isPrimaryAnchor(u) && isPrimaryAnchor(v)) continue;
         const logit = 0.5 * (blockPairLogits[u * nTot + v] + blockPairLogits[v * nTot + u]);
         pairs.push({ p: sigmoid(logit), u, v });
       }
@@ -1525,6 +1647,62 @@ function clusterDraftBlocks(
     }
   }
 
+  // 3. Absorb 1-component power-only passive/inline orphans (e.g. fuses, ferrite beads, OR-ing diodes,
+  //    power switches, rail filter caps whose non-GND connections are all power rails) into their
+  //    highest-affinity neighbor block via Draft's own block_pair_logits (pure neural affinity).
+  const powerNeighbors = Array.from({ length: nC }, () => new Set<number>());
+  for (const net of nets) {
+    if (!net.isPower || net.isGnd || net.isNegRail || net.compIndices.length > 12) continue;
+    for (let a = 0; a < net.compIndices.length; a++) {
+      for (let b = a + 1; b < net.compIndices.length; b++) {
+        const u = net.compIndices[a];
+        const v = net.compIndices[b];
+        powerNeighbors[u].add(v);
+        powerNeighbors[v].add(u);
+      }
+    }
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const candidates: Array<{ score: number; p: number; u: number; v: number }> = [];
+    for (let u = 0; u < nC; u++) {
+      if (sizes[find(u)] !== 1) continue;
+      // Never swallow an independent multi-pin IC or connector anchor; only absorb 2-pin passives / 2-3 pin inline switches/diodes
+      const cu = comps[u];
+      if (cu.category === 'IC' || cu.category === 'CONN' || cu.pins.length > 3) continue;
+      let bestV = -1;
+      let bestScore = -1;
+      let bestP = -1;
+      for (const v of powerNeighbors[u]) {
+        const ru = find(u);
+        const rv = find(v);
+        if (ru === rv) continue;
+        if (sizes[ru] + sizes[rv] > maxBlockSize) continue;
+        const logit = 0.5 * (blockPairLogits[u * nTot + v] + blockPairLogits[v * nTot + u]);
+        const p = sigmoid(logit);
+        // Gently prefer absorbing into an established multi-part block over pairing two singletons
+        const score = p + (sizes[rv] >= 2 ? 0.12 : 0);
+        if (score > bestScore || (score === bestScore && v < bestV)) {
+          bestScore = score;
+          bestP = p;
+          bestV = v;
+        }
+      }
+      if (bestV >= 0) {
+        candidates.push({ score: bestScore, p: bestP, u, v: bestV });
+      }
+    }
+    if (candidates.length === 0) break;
+    candidates.sort((a, b) => b.score - a.score || b.p - a.p || a.u - b.u || a.v - b.v);
+    let mergedAny = false;
+    for (const { u, v } of candidates) {
+      if (sizes[find(u)] !== 1) continue;
+      const before = sizes[find(v)];
+      union(v, u, false);
+      if (sizes[find(v)] > before) mergedAny = true;
+    }
+    if (!mergedAny) break;
+  }
+
   const remap = new Map<number, number>();
   return Array.from({ length: nC }, (_, i) => {
     const r = find(i);
@@ -1532,6 +1710,10 @@ function clusterDraftBlocks(
     return remap.get(r)!;
   });
 }
+
+const ENTRY_POWER_RAIL_RE =
+  /(?:^|[_-])(?:VBUS|VIN|DC[_-]?IN|USB|PWR[_-]?IN|AC[_-]?IN|5V[_-]?IN|12V[_-]?IN|24V[_-]?IN)(?:$|[_-]|\d)/i;
+const ENTRY_CONN_NAME_RE = /(?:USB|TYPE[_-]?C|DC[_-]?JACK|BARREL|POWER[_-]?IN)/i;
 
 /**
  * Order logical blocks left -> right respecting:
@@ -1556,6 +1738,12 @@ function orderLogicalBlocks(
   // Compute anchor-centric flow key per block
   const anchorFlow = new Map<number, number>();
   const isEntryConnBlock = new Map<number, boolean>();
+  const entryPowerCompIndices = new Set<number>();
+  for (const net of nets) {
+    if (net.isPower && !net.isGnd && !net.isNegRail && ENTRY_POWER_RAIL_RE.test(net.name)) {
+      for (const ci of net.compIndices) entryPowerCompIndices.add(ci);
+    }
+  }
   for (const [bid, items] of blockGroups.entries()) {
     const multiPin = items.filter(
       (it) => (compsByRef.get(it.ref)?.pins.length ?? 0) >= 3 && it.category !== 'XTAL',
@@ -1563,9 +1751,14 @@ function orderLogicalBlocks(
     const basis = multiPin.length > 0 ? multiPin : items;
     const minAnchorFx = Math.min(...basis.map((x) => x.flow_rank_x));
     anchorFlow.set(bid, minAnchorFx);
-    const hasEntryConn = multiPin.some(
-      (it) => it.category === 'CONN' && it.flow_rank_x <= 0.35,
-    );
+    const hasEntryConn = multiPin.some((it) => {
+      if (it.category !== 'CONN') return false;
+      if (it.flow_rank_x <= 0.35) return true;
+      const comp = compsByRef.get(it.ref);
+      if (!comp) return false;
+      if (entryPowerCompIndices.has(comp.idx)) return true;
+      return ENTRY_CONN_NAME_RE.test(`${comp.libId} ${comp.value}`);
+    });
     isEntryConnBlock.set(bid, hasEntryConn);
   }
 
@@ -1701,13 +1894,56 @@ export async function runDraftAdvisor(
   const slotPrior = res.outputs.slot_prior?.data;
   if (!blockLogits || !flowCoords || !pinAxisLogits || !netPolicyLogits || !slotPrior) return null;
 
+  const netPriors: DraftNetPrior[] = [];
+  const portPolicyNetNames = new Set<string>();
+  for (let ni = 0; ni < built.nNets; ni++) {
+    const net = built.nets[ni];
+    const u = built.nComps + ni;
+    const logits = [netPolicyLogits[u * 3 + 0], netPolicyLogits[u * 3 + 1], netPolicyLogits[u * 3 + 2]];
+    const probs = softmax(logits);
+    let bestK = 0;
+    for (let k = 1; k < 3; k++) if (probs[k] > probs[bestK]) bestK = k;
+    const policy = NET_POLICY_CLASSES[bestK];
+    const labelVsWire = logits[1] - logits[0];
+    if (!net.isPower && !net.isGnd && policy === 'net_label' && probs[1] >= 0.60 && labelVsWire > 0.2) {
+      portPolicyNetNames.add(net.name);
+    }
+    netPriors.push({
+      net: net.name,
+      policy,
+      confidence: Number(probs[bestK].toFixed(4)),
+      probs: {
+        direct_wire: Number(probs[0].toFixed(4)),
+        net_label: Number(probs[1].toFixed(4)),
+        local_power_flag: Number(probs[2].toFixed(4)),
+      },
+      label_vs_wire_margin: Number(labelVsWire.toFixed(4)),
+    });
+  }
+
   const patterns = extractWeavePatterns(built.comps, built.nets);
-  const blockIds = clusterDraftBlocks(built.comps, built.nTotal, built.nets, blockLogits, patterns);
+  const blockIds = clusterDraftBlocks(
+    built.comps,
+    built.nTotal,
+    built.nets,
+    blockLogits,
+    patterns,
+    0.52,
+    24,
+    portPolicyNetNames,
+  );
   const netByName = new Map(built.nets.map((n) => [n.name, n]));
   const flowXByComp = Array.from({ length: built.nComps }, (_, ci) => flowCoords[ci * 2 + 0]);
 
   // Precompute same-IC-side bridge hints for 2-pin signal bridges
-  const multiPinSet = new Set(built.comps.filter((c) => c.pins.length >= 3).map((c) => c.idx));
+  const multiPinSet = new Set(
+    built.comps
+      .filter((c) => {
+        const p = patterns.get(c.idx);
+        return c.pins.length >= 3 && p?.role !== 'shunt_pulldown' && p?.role !== 'shunt_pullup';
+      })
+      .map((c) => c.idx),
+  );
   const bridgeVertHint = new Map<number, boolean>();
   for (const c of built.comps) {
     if (c.pins.length !== 2) continue;
@@ -1802,27 +2038,6 @@ export async function runDraftAdvisor(
     .sort((a, b) => a.flow_rank_x - b.flow_rank_x || b.rail_level_y - a.rail_level_y || a.ref.localeCompare(b.ref))
     .map((x) => x.ref);
 
-  const netPriors: DraftNetPrior[] = [];
-  for (let ni = 0; ni < built.nNets; ni++) {
-    const net = built.nets[ni];
-    const u = built.nComps + ni;
-    const logits = [netPolicyLogits[u * 3 + 0], netPolicyLogits[u * 3 + 1], netPolicyLogits[u * 3 + 2]];
-    const probs = softmax(logits);
-    let bestK = 0;
-    for (let k = 1; k < 3; k++) if (probs[k] > probs[bestK]) bestK = k;
-    netPriors.push({
-      net: net.name,
-      policy: NET_POLICY_CLASSES[bestK],
-      confidence: Number(probs[bestK].toFixed(4)),
-      probs: {
-        direct_wire: Number(probs[0].toFixed(4)),
-        net_label: Number(probs[1].toFixed(4)),
-        local_power_flag: Number(probs[2].toFixed(4)),
-      },
-      label_vs_wire_margin: Number((logits[1] - logits[0]).toFixed(4)),
-    });
-  }
-
   return {
     model: 'Draft',
     model_id: 'draft',
@@ -1844,6 +2059,8 @@ export interface OrthogonalSlotPlannerOptions {
   corridorScale?: number;
   /** Where to place decoupling cap banks: 'beside_pin' (near VIN/VOUT) or 'below_bank' (aligned row under IC) */
   decouplePlacement?: 'beside_pin' | 'below_bank';
+  /** Inter-block gap during drafting desk placement (default 220 so blocks wire in isolation before tidy pack-back) */
+  blockGap?: number;
 }
 
 function bboxForPlacedSymbol(
@@ -1886,6 +2103,139 @@ function worldPinForPlacedSymbol(
 }
 
 /**
+ * Post-placement 2-pin non-polarized orientation optimizer.
+ * Given exact placed `(x, y)` coordinates within a block, tests `rot` vs `(rot + 180) % 360`
+ * for symmetric 2-pin components (`R`, `C`, `L`, `FB`, `XTAL`, non-polarized) whose pins have
+ * equal power/GND priority (e.g. series resistors `R6`/`R8`/`R10`, crystals `Y1`, feedback `R9`),
+ * flipping 180° whenever that strictly brings pins closer to their connected neighbor pins —
+ * completely eliminating backwards wrap-around pretzels!
+ */
+function optimizeBlock2PinOrientations(
+  slots: DraftPlannedSlot[],
+  compByRef: ReadonlyMap<string, InternalDraftComp>,
+  netByName: ReadonlyMap<string, InternalDraftNet>,
+  geomByRef?: ReadonlyMap<string, SymbolGeometry>,
+  lockedRefs?: ReadonlySet<string>,
+): string[] {
+  const flipped: string[] = [];
+  if (!geomByRef || slots.length < 2) return flipped;
+
+  const slotByRef = new Map(slots.map((s) => [s.ref.toUpperCase(), s]));
+  const compByIdx = new Map<number, InternalDraftComp>();
+  for (const c of compByRef.values()) compByIdx.set(c.idx, c);
+
+  const neighborCentroid = (net: InternalDraftNet, excludeRefUp: string): Point2D | null => {
+    let sx = 0;
+    let sy = 0;
+    let count = 0;
+    for (const { ci, pinNum } of net.pinRefs) {
+      const peerComp = compByIdx.get(ci);
+      if (!peerComp) continue;
+      const peerUp = peerComp.ref.toUpperCase();
+      if (peerUp === excludeRefUp) continue;
+      const peerSlot = slotByRef.get(peerUp);
+      if (!peerSlot) continue;
+      const peerGeom = geomByRef.get(peerComp.ref) ?? geomByRef.get(peerUp);
+      const wp = worldPinForPlacedSymbol(peerSlot.x, peerSlot.y, peerSlot.rotation, pinNum, peerGeom);
+      if (wp) {
+        sx += wp.x;
+        sy += wp.y;
+      } else {
+        sx += peerSlot.x;
+        sy += peerSlot.y;
+      }
+      count++;
+    }
+    return count > 0 ? { x: sx / count, y: sy / count } : null;
+  };
+
+  for (const sl of slots) {
+    const refUp = sl.ref.toUpperCase();
+    if (lockedRefs?.has(refUp)) continue;
+    const comp = compByRef.get(sl.ref);
+    const geom = geomByRef.get(sl.ref) ?? geomByRef.get(refUp);
+    if (!comp || !geom || geom.pins.length !== 2 || comp.pins.length !== 2) continue;
+    if (
+      comp.category !== 'R' &&
+      comp.category !== 'C' &&
+      comp.category !== 'L' &&
+      comp.category !== 'FB' &&
+      comp.category !== 'XTAL'
+    ) {
+      continue;
+    }
+    if (isPolarizedSchComponent(comp.category, comp.value, comp.libId)) continue;
+
+    const [p0, p1] = comp.pins;
+    const n0 = p0.netName ? netByName.get(p0.netName) : undefined;
+    const n1 = p1.netName ? netByName.get(p1.netName) : undefined;
+    if (!n0 || !n1 || n0.name === n1.name) continue;
+    // Never override power-UP / GND-DOWN polarity on power-to-signal or power-to-GND passives
+    if (n0.isPower !== n1.isPower || n0.isGnd !== n1.isGnd || n0.isNegRail !== n1.isNegRail) continue;
+
+    const c0 = neighborCentroid(n0, refUp);
+    const c1 = neighborCentroid(n1, refUp);
+    if (!c0 && !c1) continue;
+
+    const evalCost = (rot: 0 | 90 | 180 | 270): number => {
+      const wp0 = worldPinForPlacedSymbol(sl.x, sl.y, rot, p0.number, geom);
+      const wp1 = worldPinForPlacedSymbol(sl.x, sl.y, rot, p1.number, geom);
+      if (!wp0 || !wp1) return 1e9;
+      let cost = 0;
+      if (c0) cost += Math.abs(wp0.x - c0.x) + Math.abs(wp0.y - c0.y);
+      if (c1) cost += Math.abs(wp1.x - c1.x) + Math.abs(wp1.y - c1.y);
+      return cost;
+    };
+
+    const curRot = normalizeRotation90(sl.rotation);
+    const flipRot = normalizeRotation90(curRot + 180);
+    const curCost = evalCost(curRot);
+    const flipCost = evalCost(flipRot);
+    if (flipCost + 5 < curCost) {
+      sl.rotation = flipRot;
+      sl.pose_note = `按邻居引脚朝向自动翻转 ${flipRot}°（消除绕背走线）`;
+      flipped.push(sl.ref);
+    }
+  }
+  return flipped;
+}
+
+/**
+ * Public helper for `schBlockSandbox`: auto-orients non-polarized 2-pin passives in a block
+ * based on exact neighbor pin positions (skipping any ref whose rotation was explicitly overridden).
+ */
+export function autoOrient2PinSlots(
+  slots: Array<{ ref: string; x: number; y: number; rotation: 0 | 90 | 180 | 270; value?: string; libId?: string }>,
+  nets: readonly DraftNetInput[],
+  geomByRef: ReadonlyMap<string, SymbolGeometry>,
+  lockedRefs?: ReadonlySet<string>,
+): string[] {
+  const built = buildDraftTensors(
+    slots.map((s) => ({
+      ref: s.ref,
+      value: s.value ?? '',
+      libId: s.libId ?? '',
+      geometry: geomByRef.get(s.ref) ?? geomByRef.get(s.ref.toUpperCase()),
+    })),
+    nets,
+  );
+  const compByRef = new Map(built.comps.map((c) => [c.ref, c]));
+  const netByName = new Map(built.nets.map((n) => [n.name, n]));
+  const wrapped: DraftPlannedSlot[] = slots.map((s) => ({
+    ref: s.ref,
+    x: s.x,
+    y: s.y,
+    rotation: s.rotation,
+    block_id: 0,
+  }));
+  const flipped = optimizeBlock2PinOrientations(wrapped, compByRef, netByName, geomByRef, lockedRefs);
+  for (let i = 0; i < slots.length; i++) {
+    slots[i].rotation = wrapped[i].rotation;
+  }
+  return flipped;
+}
+
+/**
  * Corridor-aware deterministic orthogonal slot planner guided by `Draft` prior.
  * Features:
  *  - Anchor-first macro ordering (left -> right by inlet/DAG flow, wrapping cleanly to lower rows on A3/A4)
@@ -1915,7 +2265,7 @@ export function planOrthogonalSlotsFromDraft(
   const decMode = opts.decouplePlacement ?? 'beside_pin';
 
   const byRef = new Map(prior.components.map((c) => [c.ref, c]));
-  const occupied: BBox[] = existingObstacles.map((o) => o.fullBBox);
+  const existingBoxes: BBox[] = existingObstacles.map((o) => o.fullBBox);
 
   // Reconstruct lightweight net & pattern tables when components/nets are provided
   const built =
@@ -1927,149 +2277,201 @@ export function planOrthogonalSlotsFromDraft(
   const netByName = built ? new Map(built.nets.map((n) => [n.name, n])) : new Map<string, InternalDraftNet>();
   const netPolicyByName = new Map(prior.nets.map((n) => [n.net, n.policy]));
 
-  // Detect which sides of each multi-pin component carry NetPort/label nets (needs >= 140 extra corridor!)
+  // Single consistent predicate shared with `buildDraftWiringGuide`:
+  // Only actual NetPort nets reserve NetPort corridors (never intra-block 2-4 part local wires or same-side self-loops!).
+  const isNaturalPortNet = (
+    net: InternalDraftNet,
+    comps: readonly InternalDraftComp[],
+    blockOfRef: ReadonlyMap<string, number>,
+  ): boolean => {
+    if (net.isPower || net.isGnd || net.isNegRail) return false;
+    if (net.pinRefs.length <= 1) return true; // cross-page single-pin signal
+    const blocks = new Set(net.compIndices.map((idx) => blockOfRef.get(comps[idx].ref)));
+    if (blocks.size > 1) return true; // inter-block signal ALWAYS uses NetPort!
+    if (net.compIndices.length === 1 && net.pinRefs.length >= 2) {
+      // Same-IC multi-pin net: direct wire if on the SAME side (e.g. DIV2_FB on U2 left),
+      // NetPort only if jumping across opposite sides of the IC (e.g. U3.6 left -> U3.11 right).
+      const comp = comps[net.compIndices[0]];
+      const sides = new Set(
+        net.pinRefs
+          .map(({ pinNum }) => comp.pins.find((p) => p.number === pinNum)?.libSide)
+          .filter((s): s is AttachSide => Boolean(s)),
+      );
+      return sides.size >= 2;
+    }
+    return net.compIndices.length >= 5;
+  };
+
+  // Measure EXACT per-side NetPort corridor requirement from real port names on each (comp, side)
   const portBearingSides = new Map<string, Set<AttachSide>>();
+  const portCorridorByCompSide = new Map<string, number>();
   if (built) {
     const blockOfRef = new Map(prior.components.map((c) => [c.ref, c.block_id]));
     for (const c of built.comps) {
       if (c.pins.length < 3) continue;
       const sides = new Set<AttachSide>();
+      const maxLenBySide = new Map<AttachSide, number>();
       for (const sp of c.pins) {
         if (!sp.netName) continue;
         const net = netByName.get(sp.netName);
-        if (!net || net.isPower || net.isGnd) continue;
-        const pol = netPolicyByName.get(net.name);
-        const spansBlocks = new Set(net.compIndices.map((idx) => blockOfRef.get(built.comps[idx].ref))).size > 1;
-        if (pol === 'net_label' || spansBlocks || net.compIndices.length === 1) {
-          sides.add(sp.libSide);
-        }
+        if (!net || !isNaturalPortNet(net, built.comps, blockOfRef)) continue;
+        sides.add(sp.libSide);
+        const cur = maxLenBySide.get(sp.libSide) ?? 0;
+        maxLenBySide.set(sp.libSide, Math.max(cur, net.name.length));
       }
       if (sides.size > 0) portBearingSides.set(c.ref, sides);
+      for (const [side, maxLen] of maxLenBySide.entries()) {
+        // Lead wire (25) + NetPort glyph+text (20 + maxLen * 7) + breathing clearance (25)
+        portCorridorByCompSide.set(`${c.ref}:${side}`, snap10(45 + Math.min(20, maxLen) * 7 + 25));
+      }
     }
   }
+
+  const getPortCorridor = (ref: string, side: AttachSide): number =>
+    portCorridorByCompSide.get(`${ref}:${side}`) ?? 0;
 
   const boxesOverlap = (a: BBox, b: BBox, pad: number): boolean =>
     a.minX - pad < b.maxX && a.maxX + pad > b.minX && a.minY - pad < b.maxY && a.maxY + pad > b.minY;
 
-  const overlapsAny = (box: BBox, pad = 25): boolean => {
-    if (titleBlock && boxesOverlap(box, titleBlock, 20)) return true;
-    return occupied.some((o) => boxesOverlap(box, o, pad));
-  };
-  const insideArea = (box: BBox): boolean =>
-    box.minX >= area.minX + 10 &&
-    box.maxX <= area.maxX - 10 &&
-    box.minY >= area.minY + 10 &&
-    box.maxY <= area.maxY - 10;
-
-  const usableW = Math.max(300, area.maxX - area.minX - 100);
-  const usableH = Math.max(240, area.maxY - area.minY - 80);
-  const startX = snap10(startHint?.x ?? Math.min(area.maxX - 240, area.minX + 140));
-  // Release top 40% of schematic canvas on multi-block / >10-part pages so Row 1 starts near 80% height instead of 58~62%
-  const defaultStartYRatio = prior.components.length > 10 || prior.blocks.length >= 3 ? 0.80 : 0.66;
-  const startY = snap10(startHint?.y ?? area.minY + usableH * defaultStartYRatio);
-
-  const placedMap = new Map<string, { x: number; y: number; rotation: 0 | 90 | 180 | 270; box: BBox }>();
-  const results: DraftPlannedSlot[] = [];
-
-  const placeAtNearestFree = (
+  // Single-source physical envelope including Ref/Value text, power/GND flags, AND exact side-specific NetPort reach!
+  const envelopeForPlacedSymbol = (
     ref: string,
-    targetX: number,
-    targetY: number,
+    cx: number,
+    cy: number,
     rot: 0 | 90 | 180 | 270,
-    pad: number,
-    stepX = 40,
-    stepY = 40,
-  ): { x: number; y: number; box: BBox } => {
-    const geom = geomByRef?.get(ref);
-    const tx = snap10(targetX);
-    const ty = snap10(targetY);
-
-    // Pass 1: prefer free slot inside current sheet safe area
-    for (let ring = 0; ring <= 24; ring++) {
-      const offsets: Array<[number, number]> =
-        ring === 0
-          ? [[0, 0]]
-          : [
-              [0, -ring * stepY],
-              [0, ring * stepY],
-              [ring * stepX, 0],
-              [ring * stepX, -ring * stepY],
-              [ring * stepX, ring * stepY],
-              [-ring * stepX, 0],
-              [-ring * stepX, -ring * stepY],
-              [-ring * stepX, ring * stepY],
-            ];
-      for (const [ox, oy] of offsets) {
-        const cx = snap10(tx + ox);
-        const cy = snap10(ty + oy);
-        const box = bboxForPlacedSymbol(cx, cy, rot, geom);
-        if (insideArea(box) && !overlapsAny(box, pad)) {
-          occupied.push(box);
-          return { x: cx, y: cy, box };
-        }
+    geom?: SymbolGeometry,
+  ): { fullBox: BBox; envBox: BBox } => {
+    const fullBox = bboxForPlacedSymbol(cx, cy, rot, geom);
+    const bodyBox = geom ? transformLocalBBox(geom.bodyBBox, cx, cy, rot, false) : fullBox;
+    const comp = compByRef.get(ref);
+    const pinCount = comp?.pins.length ?? geom?.pins.length ?? 2;
+    let hasPowerFlag = false;
+    let hasGndFlag = false;
+    if (comp) {
+      for (const sp of comp.pins) {
+        if (!sp.netName) continue;
+        const net = netByName.get(sp.netName);
+        if (!net) continue;
+        if (net.isGnd || net.isNegRail) hasGndFlag = true;
+        else if (net.isPower) hasPowerFlag = true;
       }
     }
-    // Pass 2 (Wall-free draft desk): if sheet is full, expand cleanly outside sheet walls without overlapping!
-    for (let ring = 0; ring <= 24; ring++) {
-      const offsets: Array<[number, number]> =
-        ring === 0
-          ? [[0, 0]]
-          : [
-              [ring * stepX, 0],
-              [0, -ring * stepY],
-              [ring * stepX, -ring * stepY],
-              [0, ring * stepY],
-              [-ring * stepX, 0],
-            ];
-      for (const [ox, oy] of offsets) {
-        const cx = snap10(tx + ox);
-        const cy = snap10(ty + oy);
-        if (cx < 40 || cy < 40) continue;
-        const box = bboxForPlacedSymbol(cx, cy, rot, geom);
-        if (!overlapsAny(box, Math.max(15, Math.round(pad * 0.7)))) {
-          occupied.push(box);
-          return { x: cx, y: cy, box };
-        }
-      }
-    }
-    const clampedX = snap10(Math.max(40, tx));
-    const clampedY = snap10(Math.max(40, ty));
-    const box = bboxForPlacedSymbol(clampedX, clampedY, rot, geom);
-    occupied.push(box);
-    return { x: clampedX, y: clampedY, box };
+    const baseEnv = estimateDraftComponentEnvelope(bodyBox, fullBox, pinCount, {
+      refText: ref,
+      valueText: comp?.value,
+      hasPowerFlag,
+      hasGndFlag,
+      maxLabelLen: 0,
+    });
+    // Expand ONLY the specific sides that actually carry NetPorts (zero blind symmetric bloat!)
+    const leftPort = getPortCorridor(ref, 'L');
+    const rightPort = getPortCorridor(ref, 'R');
+    const topPort = getPortCorridor(ref, 'T');
+    const botPort = getPortCorridor(ref, 'B');
+    const envBox: BBox = {
+      minX: roundHalf(baseEnv.minX - (leftPort > 0 ? Math.max(45, leftPort - 15) : 0)),
+      maxX: roundHalf(baseEnv.maxX + (rightPort > 0 ? Math.max(45, rightPort - 15) : 0)),
+      minY: roundHalf(baseEnv.minY - (botPort > 0 ? Math.max(30, botPort - 25) : 0)),
+      maxY: roundHalf(baseEnv.maxY + (topPort > 0 ? Math.max(30, topPort - 25) : 0)),
+    };
+    return { fullBox, envBox };
   };
 
-  let cursorX = startX;
-  let rowAnchorY = startY;
-  let rowMinY = startY;
+  // =========================================================================
+  // PHASE 1: Local Block Synthesis around (0, 0) — zero sheet-wall distortion,
+  //          compact intra-subcircuit pitch, exact pin-side port/flag corridors,
+  //          and exact measured `localBBox` per logical block!
+  // =========================================================================
+  interface SynthesizedBlock {
+    block_id: number;
+    slots: DraftPlannedSlot[];
+    localBBox: BBox;
+    width: number;
+    height: number;
+  }
+
+  const synthesizedBlocks: SynthesizedBlock[] = [];
 
   for (const blk of prior.blocks) {
     const blkRefs = blk.refs.filter((r) => byRef.has(r));
     if (blkRefs.length === 0) continue;
 
-    // Partition block members into: primary multi-pin anchors vs satellites (including XTAL attached to MCU)
+    const localOccupied: BBox[] = [];
+    const localPlacedMap = new Map<string, { x: number; y: number; rotation: 0 | 90 | 180 | 270; box: BBox }>();
+    const localBoxes: BBox[] = [];
+    const localSlots: DraftPlannedSlot[] = [];
+
+    const overlapsLocal = (box: BBox, pad: number): boolean =>
+      localOccupied.some((o) => boxesOverlap(box, o, pad));
+
+    const placeLocalFree = (
+      ref: string,
+      targetX: number,
+      targetY: number,
+      rot: 0 | 90 | 180 | 270,
+      pad = 16,
+      stepX = 30,
+      stepY = 30,
+    ): { x: number; y: number; box: BBox; envBox: BBox } => {
+      const geom = geomByRef?.get(ref);
+      const tx = snap10(targetX);
+      const ty = snap10(targetY);
+      const envPad = Math.max(10, Math.round(pad * 0.55));
+      for (let ring = 0; ring <= 20; ring++) {
+        const offsets: Array<[number, number]> =
+          ring === 0
+            ? [[0, 0]]
+            : [
+                [0, -ring * stepY],
+                [0, ring * stepY],
+                [ring * stepX, 0],
+                [-ring * stepX, 0],
+                [ring * stepX, -ring * stepY],
+                [-ring * stepX, -ring * stepY],
+                [ring * stepX, ring * stepY],
+                [-ring * stepX, ring * stepY],
+              ];
+        for (const [ox, oy] of offsets) {
+          const cx = snap10(tx + ox);
+          const cy = snap10(ty + oy);
+          const { fullBox, envBox } = envelopeForPlacedSymbol(ref, cx, cy, rot, geom);
+          if (!overlapsLocal(envBox, envPad)) {
+            localOccupied.push(envBox);
+            return { x: cx, y: cy, box: fullBox, envBox };
+          }
+        }
+      }
+      const { fullBox, envBox } = envelopeForPlacedSymbol(ref, tx, ty, rot, geom);
+      localOccupied.push(envBox);
+      return { x: tx, y: ty, box: fullBox, envBox };
+    };
+
+    // Exclude multi-pin XTALs and functional 2-terminal leaf switches (SW1/SW2) from top-level anchors
     const multiPinRefs = blkRefs.filter((r) => {
       const c = compByRef.get(r);
       const g = geomByRef?.get(r);
       const cp = byRef.get(r);
+      const pat = c ? patterns.get(c.idx) : undefined;
+      if (pat?.anchorRef) return false;
       const isXtalSat = c?.category === 'XTAL' && Boolean(cp?.anchor_ref);
       return !isXtalSat && (c?.pins.length ?? g?.pins.length ?? 0) >= 3;
     });
     const satRefs = blkRefs.filter((r) => !multiPinRefs.includes(r));
 
-    // Estimate block width before placing so large IC blocks (e.g. 16-pin charger + 20 peripherals) wrap early
-    // to a clean new row instead of jamming against the right sheet wall!
-    const estBlockW = Math.min(760, Math.max(280, multiPinRefs.length * 200 + Math.min(satRefs.length, 10) * 45));
-    if (cursorX + estBlockW > area.maxX - 30 && results.length > 0) {
-      cursorX = snap10(area.minX + 140);
-      rowAnchorY = snap10(rowMinY - Math.round(220 * scale));
-    }
+    const countSidePowerPins = (ancRef: string, side: AttachSide): number => {
+      const ancComp = compByRef.get(ancRef);
+      if (!ancComp) return 0;
+      let count = 0;
+      for (const sp of ancComp.pins) {
+        if (sp.libSide !== side || !sp.netName) continue;
+        const n = netByName.get(sp.netName);
+        if (n && (n.isPower || n.isGnd || n.isNegRail)) count++;
+      }
+      return count;
+    };
 
-    const blkBoxes: BBox[] = [];
-    const blockStartX = cursorX;
-    let anchorCursorX = cursorX;
-
-    // 1. Place multi-pin anchors left -> right with spacious wiring corridors
+    // 1. Place block's primary multi-pin anchor(s) around local (0, 0)
+    let anchorCursorX = 0;
     for (let ai = 0; ai < multiPinRefs.length; ai++) {
       const ref = multiPinRefs[ai];
       const cp = byRef.get(ref)!;
@@ -2078,31 +2480,16 @@ export function planOrthogonalSlotsFromDraft(
       const tmpBox = bboxForPlacedSymbol(0, 0, rot, geom);
       const halfW = (tmpBox.maxX - tmpBox.minX) / 2;
 
-      let targetX = snap10(anchorCursorX + halfW);
-      let targetY = rowAnchorY;
+      let targetX = ai === 0 ? 0 : snap10(anchorCursorX + halfW);
+      let targetY = 0;
 
-      // If this anchor has left-side satellites (e.g. input caps, crystal, reset RC on left), leave generous left corridor!
-      const leftSatCount = satRefs.filter((sr) => {
-        const sc = compByRef.get(sr);
-        const pat = sc ? patterns.get(sc.idx) : undefined;
-        return pat?.anchorRef === ref && pat.anchorPinSide === 'L';
-      }).length;
-      if (ai === 0 && leftSatCount > 0) {
-        const leftReserve = leftSatCount >= 3 ? 280 : 160;
-        targetX = snap10(targetX + Math.round(leftReserve * scale));
-      }
-
-      // If this is a downstream multi-pin IC in the same block (e.g. D1 ESD fed by J1), align to ACTUAL shared pin side!
       if (ai > 0 && built) {
         const myComp = compByRef.get(ref);
         const prevRef = multiPinRefs[ai - 1];
-        const prevPlaced = placedMap.get(prevRef);
+        const prevPlaced = localPlacedMap.get(prevRef);
         const prevGeom = geomByRef?.get(prevRef);
         if (myComp && prevPlaced) {
-          const prevPortSides = portBearingSides.get(prevRef);
-          const extraPortGap = prevPortSides?.has('R') ? 80 : 0;
-
-          // Align vertically to mean Y of shared signal pins on previous anchor AND detect whether prev's shared pins face LEFT or RIGHT!
+          const prevRightPort = getPortCorridor(prevRef, 'R');
           const sharedYs: number[] = [];
           const sharedOutDxs: number[] = [];
           const sharedOutDys: number[] = [];
@@ -2110,6 +2497,7 @@ export function planOrthogonalSlotsFromDraft(
             if (!sp.netName) continue;
             const net = netByName.get(sp.netName);
             if (!net || net.isPower || net.isGnd) continue;
+            if (netPolicyByName.get(net.name) === 'net_label') continue;
             const prevComp = compByRef.get(prevRef);
             if (!prevComp) continue;
             for (const pp of prevComp.pins) {
@@ -2124,22 +2512,16 @@ export function planOrthogonalSlotsFromDraft(
               }
             }
           }
-          const meanDx =
-            sharedOutDxs.length > 0 ? sharedOutDxs.reduce((a, b) => a + b, 0) / sharedOutDxs.length : 1;
-          const meanDy =
-            sharedOutDys.length > 0 ? sharedOutDys.reduce((a, b) => a + b, 0) / sharedOutDys.length : 0;
+          const meanDx = sharedOutDxs.length > 0 ? sharedOutDxs.reduce((a, b) => a + b, 0) / sharedOutDxs.length : 1;
+          const meanDy = sharedOutDys.length > 0 ? sharedOutDys.reduce((a, b) => a + b, 0) / sharedOutDys.length : 0;
+          const gap = Math.max(snap10(130 * scale), prevRightPort + 40);
           if (meanDx < -0.5) {
-            // Previous component's shared signal pins ALL face LEFT (e.g. TYPE-C-16PIN J1 -> D1 ESD): place to the LEFT instead of behind its back!
-            const leftCandidateX = snap10(prevPlaced.box.minX - Math.round((160 + extraPortGap) * scale) - halfW);
-            targetX = leftCandidateX >= area.minX + 60
-              ? leftCandidateX
-              : snap10(prevPlaced.box.maxX + Math.round((160 + extraPortGap) * scale) + halfW);
+            targetX = snap10(prevPlaced.box.minX - gap - halfW);
           } else if (meanDy < -0.5 && Math.abs(meanDx) < 0.3) {
-            // Shared pins exit BOTTOM of main IC (e.g. MCU bottom pins -> TF socket J4): place BELOW instead of horizontally across!
             targetX = snap10(prevPlaced.x);
-            targetY = snap10(prevPlaced.box.minY - Math.round(180 * scale));
+            targetY = snap10(prevPlaced.box.minY - Math.round(140 * scale));
           } else {
-            targetX = snap10(prevPlaced.box.maxX + Math.round((160 + extraPortGap) * scale) + halfW);
+            targetX = snap10(prevPlaced.box.maxX + gap + halfW);
           }
           if (sharedYs.length > 0 && !(meanDy < -0.5 && Math.abs(meanDx) < 0.3)) {
             targetY = snap10(sharedYs.reduce((a, b) => a + b, 0) / sharedYs.length);
@@ -2147,11 +2529,11 @@ export function planOrthogonalSlotsFromDraft(
         }
       }
 
-      const placed = placeAtNearestFree(ref, targetX, targetY, rot, Math.round(40 * scale), 50, 50);
-      placedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
-      blkBoxes.push(placed.box);
-      anchorCursorX = snap10(placed.box.maxX + Math.round(160 * scale));
-      results.push({
+      const placed = placeLocalFree(ref, targetX, targetY, rot, Math.round(28 * scale), 40, 40);
+      localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+      localBoxes.push(placed.envBox);
+      anchorCursorX = snap10(placed.box.maxX + Math.max(snap10(130 * scale), getPortCorridor(ref, 'R') + 40));
+      localSlots.push({
         ref,
         x: placed.x,
         y: placed.y,
@@ -2162,21 +2544,56 @@ export function planOrthogonalSlotsFromDraft(
       });
     }
 
-    // 2. Partition satellites into decoupling caps vs signal/rail satellites
+    // 2. Partition block satellites into decoupling caps, side-anchored pin branches, and special/standalone satellites
     const decoupleByAnchor = new Map<string, string[]>();
-    const otherSats: string[] = [];
+    const sideBranchBuckets = new Map<string, { ancRef: string; side: 'L' | 'R'; byNet: Map<string, string[]> }>();
+    const nonBranchSats: string[] = [];
+
     for (const ref of satRefs) {
       const cp = byRef.get(ref)!;
-      if (cp.weave_role === 'shunt_decouple' && cp.anchor_ref && placedMap.has(cp.anchor_ref)) {
-        const arr = decoupleByAnchor.get(cp.anchor_ref) ?? [];
+      const sc = compByRef.get(ref);
+      const pat = sc ? patterns.get(sc.idx) : undefined;
+      const role = pat?.role ?? cp.weave_role ?? 'general';
+      const ancRef = pat?.anchorRef ?? cp.anchor_ref;
+
+      if (role === 'shunt_decouple' && ancRef && localPlacedMap.has(ancRef)) {
+        const arr = decoupleByAnchor.get(ancRef) ?? [];
         arr.push(ref);
-        decoupleByAnchor.set(cp.anchor_ref, arr);
-      } else {
-        otherSats.push(ref);
+        decoupleByAnchor.set(ancRef, arr);
+        continue;
       }
+
+      const isBranchRole =
+        role === 'shunt_pullup' ||
+        role === 'shunt_pulldown' ||
+        role === 'divider_hi' ||
+        role === 'divider_lo' ||
+        role === 'series_passive';
+      if (isBranchRole && ancRef && localPlacedMap.has(ancRef)) {
+        const ancPlaced = localPlacedMap.get(ancRef)!;
+        const ancGeom = geomByRef?.get(ancRef);
+        const ancPinWorld = pat?.anchorPinNumber
+          ? worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, pat.anchorPinNumber, ancGeom)
+          : null;
+        const side: AttachSide = ancPinWorld?.side ?? pat?.anchorPinSide ?? cp.attach_side ?? 'R';
+        if (side === 'L' || side === 'R') {
+          const bKey = `${ancRef}:${side}`;
+          let bucket = sideBranchBuckets.get(bKey);
+          if (!bucket) {
+            bucket = { ancRef, side, byNet: new Map() };
+            sideBranchBuckets.set(bKey, bucket);
+          }
+          const netKey = pat?.signalNet ?? ref;
+          const list = bucket.byNet.get(netKey) ?? [];
+          list.push(ref);
+          bucket.byNet.set(netKey, list);
+          continue;
+        }
+      }
+
+      nonBranchSats.push(ref);
     }
 
-    // Order otherSats: downstream_ic (e.g. XTAL) before its load caps, divider_hi before divider_lo, series_rail_top before bottom
     const roleOrder: Record<string, number> = {
       downstream_ic: 0,
       series_passive: 1,
@@ -2190,16 +2607,23 @@ export function planOrthogonalSlotsFromDraft(
       series_rail_bottom: 9,
       general: 10,
     };
-    otherSats.sort((a, b) => {
+    nonBranchSats.sort((a, b) => {
       const ra = roleOrder[byRef.get(a)?.weave_role ?? 'general'] ?? 10;
       const rb = roleOrder[byRef.get(b)?.weave_role ?? 'general'] ?? 10;
       return ra - rb || a.localeCompare(b);
     });
 
-    // Track spatial Y/X coordinates of placed satellites per (anchorRef, side) so we only stagger colliding neighbors!
-    const placedSideAnchors = new Map<string, number[]>();
+    const ancBranchBoxes = new Map<string, BBox[]>();
+    const trackAncBox = (ancRef: string, box: BBox) => {
+      const arr = ancBranchBoxes.get(ancRef) ?? [];
+      arr.push(box);
+      ancBranchBoxes.set(ancRef, arr);
+    };
 
-    for (const ref of otherSats) {
+    // 2a. Non-branch satellites (local_fb above IC or vertically beside same-side pins, LED+R vertical stack, XTAL, FB1)
+    const sideFbReservedX = new Map<string, number>();
+    let standaloneIdx = 0;
+    for (const ref of nonBranchSats) {
       const cp = byRef.get(ref)!;
       const sc = compByRef.get(ref);
       const pat = sc ? patterns.get(sc.idx) : undefined;
@@ -2207,147 +2631,121 @@ export function planOrthogonalSlotsFromDraft(
       const rot = cp.suggested_rotation_deg;
       const role = pat?.role ?? cp.weave_role ?? 'general';
       const ancRef = pat?.anchorRef ?? cp.anchor_ref;
-      const ancPlaced = ancRef ? placedMap.get(ancRef) : undefined;
+      const ancPlaced = ancRef ? localPlacedMap.get(ancRef) : undefined;
       const ancGeom = ancRef ? geomByRef?.get(ancRef) : undefined;
 
-      let targetX = snap10(blockStartX + 60);
-      let targetY = rowAnchorY;
-      let alignHint: DraftSlotAlignHint | undefined;
+      let targetX = 0;
+      let targetY = 0;
+      let placedSameSideFbKey: string | undefined;
 
       if (role === 'series_rail_top') {
-        targetX = snap10(cursorX + 40);
-        targetY = snap10(rowAnchorY + 50);
+        targetX = 0;
+        targetY = 35;
       } else if (role === 'series_rail_bottom' && pat?.pairIdx !== undefined && built) {
         const topRef = built.comps[pat.pairIdx]?.ref;
-        const topPlaced = topRef ? placedMap.get(topRef) : undefined;
+        const topPlaced = topRef ? localPlacedMap.get(topRef) : undefined;
         if (topPlaced) {
           targetX = topPlaced.x;
           const myH = bboxForPlacedSymbol(0, 0, rot, geom);
-          targetY = snap10(topPlaced.box.minY - 30 - (myH.maxY - myH.minY) / 2);
+          targetY = snap10(topPlaced.box.minY - 25 - (myH.maxY - myH.minY) / 2);
         } else {
-          targetX = snap10(cursorX + 40);
-          targetY = snap10(rowAnchorY - 50);
+          targetX = 0;
+          targetY = -35;
         }
       } else if (role === 'divider_lo' && pat?.pairIdx !== undefined && built) {
         const hiRef = built.comps[pat.pairIdx]?.ref;
-        const hiPlaced = hiRef ? placedMap.get(hiRef) : undefined;
+        const hiPlaced = hiRef ? localPlacedMap.get(hiRef) : undefined;
         if (hiPlaced) {
           targetX = hiPlaced.x;
           const myH = bboxForPlacedSymbol(0, 0, rot, geom);
-          targetY = snap10(hiPlaced.box.minY - 30 - (myH.maxY - myH.minY) / 2);
+          targetY = snap10(hiPlaced.box.minY - 25 - (myH.maxY - myH.minY) / 2);
         }
       } else if (ancPlaced && ancRef) {
         const ancPinNum = pat?.anchorPinNumber;
-        const ancPinWorld =
-          ancPinNum ? worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, ancPinNum, ancGeom) : null;
+        const ancPinWorld = ancPinNum
+          ? worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, ancPinNum, ancGeom)
+          : null;
         const side: AttachSide = ancPinWorld?.side ?? pat?.anchorPinSide ?? cp.attach_side ?? 'R';
-        const hasPortOnSide = portBearingSides.get(ancRef)?.has(side) ?? false;
-
-        // Only stagger outward when another satellite on the same side is within 55 units along the perpendicular axis!
-        const stagKey = `${ancRef}:${side}`;
-        const prevCoords = placedSideAnchors.get(stagKey) ?? [];
-        const refCoord = side === 'L' || side === 'R' ? (ancPinWorld?.y ?? ancPlaced.y) : (ancPinWorld?.x ?? ancPlaced.x);
-        const nearCount = prevCoords.filter((v) => Math.abs(v - refCoord) < 55).length;
-        prevCoords.push(refCoord);
-        placedSideAnchors.set(stagKey, prevCoords);
-
-        const baseGap = Math.round((hasPortOnSide ? 150 : role === 'downstream_ic' ? 110 : 70) * scale);
-        const gap = snap10(baseGap + nearCount * Math.round(60 * scale));
-        const dxDir = side === 'L' ? -1 : side === 'R' ? 1 : 0;
-        const dyDir = side === 'T' ? 1 : side === 'B' ? -1 : 0;
-
+        const portCorr = getPortCorridor(ancRef, side);
+        const gap = Math.max(snap10(60 * scale), portCorr);
         if (role === 'local_fb' || role === 'remote_fb') {
-          targetX = ancPlaced.x;
-          targetY = snap10(ancPlaced.box.maxY + Math.round(70 * scale));
-        } else if (role === 'downstream_ic' && sc?.category === 'XTAL') {
-          // Place crystal cleanly beside MCU's OSC pins with room underneath for its two load caps
+          // If this feedback bridge connects two pins on the SAME vertical side (L or R) of the IC
+          // (e.g. Pierce oscillator 10M feedback R9 across U1.11 & U1.10), place it vertically right beside
+          // those pins instead of throwing it across the top of the IC!
           const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
-          const myHalfW = (myBox0.maxX - myBox0.minX) / 2;
-          const sharedYs: number[] = [];
+          const isVertBridge = (myBox0.maxY - myBox0.minY) > (myBox0.maxX - myBox0.minX);
           const ancComp = compByRef.get(ancRef);
-          if (ancComp) {
+          const bridgePinYs: number[] = [];
+          const bridgeSides = new Set<AttachSide>();
+          if (sc && ancComp && isVertBridge) {
             for (const sp of sc.pins) {
               if (!sp.netName) continue;
-              const n = netByName.get(sp.netName);
-              if (!n || n.isPower || n.isGnd) continue;
-              for (const ap of ancComp.pins) {
-                if (ap.netName === sp.netName) {
-                  const wp = worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, ap.number, ancGeom);
-                  if (wp) sharedYs.push(wp.y);
-                }
+              const matchPin = ancComp.pins.find((ap) => ap.netName === sp.netName);
+              if (!matchPin) continue;
+              const wp = worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, matchPin.number, ancGeom);
+              if (wp) {
+                bridgePinYs.push(wp.y);
+                bridgeSides.add(wp.side);
               }
             }
           }
-          const meanY = sharedYs.length > 0 ? sharedYs.reduce((a, b) => a + b, 0) / sharedYs.length : (ancPinWorld?.y ?? ancPlaced.y);
-          targetX = snap10(
-            side === 'L'
-              ? ancPlaced.box.minX - gap - myHalfW
-              : ancPlaced.box.maxX + gap + myHalfW,
-          );
-          // Lift L/R-pinned crystal slightly above OSC rail so X1/X2 escape cleanly without wire-through-body
-          targetY = snap10(meanY + Math.round(50 * scale));
-        } else if (ancPinWorld) {
+          if (isVertBridge && bridgeSides.size === 1 && (bridgeSides.has('L') || bridgeSides.has('R'))) {
+            const bSide: AttachSide = bridgeSides.has('L') ? 'L' : 'R';
+            const bDir = bSide === 'L' ? -1 : 1;
+            const bPortCorr = getPortCorridor(ancRef, bSide);
+            const bGap = Math.max(snap10(55 * scale), bPortCorr);
+            const myHalfW = (myBox0.maxX - myBox0.minX) / 2;
+            const edgeX = bDir < 0 ? ancPlaced.box.minX : ancPlaced.box.maxX;
+            targetX = snap10(edgeX + bDir * (bGap + myHalfW));
+            targetY =
+              bridgePinYs.length >= 2
+                ? snap10((Math.min(...bridgePinYs) + Math.max(...bridgePinYs)) / 2)
+                : (ancPinWorld?.y ?? ancPlaced.y);
+            placedSameSideFbKey = `${ancRef}:${bSide}`;
+          } else {
+            targetX = ancPlaced.x;
+            targetY = snap10(ancPlaced.box.maxY + Math.round(55 * scale));
+          }
+        } else if (role === 'downstream_ic' && sc?.category === 'XTAL') {
           const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
           const myHalfW = (myBox0.maxX - myBox0.minX) / 2;
-          const myHalfH = (myBox0.maxY - myBox0.minY) / 2;
-
-          if (role === 'shunt_pulldown') {
-            targetX = snap10(ancPinWorld.x + dxDir * gap);
-            // Drop top pin 20 units below horizontal rail -> clean T-branch!
-            targetY = snap10(ancPinWorld.y - 20 - myHalfH);
-          } else if (role === 'shunt_pullup' || role === 'divider_hi') {
-            targetX = snap10(ancPinWorld.x + dxDir * gap);
-            targetY = snap10(ancPinWorld.y + 20 + myHalfH);
-          } else {
-            // series_passive inline along pin corridor
-            targetX = snap10(ancPinWorld.x + dxDir * (gap + myHalfW));
-            targetY = snap10(ancPinWorld.y + dyDir * (gap + myHalfH));
-          }
-
-          // Emit concrete ready-to-use align_hint referencing the exact matching pin!
-          if (ancPinNum && sc && pat?.signalNet) {
-            const myPin = sc.pins.find((p) => p.netName === pat.signalNet);
-            if (myPin) {
-              alignHint = {
-                my_pin: myPin.number,
-                to: `${ancRef}.${ancPinNum}`,
-                gap,
-              };
-            }
-          }
+          targetX = snap10(side === 'L' ? ancPlaced.box.minX - gap - myHalfW : ancPlaced.box.maxX + gap + myHalfW);
+          targetY = snap10((ancPinWorld?.y ?? ancPlaced.y) + Math.round(40 * scale));
         } else {
-          // Anchor exists without symbol pin coordinates -> place outside anchor bbox on attach side
           const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
-          const myHalfW = (myBox0.maxX - myBox0.minX) / 2;
           const myHalfH = (myBox0.maxY - myBox0.minY) / 2;
-          if (side === 'L') {
-            targetX = snap10(ancPlaced.box.minX - gap - myHalfW);
-            targetY = snap10(ancPlaced.y + cp.rail_level_y * 60);
-          } else if (side === 'R') {
-            targetX = snap10(ancPlaced.box.maxX + gap + myHalfW);
-            targetY = snap10(ancPlaced.y + cp.rail_level_y * 60);
-          } else if (side === 'T') {
-            targetX = snap10(ancPlaced.x + (nearCount - 0.5) * 70);
-            targetY = snap10(ancPlaced.box.maxY + gap + myHalfH);
-          } else {
-            targetX = snap10(ancPlaced.x + (nearCount - 0.5) * 70);
-            targetY = snap10(ancPlaced.box.minY - gap - myHalfH);
-          }
+          targetX = ancPlaced.x;
+          targetY = side === 'T'
+            ? snap10(ancPlaced.box.maxY + gap + myHalfH)
+            : snap10(ancPlaced.box.minY - gap - myHalfH);
         }
+      } else if (multiPinRefs.length > 0 && localPlacedMap.has(multiPinRefs[0])) {
+        // Inline power-rail passive absorbed into an anchor block (e.g. FB1 ferrite bead on J1's VBUS_5V):
+        // nest neatly directly above the block anchor instead of floating 250 units away!
+        const mainAnc = localPlacedMap.get(multiPinRefs[0])!;
+        targetX = snap10(mainAnc.x + standaloneIdx * snap10(80 * scale));
+        targetY = snap10(mainAnc.box.maxY + Math.round(65 * scale));
+        standaloneIdx++;
       } else {
-        targetX = snap10(cursorX + cp.flow_rank_x * Math.min(usableW * 0.45, 240));
-        targetY = snap10(
-          Math.max(
-            area.minY + 60,
-            Math.min(area.maxY - 60, rowAnchorY + cp.rail_level_y * Math.min(usableH * 0.3, 140)),
-          ),
-        );
+        targetX = snap10(standaloneIdx * snap10(75 * scale));
+        targetY = 0;
+        standaloneIdx++;
       }
 
-      const placed = placeAtNearestFree(ref, targetX, targetY, rot, Math.round(25 * scale), 40, 40);
-      placedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
-      blkBoxes.push(placed.box);
-      results.push({
+      const placed = placeLocalFree(ref, targetX, targetY, rot, Math.round(18 * scale), 30, 30);
+      if (placedSameSideFbKey) {
+        const isLeft = placedSameSideFbKey.endsWith(':L');
+        const prev = sideFbReservedX.get(placedSameSideFbKey);
+        const edge = isLeft ? placed.box.minX : placed.box.maxX;
+        sideFbReservedX.set(
+          placedSameSideFbKey,
+          prev === undefined ? edge : (isLeft ? Math.min(prev, edge) : Math.max(prev, edge)),
+        );
+      }
+      localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+      localBoxes.push(placed.envBox);
+      if (ancRef) trackAncBox(ancRef, placed.envBox);
+      localSlots.push({
         ref,
         x: placed.x,
         y: placed.y,
@@ -2355,36 +2753,327 @@ export function planOrthogonalSlotsFromDraft(
         block_id: blk.block_id,
         role,
         ...(ancRef ? { anchor_ref: ancRef } : {}),
-        ...(alignHint ? { align_hint: alignHint } : {}),
         ...(cp.pose_note ? { pose_note: cp.pose_note } : {}),
       });
     }
 
-    // 3. Place decoupling cap banks cleanly (beside VIN/VOUT side for small ICs, or aligned bank below large ICs)
-    for (const [ancRef, capRefs] of decoupleByAnchor.entries()) {
-      const ancPlaced = placedMap.get(ancRef)!;
+    // 2b. Compact, zero-overlap Per-Pin-Branch layout for L/R satellites (around local (0, 0))
+    for (const { ancRef, side, byNet } of sideBranchBuckets.values()) {
+      const ancPlaced = localPlacedMap.get(ancRef)!;
       const ancGeom = geomByRef?.get(ancRef);
-      const useBelowBank = decMode === 'below_bank' || capRefs.length >= 4;
+      const dxDir = side === 'L' ? -1 : 1;
+      const portCorr = getPortCorridor(ancRef, side);
+      const pwrPinsOnSide = countSidePowerPins(ancRef, side);
+      const pwrCorr = pwrPinsOnSide >= 3 ? 95 : pwrPinsOnSide >= 2 ? 80 : 0;
+      // Tight on clean signal sides (~60), spacious ONLY where real NetPorts or stacked power/GND flags exist!
+      const baseGap = Math.max(snap10(55 * scale), snap10(Math.max(portCorr, pwrCorr) * Math.min(1.12, scale)));
+      const colStep = snap10(60 * scale);
+      const seriesGap = snap10(40 * scale);
+      const sideEdgeX = dxDir < 0 ? ancPlaced.box.minX : ancPlaced.box.maxX;
+
+      interface PinBranchDesc {
+        netKey: string;
+        ancPinNum?: string;
+        ancPinWorld: { x: number; y: number; rotation: 0 | 90 | 180 | 270; side: AttachSide } | null;
+        baseY: number;
+        railY: number;
+        pullups: string[];
+        pulldowns: string[];
+        seriesParts: string[];
+        farLeaves: Array<{ ref: string; pairedSeriesRef: string }>;
+        aboveH: number;
+        belowH: number;
+        isSimplePulldown: boolean;
+        isSimplePullup: boolean;
+      }
+
+      const branches: PinBranchDesc[] = [];
+      for (const [netKey, bRefs] of byNet.entries()) {
+        const seriesRefSet = new Set<string>();
+        const seriesParts: string[] = [];
+        for (const r of bRefs) {
+          const sc = compByRef.get(r);
+          const pat = sc ? patterns.get(sc.idx) : undefined;
+          const role = pat?.role ?? byRef.get(r)?.weave_role ?? 'general';
+          if (role === 'series_passive') {
+            seriesRefSet.add(r);
+            seriesParts.push(r);
+          }
+        }
+        const pullups: string[] = [];
+        const pulldowns: string[] = [];
+        const farLeaves: Array<{ ref: string; pairedSeriesRef: string }> = [];
+        let ancPinNum: string | undefined;
+        for (const r of bRefs) {
+          const sc = compByRef.get(r);
+          const pat = sc ? patterns.get(sc.idx) : undefined;
+          if (!ancPinNum && pat?.anchorPinNumber) ancPinNum = pat.anchorPinNumber;
+          if (seriesRefSet.has(r)) continue;
+          const pairedRef = pat?.pairIdx !== undefined && built ? built.comps[pat.pairIdx]?.ref : undefined;
+          if (pairedRef && seriesRefSet.has(pairedRef)) {
+            farLeaves.push({ ref: r, pairedSeriesRef: pairedRef });
+            continue;
+          }
+          const role = pat?.role ?? byRef.get(r)?.weave_role ?? 'general';
+          if (role === 'shunt_pullup' || role === 'divider_hi') pullups.push(r);
+          else pulldowns.push(r);
+        }
+        const catRank = (r: string) => {
+          const cat = compByRef.get(r)?.category;
+          return cat === 'R' ? 0 : cat === 'C' ? 1 : cat === 'D' ? 2 : 3;
+        };
+        pullups.sort((a, b) => catRank(a) - catRank(b) || a.localeCompare(b));
+        pulldowns.sort((a, b) => catRank(a) - catRank(b) || a.localeCompare(b));
+        seriesParts.sort((a, b) => a.localeCompare(b));
+
+        const ancPinWorld = ancPinNum
+          ? worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, ancPinNum, ancGeom)
+          : null;
+        const baseY = ancPinWorld?.y ?? ancPlaced.y;
+        const hasVertFarLeaf = farLeaves.some((fl) => (compByRef.get(fl.ref)?.pins.length ?? 2) === 2);
+        const aboveH = pullups.length > 0 ? Math.round(75 * scale) : Math.round(25 * scale);
+        const belowH = pulldowns.length > 0 || hasVertFarLeaf ? Math.round(75 * scale) : Math.round(30 * scale);
+        const isSimplePulldown =
+          pullups.length === 0 && seriesParts.length === 0 && farLeaves.length === 0 && pulldowns.length === 1;
+        const isSimplePullup =
+          pulldowns.length === 0 && seriesParts.length === 0 && farLeaves.length === 0 && pullups.length === 1;
+
+        branches.push({
+          netKey,
+          ancPinNum,
+          ancPinWorld,
+          baseY,
+          railY: snap10(baseY),
+          pullups,
+          pulldowns,
+          seriesParts,
+          farLeaves,
+          aboveH,
+          belowH,
+          isSimplePulldown,
+          isSimplePullup,
+        });
+      }
+
+      branches.sort((a, b) => b.baseY - a.baseY || a.netKey.localeCompare(b.netKey));
+      const allSimplePulldown = branches.length >= 2 && branches.every((b) => b.isSimplePulldown);
+      const allSimplePullup = branches.length >= 2 && branches.every((b) => b.isSimplePullup);
+
+      // Cleanly center non-overlapping Y-lanes around the anchor pins' midpoint (no floor/ceiling distortion!)
+      if (branches.length >= 2 && !allSimplePulldown && !allSimplePullup) {
+        const seps: number[] = [];
+        let totalSpan = 0;
+        for (let bi = 1; bi < branches.length; bi++) {
+          const minSep = snap10(branches[bi - 1].belowH + branches[bi].aboveH + 15);
+          seps.push(minSep);
+          totalSpan += minSep;
+        }
+        const midBaseY = (branches[0].baseY + branches[branches.length - 1].baseY) / 2;
+        branches[0].railY = snap10(midBaseY + totalSpan / 2);
+        for (let bi = 1; bi < branches.length; bi++) {
+          branches[bi].railY = snap10(branches[bi - 1].railY - seps[bi - 1]);
+        }
+      }
+
+      const emitLocalBranchPart = (
+        ref: string,
+        tx: number,
+        ty: number,
+      ): { x: number; y: number; box: BBox } => {
+        const cp = byRef.get(ref)!;
+        const sc = compByRef.get(ref);
+        const pat = sc ? patterns.get(sc.idx) : undefined;
+        const role = pat?.role ?? cp.weave_role ?? 'general';
+        const rot = cp.suggested_rotation_deg;
+        const placed = placeLocalFree(ref, tx, ty, rot, Math.round(16 * scale), 30, 30);
+        localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+        localBoxes.push(placed.envBox);
+        trackAncBox(ancRef, placed.envBox);
+        localSlots.push({
+          ref,
+          x: placed.x,
+          y: placed.y,
+          rotation: rot,
+          block_id: blk.block_id,
+          role,
+          anchor_ref: ancRef,
+          ...(cp.pose_note ? { pose_note: cp.pose_note } : {}),
+        });
+        return { x: placed.x, y: placed.y, box: placed.box };
+      };
+
+      const fbOuterEdge = sideFbReservedX.get(`${ancRef}:${side}`);
+      for (let bi = 0; bi < branches.length; bi++) {
+        const br = branches[bi];
+        const pinX = br.ancPinWorld?.x ?? sideEdgeX;
+        let extraStairCol = 0;
+        if (allSimplePulldown) extraStairCol = branches.length - 1 - bi;
+        else if (allSimplePullup) extraStairCol = bi;
+
+        // Guarantee nearest edge (including value/ref text envelope!) of the first column clears
+        // the full port corridor AND any same-side vertical feedback bridge so pullup & pulldown share identical X!
+        let firstInnerReach = 15;
+        for (const candRef of [br.pullups[0], br.pulldowns[0], br.seriesParts[0]]) {
+          if (!candRef) continue;
+          const cRot = byRef.get(candRef)!.suggested_rotation_deg;
+          const { envBox: env0 } = envelopeForPlacedSymbol(candRef, 0, 0, cRot, geomByRef?.get(candRef));
+          const inner = dxDir < 0 ? Math.ceil(env0.maxX) : Math.ceil(-env0.minX);
+          firstInnerReach = Math.max(firstInnerReach, inner + 10);
+        }
+        const rawStartX = snap10(pinX + dxDir * (baseGap + firstInnerReach + extraStairCol * colStep));
+        const fbMinStartX =
+          fbOuterEdge !== undefined
+            ? snap10(fbOuterEdge + dxDir * (Math.round(45 * scale) + firstInnerReach + extraStairCol * colStep))
+            : rawStartX;
+        const branchStartX = dxDir < 0 ? Math.min(rawStartX, fbMinStartX) : Math.max(rawStartX, fbMinStartX);
+        const shuntCols = Math.max(br.pullups.length, br.pulldowns.length);
+        let outerEdgeX = branchStartX;
+
+        // 1) Compact vertical shunt columns (pullup directly above pulldown at exact same X, dy ≈ 70!)
+        for (let k = 0; k < shuntCols; k++) {
+          const colX = snap10(branchStartX + dxDir * k * colStep);
+          const upRef = br.pullups[k];
+          const dnRef = br.pulldowns[k];
+          if (upRef) {
+            const box0 = bboxForPlacedSymbol(0, 0, byRef.get(upRef)!.suggested_rotation_deg, geomByRef?.get(upRef));
+            const halfH = (box0.maxY - box0.minY) / 2;
+            const p = emitLocalBranchPart(upRef, colX, snap10(br.railY + 15 + halfH));
+            outerEdgeX = dxDir < 0 ? Math.min(outerEdgeX, p.box.minX) : Math.max(outerEdgeX, p.box.maxX);
+          }
+          if (dnRef) {
+            const box0 = bboxForPlacedSymbol(0, 0, byRef.get(dnRef)!.suggested_rotation_deg, geomByRef?.get(dnRef));
+            const halfH = (box0.maxY - box0.minY) / 2;
+            const alignedX = upRef && localPlacedMap.has(upRef) ? localPlacedMap.get(upRef)!.x : colX;
+            const p = emitLocalBranchPart(dnRef, alignedX, snap10(br.railY - 15 - halfH));
+            outerEdgeX = dxDir < 0 ? Math.min(outerEdgeX, p.box.minX) : Math.max(outerEdgeX, p.box.maxX);
+          }
+        }
+
+        // 2) Inline series passives (R6, R8, Y1, R10) right along the branch rail
+        let seriesCursorX = shuntCols > 0 ? snap10(outerEdgeX + dxDir * seriesGap) : branchStartX;
+        for (const sRef of br.seriesParts) {
+          const box0 = bboxForPlacedSymbol(0, 0, byRef.get(sRef)!.suggested_rotation_deg, geomByRef?.get(sRef));
+          const halfW = (box0.maxX - box0.minX) / 2;
+          const p = emitLocalBranchPart(sRef, snap10(seriesCursorX + dxDir * halfW), br.railY);
+          seriesCursorX = snap10((dxDir < 0 ? p.box.minX : p.box.maxX) + dxDir * seriesGap);
+        }
+
+        // 3) Far leaves paired with a series passive (SW1 outside R6, SW2 outside R8, C10/C11 below Y1/R10)
+        for (const { ref: lRef, pairedSeriesRef } of br.farLeaves) {
+          const sPlaced = localPlacedMap.get(pairedSeriesRef);
+          const sc = compByRef.get(lRef);
+          const pat = sc ? patterns.get(sc.idx) : undefined;
+          const box0 = bboxForPlacedSymbol(0, 0, byRef.get(lRef)!.suggested_rotation_deg, geomByRef?.get(lRef));
+          const halfW = (box0.maxX - box0.minX) / 2;
+          const halfH = (box0.maxY - box0.minY) / 2;
+          if ((sc?.pins.length ?? 2) >= 3 && sPlaced) {
+            const sx = snap10((dxDir < 0 ? sPlaced.box.minX : sPlaced.box.maxX) + dxDir * (seriesGap + halfW));
+            emitLocalBranchPart(lRef, sx, sPlaced.y);
+          } else if (sPlaced) {
+            const lx = snap10((dxDir < 0 ? sPlaced.box.minX : sPlaced.box.maxX) + dxDir * 10);
+            const isUp = pat?.role === 'shunt_pullup';
+            const ly = snap10(sPlaced.y + (isUp ? 15 + halfH : -15 - halfH));
+            emitLocalBranchPart(lRef, lx, ly);
+          } else {
+            emitLocalBranchPart(lRef, snap10(seriesCursorX + dxDir * halfW), br.railY);
+          }
+        }
+      }
+    }
+
+    // 3. Compact shunt decoupling / protection rows (keeps D3+C1 together under J1 and C2..C6 aligned under U1!)
+    for (const [ancRef, capRefs] of decoupleByAnchor.entries()) {
+      const ancPlaced = localPlacedMap.get(ancRef)!;
+      const ancGeom = geomByRef?.get(ancRef);
+      const useBelowBank = decMode === 'below_bank' || capRefs.length >= 2;
 
       if (useBelowBank) {
-        const capSpacing = snap10(70 * scale);
-        const bankCols = Math.min(6, capRefs.length);
-        const bankWidth = (bankCols - 1) * capSpacing;
-        const bankStartX = snap10(ancPlaced.x - bankWidth / 2);
-        const bankBaseY = snap10(ancPlaced.box.minY - Math.round(110 * scale));
+        const capGap = Math.max(18, Math.round(20 * scale));
+        const maxCols = 6;
+        // Measure each decoupling/protection part's real text+symbol envelope so long labels
+        // (e.g. PTVS5V0S1UR,115 or 100nF) NEVER cause vertical stair-stepping!
+        const rowPlans: Array<Array<{ ref: string; rot: 0 | 90 | 180 | 270; relX: number; env0: BBox }>> = [];
+        let maxRowWidth = 0;
+        for (let rIdx = 0; rIdx < capRefs.length; rIdx += maxCols) {
+          const slice = capRefs.slice(rIdx, rIdx + maxCols);
+          const rowItems: Array<{ ref: string; rot: 0 | 90 | 180 | 270; relX: number; env0: BBox }> = [];
+          let cursor = 0;
+          for (let i = 0; i < slice.length; i++) {
+            const ref = slice[i];
+            const rot = byRef.get(ref)!.suggested_rotation_deg;
+            const { envBox: env0 } = envelopeForPlacedSymbol(ref, 0, 0, rot, geomByRef?.get(ref));
+            const relX = i === 0 ? 0 : snap10(cursor - env0.minX + capGap);
+            rowItems.push({ ref, rot, relX, env0 });
+            cursor = relX + env0.maxX;
+          }
+          const rowMinX = rowItems[0].relX + rowItems[0].env0.minX;
+          const rowMaxX = rowItems[rowItems.length - 1].relX + rowItems[rowItems.length - 1].env0.maxX;
+          const rowCenter = (rowMinX + rowMaxX) / 2;
+          for (const it of rowItems) it.relX = snap10(it.relX - rowCenter);
+          maxRowWidth = Math.max(maxRowWidth, rowMaxX - rowMinX);
+          rowPlans.push(rowItems);
+        }
 
-        for (let idx = 0; idx < capRefs.length; idx++) {
-          const ref = capRefs[idx];
+        const bankMinX = ancPlaced.x - maxRowWidth / 2 - 20;
+        const bankMaxX = ancPlaced.x + maxRowWidth / 2 + 20;
+        let clearBaseY = ancPlaced.box.minY;
+        for (const bb of ancBranchBoxes.get(ancRef) ?? []) {
+          if (bb.maxX > bankMinX && bb.minX < bankMaxX) {
+            clearBaseY = Math.min(clearBaseY, bb.minY);
+          }
+        }
+        const bankBaseY = snap10(clearBaseY - Math.round(70 * scale));
+
+        for (let row = 0; row < rowPlans.length; row++) {
+          const ty = snap10(bankBaseY - row * Math.round(95 * scale));
+          for (const item of rowPlans[row]) {
+            const { ref, rot, relX } = item;
+            const cp = byRef.get(ref)!;
+            const tx = snap10(ancPlaced.x + relX);
+            const placed = placeLocalFree(ref, tx, ty, rot, Math.round(14 * scale), 30, 30);
+            localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+            localBoxes.push(placed.envBox);
+            localSlots.push({
+              ref,
+              x: placed.x,
+              y: placed.y,
+              rotation: rot,
+              block_id: blk.block_id,
+              role: 'shunt_decouple',
+              anchor_ref: ancRef,
+              ...(cp.pose_note ? { pose_note: cp.pose_note } : {}),
+            });
+          }
+        }
+      } else {
+        // Single shunt cap: place cleanly beside its matched power pin
+        for (const ref of capRefs) {
           const cp = byRef.get(ref)!;
+          const sc = compByRef.get(ref);
+          const pat = sc ? patterns.get(sc.idx) : undefined;
+          const side: AttachSide = pat?.anchorPinSide ?? 'L';
+          const geom = geomByRef?.get(ref);
           const rot = cp.suggested_rotation_deg;
-          const col = idx % 6;
-          const row = Math.floor(idx / 6);
-          const tx = snap10(bankStartX + col * capSpacing);
-          const ty = snap10(bankBaseY - row * Math.round(110 * scale));
-          const placed = placeAtNearestFree(ref, tx, ty, rot, Math.round(25 * scale), 40, 40);
-          placedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
-          blkBoxes.push(placed.box);
-          results.push({
+          const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
+          const myHalfH = (myBox0.maxY - myBox0.minY) / 2;
+          const ancPinWorld = pat?.anchorPinNumber
+            ? worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, pat.anchorPinNumber, ancGeom)
+            : null;
+          const sideCorr = Math.max(snap10(60 * scale), getPortCorridor(ancRef, side));
+          const tx =
+            side === 'L'
+              ? snap10((ancPinWorld?.x ?? ancPlaced.box.minX) - sideCorr)
+              : side === 'R'
+                ? snap10((ancPinWorld?.x ?? ancPlaced.box.maxX) + sideCorr)
+                : ancPlaced.x;
+          const ty =
+            side === 'L' || side === 'R'
+              ? snap10((ancPinWorld?.y ?? ancPlaced.y) - 15 - myHalfH)
+              : snap10(ancPlaced.box.minY - Math.round(75 * scale));
+          const placed = placeLocalFree(ref, tx, ty, rot, Math.round(16 * scale), 30, 30);
+          localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+          localBoxes.push(placed.envBox);
+          localSlots.push({
             ref,
             x: placed.x,
             y: placed.y,
@@ -2395,86 +3084,111 @@ export function planOrthogonalSlotsFromDraft(
             ...(cp.pose_note ? { pose_note: cp.pose_note } : {}),
           });
         }
-      } else {
-        // Group caps by their matched anchor pin side (L = input caps, R = output caps, T/B fallback)
-        const bySide = new Map<AttachSide, string[]>();
-        for (const ref of capRefs) {
-          const sc = compByRef.get(ref);
-          const pat = sc ? patterns.get(sc.idx) : undefined;
-          const side: AttachSide = pat?.anchorPinSide ?? 'L';
-          const arr = bySide.get(side) ?? [];
-          arr.push(ref);
-          bySide.set(side, arr);
-        }
-
-        for (const [side, sideCaps] of bySide.entries()) {
-          const hasPort = portBearingSides.get(ancRef)?.has(side) ?? false;
-          const baseOffset = Math.round((hasPort ? 150 : 70) * scale);
-          const capStep = snap10(70 * scale);
-
-          for (let idx = 0; idx < sideCaps.length; idx++) {
-            const ref = sideCaps[idx];
-            const cp = byRef.get(ref)!;
-            const sc = compByRef.get(ref);
-            const pat = sc ? patterns.get(sc.idx) : undefined;
-            const geom = geomByRef?.get(ref);
-            const rot = cp.suggested_rotation_deg;
-            const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
-            const myHalfH = (myBox0.maxY - myBox0.minY) / 2;
-            const ancPinWorld = pat?.anchorPinNumber
-              ? worldPinForPlacedSymbol(ancPlaced.x, ancPlaced.y, ancPlaced.rotation, pat.anchorPinNumber, ancGeom)
-              : null;
-
-            let tx: number;
-            let ty: number;
-            if (side === 'L') {
-              tx = snap10((ancPinWorld?.x ?? ancPlaced.box.minX) - baseOffset - idx * capStep);
-              ty = snap10((ancPinWorld?.y ?? ancPlaced.y) - 20 - myHalfH);
-            } else if (side === 'R') {
-              tx = snap10((ancPinWorld?.x ?? ancPlaced.box.maxX) + baseOffset + idx * capStep);
-              ty = snap10((ancPinWorld?.y ?? ancPlaced.y) - 20 - myHalfH);
-            } else {
-              tx = snap10(ancPlaced.x + (idx - (sideCaps.length - 1) / 2) * capStep);
-              ty = snap10(ancPlaced.box.minY - Math.round(100 * scale));
-            }
-
-            let alignHint: DraftSlotAlignHint | undefined;
-            if (pat?.anchorPinNumber && sc && pat.powerNet && (side === 'L' || side === 'R')) {
-              const pwrPin = sc.pins.find((p) => p.netName === pat.powerNet);
-              if (pwrPin) {
-                alignHint = {
-                  my_pin: pwrPin.number,
-                  to: `${ancRef}.${pat.anchorPinNumber}`,
-                  gap: snap10(baseOffset + idx * capStep),
-                };
-              }
-            }
-
-            const placed = placeAtNearestFree(ref, tx, ty, rot, Math.round(25 * scale), 40, 40);
-            placedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
-            blkBoxes.push(placed.box);
-            results.push({
-              ref,
-              x: placed.x,
-              y: placed.y,
-              rotation: rot,
-              block_id: blk.block_id,
-              role: 'shunt_decouple',
-              anchor_ref: ancRef,
-              ...(alignHint ? { align_hint: alignHint } : {}),
-              ...(cp.pose_note ? { pose_note: cp.pose_note } : {}),
-            });
-          }
-        }
       }
     }
 
-    if (blkBoxes.length > 0) {
-      const blkMaxX = Math.max(...blkBoxes.map((b) => b.maxX));
-      const blkMinY = Math.min(...blkBoxes.map((b) => b.minY));
-      cursorX = snap10(Math.max(cursorX + 120, blkMaxX + Math.round(160 * scale)));
-      rowMinY = Math.min(rowMinY, blkMinY);
+    // Post-placement 2-pin non-polarized auto-orientation:
+    // Now that exact (x, y) coordinates exist within this block, check every non-polarized 2-pin
+    // signal passive (R/C/L/FB/XTAL — e.g. R6, R10, Y1) against the actual world pin positions of
+    // its connected neighbors in the block. Flip 180° whenever that strictly eliminates wrap-around!
+    if (built) {
+      optimizeBlock2PinOrientations(localSlots, compByRef, netByName, geomByRef);
     }
+
+    const localBBox = mergeBBoxes(localBoxes) ?? { minX: -40, minY: -40, maxX: 40, maxY: 40 };
+    synthesizedBlocks.push({
+      block_id: blk.block_id,
+      slots: localSlots,
+      localBBox,
+      width: roundHalf(localBBox.maxX - localBBox.minX),
+      height: roundHalf(localBBox.maxY - localBBox.minY),
+    });
+  }
+
+  // =========================================================================
+  // PHASE 2: Bottom-Left First-Quadrant Placement (+X right, then +Y UP!).
+  //          EasyEDA Pro sheets anchor (0,0) at bottom-left and expand toward
+  //          top-right (+X, +Y). Stacking Row 0 at bottom-left and growing UP
+  //          guarantees strictly positive coordinates (zero bottom-wall clipping),
+  //          clean breathing gaps between NetPort-decoupled blocks, and seamless
+  //          A3 -> A2 enlargement without shifting already-landed blocks!
+  // =========================================================================
+  const results: DraftPlannedSlot[] = [];
+  if (synthesizedBlocks.length === 0) return results;
+
+  const blockGap = snap10(opts.blockGap ?? Math.round(105 * Math.min(1.1, scale)));
+  const totalWidthSum = synthesizedBlocks.reduce((s, b) => s + b.width, 0) + Math.max(0, synthesizedBlocks.length - 1) * blockGap;
+
+  // Start strictly inside the positive first quadrant, clear of any existing obstacles
+  const baseMinX = snap10(
+    startHint?.x ??
+      (existingBoxes.length > 0
+        ? Math.max(area.minX + 50, Math.max(...existingBoxes.map((b) => b.maxX)) + blockGap)
+        : Math.max(60, area.minX + 25)),
+  );
+  const baseMinY = snap10(
+    Math.max(90, area.minY + 50, titleBlock ? titleBlock.maxY + 40 : 90),
+  );
+
+  const availW = Math.max(900, area.maxX - baseMinX - 15);
+  const targetRows = synthesizedBlocks.length <= 2 ? 1 : synthesizedBlocks.length <= 6 ? 2 : 3;
+  const rowBudgetW = Math.max(availW, Math.ceil(totalWidthSum / targetRows) + 80);
+
+  // Shelf-pack blocks into balanced rows using their EXACT measured widths & heights
+  const rows: Array<{ blocks: SynthesizedBlock[]; height: number }> = [];
+  let curRow: SynthesizedBlock[] = [];
+  let curRowW = 0;
+  let curRowH = 0;
+  for (const sb of synthesizedBlocks) {
+    const needW = curRow.length === 0 ? sb.width : curRowW + blockGap + sb.width;
+    if (curRow.length > 0 && needW > rowBudgetW) {
+      rows.push({ blocks: curRow, height: curRowH });
+      curRow = [sb];
+      curRowW = sb.width;
+      curRowH = sb.height;
+    } else {
+      curRow.push(sb);
+      curRowW = needW;
+      curRowH = Math.max(curRowH, sb.height);
+    }
+  }
+  if (curRow.length > 0) rows.push({ blocks: curRow, height: curRowH });
+
+  let rowBottomY = baseMinY;
+  for (const row of rows) {
+    let cursorX = baseMinX;
+    for (const sb of row.blocks) {
+      // Vertically center shorter blocks within the row
+      const rowCenterLift = snap10((row.height - sb.height) / 2);
+      const targetMinX = cursorX;
+      const targetMinY = rowBottomY + rowCenterLift;
+      let shiftX = snap10(targetMinX - sb.localBBox.minX);
+      let shiftY = snap10(targetMinY - sb.localBBox.minY);
+
+      // Avoid title block if enabled on the sheet
+      if (titleBlock) {
+        const shiftedBox: BBox = {
+          minX: sb.localBBox.minX + shiftX,
+          minY: sb.localBBox.minY + shiftY,
+          maxX: sb.localBBox.maxX + shiftX,
+          maxY: sb.localBBox.maxY + shiftY,
+        };
+        if (boxesOverlap(shiftedBox, titleBlock, 20)) {
+          shiftY = snap10(shiftY + (titleBlock.maxY + 30 - shiftedBox.minY));
+        }
+      }
+
+      for (const sl of sb.slots) {
+        results.push({
+          ...sl,
+          x: snap10(sl.x + shiftX),
+          y: snap10(sl.y + shiftY),
+        });
+      }
+      cursorX = snap10(cursorX + sb.width + blockGap);
+    }
+    // Extra +35 vertical headroom between rows so each block's dashed frame + Chinese title/subtitle never touch the row above!
+    rowBottomY = snap10(rowBottomY + row.height + blockGap + 35);
   }
 
   return results;
@@ -2532,14 +3246,38 @@ function buildDraftWiringGuide(
     const np = netPriorByName.get(net.name);
     const conf = np?.confidence ?? 0.7;
 
-    // Single-pin external net on this page MUST be a NetPort (cross-page signal)
-    if (net.compIndices.length <= 1) {
+    // Single-pin external net on this page MUST be a NetPort (cross-page signal).
+    // NOTE: Check `pinStrings.length <= 1` (NOT `net.compIndices.length <= 1`), so a 2-pin self-loop
+    // on the same IC (e.g. `DIV2_FB = U2.2, U2.6`) is not misclassified as a 1-pin external port!
+    if (pinStrings.length <= 1) {
       netPorts.push({
         net: net.name,
         pins: pinStrings,
         confidence: 1,
         reason: '跨页/单端外部信号',
       });
+      continue;
+    }
+
+    // Same-IC multi-pin net: direct wire if all pins share the SAME side (short U-loop like DIV2_FB),
+    // NetPort if pins jump across opposite sides of the IC (avoids routing around the whole IC body).
+    if (net.compIndices.length === 1 && pinStrings.length >= 2) {
+      const comp = built.comps[net.compIndices[0]];
+      const sides = new Set(
+        net.pinRefs
+          .map(({ pinNum }) => comp.pins.find((p) => p.number === pinNum)?.libSide)
+          .filter((s): s is AttachSide => Boolean(s)),
+      );
+      if (sides.size >= 2) {
+        netPorts.push({
+          net: net.name,
+          pins: pinStrings,
+          confidence: 0.95,
+          reason: '同 IC 跨两侧互连，用 NetPort 避免绕芯片外框长线',
+        });
+      } else {
+        directWires.push({ net: net.name, pins: pinStrings, confidence: 0.95 });
+      }
       continue;
     }
 
@@ -2555,17 +3293,24 @@ function buildDraftWiringGuide(
     }
     const blockSpan = new Set(pts.map((p) => p.block_id)).size;
 
+    // Inter-block signals ALWAYS use NetPorts (prevents long cross-block spaghetti wires, avoids bare
+    // wire net labels overlapping nearby parts, and keeps every logical block independently reflowable!).
+    // Within the SAME logical block, 2-4 component subcircuit nets ALWAYS use clean direct wires
+    // (unless spanning an extreme distance >= 650 units inside a giant block).
     const preferPort =
-      (np?.policy === 'net_label' && maxSpan >= 280) ||
-      (blockSpan > 1 && maxSpan >= 420 && net.compIndices.length >= 2) ||
-      net.compIndices.length >= 5;
+      blockSpan > 1 ||
+      net.compIndices.length >= 5 ||
+      (np?.policy === 'net_label' && maxSpan >= 650);
 
     if (preferPort) {
       netPorts.push({
         net: net.name,
         pins: pinStrings,
         confidence: conf,
-        reason: blockSpan > 1 ? '跨子块远距信号，推荐用 NetPort 防长线交叉' : '高扇出总线信号',
+        reason:
+          blockSpan > 1
+            ? '跨逻辑块信号统一用 NetPort 端口互联（防长线压字且保持各块独立可重排）'
+            : '高扇出总线信号',
       });
     } else {
       directWires.push({ net: net.name, pins: pinStrings, confidence: conf });
