@@ -2543,6 +2543,18 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                                     } else {
                                         None
                                     },
+                                    via_hole_nm: if cols.len() >= 21 && !cols[20].trim().is_empty() {
+                                        let vh = parse_i64(Some(cols[20]), "conn.via_hole_nm")?;
+                                        if vh > 0 { Some(vh) } else { None }
+                                    } else {
+                                        None
+                                    },
+                                    via_diameter_nm: if cols.len() >= 22 && !cols[21].trim().is_empty() {
+                                        let vd = parse_i64(Some(cols[21]), "conn.via_diameter_nm")?;
+                                        if vd > 0 { Some(vd) } else { None }
+                                    } else {
+                                        None
+                                    },
                                 })
                             })();
                             match parsed {

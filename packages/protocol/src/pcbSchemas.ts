@@ -258,82 +258,109 @@ export type PcbModuleDigest = z.infer<typeof PcbModuleDigestSchema>;
 // Cross-session persistent constraints: .eda-agent/pcb-constraints.yaml
 // ---------------------------------------------------------------------------
 
-export const PcbConstraintsSchema = z.object({
-  schema_version: z.literal('pcb-constraints/v1').default('pcb-constraints/v1'),
-  assembly_sides: z.enum(['single_top', 'double_sided']).optional(),
-  locked_refs: z
-    .array(
-      z.object({
-        ref: z.string().min(1),
-        source: PcbConstraintSourceSchema.default('human'),
-        reason: z.string().optional(),
-      }),
-    )
-    .default([]),
-  assembly_clearances: z
-    .array(
-      z.object({
-        ref: z.string().min(1),
-        edges_mm: z.tuple([
-          z.number().min(0).max(100),
-          z.number().min(0).max(100),
-          z.number().min(0).max(100),
-          z.number().min(0).max(100),
-        ]),
-        source: PcbConstraintSourceSchema.default('human'),
-        reason: z.string().optional(),
-      }),
-    )
-    .default([]),
-  protected_exits: z
-    .array(
-      z.object({
-        ref: z.string().min(1),
-        pin: z.string().min(1),
-        net: z.string().min(1),
-        preferred_dir: PcbDirectionSchema.optional(),
-        source: PcbConstraintSourceSchema.default('human'),
-        reason: z.string().optional(),
-      }),
-    )
-    .default([]),
-  priority_targets: z
-    .array(
-      z.object({
-        ref: z.string().min(1),
-        target_ic: z.string().min(1),
-        target_pin: z.string().optional(),
-        source: PcbConstraintSourceSchema.default('circuit'),
-        reason: z.string().optional(),
-      }),
-    )
-    .default([]),
-  pin_name_overrides: z
-    .array(
-      z.object({
-        ref: z.string().min(1),
-        pin: z.string().min(1),
-        name: z.string().min(1),
-        source: z.enum(['human', 'schematic', 'brief']).default('human'),
-      }),
-    )
-    .default([]),
-  net_rules: z
-    .array(
-      z.object({
-        net: z.string().min(1),
-        width_mm: z.number().min(0.08).max(10),
-        clearance_mm: z.number().min(0.08).max(5).optional(),
-        impedance_ohm: z.number().positive().max(500).optional(),
-        diff_gap_mm: z.number().min(0.08).max(5).optional(),
-        via_diameter_mm: z.number().min(0.25).max(4).optional(),
-        via_hole_mm: z.number().min(0.1).max(3).optional(),
-        source: z.enum(['human', 'agent', 'brief']).default('agent'),
-        reason: z.string().optional(),
-      }),
-    )
-    .default([]),
-});
+export const PcbConstraintsSchema = z
+  .object({
+    schema_version: z.literal('pcb-constraints/v1').default('pcb-constraints/v1'),
+    assembly_sides: z.enum(['single_top', 'double_sided']).optional(),
+    default_via_hole_mm: z.number().min(0.1).max(3).optional(),
+    default_via_diameter_mm: z.number().min(0.2).max(4).optional(),
+    locked_refs: z
+      .array(
+        z.object({
+          ref: z.string().min(1),
+          source: PcbConstraintSourceSchema.default('human'),
+          reason: z.string().optional(),
+        }),
+      )
+      .default([]),
+    assembly_clearances: z
+      .array(
+        z.object({
+          ref: z.string().min(1),
+          edges_mm: z.tuple([
+            z.number().min(0).max(100),
+            z.number().min(0).max(100),
+            z.number().min(0).max(100),
+            z.number().min(0).max(100),
+          ]),
+          source: PcbConstraintSourceSchema.default('human'),
+          reason: z.string().optional(),
+        }),
+      )
+      .default([]),
+    protected_exits: z
+      .array(
+        z.object({
+          ref: z.string().min(1),
+          pin: z.string().min(1),
+          net: z.string().min(1),
+          preferred_dir: PcbDirectionSchema.optional(),
+          source: PcbConstraintSourceSchema.default('human'),
+          reason: z.string().optional(),
+        }),
+      )
+      .default([]),
+    priority_targets: z
+      .array(
+        z.object({
+          ref: z.string().min(1),
+          target_ic: z.string().min(1),
+          target_pin: z.string().optional(),
+          source: PcbConstraintSourceSchema.default('circuit'),
+          reason: z.string().optional(),
+        }),
+      )
+      .default([]),
+    pin_name_overrides: z
+      .array(
+        z.object({
+          ref: z.string().min(1),
+          pin: z.string().min(1),
+          name: z.string().min(1),
+          source: z.enum(['human', 'schematic', 'brief']).default('human'),
+        }),
+      )
+      .default([]),
+    net_rules: z
+      .array(
+        z
+          .object({
+            net: z.string().min(1),
+            width_mm: z.number().min(0.08).max(10).optional(),
+            clearance_mm: z.number().min(0.08).max(5).optional(),
+            impedance_ohm: z.number().positive().max(500).optional(),
+            diff_gap_mm: z.number().min(0.08).max(5).optional(),
+            via_diameter_mm: z.number().min(0.2).max(4).optional(),
+            via_hole_mm: z.number().min(0.1).max(3).optional(),
+            source: z.enum(['human', 'agent', 'brief']).default('agent'),
+            reason: z.string().optional(),
+          })
+          .refine(
+            (r) =>
+              r.width_mm !== undefined ||
+              r.clearance_mm !== undefined ||
+              r.impedance_ohm !== undefined ||
+              r.via_hole_mm !== undefined ||
+              r.via_diameter_mm !== undefined,
+            { message: 'net_rules 条目至少需指定 width_mm / clearance_mm / impedance_ohm / via_hole_mm / via_diameter_mm 之一' },
+          )
+          .refine(
+            (r) =>
+              r.via_hole_mm === undefined ||
+              r.via_diameter_mm === undefined ||
+              r.via_diameter_mm >= r.via_hole_mm + 0.1 - 1e-6,
+            { message: '过孔外径 via_diameter_mm 必须至少比钻孔内径 via_hole_mm 大 0.10 mm（单边焊环 ≥ 0.05 mm）' },
+          ),
+      )
+      .default([]),
+  })
+  .refine(
+    (c) =>
+      c.default_via_hole_mm === undefined ||
+      c.default_via_diameter_mm === undefined ||
+      c.default_via_diameter_mm >= c.default_via_hole_mm + 0.1 - 1e-6,
+    { message: '整板默认过孔外径 default_via_diameter_mm 必须至少比内径 default_via_hole_mm 大 0.10 mm（单边焊环 ≥ 0.05 mm）' },
+  );
 export type PcbConstraints = z.infer<typeof PcbConstraintsSchema>;
 export type PcbNetRule = PcbConstraints['net_rules'][number];
 

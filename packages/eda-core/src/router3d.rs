@@ -114,6 +114,10 @@ pub struct RouteConnection {
     pub width_nm: Option<i64>,
     /// Optional per-connection clearance override in nm. `None` falls back to `Route3DRequest::clearance_nm`.
     pub clearance_nm: Option<i64>,
+    /// Optional per-connection via drill hole diameter in nm. `None` falls back to `Route3DRequest::via_hole_nm`.
+    pub via_hole_nm: Option<i64>,
+    /// Optional per-connection via outer pad diameter in nm. `None` falls back to `Route3DRequest::via_diameter_nm`.
+    pub via_diameter_nm: Option<i64>,
 }
 
 impl RouteConnection {
@@ -128,6 +132,22 @@ impl RouteConnection {
             .filter(|&c| c >= 0)
             .unwrap_or(default_clearance_nm)
             .max(0)
+    }
+
+    #[inline]
+    pub fn effective_via_hole_nm(&self, default_via_hole_nm: i64) -> i64 {
+        self.via_hole_nm
+            .filter(|&h| h > 0)
+            .unwrap_or(default_via_hole_nm)
+            .max(100_000)
+    }
+
+    #[inline]
+    pub fn effective_via_diameter_nm(&self, default_via_diameter_nm: i64, effective_hole_nm: i64) -> i64 {
+        self.via_diameter_nm
+            .filter(|&d| d > 0)
+            .unwrap_or(default_via_diameter_nm)
+            .max(effective_hole_nm + 100_000)
     }
 }
 
@@ -553,7 +573,7 @@ impl<'a> NetHintView<'a> {
             to_bounds: BoundsNm { min_x_nm: 1, min_y_nm: 0, max_x_nm: 1, max_y_nm: 0 },
             priority: 0,
             width_nm: None,
-            clearance_nm: None,
+            clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
         };
         Self::for_connection(grid, &dummy, hints)
     }
@@ -1534,16 +1554,31 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 + conn_clearances_nm[i].max(base_clearance_nm)
         })
         .collect();
+    let conn_via_holes_nm: Vec<i64> = req
+        .connections
+        .iter()
+        .map(|c| c.effective_via_hole_nm(req.via_hole_nm))
+        .collect();
+    let conn_via_diameters_nm: Vec<i64> = req
+        .connections
+        .iter()
+        .enumerate()
+        .map(|(i, c)| c.effective_via_diameter_nm(req.via_diameter_nm, conn_via_holes_nm[i]))
+        .collect();
+    let min_via_diameter_nm = conn_via_diameters_nm
+        .iter()
+        .copied()
+        .fold(req.via_diameter_nm.max(200_000), i64::min);
     let conn_via_stamp_nm: Vec<i64> = (0..req.connections.len())
         .map(|i| {
-            (req.via_diameter_nm + 1) / 2
+            (conn_via_diameters_nm[i] + 1) / 2
                 + (base_track_width_nm + 1) / 2
                 + conn_clearances_nm[i].max(base_clearance_nm)
         })
         .collect();
     let conn_via_clear_cells: Vec<usize> = (0..req.connections.len())
         .map(|i| {
-            let via_r = (req.via_diameter_nm + 1) / 2 + conn_clearances_nm[i].max(base_clearance_nm);
+            let via_r = (conn_via_diameters_nm[i] + 1) / 2 + conn_clearances_nm[i].max(base_clearance_nm);
             ((via_r + grid.grid_nm - 1) / grid.grid_nm).max(1) as usize
         })
         .collect();
@@ -1606,7 +1641,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
 
     // Keep all foreign exclusions intact, including those inside a pad,
     // and strictly forbid through-hole vias on/overlapping any physical pad (Via-in-Pad ban).
-    let via_pad_radius_nm = (req.via_diameter_nm + 1) / 2;
+    let via_pad_radius_nm = (min_via_diameter_nm + 1) / 2;
     for pad in &req.pads {
         let nid = intern(&pad.net);
         let flags = if nid == 0 { FLAG_PAD | FLAG_SOLID } else { FLAG_PAD };
@@ -1618,9 +1653,10 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
             }
         }
     }
-    for conn in &req.connections {
-        grid.mark_via_forbidden_rect(conn.from_bounds, via_pad_radius_nm);
-        grid.mark_via_forbidden_rect(conn.to_bounds, via_pad_radius_nm);
+    for (ci, conn) in req.connections.iter().enumerate() {
+        let c_via_pad_r = (conn_via_diameters_nm[ci] + 1) / 2;
+        grid.mark_via_forbidden_rect(conn.from_bounds, c_via_pad_r);
+        grid.mark_via_forbidden_rect(conn.to_bounds, c_via_pad_r);
     }
     for hint in &req.hints {
         if let RouteHint3D::Body { layer, bounds } = hint {
@@ -1678,7 +1714,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                         group_id: conn.net.clone(),
                         net: conn.net.clone(),
                         center: g.cell_to_world(x0, y0),
-                        diameter_nm: req.via_diameter_nm,
+                        diameter_nm: conn_via_diameters_nm[ci],
                         layer_min: l0.min(l1),
                         layer_max: l0.max(l1),
                         layers: g.layers.clone(),
@@ -2276,8 +2312,8 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 routed,
                 conn_widths_nm[ci],
                 base_track_width_nm,
-                req.via_hole_nm,
-                req.via_diameter_nm,
+                conn_via_holes_nm[ci],
+                conn_via_diameters_nm[ci],
                 &mut tracks,
                 &mut vias,
             );
@@ -2359,9 +2395,8 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         connected_edges,
     );
 
-    let via_trace_spacing_nm = (req.via_diameter_nm + 1) / 2 + trace_inflate_nm;
     let base_via_clear_cells =
-        (((req.via_diameter_nm + 1) / 2 + base_clearance_nm + grid.grid_nm - 1) / grid.grid_nm).max(1) as usize;
+        (((min_via_diameter_nm + 1) / 2 + base_clearance_nm + grid.grid_nm - 1) / grid.grid_nm).max(1) as usize;
     let coarse_map = req.map_spec.as_ref().map(|spec| {
         // The map must describe the final copper, including off-grid fanouts and real per-track widths.
         grid.clear_dynamic();
@@ -2376,8 +2411,9 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         }
         for via in &vias {
             let (x, y) = grid.world_to_cell_clamped(via.x_nm, via.y_nm);
+            let via_stamp = (via.diameter_nm + 1) / 2 + trace_inflate_nm;
             for z in 0..grid.layer_count() {
-                grid.mark_dynamic_disk(z, x, y, via_trace_spacing_nm, FLAG_VIA, net_ids[&via.net], &mut touched);
+                grid.mark_dynamic_disk(z, x, y, via_stamp, FLAG_VIA, net_ids[&via.net], &mut touched);
             }
         }
         let max_nid = net_ids.values().copied().max().unwrap_or(0) as usize;
@@ -2667,7 +2703,7 @@ mod tests {
             to_pt,
             from_bounds: pad(from_pt),
             to_bounds: pad(to_pt),
-            priority: 1, width_nm: None, clearance_nm: None,
+            priority: 1, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
         }];
         req
     }
@@ -2811,7 +2847,7 @@ mod tests {
                 to_pt: p2.center,
                 from_bounds: p1.bounds,
                 to_bounds: p2.bounds,
-                priority: 10, width_nm: None, clearance_nm: None,
+                priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![],
             map_spec: None,
@@ -2854,11 +2890,11 @@ mod tests {
             connections: vec![
                 RouteConnection {
                     id: "ca".into(), net: "N_A".into(), from_layer: 1, to_layer: 1,
-                    from_pt: pads[0].center, to_pt: pads[1].center, from_bounds: pads[0].bounds, to_bounds: pads[1].bounds, priority: 5, width_nm: None, clearance_nm: None,
+                    from_pt: pads[0].center, to_pt: pads[1].center, from_bounds: pads[0].bounds, to_bounds: pads[1].bounds, priority: 5, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "cb".into(), net: "N_B".into(), from_layer: 1, to_layer: 1,
-                    from_pt: pads[2].center, to_pt: pads[3].center, from_bounds: pads[2].bounds, to_bounds: pads[3].bounds, priority: 5, width_nm: None, clearance_nm: None,
+                    from_pt: pads[2].center, to_pt: pads[3].center, from_bounds: pads[2].bounds, to_bounds: pads[3].bounds, priority: 5, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -2900,7 +2936,7 @@ mod tests {
             });
             connections.push(RouteConnection {
                 id: net.into(), net: net.into(), from_layer: 1, to_layer: 1,
-                from_pt, to_pt, from_bounds, to_bounds, priority: 10, width_nm: None, clearance_nm: None,
+                from_pt, to_pt, from_bounds, to_bounds, priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             });
         }
         Route3DRequest {
@@ -3036,7 +3072,7 @@ mod tests {
                 to_pt: c96_pad.center,
                 from_bounds: qfn_mid.bounds,
                 to_bounds: c96_pad.bounds,
-                priority: 20, width_nm: None, clearance_nm: None,
+                priority: 20, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![RouteHint3D::Corridor {
                 net: "$2N30".into(),
@@ -3118,7 +3154,7 @@ mod tests {
             to_pt: grid.cell_to_world(8, 5),
             from_bounds: mk_box(100_000, 500_000, 40_000, 40_000),
             to_bounds: mk_box(800_000, 500_000, 40_000, 40_000),
-            priority: 10, width_nm: None, clearance_nm: None,
+            priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
         };
         let empty_hints = NetHintView::for_net(&grid, "N1", &[]);
         let no_trunks = HashMap::new();
@@ -3167,7 +3203,7 @@ mod tests {
             to_pt: grid.cell_to_world(45, 45),
             from_bounds: mk_box(200_000, 200_000, 40_000, 40_000),
             to_bounds: mk_box(4_500_000, 4_500_000, 40_000, 40_000),
-            priority: 10, width_nm: None, clearance_nm: None,
+            priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
         };
         let empty_hints = NetHintView::for_net(&grid, "N1", &[]);
         let no_trunks = HashMap::new();
@@ -3249,7 +3285,7 @@ mod tests {
                 to_pt: p_to,
                 from_bounds: mk_box(p_from.x_nm, p_from.y_nm, 300_000, 300_000),
                 to_bounds: mk_box(p_to.x_nm, p_to.y_nm, 300_000, 300_000),
-                priority: 10, width_nm: None, clearance_nm: None,
+                priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![],
             map_spec: None,
@@ -3298,14 +3334,14 @@ mod tests {
                     from_pt: p1a, to_pt: p1b,
                     from_bounds: mk_box(p1a.x_nm, p1a.y_nm, 120_000, 120_000),
                     to_bounds: mk_box(p1b.x_nm, p1b.y_nm, 120_000, 120_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "N2_seg".into(), net: "N2".into(), from_layer: 1, to_layer: 1,
                     from_pt: p2a, to_pt: p2b,
                     from_bounds: mk_box(p2a.x_nm, p2a.y_nm, 120_000, 120_000),
                     to_bounds: mk_box(p2b.x_nm, p2b.y_nm, 120_000, 120_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -3377,14 +3413,14 @@ mod tests {
                     from_pt: s_from, to_pt: s_to,
                     from_bounds: mk_box(s_from.x_nm, s_from.y_nm, 150_000, 150_000),
                     to_bounds: mk_box(s_to.x_nm, s_to.y_nm, 150_000, 150_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "LONG_conn".into(), net: "LONG".into(), from_layer: 1, to_layer: 1,
                     from_pt: l_from, to_pt: l_to,
                     from_bounds: mk_box(l_from.x_nm, l_from.y_nm, 150_000, 150_000),
                     to_bounds: mk_box(l_to.x_nm, l_to.y_nm, 150_000, 150_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -3455,14 +3491,14 @@ mod tests {
                     from_pt: a0, to_pt: a1,
                     from_bounds: mk_box(a0.x_nm, a0.y_nm, 150_000, 150_000),
                     to_bounds: mk_box(a1.x_nm, a1.y_nm, 150_000, 150_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "NB_c".into(), net: "NB".into(), from_layer: 1, to_layer: 1,
                     from_pt: b0, to_pt: b1,
                     from_bounds: mk_box(b0.x_nm, b0.y_nm, 150_000, 150_000),
                     to_bounds: mk_box(b1.x_nm, b1.y_nm, 150_000, 150_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -3532,14 +3568,14 @@ mod tests {
                     from_pt: s_from, to_pt: s_to,
                     from_bounds: mk_box(s_from.x_nm, s_from.y_nm, 150_000, 150_000),
                     to_bounds: mk_box(s_to.x_nm, s_to.y_nm, 150_000, 150_000),
-                    priority: short_priority, width_nm: None, clearance_nm: None,
+                    priority: short_priority, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "SCL_c".into(), net: "SCL".into(), from_layer: 1, to_layer: 1,
                     from_pt: l_from, to_pt: l_to,
                     from_bounds: mk_box(l_from.x_nm, l_from.y_nm, 150_000, 150_000),
                     to_bounds: mk_box(l_to.x_nm, l_to.y_nm, 150_000, 150_000),
-                    priority: 10, width_nm: None, clearance_nm: None,
+                    priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -3635,7 +3671,7 @@ mod tests {
                 to_pt,
                 from_bounds: fb,
                 to_bounds: tb,
-                priority: 10, width_nm: None, clearance_nm: None,
+                priority: 10, width_nm: None, clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             });
         }
         let mut rreq = Route3DRequest {
@@ -3723,7 +3759,7 @@ mod tests {
                 to_bounds: pad_b,
                 priority: 20,
                 width_nm,
-                clearance_nm: None,
+                clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![],
             map_spec: None,
@@ -3792,21 +3828,21 @@ mod tests {
                     from_pt: PointNm { x_nm: -2_400_000, y_nm: 2_380_000 },
                     to_pt: PointNm { x_nm: 2_400_000, y_nm: 2_380_000 },
                     from_bounds: pad_v1, to_bounds: pad_v2, priority: 10,
-                    width_nm: Some(450_000), clearance_nm: None,
+                    width_nm: Some(450_000), clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "c_cc1".into(), net: "CC1".into(), from_layer: 1, to_layer: 1,
                     from_pt: PointNm { x_nm: -1_250_000, y_nm: 2_380_000 },
                     to_pt: PointNm { x_nm: -1_250_000, y_nm: 4_200_000 },
                     from_bounds: pad_cc1, to_bounds: pad_r1, priority: 10,
-                    width_nm: Some(180_000), clearance_nm: None,
+                    width_nm: Some(180_000), clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "c_cc2".into(), net: "CC2".into(), from_layer: 1, to_layer: 1,
                     from_pt: PointNm { x_nm: 1_750_000, y_nm: 2_380_000 },
                     to_pt: PointNm { x_nm: 1_750_000, y_nm: 4_200_000 },
                     from_bounds: pad_cc2, to_bounds: pad_r2, priority: 10,
-                    width_nm: Some(180_000), clearance_nm: None,
+                    width_nm: Some(180_000), clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -3857,12 +3893,12 @@ mod tests {
                 RouteConnection {
                     id: "c_trunk".into(), net: "VBUS_5V".into(), from_layer: 1, to_layer: 1,
                     from_pt: p_r3, to_pt: p_u1, from_bounds: b_r3, to_bounds: b_u1,
-                    priority: 20, width_nm: Some(400_000), clearance_nm: None,
+                    priority: 20, width_nm: Some(400_000), clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
                 RouteConnection {
                     id: "c_tap".into(), net: "VBUS_5V".into(), from_layer: 1, to_layer: 1,
                     from_pt: p_c6, to_pt: p_u1, from_bounds: b_c6, to_bounds: b_u1,
-                    priority: 10, width_nm: Some(400_000), clearance_nm: None,
+                    priority: 10, width_nm: Some(400_000), clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
                 },
             ],
             hints: vec![],
@@ -3946,7 +3982,7 @@ mod tests {
             to_bounds: mk_box(b.x_nm, b.y_nm, 250_000, 250_000),
             priority: prio,
             width_nm: Some(200_000),
-            clearance_nm: None,
+            clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
         };
         let win = BoundsNm { min_x_nm: -2_000_000, min_y_nm: -4_000_000, max_x_nm: 6_000_000, max_y_nm: 4_000_000 };
         let req = Route3DRequest {
@@ -4030,7 +4066,7 @@ mod tests {
                 to_bounds: bot_box,
                 priority: 10,
                 width_nm: Some(250_000),
-                clearance_nm: None,
+                clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![],
             map_spec: None,
@@ -4079,7 +4115,7 @@ mod tests {
             to_bounds: mk_box(b.x_nm, b.y_nm, 500_000, 1_000_000),
             priority: prio,
             width_nm: Some(250_000),
-            clearance_nm: None,
+            clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
         };
         let req = Route3DRequest {
             window: win,
@@ -4170,7 +4206,7 @@ mod tests {
                 to_bounds: dst_bounds,
                 priority: 10,
                 width_nm: Some(1_200_000),
-                clearance_nm: Some(150_000),
+                clearance_nm: Some(150_000), via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![],
             map_spec: None,
@@ -4223,7 +4259,7 @@ mod tests {
                 to_bounds: pad_box(p_b),
                 priority: 10,
                 width_nm: None,
-                clearance_nm: None,
+                clearance_nm: None, via_hole_nm: None, via_diameter_nm: None,
             }],
             hints: vec![],
             map_spec: None,
@@ -4232,6 +4268,105 @@ mod tests {
         assert!(res.unresolved.is_empty(), "8-layer route must escape through open Inner5(19): {:?}", res.unresolved);
         assert!(res.tracks.iter().any(|t| t.layer == 19), "must route across Layer 19 (Inner5)");
         assert!(res.vias.len() >= 2, "must drop vias from L1 to L19 and back");
+        assert_eq!(res.verification.conflicts, Some(0));
+    }
+
+    #[test]
+    fn per_connection_via_sizes_mixed_nets() {
+        let win = BoundsNm {
+            min_x_nm: -2_000_000,
+            min_y_nm: -6_000_000,
+            max_x_nm: 14_000_000,
+            max_y_nm: 6_000_000,
+        };
+        let pad_box = |p: PointNm| BoundsNm {
+            min_x_nm: p.x_nm - 200_000,
+            min_y_nm: p.y_nm - 200_000,
+            max_x_nm: p.x_nm + 200_000,
+            max_y_nm: p.y_nm + 200_000,
+        };
+        let sig_a = PointNm { x_nm: 1_000_000, y_nm: 2_500_000 };
+        let sig_b = PointNm { x_nm: 11_000_000, y_nm: 2_500_000 };
+        let pwr_a = PointNm { x_nm: 1_000_000, y_nm: -2_500_000 };
+        let pwr_b = PointNm { x_nm: 11_000_000, y_nm: -2_500_000 };
+
+        // Block Top Layer 1 across x=5.5..6.5mm so BOTH nets must drop vias to Bottom Layer 2 and return
+        let req = Route3DRequest {
+            window: win,
+            usable: win,
+            grid_nm: 50_800,
+            layers: vec![1, 2],
+            track_width_nm: 150_000,
+            clearance_nm: 150_000,
+            via_hole_nm: 300_000,
+            via_diameter_nm: 600_000,
+            allow_vias: true,
+            obstacles: vec![Obstacle3D {
+                layer: 1,
+                net: "WALL".into(),
+                bounds: BoundsNm {
+                    min_x_nm: 5_500_000,
+                    min_y_nm: -5_500_000,
+                    max_x_nm: 6_500_000,
+                    max_y_nm: 5_500_000,
+                },
+            }],
+            existing_lines: vec![],
+            pads: vec![
+                Pad3D { id: "SA".into(), net: "SIG".into(), layer: 1, center: sig_a, bounds: pad_box(sig_a) },
+                Pad3D { id: "SB".into(), net: "SIG".into(), layer: 1, center: sig_b, bounds: pad_box(sig_b) },
+                Pad3D { id: "PA".into(), net: "VBUS".into(), layer: 1, center: pwr_a, bounds: pad_box(pwr_a) },
+                Pad3D { id: "PB".into(), net: "VBUS".into(), layer: 1, center: pwr_b, bounds: pad_box(pwr_b) },
+            ],
+            connections: vec![
+                RouteConnection {
+                    id: "c_sig".into(),
+                    net: "SIG".into(),
+                    from_layer: 1,
+                    to_layer: 1,
+                    from_pt: sig_a,
+                    to_pt: sig_b,
+                    from_bounds: pad_box(sig_a),
+                    to_bounds: pad_box(sig_b),
+                    priority: 15,
+                    width_nm: Some(150_000),
+                    clearance_nm: Some(150_000),
+                    via_hole_nm: Some(200_000),
+                    via_diameter_nm: Some(350_000),
+                },
+                RouteConnection {
+                    id: "c_pwr".into(),
+                    net: "VBUS".into(),
+                    from_layer: 1,
+                    to_layer: 1,
+                    from_pt: pwr_a,
+                    to_pt: pwr_b,
+                    from_bounds: pad_box(pwr_a),
+                    to_bounds: pad_box(pwr_b),
+                    priority: 10,
+                    width_nm: Some(400_000),
+                    clearance_nm: Some(150_000),
+                    via_hole_nm: Some(400_000),
+                    via_diameter_nm: Some(800_000),
+                },
+            ],
+            hints: vec![],
+            map_spec: None,
+        };
+        let res = route_3d_materialized(&req).unwrap();
+        assert!(res.unresolved.is_empty(), "mixed via sizes must resolve: {:?}", res.unresolved);
+        let sig_vias: Vec<_> = res.vias.iter().filter(|v| v.net == "SIG").collect();
+        let pwr_vias: Vec<_> = res.vias.iter().filter(|v| v.net == "VBUS").collect();
+        assert!(sig_vias.len() >= 2, "SIG must drop >=2 vias");
+        assert!(pwr_vias.len() >= 2, "VBUS must drop >=2 vias");
+        for v in &sig_vias {
+            assert_eq!(v.hole_nm, 200_000);
+            assert_eq!(v.diameter_nm, 350_000);
+        }
+        for v in &pwr_vias {
+            assert_eq!(v.hole_nm, 400_000);
+            assert_eq!(v.diameter_nm, 800_000);
+        }
         assert_eq!(res.verification.conflicts, Some(0));
     }
 }
