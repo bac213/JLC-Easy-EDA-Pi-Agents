@@ -352,11 +352,32 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
           status: 400,
         });
       }
+      if (input.level) {
+        const lvRes = await session.setThinkingLevel(input.level);
+        if (!lvRes.success) {
+          throw new ControlError(
+            "bad_request",
+            String(lvRes.error ?? "set_thinking_level failed"),
+            { status: 400 },
+          );
+        }
+      }
+      // Read back the effective (possibly clamped) thinkingLevel from Pi so SQLite stays accurate.
+      let effectiveThinking: string | undefined = input.level || undefined;
+      try {
+        const stateRes = await session.getState();
+        const st = (stateRes.data ?? {}) as Record<string, unknown>;
+        if (stateRes.success && typeof st.thinkingLevel === "string" && st.thinkingLevel) {
+          effectiveThinking = st.thinkingLevel;
+        }
+      } catch {
+        /* non-fatal: keep requested level if getState unavailable */
+      }
       db.update(sessionsTable)
         .set({
           provider: input.provider ?? null,
           modelId: input.modelId,
-          ...(input.level ? { thinkingLevel: input.level } : {}),
+          ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
           updatedAt: deps.now(),
         })
         .where(eq(sessionsTable.id, id))

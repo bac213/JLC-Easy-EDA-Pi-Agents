@@ -25,6 +25,8 @@ export interface PcbDispatchQueueHint {
   reason?: string;
 }
 
+export type ChildProcessState = "working" | "idle" | "stopped" | "unknown";
+
 export interface ArtifactCallbackPayload {
   childSessionId: string;
   childSessionName?: string;
@@ -32,6 +34,7 @@ export interface ArtifactCallbackPayload {
   parentRole?: string | null;
   taskId: string;
   role: CallbackSubsessionRole;
+  processState?: ChildProcessState;
   summary?: string;
   newStatus?: string;
   circuitYamlPath?: string;
@@ -57,11 +60,13 @@ export interface ArtifactCallbackPayload {
 
 export interface ParentWakeupDeps {
   isChildLive?: (childId: string) => boolean;
+  getChildProcessState?: (childId: string) => ChildProcessState;
   hasPendingDialog?: (childId: string) => boolean;
   subscribeChild?: (childId: string, fn: (ev: PiEvent) => void) => () => void;
   getChildLastReply?: (childId: string) => Promise<string | null>;
   promptParent?: (parentId: string, message: string) => Promise<void>;
   fallbackDelayMs?: number;
+  /** @deprecated Kept for backward compatibility; active children are never force-declared complete by a hard cap. */
   maxFallbackMs?: number;
 }
 
@@ -78,6 +83,32 @@ function pendingWakeupsMap(): Map<string, PendingWakeup> {
     globalThis.__pinionPendingParentWakeups = new Map();
   }
   return globalThis.__pinionPendingParentWakeups;
+}
+
+/** Cancel and remove any pending parent wakeup scheduled for `childSessionId`. */
+export function cancelParentWakeup(childSessionId: string): boolean {
+  const id = childSessionId.trim();
+  if (!id) return false;
+  const map = pendingWakeupsMap();
+  const pending = map.get(id);
+  if (!pending) return false;
+  pending.cancel();
+  map.delete(id);
+  return true;
+}
+
+function defaultGetChildProcessState(childId: string): ChildProcessState {
+  const managed = (
+    globalThis as unknown as {
+      __pinionManaged?: Map<string, { client?: { alive?: boolean } | null; busy?: boolean }>;
+    }
+  ).__pinionManaged;
+  const entry = managed?.get(childId);
+  if (entry) {
+    if (!entry.client?.alive) return "stopped";
+    return entry.busy === true ? "working" : "idle";
+  }
+  return getLiveClient(childId) ? "unknown" : "stopped";
 }
 
 export function extractAssistantExcerpt(messages: unknown[]): string | null {
@@ -105,7 +136,9 @@ export function extractAssistantExcerpt(messages: unknown[]): string | null {
 export function buildParentWakeupPrompt(
   payload: ArtifactCallbackPayload,
   lastReplyExcerpt?: string | null,
+  processStateOverride?: ChildProcessState,
 ): string {
+  const processState: ChildProcessState = processStateOverride ?? payload.processState ?? "idle";
   const isPcbCallback =
     payload.role === "pcb_handoff" ||
     payload.role === "pcb_floorplan" ||
@@ -138,6 +171,7 @@ export function buildParentWakeupPrompt(
         ? `- 模块 ID：${payload.moduleId}`
         : `- 任务 ID：${payload.taskId}`,
     `- 子会话：${payload.childSessionName ? `${payload.childSessionName} (${payload.childSessionId})` : payload.childSessionId}`,
+    `- 子会话当前状态：${processState}`,
     isBlockFirstPcbCallback
       ? `- PCB 回调状态：action=${payload.gateAction}${payload.verdict ? ` · verdict=${payload.verdict}` : ""}`
       : isPcbCallback
@@ -329,8 +363,8 @@ const ACTIVE_CHILD_STREAM_EVENTS = new Set<string>([
 
 /**
  * Schedule an automatic parent-orchestrator wakeup once the subsession finishes
- * its current turn (`agent_settled`), with a bounded fallback timer so delivery
- * never gets stuck even if the child starts extra post-submit work.
+ * its current turn (`agent_settled`), or after a silence fallback when the child
+ * is verified to no longer be `working` and has no pending user dialog.
  *
  * Non-blocking: returns immediately so `submit_artifact` completes fast.
  */
@@ -339,6 +373,7 @@ export function scheduleParentWakeup(
   deps: ParentWakeupDeps = {},
 ): { scheduled: true; delivery: "immediate" | "on_child_settle" } {
   const isChildLive = deps.isChildLive ?? ((id) => Boolean(getLiveClient(id)));
+  const getChildProcessState = deps.getChildProcessState ?? defaultGetChildProcessState;
   const hasPendingDialog = deps.hasPendingDialog ?? ((id) => getPendingDialogs(id).length > 0);
   const subscribeChild = deps.subscribeChild ?? subscribe;
   const getChildLastReply =
@@ -364,10 +399,6 @@ export function scheduleParentWakeup(
     typeof deps.fallbackDelayMs === "number" && deps.fallbackDelayMs >= 0
       ? deps.fallbackDelayMs
       : DEFAULT_FALLBACK_MS;
-  const maxFallbackMs =
-    typeof deps.maxFallbackMs === "number" && deps.maxFallbackMs >= fallbackDelayMs
-      ? deps.maxFallbackMs
-      : Math.max(fallbackDelayMs * 4, fallbackDelayMs >= 1_000 ? 180_000 : 200);
 
   const map = pendingWakeupsMap();
   // Replace any un-fired wakeup for the same child session with the latest submission
@@ -376,16 +407,11 @@ export function scheduleParentWakeup(
   let settled = false;
   let unsub: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let maxTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cleanup = () => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
-    }
-    if (maxTimer) {
-      clearTimeout(maxTimer);
-      maxTimer = null;
     }
     if (unsub) {
       unsub();
@@ -401,17 +427,21 @@ export function scheduleParentWakeup(
     cleanup();
   };
 
-  const trigger = () => {
+  const trigger = (resolvedState: ChildProcessState) => {
     if (settled) return;
     settled = true;
     cleanup();
     void (async () => {
       try {
         const excerpt = await getChildLastReply(payload.childSessionId);
-        const msg = buildParentWakeupPrompt(payload, excerpt);
+        const payloadWithState: ArtifactCallbackPayload = {
+          ...payload,
+          processState: resolvedState,
+        };
+        const msg = buildParentWakeupPrompt(payloadWithState, excerpt, resolvedState);
         await promptParent(payload.parentSessionId, msg);
         console.log(
-          `[subsession-callback] woke parent=${payload.parentSessionId} for task=${payload.taskId} (${payload.role}) from child=${payload.childSessionId}`,
+          `[subsession-callback] woke parent=${payload.parentSessionId} for task=${payload.taskId} (${payload.role}, state=${resolvedState}) from child=${payload.childSessionId}`,
         );
       } catch (err) {
         console.error(
@@ -432,27 +462,22 @@ export function scheduleParentWakeup(
         armIdleFallbackTimer();
         return;
       }
-      trigger();
+      const procState = getChildProcessState(payload.childSessionId);
+      if (procState === "working") {
+        // Child is actively working (e.g. long-running tool call or streaming turn);
+        // NEVER fabricate a completion callback while process_state === "working".
+        armIdleFallbackTimer();
+        return;
+      }
+      const resolvedState: ChildProcessState =
+        procState === "stopped" && isChildLive(payload.childSessionId) ? "idle" : procState;
+      trigger(resolvedState);
     }, fallbackDelayMs);
     (timer as unknown as { unref?: () => void }).unref?.();
   };
 
-  const armMaxFallbackTimer = () => {
-    if (settled) return;
-    if (maxTimer) clearTimeout(maxTimer);
-    maxTimer = setTimeout(() => {
-      if (settled) return;
-      if (hasPendingDialog(payload.childSessionId)) {
-        armMaxFallbackTimer();
-        return;
-      }
-      trigger();
-    }, maxFallbackMs);
-    (maxTimer as unknown as { unref?: () => void }).unref?.();
-  };
-
   if (!isChildLive(payload.childSessionId)) {
-    queueMicrotask(trigger);
+    queueMicrotask(() => trigger("stopped"));
     return { scheduled: true, delivery: "immediate" };
   }
 
@@ -460,7 +485,7 @@ export function scheduleParentWakeup(
 
   unsub = subscribeChild(payload.childSessionId, (ev) => {
     if (ev.type === "agent_settled") {
-      trigger();
+      trigger("idle");
       return;
     }
     if (ev.type === "client_exit") {
@@ -469,7 +494,7 @@ export function scheduleParentWakeup(
         // User explicitly aborted/killed the child; respect user intent and do not auto-wake parent
         cancel();
       } else {
-        trigger();
+        trigger("stopped");
       }
       return;
     }
@@ -480,7 +505,6 @@ export function scheduleParentWakeup(
   });
 
   armIdleFallbackTimer();
-  armMaxFallbackTimer();
 
   return { scheduled: true, delivery: "on_child_settle" };
 }

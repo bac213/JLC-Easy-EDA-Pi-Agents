@@ -14,6 +14,7 @@ import {
   type AgentRoleModelsMap,
 } from "@/lib/control/agentRoleModels";
 import { enrichModelWithCapabilities } from "@/lib/control/modelCapabilities";
+import { repairModelsJsonFileSync } from "@/lib/pi/modelsConfig";
 import type { PiModel } from "@/lib/control/types";
 
 export const runtime = "nodejs";
@@ -39,7 +40,9 @@ function resolvePiHome(): string {
 
 function readCustomModelsFromFile(): AvailableModelOption[] {
   try {
-    const modelsPath = path.join(resolvePiHome(), "models.json");
+    const piHome = resolvePiHome();
+    repairModelsJsonFileSync(piHome);
+    const modelsPath = path.join(piHome, "models.json");
     if (!fs.existsSync(modelsPath)) return [];
     const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as {
       providers?: Record<

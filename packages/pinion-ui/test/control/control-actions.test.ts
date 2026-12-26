@@ -135,6 +135,25 @@ describe("SessionService model + tree", () => {
     expect(row?.thinkingLevel).toBe("high");
   });
 
+  test("setModel with level propagates setThinkingLevel to Pi and syncs DB", async () => {
+    const id = await seedSession();
+    const out = await control.sessions.setModel(id, {
+      provider: "anthropic",
+      modelId: "claude-sonnet-4",
+      level: "low",
+    });
+    expect(out.response.success).toBe(true);
+    const row = (await getDb())
+      .select()
+      .from(sessions)
+      .where(eq(sessions.id, id))
+      .get();
+    expect(row?.modelId).toBe("claude-sonnet-4");
+    expect(row?.thinkingLevel).toBe("low");
+    const live = await control.sessions.getModel(id);
+    expect((live.state as { thinkingLevel?: string })?.thinkingLevel).toBe("low");
+  });
+
   test("setModel requires a modelId", async () => {
     const id = await seedSession();
     const err = await control.sessions

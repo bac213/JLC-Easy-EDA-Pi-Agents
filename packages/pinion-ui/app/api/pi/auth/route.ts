@@ -3,6 +3,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { buildPiCommand, cleanPiEnv } from "@/lib/pi/env";
+import {
+  buildCustomPiModelEntry,
+  repairModelsJsonFileSync,
+  type ModelsDevProviderLike,
+} from "@/lib/pi/modelsConfig";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -73,6 +78,7 @@ async function readJsonSafe<T>(filePath: string, fallback: T): Promise<T> {
 
 export async function GET() {
   const piHome = resolvePiHome();
+  repairModelsJsonFileSync(piHome);
   const authPath = path.join(piHome, "auth.json");
   const modelsPath = path.join(piHome, "models.json");
 
@@ -219,11 +225,24 @@ export async function POST(req: Request) {
     });
     modelsDoc.$schema ??= "https://pi.dev/schemas/models.schema.json";
     modelsDoc.providers ??= {};
+    const api = body.api?.trim() || "openai-completions";
+    const catalog = await readJsonSafe<Record<string, ModelsDevProviderLike> | null>(
+      path.join(piHome, "models-dev-cache.json"),
+      null,
+    );
     modelsDoc.providers[id] = {
       baseUrl,
-      api: body.api?.trim() || "openai-completions",
+      api,
       apiKey: body.apiKey?.trim() || "dummy",
-      models: models.map((m) => ({ id: m })),
+      models: models.map((m) =>
+        buildCustomPiModelEntry({
+          providerId: id,
+          api,
+          baseUrl,
+          modelId: m,
+          catalog,
+        }),
+      ),
     };
     await fs.writeFile(modelsPath, JSON.stringify(modelsDoc, null, 2), "utf-8");
     return NextResponse.json({ ok: true });

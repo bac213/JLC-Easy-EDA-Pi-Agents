@@ -14,6 +14,7 @@ import {
 import { PiRpcClient } from "./rpc-client";
 import { buildRoleSpawnConfig, normalizeAgentRole } from "./roles";
 import { ensurePdfReaderMcpServer } from "./mcp-config";
+import { repairModelsJsonFileSync } from "./modelsConfig";
 import { registerAgentIdentity, revokeAgentIdentity } from "./identityClient";
 import type { PiEvent, RpcResponse } from "./types";
 import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control/types";
@@ -429,6 +430,18 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
     ensurePdfReaderMcpServer();
   } catch {
     /* non-fatal: a broken mcp.json must never block a session */
+  }
+
+  // Self-heal models.json (backfill compat.forceAdaptiveThinking / thinkingLevelMap and clear
+  // accidental flat clobbers of built-in providers) so thinking-effort params reach the API.
+  try {
+    const piHome =
+      process.env.PI_CODING_AGENT_DIR?.trim() ||
+      process.env.EDA_PI_HOME?.trim() ||
+      path.resolve(process.cwd(), "..", "..", "release", "agent", "pi-home");
+    repairModelsJsonFileSync(piHome);
+  } catch {
+    /* non-fatal */
   }
 
   const client = PiRpcClient.spawn({

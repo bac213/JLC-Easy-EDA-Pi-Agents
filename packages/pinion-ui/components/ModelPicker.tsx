@@ -9,14 +9,103 @@ import type { PiModel } from "@/lib/control/types";
 
 /** Side panel geometry, used to place it beside the row that is pointed at. */
 const PANEL_W = 296;
+const PANEL_GAP = 8;
 /** Half-width of the circular knob so it sits flush with the track ends. */
 const RAIL_INSET = 10;
 const RAIL_PAD = 4;
-const PANEL_H = 152;
-const HOVER_GRACE_MS = 140;
+const PANEL_H = 160;
+const HOVER_GRACE_MS = 220;
+const AIM_GRACE_MS = 220;
+const TRAIL_MAX_AGE_MS = 180;
 
 type PanelSide = "right" | "left" | "inside";
 type EffortTier = "off" | "cool" | "accent" | "peak" | "max";
+
+interface PointerSample {
+  x: number;
+  y: number;
+  t: number;
+}
+
+function appendPointerSample(trail: PointerSample[], x: number, y: number): PointerSample[] {
+  if (x === 0 && y === 0) return trail;
+  const now = Date.now();
+  const next = trail.filter((p) => now - p.t <= TRAIL_MAX_AGE_MS);
+  const last = next[next.length - 1];
+  if (!last || last.x !== x || last.y !== y) {
+    next.push({ x, y, t: now });
+    if (next.length > 8) next.shift();
+  }
+  return next;
+}
+
+function selectPointerAnchor(
+  trail: PointerSample[],
+  curr: { x: number; y: number },
+): { trail: PointerSample[]; anchor: { x: number; y: number } | null } {
+  const now = Date.now();
+  const next = trail.filter((p) => now - p.t <= TRAIL_MAX_AGE_MS);
+  for (const sample of next) {
+    if (Math.hypot(curr.x - sample.x, curr.y - sample.y) >= 4) {
+      return { trail: next, anchor: sample };
+    }
+  }
+  return { trail: next, anchor: next[0] ?? null };
+}
+
+function triangleSign(
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  p3: { x: number; y: number },
+): number {
+  return (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+}
+
+function pointInTriangle(
+  pt: { x: number; y: number },
+  v1: { x: number; y: number },
+  v2: { x: number; y: number },
+  v3: { x: number; y: number },
+): boolean {
+  const d1 = triangleSign(pt, v1, v2);
+  const d2 = triangleSign(pt, v2, v3);
+  const d3 = triangleSign(pt, v3, v1);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+/**
+ * Safe-corridor (aim-triangle) check: returns true while the pointer moves
+ * diagonally from a list row toward the open side effort panel, so grazing an
+ * adjacent row on the way to the slider does not dismiss or hijack it.
+ */
+function isMovingTowardPanel(
+  anchor: { x: number; y: number } | null,
+  curr: { x: number; y: number },
+  panelRect: DOMRect | null,
+  side: PanelSide,
+): boolean {
+  if (!anchor || !panelRect || panelRect.width <= 0 || panelRect.height <= 0) return false;
+  if (side !== "right" && side !== "left") return false;
+  const padY = 16;
+  if (side === "right") {
+    if (curr.x <= anchor.x || anchor.x >= panelRect.left) return false;
+    return pointInTriangle(
+      curr,
+      anchor,
+      { x: panelRect.left, y: panelRect.top - padY },
+      { x: panelRect.left, y: panelRect.bottom + padY },
+    );
+  }
+  if (curr.x >= anchor.x || anchor.x <= panelRect.right) return false;
+  return pointInTriangle(
+    curr,
+    anchor,
+    { x: panelRect.right, y: panelRect.top - padY },
+    { x: panelRect.right, y: panelRect.bottom + padY },
+  );
+}
 
 interface EffortMeta {
   short: string;
@@ -165,6 +254,7 @@ function EffortSlider({
   levels,
   current,
   onChange,
+  onDragChange,
   isZh,
   label,
   faster,
@@ -173,6 +263,7 @@ function EffortSlider({
   levels: string[];
   current: string | null | undefined;
   onChange: (level: string) => void;
+  onDragChange?: (dragging: boolean) => void;
   isZh: boolean;
   label: string;
   faster: string;
@@ -180,10 +271,25 @@ function EffortSlider({
 }) {
   const track = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
+  const onDragChangeRef = useRef(onDragChange);
   const [active, setActive] = useState(false);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [seen, setSeen] = useState(current);
+
+  useEffect(() => {
+    onDragChangeRef.current = onDragChange;
+  }, [onDragChange]);
+
+  useEffect(
+    () => () => {
+      if (dragging.current) {
+        dragging.current = false;
+        onDragChangeRef.current?.(false);
+      }
+    },
+    [],
+  );
 
   // The parent answers asynchronously. Drop the optimistic step as soon as its
   // own value moves, so a level pi refuses snaps back on its own.
@@ -238,6 +344,7 @@ function EffortSlider({
   const grab = (e: React.PointerEvent<HTMLDivElement>) => {
     dragging.current = true;
     setActive(true);
+    onDragChange?.(true);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -247,7 +354,10 @@ function EffortSlider({
   };
 
   const release = () => {
-    dragging.current = false;
+    if (dragging.current) {
+      dragging.current = false;
+      onDragChange?.(false);
+    }
     setActive(false);
   };
 
@@ -526,7 +636,13 @@ export function ModelPicker({
   } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const effortCardRef = useRef<HTMLDivElement>(null);
+  const effortRowRef = useRef<HTMLElement | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const switchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pointerTrailRef = useRef<PointerSample[]>([]);
+  const draggingEffortRef = useRef(false);
   const pickedFor = useRef<string | null>(null);
 
   // Fallback ladder when a model does not carry explicit per-model thinkingLevels.
@@ -546,19 +662,28 @@ export function ModelPicker({
   const currentLevels = levelsForModel(current);
 
   useEffect(() => {
-    const close = (e: MouseEvent) => {
+    const onOutsideMouseDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) {
+        if (hideTimer.current) clearTimeout(hideTimer.current);
+        if (switchTimer.current) clearTimeout(switchTimer.current);
+        hideTimer.current = null;
+        switchTimer.current = null;
+        draggingEffortRef.current = false;
+        effortRowRef.current = null;
+        pointerTrailRef.current = [];
         setOpen(false);
         setEffort(null);
+        pickedFor.current = null;
       }
     };
-    document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("mousedown", onOutsideMouseDown);
+    return () => document.removeEventListener("mousedown", onOutsideMouseDown);
   }, []);
 
   useEffect(
     () => () => {
       if (hideTimer.current) clearTimeout(hideTimer.current);
+      if (switchTimer.current) clearTimeout(switchTimer.current);
     },
     [],
   );
@@ -606,45 +731,190 @@ export function ModelPicker({
     setDir(below >= 240 || below >= above ? "down" : "up");
   };
 
-  const close = () => {
-    setOpen(false);
-    setEffort(null);
-    pickedFor.current = null;
-  };
-
   const cancelHide = () => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
     hideTimer.current = null;
   };
 
+  const cancelPendingSwitch = () => {
+    if (switchTimer.current) clearTimeout(switchTimer.current);
+    switchTimer.current = null;
+  };
+
+  const cancelAllTimers = () => {
+    cancelHide();
+    cancelPendingSwitch();
+  };
+
+  const close = () => {
+    cancelAllTimers();
+    draggingEffortRef.current = false;
+    effortRowRef.current = null;
+    pointerTrailRef.current = [];
+    setOpen(false);
+    setEffort(null);
+    pickedFor.current = null;
+  };
+
+  const recordPointer = (x: number, y: number) => {
+    pointerTrailRef.current = appendPointerSample(pointerTrailRef.current, x, y);
+  };
+
+  const pointerAnchorFor = (curr: { x: number; y: number }): { x: number; y: number } | null => {
+    const { trail, anchor } = selectPointerAnchor(pointerTrailRef.current, curr);
+    pointerTrailRef.current = trail;
+    return anchor;
+  };
+
+  const computeEffortGeometry = (
+    row: HTMLElement | null,
+    fixedSide?: PanelSide,
+  ): { top: number; side: PanelSide } => {
+    const menu = menuRef.current;
+    if (!menu) return { top: 0, side: fixedSide ?? "right" };
+
+    const menuRect = menu.getBoundingClientRect();
+    let side: PanelSide = fixedSide ?? "right";
+    if (!fixedSide) {
+      if (
+        menuRect.width > 0 &&
+        menuRect.right + PANEL_GAP + PANEL_W > window.innerWidth - 8
+      ) {
+        side = menuRect.left - PANEL_GAP - PANEL_W >= 8 ? "left" : "inside";
+      } else {
+        side = "right";
+      }
+    }
+
+    const menuHeight = menuRect.height > 0 ? menuRect.height : menu.offsetHeight;
+    const panelHeight = effortCardRef.current?.offsetHeight || PANEL_H;
+
+    let rowVisibleTop = 0;
+    let rowHeight = 44;
+    if (row) {
+      const rowRect = row.getBoundingClientRect();
+      if (menuRect.height > 0 && rowRect.height > 0) {
+        // Viewport-relative difference accounts for scrollTop, borders, and padding.
+        rowVisibleTop = rowRect.top - menuRect.top;
+        rowHeight = rowRect.height;
+      } else {
+        rowVisibleTop = row.offsetTop - (listRef.current?.scrollTop ?? 0);
+        rowHeight = row.offsetHeight || 44;
+      }
+    }
+
+    // Center the slider panel around the row, clamped inside the menu height so
+    // moving horizontally from any visible row lands directly on the panel.
+    const idealTop = rowVisibleTop + rowHeight / 2 - panelHeight / 2;
+    const maxTop = Math.max(0, menuHeight - panelHeight);
+    let top = Math.max(0, Math.min(idealTop, maxTop));
+
+    if (menuRect.height > 0 && typeof window !== "undefined" && window.innerHeight > 0) {
+      const overflowBottom = menuRect.top + top + panelHeight - (window.innerHeight - 8);
+      if (overflowBottom > 0) top -= overflowBottom;
+      const overflowTop = 8 - (menuRect.top + top);
+      if (overflowTop > 0) top += overflowTop;
+    }
+
+    return { top: Math.round(top), side };
+  };
+
   /** Open the effort panel beside a row; hovering pins nothing, a click does. */
   const showEffort = (m: PiModel, row: HTMLElement | null, pinned = false) => {
-    cancelHide();
+    cancelAllTimers();
     const rowLevels = levelsForModel(m);
     if (rowLevels.length <= 1 && rowLevels[0] === "off") {
+      effortRowRef.current = null;
       setEffort(null);
       return;
     }
     const key = rowKey(m);
     if (pickedFor.current !== key) pickedFor.current = null;
-    const menu = menuRef.current;
-    let side: PanelSide = "right";
-    let top = 0;
-    if (menu) {
-      const r = menu.getBoundingClientRect();
-      if (r.right + 8 + PANEL_W > window.innerWidth - 8) {
-        side = r.left - 8 - PANEL_W >= 8 ? "left" : "inside";
-      }
-      top = Math.max(0, Math.min(row?.offsetTop ?? 0, Math.max(0, menu.offsetHeight - PANEL_H)));
-    }
+    effortRowRef.current = row;
+    const { top, side } = computeEffortGeometry(row);
     setEffort({ key, top, side, model: m, pinned });
   };
 
-  const hideEffort = () => {
+  const handleRowHover = (
+    m: PiModel | null,
+    row: HTMLElement | null,
+    canAdjust: boolean,
+    e: React.MouseEvent<HTMLElement>,
+  ) => {
     cancelHide();
+    const curr = { x: e.clientX, y: e.clientY };
+    const anchor = curr.x !== 0 || curr.y !== 0 ? pointerAnchorFor(curr) : null;
+    recordPointer(curr.x, curr.y);
+
+    // Keep an explicitly pinned panel intact while the pointer moves over rows.
+    if (effort?.pinned) return;
+
+    const nextKey = m ? rowKey(m) : null;
+    if (effort && nextKey === effort.key && canAdjust) {
+      cancelPendingSwitch();
+      return;
+    }
+
+    const applyNext = () => {
+      switchTimer.current = null;
+      if (m && canAdjust) showEffort(m, row, false);
+      else {
+        effortRowRef.current = null;
+        setEffort(null);
+      }
+    };
+
+    if (
+      effort &&
+      isMovingTowardPanel(
+        anchor,
+        curr,
+        effortCardRef.current?.getBoundingClientRect() ?? null,
+        effort.side,
+      )
+    ) {
+      cancelPendingSwitch();
+      switchTimer.current = setTimeout(applyNext, AIM_GRACE_MS);
+      return;
+    }
+
+    applyNext();
+  };
+
+  const syncEffortOnScroll = () => {
+    if (!effort || !effortRowRef.current) return;
+    const row = effortRowRef.current;
+    const list = listRef.current;
+    if (list) {
+      const listRect = list.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      if (
+        listRect.height > 0 &&
+        rowRect.height > 0 &&
+        (rowRect.bottom <= listRect.top || rowRect.top >= listRect.bottom)
+      ) {
+        if (!effort.pinned) {
+          effortRowRef.current = null;
+          setEffort(null);
+        }
+        return;
+      }
+    }
+    const { top } = computeEffortGeometry(row, effort.side);
+    setEffort((prev) => (prev && prev.top !== top ? { ...prev, top } : prev));
+  };
+
+  const hideEffort = () => {
+    if (draggingEffortRef.current) return;
+    cancelAllTimers();
     hideTimer.current = setTimeout(() => {
       hideTimer.current = null;
-      setEffort((prev) => (prev?.pinned ? prev : null));
+      if (draggingEffortRef.current) return;
+      setEffort((prev) => {
+        if (prev?.pinned) return prev;
+        effortRowRef.current = null;
+        return null;
+      });
     }, HOVER_GRACE_MS);
   };
 
@@ -654,8 +924,13 @@ export function ModelPicker({
       className={cn("relative", className)}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;
-        if (effort) setEffort(null);
-        else close();
+        if (effort) {
+          cancelAllTimers();
+          effortRowRef.current = null;
+          setEffort(null);
+        } else {
+          close();
+        }
       }}
     >
       <button
@@ -668,6 +943,10 @@ export function ModelPicker({
             measure();
             onOpen?.(); // model list is loaded on demand
           }
+          cancelAllTimers();
+          draggingEffortRef.current = false;
+          effortRowRef.current = null;
+          pointerTrailRef.current = [];
           setEffort(null);
           setOpen((o) => !o);
         }}
@@ -711,6 +990,9 @@ export function ModelPicker({
       {open && (
         <div
           ref={menuRef}
+          onMouseEnter={cancelHide}
+          onMouseLeave={hideEffort}
+          onMouseMove={(e) => recordPointer(e.clientX, e.clientY)}
           className={cn(
             "panel-pop glass-popover absolute z-50 w-[min(380px,calc(100vw-2rem))] rounded-2xl border",
             // A full-width trigger (Settings) aligns left so the menu stays
@@ -720,10 +1002,15 @@ export function ModelPicker({
               : "top-full left-0 mt-2",
           )}
         >
-          <div className="max-h-[340px] overflow-y-auto rounded-2xl p-1.5">
+          <div
+            ref={listRef}
+            onScroll={syncEffortOnScroll}
+            className="max-h-[340px] overflow-y-auto rounded-2xl p-1.5"
+          >
             {onClear && (
               <button
                 type="button"
+                onMouseEnter={(e) => handleRowHover(null, null, false, e)}
                 onClick={() => {
                   onClear();
                   close();
@@ -752,11 +1039,9 @@ export function ModelPicker({
                     <div
                       key={key}
                       data-row
-                      onMouseEnter={(e) => {
-                        if (canAdjustThinking) showEffort(m, e.currentTarget);
-                        else setEffort(null);
-                      }}
-                      onMouseLeave={hideEffort}
+                      onMouseEnter={(e) =>
+                        handleRowHover(m, e.currentTarget, canAdjustThinking, e)
+                      }
                       className={cn(
                         "flex items-center gap-1 rounded-lg transition",
                         active || pointed ? "bg-raised" : "hover:bg-raised/60",
@@ -838,40 +1123,51 @@ export function ModelPicker({
             )}
           </div>
 
-          {/* Effort slider for the pointed-at row: "this model, at this effort". */}
+          {/* Effort slider for the pointed-at row: "this model, at this effort".
+              The outer wrapper uses padding (pl-2/pr-2) instead of margin so the
+              8px visual gap acts as an unbroken hover bridge from the list. */}
           {effort && onThinking && levelsForModel(effort.model).length > 0 && (
             <div
+              data-effort-bridge=""
               style={{ top: effort.top }}
-              data-glass-glare=""
-              onMouseEnter={cancelHide}
-              onMouseLeave={hideEffort}
+              onMouseEnter={cancelAllTimers}
               className={cn(
-                "panel-pop glass-popover absolute z-10 w-[296px] overflow-hidden rounded-2xl border",
-                effort.side === "right" && "left-full ml-2",
-                effort.side === "left" && "right-full mr-2",
+                "absolute z-10",
+                effort.side === "right" && "left-full pl-2",
+                effort.side === "left" && "right-full pr-2",
                 effort.side === "inside" && "right-1",
               )}
             >
-              <EffortSlider
-                levels={levelsForModel(effort.model)}
-                current={currentThinking}
-                onChange={(lv) => {
-                  const m = effort.model;
-                  const key = rowKey(m);
-                  if (
-                    !(current?.id === m.id && current?.provider === m.provider) &&
-                    pickedFor.current !== key
-                  ) {
-                    pickedFor.current = key;
-                    onPick(m);
-                  }
-                  onThinking(lv);
-                }}
-                isZh={isZh}
-                label={t("model.effort")}
-                faster={t("model.effortFaster")}
-                stronger={t("model.effortStronger")}
-              />
+              <div
+                ref={effortCardRef}
+                data-glass-glare=""
+                className="panel-pop glass-popover w-[296px] overflow-hidden rounded-2xl border"
+              >
+                <EffortSlider
+                  levels={levelsForModel(effort.model)}
+                  current={currentThinking}
+                  onDragChange={(isDragging) => {
+                    draggingEffortRef.current = isDragging;
+                    if (isDragging) cancelAllTimers();
+                  }}
+                  onChange={(lv) => {
+                    const m = effort.model;
+                    const key = rowKey(m);
+                    if (
+                      !(current?.id === m.id && current?.provider === m.provider) &&
+                      pickedFor.current !== key
+                    ) {
+                      pickedFor.current = key;
+                      onPick(m);
+                    }
+                    onThinking(lv);
+                  }}
+                  isZh={isZh}
+                  label={t("model.effort")}
+                  faster={t("model.effortFaster")}
+                  stronger={t("model.effortStronger")}
+                />
+              </div>
             </div>
           )}
         </div>

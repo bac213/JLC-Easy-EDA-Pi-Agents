@@ -2,6 +2,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import pkg from "../../../../package.json";
 import { NextResponse } from "next/server";
+import {
+  buildPiModelEntryFromCatalog,
+  isMultiProtocolBuiltinProvider,
+  isPiBuiltinProvider,
+  type ModelsDevModelLike,
+  type PiModelJsonEntry,
+  type PiModelsJsonDoc,
+} from "@/lib/pi/modelsConfig";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,14 +17,8 @@ export const dynamic = "force-dynamic";
 const MODELS_DEV_URL = "https://models.dev/api.json";
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
-interface ModelsDevModel {
+interface ModelsDevModel extends ModelsDevModelLike {
   id: string;
-  name?: string;
-  reasoning?: boolean;
-  status?: string;
-  modalities?: { input?: string[]; output?: string[] };
-  limit?: { context?: number; output?: number };
-  cost?: { input?: number; output?: number; cache_read?: number; cache_write?: number };
 }
 
 interface ModelsDevProvider {
@@ -178,9 +180,9 @@ export async function POST(req: Request) {
     const modelsPath = path.join(piHome, "models.json");
     const authPath = path.join(piHome, "auth.json");
 
-    let modelsDoc: { providers?: Record<string, Record<string, unknown>> } = { providers: {} };
+    let modelsDoc: PiModelsJsonDoc = { providers: {} };
     try {
-      modelsDoc = JSON.parse(await fs.readFile(modelsPath, "utf-8"));
+      modelsDoc = JSON.parse(await fs.readFile(modelsPath, "utf-8")) as PiModelsJsonDoc;
     } catch {
       modelsDoc = { providers: {} };
     }
@@ -189,37 +191,56 @@ export async function POST(req: Request) {
     const rawModels = Object.values(entry.models ?? {});
     const activeModels = rawModels.filter((m) => m.status !== "deprecated");
     const chosenModels = activeModels.length > 0 ? activeModels : rawModels;
-
-    const piModels = chosenModels.map((m) => {
-      const inputs: string[] = ["text"];
-      if (m.modalities?.input?.includes("image")) inputs.push("image");
-      return {
-        id: m.id,
-        name: m.name || m.id,
-        reasoning: Boolean(m.reasoning),
-        input: inputs,
-        contextWindow: m.limit?.context ?? 128000,
-        maxTokens: m.limit?.output ?? 16384,
-        cost: {
-          input: m.cost?.input ?? 0,
-          output: m.cost?.output ?? 0,
-          cacheRead: m.cost?.cache_read ?? 0,
-          cacheWrite: m.cost?.cache_write ?? 0,
-        },
-      };
-    });
-
     const apiKey = body.apiKey?.trim() || "";
     const envVar = Array.isArray(entry.env) && entry.env[0] ? entry.env[0] : undefined;
 
-    modelsDoc.providers[providerId] = {
-      baseUrl,
-      api: piApi,
-      ...(apiKey ? { apiKey } : envVar ? { apiKey: envVar } : {}),
-      models: piModels,
-    };
+    if (isPiBuiltinProvider(providerId)) {
+      // Built-in Pi providers (e.g. opencode-go, minimax-cn, deepseek, anthropic) already carry
+      // authoritative per-model APIs, compat flags (forceAdaptiveThinking / thinkingFormat) and
+      // thinkingLevelMap. Never clobber them with a flat models.dev dump!
+      const defaultBaseUrl = normalizeBaseUrl(entry.api || "", piApi);
+      const explicitBaseUrl = body.baseUrl?.trim() ? normalizeBaseUrl(body.baseUrl, piApi) : "";
+      const hasCustomBaseUrl =
+        Boolean(explicitBaseUrl) &&
+        explicitBaseUrl.toLowerCase() !== defaultBaseUrl.toLowerCase() &&
+        !isMultiProtocolBuiltinProvider(providerId);
 
-    await fs.writeFile(modelsPath, JSON.stringify(modelsDoc, null, 2), "utf-8");
+      const prev = modelsDoc.providers[providerId];
+      if (hasCustomBaseUrl) {
+        modelsDoc.providers[providerId] = {
+          ...(prev && typeof prev === "object" ? { headers: prev.headers } : {}),
+          baseUrl: explicitBaseUrl,
+        };
+      } else if (prev && Array.isArray(prev.models)) {
+        // Clean up any prior flat dump that was clobbering the built-in catalog
+        delete modelsDoc.providers[providerId];
+      }
+      modelsDoc.$schema ??= "https://pi.dev/schemas/models.schema.json";
+      await fs.writeFile(modelsPath, JSON.stringify(modelsDoc, null, 2), "utf-8");
+    } else {
+      const existingById = new Map<string, PiModelJsonEntry>();
+      for (const em of modelsDoc.providers[providerId]?.models ?? []) {
+        if (em && typeof em.id === "string") existingById.set(em.id, em);
+      }
+      const piModels = chosenModels.map((m) =>
+        buildPiModelEntryFromCatalog({
+          providerId,
+          api: piApi,
+          baseUrl,
+          model: m,
+          existing: existingById.get(m.id),
+        }),
+      );
+
+      modelsDoc.$schema ??= "https://pi.dev/schemas/models.schema.json";
+      modelsDoc.providers[providerId] = {
+        baseUrl,
+        api: piApi,
+        ...(apiKey ? { apiKey } : envVar ? { apiKey: envVar } : {}),
+        models: piModels,
+      };
+      await fs.writeFile(modelsPath, JSON.stringify(modelsDoc, null, 2), "utf-8");
+    }
 
     if (apiKey) {
       let authDoc: Record<string, Record<string, unknown>> = {};
@@ -237,7 +258,8 @@ export async function POST(req: Request) {
       providerId,
       baseUrl,
       piApi,
-      modelCount: piModels.length,
+      builtinPreserved: isPiBuiltinProvider(providerId),
+      modelCount: chosenModels.length,
     });
   } catch (err) {
     return NextResponse.json(

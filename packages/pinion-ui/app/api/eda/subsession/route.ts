@@ -3,7 +3,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
-import { sessions as sessionsTable } from "@/lib/db/schema";
+import { sessions as sessionsTable, settings as settingsTable } from "@/lib/db/schema";
 import { mapControlError, ok, readJson } from "@/lib/api";
 import {
   normalizePcbRole,
@@ -11,13 +11,16 @@ import {
   type PcbSessionRole,
 } from "@/lib/control/types";
 import {
+  cancelAllPendingDialogs,
+  clearSessionIdentityScope,
   getPendingDialogs,
   getSessionIdentityScope,
   setSessionIdentityScope,
+  stopProcess,
 } from "@/lib/pi/manager";
 import { resolveControlSecret } from "@/lib/pi/identityClient";
 import { normalizeAgentRole } from "@/lib/pi/roles";
-import { scheduleParentWakeup } from "@/lib/eda/subsessionCallback";
+import { cancelParentWakeup, scheduleParentWakeup } from "@/lib/eda/subsessionCallback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -44,6 +47,53 @@ function handoffInFlightMap(): Map<string, boolean> {
     g.__pinionPcbHandoffInFlight = new Map();
   }
   return g.__pinionPcbHandoffInFlight;
+}
+
+const CLOSED_SUBSESSIONS_SETTINGS_KEY = "eda_closed_subsessions_v1";
+
+interface ClosedSubsessionRecord {
+  closed: true;
+  closedAt: string;
+  reason?: string;
+  closedBy?: string | null;
+}
+
+function readClosedSubsessions(
+  db: Awaited<ReturnType<typeof getDb>>,
+): Record<string, ClosedSubsessionRecord> {
+  const row = db
+    .select()
+    .from(settingsTable)
+    .where(eq(settingsTable.key, CLOSED_SUBSESSIONS_SETTINGS_KEY))
+    .get();
+  if (!row?.value) return {};
+  try {
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, ClosedSubsessionRecord>;
+  } catch {
+    return {};
+  }
+}
+
+function writeClosedSubsessions(
+  db: Awaited<ReturnType<typeof getDb>>,
+  map: Record<string, ClosedSubsessionRecord>,
+): void {
+  const entries = Object.entries(map);
+  const pruned =
+    entries.length > 500
+      ? Object.fromEntries(
+          entries
+            .sort(([, a], [, b]) => (b.closedAt || "").localeCompare(a.closedAt || ""))
+            .slice(0, 500),
+        )
+      : map;
+  const value = JSON.stringify(pruned);
+  db.insert(settingsTable)
+    .values({ key: CLOSED_SUBSESSIONS_SETTINGS_KEY, value })
+    .onConflictDoUpdate({ target: settingsTable.key, set: { value } })
+    .run();
 }
 
 function getDaemonUrl(): string {
@@ -510,7 +560,7 @@ function buildDispatchBrief(
     lines.push("  4. 最终回复给出克制摘要：核心器件与基础库状态、电气验算结果、对外端口、plan_changes 与注意事项。");
   } else {
     lines.push(`【派发任务】${task.id}：${task.title}（角色：脚本施工）`);
-    lines.push("- 唯一施工蓝图（请先用 read 读取，禁止擅自改料）：");
+    lines.push("- 绑定蓝图由预览自动读取，特殊约束按需查看，禁止擅自改料。");
     lines.push(`  - .eda-agent/modules/${task.id}/circuit.yaml`);
     lines.push(`  - .eda-agent/modules/${task.id}/design.md`);
     if (targetPage?.trim()) {
@@ -540,7 +590,7 @@ function buildDispatchBrief(
     } else {
       lines.push("- 画布空间原则：以 `preview_only` 返回的 `suggested_start` / `canvas_occupancy` 留白 >= 220 自由舒展；空间偏紧优先用 `eda_sch_edit(action=\"update_page\", page_properties={ page_size: \"A3\"|\"A2\", show_title_block: false })` 放大本页图幅（勿随意新建计划外分页），整页版面后续交 `audit` 重排。");
     }
-    lines.push("- 施工节奏（`Draft + Draft-Judge` 自动协同流）：开工先调一次 `eda_sch_place(preview_only=true, components=[...本模块器件], draft_nets=[...网表简表])` 触发神经 `Draft` 预编译 `draft_plan`（自动拆出 ≤ 6~8 颗的 `micro_blocks`、预计算对齐坐标并给出 `wiring_guide`）。随后按 `draft_plan.micro_blocks` 分批放置（**直接省略 `x`/`y`/`rotation` 自动继承缓存坐标**，勿自行脑算坐标或用 `align` 零引出把脚尖贴死），每放完一批立刻按 `wiring_guide` 批量 `eda_sch_connect`（同页近距物理直连、跨子块/跨页用方向准确的 `ports`、电源/地用 `flags`）；每次连线后紧盯即时返回的 `draft_judge` 缺陷提示并顺手修净（多一段正交走廊线无惩罚，严禁裸脚尖直折穿字或标签压盖器件）。");
+    lines.push("- 新任务先调 `eda_sch_place(preview_only=true, direct_nets=[...明确要求物理直连的内部网名])`。恢复时先查 `eda_sch_place(block_action='status')`。只执行最新 block.next，place 用 block_action='place' 加 block_id，connect 按 wiring 连线，flags/ports 按器件分组，跳过 deferred_nets。推进前自动复查已施工块的网表和物理连通性。review 按 electrical_issues 局部修复，用 block_action='reviewed' 加 block_id 复验，勿整批重画。verify 再做整页自检。未返回 block 时核实现场，按功能小批补画。");
     if (brief?.trim()) {
       lines.push(`- 主会话补充约束：\n  ${brief.trim()}`);
     }
@@ -680,7 +730,7 @@ async function appendDispatchRecall(
 export async function POST(req: Request) {
   try {
     const body = await readJson<{
-      action?: "dispatch" | "handoff_to_pcb" | "status" | "message" | "lock" | "notify_parent";
+      action?: "dispatch" | "handoff_to_pcb" | "status" | "message" | "lock" | "notify_parent" | "close";
       parent_session_id?: string;
       cwd?: string;
       task_id?: string;
@@ -696,6 +746,9 @@ export async function POST(req: Request) {
       target_page?: string;
       rework?: boolean;
       session_id?: string;
+      reason?: string;
+      force?: boolean;
+      include_closed?: boolean;
       prompt?: string;
       provider?: string;
       model?: string;
@@ -765,7 +818,7 @@ export async function POST(req: Request) {
 
     if (!action) {
       return ok(
-        { ok: false, error: "缺少 action（支持 dispatch / handoff_to_pcb / status / message / lock）" },
+        { ok: false, error: "缺少 action（支持 dispatch / handoff_to_pcb / status / message / lock / close）" },
         { status: 400 },
       );
     }
@@ -832,12 +885,14 @@ export async function POST(req: Request) {
 
       try {
         const db = await getDb();
+        const closedMap = readClosedSubsessions(db);
         const existingPcbRoots = db
           .select()
           .from(sessionsTable)
           .all()
           .filter(
             (r) =>
+              !closedMap[r.id]?.closed &&
               normCwdPath(r.cwd) === handoffKey &&
               normalizeAgentRole(r.agentRole) === "pcb_floorplan" &&
               !r.parentSessionId &&
@@ -1307,6 +1362,7 @@ export async function POST(req: Request) {
         // (1) single active script-session gate (Plan A: exclusive LCEDA Pro canvas)
         // (2) allowing re-dispatch of a previously stopped/exited script session for this task
         const db = await getDb();
+        const closedMap = readClosedSubsessions(db);
         const normWs = normCwdPath(cwd);
         const siblingRows = db
           .select({
@@ -1318,7 +1374,7 @@ export async function POST(req: Request) {
           })
           .from(sessionsTable)
           .all()
-          .filter((r) => normCwdPath(r.cwd) === normWs);
+          .filter((r) => normCwdPath(r.cwd) === normWs && !closedMap[r.id]?.closed);
         const procStates = sessionProcessStates((await control.processes.list()).processes);
         const activeOtherScript = siblingRows.find((r) => {
           if (r.agentRole !== "script") return false;
@@ -1493,6 +1549,8 @@ export async function POST(req: Request) {
 
     if (action === "status") {
       const db = await getDb();
+      const closedMap = readClosedSubsessions(db);
+      const includeClosed = body.include_closed === true;
       const normWs = cwd ? normCwdPath(cwd) : "";
       const rows = parentSessionId
         ? db
@@ -1508,7 +1566,7 @@ export async function POST(req: Request) {
               .filter((r) => normCwdPath(r.cwd) === normWs)
           : [];
 
-      const childRows = rows.filter(
+      const allChildRows = rows.filter(
         (r) =>
           r.id !== parentSessionId &&
           (r.agentRole === "selection" ||
@@ -1519,6 +1577,10 @@ export async function POST(req: Request) {
             r.agentRole === "pcb_layout" ||
             r.agentRole === "pcb_review"),
       );
+      const closedCount = allChildRows.filter((r) => Boolean(closedMap[r.id]?.closed)).length;
+      const childRows = includeClosed
+        ? allChildRows
+        : allChildRows.filter((r) => !closedMap[r.id]?.closed);
 
       const procList = (await control.processes.list()).processes;
       const procStates = sessionProcessStates(procList);
@@ -1545,6 +1607,7 @@ export async function POST(req: Request) {
 
           const pendingDialogs = getPendingDialogs(r.id);
           const procState = procStates[r.id] ?? "idle";
+          const closedMeta = closedMap[r.id];
           const isEmptyShell =
             !lastReply && procState !== "working" && pendingDialogs.length === 0;
           const planChangesCount = artifact?.plan_changes?.length ?? 0;
@@ -1560,6 +1623,13 @@ export async function POST(req: Request) {
             plan_status: task?.status ?? null,
             process_state: procState,
             waiting_for_user_dialog: pendingDialogs.length > 0,
+            ...(closedMeta?.closed
+              ? {
+                  closed: true,
+                  closed_at: closedMeta.closedAt,
+                  ...(closedMeta.reason ? { close_reason: closedMeta.reason } : {}),
+                }
+              : {}),
             ...(isEmptyShell ? { empty_shell: true } : {}),
             model: r.modelId ? `${r.provider ? `${r.provider}/` : ""}${r.modelId}` : null,
             ...(!isEmptyShell && artifact?.exists
@@ -1625,7 +1695,156 @@ export async function POST(req: Request) {
           depends_on: t.depends_on,
         })),
         subsessions,
+        ...(closedCount > 0 ? { closed_count: closedCount } : {}),
         ...(statusHint ? { hint: statusHint } : {}),
+      });
+    }
+
+    if (action === "close") {
+      const sessionId = body.session_id?.trim() || "";
+      const reason = body.reason?.trim() || undefined;
+      const force = body.force === true;
+      if (!sessionId) {
+        return ok({ ok: false, error: "close 必须提供 session_id" }, { status: 400 });
+      }
+      if (parentSessionId && sessionId === parentSessionId) {
+        return ok(
+          { ok: false, code: "cannot_close_self", error: "禁止关闭当前主会话自身" },
+          { status: 400 },
+        );
+      }
+
+      if (
+        !isHumanUi &&
+        callerRole !== null &&
+        callerRole !== "orchestrator" &&
+        callerRole !== "pcb_floorplan" &&
+        callerRole !== "general"
+      ) {
+        return ok(
+          {
+            ok: false,
+            code: "role_boundary_violation",
+            error: `角色 ${callerRole} 无权关闭子会话（仅限 orchestrator / pcb_floorplan / general）。`,
+          },
+          { status: 403 },
+        );
+      }
+
+      const db = await getDb();
+      const targetRow = db
+        .select({
+          id: sessionsTable.id,
+          name: sessionsTable.name,
+          cwd: sessionsTable.cwd,
+          parentSessionId: sessionsTable.parentSessionId,
+          agentRole: sessionsTable.agentRole,
+        })
+        .from(sessionsTable)
+        .where(eq(sessionsTable.id, sessionId))
+        .get();
+      if (!targetRow) {
+        return ok(
+          { ok: false, code: "session_not_found", error: `未找到子会话 ${sessionId}` },
+          { status: 404 },
+        );
+      }
+
+      if (!isHumanUi) {
+        const sameWorkspace = !cwd || normCwdPath(targetRow.cwd) === normCwdPath(cwd);
+        let inParentLineage = false;
+        if (parentSessionId) {
+          let cursorParent = targetRow.parentSessionId?.trim() || null;
+          for (let hop = 0; hop < 4 && cursorParent; hop++) {
+            if (cursorParent === parentSessionId) {
+              inParentLineage = true;
+              break;
+            }
+            const anc = db
+              .select({ parentSessionId: sessionsTable.parentSessionId })
+              .from(sessionsTable)
+              .where(eq(sessionsTable.id, cursorParent))
+              .get();
+            cursorParent = anc?.parentSessionId?.trim() || null;
+          }
+        }
+        const isSubsessionRow = Boolean(targetRow.parentSessionId);
+        const allowed = parentSessionId
+          ? inParentLineage && sameWorkspace
+          : isSubsessionRow && sameWorkspace;
+        if (!allowed) {
+          return ok(
+            {
+              ok: false,
+              code: "session_ownership_violation",
+              error: `无权关闭非同工作区或非直属派生的子会话 ${sessionId}`,
+            },
+            { status: 403 },
+          );
+        }
+      }
+
+      const procList = (await control.processes.list()).processes;
+      const procStates = sessionProcessStates(procList);
+      const hasLiveProc = procList.some((p) => p.sessionId === sessionId);
+      const pendingDialogs = getPendingDialogs(sessionId);
+      const previousState: "working" | "awaiting" | "idle" | "stopped" =
+        pendingDialogs.length > 0
+          ? "awaiting"
+          : (procStates[sessionId] ?? (hasLiveProc ? "idle" : "stopped"));
+
+      const closedMap = readClosedSubsessions(db);
+      const existingClosed = closedMap[sessionId];
+      if (!existingClosed?.closed && (previousState === "working" || previousState === "awaiting") && !force) {
+        return ok(
+          {
+            ok: false,
+            code: "subsession_busy",
+            session_id: sessionId,
+            previous_state: previousState,
+            error: `子会话 ${sessionId} 当前状态为 ${previousState}（仍在运行或等待用户决策），默认不强行中断；若确认终止并归档，请传 force=true。`,
+          },
+          { status: 409 },
+        );
+      }
+
+      const wakeupCancelled = cancelParentWakeup(sessionId);
+      let processStopped = false;
+      if (hasLiveProc) {
+        if (force) {
+          cancelAllPendingDialogs(sessionId);
+          processStopped = stopProcess(sessionId, { force: true, reason: "aborted" });
+        } else if (previousState === "idle" || existingClosed?.closed) {
+          processStopped = stopProcess(sessionId, { force: false, reason: "closed" });
+        }
+      }
+      clearSessionIdentityScope(sessionId);
+
+      const closedAt = existingClosed?.closedAt ?? new Date().toISOString();
+      closedMap[sessionId] = {
+        closed: true,
+        closedAt,
+        ...(reason ? { reason } : existingClosed?.reason ? { reason: existingClosed.reason } : {}),
+        ...(parentSessionId
+          ? { closedBy: parentSessionId }
+          : existingClosed?.closedBy
+            ? { closedBy: existingClosed.closedBy }
+            : {}),
+      };
+      writeClosedSubsessions(db, closedMap);
+
+      return ok({
+        ok: true,
+        action: "close",
+        session_id: sessionId,
+        previous_state: previousState,
+        closed: true,
+        closed_at: closedAt,
+        ...(existingClosed?.closed ? { already_closed: true } : {}),
+        ...(processStopped ? { process_stopped: true } : {}),
+        ...(wakeupCancelled ? { wakeup_cancelled: true } : {}),
+        ...(force ? { forced: true } : {}),
+        ...(reason ? { reason } : {}),
       });
     }
 
@@ -1635,8 +1854,19 @@ export async function POST(req: Request) {
       if (!sessionId || !prompt) {
         return ok({ ok: false, error: "message 必须提供 session_id 与 prompt" }, { status: 400 });
       }
+      const db = await getDb();
+      const closedMap = readClosedSubsessions(db);
+      if (closedMap[sessionId]?.closed) {
+        return ok(
+          {
+            ok: false,
+            code: "subsession_closed",
+            error: `子会话 ${sessionId} 已关闭归档，禁止继续发送指令；如需继续请重新 dispatch 新子会话。`,
+          },
+          { status: 409 },
+        );
+      }
       if (!isHumanUi && parentSessionId) {
-        const db = await getDb();
         const targetRow = db
           .select({ id: sessionsTable.id, parentSessionId: sessionsTable.parentSessionId })
           .from(sessionsTable)
@@ -1676,6 +1906,10 @@ export async function POST(req: Request) {
         );
       }
       const db = await getDb();
+      const closedMap = readClosedSubsessions(db);
+      if (childSessionId && closedMap[childSessionId]?.closed) {
+        return ok({ ok: true, action: "notify_parent", notified: false, reason: "session_closed" });
+      }
       const childRow = childSessionId
         ? db
             .select({

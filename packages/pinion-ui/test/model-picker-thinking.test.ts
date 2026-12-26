@@ -147,4 +147,168 @@ describe("ModelPicker reasoning effort", () => {
       root?.unmount();
     });
   });
+
+  test("aligns effort panel to scrolled row's visible position and bridges hover without dismissing", async () => {
+    clearDomGlobals();
+    const win = installDom();
+    activeWin = win;
+    const doc = win.document as unknown as Document;
+
+    const models: PiModel[] = [
+      { id: "mistral-5-flash", name: "Mistral 5 Flash", provider: "mistral", reasoning: true },
+      { id: "mistral-5-nano", name: "Mistral 5 Nano", provider: "mistral", reasoning: true },
+      { id: "mistral-large-3", name: "Mistral Large 3", provider: "mistral", reasoning: false },
+    ];
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let root: ReturnType<typeof createRoot> | null = null;
+    const reactDom = await loadReactDom();
+    await act(async () => {
+      root = reactDom.createRoot(container as unknown as Element);
+      root.render(
+        createElement(ModelPicker, {
+          models,
+          current: models[0],
+          thinkingLevels: ["low", "high", "max"],
+          currentThinking: "low",
+          onPick: () => {},
+          onThinking: () => {},
+        }),
+      );
+    });
+
+    const trigger = doc.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    const rows = Array.from(doc.querySelectorAll("[data-row]")) as HTMLElement[];
+    const list = rows[0]!.parentElement!.parentElement as HTMLElement;
+    const menu = list.parentElement as HTMLElement;
+
+    // Simulate a deep-scrolled list: row offsetTop is 1800px, but visually near the top of the 340px menu.
+    Object.defineProperty(menu, "offsetHeight", { value: 340, configurable: true });
+    menu.getBoundingClientRect = () =>
+      ({ top: 200, bottom: 540, left: 40, right: 420, width: 380, height: 340 }) as DOMRect;
+    Object.defineProperty(rows[0]!, "offsetTop", { value: 1800, configurable: true });
+    rows[0]!.getBoundingClientRect = () =>
+      ({ top: 236, bottom: 280, left: 46, right: 404, width: 358, height: 44 }) as DOMRect;
+    Object.defineProperty(rows[1]!, "offsetTop", { value: 1914, configurable: true });
+    rows[1]!.getBoundingClientRect = () =>
+      ({ top: 350, bottom: 394, left: 46, right: 404, width: 358, height: 44 }) as DOMRect;
+
+    // Hover top visible scrolled row -> panel must align near the top (0px), NOT bottom (180px).
+    await act(async () => {
+      rows[0]!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: 340, clientY: 260 }));
+    });
+    const bridge = doc.querySelector("[data-effort-bridge]") as HTMLElement;
+    expect(bridge).toBeTruthy();
+    expect(bridge.style.top).toBe("0px");
+    expect(bridge.className).toContain("pl-2");
+
+    // Moving off the row into padding/scrollbar inside the menu must NOT close the panel.
+    await act(async () => {
+      rows[0]!.dispatchEvent(
+        new MouseEvent("mouseout", { bubbles: true, relatedTarget: list, clientX: 412, clientY: 260 }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    expect(doc.querySelector('[role="slider"]')).toBeTruthy();
+
+    // Hover middle visible row -> panel centers vertically beside the row (~92px).
+    await act(async () => {
+      rows[1]!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: 300, clientY: 372 }));
+    });
+    expect((doc.querySelector("[data-effort-bridge]") as HTMLElement).style.top).toBe("92px");
+
+    await act(async () => {
+      root?.unmount();
+    });
+  });
+
+  test("diagonal aim across a non-reasoning row keeps the effort panel open until entering the bridge", async () => {
+    clearDomGlobals();
+    const win = installDom();
+    activeWin = win;
+    const doc = win.document as unknown as Document;
+
+    const models: PiModel[] = [
+      { id: "mistral-5-flash", name: "Mistral 5 Flash", provider: "mistral", reasoning: true },
+      { id: "mistral-large-3", name: "Mistral Large 3", provider: "mistral", reasoning: false },
+    ];
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let root: ReturnType<typeof createRoot> | null = null;
+    const reactDom = await loadReactDom();
+    await act(async () => {
+      root = reactDom.createRoot(container as unknown as Element);
+      root.render(
+        createElement(ModelPicker, {
+          models,
+          current: models[0],
+          thinkingLevels: ["low", "high", "max"],
+          currentThinking: "low",
+          onPick: () => {},
+          onThinking: () => {},
+        }),
+      );
+    });
+
+    const trigger = doc.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    const rows = Array.from(doc.querySelectorAll("[data-row]")) as HTMLElement[];
+    const list = rows[0]!.parentElement!.parentElement as HTMLElement;
+    const menu = list.parentElement as HTMLElement;
+    menu.getBoundingClientRect = () =>
+      ({ top: 200, bottom: 540, left: 40, right: 420, width: 380, height: 340 }) as DOMRect;
+    rows[0]!.getBoundingClientRect = () =>
+      ({ top: 236, bottom: 280, left: 46, right: 404, width: 358, height: 44 }) as DOMRect;
+
+    // Open effort panel on Mistral 5 Flash and seed pointer position.
+    await act(async () => {
+      rows[0]!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: 340, clientY: 260 }));
+      menu.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 340, clientY: 260 }));
+    });
+
+    const bridge = doc.querySelector("[data-effort-bridge]") as HTMLElement;
+    const card = bridge.firstElementChild as HTMLElement;
+    card.getBoundingClientRect = () =>
+      ({ top: 200, bottom: 360, left: 428, right: 724, width: 296, height: 160 }) as DOMRect;
+
+    // Move diagonally down-right across the non-reasoning row toward the effort panel.
+    await act(async () => {
+      rows[1]!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: 390, clientY: 290 }));
+    });
+    expect(doc.querySelector('[role="slider"]')).toBeTruthy();
+
+    // Arriving on the bridge cancels the deferred hide so the slider stays open.
+    await act(async () => {
+      bridge.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, clientX: 430, clientY: 290 }));
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    expect(doc.querySelector('[role="slider"]')).toBeTruthy();
+
+    // Actively dragging outside the menu must not unmount the slider either.
+    const slider = doc.querySelector('[role="slider"]') as HTMLElement;
+    slider.getBoundingClientRect = () =>
+      ({ left: 440, right: 700, top: 260, bottom: 288, width: 260, height: 28 }) as DOMRect;
+    await act(async () => {
+      slider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 500 }));
+      menu.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: doc.body, clientX: 760, clientY: 270 }));
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    expect(doc.querySelector('[role="slider"]')).toBeTruthy();
+
+    await act(async () => {
+      slider.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 760 }));
+      root?.unmount();
+    });
+  });
 });

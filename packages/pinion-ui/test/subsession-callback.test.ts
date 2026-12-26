@@ -510,4 +510,49 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(woke.length).toBe(1);
   });
+
+  test("F6: never fires fake completion callback while child process_state is still working, and includes live processState", async () => {
+    const bus = new Emitter();
+    const woke: string[] = [];
+    let state: "working" | "idle" = "working";
+
+    scheduleParentWakeup(
+      {
+        childSessionId: "child-long-routing",
+        parentSessionId: "root-pcb-orch",
+        parentRole: "pcb_floorplan",
+        taskId: "stg-route",
+        role: "pcb_review",
+        gateAction: "review_landed",
+        verdict: "pass",
+        summary: "已落盘并继续跨块布线",
+      },
+      {
+        isChildLive: () => true,
+        getChildProcessState: () => state,
+        subscribeChild: (_id, fn) => bus.on("ev", fn),
+        getChildLastReply: async () => "全部 0 飞线 0 DRC 完工",
+        promptParent: async (_pid, msg) => {
+          woke.push(msg);
+        },
+        fallbackDelayMs: 25,
+        maxFallbackMs: 40,
+      },
+    );
+
+    // Even well past old maxFallbackMs, an actively working child must NOT wake parent prematurely!
+    for (let i = 0; i < 4; i++) {
+      await waitTicks(20);
+      bus.emit("ev", { type: "tool_execution_update" } as unknown as PiEvent);
+    }
+    await waitTicks(60);
+    expect(woke.length).toBe(0);
+
+    // Once child actually settles -> wakes parent ONCE with process_state=idle
+    state = "idle";
+    bus.emit("ev", { type: "agent_settled" } satisfies PiEvent);
+    await waitTicks(20);
+    expect(woke.length).toBe(1);
+    expect(woke[0]).toContain("子会话当前状态：idle");
+  });
 });

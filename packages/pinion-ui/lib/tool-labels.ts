@@ -66,10 +66,10 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   eda_pcb_block_build: "局部异形成块或单块重塑（ModuleBlock）",
   eda_pcb_block_pack: "宏观异形搭积木拼板（Macro + 非矩形沙箱色块图）",
   eda_pcb_patch: "沙箱终审对照 / 原子落盘 / 实板 DRC 与导出（pcb_review 专属闸门）",
-  eda_pcb_tool_search: "检索库 5 可执行 PCB 工具与 CLI 脚本索引（L1 渐进）",
-  eda_pcb_tool_spec: "读取库 5 工具调用契约与参数 Schema（L2）",
-  eda_pcb_tool_run: "统一执行器（库 5 工具 / 沙盒脚本 / CLI 渐进查文档与脚本）",
-  eda_pcb_tool_save: "校验并沉淀可复用 PCB 沙盒/CLI 脚本入库 5",
+  eda_pcb_tool_search: "检索 PCB 脚本工具库索引（L1 渐进）",
+  eda_pcb_tool_spec: "读取 PCB 脚本工具库调用契约与参数 Schema（L2）",
+  eda_pcb_tool_run: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / CLI 查文档与脚本）",
+  eda_pcb_tool_save: "校验并沉淀可复用沙盒/CLI 脚本入 PCB 脚本工具库",
 };
 
 /** 返回中文工具名；未收录（内置工具如 read/bash 等）返回 undefined，调用方回退到英文原名。 */
