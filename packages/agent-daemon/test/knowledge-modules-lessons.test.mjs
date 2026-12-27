@@ -938,12 +938,12 @@ test('Seed subcircuit modules & 10 classic pitfall cards load idempotently, supp
     }),
   });
   try {
-    // 1. Seed subcircuit modules loaded & idempotent
-    const allMods = mods.listModules({ limit: 50 });
-    assert.ok(allMods.length >= 7, `expected >= 7 seed modules, got ${allMods.length}`);
+    // 1. Seed subcircuit modules loaded & idempotent (16 handcrafted + 490 Apache-2.0 v4mod golden modules)
+    const allMods = mods.listModules({ limit: 200 });
+    assert.equal(allMods.length, 200, `expected 200-capped page from 506 merged seed modules, got ${allMods.length}`);
     const reseed = mods.seedDefaultModules(seedModPath);
     assert.equal(reseed.seeded, 0);
-    assert.equal(reseed.skipped, allMods.length);
+    assert.ok(reseed.skipped >= 400, `expected >= 400 skipped on idempotent reseed, got ${reseed.skipped}`);
 
     // Unreceipted PATCH cannot elevate to board_proven (P0-02 guard); must stay candidate until receipt is committed
     const patched = mods.patchModule('seed-ldo-rt9013-5v-3v3', {

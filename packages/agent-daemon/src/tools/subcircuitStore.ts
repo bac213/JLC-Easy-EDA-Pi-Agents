@@ -466,6 +466,7 @@ export class SubcircuitStore {
   readonly dbPath: string;
   private db: DatabaseSync;
   private closed = false;
+  private inBatchTx = false;
 
   constructor(options: { dbPath?: string; memoryDir?: string; seedDefaults?: boolean; seedFilePath?: string } = {}) {
     const isMemory = options.dbPath === ':memory:';
@@ -519,7 +520,8 @@ export class SubcircuitStore {
 
     let normalized = 0;
     let demoted = 0;
-    this.db.exec('BEGIN IMMEDIATE');
+    const manageTx = !this.inBatchTx;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const rawRow of legacyRows) {
         const rec = this.rowToRecord(rawRow);
@@ -581,23 +583,38 @@ export class SubcircuitStore {
     }
     let seeded = 0;
     let skipped = 0;
-    for (const item of items) {
-      if (!item || !item.title || !item.blueprint) continue;
-      if (item.module_id && this.getModule(item.module_id)) {
-        skipped += 1;
-        continue;
+    const manageTx = !this.inBatchTx;
+    if (manageTx) {
+      this.inBatchTx = true;
+      this.db.exec('BEGIN IMMEDIATE');
+    }
+    try {
+      for (const item of items) {
+        if (!item || !item.title || !item.blueprint) continue;
+        if (item.module_id && this.getModule(item.module_id)) {
+          skipped += 1;
+          continue;
+        }
+        const norm = normalizeBlueprintRefs(item.blueprint);
+        const topoHash = computeTopologyHash(norm.blueprint, item.output_rails ?? []);
+        const existingTopo = this.db
+          .prepare('SELECT module_id FROM subcircuit_modules WHERE topology_hash = ? LIMIT 1')
+          .get(topoHash) as { module_id?: string } | undefined;
+        if (existingTopo?.module_id) {
+          skipped += 1;
+          continue;
+        }
+        this.upsertModule(item);
+        seeded += 1;
       }
-      const norm = normalizeBlueprintRefs(item.blueprint);
-      const topoHash = computeTopologyHash(norm.blueprint, item.output_rails ?? []);
-      const existingTopo = this.db
-        .prepare('SELECT module_id FROM subcircuit_modules WHERE topology_hash = ? LIMIT 1')
-        .get(topoHash) as { module_id?: string } | undefined;
-      if (existingTopo?.module_id) {
-        skipped += 1;
-        continue;
+      if (manageTx) this.db.exec('COMMIT');
+    } catch (err) {
+      if (manageTx) {
+        try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       }
-      this.upsertModule(item);
-      seeded += 1;
+      throw err;
+    } finally {
+      if (manageTx) this.inBatchTx = false;
     }
     return { seeded, skipped };
   }
@@ -721,7 +738,8 @@ export class SubcircuitStore {
     let created = false;
     let dedupedByTopology = false;
 
-    this.db.exec('BEGIN IMMEDIATE');
+    const manageTx = !this.inBatchTx;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
     try {
       const existingByTopo = this.db
         .prepare('SELECT * FROM subcircuit_modules WHERE topology_hash = ? LIMIT 1')
@@ -852,9 +870,11 @@ export class SubcircuitStore {
       if (contentChanged || (existing && TRUST_RANK[finalTrust] < TRUST_RANK['verified'])) {
         this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(moduleId);
       }
-      this.db.exec('COMMIT');
+      if (manageTx) this.db.exec('COMMIT');
     } catch (err) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      if (manageTx) {
+        try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
       throw err;
     }
 
@@ -877,7 +897,8 @@ export class SubcircuitStore {
     if (trust === 'verified' || trust === 'board_proven') {
       return false;
     }
-    this.db.exec('BEGIN IMMEDIATE');
+    const manageTx = !this.inBatchTx;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db
         .prepare('SELECT trust_level FROM subcircuit_modules WHERE module_id = ?')
@@ -1005,7 +1026,8 @@ export class SubcircuitStore {
       effectiveBoardEvidenceHash = boundBoardHash;
     }
 
-    this.db.exec('BEGIN IMMEDIATE');
+    const manageTx = !this.inBatchTx;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db
         .prepare('SELECT module_id, content_hash, trust_level FROM subcircuit_modules WHERE module_id = ?')
@@ -1134,7 +1156,8 @@ export class SubcircuitStore {
       interfaces?: string[];
     },
   ): SubcircuitModuleRecord | null {
-    this.db.exec('BEGIN IMMEDIATE');
+    const manageTx = !this.inBatchTx;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
     try {
       const rawRow = this.db
         .prepare('SELECT * FROM subcircuit_modules WHERE module_id = ?')
@@ -1269,7 +1292,8 @@ export class SubcircuitStore {
   deleteModule(moduleId: string): boolean {
     const id = String(moduleId ?? '').trim();
     if (!id) return false;
-    this.db.exec('BEGIN IMMEDIATE');
+    const manageTx = !this.inBatchTx;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('DELETE FROM module_verification_receipts WHERE module_id = ?').run(id);
       this.db.prepare('DELETE FROM subcircuit_modules_fts WHERE module_id = ?').run(id);

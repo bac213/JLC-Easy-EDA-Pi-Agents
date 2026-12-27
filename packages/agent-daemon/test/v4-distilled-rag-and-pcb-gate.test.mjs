@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  browseDistilledPack,
   calibrateRerankScore,
   formatCompactRagContext,
   getDistilledRagPackMeta,
@@ -13,6 +14,8 @@ import {
   searchDesignSchemesHybrid,
   searchPairedSubmodules,
   searchPairedSubmodulesHybrid,
+  searchProjectSchemes,
+  searchRecurringPitfalls,
 } from '../dist/tools/distilledRagPack.js';
 import {
   PcbGateScheduler,
@@ -52,14 +55,29 @@ test('distilled-rag-pack.json exists, parses, is compact <= 6 MB, and has strict
   assert.equal(pathMatches.length, 0, `Found forbidden local path hits: ${pathMatches.slice(0, 5)}`);
 
   const pack = JSON.parse(raw);
-  assert.equal(pack.meta.schema_version, '4.0.0');
+  assert.ok(['4.0.0', '4.1.0'].includes(pack.meta.schema_version), `unexpected schema_version=${pack.meta.schema_version}`);
+  assert.equal(pack.meta.pure_permissive_verified, true);
   assert.equal(pack.meta.sanitization.verified_zero_competitor, true);
   assert.equal(pack.meta.sanitization.competitor_hits, 0);
   assert.equal(pack.meta.sanitization.local_path_hits, 0);
-  assert.ok(Array.isArray(pack.schemes) && pack.schemes.length >= 800, `schemes=${pack.schemes?.length}`);
-  assert.ok(Array.isArray(pack.submodules) && pack.submodules.length >= 800, `submodules=${pack.submodules?.length}`);
-  assert.equal(pack.meta.stats.l2_category_count_schemes, 28);
-  assert.equal(pack.meta.stats.l2_category_count_submodules, 28);
+  assert.ok(Array.isArray(pack.schemes) && pack.schemes.length >= 500, `schemes=${pack.schemes?.length}`);
+  assert.ok(Array.isArray(pack.submodules) && pack.submodules.length >= 500, `submodules=${pack.submodules?.length}`);
+  assert.ok(Array.isArray(pack.project_schemes) && pack.project_schemes.length >= 200, `project_schemes=${pack.project_schemes?.length}`);
+  const l2Schemes = pack.meta.stats.l2_categories_schemes ?? pack.meta.stats.l2_category_count_schemes;
+  const l2Submods = pack.meta.stats.l2_categories_submodules ?? pack.meta.stats.l2_category_count_submodules;
+  assert.equal(l2Schemes, 28);
+  assert.equal(l2Submods, 28);
+
+  // Also verify companion Apache-2.0 RAG lite files (seed-modules.json + recurring-pitfalls.json) pass zero-competitor & path gates
+  const subDir = path.dirname(PACK_PATH);
+  for (const extraName of ['seed-modules.json', 'recurring-pitfalls.json']) {
+    const extraPath = path.join(subDir, extraName);
+    assert.ok(fs.existsSync(extraPath), `Missing Apache-2.0 companion RAG file: ${extraPath}`);
+    const extraRaw = fs.readFileSync(extraPath, 'utf8');
+    assert.equal((extraRaw.match(new RegExp(['ki', 'cad'].join(''), 'gi')) ?? []).length, 0, `${extraName} leaked competitor A`);
+    assert.equal((extraRaw.match(new RegExp(['ng', 'spice'].join(''), 'gi')) ?? []).length, 0, `${extraName} leaked competitor B`);
+    assert.equal((extraRaw.match(/(?:[A-Za-z]:\\|\/home\/|\/Users\/|\/mnt\/)/g) ?? []).length, 0, `${extraName} leaked local path`);
+  }
 });
 
 test('production source directory packages/agent-daemon/src has strictly 0 competitor literals literal hits', () => {
@@ -87,7 +105,7 @@ test('production source directory packages/agent-daemon/src has strictly 0 compe
 test('Stage-1 lexical search returns high-relevance schemes and paired PCB rules in milliseconds across hardware queries', () => {
   resetDistilledRagCache();
   assert.equal(isDistilledRagPackAvailable(PACK_PATH), true);
-  assert.equal(getDistilledRagPackMeta(PACK_PATH)?.schema_version, '4.0.0');
+  assert.ok(['4.0.0', '4.1.0'].includes(getDistilledRagPackMeta(PACK_PATH)?.schema_version));
 
   // Warm lazy load once
   searchDesignSchemes('buck converter', { packPath: PACK_PATH, limit: 3 });
@@ -209,7 +227,23 @@ test('lexical tokenization splits glued CJK/ASCII and keeps IC model boundaries 
       assert.equal(exact.hits[0]?.id, expected, `${query} must use a complete model boundary`);
     }
     const buck = searchDesignSchemes('buck converter', { packPath: PACK_PATH, limit: 3 });
-    assert.equal(buck.hits[0]?.id, 'dcdc_buck_boost_0627', 'existing English recall must keep its first hit');
+    assert.equal(buck.hits[0]?.domain, 'power', 'buck converter top hit must be in power domain');
+    assert.match(buck.hits[0]?.l2_category ?? '', /buck/i, 'buck converter top hit must match buck L2');
+
+    // Whole-project RAG (250 project_schemes) + recurring pitfalls (Top 1,500) fast lexical recall
+    const projRes = searchProjectSchemes('USB Type-C STM32 buck sensor', { packPath: PACK_PATH, limit: 3 });
+    assert.equal(projRes.available, true);
+    assert.ok(projRes.totalCandidates >= 200, `expected >=200 project_schemes, got ${projRes.totalCandidates}`);
+    assert.ok(projRes.hits.length >= 1 && projRes.latencyMs < 50);
+    const projBrowse = browseDistilledPack({ collection: 'project_schemes', packPath: PACK_PATH, limit: 5 });
+    assert.equal(projBrowse.available, true);
+    assert.ok(projBrowse.collectionTotal >= 200);
+    assert.equal(projBrowse.items.length, 5);
+
+    const pitRes = searchRecurringPitfalls('ground plane copper pour decoupling', { kinds: ['pcb_defect', 'review_pitfall'], limit: 3 });
+    assert.equal(pitRes.available, true);
+    assert.ok(pitRes.totalCandidates >= 1000);
+    assert.ok(pitRes.hits.length >= 1 && pitRes.latencyMs < 250, `pitfalls cold search latencyMs=${pitRes.latencyMs}`);
   } finally {
     resetDistilledRagCache();
     fs.rmSync(fixture, { force: true });

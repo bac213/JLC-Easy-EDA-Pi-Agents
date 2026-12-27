@@ -118,6 +118,61 @@ export interface DistilledPairedSubmoduleRecord {
   tags: string[];
 }
 
+export interface DistilledProjectSchemeRecord {
+  id: string;
+  application_domain: string;
+  copper_layers: number;
+  component_count: number;
+  active_ic_count: number;
+  sheet_count: number;
+  scores: {
+    pcb: number;
+    sch_mean: number;
+    pcb_tier?: string;
+    sch_tier?: string;
+    composite: number;
+  };
+  system_summary_zh: string;
+  system_summary_en: string;
+  power_tree?: Array<Record<string, unknown>>;
+  functional_modules?: Array<Record<string, unknown>>;
+  cross_sheet_buses?: Array<Record<string, unknown>>;
+  sch_to_pcb_alignment_notes?: string;
+  key_ics?: Array<{ ref?: string; value?: string; pins?: number }>;
+}
+
+export interface ProjectSchemeHit {
+  id: string;
+  application_domain: string;
+  copper_layers: number;
+  component_count: number;
+  active_ic_count: number;
+  sheet_count: number;
+  score: number;
+  pcb_grade: number;
+  sch_grade: number;
+  system_summary_zh: string;
+  system_summary_en: string;
+  power_tree: Array<Record<string, unknown>>;
+  functional_modules: Array<Record<string, unknown>>;
+  cross_sheet_buses: Array<Record<string, unknown>>;
+  sch_to_pcb_alignment_notes?: string;
+  key_ics: Array<{ ref?: string; value?: string; pins?: number }>;
+  matched_terms: string[];
+}
+
+export interface RecurringPitfallRecord {
+  kind: 'pcb_defect' | 'sch_defect' | 'review_pitfall' | string;
+  l2: string;
+  project_support: number;
+  text: string;
+}
+
+export interface RecurringPitfallHit extends RecurringPitfallRecord {
+  score: number;
+  matched_terms: string[];
+}
+
 export interface DistilledRagPackMeta {
   schema_version: string;
   pack_id: string;
@@ -131,6 +186,7 @@ export interface DistilledRagPackFile {
   meta: DistilledRagPackMeta;
   schemes: DistilledDesignSchemeRecord[];
   submodules: DistilledPairedSubmoduleRecord[];
+  project_schemes?: DistilledProjectSchemeRecord[];
 }
 
 export type RetrievalSource = 'lexical' | 'vector' | 'rerank';
@@ -379,6 +435,15 @@ interface LoadedPack {
   meta: DistilledRagPackMeta | null;
   schemes: CollectionIndex<DistilledDesignSchemeRecord>;
   submodules: CollectionIndex<DistilledPairedSubmoduleRecord>;
+  projectSchemes: CollectionIndex<DistilledProjectSchemeRecord>;
+}
+
+interface LoadedPitfalls {
+  available: boolean;
+  filePath: string;
+  fingerprint: string;
+  loadedAt: number;
+  index: CollectionIndex<RecurringPitfallRecord & { id: string; tags?: string[] }>;
 }
 
 const DISTILLED_NEGATIVE_CACHE_TTL_MS = 500;
@@ -399,6 +464,7 @@ interface CachedVector {
 }
 
 const packCache = new Map<string, LoadedPack>();
+const pitfallsCache = new Map<string, LoadedPitfalls>();
 const vectorCache = new Map<string, Map<string, CachedVector>>();
 /** P2-B7: memoryDir → 持久库句柄（null 表示该目录不可用，已安全回退纯内存）。 */
 const persistentStoreCache = new Map<string, DistilledPackVectorStoreLike | null>();
@@ -536,7 +602,32 @@ function makeEmptyPack(packPath: string, fingerprint = 'missing'): LoadedPack {
     meta: null,
     schemes: empty<DistilledDesignSchemeRecord>(),
     submodules: empty<DistilledPairedSubmoduleRecord>(),
+    projectSchemes: empty<DistilledProjectSchemeRecord>(),
   };
+}
+
+function buildProjectSchemeDocText(r: DistilledProjectSchemeRecord): string {
+  const ics = (r.key_ics ?? [])
+    .slice(0, 8)
+    .map((ic) => ic.value ?? '')
+    .filter(Boolean)
+    .join(' ');
+  const mods = (r.functional_modules ?? [])
+    .slice(0, 6)
+    .map((m) => String(m.module_name ?? ''))
+    .filter(Boolean)
+    .join('; ');
+  return [
+    r.application_domain,
+    `${r.copper_layers}L ${r.component_count}parts`,
+    ics ? `ICs:${ics}` : '',
+    mods ? `Modules:${mods}` : '',
+    r.system_summary_zh,
+    r.system_summary_en,
+  ]
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 1200);
 }
 
 function buildSchemeDocText(r: DistilledDesignSchemeRecord): string {
@@ -644,6 +735,22 @@ function loadPack(explicitPackPath?: string): LoadedPack {
       docText: buildSubmoduleDocText(r),
     }));
 
+    const rawProjectSchemes = Array.isArray(parsed.project_schemes) ? parsed.project_schemes : [];
+    const projectSchemes = buildCollectionIndex(rawProjectSchemes, (r) => {
+      const modNames = (r.functional_modules ?? []).map((m) => String(m.module_name ?? '')).filter(Boolean);
+      const railNames = (r.power_tree ?? [])
+        .map((p) => `${String(p.rail_name ?? '')} ${String(p.topology ?? '')}`.trim())
+        .filter(Boolean);
+      const busNames = (r.cross_sheet_buses ?? []).map((b) => String(b.bus_name ?? '')).filter(Boolean);
+      const icValues = (r.key_ics ?? []).map((ic) => String(ic.value ?? '')).filter(Boolean);
+      return {
+        high: [r.application_domain, ...icValues, ...modNames.slice(0, 6)],
+        med: [...railNames.slice(0, 6), ...busNames.slice(0, 6), r.sch_to_pcb_alignment_notes ?? ''],
+        body: [r.system_summary_zh, r.system_summary_en],
+        docText: buildProjectSchemeDocText(r),
+      };
+    });
+
     const loaded: LoadedPack = {
       available: true,
       packPath: resolved,
@@ -652,6 +759,7 @@ function loadPack(explicitPackPath?: string): LoadedPack {
       meta: parsed.meta ?? null,
       schemes,
       submodules,
+      projectSchemes,
     };
     packCache.set(resolved, loaded);
     return loaded;
@@ -973,6 +1081,324 @@ export function searchPairedSubmodules(
     totalCandidates: lex.totalCandidates,
     latencyMs: Number((performance.now() - t0).toFixed(2)),
     hits,
+  };
+}
+
+/** 同步 Stage-1 毫秒词法快查（供整板架构规划查阅 Top-250 真实整板电源树、模块切分与 SCH→PCB 映射）。 */
+export function searchProjectSchemes(
+  query: string,
+  opts: { limit?: number; minScore?: number; copperLayers?: number; packPath?: string } = {},
+): DistilledSearchResult<ProjectSchemeHit> {
+  const t0 = performance.now();
+  const pack = loadPack(opts.packPath);
+  const limit = Math.max(1, Math.min(12, Math.floor(opts.limit ?? 3)));
+  const minScore = typeof opts.minScore === 'number' ? opts.minScore : 0;
+  if (!pack.available || pack.projectSchemes.docs.length === 0) {
+    return {
+      available: pack.available,
+      packVersion: pack.meta?.schema_version ?? null,
+      totalCandidates: 0,
+      latencyMs: Number((performance.now() - t0).toFixed(2)),
+      hits: [],
+    };
+  }
+  const index = pack.projectSchemes;
+  const layerFilter = typeof opts.copperLayers === 'number' && opts.copperLayers > 0 ? opts.copperLayers : 0;
+  const allowedIndices: number[] = [];
+  for (let i = 0; i < index.docs.length; i++) {
+    if (layerFilter > 0 && index.docs[i].record.copper_layers !== layerFilter) continue;
+    allowedIndices.push(i);
+  }
+  const allowedSet = new Set(allowedIndices);
+  const q = String(query ?? '').trim();
+  const N = Math.max(1, index.docs.length);
+
+  const toHit = (rec: DistilledProjectSchemeRecord, score: number, matchedTerms: string[]): ProjectSchemeHit => ({
+    id: rec.id,
+    application_domain: rec.application_domain,
+    copper_layers: rec.copper_layers,
+    component_count: rec.component_count,
+    active_ic_count: rec.active_ic_count,
+    sheet_count: rec.sheet_count,
+    score,
+    pcb_grade: Number(rec.scores?.pcb ?? 0),
+    sch_grade: Number(rec.scores?.sch_mean ?? 0),
+    system_summary_zh: (rec.system_summary_zh ?? '').slice(0, 320),
+    system_summary_en: (rec.system_summary_en ?? '').slice(0, 260),
+    power_tree: (rec.power_tree ?? []).slice(0, 5),
+    functional_modules: (rec.functional_modules ?? []).slice(0, 6),
+    cross_sheet_buses: (rec.cross_sheet_buses ?? []).slice(0, 5),
+    ...(rec.sch_to_pcb_alignment_notes
+      ? { sch_to_pcb_alignment_notes: rec.sch_to_pcb_alignment_notes.slice(0, 240) }
+      : {}),
+    key_ics: (rec.key_ics ?? []).slice(0, 8),
+    matched_terms: matchedTerms,
+  });
+
+  if (!q) {
+    const hits = allowedIndices
+      .map((i) => index.docs[i].record)
+      .sort((a, b) => Number(b.scores?.composite ?? 0) - Number(a.scores?.composite ?? 0))
+      .slice(0, limit)
+      .map((rec) => toHit(rec, Number(Math.min(1, Math.max(0.1, (rec.scores?.composite ?? 4) / 5)).toFixed(4)), []));
+    return {
+      available: true,
+      packVersion: pack.meta?.schema_version ?? null,
+      totalCandidates: allowedIndices.length,
+      latencyMs: Number((performance.now() - t0).toFixed(2)),
+      hits,
+    };
+  }
+
+  const { primaryTerms, expandedWeights } = expandQueryTerms(q);
+  const rawBm25 = new Map<number, number>();
+  const primaryHitSet = new Map<number, Set<string>>();
+  const matchedMap = new Map<number, Set<string>>();
+  for (const [term, qWeight] of expandedWeights.entries()) {
+    const postingList = index.postings.get(term);
+    if (!postingList) continue;
+    const df = index.df.get(term) ?? 1;
+    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+    const isPrimary = qWeight >= 0.9;
+    for (const { idx, wtf } of postingList) {
+      if (!allowedSet.has(idx)) continue;
+      const doc = index.docs[idx];
+      const denom = wtf + BM25_K1 * (1 - BM25_B + BM25_B * (doc.docLen / index.avgDocLen));
+      rawBm25.set(idx, (rawBm25.get(idx) ?? 0) + qWeight * idf * ((wtf * (BM25_K1 + 1)) / denom));
+      let ms = matchedMap.get(idx);
+      if (!ms) {
+        ms = new Set();
+        matchedMap.set(idx, ms);
+      }
+      ms.add(term);
+      if (isPrimary) {
+        let ps = primaryHitSet.get(idx);
+        if (!ps) {
+          ps = new Set();
+          primaryHitSet.set(idx, ps);
+        }
+        ps.add(term);
+      }
+    }
+  }
+  let maxBm = 0;
+  for (const v of rawBm25.values()) if (v > maxBm) maxBm = v;
+  const primaryDenom = Math.max(1, primaryTerms.length);
+  const scored: Array<{ rec: DistilledProjectSchemeRecord; score: number; terms: string[] }> = [];
+  for (const [idx, bm] of rawBm25.entries()) {
+    const rec = index.docs[idx].record;
+    const bmNorm = maxBm > 0 ? bm / (maxBm + 1.5) : 0;
+    const coverage = (primaryHitSet.get(idx)?.size ?? 0) / primaryDenom;
+    const qual = Math.min(1, Math.max(0, (rec.scores?.composite ?? 4) / 5));
+    const score = Number(Math.min(1, 0.52 * bmNorm + 0.34 * coverage + 0.14 * qual).toFixed(4));
+    if (score >= minScore) {
+      scored.push({ rec, score, terms: Array.from(matchedMap.get(idx) ?? []).slice(0, 8) });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || (b.rec.scores?.composite ?? 0) - (a.rec.scores?.composite ?? 0));
+  return {
+    available: true,
+    packVersion: pack.meta?.schema_version ?? null,
+    totalCandidates: allowedIndices.length,
+    latencyMs: Number((performance.now() - t0).toFixed(2)),
+    hits: scored.slice(0, limit).map((s) => toHit(s.rec, s.score, s.terms)),
+  };
+}
+
+function resolveDefaultRecurringPitfallPaths(): string[] {
+  const candidates: string[] = [];
+  if (process.env.EDA_PI_HOME?.trim()) {
+    candidates.push(path.resolve(process.env.EDA_PI_HOME.trim(), 'subcircuits', 'recurring-pitfalls.json'));
+  }
+  try {
+    const piHome = resolvePiHomeDir();
+    if (piHome) candidates.push(path.resolve(piHome, 'subcircuits', 'recurring-pitfalls.json'));
+  } catch {
+    // ignore
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, '..', '..', 'pi-home', 'subcircuits', 'recurring-pitfalls.json'),
+      path.resolve(here, '..', '..', '..', 'pi-home', 'subcircuits', 'recurring-pitfalls.json'),
+      path.resolve(here, '..', '..', '..', 'agent-assets', 'subcircuits', 'recurring-pitfalls.json'),
+    );
+  } catch {
+    // ignore
+  }
+  candidates.push(
+    path.resolve(process.cwd(), 'packages', 'agent-assets', 'subcircuits', 'recurring-pitfalls.json'),
+    path.resolve(process.cwd(), '..', 'agent-assets', 'subcircuits', 'recurring-pitfalls.json'),
+  );
+  return Array.from(new Set(candidates));
+}
+
+function loadRecurringPitfalls(explicitPath?: string): LoadedPitfalls {
+  const candidates = explicitPath ? [path.resolve(explicitPath)] : resolveDefaultRecurringPitfallPaths();
+  const resolved = candidates.find((p) => p && fs.existsSync(p)) ?? candidates[0] ?? 'missing-recurring-pitfalls.json';
+  const currentFp = statFileFingerprint(resolved) ?? 'missing';
+  const cached = pitfallsCache.get(resolved);
+  const now = Date.now();
+  if (cached) {
+    if (cached.available && cached.fingerprint === currentFp) return cached;
+    if (!cached.available && cached.fingerprint === currentFp && now - cached.loadedAt < DISTILLED_NEGATIVE_CACHE_TTL_MS) {
+      return cached;
+    }
+    pitfallsCache.delete(resolved);
+  }
+  const makeEmpty = (): LoadedPitfalls => ({
+    available: false,
+    filePath: resolved,
+    fingerprint: currentFp,
+    loadedAt: now,
+    index: { docs: [], docById: new Map(), postings: new Map(), df: new Map(), avgDocLen: 1 },
+  });
+  if (currentFp === 'missing') {
+    const empty = makeEmpty();
+    pitfallsCache.set(resolved, empty);
+    return empty;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8')) as unknown;
+    if (!Array.isArray(parsed)) {
+      const empty = makeEmpty();
+      pitfallsCache.set(resolved, empty);
+      return empty;
+    }
+    const items = parsed
+      .filter((x): x is RecurringPitfallRecord => Boolean(x && typeof x === 'object' && typeof (x as RecurringPitfallRecord).text === 'string'))
+      .map((x, idx) => ({
+        id: `pit_${idx}`,
+        kind: String(x.kind ?? 'review_pitfall'),
+        l2: String(x.l2 ?? ''),
+        project_support: Math.max(1, Number(x.project_support ?? 1) || 1),
+        text: x.text.trim(),
+        tags: [String(x.kind ?? ''), String(x.l2 ?? '')].filter(Boolean),
+      }));
+    const index = buildCollectionIndex(items, (r) => ({
+      high: [r.l2, r.kind],
+      med: [r.text],
+      body: [],
+      docText: `${r.kind} ${r.l2} ${r.text}`.slice(0, 600),
+    }));
+    const loaded: LoadedPitfalls = { available: true, filePath: resolved, fingerprint: currentFp, loadedAt: now, index };
+    pitfallsCache.set(resolved, loaded);
+    return loaded;
+  } catch {
+    const empty = makeEmpty();
+    pitfallsCache.set(resolved, empty);
+    return empty;
+  }
+}
+
+/** 同步毫秒级高频跨项目避坑检索（基于 Apache-2.0 recurring-pitfalls.json Top-1500 避坑语料）。 */
+export function searchRecurringPitfalls(
+  query: string,
+  opts: { kinds?: string[]; l2Category?: string; limit?: number; filePath?: string } = {},
+): DistilledSearchResult<RecurringPitfallHit> {
+  const t0 = performance.now();
+  const loaded = loadRecurringPitfalls(opts.filePath);
+  const limit = Math.max(1, Math.min(20, Math.floor(opts.limit ?? 5)));
+  if (!loaded.available || loaded.index.docs.length === 0) {
+    return {
+      available: false,
+      packVersion: null,
+      totalCandidates: 0,
+      latencyMs: Number((performance.now() - t0).toFixed(2)),
+      hits: [],
+    };
+  }
+  const index = loaded.index;
+  const kindSet = opts.kinds?.length ? new Set(opts.kinds.map((k) => k.trim().toLowerCase())) : null;
+  const l2Filter = opts.l2Category?.trim().toLowerCase() || '';
+  const allowed: number[] = [];
+  for (let i = 0; i < index.docs.length; i++) {
+    const r = index.docs[i].record;
+    if (kindSet && !kindSet.has(r.kind.toLowerCase())) continue;
+    if (l2Filter && r.l2.toLowerCase() !== l2Filter) continue;
+    allowed.push(i);
+  }
+  const allowedSet = new Set(allowed);
+  const q = String(query ?? '').trim();
+  const N = Math.max(1, index.docs.length);
+  if (!q) {
+    const hits = allowed
+      .map((i) => index.docs[i].record)
+      .sort((a, b) => b.project_support - a.project_support)
+      .slice(0, limit)
+      .map((r) => ({
+        kind: r.kind,
+        l2: r.l2,
+        project_support: r.project_support,
+        text: r.text,
+        score: Number(Math.min(1, Math.log2(1 + r.project_support) / 4).toFixed(4)),
+        matched_terms: [],
+      }));
+    return {
+      available: true,
+      packVersion: '4.1.0',
+      totalCandidates: allowed.length,
+      latencyMs: Number((performance.now() - t0).toFixed(2)),
+      hits,
+    };
+  }
+  const { primaryTerms, expandedWeights } = expandQueryTerms(q);
+  const rawBm25 = new Map<number, number>();
+  const primaryHitSet = new Map<number, Set<string>>();
+  const matchedMap = new Map<number, Set<string>>();
+  for (const [term, qWeight] of expandedWeights.entries()) {
+    const postingList = index.postings.get(term);
+    if (!postingList) continue;
+    const df = index.df.get(term) ?? 1;
+    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+    const isPrimary = qWeight >= 0.9;
+    for (const { idx, wtf } of postingList) {
+      if (!allowedSet.has(idx)) continue;
+      const doc = index.docs[idx];
+      const denom = wtf + BM25_K1 * (1 - BM25_B + BM25_B * (doc.docLen / index.avgDocLen));
+      rawBm25.set(idx, (rawBm25.get(idx) ?? 0) + qWeight * idf * ((wtf * (BM25_K1 + 1)) / denom));
+      let ms = matchedMap.get(idx);
+      if (!ms) {
+        ms = new Set();
+        matchedMap.set(idx, ms);
+      }
+      ms.add(term);
+      if (isPrimary) {
+        let ps = primaryHitSet.get(idx);
+        if (!ps) {
+          ps = new Set();
+          primaryHitSet.set(idx, ps);
+        }
+        ps.add(term);
+      }
+    }
+  }
+  let maxBm = 0;
+  for (const v of rawBm25.values()) if (v > maxBm) maxBm = v;
+  const primaryDenom = Math.max(1, primaryTerms.length);
+  const scored: RecurringPitfallHit[] = [];
+  for (const [idx, bm] of rawBm25.entries()) {
+    const r = index.docs[idx].record;
+    const bmNorm = maxBm > 0 ? bm / (maxBm + 1.5) : 0;
+    const coverage = (primaryHitSet.get(idx)?.size ?? 0) / primaryDenom;
+    const supportBoost = Math.min(1, Math.log2(1 + r.project_support) / 4);
+    const score = Number(Math.min(1, 0.5 * bmNorm + 0.32 * coverage + 0.18 * supportBoost).toFixed(4));
+    scored.push({
+      kind: r.kind,
+      l2: r.l2,
+      project_support: r.project_support,
+      text: r.text,
+      score,
+      matched_terms: Array.from(matchedMap.get(idx) ?? []).slice(0, 6),
+    });
+  }
+  scored.sort((a, b) => b.score - a.score || b.project_support - a.project_support);
+  return {
+    available: true,
+    packVersion: '4.1.0',
+    totalCandidates: allowed.length,
+    latencyMs: Number((performance.now() - t0).toFixed(2)),
+    hits: scored.slice(0, limit),
   };
 }
 
@@ -1461,13 +1887,17 @@ export function formatCompactRagContext(
           .filter(Boolean)
           .join('\n');
     if (total + block.length + 1 > maxChars && lines.length > 0) break;
-    lines.push(block);
-    total += block.length + 1;
+    const fitted =
+      lines.length === 0 && block.length > maxChars
+        ? `${block.slice(0, Math.max(0, maxChars - 1))}…`
+        : block;
+    lines.push(fitted);
+    total += fitted.length + 1;
   }
   return lines.join('\n');
 }
 
-export type DistilledBrowseCollection = 'submodules' | 'schemes';
+export type DistilledBrowseCollection = 'submodules' | 'schemes' | 'project_schemes';
 
 export interface DistilledBrowseOptions {
   collection?: DistilledBrowseCollection;
@@ -1510,16 +1940,21 @@ export interface DistilledBrowseResult {
   facets: { domains: Record<string, number>; l2: Record<string, number> };
   items: DistilledBrowseItem[];
   /** Only for `id` lookups — the full distilled record. */
-  record?: DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord | null;
+  record?: DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord | DistilledProjectSchemeRecord | null;
 }
 
 /**
  * 只读浏览蒸馏包（供 UI 面板列表 / 详情使用）。
- * - 无 query：按 composite 降序分页；有 query：沿用词法检索（searchDesignSchemes / searchPairedSubmodules）排序。
+ * - 无 query：按 composite 降序分页；有 query：沿用词法检索（searchDesignSchemes / searchPairedSubmodules / searchProjectSchemes）排序。
  * - 绝不向外暴露本地绝对路径；缺包时返回 available=false 的空结果而不是抛错。
  */
 export function browseDistilledPack(opts: DistilledBrowseOptions = {}): DistilledBrowseResult {
-  const collection: DistilledBrowseCollection = opts.collection === 'schemes' ? 'schemes' : 'submodules';
+  const collection: DistilledBrowseCollection =
+    opts.collection === 'schemes'
+      ? 'schemes'
+      : opts.collection === 'project_schemes'
+        ? 'project_schemes'
+        : 'submodules';
   const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50) || 50));
   const offset = Math.max(0, Math.floor(opts.offset ?? 0) || 0);
   const pack = loadPack(opts.packPath);
@@ -1536,6 +1971,63 @@ export function browseDistilledPack(opts: DistilledBrowseOptions = {}): Distille
     items: [],
   };
   if (!pack.available) return empty;
+  if (collection === 'project_schemes') {
+    const pIdx = pack.projectSchemes;
+    const toProjItem = (rec: DistilledProjectSchemeRecord): DistilledBrowseItem => ({
+      id: rec.id,
+      title: rec.application_domain,
+      domain: `${rec.copper_layers}L`,
+      family: `${rec.sheet_count}sheets`,
+      l2_category: rec.application_domain,
+      fine_topology: `${rec.component_count}parts/${rec.active_ic_count}ICs`,
+      composite: Number(rec.scores?.composite ?? 0),
+      pcb_grade: Number(rec.scores?.pcb ?? 0),
+      sch_grade: Number(rec.scores?.sch_mean ?? 0),
+      anchor_ic_value: rec.key_ics?.[0]?.value ?? null,
+      summary_zh: rec.system_summary_zh ?? '',
+      tags: (rec.key_ics ?? []).map((ic) => ic.value ?? '').filter(Boolean).slice(0, 8),
+    });
+    const baseProj: DistilledBrowseResult = {
+      ...empty,
+      available: true,
+      packVersion: pack.meta?.schema_version ?? null,
+      generatedAt: pack.meta?.generated_at ?? null,
+      collectionTotal: pIdx.docs.length,
+    };
+    const wantedId = opts.id?.trim();
+    if (wantedId) {
+      const doc = pIdx.docById.get(wantedId);
+      return {
+        ...baseProj,
+        total: doc ? 1 : 0,
+        items: doc ? [toProjItem(doc.record)] : [],
+        record: doc?.record ?? null,
+      };
+    }
+    const q = opts.query?.trim() || '';
+    const domainFilter = opts.domain?.trim() || '';
+    const records: DistilledProjectSchemeRecord[] = q
+      ? searchProjectSchemes(q, { limit: 250, packPath: opts.packPath })
+          .hits.map((h) => pIdx.docById.get(h.id)?.record)
+          .filter((r): r is DistilledProjectSchemeRecord => Boolean(r))
+      : pIdx.docs
+          .map((d) => d.record)
+          .sort((a, b) => Number(b.scores?.composite ?? 0) - Number(a.scores?.composite ?? 0));
+    const domains: Record<string, number> = {};
+    const l2: Record<string, number> = {};
+    for (const r of records) {
+      const dKey = `${r.copper_layers}L`;
+      domains[dKey] = (domains[dKey] ?? 0) + 1;
+      if (!domainFilter || dKey === domainFilter) l2[r.application_domain] = (l2[r.application_domain] ?? 0) + 1;
+    }
+    const filtered = records.filter((r) => !domainFilter || `${r.copper_layers}L` === domainFilter);
+    return {
+      ...baseProj,
+      total: filtered.length,
+      facets: { domains, l2 },
+      items: filtered.slice(offset, offset + limit).map(toProjItem),
+    };
+  }
   const index = (collection === 'schemes' ? pack.schemes : pack.submodules) as CollectionIndex<
     DistilledDesignSchemeRecord | DistilledPairedSubmoduleRecord
   >;
@@ -1611,6 +2103,7 @@ export function isDistilledRagPackAvailable(packPath?: string): boolean {
 
 export function resetDistilledRagCache(): void {
   packCache.clear();
+  pitfallsCache.clear();
   vectorCache.clear();
   for (const store of persistentStoreCache.values()) {
     try { store?.close(); } catch { /* ignore */ }
