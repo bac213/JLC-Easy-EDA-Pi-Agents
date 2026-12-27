@@ -1230,6 +1230,12 @@ export async function runBlockPreviewRoute(
     netViaDiametersMm?: Record<string, number> | null;
     allowVias?: boolean;
     layers?: ReadonlyArray<number>;
+    /** Optional override for preview grid pitch in nm (default: 50_800 for small blocks, 101_600 for >=15 conns or >26mm span). */
+    gridNm?: number;
+    /** Optional override for Rust worker timeout in ms (default: 20_000..25_000). */
+    timeoutMs?: number;
+    /** Optional explicit path to `eda-core-cli` binary (useful for diagnostics/testing). */
+    binPath?: string;
     /** Optional nearby already-placed block rectangles (block-local mm) respected as copper/via obstacles. */
     neighborObstacles?: ReadonlyArray<BlockRectMm>;
     /** Optional nearby already-placed bodies (block-local coordinates) whose pads/holes act as obstacles. */
@@ -1423,35 +1429,106 @@ export async function runBlockPreviewRoute(
   const effectiveViaHoleNm = Math.max(100_000, defaultViaRule.viaHoleNm);
   const effectiveViaDiamNm = Math.max(effectiveViaHoleNm + 100_000, defaultViaRule.viaDiameterNm);
 
+  // Adaptive voxel pitch & timeout: fine 2 mil (50.8 um) for small blocks, 4 mil (101.6 um) for
+  // denser multi-IC blocks (>14 connections or >26mm span) to avoid 15s timeouts while preserving clearance accuracy.
+  const maxSpanMm = Math.max(variant.aabb.width, variant.aabb.height);
+  const initialGridNm =
+    typeof opts.gridNm === 'number' && Number.isFinite(opts.gridNm) && opts.gridNm >= 25_000
+      ? Math.round(opts.gridNm)
+      : connections.length > 14 || maxSpanMm > 26
+        ? 101_600
+        : 50_800;
+  const baseTimeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 1_000
+      ? Math.round(opts.timeoutMs)
+      : connections.length > 14
+        ? 25_000
+        : 20_000;
+
+  type PreviewAttempt = {
+    res: Awaited<ReturnType<typeof route3DWithRustWorker>>;
+    error?: string;
+    timedOut: boolean;
+    elapsedMs: number;
+    gridNm: number;
+  };
+
   // Route tight inside a 1.2mm apron first so inherited block copper stays compact inside the block silhouette;
   // only expand to 2.5mm if any intra-block connection could not finish inside the tight window.
-  const runAtApron = (apronNm: number) => {
+  const runAtApron = async (apronNm: number, gridNm: number, timeoutMs: number): Promise<PreviewAttempt> => {
     const window = makeWindow(apronNm);
-    return route3DWithRustWorker({
-      gridNm: 50_800,
-      trackWidthNm: previewBaseWidthNm,
-      clearanceNm: Math.max(100_000, resolvedMinClearNm),
-      viaHoleNm: effectiveViaHoleNm,
-      viaDiameterNm: effectiveViaDiamNm,
-      allowVias: opts.allowVias !== false,
-      layers: previewLayers,
-      window,
-      usable: window,
-      obstacles,
-      existingLines: [],
-      pads,
-      connections,
-    }).catch(() => null);
+    const t0 = Date.now();
+    try {
+      const res = await route3DWithRustWorker(
+        {
+          gridNm,
+          trackWidthNm: previewBaseWidthNm,
+          clearanceNm: Math.max(100_000, resolvedMinClearNm),
+          viaHoleNm: effectiveViaHoleNm,
+          viaDiameterNm: effectiveViaDiamNm,
+          allowVias: opts.allowVias !== false,
+          layers: previewLayers,
+          window,
+          usable: window,
+          obstacles,
+          existingLines: [],
+          pads,
+          connections,
+        },
+        { timeoutMs, ...(opts.binPath !== undefined ? { binPath: opts.binPath } : {}) },
+      );
+      return { res, timedOut: false, elapsedMs: Date.now() - t0, gridNm };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const timedOut = /timeout|timed out|etimedout/i.test(msg);
+      return { res: null, error: msg, timedOut, elapsedMs: Date.now() - t0, gridNm };
+    }
   };
-  let rustRes = await runAtApron(1_200_000);
-  if (rustRes && rustRes.unresolved.length > 0) {
-    const wider = await runAtApron(2_500_000);
-    if (wider && wider.unresolved.length < rustRes.unresolved.length) {
-      rustRes = wider;
+
+  let attempt = await runAtApron(1_200_000, initialGridNm, baseTimeoutMs);
+  // If a fine 2-mil preview timed out, automatically fall back once to 4-mil (4x fewer voxels)
+  // so complex local blocks still get fast visual preview copper without silent failure.
+  if (!attempt.res && attempt.timedOut && initialGridNm < 101_600) {
+    attempt = await runAtApron(1_200_000, 101_600, Math.min(18_000, baseTimeoutMs));
+  }
+  let rustRes = attempt.res;
+  let usedGridNm = attempt.gridNm;
+  if (rustRes && rustRes.unresolved.length > 0 && attempt.elapsedMs < 8_000) {
+    const wider = await runAtApron(2_500_000, usedGridNm, Math.min(15_000, baseTimeoutMs));
+    if (wider.res && wider.res.unresolved.length < rustRes.unresolved.length) {
+      rustRes = wider.res;
     }
   }
 
-  if (!rustRes) return undefined;
+  // Never silently drop preview_route on timeout/error: always return an explicit diagnostic payload
+  // so agents never mistake a worker timeout for a routing topology limit or judge block!
+  if (!rustRes) {
+    const status: BlockPreviewRoute['status'] = attempt.timedOut
+      ? 'timeout'
+      : attempt.error
+        ? 'error'
+        : 'unavailable';
+    const detail = attempt.error ?? 'Rust eda-core-cli 二进制不可用';
+    return {
+      engine: 'rust-3d',
+      status,
+      error: `局部沙盒预览布线${status === 'timeout' ? '超时' : status === 'unavailable' ? '不可用' : '异常'} (${attempt.elapsedMs}ms, ${connections.length} 条连接, grid=${r4(usedGridNm / 1e6)}mm, layers=${JSON.stringify(previewLayers)}): ${detail}。局部预览仅作快速可行性探针，不会阻塞块收口；跨块与复杂网请在最终落盘后由 route.rust_3d 分批布通。`,
+      gridMm: r4(usedGridNm / 1e6),
+      routedConns: 0,
+      totalConns: connections.length,
+      viaCount: 0,
+      totalWirelengthMm: 0,
+      durationMs: attempt.elapsedMs,
+      netWidthsMm,
+      netViasMm,
+      tracks: [],
+      vias: [],
+      unresolved: connections.map((c) => ({
+        net: c.net,
+        reason: status === 'timeout' ? 'preview_timeout' : `preview_${status}`,
+      })),
+    };
+  }
 
   const routedIds = new Set(rustRes.tracks.map((t) => t.connId));
   let wireNm = 0;
@@ -1476,6 +1553,8 @@ export async function runBlockPreviewRoute(
 
   return {
     engine: 'rust-3d',
+    status: 'ok',
+    gridMm: r4(usedGridNm / 1e6),
     routedConns: routedIds.size,
     totalConns: connections.length,
     viaCount: vias.length,
@@ -1501,6 +1580,149 @@ function toBlockJudgeAlerts(alerts?: ReadonlyArray<MicroJudgeDefectAlert>): Bloc
         ? 'rotate 180°'
         : undefined,
   }));
+}
+
+/**
+ * Filter false single-anchor `Micro-Judge` alerts in multi-IC blocks (e.g. `U7+U8+U9` with shared
+ * `VDD_5V/GND` decoupling caps `C15/C16/C17`). Since `Micro-Judge` scores against ONE anchor IC,
+ * a cap sitting 1.8 mm from `U9.14` would otherwise be falsely flagged as "far from U7.14", and
+ * sibling ICs (`U8`/`U9`) could be falsely flagged as `decoupling_pushed_far`.
+ */
+export function filterMultiIcSingleAnchorAlerts(
+  scene: Scene,
+  block: ModuleBlock,
+  variant: ModuleBlockVariant,
+  alerts: ReadonlyArray<BlockJudgeAlert>,
+  constraints?: PcbConstraints | null,
+): { alerts: BlockJudgeAlert[]; notes: string[] } {
+  if (!alerts.length) return { alerts: [], notes: [] };
+
+  const partByRef = new Map<string, Body>();
+  for (const p of scene.parts) partByRef.set(normalizeRefKey(p.ref), p);
+
+  const localByRef = new Map<string, Body>();
+  const icBodies: Body[] = [];
+  for (const rel of variant.partsRel) {
+    const base = partByRef.get(normalizeRefKey(rel.ref));
+    if (!base) continue;
+    const tb = transformBodyExactForEval(base, rel.xMm, rel.yMm, rel.rotationDeg, rel.layer);
+    localByRef.set(normalizeRefKey(tb.ref), tb);
+    if (tb.pins.length >= 6 && (/^(U|IC)\d/i.test(tb.ref) || tb.pins.length >= 8)) {
+      icBodies.push(tb);
+    }
+  }
+  if (icBodies.length < 2) {
+    return { alerts: [...alerts], notes: [] };
+  }
+
+  const anchorBody = pickDefaultAnchor(
+    [...localByRef.values()],
+    block.anchorRef,
+  );
+  const anchorKey = normalizeRefKey(anchorBody.ref);
+  const icByKey = new Map(icBodies.map((b) => [normalizeRefKey(b.ref), b]));
+
+  const explicitTargetByRef = new Map<string, { targetIc: string; targetPin?: string }>();
+  for (const pt of constraints?.priority_targets ?? []) {
+    if (pt.ref && pt.target_ic) {
+      explicitTargetByRef.set(normalizeRefKey(pt.ref), {
+        targetIc: normalizeRefKey(pt.target_ic),
+        targetPin: pt.target_pin ? String(pt.target_pin).trim() : undefined,
+      });
+    }
+  }
+
+  const distMm = (a: Pin, b: Pin) => Math.hypot(a.xNm - b.xNm, a.yNm - b.yNm) / 1e6;
+  const filtered: BlockJudgeAlert[] = [];
+  const notes: string[] = [];
+
+  for (const al of alerts) {
+    const rk = normalizeRefKey(al.ref);
+    const body = localByRef.get(rk);
+    if (!body) {
+      filtered.push(al);
+      continue;
+    }
+
+    // 1. Sibling multi-pin ICs are never decoupling capacitors.
+    if (
+      icByKey.has(rk) &&
+      (al.code === 'decoupling_pushed_far' || al.code === 'decoupling_order_inverted')
+    ) {
+      continue;
+    }
+
+    // 2. 2-pin decoupling caps in a multi-IC block: measure against explicit priority_target or nearest same-power-net IC!
+    if (
+      /^C\d/i.test(body.ref) &&
+      body.pins.length === 2 &&
+      (al.code === 'decoupling_pushed_far' || al.code === 'pad_polarity_flipped')
+    ) {
+      const pwrPin = body.pins.find((p) => p.net && !classifyGnnNet(p.net).isGnd && classifyGnnNet(p.net).isPower);
+      const gndPin = body.pins.find((p) => p.net && classifyGnnNet(p.net).isGnd);
+      if (pwrPin) {
+        const exp = explicitTargetByRef.get(rk);
+        let bestIc: Body | null = null;
+        let bestPin: Pin | null = null;
+        let bestDist = Infinity;
+
+        const considerIc = (ic: Body, pinFilter?: string) => {
+          for (const ip of ic.pins) {
+            if (!ip.net || ip.net.toUpperCase() !== pwrPin.net.toUpperCase()) continue;
+            if (pinFilter && String(ip.number).trim() !== pinFilter) continue;
+            const d = distMm(pwrPin, ip);
+            if (d < bestDist) {
+              bestDist = d;
+              bestIc = ic;
+              bestPin = ip;
+            }
+          }
+        };
+
+        if (exp && icByKey.has(exp.targetIc)) {
+          considerIc(icByKey.get(exp.targetIc)!, exp.targetPin);
+          if (!bestPin) considerIc(icByKey.get(exp.targetIc)!);
+        }
+        if (!bestPin) {
+          for (const ic of icBodies) considerIc(ic);
+        }
+
+        if (bestIc && bestPin) {
+          const matchedIc = bestIc as Body;
+          const matchedPin = bestPin as Pin;
+          const matchedKey = normalizeRefKey(matchedIc.ref);
+          if (matchedKey !== anchorKey) {
+            if (al.code === 'decoupling_pushed_far') {
+              if (bestDist <= 4.0) {
+                notes.push(`${body.ref}→${matchedIc.ref}.${matchedPin.number}(${bestDist.toFixed(1)}mm)`);
+                continue;
+              }
+              filtered.push({
+                ...al,
+                message: `${body.ref} 距最近同轨目标脚 ${matchedIc.ref}.${matchedPin.number} 偏远 (${bestDist.toFixed(1)} mm)，建议向该 IC 电源脚贴近`,
+              });
+              continue;
+            }
+            if (al.code === 'pad_polarity_flipped' && gndPin) {
+              const gndDist = distMm(gndPin, matchedPin);
+              if (bestDist <= gndDist + 0.05) {
+                continue;
+              }
+              filtered.push({
+                ...al,
+                message: `${body.ref} 电源焊盘背对目标脚 ${matchedIc.ref}.${matchedPin.number}，优先原地旋转 180°`,
+              });
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    filtered.push(al);
+  }
+
+  return { alerts: filtered, notes };
 }
 
 /**
@@ -1548,23 +1770,34 @@ export async function scoreAndAutoPolishModuleBlock(
   let evaluated = await runJudge(curVariant);
   if (evaluated) {
     const rep = evaluated.report;
+    const rawAlerts = toBlockJudgeAlerts(rep.alerts);
+    const multiIcFiltered = filterMultiIcSingleAnchorAlerts(
+      scene,
+      block,
+      curVariant,
+      rawAlerts,
+      opts.constraints,
+    );
+    const noteTail = multiIcFiltered.notes.length
+      ? `, multi-IC ok: ${multiIcFiltered.notes.join(' ')}`
+      : '';
     curVariant = {
       ...curVariant,
       judgeScore: rep.pref_score,
-      judgeAlertCount: rep.alerts.length,
-      judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${rep.alerts.length})`,
-      judgeAlerts: toBlockJudgeAlerts(rep.alerts),
+      judgeAlertCount: multiIcFiltered.alerts.length,
+      judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${multiIcFiltered.alerts.length}${noteTail})`,
+      judgeAlerts: multiIcFiltered.alerts,
     };
   }
 
   const autoPolishedRefs: string[] = [];
   // Never silently mutate Agent or Micro poses unless caller explicitly opts in (`autoPolish === true`)!
-  if (opts.autoPolish === true && evaluated && evaluated.report.alerts.length > 0) {
+  if (opts.autoPolish === true && evaluated && (curVariant.judgeAlerts?.length ?? 0) > 0) {
     const bodyByRef = new Map(scene.parts.map((p) => [normalizeRefKey(p.ref), p]));
     const anchorKey = block.anchorRef ? normalizeRefKey(block.anchorRef) : '';
     const flippable = new Set<string>();
-    for (const al of evaluated.report.alerts) {
-      if (al.defect !== 'pad_polarity_flipped' && al.defect !== 'self_gnd_blocking') continue;
+    for (const al of curVariant.judgeAlerts ?? []) {
+      if (al.code !== 'pad_polarity_flipped' && al.code !== 'self_gnd_blocking') continue;
       const rk = normalizeRefKey(al.ref);
       if (!rk || rk === anchorKey) continue;
       const body = bodyByRef.get(rk);
@@ -1599,27 +1832,37 @@ export async function scoreAndAutoPolishModuleBlock(
         });
         if (candVariant.intraBlockCollisions > curVariant.intraBlockCollisions) return false;
         const candEval = await runJudge(candVariant);
-        if (
-          candEval &&
-          evaluated &&
-          (candEval.report.pref_score > evaluated.report.pref_score + 0.005 ||
-            candEval.report.alerts.length < evaluated.report.alerts.length)
-        ) {
-          evaluated = candEval;
-          const rep = candEval.report;
-          curVariant = {
-            ...candVariant,
-            judgeScore: rep.pref_score,
-            judgeAlertCount: rep.alerts.length,
-            judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${rep.alerts.length}, auto-polished)`,
-            judgeAlerts: toBlockJudgeAlerts(rep.alerts),
-          };
-          for (const pr of curVariant.partsRel) {
-            if (flipSet.has(normalizeRefKey(pr.ref)) && !autoPolishedRefs.includes(pr.ref)) {
-              autoPolishedRefs.push(pr.ref);
+        if (candEval && evaluated) {
+          const candFiltered = filterMultiIcSingleAnchorAlerts(
+            scene,
+            block,
+            candVariant,
+            toBlockJudgeAlerts(candEval.report.alerts),
+            opts.constraints,
+          );
+          if (
+            candEval.report.pref_score > evaluated.report.pref_score + 0.005 ||
+            candFiltered.alerts.length < (curVariant.judgeAlertCount ?? 0)
+          ) {
+            evaluated = candEval;
+            const rep = candEval.report;
+            const noteTail = candFiltered.notes.length
+              ? `, multi-IC ok: ${candFiltered.notes.join(' ')}`
+              : '';
+            curVariant = {
+              ...candVariant,
+              judgeScore: rep.pref_score,
+              judgeAlertCount: candFiltered.alerts.length,
+              judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${candFiltered.alerts.length}${noteTail}, auto-polished)`,
+              judgeAlerts: candFiltered.alerts,
+            };
+            for (const pr of curVariant.partsRel) {
+              if (flipSet.has(normalizeRefKey(pr.ref)) && !autoPolishedRefs.includes(pr.ref)) {
+                autoPolishedRefs.push(pr.ref);
+              }
             }
+            return true;
           }
-          return true;
         }
         return false;
       };

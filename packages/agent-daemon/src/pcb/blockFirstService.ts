@@ -48,7 +48,7 @@ import {
 } from './blockVisualRenderer.js';
 import { readPcbBrief, readPcbConstraints } from './briefStore.js';
 import { analyzeNetBottleneck } from './bottleneckAnalyzer.js';
-import { resolveNetRoutingRule } from './localStageService.js';
+import { isGndNetName, resolveNetRoutingRule, type ResolvedNetRoutingRule } from './localStageService.js';
 import { evaluateProposalWithMicroJudge } from './microLayoutPlacer.js';
 import {
   previewRouteToLocalCopper,
@@ -61,6 +61,11 @@ import {
   type ModuleBlockVariant,
   type PlacedModuleBlock,
 } from './moduleBlock.js';
+import {
+  buildGlossTracksPatchFromScene,
+  buildNudgeViaOffPadPatchFromScene,
+  buildRipupNetsPatchFromScene,
+} from './pcbTrackMicroOps.js';
 import {
   normalizeRefKey,
   validatePcbPatchOffline,
@@ -493,10 +498,24 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
           description:
             '允许铜层（开放支持 2~8 层：1=Top, 2=Bottom, 15..20=Inner1..Inner6）；省略时自动从实板叠层读取全部启用可布铜层（默认保护专职内层 GND 平面，如 4 层 Top/GND/PWR/Bottom 自动启用 [1, 2, 16]）',
         },
-        track_width_mm: { type: 'number', description: '默认线宽 mm，默认 0.20' },
-        clearance_mm: { type: 'number', description: '默认间距 mm，默认 0.15' },
-        net_widths_mm: { type: 'object', description: '按网络名或前缀通配覆写线宽 mm（如 {"VBUS*": 0.5, "CC*": 0.18}），优先级高于 pcb-constraints.yaml net_rules；粗电源网在细间距焊盘端会自动颈缩出线' },
-        net_clearances_mm: { type: 'object', description: '按网络名或前缀通配覆写间距 mm（如 {"VBUS*": 0.2}）' },
+        track_width_mm: {
+          type: 'number',
+          description:
+            '默认信号线宽 mm（默认 0.15 mm = 6 mil，电源轨自动默认 0.30 mm）；注意：仅作用于未在 pcb-constraints.yaml 建专规的网络，若要强制覆写已有 net_rules（如降宽 GND/VDD 支路），请传 net_widths_mm',
+        },
+        clearance_mm: {
+          type: 'number',
+          description: '默认安全间距 mm（默认 0.15 mm）；若要覆写已有 net_rules 间距，请传 net_clearances_mm',
+        },
+        net_widths_mm: {
+          type: 'object',
+          description:
+            '按网络名、前缀/后缀通配或 "*" 覆写线宽 mm（如 {"VDD_5V": 0.25, "GND": 0.20} 或 {"*": 0.15}），优先级高于 pcb-constraints.yaml net_rules；支路/拥塞段遇堵时可直接降宽重布；粗电源网在细间距焊盘端也会自动颈缩出线',
+        },
+        net_clearances_mm: {
+          type: 'object',
+          description: '按网络名、通配或 "*" 覆写安全间距 mm（如 {"GND": 0.15, "VDD_5V": 0.15}），优先级高于 pcb-constraints.yaml net_rules',
+        },
         allow_vias: { type: 'boolean', description: '是否允许打过孔换层，默认 true' },
         via_hole_mm: { type: 'number', description: '默认过孔钻孔内径 mm（省略时继承 pcb-constraints.yaml 的 default_via_hole_mm 或默认 0.30；支持 0.10~3.00）' },
         via_diameter_mm: { type: 'number', description: '默认过孔外径 mm（省略时继承 default_via_diameter_mm 或默认 0.60；须 ≥ 内径 + 0.10 mm）' },
@@ -510,7 +529,8 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
         },
       },
     },
-    returns_spec: 'PcbPatch（addTracks + addVias）、already_routed_nets 已连通跳过清单、net_widths_mm / net_vias_mm 生效规格及 unresolved 未布通明细',
+    returns_spec:
+      'PcbPatch（addTracks + addVias）、already_routed_nets 已连通跳过清单、net_widths_mm / net_clearances_mm / net_vias_mm 生效规格、unresolved 未布通明细及 routing_hints 调宽/铺铜建议',
   },
   {
     tool_id: 'via.resize',
@@ -556,6 +576,122 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       },
     },
     returns_spec: 'PcbPatch（modifyVias[]，含改前/改后规格统计与原子撤销点）',
+  },
+  {
+    tool_id: 'route.gloss_tracks',
+    kind: 'patch',
+    category: 'routing',
+    title: '实板走线 DFM 精修美容（90° 自动 45° 倒角 + 消微台阶 + 清死线头）',
+    summary: '按网络/通配/区域对实板已有走线做碰撞校验后的精准微操：将 90° 尖直角切 45° 安全倒角、拉平 45°→短竖→90° 微台阶/Z 字抖动、合并共线段并清理冗余重复线与悬空死线头，全部原子落盘可撤销',
+    tags: ['route', 'gloss', 'chamfer', 'miter', 'dfm', '90deg', 'jog', 'stub', 'cleanup'],
+    builtin_key: 'route.gloss_tracks',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：待精修的网络名或通配列表（如 ["MIN_T_Q1", "SET_*"]）；省略则扫描全板信号走线',
+        },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：限定铜层 ID（如 [1] 或 [1, 2]）',
+        },
+        region_mm: {
+          type: 'object',
+          description: '可选：局部精修区域 { min_x, min_y, max_x, max_y }（mm）',
+        },
+        chamfer_mm: {
+          type: 'number',
+          description: '90° 直角切 45° 倒角尺寸 mm（默认 0.40，范围 0.15~1.00）',
+        },
+        max_jog_mm: {
+          type: 'number',
+          description: '自动拉平微台阶/短竖段上限 mm（默认 0.28，范围 0.05~0.60）',
+        },
+        clearance_mm: {
+          type: 'number',
+          description: '精修替换段必须满足的最小异网间距 mm（默认 0.15）',
+        },
+        remove_dangling_stubs: {
+          type: 'boolean',
+          description: '是否清理无焊盘/无过孔悬空死线头（默认 true）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteTrackIds + addTracks）与精修统计（倒角数/消台阶数/清死线头数）',
+  },
+  {
+    tool_id: 'route.ripup_nets',
+    kind: 'patch',
+    category: 'routing',
+    title: '按网络/局部区域精准拆线回飞线（原子可撤销 + 护锁）',
+    summary: '一键拆除指定网络（支持通配符）或指定矩形区域内的既有走线与过孔，安全回退为飞线以便重排布线顺序，严格避开人工锁并自动生成可撤销检查点，取代手写 cli_script 删线',
+    tags: ['route', 'ripup', 'unroute', 'delete', 'reroute', 'cleanup'],
+    builtin_key: 'route.ripup_nets',
+    params_schema: {
+      type: 'object',
+      required: ['nets'],
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '必填：待拆除走线的网络名或通配列表（如 ["MIN_U_Q3", "MIN_T_Q1"]）',
+        },
+        region_mm: {
+          type: 'object',
+          description: '可选：仅拆除与该矩形区域 { min_x, min_y, max_x, max_y }（mm）相交的铜皮',
+        },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：仅拆除指定铜层上的走线（如 [1]）',
+        },
+        include_vias: {
+          type: 'boolean',
+          description: '是否同步拆除匹配网络的过孔（未指定 layers 时默认 true；限定单层时默认 false）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteTrackIds + deleteViaIds）与按网络拆除明细',
+  },
+  {
+    tool_id: 'via.nudge_off_pad',
+    kind: 'patch',
+    category: 'routing',
+    title: '擦边盘中孔安全推离焊盘并自动重连走线（DFM 防 Via-in-Pad）',
+    summary: '扫描压在或紧贴 SMD/PTH 焊盘边缘的过孔，在周边安全空位内微挪过孔离焊盘 ≥ min_pad_clearance_mm，并按“先建过孔后接走线”顺序原子重连所有相连走线（0 飞线、0 盘中孔）',
+    tags: ['via', 'nudge', 'pad', 'dfm', 'via-in-pad', 'clearance'],
+    builtin_key: 'via.nudge_off_pad',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：待检查/推离过孔的网络名或通配列表；省略则扫描全板过孔',
+        },
+        via_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：精确指定待微挪的过孔 primitiveId 列表',
+        },
+        min_pad_clearance_mm: {
+          type: 'number',
+          description: '过孔外缘到任意焊盘边缘的最小目标净距 mm（默认 0.15，凡小于该值或压焊盘的过孔均会尝试推离）',
+        },
+        max_shift_mm: {
+          type: 'number',
+          description: '最大允许推离半径 mm（默认 1.20，范围 0.25~2.50）',
+        },
+        clearance_mm: {
+          type: 'number',
+          description: '新过孔位及重连走线须满足的异网最小净距 mm（默认 0.15）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteViaIds + deleteTrackIds + addVias + addTracks）与推离/跳过明细',
   },
   {
     tool_id: 'route.bus_plan',
@@ -811,7 +947,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
         net: { type: 'string', description: '待诊断网络名（如 START_OUT / CLK_A）' },
         required_clearance_mm: { type: 'number', description: '目标约束间距 mm（省略时自动读取 pcb-constraints.yaml 或 0.20）' },
         min_drc_clearance_mm: { type: 'number', description: '板级最小工艺间距 mm，默认 0.15' },
-        track_width_mm: { type: 'number', description: '走线宽度 mm（省略时自动读取约束或 0.20）' },
+        track_width_mm: { type: 'number', description: '走线宽度 mm（省略时自动读取约束或 0.15）' },
         via_diameter_mm: { type: 'number', description: '过孔外径 mm，默认 0.60' },
         grid_step_mm: { type: 'number', description: '可选网格步长 mm，默认 0.15' },
       },
@@ -1056,6 +1192,9 @@ function summarizeBlock(block: ModuleBlock) {
             ? {
                 preview_route: {
                   engine: active.previewRoute.engine,
+                  ...(active.previewRoute.status ? { status: active.previewRoute.status } : {}),
+                  ...(active.previewRoute.error ? { error: active.previewRoute.error } : {}),
+                  ...(active.previewRoute.gridMm !== undefined ? { grid_mm: active.previewRoute.gridMm } : {}),
                   routed_conns: active.previewRoute.routedConns,
                   total_conns: active.previewRoute.totalConns,
                   via_count: active.previewRoute.viaCount,
@@ -1258,6 +1397,8 @@ export function planIncrementalNetConnections(
   alreadyRoutedNets: string[];
   skippedIntraBlockEdges: number;
   resolvedNetWidthsMm: Record<string, number>;
+  resolvedNetClearancesMm: Record<string, number>;
+  resolvedNetWidthSources: Record<string, ResolvedNetRoutingRule['source']>;
   resolvedNetViasMm: Record<string, { holeMm: number; diameterMm: number }>;
   minConnWidthNm: number;
   minConnClearNm: number;
@@ -1327,6 +1468,8 @@ export function planIncrementalNetConnections(
   let skippedIntraBlockEdges = 0;
   let eligibleNetCount = 0;
   const resolvedNetWidthsMm: Record<string, number> = {};
+  const resolvedNetClearancesMm: Record<string, number> = {};
+  const resolvedNetWidthSources: Record<string, ResolvedNetRoutingRule['source']> = {};
   const resolvedNetViasMm: Record<string, { holeMm: number; diameterMm: number }> = {};
   let minConnWidthNm = Infinity;
   let minConnClearNm = Infinity;
@@ -1357,6 +1500,8 @@ export function planIncrementalNetConnections(
       usePowerSmartDefault: opts.usePowerSmartDefault,
     });
     resolvedNetWidthsMm[net] = rule.widthMm;
+    resolvedNetClearancesMm[net] = rule.clearanceMm;
+    resolvedNetWidthSources[net] = rule.source;
     resolvedNetViasMm[net] = { holeMm: rule.viaHoleMm, diameterMm: rule.viaDiameterMm };
 
     const padCount = list.length;
@@ -1565,6 +1710,8 @@ export function planIncrementalNetConnections(
     alreadyRoutedNets,
     skippedIntraBlockEdges,
     resolvedNetWidthsMm,
+    resolvedNetClearancesMm,
+    resolvedNetWidthSources,
     resolvedNetViasMm,
     minConnWidthNm: Number.isFinite(minConnWidthNm) ? minConnWidthNm : Math.round(opts.defaultWidthMm * 1e6),
     minConnClearNm: Number.isFinite(minConnClearNm) ? minConnClearNm : Math.round(opts.defaultClearanceMm * 1e6),
@@ -1586,6 +1733,8 @@ async function buildRoute3DPatchFromScene(
   existingTracksRespected: number;
   durationMs: number;
   netWidthsMm: Record<string, number>;
+  netClearancesMm: Record<string, number>;
+  netWidthSources: Record<string, ResolvedNetRoutingRule['source']>;
   netViasMm: Record<string, { holeMm: number; diameterMm: number }>;
   layersUsed: number[];
 }> {
@@ -1603,7 +1752,7 @@ async function buildRoute3DPatchFromScene(
   });
   const routeTimeoutMs = Math.max(5_000, Math.min(90_000, finiteOr(params.timeout_ms, 45_000)));
   const explicitTrackWidth = params.track_width_mm !== undefined;
-  const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.2)));
+  const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.15)));
   const clearanceMm = Math.max(0.08, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
   const explicitViaHoleMm =
     typeof params.via_hole_mm === 'number' && Number.isFinite(params.via_hole_mm) && params.via_hole_mm > 0
@@ -1705,6 +1854,8 @@ async function buildRoute3DPatchFromScene(
       existingTracksRespected: existingLines.length,
       durationMs: 0,
       netWidthsMm: plan.resolvedNetWidthsMm,
+      netClearancesMm: plan.resolvedNetClearancesMm,
+      netWidthSources: plan.resolvedNetWidthSources,
       netViasMm: plan.resolvedNetViasMm,
       layersUsed: effectiveLayers,
     };
@@ -1789,11 +1940,11 @@ async function buildRoute3DPatchFromScene(
   let totalDurationMs = res.durationMs;
   let remainingUnresolved = res.unresolved;
 
-  // If cropped regional window left unresolved connections (e.g. needed a wider detour), retry them on full board!
+  // If cropped regional window left unresolved connections, first try an expanded +28 mm
+  // intermediate fine-grid window (keeps full 2-mil precision up to ~60 mm span!) before
+  // falling back to the full board (which stays at <= 4 mil up to ~120 mm span).
   if (useCropped && remainingUnresolved.length > 0) {
-    const unresolvedIdSet = new Set(remainingUnresolved.map((u) => u.connId));
-    const retryConns = plan.connections.filter((c) => unresolvedIdSet.has(c.id));
-    if (retryConns.length > 0) {
+    const buildRunningState = () => {
       const runningLines = [
         ...existingLines,
         ...allTracks.map((t) => ({ layer: t.layer, net: t.net, widthNm: t.widthNm, a: t.a, b: t.b })),
@@ -1809,29 +1960,87 @@ async function buildRoute3DPatchFromScene(
           };
         }),
       ];
-      const fullRetry = await route3DWithRustWorker(
-        {
-          gridNm: 50_800,
-          trackWidthNm: gridBaseWidthNm,
-          clearanceNm: Math.max(100_000, plan.minConnClearNm),
-          viaHoleNm: Math.round(viaHoleMm * 1e6),
-          viaDiameterNm: Math.round(viaDiamMm * 1e6),
-          allowVias,
-          layers: effectiveLayers,
-          window: scene.board,
-          usable,
-          obstacles: runningObs,
-          existingLines: runningLines,
-          pads: allPads,
-          connections: retryConns,
-        },
-        { timeoutMs: routeTimeoutMs },
-      );
-      if (fullRetry) {
-        totalDurationMs += fullRetry.durationMs;
-        allTracks.push(...fullRetry.tracks);
-        allVias.push(...fullRetry.vias);
-        remainingUnresolved = fullRetry.unresolved;
+      return { runningLines, runningObs };
+    };
+
+    const midUnresolvedSet = new Set(remainingUnresolved.map((u) => u.connId));
+    const midRetryConns = plan.connections.filter((c) => midUnresolvedSet.has(c.id));
+    if (midRetryConns.length > 0) {
+      let mMinX = Infinity, mMinY = Infinity, mMaxX = -Infinity, mMaxY = -Infinity;
+      for (const c of midRetryConns) {
+        mMinX = Math.min(mMinX, c.fromBounds.minXNm, c.toBounds.minXNm);
+        mMinY = Math.min(mMinY, c.fromBounds.minYNm, c.toBounds.minYNm);
+        mMaxX = Math.max(mMaxX, c.fromBounds.maxXNm, c.toBounds.maxXNm);
+        mMaxY = Math.max(mMaxY, c.fromBounds.maxYNm, c.toBounds.maxYNm);
+      }
+      const MID_APRON_NM = 28_000_000;
+      const midWindow = {
+        minXNm: Math.max(scene.board.minXNm, mMinX - MID_APRON_NM),
+        minYNm: Math.max(scene.board.minYNm, mMinY - MID_APRON_NM),
+        maxXNm: Math.min(scene.board.maxXNm, mMaxX + MID_APRON_NM),
+        maxYNm: Math.min(scene.board.maxYNm, mMaxY + MID_APRON_NM),
+      };
+      const midSpanNm = Math.max(midWindow.maxXNm - midWindow.minXNm, midWindow.maxYNm - midWindow.minYNm);
+      const midArea = Math.max(1, (midWindow.maxXNm - midWindow.minXNm) * (midWindow.maxYNm - midWindow.minYNm));
+      if (midSpanNm <= 60_500_000 && midArea < boardArea * 0.85 && midArea > cropArea * 1.15) {
+        const { runningLines, runningObs } = buildRunningState();
+        const midFiltered = filterForWindow(midWindow, runningLines, runningObs, allPads);
+        const midRetry = await route3DWithRustWorker(
+          {
+            gridNm: 50_800,
+            trackWidthNm: gridBaseWidthNm,
+            clearanceNm: Math.max(100_000, plan.minConnClearNm),
+            viaHoleNm: Math.round(viaHoleMm * 1e6),
+            viaDiameterNm: Math.round(viaDiamMm * 1e6),
+            allowVias,
+            layers: effectiveLayers,
+            window: midWindow,
+            usable,
+            obstacles: midFiltered.obs,
+            existingLines: midFiltered.lines,
+            pads: midFiltered.pads,
+            connections: midRetryConns,
+          },
+          { timeoutMs: routeTimeoutMs },
+        );
+        if (midRetry) {
+          totalDurationMs += midRetry.durationMs;
+          allTracks.push(...midRetry.tracks);
+          allVias.push(...midRetry.vias);
+          remainingUnresolved = midRetry.unresolved;
+        }
+      }
+    }
+
+    if (remainingUnresolved.length > 0) {
+      const unresolvedIdSet = new Set(remainingUnresolved.map((u) => u.connId));
+      const retryConns = plan.connections.filter((c) => unresolvedIdSet.has(c.id));
+      if (retryConns.length > 0) {
+        const { runningLines, runningObs } = buildRunningState();
+        const fullRetry = await route3DWithRustWorker(
+          {
+            gridNm: 50_800,
+            trackWidthNm: gridBaseWidthNm,
+            clearanceNm: Math.max(100_000, plan.minConnClearNm),
+            viaHoleNm: Math.round(viaHoleMm * 1e6),
+            viaDiameterNm: Math.round(viaDiamMm * 1e6),
+            allowVias,
+            layers: effectiveLayers,
+            window: scene.board,
+            usable,
+            obstacles: runningObs,
+            existingLines: runningLines,
+            pads: allPads,
+            connections: retryConns,
+          },
+          { timeoutMs: routeTimeoutMs },
+        );
+        if (fullRetry) {
+          totalDurationMs += fullRetry.durationMs;
+          allTracks.push(...fullRetry.tracks);
+          allVias.push(...fullRetry.vias);
+          remainingUnresolved = fullRetry.unresolved;
+        }
       }
     }
   }
@@ -1955,6 +2164,8 @@ async function buildRoute3DPatchFromScene(
     existingTracksRespected: existingLines.length,
     durationMs: totalDurationMs,
     netWidthsMm: plan.resolvedNetWidthsMm,
+    netClearancesMm: plan.resolvedNetClearancesMm,
+    netWidthSources: plan.resolvedNetWidthSources,
     netViasMm: plan.resolvedNetViasMm,
     layersUsed: effectiveLayers,
   };
@@ -2877,18 +3088,48 @@ return {
       case 'route.rust_3d': {
         const routed = await buildRoute3DPatchFromScene(scene, params, workspaceDir);
         let bottleneckDiagnostics: Array<Record<string, unknown>> | undefined;
+        const routingHints: string[] = [];
+        const explicitScalarWidth =
+          typeof params.track_width_mm === 'number' && Number.isFinite(params.track_width_mm)
+            ? params.track_width_mm
+            : undefined;
+        const explicitScalarClr =
+          typeof params.clearance_mm === 'number' && Number.isFinite(params.clearance_mm)
+            ? params.clearance_mm
+            : undefined;
         if (routed.unresolved.length > 0) {
           const constraintsForDiag = workspaceDir ? readPcbConstraints(workspaceDir) : null;
           const uniqueNets = [...new Set(routed.unresolved.map((u) => u.net).filter(Boolean))].slice(0, 6);
-          const defaultClearMm =
-            typeof params.clearance_mm === 'number' && Number.isFinite(params.clearance_mm)
-              ? params.clearance_mm
-              : undefined;
           const netClearOverride = parseNumericMap(params.net_clearances_mm);
+          const shadowedByRuleNets: string[] = [];
+          const wideUnresolvedDesc: string[] = [];
+          const wideSuggestionWidths: Record<string, number> = {};
+          const wideSuggestionClrs: Record<string, number> = {};
+          let hasUnresolvedGndOn2L = false;
+
           bottleneckDiagnostics = uniqueNets.map((net) => {
             const rule = resolveNetRoutingRule(net, { constraints: constraintsForDiag });
             const widthMm = routed.netWidthsMm[net] ?? rule.widthMm;
-            const reqClrMm = netClearOverride?.[net] ?? defaultClearMm ?? rule.clearanceMm;
+            const widthSource = routed.netWidthSources[net] ?? rule.source;
+            const reqClrMm =
+              routed.netClearancesMm[net] ?? netClearOverride?.[net] ?? explicitScalarClr ?? rule.clearanceMm;
+            const corridorMm = Math.round((widthMm + 2 * reqClrMm) * 1000) / 1000;
+            if (
+              widthSource === 'net_rule' &&
+              ((explicitScalarWidth !== undefined && explicitScalarWidth + 1e-4 < widthMm) ||
+                (explicitScalarClr !== undefined && explicitScalarClr + 1e-4 < reqClrMm))
+            ) {
+              shadowedByRuleNets.push(`${net}(规则=${widthMm}/${reqClrMm}mm)`);
+            }
+            if (widthMm >= 0.25 || reqClrMm > 0.16) {
+              const targetW = isGndNetName(net) ? 0.2 : Math.max(0.15, Math.min(0.25, Math.round(widthMm * 0.6 * 100) / 100));
+              wideUnresolvedDesc.push(`${net}(宽${widthMm}/距${reqClrMm}mm,走廊${corridorMm}mm,来源:${widthSource})`);
+              wideSuggestionWidths[net] = targetW;
+              if (reqClrMm > 0.15) wideSuggestionClrs[net] = 0.15;
+            }
+            if (isGndNetName(net) && routed.layersUsed.length <= 2) {
+              hasUnresolvedGndOn2L = true;
+            }
             const diag = analyzeNetBottleneck(scene, {
               net,
               requiredClearanceMm: reqClrMm,
@@ -2898,6 +3139,9 @@ return {
             return {
               net: diag.net,
               status: diag.status,
+              track_width_mm: widthMm,
+              width_source: widthSource,
+              corridor_footprint_mm: corridorMm,
               widest_clearance_mm: diag.widestClearanceMm,
               required_clearance_mm: diag.requiredClearanceMm,
               bottleneck_point: diag.bottleneck,
@@ -2905,6 +3149,26 @@ return {
               recommendation: diag.recommendation,
             };
           });
+
+          if (shadowedByRuleNets.length > 0) {
+            routingHints.push(
+              `注意：单次传入的 track_width_mm/clearance_mm 不会覆盖 pcb-constraints.yaml 的 net_rules（被覆盖：${shadowedByRuleNets.join('、')}）；如需强制覆写，请改传 net_widths_mm 与 net_clearances_mm。`,
+            );
+          }
+          if (wideUnresolvedDesc.length > 0) {
+            const clrPart =
+              Object.keys(wideSuggestionClrs).length > 0
+                ? `, net_clearances_mm: ${JSON.stringify(wideSuggestionClrs)}`
+                : '';
+            routingHints.push(
+              `未布通网络线宽/间距偏粗：${wideUnresolvedDesc.join('；')}。若为小电流 IC 支路或拥塞通道（1oz 外层 0.15mm≈0.5A / 0.20mm≈0.65A / 0.25mm≈0.75A），可直接重调 route.rust_3d 并传 net_widths_mm: ${JSON.stringify(wideSuggestionWidths)}${clrPart} 覆写降宽重布（无需原宽反复重试）。`,
+            );
+          }
+          if (hasUnresolvedGndOn2L) {
+            routingHints.push(
+              `2层板 GND 无需全程硬拉粗地线：确认所有非 GND 信号与电源网已 0 飞线后，请直接调 pour.gnd_plane({ layers: [2] })（或 [1, 2]）铺地铜自动连通大部分 GND 焊盘，再查 ratlines 仅对残余少数孤岛用 0.15~0.20 mm 短桥或地过孔连接并重建铺铜。`,
+            );
+          }
         }
         const meta = {
           routed_segments: routed.routedSegments,
@@ -2912,11 +3176,13 @@ return {
           layers_used: routed.layersUsed,
           unresolved: routed.unresolved,
           ...(bottleneckDiagnostics?.length ? { bottleneck_diagnostics: bottleneckDiagnostics } : {}),
+          ...(routingHints.length ? { routing_hints: routingHints } : {}),
           already_routed_nets: routed.alreadyRoutedNets,
           skipped_intra_block_edges: routed.skippedIntraBlockEdges,
           existing_tracks_respected: routed.existingTracksRespected,
           duration_ms: routed.durationMs,
           net_widths_mm: routed.netWidthsMm,
+          net_clearances_mm: routed.netClearancesMm,
           net_vias_mm: routed.netViasMm,
         };
         if (routed.routedSegments === 0 && routed.viaCount === 0 && routed.unresolved.length === 0) {
@@ -2956,6 +3222,91 @@ return {
         return {
           resultKind: 'patch',
           patch: resized.patch,
+          meta,
+        };
+      }
+      case 'route.gloss_tracks': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const glossed = buildGlossTracksPatchFromScene(scene, params, constraints);
+        const meta = {
+          glossed_chains: glossed.glossedChains,
+          chamfered_corners: glossed.chamferedCorners,
+          collapsed_jogs: glossed.collapsedJogs,
+          removed_stubs: glossed.removedStubs,
+          removed_duplicates: glossed.removedDuplicates,
+          affected_nets: glossed.affectedNets,
+        };
+        if (
+          glossed.glossedChains === 0 &&
+          glossed.removedStubs === 0 &&
+          glossed.removedDuplicates === 0
+        ) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'already_clean',
+              message: '所选走线已无需要精修的 90° 尖角、微台阶或悬空死线头，未生成修改补丁。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: glossed.patch,
+          meta,
+        };
+      }
+      case 'route.ripup_nets': {
+        const ripped = buildRipupNetsPatchFromScene(scene, params);
+        const meta = {
+          deleted_tracks: ripped.deletedTracks,
+          deleted_vias: ripped.deletedVias,
+          summary_by_net: ripped.summaryByNet,
+        };
+        if (ripped.deletedTracks === 0 && ripped.deletedVias === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'no_matching_copper',
+              message: '当前实板未找到符合筛选条件的走线或过孔，未生成拆除补丁。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: ripped.patch,
+          meta,
+        };
+      }
+      case 'via.nudge_off_pad': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const nudged = buildNudgeViaOffPadPatchFromScene(scene, params, constraints);
+        const meta = {
+          nudged_count: nudged.nudgedVias.length,
+          skipped_count: nudged.skippedVias.length,
+          nudged_vias: nudged.nudgedVias,
+          ...(nudged.skippedVias.length ? { skipped_vias: nudged.skippedVias } : {}),
+        };
+        if (nudged.nudgedVias.length === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: nudged.skippedVias.length > 0 ? 'blocked_no_room' : 'all_vias_clear',
+              message:
+                nudged.skippedVias.length > 0
+                  ? `检测到 ${nudged.skippedVias.length} 颗过孔紧贴/压焊盘，但在允许半径内无合规空位，请查看 skipped_vias 后改用 route.ripup_nets 重布。`
+                  : '所选过孔均已满足焊盘安全净距，无需推离。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: nudged.patch,
           meta,
         };
       }

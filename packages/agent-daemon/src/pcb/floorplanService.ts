@@ -1104,8 +1104,8 @@ export interface TrunkRoutePreviewResult {
 }
 
 function recommendedTrunkWidthMm(sig: PcbSignalClass): number {
-  if (sig === 'power_rail') return 0.5;
-  if (sig === 'clock' || sig === 'analog_sensitive' || sig === 'rf') return 0.2;
+  if (sig === 'power_rail') return 0.3;
+  if (sig === 'clock' || sig === 'analog_sensitive' || sig === 'rf') return 0.15;
   return 0.15;
 }
 

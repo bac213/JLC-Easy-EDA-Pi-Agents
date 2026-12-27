@@ -1316,7 +1316,7 @@ export function selectMicroTier(
       k: 12,
       routeTopK: 2,
       flowModelId: 'micro_fast',
-      reason: 'explicit fast tier (K=12, NMS Top-2, Micro v4.0 3-CAD Scratch)',
+      reason: 'explicit fast tier (K=12, NMS Top-2, Micro v4.2 Apache-2.0 Guard)',
     };
   }
   if (requested === 'turbo') {
@@ -1325,7 +1325,7 @@ export function selectMicroTier(
       k: 12,
       routeTopK: 4,
       flowModelId: 'micro_turbo',
-      reason: 'explicit turbo tier (K=12, NMS Top-4, Micro v4.0 3-CAD Scratch)',
+      reason: 'explicit turbo tier (K=12, NMS Top-4, Micro v4.2 Apache-2.0 Guard)',
     };
   }
   // Auto-upgrade heuristic for dense/complex subcircuits (same K=12 unified model; escalates Rust ROUTE3D showdown Top-2 -> Top-4)
@@ -2723,8 +2723,8 @@ export async function evaluateProposalWithRustRoute3D(
     maxXNm: Math.min(scene.board.maxXNm, maxX + marginNm),
     maxYNm: Math.min(scene.board.maxYNm, maxY + marginNm),
   };
-  const trackWidthNm = 200_000;
-  const clearanceNm = 152_000;
+  const trackWidthNm = 150_000;
+  const clearanceNm = 150_000;
   const usable = expand(scene.board, -(EDGE + Math.ceil(trackWidthNm / 2)));
 
   const obstacles: Route3DObstacleInput[] = [];

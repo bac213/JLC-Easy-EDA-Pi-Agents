@@ -493,12 +493,12 @@ test('2. net_rules persistence, wildcard priority & pcb_floorplan RBAC isolation
     assert.equal(rOv.widthMm, 0.45);
     assert.equal(rOv.source, 'override');
 
-    // Smart power default vs general signal default
+    // Smart power default (0.30 mm) vs general signal default (0.15 mm)
     const rPwrDef = resolveNetRoutingRule('+3V3', { constraints: saved });
-    assert.equal(rPwrDef.widthMm, 0.4);
+    assert.equal(rPwrDef.widthMm, 0.3);
     assert.equal(rPwrDef.source, 'power_default');
     const rSigDef = resolveNetRoutingRule('CC1', { constraints: saved });
-    assert.equal(rSigDef.widthMm, 0.2);
+    assert.equal(rSigDef.widthMm, 0.15);
     assert.equal(rSigDef.source, 'default');
 
     // Remove non-human net rule

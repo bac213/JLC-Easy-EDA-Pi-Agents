@@ -7052,6 +7052,9 @@ export async function startDaemon(
             renderSchematicPage(bridge, {
               page: typeof body.page === 'string' ? body.page : undefined,
               ref: typeof body.ref === 'string' ? body.ref : undefined,
+              refs: Array.isArray(body.refs)
+                ? body.refs.filter((r): r is string => typeof r === 'string')
+                : undefined,
               neighbor_refs: Array.isArray(body.neighbor_refs)
                 ? body.neighbor_refs.filter((r): r is string => typeof r === 'string')
                 : undefined,

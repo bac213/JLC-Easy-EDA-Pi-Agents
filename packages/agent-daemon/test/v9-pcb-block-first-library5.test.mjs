@@ -343,7 +343,7 @@ test('3. Library 5 progressive L1/L2/L3 RAG + isolated Worker sandbox security, 
   const store = new PcbToolLibraryStore(dbPath);
   try {
     const count = store.registerBuiltins(BUILTIN_PCB_TOOLS);
-    assert.equal(count, 25, 'All 25 built-in Library 5 tools (16 solvers + 9 CLI recipes including via.resize, analyze.bottleneck & cli.components_geometry_read) must register');
+    assert.equal(count, 28, 'All 28 built-in PCB Script Tool Library tools (19 solvers + 9 CLI recipes including route.gloss_tracks, route.ripup_nets, via.nudge_off_pad & via.resize) must register');
     for (const cliId of [
       'cli.open_or_switch_pcb',
       'cli.layers_stackup_read',

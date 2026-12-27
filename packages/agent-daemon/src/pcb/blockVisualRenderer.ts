@@ -614,7 +614,9 @@ export async function renderLocalBlockColorPng(args: {
         ? ` | Judge=${variant.judgeScore.toFixed(2)} (${variant.judgeAlertCount ?? 0} alerts)`
         : '';
     const routePart = variant.previewRoute
-      ? ` | Route=${variant.previewRoute.routedConns}/${variant.previewRoute.totalConns} ${variant.previewRoute.viaCount}via`
+      ? variant.previewRoute.error
+        ? ` | Route=${variant.previewRoute.status ?? 'err'}(0/${variant.previewRoute.totalConns})`
+        : ` | Route=${variant.previewRoute.routedConns}/${variant.previewRoute.totalConns} ${variant.previewRoute.viaCount}via`
       : '';
     const dualTag = isDualPanel ? '  [DUAL-SIDE T+B]' : '';
     ctx.fillText(

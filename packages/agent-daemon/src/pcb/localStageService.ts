@@ -622,10 +622,17 @@ const POWER_RAIL_NET_RE =
   /^(?:vbus|vcc|vdd|vin|vout|vbat|vsys|avdd|dvdd|pvdd|vcore|vddio|pwr|power|3v3|5v|12v|24v|\+\d|\d+v\d?)|(?:_5v|_3v3|_12v|_24v|_vbus|_vin|_vout|_pwr|_vcc|_vdd|_vbat)$/i;
 const GND_NET_RE = /^(?:gnd|agnd|dgnd|pgnd|sgnd|vss|avss|dvss|gnd\d*|earth|com)$/i;
 
-function matchPatternScore(netUpper: string, patternRaw: string): number {
+/** Returns true when `netName` represents a ground / reference return net (GND, AGND, VSS, etc.). */
+export function isGndNetName(netName: string): boolean {
+  const netUpper = (netName ?? '').trim().toUpperCase();
+  return Boolean(netUpper) && GND_NET_RE.test(netUpper);
+}
+
+function matchPatternScore(netUpper: string, patternRaw: string, allowCatchAll = false): number {
   const pat = patternRaw.trim().toUpperCase();
   if (!pat) return -1;
   if (pat === netUpper) return 10_000 + pat.length;
+  if (pat === '*') return allowCatchAll ? 1 : -1;
   if (pat.endsWith('*')) {
     const prefix = pat.slice(0, -1);
     if (prefix.length > 0 && netUpper.startsWith(prefix)) {
@@ -652,7 +659,7 @@ function pickBestNumericRecord(
   for (const [pat, rawVal] of Object.entries(map)) {
     const val = Number(rawVal);
     if (!Number.isFinite(val) || val <= 0) continue;
-    const score = matchPatternScore(netUpper, pat);
+    const score = matchPatternScore(netUpper, pat, true);
     if (score > bestScore) {
       bestScore = score;
       bestVal = val;
@@ -716,8 +723,10 @@ export function resolveViaSpecMm(opts: {
 /**
  * Resolve effective per-net trace width, copper clearance, and via inner/outer diameter for Rust `ROUTE3D`
  * and sandbox previews.
- * Priority (trace): explicit per-call `overrideWidthsMm/overrideClearancesMm` > persisted `pcb-constraints.yaml net_rules`
- * (exact match > longest prefix/suffix `*` glob) > smart power-rail default (0.40 mm) > general signal default (0.20 mm).
+ * Priority (trace): explicit per-call `overrideWidthsMm/overrideClearancesMm` (exact > longest glob > `"*"`)
+ * > persisted `pcb-constraints.yaml net_rules` (exact match > longest prefix/suffix `*` glob)
+ * > smart power-rail default (0.30 mm, 12 mil ~0.9 A @ 1oz ΔT=10°C, fits 1.27 mm SOIC pitch)
+ * > general signal default (0.15 mm, 6 mil JLC free high-yield sweet spot).
  * Priority (via): explicit per-call `overrideViaHolesMm/overrideViaDiametersMm` > persisted `net_rules[].via_*`
  * > explicit call scalar `defaultViaHoleMm/defaultViaDiameterMm` > persisted `constraints.default_via_*` > `0.30 / 0.60 mm`.
  */
@@ -739,10 +748,10 @@ export function resolveNetRoutingRule(
 ): ResolvedNetRoutingRule {
   const clampW = (v: number) => Math.round(Math.max(0.08, Math.min(10, v)) * 10000) / 10000;
   const clampC = (v: number) => Math.round(Math.max(0.08, Math.min(5, v)) * 10000) / 10000;
-  const defaultWidthMm = clampW(Number.isFinite(opts.defaultWidthMm) ? opts.defaultWidthMm! : 0.2);
+  const defaultWidthMm = clampW(Number.isFinite(opts.defaultWidthMm) ? opts.defaultWidthMm! : 0.15);
   const defaultClearanceMm = clampC(Number.isFinite(opts.defaultClearanceMm) ? opts.defaultClearanceMm! : 0.15);
   const powerDefaultWidthMm = clampW(
-    Number.isFinite(opts.powerDefaultWidthMm) ? opts.powerDefaultWidthMm! : Math.max(0.4, defaultWidthMm),
+    Number.isFinite(opts.powerDefaultWidthMm) ? opts.powerDefaultWidthMm! : Math.max(0.3, defaultWidthMm),
   );
   const netUpper = (netName ?? '').trim().toUpperCase();
 

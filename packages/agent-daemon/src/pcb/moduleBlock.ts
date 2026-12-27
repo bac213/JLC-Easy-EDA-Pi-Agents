@@ -129,6 +129,12 @@ export interface BlockPreviewRouteVia {
 
 export interface BlockPreviewRoute {
   engine: 'rust-3d';
+  /** Execution outcome: `'ok'` (default when omitted) or explicit diagnostic state on failure/timeout. */
+  status?: 'ok' | 'timeout' | 'error' | 'unavailable';
+  /** Explicit diagnostic reason when preview routing failed, timed out, or binary was unavailable. */
+  error?: string;
+  /** Voxel grid pitch (mm) used for this preview route run. */
+  gridMm?: number;
   routedConns: number;
   totalConns: number;
   viaCount: number;

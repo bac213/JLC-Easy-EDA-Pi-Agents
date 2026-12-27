@@ -443,7 +443,7 @@ export function analyzeNetBottleneck(
   const rawNet = String(opts.net ?? '').trim();
   const requiredClearanceMm = Math.max(0.05, opts.requiredClearanceMm ?? 0.15);
   const minDrcClearanceMm = Math.max(0.05, opts.minDrcClearanceMm ?? 0.1);
-  const trackWidthMm = Math.max(0.08, opts.trackWidthMm ?? 0.2);
+  const trackWidthMm = Math.max(0.08, opts.trackWidthMm ?? 0.15);
   const trackHalfW = trackWidthMm * 0.5;
   const viaDiameterMm = Math.max(0.3, opts.viaDiameterMm ?? 0.5);
   const viaRadius = viaDiameterMm * 0.5;

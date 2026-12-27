@@ -607,8 +607,8 @@ test('Via-1: pcb-constraints default/per-net via sizing, annular-ring validation
     assert.equal(pwrRule.viaHoleMm, 0.4);
     assert.equal(pwrRule.viaDiameterMm, 0.8);
     assert.equal(pwrRule.viaSource, 'net_rule');
-    // Via-only rule must preserve smart power default trace width (0.40 mm)
-    assert.equal(pwrRule.widthMm, 0.4);
+    // Via-only rule must preserve smart power default trace width (0.30 mm)
+    assert.equal(pwrRule.widthMm, 0.3);
 
     // Per-call override beats net_rules
     const ovRule = resolveNetRoutingRule('VBUS_5V', {
