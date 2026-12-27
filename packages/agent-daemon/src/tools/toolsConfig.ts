@@ -1,15 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type WebSearchPreferredProvider =
-  | 'auto'
-  | 'deepseek'
-  | 'tavily'
-  | 'searxng'
-  | 'bing'
-  | 'sogou'
-  | 'duckduckgo'
-  | 'baidu';
+export const ALL_SEARCH_ENGINES = [
+  'gemini_grounding',
+  'serper',
+  'bocha',
+  'zhipu',
+  'tavily',
+  'deepseek',
+  'searxng',
+  'bing',
+  'duckduckgo',
+  'sogou',
+  'baidu',
+  'csdn',
+] as const;
+
+export type SearchEngineId = (typeof ALL_SEARCH_ENGINES)[number];
+
+export type WebSearchPreferredProvider = 'auto' | SearchEngineId;
 
 export type OcrProviderId = 'mistral' | 'zhipu' | 'openai_compat' | 'vision_fallback';
 export type MemoryEmbeddingProvider = 'disabled' | 'local-onnx' | 'openai-compatible';
@@ -145,9 +154,20 @@ export const DEFAULT_NEURAL_CONFIG: NeuralModelsConfig = {
 export interface ToolsConfig {
   search: {
     provider: WebSearchPreferredProvider;
+    /** Explicit ordered priority list of enabled search engines; engines outside this list are disabled. */
+    enabledEngines?: SearchEngineId[];
+    geminiApiKey?: string;
+    geminiBaseUrl?: string;
+    geminiModel?: string;
+    serperApiKey?: string;
+    bochaApiKey?: string;
+    zhipuApiKey?: string;
+    zhipuSearchEngine?: 'search_std' | 'search_pro';
     tavilyApiKey?: string;
     deepseekApiKey?: string;
     searxngUrl?: string;
+    jinaReaderEnabled?: boolean;
+    jinaApiKey?: string;
   };
   vision: {
     enabled: boolean;
@@ -171,6 +191,8 @@ export interface ToolsConfig {
 export const DEFAULT_TOOLS_CONFIG: ToolsConfig = {
   search: {
     provider: 'auto',
+    zhipuSearchEngine: 'search_pro',
+    jinaReaderEnabled: true,
   },
   vision: {
     enabled: false,
@@ -188,15 +210,11 @@ export const DEFAULT_TOOLS_CONFIG: ToolsConfig = {
   neural: DEFAULT_NEURAL_CONFIG,
 };
 
+const VALID_SEARCH_ENGINES = new Set<string>(ALL_SEARCH_ENGINES);
+
 const VALID_SEARCH_PROVIDERS = new Set<WebSearchPreferredProvider>([
   'auto',
-  'deepseek',
-  'tavily',
-  'searxng',
-  'bing',
-  'sogou',
-  'duckduckgo',
-  'baidu',
+  ...ALL_SEARCH_ENGINES,
 ]);
 
 const BUILTIN_OPENAI_COMPAT_BASE_URLS: Record<string, string> = {
@@ -228,7 +246,11 @@ const PROVIDER_ENV_VARS: Record<string, string[]> = {
   zhipu: ['ZHIPU_API_KEY', 'ZAI_API_KEY'],
   'zai-coding-cn': ['ZAI_CODING_CN_API_KEY', 'ZAI_API_KEY', 'ZHIPU_API_KEY'],
   anthropic: ['ANTHROPIC_API_KEY'],
-  google: ['GEMINI_API_KEY'],
+  google: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  serper: ['SERPER_API_KEY'],
+  bocha: ['BOCHA_API_KEY'],
+  tavily: ['TAVILY_API_KEY'],
   moonshot: ['MOONSHOT_API_KEY'],
   xai: ['XAI_API_KEY'],
   groq: ['GROQ_API_KEY'],
@@ -289,6 +311,25 @@ export function sanitizeToolsConfig(raw: unknown): ToolsConfig {
   const searchProvider: WebSearchPreferredProvider =
     rawSearchProv && VALID_SEARCH_PROVIDERS.has(rawSearchProv) ? rawSearchProv : 'auto';
 
+  let enabledEngines: SearchEngineId[] | undefined;
+  if (Array.isArray(sRec.enabledEngines)) {
+    const seen = new Set<SearchEngineId>();
+    enabledEngines = [];
+    for (const item of sRec.enabledEngines) {
+      const id = trimOpt(item)?.toLowerCase();
+      if (id && VALID_SEARCH_ENGINES.has(id) && !seen.has(id as SearchEngineId)) {
+        seen.add(id as SearchEngineId);
+        enabledEngines.push(id as SearchEngineId);
+      }
+    }
+  }
+
+  const rawGeminiBaseUrl = trimOpt(sRec.geminiBaseUrl)?.replace(/\/+$/, '');
+  const rawZhipuEngine = trimOpt(sRec.zhipuSearchEngine)?.toLowerCase();
+  const zhipuSearchEngine: 'search_std' | 'search_pro' =
+    rawZhipuEngine === 'search_std' ? 'search_std' : 'search_pro';
+  const jinaReaderEnabled = sRec.jinaReaderEnabled === false ? false : true;
+
   const rawOcrProv = trimOpt(oRec.provider)?.toLowerCase();
   const ocrProvider: OcrProviderId =
     rawOcrProv === 'zhipu' || rawOcrProv === 'openai_compat' || rawOcrProv === 'vision_fallback'
@@ -298,9 +339,19 @@ export function sanitizeToolsConfig(raw: unknown): ToolsConfig {
   return {
     search: {
       provider: searchProvider,
+      ...(enabledEngines !== undefined ? { enabledEngines } : {}),
+      ...(trimOpt(sRec.geminiApiKey) ? { geminiApiKey: trimOpt(sRec.geminiApiKey) } : {}),
+      ...(rawGeminiBaseUrl ? { geminiBaseUrl: rawGeminiBaseUrl } : {}),
+      ...(trimOpt(sRec.geminiModel) ? { geminiModel: trimOpt(sRec.geminiModel) } : {}),
+      ...(trimOpt(sRec.serperApiKey) ? { serperApiKey: trimOpt(sRec.serperApiKey) } : {}),
+      ...(trimOpt(sRec.bochaApiKey) ? { bochaApiKey: trimOpt(sRec.bochaApiKey) } : {}),
+      ...(trimOpt(sRec.zhipuApiKey) ? { zhipuApiKey: trimOpt(sRec.zhipuApiKey) } : {}),
+      zhipuSearchEngine,
       ...(trimOpt(sRec.tavilyApiKey) ? { tavilyApiKey: trimOpt(sRec.tavilyApiKey) } : {}),
       ...(trimOpt(sRec.deepseekApiKey) ? { deepseekApiKey: trimOpt(sRec.deepseekApiKey) } : {}),
       ...(trimOpt(sRec.searxngUrl) ? { searxngUrl: trimOpt(sRec.searxngUrl) } : {}),
+      jinaReaderEnabled,
+      ...(trimOpt(sRec.jinaApiKey) ? { jinaApiKey: trimOpt(sRec.jinaApiKey) } : {}),
     },
     vision: {
       enabled: Boolean(vRec.enabled),

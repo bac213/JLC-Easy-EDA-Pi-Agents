@@ -7,7 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { EdaBridge } from '../bridge/edaBridge.js';
 import { formatCompactPinLabels, getSymbolGeometry } from './edaGeometry.js';
-import { unifiedWebSearch } from './searchProvider.js';
+import { isLoginWallHost, unifiedWebSearch } from './searchProvider.js';
 import { getPartsMemoryService, maybeRerankSearchResults } from './partsMemoryService.js';
 import {
   fetchOfficialPartWithDiag,
@@ -2089,11 +2089,38 @@ const TRUSTED_VENDOR_DOMAINS: ReadonlyArray<{ vendor: string; hostPart: string; 
   { vendor: 'Winbond', hostPart: 'winbond.com', tier: 'official' },
   { vendor: 'Semtech', hostPart: 'semtech.com', tier: 'official' },
   { vendor: 'GigaDevice', hostPart: 'gigadevice.com', tier: 'official' },
+  { vendor: 'GigaDevice', hostPart: 'gd32mcu.com', tier: 'official' },
   { vendor: 'SGMICRO', hostPart: 'sg-micro.com', tier: 'official' },
   { vendor: 'WCH', hostPart: 'wch.cn', tier: 'official' },
+  { vendor: 'WCH', hostPart: 'wch-ic.com', tier: 'official' },
+  { vendor: '3PEAK', hostPart: '3peak.com', tier: 'official' },
+  { vendor: 'Southchip', hostPart: 'southchip.com', tier: 'official' },
+  { vendor: 'Silergy', hostPart: 'silergy.com', tier: 'official' },
+  { vendor: 'Novosense', hostPart: 'novosns.com', tier: 'official' },
+  { vendor: 'Chipsea', hostPart: 'chipsea.com', tier: 'official' },
+  { vendor: 'Puya', hostPart: 'puyasemi.com', tier: 'official' },
+  { vendor: 'Nationstech', hostPart: 'nationstech.com', tier: 'official' },
   { vendor: 'DigiKey', hostPart: 'media.digikey.com', tier: 'mirror' },
   { vendor: 'LCSC', hostPart: 'datasheet.lcsc.com', tier: 'mirror' },
+  { vendor: 'OSHWHUB', hostPart: 'oshwhub.com', tier: 'mirror' },
+  { vendor: 'Waveshare', hostPart: 'waveshare.net', tier: 'mirror' },
+  { vendor: 'Waveshare', hostPart: 'waveshare.com', tier: 'mirror' },
+  { vendor: 'DFRobot', hostPart: 'dfrobot.com.cn', tier: 'mirror' },
+  { vendor: 'DFRobot', hostPart: 'dfrobot.com', tier: 'mirror' },
 ];
+
+const ONE_HOP_HTML_ALLOWED_HOSTS = [
+  'lcsc.com',
+  'szlcsc.com',
+  'digikey.com',
+  'oshwhub.com',
+  'waveshare.net',
+  'waveshare.com',
+  'dfrobot.com.cn',
+  'dfrobot.com',
+  'seeedstudio.com',
+  'github.com',
+] as const;
 
 const BOT_GATED_DISTRIBUTOR_HOSTS = ['mouser.com', 'mouser.cn', 'arrow.com', 'farnell.com', 'element14.com'] as const;
 
@@ -2106,6 +2133,7 @@ export function isDirectPdfSearchUrl(url: string): boolean {
     lowerUrl.includes('/resource/en/datasheet/') ||
     lowerUrl.includes('/document/dst/') ||
     lowerUrl.includes('/document/dsh/') ||
+    lowerUrl.includes('/documentview/productdocument/') ||
     lowerUrl.includes('ww1.microchip.com/downloads/') ||
     lowerUrl.includes('infineon.com/dgdl/')
   );
@@ -2277,7 +2305,200 @@ export function buildOfficialDirectPdfCandidates(
     }
   }
 
+  // WCH (南京沁恒): CH32*, CH340*, CH341*, CH224*, CH58x, CH59x
+  if (
+    /^(?:CH32[A-Z]\d{3}|CH340|CH341|CH224|CH58\d|CH59\d)/i.test(upper) &&
+    !brandConflictsWith(/(?:\bwch\b|winchiphead|沁恒)/i)
+  ) {
+    const chCore = /^(CH32[A-Z]\d{3}|CH340|CH341|CH224|CH58\d|CH59\d)/i.exec(upper)?.[1];
+    if (chCore) {
+      if (/^CH32/i.test(chCore)) {
+        add('WCH', `https://www.wch.cn/uploads/file/${encodeURIComponent(chCore)}DS0.PDF`);
+        add('WCH', `https://www.wch.cn/uploads/file/${encodeURIComponent(chCore)}DS1.PDF`);
+      } else {
+        add('WCH', `https://www.wch.cn/uploads/file/${encodeURIComponent(chCore)}DS1.PDF`);
+      }
+    }
+  }
+
+  // GigaDevice (兆易创新): GD32*
+  if (/^GD32[A-Z]\d{2,3}/i.test(upper) && !brandConflictsWith(/(?:\bgigadevice\b|\bgd32\b|兆易)/i)) {
+    const gdFamily = /^(GD32[A-Z]\d{3})/i.exec(upper)?.[1];
+    if (gdFamily) {
+      add('GigaDevice', `https://www.gd32mcu.com/data/documents/datasheet/${encodeURIComponent(gdFamily)}xx_Datasheet.pdf`);
+    }
+  }
+
+  // SGMICRO (圣邦微): SGM*
+  if (/^SGM\d{3,5}/i.test(upper) && !brandConflictsWith(/(?:\bsgmicro\b|\bsg[\s-]*micro\b|圣邦)/i)) {
+    const sgmCore = /^(SGM\d{3,5}[A-Z]?)/i.exec(upper)?.[1];
+    const sgmDigits = /^(SGM\d{3,5})/i.exec(upper)?.[1];
+    for (const stem of Array.from(new Set([sgmCore, sgmDigits].filter(Boolean) as string[]))) {
+      add('SGMICRO', `https://www.sg-micro.com/uploads/soft/${encodeURIComponent(stem.toUpperCase())}.pdf`);
+    }
+  }
+
+  // Richtek (立锜): RT9*, RT8*, RT7* (4-digit IC part numbers only; excludes RT0603/RT0805 resistors)
+  if (/^RT[789]\d{3}/i.test(upper) && !brandConflictsWith(/(?:\brichtek\b|立锜)/i)) {
+    const rtCore = /^(RT[789]\d{3}[A-Z]?)/i.exec(upper)?.[1];
+    const rtDigits = /^(RT[789]\d{3})/i.exec(upper)?.[1];
+    for (const stem of Array.from(new Set([rtCore, rtDigits].filter(Boolean) as string[]))) {
+      add(
+        'Richtek',
+        `https://www.richtek.com/assets/product_file/${encodeURIComponent(stem.toUpperCase())}/DS${encodeURIComponent(stem.slice(2).toUpperCase())}.pdf`,
+      );
+    }
+  }
+
+  // MPS (芯源系统): MP1*, MP2*, MP4*, MP8*
+  if (/^MP[1248]\d{3}/i.test(upper) && !brandConflictsWith(/(?:\bmps\b|monolithic\s*power|芯源)/i)) {
+    const mpCore = /^(MP[1248]\d{3}[A-Z]?)/i.exec(upper)?.[1];
+    const mpDigits = /^(MP[1248]\d{3})/i.exec(upper)?.[1];
+    for (const stem of Array.from(new Set([mpCore, mpDigits].filter(Boolean) as string[]))) {
+      add(
+        'MPS',
+        `https://www.monolithicpower.com/en/documentview/productdocument/index/version/2/document_type/Datasheet/lang/en/sku/${encodeURIComponent(stem.toUpperCase())}/`,
+      );
+    }
+  }
+
   return out;
+}
+
+function isLocalOrPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.startsWith('10.') ||
+    host.startsWith('127.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  );
+}
+
+function isBotGatedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return BOT_GATED_DISTRIBUTOR_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+/**
+ * Extract and rank direct PDF links from a non-bot-gated product/wiki HTML page,
+ * prioritizing links whose URL or anchor text matches the MPN stem or datasheet/manual keywords.
+ */
+export function extractPdfLinksFromHtml(html: string, baseUrl: string, mpn: string): string[] {
+  if (!html || !baseUrl) return [];
+
+  const variants = buildPartBaseVariants(mpn)
+    .map((v) => v.toLowerCase())
+    .filter((v) => v.length >= 3);
+  const primaryStems = new Set<string>(variants.slice(0, 2));
+  const secondaryStems = new Set<string>(variants.slice(2));
+  for (const v of variants) {
+    const compact = v.replace(/[^a-z0-9]/g, '');
+    if (compact.length >= 4) {
+      if (primaryStems.has(v)) primaryStems.add(compact);
+      else secondaryStems.add(compact);
+    }
+  }
+
+  const candidates = new Map<string, { url: string; score: number; order: number }>();
+  let order = 0;
+
+  const consider = (rawHref: string, anchorText = '') => {
+    const trimmed = rawHref.trim().replace(/&amp;/gi, '&');
+    if (!trimmed || /^(?:javascript|mailto|tel|data|#):?/i.test(trimmed)) return;
+    let resolved: URL;
+    try {
+      resolved = new URL(trimmed, baseUrl);
+    } catch {
+      return;
+    }
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return;
+    if (isLocalOrPrivateHost(resolved.hostname)) return;
+    if (isBotGatedHost(resolved.hostname)) return;
+    if (isLoginWallHost(resolved.toString())) return;
+
+    resolved.hash = '';
+    const finalUrl = resolved.toString();
+    if (!isDirectPdfSearchUrl(finalUrl)) return;
+
+    const hay = `${decodeURIComponentSafe(finalUrl)} ${anchorText}`.toLowerCase();
+    const compactHay = hay.replace(/[^a-z0-9]/g, '');
+
+    let score = 0;
+    let matchedPrimary = false;
+    for (const stem of primaryStems) {
+      if (hay.includes(stem) || compactHay.includes(stem)) {
+        matchedPrimary = true;
+        break;
+      }
+    }
+    if (matchedPrimary) {
+      score += 10;
+    } else {
+      for (const stem of secondaryStems) {
+        if (hay.includes(stem) || compactHay.includes(stem)) {
+          score += 6;
+          break;
+        }
+      }
+    }
+
+    if (/(?:datasheet|data[-_\s]?sheet|\/ds\/|ds\d|manual|spec|数据手册|规格书)/i.test(hay)) {
+      score += 4;
+    }
+    const host = resolved.hostname.toLowerCase();
+    const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
+    if (trusted) {
+      score += trusted.tier === 'mirror' ? 2 : 4;
+    }
+    if (
+      /(?:errata|brochure|flyer|selection[-_]?guide|catalog|quick[-_]?start)/i.test(hay) &&
+      !/(?:datasheet|data[-_\s]?sheet)/i.test(hay)
+    ) {
+      score -= 5;
+    }
+
+    const prev = candidates.get(finalUrl);
+    if (!prev) {
+      candidates.set(finalUrl, { url: finalUrl, score, order: order++ });
+    } else if (score > prev.score) {
+      candidates.set(finalUrl, { url: finalUrl, score, order: prev.order });
+    }
+  };
+
+  // 1. Parse <a ... href="...">anchor</a>
+  const anchorRe = /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>`]+))[^>]*>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = anchorRe.exec(html)) !== null) {
+    const href = m[1] || m[2] || m[3] || '';
+    const text = (m[4] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    consider(href, text);
+  }
+
+  // 2. Parse raw absolute https://...pdf links embedded in scripts/JSON/attributes
+  const rawPdfRe = /https?:\/\/[^\s"'<>\\)]+?\.pdf(?:\?[^\s"'<>\\)]*)?/gi;
+  while ((m = rawPdfRe.exec(html)) !== null) {
+    consider(m[0], '');
+  }
+
+  return Array.from(candidates.values())
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.order - b.order))
+    .map((c) => c.url);
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 export function extractJsPdfRedirectUrl(buf: Buffer): string | null {
@@ -2349,18 +2570,38 @@ async function tryDownloadValidPdf(
   return { ok: false, reason: lastReason };
 }
 
-async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdfCandidate[]> {
+function isAllowedOneHopHtmlHost(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (isLocalOrPrivateHost(host)) return false;
+    if (isBotGatedHost(host)) return false;
+    if (isLoginWallHost(rawUrl)) return false;
+    if (TRUSTED_VENDOR_DOMAINS.some((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`))) {
+      return true;
+    }
+    return ONE_HOP_HTML_ALLOWED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
+export async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdfCandidate[]> {
   const searchTerms = buildPartBaseVariants(mpn).slice(0, 2);
   if (searchTerms.length === 0) return [];
 
   const merged: Array<OfficialPdfCandidate & { score: number }> = [];
   const seenUrls = new Set<string>();
+  const htmlPagesToInspect: Array<{ url: string; vendor: string }> = [];
+  const seenHtmlPages = new Set<string>();
 
   for (const term of searchTerms) {
     try {
       const res = await unifiedWebSearch({
         query: `${term} datasheet pdf`,
         limit: 8,
+        mode: 'datasheet',
       });
       if (!res.ok || res.results.length === 0) continue;
 
@@ -2371,12 +2612,77 @@ async function discoverOfficialPdfViaWebSearch(mpn: string): Promise<OfficialPdf
         merged.push(item);
       }
 
+      for (const r of res.results) {
+        const u = r.url?.trim();
+        if (!u || seenHtmlPages.has(u) || isDirectPdfSearchUrl(u)) continue;
+        if (!isAllowedOneHopHtmlHost(u)) continue;
+        seenHtmlPages.add(u);
+        let host = '';
+        try {
+          host = new URL(u).hostname.toLowerCase();
+        } catch {
+          continue;
+        }
+        const trusted = TRUSTED_VENDOR_DOMAINS.find((d) => host === d.hostPart || host.endsWith(`.${d.hostPart}`));
+        htmlPagesToInspect.push({ url: u, vendor: trusted?.vendor ?? host });
+      }
+
       // Only stop early if we already found at least 1 high-confidence official/mirror PDF (never stop on a lone Mouser hit!)
       if (merged.some((c) => c.score >= 7)) {
         break;
       }
     } catch {
       continue;
+    }
+  }
+
+  // 1-hop HTML-to-PDF discovery when no high-confidence direct PDF hit was found
+  if (!merged.some((c) => c.score >= 7) && htmlPagesToInspect.length > 0) {
+    for (const page of htmlPagesToInspect.slice(0, 2)) {
+      try {
+        const res = await fetch(page.url, {
+          signal: AbortSignal.timeout(6000),
+          redirect: 'follow',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          },
+        });
+        if (!res.ok) continue;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const finalPageUrl = res.url || page.url;
+        if (ct.includes('application/pdf')) {
+          if (!seenUrls.has(finalPageUrl)) {
+            seenUrls.add(finalPageUrl);
+            merged.push({ vendor: page.vendor, url: finalPageUrl, score: 8 });
+          }
+          continue;
+        }
+        if (!ct.includes('html') && !ct.includes('text/')) continue;
+        const rawHtml = (await res.text()).slice(0, 512 * 1024);
+        const extracted = extractPdfLinksFromHtml(rawHtml, finalPageUrl, mpn);
+        for (const pdfUrl of extracted.slice(0, 4)) {
+          if (seenUrls.has(pdfUrl)) continue;
+          seenUrls.add(pdfUrl);
+          let pdfHost = '';
+          try {
+            pdfHost = new URL(pdfUrl).hostname.toLowerCase();
+          } catch {
+            continue;
+          }
+          const trusted = TRUSTED_VENDOR_DOMAINS.find(
+            (d) => pdfHost === d.hostPart || pdfHost.endsWith(`.${d.hostPart}`),
+          );
+          const score = trusted ? (trusted.tier === 'mirror' ? 7 : 9) : 6;
+          merged.push({
+            vendor: trusted?.vendor ?? page.vendor,
+            url: pdfUrl,
+            score,
+          });
+        }
+      } catch {
+        continue;
+      }
     }
   }
 
