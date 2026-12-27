@@ -104,15 +104,17 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 - **Reranker (`onnx-community/gte-multilingual-reranker-base`, `q8` / `int8`)**:
   - Upstream base model: **Alibaba-NLP `gte-multilingual-reranker-base`** (**Apache License 2.0**), quantized to ONNX via `onnx-community`.
   - Used for local cross-encoder reranking in Standard/Pro RAG tiers.
-- **PCB/SCH Neural Weights ([`packages/agent-assets/models/manifest.json`](./packages/agent-assets/models/manifest.json))**:
-  - Pre-bundled SCH/PCB ONNX weights (`Draft`, `Draft-Judge`, `Micro`, `Micro-Judge`, `Macro`, and `Sense`) are temporarily omitted in `v0.3.1-beta.2` (`manifest.json` currently keeps `"models": []`) while new base models are prepared for `v0.3.2-beta.1`. Deterministic layout, legalization, and pure-Rust `ROUTE3D` engines continue to run without weights.
+- **PCB/SCH Neural Weights (`OXME v4.0.0-apache2`, [`packages/agent-assets/models/manifest.json`](./packages/agent-assets/models/manifest.json))**:
+  - **License**: **Apache License 2.0** (`from_scratch_clean_room`, `permissive_only: true`, `0` GPL / LGPL / CERN-OHL-S / CERN-OHL-W / CERN-OHL-1.2 / CC-BY-SA / NC boards).
+  - Includes all 7 From-Scratch ONNX weights (`Sense v3`, `Draft v3.5` [`oxme.draft.v2`, 52-dim], `Draft-Judge v4`, `Macro v2.5`, `Micro v4.2`, `Micro-Judge v4 Balanced`, and `Micro-Judge v4 Copper`) trained exclusively on `3,682` verified permissive open-source hardware repositories (`5,967` boards across KiCad, AD26, and JLC under `MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `CERN-OHL-P-2.0`, `CC-BY-3.0/4.0`, `CC0-1.0`, `ISC`, `Unlicense`).
+  - Full 3,682-repository SPDX attribution ledger is preserved in [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](./packages/agent-assets/models/THIRD_PARTY_NOTICES.md).
 
 ---
 
 ## 5. Open Hardware Datasets, Ecosystem APIs & Vendor References · 开源硬件数据集、生态接口与原厂资料
 
 ### 5.1 `Sense` GNN PCB Topology Templates (`packages/agent-assets/models/pcb-gnn/`)
-- Temporarily omitted from the repository in `v0.3.1-beta.2` alongside the pre-bundled neural weights, pending the updated `v0.3.2-beta.1` base models.
+- Powered by clean-room Apache-2.0 `Sense v3` (`sense_v3_scratch_full17k`, `subcircuit_gnn.onnx`) paired with a rebuilt **100% pure-permissive** 7-family PGIX topology template index (`1,680` templates across `templates.jsonl` + `template_index.bin`, strictly filtered to `MIT`, `Apache-2.0`, `CERN-OHL-P-2.0`, `BSD-2/3-Clause`, `CC-BY-3.0/4.0`, `CC0-1.0`, `Unlicense` — `0` copyleft entries).
 - The pure-Rust Opset-17 ONNX runtime remains intact in [`packages/eda-core/src/gnn.rs`](./packages/eda-core/src/gnn.rs).
 
 ### 5.2 Distilled RAG Knowledge & Seed Subcircuits

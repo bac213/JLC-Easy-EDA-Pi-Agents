@@ -1,15 +1,15 @@
 # JLC(Easy) EDA-Pi Agents 🐾
 
-> **当前版本：`v0.3.1-beta.2`**（[版本契约](./docs/VERSIONING.md) · 源码过渡版：暂撤预置安装包与 SCH/PCB ONNX 权重，全新底座将于 `v0.3.2-beta.1` 上线） · **参赛话题**：#嘉立创EDA AI生态热身赛
+> **当前版本：`v0.3.2-beta.1`**（[版本契约](./docs/VERSIONING.md) · [📋 查看本版更新说明](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.2-beta.1) · 预编译安装包计划随 `v0.3.2-rc.1` 恢复） · **参赛话题**：#嘉立创EDA AI生态热身赛
 >
-> **喵！别再让纯文本大模型拿着记事本手敲坐标画板子了——猫猫给它配了一整个设计院，外加纯安全 Rust 物理铁律。**
+> **喵！别再让纯文本大模型拿着记事本手敲坐标画板子了——猫猫给它配了一整个设计院，外加 41,189 行纯安全 Rust 物理铁律与全套 Apache-2.0 纯宽松清洁底座模型。**
 >
-> 面向 **嘉立创 EDA 专业版（EasyEDA Pro）** 的多智能体 AI 硬件开发平台：把 **7 只分权打工猫 + 确定性布局合法化与可选本地 ONNX 神经推理框架 + 零第三方依赖纯安全 Rust 内核 + 免 `.eext` 的 `lceda-pro CLI` 直驱** 拧成一条流水线——从搜料啃 PDF、画原理图、异形搭积木，一路干到 2~8 层自动叠层 3D 体素布线、铺铜丝印与官方详细 DRC 验真。
+> 面向 **嘉立创 EDA 专业版（EasyEDA Pro）** 的多智能体 AI 硬件开发平台：把 **7 只分权打工猫 + 7 个 `OXME v4.0.0-apache2` 纯宽松 From-Scratch 本地 ONNX 模型 + 零第三方依赖纯安全 Rust 内核 + 免 `.eext` 的 `lceda-pro CLI` 直驱** 拧成一条流水线——从搜料啃 PDF、画原理图、异形搭积木，一路干到 2~8 层自动叠层 3D 体素布线、微创修线、铺铜丝印与官方详细 DRC 验真。
 
-[![Version](https://img.shields.io/badge/Version-0.3.1--beta.2-f59e0b)](./docs/VERSIONING.md)
+[![Version](https://img.shields.io/badge/Version-0.3.2--beta.1-f59e0b)](./docs/VERSIONING.md)
 [![Bun](https://img.shields.io/badge/Runtime-Bun%20%E2%89%A51.4%20%C2%B7%20Zero%20Node%20in%20Release-fbf0df?logo=bun&logoColor=black)](https://bun.sh/)
 [![Desktop](https://img.shields.io/badge/Desktop-Electron%2043%20%C2%B7%20NSIS%20Setup%20%2F%20DEB-47848F?logo=electron&logoColor=white)](./packages/desktop)
-[![Rust](https://img.shields.io/badge/Rust-eda--core%2040.2k%20LOC%20%C2%B7%200%20deps-dea584?logo=rust&logoColor=white)](./packages/eda-core)
+[![Rust](https://img.shields.io/badge/Rust-eda--core%2041.2k%20LOC%20%C2%B7%200%20deps-dea584?logo=rust&logoColor=white)](./packages/eda-core)
 [![EasyEDA Pro](https://img.shields.io/badge/EasyEDA%20Pro-lceda--pro%20CLI-1677FF)](https://pro.lceda.cn/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 
@@ -29,27 +29,26 @@
 | **选型与算账效率** | 每颗料都要现翻几十页 PDF、手写公式，最坏角全靠 LLM 自己推 | **1,480 方案 + 1,477 子电路 + 65 经验卡 + 三档向量雷达**先缩圈；Rust `<0.2ms` MNA + 13 项最坏角直接算（缺容差老实报 `UNKNOWN`） |
 | **LLM 看 PCB 板面** | 啃超长 JSON 或 ASCII 矩阵易看串行，截原图又得来回缩放半天 | `@napi-rs/canvas` 渲染带毫米标尺与洋红缺陷框的 **CAM 语义色块 PNG**，一眼精准拍爪微调 |
 | **PCB 布局与返工** | 靠 LLM 轮流挪坐标或用矩形框（AABB）占位，一改就牵一发动全身 | **Block-First 异形俄罗斯方块**：`Micro`/`Macro` 出候选，子矩形咬合；支持**双面贴片**与**板边外露接口贴齐/合法悬出**；**块内铜皮 4 重安检直承** |
-| **布线与修 DRC** | 靠通用自动布线或让 LLM 逐段试错改 DRC，轮次拉爆、Token 见底 | **40,281 行纯安全 Rust**（`ROUTE3D` 禁盘中孔/八向颈缩出线、`BUS_PLAN`、`TUNE_*`）毫秒出线，同错连续 3 次熔断摇人 |
+| **布线与修 DRC** | 靠通用自动布线或让 LLM 逐段试错改 DRC，轮次拉爆、Token 见底 | **41,189 行纯安全 Rust**（`ROUTE3D` 正交阻抗/平行贴合槽/过孔阵列中槽/八向颈缩出线、`BUS_PLAN`、`TUNE_*`）+ `route.gloss_tracks` / `via.nudge_off_pad` 微创手术 |
 | **上下文与协作** | 大量 API 文档与调试脚本塞满上下文，保存一下 Git 吐千行 UUID 噪声 | **库 5 三层按需召回**（22 个内置工具 + 硬隔离 JS 沙盒）+ **`.eprj3` 语义级 Git**，只看真改了哪颗料 |
 | **上手环境与长会话** | 得配多套运行时或 Python 环境，长会话挂几张 3 MB 大图界面掉帧 | **零 Node + 零 Python Electron 安装包**（内置 Bun + DirectML GPU）；前端首屏 50 条窗口 + 稳定块缓存 + 大图按需拉取 |
 
 ---
 
-## 📦 猫猫坦白局：`v0.3.1-beta.2` 都攒了些啥真本事？
+## 📦 猫猫坦白局：`v0.3.2-beta.1` 都攒了些啥真本事？
 
 > 猫猫守则第一条：**能跑的绝不藏着掖着，还没补齐的边角也绝不硬吹。**
 
-- ✅ **这波 `v0.3.1-beta.2` 新添的硬补丁**：
-  - **原理图块级本地沙盒 & 连通性/审美加固**：新增 [`schBlockSandbox.ts`](./packages/agent-daemon/src/tools/schBlockSandbox.ts)、[`schBlocks.ts`](./packages/agent-assets/extensions/eda-tools/schBlocks.ts) 与 [`schScriptAgent.ts`](./packages/agent-assets/extensions/eda-tools/schScriptAgent.ts)，先在纯内存虚拟桥中迭代校验、渲染带坐标轴与红框的高 DPI 预览图，通过后再 1:1 原子落盘并按需右上扩幅；同步打磨 `edaGeometry.ts`、`edaSchematicWriteService.ts` 与 `edaAuditTidyService.ts`。
-  - **PCB 多层瓶颈分析器 & 逐连接过孔规格**：新增 [`bottleneckAnalyzer.ts`](./packages/agent-daemon/src/pcb/bottleneckAnalyzer.ts) 多层最宽路径瓶颈与遮挡分析，并在 [`eda-core-cli.rs`](./packages/eda-core/src/bin/eda-core-cli.rs) / [`router3d.rs`](./packages/eda-core/src/router3d.rs) 打通 `via_hole_nm` / `via_diameter_nm` 逐连接过孔尺寸透传；同步加固 Block-First、双面贴片人体工学、PCB 审查与 CAM 渲染管线。
-  - **控制台模型能力与回调可靠性**：新增 [`modelsConfig.ts`](./packages/pinion-ui/lib/pi/modelsConfig.ts) 保护内置 Provider / Coding Plan 思考深度元数据，升级 [`ModelPicker.tsx`](./packages/pinion-ui/components/ModelPicker.tsx) 思考等级悬停滑块，并在 [`subsessionCallback.ts`](./packages/pinion-ui/lib/eda/subsessionCallback.ts) 引入实时 `processState` 防止子会话仍在 `working` 时误触发完成回调。
-  - **第三方声明全面扩编**：[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) 补齐上游项目、运行时、依赖包、RAG 模型、原厂应用笔记、学术算法与 AI 协作者致谢。
-- ✅ **`v0.3.1-beta.1` 延续下来的硬补丁**：
-  - **原理图「无墙无限草稿桌」+ 物理短路秒拦截**：`eda_sch_tidy(operations=["reflow_modules"])` 自动按连通子块扩幅居中；`Pin-exit` 门禁防止密集引脚交叉短路，手动撞线 `0ms` 告警，统一 [`schNetClassifier.ts`](./packages/agent-daemon/src/tools/schNetClassifier.ts)。
-  - **PCB 2~8 层自动叠层 + 双面贴片 + 板边接口不“害羞缩头”**：支持 `single_top` / `double_sided` 约束、八向颈缩逃逸术与 [`pitfall-pcb-edge-connector-flush-orientation`](./packages/agent-assets/lessons/pitfall-pcb-edge-connector-flush-orientation.md)。
+- ✅ **这波 `v0.3.2-beta.1` 重磅上新的硬核内容**：
+  - **全新 `OXME v4.0.0-apache2` 纯宽松清洁底座回归（Apache-2.0）**：全部 **7 个 From-Scratch 本地 ONNX 模型**（`Sense v3`、`Draft v3.5` [`oxme.draft.v2`, 52 维输入]、`Draft-Judge v4`、`Macro v2.5`、`Micro v4.2`、`Micro-Judge v4 Balanced / Copper`）与 **`1,680` 条纯宽松 PGIX 模板**（覆盖 `945` 个唯一开源仓库，`0` copyleft 条目）已全部归位；基于 `3,682` 个已核验宽松开源硬件仓库（`5,967` 块板卡：`kicad` 2,898 / `ad26` 678 / `jlc` 106）从零训练，完整 SPDX 归属台账落盘在 [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](./packages/agent-assets/models/THIRD_PARTY_NOTICES.md) 并随 [`bundle-release.mjs`](./scripts/bundle-release.mjs) 一并打包；[`modelRegistry.ts`](./packages/agent-daemon/src/ml/modelRegistry.ts) 与 [`NeuralModelsSettingsSection.tsx`](./packages/pinion-ui/components/NeuralModelsSettingsSection.tsx) 同步升级支持新契约与动态 `node_feats` 维度。
+  - **Rust `ROUTE3D` 走线审美与网格自适应大进化**（`41,189` 行 / `20` 文件）：在 [`router3d.rs`](./packages/eda-core/src/router3d.rs)、[`smooth.rs`](./packages/eda-core/src/router3d/smooth.rs) 与 [`voxel3d.rs`](./packages/eda-core/src/voxel3d.rs) 中加入**正交阻抗抑制长斜劈线**、**平行走线贴合凹槽**、**过孔阵列中槽直线穿越**、**Steiner 分支直连已有过孔中心**，以及 **`100 mm` 板保持 `4 mil` / `58 mm` 板保持 `2 mil` 网格精度**。
+  - **PCB 微创手术三件套 & 合理线宽规范**：新增 [`pcbTrackMicroOps.ts`](./packages/agent-daemon/src/pcb/pcbTrackMicroOps.ts)（`route.gloss_tracks` 碰撞核验 `90°→45°` 倒角/折叠微阶梯/合并共线/剪残桩、`route.ripup_nets` 原子锁安全拆线、`via.nudge_off_pad` 推开压盘过孔并重连走线），配套 [`v19-pcb-router-ortho-and-preview-guard.test.mjs`](./packages/agent-daemon/test/v19-pcb-router-ortho-and-preview-guard.test.mjs)；并在 Prompt 中明确嘉立创按载流分层设线宽（常规信号 `0.15 mm`、逻辑电源 `0.25~0.30 mm`，**严禁把 `GND` 锁死粗线宽**）。
+  - **SCH 原理图细节打磨 & 智能标注**：升级 [`schNeuralAdvisor.ts`](./packages/agent-daemon/src/tools/schNeuralAdvisor.ts)（适配 `Draft v3.5` 52 维）、[`edaSchematicWriteService.ts`](./packages/agent-daemon/src/tools/edaSchematicWriteService.ts)、[`edaGeometry.ts`](./packages/agent-daemon/src/tools/edaGeometry.ts) 与 [`schBlockSandbox.ts`](./packages/agent-daemon/src/tools/schBlockSandbox.ts)；普通局部点对点连线保持清爽无字绿线，关键总线/时钟/复位/接口自动标注 1 处网名（支持 `show_label` 覆写），配套 [`v18-sch-t5-feedback-fixes.test.mjs`](./packages/agent-daemon/test/v18-sch-t5-feedback-fixes.test.mjs)。
+- ✅ **`v0.3.1` 延续下来的硬家当**：
+  - SCH 块级本地沙盒（`schBlockSandbox`）、无墙无限草稿桌与 `reflow_modules` 扩幅重排、`Pin-exit`/0ms 短路门禁；PCB 2~8 层自动叠层与 `single_top`/`double_sided` 双面贴片、外露接口贴齐/合法悬出、多层瓶颈分析器（`bottleneckAnalyzer`）与 `via_hole_nm`/`via_diameter_nm` 逐连接透传；控制台 `ModelPicker`/`modelsConfig` 保护与 `subsessionCallback` 防误报。
 - 🚧 **猫猫老实交底的现状边界**：
-  - **暂撤安装包与预置 SCH/PCB ONNX 权重**：`v0.3.1-beta.2` 仅推送源码与 Tag，仓库暂不含预编译桌面安装包与 `packages/agent-assets/models/` 下的 7 个 ONNX 权重及 `pcb-gnn/` 模板（[`manifest.json`](./packages/agent-assets/models/manifest.json) 暂置空数组），**全新底座模型将在 `v0.3.2-beta.1` 回归**。无权重期间，所有确定性排布合法化器、原理图沙盒与纯 Rust `ROUTE3D` 仍照常工作并平滑降级。
-  - **源码开发期仍需准备 Bun `>= 1.4` 与 Node 22**：桌面打包目标聚焦 Win / Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠内置 DirectML / CPU 跑离线 RAG 模型）。
+  - **预编译安装包计划随 `v0.3.2-rc.1` 恢复**：当前 `v0.3.2-beta.1` 先发源代码、全新 `OXME v4.0.0-apache2` 权重与发布说明（暂不挂 `.exe` 附件）；桌面安装包计划在 `v0.3.2-rc.1` 构建挂出。
+  - **源码开发期仍需准备 Bun `>= 1.4` 与 Node 22**：桌面打包目标聚焦 Win / Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠内置 DirectML / CPU 跑全部本地 ONNX 模型）。
   - **绝不越界装大师**：Rust MNA 明确是**线性小信号/瞬态**（不管压摆率削顶与磁芯饱和），沙盒色块图**绝不冒充嘉立创官方 DRC**，最终签收一律实跑官方 `detailed_drc` 和 `0` 飞线！
 
 ---
@@ -87,16 +86,16 @@
 2. **Stage 2 · 宏观俄罗斯方块 + 外露接口先钉边 + 铜皮安检**：先按 `pitfall-pcb-edge-connector-flush-orientation` 把 USB-C/耳机座/TF 卡槽/板载天线精准钉在板边（允许外壳贴齐或合法悬出），再用 [`Macro`](./packages/agent-assets/models/manifest.json)（`BoardFlow-HG` + Lock Inpainting）做精确子矩形咬合；落盘前 [`filterSafeInheritedCopper`](./packages/agent-daemon/src/pcb/moduleBlock.ts) 逐网核验板框/孔距、跨块铜距并**硬禁盘中孔**——合格块内铜皮原子保留，擦碰即整网重布。
 3. **Stage 3 · `PcbPatch` 窄门 + 2.5D 增量跨块拉线**：人工锁件（`PrimitiveLock` / `locked_refs`）一根猫毛都不准碰；事务落盘并回读校验后，[`planIncrementalNetConnections`](./packages/agent-daemon/src/pcb/blockFirstService.ts) 用 2.5D 并查集跳过已连通块内网络，只补跨块 MST 桥接走廊，再跑铺铜、丝印和官方详查 DRC。
 
-### 🦀 2. 7 个本地 ONNX 神经模型 × 40,281 行纯安全 Rust
+### 🦀 2. 7 个 Apache-2.0 本地 ONNX 模型（`OXME v4.0.0-apache2`）× 41,189 行纯安全 Rust
 **AI 负责出点子与挑刺，纯 Rust 死死捏住最终物理否决权。**
 
-- **6 大模型家族 · 7 个本地 ONNX 槽位**（`v0.3.1-beta.2` 源码暂不随仓附带权重，待 `v0.3.2-beta.1` 新底座上线；运行时内置免 Python `onnxruntime-node`：Windows DirectML GPU → CPU 自动级联，可选 Python 解锁 CUDA，缺失权重自动平滑降级到确定性规则引擎）：
-  - **`Sense`**（`subcircuit_gnn.onnx` + `1,680` 条实板模板，**纯 Rust 零依赖推理**）：电路角色识别与退耦归属提示；
-  - **`Draft` / `Draft-Judge`**：原理图排布先验 + 实时抓导线穿件、电源倒立、撞字；
-  - **`Macro`**（`BoardFlow-HG`）：异构图全板引导 + 顺着人工锁件补全其余位置；
-  - **`Micro` / `Micro-Judge` 双模型**：流匹配局部排布 + 均衡/铜皮双维度打分，专抓 8 类硬件丑操作（焊盘翻面、自堵地、退耦顺序倒置、电容推远、T 型残桩、挡时钟等）。
-- **纯安全 Rust 计算内核 [`packages/eda-core/`](./packages/eda-core)**（`40,281` 行 Rust，`#![forbid(unsafe_code)]`，**零第三方 crate 依赖**）：
-  - **`ROUTE3D`**：2-mil 3D 体素 `2~8` 层自动叠层布线，**硬禁盘中孔**，消除 `< 90°` 锐角折返和锐角 Y 叉，并支持**粗电源线八向颈缩逃出细间距焊盘**；
+- **6 大模型家族 · 7 个纯宽松 Apache-2.0 From-Scratch ONNX 模型**（训练自 `3,682` 个已核验宽松开源硬件仓库 / `5,967` 块板卡，`0` copyleft，完整归属台账见 [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](./packages/agent-assets/models/THIRD_PARTY_NOTICES.md)；内置免 Python `onnxruntime-node`：Windows DirectML GPU → CPU 自动级联，可选 Python 解锁 CUDA）：
+  - **`Sense v3`**（`subcircuit_gnn.onnx` + `1,680` 条纯宽松 PGIX 模板，**纯 Rust 零依赖推理**）：电路角色识别与退耦归属提示；
+  - **`Draft v3.5` / `Draft-Judge v4`**（`oxme.draft.v2` 52 维输入）：原理图排布先验 + 实时抓导线穿件、电源倒立、撞字；
+  - **`Macro v2.5`**（`BoardFlow-HG`）：异构图全板引导 + 顺着人工锁件补全其余位置；
+  - **`Micro v4.2` / `Micro-Judge v4` 双模型**：流匹配局部排布 + 均衡/铜皮双维度打分，专抓 8 类硬件丑操作（焊盘翻面、自堵地、退耦顺序倒置、电容推远、T 型残桩、挡时钟等）。
+- **纯安全 Rust 计算内核 [`packages/eda-core/`](./packages/eda-core)**（`41,189` 行 Rust，`#![forbid(unsafe_code)]`，**零第三方 crate 依赖**）：
+  - **`ROUTE3D`**：`2~8` 层自动叠层体素布线（`100 mm` 板 `4 mil` / `58 mm` 板 `2 mil` 网格），**硬禁盘中孔**，带正交阻抗、平行贴合槽、过孔阵列中槽直穿、Steiner 直连过孔中心、消除 `< 90°` 锐角折返与锐角 Y 叉，并支持**粗电源线八向颈缩逃出细间距焊盘**；
   - **`BUS_PLAN` / `TUNE_*`**：并行总线分层与交叉下界诊断 + 蛇形等长（内置嘉立创 `jlc_2l` / `jlc_4l_7628` / `jlc_4l_3313` / `jlc_6l_3313` 叠层延迟模型）；
   - **亚毫秒（`<0.2ms`）线性 MNA SPICE + Tier-1 13 项最坏角计算**：支持 DC / Tian 环路增益 / TR-BDF2 瞬态 / PDN `Z11` / 2-Port S 参数，**缺上下界容差绝不伪造 `PASS`**。
 
@@ -117,12 +116,12 @@
 flowchart TD
     User["🧑‍🔧 你（甲方拍板大王）"] <--> Desktop["🖥️ Electron 43 桌面壳 & 控制台 (:49630)<br/>Next.js 16 + Bun · 数据隔离 · 丝滑长会话 & 语义 Git"]
     Desktop <--> Pi["🐾 7 只打工猫 (Pi Coding Agent)<br/>SCH 4 只画原理图 + PCB 3 只搭积木"]
-    Pi <--> Assets["🎒 猫猫百宝箱 (agent-assets)<br/>7 份工牌 · 65 份踩坑小本本 · 模型清单(v0.3.2待上) · 蒸馏双包"]
+    Pi <--> Assets["🎒 猫猫百宝箱 (agent-assets)<br/>7 份工牌 · 65 份踩坑小本本 · 7 个 Apache-2.0 ONNX · 蒸馏双包"]
     Assets <--> Daemon["⚙️ 幕后苦力 Daemon (:49620)<br/>Bun 1.4+ (bun:sqlite) · 调度 · 沙盒 · RAG · 语义 Git"]
 
     subgraph Engines["苦力的四大法宝"]
         direction LR
-        Rust["🦀 铁包公 Rust (eda-core)<br/>40.2k 行零依赖 · 3D 布线 · MNA · Sense"]
+        Rust["🦀 铁包公 Rust (eda-core)<br/>41.2k 行零依赖 · 3D 布线 · MNA · Sense v3"]
         ORT["🧠 内置 ORT 炼丹房 (onnxruntime-node)<br/>免 Python · DirectML GPU 加速 · 可选 Python CUDA"]
         CLI["🔌 lceda-pro CLI 免扩展直连<br/>不装 .eext 照样拧 EDA"]
         Mem["📚 外挂记忆 & 离线模型<br/>物料雷达 · INT8 RAG 模型 · 库 5 沙盒"]
@@ -143,9 +142,9 @@ flowchart TD
 eda-pi-agent-monorepo/
 ├── packages/
 │   ├── protocol/          # 📜 交通法规：跨进程暗号 & plan/circuit/PCB 的 Zod 死契约（含 assembly_sides）
-│   ├── eda-core/          # 🦀 铁面黑猫 Rust（40,281 行零依赖）：3D 颈缩布线、等长、碰撞、MNA 和 Sense 识图
-│   ├── agent-daemon/      # ⚙️ 幕后大管家 (:49620)：SCH/PCB 引擎、铜皮直承、bun:sqlite 兼容、库 5 沙盒、语义 Git
-│   ├── agent-assets/      # 🎒 猫猫军火库：7 只猫的工牌提示词、65 份血泪避坑卡、模型清单（权重待 v0.3.2-beta.1）、蒸馏双包
+│   ├── eda-core/          # 🦀 铁面黑猫 Rust（41,189 行零依赖）：正交 3D 颈缩布线、等长、碰撞、MNA 和 Sense v3 识图
+│   ├── agent-daemon/      # ⚙️ 幕后大管家 (:49620)：SCH/PCB 引擎、微创修线、铜皮直承、bun:sqlite 兼容、库 5 沙盒、语义 Git
+│   ├── agent-assets/      # 🎒 猫猫军火库：7 只猫工牌提示词、65 份避坑卡、7 个 Apache-2.0 ONNX + 3,682 仓归属台账、蒸馏双包
 │   ├── pinion-ui/         # 🖥️ 老板监视器 (:49630)：基于 Pinion (MIT) 魔改，带稳定块渲染/大图按需加载/语义 Git
 │   └── desktop/           # 🪟 Electron 43 桌面壳：托管双服务 + 系统托盘 + Win NSIS / Linux DEB·AppImage 安装包打包
 ├── scripts/               # 🚀 后勤搬砖队：全仓版本检查、离线裁剪 (prune-runtime)、RAG 拉取、桌面打包 (pack-release)
@@ -168,8 +167,8 @@ eda-pi-agent-monorepo/
   - **可选 · Rust 工具链**（不改 `packages/eda-core` 源码的话可以不装）
   - **可选 · Python + `onnxruntime-gpu`**（默认内置 `onnxruntime-node` 已自带 DirectML GPU / CPU 推理，免装 Python；只有执意要用 NVIDIA CUDA 时才需要它）
 
-### 方式 A：预编译桌面安装包（暂撤，待 `v0.3.2-beta.1` 恢复）
-> `v0.3.1-beta.2` 暂不提供 GitHub Releases 预编译 `.exe` 安装包与预置 SCH/PCB ONNX 权重，全新底座模型就绪后将在 **`v0.3.2-beta.1`** 恢复提供。现阶段请先使用下方方式 B 或方式 C 从源码启动（无权重时确定性布局合法化、SCH 本地沙盒与纯 Rust `ROUTE3D` 均正常运行）。
+### 方式 A：预编译桌面安装包（计划随 `v0.3.2-rc.1` 恢复）
+> `v0.3.2-beta.1` 先行发布全新 `OXME v4.0.0-apache2` 纯宽松底座权重与源码更新说明（见 [Release 页面](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.2-beta.1)）；**Windows 预编译 `.exe` 安装包计划随 `v0.3.2-rc.1` 提供**。现在想马上试跑，请用下方方式 B（本地打包）或方式 C（源码拉起）。
 
 ### 方式 B：从源码自己打桌面安装包（或纯浏览器运行目录）
 ```bash
@@ -266,13 +265,14 @@ bun run release
 - [x] **SCH 4 只猫闭环**：需求拆解 / PDF 精读选型 / `Draft` + 无墙草稿桌 + 0.1" 网格画图 / 终审交接 `pcb-brief.yaml`
 - [x] **双知识库 & 三档雷达**：`parts-memory.db` + 3 表向量库 + 蒸馏双包（1,480 方案 / 1,477 子模块）+ 65 份避坑卡
 - [x] **PCB Block-First 3 只猫闭环**：板框叠层与贴片面别协商 → 局部异形炼块（`Micro` + `Micro-Judge` + 色块预布线）→ 外露接口钉边 + `Macro` 搭积木 → `PcbPatch` 原子落盘
-- [x] **铁包公 Rust & 库 5 沙盒**：40,281 行纯安全 Rust（3D 颈缩布线 / 等长 / MNA SPICE / `Sense` GNN）+ 22 个内置工具 + 全量开放 EasyEDA CLI
+- [x] **铁包公 Rust & 库 5 沙盒**：41,189 行纯安全 Rust（正交 3D 颈缩布线 / 等长 / MNA SPICE / `Sense v3` GNN）+ `pcbTrackMicroOps` 微创手术三件套 + 22+ 内置工具 + 全量开放 EasyEDA CLI
 - [x] **`0.2.0-beta.2` 目标 · 块内铜皮直承 & 2.5D 增量布线**：Stage 1 预览铜皮经 4 重安全门禁直承入 Stage 3，Stage 3 并查集跳过块内只拉跨块走廊（[`v12`](./packages/agent-daemon/test/v12-block-copper-inheritance.test.mjs)）
 - [x] **`0.2.0-beta.2` 目标 · 控制台长会话丝滑改造**：首屏 50 条窗口、Markdown 稳定块 `React.memo` 缓存、大图按需二进制加载、增量事务持久化
 - [x] **`0.3.0-beta.1` · Bun 单运行时统一 & 免 Python ORT & Electron 桌面安装包链**：`bun:sqlite` 兼容层 + 内置 `onnxruntime-node`（DirectML GPU 加速）+ 离线依赖瘦身 + 预置 INT8 RAG 模型 + Win NSIS / Linux DEB 桌面安装包（发版零 Node / 零 Python 依赖）
 - [x] **`0.3.1-beta.1` · SCH 防翻车加固 + PCB 多层/双面/外露接口 & 颈缩出线**：统一网络分类 + `Pin-exit`/0ms 短路门禁 + `reflow_modules` 自动扩幅 + 2~8 层自动叠层与 `single_top`/`double_sided` 双面贴片 + 外露接口贴齐/悬出 + Rust 八向颈缩逃逸 + 设置页订阅用量修复
 - [x] **`0.3.1-beta.2` · SCH 块级沙盒 + PCB 瓶颈分析 & 逐连接过孔 + 模型元数据修复**：`schBlockSandbox` 本地沙盒原子落盘、`bottleneckAnalyzer` 最宽路径诊断、`via_hole_nm`/`via_diameter_nm` 透传、`ModelPicker`/`modelsConfig` 修复、`subsessionCallback` 防误报、完整 `THIRD_PARTY_NOTICES.md`；暂撤安装包与预置权重
-- [ ] **`0.3.2-beta.1` · 全新底座模型回归 & 桌面安装包恢复**：随新训练底座上线并恢复预置权重与安装包分发
+- [x] **`0.3.2-beta.1` · `OXME v4.0.0-apache2` 全新纯宽松底座 + 正交走线大进化 + 微创修线工具**：全部 7 个 Apache-2.0 From-Scratch ONNX 模型 + `1,680` 条纯宽松 PGIX 模板 + `3,682` 仓 SPDX 归属台账；Rust `ROUTE3D` 正交阻抗/贴合槽/过孔阵列中槽/Steiner 直连过孔中心；`pcbTrackMicroOps` 微创手术三件套；SCH 智能直连标注与 `Draft v3.5`（52 维）适配
+- [ ] **`0.3.2-rc.1` · 桌面安装包恢复发布**：基于 `v0.3.2-beta.1` 新底座打包上架 Windows 安装包与校验文件
 
 ---
 
