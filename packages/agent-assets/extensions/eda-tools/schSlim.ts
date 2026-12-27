@@ -424,6 +424,11 @@ export function slimSchematicSummaryResult(
     }
   }
 
+  const rectsRaw = asArr(result.rects);
+  if (rectsRaw.length > 0) {
+    out.rects = rectsRaw;
+  }
+
   if (textsRaw.length > 0) {
     if (!canDropTexts) {
       out.texts = textsRaw;
@@ -767,8 +772,11 @@ function formatCompactDrcGroup(group: unknown, includeIds: boolean, maxPerPage: 
     const pg = String(io.page ?? "");
     const label = String(io.name ?? io.message ?? io.detail ?? "?");
     const idTag = includeIds && io.primitiveId ? `#${io.primitiveId}` : "";
+    const coordTag =
+      typeof io.x === "number" && typeof io.y === "number" ? `@(${io.x},${io.y})` : "";
+    const staleTag = io.stale_net_suspected === true ? "[stale_net?]" : "";
     if (!byPage.has(pg)) byPage.set(pg, []);
-    byPage.get(pg)!.push(`${label}${idTag}`);
+    byPage.get(pg)!.push(`${label}${idTag}${coordTag}${staleTag}`);
   }
 
   let truncated = false;
@@ -900,6 +908,9 @@ export function slimDrcCheckResult(
   }
   if (warnings.length > 0) {
     out.warnings = warnings.map((w) => formatCompactDrcGroup(w, false, warnCap).text);
+  }
+  if (typeof result.stale_net_notice === "string" && result.stale_net_notice) {
+    out.stale_net_notice = result.stale_net_notice;
   }
   if (receipt) out._offloaded = receipt;
   return out;
@@ -1202,6 +1213,10 @@ export function slimSchPlaceResult(
       ok: result.ok ?? true,
       preview_only: true,
       page: result.page,
+      ...(typeof result.title_block_ready === "boolean" ? { title_block_ready: result.title_block_ready } : {}),
+      ...(typeof result.page_state_warning === "string" && result.page_state_warning
+        ? { page_state_warning: result.page_state_warning }
+        : {}),
       ...(result.canvas !== undefined ? { canvas: result.canvas } : {}),
       ...(result.suggested_start !== undefined ? { suggested_start: result.suggested_start } : {}),
       ...(result.canvas_occupancy !== undefined ? { canvas_occupancy: result.canvas_occupancy } : {}),

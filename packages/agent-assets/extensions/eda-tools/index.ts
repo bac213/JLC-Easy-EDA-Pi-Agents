@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerCotGuard, resolvePiHomeDir } from "./cotGuard";
 import { registerSchScript } from "./schScriptAgent";
 import { Type } from "typebox";
 import {
@@ -436,8 +437,36 @@ function resolveLiveSessionId(ctx?: { sessionManager?: unknown }): string | unde
 
 export default function edaToolsExtension(pi: ExtensionAPI) {
   const script = AGENT_ROLE === "script"
-    ? registerSchScript(pi, postJson, BOUND_TARGET_PAGE, BOUND_TARGET_PAGE_UUID, process.env.EDA_TASK_ID?.trim() ?? "")
+    ? registerSchScript(
+        pi,
+        postJson,
+        BOUND_TARGET_PAGE,
+        BOUND_TARGET_PAGE_UUID,
+        process.env.EDA_TASK_ID?.trim() ?? "",
+        { managedByCotGuard: true },
+      )
     : undefined;
+
+  // Register custom CoT tail-anchor engine, 32k token circuit breaker, aborted tail-fragment
+  // folding, and Prefill lazy probe before tool_result offloading & image pruning so it observes
+  // full raw tool telemetry and chains cleanly after `scriptPayload` on `before_provider_request`.
+  const rawSchThinkTimeout = process.env.EDA_SCH_THINK_TIMEOUT_MS?.trim();
+  const parsedSchThinkTimeout = rawSchThinkTimeout ? Number(rawSchThinkTimeout) : undefined;
+  registerCotGuard(pi, {
+    role: AGENT_ROLE,
+    taskId: process.env.EDA_TASK_ID?.trim() || BOUND_MODULE_ID || BOUND_TARGET_PAGE || undefined,
+    moduleId: BOUND_MODULE_ID || undefined,
+    pageName: BOUND_TARGET_PAGE || undefined,
+    piHomeDir: resolvePiHomeDir() ?? undefined,
+    hardTimeoutOverrideMs:
+      AGENT_ROLE === "script" &&
+      parsedSchThinkTimeout !== undefined &&
+      Number.isFinite(parsedSchThinkTimeout) &&
+      parsedSchThinkTimeout > 0
+        ? parsedSchThinkTimeout
+        : undefined,
+    getScriptTelemetry: () => script?.getActiveTelemetry(),
+  });
   const schematicWrite = (page: string | undefined, cwd: string, signal?: AbortSignal, changesDrawing = true) =>
     (url: string, data: Record<string, unknown>, timeout: number) =>
       script && changesDrawing
@@ -928,6 +957,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           description: "可选：重点核对的原理图页名或 UUID（script 子会话省略时默认自动聚焦当前绑定图页）",
         }),
       ),
+      refresh: Type.Optional(
+        Type.Boolean({
+          description: "是否在执行 DRC 前先清空服务端网表缓存并按最新实时网表校验疑似过期 $1Nxx 自动网名，默认 false",
+        }),
+      ),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const bound = resolveBoundPage(params.target_page, false, ctx.cwd);
@@ -936,6 +970,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         "/api/eda/inspect/drc",
         {
           strict: params.strict === true,
+          ...(params.refresh === true ? { refresh: true } : {}),
           ...(effectiveTargetPage ? { target_page: effectiveTargetPage } : {}),
         },
         90000,
@@ -1092,7 +1127,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general"
         ? "；查立创料/封装/eda_device_uuid 请直接用 search_parts(query 或 lcsc_ids)"
         : "") +
-      "。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、sch_PrimitiveComponent.get(primitiveId)、sch_PrimitiveComponent.getAllPrimitiveId('part'|'netflag'|'netport')、sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort / sch_PrimitiveNetLabel / getAllByPrimitiveId。",
+      "。常用合法底层 API：dmt_Project.getCurrentProjectInfo、dmt_SelectControl.getCurrentDocumentInfo、dmt_Schematic.getAllSchematicPagesInfo、sch_PrimitiveComponent.get(primitiveId)、sch_PrimitiveComponent.getAllPrimitiveId('part'|'netflag'|'netport')、sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_PrimitiveRectangle.getAll。注意：不存在 sch_Net / sch_SchematicPage / sch_PrimitiveNetFlag / sch_PrimitiveNetPort / sch_PrimitiveNetLabel / getAllByPrimitiveId。",
     parameters: Type.Object({
       method: Type.String({
         description: "合法 EDA API 方法路径（不含前缀 eda.），例如 sch_Drc.check 或 lib_Device.getByLcscIds",
@@ -1468,6 +1503,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         split_subclusters: Type.Optional(
           Type.Boolean({ description: "单模块页执行 reflow_modules 时是否按物理连通子块独立切分排齐（默认 true）" }),
         ),
+        group_by: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("physical"),
+              Type.Literal("frame"),
+              Type.Literal("net"),
+              Type.Literal("proximity"),
+            ],
+            {
+              description:
+                "可选：模块岛聚类方式，默认 'physical'（按物理导线连通）；'frame' 把同一虚线外框矩形内的器件强绑为一个整体一起平移；'proximity' 把邻近（<=160）且共享同一非地电源轨的退耦电容/测试焊盘并入主 IC 群组；'net' 按共享非地电源轨合并邻近电源子块",
+            },
+          ),
+        ),
         cluster_order: Type.Optional(
           Type.Array(Type.String(), {
             description: "可选：指定重排时的模块岛排列顺序（按 eda_sch_audit 返回的 cluster.id，从左上到右下）",
@@ -1560,7 +1609,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               show_label: Type.Optional(
                 Type.Boolean({
                   description:
-                    "可选：是否在该直连线的最长水平段显示网络名称（默认自动：普通局部短线/中间节点不印字保持清爽，I2C/SPI/UART/CLK/RST/USB/CC1 等关键总线自动标 1 处水平网络名称）",
+                    "可选：是否在该直连线的最长水平段显示网络名称（默认 false，所有导线均保持纯绿线不印网名；网名由 NetPort/NetFlag 表达，一般不要传 true）",
                 }),
               ),
             }),
@@ -1570,7 +1619,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         force: Type.Optional(Type.Boolean({ description: "可选（commit 专用）：默认 false，仅确认豁免非致命告警时传 true" })),
         block_title: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块简洁中文标题，落盘时自动绘于蓝色虚线框左上角，如 '电源输入与滤波'、'时基产生'、'复位与校时按键消抖'" })),
         block_description: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块一行简明中文功能说明，落盘时自动绘于标题下方，如 'Type-C 5V 输入 | TVS 保护 | 磁珠滤波 | CC1/CC2 独立 5.1k 下拉'" })),
-        direct_nets: Type.Optional(Type.Array(Type.String(), { description: "预览时传入同块内部必须物理直连的短线网名（跨逻辑块信号一律用 NetPort 端口互联，勿塞进 direct_nets）" })),
+        direct_nets: Type.Optional(Type.Array(Type.String(), { description: "预览时传入同块内部必须物理直连的短线网名（仅限紧邻同块短线！虽底层保留显式豁免，但严禁把跨模块信号塞进 direct_nets 拉飞线——MCU 与传感器/显示/按键/接口等模块之间一律用 NetPort 解耦）" })),
         target_page: Type.Optional(
           Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
         ),
@@ -1651,6 +1700,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               Type.String({ description: "可选：模块框顶部一行简明中文功能描述，如 '内部HSI 24MHz | 单线SDI调试 | 10k+100nF复位'" }),
             ),
             color: Type.Optional(Type.String({ description: "边框颜色，默认 '#2563EB'" })),
+            replace: Type.Optional(
+              Type.Boolean({
+                description: "为 true 时先自动删除与目标区域重叠或同标题的旧矩形外框及其配对标题/说明文本，再绘制新框（默认 false）",
+              }),
+            ),
           }),
         ),
         notes: Type.Optional(
@@ -1710,9 +1764,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         });
         if (cleanResult.block && cleanResult.preview_only) {
           // Full geometry remains in details and the historical YAML, not in the next model request.
-          const { ok, page, canvas, symbols_total, preview_only } = slim;
+          const { ok, page, canvas, symbols_total, preview_only, title_block_ready, page_state_warning } = slim;
           return {
-            content: [{ type: "text" as const, text: compactJson({ ok, page, canvas, symbols_total, preview_only, block: cleanResult.block }) }],
+            content: [
+              {
+                type: "text" as const,
+                text: compactJson({
+                  ok,
+                  page,
+                  canvas,
+                  symbols_total,
+                  preview_only,
+                  ...(title_block_ready !== undefined ? { title_block_ready } : {}),
+                  ...(page_state_warning !== undefined ? { page_state_warning } : {}),
+                  block: cleanResult.block,
+                }),
+              },
+            ],
             details: cleanResult,
           };
         }
@@ -1745,12 +1813,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               net: Type.Optional(
                 Type.String({
                   description:
-                    "可选普通信号导线网名。默认仅在关键总线（I2C/SPI/UART/CLK/RST/USB/CC1 等）最长水平段显示 1 处网络名称，普通局部点对点/中间节点直连自动留白纯绿线；跨块信号用 ports，电源/地用 flags",
+                    "可选普通信号导线网名（仅用于内部连通/防短路校核）。所有导线默认不显示网络名称，保持纯绿线；跨模块信号一律用 ports，电源/地用 flags",
                 }),
               ),
               show_label: Type.Optional(
                 Type.Boolean({
-                  description: "可选：显式控制是否在导线上显示网络名称（true 强制在最长水平段标 1 处，false 强制纯绿线不标）",
+                  description: "可选：显式控制是否在导线上显示网络名称（默认 false 纯绿线不标，一般不要传 true；仅确需特例印字时传 true 在最长水平段标 1 处）",
                 }),
               ),
               style: Type.Optional(
@@ -1769,12 +1837,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               net: Type.Optional(
                 Type.String({
                   description:
-                    "可选普通信号网名（如 'I2C_SCL'、'CLK_1HZ'、'CC1'）；默认仅关键总线在最长水平段显示 1 处网络名称，普通局部直连自动留白纯绿线",
+                    "可选普通信号网名（如 'I2C_SCL'、'CLK_1HZ'、'CC1'，仅用于内部连通/防短路校核）；所有导线默认不显示网络名称，保持纯绿线",
                 }),
               ),
               show_label: Type.Optional(
                 Type.Boolean({
-                  description: "可选：显式控制是否在导线上显示网络名称（true 强制标 1 处，false 强制纯绿线不标）",
+                  description: "可选：显式控制是否在导线上显示网络名称（默认 false 纯绿线不标，一般不要传 true；仅确需特例印字时传 true 在最长水平段标 1 处）",
                 }),
               ),
               pins: Type.Array(Type.String(), {
@@ -2838,7 +2906,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             verified_only: params.verified_only,
             limit: params.limit ?? 8,
           },
-          30000,
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
@@ -2986,12 +3054,18 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       label: "多源联网调研与网页抓取",
       description:
         AGENT_ROLE === "orchestrator"
-          ? "辅助联网调研工具（仅在 query_parts_catalog / search_parts 无法覆盖的架构拓扑、协议规范或应用笔记对比时补充使用；核查主流芯片方向与常见型号请优先用本地 query_parts_catalog，冷门料再补 search_parts）。可设 fetch_top=1~2 或传 fetch_urls 抓正文。⚠️ 严禁用本工具抓取 PDF/数据手册链接（.pdf、datasheet 站点、application/octet-stream）：二进制会被当文本解码成乱码，且每页正文硬截断 3500 字符、无页码；数据手册一律交由 selection 子会话用 fetch_datasheet + mcp__pdf_reader__ 逐页精读。fetch_urls 仅用于 HTML 页面。"
-          : "一站式联网方案调研与网页正文提取（自动优先级路由：DeepSeek Search/Fetch API → Tavily/SearXNG → 免 Key 开源多源 Bing 优先/Sogou/DuckDuckGo/Baidu/CSDN）。适合查芯片方案对比、应用笔记与避坑经验；可设 fetch_top=1~2 或传 fetch_urls 顺带抓取干净正文。⚠️ 严禁用本工具抓取 PDF/数据手册链接（.pdf、datasheet 站点、application/octet-stream）：二进制会被当文本解码成乱码（满屏控制字符转义），且每页正文硬截断 3500 字符、无页码，无法满足逐页核验与 design.md 注明出处页码的要求；数据手册请一律改用 fetch_datasheet(pdf_url=...) 下载后配合 mcp__pdf_reader__ 按页精读。fetch_urls 仅用于 HTML 页面（应用笔记、论坛帖、选型对比）。",
+          ? "辅助联网调研工具（意图路由：Gemini Search Grounding / Serper / 博查 / 智谱 / Tavily / DeepSeek / SearXNG → 免 Key 开源多源 Bing/Sogou/DuckDuckGo/Baidu/CSDN，支持 Jina Reader 正文补抓与硬件结果重排；仅在 query_parts_catalog / search_parts 无法覆盖的架构拓扑、第三方模块引脚尺寸、协议规范或应用笔记对比时补充使用）。可传 mode='module'|'datasheet'，可设 fetch_top=1~2 或传 fetch_urls 抓正文（淘宝/京东等登录墙站点会被自动拦截，请直接参考搜索引擎返回的富摘要或查立创开源/微雪Wiki/GitHub）。⚠️ 严禁用本工具抓取 PDF/数据手册链接（.pdf、datasheet 站点、application/octet-stream）：数据手册一律交由 selection 子会话用 fetch_datasheet + mcp__pdf_reader__ 逐页精读。fetch_urls 仅用于 HTML/文本页面。"
+          : "一站式联网方案调研与网页正文提取（中英文意图智能路由：中文/模块查询优先 Gemini Grounding → 博查 → 智谱 → Serper → DeepSeek → Tavily → SearXNG → 免 Key Bing/Sogou/DuckDuckGo/Baidu/CSDN；英文/芯片手册查询优先 Gemini Grounding → Serper → Tavily → 博查 → 智谱 → DeepSeek → SearXNG → Bing/DuckDuckGo/Sogou/Baidu/CSDN，并内置硬件权威源重排、内容农场降权与 Jina Reader 渲染补抓）。适合查芯片方案对比、第三方模块引脚/尺寸、应用笔记与避坑经验；可传 mode='module'|'datasheet'，可设 fetch_top=1~2 或传 fetch_urls 抓取干净正文（淘宝/天猫/1688/京东等需登录站点会被直接拦截，请利用服务端富摘要或改查 oshwhub.com / waveshare / DFRobot Wiki / GitHub）。⚠️ 严禁用本工具抓取 PDF/数据手册链接（.pdf、datasheet 站点、application/octet-stream）：数据手册请一律改用 fetch_datasheet(pdf_url=...) 下载后配合 mcp__pdf_reader__ 按页精读。fetch_urls 仅用于 HTML/文本页面。",
       parameters: Type.Object({
         query: Type.Optional(
           Type.String({
-            description: "搜索词（支持中英文与 site: 语法），例如 'SN74CBT3253 vs SN74CB3Q3253 QSD'",
+            description: "搜索词（支持中英文与 site: 语法），例如 'SN74CBT3253 vs SN74CB3Q3253 QSD' 或 '微雪 0.96寸 OLED 模块 引脚 尺寸'",
+          }),
+        ),
+        mode: Type.Optional(
+          Type.Union([Type.Literal("auto"), Type.Literal("module"), Type.Literal("datasheet")], {
+            description:
+              "可选意图路由模式：'auto'（默认自动识别中英文与模块/芯片意图）、'module'（第三方模块引脚/尺寸/淘宝资料，优先中文富摘要源）、'datasheet'（英文芯片/数据手册发现，优先英文原厂权威源）",
           }),
         ),
         limit: Type.Optional(
@@ -3023,7 +3097,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ),
         engines: Type.Optional(
           Type.Array(Type.String(), {
-            description: "可选指定搜索源，如 ['bing']、['sogou']、['duckduckgo']、['csdn']、['deepseek']；留空则自动按优先级路由",
+            description:
+              "可选指定搜索源，如 ['gemini_grounding']、['serper']、['bocha']、['zhipu']、['tavily']、['deepseek']、['searxng']、['bing']、['sogou']、['duckduckgo']、['baidu']、['csdn']；留空则自动按意图与优先级路由",
           }),
         ),
       }),
@@ -3032,6 +3107,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           "/api/web/search",
           {
             query: params.query,
+            mode: params.mode,
             limit: params.limit ?? 5,
             fetch_top: params.fetch_top ?? 0,
             fetch_urls: params.fetch_urls,
@@ -3039,7 +3115,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             engines: params.engines,
             cwd: ctx.cwd,
           },
-          30000,
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
@@ -3268,7 +3344,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             provider: params.provider,
             model: params.model,
           },
-          30000,
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
@@ -3917,7 +3993,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             session: params.session,
             include_pcb: params.include_pcb ?? true,
           },
-          30000,
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
@@ -4988,7 +5064,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             reconcileOptions: params.reconcileOptions,
             partitionOptions: params.partitionOptions,
           },
-          30000,
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);
@@ -5453,7 +5529,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ...(Array.isArray(params.nets) ? { nets: params.nets } : {}),
             ...(params.options ? { options: params.options } : {}),
           },
-          30000,
+          45000,
           signal,
         )) as { ok?: boolean };
         return asTextResult(result, result?.ok === false);

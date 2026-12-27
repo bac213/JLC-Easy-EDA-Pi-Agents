@@ -34,7 +34,7 @@ net_patterns: []
 
 ## 2. 一模块一专属图页（原理图 Worktree 隔离）
 - **坐标系与图幅**：嘉立创 EDA 坐标系为 **`+X 向右、+Y 向上`**。系统新建或复用空白原理图页时**默认自动设为 A3（`1655×1170`）并关闭右下角明细表**，整页全幅均可舒展布图；脚本/审计也可随时调用 `eda_sch_edit(action="update_page", page_properties={ page_size: "A3"|"A2", show_title_block: false })` 调整图页尺寸、边框与明细表属性，模块间留白 `>= 220~280`。
-- **强绑定 `target_page`**：派发 `script` 时直接传专属 `target_page`（如 `P1_Power_USB`、`P2_MCU`、`P3_Peripherals`），服务端会在启动脚本前自动创建或复用空白默认页并将 `EDA_TARGET_PAGE` 强绑定到该子会话（daemon 内置切页互斥锁）。跨页普通信号用同名 `NetPort`，电源/地用标准 `flags` 天然互通。
+- **强绑定 `target_page` 与跨页语义**：派发 `script` 时直接传专属 `target_page`（如 `P1_Power_USB`、`P2_MCU`、`P3_Peripherals`），服务端会在启动脚本前自动创建或复用空白默认页并将 `EDA_TARGET_PAGE` 强绑定到该子会话（daemon 内置切页互斥锁）。**电源/地（`dir: power`）在立创 EDA 中靠标准电源/地符号（`flags`）天然全局跨页互通，禁止派发脚本对 `VBAT_*`/`VDD_*`/`GND` 放 `NetPort`**；`NetPort` 仅用于跨页/跨块普通信号线。
 - **禁止预填 `canvas_region`**：未量过真实符号尺寸前禁止硬填像素框，留空 `canvas_region` 让脚本按 `suggested_start` / `occupied_bbox` 自由舒展，完工后交 `audit` 统一收束。
 
 ## 3. 调度节奏与收口规范
