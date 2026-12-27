@@ -178,6 +178,23 @@ describe("NewSessionModal name", () => {
     });
     expect(nameInput().value).toBe("PCB 编排-CODER主板");
 
+    // Pick purified PCB Signoff Review role and verify label + hint
+    await act(async () => {
+      const trigger = Array.from(doc.querySelectorAll("button")).find(
+        (b) => b.getAttribute("aria-expanded") !== null,
+      );
+      trigger?.click();
+    });
+    const reviewOption = Array.from(doc.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").startsWith("PCB 终审签收"),
+    );
+    expect(reviewOption).toBeTruthy();
+    expect(reviewOption?.textContent).toContain("严禁微操");
+    await act(async () => {
+      reviewOption?.click();
+    });
+    expect(nameInput().value).toBe("PCB 终审签收-CODER主板");
+
     // Pick PCB Layout role
     await act(async () => {
       const trigger = Array.from(doc.querySelectorAll("button")).find(

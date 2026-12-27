@@ -26,10 +26,10 @@ const SCH_ROLE_OPTIONS: RoleOption[] = [
 ];
 
 const PCB_ROLE_OPTIONS: RoleOption[] = [
-  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 编排", en: "PCB Orchestrator", hintZh: "PCB 总编排主脑 · 板框协商 · Macro 宏观布局讨论 · 调度 P2/P3/P4", hintEn: "PCB orchestrator · board outline · Macro floorplan · P2/P3/P4" },
+  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 编排", en: "PCB Orchestrator", hintZh: "PCB 总编排主脑 · 板框与宏观拼板 · 实板布线/铺铜/丝印/微调施工 · 调度终审", hintEn: "PCB orchestrator · outline & macro pack · live routing/pour/silk/micro-ops · dispatch review" },
   { id: "audit", modelRole: "audit", zh: "SCH 终审与 PCB 交接 (S4)", en: "SCH Signoff & PCB Handoff (S4)", hintZh: "Stage 1 · 审图 + 100% 器件归属 + pcb-brief.yaml 二合一", hintEn: "Stage 1 · Unified S4 audit & pcb-brief.yaml handoff" },
-  { id: "pcb_layout", modelRole: "pcb_layout", zh: "PCB 局部布局", en: "PCB Layout", hintZh: "P2 · 2A 微操 / 2B 阵列 / 2C 功率环 · 互斥工单精修", hintEn: "P2 · 2A Micro / 2B Array / 2C Power loop bound workorder" },
-  { id: "pcb_review", modelRole: "pcb_review", zh: "PCB 终审调优", en: "PCB Review", hintZh: "P4 · 五契约交叉审计 · 同版官方 DRC · 经验回写", hintEn: "P4 · 5-contract audit, official DRC & lesson feedback" },
+  { id: "pcb_layout", modelRole: "pcb_layout", zh: "PCB 局部布局", en: "PCB Layout", hintZh: "Block-First 纯局部沙箱成块（ModuleBlock）· 零写实板", hintEn: "Block-First pure local sandbox ModuleBlock · zero live board writes" },
+  { id: "pcb_review", modelRole: "pcb_review", zh: "PCB 终审签收", en: "PCB Signoff Review", hintZh: "纯终审与唯一落盘闸门 · 官方 DRC / DFM / 后仿真与导出 · 严禁微操", hintEn: "Pure signoff & sole landing gate · official DRC / DFM / post-sim & export · zero micro-ops" },
   { id: "general", modelRole: "general", zh: "PCB 通用", en: "PCB General", hintZh: "自由问答与板级调试", hintEn: "Freeform board Q&A" },
 ];
 

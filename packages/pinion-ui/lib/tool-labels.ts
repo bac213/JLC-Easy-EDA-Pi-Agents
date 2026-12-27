@@ -71,6 +71,8 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   eda_pcb_block_build: "局部异形成块或单块重塑（ModuleBlock）",
   eda_pcb_block_pack: "宏观异形搭积木拼板（Macro + 非矩形沙箱色块图）",
   eda_pcb_patch: "沙箱终审对照 / 原子落盘 / 实板 DRC 与导出（pcb_review 专属闸门）",
+  eda_pcb_dfm_check: "PCB DFM 制造性检查",
+  eda_pcb_simulate: "PCB 后仿真与 SI/PI",
   eda_pcb_tool_search: "检索 PCB 脚本工具库索引（L1 渐进）",
   eda_pcb_tool_spec: "读取 PCB 脚本工具库调用契约与参数 Schema（L2）",
   eda_pcb_tool_run: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",

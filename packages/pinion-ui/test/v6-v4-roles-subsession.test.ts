@@ -189,7 +189,10 @@ describe("V4 per-role tool allowlists & spawn env security", () => {
 
     const review = extractToolsList("pcb_review");
     expect(review).toContain("eda_pcb_patch");
+    expect(review).toContain("eda_pcb_dfm_check");
+    expect(review).toContain("eda_pcb_simulate");
     expect(review).not.toContain("eda_pcb_block_pack");
+    expect(review).not.toContain("eda_pcb_tool_save");
     expect(review).toContain("eda_pcb_tool_run");
     expect(review).toContain("eda_schematic_summary");
     expect(review).toContain("eda_netlist_query");
