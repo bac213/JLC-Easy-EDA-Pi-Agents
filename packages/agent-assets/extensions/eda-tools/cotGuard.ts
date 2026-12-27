@@ -127,9 +127,7 @@ export type CotDynamicScenario =
   | "pcb_layout:hard_collision"
   | "pcb_layout:micro_judge_warn"
   | "pcb_layout:clean_ready"
-  | "pcb_review:two_layer_gnd_only"
-  | "pcb_review:zero_length_ratlines"
-  | "pcb_review:route_nopath"
+  | "pcb_review:dfm_or_sim_failed"
   | "pcb_review:drc_violations"
   | "pcb_review:staged_review"
   | "selection:verify_failed"
@@ -143,6 +141,9 @@ export type CotDynamicScenario =
   | "audit:handoff_brief"
   | "orchestrator:subsession_callback"
   | "orchestrator:planning"
+  | "pcb_floorplan:two_layer_gnd_only"
+  | "pcb_floorplan:zero_length_ratlines"
+  | "pcb_floorplan:route_nopath"
   | "pcb_floorplan:pack_conflict"
   | "pcb_floorplan:block_dispatch"
   | "default";
@@ -194,11 +195,11 @@ const ROLE_LABELS: Record<string, string> = {
   script: "SCH 脚本施工",
   library: "器件封装建库",
   pcb_layout: "PCB 局部布局",
-  pcb_review: "PCB 终审调优",
+  pcb_review: "PCB 纯终审签收",
   selection: "物料选型",
   audit: "原理图终审",
   orchestrator: "总控编排",
-  pcb_floorplan: "PCB 宏观规划",
+  pcb_floorplan: "PCB 编排与布线施工",
   pcb_handoff: "PCB 交接核验",
   general: "通用 EDA 施工",
 };
@@ -216,6 +217,8 @@ const WRITE_OR_VERIFY_TOOLS = new Set<string>([
   "eda_pcb_route",
   "eda_pcb_review",
   "eda_pcb_patch",
+  "eda_pcb_dfm_check",
+  "eda_pcb_simulate",
   "eda_pcb_tool_run",
   "eda_pcb_trial_edit",
   "eda_pcb_voxel_plan",
@@ -227,6 +230,8 @@ const PCB_REWORK_TOOLS = new Set<string>([
   "eda_pcb_route",
   "eda_pcb_review",
   "eda_pcb_patch",
+  "eda_pcb_dfm_check",
+  "eda_pcb_simulate",
   "eda_pcb_tool_run",
   "eda_pcb_trial_edit",
   "eda_pcb_voxel_plan",
@@ -571,10 +576,10 @@ function buildRoleProtocol(role: string, t: CotTelemetry): string {
     case "pcb_review":
       return [
         `[工程思考收敛协议｜${t.roleLabel}]`,
-        `实板终审与布线调优遵循 3 步短节奏（${tagNote}）：`,
-        `1. [现状锚点] 对照 ratlines(byNet)、detailed_drc 与 routing_hints / bottleneck_diagnostics 锁定当前唯一主瓶颈。`,
-        `2. [策略优先于死磕] 线宽过粗用 net_widths_mm/net_clearances_mm 局部降宽；2 层板非 GND 达 0 飞线后立即 pour.gnd_plane 铺地闭环再补少数孤岛；单网 ≤2 次 NoPath 立即换层/拆阻挡线（route.ripup_nets）或查 analyze.bottleneck，严禁原参数死磕与手搓大斜线。`,
-        `3. [硬底线收口] 遇 3 次同类 DRC 熔断或架构硬堵死，清晰列因打回/上报。`,
+        `纯终审与落盘签收遵循 3 步短节奏（${tagNote}）：`,
+        `1. [现状锚点] 明确当前处于「沙箱审单/原子落盘」还是「落盘后四重真机终审（官方 DRC/飞线 → DFM → 后仿真 → 截图）」。`,
+        `2. [零微操硬边界] 严禁尝试布线、挪件、铺铜、改丝印或写板 CLI；任何阻断缺陷一律提取精准坐标/网名/位号与 recommended_repair_scope（live_micro / sandbox_repack）直接结构化打回 pcb_floorplan。`,
+        `3. [达标即签收] 四重闸门全部 0 阻断错误时，立即 record_lesson_feedback 并按需 export / 拉起外部生态客户端复核。`,
       ].join("\n");
     case "selection":
       return [
@@ -603,10 +608,10 @@ function buildRoleProtocol(role: string, t: CotTelemetry): string {
     case "pcb_floorplan":
       return [
         `[工程思考收敛协议｜${t.roleLabel}]`,
-        `PCB 宏观编排遵循 3 步短节奏（${tagNote}）：`,
-        `1. [现状锚点] 明确当前处在开局转板、板框/层叠/单双面约束登记、局部成块调度还是宏观拼板/干线哪一环。`,
-        `2. [守住边界] 把外露板边接口朝向、载流线宽与贴片面别先定清；局部难块给清 edge_preference 与止损边界直接派 pcb_layout，不在主会话代算局部细碎坐标，也不误把通孔 layer=3 或 preview_route 弱告警当硬伤打回。`,
-        `3. [看图收敛] 宏观组合优先跑一次 eda_pcb_block_pack 看真实整板色块图再微调。`,
+        `PCB 总编排与主施工遵循 3 步短节奏（${tagNote}）：`,
+        `1. [现状锚点] 明确当前处在开局转板/板框约束、局部成块调度、宏观拼板、跨块布线铺铜，还是响应终审打回的分级修正。`,
+        `2. [施工策略优先于死磕] 局部难块派 pcb_layout 不代算；实板布线线宽挡道立即用 net_widths_mm 局部降宽，2 层板非 GND 全通后立刻 pour.gnd_plane 铺地闭环再补少数孤岛，单网连撞 2 次 NoPath 立即查 analyze.bottleneck 或 route.ripup_nets 换路，严禁手搓大斜线。`,
+        `3. [分级响应打回] 收到 pcb_review 的 DRC/DFM/仿真打回单时，轻度尾项在实板精准微操秒修，重度结构问题退回沙盘改块重拼再交审。`,
       ].join("\n");
     default:
       return [
@@ -675,18 +680,12 @@ export function detectLiveScenario(role: string, t: CotTelemetry): CotDynamicSce
       return "default";
     }
     case "pcb_review": {
-      if (
-        (t.layerCount === 2) &&
-        t.nonGndUnroutedCount === 0 &&
-        (t.gndUnroutedCount ?? 0) > 0
-      ) {
-        return "pcb_review:two_layer_gnd_only";
+      if ((tool === "eda_pcb_dfm_check" || tool === "eda_pcb_simulate") && hasIssues) {
+        return "pcb_review:dfm_or_sim_failed";
       }
-      if ((t.zeroLengthCount ?? 0) > 0) return "pcb_review:zero_length_ratlines";
-      if (Boolean(t.failedRouteNets) || /NoPath|BudgetExceeded/i.test(`${issuesText} ${t.routingHints ?? ""}`)) {
-        return "pcb_review:route_nopath";
+      if ((t.drcCount ?? 0) > 0 || (t.unroutedCount ?? 0) > 0 || (t.zeroLengthCount ?? 0) > 0) {
+        return "pcb_review:drc_violations";
       }
-      if ((t.drcCount ?? 0) > 0) return "pcb_review:drc_violations";
       if (tool === "eda_pcb_patch" && t.phase === "staged_review") return "pcb_review:staged_review";
       return "default";
     }
@@ -735,6 +734,17 @@ export function detectLiveScenario(role: string, t: CotTelemetry): CotDynamicSce
       return "default";
     }
     case "pcb_floorplan": {
+      if (
+        (t.layerCount === 2) &&
+        t.nonGndUnroutedCount === 0 &&
+        (t.gndUnroutedCount ?? 0) > 0
+      ) {
+        return "pcb_floorplan:two_layer_gnd_only";
+      }
+      if ((t.zeroLengthCount ?? 0) > 0) return "pcb_floorplan:zero_length_ratlines";
+      if (Boolean(t.failedRouteNets) || /NoPath|BudgetExceeded/i.test(`${issuesText} ${t.routingHints ?? ""}`)) {
+        return "pcb_floorplan:route_nopath";
+      }
       if ((t.packConflictCount ?? 0) > 0 || (tool === "eda_pcb_block_pack" && hasIssues)) {
         return "pcb_floorplan:pack_conflict";
       }
@@ -922,66 +932,32 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
       const metrics: string[] = [];
       if (typeof t.unroutedCount === "number") metrics.push(`未连通=${t.unroutedCount}`);
       if (typeof t.drcCount === "number") metrics.push(`DRC=${t.drcCount}`);
-      if (t.routingHints) metrics.push(`诊断=${t.routingHints}`);
-      const detail = metrics.join("，") || issues || "先核对 ratlines、detailed_drc 与 routing_hints";
+      const detail = metrics.join("，") || issues || "先跑齐官方 DRC/飞线、DFM 与后仿真四重核验";
 
-      if (scenario === "pcb_review:two_layer_gnd_only") {
+      if (scenario === "pcb_review:dfm_or_sim_failed") {
         return [
-          `收到系统通报。现在是 2 层板，非 GND 信号和电源已经全通、只剩 ${t.gndUnroutedCount} 条 GND 飞线了！这时候绝不要再拿粗线一根根硬拉地线：`,
+          `收到系统通报。刚跑完的 DFM / 后仿真检出了阻断项（${detail}）。终审的职责是客观把关、绝不下场微操改板：`,
           "",
           `<${COT_PLAN_TAG}>`,
-          `├── [现场锚点]: ${scene}；2 层板非 GND 已 0 飞线，仅剩 ${t.gndUnroutedCount} 条 GND 飞线。`,
-          `├── [2 层板接地正道]: 立刻调 pour.gnd_plane({ layers: [2] }) 铺底层地铜一次性闭环 90%+ 地焊盘，铺完再查 ratlines，只用 0.15~0.25mm 短桥或地过孔补少数孤岛，是不是比硬拉粗地线划算得多？`,
-          `└── [开始动手]: 直接执行 pour.gnd_plane({ layers: [2] }, apply=true)。`,
+          `├── [现场锚点]: ${scene}；DFM 或后仿真检出阻断缺陷（${detail}）。`,
+          `├── [零微操打回判断]: 核对 repair_tickets 里的精确坐标/网名/位号与 recommended_repair_scope（live_micro 实板微调 vs sandbox_repack 沙盘重排），记一次 record_attempt 后直接结构化打回 pcb_floorplan，是不是最干净？`,
+          `└── [开始动手]: 记档 record_attempt（如需）并直接输出结构化缺陷清单结束本轮唤醒主脑。`,
           `</${COT_PLAN_TAG}>`,
           "",
-          `立刻铺地闭环，不再死磕 GND 走线。`,
-        ].join("\n");
-      }
-      if (scenario === "pcb_review:zero_length_ratlines") {
-        return [
-          `收到系统通报。ratlines 报了 ${t.zeroLengthCount} 处零长度飞线（${t.zeroLengthNets || "见回执"}），这通常是换层过孔建在走线之后没入连通图，或线端偏离孔心导致的，定点修就行：`,
-          "",
-          `<${COT_PLAN_TAG}>`,
-          `├── [现场锚点]: ${scene}；零长度飞线集中在：${t.zeroLengthNets || detail}。`,
-          `├── [先孔后线定点修]: 遵循先落过孔（优先 patch apply）再把换层走线端点严丝合缝对齐过孔中心，只修这几处断口，不用大拆整网试试看？`,
-          `└── [开始动手]: 下一条定点修补或 ratlines 复核调用。`,
-          `</${COT_PLAN_TAG}>`,
-          "",
-          `定点接通，不折腾整网。`,
-        ].join("\n");
-      }
-      if (scenario === "pcb_review:route_nopath") {
-        const failedPart = t.failedRouteNets ? `受阻网：${t.failedRouteNets}；` : "";
-        return [
-          `收到系统通报。这轮布线报了 NoPath / 超预算（${failedPart}${detail}），千万别拿刚才的原线宽参数再盲跑一遍：`,
-          "",
-          `<${COT_PLAN_TAG}>`,
-          `├── [现场锚点]: ${scene}；${failedPart}先看回执里的 routing_hints 与 bottleneck_diagnostics（${detail}）。`,
-          `├── [换策略不硬撞 & 停损检查]:`,
-          `│   ├── 最小动作: 是不是 net_rules 线宽太粗挡道了（用 net_widths_mm/net_clearances_mm 局部降宽试试看），还是先用 route.ripup_nets 拆掉 1~2 条拦路网腾走廊？`,
-          `│   └── 停损线: 同一网连撞 2 次 NoPath 就跑 analyze.bottleneck 查真实最大间隙，绝不手搓长斜线，硬堵死就清晰打回/汇报吧？`,
-          `└── [开始动手]: 下一条降宽重布 / ripup / analyze.bottleneck 调用。`,
-          `</${COT_PLAN_TAG}>`,
-          "",
-          `看诊断换策略，绝不原参数死磕。`,
+          `严守零微操边界，清晰列单打回。`,
         ].join("\n");
       }
       if (scenario === "pcb_review:drc_violations") {
-        const drcNudge =
-          (t.attemptCount ?? 0) >= 2
-            ? `同类 DRC 已经反复修到第 ${t.attemptCount} 次了，别忘了 record_attempt，满 3 次熔断就果断停手汇报别空转吧？`
-            : "擦边盘中孔用 via.nudge_off_pad、锐角/毛刺用 route.gloss_tracks、丝印压焊盘用 silk.auto_designators，按类定点清理试试看？";
         return [
-          `收到系统通报。当前官方 DRC 剩 ${t.drcCount} 项违例（${detail}），按 filter_net / filter_type 逐类定点清干净就好：`,
+          `收到系统通报。官方 DRC / 飞线核验尚未清零（${detail}）。终审严禁自己改线挪件，直接把精确清单打回给 pcb_floorplan 修：`,
           "",
           `<${COT_PLAN_TAG}>`,
-          `├── [现场锚点]: ${scene}；剩余 ${t.drcCount} 项 DRC（${detail}），先筛出最主要的一类违例。`,
-          `├── [定点微操 & 停损检查]: ${drcNudge}`,
-          `└── [开始动手]: 下一条微操工具或 detailed_drc 复核调用。`,
+          `├── [现场锚点]: ${scene}；存在未过项（${detail}）。`,
+          `├── [只审不改 & 熔断追踪]: 按需查一次只读分析或 record_attempt 记档（满 3 次同类未收敛即提示用户介入），明确标出哪些归 live_micro 实板微操、哪些需 sandbox_repack，直接打回主脑吧？`,
+          `└── [开始动手]: 补跑缺失的只读闸门（或记档）后立即输出缺陷单交回 pcb_floorplan。`,
           `</${COT_PLAN_TAG}>`,
           "",
-          `逐类清净，立刻验证。`,
+          `只判不改，精准打回。`,
         ].join("\n");
       }
       if (scenario === "pcb_review:staged_review") {
@@ -990,7 +966,7 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
           "",
           `<${COT_PLAN_TAG}>`,
           `├── [审单底线]: 核对 ① 原理图一致性零漏件零幽灵 ② 物理 0 碰撞且不碰人工锁 ③ 色块图板边外露接口朝外可插拔。`,
-          `├── [放行/打回判断]: 全过且已有授权就直接 apply 落盘，未授权就简洁汇报后 ask_user；真有硬伤就清晰列位号打回主脑吧？`,
+          `├── [放行/打回判断]: 全过且已有授权就直接 apply 落盘（若是摆件阶段落盘，落完即交回 pcb_floorplan 布线）；真有硬伤就清晰列位号打回主脑吧？`,
           `└── [开始动手]: 下一条 apply / ask_user / 局部 zoom 核查或打回回报。`,
           `</${COT_PLAN_TAG}>`,
           "",
@@ -998,17 +974,15 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
         ].join("\n");
       }
       return [
-        `收到系统通报。现在在终审 ${scene}（${detail}）。布线收尾最容易掉进的坑，是报了 NoPath 还拿原粗线宽硬撞，或者 2 层板非 GND 全通了还死磕 GND 飞线。先看诊断再选动作，比盲试强得多。`,
+        `收到系统通报。当前处于纯终审与落盘闸门 ${scene}（${detail}）。记住你是唯一落盘口和四重验证官（官方 DRC/飞线 + 生态 DFM + 后仿真 + 截图），绝不做任何改板微操。`,
         "",
         `<${COT_PLAN_TAG}>`,
-        `├── [现场锚点]: ${scene}；现在飞线和 DRC 实情是什么？（${detail}），先看一眼 routing_hints 和 bottleneck_diagnostics。`,
-        `├── [先看诊断 & 停损检查]:`,
-        `│   ├── 最小策略: 线宽挡道就用 net_widths_mm 局部降宽；2 层板非 GND 全通只剩 GND 就直接 pour.gnd_plane 铺地闭环再补少数孤岛试试看？`,
-        `│   └── 停损线: 单网连撞 2 次 NoPath 就跑 analyze.bottleneck 或 route.ripup_nets 换路，绝不手搓长斜线，先跑这一步看看结果吧？`,
-        `└── [开始动手]: 下一条布线 / 铺铜 / 详查 DRC 或汇报调用。`,
+        `├── [现场锚点]: ${scene}；现在处于审单落盘，还是落盘后的四重终审签收？（${detail}）。`,
+        `├── [闸门收口检查]: 审单过即落盘；落盘后依次跑完 ratlines、detailed_drc、eda_pcb_dfm_check、eda_pcb_simulate；全过即 record_lesson_feedback + 导出，任一项有阻断即零微操打回 pcb_floorplan。`,
+        `└── [开始动手]: 发出下一条审单 / 落盘 / 只读验证或签收导出调用。`,
         `</${COT_PLAN_TAG}>`,
         "",
-        `好，顺着诊断直接动手这一步。`,
+        `按闸门顺序直奔下一步。`,
       ].join("\n");
     }
 
@@ -1201,6 +1175,51 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
         t.activeSubsessions ? `活跃子会话=${t.activeSubsessions}` : "",
         t.pendingTasks ? `待派发=${t.pendingTasks}` : "",
       ].filter(Boolean).join("，") || scene;
+      const routeDetail = [
+        typeof t.unroutedCount === "number" ? `未连通=${t.unroutedCount}` : "",
+        t.routingHints ? `诊断=${t.routingHints}` : "",
+      ].filter(Boolean).join("，") || issues || sub;
+
+      if (scenario === "pcb_floorplan:two_layer_gnd_only") {
+        return [
+          `收到系统通报。现在是 2 层板，非 GND 信号和电源已经全通、只剩 ${t.gndUnroutedCount} 条 GND 飞线了！别再拿粗地线一根根硬拉：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [现场锚点]: ${scene}；2 层板非 GND 已 0 飞线，仅剩 ${t.gndUnroutedCount} 条 GND 飞线。`,
+          `├── [2 层板接地正道]: 立刻调 pour.gnd_plane({ layers: [2] }, apply=true) 铺底层地铜闭环 90%+ 地焊盘，再查 cli.drc_ratlines_read 只补少数孤岛，是不是立竿见影？`,
+          `└── [开始动手]: 直接执行 pour.gnd_plane({ layers: [2] }, apply=true)。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `立刻铺地闭环。`,
+        ].join("\n");
+      }
+      if (scenario === "pcb_floorplan:zero_length_ratlines") {
+        return [
+          `收到系统通报。实板存在 ${t.zeroLengthCount} 处零长度飞线（${t.zeroLengthNets || "见回执"}），按先孔后线规则定点重连这几处断口即可：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [现场锚点]: ${scene}；零长度飞线集中在：${t.zeroLengthNets || routeDetail}。`,
+          `├── [先孔后线定点修]: 先落过孔再把走线端点对齐孔心，只修这几处断口，不盲目拆整网。`,
+          `└── [开始动手]: 下一条定点修补或 cli.drc_ratlines_read 复核调用。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `定点接通，不折腾整网。`,
+        ].join("\n");
+      }
+      if (scenario === "pcb_floorplan:route_nopath") {
+        const failedPart = t.failedRouteNets ? `受阻网：${t.failedRouteNets}；` : "";
+        return [
+          `收到系统通报。实板布线报了 NoPath / 超预算（${failedPart}${routeDetail}），别拿原粗线宽硬撞：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [现场锚点]: ${scene}；${failedPart}先看回执里的 routing_hints 与 bottleneck_diagnostics（${routeDetail}）。`,
+          `├── [换策略不硬撞 & 停损检查]: 用 net_widths_mm/net_clearances_mm 局部降宽，或先 route.ripup_nets 拆 1~2 条拦路网；连撞 2 次就跑 analyze.bottleneck 查真实瓶颈，绝不手搓长斜线。`,
+          `└── [开始动手]: 下一条降宽重布 / ripup / analyze.bottleneck 调用。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `看诊断换策略，直接动手。`,
+        ].join("\n");
+      }
       if (scenario === "pcb_floorplan:pack_conflict") {
         return [
           `收到系统通报。宏观拼板刚报了碰撞或排布问题（${issues || sub}），直接看整板色块图和 displacement_mm 调冲突块最直观：`,
@@ -1215,15 +1234,15 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
         ].join("\n");
       }
       return [
-        `收到系统通报。当前 PCB 宏观编排现场：${sub}。宏观统筹别去代算局部细碎坐标，也别把通孔件合法的 layer=3 或 preview_route 弱告警误判成硬伤打回：`,
+        `收到系统通报。当前 PCB 总编排与主施工现场：${sub}。宏观统筹抓大放小，实板施工先看诊断再出手：`,
         "",
         `<${COT_PLAN_TAG}>`,
-        `├── [编排锚点]: ${sub}；现在停在转板、板框/层叠/单双面约束、局部成块调度还是宏观拼板的哪一拍？`,
-        `├── [宏观聚焦 & 停损检查]: 外露板边接口朝向、载流线宽（不锁粗 GND）和贴片面别先登记稳；难块给清 edge_preference 和止损边界直接派 pcb_layout，已齐的块直接跑一次 eda_pcb_block_pack 看整板色块图吧？`,
-        `└── [开始动手]: 下一条约束 / 成块 / 拼板 / 派发或 ask_user 调用。`,
+        `├── [编排/施工锚点]: ${sub}；现在停在板框约束、局部成块调度、宏观拼板、跨块布线铺铜，还是终审打回的分级修复？`,
+        `├── [边界与策略]: 难块派 pcb_layout，拼板收敛交 pcb_review 落盘；实板布线/铺铜/丝印/轻度返工用 route.*/via.*/pour.*/silk.*/cli_script 精准解决，重度结构缺陷退回沙盘重排。`,
+        `└── [开始动手]: 下一条约束 / 拼板 / 布线铺铜 / 派发调用。`,
         `</${COT_PLAN_TAG}>`,
         "",
-        `先抓全局，直接动手。`,
+        `抓稳节奏，直接动手。`,
       ].join("\n");
     }
 
@@ -2379,6 +2398,16 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
         } else if (/\bno[_\s-]?path\b/i.test(rawText)) {
           isRework = true;
           if (!collected.some((s) => /NoPath/i.test(s))) collected.push("存在 NoPath 布线受阻网络");
+        } else if (toolName === "eda_pcb_dfm_check" || toolName === "eda_pcb_simulate") {
+          const counts = (parsed.counts && typeof parsed.counts === "object"
+            ? (parsed.counts as Record<string, unknown>)
+            : null);
+          const blockers = typeof counts?.blocker === "number" ? counts.blocker : 0;
+          if (parsed.verdict === "fail" || blockers > 0) {
+            isRework = true;
+            const kindLabel = toolName === "eda_pcb_dfm_check" ? "DFM" : "后仿真/SI-PI";
+            collected.push(`${kindLabel} 检出 ${blockers} 项阻断缺陷（建议路径：${String(parsed.recommended_repair_scope ?? "live_micro")}）`);
+          }
         } else if (toolName === "eda_pcb_tool_run") {
           observedFailedRouteNets = undefined;
         }

@@ -6550,6 +6550,194 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
+  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_pcb_dfm_check",
+      label: "PCB DFM 制造性检查",
+      description:
+        "pcb_review 专属的嘉立创生态实板 DFM 制造性与装配检查工具（全只读，绝不改板）：1) L1 自动探测 EasyEDA Pro 原生官方 eda.pcb_Dfm；2) L2 运行嘉立创官方开源「嘉立创下单检查」无界面核心（18 项 PCB DFM + 7 项 SMT DFM + 可选同网络焊盘间距，按板材/层数/铜厚自动对齐嘉立创官方工艺标准）并叠加本机 jlc-dfm 盘中孔/锐角/板边/装配补强，输出精确坐标/位号/网络/成本加价提示与可回派缺陷单（含 recommended_repair_scope: live_micro | sandbox_repack）；3) L3 可选传 open_in_external_dfm='jlc'|'cam350' 导出 Gerber 并一键拉起本机嘉立创 DFM 或 CAM350（自动解压并生成 AutoImport 宏脚本 .scr）。",
+      parameters: Type.Object({
+        board_material: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("FR4"),
+              Type.Literal("HDI"),
+              Type.Literal("HIGH_FREQ"),
+              Type.Literal("ALUMINUM"),
+              Type.Literal("COPPER"),
+            ],
+            { description: "板材类型，默认 FR4" },
+          ),
+        ),
+        board_thickness_mm: Type.Optional(Type.Number({ description: "板厚 (mm)，默认 1.6" })),
+        copper_weight_oz: Type.Optional(Type.Number({ description: "外层铜厚 (oz)，默认 1" })),
+        inner_copper_weight_oz: Type.Optional(Type.Number({ description: "多层板内层铜厚 (oz)，默认 0.5" })),
+        smt_tier: Type.Optional(
+          Type.Union([Type.Literal("economic"), Type.Literal("standard")], {
+            description: "SMT 贴片标准档位：economic（经济型，0402 起）或 standard（标准型，0201 起），默认 economic",
+          }),
+        ),
+        include_smt: Type.Optional(Type.Boolean({ description: "是否执行 7 项嘉立创 SMT DFM 检查，默认 true" })),
+        allow_via_in_pad: Type.Optional(
+          Type.Boolean({ description: "是否允许 2/4 层盘中孔（6 层及以上默认按嘉立创免费沉金树脂塞孔自动降级为 info），默认 false" }),
+        ),
+        check_same_net_pad_spacing_mm: Type.Optional(
+          Type.Number({ description: "可选：开启同网络同层焊盘间距专项检查的最小阈值 (mm)，如 0.15" }),
+        ),
+        open_in_external_dfm: Type.Optional(
+          Type.Union([Type.Literal("none"), Type.Literal("jlc"), Type.Literal("cam350")], {
+            description: "可选 L3 生态联动：导出最新 Gerber 后一键拉起本机嘉立创 DFM (jlc) 或 CAM350+AutoImport 宏 (cam350)，默认 none",
+          }),
+        ),
+        external_dfm_path: Type.Optional(
+          Type.String({ description: "可选：显式指定本机 dfmapp.exe 或 cam350.exe 路径（省略自动探测）" }),
+        ),
+        session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/dfm",
+          {
+            cwd: ctx.cwd,
+            ...params,
+          },
+          90000,
+          signal,
+        )) as Record<string, unknown>;
+        if (AGENT_ROLE === "pcb_review" && CURRENT_SESSION_ID && result?.ok !== false) {
+          const verdict = String(result.verdict ?? "").toLowerCase();
+          const counts = (result.counts && typeof result.counts === "object"
+            ? result.counts
+            : {}) as Record<string, unknown>;
+          const blockers = typeof counts.blocker === "number" ? counts.blocker : 0;
+          if (verdict === "fail" || blockers > 0) {
+            pcbTurnPendingPassReview = false;
+            const scope = String(result.recommended_repair_scope ?? "live_micro");
+            const notified = await notifyPcbParent(
+              ctx.cwd,
+              {
+                task_id: pcbTurnLastStagedId || "pcb-dfm",
+                gate_action: "review_feedback",
+                verdict: "needs_fix",
+                summary: `实板 DFM 制造性检查检出 ${blockers} 项阻断缺陷（建议修复路径：${scope}），已零微操打回 pcb_floorplan 处理`,
+              },
+              signal,
+            );
+            if (notified) result.parent_callback_scheduled = true;
+          }
+        }
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_pcb_simulate",
+      label: "PCB 后仿真与 SI/PI",
+      description:
+        "pcb_review 专属的落盘后实板后仿真与 SI/PI 核验工具（全只读，绝不改板，纯安全 Rust eda-core 驱动）：自动按实板铜层叠层与提取的真实走线/过孔/焊盘几何运行五大套件——1) dc_ir_drop（真实铜皮电阻网直流压降 ΔV 与 IPC-2152 走线温升 ΔT）；2) impedance_crosstalk（嘉立创叠层微带/差分特征阻抗 Z0/Zdiff 与同层长并行串扰 NEXT）；3) si_pi_geometry（Rust 确定性 SI/PI 几何审计：R2 3D 退耦环路、R3 差分等长耦合、R4 晶振敏感区入侵、R5 IC 退耦二分覆盖、R7 参考面回流、R8 散热焊盘过孔）；4) pdn_ac & signal_channel（寄生 RLC 提取 → Rust MNA 求解 PDN |Z11(f)| 反谐振与高速通道 S21/阶跃过冲）；5) thermal（功率器件稳态结温与热敏晶振邻距）。缺实测参数时严格披露 assumptions/missing_evidence，不伪造通过。",
+      parameters: Type.Object({
+        analyses: Type.Optional(
+          Type.Array(
+            Type.Union([
+              Type.Literal("dc_ir_drop"),
+              Type.Literal("impedance_crosstalk"),
+              Type.Literal("si_pi_geometry"),
+              Type.Literal("pdn_ac"),
+              Type.Literal("signal_channel"),
+              Type.Literal("thermal"),
+            ]),
+            { description: "可选：指定运行的仿真套件子集，省略则全部运行" },
+          ),
+        ),
+        stackup_preset: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal("jlc_2l_16"),
+              Type.Literal("jlc_4l_7628"),
+              Type.Literal("jlc_4l_3313"),
+              Type.Literal("jlc_6l_3313"),
+            ],
+            { description: "可选：嘉立创标准叠层预设（省略按实板铜层数自动匹配）" },
+          ),
+        ),
+        copper_weight_oz: Type.Optional(Type.Number({ description: "外层铜厚 (oz)，默认 1" })),
+        ambient_temp_c: Type.Optional(Type.Number({ description: "环境温度 (°C)，默认 25" })),
+        power_loads: Type.Optional(
+          Type.Array(
+            Type.Object({
+              net: Type.String(),
+              current_a: Type.Number(),
+              voltage_v: Type.Optional(Type.Number()),
+              source_ref: Type.Optional(Type.String()),
+              max_drop_pct: Type.Optional(Type.Number()),
+              target_impedance_ohm: Type.Optional(Type.Number()),
+            }),
+            { description: "可选：已知电源轨负载电流与目标阻抗/压降预算" },
+          ),
+        ),
+        diff_pairs: Type.Optional(
+          Type.Array(
+            Type.Object({
+              name: Type.Optional(Type.String()),
+              pos_net: Type.String(),
+              neg_net: Type.String(),
+              target_zdiff_ohm: Type.Optional(Type.Number()),
+              max_skew_mm: Type.Optional(Type.Number()),
+              min_parallel_ratio: Type.Optional(Type.Number()),
+            }),
+            { description: "可选：显式指定差分对（省略时也会自动识别 USB/DP-DM/P-N/CAN 等）" },
+          ),
+        ),
+        critical_nets: Type.Optional(Type.Array(Type.String(), { description: "可选：重点做阻抗与阶跃通道仿真的高速/时钟网络列表" })),
+        power_dissipation: Type.Optional(
+          Type.Array(
+            Type.Object({
+              ref: Type.String(),
+              power_w: Type.Number(),
+              max_tj_c: Type.Optional(Type.Number()),
+            }),
+            { description: "可选：功率器件已知功耗 (W) 与结温上限 (°C)" },
+          ),
+        ),
+        session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/pcb/simulate",
+          {
+            cwd: ctx.cwd,
+            ...params,
+          },
+          90000,
+          signal,
+        )) as Record<string, unknown>;
+        if (AGENT_ROLE === "pcb_review" && CURRENT_SESSION_ID && result?.ok !== false) {
+          const verdict = String(result.verdict ?? "").toLowerCase();
+          const counts = (result.counts && typeof result.counts === "object"
+            ? result.counts
+            : {}) as Record<string, unknown>;
+          const blockers = typeof counts.blocker === "number" ? counts.blocker : 0;
+          if (verdict === "fail" || blockers > 0) {
+            pcbTurnPendingPassReview = false;
+            const scope = String(result.recommended_repair_scope ?? "live_micro");
+            const notified = await notifyPcbParent(
+              ctx.cwd,
+              {
+                task_id: pcbTurnLastStagedId || "pcb-sim",
+                gate_action: "review_feedback",
+                verdict: "needs_fix",
+                summary: `实板后仿真与 SI/PI 核验检出 ${blockers} 项阻断风险（建议修复路径：${scope}），已零微操打回 pcb_floorplan 处理`,
+              },
+              signal,
+            );
+            if (notified) result.parent_callback_scheduled = true;
+          }
+        }
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
   if (
     AGENT_ROLE === "pcb_floorplan" ||
     AGENT_ROLE === "pcb_layout" ||
@@ -6609,16 +6797,16 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     AGENT_ROLE === "pcb_review" ||
     AGENT_ROLE === "general"
   ) {
-    const canCliDoc = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general";
-    const canCliScript = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general";
+    const canCliDoc = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
+    const canCliScript = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     const canSandbox = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_layout" || AGENT_ROLE === "general";
-    const canApplyTool = AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general";
+    const canApplyTool = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     const toolRunDesc =
       AGENT_ROLE === "pcb_layout"
         ? "PCB 脚本工具库 L3 局部纯沙盒执行器（仅限 block 局部成块与 analyze 只读诊断，严禁生成整板补丁或写实板）：1) mode='tool'（传 tool_id）：运行 PCB 脚本工具库成块器（如 block.circular_array / block.ic_star_micro）或只读诊断（analyze.micro_judge，支持传 block_id）；2) mode='sandbox'（传 script）：在隔离纯 VM 沙盒用只读 pcb/geometry/blockBuilder 产出本绑定模块的 ModuleBlock（自动返回局部色块 PNG）或只读诊断。"
         : AGENT_ROLE === "pcb_review"
-          ? "PCB 脚本工具库 L3 终审、实板布线/铺铜/丝印与全量开放 EasyEDA CLI 执行器（支持 tool / cli_doc / cli_script）：1) mode='tool'（传 tool_id）：运行分析工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck）、PCB 脚本工具库内置或已沉淀的全部 CLI JS 微调脚本（cli.open_or_switch_pcb / cli.board_info / cli.components_geometry_read / cli.*），以及布线/过孔改径/等长/铺铜/丝印工具（route.rust_3d / route.bus_plan / route.tune_* / via.resize / pour.gnd_plane / silk.auto_designators，传 apply=true 原子落盘）；2) mode='cli_doc'：三步渐进查本机客户端权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放 EasyEDA CLI 实机接口（覆盖切屏、器件/走线/过孔/铺铜/丝印/安装孔/禁布区/规则/原生能力等全部 API，便于快速精准微调与 DRC 收敛；仅守宿主机文件边界与禁止删工程/删板底线）。"
-          : "PCB 脚本工具库 L3 与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用 PCB 脚本工具库包装好的高频 CLI JS 脚本（cli.open_or_switch_pcb [切回/建板+CLI教学范例] / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀的快速微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：按 easyeda-cli 守则三步渐进查本机权威 API/格式文档（严禁全库 dump）；3) mode='cli_script'（传 script，无需先保存）：全量开放实机 EasyEDA CLI 接口（绝非只读、不阉割任何 EasyEDA API！覆盖打开/切屏/建板、视口、叠层/规则/安装孔/禁布区，以及通过 JS 脚本对器件/走线/过孔/铺铜/丝印/原生能力的快速微调；运行在 async (eda, args) => { ... return ...; } 中，eda.* 前缀小写如 eda.dmt_EditorControl / eda.pcb_Layer，坐标单位 mil，取值用 getState_*()，仅守宿主机文件边界与禁止删工程/删板底线）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
+          ? "PCB 脚本工具库 L3 纯只读终审诊断与查板执行器（严禁微操改板！仅支持 mode='tool'）：仅限运行只读诊断工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck）与白名单只读查板/切屏工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.layers_stackup_read / cli.design_rules_summary / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read）。严禁调用布线/铺铜/丝印/写板 CLI，发现问题一律结构化打回 pcb_floorplan！"
+          : "PCB 脚本工具库 L3、全板布线/铺铜/丝印/精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板施工工具（route.rust_3d / route.bus_plan / route.tune_* / route.gloss_tracks / route.ripup_nets / via.nudge_off_pad / via.resize / pour.gnd_plane / silk.auto_designators，传 apply=true 原子写入实板或省略暂存为 staged_id）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口（覆盖切屏/建板、叠层/规则与图元快速微调）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
     pi.registerTool({
       name: "eda_pcb_tool_run",
       label: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
@@ -6635,23 +6823,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 ],
                 {
                   description:
-                    "执行模式：tool（按 tool_id 自动路由）/ sandbox（离线沙盒 JS）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本：覆盖文档切屏、查询、板级配置与全图元快速微调）",
+                    "执行模式：tool（按 tool_id 自动路由：布线/铺铜/丝印/微操/CLI/分析）/ sandbox（离线沙盒 JS）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本）",
                 },
               )
-            : canCliScript
-              ? Type.Union(
-                  [
-                    Type.Literal("tool"),
-                    Type.Literal("cli_doc"),
-                    Type.Literal("cli_script"),
-                  ],
-                  {
-                    description:
-                      "执行模式：tool（执行 PCB 脚本工具库分析/补丁/全部 CLI JS 脚本）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本：用于快速精准微调）",
-                  },
-                )
-              : Type.Union([Type.Literal("tool"), Type.Literal("sandbox")], {
+            : canSandbox
+              ? Type.Union([Type.Literal("tool"), Type.Literal("sandbox")], {
                   description: "执行模式：tool（按 tool_id 自动路由）/ sandbox（离线沙盒 JS）",
+                })
+              : Type.Literal("tool", {
+                  description: "纯只读终审执行模式：仅允许 mode='tool' 调用白名单只读 cli.* 查询或 analyze.* 诊断",
                 }),
         ),
         tool_id: Type.Optional(Type.String({ description: "mode=tool 时必传：PCB 脚本工具库工具 ID（如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / via.resize / analyze.micro_judge）" })),
@@ -6704,7 +6884,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ...(canApplyTool
           ? {
               apply: Type.Optional(
-                Type.Boolean({ description: "仅 pcb_review/general 可用：patch 校验通过时直接原子落盘，默认 false（否则自动暂存返回 staged_id）" }),
+                Type.Boolean({ description: "仅 pcb_floorplan/general 可用：patch 类布线/铺铜/丝印/精修工具校验通过时直接原子写入实板，默认 false（否则自动暂存返回 staged_id）" }),
               ),
             }
           : {}),
@@ -6821,10 +7001,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
   if (
     AGENT_ROLE === "pcb_floorplan" ||
     AGENT_ROLE === "pcb_layout" ||
-    AGENT_ROLE === "pcb_review" ||
     AGENT_ROLE === "general"
   ) {
-    const canSaveCli = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general";
+    const canSaveCli = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     const canSaveSandbox = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_layout" || AGENT_ROLE === "general";
     const canSavePatch = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     pi.registerTool({
