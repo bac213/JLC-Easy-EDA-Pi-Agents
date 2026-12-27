@@ -978,6 +978,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             "可选主器件位号（如 'CODER'、'U1'）。传入后自动在原理图中定位该器件并裁剪其周围局部高清区域，无需切离当前 PCB 标签页",
         }),
       ),
+      refs: Type.Optional(
+        Type.Array(Type.String(), {
+          description:
+            "可选整组器件位号列表（如 ['U13','DS1','R11','R12','R13','R14','R15','R16','R17','C21']）：自动计算该组全部器件及引脚的精确包围盒并加上 margin 局部裁剪渲染，免手算 region 坐标",
+        }),
+      ),
       neighbor_refs: Type.Optional(
         Type.Array(Type.String(), {
           description: "可选同模块周边外围件位号列表（如 ['R30','C85','C83','C84']），自动并入局部裁剪框内以便看清整条支路",
@@ -1029,6 +1035,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         {
           page: bound.ok ? bound.page : params.page,
           ref: params.ref,
+          refs: params.refs,
           neighbor_refs: params.neighbor_refs,
           margin: params.margin,
           mode: params.mode,
@@ -1550,6 +1557,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                 minItems: 2,
                 description: "正交折点序列 [[x1,y1],[x2,y2],...]",
               }),
+              show_label: Type.Optional(
+                Type.Boolean({
+                  description:
+                    "可选：是否在该直连线的最长水平段显示网络名称（默认自动：普通局部短线/中间节点不印字保持清爽，I2C/SPI/UART/CLK/RST/USB/CC1 等关键总线自动标 1 处水平网络名称）",
+                }),
+              ),
             }),
             { description: "可选（sandbox/commit 专用）：手工指定某条局部线的折点路径以取代自动 A* 绕线" },
           ),
@@ -1623,10 +1636,16 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             refs: Type.Optional(
               Type.Array(Type.String(), {
                 description:
-                  "可选：指定画布上已放置的本模块全部位号（如 ['U3','R20','C20','C21','C22','C23','SW1','J20']），可单独调用 eda_sch_place(region_box={auto_fit:true,refs:[...],title,description}) 为完工模块加框",
+                  "可选：指定画布上已放置的本模块全部位号（如 ['U3','R20','C20','C21','C22','C23','SW1','J20']），自动纳入其独占导线与旗标/端口包围盒并加框",
               }),
             ),
-            margin: Type.Optional(Type.Number({ description: "auto_fit 外扩边距，默认 65" })),
+            exclude_refs: Type.Optional(
+              Type.Array(Type.String(), {
+                description:
+                  "可选：显式排除/避让的邻近无关器件位号列表（防止 auto_fit 边距把隔壁电路如冒号 LED 圈进本模块框内）",
+              }),
+            ),
+            margin: Type.Optional(Type.Number({ description: "auto_fit 外扩边距，默认 45" })),
             title: Type.Optional(Type.String({ description: "模块框标题（默认用简洁中文，保留芯片型号/网络名等专业缩写），如 'T3: CH32V003 主控与最小系统'" })),
             description: Type.Optional(
               Type.String({ description: "可选：模块框顶部一行简明中文功能描述，如 '内部HSI 24MHz | 单线SDI调试 | 10k+100nF复位'" }),
@@ -1726,7 +1745,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               net: Type.Optional(
                 Type.String({
                   description:
-                    "可选普通信号导线注释网名。跨页普通信号用 ports，内部物理直连可省略 net；严禁用于电源/地网络（电源/地请用 flags 挂标准电源/地符号）",
+                    "可选普通信号导线网名。默认仅在关键总线（I2C/SPI/UART/CLK/RST/USB/CC1 等）最长水平段显示 1 处网络名称，普通局部点对点/中间节点直连自动留白纯绿线；跨块信号用 ports，电源/地用 flags",
+                }),
+              ),
+              show_label: Type.Optional(
+                Type.Boolean({
+                  description: "可选：显式控制是否在导线上显示网络名称（true 强制在最长水平段标 1 处，false 强制纯绿线不标）",
                 }),
               ),
               style: Type.Optional(
@@ -1743,7 +1767,15 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Array(
             Type.Object({
               net: Type.Optional(
-                Type.String({ description: "可选普通信号网名（如 'CC1'）；局部无名短网可省略" }),
+                Type.String({
+                  description:
+                    "可选普通信号网名（如 'I2C_SCL'、'CLK_1HZ'、'CC1'）；默认仅关键总线在最长水平段显示 1 处网络名称，普通局部直连自动留白纯绿线",
+                }),
+              ),
+              show_label: Type.Optional(
+                Type.Boolean({
+                  description: "可选：显式控制是否在导线上显示网络名称（true 强制标 1 处，false 强制纯绿线不标）",
+                }),
               ),
               pins: Type.Array(Type.String(), {
                 minItems: 2,
@@ -1756,11 +1788,23 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         flags: Type.Optional(
           Type.Array(
             Type.Object({
-              pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.2' 或多子单元精准寻址 'U8.1:4'（多引脚共享干线/旗标请用 pins）" })),
+              pin: Type.Optional(Type.String({ description: "单个目标引脚，如 'U1.2' 或多子单元精准寻址 'U8.1:4'（多引脚共享干线/旗标请用 pins；直接按坐标挂符请用 at）" })),
               pins: Type.Optional(
                 Type.Array(Type.String(), {
                   description:
                     "同器件相邻电源或地脚。紧邻且对齐的滤波电容排也可共享电源轨。远距离器件分别挂符。",
+                }),
+              ),
+              at: Type.Optional(
+                Type.String({
+                  description:
+                    "可选坐标锚点 'x,y'（如 '350,820'）：直接在该坐标处落电源/地符号（默认 stub=0，可配 orientation 指定朝向）",
+                }),
+              ),
+              on_wire: Type.Optional(
+                Type.String({
+                  description:
+                    "可选已有导线 primitiveId：在该导线最长段中点直接挂电源/地符号（默认 stub=0，可配 orientation）",
                 }),
               ),
               net: Type.String({ description: "电源或地网络名，如 'GND'、'VCC_5V'、'VDD_3V3'" }),
@@ -1776,6 +1820,20 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   {
                     description:
                       "电源/地旗标类型；留空按网络名自动推断（电源→VCC 标准电源符号，地→GND/AGND/PGND 标准地符号）。普通信号跨区/跨页请一律用 ports（网络端口），不要用 flags(NET) 网络标号",
+                  },
+                ),
+              ),
+              orientation: Type.Optional(
+                Type.Union(
+                  [
+                    Type.Literal("up"),
+                    Type.Literal("down"),
+                    Type.Literal("left"),
+                    Type.Literal("right"),
+                  ],
+                  {
+                    description:
+                      "可选强制符号朝向（'up'=电源向上 / 'down'=地向下 / 'left' / 'right'）；显式传入时服务端严格尊重，绝不被自动纠偏覆盖",
                   },
                 ),
               ),
@@ -1946,6 +2004,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               "modify 移动/旋转器件时是否自动清理附着在旧引脚位置的残留导线与旗标/端口（默认 true，防悬空残线和穿件短路；仅改 netflag/netport 时不会误删导线）",
           }),
         ),
+        cascade_exclusive: Type.Optional(
+          Type.Boolean({
+            description:
+              "delete 删除器件/旗标/端口时是否自动级联清理其独占连接线、回剪 EasyEDA 合并线死尾并移除孤立旗标/端口（默认 true）",
+          }),
+        ),
         updates: Type.Optional(
           Type.Array(
             Type.Object({
@@ -2058,6 +2122,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             page_properties: params.page_properties,
             force: params.force,
             cleanup_wires: params.cleanup_wires,
+            cascade_exclusive: params.cascade_exclusive,
             updates: params.updates,
             wire_updates: params.wire_updates,
             text_updates: params.text_updates,
@@ -4481,7 +4546,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                     Type.Array(
                       Type.Object({
                         net: Type.String({ description: "精确网络名或通配模式（如 VBUS_5V / VBUS* / USB_D* / *）" }),
-                        width_mm: Type.Optional(Type.Number({ description: "可选目标线宽 mm（如电源 0.4~1.0，普通信号 0.15~0.25；仅改过孔内外径时可省略）" })),
+                        width_mm: Type.Optional(Type.Number({ description: "可选目标线宽 mm（默认信号 0.15，逻辑电源 ≤0.5A 用 0.25~0.30，大电流 ≥1A 才设 0.5~1.0；GND 严禁在 net_rules 锁死粗线宽，2层靠铺铜+0.15~0.25短桥/过孔，4+层靠内层平面；仅改过孔内外径时可省略）" })),
                         clearance_mm: Type.Optional(Type.Number({ description: "可选安全间距 mm（默认 0.15）" })),
                         impedance_ohm: Type.Optional(Type.Number({ description: "可选单端/差分阻抗目标（Ω，如 50 / 90 / 100）" })),
                         diff_gap_mm: Type.Optional(Type.Number({ description: "可选差分线对内间距 mm" })),

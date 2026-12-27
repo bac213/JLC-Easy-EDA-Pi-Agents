@@ -10,7 +10,7 @@ type Call = { cwd: string; signal?: AbortSignal; page?: string };
 type Place = {
   block_action?: string; block_id?: number; direct_nets?: string[]; preview_only?: boolean;
   components?: Array<Data & { ref: string }>; draft_nets?: Array<{ name: string; pins: string[] }>;
-  wire_paths?: Array<{ net: string; points: number[][] }>; force?: boolean;
+  wire_paths?: Array<{ net: string; points: number[][]; show_label?: boolean }>; force?: boolean;
   block_title?: string; block_description?: string;
   use_draft_prior?: boolean; region_box?: unknown; notes?: unknown;
 };
@@ -154,11 +154,26 @@ export function registerSchScript(pi: ExtensionAPI, post: Post, boundPage: strin
     }
   }
 
+  function isCosmeticOnlyMutation(endpoint: string, body: Data): boolean {
+    if (endpoint !== "/api/eda/sch/edit") return false;
+    const action = typeof body.action === "string" ? body.action : "";
+    const hasArr = (k: string) => Array.isArray(body[k]) && (body[k] as unknown[]).length > 0;
+    if (action === "delete") {
+      // Pure frame/note deletion (only rect_ids and/or text_ids, zero components/wires) cannot break electrical connectivity
+      return !hasArr("designators") && !hasArr("primitive_ids") && !hasArr("wire_ids") && (hasArr("rect_ids") || hasArr("text_ids"));
+    }
+    if (action === "modify") {
+      // Pure text annotation modification (only text_updates, zero component/wire edits)
+      return !hasArr("updates") && !hasArr("wire_updates") && hasArr("text_updates");
+    }
+    return false;
+  }
+
   return {
-    // Edits can invalidate an earlier block even when the receipt is lost.
+    // Edits can invalidate an earlier block even when the receipt is lost; skip invalidation for pure visual frame/text edits.
     mutate(endpoint: string, body: Data, timeout: number, call: Call) {
       return exclusive(call, async (_, q, commit) => {
-        if (q && (q.progress.index > 0 || q.progress.placed.length)) {
+        if (q && !isCosmeticOnlyMutation(endpoint, body) && (q.progress.index > 0 || q.progress.placed.length)) {
           invalidate(q, "图面已编辑，请用 reviewed 核对已施工的全部网络。");
           commit(q);
         }
@@ -170,12 +185,25 @@ export function registerSchScript(pi: ExtensionAPI, post: Post, boundPage: strin
       if (busy.size) return failure("仍有图页工具正在执行，等待回执后再提交。");
       for (const page of queues.keys()) {
         const receipt = await exclusive({ ...call, page }, async (_, q, commit) => {
-          if (!q || current(q)) return failure("仍有施工块未验收，不能提交完工。", q);
+          if (!q) return { ok: true };
           if (changed(q, call.cwd)) return failure("蓝图已变更或不可读，请重新核对。", q);
-          if (!await verify(q, page, call)) {
+          // If all blocks' parts are placed and the final block is ONLY waiting on a post-edit recheck
+          // (no unresolved electrical_issues from an earlier failed review), auto-verify right here instead
+          // of forcing a redundant `block_action="reviewed"` round-trip before `submit_artifact`!
+          const canAutoVerifyFinalRecheck =
+            Boolean(current(q)) &&
+            q.progress.index === q.plan.batches.length - 1 &&
+            pending(q).length === 0 &&
+            q.progress.recheck === true &&
+            !(q.progress.issues && q.progress.issues.length > 0);
+          if (current(q) && !canAutoVerifyFinalRecheck) {
+            return failure("仍有施工块未验收，不能提交完工。", q);
+          }
+          if (!await verify(q, page, call, "advance")) {
             commit(q);
             return failure("提交前图面复核失败，已恢复最后一块的验收。", q);
           }
+          if (canAutoVerifyFinalRecheck) commit(q);
           return { ok: true };
         });
         if (receipt.ok !== true) return receipt;

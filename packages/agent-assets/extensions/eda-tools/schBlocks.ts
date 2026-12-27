@@ -77,16 +77,17 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
       strings(result.errors).length || !micro.length || !parts.length || !nets.length) return;
   const refs = new Set(parts.map(p => key(p.ref)));
   if (refs.size !== parts.length || refs.has("")) return;
+  const MAX_BATCH_PARTS = 14;
   const owner = new Map<string, number>();
   const batches: Batch[] = [];
   let lastLogical: unknown;
   for (const block of micro) {
     const members = strings(block.refs).map(key);
-    if (!members.length || members.length > 8) return;
-    // Rejoin a small tail (e.g. the last bypass capacitor) with its own logical block.
+    if (!members.length || members.length > MAX_BATCH_PARTS) return;
+    // Rejoin a small tail (e.g. the last bypass capacitor or split segment resistor bank) with its own logical block.
     const prev = batches.at(-1);
     if (!prev || block.logical_block_id == null || lastLogical !== block.logical_block_id ||
-        prev.refs.length + members.length > 8) batches.push({ refs: [], work: [], deferred: [] });
+        prev.refs.length + members.length > MAX_BATCH_PARTS) batches.push({ refs: [], work: [], deferred: [] });
     lastLogical = block.logical_block_id;
     for (const ref of members) {
       if (!refs.has(ref) || owner.has(ref)) return;
@@ -281,11 +282,12 @@ export function reconcilePlacement(q: Queue, snapshot: Row, page: string, uuid: 
   }
 }
 
+const isCoordSpec = (s: string) => /^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(s.trim());
 export function pinsIn(input: Row) {
   const pins = [...rows(input.nets), ...rows(input.flags), ...rows(input.ports)]
     .flatMap(x => [...strings(x.pins), ...(typeof x.pin === "string" ? [x.pin] : [])]);
   for (const wire of rows(input.wires)) pins.push(String(wire.from), String(wire.to));
-  return pins.map(key);
+  return pins.filter(p => !isCoordSpec(p)).map(key);
 }
 export function guardConnect(q: Queue, input: Row): string | undefined {
   if (pending(q).length && !q.progress.recheck) return "先完成本块放置，读取真实引脚再连线。";
@@ -295,7 +297,10 @@ export function guardConnect(q: Queue, input: Row): string | undefined {
   if (strings(input.no_connect).some(p => required.has(key(p)) || required.has(basePin(p)))) return "蓝图要求连接的引脚不能标记 NC。";
   if ([...pinsIn(input), ...strings(input.no_connect)].some(p => future.has(refOf(p)))) return "引脚尚未落位，请延后跨块连线。";
   for (const item of [...rows(input.flags), ...rows(input.ports), ...rows(input.nets), ...rows(input.wires)]) {
-    const pins = [...strings(item.pins), item.pin, item.from, item.to].filter((p): p is string => typeof p === "string").map(key);
+    const pins = [...strings(item.pins), item.pin, item.from, item.to]
+      .filter((p): p is string => typeof p === "string" && !isCoordSpec(p))
+      .map(key);
+    if (pins.length === 0) continue;
     const pinBases = new Set(pins.map(basePin));
     const targets = allWork.filter(w => w.pins.some(pin => pins.includes(key(pin)) || pinBases.has(basePin(pin))));
     if (new Set(targets.map(w => key(w.name))).size > 1 || targets.some(w => item.net && key(String(item.net)) !== key(w.name))) {
@@ -393,6 +398,8 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
   const verified: string[] = [];
   for (const w of work) {
     const pins = w.pins.map(key);
+    // Never fail an earlier block's review over pins belonging to components not yet placed in `refs`
+    if (pins.some(p => !refs.includes(refOf(p)))) continue;
     const names = new Set(pins.map(p => pinNet(p)));
     const n = pinNet(pins[0]);
     const named = n && n !== "(NC)" && names.size === 1 &&
