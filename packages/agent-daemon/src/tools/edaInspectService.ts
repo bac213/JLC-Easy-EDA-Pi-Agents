@@ -1290,6 +1290,32 @@ function readTitleBlockNum(
  * via EasyEDA Pro's `dmt_Schematic.modifySchematicPageTitleBlock` with active-page switching,
  * 3-field normalization, defensive fallback across EDA kernel versions, and read-back verification.
  */
+/**
+ * Detect whether EasyEDA Pro's `titleBlockData` on a schematic page is ready for
+ * `dmt_Schematic.modifySchematicPageTitleBlock`.
+ * - Non-empty `titleBlockData` object => `true`.
+ * - Explicit empty object `{}` on a page with a sheet (`hasSheet !== false`) => `false`
+ *   (EasyEDA Pro kernel rejects `modifySchematicPageTitleBlock` with "明细表定义尚未就绪").
+ * - Omitted `titleBlockData` (e.g. minimal unit-test mocks) => `true` for backward compatibility.
+ */
+export function isTitleBlockDataReady(
+  pageInfo: Record<string, unknown> | null | undefined,
+  safeArea?: SheetSafeArea,
+): boolean {
+  if (!pageInfo || typeof pageInfo !== 'object') return true;
+  if (!('titleBlockData' in pageInfo) || pageInfo.titleBlockData === undefined || pageInfo.titleBlockData === null) {
+    return true;
+  }
+  if (typeof pageInfo.titleBlockData === 'object' && !Array.isArray(pageInfo.titleBlockData)) {
+    const keys = Object.keys(pageInfo.titleBlockData as Record<string, unknown>);
+    if (keys.length === 0) {
+      return safeArea?.has_sheet === false;
+    }
+    return true;
+  }
+  return true;
+}
+
 export async function configureSchematicPageProperties(
   bridge: EdaBridge,
   targetPage: string | undefined,
@@ -1307,6 +1333,8 @@ export async function configureSchematicPageProperties(
   show_border?: boolean;
   canvas?: SheetSafeArea;
   warning?: string;
+  title_block_uninitialized?: boolean;
+  retryable?: boolean;
   error?: string;
 }> {
   if (!props || typeof props !== 'object') {
@@ -1400,6 +1428,19 @@ export async function configureSchematicPageProperties(
     if (pageInfo) {
       pageUuid = pageUuid || str(pageInfo.uuid);
       pageName = pageName || str(pageInfo.name);
+    }
+  }
+
+  // If EasyEDA Pro returned an empty `titleBlockData: {}` (newly created/unopened sheet),
+  // attempt one openDocument + waitForDocumentReady cycle and re-read pageInfo to see if kernel initializes it.
+  if (pageInfo && !isTitleBlockDataReady(pageInfo) && pageUuid) {
+    await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
+    await bridge
+      .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 4000], 5000)
+      .catch(() => {});
+    const refreshed = await readLatestPageInfo();
+    if (refreshed) {
+      pageInfo = refreshed;
     }
   }
 
@@ -1548,16 +1589,34 @@ export async function configureSchematicPageProperties(
       }
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      const msg = err instanceof Error ? err.message : String(err);
+      // EasyEDA Pro kernel throws `TypeError: Cannot convert undefined or null to object` when
+      // modifying only `showTitleBlock` without a 2nd object argument `{}`: retry once with `[showTb, {}]`.
+      if (!hasData && /TypeError|cannot convert undefined or null to object/i.test(msg)) {
+        try {
+          const retryRes = await bridge.callEda(
+            'dmt_Schematic.modifySchematicPageTitleBlock',
+            [showTb, {}],
+            10000,
+          );
+          if (retryRes !== false) return { ok: true };
+          return { ok: false, error: 'dmt_Schematic.modifySchematicPageTitleBlock([showTb, {}]) 返回 false' };
+        } catch (retryErr) {
+          return { ok: false, error: retryErr instanceof Error ? retryErr.message : String(retryErr) };
+        }
+      }
+      return { ok: false, error: msg };
     }
   };
 
   const warnings: string[] = [];
   let appliedKeys = Object.keys(tbData);
   let writeRes = await invokeModify(showTitleBlockArg, appliedKeys.length > 0 ? tbData : undefined);
+  const isTitleBlockNotReadyErr = (errMsg?: string) =>
+    typeof errMsg === 'string' && /明细表定义尚未就绪/.test(errMsg);
 
   // Defensive fallbacks for EasyEDA Pro kernel strictness on `Size` / `Width` / `Height`:
-  if (!writeRes.ok && appliedKeys.length > 0) {
+  if (!writeRes.ok && appliedKeys.length > 0 && !isTitleBlockNotReadyErr(writeRes.error)) {
     // Fallback 1: if `Size` + `Width`/`Height` together triggered TypeError/INVALID_PARAM, send `Size` without Width/Height
     if (tbData['Size'] && (tbData['Width'] || tbData['Height'])) {
       const withoutWH: Record<string, TbEntry> = { ...tbData };
@@ -1594,11 +1653,22 @@ export async function configureSchematicPageProperties(
   }
 
   if (!writeRes.ok) {
+    const rawErr = writeRes.error ?? '未知错误';
+    if (isTitleBlockNotReadyErr(rawErr)) {
+      return {
+        ok: false,
+        ...(pageUuid ? { page_uuid: pageUuid } : {}),
+        ...(pageName ? { page_name: pageName } : {}),
+        title_block_uninitialized: true,
+        retryable: false,
+        error: `修改图页属性失败：${rawErr}。立创当前图页 titleBlockData 为空，API 无法修改图幅/明细表，重复重试无效；请勿循环重试 update_page，请直接在当前图幅安全区内排布（避开 title_block_bbox）或拆新页。`,
+      };
+    }
     return {
       ok: false,
       ...(pageUuid ? { page_uuid: pageUuid } : {}),
       ...(pageName ? { page_name: pageName } : {}),
-      error: `修改图页属性失败：${writeRes.error ?? '未知错误'}`,
+      error: `修改图页属性失败：${rawErr}`,
     };
   }
 
@@ -2350,11 +2420,12 @@ export async function getSchematicPageSummary(
       }
     }
 
-  const [curPageRes, compsRes, textsRes, wiresRes] = await Promise.allSettled([
+  const [curPageRes, compsRes, textsRes, wiresRes, rectsRes] = await Promise.allSettled([
     bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 6000),
     fetchAllSchematicComponents(bridge),
     bridge.callEda('sch_PrimitiveText.getAll', [], 8000),
     fetchAllSchematicWires(bridge),
+    bridge.callEda('sch_PrimitiveRectangle.getAll', [], 8000).catch(() => []),
   ]);
 
   if (compsRes.status === 'rejected') {
@@ -2377,6 +2448,10 @@ export async function getSchematicPageSummary(
       : [];
   rawWires =
     wiresRes.status === 'fulfilled' && Array.isArray(wiresRes.value) ? wiresRes.value : [];
+  const rawRects =
+    rectsRes.status === 'fulfilled' && Array.isArray(rectsRes.value)
+      ? (rectsRes.value as Array<Record<string, unknown>>)
+      : [];
 
   const filterLower = (options.filter ?? '').trim().toLowerCase();
   const includeCoords = options.include_coords === true;
@@ -2581,6 +2656,69 @@ export async function getSchematicPageSummary(
         .slice(0, limit)
     : undefined;
 
+  const parsedTextCoords = rawTexts
+    .map((t) => {
+      const primitiveId = str(t.primitiveId);
+      const content = str(t.content) || str(t.text);
+      const tx = Number(t.x);
+      const ty = Number(t.y);
+      if (!primitiveId || !content || !Number.isFinite(tx) || !Number.isFinite(ty)) return null;
+      return { primitiveId, content, x: roundHalf(tx), y: roundHalf(ty) };
+    })
+    .filter((t): t is NonNullable<typeof t> => t !== null);
+
+  const rects = rawRects
+    .map((r) => {
+      const primitiveId = str(r.primitiveId);
+      const topLeftX = Number(r.topLeftX);
+      const topLeftY = Number(r.topLeftY);
+      const width = Number(r.width);
+      const height = Number(r.height);
+      if (
+        !primitiveId ||
+        !Number.isFinite(topLeftX) ||
+        !Number.isFinite(topLeftY) ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height)
+      ) {
+        return null;
+      }
+      const rx = roundHalf(topLeftX);
+      const ry = roundHalf(topLeftY);
+      const rw = roundHalf(width);
+      const rh = roundHalf(height);
+      const minX = rx;
+      const maxX = roundHalf(rx + rw);
+      const maxY = ry;
+      const minY = roundHalf(ry - rh);
+      // Pair header title & description texts sitting immediately above the rectangle's top edge
+      const headers = parsedTextCoords
+        .filter(
+          (t) =>
+            t.x >= minX - 10 &&
+            t.x <= maxX &&
+            t.y >= maxY - 5 &&
+            t.y <= maxY + 42,
+        )
+        .sort((a, b) => b.y - a.y);
+      const titleText = headers[0];
+      const descText = headers.length >= 2 ? headers[1] : undefined;
+      return {
+        primitiveId,
+        topLeftX: rx,
+        topLeftY: ry,
+        width: rw,
+        height: rh,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        ...(titleText ? { title_text_id: titleText.primitiveId, title: titleText.content } : {}),
+        ...(descText ? { description_text_id: descText.primitiveId } : {}),
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+
   const hasSamePagePairedPorts = netports.some((p) => p.same_page_paired);
   const truncated = parts.length > limit;
   return {
@@ -2601,6 +2739,7 @@ export async function getSchematicPageSummary(
       netports_unique: netports.length,
       wires: rawWires.length,
       texts: texts.length,
+      rects: rects.length,
     },
     ...(dnpParts.length > 0
       ? {
@@ -2628,6 +2767,7 @@ export async function getSchematicPageSummary(
       })),
     netports,
     ...(wiresSummary ? { wires: wiresSummary } : {}),
+    ...(rects.length > 0 ? { rects } : {}),
     texts,
   };
   } finally {
@@ -2970,12 +3110,15 @@ export async function queryNetlist(
 
 export async function runDrcCheck(
   bridge: EdaBridge,
-  options: { strict?: boolean; target_page?: string } = {},
+  options: { strict?: boolean; target_page?: string; refresh?: boolean } = {},
 ) {
   const pcbTabSnap = await captureActivePcbTabSnapshot(bridge);
   try {
   const strict = options.strict === true;
   const targetPageReq = (options.target_page ?? '').trim();
+  if (options.refresh === true) {
+    clearNetlistCache();
+  }
   const [drcRes, pagesRes] = await Promise.allSettled([
     bridge.callEda('sch_Drc.check', [strict, false, true], 20000),
     bridge.callEda('dmt_Schematic.getAllSchematicPagesInfo', [], 6000),
@@ -3022,10 +3165,116 @@ export async function runDrcCheck(
     ? (drcRes.value as Array<Record<string, unknown>>)
     : [];
 
+  // Enrich DRC primitives with coordinates (direct or looked up from live page parts/wires)
+  // and annotate `$1Nxx` auto-nets that no longer exist in the live netlist as suspected stale DRC snapshots.
+  const AUTO_NET_TOKEN_RE = /\$1N\d+/gi;
+  let needCoordLookup = false;
+  let needStaleNetCheck = false;
+  for (const row of rawList) {
+    const rawPrims = Array.isArray(row.primitives) ? (row.primitives as Array<Record<string, unknown>>) : [];
+    for (const p of rawPrims) {
+      const hasXY = typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y);
+      if (!hasXY && str(p.primitiveId)) needCoordLookup = true;
+      const nm = str(p.name);
+      if (nm && /\$1N\d+/i.test(nm)) needStaleNetCheck = true;
+    }
+  }
+
+  const coordByPid = new Map<string, { x: number; y: number }>();
+  let liveNetNamesUpper: Set<string> | null = null;
+  if (needCoordLookup || needStaleNetCheck) {
+    const [compsRes, wiresRes, nlRes] = await Promise.allSettled([
+      needCoordLookup ? fetchAllSchematicComponents(bridge).catch(() => []) : Promise.resolve([]),
+      needCoordLookup ? fetchAllSchematicWires(bridge).catch(() => []) : Promise.resolve([]),
+      needStaleNetCheck ? getParsedNetlist(bridge, options.refresh === true).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (compsRes.status === 'fulfilled' && Array.isArray(compsRes.value)) {
+      for (const c of compsRes.value as Array<Record<string, unknown>>) {
+        const pid = str(c.primitiveId);
+        const cx = Number(c.x);
+        const cy = Number(c.y);
+        if (pid && Number.isFinite(cx) && Number.isFinite(cy)) {
+          coordByPid.set(pid, { x: roundHalf(cx), y: roundHalf(cy) });
+        }
+      }
+    }
+    if (wiresRes.status === 'fulfilled' && Array.isArray(wiresRes.value)) {
+      for (const w of wiresRes.value as Array<Record<string, unknown>>) {
+        const pid = str(w.primitiveId || w.id);
+        if (!pid || coordByPid.has(pid)) continue;
+        const line = w.line;
+        let flat: number[] = [];
+        if (Array.isArray(line)) {
+          flat = Array.isArray(line[0])
+            ? (line[0] as unknown[]).map(Number)
+            : (line as unknown[]).map(Number);
+        }
+        if (flat.length >= 4 && flat.slice(0, 4).every(Number.isFinite)) {
+          coordByPid.set(pid, {
+            x: roundHalf((flat[0] + flat[2]) / 2),
+            y: roundHalf((flat[1] + flat[3]) / 2),
+          });
+        }
+      }
+    }
+    if (nlRes.status === 'fulfilled' && nlRes.value) {
+      liveNetNamesUpper = new Set<string>(
+        Array.from(nlRes.value.nets.keys()).map((n) => n.trim().toUpperCase()),
+      );
+    }
+  }
+
+  type DrcItem = {
+    page?: string;
+    name?: string;
+    primitiveId?: string;
+    x?: number;
+    y?: number;
+    stale_net_suspected?: boolean;
+    stale_net_note?: string;
+  };
   type DrcEntry = {
     rule: string;
     count: number;
-    items: Array<{ page?: string; name?: string; primitiveId?: string }>;
+    items: DrcItem[];
+  };
+
+  let staleNetCount = 0;
+  const buildDrcItem = (p: Record<string, unknown>): DrcItem => {
+    const sheetUuid = str(p.sheet);
+    const page = pageMap.get(sheetUuid) ?? (sheetUuid || undefined);
+    const name = str(p.name) || undefined;
+    const primitiveId = str(p.primitiveId) || undefined;
+    let x = typeof p.x === 'number' && Number.isFinite(p.x) ? roundHalf(p.x) : undefined;
+    let y = typeof p.y === 'number' && Number.isFinite(p.y) ? roundHalf(p.y) : undefined;
+    if ((x === undefined || y === undefined) && primitiveId) {
+      const hit = coordByPid.get(primitiveId);
+      if (hit) {
+        x = hit.x;
+        y = hit.y;
+      }
+    }
+    let staleNetSuspected = false;
+    if (name && liveNetNamesUpper) {
+      const tokens = name.match(AUTO_NET_TOKEN_RE);
+      if (tokens && tokens.length > 0 && tokens.every((tok) => !liveNetNamesUpper!.has(tok.toUpperCase()))) {
+        staleNetSuspected = true;
+        staleNetCount++;
+      }
+    }
+    return {
+      ...(page ? { page } : {}),
+      ...(name ? { name } : {}),
+      ...(primitiveId ? { primitiveId } : {}),
+      ...(x !== undefined && y !== undefined ? { x, y } : {}),
+      ...(staleNetSuspected
+        ? {
+            stale_net_suspected: true,
+            stale_net_note:
+              '该 $1Nxx 自动网名在实时网表中已不存在，疑似立创 DRC 缓存旧快照，可保存图页后复检或以实时网表为准',
+          }
+        : {}),
+    };
   };
 
   const errors: DrcEntry[] = [];
@@ -3052,33 +3301,19 @@ export async function runDrcCheck(
     const rawPrims = Array.isArray(row.primitives)
       ? (row.primitives as Array<Record<string, unknown>>)
       : [];
-    const items = rawPrims.slice(0, 30).map((p) => {
-      const sheetUuid = str(p.sheet);
-      const page = pageMap.get(sheetUuid) ?? (sheetUuid || undefined);
-      const name = str(p.name) || undefined;
-      const primitiveId = str(p.primitiveId) || undefined;
-      return {
-        ...(page ? { page } : {}),
-        ...(name ? { name } : {}),
-        ...(primitiveId ? { primitiveId } : {}),
-      };
-    });
+    const items = rawPrims.slice(0, 30).map((p) => buildDrcItem(p));
     const entry: DrcEntry = { rule, count: rawPrims.length, items };
     const isErr = type === 'error' || type === 'fatalerror';
     if (isErr) errors.push(entry);
     else warnings.push(entry);
 
     if (targetPageReq) {
-      const onTarget: Array<{ page?: string; name?: string; primitiveId?: string }> = [];
-      const onOther: Array<{ page?: string; name?: string; primitiveId?: string }> = [];
+      const onTarget: DrcItem[] = [];
+      const onOther: DrcItem[] = [];
       for (const p of rawPrims) {
         const sheetUuid = str(p.sheet);
         const page = pageMap.get(sheetUuid) ?? (sheetUuid || undefined);
-        const item = {
-          ...(page ? { page } : {}),
-          ...(str(p.name) ? { name: str(p.name) } : {}),
-          ...(str(p.primitiveId) ? { primitiveId: str(p.primitiveId) } : {}),
-        };
+        const item = buildDrcItem(p);
         if (matchesTargetPage(sheetUuid, page)) onTarget.push(item);
         else onOther.push(item);
       }
@@ -3118,6 +3353,12 @@ export async function runDrcCheck(
     warning_count: warnings.length,
     errors,
     warnings,
+    ...(staleNetCount > 0
+      ? {
+          stale_net_notice:
+            '部分 DRC 条目引用的 $1Nxx 自动网名在实时网表中已不存在（已标 stale_net_suspected:true），疑似立创 DRC 缓存旧快照，请以实时网表核验为准勿循环改线。',
+        }
+      : {}),
     ...(targetPageReq
       ? {
           target_page: resolvedTargetPageName ?? targetPageReq,
@@ -4466,7 +4707,7 @@ export function buildEdaRpcHint(method: string, rawError: string): string | unde
     return '提示：嘉立创 EDA Pro 中没有 getAllByPrimitiveId / getByPrimitiveId！按单个图元 ID 查询器件/旗标/端口的合法 API 是 sch_PrimitiveComponent.get(primitiveId)，按类型拿 ID 列表是 sch_PrimitiveComponent.getAllPrimitiveId("part"|"netflag"|"netport")；查引脚请用 eda_component_pins，查全页旗标/端口 ID 请用 eda_schematic_summary(include_coords=true)。';
   }
   if (/invalid eda api namespace|is not a function/i.test(rawError)) {
-    return '提示：常用合法只读 API 包括 dmt_Project.getCurrentProjectInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_SelectControl.getCurrentDocumentInfo、sch_PrimitiveComponent.get(primitiveId)、sch_PrimitiveComponent.getAllPrimitiveId("part"|"netflag"|"netport")、sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_Drc.check、lib_Device.getByLcscIds、lib_Symbol.getGeometry。日常查图优先使用 eda_project_overview / eda_schematic_summary(include_coords=true) / eda_netlist_query / eda_component_pins。';
+    return '提示：常用合法只读 API 包括 dmt_Project.getCurrentProjectInfo、dmt_Schematic.getAllSchematicPagesInfo、dmt_Schematic.getCurrentSchematicPageInfo、dmt_SelectControl.getCurrentDocumentInfo、sch_PrimitiveComponent.get(primitiveId)、sch_PrimitiveComponent.getAllPrimitiveId("part"|"netflag"|"netport")、sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId)、sch_PrimitiveWire.getAll、sch_PrimitiveText.getAll、sch_PrimitiveRectangle.getAll、sch_Drc.check、lib_Device.getByLcscIds、lib_Symbol.getGeometry。日常查图优先使用 eda_project_overview / eda_schematic_summary(include_coords=true) / eda_netlist_query / eda_component_pins。';
   }
   return undefined;
 }

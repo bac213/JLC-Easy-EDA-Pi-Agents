@@ -148,6 +148,8 @@ import {
   searchDesignSchemesHybrid,
   searchPairedSubmodules,
   searchPairedSubmodulesHybrid,
+  searchProjectSchemes,
+  searchRecurringPitfalls,
   type DistilledDomain,
 } from './tools/distilledRagPack.js';
 import {
@@ -1227,6 +1229,7 @@ export async function startDaemon(
     '/api/parts/radar',
     '/api/vision/analyze',
     '/api/web/search',
+    '/api/search/web',
     '/api/eda/cli/doc',
     '/api/eda/pcb/overview',
     '/api/eda/pcb/handoff/scan',
@@ -7023,6 +7026,7 @@ export async function startDaemon(
         if (urlPath === '/api/eda/inspect/drc') {
           const result = await runDrcCheck(bridge, {
             strict: body.strict === true,
+            refresh: body.refresh === true,
             target_page:
               typeof body.target_page === 'string'
                 ? body.target_page
@@ -8022,9 +8026,15 @@ export async function startDaemon(
           return;
         }
         if (urlPath === '/api/knowledge/distilled' && req.method === 'GET') {
-          // Read-only browse of the distilled dual-RAG pack (submodules / schemes) for the Pinion panel.
+          // Read-only browse of the distilled RAG pack (submodules / schemes / project_schemes) for the Pinion panel.
           const sp = reqUrl.searchParams;
-          const collection = sp.get('collection')?.trim() === 'schemes' ? 'schemes' : 'submodules';
+          const rawCol = sp.get('collection')?.trim();
+          const collection =
+            rawCol === 'schemes'
+              ? 'schemes'
+              : rawCol === 'project_schemes'
+                ? 'project_schemes'
+                : 'submodules';
           const result = browseDistilledPack({
             collection,
             query: sp.get('query')?.trim() || undefined,
@@ -8220,11 +8230,21 @@ export async function startDaemon(
             ? await searchDesignSchemesHybrid(query, searchOpts)
             : searchDesignSchemes(query, searchOpts);
           const includeCompact = body.compact_context === true;
+          const includeProjects = body.include_projects !== false;
+          const projectLimit = clampKnowledgeLimit(body.project_limit, 2, 6);
+          const projRes =
+            includeProjects && query
+              ? searchProjectSchemes(query, {
+                  limit: projectLimit,
+                  ...(packPath ? { packPath } : {}),
+                })
+              : null;
           sendJson(200, {
             ok: true,
             limit,
             max_limit: MAX_KNOWLEDGE_SEARCH_LIMIT,
             ...res,
+            ...(projRes && projRes.hits.length > 0 ? { project_schemes: projRes.hits } : {}),
             meta: getDistilledRagPackMeta(packPath),
             ...(includeCompact ? { compact_context: formatCompactRagContext(res.hits) } : {}),
           });
@@ -8764,6 +8784,25 @@ export async function startDaemon(
             }
           }
 
+          // Optional cross-project high-frequency recurring pitfalls radar (Apache-2.0 Top-1500)
+          const recurringPitfalls =
+            query && body.include_recurring_pitfalls !== false && kind !== 'guideline'
+              ? (() => {
+                  const kinds: string[] = [];
+                  if (stageFilterSet.size > 0) {
+                    if (stageFilterSet.has('pcb')) kinds.push('pcb_defect', 'review_pitfall');
+                    if (stageFilterSet.has('script') || stageFilterSet.has('audit') || stageFilterSet.has('validate')) {
+                      kinds.push('sch_defect', 'review_pitfall');
+                    }
+                  }
+                  const pRes = searchRecurringPitfalls(query, {
+                    ...(kinds.length > 0 ? { kinds: Array.from(new Set(kinds)) } : {}),
+                    limit: 3,
+                  });
+                  return pRes.hits.length > 0 ? pRes.hits : undefined;
+                })()
+              : undefined;
+
           // Wave-4C S2 (Reflexion audit): search results are read-only retrieval, NEVER auto-counted as adopted!
           sendJson(200, {
             ok: true,
@@ -8772,6 +8811,7 @@ export async function startDaemon(
             limit,
             reranked,
             ...(degradedReason ? { degraded_reason: degradedReason } : {}),
+            ...(recurringPitfalls ? { recurring_pitfalls: recurringPitfalls } : {}),
             lessons: finalHits.map((h) => ({
               lesson_id: h.lesson.lesson_id,
               kind: h.lesson.kind,
@@ -8964,11 +9004,16 @@ export async function startDaemon(
       return;
     }
 
-    if (urlPath === '/api/web/search' && req.method === 'POST') {
+    if ((urlPath === '/api/web/search' || urlPath === '/api/search/web') && req.method === 'POST') {
       try {
         const body = await readJsonBody();
         const cwd =
           typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const rawMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : undefined;
+        const mode =
+          rawMode === 'auto' || rawMode === 'module' || rawMode === 'datasheet'
+            ? rawMode
+            : undefined;
         const result = await unifiedWebSearch({
           query: typeof body.query === 'string' ? body.query : undefined,
           limit: typeof body.limit === 'number' ? body.limit : 5,
@@ -8977,7 +9022,9 @@ export async function startDaemon(
           engines: Array.isArray(body.engines) ? body.engines.map(String) : undefined,
           max_content_chars:
             typeof body.max_content_chars === 'number' ? body.max_content_chars : undefined,
+          mode,
           cwd,
+          bypass_cooldown: body.bypass_cooldown === true,
         });
         sendJson(200, result);
       } catch (err) {

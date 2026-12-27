@@ -1098,13 +1098,10 @@ test('8. schScriptAgent supports block_action=sandbox (with BOM guard) followed 
 // 9. Smart Wire Net-Name Policy: Silent Local Ties vs Key Direct Buses + No 3x Repeat
 // ============================================================================
 
-test('9. Local direct ties suppress noisy labels (HOUR_T_*_OUT/MID), key buses get 1 horizontal label, and wire_paths never repeat 3x', async () => {
-  // 1. Unit check classifier
-  for (const noisy of ['HOUR_T_F_OUT', 'HOUR_T_G_OUT', 'HOUR_T_F_MID', 'HOUR_T_A_MID', 'SET_MIN_NODE', 'XTAL_MID', 'LED_K', 'RC_FILT']) {
-    assert.equal(shouldAutoLabelLocalDirectNet(noisy), false, `ordinary local tie ${noisy} must stay unnamed`);
-  }
-  for (const keyBus of ['I2C_SCL', 'I2C_SDA', 'CLK_1HZ', 'SPI_MOSI', 'UART_TX', 'USB_DP', 'CC1', 'SYS_RST', 'PWM_OUT', 'VBUS_SENSE']) {
-    assert.equal(shouldAutoLabelLocalDirectNet(keyBus), true, `key direct bus ${keyBus} should keep wire net name`);
+test('9. All wires default to clean unnamed green lines (even key buses), and explicit show_label:true stamps at most 1 horizontal label', async () => {
+  // 1. Unit check classifier: ALL nets default to unnamed (false)
+  for (const net of ['HOUR_T_F_OUT', 'HOUR_T_G_OUT', 'HOUR_T_F_MID', 'HOUR_T_A_MID', 'SET_MIN_NODE', 'XTAL_MID', 'LED_K', 'RC_FILT', 'I2C_SCL', 'I2C_SDA', 'CLK_1HZ', 'SPI_MOSI', 'UART_TX', 'USB_DP', 'CC1', 'SYS_RST', 'PWM_OUT', 'VBUS_SENSE', 'OLED_EN_N', 'SWD_SWDIO', 'MCU_NRST', 'BOOT0']) {
+    assert.equal(shouldAutoLabelLocalDirectNet(net), false, `wire net ${net} must default to unnamed`);
   }
 
   // 2. End-to-end connectSchematicNets: 3-segment L/Z wires for ordinary ties vs key bus + explicit show_label override
@@ -1206,19 +1203,17 @@ test('9. Local direct ties suppress noisy labels (HOUR_T_*_OUT/MID), key buses g
   assert.equal(res.ok, true, `connect failed: ${JSON.stringify(res.errors)}`);
 
   const labeled = createdWires.filter((w) => typeof w.net === 'string' && w.net.length > 0);
-  // Ordinary local ties & show_label=false MUST NOT have any blue wire net text!
+  // ALL wires without explicit show_label:true (including key buses like I2C_SCL) MUST stay clean unnamed green lines!
   assert.equal(labeled.filter((w) => w.net === 'HOUR_T_F_OUT').length, 0, 'HOUR_T_F_OUT must be clean unnamed wire');
   assert.equal(labeled.filter((w) => w.net === 'HOUR_T_F_MID').length, 0, 'HOUR_T_F_MID must be clean unnamed wire');
+  assert.equal(labeled.filter((w) => w.net === 'I2C_SCL').length, 0, 'I2C_SCL must default to clean unnamed wire');
   assert.equal(labeled.filter((w) => w.net === 'CLK_1HZ').length, 0, 'show_label=false must suppress CLK_1HZ');
 
-  // Key direct bus I2C_SCL & explicit show_label=true CUSTOM_SIG MUST appear EXACTLY ONCE on a horizontal segment!
-  const sclLabels = labeled.filter((w) => w.net === 'I2C_SCL');
-  assert.equal(sclLabels.length, 1, `I2C_SCL must appear exactly once, got ${JSON.stringify(sclLabels)}`);
-  assert.equal(sclLabels[0].line.length, 4, 'labeled segment must be a single 4-number segment (not flat polyline)');
-  assert.ok(Math.abs(sclLabels[0].line[1] - sclLabels[0].line[3]) <= 0.5, 'I2C_SCL label must sit on a horizontal segment');
-
+  // Explicit show_label=true CUSTOM_SIG MUST appear EXACTLY ONCE on a horizontal segment!
   const customLabels = labeled.filter((w) => w.net === 'CUSTOM_SIG');
   assert.equal(customLabels.length, 1, `show_label=true CUSTOM_SIG must appear once, got ${JSON.stringify(customLabels)}`);
+  assert.equal(customLabels[0].line.length, 4, 'labeled segment must be a single 4-number segment (not flat polyline)');
+  assert.ok(Math.abs(customLabels[0].line[1] - customLabels[0].line[3]) <= 0.5, 'CUSTOM_SIG label must sit on a horizontal segment');
 
   // 3. Verify sandboxSchBlock wire_paths splits multi-point polylines per segment & never stamps 3x!
   clearSchSandboxCache();
@@ -1263,16 +1258,18 @@ test('9. Local direct ties suppress noisy labels (HOUR_T_*_OUT/MID), key buses g
     wire_paths: [
       { net: 'HOUR_T_F_OUT', points: [[240, 320], [260, 320], [260, 380], [400, 380]] },
       { net: 'CLK_1HZ', points: [[240, 300], [270, 300], [270, 260], [480, 260]] },
+      { net: 'I2C_SCL', show_label: true, points: [[240, 280], [280, 280], [280, 240], [480, 240]] },
     ],
   });
   assert.equal(sb.ok, true, `sandbox failed: ${sb.error}`);
   const { getSchBlockSandboxSnapshot } = await import('../dist/tools/schBlockSandbox.js');
   const snap = getSchBlockSandboxSnapshot('P_WP', 1);
   assert.ok(snap, 'sandbox snapshot must exist');
-  // 3 segments for HOUR_T_F_OUT + 3 segments for CLK_1HZ = 6 discrete 4-number segments
-  assert.equal(snap.wires.length, 6, `expected 6 discrete segments, got ${snap.wires.length}`);
+  // 3 segments per wire_path * 3 = 9 discrete 4-number segments
+  assert.equal(snap.wires.length, 9, `expected 9 discrete segments, got ${snap.wires.length}`);
   assert.equal(snap.wires.filter((w) => w.net === 'HOUR_T_F_OUT').length, 0, 'wire_paths HOUR_T_F_OUT must have 0 labels');
-  const clkSegs = snap.wires.filter((w) => w.net === 'CLK_1HZ');
-  assert.equal(clkSegs.length, 1, `wire_paths CLK_1HZ must stamp label on ONLY 1 horizontal segment, got ${JSON.stringify(clkSegs)}`);
-  assert.deepEqual(clkSegs[0].line, [270, 260, 480, 260], 'CLK_1HZ label must land on the longest horizontal segment');
+  assert.equal(snap.wires.filter((w) => w.net === 'CLK_1HZ').length, 0, 'wire_paths CLK_1HZ must default to 0 labels');
+  const sclSegs = snap.wires.filter((w) => w.net === 'I2C_SCL');
+  assert.equal(sclSegs.length, 1, `explicit show_label=true wire_path must stamp label on ONLY 1 horizontal segment, got ${JSON.stringify(sclSegs)}`);
+  assert.deepEqual(sclSegs[0].line, [280, 240, 480, 240], 'I2C_SCL label must land on the longest horizontal segment');
 });

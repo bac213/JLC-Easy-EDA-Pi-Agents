@@ -15,8 +15,9 @@ import {
   placeSchematicComponents,
   pruneDeadStubSegmentsFromPolyline,
 } from '../dist/tools/edaSchematicWriteService.js';
-import { sandboxSchBlock } from '../dist/tools/schBlockSandbox.js';
+import { commitSchBlockSandbox, sandboxSchBlock } from '../dist/tools/schBlockSandbox.js';
 import { renderSchematicPage } from '../dist/tools/edaInspectService.js';
+import { auditSchematic } from '../dist/tools/edaAuditTidyService.js';
 import { runDraftJudgeAdvisor } from '../dist/tools/schNeuralAdvisor.js';
 
 const loader = register({ namespace: 'sch-t5-fixes' });
@@ -330,9 +331,9 @@ test('P1-4 & P1-7: flags honor `at` + forced `orientation`, U13 3/4 rises uprigh
       { at: '300,520', net: 'VDD_5V', orientation: 'up' },
     ],
     wires: [
-      // Two super-close horizontal key bus wires (y=420 and y=415, only 5 units apart!) -> second label overlaps first!
-      { from: 'U13.13', to: 'DS1.7', net: 'I2C_SCL' },
-      { from: 'U13.12', to: 'DS1.6', net: 'I2C_SDA' },
+      // Two super-close horizontal wires explicitly opted into show_label:true (y=420 and y=415, only 5 units apart!) -> second label overlaps first!
+      { from: 'U13.13', to: 'DS1.7', net: 'I2C_SCL', show_label: true },
+      { from: 'U13.12', to: 'DS1.6', net: 'I2C_SDA', show_label: true },
     ],
     use_draft_judge: false,
   });
@@ -623,4 +624,296 @@ test('P2-9b: renderSchematicPage accepts refs[] group auto-crop covering distant
   assert.equal(res.ok, true);
   assert.ok(renderedRegion, 'renderRegion must be invoked with auto-cropped group region');
   assert.ok(renderedRegion.minX <= 160 - 100 && renderedRegion.maxX >= 1340 + 100, `Expected full U13..DS1 span, got ${JSON.stringify(renderedRegion)}`);
+});
+
+// ===========================================================================
+// 7. SCH regressions: 10x duplicate VBAT_PROT label, parallel cap U-arch, commit missing-part guard
+// ===========================================================================
+
+test('SCH-REG-1: explicit show_label:false & per-island dedup prevent 10x duplicate VBAT_PROT wire labels', async () => {
+  const createdWires = [];
+  const bridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg-1', name: 'P1' };
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return [{ uuid: 'pg-1', name: 'P1' }];
+      if (method === 'sch_PrimitiveComponent.getAll') return [];
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      if (method === 'sch_PrimitiveWire.create') {
+        createdWires.push({ line: args[0], net: args[1] });
+        return { primitiveId: `w-${createdWires.length}` };
+      }
+      return undefined;
+    },
+  };
+
+  // Case A: 5 connected VBAT_PROT segments WITHOUT show_label -> 0 net labels stamped (global default-off)!
+  const resHidden = await connectSchematicNets(bridge, {
+    wires: [
+      { from: '370,710', to: '470,710', net: 'VBAT_PROT' },
+      { from: '470,710', to: '540,710', net: 'VBAT_PROT' },
+      { from: '540,710', to: '610,710', net: 'VBAT_PROT' },
+      { from: '510,750', to: '510,710', net: 'VBAT_PROT' },
+      { from: '610,710', to: '610,690', net: 'VBAT_PROT' },
+    ],
+  });
+  assert.equal(resHidden.ok, true);
+  assert.equal(createdWires.length, 5);
+  assert.equal(
+    createdWires.filter((w) => Boolean(w.net)).length,
+    0,
+    `default wires must suppress ALL net labels even for multi-segment bare coords, got ${JSON.stringify(createdWires)}`,
+  );
+
+  // Case B: Same connected VBAT_PROT segments WITH explicit show_label:true -> AT MOST 1 horizontal label (never 5x, never vertical!)
+  createdWires.length = 0;
+  const resDedup = await connectSchematicNets(bridge, {
+    wires: [
+      { from: '510,750', to: '510,710', net: 'VBAT_PROT', show_label: true }, // vertical stub first!
+      { from: '370,710', to: '470,710', net: 'VBAT_PROT', show_label: true },
+      { from: '470,710', to: '540,710', net: 'VBAT_PROT', show_label: true },
+      { from: '540,710', to: '610,710', net: 'VBAT_PROT', show_label: true },
+      { from: '610,710', to: '610,690', net: 'VBAT_PROT', show_label: true },
+    ],
+  });
+  assert.equal(resDedup.ok, true);
+  const labeled = createdWires.filter((w) => Boolean(w.net));
+  assert.equal(labeled.length, 1, `connected VBAT_PROT island must stamp AT MOST 1 label, got ${JSON.stringify(labeled)}`);
+  assert.equal(labeled[0].line[1], labeled[0].line[3], `single label must sit on a HORIZONTAL trunk, got ${JSON.stringify(labeled[0])}`);
+});
+
+test('SCH-REG-2: default nets[] between parallel vertical shunt caps C8.1->C9.1 runs straight horizontally without upward U-arch', async () => {
+  const createdWires = [];
+  const parts = [
+    { primitiveId: 'p-u1', designator: 'U1', componentType: 'part', x: 1005, y: 700, rotation: 0 },
+    { primitiveId: 'p-c8', designator: 'C8', componentType: 'part', x: 1120, y: 685, rotation: 270 },
+    { primitiveId: 'p-c9', designator: 'C9', componentType: 'part', x: 1190, y: 685, rotation: 270 },
+    { primitiveId: 'p-tp2', designator: 'TP2', componentType: 'part', x: 1380, y: 705, rotation: 0 },
+  ];
+  const pinMap = {
+    'p-u1': [
+      { pinNumber: '1', x: 960, y: 710, rotation: 180 },
+      { pinNumber: '2', x: 960, y: 700, rotation: 180 },
+      { pinNumber: '3', x: 960, y: 690, rotation: 180 },
+      { pinNumber: '4', x: 1050, y: 695, rotation: 0 },
+      { pinNumber: '5', x: 1050, y: 705, rotation: 0 },
+    ],
+    'p-c8': [
+      { pinNumber: '1', x: 1120, y: 705, rotation: 90 },
+      { pinNumber: '2', x: 1120, y: 665, rotation: 270 },
+    ],
+    'p-c9': [
+      { pinNumber: '1', x: 1190, y: 705, rotation: 90 },
+      { pinNumber: '2', x: 1190, y: 665, rotation: 270 },
+    ],
+    'p-tp2': [{ pinNumber: '1', x: 1360, y: 705, rotation: 180 }],
+  };
+  const bridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg-1', name: 'P1' };
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return [{ uuid: 'pg-1', name: 'P1' }];
+      if (method === 'sch_PrimitiveComponent.getAll') return parts;
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') return pinMap[args[0]] ?? [];
+      if (method === 'sch_PrimitiveWire.getAll') return [];
+      if (method === 'sch_PrimitiveWire.create') {
+        createdWires.push(args[0]);
+        return { primitiveId: `w-${createdWires.length}` };
+      }
+      return undefined;
+    },
+  };
+
+  const res = await connectSchematicNets(bridge, {
+    nets: [{ net: 'VDD_SYS', pins: ['U1.5', 'C8.1', 'C9.1', 'TP2.1'], show_label: false }],
+  });
+  assert.equal(res.ok, true);
+  assert.ok(createdWires.length >= 3, `expected >=3 straight segments, got ${JSON.stringify(createdWires)}`);
+  // Every single Y coordinate across U1.5 -> C8.1 -> C9.1 -> TP2.1 must stay strictly at y=705 (ZERO upward U-arch to y=720!)
+  for (const line of createdWires) {
+    for (let i = 1; i < line.length; i += 2) {
+      assert.equal(line[i], 705, `unexpected U-arch detour off y=705 in wire ${JSON.stringify(line)}`);
+    }
+  }
+});
+
+test('SCH-REG-3: commitSchBlockSandbox forwards eda_device_uuid alongside lcsc and refuses ok:true when any component fails to place', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'sch-commit-guard-'));
+  try {
+    const symEsym = [
+      '["PIN","p1",1,1,-20,0,10,0,null,0,0,1]',
+      '["ATTR","a1","p1","NUMBER","1",0,1,-15,0,0,"st1",0]',
+      '["PIN","p2",1,1,20,0,10,180,null,0,0,1]',
+      '["ATTR","a2","p2","NUMBER","2",0,1,15,0,0,"st1",0]',
+    ].join('\n');
+    const geom = parseEsymGeometry('sym-2pin', symEsym);
+    assert.ok(geom && geom.pins.length === 2);
+
+    const cached = {
+      blueprint: { wiring_guide: { power_flags: [], net_ports: [], direct_wires: [] } },
+      normalizedNets: [{ name: 'VDD_SYS', pins: ['U1.2', 'C8.1'] }],
+      slotByRef: new Map([
+        ['U1', { ref: 'U1', x: 100, y: 300, rotation: 0 }],
+        ['C8', { ref: 'C8', x: 220, y: 300, rotation: 0 }],
+      ]),
+      geomByRef: new Map([
+        ['U1', geom],
+        ['C8', geom],
+      ]),
+      specByRef: new Map([
+        ['U1', { ref: 'U1', lcsc: 'C965902', eda_device_uuid: 'dev-u1-uuid', library_uuid: 'lib-ext', value: 'RT9078' }],
+        ['C8', { ref: 'C8', lcsc: 'C45783', value: '10uF' }],
+      ]),
+      deviceByRef: new Map([
+        ['U1', { uuid: 'dev-u1-uuid', libraryUuid: 'lib-ext', name: 'RT9078', supplierId: 'C965902', symbolUuid: 'sym-u1', geometry: geom }],
+        ['C8', { uuid: 'dev-c8', libraryUuid: 'lib-sys', name: '10uF', supplierId: 'C45783', symbolUuid: 'sym-c8', geometry: geom }],
+      ]),
+      pageName: 'P1_Guard',
+      pageUuid: 'pg-c1',
+      createdAt: Date.now(),
+    };
+
+    const createCalls = [];
+    const bridge = {
+      async callEda(method, args) {
+        if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') return { uuid: 'pg-c1', name: 'P1_Guard' };
+        if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return [{ uuid: 'pg-c1', name: 'P1_Guard' }];
+        if (method === 'lib_Device.getByLcscIds') {
+          // Simulate C965902 failing LCSC lookup while C45783 succeeds!
+          const ids = Array.isArray(args[0]) ? args[0] : [];
+          return ids
+            .filter((id) => id === 'C45783')
+            .map((id) => ({
+              uuid: 'dev-c8',
+              libraryUuid: 'lib-sys',
+              name: '10uF',
+              supplierId: id,
+              symbol: { uuid: 'sym-c8', libraryUuid: 'lib-sys', name: '10uF' },
+            }));
+        }
+        if (method === 'lib_Device.get') {
+          // Direct UUID lookup still resolves dev-u1-uuid (proving commit forwarded eda_device_uuid alongside lcsc!)
+          if (args[0] === 'dev-u1-uuid') {
+            return {
+              uuid: 'dev-u1-uuid',
+              libraryUuid: 'lib-ext',
+              name: 'RT9078',
+              symbol: { uuid: 'sym-u1', libraryUuid: 'lib-ext', name: 'RT9078' },
+            };
+          }
+          return undefined;
+        }
+        if (method === 'lib_Symbol.getGeometry') {
+          return {
+            bodyBBox: { minX: -10, minY: -10, maxX: 10, maxY: 10 },
+            pins: geom.pins,
+          };
+        }
+        if (method === 'sch_PrimitiveComponent.getAll') return [];
+        if (method === 'sch_PrimitiveWire.getAll') return [];
+        if (method === 'sch_PrimitiveComponent.create') {
+          createCalls.push(args[0]);
+          // Simulate U1 failing to return primitiveId on EasyEDA Pro while C8 succeeds
+          if (args[0]?.uuid === 'dev-u1-uuid') return undefined;
+          return { primitiveId: 'prim-c8', x: args[1], y: args[2], rotation: 0 };
+        }
+        if (method === 'sch_PrimitiveComponent.modify') return { ok: true };
+        if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+          return [
+            { pinNumber: '1', x: 200, y: 300, rotation: 180 },
+            { pinNumber: '2', x: 240, y: 300, rotation: 0 },
+          ];
+        }
+        if (method === 'sch_PrimitiveRectangle.create') return { primitiveId: 'r-1' };
+        if (method === 'sch_PrimitiveText.create') return { primitiveId: 't-1' };
+        return undefined;
+      },
+    };
+
+    const sb = await sandboxSchBlock({
+      target_page: 'P1_Guard',
+      block_id: 1,
+      refs: ['U1', 'C8'],
+      work: [{ name: 'VDD_SYS', kind: 'nets', pins: ['U1.2', 'C8.1'] }],
+      overrides: [
+        { ref: 'U1', x: 100, y: 300, rotation: 0 },
+        { ref: 'C8', x: 220, y: 300, rotation: 0 },
+      ],
+      cached_blueprint: cached,
+      cwd: dir,
+    });
+    assert.equal(sb.ok, true, `sandbox should succeed: ${JSON.stringify(sb)}`);
+
+    const cm = await commitSchBlockSandbox(bridge, {
+      target_page: 'P1_Guard',
+      block_id: 1,
+      refs: ['U1', 'C8'],
+      cwd: dir,
+    });
+    assert.equal(cm.ok, false, 'commit MUST return ok:false when U1 fails to place instead of silently falling back');
+    assert.match(cm.error ?? '', /缺失\s*U1/);
+    assert.equal(cm.wires_created, 0, 'commit must abort wiring when any part is missing');
+    assert.ok(
+      createCalls.some((c) => c?.uuid === 'dev-u1-uuid'),
+      `commit must forward eda_device_uuid alongside lcsc, got createCalls=${JSON.stringify(createCalls)}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SCH-T2-AESTHETIC: connectSchematicNets & auditSchematic warn on cross-frame flying wires and visible wire net labels', async () => {
+  const rectA = { primitiveId: 'r-a', topLeftX: 100, topLeftY: 600, width: 300, height: 300 };
+  const rectB = { primitiveId: 'r-b', topLeftX: 500, topLeftY: 600, width: 300, height: 300 };
+  const parts = [
+    { primitiveId: 'p-u2', designator: 'U2', componentType: 'part', x: 250, y: 450, rotation: 0 },
+    { primitiveId: 'p-j1', designator: 'J1', componentType: 'part', x: 650, y: 450, rotation: 0 },
+  ];
+  const pinsByPid = {
+    'p-u2': [{ pinNumber: '1', pinName: 'SCL', x: 300, y: 450, rotation: 0 }],
+    'p-j1': [{ pinNumber: '1', pinName: 'SCL', x: 600, y: 450, rotation: 180 }],
+  };
+  const createdWires = [];
+  const bridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return [{ uuid: 'pg-t2', name: 'P2' }];
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { documentType: 1, uuid: 'pg-t2', name: 'P2' };
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg-t2', name: 'P2', schematicName: 'Schematic1', showTitleBlock: false, titleBlockData: { Size: { value: 'A3' }, Width: { value: 1655 }, Height: { value: 1170 } } };
+      }
+      if (method === 'sch_Document.getCurrentPageInfo') return { uuid: 'pg-t2', name: 'P2', sheetSize: { width: 1655, height: 1170 } };
+      if (method === 'sch_PrimitiveComponent.getAll') return parts;
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') return pinsByPid[args[0]] ?? [];
+      if (method === 'sch_PrimitiveRectangle.getAll') return [rectA, rectB];
+      if (method === 'sch_PrimitiveWire.getAll') return createdWires;
+      if (method === 'sch_PrimitiveWire.create') {
+        const rec = { primitiveId: `w-${createdWires.length + 1}`, line: args[0], net: args[1] };
+        createdWires.push(rec);
+        return rec;
+      }
+      return undefined;
+    },
+  };
+
+  // Explicit exemption still connects, emits 0 wire labels by default, and surfaces a cross-frame warning
+  const connRes = await connectSchematicNets(bridge, {
+    use_draft_judge: false,
+    nets: [{ net: 'I2C_SCL', pins: ['U2.1', 'J1.1'] }],
+  });
+  assert.equal(connRes.ok, true);
+  assert.equal(createdWires.filter((w) => Boolean(w.net)).length, 0, 'cross-frame wire must still default to 0 visible labels');
+  assert.ok(
+    (connRes.style_warnings ?? []).some((w) => w.includes('跨模块飞线提示')),
+    `Expected non-blocking cross-frame warning, got ${JSON.stringify(connRes.style_warnings)}`,
+  );
+
+  // Audit flags both visible explicit wire net labels and multi-segment cross-frame flying wires
+  createdWires.length = 0;
+  createdWires.push({
+    primitiveId: 'w-cross',
+    net: 'OLED_EN_N',
+    line: [300, 450, 300, 520, 600, 520, 600, 450],
+  });
+  const aud = await auditSchematic(bridge, { scope: 'page', page: 'P2', compare_blueprints: false, run_drc: false });
+  const sw = aud.pages[0]?.geometry?.style_warnings ?? [];
+  assert.ok(sw.some((w) => w.includes('线上显示网络名') && w.includes('OLED_EN_N')), `Expected visible wire label warning, got ${JSON.stringify(sw)}`);
+  assert.ok(sw.some((w) => w.includes('跨模块飞线') && w.includes('OLED_EN_N')), `Expected cross-frame flying wire warning, got ${JSON.stringify(sw)}`);
 });

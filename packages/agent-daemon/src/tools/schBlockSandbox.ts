@@ -29,6 +29,7 @@ import {
   roundHalf,
   segmentIntersectsRect,
   snapOriginToPinGrid,
+  solveOriginForPinAlign,
   transformLocalBBox,
   transformLocalPoint,
   type BBox,
@@ -49,7 +50,6 @@ import {
   placeSchematicComponents,
   resolveDraftPageCacheKey,
   resolvePassiveDisplayName,
-  shouldAutoLabelLocalDirectNet,
   type CachedPageDraftBlueprint,
   type ConnectSchematicInput,
   type PlaceComponentInput,
@@ -60,6 +60,7 @@ import {
   type DraftNetInput,
   type DraftPlannedSlot,
 } from './schNeuralAdvisor.js';
+import { classifySchNetCanonical } from './schNetClassifier.js';
 
 const require = createRequire(import.meta.url);
 
@@ -73,6 +74,13 @@ export interface SchBlockSandboxOverride {
   y?: number;
   rotation?: number;
   mirror?: boolean;
+  align?: {
+    my_pin: string;
+    to: string;
+    gap?: number;
+    dx?: number;
+    dy?: number;
+  };
 }
 
 export interface SchBlockWireOverride {
@@ -108,6 +116,8 @@ export interface SchBlockSandboxInput {
   cached_blueprint?: CachedPageDraftBlueprint;
   /** Optional existing committed block boxes to avoid */
   committed_boxes?: BBox[];
+  /** Optional already-landed external components from live canvas (e.g. placed outside commitSchBlockSandbox) */
+  live_committed_components?: SchSandboxComponentState[];
 }
 
 export interface SchSandboxComponentState {
@@ -155,7 +165,7 @@ export interface SchSandboxPortState {
 }
 
 export interface SchSandboxDefectOverlay {
-  kind: 'overlap' | 'pin_bend' | 'body_cross' | 'route_fail';
+  kind: 'overlap' | 'pin_bend' | 'body_cross' | 'route_fail' | 'long_detour' | 'cap_misaligned' | 'bad_flag_orient';
   label: string;
   detail: string;
   box: BBox;
@@ -170,6 +180,7 @@ export interface SchBlockSandboxSnapshot {
   block_color: string;
   frame_bbox: BBox;
   components: SchSandboxComponentState[];
+  external_anchors?: SchSandboxComponentState[];
   wires: SchSandboxWireState[];
   flags: SchSandboxFlagState[];
   ports: SchSandboxPortState[];
@@ -197,14 +208,17 @@ export interface SchBlockSandboxResult {
   refs: string[];
   clean: boolean;
   issues: string[];
+  cross_block_warnings?: string[];
   auto_flipped_2pin: string[];
   shifted_from_committed?: { dx: number; dy: number };
+  external_anchors?: string[];
   placements: Array<{
     ref: string;
     x: number;
     y: number;
     rotation: number;
     value: string;
+    pins: Array<{ number: string; name?: string; x: number; y: number; rotation: number }>;
     requested_xy?: [number, number];
     snapped_delta?: [number, number];
     snap_reason?: string;
@@ -266,15 +280,35 @@ export interface SchBlockCommitResult {
 
 const sandboxSnapshots = new Map<string, SchBlockSandboxSnapshot>();
 const committedBoxesByPage = new Map<string, Map<number, BBox>>();
+const committedComponentsByPage = new Map<string, Map<number, SchSandboxComponentState[]>>();
 
 function snapKey(pageKey: string, blockId: number): string {
   return `${pageKey.trim().toLowerCase() || 'default'}::${blockId}`;
+}
+
+function cloneSandboxComponent(c: SchSandboxComponentState): SchSandboxComponentState {
+  return {
+    ...c,
+    bodyBBox: { ...c.bodyBBox },
+    fullBBox: { ...c.fullBBox },
+    pins: c.pins.map((p) => ({ ...p })),
+  };
+}
+
+function extractRefFromPinSpec(pinSpec: string): string | null {
+  const trimmed = pinSpec.trim();
+  if (!trimmed || /^-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  const dotIdx = trimmed.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const ref = trimmed.slice(0, dotIdx).trim().toUpperCase();
+  return ref || null;
 }
 
 export function clearSchSandboxCache(pageKey?: string): void {
   if (!pageKey) {
     sandboxSnapshots.clear();
     committedBoxesByPage.clear();
+    committedComponentsByPage.clear();
     return;
   }
   const norm = pageKey.trim().toLowerCase() || 'default';
@@ -282,6 +316,7 @@ export function clearSchSandboxCache(pageKey?: string): void {
     if (k.startsWith(`${norm}::`)) sandboxSnapshots.delete(k);
   }
   committedBoxesByPage.delete(norm);
+  committedComponentsByPage.delete(norm);
 }
 
 export function getSchBlockSandboxSnapshot(
@@ -298,7 +333,34 @@ export function recordCommittedBlockBBox(pageKey: string, blockId: number, box: 
     map = new Map();
     committedBoxesByPage.set(norm, map);
   }
-  map.set(blockId, box);
+  map.set(blockId, { ...box });
+}
+
+export function recordCommittedBlockComponents(
+  pageKey: string,
+  blockId: number,
+  comps: readonly SchSandboxComponentState[],
+): void {
+  const norm = pageKey.trim().toLowerCase() || 'default';
+  let map = committedComponentsByPage.get(norm);
+  if (!map) {
+    map = new Map();
+    committedComponentsByPage.set(norm, map);
+  }
+  map.set(blockId, comps.map(cloneSandboxComponent));
+}
+
+export function getCommittedBlockComponents(
+  pageKey: string,
+): Map<number, SchSandboxComponentState[]> {
+  const norm = pageKey.trim().toLowerCase() || 'default';
+  const map = committedComponentsByPage.get(norm);
+  const out = new Map<number, SchSandboxComponentState[]>();
+  if (!map) return out;
+  for (const [bid, list] of map.entries()) {
+    out.set(bid, list.map(cloneSandboxComponent));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -316,6 +378,7 @@ function kindFromFlagIdent(ident: string, net: string): 'VCC' | 'GND' | 'AGND' |
 
 interface VirtualSchCanvasState {
   parts: SchSandboxComponentState[];
+  externalAnchors: SchSandboxComponentState[];
   wires: SchSandboxWireState[];
   flags: SchSandboxFlagState[];
   ports: SchSandboxPortState[];
@@ -327,7 +390,9 @@ function createVirtualSchBridge(
   safeArea: SheetSafeArea,
   pageName: string,
   pageUuid: string,
+  externalAnchors: SchSandboxComponentState[] = [],
 ): VirtualSchCanvasState {
+  const allCanvasParts = externalAnchors.length > 0 ? [...parts, ...externalAnchors] : parts;
   const wires: SchSandboxWireState[] = [];
   const flags: SchSandboxFlagState[] = [];
   const ports: SchSandboxPortState[] = [];
@@ -402,13 +467,13 @@ function createVirtualSchBridge(
         case 'sch_PrimitiveComponent.getAll':
           return [
             sheetPrim,
-            ...parts.map(toRawPart),
+            ...allCanvasParts.map(toRawPart),
             ...flags.map(toRawFlag),
             ...ports.map(toRawPort),
           ];
         case 'sch_PrimitiveComponent.getAllPinsByPrimitiveId': {
           const pid = String(args[0] ?? '');
-          const hit = parts.find((p) => p.primitiveId === pid);
+          const hit = allCanvasParts.find((p) => p.primitiveId === pid);
           return hit ? hit.pins : [];
         }
         case 'sch_PrimitiveWire.getAll':
@@ -506,7 +571,7 @@ function createVirtualSchBridge(
     },
   } as unknown as EdaBridge;
 
-  return { parts, wires, flags, ports, bridge };
+  return { parts, externalAnchors, wires, flags, ports, bridge };
 }
 
 // ---------------------------------------------------------------------------
@@ -603,6 +668,7 @@ function buildSandboxComponent(
 function deriveWorkFromBlueprint(
   refs: readonly string[],
   cached: CachedPageDraftBlueprint,
+  committedRefSet?: ReadonlySet<string>,
 ): SchBlockWorkItem[] {
   const refSet = new Set(refs.map((r) => r.toUpperCase()));
   const guide = cached.blueprint.wiring_guide;
@@ -621,9 +687,14 @@ function deriveWorkFromBlueprint(
     }
   }
   for (const dw of guide.direct_wires) {
-    const localPins = dw.pins.filter((p) => refSet.has(p.split('.')[0].toUpperCase()));
-    if (localPins.length >= 2) {
-      work.push({ name: dw.net, kind: 'nets', pins: localPins });
+    const hasLocal = dw.pins.some((p) => refSet.has(p.split('.')[0].toUpperCase()));
+    if (!hasLocal) continue;
+    const eligiblePins = dw.pins.filter((p) => {
+      const r = p.split('.')[0].toUpperCase();
+      return refSet.has(r) || Boolean(committedRefSet?.has(r));
+    });
+    if (eligiblePins.length >= 2) {
+      work.push({ name: dw.net, kind: 'nets', pins: eligiblePins });
     }
   }
   return work;
@@ -729,13 +800,18 @@ function detectWireBodyIntrusions(
           maxY: p.bodyBBox.maxY - 2,
         };
         if (inner.maxX <= inner.minX || inner.maxY <= inner.minY) continue;
-        // Skip if segment endpoint is a pin of this exact component
-        const startsAtOwnPin = p.pins.some(
+        // Skip only if a pin of this component is itself inside `inner` (zero-length interior pin);
+        // an exterior pin whose wire enters `inner` is slicing backward through the component body!
+        const startsAtInteriorPin = p.pins.some(
           (pin) =>
-            (Math.abs(pin.x - a.x) <= 1 && Math.abs(pin.y - a.y) <= 1) ||
-            (Math.abs(pin.x - b.x) <= 1 && Math.abs(pin.y - b.y) <= 1),
+            pin.x >= inner.minX &&
+            pin.x <= inner.maxX &&
+            pin.y >= inner.minY &&
+            pin.y <= inner.maxY &&
+            ((Math.abs(pin.x - a.x) <= 1 && Math.abs(pin.y - a.y) <= 1) ||
+              (Math.abs(pin.x - b.x) <= 1 && Math.abs(pin.y - b.y) <= 1)),
         );
-        if (startsAtOwnPin) continue;
+        if (startsAtInteriorPin) continue;
         if (segmentIntersectsRect(a, b, inner)) {
           overlays.push({
             kind: 'body_cross',
@@ -824,7 +900,7 @@ export function renderSchBlockSandboxPng(
     | 'defects'
     | 'sheet_size'
     | 'exceeds_current_sheet'
-  > & { frame_bbox?: BBox; block_color?: string },
+  > & { frame_bbox?: BBox; block_color?: string; external_anchors?: SchSandboxComponentState[] },
 ): string | undefined {
   let createCanvas: ((w: number, h: number) => any) | undefined;
   try {
@@ -834,11 +910,17 @@ export function renderSchBlockSandboxPng(
   }
   if (!createCanvas) return undefined;
 
+  const externalAnchors = snapshot.external_anchors ?? [];
+  const viewBBox =
+    externalAnchors.length > 0
+      ? (mergeBBoxes([snapshot.bbox, ...externalAnchors.map((a) => a.fullBBox)]) ?? snapshot.bbox)
+      : snapshot.bbox;
+
   const pad = 75;
-  const minX = Math.floor((snapshot.bbox.minX - pad) / 50) * 50;
-  const maxX = Math.ceil((snapshot.bbox.maxX + pad) / 50) * 50;
-  const minY = Math.floor((snapshot.bbox.minY - pad) / 50) * 50;
-  const maxY = Math.ceil((snapshot.bbox.maxY + pad) / 50) * 50;
+  const minX = Math.floor((viewBBox.minX - pad) / 50) * 50;
+  const maxX = Math.ceil((viewBBox.maxX + pad) / 50) * 50;
+  const minY = Math.floor((viewBBox.minY - pad) / 50) * 50;
+  const maxY = Math.ceil((viewBBox.maxY + pad) / 50) * 50;
 
   const spanW = Math.max(260, maxX - minX);
   const spanH = Math.max(200, maxY - minY);
@@ -924,6 +1006,63 @@ export function renderSchBlockSandboxPng(
     const fh = (fb.maxY - fb.minY) * scale;
     ctx.strokeRect(fx, fy, fw, fh);
     ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // Draw read-only already-committed external anchor components (muted dashed outline + [ANCHOR] tag)
+  for (const c of externalAnchors) {
+    const bx1 = toX(c.bodyBBox.minX);
+    const by1 = toY(c.bodyBBox.maxY);
+    const bw = Math.max(6, (c.bodyBBox.maxX - c.bodyBBox.minX) * scale);
+    const bh = Math.max(6, (c.bodyBBox.maxY - c.bodyBBox.minY) * scale);
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(241, 245, 249, 0.85)';
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = Math.max(1.2, 1.0 * scale);
+    ctx.setLineDash([6, 4]);
+    ctx.fillRect(bx1, by1, bw, bh);
+    ctx.strokeRect(bx1, by1, bw, bh);
+    ctx.setLineDash([]);
+
+    for (const p of c.pins) {
+      const px = toX(p.x);
+      const py = toY(p.y);
+      const clx = Math.max(c.bodyBBox.minX, Math.min(c.bodyBBox.maxX, p.x));
+      const cly = Math.max(c.bodyBBox.minY, Math.min(c.bodyBBox.maxY, p.y));
+      ctx.strokeStyle = '#94A3B8';
+      ctx.lineWidth = Math.max(1.1, 0.9 * scale);
+      ctx.beginPath();
+      ctx.moveTo(toX(clx), toY(cly));
+      ctx.lineTo(px, py);
+      ctx.stroke();
+
+      ctx.fillStyle = '#64748B';
+      ctx.font = `${Math.max(8, Math.round(6 * scale))}px sans-serif`;
+      const isLeft = p.x < c.bodyBBox.minX - 1;
+      const isRight = p.x > c.bodyBBox.maxX + 1;
+      const isTop = p.y > c.bodyBBox.maxY + 1;
+      const pNum = sanitizeCanvasAscii(p.pinNumber);
+      if (isLeft) ctx.fillText(pNum, toX(clx) - 11, py - 2);
+      else if (isRight) ctx.fillText(pNum, toX(clx) + 3, py - 2);
+      else if (isTop) ctx.fillText(pNum, px + 3, toY(cly) - 3);
+      else ctx.fillText(pNum, px + 3, toY(cly) + 9);
+
+      if (c.pins.length >= 3 && p.pinName && p.pinName !== p.pinNumber) {
+        const pName = sanitizeCanvasAscii(p.pinName).slice(0, 7);
+        ctx.fillStyle = '#64748B';
+        ctx.font = `${Math.max(7, Math.round(5.6 * scale))}px sans-serif`;
+        if (isLeft) ctx.fillText(pName, bx1 + 3, py + 3);
+        else if (isRight) {
+          const tw = ctx.measureText(pName).width;
+          ctx.fillText(pName, bx1 + bw - tw - 3, py + 3);
+        }
+      }
+    }
+
+    ctx.fillStyle = '#64748B';
+    ctx.font = `bold ${Math.max(9, Math.round(7.4 * scale))}px sans-serif`;
+    ctx.fillText(`${sanitizeCanvasAscii(c.ref)} [ANCHOR]`, bx1, by1 - 5);
     ctx.restore();
   }
 
@@ -1277,11 +1416,97 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
   const prevByRef = new Map((prevSnap?.components ?? []).map((c) => [c.ref.toUpperCase(), c]));
   const overrideByRef = new Map((input.overrides ?? []).map((o) => [o.ref.trim().toUpperCase(), o]));
   const lockedRotRefs = new Set<string>();
+  let hasExplicitXYOverrides = false;
   for (const o of input.overrides ?? []) {
     if (typeof o.rotation === 'number') lockedRotRefs.add(o.ref.trim().toUpperCase());
+    if (typeof o.x === 'number' || typeof o.y === 'number' || Boolean(o.align?.to)) {
+      hasExplicitXYOverrides = true;
+    }
   }
 
-  // 1. Resolve initial slots: explicit override > previous sandbox snapshot > cached Draft slot
+  // 0b. Collect committed components from prior blocks on this page (deduplicated across page alias keys)
+  const localRefSet = new Set(input.refs.map((r) => r.trim().toUpperCase()));
+  const pageAliasKeys = Array.from(
+    new Set(
+      [resolvedKey, cached.pageName, input.target_page]
+        .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        .map((k) => k.trim().toLowerCase()),
+    ),
+  );
+  const committedBlockCompsById = new Map<number, SchSandboxComponentState[]>();
+  for (const aliasKey of pageAliasKeys) {
+    const pageMap = committedComponentsByPage.get(aliasKey);
+    if (!pageMap) continue;
+    for (const [bid, comps] of pageMap.entries()) {
+      if (bid === input.block_id) continue;
+      if (!committedBlockCompsById.has(bid)) {
+        committedBlockCompsById.set(bid, comps);
+      }
+    }
+  }
+  const committedCompByRef = new Map<string, { comp: SchSandboxComponentState; blockId?: number }>();
+  for (const [bid, comps] of committedBlockCompsById.entries()) {
+    for (const c of comps) {
+      const rUp = c.ref.trim().toUpperCase();
+      if (!committedCompByRef.has(rUp)) {
+        committedCompByRef.set(rUp, { comp: c, blockId: bid });
+      }
+    }
+  }
+  for (const liveComp of input.live_committed_components ?? []) {
+    const rUp = liveComp.ref.trim().toUpperCase();
+    if (rUp && !committedCompByRef.has(rUp)) {
+      committedCompByRef.set(rUp, { comp: liveComp });
+    }
+  }
+  const committedRefSet = new Set(committedCompByRef.keys());
+
+  // Resolve block work items before slot placement so cross-block external anchors are mounted upfront
+  const work =
+    input.work && input.work.length > 0
+      ? input.work
+      : deriveWorkFromBlueprint(input.refs, cached, committedRefSet);
+
+  // Scan cross-block references in `work` (kind === 'nets') and `overrides` (`align.to`)
+  const externalRefsNeeded = new Set<string>();
+  for (const item of work) {
+    if (item.kind !== 'nets') continue;
+    for (const pinSpec of item.pins) {
+      const refUp = extractRefFromPinSpec(pinSpec);
+      if (refUp && !localRefSet.has(refUp)) externalRefsNeeded.add(refUp);
+    }
+  }
+  for (const ov of input.overrides ?? []) {
+    if (ov.align?.to) {
+      const refUp = extractRefFromPinSpec(ov.align.to);
+      if (refUp && !localRefSet.has(refUp)) externalRefsNeeded.add(refUp);
+    }
+  }
+
+  const externalAnchorParts: SchSandboxComponentState[] = [];
+  const anchorBlockIds = new Set<number>();
+  const unresolvedExternalRefs: string[] = [];
+  const mountedExternalRefSet = new Set<string>();
+  for (const extRefUp of externalRefsNeeded) {
+    let hit = committedCompByRef.get(extRefUp);
+    if (!hit && /^[A-Z]+\d+[A-Z]$/.test(extRefUp)) {
+      hit = committedCompByRef.get(extRefUp.slice(0, -1));
+    }
+    if (hit) {
+      const hitRefUp = hit.comp.ref.trim().toUpperCase();
+      if (!mountedExternalRefSet.has(hitRefUp)) {
+        mountedExternalRefSet.add(hitRefUp);
+        const cloned = cloneSandboxComponent(hit.comp);
+        cloned.primitiveId = `vsb_ext_${externalAnchorParts.length + 1}_${cloned.ref}`;
+        externalAnchorParts.push(cloned);
+      }
+      if (hit.blockId !== undefined) anchorBlockIds.add(hit.blockId);
+    } else {
+      unresolvedExternalRefs.push(extRefUp);
+    }
+  }
+
+  // 1. Resolve initial slots: explicit override (xy / align.to) > previous sandbox snapshot > cached Draft slot
   interface DraftSlotCandidate {
     ref: string;
     x: number;
@@ -1293,6 +1518,25 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
   }
 
   const candidates: DraftSlotCandidate[] = [];
+  const resolvedCandidateParts = new Map<string, SchSandboxComponentState>();
+  const findAlignTargetPin = (
+    pinSpec: string,
+  ): { x: number; y: number; rotation: 0 | 90 | 180 | 270 } | undefined => {
+    const trimmed = pinSpec.trim();
+    const dotIdx = trimmed.indexOf('.');
+    if (dotIdx <= 0) return undefined;
+    const refTarget = trimmed.slice(0, dotIdx).trim().toUpperCase();
+    const pinTarget = trimmed.slice(dotIdx + 1).trim().toUpperCase().replace(/^\d+:/, '');
+    const matchPin = (
+      pins: readonly { pinNumber: string; pinName: string; x: number; y: number; rotation: 0 | 90 | 180 | 270 }[],
+    ) => pins.find((p) => p.pinNumber.toUpperCase() === pinTarget || p.pinName.toUpperCase() === pinTarget);
+    const ext = externalAnchorParts.find((c) => c.ref.toUpperCase() === refTarget);
+    if (ext) return matchPin(ext.pins);
+    const prevBuilt = resolvedCandidateParts.get(refTarget);
+    if (prevBuilt) return matchPin(prevBuilt.pins);
+    return undefined;
+  };
+
   let fallbackX = 120;
   for (const rawRef of input.refs) {
     const refUp = rawRef.trim().toUpperCase();
@@ -1301,23 +1545,8 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     const ov = overrideByRef.get(refUp);
     const spec = cached.specByRef?.get(refUp);
     const dev = cached.deviceByRef?.get(refUp);
+    const geom = cached.geomByRef?.get(refUp) ?? cached.geomByRef?.get(rawRef);
 
-    const x =
-      typeof ov?.x === 'number'
-        ? roundHalf(ov.x)
-        : prevComp
-          ? prevComp.x
-          : cachedSlot
-            ? cachedSlot.x
-            : fallbackX;
-    const y =
-      typeof ov?.y === 'number'
-        ? roundHalf(ov.y)
-        : prevComp
-          ? prevComp.y
-          : cachedSlot
-            ? cachedSlot.y
-            : 160;
     const rotation = normalizeRotation90(
       typeof ov?.rotation === 'number'
         ? ov.rotation
@@ -1328,8 +1557,44 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
             : 0,
     );
     const mirror = typeof ov?.mirror === 'boolean' ? ov.mirror : (prevComp?.mirror ?? false);
+
+    let x =
+      typeof ov?.x === 'number'
+        ? roundHalf(ov.x)
+        : prevComp
+          ? prevComp.x
+          : cachedSlot
+            ? cachedSlot.x
+            : fallbackX;
+    let y =
+      typeof ov?.y === 'number'
+        ? roundHalf(ov.y)
+        : prevComp
+          ? prevComp.y
+          : cachedSlot
+            ? cachedSlot.y
+            : 160;
+
+    if (ov?.align?.to && typeof ov.x !== 'number' && typeof ov.y !== 'number' && geom) {
+      const targetPin = findAlignTargetPin(ov.align.to);
+      const myPinQuery = ov.align.my_pin.trim().toUpperCase();
+      const localPin = geom.pins.find(
+        (p) => p.pinNumber.toUpperCase() === myPinQuery || p.pinName.toUpperCase() === myPinQuery,
+      );
+      if (targetPin && localPin) {
+        const tv = dirVectorFromRotation(targetPin.rotation);
+        const gap = typeof ov.align.gap === 'number' ? ov.align.gap : 50;
+        const desiredX = roundHalf(targetPin.x + tv.dx * gap + (ov.align.dx ?? 0));
+        const desiredY = roundHalf(targetPin.y + tv.dy * gap + (ov.align.dy ?? 0));
+        const solved = solveOriginForPinAlign(localPin.x, localPin.y, desiredX, desiredY, rotation, mirror);
+        x = solved.x;
+        y = solved.y;
+      }
+    }
+
+    const candRef = spec?.ref || cachedSlot?.ref || rawRef;
     candidates.push({
-      ref: spec?.ref || cachedSlot?.ref || rawRef,
+      ref: candRef,
       x,
       y,
       rotation,
@@ -1337,20 +1602,81 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
       value: spec?.value ?? dev?.defaultValue,
       libId: dev?.name,
     });
+    resolvedCandidateParts.set(
+      refUp,
+      buildSandboxComponent(candRef, `vsb_pre_${candidates.length}`, x, y, rotation, mirror, geom, spec, dev),
+    );
     fallbackX += 90;
   }
 
-  // 2. Auto-orient non-polarized 2-pin passives against actual neighbor pins (eliminates R6/R10/Y1 pretzels!)
-  const work = input.work && input.work.length > 0 ? input.work : deriveWorkFromBlueprint(input.refs, cached);
+  // 2. Auto-orient non-polarized 2-pin passives against actual neighbor pins (including mounted external anchors!)
   const blockNetsForOrient: DraftNetInput[] = cached.normalizedNets.length > 0
     ? cached.normalizedNets
     : work.map((w) => ({ name: w.name, pins: w.pins }));
   let autoFlipped: string[] = [];
   if (input.auto_orient_2pin !== false && cached.geomByRef) {
-    autoFlipped = autoOrient2PinSlots(candidates, blockNetsForOrient, cached.geomByRef, lockedRotRefs);
+    if (externalAnchorParts.length > 0) {
+      const orientSlots = [...candidates];
+      const orientLocked = new Set(lockedRotRefs);
+      const orientGeomMap = new Map<string, SymbolGeometry>(cached.geomByRef);
+      for (const ext of externalAnchorParts) {
+        const extUp = ext.ref.toUpperCase();
+        orientLocked.add(extUp);
+        const hasGeom = orientGeomMap.has(extUp) || orientGeomMap.has(ext.ref);
+        if (!hasGeom) {
+          orientGeomMap.set(extUp, {
+            symbolUuid: ext.ref,
+            bodyBBox: {
+              minX: ext.bodyBBox.minX - ext.x,
+              minY: ext.bodyBBox.minY - ext.y,
+              maxX: ext.bodyBBox.maxX - ext.x,
+              maxY: ext.bodyBBox.maxY - ext.y,
+            },
+            fullBBox: {
+              minX: ext.fullBBox.minX - ext.x,
+              minY: ext.fullBBox.minY - ext.y,
+              maxX: ext.fullBBox.maxX - ext.x,
+              maxY: ext.fullBBox.maxY - ext.y,
+            },
+            pins: ext.pins.map((p) => ({
+              pinNumber: p.pinNumber,
+              pinName: p.pinName,
+              x: p.x - ext.x,
+              y: p.y - ext.y,
+              rotation: p.rotation,
+              side:
+                p.rotation === 180
+                  ? 'left'
+                  : p.rotation === 0
+                    ? 'right'
+                    : p.rotation === 90
+                      ? 'top'
+                      : 'bottom',
+              length: 10,
+            })),
+          });
+        }
+        orientSlots.push({
+          ref: ext.ref,
+          x: ext.x,
+          y: ext.y,
+          rotation: hasGeom ? ext.rotation : 0,
+          mirror: hasGeom ? ext.mirror : false,
+          value: ext.value,
+          libId: ext.displayName,
+        });
+      }
+      const rawFlipped = autoOrient2PinSlots(orientSlots, blockNetsForOrient, orientGeomMap, orientLocked);
+      for (let i = 0; i < candidates.length; i++) {
+        candidates[i].rotation = orientSlots[i].rotation;
+      }
+      autoFlipped = rawFlipped.filter((r) => localRefSet.has(r.trim().toUpperCase()));
+    } else {
+      autoFlipped = autoOrient2PinSlots(candidates, blockNetsForOrient, cached.geomByRef, lockedRotRefs);
+    }
   }
 
-  // 3. Build sandbox component instances
+  // 3. Build sandbox component instances (strictly ONLY this block's own parts!)
   let parts: SchSandboxComponentState[] = candidates.map((c, idx) => {
     const refUp = c.ref.toUpperCase();
     return buildSandboxComponent(
@@ -1367,13 +1693,49 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
   });
 
   // 4. Auto-shift away from already-committed blocks in +X (or +Y next row) if needed (Bottom-Left First-Quadrant rule)
+  //    When this block directly connects to committed external anchor(s), EXCLUDE the anchor's own block box from
+  //    macro push-away so we never fling tightly-coupled blocks (e.g. LSE crystal/VREF caps beside MCU U2) across the sheet!
+  const committedBoxMap = new Map<number, BBox>();
+  for (const aliasKey of pageAliasKeys) {
+    const pageBoxes = committedBoxesByPage.get(aliasKey);
+    if (!pageBoxes) continue;
+    for (const [bid, b] of pageBoxes.entries()) {
+      if (bid === input.block_id) continue;
+      if (!committedBoxMap.has(bid)) committedBoxMap.set(bid, b);
+    }
+  }
+  const nonAnchorInputBoxes = (input.committed_boxes ?? []).filter(
+    (cb) => !externalAnchorParts.some((ext) => bboxesOverlap(ext.fullBBox, cb, true)),
+  );
   const committedBoxes: BBox[] = [
-    ...(input.committed_boxes ?? []),
-    ...Array.from(committedBoxesByPage.get(resolvedKey)?.entries() ?? [])
-      .filter(([bid]) => bid !== input.block_id)
+    ...nonAnchorInputBoxes,
+    ...Array.from(committedBoxMap.entries())
+      .filter(([bid]) => !anchorBlockIds.has(bid))
       .map(([, b]) => b),
   ];
   let shiftedFromCommitted: { dx: number; dy: number } | undefined;
+  const applyBlockShift = (sdx: number, sdy: number) => {
+    if (sdx === 0 && sdy === 0) return;
+    shiftedFromCommitted = {
+      dx: roundHalf((shiftedFromCommitted?.dx ?? 0) + sdx),
+      dy: roundHalf((shiftedFromCommitted?.dy ?? 0) + sdy),
+    };
+    parts = parts.map((p, idx) => {
+      const refUp = p.ref.toUpperCase();
+      return buildSandboxComponent(
+        p.ref,
+        `vsb_c_${idx + 1}`,
+        p.x + sdx,
+        p.y + sdy,
+        p.rotation,
+        p.mirror,
+        cached.geomByRef?.get(refUp) ?? cached.geomByRef?.get(p.ref),
+        cached.specByRef?.get(refUp),
+        cached.deviceByRef?.get(refUp),
+      );
+    });
+  };
+
   if (input.avoid_committed !== false && committedBoxes.length > 0 && parts.length > 0) {
     const preBox = mergeBBoxes(parts.map((p) => p.fullBBox));
     if (preBox) {
@@ -1401,32 +1763,127 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
           dy = nextRowY - preBox.minY;
         }
       }
-      if (dx !== 0 || dy !== 0) {
-        shiftedFromCommitted = { dx, dy };
-        parts = parts.map((p, idx) => {
-          const refUp = p.ref.toUpperCase();
-          return buildSandboxComponent(
-            p.ref,
-            `vsb_c_${idx + 1}`,
-            p.x + dx,
-            p.y + dy,
-            p.rotation,
-            p.mirror,
-            cached.geomByRef?.get(refUp) ?? cached.geomByRef?.get(p.ref),
-            cached.specByRef?.get(refUp),
-            cached.deviceByRef?.get(refUp),
-          );
-        });
+      applyBlockShift(dx, dy);
+    }
+  }
+
+  // Fine-grained body clearance against connected external anchor(s) when caller did NOT pass explicit overrides:
+  // nudge by the minimal step along the connected anchor pins' outward exit side instead of flinging across the sheet.
+  if (
+    input.avoid_committed !== false &&
+    externalAnchorParts.length > 0 &&
+    !hasExplicitXYOverrides &&
+    parts.length > 0
+  ) {
+    const anchorBlockBodies: BBox[] = [];
+    const seenAnchorBodyRefs = new Set<string>();
+    const addAnchorBody = (c: SchSandboxComponentState) => {
+      const rUp = c.ref.toUpperCase();
+      if (seenAnchorBodyRefs.has(rUp)) return;
+      seenAnchorBodyRefs.add(rUp);
+      anchorBlockBodies.push(c.bodyBBox);
+    };
+    for (const ext of externalAnchorParts) addAnchorBody(ext);
+    for (const abid of anchorBlockIds) {
+      for (const c of committedBlockCompsById.get(abid) ?? []) addAnchorBody(c);
+    }
+
+    const bodyMargin = 16;
+    const collidesAt = (sdx: number, sdy: number): boolean => {
+      for (const p of parts) {
+        const shiftedBody: BBox = {
+          minX: p.bodyBBox.minX + sdx,
+          minY: p.bodyBBox.minY + sdy,
+          maxX: p.bodyBBox.maxX + sdx,
+          maxY: p.bodyBBox.maxY + sdy,
+        };
+        if (anchorBlockBodies.some((ab) => bboxesOverlap(expandBBox(shiftedBody, bodyMargin), ab, false))) {
+          return true;
+        }
+      }
+      if (committedBoxes.length > 0) {
+        const uBox = mergeBBoxes(parts.map((p) => p.fullBBox));
+        if (uBox) {
+          const shiftedU: BBox = {
+            minX: uBox.minX + sdx,
+            minY: uBox.minY + sdy,
+            maxX: uBox.maxX + sdx,
+            maxY: uBox.maxY + sdy,
+          };
+          if (committedBoxes.some((cb) => bboxesOverlap(expandBBox(shiftedU, 60), cb, false))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (collidesAt(0, 0)) {
+      let sumVx = 0;
+      let sumVy = 0;
+      const findExternalAnchorPin = (
+        pinSpec: string,
+      ): { x: number; y: number; rotation: 0 | 90 | 180 | 270 } | undefined => {
+        const trimmed = pinSpec.trim();
+        const dotIdx = trimmed.indexOf('.');
+        if (dotIdx <= 0) return undefined;
+        const refTarget = trimmed.slice(0, dotIdx).trim().toUpperCase();
+        const pinTarget = trimmed.slice(dotIdx + 1).trim().toUpperCase().replace(/^\d+:/, '');
+        const ext = externalAnchorParts.find((c) => c.ref.toUpperCase() === refTarget);
+        if (!ext) return undefined;
+        return ext.pins.find(
+          (p) => p.pinNumber.toUpperCase() === pinTarget || p.pinName.toUpperCase() === pinTarget,
+        );
+      };
+      for (const item of work) {
+        if (item.kind !== 'nets') continue;
+        for (const pinSpec of item.pins) {
+          const tp = findExternalAnchorPin(pinSpec);
+          if (tp) {
+            const v = dirVectorFromRotation(tp.rotation);
+            sumVx += v.dx;
+            sumVy += v.dy;
+          }
+        }
+      }
+      const primaryDir: [number, number] =
+        Math.abs(sumVx) >= Math.abs(sumVy)
+          ? [sumVx < 0 ? -1 : 1, 0]
+          : [0, sumVy < 0 ? -1 : 1];
+      const candidateDirs: Array<[number, number]> =
+        primaryDir[0] !== 0
+          ? [primaryDir, [0, 1], [0, -1], [-primaryDir[0], 0]]
+          : [primaryDir, [1, 0], [-1, 0], [0, -primaryDir[1]]];
+      const drawMinX = safeArea.drawable_bbox?.minX ?? 25;
+      const drawMinY = safeArea.drawable_bbox?.minY ?? 25;
+      const preUnion = mergeBBoxes(parts.map((p) => p.fullBBox));
+
+      let foundShift: [number, number] | undefined;
+      for (const [dirX, dirY] of candidateDirs) {
+        for (const step of [20, 40, 60, 80, 100, 120, 140, 160, 200, 240, 300]) {
+          const sdx = dirX * step;
+          const sdy = dirY * step;
+          if (preUnion && (preUnion.minX + sdx < drawMinX || preUnion.minY + sdy < drawMinY)) continue;
+          if (!collidesAt(sdx, sdy)) {
+            foundShift = [sdx, sdy];
+            break;
+          }
+        }
+        if (foundShift) break;
+      }
+      if (foundShift) {
+        applyBlockShift(foundShift[0], foundShift[1]);
       }
     }
   }
 
-  // 5. Execute the EXACT production `connectSchematicNets` on VirtualSchBridge!
+  // 5. Execute the EXACT production `connectSchematicNets` on VirtualSchBridge (with read-only external anchors mounted!)
   const virt = createVirtualSchBridge(
     parts,
     safeArea,
     cached.pageName || input.target_page || 'Sandbox',
     cached.pageUuid || 'vsb-page',
+    externalAnchorParts,
   );
 
   // Inject any caller-provided custom wire paths first (split per-segment & obey clean local-tie label policy
@@ -1456,8 +1913,7 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     const wantLabel =
       !classifyPowerOrGroundNet(trimmedNet) &&
       !blockPortNetsUpper.has(netUp) &&
-      (wp.show_label === true ||
-        (wp.show_label !== false && shouldAutoLabelLocalDirectNet(trimmedNet)));
+      wp.show_label === true;
 
     let labelSegIdx = -1;
     if (wantLabel) {
@@ -1494,6 +1950,18 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
   // 6. Collect objective defects (visual overlaps, pin-exit bends, wire-over-body, failed routes)
   const issues: string[] = [];
   const defects: SchSandboxDefectOverlay[] = [];
+
+  for (const extRefUp of unresolvedExternalRefs) {
+    if (cached.slotByRef.has(extRefUp)) {
+      issues.push(
+        `外部跨块锚点缺失: 器件 ${extRefUp} 不在本块 refs 中且未在已落盘块注册表中找到（可能前序块尚未通过 block_action="commit" 落盘或改用了兼容 place 落盘）；请先 commit 含 ${extRefUp} 的前序块、传入 live_committed_components，或改用 block_action="place" 实盘落件后再调 eda_sch_connect 跨块连线。`,
+      );
+    } else {
+      issues.push(
+        `外部跨块锚点缺失: 器件 ${extRefUp} 不在本块 refs 中，也未在已落盘块注册表及 Draft 预查槽位中找到，无法在沙盒解析其引脚坐标；请核对位号或改用 block_action="place" 实盘落件后连线。`,
+      );
+    }
+  }
 
   if (connRes.ok === false && typeof connRes.error === 'string') {
     issues.push(connRes.error);
@@ -1533,13 +2001,14 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     });
   }
 
-  const bodyCrossings = detectWireBodyIntrusions(parts, virt.wires);
+  const allObstacleParts = externalAnchorParts.length > 0 ? [...parts, ...externalAnchorParts] : parts;
+  const bodyCrossings = detectWireBodyIntrusions(allObstacleParts, virt.wires);
   for (const bc of bodyCrossings) {
     issues.push(bc.detail);
     defects.push(bc);
   }
 
-  // Component-to-component body overlap check
+  // Component-to-component body overlap check (intra-block + against mounted external anchors)
   for (let i = 0; i < parts.length; i++) {
     for (let j = i + 1; j < parts.length; j++) {
       if (bboxesOverlap(expandBBox(parts[i].bodyBBox, 4), parts[j].bodyBBox, false)) {
@@ -1550,6 +2019,200 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
           label: `${parts[i].ref}/${parts[j].ref}`,
           detail: desc,
           box: mergeBBoxes([parts[i].bodyBBox, parts[j].bodyBBox]) ?? parts[i].bodyBBox,
+        });
+      }
+    }
+    for (const ext of externalAnchorParts) {
+      if (bboxesOverlap(expandBBox(parts[i].bodyBBox, 4), ext.bodyBBox, false)) {
+        const desc = `器件本体碰撞: ${parts[i].ref} 与已落盘外部锚点 ${ext.ref}`;
+        issues.push(desc);
+        defects.push({
+          kind: 'overlap',
+          label: `${parts[i].ref}/${ext.ref}`,
+          detail: desc,
+          box: mergeBBoxes([parts[i].bodyBBox, ext.bodyBBox]) ?? parts[i].bodyBBox,
+        });
+      }
+    }
+  }
+
+  // Quality Check 1: Overlong U-bend detours on intra-block & cross-block 2-pin local direct nets
+  {
+    const pinCoordMap = new Map<string, Point2D>();
+    for (const part of allObstacleParts) {
+      const rUp = part.ref.toUpperCase();
+      for (const pin of part.pins) {
+        pinCoordMap.set(`${rUp}.${pin.pinNumber.toUpperCase()}`, { x: pin.x, y: pin.y });
+      }
+    }
+    const allSegs: Array<[Point2D, Point2D]> = [];
+    for (const w of virt.wires) {
+      for (let i = 0; i + 3 < w.line.length; i += 2) {
+        const a: Point2D = { x: w.line[i], y: w.line[i + 1] };
+        const b: Point2D = { x: w.line[i + 2], y: w.line[i + 3] };
+        if (Math.hypot(b.x - a.x, b.y - a.y) >= 0.5) allSegs.push([a, b]);
+      }
+    }
+    const ptTouchesSeg = (pt: Point2D, a: Point2D, b: Point2D, tol = 1.0): boolean => {
+      const minX = Math.min(a.x, b.x) - tol;
+      const maxX = Math.max(a.x, b.x) + tol;
+      const minY = Math.min(a.y, b.y) - tol;
+      const maxY = Math.max(a.y, b.y) + tol;
+      if (pt.x < minX || pt.x > maxX || pt.y < minY || pt.y > maxY) return false;
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 0.01) return Math.hypot(pt.x - a.x, pt.y - a.y) <= tol;
+      const cross = Math.abs((pt.x - a.x) * (b.y - a.y) - (pt.y - a.y) * (b.x - a.x)) / len;
+      return cross <= tol;
+    };
+    for (const item of work) {
+      if (item.kind !== 'nets' || item.pins.length !== 2) continue;
+      const netName = item.name.trim();
+      const netUp = netName.toUpperCase();
+      if (classifyPowerOrGroundNet(netName) || blockPortNetsUpper.has(netUp)) continue;
+      const pA = pinCoordMap.get(item.pins[0].trim().toUpperCase());
+      const pB = pinCoordMap.get(item.pins[1].trim().toUpperCase());
+      if (!pA || !pB) continue;
+      const manhattanDist = Math.abs(pA.x - pB.x) + Math.abs(pA.y - pB.y);
+      // BFS from pA along connected wire segments (stopping at foreign junctions is implicit for 2-pin nets)
+      const visited = new Set<number>();
+      const queue: Point2D[] = [pA];
+      let reachedB = false;
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        for (let si = 0; si < allSegs.length; si++) {
+          if (visited.has(si)) continue;
+          const [sa, sb] = allSegs[si];
+          if (ptTouchesSeg(cur, sa, sb)) {
+            visited.add(si);
+            queue.push(sa, sb);
+            if (ptTouchesSeg(pB, sa, sb)) reachedB = true;
+          }
+        }
+      }
+      if (!reachedB || visited.size === 0) continue;
+      let routedLen = 0;
+      const segBoxes: BBox[] = [];
+      for (const si of visited) {
+        const [sa, sb] = allSegs[si];
+        routedLen += Math.hypot(sb.x - sa.x, sb.y - sa.y);
+        segBoxes.push({
+          minX: Math.min(sa.x, sb.x),
+          minY: Math.min(sa.y, sb.y),
+          maxX: Math.max(sa.x, sb.x),
+          maxY: Math.max(sa.y, sb.y),
+        });
+      }
+      if ((routedLen >= 280 && manhattanDist > 0 && routedLen / manhattanDist >= 2.2) || routedLen >= 420) {
+        const desc = `绕线过长: 网络 ${netName} 走线长 ${Math.round(routedLen)}（直线 ${Math.round(manhattanDist)}），建议将偏置/附属件移至宿主引脚旁`;
+        issues.push(desc);
+        const box = mergeBBoxes(segBoxes) ?? {
+          minX: Math.min(pA.x, pB.x),
+          minY: Math.min(pA.y, pB.y),
+          maxX: Math.max(pA.x, pB.x),
+          maxY: Math.max(pA.y, pB.y),
+        };
+        defects.push({ kind: 'long_detour', label: `DETOUR:${netName}`, detail: desc, box });
+      }
+    }
+  }
+
+  // Quality Check 2: Misaligned decoupling cap row sharing the same (power, GND) rail pair
+  {
+    const pinNetByKey = new Map<string, string>();
+    for (const item of work) {
+      for (const pinRef of item.pins) {
+        pinNetByKey.set(pinRef.trim().toUpperCase(), item.name.trim());
+      }
+    }
+    const capsByRailPair = new Map<string, SchSandboxComponentState[]>();
+    for (const part of parts) {
+      if (!/^C\d/i.test(part.ref) || part.pins.length !== 2) continue;
+      const [p0, p1] = part.pins;
+      const isVertical = Math.abs(p0.x - p1.x) <= 2 && Math.abs(p0.y - p1.y) >= 10;
+      if (!isVertical) continue;
+      const n0 = pinNetByKey.get(`${part.ref.toUpperCase()}.${p0.pinNumber.toUpperCase()}`);
+      const n1 = pinNetByKey.get(`${part.ref.toUpperCase()}.${p1.pinNumber.toUpperCase()}`);
+      if (!n0 || !n1) continue;
+      const k0 = classifyPowerOrGroundNet(n0);
+      const k1 = classifyPowerOrGroundNet(n1);
+      let pwrNet: string | undefined;
+      let gndNet: string | undefined;
+      if (k0 === 'VCC' && (k1 === 'GND' || k1 === 'AGND' || k1 === 'PGND')) {
+        pwrNet = n0;
+        gndNet = n1;
+      } else if (k1 === 'VCC' && (k0 === 'GND' || k0 === 'AGND' || k0 === 'PGND')) {
+        pwrNet = n1;
+        gndNet = n0;
+      }
+      if (!pwrNet || !gndNet) continue;
+      const pairKey = `${pwrNet.toUpperCase()}::${gndNet.toUpperCase()}`;
+      const arr = capsByRailPair.get(pairKey) ?? [];
+      arr.push(part);
+      capsByRailPair.set(pairKey, arr);
+    }
+    for (const group of capsByRailPair.values()) {
+      if (group.length < 3) continue;
+      const sortedByY = [...group].sort((a, b) => a.y - b.y);
+      const bands: SchSandboxComponentState[][] = [];
+      for (const cap of sortedByY) {
+        const lastBand = bands[bands.length - 1];
+        if (!lastBand || cap.y - lastBand[lastBand.length - 1].y > 60) {
+          bands.push([cap]);
+        } else {
+          lastBand.push(cap);
+        }
+      }
+      for (const band of bands) {
+        if (band.length < 3) continue;
+        const minY = Math.min(...band.map((c) => c.y));
+        const maxY = Math.max(...band.map((c) => c.y));
+        const dy = maxY - minY;
+        if (dy > 15 && dy <= 60) {
+          const refsStr = band
+            .map((c) => c.ref)
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+            .join(',');
+          const desc = `同排电容失齐: ${refsStr} Y 坐标不齐（Δy=${roundHalf(dy)}），请对齐同一行以合并电源横干线`;
+          issues.push(desc);
+          const box = mergeBBoxes(band.map((c) => c.fullBBox)) ?? band[0].fullBBox;
+          defects.push({ kind: 'cap_misaligned', label: 'CAP_Y_MISALIGN', detail: desc, box });
+        }
+      }
+    }
+  }
+
+  // Quality Check 3: Sideways / inverted power flags & sideways ground flags (legal 180° upward GND allowed)
+  for (const fl of virt.flags) {
+    const rot = normalizeRotation90(fl.rotation);
+    if (fl.kind === 'VCC') {
+      if (rot === 90 || rot === 270) {
+        const desc = `竖排电源符: 电源旗标 ${fl.net} 位于 (${fl.x},${fl.y}) 旋转 ${rot}°，请改为 L 拐弯竖直朝上 (0°)`;
+        issues.push(desc);
+        defects.push({
+          kind: 'bad_flag_orient',
+          label: `FLAG:${fl.net}`,
+          detail: desc,
+          box: { minX: fl.x - 12, minY: fl.y - 12, maxX: fl.x + 12, maxY: fl.y + 12 },
+        });
+      } else if (rot === 180 && !classifySchNetCanonical(fl.net).isNegRail) {
+        const desc = `倒置电源符: 电源旗标 ${fl.net} 位于 (${fl.x},${fl.y}) 旋转 180°（朝下），请调整为竖直朝上 (0°)`;
+        issues.push(desc);
+        defects.push({
+          kind: 'bad_flag_orient',
+          label: `FLAG:${fl.net}`,
+          detail: desc,
+          box: { minX: fl.x - 12, minY: fl.y - 12, maxX: fl.x + 12, maxY: fl.y + 12 },
+        });
+      }
+    } else if (fl.kind === 'GND' || fl.kind === 'AGND' || fl.kind === 'PGND') {
+      if (rot === 90 || rot === 270) {
+        const desc = `横躺地符: 地旗标 ${fl.net} 位于 (${fl.x},${fl.y}) 旋转 ${rot}°，请改为 L 拐弯竖直朝下 (0°)`;
+        issues.push(desc);
+        defects.push({
+          kind: 'bad_flag_orient',
+          label: `FLAG:${fl.net}`,
+          detail: desc,
+          box: { minX: fl.x - 12, minY: fl.y - 12, maxX: fl.x + 12, maxY: fl.y + 12 },
         });
       }
     }
@@ -1584,6 +2247,26 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
 
   const draftJudge = connRes.draft_judge as { readability_index?: number } | undefined;
   const clean = issues.length === 0;
+  // Non-blocking reminder when an explicit direct_nets exemption routes a physical wire across blocks
+  const crossBlockWarnings: string[] = [];
+  if (mountedExternalRefSet.size > 0) {
+    const seenCross = new Set<string>();
+    for (const item of work) {
+      if (item.kind !== 'nets') continue;
+      const netName = item.name.trim();
+      const netUp = netName.toUpperCase();
+      if (!netName || seenCross.has(netUp) || classifyPowerOrGroundNet(netName) || blockPortNetsUpper.has(netUp)) continue;
+      const refs = item.pins.map((p) => extractRefFromPinSpec(p)).filter((r): r is string => Boolean(r));
+      const touchesLocal = refs.some((r) => localRefSet.has(r));
+      const touchesExt = refs.some((r) => mountedExternalRefSet.has(r));
+      if (touchesLocal && touchesExt) {
+        seenCross.add(netUp);
+        crossBlockWarnings.push(
+          `跨块直连提示: 网络 ${netName} 跨越了不同施工块（当前按显式豁免放行）；除非紧邻宿主（如晶振），一般请改用同名 NetPort 解耦，避免跨模块飞线。`,
+        );
+      }
+    }
+  }
 
   const snapshot: SchBlockSandboxSnapshot = {
     block_id: input.block_id,
@@ -1594,6 +2277,7 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     block_color: blockColor,
     frame_bbox: frameBBox,
     components: parts,
+    ...(externalAnchorParts.length > 0 ? { external_anchors: externalAnchorParts } : {}),
     wires: virt.wires,
     flags: virt.flags,
     ports: virt.ports,
@@ -1642,8 +2326,10 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     refs: snapshot.refs,
     clean,
     issues,
+    ...(crossBlockWarnings.length > 0 ? { cross_block_warnings: crossBlockWarnings } : {}),
     auto_flipped_2pin: autoFlipped,
     ...(shiftedFromCommitted ? { shifted_from_committed: shiftedFromCommitted } : {}),
+    ...(externalAnchorParts.length > 0 ? { external_anchors: externalAnchorParts.map((e) => e.ref) } : {}),
     placements: parts.map((p) => {
       const ov = overrideByRef.get(p.ref.toUpperCase());
       const shiftDx = shiftedFromCommitted?.dx ?? 0;
@@ -1662,6 +2348,13 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
         y: p.y,
         rotation: p.rotation,
         value: p.displayName,
+        pins: p.pins.map((pin) => ({
+          number: pin.pinNumber,
+          ...(pin.pinName ? { name: pin.pinName } : {}),
+          x: pin.x,
+          y: pin.y,
+          rotation: pin.rotation,
+        })),
         ...(snappedChanged
           ? {
               requested_xy: [reqX, reqY] as [number, number],
@@ -1692,7 +2385,7 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     ...(snapshot.preview_png_base64 ? { preview_png_base64: snapshot.preview_png_base64 } : {}),
     ...(snapshot.preview_png_path ? { preview_png_path: snapshot.preview_png_path } : {}),
     tip: clean
-      ? `块 #${input.block_id} 沙盒预演 0 冲突（${parts.length} 器件 / ${virt.wires.length} 导线 / ${virt.flags.length} 旗标 / ${virt.ports.length} 端口）。请目视确认预览图美观无绕线；满意即调 block_action="commit" 一次性落盘，想微调可传 components 调整 (x, y, rotation) 重渲。`
+      ? `块 #${input.block_id} 沙盒预演 0 冲突（${parts.length} 器件 / ${virt.wires.length} 导线 / ${virt.flags.length} 旗标 / ${virt.ports.length} 端口）。${crossBlockWarnings.length > 0 ? `注意存在 ${crossBlockWarnings.length} 条跨块直连提示（cross_block_warnings），请确认是否确需豁免或改用 NetPort。` : ''}请目视确认预览图美观无绕线；满意即调 block_action="commit" 一次性落盘，想微调可传 components 调整 (x, y, rotation) 重渲。`
       : `块 #${input.block_id} 沙盒检出 ${issues.length} 项缺陷（已在预览图红框标出），请按标尺坐标传 components 调整 (x, y, rotation) 重新 sandbox 预演至 clean=true 再 commit。`,
   };
 }
@@ -1722,6 +2415,7 @@ export async function commitSchBlockSandbox(
   const pageKey = resolveDraftPageCacheKey(pageCheck, input.target_page);
   let snapshot =
     getSchBlockSandboxSnapshot(pageKey, input.block_id) ??
+    (pageCheck.pageName ? getSchBlockSandboxSnapshot(pageCheck.pageName, input.block_id) : undefined) ??
     (input.target_page ? getSchBlockSandboxSnapshot(input.target_page, input.block_id) : undefined);
 
   // If caller passed overrides or hasn't run sandbox yet, run sandbox first!
@@ -1762,6 +2456,7 @@ export async function commitSchBlockSandbox(
     }
     snapshot =
       getSchBlockSandboxSnapshot(pageKey, input.block_id) ??
+      (pageCheck.pageName ? getSchBlockSandboxSnapshot(pageCheck.pageName, input.block_id) : undefined) ??
       (input.target_page ? getSchBlockSandboxSnapshot(input.target_page, input.block_id) : undefined);
   }
 
@@ -1830,14 +2525,13 @@ export async function commitSchBlockSandbox(
   const fb = snapshot.frame_bbox;
   const shouldDrawFrame = input.draw_frame !== false;
 
+  // Always forward BOTH `lcsc` AND `eda_device_uuid` / `library_uuid` when present so extension-library
+  // parts (e.g. libraryType=3) fall back cleanly to direct UUID resolution if LCSC lookup fails.
   const placeComps: PlaceComponentInput[] = snapshot.components.map((c) => ({
     ref: c.ref,
-    ...(c.lcsc
-      ? { lcsc: c.lcsc }
-      : {
-          ...(c.eda_device_uuid ? { eda_device_uuid: c.eda_device_uuid } : {}),
-          ...(c.library_uuid ? { library_uuid: c.library_uuid } : {}),
-        }),
+    ...(c.lcsc ? { lcsc: c.lcsc } : {}),
+    ...(c.eda_device_uuid ? { eda_device_uuid: c.eda_device_uuid } : {}),
+    ...(c.library_uuid ? { library_uuid: c.library_uuid } : {}),
     x: c.x,
     y: c.y,
     rotation: c.rotation,
@@ -1882,9 +2576,76 @@ export async function commitSchBlockSandbox(
   const placedArr = Array.isArray(placeRes.placed)
     ? (placeRes.placed as Array<{ ref: string; x: number; y: number; rotation: number; primitive_id?: string }>)
     : [];
+  const placeErrors = Array.isArray(placeRes.errors)
+    ? (placeRes.errors as unknown[]).map((e) => String(e ?? '').trim()).filter(Boolean)
+    : [];
+  const placedRefSet = new Set(placedArr.map((p) => String(p.ref ?? '').trim().toUpperCase()).filter(Boolean));
+  const missingRefs = snapshot.components
+    .map((c) => c.ref)
+    .filter((ref) => !placedRefSet.has(ref.trim().toUpperCase()));
 
-  // Step B: Verify live pin coordinates match sandbox within 0.5 units for 1:1 geometry fidelity
+  // Never silently swallow partial placement failures (e.g. 9/10 parts placed, U1 dropped) or fall into
+  // broken live_reroute_fallback wiring while reporting ok:true! Surface exact missing refs & errors so
+  // the block stays in `place` phase and only missing refs are retried cleanly.
+  if (missingRefs.length > 0) {
+    return {
+      ok: false,
+      error: `块 #${input.block_id} 落盘器件不完整（成功 ${placedArr.length}/${snapshot.components.length}，缺失 ${missingRefs.join('、')}）${placeErrors.length ? `：${placeErrors.join('；')}` : ''}。已中止连线阶段，请勿重复 commit，先核查缺失器件或用 block_action="place" 仅补放缺失器件后再连线。`,
+      block_id: input.block_id,
+      refs: snapshot.refs,
+      placed_count: placedArr.length,
+      wires_created: 0,
+      flags_created: 0,
+      ports_created: 0,
+      placed: placedArr,
+      issues: placeErrors.length > 0 ? placeErrors : missingRefs.map((r) => `${r}: 未成功落盘`),
+    };
+  }
+
+  // Step B: Verify live pin coordinates match sandbox within 0.6 units for 1:1 geometry fidelity
+  //         (checking both this block's newly placed parts AND any mounted cross-block external anchors),
+  //         while capturing actual landed coordinates/pins of this block's own components for future blocks.
   let pinsMatchExact = true;
+  const placedByRef = new Map(
+    placedArr.map((p) => [String(p.ref ?? '').trim().toUpperCase(), p]),
+  );
+  const committedCompsToRecord: SchSandboxComponentState[] = snapshot.components.map((sc) => {
+    const cloned = cloneSandboxComponent(sc);
+    const pr = placedByRef.get(sc.ref.trim().toUpperCase());
+    if (pr) {
+      if (pr.primitive_id) cloned.primitiveId = pr.primitive_id;
+      if (typeof pr.x === 'number' && Number.isFinite(pr.x)) {
+        const dx = roundHalf(pr.x) - cloned.x;
+        const dy = typeof pr.y === 'number' && Number.isFinite(pr.y) ? roundHalf(pr.y) - cloned.y : 0;
+        if (dx !== 0 || dy !== 0) {
+          cloned.x = roundHalf(cloned.x + dx);
+          cloned.y = roundHalf(cloned.y + dy);
+          cloned.bodyBBox = {
+            minX: roundHalf(cloned.bodyBBox.minX + dx),
+            minY: roundHalf(cloned.bodyBBox.minY + dy),
+            maxX: roundHalf(cloned.bodyBBox.maxX + dx),
+            maxY: roundHalf(cloned.bodyBBox.maxY + dy),
+          };
+          cloned.fullBBox = {
+            minX: roundHalf(cloned.fullBBox.minX + dx),
+            minY: roundHalf(cloned.fullBBox.minY + dy),
+            maxX: roundHalf(cloned.fullBBox.maxX + dx),
+            maxY: roundHalf(cloned.fullBBox.maxY + dy),
+          };
+          cloned.pins = cloned.pins.map((p) => ({
+            ...p,
+            x: roundHalf(p.x + dx),
+            y: roundHalf(p.y + dy),
+          }));
+        }
+      }
+      if (typeof pr.rotation === 'number' && Number.isFinite(pr.rotation)) {
+        cloned.rotation = normalizeRotation90(pr.rotation);
+      }
+    }
+    return cloned;
+  });
+
   try {
     const rawAll = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as Array<Record<string, unknown>>;
     const rawByRef = new Map<string, Record<string, unknown>>();
@@ -1892,30 +2653,85 @@ export async function commitSchBlockSandbox(
       const d = String(r.designator ?? '').trim().toUpperCase();
       if (d) rawByRef.set(d, r);
     }
-    for (const sc of snapshot.components) {
+
+    const verifyCompPins = async (
+      sc: SchSandboxComponentState,
+      updateRecord?: SchSandboxComponentState,
+    ): Promise<boolean> => {
       const liveComp = rawByRef.get(sc.ref.toUpperCase());
       const livePid = String(liveComp?.primitiveId ?? '');
-      if (!livePid) {
-        pinsMatchExact = false;
-        break;
-      }
+      if (!livePid) return false;
       const livePins = (await bridge.callEda(
         'sch_PrimitiveComponent.getAllPinsByPrimitiveId',
         [livePid],
         6000,
       )) as Array<Record<string, unknown>>;
-      if (!Array.isArray(livePins) || livePins.length === 0) {
-        pinsMatchExact = false;
-        break;
+      if (!Array.isArray(livePins) || livePins.length === 0) return false;
+
+      if (updateRecord) {
+        updateRecord.primitiveId = livePid;
+        const liveX = Number(liveComp?.x);
+        const liveY = Number(liveComp?.y);
+        if (Number.isFinite(liveX) && Number.isFinite(liveY)) {
+          const dx = roundHalf(liveX) - sc.x;
+          const dy = roundHalf(liveY) - sc.y;
+          updateRecord.x = roundHalf(liveX);
+          updateRecord.y = roundHalf(liveY);
+          updateRecord.bodyBBox = {
+            minX: roundHalf(sc.bodyBBox.minX + dx),
+            minY: roundHalf(sc.bodyBBox.minY + dy),
+            maxX: roundHalf(sc.bodyBBox.maxX + dx),
+            maxY: roundHalf(sc.bodyBBox.maxY + dy),
+          };
+          updateRecord.fullBBox = {
+            minX: roundHalf(sc.fullBBox.minX + dx),
+            minY: roundHalf(sc.fullBBox.minY + dy),
+            maxX: roundHalf(sc.fullBBox.maxX + dx),
+            maxY: roundHalf(sc.fullBBox.maxY + dy),
+          };
+        }
+        if (typeof liveComp?.rotation === 'number' && Number.isFinite(liveComp.rotation)) {
+          updateRecord.rotation = normalizeRotation90(liveComp.rotation);
+        }
+        if (typeof liveComp?.mirror === 'boolean') {
+          updateRecord.mirror = liveComp.mirror;
+        }
+        const snapPinByNum = new Map(sc.pins.map((p) => [p.pinNumber.toUpperCase(), p]));
+        updateRecord.pins = livePins.map((lp) => {
+          const num = String(lp.pinNumber ?? '');
+          const sp = snapPinByNum.get(num.toUpperCase());
+          return {
+            pinNumber: num || sp?.pinNumber || '',
+            pinName: String(lp.pinName ?? '') || sp?.pinName || num,
+            x: Number.isFinite(Number(lp.x)) ? roundHalf(Number(lp.x)) : (sp?.x ?? 0),
+            y: Number.isFinite(Number(lp.y)) ? roundHalf(Number(lp.y)) : (sp?.y ?? 0),
+            rotation:
+              typeof lp.rotation === 'number' && Number.isFinite(lp.rotation)
+                ? normalizeRotation90(lp.rotation)
+                : (sp?.rotation ?? 0),
+          };
+        });
       }
+
       for (const sp of sc.pins) {
         const lp = livePins.find((p) => String(p.pinNumber ?? '').toUpperCase() === sp.pinNumber.toUpperCase());
         if (!lp || Math.abs(Number(lp.x) - sp.x) > 0.6 || Math.abs(Number(lp.y) - sp.y) > 0.6) {
-          pinsMatchExact = false;
-          break;
+          return false;
         }
       }
-      if (!pinsMatchExact) break;
+      return true;
+    };
+
+    for (let i = 0; i < snapshot.components.length; i++) {
+      const okPins = await verifyCompPins(snapshot.components[i], committedCompsToRecord[i]);
+      if (!okPins) pinsMatchExact = false;
+    }
+    for (const ext of snapshot.external_anchors ?? []) {
+      const okExtPins = await verifyCompPins(ext);
+      if (!okExtPins) {
+        pinsMatchExact = false;
+        break;
+      }
     }
   } catch {
     pinsMatchExact = false;
@@ -1999,7 +2815,17 @@ export async function commitSchBlockSandbox(
   const committedOuterBBox: BBox = shouldDrawFrame
     ? { minX: fb.minX, minY: fb.minY, maxX: fb.maxX, maxY: fb.maxY + 42 }
     : snapshot.bbox;
-  recordCommittedBlockBBox(pageKey, input.block_id, committedOuterBBox);
+  const recordKeys = Array.from(
+    new Set(
+      [pageKey, pageCheck.pageName, input.target_page]
+        .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        .map((k) => k.trim().toLowerCase()),
+    ),
+  );
+  for (const rk of recordKeys) {
+    recordCommittedBlockBBox(rk, input.block_id, committedOuterBBox);
+    recordCommittedBlockComponents(rk, input.block_id, committedCompsToRecord);
+  }
 
   return {
     ok: true,

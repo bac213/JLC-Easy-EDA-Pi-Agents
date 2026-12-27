@@ -1188,10 +1188,14 @@ function extractWeavePatterns(
 
   // Functional 2-terminal multi-pin leaves (e.g. 4-pin tactile switches SW1/SW2 with 1 signal net + GND/PWR):
   // never promote these to top-level IC anchors — keep them attached right on their signal pin branch!
+  // Never misclassify 3-terminal transistors/MOSFETs (`Q`) or any active device touching >= 3 distinct nets!
   const isTwoTerminalLeafMultiPin = (ci: number): boolean => {
     const c = comps[ci];
     if (!c || c.pins.length < 3 || c.pins.length > 6) return false;
-    if (c.category === 'IC' || c.category === 'CONN' || c.category === 'XTAL') return false;
+    if (c.category === 'IC' || c.category === 'CONN' || c.category === 'XTAL' || c.category === 'Q') return false;
+    const distinctNetCount =
+      compSigNets[ci].length + compPwrNets[ci].length + (compHasGnd[ci] ? 1 : 0);
+    if (distinctNetCount > 2) return false;
     return compSigNets[ci].length === 1 && (compHasPwr[ci] || compHasGnd[ci]);
   };
 
@@ -2518,7 +2522,10 @@ export function planOrthogonalSlotsFromDraft(
     if (blkRefs.length === 0) continue;
 
     const localOccupied: BBox[] = [];
-    const localPlacedMap = new Map<string, { x: number; y: number; rotation: 0 | 90 | 180 | 270; box: BBox }>();
+    const localPlacedMap = new Map<
+      string,
+      { x: number; y: number; rotation: 0 | 90 | 180 | 270; box: BBox; envBox: BBox }
+    >();
     const localBoxes: BBox[] = [];
     const localSlots: DraftPlannedSlot[] = [];
 
@@ -2651,7 +2658,7 @@ export function planOrthogonalSlotsFromDraft(
       }
 
       const placed = placeLocalFree(ref, targetX, targetY, rot, Math.round(28 * scale), 40, 40);
-      localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+      localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box, envBox: placed.envBox });
       localBoxes.push(placed.envBox);
       anchorCursorX = snap10(placed.box.maxX + Math.max(snap10(130 * scale), getPortCorridor(ref, 'R') + 40));
       localSlots.push({
@@ -2863,7 +2870,7 @@ export function planOrthogonalSlotsFromDraft(
           prev === undefined ? edge : (isLeft ? Math.min(prev, edge) : Math.max(prev, edge)),
         );
       }
-      localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+      localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box, envBox: placed.envBox });
       localBoxes.push(placed.envBox);
       if (ancRef) trackAncBox(ancRef, placed.envBox);
       localSlots.push({
@@ -3007,7 +3014,7 @@ export function planOrthogonalSlotsFromDraft(
         const role = pat?.role ?? cp.weave_role ?? 'general';
         const rot = cp.suggested_rotation_deg;
         const placed = placeLocalFree(ref, tx, ty, rot, Math.round(16 * scale), 30, 30);
-        localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+        localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box, envBox: placed.envBox });
         localBoxes.push(placed.envBox);
         trackAncBox(ancRef, placed.envBox);
         localSlots.push({
@@ -3135,24 +3142,54 @@ export function planOrthogonalSlotsFromDraft(
           rowPlans.push(rowItems);
         }
 
+        const decPad = Math.round(14 * scale);
+        const decEnvPad = Math.max(10, Math.round(decPad * 0.55));
+        const ancEnv =
+          ancPlaced.envBox ??
+          envelopeForPlacedSymbol(ancRef, ancPlaced.x, ancPlaced.y, ancPlaced.rotation, ancGeom).envBox;
+        const row0MaxTop =
+          rowPlans[0] && rowPlans[0].length > 0
+            ? Math.max(...rowPlans[0].map((it) => it.env0.maxY))
+            : 25;
         const bankMinX = ancPlaced.x - maxRowWidth / 2 - 20;
         const bankMaxX = ancPlaced.x + maxRowWidth / 2 + 20;
-        let clearBaseY = ancPlaced.box.minY;
+        let clearBaseY = Math.min(ancPlaced.box.minY, ancEnv.minY);
         for (const bb of ancBranchBoxes.get(ancRef) ?? []) {
-          if (bb.maxX > bankMinX && bb.minX < bankMaxX) {
+          if (bb.maxX + decEnvPad > bankMinX && bb.minX - decEnvPad < bankMaxX) {
             clearBaseY = Math.min(clearBaseY, bb.minY);
           }
         }
-        const bankBaseY = snap10(clearBaseY - Math.round(70 * scale));
+        // Clear any already-placed obstacle (including host IC text/flag envelope) overlapping this row's X span
+        // so every cap in row 0 stays strictly level on the exact same horizontal Y with zero stair-stepping!
+        for (const occ of localOccupied) {
+          if (occ.maxX + decEnvPad > bankMinX && occ.minX - decEnvPad < bankMaxX) {
+            clearBaseY = Math.min(clearBaseY, occ.minY);
+          }
+        }
+        const railHeadroom = Math.round(10 * scale);
+        const minClearFromEnv =
+          Math.floor((clearBaseY - row0MaxTop - decEnvPad - railHeadroom) / 10) * 10;
+        const legacyBaseY = snap10(ancPlaced.box.minY - Math.round(70 * scale));
+        const bankBaseY = Math.min(legacyBaseY, minClearFromEnv);
 
+        let curRowY = bankBaseY;
         for (let row = 0; row < rowPlans.length; row++) {
-          const ty = snap10(bankBaseY - row * Math.round(95 * scale));
+          if (row > 0) {
+            const prevMaxBot = Math.max(...rowPlans[row - 1].map((it) => -it.env0.minY));
+            const curMaxTop = Math.max(...rowPlans[row].map((it) => it.env0.maxY));
+            const rowStep = Math.max(
+              Math.round(95 * scale),
+              Math.ceil((prevMaxBot + curMaxTop + decEnvPad + railHeadroom) / 10) * 10,
+            );
+            curRowY = snap10(curRowY - rowStep);
+          }
+          const ty = curRowY;
           for (const item of rowPlans[row]) {
             const { ref, rot, relX } = item;
             const cp = byRef.get(ref)!;
             const tx = snap10(ancPlaced.x + relX);
-            const placed = placeLocalFree(ref, tx, ty, rot, Math.round(14 * scale), 30, 30);
-            localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+            const placed = placeLocalFree(ref, tx, ty, rot, decPad, 30, 30);
+            localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box, envBox: placed.envBox });
             localBoxes.push(placed.envBox);
             localSlots.push({
               ref,
@@ -3192,7 +3229,7 @@ export function planOrthogonalSlotsFromDraft(
               ? snap10((ancPinWorld?.y ?? ancPlaced.y) - 15 - myHalfH)
               : snap10(ancPlaced.box.minY - Math.round(75 * scale));
           const placed = placeLocalFree(ref, tx, ty, rot, Math.round(16 * scale), 30, 30);
-          localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box });
+          localPlacedMap.set(ref, { x: placed.x, y: placed.y, rotation: rot, box: placed.box, envBox: placed.envBox });
           localBoxes.push(placed.envBox);
           localSlots.push({
             ref,

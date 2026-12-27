@@ -36,6 +36,7 @@ import {
   fetchAllSchematicComponents,
   fetchAllSchematicWires,
   getParsedNetlist,
+  isTitleBlockDataReady,
   resolveSourcePageIdentity,
   runDrcCheck,
   waitForSchematicDocsConsistent,
@@ -344,6 +345,8 @@ export interface BlueprintModuleRef {
   circuit: CircuitYaml;
 }
 
+export type TidyGroupBy = 'physical' | 'frame' | 'net' | 'proximity';
+
 export interface DiscoverClustersInput {
   obstacles: PlacedObstacle[];
   pins: PinLocation[];
@@ -353,6 +356,7 @@ export interface DiscoverClustersInput {
   texts: PageTextItem[];
   polygons: PagePolygonItem[];
   blueprintModules?: BlueprintModuleRef[];
+  groupBy?: TidyGroupBy;
 }
 
 export interface DiscoveredCluster {
@@ -445,6 +449,7 @@ export function discoverClusters(input: DiscoverClustersInput): ClusterDiscovery
     texts,
     polygons,
     blueprintModules = [],
+    groupBy = 'physical',
   } = input;
 
   const nComp = obstacles.length;
@@ -558,6 +563,81 @@ export function discoverClusters(input: DiscoverClustersInput): ClusterDiscovery
     }
     for (let i = 1; i < presentIdxs.length; i++) {
       uf.union(presentIdxs[0], presentIdxs[i]);
+    }
+  }
+
+  // 4b. Optional semantic grouping strategies (`frame` / `proximity` / `net`) so power pages
+  //     keep framed blocks or decoupling cap banks together instead of shattering into isolated islands!
+  if (groupBy === 'frame') {
+    for (const rect of rectangles) {
+      const inside: number[] = [];
+      for (let ci = 0; ci < nComp; ci++) {
+        const o = obstacles[ci];
+        const cx = (o.bodyBBox.minX + o.bodyBBox.maxX) / 2;
+        const cy = (o.bodyBBox.minY + o.bodyBBox.maxY) / 2;
+        if (
+          cx >= rect.bbox.minX - 2 &&
+          cx <= rect.bbox.maxX + 2 &&
+          cy >= rect.bbox.minY - 2 &&
+          cy <= rect.bbox.maxY + 2
+        ) {
+          inside.push(ci);
+        }
+      }
+      for (let i = 1; i < inside.length; i++) {
+        uf.union(inside[0], inside[i]);
+      }
+    }
+  } else if (groupBy === 'proximity' || groupBy === 'net') {
+    // Infer each component's connected non-ground power rails (`classifyPowerOrGroundNet(net) === 'VCC'`)
+    // from touching netflags/ports and labeled wires.
+    const rootPowerRails = new Map<number, Set<string>>();
+    const addRailToRoot = (root: number, rawNet: string) => {
+      const net = rawNet.trim();
+      if (!net) return;
+      if (classifyPowerOrGroundNet(net) !== 'VCC') return;
+      let s = rootPowerRails.get(root);
+      if (!s) {
+        s = new Set<string>();
+        rootPowerRails.set(root, s);
+      }
+      s.add(net.toUpperCase());
+    };
+    for (let fi = 0; fi < nFp; fi++) {
+      addRailToRoot(uf.find(fpNode(fi)), flagsAndPorts[fi].net);
+    }
+    for (let wi = 0; wi < nWire; wi++) {
+      if (wires[wi].net) addRailToRoot(uf.find(wireNode(wi)), wires[wi].net);
+    }
+    const compPowerRails: Array<Set<string>> = Array.from({ length: nComp }, (_, ci) => {
+      return rootPowerRails.get(uf.find(ci)) ?? new Set<string>();
+    });
+    const sharesNonGndPowerRail = (a: number, b: number): boolean => {
+      const sa = compPowerRails[a];
+      const sb = compPowerRails[b];
+      if (sa.size === 0 || sb.size === 0) return false;
+      for (const r of sa) {
+        if (sb.has(r)) return true;
+      }
+      return false;
+    };
+    const isSmallPowerSatellite = (ci: number): boolean => {
+      const o = obstacles[ci];
+      return o.pinCount <= 2 || /^(?:C|D|TVS|ESD|Z|TP|FB|L|R)\d/i.test(o.ref);
+    };
+    const maxGap = groupBy === 'proximity' ? 160 : 320;
+    for (let i = 0; i < nComp; i++) {
+      for (let j = i + 1; j < nComp; j++) {
+        if (uf.find(i) === uf.find(j)) continue;
+        if (!sharesNonGndPowerRail(i, j)) continue;
+        if (groupBy === 'proximity' && !isSmallPowerSatellite(i) && !isSmallPowerSatellite(j)) {
+          continue;
+        }
+        const gap = bboxGap(obstacles[i].fullBBox, obstacles[j].fullBBox).dist;
+        if (gap <= maxGap) {
+          uf.union(i, j);
+        }
+      }
     }
   }
 
@@ -2028,11 +2108,61 @@ function inspectPageGeometry(
       }
     }
   }
+  const labeledWireNets: string[] = [];
   for (const w of page.wires) {
     if (!w.net || AUTO_NET_RE.test(w.net) || w.segments.length === 0) continue;
+    labeledWireNets.push(w.net);
     const allVertical = w.segments.every(([a, b]) => Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) > 5);
     if (allVertical) {
       styleWarnings.push(`带名导线 "${w.net}" (${w.primitiveId}) 为纯竖线，易触发 90° 竖排遮挡标签`);
+    }
+  }
+  if (labeledWireNets.length > 0) {
+    const uniqLabeled = Array.from(new Set(labeledWireNets));
+    styleWarnings.push(
+      `线上显示网络名: 检测到 ${labeledWireNets.length} 条导线带有显式可见网名（${uniqLabeled.slice(0, 8).join(', ')}${uniqLabeled.length > 8 ? ' 等' : ''}）；默认建议保留纯绿线，网名由 NetPort/NetFlag 表达`,
+    );
+  }
+  // Detect physical wires spanning between two distinct non-nested module frames (even without blueprints)
+  {
+    const moduleRects = page.rectangles.filter((r) => Math.abs(r.width) >= 60 && Math.abs(r.height) >= 60);
+    const leafRects = moduleRects.filter(
+      (r, i) =>
+        !moduleRects.some(
+          (other, j) =>
+            j !== i &&
+            other.bbox.minX > r.bbox.minX &&
+            other.bbox.maxX < r.bbox.maxX &&
+            other.bbox.minY > r.bbox.minY &&
+            other.bbox.maxY < r.bbox.maxY,
+        ),
+    );
+    if (leafRects.length >= 2) {
+      const hitRectIds = (pt: Point2D): number[] => {
+        const hits: number[] = [];
+        for (let i = 0; i < leafRects.length; i++) {
+          const b = leafRects[i].bbox;
+          if (pt.x >= b.minX && pt.x <= b.maxX && pt.y >= b.minY && pt.y <= b.maxY) hits.push(i);
+        }
+        return hits;
+      };
+      const crossFrameNets = new Set<string>();
+      for (const w of page.wires) {
+        const touched = new Set<number>();
+        for (const [a, b] of w.segments) {
+          for (const hi of hitRectIds(a)) touched.add(hi);
+          for (const hi of hitRectIds(b)) touched.add(hi);
+        }
+        if (touched.size >= 2) {
+          crossFrameNets.add(w.net && !AUTO_NET_RE.test(w.net) ? w.net : w.primitiveId);
+        }
+      }
+      if (crossFrameNets.size > 0) {
+        const sample = Array.from(crossFrameNets).slice(0, 8).join(', ');
+        styleWarnings.push(
+          `跨模块飞线: 检测到 ${crossFrameNets.size} 条物理导线跨越了不同模块外框（${sample}${crossFrameNets.size > 8 ? ' 等' : ''}），建议改用同名 NetPort 解耦模块并留足框间距`,
+        );
+      }
     }
   }
   for (const txt of page.texts) {
@@ -3154,6 +3284,8 @@ export interface TidySchematicInput {
   auto_enlarge_sheet?: boolean;
   /** When `reflow_modules` runs on a single-module page, split into independent physical connected sub-blocks so every subcircuit can be neatly arranged (default: true for reflow_modules) */
   split_subclusters?: boolean;
+  /** Optional cluster grouping strategy for reflow/moves: `'physical'` (default), `'frame'`, `'net'`, or `'proximity'` */
+  group_by?: TidyGroupBy;
   cwd?: string;
 }
 
@@ -3695,10 +3827,15 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
   const matchedBlueprintsOnPage = blueprints.filter((bp) =>
     bp.refs.some((r) => pageRefsSet.has(r.toUpperCase())),
   );
+  const groupBy: TidyGroupBy =
+    input.group_by === 'frame' || input.group_by === 'net' || input.group_by === 'proximity'
+      ? input.group_by
+      : 'physical';
   const shouldSplitSubclusters =
-    opSet.has('reflow_modules') &&
-    input.split_subclusters !== false &&
-    matchedBlueprintsOnPage.length <= 1;
+    (opSet.has('reflow_modules') &&
+      input.split_subclusters !== false &&
+      matchedBlueprintsOnPage.length <= 1) ||
+    groupBy !== 'physical';
   const discovery = discoverClusters({
     obstacles: pageData.obstacles,
     pins: pageData.allPins,
@@ -3708,6 +3845,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     texts: pageData.texts,
     polygons: pageData.polygons,
     blueprintModules: shouldSplitSubclusters ? [] : blueprints,
+    groupBy,
   });
 
   // Accumulate per-cluster total rigid-body shift (dx, dy)
@@ -3783,7 +3921,10 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
     suggested_split_clusters?: string[];
   } = { sheet_overflow: false };
   let enlargedSheetTo: string | undefined;
+  let autoEnlargeAvailable: boolean | undefined;
+  let autoEnlargeBlockedReason: string | undefined;
   let effectiveSafeArea: SheetSafeArea = pageData.safeArea;
+  const titleBlockReady = isTitleBlockDataReady(target.pageInfo ?? null, effectiveSafeArea);
 
   if (opSet.has('reflow_modules') || opSet.has('home_to_sheet') || (input.explicit_moves?.length ?? 0) > 0) {
     const mode: 'home_only' | 'reflow' = opSet.has('reflow_modules') ? 'reflow' : 'home_only';
@@ -3836,7 +3977,13 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
           ? 'A3'
           : undefined;
 
-    if (canAutoEnlargeTo) {
+    if (canAutoEnlargeTo && !titleBlockReady) {
+      autoEnlargeAvailable = false;
+      autoEnlargeBlockedReason = `当前图页立创 titleBlockData 为空对象 {}（明细表定义尚未就绪），API 无法自动升级至 ${canAutoEnlargeTo} 或关闭明细表`;
+      notes.push(
+        `自动扩图不可用：当前图页立创 titleBlockData 未就绪，无法通过 API 升级至 ${canAutoEnlargeTo}；请改用 explicit_moves 在当前图幅安全区排布（避开右下角标题栏 title_block_bbox）或拆分模块至新页。`,
+      );
+    } else if (canAutoEnlargeTo) {
       const preset = SHEET_PRESETS[canAutoEnlargeTo];
       const nextSafeArea: SheetSafeArea = {
         ...effectiveSafeArea,
@@ -3885,6 +4032,10 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
               `已自动将图幅从 ${pageData.safeArea.page_size ?? 'A4'} ${verb} ${canAutoEnlargeTo}（关闭明细表）并按呼吸感留白整块居中排齐。`,
             );
           } else {
+            if (updRes.title_block_uninitialized) {
+              autoEnlargeAvailable = false;
+              autoEnlargeBlockedReason = updRes.error ?? '当前图页立创 titleBlockData 未就绪，无法 API 扩图';
+            }
             notes.push(`尝试自动调整图幅至 ${canAutoEnlargeTo} 失败：${updRes.error ?? '未知错误'}`);
           }
         } else {
@@ -3908,12 +4059,22 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         (plan.suggested_split_clusters?.length ?? 0) > 0
           ? `，或调 ask_user 请用户确认拆分 [${(plan.suggested_split_clusters ?? []).join(', ')}] 至新页`
           : '';
+      const overflowError =
+        autoEnlargeAvailable === false
+          ? `当前图幅 (${pageData.safeArea.page_size ?? 'A4'}) 装不下本页全部模块，且当前图页立创 titleBlockData 未就绪、无法通过 API 扩图；请改用 explicit_moves 在当前图幅安全区排布（避开右下角标题栏）或拆分模块至新页${splitHint}。`
+          : `当前图幅 (${pageData.safeArea.page_size ?? 'A4'}) 装不下本页全部模块，已拒绝叠图压缩；可先调用 eda_sch_edit(action="update_page", page_properties={ page_size: "${plan.suggested_sheet_size}", show_title_block: false }) 放大图幅至 ${plan.suggested_sheet_size} 后重试${splitHint}。`;
       return {
         ok: false,
         dry_run: dryRun,
         page: pageData.pageName,
         sheet_size: pageData.safeArea.page_size,
         sheet_overflow: true,
+        ...(autoEnlargeAvailable === false
+          ? {
+              auto_enlarge_available: false,
+              ...(autoEnlargeBlockedReason ? { auto_enlarge_blocked_reason: autoEnlargeBlockedReason } : {}),
+            }
+          : {}),
         suggested_sheet_size: plan.suggested_sheet_size,
         suggested_split_clusters: plan.suggested_split_clusters,
         clusters: discovery.clusters.map((c) => ({
@@ -3922,7 +4083,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
           content_bbox: c.contentBBox,
         })),
         notes,
-        error: `当前图幅 (${pageData.safeArea.page_size ?? 'A4'}) 装不下本页全部模块，已拒绝叠图压缩；可先调用 eda_sch_edit(action="update_page", page_properties={ page_size: "${plan.suggested_sheet_size}", show_title_block: false }) 放大图幅至 ${plan.suggested_sheet_size} 后重试${splitHint}。`,
+        error: overflowError,
       };
     }
 
@@ -3973,6 +4134,12 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       page: pageData.pageName,
       sheet_size: effectiveSafeArea.page_size,
       ...(enlargedSheetTo ? { would_enlarge_sheet_to: enlargedSheetTo } : {}),
+      ...(autoEnlargeAvailable === false
+        ? {
+            auto_enlarge_available: false,
+            ...(autoEnlargeBlockedReason ? { auto_enlarge_blocked_reason: autoEnlargeBlockedReason } : {}),
+          }
+        : {}),
       ...overflowInfo,
       planned_moves: plannedMoves,
       will_sync_frames: opSet.has('sync_frames') ? discovery.clusters.length : 0,
@@ -4031,6 +4198,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
   let movedComponents = 0;
   let movedWires = 0;
   let movedFlagsPorts = 0;
+  let movedRects = 0;
 
   try {
     // Two-phase atomic wire translation:
@@ -4207,6 +4375,9 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
                 ],
                 6000,
               )
+              .then((res) => {
+                if (res !== false) movedRects++;
+              })
               .catch(() => {}),
           );
         }
@@ -4439,6 +4610,7 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         moved_components: movedComponents,
         moved_wires: movedWires,
         moved_flags_ports: movedFlagsPorts,
+        moved_rects: movedRects,
         frames_synced: framesSynced,
         deleted_orphan_wires: deletedOrphanWires,
         deleted_orphan_rects: deletedOrphanRects,
