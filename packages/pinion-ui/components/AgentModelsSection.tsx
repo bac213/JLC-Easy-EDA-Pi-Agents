@@ -71,6 +71,17 @@ const ROLE_META: ReadonlyArray<{
     fallbackHintEn: "Blank inherits parent session model",
   },
   {
+    id: "library",
+    domain: "sch",
+    zh: "建库专员 (S2.5)",
+    en: "Library Builder (S2.5)",
+    badgeCls: "bg-info/15 text-info border-info/30",
+    descZh: "按需介入缺库元件（新品 IC / 冷门连接器 / 淘宝模块）：读 PDF 尺寸图或模块富摘要，经 Tier 1 复用 / Tier 2 原生 17 类向导 / Tier 3 自定义焊盘建入工程库、跑 4 道硬校验并看渲染图自检回填 UUID（推荐视觉 + 几何能力强的模型）",
+    descEn: "On-demand custom library builder for missing ICs, connectors & modules: Datasheet/search-driven Tier 1–3 footprint & functional symbol creation into Project Library with 4 deterministic checks & render self-check (vision model recommended)",
+    fallbackHintZh: "留空则自动继承父会话模型（建议指定支持视觉读图的模型）",
+    fallbackHintEn: "Blank inherits parent session model (vision-capable model recommended)",
+  },
+  {
     id: "script",
     domain: "sch",
     zh: "脚本子会话",

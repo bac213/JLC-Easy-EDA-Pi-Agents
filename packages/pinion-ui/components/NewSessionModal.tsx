@@ -19,6 +19,7 @@ interface RoleOption {
 const SCH_ROLE_OPTIONS: RoleOption[] = [
   { id: "orchestrator", modelRole: "orchestrator", zh: "编排", en: "Orchestrator", hintZh: "SCH 阶段总编排主脑 · plan.yaml · 选型/画图/终审交棒 PCB", hintEn: "SCH orchestrator · plan.yaml · handoff to PCB" },
   { id: "selection", modelRole: "selection", zh: "选型", en: "Selection", hintZh: "搜料 · PDF 手册 · MNA 电气校验 · circuit.yaml", hintEn: "Parts · PDF · MNA verify · circuit.yaml" },
+  { id: "library", modelRole: "library", zh: "建库 (S2.5)", en: "Library (S2.5)", hintZh: "缺库器件建符号/封装入工程库 · 三级降级 · 4道硬校验", hintEn: "Build missing symbols/footprints into Project Lib · 4 hard gates" },
   { id: "script", modelRole: "script", zh: "脚本", en: "Script", hintZh: "按图画原理图 · Draft 先验 · 回读自检", hintEn: "Schematic draw · Draft prior · verify" },
   { id: "audit", modelRole: "audit", zh: "终审与交接 (S4)", en: "Audit & Handoff (S4)", hintZh: "原理图终审 + PCB 交接建档二合一（audit-report + pcb-brief）", hintEn: "Unified S4 SCH audit + pcb-brief.yaml handoff" },
   { id: "general", modelRole: "general", zh: "通用", en: "General", hintZh: "自由对话", hintEn: "Freeform" },

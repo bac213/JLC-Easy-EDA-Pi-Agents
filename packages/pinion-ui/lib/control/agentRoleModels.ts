@@ -61,6 +61,7 @@ export interface AgentRoleModelPresetsStore {
 export const ALL_AGENT_ROLES: AgentRole[] = [
   "orchestrator",
   "selection",
+  "library",
   "script",
   "audit",
   "general",

@@ -22,6 +22,11 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   eda_sch_connect: "原理图避障连线与汇流旗标",
   eda_sch_edit: "原理图修改、清理与图页管理",
   eda_mutate: "EDA 底层写入（高级兜底）",
+  eda_lib_search_footprint: "检索立创 EDA 标准封装与实测几何",
+  eda_lib_inspect: "核查库内器件/符号/封装几何与渲染图",
+  eda_lib_manifest: "读取当前工程自定义器件建库清单",
+  eda_lib_build_device: "构建工程库符号/封装/绑定器件（4道硬校验+渲染）",
+  eda_lib_complete_module: "回填已建工程库器件 UUID 并回调主会话",
   search_parts: "立创物料检索与批量核验",
   query_parts_catalog: "统一器件库参数选型与向量雷达查询",
   search_subcircuits: "子电路模块库检索",
@@ -68,7 +73,7 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   eda_pcb_patch: "沙箱终审对照 / 原子落盘 / 实板 DRC 与导出（pcb_review 专属闸门）",
   eda_pcb_tool_search: "检索 PCB 脚本工具库索引（L1 渐进）",
   eda_pcb_tool_spec: "读取 PCB 脚本工具库调用契约与参数 Schema（L2）",
-  eda_pcb_tool_run: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / CLI 查文档与脚本）",
+  eda_pcb_tool_run: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
   eda_pcb_tool_save: "校验并沉淀可复用沙盒/CLI 脚本入 PCB 脚本工具库",
 };
 

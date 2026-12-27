@@ -45,6 +45,11 @@ const ROLE_LABELS: Record<string, { zh: string; en: string; cls: string }> = {
     en: "Selection",
     cls: "bg-warning/15 text-warning border-warning/30",
   },
+  library: {
+    zh: "S2.5 建库",
+    en: "Library",
+    cls: "bg-info/15 text-info border-info/30",
+  },
   script: {
     zh: "SCH 脚本",
     en: "SCH Script",

@@ -7,6 +7,7 @@ export type { AgentRole };
 export const VALID_AGENT_ROLES = new Set<AgentRole>([
   "orchestrator",
   "selection",
+  "library",
   "script",
   "audit",
   "general",
@@ -270,6 +271,8 @@ export function buildRoleSpawnConfig(
         "search_design_schemes",
         "search_subcircuits",
         "search_parts",
+        "eda_lib_search_footprint",
+        "eda_lib_manifest",
         KNOWLEDGE_LESSON_TOOLS,
         "record_lesson_feedback",
         ...(toolFlags.memoryEnabled ? ["search_parts_memory"] : []),
@@ -281,12 +284,14 @@ export function buildRoleSpawnConfig(
       ].join(","),
     );
   } else if (role === "selection") {
-    // Enable built-in MCP loader + @sylphx/pdf-reader-mcp ONLY for selection role
+    // Enable built-in MCP loader + @sylphx/pdf-reader-mcp for selection role
     args.push("--extension", "builtin:mcp");
     const selectionExtra = [
       "query_parts_catalog",
       "search_design_schemes",
       "search_parts",
+      "eda_lib_search_footprint",
+      "eda_lib_inspect",
       "search_subcircuits",
       "instantiate_subcircuit",
       "record_datasheet_fact",
@@ -305,6 +310,29 @@ export function buildRoleSpawnConfig(
       "--tools",
       `read,eda_agent_whoami,${SELECTION_READ_TOOLS},${selectionExtra}`,
     );
+  } else if (role === "library") {
+    // S2.5 Library Builder: enables pdf_reader MCP + web_search + native EasyEDA Pro library build tools (zero SCH/PCB write tools)
+    args.push("--extension", "builtin:mcp");
+    const libraryTools = [
+      "read",
+      "eda_agent_whoami",
+      "eda_project_overview",
+      "eda_lib_search_footprint",
+      "eda_lib_inspect",
+      "eda_lib_manifest",
+      "eda_lib_build_device",
+      "eda_lib_complete_module",
+      "search_parts",
+      "fetch_datasheet",
+      "record_datasheet_fact",
+      KNOWLEDGE_LESSON_READ_TOOL,
+      ...(toolFlags.ocrEnabled ? ["ocr_datasheet_pages"] : []),
+      ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
+      "web_search",
+      "ask_user",
+      "mcp__pdf_reader__*",
+    ].join(",");
+    args.push("--tools", libraryTools);
   } else if (role === "script") {
     args.push("--no-mcp");
     args.push(
@@ -330,6 +358,8 @@ export function buildRoleSpawnConfig(
         "eda_sch_tidy",
         "eda_sch_connect",
         "eda_sch_edit",
+        "eda_lib_inspect",
+        "eda_lib_manifest",
         "eda_pcb_overview",
         "eda_pcb_handoff_scan",
         "eda_pcb_save_brief",

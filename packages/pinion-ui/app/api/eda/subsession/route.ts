@@ -100,7 +100,7 @@ function getDaemonUrl(): string {
   return (process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620").replace(/\/+$/, "");
 }
 
-type SubsessionDispatchRole = "selection" | "script" | "audit" | PcbSessionRole;
+type SubsessionDispatchRole = "selection" | "library" | "script" | "audit" | PcbSessionRole;
 
 function isPcbSubsessionRole(role: SubsessionDispatchRole): role is PcbSessionRole {
   return (
@@ -113,6 +113,7 @@ function isPcbSubsessionRole(role: SubsessionDispatchRole): role is PcbSessionRo
 
 function normalizeDispatchRole(raw?: string | null): SubsessionDispatchRole {
   const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "library") return "library";
   if (clean === "script") return "script";
   if (clean === "audit") return "audit";
   const pcb = normalizePcbRole(clean);
@@ -182,6 +183,20 @@ interface PlanYaml {
   tasks: PlanTask[];
 }
 
+interface NeedsBuildSpecSummary {
+  ref: string;
+  part?: string;
+  pkg?: string;
+  category?: string;
+  mpn?: string;
+  datasheet_path?: string;
+  pinout_page?: number;
+  land_pattern_page?: number;
+  source_note?: string;
+  pins?: Record<string, string>;
+  note?: string;
+}
+
 interface ModuleArtifactSummary {
   ok: boolean;
   exists: boolean;
@@ -190,6 +205,9 @@ interface ModuleArtifactSummary {
   stats?: { components: number; dnp_components: number; nets: number; ports: number };
   plan_changes?: string[];
   ports?: string[];
+  needs_build_refs?: string[];
+  custom_built_refs?: string[];
+  needs_build_specs?: NeedsBuildSpecSummary[];
   error?: string;
 }
 
@@ -509,6 +527,53 @@ async function summarizeWorkspaceRefOccupancy(
   const usedSummary = prefixes.map((p) => `${p}1~${p}${maxByPrefix.get(p)}`).join("、");
   const nextSummary = prefixes.map((p) => `${p}${(maxByPrefix.get(p) ?? 0) + 1}`).join("、");
   return `已有模块位号占用（${usedSummary}）→ 本模块请从 ${nextSummary} 起连续顺延编号（新前缀从 1 起，严禁跨页重号，勿使用 100/200/300 百位段跳号）`;
+}
+
+function buildLibraryDispatchBrief(
+  task: PlanTask,
+  mod: ModuleArtifactSummary,
+  brief?: string,
+): string {
+  const lines: string[] = [];
+  lines.push(`【派发任务】${task.id}：${task.title}（角色：S2.5 器件与封装建库专员）`);
+  lines.push(`- 目标模块蓝图：.eda-agent/modules/${task.id}/circuit.yaml`);
+  if (mod.design_md_path) {
+    lines.push(`- 设计说明参考：.eda-agent/modules/${task.id}/design.md`);
+  }
+  const specs = mod.needs_build_specs ?? [];
+  if (specs.length > 0) {
+    lines.push(`- 本次待建工程库器件清单（共 ${specs.length} 颗）：`);
+    for (const s of specs) {
+      const meta: string[] = [];
+      if (s.part || s.mpn) meta.push(`型号=${s.mpn || s.part}`);
+      if (s.pkg) meta.push(`封装=${s.pkg}`);
+      if (s.category) meta.push(`类别=${s.category}`);
+      if (s.datasheet_path) meta.push(`手册=${s.datasheet_path}${s.pinout_page ? ` (Pinout p.${s.pinout_page})` : ""}${s.land_pattern_page ? ` (Land p.${s.land_pattern_page})` : ""}`);
+      if (s.source_note) meta.push(`来源=${s.source_note}`);
+      lines.push(`  - **${s.ref}**：${meta.join(" · ") || "见 circuit.yaml"}`);
+      if (s.pins && Object.keys(s.pins).length > 0) {
+        const pinPreview = Object.entries(s.pins)
+          .slice(0, 16)
+          .map(([k, v]) => `${k}:${v}`)
+          .join(", ");
+        lines.push(`    - 蓝图引脚声明：${pinPreview}${Object.keys(s.pins).length > 16 ? " ..." : ""}`);
+      }
+      if (s.note) lines.push(`    - 备注：${s.note}`);
+    }
+  } else if (mod.needs_build_refs && mod.needs_build_refs.length > 0) {
+    lines.push(`- 待建库位号：${mod.needs_build_refs.join(", ")}（请 read circuit.yaml 获取完整引脚与手册路径）`);
+  }
+  if (brief?.trim()) {
+    lines.push(`- 主会话补充说明：\n  ${brief.trim()}`);
+  }
+  lines.push("- 交付契约：");
+  lines.push("  1. A 类 IC/连接器必须核实原厂 PDF 手册（`fetch_datasheet` + `mcp__pdf_reader__read/inspect`），全网缺 PDF 直接 `ask_user` 绝不盲编尺寸；B 类淘宝模块走 `web_search(mode=\"module\")` 取富摘要/开源 Wiki 规格；");
+  lines.push("  2. 封装遵循三级降级：先 `eda_lib_search_footprint` 查系统标准封装复用（Tier 1）→ 再考虑 17 类原生 IPC 向导（Tier 2，全毫米）→ 最后自定义毫米封装（Tier 3）；");
+  lines.push("  3. 每颗建完立刻目视核对返回的 `symbol.png` 与 `footprint.png`：Tier 1/2 全过直接通过，Tier 3 / B 类淘宝模块发 `ask_user` 给用户 5 秒确认；");
+  lines.push(
+    `  4. 全部建完后调用 \`eda_lib_complete_module(task_id="${task.id}", built_devices=[...], summary="...")\` 原子回填 UUID 至 circuit.yaml 并自动唤醒主会话进入 S3 施工。`,
+  );
+  return lines.join("\n");
 }
 
 function buildDispatchBrief(
@@ -1266,10 +1331,10 @@ export async function POST(req: Request) {
       const isRework = body.rework === true;
       const prevStatus = task.status;
 
-      // Synchronous per-workspace lock for script dispatch so two concurrent script dispatches
-      // issued in the same orchestrator turn can never slip past the single-canvas gate together.
+      // Synchronous per-workspace lock for canvas-owning dispatch (`script` / `library`) so two concurrent
+      // canvas workers issued in the same orchestrator turn can never slip past the single-canvas gate together.
       let releaseScriptDispatchLock: (() => void) | null = null;
-      if (role === "script") {
+      if (role === "script" || role === "library") {
         const lockMap = scriptDispatchLockMap();
         const lockKey = cwd.toLowerCase();
         const inflightTaskId = lockMap.get(lockKey);
@@ -1277,7 +1342,7 @@ export async function POST(req: Request) {
           return ok(
             {
               ok: false,
-              error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃脚本施工子会话（防止跨页切页竞态与画布锁排队超时）。任务 ${inflightTaskId} 正在派发脚本施工中，请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
+              error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃画布子会话（S2.5 建库与 S3 脚本共享单画布锁，防止切页竞态）。任务 ${inflightTaskId} 正在派发中，请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
             },
             { status: 409 },
           );
@@ -1290,6 +1355,7 @@ export async function POST(req: Request) {
         };
       }
 
+      let modSnapshotForLibrary: ModuleArtifactSummary | null = null;
       try {
       if (role === "selection") {
         if (task.status !== "pending" && !isRework) {
@@ -1337,8 +1403,82 @@ export async function POST(req: Request) {
             );
           }
         }
+      } else if (role === "library") {
+        // S2.5 library builder requires locked selection + valid circuit.yaml with needs_build parts (or rework=true)
+        const mod = await fetchDaemonModule(cwd, taskId);
+        if (!mod?.exists || !mod.circuit_yaml_path || mod.error) {
+          return ok(
+            {
+              ok: false,
+              error: `门禁拦截：${taskId} 尚未交付有效的 circuit.yaml，不可派发 S2.5 建库。`,
+            },
+            { status: 409 },
+          );
+        }
+        if (task.status === "selection_review") {
+          return ok(
+            {
+              ok: false,
+              error: `任务 ${taskId} 处于 selection_review，请先审阅产物并调用 subsession(action="lock", task_id="${taskId}") 锁定选型后再派发 S2.5 建库。`,
+            },
+            { status: 409 },
+          );
+        }
+        if (!LOCKED_OR_LATER.has(task.status) && !isRework) {
+          return ok(
+            {
+              ok: false,
+              error: `任务 ${taskId} 当前状态为 ${task.status}，请先验收并锁定选型（action="lock"）后再派发 S2.5 建库。`,
+            },
+            { status: 409 },
+          );
+        }
+        const pendingBuildRefs = mod.needs_build_refs ?? [];
+        if (pendingBuildRefs.length === 0 && !isRework) {
+          return ok(
+            {
+              ok: false,
+              error: `模块 ${taskId} 的 circuit.yaml 中没有 library_status="needs_build" 的缺库器件，无需派发 S2.5 建库，请直接派发 role="script" 进入原理图施工（如需重建已有自定义器件请传 rework=true）。`,
+            },
+            { status: 400 },
+          );
+        }
+
+        // Single-canvas mutex shared with both `script` and `library`
+        const db = await getDb();
+        const closedMap = readClosedSubsessions(db);
+        const normWs = normCwdPath(cwd);
+        const siblingRows = db
+          .select({
+            id: sessionsTable.id,
+            name: sessionsTable.name,
+            cwd: sessionsTable.cwd,
+            agentRole: sessionsTable.agentRole,
+            targetPage: sessionsTable.targetPage,
+          })
+          .from(sessionsTable)
+          .all()
+          .filter((r) => normCwdPath(r.cwd) === normWs && !closedMap[r.id]?.closed);
+        const procStates = sessionProcessStates((await control.processes.list()).processes);
+        const activeOtherCanvasWorker = siblingRows.find((r) => {
+          if (r.agentRole !== "script" && r.agentRole !== "library") return false;
+          const m = r.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
+          const otherTaskId = m?.[1] ?? "";
+          if (r.agentRole === "library" && otherTaskId === taskId && isRework) return false;
+          return procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0;
+        });
+        if (activeOtherCanvasWorker) {
+          return ok(
+            {
+              ok: false,
+              error: `门禁拦截：立创 EDA 为单画布独占会话，S2.5 建库与 S3 脚本共享串行画布锁。当前已有运行中的画布子会话：${activeOtherCanvasWorker.name}（${activeOtherCanvasWorker.id}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个选型任务）。`,
+            },
+            { status: 409 },
+          );
+        }
+        modSnapshotForLibrary = mod;
       } else {
-        // script role requires locked selection + valid circuit.yaml
+        // script role requires locked selection + valid circuit.yaml + ZERO unresolved needs_build parts
         const mod = await fetchDaemonModule(cwd, taskId);
         if (!mod?.exists || !mod.circuit_yaml_path || mod.error) {
           return ok(
@@ -1358,8 +1498,19 @@ export async function POST(req: Request) {
             { status: 409 },
           );
         }
-        // Query sibling script sessions in the same workspace once for both:
-        // (1) single active script-session gate (Plan A: exclusive LCEDA Pro canvas)
+        if (Array.isArray(mod.needs_build_refs) && mod.needs_build_refs.length > 0) {
+          return ok(
+            {
+              ok: false,
+              code: "custom_library_build_required",
+              needs_build_refs: mod.needs_build_refs,
+              error: `门禁拦截：模块 ${taskId} 仍有未建库的缺库器件（${mod.needs_build_refs.join(", ")}），必须先派发 S2.5 建库专员 subsession(action="dispatch", role="library", task_id="${taskId}") 将器件建入工程库并回填 UUID 后，再派发脚本施工！`,
+            },
+            { status: 409 },
+          );
+        }
+        // Query sibling script/library sessions in the same workspace once for both:
+        // (1) single active canvas-worker gate (Plan A: exclusive LCEDA Pro canvas)
         // (2) allowing re-dispatch of a previously stopped/exited script session for this task
         const db = await getDb();
         const closedMap = readClosedSubsessions(db);
@@ -1377,19 +1528,19 @@ export async function POST(req: Request) {
           .filter((r) => normCwdPath(r.cwd) === normWs && !closedMap[r.id]?.closed);
         const procStates = sessionProcessStates((await control.processes.list()).processes);
         const activeOtherScript = siblingRows.find((r) => {
-          if (r.agentRole !== "script") return false;
-          const m = r.name.match(/^\[脚本\]\s*([^:：\s]+)/);
+          if (r.agentRole !== "script" && r.agentRole !== "library") return false;
+          const m = r.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
           const otherTaskId = m?.[1] ?? "";
-          if (otherTaskId === taskId) return false;
+          if (r.agentRole === "script" && otherTaskId === taskId) return false;
           return procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0;
         });
         if (activeOtherScript) {
-          const otherTaskMatch = activeOtherScript.name.match(/^\[脚本\]\s*([^:：\s]+)/);
+          const otherTaskMatch = activeOtherScript.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
           const otherTaskLabel = otherTaskMatch?.[1] || activeOtherScript.name;
           return ok(
             {
               ok: false,
-              error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃脚本施工子会话（防止跨页切页竞态与画布锁排队超时）。当前施工中：${otherTaskLabel}（子会话 ${activeOtherScript.id}${activeOtherScript.targetPage ? `，图页 ${activeOtherScript.targetPage}` : ""}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
+              error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃画布子会话（S2.5 建库或 S3 脚本）。当前进行中：${otherTaskLabel}（子会话 ${activeOtherScript.id}${activeOtherScript.targetPage ? `，图页 ${activeOtherScript.targetPage}` : ""}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
             },
             { status: 409 },
           );
@@ -1470,7 +1621,7 @@ export async function POST(req: Request) {
         }
       }
 
-      const roleTag = role === "selection" ? "选型" : "脚本";
+      const roleTag = role === "selection" ? "选型" : role === "library" ? "建库" : "脚本";
       const created = await control.sessions.create({
         name: `[${roleTag}] ${task.id}: ${task.title}`,
         cwd,
@@ -1489,22 +1640,28 @@ export async function POST(req: Request) {
           : {}),
       });
 
-      const nextStatus: PlanTask["status"] = role === "selection" ? "selecting" : "scripting";
-      await updateDaemonTaskStatus(cwd, task.id, nextStatus);
+      const nextStatus: PlanTask["status"] =
+        role === "selection" ? "selecting" : role === "library" ? prevStatus : "scripting";
+      if (nextStatus !== prevStatus) {
+        await updateDaemonTaskStatus(cwd, task.id, nextStatus);
+      }
 
       const refOccupancyHint =
         role === "selection" ? await summarizeWorkspaceRefOccupancy(cwd, task.id) : null;
-      let dispatchPrompt = buildDispatchBrief(
-        task,
-        role,
-        effectiveBrief,
-        boundTargetPage ?? requestedTargetPage,
-        pageProvisioned,
-        refOccupancyHint,
-      );
+      let dispatchPrompt =
+        role === "library"
+          ? buildLibraryDispatchBrief(task, modSnapshotForLibrary ?? { ok: true, exists: true }, effectiveBrief)
+          : buildDispatchBrief(
+              task,
+              role,
+              effectiveBrief,
+              boundTargetPage ?? requestedTargetPage,
+              pageProvisioned,
+              refOccupancyHint,
+            );
 
-      // 挂载点 ①：派发 selection / script 任务书时走统一向量+Reranker 阈值闸动态召回（未达阈值注入 0 条）
-      if (role === "selection" || role === "script") {
+      // 挂载点 ①：派发 selection / library / script 任务书时走统一向量+Reranker 阈值闸动态召回（未达阈值注入 0 条）
+      if (role === "selection" || role === "library" || role === "script") {
         const recallQuery = [task.title, ...(task.in_scope ?? []), effectiveBrief]
           .filter(Boolean)
           .join(" ");
@@ -1930,6 +2087,7 @@ export async function POST(req: Request) {
           ? body.role.trim().toLowerCase()
           : "";
       const role =
+        rawRole === "library" ||
         rawRole === "script" ||
         rawRole === "audit" ||
         rawRole === "selection" ||
@@ -1984,7 +2142,7 @@ export async function POST(req: Request) {
       const effectiveCwd =
         (childRow?.cwd || cwd || "").replace(/\\/g, "/").replace(/\/+$/, "");
       const mod =
-        (role === "selection" || role === "script") && effectiveCwd
+        (role === "selection" || role === "library" || role === "script") && effectiveCwd
           ? await fetchDaemonModule(effectiveCwd, taskId)
           : null;
 
@@ -2010,6 +2168,9 @@ export async function POST(req: Request) {
         stats: mod?.stats,
         planChanges: mod?.plan_changes,
         ports: mod?.ports,
+        ...(mod?.needs_build_refs && mod.needs_build_refs.length > 0
+          ? { needsBuildRefs: mod.needs_build_refs }
+          : {}),
         warnings: Array.isArray(body.warnings) ? body.warnings : undefined,
         gateAction: typeof body.gate_action === "string" ? body.gate_action.trim() : undefined,
         gatePhase: typeof body.gate_phase === "string" ? body.gate_phase.trim() : undefined,
@@ -2074,6 +2235,7 @@ export async function POST(req: Request) {
         )
         .map((t) => t.id);
 
+      const lockNeedsBuildRefs = mod.needs_build_refs ?? [];
       return ok({
         ok: true,
         action: "lock",
@@ -2084,9 +2246,14 @@ export async function POST(req: Request) {
           stats: mod.stats,
           plan_changes: mod.plan_changes,
           ports: mod.ports,
+          ...(lockNeedsBuildRefs.length > 0 ? { needs_build_refs: lockNeedsBuildRefs } : {}),
         },
+        ...(lockNeedsBuildRefs.length > 0 ? { needs_build_refs: lockNeedsBuildRefs } : {}),
         unlocked_next_selection_tasks: nextReady,
-        note: `任务 ${taskId} 选型已锁定！若当前无其他运行中的脚本施工子会话（单画布同一时间仅运行 1 个脚本），可派发 ${taskId} 的脚本施工；同时可并行开启下一个已解锁的选型任务。`,
+        note:
+          lockNeedsBuildRefs.length > 0
+            ? `任务 ${taskId} 选型已锁定，但检测到缺库待建器件（${lockNeedsBuildRefs.join(", ")}）！请先派发 S2.5 建库专员 subsession(action="dispatch", role="library", task_id="${taskId}") 将器件建入工程库并回填 UUID 后再派发脚本施工；同时可并行开启下一个已解锁的选型任务。`
+            : `任务 ${taskId} 选型已锁定！若当前无其他运行中的建库/脚本子会话（单画布同一时间仅运行 1 个占画布子会话），可派发 ${taskId} 的脚本施工；同时可并行开启下一个已解锁的选型任务。`,
       });
     }
 

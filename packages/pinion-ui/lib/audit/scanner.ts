@@ -585,6 +585,9 @@ function inferRoleAndDomain(
     } else if (/^\[脚本\]/.test(name)) {
       agentRole = "script";
       designDomain = "sch";
+    } else if (/^\[建库\]/.test(name)) {
+      agentRole = "library";
+      designDomain = "sch";
     } else if (/^\[选型\]/.test(name)) {
       agentRole = "selection";
       designDomain = "sch";
@@ -603,6 +606,7 @@ function inferRoleAndDomain(
     } else if (
       agentRole === "orchestrator" ||
       agentRole === "selection" ||
+      agentRole === "library" ||
       agentRole === "script" ||
       agentRole === "audit"
     ) {
@@ -614,6 +618,7 @@ function inferRoleAndDomain(
         if (toolName.startsWith("eda_pcb_")) pcbTools += slice.calls;
         else if (
           toolName.startsWith("eda_sch_") ||
+          toolName.startsWith("eda_lib_") ||
           toolName === "eda_drc_check" ||
           toolName === "eda_render_schematic" ||
           toolName === "search_parts"

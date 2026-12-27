@@ -4,6 +4,7 @@ import type { PiEvent } from "@/lib/pi/types";
 
 export type CallbackSubsessionRole =
   | "selection"
+  | "library"
   | "script"
   | "audit"
   | "pcb_handoff"
@@ -47,6 +48,7 @@ export interface ArtifactCallbackPayload {
   stats?: { components: number; dnp_components: number; nets: number; ports: number };
   planChanges?: string[];
   ports?: string[];
+  needsBuildRefs?: string[];
   warnings?: string[];
   /** V4 PCB stage relay metadata */
   gateAction?: string;
@@ -148,6 +150,7 @@ export function buildParentWakeupPrompt(
 
   const roleLabelMap: Record<CallbackSubsessionRole, string> = {
     selection: "选型子会话",
+    library: "建库专员子会话",
     script: "脚本施工子会话",
     audit: "审图审计子会话",
     pcb_handoff: "PCB 交接建档子会话",
@@ -178,7 +181,9 @@ export function buildParentWakeupPrompt(
         ? `- PCB 状态：${payload.verdict ?? payload.gateAction ?? payload.newStatus ?? "updated"}`
         : payload.role === "audit"
           ? `- 审计结论：${payload.verdict ?? payload.newStatus ?? "pass_with_warnings"}`
-          : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
+          : payload.role === "library"
+            ? `- 建库结论：自定义工程库器件已校验落盘并回填 circuit.yaml`
+            : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
   ];
 
   if (payload.pendingModules && payload.pendingModules.length > 0) {
@@ -224,6 +229,9 @@ export function buildParentWakeupPrompt(
   }
   if (payload.ports && payload.ports.length > 0) {
     lines.push(`- 对外端口：${payload.ports.join(", ")}`);
+  }
+  if (payload.needsBuildRefs && payload.needsBuildRefs.length > 0) {
+    lines.push(`- 待建库器件 (needs_build)：${payload.needsBuildRefs.join(", ")}`);
   }
   if (payload.planChanges && payload.planChanges.length > 0) {
     lines.push("- 子会话已由用户拍板的 plan_changes：");
@@ -312,11 +320,20 @@ export function buildParentWakeupPrompt(
       );
     }
   } else if (payload.role === "selection") {
+    const hasNeedsBuild = Array.isArray(payload.needsBuildRefs) && payload.needsBuildRefs.length > 0;
     lines.push(
       `请立即用 \`read\` 审阅 \`.eda-agent/modules/${payload.taskId}/circuit.yaml\` 与 \`design.md\`：` +
         `若有用户已拍板的 \`plan_changes\`，先调用 \`update_plan\` 同步并协调下游接口；` +
-        `验收通过后调用 \`subsession(action="lock", task_id="${payload.taskId}")\` 锁定选型；若当前无其他运行中的脚本施工子会话（单画布同一时间仅运行 1 个脚本），可派发本任务脚本施工，同时可并行派发下一已解锁选型任务。` +
+        `验收通过后调用 \`subsession(action="lock", task_id="${payload.taskId}")\` 锁定选型；` +
+        (hasNeedsBuild
+          ? `⚠️ 注意本模块包含缺库待建器件（\`${payload.needsBuildRefs!.join(", ")}\`），锁定后请**先派发 S2.5 建库专员** \`subsession(action="dispatch", role="library", task_id="${payload.taskId}")\`（与脚本共享单画布串行锁，待建库回填 UUID 后再派 \`script\`），同时可并行派发下一已解锁选型任务。`
+          : `若当前无其他运行中的建库/脚本施工子会话（单画布同一时间仅运行 1 个占画布子会话），可派发本任务脚本施工，同时可并行派发下一已解锁选型任务。`) +
         `派发完新子会话后请立即结束本轮等待下次自动回调，不要轮询。`,
+    );
+  } else if (payload.role === "library") {
+    lines.push(
+      `S2.5 建库专员已为 \`${payload.taskId}\` 构建完成工程库器件并原子回填 \`eda_device_uuid\` / \`library_uuid\` 至 \`.eda-agent/modules/${payload.taskId}/circuit.yaml\`。` +
+        `若当前无其他运行中的脚本/建库子会话，请直接调用 \`subsession(action="dispatch", role="script", task_id="${payload.taskId}")\` 推进原理图施工，派发完立即结束本轮等待自动回调。`,
     );
   } else if (payload.role === "audit") {
     if (normalizedParentRole === "pcb_floorplan") {

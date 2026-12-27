@@ -389,7 +389,7 @@ export function sessionProcessStates(
 // Web session rows / control-plane inputs
 // ---------------------------------------------------------------------------
 
-export type SchAgentRole = "orchestrator" | "selection" | "script" | "audit" | "general";
+export type SchAgentRole = "orchestrator" | "selection" | "library" | "script" | "audit" | "general";
 
 export type DesignDomain = "sch" | "pcb";
 
@@ -407,6 +407,7 @@ export type CotInjectionMode = "off" | "gated" | "always" | "prefill";
 export const DEFAULT_COT_INJECTION_BY_ROLE: Record<AgentRole, CotInjectionMode> = {
   orchestrator: "off",
   selection: "off",
+  library: "gated",
   script: "gated",
   audit: "off",
   general: "off",
