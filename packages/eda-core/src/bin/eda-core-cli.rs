@@ -38,6 +38,13 @@ use eda_core::router3d::{
     bus_plan_default_route_hints, route_3d_materialized, CoarseMapSpec, Obstacle3D, Pad3D,
     Route3DRequest, RouteConnection, RouteHint3D, SegmentObstacle3D,
 };
+use eda_core::si_pi_audit::{
+    audit_crystal_guard, audit_decoupling_loop, audit_diff_pair, audit_missing_components,
+    audit_reference_return_path, audit_thermal_pad_vias, AuditFinding, CrystalGuardSpec,
+    DecouplingLoopSpec, DemandSlot, DiffPairAuditSpec, DiffSegment, DiffVia,
+    ForeignCopperSegment, InstalledPassive, Point3Nm, ReferenceReturnSpec, SignalViaTransition,
+    ThermalPadAuditSpec, ThermalViaCandidate, TraceSeg2D, Verdict,
+};
 use eda_core::voxel3d::CoarsePartBox;
 use eda_core::{solve_peripherals, BoundsNm, Peripheral, PlacementProblem, PointNm};
 use std::collections::BTreeMap;
@@ -693,6 +700,309 @@ enum ActiveFrame {
         parse_err: Option<String>,
     },
     MnaSim(MnaSimBuilder),
+    SiPiAudit(SiPiAuditBuilder),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiPiAuditMode {
+    DecoupleLoop,
+    DiffPair,
+    CrystalGuard,
+    MissingComp,
+    RefReturn,
+    ThermalPad,
+}
+
+impl SiPiAuditMode {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::DecoupleLoop => "DECOUPLE_LOOP",
+            Self::DiffPair => "DIFF_PAIR",
+            Self::CrystalGuard => "CRYSTAL_GUARD",
+            Self::MissingComp => "MISSING_COMP",
+            Self::RefReturn => "REF_RETURN",
+            Self::ThermalPad => "THERMAL_PAD",
+        }
+    }
+}
+
+fn verdict_tag(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Pass => "Pass",
+        Verdict::Fail => "Fail",
+        Verdict::Unknown => "Unknown",
+        Verdict::Na => "Na",
+        Verdict::Waived => "Waived",
+    }
+}
+
+struct SiPiAuditBuilder {
+    mode: SiPiAuditMode,
+    rule_id: String,
+    parse_err: Option<String>,
+    // DecoupleLoop
+    ic_ref: String,
+    cap_ref: String,
+    max_loop_area_mm2: f64,
+    has_ref_plane: bool,
+    has_return_copper: bool,
+    loop_vertices: Vec<Point3Nm>,
+    // DiffPair
+    pair_name: String,
+    pos_segments: Vec<DiffSegment>,
+    neg_segments: Vec<DiffSegment>,
+    pos_vias: Vec<DiffVia>,
+    neg_vias: Vec<DiffVia>,
+    pos_via_height_nm: i64,
+    neg_via_height_nm: i64,
+    max_skew_mm: f64,
+    min_edge_gap_mm: f64,
+    max_edge_gap_mm: f64,
+    min_parallel_ratio: f64,
+    cos_angle_min: f64,
+    max_uncoupled_span_mm: Option<f64>,
+    // CrystalGuard
+    crystal_ref: String,
+    sensitive_layer: i32,
+    keepout_clearance_mm: f64,
+    require_ring: bool,
+    ring_gnd: bool,
+    max_via_spacing_mm: f64,
+    sensitive_points: Vec<PointNm>,
+    foreign_segments: Vec<ForeignCopperSegment>,
+    guard_ring_poly: Vec<PointNm>,
+    guard_via_points: Vec<PointNm>,
+    // MissingComp
+    slots: Vec<DemandSlot>,
+    installed: Vec<InstalledPassive>,
+    // RefReturn
+    ref_plane_bounds: Option<BoundsNm>,
+    ref_plane_voids: Vec<BoundsNm>,
+    signal_traces: Vec<TraceSeg2D>,
+    transitions: Vec<SignalViaTransition>,
+    gnd_return_vias: Vec<PointNm>,
+    has_gnd_return_vias_flag: bool,
+    min_void_clearance_mm: f64,
+    min_plane_edge_mm: f64,
+    max_return_via_dist_mm: f64,
+    max_via_stub_mm: Option<f64>,
+    // ThermalPad
+    epad_bounds: BoundsNm,
+    thermal_vias: Vec<ThermalViaCandidate>,
+    min_in_pad_vias: usize,
+    min_density_per_mm2: f64,
+    max_coverage_radius_mm: f64,
+    require_solid_connection: bool,
+}
+
+impl SiPiAuditBuilder {
+    fn new(mode: SiPiAuditMode, rule_id: String, parse_err: Option<String>) -> Self {
+        Self {
+            mode,
+            rule_id,
+            parse_err,
+            ic_ref: String::new(),
+            cap_ref: String::new(),
+            max_loop_area_mm2: 20.0,
+            has_ref_plane: false,
+            has_return_copper: false,
+            loop_vertices: Vec::new(),
+            pair_name: String::new(),
+            pos_segments: Vec::new(),
+            neg_segments: Vec::new(),
+            pos_vias: Vec::new(),
+            neg_vias: Vec::new(),
+            pos_via_height_nm: 0,
+            neg_via_height_nm: 0,
+            max_skew_mm: 0.5,
+            min_edge_gap_mm: 0.1,
+            max_edge_gap_mm: 0.5,
+            min_parallel_ratio: 0.7,
+            cos_angle_min: 0.98,
+            max_uncoupled_span_mm: None,
+            crystal_ref: String::new(),
+            sensitive_layer: 1,
+            keepout_clearance_mm: 0.5,
+            require_ring: false,
+            ring_gnd: false,
+            max_via_spacing_mm: 2.0,
+            sensitive_points: Vec::new(),
+            foreign_segments: Vec::new(),
+            guard_ring_poly: Vec::new(),
+            guard_via_points: Vec::new(),
+            slots: Vec::new(),
+            installed: Vec::new(),
+            ref_plane_bounds: None,
+            ref_plane_voids: Vec::new(),
+            signal_traces: Vec::new(),
+            transitions: Vec::new(),
+            gnd_return_vias: Vec::new(),
+            has_gnd_return_vias_flag: false,
+            min_void_clearance_mm: 0.25,
+            min_plane_edge_mm: 0.5,
+            max_return_via_dist_mm: 2.5,
+            max_via_stub_mm: None,
+            epad_bounds: BoundsNm { min_x_nm: 0, min_y_nm: 0, max_x_nm: 0, max_y_nm: 0 },
+            thermal_vias: Vec::new(),
+            min_in_pad_vias: 4,
+            min_density_per_mm2: 0.25,
+            max_coverage_radius_mm: 1.5,
+            require_solid_connection: true,
+        }
+    }
+
+    fn write_finding<W: Write>(
+        out: &mut W,
+        mode: SiPiAuditMode,
+        finding: &AuditFinding,
+        metrics: &[(&str, String)],
+    ) {
+        let lo = finding.observed_lo.map(fmt_ipc_f64).unwrap_or_else(|| "NaN".to_string());
+        let hi = finding.observed_hi.map(fmt_ipc_f64).unwrap_or_else(|| "NaN".to_string());
+        let lim = finding.limit.map(fmt_ipc_f64).unwrap_or_else(|| "NaN".to_string());
+        let _ = writeln!(
+            out,
+            "OK_SIPI_AUDIT\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            mode.tag(),
+            verdict_tag(finding.status),
+            sanitize_field(&finding.rule_id),
+            lo,
+            hi,
+            lim,
+            sanitize_field(&finding.unit)
+        );
+        let _ = writeln!(out, "WITNESS\t{}", sanitize_field(&finding.witness));
+        for e in &finding.entity_ids {
+            let _ = writeln!(out, "ENTITY\t{}", sanitize_field(e));
+        }
+        for m in &finding.missing {
+            let _ = writeln!(out, "MISSING\t{}", sanitize_field(m));
+        }
+        for (k, v) in metrics {
+            let _ = writeln!(out, "METRIC\t{}\t{}", sanitize_field(k), sanitize_field(v));
+        }
+        let _ = writeln!(out, "END");
+    }
+
+    fn execute_and_write<W: Write>(self, out: &mut W) {
+        if let Some(err) = self.parse_err {
+            let _ = writeln!(out, "ERR {}\nEND", sanitize_field(&err));
+            return;
+        }
+        match self.mode {
+            SiPiAuditMode::DecoupleLoop => {
+                let finding = audit_decoupling_loop(&DecouplingLoopSpec {
+                    rule_id: self.rule_id,
+                    ic_ref: self.ic_ref,
+                    cap_ref: self.cap_ref,
+                    loop_vertices: self.loop_vertices,
+                    max_loop_area_mm2: self.max_loop_area_mm2,
+                    has_reference_plane_geometry: self.has_ref_plane,
+                    has_continuous_return_copper: self.has_return_copper,
+                });
+                Self::write_finding(out, self.mode, &finding, &[]);
+            }
+            SiPiAuditMode::DiffPair => {
+                let res = audit_diff_pair(&DiffPairAuditSpec {
+                    rule_id: self.rule_id,
+                    pair_name: self.pair_name,
+                    pos_segments: self.pos_segments,
+                    neg_segments: self.neg_segments,
+                    pos_via_height_nm: self.pos_via_height_nm,
+                    neg_via_height_nm: self.neg_via_height_nm,
+                    pos_vias: self.pos_vias,
+                    neg_vias: self.neg_vias,
+                    max_skew_mm: self.max_skew_mm,
+                    min_edge_gap_mm: self.min_edge_gap_mm,
+                    max_edge_gap_mm: self.max_edge_gap_mm,
+                    min_parallel_ratio: self.min_parallel_ratio,
+                    cos_angle_min: self.cos_angle_min,
+                    max_uncoupled_span_mm: self.max_uncoupled_span_mm,
+                });
+                let metrics = [
+                    ("len_pos_mm", fmt_ipc_f64(res.len_pos_mm)),
+                    ("len_neg_mm", fmt_ipc_f64(res.len_neg_mm)),
+                    ("delta_len_mm", fmt_ipc_f64(res.delta_len_mm)),
+                    ("coupled_len_mm", fmt_ipc_f64(res.coupled_len_mm)),
+                    ("parallel_ratio", fmt_ipc_f64(res.parallel_ratio)),
+                    ("max_uncoupled_span_mm", fmt_ipc_f64(res.max_uncoupled_span_mm)),
+                    ("pos_continuous", if res.pos_continuous { "1".to_string() } else { "0".to_string() }),
+                    ("neg_continuous", if res.neg_continuous { "1".to_string() } else { "0".to_string() }),
+                    ("ref_plane_known", if res.ref_plane_known { "1".to_string() } else { "0".to_string() }),
+                    ("commit_ready", if res.commit_ready { "1".to_string() } else { "0".to_string() }),
+                ];
+                Self::write_finding(out, self.mode, &res.finding, &metrics);
+            }
+            SiPiAuditMode::CrystalGuard => {
+                let finding = audit_crystal_guard(&CrystalGuardSpec {
+                    rule_id: self.rule_id,
+                    crystal_ref: self.crystal_ref,
+                    sensitive_layer: self.sensitive_layer,
+                    sensitive_points: self.sensitive_points,
+                    keepout_clearance_mm: self.keepout_clearance_mm,
+                    foreign_segments: self.foreign_segments,
+                    require_closed_guard_ring: self.require_ring,
+                    guard_ring_poly: self.guard_ring_poly,
+                    guard_ring_connected_to_gnd: self.ring_gnd,
+                    guard_via_points: self.guard_via_points,
+                    max_guard_via_spacing_mm: self.max_via_spacing_mm,
+                });
+                Self::write_finding(out, self.mode, &finding, &[]);
+            }
+            SiPiAuditMode::MissingComp => {
+                let res = audit_missing_components(&self.rule_id, &self.slots, &self.installed);
+                let metrics = [
+                    ("matched_count", res.matched_slots.len().to_string()),
+                    ("unsatisfied_count", res.unsatisfied_slots.len().to_string()),
+                    ("unsatisfied_slots", res.unsatisfied_slots.join(",")),
+                ];
+                Self::write_finding(out, self.mode, &res.finding, &metrics);
+            }
+            SiPiAuditMode::RefReturn => {
+                let finding = audit_reference_return_path(
+                    &self.rule_id,
+                    &ReferenceReturnSpec {
+                        signal_traces: self.signal_traces,
+                        ref_plane_bounds: self.ref_plane_bounds,
+                        ref_plane_voids: self.ref_plane_voids,
+                        min_void_clearance_mm: self.min_void_clearance_mm,
+                        min_plane_edge_mm: self.min_plane_edge_mm,
+                        transitions: self.transitions,
+                        gnd_return_vias: if self.has_gnd_return_vias_flag || !self.gnd_return_vias.is_empty() {
+                            Some(self.gnd_return_vias)
+                        } else {
+                            None
+                        },
+                        max_return_via_dist_mm: self.max_return_via_dist_mm,
+                        max_via_stub_mm: self.max_via_stub_mm,
+                    },
+                );
+                Self::write_finding(out, self.mode, &finding, &[]);
+            }
+            SiPiAuditMode::ThermalPad => {
+                let res = audit_thermal_pad_vias(
+                    &self.rule_id,
+                    &ThermalPadAuditSpec {
+                        epad_bounds: self.epad_bounds,
+                        vias: self.thermal_vias,
+                        min_in_pad_vias: self.min_in_pad_vias,
+                        min_density_per_mm2: self.min_density_per_mm2,
+                        max_coverage_radius_mm: self.max_coverage_radius_mm,
+                        require_solid_connection: self.require_solid_connection,
+                    },
+                );
+                let metrics = [
+                    ("in_pad_valid_count", res.in_pad_valid_count.to_string()),
+                    ("density_per_mm2", fmt_ipc_f64(res.density_per_mm2)),
+                    (
+                        "max_corner_dist_mm",
+                        res.max_corner_dist_mm.map(fmt_ipc_f64).unwrap_or_else(|| "NaN".to_string()),
+                    ),
+                ];
+                Self::write_finding(out, self.mode, &res.finding, &metrics);
+            }
+        }
+    }
 }
 
 fn main() {
@@ -1851,6 +2161,10 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     builder.execute_and_write(out);
                     let _ = out.flush();
                 }
+                ActiveFrame::SiPiAudit(builder) => {
+                    builder.execute_and_write(out);
+                    let _ = out.flush();
+                }
             }
             continue;
         }
@@ -2207,6 +2521,150 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     }
                 };
                 frame = ActiveFrame::MnaSim(MnaSimBuilder::new(mode, p1, p2, p3, parse_err));
+                continue;
+            }
+            if tag == "SIPI_AUDIT" {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                let mode_str = cols.first().copied().unwrap_or("").trim();
+                let mut builder = match mode_str {
+                    "DECOUPLE_LOOP" => {
+                        let mut b = SiPiAuditBuilder::new(
+                            SiPiAuditMode::DecoupleLoop,
+                            cols.get(1).copied().unwrap_or("R2").to_string(),
+                            None,
+                        );
+                        if cols.len() < 7 {
+                            b.parse_err = Some("SIPI_AUDIT DECOUPLE_LOOP requires 7 tab fields".to_string());
+                        } else {
+                            b.ic_ref = cols[2].to_string();
+                            b.cap_ref = cols[3].to_string();
+                            match parse_f64_fin(Some(cols[4]), "max_loop_area_mm2") {
+                                Ok(v) => b.max_loop_area_mm2 = v,
+                                Err(e) => b.parse_err = Some(e),
+                            }
+                            b.has_ref_plane = cols[5] == "1";
+                            b.has_return_copper = cols[6] == "1";
+                        }
+                        b
+                    }
+                    "DIFF_PAIR" => {
+                        let mut b = SiPiAuditBuilder::new(
+                            SiPiAuditMode::DiffPair,
+                            cols.get(1).copied().unwrap_or("R3").to_string(),
+                            None,
+                        );
+                        if cols.len() < 11 {
+                            b.parse_err = Some("SIPI_AUDIT DIFF_PAIR requires 11 tab fields".to_string());
+                        } else {
+                            b.pair_name = cols[2].to_string();
+                            let parsed = (|| -> Result<(), String> {
+                                b.max_skew_mm = parse_f64_fin(Some(cols[3]), "max_skew_mm")?;
+                                b.min_edge_gap_mm = parse_f64_fin(Some(cols[4]), "min_edge_gap_mm")?;
+                                b.max_edge_gap_mm = parse_f64_fin(Some(cols[5]), "max_edge_gap_mm")?;
+                                b.min_parallel_ratio = parse_f64_fin(Some(cols[6]), "min_parallel_ratio")?;
+                                b.cos_angle_min = parse_f64_fin(Some(cols[7]), "cos_angle_min")?;
+                                let unc = parse_f64_fin(Some(cols[8]), "max_uncoupled_span_mm")?;
+                                b.max_uncoupled_span_mm = if unc >= 0.0 { Some(unc) } else { None };
+                                b.pos_via_height_nm = parse_i64(Some(cols[9]), "pos_via_height_nm")?;
+                                b.neg_via_height_nm = parse_i64(Some(cols[10]), "neg_via_height_nm")?;
+                                Ok(())
+                            })();
+                            if let Err(e) = parsed {
+                                b.parse_err = Some(e);
+                            }
+                        }
+                        b
+                    }
+                    "CRYSTAL_GUARD" => {
+                        let mut b = SiPiAuditBuilder::new(
+                            SiPiAuditMode::CrystalGuard,
+                            cols.get(1).copied().unwrap_or("R4").to_string(),
+                            None,
+                        );
+                        if cols.len() < 8 {
+                            b.parse_err = Some("SIPI_AUDIT CRYSTAL_GUARD requires 8 tab fields".to_string());
+                        } else {
+                            b.crystal_ref = cols[2].to_string();
+                            let parsed = (|| -> Result<(), String> {
+                                b.sensitive_layer = parse_i32(Some(cols[3]), "sensitive_layer")?;
+                                b.keepout_clearance_mm = parse_f64_fin(Some(cols[4]), "keepout_clearance_mm")?;
+                                b.require_ring = cols[5] == "1";
+                                b.ring_gnd = cols[6] == "1";
+                                b.max_via_spacing_mm = parse_f64_fin(Some(cols[7]), "max_via_spacing_mm")?;
+                                Ok(())
+                            })();
+                            if let Err(e) = parsed {
+                                b.parse_err = Some(e);
+                            }
+                        }
+                        b
+                    }
+                    "MISSING_COMP" => SiPiAuditBuilder::new(
+                        SiPiAuditMode::MissingComp,
+                        cols.get(1).copied().unwrap_or("R5").to_string(),
+                        None,
+                    ),
+                    "REF_RETURN" => {
+                        let mut b = SiPiAuditBuilder::new(
+                            SiPiAuditMode::RefReturn,
+                            cols.get(1).copied().unwrap_or("R7").to_string(),
+                            None,
+                        );
+                        if cols.len() < 6 {
+                            b.parse_err = Some("SIPI_AUDIT REF_RETURN requires 6 tab fields".to_string());
+                        } else {
+                            let parsed = (|| -> Result<(), String> {
+                                b.min_void_clearance_mm = parse_f64_fin(Some(cols[2]), "min_void_clearance_mm")?;
+                                b.min_plane_edge_mm = parse_f64_fin(Some(cols[3]), "min_plane_edge_mm")?;
+                                b.max_return_via_dist_mm = parse_f64_fin(Some(cols[4]), "max_return_via_dist_mm")?;
+                                let stub = parse_f64_fin(Some(cols[5]), "max_via_stub_mm")?;
+                                b.max_via_stub_mm = if stub >= 0.0 { Some(stub) } else { None };
+                                Ok(())
+                            })();
+                            if let Err(e) = parsed {
+                                b.parse_err = Some(e);
+                            }
+                        }
+                        b
+                    }
+                    "THERMAL_PAD" => {
+                        let mut b = SiPiAuditBuilder::new(
+                            SiPiAuditMode::ThermalPad,
+                            cols.get(1).copied().unwrap_or("R8").to_string(),
+                            None,
+                        );
+                        if cols.len() < 10 {
+                            b.parse_err = Some("SIPI_AUDIT THERMAL_PAD requires 10 tab fields".to_string());
+                        } else {
+                            let parsed = (|| -> Result<(), String> {
+                                b.epad_bounds = BoundsNm {
+                                    min_x_nm: parse_i64(Some(cols[2]), "epad.min_x")?,
+                                    min_y_nm: parse_i64(Some(cols[3]), "epad.min_y")?,
+                                    max_x_nm: parse_i64(Some(cols[4]), "epad.max_x")?,
+                                    max_y_nm: parse_i64(Some(cols[5]), "epad.max_y")?,
+                                };
+                                b.min_in_pad_vias = parse_i64(Some(cols[6]), "min_in_pad_vias")?.max(0) as usize;
+                                b.min_density_per_mm2 = parse_f64_fin(Some(cols[7]), "min_density_per_mm2")?;
+                                b.max_coverage_radius_mm = parse_f64_fin(Some(cols[8]), "max_coverage_radius_mm")?;
+                                b.require_solid_connection = cols[9] == "1";
+                                Ok(())
+                            })();
+                            if let Err(e) = parsed {
+                                b.parse_err = Some(e);
+                            }
+                        }
+                        b
+                    }
+                    other => SiPiAuditBuilder::new(
+                        SiPiAuditMode::DecoupleLoop,
+                        "ERR".to_string(),
+                        Some(format!("unknown SIPI_AUDIT mode: {other}")),
+                    ),
+                };
+                if builder.rule_id.trim().is_empty() && builder.parse_err.is_none() {
+                    builder.parse_err = Some("empty SIPI_AUDIT rule_id".to_string());
+                }
+                frame = ActiveFrame::SiPiAudit(builder);
                 continue;
             }
             if tag == "TUNE_BUS" {
@@ -4132,6 +4590,270 @@ fn process_stream<R: BufRead, W: Write>(reader: R, out: &mut W) -> bool {
                     builder.parse_err = Some(e);
                 }
             }
+            ActiveFrame::SiPiAudit(builder) => {
+                if builder.parse_err.is_some() {
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed.split('\t').collect();
+                let kind = cols.first().copied().unwrap_or("");
+                let parsed: Result<(), String> = (|| match kind {
+                    "PT3" => {
+                        if cols.len() != 4 {
+                            return Err("PT3 requires 4 tab columns".to_string());
+                        }
+                        builder.loop_vertices.push(Point3Nm {
+                            x_nm: parse_i64(Some(cols[1]), "pt3.x")?,
+                            y_nm: parse_i64(Some(cols[2]), "pt3.y")?,
+                            z_nm: parse_i64(Some(cols[3]), "pt3.z")?,
+                        });
+                        Ok(())
+                    }
+                    "POS_SEG" | "NEG_SEG" => {
+                        if cols.len() != 8 {
+                            return Err(format!("{kind} requires 8 tab columns"));
+                        }
+                        let seg = DiffSegment {
+                            a: PointNm {
+                                x_nm: parse_i64(Some(cols[1]), "seg.ax")?,
+                                y_nm: parse_i64(Some(cols[2]), "seg.ay")?,
+                            },
+                            b: PointNm {
+                                x_nm: parse_i64(Some(cols[3]), "seg.bx")?,
+                                y_nm: parse_i64(Some(cols[4]), "seg.by")?,
+                            },
+                            layer: parse_i32(Some(cols[5]), "seg.layer")?,
+                            width_nm: parse_i64(Some(cols[6]), "seg.width_nm")?,
+                            ref_plane_id: parse_i32(Some(cols[7]), "seg.ref_plane_id")?,
+                        };
+                        if kind == "POS_SEG" {
+                            builder.pos_segments.push(seg);
+                        } else {
+                            builder.neg_segments.push(seg);
+                        }
+                        Ok(())
+                    }
+                    "POS_VIA" | "NEG_VIA" => {
+                        if cols.len() != 5 {
+                            return Err(format!("{kind} requires 5 tab columns"));
+                        }
+                        let mut layers = Vec::new();
+                        for tok in cols[3].split(',') {
+                            let t = tok.trim();
+                            if !t.is_empty() {
+                                layers.push(parse_i32(Some(t), "via.layer")?);
+                            }
+                        }
+                        let via = DiffVia {
+                            center: PointNm {
+                                x_nm: parse_i64(Some(cols[1]), "via.cx")?,
+                                y_nm: parse_i64(Some(cols[2]), "via.cy")?,
+                            },
+                            layers,
+                            height_nm: parse_i64(Some(cols[4]), "via.height_nm")?,
+                        };
+                        if kind == "POS_VIA" {
+                            builder.pos_vias.push(via);
+                        } else {
+                            builder.neg_vias.push(via);
+                        }
+                        Ok(())
+                    }
+                    "SENS_PT" => {
+                        if cols.len() != 3 {
+                            return Err("SENS_PT requires 3 tab columns".to_string());
+                        }
+                        builder.sensitive_points.push(PointNm {
+                            x_nm: parse_i64(Some(cols[1]), "sens.x")?,
+                            y_nm: parse_i64(Some(cols[2]), "sens.y")?,
+                        });
+                        Ok(())
+                    }
+                    "FOREIGN_SEG" => {
+                        if cols.len() != 9 {
+                            return Err("FOREIGN_SEG requires 9 tab columns".to_string());
+                        }
+                        builder.foreign_segments.push(ForeignCopperSegment {
+                            id: cols[1].to_string(),
+                            net: cols[2].to_string(),
+                            layer: parse_i32(Some(cols[3]), "foreign.layer")?,
+                            a: PointNm {
+                                x_nm: parse_i64(Some(cols[4]), "foreign.ax")?,
+                                y_nm: parse_i64(Some(cols[5]), "foreign.ay")?,
+                            },
+                            b: PointNm {
+                                x_nm: parse_i64(Some(cols[6]), "foreign.bx")?,
+                                y_nm: parse_i64(Some(cols[7]), "foreign.by")?,
+                            },
+                            width_nm: parse_i64(Some(cols[8]), "foreign.width_nm")?,
+                        });
+                        Ok(())
+                    }
+                    "RING_PT" => {
+                        if cols.len() != 3 {
+                            return Err("RING_PT requires 3 tab columns".to_string());
+                        }
+                        builder.guard_ring_poly.push(PointNm {
+                            x_nm: parse_i64(Some(cols[1]), "ring.x")?,
+                            y_nm: parse_i64(Some(cols[2]), "ring.y")?,
+                        });
+                        Ok(())
+                    }
+                    "GUARD_VIA" => {
+                        if cols.len() != 3 {
+                            return Err("GUARD_VIA requires 3 tab columns".to_string());
+                        }
+                        builder.guard_via_points.push(PointNm {
+                            x_nm: parse_i64(Some(cols[1]), "gvia.x")?,
+                            y_nm: parse_i64(Some(cols[2]), "gvia.y")?,
+                        });
+                        Ok(())
+                    }
+                    "SLOT" => {
+                        if cols.len() != 9 {
+                            return Err("SLOT requires 9 tab columns".to_string());
+                        }
+                        builder.slots.push(DemandSlot {
+                            slot_id: cols[1].to_string(),
+                            rail_net: cols[2].to_string(),
+                            return_net: cols[3].to_string(),
+                            anchor_pt: PointNm {
+                                x_nm: parse_i64(Some(cols[4]), "slot.ax")?,
+                                y_nm: parse_i64(Some(cols[5]), "slot.ay")?,
+                            },
+                            min_value: parse_f64_fin(Some(cols[6]), "slot.min_val")?,
+                            max_value: parse_f64_fin(Some(cols[7]), "slot.max_val")?,
+                            max_distance_mm: parse_f64_fin(Some(cols[8]), "slot.max_dist")?,
+                        });
+                        Ok(())
+                    }
+                    "PASSIVE" => {
+                        if cols.len() != 9 {
+                            return Err("PASSIVE requires 9 tab columns".to_string());
+                        }
+                        let val = if cols[6].eq_ignore_ascii_case("nan") {
+                            None
+                        } else {
+                            Some(parse_f64_fin(Some(cols[6]), "passive.val")?)
+                        };
+                        builder.installed.push(InstalledPassive {
+                            ref_des: cols[1].to_string(),
+                            net_a: cols[2].to_string(),
+                            net_b: cols[3].to_string(),
+                            center: PointNm {
+                                x_nm: parse_i64(Some(cols[4]), "passive.cx")?,
+                                y_nm: parse_i64(Some(cols[5]), "passive.cy")?,
+                            },
+                            value: val,
+                            dnp: cols[7] == "1",
+                            share_capacity: parse_i64(Some(cols[8]), "passive.share_cap")?.max(1) as usize,
+                        });
+                        Ok(())
+                    }
+                    "PLANE" => {
+                        if cols.len() != 5 {
+                            return Err("PLANE requires 5 tab columns".to_string());
+                        }
+                        builder.ref_plane_bounds = Some(BoundsNm {
+                            min_x_nm: parse_i64(Some(cols[1]), "plane.min_x")?,
+                            min_y_nm: parse_i64(Some(cols[2]), "plane.min_y")?,
+                            max_x_nm: parse_i64(Some(cols[3]), "plane.max_x")?,
+                            max_y_nm: parse_i64(Some(cols[4]), "plane.max_y")?,
+                        });
+                        Ok(())
+                    }
+                    "VOID" => {
+                        if cols.len() != 5 {
+                            return Err("VOID requires 5 tab columns".to_string());
+                        }
+                        builder.ref_plane_voids.push(BoundsNm {
+                            min_x_nm: parse_i64(Some(cols[1]), "void.min_x")?,
+                            min_y_nm: parse_i64(Some(cols[2]), "void.min_y")?,
+                            max_x_nm: parse_i64(Some(cols[3]), "void.max_x")?,
+                            max_y_nm: parse_i64(Some(cols[4]), "void.max_y")?,
+                        });
+                        Ok(())
+                    }
+                    "TRACE" => {
+                        if cols.len() != 8 {
+                            return Err("TRACE requires 8 tab columns".to_string());
+                        }
+                        builder.signal_traces.push(TraceSeg2D {
+                            id: cols[1].to_string(),
+                            layer: parse_i32(Some(cols[2]), "trace.layer")?,
+                            a: PointNm {
+                                x_nm: parse_i64(Some(cols[3]), "trace.ax")?,
+                                y_nm: parse_i64(Some(cols[4]), "trace.ay")?,
+                            },
+                            b: PointNm {
+                                x_nm: parse_i64(Some(cols[5]), "trace.bx")?,
+                                y_nm: parse_i64(Some(cols[6]), "trace.by")?,
+                            },
+                            width_nm: parse_i64(Some(cols[7]), "trace.width_nm")?,
+                        });
+                        Ok(())
+                    }
+                    "TRANS" => {
+                        if cols.len() != 7 {
+                            return Err("TRANS requires 7 tab columns".to_string());
+                        }
+                        let stub = if cols[6].eq_ignore_ascii_case("nan") {
+                            None
+                        } else {
+                            Some(parse_f64_fin(Some(cols[6]), "trans.stub_mm")?)
+                        };
+                        builder.transitions.push(SignalViaTransition {
+                            id: cols[1].to_string(),
+                            center: PointNm {
+                                x_nm: parse_i64(Some(cols[2]), "trans.cx")?,
+                                y_nm: parse_i64(Some(cols[3]), "trans.cy")?,
+                            },
+                            from_layer: parse_i32(Some(cols[4]), "trans.from")?,
+                            to_layer: parse_i32(Some(cols[5]), "trans.to")?,
+                            via_stub_mm: stub,
+                        });
+                        Ok(())
+                    }
+                    "GND_VIA_LIST_KNOWN" => {
+                        builder.has_gnd_return_vias_flag = true;
+                        Ok(())
+                    }
+                    "GND_VIA" => {
+                        if cols.len() != 3 {
+                            return Err("GND_VIA requires 3 tab columns".to_string());
+                        }
+                        builder.has_gnd_return_vias_flag = true;
+                        builder.gnd_return_vias.push(PointNm {
+                            x_nm: parse_i64(Some(cols[1]), "gnd_via.x")?,
+                            y_nm: parse_i64(Some(cols[2]), "gnd_via.y")?,
+                        });
+                        Ok(())
+                    }
+                    "TVIA" => {
+                        if cols.len() != 6 {
+                            return Err("TVIA requires 6 tab columns".to_string());
+                        }
+                        let solid = match cols[5] {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        };
+                        builder.thermal_vias.push(ThermalViaCandidate {
+                            id: cols[1].to_string(),
+                            center: PointNm {
+                                x_nm: parse_i64(Some(cols[2]), "tvia.cx")?,
+                                y_nm: parse_i64(Some(cols[3]), "tvia.cy")?,
+                            },
+                            drill_nm: parse_i64(Some(cols[4]), "tvia.drill_nm")?,
+                            solid_connected: solid,
+                        });
+                        Ok(())
+                    }
+                    other => Err(format!("unknown SIPI_AUDIT directive: {other}")),
+                })();
+                if let Err(e) = parsed {
+                    builder.parse_err = Some(e);
+                }
+            }
         }
     }
     true
@@ -4516,5 +5238,53 @@ END
 QUIT
 ";
         assert!(run_cli(p210_c).starts_with("ERR "));
+    }
+
+    #[test]
+    fn ipc_sipi_audit_decouple_diff_crystal_and_thermal() {
+        let dec = "\
+SIPI_AUDIT DECOUPLE_LOOP\tR2_U1_C1\tU1\tC1\t25.0\t1\t1
+PT3\t0\t0\t0
+PT3\t2000000\t0\t0
+PT3\t2000000\t2000000\t0
+PT3\t0\t2000000\t0
+END
+QUIT
+";
+        let r_dec = run_cli(dec);
+        assert!(r_dec.starts_with("OK_SIPI_AUDIT\tDECOUPLE_LOOP\tPass\tR2_U1_C1\t"), "r_dec:\n{r_dec}");
+
+        let dp = "\
+SIPI_AUDIT DIFF_PAIR\tR3_USB\tUSB_DP_DM\t0.5\t0.1\t0.6\t0.7\t0.95\t3.0\t0\t0
+POS_SEG\t0\t0\t10000000\t0\t1\t200000\t15
+NEG_SEG\t0\t400000\t10000000\t400000\t1\t200000\t15
+END
+QUIT
+";
+        let r_dp = run_cli(dp);
+        assert!(r_dp.starts_with("OK_SIPI_AUDIT\tDIFF_PAIR\tPass\tR3_USB\t"), "r_dp:\n{r_dp}");
+        assert!(r_dp.contains("METRIC\tcommit_ready\t1\n"));
+
+        let xt = "\
+SIPI_AUDIT CRYSTAL_GUARD\tR4_Y1\tY1\t1\t0.5\t0\t0\t2.0
+SENS_PT\t0\t0
+FOREIGN_SEG\tL1\tCLK_AGG\t1\t100000\t0\t100000\t2000000\t150000
+END
+QUIT
+";
+        let r_xt = run_cli(xt);
+        assert!(r_xt.starts_with("OK_SIPI_AUDIT\tCRYSTAL_GUARD\tFail\tR4_Y1\t"), "r_xt:\n{r_xt}");
+
+        let th = "\
+SIPI_AUDIT THERMAL_PAD\tR8_U1\t0\t0\t4000000\t4000000\t4\t0.2\t2.0\t1
+TVIA\tV1\t1000000\t1000000\t300000\t1
+TVIA\tV2\t3000000\t1000000\t300000\t1
+TVIA\tV3\t1000000\t3000000\t300000\t1
+TVIA\tV4\t3000000\t3000000\t300000\t1
+END
+QUIT
+";
+        let r_th = run_cli(th);
+        assert!(r_th.starts_with("OK_SIPI_AUDIT\tTHERMAL_PAD\tPass\tR8_U1\t"), "r_th:\n{r_th}");
     }
 }
