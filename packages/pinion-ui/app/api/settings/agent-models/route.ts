@@ -4,13 +4,20 @@ import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
 import { mapControlError, ok, readJson } from "@/lib/api";
 import {
+  AGENT_COT_CONFIG_FILENAME,
+  DEFAULT_COT_INJECTION_BY_ROLE,
   applyAgentRoleModelPreset,
+  clearCotPrefillCache,
   deleteAgentRoleModelPreset,
   readAgentRoleModelPresetsStore,
   readAgentRoleModels,
+  readCotCircuitBreakerEnabled,
+  readCotPrefillCache,
   saveAgentRoleModelPreset,
+  syncAgentCotConfigFile,
   writeAgentRoleModelPresetsStore,
   writeAgentRoleModels,
+  writeCotCircuitBreakerEnabled,
   type AgentRoleModelsMap,
 } from "@/lib/control/agentRoleModels";
 import { enrichModelWithCapabilities } from "@/lib/control/modelCapabilities";
@@ -93,6 +100,16 @@ export async function GET() {
     const db = await getDb();
     const roleModels = readAgentRoleModels(db);
     const presetsStore = readAgentRoleModelPresetsStore(db);
+    const cotCircuitBreakerEnabled = readCotCircuitBreakerEnabled(db);
+    const piHome = resolvePiHome();
+    if (!fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ piHome, AGENT_COT_CONFIG_FILENAME))) {
+      try {
+        syncAgentCotConfigFile(db, piHome);
+      } catch {
+        // Best-effort lazy sync on GET
+      }
+    }
+    const prefillCache = Object.values(readCotPrefillCache(piHome).entries);
 
     const seen = new Set<string>();
     const availableModels: AvailableModelOption[] = [];
@@ -145,6 +162,9 @@ export async function GET() {
       availableModels,
       presets: presetsStore.presets,
       activePresetId: presetsStore.activePresetId,
+      cotCircuitBreakerEnabled,
+      defaultCotByRole: DEFAULT_COT_INJECTION_BY_ROLE,
+      prefillCache,
     });
   } catch (err) {
     return mapControlError(err);
@@ -153,12 +173,28 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   try {
-    const body = await readJson<{ roleModels?: AgentRoleModelsMap; activePresetId?: string | null }>(req);
+    const body = await readJson<{
+      roleModels?: AgentRoleModelsMap;
+      activePresetId?: string | null;
+      cotCircuitBreakerEnabled?: boolean;
+    }>(req);
     const db = await getDb();
-    const saved = writeAgentRoleModels(db, body.roleModels ?? body);
+    let saved: AgentRoleModelsMap;
+    if (body.roleModels !== undefined) {
+      saved = writeAgentRoleModels(db, body.roleModels);
+    } else if (typeof body.cotCircuitBreakerEnabled === "boolean") {
+      saved = readAgentRoleModels(db);
+    } else {
+      saved = writeAgentRoleModels(db, body);
+    }
+    const cotCircuitBreakerEnabled =
+      typeof body.cotCircuitBreakerEnabled === "boolean"
+        ? writeCotCircuitBreakerEnabled(db, body.cotCircuitBreakerEnabled)
+        : readCotCircuitBreakerEnabled(db);
+
     let presetsStore = readAgentRoleModelPresetsStore(db);
     // If an active preset is currently selected and user clicks Save, keep that preset in sync too
-    if (body.activePresetId) {
+    if (body.activePresetId && body.roleModels !== undefined) {
       const target = presetsStore.presets.find((p) => p.id === body.activePresetId);
       if (target) {
         presetsStore = writeAgentRoleModelPresetsStore(db, {
@@ -169,8 +205,10 @@ export async function PUT(req: Request) {
         });
       }
     }
+    syncAgentCotConfigFile(db, resolvePiHome());
     return ok({
       roleModels: saved,
+      cotCircuitBreakerEnabled,
       presets: presetsStore.presets,
       activePresetId: presetsStore.activePresetId,
     });
@@ -182,23 +220,31 @@ export async function PUT(req: Request) {
 export async function POST(req: Request) {
   try {
     const body = await readJson<{
-      action?: "save_preset" | "apply_preset" | "delete_preset";
+      action?: "save_preset" | "apply_preset" | "delete_preset" | "clear_prefill_cache";
       id?: string;
       name?: string;
       roleModels?: AgentRoleModelsMap;
+      cotCircuitBreakerEnabled?: boolean;
+      provider?: string;
+      modelId?: string;
     }>(req);
     const db = await getDb();
 
     if (body.action === "save_preset") {
       const name = body.name?.trim();
       if (!name) return ok({ ok: false, error: "请输入方案名称" }, { status: 400 });
+      if (typeof body.cotCircuitBreakerEnabled === "boolean") {
+        writeCotCircuitBreakerEnabled(db, body.cotCircuitBreakerEnabled);
+      }
       const res = saveAgentRoleModelPreset(db, {
         id: body.id,
         name,
         roleModels: body.roleModels ?? readAgentRoleModels(db),
       });
+      syncAgentCotConfigFile(db, resolvePiHome());
       return ok({
         roleModels: res.roleModels,
+        cotCircuitBreakerEnabled: readCotCircuitBreakerEnabled(db),
         presets: res.store.presets,
         activePresetId: res.store.activePresetId,
         preset: res.preset,
@@ -209,8 +255,10 @@ export async function POST(req: Request) {
       if (!body.id?.trim()) return ok({ ok: false, error: "缺少方案 ID" }, { status: 400 });
       const res = applyAgentRoleModelPreset(db, body.id.trim());
       if (!res) return ok({ ok: false, error: "未找到对应配置方案" }, { status: 404 });
+      syncAgentCotConfigFile(db, resolvePiHome());
       return ok({
         roleModels: res.roleModels,
+        cotCircuitBreakerEnabled: readCotCircuitBreakerEnabled(db),
         presets: res.store.presets,
         activePresetId: res.store.activePresetId,
         preset: res.preset,
@@ -223,6 +271,16 @@ export async function POST(req: Request) {
       return ok({
         presets: store.presets,
         activePresetId: store.activePresetId,
+      });
+    }
+
+    if (body.action === "clear_prefill_cache") {
+      const nextCache = clearCotPrefillCache(resolvePiHome(), {
+        provider: body.provider,
+        modelId: body.modelId,
+      });
+      return ok({
+        prefillCache: Object.values(nextCache.entries),
       });
     }
 

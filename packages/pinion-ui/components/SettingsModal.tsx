@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BarChart3,
   Bot,
   Check,
   ChevronRight,
@@ -28,6 +29,7 @@ import { SelectDropdown } from "./SelectDropdown";
 import { ThemeSwatch } from "./ThemeMenu";
 import { NeuralModelsSettingsSection } from "./NeuralModelsSettingsSection";
 import { PartsMemorySettingsSection } from "./PartsMemorySettingsSection";
+import { ProjectAuditSection } from "./ProjectAuditSection";
 import { ToolsSettingsSection } from "./ToolsSettingsSection";
 
 interface CredentialItem {
@@ -98,6 +100,7 @@ export type NavSection =
   | "neural"
   | "tools"
   | "memory"
+  | "audit"
   | "subscriptions";
 type EditorMode = "builtin" | "catalog" | "custom";
 
@@ -474,6 +477,7 @@ export function SettingsModal({
                 ["neural", isZh ? "神经模型" : "Neural Models", Cpu],
                 ["tools", isZh ? "搜索与视觉" : "Search & Vision", Globe],
                 ["memory", isZh ? "物料记忆与 RAG" : "Parts Memory & RAG", Layers],
+                ["audit", isZh ? "项目审计" : "Project Audit", BarChart3],
                 ["subscriptions", isZh ? "订阅账号" : "Subscriptions", KeyRound],
               ] as const
             ).map(([id, label, Icon]) => (
@@ -550,6 +554,11 @@ export function SettingsModal({
                 onFeedback={showToast}
                 onOpenLibrary={onOpenPartsMemory}
               />
+            )}
+
+            {/* SECTION: PROJECT AUDIT & TELEMETRY */}
+            {section === "audit" && (
+              <ProjectAuditSection isZh={isZh} onFeedback={showToast} />
             )}
 
             {/* SECTION: GENERAL */}

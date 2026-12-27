@@ -1,8 +1,13 @@
 "use client";
 
 import { memo, useMemo, useRef } from "react";
-import { AlertTriangle, Undo2, User } from "lucide-react";
+import { AlertTriangle, Undo2, User, Zap } from "lucide-react";
 import { useSmoothText, useStreamFadeReveal } from "@/hooks/useSmoothStream";
+import {
+  extractCotPlanBlocks,
+  hasUnclosedCotPlanTag,
+  parseCotCircuitBreakerMessage,
+} from "@/lib/cotPlan";
 import { splitMarkdownBlocks } from "@/lib/markdown-blocks";
 import { cn } from "@/lib/utils";
 import type { AgentMessage, AssistantMessage, ToolCallContent } from "@/lib/control/types";
@@ -107,7 +112,7 @@ function areMessageItemPropsEqual(prev: MessageItemProps, next: MessageItemProps
   }
 
   const role = (next.message as { role?: string }).role ?? "unknown";
-  if (role === "user" || role === "bashExecution") {
+  if (role === "user" || role === "bashExecution" || role === "custom") {
     return true;
   }
 
@@ -206,13 +211,39 @@ export const MessageItem = memo(function MessageItem({
     const texts = blocks.filter((b) => b.type === "text");
     const thinkings = blocks.filter((b) => b.type === "thinking");
     const calls = blocks.filter((b) => b.type === "toolCall") as ToolCallContent[];
+    const extractedTexts: Array<{ text: string; keyIdx: number; isTail: boolean }> = [];
+    const extractedCotPlans: string[] = [];
+    let cotPlanStreaming = false;
+    for (let i = 0; i < texts.length; i++) {
+      const rawText = texts[i]!.type === "text" ? texts[i]!.text : "";
+      const isTailBlock = Boolean(streaming && i === texts.length - 1 && calls.length === 0);
+      const { visibleText, cotPlans } = extractCotPlanBlocks(rawText, isTailBlock);
+      if (cotPlans.length > 0) {
+        extractedCotPlans.push(...cotPlans);
+        if (isTailBlock && !visibleText.trim() && hasUnclosedCotPlanTag(rawText)) {
+          cotPlanStreaming = true;
+        }
+      }
+      if (visibleText.trim()) {
+        extractedTexts.push({ text: visibleText, keyIdx: i, isTail: i === texts.length - 1 });
+      }
+    }
+    const mergedCotPlan = extractedCotPlans.join("\n\n");
     const errText =
       typeof m.errorMessage === "string" && m.errorMessage.trim()
         ? m.errorMessage.trim()
         : m.stopReason === "error"
           ? "模型调用返回错误（无详细内容）"
           : null;
-    if (!blocks.length && !errText) return null;
+    if (
+      !thinkings.length &&
+      !mergedCotPlan &&
+      !extractedTexts.length &&
+      !calls.length &&
+      !errText
+    ) {
+      return null;
+    }
     return (
       <div className={cn("fade-up group relative min-w-0", settled && "chat-msg-settled")}>
         {allowRewind && !errText && (
@@ -252,15 +283,29 @@ export const MessageItem = memo(function MessageItem({
             <ThinkingBlock
               key={`th-${i}`}
               text={t.type === "thinking" ? t.thinking : ""}
-              streaming={streaming && i === thinkings.length - 1 && texts.length === 0 && calls.length === 0}
+              streaming={
+                streaming &&
+                i === thinkings.length - 1 &&
+                !mergedCotPlan &&
+                extractedTexts.length === 0 &&
+                calls.length === 0
+              }
               onExpand={onBlockExpand}
             />
           ))}
-          {texts.map((t, i) => (
+          {mergedCotPlan && (
+            <ThinkingBlock
+              key="cot-plan"
+              text={mergedCotPlan}
+              streaming={cotPlanStreaming}
+              onExpand={onBlockExpand}
+            />
+          )}
+          {extractedTexts.map((t) => (
             <StreamingMarkdown
-              key={`tx-${i}`}
-              text={t.type === "text" ? t.text : ""}
-              streaming={Boolean(streaming && i === texts.length - 1 && calls.length === 0)}
+              key={`tx-${t.keyIdx}`}
+              text={t.text}
+              streaming={Boolean(streaming && t.isTail && calls.length === 0)}
             />
           ))}
           {calls.length > 0 && (
@@ -314,6 +359,38 @@ export const MessageItem = memo(function MessageItem({
     return (
       <div className={cn("fade-up", settled && "chat-msg-settled")}>
         <BashExecutionBlock message={message} onExpand={onBlockExpand} />
+      </div>
+    );
+  }
+
+  if (role === "custom") {
+    const breaker = parseCotCircuitBreakerMessage(message);
+    if (!breaker) return null;
+    return (
+      <div
+        data-custom-type="eda.cot.circuit_breaker"
+        className={cn(
+          "fade-up rounded-xl border border-warning/35 bg-warning/[0.08] px-3.5 py-2.5 text-[12.5px]",
+          settled && "chat-msg-settled",
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-2 text-warning">
+          <Zap size={14} className="shrink-0" />
+          <span className="font-medium">{breaker.title}</span>
+          {breaker.metrics.map((metric, idx) => (
+            <span
+              key={idx}
+              className="rounded-md border border-warning/25 bg-warning/10 px-1.5 py-0.5 font-mono text-[11px] text-warning/90"
+            >
+              {metric}
+            </span>
+          ))}
+        </div>
+        {breaker.detailText && (
+          <div className="mt-1 pl-[22px] text-[11.5px] leading-relaxed text-fg-muted">
+            {breaker.detailText}
+          </div>
+        )}
       </div>
     );
   }

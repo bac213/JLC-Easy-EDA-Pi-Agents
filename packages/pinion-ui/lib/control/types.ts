@@ -88,11 +88,21 @@ export interface BashExecutionMessage {
   timestamp: number;
 }
 
+export interface CustomMessage<T = unknown> {
+  role: "custom";
+  customType: string;
+  content: string | Array<{ type: string; text?: string; [k: string]: unknown }>;
+  display?: boolean;
+  details?: T;
+  timestamp: number;
+}
+
 export type AgentMessage =
   | UserMessage
   | AssistantMessage
   | ToolResultMessage
   | BashExecutionMessage
+  | CustomMessage
   | (Record<string, unknown> & { role: string });
 
 /** Stable id for the assistant draft that is still streaming. */
@@ -184,6 +194,22 @@ export function assistantText(m: AgentMessage): string {
   }
   if (m.role === "bashExecution") {
     return (m as BashExecutionMessage).output ?? "";
+  }
+  if (m.role === "custom") {
+    const c = (m as CustomMessage).content;
+    if (typeof c === "string") return c;
+    if (Array.isArray(c)) {
+      return c
+        .map((b) =>
+          typeof b === "string"
+            ? b
+            : b?.type === "text"
+              ? String((b as { text?: unknown }).text ?? "")
+              : "",
+        )
+        .join("");
+    }
+    return "";
   }
   return "";
 }
@@ -375,6 +401,47 @@ export type PcbSessionRole =
 
 export type AgentRole = SchAgentRole | PcbSessionRole;
 export type SessionRole = AgentRole;
+
+export type CotInjectionMode = "off" | "gated" | "always" | "prefill";
+
+export const DEFAULT_COT_INJECTION_BY_ROLE: Record<AgentRole, CotInjectionMode> = {
+  orchestrator: "off",
+  selection: "off",
+  script: "gated",
+  audit: "off",
+  general: "off",
+  pcb_handoff: "off",
+  pcb_floorplan: "off",
+  pcb_layout: "gated",
+  pcb_review: "gated",
+};
+
+export interface AgentCotConfigFile {
+  version: 1;
+  circuitBreakerEnabled: boolean;
+  circuitBreakerMaxTokens?: number;
+  stallTimeoutMs?: number;
+  hardTimeoutMs?: number;
+  roles: Partial<Record<string, CotInjectionMode>>;
+  updatedAt: number;
+}
+
+export interface CotPrefillProbeEntry {
+  key: string;
+  provider: string;
+  api: string;
+  modelId: string;
+  thinkingEnabled: boolean;
+  status: "supported_reasoning" | "supported_text" | "unsupported";
+  reason?: string;
+  probedAt: number;
+  expiresAt: number;
+}
+
+export interface CotPrefillCacheFile {
+  version: 1;
+  entries: Record<string, CotPrefillProbeEntry>;
+}
 
 export const PCB_SESSION_ROLES: readonly PcbSessionRole[] = [
   "pcb_handoff",

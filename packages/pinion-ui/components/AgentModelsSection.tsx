@@ -1,8 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CircuitBoard, FileCode2, RotateCcw } from "lucide-react";
-import type { AgentRole, DesignDomain, PiModel } from "@/lib/control/types";
+import { CircuitBoard, FileCode2, RefreshCw, RotateCcw, Zap } from "lucide-react";
+import {
+  DEFAULT_COT_INJECTION_BY_ROLE,
+  type AgentRole,
+  type CotInjectionMode,
+  type CotPrefillProbeEntry,
+  type DesignDomain,
+  type PiModel,
+} from "@/lib/control/types";
 import { cn } from "@/lib/utils";
 import { THINKING_LEVELS, thinkingLabel } from "@/lib/thinking";
 import { ConfigPresetsBar, type ConfigPresetItem } from "./ConfigPresetsBar";
@@ -13,6 +20,7 @@ interface RoleModelPref {
   provider: string;
   modelId: string;
   thinkingLevel?: string;
+  cotInjection?: CotInjectionMode;
 }
 
 type RoleModelsMap = Partial<Record<AgentRole, RoleModelPref>>;
@@ -152,6 +160,72 @@ interface AgentModelsPayload {
   availableModels?: AvailableModelOption[];
   presets?: AgentRolePresetItem[];
   activePresetId?: string | null;
+  cotCircuitBreakerEnabled?: boolean;
+  defaultCotByRole?: Partial<Record<AgentRole, CotInjectionMode>>;
+  prefillCache?: CotPrefillProbeEntry[];
+}
+
+function cotDefaultShortLabel(mode: CotInjectionMode, isZh: boolean): string {
+  switch (mode) {
+    case "gated":
+      return isZh ? "按需注入" : "Gated";
+    case "always":
+      return isZh ? "每轮常驻" : "Always On";
+    case "prefill":
+      return isZh ? "强效 + 预填充" : "Always + Prefill";
+    case "off":
+    default:
+      return isZh ? "关闭" : "Off";
+  }
+}
+
+function buildCotOptions(defaultMode: CotInjectionMode, isZh: boolean) {
+  const defaultShort = cotDefaultShortLabel(defaultMode, isZh);
+  return [
+    {
+      value: "",
+      label: isZh ? `默认（${defaultShort}）` : `Default (${defaultShort})`,
+    },
+    { value: "off", label: isZh ? "关闭" : "Off" },
+    { value: "gated", label: isZh ? "按需注入（推荐）" : "Gated (Recommended)" },
+    { value: "always", label: isZh ? "每轮常驻（强效）" : "Always On (Strong)" },
+    { value: "prefill", label: isZh ? "强效 + 预填充" : "Always + Prefill" },
+  ];
+}
+
+function findPrefillProbeEntry(
+  entries: CotPrefillProbeEntry[],
+  provider: string,
+  modelId: string,
+  thinkingLevel: string,
+  modelReasoning?: boolean,
+): CotPrefillProbeEntry | null {
+  if (!modelId) return null;
+  const now = Date.now();
+  const matches = entries.filter(
+    (entry) =>
+      entry.modelId === modelId &&
+      (!provider || entry.provider === provider) &&
+      !(entry.expiresAt > 0 && entry.expiresAt < now),
+  );
+  if (matches.length === 0) return null;
+  const preferThinking =
+    thinkingLevel === "off"
+      ? false
+      : thinkingLevel
+        ? true
+        : modelReasoning === false
+          ? false
+          : null;
+  const sorted = [...matches].sort((a, b) => {
+    if (preferThinking !== null) {
+      const aMatch = a.thinkingEnabled === preferThinking ? 1 : 0;
+      const bMatch = b.thinkingEnabled === preferThinking ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+    }
+    return b.probedAt - a.probedAt;
+  });
+  return sorted[0] ?? null;
 }
 
 function summarizeRoleModels(map: RoleModelsMap): string {
@@ -183,6 +257,13 @@ export function AgentModelsSection({
   const [availableModels, setAvailableModels] = useState<AvailableModelOption[]>([]);
   const [presets, setPresets] = useState<AgentRolePresetItem[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [cotCircuitBreakerEnabled, setCotCircuitBreakerEnabled] = useState(true);
+  const [togglingCircuitBreaker, setTogglingCircuitBreaker] = useState(false);
+  const [defaultCotByRole, setDefaultCotByRole] = useState<
+    Partial<Record<AgentRole, CotInjectionMode>>
+  >(DEFAULT_COT_INJECTION_BY_ROLE);
+  const [prefillCache, setPrefillCache] = useState<CotPrefillProbeEntry[]>([]);
+  const [clearingPrefillKey, setClearingPrefillKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -218,6 +299,15 @@ export function AgentModelsSection({
         setAvailableModels(data.availableModels ?? []);
         setPresets(data.presets ?? []);
         setActivePresetId(data.activePresetId ?? null);
+        if (typeof data.cotCircuitBreakerEnabled === "boolean") {
+          setCotCircuitBreakerEnabled(data.cotCircuitBreakerEnabled);
+        }
+        if (data.defaultCotByRole) {
+          setDefaultCotByRole({ ...DEFAULT_COT_INJECTION_BY_ROLE, ...data.defaultCotByRole });
+        }
+        if (Array.isArray(data.prefillCache)) {
+          setPrefillCache(data.prefillCache);
+        }
       }
     } finally {
       setLoading(false);
@@ -232,10 +322,10 @@ export function AgentModelsSection({
     setRoleModels((prev) => {
       const cur = prev[role] ?? { provider: "", modelId: "" };
       const next: RoleModelPref = {
-        provider: patch.provider !== undefined ? patch.provider : cur.provider,
-        modelId: patch.modelId !== undefined ? patch.modelId : cur.modelId,
-        thinkingLevel:
-          patch.thinkingLevel !== undefined ? patch.thinkingLevel : cur.thinkingLevel,
+        provider: "provider" in patch && patch.provider !== undefined ? patch.provider : cur.provider,
+        modelId: "modelId" in patch && patch.modelId !== undefined ? patch.modelId : cur.modelId,
+        thinkingLevel: "thinkingLevel" in patch ? patch.thinkingLevel : cur.thinkingLevel,
+        cotInjection: "cotInjection" in patch ? patch.cotInjection : cur.cotInjection,
       };
       return { ...prev, [role]: next };
     });
@@ -249,24 +339,108 @@ export function AgentModelsSection({
     });
   };
 
+  const handleToggleCircuitBreaker = async () => {
+    if (togglingCircuitBreaker) return;
+    const prev = cotCircuitBreakerEnabled;
+    const next = !prev;
+    setCotCircuitBreakerEnabled(next);
+    setTogglingCircuitBreaker(true);
+    try {
+      const res = await fetch("/api/settings/agent-models", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cotCircuitBreakerEnabled: next }),
+      });
+      if (res.ok) {
+        const raw = (await res.json()) as {
+          data?: { cotCircuitBreakerEnabled?: boolean };
+        };
+        const confirmed =
+          typeof raw.data?.cotCircuitBreakerEnabled === "boolean"
+            ? raw.data.cotCircuitBreakerEnabled
+            : next;
+        setCotCircuitBreakerEnabled(confirmed);
+        onFeedback(
+          isZh
+            ? confirmed
+              ? "已开启 32k CoT 思考熔断自愈"
+              : "已关闭 32k CoT 思考熔断自愈"
+            : confirmed
+              ? "32k CoT circuit breaker enabled"
+              : "32k CoT circuit breaker disabled",
+        );
+      } else {
+        setCotCircuitBreakerEnabled(prev);
+        onFeedback(isZh ? "熔断开关保存失败" : "Failed to update circuit breaker");
+      }
+    } catch {
+      setCotCircuitBreakerEnabled(prev);
+      onFeedback(isZh ? "熔断开关保存失败" : "Failed to update circuit breaker");
+    } finally {
+      setTogglingCircuitBreaker(false);
+    }
+  };
+
+  const handleClearPrefillCache = async (entry: CotPrefillProbeEntry) => {
+    const key = `${entry.provider}::${entry.modelId}`;
+    if (clearingPrefillKey === key) return;
+    setClearingPrefillKey(key);
+    try {
+      const res = await fetch("/api/settings/agent-models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "clear_prefill_cache",
+          provider: entry.provider,
+          modelId: entry.modelId,
+        }),
+      });
+      if (res.ok) {
+        const raw = (await res.json()) as {
+          data?: { prefillCache?: CotPrefillProbeEntry[] };
+        };
+        if (Array.isArray(raw.data?.prefillCache)) {
+          setPrefillCache(raw.data.prefillCache);
+        } else {
+          setPrefillCache((prev) =>
+            prev.filter((e) => !(e.provider === entry.provider && e.modelId === entry.modelId)),
+          );
+        }
+        onFeedback(
+          isZh
+            ? "已重置该模型预填充嗅探缓存，下次运行将自动重测"
+            : "Prefill probe cache cleared; will re-probe on next run",
+        );
+      } else {
+        onFeedback(isZh ? "重置预填充缓存失败" : "Failed to clear prefill cache");
+      }
+    } finally {
+      setClearingPrefillKey(null);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
       const res = await fetch("/api/settings/agent-models", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roleModels, activePresetId }),
+        body: JSON.stringify({ roleModels, activePresetId, cotCircuitBreakerEnabled }),
       });
       if (res.ok) {
         const raw = (await res.json()) as {
           data?: {
             roleModels?: RoleModelsMap;
+            cotCircuitBreakerEnabled?: boolean;
             presets?: AgentRolePresetItem[];
             activePresetId?: string | null;
           };
         };
         const payload = raw.data;
         if (payload?.roleModels) setRoleModels(payload.roleModels);
+        if (typeof payload?.cotCircuitBreakerEnabled === "boolean") {
+          setCotCircuitBreakerEnabled(payload.cotCircuitBreakerEnabled);
+        }
         if (payload?.presets) setPresets(payload.presets);
         if (payload && "activePresetId" in payload) setActivePresetId(payload.activePresetId ?? null);
         onFeedback(isZh ? "已保存 Agent 默认模型配置" : "Agent default models saved");
@@ -282,7 +456,12 @@ export function AgentModelsSection({
     const res = await fetch("/api/settings/agent-models", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "save_preset", name, roleModels }),
+      body: JSON.stringify({
+        action: "save_preset",
+        name,
+        roleModels,
+        cotCircuitBreakerEnabled,
+      }),
     });
     if (res.ok) {
       const raw = (await res.json()) as {
@@ -360,8 +539,8 @@ export function AgentModelsSection({
         title={isZh ? "Agent 角色默认模型" : "Agent Role Default Models"}
         description={
           isZh
-            ? "按 SCH（原理图）与 PCB（印制板）两大工程域独立指定角色默认模型与思考等级；PCB 角色完全独立，绝不回退原理图脚本模型。"
-            : "Assign independent default models and thinking levels for SCH and PCB agent roles; PCB roles never fall back to SCH script."
+            ? "按 SCH（原理图）与 PCB（印制板）两大工程域独立指定角色默认模型、思考等级与 CoT 注入档位；PCB 角色完全独立，绝不回退原理图脚本模型。"
+            : "Assign independent default models, thinking levels, and CoT injection modes for SCH and PCB agent roles; PCB roles never fall back to SCH script."
         }
         isZh={isZh}
         saving={saving}
@@ -376,6 +555,83 @@ export function AgentModelsSection({
         placeholderZh="输入方案名，如 Mistral 视觉 / GLM+DS 省钱"
         placeholderEn="Profile name, e.g. Mistral + DS"
       />
+
+      {/* Global 32k CoT Circuit Breaker Safety Net */}
+      <div
+        data-cot-circuit-breaker=""
+        className={cn(
+          "flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-3 transition-colors",
+          cotCircuitBreakerEnabled
+            ? "border-warning/35 bg-warning/[0.06]"
+            : "border-line-strong/80 bg-app/55",
+        )}
+      >
+        <div className="flex min-w-0 items-start gap-2.5">
+          <span
+            className={cn(
+              "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border",
+              cotCircuitBreakerEnabled
+                ? "border-warning/30 bg-warning/15 text-warning"
+                : "border-line-strong/70 bg-raised/70 text-fg-muted",
+            )}
+          >
+            <Zap size={14} />
+          </span>
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-fg">
+              {isZh
+                ? "32k CoT 思考熔断自愈（全局安全底线）"
+                : "32k CoT Circuit Breaker & Auto-Rerun (Global Safety Net)"}
+            </div>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-fg-subtle">
+              {isZh
+                ? "单步思考超过 32k token（或流式卡死）时自动中止、折叠残片并注入收束令重跑（每阶段最多 2 次），与下方各角色 CoT 注入档位独立开关，默认开启。"
+                : "Auto-aborts, folds partial reasoning fragments, and re-runs with a convergence anchor if single-step reasoning exceeds 32k tokens or stalls (up to 2x per stage). Independent of per-role CoT modes; enabled by default."}
+            </p>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span
+            className={cn(
+              "text-[11px] font-medium",
+              cotCircuitBreakerEnabled ? "text-warning" : "text-fg-faint",
+            )}
+          >
+            {cotCircuitBreakerEnabled
+              ? isZh
+                ? "已开启"
+                : "On"
+              : isZh
+                ? "已关闭"
+                : "Off"}
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={cotCircuitBreakerEnabled}
+            aria-label={
+              isZh
+                ? "32k CoT 思考熔断自愈（全局安全底线）"
+                : "32k CoT Circuit Breaker & Auto-Rerun (Global Safety Net)"
+            }
+            disabled={togglingCircuitBreaker}
+            onClick={() => void handleToggleCircuitBreaker()}
+            className={cn(
+              "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-warning/40 disabled:opacity-60",
+              cotCircuitBreakerEnabled
+                ? "border-warning/60 bg-warning/85"
+                : "border-line-strong bg-raised",
+            )}
+          >
+            <span
+              className={cn(
+                "pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform",
+                cotCircuitBreakerEnabled ? "translate-x-[18px]" : "translate-x-[2px]",
+              )}
+            />
+          </button>
+        </div>
+      </div>
 
       {(["sch", "pcb"] as const).map((domain) => {
         const domainRoles = ROLE_META.filter((r) => r.domain === domain);
@@ -411,9 +667,24 @@ export function AgentModelsSection({
           const curProvider = pref?.provider ?? "";
           const curModelId = pref?.modelId ?? "";
           const curThinking = pref?.thinkingLevel ?? "";
+          const curCot = pref?.cotInjection ?? "";
+          const roleDefaultCot: CotInjectionMode =
+            defaultCotByRole[role.id] ?? DEFAULT_COT_INJECTION_BY_ROLE[role.id] ?? "off";
+          const effectiveCot: CotInjectionMode = curCot || roleDefaultCot;
+          const cotOptions = buildCotOptions(roleDefaultCot, isZh);
           const matchedPreset = availableModels.find(
             (m) => m.provider === curProvider && m.id === curModelId,
           );
+          const prefillEntry = findPrefillProbeEntry(
+            prefillCache,
+            curProvider,
+            curModelId,
+            curThinking,
+            matchedPreset?.reasoning,
+          );
+          const prefillClearKey = prefillEntry
+            ? `${prefillEntry.provider}::${prefillEntry.modelId}`
+            : null;
           // A configured model that is no longer in the list still shows (and
           // survives a save) instead of silently reverting to the default.
           const currentModel: PiModel | null = matchedPreset
@@ -491,7 +762,7 @@ export function AgentModelsSection({
                     {isZh ? role.descZh : role.descEn}
                   </p>
                 </div>
-                {(curProvider || curModelId || curThinking) && (
+                {(curProvider || curModelId || curThinking || curCot) && (
                   <button
                     type="button"
                     onClick={() => clearRole(role.id)}
@@ -506,7 +777,10 @@ export function AgentModelsSection({
 
               <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-12">
                 {/* Model: chosen from the configured list, never typed. */}
-                <div className="sm:col-span-7">
+                <div className="sm:col-span-6">
+                  <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                    {isZh ? "默认模型" : "Model"}
+                  </div>
                   <ModelPicker
                     models={pickerModels}
                     current={currentModel}
@@ -542,7 +816,10 @@ export function AgentModelsSection({
                 </div>
 
                 {/* Thinking level (filtered to model's real supported effort levels) */}
-                <div className="sm:col-span-5">
+                <div className="sm:col-span-3">
+                  <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                    {isZh ? "思考等级" : "Thinking"}
+                  </div>
                   <SelectDropdown
                     value={curThinking}
                     onChange={(v) =>
@@ -552,14 +829,75 @@ export function AgentModelsSection({
                       value: opt.value,
                       label: isZh ? opt.zh : opt.en,
                     }))}
+                    ariaLabel={isZh ? `${role.zh} 思考等级` : `${role.en} thinking level`}
                     buttonClassName="text-[12px]"
                   />
                 </div>
 
+                {/* Per-role 4-level CoT injection mode */}
+                <div className="sm:col-span-3">
+                  <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                    {isZh ? "注入 CoT" : "Inject CoT"}
+                  </div>
+                  <SelectDropdown
+                    value={curCot}
+                    onChange={(v) =>
+                      updateRole(role.id, {
+                        cotInjection: (v || undefined) as CotInjectionMode | undefined,
+                      })
+                    }
+                    options={cotOptions}
+                    ariaLabel={isZh ? `${role.zh} 注入 CoT` : `${role.en} Inject CoT`}
+                    title={isZh ? "选择此角色的 CoT 注入档位" : "Select CoT injection mode for this role"}
+                    buttonClassName="text-[12px]"
+                  />
+                </div>
               </div>
 
-              <div className="mt-1.5 text-[10.5px] text-fg-faint">
-                {isZh ? role.fallbackHintZh : role.fallbackHintEn}
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-fg-faint">
+                <span>{isZh ? role.fallbackHintZh : role.fallbackHintEn}</span>
+                {prefillEntry ? (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span
+                      title={prefillEntry.reason ?? prefillEntry.status}
+                      className={cn(
+                        "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium",
+                        prefillEntry.status === "unsupported"
+                          ? "border-info/30 bg-info/10 text-info"
+                          : "border-success/30 bg-success/10 text-success",
+                      )}
+                    >
+                      {prefillEntry.status === "unsupported"
+                        ? isZh
+                          ? "预填充：不支持（走三段尾锚）"
+                          : "Prefill: Unsupported (3-Anchor)"
+                        : isZh
+                          ? "预填充：已支持"
+                          : "Prefill: Supported"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={clearingPrefillKey === prefillClearKey}
+                      onClick={() => void handleClearPrefillCache(prefillEntry)}
+                      title={
+                        isZh
+                          ? "清除该模型预填充缓存并在下次运行重新嗅探"
+                          : "Clear prefill cache and re-probe on next run"
+                      }
+                      className="inline-flex items-center gap-0.5 rounded-md border border-line-strong/70 bg-panel px-1.5 py-0.5 text-[10px] text-fg-subtle transition hover:bg-raised hover:text-fg disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        size={10}
+                        className={cn(clearingPrefillKey === prefillClearKey && "animate-spin")}
+                      />
+                      {isZh ? "重测" : "Re-probe"}
+                    </button>
+                  </div>
+                ) : effectiveCot === "prefill" ? (
+                  <span className="shrink-0 text-[10px] text-fg-muted">
+                    {isZh ? "预填充：首次运行自动嗅探" : "Prefill: Auto-probed on first run"}
+                  </span>
+                ) : null}
               </div>
             </div>
           );

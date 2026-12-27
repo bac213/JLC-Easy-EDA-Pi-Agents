@@ -5,29 +5,49 @@ import { mapControlError, ok, readJson } from "@/lib/api";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const DAEMON_URL = (process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620").replace(
-  /\/+$/,
-  "",
-);
+function getDaemonUrl(): string {
+  return (process.env.EDA_DAEMON_URL?.trim() || "http://127.0.0.1:49620").replace(/\/+$/, "");
+}
 
-type WebSearchPreferredProvider =
-  | "auto"
-  | "deepseek"
-  | "tavily"
-  | "searxng"
-  | "bing"
-  | "sogou"
-  | "duckduckgo"
-  | "baidu";
+const ALL_SEARCH_ENGINES = [
+  "gemini_grounding",
+  "serper",
+  "bocha",
+  "zhipu",
+  "tavily",
+  "deepseek",
+  "searxng",
+  "bing",
+  "duckduckgo",
+  "sogou",
+  "baidu",
+  "csdn",
+] as const;
+
+type SearchEngineId = (typeof ALL_SEARCH_ENGINES)[number];
+
+type WebSearchPreferredProvider = "auto" | SearchEngineId;
+
+type ZhipuSearchEngine = "search_std" | "search_pro";
 
 type OcrProviderId = "mistral" | "zhipu" | "openai_compat" | "vision_fallback";
 
 interface StoredToolsConfig {
   search: {
     provider: WebSearchPreferredProvider;
+    enabledEngines?: SearchEngineId[];
+    geminiApiKey?: string;
+    geminiBaseUrl?: string;
+    geminiModel?: string;
+    serperApiKey?: string;
+    bochaApiKey?: string;
+    zhipuApiKey?: string;
+    zhipuSearchEngine?: ZhipuSearchEngine;
     tavilyApiKey?: string;
     deepseekApiKey?: string;
     searxngUrl?: string;
+    jinaReaderEnabled?: boolean;
+    jinaApiKey?: string;
   };
   vision: {
     enabled: boolean;
@@ -46,29 +66,58 @@ interface StoredToolsConfig {
   };
 }
 
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_ZHIPU_SEARCH_ENGINE: ZhipuSearchEngine = "search_pro";
+
+const VALID_SEARCH_ENGINES = new Set<string>(ALL_SEARCH_ENGINES);
+
 const VALID_SEARCH_PROVIDERS = new Set<WebSearchPreferredProvider>([
   "auto",
-  "deepseek",
-  "tavily",
-  "searxng",
-  "bing",
-  "sogou",
-  "duckduckgo",
-  "baidu",
+  ...ALL_SEARCH_ENGINES,
 ]);
+
+const SEARCH_PROVIDER_SHORT_LABELS: Record<WebSearchPreferredProvider, string> = {
+  auto: "Auto",
+  gemini_grounding: "Gemini",
+  serper: "Serper",
+  bocha: "Bocha",
+  zhipu: "Zhipu",
+  tavily: "Tavily",
+  deepseek: "DeepSeek",
+  searxng: "SearXNG",
+  bing: "Bing",
+  sogou: "Sogou",
+  duckduckgo: "DDG",
+  baidu: "Baidu",
+  csdn: "CSDN",
+};
+
+function normalizeEnabledEngines(raw: unknown): SearchEngineId[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<SearchEngineId>();
+  const out: SearchEngineId[] = [];
+  for (const item of raw) {
+    const id = trimOpt(item)?.toLowerCase();
+    if (id && VALID_SEARCH_ENGINES.has(id) && !seen.has(id as SearchEngineId)) {
+      seen.add(id as SearchEngineId);
+      out.push(id as SearchEngineId);
+    }
+  }
+  return out;
+}
 
 function resolvePiHome(): string {
   const configured = process.env.PI_CODING_AGENT_DIR?.trim();
   if (configured) return configured;
-  return path.resolve(process.cwd(), "..", "..", "release", "agent", "pi-home");
+  return path.resolve(/* turbopackIgnore: true */ process.cwd(), "..", "..", "release", "agent", "pi-home");
 }
 
 function getConfigPath(): string {
-  return path.join(resolvePiHome(), "tools-config.json");
+  return path.join(/* turbopackIgnore: true */ resolvePiHome(), "tools-config.json");
 }
 
 function getPresetsPath(): string {
-  return path.join(resolvePiHome(), "tools-presets.json");
+  return path.join(/* turbopackIgnore: true */ resolvePiHome(), "tools-presets.json");
 }
 
 interface StoredToolsPreset {
@@ -89,10 +138,17 @@ function readPresetsFile(): StoredToolsPresetsFile {
     if (!fs.existsSync(p)) return { activePresetId: null, presets: [] };
     const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<StoredToolsPresetsFile>;
     const presets: StoredToolsPreset[] = Array.isArray(parsed.presets)
-      ? parsed.presets.filter(
-          (x): x is StoredToolsPreset =>
-            Boolean(x && typeof x.id === "string" && typeof x.name === "string" && x.name.trim() && x.config),
-        )
+      ? parsed.presets
+          .filter(
+            (x): x is StoredToolsPreset =>
+              Boolean(
+                x && typeof x.id === "string" && typeof x.name === "string" && x.name.trim() && x.config,
+              ),
+          )
+          .map((x) => ({
+            ...x,
+            config: normalizeStoredConfig(x.config as unknown as Record<string, unknown>),
+          }))
       : [];
     const activePresetId =
       typeof parsed.activePresetId === "string" &&
@@ -139,7 +195,17 @@ function writeStoredConfig(cfg: StoredToolsConfig): void {
 
 function summarizeToolsPreset(cfg: StoredToolsConfig): string {
   const parts: string[] = [];
-  parts.push(`Search:${cfg.search.provider}`);
+  if (Array.isArray(cfg.search.enabledEngines) && cfg.search.enabledEngines.length > 0) {
+    const top = cfg.search.enabledEngines
+      .slice(0, 2)
+      .map((id) => SEARCH_PROVIDER_SHORT_LABELS[id] ?? id)
+      .join("→");
+    const more = cfg.search.enabledEngines.length > 2 ? `+${cfg.search.enabledEngines.length - 2}` : "";
+    parts.push(`Search:${top}${more}`);
+  } else {
+    const searchLabel = SEARCH_PROVIDER_SHORT_LABELS[cfg.search.provider] ?? cfg.search.provider;
+    parts.push(`Search:${searchLabel}`);
+  }
   if (cfg.ocr.enabled) parts.push(`OCR:${cfg.ocr.modelId || cfg.ocr.provider}`);
   if (cfg.vision.enabled) parts.push(`Vision:${cfg.vision.modelId}`);
   return parts.join(" · ");
@@ -157,26 +223,45 @@ function maskKey(k?: string): string {
   return `${k.slice(0, 4)}••••${k.slice(-4)}`;
 }
 
-function readStoredConfig(): StoredToolsConfig {
-  const cfgPath = getConfigPath();
-  let raw: Record<string, unknown> = {};
-  try {
-    if (fs.existsSync(cfgPath)) {
-      raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
-    }
-  } catch {
-    raw = {};
-  }
+function normalizeZhipuSearchEngine(v: unknown): ZhipuSearchEngine {
+  return trimOpt(v) === "search_std" ? "search_std" : DEFAULT_ZHIPU_SEARCH_ENGINE;
+}
+
+function normalizeStoredConfig(raw: Record<string, unknown>): StoredToolsConfig {
   const sRec = (raw.search && typeof raw.search === "object" ? raw.search : {}) as Record<string, unknown>;
   const vRec = (raw.vision && typeof raw.vision === "object" ? raw.vision : {}) as Record<string, unknown>;
   const oRec = (raw.ocr && typeof raw.ocr === "object" ? raw.ocr : {}) as Record<string, unknown>;
   const sp = trimOpt(sRec.provider)?.toLowerCase() as WebSearchPreferredProvider | undefined;
+  const enabledEngines = normalizeEnabledEngines(sRec.enabledEngines);
+  const geminiApiKey = trimOpt(sRec.geminiApiKey);
+  const geminiBaseUrl = trimOpt(sRec.geminiBaseUrl);
+  const geminiModel = trimOpt(sRec.geminiModel) ?? DEFAULT_GEMINI_MODEL;
+  const serperApiKey = trimOpt(sRec.serperApiKey);
+  const bochaApiKey = trimOpt(sRec.bochaApiKey);
+  const zhipuApiKey = trimOpt(sRec.zhipuApiKey);
+  const zhipuSearchEngine = normalizeZhipuSearchEngine(sRec.zhipuSearchEngine);
+  const tavilyApiKey = trimOpt(sRec.tavilyApiKey);
+  const deepseekApiKey = trimOpt(sRec.deepseekApiKey);
+  const searxngUrl = trimOpt(sRec.searxngUrl);
+  const jinaReaderEnabled =
+    typeof sRec.jinaReaderEnabled === "boolean" ? sRec.jinaReaderEnabled : true;
+  const jinaApiKey = trimOpt(sRec.jinaApiKey);
   return {
     search: {
       provider: sp && VALID_SEARCH_PROVIDERS.has(sp) ? sp : "auto",
-      ...(trimOpt(sRec.tavilyApiKey) ? { tavilyApiKey: trimOpt(sRec.tavilyApiKey) } : {}),
-      ...(trimOpt(sRec.deepseekApiKey) ? { deepseekApiKey: trimOpt(sRec.deepseekApiKey) } : {}),
-      ...(trimOpt(sRec.searxngUrl) ? { searxngUrl: trimOpt(sRec.searxngUrl) } : {}),
+      ...(enabledEngines !== undefined ? { enabledEngines } : {}),
+      ...(geminiApiKey ? { geminiApiKey } : {}),
+      ...(geminiBaseUrl ? { geminiBaseUrl } : {}),
+      geminiModel,
+      ...(serperApiKey ? { serperApiKey } : {}),
+      ...(bochaApiKey ? { bochaApiKey } : {}),
+      ...(zhipuApiKey ? { zhipuApiKey } : {}),
+      zhipuSearchEngine,
+      ...(tavilyApiKey ? { tavilyApiKey } : {}),
+      ...(deepseekApiKey ? { deepseekApiKey } : {}),
+      ...(searxngUrl ? { searxngUrl } : {}),
+      jinaReaderEnabled,
+      ...(jinaApiKey ? { jinaApiKey } : {}),
     },
     vision: {
       enabled: Boolean(vRec.enabled),
@@ -202,12 +287,16 @@ function readStoredConfig(): StoredToolsConfig {
   };
 }
 
+function readStoredConfig(): StoredToolsConfig {
+  return normalizeStoredConfig(readRawConfigFile());
+}
+
 function hasInheritedKey(provider: string, envVars: string[]): boolean {
   for (const ev of envVars) {
     if (process.env[ev]?.trim()) return true;
   }
   try {
-    const authPath = path.join(resolvePiHome(), "auth.json");
+    const authPath = path.join(/* turbopackIgnore: true */ resolvePiHome(), "auth.json");
     if (fs.existsSync(authPath)) {
       const auth = JSON.parse(fs.readFileSync(authPath, "utf8")) as Record<string, unknown>;
       const entry = auth[provider];
@@ -227,7 +316,7 @@ function hasInheritedKey(provider: string, envVars: string[]): boolean {
     // ignore
   }
   try {
-    const modelsPath = path.join(resolvePiHome(), "models.json");
+    const modelsPath = path.join(/* turbopackIgnore: true */ resolvePiHome(), "models.json");
     if (fs.existsSync(modelsPath)) {
       const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as {
         providers?: Record<string, { apiKey?: string }>;
@@ -240,16 +329,109 @@ function hasInheritedKey(provider: string, envVars: string[]): boolean {
   return false;
 }
 
+function readInheritedBaseUrl(providers: string[]): string | undefined {
+  try {
+    const modelsPath = path.join(/* turbopackIgnore: true */ resolvePiHome(), "models.json");
+    if (fs.existsSync(modelsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as {
+        providers?: Record<string, { baseUrl?: string }>;
+      };
+      if (parsed.providers && typeof parsed.providers === "object") {
+        for (const p of providers) {
+          const u = trimOpt(parsed.providers[p]?.baseUrl);
+          if (u) return u.replace(/\/+$/, "");
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function deriveDefaultEnabledEngines(
+  cfg: StoredToolsConfig,
+  inherited: {
+    geminiKey: boolean;
+    serperEnv: boolean;
+    bochaEnv: boolean;
+    zhipuKey: boolean;
+    tavilyEnv: boolean;
+    searxngEnv: boolean;
+  },
+): SearchEngineId[] {
+  const out: SearchEngineId[] = [];
+  const add = (id: SearchEngineId) => {
+    if (!out.includes(id)) out.push(id);
+  };
+  if (cfg.search.provider !== "auto" && VALID_SEARCH_ENGINES.has(cfg.search.provider)) {
+    add(cfg.search.provider as SearchEngineId);
+  }
+  if (cfg.search.geminiApiKey || inherited.geminiKey) add("gemini_grounding");
+  if (cfg.search.bochaApiKey || inherited.bochaEnv) add("bocha");
+  if (cfg.search.zhipuApiKey || inherited.zhipuKey) add("zhipu");
+  if (cfg.search.serperApiKey || inherited.serperEnv) add("serper");
+  if (cfg.search.tavilyApiKey || inherited.tavilyEnv) add("tavily");
+  if (cfg.search.deepseekApiKey) add("deepseek");
+  if (cfg.search.searxngUrl || inherited.searxngEnv) add("searxng");
+  // Always enable reliable free fallback engines by default
+  add("bing");
+  add("duckduckgo");
+  add("sogou");
+  add("baidu");
+  return out;
+}
+
 function toClientView(cfg: StoredToolsConfig, presetsStore = readPresetsFile()) {
+  const inheritedGeminiBaseUrl = readInheritedBaseUrl(["google", "gemini"]);
+  const inherited = {
+    geminiKey:
+      hasInheritedKey("google", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]) ||
+      hasInheritedKey("gemini", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+    ...(inheritedGeminiBaseUrl ? { geminiBaseUrl: inheritedGeminiBaseUrl } : {}),
+    serperEnv: Boolean(process.env.SERPER_API_KEY?.trim()),
+    bochaEnv: Boolean(process.env.BOCHA_API_KEY?.trim()),
+    zhipuKey:
+      hasInheritedKey("zhipu", ["ZHIPU_API_KEY", "ZAI_API_KEY"]) ||
+      hasInheritedKey("zai", ["ZAI_API_KEY", "ZHIPU_API_KEY"]) ||
+      hasInheritedKey("zai-coding-cn", ["ZAI_CODING_CN_API_KEY"]),
+    tavilyEnv: Boolean(process.env.TAVILY_API_KEY?.trim()),
+    searxngEnv: Boolean(process.env.SEARXNG_URL?.trim()),
+    deepseekKey: hasInheritedKey("deepseek", ["DEEPSEEK_API_KEY"]),
+    jinaEnv: Boolean(process.env.JINA_API_KEY?.trim()),
+    mistralKey: hasInheritedKey("mistral", ["MISTRAL_API_KEY"]),
+    visionProviderKey: hasInheritedKey(cfg.vision.provider, [
+      `${cfg.vision.provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`,
+    ]),
+  };
+  const effectiveEnabledEngines = Array.isArray(cfg.search.enabledEngines)
+    ? cfg.search.enabledEngines
+    : deriveDefaultEnabledEngines(cfg, inherited);
   return {
     config: {
       search: {
         provider: cfg.search.provider,
-        searxngUrl: cfg.search.searxngUrl ?? "",
+        enabledEngines: effectiveEnabledEngines,
+        hasCustomEnabledEngines: Array.isArray(cfg.search.enabledEngines),
+        geminiBaseUrl: cfg.search.geminiBaseUrl ?? "",
+        geminiModel: cfg.search.geminiModel || DEFAULT_GEMINI_MODEL,
+        hasGeminiApiKey: Boolean(cfg.search.geminiApiKey),
+        geminiApiKeyPreview: maskKey(cfg.search.geminiApiKey),
+        hasSerperApiKey: Boolean(cfg.search.serperApiKey),
+        serperApiKeyPreview: maskKey(cfg.search.serperApiKey),
+        hasBochaApiKey: Boolean(cfg.search.bochaApiKey),
+        bochaApiKeyPreview: maskKey(cfg.search.bochaApiKey),
+        hasZhipuApiKey: Boolean(cfg.search.zhipuApiKey),
+        zhipuApiKeyPreview: maskKey(cfg.search.zhipuApiKey),
+        zhipuSearchEngine: normalizeZhipuSearchEngine(cfg.search.zhipuSearchEngine),
         hasTavilyApiKey: Boolean(cfg.search.tavilyApiKey),
         tavilyApiKeyPreview: maskKey(cfg.search.tavilyApiKey),
         hasDeepseekApiKey: Boolean(cfg.search.deepseekApiKey),
         deepseekApiKeyPreview: maskKey(cfg.search.deepseekApiKey),
+        searxngUrl: cfg.search.searxngUrl ?? "",
+        jinaReaderEnabled: cfg.search.jinaReaderEnabled !== false,
+        hasJinaApiKey: Boolean(cfg.search.jinaApiKey),
+        jinaApiKeyPreview: maskKey(cfg.search.jinaApiKey),
       },
       vision: {
         enabled: cfg.vision.enabled,
@@ -269,18 +451,7 @@ function toClientView(cfg: StoredToolsConfig, presetsStore = readPresetsFile()) 
         autoFallbackScanned: cfg.ocr.autoFallbackScanned,
       },
     },
-    inherited: {
-      tavilyEnv: Boolean(process.env.TAVILY_API_KEY?.trim()),
-      searxngEnv: Boolean(process.env.SEARXNG_URL?.trim()),
-      deepseekKey: hasInheritedKey("deepseek", ["DEEPSEEK_API_KEY"]),
-      mistralKey: hasInheritedKey("mistral", ["MISTRAL_API_KEY"]),
-      zhipuKey:
-        hasInheritedKey("zai", ["ZAI_API_KEY", "ZHIPU_API_KEY"]) ||
-        hasInheritedKey("zai-coding-cn", ["ZAI_CODING_CN_API_KEY"]),
-      visionProviderKey: hasInheritedKey(cfg.vision.provider, [
-        `${cfg.vision.provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`,
-      ]),
-    },
+    inherited,
     presets: presetsStore.presets.map((p) => ({
       id: p.id,
       name: p.name,
@@ -305,11 +476,27 @@ interface UpdateToolsPayload {
   activePresetId?: string | null;
   search?: {
     provider?: string;
+    enabledEngines?: string[];
+    clearEnabledEngines?: boolean;
+    geminiApiKey?: string;
+    clearGeminiApiKey?: boolean;
+    geminiBaseUrl?: string;
+    geminiModel?: string;
+    serperApiKey?: string;
+    clearSerperApiKey?: boolean;
+    bochaApiKey?: string;
+    clearBochaApiKey?: boolean;
+    zhipuApiKey?: string;
+    clearZhipuApiKey?: boolean;
+    zhipuSearchEngine?: string;
     tavilyApiKey?: string;
     clearTavilyApiKey?: boolean;
     deepseekApiKey?: string;
     clearDeepseekApiKey?: boolean;
     searxngUrl?: string;
+    jinaReaderEnabled?: boolean;
+    jinaApiKey?: string;
+    clearJinaApiKey?: boolean;
   };
   vision?: {
     enabled?: boolean;
@@ -331,19 +518,52 @@ interface UpdateToolsPayload {
 }
 
 function mergeToolsConfig(prev: StoredToolsConfig, body: UpdateToolsPayload): StoredToolsConfig {
-  const nextSearchProv = trimOpt(body.search?.provider)?.toLowerCase() as
+  const sBody = body.search;
+  const nextSearchProv = trimOpt(sBody?.provider)?.toLowerCase() as
     | WebSearchPreferredProvider
     | undefined;
-  const nextTavily = body.search?.clearTavilyApiKey
+  const nextEnabledEngines = sBody?.clearEnabledEngines
     ? undefined
-    : trimOpt(body.search?.tavilyApiKey) ?? prev.search.tavilyApiKey;
-  const nextDeepseek = body.search?.clearDeepseekApiKey
+    : sBody && "enabledEngines" in sBody
+      ? normalizeEnabledEngines(sBody.enabledEngines) ?? []
+      : prev.search.enabledEngines;
+  const nextGeminiKey = sBody?.clearGeminiApiKey
     ? undefined
-    : trimOpt(body.search?.deepseekApiKey) ?? prev.search.deepseekApiKey;
+    : trimOpt(sBody?.geminiApiKey) ?? prev.search.geminiApiKey;
+  const nextGeminiBaseUrl =
+    sBody && "geminiBaseUrl" in sBody ? trimOpt(sBody.geminiBaseUrl) : prev.search.geminiBaseUrl;
+  const nextGeminiModel =
+    sBody && "geminiModel" in sBody
+      ? trimOpt(sBody.geminiModel) ?? DEFAULT_GEMINI_MODEL
+      : prev.search.geminiModel ?? DEFAULT_GEMINI_MODEL;
+  const nextSerperKey = sBody?.clearSerperApiKey
+    ? undefined
+    : trimOpt(sBody?.serperApiKey) ?? prev.search.serperApiKey;
+  const nextBochaKey = sBody?.clearBochaApiKey
+    ? undefined
+    : trimOpt(sBody?.bochaApiKey) ?? prev.search.bochaApiKey;
+  const nextZhipuKey = sBody?.clearZhipuApiKey
+    ? undefined
+    : trimOpt(sBody?.zhipuApiKey) ?? prev.search.zhipuApiKey;
+  const nextZhipuEngine: ZhipuSearchEngine =
+    sBody?.zhipuSearchEngine === "search_std" || sBody?.zhipuSearchEngine === "search_pro"
+      ? sBody.zhipuSearchEngine
+      : normalizeZhipuSearchEngine(prev.search.zhipuSearchEngine);
+  const nextTavily = sBody?.clearTavilyApiKey
+    ? undefined
+    : trimOpt(sBody?.tavilyApiKey) ?? prev.search.tavilyApiKey;
+  const nextDeepseek = sBody?.clearDeepseekApiKey
+    ? undefined
+    : trimOpt(sBody?.deepseekApiKey) ?? prev.search.deepseekApiKey;
   const nextSearxng =
-    body.search && "searxngUrl" in body.search
-      ? trimOpt(body.search.searxngUrl)
-      : prev.search.searxngUrl;
+    sBody && "searxngUrl" in sBody ? trimOpt(sBody.searxngUrl) : prev.search.searxngUrl;
+  const nextJinaReaderEnabled =
+    typeof sBody?.jinaReaderEnabled === "boolean"
+      ? sBody.jinaReaderEnabled
+      : prev.search.jinaReaderEnabled !== false;
+  const nextJinaKey = sBody?.clearJinaApiKey
+    ? undefined
+    : trimOpt(sBody?.jinaApiKey) ?? prev.search.jinaApiKey;
 
   const nextVisionKey = body.vision?.clearApiKey
     ? undefined
@@ -365,9 +585,19 @@ function mergeToolsConfig(prev: StoredToolsConfig, body: UpdateToolsPayload): St
         nextSearchProv && VALID_SEARCH_PROVIDERS.has(nextSearchProv)
           ? nextSearchProv
           : prev.search.provider,
+      ...(nextEnabledEngines !== undefined ? { enabledEngines: nextEnabledEngines } : {}),
+      ...(nextGeminiKey ? { geminiApiKey: nextGeminiKey } : {}),
+      ...(nextGeminiBaseUrl ? { geminiBaseUrl: nextGeminiBaseUrl } : {}),
+      geminiModel: nextGeminiModel,
+      ...(nextSerperKey ? { serperApiKey: nextSerperKey } : {}),
+      ...(nextBochaKey ? { bochaApiKey: nextBochaKey } : {}),
+      ...(nextZhipuKey ? { zhipuApiKey: nextZhipuKey } : {}),
+      zhipuSearchEngine: nextZhipuEngine,
       ...(nextTavily ? { tavilyApiKey: nextTavily } : {}),
       ...(nextDeepseek ? { deepseekApiKey: nextDeepseek } : {}),
       ...(nextSearxng ? { searxngUrl: nextSearxng } : {}),
+      jinaReaderEnabled: nextJinaReaderEnabled,
+      ...(nextJinaKey ? { jinaApiKey: nextJinaKey } : {}),
     },
     vision: {
       enabled: typeof body.vision?.enabled === "boolean" ? body.vision.enabled : prev.vision.enabled,
@@ -434,6 +664,37 @@ const BUILTIN_BASE_URLS: Record<string, string> = {
   nvidia: "https://integrate.api.nvidia.com/v1",
 };
 
+function normalizeGeminiBaseUrl(raw?: string): string {
+  const cleaned = trimOpt(raw);
+  if (!cleaned) return "https://generativelanguage.googleapis.com";
+  return cleaned
+    .replace(/\/+$/, "")
+    .replace(/\/v1beta\/openai$/i, "")
+    .replace(/\/v1\/openai$/i, "")
+    .replace(/\/v1beta$/i, "")
+    .replace(/\/v1$/i, "")
+    .replace(/\/openai$/i, "")
+    .replace(/\/+$/, "");
+}
+
+function parseGeminiVersionScore(id: string): [number, number, number] {
+  const m = /gemini-(\d+)(?:\.(\d+))?/i.exec(id);
+  const major = m ? Number(m[1]) : 0;
+  const minor = m && m[2] ? Number(m[2]) : 0;
+  const low = id.toLowerCase();
+  const tier = low.includes("flash") && !low.includes("lite") ? 3 : low.includes("pro") ? 2 : 1;
+  return [major, minor, tier];
+}
+
+function compareGeminiModelIds(a: string, b: string): number {
+  const sa = parseGeminiVersionScore(a);
+  const sb = parseGeminiVersionScore(b);
+  if (sb[0] !== sa[0]) return sb[0] - sa[0];
+  if (sb[1] !== sa[1]) return sb[1] - sa[1];
+  if (sb[2] !== sa[2]) return sb[2] - sa[2];
+  return a.localeCompare(b);
+}
+
 function resolveProviderKey(provider: string, explicitKey?: string, storedKey?: string): string | null {
   const direct = trimOpt(explicitKey) ?? trimOpt(storedKey);
   if (direct) return direct;
@@ -447,7 +708,7 @@ function resolveProviderKey(provider: string, explicitKey?: string, storedKey?: 
     if (process.env[ev]?.trim()) return process.env[ev]!.trim();
   }
   try {
-    const authPath = path.join(resolvePiHome(), "auth.json");
+    const authPath = path.join(/* turbopackIgnore: true */ resolvePiHome(), "auth.json");
     if (fs.existsSync(authPath)) {
       const auth = JSON.parse(fs.readFileSync(authPath, "utf8")) as Record<string, unknown>;
       const entry = auth[provider] ?? auth[p];
@@ -462,7 +723,7 @@ function resolveProviderKey(provider: string, explicitKey?: string, storedKey?: 
     // ignore
   }
   try {
-    const modelsPath = path.join(resolvePiHome(), "models.json");
+    const modelsPath = path.join(/* turbopackIgnore: true */ resolvePiHome(), "models.json");
     if (fs.existsSync(modelsPath)) {
       const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as {
         providers?: Record<string, { apiKey?: string; baseUrl?: string }>;
@@ -486,7 +747,7 @@ function resolveProviderBase(provider: string, explicitUrl?: string, storedUrl?:
   if (direct) return direct.replace(/\/+$/, "");
   const p = provider.trim().toLowerCase();
   try {
-    const modelsPath = path.join(resolvePiHome(), "models.json");
+    const modelsPath = path.join(/* turbopackIgnore: true */ resolvePiHome(), "models.json");
     if (fs.existsSync(modelsPath)) {
       const parsed = JSON.parse(fs.readFileSync(modelsPath, "utf8")) as {
         providers?: Record<string, { baseUrl?: string }>;
@@ -512,7 +773,9 @@ export async function POST(req: Request) {
         | "apply_preset"
         | "delete_preset";
       query?: string;
-      target?: "ocr" | "vision";
+      engines?: string[];
+      mode?: string;
+      target?: "ocr" | "vision" | "gemini_grounding";
       provider?: string;
       baseUrl?: string;
       apiKey?: string;
@@ -578,8 +841,127 @@ export async function POST(req: Request) {
 
     if (action === "fetch_models") {
       const started = Date.now();
-      const target = body.target === "ocr" ? "ocr" : "vision";
       const stored = readStoredConfig();
+
+      if (body.target === "gemini_grounding") {
+        const apiKey =
+          trimOpt(body.apiKey) ??
+          trimOpt(stored.search.geminiApiKey) ??
+          resolveProviderKey("google") ??
+          resolveProviderKey("gemini") ??
+          trimOpt(process.env.GEMINI_API_KEY) ??
+          trimOpt(process.env.GOOGLE_API_KEY) ??
+          null;
+        if (!apiKey) {
+          return ok({
+            ok: false,
+            error: "未找到 Gemini API Key，请先在输入框或「模型」页配置",
+          });
+        }
+        const rawBase =
+          trimOpt(body.baseUrl) ??
+          trimOpt(stored.search.geminiBaseUrl) ??
+          readInheritedBaseUrl(["google", "gemini"]) ??
+          "https://generativelanguage.googleapis.com";
+        const nativeBase = normalizeGeminiBaseUrl(rawBase);
+
+        const list: Array<{ id: string; displayName?: string }> = [];
+        const seen = new Set<string>();
+        const pushModel = (id: string, displayName?: string) => {
+          const cleanId = id.replace(/^models\//i, "").trim();
+          if (!cleanId || seen.has(cleanId)) return;
+          const low = cleanId.toLowerCase();
+          if (/(embedding|imagen|veo|aqa|tts|audio-only|bisheng)/i.test(low)) return;
+          seen.add(cleanId);
+          list.push({ id: cleanId, ...(displayName?.trim() ? { displayName: displayName.trim() } : {}) });
+        };
+
+        let lastErr = "";
+        try {
+          const nativeRes = await fetch(`${nativeBase}/v1beta/models?pageSize=100`, {
+            method: "GET",
+            headers: { "x-goog-api-key": apiKey },
+            signal: AbortSignal.timeout(12000),
+          });
+          if (nativeRes.ok) {
+            const raw = (await nativeRes.json()) as {
+              models?: Array<{
+                name?: string;
+                displayName?: string;
+                supportedGenerationMethods?: string[];
+              }>;
+              data?: Array<{ id?: string }>;
+            };
+            if (Array.isArray(raw.models)) {
+              for (const m of raw.models) {
+                const methods = Array.isArray(m.supportedGenerationMethods)
+                  ? m.supportedGenerationMethods
+                  : [];
+                if (methods.length > 0 && !methods.includes("generateContent")) continue;
+                const name = trimOpt(m.name);
+                if (!name || !/gemini/i.test(name)) continue;
+                pushModel(name, m.displayName);
+              }
+            } else if (Array.isArray(raw.data)) {
+              for (const item of raw.data) {
+                const id = trimOpt(item?.id);
+                if (id && /gemini/i.test(id)) pushModel(id);
+              }
+            }
+          } else {
+            const txt = await nativeRes.text().catch(() => "");
+            lastErr = `HTTP ${nativeRes.status}: ${txt.slice(0, 160)}`;
+          }
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+
+        // Fallback for custom OpenAI-compatible relays if native /v1beta/models returned nothing
+        const isOfficialHost = /^https:\/\/generativelanguage\.googleapis\.com$/i.test(nativeBase);
+        if (list.length === 0 && !isOfficialHost) {
+          try {
+            const fallbackUrl = `${rawBase.replace(/\/+$/, "")}/models`;
+            const fbRes = await fetch(fallbackUrl, {
+              method: "GET",
+              headers: { Authorization: `Bearer ${apiKey}` },
+              signal: AbortSignal.timeout(12000),
+            });
+            if (fbRes.ok) {
+              const raw = (await fbRes.json()) as { data?: Array<{ id?: string }> };
+              for (const item of raw.data ?? []) {
+                const id = trimOpt(item?.id);
+                if (id && /gemini/i.test(id)) pushModel(id);
+              }
+            } else if (!lastErr) {
+              const txt = await fbRes.text().catch(() => "");
+              lastErr = `HTTP ${fbRes.status}: ${txt.slice(0, 160)}`;
+            }
+          } catch (err) {
+            if (!lastErr) lastErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+
+        if (list.length === 0) {
+          return ok({
+            ok: false,
+            elapsedMs: Date.now() - started,
+            error: lastErr
+              ? `获取 Gemini 模型列表失败 (${lastErr})`
+              : "未获取到支持 generateContent 的 Gemini 模型",
+          });
+        }
+
+        list.sort((a, b) => compareGeminiModelIds(a.id, b.id));
+        return ok({
+          ok: true,
+          elapsedMs: Date.now() - started,
+          provider: "google",
+          total: list.length,
+          models: list,
+        });
+      }
+
+      const target = body.target === "ocr" ? "ocr" : "vision";
       const provider =
         trimOpt(body.provider) ??
         (target === "ocr"
@@ -672,34 +1054,89 @@ export async function POST(req: Request) {
 
     if (action === "test_search") {
       const started = Date.now();
-      const res = await fetch(`${DAEMON_URL}/api/search/web`, {
+      const engines = Array.isArray(body.engines)
+        ? body.engines.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+        : [];
+      const res = await fetch(`${getDaemonUrl()}/api/web/search`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          query: body.query?.trim() || "TP4056 datasheet 500mA",
+          query: body.query?.trim() || "TPS61023 datasheet pdf",
           limit: 3,
+          bypass_cooldown: true,
+          ...(engines.length > 0 ? { engines } : {}),
+          ...(body.mode ? { mode: body.mode } : {}),
         }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(35000),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         provider_used?: string;
+        synthesized_summary?: unknown;
+        tried?: unknown;
         results?: unknown[];
         error?: string;
       };
+      const normalizedTried = Array.isArray(data.tried)
+        ? data.tried
+            .map((entry) => {
+              if (typeof entry === "string" && entry.trim()) {
+                return { provider: entry.trim() };
+              }
+              if (entry && typeof entry === "object") {
+                const rec = entry as Record<string, unknown>;
+                const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
+                if (!provider) return null;
+                return {
+                  provider,
+                  ...(typeof rec.status === "string" ? { status: rec.status } : {}),
+                  ...(typeof rec.count === "number" ? { count: rec.count } : {}),
+                  ...(typeof rec.reason === "string" && rec.reason.trim()
+                    ? { reason: rec.reason.trim() }
+                    : {}),
+                };
+              }
+              return null;
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null)
+        : undefined;
+      const detailedFailure =
+        !data.ok && normalizedTried && normalizedTried.length > 0
+          ? normalizedTried
+              .filter((t) => t.status === "error" && t.reason)
+              .map((t) => `${t.provider}: ${t.reason}`)
+              .join("；")
+          : "";
       return ok({
         ok: Boolean(res.ok && data.ok),
         elapsedMs: Date.now() - started,
         providerUsed: data.provider_used,
         count: Array.isArray(data.results) ? data.results.length : 0,
-        error: data.error,
+        synthesizedSummary:
+          typeof data.synthesized_summary === "string" ? data.synthesized_summary : undefined,
+        tried: normalizedTried,
+        sampleResults: Array.isArray(data.results)
+          ? data.results.slice(0, 3).map((r) => {
+              const rec = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
+              return {
+                title: String(rec.title ?? ""),
+                url: String(rec.url ?? ""),
+                snippet: String(rec.snippet ?? ""),
+                source: String(rec.source ?? ""),
+              };
+            })
+          : [],
+        error:
+          detailedFailure ||
+          data.error ||
+          (!res.ok ? `HTTP ${res.status}` : undefined),
       });
     }
 
     if (action === "test_ocr" || action === "test_vision") {
       const started = Date.now();
       const endpoint = action === "test_ocr" ? "/api/parts/ocr/test" : "/api/vision/test";
-      const res = await fetch(`${DAEMON_URL}${endpoint}`, {
+      const res = await fetch(`${getDaemonUrl()}${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),

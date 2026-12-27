@@ -33,6 +33,8 @@ export function SelectDropdown({
   buttonClassName,
   placement = "auto",
   disabled = false,
+  ariaLabel,
+  title,
 }: {
   value: string;
   options: readonly SelectOption[];
@@ -43,6 +45,8 @@ export function SelectDropdown({
   buttonClassName?: string;
   placement?: "auto" | "up" | "down";
   disabled?: boolean;
+  ariaLabel?: string;
+  title?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [rect, setRect] = useState<PopoverRect | null>(null);
@@ -180,6 +184,8 @@ export function SelectDropdown({
         ref={triggerRef}
         type="button"
         disabled={disabled}
+        aria-label={ariaLabel}
+        title={title}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}

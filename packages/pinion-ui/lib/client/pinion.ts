@@ -5,6 +5,11 @@
  * available for callers that prefer `{ ok, error }`.
  */
 
+import type {
+  AuditDomainFilter,
+  AuditTimeRange,
+  ProjectAuditResponse,
+} from "@/lib/audit/types";
 import type { AgentReport, Approval, Choice, PlacementEdit, Session as PcbSession } from "@/lib/eda/pcb-layout";
 import type { PcbCopperPreview } from "@/lib/eda/pcb-workbench";
 import { request, requestRaw, type ApiResult, type HttpClientOptions } from "./http";
@@ -116,6 +121,26 @@ export class PinionClient {
 
   health = {
     get: (): Promise<HealthSnapshot> => this.call<HealthSnapshot>("/api/health"),
+  };
+
+  settings = {
+    projectAudit: (params?: {
+      project?: string;
+      range?: AuditTimeRange;
+      domain?: AuditDomainFilter;
+      refresh?: boolean;
+    }): Promise<ProjectAuditResponse> => {
+      const q = new URLSearchParams();
+      if (params?.project) q.set("project", params.project);
+      if (params?.range && params.range !== "all") q.set("range", params.range);
+      if (params?.domain && params.domain !== "all") q.set("domain", params.domain);
+      if (params?.refresh) q.set("refresh", "1");
+      const qs = q.toString();
+      return this.call<ProjectAuditResponse>(
+        qs ? `/api/settings/project-audit?${qs}` : "/api/settings/project-audit",
+        { cache: "no-store" },
+      );
+    },
   };
 
   sessions = {
