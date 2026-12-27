@@ -1,6 +1,6 @@
 {
   "name": "pinion",
-  "version": "0.3.2-beta.2",
+  "version": "0.3.2-rc.1",
   "private": true,
   "description": "EDA Pi agent web console (adapted from Pinion for JLC EDA-Pi Agents)",
   "license": "MIT",
