@@ -1,5 +1,429 @@
 {
   "schema": "eda-pi.neural-models.v1",
-  "note": "Paths are relative to this manifest. Pre-bundled ONNX weights and pcb-gnn templates are temporarily omitted in v0.3.1-beta.2 while new base models are prepared for v0.3.2-beta.1. Neural models only emit priors/candidates/rankings; deterministic legalizers and Rust ROUTE3D keep the final veto.",
-  "models": []
+  "suite_version": "4.0.0",
+  "edition": "apache2-permissive",
+  "license_spdx": "Apache-2.0",
+  "training_lineage": "from_scratch_clean_room",
+  "permissive_only": true,
+  "note": "Paths are relative to this manifest. All weights are pure-permissive Apache-2.0 clean-room From-Scratch models from OXME v4.0.0-apache2 (0 copyleft upstream boards; attribution in THIRD_PARTY_NOTICES.md). `pcb-gnn/` (Sense v3 + 1,680 pure-permissive PGIX templates) is served by the Rust zero-dep ONNX engine. Neural models only emit priors/candidates/rankings; deterministic legalizers and Rust ROUTE3D keep the final veto.",
+  "models": [
+    {
+      "id": "draft",
+      "roster_name": "Draft",
+      "family": "sch_layout_gps_v3",
+      "contract": "oxme.draft.v2",
+      "version": "v4.0.0-apache2 (draft_v35)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "draft_v35_scratch_normuon",
+      "path": "sch/sch_layout_gps_v3.onnx",
+      "bytes": 7423777,
+      "sha256": "45aedb1d13eaf6ef2c8d155b044c4852dcc98456ac056730d09d1f7fb048eceb",
+      "source": "releases/apache2_permissive/models/draft/draft.onnx",
+      "inputs": {
+        "node_feats": [
+          "N",
+          52
+        ],
+        "adj": [
+          8,
+          "N",
+          "N"
+        ],
+        "pin_side_feats": [
+          "N",
+          12
+        ]
+      },
+      "outputs": {
+        "block_pair_logits": [
+          "N",
+          "N"
+        ],
+        "flow_coords": [
+          "N",
+          2
+        ],
+        "pin_axis_logits": [
+          "N",
+          8
+        ],
+        "net_policy_logits": [
+          "N",
+          3
+        ],
+        "slot_prior": [
+          "N",
+          8
+        ]
+      }
+    },
+    {
+      "id": "draft_judge",
+      "roster_name": "Draft-Judge",
+      "family": "sch_critic_v3",
+      "contract": "oxme.draft_judge.v1",
+      "version": "v4.0.0-apache2 (draft_judge_v4)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "draft_judge_v4_scratch_warm",
+      "path": "sch/sch_critic_gnn_v3.onnx",
+      "bytes": 4301218,
+      "sha256": "9789700cd6522e5aa103eda563660078f57c4229caed82883be51039eb55f3db",
+      "source": "releases/apache2_permissive/models/draft/draft_judge.onnx",
+      "inputs": {
+        "geom_node_feats": [
+          "N",
+          36
+        ],
+        "geom_adj": [
+          5,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "readability_score": [
+          1
+        ],
+        "node_defect_logits": [
+          "N",
+          6
+        ]
+      }
+    },
+    {
+      "id": "micro_fast",
+      "roster_name": "Micro",
+      "family": "subcircuit_flow_v3",
+      "contract": "oxme.micro.v1",
+      "version": "v4.0.0-apache2-top2 (guard)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "micro_v42_perm_guard_scratch",
+      "tier": "fast",
+      "path": "micro/flow_v40_3cad_scratch.onnx",
+      "bytes": 8848345,
+      "sha256": "a118dc6c184771bb08d758b72c0d70de6d5068c5ed2174bf981e2a95244bf25d",
+      "source": "releases/apache2_permissive/models/micro/micro.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          72
+        ],
+        "fixed_pose": [
+          "N",
+          5
+        ],
+        "mov_xy_t": [
+          "K",
+          "N",
+          2
+        ],
+        "mov_z_oh": [
+          "K",
+          "N",
+          9
+        ],
+        "ts_embed": [
+          1,
+          32
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "vel_xy": [
+          "K",
+          "N",
+          2
+        ],
+        "pose_logits": [
+          "K",
+          "N",
+          8
+        ]
+      }
+    },
+    {
+      "id": "micro_turbo",
+      "roster_name": "Micro",
+      "family": "subcircuit_flow_v3",
+      "contract": "oxme.micro.v1",
+      "version": "v4.0.0-apache2-top4 (guard)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "micro_v42_perm_guard_scratch",
+      "tier": "turbo",
+      "path": "micro/flow_v40_3cad_scratch.onnx",
+      "bytes": 8848345,
+      "sha256": "a118dc6c184771bb08d758b72c0d70de6d5068c5ed2174bf981e2a95244bf25d",
+      "source": "releases/apache2_permissive/models/micro/micro.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          72
+        ],
+        "fixed_pose": [
+          "N",
+          5
+        ],
+        "mov_xy_t": [
+          "K",
+          "N",
+          2
+        ],
+        "mov_z_oh": [
+          "K",
+          "N",
+          9
+        ],
+        "ts_embed": [
+          1,
+          32
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "vel_xy": [
+          "K",
+          "N",
+          2
+        ],
+        "pose_logits": [
+          "K",
+          "N",
+          8
+        ]
+      }
+    },
+    {
+      "id": "micro_judge_balanced",
+      "roster_name": "Micro-Judge",
+      "family": "pcb_critic_v3_verihgn",
+      "contract": "oxme.micro_judge.v1",
+      "version": "v4.0.0-apache2 (verihgn-bal)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "mj_v4_perm_bal_scratch",
+      "path": "micro/critic_v31_verihgn_bal.onnx",
+      "bytes": 5373144,
+      "sha256": "da3b36368dfbfcb2d7f24116d20d21f77269fc9f0376d9044e6819048f26be5b",
+      "source": "releases/apache2_permissive/models/micro/micro_judge_balanced.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          66
+        ],
+        "pose": [
+          "N",
+          5
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "layout_score": [
+          1
+        ],
+        "node_defect_logits": [
+          "N",
+          8
+        ],
+        "phys_aux": [
+          2
+        ],
+        "pref_score": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "micro_judge_copper",
+      "roster_name": "Micro-Judge",
+      "family": "pcb_critic_v3_verihgn",
+      "contract": "oxme.micro_judge.v1",
+      "version": "v4.0.0-apache2 (verihgn-cu)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "mj_v4_perm_cu_scratch",
+      "path": "micro/critic_v31_verihgn_cu.onnx",
+      "bytes": 5373141,
+      "sha256": "77bafd249aa52aabcb933040be54cce9614e6207f6707ed325f37b6e1d636322",
+      "source": "releases/apache2_permissive/models/micro/micro_judge_copper.onnx",
+      "inputs": {
+        "cond_feats": [
+          "N",
+          66
+        ],
+        "pose": [
+          "N",
+          5
+        ],
+        "adj": [
+          6,
+          "N",
+          "N"
+        ]
+      },
+      "outputs": {
+        "layout_score": [
+          1
+        ],
+        "node_defect_logits": [
+          "N",
+          8
+        ],
+        "phys_aux": [
+          2
+        ],
+        "pref_score": [
+          1
+        ]
+      }
+    },
+    {
+      "id": "macro",
+      "roster_name": "Macro",
+      "family": "boardflow_hg",
+      "contract": "oxme.macro.v1",
+      "version": "v4.0.0-apache2 (macro_v25)",
+      "edition": "apache2-permissive",
+      "license_spdx": "Apache-2.0",
+      "training_lineage": "from_scratch_clean_room",
+      "research_ref": "macro_v25_perm_scratch",
+      "path": "macro/boardflow_hg_v21_sch_compact.onnx",
+      "bytes": 6853209,
+      "sha256": "5cf6a8320dc308b5a5f2f573dc93004b96499a34c42e39532e927bd27083ba54",
+      "source": "releases/apache2_permissive/models/macro/macro.onnx",
+      "inputs": {
+        "Xv": [
+          "V",
+          32
+        ],
+        "Xu": [
+          "U",
+          16
+        ],
+        "Xp": [
+          "P",
+          16
+        ],
+        "b": [
+          "B",
+          72
+        ],
+        "pad_comp": [
+          "P"
+        ],
+        "pad_role": [
+          "P",
+          3
+        ],
+        "pad_to_nc": [
+          "P"
+        ],
+        "nc_comp": [
+          "M_nc"
+        ],
+        "nc_net": [
+          "M_nc"
+        ],
+        "nc_to_nm": [
+          "M_nc"
+        ],
+        "nm_net": [
+          "M_nm"
+        ],
+        "nc_same_mod_cnt": [
+          "M_nc"
+        ],
+        "net_type": [
+          "U"
+        ],
+        "net_deg_pad": [
+          "U"
+        ],
+        "net_deg_comp": [
+          "U"
+        ],
+        "net_deg_mod": [
+          "U"
+        ],
+        "group": [
+          "V"
+        ],
+        "mod_board_id": [
+          "K"
+        ],
+        "node_board_id": [
+          "V"
+        ],
+        "lock_mask": [
+          "V"
+        ],
+        "q_lock": [
+          "V",
+          2
+        ],
+        "pose_lock": [
+          "V"
+        ],
+        "Xs": [
+          "V",
+          12
+        ],
+        "sch_valid": [
+          "V",
+          1
+        ],
+        "sch_q": [
+          "V",
+          1
+        ],
+        "sch_edge_index": [
+          2,
+          "E"
+        ],
+        "sch_edge_attr": [
+          "E",
+          6
+        ],
+        "has_sch": [
+          "B",
+          1
+        ]
+      },
+      "outputs": {
+        "q_pred": [
+          "V",
+          2
+        ],
+        "pose_logits": [
+          "V",
+          8
+        ],
+        "halo_log_pred": [
+          "V",
+          4
+        ]
+      }
+    }
+  ]
 }

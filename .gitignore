@@ -48,8 +48,3 @@ Thumbs.db
 ml-hub/
 __pycache__/
 *.pyc
-
-# Neural weights & GNN templates (temporarily excluded until v0.3.2-beta.1)
-packages/agent-assets/models/**/*.onnx
-packages/agent-assets/models/pcb-gnn/templates.jsonl
-packages/agent-assets/models/pcb-gnn/template_index.bin
