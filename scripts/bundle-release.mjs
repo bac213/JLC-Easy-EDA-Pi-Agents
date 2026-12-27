@@ -209,6 +209,10 @@ if (await exists(neuralManifestSrc)) {
     throw new Error(`[bundle-release] Invalid or empty neural model manifest: ${neuralManifestSrc}`);
   }
   await fs.copyFile(neuralManifestSrc, path.join(modelsRoot, 'manifest.json'));
+  const neuralNoticesSrc = path.join(modelsSrcRoot, 'THIRD_PARTY_NOTICES.md');
+  if (await exists(neuralNoticesSrc)) {
+    await fs.copyFile(neuralNoticesSrc, path.join(modelsRoot, 'THIRD_PARTY_NOTICES.md'));
+  }
   for (const entry of manifest.models) {
     if (!entry || typeof entry.path !== 'string' || !entry.path.trim()) {
       throw new Error(`[bundle-release] Manifest model entry missing path: ${JSON.stringify(entry)}`);

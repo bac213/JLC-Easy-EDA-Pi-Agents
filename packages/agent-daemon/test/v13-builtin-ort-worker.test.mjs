@@ -29,7 +29,7 @@ function buildInputs(id) {
   switch (id) {
     case 'draft':
       return [
-        { name: 'node_feats', dtype: 'float32', shape: [3, 44], data: new Float32Array(3 * 44).fill(0.1) },
+        { name: 'node_feats', dtype: 'float32', shape: [3, 52], data: new Float32Array(3 * 52).fill(0.1) },
         { name: 'adj', dtype: 'float32', shape: [8, 3, 3], data: new Float32Array(8 * 3 * 3).fill(0.05) },
         { name: 'pin_side_feats', dtype: 'float32', shape: [3, 12], data: new Float32Array(3 * 12).fill(0.2) },
       ];

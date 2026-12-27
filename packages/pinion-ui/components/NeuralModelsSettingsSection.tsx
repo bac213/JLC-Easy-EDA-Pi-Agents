@@ -181,8 +181,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "S3 · SCH",
     descZh: "S3 原理图分块与流序先验",
     descEn: "S3 schematic block grouping & flow prior",
-    defaultVersion: "v3.3-3cad-scratch",
-    defaultBytes: 7_398_843,
+    defaultVersion: "v4.0.0-apache2 (draft_v35)",
+    defaultBytes: 7_423_777,
   },
   {
     id: "draft_judge",
@@ -192,8 +192,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "S4 · SCH",
     descZh: "S4 原理图美学评分",
     descEn: "S4 schematic aesthetics critic",
-    defaultVersion: "v3.3-3cad-scratch",
-    defaultBytes: 4_300_846,
+    defaultVersion: "v4.0.0-apache2 (draft_judge_v4)",
+    defaultBytes: 4_301_218,
   },
   {
     id: "macro",
@@ -203,8 +203,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "P1 · PCB",
     descZh: "P1 整板低 HPWL 宏规划",
     descEn: "P1 full-board low-HPWL macro floorplan",
-    defaultVersion: "v2.5-3cad-scratch",
-    defaultBytes: 6_852_854,
+    defaultVersion: "v4.0.0-apache2 (macro_v25)",
+    defaultBytes: 6_853_209,
   },
   {
     id: "micro_fast",
@@ -214,8 +214,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "P2 · Fast",
     descZh: "P2 局部流匹配（K=12 · NMS Top-2）",
     descEn: "P2 local flow-matching placement (K=12 · NMS Top-2)",
-    defaultVersion: "v4.0-3cad-scratch-top2",
-    defaultBytes: 8_847_987,
+    defaultVersion: "v4.0.0-apache2-top2 (guard)",
+    defaultBytes: 8_848_345,
   },
   {
     id: "micro_turbo",
@@ -225,8 +225,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "P2 · Turbo",
     descZh: "P2 局部精摆（K=12 · NMS Top-4）",
     descEn: "P2 local precision placement (K=12 · NMS Top-4)",
-    defaultVersion: "v4.0-3cad-scratch-top4",
-    defaultBytes: 8_847_987,
+    defaultVersion: "v4.0.0-apache2-top4 (guard)",
+    defaultBytes: 8_848_345,
   },
   {
     id: "micro_judge_balanced",
@@ -236,8 +236,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "P2 · Rank",
     descZh: "P2 VeriHGN 候选排序",
     descEn: "P2 VeriHGN balanced candidate ranking",
-    defaultVersion: "v3.1-verihgn-bal-scratch",
-    defaultBytes: 5_364_422,
+    defaultVersion: "v4.0.0-apache2 (verihgn-bal)",
+    defaultBytes: 5_373_144,
   },
   {
     id: "micro_judge_copper",
@@ -247,8 +247,8 @@ const MODEL_ROSTER: readonly RosterModelMeta[] = [
     stageTag: "P2 · Copper",
     descZh: "P2 VeriHGN 高密走线排序",
     descEn: "P2 VeriHGN high-density copper routing ranking",
-    defaultVersion: "v3.1-verihgn-cu-scratch",
-    defaultBytes: 5_364_422,
+    defaultVersion: "v4.0.0-apache2 (verihgn-cu)",
+    defaultBytes: 5_373_141,
   },
 ];
 

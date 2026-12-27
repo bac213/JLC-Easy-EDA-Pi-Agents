@@ -94,7 +94,7 @@ test('NeuralModelRegistry degrades gracefully with zero thrown exceptions when d
   const disabledReg = new NeuralModelRegistry({ disabled: true });
   assert.equal(await disabledReg.isModelAvailable('draft'), false);
   const resDis = await disabledReg.inferModel('draft', [
-    { name: 'node_feats', shape: [2, 44], data: new Float32Array(88) },
+    { name: 'node_feats', shape: [2, 52], data: new Float32Array(104) },
     { name: 'adj', shape: [8, 2, 2], data: new Float32Array(32) },
     { name: 'pin_side_feats', shape: [2, 12], data: new Float32Array(24) },
   ]);

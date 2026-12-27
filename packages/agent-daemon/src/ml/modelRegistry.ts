@@ -4,13 +4,13 @@
  * Wraps the persistent ORT binary-frame worker (`OrtWorkerManager` + `scripts/ort_worker.py`) behind a
  * lazy singleton and the packaged `packages/agent-assets/models/manifest.json`:
  *
- *   draft                 -> Draft        (SchLayoutGPS v3.3 3-CAD Scratch)
- *   draft_judge           -> Draft-Judge  (SchCriticGNN v3.3 3-CAD Scratch)
- *   macro                 -> Macro        (BoardFlow-HG v2.5 3-CAD Scratch)
- *   micro_fast            -> Micro v4.0 3-CAD Scratch (fast tier, K=12, NMS Top-2)
- *   micro_turbo           -> Micro v4.0 3-CAD Scratch (turbo tier, K=12, NMS Top-4)
- *   micro_judge_balanced  -> Micro-Judge v3.1 VeriHGN Balanced
- *   micro_judge_copper    -> Micro-Judge v3.1 VeriHGN Copper (extreme copper mode)
+ *   draft                 -> Draft        (SchLayoutGPS v3.5 52-dim, Apache-2.0 clean-room)
+ *   draft_judge           -> Draft-Judge  (SchCriticGNN v4, Apache-2.0 clean-room)
+ *   macro                 -> Macro        (BoardFlow-HG v2.5, Apache-2.0 clean-room)
+ *   micro_fast            -> Micro v4.2   (Apache-2.0 clean-room, fast tier, K=12, NMS Top-2)
+ *   micro_turbo           -> Micro v4.2   (Apache-2.0 clean-room, turbo tier, K=12, NMS Top-4)
+ *   micro_judge_balanced  -> Micro-Judge v4 VeriHGN Balanced (Apache-2.0 clean-room)
+ *   micro_judge_copper    -> Micro-Judge v4 VeriHGN Copper (Apache-2.0 clean-room)
  *
  * Contract (graceful degradation, never throws): every public call resolves; callers receive
  * `{ ok: false, code, error }` when Python / onnxruntime / the model file is missing, disabled, times out
@@ -68,6 +68,11 @@ export interface NeuralModelManifestEntry {
   roster_name: string;
   family: OrtModelFamily;
   version: string;
+  contract?: string;
+  edition?: string;
+  license_spdx?: string;
+  training_lineage?: string;
+  research_ref?: string;
   tier?: 'fast' | 'turbo';
   path: string;
   bytes: number;
@@ -79,6 +84,11 @@ export interface NeuralModelManifestEntry {
 
 export interface NeuralModelManifest {
   schema: string;
+  suite_version?: string;
+  edition?: string;
+  license_spdx?: string;
+  training_lineage?: string;
+  permissive_only?: boolean;
   models: NeuralModelManifestEntry[];
 }
 
@@ -1147,12 +1157,14 @@ function buildSmokeInputsForModel(
         { name: 'has_sch', dtype: 'float32', shape: [1, 1], data: new Float32Array([0]) },
       ];
     }
-    case 'draft':
+    case 'draft': {
+      const dim = typeof entry?.inputs?.node_feats?.[1] === 'number' ? entry.inputs.node_feats[1] : 52;
       return [
-        { name: 'node_feats', dtype: 'float32', shape: [3, 44], data: new Float32Array(3 * 44) },
+        { name: 'node_feats', dtype: 'float32', shape: [3, dim], data: new Float32Array(3 * dim) },
         { name: 'adj', dtype: 'float32', shape: [8, 3, 3], data: new Float32Array(8 * 3 * 3) },
         { name: 'pin_side_feats', dtype: 'float32', shape: [3, 12], data: new Float32Array(3 * 12) },
       ];
+    }
     case 'draft_judge':
       return [
         { name: 'geom_node_feats', dtype: 'float32', shape: [3, 36], data: new Float32Array(3 * 36) },
