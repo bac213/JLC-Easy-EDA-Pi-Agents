@@ -212,12 +212,50 @@ const coerceNetsRecord = z.preprocess((val) => {
   return out;
 }, z.record(z.string(), z.array(z.string())));
 
+export const CustomDeviceCategorySchema = z.enum(['ic', 'module', 'connector', 'other']);
+export type CustomDeviceCategory = z.infer<typeof CustomDeviceCategorySchema>;
+
+export const LibraryStatusSchema = z.enum(['ready', 'needs_build', 'custom_built']);
+export type LibraryStatus = z.infer<typeof LibraryStatusSchema>;
+
+const coerceOptionalPositiveInt = z.preprocess((val) => {
+  if (val == null || val === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : undefined;
+}, z.number().int().positive().optional());
+
+export const CustomDeviceSpecSchema = z.object({
+  category: CustomDeviceCategorySchema.default('ic'),
+  mpn: coerceOptionalString,
+  package: coerceOptionalString,
+  datasheet_path: coerceOptionalString,
+  pinout_page: coerceOptionalPositiveInt,
+  land_pattern_page: coerceOptionalPositiveInt,
+  source_note: coerceOptionalString,
+  tier: z.preprocess((val) => {
+    if (val == null || val === '') return undefined;
+    const n = Number(val);
+    return n === 1 || n === 2 || n === 3 ? n : undefined;
+  }, z.union([z.literal(1), z.literal(2), z.literal(3)]).optional()),
+  reused_footprint_uuid: coerceOptionalString,
+  reused_footprint_lib: coerceOptionalString,
+  symbol_uuid: coerceOptionalString,
+  footprint_uuid: coerceOptionalString,
+  render_symbol_path: coerceOptionalString,
+  render_footprint_path: coerceOptionalString,
+  human_confirmed: coerceOptionalBool,
+});
+export type CustomDeviceSpec = z.infer<typeof CustomDeviceSpecSchema>;
+
 export const ComponentSpecSchema = z.object({
   ref: z.string().min(1),
   part: coerceOptionalString,
   value: coerceOptionalString,
   lcsc: coerceOptionalString,
   eda_device_uuid: coerceOptionalString,
+  library_uuid: coerceOptionalString,
+  library_status: LibraryStatusSchema.optional(),
+  custom_device_spec: CustomDeviceSpecSchema.optional(),
   pkg: coercePkgString,
   dnp: coerceOptionalBool,
   is_basic: coerceOptionalBool,
@@ -238,7 +276,7 @@ export const CircuitYamlSchema = z.object({
 });
 export type CircuitYaml = z.infer<typeof CircuitYamlSchema>;
 
-export const AgentRoleSchema = z.enum(['orchestrator', 'selection', 'script', 'audit']);
+export const AgentRoleSchema = z.enum(['orchestrator', 'selection', 'library', 'script', 'audit']);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
 
 export const AuditScopeSchema = z.enum(['page', 'project']);
