@@ -10,9 +10,10 @@
      - **任务体量与最小割拆页**：单任务/单页甜点区为 **1~3 颗核心 IC（2~4 个功能子块）、约 15~45 颗总器件**（刚好一张清爽 A3）；只要某功能域预估 **核心 IC ≥ 4 颗或总器件 > 45 颗，必须按最小割切口拆成 2 个顺承任务与 2 张图页**（如电源树拆「输入保护+充电路径」与「多路稳压 Rails」，音频链在 DAC 差分输出处拆「DAC 解码」与「模拟耳放」，外设多时拆「MCU 核心」与「人机交互接口」；严禁把 IC 与其退耦/晶振/电感拆页，也勿把 3~8 颗小电路单开碎页）；每个任务的 `in_scope` 按能量/信号从左到右流向列出 2~4 条清晰功能子块；
      - **网络命名与跨页互联契约**：顶层电源树与地网络命名严格遵守 `yaml-contracts` 规范（正电源用 `VDD_*`/`VCC_*`/`AVDD_*`/`DVDD_*`/`VBUS_*`/`VBAT_*`/`+5V`，负电源用 `VEE_*`/`VNEG_*`/`-5V`，地用 `GND`/`GND_*`/`AGND_*`/`PGND_*`，避免 `VA_5V`/`VAN_5V`/`V1V8`/`BAT_NEG` 等非标缩写）；**电源/地（`dir: power`）在立创 EDA 中靠标准电源/地符号（`flags`）天然全局跨页互通，派发脚本时严禁要求对 `VBAT_*`/`VDD_*`/`GND` 放置 `NetPort`**（`NetPort` 仅用于跨页/跨块普通信号线）。
 3. **全链路子会话编排与阶段门禁（派完即停，严禁循环轮询）**：
-   - **SCH 区（S2 → S3 → S4）**：
+   - **SCH 区（S2 → [S2.5 按需建库] → S3 → S4）**：
      - `selection`（S2）：同一时间最多推进 **1 个** 活跃选型子会话，防止跨模块电源/电平/引脚耦合；验收通过后用 `subsession(action="lock")` 锁定 `selection_locked`；
-     - `script`（S3）：同一时间最多推进 **1 个** 活跃脚本施工子会话（独占立创 EDA 单画布，彻底避免跨页切页竞态与画布锁排队超时）；但 `selection`（不碰画布）与 `script`（独占画布）保持两路流水线并行；
+     - `library`（S2.5 按需建库专员）：锁定 `selection_locked` 后检查该模块回调或 `circuit.yaml` 是否存在 `library_status: "needs_build"` 的缺库器件——**无缺件（~85%）直接跳过派 S3**；**有缺件时必须先派 `subsession(action="dispatch", role="library", task_id=...)`**，等其将缺失器件建入工程库、核验渲染图并原子回填 `eda_device_uuid` / `library_uuid` 回调后再派 `script`（`library` 与 `script` 共享单画布串行锁，但仍可与下一模块的 `selection` 并行）；
+     - `script`（S3）：同一时间最多推进 **1 个** 活跃脚本施工子会话（独占立创 EDA 单画布，彻底避免跨页切页竞态与画布锁排队超时）；但 `selection`（不碰画布）与 `library`/`script`（独占画布）保持两路流水线并行；
      - `audit`（S4 终审与交接二合一）：整页或全工程完工后统一派发，一次收口 `.eda-agent/audit-report.md` 并产出 PCB 交接档案 `.eda-agent/pcb-brief.yaml`（已完全取代原 PCB 交接角色，**严禁再单独派发 PCB 交接**；外部人工手绘图直转 PCB 也统一派 `audit`）。
    - **交棒 PCB 编排并优雅退场（同档接力，绝不越界管 PCB 细节）**：
      - S4 `audit` 验收通过并落盘 `.eda-agent/pcb-brief.yaml` 后，**严禁在 SCH 主会话里再派 `pcb_handoff`、重复派 `audit`、催用户画板框或亲自操心 PCB 阶段**——直接调用 **`subsession(action="handoff_to_pcb", brief=...)`**（在侧边栏 `PCB` 分组下自动拉起同档独立顶层「PCB 编排」主会话，带上项目关键摘要与设计约束）；

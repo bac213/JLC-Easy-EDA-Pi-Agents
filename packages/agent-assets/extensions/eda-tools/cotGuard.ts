@@ -135,6 +135,9 @@ export type CotDynamicScenario =
   | "selection:verify_failed"
   | "selection:parts_ready"
   | "selection:datasheet_ready"
+  | "library:gate_blocked"
+  | "library:footprint_search"
+  | "library:built_review"
   | "audit:hard_blockers"
   | "audit:zero_hard_blockers"
   | "audit:handoff_brief"
@@ -185,10 +188,11 @@ export interface RegisterCotGuardOptions {
 }
 
 const VALID_MODES = new Set<CotInjectionMode>(["off", "gated", "always", "prefill"]);
-const GATED_DEFAULT_ROLES = new Set<string>(["script", "pcb_layout", "pcb_review"]);
+const GATED_DEFAULT_ROLES = new Set<string>(["script", "library", "pcb_layout", "pcb_review"]);
 
 const ROLE_LABELS: Record<string, string> = {
   script: "SCH 脚本施工",
+  library: "器件封装建库",
   pcb_layout: "PCB 局部布局",
   pcb_review: "PCB 终审调优",
   selection: "物料选型",
@@ -206,6 +210,8 @@ const WRITE_OR_VERIFY_TOOLS = new Set<string>([
   "eda_sch_tidy",
   "eda_sch_audit",
   "eda_drc_check",
+  "eda_lib_build_device",
+  "eda_lib_complete_module",
   "eda_pcb_block_build",
   "eda_pcb_route",
   "eda_pcb_review",
@@ -696,6 +702,19 @@ export function detectLiveScenario(role: string, t: CotTelemetry): CotDynamicSce
       }
       return "default";
     }
+    case "library": {
+      if (tool === "eda_lib_build_device" && hasIssues) {
+        return "library:gate_blocked";
+      }
+      if (tool === "eda_lib_build_device" && !hasIssues) {
+        return "library:built_review";
+      }
+      if (tool === "eda_lib_search_footprint") {
+        return "library:footprint_search";
+      }
+      return "default";
+    }
+
     case "audit": {
       if (tool === "eda_pcb_handoff_scan" || tool === "eda_pcb_overview" || tool === "eda_pcb_save_brief") {
         return "audit:handoff_brief";
@@ -1046,6 +1065,60 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
         `</${COT_PLAN_TAG}>`,
         "",
         `清楚了，缺哪补哪直接推进。`,
+      ].join("\n");
+    }
+
+    case "library": {
+      const target = t.pendingParts ? `待建器件：${t.pendingParts}` : scene;
+      if (scenario === "library:gate_blocked") {
+        return [
+          `收到系统通报。建库刚被服务端硬校验拦住了（${issues || "见报错明细"}）——别在脑子里重算整套焊盘坐标，只修报错指出的那一项就行：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [门禁卡点]: ${target}；被哪道门禁拦住（真源页码 / Pin↔Pad 缺脚 / 0.127mm 焊盘间距与焊环）？（${issues || "查看回执"}）。`,
+          `├── [定点修正 & 停损检查]: 对照报错焊盘编号或缺失页码定向修参数重跑 eda_lib_build_device；若真查不到官方 PDF 或尺寸存疑就直接 ask_user 请用户提供，绝不盲编尺寸吧？`,
+          `└── [开始动手]: 下一条补真源 / 修正参数重跑 eda_lib_build_device 或 ask_user 调用。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `只修报错项，立刻复跑。`,
+        ].join("\n");
+      }
+      if (scenario === "library:built_review") {
+        return [
+          `收到系统通报。工程库器件已建出并带回了符号+封装双渲染图（${target}），快核一遍就能收口：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [双图自检]: 核对 symbol.png（引脚名/号无叠字、电源上地朝下）和 footprint.png（Pin-1 标记、焊盘阵列、散热焊盘/丝印外框无偏心）。`,
+          `├── [分级过关]: Tier 1/2 核对无误直接进入下一颗或 eda_lib_complete_module 回填；Tier 3 异形封装或淘宝模块把参数表+渲染图路径发 ask_user 请用户 5 秒确认吧？`,
+          `└── [开始动手]: 下一条 ask_user / 建下一颗或 eda_lib_complete_module 回填调用。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `看清双图就干脆推进。`,
+        ].join("\n");
+      }
+      if (scenario === "library:footprint_search") {
+        return [
+          `收到系统通报。系统标准封装检索结果已回（${target}），先比 pad_count / estimated_pitch_mm / body_size_mm：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [降级快判]: 有完全吻合的标准封装就直接走 Tier 1 (mode="reuse")；没有精确匹配但属 17 类标准封装族就走 Tier 2 (mode="wizard"，全毫米)；仅异形/模块走 Tier 3 (mode="custom")。`,
+          `├── [单颗闭环]: 一次只建好 1 颗、立刻看渲染图验证，别在脑子里反复推演所有焊盘坐标吧？`,
+          `└── [开始动手]: 下一条 eda_lib_build_device 调用。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `选好档位直接建库。`,
+        ].join("\n");
+      }
+      return [
+        `收到系统通报。当前建库现场：${target}。建库最怕两件事：一是没看原厂 PDF 就猜引脚尺寸，二是在脑子里手算几十个焊盘坐标自旋。严格走「真源核实 → Tier 1 查系统封装复用 / Tier 2 毫米向导 / Tier 3 声明式焊盘 → 看双渲染图」短循环：`,
+        "",
+        `<${COT_PLAN_TAG}>`,
+        `├── [建库锚点]: ${target}；属于 A 类 IC/连接器（先拿 PDF Pinout/Land Pattern 页）还是 B 类淘宝模块（用 web_search(mode="module") 拿排针与外形）？`,
+        `├── [先复用后自建 & 停损检查]: 先查 eda_lib_search_footprint 看能否 Tier 1 复用；不能再走 Tier 2/3；全网缺 PDF 立即 ask_user 绝不硬编吧？`,
+        `└── [开始动手]: 下一条查手册 / 搜模块 / eda_lib_search_footprint 或 eda_lib_build_device 调用。`,
+        `</${COT_PLAN_TAG}>`,
+        "",
+        `按短循环一步步建完看图。`,
       ].join("\n");
     }
 

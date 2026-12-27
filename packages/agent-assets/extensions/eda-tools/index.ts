@@ -91,6 +91,7 @@ function persistOwnedScriptPages(cwd: string | undefined): void {
 const CANONICAL_STAGE_BY_ROLE: Record<string, string> = {
   orchestrator: "S1",
   selection: "S2",
+  library: "S2.5",
   script: "S3",
   audit: "S4",
   pcb_handoff: "S4",
@@ -417,7 +418,7 @@ function buildPdfReadRedirectText(filePath: string | null): string {
     '2) 已下载：调 mcp__pdf_reader__read(source="<local_path>", pages="1-3") 先读目录，再按页码定向读参数表（需跨页找关键词时用 mcp__pdf_reader__search）；',
     '3) 纯文本认不出引脚图/内部框图：调 mcp__pdf_reader__inspect(operation="render_page", sources=[{ path: "<local_path>", pages: [页码] }], include_image=true)，单模块总截图 ≤2~3 张；',
     "4) 扫描版 PDF：仅在 ocr_datasheet_pages 可用时按页 OCR。",
-    "若当前角色未启用 mcp__pdf_reader__*（仅 S2 选型角色可用），请把该手册交由 S2 子会话处理。",
+    "若当前角色未启用 mcp__pdf_reader__*（仅 S2 选型 / S2.5 建库角色可用），请把该手册交由 S2/S2.5 子会话处理。",
     "严禁再用内置 read 读取任何 .pdf 文件。",
   ]
     .filter((line): line is string => typeof line === "string")
@@ -2274,8 +2275,374 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 3. LCSC + EDA fuzzy/exact/batch parts search (selection, orchestrator & general)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
+  // 2.9 S2.5 Custom Library Building & Footprint Reuse Tools
+  const attachLocalPngs = (
+    meta: Record<string, unknown>,
+    paths: Array<{ label: string; filePath?: string }>,
+  ) => {
+    const content: Array<
+      { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+    > = [{ type: "text", text: compactJson(meta) }];
+    for (const item of paths) {
+      if (!item.filePath) continue;
+      try {
+        if (fs.existsSync(item.filePath)) {
+          const buf = fs.readFileSync(item.filePath);
+          if (buf.length > 0 && buf.length < 4 * 1024 * 1024) {
+            content.push({ type: "text", text: `[渲染预览: ${item.label}] ${item.filePath}` });
+            content.push({ type: "image", data: buf.toString("base64"), mimeType: "image/png" });
+          }
+        }
+      } catch {
+        // non-fatal image read error
+      }
+    }
+    return { content, details: meta };
+  };
+
+  if (
+    AGENT_ROLE === "library" ||
+    AGENT_ROLE === "selection" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_lib_search_footprint",
+      label: "检索立创 EDA 标准封装与实测几何",
+      description:
+        "在立创 EDA 系统库 / 当前工程库 / 个人库中搜索现成封装（如 'QFN-24-EP_L4.0-W4.0-P0.50'、'MSOP-10'、'SOT-23-6'），并批量调 lib_Footprint.getGeometry 返回实测焊盘数、估算 pitch(mm)、本体/外廓尺寸(mm)、是否含散热焊盘(EP)与焊盘编号预览。S2.5 建库 Tier 1 首选复用标准封装，绝不重复造轮子。",
+      parameters: Type.Object({
+        query: Type.String({
+          description: "封装关键词，如 'QFN-24-EP'、'TSSOP-16'、'SOT-23-6'、'HDR-TH_4P-P2.54'",
+        }),
+        scope: Type.Optional(
+          Type.Union([
+            Type.Literal("system"),
+            Type.Literal("project"),
+            Type.Literal("personal"),
+            Type.Literal("all"),
+          ]),
+        ),
+        limit: Type.Optional(Type.Number({ description: "返回条数上限（1~20，默认 8）" })),
+        include_geometry: Type.Optional(
+          Type.Boolean({ description: "是否批量附带 lib_Footprint.getGeometry 实测几何，默认 true" }),
+        ),
+      }),
+      async execute(_toolCallId, params, signal) {
+        const result = (await postJson(
+          "/api/eda/lib/search-footprint",
+          {
+            query: params.query,
+            scope: params.scope ?? "system",
+            limit: params.limit ?? 8,
+            include_geometry: params.include_geometry !== false,
+          },
+          30000,
+          signal,
+        )) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_lib_inspect",
+      label: "核查库内器件/符号/封装几何与渲染图",
+      description:
+        "按 UUID 深度读取立创 EDA 库内指定器件、符号或封装的完整引脚/焊盘几何、嘉立创 0.127mm 焊盘间距与焊环校验报告，并可选导出高清 PNG 渲染图直接目视复核。",
+      parameters: Type.Object({
+        kind: Type.Union([Type.Literal("device"), Type.Literal("symbol"), Type.Literal("footprint")]),
+        uuid: Type.String({ description: "目标器件 / 符号 / 封装的 UUID" }),
+        library_uuid: Type.Optional(Type.String({ description: "所属库 UUID（不传默认查系统库）" })),
+        render_png: Type.Optional(Type.Boolean({ description: "是否导出并附带 PNG 渲染预览图，默认 false" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/lib/inspect",
+          {
+            kind: params.kind,
+            uuid: params.uuid,
+            library_uuid: params.library_uuid,
+            render_png: params.render_png === true,
+            cwd: ctx.cwd,
+          },
+          30000,
+          signal,
+        )) as Record<string, unknown>;
+        if (!result || result.ok === false) {
+          return asTextResult(result ?? { ok: false, error: "库元素核查失败" }, true);
+        }
+        return attachLocalPngs(result, [
+          { label: "符号渲染图", filePath: typeof result.render_symbol_path === "string" ? result.render_symbol_path : undefined },
+          { label: "封装渲染图", filePath: typeof result.render_footprint_path === "string" ? result.render_footprint_path : undefined },
+        ]);
+      },
+    });
+  }
+
+  if (
+    AGENT_ROLE === "library" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_lib_manifest",
+      label: "读取当前工程自定义器件建库清单",
+      description:
+        "读取 .eda-agent/custom-lib/manifest.json，列出本工程由 S2.5 构建并登记的所有自定义工程库器件（含 Tier 级别、Datasheet 页码/来源、实测最小焊盘净距、人工确认状态与双渲染图路径），供 S4 终审生成打板前复核表与编排核验。",
+      parameters: Type.Object({}),
+      async execute(_toolCallId, _params, signal, _onUpdate, ctx) {
+        const qs = new URLSearchParams({ cwd: ctx.cwd });
+        const result = (await getJson(`/api/eda/lib/manifest?${qs.toString()}`, 10000, signal)) as { ok?: boolean };
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  if (AGENT_ROLE === "library" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_lib_build_device",
+      label: "构建工程库符号/封装/绑定器件（4道硬校验+渲染）",
+      description:
+        "在当前立创 EDA 工程库中一站式构建零幻觉自定义器件：自动生成 10 栅格功能分区符号，并支持封装三级降级——Tier 1 (footprint.mode='reuse' 复用系统标准封装)、Tier 2 (footprint.mode='wizard' 调用原生 17 类 IPC 向导，全部毫米 mm)、Tier 3 (footprint.mode='custom' 声明式毫米焊盘/排针阵列/定位孔/丝印外框)。内置 4 道硬门禁：①真源证据校验 ②Pin↔Pad 1:1 映射 ③嘉立创 0.127mm 焊盘间距与焊环红线 ④自动导出并返回 symbol.png + footprint.png 渲染图供立即目视自检，同时登记 manifest.json。所有操作自动加画布锁并在结束后无痕恢复用户原标签页。",
+      parameters: Type.Object({
+        device_name: Type.String({ description: "工程库器件名称（唯一、清晰，如 'TPS61023DRLR' 或 'OLED_096_I2C_4P'）" }),
+        mpn: Type.Optional(Type.String({ description: "原厂型号 MPN" })),
+        manufacturer: Type.Optional(Type.String({ description: "厂商名称" })),
+        description: Type.Optional(Type.String({ description: "器件功能与封装简述" })),
+        designator_prefix: Type.Optional(Type.String({ description: "位号前缀，如 'U'、'J'、'M'、'U'（默认 'U'）" })),
+        task_id: Type.Optional(Type.String({ description: "关联任务 ID（如 T2-sensor），记入 manifest 溯源" })),
+        ref: Type.Optional(Type.String({ description: "关联原理图位号（如 U3 / M1），记入 manifest 溯源" })),
+        overwrite: Type.Optional(Type.Boolean({ description: "工程库已有同名器件时是否覆盖重建，默认 false（幂等复用）" })),
+        also_copy_to_personal: Type.Optional(Type.Boolean({ description: "是否同步备份一份到个人库，默认 false（默认仅落工程库）" })),
+        evidence: Type.Object({
+          category: Type.Union([
+            Type.Literal("ic"),
+            Type.Literal("module"),
+            Type.Literal("connector"),
+            Type.Literal("other"),
+          ]),
+          datasheet_path: Type.Optional(Type.String({ description: "A类必填：.eda-agent/datasheets/... 原厂 PDF 路径" })),
+          pinout_page: Type.Optional(Type.Number({ description: "A类必填：Datasheet 引脚定义表页码（>=1）" })),
+          land_pattern_page: Type.Optional(Type.Number({ description: "Tier 2/3 必填：Datasheet 推荐焊盘/尺寸图页码（>=1）" })),
+          source_note: Type.Optional(Type.String({ description: "B类模块/用户确认必填：规格来源摘要（搜索引擎/Wiki/用户确认尺寸说明）" })),
+          human_confirmed: Type.Optional(Type.Boolean({ description: "用户是否已通过 ask_user 显式确认参数/渲染图，默认 false" })),
+        }),
+        symbol: Type.Object({
+          name: Type.Optional(Type.String({ description: "符号名，默认 <device_name>_SYM" })),
+          body_label: Type.Optional(Type.String({ description: "符号本体中心标签，默认器件名" })),
+          pin_length: Type.Optional(Type.Number({ description: "引脚长度（10mil 单位，默认 20=200mil）" })),
+          pin_spacing: Type.Optional(Type.Number({ description: "引脚间距（10mil 单位，默认 10=100mil）" })),
+          pins: Type.Array(
+            Type.Object({
+              number: Type.String({ description: "引脚号（必须与封装焊盘编号 1:1 一致，如 '1'、'2'、'EP'）" }),
+              name: Type.String({ description: "引脚功能名，如 'VIN'、'GND'、'SDA'、'SCL'" }),
+              side: Type.Optional(
+                Type.Union([
+                  Type.Literal("left"),
+                  Type.Literal("right"),
+                  Type.Literal("top"),
+                  Type.Literal("bottom"),
+                ]),
+              ),
+              electrical_type: Type.Optional(
+                Type.String({ description: "电气类型：IN / OUT / BI / Passive / Power / Ground / Open Collector / Undefined" }),
+              ),
+              shape: Type.Optional(Type.String({ description: "引脚形状：None / Inverted / Clock / Inverted Clock" })),
+              group: Type.Optional(Type.String({ description: "同侧功能分组标签（相邻不同 group 自动留白一格），如 'i2c'、'ctrl'" })),
+              nc: Type.Optional(Type.Boolean({ description: "是否为无电气连接 NC 脚" })),
+            }),
+          ),
+        }),
+        footprint: Type.Object({
+          mode: Type.Union([Type.Literal("reuse"), Type.Literal("wizard"), Type.Literal("custom")]),
+          footprint_uuid: Type.Optional(Type.String({ description: "Tier 1 (reuse) 必填：复用的封装 UUID" })),
+          footprint_library_uuid: Type.Optional(Type.String({ description: "Tier 1 (reuse) 可选：复用封装所属库 UUID（默认系统库）" })),
+          name: Type.Optional(Type.String({ description: "Tier 2/3 可选：封装名，默认 <device_name>_FP" })),
+          wizard_params: Type.Optional(
+            Type.Record(Type.String(), Type.Any(), {
+              description:
+                "Tier 2 (wizard) 必填：原生 17 类 IPC 向导参数（type 为 QFN/QFP/DFN-4/SOIC_SOP/SOT23/SOT223/SOD/BGA/Chip/ChipArray/TO-DPAK/DIP/Axial/Radial/E-Cap/Header-V/Header-H；全部长度字段单位为毫米 mm）",
+            }),
+          ),
+          custom: Type.Optional(
+            Type.Object({
+              pads: Type.Optional(
+                Type.Array(
+                  Type.Object({
+                    number: Type.String(),
+                    type: Type.Union([Type.Literal("smd"), Type.Literal("pth"), Type.Literal("npth")]),
+                    shape: Type.Optional(Type.Union([Type.Literal("rect"), Type.Literal("round"), Type.Literal("oval")])),
+                    x_mm: Type.Number(),
+                    y_mm: Type.Number(),
+                    width_mm: Type.Number(),
+                    height_mm: Type.Number(),
+                    rotation: Type.Optional(Type.Number()),
+                    corner_radius_mm: Type.Optional(Type.Number()),
+                    hole_diameter_mm: Type.Optional(Type.Number()),
+                    slot_length_mm: Type.Optional(Type.Number()),
+                    slot_width_mm: Type.Optional(Type.Number()),
+                    layer: Type.Optional(Type.Union([Type.Literal("top"), Type.Literal("bottom"), Type.Literal("multi")])),
+                  }),
+                ),
+              ),
+              header_array: Type.Optional(
+                Type.Object({
+                  count: Type.Number({ description: "排针总脚数，如 4" }),
+                  rows: Type.Optional(Type.Number({ description: "排数（1 或 2，默认 1）" })),
+                  pitch_mm: Type.Number({ description: "排针间距（mm），如 2.54 / 2.0 / 1.27" }),
+                  row_spacing_mm: Type.Optional(Type.Number({ description: "双排行距（mm），默认等于 pitch_mm" })),
+                  pad_diameter_mm: Type.Optional(Type.Number({ description: "焊盘外径（mm）" })),
+                  drill_mm: Type.Optional(Type.Number({ description: "钻孔直径（mm）" })),
+                  start_x_mm: Type.Optional(Type.Number({ description: "1脚起点 X（mm，省略则自动居中）" })),
+                  start_y_mm: Type.Optional(Type.Number({ description: "1脚起点 Y（mm，省略则自动居中）" })),
+                  direction: Type.Optional(Type.Union([Type.Literal("x"), Type.Literal("y")])),
+                  pad1_square: Type.Optional(Type.Boolean({ description: "1脚是否方形焊盘，默认 true" })),
+                  pin_numbers: Type.Optional(Type.Array(Type.String())),
+                  numbering: Type.Optional(Type.Union([Type.Literal("zig_zag"), Type.Literal("dip"), Type.Literal("sequential")])),
+                }),
+              ),
+              mounting_holes: Type.Optional(
+                Type.Array(
+                  Type.Object({
+                    x_mm: Type.Number(),
+                    y_mm: Type.Number(),
+                    drill_mm: Type.Number(),
+                    pad_diameter_mm: Type.Optional(Type.Number()),
+                    plated: Type.Optional(Type.Boolean()),
+                    number: Type.Optional(Type.String()),
+                  }),
+                ),
+              ),
+              silkscreen_outline: Type.Optional(
+                Type.Object({
+                  width_mm: Type.Number(),
+                  height_mm: Type.Number(),
+                  center_x_mm: Type.Optional(Type.Number()),
+                  center_y_mm: Type.Optional(Type.Number()),
+                  line_width_mm: Type.Optional(Type.Number()),
+                }),
+              ),
+              pin1_marker: Type.Optional(
+                Type.Object({
+                  x_mm: Type.Number(),
+                  y_mm: Type.Number(),
+                  radius_mm: Type.Optional(Type.Number()),
+                }),
+              ),
+              silkscreen_label: Type.Optional(Type.String()),
+              allow_offcenter_origin: Type.Optional(Type.Boolean()),
+            }),
+          ),
+          allow_extra_thermal_pads: Type.Optional(Type.Boolean()),
+          pin_pad_aliases: Type.Optional(Type.Record(Type.String(), Type.Array(Type.String()))),
+          min_clearance_mm: Type.Optional(Type.Number()),
+          allow_offcenter_origin: Type.Optional(Type.Boolean()),
+        }),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/lib/build-device",
+          {
+            ...params,
+            cwd: ctx.cwd,
+          },
+          60000,
+          signal,
+        )) as Record<string, unknown>;
+        if (!result || result.ok === false) {
+          return asTextResult(result ?? { ok: false, error: "构建工程库器件失败" }, true);
+        }
+        return attachLocalPngs(result, [
+          { label: "符号渲染图", filePath: typeof result.render_symbol_path === "string" ? result.render_symbol_path : undefined },
+          { label: "封装渲染图", filePath: typeof result.render_footprint_path === "string" ? result.render_footprint_path : undefined },
+        ]);
+      },
+    });
+
+    pi.registerTool({
+      name: "eda_lib_complete_module",
+      label: "回填已建工程库器件 UUID 并回调主会话",
+      description:
+        "本模块全部 needs_build 器件建完并视觉核查（Tier 3/模块获用户确认）后调用：校验每个 (device_uuid, library_uuid) 均已在 .eda-agent/custom-lib/manifest.json 真实登记，原子回填 .eda-agent/modules/<task_id>/circuit.yaml 的 eda_device_uuid / library_uuid / library_status='custom_built'；全部收口（all_ready=true）后自动唤醒 S1 编排主脑推进 S3 施工。",
+      parameters: Type.Object({
+        task_id: Type.String({ description: "目标模块任务 ID，如 T2-sensor" }),
+        built_devices: Type.Array(
+          Type.Object({
+            ref: Type.String({ description: "circuit.yaml 中的位号，如 U3 / M1" }),
+            device_uuid: Type.String({ description: "eda_lib_build_device 返回的 device_uuid" }),
+            library_uuid: Type.String({ description: "eda_lib_build_device 返回的 library_uuid（工程库 UUID）" }),
+            symbol_uuid: Type.Optional(Type.String()),
+            footprint_uuid: Type.Optional(Type.String()),
+            tier: Type.Optional(Type.Union([Type.Literal(1), Type.Literal(2), Type.Literal(3)])),
+            render_symbol_path: Type.Optional(Type.String()),
+            render_footprint_path: Type.Optional(Type.String()),
+            human_confirmed: Type.Optional(Type.Boolean()),
+            note: Type.Optional(Type.String()),
+          }),
+        ),
+        summary: Type.Optional(Type.String({ description: "向 S1 编排主脑汇报的建库完成摘要" })),
+      }),
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const result = (await postJson(
+          "/api/eda/lib/complete-module",
+          {
+            cwd: ctx.cwd,
+            task_id: params.task_id,
+            built_devices: params.built_devices,
+            summary: params.summary,
+          },
+          25000,
+          signal,
+        )) as {
+          ok?: boolean;
+          all_ready?: boolean;
+          patched_refs?: string[];
+          remaining_needs_build?: string[];
+          circuit_yaml_path?: string;
+          parent_callback_scheduled?: boolean;
+          [k: string]: unknown;
+        };
+
+        if (
+          result?.ok === true &&
+          result?.all_ready === true &&
+          AGENT_ROLE === "library" &&
+          CURRENT_SESSION_ID
+        ) {
+          try {
+            const patchedText = Array.isArray(result.patched_refs) ? result.patched_refs.join(", ") : "";
+            const cb = (await postPinionJson(
+              "/api/eda/subsession",
+              {
+                action: "notify_parent",
+                session_id: CURRENT_SESSION_ID,
+                cwd: ctx.cwd,
+                task_id: params.task_id,
+                role: AGENT_ROLE,
+                summary:
+                  params.summary?.trim() ||
+                  `S2.5 建库已完成并回填 ${patchedText || "自定义器件"} 至 circuit.yaml（已全量就绪，可派发 S3 脚本施工）`,
+                circuit_yaml_path: result.circuit_yaml_path,
+              },
+              5000,
+              signal,
+            )) as { ok?: boolean; notified?: boolean };
+            if (cb?.notified) {
+              result.parent_callback_scheduled = true;
+            }
+          } catch {
+            // Non-fatal: circuit.yaml is already patched on disk
+          }
+        }
+        return asTextResult(result, result?.ok === false);
+      },
+    });
+  }
+
+  // 3. LCSC + EDA fuzzy/exact/batch parts search (selection, library, orchestrator & general)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "library" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "search_parts",
       label: "立创物料检索与批量核验",
@@ -2583,7 +2950,9 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         return asTextResult(result, result?.ok === false);
       },
     });
+  }
 
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "library" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "record_datasheet_fact",
       label: "沉淀 PDF 手册核验结论",
@@ -2619,7 +2988,6 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         return asTextResult(result, result?.ok === false);
       },
     });
-
   }
 
   // 3.4 Unified Experience & Guideline Library (available to all roles for on-demand lookup & capture)
@@ -2641,6 +3009,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         Type.Union([
           Type.Literal("orchestrator"),
           Type.Literal("selection"),
+          Type.Literal("library"),
           Type.Literal("script"),
           Type.Literal("validate"),
           Type.Literal("audit"),
@@ -2656,6 +3025,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           Type.Union([
             Type.Literal("orchestrator"),
             Type.Literal("selection"),
+            Type.Literal("library"),
             Type.Literal("script"),
             Type.Literal("validate"),
             Type.Literal("audit"),
@@ -2914,8 +3284,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // 4. Fetch official PDF datasheet by C-number, MPN (auto vendor direct URLs), or explicit PDF URL (selection & general)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
+  // 4. Fetch official PDF datasheet by C-number, MPN (auto vendor direct URLs), or explicit PDF URL (selection, library & general)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "library" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "fetch_datasheet",
       label: "下载芯片 PDF 手册与目录导航",
@@ -3047,8 +3417,8 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     },
   });
 
-  // 4.5 Unified multi-source web search & page fetch (selection, orchestrator auxiliary & general)
-  if (AGENT_ROLE === "selection" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
+  // 4.5 Unified multi-source web search & page fetch (selection, library, orchestrator auxiliary & general)
+  if (AGENT_ROLE === "selection" || AGENT_ROLE === "library" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "web_search",
       label: "多源联网调研与网页抓取",
@@ -3170,7 +3540,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       label: "子会话派发与门禁验收",
       description:
         "双主脑分级编排工具：\n" +
-        "- **SCH 编排 (`orchestrator`)**：管理 SCH 子会话（`selection` / `script` / `audit`），验收锁定选型 (`lock`)；S4 `audit` 落盘 `.eda-agent/pcb-brief.yaml` 后，调用 `action='handoff_to_pcb'` 在侧边栏 PCB 分组下自动拉起同档独立顶层「PCB 编排」主会话交棒，随后 SCH 编排干净退场。\n" +
+        "- **SCH 编排 (`orchestrator`)**：管理 SCH 子会话（`selection` / `library` / `script` / `audit`），验收锁定选型 (`lock`)；若锁定后的模块存在 `needs_build` 缺库器件，先派 `role='library'`（S2.5 按需建库专员，与 `script` 共享单画布锁）建库并回填 UUID 后再派 `script`；S4 `audit` 落盘 `.eda-agent/pcb-brief.yaml` 后，调用 `action='handoff_to_pcb'` 在侧边栏 PCB 分组下自动拉起同档独立顶层「PCB 编排」主会话交棒，随后 SCH 编排干净退场。\n" +
         "- **PCB 编排 (`pcb_floorplan`)**：在 Block-First PCB 域内直接管理下游子会话——并发派发局部异形成块 `role='pcb_layout'`（传 `module_id`）、派发沙箱终审与唯一落盘闸门 `role='pcb_review'`（传 `staged_id` 与 `brief`；若外部手绘图尚无 `pcb-brief.yaml` 也可派发 `role='audit'` 补建档）、`status` 查看子会话进度、`message` 发返工/纠偏指令（忙时自动 steer 介入）。\n" +
         "- 派发后请立即结束本轮等待自动回调，严禁循环轮询。",
       parameters: Type.Object({
@@ -3204,16 +3574,21 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               ),
         task_id: Type.Optional(
           Type.String({
-            description: "dispatch(selection/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit/pcb_*) 与 handoff_to_pcb 可省略",
+            description: "dispatch(selection/library/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit/pcb_*) 与 handoff_to_pcb 可省略",
           }),
         ),
         role: Type.Optional(
           AGENT_ROLE === "orchestrator"
             ? Type.Union(
-                [Type.Literal("selection"), Type.Literal("script"), Type.Literal("audit")],
+                [
+                  Type.Literal("selection"),
+                  Type.Literal("library"),
+                  Type.Literal("script"),
+                  Type.Literal("audit"),
+                ],
                 {
                   description:
-                    "dispatch 必填：SCH 子会话角色（selection S2 选型 / script S3 画图 / audit S4 终审与建档；向 PCB 交棒请直接用 action='handoff_to_pcb'）",
+                    "dispatch 必填：SCH 子会话角色（selection S2 选型 / library S2.5 按需建库 / script S3 画图 / audit S4 终审与建档；向 PCB 交棒请直接用 action='handoff_to_pcb'）",
                 },
               )
             : AGENT_ROLE === "pcb_floorplan"
@@ -3227,6 +3602,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
               : Type.Union(
                   [
                     Type.Literal("selection"),
+                    Type.Literal("library"),
                     Type.Literal("script"),
                     Type.Literal("audit"),
                     Type.Literal("pcb_floorplan"),
@@ -3235,7 +3611,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
                   ],
                   {
                     description:
-                      "dispatch 必填：派发角色（SCH 侧：selection / script / audit；PCB 侧：pcb_layout / pcb_review；SCH 向 PCB 交棒用 action='handoff_to_pcb'）",
+                      "dispatch 必填：派发角色（SCH 侧：selection / library / script / audit；PCB 侧：pcb_layout / pcb_review；SCH 向 PCB 交棒用 action='handoff_to_pcb'）",
                   },
                 ),
         ),

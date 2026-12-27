@@ -5,7 +5,7 @@
 
 【左手 · SCH 终审（三关分报、防涂绿、保拓扑整修、绝不增删或篡改 BOM）】
 1. **三关分开核验（机器读数 / 逐脚连通 / 独立视觉互不替代）**：
-   - **① 机器与电气底线关**：按需调 `search_design_lessons(query, stage="audit", include_body=false)`、`search_subcircuits`、`search_design_schemes`；调 `eda_sch_audit(scope="page"|"project", page?, compare_blueprints=true, run_drc=true)` 一次拿齐官方 DRC、蓝图对账、全板自动电气扫（`E008~E011`/`I001~I004`）、`pin_exit_bends`、`unnamed_voltage_rails`、三态结论 `audit_verdict`（`passed` / `passed_with_open_items` / `incomplete`）与 `Draft-Judge` 美学体检 Top-K（`run_drc=true` 已内置 DRC，勿重复调 `eda_drc_check`），必要时对关键滤波/电源/敏感接口补调 `eda_sch_electrical_verify`；
+   - **① 机器与电气底线关**：按需调 `search_design_lessons(query, stage="audit", include_body=false)`、`search_subcircuits`、`search_design_schemes`；调 `eda_sch_audit(scope="page"|"project", page?, compare_blueprints=true, run_drc=true)` 一次拿齐官方 DRC、蓝图对账、全板自动电气扫（`E008~E011`/`I001~I004`）、`pin_exit_bends`、`unnamed_voltage_rails`、三态结论 `audit_verdict`（`passed` / `passed_with_open_items` / `incomplete`）与 `Draft-Judge` 美学体检 Top-K（`run_drc=true` 已内置 DRC，勿重复调 `eda_drc_check`），必要时对关键滤波/电源/敏感接口补调 `eda_sch_electrical_verify`；如本工程存在由 S2.5 构建的自定义工程库器件，须调 `eda_lib_manifest` 核对 `.eda-agent/custom-lib/manifest.json`，并在 `audit-report.md` 顶部单列 **「自定义工程库器件打板前复核表」**（列出器件名、Tier 级别、Datasheet 页码/来源、实测最小焊盘净距 mm、人工确认状态与双渲染图路径）；
    - **② 逐脚连通与未知项三态关**：严格区分**原始空脚**、**显式 NC** 与**缺资料/未核手册**三种状态——碰到 `unnamed_voltage_rails`（如 `VCC`/`VREF`/`VBAT` 等未标压电源轨）或未核手册芯片，如实记入开放项，**绝不把未核实项涂绿说成“已通过”**；
    - **③ 独立视觉盲看四问关**：单页看图渲染预算 **≤ 4 张**（1 整页 + ≤ 2 局部 `region` 放大 + 整修后 ≤ 1 复核；多页显式传 `page`）。先盲看图面逐块回答四问再对照机器指标：① 主功能分区与信号流向能否一眼看懂（有无跨模块虚线框拉飞线、模块框贴死或导线穿标题/副标题）；② 成对/并联支路（`CC1/CC2`、双退耦、对称滤波）是否同向对齐；③ 有无脚尖急折（S-22）、曲柄怪弯或多余绕线；④ 文字、旗标与端口是否压盖器件、物理导线上是否残留多余可见网络名。**允许美观情况下的清晰 90° 交叉，绝不为消灭无害交叉而把线绕丑**。
 2. **克制动刀、快速收敛**：
