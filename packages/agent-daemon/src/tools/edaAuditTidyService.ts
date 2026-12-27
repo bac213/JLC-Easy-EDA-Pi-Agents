@@ -3033,7 +3033,7 @@ export async function auditSchematic(bridge: EdaBridge, input: AuditSchematicInp
       if (pd.obstacles.length === 0) continue;
       try {
         const judgeInput = buildDraftJudgePageInput(pd, parsedNetlist);
-        const judge = await runDraftJudgeAdvisor(judgeInput, { topK: 5 });
+        const judge = await runDraftJudgeAdvisor(judgeInput, { topK: 5, minDefectProb: 0.12 });
         if (judge) {
           const alerts = translateDraftJudgeAlerts(judge, judgeInput, 0.58);
           if (pageReports[i]) pageReports[i].draft_judge = judge;

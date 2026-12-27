@@ -297,29 +297,169 @@ function sortPinsNaturally(pins: SymbolPinGeom[]): SymbolPinGeom[] {
 
 /**
  * Fallback parser for raw EasyEDA Pro `.esym` JSONL symbol source.
- * Verified empirically: `.esym` uses Y-down and inward pin rotation; schematic canvas uses Y-up and outward pin rotation (+180°).
+ * Supports BOTH:
+ * - Format A (EasyEDA Pro v2/v3 JSON array lines `["PART", ...]`, `["PIN", ...]`, `["ATTR", ...]`, `["RECT", ...]`, ...): Y-up natively.
+ * - Format B (`head||body|` JSONL stream): Y-down by default unless `CANVAS` declares `yAxisDirection: "up"`.
+ * In both formats, pin `rotation` points INWARD toward the body; schematic canvas pins point OUTWARD (+180°).
  */
-export function parseEsymGeometry(symbolUuid: string, source: string): SymbolGeometry | undefined {
+export function parseEsymGeometry(
+  symbolUuid: string,
+  source: string,
+  subPartName?: string,
+): SymbolGeometry | undefined {
   if (!source || typeof source !== 'string') return undefined;
 
-  const rawPins = new Map<string, { x: number; y: number; rotation: number; length: number }>();
-  const pinNum = new Map<string, string>();
-  const pinName = new Map<string, string>();
+  interface PartBucket {
+    rawPins: Map<string, { x: number; y: number; rotation: number; length: number }>;
+    pinNum: Map<string, string>;
+    pinName: Map<string, string>;
+    partBodyBBox?: BBox;
+    geomXs: number[];
+    geomYs: number[];
+  }
 
-  let partBodyBBox: BBox | undefined;
-  const geomXs: number[] = [];
-  const geomYs: number[] = [];
+  const makeBucket = (): PartBucket => ({
+    rawPins: new Map(),
+    pinNum: new Map(),
+    pinName: new Map(),
+    geomXs: [],
+    geomYs: [],
+  });
 
-  const pushGeomPt = (ex: unknown, ey: unknown) => {
+  const buckets = new Map<string, PartBucket>();
+  const partOrder: string[] = [];
+  const getBucket = (partKey: string): PartBucket => {
+    let b = buckets.get(partKey);
+    if (!b) {
+      b = makeBucket();
+      buckets.set(partKey, b);
+      partOrder.push(partKey);
+    }
+    return b;
+  };
+
+  // Pre-scan for Format B CANVAS yAxisDirection hint (Format A is always Y-up)
+  let formatBYSign = -1; // default Y-down -> flip to schematic Y-up
+  const lines = source.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const sep = rawLine.indexOf('||');
+    if (sep <= 0) continue;
+    if (!rawLine.includes('"CANVAS"')) continue;
+    try {
+      const head = JSON.parse(rawLine.slice(0, sep)) as { type?: string };
+      if (head.type !== 'CANVAS') continue;
+      const bodyEnd = rawLine.endsWith('|') ? rawLine.length - 1 : rawLine.length;
+      const body = JSON.parse(rawLine.slice(sep + 2, bodyEnd)) as Record<string, unknown>;
+      const yd = String(body.yAxisDirection ?? '').trim().toLowerCase();
+      if (yd === 'up') formatBYSign = 1;
+      else if (yd === 'down') formatBYSign = -1;
+    } catch {
+      // ignore
+    }
+  }
+
+  let curPart = '_default';
+  const pushGeomPt = (bucket: PartBucket, ex: unknown, ey: unknown, ySign: number) => {
     const x = Number(ex);
     const y = Number(ey);
     if (Number.isFinite(x) && Number.isFinite(y)) {
-      geomXs.push(x);
-      geomYs.push(-y); // flip esym Y-down -> schematic Y-up
+      bucket.geomXs.push(x);
+      bucket.geomYs.push(ySign * y);
     }
   };
 
-  for (const rawLine of source.split(/\r?\n/)) {
+  // Pin outward rotation in schematic Y-up coordinates
+  const toOutwardRot = (erot: number, ySign: number): number => {
+    // When flipping Y-down -> Y-up, vertical angles mirror (90 <-> 270) before +180;
+    // notice (360 - erot + 180) === (540 - erot), while horizontal (0 <-> 180) stay identical.
+    // Wait: empirically verified in SAMPLE_TPS63031_ESYM (Format B) that erot=0 -> 180,
+    // and in Format A (Y-up) erot=270 (top pin pointing down into body) -> 90 (outward up),
+    // erot=90 (bottom pin pointing up into body) -> 270 (outward down), erot=0 -> 180, erot=180 -> 0.
+    if (ySign > 0) return normalizeRotation90(erot + 180);
+    return normalizeRotation90(erot + 180);
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // Format A: EasyEDA Pro JSON array lines `["PIN", ...]`, `["ATTR", ...]`, `["RECT", ...]`, `["PART", ...]`
+    if (trimmed.startsWith('[')) {
+      try {
+        const arr = JSON.parse(trimmed) as unknown[];
+        if (!Array.isArray(arr) || arr.length === 0) continue;
+        const tag = String(arr[0] ?? '');
+        if (tag === 'PART' && typeof arr[1] === 'string' && arr[1].trim()) {
+          curPart = arr[1].trim();
+          const bucket = getBucket(curPart);
+          const meta = arr[2] && typeof arr[2] === 'object' ? (arr[2] as Record<string, unknown>) : null;
+          if (meta && Array.isArray(meta.BBOX) && meta.BBOX.length === 4) {
+            const [x1, y1, x2, y2] = meta.BBOX.map(Number);
+            if ([x1, y1, x2, y2].every(Number.isFinite)) {
+              bucket.partBodyBBox = {
+                minX: roundHalf(Math.min(x1, x2)),
+                minY: roundHalf(Math.min(y1, y2)),
+                maxX: roundHalf(Math.max(x1, x2)),
+                maxY: roundHalf(Math.max(y1, y2)),
+              };
+            }
+          }
+        } else if (tag === 'PIN' && arr.length >= 8 && typeof arr[1] === 'string') {
+          const id = arr[1];
+          const px = Number(arr[4]);
+          const py = Number(arr[5]);
+          const len = Number(arr[6] ?? 10);
+          const erot = Number(arr[7] ?? 0);
+          if (Number.isFinite(px) && Number.isFinite(py)) {
+            const bucket = getBucket(curPart);
+            bucket.rawPins.set(id, {
+              x: roundHalf(px),
+              y: roundHalf(py),
+              rotation: toOutwardRot(erot, 1),
+              length: Number.isFinite(len) ? len : 10,
+            });
+          }
+        } else if (tag === 'ATTR' && arr.length >= 5) {
+          const parentId = typeof arr[2] === 'string' ? arr[2] : '';
+          if (!parentId) continue;
+          const k = String(arr[3] ?? '').trim();
+          const val = String(arr[4] ?? '').trim();
+          const bucket = getBucket(curPart);
+          if (k === 'NUMBER' || k === 'Pin Number') bucket.pinNum.set(parentId, val);
+          else if (k === 'NAME' || k === 'Pin Name') bucket.pinName.set(parentId, val);
+        } else if (tag === 'RECT' && arr.length >= 6) {
+          const bucket = getBucket(curPart);
+          pushGeomPt(bucket, arr[2], arr[3], 1);
+          pushGeomPt(bucket, arr[4], arr[5], 1);
+        } else if (tag === 'POLY' && arr.length >= 3 && Array.isArray(arr[2])) {
+          const bucket = getBucket(curPart);
+          const rawPts = arr[2] as unknown[];
+          for (let i = 0; i + 1 < rawPts.length; i += 2) {
+            pushGeomPt(bucket, rawPts[i], rawPts[i + 1], 1);
+          }
+        } else if (tag === 'CIRCLE' && arr.length >= 5) {
+          const cx = Number(arr[2]);
+          const cy = Number(arr[3]);
+          const r = Math.abs(Number(arr[4] ?? 0));
+          if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(r)) {
+            const bucket = getBucket(curPart);
+            pushGeomPt(bucket, cx - r, cy - r, 1);
+            pushGeomPt(bucket, cx + r, cy + r, 1);
+          }
+        } else if (tag === 'ARC' && arr.length >= 4 && Array.isArray(arr[2])) {
+          const bucket = getBucket(curPart);
+          const rawPts = arr[2] as unknown[];
+          for (let i = 0; i + 1 < rawPts.length; i += 2) {
+            pushGeomPt(bucket, rawPts[i], rawPts[i + 1], 1);
+          }
+        }
+      } catch {
+        // ignore malformed array lines
+      }
+      continue;
+    }
+
+    // Format B: `head||body|` JSONL stream
     const sep = rawLine.indexOf('||');
     if (sep <= 0) continue;
     const headStr = rawLine.slice(0, sep);
@@ -329,53 +469,73 @@ export function parseEsymGeometry(symbolUuid: string, source: string): SymbolGeo
       const head = JSON.parse(headStr) as { type?: string; id?: string };
       const body = JSON.parse(bodyStr) as Record<string, unknown>;
       const t = head.type;
+      const explicitPart = typeof body.partId === 'string' && body.partId.trim() ? body.partId.trim() : '';
 
-      if (t === 'PART' && Array.isArray(body.BBOX) && body.BBOX.length === 4) {
-        const [x1, ey1, x2, ey2] = body.BBOX.map(Number);
-        if ([x1, ey1, x2, ey2].every(Number.isFinite)) {
-          partBodyBBox = {
-            minX: roundHalf(Math.min(x1, x2)),
-            minY: roundHalf(Math.min(-ey1, -ey2)),
-            maxX: roundHalf(Math.max(x1, x2)),
-            maxY: roundHalf(Math.max(-ey1, -ey2)),
-          };
+      if (t === 'PART') {
+        const pid = explicitPart || (typeof head.id === 'string' && head.id.trim() ? head.id.trim() : curPart);
+        curPart = pid;
+        const bucket = getBucket(curPart);
+        if (Array.isArray(body.BBOX) && body.BBOX.length === 4) {
+          const [x1, ey1, x2, ey2] = body.BBOX.map(Number);
+          if ([x1, ey1, x2, ey2].every(Number.isFinite)) {
+            bucket.partBodyBBox = {
+              minX: roundHalf(Math.min(x1, x2)),
+              minY: roundHalf(Math.min(formatBYSign * ey1, formatBYSign * ey2)),
+              maxX: roundHalf(Math.max(x1, x2)),
+              maxY: roundHalf(Math.max(formatBYSign * ey1, formatBYSign * ey2)),
+            };
+          }
         }
       } else if (t === 'PIN' && head.id) {
+        const bucket = getBucket(explicitPart || curPart);
         const px = Number(body.x ?? 0);
         const py = Number(body.y ?? 0);
         const erot = Number(body.rotation ?? 0);
         const len = Number(body.length ?? 10);
         if (Number.isFinite(px) && Number.isFinite(py)) {
-          rawPins.set(head.id, {
+          bucket.rawPins.set(head.id, {
             x: roundHalf(px),
-            y: roundHalf(-py),
-            rotation: normalizeRotation90(erot + 180),
+            y: roundHalf(formatBYSign * py),
+            rotation: toOutwardRot(erot, formatBYSign),
             length: Number.isFinite(len) ? len : 10,
           });
         }
       } else if (t === 'ATTR') {
         const parentId = typeof body.parentId === 'string' ? body.parentId : '';
         if (!parentId) continue;
-        if (body.key === 'Pin Number') pinNum.set(parentId, String(body.value ?? '').trim());
-        else if (body.key === 'Pin Name') pinName.set(parentId, String(body.value ?? '').trim());
+        const bucket = getBucket(explicitPart || curPart);
+        if (body.key === 'Pin Number' || body.key === 'NUMBER') {
+          bucket.pinNum.set(parentId, String(body.value ?? '').trim());
+        } else if (body.key === 'Pin Name' || body.key === 'NAME') {
+          bucket.pinName.set(parentId, String(body.value ?? '').trim());
+        }
       } else if (t === 'RECT') {
-        pushGeomPt(body.dotX1 ?? body.x, body.dotY1 ?? body.y);
-        pushGeomPt(body.dotX2 ?? (Number(body.x) + Number(body.width)), body.dotY2 ?? (Number(body.y) + Number(body.height)));
+        const bucket = getBucket(explicitPart || curPart);
+        pushGeomPt(bucket, body.dotX1 ?? body.x, body.dotY1 ?? body.y, formatBYSign);
+        pushGeomPt(
+          bucket,
+          body.dotX2 ?? Number(body.x) + Number(body.width),
+          body.dotY2 ?? Number(body.y) + Number(body.height),
+          formatBYSign,
+        );
       } else if (t === 'POLY' && Array.isArray(body.points)) {
+        const bucket = getBucket(explicitPart || curPart);
         for (const pt of body.points as Array<Record<string, unknown>>) {
-          pushGeomPt(pt?.x, pt?.y);
+          pushGeomPt(bucket, pt?.x, pt?.y, formatBYSign);
         }
       } else if (t === 'ARC') {
-        pushGeomPt(body.startX, body.startY);
-        pushGeomPt(body.referX, body.referY);
-        pushGeomPt(body.endX, body.endY);
+        const bucket = getBucket(explicitPart || curPart);
+        pushGeomPt(bucket, body.startX, body.startY, formatBYSign);
+        pushGeomPt(bucket, body.referX, body.referY, formatBYSign);
+        pushGeomPt(bucket, body.endX, body.endY, formatBYSign);
       } else if (t === 'CIRCLE') {
+        const bucket = getBucket(explicitPart || curPart);
         const cx = Number(body.centerX ?? body.x);
         const cy = Number(body.centerY ?? body.y);
-        const r = Number(body.radius ?? 0);
+        const r = Math.abs(Number(body.radius ?? 0));
         if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(r)) {
-          pushGeomPt(cx - r, cy - r);
-          pushGeomPt(cx + r, cy + r);
+          pushGeomPt(bucket, cx - r, cy - r, formatBYSign);
+          pushGeomPt(bucket, cx + r, cy + r, formatBYSign);
         }
       }
     } catch {
@@ -383,10 +543,32 @@ export function parseEsymGeometry(symbolUuid: string, source: string): SymbolGeo
     }
   }
 
+  // Pick target part bucket (honor subPartName when multi-part; otherwise first non-empty part)
+  let chosen: PartBucket | undefined;
+  const reqSub = subPartName?.trim().toLowerCase();
+  if (reqSub) {
+    for (const pk of partOrder) {
+      if (pk.toLowerCase() === reqSub || pk.toLowerCase().endsWith(`.${reqSub}`)) {
+        chosen = buckets.get(pk);
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    for (const pk of partOrder) {
+      const b = buckets.get(pk)!;
+      if (b.rawPins.size > 0 || b.partBodyBBox || b.geomXs.length > 0) {
+        chosen = b;
+        break;
+      }
+    }
+  }
+  if (!chosen) return undefined;
+
   const pins: SymbolPinGeom[] = sortPinsNaturally(
-    Array.from(rawPins.entries()).map(([id, p]) => ({
-      pinNumber: pinNum.get(id) ?? '',
-      pinName: pinName.get(id) ?? '',
+    Array.from(chosen.rawPins.entries()).map(([id, p]) => ({
+      pinNumber: chosen!.pinNum.get(id) ?? '',
+      pinName: chosen!.pinName.get(id) ?? '',
       x: p.x,
       y: p.y,
       rotation: p.rotation,
@@ -395,20 +577,20 @@ export function parseEsymGeometry(symbolUuid: string, source: string): SymbolGeo
     })),
   );
 
-  if (pins.length === 0 && !partBodyBBox && geomXs.length === 0) {
+  if (pins.length === 0 && !chosen.partBodyBBox && chosen.geomXs.length === 0) {
     return undefined;
   }
 
   let bodyBBox: BBox;
-  if (geomXs.length > 0 && geomYs.length > 0) {
+  if (chosen.geomXs.length > 0 && chosen.geomYs.length > 0) {
     bodyBBox = {
-      minX: roundHalf(Math.min(...geomXs)),
-      minY: roundHalf(Math.min(...geomYs)),
-      maxX: roundHalf(Math.max(...geomXs)),
-      maxY: roundHalf(Math.max(...geomYs)),
+      minX: roundHalf(Math.min(...chosen.geomXs)),
+      minY: roundHalf(Math.min(...chosen.geomYs)),
+      maxX: roundHalf(Math.max(...chosen.geomXs)),
+      maxY: roundHalf(Math.max(...chosen.geomYs)),
     };
-  } else if (partBodyBBox) {
-    bodyBBox = partBodyBBox;
+  } else if (chosen.partBodyBBox) {
+    bodyBBox = chosen.partBodyBBox;
   } else {
     // Derive approximate body from pin inner roots
     const innerXs: number[] = [];
@@ -522,49 +704,71 @@ function parseNativeSymbolGeometry(
 
 /**
  * Fetch exact symbol geometry (bodyBBox, fullBBox, pins in schematic local coordinates).
- * Prefers native EasyEDA Pro `lib_Symbol.getGeometry`; falls back to `.esym` JSONL source parsing.
+ * Prefers native EasyEDA Pro `lib_Symbol.getGeometry`; falls back to `.esym` JSONL source parsing
+ * via `lib_Symbol.getDocumentSource` (which also covers extension libraries `libraryType=3` where
+ * `lib_Symbol.getGeometry` returns `undefined`!).
  */
 export async function getSymbolGeometry(
   bridge: EdaBridge,
   symbolUuid: string,
   libraryUuid?: string,
   subPartName?: string,
+  fallbackLibraryUuids?: ReadonlyArray<string | undefined>,
 ): Promise<SymbolGeometry | undefined> {
   if (!symbolUuid) return undefined;
-  const cacheKey = `${libraryUuid ?? ''}:${symbolUuid}:${subPartName ?? ''}`;
+  const candidateLibs: Array<string | undefined> = [];
+  const seenLibs = new Set<string>();
+  const addLib = (lib?: string) => {
+    const clean = typeof lib === 'string' && lib.trim() ? lib.trim() : undefined;
+    const key = clean ?? '__default__';
+    if (seenLibs.has(key)) return;
+    seenLibs.add(key);
+    candidateLibs.push(clean);
+  };
+  addLib(libraryUuid);
+  for (const fb of fallbackLibraryUuids ?? []) addLib(fb);
+  addLib(undefined); // allow default system library lookup as final fallback
+
+  const cacheKey = `${candidateLibs[0] ?? ''}:${symbolUuid}:${subPartName ?? ''}`;
   const cached = symbolGeomCache.get(cacheKey);
   if (cached) return cached;
 
   let geom: SymbolGeometry | undefined;
 
-  // 1. Try native lib_Symbol.getGeometry (verified available on modern EasyEDA Pro)
-  if (libraryUuid) {
+  // 1. Try native lib_Symbol.getGeometry across candidate libraryUuids (fast path for system/project/personal libs)
+  for (const lib of candidateLibs) {
+    if (!lib) continue;
     try {
-      const args = subPartName ? [symbolUuid, libraryUuid, subPartName] : [symbolUuid, libraryUuid];
+      const args = subPartName ? [symbolUuid, lib, subPartName] : [symbolUuid, lib];
       const native = (await bridge.callEda('lib_Symbol.getGeometry', args, 5000)) as
         | Record<string, unknown>
         | undefined;
       if (native && typeof native === 'object') {
         geom = parseNativeSymbolGeometry(symbolUuid, native);
+        if (geom) break;
       }
     } catch {
-      // Fallback to esym parsing below
+      // Fallback to next candidate or esym parsing below
     }
   }
 
-  // 2. Fallback: parse raw .esym JSONL from lib_Symbol.getDocumentSource
+  // 2. Fallback: parse raw .esym JSONL (Format A array lines + Format B head||body|) via lib_Symbol.getDocumentSource.
+  // Crucial for extension libraries where lib_Symbol.getGeometry officially returns undefined!
   if (!geom) {
-    try {
-      const source = await bridge.callEda(
-        'lib_Symbol.getDocumentSource',
-        libraryUuid ? [symbolUuid, libraryUuid] : [symbolUuid],
-        5000,
-      );
-      if (typeof source === 'string' && source) {
-        geom = parseEsymGeometry(symbolUuid, source);
+    for (const lib of candidateLibs) {
+      try {
+        const source = await bridge.callEda(
+          'lib_Symbol.getDocumentSource',
+          lib ? [symbolUuid, lib] : [symbolUuid],
+          8000,
+        );
+        if (typeof source === 'string' && source) {
+          geom = parseEsymGeometry(symbolUuid, source, subPartName);
+          if (geom) break;
+        }
+      } catch {
+        // try next libraryUuid
       }
-    } catch {
-      // ignore
     }
   }
 
@@ -634,23 +838,30 @@ export async function discoverSymbolSubParts(
   bridge: EdaBridge,
   symbolUuid: string,
   libraryUuid?: string,
+  fallbackLibraryUuids?: ReadonlyArray<string | undefined>,
 ): Promise<string[]> {
   if (!symbolUuid) return [];
-  const key = `${libraryUuid ?? ''}:${symbolUuid}`;
+  const libs = Array.from(
+    new Set([libraryUuid, ...(fallbackLibraryUuids ?? []), undefined].map((l) => (l?.trim() ? l.trim() : undefined))),
+  );
+  const key = `${libs[0] ?? ''}:${symbolUuid}`;
   const cached = symbolSubPartsCache.get(key);
   if (cached) return cached;
   let names: string[] = [];
-  try {
-    const source = await bridge.callEda(
-      'lib_Symbol.getDocumentSource',
-      libraryUuid ? [symbolUuid, libraryUuid] : [symbolUuid],
-      5000,
-    );
-    if (typeof source === 'string' && source) {
-      names = extractEsymSubPartNames(source);
+  for (const lib of libs) {
+    try {
+      const source = await bridge.callEda(
+        'lib_Symbol.getDocumentSource',
+        lib ? [symbolUuid, lib] : [symbolUuid],
+        5000,
+      );
+      if (typeof source === 'string' && source) {
+        names = extractEsymSubPartNames(source);
+        if (names.length > 0) break;
+      }
+    } catch {
+      // Non-fatal
     }
-  } catch {
-    // Non-fatal
   }
   if (symbolSubPartsCache.size >= SYMBOL_GEOM_CACHE_MAX) {
     const oldest = symbolSubPartsCache.keys().next().value;

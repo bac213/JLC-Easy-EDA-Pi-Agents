@@ -9,6 +9,7 @@ import {
   resolvePassiveDisplayName,
   placeSchematicComponents,
   connectSchematicNets,
+  shouldAutoLabelLocalDirectNet,
 } from '../dist/tools/edaSchematicWriteService.js';
 import {
   compileDraftBlueprintWithJudge,
@@ -1091,4 +1092,187 @@ test('8. schScriptAgent supports block_action=sandbox (with BOM guard) followed 
   assert.equal(cm.block.phase, 'verify');
   assert.ok(calls.some((c) => c.url === '/api/eda/sch/block-sandbox'));
   assert.ok(calls.some((c) => c.url === '/api/eda/sch/block-commit'));
+});
+
+// ============================================================================
+// 9. Smart Wire Net-Name Policy: Silent Local Ties vs Key Direct Buses + No 3x Repeat
+// ============================================================================
+
+test('9. Local direct ties suppress noisy labels (HOUR_T_*_OUT/MID), key buses get 1 horizontal label, and wire_paths never repeat 3x', async () => {
+  // 1. Unit check classifier
+  for (const noisy of ['HOUR_T_F_OUT', 'HOUR_T_G_OUT', 'HOUR_T_F_MID', 'HOUR_T_A_MID', 'SET_MIN_NODE', 'XTAL_MID', 'LED_K', 'RC_FILT']) {
+    assert.equal(shouldAutoLabelLocalDirectNet(noisy), false, `ordinary local tie ${noisy} must stay unnamed`);
+  }
+  for (const keyBus of ['I2C_SCL', 'I2C_SDA', 'CLK_1HZ', 'SPI_MOSI', 'UART_TX', 'USB_DP', 'CC1', 'SYS_RST', 'PWM_OUT', 'VBUS_SENSE']) {
+    assert.equal(shouldAutoLabelLocalDirectNet(keyBus), true, `key direct bus ${keyBus} should keep wire net name`);
+  }
+
+  // 2. End-to-end connectSchematicNets: 3-segment L/Z wires for ordinary ties vs key bus + explicit show_label override
+  const createdWires = [];
+  let seq = 1;
+  const parts = [
+    {
+      primitiveId: 'p_u13',
+      componentType: 'part',
+      designator: 'U13',
+      x: 200,
+      y: 300,
+      rotation: 0,
+      pins: [
+        { pinNumber: '15', pinName: 'f', x: 240, y: 320, rotation: 0 },
+        { pinNumber: '14', pinName: 'g', x: 240, y: 310, rotation: 0 },
+        { pinNumber: '13', pinName: 'SCL', x: 240, y: 300, rotation: 0 },
+        { pinNumber: '12', pinName: 'EX', x: 240, y: 290, rotation: 0 },
+      ],
+    },
+    {
+      primitiveId: 'p_r16',
+      componentType: 'part',
+      designator: 'R16',
+      x: 420,
+      y: 380,
+      rotation: 0,
+      pins: [
+        { pinNumber: '1', pinName: '1', x: 400, y: 380, rotation: 180 },
+        { pinNumber: '2', pinName: '2', x: 440, y: 380, rotation: 0 },
+      ],
+    },
+    {
+      primitiveId: 'p_r17',
+      componentType: 'part',
+      designator: 'R17',
+      x: 420,
+      y: 340,
+      rotation: 0,
+      pins: [
+        { pinNumber: '1', pinName: '1', x: 400, y: 340, rotation: 180 },
+        { pinNumber: '2', pinName: '2', x: 440, y: 340, rotation: 0 },
+      ],
+    },
+    {
+      primitiveId: 'p_u2',
+      componentType: 'part',
+      designator: 'U2',
+      x: 520,
+      y: 260,
+      rotation: 0,
+      pins: [
+        { pinNumber: '1', pinName: 'SCL', x: 480, y: 260, rotation: 180 },
+        { pinNumber: '2', pinName: 'EX', x: 480, y: 240, rotation: 180 },
+      ],
+    },
+    {
+      primitiveId: 'p_ds1',
+      componentType: 'part',
+      designator: 'DS1',
+      x: 620,
+      y: 380,
+      rotation: 0,
+      pins: [{ pinNumber: '9', pinName: 'F', x: 580, y: 380, rotation: 180 }],
+    },
+  ];
+  const bridge = {
+    async callEda(method, args) {
+      if (method === 'dmt_Schematic.getAllSchematicPagesInfo') return [{ uuid: 'pg-lbl', name: 'P_Label' }];
+      if (method === 'dmt_SelectControl.getCurrentDocumentInfo') return { documentType: 1, uuid: 'pg-lbl', name: 'P_Label' };
+      if (method === 'dmt_Schematic.getCurrentSchematicPageInfo') {
+        return { uuid: 'pg-lbl', name: 'P_Label', schematicName: 'Schematic1', showTitleBlock: false, titleBlockData: { Size: { value: 'A3' }, Width: { value: 1655 }, Height: { value: 1170 } } };
+      }
+      if (method === 'sch_Document.getCurrentPageInfo') return { uuid: 'pg-lbl', name: 'P_Label', sheetSize: { width: 1655, height: 1170 } };
+      if (method === 'sch_PrimitiveComponent.getAll') return parts;
+      if (method === 'sch_PrimitiveComponent.getAllPinsByPrimitiveId') {
+        return parts.find((p) => p.primitiveId === args[0])?.pins ?? [];
+      }
+      if (method === 'sch_PrimitiveWire.getAll') return createdWires;
+      if (method === 'sch_PrimitiveWire.create') {
+        const rec = { primitiveId: `w_${seq++}`, line: args[0], net: args[1] };
+        createdWires.push(rec);
+        return rec;
+      }
+      return undefined;
+    },
+  };
+
+  const res = await connectSchematicNets(bridge, {
+    use_draft_judge: false,
+    nets: [
+      { net: 'HOUR_T_F_OUT', pins: ['U13.15', 'R16.1'] },
+      { net: 'HOUR_T_F_MID', pins: ['R16.2', 'DS1.9'] },
+      { net: 'I2C_SCL', pins: ['U13.13', 'U2.1'] },
+      { net: 'CUSTOM_SIG', show_label: true, pins: ['U13.12', 'U2.2'] },
+      { net: 'CLK_1HZ', show_label: false, pins: ['U13.14', 'R17.1'] },
+    ],
+  });
+  assert.equal(res.ok, true, `connect failed: ${JSON.stringify(res.errors)}`);
+
+  const labeled = createdWires.filter((w) => typeof w.net === 'string' && w.net.length > 0);
+  // Ordinary local ties & show_label=false MUST NOT have any blue wire net text!
+  assert.equal(labeled.filter((w) => w.net === 'HOUR_T_F_OUT').length, 0, 'HOUR_T_F_OUT must be clean unnamed wire');
+  assert.equal(labeled.filter((w) => w.net === 'HOUR_T_F_MID').length, 0, 'HOUR_T_F_MID must be clean unnamed wire');
+  assert.equal(labeled.filter((w) => w.net === 'CLK_1HZ').length, 0, 'show_label=false must suppress CLK_1HZ');
+
+  // Key direct bus I2C_SCL & explicit show_label=true CUSTOM_SIG MUST appear EXACTLY ONCE on a horizontal segment!
+  const sclLabels = labeled.filter((w) => w.net === 'I2C_SCL');
+  assert.equal(sclLabels.length, 1, `I2C_SCL must appear exactly once, got ${JSON.stringify(sclLabels)}`);
+  assert.equal(sclLabels[0].line.length, 4, 'labeled segment must be a single 4-number segment (not flat polyline)');
+  assert.ok(Math.abs(sclLabels[0].line[1] - sclLabels[0].line[3]) <= 0.5, 'I2C_SCL label must sit on a horizontal segment');
+
+  const customLabels = labeled.filter((w) => w.net === 'CUSTOM_SIG');
+  assert.equal(customLabels.length, 1, `show_label=true CUSTOM_SIG must appear once, got ${JSON.stringify(customLabels)}`);
+
+  // 3. Verify sandboxSchBlock wire_paths splits multi-point polylines per segment & never stamps 3x!
+  clearSchSandboxCache();
+  const cachedBp = {
+    pageKey: 'P_WP',
+    pageName: 'P_WP',
+    pageUuid: 'pg-wp',
+    safeArea: { minX: 40, minY: 40, maxX: 1615, maxY: 1130, width: 1655, height: 1170, size: 'A3' },
+    slotByRef: new Map([
+      ['U13', { ref: 'U13', x: 200, y: 300, rotation: 0, block_id: 1, category: 'IC' }],
+      ['R16', { ref: 'R16', x: 420, y: 380, rotation: 0, block_id: 1, category: 'R' }],
+      ['U2', { ref: 'U2', x: 520, y: 260, rotation: 0, block_id: 1, category: 'IC' }],
+    ]),
+    specByRef: new Map([
+      ['U13', { ref: 'U13', value: 'CD4511' }],
+      ['R16', { ref: 'R16', value: '360Ω' }],
+      ['U2', { ref: 'U2', value: 'MCU' }],
+    ]),
+    deviceByRef: new Map([
+      ['U13', { uuid: 'd-u13', libraryUuid: 'lib', name: 'CD4511', defaultValue: 'CD4511' }],
+      ['R16', { uuid: 'd-r16', libraryUuid: 'lib', name: '360R', defaultValue: '360Ω' }],
+      ['U2', { uuid: 'd-u2', libraryUuid: 'lib', name: 'MCU', defaultValue: 'MCU' }],
+    ]),
+    geomByRef: new Map([
+      ['U13', { bodyBBox: { minX: -30, minY: -30, maxX: 30, maxY: 30 }, fullBBox: { minX: -40, minY: -30, maxX: 40, maxY: 30 }, pins: [{ pinNumber: '15', pinName: 'f', x: 40, y: 20, rotation: 0 }, { pinNumber: '13', pinName: 'CLK', x: 40, y: 0, rotation: 0 }] }],
+      ['R16', { bodyBBox: { minX: -10, minY: -6, maxX: 10, maxY: 6 }, fullBBox: { minX: -20, minY: -6, maxX: 20, maxY: 6 }, pins: [{ pinNumber: '1', pinName: '1', x: -20, y: 0, rotation: 180 }, { pinNumber: '2', pinName: '2', x: 20, y: 0, rotation: 0 }] }],
+      ['U2', { bodyBBox: { minX: -30, minY: -30, maxX: 30, maxY: 30 }, fullBBox: { minX: -40, minY: -30, maxX: 40, maxY: 30 }, pins: [{ pinNumber: '1', pinName: 'CLK', x: -40, y: 0, rotation: 180 }] }],
+    ]),
+    normalizedNets: [],
+    createdAt: Date.now(),
+  };
+  const sb = await sandboxSchBlock({
+    target_page: 'P_WP',
+    block_id: 1,
+    refs: ['U13', 'R16', 'U2'],
+    cached_blueprint: cachedBp,
+    auto_orient_2pin: false,
+    work: [
+      { name: 'HOUR_T_F_OUT', kind: 'nets', pins: ['U13.15', 'R16.1'] },
+      { name: 'CLK_1HZ', kind: 'nets', pins: ['U13.13', 'U2.1'] },
+    ],
+    wire_paths: [
+      { net: 'HOUR_T_F_OUT', points: [[240, 320], [260, 320], [260, 380], [400, 380]] },
+      { net: 'CLK_1HZ', points: [[240, 300], [270, 300], [270, 260], [480, 260]] },
+    ],
+  });
+  assert.equal(sb.ok, true, `sandbox failed: ${sb.error}`);
+  const { getSchBlockSandboxSnapshot } = await import('../dist/tools/schBlockSandbox.js');
+  const snap = getSchBlockSandboxSnapshot('P_WP', 1);
+  assert.ok(snap, 'sandbox snapshot must exist');
+  // 3 segments for HOUR_T_F_OUT + 3 segments for CLK_1HZ = 6 discrete 4-number segments
+  assert.equal(snap.wires.length, 6, `expected 6 discrete segments, got ${snap.wires.length}`);
+  assert.equal(snap.wires.filter((w) => w.net === 'HOUR_T_F_OUT').length, 0, 'wire_paths HOUR_T_F_OUT must have 0 labels');
+  const clkSegs = snap.wires.filter((w) => w.net === 'CLK_1HZ');
+  assert.equal(clkSegs.length, 1, `wire_paths CLK_1HZ must stamp label on ONLY 1 horizontal segment, got ${JSON.stringify(clkSegs)}`);
+  assert.deepEqual(clkSegs[0].line, [270, 260, 480, 260], 'CLK_1HZ label must land on the longest horizontal segment');
 });

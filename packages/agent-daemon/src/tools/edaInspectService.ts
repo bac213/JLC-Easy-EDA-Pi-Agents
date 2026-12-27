@@ -3553,6 +3553,7 @@ export async function renderSchematicPage(
   options: {
     page?: string;
     ref?: string;
+    refs?: string[];
     neighbor_refs?: string[];
     margin?: number;
     mode?: 'full' | 'viewport';
@@ -3601,11 +3602,16 @@ export async function renderSchematicPage(
   let resolvedRef: string | undefined;
   let resolvedNeighbors: string[] | undefined;
   const wanted = (options.page ?? '').trim();
-  const normalizedNeighbors = (options.neighbor_refs ?? [])
-    .map((r) => str(r).trim())
-    .filter(Boolean);
-  // Tolerant fallback: if caller passed `neighbor_refs` without `ref`, promote the first neighbor as anchor
-  // so it never wastes a tool round-trip when locating a local cluster from the PCB tab.
+  const explicitGroupRefs = (options.refs ?? []).map((r) => str(r).trim()).filter(Boolean);
+  const normalizedNeighbors = Array.from(
+    new Set([
+      ...explicitGroupRefs,
+      ...(options.neighbor_refs ?? []).map((r) => str(r).trim()).filter(Boolean),
+    ]),
+  );
+  const hasExplicitGroupRefs = explicitGroupRefs.length > 0;
+  // Tolerant fallback: if caller passed `refs` or `neighbor_refs` without `ref`, promote the first ref as anchor
+  // so callers can simply pass `refs: ["U13", "DS1", "R11", ...]` for exact group auto-crop!
   const wantedRef = (options.ref ?? '').trim() || normalizedNeighbors[0] || '';
 
   // Zero-tab-switch `ref` auto-crop: locate a component (e.g. "CODER") across schematic pages
@@ -3771,10 +3777,39 @@ export async function renderSchematicPage(
                 if (!nb) continue;
                 const ncx = (nb.minX + nb.maxX) / 2;
                 const ncy = (nb.minY + nb.maxY) / 2;
-                // Only pull in nearby neighbors (within 950 sch units) so a distant decoupled part doesn't blow up zoom
-                if (Math.hypot(ncx - anchorCx, ncy - anchorCy) <= 950) {
+                // Explicit `refs[]` group crops include ALL listed refs without distance truncation;
+                // `neighbor_refs` keeps a 950-unit guard so an unrelated distant part won't blow up zoom.
+                if (hasExplicitGroupRefs || Math.hypot(ncx - anchorCx, ncy - anchorCy) <= 950) {
                   includeBox(nb);
                   foundNeighbors.push(des);
+                  const npid = str(el.primitiveId);
+                  if (hasExplicitGroupRefs && npid) {
+                    try {
+                      const pgRes = (await bridge.callEda(
+                        'sch_SourcePin.getGeometry',
+                        [{ projectId, schematicName: schName, pageName: pg.name, primitiveId: npid }],
+                        5000,
+                      )) as Record<string, unknown> | undefined;
+                      const rawPins =
+                        pgRes && pgRes.ok === true && pgRes.value && typeof pgRes.value === 'object'
+                          ? ((pgRes.value as Record<string, unknown>).pins as Array<Record<string, unknown>> | undefined)
+                          : undefined;
+                      if (Array.isArray(rawPins)) {
+                        for (const pin of rawPins) {
+                          const px = Number(pin.x);
+                          const py = Number(pin.y);
+                          if (Number.isFinite(px) && Number.isFinite(py)) {
+                            minX = Math.min(minX, px);
+                            maxX = Math.max(maxX, px);
+                            minY = Math.min(minY, py);
+                            maxY = Math.max(maxY, py);
+                          }
+                        }
+                      }
+                    } catch {
+                      /* optional */
+                    }
+                  }
                 }
               }
             }
@@ -3782,7 +3817,12 @@ export async function renderSchematicPage(
             resolvedRef = str(matched[0].designator) || wantedRef;
             if (foundNeighbors.length) resolvedNeighbors = [...new Set(foundNeighbors)];
             if (!effectiveRegion) {
-              const effPad = foundNeighbors.length ? Math.min(padMargin, 220) : padMargin;
+              const effPad =
+                options.margin !== undefined
+                  ? padMargin
+                  : foundNeighbors.length
+                    ? Math.min(padMargin, 180)
+                    : padMargin;
               effectiveRegion = {
                 minX: Math.round(minX - effPad),
                 minY: Math.round(minY - effPad),

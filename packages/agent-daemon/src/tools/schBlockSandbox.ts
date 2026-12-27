@@ -49,6 +49,7 @@ import {
   placeSchematicComponents,
   resolveDraftPageCacheKey,
   resolvePassiveDisplayName,
+  shouldAutoLabelLocalDirectNet,
   type CachedPageDraftBlueprint,
   type ConnectSchematicInput,
   type PlaceComponentInput,
@@ -77,6 +78,8 @@ export interface SchBlockSandboxOverride {
 export interface SchBlockWireOverride {
   net: string;
   points: Array<[number, number] | number[]>;
+  /** Optional override for displaying the wire net name (default: auto — omit on ordinary local ties, 1 horizontal label on key buses). */
+  show_label?: boolean;
 }
 
 export interface SchBlockWorkItem {
@@ -189,13 +192,23 @@ export interface SchBlockSandboxSnapshot {
 export interface SchBlockSandboxResult {
   ok: boolean;
   error?: string;
+  unresolved_symbols?: string[];
   block_id: number;
   refs: string[];
   clean: boolean;
   issues: string[];
   auto_flipped_2pin: string[];
   shifted_from_committed?: { dx: number; dy: number };
-  placements: Array<{ ref: string; x: number; y: number; rotation: number; value: string }>;
+  placements: Array<{
+    ref: string;
+    x: number;
+    y: number;
+    rotation: number;
+    value: string;
+    requested_xy?: [number, number];
+    snapped_delta?: [number, number];
+    snap_reason?: string;
+  }>;
   counts: { components: number; wires: number; flags: number; ports: number };
   bbox: [number, number, number, number];
   sheet_size: string;
@@ -944,6 +957,27 @@ export function renderSchBlockSandboxPng(
       }
     }
     ctx.stroke();
+    // WYSIWYG wire net label preview (only rendered when EasyEDA Pro will actually stamp a net name)
+    if (w.net && w.line.length >= 4) {
+      const ax = w.line[0], ay = w.line[1], bx = w.line[2], by = w.line[3];
+      const isHoriz = Math.abs(ay - by) <= 0.5;
+      const mx = toX((ax + bx) / 2);
+      const my = toY((ay + by) / 2);
+      const lbl = sanitizeCanvasAscii(w.net);
+      ctx.save();
+      ctx.fillStyle = '#1D4ED8';
+      ctx.font = `${Math.max(8, Math.round(6.8 * scale))}px sans-serif`;
+      if (isHoriz) {
+        const tw = ctx.measureText(lbl).width;
+        ctx.fillText(lbl, mx - tw / 2, my - Math.max(3, 2.2 * scale));
+      } else {
+        ctx.translate(mx - Math.max(3, 2.2 * scale), my);
+        ctx.rotate(-Math.PI / 2);
+        const tw = ctx.measureText(lbl).width;
+        ctx.fillText(lbl, -tw / 2, 0);
+      }
+      ctx.restore();
+    }
   }
 
   // Draw junction dots at 3+ way wire nodes or T-taps
@@ -1210,6 +1244,35 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     recommended_main_area: { minX: 40, minY: 40, maxX: 1615, maxY: 1130 },
   };
 
+  // 0. Guard: NEVER forge generic 2-pin boxes when real symbol geometry could not be resolved!
+  // Otherwise sandbox wiring emits dozens of false "未找到端点" errors and misleads the agent.
+  const unresolvedRefs: string[] = [];
+  for (const rawRef of input.refs) {
+    const refUp = rawRef.trim().toUpperCase();
+    const g = cached.geomByRef?.get(refUp) ?? cached.geomByRef?.get(rawRef);
+    if (!g || !Array.isArray(g.pins) || g.pins.length === 0) {
+      unresolvedRefs.push(rawRef);
+    }
+  }
+  if (unresolvedRefs.length > 0) {
+    return {
+      ok: false,
+      error: `符号几何不可用（${unresolvedRefs.join('、')} 未解析到真实引脚几何，拒绝伪造 2 脚方块误导预演）。请改用 eda_sch_place(block_action="place", block_id=${input.block_id}) 实盘落件读取真实引脚后，再调用 eda_sch_connect 连线。`,
+      unresolved_symbols: unresolvedRefs,
+      block_id: input.block_id,
+      refs: input.refs,
+      clean: false,
+      issues: [`符号几何不可用: ${unresolvedRefs.join(', ')}`],
+      auto_flipped_2pin: [],
+      placements: [],
+      counts: { components: 0, wires: 0, flags: 0, ports: 0 },
+      bbox: [0, 0, 0, 0],
+      sheet_size: safeArea.page_size || 'A3',
+      exceeds_current_sheet: false,
+      tip: `本块含无法离线解析符号的器件（${unresolvedRefs.join('、')}），请改用 block_action="place" 实盘落件获取真实引脚后再连线。`,
+    };
+  }
+
   const prevSnap = getSchBlockSandboxSnapshot(resolvedKey, input.block_id);
   const prevByRef = new Map((prevSnap?.components ?? []).map((c) => [c.ref.toUpperCase(), c]));
   const overrideByRef = new Map((input.overrides ?? []).map((o) => [o.ref.trim().toUpperCase(), o]));
@@ -1366,13 +1429,63 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     cached.pageUuid || 'vsb-page',
   );
 
-  // Inject any caller-provided custom wire paths first
+  // Inject any caller-provided custom wire paths first (split per-segment & obey clean local-tie label policy
+  // so EasyEDA Pro NEVER stamps duplicate labels onto stubs/vertical risers!)
   const manualWireNets = new Set<string>();
+  const blockPortNetsUpper = new Set(
+    work.filter((item) => item.kind === 'ports').map((item) => item.name.trim().toUpperCase()),
+  );
   for (const wp of input.wire_paths ?? []) {
     if (!wp.net || !Array.isArray(wp.points) || wp.points.length < 2) continue;
-    manualWireNets.add(wp.net.trim().toUpperCase());
-    const flat = wp.points.flatMap(([px, py]) => [roundHalf(px), roundHalf(py)]);
-    await virt.bridge.callEda('sch_PrimitiveWire.create', [flat, wp.net.trim()]);
+    const trimmedNet = wp.net.trim();
+    const netUp = trimmedNet.toUpperCase();
+    manualWireNets.add(netUp);
+
+    const segs: number[][] = [];
+    for (let i = 0; i + 1 < wp.points.length; i++) {
+      const a = wp.points[i];
+      const b = wp.points[i + 1];
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || b.length < 2) continue;
+      const ax = roundHalf(Number(a[0])), ay = roundHalf(Number(a[1]));
+      const bx = roundHalf(Number(b[0])), by = roundHalf(Number(b[1]));
+      if (Math.hypot(bx - ax, by - ay) < 0.5) continue;
+      segs.push([ax, ay, bx, by]);
+    }
+    if (segs.length === 0) continue;
+
+    const wantLabel =
+      !classifyPowerOrGroundNet(trimmedNet) &&
+      !blockPortNetsUpper.has(netUp) &&
+      (wp.show_label === true ||
+        (wp.show_label !== false && shouldAutoLabelLocalDirectNet(trimmedNet)));
+
+    let labelSegIdx = -1;
+    if (wantLabel) {
+      let bestHorizLen = -1;
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        const dx = Math.abs(s[2] - s[0]);
+        const dy = Math.abs(s[3] - s[1]);
+        if (dy <= 0.5 && dx > bestHorizLen) {
+          bestHorizLen = dx;
+          labelSegIdx = i;
+        }
+      }
+      if (labelSegIdx >= 0 && wp.show_label !== true && bestHorizLen < Math.max(25, trimmedNet.length * 5.5)) {
+        labelSegIdx = -1;
+      }
+      if (labelSegIdx < 0 && wp.show_label === true) {
+        labelSegIdx = 0;
+      }
+    }
+
+    for (let i = 0; i < segs.length; i++) {
+      const segLabel = i === labelSegIdx ? trimmedNet : undefined;
+      await virt.bridge.callEda(
+        'sch_PrimitiveWire.create',
+        segLabel ? [segs[i], segLabel] : [segs[i]],
+      );
+    }
   }
 
   const connectInput = workToConnectInput(work, manualWireNets);
@@ -1531,13 +1644,33 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     issues,
     auto_flipped_2pin: autoFlipped,
     ...(shiftedFromCommitted ? { shifted_from_committed: shiftedFromCommitted } : {}),
-    placements: parts.map((p) => ({
-      ref: p.ref,
-      x: p.x,
-      y: p.y,
-      rotation: p.rotation,
-      value: p.displayName,
-    })),
+    placements: parts.map((p) => {
+      const ov = overrideByRef.get(p.ref.toUpperCase());
+      const shiftDx = shiftedFromCommitted?.dx ?? 0;
+      const shiftDy = shiftedFromCommitted?.dy ?? 0;
+      const reqX = typeof ov?.x === 'number' ? roundHalf(ov.x) : undefined;
+      const reqY = typeof ov?.y === 'number' ? roundHalf(ov.y) : undefined;
+      const preShiftX = roundHalf(p.x - shiftDx);
+      const preShiftY = roundHalf(p.y - shiftDy);
+      const snappedChanged =
+        reqX !== undefined &&
+        reqY !== undefined &&
+        (Math.abs(preShiftX - reqX) > 0.01 || Math.abs(preShiftY - reqY) > 0.01);
+      return {
+        ref: p.ref,
+        x: p.x,
+        y: p.y,
+        rotation: p.rotation,
+        value: p.displayName,
+        ...(snappedChanged
+          ? {
+              requested_xy: [reqX, reqY] as [number, number],
+              snapped_delta: [roundHalf(preShiftX - reqX), roundHalf(preShiftY - reqY)] as [number, number],
+              snap_reason: `半格符号原点吸附：已从 (${reqX},${reqY}) 调整为 (${preShiftX},${preShiftY}) 以使引脚落于 10 格交点`,
+            }
+          : {}),
+      };
+    }),
     counts: {
       components: parts.length,
       wires: virt.wires.length,
@@ -1812,7 +1945,7 @@ export async function commitSchBlockSandbox(
 
     for (const w of snapshot.wires) {
       if (w.line.length < 4) continue;
-      await bridge.callEda('sch_PrimitiveWire.create', [w.line, w.net || undefined], 6000);
+      await bridge.callEda('sch_PrimitiveWire.create', w.net ? [w.line, w.net] : [w.line], 6000);
       wiresCreated++;
     }
 

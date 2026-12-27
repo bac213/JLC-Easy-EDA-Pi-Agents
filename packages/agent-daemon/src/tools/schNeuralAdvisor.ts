@@ -1,11 +1,15 @@
 /**
- * Schematic Neural Advisor — integrates `Draft` (`SchLayoutGPS v3`) and `Draft-Judge` (`SchCriticGNN v3`).
+ * Schematic Neural Advisor — integrates `Draft` (`SchLayoutGPS v3.5`, `oxme.draft.v2`) and
+ * `Draft-Judge` (`SchCriticGNN v4`, `oxme.draft_judge.v1`).
  *
- * Feature construction & output decoding strictly mirror `tools/pcb-sch-lab/src/`:
+ * Feature construction & output decoding strictly mirror `E:\oxme\src\core\draft\v4_sch_features.py`:
  *   - `sch_schema.py`         : 12 component categories, universal power/GND/neg-rail net classifier,
  *                               5 pin-axis intents, 3 net policies, 6 critic defect modes
- *   - `sch_dataset.py`        : bipartite Component+Net graph -> `node_feats[N,44]`, `pin_side_feats[N,12]`, `adj[8,N,N]`
- *   - `sch_critic_dataset.py` : placed Component geometry graph (canonical Y-down mm) -> `geom_node_feats[N,36]`, `geom_adj[5,N,N]`
+ *   - `v4_sch_features.py`    : bipartite Component+Net graph -> `node_feats[N,52]` (44 base + 8 label/flag occupancy),
+ *                               `pin_side_feats[N,12]`, `adj[8,N,N]`, 12-grid symmetric spacing decoding
+ *   - `extract_critic_graph_v4`: placed Component geometry graph (canonical Y-down mm, canonical text bboxes,
+ *                               pin-pitch-normalized body size, pin-endpoint-aware `wtb`, sheet-centered grid residual)
+ *                               -> `geom_node_feats[N,36]`, `geom_adj[5,N,N]`
  *   - `sch_compiler.py`       : acyclic block merge, flow ordering, slot spacing decoding, Top-K worst component ranking
  *
  * Coordinate conversion contract:
@@ -102,13 +106,62 @@ export const CRITIC_DEFECT_MODES = [
 ] as const;
 export type CriticDefectMode = (typeof CRITIC_DEFECT_MODES)[number];
 
-export const SCH_NODE_FEAT_DIM = 44;
+export const SCH_NODE_FEAT_DIM_V3 = 44;
+export const SCH_NODE_FEAT_DIM = 52;
 export const SCH_PIN_SIDE_DIM = 12;
 export const SCH_NUM_RELATIONS = 8;
 export const CRITIC_NODE_FEAT_DIM = 36;
 export const CRITIC_NUM_RELATIONS = 5;
 export const SCH_GRID_MM = 2.54;
+export const V4_SLOT_MAX_GRIDS = 12.0;
 export const EDA_UNIT_TO_MM = 0.254; // 1 EasyEDA 10-mil schematic unit = 0.254 mm
+
+// Canonical Draft v3.5 & Draft-Judge v4 Train-Serve feature constants (bit-aligned with oxme v4_sch_features.py)
+const CANON_REF_VAL_H_MM = 1.6;
+const CANON_REF_VAL_CHAR_W_MM = 0.92;
+const CANON_REF_VAL_MIN_W_MM = 2.5;
+const CANON_VERT_2PIN_PAD_X_MM = 0.6;
+const CANON_VERT_2PIN_HALF_DY_MM = 0.9;
+const CANON_HORIZ_PAD_Y_MM = 0.5;
+
+const CANON_SIG_LABEL_H_MM = 1.8;
+const CANON_SIG_LABEL_CHAR_W_MM = 1.15;
+const CANON_SIG_LABEL_BASE_W_MM = 2.5;
+const CANON_SIG_LABEL_MIN_W_MM = 3.5;
+
+const CANON_PWR_FLAG_OFFSET_MM = 2.4;
+const CANON_PWR_FLAG_H_MM = 1.6;
+const CANON_PWR_FLAG_CHAR_W_MM = 0.9;
+const CANON_PWR_FLAG_MIN_W_MM = 2.5;
+const CANON_PWR_SYMBOL_CLEARANCE_MM = 3.8;
+const CANON_GND_SYMBOL_H_MM = 3.8;
+
+const V4_AUTO_NET_RE = /^(?:Net-?\(|unconnected-|N\$\d+|_\d+|NET_?\d+|anon_?\d+|\$N\d+|UNNAMED)/i;
+
+function cleanV4LabelText(name: string): string {
+  let s = String(name ?? '').trim();
+  const slash = s.lastIndexOf('/');
+  if (slash >= 0) s = s.slice(slash + 1).trim();
+  if (s.startsWith('{') && s.endsWith('}')) s = s.slice(1, -1).trim();
+  return s;
+}
+
+function isExplicitSignalNetNameV4(name: string): boolean {
+  const s = cleanV4LabelText(name);
+  if (s.length < 2) return false;
+  return !V4_AUTO_NET_RE.test(s);
+}
+
+function estimateSignalLabelWidthMm(netName: string): number {
+  const s = cleanV4LabelText(netName);
+  if (!s) return 0;
+  return Math.round(Math.max(CANON_SIG_LABEL_MIN_W_MM, s.length * CANON_SIG_LABEL_CHAR_W_MM + CANON_SIG_LABEL_BASE_W_MM) * 1000) / 1000;
+}
+
+function estimatePowerFlagWidthMm(railName: string): number {
+  const s = cleanV4LabelText(railName) || 'PWR';
+  return Math.round(Math.max(CANON_PWR_FLAG_MIN_W_MM, s.length * CANON_PWR_FLAG_CHAR_W_MM) * 1000) / 1000;
+}
 
 import {
   classifySchNetCanonical,
@@ -272,9 +325,9 @@ function softmax(arr: readonly number[]): number[] {
   return exps.map((e) => e / sum);
 }
 
-export function decodeSlotSpacingMm(t: number): number {
+export function decodeSlotSpacingMm(t: number, maxGrids = V4_SLOT_MAX_GRIDS): number {
   const tc = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0.5));
-  return SCH_GRID_MM * Math.ceil(Math.max(2, 8 * tc));
+  return SCH_GRID_MM * Math.ceil(Math.max(2, maxGrids * tc));
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +598,7 @@ export interface DraftBuiltTensors {
   nComps: number;
   nNets: number;
   nTotal: number;
+  nodeFeatDim: number;
   nodeFeats: Float32Array;
   pinSideFeats: Float32Array;
   adj: Float32Array;
@@ -553,12 +607,15 @@ export interface DraftBuiltTensors {
 }
 
 /**
- * Build bit-aligned `Draft` (`SchLayoutGPS v3`) tensors from platform-independent component & net specs.
+ * Build bit-aligned `Draft` (`SchLayoutGPS v3.5` 52-dim / legacy `v3` 44-dim) tensors
+ * from platform-independent component & net specs.
  */
 export function buildDraftTensors(
   rawComps: readonly DraftComponentInput[],
   explicitNets?: readonly DraftNetInput[],
+  opts: { nodeFeatDim?: number } = {},
 ): DraftBuiltTensors {
+  const nodeFeatDim = opts.nodeFeatDim === SCH_NODE_FEAT_DIM_V3 ? SCH_NODE_FEAT_DIM_V3 : SCH_NODE_FEAT_DIM;
   const refToIdx = new Map<string, number>();
   const comps: InternalDraftComp[] = [];
 
@@ -744,13 +801,13 @@ export function buildDraftTensors(
     }
   }
 
-  const nodeFeats = new Float32Array(nTot * SCH_NODE_FEAT_DIM);
+  const nodeFeats = new Float32Array(nTot * nodeFeatDim);
   const pinSideFeats = new Float32Array(nTot * SCH_PIN_SIDE_DIM);
 
   // Component nodes [0..nC-1]
   for (let ci = 0; ci < nC; ci++) {
     const c = comps[ci];
-    const base = ci * SCH_NODE_FEAT_DIM;
+    const base = ci * nodeFeatDim;
     nodeFeats[base + 0] = 1.0;
     nodeFeats[base + 2 + (SCH_CAT_TO_IDX[c.category] ?? SCH_CAT_TO_IDX.OTHER)] = 1.0;
 
@@ -846,6 +903,65 @@ export function buildDraftTensors(
     nodeFeats[base + 42] = c.category === 'CONN' ? 0.15 : c.category === 'IC' ? 0.55 : 0.5;
     nodeFeats[base + 43] = pwrPins > 0 && gndPins === 0 ? 1.0 : gndPins > 0 && pwrPins === 0 ? -1.0 : 0.0;
 
+    // Draft v3.5 (`oxme.draft.v2`) dims 44..51: deterministic netlist-only label width & power/GND flag occupancy
+    if (nodeFeatDim >= SCH_NODE_FEAT_DIM) {
+      const sideSigW = [0.0, 0.0, 0.0, 0.0]; // L, R, T, B in mm
+      let maxSigW = 0.0;
+      let maxPwrW = 0.0;
+      let pwrOccPinCnt = 0;
+      let gndOccPinCnt = 0;
+      for (let pi = 0; pi < c.pins.length; pi++) {
+        const sp = c.pins[pi];
+        const no = pinNetObjs[pi];
+        if (!no) continue;
+        const sIdx = sp.libSide === 'L' ? 0 : sp.libSide === 'R' ? 1 : sp.libSide === 'T' ? 2 : 3;
+        if (no.isGnd || no.isNegRail) {
+          gndOccPinCnt++;
+        } else if (no.isPower) {
+          pwrOccPinCnt++;
+          maxPwrW = Math.max(maxPwrW, estimatePowerFlagWidthMm(no.name));
+        } else if (isExplicitSignalNetNameV4(no.name)) {
+          const lw = estimateSignalLabelWidthMm(no.name);
+          if (lw > sideSigW[sIdx]) sideSigW[sIdx] = lw;
+          if (lw > maxSigW) maxSigW = lw;
+        }
+      }
+      for (let si = 0; si < 4; si++) {
+        nodeFeats[base + 44 + si] = Math.min(1.5, sideSigW[si] / 25.4);
+      }
+      nodeFeats[base + 48] = Math.min(1.5, maxSigW / 25.4);
+      if (pwrOccPinCnt > 0) {
+        const pwrOccMm = Math.max(CANON_PWR_FLAG_MIN_W_MM, maxPwrW) + CANON_PWR_SYMBOL_CLEARANCE_MM;
+        nodeFeats[base + 49] = Math.min(1.5, (pwrOccMm + Math.min(pwrOccPinCnt - 1, 3) * 2.0) / 25.4);
+      }
+      if (gndOccPinCnt > 0) {
+        nodeFeats[base + 50] = Math.min(1.0, 0.28 + Math.min(gndOccPinCnt, 4) * 0.18);
+      }
+      const bwOcc = Math.max(2.54, c.libBodyWMm || 0.0);
+      const bhOcc = Math.max(2.54, c.libBodyHMm || 0.0);
+      let effW: number;
+      let effH: number;
+      if (c.pins.length <= 2) {
+        effW = bwOcc + maxSigW + (pwrOccPinCnt > 0 ? maxPwrW * 0.5 : 0.0);
+        effH =
+          bhOcc +
+          (pwrOccPinCnt > 0 ? CANON_PWR_SYMBOL_CLEARANCE_MM : 0.0) +
+          (gndOccPinCnt > 0 ? CANON_GND_SYMBOL_H_MM : 0.0) +
+          CANON_REF_VAL_H_MM;
+      } else {
+        effW = bwOcc + sideSigW[0] + sideSigW[1] + (pwrOccPinCnt > 0 ? maxPwrW * 0.4 : 0.0);
+        effH =
+          bhOcc +
+          sideSigW[2] * 0.5 +
+          sideSigW[3] * 0.5 +
+          (pwrOccPinCnt > 0 ? CANON_PWR_SYMBOL_CLEARANCE_MM : 0.0) +
+          (gndOccPinCnt > 0 ? CANON_GND_SYMBOL_H_MM : 0.0) +
+          2.0 * CANON_REF_VAL_H_MM;
+      }
+      const areaRatio = (effW * effH) / Math.max(bwOcc * bhOcc, 2.0);
+      nodeFeats[base + 51] = Math.min(1.5, Math.log1p(Math.max(0.0, areaRatio - 1.0)) / 3.0);
+    }
+
     const pb = ci * SCH_PIN_SIDE_DIM;
     pinSideFeats[pb + 0] = c.libPinSideFracs[0];
     pinSideFeats[pb + 1] = c.libPinSideFracs[1];
@@ -866,7 +982,7 @@ export function buildDraftTensors(
     const net = nets[ni];
     const u = nC + ni;
     const deg = Math.max(1, net.pinRefs.length);
-    const base = u * SCH_NODE_FEAT_DIM;
+    const base = u * nodeFeatDim;
     const isSig = !net.isPower && !net.isGnd;
 
     nodeFeats[base + 1] = 1.0;
@@ -977,7 +1093,7 @@ export function buildDraftTensors(
     }
   }
 
-  return { nComps: nC, nNets: nN, nTotal: nTot, nodeFeats, pinSideFeats, adj, comps, nets };
+  return { nComps: nC, nNets: nN, nTotal: nTot, nodeFeatDim, nodeFeats, pinSideFeats, adj, comps, nets };
 }
 
 interface WeavePatternInfo {
@@ -1877,11 +1993,16 @@ export async function runDraftAdvisor(
 ): Promise<DraftLayoutPrior | null> {
   if (!components.length) return null;
   const reg = opts.registry ?? getNeuralModelRegistry();
-  const built = buildDraftTensors(components, nets);
+  const manifestNodeDim = reg.getManifestEntry('draft')?.inputs?.node_feats?.[1];
+  const targetNodeDim = typeof manifestNodeDim === 'number' && manifestNodeDim === SCH_NODE_FEAT_DIM_V3
+    ? SCH_NODE_FEAT_DIM_V3
+    : SCH_NODE_FEAT_DIM;
+  const slotMaxGrids = targetNodeDim >= SCH_NODE_FEAT_DIM ? V4_SLOT_MAX_GRIDS : 8.0;
+  const built = buildDraftTensors(components, nets, { nodeFeatDim: targetNodeDim });
   if (built.nComps === 0) return null;
 
   const res = await reg.inferModel('draft', [
-    { name: 'node_feats', shape: [built.nTotal, SCH_NODE_FEAT_DIM], data: built.nodeFeats },
+    { name: 'node_feats', shape: [built.nTotal, built.nodeFeatDim], data: built.nodeFeats },
     { name: 'adj', shape: [SCH_NUM_RELATIONS, built.nTotal, built.nTotal], data: built.adj },
     { name: 'pin_side_feats', shape: [built.nTotal, SCH_PIN_SIDE_DIM], data: built.pinSideFeats },
   ]);
@@ -1983,8 +2104,8 @@ export async function runDraftAdvisor(
     for (let k = 1; k < 4; k++) if (sideSlice[k] > sideSlice[bestSideIdx]) bestSideIdx = k;
     const dxMm = Math.max(-4, Math.min(4, slotPrior[ci * 8 + 4])) * 25.4;
     const dyMm = Math.max(-4, Math.min(4, slotPrior[ci * 8 + 5])) * 25.4;
-    const spXMm = decodeSlotSpacingMm(slotPrior[ci * 8 + 6]);
-    const spYMm = decodeSlotSpacingMm(slotPrior[ci * 8 + 7]);
+    const spXMm = decodeSlotSpacingMm(slotPrior[ci * 8 + 6], slotMaxGrids);
+    const spYMm = decodeSlotSpacingMm(slotPrior[ci * 8 + 7], slotMaxGrids);
 
     const axisIntent = PIN_AXIS_CLASSES[bestAxisIdx];
     const pinfo = patterns.get(ci);
@@ -3491,13 +3612,43 @@ function buildVirtualJudgePageInput(
 function splitIntoMicroBlocks(
   prior: DraftLayoutPrior,
   slots: readonly DraftPlannedSlot[],
-  maxMicroBlockSize = 6,
+  maxMicroBlockSize = 8,
+  nets?: readonly DraftNetInput[],
 ): DraftMicroBlockPlan[] {
-  const cap = Math.max(2, Math.min(8, maxMicroBlockSize));
+  const cap = Math.max(2, Math.min(12, maxMicroBlockSize));
+  const CHANNEL_ATOMIC_CAP = 14;
   const slotByRef = new Map(slots.map((s) => [s.ref, s]));
   const compByRef = new Map(prior.components.map((c) => [c.ref, c]));
   const microBlocks: DraftMicroBlockPlan[] = [];
   let mbSeq = 1;
+
+  // Build ref -> connected non-power/gnd neighbor refs map so parallel channel passives
+  // (e.g. 7 segment current-limiting resistors R11..R17 bridging U13 <-> DS1) stay atomic!
+  const sigNeighborsByRef = new Map<string, Set<string>>();
+  if (nets && nets.length > 0) {
+    for (const n of nets) {
+      const cls = classifySchNet(n.name);
+      if (cls.isPower || cls.isGnd) continue;
+      const netRefs = Array.from(
+        new Set(
+          (n.pins ?? [])
+            .map((p) => String(p).split('.')[0]?.trim().toUpperCase())
+            .filter(Boolean),
+        ),
+      );
+      if (netRefs.length < 2 || netRefs.length > 8) continue;
+      for (const r of netRefs) {
+        let set = sigNeighborsByRef.get(r);
+        if (!set) {
+          set = new Set();
+          sigNeighborsByRef.set(r, set);
+        }
+        for (const o of netRefs) {
+          if (o !== r) set.add(o);
+        }
+      }
+    }
+  }
 
   for (const blk of prior.blocks) {
     const blkSlots = blk.refs.map((r) => slotByRef.get(r)).filter((s): s is DraftPlannedSlot => Boolean(s));
@@ -3509,7 +3660,14 @@ function splitIntoMicroBlocks(
       blkSlots[0];
     const anchorRef = anchorSlot.ref;
 
-    if (blkSlots.length <= cap) {
+    // Cohesive functional channel rule: keep an entire logical channel (e.g. CD4511 + 7-seg display +
+    // 7 segment resistors + 1 decoupling cap = 10 parts, up to 14 parts) in ONE micro-block so a
+    // single signal/display channel is NEVER split in half with deferred_nets!
+    const anchorCount = blkSlots.filter((s) => s.role === 'anchor' || s.role === 'downstream_ic').length;
+    const isCohesiveChannel =
+      blkSlots.length <= cap ||
+      (blkSlots.length <= CHANNEL_ATOMIC_CAP && anchorCount <= 3);
+    if (isCohesiveChannel) {
       const mbId = mbSeq++;
       for (const s of blkSlots) s.micro_block_id = mbId;
       microBlocks.push({
@@ -3518,7 +3676,7 @@ function splitIntoMicroBlocks(
         label:
           blkSlots.length === 1
             ? `${anchorRef}`
-            : `${anchorRef} 子块 (${blkSlots.length}颗)`,
+            : `${anchorRef} 完整功能通道 (${blkSlots.length}颗)`,
         anchor: anchorRef,
         refs: blkSlots.map((s) => s.ref),
         placements: blkSlots,
@@ -3527,19 +3685,27 @@ function splitIntoMicroBlocks(
     }
 
     // Large logical block (e.g. MCU + 18 passives): separate anchor+core, sub-anchors (e.g. XTAL+load caps),
-    // remaining signal clusters, and decoupling bank so related parts never split across micro-blocks!
+    // atomic parallel channel bridges (e.g. R11..R17 connecting U13 <-> DS1), remaining signal clusters,
+    // and decoupling bank so related parts never split across micro-blocks!
     const primaryAnchors = blkSlots.filter((s) => s.role === 'anchor');
     const subAnchors = blkSlots.filter((s) => s.role === 'downstream_ic');
     const decouples = blkSlots.filter((s) => s.role === 'shunt_decouple');
     const subAnchorRefSet = new Set(subAnchors.map((s) => s.ref));
+    const blkRefUpSet = new Set(blkSlots.map((s) => s.ref.toUpperCase()));
+    const anchorUpSet = new Set([...primaryAnchors, ...subAnchors].map((s) => s.ref.toUpperCase()));
 
-    // Cohesive sub-anchor groups (e.g. Y1 crystal + C16 + C17 load caps stay in one micro-block!)
+    // Cohesive sub-anchor groups (e.g. Y1 crystal + C16 + C17 load caps, OR DS1 + R11..R17 segment bank!)
     const subAnchorGroups: DraftPlannedSlot[][] = [];
     const consumedBySub = new Set<DraftPlannedSlot>();
     for (const sa of subAnchors) {
-      const children = blkSlots.filter(
-        (s) => s !== sa && !decouples.includes(s) && s.anchor_ref === sa.ref,
-      );
+      const saUp = sa.ref.toUpperCase();
+      const children = blkSlots.filter((s) => {
+        if (s === sa || decouples.includes(s) || primaryAnchors.includes(s) || subAnchors.includes(s)) return false;
+        if (s.anchor_ref === sa.ref) return true;
+        // Also pull in 2-pin passives bridging between primaryAnchor and this sub-anchor (e.g. R11..R17 between U13 & DS1)
+        const neigh = sigNeighborsByRef.get(s.ref.toUpperCase());
+        return Boolean(neigh && neigh.has(saUp) && Array.from(neigh).some((n) => n !== saUp && blkRefUpSet.has(n)));
+      });
       if (children.length > 0) {
         const grp = [sa, ...children];
         subAnchorGroups.push(grp);
@@ -3547,18 +3713,48 @@ function splitIntoMicroBlocks(
       }
     }
 
-    const coreSats = blkSlots.filter(
+    // Detect parallel bridge buses among remaining non-decouple satellites (2+ passives sharing the same anchor-pair)
+    const remainingPool = blkSlots.filter(
       (s) =>
         !primaryAnchors.includes(s) &&
         !decouples.includes(s) &&
         !consumedBySub.has(s) &&
         (!s.anchor_ref || !subAnchorRefSet.has(s.anchor_ref)),
     );
+    const parallelSignatureGroups = new Map<string, DraftPlannedSlot[]>();
+    const ungroupedCoreSats: DraftPlannedSlot[] = [];
+    for (const s of remainingPool) {
+      const neigh = sigNeighborsByRef.get(s.ref.toUpperCase());
+      const anchorHits = neigh ? Array.from(neigh).filter((n) => anchorUpSet.has(n)).sort() : [];
+      if (anchorHits.length >= 2) {
+        const sig = anchorHits.join('::');
+        const arr = parallelSignatureGroups.get(sig) ?? [];
+        arr.push(s);
+        parallelSignatureGroups.set(sig, arr);
+      } else {
+        ungroupedCoreSats.push(s);
+      }
+    }
+    const atomicParallelGroups: DraftPlannedSlot[][] = [];
+    for (const grp of parallelSignatureGroups.values()) {
+      if (grp.length >= 2) {
+        atomicParallelGroups.push(grp);
+      } else {
+        ungroupedCoreSats.push(...grp);
+      }
+    }
 
-    // Sub-block 1: Primary anchor + direct core satellites up to cap
+    // Sub-block 1: Primary anchor + direct core satellites up to cap (plus fitting atomic parallel groups intact)
     const firstChunk: DraftPlannedSlot[] = [...primaryAnchors];
     const remainingSigs: DraftPlannedSlot[] = [];
-    for (const s of coreSats) {
+    for (const grp of atomicParallelGroups) {
+      if (firstChunk.length + grp.length <= CHANNEL_ATOMIC_CAP) {
+        firstChunk.push(...grp);
+      } else {
+        subAnchorGroups.push(grp);
+      }
+    }
+    for (const s of ungroupedCoreSats) {
       if (firstChunk.length < cap) firstChunk.push(s);
       else remainingSigs.push(s);
     }
@@ -3575,10 +3771,11 @@ function splitIntoMicroBlocks(
       });
     }
 
-    // Cohesive sub-anchor micro-blocks (e.g. Y1 晶振与负载电容)
+    // Cohesive sub-anchor / parallel-channel micro-blocks (keep atomic up to CHANNEL_ATOMIC_CAP!)
     for (const grp of subAnchorGroups) {
-      for (let i = 0; i < grp.length; i += cap) {
-        const chunk = grp.slice(i, i + cap);
+      const step = grp.length <= CHANNEL_ATOMIC_CAP ? grp.length : cap;
+      for (let i = 0; i < grp.length; i += step) {
+        const chunk = grp.slice(i, i + step);
         const mbId = mbSeq++;
         for (const s of chunk) s.micro_block_id = mbId;
         const saRef = grp[0].ref;
@@ -3586,7 +3783,7 @@ function splitIntoMicroBlocks(
         microBlocks.push({
           micro_block_id: mbId,
           logical_block_id: blk.block_id,
-          label: `${anchorRef} ${isXtal ? `${saRef} 晶振支路` : `${saRef} 子支路`} (${chunk.length}颗)`,
+          label: `${anchorRef} ${isXtal ? `${saRef} 晶振支路` : `${saRef} 功能通道`} (${chunk.length}颗)`,
           anchor: saRef,
           refs: chunk.map((s) => s.ref),
           placements: chunk,
@@ -3806,7 +4003,7 @@ export async function compileDraftBlueprintWithJudge(params: {
     }
   }
 
-  const microBlocks = splitIntoMicroBlocks(prior, bestSlots, params.maxMicroBlockSize ?? 6);
+  const microBlocks = splitIntoMicroBlocks(prior, bestSlots, params.maxMicroBlockSize ?? 8, params.nets);
   const residualAlerts = bestJudge ? translateDraftJudgeAlerts(bestJudge, undefined, 0.62) : [];
 
   return {
@@ -3889,6 +4086,8 @@ export interface DraftJudgeWorstComponent {
   defect_score: number;
   primary_defect: CriticDefectMode;
   defect_probs: Record<CriticDefectMode, number>;
+  /** Optional objective geometric evidence explaining why this defect was flagged */
+  evidence?: string;
 }
 
 export interface DraftJudgeReport {
@@ -3947,6 +4146,212 @@ function medianOf(nums: number[]): number {
   const s = nums.slice().sort((a, b) => a - b);
   const m = Math.floor(s.length / 2);
   return s.length % 2 === 1 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+}
+
+function round3(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}
+
+/** Deterministic Train-Serve bit-aligned `(refTextBox, valTextBox)` matching `oxme v4_sch_features.py`. */
+function canonicalComponentTextBBoxesV4(
+  bodyBox: [number, number, number, number],
+  ref: string,
+  value: string,
+  pins: ReadonlyArray<{ xMm: number; yMm: number }>,
+): [[number, number, number, number], [number, number, number, number]] {
+  const [bx0, by0, bx1, by1] = bodyBox;
+  const cx = 0.5 * (bx0 + bx1);
+  const cy = 0.5 * (by0 + by1);
+  const is2PinVert =
+    pins.length === 2 &&
+    Math.abs(pins[1].yMm - pins[0].yMm) > Math.abs(pins[1].xMm - pins[0].xMm);
+  const h = CANON_REF_VAL_H_MM;
+  const rTxt = (ref || 'U1').trim() || 'U1';
+  const vTxt = (value || 'VAL').trim() || 'VAL';
+  const rw = Math.max(CANON_REF_VAL_MIN_W_MM, rTxt.length * CANON_REF_VAL_CHAR_W_MM);
+  const vw = Math.max(CANON_REF_VAL_MIN_W_MM, vTxt.length * CANON_REF_VAL_CHAR_W_MM);
+
+  if (is2PinVert) {
+    const x0 = bx1 + CANON_VERT_2PIN_PAD_X_MM;
+    const ryc = cy - CANON_VERT_2PIN_HALF_DY_MM;
+    const vyc = cy + CANON_VERT_2PIN_HALF_DY_MM;
+    return [
+      [round3(x0), round3(ryc - 0.5 * h), round3(x0 + rw), round3(ryc + 0.5 * h)],
+      [round3(x0), round3(vyc - 0.5 * h), round3(x0 + vw), round3(vyc + 0.5 * h)],
+    ];
+  }
+  const ryc = by0 - 0.5 * h - CANON_HORIZ_PAD_Y_MM;
+  const vyc = by1 + 0.5 * h + CANON_HORIZ_PAD_Y_MM;
+  return [
+    [round3(cx - 0.5 * rw), round3(ryc - 0.5 * h), round3(cx + 0.5 * rw), round3(ryc + 0.5 * h)],
+    [round3(cx - 0.5 * vw), round3(vyc - 0.5 * h), round3(cx + 0.5 * vw), round3(vyc + 0.5 * h)],
+  ];
+}
+
+function canonicalPowerFlagTextBBoxV4(
+  xMm: number,
+  yMm: number,
+  dirDx: number,
+  dirDy: number,
+  netName: string,
+): [number, number, number, number] {
+  const hasDir = Math.abs(dirDx) > 0.1 || Math.abs(dirDy) > 0.1;
+  const tx = hasDir ? xMm + dirDx * CANON_PWR_FLAG_OFFSET_MM : xMm;
+  const ty = hasDir ? yMm + dirDy * CANON_PWR_FLAG_OFFSET_MM : yMm - CANON_PWR_FLAG_OFFSET_MM;
+  const w = estimatePowerFlagWidthMm(netName || 'PWR');
+  const hh = 0.5 * CANON_PWR_FLAG_H_MM;
+  return [round3(tx - 0.5 * w), round3(ty - hh), round3(tx + 0.5 * w), round3(ty + hh)];
+}
+
+function canonicalLabelTextBBoxV4(
+  xMm: number,
+  yMm: number,
+  text: string,
+  rotDeg = 0,
+): [number, number, number, number] {
+  const w = text.trim() ? estimateSignalLabelWidthMm(text) : CANON_SIG_LABEL_MIN_W_MM;
+  const rot = ((rotDeg % 360) + 360) % 360;
+  const hh = 0.5 * CANON_SIG_LABEL_H_MM;
+  if (rot >= 135 && rot < 225) {
+    return [round3(xMm - w), round3(yMm - hh), round3(xMm), round3(yMm + hh)];
+  }
+  if (rot >= 45 && rot < 135) {
+    return [round3(xMm - hh), round3(yMm - w), round3(xMm + hh), round3(yMm)];
+  }
+  if (rot >= 225 && rot < 315) {
+    return [round3(xMm - hh), round3(yMm), round3(xMm + hh), round3(yMm + w)];
+  }
+  return [round3(xMm), round3(yMm - hh), round3(xMm + w), round3(yMm + hh)];
+}
+
+function estimateSheetPinPitchMmV4(
+  comps: ReadonlyArray<{ pins: ReadonlyArray<{ xMm: number; yMm: number }> }>,
+  defaultMm = 2.54,
+): number {
+  const pitches: number[] = [];
+  for (const c of comps) {
+    if (c.pins.length < 3) continue;
+    for (let i = 0; i < c.pins.length; i++) {
+      let best = 1e9;
+      const xi = c.pins[i].xMm;
+      const yi = c.pins[i].yMm;
+      for (let j = 0; j < c.pins.length; j++) {
+        if (i === j) continue;
+        const d = Math.hypot(c.pins[j].xMm - xi, c.pins[j].yMm - yi);
+        if (d >= 0.8 && d <= 12.0 && d < best) best = d;
+      }
+      if (best < 12.0) pitches.push(best);
+    }
+  }
+  if (pitches.length >= 4) {
+    return Math.max(1.27, Math.min(6.0, medianOf(pitches)));
+  }
+  return defaultMm;
+}
+
+function sheetCenteredPinGridResidualV4(
+  comps: ReadonlyArray<{ xMm: number; yMm: number; pins: ReadonlyArray<{ xMm: number; yMm: number }> }>,
+  gridMm = 1.27,
+): Float32Array {
+  const nC = comps.length;
+  const out = new Float32Array(nC);
+  if (nC === 0) return out;
+
+  const pts: Array<[number, number]> = [];
+  for (const c of comps) {
+    for (const p of c.pins) pts.push([p.xMm, p.yMm]);
+  }
+  if (pts.length === 0) {
+    for (const c of comps) pts.push([c.xMm, c.yMm]);
+  }
+
+  const twoPi = 2 * Math.PI;
+  let sumSinX = 0, sumCosX = 0, sumSinY = 0, sumCosY = 0;
+  for (const [x, y] of pts) {
+    const mx = ((x % gridMm) + gridMm) % gridMm;
+    const my = ((y % gridMm) + gridMm) % gridMm;
+    const ax = (twoPi * mx) / gridMm;
+    const ay = (twoPi * my) / gridMm;
+    sumSinX += Math.sin(ax);
+    sumCosX += Math.cos(ax);
+    sumSinY += Math.sin(ay);
+    sumCosY += Math.cos(ay);
+  }
+  const ox = ((((Math.atan2(sumSinX, sumCosX) % twoPi) + twoPi) % twoPi) / twoPi) * gridMm;
+  const oy = ((((Math.atan2(sumSinY, sumCosY) % twoPi) + twoPi) % twoPi) / twoPi) * gridMm;
+
+  const raw: number[] = new Array(nC);
+  for (let ci = 0; ci < nC; ci++) {
+    const c = comps[ci];
+    const cpts: Array<[number, number]> = c.pins.length > 0 ? c.pins.map((p) => [p.xMm, p.yMm]) : [[c.xMm, c.yMm]];
+    const errs: number[] = [];
+    for (const [x, y] of cpts) {
+      const dx = (x - ox) / gridMm;
+      const dy = (y - oy) / gridMm;
+      errs.push(Math.min(1.0, Math.abs(dx - Math.round(dx)) + Math.abs(dy - Math.round(dy))));
+    }
+    raw[ci] = medianOf(errs);
+  }
+  const med = medianOf(raw);
+  for (let ci = 0; ci < nC; ci++) {
+    out[ci] = Math.max(0.0, Math.min(1.0, raw[ci] - med));
+  }
+  return out;
+}
+
+function wireSegmentCrossesBodyV4(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  bodyBox: [number, number, number, number],
+  compPins: ReadonlyArray<{ xMm: number; yMm: number }>,
+  pinTolMm = 0.6,
+): boolean {
+  for (const p of compPins) {
+    if (
+      (Math.abs(x1 - p.xMm) <= pinTolMm && Math.abs(y1 - p.yMm) <= pinTolMm) ||
+      (Math.abs(x2 - p.xMm) <= pinTolMm && Math.abs(y2 - p.yMm) <= pinTolMm)
+    ) {
+      return false;
+    }
+  }
+  const [bx0, by0, bx1, by1] = bodyBox;
+  const bw = bx1 - bx0;
+  const bh = by1 - by0;
+  if (bw <= 1.2 || bh <= 1.2) return false;
+  const sx = Math.min(1.0, Math.max(0.35, 0.2 * bw));
+  const sy = Math.min(1.0, Math.max(0.35, 0.2 * bh));
+  const ix0 = bx0 + sx, iy0 = by0 + sy, ix1 = bx1 - sx, iy1 = by1 - sy;
+  if (ix1 <= ix0 || iy1 <= iy0) return false;
+  if (Math.max(x1, x2) < ix0 || Math.min(x1, x2) > ix1 || Math.max(y1, y2) < iy0 || Math.min(y1, y2) > iy1) {
+    return false;
+  }
+  let t0 = 0.0;
+  let t1 = 1.0;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const pq: Array<[number, number]> = [
+    [-dx, x1 - ix0],
+    [dx, ix1 - x1],
+    [-dy, y1 - iy0],
+    [dy, iy1 - y1],
+  ];
+  for (const [p, q] of pq) {
+    if (Math.abs(p) < 1e-9) {
+      if (q < 0.0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0.0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1;
 }
 
 /**
@@ -4139,6 +4544,8 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
         clusterId: cid,
       };
     });
+    const bodyBox = edaBoxToYDownMm(c.bodyBBox);
+    const [canonRefBox, canonValBox] = canonicalComponentTextBBoxesV4(bodyBox, c.ref, value, pins);
     return {
       idx,
       ref: c.ref,
@@ -4146,10 +4553,11 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       category,
       xMm: c.x * EDA_UNIT_TO_MM,
       yMm: -c.y * EDA_UNIT_TO_MM,
-      bodyBox: edaBoxToYDownMm(c.bodyBBox),
+      bodyBox,
       fullBox: edaBoxToYDownMm(c.fullBBox),
-      ...(c.refTextBBox ? { refTextBox: edaBoxToYDownMm(c.refTextBBox) } : {}),
-      ...(c.valTextBBox ? { valTextBox: edaBoxToYDownMm(c.valTextBBox) } : {}),
+      // Draft-Judge v4 (`force_all_cads=True`): unconditionally use canonical text bboxes for exact Train-Serve parity
+      refTextBox: canonRefBox,
+      valTextBox: canonValBox,
       pins,
     };
   });
@@ -4180,8 +4588,6 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
     const yMm = -fp.y * EDA_UNIT_TO_MM;
     const cls = classifySchNet(fp.net);
     const cid = clusterOfPoint(xMm, yMm);
-    const tBox = fp.textBBox ? edaBoxToYDownMm(fp.textBBox) : undefined;
-    if (tBox) allTextBoxes.push({ owner: -1, box: tBox });
 
     if (fp.kind === 'netflag') {
       const isGndFlag = cls.isGnd || cls.isNegRail || (fp.componentName ?? '').toLowerCase().includes('ground');
@@ -4190,6 +4596,8 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       //   Power flag:  stored 0 -> up(90), 90 -> left(180), 180 -> down(270), 270 -> right(0) => (rot + 90) % 360
       const edaOutAngle = normalizeRotation90(fp.rotation + (isGndFlag ? 270 : 90));
       const v = dirVectorFromRotation(edaOutAngle);
+      const tBox = canonicalPowerFlagTextBBoxV4(xMm, yMm, v.dx, -v.dy, fp.net);
+      allTextBoxes.push({ owner: -1, box: tBox });
       pwrSymbols.push({
         xMm,
         yMm,
@@ -4203,11 +4611,17 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       });
     } else if (fp.kind === 'netport' && fp.net) {
       labelNets.add(fp.net);
+      const tBox = canonicalLabelTextBBoxV4(xMm, yMm, fp.net, fp.rotation);
+      allTextBoxes.push({ owner: -1, box: tBox });
+    } else if (fp.textBBox) {
+      allTextBoxes.push({ owner: -1, box: edaBoxToYDownMm(fp.textBBox) });
     }
   }
   for (const lb of page.standaloneLabels ?? []) {
     if (lb.text) labelNets.add(lb.text);
-    if (lb.bbox) allTextBoxes.push({ owner: -1, box: edaBoxToYDownMm(lb.bbox) });
+    const lxMm = lb.x * EDA_UNIT_TO_MM;
+    const lyMm = -lb.y * EDA_UNIT_TO_MM;
+    allTextBoxes.push({ owner: -1, box: canonicalLabelTextBBoxV4(lxMm, lyMm, lb.text, 0) });
   }
 
   // Build net summaries with inferred policy ('direct_wire' | 'net_label' | 'local_power_flag')
@@ -4376,6 +4790,9 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
 
   const feats = new Float32Array(nC * CRITIC_NODE_FEAT_DIM);
   const adj = new Float32Array(CRITIC_NUM_RELATIONS * nC * nC);
+  const sheetPinPitchMm = estimateSheetPinPitchMmV4(comps);
+  const bodyNormSpanMm = 15.75 * sheetPinPitchMm; // 40.0 mm when pitch == 2.54 mm
+  const gridExcessV4 = sheetCenteredPinGridResidualV4(comps, 1.27);
 
   for (let ci = 0; ci < nC; ci++) {
     const c = comps[ci];
@@ -4383,11 +4800,11 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
     const bw = Math.max(1.0, c.bodyBox[2] - c.bodyBox[0]);
     const bh = Math.max(1.0, c.bodyBox[3] - c.bodyBox[1]);
 
-    // [0..10]: Normalized sheet pos, size, orientation, category
+    // [0..10]: Normalized sheet pos, pitch-normalized size, orientation, category
     feats[b + 0] = (c.xMm - minX) / spanX;
     feats[b + 1] = (c.yMm - minY) / spanY;
-    feats[b + 2] = Math.min(bw / 40.0, 2.0);
-    feats[b + 3] = Math.min(bh / 40.0, 2.0);
+    feats[b + 2] = Math.min(bw / bodyNormSpanMm, 2.0);
+    feats[b + 3] = Math.min(bh / bodyNormSpanMm, 2.0);
     if (c.pins.length === 2) {
       const dxp = Math.abs(c.pins[1].xMm - c.pins[0].xMm);
       const dyp = Math.abs(c.pins[1].yMm - c.pins[0].yMm);
@@ -4423,10 +4840,10 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
         }
       }
     }
-    feats[b + 11] = inv2PinPwr;
     feats[b + 12] = inv2PinPwr;
     feats[b + 13] = Math.min(1.0, pwrPinDown / Math.max(1, c.pins.length));
     feats[b + 14] = Math.min(1.0, gndPinUp / Math.max(1, c.pins.length));
+    feats[b + 11] = Math.min(1.0, 0.5 * (feats[b + 13] + feats[b + 14]) + 0.5 * inv2PinPwr);
 
     // [15..18]: Mode 1 Signal flow & backflow
     let inputFromRight = 0, outputToLeft = 0, totSigPins = 0;
@@ -4482,11 +4899,10 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
     feats[b + 21] = lblNets / Math.max(1, totSigNets);
     feats[b + 22] = Math.min(1.0, Math.log1p(incWireLen) / 6.0);
 
-    // [23..26]: Mode 3 Wire through body / overlap / 4-way / crossings (includes mid-corridor multi-segment signal crossings!)
+    // [23..26]: Mode 3 Pin-endpoint-aware wire-through-body / overlap / 4-way / crossings
     let wtb = 0;
     for (const [x1, y1, x2, y2] of wireSegs) {
-      if (compPinPts[ci].has(ptKey(x1, y1)) || compPinPts[ci].has(ptKey(x2, y2))) continue;
-      if (segHitsBoxMm(x1, y1, x2, y2, c.bodyBox, 0.5)) wtb++;
+      if (wireSegmentCrossesBodyV4(x1, y1, x2, y2, c.bodyBox, c.pins)) wtb++;
     }
     let compOv = 0;
     for (let cj = 0; cj < nC; cj++) {
@@ -4566,9 +4982,7 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
       feats[b + 33] = Math.min(1.0, medianOf(alignErrs) / 15.0);
       feats[b + 34] = 1.0;
     }
-    const gxRes = Math.abs(c.xMm - Math.round(c.xMm / 1.27) * 1.27);
-    const gyRes = Math.abs(c.yMm - Math.round(c.yMm / 1.27) * 1.27);
-    feats[b + 35] = Math.min(1.0, (gxRes + gyRes) / 1.27);
+    feats[b + 35] = gridExcessV4[ci];
   }
 
   // 5-relation geometric adjacency [5, nC, nC]
@@ -4619,7 +5033,7 @@ export function buildDraftJudgeTensors(page: DraftJudgePageInput): {
  */
 export async function runDraftJudgeAdvisor(
   page: DraftJudgePageInput,
-  opts: { topK?: number; registry?: NeuralModelRegistry } = {},
+  opts: { topK?: number; minDefectProb?: number; registry?: NeuralModelRegistry } = {},
 ): Promise<DraftJudgeReport | null> {
   if (page.components.length === 0) return null;
   const reg = opts.registry ?? getNeuralModelRegistry();
@@ -4646,31 +5060,65 @@ export async function runDraftJudgeAdvisor(
     symmetry_or_alignment_broken: 0,
   };
 
+  const minProb = typeof opts.minDefectProb === 'number' && Number.isFinite(opts.minDefectProb) ? opts.minDefectProb : 0;
+  const compByRefUpper = new Map(page.components.map((c) => [c.ref.toUpperCase(), c]));
   const perComp: DraftJudgeWorstComponent[] = [];
   for (let ci = 0; ci < built.nComps; ci++) {
-    let bestModeIdx = 0;
-    let bestProb = -1;
+    const ref = built.refs[ci];
+    const comp = compByRefUpper.get(ref.toUpperCase());
     const probs = {} as Record<CriticDefectMode, number>;
+    const modeScores: Array<{ mode: CriticDefectMode; prob: number }> = [];
     for (let m = 0; m < CRITIC_DEFECT_MODES.length; m++) {
       const p = sigmoid(defectLogits[ci * CRITIC_DEFECT_MODES.length + m]);
       const mode = CRITIC_DEFECT_MODES[m];
       probs[mode] = Number(p.toFixed(4));
-      if (p > bestProb) {
-        bestProb = p;
-        bestModeIdx = m;
-      }
+      modeScores.push({ mode, prob: p });
       if (p >= 0.5) defectSummary[mode] += 1;
     }
+    modeScores.sort((a, b) => b.prob - a.prob);
+
+    // Suppress low-probability (< 0.15) false `power_gnd_inverted` noise on properly oriented flags/parts
+    let picked = modeScores[0];
+    if (
+      picked.mode === 'power_gnd_inverted' &&
+      picked.prob < 0.15 &&
+      !isGenuinelyInvertedTwoPinCap(comp, page)
+    ) {
+      if (minProb > 0) {
+        const nextReal = modeScores.find((x) => x.mode !== 'power_gnd_inverted' && x.prob >= minProb);
+        if (!nextReal) continue;
+        picked = nextReal;
+      }
+    }
+
+    if (minProb > 0 && picked.prob < minProb) continue;
+
+    // Attach objective geometric evidence when reporting `power_gnd_inverted` so the agent can verify immediately
+    let evidence: string | undefined;
+    if (picked.mode === 'power_gnd_inverted' && comp) {
+      const nearFlags = (page.flagsAndPorts ?? [])
+        .filter((fp) => fp.kind === 'netflag' && comp.pins.some((p) => Math.hypot(fp.x - p.x, fp.y - p.y) <= 60))
+        .slice(0, 3);
+      if (isGenuinelyInvertedTwoPinCap(comp, page)) {
+        evidence = `2 脚竖放件电源脚低于地脚（${comp.ref} 实际上下倒置）`;
+      } else if (nearFlags.length > 0) {
+        evidence = `邻近旗标: ${nearFlags.map((f) => `${f.net}@(${f.x},${f.y}) rot=${f.rotation}°`).join(', ')}`;
+      } else {
+        evidence = '未检出实际倒置的 2 脚件或旗标（神经低置信先验）';
+      }
+    }
+
     perComp.push({
-      ref: built.refs[ci],
-      defect_score: Number(bestProb.toFixed(4)),
-      primary_defect: CRITIC_DEFECT_MODES[bestModeIdx],
+      ref,
+      defect_score: Number(picked.prob.toFixed(4)),
+      primary_defect: picked.mode,
       defect_probs: probs,
+      ...(evidence ? { evidence } : {}),
     });
   }
 
   perComp.sort((a, b) => b.defect_score - a.defect_score || a.ref.localeCompare(b.ref));
-  const topK = Math.max(1, Math.min(opts.topK ?? 5, perComp.length));
+  const topK = Math.max(0, Math.min(opts.topK ?? 5, perComp.length));
 
   return {
     model: 'Draft-Judge',
