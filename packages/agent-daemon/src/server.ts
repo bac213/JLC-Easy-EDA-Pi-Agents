@@ -198,15 +198,27 @@ import {
 import { fetchDatasheet, registerPartPitfallMatcher, searchParts } from './tools/partsService.js';
 import { unifiedWebSearch } from './tools/searchProvider.js';
 import {
+  buildCustomDevice,
+  inspectLibraryItem,
+  readCustomLibraryManifestSync,
+  searchLibraryFootprints,
+  type BuildCustomDeviceInput,
+  type InspectLibraryItemInput,
+  type SearchLibraryFootprintsInput,
+} from './tools/edaLibraryBuildService.js';
+import {
   acquireWorkflowResources,
   closeWorkflowResources,
   collectWorkspaceExistingRefs,
+  completeModuleLibraryBuild,
+  inspectModuleLibraryStatus,
   readModuleArtifactSummary,
   readPlanFiles,
   recordServerElectricalEvidence,
   savePlanFiles,
   setPlanTaskStatus,
   submitModuleArtifact,
+  type CompleteModuleLibraryBuildInput,
 } from './tools/workflowService.js';
 import {
   evaluatePcbHandoffRagGate,
@@ -1201,6 +1213,8 @@ export async function startDaemon(
   };
   const AUTHENTICATED_GET_ROUTES = new Set([
     '/api/eda/projects',
+    '/api/eda/lib/manifest',
+    '/api/eda/lib/module-status',
     '/api/eda/pcb/brief',
     '/api/eda/pcb/proposals',
     '/api/eda/sch/electrical-verify',
@@ -1688,8 +1702,18 @@ export async function startDaemon(
           available: Boolean(ragMeta),
           packId: ragMeta?.pack_id ?? null,
           schemaVersion: ragMeta?.schema_version ?? null,
-          schemesCount: typeof schemesStats.retained === 'number' ? schemesStats.retained : 0,
-          submodulesCount: typeof submodulesStats.retained === 'number' ? submodulesStats.retained : 0,
+          schemesCount:
+            typeof ragStats.schemes_retained === 'number'
+              ? ragStats.schemes_retained
+              : typeof schemesStats.retained === 'number'
+                ? schemesStats.retained
+                : 0,
+          submodulesCount:
+            typeof ragStats.submodules_retained === 'number'
+              ? ragStats.submodules_retained
+              : typeof submodulesStats.retained === 'number'
+                ? submodulesStats.retained
+                : 0,
           verifiedZeroCompetitor:
             ragSanitization.verified_zero_competitor === true &&
             Number(ragSanitization.competitor_hits ?? -1) === 0,
@@ -1952,6 +1976,12 @@ export async function startDaemon(
             requireIdentityAlways: mode === 'mutate',
           };
         }
+        if (routePath === '/api/eda/lib/search-footprint' || routePath === '/api/eda/lib/inspect') {
+          return { allowedRoles: ['library', 'selection', 'orchestrator', 'audit', 'general'] };
+        }
+        if (routePath === '/api/eda/lib/build-device' || routePath === '/api/eda/lib/complete-module') {
+          return { allowedRoles: ['library', 'general'], requireIdentityAlways: true };
+        }
         if (routePath === '/api/eda/sch/electrical-verify') {
           return { allowedRoles: ['selection', 'audit', 'general'] };
         }
@@ -1979,7 +2009,7 @@ export async function startDaemon(
           return { allowedRoles: ['orchestrator', 'general'] };
         }
         if (routePath === '/api/workflow/artifact' || routePath === '/api/workflow/task-status') {
-          return { allowedRoles: ['orchestrator', 'selection', 'script', 'audit', 'general'] };
+          return { allowedRoles: ['orchestrator', 'selection', 'library', 'script', 'audit', 'general'] };
         }
         if (routePath === '/api/knowledge/lessons/record') {
           const rawTrust =
@@ -2011,7 +2041,7 @@ export async function startDaemon(
           return { allowedRoles: ['audit', 'orchestrator', 'general'] };
         }
         if (routePath === '/api/memory/parts' || routePath === '/api/parts/datasheet-facts') {
-          return { allowedRoles: ['selection', 'audit', 'orchestrator', 'general'] };
+          return { allowedRoles: ['selection', 'library', 'audit', 'orchestrator', 'general'] };
         }
         if (routePath === '/api/eda/neural/reload' || routePath === '/api/eda/neural/test') {
           return { allowedRoles: [] };
@@ -7259,6 +7289,136 @@ export async function startDaemon(
           ensureOrCreateSchematicPage(bridge, targetPage, pageProps),
         );
         sendJson(200, result);
+      } catch (err) {
+        if (err instanceof CanvasLockCancelledError) return;
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/lib/manifest' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const projectDir =
+          reqUrl.searchParams.get('project_dir')?.trim() ||
+          reqUrl.searchParams.get('cwd')?.trim() ||
+          options.workspaceDir;
+        if (!projectDir) {
+          sendJson(400, { ok: false, error: '缺少 project_dir / cwd（且未找到活动项目目录）' });
+          return;
+        }
+        const manifest = readCustomLibraryManifestSync(projectDir);
+        sendJson(200, { ok: true, project_dir: projectDir, manifest });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/lib/module-status' && req.method === 'GET') {
+      try {
+        const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const projectDir =
+          reqUrl.searchParams.get('project_dir')?.trim() ||
+          reqUrl.searchParams.get('cwd')?.trim() ||
+          options.workspaceDir;
+        const taskId = reqUrl.searchParams.get('task_id')?.trim() ?? '';
+        if (!projectDir || !taskId) {
+          sendJson(400, { ok: false, error: '缺少 project_dir / cwd 或 task_id' });
+          return;
+        }
+        const status = await inspectModuleLibraryStatus(projectDir, taskId);
+        sendJson(status.ok ? 200 : 400, status);
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath.startsWith('/api/eda/lib/') && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const resolveLibProjectDir = (): string => {
+          const raw =
+            (typeof body.project_dir === 'string' && body.project_dir.trim()) ||
+            (typeof body.cwd === 'string' && body.cwd.trim()) ||
+            options.workspaceDir;
+          return raw;
+        };
+        if (urlPath === '/api/eda/lib/search-footprint') {
+          const readAuth = enforceAgentRbac({
+            allowedRoles: ['library', 'selection', 'orchestrator', 'audit', 'general'],
+            body,
+          });
+          if (!readAuth.ok) return;
+          if (!(await ensureEdaConnected())) {
+            sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口' });
+            return;
+          }
+          const result = await searchLibraryFootprints(bridge, body as unknown as SearchLibraryFootprintsInput);
+          sendJson(result.ok ? 200 : 400, result);
+          return;
+        }
+        if (urlPath === '/api/eda/lib/inspect') {
+          const readAuth = enforceAgentRbac({
+            allowedRoles: ['library', 'selection', 'orchestrator', 'audit', 'general'],
+            body,
+          });
+          if (!readAuth.ok) return;
+          if (!(await ensureEdaConnected())) {
+            sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口' });
+            return;
+          }
+          const projectDir = resolveLibProjectDir();
+          const result = await inspectLibraryItem(bridge, {
+            ...(body as unknown as InspectLibraryItemInput),
+            ...(projectDir ? { project_dir: projectDir } : {}),
+          });
+          sendJson(result.ok ? 200 : 400, result);
+          return;
+        }
+        if (urlPath === '/api/eda/lib/build-device') {
+          const libAuth = enforceAgentRbac({
+            allowedRoles: ['library', 'general'],
+            body,
+            requireIdentityAlways: true,
+          });
+          if (!libAuth.ok) return;
+          const projectDir = resolveLibProjectDir();
+          if (!projectDir) {
+            sendJson(400, { ok: false, error: '缺少 project_dir / cwd（且未找到活动项目目录）' });
+            return;
+          }
+          if (!(await ensureEdaConnected())) {
+            sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，请先打开嘉立创EDA专业版工程窗口' });
+            return;
+          }
+          const result = await withReqCanvasLock(() =>
+            buildCustomDevice(bridge, projectDir, body as unknown as BuildCustomDeviceInput),
+          );
+          sendJson(result.ok ? 200 : 400, result);
+          return;
+        }
+        if (urlPath === '/api/eda/lib/complete-module') {
+          const libAuth = enforceAgentRbac({
+            allowedRoles: ['library', 'general'],
+            body,
+            requireIdentityAlways: true,
+          });
+          if (!libAuth.ok) return;
+          const projectDir = resolveLibProjectDir();
+          if (!projectDir) {
+            sendJson(400, { ok: false, error: '缺少 project_dir / cwd（且未找到活动项目目录）' });
+            return;
+          }
+          const result = await completeModuleLibraryBuild(
+            projectDir,
+            body as unknown as CompleteModuleLibraryBuildInput,
+          );
+          sendJson(result.ok ? 200 : 400, result);
+          return;
+        }
+        sendJson(404, { ok: false, error: `未知建库接口: ${urlPath}` });
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });

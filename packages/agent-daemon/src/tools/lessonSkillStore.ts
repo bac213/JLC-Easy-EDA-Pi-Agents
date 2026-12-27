@@ -24,7 +24,7 @@ import { DatabaseSync } from './sqliteCompat.js';
 import { buildCjkBigrams, normalizeLcscId } from './partsMemoryStore.js';
 import { resolveMemoryDir, resolvePiHomeDir } from './toolsConfig.js';
 
-export type LessonStage = 'orchestrator' | 'selection' | 'script' | 'validate' | 'audit' | 'pcb';
+export type LessonStage = 'orchestrator' | 'selection' | 'library' | 'script' | 'validate' | 'audit' | 'pcb';
 export type LessonKind = 'pitfall' | 'guideline';
 export type LessonSeverity = 'caution' | 'blocker';
 export type LessonTrustLevel = 'candidate' | 'verified' | 'board_proven';
@@ -32,6 +32,7 @@ export type LessonTrustLevel = 'candidate' | 'verified' | 'board_proven';
 export const VALID_LESSON_STAGES: ReadonlySet<LessonStage> = new Set<LessonStage>([
   'orchestrator',
   'selection',
+  'library',
   'script',
   'validate',
   'audit',

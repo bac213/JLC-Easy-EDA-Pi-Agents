@@ -39,6 +39,7 @@ import {
   type RagPackGateDecision,
 } from './dualRagPacker.js';
 import type { ElectricalVerdict, ElectricalVerifyBatchResponse } from './electricalVerify.js';
+import { readCustomLibraryManifestSync } from './edaLibraryBuildService.js';
 import { clearToolsConfigCache, readToolsConfig } from './toolsConfig.js';
 
 function inferSubcircuitDomain(title: string, ports: CircuitYaml['ports']): ModuleDomain {
@@ -573,16 +574,43 @@ function evaluateLivePartsEvidence(params: {
   circuitYamlHash: string;
   now: number;
   maxAgeMs: number;
+  projectDir?: string;
 }): { ok: boolean; missing: string[]; verifiedLcscIds: string[] } {
   const missing: string[] = [];
   const verifiedLcscIds = new Set<string>();
   const expectedModHash = params.moduleContentHash.toLowerCase();
   const expectedYamlHash = params.circuitYamlHash.toLowerCase();
+  const customManifest = params.projectDir ? readCustomLibraryManifestSync(params.projectDir) : null;
 
   for (const comp of params.activeComps) {
     const ref = comp.ref.trim();
     const rawLcsc = typeof comp.lcsc === 'string' ? comp.lcsc.trim() : '';
     const isIc = /^(U|IC)\d*/i.test(ref);
+
+    if (comp.library_status === 'needs_build') {
+      missing.push(`custom_library_not_built:${ref}`);
+      continue;
+    }
+
+    if (comp.library_status === 'custom_built') {
+      const devUuid = (comp.eda_device_uuid ?? '').trim();
+      const libUuid = (comp.library_uuid ?? '').trim();
+      if (!devUuid || !libUuid) {
+        missing.push(`custom_device_uuid_or_library_missing:${ref}`);
+        continue;
+      }
+      if (customManifest) {
+        const hit = customManifest.entries.find(
+          (e) => e.device_uuid === devUuid && e.library_uuid === libUuid,
+        );
+        if (!hit) {
+          missing.push(`custom_device_unverified_in_manifest:${ref}(${devUuid})`);
+          continue;
+        }
+      }
+      verifiedLcscIds.add(`custom:${devUuid}`);
+      continue;
+    }
 
     if (!rawLcsc || !/^C\d+$/i.test(rawLcsc)) {
       missing.push(`lcsc_missing_or_invalid:${ref}`);
@@ -857,6 +885,7 @@ export async function harvestPassedSubcircuits(
         circuitYamlHash,
         now,
         maxAgeMs,
+        projectDir,
       });
       if (!partsEval.ok) modMissing.push(...partsEval.missing);
 
@@ -1196,7 +1225,23 @@ export function validateCircuitDesign(
     }
 
     const isIc = /^(U|IC)\d*/i.test(ref);
-    if (!comp.dnp && isIc && (!comp.lcsc || !comp.eda_device_uuid)) {
+    if (!comp.dnp && comp.library_status === 'needs_build') {
+      const hasName = Boolean(comp.part?.trim() || comp.custom_device_spec?.mpn?.trim() || comp.value?.trim());
+      if (!hasName) {
+        errors.push(`待建库器件 ${ref} 缺少型号/名称（请在 part 或 custom_device_spec.mpn 中标明）`);
+      }
+      if (!comp.pins || Object.keys(comp.pins).length === 0) {
+        warnings.push(`待建库器件 ${ref} 尚未声明 pins 引脚映射，建议补全以便 S2.5 建库专员核对`);
+      }
+      const spec = comp.custom_device_spec;
+      if (!spec?.datasheet_path && !spec?.source_note && !comp.note) {
+        warnings.push(`待建库器件 ${ref} 缺少 custom_device_spec.datasheet_path 或 source_note，S2.5 建库前需补齐手册/模块来源`);
+      }
+    } else if (!comp.dnp && comp.library_status === 'custom_built') {
+      if (!comp.eda_device_uuid?.trim() || !comp.library_uuid?.trim()) {
+        errors.push(`已建库器件 ${ref} (library_status=custom_built) 必须同时包含 eda_device_uuid 与 library_uuid`);
+      }
+    } else if (!comp.dnp && isIc && (!comp.lcsc || !comp.eda_device_uuid)) {
       const missing: string[] = [];
       if (!comp.lcsc) missing.push('lcsc');
       if (!comp.eda_device_uuid) missing.push('eda_device_uuid');
@@ -2209,6 +2254,335 @@ export async function setPlanTaskStatus(
   return { ok: true, task_id: taskId, status: nextStatus };
 }
 
+export interface NeedsBuildComponentSummary {
+  ref: string;
+  part?: string;
+  pkg?: string;
+  category: 'ic' | 'module' | 'connector' | 'other';
+  mpn?: string;
+  datasheet_path?: string;
+  pinout_page?: number;
+  land_pattern_page?: number;
+  source_note?: string;
+  pins?: Record<string, string>;
+  note?: string;
+}
+
+export interface ModuleLibraryStatusResult {
+  ok: boolean;
+  task_id: string;
+  ready: boolean;
+  needs_build: NeedsBuildComponentSummary[];
+  custom_built: Array<{
+    ref: string;
+    part?: string;
+    eda_device_uuid?: string;
+    library_uuid?: string;
+    tier?: number;
+    render_symbol_path?: string;
+    render_footprint_path?: string;
+    human_confirmed?: boolean;
+  }>;
+  error?: string;
+}
+
+export async function inspectModuleLibraryStatus(
+  projectDir: string,
+  taskId: string,
+): Promise<ModuleLibraryStatusResult> {
+  let safeId: string;
+  try {
+    safeId = sanitizeTaskId(taskId);
+  } catch (err) {
+    return {
+      ok: false,
+      task_id: taskId,
+      ready: false,
+      needs_build: [],
+      custom_built: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const circuitPath = path.join(projectDir, '.eda-agent', 'modules', safeId, 'circuit.yaml');
+  let circuitText: string;
+  try {
+    circuitText = await fs.readFile(circuitPath, 'utf8');
+  } catch {
+    return {
+      ok: false,
+      task_id: safeId,
+      ready: false,
+      needs_build: [],
+      custom_built: [],
+      error: `未找到模块 ${safeId} 的 circuit.yaml`,
+    };
+  }
+  let parsed: CircuitYaml;
+  try {
+    parsed = parseCircuitYaml(circuitText);
+  } catch (err) {
+    return {
+      ok: false,
+      task_id: safeId,
+      ready: false,
+      needs_build: [],
+      custom_built: [],
+      error: `circuit.yaml 解析失败: ${formatYamlValidationError(err)}`,
+    };
+  }
+
+  const needsBuild: NeedsBuildComponentSummary[] = [];
+  const customBuilt: ModuleLibraryStatusResult['custom_built'] = [];
+
+  for (const c of parsed.components) {
+    if (c.dnp) continue;
+    if (c.library_status === 'needs_build') {
+      needsBuild.push({
+        ref: c.ref,
+        ...(c.part ? { part: c.part } : {}),
+        ...(c.pkg ? { pkg: c.pkg } : {}),
+        category: c.custom_device_spec?.category ?? 'ic',
+        ...(c.custom_device_spec?.mpn ? { mpn: c.custom_device_spec.mpn } : {}),
+        ...(c.custom_device_spec?.datasheet_path ? { datasheet_path: c.custom_device_spec.datasheet_path } : {}),
+        ...(c.custom_device_spec?.pinout_page ? { pinout_page: c.custom_device_spec.pinout_page } : {}),
+        ...(c.custom_device_spec?.land_pattern_page ? { land_pattern_page: c.custom_device_spec.land_pattern_page } : {}),
+        ...(c.custom_device_spec?.source_note ? { source_note: c.custom_device_spec.source_note } : {}),
+        ...(c.pins ? { pins: c.pins } : {}),
+        ...(c.note ? { note: c.note } : {}),
+      });
+    } else if (c.library_status === 'custom_built') {
+      customBuilt.push({
+        ref: c.ref,
+        ...(c.part ? { part: c.part } : {}),
+        ...(c.eda_device_uuid ? { eda_device_uuid: c.eda_device_uuid } : {}),
+        ...(c.library_uuid ? { library_uuid: c.library_uuid } : {}),
+        ...(c.custom_device_spec?.tier ? { tier: c.custom_device_spec.tier } : {}),
+        ...(c.custom_device_spec?.render_symbol_path ? { render_symbol_path: c.custom_device_spec.render_symbol_path } : {}),
+        ...(c.custom_device_spec?.render_footprint_path ? { render_footprint_path: c.custom_device_spec.render_footprint_path } : {}),
+        ...(c.custom_device_spec?.human_confirmed !== undefined ? { human_confirmed: c.custom_device_spec.human_confirmed } : {}),
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    task_id: safeId,
+    ready: needsBuild.length === 0,
+    needs_build: needsBuild,
+    custom_built: customBuilt,
+  };
+}
+
+export interface CompleteModuleLibraryBuildInput {
+  task_id: string;
+  built_devices: Array<{
+    ref: string;
+    device_uuid: string;
+    library_uuid: string;
+    symbol_uuid?: string;
+    footprint_uuid?: string;
+    tier?: 1 | 2 | 3;
+    render_symbol_path?: string;
+    render_footprint_path?: string;
+    human_confirmed?: boolean;
+    note?: string;
+  }>;
+  summary?: string;
+}
+
+export interface CompleteModuleLibraryBuildResult {
+  ok: boolean;
+  task_id: string;
+  patched_refs: string[];
+  remaining_needs_build: string[];
+  all_ready: boolean;
+  circuit_yaml_path?: string;
+  warnings?: string[];
+  error?: string;
+}
+
+/**
+ * Atomically patch a module's `circuit.yaml` with server-verified custom devices built by S2.5 (`library`).
+ * Every `(device_uuid, library_uuid)` MUST exist in `.eda-agent/custom-lib/manifest.json` so S2.5 cannot
+ * fabricate unverified UUIDs.
+ */
+export async function completeModuleLibraryBuild(
+  projectDir: string,
+  input: CompleteModuleLibraryBuildInput,
+): Promise<CompleteModuleLibraryBuildResult> {
+  let safeId: string;
+  try {
+    safeId = sanitizeTaskId(input.task_id || '');
+  } catch (err) {
+    return {
+      ok: false,
+      task_id: input.task_id || '',
+      patched_refs: [],
+      remaining_needs_build: [],
+      all_ready: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const builtList = Array.isArray(input.built_devices) ? input.built_devices : [];
+  if (builtList.length === 0) {
+    return {
+      ok: false,
+      task_id: safeId,
+      patched_refs: [],
+      remaining_needs_build: [],
+      all_ready: false,
+      error: 'built_devices 不能为空，请传入本次已建库的器件列表 [{ ref, device_uuid, library_uuid }]',
+    };
+  }
+
+  const circuitPath = path.join(projectDir, '.eda-agent', 'modules', safeId, 'circuit.yaml');
+  let circuitText: string;
+  try {
+    circuitText = await fs.readFile(circuitPath, 'utf8');
+  } catch {
+    return {
+      ok: false,
+      task_id: safeId,
+      patched_refs: [],
+      remaining_needs_build: [],
+      all_ready: false,
+      error: `未找到模块 ${safeId} 的 circuit.yaml，无法回填器件 UUID`,
+    };
+  }
+
+  let parsed: CircuitYaml;
+  try {
+    parsed = parseCircuitYaml(circuitText);
+  } catch (err) {
+    return {
+      ok: false,
+      task_id: safeId,
+      patched_refs: [],
+      remaining_needs_build: [],
+      all_ready: false,
+      error: `circuit.yaml 解析失败: ${formatYamlValidationError(err)}`,
+    };
+  }
+
+  const manifest = readCustomLibraryManifestSync(projectDir);
+  const patchedRefs: string[] = [];
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  for (const item of builtList) {
+    const ref = String(item.ref ?? '').trim();
+    const devUuid = String(item.device_uuid ?? '').trim();
+    const libUuid = String(item.library_uuid ?? '').trim();
+    if (!ref || !devUuid || !libUuid) {
+      errors.push(`built_devices 项缺少 ref / device_uuid / library_uuid`);
+      continue;
+    }
+
+    const comp = parsed.components.find((c) => c.ref.trim().toUpperCase() === ref.toUpperCase());
+    if (!comp) {
+      errors.push(`模块 ${safeId} 的 circuit.yaml 中未找到位号 "${ref}"`);
+      continue;
+    }
+
+    const manifestHit = manifest.entries.find(
+      (e) => e.device_uuid === devUuid && e.library_uuid === libUuid,
+    );
+    if (!manifestHit) {
+      errors.push(
+        `位号 ${ref} 的器件 UUID (${devUuid} @ ${libUuid}) 未在 .eda-agent/custom-lib/manifest.json 中登记；请先通过 eda_lib_build_device 真实建库并校验通过`,
+      );
+      continue;
+    }
+
+    if (manifestHit.requires_human_review && item.human_confirmed !== true && !manifestHit.human_confirmed) {
+      warnings.push(
+        `位号 ${ref} (${manifestHit.device_name}, Tier ${manifestHit.tier}/${manifestHit.category}) 标记为需人工视觉确认，请确保已通过 ask_user 展示渲染图获用户确认`,
+      );
+    }
+
+    comp.eda_device_uuid = devUuid;
+    comp.library_uuid = libUuid;
+    comp.library_status = 'custom_built';
+    comp.custom_device_spec = {
+      category: comp.custom_device_spec?.category ?? manifestHit.category,
+      ...(comp.custom_device_spec ?? {}),
+      ...(manifestHit.mpn ? { mpn: manifestHit.mpn } : {}),
+      ...(manifestHit.datasheet_path ? { datasheet_path: manifestHit.datasheet_path } : {}),
+      ...(manifestHit.pinout_page ? { pinout_page: manifestHit.pinout_page } : {}),
+      ...(manifestHit.land_pattern_page ? { land_pattern_page: manifestHit.land_pattern_page } : {}),
+      ...(manifestHit.source_note ? { source_note: manifestHit.source_note } : {}),
+      tier: item.tier ?? manifestHit.tier,
+      symbol_uuid: item.symbol_uuid ?? manifestHit.symbol_uuid,
+      footprint_uuid: item.footprint_uuid ?? manifestHit.footprint_uuid,
+      ...(manifestHit.tier === 1
+        ? {
+            reused_footprint_uuid: manifestHit.footprint_uuid,
+            reused_footprint_lib: manifestHit.footprint_library_uuid,
+          }
+        : {}),
+      ...(item.render_symbol_path ?? manifestHit.render_symbol_path
+        ? { render_symbol_path: item.render_symbol_path ?? manifestHit.render_symbol_path }
+        : {}),
+      ...(item.render_footprint_path ?? manifestHit.render_footprint_path
+        ? { render_footprint_path: item.render_footprint_path ?? manifestHit.render_footprint_path }
+        : {}),
+      human_confirmed: item.human_confirmed === true || manifestHit.human_confirmed === true,
+    };
+    if (item.note?.trim()) {
+      comp.note = comp.note ? `${comp.note}；[S2.5建库] ${item.note.trim()}` : `[S2.5建库] ${item.note.trim()}`;
+    }
+    patchedRefs.push(comp.ref);
+  }
+
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      task_id: safeId,
+      patched_refs: [],
+      remaining_needs_build: parsed.components
+        .filter((c) => !c.dnp && c.library_status === 'needs_build')
+        .map((c) => c.ref),
+      all_ready: false,
+      error: `回填校验失败（未修改 circuit.yaml）: ${errors.join('；')}`,
+    };
+  }
+
+  const wsRefs = await collectWorkspaceExistingRefs(projectDir, safeId);
+  const report = validateCircuitDesign(parsed, {
+    existingRefsByOtherModules: wsRefs.ownerByRef,
+    occupiedNumsByPrefix: wsRefs.occupiedNumsByPrefix,
+  });
+  if (report.errors.length > 0) {
+    return {
+      ok: false,
+      task_id: safeId,
+      patched_refs: [],
+      remaining_needs_build: parsed.components
+        .filter((c) => !c.dnp && c.library_status === 'needs_build')
+        .map((c) => c.ref),
+      all_ready: false,
+      error: `回填后 circuit.yaml 校验未通过: ${report.errors.join('；')}`,
+    };
+  }
+
+  await fs.writeFile(circuitPath, stringifyCircuitYaml(parsed), 'utf8');
+
+  const remainingNeedsBuild = parsed.components
+    .filter((c) => !c.dnp && c.library_status === 'needs_build')
+    .map((c) => c.ref);
+
+  return {
+    ok: true,
+    task_id: safeId,
+    patched_refs: patchedRefs,
+    remaining_needs_build: remainingNeedsBuild,
+    all_ready: remainingNeedsBuild.length === 0,
+    circuit_yaml_path: circuitPath.replace(/\\/g, '/'),
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
+}
+
 export async function readModuleArtifactSummary(
   projectDir: string,
   taskId: string,
@@ -2220,6 +2594,9 @@ export async function readModuleArtifactSummary(
   stats?: CircuitValidationReport['stats'];
   plan_changes?: string[];
   ports?: string[];
+  needs_build_refs?: string[];
+  custom_built_refs?: string[];
+  needs_build_specs?: NeedsBuildComponentSummary[];
   error?: string;
 }> {
   let safeId: string;
@@ -2261,6 +2638,28 @@ export async function readModuleArtifactSummary(
   try {
     const parsed = parseCircuitYaml(circuitText);
     const report = validateCircuitDesign(parsed);
+    const needsBuildSpecs: NeedsBuildComponentSummary[] = [];
+    const customBuiltRefs: string[] = [];
+    for (const c of parsed.components) {
+      if (c.dnp) continue;
+      if (c.library_status === 'needs_build') {
+        needsBuildSpecs.push({
+          ref: c.ref,
+          ...(c.part ? { part: c.part } : {}),
+          ...(c.pkg ? { pkg: c.pkg } : {}),
+          category: c.custom_device_spec?.category ?? 'ic',
+          ...(c.custom_device_spec?.mpn ? { mpn: c.custom_device_spec.mpn } : {}),
+          ...(c.custom_device_spec?.datasheet_path ? { datasheet_path: c.custom_device_spec.datasheet_path } : {}),
+          ...(c.custom_device_spec?.pinout_page ? { pinout_page: c.custom_device_spec.pinout_page } : {}),
+          ...(c.custom_device_spec?.land_pattern_page ? { land_pattern_page: c.custom_device_spec.land_pattern_page } : {}),
+          ...(c.custom_device_spec?.source_note ? { source_note: c.custom_device_spec.source_note } : {}),
+          ...(c.pins ? { pins: c.pins } : {}),
+          ...(c.note ? { note: c.note } : {}),
+        });
+      } else if (c.library_status === 'custom_built') {
+        customBuiltRefs.push(c.ref);
+      }
+    }
     return {
       ok: true,
       exists: true,
@@ -2269,6 +2668,9 @@ export async function readModuleArtifactSummary(
       stats: report.stats,
       plan_changes: parsed.plan_changes,
       ports: parsed.ports.map((p) => `${p.name} (${p.dir}${p.spec ? `: ${p.spec}` : ''})`),
+      needs_build_refs: needsBuildSpecs.map((s) => s.ref),
+      custom_built_refs: customBuiltRefs,
+      ...(needsBuildSpecs.length > 0 ? { needs_build_specs: needsBuildSpecs } : {}),
     };
   } catch (err) {
     return {

@@ -5,6 +5,7 @@ import path from 'node:path';
 export const CANONICAL_AGENT_ROLES = [
   'orchestrator',
   'selection',
+  'library',
   'script',
   'audit',
   'pcb_handoff',
@@ -16,7 +17,7 @@ export const CANONICAL_AGENT_ROLES = [
 
 export type CanonicalAgentRole = (typeof CANONICAL_AGENT_ROLES)[number];
 
-export type AgentRoleStage = 'S1' | 'S2' | 'S3' | 'S4' | 'P1-P3' | 'P2' | 'P4' | 'general';
+export type AgentRoleStage = 'S1' | 'S2' | 'S2.5' | 'S3' | 'S4' | 'P1-P3' | 'P2' | 'P4' | 'general';
 
 export interface AgentRoleProfile {
   readonly role: CanonicalAgentRole;
@@ -60,12 +61,14 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
     allowedCapabilities: [
       'parts.search',
       'parts.datasheet',
+      'eda.lib.search',
       'knowledge.schemes.search',
       'eda.sch.electrical_verify',
       'workflow.artifact.selection',
     ],
     forbiddenCapabilities: [
       'eda.rpc.mutate',
+      'eda.lib.build',
       'eda.sch.place',
       'eda.sch.connect',
       'eda.sch.edit',
@@ -73,6 +76,33 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
       'pcb.handoff.save',
       'pcb.floorplan.write',
       'pcb.layout.edit',
+      'knowledge.lessons.feedback',
+    ],
+  },
+  library: {
+    role: 'library',
+    displayName: '器件与封装建库专员 (S2.5 Library)',
+    stage: 'S2.5',
+    canonicalStageRole: 'library',
+    allowedCapabilities: [
+      'eda.lib.search',
+      'eda.lib.build',
+      'parts.search',
+      'parts.datasheet',
+      'web.search',
+      'workflow.artifact.library',
+    ],
+    forbiddenCapabilities: [
+      'eda.rpc.mutate',
+      'eda.sch.place',
+      'eda.sch.connect',
+      'eda.sch.edit',
+      'eda.sch.tidy',
+      'eda.sch.electrical_verify',
+      'pcb.handoff.save',
+      'pcb.floorplan.write',
+      'pcb.layout.edit',
+      'pcb.review.submit',
       'knowledge.lessons.feedback',
     ],
   },
@@ -233,6 +263,8 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
     stage: 'general',
     canonicalStageRole: 'general',
     allowedCapabilities: [
+      'eda.lib.search',
+      'eda.lib.build',
       'eda.sch.electrical_verify',
       'pcb.handoff.save',
       'pcb.board_outline.set',

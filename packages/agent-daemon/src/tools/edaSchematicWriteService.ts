@@ -685,6 +685,8 @@ export interface ResolvedDeviceInfo {
   description?: string;
   otherProperty?: Record<string, unknown>;
   geometry?: SymbolGeometry;
+  /** Full search item from EasyEDA Pro (required by sch_PrimitiveComponent.create for project-library devices on v4.1.x). */
+  rawDeviceItem?: Record<string, unknown>;
 }
 
 function extractDeviceOtherProperty(item: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
@@ -940,26 +942,86 @@ async function resolveDevicesAndGeometries(
       libraryUuid: s.library_uuid?.trim() || LCSC_SYSTEM_LIBRARY_UUID,
     });
   }
+
+  // Lazy-loaded project-library index for EasyEDA Pro v4.1.x custom devices:
+  // lib_Device.get(uuid, 'project' | projUuid) throws on project-library devices, AND
+  // sch_PrimitiveComponent.create requires the full ILIB_DeviceSearchItem from lib_Device.search('', 'project')!
+  let projectLibItemsCache: Array<Record<string, unknown>> | null = null;
+  const loadProjectLibItems = async (): Promise<Array<Record<string, unknown>>> => {
+    if (projectLibItemsCache !== null) return projectLibItemsCache;
+    try {
+      const raw = (await bridge.callEda(
+        'lib_Device.search',
+        ['', 'project', [], undefined, 200, 1],
+        8000,
+      )) as unknown;
+      projectLibItemsCache = Array.isArray(raw)
+        ? raw.filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+        : [];
+    } catch {
+      try {
+        const raw = (await bridge.callEda('lib_Device.search', ['', 'project'], 8000)) as unknown;
+        projectLibItemsCache = Array.isArray(raw)
+          ? raw.filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+          : [];
+      } catch {
+        projectLibItemsCache = [];
+      }
+    }
+    return projectLibItemsCache;
+  };
+
   await Promise.all(
     directDevLookups.map(async (d) => {
-      try {
-        const item = (await bridge.callEda('lib_Device.get', [d.uuid, d.libraryUuid], 6000)) as
-          | Record<string, unknown>
-          | undefined;
-        const symRef = item ? extractSymbolRef(item) : {};
+      let item: Record<string, unknown> | undefined;
+      const isProjectHint = d.libraryUuid === 'project';
+      if (!isProjectHint) {
+        try {
+          item = (await bridge.callEda('lib_Device.get', [d.uuid, d.libraryUuid], 6000)) as
+            | Record<string, unknown>
+            | undefined;
+        } catch {
+          item = undefined;
+        }
+      }
+      if (item) {
+        const symRef = extractSymbolRef(item);
         byDeviceUuid.set(d.uuid, {
           uuid: d.uuid,
           libraryUuid: d.libraryUuid,
           symbolUuid: symRef.symbolUuid,
           symbolLibraryUuid: symRef.symbolLibraryUuid,
-          name: item ? str(item.name) : undefined,
+          name: str(item.name) || undefined,
           defaultValue: extractDeviceDefaultValue(item),
-          description: item ? str(item.description) || undefined : undefined,
+          description: str(item.description) || undefined,
           otherProperty: extractDeviceOtherProperty(item),
         });
-      } catch {
-        byDeviceUuid.set(d.uuid, { uuid: d.uuid, libraryUuid: d.libraryUuid });
+        return;
       }
+
+      // Fallback: check Project Library via lib_Device.search('', 'project')
+      const projItems = await loadProjectLibItems();
+      const projHit = projItems.find((p) => str(p.uuid) === d.uuid);
+      if (projHit) {
+        const symRef = extractSymbolRef(projHit);
+        const resolvedLibUuid = str(projHit.libraryUuid) || d.libraryUuid;
+        byDeviceUuid.set(d.uuid, {
+          uuid: d.uuid,
+          libraryUuid: resolvedLibUuid,
+          symbolUuid: symRef.symbolUuid,
+          // EasyEDA Pro v4.1.x: lib_Symbol.getGeometry(symUuid, concreteProjUuid) returns null,
+          // whereas literal 'project' returns the real pin geometry immediately.
+          symbolLibraryUuid: 'project',
+          name: str(projHit.name) || undefined,
+          defaultValue: extractDeviceDefaultValue(projHit),
+          description: str(projHit.description) || undefined,
+          otherProperty: extractDeviceOtherProperty(projHit),
+          rawDeviceItem: projHit,
+        });
+        return;
+      }
+
+      byDeviceUuid.set(d.uuid, { uuid: d.uuid, libraryUuid: d.libraryUuid });
     }),
   );
 
@@ -967,7 +1029,7 @@ async function resolveDevicesAndGeometries(
   const uniqueInfos = new Set<ResolvedDeviceInfo>([...byLcsc.values(), ...byDeviceUuid.values()]);
   await Promise.all(
     Array.from(uniqueInfos).map(async (info) => {
-      if (!info.symbolUuid) {
+      if (!info.symbolUuid && !info.rawDeviceItem) {
         try {
           const detail = (await bridge.callEda('lib_Device.get', [info.uuid, info.libraryUuid], 6000)) as
             | Record<string, unknown>
@@ -982,15 +1044,18 @@ async function resolveDevicesAndGeometries(
         }
       }
       if (!info.symbolUuid) return;
+      const fallbackLibs = info.rawDeviceItem
+        ? ['project', info.libraryUuid, LCSC_SYSTEM_LIBRARY_UUID]
+        : [info.libraryUuid, LCSC_SYSTEM_LIBRARY_UUID, 'project'];
       info.geometry = await getSymbolGeometry(
         bridge,
         info.symbolUuid,
         info.symbolLibraryUuid || info.libraryUuid,
         undefined,
-        [info.libraryUuid, LCSC_SYSTEM_LIBRARY_UUID],
+        fallbackLibs,
       );
       // If still unresolved (e.g. device libraryUuid differed from actual symbol libraryUuid), inspect lib_Device.get
-      if (!info.geometry && !info.symbolLibraryUuid) {
+      if (!info.geometry && !info.symbolLibraryUuid && !info.rawDeviceItem) {
         try {
           const detail = (await bridge.callEda('lib_Device.get', [info.uuid, info.libraryUuid], 6000)) as
             | Record<string, unknown>
@@ -2033,7 +2098,7 @@ export async function placeSchematicComponents(
         created = (await bridge.callEda(
           'sch_PrimitiveComponent.create',
           [
-            { uuid: dev.uuid, libraryUuid: dev.libraryUuid },
+            dev.rawDeviceItem ?? { uuid: dev.uuid, libraryUuid: dev.libraryUuid },
             x,
             y,
             resolvedSubPart || undefined,
