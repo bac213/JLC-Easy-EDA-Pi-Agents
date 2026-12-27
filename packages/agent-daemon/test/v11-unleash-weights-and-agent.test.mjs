@@ -925,7 +925,8 @@ test('6. PCB Auto-Switch, SCH->PCB Tab Restore, and Library 5 cli.open_or_switch
         const body = await callRes.json();
         assert.equal(body.ok, true);
 
-        // 6f. Full open EasyEDA CLI + Library 5 RAG rapid-tweak JS script (save + run component/track/autoroute tweaks!)
+        // 6f. Full open EasyEDA CLI + Library 5 RAG rapid-tweak JS script belongs to pcb_floorplan;
+        //     purified pcb_review MUST be 403-blocked from saving or running write cli_script!
         const saveTweakRes = await fetch(`${base}/api/eda/pcb/tools/save`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-eda-identity-token': tok },
@@ -944,6 +945,10 @@ test('6. PCB Auto-Switch, SCH->PCB Tab Restore, and Library 5 cli.open_or_switch
             `,
           }),
         });
+        if (role === 'pcb_review') {
+          assert.equal(saveTweakRes.status, 403, 'purified pcb_review MUST be 403-blocked from saving write cli_script');
+          continue;
+        }
         assert.equal(saveTweakRes.status, 200, `${role} MUST be able to save full-capability cli_script into Library 5 RAG`);
         const runTweakRes = await fetch(`${base}/api/eda/pcb/tools/run`, {
           method: 'POST',

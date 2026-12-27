@@ -50,6 +50,8 @@ import {
 import { runPcbFullAudit, type OfficialDrcInput } from './pcb/reviewAuditService.js';
 import { createPcbPatchService } from './pcb/pcbPatchService.js';
 import { createBlockFirstService } from './pcb/blockFirstService.js';
+import { createPcbDfmService, type PcbDfmCheckOptions } from './pcb/pcbDfmService.js';
+import { createPcbSimulateService, type PcbSimulateOptions } from './pcb/pcbSimulateService.js';
 import { PcbToolLibraryStore } from './tools/toolLibraryStore.js';
 import type { NativePcbOpInput } from './pcb/pcbApplyNativeOps.js';
 import type { PcbPatch } from './pcb/pcbPatch.js';
@@ -1014,6 +1016,14 @@ export async function startDaemon(
     patchService: pcbPatchService,
     toolStore: ownedToolStore,
   });
+  const pcbDfmService = createPcbDfmService({
+    patchService: pcbPatchService,
+    cli: options.pcbCliOverride ?? bridge,
+    lock: withCanvasLock,
+  });
+  const pcbSimulateService = createPcbSimulateService({
+    patchService: pcbPatchService,
+  });
   const chatProposals = createChatProposalStore();
   const getEdaEnvironment = createEdaEnvironment(bridge);
   const migration = createMigrationService({ piAgentDir, bridge, getEdaEnvironment });
@@ -1758,6 +1768,18 @@ export async function startDaemon(
       ticket?: string;
     };
 
+    // Read-only builtin CLI inspection tools allowed for purified `pcb_review` (zero write/micro-op CLI!)
+    const PCB_REVIEW_READONLY_CLI_TOOLS = new Set<string>([
+      'cli.open_or_switch_pcb',
+      'cli.board_info',
+      'cli.board_outline_read',
+      'cli.layers_stackup_read',
+      'cli.design_rules_summary',
+      'cli.components_summary_read',
+      'cli.components_geometry_read',
+      'cli.drc_ratlines_read',
+    ]);
+
     const resolveToolsRunAllowedRoles = (body: Record<string, unknown> | undefined): readonly string[] => {
       const modeRaw = typeof body?.mode === 'string' ? body.mode.trim() : '';
       const tid = typeof body?.tool_id === 'string' ? body.tool_id.trim() : '';
@@ -1774,7 +1796,8 @@ export async function startDaemon(
               : 'sandbox';
 
       if (inferredMode === 'cli_doc' || inferredMode === 'cli_script') {
-        return ['pcb_floorplan', 'pcb_review', 'general'];
+        // Purified 3-role architecture: full EasyEDA CLI & micro-ops belong to pcb_floorplan (NEVER pcb_review!)
+        return ['pcb_floorplan', 'general'];
       }
       if (inferredMode === 'sandbox' || hasScript) {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'general'];
@@ -1785,8 +1808,11 @@ export async function startDaemon(
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general'];
       }
       if (spec.kind === 'cli_script') {
-        // Full EasyEDA CLI + Library 5 RAG JS cli_script tools are open to both pcb_floorplan and pcb_review
-        return ['pcb_floorplan', 'pcb_review', 'general'];
+        // pcb_review may only execute allowlisted read-only inspection/tab-switch CLI recipes (never import/write scripts!)
+        if (PCB_REVIEW_READONLY_CLI_TOOLS.has(tid)) {
+          return ['pcb_floorplan', 'pcb_review', 'general'];
+        }
+        return ['pcb_floorplan', 'general'];
       }
       if (spec.kind === 'block') {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'general'];
@@ -1794,8 +1820,9 @@ export async function startDaemon(
       if (spec.kind === 'analyze') {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general'];
       }
-      // spec.kind === 'patch' (NEVER pcb_layout -> blocks staged patch forgery!)
-      return wantsApply ? ['pcb_review', 'general'] : ['pcb_floorplan', 'pcb_review', 'general'];
+      // spec.kind === 'patch' (routing/pour/silk/gloss/via): owned exclusively by pcb_floorplan & general!
+      // NEVER pcb_layout (blocks staged patch forgery) and NEVER pcb_review (pure review/landing gatekeeper, zero micro-ops!).
+      return ['pcb_floorplan', 'general'];
     };
 
     const resolveDefaultRoutePolicy = (
@@ -1915,11 +1942,9 @@ export async function startDaemon(
         if (routePath === '/api/eda/pcb/tools/save') {
           return {
             allowedRoles:
-              body?.kind === 'cli_script'
-                ? ['pcb_floorplan', 'pcb_review', 'general']
-                : body?.kind === 'patch'
-                  ? ['pcb_floorplan', 'general']
-                  : ['pcb_floorplan', 'pcb_layout', 'general'],
+              body?.kind === 'cli_script' || body?.kind === 'patch'
+                ? ['pcb_floorplan', 'general']
+                : ['pcb_floorplan', 'pcb_layout', 'general'],
           };
         }
         if (routePath === '/api/eda/pcb/tools/search') {
@@ -1939,7 +1964,11 @@ export async function startDaemon(
             checkModuleScope: true,
           };
         }
-        if (routePath === '/api/eda/pcb/patch') {
+        if (
+          routePath === '/api/eda/pcb/patch' ||
+          routePath === '/api/eda/pcb/dfm' ||
+          routePath === '/api/eda/pcb/simulate'
+        ) {
           return { allowedRoles: ['pcb_review', 'general'] };
         }
         if (routePath === '/api/eda/pcb/workorder/reconcile') {
@@ -5137,6 +5166,146 @@ export async function startDaemon(
       return;
     }
 
+    if (urlPath === '/api/eda/pcb/dfm' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const rbac = enforceAgentRbac({
+          allowedRoles: ['pcb_review', 'general'],
+          body,
+        });
+        if (!rbac.ok) {
+          return;
+        }
+        const cwd = resolveTrustedPcbCwd(body, rbac.resolved);
+        const session = typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+        const rawMaterial =
+          typeof body.board_material === 'string' && body.board_material.trim()
+            ? body.board_material.trim()
+            : typeof body.material === 'string' && body.material.trim()
+              ? body.material.trim()
+              : undefined;
+        const rawOuterOz =
+          typeof body.copper_weight_oz === 'number' && Number.isFinite(body.copper_weight_oz)
+            ? body.copper_weight_oz
+            : typeof body.outer_copper_oz === 'number' && Number.isFinite(body.outer_copper_oz)
+              ? body.outer_copper_oz
+              : undefined;
+        const rawInnerOz =
+          typeof body.inner_copper_weight_oz === 'number' && Number.isFinite(body.inner_copper_weight_oz)
+            ? body.inner_copper_weight_oz
+            : typeof body.inner_copper_oz === 'number' && Number.isFinite(body.inner_copper_oz)
+              ? body.inner_copper_oz
+              : undefined;
+        const rawSmt =
+          body.smt_tier === 'economic' || body.smt_tier === 'economy' || body.smt_standard === 'economy'
+            ? 'economy'
+            : body.smt_tier === 'standard' || body.smt_standard === 'standard'
+              ? 'standard'
+              : undefined;
+        const dfmOpts: PcbDfmCheckOptions = {
+          workspaceDir: cwd,
+          session,
+          ...(rawMaterial ? { material: rawMaterial } : {}),
+          ...(typeof body.board_thickness_mm === 'number' && Number.isFinite(body.board_thickness_mm)
+            ? { board_thickness_mm: body.board_thickness_mm }
+            : {}),
+          ...(rawOuterOz !== undefined ? { outer_copper_oz: rawOuterOz } : {}),
+          ...(rawInnerOz !== undefined ? { inner_copper_oz: rawInnerOz } : {}),
+          ...(rawSmt ? { smt_standard: rawSmt } : {}),
+          ...(typeof body.include_smt === 'boolean' ? { include_smt: body.include_smt } : {}),
+          ...(typeof body.allow_via_in_pad === 'boolean' ? { allow_via_in_pad: body.allow_via_in_pad } : {}),
+          ...(typeof body.check_same_net_pad_spacing_mm === 'number' && Number.isFinite(body.check_same_net_pad_spacing_mm)
+            ? { check_same_net_pad_spacing_mm: body.check_same_net_pad_spacing_mm }
+            : {}),
+          ...(body.open_in_external_dfm === 'none' ||
+          body.open_in_external_dfm === 'jlc' ||
+          body.open_in_external_dfm === 'cam350'
+            ? { open_in_external_dfm: body.open_in_external_dfm }
+            : {}),
+          ...(typeof body.external_dfm_path === 'string' && body.external_dfm_path.trim()
+            ? { external_dfm_path: body.external_dfm_path.trim() }
+            : {}),
+        };
+        const report = await pcbDfmService.runDfmCheck(dfmOpts);
+        sendJson(200, report);
+      } catch (e) {
+        if (e instanceof CanvasLockBusyError) {
+          sendJson(503, {
+            ok: false,
+            code: 'CANVAS_BUSY',
+            commit_state: 'NOT_COMMITTED',
+            holder_operation: e.holderOperation,
+            held_for_ms: e.heldForMs,
+            waited_ms: e.waitedMs,
+            queue_depth: e.queueDepth,
+            error: e.message,
+          });
+          return;
+        }
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/pcb/simulate' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const rbac = enforceAgentRbac({
+          allowedRoles: ['pcb_review', 'general'],
+          body,
+        });
+        if (!rbac.ok) {
+          return;
+        }
+        const cwd = resolveTrustedPcbCwd(body, rbac.resolved);
+        const session = typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+        const simOpts: PcbSimulateOptions = {
+          workspaceDir: cwd,
+          session,
+          ...(Array.isArray(body.analyses) ? { analyses: body.analyses as PcbSimulateOptions['analyses'] } : {}),
+          ...(typeof body.stackup_preset === 'string' && body.stackup_preset.trim()
+            ? { stackup_preset: body.stackup_preset.trim() as PcbSimulateOptions['stackup_preset'] }
+            : {}),
+          ...(typeof body.copper_weight_oz === 'number' && Number.isFinite(body.copper_weight_oz)
+            ? { copper_weight_oz: body.copper_weight_oz }
+            : {}),
+          ...(typeof body.ambient_temp_c === 'number' && Number.isFinite(body.ambient_temp_c)
+            ? { ambient_temp_c: body.ambient_temp_c }
+            : {}),
+          ...(Array.isArray(body.power_loads)
+            ? { power_loads: body.power_loads as PcbSimulateOptions['power_loads'] }
+            : {}),
+          ...(Array.isArray(body.diff_pairs)
+            ? { diff_pairs: body.diff_pairs as PcbSimulateOptions['diff_pairs'] }
+            : {}),
+          ...(Array.isArray(body.critical_nets)
+            ? { critical_nets: body.critical_nets as PcbSimulateOptions['critical_nets'] }
+            : {}),
+          ...(Array.isArray(body.power_dissipation)
+            ? { power_dissipation: body.power_dissipation as PcbSimulateOptions['power_dissipation'] }
+            : {}),
+        };
+        const report = await pcbSimulateService.runSimulation(simOpts);
+        sendJson(200, report);
+      } catch (e) {
+        if (e instanceof CanvasLockBusyError) {
+          sendJson(503, {
+            ok: false,
+            code: 'CANVAS_BUSY',
+            commit_state: 'NOT_COMMITTED',
+            holder_operation: e.holderOperation,
+            held_for_ms: e.heldForMs,
+            waited_ms: e.waitedMs,
+            queue_depth: e.queueDepth,
+            error: e.message,
+          });
+          return;
+        }
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
     if (urlPath === '/api/eda/pcb/tools/search' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
@@ -5278,11 +5447,9 @@ export async function startDaemon(
             : null;
         const rbac = enforceAgentRbac({
           allowedRoles:
-            kind === 'cli_script'
-              ? ['pcb_floorplan', 'pcb_review', 'general']
-              : kind === 'patch'
-                ? ['pcb_floorplan', 'general']
-                : ['pcb_floorplan', 'pcb_layout', 'general'],
+            kind === 'cli_script' || kind === 'patch'
+              ? ['pcb_floorplan', 'general']
+              : ['pcb_floorplan', 'pcb_layout', 'general'],
           body,
         });
         if (!rbac.ok) {

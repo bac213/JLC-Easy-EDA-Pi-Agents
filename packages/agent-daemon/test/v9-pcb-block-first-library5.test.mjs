@@ -1118,12 +1118,12 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     assert.equal(Buffer.from(packStaged.data.preview_png_base64, 'base64').subarray(0, 4).toString('hex'), '89504e47', 'Macro pack must emit valid PNG');
     assert.ok(mock.comps[0].x < 0, 'Sandbox pack MUST NOT mutate live PCB canvas!');
 
-    // Strict RBAC: pcb_floorplan MUST be 403-blocked from landing sandbox patches onto live PCB!
+    // Strict RBAC: pcb_floorplan MUST be 403-blocked from landing staged placement patches onto live PCB
+    // (only pcb_review owns /api/eda/pcb/patch apply/undo!), while routing/pour/silk tools/run ARE owned by pcb_floorplan!
     for (const [label, url, body] of [
       ['fp blocks/pack apply=true', '/api/eda/pcb/blocks/pack', { apply: true, cwd: tmpWs }],
       ['fp patch apply', '/api/eda/pcb/patch', { action: 'apply', staged_id: packStaged.data.staged_id, cwd: tmpWs }],
       ['fp patch undo', '/api/eda/pcb/patch', { action: 'undo', cwd: tmpWs }],
-      ['fp tools/run apply=true', '/api/eda/pcb/tools/run', { tool_id: 'pour.gnd_plane', apply: true, cwd: tmpWs }],
     ]) {
       const denied = await post(url, body, fpToken);
       assert.equal(denied.status, 403, `pcb_floorplan MUST be 403-blocked on ${label}, got ${denied.status}`);
@@ -1278,11 +1278,11 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     );
     assert.equal(doubleLand.status, 400, 'Double-applying an already applied staged_id MUST be rejected');
 
-    // pcb_review runs pour.gnd_plane + silk.auto_designators with apply=true
+    // pcb_floorplan runs pour.gnd_plane + silk.auto_designators with apply=true after placement lands
     const pour = await post(
       '/api/eda/pcb/tools/run',
       { tool_id: 'pour.gnd_plane', params: { net: 'GND', layers: [2] }, apply: true, cwd: tmpWs },
-      revToken,
+      fpToken,
     );
     assert.equal(pour.status, 200, `pour failed: ${JSON.stringify(pour.data)}`);
     assert.equal(pour.data.applied, true);
@@ -1292,7 +1292,7 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     const silk = await post(
       '/api/eda/pcb/tools/run',
       { tool_id: 'silk.auto_designators', apply: true, cwd: tmpWs },
-      revToken,
+      fpToken,
     );
     assert.equal(silk.status, 200);
     assert.equal(silk.data.applied, true);
@@ -1340,18 +1340,21 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     );
     assert.equal(evilExportFile.status, 400, 'Export filename traversal MUST be blocked');
 
-    // Strict RBAC: pcb_review stays blocked from sandbox block synthesis / direct pack apply=true / sandbox script saving,
-    // while full EasyEDA CLI (cli_script + tools/spec include_source + saving cli_script into Library 5 RAG) IS open to pcb_review!
+    // Strict RBAC: purified pcb_review is strictly ZERO micro-ops (only landing staged_id, official DRC/ratlines,
+    // DFM, post-layout simulation, read-only CLI inspection & analyze.*). Write cli_script, patch micro-ops,
+    // sandbox scripts, and tools/save MUST all be 403-blocked!
     const revSpecSrc = await post('/api/eda/pcb/tools/spec', { tool_id: 'cli.open_or_switch_pcb', include_source: true }, revToken);
-    assert.equal(revSpecSrc.status, 200, 'pcb_review MUST be able to inspect CLI tool source via tools/spec include_source=true');
-    const revCliRun = await post('/api/eda/pcb/tools/run', { mode: 'cli_script', script: 'return { ok: 1 };', cwd: tmpWs }, revToken);
-    assert.equal(revCliRun.status, 200, 'pcb_review MUST have full EasyEDA CLI access');
+    assert.equal(revSpecSrc.status, 200, 'pcb_review may still inspect tool specs');
     for (const [label, url, body] of [
       ['blocks/build', '/api/eda/pcb/blocks/build', { block_id: 'evil', refs: ['U1'], cwd: tmpWs }],
       ['blocks/pack apply=true', '/api/eda/pcb/blocks/pack', { apply: true, cwd: tmpWs }],
+      ['tools/run cli_script write', '/api/eda/pcb/tools/run', { mode: 'cli_script', script: 'return { ok: 1 };', cwd: tmpWs }],
+      ['tools/run patch apply (pour)', '/api/eda/pcb/tools/run', { mode: 'tool', tool_id: 'pour.gnd_plane', apply: true, cwd: tmpWs }],
+      ['tools/run patch dry_run (route)', '/api/eda/pcb/tools/run', { mode: 'tool', tool_id: 'route.rust_3d', params: { nets: ['SIG1'] }, cwd: tmpWs }],
       ['tools/run sandbox script', '/api/eda/pcb/tools/run', { mode: 'sandbox', script: 'return { ok: 1 };', cwd: tmpWs }],
       ['tools/run apply+script bypass', '/api/eda/pcb/tools/run', { apply: true, script: 'return { ok: 1 };', cwd: tmpWs }],
       ['tools/run apply+block bypass', '/api/eda/pcb/tools/run', { apply: true, tool_id: 'block.ic_star_micro', cwd: tmpWs }],
+      ['tools/save cli_script', '/api/eda/pcb/tools/save', { tool_id: 'cli.rev_evil', kind: 'cli_script', title: 'x', summary: 'x', script_source: 'return 1;' }],
       ['tools/save non-cli_script', '/api/eda/pcb/tools/save', { tool_id: 'script.x', kind: 'analyze', title: 'x', summary: 'x', script_source: 'return 1;' }],
     ]) {
       const denied = await post(url, body, revToken);

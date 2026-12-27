@@ -27,6 +27,13 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 - **Notice**: Bundled offline `index.html` and original notice preserved in [`packages/pinion-ui/public/vendor/easyeda-viewer/NOTICE.txt`](./packages/pinion-ui/public/vendor/easyeda-viewer/NOTICE.txt).
 - **Usage**: Zero-network local preview of `.eprj3` / `.esch2` / `.epcb2` schematics and PCBs inside Pinion UI.
 
+### EasyEDA JLC Order DFM Checker (`easyeda/eext-jlc-order-dfm-checker`)
+- **Upstream**: https://github.com/easyeda/eext-jlc-order-dfm-checker
+- **License**: Apache License 2.0
+- **Copyright**: Copyright 2024 JLCEDA (`support[#]lceda.cn`)
+- **Adapted Files**: [`packages/agent-daemon/src/pcb/jlcOrderDfmCore.ts`](./packages/agent-daemon/src/pcb/jlcOrderDfmCore.ts), [`packages/agent-daemon/src/pcb/pcbDfmService.ts`](./packages/agent-daemon/src/pcb/pcbDfmService.ts)
+- **Usage**: Official JLCPCB substrate/process standards (`FR4`, `HDI板`, `高频板`, `铝基板`, `铜基板`), SMT economy/standard specifications, capsule/stadium same-net pad spacing geometry, and the 18 PCB DFM + 7 SMT DFM rule definitions adapted for headless deterministic `Scene` evaluation inside `@eda-pi/agent-daemon`.
+
 ### `elysia395/dsh-wallpaper-engine` (UI Optical Inspiration & Adaptation)
 - **Upstream**: `elysia395/dsh-wallpaper-engine`
 - **License**: MIT License

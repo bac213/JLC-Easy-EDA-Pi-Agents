@@ -176,7 +176,7 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
   },
   pcb_floorplan: {
     role: 'pcb_floorplan',
-    displayName: 'PCB编排与非矩形拼板主脑 (Block-First PCB Orchestrator)',
+    displayName: 'PCB编排与布线施工主脑 (PCB Orchestrator & Implementer)',
     stage: 'P1-P3',
     canonicalStageRole: 'pcb_floorplan',
     allowedCapabilities: [
@@ -189,6 +189,8 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
       'pcb.tools.run.cli_doc',
       'pcb.tools.run.cli_script',
       'pcb.tools.run.sandbox',
+      'pcb.tools.run.patch',
+      'pcb.tools.run.analyze',
       'pcb.tools.save',
       'pcb.subsession.dispatch',
     ],
@@ -229,7 +231,7 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
   },
   pcb_review: {
     role: 'pcb_review',
-    displayName: 'PCB沙箱终审与唯一落盘闸门 (Block-First Review & Landing Gatekeeper)',
+    displayName: 'PCB纯终审、唯一落盘闸门与DFM/仿真签收官 (PCB Pure Review & Landing Gate)',
     stage: 'P4',
     canonicalStageRole: 'pcb_review',
     allowedCapabilities: [
@@ -242,10 +244,11 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
       'pcb.patch.ratlines',
       'pcb.patch.screenshot',
       'pcb.patch.export',
+      'pcb.patch.dfm_check',
+      'pcb.patch.simulate',
       'pcb.tools.search',
       'pcb.tools.spec',
-      'pcb.tools.run.cli_doc',
-      'pcb.tools.run.patch',
+      'pcb.tools.run.cli_readonly',
       'pcb.tools.run.analyze',
       'knowledge.lessons.feedback',
     ],
@@ -254,7 +257,9 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
       'eda.sch.place',
       'pcb.blocks.build',
       'pcb.blocks.pack',
+      'pcb.tools.run.patch',
       'pcb.tools.run.cli_script',
+      'pcb.tools.save',
     ],
   },
   general: {

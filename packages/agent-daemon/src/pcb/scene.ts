@@ -145,6 +145,21 @@ export type SceneTrack = {
   a: PointNm;
   b: PointNm;
 };
+export type SceneVia = {
+  id: string;
+  net: string;
+  xNm: number;
+  yNm: number;
+  holeNm: number;
+  diameterNm: number;
+  viaType?: number;
+};
+export type ScenePour = {
+  id: string;
+  net: string;
+  layer: number;
+  bounds: BoundsNm;
+};
 export type Scene = {
   // Local preview constraints, never part of the captured editor revision.
   assembly?: {ref:string;edges:number[]}[];
@@ -166,6 +181,10 @@ export type Scene = {
   parts: Body[]; obstacles: { id: string; type: string; net: string; layer: number; bounds: BoundsNm }[];
   /** Exact free signal-layer copper track segments (when available from `pcb_PrimitiveLine.getAll`). */
   tracks?: SceneTrack[];
+  /** Exact free board vias with drill hole & outer diameter (when available from `pcb_PrimitiveVia.getAll`). */
+  vias?: SceneVia[];
+  /** Copper pour metadata on live board (when available from `pcb_PrimitivePour.getAll` or obstacles). */
+  pours?: ScenePour[];
 };
 export function requireState(ok: unknown, why: string): asserts ok {
   if (!ok) throw new Error(why);
@@ -734,6 +753,54 @@ export async function readScene(
       }
     }
   }
+  // Best-effort read of exact free vias (drill hole & outer diameter for DFM & post-layout SI/PI).
+  const vias: SceneVia[] = [];
+  const freeViaIds = new Set<string>();
+  for (const o of obstacles) {
+    if (o.type === 'Via' && o.id) freeViaIds.add(o.id);
+  }
+  if (freeViaIds.size > 0 && typeof eda.pcb_PrimitiveVia?.getAll === 'function') {
+    try {
+      const rawAllVias = (await eda.pcb_PrimitiveVia.getAll()) ?? [];
+      for (const v of rawAllVias) {
+        if (!v || typeof v !== 'object') continue;
+        const id = typeof v.getState_PrimitiveId === 'function' ? String(v.getState_PrimitiveId.call(v) ?? '') : '';
+        if (!id || !freeViaIds.has(id)) continue;
+        const xMil = typeof v.getState_X === 'function' ? Number(v.getState_X.call(v)) : NaN;
+        const yMil = typeof v.getState_Y === 'function' ? Number(v.getState_Y.call(v)) : NaN;
+        const holeMil = typeof v.getState_HoleDiameter === 'function' ? Number(v.getState_HoleDiameter.call(v)) : NaN;
+        const diaMil = typeof v.getState_Diameter === 'function' ? Number(v.getState_Diameter.call(v)) : NaN;
+        if (!Number.isFinite(xMil) || !Number.isFinite(yMil) || !Number.isFinite(diaMil) || diaMil <= 0) continue;
+        const row = rows.get(id);
+        const net =
+          typeof v.getState_Net === 'function' && typeof v.getState_Net.call(v) === 'string'
+            ? String(v.getState_Net.call(v))
+            : (row?.net ?? '');
+        const viaTypeRaw =
+          typeof (v as unknown as { getState_ViaType?: () => unknown }).getState_ViaType === 'function'
+            ? Number((v as unknown as { getState_ViaType: () => unknown }).getState_ViaType())
+            : undefined;
+        const holeNm = Number.isFinite(holeMil) && holeMil > 0 ? nm(holeMil) : Math.max(100_000, Math.round(nm(diaMil) * 0.5));
+        vias.push({
+          id,
+          net: typeof net === 'string' ? net : '',
+          xNm: nm(xMil),
+          yNm: nm(yMil),
+          holeNm,
+          diameterNm: nm(diaMil),
+          ...(viaTypeRaw !== undefined && Number.isFinite(viaTypeRaw) ? { viaType: viaTypeRaw } : {}),
+        });
+      }
+    } catch {
+      /* optional metadata */
+    }
+  }
+  const pours: ScenePour[] = [];
+  for (const o of obstacles) {
+    if ((o.type === 'Pour' || o.type === 'Poured') && o.id) {
+      pours.push({ id: o.id, net: o.net, layer: o.layer, bounds: o.bounds });
+    }
+  }
   const outlineIdsArr = outlineIdSet.size > 1 ? [...outlineIdSet].sort() : undefined;
   return {
     target,
@@ -751,5 +818,7 @@ export async function readScene(
     silk: silk.sort(order),
     obstacles: obstacles.sort(order),
     ...(tracks.length > 0 ? { tracks: tracks.sort(order) } : {}),
+    ...(vias.length > 0 ? { vias: vias.sort(order) } : {}),
+    ...(pours.length > 0 ? { pours: pours.sort(order) } : {}),
   };
 }
