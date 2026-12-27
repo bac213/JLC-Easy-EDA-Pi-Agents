@@ -28,9 +28,22 @@ pub const FLAG_VIA: u16 = 0x8000;
 const BODY: u16 = 0x8000;
 const BUFFER_NM: i64 = 250_000;
 
-/// Cap each horizontal dimension to keep memory strictly bounded even on huge boards.
-/// `800 × 800` at 2 mil covers `40.64 mm × 40.64 mm`.
-pub const MAX_GRID_DIM: usize = 800;
+// Anisotropic low-impedance track-hugging & sliver-avoidance flags (1 byte/cell, lazily allocated).
+// - `1×pitch` flanking an orthogonal trunk gets HUG (0 extra impedance, overrides sliver).
+// - `1.5×pitch .. 3×pitch` wasted sliver band gets SLIVER (+2 impedance), encouraging parallel
+//   packing without adding ANY heuristic slack across open board areas!
+const HUG_STATIC_H: u8 = 0x01;
+const HUG_STATIC_V: u8 = 0x02;
+const HUG_DYN_H: u8 = 0x04;
+const HUG_DYN_V: u8 = 0x08;
+const SLIVER_STATIC_H: u8 = 0x10;
+const SLIVER_STATIC_V: u8 = 0x20;
+const SLIVER_DYN_H: u8 = 0x40;
+const SLIVER_DYN_V: u8 = 0x80;
+
+/// Cap each horizontal dimension to keep memory bounded while preserving <= 4 mil (101.6 um)
+/// precision on full 100 mm boards and full 2 mil (50.8 um) precision up to 60 mm windows.
+pub const MAX_GRID_DIM: usize = 1200;
 
 #[derive(Debug, Clone)]
 pub struct VoxelGrid3D {
@@ -52,6 +65,8 @@ pub struct VoxelGrid3D {
     /// 2D XY mask (`width * height`) forbidding through-hole vias on/overlapping any physical pad (Via-in-Pad ban).
     pub via_forbidden: Vec<u8>,
     preferences: Vec<Vec<u16>>,
+    /// Per-layer low-impedance parallel track-hugging grooves (`1×pitch` flanking horizontal/vertical trunks).
+    hug_lanes: Vec<Vec<u8>>,
 }
 
 impl VoxelGrid3D {
@@ -91,6 +106,7 @@ impl VoxelGrid3D {
             width,
             height,
             preferences: vec![Vec::new(); layers.len()],
+            hug_lanes: vec![Vec::new(); layers.len()],
             layers,
             base_cells: vec![0u16; total],
             dyn_cells: vec![0u16; total],
@@ -140,6 +156,117 @@ impl VoxelGrid3D {
             + self.present_occ.len() * std::mem::size_of::<u16>()
             + self.via_forbidden.len() * std::mem::size_of::<u8>()
             + self.preferences.iter().map(|v| v.len() * 2).sum::<usize>()
+            + self.hug_lanes.iter().map(|v| v.len()).sum::<usize>()
+    }
+
+    /// Preferred orthogonal waveguide axis for signal layer `z` on multi-layer boards:
+    /// `Some(true)` = Horizontal preferred (even layers: Top, Inner2, ...),
+    /// `Some(false)` = Vertical preferred (odd layers: Bottom on 2L / Inner1 / Bottom on 4L, ...),
+    /// `None` = single-layer board (isotropic H/V).
+    #[inline]
+    pub fn preferred_axis_for_layer(&self, z: usize) -> Option<bool> {
+        if self.layers.len() <= 1 {
+            None
+        } else {
+            Some(z % 2 == 0)
+        }
+    }
+
+    /// Paint low-impedance parallel track-hugging grooves flanking an orthogonal trace at `±lane_offset_nm`.
+    /// Later traces naturally pack side-by-side at `1×pitch`, preserving unbroken rectangular via fields.
+    pub fn paint_hugging_groove_segment(
+        &mut self,
+        z: usize,
+        a: PointNm,
+        b: PointNm,
+        lane_offset_nm: i64,
+        band_half_nm: i64,
+        is_dynamic: bool,
+    ) {
+        if z >= self.layers.len() || lane_offset_nm <= 0 {
+            return;
+        }
+        let is_horiz = a.y_nm == b.y_nm && (b.x_nm - a.x_nm).abs() >= 350_000;
+        let is_vert = a.x_nm == b.x_nm && (b.y_nm - a.y_nm).abs() >= 350_000;
+        if !is_horiz && !is_vert {
+            return;
+        }
+        let hug_flag = match (is_horiz, is_dynamic) {
+            (true, false) => HUG_STATIC_H,
+            (false, false) => HUG_STATIC_V,
+            (true, true) => HUG_DYN_H,
+            (false, true) => HUG_DYN_V,
+        };
+        let sliver_flag = match (is_horiz, is_dynamic) {
+            (true, false) => SLIVER_STATIC_H,
+            (false, false) => SLIVER_STATIC_V,
+            (true, true) => SLIVER_DYN_H,
+            (false, true) => SLIVER_DYN_V,
+        };
+        let layer = &mut self.hug_lanes[z];
+        if layer.is_empty() {
+            layer.resize(self.width * self.height, 0);
+        }
+        let half = band_half_nm.max(self.grid_nm / 2);
+        let sliver_lo = lane_offset_nm + half + self.grid_nm;
+        let sliver_hi = lane_offset_nm + lane_offset_nm + half;
+        let mut paint_band = |min_x: i64, max_x: i64, min_y: i64, max_y: i64, flag: u8| {
+            let x0 = (min_x - self.origin_x_nm).div_euclid(self.grid_nm);
+            let x1 = (max_x - self.origin_x_nm + self.grid_nm - 1).div_euclid(self.grid_nm);
+            let y0 = (min_y - self.origin_y_nm).div_euclid(self.grid_nm);
+            let y1 = (max_y - self.origin_y_nm + self.grid_nm - 1).div_euclid(self.grid_nm);
+            if x1 < 0 || y1 < 0 || x0 >= self.width as i64 || y0 >= self.height as i64 {
+                return;
+            }
+            let gx0 = x0.max(0) as usize;
+            let gx1 = x1.min((self.width - 1) as i64) as usize;
+            let gy0 = y0.max(0) as usize;
+            let gy1 = y1.min((self.height - 1) as i64) as usize;
+            for gy in gy0..=gy1 {
+                let row = gy * self.width;
+                for gx in gx0..=gx1 {
+                    layer[row + gx] |= flag;
+                }
+            }
+        };
+        if is_horiz {
+            let min_x = a.x_nm.min(b.x_nm);
+            let max_x = a.x_nm.max(b.x_nm);
+            paint_band(min_x, max_x, a.y_nm + lane_offset_nm - half, a.y_nm + lane_offset_nm + half, hug_flag);
+            paint_band(min_x, max_x, a.y_nm - lane_offset_nm - half, a.y_nm - lane_offset_nm + half, hug_flag);
+            paint_band(min_x, max_x, a.y_nm + sliver_lo, a.y_nm + sliver_hi, sliver_flag);
+            paint_band(min_x, max_x, a.y_nm - sliver_hi, a.y_nm - sliver_lo, sliver_flag);
+        } else {
+            let min_y = a.y_nm.min(b.y_nm);
+            let max_y = a.y_nm.max(b.y_nm);
+            paint_band(a.x_nm + lane_offset_nm - half, a.x_nm + lane_offset_nm + half, min_y, max_y, hug_flag);
+            paint_band(a.x_nm - lane_offset_nm - half, a.x_nm - lane_offset_nm + half, min_y, max_y, hug_flag);
+            paint_band(a.x_nm + sliver_lo, a.x_nm + sliver_hi, min_y, max_y, sliver_flag);
+            paint_band(a.x_nm - sliver_hi, a.x_nm - sliver_lo, min_y, max_y, sliver_flag);
+        }
+    }
+
+    /// Zero-slack sliver penalty (`+2`) when running parallel in the wasted `1.5×..2.5×pitch` gap
+    /// outside an existing trace (returns `0` inside a `1×pitch` hugging groove OR in open board space).
+    #[inline]
+    pub fn parallel_sliver_penalty(&self, z: usize, x: usize, y: usize, horizontal: bool) -> u32 {
+        let layer = match self.hug_lanes.get(z) {
+            Some(l) if !l.is_empty() => l,
+            _ => return 0,
+        };
+        let cell = layer[y * self.width + x];
+        let (hug_mask, sliver_mask) = if horizontal {
+            (HUG_STATIC_H | HUG_DYN_H, SLIVER_STATIC_H | SLIVER_DYN_H)
+        } else {
+            (HUG_STATIC_V | HUG_DYN_V, SLIVER_STATIC_V | SLIVER_DYN_V)
+        };
+        if (cell & hug_mask) != 0 {
+            0
+        } else if (cell & sliver_mask) != 0 {
+            2
+        } else {
+            0
+        }
     }
 
     /// Forbid placing any through-hole via whose outer copper radius (`via_radius_nm`)
@@ -472,6 +599,11 @@ impl VoxelGrid3D {
     pub fn clear_dynamic(&mut self) {
         self.dyn_cells.fill(0);
         self.present_occ.fill(0);
+        for layer in &mut self.hug_lanes {
+            for c in layer.iter_mut() {
+                *c &= HUG_STATIC_H | HUG_STATIC_V | SLIVER_STATIC_H | SLIVER_STATIC_V;
+            }
+        }
     }
 
     /// Stamp a routed trace voxel + its materialized clearance halo into `dyn_cells`.

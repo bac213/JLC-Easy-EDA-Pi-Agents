@@ -102,6 +102,10 @@ type Ends = [Option<BoundsNm>; 2];
 
 const NECK_NM: i64 = 150_000;
 const SMALL_JOG_NM: i64 = 100_000;
+/// Crisp 45° corner chamfer cap (0.60 mm): removes 90° acid traps without slashing across corridors.
+const CORNER_CHAMFER_MAX_NM: i64 = 600_000;
+/// Short lane-change 45° jog cap (1.50 mm) allowed ONLY on dominant straight trunks (`long >= 3 * short`).
+const LANE_JOG_MAX_NM: i64 = 1_500_000;
 
 fn end_cost(p: PointNm, q: PointNm, adjacent: Option<&PointNm>, pad: Option<BoundsNm>) -> i64 {
     let Some(b) = pad else { return 0 };
@@ -226,6 +230,12 @@ fn score(
         cost += 100_000;
     }
     let ortho_turn_pen = if has_t_end { 20 } else { 32 };
+    let total_span_x = (points[n - 1].x_nm - points[0].x_nm).abs();
+    let total_span_y = (points[n - 1].y_nm - points[0].y_nm).abs();
+    let total_long = total_span_x.max(total_span_y);
+    let total_short = total_span_x.min(total_span_y);
+    let allow_short_lane_jog = total_short <= LANE_JOG_MAX_NM && total_long >= 3 * total_short;
+    let pref_horiz = grid.preferred_axis_for_layer(z);
     let mut prev = None;
     for w in points.windows(2) {
         let dx = w[1].x_nm - w[0].x_nm;
@@ -236,10 +246,29 @@ fn score(
             cost += if px * dx + py * dy > 0 { 8 } else { ortho_turn_pen };
         }
         prev = Some((dx.signum(), dy.signum()));
-        cost += len * if diagonal { 14 } else { 10 } / grid.grid_nm;
+        let unit_cost: i64 = if diagonal {
+            if len <= CORNER_CHAMFER_MAX_NM || (allow_short_lane_jog && len <= LANE_JOG_MAX_NM) {
+                14
+            } else {
+                // High-impedance slash penalty matching A*: prevents smooth::polish from turning
+                // clean H/V trunks back into long diagonal corridor-cutting slashes!
+                if grid.layer_count() > 1 { 24 } else { 22 }
+            }
+        } else {
+            let horiz = dy == 0;
+            match pref_horiz {
+                Some(ph) if horiz != ph => 12,
+                _ => 10,
+            }
+        };
+        cost += len * unit_cost / grid.grid_nm;
+        let horiz = !diagonal && dy == 0;
         sample_segment(w[0], w[1], grid.grid_nm, |p| {
             let (x, y) = grid.world_to_cell_clamped(p.x_nm, p.y_nm);
             cost += i64::from(grid.preference_cost(z, x, y, net, diagonal));
+            if !diagonal {
+                cost += i64::from(grid.parallel_sliver_penalty(z, x, y, horiz));
+            }
         });
     }
     cost
@@ -291,11 +320,20 @@ fn shortcuts(a: PointNm, b: PointNm, ends: Ends, allow_ortho_l: bool, mut visit:
             (y - lead).min(x - tail)
         };
         let max_cut = x.min(y);
-        if allow_ortho_l || ends[0].is_none() || ends[1].is_none() {
-            // Allow pure orthogonal L-turn / T-branch stub when anchoring to a Steiner trunk, junction, or via
-            visit(&[a, corner, b]);
-        }
-        for diag in [cut, max_cut, max_cut / 2, max_cut / 4, 3 * max_cut / 4, 400_000] {
+        let allow_short_lane_jog = max_cut <= LANE_JOG_MAX_NM && x.max(y) >= 3 * max_cut;
+        // Always allow clean orthogonal L-turn alongside small 45° corner chamfers so H/V trunks
+        // preserve rectangular corridors and via fields instead of greedy max-length diagonal slashes.
+        let _ = allow_ortho_l;
+        visit(&[a, corner, b]);
+        let small_chamfers = [
+            350_000,
+            400_000,
+            500_000,
+            CORNER_CHAMFER_MAX_NM,
+            cut.min(CORNER_CHAMFER_MAX_NM),
+            max_cut.min(CORNER_CHAMFER_MAX_NM),
+        ];
+        for diag in small_chamfers {
             if diag <= 0 || diag > max_cut {
                 continue;
             }
@@ -311,10 +349,30 @@ fn shortcuts(a: PointNm, b: PointNm, ends: Ends, allow_ortho_l: bool, mut visit:
             };
             visit(&[a, p, q, b]);
         }
+        if allow_short_lane_jog {
+            for diag in [cut, max_cut] {
+                if diag <= CORNER_CHAMFER_MAX_NM || diag > max_cut {
+                    continue;
+                }
+                let mut p = corner;
+                if horizontal {
+                    p.x_nm -= dx.signum() * diag;
+                } else {
+                    p.y_nm -= dy.signum() * diag;
+                }
+                let q = PointNm {
+                    x_nm: p.x_nm + dx.signum() * diag,
+                    y_nm: p.y_nm + dy.signum() * diag,
+                };
+                visit(&[a, p, q, b]);
+            }
+        }
     }
-    // Also consider leaving and entering along parallel axes.
-    for k in [2, 1, 3] {
-        if x != y {
+    // Also consider leaving and entering along parallel axes ONLY for short lane-change jogs
+    // (small parallel-rail offsets `<= 1.5 mm` along a `>= 3:1` straight trunk).
+    let max_cut = x.min(y);
+    if x != y && max_cut <= LANE_JOG_MAX_NM && x.max(y) >= 3 * max_cut {
+        for k in [2, 1, 3] {
             let mut p = a;
             let mut q = b;
             let extra = (x - y).abs();
@@ -391,17 +449,13 @@ pub(super) fn polish(
             other_incident_dirs(tracks, start, end, &first.net, first.layer, *pts.last().unwrap());
         let orig_acute = has_junction_or_bend_acute(&pts, &start_others, &end_others);
         let mut best = score(&pts, grid, z, net, ends, has_t_end, &start_others, &end_others);
-        // Whole run first, then just the two off-grid ends if the middle
-        // must wind around an obstacle. Bound the work for long paths.
-        for pass in 0..3 {
+        // Whole run first, then the two off-grid ends, then a local sliding-window pass over
+        // interior corners so middle-of-trace 90° corners and tiny <=0.26mm micro-jogs
+        // (e.g. `45° -> 0.15mm vert -> 90° horiz`) are cleanly chamfered or straightened too!
+        let mut try_window = |pts: &mut Vec<PointNm>, best: &mut i64, lo: usize, hi: usize| -> bool {
             let last = pts.len() - 1;
-            let (lo, hi) = match pass {
-                0 => (0, last),
-                1 => (0, last.min(4)),
-                _ => (last.saturating_sub(4), last),
-            };
-            if (pass > 0 && last <= 4) || pts[lo] == pts[hi] {
-                continue;
+            if lo >= hi || hi > last || pts[lo] == pts[hi] {
+                return false;
             }
             let mut improved = None;
             let local = [
@@ -416,7 +470,7 @@ pub(super) fn polish(
                 candidate.extend_from_slice(&pts[hi + 1..]);
                 candidate.dedup();
                 let candidate = super::simplify_collinear(&candidate);
-                if candidate.len() < 2 || candidate.len() > pts.len().max(4) {
+                if candidate.len() < 2 || candidate.len() > pts.len().max(4) + 1 {
                     return;
                 }
                 // Never introduce an acute (< 90°) bend or Y-fork junction!
@@ -425,13 +479,69 @@ pub(super) fn polish(
                     return;
                 }
                 let cost = score(&candidate, grid, z, net, ends, has_t_end, &start_others, &end_others);
-                if cost < best && path.windows(2).all(|w| check.clear(w[0], w[1])) {
+                if cost < *best && path.windows(2).all(|w| check.clear(w[0], w[1])) {
                     improved = Some(candidate);
-                    best = cost;
+                    *best = cost;
                 }
             });
             if let Some(new) = improved {
-                pts = new;
+                *pts = new;
+                true
+            } else {
+                false
+            }
+        };
+
+        for pass in 0..3 {
+            let last = pts.len() - 1;
+            let (lo, hi) = match pass {
+                0 => (0, last),
+                1 => (0, last.min(4)),
+                _ => (last.saturating_sub(4), last),
+            };
+            if pass > 0 && last <= 4 {
+                continue;
+            }
+            try_window(&mut pts, &mut best, lo, hi);
+        }
+
+        // Sliding-window interior gloss pass (bounded work): clean 90° sharp bends & <=0.26mm micro-jogs
+        // anywhere along longer multi-bend polylines.
+        let mut idx = 0usize;
+        let mut gloss_guard = 0usize;
+        while idx + 2 < pts.len() && gloss_guard < 32 {
+            let mut changed = false;
+            // Try 3-segment (4-vertex) window first to collapse `45° -> micro-stub -> 90°` in one clean miter
+            if idx + 3 < pts.len() {
+                let mid_seg = pts[idx + 1..=idx + 2]
+                    .windows(2)
+                    .next()
+                    .map(|w| (w[1].x_nm - w[0].x_nm).abs().max((w[1].y_nm - w[0].y_nm).abs()))
+                    .unwrap_or(i64::MAX);
+                let has_sharp = pts[idx..=idx + 3].windows(3).any(|w| {
+                    let v1x = i128::from(w[1].x_nm - w[0].x_nm);
+                    let v1y = i128::from(w[1].y_nm - w[0].y_nm);
+                    let v2x = i128::from(w[2].x_nm - w[1].x_nm);
+                    let v2y = i128::from(w[2].y_nm - w[1].y_nm);
+                    v1x * v2x + v1y * v2y == 0
+                });
+                if mid_seg <= 300_000 || has_sharp {
+                    gloss_guard += 1;
+                    changed = try_window(&mut pts, &mut best, idx, idx + 3);
+                }
+            }
+            if !changed && idx + 2 < pts.len() {
+                let v1x = i128::from(pts[idx + 1].x_nm - pts[idx].x_nm);
+                let v1y = i128::from(pts[idx + 1].y_nm - pts[idx].y_nm);
+                let v2x = i128::from(pts[idx + 2].x_nm - pts[idx + 1].x_nm);
+                let v2y = i128::from(pts[idx + 2].y_nm - pts[idx + 1].y_nm);
+                if v1x * v2x + v1y * v2y == 0 {
+                    gloss_guard += 1;
+                    changed = try_window(&mut pts, &mut best, idx, idx + 2);
+                }
+            }
+            if !changed {
+                idx += 1;
             }
         }
         let template = first.clone();
