@@ -938,15 +938,17 @@ test('Seed subcircuit modules & 10 classic pitfall cards load idempotently, supp
     }),
   });
   try {
-    // 1. Seed subcircuit modules loaded & idempotent (16 handcrafted + 490 Apache-2.0 v4mod golden modules)
+    // 1. Seed subcircuit modules loaded & idempotent (696 Apache-2.0 v4mod golden modules)
     const allMods = mods.listModules({ limit: 200 });
-    assert.equal(allMods.length, 200, `expected 200-capped page from 506 merged seed modules, got ${allMods.length}`);
+    assert.equal(allMods.length, 200, `expected 200-capped page from 696 seed modules, got ${allMods.length}`);
     const reseed = mods.seedDefaultModules(seedModPath);
     assert.equal(reseed.seeded, 0);
     assert.ok(reseed.skipped >= 400, `expected >= 400 skipped on idempotent reseed, got ${reseed.skipped}`);
+    const targetModId = allMods[0].module_id;
+    const deleteModId = allMods[1].module_id;
 
     // Unreceipted PATCH cannot elevate to board_proven (P0-02 guard); must stay candidate until receipt is committed
-    const patched = mods.patchModule('seed-ldo-rt9013-5v-3v3', {
+    const patched = mods.patchModule(targetModId, {
       trust_level: 'board_proven',
       key_tradeoffs: '已打板实测温升正常',
     });
@@ -956,7 +958,7 @@ test('Seed subcircuit modules & 10 classic pitfall cards load idempotently, supp
 
     // Valid VerificationReceipt bound to patched.content_hash promotes to board_proven
     const commitRes = mods.commitVerifiedModule({
-      moduleId: 'seed-ldo-rt9013-5v-3v3',
+      moduleId: targetModId,
       sourceContentHash: patched.content_hash,
       boardEvidenceContentHash: patched.content_hash,
       targetTrust: 'board_proven',
@@ -977,12 +979,12 @@ test('Seed subcircuit modules & 10 classic pitfall cards load idempotently, supp
     assert.equal(commitRes.ok, true);
     assert.equal(commitRes.promoted, true);
     assert.equal(commitRes.trust_level, 'board_proven');
-    const promoted = mods.getModule('seed-ldo-rt9013-5v-3v3');
+    const promoted = mods.getModule(targetModId);
     assert.ok(promoted);
     assert.equal(promoted.trust_level, 'board_proven');
     assert.equal(promoted.key_tradeoffs, '已打板实测温升正常');
-    assert.equal(mods.deleteModule('seed-i2c-pullup-3v3'), true);
-    assert.equal(mods.getModule('seed-i2c-pullup-3v3'), null);
+    assert.equal(mods.deleteModule(deleteModId), true);
+    assert.equal(mods.getModule(deleteModId), null);
 
     // 2. 10 classic pitfall cards + 1 builtin pitfall + 5 guideline cards
     const allPitfalls = lessons.listLessons(false).filter((l) => l.kind === 'pitfall');

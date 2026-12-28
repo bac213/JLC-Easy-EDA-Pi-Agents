@@ -83,7 +83,7 @@ bun run release
 | **8 只猫串行上下文卸载** | 核心是**无损的串行工作流上下文卸载**：过程垃圾随独立**子会话**丢弃，真源契约无损接力；硬件岗位边界清晰可**按站配不同模型省钱**，且**每站都是人可随时插手干预的子会话**（非黑盒） |
 | **搜索 & PDF 小巧思** | 博查/Serper/Gemini Grounding/智谱意图路由 + 冷却熔断 + 登录墙拦截 + Jina 兜底；PDF URL 哈希缓存 + 拦截 `read` 误吞 + **原生切片 / 白底 PNG 双模视觉精读** |
 | **7 个本地 ONNX 模型** | `OXME v4.0.0-apache2` 纯宽松 Apache-2.0 从零训练（`3,682` 开源仓 / `5,967` 板卡，SPDX 台账随包附带），内置 DirectML / CPU 免 Python 推理 |
-| **双向量模型 + 5 大 RAG 沉淀库** | 离线 INT8 `EmbeddingGemma 2` + `GTE Reranker`（`RRF k=60` + `0.55` 闸门），驱动私有物料记忆 / 公开目录雷达（`69.9 MB` 种子）/ `schema v4.1.0` 蒸馏方案库 / `65` 卡 + `1,500` 高频缺陷库 / `28` 内置工具沙盒库 |
+| **双向量模型 + 5 大 RAG 沉淀库** | 离线 INT8 `EmbeddingGemma 2` + `GTE Reranker`（`RRF k=60` + `0.55` 闸门），驱动私有物料记忆 / 公开目录雷达（`69.9 MB` 种子）/ `oxme-v1.0.0` 蒸馏方案库 / `65` 卡 + `240` 条精选高频缺陷 / `28` 内置工具沙盒库 |
 | **纯安全 Rust 内核** | `72` 文件 / `42,512` 行零依赖 `#![forbid(unsafe_code)]` Rust：3D 体素布线（禁盘中孔 / 八向颈缩 / 正交阻抗）、等长、`<0.2ms` MNA、SI/PI 审计、`Sense v3` |
 | **三层隔离沙盒 & DFM** | `worker_threads` 64 MB 堆 + 纯 VM-Realm JS 沙盒、SCH 跨块锚点沙盒、PCB `(0,0)` 积木沙盒；3 层嘉立创 DFM（18+7+4 项）+ 5 大只读后仿真套件 |
 | **审计、语义 Git & 纯 Bun CI** | `16 KB` 上下文无损卸载、`cotGuard` 上下文工程（`gated` 零开销按需注入 / 4 协议 Prefill 自愈 / `32k` 熔断折叠重跑）、`.eprj3` 语义级 Git、`opsLedger` 哈希链 & `audit-bundle` 复现包、零 Node.js GitHub Actions CI |
