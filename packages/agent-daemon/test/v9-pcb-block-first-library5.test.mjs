@@ -1329,13 +1329,18 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     // Red-Team P0-2: Export path traversal MUST be rejected even for pcb_review!
     const evilExportDir = await post(
       '/api/eda/pcb/patch',
-      { action: 'export', export_kind: 'gerber', output_dir: 'C:\\Windows\\Temp\\evil-export', cwd: tmpWs },
+      { action: 'export', export_kind: 'gerber', output_dir: path.resolve(os.tmpdir(), 'evil-export'), cwd: tmpWs },
       revToken,
     );
     assert.equal(evilExportDir.status, 400, 'Export outside .eda-agent/pcb-exports MUST be blocked');
     const evilExportFile = await post(
       '/api/eda/pcb/patch',
-      { action: 'export', export_kind: 'gerber', file_name: '..\\..\\pwn.zip', cwd: tmpWs },
+      {
+        action: 'export',
+        export_kind: 'gerber',
+        file_name: process.platform === 'win32' ? '..\\..\\pwn.zip' : '../../pwn.zip',
+        cwd: tmpWs,
+      },
       revToken,
     );
     assert.equal(evilExportFile.status, 400, 'Export filename traversal MUST be blocked');
