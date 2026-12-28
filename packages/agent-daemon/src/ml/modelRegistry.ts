@@ -1279,6 +1279,10 @@ export async function testNeuralRuntime(
   } else if (requestedProviders.includes('directml') && !requestedProviders.includes('cuda') && !hasDirectMl) {
     hint =
       '当前 onnxruntime 运行时未包含 DmlExecutionProvider，推理已自动回退；如需 DirectML 加速请安装 onnxruntime-directml，或将推理设备改为 cuda / auto。';
+  } else if (wantsGpu && smokeInfer?.ok && smokeInfer.providerUsed === 'cpu') {
+    hint = isBuiltinNode
+      ? '当前内置 onnxruntime-node 运行时在冒烟推理时已回退至 CPU（可能缺少可用 GPU / CUDA 驱动）；如需 NVIDIA CUDA 加速请在设置中检查驱动或配置安装有 onnxruntime-gpu 的 Python 路径。'
+      : '当前 Python onnxruntime 在冒烟推理时已回退至 CPU（可能缺少可用 GPU / CUDA 驱动），请检查驱动与 onnxruntime-gpu 安装或切换为 directml / auto。';
   } else if (!smokeInfer && opts?.modelId && reg.isModelDisabled(opts.modelId)) {
     hint = `指定测试模型 ${opts.modelId} 已在设置中禁用，跳过冒烟推理。`;
   }
