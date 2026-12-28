@@ -47,6 +47,25 @@ function tempWorkspace() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'eda-ctx-offload-'));
 }
 
+// Run all registered tool_result listeners in registration order (registerCotGuard observes raw
+// telemetry before handleToolResultOffload transforms/offloads the result).
+function createToolResultDispatcher(handlers) {
+  const list = handlers.get('tool_result') ?? [];
+  assert.ok(list.length >= 1, 'expected at least one tool_result handler');
+  return (event, ctx) => {
+    let current = event;
+    let lastResult;
+    for (const fn of list) {
+      const res = fn(current, ctx);
+      if (res !== undefined) {
+        lastResult = res;
+        current = { ...current, ...res };
+      }
+    }
+    return lastResult;
+  };
+}
+
 test('serializeYamlWithSections produces valid YAML 1.2 with exact 1-based section line numbers', () => {
   const sample = {
     ok: true,
@@ -517,7 +536,7 @@ test('eda-tools extension registers hooks cleanly and tool_result offloads overs
     assert.ok(handlers.has('session_tree'));
     assert.ok(handlers.has('before_agent_start'));
 
-    const toolResultHandler = handlers.get('tool_result')[0];
+    const toolResultHandler = createToolResultDispatcher(handlers);
     const bigText = JSON.stringify({
       ok: true,
       method: 'sch_PrimitiveComponent.getAll',
@@ -565,7 +584,7 @@ test('tool_result intercepts built-in read on PDF binaries and redirects to pdf_
     };
     const registerExt = typeof extMod.default === 'function' ? extMod.default : extMod.default?.default;
     registerExt(mockPi);
-    const toolResultHandler = handlers.get('tool_result')[0];
+    const toolResultHandler = createToolResultDispatcher(handlers);
 
     const pdfGarbage = '%PDF-1.7\n%\u00e2\u00e3\u00cf\u00d3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n\u0000\u0001\u0002binary';
 
@@ -1355,7 +1374,7 @@ test('P1-08 & P1-09 & P1-10 & P2-04 & P2-06: Track B error semantics, blocker pr
     assert.ok(handlers.has('session_before_switch'));
     assert.ok(handlers.has('session_before_fork'));
 
-    const toolResultHook = handlers.get('tool_result')[0];
+    const toolResultHook = createToolResultDispatcher(handlers);
 
     // 4a. P1-09: Huge 3x140-pin eda_sch_place result MUST NOT be clobbered by tool_result hook
     const hugePlace = JSON.stringify({

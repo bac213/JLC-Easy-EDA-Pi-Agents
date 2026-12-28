@@ -1,0 +1,809 @@
+import type { Static } from "typebox";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { compactJson } from "../offload";
+import { slimUpdatePlanResult } from "../interactiveSlim";
+import {
+  type EdaToolEnv,
+  type EdaToolRuntime,
+  CUSTOM_OPTION_RE,
+  asTextResult,
+  raceWithAbort,
+} from "./runtime";
+
+export const updatePlanParams = Type.Object({
+  plan_yaml: Type.String({
+    description: "符合 PlanYamlSchema 的完整 YAML 1.2 文本（含 project / version / tasks）",
+  }),
+  plan_md: Type.Optional(
+    Type.String({
+      description: "同步更新给人和下游 Agent 阅读的 Markdown 总体架构与拆分说明",
+    }),
+  ),
+});
+
+export async function executeUpdatePlan(
+  rt: EdaToolRuntime,
+  params: Static<typeof updatePlanParams>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  const result = (await rt.postJson(
+    "/api/workflow/plan",
+    {
+      cwd: ctx.cwd,
+      plan_yaml: params.plan_yaml,
+      plan_md: params.plan_md,
+    },
+    25000,
+    signal,
+  )) as { ok?: boolean; [k: string]: unknown };
+  if (!result || result.ok === false) {
+    return asTextResult(result, true);
+  }
+  const slim = slimUpdatePlanResult(result);
+  return {
+    content: [{ type: "text" as const, text: compactJson(slim) }],
+    details: result,
+  };
+}
+
+export function buildSubsessionParams(env: EdaToolEnv) {
+  return Type.Object({
+    action:
+      env.agentRole === "pcb_floorplan"
+        ? Type.Union(
+            [
+              Type.Literal("dispatch"),
+              Type.Literal("status"),
+              Type.Literal("message"),
+              Type.Literal("close"),
+            ],
+            {
+              description:
+                "操作类型：dispatch（派发 pcb_layout / pcb_review 或缺失 brief 时的 project audit）、status（查子会话进度与回执，默认隐藏已关闭子会话）、message（向直属子会话发返工/跟进指令）、close（归档/关闭废弃或已完成子会话，避免污染列表）",
+            },
+          )
+        : Type.Union(
+            [
+              Type.Literal("dispatch"),
+              Type.Literal("handoff_to_pcb"),
+              Type.Literal("status"),
+              Type.Literal("message"),
+              Type.Literal("lock"),
+              Type.Literal("close"),
+            ],
+            {
+              description:
+                "操作类型：dispatch（派发子会话）、handoff_to_pcb（SCH 交棒 PCB：在 PCB 分组下新建独立顶层 PCB 编排主会话，SCH 编排随后退场）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）、lock（SCH 验收锁定选型）、close（归档/关闭废弃子会话）",
+            },
+          ),
+    task_id: Type.Optional(
+      Type.String({
+        description: "dispatch(selection/library/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit/pcb_*) 与 handoff_to_pcb 可省略",
+      }),
+    ),
+    role: Type.Optional(
+      env.agentRole === "orchestrator"
+        ? Type.Union(
+            [
+              Type.Literal("selection"),
+              Type.Literal("library"),
+              Type.Literal("script"),
+              Type.Literal("audit"),
+            ],
+            {
+              description:
+                "dispatch 必填：SCH 子会话角色（selection S2 选型 / library S2.5 按需建库 / script S3 画图 / audit S4 终审与建档；向 PCB 交棒请直接用 action='handoff_to_pcb'）",
+            },
+          )
+        : env.agentRole === "pcb_floorplan"
+          ? Type.Union(
+              [Type.Literal("pcb_layout"), Type.Literal("pcb_review"), Type.Literal("audit")],
+              {
+                description:
+                  "dispatch 必填：PCB 子会话角色（pcb_layout 局部异形成块 / pcb_review 沙箱终审与唯一落盘闸门 / audit 仅在外部手绘图缺 pcb-brief.yaml 时补建档）",
+              },
+            )
+          : Type.Union(
+              [
+                Type.Literal("selection"),
+                Type.Literal("library"),
+                Type.Literal("script"),
+                Type.Literal("audit"),
+                Type.Literal("pcb_floorplan"),
+                Type.Literal("pcb_layout"),
+                Type.Literal("pcb_review"),
+              ],
+              {
+                description:
+                  "dispatch 必填：派发角色（SCH 侧：selection / library / script / audit；PCB 侧：pcb_layout / pcb_review；SCH 向 PCB 交棒用 action='handoff_to_pcb'）",
+              },
+            ),
+    ),
+    audit_scope: Type.Optional(
+      Type.Union([Type.Literal("page"), Type.Literal("project")], {
+        description: "dispatch(role='audit') 可选：'page'（单页完工整理与审计）或 'project'（全工程跨页整体审计）",
+      }),
+    ),
+    brief: Type.Optional(
+      Type.String({
+        description:
+          "dispatch / handoff_to_pcb 可选：补充约束、用户偏好、关键设计摘要、推荐板框信息或位号起始建议",
+      }),
+    ),
+    target_page: Type.Optional(
+      Type.String({ description: "dispatch(script/audit) 可选：目标原理图页名称，如 P1_Power_USB" }),
+    ),
+    rework: Type.Optional(
+      Type.Boolean({
+        description:
+          "dispatch / handoff_to_pcb 可选：设为 true 允许针对已完成/已锁定/超80轮旧子会话或中断任务新开干净会话返工",
+      }),
+    ),
+    ...(env.agentRole !== "orchestrator"
+      ? {
+          module_id: Type.Optional(
+            Type.String({ description: "dispatch(pcb_layout) 必填：绑定的 PCB 模块拼块 ID（如 T1-power / T2-mcu / T3-io）" }),
+          ),
+          staged_id: Type.Optional(
+            Type.String({ description: "dispatch(pcb_review) 推荐：由 eda_pcb_block_pack 生成的待审沙箱暂存单 ID" }),
+          ),
+          refs: Type.Optional(
+            Type.Array(Type.String(), {
+              description: "dispatch(pcb_layout) 可选：显式指定该拼块负责的器件位号清单（拆分模块或自定义 module_id 时使用）",
+            }),
+          ),
+          ...(env.legacyPcbGates || env.agentRole === "general"
+            ? {
+                dispatch_epoch: Type.Optional(
+                  Type.Number({ description: "仅旧版兼容：工单代次标识" }),
+                ),
+                region_box: Type.Optional(
+                  Type.Object(
+                    {
+                      x: Type.Optional(Type.Number()),
+                      y: Type.Optional(Type.Number()),
+                      w: Type.Optional(Type.Number()),
+                      h: Type.Optional(Type.Number()),
+                      minXMm: Type.Optional(Type.Number()),
+                      minYMm: Type.Optional(Type.Number()),
+                      maxXMm: Type.Optional(Type.Number()),
+                      maxYMm: Type.Optional(Type.Number()),
+                    },
+                    { description: "仅旧版兼容：参考目标区域尺寸提示（mm）" },
+                  ),
+                ),
+              }
+            : {}),
+        }
+      : {}),
+    session_id: Type.Optional(
+      Type.String({ description: "message / close 必填：目标子会话 ID（可从 status 获取）" }),
+    ),
+    prompt: Type.Optional(
+      Type.String({ description: "message 必填：发给子会话的返工/补充指令" }),
+    ),
+    reason: Type.Optional(
+      Type.String({ description: "close 可选：归档关闭原因说明（如「已回退工程并重开新终审」）" }),
+    ),
+    force: Type.Optional(
+      Type.Boolean({ description: "close 可选：目标子会话仍在 working/awaiting 时是否强制中止并关闭，默认 false" }),
+    ),
+    include_closed: Type.Optional(
+      Type.Boolean({ description: "status 可选：是否同时返回已 close 归档的历史子会话，默认 false" }),
+    ),
+    provider: Type.Optional(
+      Type.String({ description: "dispatch / handoff_to_pcb 可选：临时覆盖角色默认 Provider" }),
+    ),
+    model: Type.Optional(
+      Type.String({ description: "dispatch / handoff_to_pcb 可选：临时覆盖角色默认 Model ID" }),
+    ),
+  });
+}
+
+export async function executeSubsession(
+  rt: EdaToolRuntime,
+  params: Static<ReturnType<typeof buildSubsessionParams>>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  const result = (await rt.postPinionJson(
+    "/api/eda/subsession",
+    {
+      action: params.action,
+      parent_session_id: rt.env.currentSessionId || undefined,
+      cwd: ctx.cwd,
+      task_id: params.task_id,
+      role: params.role,
+      audit_scope: params.audit_scope,
+      brief: params.brief,
+      target_page: params.target_page,
+      rework: params.rework,
+      module_id: params.module_id,
+      dispatch_epoch: params.dispatch_epoch,
+      staged_id: params.staged_id,
+      refs: params.refs,
+      region_box: params.region_box,
+      session_id: params.session_id,
+      prompt: params.prompt,
+      reason: params.reason,
+      force: params.force,
+      include_closed: params.include_closed,
+      provider: params.provider,
+      model: params.model,
+    },
+    45000,
+    signal,
+  )) as { ok?: boolean };
+  return asTextResult(result, result?.ok === false);
+}
+
+export function buildSubmitArtifactParams(env: EdaToolEnv) {
+  return env.agentRole === "audit"
+    ? Type.Object({
+        summary: Type.Optional(Type.String({ description: "简明审计结论摘要（finalize=true 时必填）" })),
+        report_md: Type.Optional(
+          Type.String({
+            description:
+              "Markdown 审计报告正文或分段内容（支持多次 write_mode='replace'|'append' 分段写入；finalize=true 时可省略以直接提交已暂存文件）",
+          }),
+        ),
+        audit_scope: Type.Union([Type.Literal("page"), Type.Literal("project")], {
+          description: "审计范围：'page'（单页审计）或 'project'（全工程整体审计）",
+        }),
+        verdict: Type.Union(
+          [Type.Literal("pass"), Type.Literal("pass_with_warnings"), Type.Literal("fail")],
+          {
+            description:
+              "'pass'（全部通过）、'pass_with_warnings'（无 P0 阻断但有优化建议）、'fail'（存在 P0 电气错线/缺件/未解溢页需返工）",
+          },
+        ),
+        target_page: Type.Optional(
+          Type.String({ description: "本次审计的原理图页名（单页审计必填）" }),
+        ),
+        task_id: Type.Optional(
+          Type.String({ description: "单页审计（audit_scope='page'）单任务页必填（多任务页改传 task_ids）；全工程审计可省略" }),
+        ),
+        task_ids: Type.Optional(
+          Type.Array(Type.String(), {
+            description: "单页审计（audit_scope='page'）关联多个任务模块时必填，如 ['T1-power', 'T2-mcu']（用于精准作用域晋级与子电路收割）",
+          }),
+        ),
+        write_mode: Type.Optional(
+          Type.Union([Type.Literal("replace"), Type.Literal("append")], {
+            description: "写入模式：'replace'（覆盖，默认）或 'append'（在原文件末尾追加下一段）",
+          }),
+        ),
+        finalize: Type.Optional(
+          Type.Boolean({
+            description: "是否正式归档并唤醒主会话：默认 true；分段写入中间步骤请传 false",
+          }),
+        ),
+        electrical_report: Type.Optional(
+          Type.Union(
+            [
+              Type.String({ description: "服务端 eda_sch_electrical_verify 签发的 reportId 简写" }),
+              Type.Object({
+                reportId: Type.String({ description: "服务端签发的电气验证 reportId" }),
+                taskId: Type.Optional(Type.String()),
+                moduleId: Type.Optional(Type.String()),
+                contentHash: Type.Optional(Type.String()),
+              }),
+            ],
+            { description: "可选：服务端签发的物理电气验证回执（传 reportId 或带作用域对象）" },
+          ),
+        ),
+        electrical_reports: Type.Optional(
+          Type.Array(
+            Type.Union([
+              Type.String(),
+              Type.Object({
+                reportId: Type.String(),
+                taskId: Type.Optional(Type.String()),
+                moduleId: Type.Optional(Type.String()),
+                contentHash: Type.Optional(Type.String()),
+              }),
+            ]),
+            { description: "可选：多模块物理电气验证回执数组" },
+          ),
+        ),
+        verification_checks: Type.Optional(Type.Record(Type.String(), Type.Any())),
+        lcsc_verified_parts: Type.Optional(
+          Type.Union([Type.Array(Type.Record(Type.String(), Type.Any())), Type.Record(Type.String(), Type.Any())], {
+            description: "可选：服务端/立创实时核验的器件库存与 UUID 证据数组（用于将收割模块晋级为 verified）",
+          }),
+        ),
+      })
+    : env.agentRole === "script"
+      ? Type.Object({
+          task_id: Type.String({
+            description: "必填：plan.yaml 中的任务 ID，如 T1-power",
+          }),
+          summary: Type.Optional(
+            Type.String({ description: "简明施工与回读验收摘要（finalize=true 时推荐必填）" }),
+          ),
+          design_md: Type.Optional(
+            Type.String({
+              description:
+                "可选：要追加到 modules/<task_id>/design.md 末尾的详细施工与回读自检记录（严禁覆写正文或修改 circuit.yaml）",
+            }),
+          ),
+          write_mode: Type.Optional(
+            Type.Union([Type.Literal("append")], {
+              description: "施工记录固定追加写入（append），绝不覆写选型正文",
+            }),
+          ),
+          finalize: Type.Optional(
+            Type.Boolean({
+              description: "是否标记任务 completed 并自动唤醒主会话：默认 true；分段追加时传 false",
+            }),
+          ),
+        })
+      : env.agentRole === "orchestrator"
+        ? Type.Object({
+            task_id: Type.String({
+              description: "必填：plan.yaml 中的任务 ID，如 T1-power",
+            }),
+            summary: Type.Optional(Type.String({ description: "简明修订摘要（finalize=true 时推荐必填）" })),
+            circuit_yaml: Type.Optional(
+              Type.String({
+                description:
+                  "符合 CircuitYamlSchema 的 YAML 1.2 文本或分片（支持 finalize=false 分步暂存；finalize=true 时若已暂存可省略）",
+              }),
+            ),
+            design_md: Type.Optional(
+              Type.String({
+                description: "Markdown 设计说明或分片（支持 finalize=false 分步暂存）",
+              }),
+            ),
+            write_mode: Type.Optional(
+              Type.Union([Type.Literal("replace"), Type.Literal("append")], {
+                description: "单文件写入模式：'replace'（覆盖，默认）或 'append'（末尾追加）",
+              }),
+            ),
+            finalize: Type.Optional(
+              Type.Boolean({
+                description: "是否执行最终校验并保持原任务状态：默认 true；分步写大文件时先传 false 暂存",
+              }),
+            ),
+          })
+        : Type.Object({
+          task_id: Type.String({
+            description: "必填：plan.yaml 中的任务 ID，如 T1-power",
+          }),
+          summary: Type.Optional(Type.String({ description: "简明交付/修订结论摘要（finalize=true 时推荐必填）" })),
+          circuit_yaml: Type.Optional(
+            Type.String({
+              description:
+                "符合 CircuitYamlSchema 的 YAML 1.2 文本或分片（支持 finalize=false + write_mode='replace'|'append' 分多次写入；若之前已分步写完，最后 finalize=true 时可省略）",
+            }),
+          ),
+          design_md: Type.Optional(
+            Type.String({
+              description:
+                "Markdown 设计说明或分片（支持 finalize=false + write_mode='replace'|'append' 分多次写入；若之前已分步写完，最后 finalize=true 时可省略并自动保留已落盘内容）",
+            }),
+          ),
+          write_mode: Type.Optional(
+            Type.Union([Type.Literal("replace"), Type.Literal("append")], {
+              description: "单文件写入模式：'replace'（覆盖，默认）或 'append'（在文件末尾追加，保留缩进与换行）",
+            }),
+          ),
+          finalize: Type.Optional(
+            Type.Boolean({
+              description:
+                "是否执行最终校验、流转状态并唤醒主会话：默认 true；分步写大文件时先传 false 暂存，全部写完后再传 true 正式交付；已有暂存文件时可省略本次分片做幂等重试",
+            }),
+          ),
+          electrical_report: Type.Optional(
+            Type.Union(
+              [
+                Type.String({ description: "服务端 eda_sch_electrical_verify 签发的 reportId 简写" }),
+                Type.Object({
+                  reportId: Type.String({ description: "服务端签发的电气验证 reportId" }),
+                  taskId: Type.Optional(Type.String()),
+                  moduleId: Type.Optional(Type.String()),
+                  contentHash: Type.Optional(Type.String()),
+                }),
+              ],
+              { description: "S2 正式交付推荐：传入 eda_sch_electrical_verify 签发的同版 reportId（供下游 S4 收割验证复用）" },
+            ),
+          ),
+          electrical_reports: Type.Optional(
+            Type.Array(
+              Type.Union([
+                Type.String(),
+                Type.Object({
+                  reportId: Type.String(),
+                  taskId: Type.Optional(Type.String()),
+                  moduleId: Type.Optional(Type.String()),
+                  contentHash: Type.Optional(Type.String()),
+                }),
+              ]),
+            ),
+          ),
+          verification_checks: Type.Optional(Type.Record(Type.String(), Type.Any())),
+          lcsc_verified_parts: Type.Optional(
+            Type.Union([Type.Array(Type.Record(Type.String(), Type.Any())), Type.Record(Type.String(), Type.Any())], {
+              description: "可选：立创实时核验器件库存与 UUID 证据数组",
+            }),
+          ),
+        });
+}
+
+export async function executeSubmitArtifact(
+  rt: EdaToolRuntime,
+  params: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  const unfinished = params.finalize !== false && await rt.script?.beforeSubmit({ cwd: ctx.cwd, signal });
+  if (unfinished) return asTextResult(unfinished, true);
+  let resolvedTaskId = typeof params.task_id === "string" ? params.task_id.trim() : "";
+  if (!resolvedTaskId && rt.env.agentRole !== "audit") {
+    const yamlText = typeof params.circuit_yaml === "string" ? params.circuit_yaml : "";
+    const m = yamlText.match(/^\s*task_id\s*:\s*["']?([^"'\r\n#]+)["']?/m);
+    if (m?.[1]?.trim()) resolvedTaskId = m[1].trim();
+    else if (process.env.EDA_TASK_ID?.trim()) resolvedTaskId = process.env.EDA_TASK_ID.trim();
+  }
+  const normalizeElecRef = (raw: unknown): Record<string, unknown> | undefined => {
+    if (typeof raw === "string" && raw.trim()) {
+      return { reportId: raw.trim(), ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}) };
+    }
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return raw as Record<string, unknown>;
+    }
+    return undefined;
+  };
+  const normalizedElectricalReport = normalizeElecRef(params.electrical_report);
+  const normalizedElectricalReports = Array.isArray(params.electrical_reports)
+    ? params.electrical_reports.map(normalizeElecRef).filter((x): x is Record<string, unknown> => Boolean(x))
+    : undefined;
+  const result = (await rt.postJson(
+    "/api/workflow/artifact",
+    {
+      cwd: ctx.cwd,
+      task_id: resolvedTaskId,
+      ...(Array.isArray(params.task_ids) && params.task_ids.length > 0
+        ? { task_ids: params.task_ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0) }
+        : {}),
+      role: rt.env.agentRole,
+      circuit_yaml: params.circuit_yaml,
+      design_md: params.design_md,
+      report_md: params.report_md,
+      audit_scope: params.audit_scope,
+      target_page: params.target_page,
+      verdict: params.verdict,
+      summary: typeof params.summary === "string" ? params.summary : "",
+      write_mode:
+        rt.env.agentRole === "script"
+          ? "append"
+          : params.write_mode === "append"
+            ? "append"
+            : "replace",
+      finalize: params.finalize !== false,
+      ...(normalizedElectricalReport ? { electrical_report: normalizedElectricalReport } : {}),
+      ...(normalizedElectricalReports && normalizedElectricalReports.length > 0
+        ? { electrical_reports: normalizedElectricalReports }
+        : {}),
+      ...(params.verification_checks &&
+      typeof params.verification_checks === "object" &&
+      !Array.isArray(params.verification_checks)
+        ? { verification_checks: params.verification_checks }
+        : {}),
+      ...(Array.isArray(params.lcsc_verified_parts) ||
+      (params.lcsc_verified_parts && typeof params.lcsc_verified_parts === "object")
+        ? { lcsc_verified_parts: params.lcsc_verified_parts }
+        : {}),
+    },
+    25000,
+    signal,
+  )) as {
+    ok?: boolean;
+    finalized?: boolean;
+    task_id?: string;
+    status?: string;
+    verdict?: string;
+    new_status?: string;
+    circuit_yaml_path?: string;
+    design_md_path?: string;
+    report_md_path?: string;
+    warnings?: string[];
+    [k: string]: unknown;
+  };
+
+  // Hook: when a selection/script/audit subsession finishes its FINAL deliverable
+  // (never on intermediate `finalize: false` staged chunks!), schedule parent wakeup.
+  if (
+    result?.ok === true &&
+    result?.finalized !== false &&
+    (rt.env.agentRole === "selection" || rt.env.agentRole === "script" || rt.env.agentRole === "audit") &&
+    rt.env.currentSessionId
+  ) {
+    try {
+      const cb = (await rt.postPinionJson(
+        "/api/eda/subsession",
+        {
+          action: "notify_parent",
+          session_id: rt.env.currentSessionId,
+          cwd: ctx.cwd,
+          task_id: resolvedTaskId || result.task_id || "",
+          role: rt.env.agentRole,
+          summary: params.summary,
+          new_status: result.status ?? result.new_status,
+          verdict: result.verdict ?? params.verdict,
+          audit_scope: params.audit_scope,
+          target_page: params.target_page,
+          circuit_yaml_path: result.circuit_yaml_path,
+          design_md_path: result.design_md_path,
+          report_md_path: result.report_md_path,
+          warnings: result.warnings,
+        },
+        5000,
+        signal,
+      )) as { ok?: boolean; notified?: boolean; parent_session_id?: string };
+      if (cb?.notified) {
+        result.parent_callback_scheduled = true;
+      }
+    } catch {
+      // Non-fatal: artifact is already persisted on disk
+    }
+  }
+
+  return asTextResult(result, result?.ok === false);
+}
+
+export const askUserParams = Type.Object({
+  title: Type.Optional(
+    Type.String({
+      description: "整体决策卡片标题（例如 'QSD_LO 页 3 个关键设计点拍板'）；单题模式时作为问题标题",
+    }),
+  ),
+  questions: Type.Optional(
+    Type.Array(
+      Type.Object({
+        id: Type.Optional(Type.String({ description: "可选问题标识，如 q1 / adc_domain" })),
+        question: Type.String({ description: "具体问题描述" }),
+        options: Type.Array(Type.String(), {
+          minItems: 1,
+          description: "该问题的候选方案列表（系统会自动提供自定义输入与最终补充说明，无需手写“其他”）",
+        }),
+        multi_select: Type.Optional(
+          Type.Boolean({ description: "是否允许多选，默认 false（单选）" }),
+        ),
+        allow_custom: Type.Optional(
+          Type.Boolean({ description: "是否允许自定义输入，默认 true" }),
+        ),
+      }),
+      {
+        minItems: 1,
+        description: "一次提出 1 个或多个问题（推荐使用）",
+      },
+    ),
+  ),
+  options: Type.Optional(
+    Type.Array(Type.String(), {
+      minItems: 1,
+      description: "单题兼容字段：未传 questions 时，配合 title 提供候选方案列表",
+    }),
+  ),
+  multi_select: Type.Optional(
+    Type.Boolean({ description: "单题兼容字段：是否允许多选，默认 false" }),
+  ),
+  allow_custom: Type.Optional(
+    Type.Boolean({ description: "单题兼容字段：是否允许自定义输入，默认 true" }),
+  ),
+});
+
+export async function executeAskUser(
+  rt: EdaToolRuntime,
+  params: Static<typeof askUserParams>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  if (signal?.aborted) {
+    return asTextResult({ ok: false, aborted: true, error: "操作已被用户停止" }, true);
+  }
+  if (!ctx.hasUI) {
+    return asTextResult(
+      { ok: false, error: "当前会话无交互 UI，请在回复文本中直接向用户列出问题与选项等待回复。" },
+      true,
+    );
+  }
+
+  type NormalizedQuestion = {
+    id: string;
+    question: string;
+    options: string[];
+    multi_select: boolean;
+    allow_custom: boolean;
+  };
+
+  const cleanOptions = (rawOpts: string[]) => {
+    const filtered = rawOpts.map((o) => o.trim()).filter((o) => o && !CUSTOM_OPTION_RE.test(o));
+    return filtered.length > 0 ? filtered : rawOpts.map((o) => o.trim()).filter(Boolean);
+  };
+
+  const questions: NormalizedQuestion[] = [];
+  if (Array.isArray(params.questions) && params.questions.length > 0) {
+    params.questions.forEach((q, idx) => {
+      const opts = cleanOptions(q.options ?? []);
+      if (!q.question?.trim() || opts.length === 0) return;
+      questions.push({
+        id: q.id?.trim() || `q${idx + 1}`,
+        question: q.question.trim(),
+        options: opts,
+        multi_select: Boolean(q.multi_select),
+        allow_custom: q.allow_custom !== false,
+      });
+    });
+  } else if (Array.isArray(params.options) && params.options.length > 0) {
+    const opts = cleanOptions(params.options);
+    if (opts.length > 0) {
+      questions.push({
+        id: "q1",
+        question: params.title?.trim() || "请确认以下方案",
+        options: opts,
+        multi_select: Boolean(params.multi_select),
+        allow_custom: params.allow_custom !== false,
+      });
+    }
+  }
+
+  if (questions.length === 0) {
+    return asTextResult(
+      { ok: false, error: "ask_user 参数无效：请提供非空的 questions 数组或 title + options。" },
+      true,
+    );
+  }
+
+  const cardTitle =
+    params.title?.trim() ||
+    (questions.length === 1 ? questions[0].question : `有 ${questions.length} 个问题需要你拍板`);
+
+  const NO_ANSWER_TEXT = "用户没有对这个问题做回答。";
+
+  // Pinion UI structured multi-question + confirmation card via ctx.ui.editor
+  if (process.env.EDA_ASK_USER_BATCH === "1") {
+    const payload = JSON.stringify({
+      __eda_ask_user_v1: true,
+      title: cardTitle,
+      questions,
+    });
+    const raw = await raceWithAbort(ctx.ui.editor(cardTitle, payload), signal);
+    if (signal?.aborted) {
+      return asTextResult({ ok: true, cancelled: true, aborted: true, answer: NO_ANSWER_TEXT });
+    }
+    if (raw === undefined) {
+      const emptyAnswers = questions.map((q) => ({
+        id: q.id,
+        question: q.question,
+        selected: [] as string[],
+        answer: NO_ANSWER_TEXT,
+      }));
+      return asTextResult({
+        ok: true,
+        cancelled: true,
+        answers: emptyAnswers,
+        answer: NO_ANSWER_TEXT,
+        note: "",
+      });
+    }
+    try {
+      const parsed = JSON.parse(raw) as {
+        answers?: Array<{
+          id: string;
+          question?: string;
+          selected?: string[];
+          custom?: string;
+          answer?: string;
+        }>;
+        note?: string;
+      };
+      const rawList = Array.isArray(parsed.answers) ? parsed.answers : [];
+      const byId = new Map(rawList.map((a) => [a.id, a]));
+      const answers = questions.map((q) => {
+        const item = byId.get(q.id);
+        const selected = Array.isArray(item?.selected)
+          ? item!.selected.map((s) => String(s).trim()).filter(Boolean)
+          : [];
+        const custom = typeof item?.custom === "string" ? item.custom.trim() : "";
+        const isEmpty = selected.length === 0 && !custom;
+        const values = [...selected, ...(custom ? [custom] : [])];
+        return {
+          id: q.id,
+          question: q.question,
+          selected,
+          ...(custom ? { custom } : {}),
+          answer: isEmpty
+            ? NO_ANSWER_TEXT
+            : q.multi_select
+              ? values
+              : values[0],
+        };
+      });
+      const note = typeof parsed.note === "string" ? parsed.note.trim() : "";
+
+      if (questions.length === 1 && answers.length === 1) {
+        const first = answers[0];
+        return asTextResult({
+          ok: true,
+          cancelled: false,
+          custom: Boolean(first.custom),
+          answer: first.answer,
+          answers,
+          ...(note ? { note } : {}),
+        });
+      }
+
+      return asTextResult({
+        ok: true,
+        cancelled: false,
+        answers,
+        ...(note ? { note } : {}),
+      });
+    } catch {
+      const trimmedRaw = raw.trim();
+      const finalAns = trimmedRaw || NO_ANSWER_TEXT;
+      return asTextResult({
+        ok: true,
+        cancelled: false,
+        answer: finalAns,
+        answers: [
+          {
+            id: questions[0].id,
+            question: questions[0].question,
+            selected: [],
+            ...(trimmedRaw ? { custom: trimmedRaw } : {}),
+            answer: finalAns,
+          },
+        ],
+      });
+    }
+  }
+
+  // Fallback for plain TUI/CLI without Pinion UI: sequential select + optional note
+  const CUSTOM_LABEL = "其他（自定义输入...）";
+  const answers: Array<{ id: string; question: string; selected: string[]; custom?: string }> = [];
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    const prefix = questions.length > 1 ? `[${i + 1}/${questions.length}] ` : "";
+    const list = q.allow_custom ? [...q.options, CUSTOM_LABEL] : q.options;
+    const selected = await raceWithAbort(ctx.ui.select(`${prefix}${q.question}`, list), signal);
+    if (selected === undefined) {
+      return asTextResult({ ok: true, cancelled: true, ...(signal?.aborted ? { aborted: true } : {}), answers, answer: null });
+    }
+    if (selected === CUSTOM_LABEL) {
+      const custom = await raceWithAbort(ctx.ui.input(`${prefix}${q.question}`, "请输入你的决定或修改要求..."), signal);
+      if (custom === undefined) {
+        return asTextResult({ ok: true, cancelled: true, ...(signal?.aborted ? { aborted: true } : {}), answers, answer: null });
+      }
+      answers.push({ id: q.id, question: q.question, selected: [], custom });
+    } else {
+      answers.push({ id: q.id, question: q.question, selected: [selected] });
+    }
+  }
+
+  const noteInput = await raceWithAbort(ctx.ui.input("补充说明（可选，直接回车跳过）", "补充额外约束、参数要求或备注..."), signal);
+  const note = typeof noteInput === "string" ? noteInput.trim() : "";
+
+  if (questions.length === 1) {
+    const first = answers[0];
+    return asTextResult({
+      ok: true,
+      cancelled: false,
+      custom: Boolean(first.custom),
+      answer: first.custom ?? first.selected[0] ?? "",
+      answers,
+      ...(note ? { note } : {}),
+    });
+  }
+
+  return asTextResult({
+    ok: true,
+    cancelled: false,
+    answers,
+    ...(note ? { note } : {}),
+  });
+}

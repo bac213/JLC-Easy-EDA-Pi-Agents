@@ -1002,10 +1002,12 @@ export function buildOffloadedJsonSummary(
         ...(parsed.pcb_note ? { pcb_note: parsed.pcb_note } : {}),
         ...(parsed.diff_vs_contract ? { diff_vs_contract: parsed.diff_vs_contract } : {}),
         ...(parsed.summary ? { summary: parsed.summary } : {}),
+        ...(parsed.gnn_schematic_used !== undefined ? { gnn_schematic_used: parsed.gnn_schematic_used } : {}),
         pcb: pcb
           ? {
               total_parts: pcb.total_parts,
               total_nets: pcb.total_nets,
+              ...(pcb.gnn_schematic_used !== undefined ? { gnn_schematic_used: pcb.gnn_schematic_used } : {}),
               decoupling_candidates_count: caps.length,
               decoupling_candidates: uncertainCaps,
               ...(Array.isArray(pcb.missing_decoupling_ics)

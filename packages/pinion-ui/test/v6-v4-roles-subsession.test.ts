@@ -429,7 +429,7 @@ describe("manager & subsession V4 PCB workorder integration", () => {
     }
   });
 
-  test("subsession route dispatches pcb_layout with gate context + scope injection + dual RAG recall, and S4 unified audit", async () => {
+  test("subsession route dispatches pcb_layout with lean Block-First scope injection + dual RAG recall, and S4 unified audit", async () => {
     const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
     const server = Bun.serve({
       port: 0,
@@ -540,7 +540,7 @@ describe("manager & subsession V4 PCB workorder integration", () => {
       const deniedLayoutRes = await postSubsession(deniedLayoutReq);
       expect(deniedLayoutRes.status).toBe(403);
 
-      // 2b. Valid pcb_layout dispatch with pcb_floorplan parent + identity -> fetches gate status, binds scope, recalls RAG with stage="pcb"
+      // 2b. Valid pcb_layout dispatch with pcb_floorplan parent + refs -> binds moduleId scope (no legacy gate/epoch), recalls RAG with stage="pcb"
       const pcbParent = await control.sessions.create({
         name: "[PCB整板规划] PCB测试父会话",
         cwd,
@@ -555,6 +555,7 @@ describe("manager & subsession V4 PCB workorder integration", () => {
           action: "dispatch",
           role: "pcb_layout",
           module_id: "M1_BUCK",
+          refs: ["U1", "L1", "C1", "C2"],
           parent_session_id: pcbParent.session.id,
           cwd,
           identity: { projectUuid: "proj-1", pcbUuid: "pcb-1" },
@@ -572,20 +573,20 @@ describe("manager & subsession V4 PCB workorder integration", () => {
       expect(layoutJson.ok).toBe(true);
       expect(layoutJson.role).toBe("pcb_layout");
       expect(layoutJson.module_id).toBe("M1_BUCK");
-      expect(layoutJson.dispatch_epoch).toBe(5);
-      expect(layoutJson.gate_phase).toBe("p2_local_layout");
-      expect(layoutJson.locked_refs).toEqual(["U1", "L1", "C1", "C2"]);
+      expect(layoutJson.dispatch_epoch).toBeUndefined();
+      expect(layoutJson.gate_phase).toBeUndefined();
+      expect(layoutJson.refs).toEqual(["U1", "L1", "C1", "C2"]);
       const childId = String(layoutJson.session_id);
       liveSessionIds.push(childId);
 
-      // Scope persisted in manager for spawned process & future respawns
+      // Lean Block-First scope persisted in manager: moduleId only, no legacy dispatchEpoch
       expect(getSessionIdentityScope(childId)).toEqual({
         moduleId: "M1_BUCK",
-        dispatchEpoch: 5,
+        dispatchEpoch: null,
       });
 
-      // Verify daemon calls: gate status, dispatch-recall (normalized stage="pcb"), and identity/register with scope
-      expect(calls.some((c) => c.path === "/api/eda/pcb/gate/status")).toBe(true);
+      // Verify daemon calls: no legacy gate status call, dispatch-recall (normalized stage="pcb"), and identity/register with moduleId only
+      expect(calls.some((c) => c.path === "/api/eda/pcb/gate/status")).toBe(false);
       expect(
         calls.some(
           (c) =>
@@ -599,14 +600,13 @@ describe("manager & subsession V4 PCB workorder integration", () => {
             c.path === "/api/agent/identity/register" &&
             c.body.sessionId === childId &&
             c.body.moduleId === "M1_BUCK" &&
-            c.body.dispatchEpoch === 5,
+            c.body.dispatchEpoch === undefined,
         ),
       ).toBe(true);
 
       // Verify the prompt actually delivered to the pcb_layout child contains Block-First instructions + RAG recall
       const layoutMsgs = await control.sessions.getMessages(childId);
       const layoutPromptText = JSON.stringify(layoutMsgs.messages);
-      expect(layoutPromptText).toContain("eda_agent_whoami");
       expect(layoutPromptText).toContain("eda_pcb_block_build");
       expect(layoutPromptText).toContain("M1_BUCK");
       expect(layoutPromptText).toContain("U1, L1, C1, C2");
@@ -684,10 +684,10 @@ describe("manager & subsession V4 PCB workorder integration", () => {
       expect(pageAuditPromptText).toContain("T1-power");
       expect(pageAuditPromptText).toContain("T2-ldo");
       expect(pageAuditPromptText).not.toContain("T3-mcu");
-      expect(pageAuditPromptText).toContain("task_ids");
+      expect(pageAuditPromptText).toContain("关联任务 ID（submit_artifact 必填）");
       expect(pageAuditPromptText).toContain("P1_Power");
 
-      // 3. S4 unified audit dispatch with project scope mentions both audit-report.md and pcb-brief.yaml
+      // 3. S4 unified audit dispatch with project scope uses lean brief referencing S4 & pcb-brief.yaml
       const auditReq = new Request("http://127.0.0.1:49630/api/eda/subsession", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -714,10 +714,9 @@ describe("manager & subsession V4 PCB workorder integration", () => {
 
       const auditMsgs = await control.sessions.getMessages(auditSessionId);
       const auditPromptText = JSON.stringify(auditMsgs.messages);
-      expect(auditPromptText).toContain("audit-report.md");
+      expect(auditPromptText).toContain("全工程整体审计");
+      expect(auditPromptText).toContain("S4");
       expect(auditPromptText).toContain("pcb-brief.yaml");
-      expect(auditPromptText).toContain("eda_pcb_handoff_scan");
-      expect(auditPromptText).toContain("eda_pcb_save_brief");
     } finally {
       server.stop(true);
     }
@@ -847,6 +846,22 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
     orchestrator: {
       eda_render_schematic: /不在主会话重复[^\n]*`eda_render_schematic`/,
       eda_sch_audit: /不在主会话重复[^\n]*`eda_sch_audit`/,
+    },
+  };
+
+  // Tools referenced in a coordinator prompt ONLY to delegate execution/signoff to another role
+  const DELEGATED_PROMPT_TOOL_MENTIONS: Partial<
+    Record<AgentRole, Record<string, { ownerRole: AgentRole; linePattern: RegExp }>>
+  > = {
+    pcb_floorplan: {
+      eda_pcb_dfm_check: {
+        ownerRole: "pcb_review",
+        linePattern: /pcb_review.*eda_pcb_dfm_check/,
+      },
+      eda_pcb_simulate: {
+        ownerRole: "pcb_review",
+        linePattern: /pcb_review.*eda_pcb_simulate/,
+      },
     },
   };
 
@@ -984,6 +999,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
       const allowlist = new Set(extractToolsList(role));
       const extRoleTools = toolsByRole.get(role)!;
       const prohibited = PROHIBITED_PROMPT_TOOL_MENTIONS[role] ?? {};
+      const delegated = DELEGATED_PROMPT_TOOL_MENTIONS[role] ?? {};
 
       for (const tool of referencedTools) {
         expect(knownTools.has(tool)).toBe(true);
@@ -991,6 +1007,20 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
         if (tool in prohibited) {
           expect(promptText).toMatch(prohibited[tool]!);
           expect(allowlist.has(tool)).toBe(false);
+          continue;
+        }
+
+        if (tool in delegated) {
+          const spec = delegated[tool]!;
+          const matchingLines = promptText.split(/\r?\n/).filter((l) => l.includes(tool));
+          expect(matchingLines.length).toBeGreaterThan(0);
+          for (const line of matchingLines) {
+            expect(line).toMatch(spec.linePattern);
+          }
+          expect(allowlist.has(tool)).toBe(false);
+          expect(extRoleTools.has(tool)).toBe(false);
+          expect(extractToolsList(spec.ownerRole)).toContain(tool);
+          expect(toolsByRole.get(spec.ownerRole)!.has(tool)).toBe(true);
           continue;
         }
 
