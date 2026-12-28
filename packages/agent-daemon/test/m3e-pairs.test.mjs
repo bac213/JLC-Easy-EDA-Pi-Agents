@@ -1,14 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {tsImport} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const {comparePeripherals,preferChannels}=await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
-const {checkedProposal}=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const {pose}=await tsImport('../src/pcb/pose.ts',import.meta.url);
-const {measure,properCross,intersects}=await tsImport('../src/pcb/placementQuality.ts',import.meta.url);
-const {planPairs}=await tsImport('../src/pcb/pairedPlacement.ts',import.meta.url);
-const {clear,GAP}=await tsImport('../src/pcb/scene.ts',import.meta.url);
-const {drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
+const {comparePeripherals,preferChannels}=await import('../src/pcb/peripheralPlan.ts');
+const {checkedProposal}=await import('../src/pcb/peripheralPolicy.ts');
+const {pose}=await import('../src/pcb/pose.ts');
+const {measure,properCross,intersects}=await import('../src/pcb/placementQuality.ts');
+const {planPairs}=await import('../src/pcb/pairedPlacement.ts');
+const {clear,GAP}=await import('../src/pcb/scene.ts');
+const {drawing}=await import('../src/pcb/layoutService.ts');
 
 function fixture(side=0) {
   const s=sample([[-.25,-3.5,2.8,1.2,1,'L'],[.25,-3.5,2.8,1.2,1,'H']]);
@@ -30,7 +29,7 @@ function fixture(side=0) {
 }
 const snap=x=>Math.round(x*1e6/50800)*50800;
 test('anchor solder space pushes both legs and the bridge reservation, not the pad origins',async()=>{
-  const {inspectEdit}=await tsImport('../src/pcb/placementEdit.ts',import.meta.url);
+  const {inspectEdit}=await import('../src/pcb/placementEdit.ts');
   const s=fixture();s.selected=['U1'];
   const refs=['R1','R2'];
   const before=comparePeripherals(s,refs);
@@ -60,7 +59,7 @@ test('a second seed must add a corridor without dropping a protected pair, a mem
   assert.ok(!preferChannels(first,{...both,channels:[channel('R1','R3'),channel('R2','R4')]}));
 });
 test('manual adjustment drops stale lane and bridge guides if a leg turns away',async()=>{
-  const {inspectEdit}=await tsImport('../src/pcb/placementEdit.ts',import.meta.url);
+  const {inspectEdit}=await import('../src/pcb/placementEdit.ts');
   const s=fixture();s.selected=['U1'];
   const r=comparePeripherals(s,['R1','R2']);
   const next=inspectEdit(s,r.best,[],[]);

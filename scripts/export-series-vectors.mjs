@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * 离线导出可开源分发的轻量化系列向量种子库（parts-vectors-seed.db）。
  *
@@ -9,15 +9,49 @@
  * - 无本地 lcsc-catalog.db 时，运行时通过此向量库召回 C 编号，再现场向官方 pro.lceda.cn / wmsc 抓实时库存和价格。
  *
  * 用法：
- *   node scripts/export-series-vectors.mjs
- *   node scripts/export-series-vectors.mjs --catalog release/agent/pi-home/memory/lcsc-catalog.db --out packages/agent-assets/memory/parts-vectors-seed.db
+ *   bun scripts/export-series-vectors.mjs
+ *   bun scripts/export-series-vectors.mjs --catalog release/agent/pi-home/memory/lcsc-catalog.db --out packages/agent-assets/memory/parts-vectors-seed.db
  */
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
+
+class DatabaseSync {
+  constructor(location, opts = {}) {
+    this.readonly = Boolean(opts.readOnly ?? opts.readonly);
+    this.raw = new Database(location, this.readonly ? { readonly: true } : { create: true });
+    this.closed = false;
+  }
+  exec(sql) {
+    this.raw.exec(sql);
+  }
+  prepare(sql) {
+    const stmt = this.raw.prepare(sql);
+    return {
+      all: (...params) => stmt.all(...params),
+      get: (...params) => {
+        const row = stmt.get(...params);
+        return row === null ? undefined : row;
+      },
+      run: (...params) => stmt.run(...params),
+    };
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.readonly) {
+      try {
+        this.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore on locked or read-only databases.
+      }
+    }
+    this.raw.close(true);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');

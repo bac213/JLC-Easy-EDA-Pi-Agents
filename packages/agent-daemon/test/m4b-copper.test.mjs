@@ -1,10 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {register} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const loader=register({namespace:'m4b'});
-test.after(()=>loader.unregister());
-const use=name=>loader.import('../src/pcb/'+name+'.ts',import.meta.url);
+const use=name=>import('../src/pcb/'+name+'.ts');
 const {previewCopper,tooCloseToBox}=await use('copperPreview');
 const {readCopperRules}=await use('pcbCopperCapture');
 const {drawing,createPcbLayout}=await use('layoutService');

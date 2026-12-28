@@ -1,11 +1,11 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Unified release version contract tool (Single Source of Truth = root package.json).
  *
  * Usage:
- *   node scripts/version.mjs show
- *   node scripts/version.mjs check
- *   node scripts/version.mjs set <semver>   # e.g. 0.2.0-beta.1
+ *   bun scripts/version.mjs show
+ *   bun scripts/version.mjs check
+ *   bun scripts/version.mjs set <semver>   # e.g. 0.2.0-beta.1
  */
 import fs from 'node:fs';
 import path from 'node:path';

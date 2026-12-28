@@ -924,6 +924,9 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
       }
     }
 
+    // Known YAML schema field names prefixed like tools (not callable tools)
+    const knownSchemaFields = new Set<string>(["eda_device_uuid"]);
+
     const unknown = new Set<string>();
     const backtickToolMatches = promptText.matchAll(/`([a-z][a-z0-9_]+)(?:\([^`]*\))?`/g);
     for (const m of backtickToolMatches) {
@@ -932,7 +935,8 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
         /^(?:eda_|search_|record_|query_|fetch_|ocr_|instantiate_|update_plan|submit_artifact|ask_user|web_search|subsession)/.test(
           id,
         ) &&
-        !knownTools.has(id)
+        !knownTools.has(id) &&
+        !knownSchemaFields.has(id)
       ) {
         unknown.add(id);
       }

@@ -4,9 +4,9 @@
  * into `release/dist/` with `SHA256SUMS.txt`, and records its metadata in `release/manifest.json`.
  *
  * Usage:
- *   node scripts/pack-release.mjs                # build standard installer & publish to release/dist/
- *   node scripts/pack-release.mjs --portable     # build optional single-file portable artifact instead
- *   node scripts/pack-release.mjs --publish-only # copy an already-built artifact into release/dist/
+ *   bun scripts/pack-release.mjs                # build standard installer & publish to release/dist/
+ *   bun scripts/pack-release.mjs --portable     # build optional single-file portable artifact instead
+ *   bun scripts/pack-release.mjs --publish-only # copy an already-built artifact into release/dist/
  */
 import { execSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -155,7 +155,7 @@ if (!renamed) {
   await fs.rm(tmpPath, { force: true }).catch(() => {});
   throw new Error(
     `[pack-release] Failed to publish ${publishedPath} (${lastRenameErr?.code ?? lastRenameErr?.message}). ` +
-      'If a previous installer window is open, close it and re-run `node scripts/pack-release.mjs --publish-only`.',
+      'If a previous installer window is open, close it and re-run `bun scripts/pack-release.mjs --publish-only`.',
   );
 }
 

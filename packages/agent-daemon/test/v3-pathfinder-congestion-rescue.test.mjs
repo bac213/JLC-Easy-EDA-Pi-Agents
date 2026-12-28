@@ -2,11 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'pcb-v3-pf' });
-test.after(() => loader.unregister());
-const use = (n) => loader.import('../src/pcb/' + n + '.ts', import.meta.url);
+const use = (n) => import('../src/pcb/' + n + '.ts');
 
 const { route3DWithRustWorker, parseRoute3DFrame, shutdownRustWorker } = await use('rustCoreBridge');
 const {

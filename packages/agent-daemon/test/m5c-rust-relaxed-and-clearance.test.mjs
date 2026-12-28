@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'pcb-m5c' });
-test.after(() => loader.unregister());
-const use = (n) => loader.import('../src/pcb/' + n + '.ts', import.meta.url);
+const use = (n) => import('../src/pcb/' + n + '.ts');
 
 const { createPcbLayout } = await use('layoutService');
 const { capture } = await use('pcbCapture');
@@ -12,9 +8,8 @@ const { apply } = await use('pcbApply');
 const { auditClearanceWithRustWorker, shutdownRustWorker } = await use('rustCoreBridge');
 const { buildRelaxedProposal } = await use('relaxedPlan');
 const { measure } = await use('placementQuality');
-const { clearNetlistCache, queryNetlist } = await loader.import(
-  '../src/tools/edaInspectService.ts',
-  import.meta.url,
+const { clearNetlistCache, queryNetlist } = await import(
+  '../src/tools/edaInspectService.ts'
 );
 
 test.after(() => {
@@ -614,7 +609,7 @@ test('Unified topology: detectLocalFilterClusters captures 1R+1C, 1R+3C and 2C b
 });
 
 test('renderSchematicPage supports zero-tab-switch ref auto-crop from PCB tab', async () => {
-  const { renderSchematicPage } = await loader.import('../src/tools/edaInspectService.ts', import.meta.url);
+  const { renderSchematicPage } = await import('../src/tools/edaInspectService.ts');
   let openedTab = false;
   let capturedRegion = null;
   const fakePngBase64 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64').toString('base64');

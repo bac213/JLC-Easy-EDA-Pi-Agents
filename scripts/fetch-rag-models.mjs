@@ -7,7 +7,7 @@
  *   2. Reranker:  onnx-community/gte-multilingual-reranker-base (q8, AVX/VNNI CPU-optimal)
  *
  * Usage:
- *   node scripts/fetch-rag-models.mjs [destDir]
+ *   bun scripts/fetch-rag-models.mjs [destDir]
  *
  * Env:
  *   HF_ENDPOINT       Override HuggingFace host (e.g. https://hf-mirror.com)

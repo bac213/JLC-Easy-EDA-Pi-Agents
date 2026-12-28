@@ -195,7 +195,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       gateAction: "mark_brief_ready",
       gatePhase: "p1_ready",
     });
-    expect(floorplanMidBriefPrompt).toContain("请勿重复派发");
+    expect(floorplanMidBriefPrompt).toContain("PCB 编排进度已更新");
     expect(floorplanMidBriefPrompt).not.toContain('subsession(action="dispatch", role="pcb_floorplan")');
 
     const lockPrompt = buildParentWakeupPrompt({
@@ -212,7 +212,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     });
     expect(lockPrompt).toContain("mod_ic_star[ic_star]:pending");
     expect(lockPrompt).toContain("mod_bpf_array[hybrid_bank]:pending");
-    expect(lockPrompt).toContain('role="pcb_layout"');
+    expect(lockPrompt).toContain("PCB 编排进度已更新");
 
     const layoutMidPrompt = buildParentWakeupPrompt({
       childSessionId: "child-pcb-lay1",
@@ -224,8 +224,9 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       gateAction: "complete_local",
       gatePhase: "p2_local_layout",
     });
-    expect(layoutMidPrompt).toContain("mod_ic_star (dispatchEpoch=1)");
-    expect(layoutMidPrompt).toContain("不要轮询");
+    expect(layoutMidPrompt).toContain("- 模块 ID：mod_ic_star");
+    expect(layoutMidPrompt).toContain("本轮已回报");
+    expect(layoutMidPrompt).toContain("eda_pcb_block_pack");
 
     const layoutAllDonePrompt = buildParentWakeupPrompt({
       childSessionId: "child-pcb-lay2",
@@ -237,8 +238,9 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       gateAction: "complete_local",
       gatePhase: "p3_trunk_routing",
     });
-    expect(layoutAllDonePrompt).toContain("p3_trunk_routing");
-    expect(layoutAllDonePrompt).toContain('role="pcb_floorplan"');
+    expect(layoutAllDonePrompt).toContain("mod_bpf_array");
+    expect(layoutAllDonePrompt).toContain("eda_pcb_block_pack");
+    expect(layoutAllDonePrompt).not.toContain('role="pcb_floorplan"');
 
     const trunkBlockedPrompt = buildParentWakeupPrompt({
       childSessionId: "child-pcb-trunk",
@@ -250,7 +252,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       blockedModules: ["mod_bpf_array"],
     });
     expect(trunkBlockedPrompt).toContain("出口受阻待返工模块：mod_bpf_array");
-    expect(trunkBlockedPrompt).toContain("pcb_layout");
+    expect(trunkBlockedPrompt).toContain("PCB 编排进度已更新");
 
     const trunkDonePrompt = buildParentWakeupPrompt({
       childSessionId: "child-pcb-trunk2",
@@ -260,7 +262,8 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       gateAction: "complete_trunk",
       gatePhase: "p4_review",
     });
-    expect(trunkDonePrompt).toContain('role="pcb_review"');
+    expect(trunkDonePrompt).toContain("complete_trunk");
+    expect(trunkDonePrompt).toContain("PCB 编排进度已更新");
 
     const reviewDispatchPrompt = buildParentWakeupPrompt({
       childSessionId: "child-pcb-rev",
@@ -273,9 +276,8 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
         { id: "dq-1", targetStage: "p2_local_layout", moduleId: "mod_bpf_array", reason: "磁环间距偏近" },
       ],
     });
-    expect(reviewDispatchPrompt).toContain("严禁静默自动回派");
-    expect(reviewDispatchPrompt).toContain("ask_user");
-    expect(reviewDispatchPrompt).toContain("confirm_redispatch");
+    expect(reviewDispatchPrompt).toContain("P4 终审建议回派队列");
+    expect(reviewDispatchPrompt).toContain("须经人工勾选确认");
     expect(reviewDispatchPrompt).toContain("[dq-1]");
 
     const reviewPassedPrompt = buildParentWakeupPrompt({
@@ -287,7 +289,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       gatePhase: "passed",
     });
     expect(reviewPassedPrompt).toContain("passed");
-    expect(reviewPassedPrompt).toContain("制板准备就绪");
+    expect(reviewPassedPrompt).toContain("本轮已回报");
   });
 
   test("active child streaming events reset the idle fallback timer so parent is not woken prematurely", async () => {
@@ -401,7 +403,9 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       verdict: "needs_review",
       summary: "局部成块子会话 (T2-mcu) 本轮已结束但尚未提交新拼块",
     });
-    expect(layoutFeedbackMsg).toContain("尚未提交收敛拼块");
+    expect(layoutFeedbackMsg).toContain("本轮已回报");
+    expect(layoutFeedbackMsg).toContain('action="message"');
+    expect(layoutFeedbackMsg).toContain("ask_user");
     expect(layoutFeedbackMsg).not.toContain("已落盘至");
     expect(layoutFeedbackMsg).not.toContain("eda_pcb_gate");
 
@@ -415,9 +419,9 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       verdict: "fail",
       summary: "沙箱暂存单 stg-001 终审未通过",
     });
+    expect(reviewRejectMsg).toContain("审单已回报");
+    expect(reviewRejectMsg).toContain("eda_pcb_block_pack");
     expect(reviewRejectMsg).toContain("cli.import_changes");
-    expect(reviewRejectMsg).toContain('action="message"');
-    expect(reviewRejectMsg).toContain("prompt=");
     expect(reviewRejectMsg).not.toContain("eda_pcb_gate");
 
     // Regression: audit under pcb_floorplan MUST branch on verdict=fail vs pass (never blindly run cli.import_changes on fail!)
@@ -469,7 +473,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
       verdict: "pass",
       summary: "实板详细 DRC 核验通过（0 错误）",
     });
-    expect(reviewLandedMsg).toContain("原子落盘至实际 PCB");
+    expect(reviewLandedMsg).toContain("已完成终审并落盘实板");
     expect(reviewLandedMsg).not.toContain("eda_pcb_gate");
 
     // Verify hasPendingDialog defers fallback wakeup while user is viewing ask_user card

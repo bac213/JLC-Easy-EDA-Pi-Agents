@@ -2,13 +2,12 @@
 // These records deliberately exclude scene identities and editor data.
 import { readFile, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { tsImport } from 'tsx/esm/api';
 import { casesV1, sample } from './pcb-cases-v1.mjs';
-const { placementPolicy }=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const { solvePeripherals }=await tsImport('../src/pcb/peripheralSolver.ts',import.meta.url);
+const { placementPolicy } = await import('../src/pcb/peripheralPolicy.ts');
+const { solvePeripherals } = await import('../src/pcb/peripheralSolver.ts');
 const file=new URL('../../eda-core/src/fixtures.txt',import.meta.url);
 const box=b=>[b.minXNm,b.minYNm,b.maxXNm,b.maxYNm];
 const point=p=>[p.xNm,p.yNm];
@@ -48,21 +47,36 @@ console.log(lines.length,'synthetic placement fixtures');
 // Instrument the offline bundle only. Snapshot each result before its caller
 // can append separately fitted neighbours to the returned array.
 async function replay() {
-  const {build}=createRequire(import.meta.resolve('tsx'))('esbuild');
-  const dir=fileURLToPath(new URL('../src/pcb/',import.meta.url));
-  const result=await build({stdin:{resolveDir:dir,contents:`export {comparePeripherals} from './peripheralPlan.ts'; export {calls} from './peripheralSolver.js';`},bundle:true,format:'esm',
-    write:false,platform:'node',plugins:[{name:'record-translation',setup(b){
-      b.onResolve({filter:/^\.\/peripheralSolver\.js$/},()=>({path:'record',namespace:'probe'}));
-      b.onLoad({filter:/.*/,namespace:'probe'},()=>({resolveDir:dir,contents:`
-        import {solvePeripherals as solve} from './peripheralSolver.ts';
+  const dir = fileURLToPath(new URL('../src/pcb/', import.meta.url));
+  const entry = path.join(dir, '__record_entry__.ts');
+  const solver = path.join(dir, 'peripheralSolver.ts');
+  const result = await Bun.build({
+    entrypoints: [entry],
+    format: 'esm',
+    target: 'node',
+    files: {
+      [entry]: `export {comparePeripherals} from './peripheralPlan.ts'; export {calls} from './peripheralSolver.js';`,
+    },
+    plugins: [{
+      name: 'record-translation',
+      setup(b) {
+        b.onResolve({ filter: /^\.\/peripheralSolver\.js$/ }, () => ({ path: 'record', namespace: 'probe' }));
+        b.onLoad({ filter: /^record$/, namespace: 'probe' }, () => ({
+          loader: 'ts',
+          contents: `
+        import {solvePeripherals as solve} from ${JSON.stringify(solver)};
         export const calls=[];
         export function solvePeripherals(problem){
           const moves=solve(problem);
           calls.push(structuredClone([problem,moves]));
           return moves;
-        }`}));
-    }}]});
-  const mod=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'));
+        }`,
+        }));
+      },
+    }],
+  });
+  if (!result.success) throw Error('Bun.build failed: ' + result.logs.map((l) => l.message || String(l)).join('\n'));
+  const mod = await import('data:text/javascript;base64,' + Buffer.from(await result.outputs[0].arrayBuffer()).toString('base64'));
   const records=[];
   if(values.scene!==undefined) {
     const {version,scene,discover,toggled}=JSON.parse(await readFile(values.scene,'utf8'));

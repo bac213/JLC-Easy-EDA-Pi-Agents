@@ -4,13 +4,11 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { bundle } from './pcb-bundle.mjs';
 
-import { tsImport } from 'tsx/esm/api';
-
 // Only the capture runs in the editor. Simulated IDs, search and rendering
 // never cross back into the editor, even via a CLI argument.
 async function review(scene, refs) {
-  const { comparePeripherals } = await tsImport('../src/pcb/peripheralPlan.ts', import.meta.url);
-  const { renderReview } = await tsImport('../src/pcb/peripheralView.ts', import.meta.url);
+  const { comparePeripherals } = await import('../src/pcb/peripheralPlan.ts');
+  const { renderReview } = await import('../src/pcb/peripheralView.ts');
   if (refs) {
     scene.selected = refs.map(ref => {
       const found = scene.parts.filter(p => p.ref === ref);
@@ -54,7 +52,7 @@ async function run() {
     const script=await bundle(new URL('../src/pcb/schematicMap.ts', import.meta.url));
     const code=script+'\nreturn await piLayout.captureSchematic(eda,'+JSON.stringify({project,pcb})+');';
     const sch=cli(['invoke','--session',sessions[0].sessionId,'--timeout','25000','--code-file','-'],code);
-    const {matchSchematic}=await tsImport('../src/pcb/schematicMap.ts',import.meta.url);
+    const {matchSchematic}=await import('../src/pcb/schematicMap.ts');
     const {matches,issues}=matchSchematic(scene,sch);
     console.log(JSON.stringify({pcb:scene.parts.length,sch:sch.parts.length,matched:matches.length,
       excluded:matches.filter(m=>m.addIntoBom===false).length,issues:issues.length,sample:issues.slice(0,12)},null,2));

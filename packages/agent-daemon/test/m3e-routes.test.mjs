@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {tsImport} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const {drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
-const {intersects,properCross}=await tsImport('../src/pcb/placementQuality.ts',import.meta.url);
-const {expand}=await tsImport('../src/pcb/scene.ts',import.meta.url);
-const {relieveExit}=await tsImport('../src/pcb/exitRelief.ts',import.meta.url);
+const {drawing}=await import('../src/pcb/layoutService.ts');
+const {intersects,properCross}=await import('../src/pcb/placementQuality.ts');
+const {expand}=await import('../src/pcb/scene.ts');
+const {relieveExit}=await import('../src/pcb/exitRelief.ts');
 const plan=(...moves)=>({anchor:'U1',moves,skipped:[]});
 function place(s,i,x,y,target=i) {
   const c=s.parts[i];

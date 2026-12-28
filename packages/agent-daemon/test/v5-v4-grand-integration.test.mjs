@@ -5,14 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import WebSocket from 'ws';
-import { register } from 'tsx/esm/api';
-
 // Enforce pure CPU in all tests (VRAM ceiling invariant)
 process.env.CUDA_VISIBLE_DEVICES = '-1';
 process.env.EDA_ORT_PROVIDERS = 'cpu';
 
-const loader = register({ namespace: 'v5-v4-grand-integration' });
-const use = (rel) => loader.import(rel, import.meta.url);
+const use = (rel) => import(rel);
 
 const {
   NEURAL_MODEL_IDS,
@@ -192,7 +189,6 @@ function makeMultiModuleMacroScene() {
 test.after(async () => {
   await shutdownNeuralModels();
   shutdownRustWorker();
-  await loader.unregister();
 });
 
 // ============================================================================

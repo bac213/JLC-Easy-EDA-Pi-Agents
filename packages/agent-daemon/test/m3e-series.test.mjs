@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {tsImport} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const use=n=>tsImport('../src/pcb/'+n+'.ts',import.meta.url);
+const use=n=>import('../src/pcb/'+n+'.ts');
 const {comparePeripherals}=await use('peripheralPlan');
 const {checkedProposal}=await use('peripheralPolicy');
 const {pose}=await use('pose');

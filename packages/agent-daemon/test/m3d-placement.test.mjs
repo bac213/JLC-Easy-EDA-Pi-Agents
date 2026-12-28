@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {tsImport} from 'tsx/esm/api';
 import {casesV1,sample} from '../scripts/pcb-cases-v1.mjs';
-const {planPeripherals, comparePeripherals, uncrossPeripherals,preferExpanded} = await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
-const {checkedProposal}=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const {movePoint,moveBox,pose}=await tsImport('../src/pcb/pose.ts',import.meta.url);
-const {measure,properCross,tree}=await tsImport('../src/pcb/placementQuality.ts',import.meta.url);
-const {verifyReadback}=await tsImport('../src/pcb/pcbCanvasTx.ts',import.meta.url);
-const {drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
+const {planPeripherals, comparePeripherals, uncrossPeripherals,preferExpanded} = await import('../src/pcb/peripheralPlan.ts');
+const {checkedProposal}=await import('../src/pcb/peripheralPolicy.ts');
+const {movePoint,moveBox,pose}=await import('../src/pcb/pose.ts');
+const {measure,properCross,tree}=await import('../src/pcb/placementQuality.ts');
+const {verifyReadback}=await import('../src/pcb/pcbCanvasTx.ts');
+const {drawing}=await import('../src/pcb/layoutService.ts');
 
 test('crowded selections use the 245-pose budget, retain old guides and solve more on replay',()=>{
   const s=sample(Array.from({length:20},(_,i)=>[(i%10-4.5)*.7,i<10?3.7:-3.7,2.1,1.2,i%2?1:-1]));

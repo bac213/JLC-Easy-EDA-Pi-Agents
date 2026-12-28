@@ -6,10 +6,6 @@ import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'ort-v3-worker' });
-test.after(() => loader.unregister());
 const {
   OrtWorkerManager,
   encodeBinaryFrame,
@@ -20,7 +16,7 @@ const {
   DEFAULT_VRAM_HARD_LIMIT_BYTES,
   ORT_SESSION_VRAM_FACTOR,
   estimateSessionVramBytes,
-} = await loader.import('../src/ml/ortWorkerManager.ts', import.meta.url);
+} = await import('../src/ml/ortWorkerManager.ts');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 

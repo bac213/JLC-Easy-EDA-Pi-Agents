@@ -1,9 +1,8 @@
-import { tsImport } from 'tsx/esm/api';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-const { preview, readScene } = await tsImport('../src/pcb/peripheralTransaction.ts', import.meta.url);
-const { planPeripherals } = await tsImport('../src/pcb/peripheralPlan.ts', import.meta.url);
-const { renderReview } = await tsImport('../src/pcb/peripheralView.ts', import.meta.url);
+const { preview, readScene } = await import('../src/pcb/peripheralTransaction.ts');
+const { planPeripherals } = await import('../src/pcb/peripheralPlan.ts');
+const { renderReview } = await import('../src/pcb/peripheralView.ts');
 
 // Model the editor, not the transaction. All plan/preview/readback paths use readScene.
 function fixture() {
@@ -125,7 +124,7 @@ test('readonly pcb-review bundle stays side-effect free', async()=>{
 // evalScript retry, editor-side solver or caller-supplied placement is allowed.
 async function desktopFixture() {
   await import('../scripts/build-pcb-canvas.mjs');
-  const {createPcbLayout}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
+  const {createPcbLayout}=await import('../src/pcb/layoutService.ts');
   const f=fixture();
   const calls=[];
   const sessions=[{sessionId:'gui',status:'alive',headless:false,title:'Board A'},
@@ -310,7 +309,7 @@ test('official component box is independent of non-silk child occupancy for anch
     return page;
   };
   const pending=await preview(eda);const {review}=await load();
-  const {translate}=await tsImport('../src/pcb/scene.ts',import.meta.url);
+  const {translate}=await import('../src/pcb/scene.ts');
   for(const item of [review.anchor,...review.moves]){
     const source=pending.scene.parts.find(p=>p.ref===item.ref);
     const m=pending.plan.moves.find(p=>p.ref===item.ref);
@@ -324,7 +323,7 @@ test('official component box is independent of non-silk child occupancy for anch
   await pending.confirm();
   const after=await readScene(eda);
   const moved=after.parts.find(p=>p.ref==='R1');moved.frame.maxYNm-=25400;
-  const {verifyReadback}=await tsImport('../src/pcb/pcbCanvasTx.ts',import.meta.url);
+  const {verifyReadback}=await import('../src/pcb/pcbCanvasTx.ts');
   assert.throws(()=>verifyReadback(pending.scene,after,pending.plan),/平移/);
 });
 
@@ -367,7 +366,7 @@ test('deferred ink stays in the approval baseline and readback, with child locks
   locked=true;assert.ok(!(await preview(eda)).plan.moves.some(m=>m.ref==='R1'));
   locked=false;const next=await preview(eda);await next.confirm();
   const after=await readScene(eda);const text=after.silk.find(s=>s.id==='R1text');text.bounds.minXNm+=1000;
-  const {verifyReadback}=await tsImport('../src/pcb/pcbCanvasTx.ts',import.meta.url);
+  const {verifyReadback}=await import('../src/pcb/pcbCanvasTx.ts');
   assert.throws(()=>verifyReadback(next.scene,after,next.plan),/丝印/);
   state.extra.push({primitiveId:'copperText',type:'String',layerId:1,net:'A',bbox:{left:1,right:2,top:2,bottom:1}});
   assert.ok((await readScene(eda)).obstacles.some(p=>p.id==='copperText'));
@@ -454,8 +453,8 @@ test('signal group: select local branches in one preview, exclude DNP and series
 });
 test('DNP: explicit BOM exclusion needs opt-in, preserves geometry and keeps UniqueId private', async()=>{
   const {eda,state,log}=fixture();
-  const {comparePeripherals}=await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
-  const {drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
+  const {comparePeripherals}=await import('../src/pcb/peripheralPlan.ts');
+  const {drawing}=await import('../src/pcb/layoutService.ts');
   Object.assign(state.parts[1],{bom:false,uid:'private-sch-id'});
   state.parts[2].bom=true;
   const scene=await readScene(eda);

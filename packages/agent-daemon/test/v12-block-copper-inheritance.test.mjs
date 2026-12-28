@@ -4,33 +4,28 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'v12-block-copper-inheritance' });
-const tsImport = (specifier) => loader.import(specifier, import.meta.url);
-
 const {
   previewRouteToLocalCopper,
   transformBlockVariant,
   filterSafeInheritedCopper,
   compilePlacedBlocksToPcbPatch,
-} = await tsImport('../src/pcb/moduleBlock.ts');
+} = await import('../src/pcb/moduleBlock.ts');
 const {
   synthesizePassiveArrayBlock,
   applyNudgesToModuleBlock,
   runBlockPreviewRoute,
-} = await tsImport('../src/pcb/blockSynthesizer.ts');
-const { packNonRectModuleBlocks } = await tsImport('../src/pcb/blockMacroPacker.ts');
-const { renderMacroPackColorPng } = await tsImport('../src/pcb/blockVisualRenderer.ts');
+} = await import('../src/pcb/blockSynthesizer.ts');
+const { packNonRectModuleBlocks } = await import('../src/pcb/blockMacroPacker.ts');
+const { renderMacroPackColorPng } = await import('../src/pcb/blockVisualRenderer.ts');
 const {
   planIncrementalNetConnections,
   createBlockFirstService,
-} = await tsImport('../src/pcb/blockFirstService.ts');
-const { validatePcbPatchOffline, transformPartSubObbMm } = await tsImport('../src/pcb/pcbPatch.ts');
-const { createPcbPatchService } = await tsImport('../src/pcb/pcbPatchService.ts');
-const { readScene } = await tsImport('../src/pcb/scene.ts');
-const { PcbToolLibraryStore } = await tsImport('../src/tools/toolLibraryStore.ts');
-const { shutdownRustWorker } = await tsImport('../src/pcb/rustCoreBridge.ts');
+} = await import('../src/pcb/blockFirstService.ts');
+const { validatePcbPatchOffline, transformPartSubObbMm } = await import('../src/pcb/pcbPatch.ts');
+const { createPcbPatchService } = await import('../src/pcb/pcbPatchService.ts');
+const { readScene } = await import('../src/pcb/scene.ts');
+const { PcbToolLibraryStore } = await import('../src/tools/toolLibraryStore.ts');
+const { shutdownRustWorker } = await import('../src/pcb/rustCoreBridge.ts');
 
 const mm = (v) => Math.round(v * 1e6);
 

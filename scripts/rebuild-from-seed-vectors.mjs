@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * 按种子向量库 (parts-vectors-seed.db / series_vector_refs) 重建 parts-memory.db。
  * - 每个系列代表料 rep_lcsc_id 通过 JLCEDA Pro `eda.lib_Device.getByLcscIds`（100 颗/批）取全量工程参数；
@@ -6,14 +6,48 @@
  * - 默认写入 release/ 之外的 data/memory/parts-memory.db，断点续跑（已存在 lcsc_id 跳过）；
  * - 未命中的 C 编号写入 data/memory/rebuild-misses.json 以便后续补采。
  *
- * 用法: node scripts/rebuild-from-seed-vectors.mjs [--db data/memory/parts-memory.db] [--session <id>] [--batch 100] [--no-pack]
+ * 用法: bun scripts/rebuild-from-seed-vectors.mjs [--db data/memory/parts-memory.db] [--session <id>] [--batch 100] [--no-pack]
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
+
+class DatabaseSync {
+  constructor(location, opts = {}) {
+    this.readonly = Boolean(opts.readOnly ?? opts.readonly);
+    this.raw = new Database(location, this.readonly ? { readonly: true } : { create: true });
+    this.closed = false;
+  }
+  exec(sql) {
+    this.raw.exec(sql);
+  }
+  prepare(sql) {
+    const stmt = this.raw.prepare(sql);
+    return {
+      all: (...params) => stmt.all(...params),
+      get: (...params) => {
+        const row = stmt.get(...params);
+        return row === null ? undefined : row;
+      },
+      run: (...params) => stmt.run(...params),
+    };
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.readonly) {
+      try {
+        this.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore on locked or read-only databases.
+      }
+    }
+    this.raw.close(true);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');

@@ -6,7 +6,7 @@
  * binary instead of depending on one being installed. The download is
  * checked against the SHA-256 list published with the same GitHub release.
  *
- *   node scripts/fetch-bun.mjs <destDir> [version]
+ *   bun scripts/fetch-bun.mjs <destDir> [version]
  *
  * Env: BUN_VERSION, BUN_ASSET (override the asset name), BUN_BASE_URL.
  */
@@ -200,7 +200,7 @@ export async function fetchBun(destDir, opts = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const dest = process.argv[2];
   if (!dest) {
-    console.error('Usage: node scripts/fetch-bun.mjs <destDir> [version]');
+    console.error('Usage: bun scripts/fetch-bun.mjs <destDir> [version]');
     process.exit(2);
   }
   await fetchBun(path.resolve(dest), { version: process.argv[3] });

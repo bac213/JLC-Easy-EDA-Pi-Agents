@@ -1,20 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {register} from 'tsx/esm/api';
-const loader=register({namespace:'assembly-tests'});
-test.after(()=>loader.unregister());
-const tsImport=(path,url)=>loader.import(path,url);
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const {createPcbLayout}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
-const {checkedProposal}=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const {pose}=await tsImport('../src/pcb/pose.ts',import.meta.url);
-const {verifyReadback}=await tsImport('../src/pcb/pcbCanvasTx.ts',import.meta.url);
-const {placementPolicy}=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const {measure}=await tsImport('../src/pcb/placementQuality.ts',import.meta.url);
-const {alignCapBanks}=await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
+const {createPcbLayout}=await import('../src/pcb/layoutService.ts');
+const {checkedProposal}=await import('../src/pcb/peripheralPolicy.ts');
+const {pose}=await import('../src/pcb/pose.ts');
+const {verifyReadback}=await import('../src/pcb/pcbCanvasTx.ts');
+const {placementPolicy}=await import('../src/pcb/peripheralPolicy.ts');
+const {measure}=await import('../src/pcb/placementQuality.ts');
+const {alignCapBanks}=await import('../src/pcb/peripheralPlan.ts');
 test('reflow can widen a narrow landing without displacing the clock escape or changing rotations',async()=>{
-  const {openReflowGaps}=await tsImport('../src/pcb/assemblyReflow.ts',import.meta.url);
-  const {drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
+  const {openReflowGaps}=await import('../src/pcb/assemblyReflow.ts');
+  const {drawing}=await import('../src/pcb/layoutService.ts');
   const s=sample([[-1.1,3.7,2,1,-1],[1.25,3.7,2,1,1],[.1,3.7]],[[-4.33,5.85,3.6,1],[4.53,5.85,3.6,1]]);
   s.selected=s.parts.slice(0,3).map(c=>c.id);
   s.assembly=[{ref:'U1',edges:[1,0,0,0]}];
@@ -31,7 +27,7 @@ test('reflow can widen a narrow landing without displacing the clock escape or c
   assert.deepEqual(before,place(0));
 });
 test('a long outer row consumes spare inner slack before falling back; reach remains hard',async()=>{
-  const {reflow}=await tsImport('../src/pcb/assemblyReflow.ts',import.meta.url);
+  const {reflow}=await import('../src/pcb/assemblyReflow.ts');
   const s=sample([[3.7,0,2,1,-1],[3.7,0,2,1,-1]]);
   s.parts[0].pins.pop();s.parts[2].pins[0].net='S0';
   const before=checkedProposal(s,()=>s.parts.slice(1).map((c,i)=>({

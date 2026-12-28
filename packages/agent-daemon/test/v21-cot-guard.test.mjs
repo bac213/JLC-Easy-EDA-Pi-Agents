@@ -3,13 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'v21-cot-guard' });
-after(() => loader.unregister());
 
 const load = async (name) => {
-  const m = await loader.import('../../agent-assets/extensions/eda-tools/' + name + '.ts', import.meta.url);
+  const m = await import('../../agent-assets/extensions/eda-tools/' + name + '.ts');
   return m.default ?? m;
 };
 
@@ -826,7 +822,7 @@ test('7. Script-driven live scenario detection tailors <cot_plan> precisely per 
   });
   assert.match(sheetAnchor.assistant, /停掉一切 update_page 重试/);
 
-  // 7C. pcb_review: 2-layer board with non-GND=0 & GND>0 -> direct pour.gnd_plane({ layers: [2] })
+  // 7C. pcb_review stays strictly read-only on unrouted ratlines (rejects micro-ops back to pcb_floorplan)
   const pcbRev = createHarness(t, { role: 'pcb_review', taskId: 'B1' });
   pcbRev.emit('tool_result', {
     toolName: 'eda_pcb_overview',
@@ -838,18 +834,39 @@ test('7. Script-driven live scenario detection tailors <cot_plan> precisely per 
     isError: false,
     content: [{ type: 'text', text: JSON.stringify({ ok: true, unroutedCount: 7, byNet: { GND: 7, VDD_5V: 0, SCL: 0 } }) }],
   });
-  const prOut = pcbRev.emitBeforeProviderRequest(payload, { model });
+  const revOut = pcbRev.emitBeforeProviderRequest(payload, { model });
+  assert.equal(revOut.messages.length, 7);
+  assert.match(revOut.messages[5].content, /严禁自己改线挪件/);
+  assert.match(revOut.messages[5].content, /打回给 pcb_floorplan/);
+
+  // 7C2. pcb_floorplan: 2-layer board with non-GND=0 & GND>0 -> direct pour.gnd_plane({ layers: [2] })
+  const pcbFp = createHarness(t, {
+    role: 'pcb_floorplan',
+    taskId: 'B1',
+    config: { version: 1, circuitBreakerEnabled: true, roles: { pcb_floorplan: 'gated' }, updatedAt: Date.now() },
+  });
+  pcbFp.emit('tool_result', {
+    toolName: 'eda_pcb_overview',
+    isError: false,
+    content: [{ type: 'text', text: JSON.stringify({ ok: true, copper_layers: 2 }) }],
+  });
+  pcbFp.emit('tool_result', {
+    toolName: 'eda_pcb_patch',
+    isError: false,
+    content: [{ type: 'text', text: JSON.stringify({ ok: true, unroutedCount: 7, byNet: { GND: 7, VDD_5V: 0, SCL: 0 } }) }],
+  });
+  const prOut = pcbFp.emitBeforeProviderRequest(payload, { model });
   assert.equal(prOut.messages.length, 7);
-  assert.match(prOut.messages[5].content, /pour\.gnd_plane\(\{ layers: \[2\] \}\)/);
+  assert.match(prOut.messages[5].content, /pour\.gnd_plane\(\{ layers: \[2\] \}, apply=true\)/);
   assert.match(prOut.messages[5].content, /只剩 7 条 GND 飞线/);
 
-  // 7D. pcb_review: zeroLengthByNet -> prior-via order fix
-  pcbRev.emit('tool_result', {
+  // 7D. pcb_floorplan: zeroLengthByNet -> prior-via order fix
+  pcbFp.emit('tool_result', {
     toolName: 'eda_pcb_patch',
     isError: false,
     content: [{ type: 'text', text: JSON.stringify({ ok: true, unroutedCount: 2, byNet: { START_OUT: 2 }, zeroLengthByNet: { START_OUT: 2 } }) }],
   });
-  const zlOut = pcbRev.emitBeforeProviderRequest(payload, { model });
+  const zlOut = pcbFp.emitBeforeProviderRequest(payload, { model });
   assert.match(zlOut.messages[5].content, /零长度飞线/);
   assert.match(zlOut.messages[5].content, /START_OUT/);
 

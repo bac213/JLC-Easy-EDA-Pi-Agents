@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'pcb-m4d' });
-test.after(() => loader.unregister());
-const use = (n) => loader.import('../src/pcb/' + n + '.ts', import.meta.url);
+const use = (n) => import('../src/pcb/' + n + '.ts');
 
 const { createPcbLayout } = await use('layoutService');
 const { capture } = await use('pcbCapture');

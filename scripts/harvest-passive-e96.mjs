@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * 温和定向补采无源器件（E96 贴片电阻 + 常用 MLCC + 经典电感/磁珠/精密薄膜/合金采样系列）
  * 直接通过国内官方 pro.lceda.cn/api/eda/product/search 批量翻页写入同一个 lcsc-catalog.db（0 新表）。
@@ -14,7 +14,41 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
+
+class DatabaseSync {
+  constructor(location, opts = {}) {
+    this.readonly = Boolean(opts.readOnly ?? opts.readonly);
+    this.raw = new Database(location, this.readonly ? { readonly: true } : { create: true });
+    this.closed = false;
+  }
+  exec(sql) {
+    this.raw.exec(sql);
+  }
+  prepare(sql) {
+    const stmt = this.raw.prepare(sql);
+    return {
+      all: (...params) => stmt.all(...params),
+      get: (...params) => {
+        const row = stmt.get(...params);
+        return row === null ? undefined : row;
+      },
+      run: (...params) => stmt.run(...params),
+    };
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.readonly) {
+      try {
+        this.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore on locked or read-only databases.
+      }
+    }
+    this.raw.close(true);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');

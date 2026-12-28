@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { tsImport } from 'tsx/esm/api';
-
-const { solvePeripherals } = await tsImport('../src/pcb/peripheralSolver.ts', import.meta.url);
+const { solvePeripherals } = await import('../src/pcb/peripheralSolver.ts');
 
 const MM = 1_000_000;
 

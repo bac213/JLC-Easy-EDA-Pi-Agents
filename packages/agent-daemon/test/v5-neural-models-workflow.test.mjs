@@ -3,14 +3,11 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
-
 // Enforce pure CPU in all unit/integration tests (VRAM ceiling invariant)
 process.env.CUDA_VISIBLE_DEVICES = '-1';
 process.env.EDA_ORT_PROVIDERS = 'cpu';
 
-const loader = register({ namespace: 'v5-neural-workflow' });
-const use = (rel) => loader.import(rel, import.meta.url);
+const use = (rel) => import(rel);
 
 const {
   NEURAL_MODEL_IDS,
@@ -54,7 +51,6 @@ const { legalizePcbLayoutWithRustWorker, shutdownRustWorker } = await use('../sr
 test.after(async () => {
   await shutdownNeuralModels();
   shutdownRustWorker();
-  await loader.unregister();
 });
 
 // ============================================================================

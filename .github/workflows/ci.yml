@@ -1,0 +1,168 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Version consistency check
+        run: bun run version:check
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build protocol and daemon
+        run: bun run build
+
+      - name: Typecheck workspace packages and assets
+        run: bun run typecheck
+
+      - name: Run script tests
+        run: bun test scripts/test/
+
+      - name: Install Pinion UI dependencies
+        working-directory: packages/pinion-ui
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck Pinion UI
+        working-directory: packages/pinion-ui
+        run: bunx tsc --noEmit
+
+      - name: Run Pinion UI tests (core cross-platform suite)
+        working-directory: packages/pinion-ui
+        run: |
+          bun test \
+            test/agent-models-section.test.ts \
+            test/agent-role-models.test.ts \
+            test/cot-plan-extract.test.ts \
+            test/library-role.test.ts \
+            test/new-session-modal.test.ts \
+            test/pcb-review-role.test.ts \
+            test/project-audit.test.ts \
+            test/tool-labels-parity.test.ts \
+            test/markdown-blocks.test.ts \
+            test/perf-session-loading.test.ts \
+            test/settings-subscription-usage.test.ts \
+            test/parts-memory-ui.test.ts \
+            test/v6-distilled-panel.test.ts \
+            test/v6-neural-settings-ui.test.ts
+
+      - name: Run Pinion UI tests (subsession callback isolated from happy-dom)
+        working-directory: packages/pinion-ui
+        run: bun test test/subsession-callback.test.ts
+
+      - name: Check Markdown relative links
+        run: |
+          bun -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            let failed = false;
+            for (const file of ["README.md", "THIRD_PARTY_NOTICES.md"]) {
+              const content = fs.readFileSync(file, "utf8");
+              for (const m of content.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+                const raw = m[1].trim();
+                if (!raw || /^(https?:|mailto:|data:|#)/i.test(raw)) continue;
+                const clean = raw.replace(/^<|>$/g, "").split("#")[0].split("?")[0];
+                if (!clean) continue;
+                const target = path.resolve(path.dirname(file), clean);
+                if (!fs.existsSync(target)) {
+                  console.error(`Broken link in ${file}: ${raw}`);
+                  failed = true;
+                }
+              }
+            }
+            if (failed) process.exit(1);
+            console.log("All relative Markdown links verified.");
+          '
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/eda-core -> target
+
+      - name: Test eda-core crate
+        run: cargo test --manifest-path packages/eda-core/Cargo.toml
+
+      - name: Build release eda-core-cli
+        run: cargo build --release --manifest-path packages/eda-core/Cargo.toml --bin eda-core-cli
+
+      - name: Upload eda-core-cli artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eda-core-cli-linux
+          path: packages/eda-core/target/release/eda-core-cli
+          retention-days: 1
+
+  daemon-tests:
+    needs: [rust]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download eda-core-cli artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: eda-core-cli-linux
+          path: packages/eda-core/target/release
+
+      - name: Mark eda-core-cli executable
+        run: chmod +x packages/eda-core/target/release/eda-core-cli
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build protocol and daemon
+        run: bun run build
+
+      - name: Run agent-daemon core pure-Bun suite
+        run: |
+          bun test --timeout 60000 \
+            packages/agent-daemon/test/library-builder.test.mjs \
+            packages/agent-daemon/test/pcb-dfm-simulate-and-rbac.test.mjs \
+            packages/agent-daemon/test/v4-distilled-rag-and-pcb-gate.test.mjs \
+            packages/agent-daemon/test/knowledge-modules-lessons.test.mjs \
+            packages/agent-daemon/test/search-provider-upgrade.test.mjs \
+            packages/agent-daemon/test/v6-agent-identity-rbac.test.mjs \
+            packages/agent-daemon/test/v9-pcb-block-first-library5.test.mjs \
+            packages/agent-daemon/test/v10-pcb-engine-upgrade.test.mjs \
+            packages/agent-daemon/test/v11-unleash-weights-and-agent.test.mjs \
+            packages/agent-daemon/test/v12-block-copper-inheritance.test.mjs \
+            packages/agent-daemon/test/v17-sch-branch-layout-and-passive-display.test.mjs \
+            packages/agent-daemon/test/v18-sch-t5-feedback-fixes.test.mjs \
+            packages/agent-daemon/test/v19-pcb-router-ortho-and-preview-guard.test.mjs \
+            packages/agent-daemon/test/v20-sch-t1-feedback-fixes.test.mjs \
+            packages/agent-daemon/test/v21-cot-guard.test.mjs \
+            packages/agent-daemon/test/v22-sch-sandbox-crossblock.test.mjs \
+            packages/agent-daemon/test/m5d-gnn-onnx-integration.test.mjs \
+            packages/agent-daemon/test/pcb-v2-double-sided-and-ergonomics.test.mjs
+
+      - name: Run agent-daemon isolated ORT & neural workflow suites
+        run: |
+          bun test --timeout 60000 packages/agent-daemon/test/v13-builtin-ort-worker.test.mjs
+          bun test --timeout 60000 packages/agent-daemon/test/v3-ort-worker.test.mjs
+          bun test --timeout 60000 packages/agent-daemon/test/v5-neural-models-workflow.test.mjs

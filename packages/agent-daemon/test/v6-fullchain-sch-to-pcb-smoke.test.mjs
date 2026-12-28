@@ -4,7 +4,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
 
 // Enforce pure CPU in all tests (VRAM ceiling invariant)
 process.env.CUDA_VISIBLE_DEVICES = '-1';
@@ -525,7 +524,6 @@ test('L1 Full-Chain SCH-to-PCB End-to-End Smoke Test (S1->S2->S4->P1->P2[2A+2B]-
 
   const tmpWs = makeTmpDir('v6-fullchain-ws-');
   const tmpPi = makeTmpDir('v6-fullchain-pi-');
-  const activeLoaders = [];
   let loaderSeq = 0;
   let toolCallSeq = 0;
   let daemon;
@@ -608,17 +606,14 @@ test('L1 Full-Chain SCH-to-PCB End-to-End Smoke Test (S1->S2->S4->P1->P2[2A+2B]-
         else delete process.env[k];
       }
       try {
-        const ns = `v6-fc-${role}-${sessionId || 'anon'}-${++loaderSeq}`;
-        const loader = register({ namespace: ns });
-        activeLoaders.push(loader);
-        await loader.import('../../agent-assets/extensions/eda-tools/offload.ts', import.meta.url);
-        await loader.import('../../agent-assets/extensions/eda-tools/interactiveSlim.ts', import.meta.url);
-        await loader.import('../../agent-assets/extensions/eda-tools/schSlim.ts', import.meta.url);
-        await loader.import('../../agent-assets/extensions/eda-tools/schBlocks.ts', import.meta.url);
-        await loader.import('../../agent-assets/extensions/eda-tools/schScriptAgent.ts', import.meta.url);
-        const mod = await loader.import(
-          '../../agent-assets/extensions/eda-tools/index.ts',
-          import.meta.url,
+        const ns = encodeURIComponent(`v6-fc-${role}-${sessionId || 'anon'}-${++loaderSeq}`);
+        await import('../../agent-assets/extensions/eda-tools/offload.ts');
+        await import('../../agent-assets/extensions/eda-tools/interactiveSlim.ts');
+        await import('../../agent-assets/extensions/eda-tools/schSlim.ts');
+        await import('../../agent-assets/extensions/eda-tools/schBlocks.ts');
+        await import('../../agent-assets/extensions/eda-tools/schScriptAgent.ts');
+        const mod = await import(
+          new URL(`../../agent-assets/extensions/eda-tools/index.ts?ns=${ns}`, import.meta.url).href
         );
         const extFn = typeof mod.default === 'function' ? mod.default : mod.default?.default;
         const buildIdentityHeaders = mod.buildIdentityHeaders ?? mod.default?.buildIdentityHeaders;
@@ -2076,13 +2071,6 @@ test('L1 Full-Chain SCH-to-PCB End-to-End Smoke Test (S1->S2->S4->P1->P2[2A+2B]-
     assert.equal(whoRevoked.data.code, 'invalid_identity_token');
     });
   } finally {
-    for (const loader of activeLoaders) {
-      try {
-        loader.unregister();
-      } catch {
-        // ignore
-      }
-    }
     if (daemon) {
       await daemon.close();
     }

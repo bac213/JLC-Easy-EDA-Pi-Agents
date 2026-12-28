@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { tsImport } from 'tsx/esm/api';
 import { placementCode } from '../scripts/pcb-snapshot.mjs';
 
-const { buildPlacementIr, milToNm, angleDeg } = await tsImport('../src/pcb/placementIr.ts', import.meta.url);
+const { buildPlacementIr, milToNm, angleDeg } = await import('../src/pcb/placementIr.ts');
 const target = { project: 'p', pcb: 'main', tab: 't' };
 const part = (id, layer) => ({ id, type: 'Component', ref: id, x: -12, y: 25, rotation: 180, layer, locked: false,
   contacts: [{ id: 'e1', number: '1', net: 'A' }, { id: 'e2', number: '1', net: '' }] });

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
 import {
   PcbBriefSchema,
   PcbConstraintsSchema,
@@ -14,10 +13,7 @@ import {
   stringifyPcbBriefYaml,
 } from '@eda-pi/protocol';
 import { sample } from '../scripts/pcb-cases-v1.mjs';
-
-const loader = register({ namespace: 'pcb-handoff' });
-test.after(() => loader.unregister());
-const use = (n) => loader.import('../src/pcb/' + n + '.ts', import.meta.url);
+const use = (n) => import('../src/pcb/' + n + '.ts');
 
 const {
   classifyNetHeuristic,

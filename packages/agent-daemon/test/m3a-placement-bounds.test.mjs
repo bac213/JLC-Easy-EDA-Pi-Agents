@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { tsImport } from 'tsx/esm/api';
 import { readPlacement } from '../scripts/pcb-placement.mjs';
 
-const { buildPlacementIr } = await tsImport('../src/pcb/placementIr.ts', import.meta.url);
-const { buildPadBounds } = await tsImport('../src/pcb/placementBounds.ts', import.meta.url);
+const { buildPlacementIr } = await import('../src/pcb/placementIr.ts');
+const { buildPadBounds } = await import('../src/pcb/placementBounds.ts');
 const target = { project: 'p', pcb: 'b', tab: 't' };
 const part = { id: 'u', type: 'Component', ref: 'U1', locked: false, layer: 1, rotation: 0, x: 0, y: 0 };
 const mock = states => Object.fromEntries(Object.entries(states).map(([k, v]) => ['getState_' + k, () => v]));

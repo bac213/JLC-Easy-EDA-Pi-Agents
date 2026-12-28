@@ -3,13 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
 import { PcbBriefSchema } from '@eda-pi/protocol';
 import { casesV1 } from '../scripts/pcb-cases-v1.mjs';
-
-const loader = register({ namespace: 'pcb-m5' });
-test.after(() => loader.unregister());
-const use = (n) => loader.import('../src/pcb/' + n + '.ts', import.meta.url);
+const use = (n) => import('../src/pcb/' + n + '.ts');
 
 const { runPcbFullAudit } = await use('reviewAuditService');
 const { savePcbBrief, savePcbConstraints } = await use('briefStore');
@@ -32,7 +28,7 @@ const {
   PcbGateSchedulerRegistry,
   isPcbUuidSuffixAlias,
   validateSceneMatchesIdentity,
-} = await loader.import('../src/scheduler/pcbGateScheduler.ts', import.meta.url);
+} = await import('../src/scheduler/pcbGateScheduler.ts');
 
 function tempWorkspace() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'eda-pcb-s5-'));

@@ -281,11 +281,12 @@ test('4. PCB prompts enforce convergence budgets, layer=3 TH semantics, H/V rout
   assert.match(layoutPrompt, /2 次/);
   assert.match(layoutPrompt, /preview_route\.status/);
 
-  assert.match(floorplanPrompt, /layer=3|3`=全层/);
+  assert.match(floorplanPrompt, /layer\s*=\s*3|3`=全层/);
   assert.match(floorplanPrompt, /验收克制/);
 
-  assert.match(reviewPrompt, /横平竖直走主干/);
-  assert.match(reviewPrompt, /45° 大斜线/);
+  assert.match(floorplanPrompt, /横平竖直走主干/);
+  assert.match(floorplanPrompt, /长 45° 斜切板面|45° 大斜线/);
+  assert.match(reviewPrompt, /严禁做任何布线\/铺铜\/挪件\/丝印\/CLI 改板微操/);
 
   for (const legacy of ['eda_pcb_trial_edit', 'eda_pcb_voxel_map', 'eda_pcb_voxel_plan', 'eda_pcb_export_module_digest']) {
     assert.equal(antiDegSpec.includes(legacy), false, `anti-degradation spec must not reference legacy tool ${legacy}`);
@@ -580,10 +581,11 @@ test('10. route.rust_3d emits net_clearances_mm, corridor width, shadowed-rule w
   // Prompt guards: verify floorplan + review + layout document 0.15/0.30 defaults, net_widths_mm override, and 2L GND pour
   const fpPrompt = fs.readFileSync(path.join(REPO_ROOT, 'packages/agent-assets/prompts/pcb-floorplan.md'), 'utf8');
   const revPrompt = fs.readFileSync(path.join(REPO_ROOT, 'packages/agent-assets/prompts/pcb-review.md'), 'utf8');
-  assert.match(fpPrompt, /GND 严禁在 `net_rules` 锁死粗线宽/);
+  assert.match(fpPrompt, /严禁在 `net_rules` 给 `GND` 锁死粗线宽/);
   assert.match(fpPrompt, /0\.15 mm/);
   assert.match(fpPrompt, /0\.30 mm/);
-  assert.match(revPrompt, /pour\.gnd_plane\(\{ layers: \[2\] \}\)/);
-  assert.match(revPrompt, /单传 `track_width_mm` \/ `clearance_mm` 不会覆盖已有 `net_rules`/);
+  assert.match(fpPrompt, /pour\.gnd_plane.*layers: \[2\]/);
+  assert.match(fpPrompt, /`net_rules` 不会被标量 `track_width_mm`\/`clearance_mm` 覆盖/);
+  assert.match(revPrompt, /严禁做任何布线\/铺铜\/挪件\/丝印\/CLI 改板微操/);
 });
 

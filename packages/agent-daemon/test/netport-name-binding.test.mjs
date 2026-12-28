@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { tsImport } from 'tsx/esm/api';
-
 const { ensureNameShowingNetPortBindings, estimatePortBBox, netPortDeviceHidesName } =
-  await tsImport('../src/tools/edaSchematicWriteService.ts', import.meta.url);
+  await import('../src/tools/edaSchematicWriteService.ts');
 
 const LIB = '0819f05c4eef4c71ace90d822a990e87';
 

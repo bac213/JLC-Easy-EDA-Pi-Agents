@@ -12,10 +12,10 @@
     "eda-pi-agent": "./dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-pcb-canvas.mjs",
+    "build": "tsc -p tsconfig.json && bun scripts/build-pcb-canvas.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "dev": "node scripts/build-pcb-canvas.mjs && tsx src/index.ts",
-    "start": "node dist/index.js"
+    "dev": "bun scripts/build-pcb-canvas.mjs && bun src/index.ts",
+    "start": "bun dist/index.js"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.10.0",
@@ -33,7 +33,6 @@
   "devDependencies": {
     "@jlceda/pro-api-types": "^0.4.29",
     "@types/node": "^22.10.0",
-    "@types/ws": "^8.5.14",
-    "tsx": "^4.19.2"
+    "@types/ws": "^8.5.14"
   }
 }

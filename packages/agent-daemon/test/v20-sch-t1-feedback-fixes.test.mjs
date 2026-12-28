@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
 import {
   clearSymbolGeometryCache,
   computeSheetSafeArea,
@@ -27,11 +26,8 @@ import {
 } from '../dist/tools/edaAuditTidyService.js';
 import { sandboxSchBlock } from '../dist/tools/schBlockSandbox.js';
 import { planOrthogonalSlotsFromDraft } from '../dist/tools/schNeuralAdvisor.js';
-
-const loader = register({ namespace: 'sch-t1-v20-fixes' });
-after(() => loader.unregister());
-await loader.import('../../agent-assets/extensions/eda-tools/offload.ts', import.meta.url);
-const schSlimMod = await loader.import('../../agent-assets/extensions/eda-tools/schSlim.ts', import.meta.url);
+await import('../../agent-assets/extensions/eda-tools/offload.ts');
+const schSlimMod = await import('../../agent-assets/extensions/eda-tools/schSlim.ts');
 
 // Reusable symbol geometries
 const PMOS_3PIN_GEOM = {

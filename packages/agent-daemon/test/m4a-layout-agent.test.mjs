@@ -1,10 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {register} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const loader=register({namespace:'pcb-agent'});
-test.after(()=>loader.unregister());
-const use=n=>loader.import('../src/pcb/'+n+'.ts',import.meta.url);
+const use=n=>import('../src/pcb/'+n+'.ts');
 const {createPcbLayout}=await use('layoutService');
 const turn={kind:'rotate',ref:'C2',turn:180};
 const suggestion=edit=>({edit,reason:'检查信号焊盘朝向'});

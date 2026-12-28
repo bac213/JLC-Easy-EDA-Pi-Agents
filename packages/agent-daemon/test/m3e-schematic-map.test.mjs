@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {tsImport} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const {captureSchematic,matchSchematic}=await tsImport('../src/pcb/schematicMap.ts',import.meta.url);
+const {captureSchematic,matchSchematic}=await import('../src/pcb/schematicMap.ts');
 
 function fixture(){
   const scene=sample([[0,-3.5]]);

@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'v4-elec-verify' });
-test.after(() => loader.unregister());
-const useTool = (n) => loader.import('../src/tools/' + n + '.ts', import.meta.url);
+const useTool = (n) => import('../src/tools/' + n + '.ts');
 
 const {
   verifyI2cPullup,

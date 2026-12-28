@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { tsImport } from 'tsx/esm/api';
-
-const { padBounds } = await tsImport('../src/pcb/padBounds.ts', import.meta.url);
+const { padBounds } = await import('../src/pcb/padBounds.ts');
 
 const SHAPES = ['RECT', 'ELLIPSE', 'OVAL'];
 

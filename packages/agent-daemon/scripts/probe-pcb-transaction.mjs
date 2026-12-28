@@ -1,11 +1,10 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // A fresh headless project only. This probe cannot be aimed at an existing PCB or GUI session.
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { tsImport } from 'tsx/esm/api';
 import { bundle } from './pcb-bundle.mjs';
 
 // Serialized into the scratch editor; no user-supplied code, board data or target IDs.
@@ -170,8 +169,8 @@ async function run() {
   // Exercise the production daemon path against this one generated session only.
   // Map its headless flag at the test boundary, never in the production service.
   async function externalReview(sid, baseline) {
-    const { CliMcpTransport } = await tsImport('../src/bridge/cliTransport.ts', import.meta.url);
-    const { createPcbLayout } = await tsImport('../src/pcb/layoutService.ts', import.meta.url);
+    const { CliMcpTransport } = await import('../src/bridge/cliTransport.ts');
+    const { createPcbLayout } = await import('../src/pcb/layoutService.ts');
     const mcp = new CliMcpTransport();
     const service = createPcbLayout({async callCliCommand(path, input, timeout) {
       const match = sessions().find(s => s.sessionId === sid);

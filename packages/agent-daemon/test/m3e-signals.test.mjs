@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {tsImport} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
-const {peripheralScope}=await tsImport('../src/pcb/peripheralScope.ts',import.meta.url);
-const {comparePeripherals}=await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
+const {peripheralScope}=await import('../src/pcb/peripheralScope.ts');
+const {comparePeripherals}=await import('../src/pcb/peripheralPlan.ts');
 
 function fixture() {
   const s=sample([[0,-3.5],[1,-3.5],[2,-3.5],[3,-3.5]]);

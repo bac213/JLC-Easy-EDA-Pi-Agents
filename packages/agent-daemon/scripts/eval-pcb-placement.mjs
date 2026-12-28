@@ -1,12 +1,11 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import assert from 'node:assert/strict';
-import { tsImport } from 'tsx/esm/api';
 import { casesV1 } from './pcb-cases-v1.mjs';
 
 // Offline only. A scene from a probe is data, never code or a write target.
-const { comparePeripherals } = await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
-const { checkedProposal } = await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
+const { comparePeripherals } = await import('../src/pcb/peripheralPlan.ts');
+const { checkedProposal } = await import('../src/pcb/peripheralPolicy.ts');
 const { values } = parseArgs({ options:{ scene:{type:'string'}, json:{type:'boolean'} } });
 const samples=casesV1();
 if (values.scene) {

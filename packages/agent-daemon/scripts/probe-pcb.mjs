@@ -1,7 +1,6 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { tsImport } from 'tsx/esm/api';
 import { componentDiff, referenceChain, snapshotCode, topologyCode, placementCode, placementTopologyCode } from './pcb-snapshot.mjs';
 
 import { analyzeTopology } from './pcb-topology.mjs';
@@ -100,9 +99,9 @@ async function run(cli, opts, count, interval) {
   if (!ids.includes(session)) throw new Error(`请用 --session 选择一个可视会话：${ids.join(', ')}`);
   if (!opts.json) console.log(`M2c/M3a 只读 · session=${session} · 坐标为 API 原值 · 采样 ${count} 次`);
 
-  const bounds = opts['pad-bounds'] ? await tsImport('../src/pcb/placementBounds.ts', import.meta.url) : null;
+  const bounds = opts['pad-bounds'] ? await import('../src/pcb/placementBounds.ts') : null;
   const timeout = bounds ? 20000 : 6000;
-  const ir = (opts.ir || bounds) ? await tsImport('../src/pcb/placementIr.ts', import.meta.url) : null;
+  const ir = (opts.ir || bounds) ? await import('../src/pcb/placementIr.ts') : null;
   const code = ir ? (opts.topology ? placementTopologyCode : placementCode) : (opts.topology ? topologyCode : snapshotCode);
   let target, previous;
   const times = [];
@@ -159,7 +158,7 @@ async function main() {
   if (values.help) return console.log(help);
   const count = integer(values.watch, 1, 600, '--watch');
   const interval = integer(values.interval, 500, 60_000, '--interval');
-  const { CliMcpTransport } = await tsImport('../src/bridge/cliTransport.ts', import.meta.url);
+  const { CliMcpTransport } = await import('../src/bridge/cliTransport.ts');
   const cli = new CliMcpTransport();
   try { await run(cli, values, count, interval); }
   finally { cli.dispose(); }

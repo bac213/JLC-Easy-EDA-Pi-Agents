@@ -1,21 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {register} from 'tsx/esm/api';
 import {sample} from '../scripts/pcb-cases-v1.mjs';
 // The solver and validator must share the same PlacementConflict class.
-const loader=register({namespace:'pcb-priority'});
-const tsImport=loader.import;
-test.after(()=>loader.unregister());
-const {preparePeripherals,comparePeripherals}=await tsImport('../src/pcb/peripheralPlan.ts',import.meta.url);
-const {checkedProposal}=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const {createPcbLayout,drawing}=await tsImport('../src/pcb/layoutService.ts',import.meta.url);
-const {peripheralScope}=await tsImport('../src/pcb/peripheralScope.ts',import.meta.url);
-const {canTurn,canTurnCap,pose}=await tsImport('../src/pcb/pose.ts',import.meta.url);
-const {validateAdvice,withPinNames}=await tsImport('../src/pcb/placementPriority.ts',import.meta.url);
-const {fitFeeds,openExits}=await tsImport('../src/pcb/feedEscape.ts',import.meta.url);
-const {placementPolicy}=await tsImport('../src/pcb/peripheralPolicy.ts',import.meta.url);
-const {relieveExit}=await tsImport('../src/pcb/exitRelief.ts',import.meta.url);
-const {measure}=await tsImport('../src/pcb/placementQuality.ts',import.meta.url);
+const {preparePeripherals,comparePeripherals}=await import('../src/pcb/peripheralPlan.ts');
+const {checkedProposal}=await import('../src/pcb/peripheralPolicy.ts');
+const {createPcbLayout,drawing}=await import('../src/pcb/layoutService.ts');
+const {peripheralScope}=await import('../src/pcb/peripheralScope.ts');
+const {canTurn,canTurnCap,pose}=await import('../src/pcb/pose.ts');
+const {validateAdvice,withPinNames}=await import('../src/pcb/placementPriority.ts');
+const {fitFeeds,openExits}=await import('../src/pcb/feedEscape.ts');
+const {placementPolicy}=await import('../src/pcb/peripheralPolicy.ts');
+const {relieveExit}=await import('../src/pcb/exitRelief.ts');
+const {measure}=await import('../src/pcb/placementQuality.ts');
 const select=s=>peripheralScope(s,[]).scope.links.filter(l=>!l.active).map(l=>l.ref);
 
 function clockExit(){

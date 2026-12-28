@@ -3,12 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'sch-blocks' });
-after(() => loader.unregister());
 const load = async (name) => {
-  const m = await loader.import('../../agent-assets/extensions/eda-tools/' + name + '.ts', import.meta.url);
+  const m = await import('../../agent-assets/extensions/eda-tools/' + name + '.ts');
   return m.default ?? m;
 };
 const blocks = await load('schBlocks');

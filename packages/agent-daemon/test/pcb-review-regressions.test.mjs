@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { register } from 'tsx/esm/api';
 import { applyNativeOps } from '../dist/pcb/pcbApplyNativeOps.js';
 import { applyPatch } from '../dist/pcb/pcbApplyPatch.js';
 import { createBlockFirstService } from '../dist/pcb/blockFirstService.js';
@@ -223,9 +222,7 @@ test('vias precede both S73 track endpoints, with no geometry extension and atom
 });
 
 test('oversized Agent replies keep all net counts and DRC totals after YAML offload', async t => {
-  const loader = register({ namespace: 'pcb-review-regressions' });
-  t.after(() => loader.unregister());
-  const { maybeOffloadToolText } = await loader.import('../../agent-assets/extensions/eda-tools/offload.ts', import.meta.url);
+  const { maybeOffloadToolText } = await import('../../agent-assets/extensions/eda-tools/offload.ts');
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pcb-offload-'));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const nets = Array.from({ length: 119 }, (_, i) => ({ net: 'SENSOR_CH_' + i, payload: 'x'.repeat(180) }));

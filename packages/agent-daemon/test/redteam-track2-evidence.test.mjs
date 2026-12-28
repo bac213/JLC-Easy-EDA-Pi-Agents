@@ -9,12 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from '../dist/tools/sqliteCompat.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'redteam-track2-evidence' });
-test.after(() => loader.unregister());
-
-const useSrc = (rel) => loader.import('../src/' + rel, import.meta.url);
+const useSrc = (rel) => import('../src/' + rel);
 
 const {
   SubcircuitStore,

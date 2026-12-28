@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * 立创离线参数库（lcsc-catalog.db）深度翻页发现 & 500MB 单文件分发打包工具。
  *
@@ -14,13 +14,13 @@
  * 5. 断点续采 + 发现队列落盘复用（--reuse-queue）+ SIGINT/SIGTERM 优雅停机自动打包。
  *
  * 用法：
- *   node scripts/harvest-lcsc-catalog.mjs --compact-fts --pack
- *   node scripts/harvest-lcsc-catalog.mjs --harvest --use-eda --priority-only --limit 400 --pack
- *   node scripts/harvest-lcsc-catalog.mjs --harvest --deep-eda --eda-pages 10 --max-db-mb 500 --limit 100000 --pack
- *   node scripts/harvest-lcsc-catalog.mjs --harvest --reuse-queue --max-db-mb 500 --limit 100000 --pack
- *   node scripts/harvest-lcsc-catalog.mjs --import tmp/lcsc-harvest/parts.jsonl
- *   node scripts/harvest-lcsc-catalog.mjs --pack --db release/lcsc-catalog.db
- *   node scripts/harvest-lcsc-catalog.mjs --stats
+ *   bun scripts/harvest-lcsc-catalog.mjs --compact-fts --pack
+ *   bun scripts/harvest-lcsc-catalog.mjs --harvest --use-eda --priority-only --limit 400 --pack
+ *   bun scripts/harvest-lcsc-catalog.mjs --harvest --deep-eda --eda-pages 10 --max-db-mb 500 --limit 100000 --pack
+ *   bun scripts/harvest-lcsc-catalog.mjs --harvest --reuse-queue --max-db-mb 500 --limit 100000 --pack
+ *   bun scripts/harvest-lcsc-catalog.mjs --import tmp/lcsc-harvest/parts.jsonl
+ *   bun scripts/harvest-lcsc-catalog.mjs --pack --db release/lcsc-catalog.db
+ *   bun scripts/harvest-lcsc-catalog.mjs --stats
  */
 
 import fs from 'node:fs';
@@ -28,7 +28,41 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
+
+class DatabaseSync {
+  constructor(location, opts = {}) {
+    this.readonly = Boolean(opts.readOnly ?? opts.readonly);
+    this.raw = new Database(location, this.readonly ? { readonly: true } : { create: true });
+    this.closed = false;
+  }
+  exec(sql) {
+    this.raw.exec(sql);
+  }
+  prepare(sql) {
+    const stmt = this.raw.prepare(sql);
+    return {
+      all: (...params) => stmt.all(...params),
+      get: (...params) => {
+        const row = stmt.get(...params);
+        return row === null ? undefined : row;
+      },
+      run: (...params) => stmt.run(...params),
+    };
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.readonly) {
+      try {
+        this.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore on locked or read-only databases.
+      }
+    }
+    this.raw.close(true);
+  }
+}
 
 const execFileAsync = promisify(execFile);
 

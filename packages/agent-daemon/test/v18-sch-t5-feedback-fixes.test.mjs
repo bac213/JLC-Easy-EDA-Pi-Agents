@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
 import {
   clearSymbolGeometryCache,
   getSymbolGeometry,
@@ -19,11 +18,8 @@ import { commitSchBlockSandbox, sandboxSchBlock } from '../dist/tools/schBlockSa
 import { renderSchematicPage } from '../dist/tools/edaInspectService.js';
 import { auditSchematic } from '../dist/tools/edaAuditTidyService.js';
 import { runDraftJudgeAdvisor } from '../dist/tools/schNeuralAdvisor.js';
-
-const loader = register({ namespace: 'sch-t5-fixes' });
-after(() => loader.unregister());
 const loadAsset = async (name) => {
-  const m = await loader.import('../../agent-assets/extensions/eda-tools/' + name + '.ts', import.meta.url);
+  const m = await import('../../agent-assets/extensions/eda-tools/' + name + '.ts');
   return m.default ?? m;
 };
 const schBlocks = await loadAsset('schBlocks');

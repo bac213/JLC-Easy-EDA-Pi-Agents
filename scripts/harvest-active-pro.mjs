@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * 高通量温和主动件/传感器/MCU/模拟/射频/电源/接插件全参采集器（pro.lceda.cn 官方接口）。
  *
@@ -15,7 +15,41 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
+
+class DatabaseSync {
+  constructor(location, opts = {}) {
+    this.readonly = Boolean(opts.readOnly ?? opts.readonly);
+    this.raw = new Database(location, this.readonly ? { readonly: true } : { create: true });
+    this.closed = false;
+  }
+  exec(sql) {
+    this.raw.exec(sql);
+  }
+  prepare(sql) {
+    const stmt = this.raw.prepare(sql);
+    return {
+      all: (...params) => stmt.all(...params),
+      get: (...params) => {
+        const row = stmt.get(...params);
+        return row === null ? undefined : row;
+      },
+      run: (...params) => stmt.run(...params),
+    };
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (!this.readonly) {
+      try {
+        this.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore on locked or read-only databases.
+      }
+    }
+    this.raw.close(true);
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');

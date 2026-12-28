@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'v4-workorder-passive-array' });
-test.after(() => loader.unregister());
-const usePcb = (name) => loader.import('../src/pcb/' + name + '.ts', import.meta.url);
+const usePcb = (name) => import('../src/pcb/' + name + '.ts');
 
 const {
   validateWorkOrderPartition,

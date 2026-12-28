@@ -3,17 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { register } from 'tsx/esm/api';
-
-const loader = register({ namespace: 'context-offloading' });
-test.after(() => loader.unregister());
-
-const offloadMod = await loader.import('../../agent-assets/extensions/eda-tools/offload.ts', import.meta.url);
-const slimMod = await loader.import('../../agent-assets/extensions/eda-tools/interactiveSlim.ts', import.meta.url);
-const schSlimMod = await loader.import('../../agent-assets/extensions/eda-tools/schSlim.ts', import.meta.url);
-await loader.import('../../agent-assets/extensions/eda-tools/schBlocks.ts', import.meta.url);
-await loader.import('../../agent-assets/extensions/eda-tools/schScriptAgent.ts', import.meta.url);
-const extMod = await loader.import('../../agent-assets/extensions/eda-tools/index.ts', import.meta.url);
+const offloadMod = await import('../../agent-assets/extensions/eda-tools/offload.ts');
+const slimMod = await import('../../agent-assets/extensions/eda-tools/interactiveSlim.ts');
+const schSlimMod = await import('../../agent-assets/extensions/eda-tools/schSlim.ts');
+await import('../../agent-assets/extensions/eda-tools/schBlocks.ts');
+await import('../../agent-assets/extensions/eda-tools/schScriptAgent.ts');
+const extMod = await import('../../agent-assets/extensions/eda-tools/index.ts');
 // Hard-require YAML parser so round-trip fidelity can NEVER be silently skipped
 const yamlPkg = await import('../../protocol/node_modules/yaml/dist/index.js');
 assert.equal(typeof yamlPkg?.parse, 'function', 'yaml parser must be available for round-trip verification');

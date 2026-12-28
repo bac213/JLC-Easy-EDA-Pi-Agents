@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { register } from 'tsx/esm/api';
 import { sample } from '../scripts/pcb-cases-v1.mjs';
-
-const loader = register({ namespace: 'pcb-m5b' });
-test.after(() => loader.unregister());
-const use = (n) => loader.import('../src/pcb/' + n + '.ts', import.meta.url);
+const use = (n) => import('../src/pcb/' + n + '.ts');
 
 const {
   getRustCoreStatus,
