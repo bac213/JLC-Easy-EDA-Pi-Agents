@@ -1,4 +1,6 @@
 import type { BoundsNm } from './padBounds.js';
+import type { Motion } from './pose.js';
+import type { Scene, VerifiedDecoupling } from './scene.js';
 
 // All coordinates are absolute board nanometres (Y up). Axis-aligned boxes are
 // conservative placement obstacles across BOTH layers. No rotation or flipping.
@@ -19,3 +21,12 @@ export type PlacementProblem = {
   maxReachNm: number; // maximum Euclidean target-to-pin distance after placement
 };
 export type Translation = { id: string; dxNm: number; dyNm: number };
+export type Placement = Translation & Motion;
+export type ProposedMove = Placement & { ref: string; net: string; pin: string; target: string };
+export type Proposal = {
+  anchor: string;
+  moves: ProposedMove[];
+  skipped: { ref: string; reason: string }[];
+  assembly?: Scene['assembly'];
+  decoupling?: VerifiedDecoupling[];
+};

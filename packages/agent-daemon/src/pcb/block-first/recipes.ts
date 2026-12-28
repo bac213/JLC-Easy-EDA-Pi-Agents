@@ -1,0 +1,969 @@
+import type { BuiltinPcbToolDef } from '../../tools/toolLibraryStore.js';
+import type { MacroPriorSummary } from '../blockMacroPacker.js';
+import type { PlacedModuleBlock } from '../moduleBlock.js';
+import type { PcbPatch, validatePcbPatchOffline } from '../pcbPatch.js';
+
+export const PCB_BLOCKS_DIR_REL = '.eda-agent/pcb-blocks';
+export const PCB_STAGED_DIR_REL = '.eda-agent/pcb-staged';
+const SAFE_BLOCK_ID_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9_.-]{0,62}[a-zA-Z0-9_-])?$/;
+const SAFE_STAGED_ID_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9_.-]{0,78}[a-zA-Z0-9_-])?$/;
+const WINDOWS_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+export const DEFAULT_CLEARANCE_MM = 0.15;
+export const MAX_STAGED_HISTORY = 25;
+
+export interface StagedPcbPatchRecord {
+  staged_id: string;
+  created_at: string;
+  source: string;
+  label: string;
+  status: 'pending_review' | 'applying' | 'unconfirmed' | 'applied' | 'superseded';
+  applied_checkpoint_id?: string;
+  scene_stamp?: string;
+  validation_ok: boolean;
+  validation_errors: string[];
+  patch_summary: ReturnType<typeof validatePcbPatchOffline>['summary'];
+  patch: PcbPatch;
+  placed_blocks?: PlacedModuleBlock[];
+  macro_prior?: MacroPriorSummary;
+}
+
+export function assertValidStagedId(stagedId: string): string {
+  const clean = String(stagedId ?? '').trim();
+  if (!SAFE_STAGED_ID_RE.test(clean) || clean.includes('..') || WINDOWS_RESERVED_RE.test(clean)) {
+    throw new Error(`非法 staged_id "${clean}"`);
+  }
+  return clean;
+}
+
+export function assertValidBlockId(blockId: string): string {
+  const clean = String(blockId ?? '').trim();
+  if (!SAFE_BLOCK_ID_RE.test(clean) || clean.includes('..') || WINDOWS_RESERVED_RE.test(clean)) {
+    throw new Error(`非法 block_id "${clean}"：须为字母数字开头、禁止 .. 及系统保留名`);
+  }
+  return clean;
+}
+
+export function assertCleanRustNumber(val: unknown, label: string): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Rust 求解器参数 ${label} 必须为有限数字`);
+  }
+  return val;
+}
+
+export function assertNoControlChars(val: unknown, label: string): void {
+  if (typeof val === 'string' && /[\r\n\t\0]/.test(val)) {
+    throw new Error(`Rust 求解器参数 ${label} 包含非法控制字符`);
+  }
+}
+
+/**
+ * Canonical EasyEDA Pro CLI script to open or switch the active editor tab to a PCB document.
+ * Also stored in Library 5 (`cli.open_or_switch_pcb`) as `script_source` so agents can inspect
+ * it via `eda_pcb_tool_spec(tool_id="cli.open_or_switch_pcb", include_source=true)` as a live
+ * teaching example of calling full-capability EasyEDA Pro APIs (`eda.dmt_*` / `eda.pcb_*`).
+ */
+export const OPEN_OR_SWITCH_PCB_CLI_SCRIPT = `
+// 教学范例：EasyEDA CLI 是全功能实机接口（不仅只读，也可切换/新建文档、查改层叠/规则/安装孔/禁布区/视口等）。
+// 1) 检查当前激活文档是否已经是 PCB（documentType === 3）
+const currentDoc = eda.dmt_SelectControl?.getCurrentDocumentInfo
+  ? await eda.dmt_SelectControl.getCurrentDocumentInfo()
+  : null;
+const preferredUuid = typeof args?.pcb_uuid === 'string' ? args.pcb_uuid.trim() : '';
+if (currentDoc && Number(currentDoc.documentType) === 3) {
+  const curUuid = String(currentDoc.uuid ?? '').trim();
+  if (!preferredUuid || curUuid === preferredUuid) {
+    return {
+      ok: true,
+      switched: false,
+      created: false,
+      alreadyActive: true,
+      pcbUuid: curUuid || null,
+      tabId: currentDoc.tabId ?? null,
+      name: currentDoc.name ?? null,
+    };
+  }
+}
+
+// 2) 查找工程里已有 PCB 文档（优先按 pcb_uuid，其次按 Board 列表，最后按所有 PCB 列表）
+const pickUuid = (v) => (typeof v === 'string' ? v.trim() : (v && typeof v.uuid === 'string' ? v.uuid.trim() : ''));
+let targetPcbUuid = preferredUuid;
+if (!targetPcbUuid && eda.dmt_Board?.getAllBoardsInfo) {
+  const boards = await eda.dmt_Board.getAllBoardsInfo();
+  if (Array.isArray(boards)) {
+    for (const b of boards) {
+      const u = pickUuid(b?.pcb);
+      if (u) { targetPcbUuid = u; break; }
+    }
+  }
+}
+if (!targetPcbUuid && eda.dmt_Pcb?.getAllPcbsInfo) {
+  const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+  if (Array.isArray(pcbs)) {
+    for (const p of pcbs) {
+      const u = pickUuid(p);
+      if (u) { targetPcbUuid = u; break; }
+    }
+  }
+}
+
+// 3) 若工程尚无 PCB 且允许创建（create_if_missing !== false），自动关联原理图创建新板
+let created = false;
+if (!targetPcbUuid && args?.create_if_missing !== false) {
+  let schUuid = typeof args?.schematic_uuid === 'string' ? args.schematic_uuid.trim() : '';
+  if (!schUuid && eda.dmt_Schematic?.getAllSchematicsInfo) {
+    const schs = await eda.dmt_Schematic.getAllSchematicsInfo();
+    if (Array.isArray(schs)) {
+      for (const s of schs) {
+        const u = pickUuid(s);
+        if (u) { schUuid = u; break; }
+      }
+    }
+  }
+  if (schUuid && eda.dmt_Board?.createBoard) {
+    try {
+      await eda.dmt_Board.createBoard(schUuid);
+      created = true;
+    } catch {}
+  }
+  if (!created && eda.dmt_Pcb?.createPcb) {
+    const createdUuid = await eda.dmt_Pcb.createPcb();
+    const u = pickUuid(createdUuid);
+    if (u) {
+      targetPcbUuid = u;
+      created = true;
+    }
+  }
+  if (!targetPcbUuid && eda.dmt_Board?.getAllBoardsInfo) {
+    const boards = await eda.dmt_Board.getAllBoardsInfo();
+    if (Array.isArray(boards)) {
+      for (const b of boards) {
+        const u = pickUuid(b?.pcb);
+        if (u) { targetPcbUuid = u; break; }
+      }
+    }
+  }
+  if (!targetPcbUuid && eda.dmt_Pcb?.getAllPcbsInfo) {
+    const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+    if (Array.isArray(pcbs)) {
+      for (const p of pcbs) {
+        const u = pickUuid(p);
+        if (u) { targetPcbUuid = u; break; }
+      }
+    }
+  }
+}
+
+if (!targetPcbUuid) {
+  return {
+    ok: false,
+    switched: false,
+    created,
+    error: '当前工程未找到可打开的 PCB 文档（且未能自动创建），请确认工程中已存在原理图或 PCB 文档',
+  };
+}
+
+// 4) 打开并激活 PCB 标签页，轮询确认当前文档已切换到 PCB（documentType === 3）
+let openedTabId = null;
+if (eda.dmt_EditorControl?.openDocument) {
+  const openRes = await eda.dmt_EditorControl.openDocument(targetPcbUuid);
+  if (typeof openRes === 'string' && openRes.trim()) {
+    openedTabId = openRes.trim();
+  }
+}
+if (openedTabId && eda.dmt_EditorControl?.activateDocument) {
+  try {
+    await eda.dmt_EditorControl.activateDocument(openedTabId);
+  } catch {}
+}
+if (eda.dmt_EditorControl?.waitForDocumentReady) {
+  try {
+    await eda.dmt_EditorControl.waitForDocumentReady(targetPcbUuid, 6000);
+  } catch {}
+}
+let finalDoc = null;
+for (let i = 0; i < 15; i++) {
+  if (eda.dmt_SelectControl?.getCurrentDocumentInfo) {
+    try {
+      finalDoc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+      if (finalDoc && Number(finalDoc.documentType) === 3) break;
+    } catch {}
+  }
+  await new Promise((r) => setTimeout(r, 120));
+}
+
+const isPcbNow = Boolean(finalDoc && Number(finalDoc.documentType) === 3);
+return {
+  ok: isPcbNow,
+  switched: isPcbNow,
+  created,
+  alreadyActive: false,
+  pcbUuid: String(finalDoc?.uuid ?? targetPcbUuid),
+  tabId: finalDoc?.tabId ?? openedTabId,
+  name: finalDoc?.name ?? null,
+  documentType: finalDoc?.documentType ?? null,
+  ...(isPcbNow ? {} : { error: '已请求打开 PCB 文档但客户端尚未切换至 PCB 画布，请稍后重试' }),
+};
+`.trim();
+
+export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
+  // ---- Stage 1: Non-Rectangular Block Synthesizers (kind = 'block') ----
+  {
+    tool_id: 'block.ic_star_micro',
+    kind: 'block',
+    category: 'block_synth',
+    title: 'IC 星型功能块成块器（Micro + Micro-Judge + RELAXED）',
+    summary: '脱离板框在局部坐标系跑 Micro + Micro-Judge + Rust RELAXED，产出带多变体与精确子矩形轮廓的异形 ModuleBlock',
+    tags: ['block', 'micro', 'ic_star', 'mcu', 'decoupling', 'non_rect'],
+    builtin_key: 'block.ic_star_micro',
+    params_schema: {
+      type: 'object',
+      required: ['block_id', 'refs'],
+      properties: {
+        block_id: { type: 'string', description: '模块 ID，如 T2-mcu' },
+        refs: { type: 'array', items: { type: 'string' }, description: '块内全部器件位号' },
+        anchor_ref: { type: 'string', description: '可选：主 IC 位号，省略自动选最高脚数 IC' },
+        edge_preference: { type: 'string', enum: ['N', 'S', 'E', 'W'] },
+        micro_tier: { type: 'string', enum: ['fast', 'turbo'] },
+        judge_mode: { type: 'string', enum: ['balanced', 'copper'] },
+      },
+    },
+    returns_spec: 'ModuleBlock（含 exact collisionRects[]、fillRatio、真实出线口 ports[]、多变体与 Micro-Judge 分数）',
+    preconditions: ['已打开目标 PCB 或传入 scene'],
+    examples: [
+      { title: 'MCU 最小系统成块', params: { block_id: 'T2-mcu', refs: ['U1', 'C1', 'C2', 'R1', 'Y1'], micro_tier: 'fast' } },
+    ],
+  },
+  {
+    tool_id: 'block.passive_array',
+    kind: 'block',
+    category: 'block_synth',
+    title: '无源链 / 阻容阵列成块器',
+    summary: '按有序多行网格与单行条带两种变体排布无源滤波链/排阻/IO 组，供宏观搭积木自动择优',
+    tags: ['block', 'passive', 'array', 'filter', 'resistor', 'capacitor', 'io'],
+    builtin_key: 'block.passive_array',
+    params_schema: {
+      type: 'object',
+      required: ['block_id', 'refs'],
+      properties: {
+        block_id: { type: 'string' },
+        refs: { type: 'array', items: { type: 'string' } },
+        cols: { type: 'number', description: '可选：紧凑网格列数' },
+        gap_mm: { type: 'number', description: '件间距 mm，默认 0.55' },
+        edge_preference: { type: 'string', enum: ['N', 'S', 'E', 'W'] },
+      },
+    },
+    returns_spec: 'ModuleBlock（含紧凑多行与单行条带 2 种变体）',
+  },
+  {
+    tool_id: 'block.power_loop',
+    kind: 'block',
+    category: 'block_synth',
+    title: '开关/LDO 功率热环直通成块器',
+    summary: '按 VIN → 输入电容 → 主控/电感 → 输出电容 → VOUT 一字直通 + Micro 双候选生成紧凑电源块',
+    tags: ['block', 'power', 'buck', 'ldo', 'hot_loop', 'thermal'],
+    builtin_key: 'block.power_loop',
+    params_schema: {
+      type: 'object',
+      required: ['block_id', 'refs'],
+      properties: {
+        block_id: { type: 'string' },
+        refs: { type: 'array', items: { type: 'string' } },
+        anchor_ref: { type: 'string' },
+        gap_mm: { type: 'number' },
+        edge_preference: { type: 'string', enum: ['N', 'S', 'E', 'W'] },
+      },
+    },
+    returns_spec: 'ModuleBlock（power 域 + heatWeight=0.8，含直通流与 Micro 双变体）',
+  },
+  {
+    tool_id: 'block.edge_connector_bank',
+    kind: 'block',
+    category: 'block_synth',
+    title: '板边接口 / 按键 / 指示灯成块器',
+    summary: '沿指定板边（N/S/E/W）等距对齐连接器、按键或 LED，并带出贴边偏好约束',
+    tags: ['block', 'connector', 'usb', 'button', 'edge', 'io'],
+    builtin_key: 'block.edge_connector_bank',
+    params_schema: {
+      type: 'object',
+      required: ['block_id', 'refs'],
+      properties: {
+        block_id: { type: 'string' },
+        refs: { type: 'array', items: { type: 'string' } },
+        edge: { type: 'string', enum: ['N', 'S', 'E', 'W'], description: '贴齐板边方向，默认 S' },
+        gap_mm: { type: 'number', description: '接口间距 mm，默认 1.2' },
+      },
+    },
+    returns_spec: 'ModuleBlock（带 edgePreference 与真实贴边出线口）',
+  },
+  {
+    tool_id: 'block.circular_array',
+    kind: 'block',
+    category: 'block_synth',
+    title: '环形 / 圆弧径向阵列成块器（中空异形块）',
+    summary:
+      '沿圆周或圆弧径向排布单器件环形阵（如 LED1~LED16），圆心固定为局部 (0,0)、0° 指向 +X 并按逆时针递增，中心保持中空允许宏观搭积木内嵌其他模块或安装孔；若每级含多个跟随器件（如 LED+三极管+阻容径向同构单元），请用内联 script + blockBuilder.place / placeByPin 编写（注意 block_pack 块级刚体旋转仅支持 0/90/180/270°，非 90° 步进径向环必须在块内直接算好各件角度）',
+    tags: ['block', 'circular', 'ring', 'led', 'radial', 'hollow', 'non_rect'],
+    builtin_key: 'block.circular_array',
+    params_schema: {
+      type: 'object',
+      required: ['block_id', 'refs'],
+      properties: {
+        block_id: { type: 'string', description: '拼块 ID，如 RING_LEDS' },
+        refs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '待排布器件位号列表（内部按自然序 LED1, LED2, ... 排序依次落位）',
+        },
+        radius_mm: {
+          type: 'number',
+          description: '圆环半径 mm（相对局部原点 (0,0)）；省略时按最大器件外径自动估算最小无碰撞半径',
+        },
+        start_deg: {
+          type: 'number',
+          description:
+            '起始角（度，数学极坐标：0°=+X 右，90°=+Y 上/12点，180°=-X 左，270°=-Y 下/6点）；正跨度逆时针、负跨度顺时针（如 12点顺时针满圆传 start_deg=90, end_deg=-270），默认 0',
+        },
+        end_deg: {
+          type: 'number',
+          description: '终止角（度，|end_deg - start_deg| === 360 时按闭合圆 N 等分不重叠首尾），默认 360',
+        },
+        inward: {
+          type: 'boolean',
+          description: '器件径向朝向：true（默认）rotationDeg = angle + 180°（朝向圆心）；false rotationDeg = angle（朝外）',
+        },
+      },
+    },
+    examples: [
+      {
+        title: '16 颗 LED 沿半径 36 mm 圆环从 12 点顺时针排布并朝向圆心',
+        params: {
+          block_id: 'RING_LEDS',
+          refs: ['LED1', 'LED2', 'LED3', 'LED4'],
+          radius_mm: 36,
+          start_deg: 90,
+          end_deg: -270,
+          inward: true,
+        },
+      },
+    ],
+    notes:
+      '几何约定：圆心=(0,0)，x = R*cos(ang), y = R*sin(ang)。block_pack 块级刚体旋转仅支持 0/90/180/270°，任意径向角度（如 22.5°）须在本工具或沙盒脚本内计算。',
+    returns_spec: '中空异形 ModuleBlock（fillRatio 极低，中心区域不产生虚假碰撞）',
+  },
+
+  // ---- Stage 3: Routing, Tuning, Copper Pour, Silkscreen (kind = 'patch') ----
+  {
+    tool_id: 'route.rust_3d',
+    kind: 'patch',
+    category: 'routing',
+    title: 'Rust 3D 体素多铜层真布线器（ROUTE3D）',
+    summary: '调用 Rust eda-core 2-mil 3D 体素路由器，为指定网络列表在多铜层求解无碰撞导线与换层过孔，输出 PcbPatch',
+    tags: ['route', 'rust', '3d', 'voxel', 'tracks', 'vias', 'copper'],
+    builtin_key: 'route.rust_3d',
+    params_schema: {
+      type: 'object',
+      required: ['nets'],
+      properties: {
+        nets: { type: 'array', items: { type: 'string' }, description: '待布线网络名列表' },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description:
+            '允许铜层（开放支持 2~8 层：1=Top, 2=Bottom, 15..20=Inner1..Inner6）；省略时自动从实板叠层读取全部启用可布铜层（默认保护专职内层 GND 平面，如 4 层 Top/GND/PWR/Bottom 自动启用 [1, 2, 16]）',
+        },
+        track_width_mm: {
+          type: 'number',
+          description:
+            '默认信号线宽 mm（默认 0.15 mm = 6 mil，电源轨自动默认 0.30 mm）；注意：仅作用于未在 pcb-constraints.yaml 建专规的网络，若要强制覆写已有 net_rules（如降宽 GND/VDD 支路），请传 net_widths_mm',
+        },
+        clearance_mm: {
+          type: 'number',
+          description: '默认安全间距 mm（默认 0.15 mm）；若要覆写已有 net_rules 间距，请传 net_clearances_mm',
+        },
+        net_widths_mm: {
+          type: 'object',
+          description:
+            '按网络名、前缀/后缀通配或 "*" 覆写线宽 mm（如 {"VDD_5V": 0.25, "GND": 0.20} 或 {"*": 0.15}），优先级高于 pcb-constraints.yaml net_rules；支路/拥塞段遇堵时可直接降宽重布；粗电源网在细间距焊盘端也会自动颈缩出线',
+        },
+        net_clearances_mm: {
+          type: 'object',
+          description: '按网络名、通配或 "*" 覆写安全间距 mm（如 {"GND": 0.15, "VDD_5V": 0.15}），优先级高于 pcb-constraints.yaml net_rules',
+        },
+        allow_vias: { type: 'boolean', description: '是否允许打过孔换层，默认 true' },
+        via_hole_mm: { type: 'number', description: '默认过孔钻孔内径 mm（省略时继承 pcb-constraints.yaml 的 default_via_hole_mm 或默认 0.30；支持 0.10~3.00）' },
+        via_diameter_mm: { type: 'number', description: '默认过孔外径 mm（省略时继承 default_via_diameter_mm 或默认 0.60；须 ≥ 内径 + 0.10 mm）' },
+        net_via_holes_mm: { type: 'object', description: '按网络名或通配覆写过孔内径 mm（如 {"VBUS*": 0.40, "USB_*": 0.20}），优先级高于 pcb-constraints.yaml net_rules' },
+        net_via_diameters_mm: { type: 'object', description: '按网络名或通配覆写过孔外径 mm（如 {"VBUS*": 0.80, "USB_*": 0.35}），优先级高于 pcb-constraints.yaml net_rules' },
+        lock_tracks: { type: 'boolean', description: '是否为关键网导线加锁，默认 false' },
+        timeout_ms: { type: 'number', description: '单次路由超时毫秒数（默认 45000，范围 5000~90000）' },
+        incremental: {
+          type: 'boolean',
+          description: '是否开启增量布线（默认 true）：自动识别实板上已继承的块内铜皮与既有过孔，跳过已连通的块内网，仅补跨块未连走廊',
+        },
+      },
+    },
+    returns_spec:
+      'PcbPatch（addTracks + addVias）、already_routed_nets 已连通跳过清单、net_widths_mm / net_clearances_mm / net_vias_mm 生效规格、unresolved 未布通明细及 routing_hints 调宽/铺铜建议',
+  },
+  {
+    tool_id: 'via.resize',
+    kind: 'patch',
+    category: 'routing',
+    title: '实板过孔内外径批量修改器（支持按网络/通配/全板 + 原子撤销）',
+    summary: '按网络名/通配模式、图元 ID 或全板批量调整实板已有过孔的钻孔内径（hole_mm）与外径（diameter_mm），自动核验焊环底线、保护锁定过孔并支持无损撤销',
+    tags: ['via', 'resize', 'hole', 'diameter', 'drill', 'copper', 'jlc'],
+    builtin_key: 'via.resize',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：待修改过孔的网络名或通配列表（如 ["VBUS*", "VCC_5V"]）；与 via_ids 均省略时默认匹配全板过孔',
+        },
+        via_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：精确指定待修改的过孔图元 primitiveId 列表',
+        },
+        via_hole_mm: {
+          type: 'number',
+          description: '目标过孔钻孔内径 mm（0.10~3.00，如 JLC 2层标准 0.30、4/6/8层紧凑 0.20、极限 0.15；省略时按 pcb-constraints.yaml 自动解析）',
+        },
+        via_diameter_mm: {
+          type: 'number',
+          description: '目标过孔外径 mm（0.20~4.00，须 ≥ 内径 + 0.10 mm；如 0.60 / 0.50 / 0.40 / 0.35 / 0.25）',
+        },
+        net_via_holes_mm: {
+          type: 'object',
+          description: '可选：按网络名或通配分别指定钻孔内径 mm（如 {"VBUS*": 0.40, "*": 0.20}）',
+        },
+        net_via_diameters_mm: {
+          type: 'object',
+          description: '可选：按网络名或通配分别指定外径 mm（如 {"VBUS*": 0.80, "*": 0.35}）',
+        },
+        rebuild_copper: {
+          type: 'boolean',
+          description: '改完后是否自动重建铺铜（当实板已有铺铜时默认 true）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（modifyVias[]，含改前/改后规格统计与原子撤销点）',
+  },
+  {
+    tool_id: 'route.gloss_tracks',
+    kind: 'patch',
+    category: 'routing',
+    title: '实板走线 DFM 精修美容（90° 自动 45° 倒角 + 消微台阶 + 清死线头）',
+    summary: '按网络/通配/区域对实板已有走线做碰撞校验后的精准微操：将 90° 尖直角切 45° 安全倒角、拉平 45°→短竖→90° 微台阶/Z 字抖动、合并共线段并清理冗余重复线与悬空死线头，全部原子落盘可撤销',
+    tags: ['route', 'gloss', 'chamfer', 'miter', 'dfm', '90deg', 'jog', 'stub', 'cleanup'],
+    builtin_key: 'route.gloss_tracks',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：待精修的网络名或通配列表（如 ["MIN_T_Q1", "SET_*"]）；省略则扫描全板信号走线',
+        },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：限定铜层 ID（如 [1] 或 [1, 2]）',
+        },
+        region_mm: {
+          type: 'object',
+          description: '可选：局部精修区域 { min_x, min_y, max_x, max_y }（mm）',
+        },
+        chamfer_mm: {
+          type: 'number',
+          description: '90° 直角切 45° 倒角尺寸 mm（默认 0.40，范围 0.15~1.00）',
+        },
+        max_jog_mm: {
+          type: 'number',
+          description: '自动拉平微台阶/短竖段上限 mm（默认 0.28，范围 0.05~0.60）',
+        },
+        clearance_mm: {
+          type: 'number',
+          description: '精修替换段必须满足的最小异网间距 mm（默认 0.15）',
+        },
+        remove_dangling_stubs: {
+          type: 'boolean',
+          description: '是否清理无焊盘/无过孔悬空死线头（默认 true）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteTrackIds + addTracks）与精修统计（倒角数/消台阶数/清死线头数）',
+  },
+  {
+    tool_id: 'route.ripup_nets',
+    kind: 'patch',
+    category: 'routing',
+    title: '按网络/局部区域精准拆线回飞线（原子可撤销 + 护锁）',
+    summary: '一键拆除指定网络（支持通配符）或指定矩形区域内的既有走线与过孔，安全回退为飞线以便重排布线顺序，严格避开人工锁并自动生成可撤销检查点，取代手写 cli_script 删线',
+    tags: ['route', 'ripup', 'unroute', 'delete', 'reroute', 'cleanup'],
+    builtin_key: 'route.ripup_nets',
+    params_schema: {
+      type: 'object',
+      required: ['nets'],
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '必填：待拆除走线的网络名或通配列表（如 ["MIN_U_Q3", "MIN_T_Q1"]）',
+        },
+        region_mm: {
+          type: 'object',
+          description: '可选：仅拆除与该矩形区域 { min_x, min_y, max_x, max_y }（mm）相交的铜皮',
+        },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：仅拆除指定铜层上的走线（如 [1]）',
+        },
+        include_vias: {
+          type: 'boolean',
+          description: '是否同步拆除匹配网络的过孔（未指定 layers 时默认 true；限定单层时默认 false）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteTrackIds + deleteViaIds）与按网络拆除明细',
+  },
+  {
+    tool_id: 'via.nudge_off_pad',
+    kind: 'patch',
+    category: 'routing',
+    title: '擦边盘中孔安全推离焊盘并自动重连走线（DFM 防 Via-in-Pad）',
+    summary: '扫描压在或紧贴 SMD/PTH 焊盘边缘的过孔，在周边安全空位内微挪过孔离焊盘 ≥ min_pad_clearance_mm，并按“先建过孔后接走线”顺序原子重连所有相连走线（0 飞线、0 盘中孔）',
+    tags: ['via', 'nudge', 'pad', 'dfm', 'via-in-pad', 'clearance'],
+    builtin_key: 'via.nudge_off_pad',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：待检查/推离过孔的网络名或通配列表；省略则扫描全板过孔',
+        },
+        via_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：精确指定待微挪的过孔 primitiveId 列表',
+        },
+        min_pad_clearance_mm: {
+          type: 'number',
+          description: '过孔外缘到任意焊盘边缘的最小目标净距 mm（默认 0.15，凡小于该值或压焊盘的过孔均会尝试推离）',
+        },
+        max_shift_mm: {
+          type: 'number',
+          description: '最大允许推离半径 mm（默认 1.20，范围 0.25~2.50）',
+        },
+        clearance_mm: {
+          type: 'number',
+          description: '新过孔位及重连走线须满足的异网最小净距 mm（默认 0.15）',
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteViaIds + deleteTrackIds + addVias + addTracks）与推离/跳过明细',
+  },
+  {
+    tool_id: 'route.bus_plan',
+    kind: 'patch',
+    category: 'routing',
+    title: 'Rust 多层并行总线拓扑规划器（BUS_PLAN）',
+    summary: '唤醒 Rust eda-core BUS_PLAN 引擎，对平行总线通道做最少交叉与最少过孔分层规划，返回拓扑与走廊/过孔建议',
+    tags: ['route', 'bus', 'parallel', 'rust', 'topology', 'layers'],
+    builtin_key: 'route.bus_plan',
+    params_schema: {
+      type: 'object',
+      required: ['request'],
+      properties: {
+        request: {
+          type: 'object',
+          required: ['frame', 'lanes', 'availableLayers', 'laneWidthNm', 'clearanceNm', 'viaDiameterNm', 'viaHoleNm', 'viaGapNm'],
+          properties: {
+            frame: {
+              type: 'object',
+              description: 'BusPlanFrameInput（{ originNm: { xNm, yNm }, uAxis: { x, y }, vAxis: { x, y }, startUNm, endUNm, minVNm, maxVNm }）',
+            },
+            lanes: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['id', 'net', 'startRank', 'endRank', 'startLayer', 'endLayer'],
+                properties: {
+                  id: { type: 'string' },
+                  net: { type: 'string' },
+                  startRank: { type: 'number' },
+                  endRank: { type: 'number' },
+                  startLayer: { type: 'number' },
+                  endLayer: { type: 'number' },
+                },
+              },
+            },
+            availableLayers: { type: 'array', items: { type: 'number' }, description: '可用信号层号列表（支持 2~8 层，如 [1, 2] 或 [1, 2, 16, 17]）' },
+            laneWidthNm: { type: 'number', description: '线宽 nm（如 150000 = 0.15mm）' },
+            clearanceNm: { type: 'number', description: '线间距 nm（如 150000 = 0.15mm）' },
+            viaDiameterNm: { type: 'number', description: '过孔外径 nm（如 600000 = 0.6mm）' },
+            viaHoleNm: { type: 'number', description: '过孔钻孔 nm（如 300000 = 0.3mm）' },
+            viaGapNm: { type: 'number', description: '过孔间距 nm（如 250000 = 0.25mm）' },
+          },
+        },
+      },
+    },
+    returns_spec: 'BusPlanResultOutput + 可落盘的过孔摘要（无新增过孔时返回 analyze 诊断）',
+  },
+  {
+    tool_id: 'route.tune_single',
+    kind: 'patch',
+    category: 'tuning',
+    title: 'Rust 单端信号蛇形等长器（TUNE_SINGLE）',
+    summary: '唤醒 Rust eda-core TUNE_SINGLE 在指定区域内对单端高速线（如时钟/数据）绕等长，直接吐出 PcbPatch.addTracks',
+    tags: ['tune', 'length_match', 'serpentine', 'clock', 'rust', 'single'],
+    builtin_key: 'route.tune_single',
+    params_schema: {
+      type: 'object',
+      required: ['request'],
+      properties: {
+        request: {
+          type: 'object',
+          required: ['net', 'zone', 'start', 'end', 'targetLenNm', 'tolNm'],
+          properties: {
+            net: { type: 'string' },
+            zone: {
+              type: 'object',
+              required: ['minXNm', 'minYNm', 'maxXNm', 'maxYNm', 'layer', 'widthNm', 'clearanceNm'],
+              description: 'TuningZoneInput（minXNm, minYNm, maxXNm, maxYNm, layer, widthNm, clearanceNm, pitchNm?, style?）',
+            },
+            start: { type: 'object', required: ['xNm', 'yNm'], description: '起点 { xNm, yNm }' },
+            end: { type: 'object', required: ['xNm', 'yNm'], description: '终点 { xNm, yNm }' },
+            targetLenNm: { type: 'number', description: '目标总长 nm' },
+            tolNm: { type: 'number', description: '允许误差 nm' },
+          },
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（addTracks 蛇形等长折线）与实测线长/精度指标',
+  },
+  {
+    tool_id: 'route.tune_diff_pair',
+    kind: 'patch',
+    category: 'tuning',
+    title: 'Rust 差分对等长与相位匹配器（TUNE_DIFF）',
+    summary: '唤醒 Rust eda-core TUNE_DIFF 对 USB/MIPI/以太网差分对做严格耦合等长与相位补偿，输出 PcbPatch.addTracks',
+    tags: ['tune', 'diff_pair', 'usb', 'length_match', 'phase', 'rust'],
+    builtin_key: 'route.tune_diff_pair',
+    params_schema: {
+      type: 'object',
+      required: ['request'],
+      properties: {
+        request: {
+          type: 'object',
+          required: ['pairName', 'posNet', 'negNet', 'zone', 'posStart', 'posEnd', 'negStart', 'negEnd', 'targetLenNm', 'tolNm', 'maxSkewMm', 'minEdgeGapMm', 'maxEdgeGapMm', 'minParallelRatio'],
+          properties: {
+            pairName: { type: 'string' },
+            posNet: { type: 'string' },
+            negNet: { type: 'string' },
+            zone: { type: 'object', description: 'TuningZoneInput（minXNm, minYNm, maxXNm, maxYNm, layer, widthNm, clearanceNm）' },
+            posStart: { type: 'object', required: ['xNm', 'yNm'] },
+            posEnd: { type: 'object', required: ['xNm', 'yNm'] },
+            negStart: { type: 'object', required: ['xNm', 'yNm'] },
+            negEnd: { type: 'object', required: ['xNm', 'yNm'] },
+            targetLenNm: { type: 'number' },
+            tolNm: { type: 'number' },
+            maxSkewMm: { type: 'number' },
+            minEdgeGapMm: { type: 'number' },
+            maxEdgeGapMm: { type: 'number' },
+            minParallelRatio: { type: 'number', description: '最小耦合平行率 0~1' },
+          },
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（正/负两根差分蛇形线 addTracks）与耦合率/偏斜指标',
+  },
+  {
+    tool_id: 'route.tune_bus',
+    kind: 'patch',
+    category: 'tuning',
+    title: 'Rust 多线组飞秒级叠层等时调谐器（TUNE_BUS）',
+    summary: '唤醒 Rust eda-core TUNE_BUS（支持嘉立创 jlc_2l / jlc_4l_7628 / jlc_4l_3313 / jlc_6l_3313 叠层预设）做组内等时调谐',
+    tags: ['tune', 'bus', 'skew', 'delay', 'stackup', 'jlcpcb', 'rust'],
+    builtin_key: 'route.tune_bus',
+    params_schema: {
+      type: 'object',
+      required: ['request'],
+      properties: {
+        request: {
+          type: 'object',
+          required: ['groupName', 'lanes', 'regions', 'target', 'interLaneClearanceNm', 'obstacleClearanceNm'],
+          properties: {
+            groupName: { type: 'string' },
+            stackupPreset: { type: 'string', enum: ['jlc_2l', 'jlc_4l_7628', 'jlc_4l_3313', 'jlc_6l_3313'] },
+            interLaneClearanceNm: { type: 'number', description: '同组相邻通道最小间距 nm' },
+            obstacleClearanceNm: { type: 'number', description: '避障最小间距 nm' },
+            target: { type: 'object', description: '目标等时/等长规格（{ mode, targetPs? | targetLenNm?, tolPs? | tolNm? }）' },
+            regions: { type: 'array', items: { type: 'object' }, description: '可用蛇形绕线区数组' },
+            lanes: { type: 'array', items: { type: 'object' }, description: '各通道起点/终点/基线延迟数组' },
+          },
+        },
+      },
+    },
+    returns_spec: 'PcbPatch（全部总线通道调谐后的 addTracks）与最大组内偏斜 maxGroupSkewFs',
+  },
+  {
+    tool_id: 'pour.gnd_plane',
+    kind: 'patch',
+    category: 'pour',
+    title: '全板 / 区域地平面动态铺铜生成器',
+    summary: '按当前板框内缩安全边距生成实心动态铺铜（默认 Bottom L2 GND，可选 Top/内层）并触发全板重铺，输出 PcbPatch',
+    tags: ['pour', 'copper', 'gnd', 'plane', 'ground', 'rebuild'],
+    builtin_key: 'pour.gnd_plane',
+    params_schema: {
+      type: 'object',
+      properties: {
+        net: { type: 'string', description: '铺铜网络名，默认 GND' },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '铺铜层列表（2~8 层：1=Top, 2=Bottom, 15..20=Inner1..Inner6）；省略时 2 层板默认 [2]，4~8 层板默认铺内层 GND 平面（如 [15]），避免过早封死外层走线',
+        },
+        inset_mm: { type: 'number', description: '相对板框内缩距离 mm，默认 0.5' },
+        fill_method: { type: 'string', enum: ['solid', 'grid'] },
+      },
+    },
+    returns_spec: 'PcbPatch（addPours + rebuildCopper: true）',
+  },
+  {
+    tool_id: 'silk.auto_designators',
+    kind: 'patch',
+    category: 'silkscreen',
+    title: '丝印位号防压焊盘自动整理器',
+    summary: '为全板或指定器件自动计算不压焊盘、不互相重叠的位号丝印坐标与旋转方向，输出 PcbPatch.moveDesignators',
+    tags: ['silkscreen', 'designator', 'ref', 'tidy', 'dfm'],
+    builtin_key: 'silk.auto_designators',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '可选：仅整理指定位号，省略则全板整理' },
+        offset_mm: { type: 'number', description: '位号距封装边缘偏移 mm，默认 0.6' },
+      },
+    },
+    returns_spec: 'PcbPatch（moveDesignators）',
+  },
+
+  // ---- Diagnostics & Critics (kind = 'analyze') ----
+  {
+    tool_id: 'analyze.diagnose_bus',
+    kind: 'analyze',
+    category: 'analysis',
+    title: 'Rust 总线窗口交叉与过孔下界诊断器（BUS_DIAG）',
+    summary: '唤醒 Rust eda-core BUS_DIAG 计算总线窗口逆序对、强制先后序、平面主干与双层同侧过孔理论下界',
+    tags: ['analyze', 'bus', 'crossing', 'via', 'rust', 'diagnosis'],
+    builtin_key: 'analyze.diagnose_bus',
+    params_schema: {
+      type: 'object',
+      required: ['lanes'],
+      properties: {
+        lanes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['id', 'net', 'startRank', 'endRank', 'startLayer', 'endLayer'],
+            properties: {
+              id: { type: 'string' },
+              net: { type: 'string' },
+              startRank: { type: 'number' },
+              endRank: { type: 'number' },
+              startLayer: { type: 'number' },
+              endLayer: { type: 'number' },
+            },
+          },
+          description: 'BusLaneInput[]',
+        },
+        available_layers: { type: 'array', items: { type: 'number' }, description: '可用信号层（支持 2~8 层），省略时自动从实板叠层读取' },
+      },
+    },
+    returns_spec: 'BusCrossingDiagnosisOutput（inversions, lisLength, twoLayerSameSideViaLowerBound, planarBackboneLanes）',
+  },
+  {
+    tool_id: 'analyze.micro_judge',
+    kind: 'analyze',
+    category: 'analysis',
+    title: 'Micro-Judge 8 类硬件布局缺陷实时诊断',
+    summary: '对指定沙箱拼块（block_id）、待审暂存单（staged_id）或实板位姿运行毫秒级 Micro-Judge，返回 pref_score 与 8 类逐器件硬件缺陷定位',
+    tags: ['analyze', 'micro_judge', 'defect', 'placement', 'quality'],
+    builtin_key: 'analyze.micro_judge',
+    params_schema: {
+      type: 'object',
+      properties: {
+        staged_id: { type: 'string', description: '推荐（pcb_review）：对指定沙箱暂存单的落位态运行 Micro-Judge（不传且无 block_id 时默认评实板现状）' },
+        block_id: { type: 'string', description: '推荐（pcb_layout / pcb_floorplan）：对指定已构建沙箱拼块运行 Micro-Judge' },
+        refs: { type: 'array', items: { type: 'string' }, description: '目标局部模块位号列表（可选，用于筛查特定子集）' },
+        judge_mode: { type: 'string', enum: ['balanced', 'copper'] },
+      },
+    },
+    returns_spec: 'MicroJudgeReport（status, pref_score, alert_count, alerts[], summary）',
+  },
+  {
+    tool_id: 'analyze.bottleneck',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '单网最大可通间隙（Widest-Path 瓶颈）与阻挡器件诊断',
+    summary:
+      '基于实板实时几何在多铜层求解指定未通网络的最大可通间隙（Widest-Path），直接给出瓶颈坐标、实测最大净距、是否可通过局部降距/收颈通过，以及卡死起点/瓶颈处的具体阻挡器件与走线清单（免手写 A*/泛洪脚本）',
+    tags: ['analyze', 'bottleneck', 'widest_path', 'clearance', 'escape', 'routing', '瓶颈', '逃逸', '阻挡'],
+    builtin_key: 'analyze.bottleneck',
+    params_schema: {
+      type: 'object',
+      required: ['net'],
+      properties: {
+        net: { type: 'string', description: '待诊断网络名（如 START_OUT / CLK_A）' },
+        required_clearance_mm: { type: 'number', description: '目标约束间距 mm（省略时自动读取 pcb-constraints.yaml 或 0.20）' },
+        min_drc_clearance_mm: { type: 'number', description: '板级最小工艺间距 mm，默认 0.15' },
+        track_width_mm: { type: 'number', description: '走线宽度 mm（省略时自动读取约束或 0.15）' },
+        via_diameter_mm: { type: 'number', description: '过孔外径 mm，默认 0.60' },
+        grid_step_mm: { type: 'number', description: '可选网格步长 mm，默认 0.15' },
+      },
+    },
+    returns_spec: 'BottleneckAnalysisResult（status, widestClearanceMm, bottleneckPoint, blockers[], chokepointBlockers[], sourcePadBlockers[], recommendation）',
+  },
+  // ---- Built-in High-Frequency EasyEDA CLI Recipes (kind = 'cli_script') ----
+  {
+    tool_id: 'cli.open_or_switch_pcb',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '自动打开或切回 PCB 画布界面（CLI 全功能脚本 + 教学范例）',
+    summary: '自动检查当前嘉立创标签页，若停留在原理图/其他页则自动打开并激活本工程 PCB 画布（无 PCB 时可选自动创建）；同时作为 PCB 脚本工具库标准 CLI 脚本教学范例，可用 eda_pcb_tool_spec(include_source=true) 查看源码写法',
+    tags: ['cli', 'pcb', 'open', 'switch', 'tab', 'document', 'create', '切回PCB', '打开PCB', '切换画布', '教学范例'],
+    builtin_key: 'cli.open_or_switch_pcb',
+    script_source: OPEN_OR_SWITCH_PCB_CLI_SCRIPT,
+    params_schema: {
+      type: 'object',
+      properties: {
+        pcb_uuid: { type: 'string', description: '可选：指定要切换的目标 PCB 文档 UUID，省略则自动选用当前工程首个 PCB' },
+        schematic_uuid: { type: 'string', description: '可选：工程尚无 PCB 且自动创建时关联的原理图 UUID' },
+        create_if_missing: { type: 'boolean', description: '当工程尚无 PCB 文档时是否自动新建，默认 true' },
+      },
+    },
+    returns_spec: '{ ok, switched, created, alreadyActive, pcbUuid, tabId, name }',
+    examples: [
+      { title: '开局一键切回或自动创建 PCB 画布', params: {} },
+      { title: '仅切换到已有 PCB（不自动新建）', params: { create_if_missing: false } },
+    ],
+    notes: '全功能 EasyEDA CLI 脚本标准范例：展示了如何通过 eda.dmt_SelectControl / dmt_Board / dmt_Pcb / dmt_EditorControl 完成文档检查、新建与切屏；可传 include_source=true 阅读源码后举一反三编写自定义 mode="cli_script" 自动化脚本。',
+  },
+  {
+    tool_id: 'cli.import_changes',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '原理图自动转 PCB / 同步网表变更（v4.1 原生 CLI）',
+    summary: '自动检测当前板对应原理图并调用 importChanges(schUuid, force) 同步器件与网表，免除手工点菜单',
+    tags: ['cli', 'import', 'schematic', 'pcb', 'sync', 'netlist', '转板'],
+    builtin_key: 'cli.import_changes',
+    params_schema: {
+      type: 'object',
+      properties: {
+        schematic_uuid: { type: 'string', description: '可选：原理图 UUID，省略自动从当前板反查' },
+        force: { type: 'boolean', description: '是否强制同步，默认 true' },
+      },
+    },
+    returns_spec: '同步结果与当前 PCB 器件/网络计数',
+  },
+  {
+    tool_id: 'cli.board_info',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取实板基础属性与层叠概况（只读 CLI）',
+    summary: '一键读取当前 PCB 文档名、板框外接尺寸、层定义/叠层列表、器件/走线/过孔/铺铜数量',
+    tags: ['cli', 'board', 'stackup', 'layer', 'properties', '板厚', '叠层', '基础属性'],
+    builtin_key: 'cli.board_info',
+    params_schema: { type: 'object', properties: {} },
+    returns_spec: '板名、层信息、板框尺寸与对象统计',
+  },
+  {
+    tool_id: 'cli.design_rules_summary',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取当前 PCB 设计规则概况（只读 CLI）',
+    summary: '读取当前嘉立创 PCB 的默认线宽、间距、过孔与铜皮规则，供布线和 DRC 对齐基准',
+    tags: ['cli', 'drc', 'rules', 'clearance', 'track_width', 'via', '规则'],
+    builtin_key: 'cli.design_rules_summary',
+    params_schema: { type: 'object', properties: {} },
+    returns_spec: '当前工程设计规则 JSON 摘要',
+  },
+  {
+    tool_id: 'cli.board_outline_read',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取实板精确板框与挖槽/安装孔列表（只读 CLI）',
+    summary: '直接从实板读取板框边界、异形折点与所有挖槽/安装孔轮廓（无板框时安全返回 has_outline: false），用于核对机械边界',
+    tags: ['cli', 'outline', 'board', 'hole', 'cutout', '板框', '安装孔', '挖槽'],
+    builtin_key: 'cli.board_outline_read',
+    params_schema: { type: 'object', properties: {} },
+    returns_spec: 'has_outline、板框 mm 尺寸、多边形折点与挖槽/安装孔列表',
+  },
+  {
+    tool_id: 'cli.layers_stackup_read',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取实板启用层列表与叠层结构（只读 CLI）',
+    summary: '一键读取当前 PCB 所有启用铜层、内电层、丝印/阻焊/机械层及层类型与状态，免手写查询脚本',
+    tags: ['cli', 'layers', 'stackup', 'copper', 'plane', '叠层', '层定义', '只读'],
+    builtin_key: 'cli.layers_stackup_read',
+    params_schema: { type: 'object', properties: {} },
+    returns_spec: 'enabledCopperLayers、allActiveLayers 与层数统计',
+  },
+  {
+    tool_id: 'cli.components_summary_read',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取实板全量器件位号、封装、层与锁定统计（只读 CLI）',
+    summary: '一键汇总实板全部器件的位号、封装、顶/底层、坐标、旋转、锁定态（PrimitiveLock）与 DNP 计数，支持按位号过滤',
+    tags: ['cli', 'components', 'parts', 'lock', 'dnp', 'footprint', '器件', '位号', '只读'],
+    builtin_key: 'cli.components_summary_read',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '可选：仅返回指定位号列表' },
+        limit: { type: 'number', description: '最大返回条数，默认 120' },
+      },
+    },
+    returns_spec: 'total、lockedCount、dnpCount 及精简器件清单',
+  },
+  {
+    tool_id: 'cli.components_geometry_read',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '读取实板器件实体外框、完整焊盘几何与最紧器件间隙 Top-N（只读 CLI）',
+    summary:
+      '一键聚合 findPrimitives(Component) 真实外框 bbox（mm）与 Pad.getAll() 完整焊盘几何（x/y/w/h/layer/rotation，自动避开 getState_Pads 截断 ID 陷阱），并可选输出同层最紧器件间隙 Top-N，供终审精准核验装配间距与板边净距',
+    tags: ['cli', 'components', 'bounds', 'bbox', 'pads', 'clearance', 'gap', 'geometry', '外框', '焊盘', '间隙', '只读'],
+    builtin_key: 'cli.components_geometry_read',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '可选：仅返回指定位号列表的完整外框与焊盘明细' },
+        include_pads: { type: 'boolean', description: '是否附带每颗器件的完整焊盘坐标/尺寸列表，默认传 refs 时为 true，全板时为 false' },
+        top_tightest_gaps: { type: 'number', description: '返回全板同层最紧器件外框间隙 Top-N，默认 12（0 关闭）' },
+        limit: { type: 'number', description: '器件明细最大条数，默认 80' },
+      },
+    },
+    returns_spec: 'total、components[{ref, footprint, layer, xMm, yMm, rotationDeg, boundsMm, pads[]}] 与 tightestGaps[]',
+  },
+  {
+    tool_id: 'cli.drc_ratlines_read',
+    kind: 'cli_script',
+    category: 'cli',
+    title: '一键只读实板剩余飞线数与 DRC 概况（只读 CLI）',
+    summary: '通过原生 CLI 只读检查当前 PCB 剩余未布通飞线条数与在线 DRC 违规概况，不修改任何图元',
+    tags: ['cli', 'drc', 'ratlines', 'unrouted', 'check', '飞线', '只读'],
+    builtin_key: 'cli.drc_ratlines_read',
+    params_schema: {
+      type: 'object',
+      properties: {
+        max_ratlines: { type: 'number', description: '返回飞线明细上限，默认 100' },
+      },
+    },
+    returns_spec: '全板 unroutedCount、byNet、zeroLengthByNet，另附 ratlinesSample 与 drcSummary',
+  },
+];

@@ -1,0 +1,623 @@
+// Extracted from jlcOrderDfmCore.ts
+import { assemblyZone } from '../assembly.js';
+import { pointInOrOnPolygonNm } from '../boardGeometry.js';
+import type { PointNm } from '../peripheralTypes.js';
+import type { Scene, ScenePour } from '../scene.js';
+import { type CheckResult, type DfmSeverity, type ViolationCoord, attachDescription } from './standards.js';
+import { type LineSegment, NM_PER_MM, type Point, boxToBoxGapMm, buildLoopEdgesMm, minBoxToEdgesDistanceMm, minPointToEdgesDistanceMm, minSegmentToEdgesDistanceMm, nmToMm, pointToBoxDistanceMm, pointToLineSegmentDistance, rectToPolygonNm, round3 } from './geometry.js';
+import { type JlcDfmRuleCalibration, ipc2152MinTraceWidthMm } from './ruleCalibration.js';
+import { type JlcOrderDfmOptions, type PadEntry, type TrackEntry, type ViaEntry, padCoversCopperLayer } from './sceneExtract.js';
+
+// 4 Calibrated Supplemental Checks from Local JLC-DFM Rule Config
+// ----------------------------------------------------------------------------
+
+export function runSupplementalJlcDfmChecks(
+  scene: Scene,
+  layerCount: number,
+  outerCopperOz: number,
+  innerCopperOz: number,
+  pads: PadEntry[],
+  vias: ViaEntry[],
+  tracks: TrackEntry[],
+  pours: ScenePour[],
+  calibration: JlcDfmRuleCalibration,
+  opts: JlcOrderDfmOptions,
+): CheckResult[] {
+  const results: CheckResult[] = [];
+  const allowVip = opts.allow_via_in_pad === true;
+  const freeVippo6L = layerCount >= 6;
+
+  // S1: jlc_via_in_pad (hole_on_pad + calibrated via2pad)
+  {
+    const violations: ViolationCoord[] = [];
+    const via2padDanger = calibration.via2pad.dangerMm;
+    const via2padWarn = calibration.via2pad.warnMm;
+    let vipCount = 0;
+    let via2padCount = 0;
+
+    for (const v of vias) {
+      const vr = v.diameterMm / 2;
+      const hr = v.holeMm / 2;
+      for (const p of pads) {
+        if (p.partDnp || p.isDrilled) continue; // Only SMD pads
+        if (p.layer !== 1 && p.layer !== 2) continue;
+        const pMinX = nmToMm(p.bounds.minXNm);
+        const pMinY = nmToMm(p.bounds.minYNm);
+        const pMaxX = nmToMm(p.bounds.maxXNm);
+        const pMaxY = nmToMm(p.bounds.maxYNm);
+        const distToPad = pointToBoxDistanceMm(v.xMm, v.yMm, pMinX, pMinY, pMaxX, pMaxY);
+
+        // Via-in-pad: drill hole overlaps or center sits inside SMD pad
+        if (distToPad < hr + 0.01) {
+          vipCount++;
+          const isThermalEpFootprintVia =
+            Boolean(v.fromFootprintRef) &&
+            v.fromFootprintRef === p.ref &&
+            p.widthMm >= 1.8 &&
+            p.heightMm >= 1.8;
+          const severity: DfmSeverity = freeVippo6L
+            ? 'info'
+            : allowVip
+              ? 'info'
+              : isThermalEpFootprintVia
+                ? 'warn'
+                : 'blocker';
+          const suffix = freeVippo6L
+            ? '（6层及以上嘉立创免费树脂塞孔 VIPPO，自动降级 info）'
+            : allowVip
+              ? '（已显式允许盘中孔，2L/4L 需额外树脂塞孔费用）'
+              : isThermalEpFootprintVia
+                ? '（封装散热焊盘内过孔，2L/4L 建议塞孔或盖油防漏锡）'
+                : '（2L/4L 默认阻断：焊锡易沿过孔流走造成虚焊，请移出焊盘或升 6 层免费盘中孔）';
+          violations.push({
+            x: round3(v.xMm),
+            y: round3(v.yMm),
+            id: v.id,
+            ref: p.ref,
+            net: v.net || p.net || undefined,
+            reason: `盘中孔：过孔 ${v.id}(Ø${v.holeMm.toFixed(2)}/${v.diameterMm.toFixed(2)}mm) 落在 ${p.ref}.${p.pinNumber} 贴片焊盘上${suffix}`,
+            type: 'via',
+            locateType: 'Via',
+            severity,
+            ruleCode: 'jlc_via_in_pad',
+          });
+          continue;
+        }
+
+        // Different-net via-to-pad clearance
+        if (v.net && p.net && v.net === p.net) continue;
+        const edgeGap = distToPad - vr;
+        if (edgeGap < via2padWarn - 1e-4) {
+          via2padCount++;
+          const sev: DfmSeverity = edgeGap < via2padDanger - 1e-4 ? 'blocker' : 'warn';
+          violations.push({
+            x: round3(v.xMm),
+            y: round3(v.yMm),
+            id: v.id,
+            ref: p.ref,
+            net: v.net || p.net || undefined,
+            reason: `异网过孔 ${v.id} 距焊盘 ${p.ref}.${p.pinNumber} 间距 ${Math.max(0, edgeGap).toFixed(3)}mm < ${(sev === 'blocker' ? via2padDanger : via2padWarn).toFixed(3)}mm`,
+            type: 'via',
+            locateType: 'Via',
+            severity: sev,
+            ruleCode: 'jlc_via_to_pad_clearance',
+          });
+        }
+      }
+    }
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
+    results.push(
+      attachDescription({
+        number: 101,
+        code: 'jlc_via_in_pad',
+        item: '盘中孔与过孔焊盘间距',
+        actualValue:
+          vipCount === 0 && via2padCount === 0
+            ? '无盘中孔及过孔焊盘间距风险'
+            : `盘中孔 ${vipCount} 处${via2padCount > 0 ? `, 过孔距焊盘过近 ${via2padCount} 处` : ''}`,
+        standardValue: freeVippo6L
+          ? `6L+ 免费 VIPPO 盘中孔(info)；异网过孔距焊盘≥${via2padWarn.toFixed(2)}mm`
+          : `禁止非塞孔盘中孔；异网过孔距焊盘≥${via2padWarn.toFixed(2)}mm`,
+        result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  // S2: jlc_acute_angle_and_stub (acute_line + line_stub)
+  {
+    const violations: ViolationCoord[] = [];
+    let acuteBlockerCount = 0;
+    let acuteWarnCount = 0;
+    let stubCount = 0;
+
+    // Group tracks by (layer, net) and bucket endpoints on 0.025mm grid
+    const byLayerNet = new Map<string, TrackEntry[]>();
+    for (const t of tracks) {
+      const len = Math.hypot(t.x2 - t.x1, t.y2 - t.y1);
+      if (len < 1e-4) continue;
+      const key = `${t.layer}::${t.net}`;
+      const list = byLayerNet.get(key);
+      if (list) list.push(t);
+      else byLayerNet.set(key, [t]);
+    }
+
+    const snapKey = (x: number, y: number): string => `${Math.round(x * 40)},${Math.round(y * 40)}`; // 0.025mm
+
+    const isEndpointAnchored = (pt: Point, layer: number, net: string, trackWidthMm: number, selfId: string, peers: TrackEntry[]): boolean => {
+      const tol = trackWidthMm / 2 + 0.06;
+      // 1. Anchored to a same-net pad (or any pad if net is empty)
+      for (const p of pads) {
+        if (!padCoversCopperLayer(p.layer, layer)) continue;
+        if (net && p.net && p.net !== net) continue;
+        const d = pointToBoxDistanceMm(
+          pt.x,
+          pt.y,
+          nmToMm(p.bounds.minXNm),
+          nmToMm(p.bounds.minYNm),
+          nmToMm(p.bounds.maxXNm),
+          nmToMm(p.bounds.maxYNm),
+        );
+        if (d <= tol) return true;
+      }
+      // 2. Anchored to a same-net via
+      for (const v of vias) {
+        if (net && v.net && v.net !== net) continue;
+        if (Math.hypot(pt.x - v.xMm, pt.y - v.yMm) <= v.diameterMm / 2 + tol) return true;
+      }
+      // 3. Anchored to a same-net copper pour on this layer
+      for (const pour of pours) {
+        if (pour.layer !== layer) continue;
+        if (net && pour.net && pour.net !== net) continue;
+        const d = pointToBoxDistanceMm(
+          pt.x,
+          pt.y,
+          nmToMm(pour.bounds.minXNm),
+          nmToMm(pour.bounds.minYNm),
+          nmToMm(pour.bounds.maxXNm),
+          nmToMm(pour.bounds.maxYNm),
+        );
+        if (d <= tol) return true;
+      }
+      // 4. T-junction onto interior of another same-net track segment
+      for (const other of peers) {
+        if (other.id === selfId) continue;
+        const d = pointToLineSegmentDistance(pt, { x1: other.x1, y1: other.y1, x2: other.x2, y2: other.y2 });
+        if (d <= (trackWidthMm + other.widthMm) / 2 + 0.03) return true;
+      }
+      return false;
+    };
+
+    for (const peers of byLayerNet.values()) {
+      interface AdjEdge {
+        track: TrackEntry;
+        vx: number;
+        vy: number;
+        x: number;
+        y: number;
+      }
+      const vertexMap = new Map<string, AdjEdge[]>();
+      const addNode = (x: number, y: number, ox: number, oy: number, track: TrackEntry) => {
+        const dx = ox - x;
+        const dy = oy - y;
+        const len = Math.hypot(dx, dy);
+        if (len < 1e-5) return;
+        const k = snapKey(x, y);
+        const arr = vertexMap.get(k);
+        const edge: AdjEdge = { track, vx: dx / len, vy: dy / len, x, y };
+        if (arr) arr.push(edge);
+        else vertexMap.set(k, [edge]);
+      };
+
+      for (const t of peers) {
+        addNode(t.x1, t.y1, t.x2, t.y2, t);
+        addNode(t.x2, t.y2, t.x1, t.y1, t);
+      }
+
+      // Acute angle detection at every shared junction
+      for (const edges of vertexMap.values()) {
+        if (edges.length < 2) continue;
+        for (let i = 0; i < edges.length; i++) {
+          for (let j = i + 1; j < edges.length; j++) {
+            const a = edges[i];
+            const b = edges[j];
+            if (a.track.id === b.track.id) continue;
+            const dot = Math.max(-1, Math.min(1, a.vx * b.vx + a.vy * b.vy));
+            const angleDeg = (Math.acos(dot) * 180) / Math.PI;
+            if (angleDeg < 85 && angleDeg > 1) {
+              const isSevere = angleDeg < 45;
+              if (isSevere) acuteBlockerCount++;
+              else acuteWarnCount++;
+              violations.push({
+                x: round3(a.x),
+                y: round3(a.y),
+                id: a.track.id,
+                net: a.track.net || undefined,
+                reason: `锐角拐线 ${angleDeg.toFixed(1)}°${isSevere ? ' (<45° 酸陷阱阻断)' : ' (<85° 建议改 135°/钝角)'}，网络 ${a.track.net || '未命名'}`,
+                type: 'line',
+                locateType: 'Line',
+                severity: isSevere ? 'blocker' : 'warn',
+                ruleCode: 'jlc_acute_angle',
+              });
+            }
+          }
+        }
+      }
+
+      // Dangling track stub detection
+      for (const t of peers) {
+        const k1 = snapKey(t.x1, t.y1);
+        const k2 = snapKey(t.x2, t.y2);
+        const deg1 = (vertexMap.get(k1)?.length ?? 0);
+        const deg2 = (vertexMap.get(k2)?.length ?? 0);
+        const open1 = deg1 <= 1 && !isEndpointAnchored({ x: t.x1, y: t.y1 }, t.layer, t.net, t.widthMm, t.id, peers);
+        const open2 = deg2 <= 1 && !isEndpointAnchored({ x: t.x2, y: t.y2 }, t.layer, t.net, t.widthMm, t.id, peers);
+        if (open1 || open2) {
+          stubCount++;
+          const bothFloating = open1 && open2;
+          const pt = open1 ? { x: t.x1, y: t.y1 } : { x: t.x2, y: t.y2 };
+          const segLen = Math.hypot(t.x2 - t.x1, t.y2 - t.y1);
+          violations.push({
+            x: round3(pt.x),
+            y: round3(pt.y),
+            id: t.id,
+            net: t.net || undefined,
+            reason: bothFloating
+              ? `悬空孤立走线段(两端未连接，长 ${segLen.toFixed(2)}mm)，网络 ${t.net || '未命名'}`
+              : `裸线头/悬空分支(长 ${segLen.toFixed(2)}mm)，网络 ${t.net || '未命名'}`,
+            type: 'line',
+            locateType: 'Line',
+            severity: bothFloating ? 'blocker' : 'warn',
+            ruleCode: 'jlc_track_stub',
+          });
+        }
+      }
+    }
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
+    results.push(
+      attachDescription({
+        number: 102,
+        code: 'jlc_acute_angle_and_stub',
+        item: '锐角拐线与裸线头',
+        actualValue:
+          acuteBlockerCount + acuteWarnCount + stubCount === 0
+            ? '无锐角拐线与裸线头'
+            : `锐角(<45°:${acuteBlockerCount}, <85°:${acuteWarnCount}) / 裸线头:${stubCount}`,
+        standardValue: '拐角≥85°(严禁<45°酸陷阱)，无悬空裸线头',
+        result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  // S3: jlc_copper_to_edge (tracks/vias/pads vs board outline polygon & board holes/slots; respects edge connector body overhang)
+  {
+    const outerPoly =
+      scene.boardPolygon && scene.boardPolygon.length >= 3 ? scene.boardPolygon : rectToPolygonNm(scene.board);
+    const holePolys: PointNm[][] = [...(scene.boardHoles ?? [])];
+    // Include mechanical NPTH cutouts from parts
+    for (const part of scene.parts) {
+      for (const h of part.holes ?? []) {
+        if (h.kind === 'cutout' || h.kind === 'npth' || (h.kind === 'slot' && !h.net)) {
+          holePolys.push(rectToPolygonNm(h.bounds));
+        }
+      }
+    }
+    const outerEdges = buildLoopEdgesMm(outerPoly);
+    const holeEdgeSets = holePolys.map((poly) => ({ poly, edges: buildLoopEdgesMm(poly) }));
+
+    const lineDanger = Math.max(0.15, calibration.line2edge.dangerMm);
+    const lineWarn = Math.max(0.2, calibration.line2edge.warnMm);
+    const padDanger = Math.max(0.2, calibration.pad2edge.dangerMm); // Copper pad clearance >= 0.20mm
+    const padWarn = Math.max(0.3, calibration.pad2edge.warnMm);
+    const viaDanger = 0.25;
+    const viaWarn = 0.35;
+
+    const violations: ViolationCoord[] = [];
+    let minCopperEdge = Infinity;
+
+    // Tracks vs outer outline & board holes
+    for (const t of tracks) {
+      const seg: LineSegment = { x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2 };
+      const outA = !pointInOrOnPolygonNm({ xNm: Math.round(t.x1 * NM_PER_MM), yNm: Math.round(t.y1 * NM_PER_MM) }, outerPoly);
+      const outB = !pointInOrOnPolygonNm({ xNm: Math.round(t.x2 * NM_PER_MM), yNm: Math.round(t.y2 * NM_PER_MM) }, outerPoly);
+      let minD = outA || outB ? 0 : minSegmentToEdgesDistanceMm(seg, outerEdges) - t.widthMm / 2;
+      for (const h of holeEdgeSets) {
+        const dHole = minSegmentToEdgesDistanceMm(seg, h.edges) - t.widthMm / 2;
+        if (dHole < minD) minD = dHole;
+      }
+      if (minD < minCopperEdge) minCopperEdge = minD;
+      if (minD < lineWarn - 1e-4) {
+        const sev: DfmSeverity = minD < lineDanger - 1e-4 ? 'blocker' : 'warn';
+        violations.push({
+          x: round3((t.x1 + t.x2) / 2),
+          y: round3((t.y1 + t.y2) / 2),
+          id: t.id,
+          net: t.net || undefined,
+          reason: `走线(${t.net || t.id}) 距板边/槽孔 ${Math.max(0, minD).toFixed(3)}mm < ${(sev === 'blocker' ? lineDanger : lineWarn).toFixed(2)}mm`,
+          type: 'line',
+          locateType: 'Line',
+          severity: sev,
+          ruleCode: 'jlc_line_to_edge',
+        });
+      }
+    }
+
+    // Vias vs outer outline & board holes
+    for (const v of vias) {
+      const pt: Point = { x: v.xMm, y: v.yMm };
+      const insideOuter = pointInOrOnPolygonNm(
+        { xNm: Math.round(v.xMm * NM_PER_MM), yNm: Math.round(v.yMm * NM_PER_MM) },
+        outerPoly,
+      );
+      let minD = insideOuter ? minPointToEdgesDistanceMm(pt, outerEdges) - v.diameterMm / 2 : -1;
+      for (const h of holeEdgeSets) {
+        const dHole = minPointToEdgesDistanceMm(pt, h.edges) - v.diameterMm / 2;
+        if (dHole < minD) minD = dHole;
+      }
+      if (minD < minCopperEdge) minCopperEdge = minD;
+      if (minD < viaWarn - 1e-4) {
+        const sev: DfmSeverity = minD < viaDanger - 1e-4 ? 'blocker' : 'warn';
+        violations.push({
+          x: round3(v.xMm),
+          y: round3(v.yMm),
+          id: v.id,
+          net: v.net || undefined,
+          ref: v.fromFootprintRef,
+          reason: `过孔(${v.net || v.id}) 距板边/槽孔 ${Math.max(0, minD).toFixed(3)}mm < ${(sev === 'blocker' ? viaDanger : viaWarn).toFixed(2)}mm`,
+          type: 'via',
+          locateType: 'Via',
+          severity: sev,
+          ruleCode: 'jlc_via_to_edge',
+        });
+      }
+    }
+
+    // Pads vs outer outline & board holes (board-edge connector body overhang is allowed,
+    // while copper pad edge clearance is still strictly checked >= 0.20mm!)
+    for (const p of pads) {
+      if (p.partDnp) continue;
+      // Ignore pure non-metallized mechanical mounting peg holes
+      if (p.isDrilled && !p.metallized && !p.net) continue;
+      const corners: PointNm[] = [
+        { xNm: p.bounds.minXNm, yNm: p.bounds.minYNm },
+        { xNm: p.bounds.maxXNm, yNm: p.bounds.minYNm },
+        { xNm: p.bounds.maxXNm, yNm: p.bounds.maxYNm },
+        { xNm: p.bounds.minXNm, yNm: p.bounds.maxYNm },
+      ];
+      const allInside = corners.every((c) => pointInOrOnPolygonNm(c, outerPoly));
+      let minD = allInside ? minBoxToEdgesDistanceMm(p.bounds, outerEdges) : -0.01;
+      for (const h of holeEdgeSets) {
+        // Don't flag a component's own internal NPTH peg against its own pads unless overlapping
+        const dHole = minBoxToEdgesDistanceMm(p.bounds, h.edges);
+        if (dHole < minD) minD = dHole;
+      }
+      if (minD < minCopperEdge) minCopperEdge = minD;
+      if (minD < padWarn - 1e-4) {
+        const isBlocker = minD < padDanger - 1e-4;
+        // Board-edge connector copper pad is checked strictly at >= 0.20mm (no spurious warn between 0.20 and 0.30mm)
+        if (!isBlocker && p.partIsEdgeConnector) continue;
+        violations.push({
+          x: round3(p.xMm),
+          y: round3(p.yMm),
+          id: p.id,
+          ref: p.ref,
+          net: p.net || undefined,
+          reason: `焊盘 ${p.ref}.${p.pinNumber}${p.partIsEdgeConnector ? '(板边连接器铜焊盘)' : ''} 距板边/槽孔 ${Math.max(0, minD).toFixed(3)}mm < ${(isBlocker ? padDanger : padWarn).toFixed(2)}mm`,
+          type: 'pad',
+          locateType: 'ComponentPad',
+          severity: isBlocker ? 'blocker' : 'warn',
+          ruleCode: 'jlc_pad_to_edge',
+        });
+      }
+    }
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
+    results.push(
+      attachDescription({
+        number: 103,
+        code: 'jlc_copper_to_edge',
+        item: '铜皮距板边与槽孔',
+        actualValue:
+          minCopperEdge === Infinity
+            ? '无板内铜皮'
+            : `最小铜皮距板边 ${Math.max(0, minCopperEdge).toFixed(3)}mm`,
+        standardValue: `走线≥${lineDanger.toFixed(2)}mm, 焊盘≥${padDanger.toFixed(2)}mm, 过孔≥${viaDanger.toFixed(2)}mm (允许板边连接器外壳探出)`,
+        result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  // S4: jlc_assembly_and_ipc2152 (same-side body collision, assembly_clearances, assembly_sides, IPC-2152 power-rail neck width)
+  {
+    const violations: ViolationCoord[] = [];
+    const activeParts = scene.parts.filter((p) => p.addIntoBom !== false);
+    const bodyCollisionDangerMm = 0.15;
+    const bodyCollisionWarnMm = Math.max(0.2, calibration.comp2comp.dangerMm);
+    const c2cDangerRatio = calibration.c2c_size_ratio.danger;
+
+    // 4a. Same-side component body collision (<0.15mm blocker, <0.20mm / c2c_size ratio warn)
+    for (let i = 0; i < activeParts.length; i++) {
+      const a = activeParts[i];
+      const aw = nmToMm(a.bounds.maxXNm - a.bounds.minXNm);
+      const ah = nmToMm(a.bounds.maxYNm - a.bounds.minYNm);
+      for (let j = i + 1; j < activeParts.length; j++) {
+        const b = activeParts[j];
+        if (a.layer !== b.layer) continue;
+        const gap = boxToBoxGapMm(a.bounds, b.bounds);
+        const bw = nmToMm(b.bounds.maxXNm - b.bounds.minXNm);
+        const bh = nmToMm(b.bounds.maxYNm - b.bounds.minYNm);
+        const maxRefSpan = Math.max(aw, ah, bw, bh, 1);
+        const inflationRatio = gap / maxRefSpan;
+        if (gap < bodyCollisionDangerMm - 1e-4) {
+          violations.push({
+            x: round3(nmToMm((a.xNm + b.xNm) / 2)),
+            y: round3(nmToMm((a.yNm + b.yNm) / 2)),
+            id: `${a.id}:${b.id}`,
+            ref: a.ref,
+            reason: `同面器件体碰撞：${a.ref} ↔ ${b.ref} 间距 ${gap.toFixed(3)}mm < ${bodyCollisionDangerMm}mm${gap < 0 ? '(重叠)' : ''}`,
+            type: 'component',
+            locateType: 'Component',
+            severity: 'blocker',
+            ruleCode: 'jlc_body_collision',
+          });
+        } else if (gap < bodyCollisionWarnMm - 1e-4 && inflationRatio < c2cDangerRatio) {
+          violations.push({
+            x: round3(nmToMm((a.xNm + b.xNm) / 2)),
+            y: round3(nmToMm((a.yNm + b.yNm) / 2)),
+            id: `${a.id}:${b.id}`,
+            ref: a.ref,
+            reason: `器件间距偏小(c2c_size)：${a.ref} ↔ ${b.ref} 间距 ${gap.toFixed(3)}mm < ${bodyCollisionWarnMm.toFixed(2)}mm`,
+            type: 'component',
+            locateType: 'Component',
+            severity: 'warn',
+            ruleCode: 'jlc_body_collision',
+          });
+        }
+      }
+    }
+
+    // 4b. pcb-constraints.yaml `assembly_clearances`
+    const mergedAssembly: Array<{ ref: string; edges: number[] }> = [
+      ...(scene.assembly ?? []),
+      ...(opts.constraints?.assembly_clearances ?? []).map((a) => ({ ref: a.ref, edges: [...a.edges_mm] })),
+    ];
+    if (mergedAssembly.length > 0) {
+      const asmHolder = { assembly: mergedAssembly };
+      for (const part of activeParts) {
+        const zone = assemblyZone(asmHolder, part);
+        if (!zone) continue;
+        for (const other of activeParts) {
+          if (other === part || other.layer !== part.layer) continue;
+          const gap = boxToBoxGapMm(zone.bounds, other.bounds);
+          if (gap < -1e-4) {
+            violations.push({
+              x: round3(nmToMm(other.xNm)),
+              y: round3(nmToMm(other.yNm)),
+              id: other.id,
+              ref: other.ref,
+              reason: `器件 ${other.ref} 侵入 ${part.ref} 已登记的装配留空区(侵入 ${Math.abs(gap).toFixed(2)}mm)`,
+              type: 'component',
+              locateType: 'Component',
+              severity: 'blocker',
+              ruleCode: 'jlc_assembly_clearance',
+            });
+          }
+        }
+      }
+    }
+
+    // 4c. pcb-constraints.yaml `assembly_sides === 'single_top'`
+    if (opts.constraints?.assembly_sides === 'single_top') {
+      for (const part of activeParts) {
+        if (part.layer === 2) {
+          violations.push({
+            x: round3(nmToMm(part.xNm)),
+            y: round3(nmToMm(part.yNm)),
+            id: part.id,
+            ref: part.ref,
+            reason: `器件 ${part.ref} 位于背面(Bottom)，违反 pcb-constraints.yaml assembly_sides="single_top" 单面贴片约束`,
+            type: 'component',
+            locateType: 'Component',
+            severity: 'blocker',
+            ruleCode: 'jlc_assembly_single_top',
+          });
+        }
+      }
+    }
+
+    // 4d. IPC-2152 power-rail neck-width check from pcb-brief.yaml & pcb-constraints.yaml
+    const powerNetReq = new Map<string, { currentMa?: number; ruleWidthMm?: number; label: string }>();
+    for (const n of opts.brief?.nets ?? []) {
+      const key = n.name.trim().toUpperCase();
+      if (!key) continue;
+      if (n.current_ma || n.trace_width_mm || n.signal_class === 'power_rail') {
+        const prev = powerNetReq.get(key);
+        powerNetReq.set(key, {
+          currentMa: Math.max(prev?.currentMa ?? 0, n.current_ma ?? 0) || undefined,
+          ruleWidthMm: Math.max(prev?.ruleWidthMm ?? 0, n.trace_width_mm ?? 0) || undefined,
+          label: n.name,
+        });
+      }
+    }
+    for (const r of opts.constraints?.net_rules ?? []) {
+      const key = r.net.trim().toUpperCase();
+      if (!key || !r.width_mm) continue;
+      const prev = powerNetReq.get(key);
+      powerNetReq.set(key, {
+        currentMa: prev?.currentMa,
+        ruleWidthMm: Math.max(prev?.ruleWidthMm ?? 0, r.width_mm),
+        label: prev?.label ?? r.net,
+      });
+    }
+
+    const tempRiseC = opts.ambient_temp_rise_c ?? 10;
+    for (const [netKey, req] of powerNetReq.entries()) {
+      const netTracks = tracks.filter((t) => t.net.trim().toUpperCase() === netKey);
+      if (netTracks.length === 0) continue;
+      // Find narrowest track segment on this power/constrained net
+      let worstTrack: TrackEntry | null = null;
+      let worstRequired = 0;
+      for (const t of netTracks) {
+        const isInternal = t.layer >= 15;
+        const oz = isInternal ? innerCopperOz : outerCopperOz;
+        const ipcWidth = req.currentMa ? ipc2152MinTraceWidthMm(req.currentMa, oz, isInternal, tempRiseC) : 0;
+        const required = Math.max(req.ruleWidthMm ?? 0, ipcWidth);
+        if (required <= 0) continue;
+        if (t.widthMm < required - 0.005) {
+          if (!worstTrack || t.widthMm / required < worstTrack.widthMm / Math.max(worstRequired, 1e-6)) {
+            worstTrack = t;
+            worstRequired = required;
+          }
+        }
+      }
+      if (worstTrack && worstRequired > 0) {
+        const ratio = worstTrack.widthMm / worstRequired;
+        const sev: DfmSeverity = ratio < 0.85 ? 'blocker' : 'warn';
+        const currStr = req.currentMa ? `${req.currentMa}mA IPC-2152(ΔT=${tempRiseC}°C)` : 'net_rules';
+        violations.push({
+          x: round3((worstTrack.x1 + worstTrack.x2) / 2),
+          y: round3((worstTrack.y1 + worstTrack.y2) / 2),
+          id: worstTrack.id,
+          net: req.label,
+          reason: `电源/载流网络 ${req.label} 颈缩线宽 ${worstTrack.widthMm.toFixed(3)}mm < 要求 ${worstRequired.toFixed(3)}mm (${currStr})`,
+          type: 'line',
+          locateType: 'Line',
+          severity: sev,
+          ruleCode: 'jlc_ipc2152_neck_width',
+        });
+      }
+    }
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
+    results.push(
+      attachDescription({
+        number: 104,
+        code: 'jlc_assembly_and_ipc2152',
+        item: '装配碰撞与IPC2152载流',
+        actualValue:
+          violations.length === 0
+            ? '装配间距、单面约束与电源载流线宽均满足要求'
+            : `检出 ${violations.length} 处装配/载流异常`,
+        standardValue: '同面器件间距≥0.15mm，满足装配留空/单面约束与 IPC-2152 载流线宽',
+        result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  return results;
+}
+
+/**
+ * Pure, deterministic, zero-GUI-dialog evaluator running all 18 official JLCPCB PCB DFM checks,
+ * 7 official SMT DFM checks (when `include_smt !== false`), optional same-net pad spacing check,
+ * and 4 JLC-DFM calibrated supplemental checks directly on a `Scene` snapshot.
+ */

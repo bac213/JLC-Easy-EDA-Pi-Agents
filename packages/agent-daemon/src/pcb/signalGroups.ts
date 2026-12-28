@@ -1,4 +1,4 @@
-import { pairedBranches } from './pairedPlacement.js';
+import { pairedBranches } from './pairedBranches.js';
 import { common, ground, type SignalIndex } from './signalPaths.js';
 import type { Body, Scene } from './scene.js';
 import type { Link, Scope } from './peripheralScope.js';

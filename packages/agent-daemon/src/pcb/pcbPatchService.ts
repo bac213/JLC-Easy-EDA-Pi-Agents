@@ -16,7 +16,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { PcbConstraints } from '@eda-pi/protocol';
 import { readPcbConstraints } from './briefStore.js';
-import { listPcbGuiSessions } from './layoutService.js';
+import { listPcbGuiSessions } from './guiSessions.js';
 import type { NativePcbOpInput } from './pcbApplyNativeOps.js';
 import {
   countPatchOperations,

@@ -117,7 +117,7 @@ const distSrc = path.join(daemonSrcDir, 'dist');
 if (!(await exists(path.join(distSrc, 'server.js')))) {
   throw new Error(`[bundle-release] Missing compiled agent-daemon dist at ${distSrc}; run tsc first.`);
 }
-const distDirectories = new Set(['bridge', 'ml', 'pcb', 'roles', 'runtime', 'scheduler', 'tools']);
+const distDirectories = new Set(['bridge', 'ml', 'pcb', 'roles', 'runtime', 'scheduler', 'server', 'tools']);
 await fs.cp(distSrc, path.join(agentReleaseDir, 'dist'), {
   recursive: true,
   filter: (src) => {

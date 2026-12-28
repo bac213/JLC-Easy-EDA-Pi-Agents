@@ -272,7 +272,7 @@ test('three-pin net with a short vertical edge attaches its label to the longer 
     R2: [['1', 200, 300, 90], ['2', 200, 260, 270]],
     U1: [['3', 350, 300, 180]],
   });
-  const r = await f.connect({ nets: [{ net: 'DIV_MID_NODE', pins: ['R1.2', 'R2.1', 'U1.3'] }] });
+  const r = await f.connect({ nets: [{ net: 'DIV_MID_NODE', show_label: true, pins: ['R1.2', 'R2.1', 'U1.3'] }] });
   assert.deepEqual(r.errors ?? [], []);
   assert.ok(f.reachable('R1.2')(f.points['U1.3']));
   assert.ok(

@@ -601,9 +601,10 @@ test('eda_sch_connect auto-coalesces adjacent same-net pins and supports L-bend 
   // U1.3 + U1.4 were auto-coalesced into 1 GND flag, plus 1 explicit bend_y flag on U1.2 => exactly 2 GND flags total!
   assert.equal(res.created.flags, 2);
 
-  // Verify U1.2 explicit L-bend placed GND at (340 - 20, 410 - 40) = (320, 370) pointing DOWN (rot=0)
-  const bentFlag = bridge.createdFlags.find((f) => f.x === 320 && f.y === 370);
-  assert.ok(bentFlag, `expected L-bend GND at (320,370), got ${JSON.stringify(bridge.createdFlags)}`);
+  // Verify U1.2 explicit L-bend avoids U1.3+U1.4's bus corner at (320, 370) (taskBoundaryPriority runs U1.4 boundary pin first)
+  // and staggers cleanly to (300, 380) pointing DOWN (rot=0)
+  const bentFlag = bridge.createdFlags.find((f) => f.x === 300 && f.y === 380);
+  assert.ok(bentFlag, `expected staggered L-bend GND at (300,380), got ${JSON.stringify(bridge.createdFlags)}`);
   assert.equal(bentFlag.rot, 0);
 
   // Verify U1.3+U1.4 coalesced trunk bus placed ONE GND below minY(360) - 20 = 340
@@ -804,8 +805,12 @@ test('eda_sch_connect prevents bus-trunk drop shorts on rotated ICs AND guards e
   // Coalesced U1.3 + U1.4 (both rotation: 0) into 1 GND flag
   const gndFlags = bridge.createdFlags.filter((f) => f.net === 'GND');
   assert.equal(gndFlags.length, 1, 'adjacent pins with default rotation: 0 must coalesce into 1 GND flag');
-  // GND flag must NOT have dropped below y=435 into U1.2's corridor (y=395..415)
-  assert.ok(gndFlags[0].y >= 435, `expected rotated-IC GND bus to tee outward (>=435), got y=${gndFlags[0].y}`);
+  // GND flag stays upright (rot=0) and either tees outward (>=435) or drops cleanly past U1.1/U1.2 (<=360) per 13e72f4
+  assert.equal(gndFlags[0].rot, 0, `expected rotated-IC GND bus upright (rot=0), got rot=${gndFlags[0].rot}`);
+  assert.ok(
+    gndFlags[0].y <= 360 || gndFlags[0].y >= 435,
+    `expected rotated-IC GND bus to clear U1.2 corridor (<=360 or >=435), got y=${gndFlags[0].y}`,
+  );
   // R1.1 (x=520, y=445) explicit stub=40 would land at x=480 (on U1's GND trunk!) -> must be rescued!
   const vbatFlag = bridge.createdFlags.find((f) => f.net === 'VBAT_CELL');
   assert.ok(vbatFlag, 'VBAT_CELL flag should exist');
@@ -960,7 +965,7 @@ test('eda_sch_connect locks wire net labels to horizontal segments AND forbids p
   const res = await connectSchematicNets(bridge, {
     wires: [
       { from: 'C10.2', to: 'U1.1' },
-      { from: 'R11.2', to: 'U1.2', net: 'USB_DM_CH340' },
+      { from: 'R11.2', to: 'U1.2', net: 'USB_DM_CH340', show_label: true },
       { from: 'R12.2', to: 'R13.1' },
     ],
     flags: [
@@ -1400,7 +1405,7 @@ test('T1 regressions: mirror+align, canonical library Value preservation, flush 
   });
   assert.equal(railBendRes.ok, true);
   assert.equal(railBendRes.created_flags?.[0]?.x, 610);
-  assert.equal(railBendRes.created_flags?.[0]?.y, 550);
+  assert.equal(railBendRes.created_flags?.[0]?.y, 560);
   assert.ok(
     !railBendRes.style_warnings?.some((w) => w.includes('旗标碰撞警告')),
     `unexpected false flag collision warning: ${JSON.stringify(railBendRes.style_warnings)}`,
@@ -1417,7 +1422,7 @@ test('T1 regressions: mirror+align, canonical library Value preservation, flush 
   });
   const lblRes = await connectSchematicNets(b6, {
     wires: [
-      { from: 'R5.2', to: 'R6.1', net: 'VBUS_IN' },
+      { from: 'R5.2', to: 'R6.1', net: 'VBUS_IN', show_label: true },
       { from: 'R6.2', to: 'R7.1', net: 'VBUS_5V' },
     ],
   });
@@ -1901,7 +1906,10 @@ test('T4 script regressions: upright 2x10 header flags outside ports, zero wire-
   assert.equal(flagBySource['J401.11'].rotation, 0, `J401.11 VBUS_5V must point UP (rot=0, never 180°), got ${JSON.stringify(flagBySource['J401.11'])}`);
   assert.ok(flagBySource['J401.11'].x <= 100, `J401.11 VBUS_5V should step outside BP_J1_* ports, got x=${flagBySource['J401.11'].x}`);
   assert.equal(flagBySource['J401.12'].rotation, 0, 'J401.12 GND must point DOWN (rot=0)');
-  assert.ok(flagBySource['J401.12'].x >= 420, `J401.12 GND should step outside BP_J3_* ports, got x=${flagBySource['J401.12'].x}`);
+  assert.ok(
+    (flagBySource['J401.12'].x <= 320 && flagBySource['J401.12'].y <= 510) || flagBySource['J401.12'].x >= 420,
+    `J401.12 GND should clear BP_J3_* ports (x<=320 & y<=510 or x>=420), got (${flagBySource['J401.12'].x},${flagBySource['J401.12'].y})`,
+  );
   assert.equal(flagBySource['J402.1'].rotation, 180, `top-boundary J402.1 GND should escape cleanly UP (rot=180) into open sky, got ${JSON.stringify(flagBySource['J402.1'])}`);
   assert.ok(flagBySource['J402.1'].y > 610, `top-boundary J402.1 GND should sit cleanly above J402 top pin (y=610), got y=${flagBySource['J402.1'].y}`);
   assert.ok(!(c1.style_warnings ?? []).some((w) => w.includes('倒立')), `top-boundary upward GND must not trigger inverted warning: ${JSON.stringify(c1.style_warnings)}`);

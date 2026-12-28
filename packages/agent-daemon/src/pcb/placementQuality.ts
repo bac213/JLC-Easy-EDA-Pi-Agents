@@ -1,4 +1,4 @@
-import type { Proposal } from './peripheralPolicy.js';
+import type { Proposal } from './peripheralTypes.js';
 import { common, ground } from './signalPaths.js';
 import { contains, type Body, type Scene, type Pin } from './scene.js';
 import type { BoundsNm } from './padBounds.js';

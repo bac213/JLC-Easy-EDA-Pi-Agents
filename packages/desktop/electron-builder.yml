@@ -22,6 +22,7 @@ extraResources:
       - 'roles/**/*.js'
       - 'runtime/**/*.js'
       - 'scheduler/**/*.js'
+      - 'server/**/*.js'
       - 'tools/**/*.js'
   - from: ../agent-daemon/scripts
     to: runtime/agent/scripts

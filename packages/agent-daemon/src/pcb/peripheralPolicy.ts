@@ -10,12 +10,10 @@ import { canTurn, canTurnCap, moveBox, movePoint, pose, type Motion } from './po
 import { clear, contains, EDGE, expand, GAP, GRID, REACH, requireState,
   type Scene, type VerifiedDecoupling } from './scene.js';
 import type { BoundsNm } from './padBounds.js';
-import type { Peripheral, PlacementProblem, Translation } from './peripheralTypes.js';
+import type { Peripheral, Placement, PlacementProblem, Proposal, ProposedMove } from './peripheralTypes.js';
 import { normalizeRef, type ModuleWorkOrder } from './macroWorkOrder.js';
 
-export type Placement = Translation & Motion;
-export type ProposedMove = Placement & { ref: string; net: string; pin: string; target: string };
-export type Proposal = { anchor: string; moves: ProposedMove[]; skipped: { ref: string; reason: string }[]; assembly?:Scene['assembly']; decoupling?:VerifiedDecoupling[] };
+export type { Placement, ProposedMove, Proposal } from './peripheralTypes.js';
 export class PlacementConflict extends Error {}
 export { common } from './peripheralScope.js';
 
