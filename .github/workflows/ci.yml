@@ -49,6 +49,7 @@ jobs:
           bun test \
             test/agent-models-section.test.ts \
             test/agent-role-models.test.ts \
+            test/audit-bundle.test.ts \
             test/cot-plan-extract.test.ts \
             test/library-role.test.ts \
             test/new-session-modal.test.ts \
@@ -143,6 +144,7 @@ jobs:
         run: |
           bun test --timeout 60000 \
             packages/agent-daemon/test/library-builder.test.mjs \
+            packages/agent-daemon/test/ops-ledger.test.mjs \
             packages/agent-daemon/test/pcb-dfm-simulate-and-rbac.test.mjs \
             packages/agent-daemon/test/v4-distilled-rag-and-pcb-gate.test.mjs \
             packages/agent-daemon/test/knowledge-modules-lessons.test.mjs \

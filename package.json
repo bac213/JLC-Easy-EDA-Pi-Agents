@@ -31,7 +31,8 @@
     "probe:arena": "bun packages/agent-daemon/scripts/probe-pcb-arena.mjs",
     "probe:pcb": "bun packages/agent-daemon/scripts/probe-pcb.mjs",
     "dev:daemon": "bun run --filter @eda-pi/agent-daemon dev",
-    "dev:desktop": "bun run --filter @eda-pi/desktop dev"
+    "dev:desktop": "bun run --filter @eda-pi/desktop dev",
+    "audit:bundle": "bun scripts/audit-bundle.mjs"
   },
   "devDependencies": {
     "typescript": "^5.7.3"

@@ -1,9 +1,9 @@
 "use client";
 
-import { Braces, Copy, Download, Eraser, Shrink, type LucideIcon } from "lucide-react";
+import { Archive, Braces, Copy, Download, Eraser, Shrink, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export type MobileAction = "commands" | "compact" | "copy" | "export" | "clear";
+export type MobileAction = "commands" | "compact" | "copy" | "export" | "audit_export" | "clear";
 
 /** Mirrors the desktop action row, icon for icon, so the mobile menu isn't text-only. */
 export const MOBILE_ACTIONS: ReadonlyArray<{ action: MobileAction; label: string; icon: LucideIcon }> = [
@@ -11,6 +11,7 @@ export const MOBILE_ACTIONS: ReadonlyArray<{ action: MobileAction; label: string
   { action: "compact", label: "Compact context", icon: Shrink },
   { action: "copy", label: "Copy last reply", icon: Copy },
   { action: "export", label: "Export session (HTML)", icon: Download },
+  { action: "audit_export", label: "导出审计复现包 (.zip)", icon: Archive },
   { action: "clear", label: "Clear queued messages", icon: Eraser },
 ];
 

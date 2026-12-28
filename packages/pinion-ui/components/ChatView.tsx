@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type WheelEvent } from "react";
 import {
+  Archive,
   ArrowDown,
   ChevronDown,
   CircuitBoard,
@@ -9,16 +10,20 @@ import {
   Download,
   Eraser,
   FileCode2,
+  FileJson,
+  FileText,
   GitFork,
   Layers,
   Loader2,
   MoreHorizontal,
   Pencil,
+  ShieldCheck,
   Shrink,
   Sparkles,
 } from "lucide-react";
 import { pinion, ClientError } from "@/lib/client";
 import { exportDownloadUrl, exportFileName } from "@/lib/export-html";
+import { sessionAuditExportUrl, type AuditExportFormat } from "@/lib/audit/export-urls";
 import { useAppearancePrefs } from "@/hooks/useAppearance";
 import { usePiSession } from "@/hooks/usePiSession";
 import { cn, formatDuration, truncate } from "@/lib/utils";
@@ -544,6 +549,10 @@ export function ChatView({
   const [nameDraft, setNameDraft] = useState("");
   const [showCmds, setShowCmds] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
+  const [showAuditExport, setShowAuditExport] = useState(false);
+  const [auditIncludeTree, setAuditIncludeTree] = useState(true);
+  const [auditIncludeArtifacts, setAuditIncludeArtifacts] = useState(true);
+  const [auditIncludeDatasheets, setAuditIncludeDatasheets] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [aborting, setAborting] = useState(false);
   const abortingRef = useRef(false);
@@ -700,6 +709,27 @@ export function ChatView({
     s.pushToast("info", "Export downloaded.");
   };
 
+  const downloadAuditBundle = (format: AuditExportFormat) => {
+    const url = sessionAuditExportUrl(sessionId, {
+      format,
+      scope: auditIncludeTree ? "tree" : "single",
+      includeArtifacts: auditIncludeArtifacts,
+      includeMedia: auditIncludeArtifacts,
+      includeDatasheets: auditIncludeDatasheets,
+    });
+    const ext = format === "zip" ? "zip" : format === "html" ? "html" : "json";
+    triggerDownload(url, `eda-audit-${sessionId}.${ext}`);
+    setShowAuditExport(false);
+    s.pushToast(
+      "info",
+      format === "zip"
+        ? "正在下载可审计复现包 (.zip)…"
+        : format === "html"
+          ? "正在下载离线审计报告 (.html)…"
+          : "正在下载结构化操作时间线 (.json)…",
+    );
+  };
+
   const lifecycle = async (op: string, extra?: Record<string, unknown>) => {
     setBusy(op);
     try {
@@ -812,6 +842,9 @@ export function ChatView({
         break;
       case "export":
         void exportHtml();
+        break;
+      case "audit_export":
+        downloadAuditBundle("zip");
         break;
       case "clear":
         void control("clear_queue");
@@ -938,6 +971,87 @@ export function ChatView({
           >
             <Download size={14} />
           </HeaderBtn>
+          <div className="relative">
+            <HeaderBtn
+              title="导出可审计复现包 (.zip / .html / .json)"
+              onClick={() => setShowAuditExport((v) => !v)}
+              active={showAuditExport}
+            >
+              <Archive size={14} />
+            </HeaderBtn>
+            {showAuditExport && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setShowAuditExport(false)} />
+                <div className="panel-pop glass-popover absolute right-0 top-full z-50 mt-2 w-72 rounded-2xl border p-3 shadow-xl">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
+                    <ShieldCheck size={14} className="text-success" />
+                    <span>可审计 · 可复现导出</span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-fg-subtle">
+                    含 SHA-256 校验清单、实板操作哈希链、重放计划与离线报告（无需启动 Pi）。
+                  </p>
+                  <div className="mt-2.5 space-y-1.5 rounded-xl border border-line/80 bg-app/60 px-2.5 py-2 text-[11.5px] text-fg-secondary">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={auditIncludeTree}
+                        onChange={(e) => setAuditIncludeTree(e.target.checked)}
+                        className="accent-accent"
+                      />
+                      <span>包含全部关联子会话树</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={auditIncludeArtifacts}
+                        onChange={(e) => setAuditIncludeArtifacts(e.target.checked)}
+                        className="accent-accent"
+                      />
+                      <span>包含工程产物与渲染图 (.eda-agent)</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-fg-subtle">
+                      <input
+                        type="checkbox"
+                        checked={auditIncludeDatasheets}
+                        onChange={(e) => setAuditIncludeDatasheets(e.target.checked)}
+                        className="accent-accent"
+                      />
+                      <span>附带手册 PDF（体积较大）</span>
+                    </label>
+                  </div>
+                  <div className="mt-2.5 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => downloadAuditBundle("zip")}
+                      className="btn-press flex w-full items-center justify-between rounded-xl border border-accent/40 bg-accent/15 px-3 py-2 text-left text-[12px] font-medium text-fg transition hover:bg-accent/25"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Archive size={13} className="text-accent" />
+                        审计复现包 (.zip)
+                      </span>
+                      <span className="font-mono text-[10px] text-accent">推荐</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => downloadAuditBundle("html")}
+                      className="btn-press flex w-full items-center gap-2 rounded-xl border border-line/80 bg-panel/70 px-3 py-1.5 text-left text-[12px] text-fg-secondary transition hover:bg-raised hover:text-fg"
+                    >
+                      <FileText size={13} className="text-fg-subtle" />
+                      <span>离线交互审计报告 (.html)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => downloadAuditBundle("json")}
+                      className="btn-press flex w-full items-center gap-2 rounded-xl border border-line/80 bg-panel/70 px-3 py-1.5 text-left text-[12px] text-fg-secondary transition hover:bg-raised hover:text-fg"
+                    >
+                      <FileJson size={13} className="text-fg-subtle" />
+                      <span>结构化操作时间线 (.json)</span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
           <HeaderBtn title="Clear queued messages" onClick={() => void control("clear_queue")}>
             <Eraser size={14} />
           </HeaderBtn>

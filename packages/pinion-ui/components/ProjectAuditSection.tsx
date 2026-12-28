@@ -4,12 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Archive,
   BarChart3,
   Check,
   CheckCircle2,
   Coins,
   Copy,
   Download,
+  FileText,
   FolderKanban,
   Layers,
   RefreshCw,
@@ -17,6 +19,11 @@ import {
   ShieldAlert,
   Wrench,
 } from "lucide-react";
+import {
+  projectAuditExportUrl,
+  sessionAuditExportUrl,
+  type AuditExportFormat,
+} from "@/lib/audit/export-urls";
 import {
   buildAuditMarkdownReport,
   type AuditDomain,
@@ -331,6 +338,57 @@ export function ProjectAuditSection({
     onFeedback(isZh ? "已导出项目审计 JSON" : "Exported audit JSON");
   };
 
+  const handleExportProjectBundle = (format: AuditExportFormat) => {
+    if (!data) return;
+    const url = projectAuditExportUrl({
+      project: projectKey || undefined,
+      range,
+      domain,
+      format,
+      includeArtifacts: true,
+      includeMedia: true,
+    });
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    onFeedback(
+      format === "zip"
+        ? isZh
+          ? "正在下载项目级审计复现包 (.zip)…"
+          : "Downloading project audit bundle (.zip)..."
+        : isZh
+          ? "正在下载离线项目审计报告 (.html)…"
+          : "Downloading offline audit report (.html)...",
+    );
+  };
+
+  const handleExportSessionBundle = (sessionIdOrKey: string, format: AuditExportFormat) => {
+    const url = sessionAuditExportUrl(sessionIdOrKey, {
+      format,
+      scope: "tree",
+      includeArtifacts: true,
+      includeMedia: true,
+    });
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    onFeedback(
+      format === "zip"
+        ? isZh
+          ? "正在下载会话复现包 (.zip)…"
+          : "Downloading session audit bundle (.zip)..."
+        : isZh
+          ? "正在下载离线会话报告 (.html)…"
+          : "Downloading offline session report (.html)...",
+    );
+  };
+
   const s = data?.summary;
   const tokenTotalForBar = s
     ? s.freshInputTokens + s.cacheReadTokens + s.cacheWriteTokens + s.outputTokens
@@ -400,6 +458,20 @@ export function ProjectAuditSection({
           >
             <Download size={12} />
             {isZh ? "导出 JSON" : "JSON"}
+          </button>
+          <button
+            type="button"
+            disabled={!data || (data.summary.sessionCount ?? 0) === 0}
+            onClick={() => handleExportProjectBundle("zip")}
+            title={
+              isZh
+                ? "导出包含 SHA-256 清单、操作哈希链、重放计划、会话日志与工程产物的可审计复现包 (.zip)"
+                : "Export tamper-evident project audit & repro bundle (.zip)"
+            }
+            className="btn-press inline-flex items-center gap-1 rounded-lg border border-accent/45 bg-accent/15 px-2.5 py-1.5 text-[11.5px] font-medium text-fg transition hover:bg-accent/25 disabled:opacity-50"
+          >
+            <Archive size={12} className="text-accent" />
+            {isZh ? "复现包 (.zip)" : "Bundle (.zip)"}
           </button>
         </div>
       </div>
@@ -1297,9 +1369,47 @@ export function ProjectAuditSection({
                               {sess.name}
                             </span>
                           </div>
-                          <span className="shrink-0 font-mono text-[10.5px] text-fg-faint">
-                            {timeAgo(sess.updatedAt)}
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleExportSessionBundle(
+                                  sess.webSessionId ?? sess.sessionKey,
+                                  "zip",
+                                )
+                              }
+                              title={
+                                isZh
+                                  ? "导出该会话及关联子会话树的审计复现包 (.zip)"
+                                  : "Export auditable repro bundle (.zip)"
+                              }
+                              className="btn-press inline-flex items-center gap-1 rounded-lg border border-accent/35 bg-accent/10 px-2 py-0.5 text-[10.5px] font-medium text-accent transition hover:bg-accent/20"
+                            >
+                              <Archive size={11} />
+                              {isZh ? "复现包" : "ZIP"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleExportSessionBundle(
+                                  sess.webSessionId ?? sess.sessionKey,
+                                  "html",
+                                )
+                              }
+                              title={
+                                isZh
+                                  ? "导出离线交互审计报告 (.html)"
+                                  : "Export offline interactive audit report (.html)"
+                              }
+                              className="btn-press inline-flex items-center gap-1 rounded-lg border border-line-strong/80 bg-panel/70 px-2 py-0.5 text-[10.5px] text-fg-secondary transition hover:bg-raised hover:text-fg"
+                            >
+                              <FileText size={11} />
+                              HTML
+                            </button>
+                            <span className="font-mono text-[10.5px] text-fg-faint">
+                              {timeAgo(sess.updatedAt)}
+                            </span>
+                          </div>
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-fg-subtle tabular-nums">
                           <span className="truncate text-fg-secondary">{sess.projectName}</span>
