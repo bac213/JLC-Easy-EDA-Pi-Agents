@@ -6,6 +6,7 @@
 >
 > 面向 **嘉立创 EDA 专业版（EasyEDA Pro）** 的多智能体 AI 硬件开发平台：把 **8 只分权打工猫（含 S2.5 建库猫）+ 7 个 `OXME v4.0.0-apache2` 纯宽松 From-Scratch 本地 ONNX 模型 + 2 个离线 INT8 向量/重排 RAG 模型 & 5 大沉淀库 + 零第三方依赖纯安全 Rust 内核 + 3 层嘉立创 DFM & 后仿真 + 免 `.eext` 的 `lceda-pro CLI` 直驱** 拧成一条流水线——从搜料啃 PDF、现建冷门封装、画原理图、异形搭积木，一路干到 2~8 层自动叠层 3D 体素布线、微创修线、铺铜丝印、DFM/SI-PI 后仿真与官方详细 DRC 验真。
 
+[![CI](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/actions/workflows/ci.yml/badge.svg)](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/Version-0.3.2--rc.2-f59e0b)](./docs/VERSIONING.md)
 [![Bun](https://img.shields.io/badge/Runtime-Bun%20%E2%89%A51.4%20%C2%B7%20Zero%20Node%20in%20Release-fbf0df?logo=bun&logoColor=black)](https://bun.sh/)
 [![Desktop](https://img.shields.io/badge/Desktop-Electron%2043%20%C2%B7%20NSIS%20Setup%20%2F%20DEB-47848F?logo=electron&logoColor=white)](./packages/desktop)
@@ -56,7 +57,7 @@
   - **Rust `ROUTE3D` 正交走线大进化**（`41,959` 行 / `20` 文件）：正交阻抗抑制长斜劈线、平行贴合槽、过孔阵列中槽直穿、Steiner 直连过孔中心、`100 mm` 板 `4 mil` / `58 mm` 板 `2 mil` 自适应网格、八向颈缩逃逸；配合 [`pcbTrackMicroOps.ts`](./packages/agent-daemon/src/pcb/pcbTrackMicroOps.ts) 微创手术三件套（`route.gloss_tracks`、`route.ripup_nets`、`via.nudge_off_pad`）、2~8 层自动叠层、双面贴片、外露接口贴齐/悬出与 `bottleneckAnalyzer`。
 - 🚧 **猫猫老实交底的现状边界**：
   - **仍是 RC 候选预发行版（`Pre-release`）**：欢迎下载 `.exe` 实测并提 Issue；待多轮真实工程验证后切正式 `0.3.2`。
-  - **源码开发期仍需准备 Bun `>= 1.4` 与 Node 22**：桌面打包目标聚焦 Win / Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠内置 DirectML / CPU 跑全部本地 ONNX 模型）。
+  - **源码开发期只需准备 Bun `>= 1.4`（CI 全程零 Node.js 22 依赖）**：脚本与测试已全面迁至纯 Bun / `bun test` 并移除 `tsx`（第三方 CLI 如 `tsc`/`electron`/`electron-builder` 仍遵循通用约定）；桌面打包目标聚焦 Win / Linux，macOS 签名分发还没配；NVIDIA **CUDA** 仍需可选自配本地 Python + `onnxruntime-gpu`（不配也能靠内置 DirectML / CPU 跑全部本地 ONNX 模型）。
   - **绝不越界装大师**：Rust MNA 明确是**线性小信号/瞬态**（不管压摆率削顶与磁芯饱和），沙盒色块图**绝不冒充嘉立创官方 DRC**，最终签收一律实跑官方 `detailed_drc` 和 `0` 飞线！
 
 ---
@@ -189,8 +190,7 @@ eda-pi-agent-monorepo/
 ### 开机前先点名
 - **直接装桌面版的用户（推荐）**：只需本机安装 **嘉立创 EDA 专业版 `>= 4.1.128`**（确保 `lceda-pro` CLI 在系统 `PATH` 中）——**不用装 Node.js、不用装 Bun、也不用装 Python**，安装包全给你塞齐了！
 - **从源码自己编译 / 跑开发测试的折腾党**：
-  - **Bun** `>= 1.4`（`packageManager: bun@1.4.2`，包管理、守护进程和控制台统一靠它）
-  - **Node.js** `>= 22.0`（源码开发期跑 `node --test` / 部分打包脚本时用到）
+  - **Bun** `>= 1.4`（`packageManager: bun@1.4.2`，包管理、脚本、守护进程、控制台与测试统一靠它，**CI 全程零 Node.js 依赖**）
   - **可选 · Rust 工具链**（不改 `packages/eda-core` 源码的话可以不装）
   - **可选 · Python + `onnxruntime-gpu`**（默认内置 `onnxruntime-node` 已自带 DirectML GPU / CPU 推理，免装 Python；只有执意要用 NVIDIA CUDA 时才需要它）
 
@@ -256,18 +256,30 @@ bun run typecheck
 # 1. 铁包公 Rust 单元测试（3D 布线 / 禁盘中孔 / 八向颈缩出线 / 无锐角 Y 叉 / MNA / 几何）
 cargo test --manifest-path packages/eda-core/Cargo.toml
 
-# 2. Daemon 核心回归测试（Block-First、库 5 沙盒、铜皮直承、SCH 防短路/重排、内置 ORT）
-node --test \
-  packages/agent-daemon/test/eda-layout.test.mjs \
-  packages/agent-daemon/test/eda-audit-tidy.test.mjs \
-  packages/agent-daemon/test/v4-electrical-verify.test.mjs \
+# 2. Daemon 核心回归测试（纯 Bun 运行，含 Block-First、库 5 沙盒、DFM/后仿真、铜皮直承、SCH/PCB 回归与内置 ORT）
+bun test --timeout 60000 \
+  packages/agent-daemon/test/library-builder.test.mjs \
+  packages/agent-daemon/test/pcb-dfm-simulate-and-rbac.test.mjs \
+  packages/agent-daemon/test/v4-distilled-rag-and-pcb-gate.test.mjs \
+  packages/agent-daemon/test/knowledge-modules-lessons.test.mjs \
+  packages/agent-daemon/test/search-provider-upgrade.test.mjs \
+  packages/agent-daemon/test/v6-agent-identity-rbac.test.mjs \
   packages/agent-daemon/test/v9-pcb-block-first-library5.test.mjs \
   packages/agent-daemon/test/v10-pcb-engine-upgrade.test.mjs \
   packages/agent-daemon/test/v11-unleash-weights-and-agent.test.mjs \
   packages/agent-daemon/test/v12-block-copper-inheritance.test.mjs \
-  packages/agent-daemon/test/v13-builtin-ort-worker.test.mjs \
-  packages/agent-daemon/test/v14-sch-smoke-fixes.test.mjs \
-  scripts/test/publish-release.test.mjs
+  packages/agent-daemon/test/v17-sch-branch-layout-and-passive-display.test.mjs \
+  packages/agent-daemon/test/v18-sch-t5-feedback-fixes.test.mjs \
+  packages/agent-daemon/test/v19-pcb-router-ortho-and-preview-guard.test.mjs \
+  packages/agent-daemon/test/v20-sch-t1-feedback-fixes.test.mjs \
+  packages/agent-daemon/test/v21-cot-guard.test.mjs \
+  packages/agent-daemon/test/v22-sch-sandbox-crossblock.test.mjs \
+  packages/agent-daemon/test/m5d-gnn-onnx-integration.test.mjs \
+  packages/agent-daemon/test/pcb-v2-double-sided-and-ergonomics.test.mjs \
+  scripts/test/
+bun test --timeout 60000 packages/agent-daemon/test/v13-builtin-ort-worker.test.mjs
+bun test --timeout 60000 packages/agent-daemon/test/v3-ort-worker.test.mjs
+bun test --timeout 60000 packages/agent-daemon/test/v5-neural-models-workflow.test.mjs
 
 # 3. Web 控制台类型检查与性能/分块/设置测试
 cd packages/pinion-ui
