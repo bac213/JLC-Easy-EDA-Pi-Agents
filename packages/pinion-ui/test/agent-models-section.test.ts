@@ -108,7 +108,7 @@ describe("AgentModelsSection", () => {
     expect(text).toContain("恢复默认（留空）");
     expect(text).toContain("SCH 终审与 PCB 交接 (S4)");
     expect(text).toContain("PCB 编排主脑");
-    expect(text).toContain("实板布线铺铜微调");
+    expect(text).toContain("实板电气布线铺铜微调");
     expect(text).toContain("PCB 局部布局");
     expect(text).toContain("PCB 终审签收");
     expect(text).toContain("严禁直接微操改板");
