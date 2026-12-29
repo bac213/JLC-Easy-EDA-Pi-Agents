@@ -82,6 +82,11 @@ const ROLE_LABELS: Record<string, { zh: string; en: string; cls: string }> = {
     en: "PCB Review",
     cls: "bg-warning/15 text-warning border-warning/30",
   },
+  pcb_silkscreen: {
+    zh: "PCB 丝印",
+    en: "PCB Silkscreen",
+    cls: "bg-info/15 text-info border-info/30",
+  },
   pcb_handoff: {
     zh: "PCB 交接",
     en: "PCB Handoff",

@@ -5,6 +5,11 @@
  * - `route.ripup_nets`: atomic net/glob/region copper rip-up back to ratlines (undoable, lock-safe).
  * - `via.nudge_off_pad`: push pad-grazing / Via-in-Pad vias safely clear of SMD/PTH pads and
  *   atomically reconnect all incident traces to the new via center (via-first v4.1 connectivity).
+ * - `via.add`: precision single/batch via placement with pad/track/via/cutout clearance verification,
+ *   optional concentric auto-nudge, optional octilinear pad-to-via fanout bridge, and auto copper rebuild.
+ * - `via.stitch_gnd`: post-pour GND island stitching — consumes live unrouted ratlines (or explicit
+ *   refs/pads), places collision-free off-pad GND stitching vias with short octilinear fanout bridges
+ *   (sharing a single via across nearby adjacent pads when clean), and rebuilds copper pours atomically.
  *
  * Every tool emits a standard `PcbPatch` validated by `validatePcbPatchOffline` and applied atomically.
  */
@@ -14,6 +19,7 @@ import { resolveNetRoutingRule } from './localStageService.js';
 import type { BoundsNm } from './padBounds.js';
 import type { PcbPatch, PcbTrackAddOp, PcbViaAddOp } from './pcbPatch.js';
 import type { PointNm } from './peripheralTypes.js';
+import { computeTwoPinSmdBodyGapNm } from './rustCoreBridge.js';
 import { EDGE, expand, type Scene, type SceneTrack } from './scene.js';
 
 export interface RegionMmFilter {
@@ -191,6 +197,7 @@ interface ForeignGeometryContext {
   foreignPads: Array<{ layer: number; net: string; bounds: BoundsNm }>;
   foreignObstacles: Array<{ id: string; type: string; layer: number; net: string; bounds: BoundsNm }>;
   foreignTracks: SceneTrack[];
+  bodyKeepouts: Array<{ layer: 1 | 2; bounds: BoundsNm }>;
 }
 
 function buildForeignContext(
@@ -201,7 +208,10 @@ function buildForeignContext(
 ): ForeignGeometryContext {
   const netUpper = net.trim().toUpperCase();
   const foreignPads: ForeignGeometryContext['foreignPads'] = [];
+  const bodyKeepouts: ForeignGeometryContext['bodyKeepouts'] = [];
   for (const part of scene.parts) {
+    const gap = computeTwoPinSmdBodyGapNm(part);
+    if (gap) bodyKeepouts.push({ layer: gap.layer, bounds: gap.keepoutBox });
     for (const pin of part.pins) {
       if ((pin.net ?? '').trim().toUpperCase() === netUpper) continue;
       foreignPads.push({ layer: pin.layer, net: pin.net, bounds: pin.bounds });
@@ -221,7 +231,7 @@ function buildForeignContext(
     if (t.id && ignoreTrackIds.has(t.id)) return false;
     return (t.net ?? '').trim().toUpperCase() !== netUpper;
   });
-  return { scene, foreignPads, foreignObstacles, foreignTracks };
+  return { scene, foreignPads, foreignObstacles, foreignTracks, bodyKeepouts };
 }
 
 function isSegmentClear(
@@ -237,6 +247,9 @@ function isSegmentClear(
   if (!pointInsideUsableBoard(ctx.scene, a, Math.max(halfW + 150_000, 200_000))) return false;
   if (!pointInsideUsableBoard(ctx.scene, b, Math.max(halfW + 150_000, 200_000))) return false;
 
+  for (const bk of ctx.bodyKeepouts) {
+    if (bk.layer === layer && segmentIntersectsBox(a, b, bk.bounds)) return false;
+  }
   for (const pad of ctx.foreignPads) {
     if (!layerOverlaps(pad.layer, layer)) continue;
     if (segmentIntersectsBox(a, b, expand(pad.bounds, inflate))) return false;
@@ -327,10 +340,32 @@ export function buildRipupNetsPatchFromScene(
 // 2. `route.gloss_tracks`
 // ---------------------------------------------------------------------------
 
+export type TrackCornerStyle = 'chamfer45' | 'bezier';
+
+export function parseTrackCornerStyle(
+  raw: unknown,
+  fallback: TrackCornerStyle | 'none' = 'chamfer45',
+): TrackCornerStyle | 'none' {
+  if (typeof raw !== 'string') return fallback;
+  const norm = raw.trim().toLowerCase();
+  if (norm === 'bezier' || norm === 'curve' || norm === 'curved' || norm === 'arc' || norm === 'smooth') {
+    return 'bezier';
+  }
+  if (norm === 'chamfer45' || norm === 'chamfer' || norm === '45' || norm === 'miter' || norm === 'octilinear') {
+    return 'chamfer45';
+  }
+  if (norm === 'none' || norm === 'off' || norm === 'false' || norm === 'raw') {
+    return 'none';
+  }
+  return fallback;
+}
+
 export interface GlossTracksResult {
   patch: PcbPatch;
+  cornerStyle: TrackCornerStyle;
   glossedChains: number;
   chamferedCorners: number;
+  smoothedCurves: number;
   collapsedJogs: number;
   removedStubs: number;
   removedDuplicates: number;
@@ -472,6 +507,456 @@ function tryCollapse45MicroStub90(
   return null;
 }
 
+function interiorAngleDeg(a: PointNm, corner: PointNm, b: PointNm): number {
+  const ux = a.xNm - corner.xNm;
+  const uy = a.yNm - corner.yNm;
+  const vx = b.xNm - corner.xNm;
+  const vy = b.yNm - corner.yNm;
+  const lu = Math.hypot(ux, uy);
+  const lv = Math.hypot(vx, vy);
+  if (lu < 1 || lv < 1) return 180;
+  const cos = Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv)));
+  return (Math.acos(cos) * 180) / Math.PI;
+}
+
+/**
+ * Sample a tangent-continuous quadratic Bezier curve `B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P1`
+ * from `p0` to `p1` with control vertex `corner`.
+ * Every interior chord angle stays >= 150 deg (zero acid traps) and strictly inside convex hull `P0-C-P1`.
+ */
+export function sampleQuadraticBezierCorner(
+  p0: PointNm,
+  corner: PointNm,
+  p1: PointNm,
+  segments = 6,
+): PointNm[] {
+  const n = Math.max(3, Math.min(12, Math.round(segments)));
+  const out: PointNm[] = [p0];
+  for (let k = 1; k < n; k++) {
+    const t = k / n;
+    const om = 1 - t;
+    const pt: PointNm = {
+      xNm: Math.round(om * om * p0.xNm + 2 * om * t * corner.xNm + t * t * p1.xNm),
+      yNm: Math.round(om * om * p0.yNm + 2 * om * t * corner.yNm + t * t * p1.yNm),
+    };
+    if (!samePt(out[out.length - 1], pt)) out.push(pt);
+  }
+  if (!samePt(out[out.length - 1], p1)) out.push(p1);
+  return out;
+}
+
+interface SmoothChainOptions {
+  cornerStyle: TrackCornerStyle;
+  chamferNm: number;
+  bezierRadiusNm: number;
+  bezierSegments: number;
+  maxJogNm: number;
+  layer: number;
+  widthNm: number;
+  clearanceNm: number;
+  foreignCtx: ForeignGeometryContext;
+}
+
+function smoothChainPoints(
+  inputPts: ReadonlyArray<PointNm>,
+  opts: SmoothChainOptions,
+): {
+  pts: PointNm[];
+  changed: boolean;
+  chamferedCorners: number;
+  smoothedCurves: number;
+  collapsedJogs: number;
+} {
+  let pts = inputPts.slice();
+  let changed = false;
+  let chamferedCorners = 0;
+  let smoothedCurves = 0;
+  let collapsedJogs = 0;
+  const { cornerStyle, chamferNm, bezierRadiusNm, bezierSegments, maxJogNm, layer, widthNm, clearanceNm, foreignCtx } = opts;
+
+  const simplifyCollinearLocal = (arr: PointNm[]): PointNm[] => {
+    if (arr.length <= 2) return arr;
+    const out: PointNm[] = [arr[0]];
+    for (let i = 1; i < arr.length - 1; i++) {
+      if (samePt(out[out.length - 1], arr[i])) continue;
+      if (isCollinear3(out[out.length - 1], arr[i], arr[i + 1])) {
+        changed = true;
+        continue;
+      }
+      out.push(arr[i]);
+    }
+    if (!samePt(out[out.length - 1], arr[arr.length - 1])) out.push(arr[arr.length - 1]);
+    return out;
+  };
+
+  pts = simplifyCollinearLocal(pts);
+
+  // Pass A: Collapse `45° -> micro-stub -> 90°` and small Z-jogs
+  let i = 0;
+  while (i + 3 < pts.length) {
+    const cand = tryCollapse45MicroStub90(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], maxJogNm);
+    if (cand) {
+      let ok = true;
+      for (let s = 0; s + 1 < cand.length; s++) {
+        if (!isSegmentClear(foreignCtx, cand[s], cand[s + 1], layer, widthNm, clearanceNm)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        const nextPts = [...pts.slice(0, i), ...cand, ...pts.slice(i + 4)];
+        if (!hasAcuteAngle(nextPts)) {
+          pts = simplifyCollinearLocal(nextPts);
+          changed = true;
+          collapsedJogs++;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+
+  // Pass B: Corner smoothing — crisp 45° miter (`chamfer45`) OR smooth quadratic Bezier curves (`bezier`)
+  let j = 0;
+  while (j + 2 < pts.length) {
+    const a = pts[j];
+    const corner = pts[j + 1];
+    const b = pts[j + 2];
+    const len1 = Math.hypot(corner.xNm - a.xNm, corner.yNm - a.yNm);
+    const len2 = Math.hypot(b.xNm - corner.xNm, b.yNm - corner.yNm);
+
+    if (cornerStyle === 'chamfer45') {
+      if (isRightAngleOrtho(a, corner, b)) {
+        const maxCut = Math.min(chamferNm, len1 * 0.45, len2 * 0.45);
+        const trialCuts = [maxCut, maxCut * 0.65, maxCut * 0.4, 150_000].filter(
+          (c) => c >= 100_000 && c <= maxCut + 1,
+        );
+        let mitered = false;
+        for (const cut of trialCuts) {
+          const pCut: PointNm = {
+            xNm: Math.round(corner.xNm + ((a.xNm - corner.xNm) / len1) * cut),
+            yNm: Math.round(corner.yNm + ((a.yNm - corner.yNm) / len1) * cut),
+          };
+          const qCut: PointNm = {
+            xNm: Math.round(corner.xNm + ((b.xNm - corner.xNm) / len2) * cut),
+            yNm: Math.round(corner.yNm + ((b.yNm - corner.yNm) / len2) * cut),
+          };
+          if (isSegmentClear(foreignCtx, pCut, qCut, layer, widthNm, clearanceNm)) {
+            const nextPts = [...pts.slice(0, j + 1), pCut, qCut, ...pts.slice(j + 2)];
+            if (!hasAcuteAngle(nextPts)) {
+              pts = simplifyCollinearLocal(nextPts);
+              changed = true;
+              chamferedCorners++;
+              mitered = true;
+              j += 2;
+              break;
+            }
+          }
+        }
+        if (mitered) continue;
+      }
+      j++;
+      continue;
+    }
+
+    // `bezier` mode: smooth both ~90° corners and ~135° bends (interior angle 85°..145°).
+    // Angles > 145° (such as existing Bezier chords) are left untouched so re-running is 100% idempotent!
+    const angleDeg = interiorAngleDeg(a, corner, b);
+    if (angleDeg >= 85 && angleDeg <= 145 && len1 >= 220_000 && len2 >= 220_000) {
+      const isRightLike = angleDeg <= 105;
+      const maxFrac = isRightLike ? 0.45 : 0.36;
+      const segs = isRightLike ? bezierSegments : Math.max(3, Math.round(bezierSegments * 0.67));
+      const maxCut = Math.min(bezierRadiusNm, len1 * maxFrac, len2 * maxFrac);
+      const trialCuts = [maxCut, maxCut * 0.72, maxCut * 0.48, maxCut * 0.28, 120_000].filter(
+        (c) => c >= 100_000 && c <= maxCut + 1,
+      );
+      let curved = false;
+      for (const cut of trialCuts) {
+        const p0: PointNm = {
+          xNm: Math.round(corner.xNm + ((a.xNm - corner.xNm) / len1) * cut),
+          yNm: Math.round(corner.yNm + ((a.yNm - corner.yNm) / len1) * cut),
+        };
+        const p1: PointNm = {
+          xNm: Math.round(corner.xNm + ((b.xNm - corner.xNm) / len2) * cut),
+          yNm: Math.round(corner.yNm + ((b.yNm - corner.yNm) / len2) * cut),
+        };
+        const maxSegsByLen = Math.max(3, Math.floor((cut * 1.45) / 40_000));
+        const effSegs = Math.min(segs, maxSegsByLen);
+        const curvePts = sampleQuadraticBezierCorner(p0, corner, p1, effSegs);
+        if (curvePts.length < 3) continue;
+        let allClear = true;
+        for (let s = 0; s + 1 < curvePts.length; s++) {
+          if (!isSegmentClear(foreignCtx, curvePts[s], curvePts[s + 1], layer, widthNm, clearanceNm)) {
+            allClear = false;
+            break;
+          }
+        }
+        if (!allClear) continue;
+        const nextPts = [...pts.slice(0, j + 1), ...curvePts, ...pts.slice(j + 2)];
+        if (!hasAcuteAngle(nextPts)) {
+          pts = simplifyCollinearLocal(nextPts);
+          changed = true;
+          chamferedCorners++;
+          smoothedCurves++;
+          curved = true;
+          j += curvePts.length;
+          break;
+        }
+      }
+      if (curved) continue;
+    }
+    j++;
+  }
+
+  return { pts, changed, chamferedCorners, smoothedCurves, collapsedJogs };
+}
+
+export interface SmoothRoutedTracksInput {
+  scene: Scene;
+  routedTracks: ReadonlyArray<{
+    net: string;
+    layer: number;
+    widthNm: number;
+    a: PointNm;
+    b: PointNm;
+  }>;
+  routedVias?: ReadonlyArray<{ net: string; xNm: number; yNm: number; diameterNm: number }>;
+  cornerStyle: TrackCornerStyle;
+  chamferMm?: number;
+  bezierRadiusMm?: number;
+  bezierSegments?: number;
+  maxJogMm?: number;
+  defaultClearanceMm?: number;
+  constraints?: PcbConstraints | null;
+  lockTracks?: boolean;
+}
+
+export interface SmoothRoutedTracksResult {
+  addTracks: PcbTrackAddOp[];
+  smoothedChains: number;
+  smoothedCorners: number;
+  smoothedCurves: number;
+  collapsedJogs: number;
+}
+
+/**
+ * Automatic post-route track smoothing for freshly-routed Rust 3D tracks (`route.rust_3d`):
+ * reconstructs per-(net, layer) unbranched chains (pinning pads, existing/new vias, T-junctions,
+ * and existing same-net track touchpoints) and runs collision-verified `chamfer45` or `bezier`
+ * corner smoothing against BOTH existing board copper AND all other newly-routed nets!
+ */
+export function smoothRoutedTracksInMemory(args: SmoothRoutedTracksInput): SmoothRoutedTracksResult {
+  const {
+    scene,
+    routedTracks,
+    routedVias = [],
+    cornerStyle,
+    constraints,
+    lockTracks = false,
+  } = args;
+  if (routedTracks.length === 0) {
+    return { addTracks: [], smoothedChains: 0, smoothedCorners: 0, smoothedCurves: 0, collapsedJogs: 0 };
+  }
+
+  const chamferNm = mmToNm(Math.max(0.15, Math.min(1.2, args.chamferMm ?? 0.45)));
+  const bezierRadiusNm = mmToNm(Math.max(0.18, Math.min(1.8, args.bezierRadiusMm ?? 0.6)));
+  const bezierSegments = Math.max(3, Math.min(12, Math.round(args.bezierSegments ?? 6)));
+  const maxJogNm = mmToNm(Math.max(0.05, Math.min(0.6, args.maxJogMm ?? 0.28)));
+  const defaultClearanceMm = Math.max(0.09, Math.min(0.5, args.defaultClearanceMm ?? 0.15));
+
+  // Build synthetic scene including newly routed tracks & vias so foreign-net clearance checks
+  // protect EVERY other newly routed net from smoothed chords!
+  const augmentedTracks: SceneTrack[] = [
+    ...(scene.tracks ?? []),
+    ...routedTracks.map((t, idx) => ({
+      id: `__new_tr_${idx}`,
+      net: t.net,
+      layer: t.layer,
+      widthNm: t.widthNm,
+      a: t.a,
+      b: t.b,
+    })),
+  ];
+  const augmentedObstacles = [
+    ...(scene.obstacles ?? []),
+    ...routedVias.map((v, idx) => {
+      const vr = Math.round(v.diameterNm / 2);
+      return {
+        id: `__new_via_${idx}`,
+        type: 'Via',
+        net: v.net,
+        layer: 12,
+        bounds: { minXNm: v.xNm - vr, minYNm: v.yNm - vr, maxXNm: v.xNm + vr, maxYNm: v.yNm + vr },
+      };
+    }),
+  ];
+  const augScene: Scene = { ...scene, tracks: augmentedTracks, obstacles: augmentedObstacles };
+
+  // Pre-index anchor pads, vias, and existing same-net track endpoints per net
+  const anchorPadsByNet = new Map<string, Array<{ layer: number; bounds: BoundsNm }>>();
+  for (const part of scene.parts) {
+    for (const pin of part.pins) {
+      if (!pin.net) continue;
+      const k = pin.net.trim().toUpperCase();
+      const arr = anchorPadsByNet.get(k) ?? [];
+      arr.push({ layer: pin.layer, bounds: pin.bounds });
+      anchorPadsByNet.set(k, arr);
+    }
+  }
+  const anchorViasByNet = new Map<string, Array<{ center: PointNm; radiusNm: number }>>();
+  for (const obs of augmentedObstacles) {
+    if (obs.type !== 'Via' || !obs.net) continue;
+    const k = obs.net.trim().toUpperCase();
+    const arr = anchorViasByNet.get(k) ?? [];
+    arr.push({
+      center: {
+        xNm: Math.round((obs.bounds.minXNm + obs.bounds.maxXNm) / 2),
+        yNm: Math.round((obs.bounds.minYNm + obs.bounds.maxYNm) / 2),
+      },
+      radiusNm: Math.round(Math.max(obs.bounds.maxXNm - obs.bounds.minXNm, obs.bounds.maxYNm - obs.bounds.minYNm) / 2),
+    });
+    anchorViasByNet.set(k, arr);
+  }
+  const existingTracksByNetLayer = new Map<string, SceneTrack[]>();
+  for (const tr of scene.tracks ?? []) {
+    const k = `${(tr.net ?? '').trim().toUpperCase()}\0${tr.layer}`;
+    const arr = existingTracksByNetLayer.get(k) ?? [];
+    arr.push(tr);
+    existingTracksByNetLayer.set(k, arr);
+  }
+
+  const isEndpointAnchored = (netUpper: string, layer: number, pt: PointNm): boolean => {
+    for (const pad of anchorPadsByNet.get(netUpper) ?? []) {
+      if (layerOverlaps(pad.layer, layer) && pointInBox(pt, pad.bounds, 120_000)) return true;
+    }
+    for (const v of anchorViasByNet.get(netUpper) ?? []) {
+      if (Math.hypot(pt.xNm - v.center.xNm, pt.yNm - v.center.yNm) <= v.radiusNm + 120_000) return true;
+    }
+    for (const et of existingTracksByNetLayer.get(`${netUpper}\0${layer}`) ?? []) {
+      const d = Math.sqrt(pointToSegmentDistSq(pt.xNm, pt.yNm, et.a.xNm, et.a.yNm, et.b.xNm, et.b.yNm));
+      if (d <= Math.ceil(et.widthNm / 2) + 80_000) return true;
+    }
+    return false;
+  };
+
+  // Group newly routed tracks by (net, layer)
+  const byNetLayer = new Map<string, Array<{ net: string; layer: number; widthNm: number; a: PointNm; b: PointNm }>>();
+  for (const tr of routedTracks) {
+    if (samePt(tr.a, tr.b)) continue;
+    const k = `${tr.net}\0${tr.layer}`;
+    const arr = byNetLayer.get(k) ?? [];
+    arr.push(tr);
+    byNetLayer.set(k, arr);
+  }
+
+  const addTracks: PcbTrackAddOp[] = [];
+  let smoothedChains = 0;
+  let smoothedCorners = 0;
+  let smoothedCurves = 0;
+  let collapsedJogs = 0;
+
+  for (const [, group] of byNetLayer) {
+    const net = group[0].net;
+    const layer = group[0].layer;
+    const netUpper = net.trim().toUpperCase();
+    const rule = resolveNetRoutingRule(net, { constraints });
+    const clearanceNm = mmToNm(Math.max(defaultClearanceMm, rule.clearanceMm));
+    const foreignCtx = buildForeignContext(augScene, net);
+
+    const adj = new Map<string, Set<number>>();
+    const ptOfKey = new Map<string, PointNm>();
+    for (let idx = 0; idx < group.length; idx++) {
+      const tr = group[idx];
+      const ka = ptKey(tr.a);
+      const kb = ptKey(tr.b);
+      if (!ptOfKey.has(ka)) ptOfKey.set(ka, tr.a);
+      if (!ptOfKey.has(kb)) ptOfKey.set(kb, tr.b);
+      if (!adj.has(ka)) adj.set(ka, new Set());
+      if (!adj.has(kb)) adj.set(kb, new Set());
+      adj.get(ka)!.add(idx);
+      adj.get(kb)!.add(idx);
+    }
+
+    const isPinned = (k: string): boolean => {
+      const edges = adj.get(k);
+      if (!edges || edges.size !== 2) return true;
+      const pt = ptOfKey.get(k)!;
+      if (isEndpointAnchored(netUpper, layer, pt)) return true;
+      const [e1, e2] = [...edges];
+      if (Math.abs(group[e1].widthNm - group[e2].widthNm) > 5_000) return true;
+      return false;
+    };
+
+    const visited = new Array<boolean>(group.length).fill(false);
+    const emitChain = (pts: PointNm[], widthNm: number) => {
+      if (pts.length < 2) return;
+      addTracks.push({
+        net,
+        layer,
+        widthMm: r4(widthNm / 1e6),
+        pointsMm: pts.map((p) => [r4(p.xNm / 1e6), r4(p.yNm / 1e6)]),
+        ...(lockTracks ? { lock: true } : {}),
+      });
+    };
+
+    const walk = (startKey: string, firstEdge: number) => {
+      const pts: PointNm[] = [ptOfKey.get(startKey)!];
+      let curKey = startKey;
+      let curEdge: number | undefined = firstEdge;
+      const widthNm = group[firstEdge].widthNm;
+      let edgeCount = 0;
+      while (curEdge !== undefined && !visited[curEdge]) {
+        visited[curEdge] = true;
+        edgeCount++;
+        const tr = group[curEdge];
+        const nextPt = ptKey(tr.a) === curKey ? tr.b : tr.a;
+        pts.push(nextPt);
+        curKey = ptKey(nextPt);
+        if (isPinned(curKey)) break;
+        const nextEdges = [...(adj.get(curKey) ?? [])].filter((ei) => !visited[ei]);
+        curEdge = nextEdges[0];
+      }
+      if (edgeCount >= 2) {
+        const res = smoothChainPoints(pts, {
+          cornerStyle,
+          chamferNm,
+          bezierRadiusNm,
+          bezierSegments,
+          maxJogNm,
+          layer,
+          widthNm,
+          clearanceNm,
+          foreignCtx,
+        });
+        if (res.changed) {
+          smoothedChains++;
+          smoothedCorners += res.chamferedCorners;
+          smoothedCurves += res.smoothedCurves;
+          collapsedJogs += res.collapsedJogs;
+        }
+        emitChain(res.pts, widthNm);
+      } else {
+        emitChain(pts, widthNm);
+      }
+    };
+
+    // Walk all chains starting from pinned endpoints first, then any unvisited closed loops
+    for (const [k, edges] of adj) {
+      if (!isPinned(k)) continue;
+      for (const ei of edges) {
+        if (!visited[ei]) walk(k, ei);
+      }
+    }
+    for (let ei = 0; ei < group.length; ei++) {
+      if (!visited[ei]) {
+        walk(ptKey(group[ei].a), ei);
+      }
+    }
+  }
+
+  return { addTracks, smoothedChains, smoothedCorners, smoothedCurves, collapsedJogs };
+}
+
 export function buildGlossTracksPatchFromScene(
   scene: Scene,
   params: Record<string, unknown>,
@@ -484,8 +969,13 @@ export function buildGlossTracksPatchFromScene(
     ? new Set((params.layers as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1))
     : null;
   const regionNm = parseRegionNm(params.region_mm);
-  const chamferMm = Math.max(0.15, Math.min(1.0, Number(params.chamfer_mm ?? 0.4) || 0.4));
+  const parsedStyle = parseTrackCornerStyle(params.corner_style ?? params.style, 'chamfer45');
+  const cornerStyle: TrackCornerStyle = parsedStyle === 'bezier' ? 'bezier' : 'chamfer45';
+  const chamferMm = Math.max(0.15, Math.min(1.2, Number(params.chamfer_mm ?? 0.45) || 0.45));
   const chamferNm = mmToNm(chamferMm);
+  const bezierRadiusMm = Math.max(0.18, Math.min(1.8, Number(params.bezier_radius_mm ?? 0.6) || 0.6));
+  const bezierRadiusNm = mmToNm(bezierRadiusMm);
+  const bezierSegments = Math.max(3, Math.min(12, Math.round(Number(params.bezier_segments ?? 6) || 6)));
   const maxJogMm = Math.max(0.05, Math.min(0.6, Number(params.max_jog_mm ?? 0.28) || 0.28));
   const maxJogNm = mmToNm(maxJogMm);
   const defaultClearanceMm = Math.max(0.09, Math.min(0.5, Number(params.clearance_mm ?? 0.15) || 0.15));
@@ -544,6 +1034,7 @@ export function buildGlossTracksPatchFromScene(
   const affectedNetSet = new Set<string>();
   let glossedChains = 0;
   let chamferedCorners = 0;
+  let smoothedCurves = 0;
   let collapsedJogs = 0;
   let removedStubs = 0;
   let removedDuplicates = 0;
@@ -670,94 +1161,26 @@ export function buildGlossTracksPatchFromScene(
       }
     }
 
-    // 4. Gloss each chain with strict foreign collision verification
+    // 4. Gloss each chain with strict foreign collision verification (auto-45° or quadratic Bezier)
     for (const chain of chains) {
       if (regionNm && !chain.pts.some((p) => pointInBox(p, regionNm))) continue;
-      let pts = chain.pts.slice();
-      let changed = false;
       const widthNm = chain.widthNm;
+      const smoothed = smoothChainPoints(chain.pts, {
+        cornerStyle,
+        chamferNm,
+        bezierRadiusNm,
+        bezierSegments,
+        maxJogNm,
+        layer,
+        widthNm,
+        clearanceNm,
+        foreignCtx,
+      });
 
-      const simplifyCollinearLocal = (arr: PointNm[]): PointNm[] => {
-        if (arr.length <= 2) return arr;
-        const out: PointNm[] = [arr[0]];
-        for (let i = 1; i < arr.length - 1; i++) {
-          if (samePt(out[out.length - 1], arr[i])) continue;
-          if (isCollinear3(out[out.length - 1], arr[i], arr[i + 1])) {
-            changed = true;
-            continue;
-          }
-          out.push(arr[i]);
-        }
-        if (!samePt(out[out.length - 1], arr[arr.length - 1])) out.push(arr[arr.length - 1]);
-        return out;
-      };
-
-      pts = simplifyCollinearLocal(pts);
-
-      // Pass A: Collapse `45° -> micro-stub -> 90°` and small Z-jogs
-      let i = 0;
-      while (i + 3 < pts.length) {
-        const cand = tryCollapse45MicroStub90(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], maxJogNm);
-        if (cand) {
-          let ok = true;
-          for (let s = 0; s + 1 < cand.length; s++) {
-            if (!isSegmentClear(foreignCtx, cand[s], cand[s + 1], layer, widthNm, clearanceNm)) {
-              ok = false;
-              break;
-            }
-          }
-          if (ok) {
-            const nextPts = [...pts.slice(0, i), ...cand, ...pts.slice(i + 4)];
-            if (!hasAcuteAngle(nextPts)) {
-              pts = simplifyCollinearLocal(nextPts);
-              changed = true;
-              collapsedJogs++;
-              continue;
-            }
-          }
-        }
-        i++;
-      }
-
-      // Pass B: Convert interior 90° sharp orthogonal corners into crisp 45° chamfers
-      let j = 0;
-      while (j + 2 < pts.length) {
-        const a = pts[j];
-        const corner = pts[j + 1];
-        const b = pts[j + 2];
-        if (isRightAngleOrtho(a, corner, b)) {
-          const len1 = Math.hypot(corner.xNm - a.xNm, corner.yNm - a.yNm);
-          const len2 = Math.hypot(b.xNm - corner.xNm, b.yNm - corner.yNm);
-          const maxCut = Math.min(chamferNm, len1 * 0.45, len2 * 0.45);
-          const trialCuts = [maxCut, maxCut * 0.65, 180_000].filter((c) => c >= 120_000 && c <= maxCut + 1);
-          let mitered = false;
-          for (const cut of trialCuts) {
-            const pCut: PointNm = {
-              xNm: Math.round(corner.xNm + ((a.xNm - corner.xNm) / len1) * cut),
-              yNm: Math.round(corner.yNm + ((a.yNm - corner.yNm) / len1) * cut),
-            };
-            const qCut: PointNm = {
-              xNm: Math.round(corner.xNm + ((b.xNm - corner.xNm) / len2) * cut),
-              yNm: Math.round(corner.yNm + ((b.yNm - corner.yNm) / len2) * cut),
-            };
-            if (isSegmentClear(foreignCtx, pCut, qCut, layer, widthNm, clearanceNm)) {
-              const nextPts = [...pts.slice(0, j + 1), pCut, qCut, ...pts.slice(j + 2)];
-              if (!hasAcuteAngle(nextPts)) {
-                pts = simplifyCollinearLocal(nextPts);
-                changed = true;
-                chamferedCorners++;
-                mitered = true;
-                j += 2;
-                break;
-              }
-            }
-          }
-          if (mitered) continue;
-        }
-        j++;
-      }
-
-      if (changed && pts.length >= 2) {
+      if (smoothed.changed && smoothed.pts.length >= 2) {
+        chamferedCorners += smoothed.chamferedCorners;
+        smoothedCurves += smoothed.smoothedCurves;
+        collapsedJogs += smoothed.collapsedJogs;
         for (const ei of chain.edgeIndices) {
           deleteTrackIds.push(active[ei].id);
         }
@@ -765,7 +1188,7 @@ export function buildGlossTracksPatchFromScene(
           net,
           layer,
           widthMm: nmToMm(widthNm),
-          pointsMm: pts.map((p) => [nmToMm(p.xNm), nmToMm(p.yNm)]),
+          pointsMm: smoothed.pts.map((p) => [nmToMm(p.xNm), nmToMm(p.yNm)]),
         });
         glossedChains++;
         affectedNetSet.add(net);
@@ -775,13 +1198,15 @@ export function buildGlossTracksPatchFromScene(
 
   return {
     patch: {
-      label: `gloss-${glossedChains}-chains-${chamferedCorners}m-${collapsedJogs}j`,
+      label: `gloss-${cornerStyle}-${glossedChains}-chains-${chamferedCorners}c-${collapsedJogs}j`,
       source: 'library_tool',
       ...(deleteTrackIds.length ? { deleteTrackIds } : {}),
       ...(addTracks.length ? { addTracks } : {}),
     },
+    cornerStyle,
     glossedChains,
     chamferedCorners,
+    smoothedCurves,
     collapsedJogs,
     removedStubs,
     removedDuplicates,
@@ -883,29 +1308,64 @@ export function buildNudgeViaOffPadPatchFromScene(
   const clearanceMm = Math.max(0.09, Math.min(0.5, Number(params.clearance_mm ?? 0.15) || 0.15));
   const clearanceNm = mmToNm(clearanceMm);
 
-  // Collect ALL physical pads (both same-net and foreign — Via-in-Pad ban applies to ALL SMD/PTH pads!)
+  // Collect ALL physical pads + mechanical drill/slot keepouts (both same-net and foreign!
+  // Both Via-in-Pad AND via-crowding-drill/slot-wall risks apply even when same net like GND beside J1.14!)
   const allPads: Array<{ label: string; bounds: BoundsNm }> = [];
   for (const part of scene.parts) {
     for (const pin of part.pins) {
       allPads.push({ label: `${part.ref}.${pin.number}`, bounds: pin.bounds });
     }
   }
+  const drillKeepouts = collectAllDrillKeepouts(scene);
 
-  const measureWorstPadGap = (center: PointNm, viaRadiusNm: number): { gapNm: number; padLabel: string } => {
-    let worstGap = Infinity;
-    let worstLabel = '';
+  const measureWorstPadOrDrillViolation = (
+    center: PointNm,
+    viaRadiusNm: number,
+    viaHoleRadiusNm: number,
+  ): {
+    violated: boolean;
+    gapNm: number;
+    padLabel: string;
+  } => {
+    let worstPadGap = Infinity;
+    let worstPadLabel = '';
     for (const pad of allPads) {
       const distToBox = pointToBoxDistNm(center, pad.bounds);
       const gap = distToBox - viaRadiusNm;
-      if (gap < worstGap) {
-        worstGap = gap;
-        worstLabel = pad.label;
+      if (gap < worstPadGap) {
+        worstPadGap = gap;
+        worstPadLabel = pad.label;
       }
     }
-    return { gapNm: worstGap, padLabel: worstLabel };
+    let worstDeficit = minPadClearanceNm - worstPadGap;
+    let worstLabel = worstPadLabel;
+    let reportedGap = worstPadGap;
+
+    for (const dk of drillKeepouts) {
+      const reqCopperGap = dk.isSlotOrLarge ? MIN_VIA_TO_SLOT_COPPER_NM : MIN_VIA_TO_PTH_COPPER_NM;
+      const reqWallGap = dk.isSlotOrLarge ? MIN_VIA_TO_SLOT_DRILL_WALL_NM : MIN_VIA_TO_ROUND_DRILL_WALL_NM;
+      const copperGap = pointToBoxDistNm(center, dk.copperBounds) - viaRadiusNm;
+      const wallGap = pointToBoxDistNm(center, dk.holeBounds) - viaHoleRadiusNm;
+      const deficit = Math.max(reqCopperGap - copperGap, reqWallGap - wallGap);
+      if (deficit > worstDeficit) {
+        worstDeficit = deficit;
+        worstLabel = `${dk.label}${dk.isSlotOrLarge ? '(槽孔/大钻孔)' : '(钻孔)'}`;
+        reportedGap = Math.min(copperGap, wallGap);
+      }
+    }
+
+    return {
+      violated: worstDeficit > 1_000,
+      gapNm: reportedGap,
+      padLabel: worstLabel,
+    };
   };
 
   const allVias = (scene.obstacles ?? []).filter((o) => o.type === 'Via' && Boolean(o.id));
+  const viaHoleById = new Map<string, number>();
+  for (const sv of scene.vias ?? []) {
+    if (sv.id && sv.holeNm > 0) viaHoleById.set(sv.id, sv.holeNm);
+  }
   const candidates = allVias.filter((v) => {
     if (viaIdSet.size > 0 && !viaIdSet.has(v.id)) return false;
     if (netPatterns.length > 0 && !matchesNetPatternList(v.net, netPatterns)) return false;
@@ -930,13 +1390,18 @@ export function buildNudgeViaOffPadPatchFromScene(
     };
     const diamNm = Math.max(250_000, Math.round(Math.max(v.bounds.maxXNm - v.bounds.minXNm, v.bounds.maxYNm - v.bounds.minYNm)));
     const radiusNm = Math.round(diamNm / 2);
-    const worst = measureWorstPadGap(center, radiusNm);
-    if (worst.gapNm >= minPadClearanceNm - 1_000) continue;
 
     // Resolve via hole/diameter honoring constraints & existing outer copper diameter
     const rule = resolveNetRoutingRule(v.net, { constraints });
     const diamMm = r4(diamNm / 1e6);
-    const holeMm = r4(Math.min(rule.viaHoleMm, Math.max(0.15, diamMm - 0.12)));
+    const knownHoleNm = viaHoleById.get(v.id);
+    const holeMm = knownHoleNm
+      ? r4(knownHoleNm / 1e6)
+      : r4(Math.min(rule.viaHoleMm, Math.max(0.15, diamMm - 0.12)));
+    const holeRadiusNm = Math.round(mmToNm(holeMm) / 2);
+
+    const worst = measureWorstPadOrDrillViolation(center, radiusNm, holeRadiusNm);
+    if (!worst.violated) continue;
 
     // Find all incident same-net tracks touching this via
     const netUpper = (v.net ?? '').trim().toUpperCase();
@@ -971,8 +1436,8 @@ export function buildNudgeViaOffPadPatchFromScene(
         };
         if (!pointInsideUsableBoard(scene, candPt, Math.max(EDGE, radiusNm + 200_000))) continue;
 
-        const padCheck = measureWorstPadGap(candPt, radiusNm);
-        if (padCheck.gapNm < minPadClearanceNm) continue;
+        const padCheck = measureWorstPadOrDrillViolation(candPt, radiusNm, holeRadiusNm);
+        if (padCheck.violated) continue;
 
         // Check clearance against all other vias/obstacles & foreign tracks on EVERY layer
         let clearAll = true;
@@ -1094,5 +1559,947 @@ export function buildNudgeViaOffPadPatchFromScene(
     },
     nudgedVias,
     skippedVias,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Shared Via Placement Safety Checker (`via.add` & `via.stitch_gnd`)
+// ---------------------------------------------------------------------------
+
+interface PadEntry {
+  ref: string;
+  pin: string;
+  id: string;
+  net: string;
+  layer: number;
+  isPth: boolean;
+  center: PointNm;
+  bounds: BoundsNm;
+}
+
+interface PlacedViaRecord {
+  center: PointNm;
+  radiusNm: number;
+  net: string;
+}
+
+function collectAllScenePads(scene: Scene): PadEntry[] {
+  const out: PadEntry[] = [];
+  for (const part of scene.parts) {
+    for (const pin of part.pins) {
+      const isPth =
+        pin.layer === 12 ||
+        pin.layer === 3 ||
+        (typeof pin.holeWidthNm === 'number' && pin.holeWidthNm > 0) ||
+        (typeof pin.holeHeightNm === 'number' && pin.holeHeightNm > 0);
+      out.push({
+        ref: part.ref,
+        pin: pin.number,
+        id: pin.id,
+        net: (pin.net ?? '').trim(),
+        layer: pin.layer,
+        isPth,
+        center: { xNm: pin.xNm, yNm: pin.yNm },
+        bounds: pin.bounds,
+      });
+    }
+  }
+  return out;
+}
+
+function collectAllSceneVias(scene: Scene): Array<{ id: string; net: string; center: PointNm; radiusNm: number; bounds: BoundsNm }> {
+  const byId = new Map<string, { id: string; net: string; center: PointNm; radiusNm: number; bounds: BoundsNm }>();
+  for (const v of scene.vias ?? []) {
+    const r = Math.max(125_000, Math.round(v.diameterNm / 2));
+    byId.set(v.id, {
+      id: v.id,
+      net: (v.net ?? '').trim(),
+      center: { xNm: v.xNm, yNm: v.yNm },
+      radiusNm: r,
+      bounds: expand({ minXNm: v.xNm, minYNm: v.yNm, maxXNm: v.xNm, maxYNm: v.yNm }, r),
+    });
+  }
+  for (const o of scene.obstacles ?? []) {
+    if (o.type !== 'Via' || !o.id || byId.has(o.id)) continue;
+    const cx = Math.round((o.bounds.minXNm + o.bounds.maxXNm) / 2);
+    const cy = Math.round((o.bounds.minYNm + o.bounds.maxYNm) / 2);
+    const r = Math.max(125_000, Math.round(Math.max(o.bounds.maxXNm - o.bounds.minXNm, o.bounds.maxYNm - o.bounds.minYNm) / 2));
+    byId.set(o.id, {
+      id: o.id,
+      net: (o.net ?? '').trim(),
+      center: { xNm: cx, yNm: cy },
+      radiusNm: r,
+      bounds: o.bounds,
+    });
+  }
+  return [...byId.values()];
+}
+
+// Mechanical drill-to-drill clearances enforced for ALL vias (even when SAME NET, e.g. GND via near J1.14 slot!)
+const MIN_VIA_TO_ROUND_DRILL_WALL_NM = 450_000; // 0.45 mm drill-wall to round PTH/NPTH drill wall
+const MIN_VIA_TO_SLOT_DRILL_WALL_NM = 550_000;  // 0.55 mm drill-wall to slotted / >=1.2mm mounting drill wall
+const MIN_VIA_TO_PTH_COPPER_NM = 300_000;       // 0.30 mm via outer copper ring to round PTH pad edge
+const MIN_VIA_TO_SLOT_COPPER_NM = 350_000;      // 0.35 mm via outer copper ring to slot/large PTH pad edge
+
+export interface DrillKeepoutEntry {
+  label: string;
+  net: string;
+  holeBounds: BoundsNm;
+  copperBounds: BoundsNm;
+  isSlotOrLarge: boolean;
+}
+
+/**
+ * Collect ALL physical drill holes / slots / mounting holes on the board so via placement and
+ * via-nudging strictly respect mechanical hole-wall-to-hole-wall clearance even on same-net copper!
+ */
+export function collectAllDrillKeepouts(scene: Scene): DrillKeepoutEntry[] {
+  const out: DrillKeepoutEntry[] = [];
+  for (const part of scene.parts) {
+    for (const pin of part.pins) {
+      const rawHoleW = typeof pin.holeWidthNm === 'number' && pin.holeWidthNm > 0 ? pin.holeWidthNm : 0;
+      const rawHoleH = typeof pin.holeHeightNm === 'number' && pin.holeHeightNm > 0 ? pin.holeHeightNm : rawHoleW;
+      const isPth = pin.layer === 12 || pin.layer === 3 || rawHoleW > 0 || rawHoleH > 0;
+      if (!isPth) continue;
+
+      const padW = Math.max(0, pin.bounds.maxXNm - pin.bounds.minXNm);
+      const padH = Math.max(0, pin.bounds.maxYNm - pin.bounds.minYNm);
+      let holeW = rawHoleW;
+      let holeH = rawHoleH;
+      if (holeW <= 0 && holeH <= 0) {
+        // Fallback when raw drill dims are absent on a layer-12 PTH pad: inset pad bbox by typical 0.20mm ring
+        holeW = Math.max(300_000, padW - 400_000);
+        holeH = Math.max(300_000, padH - 400_000);
+      } else if (Math.abs(holeW - holeH) > 20_000 && padW > 0 && padH > 0) {
+        // Align slot major/minor axis with the rotated physical pad bounding box!
+        const holeWider = holeW > holeH;
+        const padWider = padW > padH;
+        if (holeWider !== padWider) {
+          const tmp = holeW;
+          holeW = holeH;
+          holeH = tmp;
+        }
+      }
+
+      const halfW = Math.round(holeW / 2);
+      const halfH = Math.round(holeH / 2);
+      const holeBounds: BoundsNm = {
+        minXNm: pin.xNm - halfW,
+        maxXNm: pin.xNm + halfW,
+        minYNm: pin.yNm - halfH,
+        maxYNm: pin.yNm + halfH,
+      };
+      const isSlotOrLarge =
+        Math.abs(holeW - holeH) > 20_000 ||
+        Math.max(holeW, holeH) >= 1_200_000 ||
+        Math.max(padW, padH) >= 2_000_000;
+      out.push({
+        label: `${part.ref}.${pin.number}`,
+        net: (pin.net ?? '').trim(),
+        holeBounds,
+        copperBounds: pin.bounds,
+        isSlotOrLarge,
+      });
+    }
+
+    for (const h of part.holes ?? []) {
+      const w = Math.max(0, h.bounds.maxXNm - h.bounds.minXNm);
+      const hh = Math.max(0, h.bounds.maxYNm - h.bounds.minYNm);
+      if (w < 50_000 && hh < 50_000) continue;
+      if (h.kind === 'copper') continue; // Copper-only keepouts (non-drilled) handled separately
+      const isSlotOrLarge =
+        h.kind === 'slot' ||
+        Math.abs(w - hh) > 20_000 ||
+        Math.max(w, hh) >= 1_200_000;
+      out.push({
+        label: `${part.ref}(${h.kind})`,
+        net: (h.net ?? '').trim(),
+        holeBounds: h.bounds,
+        copperBounds: h.bounds,
+        isSlotOrLarge,
+      });
+    }
+  }
+  return out;
+}
+
+function collectAllPartHoles(scene: Scene): Array<{ net: string; kind: string; bounds: BoundsNm }> {
+  const out: Array<{ net: string; kind: string; bounds: BoundsNm }> = [];
+  for (const part of scene.parts) {
+    for (const h of part.holes ?? []) {
+      out.push({ net: (h.net ?? '').trim(), kind: h.kind, bounds: h.bounds });
+    }
+  }
+  return out;
+}
+
+function evaluateViaCandidate(args: {
+  scene: Scene;
+  candPt: PointNm;
+  net: string;
+  radiusNm: number;
+  holeRadiusNm: number;
+  minPadClearanceNm: number;
+  clearanceNm: number;
+  allowViaInPad: boolean;
+  foreignCtx: ForeignGeometryContext;
+  allPads: ReadonlyArray<PadEntry>;
+  allPartHoles: ReadonlyArray<{ net: string; kind: string; bounds: BoundsNm }>;
+  drillKeepouts: ReadonlyArray<DrillKeepoutEntry>;
+  existingVias: ReadonlyArray<{ id: string; net: string; center: PointNm; radiusNm: number; bounds: BoundsNm }>;
+  newlyPlacedVias: ReadonlyArray<PlacedViaRecord>;
+  preferOpenLayer?: number;
+}): { ok: boolean; minPadGapNm: number; oppositeHeadroomNm: number; reason?: string } {
+  const {
+    scene,
+    candPt,
+    net,
+    radiusNm,
+    holeRadiusNm,
+    minPadClearanceNm,
+    clearanceNm,
+    allowViaInPad,
+    foreignCtx,
+    allPads,
+    allPartHoles,
+    drillKeepouts,
+    existingVias,
+    newlyPlacedVias,
+    preferOpenLayer,
+  } = args;
+  const netUpper = net.trim().toUpperCase();
+
+  if (!pointInsideUsableBoard(scene, candPt, Math.max(EDGE, radiusNm + 200_000))) {
+    return { ok: false, minPadGapNm: -Infinity, oppositeHeadroomNm: 0, reason: '超出板框安全边距' };
+  }
+  for (const hole of scene.boardHoles ?? []) {
+    if (hole.length < 3) continue;
+    if (pointInOrOnPolygonNm(candPt, hole)) {
+      return { ok: false, minPadGapNm: -Infinity, oppositeHeadroomNm: 0, reason: '落入板内挖槽/开孔' };
+    }
+    for (let i = 0; i < hole.length; i++) {
+      const a = hole[i];
+      const b = hole[(i + 1) % hole.length];
+      if (Math.sqrt(pointToSegmentDistSq(candPt.xNm, candPt.yNm, a.xNm, a.yNm, b.xNm, b.yNm)) < holeRadiusNm + MIN_VIA_TO_SLOT_DRILL_WALL_NM) {
+        return { ok: false, minPadGapNm: -Infinity, oppositeHeadroomNm: 0, reason: '距板内挖槽/开孔过近（须留足孔壁净距 ≥ 0.55 mm）' };
+      }
+    }
+  }
+
+  // Hard mechanical drill-to-drill guard (PTH / plated slots like USB-C J1.14 / NPTH / mounting holes).
+  // ALWAYS enforced even when SAME NET and even when `allowViaInPad=true` (prevents drill breakout/cracking)!
+  let minPadGapNm = Infinity;
+  for (const dk of drillKeepouts) {
+    const reqCopperGap = dk.isSlotOrLarge ? MIN_VIA_TO_SLOT_COPPER_NM : MIN_VIA_TO_PTH_COPPER_NM;
+    const reqWallGap = dk.isSlotOrLarge ? MIN_VIA_TO_SLOT_DRILL_WALL_NM : MIN_VIA_TO_ROUND_DRILL_WALL_NM;
+    const copperGap = pointToBoxDistNm(candPt, dk.copperBounds) - radiusNm;
+    const wallGap = pointToBoxDistNm(candPt, dk.holeBounds) - holeRadiusNm;
+    if (copperGap < minPadGapNm) minPadGapNm = copperGap;
+    if (wallGap < reqWallGap || copperGap < reqCopperGap) {
+      return {
+        ok: false,
+        minPadGapNm: Math.min(copperGap, wallGap),
+        oppositeHeadroomNm: 0,
+        reason: `距钻孔/槽孔 ${dk.label} 过近（孔壁净距 ${r4(wallGap / 1e6)} mm < ${r4(reqWallGap / 1e6)} mm 或铜环距 ${r4(copperGap / 1e6)} mm < ${r4(reqCopperGap / 1e6)} mm，同网亦须避让防破孔）`,
+      };
+    }
+  }
+
+  // Pad clearance (Via-in-Pad guard across all SMD/PTH pads unless explicitly allowed on same-net SMD pads)
+  for (const pad of allPads) {
+    const sameNet = pad.net.toUpperCase() === netUpper;
+    if (allowViaInPad && sameNet && !pad.isPth) continue;
+    const gap = pointToBoxDistNm(candPt, pad.bounds) - radiusNm;
+    if (gap < minPadGapNm) minPadGapNm = gap;
+    if (gap < minPadClearanceNm) {
+      return { ok: false, minPadGapNm: gap, oppositeHeadroomNm: 0, reason: `距焊盘 ${pad.ref}.${pad.pin} 净距不足` };
+    }
+  }
+
+  // Footprint copper keepouts / mechanical holes fallback
+  for (const hole of allPartHoles) {
+    if (hole.kind === 'copper' && hole.net.toUpperCase() === netUpper) continue;
+    const gap = pointToBoxDistNm(candPt, hole.bounds) - radiusNm;
+    if (gap < clearanceNm) {
+      return { ok: false, minPadGapNm, oppositeHeadroomNm: 0, reason: '距封装定位孔/安装孔/禁布区过近' };
+    }
+  }
+
+  // Foreign obstacles (including BoardVoid, regions, foreign vias)
+  const viaBox = expand({ minXNm: candPt.xNm, minYNm: candPt.yNm, maxXNm: candPt.xNm, maxYNm: candPt.yNm }, radiusNm + clearanceNm);
+  for (const obs of foreignCtx.foreignObstacles) {
+    if (boxOverlaps(viaBox, obs.bounds)) {
+      return { ok: false, minPadGapNm, oppositeHeadroomNm: 0, reason: `与异网图元/障碍 (${obs.type}) 碰撞` };
+    }
+  }
+
+  // All existing vias (including same-net vias so we never stack overlapping drills)
+  for (const ev of existingVias) {
+    const minDist = radiusNm + ev.radiusNm + clearanceNm;
+    if (Math.hypot(candPt.xNm - ev.center.xNm, candPt.yNm - ev.center.yNm) < minDist) {
+      return { ok: false, minPadGapNm, oppositeHeadroomNm: 0, reason: '与既有过孔间距不足' };
+    }
+  }
+
+  // Newly placed vias in this batch
+  for (const nv of newlyPlacedVias) {
+    const minDist = radiusNm + nv.radiusNm + clearanceNm;
+    if (Math.hypot(candPt.xNm - nv.center.xNm, candPt.yNm - nv.center.yNm) < minDist) {
+      return { ok: false, minPadGapNm, oppositeHeadroomNm: 0, reason: '与同批新增过孔间距不足' };
+    }
+  }
+
+  // Foreign tracks on ALL copper layers
+  let oppositeHeadroomNm = 3_000_000;
+  for (const tr of foreignCtx.foreignTracks) {
+    const dist = Math.sqrt(pointToSegmentDistSq(candPt.xNm, candPt.yNm, tr.a.xNm, tr.a.yNm, tr.b.xNm, tr.b.yNm));
+    const req = radiusNm + Math.ceil(tr.widthNm / 2) + clearanceNm;
+    if (dist < req) {
+      return { ok: false, minPadGapNm, oppositeHeadroomNm: 0, reason: `与异网走线 (${tr.net || 'L' + tr.layer}) 间距不足` };
+    }
+    if (preferOpenLayer !== undefined && tr.layer === preferOpenLayer) {
+      const gap = dist - radiusNm - Math.ceil(tr.widthNm / 2);
+      if (gap < oppositeHeadroomNm) oppositeHeadroomNm = gap;
+    }
+  }
+
+  return { ok: true, minPadGapNm, oppositeHeadroomNm };
+}
+
+function resolvePinByRef(
+  allPads: ReadonlyArray<PadEntry>,
+  refRaw: string,
+  pinRaw?: string,
+  netHint?: string,
+): PadEntry | undefined {
+  const refUp = refRaw.trim().toUpperCase();
+  if (!refUp) return undefined;
+  const partPads = allPads.filter((p) => p.ref.trim().toUpperCase() === refUp);
+  if (partPads.length === 0) return undefined;
+  if (pinRaw !== undefined && String(pinRaw).trim()) {
+    const pinStr = String(pinRaw).trim().toUpperCase();
+    const exact = partPads.find((p) => p.pin.trim().toUpperCase() === pinStr);
+    if (exact) return exact;
+  }
+  if (netHint && netHint.trim()) {
+    const netUp = netHint.trim().toUpperCase();
+    const byNet = partPads.find((p) => p.net.toUpperCase() === netUp);
+    if (byNet) return byNet;
+  }
+  return partPads.length === 1 ? partPads[0] : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// 5. `via.add` — Precision single/batch via placement with optional short pad bridge
+// ---------------------------------------------------------------------------
+
+export interface AddedViaReport {
+  net: string;
+  pos_mm: [number, number];
+  hole_mm: number;
+  diameter_mm: number;
+  shifted_mm: number;
+  pad_gap_mm: number;
+  bridged_from?: string;
+  bridge_layer?: number;
+  bridge_width_mm?: number;
+}
+
+export interface AddViasResult {
+  patch: PcbPatch;
+  placedVias: AddedViaReport[];
+  skippedVias: Array<{ net: string; target: string; reason: string }>;
+}
+
+export function buildAddViasPatchFromScene(
+  scene: Scene,
+  params: Record<string, unknown>,
+  constraints?: PcbConstraints | null,
+): AddViasResult {
+  const defaultNet = typeof params.net === 'string' && params.net.trim() ? params.net.trim() : '';
+  const minPadClearanceMm = Math.max(0.05, Math.min(0.6, Number(params.min_pad_clearance_mm ?? 0.15) || 0.15));
+  const minPadClearanceNm = mmToNm(minPadClearanceMm);
+  const clearanceMm = Math.max(0.09, Math.min(0.5, Number(params.clearance_mm ?? 0.15) || 0.15));
+  const clearanceNm = mmToNm(clearanceMm);
+  const allowViaInPad = params.allow_via_in_pad === true;
+  const rawAutoNudge = params.auto_nudge_mm !== undefined ? Number(params.auto_nudge_mm) : undefined;
+  const defaultAutoNudgeMm =
+    rawAutoNudge !== undefined && Number.isFinite(rawAutoNudge) ? Math.max(0, Math.min(3.5, rawAutoNudge)) : 0.8;
+
+  const rawItems: Array<Record<string, unknown>> = [];
+  if (Array.isArray(params.vias) && params.vias.length > 0) {
+    for (const item of params.vias) {
+      if (item && typeof item === 'object') rawItems.push(item as Record<string, unknown>);
+    }
+  } else if (
+    Number.isFinite(Number(params.x_mm ?? params.xMm)) ||
+    (typeof params.ref === 'string' && params.ref.trim())
+  ) {
+    rawItems.push(params);
+  }
+
+  if (rawItems.length === 0) {
+    throw new Error('via.add 缺少有效过孔目标：请传 vias: [{ net, x_mm, y_mm }] 或 { net, ref, pin }（也可直接顶层传 x_mm/y_mm 或 ref/pin）');
+  }
+
+  const allPads = collectAllScenePads(scene);
+  const existingVias = collectAllSceneVias(scene);
+  const allPartHoles = collectAllPartHoles(scene);
+  const drillKeepouts = collectAllDrillKeepouts(scene);
+  const foreignCtxCache = new Map<string, ForeignGeometryContext>();
+  const getForeignCtx = (net: string) => {
+    const key = net.trim().toUpperCase();
+    let ctx = foreignCtxCache.get(key);
+    if (!ctx) {
+      ctx = buildForeignContext(scene, net);
+      foreignCtxCache.set(key, ctx);
+    }
+    return ctx;
+  };
+
+  const addVias: PcbViaAddOp[] = [];
+  const addTracks: PcbTrackAddOp[] = [];
+  const newlyPlacedVias: PlacedViaRecord[] = [];
+  const placedVias: AddedViaReport[] = [];
+  const skippedVias: Array<{ net: string; target: string; reason: string }> = [];
+
+  const anglesDeg = [0, 90, 180, 270, 45, 135, 225, 315, 22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5];
+
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const item = rawItems[idx];
+    const refStr = typeof item.ref === 'string' ? item.ref.trim() : '';
+    const pinStr = item.pin !== undefined ? String(item.pin).trim() : undefined;
+    const hintNet = typeof item.net === 'string' && item.net.trim() ? item.net.trim() : defaultNet;
+    const pad = refStr ? resolvePinByRef(allPads, refStr, pinStr, hintNet) : undefined;
+    const net = hintNet || pad?.net || '';
+
+    const rawX = Number(item.x_mm ?? item.xMm);
+    const rawY = Number(item.y_mm ?? item.yMm);
+    const hasCoords = Number.isFinite(rawX) && Number.isFinite(rawY);
+    const targetDesc = refStr
+      ? `${refStr}${pinStr ? `.${pinStr}` : ''}${hasCoords ? `@(${r4(rawX)},${r4(rawY)})` : ''}`
+      : hasCoords
+        ? `(${r4(rawX)},${r4(rawY)})`
+        : `#${idx + 1}`;
+
+    if (refStr && !pad) {
+      skippedVias.push({ net: net || '(unknown)', target: targetDesc, reason: `未在实板找到目标焊盘 ${refStr}${pinStr ? `.${pinStr}` : ''}` });
+      continue;
+    }
+    if (!net) {
+      skippedVias.push({ net: '(empty)', target: targetDesc, reason: '缺少网络名 net（且无法从焊盘推断）' });
+      continue;
+    }
+    if (!hasCoords && !pad) {
+      skippedVias.push({ net, target: targetDesc, reason: '缺少坐标 (x_mm, y_mm) 或锚定焊盘 ref/pin' });
+      continue;
+    }
+
+    const rule = resolveNetRoutingRule(net, { constraints });
+    const reqHole = Number(item.hole_mm ?? item.holeMm ?? params.hole_mm ?? params.holeMm);
+    const reqDiam = Number(item.diameter_mm ?? item.diameterMm ?? params.diameter_mm ?? params.diameterMm);
+    const holeMm = Number.isFinite(reqHole) && reqHole > 0 ? r4(reqHole) : rule.viaHoleMm;
+    const diameterMm =
+      Number.isFinite(reqDiam) && reqDiam > 0
+        ? r4(reqDiam)
+        : r4(Math.max(rule.viaDiameterMm, holeMm + 0.15));
+    if (diameterMm < holeMm + 0.1 - 1e-6) {
+      throw new Error(
+        `via.add 规格非法 (${targetDesc})：外径 ${diameterMm} mm 必须至少比钻孔内径 ${holeMm} mm 大 0.10 mm（单边焊环 ≥ 0.05 mm）`,
+      );
+    }
+    const radiusNm = Math.round(mmToNm(diameterMm) / 2);
+    const holeRadiusNm = Math.round(mmToNm(holeMm) / 2);
+    const foreignCtx = getForeignCtx(net);
+
+    const bridgeFromPad =
+      typeof item.bridge_from_pad === 'boolean'
+        ? item.bridge_from_pad
+        : typeof params.bridge_from_pad === 'boolean'
+          ? params.bridge_from_pad
+          : Boolean(pad);
+    const reqBridgeLayer = Number(item.bridge_layer ?? params.bridge_layer);
+    const bridgeLayer =
+      reqBridgeLayer === 1 || reqBridgeLayer === 2 || (reqBridgeLayer >= 15 && reqBridgeLayer <= 44)
+        ? reqBridgeLayer
+        : pad && (pad.layer === 1 || pad.layer === 2)
+          ? pad.layer
+          : 1;
+    const reqBridgeW = Number(item.bridge_width_mm ?? params.bridge_width_mm);
+    const bridgeWidthMm =
+      Number.isFinite(reqBridgeW) && reqBridgeW >= 0.1
+        ? r4(Math.min(1.5, reqBridgeW))
+        : /^(?:[adp]?gnd|vss)$/i.test(net)
+          ? 0.25
+          : r4(Math.min(0.4, Math.max(0.15, rule.widthMm)));
+    const bridgeWidthNm = mmToNm(bridgeWidthMm);
+    const preferOpenLayer = bridgeLayer === 1 ? 2 : bridgeLayer === 2 ? 1 : undefined;
+
+    const anchorPt: PointNm = hasCoords
+      ? { xNm: mmToNm(rawX), yNm: mmToNm(rawY) }
+      : { xNm: pad!.center.xNm, yNm: pad!.center.yNm };
+
+    const tryCandidate = (candPt: PointNm) => {
+      const ev = evaluateViaCandidate({
+        scene,
+        candPt,
+        net,
+        radiusNm,
+        holeRadiusNm,
+        minPadClearanceNm,
+        clearanceNm,
+        allowViaInPad,
+        foreignCtx,
+        allPads,
+        allPartHoles,
+        drillKeepouts,
+        existingVias,
+        newlyPlacedVias,
+        preferOpenLayer,
+      });
+      if (!ev.ok) return { ok: false as const, reason: ev.reason ?? '碰撞' };
+
+      let bridgePts: PointNm[] | null = null;
+      if (bridgeFromPad && pad) {
+        if (!samePt(pad.center, candPt)) {
+          bridgePts = buildOctilinearReconnect(pad.center, candPt, foreignCtx, bridgeLayer, bridgeWidthNm, clearanceNm);
+          if (!bridgePts) {
+            return { ok: false as const, reason: `焊盘 ${pad.ref}.${pad.pin} 到过孔无无碰撞 0/45/90° 短桥路径` };
+          }
+        }
+      }
+      return { ok: true as const, ev, bridgePts };
+    };
+
+    let chosen: { pt: PointNm; padGapNm: number; shiftNm: number; bridgePts: PointNm[] | null } | null = null;
+    let firstRejectReason = '';
+
+    // 1. Try exact requested coordinates first when explicitly provided
+    if (hasCoords) {
+      const exactRes = tryCandidate(anchorPt);
+      if (exactRes.ok) {
+        chosen = { pt: anchorPt, padGapNm: exactRes.ev.minPadGapNm, shiftNm: 0, bridgePts: exactRes.bridgePts };
+      } else {
+        firstRejectReason = exactRes.reason;
+      }
+    }
+
+    // 2. Concentric search when nudging from explicit point or searching around anchor pad
+    const itemAutoNudge = item.auto_nudge_mm !== undefined ? Number(item.auto_nudge_mm) : undefined;
+    const searchMaxMm =
+      itemAutoNudge !== undefined && Number.isFinite(itemAutoNudge)
+        ? Math.max(0, Math.min(3.5, itemAutoNudge))
+        : hasCoords
+          ? defaultAutoNudgeMm
+          : Math.max(2.0, defaultAutoNudgeMm);
+    const searchMaxNm = mmToNm(searchMaxMm);
+
+    if (!chosen && searchMaxNm > 0) {
+      const startDistNm = hasCoords ? 150_000 : Math.max(400_000, radiusNm + minPadClearanceNm + 200_000);
+      let bestScore = Infinity;
+      for (let distNm = startDistNm; distNm <= searchMaxNm; distNm += 150_000) {
+        for (const deg of anglesDeg) {
+          const rad = (deg * Math.PI) / 180;
+          const candPt: PointNm = {
+            xNm: Math.round((anchorPt.xNm + Math.cos(rad) * distNm) / 25_400) * 25_400,
+            yNm: Math.round((anchorPt.yNm + Math.sin(rad) * distNm) / 25_400) * 25_400,
+          };
+          const res = tryCandidate(candPt);
+          if (!res.ok) continue;
+          const actualDist = Math.hypot(candPt.xNm - anchorPt.xNm, candPt.yNm - anchorPt.yNm);
+          const cardinalBonus = deg % 90 === 0 ? 0 : deg % 45 === 0 ? 40_000 : 90_000;
+          const bendPenalty = res.bridgePts ? Math.max(0, res.bridgePts.length - 2) * 120_000 : 0;
+          const openBonus = Math.min(res.ev.oppositeHeadroomNm, 1_500_000) * 0.15;
+          const score = actualDist + cardinalBonus + bendPenalty - openBonus;
+          if (score < bestScore) {
+            bestScore = score;
+            chosen = { pt: candPt, padGapNm: res.ev.minPadGapNm, shiftNm: actualDist, bridgePts: res.bridgePts };
+          }
+        }
+        if (chosen) break;
+      }
+    }
+
+    if (!chosen) {
+      skippedVias.push({
+        net,
+        target: targetDesc,
+        reason: firstRejectReason
+          ? `${firstRejectReason}，且在 ${searchMaxMm} mm 避让半径内未找到合规过孔位`
+          : `在 ${searchMaxMm} mm 半径内未找到同时满足焊盘/异网净距与短桥连通的合规过孔位`,
+      });
+      continue;
+    }
+
+    addVias.push({
+      net,
+      xMm: nmToMm(chosen.pt.xNm),
+      yMm: nmToMm(chosen.pt.yNm),
+      holeMm,
+      diameterMm,
+    });
+    newlyPlacedVias.push({ center: chosen.pt, radiusNm, net });
+    if (chosen.bridgePts && chosen.bridgePts.length >= 2) {
+      addTracks.push({
+        net,
+        layer: bridgeLayer,
+        widthMm: bridgeWidthMm,
+        pointsMm: chosen.bridgePts.map((p) => [nmToMm(p.xNm), nmToMm(p.yNm)]),
+      });
+    }
+    placedVias.push({
+      net,
+      pos_mm: [nmToMm(chosen.pt.xNm), nmToMm(chosen.pt.yNm)],
+      hole_mm: holeMm,
+      diameter_mm: diameterMm,
+      shifted_mm: r4(chosen.shiftNm / 1e6),
+      pad_gap_mm: Number.isFinite(chosen.padGapNm) ? r4(chosen.padGapNm / 1e6) : 99,
+      ...(pad && chosen.bridgePts ? { bridged_from: `${pad.ref}.${pad.pin}`, bridge_layer: bridgeLayer, bridge_width_mm: bridgeWidthMm } : {}),
+    });
+  }
+
+  const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
+  const rebuildCopper =
+    params.rebuild_copper === false ? false : params.rebuild_copper === true || (sceneHasPours && addVias.length > 0);
+
+  return {
+    patch: {
+      label: `add-${addVias.length}-vias`,
+      source: 'library_tool',
+      ...(addVias.length ? { addVias } : {}),
+      ...(addTracks.length ? { addTracks } : {}),
+      ...(rebuildCopper ? { rebuildCopper: true } : {}),
+    },
+    placedVias,
+    skippedVias,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. `via.stitch_gnd` — Post-pour GND island auto-stitching vias + short bridges + copper rebuild
+// ---------------------------------------------------------------------------
+
+export interface StitchRatlineHint {
+  net?: string;
+  startId?: string;
+  endId?: string;
+  start?: { x: number; y: number };
+  end?: { x: number; y: number };
+}
+
+export interface StitchedPadReport {
+  pad: string;
+  via_pos_mm: [number, number];
+  reused_via: boolean;
+  bridge_layer: number;
+  bridge_width_mm: number;
+  bridge_len_mm: number;
+}
+
+export interface StitchGndViasResult {
+  patch: PcbPatch;
+  net: string;
+  targetPadCount: number;
+  viasPlaced: number;
+  bridgesAdded: number;
+  stitchedPads: StitchedPadReport[];
+  skippedPads: Array<{ pad: string; reason: string }>;
+}
+
+const MIL_TO_NM = 25_400;
+
+export function buildStitchGndViasPatchFromScene(
+  scene: Scene,
+  params: Record<string, unknown>,
+  constraints?: PcbConstraints | null,
+  liveRatlines?: ReadonlyArray<StitchRatlineHint>,
+): StitchGndViasResult {
+  const net = typeof params.net === 'string' && params.net.trim() ? params.net.trim() : 'GND';
+  const netUpper = net.toUpperCase();
+  const minPadClearanceMm = Math.max(0.05, Math.min(0.6, Number(params.min_pad_clearance_mm ?? 0.15) || 0.15));
+  const minPadClearanceNm = mmToNm(minPadClearanceMm);
+  const clearanceMm = Math.max(0.09, Math.min(0.5, Number(params.clearance_mm ?? 0.15) || 0.15));
+  const clearanceNm = mmToNm(clearanceMm);
+  const maxOffsetMm = Math.max(0.6, Math.min(5.0, Number(params.max_offset_mm ?? 2.5) || 2.5));
+  const maxOffsetNm = mmToNm(maxOffsetMm);
+  const shareViaRadiusMm = Math.max(0.5, Math.min(3.5, Number(params.share_via_radius_mm ?? 1.8) || 1.8));
+  const shareViaRadiusNm = mmToNm(shareViaRadiusMm);
+  const maxVias = Math.max(1, Math.min(64, Math.floor(Number(params.max_vias ?? 24) || 24)));
+  const bridgeWidthMm = r4(Math.max(0.15, Math.min(0.6, Number(params.bridge_width_mm ?? 0.25) || 0.25)));
+  const bridgeWidthNm = mmToNm(bridgeWidthMm);
+
+  const rule = resolveNetRoutingRule(net, { constraints });
+  const reqHole = Number(params.hole_mm ?? params.holeMm);
+  const reqDiam = Number(params.diameter_mm ?? params.diameterMm);
+  const holeMm = Number.isFinite(reqHole) && reqHole > 0 ? r4(reqHole) : rule.viaHoleMm;
+  const diameterMm =
+    Number.isFinite(reqDiam) && reqDiam > 0
+      ? r4(reqDiam)
+      : r4(Math.max(rule.viaDiameterMm, holeMm + 0.15));
+  if (diameterMm < holeMm + 0.1 - 1e-6) {
+    throw new Error(
+      `via.stitch_gnd 规格非法：外径 ${diameterMm} mm 必须至少比钻孔内径 ${holeMm} mm 大 0.10 mm（单边焊环 ≥ 0.05 mm）`,
+    );
+  }
+  const radiusNm = Math.round(mmToNm(diameterMm) / 2);
+  const holeRadiusNm = Math.round(mmToNm(holeMm) / 2);
+
+  const allPads = collectAllScenePads(scene);
+  const netPads = allPads.filter((p) => p.net.toUpperCase() === netUpper);
+  const existingVias = collectAllSceneVias(scene);
+  const sameNetVias = existingVias.filter((v) => v.net.toUpperCase() === netUpper);
+  const allPartHoles = collectAllPartHoles(scene);
+  const drillKeepouts = collectAllDrillKeepouts(scene);
+  const foreignCtx = buildForeignContext(scene, net);
+
+  // Build quick lookup from pad ID (and component+pad composite ID) to PadEntry
+  const padById = new Map<string, PadEntry>();
+  for (const part of scene.parts) {
+    for (const p of netPads) {
+      if (p.ref === part.ref) {
+        padById.set(p.id, p);
+        padById.set(`${part.id}${p.id}`, p);
+      }
+    }
+  }
+
+  const findNearestNetPad = (ptNm: PointNm, maxDistNm = 600_000): PadEntry | undefined => {
+    let best: PadEntry | undefined;
+    let bestD = maxDistNm;
+    for (const p of netPads) {
+      const d = Math.hypot(p.center.xNm - ptNm.xNm, p.center.yNm - ptNm.yNm);
+      if (d < bestD) {
+        bestD = d;
+        best = p;
+      }
+    }
+    return best;
+  };
+
+  // Resolve target pads from explicit params.pads / params.refs OR live ratlines
+  const targetPads: PadEntry[] = [];
+  const targetPadKeys = new Set<string>();
+  const addTargetPad = (p: PadEntry | undefined) => {
+    if (!p) return;
+    const key = `${p.ref.toUpperCase()}.${p.pin.toUpperCase()}`;
+    if (targetPadKeys.has(key)) return;
+    targetPadKeys.add(key);
+    targetPads.push(p);
+  };
+
+  const hasExplicitPads = Array.isArray(params.pads) && params.pads.length > 0;
+  const hasExplicitRefs = Array.isArray(params.refs) && params.refs.length > 0;
+
+  if (hasExplicitPads) {
+    for (const raw of params.pads as unknown[]) {
+      if (typeof raw === 'string' && raw.includes('.')) {
+        const [r, pin] = raw.split('.', 2);
+        addTargetPad(resolvePinByRef(netPads, r, pin, net));
+      } else if (raw && typeof raw === 'object') {
+        const o = raw as Record<string, unknown>;
+        if (typeof o.ref === 'string') {
+          addTargetPad(resolvePinByRef(netPads, o.ref, o.pin !== undefined ? String(o.pin) : undefined, net));
+        }
+      }
+    }
+  }
+  if (hasExplicitRefs) {
+    for (const rawRef of params.refs as unknown[]) {
+      const refUp = String(rawRef ?? '').trim().toUpperCase();
+      if (!refUp) continue;
+      for (const p of netPads) {
+        if (p.ref.trim().toUpperCase() === refUp) addTargetPad(p);
+      }
+    }
+  }
+
+  if (!hasExplicitPads && !hasExplicitRefs) {
+    const ratList: ReadonlyArray<StitchRatlineHint> = Array.isArray(params.ratlines)
+      ? (params.ratlines as StitchRatlineHint[])
+      : (liveRatlines ?? []);
+    const matchingRats = ratList.filter((r) => String(r?.net ?? '').trim().toUpperCase() === netUpper);
+
+    // Check which pads already have vertical layer continuity (PTH or existing same-net via within 1.1 mm)
+    const hasVerticalAnchor = (p: PadEntry): boolean => {
+      if (p.isPth) return true;
+      return sameNetVias.some((v) => Math.hypot(v.center.xNm - p.center.xNm, v.center.yNm - p.center.yNm) <= 1_100_000);
+    };
+
+    for (const rat of matchingRats) {
+      const resolveEnd = (idRaw?: string, ptMil?: { x: number; y: number }): PadEntry | undefined => {
+        if (idRaw && padById.has(idRaw)) return padById.get(idRaw);
+        if (ptMil && Number.isFinite(ptMil.x) && Number.isFinite(ptMil.y)) {
+          return findNearestNetPad({ xNm: Math.round(ptMil.x * MIL_TO_NM), yNm: Math.round(ptMil.y * MIL_TO_NM) });
+        }
+        return undefined;
+      };
+      const pStart = resolveEnd(rat.startId, rat.start);
+      const pEnd = resolveEnd(rat.endId, rat.end);
+      const startAnchored = pStart ? hasVerticalAnchor(pStart) : true;
+      const endAnchored = pEnd ? hasVerticalAnchor(pEnd) : true;
+
+      if (pStart && !startAnchored) addTargetPad(pStart);
+      if (pEnd && !endAnchored) addTargetPad(pEnd);
+      // If both endpoints looked anchored (e.g. PTH pad on an isolated pour island), include the first SMD or both
+      if (startAnchored && endAnchored) {
+        if (pStart && !pStart.isPth) addTargetPad(pStart);
+        else if (pEnd && !pEnd.isPth) addTargetPad(pEnd);
+        else if (pStart) addTargetPad(pStart);
+      }
+    }
+  }
+
+  const addVias: PcbViaAddOp[] = [];
+  const addTracks: PcbTrackAddOp[] = [];
+  const newlyPlacedVias: PlacedViaRecord[] = [];
+  const stitchedPads: StitchedPadReport[] = [];
+  const skippedPads: Array<{ pad: string; reason: string }> = [];
+  const anglesDeg = [0, 90, 180, 270, 45, 135, 225, 315, 22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5];
+
+  const pathLengthMm = (pts: ReadonlyArray<PointNm>): number => {
+    let total = 0;
+    for (let i = 1; i < pts.length; i++) {
+      total += Math.hypot(pts[i].xNm - pts[i - 1].xNm, pts[i].yNm - pts[i - 1].yNm);
+    }
+    return r4(total / 1e6);
+  };
+
+  for (const pad of targetPads) {
+    const padLabel = `${pad.ref}.${pad.pin}`;
+    const bridgeLayer = pad.layer === 2 ? 2 : 1;
+    const oppositeLayer = bridgeLayer === 1 ? 2 : 1;
+
+    // 1. First check if an already-placed stitching via in this batch is within shareViaRadiusNm and reachable cleanly
+    let reusedVia: { via: PlacedViaRecord; pts: PointNm[]; lenMm: number } | null = null;
+    for (const nv of newlyPlacedVias) {
+      const d = Math.hypot(nv.center.xNm - pad.center.xNm, nv.center.yNm - pad.center.yNm);
+      if (d > shareViaRadiusNm) continue;
+      const pts = buildOctilinearReconnect(pad.center, nv.center, foreignCtx, bridgeLayer, bridgeWidthNm, clearanceNm);
+      if (!pts) continue;
+      const lenMm = pathLengthMm(pts);
+      if (!reusedVia || lenMm < reusedVia.lenMm) {
+        reusedVia = { via: nv, pts, lenMm };
+      }
+    }
+    if (reusedVia) {
+      addTracks.push({
+        net,
+        layer: bridgeLayer,
+        widthMm: bridgeWidthMm,
+        pointsMm: reusedVia.pts.map((p) => [nmToMm(p.xNm), nmToMm(p.yNm)]),
+      });
+      stitchedPads.push({
+        pad: padLabel,
+        via_pos_mm: [nmToMm(reusedVia.via.center.xNm), nmToMm(reusedVia.via.center.yNm)],
+        reused_via: true,
+        bridge_layer: bridgeLayer,
+        bridge_width_mm: bridgeWidthMm,
+        bridge_len_mm: reusedVia.lenMm,
+      });
+      continue;
+    }
+
+    if (addVias.length >= maxVias) {
+      skippedPads.push({ pad: padLabel, reason: `已达到单次最大过孔数上限 max_vias=${maxVias}` });
+      continue;
+    }
+
+    // 2. Search concentric rings around pad for closest legal via site biased toward open opposite-layer copper plane
+    const padHalfSpan = Math.max(
+      (pad.bounds.maxXNm - pad.bounds.minXNm) / 2,
+      (pad.bounds.maxYNm - pad.bounds.minYNm) / 2,
+    );
+    const startDistNm = Math.max(450_000, Math.round(padHalfSpan + radiusNm + minPadClearanceNm + 50_000));
+
+    let bestPick: { pt: PointNm; pts: PointNm[]; score: number; lenMm: number } | null = null;
+    for (let distNm = startDistNm; distNm <= maxOffsetNm; distNm += 150_000) {
+      for (const deg of anglesDeg) {
+        const rad = (deg * Math.PI) / 180;
+        const candPt: PointNm = {
+          xNm: Math.round((pad.center.xNm + Math.cos(rad) * distNm) / 25_400) * 25_400,
+          yNm: Math.round((pad.center.yNm + Math.sin(rad) * distNm) / 25_400) * 25_400,
+        };
+        const ev = evaluateViaCandidate({
+          scene,
+          candPt,
+          net,
+          radiusNm,
+          holeRadiusNm,
+          minPadClearanceNm,
+          clearanceNm,
+          allowViaInPad: false,
+          foreignCtx,
+          allPads,
+          allPartHoles,
+          drillKeepouts,
+          existingVias,
+          newlyPlacedVias,
+          preferOpenLayer: oppositeLayer,
+        });
+        if (!ev.ok) continue;
+
+        const pts = buildOctilinearReconnect(pad.center, candPt, foreignCtx, bridgeLayer, bridgeWidthNm, clearanceNm);
+        if (!pts) continue;
+
+        const actualDist = Math.hypot(candPt.xNm - pad.center.xNm, candPt.yNm - pad.center.yNm);
+        const cardinalBonus = deg % 90 === 0 ? 0 : deg % 45 === 0 ? 40_000 : 100_000;
+        const bendPenalty = Math.max(0, pts.length - 2) * 140_000;
+        // Strongly reward landing in wide-open opposite-side plane so copper pour floods cleanly into the via!
+        const openBonus = Math.min(ev.oppositeHeadroomNm, 2_000_000) * 0.25;
+        const score = actualDist + cardinalBonus + bendPenalty - openBonus;
+        if (!bestPick || score < bestPick.score) {
+          bestPick = { pt: candPt, pts, score, lenMm: pathLengthMm(pts) };
+        }
+      }
+      if (bestPick) break;
+    }
+
+    if (!bestPick) {
+      skippedPads.push({
+        pad: padLabel,
+        reason: `在 ${maxOffsetMm} mm 半径内未找到同时满足焊盘/异网净距 ≥ ${clearanceMm} mm 且短桥无碰撞的缝合过孔位`,
+      });
+      continue;
+    }
+
+    addVias.push({
+      net,
+      xMm: nmToMm(bestPick.pt.xNm),
+      yMm: nmToMm(bestPick.pt.yNm),
+      holeMm,
+      diameterMm,
+    });
+    newlyPlacedVias.push({ center: bestPick.pt, radiusNm, net });
+    addTracks.push({
+      net,
+      layer: bridgeLayer,
+      widthMm: bridgeWidthMm,
+      pointsMm: bestPick.pts.map((p) => [nmToMm(p.xNm), nmToMm(p.yNm)]),
+    });
+    stitchedPads.push({
+      pad: padLabel,
+      via_pos_mm: [nmToMm(bestPick.pt.xNm), nmToMm(bestPick.pt.yNm)],
+      reused_via: false,
+      bridge_layer: bridgeLayer,
+      bridge_width_mm: bridgeWidthMm,
+      bridge_len_mm: bestPick.lenMm,
+    });
+  }
+
+  const rebuildCopper = params.rebuild_copper === false ? false : addVias.length > 0 || addTracks.length > 0;
+  return {
+    patch: {
+      label: `stitch-${net}-${addVias.length}-vias`,
+      source: 'library_tool',
+      ...(addVias.length ? { addVias } : {}),
+      ...(addTracks.length ? { addTracks } : {}),
+      ...(rebuildCopper ? { rebuildCopper: true } : {}),
+    },
+    net,
+    targetPadCount: targetPads.length,
+    viasPlaced: addVias.length,
+    bridgesAdded: addTracks.length,
+    stitchedPads,
+    skippedPads,
   };
 }

@@ -436,9 +436,55 @@ function splitIntoMicroBlocks(
       }
     }
 
-    // Sub-block 1: Primary anchor + direct core satellites up to cap (plus fitting atomic parallel groups intact)
+    // Group ungrouped satellites into connected local chains (e.g. R15+D4, R11+C8+C9, R9+R10+C6)
+    // via non-anchor signal edges so paired passives/RC networks are NEVER chopped in half across batches!
+    const satByRefUp = new Map(ungroupedCoreSats.map((s) => [s.ref.toUpperCase(), s]));
+    const satVisited = new Set<string>();
+    const satClusters: Array<{ items: DraftPlannedSlot[]; touchesAnchor: boolean; minX: number; maxY: number }> = [];
+    for (const s of ungroupedCoreSats) {
+      const startKey = s.ref.toUpperCase();
+      if (satVisited.has(startKey)) continue;
+      const queue = [startKey];
+      satVisited.add(startKey);
+      const items: DraftPlannedSlot[] = [];
+      let touchesAnchor = false;
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const slot = satByRefUp.get(cur);
+        if (slot) items.push(slot);
+        const neigh = sigNeighborsByRef.get(cur);
+        if (neigh) {
+          for (const nb of neigh) {
+            if (anchorUpSet.has(nb)) {
+              touchesAnchor = true;
+              continue;
+            }
+            if (satByRefUp.has(nb) && !satVisited.has(nb)) {
+              satVisited.add(nb);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+      items.sort((a, b) => a.x - b.x || b.y - a.y || a.ref.localeCompare(b.ref));
+      satClusters.push({
+        items,
+        touchesAnchor,
+        minX: Math.min(...items.map((it) => it.x)),
+        maxY: Math.max(...items.map((it) => it.y)),
+      });
+    }
+    satClusters.sort(
+      (a, b) =>
+        Number(b.touchesAnchor) - Number(a.touchesAnchor) ||
+        a.items.length - b.items.length ||
+        a.minX - b.minX ||
+        b.maxY - a.maxY,
+    );
+
+    // Sub-block 1: Primary anchor + direct core satellite clusters packed atomically (never splitting a chain!)
     const firstChunk: DraftPlannedSlot[] = [...primaryAnchors];
-    const remainingSigs: DraftPlannedSlot[] = [];
+    const remainingClusters: DraftPlannedSlot[][] = [];
     for (const grp of atomicParallelGroups) {
       if (firstChunk.length + grp.length <= CHANNEL_ATOMIC_CAP) {
         firstChunk.push(...grp);
@@ -446,9 +492,12 @@ function splitIntoMicroBlocks(
         subAnchorGroups.push(grp);
       }
     }
-    for (const s of ungroupedCoreSats) {
-      if (firstChunk.length < cap) firstChunk.push(s);
-      else remainingSigs.push(s);
+    for (const cl of satClusters) {
+      if (firstChunk.length + cl.items.length <= cap || (firstChunk.length === primaryAnchors.length && firstChunk.length + cl.items.length <= CHANNEL_ATOMIC_CAP)) {
+        firstChunk.push(...cl.items);
+      } else {
+        remainingClusters.push(cl.items);
+      }
     }
     if (firstChunk.length > 0) {
       const mbId = mbSeq++;
@@ -483,21 +532,37 @@ function splitIntoMicroBlocks(
       }
     }
 
-    // Signal satellite sub-blocks grouped by spatial proximity (left->right, top->bottom)
-    remainingSigs.sort((a, b) => a.x - b.x || b.y - a.y || a.ref.localeCompare(b.ref));
-    for (let i = 0; i < remainingSigs.length; i += cap) {
-      const chunk = remainingSigs.slice(i, i + cap);
+    // Remaining signal satellite sub-blocks packed by whole connected clusters (never chopping R+D or RC pairs!)
+    let remChunk: DraftPlannedSlot[] = [];
+    let remIdx = 1;
+    const flushRemChunk = () => {
+      if (remChunk.length === 0) return;
       const mbId = mbSeq++;
-      for (const s of chunk) s.micro_block_id = mbId;
+      for (const s of remChunk) s.micro_block_id = mbId;
       microBlocks.push({
         micro_block_id: mbId,
         logical_block_id: blk.block_id,
-        label: `${anchorRef} 外围支路 ${Math.floor(i / cap) + 1} (${chunk.length}颗)`,
+        label: `${anchorRef} 外围支路 ${remIdx++} (${remChunk.length}颗)`,
         anchor: anchorRef,
-        refs: chunk.map((s) => s.ref),
-        placements: chunk,
+        refs: remChunk.map((s) => s.ref),
+        placements: remChunk,
       });
+      remChunk = [];
+    };
+    for (const cl of remainingClusters) {
+      if (remChunk.length > 0 && remChunk.length + cl.length > cap) {
+        flushRemChunk();
+      }
+      if (cl.length > CHANNEL_ATOMIC_CAP) {
+        for (let i = 0; i < cl.length; i += cap) {
+          remChunk = cl.slice(i, i + cap);
+          flushRemChunk();
+        }
+      } else {
+        remChunk.push(...cl);
+      }
     }
+    flushRemChunk();
 
     // Decoupling bank sub-blocks (ordered row-by-row top->bottom, then left->right!)
     decouples.sort((a, b) => b.y - a.y || a.x - b.x || a.ref.localeCompare(b.ref));

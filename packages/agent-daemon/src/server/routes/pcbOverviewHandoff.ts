@@ -108,8 +108,13 @@ export async function handlePcbOverviewHandoffRoutes(
             }
           }
         }
+        const now = new Date();
+        const currentDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const currentYearMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
         sendJson(200, {
           ok: true,
+          current_date: currentDate,
+          current_year_month: currentYearMonth,
           sessions,
           ...(activeBoard ? { active_board: activeBoard } : {}),
           ...(captureError ? { capture_note: captureError } : {}),

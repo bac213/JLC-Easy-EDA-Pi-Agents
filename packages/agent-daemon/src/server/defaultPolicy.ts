@@ -14,6 +14,22 @@ export const PCB_REVIEW_READONLY_CLI_TOOLS = new Set<string>([
       'cli.drc_ratlines_read',
     ]);
 
+export const PCB_SILKSCREEN_READONLY_CLI_TOOLS = new Set<string>([
+      'cli.open_or_switch_pcb',
+      'cli.board_info',
+      'cli.board_outline_read',
+      'cli.components_summary_read',
+      'cli.components_geometry_read',
+    ]);
+
+export const PCB_SILKSCREEN_TOOLS = new Set<string>([
+      'silk.auto_designators',
+      'silk.auto_annotations',
+      'silk.draw_svg',
+      'silk.annotate',
+      'silk.preview',
+    ]);
+
 export function createDefaultRoutePolicyResolver(
   ctx: Pick<
     ServerContext,
@@ -63,11 +79,18 @@ export function createDefaultRoutePolicyResolver(
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'general'];
       }
       // mode === 'tool'
+      if (PCB_SILKSCREEN_TOOLS.has(tid)) {
+        // Dedicated P5 silkscreen/artwork tools belong strictly to `pcb_silkscreen` (+ `general`) so P1~P4 stay 100% electrical-pure!
+        return ['pcb_silkscreen', 'general'];
+      }
       const spec = tid ? blockFirst.getToolSpec(tid) : null;
       if (!spec) {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general'];
       }
       if (spec.kind === 'cli_script') {
+        if (PCB_SILKSCREEN_READONLY_CLI_TOOLS.has(tid)) {
+          return ['pcb_floorplan', 'pcb_review', 'pcb_silkscreen', 'general'];
+        }
         // pcb_review may only execute allowlisted read-only inspection/tab-switch CLI recipes (never import/write scripts!)
         if (PCB_REVIEW_READONLY_CLI_TOOLS.has(tid)) {
           return ['pcb_floorplan', 'pcb_review', 'general'];
@@ -80,8 +103,8 @@ export function createDefaultRoutePolicyResolver(
       if (spec.kind === 'analyze') {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general'];
       }
-      // spec.kind === 'patch' (routing/pour/silk/gloss/via): owned exclusively by pcb_floorplan & general!
-      // NEVER pcb_layout (blocks staged patch forgery) and NEVER pcb_review (pure review/landing gatekeeper, zero micro-ops!).
+      // spec.kind === 'patch' (routing/pour/gloss/via): owned exclusively by pcb_floorplan & general!
+      // NEVER pcb_layout, NEVER pcb_review, and NEVER pcb_silkscreen (copper-immutable!).
       return ['pcb_floorplan', 'general'];
     };
 
@@ -208,14 +231,14 @@ export function createDefaultRoutePolicyResolver(
           };
         }
         if (routePath === '/api/eda/pcb/tools/search') {
-          return { allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'audit', 'general'] };
+          return { allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'] };
         }
         if (routePath === '/api/eda/pcb/tools/spec') {
           const wantsSource = body?.include_source === true;
           return {
             allowedRoles: wantsSource
               ? ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general']
-              : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'audit', 'general'],
+              : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'],
           };
         }
         if (routePath === '/api/eda/pcb/tools/run') {
@@ -224,12 +247,29 @@ export function createDefaultRoutePolicyResolver(
             checkModuleScope: true,
           };
         }
-        if (
-          routePath === '/api/eda/pcb/patch' ||
-          routePath === '/api/eda/pcb/dfm' ||
-          routePath === '/api/eda/pcb/simulate'
-        ) {
+        if (routePath === '/api/eda/pcb/patch') {
+          const act = typeof body?.action === 'string' ? body.action.trim() : '';
+          if (act === 'screenshot' || act === 'list_undo' || act === 'undo') {
+            return { allowedRoles: ['pcb_review', 'pcb_silkscreen', 'general'] };
+          }
           return { allowedRoles: ['pcb_review', 'general'] };
+        }
+        if (routePath === '/api/eda/pcb/dfm') {
+          const isSilkOnlyDfm =
+            body?.scope === 'silkscreen' &&
+            (body?.open_in_external_dfm === undefined || body?.open_in_external_dfm === 'none');
+          return {
+            allowedRoles: isSilkOnlyDfm ? ['pcb_review', 'pcb_silkscreen', 'general'] : ['pcb_review', 'general'],
+          };
+        }
+        if (routePath === '/api/eda/pcb/simulate') {
+          return { allowedRoles: ['pcb_review', 'general'] };
+        }
+        if (routePath === '/api/eda/pcb/review/submit') {
+          return { allowedRoles: ['pcb_review', 'general'] };
+        }
+        if (routePath === '/api/eda/pcb/review/contract') {
+          return { allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'] };
         }
         if (routePath === '/api/eda/pcb/workorder/reconcile') {
           return { allowedRoles: ['audit', 'pcb_handoff', 'pcb_floorplan', 'general'] };

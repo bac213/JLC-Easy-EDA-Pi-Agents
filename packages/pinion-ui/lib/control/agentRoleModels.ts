@@ -69,6 +69,7 @@ export const ALL_AGENT_ROLES: AgentRole[] = [
   "pcb_floorplan",
   "pcb_layout",
   "pcb_review",
+  "pcb_silkscreen",
 ];
 
 export const VALID_THINKING_LEVELS = new Set([

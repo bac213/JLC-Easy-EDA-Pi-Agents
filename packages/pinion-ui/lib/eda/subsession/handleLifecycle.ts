@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
@@ -15,9 +17,11 @@ import { normalizeAgentRole } from "@/lib/pi/roles";
 import { cancelParentWakeup, scheduleParentWakeup } from "@/lib/eda/subsessionCallback";
 import {
   fetchDaemonModule,
+  fetchDaemonPcbReviewContract,
   fetchDaemonPlan,
   updateDaemonTaskStatus,
 } from "@/lib/eda/subsession/daemonClient";
+import { formatPcbReviewMessageEnvelope } from "@/lib/eda/subsession/dispatchBriefs";
 import {
   countFileLinesSafe,
   extractLastAssistantExcerpt,
@@ -27,10 +31,28 @@ import {
   SELECTION_ACTIVE_STATUSES,
   writeClosedSubsessions,
 } from "@/lib/eda/subsession/helpers";
-import type { SubsessionRequestContext } from "@/lib/eda/subsession/types";
+import type { PcbReviewStage, SubsessionRequestContext } from "@/lib/eda/subsession/types";
+
+declare global {
+  var __pinionStatusPollGuard: Map<string, { lastPollAt: number; consecutiveWorkingPolls: number }> | undefined;
+}
+
+const STATUS_POLL_THROTTLE_WINDOW_MS = 20_000;
+
+function statusPollGuardMap() {
+  if (!globalThis.__pinionStatusPollGuard) {
+    globalThis.__pinionStatusPollGuard = new Map();
+  }
+  return globalThis.__pinionStatusPollGuard;
+}
+
+/** Test helper to reset anti-polling throttle state cleanly between runs. */
+export function resetStatusPollGuard(): void {
+  globalThis.__pinionStatusPollGuard?.clear();
+}
 
 export async function handleStatus(ctxReq: SubsessionRequestContext): Promise<Response> {
-  const { body, parentSessionId, cwd } = ctxReq;
+  const { body, isHumanUi, parentSessionId, cwd, callerRole } = ctxReq;
   const db = await getDb();
   const closedMap = readClosedSubsessions(db);
   const includeClosed = body.include_closed === true;
@@ -58,7 +80,8 @@ export async function handleStatus(ctxReq: SubsessionRequestContext): Promise<Re
         r.agentRole === "pcb_handoff" ||
         r.agentRole === "pcb_floorplan" ||
         r.agentRole === "pcb_layout" ||
-        r.agentRole === "pcb_review"),
+        r.agentRole === "pcb_review" ||
+        r.agentRole === "pcb_silkscreen"),
   );
   const closedCount = allChildRows.filter((r) => Boolean(closedMap[r.id]?.closed)).length;
   const childRows = includeClosed
@@ -67,7 +90,53 @@ export async function handleStatus(ctxReq: SubsessionRequestContext): Promise<Re
 
   const procList = (await control.processes.list()).processes;
   const procStates = sessionProcessStates(procList);
-  const plan = cwd ? await fetchDaemonPlan(cwd) : null;
+  const isPcbCaller = callerRole === "pcb_floorplan";
+  const plan = cwd && !isPcbCaller ? await fetchDaemonPlan(cwd) : null;
+  const hasPcbChild = childRows.some(
+    (r) =>
+      r.agentRole === "pcb_review" ||
+      r.agentRole === "pcb_layout" ||
+      r.agentRole === "pcb_silkscreen",
+  );
+  const pcbContractRes = cwd && (isPcbCaller || hasPcbChild) ? await fetchDaemonPcbReviewContract(cwd) : null;
+
+  // Gate 6: Anti-polling circuit breaker when an AI parent spams `subsession(status)` while children are actively working
+  if (!isHumanUi) {
+    const workingIds = childRows
+      .filter((r) => (procStates[r.id] ?? "idle") === "working")
+      .map((r) => r.id)
+      .sort();
+    const pollKey = `${parentSessionId || normWs || "global"}::${workingIds.join(",")}`;
+    const guard = statusPollGuardMap();
+    if (workingIds.length > 0) {
+      const now = Date.now();
+      const prev = guard.get(pollKey);
+      if (prev && now - prev.lastPollAt < STATUS_POLL_THROTTLE_WINDOW_MS) {
+        prev.lastPollAt = now;
+        prev.consecutiveWorkingPolls += 1;
+        const retryAfterSec = Math.max(5, Math.ceil(STATUS_POLL_THROTTLE_WINDOW_MS / 1000));
+        return ok(
+          {
+            ok: false,
+            code: "poll_throttled",
+            retry_after_sec: retryAfterSec,
+            consecutive_polls: prev.consecutiveWorkingPolls,
+            working_session_ids: workingIds,
+            ...(pcbContractRes?.contract ? { pcb_review_contract: pcbContractRes.contract } : {}),
+            error: `门禁拦截（Gate 6 · 禁止空轮询）：子会话 ${workingIds.join(", ")} 仍在后台运行中（已连续空轮询 ${prev.consecutiveWorkingPolls} 次）。子会话完成并调用交卷工具后系统会自动回调唤醒你，请立即结束本轮回复等待自动回调，严禁循环调 subsession(status)！`,
+          },
+          { status: 429 },
+        );
+      }
+      guard.set(pollKey, { lastPollAt: now, consecutiveWorkingPolls: 1 });
+    } else {
+      // Clear stale poll records for this parent once children are idle
+      const prefix = `${parentSessionId || normWs || "global"}::`;
+      for (const k of guard.keys()) {
+        if (k.startsWith(prefix)) guard.delete(k);
+      }
+    }
+  }
 
   const subsessions = await Promise.all(
     childRows.map(async (r) => {
@@ -170,13 +239,18 @@ export async function handleStatus(ctxReq: SubsessionRequestContext): Promise<Re
       active_script_tasks: activeScriptTasks,
       working_count: workingSubs.length,
     },
-    plan_tasks: (plan?.tasks ?? []).map((t) => ({
-      id: t.id,
-      title: t.title,
-      status: t.status,
-      ...(t.target_page ? { target_page: t.target_page } : {}),
-      depends_on: t.depends_on,
-    })),
+    ...(isPcbCaller
+      ? {}
+      : {
+          plan_tasks: (plan?.tasks ?? []).map((t) => ({
+            id: t.id,
+            title: t.title,
+            status: t.status,
+            ...(t.target_page ? { target_page: t.target_page } : {}),
+            depends_on: t.depends_on,
+          })),
+        }),
+    ...(pcbContractRes?.contract ? { pcb_review_contract: pcbContractRes.contract } : {}),
     subsessions,
     ...(closedCount > 0 ? { closed_count: closedCount } : {}),
     ...(statusHint ? { hint: statusHint } : {}),
@@ -333,10 +407,10 @@ export async function handleClose(ctxReq: SubsessionRequestContext): Promise<Res
 }
 
 export async function handleMessage(ctxReq: SubsessionRequestContext): Promise<Response> {
-  const { body, isHumanUi, parentSessionId } = ctxReq;
+  const { body, isHumanUi, parentSessionId, cwd } = ctxReq;
   const sessionId = body.session_id?.trim() || "";
-  const prompt = body.prompt?.trim() || body.brief?.trim() || "";
-  if (!sessionId || !prompt) {
+  const rawPrompt = body.prompt?.trim() || body.brief?.trim() || "";
+  if (!sessionId || !rawPrompt) {
     return ok({ ok: false, error: "message 必须提供 session_id 与 prompt" }, { status: 400 });
   }
   const db = await getDb();
@@ -351,12 +425,17 @@ export async function handleMessage(ctxReq: SubsessionRequestContext): Promise<R
       { status: 409 },
     );
   }
+  const targetRow = db
+    .select({
+      id: sessionsTable.id,
+      parentSessionId: sessionsTable.parentSessionId,
+      agentRole: sessionsTable.agentRole,
+      cwd: sessionsTable.cwd,
+    })
+    .from(sessionsTable)
+    .where(eq(sessionsTable.id, sessionId))
+    .get();
   if (!isHumanUi && parentSessionId) {
-    const targetRow = db
-      .select({ id: sessionsTable.id, parentSessionId: sessionsTable.parentSessionId })
-      .from(sessionsTable)
-      .where(eq(sessionsTable.id, sessionId))
-      .get();
     if (!targetRow || targetRow.parentSessionId !== parentSessionId) {
       return ok(
         {
@@ -368,17 +447,84 @@ export async function handleMessage(ctxReq: SubsessionRequestContext): Promise<R
       );
     }
   }
+
+  let effectivePrompt = rawPrompt;
+  const targetRole = targetRow?.agentRole ? normalizeAgentRole(targetRow.agentRole) : null;
+  const targetCwd = (targetRow?.cwd || cwd || "").trim();
+  if (targetRole === "pcb_review") {
+    const reviewStage: PcbReviewStage | undefined =
+      body.review_stage === "land_placement" ||
+      body.review_stage === "electrical_signoff" ||
+      body.review_stage === "final_export"
+        ? body.review_stage
+        : undefined;
+    const stagedId = body.staged_id?.trim() || undefined;
+    if (reviewStage === "land_placement" && targetCwd) {
+      if (!stagedId) {
+        return ok(
+          {
+            ok: false,
+            code: "land_placement_requires_staged_id",
+            error: '门禁拦截（Gate 1）：向 pcb_review 发 review_stage="land_placement" 消息时必须提供有效 staged_id！',
+          },
+          { status: 400 },
+        );
+      }
+      const stagedPath = path.join(targetCwd, ".eda-agent", "pcb-staged", `${stagedId}.json`);
+      const exists = await fs.access(stagedPath).then(() => true).catch(() => false);
+      if (!exists) {
+        return ok(
+          {
+            ok: false,
+            code: "staged_patch_not_found",
+            staged_id: stagedId,
+            error: `门禁拦截（Gate 1）：未找到暂存单 ${stagedId}，请先运行 eda_pcb_block_pack 生成有效暂存单。`,
+          },
+          { status: 409 },
+        );
+      }
+    }
+    if (reviewStage === "final_export" && targetCwd) {
+      const expCheck = await fetchDaemonPcbReviewContract(targetCwd, "silkscreen_dispatch");
+      if (!expCheck.ok) {
+        return ok(
+          {
+            ok: false,
+            code: expCheck.code || "export_requires_electrical_signoff",
+            error: '门禁拦截（Gate 1/5）：尚未通过当前铜皮版本的 electrical_signoff 签收，禁止直接指令 pcb_review 执行 final_export！',
+            contract: expCheck.contract,
+          },
+          { status: 409 },
+        );
+      }
+    }
+    const fixNotes = Array.isArray(body.fix_notes)
+      ? body.fix_notes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : undefined;
+    const exportKinds = Array.isArray(body.export_kinds)
+      ? body.export_kinds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : undefined;
+    effectivePrompt = formatPcbReviewMessageEnvelope(rawPrompt, {
+      reviewStage,
+      stagedId,
+      authorizeApply: body.authorize_apply,
+      fixNotes,
+      exportKinds,
+    });
+  }
+
   const ctx = parentSessionId
     ? { source: "supervisor" as const, fromSessionId: parentSessionId, chain: [parentSessionId] }
     : { source: "ui" as const, chain: [] };
   // Pass streamingBehavior="steer" so intervening on an actively working child queues cleanly instead of 409!
-  await control.sessions.prompt(sessionId, { message: prompt, streamingBehavior: "steer" }, ctx);
+  await control.sessions.prompt(sessionId, { message: effectivePrompt, streamingBehavior: "steer" }, ctx);
   return ok({
     ok: true,
     action: "message",
     session_id: sessionId,
+    ...(body.review_stage ? { review_stage: body.review_stage } : {}),
     auto_callback_enabled: true,
-    note: "已向子会话发送指令（若子会话正忙将自动以 steer 介入）。子会话完成本轮交付后会自动回调唤醒你，请先结束本轮不要轮询。",
+    note: "已向子会话发送指令（若子会话正忙将自动以 steer 介入）。子会话完成本轮交付后会自动回调唤醒你，请立即结束本轮不要轮询。",
   });
 }
 
@@ -423,14 +569,16 @@ export async function handleNotifyParent(ctxReq: SubsessionRequestContext): Prom
     rawRole === "pcb_handoff" ||
     rawRole === "pcb_floorplan" ||
     rawRole === "pcb_layout" ||
-    rawRole === "pcb_review"
+    rawRole === "pcb_review" ||
+    rawRole === "pcb_silkscreen"
       ? rawRole
       : "selection";
   const isPcbRole =
     role === "pcb_handoff" ||
     role === "pcb_floorplan" ||
     role === "pcb_layout" ||
-    role === "pcb_review";
+    role === "pcb_review" ||
+    role === "pcb_silkscreen";
   const taskId =
     body.task_id?.trim() ||
     body.module_id?.trim() ||
@@ -503,6 +651,32 @@ export async function handleNotifyParent(ctxReq: SubsessionRequestContext): Prom
     warnings: Array.isArray(body.warnings) ? body.warnings : undefined,
     gateAction: typeof body.gate_action === "string" ? body.gate_action.trim() : undefined,
     gatePhase: typeof body.gate_phase === "string" ? body.gate_phase.trim() : undefined,
+    reviewStage:
+      body.review_stage === "land_placement" ||
+      body.review_stage === "electrical_signoff" ||
+      body.review_stage === "final_export"
+        ? body.review_stage
+        : undefined,
+    recommendedScope: typeof body.recommended_scope === "string" ? body.recommended_scope.trim() : undefined,
+    round: typeof body.round === "number" && Number.isFinite(body.round) ? body.round : undefined,
+    copperRevision:
+      typeof body.copper_revision === "number" && Number.isFinite(body.copper_revision)
+        ? body.copper_revision
+        : undefined,
+    silkRevision:
+      typeof body.silk_revision === "number" && Number.isFinite(body.silk_revision)
+        ? body.silk_revision
+        : undefined,
+    contractJsonPath: typeof body.contract_json_path === "string" ? body.contract_json_path.trim() : undefined,
+    openBlockers: Array.isArray(body.open_blockers) ? body.open_blockers : undefined,
+    waivedCount:
+      typeof body.waived_count === "number" && Number.isFinite(body.waived_count)
+        ? body.waived_count
+        : undefined,
+    gateSnapshot:
+      body.gate_snapshot && typeof body.gate_snapshot === "object"
+        ? body.gate_snapshot
+        : undefined,
     moduleId: typeof body.module_id === "string" ? body.module_id.trim() : undefined,
     dispatchEpoch:
       typeof body.dispatch_epoch === "number" && Number.isFinite(body.dispatch_epoch)

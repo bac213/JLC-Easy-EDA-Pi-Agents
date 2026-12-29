@@ -111,10 +111,12 @@ test('1. AgentIdentityRegistry unit: canonicalizeRole, ROLE_PROFILES, .control-s
     assert.equal(canonicalizeRole('Audit'), 'audit');
     assert.equal(canonicalizeRole('pcb_handoff'), 'pcb_handoff');
     assert.equal(canonicalizeRole('library'), 'library');
+    assert.equal(canonicalizeRole('pcb_silkscreen'), 'pcb_silkscreen');
     assert.equal(canonicalizeRole('unknown_role'), null);
     assert.equal(canonicalizeRole(''), null);
-    assert.equal(CANONICAL_AGENT_ROLES.length, 10);
+    assert.equal(CANONICAL_AGENT_ROLES.length, 11);
     assert.equal(ROLE_PROFILES.library.stage, 'S2.5');
+    assert.equal(ROLE_PROFILES.pcb_silkscreen.stage, 'P5');
 
     assert.equal(ROLE_PROFILES.pcb_handoff.stage, 'S4');
     assert.equal(ROLE_PROFILES.pcb_handoff.canonicalStageRole, 'audit');

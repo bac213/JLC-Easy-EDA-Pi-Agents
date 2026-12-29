@@ -34,6 +34,17 @@ export interface PcbWorkflowV4Runtime {
   gatePhase?: string | null;
 }
 
+export interface PcbOptionalSilkscreenStatus {
+  id: "silkscreen";
+  role: "pcb_silkscreen";
+  roleLabel: string;
+  title: string;
+  artifactPath: string;
+  exists: boolean;
+  updatedAt: number | null;
+  ready: boolean;
+}
+
 export interface PcbWorkflowStatusSnapshot {
   ok: true;
   cwd: string;
@@ -41,6 +52,7 @@ export interface PcbWorkflowStatusSnapshot {
   stages: PcbWorkflowStage[];
   recommendedStage: PcbWorkflowStageId;
   completedCount: number;
+  silkscreen?: PcbOptionalSilkscreenStatus;
   v4Runtime?: PcbWorkflowV4Runtime | null;
 }
 
@@ -51,6 +63,7 @@ export interface WorkflowArtifactPresence {
   latestModuleMtime?: number | null;
   trunkMtime?: number | null;
   reviewMtime?: number | null;
+  silkscreenMtime?: number | null;
   hasConstraints: boolean;
 }
 
@@ -89,7 +102,7 @@ const STAGE_SPECS: readonly StageSpec[] = [
     roleLabel: "PCB 编排",
     artifactPath: ".eda-agent/pcb-floorplan.yaml",
     agentTask:
-      "同档顶层 PCB 编排主脑：与用户协商板框（绘制矩形/圆角/倒角框或承接异形板框），运行 Macro + ref4_damped + 原理图先验交互讨论宏观分区、签发互斥工单并调度 P2/P3/P4。",
+      "同档顶层 PCB 编排主脑：与用户协商板框（绘制矩形/圆角/倒角框或承接异形板框），运行 Macro + ref4_damped + 原理图先验交互讨论宏观分区、签发互斥工单并调度 P2/P3/P4；电气终审签收后按需派发 P5 丝印美工专员 (pcb_silkscreen)。",
     humanAction: "在 PCB 编排会话中确认板框形态、讨论并拍板 Macro 宏观布局方案。",
     ctaLabel: "启动 PCB 编排",
   },
@@ -128,7 +141,7 @@ const STAGE_SPECS: readonly StageSpec[] = [
     agentTask:
       "全板核查官方 DRC/DFM 与回流路径，回写 lessons/feedback 经验闭环，如需返工则生成人工勾选回派清单。",
     humanAction:
-      "对照终审清单在嘉立创运行官方 DRC；若有返工项由你勾选确认后再回派，确认无误后导出制板文件。",
+      "对照终审清单在嘉立创运行官方 DRC；若有返工项由你勾选确认后再回派，电气签收通过后可按需启动 P5 丝印与板面美工 (pcb_silkscreen)，确认无误后导出制板文件。",
     ctaLabel: "启动终审调优",
   },
 ];
@@ -183,6 +196,17 @@ export function buildWorkflowStages(
 
   const completedCount = stages.filter((s) => s.exists).length;
 
+  const silkscreen: PcbOptionalSilkscreenStatus = {
+    id: "silkscreen",
+    role: "pcb_silkscreen",
+    roleLabel: "PCB 丝印与板面美工 (P5)",
+    title: "丝印与板面美工（按需）",
+    artifactPath: ".eda-agent/pcb-silkscreen-report.md",
+    exists: typeof presence.silkscreenMtime === "number",
+    updatedAt: presence.silkscreenMtime ?? null,
+    ready: existenceMap.review.exists,
+  };
+
   return {
     ok: true,
     cwd,
@@ -190,6 +214,7 @@ export function buildWorkflowStages(
     stages,
     recommendedStage,
     completedCount,
+    silkscreen,
     ...(v4Runtime !== undefined ? { v4Runtime } : {}),
   };
 }

@@ -2,6 +2,7 @@
 import { assemblyZone } from '../assembly.js';
 import { pointInOrOnPolygonNm } from '../boardGeometry.js';
 import type { PointNm } from '../peripheralTypes.js';
+import { computeTwoPinSmdBodyGapNm } from '../rustCoreBridge.js';
 import type { Scene, ScenePour } from '../scene.js';
 import { type CheckResult, type DfmSeverity, type ViolationCoord, attachDescription } from './standards.js';
 import { type LineSegment, NM_PER_MM, type Point, boxToBoxGapMm, buildLoopEdgesMm, minBoxToEdgesDistanceMm, minPointToEdgesDistanceMm, minSegmentToEdgesDistanceMm, nmToMm, pointToBoxDistanceMm, pointToLineSegmentDistance, rectToPolygonNm, round3 } from './geometry.js';
@@ -212,6 +213,8 @@ export function runSupplementalJlcDfmChecks(
       };
 
       for (const t of peers) {
+        const segLen = Math.hypot(t.x2 - t.x1, t.y2 - t.y1);
+        if (segLen < 0.025) continue; // Sub-25um grid-snap micro-stubs inside a pad/via cannot form an acid trap
         addNode(t.x1, t.y1, t.x2, t.y2, t);
         addNode(t.x2, t.y2, t.x1, t.y1, t);
       }
@@ -224,6 +227,7 @@ export function runSupplementalJlcDfmChecks(
             const a = edges[i];
             const b = edges[j];
             if (a.track.id === b.track.id) continue;
+            if (Math.hypot(a.x - b.x, a.y - b.y) > 0.015) continue;
             const dot = Math.max(-1, Math.min(1, a.vx * b.vx + a.vy * b.vy));
             const angleDeg = (Math.acos(dot) * 180) / Math.PI;
             if (angleDeg < 85 && angleDeg > 1) {
@@ -607,6 +611,289 @@ export function runSupplementalJlcDfmChecks(
             ? '装配间距、单面约束与电源载流线宽均满足要求'
             : `检出 ${violations.length} 处装配/载流异常`,
         standardValue: '同面器件间距≥0.15mm，满足装配留空/单面约束与 IPC-2152 载流线宽',
+        result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  // S5: smd_between_pads_trace (ban "盘中线" — traces cutting through the narrow inter-pad belly of 2-pin SMD parts)
+  {
+    const violations: ViolationCoord[] = [];
+    const seenPair = new Set<string>();
+    const segIntersectsBoxMm = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      minX: number,
+      minY: number,
+      maxX: number,
+      maxY: number,
+    ): boolean => {
+      if (Math.max(x1, x2) < minX || Math.min(x1, x2) > maxX) return false;
+      if (Math.max(y1, y2) < minY || Math.min(y1, y2) > maxY) return false;
+      if ((x1 >= minX && x1 <= maxX && y1 >= minY && y1 <= maxY) || (x2 >= minX && x2 <= maxX && y2 >= minY && y2 <= maxY)) {
+        return true;
+      }
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      let t0 = 0;
+      let t1 = 1;
+      const checks: Array<[number, number]> = [
+        [-dx, x1 - minX],
+        [dx, maxX - x1],
+        [-dy, y1 - minY],
+        [dy, maxY - y1],
+      ];
+      for (const [p, q] of checks) {
+        if (p === 0) {
+          if (q < 0) return false;
+        } else {
+          const r = q / p;
+          if (p < 0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+          } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+          }
+        }
+      }
+      return t0 <= t1;
+    };
+
+    for (const part of scene.parts) {
+      const gap = computeTwoPinSmdBodyGapNm(part);
+      if (!gap) continue;
+      const kb = gap.keepoutBox;
+      const minX = nmToMm(kb.minXNm);
+      const minY = nmToMm(kb.minYNm);
+      const maxX = nmToMm(kb.maxXNm);
+      const maxY = nmToMm(kb.maxYNm);
+      for (const tr of tracks) {
+        if (tr.layer !== gap.layer) continue;
+        if (!segIntersectsBoxMm(tr.x1, tr.y1, tr.x2, tr.y2, minX, minY, maxX, maxY)) continue;
+        const dedup = `${part.ref}|${tr.net}|${tr.layer}`;
+        if (seenPair.has(dedup)) continue;
+        seenPair.add(dedup);
+        violations.push({
+          x: round3((minX + maxX) * 0.5),
+          y: round3((minY + maxY) * 0.5),
+          id: tr.id,
+          ref: part.ref,
+          net: tr.net || undefined,
+          reason: `盘中线违规：走线 ${tr.net || tr.id}（L${tr.layer}）直接穿过两脚贴片器件 ${part.ref} 两焊盘正中间（易致阻焊桥失效/连锡/立碑风险），请拆线绕行器件外侧或换层`,
+          type: 'line',
+          locateType: 'Line',
+          severity: 'blocker',
+          ruleCode: 'smd_between_pads_trace',
+        });
+      }
+    }
+
+    results.push(
+      attachDescription({
+        number: 105,
+        code: 'smd_between_pads_trace',
+        item: '禁止贴片两焊盘间穿线（盘中线）',
+        actualValue:
+          violations.length === 0
+            ? '无走线穿越两脚贴片器件两焊盘之间'
+            : `检出 ${violations.length} 处走线穿越两脚贴片两焊盘之间（盘中线）`,
+        standardValue: '禁止铜线穿过 0201~1210/SOD/SMA 等两脚 SMD 器件两焊盘正中间',
+        result: violations.length > 0 ? 'error' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  // S6: jlc_via_to_drill_clearance (mechanical hole-wall-to-hole-wall & copper-edge clearance between
+  // vias and PTH/slot pads, NPTH mounting holes, board cutouts, and adjacent vias — EVEN ON SAME NET!)
+  {
+    const violations: ViolationCoord[] = [];
+    const seen = new Set<string>();
+    const minRoundDrillWallBlocker = Math.max(0.25, calibration.pth_2_pth.dangerMm);
+    const minRoundDrillWallWarn = Math.max(0.4, calibration.pth_2_pth.okMm);
+    const minSlotDrillWallBlocker = 0.35;
+    const minSlotDrillWallWarn = 0.5;
+    const minSlotCopperBlocker = 0.15;
+    const minVia2ViaWallBlocker = Math.max(0.2, calibration.pth_2_pth.dangerMm);
+    const minVia2ViaWallWarn = Math.max(0.25, calibration.pth_2_pth.okMm);
+
+    interface DrillTargetMm {
+      label: string;
+      ref?: string;
+      net?: string;
+      isSlotOrLarge: boolean;
+      holeMinX: number;
+      holeMinY: number;
+      holeMaxX: number;
+      holeMaxY: number;
+      cuMinX: number;
+      cuMinY: number;
+      cuMaxX: number;
+      cuMaxY: number;
+    }
+
+    const drillTargets: DrillTargetMm[] = [];
+    for (const p of pads) {
+      if (p.partDnp || !p.isDrilled) continue;
+      let holeW = p.holeWidthMm > 0 ? p.holeWidthMm : Math.max(0.3, p.widthMm - 0.4);
+      let holeH = p.holeHeightMm > 0 ? p.holeHeightMm : holeW;
+      const cuW = nmToMm(p.bounds.maxXNm - p.bounds.minXNm);
+      const cuH = nmToMm(p.bounds.maxYNm - p.bounds.minYNm);
+      if (Math.abs(holeW - holeH) > 0.02 && cuW > 0 && cuH > 0) {
+        if ((holeW > holeH) !== (cuW > cuH)) {
+          const tmp = holeW;
+          holeW = holeH;
+          holeH = tmp;
+        }
+      }
+      const isSlotOrLarge = p.isSlot || Math.max(holeW, holeH) >= 1.2 || Math.max(cuW, cuH) >= 2.0;
+      drillTargets.push({
+        label: `${p.ref}.${p.pinNumber}${isSlotOrLarge ? '(槽孔/大通孔)' : '(通孔)'}`,
+        ref: p.ref,
+        net: p.net || undefined,
+        isSlotOrLarge,
+        holeMinX: p.xMm - holeW / 2,
+        holeMaxX: p.xMm + holeW / 2,
+        holeMinY: p.yMm - holeH / 2,
+        holeMaxY: p.yMm + holeH / 2,
+        cuMinX: nmToMm(p.bounds.minXNm),
+        cuMinY: nmToMm(p.bounds.minYNm),
+        cuMaxX: nmToMm(p.bounds.maxXNm),
+        cuMaxY: nmToMm(p.bounds.maxYNm),
+      });
+    }
+
+    for (const part of scene.parts) {
+      if (part.addIntoBom === false) continue;
+      for (const h of part.holes ?? []) {
+        if (h.kind === 'copper') continue;
+        const minX = nmToMm(h.bounds.minXNm);
+        const minY = nmToMm(h.bounds.minYNm);
+        const maxX = nmToMm(h.bounds.maxXNm);
+        const maxY = nmToMm(h.bounds.maxYNm);
+        const w = maxX - minX;
+        const hh = maxY - minY;
+        if (w < 0.05 && hh < 0.05) continue;
+        const isSlotOrLarge = h.kind === 'slot' || Math.abs(w - hh) > 0.02 || Math.max(w, hh) >= 1.2;
+        drillTargets.push({
+          label: `${part.ref}(${h.kind})`,
+          ref: part.ref,
+          net: h.net || undefined,
+          isSlotOrLarge,
+          holeMinX: minX,
+          holeMinY: minY,
+          holeMaxX: maxX,
+          holeMaxY: maxY,
+          cuMinX: minX,
+          cuMinY: minY,
+          cuMaxX: maxX,
+          cuMaxY: maxY,
+        });
+      }
+    }
+
+    const cutoutEdges: LineSegment[] = [];
+    for (const bh of scene.boardHoles ?? []) {
+      cutoutEdges.push(...buildLoopEdgesMm(bh));
+    }
+
+    let minWallActual = Infinity;
+    for (const v of vias) {
+      const hr = v.holeMm / 2;
+      const vr = v.diameterMm / 2;
+      for (const dt of drillTargets) {
+        const wallGap =
+          pointToBoxDistanceMm(v.xMm, v.yMm, dt.holeMinX, dt.holeMinY, dt.holeMaxX, dt.holeMaxY) - hr;
+        const cuGap =
+          pointToBoxDistanceMm(v.xMm, v.yMm, dt.cuMinX, dt.cuMinY, dt.cuMaxX, dt.cuMaxY) - vr;
+        if (wallGap < minWallActual) minWallActual = wallGap;
+        const blockerWall = dt.isSlotOrLarge ? minSlotDrillWallBlocker : minRoundDrillWallBlocker;
+        const warnWall = dt.isSlotOrLarge ? minSlotDrillWallWarn : minRoundDrillWallWarn;
+        const copperTooTight = dt.isSlotOrLarge ? cuGap < minSlotCopperBlocker - 1e-4 : cuGap < 0.08 - 1e-4;
+        if (wallGap < warnWall - 1e-4 || copperTooTight) {
+          const key = `${v.id}|${dt.label}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const isBlocker = wallGap < blockerWall - 1e-4 || copperTooTight;
+          const sameNetNote = v.net && dt.net && v.net === dt.net ? '（虽为同网，机械钻孔/铣槽仍须留足孔壁净距防破孔，或直接连到该通孔焊盘无需另打过孔）' : '';
+          violations.push({
+            x: round3(v.xMm),
+            y: round3(v.yMm),
+            id: v.id,
+            ref: dt.ref,
+            net: v.net || dt.net || undefined,
+            reason: `过孔 ${v.id}(Ø${v.holeMm.toFixed(2)}/${v.diameterMm.toFixed(2)}mm) 距 ${dt.label} 过近：孔壁净距 ${Math.max(0, wallGap).toFixed(3)}mm（要求≥${warnWall.toFixed(2)}mm）、铜环净距 ${Math.max(0, cuGap).toFixed(3)}mm${sameNetNote}`,
+            type: 'via',
+            locateType: 'Via',
+            severity: isBlocker ? 'blocker' : 'warn',
+            ruleCode: 'jlc_via_to_drill_clearance',
+          });
+        }
+      }
+
+      if (cutoutEdges.length > 0) {
+        const cutGap = minPointToEdgesDistanceMm({ x: v.xMm, y: v.yMm }, cutoutEdges) - hr;
+        if (cutGap < minWallActual) minWallActual = cutGap;
+        if (cutGap < minSlotDrillWallWarn - 1e-4) {
+          const isBlocker = cutGap < minSlotDrillWallBlocker - 1e-4;
+          violations.push({
+            x: round3(v.xMm),
+            y: round3(v.yMm),
+            id: v.id,
+            net: v.net || undefined,
+            reason: `过孔 ${v.id} 孔壁距板内挖槽/开孔仅 ${Math.max(0, cutGap).toFixed(3)}mm < ${minSlotDrillWallWarn.toFixed(2)}mm（铣槽易崩边破孔）`,
+            type: 'via',
+            locateType: 'Via',
+            severity: isBlocker ? 'blocker' : 'warn',
+            ruleCode: 'jlc_via_to_drill_clearance',
+          });
+        }
+      }
+    }
+
+    // Via-to-via drill wall clearance (even same-net vias!)
+    for (let i = 0; i < vias.length; i++) {
+      const a = vias[i];
+      for (let j = i + 1; j < vias.length; j++) {
+        const b = vias[j];
+        const centerDist = Math.hypot(a.xMm - b.xMm, a.yMm - b.yMm);
+        const wallGap = centerDist - a.holeMm / 2 - b.holeMm / 2;
+        if (wallGap < minWallActual) minWallActual = wallGap;
+        if (wallGap < minVia2ViaWallWarn - 1e-4) {
+          const isBlocker = wallGap < minVia2ViaWallBlocker - 1e-4;
+          violations.push({
+            x: round3((a.xMm + b.xMm) / 2),
+            y: round3((a.yMm + b.yMm) / 2),
+            id: a.id,
+            net: a.net || b.net || undefined,
+            reason: `过孔 ${a.id} 与 ${b.id} 孔壁净距仅 ${Math.max(0, wallGap).toFixed(3)}mm < ${minVia2ViaWallWarn.toFixed(2)}mm（钻孔易破孔/连孔）`,
+            type: 'via',
+            locateType: 'Via',
+            severity: isBlocker ? 'blocker' : 'warn',
+            ruleCode: 'jlc_via_to_drill_clearance',
+          });
+        }
+      }
+    }
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
+    results.push(
+      attachDescription({
+        number: 106,
+        code: 'jlc_via_to_drill_clearance',
+        item: '过孔距钻孔/槽孔/安装孔净距',
+        actualValue:
+          violations.length === 0
+            ? minWallActual < Infinity
+              ? `最小孔壁净距 ${minWallActual.toFixed(3)}mm，全部安全`
+              : '无过孔/钻孔邻接风险'
+            : `检出 ${violations.length} 处过孔距钻孔/槽孔过近（最小孔壁距 ${Math.max(0, minWallActual).toFixed(3)}mm）`,
+        standardValue: `过孔孔壁距圆通孔≥${minRoundDrillWallWarn.toFixed(2)}mm / 距槽孔及大钻孔≥${minSlotDrillWallWarn.toFixed(2)}mm（同网亦须避让）`,
         result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
         ...(violations.length > 0 ? { violations } : {}),
       }),

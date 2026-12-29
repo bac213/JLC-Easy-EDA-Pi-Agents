@@ -165,38 +165,54 @@ export function extractWeavePatterns(
     }
     if (rHi.length === 1 && rLo.length === 1 && ics.length === 1 && rHi[0] !== rLo[0]) {
       const anc = ics[0];
-      const ap = findAnchorPinOnNet(anc, net.name);
-      patterns.set(rHi[0], {
-        role: 'divider_hi',
-        anchorIdx: anc,
-        anchorRef: comps[anc].ref,
-        anchorPinNumber: ap.pinNumber,
-        anchorPinSide: ap.pinSide ?? 'R',
-        pairIdx: rLo[0],
-        signalNet: net.name,
-      });
-      patterns.set(rLo[0], {
-        role: 'divider_lo',
-        anchorIdx: anc,
-        anchorRef: comps[anc].ref,
-        anchorPinNumber: ap.pinNumber,
-        anchorPinSide: ap.pinSide ?? 'R',
-        pairIdx: rHi[0],
-        signalNet: net.name,
-      });
+      // Do NOT misclassify a horizontal series gate resistor feeding a transistor/MOSFET (e.g. ENV_FILT -> R12 -> Q2.G
+      // with R13 pull-down) as a vertical `divider_hi` stacked directly above `R13` — keep R12 as a clean horizontal
+      // `series_passive` so R12.1 never sits between R12.2 and R13.1!
+      const isTransistorSeriesGate = comps[anc]?.category === 'Q' && !compHasPwr[rHi[0]];
+      if (!isTransistorSeriesGate) {
+        const ap = findAnchorPinOnNet(anc, net.name);
+        patterns.set(rHi[0], {
+          role: 'divider_hi',
+          anchorIdx: anc,
+          anchorRef: comps[anc].ref,
+          anchorPinNumber: ap.pinNumber,
+          anchorPinSide: ap.pinSide ?? 'R',
+          pairIdx: rLo[0],
+          signalNet: net.name,
+        });
+        patterns.set(rLo[0], {
+          role: 'divider_lo',
+          anchorIdx: anc,
+          anchorRef: comps[anc].ref,
+          anchorPinNumber: ap.pinNumber,
+          anchorPinSide: ap.pinSide ?? 'R',
+          pairIdx: rHi[0],
+          signalNet: net.name,
+        });
+      }
     }
   }
 
-  // 3. Series-to-rail 2-part branch (e.g. VDD -> R3 -> LED_A -> D2 -> GND power indicator)
+  // 3. Series-to-rail 2-part branch (e.g. VDD -> R3 -> LED_A -> D2 -> GND power indicator,
+  //    or bus-driven LED/load array VDD -> R15..R20 -> LED_A1..6 -> D4..D9 -> LED_K high-fanout bus)
   for (const net of nets) {
     if (net.isPower || net.isGnd || net.compIndices.length !== 2) continue;
     const [a, b] = net.compIndices;
     if (patterns.has(a) || patterns.has(b)) continue;
     if (comps[a].pins.length !== 2 || comps[b].pins.length !== 2) continue;
+    const isBottomLeg = (ci: number): boolean => {
+      if (compHasGnd[ci] && !compHasPwr[ci] && compSigNets[ci].length === 1) return true;
+      // 2-pin diode/load whose other pin feeds a shared high-fanout bus (>= 5 parts, e.g. LED_K)
+      if (!compHasPwr[ci] && !compHasGnd[ci] && compSigNets[ci].length === 2) {
+        const otherSig = compSigNets[ci].find((sn) => sn.name !== net.name);
+        if (otherSig && otherSig.compIndices.length >= 5) return true;
+      }
+      return false;
+    };
     const aIsTop = compHasPwr[a] && !compHasGnd[a] && compSigNets[a].length === 1;
-    const bIsBot = compHasGnd[b] && !compHasPwr[b] && compSigNets[b].length === 1;
+    const bIsBot = isBottomLeg(b);
     const bIsTop = compHasPwr[b] && !compHasGnd[b] && compSigNets[b].length === 1;
-    const aIsBot = compHasGnd[a] && !compHasPwr[a] && compSigNets[a].length === 1;
+    const aIsBot = isBottomLeg(a);
     if (aIsTop && bIsBot) {
       patterns.set(a, { role: 'series_rail_top', pairIdx: b, signalNet: net.name, powerNet: compPwrNets[a][0]?.name });
       patterns.set(b, { role: 'series_rail_bottom', pairIdx: a, signalNet: net.name });
@@ -218,12 +234,26 @@ export function extractWeavePatterns(
       let bestScore = -1;
       let matchedPwrNet = compPwrNets[ci][0]?.name;
 
+      const isTvsOrEsd =
+        c.category === 'TVS' ||
+        /TVS|ESD|SMBJ|SMAJ|PESD|PTVS|USBLC|SR05|TPD\dE/i.test(`${c.value} ${c.libId}`);
+
       for (const ancIdx of multiPinIndices) {
         const anc = comps[ancIdx];
         const shared = compPwrNets[ancIdx].find((n) => myPwrNames.has(n.name));
         if (!shared) continue;
-        // Prefer real ICs (LDO/MCU) over connectors, and prefer power_in/power_out pin match
-        const isIc = anc.category === 'IC' ? 1000 : anc.category === 'CONN' ? 200 : 500;
+        // ESD/TVS diodes belong right beside the external connector (CONN); decoupling caps belong beside ICs.
+        const isIc = isTvsOrEsd
+          ? anc.category === 'CONN'
+            ? 1200
+            : anc.category === 'IC'
+              ? 800
+              : 500
+          : anc.category === 'IC'
+            ? 1000
+            : anc.category === 'CONN'
+              ? 200
+              : 500;
         const score = isIc + Math.min(200, anc.pins.length * 4);
         if (score > bestScore) {
           bestScore = score;
@@ -266,10 +296,13 @@ export function extractWeavePatterns(
     }
 
     if (!compHasPwr[ci] && !compHasGnd[ci] && compSigNets[ci].length >= 1) {
-      // Series passive (R/L/FB/D/C) connected to a multi-pin anchor on one side
+      // Series passive (R/L/FB/D/C) connected to a multi-pin anchor on one side.
+      // Skip high-fanout bus nets (>= 5 components, e.g. LED_K feeding 6 LEDs from Q2) so a bus-fed
+      // passive/LED array stays an independent array block decoupled by NetPort instead of bloating the driver IC block!
       let bestAnc = -1;
       let bestSig = '';
       for (const snet of compSigNets[ci]) {
+        if (snet.compIndices.length >= 5) continue;
         const ancCands = snet.compIndices.filter((x) => multiPinSet.has(x));
         if (ancCands.length > 0) {
           ancCands.sort((a, b) => comps[b].pins.length - comps[a].pins.length || a - b);
@@ -634,17 +667,25 @@ function clusterDraftBlocks(
 
   // 1. High-affinity signal-connected component pairs from Draft's block_pair_logits.
   //    Never fuse two independent primary IC/CONN anchors solely across a NetPort-policy net
-  //    (e.g. U1 CD4060 <-> U2 74HC74 via CLK_2HZ port, U2 <-> U3 via SYS_RST_N port):
-  //    keeping port-coupled functional modules in distinct logical blocks prevents mega-block crowding!
+  //    (e.g. U1 CD4060 <-> U2 74HC74 via CLK_2HZ port, U2 <-> U3 via SYS_RST_N port), AND never fuse
+  //    a primary anchor with a high-fanout passive/LED array (>= 3 2-pin branches on a >= 5-part bus like LED_K)
+  //    so the array forms its own clean block decoupled via NetPort!
   const pairs: Array<{ p: number; u: number; v: number }> = [];
+  const busArrayGroups: number[][] = [];
   for (const net of nets) {
     if (net.isPower || net.isGnd || net.compIndices.length > 10) continue;
-    const isPortNet = Boolean(portPolicyNetNames?.has(net.name));
+    const isPortNet = Boolean(portPolicyNetNames?.has(net.name)) || net.compIndices.length >= 5;
+    const arrayMembers = net.compIndices.filter((ci) => !isPrimaryAnchor(ci) && comps[ci]?.pins.length === 2);
+    const isAnchorToBusArray = isPortNet && arrayMembers.length >= 3;
+    if (isAnchorToBusArray) {
+      busArrayGroups.push(arrayMembers);
+    }
     for (let a = 0; a < net.compIndices.length; a++) {
       for (let b = a + 1; b < net.compIndices.length; b++) {
         const u = net.compIndices[a];
         const v = net.compIndices[b];
         if (isPortNet && isPrimaryAnchor(u) && isPrimaryAnchor(v)) continue;
+        if (isAnchorToBusArray && (isPrimaryAnchor(u) !== isPrimaryAnchor(v))) continue;
         const logit = 0.5 * (blockPairLogits[u * nTot + v] + blockPairLogits[v * nTot + u]);
         pairs.push({ p: sigmoid(logit), u, v });
       }
@@ -665,6 +706,10 @@ function clusterDraftBlocks(
     if (p < threshold) break;
     union(u, v, false);
   }
+  // Keep symmetric bus-array branches (e.g. D4..D9 on LED_K) together in one array block
+  for (const grp of busArrayGroups) {
+    for (let i = 1; i < grp.length; i++) union(grp[0], grp[i], false);
+  }
 
   // 2. Absorb Weave satellites into their anchor's block (so decoupling caps / pull-ups / dividers never fragment!)
   for (const [ci, pinfo] of patterns.entries()) {
@@ -673,6 +718,36 @@ function clusterDraftBlocks(
     }
     if (pinfo.pairIdx !== undefined && pinfo.pairIdx >= 0 && pinfo.pairIdx < nC) {
       union(ci, pinfo.pairIdx, true);
+    }
+  }
+
+  // 2b. Pair dedicated single-host driver/protection MOSFETs (`Q`, <= 6 pins, e.g. 8205A driven by DW01's OD/OC)
+  //     into their host IC's logical block so tightly coupled IC+MOS stages never split across separate boxes!
+  for (let qi = 0; qi < nC; qi++) {
+    const q = comps[qi];
+    if (q.category !== 'Q' || q.pins.length > 6) continue;
+    const extHostIcs = new Set<number>();
+    let hasExternalNonIcAnchor = false;
+    let sharedSignalNetCount = 0;
+    for (const net of nets) {
+      if (net.isPower || net.isGnd || net.isNegRail || net.compIndices.length > 6) continue;
+      if (!net.compIndices.includes(qi)) continue;
+      const others = net.compIndices.filter((idx) => idx !== qi);
+      if (others.length === 0) continue;
+      sharedSignalNetCount++;
+      for (const oi of others) {
+        const oc = comps[oi];
+        if (oc.category === 'IC') extHostIcs.add(oi);
+        else if (oc.category === 'CONN' || oc.category === 'Q') hasExternalNonIcAnchor = true;
+      }
+    }
+    if (sharedSignalNetCount >= 1 && !hasExternalNonIcAnchor && extHostIcs.size === 1) {
+      const [hostIc] = extHostIcs;
+      const rq = find(qi);
+      const rh = find(hostIc);
+      if (rq !== rh && sizes[rq] + sizes[rh] <= Math.min(12, maxBlockSize)) {
+        union(hostIc, qi, false);
+      }
     }
   }
 

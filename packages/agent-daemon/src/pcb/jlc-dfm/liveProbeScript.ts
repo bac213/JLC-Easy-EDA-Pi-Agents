@@ -19,7 +19,7 @@ export function buildHeadlessJlcOrderDfmScript(opts?: {
   return `
 const out = {
   nativeDfm: { available: false, buildType: 'unknown', reason: 'not_probed', checked: false, issues: [] },
-  liveMetadata: { silkTexts: [], blindViaIds: [], buriedViaIds: [] },
+  liveMetadata: { silkTexts: [], silkLines: [], blindViaIds: [], buriedViaIds: [] },
 };
 
 if (${probeNative ? 'true' : 'false'}) {
@@ -69,11 +69,22 @@ if (${collectMeta ? 'true' : 'false'}) {
   const milToMm = (m) => Number(m) * 0.0254;
   try {
     const texts = [];
+    const silkLines = [];
+    const compRefById = new Map();
+    if (eda.pcb_PrimitiveComponent && typeof eda.pcb_PrimitiveComponent.getAll === 'function') {
+      const comps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+      for (const c of comps) {
+        const cid = String(c.getState_PrimitiveId ? c.getState_PrimitiveId() : '');
+        const cref = String(c.getState_Designator ? c.getState_Designator() : '');
+        if (cid && cref) compRefById.set(cid, cref);
+      }
+    }
     if (eda.pcb_PrimitiveString && typeof eda.pcb_PrimitiveString.getAll === 'function') {
       const strings = (await eda.pcb_PrimitiveString.getAll()) || [];
       for (const s of strings) {
         const fsMil = Number(s.getState_FontSize ? s.getState_FontSize() : 0) || 0;
         const lwMil = Number(s.getState_LineWidth ? s.getState_LineWidth() : 0) || 0;
+        const layerNum = Number(s.getState_Layer ? s.getState_Layer() : 3) || 3;
         if (fsMil <= 0) continue;
         texts.push({
           id: String(s.getState_PrimitiveId ? s.getState_PrimitiveId() : ''),
@@ -81,7 +92,14 @@ if (${collectMeta ? 'true' : 'false'}) {
           yMm: milToMm(s.getState_Y ? s.getState_Y() : 0),
           fontSizeMm: milToMm(fsMil),
           lineWidthMm: milToMm(lwMil),
-          text: String(s.getState_Text ? s.getState_Text() : '').slice(0, 32),
+          text: String(s.getState_Text ? s.getState_Text() : '').slice(0, 48),
+          layer: layerNum,
+          mirror: Boolean(s.getState_Mirror ? s.getState_Mirror() : false),
+          visible: true,
+          rotationDeg: Number(s.getState_Rotation ? s.getState_Rotation() : 0) || 0,
+          alignMode: Number(s.getState_AlignMode ? s.getState_AlignMode() : 5) || 5,
+          reverse: Boolean(s.getState_Reverse ? s.getState_Reverse() : false),
+          kind: 'string',
         });
         if (texts.length >= 400) break;
       }
@@ -91,9 +109,12 @@ if (${collectMeta ? 'true' : 'false'}) {
       for (const a of attrs) {
         const key = String(a.getState_Key ? a.getState_Key() : '');
         if (key !== 'Designator') continue;
+        const visible = a.getState_ValueVisible ? Boolean(a.getState_ValueVisible()) : true;
         const fsMil = Number(a.getState_FontSize ? a.getState_FontSize() : 0) || 0;
         const lwMil = Number(a.getState_LineWidth ? a.getState_LineWidth() : 0) || 0;
+        const layerNum = Number(a.getState_Layer ? a.getState_Layer() : 3) || 3;
         if (fsMil <= 0) continue;
+        const parentId = String(a.getState_ParentPrimitiveId ? a.getState_ParentPrimitiveId() : '');
         texts.push({
           id: String(a.getState_PrimitiveId ? a.getState_PrimitiveId() : ''),
           xMm: milToMm(a.getState_X ? a.getState_X() : 0),
@@ -101,11 +122,35 @@ if (${collectMeta ? 'true' : 'false'}) {
           fontSizeMm: milToMm(fsMil),
           lineWidthMm: milToMm(lwMil),
           text: String(a.getState_Value ? a.getState_Value() : '').slice(0, 32),
+          layer: layerNum,
+          mirror: Boolean(a.getState_Mirror ? a.getState_Mirror() : false),
+          visible,
+          rotationDeg: Number(a.getState_Rotation ? a.getState_Rotation() : 0) || 0,
+          alignMode: Number(a.getState_AlignMode ? a.getState_AlignMode() : 5) || 5,
+          ownerId: parentId || undefined,
+          ownerRef: parentId ? compRefById.get(parentId) : undefined,
+          kind: 'designator',
         });
-        if (texts.length >= 600) break;
+        if (texts.length >= 800) break;
+      }
+    }
+    if (eda.pcb_PrimitivePolyline && typeof eda.pcb_PrimitivePolyline.getAll === 'function') {
+      for (const lyr of [3, 4]) {
+        const polys = (await eda.pcb_PrimitivePolyline.getAll(undefined, lyr)) || [];
+        for (const pl of polys) {
+          const lwMil = Number(pl.getState_LineWidth ? pl.getState_LineWidth() : 0) || 0;
+          if (lwMil <= 0) continue;
+          silkLines.push({
+            id: String(pl.getState_PrimitiveId ? pl.getState_PrimitiveId() : ''),
+            layer: lyr,
+            lineWidthMm: milToMm(lwMil),
+          });
+          if (silkLines.length >= 600) break;
+        }
       }
     }
     out.liveMetadata.silkTexts = texts;
+    out.liveMetadata.silkLines = silkLines;
   } catch {}
   try {
     if (eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.getAll === 'function') {

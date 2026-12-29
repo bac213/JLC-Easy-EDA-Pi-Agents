@@ -27,7 +27,7 @@ export async function handlePartsSearchRoutes(
           basic_only: body.basic_only === true,
           in_stock_only: body.in_stock_only === true,
           limit: typeof body.limit === 'number' ? body.limit : 6,
-          inspect_eda_lib: body.inspect_eda_lib === true,
+          ...(typeof body.inspect_eda_lib === 'boolean' ? { inspect_eda_lib: body.inspect_eda_lib } : {}),
           ...(typeof body.include_radar === 'boolean' ? { include_radar: body.include_radar } : {}),
           ...(typeof body.radar_limit === 'number' ? { radar_limit: body.radar_limit } : {}),
         });
@@ -91,6 +91,10 @@ export async function handlePartsSearchRoutes(
         const isExactLcscQuery = /^C\d{3,}$/i.test(rawQueryStr);
         const explicitSeriesFilter = typeof body.series_id === 'string' && body.series_id.trim().length > 0;
         const vectorFusionByLcsc = new Map<string, { score: number; mode?: string }>();
+        // 复用首轮在本地 SQL 零命中时已算好的种子向量结果，避免兜底水合阶段对同一 query 重复跑第二遍 ONNX/向量扫描
+        let cachedEmptySqlVecRefs:
+          | Awaited<ReturnType<typeof memory.searchVectorSeriesRefs>>
+          | undefined;
         if (
           scope === 'all' &&
           rawQueryStr &&
@@ -100,6 +104,7 @@ export async function handlePartsSearchRoutes(
           filters.length === 0
         ) {
           try {
+            const hadZeroLocalSqlHits = qRes.results.length === 0;
             const catPrefixes = resolveCatalogPrefixes(typeof body.catalog === 'string' ? body.catalog : undefined);
             const distinctLexCats = Array.from(
               new Set(qRes.results.map((r) => r.catalog_code).filter(Boolean)),
@@ -113,7 +118,7 @@ export async function handlePartsSearchRoutes(
 
             // 短纯型号串若跨多品类命中（如搜 "9013" 同时出 LDO + BJT），不跑无分区自由向量，避免跨品类噪音
             const shouldFuseVectors =
-              qRes.results.length === 0 ||
+              hadZeroLocalSqlHits ||
               Boolean(targetCatCode) ||
               catPrefixes.length > 0 ||
               hasNaturalLanguage;
@@ -121,6 +126,8 @@ export async function handlePartsSearchRoutes(
             if (shouldFuseVectors) {
               const primaryAnchor =
                 singleLexCat && qRes.results.length > 0 ? qRes.results[0] : undefined;
+              const guessedAnchorMpn =
+                !primaryAnchor && /^[A-Z0-9_-]{3,24}$/i.test(rawQueryStr) ? rawQueryStr : undefined;
               const vecRefs = await memory.searchVectorSeriesRefs({
                 query: rawQueryStr,
                 catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
@@ -132,9 +139,14 @@ export async function handlePartsSearchRoutes(
                       anchorMpn: primaryAnchor.model,
                       excludeSeriesId: primaryAnchor.series_id,
                     }
-                  : {}),
+                  : guessedAnchorMpn
+                    ? { anchorMpn: guessedAnchorMpn }
+                    : {}),
                 limit: Math.min(12, Math.max(6, queryLimit - qRes.results.length)),
               });
+              if (hadZeroLocalSqlHits) {
+                cachedEmptySqlVecRefs = vecRefs;
+              }
 
               const seenIds = new Set(qRes.results.map((r) => r.lcsc_id));
               const seenSeries = new Set(qRes.results.map((r) => r.series_id).filter(Boolean));
@@ -288,12 +300,14 @@ export async function handlePartsSearchRoutes(
           try {
             const vecRefs = hasExactPassiveValueFilter
               ? []
-              : await memory.searchVectorSeriesRefs({
-                  query: rawQueryStr || liveSeedQuery,
-                  catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
-                  anchorMpn: rawQueryStr && /^[A-Z0-9_-]{3,24}$/i.test(rawQueryStr) ? rawQueryStr : undefined,
-                  limit: Math.min(Math.max(queryLimit, 6), 12),
-                });
+              : cachedEmptySqlVecRefs !== undefined
+                ? cachedEmptySqlVecRefs
+                : await memory.searchVectorSeriesRefs({
+                    query: rawQueryStr || liveSeedQuery,
+                    catalog: typeof body.catalog === 'string' ? body.catalog : undefined,
+                    anchorMpn: rawQueryStr && /^[A-Z0-9_-]{3,24}$/i.test(rawQueryStr) ? rawQueryStr : undefined,
+                    limit: Math.min(Math.max(queryLimit, 6), 12),
+                  });
             if (vecRefs.length > 0) {
               const headRefs = vecRefs.slice(0, MAX_LIVE_HYDRATE);
               const tailRefs = vecRefs.slice(MAX_LIVE_HYDRATE);

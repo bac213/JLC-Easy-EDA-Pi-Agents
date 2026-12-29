@@ -269,6 +269,7 @@ export async function startDaemon(
     'pcb_floorplan',
     'pcb_layout',
     'pcb_review',
+    'pcb_silkscreen',
     'general',
   ] as const;
   const PCB_CONSTRAINTS_READ_ROLES = [
@@ -278,6 +279,7 @@ export async function startDaemon(
     'pcb_floorplan',
     'pcb_layout',
     'pcb_review',
+    'pcb_silkscreen',
     'general',
   ] as const;
   const PCB_GATE_ACTION_POLICIES: Record<

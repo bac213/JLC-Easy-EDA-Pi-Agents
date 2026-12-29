@@ -111,6 +111,16 @@ export interface EdaToolRuntime {
       gate_action: string;
       verdict?: string;
       summary: string;
+      review_stage?: "land_placement" | "electrical_signoff" | "final_export";
+      recommended_scope?: string;
+      round?: number;
+      copper_revision?: number;
+      silk_revision?: number;
+      report_md_path?: string;
+      contract_json_path?: string;
+      open_blockers?: unknown[];
+      waived_count?: number;
+      gate_snapshot?: Record<string, string>;
     },
     signal?: AbortSignal,
   ): Promise<boolean>;
@@ -696,7 +706,12 @@ export function createToolRuntime(
     postJson,
     postPinionJson,
     notifyPcbParent: async (cwd, payload, signal) => {
-      if (!env.currentSessionId || (env.agentRole !== "pcb_layout" && env.agentRole !== "pcb_review")) {
+      if (
+        !env.currentSessionId ||
+        (env.agentRole !== "pcb_layout" &&
+          env.agentRole !== "pcb_review" &&
+          env.agentRole !== "pcb_silkscreen")
+      ) {
         return false;
       }
       try {

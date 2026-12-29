@@ -531,7 +531,16 @@ export async function placeSinglePinFlag(
   }
 
   // Case 2: Explicit stub requested — honor it if electrically safe & inside sheet, otherwise auto-correct to prevent shorts/out-of-sheet!
-  if (stubOpt !== undefined) {
+  // Guardrail: if caller explicitly locked the OPPOSITE vertical orientation on a vertical pin (e.g. `orientation: "up"`
+  // on a downward `270°` pin like R8.1, or `orientation: "down"` on an upward `90°` pin), NEVER place a straight stub
+  // whose upright symbol pokes backwards into the component body — fall through to Case 3's safe side-hook!
+  const epRotNormPre = normalizeRotation90(ep.rotation);
+  const isOpposingVerticalLock =
+    ep.hasPinDirection &&
+    lockOrientation &&
+    forcedDir !== undefined &&
+    ((epRotNormPre === 270 && forcedDir === 90) || (epRotNormPre === 90 && forcedDir === 270));
+  if (stubOpt !== undefined && !isOpposingVerticalLock) {
     const reqX = roundHalf(ep.x + vec.dx * stubLen);
     const reqY = roundHalf(ep.y + vec.dy * stubLen);
     const reqSegOk = stubLen === 0 || segmentClearForStub(ctx, ep, ep, { x: reqX, y: reqY }, net);
@@ -755,6 +764,126 @@ export async function placeSinglePinFlag(
       };
 
       if (await tryDownwardVccUprightHook()) {
+        return;
+      }
+    }
+
+    // 3c. Upward (90°) pins carrying GND/AGND/PGND (e.g. connector top mounting shield pin J2.3):
+    //     route a clean orthogonal side-hook (short rise 10~20 -> horizontal jog clearing owner body/text
+    //     -> vertical drop DOWN with upright rot=0° GND) instead of leaving an upside-down sky-pointing GND!
+    const isGndKind = kind === 'GND' || kind === 'AGND' || kind === 'PGND';
+    const userLockedDown = lockOrientation && forcedDir === 270;
+    const userLockedNonDown = lockOrientation && forcedDir !== 270;
+    const pinMetaUp =
+      epRotNorm === 90 && isGndKind ? ctx.pinByCoordKey.get(`${ep.x},${ep.y}`) : undefined;
+    const ownerObsUp = pinMetaUp
+      ? ctx.obstacles.find((o) => o.primitiveId === pinMetaUp.primitiveId)
+      : undefined;
+    const isVertical2PinPassiveUp = Boolean(
+      ownerObsUp &&
+        ownerObsUp.pinCount === 2 &&
+        ownerObsUp.fullBBox.maxY - ownerObsUp.fullBBox.minY >
+          ownerObsUp.fullBBox.maxX - ownerObsUp.fullBBox.minX,
+    );
+    const upwardGndEligible =
+      ep.hasPinDirection &&
+      epRotNorm === 90 &&
+      isGndKind &&
+      !userExplicitRot &&
+      !userLockedNonDown &&
+      (!isVertical2PinPassiveUp || userLockedDown);
+    if (upwardGndEligible) {
+      const tryUpwardGndDownwardHook = async (): Promise<boolean> => {
+        const bodyMinX = ownerObsUp ? ownerObsUp.bodyBBox.minX : ep.x - 15;
+        const bodyMaxX = ownerObsUp ? ownerObsUp.bodyBBox.maxX : ep.x + 15;
+        const bodyMinY = ownerObsUp ? ownerObsUp.bodyBBox.minY : ep.y - 30;
+        const rightClear = Math.max(0, bodyMaxX - ep.x);
+        const leftClear = Math.max(0, ep.x - bodyMinX);
+        const sideDirs: Array<1 | -1> = rightClear <= leftClear ? [1, -1] : [-1, 1];
+        // Try rise=20/30 with drop=10/20 first so upright downward GND clears right-side component labels
+        // (e.g. J2 "WAFER-PH2.0-2PWB") cleanly above the text without falling back to text overlap!
+        const riseLens = [20, 30, 10];
+        const downRot = flagRotationAlongWire(kind, 270); // 0° upright downward GND
+
+        const attemptHook = async (
+          forbidForeignCross: boolean,
+          forbidBoxCut: boolean,
+          checkCompText: boolean,
+        ): Promise<boolean> => {
+          for (const riseLen of riseLens) {
+            const riseY = roundHalf(ep.y + riseLen);
+            const risePt: Point2D = { x: ep.x, y: riseY };
+            if (!isPointInsideSheet(ctx, risePt.x, risePt.y)) continue;
+            if (!segmentClearForStub(ctx, ep, ep, risePt, net)) continue;
+            if (forbidBoxCut && segmentCutsUsedFlagOrPort(ctx, ep, ep, risePt)) continue;
+            if (forbidForeignCross && segmentCrossesForeignWire(ctx, [ep], ep, risePt, net)) continue;
+
+            const belowBodyDrop = Math.max(20, Math.ceil((riseY - (bodyMinY - 10)) / 10) * 10);
+            const drops = Array.from(
+              new Set(
+                [10, 20, 30, 40, 50, belowBodyDrop, belowBodyDrop + 10].filter(
+                  (d) => d >= 10 && d <= 140,
+                ),
+              ),
+            );
+
+            for (const dirX of sideDirs) {
+              const edgeClear = dirX > 0 ? rightClear : leftClear;
+              const minClearSide = Math.ceil((edgeClear + 20) / 10) * 10;
+              const sideDists = Array.from(
+                new Set(
+                  [20, 30, 40, 50, 60, 70, 80, minClearSide, minClearSide + 10, minClearSide + 20].filter(
+                    (d) => d >= 20 && d <= 120,
+                  ),
+                ),
+              ).sort((a, b) => a - b);
+
+              for (const sideDist of sideDists) {
+                const sideX = roundHalf(ep.x + dirX * sideDist);
+                const cornerPt: Point2D = { x: sideX, y: riseY };
+                if (!isPointInsideSheet(ctx, cornerPt.x, cornerPt.y)) continue;
+                if (!segmentClearForStub(ctx, ep, risePt, cornerPt, net)) continue;
+                if (forbidBoxCut && segmentCutsUsedFlagOrPort(ctx, ep, risePt, cornerPt)) continue;
+                if (forbidForeignCross && segmentCrossesForeignWire(ctx, [ep], risePt, cornerPt, net)) continue;
+
+                for (const drop of drops) {
+                  const tipY = roundHalf(riseY - drop);
+                  const tipPt: Point2D = { x: sideX, y: tipY };
+                  if (!isPointInsideSheet(ctx, tipPt.x, tipPt.y)) continue;
+                  if (!segmentClearForStub(ctx, ep, cornerPt, tipPt, net)) continue;
+                  if (forbidBoxCut && segmentCutsUsedFlagOrPort(ctx, ep, cornerPt, tipPt)) continue;
+                  if (forbidForeignCross && segmentCrossesForeignWire(ctx, [ep], cornerPt, tipPt, net)) continue;
+
+                  const fbox = estimateFlagBBox(kind, sideX, tipY, downRot, net);
+                  if (segIntersectsBox(ep, risePt, fbox) || segIntersectsBox(risePt, cornerPt, fbox)) continue;
+                  if (!hasFlagCollision(ctx, ep, kind, sideX, tipY, downRot, net, undefined, checkCompText)) {
+                    await createWireSeg(
+                      ctx,
+                      [
+                        [ep.x, ep.y, risePt.x, risePt.y],
+                        [risePt.x, risePt.y, cornerPt.x, cornerPt.y],
+                        [cornerPt.x, cornerPt.y, tipPt.x, tipPt.y],
+                      ],
+                      undefined,
+                      net,
+                    );
+                    await createFlagAt(ctx, kind, net, sideX, tipY, downRot, sourceLabel, false);
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+          return false;
+        };
+
+        if (await attemptHook(true, true, true)) return true;
+        if (await attemptHook(false, true, true)) return true;
+        if (await attemptHook(false, true, false)) return true;
+        return false;
+      };
+
+      if (await tryUpwardGndDownwardHook()) {
         return;
       }
     }

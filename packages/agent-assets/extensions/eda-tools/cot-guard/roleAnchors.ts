@@ -495,11 +495,26 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
         "",
         `<${COT_PLAN_TAG}>`,
         `├── [编排/施工锚点]: ${sub}；现在停在板框约束、局部成块调度、宏观拼板、跨块布线铺铜，还是终审打回的分级修复？`,
-        `├── [边界与策略]: 难块派 pcb_layout，拼板收敛交 pcb_review 落盘；实板布线/铺铜/丝印/轻度返工用 route.*/via.*/pour.*/silk.*/cli_script 精准解决，重度结构缺陷退回沙盘重排。`,
+        `├── [边界与策略]: 难块派 pcb_layout，拼板收敛交 pcb_review 落盘；实板布线/铺铜/电气返工用 route.*/via.*/pour.*/cli_script 精准解决，电气全部签收后再 ask_user 决定是否派 pcb_silkscreen，重度结构缺陷退回沙盘重排。`,
         `└── [开始动手]: 下一条约束 / 拼板 / 布线铺铜 / 派发调用。`,
         `</${COT_PLAN_TAG}>`,
         "",
         `抓稳节奏，直接动手。`,
+      ].join("\n");
+    }
+
+    case "pcb_silkscreen": {
+      const detail = issues || "先看双面丝印专项预演图与空白区";
+      return [
+        `收到系统通报。当前在做 PCB 丝印与板面美工（${scene}；${detail}），铜皮已锁定零电气风险，先跑确定性工具看专图比盲猜坐标快得多：`,
+        "",
+        `<${COT_PLAN_TAG}>`,
+        `├── [丝印锚点]: ${scene}；现在处于位号整理、接口/铭牌标注、SVG 图案绘制，还是丝印 DFM 精修收口？（${detail}）。`,
+        `├── [视觉闭环]: 先用 silk.auto_designators / silk.auto_annotations / silk.draw_svg 出预演图看红框与构图，仅用 silk.annotate 精修少数冲突点，最后跑 eda_pcb_dfm_check(scope="silkscreen") 与真板 screenshot 确认吧？`,
+        `└── [开始动手]: 下一条 silk.* / eda_pcb_dfm_check / screenshot 工具调用。`,
+        `</${COT_PLAN_TAG}>`,
+        "",
+        `看图精修，直接动手。`,
       ].join("\n");
     }
 

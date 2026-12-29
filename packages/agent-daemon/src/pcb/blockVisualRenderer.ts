@@ -618,7 +618,7 @@ export async function renderLocalBlockColorPng(args: {
         ? ` | Route=${variant.previewRoute.status ?? 'err'}(0/${variant.previewRoute.totalConns})`
         : ` | Route=${variant.previewRoute.routedConns}/${variant.previewRoute.totalConns} ${variant.previewRoute.viaCount}via`
       : '';
-    const dualTag = isDualPanel ? '  [DUAL-SIDE T+B]' : '';
+    const dualTag = isDualPanel ? '  [DUAL-SIDE T+B]' : hasBottomParts && !hasTopParts ? '  [BOTTOM L2 · Thru-View]' : '';
     ctx.fillText(
       `BLOCK ${args.block.blockId} [${args.block.strategy ?? 'block'}]${dualTag}  ${variant.aabb.width.toFixed(1)}×${variant.aabb.height.toFixed(1)}mm  fill=${Math.round(variant.fillRatio * 100)}%${judgePart}${routePart}`,
       panels[0].plotLeft,

@@ -343,7 +343,12 @@ test('3. Library 5 progressive L1/L2/L3 RAG + isolated Worker sandbox security, 
   const store = new PcbToolLibraryStore(dbPath);
   try {
     const count = store.registerBuiltins(BUILTIN_PCB_TOOLS);
-    assert.equal(count, 28, 'All 28 built-in PCB Script Tool Library tools (19 solvers + 9 CLI recipes including route.gloss_tracks, route.ripup_nets, via.nudge_off_pad & via.resize) must register');
+    assert.equal(
+      count,
+      BUILTIN_PCB_TOOLS.length,
+      `All ${BUILTIN_PCB_TOOLS.length} built-in PCB Script Tool Library tools must register`,
+    );
+    assert.ok(count >= 34, `Expected >= 34 built-in PCB tools (including via.add, via.stitch_gnd & silk.*), got ${count}`);
     for (const cliId of [
       'cli.open_or_switch_pcb',
       'cli.layers_stackup_read',
@@ -645,7 +650,7 @@ function makeLiveMockCanvasCli(opts = {}) {
       importChanges: async () => true,
       getCalculatingRatlineStatus: async () => ({ status: 'active' }),
       startCalculatingRatline: async () => true,
-      getRatlines: async () => ({ items: [{ net: 'UART_TX', from: 'U1.3', to: 'J1.2' }], nextCursor: '' }),
+      getRatlines: async () => ({ items: ratlines.slice(), nextCursor: '' }),
     },
     pcb_Drc: {
       checkDetailed: async () => ({
@@ -881,7 +886,8 @@ function makeLiveMockCanvasCli(opts = {}) {
     },
   };
 
-  return { cli, comps, tracks, vias, pours, holes, regions, getCopperRebuilds: () => copperRebuilds };
+  const ratlines = [{ net: 'UART_TX', from: 'U1.3', to: 'J1.2' }];
+  return { cli, comps, tracks, vias, pours, holes, regions, ratlines, getCopperRebuilds: () => copperRebuilds };
 }
 
 test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loop & strict 3-role RBAC', async () => {
@@ -931,6 +937,7 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     const fpToken = await regRole('pcb_floorplan', 'sess-v9-fp');
     const layToken = await regRole('pcb_layout', 'sess-v9-lay');
     const revToken = await regRole('pcb_review', 'sess-v9-rev');
+    const silkToken = await regRole('pcb_silkscreen', 'sess-v9-silk');
 
     // Write authoritative schematic handoff brief (.eda-agent/pcb-brief.yaml) matching PcbBriefSchema
     // (after first confirming review_staged fails closed when brief is missing!)
@@ -1190,7 +1197,8 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
       { action: 'apply', staged_id: packStaged.data.staged_id, cwd: tmpWs },
       revToken,
     );
-    assert.equal(failClosedApply.status, 400, 'applyStagedPatch MUST refuse landing without valid pcb-brief.yaml');
+    assert.equal(failClosedApply.status, 409, 'Gate 2 MUST refuse landing when review_staged ready_to_land=false');
+    assert.equal(failClosedApply.data.code, 'staged_not_ready_to_land');
 
     // Audit P0-1 / P0-3 / P1-3 regressions:
     // 1) cli_script lexical sandbox escape (__rawEda / global this) MUST be blocked!
@@ -1289,10 +1297,18 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     assert.equal(mock.pours.size, 1);
     assert.ok(mock.getCopperRebuilds() >= 1);
 
-    const silk = await post(
+    // Dedicated P5 silkscreen RBAC: pcb_floorplan is 403-blocked from silk.*; pcb_silkscreen owns silk.auto_designators
+    const fpSilkDenied = await post(
       '/api/eda/pcb/tools/run',
       { tool_id: 'silk.auto_designators', apply: true, cwd: tmpWs },
       fpToken,
+    );
+    assert.equal(fpSilkDenied.status, 403, 'pcb_floorplan MUST be 403-blocked from P5 silk.* tools');
+
+    const silk = await post(
+      '/api/eda/pcb/tools/run',
+      { tool_id: 'silk.auto_designators', apply: true, cwd: tmpWs },
+      silkToken,
     );
     assert.equal(silk.status, 200);
     assert.equal(silk.data.applied, true);
@@ -1310,6 +1326,55 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     const shot = await post('/api/eda/pcb/patch', { action: 'screenshot', cwd: tmpWs }, revToken);
     assert.equal(shot.status, 200);
     assert.equal(shot.data.hasImage, true);
+
+    // Gate 5: export MUST be 409-blocked before electrical_signoff passes on current copper_revision
+    const prematureExp = await post('/api/eda/pcb/patch', { action: 'export', export_kind: 'gerber', cwd: tmpWs }, revToken);
+    assert.equal(prematureExp.status, 409);
+    assert.equal(prematureExp.data.code, 'export_requires_electrical_signoff');
+
+    // Gate 3: electrical_signoff=pass MUST be 409-blocked while official ratlines=1 (RAT-001 non-waivable!)
+    const dfmRes = await post('/api/eda/pcb/dfm', { scope: 'electrical', cwd: tmpWs }, revToken);
+    assert.equal(dfmRes.status, 200);
+    const simRes = await post('/api/eda/pcb/simulate', { cwd: tmpWs }, revToken);
+    assert.equal(simRes.status, 200);
+    const dfmWaivers = (dfmRes.data.findings ?? [])
+      .filter((f) => f.severity === 'blocker')
+      .map((f) => ({ finding_id: f.id, rule_code: f.code, reason: '测试用最小单件Mock画布豁免项，非真实板卡缺陷' }));
+    const simWaivers = (simRes.data.findings ?? [])
+      .filter((f) => f.severity === 'blocker')
+      .map((f) => ({ finding_id: f.id, rule_code: f.code, reason: '测试用最小单件Mock仿真豁免项，非真实板卡缺陷' }));
+    const blockedSignoff = await post(
+      '/api/eda/pcb/review/submit',
+      {
+        review_stage: 'electrical_signoff',
+        verdict: 'pass',
+        summary: '尝试带未通飞线强签',
+        waivers: [...dfmWaivers, ...simWaivers],
+        cwd: tmpWs,
+      },
+      revToken,
+    );
+    assert.equal(blockedSignoff.status, 409, 'Gate 3 MUST block pass while official ratlines > 0');
+    assert.equal(blockedSignoff.data.code, 'electrical_signoff_gate_blocked');
+
+    // Clear last ratline (simulating completed routing), re-verify ratlines=0, then signoff + export unlock!
+    mock.ratlines.length = 0;
+    const ratClean = await post('/api/eda/pcb/patch', { action: 'ratlines', cwd: tmpWs }, revToken);
+    assert.equal(ratClean.status, 200);
+    assert.equal(ratClean.data.unroutedCount, 0);
+    const signoff = await post(
+      '/api/eda/pcb/review/submit',
+      {
+        review_stage: 'electrical_signoff',
+        verdict: 'pass',
+        summary: 'v9 端到端测试电气四重终审签收通过',
+        waivers: [...dfmWaivers, ...simWaivers],
+        cwd: tmpWs,
+      },
+      revToken,
+    );
+    assert.equal(signoff.status, 200, `signoff failed: ${JSON.stringify(signoff.data)}`);
+    assert.equal(signoff.data.electrical_signoff_passed, true);
 
     const exp = await post('/api/eda/pcb/patch', { action: 'export', export_kind: 'gerber', cwd: tmpWs }, revToken);
     assert.equal(exp.status, 200);

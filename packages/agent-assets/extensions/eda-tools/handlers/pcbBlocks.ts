@@ -442,122 +442,13 @@ export async function executeEdaPcbPatch(
       rt.pcbTurn.lastStagedId ||
       "pcb-review";
     if (stagedId !== "pcb-review") rt.pcbTurn.lastStagedId = stagedId;
-    const act = params.action;
-    if (act === "review_staged" && typeof rest.ready_to_land === "boolean") {
-      const rawVerdict = String(rest.verdict ?? (rest.ready_to_land ? "pass" : "fail"))
-        .trim()
-        .toLowerCase();
-      if (!rest.ready_to_land || rawVerdict === "fail" || rawVerdict === "needs_fix" || rawVerdict === "blocked") {
-        rt.pcbTurn.pendingPassReview = false;
-        const schObj =
-          rest.schematic_consistency && typeof rest.schematic_consistency === "object"
-            ? (rest.schematic_consistency as Record<string, unknown>)
-            : undefined;
-        const physObj =
-          rest.physical_validation && typeof rest.physical_validation === "object"
-            ? (rest.physical_validation as Record<string, unknown>)
-            : undefined;
-        const reasons: string[] = [];
-        if (schObj && schObj.ok === false) reasons.push("原理图/简报一致性未通过");
-        if (physObj && physObj.ok === false) reasons.push("物理边界/碰撞校验未通过");
-        if (rest.status === "applied") reasons.push("该暂存单已落盘过");
-        const reasonText = reasons.length > 0 ? `（${reasons.join("；")}）` : "";
-        const notified = await rt.notifyPcbParent(
-          ctx.cwd,
-          {
-            task_id: stagedId,
-            gate_action: "review_feedback",
-            verdict: rawVerdict || "fail",
-            summary: `沙箱暂存单 ${stagedId} 终审未通过${reasonText}，已拦截落盘，请按缺陷清单定向修正`,
-          },
-          signal,
-        );
-        if (notified) rest.parent_callback_scheduled = true;
-      } else {
-        // Review passed: pcb_review will typically apply directly (if pre-authorized) or ask_user then apply.
-        // Defer parent notification until apply/undo or agent_end so we never wake parent during ask_user.
-        rt.pcbTurn.pendingPassReview = true;
-      }
-    } else if (act === "apply" && rest?.ok === false) {
+    if (params.action === "review_staged" && rest.ready_to_land === true) {
+      rt.pcbTurn.pendingPassReview = true;
+    } else if (params.action === "apply" || params.action === "undo") {
       rt.pcbTurn.pendingPassReview = false;
-    } else if (rest?.ok !== false && (act === "apply" || act === "detailed_drc" || act === "export")) {
-      rt.pcbTurn.pendingPassReview = false;
-      let gateAction = "review_landed";
-      let verdict = "pass";
-      let summary =
-        act === "apply"
-          ? `沙箱暂存单 ${stagedId} 已原子落盘到实际 PCB`
-          : act === "export"
-            ? `制板文件导出完成（${params.export_kind ?? "artifact"}）`
-            : "实板详细 DRC 核验完成";
-      if (act === "detailed_drc") {
-        const errCount =
-          typeof rest.error_count === "number"
-            ? rest.error_count
-            : typeof rest.errorCount === "number"
-              ? rest.errorCount
-              : typeof rest.total_errors === "number"
-                ? rest.total_errors
-                : undefined;
-        const drcFailed = rest.complete === false || rest.passed !== true || errCount !== 0;
-        if (drcFailed) {
-          gateAction = "review_feedback";
-          verdict = "needs_fix";
-          summary =
-            typeof errCount === "number" && errCount > 0
-              ? `实板详细 DRC 检测到 ${errCount} 项错误，请查看详情并安排处理`
-              : `实板详细 DRC 未通过或检查不完整，请查看详情并安排处理`;
-        } else if (typeof errCount === "number") {
-          verdict = "pass";
-          summary = `实板详细 DRC 核验通过（0 错误）`;
-        }
-      }
-      const notified = await rt.notifyPcbParent(
-        ctx.cwd,
-        {
-          task_id: stagedId,
-          gate_action: gateAction,
-          verdict,
-          summary,
-        },
-        signal,
-      );
-      if (notified) rest.parent_callback_scheduled = true;
-    } else if (rest?.ok !== false && act === "ratlines") {
-      const unrouted =
-        typeof rest.unroutedCount === "number"
-          ? rest.unroutedCount
-          : typeof rest.unrouted_count === "number"
-            ? rest.unrouted_count
-            : undefined;
-      if (typeof unrouted === "number" && unrouted > 0) {
-        rt.pcbTurn.pendingPassReview = false;
-        const notified = await rt.notifyPcbParent(
-          ctx.cwd,
-          {
-            task_id: stagedId,
-            gate_action: "review_feedback",
-            verdict: "needs_fix",
-            summary: `实板剩余未布通飞线 ${unrouted} 条，待继续布线或调整`,
-          },
-          signal,
-        );
-        if (notified) rest.parent_callback_scheduled = true;
-      }
-    } else if (rest?.ok !== false && act === "undo") {
-      rt.pcbTurn.pendingPassReview = false;
-      const notified = await rt.notifyPcbParent(
-        ctx.cwd,
-        {
-          task_id: stagedId,
-          gate_action: "review_feedback",
-          verdict: "reverted",
-          summary: `pcb_review 已执行实板 LIFO 回滚（${stagedId}），待主会话进一步决策`,
-        },
-        signal,
-      );
-      if (notified) rest.parent_callback_scheduled = true;
     }
+    // No premature single-tool parent wakeups! pcb_review formally delivers its verified
+    // contract receipt & wakes pcb_floorplan once via `eda_pcb_review_submit(...)`.
   }
   let img: string | null = null;
   let mimeType = "image/png";
@@ -586,7 +477,57 @@ export async function executeEdaPcbPatch(
   return asTextResult(rest, rest?.ok === false);
 }
 
+export const edaPcbSilkPatchParams = Type.Object({
+  action: Type.Union(
+    [
+      Type.Literal("screenshot"),
+      Type.Literal("list_undo"),
+      Type.Literal("undo"),
+    ],
+    {
+      description:
+        "pcb_silkscreen 专属只读截图与丝印撤销操作：screenshot（实板 2D/3D 真机截图，支持 mode_3d 与 zoom_region_mm）、list_undo（查可撤销丝印检查点）、undo（按 LIFO 撤销自身丝印检查点，铜皮检查点受硬锁保护）",
+    },
+  ),
+  checkpoint_id: Type.Optional(Type.String({ description: "action=undo 可选：回滚到并包含指定丝印检查点 ID" })),
+  mode_3d: Type.Optional(Type.Boolean({ description: "action=screenshot 是否截取 3D 预览，默认 false (2D)" })),
+  zoom_region_mm: Type.Optional(
+    Type.Object(
+      {
+        minXMm: Type.Number(),
+        minYMm: Type.Number(),
+        maxXMm: Type.Number(),
+        maxYMm: Type.Number(),
+      },
+      { description: "action=screenshot 可选：放大到指定毫米局部区域核对丝印清晰度与引脚标注" },
+    ),
+  ),
+  session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+});
+
+export const edaPcbSilkDfmCheckParams = Type.Object({
+  scope: Type.Optional(
+    Type.Literal("silkscreen", {
+      description: "固定 silkscreen：仅执行嘉立创 DFM 丝印全套核验（#18 字高/线宽/ss2pad、ss2pth 距孔、ssl_w 线宽、comp_body_has_ss、文字互压、底层镜像与出板框）",
+    }),
+  ),
+  session: Type.Optional(Type.String({ description: "可选：多窗口时指定嘉立创会话 ID" })),
+});
+
 export const edaPcbDfmCheckParams = Type.Object({
+  scope: Type.Optional(
+    Type.Union(
+      [
+        Type.Literal("electrical"),
+        Type.Literal("silkscreen"),
+        Type.Literal("all"),
+      ],
+      {
+        description:
+          "检查范围：electrical（P4 电气终审推荐：延后丝印，聚焦 17 项电气/钻孔/铜皮 + SMT + 补强）、silkscreen（P5 丝印专项复核：#18 + ss2pth + ssl_w + comp_body_has_ss + 文字互压/底层镜像/出框）、all（全量，默认）",
+      },
+    ),
+  ),
   board_material: Type.Optional(
     Type.Union(
       [
@@ -627,41 +568,23 @@ export const edaPcbDfmCheckParams = Type.Object({
 
 export async function executeEdaPcbDfmCheck(
   rt: EdaToolRuntime,
-  params: Static<typeof edaPcbDfmCheckParams>,
+  params: Static<typeof edaPcbDfmCheckParams> | Static<typeof edaPcbSilkDfmCheckParams>,
   signal: AbortSignal | undefined,
   ctx: ExtensionToolContext,
 ) {
+  const effectiveParams =
+    rt.env.agentRole === "pcb_silkscreen"
+      ? { ...params, scope: "silkscreen" as const }
+      : params;
   const result = (await rt.postJson(
     "/api/eda/pcb/dfm",
     {
       cwd: ctx.cwd,
-      ...params,
+      ...effectiveParams,
     },
     90000,
     signal,
   )) as Record<string, unknown>;
-  if (rt.env.agentRole === "pcb_review" && rt.env.currentSessionId && result?.ok !== false) {
-    const verdict = String(result.verdict ?? "").toLowerCase();
-    const counts = (result.counts && typeof result.counts === "object"
-      ? result.counts
-      : {}) as Record<string, unknown>;
-    const blockers = typeof counts.blocker === "number" ? counts.blocker : 0;
-    if (verdict === "fail" || blockers > 0) {
-      rt.pcbTurn.pendingPassReview = false;
-      const scope = String(result.recommended_repair_scope ?? "live_micro");
-      const notified = await rt.notifyPcbParent(
-        ctx.cwd,
-        {
-          task_id: rt.pcbTurn.lastStagedId || "pcb-dfm",
-          gate_action: "review_feedback",
-          verdict: "needs_fix",
-          summary: `实板 DFM 制造性检查检出 ${blockers} 项阻断缺陷（建议修复路径：${scope}），已零微操打回 pcb_floorplan 处理`,
-        },
-        signal,
-      );
-      if (notified) result.parent_callback_scheduled = true;
-    }
-  }
   return asTextResult(result, result?.ok === false);
 }
 
@@ -747,27 +670,172 @@ export async function executeEdaPcbSimulate(
     90000,
     signal,
   )) as Record<string, unknown>;
-  if (rt.env.agentRole === "pcb_review" && rt.env.currentSessionId && result?.ok !== false) {
-    const verdict = String(result.verdict ?? "").toLowerCase();
-    const counts = (result.counts && typeof result.counts === "object"
-      ? result.counts
+  return asTextResult(result, result?.ok === false);
+}
+
+export const edaPcbReviewSubmitParams = Type.Object({
+  review_stage: Type.Union(
+    [
+      Type.Literal("land_placement"),
+      Type.Literal("electrical_signoff"),
+      Type.Literal("final_export"),
+    ],
+    {
+      description:
+        "必填：本次终审交卷对应的阶段契约：land_placement（沙箱审单与摆件落盘）/ electrical_signoff（实板四重电气终审）/ final_export（丝印复核与制板文件导出）",
+    },
+  ),
+  verdict: Type.Union(
+    [
+      Type.Literal("landed"),
+      Type.Literal("rejected"),
+      Type.Literal("pass"),
+      Type.Literal("needs_fix"),
+      Type.Literal("exported"),
+      Type.Literal("reverted"),
+    ],
+    {
+      description:
+        "必填：本轮结论：land_placement 用 landed/rejected；electrical_signoff 用 pass/needs_fix；final_export 用 exported/needs_fix；回滚后用 reverted",
+    },
+  ),
+  summary: Type.String({
+    description: "必填：简洁明确的本轮终审结论摘要（自动落盘至 .eda-agent/pcb-review-report.md 并回传主会话）",
+  }),
+  staged_id: Type.Optional(
+    Type.String({ description: "land_placement 推荐：对应审单/落盘的 staged_id" }),
+  ),
+  recommended_scope: Type.Optional(
+    Type.Union(
+      [
+        Type.Literal("none"),
+        Type.Literal("live_micro"),
+        Type.Literal("sandbox_repack"),
+        Type.Literal("sch_sync"),
+        Type.Literal("silk_fix"),
+      ],
+      {
+        description:
+          "打回时强烈建议指定：live_micro（实板精准微调修线/修孔/铺铜，严禁退回拼板）、sandbox_repack（退回沙盘重排）、sch_sync（原理图/BOM 漂移）、silk_fix（丝印微调）；通过时用 none",
+      },
+    ),
+  ),
+  defects: Type.Optional(
+    Type.Array(
+      Type.Object({
+        id: Type.Optional(Type.String({ description: "缺陷编号，如 DFM-001 / DRC-001 / REV-001" })),
+        source: Type.Optional(
+          Type.Union([
+            Type.Literal("ratlines"),
+            Type.Literal("drc"),
+            Type.Literal("dfm"),
+            Type.Literal("sim"),
+            Type.Literal("staged"),
+            Type.Literal("silk"),
+            Type.Literal("review"),
+          ]),
+        ),
+        rule_code: Type.Optional(Type.String({ description: "规则码，如 jlc_pcb_pad_to_line_spacing / smd_between_pads_trace" })),
+        severity: Type.Optional(Type.Union([Type.Literal("blocker"), Type.Literal("warn")])),
+        ref: Type.Optional(Type.String({ description: "涉及器件位号，如 R17 / J1" })),
+        net: Type.Optional(Type.String({ description: "涉及网络名，如 VDD_SYS / GND" })),
+        x_mm: Type.Optional(Type.Number({ description: "精确 X 坐标 (mm)" })),
+        y_mm: Type.Optional(Type.Number({ description: "精确 Y 坐标 (mm)" })),
+        primitive_id: Type.Optional(Type.String({ description: "图元 primitiveId" })),
+        actual: Type.Optional(Type.String({ description: "实测值，如 0.083mm" })),
+        standard: Type.Optional(Type.String({ description: "标准阈值，如 ≥0.10mm" })),
+        scope: Type.Optional(
+          Type.Union([
+            Type.Literal("live_micro"),
+            Type.Literal("sandbox_repack"),
+            Type.Literal("sch_sync"),
+            Type.Literal("silk_fix"),
+          ]),
+        ),
+        message: Type.String({ description: "缺陷描述" }),
+        fix_hint: Type.Optional(Type.String({ description: "建议精准修复动作" })),
+      }),
+      {
+        description:
+          "结构化阻断缺陷清单（服务端还会自动合并最新机器检出的未豁免阻断并完整落盘，彻底杜绝 320 字截断丢信息）",
+      },
+    ),
+  ),
+  waivers: Type.Optional(
+    Type.Array(
+      Type.Object({
+        finding_id: Type.String({ description: "待豁免的静态 DFM/仿真 finding_id 或 rule_code（官方 ratlines/DRC 绝对不可豁免）" }),
+        rule_code: Type.Optional(Type.String({ description: "可选：对应规则码" })),
+        reason: Type.String({ description: "必填（≥8字）：明确工程误判依据或设计取舍理由，持久写入终审报告供用户审计" }),
+        evidence_note: Type.Optional(Type.String({ description: "可选：实板截图/官方 DRC/数据手册佐证说明" })),
+      }),
+      {
+        description:
+          "显式工程豁免清单（仅限静态 DFM/仿真确证误判，逐条写明工程理由并自动记入报告供用户审计，避免无谓弹窗打断用户）",
+      },
+    ),
+  ),
+});
+
+export async function executeEdaPcbReviewSubmit(
+  rt: EdaToolRuntime,
+  params: Static<typeof edaPcbReviewSubmitParams>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  const result = (await rt.postJson(
+    "/api/eda/pcb/review/submit",
+    {
+      cwd: ctx.cwd,
+      ...params,
+    },
+    20000,
+    signal,
+  )) as Record<string, unknown>;
+
+  if (result?.ok === true && rt.env.agentRole === "pcb_review" && rt.env.currentSessionId) {
+    rt.pcbTurn.pendingPassReview = false;
+    const sub = (result.submission && typeof result.submission === "object"
+      ? result.submission
       : {}) as Record<string, unknown>;
-    const blockers = typeof counts.blocker === "number" ? counts.blocker : 0;
-    if (verdict === "fail" || blockers > 0) {
-      rt.pcbTurn.pendingPassReview = false;
-      const scope = String(result.recommended_repair_scope ?? "live_micro");
-      const notified = await rt.notifyPcbParent(
-        ctx.cwd,
-        {
-          task_id: rt.pcbTurn.lastStagedId || "pcb-sim",
-          gate_action: "review_feedback",
-          verdict: "needs_fix",
-          summary: `实板后仿真与 SI/PI 核验检出 ${blockers} 项阻断风险（建议修复路径：${scope}），已零微操打回 pcb_floorplan 处理`,
-        },
-        signal,
-      );
-      if (notified) result.parent_callback_scheduled = true;
-    }
+    const openBlockers = Array.isArray(sub.open_blockers) ? sub.open_blockers : [];
+    const waivedItems = Array.isArray(sub.waived_items) ? sub.waived_items : [];
+    const gateSnapshot =
+      sub.gate_snapshot && typeof sub.gate_snapshot === "object"
+        ? (sub.gate_snapshot as Record<string, string>)
+        : undefined;
+    const notified = await rt.notifyPcbParent(
+      ctx.cwd,
+      {
+        task_id:
+          (typeof sub.staged_id === "string" && sub.staged_id.trim()) ||
+          `pcb-${params.review_stage}`,
+        gate_action: "review_submitted",
+        review_stage: params.review_stage,
+        verdict: params.verdict,
+        recommended_scope:
+          typeof sub.recommended_scope === "string"
+            ? sub.recommended_scope
+            : params.recommended_scope,
+        round: typeof sub.round === "number" ? sub.round : undefined,
+        copper_revision:
+          typeof sub.copper_revision === "number" ? sub.copper_revision : undefined,
+        silk_revision: typeof sub.silk_revision === "number" ? sub.silk_revision : undefined,
+        report_md_path:
+          typeof result.report_md_path === "string" ? result.report_md_path : undefined,
+        contract_json_path:
+          typeof result.contract_json_path === "string"
+            ? result.contract_json_path
+            : undefined,
+        open_blockers: openBlockers,
+        waived_count: waivedItems.length,
+        gate_snapshot: gateSnapshot,
+        summary: params.summary,
+      },
+      signal,
+    );
+    if (notified) result.parent_callback_scheduled = true;
   }
+
   return asTextResult(result, result?.ok === false);
 }

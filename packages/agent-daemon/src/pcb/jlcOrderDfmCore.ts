@@ -24,8 +24,8 @@ import type { Scene } from './scene.js';
 import { type CheckResult, type PcbDfmResult, type SmtDfmResult, type SmtStandard, normalizeJlcMaterialName, JLC_MATERIAL_STANDARDS } from './jlc-dfm/standards.js';
 import { nmToMm, round3 } from './jlc-dfm/geometry.js';
 import { loadJlcDfmRuleCalibration } from './jlc-dfm/ruleCalibration.js';
-import { type JlcOrderDfmOptions, type JlcOrderDfmEvaluation, inferCopperLayerCount, extractScenePads, extractSceneVias, extractSceneTracks, extractScenePours } from './jlc-dfm/sceneExtract.js';
-import { run18PcbChecks } from './jlc-dfm/pcbChecks.js';
+import { type DfmScope, type JlcOrderDfmOptions, type JlcOrderDfmEvaluation, inferCopperLayerCount, extractScenePads, extractSceneVias, extractSceneTracks, extractScenePours } from './jlc-dfm/sceneExtract.js';
+import { run18PcbChecks, runSilkscreenDfmChecks } from './jlc-dfm/pcbChecks.js';
 import { run7SmtChecks, runSameNetPadSpacingCheck } from './jlc-dfm/smtChecks.js';
 import { runSupplementalJlcDfmChecks } from './jlc-dfm/supplementalChecks.js';
 
@@ -83,6 +83,9 @@ export {
   ipc2152MinTraceWidthMm,
 } from './jlc-dfm/ruleCalibration.js';
 export {
+  type DfmScope,
+  type LiveDfmSilkText,
+  type LiveDfmSilkLine,
   type LiveDfmCanvasMetadata,
   type JlcOrderDfmOptions,
   type JlcOrderDfmEvaluation,
@@ -94,6 +97,8 @@ export function evaluateJlcOrderDfmOnScene(
   options: JlcOrderDfmOptions = {},
 ): JlcOrderDfmEvaluation {
   const timestamp = Date.now();
+  const scope: DfmScope =
+    options.scope === 'electrical' || options.scope === 'silkscreen' ? options.scope : 'all';
   const material = normalizeJlcMaterialName(options.material);
   const standard = JLC_MATERIAL_STANDARDS[material];
   const layerCount = inferCopperLayerCount(scene, options.layer_count_override);
@@ -120,6 +125,35 @@ export function evaluateJlcOrderDfmOnScene(
   const explicitEdgeRefs = new Set((options.edge_connector_refs ?? []).map((r) => r.trim().toUpperCase()));
   const pads = extractScenePads(scene, explicitEdgeRefs);
   const vias = extractSceneVias(scene, options.liveMetadata);
+
+  // Silkscreen-only scope: fast dedicated JLC-DFM silkscreen gate (zero electrical/copper/SMT noise)
+  if (scope === 'silkscreen') {
+    const silkChecks = runSilkscreenDfmChecks(scene, pads, vias, calibration, options.liveMetadata, {
+      strictBlockerOnCritical: true,
+    });
+    const silkErrors = silkChecks.filter((r) => r.result === 'error').length;
+    const silkWarns = silkChecks.filter((r) => r.result === 'warning').length;
+    return {
+      timestamp,
+      scope,
+      material,
+      layerCount,
+      boardSizeMm: { width: boardWidthMm, height: boardHeightMm },
+      boardThicknessMm,
+      outerCopperOz,
+      innerCopperOz,
+      calibration,
+      pcbResult: {
+        timestamp,
+        results: silkChecks,
+        passed: silkErrors === 0,
+        errorCount: silkErrors,
+        warningCount: silkWarns,
+      },
+      supplementalResults: [],
+    };
+  }
+
   const tracks = extractSceneTracks(scene);
   const pours = extractScenePours(scene);
 
@@ -138,6 +172,7 @@ export function evaluateJlcOrderDfmOnScene(
     tracks,
     calibration,
     options.liveMetadata,
+    scope,
   );
 
   const pcbErrors = pcbChecks.filter((r) => r.result === 'error').length;
@@ -199,6 +234,8 @@ export function evaluateJlcOrderDfmOnScene(
 
   return {
     timestamp,
+    scope,
+    ...(scope === 'electrical' ? { silkscreenDeferred: true } : {}),
     material,
     layerCount,
     boardSizeMm: { width: boardWidthMm, height: boardHeightMm },

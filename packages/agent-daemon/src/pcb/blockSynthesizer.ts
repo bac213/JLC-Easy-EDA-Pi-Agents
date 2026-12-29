@@ -32,11 +32,13 @@ import { computeMovedPartBoundsNm, isBoardEdgeOverhangPart, normalizeAngleDeg, n
 import type { Proposal } from './peripheralPolicy.js';
 import { computePartRelativeTransform, pose, transformPartOffset } from './pose.js';
 import {
+  computeTwoPinSmdBodyGapNm,
   DEFAULT_VIA_SPEC_NM,
   route3DWithRustWorker,
   type Route3DConnectionInput,
   type Route3DObstacleInput,
   type Route3DPadInput,
+  type RouteHint3DInput,
 } from './rustCoreBridge.js';
 import { resolveDefaultRoutingLayers, type Body, type Pin, type Scene } from './scene.js';
 
@@ -1256,12 +1258,23 @@ export async function runBlockPreviewRoute(
 
   const pads: Route3DPadInput[] = [];
   const obstacles: Route3DObstacleInput[] = [];
+  const bodyKeepoutHints: RouteHint3DInput[] = [];
   const padsByNet = new Map<string, Array<{ part: Body; pin: Pin }>>();
   const localRefSet = new Set<string>();
 
   for (const b of localBodies) {
     localRefSet.add(normalizeRefKey(b.ref));
-    for (const pin of b.pins) {
+    const smdGap = computeTwoPinSmdBodyGapNm(b);
+    if (smdGap) {
+      bodyKeepoutHints.push({
+        kind: 'keepout',
+        layer: smdGap.layer,
+        bounds: smdGap.keepoutBox,
+        allowNet: '',
+      });
+    }
+    for (let pi = 0; pi < b.pins.length; pi++) {
+      const pin = b.pins[pi];
       const padLayer = pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer === 2 ? 2 : 1;
       pads.push({
         id: `${b.ref}.${pin.number}`,
@@ -1269,6 +1282,7 @@ export async function runBlockPreviewRoute(
         layer: padLayer,
         center: { xNm: pin.xNm, yNm: pin.yNm },
         bounds: pin.bounds,
+        ...(pi === 0 && smdGap ? { bodyGap: smdGap.rawGap } : {}),
       });
       if (pin.net && !classifyGnnNet(pin.net).isGnd) {
         const arr = padsByNet.get(pin.net) ?? [];
@@ -1310,7 +1324,17 @@ export async function runBlockPreviewRoute(
   }
   for (const np of opts.neighborParts ?? []) {
     if (localRefSet.has(normalizeRefKey(np.ref))) continue;
-    for (const pin of np.pins) {
+    const nbrGap = computeTwoPinSmdBodyGapNm(np);
+    if (nbrGap) {
+      bodyKeepoutHints.push({
+        kind: 'keepout',
+        layer: nbrGap.layer,
+        bounds: nbrGap.keepoutBox,
+        allowNet: '',
+      });
+    }
+    for (let pi = 0; pi < np.pins.length; pi++) {
+      const pin = np.pins[pi];
       const padLayer = pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer === 2 ? 2 : 1;
       pads.push({
         id: `nbr_${np.ref}.${pin.number}`,
@@ -1318,6 +1342,7 @@ export async function runBlockPreviewRoute(
         layer: padLayer,
         center: { xNm: pin.xNm, yNm: pin.yNm },
         bounds: pin.bounds,
+        ...(pi === 0 && nbrGap ? { bodyGap: nbrGap.rawGap } : {}),
       });
     }
     for (const hole of np.holes ?? []) {
@@ -1474,6 +1499,7 @@ export async function runBlockPreviewRoute(
           existingLines: [],
           pads,
           connections,
+          hints: bodyKeepoutHints,
         },
         { timeoutMs, ...(opts.binPath !== undefined ? { binPath: opts.binPath } : {}) },
       );

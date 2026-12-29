@@ -188,13 +188,14 @@ export interface RegisterCotGuardOptions {
 }
 
 const VALID_MODES = new Set<CotInjectionMode>(["off", "gated", "always", "prefill"]);
-const GATED_DEFAULT_ROLES = new Set<string>(["script", "library", "pcb_layout", "pcb_review"]);
+const GATED_DEFAULT_ROLES = new Set<string>(["script", "library", "pcb_layout", "pcb_review", "pcb_silkscreen"]);
 
 const ROLE_LABELS: Record<string, string> = {
   script: "SCH 脚本施工",
   library: "器件封装建库",
   pcb_layout: "PCB 局部布局",
   pcb_review: "PCB 纯终审签收",
+  pcb_silkscreen: "PCB 丝印与板面美工",
   selection: "物料选型",
   audit: "原理图终审",
   orchestrator: "总控编排",

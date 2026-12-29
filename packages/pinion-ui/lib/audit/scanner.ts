@@ -579,6 +579,9 @@ function inferRoleAndDomain(
     } else if (/^\[PCB终审\]/i.test(name)) {
       agentRole = "pcb_review";
       designDomain = "pcb";
+    } else if (/^\[(?:PCB丝印|丝印美工|PCB美工)\]/i.test(name)) {
+      agentRole = "pcb_silkscreen";
+      designDomain = "pcb";
     } else if (/^\[(?:PCB局部|PCB布局|局部布局)\]/i.test(name)) {
       agentRole = "pcb_layout";
       designDomain = "pcb";

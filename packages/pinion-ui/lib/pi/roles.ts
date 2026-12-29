@@ -15,6 +15,7 @@ export const VALID_AGENT_ROLES = new Set<AgentRole>([
   "pcb_floorplan",
   "pcb_layout",
   "pcb_review",
+  "pcb_silkscreen",
 ]);
 
 export function normalizeAgentRole(raw?: string | null): AgentRole {
@@ -34,6 +35,8 @@ function promptFilenameForRole(role: AgentRole): string {
       return "pcb-layout.md";
     case "pcb_review":
       return "pcb-review.md";
+    case "pcb_silkscreen":
+      return "pcb-silkscreen.md";
     default:
       return `${role}.md`;
   }
@@ -137,25 +140,39 @@ export function readEnabledToolFlags(piHome = resolvePiHomeDir()): EnabledToolFl
   }
 }
 
-function readEdaProjectContext(cwd: string): string | null {
+function formatLocalDateLine(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `- 当前本地日期：${y}-${m}-${d}（板卡丝印/版本年月请直接取 \`${y}-${m}\`，严禁凭训练记忆猜测旧日期）`;
+}
+
+function readEdaProjectContext(cwd: string): string {
+  const dateLine = formatLocalDateLine();
   try {
     const metaPath = path.join(cwd, ".eda-project.json");
-    if (!fs.existsSync(metaPath)) return null;
+    if (!fs.existsSync(metaPath)) {
+      return ["当前运行环境时间上下文：", dateLine].join("\n");
+    }
     const raw = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
     const name = typeof raw.name === "string" ? raw.name : "";
     const uuid = typeof raw.uuid === "string" ? raw.uuid : "";
-    if (!name && !uuid) return null;
+    if (!name && !uuid) {
+      return ["当前运行环境时间上下文：", dateLine].join("\n");
+    }
     return [
       "当前绑定的嘉立创 EDA 工程上下文：",
       name ? `- 工程名称：${name}` : "",
       uuid ? `- 工程 UUID：${uuid}` : "",
       `- 本地影子目录：${cwd.replace(/\\/g, "/")}`,
+      dateLine,
       "- 项目规划与模块产物均落在 `.eda-agent/` 目录下。",
     ]
       .filter(Boolean)
       .join("\n");
   } catch {
-    return null;
+    return ["当前运行环境时间上下文：", dateLine].join("\n");
   }
 }
 
@@ -457,11 +474,29 @@ export function buildRoleSpawnConfig(
         "eda_pcb_patch",
         "eda_pcb_dfm_check",
         "eda_pcb_simulate",
+        "eda_pcb_review_submit",
         "eda_pcb_tool_search",
         "eda_pcb_tool_spec",
         "eda_pcb_tool_run",
         KNOWLEDGE_LESSON_TOOLS,
         "record_lesson_feedback",
+        "ask_user",
+      ].join(","),
+    );
+  } else if (role === "pcb_silkscreen") {
+    // P5 on-demand copper-immutable silkscreen & SVG artwork specialist
+    args.push("--no-mcp");
+    args.push(
+      "--tools",
+      [
+        "read",
+        "eda_pcb_overview",
+        "eda_pcb_constraints",
+        "eda_pcb_tool_search",
+        "eda_pcb_tool_spec",
+        "eda_pcb_tool_run",
+        "eda_pcb_dfm_check",
+        "eda_pcb_patch",
         "ask_user",
       ].join(","),
     );

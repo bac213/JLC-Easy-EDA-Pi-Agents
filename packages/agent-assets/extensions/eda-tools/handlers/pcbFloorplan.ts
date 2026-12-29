@@ -66,8 +66,11 @@ export function buildEdaPcbConstraintsParams(canWriteAny: boolean, canWriteFullC
                 Type.Array(
                   Type.Object({
                     ref: Type.String(),
-                    edges_mm: Type.Tuple([Type.Number(), Type.Number(), Type.Number(), Type.Number()], {
-                      description: "四边留空 [上, 右, 下, 左]（单位 mm，范围 0~100，按器件 0° 姿态；同一位号建议合并写单条如 [2,2,2,12]）",
+                    edges_mm: Type.Array(Type.Number(), {
+                      minItems: 4,
+                      maxItems: 4,
+                      description:
+                        "四边留空 [上, 右, 下, 左] 4 个数字（单位 mm，范围 0~100，按器件 0° 姿态；同一位号建议合并写单条如 [2,2,2,12]）",
                     }),
                     source: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("circuit"), Type.Literal("human")])),
                     reason: Type.Optional(Type.String()),

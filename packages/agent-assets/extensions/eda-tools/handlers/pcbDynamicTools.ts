@@ -53,7 +53,13 @@ export async function executeEdaPcbToolSpec(
   return asTextResult(result, result?.ok === false);
 }
 
-export function buildEdaPcbToolRunParams(canApplyTool: boolean, canCliDoc: boolean, canCliScript: boolean, canSandbox: boolean) {
+export function buildEdaPcbToolRunParams(
+  canApplyTool: boolean,
+  canCliDoc: boolean,
+  canCliScript: boolean,
+  canSandbox: boolean,
+  silkOnly = false,
+) {
   return Type.Object({
     mode: Type.Optional(
       canCliScript && canSandbox
@@ -66,7 +72,7 @@ export function buildEdaPcbToolRunParams(canApplyTool: boolean, canCliDoc: boole
             ],
             {
               description:
-                "执行模式：tool（按 tool_id 自动路由：布线/铺铜/丝印/微操/CLI/分析）/ sandbox（离线沙盒 JS）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本）",
+                "执行模式：tool（按 tool_id 自动路由：布线/铺铜/微操/CLI/分析）/ sandbox（离线沙盒 JS）/ cli_doc（渐进查 API）/ cli_script（全量开放实机 CLI 脚本）",
             },
           )
         : canSandbox
@@ -74,10 +80,18 @@ export function buildEdaPcbToolRunParams(canApplyTool: boolean, canCliDoc: boole
               description: "执行模式：tool（按 tool_id 自动路由）/ sandbox（离线沙盒 JS）",
             })
           : Type.Literal("tool", {
-              description: "纯只读终审执行模式：仅允许 mode='tool' 调用白名单只读 cli.* 查询或 analyze.* 诊断",
+              description: silkOnly
+                ? "丝印与板面美工专属执行模式：仅允许 mode='tool' 调用 silk.*（auto_designators / auto_annotations / draw_svg / annotate / preview）或白名单只读 cli.*"
+                : "纯只读终审执行模式：仅允许 mode='tool' 调用白名单只读 cli.* 查询或 analyze.* 诊断",
             }),
     ),
-    tool_id: Type.Optional(Type.String({ description: "mode=tool 时必传：PCB 脚本工具库工具 ID（如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / via.resize / analyze.micro_judge）" })),
+    tool_id: Type.Optional(
+      Type.String({
+        description: silkOnly
+          ? "mode=tool 时必传：丝印工具（silk.preview / silk.auto_designators / silk.auto_annotations / silk.draw_svg / silk.annotate）或白名单只读查板工具（cli.open_or_switch_pcb / cli.board_outline_read / cli.components_summary_read / cli.components_geometry_read）"
+          : "mode=tool 时必传：PCB 脚本工具库工具 ID（如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / via.resize / analyze.micro_judge）",
+      }),
+    ),
     ...(canSandbox || canCliScript
       ? {
           script: Type.Optional(

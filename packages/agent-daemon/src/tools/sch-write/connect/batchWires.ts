@@ -243,10 +243,10 @@ export async function runBatchWiresStage(ctx: ConnectCtx): Promise<void> {
       continue;
     }
 
-    // Pad component body obstacles slightly (+4) AND include placed netflag/netport bboxes
-    // so new wires never slice through Power/GND flags or NetPorts!
+    // Pad unrelated component body obstacles (+9, just under 1 grid cell) AND include placed netflag/netport bboxes
+    // so new wires never graze an unrelated component's red outline or slice through Power/GND flags / NetPorts!
     const bodyObstacles: BBox[] = obstacles.map((obs) => {
-      const padded = expandBBox(obs.bodyBBox, 4);
+      const padded = expandBBox(obs.bodyBBox, 9);
       const containsEp =
         (p1.x >= padded.minX && p1.x <= padded.maxX && p1.y >= padded.minY && p1.y <= padded.maxY) ||
         (p2.x >= padded.minX && p2.x <= padded.maxX && p2.y >= padded.minY && p2.y <= padded.maxY);

@@ -1,16 +1,23 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { control } from "@/lib/control";
+import { getDb } from "@/lib/db";
+import { sessions as sessionsTable } from "@/lib/db/schema";
 import { ok } from "@/lib/api";
-import type { PcbSessionRole } from "@/lib/control/types";
-import { setSessionIdentityScope } from "@/lib/pi/manager";
-import { fetchDaemonPlan } from "@/lib/eda/subsession/daemonClient";
+import { sessionProcessStates, type PcbSessionRole } from "@/lib/control/types";
+import { getPendingDialogs, setSessionIdentityScope } from "@/lib/pi/manager";
+import {
+  fetchDaemonPcbReviewContract,
+  fetchDaemonPlan,
+} from "@/lib/eda/subsession/daemonClient";
 import {
   appendDispatchRecall,
   buildAuditDispatchBrief,
   buildPcbDispatchBrief,
 } from "@/lib/eda/subsession/dispatchBriefs";
-import type { SubsessionRequestContext } from "@/lib/eda/subsession/types";
+import { normCwdPath, readClosedSubsessions } from "@/lib/eda/subsession/helpers";
+import type { PcbReviewStage, SubsessionRequestContext } from "@/lib/eda/subsession/types";
 
 export async function handleDispatchPcb(
   ctxReq: SubsessionRequestContext,
@@ -47,10 +54,164 @@ export async function handleDispatchPcb(
     );
   }
 
+  // Gate 1 (pcb_review / pcb_silkscreen single-active mutex + stage prerequisites) & Gate 4 (silkscreen requires electrical signoff)
+  const requestedStagedId = body.staged_id?.trim() || undefined;
+  const resolvedReviewStage: PcbReviewStage | undefined =
+    role === "pcb_review"
+      ? body.review_stage === "land_placement" ||
+        body.review_stage === "electrical_signoff" ||
+        body.review_stage === "final_export"
+        ? body.review_stage
+        : requestedStagedId
+          ? "land_placement"
+          : "electrical_signoff"
+      : undefined;
+
+  if ((role === "pcb_review" || role === "pcb_silkscreen") && cwd) {
+    const db = await getDb();
+    const closedMap = readClosedSubsessions(db);
+    const normWs = normCwdPath(cwd);
+    const existingRows = (parentSessionId
+      ? db
+          .select({
+            id: sessionsTable.id,
+            name: sessionsTable.name,
+            cwd: sessionsTable.cwd,
+            agentRole: sessionsTable.agentRole,
+          })
+          .from(sessionsTable)
+          .where(eq(sessionsTable.parentSessionId, parentSessionId))
+          .all()
+      : db
+          .select({
+            id: sessionsTable.id,
+            name: sessionsTable.name,
+            cwd: sessionsTable.cwd,
+            agentRole: sessionsTable.agentRole,
+          })
+          .from(sessionsTable)
+          .all()
+    ).filter(
+      (r) =>
+        r.agentRole === role &&
+        normCwdPath(r.cwd) === normWs &&
+        !closedMap[r.id]?.closed,
+    );
+
+    if (existingRows.length > 0) {
+      const procList = (await control.processes.list()).processes;
+      const procStates = sessionProcessStates(procList);
+      const activeBusy = existingRows.find(
+        (r) => procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0,
+      );
+      if (activeBusy) {
+        return ok(
+          {
+            ok: false,
+            code: `${role}_already_working`,
+            active_session_id: activeBusy.id,
+            active_session_name: activeBusy.name,
+            error: `门禁拦截（Gate 1 · 单画布互斥）：当前已有正在运行/等待交互的 ${role} 子会话 ${activeBusy.name} (${activeBusy.id})，严禁重复派发并发抢画布！如需补充或纠偏请改用 subsession(action="message", session_id="${activeBusy.id}", ...)。`,
+          },
+          { status: 409 },
+        );
+      }
+      if (body.rework !== true) {
+        const reusable = existingRows[existingRows.length - 1];
+        return ok(
+          {
+            ok: false,
+            code: `${role}_reuse_existing`,
+            existing_session_id: reusable.id,
+            existing_session_name: reusable.name,
+            error: `门禁拦截（Gate 1 · 复用既有会话）：已存在未关闭的 ${role} 子会话 ${reusable.name} (${reusable.id})，请直接复用 subsession(action="message", session_id="${reusable.id}", ${role === "pcb_review" ? `review_stage="${resolvedReviewStage ?? "electrical_signoff"}", ` : ""}prompt="...") 保持上下文连续；如确需开全新会话请先 close 旧会话或传 rework=true。`,
+          },
+          { status: 409 },
+        );
+      }
+    }
+  }
+
+  if (role === "pcb_review" && resolvedReviewStage === "land_placement") {
+    if (!requestedStagedId) {
+      return ok(
+        {
+          ok: false,
+          code: "land_placement_requires_staged_id",
+          error: '门禁拦截（Gate 1）：review_stage="land_placement" 必须提供由 eda_pcb_block_pack 生成的 staged_id！若已完成摆件落盘与布线，请改传 review_stage="electrical_signoff"。',
+        },
+        { status: 400 },
+      );
+    }
+    const stagedPath = path.join(cwd, ".eda-agent", "pcb-staged", `${requestedStagedId}.json`);
+    try {
+      const stagedRaw = JSON.parse(await fs.readFile(stagedPath, "utf8")) as { status?: string };
+      if (stagedRaw.status === "applied") {
+        return ok(
+          {
+            ok: false,
+            code: "staged_patch_already_applied",
+            staged_id: requestedStagedId,
+            error: `门禁拦截（Gate 1）：暂存单 ${requestedStagedId} 已落盘（status="applied"），不可重复派发 land_placement！若要终审实板布线请传 review_stage="electrical_signoff"；若需重排请先重跑 eda_pcb_block_pack 生成新 staged_id。`,
+          },
+          { status: 409 },
+        );
+      }
+    } catch {
+      return ok(
+        {
+          ok: false,
+          code: "staged_patch_not_found",
+          staged_id: requestedStagedId,
+          error: `门禁拦截（Gate 1）：未在 .eda-agent/pcb-staged/ 找到暂存单 ${requestedStagedId}！请先运行 eda_pcb_block_pack 生成有效 staged_id。`,
+        },
+        { status: 409 },
+      );
+    }
+  }
+
+  if (role === "pcb_review" && resolvedReviewStage === "final_export") {
+    const expCheck = await fetchDaemonPcbReviewContract(cwd, "silkscreen_dispatch");
+    if (!expCheck.ok) {
+      return ok(
+        {
+          ok: false,
+          code: expCheck.code || "export_requires_electrical_signoff",
+          error: `门禁拦截（Gate 1/5）：尚未通过当前铜皮版本的 electrical_signoff 签收，禁止直接派发 final_export！请先派发 review_stage="electrical_signoff" 完成四重终审。`,
+          contract: expCheck.contract,
+        },
+        { status: 409 },
+      );
+    }
+  }
+
+  if (role === "pcb_silkscreen") {
+    const silkGate = await fetchDaemonPcbReviewContract(cwd, "silkscreen_dispatch");
+    if (!silkGate.ok) {
+      return ok(
+        {
+          ok: false,
+          code: silkGate.code || "silkscreen_requires_electrical_signoff",
+          error:
+            silkGate.error ||
+            '门禁拦截（Gate 4）：电气绝对优先！必须先由 pcb_review 完成当前铜皮版本的 electrical_signoff 签收后才允许派发 pcb_silkscreen。',
+          contract: silkGate.contract,
+        },
+        { status: 409 },
+      );
+    }
+  }
+
   // Block-First lean dispatch: ZERO legacy pcbGate / dispatchEpoch / regionBox bureaucracy!
   // Only bind `moduleId` write isolation onto `pcb_layout` so parallel subsessions never clobber each other.
   const lockedRefs = Array.isArray(body.refs)
     ? body.refs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+    : [];
+  const fixNotes = Array.isArray(body.fix_notes)
+    ? body.fix_notes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    : [];
+  const exportKinds = Array.isArray(body.export_kinds)
+    ? body.export_kinds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
     : [];
 
   const pcbRoleTag: Record<PcbSessionRole, string> = {
@@ -58,11 +219,26 @@ export async function handleDispatchPcb(
     pcb_floorplan: "PCB规划",
     pcb_layout: "PCB局部",
     pcb_review: "PCB终审",
+    pcb_silkscreen: "PCB丝印",
+  };
+  const reviewStageLabel: Record<PcbReviewStage, string> = {
+    land_placement: "审单落盘",
+    electrical_signoff: "电气四重终审",
+    final_export: "终审导出",
   };
   const sessionTitle =
     role === "pcb_layout"
       ? `[${pcbRoleTag[role]}] ${requestedModuleId}`
-      : `[${pcbRoleTag[role]}] ${requestedModuleId || (role === "pcb_floorplan" ? "整板规划" : "终审调优")}`;
+      : `[${pcbRoleTag[role]}] ${
+          requestedModuleId ||
+          (role === "pcb_floorplan"
+            ? "整板规划"
+            : role === "pcb_silkscreen"
+              ? "丝印与板面美工"
+              : resolvedReviewStage
+                ? reviewStageLabel[resolvedReviewStage]
+                : "终审调优")
+        }`;
 
   const created = await control.sessions.create({
     name: sessionTitle,
@@ -82,10 +258,13 @@ export async function handleDispatchPcb(
     });
   }
 
-  const requestedStagedId = body.staged_id?.trim() || undefined;
   let dispatchPrompt = buildPcbDispatchBrief(role, {
     moduleId: requestedModuleId || undefined,
     stagedId: requestedStagedId,
+    reviewStage: resolvedReviewStage,
+    authorizeApply: body.authorize_apply === true,
+    exportKinds,
+    fixNotes,
     refs: lockedRefs,
     brief: effectiveBrief,
   });
@@ -115,6 +294,7 @@ export async function handleDispatchPcb(
     ok: true,
     action: "dispatch",
     role,
+    ...(resolvedReviewStage ? { review_stage: resolvedReviewStage } : {}),
     ...(requestedModuleId ? { module_id: requestedModuleId } : {}),
     ...(requestedStagedId ? { staged_id: requestedStagedId } : {}),
     ...(lockedRefs.length > 0 ? { refs: lockedRefs } : {}),

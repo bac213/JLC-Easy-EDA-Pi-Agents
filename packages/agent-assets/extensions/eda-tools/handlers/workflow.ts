@@ -190,10 +190,15 @@ export function buildSubsessionParams(env: EdaToolEnv) {
           )
         : env.agentRole === "pcb_floorplan"
           ? Type.Union(
-              [Type.Literal("pcb_layout"), Type.Literal("pcb_review"), Type.Literal("audit")],
+              [
+                Type.Literal("pcb_layout"),
+                Type.Literal("pcb_review"),
+                Type.Literal("pcb_silkscreen"),
+                Type.Literal("audit"),
+              ],
               {
                 description:
-                  "dispatch 必填：PCB 子会话角色（pcb_layout 局部异形成块 / pcb_review 沙箱终审与唯一落盘闸门 / audit 仅在外部手绘图缺 pcb-brief.yaml 时补建档）",
+                  "dispatch 必填：PCB 子会话角色（pcb_layout 局部异形成块 / pcb_review 沙箱终审与电气四重验收导出 / pcb_silkscreen 电气通过后按需拉起的丝印与 SVG 美工专员 / audit 仅在外部手绘图缺 pcb-brief.yaml 时补建档）",
               },
             )
           : Type.Union(
@@ -205,10 +210,11 @@ export function buildSubsessionParams(env: EdaToolEnv) {
                 Type.Literal("pcb_floorplan"),
                 Type.Literal("pcb_layout"),
                 Type.Literal("pcb_review"),
+                Type.Literal("pcb_silkscreen"),
               ],
               {
                 description:
-                  "dispatch 必填：派发角色（SCH 侧：selection / library / script / audit；PCB 侧：pcb_layout / pcb_review；SCH 向 PCB 交棒用 action='handoff_to_pcb'）",
+                  "dispatch 必填：派发角色（SCH 侧：selection / library / script / audit；PCB 侧：pcb_layout / pcb_review / pcb_silkscreen；SCH 向 PCB 交棒用 action='handoff_to_pcb'）",
               },
             ),
     ),
@@ -238,7 +244,43 @@ export function buildSubsessionParams(env: EdaToolEnv) {
             Type.String({ description: "dispatch(pcb_layout) 必填：绑定的 PCB 模块拼块 ID（如 T1-power / T2-mcu / T3-io）" }),
           ),
           staged_id: Type.Optional(
-            Type.String({ description: "dispatch(pcb_review) 推荐：由 eda_pcb_block_pack 生成的待审沙箱暂存单 ID" }),
+            Type.String({ description: "dispatch/message(pcb_review, review_stage='land_placement') 必填：由 eda_pcb_block_pack 生成的待审沙箱暂存单 ID" }),
+          ),
+          review_stage: Type.Optional(
+            Type.Union(
+              [
+                Type.Literal("land_placement"),
+                Type.Literal("electrical_signoff"),
+                Type.Literal("final_export"),
+              ],
+              {
+                description:
+                  "dispatch/message(pcb_review) 显式阶段契约：land_placement（沙箱审单并原子落盘摆件，必传 staged_id）/ electrical_signoff（实板四重电气终审，必跑飞线+DRC+DFM+仿真）/ final_export（丝印复核与导出制板文件）",
+              },
+            ),
+          ),
+          authorize_apply: Type.Optional(
+            Type.Boolean({
+              description: "dispatch/message(pcb_review, review_stage='land_placement') 可选：用户是否已预授权审单 0 P0 后直接落盘（减少打断）",
+            }),
+          ),
+          fix_notes: Type.Optional(
+            Type.Array(Type.String(), {
+              description: "message(pcb_review) 推荐：本轮 pcb_floorplan 已定向修复的缺陷条目说明列表，便于终审精准复核",
+            }),
+          ),
+          export_kinds: Type.Optional(
+            Type.Array(
+              Type.Union([
+                Type.Literal("gerber"),
+                Type.Literal("bom"),
+                Type.Literal("pick_place"),
+                Type.Literal("step"),
+                Type.Literal("pdf"),
+                Type.Literal("netlist"),
+              ]),
+              { description: "dispatch/message(pcb_review, review_stage='final_export') 可选：需要导出的制板文件清单" },
+            ),
           ),
           refs: Type.Optional(
             Type.Array(Type.String(), {
@@ -314,6 +356,10 @@ export async function executeSubsession(
       module_id: params.module_id,
       dispatch_epoch: params.dispatch_epoch,
       staged_id: params.staged_id,
+      review_stage: params.review_stage,
+      authorize_apply: params.authorize_apply,
+      fix_notes: params.fix_notes,
+      export_kinds: params.export_kinds,
       refs: params.refs,
       region_box: params.region_box,
       session_id: params.session_id,

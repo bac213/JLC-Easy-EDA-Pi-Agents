@@ -190,7 +190,7 @@ export async function executeQueryPartsCatalog(
       radar_limit: params.radar_limit,
       limit: params.limit ?? 10,
     },
-    20000,
+    45000,
     signal,
   )) as { ok?: boolean };
   return asTextResult(result, result?.ok === false);

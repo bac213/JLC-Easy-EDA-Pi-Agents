@@ -3412,8 +3412,9 @@ function buildFallbackTextLabels(
     return labels;
   }
 
-  // 3-pin parts with pins on BOTH top and bottom (e.g. NPN/PNP BJT or MOSFET): place labels on the pin-free side
-  if (pinCount === 3 && pins && pins.length >= 3) {
+  // 3-6 pin parts with pins on BOTH top and bottom (e.g. BJT/MOSFET or 4-pin wafer connector J2 with
+  // mounting tabs on top/bottom): place labels on the pin-free side matching EasyEDA Pro's native layout.
+  if (pinCount >= 3 && pinCount <= 6 && pins && pins.length >= 3) {
     const hasTop = pins.some((p) => normalizeRotation90(p.rotation) === 90);
     const hasBot = pins.some((p) => normalizeRotation90(p.rotation) === 270);
     const hasRight = pins.some((p) => normalizeRotation90(p.rotation) === 0);
@@ -3620,8 +3621,8 @@ export function estimateComponentTextBBoxes(
     ];
   }
 
-  // 3-pin parts with pins on BOTH top and bottom (e.g. BJT/MOSFET) place labels on the pin-free side
-  if (pinCount === 3 && extras?.pins && extras.pins.length >= 3) {
+  // 3-6 pin parts with pins on BOTH top and bottom (e.g. BJT/MOSFET or compact wafer connector J2) place labels on the pin-free side
+  if (pinCount >= 3 && pinCount <= 6 && extras?.pins && extras.pins.length >= 3) {
     return buildFallbackTextLabels(
       bodyBBox,
       fullBBox,

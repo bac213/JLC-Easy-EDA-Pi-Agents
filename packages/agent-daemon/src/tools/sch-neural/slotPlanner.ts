@@ -1,6 +1,6 @@
 // Extracted from schNeuralAdvisor.ts
 import { dirVectorFromRotation, estimateDraftComponentEnvelope, mergeBBoxes, normalizeRotation90, roundHalf, transformLocalBBox, transformLocalPoint, type BBox, type PlacedObstacle, type Point2D, type SheetSafeArea, type SymbolGeometry } from '../edaGeometry.js';
-import { type AttachSide, isPolarizedSchComponent } from './schema.js';
+import { type AttachSide, isLocalSeriesRailNet, isPolarizedSchComponent } from './schema.js';
 import type { DraftComponentInput, DraftLayoutPrior, DraftNetInput, DraftPlannedSlot, InternalDraftComp, InternalDraftNet } from './draftContracts.js';
 import { buildDraftTensors } from './draftTensors.js';
 import { type WeavePatternInfo, extractWeavePatterns, pinSideAfterRotation } from './draftWeaveAndOrder.js';
@@ -109,24 +109,62 @@ function optimizeBlock2PinOrientations(
     const comp = compByRef.get(sl.ref);
     const geom = geomByRef.get(sl.ref) ?? geomByRef.get(refUp);
     if (!comp || !geom || geom.pins.length !== 2 || comp.pins.length !== 2) continue;
-    if (
-      comp.category !== 'R' &&
-      comp.category !== 'C' &&
-      comp.category !== 'L' &&
-      comp.category !== 'FB' &&
-      comp.category !== 'XTAL'
-    ) {
-      continue;
-    }
-    if (isPolarizedSchComponent(comp.category, comp.value, comp.libId)) continue;
+    const isPassive2Pin =
+      comp.category === 'R' ||
+      comp.category === 'C' ||
+      comp.category === 'L' ||
+      comp.category === 'FB' ||
+      comp.category === 'XTAL';
+    const isSeriesDiodeOrLed = comp.category === 'D';
+    if (!isPassive2Pin && !isSeriesDiodeOrLed) continue;
 
     const [p0, p1] = comp.pins;
     const n0 = p0.netName ? netByName.get(p0.netName) : undefined;
     const n1 = p1.netName ? netByName.get(p1.netName) : undefined;
     if (!n0 || !n1 || n0.name === n1.name) continue;
-    // Never override power-UP / GND-DOWN polarity on power-to-signal or power-to-GND passives
-    if (n0.isPower !== n1.isPower || n0.isGnd !== n1.isGnd || n0.isNegRail !== n1.isNegRail) continue;
 
+    const curRot = normalizeRotation90(sl.rotation);
+    const flipRot = normalizeRotation90(curRot + 180);
+
+    // 1. Vertical 2-pin non-polarized passive carrying a global power or GND rail (e.g. R8 VBAT_1S -> VBAT_CAP_NODE):
+    //    strictly enforce global positive power UP and GND DOWN so standalone/series power resistors never land upside-down!
+    if (isPassive2Pin && !isPolarizedSchComponent(comp.category, comp.value, comp.libId)) {
+      const n0GlobalPosPwr = n0.isPower && !n0.isGnd && !n0.isNegRail && !isLocalSeriesRailNet(n0.name);
+      const n1GlobalPosPwr = n1.isPower && !n1.isGnd && !n1.isNegRail && !isLocalSeriesRailNet(n1.name);
+      if (
+        n0GlobalPosPwr !== n1GlobalPosPwr ||
+        n0.isPower !== n1.isPower ||
+        n0.isGnd !== n1.isGnd ||
+        n0.isNegRail !== n1.isNegRail
+      ) {
+        const wp0 = worldPinForPlacedSymbol(sl.x, sl.y, curRot, p0.number, geom);
+        const wp1 = worldPinForPlacedSymbol(sl.x, sl.y, curRot, p1.number, geom);
+        if (wp0 && wp1 && Math.abs(wp0.x - wp1.x) <= 2 && Math.abs(wp0.y - wp1.y) >= 10) {
+          const p0PosPower = n0GlobalPosPwr || (n0.isPower && !n0.isGnd && !n0.isNegRail && !n1.isPower);
+          const p1PosPower = n1GlobalPosPwr || (n1.isPower && !n1.isGnd && !n1.isNegRail && !n0.isPower);
+          const powerWrongWay =
+            (p0PosPower && !p1PosPower && wp0.y < wp1.y) ||
+            (p1PosPower && !p0PosPower && wp1.y < wp0.y);
+          const gndWrongWay =
+            (n0.isGnd && !n1.isGnd && wp0.y > wp1.y) ||
+            (n1.isGnd && !n0.isGnd && wp1.y > wp0.y);
+          if (powerWrongWay || gndWrongWay) {
+            sl.rotation = flipRot;
+            sl.pose_note = `按上正下地极性自动纠正 ${flipRot}°（消除倒置电源/地符）`;
+            flipped.push(sl.ref);
+          }
+        }
+        continue;
+      }
+    } else if (n0.isPower !== n1.isPower || n0.isGnd !== n1.isGnd || n0.isNegRail !== n1.isNegRail) {
+      // Polarized 2-pin component across Power/GND (e.g. shunt LED or polarized cap): preserve schematic polarity
+      continue;
+    }
+
+    if (isPassive2Pin && isPolarizedSchComponent(comp.category, comp.value, comp.libId)) continue;
+
+    // 2. Equal-priority signal 2-pin components (non-polarized passives AND series diodes/LEDs like D2):
+    //    rotating 180° preserves pin numbering (A/K) while pointing each pin toward its actual connected neighbor!
     const c0 = neighborCentroid(n0, refUp);
     const c1 = neighborCentroid(n1, refUp);
     if (!c0 && !c1) continue;
@@ -141,8 +179,6 @@ function optimizeBlock2PinOrientations(
       return cost;
     };
 
-    const curRot = normalizeRotation90(sl.rotation);
-    const flipRot = normalizeRotation90(curRot + 180);
     const curCost = evalCost(curRot);
     const flipCost = evalCost(flipRot);
     if (flipCost + 5 < curCost) {
@@ -516,7 +552,12 @@ export function planOrthogonalSlotsFromDraft(
           }
           const meanDx = sharedOutDxs.length > 0 ? sharedOutDxs.reduce((a, b) => a + b, 0) / sharedOutDxs.length : 1;
           const meanDy = sharedOutDys.length > 0 ? sharedOutDys.reduce((a, b) => a + b, 0) / sharedOutDys.length : 0;
-          const gap = Math.max(snap10(130 * scale), prevRightPort + 40);
+          // If a secondary multi-pin part (e.g. power switch SW1) shares NO direct signal nets with the host IC
+          // (power-rail-only), give the host IC's right-side signal branches generous clearance instead of parking in their lane!
+          const gap =
+            sharedYs.length === 0
+              ? Math.max(snap10(220 * scale), prevRightPort + 100)
+              : Math.max(snap10(130 * scale), prevRightPort + 40);
           if (meanDx < -0.5) {
             targetX = snap10(prevPlaced.box.minX - gap - halfW);
           } else if (meanDy < -0.5 && Math.abs(meanDx) < 0.3) {
@@ -625,6 +666,7 @@ export function planOrthogonalSlotsFromDraft(
     // 2a. Non-branch satellites (local_fb above IC or vertically beside same-side pins, LED+R vertical stack, XTAL, FB1)
     const sideFbReservedX = new Map<string, number>();
     let standaloneIdx = 0;
+    let seriesTopIdx = 0;
     for (const ref of nonBranchSats) {
       const cp = byRef.get(ref)!;
       const sc = compByRef.get(ref);
@@ -641,15 +683,16 @@ export function planOrthogonalSlotsFromDraft(
       let placedSameSideFbKey: string | undefined;
 
       if (role === 'series_rail_top') {
-        targetX = 0;
-        targetY = 35;
+        targetX = snap10(seriesTopIdx * snap10(85 * scale));
+        targetY = 40;
+        seriesTopIdx++;
       } else if (role === 'series_rail_bottom' && pat?.pairIdx !== undefined && built) {
         const topRef = built.comps[pat.pairIdx]?.ref;
         const topPlaced = topRef ? localPlacedMap.get(topRef) : undefined;
         if (topPlaced) {
           targetX = topPlaced.x;
           const myH = bboxForPlacedSymbol(0, 0, rot, geom);
-          targetY = snap10(topPlaced.box.minY - 25 - (myH.maxY - myH.minY) / 2);
+          targetY = snap10(topPlaced.box.minY - 35 - (myH.maxY - myH.minY) / 2);
         } else {
           targetX = 0;
           targetY = -35;
@@ -726,11 +769,18 @@ export function planOrthogonalSlotsFromDraft(
             : snap10(ancPlaced.box.minY - gap - myHalfH);
         }
       } else if (multiPinRefs.length > 0 && localPlacedMap.has(multiPinRefs[0])) {
-        // Inline power-rail passive absorbed into an anchor block (e.g. FB1 ferrite bead on J1's VBUS_5V):
-        // nest neatly directly above the block anchor instead of floating 250 units away!
+        // Inline power-rail passive absorbed into an anchor block (e.g. FB1 ferrite bead or C3+R8 on VBAT):
+        // nest neatly above the block anchor with full vertical headroom for downward GND symbols & IC designator!
         const mainAnc = localPlacedMap.get(multiPinRefs[0])!;
+        const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
+        const myHalfH = (myBox0.maxY - myBox0.minY) / 2;
         targetX = snap10(mainAnc.x + standaloneIdx * snap10(80 * scale));
-        targetY = snap10(mainAnc.box.maxY + Math.round(65 * scale));
+        targetY = snap10(
+          Math.max(
+            mainAnc.box.maxY + Math.round(90 * scale),
+            mainAnc.envBox.maxY + myHalfH + Math.round(45 * scale),
+          ),
+        );
         standaloneIdx++;
       } else {
         targetX = snap10(standaloneIdx * snap10(75 * scale));
@@ -868,7 +918,8 @@ export function planOrthogonalSlotsFromDraft(
       const allSimplePulldown = branches.length >= 2 && branches.every((b) => b.isSimplePulldown);
       const allSimplePullup = branches.length >= 2 && branches.every((b) => b.isSimplePullup);
 
-      // Cleanly center non-overlapping Y-lanes around the anchor pins' midpoint (no floor/ceiling distortion!)
+      // Cleanly center non-overlapping Y-lanes around the anchor pins' midpoint (no floor/ceiling distortion!),
+      // while capping a pure pull-down top branch at its pin's own baseY so its wire drops cleanly with zero upward hump!
       if (branches.length >= 2 && !allSimplePulldown && !allSimplePullup) {
         const seps: number[] = [];
         let totalSpan = 0;
@@ -878,7 +929,14 @@ export function planOrthogonalSlotsFromDraft(
           totalSpan += minSep;
         }
         const midBaseY = (branches[0].baseY + branches[branches.length - 1].baseY) / 2;
-        branches[0].railY = snap10(midBaseY + totalSpan / 2);
+        const rawTopRailY = snap10(midBaseY + totalSpan / 2);
+        const topIsPurePulldown =
+          branches[0].pullups.length === 0 &&
+          branches[0].seriesParts.length === 0 &&
+          branches[0].pulldowns.length > 0;
+        branches[0].railY = topIsPurePulldown
+          ? Math.min(rawTopRailY, snap10(branches[0].baseY))
+          : rawTopRailY;
         for (let bi = 1; bi < branches.length; bi++) {
           branches[bi].railY = snap10(branches[bi - 1].railY - seps[bi - 1]);
         }
@@ -1206,13 +1264,12 @@ export function planOrthogonalSlotsFromDraft(
   let rowBottomY = baseMinY;
   for (const row of rows) {
     let cursorX = baseMinX;
+    const rowTopY = rowBottomY + row.height;
     for (const sb of row.blocks) {
-      // Vertically center shorter blocks within the row
-      const rowCenterLift = snap10((row.height - sb.height) / 2);
+      // Top-align blocks within each row so dashed frames and Chinese module titles sit on one crisp baseline!
       const targetMinX = cursorX;
-      const targetMinY = rowBottomY + rowCenterLift;
       let shiftX = snap10(targetMinX - sb.localBBox.minX);
-      let shiftY = snap10(targetMinY - sb.localBBox.minY);
+      let shiftY = snap10(rowTopY - sb.localBBox.maxY);
 
       // Avoid title block if enabled on the sheet
       if (titleBlock) {

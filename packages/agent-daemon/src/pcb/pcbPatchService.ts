@@ -27,6 +27,11 @@ import {
   type PcbPatch,
   type PcbPatchValidationOptions,
   type PcbPatchValidationResult,
+  type PcbSilkFillAddOp,
+  type PcbSilkObjectAddOp,
+  type PcbSilkPolylineAddOp,
+  type PcbSilkTextAddOp,
+  type PcbSilkTextModifyOp,
   type PcbTrackAddOp,
   type PcbViaAddOp,
   type PcbViaModifyOp,
@@ -526,15 +531,70 @@ export function createPcbPatchService(
     session?: string;
     options?: PcbPatchValidationOptions;
     recordUndo?: boolean;
+    /** Internal undo recovery escape hatch: allow unwinding a checkpoint even if full scene capture fails. */
+    recoveryBypassCapture?: boolean;
   }): Promise<PatchApplyResponse> {
     // Hold canvas lock across capture -> validate -> apply to prevent TOCTOU drift!
     return lock(async () => {
-      const captured = await captureLiveSceneUnlocked(args.session);
-      const lockedRefs = resolveLockedRefs(captured.scene, args.workspaceDir, args.options?.lockedRefs);
-      const validation = validatePcbPatchOffline(captured.scene, args.patch, {
-        ...args.options,
-        lockedRefs,
-      });
+      let targetSession = '';
+      let targetCanvas: Scene['target'] | undefined;
+      let lockedRefs = new Set<string>();
+      let validation: ReturnType<typeof validatePcbPatchOffline>;
+
+      try {
+        const captured = await captureLiveSceneUnlocked(args.session);
+        targetSession = captured.session;
+        targetCanvas = captured.scene.target;
+        lockedRefs = resolveLockedRefs(captured.scene, args.workspaceDir, args.options?.lockedRefs);
+        validation = validatePcbPatchOffline(captured.scene, args.patch, {
+          ...args.options,
+          lockedRefs,
+        });
+      } catch (capErr) {
+        if (args.recoveryBypassCapture !== true) throw capErr;
+        // Undo recovery path: never let a live capture edge case deadlock checkpoint rollback!
+        const picked = await pickSinglePcbSession(cli, args.session);
+        targetSession = picked.id;
+        const targetInfo = (await cli.callCliCommand(
+          'invoke',
+          {
+            session: picked.id,
+            code: `
+const d = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if (!d || d.documentType !== 3 || !d.parentProjectUuid || !d.uuid || !d.tabId) {
+  throw new Error('请先打开 PCB');
+}
+return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
+`,
+            timeout: 12_000,
+          },
+          12_000,
+        )) as Scene['target'];
+        targetCanvas = targetInfo;
+        const ingestWorkspaceLocks = (dir?: string) => {
+          if (!dir) return;
+          const c = readPcbConstraints(dir);
+          for (const item of c?.locked_refs ?? []) {
+            const refStr = typeof item === 'string' ? item : item?.ref;
+            if (refStr?.trim()) lockedRefs.add(refStr.trim().toUpperCase());
+          }
+        };
+        ingestWorkspaceLocks(args.workspaceDir);
+        if (svcOpts.defaultWorkspaceDir && svcOpts.defaultWorkspaceDir !== args.workspaceDir) {
+          ingestWorkspaceLocks(svcOpts.defaultWorkspaceDir);
+        }
+        const summary = countPatchOperations(args.patch);
+        const capWarn = `撤销恢复模式：场景捕捉异常（${capErr instanceof Error ? capErr.message : String(capErr)}），已直接走底层事务回滚检查点。`;
+        validation = {
+          ok: true,
+          errors: [],
+          warnings: [capWarn],
+          summary,
+          inversePatch: { label: 'undo-recovery-noop', source: 'undo' },
+          transformedBoundsByRef: {},
+        };
+      }
+
       if (!validation.ok) {
         return {
           ok: false,
@@ -557,10 +617,10 @@ export function createPcbPatchService(
       const canvasResult = (await cli.callCliCommand(
         'invoke',
         {
-          session: captured.session,
+          session: targetSession,
           code,
           args: {
-            target: captured.scene.target,
+            target: targetCanvas,
             patch: args.patch,
             lockedRefs: [...lockedRefs],
             commandGroupTitle: args.patch.label
@@ -588,17 +648,44 @@ export function createPcbPatchService(
         const createdFillIds = Array.isArray(canvasResult?.createdFillIds)
           ? (canvasResult.createdFillIds as string[])
           : [];
+        const createdSilkTextIds = Array.isArray(canvasResult?.createdSilkTextIds)
+          ? (canvasResult.createdSilkTextIds as string[])
+          : [];
+        const createdSilkPolylineIds = Array.isArray(canvasResult?.createdSilkPolylineIds)
+          ? (canvasResult.createdSilkPolylineIds as string[])
+          : [];
+        const createdSilkFillIds = Array.isArray(canvasResult?.createdSilkFillIds)
+          ? (canvasResult.createdSilkFillIds as string[])
+          : [];
+        const createdSilkObjectIds = Array.isArray(canvasResult?.createdSilkObjectIds)
+          ? (canvasResult.createdSilkObjectIds as string[])
+          : [];
         const deletedTrackSnapshots = Array.isArray(canvasResult?.deletedTrackSnapshots)
           ? (canvasResult.deletedTrackSnapshots as PcbTrackAddOp[])
           : [];
         const deletedViaSnapshots = Array.isArray(canvasResult?.deletedViaSnapshots)
           ? (canvasResult.deletedViaSnapshots as PcbViaAddOp[])
           : [];
+        const deletedSilkTextSnapshots = Array.isArray(canvasResult?.deletedSilkTextSnapshots)
+          ? (canvasResult.deletedSilkTextSnapshots as PcbSilkTextAddOp[])
+          : [];
+        const deletedSilkPolylineSnapshots = Array.isArray(canvasResult?.deletedSilkPolylineSnapshots)
+          ? (canvasResult.deletedSilkPolylineSnapshots as PcbSilkPolylineAddOp[])
+          : [];
+        const deletedSilkFillSnapshots = Array.isArray(canvasResult?.deletedSilkFillSnapshots)
+          ? (canvasResult.deletedSilkFillSnapshots as PcbSilkFillAddOp[])
+          : [];
+        const deletedSilkObjectSnapshots = Array.isArray(canvasResult?.deletedSilkObjectSnapshots)
+          ? (canvasResult.deletedSilkObjectSnapshots as PcbSilkObjectAddOp[])
+          : [];
         const previousVias = Array.isArray(canvasResult?.previousVias)
           ? (canvasResult.previousVias as PcbViaModifyOp[])
           : [];
         const previousDesignators = Array.isArray(canvasResult?.previousDesignators)
           ? (canvasResult.previousDesignators as PcbDesignatorMoveOp[])
+          : [];
+        const previousSilkTexts = Array.isArray(canvasResult?.previousSilkTexts)
+          ? (canvasResult.previousSilkTexts as PcbSilkTextModifyOp[])
           : [];
 
         const inversePatch: PcbPatch = {
@@ -611,6 +698,15 @@ export function createPcbPatchService(
           ...(deletedTrackSnapshots.length ? { addTracks: deletedTrackSnapshots } : {}),
           ...(deletedViaSnapshots.length ? { addVias: deletedViaSnapshots } : {}),
           ...(previousDesignators.length ? { moveDesignators: previousDesignators } : {}),
+          ...(createdSilkTextIds.length ? { deleteSilkTextIds: createdSilkTextIds } : {}),
+          ...(previousSilkTexts.length ? { modifySilkTexts: previousSilkTexts } : {}),
+          ...(deletedSilkTextSnapshots.length ? { addSilkTexts: deletedSilkTextSnapshots } : {}),
+          ...(createdSilkPolylineIds.length ? { deleteSilkPolylineIds: createdSilkPolylineIds } : {}),
+          ...(deletedSilkPolylineSnapshots.length ? { addSilkPolylines: deletedSilkPolylineSnapshots } : {}),
+          ...(createdSilkFillIds.length ? { deleteSilkFillIds: createdSilkFillIds } : {}),
+          ...(deletedSilkFillSnapshots.length ? { addSilkFills: deletedSilkFillSnapshots } : {}),
+          ...(createdSilkObjectIds.length ? { deleteSilkObjectIds: createdSilkObjectIds } : {}),
+          ...(deletedSilkObjectSnapshots.length ? { addSilkObjects: deletedSilkObjectSnapshots } : {}),
           ...(createdPourIds.length > 0 || args.patch.rebuildCopper ? { rebuildCopper: true } : {}),
         };
 
@@ -655,6 +751,7 @@ export function createPcbPatchService(
     workspaceDir?: string;
     checkpointId?: string;
     session?: string;
+    silkscreenOnly?: boolean;
   }): Promise<PatchApplyResponse & { rolledBackCheckpointIds?: string[]; rolledBackCheckpointId?: string }> {
     const wsKey = normalizeWsKey(args.workspaceDir ?? svcOpts.defaultWorkspaceDir);
     const stack = undoStacks.get(wsKey) ?? [];
@@ -663,6 +760,39 @@ export function createPcbPatchService(
       ? stack.findIndex((c) => c.id === args.checkpointId)
       : stack.length - 1;
     requireState(idx >= 0, `未找到指定撤销检查点：${args.checkpointId}`);
+
+    if (args.silkscreenOnly === true) {
+      for (let k = stack.length - 1; k >= idx; k--) {
+        const inv = stack[k].inversePatch;
+        const s = countPatchOperations(inv);
+        const touchesCopper =
+          s.moveParts > 0 ||
+          s.addTrackSegments > 0 ||
+          s.deleteTracks > 0 ||
+          s.addVias > 0 ||
+          (s.modifyVias ?? 0) > 0 ||
+          s.deleteVias > 0 ||
+          s.addPours > 0 ||
+          s.deletePours > 0 ||
+          s.addFills > 0 ||
+          s.deleteFills > 0 ||
+          s.rebuildCopper;
+        if (touchesCopper) {
+          const errMsg = `铜皮不可变硬锁拦截：检查点 ${stack[k].id} (${stack[k].label}) 包含非丝印/电气操作，pcb_silkscreen 仅允许撤销自身丝印检查点`;
+          return {
+            ok: false,
+            dryRun: false,
+            validation: {
+              ok: false,
+              errors: [errMsg],
+              warnings: [],
+              summary: s,
+            },
+            error: errMsg,
+          };
+        }
+      }
+    }
 
     const rolledBackIds: string[] = [];
     let lastRes: PatchApplyResponse | null = null;
@@ -676,8 +806,10 @@ export function createPcbPatchService(
           enforceBoardContainment: false,
           minClearanceMm: 0,
           skipCollisionCheck: true,
+          ...(args.silkscreenOnly ? { silkscreenOnly: true } : {}),
         },
         recordUndo: false,
+        recoveryBypassCapture: true,
       });
       lastRes = res;
       if (!res.ok) {

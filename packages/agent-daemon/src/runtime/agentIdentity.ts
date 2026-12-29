@@ -12,12 +12,13 @@ export const CANONICAL_AGENT_ROLES = [
   'pcb_floorplan',
   'pcb_layout',
   'pcb_review',
+  'pcb_silkscreen',
   'general',
 ] as const;
 
 export type CanonicalAgentRole = (typeof CANONICAL_AGENT_ROLES)[number];
 
-export type AgentRoleStage = 'S1' | 'S2' | 'S2.5' | 'S3' | 'S4' | 'P1-P3' | 'P2' | 'P4' | 'general';
+export type AgentRoleStage = 'S1' | 'S2' | 'S2.5' | 'S3' | 'S4' | 'P1-P3' | 'P2' | 'P4' | 'P5' | 'general';
 
 export interface AgentRoleProfile {
   readonly role: CanonicalAgentRole;
@@ -260,6 +261,36 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
       'pcb.tools.run.patch',
       'pcb.tools.run.cli_script',
       'pcb.tools.save',
+    ],
+  },
+  pcb_silkscreen: {
+    role: 'pcb_silkscreen',
+    displayName: 'PCB丝印与板面美工专员 (P5 Silkscreen & SVG Artwork · 铜皮绝对只读)',
+    stage: 'P5',
+    canonicalStageRole: 'pcb_silkscreen',
+    allowedCapabilities: [
+      'pcb.overview',
+      'pcb.constraints.read',
+      'pcb.tools.search',
+      'pcb.tools.spec',
+      'pcb.tools.run.silk',
+      'pcb.tools.run.cli_readonly',
+      'pcb.patch.screenshot',
+      'pcb.patch.undo_silk',
+      'pcb.patch.dfm_silkscreen',
+    ],
+    forbiddenCapabilities: [
+      'eda.rpc.mutate',
+      'eda.sch.place',
+      'pcb.board_outline.set',
+      'pcb.blocks.build',
+      'pcb.blocks.pack',
+      'pcb.tools.run.copper_patch',
+      'pcb.tools.run.cli_script',
+      'pcb.tools.save',
+      'pcb.patch.apply',
+      'pcb.patch.export',
+      'pcb.patch.simulate',
     ],
   },
   general: {

@@ -59,6 +59,117 @@ export type RouteHint3DInput =
   | { kind: 'via'; net: string; xNm: number; yNm: number }
   | { kind: 'keepout'; layer: number; bounds: BoundsNm; allowNet?: string };
 
+export interface TwoPinSmdBodyGap {
+  layer: 1 | 2;
+  /** Exact interior gap between the two SMD pads (for soft preference / diagnostics). */
+  rawGap: BoundsNm;
+  /** Slightly inset gap strictly disjoint from both pad faces (safe hard keepout banning traces between pads). */
+  keepoutBox: BoundsNm;
+}
+
+/**
+ * Compute the inter-pad under-body gap on the component's copper layer for a 2-pin SMD part
+ * (0201 / 0402 / 0603 / 0805 / 1206 / 1210 / SOD / SMA / small SMD LED / diode / inductor).
+ *
+ * Strictly disjoint from both pad faces (`insetNm`, default 20 um) so pad exits outward or sideways
+ * are NEVER blocked, while any trace trying to cut right between the two pads ("盘中线 / 穿肚底线")
+ * is hard-blocked in ROUTE3D A*, smoothing, micro-ops, and caught by DFM.
+ */
+export function computeTwoPinSmdBodyGapNm(
+  part: {
+    layer: number;
+    addIntoBom?: boolean;
+    pins: ReadonlyArray<{ layer: number; net?: string; xNm: number; yNm: number; bounds: BoundsNm }>;
+  },
+  opts?: { insetNm?: number; maxGapNm?: number },
+): TwoPinSmdBodyGap | undefined {
+  if (part.addIntoBom === false) return undefined;
+  if (part.pins.length !== 2) return undefined;
+  const [p0, p1] = part.pins;
+  const layer = part.layer === 2 ? 2 : part.layer === 1 ? 1 : 0;
+  if (layer !== 1 && layer !== 2) return undefined;
+  if (p0.layer !== layer || p1.layer !== layer) return undefined;
+  // Skip rare 2-pin same-net shorts/jumpers so their own two pads remain connectable if needed
+  const n0 = (p0.net ?? '').trim().toUpperCase();
+  const n1 = (p1.net ?? '').trim().toUpperCase();
+  if (n0 && n1 && n0 === n1) return undefined;
+
+  const inset = Math.max(0, opts?.insetNm ?? 20_000);
+  const maxGap = opts?.maxGapNm ?? 3_500_000;
+  const a = p0.bounds;
+  const b = p1.bounds;
+  const x0 = Math.min(a.maxXNm, b.maxXNm);
+  const x1 = Math.max(a.minXNm, b.minXNm);
+  const y0 = Math.min(a.maxYNm, b.maxYNm);
+  const y1 = Math.max(a.minYNm, b.minYNm);
+
+  // Horizontal 2-pin SMD (gap along X, overlapping along Y)
+  if (x0 < x1 && y1 < y0) {
+    const g = x1 - x0;
+    if (g < 60_000 || g > maxGap) return undefined;
+    const trim = Math.min(inset, Math.floor((g - 20_000) / 2));
+    return {
+      layer,
+      rawGap: { minXNm: x0, maxXNm: x1, minYNm: y1, maxYNm: y0 },
+      keepoutBox: { minXNm: x0 + trim, maxXNm: x1 - trim, minYNm: y1, maxYNm: y0 },
+    };
+  }
+  // Vertical 2-pin SMD (gap along Y, overlapping along X)
+  if (y0 < y1 && x1 < x0) {
+    const g = y1 - y0;
+    if (g < 60_000 || g > maxGap) return undefined;
+    const trim = Math.min(inset, Math.floor((g - 20_000) / 2));
+    return {
+      layer,
+      rawGap: { minXNm: x1, maxXNm: x0, minYNm: y0, maxYNm: y1 },
+      keepoutBox: { minXNm: x1, maxXNm: x0, minYNm: y0 + trim, maxYNm: y1 - trim },
+    };
+  }
+
+  // Non-cardinal rotated 2-pin SMD (e.g. 45° circular LED/resistor rings):
+  // guard the midpoint belly between the two diagonal pads if strictly outside both pad boxes.
+  const centerDist = Math.hypot(p1.xNm - p0.xNm, p1.yNm - p0.yNm);
+  if (centerDist < 400_000 || centerDist > 4_500_000) return undefined;
+  const mx = Math.round((p0.xNm + p1.xNm) / 2);
+  const my = Math.round((p0.yNm + p1.yNm) / 2);
+  const distToBox = (px: number, py: number, box: BoundsNm) => {
+    const dx = px < box.minXNm ? box.minXNm - px : px > box.maxXNm ? px - box.maxXNm : 0;
+    const dy = py < box.minYNm ? box.minYNm - py : py > box.maxYNm ? py - box.maxYNm : 0;
+    return Math.hypot(dx, dy);
+  };
+  const dMin = Math.min(distToBox(mx, my, a), distToBox(mx, my, b));
+  if (dMin < 100_000) return undefined;
+  const half = Math.max(40_000, Math.min(Math.floor(dMin - inset), 300_000));
+  const box: BoundsNm = {
+    minXNm: mx - half,
+    maxXNm: mx + half,
+    minYNm: my - half,
+    maxYNm: my + half,
+  };
+  return { layer, rawGap: box, keepoutBox: box };
+}
+
+export function collectSmdBodyGapKeepoutHints(
+  parts: ReadonlyArray<{
+    layer: number;
+    addIntoBom?: boolean;
+    pins: ReadonlyArray<{ layer: number; net?: string; xNm: number; yNm: number; bounds: BoundsNm }>;
+  }>,
+): RouteHint3DInput[] {
+  const hints: RouteHint3DInput[] = [];
+  for (const part of parts) {
+    const gap = computeTwoPinSmdBodyGapNm(part);
+    if (!gap) continue;
+    hints.push({
+      kind: 'keepout',
+      layer: gap.layer,
+      bounds: gap.keepoutBox,
+      allowNet: '',
+    });
+  }
+  return hints;
+}
+
 export interface CoarsePartBoxInput {
   symbol: string;
   ref: string;

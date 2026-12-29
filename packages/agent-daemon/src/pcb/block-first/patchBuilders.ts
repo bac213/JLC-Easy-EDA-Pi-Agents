@@ -9,7 +9,18 @@ import {
   type ModuleBlockVariant,
 } from '../moduleBlock.js';
 import { normalizeRefKey, type PcbPatch } from '../pcbPatch.js';
-import { route3DWithRustWorker, type Route3DConnectionInput } from '../rustCoreBridge.js';
+import {
+  parseTrackCornerStyle,
+  smoothRoutedTracksInMemory,
+  type TrackCornerStyle,
+} from '../pcbTrackMicroOps.js';
+import {
+  computeTwoPinSmdBodyGapNm,
+  route3DWithRustWorker,
+  type Route3DConnectionInput,
+  type Route3DPadInput,
+  type RouteHint3DInput,
+} from '../rustCoreBridge.js';
 import {
   EDGE,
   expand,
@@ -657,6 +668,9 @@ export async function buildRoute3DPatchFromScene(
   netWidthSources: Record<string, ResolvedNetRoutingRule['source']>;
   netViasMm: Record<string, { holeMm: number; diameterMm: number }>;
   layersUsed: number[];
+  cornerStyle: TrackCornerStyle | 'none';
+  smoothedCorners: number;
+  smoothedCurves: number;
 }> {
   const nets = Array.isArray(params.nets)
     ? (params.nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
@@ -684,6 +698,17 @@ export async function buildRoute3DPatchFromScene(
       : undefined;
   const allowVias = params.allow_vias !== false;
   const lockTracks = params.lock_tracks === true;
+  const cornerStyle = parseTrackCornerStyle(params.corner_style ?? params.style, 'chamfer45');
+  const chamferMm =
+    typeof params.chamfer_mm === 'number' && Number.isFinite(params.chamfer_mm) ? params.chamfer_mm : undefined;
+  const bezierRadiusMm =
+    typeof params.bezier_radius_mm === 'number' && Number.isFinite(params.bezier_radius_mm)
+      ? params.bezier_radius_mm
+      : undefined;
+  const bezierSegments =
+    typeof params.bezier_segments === 'number' && Number.isFinite(params.bezier_segments)
+      ? params.bezier_segments
+      : undefined;
   const incremental = params.incremental !== false;
   const overrideWidthsMm = parseNumericMap(params.net_widths_mm);
   const overrideClearancesMm = parseNumericMap(params.net_clearances_mm);
@@ -712,7 +737,8 @@ export async function buildRoute3DPatchFromScene(
   });
 
   const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
-  const allPads: Array<{ id: string; net: string; layer: number; center: { xNm: number; yNm: number }; bounds: Scene['parts'][number]['pins'][number]['bounds'] }> = [];
+  const allPads: Route3DPadInput[] = [];
+  const allBodyKeepouts: RouteHint3DInput[] = [];
   // P0-1: Exclude dynamic copper pours (`Pour`/`Poured`) so copper layers remain routable and repour automatically
   const allObstacles: Array<{ layer: number; net: string; bounds: Scene['board'] }> = scene.obstacles
     .filter((o) => !exactTrackIds.has(o.id) && o.type !== 'Pour' && o.type !== 'Poured')
@@ -724,13 +750,24 @@ export async function buildRoute3DPatchFromScene(
 
   for (const part of scene.parts) {
     if (part.addIntoBom === false) continue;
-    for (const pin of part.pins) {
+    const bodyGap = computeTwoPinSmdBodyGapNm(part);
+    if (bodyGap) {
+      allBodyKeepouts.push({
+        kind: 'keepout',
+        layer: bodyGap.layer,
+        bounds: bodyGap.keepoutBox,
+        allowNet: '',
+      });
+    }
+    for (let pi = 0; pi < part.pins.length; pi++) {
+      const pin = part.pins[pi];
       allPads.push({
         id: `${part.ref}.${pin.number}`,
         net: pin.net,
         layer: pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer === 2 ? 2 : 1,
         center: { xNm: pin.xNm, yNm: pin.yNm },
         bounds: pin.bounds,
+        ...(bodyGap && pi === 0 ? { bodyGap: bodyGap.rawGap } : {}),
       });
     }
     for (const hole of part.holes ?? []) {
@@ -778,6 +815,9 @@ export async function buildRoute3DPatchFromScene(
       netWidthSources: plan.resolvedNetWidthSources,
       netViasMm: plan.resolvedNetViasMm,
       layersUsed: effectiveLayers,
+      cornerStyle,
+      smoothedCorners: 0,
+      smoothedCurves: 0,
     };
   }
 
@@ -816,8 +856,9 @@ export async function buildRoute3DPatchFromScene(
     lines: typeof existingLines,
     obs: typeof allObstacles,
     pads: typeof allPads,
+    hints: typeof allBodyKeepouts,
   ) => {
-    if (win === scene.board) return { lines, obs, pads };
+    if (win === scene.board) return { lines, obs, pads, hints };
     const ext = expand(win, 2_000_000);
     return {
       lines: lines.filter((l) => {
@@ -829,10 +870,11 @@ export async function buildRoute3DPatchFromScene(
       }),
       obs: obs.filter((o) => boxOverlaps(o.bounds, ext)),
       pads: pads.filter((p) => boxOverlaps(p.bounds, ext)),
+      hints: hints.filter((h) => h.kind !== 'keepout' || boxOverlaps(h.bounds, ext)),
     };
   };
 
-  const initFiltered = filterForWindow(initialWindow, existingLines, allObstacles, allPads);
+  const initFiltered = filterForWindow(initialWindow, existingLines, allObstacles, allPads, allBodyKeepouts);
   let res = await route3DWithRustWorker(
     {
       gridNm: 50_800,
@@ -848,6 +890,7 @@ export async function buildRoute3DPatchFromScene(
       existingLines: initFiltered.lines,
       pads: initFiltered.pads,
       connections: plan.connections,
+      ...(initFiltered.hints.length ? { hints: initFiltered.hints } : {}),
     },
     { timeoutMs: routeTimeoutMs },
   );
@@ -904,7 +947,7 @@ export async function buildRoute3DPatchFromScene(
       const midArea = Math.max(1, (midWindow.maxXNm - midWindow.minXNm) * (midWindow.maxYNm - midWindow.minYNm));
       if (midSpanNm <= 60_500_000 && midArea < boardArea * 0.85 && midArea > cropArea * 1.15) {
         const { runningLines, runningObs } = buildRunningState();
-        const midFiltered = filterForWindow(midWindow, runningLines, runningObs, allPads);
+        const midFiltered = filterForWindow(midWindow, runningLines, runningObs, allPads, allBodyKeepouts);
         const midRetry = await route3DWithRustWorker(
           {
             gridNm: 50_800,
@@ -920,6 +963,7 @@ export async function buildRoute3DPatchFromScene(
             existingLines: midFiltered.lines,
             pads: midFiltered.pads,
             connections: midRetryConns,
+            ...(midFiltered.hints.length ? { hints: midFiltered.hints } : {}),
           },
           { timeoutMs: routeTimeoutMs },
         );
@@ -952,6 +996,7 @@ export async function buildRoute3DPatchFromScene(
             existingLines: runningLines,
             pads: allPads,
             connections: retryConns,
+            ...(allBodyKeepouts.length ? { hints: allBodyKeepouts } : {}),
           },
           { timeoutMs: routeTimeoutMs },
         );
@@ -1017,6 +1062,7 @@ export async function buildRoute3DPatchFromScene(
             existingLines: runningExistingLines,
             pads: allPads,
             connections: [altConn],
+            ...(allBodyKeepouts.length ? { hints: allBodyKeepouts } : {}),
           },
           { timeoutMs: routeTimeoutMs },
         );
@@ -1051,16 +1097,37 @@ export async function buildRoute3DPatchFromScene(
     }
   }
 
-  const addTracks: NonNullable<PcbPatch['addTracks']> = allTracks.map((t) => ({
-    net: t.net,
-    layer: t.layer,
-    widthMm: r4(t.widthNm / 1e6),
-    pointsMm: [
-      [r4(t.a.xNm / 1e6), r4(t.a.yNm / 1e6)],
-      [r4(t.b.xNm / 1e6), r4(t.b.yNm / 1e6)],
-    ],
-    ...(lockTracks ? { lock: true } : {}),
-  }));
+  let addTracks: NonNullable<PcbPatch['addTracks']>;
+  let smoothedCorners = 0;
+  let smoothedCurves = 0;
+  if (cornerStyle !== 'none' && allTracks.length > 0) {
+    const smoothed = smoothRoutedTracksInMemory({
+      scene,
+      routedTracks: allTracks,
+      routedVias: allVias,
+      cornerStyle,
+      ...(chamferMm !== undefined ? { chamferMm } : {}),
+      ...(bezierRadiusMm !== undefined ? { bezierRadiusMm } : {}),
+      ...(bezierSegments !== undefined ? { bezierSegments } : {}),
+      defaultClearanceMm: clearanceMm,
+      constraints,
+      lockTracks,
+    });
+    addTracks = smoothed.addTracks;
+    smoothedCorners = smoothed.smoothedCorners;
+    smoothedCurves = smoothed.smoothedCurves;
+  } else {
+    addTracks = allTracks.map((t) => ({
+      net: t.net,
+      layer: t.layer,
+      widthMm: r4(t.widthNm / 1e6),
+      pointsMm: [
+        [r4(t.a.xNm / 1e6), r4(t.a.yNm / 1e6)],
+        [r4(t.b.xNm / 1e6), r4(t.b.yNm / 1e6)],
+      ],
+      ...(lockTracks ? { lock: true } : {}),
+    }));
+  }
   const addVias: NonNullable<PcbPatch['addVias']> = allVias.map((v) => ({
     net: v.net,
     xMm: r4(v.xNm / 1e6),
@@ -1068,6 +1135,7 @@ export async function buildRoute3DPatchFromScene(
     holeMm: r4(v.holeNm / 1e6),
     diameterMm: r4(v.diameterNm / 1e6),
   }));
+  const routedSegments = addTracks.reduce((sum, t) => sum + Math.max(0, t.pointsMm.length - 1), 0);
   return {
     patch: {
       label: `route-rust3d-${nets.length}-nets`,
@@ -1076,7 +1144,7 @@ export async function buildRoute3DPatchFromScene(
       ...(addVias.length ? { addVias } : {}),
       ...(sceneHasPours && (addTracks.length > 0 || addVias.length > 0) ? { rebuildCopper: true } : {}),
     },
-    routedSegments: addTracks.length,
+    routedSegments,
     viaCount: addVias.length,
     unresolved: finalUnresolved,
     alreadyRoutedNets: plan.alreadyRoutedNets,
@@ -1088,6 +1156,9 @@ export async function buildRoute3DPatchFromScene(
     netWidthSources: plan.resolvedNetWidthSources,
     netViasMm: plan.resolvedNetViasMm,
     layersUsed: effectiveLayers,
+    cornerStyle,
+    smoothedCorners,
+    smoothedCurves,
   };
 }
 

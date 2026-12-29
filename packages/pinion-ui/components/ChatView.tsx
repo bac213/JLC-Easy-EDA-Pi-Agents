@@ -1317,6 +1317,7 @@ function HeaderRolePill({ role }: { role?: string | null }) {
     pcb_floorplan: { label: t("sidebar.rolePcbFloorplan"), cls: "border-accent/25 bg-accent/10 text-accent" },
     pcb_layout: { label: t("sidebar.rolePcbLayout"), cls: "border-success/30 bg-success/10 text-success" },
     pcb_review: { label: t("sidebar.rolePcbReview"), cls: "border-warning/30 bg-warning/10 text-warning" },
+    pcb_silkscreen: { label: t("sidebar.rolePcbSilkscreen"), cls: "border-info/30 bg-info/10 text-info" },
     pcb_orchestrator: { label: t("sidebar.rolePcbFloorplan"), cls: "border-accent/25 bg-accent/10 text-accent" },
     pcb_route: { label: t("sidebar.rolePcbLayout"), cls: "border-success/30 bg-success/10 text-success" },
   };

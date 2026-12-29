@@ -13,9 +13,12 @@ export {
 export type { GnnModelAssets } from './rust-bridge/worker.js';
 export {
   DEFAULT_VIA_SPEC_NM,
+  collectSmdBodyGapKeepoutHints,
+  computeTwoPinSmdBodyGapNm,
   parseRoute3DFrame,
   route3DWithRustWorker,
 } from './rust-bridge/route3d.js';
+export type { TwoPinSmdBodyGap } from './rust-bridge/route3d.js';
 export type {
   CoarseLegendEntryOutput,
   CoarsePartBoxInput,

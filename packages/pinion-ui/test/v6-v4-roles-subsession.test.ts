@@ -839,6 +839,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
     { role: "pcb_floorplan", promptFile: "pcb-floorplan.md" },
     { role: "pcb_layout", promptFile: "pcb-layout.md" },
     { role: "pcb_review", promptFile: "pcb-review.md" },
+    { role: "pcb_silkscreen", promptFile: "pcb-silkscreen.md" },
   ];
 
   // Explicit negative prohibitions in prompts (tools referenced ONLY to forbid calling them)
@@ -1178,6 +1179,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
       "pcb_floorplan",
       "pcb_layout",
       "pcb_review",
+      "pcb_silkscreen",
     ]);
     const lessonsDir = path.join(AGENT_ASSETS_DIR, "lessons");
     const lessonFiles = fs.readdirSync(lessonsDir).filter((f) => f.endsWith(".md"));

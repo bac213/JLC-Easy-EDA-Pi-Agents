@@ -1,9 +1,457 @@
 // Extracted from jlcOrderDfmCore.ts
 import type { Scene } from '../scene.js';
 import { type CheckResult, type CheckResultType, JLC_MATERIAL_STANDARDS, JLC_SUPPORTED_MATERIALS, type MaterialStandard, SHARED_DFM_STANDARDS, type ViolationCoord, attachDescription, resolveMaxSize, resolveMinTrace, resolveOuterCopper, resolveSlotWithCopper, resolveViaSpec } from './standards.js';
-import { boxToBoxGapMm, nmToMm, pointToLineSegmentDistance, round3, segmentDistance, segmentToBoxDistanceMm } from './geometry.js';
+import { boxToBoxGapMm, nmToMm, pointToBoxDistanceMm, pointToLineSegmentDistance, round3, segmentDistance, segmentToBoxDistanceMm } from './geometry.js';
 import type { JlcDfmRuleCalibration } from './ruleCalibration.js';
-import { type LiveDfmCanvasMetadata, type PadEntry, type TrackEntry, type ViaEntry, fitsDimensionPair, padCoversCopperLayer } from './sceneExtract.js';
+import { type DfmScope, type LiveDfmCanvasMetadata, type PadEntry, type TrackEntry, type ViaEntry, fitsDimensionPair, padCoversCopperLayer } from './sceneExtract.js';
+
+export function runSilkscreenDfmChecks(
+  scene: Scene,
+  pads: PadEntry[],
+  vias: ViaEntry[],
+  calibration: JlcDfmRuleCalibration,
+  liveMeta?: LiveDfmCanvasMetadata,
+  opts?: { strictBlockerOnCritical?: boolean },
+): CheckResult[] {
+  const strict = opts?.strictBlockerOnCritical === true;
+  const results: CheckResult[] = [];
+  const minHeight = SHARED_DFM_STANDARDS.minStringHeight;
+  const minStroke = Math.max(SHARED_DFM_STANDARDS.minStringWidth, calibration.ssl_w.dangerMm);
+  const ss2padDanger = calibration.ss2pad.dangerMm;
+  const ss2pthDanger = calibration.ss2pth.dangerMm;
+  const sslDanger = calibration.ssl_w.dangerMm;
+  const sslWarn = calibration.ssl_w.warnMm;
+
+  const compRefById = new Map<string, string>();
+  for (const part of scene.parts) {
+    compRefById.set(part.id, part.ref);
+  }
+  const silkBoundsById = new Map<string, Scene['silk'][number]>();
+  for (const ink of scene.silk) {
+    if (ink.id) silkBoundsById.set(ink.id, ink);
+  }
+
+  // #18 丝印字符 (字高/线宽 + ssl_w + 丝印压焊盘 ss2pad)
+  {
+    const violations: ViolationCoord[] = [];
+    let checkedText = 0;
+    let checkedLines = 0;
+    let minFontMm = Infinity;
+    let minStrokeMm = Infinity;
+    let silkOverPadCount = 0;
+
+    if (liveMeta?.silkTexts && liveMeta.silkTexts.length > 0) {
+      for (const st of liveMeta.silkTexts) {
+        if (st.visible === false) continue;
+        if (st.layer !== undefined && st.layer !== 3 && st.layer !== 4) continue;
+        if (st.fontSizeMm <= 0) continue;
+        checkedText++;
+        minFontMm = Math.min(minFontMm, st.fontSizeMm);
+        if (st.lineWidthMm > 0) minStrokeMm = Math.min(minStrokeMm, st.lineWidthMm);
+        if (st.fontSizeMm < minHeight - 1e-4 || (st.lineWidthMm > 0 && st.lineWidthMm < minStroke - 1e-4)) {
+          const strokeTooThin = st.lineWidthMm > 0 && st.lineWidthMm < sslDanger - 1e-4;
+          violations.push({
+            x: round3(st.xMm),
+            y: round3(st.yMm),
+            id: st.id,
+            ref: st.ownerRef,
+            reason: `丝印字符${st.text ? ` "${st.text}"` : ''} 高度${st.fontSizeMm.toFixed(3)}/粗细${st.lineWidthMm.toFixed(3)}mm 小于标准 ${minHeight}/${SHARED_DFM_STANDARDS.minStringWidth}mm`,
+            type: 'string',
+            locateType: st.kind === 'designator' ? 'Attribute' : 'String',
+            severity: strict && strokeTooThin ? 'blocker' : 'warn',
+            ruleCode: strokeTooThin ? 'jlc_silk_line_width' : 'jlc_pcb_silkscreen',
+          });
+        }
+      }
+    } else {
+      for (const ink of scene.silk) {
+        if (ink.layer !== 3 && ink.layer !== 4) continue;
+        if (ink.type === 'String' || ink.type === 'Attribute') {
+          const w = nmToMm(ink.bounds.maxXNm - ink.bounds.minXNm);
+          const h = nmToMm(ink.bounds.maxYNm - ink.bounds.minYNm);
+          const charHeight = Math.min(w, h);
+          if (charHeight > 0) {
+            checkedText++;
+            minFontMm = Math.min(minFontMm, charHeight);
+            if (charHeight < minHeight - 1e-4) {
+              violations.push({
+                x: round3(nmToMm((ink.bounds.minXNm + ink.bounds.maxXNm) / 2)),
+                y: round3(nmToMm((ink.bounds.minYNm + ink.bounds.maxYNm) / 2)),
+                id: ink.id,
+                ref: compRefById.get(ink.owner) || ink.owner || undefined,
+                reason: `丝印字符(${compRefById.get(ink.owner) || ink.owner || ink.id}) 外包高度 ${charHeight.toFixed(3)}mm 小于最小 ${minHeight}mm`,
+                type: 'string',
+                locateType: ink.type,
+                severity: 'warn',
+                ruleCode: 'jlc_pcb_silkscreen',
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // JLC-DFM `ssl_w`: check vector silkscreen polylines/strokes
+    for (const sl of liveMeta?.silkLines ?? []) {
+      if (sl.layer !== 3 && sl.layer !== 4) continue;
+      if (!Number.isFinite(sl.lineWidthMm) || sl.lineWidthMm <= 0) continue;
+      checkedLines++;
+      minStrokeMm = Math.min(minStrokeMm, sl.lineWidthMm);
+      if (sl.lineWidthMm < sslWarn - 1e-4) {
+        const isDanger = sl.lineWidthMm < sslDanger - 1e-4;
+        const sb = silkBoundsById.get(sl.id);
+        const cx = sl.xMm ?? (sb ? nmToMm((sb.bounds.minXNm + sb.bounds.maxXNm) / 2) : 0);
+        const cy = sl.yMm ?? (sb ? nmToMm((sb.bounds.minYNm + sb.bounds.maxYNm) / 2) : 0);
+        violations.push({
+          x: round3(cx),
+          y: round3(cy),
+          id: sl.id,
+          reason: `丝印线条宽度 ${sl.lineWidthMm.toFixed(3)}mm 小于嘉立创标准 ${(isDanger ? sslDanger : sslWarn).toFixed(3)}mm (ssl_w)`,
+          type: 'polyline',
+          locateType: 'Polyline',
+          severity: strict && isDanger ? 'blocker' : 'warn',
+          ruleCode: 'jlc_silk_line_width',
+        });
+      }
+    }
+
+    // JLC-DFM `ss2pad`: silkscreen over exposed pads (same side: layer 3 -> top 1, layer 4 -> bottom 2)
+    for (const ink of scene.silk) {
+      if (ink.layer !== 3 && ink.layer !== 4) continue;
+      const targetCopper = ink.layer === 4 ? 2 : 1;
+      for (const p of pads) {
+        if (p.partDnp) continue;
+        if (!padCoversCopperLayer(p.layer, targetCopper)) continue;
+        const gap = boxToBoxGapMm(ink.bounds, p.bounds);
+        if (gap < ss2padDanger) {
+          silkOverPadCount++;
+          if (silkOverPadCount <= 25) {
+            const isTextOverPad = ink.type === 'String' || ink.type === 'Attribute';
+            violations.push({
+              x: round3(p.xMm),
+              y: round3(p.yMm),
+              id: ink.id,
+              ref: compRefById.get(ink.owner) || p.ref,
+              net: p.net || undefined,
+              reason: `丝印(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距焊盘 ${p.ref}.${p.pinNumber} 过近(${Math.max(0, gap).toFixed(3)}mm < ${ss2padDanger.toFixed(2)}mm，制板将被掏空)`,
+              type: 'string',
+              severity: strict && isTextOverPad && gap <= 0.02 ? 'blocker' : 'warn',
+              ruleCode: 'jlc_pcb_silkscreen',
+            });
+          }
+          break;
+        }
+      }
+    }
+
+    const actualParts: string[] = [];
+    if (checkedText > 0) {
+      actualParts.push(
+        `检查${checkedText}个字符,最小高度${minFontMm.toFixed(3)}${minStrokeMm < Infinity ? `/粗细${minStrokeMm.toFixed(3)}` : ''}mm`,
+      );
+    } else {
+      actualParts.push('无丝印字符');
+    }
+    if (checkedLines > 0) actualParts.push(`检查${checkedLines}条丝印线`);
+    if (silkOverPadCount > 0) actualParts.push(`丝印压/近焊盘${silkOverPadCount}处`);
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    results.push(
+      attachDescription({
+        number: 18,
+        code: 'jlc_pcb_silkscreen',
+        item: '丝印字符',
+        actualValue: actualParts.join('；'),
+        standardValue: `高度≥${minHeight}mm, 粗细≥${SHARED_DFM_STANDARDS.minStringWidth}mm(ssl_w), 距焊盘≥${SHARED_DFM_STANDARDS.minStringToCopperSpacing}mm(ss2pad)`,
+        result: hasBlocker ? 'error' : violations.length > 0 ? 'warning' : 'success',
+        ...(violations.length > 0 ? { violations } : {}),
+      }),
+    );
+  }
+
+  // Only emit dedicated JLC-DFM silkscreen sub-checks in silkscreen-focused mode so legacy 18-check count stays unchanged in `all` mode.
+  if (!strict) {
+    return results;
+  }
+
+  // #19 JLC-DFM `ss2pth`: 丝印距通孔/安装孔/大孔
+  {
+    const violations: ViolationCoord[] = [];
+    const holeTargets: Array<{ xMm: number; yMm: number; rMm: number; label: string; ref?: string }> = [];
+    for (const p of pads) {
+      if (!p.isDrilled) continue; // Include non-BOM mounting holes (MH1..MH4) — silkscreen ink still breaks over them!
+      const holeR = Math.max(p.holeWidthMm, p.holeHeightMm) * 0.5;
+      if (holeR >= 0.2) {
+        holeTargets.push({ xMm: p.xMm, yMm: p.yMm, rMm: holeR, label: `${p.ref}.${p.pinNumber}`, ref: p.ref });
+      }
+    }
+    for (const part of scene.parts) {
+      for (const h of part.holes ?? []) {
+        if (h.kind === 'copper') continue;
+        const w = nmToMm(h.bounds.maxXNm - h.bounds.minXNm);
+        const hh = nmToMm(h.bounds.maxYNm - h.bounds.minYNm);
+        const r = Math.max(w, hh) * 0.5;
+        if (r >= 0.225) {
+          holeTargets.push({
+            xMm: nmToMm((h.bounds.minXNm + h.bounds.maxXNm) / 2),
+            yMm: nmToMm((h.bounds.minYNm + h.bounds.maxYNm) / 2),
+            rMm: r,
+            label: `${part.ref}(${h.kind})`,
+            ref: part.ref,
+          });
+        }
+      }
+    }
+    for (let hi = 0; hi < (scene.boardHoles?.length ?? 0); hi++) {
+      const poly = scene.boardHoles![hi];
+      if (!poly || poly.length < 3) continue;
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const pt of poly) {
+        const x = nmToMm(pt.xNm);
+        const y = nmToMm(pt.yNm);
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+      const r = Math.max(maxX - minX, maxY - minY) * 0.5;
+      if (r >= 0.225) {
+        holeTargets.push({ xMm: (minX + maxX) * 0.5, yMm: (minY + maxY) * 0.5, rMm: r, label: `CUTOUT${hi + 1}` });
+      }
+    }
+    // Larger vias (hole >= 0.45mm) also break silkscreen ink; small tented vias are ignored per JLC-DFM spec
+    for (const v of vias) {
+      if (v.holeMm >= 0.45) {
+        holeTargets.push({ xMm: v.xMm, yMm: v.yMm, rMm: v.holeMm * 0.5, label: `Via(${v.net || v.id})` });
+      }
+    }
+
+    let hitCount = 0;
+    for (const ink of scene.silk) {
+      if (ink.layer !== 3 && ink.layer !== 4) continue;
+      if (ink.type !== 'String' && ink.type !== 'Attribute' && ink.type !== 'Polyline') continue;
+      const minX = nmToMm(ink.bounds.minXNm);
+      const minY = nmToMm(ink.bounds.minYNm);
+      const maxX = nmToMm(ink.bounds.maxXNm);
+      const maxY = nmToMm(ink.bounds.maxYNm);
+      for (const hole of holeTargets) {
+        const dist = pointToBoxDistanceMm(hole.xMm, hole.yMm, minX, minY, maxX, maxY) - hole.rMm;
+        if (dist < ss2pthDanger - 1e-4) {
+          hitCount++;
+          if (violations.length < 25) {
+            violations.push({
+              x: round3(hole.xMm),
+              y: round3(hole.yMm),
+              id: ink.id,
+              ref: compRefById.get(ink.owner) || hole.ref,
+              reason: `丝印(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距孔 ${hole.label} 过近(${Math.max(0, dist).toFixed(3)}mm < ${ss2pthDanger.toFixed(2)}mm，油墨易入孔被掏空)`,
+              type: 'string',
+              severity: dist <= 0.01 && (ink.type === 'String' || ink.type === 'Attribute') ? 'blocker' : 'warn',
+              ruleCode: 'jlc_silk_to_hole',
+            });
+          }
+          break;
+        }
+      }
+    }
+
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    results.push({
+      number: 19,
+      code: 'jlc_silk_to_hole',
+      item: '丝印距孔 (ss2pth)',
+      actualValue: hitCount === 0 ? '全部满足孔边距' : `丝印压/近孔 ${hitCount} 处`,
+      standardValue: `距钻孔/通孔≥${ss2pthDanger.toFixed(2)}mm`,
+      result: hasBlocker ? 'error' : violations.length > 0 ? 'warning' : 'success',
+      ...(violations.length > 0 ? { violations } : {}),
+    });
+  }
+
+  // #20 丝印可读性与美学闸门 (文字互压 + 底层镜像 + 出板框 + comp_body_has_ss)
+  {
+    const violations: ViolationCoord[] = [];
+    const bMinX = nmToMm(scene.board.minXNm);
+    const bMinY = nmToMm(scene.board.minYNm);
+    const bMaxX = nmToMm(scene.board.maxXNm);
+    const bMaxY = nmToMm(scene.board.maxYNm);
+
+    const textBoxes: Array<{
+      id: string;
+      label: string;
+      ownerId: string;
+      ownerRef?: string;
+      layer: number;
+      minX: number;
+      minY: number;
+      maxX: number;
+      maxY: number;
+      mirror?: boolean;
+    }> = [];
+
+    const liveTextById = new Map((liveMeta?.silkTexts ?? []).map((t) => [t.id, t]));
+    const seenIds = new Set<string>();
+    for (const ink of scene.silk) {
+      if (ink.layer !== 3 && ink.layer !== 4) continue;
+      if (ink.type !== 'String' && ink.type !== 'Attribute') continue;
+      const lt = liveTextById.get(ink.id);
+      if (lt?.visible === false) continue;
+      seenIds.add(ink.id);
+      const ownerRef = lt?.ownerRef || compRefById.get(ink.owner) || undefined;
+      textBoxes.push({
+        id: ink.id,
+        label: lt?.text || ownerRef || ink.id,
+        ownerId: ink.owner,
+        ownerRef,
+        layer: ink.layer,
+        minX: nmToMm(ink.bounds.minXNm),
+        minY: nmToMm(ink.bounds.minYNm),
+        maxX: nmToMm(ink.bounds.maxXNm),
+        maxY: nmToMm(ink.bounds.maxYNm),
+        mirror: lt?.mirror,
+      });
+    }
+    // Also include liveMeta texts that may not have been in scene.silk (e.g. unit-test liveMetadata fixtures)
+    for (const lt of liveMeta?.silkTexts ?? []) {
+      if (seenIds.has(lt.id) || lt.visible === false) continue;
+      const layer = lt.layer ?? 3;
+      if (layer !== 3 && layer !== 4) continue;
+      const rot = (((Math.round(lt.rotationDeg ?? 0) % 360) + 360) % 360);
+      const estW = Math.max(lt.fontSizeMm, (lt.text?.length || 2) * lt.fontSizeMm * 0.65);
+      const estH = lt.fontSizeMm;
+      const swap = rot === 90 || rot === 270;
+      const bw = swap ? estH : estW;
+      const bh = swap ? estW : estH;
+      textBoxes.push({
+        id: lt.id,
+        label: lt.text || lt.ownerRef || lt.id,
+        ownerId: lt.ownerId || '',
+        ownerRef: lt.ownerRef,
+        layer,
+        minX: lt.xMm - bw * 0.5,
+        minY: lt.yMm - bh * 0.5,
+        maxX: lt.xMm + bw * 0.5,
+        maxY: lt.yMm + bh * 0.5,
+        mirror: lt.mirror,
+      });
+    }
+
+    let overlapCount = 0;
+    let mirrorErrCount = 0;
+    let outOfBoardCount = 0;
+    let bodyHasSsCount = 0;
+
+    // 1. Out-of-board & Bottom mirror check
+    for (const tb of textBoxes) {
+      const cx = (tb.minX + tb.maxX) * 0.5;
+      const cy = (tb.minY + tb.maxY) * 0.5;
+      if (tb.minX < bMinX - 0.05 || tb.maxX > bMaxX + 0.05 || tb.minY < bMinY - 0.05 || tb.maxY > bMaxY + 0.05) {
+        outOfBoardCount++;
+        if (violations.length < 40) {
+          violations.push({
+            x: round3(cx),
+            y: round3(cy),
+            id: tb.id,
+            ref: tb.ownerRef,
+            reason: `丝印文字 "${tb.label}" 超出板框范围`,
+            type: 'string',
+            severity: 'blocker',
+            ruleCode: 'silk_out_of_board',
+          });
+        }
+      }
+      if (tb.layer === 4 && tb.mirror === false) {
+        mirrorErrCount++;
+        if (violations.length < 40) {
+          violations.push({
+            x: round3(cx),
+            y: round3(cy),
+            id: tb.id,
+            ref: tb.ownerRef,
+            reason: `底层丝印文字 "${tb.label}" 未设置水平镜像 (mirror=false)，制板文字将呈反向`,
+            type: 'string',
+            severity: 'blocker',
+            ruleCode: 'silk_bottom_mirror',
+          });
+        }
+      }
+    }
+
+    // 2. Text-to-text overlap on same silkscreen layer
+    for (let i = 0; i < textBoxes.length; i++) {
+      const a = textBoxes[i];
+      for (let j = i + 1; j < textBoxes.length; j++) {
+        const b = textBoxes[j];
+        if (a.layer !== b.layer) continue;
+        const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+        const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+        if (ox > 0.08 && oy > 0.08) {
+          overlapCount++;
+          if (violations.length < 40) {
+            violations.push({
+              x: round3((Math.max(a.minX, b.minX) + Math.min(a.maxX, b.maxX)) * 0.5),
+              y: round3((Math.max(a.minY, b.minY) + Math.min(a.maxY, b.maxY)) * 0.5),
+              id: a.id,
+              ref: a.ownerRef || b.ownerRef,
+              reason: `丝印文字互压："${a.label}" 与 "${b.label}" 重叠 (${ox.toFixed(2)}×${oy.toFixed(2)}mm)`,
+              type: 'string',
+              severity: 'blocker',
+              ruleCode: 'silk_text_overlap',
+            });
+          }
+        }
+      }
+    }
+
+    // 3. JLC-DFM `comp_body_has_ss`: silkscreen text under another SMD component's body
+    for (const tb of textBoxes) {
+      const sideCopper = tb.layer === 4 ? 2 : 1;
+      for (const part of scene.parts) {
+        if (part.addIntoBom === false || part.layer !== sideCopper) continue;
+        if (tb.ownerId && tb.ownerId === part.id) continue;
+        const pMinX = nmToMm(part.frame.minXNm);
+        const pMinY = nmToMm(part.frame.minYNm);
+        const pMaxX = nmToMm(part.frame.maxXNm);
+        const pMaxY = nmToMm(part.frame.maxYNm);
+        const ox = Math.min(tb.maxX, pMaxX) - Math.max(tb.minX, pMinX);
+        const oy = Math.min(tb.maxY, pMaxY) - Math.max(tb.minY, pMinY);
+        if (ox > 0.15 && oy > 0.15) {
+          bodyHasSsCount++;
+          if (violations.length < 40) {
+            violations.push({
+              x: round3((tb.minX + tb.maxX) * 0.5),
+              y: round3((tb.minY + tb.maxY) * 0.5),
+              id: tb.id,
+              ref: part.ref,
+              reason: `元件本体压字 (comp_body_has_ss)：丝印 "${tb.label}" 落在器件 ${part.ref} 本体下方，贴片后将被遮挡`,
+              type: 'string',
+              severity: 'warn',
+              ruleCode: 'comp_body_has_ss',
+            });
+          }
+          break;
+        }
+      }
+    }
+
+    const summaryBits: string[] = [];
+    if (overlapCount > 0) summaryBits.push(`字撞字 ${overlapCount} 处`);
+    if (mirrorErrCount > 0) summaryBits.push(`底层漏镜像 ${mirrorErrCount} 处`);
+    if (outOfBoardCount > 0) summaryBits.push(`出板框 ${outOfBoardCount} 处`);
+    if (bodyHasSsCount > 0) summaryBits.push(`器件本体下压字 ${bodyHasSsCount} 处`);
+    const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    results.push({
+      number: 20,
+      code: 'jlc_silk_readability',
+      item: '丝印可读性与镜像/重叠检查',
+      actualValue: summaryBits.length ? summaryBits.join('；') : `检查 ${textBoxes.length} 处丝印文字，0 重叠/0 镜像错/0 出框`,
+      standardValue: '0 文字互压、底层 100% 镜像、0 出板框、避免压器件本体',
+      result: hasBlocker ? 'error' : violations.length > 0 ? 'warning' : 'success',
+      ...(violations.length > 0 ? { violations } : {}),
+    });
+  }
+
+  return results;
+}
 
 export function run18PcbChecks(
   scene: Scene,
@@ -20,6 +468,7 @@ export function run18PcbChecks(
   tracks: TrackEntry[],
   calibration: JlcDfmRuleCalibration,
   liveMeta?: LiveDfmCanvasMetadata,
+  scope: DfmScope = 'all',
 ): CheckResult[] {
   const results: CheckResult[] = [];
 
@@ -942,108 +1391,20 @@ export function run18PcbChecks(
     );
   }
 
-  // #18 丝印字符 (字高/线宽 + 丝印压焊盘)
-  {
-    const minHeight = SHARED_DFM_STANDARDS.minStringHeight;
-    const minStroke = SHARED_DFM_STANDARDS.minStringWidth;
-    const ss2padDanger = calibration.ss2pad.dangerMm;
-    const violations: ViolationCoord[] = [];
-    let checkedText = 0;
-    let minFontMm = Infinity;
-    let minStrokeMm = Infinity;
-    let silkOverPadCount = 0;
-
-    if (liveMeta?.silkTexts && liveMeta.silkTexts.length > 0) {
-      for (const st of liveMeta.silkTexts) {
-        if (st.fontSizeMm <= 0) continue;
-        checkedText++;
-        minFontMm = Math.min(minFontMm, st.fontSizeMm);
-        if (st.lineWidthMm > 0) minStrokeMm = Math.min(minStrokeMm, st.lineWidthMm);
-        if (st.fontSizeMm < minHeight - 1e-4 || (st.lineWidthMm > 0 && st.lineWidthMm < minStroke - 1e-4)) {
-          violations.push({
-            x: round3(st.xMm),
-            y: round3(st.yMm),
-            id: st.id,
-            reason: `丝印字符${st.text ? ` "${st.text}"` : ''} 高度${st.fontSizeMm.toFixed(3)}/粗细${st.lineWidthMm.toFixed(3)}mm 小于标准 ${minHeight}/${minStroke}mm`,
-            type: 'string',
-            locateType: 'String',
-            severity: 'warn',
-          });
-        }
-      }
-    } else {
-      for (const ink of scene.silk) {
-        if (ink.type === 'String' || ink.type === 'Attribute') {
-          const w = nmToMm(ink.bounds.maxXNm - ink.bounds.minXNm);
-          const h = nmToMm(ink.bounds.maxYNm - ink.bounds.minYNm);
-          const charHeight = Math.min(w, h);
-          if (charHeight > 0) {
-            checkedText++;
-            minFontMm = Math.min(minFontMm, charHeight);
-            if (charHeight < minHeight - 1e-4) {
-              violations.push({
-                x: round3(nmToMm((ink.bounds.minXNm + ink.bounds.maxXNm) / 2)),
-                y: round3(nmToMm((ink.bounds.minYNm + ink.bounds.maxYNm) / 2)),
-                id: ink.id,
-                ref: ink.owner || undefined,
-                reason: `丝印字符(${ink.owner || ink.id}) 外包高度 ${charHeight.toFixed(3)}mm 小于最小 ${minHeight}mm`,
-                type: 'string',
-                locateType: ink.type,
-                severity: 'warn',
-              });
-            }
-          }
-        }
-      }
-    }
-
-    // Silkscreen over exposed pads (same side: layer 3 -> top 1, layer 4 -> bottom 2)
-    for (const ink of scene.silk) {
-      const targetCopper = ink.layer === 4 ? 2 : 1;
-      for (const p of pads) {
-        if (p.partDnp) continue;
-        if (!padCoversCopperLayer(p.layer, targetCopper)) continue;
-        const gap = boxToBoxGapMm(ink.bounds, p.bounds);
-        if (gap < ss2padDanger) {
-          silkOverPadCount++;
-          if (silkOverPadCount <= 25) {
-            violations.push({
-              x: round3(p.xMm),
-              y: round3(p.yMm),
-              id: ink.id,
-              ref: p.ref,
-              net: p.net || undefined,
-              reason: `丝印(${ink.owner || ink.id}) 距焊盘 ${p.ref}.${p.pinNumber} 过近(${Math.max(0, gap).toFixed(3)}mm < ${ss2padDanger.toFixed(2)}mm，制板将被掏空)`,
-              type: 'string',
-              severity: 'warn',
-            });
-          }
-          break;
-        }
-      }
-    }
-
-    const actualParts: string[] = [];
-    if (checkedText > 0) {
-      actualParts.push(
-        `检查${checkedText}个字符,最小高度${minFontMm.toFixed(3)}${minStrokeMm < Infinity ? `/粗细${minStrokeMm.toFixed(3)}` : ''}mm`,
-      );
-    } else {
-      actualParts.push('无丝印字符');
-    }
-    if (silkOverPadCount > 0) actualParts.push(`丝印压/近焊盘${silkOverPadCount}处`);
-
+  // #18 丝印字符 (字高/线宽 + 丝印压焊盘) — 电气终审阶段延后至 P5 丝印专员复核
+  if (scope === 'electrical') {
     results.push(
       attachDescription({
         number: 18,
         code: 'jlc_pcb_silkscreen',
         item: '丝印字符',
-        actualValue: actualParts.join('；'),
-        standardValue: `高度≥${minHeight}mm, 粗细≥${minStroke}mm, 距焊盘≥${SHARED_DFM_STANDARDS.minStringToCopperSpacing}mm`,
-        result: violations.length > 0 ? 'warning' : 'success',
-        ...(violations.length > 0 ? { violations } : {}),
+        actualValue: '已延后至 P5 丝印美工阶段复核 (deferred)',
+        standardValue: `高度≥${SHARED_DFM_STANDARDS.minStringHeight}mm, 粗细≥${SHARED_DFM_STANDARDS.minStringWidth}mm, 距焊盘≥${SHARED_DFM_STANDARDS.minStringToCopperSpacing}mm`,
+        result: 'success',
       }),
     );
+  } else {
+    results.push(...runSilkscreenDfmChecks(scene, pads, vias, calibration, liveMeta, { strictBlockerOnCritical: false }));
   }
 
   return results;

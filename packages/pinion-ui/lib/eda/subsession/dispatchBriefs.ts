@@ -7,6 +7,7 @@ import type {
   ModuleArtifactSummary,
   PageProvisionedSummary,
   PcbRegionBoxLike,
+  PcbReviewStage,
   PlanTask,
   SubsessionDispatchRole,
 } from "@/lib/eda/subsession/types";
@@ -62,6 +63,10 @@ export function buildPcbDispatchBrief(
     moduleId?: string;
     dispatchEpoch?: number;
     stagedId?: string;
+    reviewStage?: PcbReviewStage;
+    authorizeApply?: boolean;
+    exportKinds?: string[];
+    fixNotes?: string[];
     regionBox?: PcbRegionBoxLike | null;
     refs?: string[];
     archetype?: string;
@@ -80,18 +85,103 @@ export function buildPcbDispatchBrief(
   } else if (role === "pcb_handoff") {
     lines.push("【PCB 交接建档】请扫描并落盘 `.eda-agent/pcb-brief.yaml`。");
   } else if (role === "pcb_floorplan") {
-    lines.push("【PCB 编排接棒】请直接接管本工程 PCB 阶段（查览/同步实板 → 局部成块 → 定板框与宏观拼板 → 移交 `pcb_review` 终审落盘）。");
+    lines.push("【PCB 编排接棒】请直接接管本工程 PCB 阶段（查览/同步实板 → 局部成块 → 定板框与宏观拼板 → 实板电气布线/铺铜 → 移交 `pcb_review` 终审签收；电气签收通过后按需派发 `pcb_silkscreen` 进行 P5 丝印与板面美工）。");
+  } else if (role === "pcb_silkscreen") {
+    const now = new Date();
+    const localYmd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const localYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    lines.push("【PCB 丝印与板面美工（P5 · 铜皮绝对只读）】");
+    lines.push("- 严格遵守铜皮不可变边界（严禁改动焊盘/铜线/过孔/铺铜/板框/器件封装坐标）。");
+    lines.push(`- 当前本地日期：${localYmd}（铭牌日期请直接取 \`${localYm}\` 或传 \`date_text="auto"\`，严禁凭训练记忆臆造年月）。`);
+    lines.push("- 请先调 `eda_pcb_overview` 与 `eda_pcb_constraints` 了解板面尺寸与丝印区，按需通过 `eda_pcb_tool_search` / `eda_pcb_tool_spec` / `eda_pcb_tool_run` 完成位号避焊盘排布、极性/接口标注与 SVG 板面图案创作。");
+    lines.push("- 完工前必须跑 `eda_pcb_dfm_check(scope=\"silkscreen\")` 并用 `eda_pcb_patch(action=\"screenshot\")` 视觉复核顶底层丝印，确认无压焊盘/压孔/裁切/镜像错误后汇报结果。");
   } else {
-    lines.push("【PCB 终审与落盘】");
-    if (opts.stagedId) {
-      lines.push(`- 待审沙箱暂存单 (staged_id)：${opts.stagedId}`);
+    const stage: PcbReviewStage =
+      opts.reviewStage ?? (opts.stagedId ? "land_placement" : "electrical_signoff");
+    if (stage === "land_placement") {
+      lines.push("【PCB 终审派发契约 · 阶段：land_placement（沙箱审单与唯一原子落盘）】");
+      if (opts.stagedId) {
+        lines.push(`- 待审沙箱暂存单 (staged_id)：\`${opts.stagedId}\``);
+      }
+      lines.push(
+        opts.authorizeApply === true
+          ? "- 落盘授权：`authorize_apply=true`（用户已预授权审单通过后直接落盘，无需再弹 `ask_user`）"
+          : "- 落盘授权：未预授权（审单 0 P0 通过后请简洁汇报并 `ask_user` 确认再落盘）",
+      );
+      lines.push("- 必走流程：");
+      lines.push("  1. 调 `eda_pcb_patch(action=\"review_staged\", staged_id=...)` 核验原理图一致性、物理底线、板边接口与人工锁；");
+      lines.push("  2. 通过则调 `eda_pcb_patch(action=\"apply\", staged_id=...)` 原子落盘，不通过严禁落盘；");
+      lines.push("  3. **必须调用 `eda_pcb_review_submit(review_stage=\"land_placement\", verdict=\"landed\"|\"rejected\", staged_id=..., summary=..., defects=[...])` 正式交卷**（落盘结构化契约单并自动精准回调 `pcb_floorplan` 进入实板布线）。");
+    } else if (stage === "electrical_signoff") {
+      lines.push("【PCB 终审派发契约 · 阶段：electrical_signoff（实板电气四重真机终审 · 零微操）】");
+      lines.push("- **无需再调 `review_staged`**（摆件与布线已在实板完成）。");
+      lines.push("- 必走四重只读真机闸门：");
+      lines.push("  1. `eda_pcb_patch(action=\"ratlines\")` + `eda_pcb_patch(action=\"detailed_drc\")`（官方飞线 0、DRC 0 错，绝对不可豁免）；");
+      lines.push("  2. `eda_pcb_dfm_check(scope=\"electrical\")`（电气/钻孔/铜皮/SMT/盘中线/过孔避钻孔，丝印延后至 P5）；");
+      lines.push("  3. `eda_pcb_simulate()`（IR/温升/阻抗/串扰/PDN/通道仿真）；");
+      lines.push("  4. 按需 `eda_pcb_patch(action=\"screenshot\")` 视觉复核 + 经验卡 `record_lesson_feedback`。");
+      lines.push("- **必须调用 `eda_pcb_review_submit(review_stage=\"electrical_signoff\", verdict=\"pass\"|\"needs_fix\", ...)` 正式交卷**：");
+      lines.push("  - 四重全过才允许传 `verdict=\"pass\"`（服务端硬核验 4 项真机证据均匹配当前 `copper_revision`）；如静态 DFM/仿真存在确证误判，请在 `waivers[]` 逐条登记 `finding_id + reason` 工程依据（严禁口头跳过，也尽量减少无谓 `ask_user` 打断）；");
+      lines.push("  - 有任何真实阻断请传 `verdict=\"needs_fix\"` + `recommended_scope=\"live_micro\"|\"sandbox_repack\"` + 结构化 `defects[]`（服务端会自动合并机器缺陷并落盘 `.eda-agent/pcb-review-report.md`，绝不截断！）。");
+    } else {
+      lines.push("【PCB 终审派发契约 · 阶段：final_export（丝印轻复核与制板文件导出）】");
+      if (opts.exportKinds?.length) {
+        lines.push(`- 导出清单：${opts.exportKinds.join(", ")}`);
+      }
+      lines.push("- 必走流程：");
+      lines.push("  1. 若电气签收后改动过丝印，先跑 `eda_pcb_dfm_check(scope=\"silkscreen\")` + 按需 `screenshot` 确认 0 丝印阻断（无需重跑 SI/PI 仿真）；");
+      lines.push("  2. 调 `eda_pcb_patch(action=\"export\", export_kind=...)` 导出所需制板文件；");
+      lines.push("  3. **必须调用 `eda_pcb_review_submit(review_stage=\"final_export\", verdict=\"exported\"|\"needs_fix\", summary=...)` 正式交卷收官**。");
     }
-    lines.push("- 请先调 `eda_pcb_patch(action=\"review_staged\")` 核验原理图一致性、物理底线与人工锁，通过后按授权落盘并完成实板收口验收。");
+    if (opts.fixNotes && opts.fixNotes.length > 0) {
+      lines.push("- 本轮 `pcb_floorplan` 已完成的定向修复清单：");
+      for (const note of opts.fixNotes.slice(0, 12)) {
+        lines.push(`  - ${note}`);
+      }
+    }
   }
   if (opts.brief?.trim()) {
     lines.push(`- 补充要求：\n  ${opts.brief.trim()}`);
   }
   return lines.join("\n");
+}
+
+export function formatPcbReviewMessageEnvelope(
+  prompt: string,
+  opts: {
+    reviewStage?: PcbReviewStage;
+    stagedId?: string;
+    authorizeApply?: boolean;
+    fixNotes?: string[];
+    exportKinds?: string[];
+  },
+): string {
+  if (
+    !opts.reviewStage &&
+    !opts.stagedId &&
+    opts.authorizeApply === undefined &&
+    !(opts.fixNotes?.length) &&
+    !(opts.exportKinds?.length)
+  ) {
+    return prompt;
+  }
+  const header: string[] = [];
+  if (opts.reviewStage) {
+    header.push(`【阶段契约更新 · review_stage=${opts.reviewStage}】`);
+  }
+  if (opts.stagedId) header.push(`- staged_id: \`${opts.stagedId}\``);
+  if (opts.authorizeApply !== undefined) {
+    header.push(`- authorize_apply: ${opts.authorizeApply ? "true（审过直接落盘）" : "false"}`);
+  }
+  if (opts.exportKinds?.length) {
+    header.push(`- export_kinds: ${opts.exportKinds.join(", ")}`);
+  }
+  if (opts.fixNotes?.length) {
+    header.push("- 本轮已修复项：");
+    for (const n of opts.fixNotes.slice(0, 12)) header.push(`  - ${n}`);
+  }
+  header.push("- 请在复验/落盘/导出完成后，务必调用 `eda_pcb_review_submit(...)` 正式提交结构化结论并自动回调主会话。");
+  return `${header.join("\n")}\n\n${prompt}`;
 }
 
 export async function summarizeWorkspaceRefOccupancy(

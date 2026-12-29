@@ -25,7 +25,7 @@ export async function handleHandoffToPcb(ctxReq: SubsessionRequestContext): Prom
       {
         ok: false,
         code: "self_handoff_forbidden",
-        error: "当前会话本身就是顶层 PCB 编排主脑，无需再次拉起 pcb_floorplan；请直接在本会话推进板框/基础属性、局部成块、宏观非矩形拼板或派发 pcb_layout / pcb_review。",
+        error: "当前会话本身就是顶层 PCB 编排主脑，无需再次拉起 pcb_floorplan；请直接在本会话推进板框/基础属性、局部成块、宏观非矩形拼板或派发 pcb_layout / pcb_review / pcb_silkscreen。",
       },
       { status: 403 },
     );
@@ -159,7 +159,7 @@ export async function handleHandoffToPcb(ctxReq: SubsessionRequestContext): Prom
         thinkingLevel: created.session.thinkingLevel,
       },
       auto_callback_enabled: false,
-      note: "已在侧边栏「PCB」分组下启动同档独立顶层「PCB 编排」主会话接棒（由其与用户协商板框、统筹 Block-First 局部成块、宏观非矩形拼板并移交 pcb_review 终审落盘）。SCH 编排已完成全部原理图阶段职责，请向用户简洁汇报交付成果并提示切换至「PCB 编排」会话继续，随后干净退场。",
+      note: "已在侧边栏「PCB」分组下启动同档独立顶层「PCB 编排」主会话接棒（由其与用户协商板框、统筹 Block-First 局部成块、宏观非矩形拼板并移交 pcb_review 终审签收，签收后按需派发 P5 pcb_silkscreen 丝印美工）。SCH 编排已完成全部原理图阶段职责，请向用户简洁汇报交付成果并提示切换至「PCB 编排」会话继续，随后干净退场。",
     });
   } finally {
     inFlight.delete(handoffKey);

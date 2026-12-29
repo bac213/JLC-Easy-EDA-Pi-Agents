@@ -25,6 +25,7 @@ import {
   buildHeadlessJlcOrderDfmScript,
   evaluateJlcOrderDfmOnScene,
   type CheckResult,
+  type DfmScope,
   type DfmSeverity,
   type JlcOrderDfmEvaluation,
   type LiveDfmCanvasMetadata,
@@ -46,6 +47,8 @@ export interface PcbDfmCheckOptions {
   workspaceDir?: string;
   session?: string;
   sceneOverride?: Scene;
+  /** Evaluation scope: 'electrical' (defers silkscreen), 'silkscreen' (silkscreen-only JLC-DFM), or 'all' (default). */
+  scope?: DfmScope;
   /** Substrate material name or alias ('FR4' | 'HDI' | 'HIGH_FREQ' | 'ALUMINUM' | 'COPPER' or Chinese names). */
   material?: string;
   board_thickness_mm?: number;
@@ -156,6 +159,8 @@ export interface ExternalDfmLaunchResult {
 export interface PcbDfmReport {
   ok: boolean;
   verdict: 'pass' | 'fail';
+  scope: DfmScope;
+  silkscreen_deferred?: boolean;
   generated_at: string;
   material: string;
   layer_count: number;
@@ -621,6 +626,10 @@ function defaultActionSummaryForTicket(code: string, hint: PcbDfmRepairHint, ite
       return '通过 live_micro 将盘中孔移出贴片焊盘（扇出短线引出），或将叠层升级至 6 层享受嘉立创免费树脂塞孔 VIPPO。';
     case 'jlc_via_to_pad_clearance':
       return '通过 live_micro 微移过孔坐标或微调过孔外径，保证异网过孔边到焊盘边间距满足 JLC-DFM 安全值。';
+    case 'jlc_via_to_drill_clearance':
+      return '通过 live_micro 调 via.nudge_off_pad 将紧贴槽孔/通孔/安装孔的过孔推离至孔壁净距 ≥ 0.50mm（若同网如 GND 旁边已有通孔外壳焊盘如 J1.14，优先直接连到通孔外壳而删去多余过孔）。';
+    case 'smd_between_pads_trace':
+      return '通过 live_micro 调 route.ripup_nets 拆掉穿越两脚贴片焊盘之间的盘中线，重跑 route.rust_3d（已内置两脚贴片肚底硬禁区）或换层绕行器件外侧。';
     case 'jlc_acute_angle':
       return '通过 live_micro 将 <85°/<45° 锐角走线拐点重绘为 135° 钝角倒角，消除蚀刻酸陷阱。';
     case 'jlc_track_stub':
@@ -647,7 +656,14 @@ function defaultActionSummaryForTicket(code: string, hint: PcbDfmRepairHint, ite
     case 'jlc_pcb_via_pad_outer':
       return '通过 live_micro 批量修改超限过孔的钻孔/外径尺寸（如统一改为 0.30/0.60mm 经济工艺规格）。';
     case 'jlc_pcb_silkscreen':
-      return '通过 live_micro 调整过小丝印字高/粗细（≥0.80/0.15mm）并挪开压在焊盘上的位号丝印。';
+    case 'jlc_silk_line_width':
+    case 'jlc_silk_to_hole':
+    case 'jlc_silk_readability':
+    case 'silk_text_overlap':
+    case 'silk_bottom_mirror':
+    case 'silk_out_of_board':
+    case 'comp_body_has_ss':
+      return '通过 silk.annotate / silk.auto_designators 调整丝印字高/笔画线宽（≥0.80/0.15mm）、消除压盘/压孔/字撞字、修正底层镜像与板框越界。';
     default:
       return hint === 'sandbox_repack'
         ? `建议通过 sandbox_repack 调整布局/封装/板框以修复「${item}」。`
@@ -971,6 +987,7 @@ export function runPcbDfmOnScene(
         : null;
 
   const evalRes = evaluateJlcOrderDfmOnScene(scene, {
+    scope: options.scope,
     material: options.material,
     board_thickness_mm: options.board_thickness_mm,
     outer_copper_oz: options.outer_copper_oz,
@@ -989,13 +1006,20 @@ export function runPcbDfmOnScene(
     liveMetadata: options.liveMetadata,
   });
 
+  const effectiveNativeFindings =
+    evalRes.scope === 'silkscreen'
+      ? (options.nativeFindings ?? []).filter((f) => /silk|string|ss2|ssl/i.test(`${f.code} ${f.item} ${f.message}`))
+      : evalRes.scope === 'electrical'
+        ? (options.nativeFindings ?? []).filter((f) => !/silk|string|ss2|ssl/i.test(`${f.code} ${f.item} ${f.message}`))
+        : (options.nativeFindings ?? []);
+
   const { findings, tickets, counts, recommendedScope } = buildUnifiedFindingsAndTickets(
     scene,
     evalRes,
-    options.nativeFindings ?? [],
+    effectiveNativeFindings,
   );
 
-  const costTriggers = computeCostTriggers(evalRes, scene, options);
+  const costTriggers = evalRes.scope === 'silkscreen' ? [] : computeCostTriggers(evalRes, scene, options);
   const verdict: 'pass' | 'fail' = counts.blocker === 0 ? 'pass' : 'fail';
 
   const nativeStatus: NativeDfmStatus = options.nativeDfmStatus ?? {
@@ -1009,6 +1033,8 @@ export function runPcbDfmOnScene(
   return {
     ok: true,
     verdict,
+    scope: evalRes.scope,
+    ...(evalRes.silkscreenDeferred ? { silkscreen_deferred: true } : {}),
     generated_at: new Date(evalRes.timestamp).toISOString(),
     material: evalRes.material,
     layer_count: evalRes.layerCount,

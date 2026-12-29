@@ -177,7 +177,17 @@ export type Scene = {
   boardHoles?: PointNm[][];
   boardAreaMm2?: number;
   // Track ink for consent and post-write checks, never for placement or framing.
-  silk: { id: string; owner: string; type: string; layer: number; locked: boolean; bounds: BoundsNm }[];
+  silk: {
+    id: string;
+    owner: string;
+    type: string;
+    layer: number;
+    locked: boolean;
+    bounds: BoundsNm;
+    mirror?: boolean;
+    text?: string;
+    rotationDeg?: number;
+  }[];
   parts: Body[]; obstacles: { id: string; type: string; net: string; layer: number; bounds: BoundsNm }[];
   /** Exact free signal-layer copper track segments (when available from `pcb_PrimitiveLine.getAll`). */
   tracks?: SceneTrack[];
@@ -320,7 +330,13 @@ export async function readScene(
   const rows = await collect(eda, target);
 
   // Collect all free (non-component) Layer 11 board outline primitives: Polylines, Lines, and Arcs
-  const rawPolylines = (await eda.pcb_PrimitivePolyline.getAll(undefined, 11)) ?? [];
+  let rawPolylines = (await eda.pcb_PrimitivePolyline.getAll(undefined, 11)) ?? [];
+  const hasFreeLayer11PolyInRows = [...rows.values()].some(
+    (r) => r.type === 'Polyline' && !r.componentId && r.layerId === 11,
+  );
+  if (rawPolylines.length === 0 && hasFreeLayer11PolyInRows) {
+    rawPolylines = (await eda.pcb_PrimitivePolyline.getAll()) ?? [];
+  }
   const rawLines =
     typeof eda.pcb_PrimitiveLine?.getAll === 'function'
       ? ((await eda.pcb_PrimitiveLine.getAll(undefined, 11)) ?? [])
@@ -330,23 +346,23 @@ export async function readScene(
       ? ((await eda.pcb_PrimitiveArc.getAll(undefined, 11)) ?? [])
       : [];
 
+  const isLayer11Prim = (prim: { getState_Layer?: () => number }, row: IPCB_PrimitiveSummary | undefined): boolean => {
+    if (!row || row.componentId || row.layerId !== 11) return false;
+    if (typeof prim.getState_Layer === 'function') {
+      const stateLayer = Number(prim.getState_Layer());
+      if (Number.isFinite(stateLayer) && stateLayer !== 11) return false;
+    }
+    return true;
+  };
+
   const freePolylines = rawPolylines
-    .filter((p) => {
-      const r = rows.get(p.getState_PrimitiveId());
-      return Boolean(r && !r.componentId && r.layerId === 11);
-    })
+    .filter((p) => isLayer11Prim(p as unknown as { getState_Layer?: () => number }, rows.get(p.getState_PrimitiveId())))
     .sort((a, b) => a.getState_PrimitiveId().localeCompare(b.getState_PrimitiveId()));
   const freeLines = rawLines
-    .filter((l) => {
-      const r = rows.get(l.getState_PrimitiveId());
-      return Boolean(r && !r.componentId && r.layerId === 11);
-    })
+    .filter((l) => isLayer11Prim(l as unknown as { getState_Layer?: () => number }, rows.get(l.getState_PrimitiveId())))
     .sort((a, b) => a.getState_PrimitiveId().localeCompare(b.getState_PrimitiveId()));
   const freeArcs = rawArcs
-    .filter((a) => {
-      const r = rows.get(a.getState_PrimitiveId());
-      return Boolean(r && !r.componentId && r.layerId === 11);
-    })
+    .filter((a) => isLayer11Prim(a as unknown as { getState_Layer?: () => number }, rows.get(a.getState_PrimitiveId())))
     .sort((a, b) => a.getState_PrimitiveId().localeCompare(b.getState_PrimitiveId()));
 
   const outlineIdSet = new Set<string>();
@@ -386,16 +402,43 @@ export async function readScene(
       singleSrc[5] === 0 &&
       singleSrc[6] === 0;
 
+    const readAuthoritativeBbox = async (primId: string): Promise<IPCB_BBox | null> => {
+      const primApi = eda.pcb_Primitive as unknown as {
+        getPrimitivesBBox?: (ids: string[]) => Promise<Record<string, unknown> | null | undefined>;
+      };
+      if (typeof primApi?.getPrimitivesBBox !== 'function') return null;
+      try {
+        const raw = await primApi.getPrimitivesBBox([primId]);
+        if (!raw || typeof raw !== 'object') return null;
+        const left = Number(raw.left ?? raw.minX);
+        const right = Number(raw.right ?? raw.maxX);
+        const bottom = Number(raw.bottom ?? raw.minY);
+        const top = Number(raw.top ?? raw.maxY);
+        if ([left, right, bottom, top].every(Number.isFinite) && left < right && bottom < top) {
+          return { left, right, bottom, top };
+        }
+      } catch {
+        /* ignore fallback lookup errors */
+      }
+      return null;
+    };
+
     if (isPlainRectFastPath && singlePoly) {
       outlineId = singlePoly.getState_PrimitiveId();
       const edge = rows.get(outlineId)!;
-      board = rectangle(singleSrc, singlePoly.getState_LineWidth(), edge.bbox);
+      try {
+        board = rectangle(singleSrc, singlePoly.getState_LineWidth(), edge.bbox);
+      } catch (rectErr) {
+        const apiBb = await readAuthoritativeBbox(outlineId);
+        if (apiBb) {
+          board = rectangle(singleSrc, singlePoly.getState_LineWidth(), apiBb);
+        } else {
+          throw rectErr;
+        }
+      }
     } else {
     const parsedPaths: ParsedOutlinePathNm[] = [];
-    const bboxMatchesRow = (pts: ReadonlyArray<PointNm>, primId: string, lineWidthMil: number): boolean => {
-      const row = rows.get(primId);
-      if (!row?.bbox || pts.length === 0) return true;
-      const rBox = box(row.bbox);
+    const pointsExtentNm = (pts: ReadonlyArray<PointNm>) => {
       let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity;
       for (const pt of pts) {
         if (pt.xNm < pMinX) pMinX = pt.xNm;
@@ -403,6 +446,12 @@ export async function readScene(
         if (pt.xNm > pMaxX) pMaxX = pt.xNm;
         if (pt.yNm > pMaxY) pMaxY = pt.yNm;
       }
+      return { pMinX, pMinY, pMaxX, pMaxY };
+    };
+    const bboxMatchesGiven = (pts: ReadonlyArray<PointNm>, candidate: IPCB_BBox | undefined | null, lineWidthMil: number): boolean => {
+      if (!candidate || pts.length === 0) return true;
+      const rBox = box(candidate);
+      const { pMinX, pMinY, pMaxX, pMaxY } = pointsExtentNm(pts);
       const halfStrokeNm = Math.max(0, Math.round((Number.isFinite(lineWidthMil) ? lineWidthMil : 10) * NM * 0.5));
       const tolNm = halfStrokeNm + 300_000;
       return (
@@ -412,6 +461,8 @@ export async function readScene(
         Math.abs(pMaxY - rBox.maxYNm) <= tolNm
       );
     };
+    const bboxMatchesRow = (pts: ReadonlyArray<PointNm>, primId: string, lineWidthMil: number): boolean =>
+      bboxMatchesGiven(pts, rows.get(primId)?.bbox, lineWidthMil);
 
     for (const poly of freePolylines) {
       const polyId = poly.getState_PrimitiveId();
@@ -456,10 +507,30 @@ export async function readScene(
         parsed = srcParsed;
       }
       requireState(parsed, '无法解析边框层多边形图元');
-      requireState(
-        bboxMatchesRow(parsed.points, polyId, poly.getState_LineWidth()),
-        '边框层多边形解析包络与嘉立创图元 bbox 不一致',
-      );
+      const lwMil = poly.getState_LineWidth();
+      let bboxOk = bboxMatchesRow(parsed.points, polyId, lwMil);
+      let apiBbox: IPCB_BBox | null = null;
+      if (!bboxOk) {
+        // EasyEDA Pro v4.1.128 `findPrimitives()` can report stale/mismatched Polyline bbox once a
+        // Layer 3/4 silkscreen polyline is added; cross-check authoritative `getPrimitivesBBox([polyId])`!
+        apiBbox = await readAuthoritativeBbox(polyId);
+        if (apiBbox && bboxMatchesGiven(parsed.points, apiBbox, lwMil)) {
+          bboxOk = true;
+        }
+      }
+      if (!bboxOk) {
+        const ext = pointsExtentNm(parsed.points);
+        const rowBb = rows.get(polyId)?.bbox;
+        const fmtMm = (v: number) => Math.round((v / 1e6) * 100) / 100;
+        const fmtBb = (b: IPCB_BBox | null | undefined) =>
+          b
+            ? `[${Math.round(b.left * 0.0254 * 100) / 100},${Math.round(b.bottom * 0.0254 * 100) / 100},${Math.round(b.right * 0.0254 * 100) / 100},${Math.round(b.top * 0.0254 * 100) / 100}]`
+            : 'null';
+        requireState(
+          false,
+          `边框层多边形解析包络与嘉立创图元 bbox 不一致 (id=${polyId}, lwMil=${lwMil}, parsedMm=[${fmtMm(ext.pMinX)},${fmtMm(ext.pMinY)},${fmtMm(ext.pMaxX)},${fmtMm(ext.pMaxY)}], rowBboxMm=${fmtBb(rowBb)}, apiBboxMm=${fmtBb(apiBbox)})`,
+        );
+      }
       parsedPaths.push(parsed);
     }
     for (const line of freeLines) {
@@ -801,6 +872,44 @@ export async function readScene(
       pours.push({ id: o.id, net: o.net, layer: o.layer, bounds: o.bounds });
     }
   }
+  // Best-effort read of exact silkscreen text metadata (mirror/text/rotation) for L4 mirror validation & preview.
+  const silkTextById = new Map<string, (typeof silk)[number]>();
+  for (const s of silk) {
+    if (s.type === 'String' || s.type === 'Attribute') silkTextById.set(s.id, s);
+  }
+  if (silkTextById.size > 0) {
+    const readSilkTextMeta = async (api: { getAll?: () => Promise<unknown[]> } | undefined, isAttr: boolean) => {
+      if (typeof api?.getAll !== 'function') return;
+      try {
+        const items = await api.getAll();
+        if (!Array.isArray(items)) return;
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, (() => unknown) | undefined>;
+          const id = typeof rec.getState_PrimitiveId === 'function' ? String(rec.getState_PrimitiveId.call(item) ?? '') : '';
+          const entry = id ? silkTextById.get(id) : undefined;
+          if (!entry) continue;
+          if (typeof rec.getState_Mirror === 'function') {
+            entry.mirror = Boolean(rec.getState_Mirror.call(item));
+          }
+          if (typeof rec.getState_Rotation === 'function') {
+            const rot = Number(rec.getState_Rotation.call(item));
+            if (Number.isFinite(rot)) entry.rotationDeg = ((Math.round(rot) % 360) + 360) % 360;
+          }
+          const txtFn = isAttr ? rec.getState_Value : rec.getState_Text;
+          if (typeof txtFn === 'function') {
+            const txt = String(txtFn.call(item) ?? '').trim();
+            if (txt) entry.text = txt;
+          }
+        }
+      } catch {
+        // Optional metadata: ignore on mock or older EDA clients
+      }
+    };
+    await readSilkTextMeta(eda.pcb_PrimitiveString as unknown as { getAll?: () => Promise<unknown[]> }, false);
+    await readSilkTextMeta(eda.pcb_PrimitiveAttribute as unknown as { getAll?: () => Promise<unknown[]> }, true);
+  }
+
   const outlineIdsArr = outlineIdSet.size > 1 ? [...outlineIdSet].sort() : undefined;
   return {
     target,

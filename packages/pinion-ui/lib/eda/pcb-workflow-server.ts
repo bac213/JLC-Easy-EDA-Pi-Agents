@@ -191,6 +191,11 @@ export function inspectPcbWorkflowStatus(cwd: string): PcbWorkflowStatusSnapshot
     ? staged.latestMtime
     : (legacyTrunkMtime ?? staged.latestAppliedMtime);
   const reviewMtime = legacyReviewMtime ?? staged.latestAppliedMtime;
+  const silkMd = safeFileMtime(path.join(edaDir, "pcb-silkscreen-report.md"));
+  const silkYaml = safeFileMtime(path.join(edaDir, "pcb-silkscreen-report.yaml"));
+  const silkJson = safeFileMtime(path.join(edaDir, "pcb-silkscreen.json"));
+  const silkMtimes = [silkMd, silkYaml, silkJson].filter((v): v is number => v !== null);
+  const silkscreenMtime = silkMtimes.length > 0 ? Math.max(...silkMtimes) : null;
 
   const hasConstraints = safeFileMtime(path.join(edaDir, "pcb-constraints.yaml")) !== null;
 
@@ -202,6 +207,7 @@ export function inspectPcbWorkflowStatus(cwd: string): PcbWorkflowStatusSnapshot
       latestModuleMtime,
       trunkMtime,
       reviewMtime,
+      silkscreenMtime,
       hasConstraints,
     },
     cwd,

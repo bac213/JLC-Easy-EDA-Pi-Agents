@@ -401,7 +401,8 @@ export type PcbSessionRole =
   | "pcb_handoff"
   | "pcb_floorplan"
   | "pcb_layout"
-  | "pcb_review";
+  | "pcb_review"
+  | "pcb_silkscreen";
 
 export type AgentRole = SchAgentRole | PcbSessionRole;
 export type SessionRole = AgentRole;
@@ -419,6 +420,7 @@ export const DEFAULT_COT_INJECTION_BY_ROLE: Record<AgentRole, CotInjectionMode> 
   pcb_floorplan: "off",
   pcb_layout: "gated",
   pcb_review: "gated",
+  pcb_silkscreen: "gated",
 };
 
 export interface AgentCotConfigFile {
@@ -453,12 +455,19 @@ export const PCB_SESSION_ROLES: readonly PcbSessionRole[] = [
   "pcb_floorplan",
   "pcb_layout",
   "pcb_review",
+  "pcb_silkscreen",
 ];
 
-/** Map legacy placeholder PCB role ids onto the 4 official 5-stage PCB roles. */
+/** Map legacy placeholder PCB role ids onto the official PCB roles (including P5 `pcb_silkscreen`). */
 export function normalizePcbRole(raw?: string | null): PcbSessionRole | null {
   const v = (raw ?? "").trim().toLowerCase();
-  if (v === "pcb_handoff" || v === "pcb_floorplan" || v === "pcb_layout" || v === "pcb_review") {
+  if (
+    v === "pcb_handoff" ||
+    v === "pcb_floorplan" ||
+    v === "pcb_layout" ||
+    v === "pcb_review" ||
+    v === "pcb_silkscreen"
+  ) {
     return v;
   }
   if (v === "pcb_orchestrator") return "pcb_floorplan";

@@ -117,11 +117,11 @@ const ROLE_META: ReadonlyArray<{
   {
     id: "pcb_floorplan",
     domain: "pcb",
-    zh: "PCB 编排主脑（板框 / 宏观拼板 / 实板布线铺铜微调）",
-    en: "PCB Orchestrator (Outline / Macro Pack / Board Routing & Micro-Ops)",
+    zh: "PCB 编排主脑（板框 / 宏观拼板 / 实板电气布线铺铜微调）",
+    en: "PCB Orchestrator (Outline / Macro Pack / Electrical Routing & Micro-Ops)",
     badgeCls: "bg-accent/15 text-accent border-accent/30",
-    descZh: "同档顶层 PCB 总编排主脑：与用户协商板框（绘框或承接异形框）、并发派发局部成块、完成宏观异形拼板，并在落盘后亲自执行实板布线、铺铜、丝印与微调施工，最终调度纯终审签收",
-    descEn: "Peer top-level PCB orchestrator: board-outline negotiation, parallel local block dispatch, macro block packing, live board routing/pour/silkscreen/micro-ops, and pure signoff review dispatch",
+    descZh: "同档顶层 PCB 总编排主脑：与用户协商板框（绘框或承接异形框）、并发派发局部成块、完成宏观异形拼板，并在落盘后专注执行实板电气布线、铺铜与微调施工，调度纯终审签收；电气签收通过后按需派发 P5 丝印美工专员 (pcb_silkscreen)",
+    descEn: "Peer top-level PCB orchestrator: board-outline negotiation, parallel local block dispatch, macro block packing, electrical-first live board routing/pour/micro-ops, pure signoff review dispatch, and on-demand post-signoff P5 silkscreen handoff (pcb_silkscreen)",
     fallbackHintZh: "独立 PCB 角色配置，推荐强推理模型以统筹全局拓扑与实板施工",
     fallbackHintEn: "Dedicated PCB role; reasoning model recommended for board topology & live routing",
   },
@@ -146,6 +146,17 @@ const ROLE_META: ReadonlyArray<{
     descEn: "Pure PCB signoff & sole landing gate: cross-SCH/PCB review, atomic board landing, official DRC, DFM manufacturability check, post-layout SI/PI simulation & export; strictly zero micro-ops (routes fixes back to PCB Orchestrator; vision + reasoning recommended)",
     fallbackHintZh: "独立 PCB 角色配置，留空时仅使用 PCB 域默认/Pi 全局默认",
     fallbackHintEn: "Dedicated PCB role; never falls back to SCH script",
+  },
+  {
+    id: "pcb_silkscreen",
+    domain: "pcb",
+    zh: "PCB 丝印与板面美工 (P5 · 铜皮只读)",
+    en: "PCB Silkscreen & Artwork (P5 · Copper-Immutable)",
+    badgeCls: "bg-info/15 text-info border-info/30",
+    descZh: "P5 按需丝印与板面美工专员（电气终审签收后启动）：负责位号防压焊盘排布、极性/接口标注、丝印外框与 SVG 图案/Logo 创作，严格遵守铜皮绝对只读硬锁并经丝印专属 DFM 与视觉渲染闭环验收（强烈推荐强视觉与审美能力的多模态模型）",
+    descEn: "On-demand P5 silkscreen & board artwork specialist (launched after electrical signoff): refdes de-overlapping, polarity/pinout labels, outlines & SVG artwork/logos under a strict copper-immutability lock with silkscreen-only DFM and visual render verification (strong multimodal vision/aesthetic model strongly recommended)",
+    fallbackHintZh: "强烈建议单独指定强视觉与审美能力的多模态模型；留空时仅使用父会话/Pi 全局默认",
+    fallbackHintEn: "Strongly recommended to select a strong vision/aesthetic multimodal model; blank uses parent/Pi default",
   },
 ];
 
@@ -666,8 +677,8 @@ export function AgentModelsSection({
               <span className="text-[12px] font-medium text-fg-secondary">
                 {isPcb
                   ? isZh
-                    ? "印制板设计角色（P1–P4 独立配置 · 交接建档已合并至 S4 · 不回退脚本角色）"
-                    : "PCB Design Roles (P1–P4 independent config · handoff unified into S4 · no script fallback)"
+                    ? "印制板设计角色（P1–P5 独立配置 · 交接建档已合并至 S4 · 不回退脚本角色）"
+                    : "PCB Design Roles (P1–P5 independent config · handoff unified into S4 · no script fallback)"
                   : isZh
                     ? "原理图与全链路调度角色"
                     : "Orchestrator & Schematic Roles"}

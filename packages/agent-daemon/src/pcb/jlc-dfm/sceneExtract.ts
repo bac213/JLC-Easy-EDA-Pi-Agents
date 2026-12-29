@@ -10,22 +10,46 @@ import type { JlcDfmRuleCalibration } from './ruleCalibration.js';
 // 5. Scene-Based Evaluation Helpers & Heuristics
 // ============================================================================
 
+export type DfmScope = 'electrical' | 'silkscreen' | 'all';
+
+export interface LiveDfmSilkText {
+  id: string;
+  xMm: number;
+  yMm: number;
+  fontSizeMm: number;
+  lineWidthMm: number;
+  text?: string;
+  layer?: number;
+  mirror?: boolean;
+  visible?: boolean;
+  rotationDeg?: number;
+  alignMode?: number;
+  reverse?: boolean;
+  ownerId?: string;
+  ownerRef?: string;
+  kind?: 'designator' | 'string';
+}
+
+export interface LiveDfmSilkLine {
+  id: string;
+  layer: number;
+  lineWidthMm: number;
+  xMm?: number;
+  yMm?: number;
+}
+
 export interface LiveDfmCanvasMetadata {
   outerCopperOz?: number;
   innerCopperOz?: number;
-  silkTexts?: Array<{
-    id: string;
-    xMm: number;
-    yMm: number;
-    fontSizeMm: number;
-    lineWidthMm: number;
-    text?: string;
-  }>;
+  silkTexts?: LiveDfmSilkText[];
+  silkLines?: LiveDfmSilkLine[];
   blindViaIds?: string[];
   buriedViaIds?: string[];
 }
 
 export interface JlcOrderDfmOptions {
+  /** Evaluation scope: 'electrical' (defers silkscreen), 'silkscreen' (silkscreen-only JLC-DFM), or 'all' (default). */
+  scope?: DfmScope;
   /** Material name or English alias ('FR4' | 'HDI' | 'HIGH_FREQ' | 'ALUMINUM' | 'COPPER' | Chinese names). */
   material?: string;
   /** Finished board thickness in mm (default 1.6). */
@@ -62,6 +86,8 @@ export interface JlcOrderDfmOptions {
 
 export interface JlcOrderDfmEvaluation {
   timestamp: number;
+  scope: DfmScope;
+  silkscreenDeferred?: boolean;
   material: string;
   layerCount: number;
   boardSizeMm: { width: number; height: number };

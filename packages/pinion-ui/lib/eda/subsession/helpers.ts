@@ -81,7 +81,8 @@ export function isPcbSubsessionRole(role: SubsessionDispatchRole): role is PcbSe
     role === "pcb_handoff" ||
     role === "pcb_floorplan" ||
     role === "pcb_layout" ||
-    role === "pcb_review"
+    role === "pcb_review" ||
+    role === "pcb_silkscreen"
   );
 }
 

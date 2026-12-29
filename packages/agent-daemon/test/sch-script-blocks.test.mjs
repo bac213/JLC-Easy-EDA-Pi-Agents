@@ -14,7 +14,12 @@ const blueprint = {
   task_id: 'T1',
   components: ['U1', 'C1', 'R1'].map(ref => ({ ref, lcsc: 'C123' })),
   ports: [{ name: 'SENSE', dir: 'out' }],
-  nets: { GND: ['U1.1', 'C1.2'], VSYS: ['U1.2', 'C1.1', 'R1.1'], SENSE: ['R1.2'] },
+  nets: {
+    GND: ['U1.1', 'C1.2'],
+    MID: ['U1.3', 'C1.3'],
+    VSYS: ['U1.2', 'C1.1', 'R1.1'],
+    SENSE: ['R1.2'],
+  },
 };
 const preview = {
   ok: true, preview_only: true, page: 'P1',
@@ -29,16 +34,19 @@ const preview = {
 const previewInput = { preview_only: true, direct_nets: ['VSYS'] };
 const place = { block_action: 'place', block_id: 1 };
 const status = { block_action: 'status' };
-const ground = { flags: [{ net: 'GND', pins: ['U1.1', 'C1.2'] }] };
+const ground = {
+  nets: [{ net: 'MID', pins: ['U1.3', 'C1.3'] }],
+  flags: [{ net: 'GND', pins: ['U1.1', 'C1.2'] }, { net: 'VSYS', pins: ['U1.2', 'C1.1'] }],
+};
 
 function live(refs = ['U1','C1','R1']) {
   const byRef = {
-    U1: ['GND', '$1N7'], C1: ['$1N7', 'GND'], R1: ['$1N7', 'SENSE'],
+    U1: ['GND', 'VSYS', '$1N7'], C1: ['VSYS', 'GND', '$1N7'], R1: ['VSYS', 'SENSE'],
   };
   return {
     ok: true, netlist_source: 'schematic',
     physical: { uuid: 'uuid', name: 'P1', refs,
-      groups: { 'U1.2': 0, 'C1.1': 0, 'R1.1': 0, 'U1.1': 1, 'C1.2': 2, 'R1.2': 3 } },
+      groups: { 'U1.3': 0, 'C1.3': 0, 'U1.1': 1, 'C1.2': 2, 'U1.2': 3, 'C1.1': 4, 'R1.1': 5, 'R1.2': 6 } },
     components: refs.map(designator => ({ designator, page: 'P1',
       pins: byRef[designator].map((net, i) => ({ pin: String(i + 1), net })) })),
   };
@@ -78,13 +86,14 @@ function fixture(t, timeout = '120000') {
   return { api, history, calls, replies, emit, ctx, file };
 }
 
-test('script uses locked data, defers a physical rail, coalesces a tail and only advances on real writes', async t => {
+test('script uses locked data, auto-decouples cross-module direct_nets, coalesces a tail and only advances on real writes', async t => {
   const { api, ctx, calls, replies } = fixture(t);
   const first = await api.place(previewInput, ctx);
   assert.deepEqual(first.block.refs, ['U1', 'C1']);
   assert.equal(first.block.total, 2);
-  assert.deepEqual(first.block.deferred_nets, ['VSYS']);
-  assert.equal(calls[0].body.draft_nets.length, 3);
+  assert.deepEqual(first.block.deferred_nets, []);
+  assert.deepEqual(first.block.auto_decoupled_cross_block_nets, ['VSYS']);
+  assert.equal(calls[0].body.draft_nets.length, 4);
   assert.equal((await api.place({ components: [{ ref: 'R1' }] }, ctx)).ok, false);
   assert.equal((await api.place({ components: [{ ref: 'U1', lcsc: 'COTHER' }] }, ctx)).ok, false);
   assert.equal((await api.place({ ...place, block_id: 2 }, ctx)).ok, false);
@@ -92,7 +101,7 @@ test('script uses locked data, defers a physical rail, coalesces a tail and only
   assert.equal(calls.length, 1);
   const placed = await api.place(place, { ...ctx, page: 'uuid' });
   assert.equal(placed.block.phase, 'connect');
-  assert.deepEqual(placed.block.wiring.map(w => w.pins), [['U1.1'], ['C1.2']]);
+  assert.deepEqual(placed.block.wiring.map(w => w.pins), [['U1.1'], ['C1.2'], ['U1.3', 'C1.3'], ['U1.2'], ['C1.1']]);
   assert.ok(api.incomplete());
   assert.equal((await api.connect({ wires: [{ from: 'U1.2', to: 'R1.1' }] }, ctx)).ok, false);
   assert.equal((await api.connect({ flags: [{ net: 'VBAT', pin: 'U1.1' }] }, ctx)).ok, false);
@@ -105,8 +114,8 @@ test('script uses locked data, defers a physical rail, coalesces a tail and only
   assert.equal(calls.at(-1).url, '/api/eda/inspect/netlist');
   assert.equal((await api.place(place, ctx)).ok, false);
   const next = await api.place({ ...place, block_id: 2 }, ctx);
-  assert.deepEqual(next.block.wiring.map(w => [w.net, w.kind, w.dir]), [['VSYS', 'nets', undefined], ['SENSE', 'ports', 'OUT']]);
-  const wired = await api.connect({ nets: [{ pins: blueprint.nets.VSYS }] }, ctx);
+  assert.deepEqual(next.block.wiring.map(w => [w.net, w.kind, w.dir]), [['VSYS', 'flags', undefined], ['SENSE', 'ports', 'OUT']]);
+  const wired = await api.connect({ flags: [{ net: 'VSYS', pins: ['R1.1'] }] }, ctx);
   assert.deepEqual(wired.block.wiring.map(w => w.net), ['SENSE']);
   const done = await api.connect({ ports: [{ net: 'SENSE', pin: 'R1.2', dir: 'OUT' }] }, ctx);
   assert.equal(done.block.phase, 'verify');
@@ -260,7 +269,7 @@ test('lockedInput preserves library_uuid/sub_part and schedule keeps power rails
 const second = { ...place, block_id: 2 };
 const review1 = { block_action: 'reviewed', block_id: 1 };
 const review2 = { ...review1, block_id: 2 };
-const tail = { nets: [{ net: 'VSYS', pins: blueprint.nets.VSYS }], ports: [{ net: 'SENSE', pin: 'R1.2' }] };
+const tail = { flags: [{ net: 'VSYS', pins: ['R1.1'] }], ports: [{ net: 'SENSE', pin: 'R1.2' }] };
 const writeOK = { ok: true, created: { wires: 7, flags: 3 }, draft_judge: { status: 'clean', readability_index: 99 } };
 
 async function start(t) {
@@ -301,11 +310,11 @@ test('same name on two disconnected islands, NC, and damage to an earlier block 
   await api.connect(ground, ctx);
   await api.place(second, ctx);
   const split = live();
-  split.physical.groups['R1.1'] = 9;
+  split.physical.groups['C1.3'] = 9;
   replies.push(writeOK, split);
   const failed = await api.connect(tail, ctx);
   assert.equal(failed.block.phase, 'review');
-  assert.match(failed.block.electrical_issues.join(' '), /VSYS 物理断路.*R1.1/);
+  assert.match(failed.block.electrical_issues.join(' '), /MID 物理断路.*C1.3/);
   assert.deepEqual(calls.at(-1).body.designators, ['U1','C1','R1']);
   const wrong = live();
   wrong.components[0].pins[0].net = '(NC)';
@@ -345,14 +354,34 @@ test('edits and restored checkpoints cannot bypass a broken earlier block or tri
   assert.equal(calls.filter(c => c.url.endsWith('/place') && !c.body.preview_only).length, 2);
 });
 
-test('a block with only deferred wires still needs a live parts check before advancing', () => {
-  const noWork = blocks.schedule({ ...preview, draft_plan: { micro_blocks: [
-    { refs: ['U1'] }, { refs: ['C1','R1'] },
-  ] } }, blueprint.components, [{ name: 'VSYS', pins: blueprint.nets.VSYS }]);
-  blocks.recordPlace(noWork, { ok: true, placed: [{ ref: 'U1' }] });
+test('a same-logical-block split with only deferred wires still needs a live parts check before advancing', () => {
+  const bigParts = [
+    ...Array.from({ length: 14 }, (_, i) => ({ ref: `C${i + 1}`, lcsc: 'C123' })),
+    { ref: 'R1', lcsc: 'C123' },
+  ];
+  const noWork = blocks.schedule({
+    ok: true, preview_only: true, page: 'P1',
+    draft_plan: {
+      micro_blocks: [
+        { logical_block_id: 1, refs: Array.from({ length: 14 }, (_, i) => `C${i + 1}`) },
+        { logical_block_id: 1, refs: ['R1'] },
+      ],
+    },
+  }, bigParts, [{ name: 'LOCAL_BUS', pins: ['C1.1', 'R1.1'] }]);
+  assert.deepEqual(blocks.describe(noWork).deferred_nets, ['LOCAL_BUS']);
+  blocks.recordPlace(noWork, {
+    ok: true,
+    placed: Array.from({ length: 14 }, (_, i) => ({ ref: `C${i + 1}` })),
+  });
   assert.equal(blocks.describe(noWork).block_id, 1);
   assert.equal(blocks.readyForCheck(noWork), true);
-  assert.equal(blocks.reviewed(noWork, live(['U1']), 'P1', 'uuid'), true);
+  const refs1 = Array.from({ length: 14 }, (_, i) => `C${i + 1}`);
+  const live1 = {
+    ok: true, netlist_source: 'schematic',
+    physical: { uuid: 'uuid', name: 'P1', refs: refs1, groups: { 'C1.1': 0 } },
+    components: refs1.map(designator => ({ designator, page: 'P1', pins: [{ pin: '1', net: '$1N1' }] })),
+  };
+  assert.equal(blocks.reviewed(noWork, live1, 'P1', 'uuid'), true);
   assert.equal(blocks.describe(noWork).block_id, 2);
 });
 

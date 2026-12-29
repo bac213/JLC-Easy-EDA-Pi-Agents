@@ -16,6 +16,7 @@ import {
   truncateText,
   upsertPrefillCacheEntry,
   type CotModelLike,
+  type CotPrefillProbeEntry,
   type CotTelemetry,
   type CotTriggerState,
   type EffectiveCotConfig,
@@ -107,6 +108,11 @@ interface PendingPrefillRetryState {
   modelId: string;
 }
 
+interface ActivePrefillDowngradeVerification {
+  key: string;
+  previousEntry: CotPrefillProbeEntry | undefined;
+}
+
 export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions) {
   const role = (opts.role || "general").trim().toLowerCase() || "general";
   const roleLabel = getRoleLabel(role);
@@ -175,6 +181,7 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
   } | null = null;
   let lastProviderHttpStatus: number | undefined;
   let pendingPrefillRetry: PendingPrefillRetryState | null = null;
+  let activeDowngradeVerification: ActivePrefillDowngradeVerification | null = null;
 
   function disarmThinkingTimers(): void {
     if (stallTimer) clearTimeout(stallTimer);
@@ -229,6 +236,7 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
     lastRequestUsedPrefill = null;
     lastProviderHttpStatus = undefined;
     pendingPrefillRetry = null;
+    activeDowngradeVerification = null;
     prefillDowngradeRetriedKeys.clear();
   }
 
@@ -801,7 +809,26 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
       const scopeKey = computeCurrentScopeKey(opts.getScriptTelemetry?.());
       recoverAttemptsByScope.delete(scopeKey);
       activeRecoveryAnchor = null;
+      activeDowngradeVerification = null;
       lastRequestUsedPrefill = null;
+      lastProviderHttpStatus = undefined;
+      return;
+    }
+
+    if (
+      msg.stopReason === "error" &&
+      !lastRequestUsedPrefill &&
+      activeDowngradeVerification &&
+      isPrefillRejectionError(msg.errorMessage, lastProviderHttpStatus)
+    ) {
+      // Downgraded retry WITHOUT prefill STILL failed with 400 -> the 400 was NOT caused by prefill
+      // (e.g. an unrelated tool schema / param error). Restore previous cache entry so we do not
+      // falsely poison a prefill-capable provider as unsupported for 7 days.
+      const verify = activeDowngradeVerification;
+      activeDowngradeVerification = null;
+      if (verify.previousEntry) {
+        upsertPrefillCacheEntry(opts.piHomeDir, verify.previousEntry);
+      }
       lastProviderHttpStatus = undefined;
       return;
     }
@@ -815,6 +842,7 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
       lastRequestUsedPrefill = null;
       lastProviderHttpStatus = undefined;
       const now = nowFn();
+      const previousEntry = getCachedPrefillEntry(opts.piHomeDir, used.key, now);
       upsertPrefillCacheEntry(opts.piHomeDir, {
         key: used.key,
         provider: used.model.provider,
@@ -828,6 +856,7 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
       });
       if (!prefillDowngradeRetriedKeys.has(used.key)) {
         prefillDowngradeRetriedKeys.add(used.key);
+        activeDowngradeVerification = { key: used.key, previousEntry };
         pendingPrefillRetry = {
           epoch,
           key: used.key,
@@ -838,6 +867,7 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
       return;
     }
 
+    activeDowngradeVerification = null;
     lastRequestUsedPrefill = null;
     lastProviderHttpStatus = undefined;
   });

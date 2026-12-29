@@ -10,7 +10,8 @@ export type CallbackSubsessionRole =
   | "pcb_handoff"
   | "pcb_floorplan"
   | "pcb_layout"
-  | "pcb_review";
+  | "pcb_review"
+  | "pcb_silkscreen";
 
 export interface PcbPendingModuleHint {
   moduleId: string;
@@ -53,6 +54,30 @@ export interface ArtifactCallbackPayload {
   /** V4 PCB stage relay metadata */
   gateAction?: string;
   gatePhase?: string;
+  reviewStage?: "land_placement" | "electrical_signoff" | "final_export";
+  recommendedScope?: string;
+  round?: number;
+  copperRevision?: number;
+  silkRevision?: number;
+  contractJsonPath?: string;
+  openBlockers?: Array<{
+    id: string;
+    source: string;
+    rule_code: string;
+    severity?: string;
+    ref?: string;
+    net?: string;
+    x_mm?: number;
+    y_mm?: number;
+    primitive_id?: string;
+    actual?: string;
+    standard?: string;
+    scope?: string;
+    message: string;
+    fix_hint?: string;
+  }>;
+  waivedCount?: number;
+  gateSnapshot?: Record<string, string>;
   moduleId?: string;
   dispatchEpoch?: number;
   pendingModules?: PcbPendingModuleHint[];
@@ -146,6 +171,7 @@ export function buildParentWakeupPrompt(
     payload.role === "pcb_floorplan" ||
     payload.role === "pcb_layout" ||
     payload.role === "pcb_review" ||
+    payload.role === "pcb_silkscreen" ||
     (payload.role === "audit" && Boolean(payload.gateAction));
 
   const roleLabelMap: Record<CallbackSubsessionRole, string> = {
@@ -157,14 +183,18 @@ export function buildParentWakeupPrompt(
     pcb_floorplan: "PCB 编排与宏观拼板子会话",
     pcb_layout: "PCB 局部成块子会话",
     pcb_review: "PCB 终审落盘子会话",
+    pcb_silkscreen: "PCB 丝印与板面美工子会话",
   };
   const roleLabel = roleLabelMap[payload.role] ?? "子会话";
 
   const isBlockFirstPcbCallback =
     payload.gateAction === "block_ready" ||
     payload.gateAction === "layout_feedback" ||
+    payload.gateAction === "review_submitted" ||
     payload.gateAction === "review_landed" ||
-    payload.gateAction === "review_feedback";
+    payload.gateAction === "review_feedback" ||
+    payload.gateAction === "silkscreen_landed" ||
+    payload.gateAction === "silkscreen_feedback";
 
   const lines: string[] = [
     `【系统自动回调】${roleLabel}已完成本轮处理，现自动唤醒主会话进行验收与下游推进：`,
@@ -209,7 +239,40 @@ export function buildParentWakeupPrompt(
   }
 
   if (payload.reportMdPath) {
-    lines.push(`- 审计报告：${payload.reportMdPath}`);
+    lines.push(`- ${payload.role === "pcb_review" ? "结构化终审报告（完整不截断）" : "审计报告"}：${payload.reportMdPath}`);
+  }
+  if (payload.contractJsonPath) {
+    lines.push(`- PCB 终审契约账本：${payload.contractJsonPath}`);
+  }
+  if (payload.reviewStage) {
+    lines.push(
+      `- 终审阶段与版本：review_stage=\`${payload.reviewStage}\`${typeof payload.round === "number" ? ` · 第 ${payload.round} 轮` : ""}${typeof payload.copperRevision === "number" ? ` · copper_revision=${payload.copperRevision}` : ""}${typeof payload.silkRevision === "number" ? ` · silk_revision=${payload.silkRevision}` : ""}${payload.recommendedScope ? ` · recommended_scope=\`${payload.recommendedScope}\`` : ""}${typeof payload.waivedCount === "number" && payload.waivedCount > 0 ? ` · 已登记豁免=${payload.waivedCount} 条` : ""}`,
+    );
+  }
+  if (payload.gateSnapshot && Object.keys(payload.gateSnapshot).length > 0) {
+    const gs = payload.gateSnapshot;
+    const parts = [
+      gs.ratlines ? `飞线:${gs.ratlines}` : "",
+      gs.detailed_drc ? `DRC:${gs.detailed_drc}` : "",
+      gs.dfm_electrical ? `电气DFM:${gs.dfm_electrical}` : "",
+      gs.simulate ? `仿真:${gs.simulate}` : "",
+      gs.dfm_silkscreen ? `丝印DFM:${gs.dfm_silkscreen}` : "",
+    ].filter(Boolean);
+    if (parts.length > 0) {
+      lines.push(`- 四重真机闸门快照：${parts.join(" ｜ ")}`);
+    }
+  }
+  if (payload.openBlockers && payload.openBlockers.length > 0) {
+    lines.push(`- 结构化未解阻断缺陷（共 ${payload.openBlockers.length} 条，以下展示前 ${Math.min(10, payload.openBlockers.length)} 条，全量见报告文件）：`);
+    for (const d of payload.openBlockers.slice(0, 10)) {
+      const target = [d.ref, d.net].filter(Boolean).join("/") || "-";
+      const coord = typeof d.x_mm === "number" && typeof d.y_mm === "number" ? `(${d.x_mm},${d.y_mm})` : "";
+      const pid = d.primitive_id ? ` id=${d.primitive_id}` : "";
+      const vals = d.actual ? ` [${d.actual}${d.standard ? ` vs ${d.standard}` : ""}]` : "";
+      lines.push(
+        `  - [${d.id}] ${d.source}/${d.rule_code}｜${target}${coord ? `｜${coord}` : ""}${pid}${vals}｜scope=${d.scope ?? "live_micro"}｜${d.message}${d.fix_hint ? ` → ${d.fix_hint}` : ""}`,
+      );
+    }
   }
   if (payload.circuitYamlPath) {
     lines.push(`- 蓝图文件：${payload.circuitYamlPath}`);
@@ -298,20 +361,78 @@ export function buildParentWakeupPrompt(
         );
       }
     } else if (payload.role === "pcb_review") {
-      if (payload.gateAction === "review_landed") {
-        const hasDrcIssues = payload.verdict === "needs_fix" || payload.verdict === "fail";
+      const stage = payload.reviewStage;
+      const v = (payload.verdict ?? "").toLowerCase();
+      const scope = (payload.recommendedScope ?? "").toLowerCase();
+      if (v === "incomplete_no_submit") {
+        lines.push(
+          `\`pcb_review\` 本轮已结束但**尚未调用 \`eda_pcb_review_submit\` 正式交卷**（服务端未签收）。请结合摘录检查是否异常中断或等待补交，必要时用 \`subsession(action="message", session_id="${payload.childSessionId}", ...)\` 要求完成交卷。`,
+        );
+      } else if (stage === "land_placement") {
+        if (v === "landed") {
+          lines.push(
+            `摆件暂存单已由 \`pcb_review\` 审单并原子落盘至实际 PCB！请**立即进入阶段三实板跨块布线、铺铜与精修**（\`route.rust_3d\` / \`pour.gnd_plane\` / \`via.stitch_gnd\` / \`route.gloss_tracks\`），**切勿提前派发 \`pcb_silkscreen\`**（丝印须等电气四重终审通过后解锁）。`,
+          );
+        } else {
+          lines.push(
+            `沙箱审单未通过（\`${v || "rejected"}\`，建议路径：\`${scope || "sandbox_repack"}\`），已拦截落盘。请按上方结构化缺陷单${payload.reportMdPath ? `或 \`read("${payload.reportMdPath}")\`` : ""}定向修正拼块重跑 \`eda_pcb_block_pack\`（若属原理图/BOM 漂移先 \`cli.import_changes\` 或 \`ask_user\`），完成后用 \`subsession(action="message", session_id="${payload.childSessionId}", review_stage="land_placement", staged_id="<新staged_id>", prompt="...")\` 复审。`,
+          );
+        }
+      } else if (stage === "electrical_signoff") {
+        if (v === "pass") {
+          lines.push(
+            `🎉 **实板电气四重终审已正式签收通过**（\`copper_revision=${payload.copperRevision ?? "?"}\`，已解锁 \`pcb_silkscreen\` 与 \`final_export\`）！请向用户简洁汇报四重闸门指标${typeof payload.waivedCount === "number" && payload.waivedCount > 0 ? `（含 ${payload.waivedCount} 条工程豁免说明）` : ""}，并立即调 \`ask_user\` 询问用户：① 启动 \`pcb_silkscreen\` 丝印与板面美工（推荐）；② 仅整理位号防压盘；③ 跳过丝印直接通知 \`pcb_review\` 执行 \`final_export\` 导出制板文件。`,
+          );
+        } else if (scope === "sandbox_repack") {
+          lines.push(
+            `实板电气四重终审未通过（\`${v || "needs_fix"}\`，建议路径：\`sandbox_repack\` 结构性重排）。请阅读上方结构化缺陷单${payload.reportMdPath ? `及 \`read("${payload.reportMdPath}")\`` : ""}，按需先请 \`pcb_review\` 执行 \`undo\` 回滚，退回沙盘修改对应模块并重跑 \`eda_pcb_block_pack\` 后再交审。`,
+          );
+        } else {
+          lines.push(
+            `实板电气四重终审未通过（\`${v || "needs_fix"}\`，建议路径：\`${scope || "live_micro"}\` 实板精准微调）。**严禁退回 \`eda_pcb_block_pack\` 重拼**——请直接按上方结构化缺陷单${payload.reportMdPath ? `（全量见 \`read("${payload.reportMdPath}")\`）` : ""}在实板用 \`route.ripup_nets\` / \`route.rust_3d\` / \`via.nudge_off_pad\` / \`via.stitch_gnd\` / \`route.gloss_tracks\` / \`cli_script\` 逐条修净，自检无误后调 \`subsession(action="message", session_id="${payload.childSessionId}", review_stage="electrical_signoff", fix_notes=[...], prompt="...")\` 复验，发完立即结束本轮等自动回调（禁止轮询 \`status\`）。`,
+          );
+        }
+      } else if (stage === "final_export") {
+        if (v === "exported") {
+          lines.push(
+            `✅ **终审导出已正式收官**（\`final_export=exported\`）！请向用户汇报导出的制板文件路径与最终签收摘要。`,
+          );
+        } else {
+          lines.push(
+            `\`final_export\` 复核未通过（\`${v || "needs_fix"}\`，建议路径：\`${scope || "silk_fix"}\`）。若为丝印问题请继续通过 \`pcb_silkscreen\` 微调后重交 \`final_export\`；若涉及铜皮改动则须先重跑 \`electrical_signoff\`。`,
+          );
+        }
+      } else if (payload.gateAction === "review_landed") {
+        const hasDrcIssues = v === "needs_fix" || v === "fail";
         lines.push(
           hasDrcIssues
             ? `\`pcb_review\` 已落盘但实板复核存在待修项（\`${payload.verdict}\`），请按摘要决定重修或让 \`pcb_review\` 回滚/复查。`
-            : `\`pcb_review\` 已完成终审并落盘实板（${payload.verdict ?? "pass"}），请向用户简洁汇报结果。`,
+            : `\`pcb_review\` 已完成终审并落盘实板（${payload.verdict ?? "pass"}），若尚未完成跨块布线请进入阶段三实板布线/铺铜；若电气四重终审已签收则按需询问用户是否派发 \`pcb_silkscreen\`。`,
         );
       } else if (payload.gateAction === "review_feedback") {
         lines.push(
-          `\`pcb_review\` 审单已回报（\`${payload.verdict ?? "needs_rework"}\`）。请按摘要定向修正拼块、重跑 \`eda_pcb_block_pack\` 再交复审（若属原理图/BOM 漂移，先 \`cli.import_changes\` 或 \`ask_user\` 请用户在 SCH 修改）。`,
+          `\`pcb_review\` 审单已回报（\`${payload.verdict ?? "needs_rework"}\`）。请按上方结构化缺陷单或摘要定向修正（若为沙箱审单拦截请改块重跑 \`eda_pcb_block_pack\` 再交复审；若属原理图漂移请先 \`cli.import_changes\`；若为实板电气问题请在实板微操修复）。`,
         );
       } else {
         lines.push(
           `\`pcb_review\` 本轮已回报（\`${payload.verdict ?? payload.gatePhase ?? "updated"}\`），请查看摘要决定下一步。`,
+        );
+      }
+    } else if (payload.role === "pcb_silkscreen") {
+      if (payload.gateAction === "silkscreen_landed") {
+        const hasSilkIssues = payload.verdict === "needs_fix" || payload.verdict === "fail";
+        lines.push(
+          hasSilkIssues
+            ? `\`pcb_silkscreen\` 已完成丝印写入但丝印 DFM 复核仍有待修项（\`${payload.verdict}\`），请按摘要决定通过 \`subsession(action="message", session_id="${payload.childSessionId}", ...)\` 继续微调或回退丝印检查点。`
+            : `\`pcb_silkscreen\`（P5 铜皮绝对只读）已完成板面丝印排布与美工施工并通过丝印 DFM 核验（${payload.verdict ?? "pass"}），请向用户简洁汇报成果并按需确认导出制板文件。`,
+        );
+      } else if (payload.gateAction === "silkscreen_feedback") {
+        lines.push(
+          `\`pcb_silkscreen\` 本轮已回报（\`${payload.verdict ?? "info"}\`）。请查看摘要决定是否通过 \`subsession(action="message", session_id="${payload.childSessionId}", ...)\` 继续指导丝印/SVG 细节或结束收口。`,
+        );
+      } else {
+        lines.push(
+          `\`pcb_silkscreen\` 本轮已回报（\`${payload.verdict ?? payload.gatePhase ?? "updated"}\`），请查看摘要决定下一步。`,
         );
       }
     } else {

@@ -6,10 +6,12 @@ import { resolveNetRoutingRule } from '../localStageService.js';
 import type { Proposal } from '../peripheralPolicy.js';
 import { pose } from '../pose.js';
 import {
+  computeTwoPinSmdBodyGapNm,
   route3DWithRustWorker,
   type Route3DConnectionInput,
   type Route3DObstacleInput,
   type Route3DPadInput,
+  type RouteHint3DInput,
 } from '../rustCoreBridge.js';
 import { clear, EDGE, expand, GRID, resolveDefaultRoutingLayers, type Body, type Pin, type Scene } from '../scene.js';
 import { detectLocalFilterClusters } from '../signalGroups.js';
@@ -484,14 +486,26 @@ export async function evaluateProposalWithRustRoute3D(
     });
   }
 
+  const bodyKeepoutHints: RouteHint3DInput[] = [];
   for (const part of [anchor, ...placed]) {
-    for (const pin of part.pins) {
+    const bodyGap = computeTwoPinSmdBodyGapNm(part);
+    if (bodyGap) {
+      bodyKeepoutHints.push({
+        kind: 'keepout',
+        layer: bodyGap.layer,
+        bounds: bodyGap.keepoutBox,
+        allowNet: '',
+      });
+    }
+    for (let pi = 0; pi < part.pins.length; pi++) {
+      const pin = part.pins[pi];
       pads.push({
         id: pin.id,
         net: pin.net,
         layer: pin.layer === 12 || pin.layer === 3 ? 12 : pin.layer,
         center: { xNm: pin.xNm, yNm: pin.yNm },
         bounds: pin.bounds,
+        ...(bodyGap && pi === 0 ? { bodyGap: bodyGap.rawGap } : {}),
       });
     }
     for (const hole of part.holes ?? []) {
@@ -666,6 +680,7 @@ export async function evaluateProposalWithRustRoute3D(
     existingLines: [],
     pads,
     connections,
+    ...(bodyKeepoutHints.length ? { hints: bodyKeepoutHints } : {}),
   }).catch(() => null);
 
   if (!rustRes) {

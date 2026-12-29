@@ -9,6 +9,53 @@ export interface ClosedSubsessionRecord {
 
 export type SubsessionDispatchRole = "selection" | "library" | "script" | "audit" | PcbSessionRole;
 
+export type PcbReviewStage = "land_placement" | "electrical_signoff" | "final_export";
+
+export interface PcbReviewDefectSummary {
+  id: string;
+  source: string;
+  rule_code: string;
+  severity?: string;
+  ref?: string;
+  net?: string;
+  x_mm?: number;
+  y_mm?: number;
+  primitive_id?: string;
+  actual?: string;
+  standard?: string;
+  scope?: string;
+  message: string;
+  fix_hint?: string;
+}
+
+export interface PcbReviewContractSnapshot {
+  exists: boolean;
+  contract_json_path?: string;
+  report_md_path?: string;
+  copper_revision: number;
+  silk_revision: number;
+  electrical_signoff_valid: boolean;
+  silkscreen_dispatch_allowed?: boolean;
+  silkscreen_dispatch_block_reason?: string;
+  export_allowed?: boolean;
+  export_block_reason?: string;
+  gate_snapshot?: Record<string, string>;
+  latest_submission?: {
+    round: number;
+    review_stage: PcbReviewStage;
+    verdict: string;
+    recommended_scope: string;
+    staged_id?: string;
+    checkpoint_id?: string;
+    copper_revision: number;
+    silk_revision: number;
+    summary: string;
+    open_blockers?: PcbReviewDefectSummary[];
+    waived_items?: Array<{ finding_id: string; rule_code?: string; reason: string }>;
+    submitted_at: string;
+  } | null;
+}
+
 export interface PcbGateIdentityInput {
   workspacePath?: string;
   projectUuid?: string;
@@ -149,6 +196,10 @@ export interface SubsessionRequestBody {
   module_id?: string;
   dispatch_epoch?: number;
   staged_id?: string;
+  review_stage?: PcbReviewStage;
+  authorize_apply?: boolean;
+  fix_notes?: string[];
+  export_kinds?: string[];
   identity?: PcbGateIdentityInput;
   region_box?: PcbRegionBoxLike;
   refs?: string[];
@@ -168,6 +219,14 @@ export interface SubsessionRequestBody {
   summary?: string;
   new_status?: string;
   verdict?: string;
+  recommended_scope?: string;
+  round?: number;
+  copper_revision?: number;
+  silk_revision?: number;
+  contract_json_path?: string;
+  open_blockers?: PcbReviewDefectSummary[];
+  waived_count?: number;
+  gate_snapshot?: Record<string, string>;
   circuit_yaml_path?: string;
   design_md_path?: string;
   report_md_path?: string;

@@ -144,6 +144,7 @@ const ROLE_ORDER = [
   "pcb_floorplan",
   "pcb_layout",
   "pcb_review",
+  "pcb_silkscreen",
   "pcb_orchestrator",
   "pcb_route",
   "general",

@@ -110,6 +110,7 @@ const ROLE_STYLES: Record<string, string> = {
   pcb_floorplan: "border-accent/30 bg-accent/15 text-accent",
   pcb_layout: "border-success/30 bg-success/15 text-success",
   pcb_review: "border-warning/30 bg-warning/15 text-warning",
+  pcb_silkscreen: "border-info/30 bg-info/15 text-info",
   pcb_orchestrator: "border-accent/30 bg-accent/15 text-accent",
   pcb_route: "border-success/30 bg-success/15 text-success",
 };
@@ -124,6 +125,7 @@ const ROLE_LABEL_KEYS: Record<string, MessageKey> = {
   pcb_floorplan: "sidebar.rolePcbFloorplan",
   pcb_layout: "sidebar.rolePcbLayout",
   pcb_review: "sidebar.rolePcbReview",
+  pcb_silkscreen: "sidebar.rolePcbSilkscreen",
   pcb_orchestrator: "sidebar.rolePcbFloorplan",
   pcb_route: "sidebar.rolePcbLayout",
 };

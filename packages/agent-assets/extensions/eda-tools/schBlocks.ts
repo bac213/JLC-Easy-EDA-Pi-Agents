@@ -8,7 +8,7 @@ type Row = Record<string, unknown>;
 type Part = Row & { ref: string };
 type Net = { name: string; pins: string[] };
 type Work = Net & { kind: "nets" | "flags" | "ports"; dir?: string };
-type Batch = { refs: string[]; work: Work[]; deferred: string[] };
+type Batch = { refs: string[]; work: Work[]; deferred: string[]; logicalBlockId?: unknown };
 export type Schedule = {
   parts: Part[];
   batches: Batch[];
@@ -16,6 +16,7 @@ export type Schedule = {
   task?: string;
   shortRefs?: string[];
   aliasGroups?: string[][];
+  autoDecoupledNets?: string[];
 };
 export type Progress = { index: number; placed: string[]; touched: string[]; review?: string; issues?: string[]; recheck?: boolean };
 export type Queue = { plan: Schedule; progress: Progress };
@@ -214,7 +215,9 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
     // Rejoin a small tail (e.g. the last bypass capacitor or split segment resistor bank) with its own logical block.
     const prev = batches.at(-1);
     if (!prev || block.logical_block_id == null || lastLogical !== block.logical_block_id ||
-        prev.refs.length + members.length > MAX_BATCH_PARTS) batches.push({ refs: [], work: [], deferred: [] });
+        prev.refs.length + members.length > MAX_BATCH_PARTS) {
+      batches.push({ refs: [], work: [], deferred: [], logicalBlockId: block.logical_block_id });
+    }
     lastLogical = block.logical_block_id;
     for (const ref of members) {
       if (!refs.has(ref) || owner.has(ref)) return;
@@ -227,13 +230,13 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
   const flags = new Set(rows(guide?.power_flags).map(n => key(String(n.net))));
   const ports = new Set(rows(guide?.net_ports).map(n => key(String(n.net))));
   const physical = new Set(direct.map(key));
+  const autoDecoupledNets: string[] = [];
+  const isPowerLikeName = (netName: string): boolean =>
+    /^(?:GND|AGND|DGND|PGND|CGND|SGND|GNDA|GNDD|GND_?[A-Z0-9_]+|[A-Z0-9_]+_GND|VSS[A-Z0-9_]*|VEE[A-Z0-9_]*|VCC[A-Z0-9_]*|VDD[A-Z0-9_]*|VBUS[A-Z0-9_]*|VBAT[A-Z0-9_]*|VIN[A-Z0-9_]*|VOUT[A-Z0-9_]*|VSYS[A-Z0-9_]*|VREF[A-Z0-9_]*|AVDD[A-Z0-9_]*|DVDD[A-Z0-9_]*|PVDD[A-Z0-9_]*|V[0-9]V[0-9][A-Z0-9_]*|[+-]?\d+(?:\.\d+)?V[A-Z0-9_]*)$/i.test(
+      netName.trim(),
+    );
   for (const { name, pins } of nets) {
     const net = key(name);
-    const direction = locked?.ports.get(net);
-    const dir = direction === "in" ? "IN" : direction === "out" ? "OUT" : direction === "inout" ? "BI" : undefined;
-    // Power rails always stay flags unless explicitly listed in direct_nets, even if a blueprint
-    // wrote dir: out/in on a power rail in ports[].
-    const kind = physical.has(net) ? "nets" : flags.has(net) ? "flags" : dir || ports.has(net) ? "ports" : "nets";
     const byBatch = new Map<number, string[]>();
     for (const pin of pins) {
       const i = owner.get(refOf(pin));
@@ -242,9 +245,35 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
       byBatch.get(i)!.push(pin);
     }
     if (!byBatch.size) continue;
+
+    // Detect whether this net crosses DIFFERENT logical modules (distinct blue dashed frames).
+    // Sub-batches split from the SAME logical block (e.g. a huge MCU + its own crystal sub-batch
+    // sharing identical `logicalBlockId`) still allow tight intra-module physical wiring.
+    const batchIndices = [...byBatch.keys()];
+    const distinctLogicalIds = new Set(
+      batchIndices.map((idx) =>
+        batches[idx].logicalBlockId != null ? `L:${String(batches[idx].logicalBlockId)}` : `B:${idx}`,
+      ),
+    );
+    const crossesLogicalModules = distinctLogicalIds.size > 1;
+
+    const direction = locked?.ports.get(net);
+    const dir = direction === "in" ? "IN" : direction === "out" ? "OUT" : direction === "inout" ? "BI" : undefined;
+    // Hard cross-module isolation: NEVER draw physical fly-wires across distinct logical modules,
+    // even if a net was passed in `direct_nets` before block partitioning! Power/GND rails stay
+    // local `flags` (e.g. GND_BAT, VBAT_1S), and cross-module signals automatically use `ports`.
+    let kind: Work["kind"];
+    if (crossesLogicalModules) {
+      kind = flags.has(net) || isPowerLikeName(name) ? "flags" : "ports";
+      if (physical.has(net)) autoDecoupledNets.push(name);
+    } else {
+      // Power rails always stay flags unless explicitly listed in direct_nets within the same module.
+      kind = physical.has(net) ? "nets" : flags.has(net) ? "flags" : dir || ports.has(net) ? "ports" : "nets";
+    }
+
     // Physical ties are emitted once, when all endpoints exist. Power symbols and
     // ports can be placed locally. Never leave a speculative dangling wire.
-    const last = Math.max(...byBatch.keys());
+    const last = Math.max(...batchIndices);
     for (const [i, local] of byBatch) {
       if (kind === "nets" && i !== last) batches[i].deferred.push(name);
       else if (kind !== "nets" || pins.length > 1) {
@@ -274,6 +303,7 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
       hash: locked?.hash,
       ...(shortRefs.length ? { shortRefs } : {}),
       ...(aliasGroups.length ? { aliasGroups } : {}),
+      ...(autoDecoupledNets.length ? { autoDecoupledNets } : {}),
     },
     progress: { index: 0, placed: [], touched: [] },
   };
@@ -317,6 +347,7 @@ export function describe(q: Queue) {
   return {
     total, block_id: q.progress.index + 1, phase, refs: b.refs, remaining: left,
     deferred_nets: b.deferred,
+    ...(q.plan.autoDecoupledNets?.length ? { auto_decoupled_cross_block_nets: q.plan.autoDecoupledNets } : {}),
     ...(!left.length ? { wiring: work.map(({ name, kind, pins, dir }) => ({
       kind, net: name, pins, dir, already_touched: pins.filter(p => q.progress.touched.includes(key(p))),
     })) } : {}),

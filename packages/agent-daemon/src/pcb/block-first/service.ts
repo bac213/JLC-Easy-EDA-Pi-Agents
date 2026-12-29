@@ -54,9 +54,12 @@ import {
   staticAuditSandboxScript,
 } from '../pcbToolSandbox.js';
 import {
+  buildAddViasPatchFromScene,
   buildGlossTracksPatchFromScene,
   buildNudgeViaOffPadPatchFromScene,
   buildRipupNetsPatchFromScene,
+  buildStitchGndViasPatchFromScene,
+  type StitchRatlineHint,
 } from '../pcbTrackMicroOps.js';
 import {
   diagnoseBusWindowWithRustWorker,
@@ -75,13 +78,25 @@ import {
   attachPreviewRouteToVariant,
   buildGndPlanePourPatch,
   buildRoute3DPatchFromScene,
-  buildSilkAutoDesignatorsPatch,
   buildViaResizePatchFromScene,
   computeSceneStamp,
   parseNumericMap,
   r4,
   summarizeBlock,
 } from './patchBuilders.js';
+import { buildAutoDesignatorsSilkPatch } from '../silk/autoDesignators.js';
+import { buildAutoAnnotationsSilkPatch } from '../silk/autoAnnotations.js';
+import { compileSvgToSilkPatch } from '../silk/svgToSilk.js';
+import { renderSilkscreenPreviewPng } from '../silk/silkVisualRenderer.js';
+import type {
+  PcbDesignatorMoveOp,
+  PcbSilkFillAddOp,
+  PcbSilkLayerId,
+  PcbSilkObjectAddOp,
+  PcbSilkPolylineAddOp,
+  PcbSilkTextAddOp,
+  PcbSilkTextModifyOp,
+} from '../pcbPatch.js';
 import {
   BUILTIN_PCB_TOOLS,
   DEFAULT_CLEARANCE_MM,
@@ -739,12 +754,14 @@ return {
     scene: Scene,
     params: Record<string, unknown>,
     workspaceDir?: string,
+    session?: string,
   ): Promise<{
     resultKind: PcbToolKind;
     block?: ModuleBlock;
     patch?: PcbPatch;
     meta?: Record<string, unknown>;
     analysis?: unknown;
+    previewPngBase64?: string;
   }> {
     const netMeta = projectNetMetaFromBrief(workspaceDir);
     const blockId = builtinKey.startsWith('block.')
@@ -911,7 +928,7 @@ return {
           }
           if (hasUnresolvedGndOn2L) {
             routingHints.push(
-              `2层板 GND 无需全程硬拉粗地线：确认所有非 GND 信号与电源网已 0 飞线后，请直接调 pour.gnd_plane({ layers: [2] })（或 [1, 2]）铺地铜自动连通大部分 GND 焊盘，再查 ratlines 仅对残余少数孤岛用 0.15~0.20 mm 短桥或地过孔连接并重建铺铜。`,
+              `2层板 GND 无需全程硬拉粗地线：确认所有非 GND 信号与电源网已 0 飞线后，请直接调 pour.gnd_plane({ layers: [2] })（或 [1, 2]）铺地铜自动连通大部分 GND 焊盘，若铺铜后仍剩少数 GND 孤岛飞线，直接调 via.stitch_gnd({}, apply=true)（或 via.add 补单孔）一键打缝合地孔并重建铺铜即可清零！`,
             );
           }
         }
@@ -929,6 +946,9 @@ return {
           net_widths_mm: routed.netWidthsMm,
           net_clearances_mm: routed.netClearancesMm,
           net_vias_mm: routed.netViasMm,
+          corner_style: routed.cornerStyle,
+          smoothed_corners: routed.smoothedCorners,
+          ...(routed.smoothedCurves > 0 ? { smoothed_curves: routed.smoothedCurves } : {}),
         };
         if (routed.routedSegments === 0 && routed.viaCount === 0 && routed.unresolved.length === 0) {
           return {
@@ -974,8 +994,10 @@ return {
         const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
         const glossed = buildGlossTracksPatchFromScene(scene, params, constraints);
         const meta = {
+          corner_style: glossed.cornerStyle,
           glossed_chains: glossed.glossedChains,
           chamfered_corners: glossed.chamferedCorners,
+          smoothed_curves: glossed.smoothedCurves,
           collapsed_jogs: glossed.collapsedJogs,
           removed_stubs: glossed.removedStubs,
           removed_duplicates: glossed.removedDuplicates,
@@ -1052,6 +1074,83 @@ return {
         return {
           resultKind: 'patch',
           patch: nudged.patch,
+          meta,
+        };
+      }
+      case 'via.add': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const added = buildAddViasPatchFromScene(scene, params, constraints);
+        const meta = {
+          placed_count: added.placedVias.length,
+          skipped_count: added.skippedVias.length,
+          placed_vias: added.placedVias,
+          ...(added.skippedVias.length ? { skipped_vias: added.skippedVias } : {}),
+          rebuild_copper: Boolean(added.patch.rebuildCopper),
+        };
+        if (added.placedVias.length === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'blocked_no_room',
+              message: `请求补放的过孔均因间距/净空冲突未落位，请检查 skipped_vias 并微调坐标或增大 auto_nudge_mm。`,
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: added.patch,
+          meta,
+        };
+      }
+      case 'via.stitch_gnd': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const hasExplicitTargets =
+          (Array.isArray(params.refs) && params.refs.length > 0) ||
+          (Array.isArray(params.pads) && params.pads.length > 0) ||
+          (Array.isArray(params.ratlines) && params.ratlines.length > 0);
+        let liveRatlines: StitchRatlineHint[] | undefined;
+        if (!hasExplicitTargets) {
+          try {
+            const rats = await args.patchService.runNativeOp({
+              op: { action: 'ratlines', maxRatlines: 200 },
+              session,
+            });
+            if (Array.isArray(rats?.ratlines)) {
+              liveRatlines = rats.ratlines as StitchRatlineHint[];
+            }
+          } catch {
+            // Offline scene or unavailable native op: fall back cleanly
+          }
+        }
+        const stitched = buildStitchGndViasPatchFromScene(scene, params, constraints, liveRatlines);
+        const meta = {
+          net: stitched.net,
+          target_pad_count: stitched.targetPadCount,
+          vias_placed: stitched.viasPlaced,
+          bridges_added: stitched.bridgesAdded,
+          stitched_pads: stitched.stitchedPads,
+          ...(stitched.skippedPads.length ? { skipped_pads: stitched.skippedPads } : {}),
+          rebuild_copper: Boolean(stitched.patch.rebuildCopper),
+        };
+        if (stitched.viasPlaced === 0 && stitched.bridgesAdded === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: stitched.targetPadCount === 0 ? 'already_connected' : 'blocked_no_room',
+              message:
+                stitched.targetPadCount === 0
+                  ? `未检测到未连通的 ${stitched.net} 孤岛飞线焊盘，无需补缝合过孔。`
+                  : `检测到 ${stitched.targetPadCount} 个 ${stitched.net} 孤岛焊盘，但在允许半径内无安全过孔位，请查看 skipped_pads 并考虑增大 max_offset_mm 或调 via.add 手动指定空位。`,
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: stitched.patch,
           meta,
         };
       }
@@ -1226,8 +1325,390 @@ return {
       }
       case 'silk.auto_designators': {
         const lockedSet = args.patchService.resolveLockedRefs(scene, workspaceDir);
-        const patch = buildSilkAutoDesignatorsPatch(scene, params, lockedSet);
-        return { resultKind: 'patch', patch };
+        const res = buildAutoDesignatorsSilkPatch(
+          scene,
+          {
+            ...(Array.isArray(params.refs) ? { refs: (params.refs as unknown[]).map((r) => String(r ?? '').trim()).filter(Boolean) } : {}),
+            ...(params.sides === 'top' || params.sides === 'bottom' || params.sides === 'both' ? { sides: params.sides } : {}),
+            ...(typeof params.font_size_mm === 'number' ? { fontSizeMm: params.font_size_mm } : {}),
+            ...(typeof params.min_font_size_mm === 'number' ? { minFontSizeMm: params.min_font_size_mm } : {}),
+            ...(typeof params.line_width_mm === 'number' ? { lineWidthMm: params.line_width_mm } : {}),
+            ...(typeof params.offset_mm === 'number' ? { offsetMm: params.offset_mm } : {}),
+            ...(typeof params.pad_clearance_mm === 'number' ? { padClearanceMm: params.pad_clearance_mm } : {}),
+            ...(params.ic_center === 'prefer' || params.ic_center === 'fallback' || params.ic_center === 'never'
+              ? { icCenter: params.ic_center }
+              : {}),
+            ...(params.overflow_policy === 'move_to_assembly' ||
+            params.overflow_policy === 'inside_body' ||
+            params.overflow_policy === 'hide'
+              ? { overflowPolicy: params.overflow_policy }
+              : {}),
+          },
+          lockedSet,
+        );
+        const preview = await renderSilkscreenPreviewPng(scene, res.patch, {
+          side: params.sides === 'top' || params.sides === 'bottom' ? params.sides : 'both',
+          title: `SILK · AUTO DESIGNATORS (${res.stats.placedClean} clean / ${res.stats.movedToAssembly} asm)`,
+        });
+        return {
+          resultKind: 'patch',
+          patch: res.patch,
+          previewPngBase64: preview.pngBase64,
+          meta: {
+            stats: res.stats,
+            overflow_refs: res.overflowRefs.slice(0, 40),
+            preview_alerts: preview.alerts.slice(0, 30),
+            empty_zones: preview.emptyZones,
+          },
+        };
+      }
+      case 'silk.auto_annotations': {
+        const brief = workspaceDir ? readPcbBrief(workspaceDir) : null;
+        const res = buildAutoAnnotationsSilkPatch(scene, {
+          brief,
+          ...(typeof params.include_pin_labels === 'boolean' ? { includePinLabels: params.include_pin_labels } : {}),
+          ...(typeof params.include_interactive_labels === 'boolean'
+            ? { includeInteractiveLabels: params.include_interactive_labels }
+            : {}),
+          ...(typeof params.include_nameplate === 'boolean' ? { includeNameplate: params.include_nameplate } : {}),
+          ...(typeof params.board_title === 'string' ? { boardTitle: params.board_title } : {}),
+          ...(typeof params.revision === 'string' ? { revision: params.revision } : {}),
+          ...(typeof params.date_text === 'string' ? { dateText: params.date_text } : {}),
+          ...(params.nameplate_side === 'top' || params.nameplate_side === 'bottom' || params.nameplate_side === 'auto'
+            ? { nameplateSide: params.nameplate_side }
+            : {}),
+          ...(typeof params.use_reverse_bars === 'boolean' ? { useReverseBars: params.use_reverse_bars } : {}),
+          ...(typeof params.pin_label_font_size_mm === 'number' ? { pinLabelFontSizeMm: params.pin_label_font_size_mm } : {}),
+          ...(typeof params.nameplate_font_size_mm === 'number'
+            ? { nameplateFontSizeMm: params.nameplate_font_size_mm }
+            : {}),
+          ...(Array.isArray(params.replace_managed_text_ids)
+            ? { replaceManagedTextIds: (params.replace_managed_text_ids as unknown[]).map(String) }
+            : {}),
+          ...(Array.isArray(params.replace_managed_polyline_ids)
+            ? { replaceManagedPolylineIds: (params.replace_managed_polyline_ids as unknown[]).map(String) }
+            : {}),
+        });
+        const preview = await renderSilkscreenPreviewPng(scene, res.patch, {
+          side: 'both',
+          title: `SILK · AUTO ANNOTATIONS (${res.stats.pinLabels} pins / ${res.stats.nameplateTexts} nameplate)`,
+        });
+        return {
+          resultKind: 'patch',
+          patch: res.patch,
+          previewPngBase64: preview.pngBase64,
+          meta: {
+            stats: res.stats,
+            nameplate_rect: res.nameplateRect,
+            empty_zones: res.emptyZones,
+            warnings: res.warnings,
+            preview_alerts: preview.alerts.slice(0, 30),
+          },
+        };
+      }
+      case 'silk.draw_svg': {
+        let svgText = typeof params.svg === 'string' ? params.svg : '';
+        if (!svgText.trim() && typeof params.svg_file === 'string' && params.svg_file.trim()) {
+          if (!workspaceDir) throw new Error('silk.draw_svg 读取 svg_file 需要有效工作区目录');
+          const rel = params.svg_file.trim();
+          const full = path.resolve(workspaceDir, rel);
+          const wsRoot = path.resolve(workspaceDir);
+          if (!full.toLowerCase().startsWith(wsRoot.toLowerCase() + path.sep) && full.toLowerCase() !== wsRoot.toLowerCase()) {
+            throw new Error(`路径越界拦截：svg_file 必须位于当前工程工作区内 (${rel})`);
+          }
+          if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+            throw new Error(`未找到 SVG 文件：${rel}`);
+          }
+          svgText = fs.readFileSync(full, 'utf8');
+        }
+        const compiled = await compileSvgToSilkPatch(scene, {
+          svg: svgText,
+          ...(params.side === 'top' || params.side === 'bottom' || params.side === 'auto' ? { side: params.side } : {}),
+          ...(params.mode === 'vector' || params.mode === 'color_image' ? { mode: params.mode } : {}),
+          ...(typeof params.x_mm === 'number' && Number.isFinite(params.x_mm) ? { xMm: params.x_mm } : {}),
+          ...(typeof params.y_mm === 'number' && Number.isFinite(params.y_mm) ? { yMm: params.y_mm } : {}),
+          ...(typeof params.width_mm === 'number' && Number.isFinite(params.width_mm) ? { widthMm: params.width_mm } : {}),
+          ...(typeof params.height_mm === 'number' && Number.isFinite(params.height_mm) ? { heightMm: params.height_mm } : {}),
+          ...(typeof params.rotation_deg === 'number' && Number.isFinite(params.rotation_deg)
+            ? { rotationDeg: params.rotation_deg }
+            : {}),
+          ...(typeof params.min_stroke_width_mm === 'number' && Number.isFinite(params.min_stroke_width_mm)
+            ? { minStrokeWidthMm: params.min_stroke_width_mm }
+            : {}),
+          ...(typeof params.max_primitives === 'number' && Number.isFinite(params.max_primitives)
+            ? { maxPrimitives: params.max_primitives }
+            : {}),
+          ...(typeof params.tag === 'string' && params.tag.trim() ? { tag: params.tag.trim() } : {}),
+        });
+        const preview = await renderSilkscreenPreviewPng(scene, compiled.patch, {
+          side: compiled.side,
+          title: `SILK · SVG (${compiled.mode} · ${compiled.side.toUpperCase()} · ${compiled.stats.polylines}L/${compiled.stats.fills}F)`,
+        });
+        return {
+          resultKind: 'patch',
+          patch: compiled.patch,
+          previewPngBase64: preview.pngBase64,
+          meta: {
+            side: compiled.side,
+            layer: compiled.layer,
+            mode: compiled.mode,
+            target_box_mm: compiled.targetBoxMm,
+            stats: compiled.stats,
+            collisions: compiled.collisions,
+            used_empty_rect: compiled.usedEmptyRect,
+            warnings: compiled.warnings,
+            preview_alerts: preview.alerts.slice(0, 30),
+          },
+        };
+      }
+      case 'silk.annotate': {
+        const resolveSilkLayer = (rec: Record<string, unknown>): PcbSilkLayerId => {
+          const l = Number(rec.layer);
+          if (l === 3 || l === 4 || l === 9 || l === 10 || l === 13) return l;
+          return rec.side === 'bottom' ? 4 : 3;
+        };
+        const moveDesignators: PcbDesignatorMoveOp[] = [];
+        for (const raw of Array.isArray(params.move_designators) ? (params.move_designators as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          const ref = String(raw.ref ?? '').trim();
+          const xMm = Number(raw.x_mm ?? raw.xMm);
+          const yMm = Number(raw.y_mm ?? raw.yMm);
+          if (!ref || !Number.isFinite(xMm) || !Number.isFinite(yMm)) continue;
+          const lyr = Number(raw.layer);
+          moveDesignators.push({
+            ref,
+            xMm,
+            yMm,
+            ...(typeof (raw.rotation_deg ?? raw.rotationDeg) === 'number'
+              ? { rotationDeg: Number(raw.rotation_deg ?? raw.rotationDeg) }
+              : {}),
+            ...(typeof (raw.font_size_mm ?? raw.fontSizeMm) === 'number'
+              ? { fontSizeMm: Number(raw.font_size_mm ?? raw.fontSizeMm) }
+              : {}),
+            ...(typeof (raw.line_width_mm ?? raw.lineWidthMm) === 'number'
+              ? { lineWidthMm: Number(raw.line_width_mm ?? raw.lineWidthMm) }
+              : {}),
+            ...(typeof (raw.align_mode ?? raw.alignMode) === 'number'
+              ? { alignMode: Number(raw.align_mode ?? raw.alignMode) }
+              : { alignMode: 5 }),
+            ...(typeof raw.mirror === 'boolean' ? { mirror: raw.mirror } : {}),
+            ...(typeof raw.visible === 'boolean' ? { visible: raw.visible } : {}),
+            ...(lyr === 3 || lyr === 4 || lyr === 9 || lyr === 10 ? { layer: lyr } : {}),
+          });
+        }
+        const addSilkTexts: PcbSilkTextAddOp[] = [];
+        for (const raw of Array.isArray(params.add_texts) ? (params.add_texts as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          const text = String(raw.text ?? '').trim();
+          const xMm = Number(raw.x_mm ?? raw.xMm);
+          const yMm = Number(raw.y_mm ?? raw.yMm);
+          if (!text || !Number.isFinite(xMm) || !Number.isFinite(yMm)) continue;
+          const layer = resolveSilkLayer(raw);
+          addSilkTexts.push({
+            layer,
+            xMm,
+            yMm,
+            text,
+            fontSizeMm: Number(raw.font_size_mm ?? raw.fontSizeMm ?? 1.0),
+            lineWidthMm: Math.max(0.15, Number(raw.line_width_mm ?? raw.lineWidthMm ?? 0.15)),
+            rotationDeg: Number(raw.rotation_deg ?? raw.rotationDeg ?? 0),
+            alignMode: Number(raw.align_mode ?? raw.alignMode ?? 5),
+            mirror: typeof raw.mirror === 'boolean' ? raw.mirror : layer === 4 || layer === 10,
+            ...(raw.reverse === true ? { reverse: true } : {}),
+            ...(typeof (raw.expansion_mm ?? raw.expansionMm) === 'number'
+              ? { expansionMm: Number(raw.expansion_mm ?? raw.expansionMm) }
+              : {}),
+            ...(typeof (raw.font_family ?? raw.fontFamily) === 'string'
+              ? { fontFamily: String(raw.font_family ?? raw.fontFamily) }
+              : {}),
+            ...(typeof raw.tag === 'string' ? { tag: raw.tag } : {}),
+          });
+        }
+        const modifySilkTexts: PcbSilkTextModifyOp[] = [];
+        for (const raw of Array.isArray(params.modify_texts) ? (params.modify_texts as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          const id = String(raw.id ?? '').trim();
+          if (!id) continue;
+          const lyr = Number(raw.layer);
+          modifySilkTexts.push({
+            id,
+            ...(lyr === 3 || lyr === 4 || lyr === 9 || lyr === 10 || lyr === 13 ? { layer: lyr } : {}),
+            ...(typeof (raw.x_mm ?? raw.xMm) === 'number' ? { xMm: Number(raw.x_mm ?? raw.xMm) } : {}),
+            ...(typeof (raw.y_mm ?? raw.yMm) === 'number' ? { yMm: Number(raw.y_mm ?? raw.yMm) } : {}),
+            ...(typeof raw.text === 'string' ? { text: raw.text } : {}),
+            ...(typeof (raw.font_size_mm ?? raw.fontSizeMm) === 'number'
+              ? { fontSizeMm: Number(raw.font_size_mm ?? raw.fontSizeMm) }
+              : {}),
+            ...(typeof (raw.line_width_mm ?? raw.lineWidthMm) === 'number'
+              ? { lineWidthMm: Number(raw.line_width_mm ?? raw.lineWidthMm) }
+              : {}),
+            ...(typeof (raw.rotation_deg ?? raw.rotationDeg) === 'number'
+              ? { rotationDeg: Number(raw.rotation_deg ?? raw.rotationDeg) }
+              : {}),
+            ...(typeof (raw.align_mode ?? raw.alignMode) === 'number'
+              ? { alignMode: Number(raw.align_mode ?? raw.alignMode) }
+              : {}),
+            ...(typeof raw.mirror === 'boolean' ? { mirror: raw.mirror } : {}),
+            ...(typeof raw.reverse === 'boolean' ? { reverse: raw.reverse } : {}),
+            ...(typeof (raw.expansion_mm ?? raw.expansionMm) === 'number'
+              ? { expansionMm: Number(raw.expansion_mm ?? raw.expansionMm) }
+              : {}),
+            ...(typeof (raw.font_family ?? raw.fontFamily) === 'string'
+              ? { fontFamily: String(raw.font_family ?? raw.fontFamily) }
+              : {}),
+          });
+        }
+        const addSilkPolylines: PcbSilkPolylineAddOp[] = [];
+        for (const raw of Array.isArray(params.add_polylines) ? (params.add_polylines as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          const ptsRaw = (raw.points_mm ?? raw.pointsMm) as unknown;
+          if (!Array.isArray(ptsRaw) || ptsRaw.length < 2) continue;
+          const pointsMm = ptsRaw
+            .filter((p): p is [number, number] => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+            .map<[number, number]>((p) => [Number(p[0]), Number(p[1])]);
+          if (pointsMm.length < 2) continue;
+          addSilkPolylines.push({
+            layer: resolveSilkLayer(raw),
+            pointsMm,
+            closed: raw.closed === true,
+            lineWidthMm: Math.max(0.15, Number(raw.line_width_mm ?? raw.lineWidthMm ?? 0.15)),
+            ...(typeof raw.tag === 'string' ? { tag: raw.tag } : {}),
+          });
+        }
+        const addSilkFills: PcbSilkFillAddOp[] = [];
+        for (const raw of Array.isArray(params.add_fills) ? (params.add_fills as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          const polysRaw = (raw.polygons_mm ?? raw.polygonsMm) as unknown;
+          if (!Array.isArray(polysRaw) || polysRaw.length === 0) continue;
+          const polygonsMm: Array<Array<[number, number]>> = [];
+          for (const ring of polysRaw) {
+            if (!Array.isArray(ring) || ring.length < 3) continue;
+            const pts = ring
+              .filter((p): p is [number, number] => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+              .map<[number, number]>((p) => [Number(p[0]), Number(p[1])]);
+            if (pts.length >= 3) polygonsMm.push(pts);
+          }
+          if (polygonsMm.length === 0) continue;
+          addSilkFills.push({
+            layer: resolveSilkLayer(raw),
+            polygonsMm,
+            lineWidthMm: Math.max(0.15, Number(raw.line_width_mm ?? raw.lineWidthMm ?? 0.15)),
+            ...(typeof raw.tag === 'string' ? { tag: raw.tag } : {}),
+          });
+        }
+        const addSilkObjects: PcbSilkObjectAddOp[] = [];
+        for (const raw of Array.isArray(params.add_objects) ? (params.add_objects as Record<string, unknown>[]) : []) {
+          if (!raw || typeof raw !== 'object') continue;
+          let dataUri = typeof (raw.data_uri ?? raw.dataUri) === 'string' ? String(raw.data_uri ?? raw.dataUri).trim() : '';
+          if (!dataUri && typeof (raw.image_file ?? raw.imageFile) === 'string') {
+            if (!workspaceDir) throw new Error('silk.annotate 读取 image_file 需要有效工作区目录');
+            const rel = String(raw.image_file ?? raw.imageFile).trim();
+            const full = path.resolve(workspaceDir, rel);
+            const wsRoot = path.resolve(workspaceDir);
+            if (!full.toLowerCase().startsWith(wsRoot.toLowerCase() + path.sep)) {
+              throw new Error(`路径越界拦截：image_file 必须位于当前工程工作区内 (${rel})`);
+            }
+            const ext = path.extname(full).toLowerCase();
+            const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+            dataUri = `data:${mime};base64,${fs.readFileSync(full).toString('base64')}`;
+          }
+          const topLeftXMm = Number(raw.top_left_x_mm ?? raw.topLeftXMm);
+          const topLeftYMm = Number(raw.top_left_y_mm ?? raw.topLeftYMm);
+          const widthMm = Number(raw.width_mm ?? raw.widthMm);
+          const heightMm = Number(raw.height_mm ?? raw.heightMm);
+          if (!dataUri || ![topLeftXMm, topLeftYMm, widthMm, heightMm].every(Number.isFinite)) continue;
+          const lyrRaw = Number(raw.layer);
+          const layer: 3 | 4 | 13 = lyrRaw === 4 || lyrRaw === 13 ? lyrRaw : raw.side === 'bottom' ? 4 : 3;
+          addSilkObjects.push({
+            layer,
+            topLeftXMm,
+            topLeftYMm,
+            widthMm,
+            heightMm,
+            rotationDeg: Number(raw.rotation_deg ?? raw.rotationDeg ?? 0),
+            mirror: typeof raw.mirror === 'boolean' ? raw.mirror : layer === 4,
+            dataUri,
+            fileName: String(raw.file_name ?? raw.fileName ?? 'silk_img.png'),
+          });
+        }
+        const deleteSilkTextIds = Array.isArray(params.delete_text_ids)
+          ? (params.delete_text_ids as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+          : [];
+        const deleteSilkPolylineIds = Array.isArray(params.delete_polyline_ids)
+          ? (params.delete_polyline_ids as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+          : [];
+        const deleteSilkFillIds = Array.isArray(params.delete_fill_ids)
+          ? (params.delete_fill_ids as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+          : [];
+        const deleteSilkObjectIds = Array.isArray(params.delete_object_ids)
+          ? (params.delete_object_ids as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+          : [];
+
+        const patch: PcbPatch = {
+          label: 'silk-annotate',
+          source: 'library_tool',
+          ...(moveDesignators.length ? { moveDesignators } : {}),
+          ...(addSilkTexts.length ? { addSilkTexts } : {}),
+          ...(modifySilkTexts.length ? { modifySilkTexts } : {}),
+          ...(deleteSilkTextIds.length ? { deleteSilkTextIds } : {}),
+          ...(addSilkPolylines.length ? { addSilkPolylines } : {}),
+          ...(deleteSilkPolylineIds.length ? { deleteSilkPolylineIds } : {}),
+          ...(addSilkFills.length ? { addSilkFills } : {}),
+          ...(deleteSilkFillIds.length ? { deleteSilkFillIds } : {}),
+          ...(addSilkObjects.length ? { addSilkObjects } : {}),
+          ...(deleteSilkObjectIds.length ? { deleteSilkObjectIds } : {}),
+        };
+        const preview = await renderSilkscreenPreviewPng(scene, patch, {
+          side: 'both',
+          title: 'SILK · ANNOTATE',
+        });
+        return {
+          resultKind: 'patch',
+          patch,
+          previewPngBase64: preview.pngBase64,
+          meta: {
+            preview_alerts: preview.alerts.slice(0, 30),
+            empty_zones: preview.emptyZones,
+          },
+        };
+      }
+      case 'silk.preview': {
+        const zoomRaw =
+          params.zoom_region_mm && typeof params.zoom_region_mm === 'object' && !Array.isArray(params.zoom_region_mm)
+            ? (params.zoom_region_mm as Record<string, unknown>)
+            : null;
+        const zoomRegionMm =
+          zoomRaw &&
+          Number.isFinite(Number(zoomRaw.min_x ?? zoomRaw.minX)) &&
+          Number.isFinite(Number(zoomRaw.min_y ?? zoomRaw.minY)) &&
+          Number.isFinite(Number(zoomRaw.max_x ?? zoomRaw.maxX)) &&
+          Number.isFinite(Number(zoomRaw.max_y ?? zoomRaw.maxY))
+            ? {
+                min_x: Number(zoomRaw.min_x ?? zoomRaw.minX),
+                min_y: Number(zoomRaw.min_y ?? zoomRaw.minY),
+                max_x: Number(zoomRaw.max_x ?? zoomRaw.maxX),
+                max_y: Number(zoomRaw.max_y ?? zoomRaw.maxY),
+              }
+            : undefined;
+        const preview = await renderSilkscreenPreviewPng(scene, undefined, {
+          side: params.side === 'top' || params.side === 'bottom' ? params.side : 'both',
+          ...(zoomRegionMm ? { zoomRegionMm } : {}),
+          showEmptyZones: params.show_empty_zones !== false,
+        });
+        const now = new Date();
+        const currentDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const currentYearMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+        return {
+          resultKind: 'analyze',
+          previewPngBase64: preview.pngBase64,
+          analysis: {
+            current_date: currentDate,
+            current_year_month: currentYearMonth,
+            counts: preview.counts,
+            empty_zones: preview.emptyZones,
+            alerts: preview.alerts.slice(0, 40),
+          },
+        };
       }
       case 'analyze.diagnose_bus': {
         const lanes = Array.isArray(params.lanes) ? (params.lanes as BusLaneInput[]) : [];
@@ -2624,7 +3105,7 @@ return {
         (runtime.kind === 'block' || runtime.builtin_key === 'analyze.micro_judge') && requestedBlockId
           ? { ...params, block_id: requestedBlockId }
           : params;
-      const out = await executeBuiltinTool(runtime.builtin_key ?? toolId, scene, effectiveParams, req.workspaceDir);
+      const out = await executeBuiltinTool(runtime.builtin_key ?? toolId, scene, effectiveParams, req.workspaceDir, req.session);
       toolStore.recordUsage(toolId, true);
       if (out.resultKind === 'block' && out.block) {
         const netMeta = projectNetMetaFromBrief(req.workspaceDir);
@@ -2690,14 +3171,17 @@ return {
         };
       }
       if (out.resultKind === 'patch' && out.patch) {
+        const silkscreenOnly = req.callerRole === 'pcb_silkscreen';
         const val = validatePcbPatchOffline(scene, out.patch, {
           lockedRefs: getLockedRefs(scene, req.workspaceDir),
+          ...(silkscreenOnly ? { silkscreenOnly: true } : {}),
         });
         if (req.apply === true && val.ok) {
           const applied = await args.patchService.applyPatch({
             patch: out.patch,
             workspaceDir: req.workspaceDir,
             session: req.session,
+            options: silkscreenOnly ? { silkscreenOnly: true } : undefined,
           });
           return {
             ok: applied.ok,
@@ -2710,6 +3194,7 @@ return {
             canvas_result: applied.canvasResult,
             meta: out.meta,
             patch: out.patch,
+            ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
             ...(applied.error ? { error: applied.error } : {}),
           };
         }
@@ -2731,6 +3216,7 @@ return {
           applied: false,
           validation: { ok: val.ok, errors: val.errors, warnings: val.warnings, summary: val.summary },
           meta: out.meta,
+          ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
           ...(req.include_patch === true ? { patch: out.patch } : {}),
         };
       }
@@ -2741,6 +3227,7 @@ return {
         result_kind: 'analyze',
         analysis: out.analysis,
         meta: out.meta,
+        ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
       };
     } catch (err) {
       toolStore.recordUsage(toolId, false);

@@ -11,7 +11,19 @@
  *    (including `deletePourIds` / `deleteFillIds`).
  * 5. Checks `rollbackCommandGroup(groupId) === true`, with manual cleanup fallback if rollback fails.
  */
-import type { PcbDesignatorMoveOp, PcbPatch, PcbTrackAddOp, PcbViaAddOp, PcbViaModifyOp } from './pcbPatch.js';
+import type {
+  PcbDesignatorMoveOp,
+  PcbPatch,
+  PcbSilkFillAddOp,
+  PcbSilkLayerId,
+  PcbSilkObjectAddOp,
+  PcbSilkPolylineAddOp,
+  PcbSilkTextAddOp,
+  PcbSilkTextModifyOp,
+  PcbTrackAddOp,
+  PcbViaAddOp,
+  PcbViaModifyOp,
+} from './pcbPatch.js';
 import { assertCanvas, NM, requireState, type Scene } from './scene.js';
 
 export interface ApplyPatchBundleInput {
@@ -52,6 +64,62 @@ function isPrimLocked(obj: unknown): boolean {
   if (!obj || typeof obj !== 'object') return false;
   const fn = (obj as Record<string, unknown>).getState_PrimitiveLock;
   return typeof fn === 'function' && (fn as () => unknown).call(obj) === true;
+}
+
+function buildPolylineSourceMil(pointsMm: ReadonlyArray<[number, number]>, closed = false): unknown[] {
+  const points = pointsMm.filter(([x, y], i) =>
+    i === 0 || x !== pointsMm[i - 1][0] || y !== pointsMm[i - 1][1]);
+  requireState(
+    points.length >= (closed ? 3 : 2) && points.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y)),
+    '丝印折线需要至少两个有效顶点',
+  );
+  const src: unknown[] = [toMil(points[0][0]), toMil(points[0][1]), 'L'];
+  for (const [x, y] of points.slice(1)) src.push(toMil(x), toMil(y));
+  if (closed) {
+    const last = points[points.length - 1];
+    if (last[0] !== points[0][0] || last[1] !== points[0][1]) {
+      src.push(toMil(points[0][0]), toMil(points[0][1]));
+    }
+  }
+  return src;
+}
+
+function parsePolygonSourceToPointsMm(raw: unknown): Array<[number, number]> {
+  if (!Array.isArray(raw) || raw.length < 4) return [];
+  const head = raw[0];
+  if (head === 'R' && raw.length >= 5) {
+    const x = Number(raw[1]);
+    const y = Number(raw[2]);
+    const w = Number(raw[3]);
+    const h = Number(raw[4]);
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
+      return [
+        [toMm(x), toMm(y)],
+        [toMm(x + w), toMm(y)],
+        [toMm(x + w), toMm(y - h)],
+        [toMm(x), toMm(y - h)],
+      ];
+    }
+    return [];
+  }
+  const pts: Array<[number, number]> = [];
+  let i = 0;
+  while (i < raw.length) {
+    const tok = raw[i];
+    if (typeof tok === 'string') {
+      i++;
+      continue;
+    }
+    const x = Number(tok);
+    const y = Number(raw[i + 1]);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      pts.push([toMm(x), toMm(y)]);
+      i += 2;
+    } else {
+      i++;
+    }
+  }
+  return pts;
 }
 
 function buildPolygonSourceMil(pointsMm: ReadonlyArray<[number, number]>): unknown[] {
@@ -237,14 +305,30 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
   const createdViaIds: string[] = [];
   const createdPourIds: string[] = [];
   const createdFillIds: string[] = [];
+  const createdSilkTextIds: string[] = [];
+  const createdSilkPolylineIds: string[] = [];
+  const createdSilkFillIds: string[] = [];
+  const createdSilkObjectIds: string[] = [];
   const previousDesignators: PcbDesignatorMoveOp[] = [];
+  const previousSilkTexts: PcbSilkTextModifyOp[] = [];
+  const deletedSilkTextSnapshots: PcbSilkTextAddOp[] = [];
+  const deletedSilkPolylineSnapshots: PcbSilkPolylineAddOp[] = [];
+  const deletedSilkFillSnapshots: PcbSilkFillAddOp[] = [];
+  const deletedSilkObjectSnapshots: PcbSilkObjectAddOp[] = [];
+  const silkWarnings: string[] = [];
+  const actualSilkTextBboxesMm: Array<{ id: string; text: string; minX: number; minY: number; maxX: number; maxY: number; expansionMm?: number }> = [];
   const appliedMoveRefs: typeof resolvedMoves = [];
   const appliedModVias: typeof resolvedModVias = [];
   let deletedTracks = 0;
   let deletedVias = 0;
   let deletedPours = 0;
   let deletedFills = 0;
+  let deletedSilkTexts = 0;
+  let deletedSilkPolylines = 0;
+  let deletedSilkFills = 0;
+  let deletedSilkObjects = 0;
   let movedDesignators = 0;
+  let modifiedSilkTexts = 0;
   let copperRebuilt = false;
 
   try {
@@ -458,18 +542,464 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           const getX = attr.obj.getState_X as (() => number) | undefined;
           const getY = attr.obj.getState_Y as (() => number) | undefined;
           const getRot = attr.obj.getState_Rotation as (() => number) | undefined;
+          const getFs = attr.obj.getState_FontSize as (() => number) | undefined;
+          const getLw = attr.obj.getState_LineWidth as (() => number) | undefined;
+          const getAlign = attr.obj.getState_AlignMode as (() => number) | undefined;
+          const getMirror = attr.obj.getState_Mirror as (() => boolean) | undefined;
+          const getValVis = attr.obj.getState_ValueVisible as (() => boolean) | undefined;
+          const getLayer = attr.obj.getState_Layer as (() => number) | undefined;
           if (typeof getX === 'function' && typeof getY === 'function') {
+            const prevLayerNum = typeof getLayer === 'function' ? Number(getLayer.call(attr.obj)) : undefined;
+            const prevFs = typeof getFs === 'function' ? Number(getFs.call(attr.obj)) : NaN;
+            const prevLw = typeof getLw === 'function' ? Number(getLw.call(attr.obj)) : NaN;
+            const prevAlign = typeof getAlign === 'function' ? Number(getAlign.call(attr.obj)) : NaN;
             previousDesignators.push({
               ref,
               xMm: toMm(getX.call(attr.obj)),
               yMm: toMm(getY.call(attr.obj)),
               ...(typeof getRot === 'function' ? { rotationDeg: normAngle(getRot.call(attr.obj)) } : {}),
+              ...(Number.isFinite(prevFs) && prevFs > 0 ? { fontSizeMm: toMm(prevFs) } : {}),
+              ...(Number.isFinite(prevLw) && prevLw > 0 ? { lineWidthMm: toMm(prevLw) } : {}),
+              ...(Number.isInteger(prevAlign) && prevAlign >= 1 && prevAlign <= 9 ? { alignMode: prevAlign } : {}),
+              ...(typeof getMirror === 'function' ? { mirror: Boolean(getMirror.call(attr.obj)) } : {}),
+              ...(typeof getValVis === 'function' ? { visible: Boolean(getValVis.call(attr.obj)) } : {}),
+              ...(prevLayerNum === 3 || prevLayerNum === 4 || prevLayerNum === 9 || prevLayerNum === 10
+                ? { layer: prevLayerNum }
+                : {}),
             });
           }
           const attrPatch: Record<string, unknown> = { x: toMil(dm.xMm), y: toMil(dm.yMm) };
           if (dm.rotationDeg !== undefined) attrPatch.rotation = normAngle(dm.rotationDeg);
+          if (dm.fontSizeMm !== undefined) attrPatch.fontSize = toMil(dm.fontSizeMm);
+          if (dm.lineWidthMm !== undefined) attrPatch.lineWidth = toMil(dm.lineWidthMm);
+          if (dm.alignMode !== undefined) attrPatch.alignMode = dm.alignMode;
+          const compLayerNum = typeof comp.getState_Layer === 'function' ? Number(comp.getState_Layer()) : undefined;
+          const currentAttrLayer = typeof getLayer === 'function' ? Number(getLayer.call(attr.obj)) : undefined;
+          const effDesignatorLayer = dm.layer ?? currentAttrLayer ?? (compLayerNum === 2 ? 4 : 3);
+          if (dm.mirror !== undefined) {
+            attrPatch.mirror = Boolean(dm.mirror);
+          } else if (effDesignatorLayer === 4 || effDesignatorLayer === 10) {
+            attrPatch.mirror = true;
+          } else if (dm.layer === 3 || dm.layer === 9) {
+            attrPatch.mirror = false;
+          }
+          if (dm.visible !== undefined) attrPatch.valueVisible = Boolean(dm.visible);
+          if (dm.layer !== undefined) attrPatch.layer = dm.layer;
           await attrApi.modify(attr.id, attrPatch);
           movedDesignators++;
+        }
+      }
+    }
+
+    // 7b. Delete / modify / create free silkscreen texts (with lock guard + lossless undo)
+    const delSilkTextIds = (patch.deleteSilkTextIds ?? []).filter((s) => typeof s === 'string' && s.trim());
+    if (delSilkTextIds.length > 0 || (patch.modifySilkTexts?.length ?? 0) > 0 || (patch.addSilkTexts?.length ?? 0) > 0) {
+      await assertCanvas(eda, target);
+      const strApi = eda.pcb_PrimitiveString as unknown as {
+        get?: (ids: string | string[]) => Promise<unknown>;
+        create?: (...args: unknown[]) => Promise<unknown>;
+        modify?: (id: string, prop: Record<string, unknown>) => Promise<unknown>;
+        delete?: (ids: string[]) => Promise<unknown>;
+      };
+      if (delSilkTextIds.length > 0 && typeof strApi?.delete === 'function') {
+        if (typeof strApi.get === 'function') {
+          const got = await strApi.get(delSilkTextIds);
+          const list = Array.isArray(got) ? got : got ? [got] : [];
+          for (const item of list) {
+            requireState(!isPrimLocked(item), `禁止删除已锁定丝印文本：${extractPrimitiveId(item) ?? '?'}`);
+            const rec = item as Record<string, (() => unknown) | undefined>;
+            const layerVal = Number(rec.getState_Layer?.() ?? 3);
+            const safeLayer: PcbSilkLayerId =
+              layerVal === 4 || layerVal === 9 || layerVal === 10 || layerVal === 13 ? layerVal : 3;
+            const textStr = String(rec.getState_Text?.() ?? '');
+            if (textStr && typeof rec.getState_X === 'function' && typeof rec.getState_Y === 'function') {
+              deletedSilkTextSnapshots.push({
+                layer: safeLayer,
+                xMm: toMm(Number(rec.getState_X())),
+                yMm: toMm(Number(rec.getState_Y())),
+                text: textStr,
+                fontSizeMm: toMm(Number(rec.getState_FontSize?.() ?? 39.37)),
+                lineWidthMm: toMm(Number(rec.getState_LineWidth?.() ?? 6)),
+                rotationDeg: normAngle(Number(rec.getState_Rotation?.() ?? 0)),
+                alignMode: Number(rec.getState_AlignMode?.() ?? 5),
+                mirror: Boolean(rec.getState_Mirror?.()),
+                reverse: Boolean(rec.getState_Reverse?.()),
+                expansionMm: toMm(Number(rec.getState_Expansion?.() ?? 0)),
+                fontFamily: String(rec.getState_FontFamily?.() ?? 'default'),
+              });
+            }
+          }
+        }
+        await strApi.delete(delSilkTextIds);
+        deletedSilkTexts = delSilkTextIds.length;
+      }
+
+      // Closed-loop calibration for EasyEDA Pro v4.1.128 reverse-text `expansion` 10× unit quirk
+      // (passing 7.874 mil = 0.20 mm can read back as 78.74 mil = 2.00 mm and overflow the board!).
+      const calibrateReverseExpansion = async (
+        cid: string,
+        labelText: string,
+        requestedExpMil: number,
+        initialObj?: unknown,
+      ) => {
+        if (!Number.isFinite(requestedExpMil) || requestedExpMil <= 0) return;
+        const readExpMil = async (obj?: unknown): Promise<number> => {
+          const rec = (obj && typeof obj === 'object' ? obj : null) as Record<string, (() => unknown) | undefined> | null;
+          if (rec && typeof rec.getState_Expansion === 'function') {
+            const v = Number(rec.getState_Expansion());
+            if (Number.isFinite(v)) return v;
+          }
+          if (typeof strApi.get === 'function') {
+            const got = await strApi.get(cid);
+            const gotRec = (got && typeof got === 'object' ? got : null) as Record<string, (() => unknown) | undefined> | null;
+            if (gotRec && typeof gotRec.getState_Expansion === 'function') {
+              const v = Number(gotRec.getState_Expansion());
+              if (Number.isFinite(v)) return v;
+            }
+          }
+          return NaN;
+        };
+
+        let actualExp = await readExpMil(initialObj);
+        if (Number.isFinite(actualExp) && actualExp > requestedExpMil * 1.8 && typeof strApi.modify === 'function') {
+          const ratio = actualExp / requestedExpMil;
+          const scaledInput = Math.max(0.1, Math.round((requestedExpMil / ratio) * 1000) / 1000);
+          await strApi.modify(cid, { expansion: scaledInput });
+          actualExp = await readExpMil();
+          // If modify() itself does NOT multiply by 10 (only create() did), restore exact mil directly
+          if (Number.isFinite(actualExp) && actualExp < requestedExpMil * 0.5) {
+            await strApi.modify(cid, { expansion: requestedExpMil });
+            actualExp = await readExpMil();
+          }
+          if (Number.isFinite(actualExp) && actualExp > requestedExpMil * 1.8) {
+            silkWarnings.push(
+              `反相丝印 "${labelText}" (${cid}) 在嘉立创实板中的反相扩展为 ${toMm(actualExp)}mm（请求 ${toMm(requestedExpMil)}mm），请以实板 actualSilkTextBboxesMm 与 screenshot 复核是否越界或改用 reverse=false`,
+            );
+          }
+        }
+
+        // Best-effort live bbox read-back so callers immediately see real EasyEDA reverse-bar bounds
+        const primApi = eda.pcb_Primitive as unknown as {
+          getPrimitivesBBox?: (ids: string[]) => Promise<Record<string, unknown> | null | undefined>;
+        };
+        if (typeof primApi?.getPrimitivesBBox === 'function') {
+          try {
+            const bb = await primApi.getPrimitivesBBox([cid]);
+            if (bb && typeof bb === 'object') {
+              const minX = Number(bb.minX ?? bb.left);
+              const minY = Number(bb.minY ?? bb.bottom);
+              const maxX = Number(bb.maxX ?? bb.right);
+              const maxY = Number(bb.maxY ?? bb.top);
+              if ([minX, minY, maxX, maxY].every(Number.isFinite)) {
+                actualSilkTextBboxesMm.push({
+                  id: cid,
+                  text: labelText.slice(0, 32),
+                  minX: toMm(minX),
+                  minY: toMm(minY),
+                  maxX: toMm(maxX),
+                  maxY: toMm(maxY),
+                  ...(Number.isFinite(actualExp) ? { expansionMm: toMm(actualExp) } : {}),
+                });
+              }
+            }
+          } catch {
+            /* optional live bbox read-back */
+          }
+        }
+      };
+
+      if ((patch.modifySilkTexts?.length ?? 0) > 0) {
+        requireState(typeof strApi?.modify === 'function', '当前 EDA 版本不支持 pcb_PrimitiveString.modify');
+        const modIds = patch.modifySilkTexts!.map((m) => m.id).filter(Boolean);
+        const byId = new Map<string, Record<string, (() => unknown) | undefined>>();
+        if (typeof strApi.get === 'function' && modIds.length > 0) {
+          const got = await strApi.get(modIds);
+          const list = Array.isArray(got) ? got : got ? [got] : [];
+          for (const item of list) {
+            const pid = extractPrimitiveId(item);
+            if (pid) byId.set(pid, item as Record<string, (() => unknown) | undefined>);
+          }
+        }
+        for (const mt of patch.modifySilkTexts!) {
+          const existing = byId.get(mt.id);
+          if (existing) {
+            requireState(!isPrimLocked(existing), `禁止修改已锁定丝印文本：${mt.id}`);
+            const prevLayerNum = Number(existing.getState_Layer?.() ?? 3);
+            const prevLayer: PcbSilkLayerId =
+              prevLayerNum === 4 || prevLayerNum === 9 || prevLayerNum === 10 || prevLayerNum === 13 ? prevLayerNum : 3;
+            previousSilkTexts.push({
+              id: mt.id,
+              layer: prevLayer,
+              ...(typeof existing.getState_X === 'function' ? { xMm: toMm(Number(existing.getState_X())) } : {}),
+              ...(typeof existing.getState_Y === 'function' ? { yMm: toMm(Number(existing.getState_Y())) } : {}),
+              ...(typeof existing.getState_Text === 'function' ? { text: String(existing.getState_Text() ?? '') } : {}),
+              ...(typeof existing.getState_FontSize === 'function' ? { fontSizeMm: toMm(Number(existing.getState_FontSize())) } : {}),
+              ...(typeof existing.getState_LineWidth === 'function' ? { lineWidthMm: toMm(Number(existing.getState_LineWidth())) } : {}),
+              ...(typeof existing.getState_Rotation === 'function' ? { rotationDeg: normAngle(Number(existing.getState_Rotation())) } : {}),
+              ...(typeof existing.getState_AlignMode === 'function' ? { alignMode: Number(existing.getState_AlignMode()) } : {}),
+              ...(typeof existing.getState_Mirror === 'function' ? { mirror: Boolean(existing.getState_Mirror()) } : {}),
+              ...(typeof existing.getState_Reverse === 'function' ? { reverse: Boolean(existing.getState_Reverse()) } : {}),
+              ...(typeof existing.getState_Expansion === 'function' ? { expansionMm: toMm(Number(existing.getState_Expansion())) } : {}),
+              ...(typeof existing.getState_FontFamily === 'function' ? { fontFamily: String(existing.getState_FontFamily() ?? 'default') } : {}),
+            });
+          }
+          const prop: Record<string, unknown> = {};
+          if (mt.layer !== undefined) prop.layer = mt.layer;
+          if (mt.xMm !== undefined) prop.x = toMil(mt.xMm);
+          if (mt.yMm !== undefined) prop.y = toMil(mt.yMm);
+          if (mt.text !== undefined) prop.text = mt.text;
+          if (mt.fontSizeMm !== undefined) prop.fontSize = toMil(mt.fontSizeMm);
+          if (mt.lineWidthMm !== undefined) prop.lineWidth = toMil(mt.lineWidthMm);
+          if (mt.rotationDeg !== undefined) prop.rotation = normAngle(mt.rotationDeg);
+          if (mt.alignMode !== undefined) prop.alignMode = mt.alignMode;
+          if (mt.mirror !== undefined) {
+            prop.mirror = Boolean(mt.mirror);
+          } else if (mt.layer === 4 || mt.layer === 10) {
+            prop.mirror = true;
+          } else if (mt.layer === 3 || mt.layer === 9) {
+            prop.mirror = false;
+          }
+          if (mt.reverse !== undefined) {
+            prop.reverse = Boolean(mt.reverse);
+            if (mt.reverse && (!mt.fontFamily || mt.fontFamily === 'default')) {
+              prop.fontFamily = 'Arial';
+            }
+          }
+          if (mt.expansionMm !== undefined) prop.expansion = toMil(mt.expansionMm);
+          if (mt.fontFamily !== undefined) prop.fontFamily = mt.fontFamily;
+          await strApi.modify(mt.id, prop);
+          modifiedSilkTexts++;
+          const effectiveReverse =
+            mt.reverse !== undefined
+              ? mt.reverse === true
+              : Boolean(existing?.getState_Reverse?.());
+          if (effectiveReverse && mt.expansionMm !== undefined && mt.expansionMm > 0) {
+            const lbl = mt.text ?? String(existing?.getState_Text?.() ?? mt.id);
+            await calibrateReverseExpansion(mt.id, lbl, toMil(mt.expansionMm));
+          }
+        }
+      }
+
+      if ((patch.addSilkTexts?.length ?? 0) > 0) {
+        requireState(typeof strApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitiveString.create');
+        for (const st of patch.addSilkTexts!) {
+          const isReverse = st.reverse === true;
+          const fontFamily =
+            st.fontFamily && (!isReverse || st.fontFamily.toLowerCase() !== 'default')
+              ? st.fontFamily
+              : isReverse
+                ? 'Arial'
+                : 'default';
+          const fontSizeMil = toMil(st.fontSizeMm ?? 1.0);
+          const lineWidthMil = toMil(st.lineWidthMm ?? 0.15);
+          const alignMode = st.alignMode ?? 5;
+          const rotation = normAngle(st.rotationDeg ?? 0);
+          const expansionMil = toMil(st.expansionMm ?? (isReverse ? 0.25 : 0));
+          const mirror = st.mirror ?? (st.layer === 4 || st.layer === 10);
+          const created = await strApi.create(
+            st.layer,
+            toMil(st.xMm),
+            toMil(st.yMm),
+            st.text,
+            fontFamily,
+            fontSizeMil,
+            lineWidthMil,
+            alignMode,
+            rotation,
+            isReverse,
+            expansionMil,
+            mirror,
+            Boolean(st.lock),
+          );
+          const cid = extractPrimitiveId(created);
+          requireState(cid, `丝印文本创建失败：text="${st.text}" layer=${st.layer}`);
+          createdSilkTextIds.push(cid);
+          if (isReverse && expansionMil > 0) {
+            await calibrateReverseExpansion(cid, st.text, expansionMil, created);
+          }
+        }
+      }
+    }
+
+    // 7c. Delete / create silkscreen vector polylines (frames, leaders, SVG strokes)
+    const delSilkPolyIds = (patch.deleteSilkPolylineIds ?? []).filter((s) => typeof s === 'string' && s.trim());
+    if (delSilkPolyIds.length > 0 || (patch.addSilkPolylines?.length ?? 0) > 0) {
+      await assertCanvas(eda, target);
+      const polyApi = eda.pcb_PrimitivePolyline as unknown as {
+        get?: (ids: string | string[]) => Promise<unknown>;
+        create?: (...args: unknown[]) => Promise<unknown>;
+        delete?: (ids: string[]) => Promise<unknown>;
+      };
+      if (delSilkPolyIds.length > 0 && typeof polyApi?.delete === 'function') {
+        if (typeof polyApi.get === 'function') {
+          const got = await polyApi.get(delSilkPolyIds);
+          const list = Array.isArray(got) ? got : got ? [got] : [];
+          for (const item of list) {
+            requireState(!isPrimLocked(item), `禁止删除已锁定丝印折线：${extractPrimitiveId(item) ?? '?'}`);
+            const rec = item as Record<string, (() => unknown) | undefined>;
+            const layerVal = Number(rec.getState_Layer?.() ?? 3);
+            const safeLayer: PcbSilkLayerId =
+              layerVal === 4 || layerVal === 9 || layerVal === 10 || layerVal === 13 ? layerVal : 3;
+            const rawPoly = rec.getState_Polygon?.() as { getSource?: () => unknown } | undefined;
+            const pts = parsePolygonSourceToPointsMm(rawPoly?.getSource?.());
+            if (pts.length >= 2) {
+              deletedSilkPolylineSnapshots.push({
+                layer: safeLayer,
+                pointsMm: pts,
+                lineWidthMm: Math.max(0.15, toMm(Number(rec.getState_LineWidth?.() ?? 6))),
+              });
+            }
+          }
+        }
+        await polyApi.delete(delSilkPolyIds);
+        deletedSilkPolylines = delSilkPolyIds.length;
+      }
+
+      if ((patch.addSilkPolylines?.length ?? 0) > 0) {
+        requireState(typeof polyApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitivePolyline.create');
+        for (const pl of patch.addSilkPolylines!) {
+          const poly = await eda.pcb_MathPolygon.createPolygon(
+            buildPolylineSourceMil(pl.pointsMm, pl.closed === true) as TPCB_PolygonSourceArray,
+          );
+          requireState(poly, `无法构造丝印折线多边形：layer=${pl.layer}`);
+          const created = await polyApi.create(
+            '',
+            pl.layer,
+            poly,
+            toMil(Math.max(0.15, pl.lineWidthMm ?? 0.15)),
+            Boolean(pl.lock),
+          );
+          const cid = extractPrimitiveId(created);
+          requireState(cid, `丝印折线创建失败：layer=${pl.layer}`);
+          createdSilkPolylineIds.push(cid);
+        }
+      }
+    }
+
+    // 7d. Delete / create silkscreen solid fills (Pin-1 triangles, SVG filled paths with holes)
+    const delSilkFillIds = (patch.deleteSilkFillIds ?? []).filter((s) => typeof s === 'string' && s.trim());
+    if (delSilkFillIds.length > 0 || (patch.addSilkFills?.length ?? 0) > 0) {
+      await assertCanvas(eda, target);
+      const fillApi = eda.pcb_PrimitiveFill as unknown as {
+        get?: (ids: string | string[]) => Promise<unknown>;
+        create?: (...args: unknown[]) => Promise<unknown>;
+        delete?: (ids: string[]) => Promise<unknown>;
+      };
+      if (delSilkFillIds.length > 0 && typeof fillApi?.delete === 'function') {
+        if (typeof fillApi.get === 'function') {
+          const got = await fillApi.get(delSilkFillIds);
+          const list = Array.isArray(got) ? got : got ? [got] : [];
+          for (const item of list) {
+            requireState(!isPrimLocked(item), `禁止删除已锁定丝印填充：${extractPrimitiveId(item) ?? '?'}`);
+            const rec = item as Record<string, (() => unknown) | undefined>;
+            const layerVal = Number(rec.getState_Layer?.() ?? 3);
+            const safeLayer: PcbSilkLayerId =
+              layerVal === 4 || layerVal === 9 || layerVal === 10 || layerVal === 13 ? layerVal : 3;
+            const rawPoly = rec.getState_Polygon?.() as {
+              getSourceStrictComplex?: () => unknown[];
+              getSource?: () => unknown;
+            } | undefined;
+            const strict = rawPoly?.getSourceStrictComplex?.();
+            const rings = Array.isArray(strict)
+              ? strict.map(parsePolygonSourceToPointsMm).filter((r) => r.length >= 3)
+              : [parsePolygonSourceToPointsMm(rawPoly?.getSource?.())].filter((r) => r.length >= 3);
+            if (rings.length > 0) {
+              deletedSilkFillSnapshots.push({
+                layer: safeLayer,
+                polygonsMm: rings,
+                lineWidthMm: Math.max(0.15, toMm(Number(rec.getState_LineWidth?.() ?? 6))),
+              });
+            }
+          }
+        }
+        await fillApi.delete(delSilkFillIds);
+        deletedSilkFills = delSilkFillIds.length;
+      }
+
+      if ((patch.addSilkFills?.length ?? 0) > 0) {
+        requireState(typeof fillApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitiveFill.create');
+        const mathPoly = eda.pcb_MathPolygon as unknown as {
+          createPolygon?: (src: unknown) => unknown;
+          createComplexPolygon?: (src: unknown) => unknown;
+        };
+        for (const sf of patch.addSilkFills!) {
+          const ringSources = sf.polygonsMm.map((ring) => buildPolygonSourceMil(ring));
+          const geom =
+            typeof mathPoly?.createComplexPolygon === 'function'
+              ? await mathPoly.createComplexPolygon(ringSources.length === 1 ? ringSources[0] : ringSources)
+              : await mathPoly.createPolygon?.(ringSources[0]);
+          requireState(geom, `无法构造丝印填充复杂多边形：layer=${sf.layer}`);
+          const created = await fillApi.create(
+            sf.layer,
+            geom,
+            '',
+            0, // SOLID
+            toMil(Math.max(0.15, sf.lineWidthMm ?? 0.15)),
+            Boolean(sf.lock),
+          );
+          const cid = extractPrimitiveId(created);
+          requireState(cid, `丝印填充创建失败：layer=${sf.layer}`);
+          createdSilkFillIds.push(cid);
+        }
+      }
+    }
+
+    // 7e. Delete / create silkscreen embedded image objects (color silkscreen / PNG logos)
+    const delSilkObjIds = (patch.deleteSilkObjectIds ?? []).filter((s) => typeof s === 'string' && s.trim());
+    if (delSilkObjIds.length > 0 || (patch.addSilkObjects?.length ?? 0) > 0) {
+      await assertCanvas(eda, target);
+      const objApi = eda.pcb_PrimitiveObject as unknown as {
+        get?: (ids: string | string[]) => Promise<unknown>;
+        create?: (...args: unknown[]) => Promise<unknown>;
+        delete?: (ids: string[]) => Promise<unknown>;
+      };
+      if (delSilkObjIds.length > 0 && typeof objApi?.delete === 'function') {
+        if (typeof objApi.get === 'function') {
+          const got = await objApi.get(delSilkObjIds);
+          const list = Array.isArray(got) ? got : got ? [got] : [];
+          for (const item of list) {
+            requireState(!isPrimLocked(item), `禁止删除已锁定丝印图片：${extractPrimitiveId(item) ?? '?'}`);
+            const rec = item as Record<string, (() => unknown) | undefined>;
+            const layerVal = Number(rec.getState_Layer?.() ?? 3);
+            const safeLayer: 3 | 4 | 13 = layerVal === 4 || layerVal === 13 ? layerVal : 3;
+            const bin = String(rec.getState_BinaryData?.() ?? '');
+            if (bin.startsWith('data:image/')) {
+              deletedSilkObjectSnapshots.push({
+                layer: safeLayer,
+                topLeftXMm: toMm(Number(rec.getState_TopLeftX?.() ?? 0)),
+                topLeftYMm: toMm(Number(rec.getState_TopLeftY?.() ?? 0)),
+                widthMm: toMm(Number(rec.getState_Width?.() ?? 100)),
+                heightMm: toMm(Number(rec.getState_Height?.() ?? 100)),
+                rotationDeg: normAngle(Number(rec.getState_Rotation?.() ?? 0)),
+                mirror: Boolean(rec.getState_Mirror?.()),
+                dataUri: bin,
+                fileName: String(rec.getState_FileName?.() ?? 'silk.png'),
+              });
+            }
+          }
+        }
+        await objApi.delete(delSilkObjIds);
+        deletedSilkObjects = delSilkObjIds.length;
+      }
+
+      if ((patch.addSilkObjects?.length ?? 0) > 0) {
+        requireState(typeof objApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitiveObject.create');
+        for (const so of patch.addSilkObjects!) {
+          const created = await objApi.create(
+            so.layer,
+            toMil(so.topLeftXMm),
+            toMil(so.topLeftYMm),
+            so.dataUri,
+            toMil(so.widthMm),
+            toMil(so.heightMm),
+            normAngle(so.rotationDeg ?? 0),
+            so.mirror ?? so.layer === 4,
+            so.fileName ?? 'silk_art.png',
+            Boolean(so.lock),
+          );
+          const cid = extractPrimitiveId(created);
+          requireState(cid, `丝印图片创建失败：layer=${so.layer}`);
+          createdSilkObjectIds.push(cid);
         }
       }
     }
@@ -506,14 +1036,30 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       previousVias,
       createdPourIds,
       createdFillIds,
+      createdSilkTextIds,
+      createdSilkPolylineIds,
+      createdSilkFillIds,
+      createdSilkObjectIds,
       deletedTracks,
       deletedVias,
       deletedPours,
       deletedFills,
+      deletedSilkTexts,
+      deletedSilkPolylines,
+      deletedSilkFills,
+      deletedSilkObjects,
       deletedTrackSnapshots,
       deletedViaSnapshots,
+      deletedSilkTextSnapshots,
+      deletedSilkPolylineSnapshots,
+      deletedSilkFillSnapshots,
+      deletedSilkObjectSnapshots,
       previousDesignators,
+      previousSilkTexts,
       movedDesignators,
+      modifiedSilkTexts,
+      ...(silkWarnings.length ? { silkWarnings } : {}),
+      ...(actualSilkTextBboxesMm.length ? { actualSilkTextBboxesMm } : {}),
       copperRebuilt,
     };
   } catch (err) {
@@ -543,6 +1089,13 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           if (createdPourIds.length && typeof pourApi?.delete === 'function') await pourApi.delete(createdPourIds);
           const fillApi = eda.pcb_PrimitiveFill as unknown as { delete?: (ids: string[]) => Promise<unknown> };
           if (createdFillIds.length && typeof fillApi?.delete === 'function') await fillApi.delete(createdFillIds);
+          if (createdSilkFillIds.length && typeof fillApi?.delete === 'function') await fillApi.delete(createdSilkFillIds);
+          const strApiRb = eda.pcb_PrimitiveString as unknown as { delete?: (ids: string[]) => Promise<unknown> };
+          if (createdSilkTextIds.length && typeof strApiRb?.delete === 'function') await strApiRb.delete(createdSilkTextIds);
+          const polyApiRb = eda.pcb_PrimitivePolyline as unknown as { delete?: (ids: string[]) => Promise<unknown> };
+          if (createdSilkPolylineIds.length && typeof polyApiRb?.delete === 'function') await polyApiRb.delete(createdSilkPolylineIds);
+          const objApiRb = eda.pcb_PrimitiveObject as unknown as { delete?: (ids: string[]) => Promise<unknown> };
+          if (createdSilkObjectIds.length && typeof objApiRb?.delete === 'function') await objApiRb.delete(createdSilkObjectIds);
           for (const m of appliedMoveRefs.reverse()) {
             await eda.pcb_PrimitiveComponent.modify(m.id, {
               x: m.prevXMil,

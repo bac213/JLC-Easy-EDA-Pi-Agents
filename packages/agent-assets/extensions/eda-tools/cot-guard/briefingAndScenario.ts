@@ -118,6 +118,14 @@ export function buildRoleProtocol(role: string, t: CotTelemetry): string {
         `2. [施工策略优先于死磕] 局部难块派 pcb_layout 不代算；实板布线线宽挡道立即用 net_widths_mm 局部降宽，2 层板非 GND 全通后立刻 pour.gnd_plane 铺地闭环再补少数孤岛，单网连撞 2 次 NoPath 立即查 analyze.bottleneck 或 route.ripup_nets 换路，严禁手搓大斜线。`,
         `3. [分级响应打回] 收到 pcb_review 的 DRC/DFM/仿真打回单时，轻度尾项在实板精准微操秒修，重度结构问题退回沙盘改块重拼再交审。`,
       ].join("\n");
+    case "pcb_silkscreen":
+      return [
+        `[工程思考收敛协议｜${t.roleLabel}]`,
+        `PCB 丝印与板面美工遵循 3 步短节奏（${tagNote}）：`,
+        `1. [现状锚点] 核对当前板面空白区、位号整理结果或丝印专图上的洋红告警（压盘/压孔/字撞字/底层镜像/出框）。`,
+        `2. [先跑引擎再精修] 绝不靠脑算手工排列全板位号——先用 silk.auto_designators 与 silk.auto_annotations 打底，SVG 图案先用 silk.draw_svg(apply=false) 看预演图确认造型与无压盘，再做 1~2 轮 silk.annotate 精修。`,
+        `3. [DFM 收口] 跑完 eda_pcb_dfm_check(scope="silkscreen") 确认 0 Blocker 并拍真板 screenshot 复核观感后直接收口。`,
+      ].join("\n");
     default:
       return [
         `[工程思考收敛协议｜${t.roleLabel}]`,

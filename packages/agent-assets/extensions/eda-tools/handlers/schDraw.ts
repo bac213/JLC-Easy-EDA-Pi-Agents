@@ -68,7 +68,7 @@ export const edaSchPlaceParams = Type.Object({
   force: Type.Optional(Type.Boolean({ description: "可选（commit 专用）：默认 false，仅确认豁免非致命告警时传 true" })),
   block_title: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块简洁中文标题，落盘时自动绘于蓝色虚线框左上角，如 '电源输入与滤波'、'时基产生'、'复位与校时按键消抖'" })),
   block_description: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块一行简明中文功能说明，落盘时自动绘于标题下方，如 'Type-C 5V 输入 | TVS 保护 | 磁珠滤波 | CC1/CC2 独立 5.1k 下拉'" })),
-  direct_nets: Type.Optional(Type.Array(Type.String(), { description: "预览时传入同块内部必须物理直连的短线网名（仅限紧邻同块短线！虽底层保留显式豁免，但严禁把跨模块信号塞进 direct_nets 拉飞线——MCU 与传感器/显示/按键/接口等模块之间一律用 NetPort 解耦）" })),
+  direct_nets: Type.Optional(Type.Array(Type.String(), { description: "可选：仅对同一逻辑块内需要覆盖默认策略的短线网使用（通常省略即可；跨逻辑模块的网络会自动强制解耦为 NetPort 或电源/地旗标，绝不跨模块拉飞线）" })),
   target_page: Type.Optional(
     Type.String({ description: "可选目标原理图页名或 UUID；不传则画在当前页" }),
   ),

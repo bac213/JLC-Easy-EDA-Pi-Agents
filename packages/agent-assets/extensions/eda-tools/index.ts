@@ -159,11 +159,15 @@ import {
   buildEdaPcbBlockPackParams,
   executeEdaPcbBlockPack,
   edaPcbPatchParams,
+  edaPcbSilkPatchParams,
   executeEdaPcbPatch,
   edaPcbDfmCheckParams,
+  edaPcbSilkDfmCheckParams,
   executeEdaPcbDfmCheck,
   edaPcbSimulateParams,
   executeEdaPcbSimulate,
+  edaPcbReviewSubmitParams,
+  executeEdaPcbReviewSubmit,
 } from "./handlers/pcbBlocks";
 import {
   edaPcbToolSearchParams,
@@ -1120,29 +1124,37 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general") {
+  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "pcb_silkscreen" || AGENT_ROLE === "general") {
+    const isSilkOnly = AGENT_ROLE === "pcb_silkscreen";
     pi.registerTool({
       name: "eda_pcb_patch",
-      label: "沙箱终审对照 / 原子落盘 / 实板 DRC 与导出（pcb_review 专属闸门）",
-      description:
-        "pcb_review 专属的「沙箱→实板」唯一落盘闸门与验收工具：支持列出待审沙箱方案 (list_staged)、对照实际原理图与全板 Micro-Judge 审单并出高清色块图 (review_staged)、审毕经用户确认后按 staged_id 或 patch 原子落盘到实际 PCB (apply)、LIFO 一键撤销 (undo / list_undo)、3 次问题熔断追踪 (record_attempt / breaker_status)，以及实板官方详细分组 DRC (detailed_drc)、精准剩余飞线 (ratlines)、2D/3D 真板截图 (screenshot) 与制板文件导出 (export)。",
-      parameters: edaPcbPatchParams,
+      label: isSilkOnly
+        ? "实板 2D/3D 截图与丝印检查点撤销（铜皮不可变）"
+        : "沙箱终审对照 / 原子落盘 / 实板 DRC 与导出（pcb_review 专属闸门）",
+      description: isSilkOnly
+        ? "pcb_silkscreen 专属的只读真板 2D/3D 截图与自身丝印检查点撤销工具：仅开放 screenshot（支持 mode_3d 与 zoom_region_mm）、list_undo 与 undo（硬锁保护铜皮与布局检查点，绝不允许改动电气图元）。"
+        : "pcb_review 专属的「沙箱→实板」唯一落盘闸门与验收工具：支持列出待审沙箱方案 (list_staged)、对照实际原理图与全板 Micro-Judge 审单并出高清色块图 (review_staged)、审毕经用户确认后按 staged_id 或 patch 原子落盘到实际 PCB (apply)、LIFO 一键撤销 (undo / list_undo)、3 次问题熔断追踪 (record_attempt / breaker_status)，以及实板官方详细分组 DRC (detailed_drc)、精准剩余飞线 (ratlines)、2D/3D 真板截图 (screenshot) 与制板文件导出 (export)。",
+      parameters: (isSilkOnly ? edaPcbSilkPatchParams : edaPcbPatchParams) as typeof edaPcbPatchParams,
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbPatch(rt, params, signal, ctx),
     });
   }
 
-  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general") {
+  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "pcb_silkscreen" || AGENT_ROLE === "general") {
+    const isSilkOnly = AGENT_ROLE === "pcb_silkscreen";
     pi.registerTool({
       name: "eda_pcb_dfm_check",
       label: "PCB DFM 制造性检查",
-      description:
-        "pcb_review 专属的嘉立创生态实板 DFM 制造性与装配检查工具（全只读，绝不改板）：1) L1 自动探测 EasyEDA Pro 原生官方 eda.pcb_Dfm；2) L2 运行嘉立创官方开源「嘉立创下单检查」无界面核心（18 项 PCB DFM + 7 项 SMT DFM + 可选同网络焊盘间距，按板材/层数/铜厚自动对齐嘉立创官方工艺标准）并叠加本机 jlc-dfm 盘中孔/锐角/板边/装配补强，输出精确坐标/位号/网络/成本加价提示与可回派缺陷单（含 recommended_repair_scope: live_micro | sandbox_repack）；3) L3 可选传 open_in_external_dfm='jlc'|'cam350' 导出 Gerber 并一键拉起本机嘉立创 DFM 或 CAM350（自动解压并生成 AutoImport 宏脚本 .scr）。",
-      parameters: edaPcbDfmCheckParams,
+      description: isSilkOnly
+        ? "嘉立创生态丝印专项 DFM 复核工具（只读，强制 scope='silkscreen'）：核验 #18 丝印字符高度(≥0.80mm)/笔画线宽(≥0.15mm)/压焊盘(ss2pad)、本机 jlc-dfm 丝印距孔(ss2pth)/线宽(ssl_w)/器件本体压字(comp_body_has_ss)，以及文字互压、底层漏镜像与出板框。"
+        : "pcb_review 专属的嘉立创生态实板 DFM 制造性与装配检查工具（全只读，绝不改板）：支持 scope='electrical'（P4 电气终审延后丝印）/ 'silkscreen'（P5 丝印复核）/ 'all'（全量）。1) L1 自动探测 EasyEDA Pro 原生官方 eda.pcb_Dfm；2) L2 运行嘉立创官方开源「嘉立创下单检查」无界面核心（18 项 PCB DFM + 7 项 SMT DFM + 可选同网络焊盘间距）并叠加本机 jlc-dfm 盘中孔/锐角/板边/装配与丝印补强，输出精确坐标/位号/网络/成本加价提示与可回派缺陷单；3) L3 可选传 open_in_external_dfm='jlc'|'cam350' 导出 Gerber 并一键拉起本机嘉立创 DFM 或 CAM350。",
+      parameters: (isSilkOnly ? edaPcbSilkDfmCheckParams : edaPcbDfmCheckParams) as typeof edaPcbDfmCheckParams,
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbDfmCheck(rt, params, signal, ctx),
     });
+  }
 
+  if (AGENT_ROLE === "pcb_review" || AGENT_ROLE === "general") {
     pi.registerTool({
       name: "eda_pcb_simulate",
       label: "PCB 后仿真与 SI/PI",
@@ -1152,19 +1164,30 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbSimulate(rt, params, signal, ctx),
     });
+
+    pi.registerTool({
+      name: "eda_pcb_review_submit",
+      label: "PCB 终审正式交卷与签收契约（写报告+硬门禁+精准回调）",
+      description:
+        "pcb_review 向 pcb_floorplan 正式提交终审结论的唯一结构化契约工具：按 review_stage（land_placement / electrical_signoff / final_export）在服务端强制核验当前铜皮/丝印版本的真机证据（electrical_signoff 签发 pass 时要求 ratlines/detailed_drc/dfm_electrical/simulate 4 项均在当前 copper_revision 下跑齐；官方飞线与 DRC 错误绝对不可豁免；静态 DFM/仿真确证误判可在 waivers[] 逐条登记 ≥8 字工程依据并落盘供用户审计），自动合并机器缺陷落盘 .eda-agent/pcb-review-contract.json 与完整不截断的 .eda-agent/pcb-review-report.md，并精准回调唤醒 pcb_floorplan。",
+      parameters: edaPcbReviewSubmitParams,
+      execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
+        executeEdaPcbReviewSubmit(rt, params, signal, ctx),
+    });
   }
 
   if (
     AGENT_ROLE === "pcb_floorplan" ||
     AGENT_ROLE === "pcb_layout" ||
     AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "pcb_silkscreen" ||
     AGENT_ROLE === "general"
   ) {
     pi.registerTool({
       name: "eda_pcb_tool_search",
       label: "检索 PCB 脚本工具库索引（L1 渐进）",
       description:
-        "PCB 脚本工具库（可执行工具 RAG）L1 轻量检索：按关键字、类别或类型（block / patch / analyze / cli_script）检索内置 Rust/神经求解器、高频 CLI 复合脚本与已沉淀脚本，仅返回极短摘要与使用统计（零上下文污染）。",
+        "PCB 脚本工具库（可执行工具 RAG）L1 轻量检索：按关键字、类别或类型（block / patch / analyze / cli_script）检索内置 Rust/神经求解器、丝印/SVG 绘图工具、高频 CLI 复合脚本与已沉淀脚本，仅返回极短摘要与使用统计（零上下文污染）。",
       parameters: edaPcbToolSearchParams,
       execute: (_toolCallId, params, signal) =>
         executeEdaPcbToolSearch(rt, params, signal),
@@ -1185,23 +1208,27 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     AGENT_ROLE === "pcb_floorplan" ||
     AGENT_ROLE === "pcb_layout" ||
     AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "pcb_silkscreen" ||
     AGENT_ROLE === "general"
   ) {
     const canCliDoc = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     const canCliScript = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
     const canSandbox = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_layout" || AGENT_ROLE === "general";
-    const canApplyTool = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "general";
+    const isSilkOnly = AGENT_ROLE === "pcb_silkscreen";
+    const canApplyTool = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_silkscreen" || AGENT_ROLE === "general";
     const toolRunDesc =
       AGENT_ROLE === "pcb_layout"
         ? "PCB 脚本工具库 L3 局部纯沙盒执行器（仅限 block 局部成块与 analyze 只读诊断，严禁生成整板补丁或写实板）：1) mode='tool'（传 tool_id）：运行 PCB 脚本工具库成块器（如 block.circular_array / block.ic_star_micro）或只读诊断（analyze.micro_judge，支持传 block_id）；2) mode='sandbox'（传 script）：在隔离纯 VM 沙盒用只读 pcb/geometry/blockBuilder 产出本绑定模块的 ModuleBlock（自动返回局部色块 PNG）或只读诊断。"
         : AGENT_ROLE === "pcb_review"
           ? "PCB 脚本工具库 L3 纯只读终审诊断与查板执行器（严禁微操改板！仅支持 mode='tool'）：仅限运行只读诊断工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck）与白名单只读查板/切屏工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.layers_stackup_read / cli.design_rules_summary / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read）。严禁调用布线/铺铜/丝印/写板 CLI，发现问题一律结构化打回 pcb_floorplan！"
-          : "PCB 脚本工具库 L3、全板布线/铺铜/丝印/精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板施工工具（route.rust_3d / route.bus_plan / route.tune_* / route.gloss_tracks / route.ripup_nets / via.nudge_off_pad / via.resize / pour.gnd_plane / silk.auto_designators，传 apply=true 原子写入实板或省略暂存为 staged_id）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口（覆盖切屏/建板、叠层/规则与图元快速微调）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
+          : isSilkOnly
+            ? "PCB 丝印与板面美工专属执行器（仅支持 mode='tool'，服务端强制铜皮不可变硬锁）：支持 silk.preview（只读双面丝印专图与空白区扫描）、silk.auto_designators（工业级分面摆位号）、silk.auto_annotations（排针引脚/交互/极性/铭牌标注）、silk.draw_svg（SVG 矢量/彩印绘图）、silk.annotate（声明式单件/文字/框线/填充/贴图精修，传 apply=true 原子写入实板或省略预演看图）以及白名单只读查板工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.components_summary_read / cli.components_geometry_read）。"
+            : "PCB 脚本工具库 L3、全板布线/铺铜/电气精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板电气施工工具（route.rust_3d / route.bus_plan / route.tune_* / route.gloss_tracks / route.ripup_nets / via.stitch_gnd / via.add / via.nudge_off_pad / via.resize / pour.gnd_plane，传 apply=true 原子写入实板或省略暂存为 staged_id）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口（覆盖切屏/建板、叠层/规则与图元快速微调）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
     pi.registerTool({
       name: "eda_pcb_tool_run",
       label: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
       description: toolRunDesc,
-      parameters: buildEdaPcbToolRunParams(canApplyTool, canCliDoc, canCliScript, canSandbox),
+      parameters: buildEdaPcbToolRunParams(canApplyTool, canCliDoc, canCliScript, canSandbox, isSilkOnly),
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbToolRun(rt, params, signal, ctx, canApplyTool),
     });
@@ -1291,7 +1318,13 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
   // schedule parent wakeup right before `agent_settled` fires. Skips cleanly if user explicitly aborted.
   pi.on("agent_end", async (event, ctx) => {
     if (!rt.env.currentSessionId || rt.pcbTurn.parentNotified) return;
-    if (rt.env.agentRole !== "pcb_layout" && rt.env.agentRole !== "pcb_review") return;
+    if (
+      rt.env.agentRole !== "pcb_layout" &&
+      rt.env.agentRole !== "pcb_review" &&
+      rt.env.agentRole !== "pcb_silkscreen"
+    ) {
+      return;
+    }
     const msgs = Array.isArray((event as { messages?: unknown[] })?.messages)
       ? ((event as { messages: Array<{ stopReason?: string }> }).messages)
       : [];
@@ -1309,15 +1342,25 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           ? `局部成块子会话 (${modId}) 本轮执行异常中断，未提交收敛拼块，请查看详情`
           : `局部成块子会话 (${modId}) 本轮已结束但尚未提交新拼块，请查看回复摘要`,
       });
+    } else if (rt.env.agentRole === "pcb_silkscreen") {
+      const isErr = lastMsg?.stopReason === "error";
+      await rt.notifyPcbParent(ctx.cwd, {
+        task_id: "pcb-silkscreen",
+        gate_action: isErr ? "silkscreen_feedback" : "silkscreen_landed",
+        verdict: isErr ? "error" : "pass",
+        summary: isErr
+          ? "pcb_silkscreen 丝印与板面美工子会话执行异常中断，请查看详情"
+          : "pcb_silkscreen 丝印整理/标注/SVG美工已完成（铜皮零改动），可触发 pcb_review 最终导出",
+      });
     } else {
       const stagedId = rt.pcbTurn.lastStagedId || "pcb-review";
       await rt.notifyPcbParent(ctx.cwd, {
         task_id: stagedId,
         gate_action: "review_feedback",
-        verdict: rt.pcbTurn.pendingPassReview ? "needs_review" : "info",
+        verdict: "incomplete_no_submit",
         summary: rt.pcbTurn.pendingPassReview
-          ? `沙箱暂存单 ${stagedId} 本轮已完成审单核验（尚未执行实板落盘），请查看最新回复摘录决定下一步`
-          : `pcb_review 终审子会话本轮已结束，请查看最新回复摘要`,
+          ? `沙箱暂存单 ${stagedId} 本轮已完成审单但尚未调用 eda_pcb_review_submit 正式交卷，请查看最新回复摘录决定下一步`
+          : `pcb_review 本轮已结束但未调用 eda_pcb_review_submit 正式交卷（服务端未签收），请查看摘要或催其补交`,
       });
     }
   });

@@ -153,12 +153,24 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
 
     // 2. Rasterize static obstacles (and paint decaying preference halo around via/hole arrays so
     //    traces naturally self-center straight down the low-impedance trough between rows/columns!)
+    let via_pad_radius_nm = (min_via_diameter_nm + 1) / 2;
+    let pth_drill_via_margin_nm = base_clearance_nm.max(350_000);
     for obs in &req.obstacles {
         let nid = intern(&obs.net);
         let flags = if nid == 0 { FLAG_SOLID } else { FLAG_TRACE };
         // Layer 0 (multi), 11 (board outline/cutout void), and 12 (through-hole/all-layer) block every copper layer.
         if obs.layer == 0 || obs.layer == 11 || obs.layer == 12 {
             grid.rasterize_base_rect_all_layers(obs.bounds, trace_inflate_nm, flags, nid);
+            // Mechanical drill-to-drill guard: forbid placing new vias too close to cutouts, NPTH
+            // holes/slots, mounting holes, or existing vias — even when on the same net!
+            if obs.layer == 11 || obs.layer == 12 {
+                let hole_margin = if nid == 0 || obs.layer == 11 {
+                    pth_drill_via_margin_nm
+                } else {
+                    base_clearance_nm.max(250_000)
+                };
+                grid.mark_via_forbidden_rect(obs.bounds, via_pad_radius_nm + hole_margin);
+            }
             // Paint pin/via-array centerline trough only on compact obstacles (vias/holes <= 3mm) so
             // large keepout walls don't push parallel traces off the edge.
             let ow = obs.bounds.max_x_nm - obs.bounds.min_x_nm;
@@ -192,12 +204,14 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
     }
 
     // Keep all foreign exclusions intact, including those inside a pad,
-    // and strictly forbid through-hole vias on/overlapping any physical pad (Via-in-Pad ban).
-    let via_pad_radius_nm = (min_via_diameter_nm + 1) / 2;
+    // and strictly forbid through-hole vias on/overlapping any physical pad (Via-in-Pad ban)
+    // plus enforce extra mechanical drill-to-drill margin around all PTH / slotted pads (layer == 12)
+    // even when same-net (e.g. GND via near Type-C plated shell slot J1.14).
     for pad in &req.pads {
         let nid = intern(&pad.net);
         let flags = if nid == 0 { FLAG_PAD | FLAG_SOLID } else { FLAG_PAD };
-        grid.mark_via_forbidden_rect(pad.bounds, via_pad_radius_nm);
+        let extra_margin = if pad.layer == 12 { pth_drill_via_margin_nm } else { 0 };
+        grid.mark_via_forbidden_rect(pad.bounds, via_pad_radius_nm + extra_margin);
         for z in 0..grid.layer_count() {
             if pad.layer == 12 || grid.layers[z] == pad.layer {
                 grid.rasterize_base_rect(z, pad.bounds, trace_inflate_nm, flags, nid);
@@ -207,8 +221,10 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
     }
     for (ci, conn) in req.connections.iter().enumerate() {
         let c_via_pad_r = (conn_via_diameters_nm[ci] + 1) / 2;
-        grid.mark_via_forbidden_rect(conn.from_bounds, c_via_pad_r);
-        grid.mark_via_forbidden_rect(conn.to_bounds, c_via_pad_r);
+        let from_extra = if conn.from_layer == 12 { pth_drill_via_margin_nm } else { 0 };
+        let to_extra = if conn.to_layer == 12 { pth_drill_via_margin_nm } else { 0 };
+        grid.mark_via_forbidden_rect(conn.from_bounds, c_via_pad_r + from_extra);
+        grid.mark_via_forbidden_rect(conn.to_bounds, c_via_pad_r + to_extra);
     }
     for hint in &req.hints {
         if let RouteHint3D::Body { layer, bounds } = hint {

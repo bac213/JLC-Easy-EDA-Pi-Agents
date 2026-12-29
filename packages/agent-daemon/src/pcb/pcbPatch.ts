@@ -71,6 +71,84 @@ export interface PcbDesignatorMoveOp {
   xMm: number;
   yMm: number;
   rotationDeg?: number;
+  fontSizeMm?: number;
+  lineWidthMm?: number;
+  /** EasyEDA align mode (5 = CENTER recommended to avoid anchor offset drift). */
+  alignMode?: number;
+  mirror?: boolean;
+  visible?: boolean;
+  /** Allowed silkscreen/assembly layer: 3=TopSilk, 4=BottomSilk, 9=TopAssembly, 10=BottomAssembly. */
+  layer?: 3 | 4 | 9 | 10;
+}
+
+export type PcbSilkLayerId = 3 | 4 | 9 | 10 | 13;
+
+export interface PcbSilkTextAddOp {
+  layer: PcbSilkLayerId;
+  xMm: number;
+  yMm: number;
+  text: string;
+  fontSizeMm?: number;
+  lineWidthMm?: number;
+  rotationDeg?: number;
+  /** EasyEDA align mode (default 5 = CENTER). */
+  alignMode?: number;
+  mirror?: boolean;
+  reverse?: boolean;
+  expansionMm?: number;
+  fontFamily?: string;
+  lock?: boolean;
+  /** Optional managed metadata tag (e.g. 'pin_label' | 'nameplate' | 'polarity' | 'svg_text'). */
+  tag?: string;
+}
+
+export interface PcbSilkTextModifyOp {
+  id: string;
+  layer?: PcbSilkLayerId;
+  xMm?: number;
+  yMm?: number;
+  text?: string;
+  fontSizeMm?: number;
+  lineWidthMm?: number;
+  rotationDeg?: number;
+  alignMode?: number;
+  mirror?: boolean;
+  reverse?: boolean;
+  expansionMm?: number;
+  fontFamily?: string;
+}
+
+export interface PcbSilkPolylineAddOp {
+  layer: PcbSilkLayerId;
+  pointsMm: Array<[number, number]>;
+  closed?: boolean;
+  lineWidthMm?: number;
+  lock?: boolean;
+  tag?: string;
+}
+
+export interface PcbSilkFillAddOp {
+  layer: PcbSilkLayerId;
+  /** One or more closed polygon rings in mm (supports nonzero holes via ComplexPolygon). */
+  polygonsMm: Array<Array<[number, number]>>;
+  lineWidthMm?: number;
+  lock?: boolean;
+  tag?: string;
+}
+
+export interface PcbSilkObjectAddOp {
+  layer: 3 | 4 | 13;
+  topLeftXMm: number;
+  topLeftYMm: number;
+  widthMm: number;
+  heightMm: number;
+  rotationDeg?: number;
+  mirror?: boolean;
+  /** Data URI image payload (e.g. `data:image/png;base64,...`). */
+  dataUri: string;
+  fileName?: string;
+  lock?: boolean;
+  tag?: string;
 }
 
 export interface PcbPatch {
@@ -88,6 +166,15 @@ export interface PcbPatch {
   deleteFillIds?: string[];
   rebuildCopper?: boolean;
   moveDesignators?: PcbDesignatorMoveOp[];
+  addSilkTexts?: PcbSilkTextAddOp[];
+  modifySilkTexts?: PcbSilkTextModifyOp[];
+  deleteSilkTextIds?: string[];
+  addSilkPolylines?: PcbSilkPolylineAddOp[];
+  deleteSilkPolylineIds?: string[];
+  addSilkFills?: PcbSilkFillAddOp[];
+  deleteSilkFillIds?: string[];
+  addSilkObjects?: PcbSilkObjectAddOp[];
+  deleteSilkObjectIds?: string[];
 }
 
 export interface PcbPatchValidationOptions {
@@ -103,6 +190,8 @@ export interface PcbPatchValidationOptions {
   skipCollisionCheck?: boolean;
   /** Allow placing vias directly inside SMD/PTH pads (default false: strict Via-in-Pad DFM ban). */
   allowViaInPad?: boolean;
+  /** Hard-forbid ANY copper/component/outline/pour/via mutation (enforced for `pcb_silkscreen`). */
+  silkscreenOnly?: boolean;
   /** Maximum operations allowed in one patch (default 4000). */
   maxOps?: number;
 }
@@ -123,6 +212,15 @@ export interface PcbPatchValidationResult {
     addFills: number;
     deleteFills: number;
     moveDesignators: number;
+    addSilkTexts?: number;
+    modifySilkTexts?: number;
+    deleteSilkTexts?: number;
+    addSilkPolylines?: number;
+    deleteSilkPolylines?: number;
+    addSilkFills?: number;
+    deleteSilkFills?: number;
+    addSilkObjects?: number;
+    deleteSilkObjects?: number;
     rebuildCopper: boolean;
     totalOps: number;
   };
@@ -707,6 +805,15 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
   const addFills = Array.isArray(patch.addFills) ? patch.addFills.length : 0;
   const deleteFills = Array.isArray(patch.deleteFillIds) ? patch.deleteFillIds.length : 0;
   const moveDesignators = Array.isArray(patch.moveDesignators) ? patch.moveDesignators.length : 0;
+  const addSilkTexts = Array.isArray(patch.addSilkTexts) ? patch.addSilkTexts.length : 0;
+  const modifySilkTexts = Array.isArray(patch.modifySilkTexts) ? patch.modifySilkTexts.length : 0;
+  const deleteSilkTexts = Array.isArray(patch.deleteSilkTextIds) ? patch.deleteSilkTextIds.length : 0;
+  const addSilkPolylines = Array.isArray(patch.addSilkPolylines) ? patch.addSilkPolylines.length : 0;
+  const deleteSilkPolylines = Array.isArray(patch.deleteSilkPolylineIds) ? patch.deleteSilkPolylineIds.length : 0;
+  const addSilkFills = Array.isArray(patch.addSilkFills) ? patch.addSilkFills.length : 0;
+  const deleteSilkFills = Array.isArray(patch.deleteSilkFillIds) ? patch.deleteSilkFillIds.length : 0;
+  const addSilkObjects = Array.isArray(patch.addSilkObjects) ? patch.addSilkObjects.length : 0;
+  const deleteSilkObjects = Array.isArray(patch.deleteSilkObjectIds) ? patch.deleteSilkObjectIds.length : 0;
   const rebuildCopper = patch.rebuildCopper === true;
   const totalOps =
     moveParts +
@@ -720,6 +827,15 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     addFills +
     deleteFills +
     moveDesignators +
+    addSilkTexts +
+    modifySilkTexts +
+    deleteSilkTexts +
+    addSilkPolylines +
+    deleteSilkPolylines +
+    addSilkFills +
+    deleteSilkFills +
+    addSilkObjects +
+    deleteSilkObjects +
     (rebuildCopper ? 1 : 0);
   return {
     moveParts,
@@ -733,6 +849,15 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     addFills,
     deleteFills,
     moveDesignators,
+    ...(addSilkTexts > 0 ? { addSilkTexts } : {}),
+    ...(modifySilkTexts > 0 ? { modifySilkTexts } : {}),
+    ...(deleteSilkTexts > 0 ? { deleteSilkTexts } : {}),
+    ...(addSilkPolylines > 0 ? { addSilkPolylines } : {}),
+    ...(deleteSilkPolylines > 0 ? { deleteSilkPolylines } : {}),
+    ...(addSilkFills > 0 ? { addSilkFills } : {}),
+    ...(deleteSilkFills > 0 ? { deleteSilkFills } : {}),
+    ...(addSilkObjects > 0 ? { addSilkObjects } : {}),
+    ...(deleteSilkObjects > 0 ? { deleteSilkObjects } : {}),
     rebuildCopper,
     totalOps,
   };
@@ -792,6 +917,27 @@ export function validatePcbPatchOffline(
   }
   if (summary.totalOps > maxOps) {
     errors.push(`PcbPatch 操作总数 ${summary.totalOps} 超出上限 ${maxOps}`);
+  }
+
+  // Hard copper-immutability gate for `pcb_silkscreen` (silkscreen/assembly layers only)
+  if (opts.silkscreenOnly === true) {
+    const forbiddenCopperOps: string[] = [];
+    if (summary.moveParts > 0) forbiddenCopperOps.push(`moveParts(${summary.moveParts})`);
+    if (summary.addTrackSegments > 0) forbiddenCopperOps.push(`addTracks(${summary.addTrackSegments})`);
+    if (summary.deleteTracks > 0) forbiddenCopperOps.push(`deleteTrackIds(${summary.deleteTracks})`);
+    if (summary.addVias > 0) forbiddenCopperOps.push(`addVias(${summary.addVias})`);
+    if ((summary.modifyVias ?? 0) > 0) forbiddenCopperOps.push(`modifyVias(${summary.modifyVias})`);
+    if (summary.deleteVias > 0) forbiddenCopperOps.push(`deleteViaIds(${summary.deleteVias})`);
+    if (summary.addPours > 0) forbiddenCopperOps.push(`addPours(${summary.addPours})`);
+    if (summary.deletePours > 0) forbiddenCopperOps.push(`deletePourIds(${summary.deletePours})`);
+    if (summary.addFills > 0) forbiddenCopperOps.push(`addFills(${summary.addFills})`);
+    if (summary.deleteFills > 0) forbiddenCopperOps.push(`deleteFillIds(${summary.deleteFills})`);
+    if (summary.rebuildCopper) forbiddenCopperOps.push('rebuildCopper');
+    if (forbiddenCopperOps.length > 0) {
+      errors.push(
+        `铜皮不可变硬锁拦截 (silkscreenOnly)：禁止执行电气/器件/铜皮操作 [${forbiddenCopperOps.join(', ')}]`,
+      );
+    }
   }
 
   const lockedSet = new Set<string>();
@@ -1158,6 +1304,14 @@ export function validatePcbPatchOffline(
   }
 
   // Validate designator moves: hard-reject moving designator of any locked part!
+  const VALID_SILK_LAYERS = new Set<number>([3, 4, 9, 10, 13]);
+  const VALID_DESIGNATOR_LAYERS = new Set<number>([3, 4, 9, 10]);
+  const VALID_SILK_OBJECT_LAYERS = new Set<number>([3, 4, 13]);
+  const silkById = new Map<string, Scene['silk'][number]>();
+  for (const s of scene.silk ?? []) {
+    if (s.id) silkById.set(s.id, s);
+  }
+
   for (const dm of patch.moveDesignators ?? []) {
     if (!dm || typeof dm !== 'object' || typeof dm.ref !== 'string' || !dm.ref.trim() || !Number.isFinite(dm.xMm) || !Number.isFinite(dm.yMm)) {
       errors.push(`moveDesignators 参数非法：${dm?.ref ?? '?'}`);
@@ -1167,12 +1321,172 @@ export function validatePcbPatchOffline(
       errors.push(`moveDesignators 旋转角非法：${dm.ref}`);
       continue;
     }
+    if (dm.layer !== undefined && !VALID_DESIGNATOR_LAYERS.has(dm.layer)) {
+      errors.push(`moveDesignators 非法目标层 (${dm.layer})：${dm.ref}，仅允许丝印/装配层 [3,4,9,10]`);
+      continue;
+    }
+    if (dm.fontSizeMm !== undefined && (!Number.isFinite(dm.fontSizeMm) || dm.fontSizeMm < 0.4 || dm.fontSizeMm > 25)) {
+      errors.push(`moveDesignators 字号越界 (${dm.fontSizeMm}mm)：${dm.ref}`);
+      continue;
+    }
+    if (dm.lineWidthMm !== undefined && (!Number.isFinite(dm.lineWidthMm) || dm.lineWidthMm < 0.1 || dm.lineWidthMm > 5)) {
+      errors.push(`moveDesignators 笔画线宽越界 (${dm.lineWidthMm}mm)：${dm.ref}`);
+      continue;
+    }
+    if (dm.alignMode !== undefined && (!Number.isInteger(dm.alignMode) || dm.alignMode < 1 || dm.alignMode > 9)) {
+      errors.push(`moveDesignators 对齐模式非法 (${dm.alignMode})：${dm.ref}`);
+      continue;
+    }
     const key = normalizeRefKey(dm.ref);
     const part = partByRef.get(key);
     if (part && (part.fixed || lockedSet.has(key))) {
       errors.push(`硬安全阀拦截：禁止移动已锁定器件 ${part.ref} 的位号丝印`);
     } else if (!part) {
       warnings.push(`moveDesignators 目标位号 ${dm.ref} 未在当前快照器件表中找到`);
+    }
+  }
+
+  // Validate free silkscreen texts (add/modify/delete)
+  for (let idx = 0; idx < (patch.addSilkTexts ?? []).length; idx++) {
+    const t = patch.addSilkTexts![idx];
+    if (!t || typeof t !== 'object') {
+      errors.push(`addSilkTexts[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (!VALID_SILK_LAYERS.has(t.layer)) {
+      errors.push(`addSilkTexts[${idx}] 非法丝印层 ${t.layer}（仅允许 3/4/9/10/13）`);
+    }
+    if (!Number.isFinite(t.xMm) || !Number.isFinite(t.yMm)) {
+      errors.push(`addSilkTexts[${idx}] 坐标非有限数`);
+    }
+    if (typeof t.text !== 'string' || !t.text.trim()) {
+      errors.push(`addSilkTexts[${idx}] 文本内容不能为空`);
+    }
+    if (t.fontSizeMm !== undefined && (!Number.isFinite(t.fontSizeMm) || t.fontSizeMm < 0.4 || t.fontSizeMm > 50)) {
+      errors.push(`addSilkTexts[${idx}] 字号越界 (${t.fontSizeMm}mm)`);
+    } else if (t.fontSizeMm !== undefined && t.fontSizeMm < 0.8) {
+      warnings.push(`addSilkTexts[${idx}] "${t.text}" 字高 ${t.fontSizeMm.toFixed(2)}mm 小于嘉立创推荐最小值 0.80mm`);
+    }
+    if (t.lineWidthMm !== undefined && (!Number.isFinite(t.lineWidthMm) || t.lineWidthMm < 0.1 || t.lineWidthMm > 10)) {
+      errors.push(`addSilkTexts[${idx}] 线宽越界 (${t.lineWidthMm}mm)`);
+    } else if (t.lineWidthMm !== undefined && t.lineWidthMm < 0.15) {
+      warnings.push(`addSilkTexts[${idx}] "${t.text}" 线宽 ${t.lineWidthMm.toFixed(2)}mm 小于嘉立创推荐最小值 0.15mm`);
+    }
+    if (t.rotationDeg !== undefined && !Number.isFinite(t.rotationDeg)) {
+      errors.push(`addSilkTexts[${idx}] 旋转角非有限数`);
+    }
+    if (t.alignMode !== undefined && (!Number.isInteger(t.alignMode) || t.alignMode < 1 || t.alignMode > 9)) {
+      errors.push(`addSilkTexts[${idx}] alignMode 非法 (${t.alignMode})`);
+    }
+  }
+
+  for (let idx = 0; idx < (patch.modifySilkTexts ?? []).length; idx++) {
+    const m = patch.modifySilkTexts![idx];
+    if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id.trim()) {
+      errors.push(`modifySilkTexts[${idx}] 缺少有效图元 id`);
+      continue;
+    }
+    if (m.layer !== undefined && !VALID_SILK_LAYERS.has(m.layer)) {
+      errors.push(`modifySilkTexts[${idx}] 非法丝印层 ${m.layer}`);
+    }
+    if (m.xMm !== undefined && !Number.isFinite(m.xMm)) errors.push(`modifySilkTexts[${idx}] xMm 非法`);
+    if (m.yMm !== undefined && !Number.isFinite(m.yMm)) errors.push(`modifySilkTexts[${idx}] yMm 非法`);
+    if (m.fontSizeMm !== undefined && (!Number.isFinite(m.fontSizeMm) || m.fontSizeMm < 0.4 || m.fontSizeMm > 50)) {
+      errors.push(`modifySilkTexts[${idx}] 字号越界 (${m.fontSizeMm}mm)`);
+    }
+    if (m.lineWidthMm !== undefined && (!Number.isFinite(m.lineWidthMm) || m.lineWidthMm < 0.1 || m.lineWidthMm > 10)) {
+      errors.push(`modifySilkTexts[${idx}] 线宽越界 (${m.lineWidthMm}mm)`);
+    }
+    const existing = silkById.get(m.id);
+    if (existing?.locked) {
+      errors.push(`硬安全阀拦截：禁止修改已锁定丝印文本 ${m.id}`);
+    }
+  }
+
+  for (const id of [
+    ...(patch.deleteSilkTextIds ?? []),
+    ...(patch.deleteSilkPolylineIds ?? []),
+    ...(patch.deleteSilkFillIds ?? []),
+    ...(patch.deleteSilkObjectIds ?? []),
+  ]) {
+    if (typeof id !== 'string' || !id.trim()) {
+      errors.push('丝印删除列表包含空图元 ID');
+      continue;
+    }
+    const existing = silkById.get(id);
+    if (existing?.locked) {
+      errors.push(`硬安全阀拦截：禁止删除已锁定丝印图元 ${id}`);
+    }
+  }
+
+  // Validate silkscreen vector polylines
+  for (let idx = 0; idx < (patch.addSilkPolylines ?? []).length; idx++) {
+    const pl = patch.addSilkPolylines![idx];
+    if (!pl || typeof pl !== 'object') {
+      errors.push(`addSilkPolylines[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (!VALID_SILK_LAYERS.has(pl.layer)) {
+      errors.push(`addSilkPolylines[${idx}] 非法丝印层 ${pl.layer}（仅允许 3/4/9/10/13）`);
+    }
+    if (!Array.isArray(pl.pointsMm) || pl.pointsMm.length < 2) {
+      errors.push(`addSilkPolylines[${idx}] 至少需要 2 个顶点`);
+    } else if (pl.pointsMm.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]))) {
+      errors.push(`addSilkPolylines[${idx}] 包含非法坐标`);
+    }
+    if (pl.lineWidthMm !== undefined && (!Number.isFinite(pl.lineWidthMm) || pl.lineWidthMm < 0.1 || pl.lineWidthMm > 10)) {
+      errors.push(`addSilkPolylines[${idx}] 线宽越界 (${pl.lineWidthMm}mm)`);
+    }
+  }
+
+  // Validate silkscreen vector solid fills
+  for (let idx = 0; idx < (patch.addSilkFills ?? []).length; idx++) {
+    const sf = patch.addSilkFills![idx];
+    if (!sf || typeof sf !== 'object') {
+      errors.push(`addSilkFills[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (!VALID_SILK_LAYERS.has(sf.layer)) {
+      errors.push(`addSilkFills[${idx}] 非法丝印层 ${sf.layer}（仅允许 3/4/9/10/13）`);
+    }
+    if (!Array.isArray(sf.polygonsMm) || sf.polygonsMm.length === 0) {
+      errors.push(`addSilkFills[${idx}] 至少需要 1 个闭合多边形环`);
+    } else {
+      for (const ring of sf.polygonsMm) {
+        if (
+          !Array.isArray(ring) ||
+          ring.length < 3 ||
+          ring.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]))
+        ) {
+          errors.push(`addSilkFills[${idx}] 包含非法多边形环（需至少 3 个有限坐标点）`);
+          break;
+        }
+      }
+    }
+  }
+
+  // Validate silkscreen embedded image objects (e.g. color silkscreen PNG)
+  for (let idx = 0; idx < (patch.addSilkObjects ?? []).length; idx++) {
+    const obj = patch.addSilkObjects![idx];
+    if (!obj || typeof obj !== 'object') {
+      errors.push(`addSilkObjects[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (!VALID_SILK_OBJECT_LAYERS.has(obj.layer)) {
+      errors.push(`addSilkObjects[${idx}] 非法图层 ${obj.layer}（仅允许 3/4/13）`);
+    }
+    if (
+      !Number.isFinite(obj.topLeftXMm) ||
+      !Number.isFinite(obj.topLeftYMm) ||
+      !Number.isFinite(obj.widthMm) ||
+      !Number.isFinite(obj.heightMm) ||
+      obj.widthMm <= 0 ||
+      obj.heightMm <= 0
+    ) {
+      errors.push(`addSilkObjects[${idx}] 坐标或尺寸非法`);
+    }
+    if (typeof obj.dataUri !== 'string' || !/^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(obj.dataUri)) {
+      errors.push(`addSilkObjects[${idx}] dataUri 必须为合法 data:image/*;base64,... 字符串`);
     }
   }
 

@@ -26,10 +26,11 @@ const SCH_ROLE_OPTIONS: RoleOption[] = [
 ];
 
 const PCB_ROLE_OPTIONS: RoleOption[] = [
-  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 编排", en: "PCB Orchestrator", hintZh: "PCB 总编排主脑 · 板框与宏观拼板 · 实板布线/铺铜/丝印/微调施工 · 调度终审", hintEn: "PCB orchestrator · outline & macro pack · live routing/pour/silk/micro-ops · dispatch review" },
+  { id: "pcb_floorplan", modelRole: "pcb_floorplan", zh: "PCB 编排", en: "PCB Orchestrator", hintZh: "PCB 总编排主脑 · 板框与宏观拼板 · 实板电气布线/铺铜/微调 · 调度终审与 P5 丝印", hintEn: "PCB orchestrator · outline & macro pack · electrical routing/pour/micro-ops · dispatch review & P5 silkscreen" },
   { id: "audit", modelRole: "audit", zh: "SCH 终审与 PCB 交接 (S4)", en: "SCH Signoff & PCB Handoff (S4)", hintZh: "Stage 1 · 审图 + 100% 器件归属 + pcb-brief.yaml 二合一", hintEn: "Stage 1 · Unified S4 audit & pcb-brief.yaml handoff" },
   { id: "pcb_layout", modelRole: "pcb_layout", zh: "PCB 局部布局", en: "PCB Layout", hintZh: "Block-First 纯局部沙箱成块（ModuleBlock）· 零写实板", hintEn: "Block-First pure local sandbox ModuleBlock · zero live board writes" },
   { id: "pcb_review", modelRole: "pcb_review", zh: "PCB 终审签收", en: "PCB Signoff Review", hintZh: "纯终审与唯一落盘闸门 · 官方 DRC / DFM / 后仿真与导出 · 严禁微操", hintEn: "Pure signoff & sole landing gate · official DRC / DFM / post-sim & export · zero micro-ops" },
+  { id: "pcb_silkscreen", modelRole: "pcb_silkscreen", zh: "PCB 丝印与板面美工 (P5)", en: "PCB Silkscreen & Artwork (P5)", hintZh: "P5 按需板面美工 · 铜皮绝对只读 · 位号避焊盘 / 极性标注 / SVG 图案与丝印 DFM", hintEn: "On-demand P5 silkscreen & SVG artwork · copper-immutable · refdes/markings & silk DFM" },
   { id: "general", modelRole: "general", zh: "PCB 通用", en: "PCB General", hintZh: "自由问答与板级调试", hintEn: "Freeform board Q&A" },
 ];
 

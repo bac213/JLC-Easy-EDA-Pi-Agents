@@ -1062,7 +1062,12 @@ export class PartsMemoryService {
           .filter(Boolean)
           .join(' | '),
       );
-      const scores = await driver.rerank(trimmed, docs, results.length);
+      const rerankBudgetMs = driver.provider === 'local-onnx' ? 8_000 : 12_000;
+      const scores = await raceWithBudget(
+        (signal) => driver.rerank(trimmed, docs, results.length, { signal }),
+        rerankBudgetMs,
+        'search_parts_rerank',
+      );
       if (!scores || scores.length === 0) return results;
       const ordered: T[] = [];
       for (const s of scores) {
@@ -1647,6 +1652,8 @@ export class PartsMemoryService {
     excludeSeriesId?: string;
     excludeLcscIds?: string[];
     limit?: number;
+    embedBudgetMs?: number;
+    rerankBudgetMs?: number;
   }): Promise<Array<SeriesVectorRef & { score: number; mode?: 'vec_to_vec' | 'text_vec' | 'lite_rerank' }>> {
     const q = input.query.trim();
     const cfg = this.getMemoryConfig();
@@ -1739,10 +1746,25 @@ export class PartsMemoryService {
 
     if (!q) return [];
 
-    // Path 2 (Tier 2 / Tier 3): 自由语义文本向量召回
+    // Path 2 (Tier 2 / Tier 3): 自由语义文本向量召回（带软预算保护，排队/慢加载超时即优雅降级到 Path 3）
     if (embedding.provider !== 'disabled') {
-      const qVecs = await embedding.embed([q], 'query');
-      const queryVec = qVecs?.[0];
+      const embedBudgetMs =
+        typeof input.embedBudgetMs === 'number' && input.embedBudgetMs > 0
+          ? input.embedBudgetMs
+          : embedding.provider === 'local-onnx'
+            ? 10_000
+            : 15_000;
+      let queryVec: number[] | undefined;
+      try {
+        const qVecs = await raceWithBudget(
+          (signal) => embedding.embed([q], 'query', { signal }),
+          embedBudgetMs,
+          'series_vector_query',
+        );
+        queryVec = qVecs?.[0];
+      } catch {
+        queryVec = undefined;
+      }
       if (queryVec && queryVec.length > 0) {
         const { candidateSpaces } = this.resolveCandidateSpacesForQuery(cfg, queryVec.length, embedding.activeDtype);
         // Also allow explicit activeSpaceId whenever dimensions match (e.g. user pinned space manually)
@@ -1786,7 +1808,17 @@ export class PartsMemoryService {
         const docs = filteredKw.map(
           (r) => `${r.display_name} | ${r.catalog_name} (${r.catalog_code}) | ${r.rep_lcsc_id}`,
         );
-        const scores = await reranker.rerank(q, docs, limit);
+        const rerankBudgetMs =
+          typeof input.rerankBudgetMs === 'number' && input.rerankBudgetMs > 0
+            ? input.rerankBudgetMs
+            : reranker.provider === 'local-onnx'
+              ? 8_000
+              : 12_000;
+        const scores = await raceWithBudget(
+          (signal) => reranker.rerank(q, docs, limit, { signal }),
+          rerankBudgetMs,
+          'series_vector_rerank',
+        );
         if (scores && scores.length > 0) {
           const out: Array<SeriesVectorRef & { score: number; mode: 'lite_rerank' }> = [];
           const seenC = new Set<string>();

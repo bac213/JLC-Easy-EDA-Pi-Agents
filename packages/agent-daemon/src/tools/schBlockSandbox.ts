@@ -974,38 +974,52 @@ function detectWireBodyIntrusions(
 ): SchSandboxDefectOverlay[] {
   const overlays: SchSandboxDefectOverlay[] = [];
   for (const w of wires) {
-    for (let i = 0; i + 3 < w.line.length; i += 2) {
-      const a: Point2D = { x: w.line[i], y: w.line[i + 1] };
-      const b: Point2D = { x: w.line[i + 2], y: w.line[i + 3] };
-      if (Math.hypot(b.x - a.x, b.y - a.y) < 1) continue;
-      for (const p of parts) {
-        // Shrink body slightly so tangent pin-edge touches don't false-alarm
-        const inner: BBox = {
-          minX: p.bodyBBox.minX + 2,
-          minY: p.bodyBBox.minY + 2,
-          maxX: p.bodyBBox.maxX - 2,
-          maxY: p.bodyBBox.maxY - 2,
-        };
-        if (inner.maxX <= inner.minX || inner.maxY <= inner.minY) continue;
-        // Skip only if a pin of this component is itself inside `inner` (zero-length interior pin);
-        // an exterior pin whose wire enters `inner` is slicing backward through the component body!
-        const startsAtInteriorPin = p.pins.some(
-          (pin) =>
-            pin.x >= inner.minX &&
-            pin.x <= inner.maxX &&
-            pin.y >= inner.minY &&
-            pin.y <= inner.maxY &&
-            ((Math.abs(pin.x - a.x) <= 1 && Math.abs(pin.y - a.y) <= 1) ||
-              (Math.abs(pin.x - b.x) <= 1 && Math.abs(pin.y - b.y) <= 1)),
-        );
+    if (w.line.length < 4) continue;
+    const wStart: Point2D = { x: w.line[0], y: w.line[1] };
+    const wEnd: Point2D = { x: w.line[w.line.length - 2], y: w.line[w.line.length - 1] };
+    for (const p of parts) {
+      const wireConnectsToPart = p.pins.some(
+        (pin) =>
+          (Math.abs(pin.x - wStart.x) <= 1 && Math.abs(pin.y - wStart.y) <= 1) ||
+          (Math.abs(pin.x - wEnd.x) <= 1 && Math.abs(pin.y - wEnd.y) <= 1),
+      );
+      // For UNRELATED wires (neither endpoint touches `p`), check bodyBBox expanded by +1 so wires
+      // grazing an unrelated symbol's red outline (like U1.5 STDBY brushing SW1) are caught immediately.
+      // For `p`'s own connected wires, shrink slightly (-2) so legal pin-exit stubs/elbows never false-alarm.
+      const guardBox: BBox = wireConnectsToPart
+        ? {
+            minX: p.bodyBBox.minX + 2,
+            minY: p.bodyBBox.minY + 2,
+            maxX: p.bodyBBox.maxX - 2,
+            maxY: p.bodyBBox.maxY - 2,
+          }
+        : expandBBox(p.bodyBBox, 1);
+      if (guardBox.maxX <= guardBox.minX || guardBox.maxY <= guardBox.minY) continue;
+
+      for (let i = 0; i + 3 < w.line.length; i += 2) {
+        const a: Point2D = { x: w.line[i], y: w.line[i + 1] };
+        const b: Point2D = { x: w.line[i + 2], y: w.line[i + 3] };
+        if (Math.hypot(b.x - a.x, b.y - a.y) < 1) continue;
+        const startsAtInteriorPin =
+          wireConnectsToPart &&
+          p.pins.some(
+            (pin) =>
+              pin.x >= guardBox.minX &&
+              pin.x <= guardBox.maxX &&
+              pin.y >= guardBox.minY &&
+              pin.y <= guardBox.maxY &&
+              ((Math.abs(pin.x - a.x) <= 1 && Math.abs(pin.y - a.y) <= 1) ||
+                (Math.abs(pin.x - b.x) <= 1 && Math.abs(pin.y - b.y) <= 1)),
+          );
         if (startsAtInteriorPin) continue;
-        if (segmentIntersectsRect(a, b, inner)) {
+        if (segmentIntersectsRect(a, b, guardBox)) {
           overlays.push({
             kind: 'body_cross',
             label: `WIRE>${p.ref}`,
             detail: `导线 ${w.net || '(unnamed)'} 穿过器件 ${p.ref} 本体`,
             box: p.bodyBBox,
           });
+          break;
         }
       }
     }
@@ -1030,8 +1044,8 @@ function deriveDefaultBlockMeta(
 
   let title = `功能模块 #${blockId}`;
   if (hasUsb) title = '电源输入与滤波保护';
-  else if (hasXtal) title = '晶振与时基产生';
-  else if (hasSw) title = '复位与按键消抖';
+  else if (hasXtal && mainIcs.length === 0) title = '晶振与时基产生';
+  else if (hasSw && mainIcs.length === 0) title = '复位与按键消抖';
   else if (hasLedOnly) title = '电源状态指示';
   else if (mainIcs.length > 0) title = `${mainIcs[0].ref} ${mainIcs[0].displayName || '功能单元'}`.trim();
 
@@ -1049,16 +1063,23 @@ function deriveDefaultBlockMeta(
   return { title, description: segments.join(' | ') };
 }
 
-function computeBlockFrameBBox(contentBBox: BBox): BBox {
+function computeBlockFrameBBox(contentBBox: BBox, titleText?: string): BBox {
   const snap10 = (v: number) => Math.round(v / 10) * 10;
-  const padX = 25;
-  const padY = 22;
-  return {
-    minX: snap10(contentBBox.minX - padX),
-    minY: snap10(contentBBox.minY - padY),
-    maxX: snap10(contentBBox.maxX + padX),
-    maxY: snap10(contentBBox.maxY + padY),
-  };
+  const padX = 30;
+  const padY = 25;
+  const minX = snap10(contentBBox.minX - padX);
+  const minY = snap10(contentBBox.minY - padY);
+  let maxX = snap10(contentBBox.maxX + padX);
+  const maxY = snap10(contentBBox.maxY + padY);
+  if (titleText && titleText.trim()) {
+    // Ensure narrow single-connector frames (e.g. J2) stay wide enough to comfortably host their title without clipping
+    const approxTitleW = Array.from(titleText.trim()).reduce(
+      (sum, ch) => sum + (ch.charCodeAt(0) > 0x7f ? 15 : 8.5),
+      0,
+    );
+    maxX = Math.max(maxX, snap10(minX + Math.max(180, approxTitleW + 40)));
+  }
+  return { minX, minY, maxX, maxY };
 }
 
 function sanitizeCanvasAscii(text: string): string {
@@ -2694,12 +2715,39 @@ export async function sandboxSchBlock(
     }
   }
 
-  const unionBBox = computeSandboxUnionBBox(parts, virt.wires, virt.flags, virt.ports);
-  const frameBBox = computeBlockFrameBBox(unionBBox);
+  // Quality Check 4: Intra-block flag/port collision with ANY component body (catches inverted/back-pointing
+  // power flags colliding with their own resistor like R8.1 VBAT_1S, and GND flags crashing into IC top borders like C3->U1!)
+  for (const fl of virt.flags) {
+    const fbox = estimateFlagBBox(fl.kind, fl.x, fl.y, fl.rotation, fl.net);
+    // Shrink flag box by 3 units inward so a clean stub-tip contact at a pin edge never false-alarms
+    const shrunkFlag: BBox = {
+      minX: fbox.minX + 3,
+      minY: fbox.minY + 3,
+      maxX: fbox.maxX - 3,
+      maxY: fbox.maxY - 3,
+    };
+    if (shrunkFlag.maxX <= shrunkFlag.minX || shrunkFlag.maxY <= shrunkFlag.minY) continue;
+    for (const part of allObstacleParts) {
+      if (bboxesOverlap(shrunkFlag, part.bodyBBox, false)) {
+        const desc = `旗标压住器件本体: ${fl.kind} 旗标 ${fl.net} (${fl.x},${fl.y}) 与器件 ${part.ref} 本体碰撞，请拉大间距或翻转器件极性朝向`;
+        issues.push(desc);
+        defects.push({
+          kind: 'overlap',
+          label: `FLAG>${part.ref}`,
+          detail: desc,
+          box: mergeBBoxes([fbox, part.bodyBBox]) ?? fbox,
+        });
+        break;
+      }
+    }
+  }
+
   const autoMeta = deriveDefaultBlockMeta(input.block_id, parts, virt.ports);
   const blockTitle = (input.block_title?.trim() || prevSnap?.block_title || autoMeta.title).trim();
   const blockDescription = (input.block_description?.trim() || prevSnap?.block_description || autoMeta.description).trim();
   const blockColor = (input.block_color?.trim() || prevSnap?.block_color || '#2563EB').trim();
+  const unionBBox = computeSandboxUnionBBox(parts, virt.wires, virt.flags, virt.ports);
+  const frameBBox = computeBlockFrameBBox(unionBBox, blockTitle);
   // Include dashed frame + top title/subtitle headroom when checking sheet boundaries & stacking clearance
   const framedOuterBBox: BBox = {
     minX: frameBBox.minX,
@@ -2722,27 +2770,59 @@ export async function sandboxSchBlock(
   }
 
   const draftJudge = connRes.draft_judge as { readability_index?: number } | undefined;
-  const clean = issues.length === 0;
-  // Non-blocking reminder when an explicit direct_nets exemption routes a physical wire across blocks
+  // Cross-block physical wire guard:
+  // - Tight adjacent same-host splits (non-power, span <= 420, e.g. Y1 crystal beside U2 MCU) emit non-blocking cross_block_warnings;
+  // - Cross-block power/GND wires (e.g. GND_BAT spanning J2 -> Q1 -> U2) OR long cross-module fly-wires (span > 420)
+  //   block `clean: false` so giant cross-frame spaghetti wires can never pass silently!
   const crossBlockWarnings: string[] = [];
   if (mountedExternalRefSet.size > 0) {
+    const partCenterByRef = new Map<string, Point2D>();
+    for (const part of allObstacleParts) {
+      partCenterByRef.set(part.ref.toUpperCase(), { x: part.x, y: part.y });
+    }
     const seenCross = new Set<string>();
     for (const item of work) {
       if (item.kind !== 'nets') continue;
       const netName = item.name.trim();
       const netUp = netName.toUpperCase();
-      if (!netName || seenCross.has(netUp) || classifyPowerOrGroundNet(netName) || blockPortNetsUpper.has(netUp)) continue;
+      if (!netName || seenCross.has(netUp) || blockPortNetsUpper.has(netUp)) continue;
       const refs = item.pins.map((p) => extractRefFromPinSpec(p)).filter((r): r is string => Boolean(r));
-      const touchesLocal = refs.some((r) => localRefSet.has(r));
-      const touchesExt = refs.some((r) => mountedExternalRefSet.has(r));
-      if (touchesLocal && touchesExt) {
+      const localRefs = refs.filter((r) => localRefSet.has(r));
+      const extRefs = refs.filter((r) => mountedExternalRefSet.has(r));
+      if (localRefs.length > 0 && extRefs.length > 0) {
         seenCross.add(netUp);
-        crossBlockWarnings.push(
-          `跨块直连提示: 网络 ${netName} 跨越了不同施工块（当前按显式豁免放行）；除非紧邻宿主（如晶振），一般请改用同名 NetPort 解耦，避免跨模块飞线。`,
-        );
+        const isPowerOrGnd = Boolean(classifyPowerOrGroundNet(netName));
+        let maxCrossSpan = 0;
+        for (const lr of localRefs) {
+          const lp = partCenterByRef.get(lr);
+          if (!lp) continue;
+          for (const er of extRefs) {
+            const ep = partCenterByRef.get(er);
+            if (!ep) continue;
+            maxCrossSpan = Math.max(maxCrossSpan, Math.abs(lp.x - ep.x) + Math.abs(lp.y - ep.y));
+          }
+        }
+        if (isPowerOrGnd || maxCrossSpan > 420) {
+          const desc = isPowerOrGnd
+            ? `禁止跨模块电源/地飞线: 网络 ${netName} 跨块直连了 ${localRefs.join(',')} <-> ${extRefs.join(',')}，请改为各块就地挂同名电源/地符号（flags）解耦`
+            : `禁止跨模块长飞线: 网络 ${netName} 跨块直连距离达 ${Math.round(maxCrossSpan)}（${localRefs.join(',')} <-> ${extRefs.join(',')}），请改用同名 NetPort 解耦，严禁跨虚线框拉长线`;
+          issues.push(desc);
+          crossBlockWarnings.push(desc);
+          defects.push({
+            kind: 'long_detour',
+            label: `XBLOCK:${netName}`,
+            detail: desc,
+            box: unionBBox,
+          });
+        } else {
+          crossBlockWarnings.push(
+            `跨块直连提示: 网络 ${netName} 跨越了不同施工块（当前按显式豁免放行）；除非紧邻宿主（如晶振），一般请改用同名 NetPort 解耦，避免跨模块飞线。`,
+          );
+        }
       }
     }
   }
+  const clean = issues.length === 0;
 
   const snapshot: SchBlockSandboxSnapshot = {
     block_id: input.block_id,

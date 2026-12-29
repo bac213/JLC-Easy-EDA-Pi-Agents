@@ -53,7 +53,7 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
           {
             ok: false,
             code: "pcb_orchestrator_role_scope",
-            error: `PCB 编排主脑无权派发 ${role} 角色；仅允许派发 pcb_layout、pcb_review（或外部手绘图缺 pcb-brief.yaml 时派发全工程 audit）。`,
+            error: `PCB 编排主脑无权派发 ${role} 角色；仅允许派发 pcb_layout、pcb_review、pcb_silkscreen（或外部手绘图缺 pcb-brief.yaml 时派发全工程 audit）。`,
           },
           { status: 403 },
         );
@@ -78,7 +78,7 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
         }
       }
     } else if (callerRole === "orchestrator") {
-      if (role === "pcb_layout" || role === "pcb_review") {
+      if (role === "pcb_layout" || role === "pcb_review" || role === "pcb_silkscreen") {
         return ok(
           {
             ok: false,
@@ -100,7 +100,7 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
     }
   }
 
-  // Dedicated V4 PCB stage dispatch path (pcb_floorplan / pcb_layout / pcb_review; legacy pcb_handoff superseded by S4 audit)
+  // Dedicated V4/P5 PCB stage dispatch path (pcb_floorplan / pcb_layout / pcb_review / pcb_silkscreen; legacy pcb_handoff superseded by S4 audit)
   if (isPcbSubsessionRole(role)) {
     return handleDispatchPcb(ctxReq, role, taskId);
   }

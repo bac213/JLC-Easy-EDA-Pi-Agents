@@ -1443,6 +1443,7 @@ export async function searchParts(
   const maxParams = compactMode ? 10 : 16;
   const shouldInspectPins =
     edaConnected &&
+    opts.inspect_eda_lib !== false &&
     (Boolean(opts.inspect_eda_lib) ||
       (!isBatchMode && LCSC_ID_RE.test(trimmedQuery)) ||
       (isBatchMode && seeds.length <= 6));

@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { resolveControlSecret } from "@/lib/pi/identityClient";
 import type {
   EnsureSchematicPageResult,
@@ -5,6 +7,7 @@ import type {
   PcbGateIdentityInput,
   PcbGateModuleSnapshot,
   PcbGateStatusSnapshot,
+  PcbReviewContractSnapshot,
   PlanTask,
   PlanYaml,
   ProvisionPageAction,
@@ -125,6 +128,87 @@ export async function fetchDaemonPcbGateStatus(
     return await parseResponse(second);
   } catch {
     return null;
+  }
+}
+
+export async function fetchDaemonPcbReviewContract(
+  cwd: string,
+  checkGate?: "silkscreen_dispatch" | "export",
+): Promise<{
+  ok: boolean;
+  code?: string;
+  error?: string;
+  contract: PcbReviewContractSnapshot | null;
+}> {
+  if (!cwd.trim()) return { ok: true, contract: null };
+  try {
+    const res = await fetch(`${getDaemonUrl()}/api/eda/pcb/review/contract`, {
+      method: "POST",
+      headers: buildDaemonInternalHeaders(true),
+      body: JSON.stringify({
+        cwd,
+        ...(checkGate ? { check_gate: checkGate } : {}),
+      }),
+      signal: AbortSignal.timeout(4000),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      code?: string;
+      error?: string;
+      contract?: PcbReviewContractSnapshot | null;
+    };
+    return {
+      ok: Boolean(res.ok && data?.ok !== false),
+      ...(data?.code ? { code: data.code } : {}),
+      ...(data?.error ? { error: data.error } : {}),
+      contract: data?.contract ?? null,
+    };
+  } catch {
+    // Offline fallback: read persisted `.eda-agent/pcb-review-contract.json` directly so gates still hold cleanly
+    try {
+      const jsonPath = path.join(cwd, ".eda-agent", "pcb-review-contract.json");
+      const raw = JSON.parse(await fs.readFile(jsonPath, "utf8")) as {
+        copper_revision?: number;
+        silk_revision?: number;
+        electrical_signoff?: { passed?: boolean; copper_revision?: number };
+        latest_submission?: PcbReviewContractSnapshot["latest_submission"];
+      };
+      const cu = Number(raw.copper_revision ?? 0) || 0;
+      const silk = Number(raw.silk_revision ?? 0) || 0;
+      const elecValid =
+        raw.electrical_signoff?.passed === true && raw.electrical_signoff.copper_revision === cu;
+      const mdPath = path.join(cwd, ".eda-agent", "pcb-review-report.md");
+      const hasMd = await fs.access(mdPath).then(() => true).catch(() => false);
+      const snapshot: PcbReviewContractSnapshot = {
+        exists: true,
+        contract_json_path: jsonPath,
+        ...(hasMd ? { report_md_path: mdPath } : {}),
+        copper_revision: cu,
+        silk_revision: silk,
+        electrical_signoff_valid: elecValid,
+        silkscreen_dispatch_allowed: elecValid,
+        latest_submission: raw.latest_submission ?? null,
+      };
+      if (checkGate === "silkscreen_dispatch" && !elecValid) {
+        return {
+          ok: false,
+          code: "silkscreen_requires_electrical_signoff",
+          error: `门禁拦截（Gate 4）：当前铜皮版本（copper_revision=${cu}）尚未通过 pcb_review 电气四重终审签收，禁止派发 pcb_silkscreen。`,
+          contract: snapshot,
+        };
+      }
+      return { ok: true, contract: snapshot };
+    } catch {
+      if (checkGate === "silkscreen_dispatch") {
+        return {
+          ok: false,
+          code: "silkscreen_requires_electrical_signoff",
+          error: "门禁拦截（Gate 4）：尚未检测到 pcb_review 电气四重终审签收记录，禁止提前派发 pcb_silkscreen。",
+          contract: null,
+        };
+      }
+      return { ok: true, contract: null };
+    }
   }
 }
 

@@ -6,6 +6,23 @@ import { capturePcbSceneReadOnly } from '../../pcb/layoutService.js';
 import { readPcbBrief } from '../../pcb/briefStore.js';
 import { loadCompressedModuleDigests, previewInterModuleTrunks, readPcbFloorplan } from '../../pcb/floorplanService.js';
 import { runPcbFullAudit, type OfficialDrcInput } from '../../pcb/reviewAuditService.js';
+import {
+  bumpCopperRevision,
+  bumpSilkRevision,
+  checkApplyStagedGate,
+  checkExportGate,
+  checkSilkscreenDispatchGate,
+  getPcbReviewContractSummary,
+  recordDetailedDrcEvidence,
+  recordDfmEvidence,
+  recordExportEvidence,
+  recordLandedApplyEvidence,
+  recordRatlinesEvidence,
+  recordSimulateEvidence,
+  recordStagedReviewEvidence,
+  validateAndSubmitPcbReview,
+  type SubmitPcbReviewInput,
+} from '../../pcb/pcbReviewContract.js';
 import type { PcbDfmCheckOptions } from '../../pcb/pcbDfmService.js';
 import type { PcbSimulateOptions } from '../../pcb/pcbSimulateService.js';
 import type { NativePcbOpInput } from '../../pcb/pcbApplyNativeOps.js';
@@ -25,13 +42,15 @@ export async function handlePcbOpsAndToolsRoutes(
       try {
         const body = await readJsonBody();
         const action = typeof body.action === 'string' && body.action.trim() ? body.action.trim() : 'dry_run';
+        const silkAllowedPatchActions = action === 'screenshot' || action === 'list_undo' || action === 'undo';
         const rbac = enforceAgentRbac({
-          allowedRoles: ['pcb_review', 'general'],
+          allowedRoles: silkAllowedPatchActions ? ['pcb_review', 'pcb_silkscreen', 'general'] : ['pcb_review', 'general'],
           body,
         });
         if (!rbac.ok) {
           return true;
         }
+        const callerRole = rbac.resolved.identity?.role;
         const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
         const session = typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
 
@@ -59,6 +78,9 @@ export async function handlePcbOpsAndToolsRoutes(
             workspaceDir: cwd,
             session,
           });
+          if (rev.ok !== false && cwd) {
+            recordStagedReviewEvidence(cwd, rev as unknown as Record<string, unknown>);
+          }
           sendJson(rev.ok === false && rev.error ? 400 : 200, rev);
           return true;
         }
@@ -89,7 +111,15 @@ export async function handlePcbOpsAndToolsRoutes(
             workspaceDir: cwd,
             checkpointId: typeof body.checkpoint_id === 'string' ? body.checkpoint_id : undefined,
             session,
+            ...(callerRole === 'pcb_silkscreen' ? { silkscreenOnly: true } : {}),
           });
+          if (res.ok && cwd) {
+            if (callerRole === 'pcb_silkscreen') {
+              bumpSilkRevision(cwd, 'pcb_patch_undo_silk');
+            } else {
+              bumpCopperRevision(cwd, 'pcb_patch_undo');
+            }
+          }
           sendJson(res.ok ? 200 : 400, res);
           return true;
         }
@@ -100,6 +130,23 @@ export async function handlePcbOpsAndToolsRoutes(
           action === 'screenshot' ||
           action === 'export'
         ) {
+          if (action === 'export' && cwd) {
+            // Preserve strict path-traversal 400 rejection before Gate 5 signoff check
+            const rawOutDir = typeof body.output_dir === 'string' ? body.output_dir.trim() : '';
+            const rawFileName = typeof body.file_name === 'string' ? body.file_name.trim() : '';
+            const safeRoot = `${cwd.replace(/[\\/]+$/, '')}${process.platform === 'win32' ? '\\' : '/'}.eda-agent`;
+            const suspiciousPath =
+              (rawOutDir && !rawOutDir.toLowerCase().includes('.eda-agent')) ||
+              (rawFileName && (/[\\/]/.test(rawFileName) || rawFileName.includes('..')));
+            if (!suspiciousPath) {
+              const expGate = checkExportGate(cwd);
+              if (!expGate.ok) {
+                sendJson(409, { ok: false, code: expGate.code, error: expGate.error, details: expGate.details });
+                return true;
+              }
+            }
+            void safeRoot;
+          }
           const op: NativePcbOpInput = {
             action,
             ...(typeof body.schematic_uuid === 'string' ? { schematicUuid: body.schematic_uuid } : {}),
@@ -121,22 +168,53 @@ export async function handlePcbOpsAndToolsRoutes(
             ...(typeof body.file_name === 'string' ? { fileName: body.file_name } : {}),
           };
           const res = await pcbPatchService.runNativeOp({ op, workspaceDir: cwd, session });
+          if (res.ok !== false && cwd) {
+            const rec = res as unknown as Record<string, unknown>;
+            if (action === 'ratlines') recordRatlinesEvidence(cwd, rec);
+            else if (action === 'detailed_drc') recordDetailedDrcEvidence(cwd, rec);
+            else if (action === 'import_changes') bumpCopperRevision(cwd, 'import_changes');
+            else if (action === 'export') {
+              recordExportEvidence(
+                cwd,
+                typeof body.export_kind === 'string' ? body.export_kind : 'gerber',
+                typeof rec.outputPath === 'string'
+                  ? rec.outputPath
+                  : typeof rec.filePath === 'string'
+                    ? rec.filePath
+                    : typeof rec.fileName === 'string'
+                      ? rec.fileName
+                      : undefined,
+              );
+            }
+          }
           sendJson(res.ok === false ? 400 : 200, res);
           return true;
         }
 
         if (action === 'apply' && typeof body.staged_id === 'string' && body.staged_id.trim()) {
+          const stagedId = body.staged_id.trim();
+          const applyGate = checkApplyStagedGate(cwd, stagedId);
+          if (!applyGate.ok) {
+            sendJson(409, { ok: false, code: applyGate.code, error: applyGate.error, details: applyGate.details });
+            return true;
+          }
           const safeClearanceMm =
             typeof body.min_clearance_mm === 'number' && Number.isFinite(body.min_clearance_mm)
               ? Math.max(0.15, body.min_clearance_mm)
               : 0.15;
           const res = await blockFirst.applyStagedPatch({
-            staged_id: body.staged_id.trim(),
+            staged_id: stagedId,
             workspaceDir: cwd,
             session,
             min_clearance_mm: safeClearanceMm,
             enforce_board_containment: true,
           });
+          if (res.ok && cwd) {
+            const cpId = typeof (res as { checkpointId?: unknown }).checkpointId === 'string'
+              ? (res as { checkpointId: string }).checkpointId
+              : undefined;
+            recordLandedApplyEvidence(cwd, stagedId, cpId);
+          }
           sendJson(res.ok ? 200 : 400, res);
           return true;
         }
@@ -161,6 +239,13 @@ export async function handlePcbOpsAndToolsRoutes(
               enforceBoardContainment: true,
             },
           });
+          if (res.ok && cwd) {
+            if (callerRole === 'pcb_silkscreen') {
+              bumpSilkRevision(cwd, 'patch_apply_silk');
+            } else {
+              bumpCopperRevision(cwd, 'patch_apply');
+            }
+          }
           sendJson(res.ok ? 200 : 400, res);
           return true;
         }
@@ -201,13 +286,22 @@ export async function handlePcbOpsAndToolsRoutes(
     if (urlPath === '/api/eda/pcb/dfm' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        const rawScope =
+          body.scope === 'electrical' || body.scope === 'silkscreen' || body.scope === 'all'
+            ? body.scope
+            : undefined;
+        const isSilkOnlyDfm =
+          rawScope === 'silkscreen' &&
+          (body.open_in_external_dfm === undefined || body.open_in_external_dfm === 'none');
         const rbac = enforceAgentRbac({
-          allowedRoles: ['pcb_review', 'general'],
+          allowedRoles: isSilkOnlyDfm ? ['pcb_review', 'pcb_silkscreen', 'general'] : ['pcb_review', 'general'],
           body,
         });
         if (!rbac.ok) {
           return true;
         }
+        const effectiveScope =
+          rbac.resolved.identity?.role === 'pcb_silkscreen' ? 'silkscreen' : rawScope;
         const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
         const session = typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
         const rawMaterial =
@@ -237,6 +331,7 @@ export async function handlePcbOpsAndToolsRoutes(
         const dfmOpts: PcbDfmCheckOptions = {
           workspaceDir: cwd,
           session,
+          ...(effectiveScope ? { scope: effectiveScope } : {}),
           ...(rawMaterial ? { material: rawMaterial } : {}),
           ...(typeof body.board_thickness_mm === 'number' && Number.isFinite(body.board_thickness_mm)
             ? { board_thickness_mm: body.board_thickness_mm }
@@ -259,6 +354,9 @@ export async function handlePcbOpsAndToolsRoutes(
             : {}),
         };
         const report = await pcbDfmService.runDfmCheck(dfmOpts);
+        if (report?.ok !== false && cwd) {
+          recordDfmEvidence(cwd, report as unknown as Record<string, unknown>, effectiveScope ?? 'all');
+        }
         sendJson(200, report);
       } catch (e) {
         if (e instanceof CanvasLockBusyError) {
@@ -318,6 +416,9 @@ export async function handlePcbOpsAndToolsRoutes(
             : {}),
         };
         const report = await pcbSimulateService.runSimulation(simOpts);
+        if (report?.ok !== false && cwd) {
+          recordSimulateEvidence(cwd, report as unknown as Record<string, unknown>);
+        }
         sendJson(200, report);
       } catch (e) {
         if (e instanceof CanvasLockBusyError) {
@@ -338,12 +439,91 @@ export async function handlePcbOpsAndToolsRoutes(
       return true;
     }
 
+    if (urlPath === '/api/eda/pcb/review/submit' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const rbac = enforceAgentRbac({
+          allowedRoles: ['pcb_review', 'general'],
+          body,
+        });
+        if (!rbac.ok) {
+          return true;
+        }
+        const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
+        if (!cwd) {
+          sendJson(400, { ok: false, error: '缺少工程工作目录 cwd' });
+          return true;
+        }
+        const stageRaw = typeof body.review_stage === 'string' ? body.review_stage.trim() : '';
+        const verdictRaw = typeof body.verdict === 'string' ? body.verdict.trim() : '';
+        if (stageRaw !== 'land_placement' && stageRaw !== 'electrical_signoff' && stageRaw !== 'final_export') {
+          sendJson(400, { ok: false, error: 'review_stage 须为 land_placement / electrical_signoff / final_export' });
+          return true;
+        }
+        if (
+          verdictRaw !== 'landed' &&
+          verdictRaw !== 'rejected' &&
+          verdictRaw !== 'pass' &&
+          verdictRaw !== 'needs_fix' &&
+          verdictRaw !== 'exported' &&
+          verdictRaw !== 'reverted'
+        ) {
+          sendJson(400, { ok: false, error: 'verdict 须为 landed / rejected / pass / needs_fix / exported / reverted' });
+          return true;
+        }
+        const submitInput: SubmitPcbReviewInput = {
+          review_stage: stageRaw,
+          verdict: verdictRaw,
+          ...(typeof body.staged_id === 'string' && body.staged_id.trim() ? { staged_id: body.staged_id.trim() } : {}),
+          ...(typeof body.recommended_scope === 'string' ? { recommended_scope: body.recommended_scope as SubmitPcbReviewInput['recommended_scope'] } : {}),
+          summary: typeof body.summary === 'string' ? body.summary : '',
+          ...(Array.isArray(body.defects) ? { defects: body.defects as SubmitPcbReviewInput['defects'] } : {}),
+          ...(Array.isArray(body.waivers) ? { waivers: body.waivers as SubmitPcbReviewInput['waivers'] } : {}),
+        };
+        const res = validateAndSubmitPcbReview(cwd, submitInput);
+        sendJson(res.ok ? 200 : res.code === 'missing_summary' || res.code === 'invalid_waiver' ? 400 : 409, res);
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return true;
+    }
+
+    if (urlPath === '/api/eda/pcb/review/contract' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const rbac = enforceAgentRbac({
+          allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'],
+          body,
+        });
+        if (!rbac.ok) {
+          return true;
+        }
+        const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
+        const summary = getPcbReviewContractSummary(cwd);
+        const checkGate = typeof body.check_gate === 'string' ? body.check_gate.trim() : '';
+        if (checkGate === 'silkscreen_dispatch') {
+          const g = checkSilkscreenDispatchGate(cwd);
+          sendJson(g.ok ? 200 : 409, { ok: g.ok, ...(g.code ? { code: g.code } : {}), ...(g.error ? { error: g.error } : {}), contract: summary });
+          return true;
+        }
+        if (checkGate === 'export') {
+          const g = checkExportGate(cwd);
+          sendJson(g.ok ? 200 : 409, { ok: g.ok, ...(g.code ? { code: g.code } : {}), ...(g.error ? { error: g.error } : {}), contract: summary });
+          return true;
+        }
+        sendJson(200, { ok: true, contract: summary });
+      } catch (e) {
+        sendJson(400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+      return true;
+    }
+
     if (urlPath === '/api/eda/pcb/tools/search' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
         if (
           !enforceAgentRbac({
-            allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'audit', 'general'],
+            allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'],
             body,
           }).ok
         ) {
@@ -379,7 +559,7 @@ export async function handlePcbOpsAndToolsRoutes(
           !enforceAgentRbac({
             allowedRoles: wantsSource
               ? ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general']
-              : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'audit', 'general'],
+              : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'],
             body,
           }).ok
         ) {
@@ -447,6 +627,19 @@ export async function handlePcbOpsAndToolsRoutes(
           workspaceDir: cwd,
           session: typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined,
         });
+        if (result.ok !== false && cwd) {
+          const resRec = result as unknown as Record<string, unknown>;
+          const didApplyPatch = wantsApply && (resRec.applied === true || resRec.checkpoint_id !== undefined || resRec.checkpointId !== undefined);
+          const didWriteCli = modeRaw === 'cli_script' && body.read_only !== true;
+          const isReadOnlyTool = callerToolId.startsWith('cli.') && /read|info|open_or_switch/i.test(callerToolId);
+          if (didApplyPatch || (didWriteCli && !isReadOnlyTool)) {
+            if (callerRole === 'pcb_silkscreen' || callerToolId.startsWith('silk.')) {
+              bumpSilkRevision(cwd, callerToolId || 'silk_tool');
+            } else {
+              bumpCopperRevision(cwd, callerToolId || modeRaw || 'tools_run');
+            }
+          }
+        }
         sendJson(result.ok === false ? 400 : 200, result);
       } catch (e) {
         if (e instanceof CanvasLockBusyError) {

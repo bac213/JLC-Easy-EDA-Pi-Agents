@@ -28,6 +28,8 @@ export interface JlcDfmRuleCalibration {
   comp2edge: JlcDfmRuleBandMm;
   comp2hole: JlcDfmRuleBandMm;
   ss2pad: JlcDfmRuleBandMm;
+  ss2pth: JlcDfmRuleBandMm;
+  ssl_w: JlcDfmRuleBandMm;
   c2c_size_ratio: { danger: number; warn: number; ok: number };
 }
 
@@ -48,6 +50,8 @@ export const EMBEDDED_JLC_DFM_RULE_CALIBRATION: JlcDfmRuleCalibration = {
   comp2edge: { dangerMm: 20 * MIL_TO_MM, warnMm: 32 * MIL_TO_MM, okMm: 40 * MIL_TO_MM },
   comp2hole: { dangerMm: 8 * MIL_TO_MM, warnMm: 10 * MIL_TO_MM, okMm: 12 * MIL_TO_MM },
   ss2pad: { dangerMm: 5 * MIL_TO_MM, warnMm: 7 * MIL_TO_MM, okMm: 10 * MIL_TO_MM },
+  ss2pth: { dangerMm: 5 * MIL_TO_MM, warnMm: 7 * MIL_TO_MM, okMm: 10 * MIL_TO_MM },
+  ssl_w: { dangerMm: 4 * MIL_TO_MM, warnMm: 6 * MIL_TO_MM, okMm: 8 * MIL_TO_MM },
   c2c_size_ratio: { danger: 0.06, warn: 0.1, ok: 0.15 },
 };
 
@@ -143,6 +147,8 @@ export function loadJlcDfmRuleCalibration(opts?: {
         comp2edge: parseRuleBandMilToMm(smt.comp2edge?.range, base.comp2edge),
         comp2hole: parseRuleBandMilToMm(smt.comp2hole?.range, base.comp2hole),
         ss2pad: parseRuleBandMilToMm(ss.ss2pad?.range, base.ss2pad),
+        ss2pth: parseRuleBandMilToMm(ss.ss2pth?.range, base.ss2pth),
+        ssl_w: parseRuleBandMilToMm(ss.ssl_w?.range, base.ssl_w),
         c2c_size_ratio: parseRuleBandRatio(smt.c2c_size?.range, base.c2c_size_ratio),
       };
     } catch {
