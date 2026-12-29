@@ -85,9 +85,12 @@ portable:
   artifactName: JLC-EDA-Pi-Agents-${version}-win-${arch}-portable.${ext}
 linux:
   icon: build/icon.png
+  executableName: jlc-eda-pi-agents
   target:
     - deb
     - AppImage
   category: Development
 deb:
+  packageName: jlc-eda-pi-agents
+  artifactName: JLC-EDA-Pi-Agents-${version}-linux-${arch}.${ext}
   maintainer: bac213 <bac213@users.noreply.github.com>
