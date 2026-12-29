@@ -153,15 +153,15 @@
 
 ---
 
-## 8. 7 个 Apache-2.0 本地 ONNX 模型（`OXME v4.0.0-apache2`）× 免 Python ORT
+## 8. 7 个 Apache-2.0 本地 ONNX 模型（`OXME v1.0.0-apache2`）× 免 Python ORT
 
-- **全量纯宽松 From-Scratch**：训练自 **`3,682` 个已核验宽松开源硬件仓库 / `5,967` 块板卡**（`kicad` 2,898 / `ad26` 678 / `jlc` 106，`0` copyleft），完整 SPDX 归属台账见 [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](../packages/agent-assets/models/THIRD_PARTY_NOTICES.md)。
+- **全量纯宽松 From-Scratch**：**全套 7 个模型已升级至 `OXME v1.0.0-apache2`**（Apache-2.0，训练自 `3,682` 个已核验宽松开源硬件仓库 / `5,967` 块板卡，`0` copyleft），完整 SPDX 归属台账见 [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](../packages/agent-assets/models/THIRD_PARTY_NOTICES.md)。
 - **内置免 Python `onnxruntime-node`**：Windows DirectML GPU → CPU 自动级联，可选 Python 解锁 NVIDIA CUDA；无 GPU/驱动时冒烟推理退回 CPU 会显式弹出 `hint` 提示。
 - **6 大模型家族 · 7 个 ONNX 模型**：
   - **`Sense v3`**（`subcircuit_gnn.onnx` + `1,680` 条纯宽松 PGIX 模板，**纯 Rust 零依赖推理**）：电路角色识别与退耦归属提示；
   - **`Draft` / `Draft-Judge`**（`v1.0.0-apache2`，`oxme.draft.v2` 52 维输入）：原理图排布先验 + 实时抓导线穿件、电源倒立、撞字；
-  - **`Macro v2.5`**（`BoardFlow-HG`）：异构图全板引导 + 顺着人工锁件补全其余位置；
-  - **`Micro v4.2` / `Micro-Judge v4` 双模型（Balanced / Copper）**：流匹配局部排布 + 均衡/铜皮双维度打分，专抓 8 类硬件丑操作。
+  - **`Macro`**（`v1.0.0-apache2`，`oxme.macro.v1`）：异构图全板引导 + 顺着人工锁件补全其余位置；
+  - **`Micro` / `Micro-Judge`**（`v1.0.0-apache2`，`oxme.micro.v1` top2/top4 + balanced/copper）：流匹配局部排布 + 均衡/铜皮双维度打分，专抓 8 类硬件丑操作。
 
 ---
 
@@ -349,7 +349,8 @@ cd ../..
 - [x] **`0.3.2-beta.2` · `recurring-pitfalls` 雷达 + 搜索多引擎路由 + 跨块沙盒 + `cotGuard` + 项目审计面板**
 - [x] **`0.3.2-rc.1` · 第 8 只建库猫 `library` + Windows `.exe` 安装包恢复上架**
 - [x] **`0.3.2-rc.2` · 3 层嘉立创 DFM + 5 大 Rust 后仿真 & SI/PI + 提纯 PCB 审改分离 + 零 Node.js CI**
-- [ ] **`0.3.2` 正式版 · 多实板与多厂商验证收口 + Win/Linux 双平台 CD**
+- [x] **`0.3.2-rc.3` · RK3399 压测 Bug 全修（`v23`~`v26`）+ `OXME v1.0.0-apache2` 全套齐装 + `ask-user-afk` / 附件上传 + `case-01-rk3399` 入库 + Win/Linux 双平台自动 CD**
+- [ ] **`0.3.2` 正式版 · 多实板与多厂商验证收口（亮起 GitHub `Latest` 卡片）**
 
 ### 站在大佬肩膀上 & 开源协议
 - **核心框架与生态**：[Pi Coding Agent](https://github.com/earendil-works/pi)（MIT）、[Pinion](https://github.com/suyashmohan/pinion)（MIT）、[EasyEDA Pro API & CLI](https://pro.lceda.cn/)、[`easyeda/eext-jlc-order-dfm-checker`](https://github.com/easyeda/eext-jlc-order-dfm-checker)（Apache-2.0）。

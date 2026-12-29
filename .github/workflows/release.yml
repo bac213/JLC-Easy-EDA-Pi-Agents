@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag name to publish (defaults to v<package.json version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Verify version contract and tag match
+        id: meta
+        run: |
+          bun run version:check
+          VERSION=$(bun -e 'const fs=require("node:fs"); console.log(JSON.parse(fs.readFileSync("package.json","utf8")).version);')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            INPUT_TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG:-v$VERSION}"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "ERROR: Tag '$TAG' does not match package.json version 'v$VERSION'"
+            exit 1
+          fi
+
+          if echo "$VERSION" | grep -Eq -- '-(alpha|beta|rc)\.'; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Prepared release: tag=$TAG version=$VERSION"
+
+  build:
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: installer-windows
+            label: win-x64
+          - os: ubuntu-latest
+            artifact_name: installer-linux
+            label: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/eda-core -> target
+
+      - name: Cache offline RAG models
+        uses: actions/cache@v4
+        with:
+          path: release/rag-models
+          key: rag-models-${{ runner.os }}-${{ hashFiles('scripts/fetch-rag-models.mjs') }}
+
+      - name: Build Rust release eda-core-cli
+        run: cargo build --release --manifest-path packages/eda-core/Cargo.toml --bin eda-core-cli
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Pinion UI dependencies
+        working-directory: packages/pinion-ui
+        run: bun install --frozen-lockfile
+
+      - name: Build and package desktop installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: bun run release
+
+      - name: Collect installer and platform checksums
+        shell: bash
+        run: |
+          mkdir -p dist-upload
+          for f in release/dist/*.exe release/dist/*.deb; do
+            if [ -f "$f" ]; then
+              cp "$f" dist-upload/
+            fi
+          done
+          ls -lh dist-upload/
+          if [ -z "$(ls -A dist-upload)" ]; then
+            echo "ERROR: No .exe or .deb installer found in release/dist/"
+            exit 1
+          fi
+          (cd dist-upload && sha256sum * > "SHA256SUMS-${{ matrix.label }}.txt")
+          cat "dist-upload/SHA256SUMS-${{ matrix.label }}.txt"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist-upload/*
+          retention-days: 3
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Stage combined assets and SHA256SUMS.txt
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f \( -name '*.exe' -o -name '*.deb' \) -exec cp {} release-assets/ \;
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets/
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading/clobbering assets..."
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            PRE_FLAG=""
+            if [ "$IS_PRE" = "true" ]; then
+              PRE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG" release-assets/* \
+              --title "$TAG" \
+              --generate-notes \
+              --target main \
+              $PRE_FLAG
+          fi

@@ -10,7 +10,7 @@
     },
     "packages/agent-daemon": {
       "name": "@eda-pi/agent-daemon",
-      "version": "0.3.2-rc.2",
+      "version": "0.3.2-rc.3",
       "bin": {
         "eda-pi-agent": "./dist/index.js",
       },
@@ -35,7 +35,7 @@
     },
     "packages/desktop": {
       "name": "@eda-pi/desktop",
-      "version": "0.3.2-rc.2",
+      "version": "0.3.2-rc.3",
       "devDependencies": {
         "@types/node": "22.10.0",
         "electron": "43.8.0",
@@ -45,7 +45,7 @@
     },
     "packages/protocol": {
       "name": "@eda-pi/protocol",
-      "version": "0.3.2-rc.2",
+      "version": "0.3.2-rc.3",
       "dependencies": {
         "yaml": "^2.7.0",
         "zod": "^3.24.2",

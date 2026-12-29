@@ -49,6 +49,7 @@ jobs:
           bun test \
             test/agent-models-section.test.ts \
             test/agent-role-models.test.ts \
+            test/attachments.test.ts \
             test/audit-bundle.test.ts \
             test/cot-plan-extract.test.ts \
             test/library-role.test.ts \
@@ -160,6 +161,7 @@ jobs:
             packages/agent-daemon/test/v20-sch-t1-feedback-fixes.test.mjs \
             packages/agent-daemon/test/v21-cot-guard.test.mjs \
             packages/agent-daemon/test/v22-sch-sandbox-crossblock.test.mjs \
+            packages/agent-daemon/test/v24-sch-short-flag-and-rk3399-fixes.test.mjs \
             packages/agent-daemon/test/m5d-gnn-onnx-integration.test.mjs \
             packages/agent-daemon/test/pcb-v2-double-sided-and-ergonomics.test.mjs
 
