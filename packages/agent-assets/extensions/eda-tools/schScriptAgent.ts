@@ -11,7 +11,9 @@ type Call = { cwd: string; signal?: AbortSignal; page?: string };
 type Place = {
   block_action?: string; block_id?: number; direct_nets?: string[]; preview_only?: boolean;
   components?: Array<Data & { ref: string }>; draft_nets?: Array<{ name: string; pins: string[] }>;
-  wire_paths?: Array<{ net: string; points: number[][]; show_label?: boolean }>; force?: boolean;
+  wire_paths?: Array<{ net: string; points: number[][]; show_label?: boolean }>;
+  flag_overrides?: Array<Data & { net: string }>;
+  force?: boolean;
   block_title?: string; block_description?: string;
   use_draft_prior?: boolean; region_box?: unknown; notes?: unknown;
 };
@@ -302,15 +304,18 @@ export function registerSchScript(
   }
   async function verify(q: Queue, page: string, call: Call, mode: ReviewMode = "advance") {
     const pageUuid = page === pageKey(boundPage) ? uuid : "";
-    const designators = reviewRefs(q);
-    if (!designators.length && mode === "prior") {
+    const shortSet = new Set((q.plan.shortRefs ?? []).map((r) => r.trim().toUpperCase()));
+    const allRefs = reviewRefs(q);
+    const designators = allRefs.filter((r) => !shortSet.has(r.trim().toUpperCase()));
+    if (!allRefs.length && mode === "prior") {
       delete q.progress.recheck;
       delete q.progress.review;
       return true;
     }
     try {
       const result = await post("/api/eda/inspect/netlist", {
-        designators, physical_page: pageUuid || page, detail: "full",
+        designators: designators.length ? designators : allRefs,
+        physical_page: pageUuid || page, detail: "full",
         include_neighbors: false, refresh: true, limit: 120,
       }, 90000, call.signal) as Data;
       return reviewed(q, result, page, pageUuid, mode);
@@ -458,6 +463,7 @@ export function registerSchScript(
             ...(typeof c.y === "number" ? { y: c.y } : {}),
             ...(typeof c.rotation === "number" ? { rotation: c.rotation } : {}),
             ...(typeof c.mirror === "boolean" ? { mirror: c.mirror } : {}),
+            ...(c.align && typeof c.align === "object" ? { align: c.align } : {}),
           }));
           const sbResult = await post("/api/eda/sch/block-sandbox", {
             role: "script",
@@ -467,6 +473,7 @@ export function registerSchScript(
             work: blockWork(q),
             ...(overrides?.length ? { overrides } : {}),
             ...(params.wire_paths?.length ? { wire_paths: params.wire_paths } : {}),
+            ...(params.flag_overrides?.length ? { flag_overrides: params.flag_overrides } : {}),
             ...(params.block_title ? { block_title: params.block_title } : {}),
             ...(params.block_description ? { block_description: params.block_description } : {}),
             cwd: call.cwd,
@@ -487,6 +494,7 @@ export function registerSchScript(
             ...(typeof c.y === "number" ? { y: c.y } : {}),
             ...(typeof c.rotation === "number" ? { rotation: c.rotation } : {}),
             ...(typeof c.mirror === "boolean" ? { mirror: c.mirror } : {}),
+            ...(c.align && typeof c.align === "object" ? { align: c.align } : {}),
           }));
           const cmResult = await post("/api/eda/sch/block-commit", {
             role: "script",
@@ -496,6 +504,7 @@ export function registerSchScript(
             work: blockWork(q),
             ...(overrides?.length ? { overrides } : {}),
             ...(params.wire_paths?.length ? { wire_paths: params.wire_paths } : {}),
+            ...(params.flag_overrides?.length ? { flag_overrides: params.flag_overrides } : {}),
             ...(params.block_title ? { block_title: params.block_title } : {}),
             ...(params.block_description ? { block_description: params.block_description } : {}),
             ...(params.force ? { force: true } : {}),

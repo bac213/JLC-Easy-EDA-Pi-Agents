@@ -1,8 +1,12 @@
 import type { EdaBridge } from '../../bridge/edaBridge.js';
 import {
   computeSheetSafeAreaLive,
+  pointOnSegment,
+  resolveShortFlagRef,
   roundHalf,
+  segmentIntersectsRect,
   type BBox,
+  type Point2D,
 } from '../edaGeometry.js';
 import {
   clearNetlistCache,
@@ -24,6 +28,74 @@ import {
   restorePcbTabSnapshot,
 } from './pages.js';
 
+function extractSummaryWireSegments(line: unknown): Array<[Point2D, Point2D]> {
+  if (!Array.isArray(line) || line.length === 0) return [];
+  const out: Array<[Point2D, Point2D]> = [];
+  const pushSeg = (x1: number, y1: number, x2: number, y2: number) => {
+    if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return;
+    if (Math.abs(x1 - x2) < 0.01 && Math.abs(y1 - y2) < 0.01) return;
+    out.push([
+      { x: roundHalf(x1), y: roundHalf(y1) },
+      { x: roundHalf(x2), y: roundHalf(y2) },
+    ]);
+  };
+  if (Array.isArray(line[0])) {
+    for (const seg of line as unknown[]) {
+      if (!Array.isArray(seg) || seg.length < 4) continue;
+      if (seg.length === 4) {
+        pushSeg(Number(seg[0]), Number(seg[1]), Number(seg[2]), Number(seg[3]));
+      } else {
+        for (let i = 0; i + 3 < seg.length; i += 2) {
+          pushSeg(Number(seg[i]), Number(seg[i + 1]), Number(seg[i + 2]), Number(seg[i + 3]));
+        }
+      }
+    }
+    return out;
+  }
+  const nums = (line as unknown[]).map(Number);
+  if (nums.length === 4) {
+    pushSeg(nums[0], nums[1], nums[2], nums[3]);
+    return out;
+  }
+  if (nums.length >= 8 && nums.length % 4 === 0) {
+    let allTuplesAxisAligned = true;
+    for (let i = 0; i < nums.length; i += 4) {
+      if (Math.abs(nums[i] - nums[i + 2]) > 0.5 && Math.abs(nums[i + 1] - nums[i + 3]) > 0.5) {
+        allTuplesAxisAligned = false;
+        break;
+      }
+    }
+    if (allTuplesAxisAligned) {
+      for (let i = 0; i < nums.length; i += 4) {
+        pushSeg(nums[i], nums[i + 1], nums[i + 2], nums[i + 3]);
+      }
+      return out;
+    }
+  }
+  for (let i = 0; i + 3 < nums.length; i += 2) {
+    pushSeg(nums[i], nums[i + 1], nums[i + 2], nums[i + 3]);
+  }
+  return out;
+}
+
+function pointInBBox(pt: Point2D, box: BBox, tol = 0): boolean {
+  return (
+    pt.x >= box.minX - tol &&
+    pt.x <= box.maxX + tol &&
+    pt.y >= box.minY - tol &&
+    pt.y <= box.maxY + tol
+  );
+}
+
+function wireIntersectsBBox(segs: Array<[Point2D, Point2D]>, box: BBox): boolean {
+  for (const [a, b] of segs) {
+    if (pointInBBox(a, box, 0.5) || pointInBBox(b, box, 0.5) || segmentIntersectsRect(a, b, box)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function getSchematicPageSummary(
   bridge: EdaBridge,
   options: {
@@ -31,6 +103,9 @@ export async function getSchematicPageSummary(
     filter?: string;
     include_coords?: boolean;
     include_wires?: boolean;
+    region?: { minX: number; minY: number; maxX: number; maxY: number };
+    near_pin?: string;
+    near_radius?: number;
     limit?: number;
   } = {},
 ) {
@@ -92,13 +167,154 @@ export async function getSchematicPageSummary(
       : [];
 
   const filterLower = (options.filter ?? '').trim().toLowerCase();
-  const includeCoords = options.include_coords === true;
-  const includeWires = options.include_wires === true;
   const limit = Math.min(Math.max(10, options.limit ?? 120), 300);
 
+  // Resolve optional spatial filter (`region` and/or `near_pin` ± `near_radius`)
+  let effectiveRegion: BBox | null = null;
+  if (
+    options.region &&
+    Number.isFinite(options.region.minX) &&
+    Number.isFinite(options.region.minY) &&
+    Number.isFinite(options.region.maxX) &&
+    Number.isFinite(options.region.maxY)
+  ) {
+    effectiveRegion = {
+      minX: roundHalf(Math.min(options.region.minX, options.region.maxX)),
+      minY: roundHalf(Math.min(options.region.minY, options.region.maxY)),
+      maxX: roundHalf(Math.max(options.region.minX, options.region.maxX)),
+      maxY: roundHalf(Math.max(options.region.minY, options.region.maxY)),
+    };
+  }
+
+  const resolvedPins: Array<{
+    ref: string;
+    pin: string;
+    name?: string;
+    x: number;
+    y: number;
+    primitiveId: string;
+  }> = [];
+  const nearPinCompPidSet = new Set<string>();
+  let spatialWarning: string | undefined;
+
+  const rawNearPin = (options.near_pin ?? '').trim();
+  if (rawNearPin) {
+    const tokens = rawNearPin
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const wantedByDes = new Map<string, string[]>();
+    for (const tok of tokens) {
+      const m = tok.match(/^([^.:\s]+)[.:](.+)$/);
+      if (!m) continue;
+      const des = m[1].trim().toUpperCase();
+      const pinKey = m[2].trim().toUpperCase();
+      const arr = wantedByDes.get(des) ?? [];
+      if (!arr.includes(pinKey)) arr.push(pinKey);
+      wantedByDes.set(des, arr);
+    }
+
+    if (wantedByDes.size > 0) {
+      const targetParts = rawComps.filter(
+        (c) =>
+          str(c.componentType) === 'part' &&
+          Boolean(str(c.primitiveId)) &&
+          wantedByDes.has(str(c.designator).toUpperCase()),
+      );
+      const pinResults = await Promise.allSettled(
+        targetParts.map(async (c) => {
+          const pid = str(c.primitiveId);
+          const des = str(c.designator).toUpperCase();
+          const pinsRaw = (await bridge.callEda(
+            'sch_PrimitiveComponent.getAllPinsByPrimitiveId',
+            [pid],
+            6000,
+          )) as Array<Record<string, unknown>> | undefined;
+          return { pid, des, pins: Array.isArray(pinsRaw) ? pinsRaw : [] };
+        }),
+      );
+      const allPartPinsByDes = new Map<
+        string,
+        Array<{ pid: string; pinNum: string; pinName: string; x: number; y: number }>
+      >();
+      for (const pr of pinResults) {
+        if (pr.status !== 'fulfilled') continue;
+        const { pid, des, pins } = pr.value;
+        const bucket = allPartPinsByDes.get(des) ?? [];
+        for (const p of pins) {
+          const px = Number(p.x);
+          const py = Number(p.y);
+          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+          const pinNum = str(p.pinNumber || p.number);
+          const pinName = str(p.pinName || p.name);
+          bucket.push({ pid, pinNum, pinName, x: roundHalf(px), y: roundHalf(py) });
+        }
+        allPartPinsByDes.set(des, bucket);
+      }
+
+      for (const [des, pinKeys] of wantedByDes.entries()) {
+        const bucket = allPartPinsByDes.get(des) ?? [];
+        for (const pk of pinKeys) {
+          let hits = bucket.filter(
+            (p) => p.pinNum.toUpperCase() === pk || p.pinName.toUpperCase() === pk,
+          );
+          if (hits.length === 0) {
+            hits = bucket.filter((p) => p.pinName.toUpperCase().includes(pk));
+          }
+          for (const h of hits) {
+            nearPinCompPidSet.add(h.pid);
+            resolvedPins.push({
+              ref: des,
+              pin: h.pinNum || h.pinName,
+              ...(h.pinName && h.pinName !== h.pinNum ? { name: h.pinName } : {}),
+              x: h.x,
+              y: h.y,
+              primitiveId: h.pid,
+            });
+          }
+        }
+      }
+    }
+
+    if (resolvedPins.length > 0) {
+      const radius = Math.min(500, Math.max(10, Number(options.near_radius ?? 80) || 80));
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const rp of resolvedPins) {
+        if (rp.x - radius < minX) minX = rp.x - radius;
+        if (rp.y - radius < minY) minY = rp.y - radius;
+        if (rp.x + radius > maxX) maxX = rp.x + radius;
+        if (rp.y + radius > maxY) maxY = rp.y + radius;
+      }
+      const pinBox: BBox = {
+        minX: roundHalf(minX),
+        minY: roundHalf(minY),
+        maxX: roundHalf(maxX),
+        maxY: roundHalf(maxY),
+      };
+      effectiveRegion = effectiveRegion
+        ? {
+            minX: Math.min(effectiveRegion.minX, pinBox.minX),
+            minY: Math.min(effectiveRegion.minY, pinBox.minY),
+            maxX: Math.max(effectiveRegion.maxX, pinBox.maxX),
+            maxY: Math.max(effectiveRegion.maxY, pinBox.maxY),
+          }
+        : pinBox;
+    } else {
+      spatialWarning = `near_pin "${rawNearPin}" 未在当前页找到匹配引脚（请确认位号与引脚号/引脚名，如 "U1.AC10"），已回退常规摘要。`;
+    }
+  }
+
+  const includeCoords = options.include_coords === true || Boolean(effectiveRegion);
+  const includeWires = effectiveRegion ? options.include_wires !== false : options.include_wires === true;
+
   const parts: Array<Record<string, unknown>> = [];
+  let partsOnPageTotal = 0;
   const pageDesignatorLabels = new Map<string, string>();
   const dnpParts: string[] = [];
+  const shortFlags: Array<{ ref?: string; primitiveId: string; x?: number; y?: number; rotation?: number }> = [];
   const netflagMap = new Map<
     string,
     { count: number; instances: Array<{ primitiveId: string; x?: number; y?: number; rotation?: number }> }
@@ -126,6 +342,7 @@ export async function getSchematicPageSummary(
         : {};
 
     if (type === 'part') {
+      partsOnPageTotal++;
       const px = typeof c.x === 'number' && Number.isFinite(c.x) ? c.x : undefined;
       const py = typeof c.y === 'number' && Number.isFinite(c.y) ? c.y : undefined;
       if (px !== undefined && py !== undefined) {
@@ -162,6 +379,13 @@ export async function getSchematicPageSummary(
         const hay = `${designator} ${part} ${value} ${lcsc} ${footprint} ${desc} ${pop.dnp ? 'dnp' : ''}`.toLowerCase();
         if (!hay.includes(filterLower)) continue;
       }
+      const pid = str(c.primitiveId);
+      if (effectiveRegion) {
+        const inRegion =
+          nearPinCompPidSet.has(pid) ||
+          (px !== undefined && py !== undefined && pointInBBox({ x: px, y: py }, effectiveRegion, 80));
+        if (!inRegion) continue;
+      }
 
       const subPart = str(c.subPartName) || undefined;
       const item: Record<string, unknown> = {
@@ -180,7 +404,7 @@ export async function getSchematicPageSummary(
               populate_status: pop.populateStatus,
             }
           : {}),
-        primitiveId: str(c.primitiveId),
+        primitiveId: pid,
       };
       if (includeCoords) {
         item.x = c.x;
@@ -192,6 +416,11 @@ export async function getSchematicPageSummary(
       const net = str(c.net) || str(c.name);
       if (net) {
         if (filterLower && !net.toLowerCase().includes(filterLower)) continue;
+        const fx = Number(c.x);
+        const fy = Number(c.y);
+        if (effectiveRegion && (!Number.isFinite(fx) || !Number.isFinite(fy) || !pointInBBox({ x: fx, y: fy }, effectiveRegion, 10))) {
+          continue;
+        }
         let entry = netflagMap.get(net);
         if (!entry) {
           entry = { count: 0, instances: [] };
@@ -201,8 +430,8 @@ export async function getSchematicPageSummary(
         if (includeCoords && entry.instances.length < 40) {
           entry.instances.push({
             primitiveId: str(c.primitiveId),
-            x: Number(c.x),
-            y: Number(c.y),
+            x: fx,
+            y: fy,
             rotation: Number(c.rotation ?? 0),
           });
         }
@@ -211,6 +440,11 @@ export async function getSchematicPageSummary(
       const net = str(c.net) || str(c.name);
       if (!net) continue;
       if (filterLower && !net.toLowerCase().includes(filterLower)) continue;
+      const px2 = Number(c.x);
+      const py2 = Number(c.y);
+      if (effectiveRegion && (!Number.isFinite(px2) || !Number.isFinite(py2) || !pointInBBox({ x: px2, y: py2 }, effectiveRegion, 10))) {
+        continue;
+      }
       const dir = str(other['Description']);
       let entry = netportMap.get(net);
       if (!entry) {
@@ -222,7 +456,20 @@ export async function getSchematicPageSummary(
       entry.instances.push({
         ...(includeCoords ? { primitiveId: str(c.primitiveId) } : {}),
         ...(dir ? { direction: dir } : {}),
-        ...(includeCoords ? { x: Number(c.x), y: Number(c.y), rotation: Number(c.rotation ?? 0) } : {}),
+        ...(includeCoords ? { x: px2, y: py2, rotation: Number(c.rotation ?? 0) } : {}),
+      });
+    } else if (type === 'short_symbol') {
+      const pid = str(c.primitiveId);
+      const sx = Number(c.x);
+      const sy = Number(c.y);
+      if (effectiveRegion && (!Number.isFinite(sx) || !Number.isFinite(sy) || !pointInBBox({ x: sx, y: sy }, effectiveRegion, 10))) {
+        continue;
+      }
+      const ref = resolveShortFlagRef(pid);
+      shortFlags.push({
+        ...(ref ? { ref } : {}),
+        primitiveId: pid,
+        ...(includeCoords ? { x: sx, y: sy, rotation: Number(c.rotation ?? 0) } : {}),
       });
     }
   }
@@ -275,24 +522,126 @@ export async function getSchematicPageSummary(
     : undefined;
   const canvas = await computeSheetSafeAreaLive(bridge, rawComps, curPage, occupiedBBox);
 
-  const wiresSummary = includeWires
-    ? (rawWires as Array<Record<string, unknown>>)
-        .map((w) => {
-          const pid = str(w.primitiveId || w.id);
-          const net = str(w.net);
-          return {
-            primitiveId: pid,
-            ...(net ? { net } : {}),
-            line: w.line,
-          };
-        })
-        .filter((w) => {
-          if (!w.primitiveId) return false;
-          if (!filterLower) return true;
-          return `${w.primitiveId} ${w.net ?? ''}`.toLowerCase().includes(filterLower);
-        })
-        .slice(0, limit)
-    : undefined;
+  const MAX_SUMMARY_WIRES = 2000;
+  let wiresMatchedCount: number | undefined;
+  let wiresSummary:
+    | Array<{ primitiveId: string; net?: string; line: unknown }>
+    | undefined;
+
+  if (includeWires) {
+    const parsedWires = (rawWires as Array<Record<string, unknown>>)
+      .map((w) => {
+        const pid = str(w.primitiveId || w.id);
+        const net = str(w.net);
+        return {
+          primitiveId: pid,
+          net,
+          line: w.line,
+          segs: extractSummaryWireSegments(w.line),
+        };
+      })
+      .filter((w) => Boolean(w.primitiveId));
+
+    const wireTouchesPt = (segs: Array<[Point2D, Point2D]>, pt: Point2D, tol = 1.5) =>
+      segs.some(([a, b]) => pointOnSegment(pt, a, b, tol));
+
+    let matchedWires = parsedWires;
+
+    if (filterLower) {
+      // Match wires by explicit `wire.net` / `primitiveId` AND also propagate from matching
+      // `netflag`/`netport` coordinates (EasyEDA Pro leaves `wire.net === ""` on flag-driven power trunks!).
+      const seedIds = new Set<string>();
+      for (const w of parsedWires) {
+        if (`${w.primitiveId} ${w.net}`.toLowerCase().includes(filterLower)) {
+          seedIds.add(w.primitiveId);
+        }
+      }
+      const flagPortAnchorPts: Point2D[] = [];
+      const matchingFlagPorts = rawComps.filter((c) => {
+        const t = str(c.componentType).toLowerCase();
+        if (t !== 'netflag' && t !== 'netport') return false;
+        const net = (str(c.net) || str(c.name)).toLowerCase();
+        return Boolean(net && net.includes(filterLower));
+      });
+      for (const fp of matchingFlagPorts) {
+        const fx = Number(fp.x);
+        const fy = Number(fp.y);
+        if (Number.isFinite(fx) && Number.isFinite(fy)) {
+          flagPortAnchorPts.push({ x: roundHalf(fx), y: roundHalf(fy) });
+        }
+      }
+      // For up to 30 matching NetPorts, also query actual pin tips (NetPort origin can differ from wire tip)
+      const matchingPorts = matchingFlagPorts
+        .filter((c) => str(c.componentType).toLowerCase() === 'netport' && Boolean(str(c.primitiveId)))
+        .slice(0, 30);
+      if (matchingPorts.length > 0) {
+        const portPinRes = await Promise.allSettled(
+          matchingPorts.map((c) =>
+            bridge.callEda('sch_PrimitiveComponent.getAllPinsByPrimitiveId', [str(c.primitiveId)], 4000),
+          ),
+        );
+        for (const r of portPinRes) {
+          if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue;
+          for (const p of r.value as Array<Record<string, unknown>>) {
+            const px = Number(p.x);
+            const py = Number(p.y);
+            if (Number.isFinite(px) && Number.isFinite(py)) {
+              flagPortAnchorPts.push({ x: roundHalf(px), y: roundHalf(py) });
+            }
+          }
+        }
+      }
+      if (flagPortAnchorPts.length > 0) {
+        for (const w of parsedWires) {
+          if (seedIds.has(w.primitiveId)) continue;
+          if (flagPortAnchorPts.some((pt) => wireTouchesPt(w.segs, pt))) {
+            seedIds.add(w.primitiveId);
+          }
+        }
+        // Connected-component propagation along touching wire endpoints & T-junctions (both directions!)
+        let changed = true;
+        while (changed) {
+          changed = false;
+          const frontierPts: Point2D[] = [];
+          const frontierSegs: Array<[Point2D, Point2D]> = [];
+          for (const w of parsedWires) {
+            if (!seedIds.has(w.primitiveId)) continue;
+            for (const [a, b] of w.segs) {
+              frontierPts.push(a, b);
+              frontierSegs.push([a, b]);
+            }
+          }
+          if (frontierSegs.length === 0) break;
+          for (const w of parsedWires) {
+            if (seedIds.has(w.primitiveId)) continue;
+            const touched =
+              frontierPts.some((pt) => wireTouchesPt(w.segs, pt)) ||
+              w.segs.some(
+                ([a, b]) => wireTouchesPt(frontierSegs, a) || wireTouchesPt(frontierSegs, b),
+              );
+            if (touched) {
+              seedIds.add(w.primitiveId);
+              changed = true;
+            }
+          }
+        }
+      }
+      matchedWires = matchedWires.filter((w) => seedIds.has(w.primitiveId));
+    }
+
+    if (effectiveRegion) {
+      matchedWires = matchedWires.filter((w) => wireIntersectsBBox(w.segs, effectiveRegion!));
+    }
+
+    if (filterLower || effectiveRegion) {
+      wiresMatchedCount = matchedWires.length;
+    }
+    wiresSummary = matchedWires.slice(0, MAX_SUMMARY_WIRES).map((w) => ({
+      primitiveId: w.primitiveId,
+      ...(w.net ? { net: w.net } : {}),
+      line: w.line,
+    }));
+  }
 
   const parsedTextCoords = rawTexts
     .map((t) => {
@@ -370,15 +719,22 @@ export async function getSchematicPageSummary(
       : null,
     canvas,
     counts: {
-      parts_total: parts.length,
+      parts_total: partsOnPageTotal,
+      ...(filterLower || effectiveRegion ? { parts_matched: parts.length } : {}),
       parts_returned: Math.min(parts.length, limit),
       dnp_parts_on_page: dnpParts.length,
       netflags_unique: netflagMap.size,
       netports_unique: netports.length,
+      ...(shortFlags.length > 0 ? { short_flags: shortFlags.length } : {}),
       wires: rawWires.length,
+      ...(wiresMatchedCount !== undefined ? { wires_matched: wiresMatchedCount } : {}),
+      ...(wiresSummary ? { wires_returned: wiresSummary.length } : {}),
       texts: texts.length,
       rects: rects.length,
     },
+    ...(effectiveRegion ? { region: effectiveRegion } : {}),
+    ...(resolvedPins.length > 0 ? { resolved_pins: resolvedPins } : {}),
+    ...(spatialWarning ? { warning: spatialWarning } : {}),
     ...(dnpParts.length > 0
       ? {
           dnp_parts_on_page: dnpParts,
@@ -404,6 +760,13 @@ export async function getSchematicPageSummary(
         ...(includeCoords ? { instances: entry.instances } : {}),
       })),
     netports,
+    ...(shortFlags.length > 0
+      ? {
+          short_flags: shortFlags,
+          short_flags_note:
+            'short_flags 为嘉立创原生零 BOM 短接标志（short_symbol，不进入 BOM/PCB，实时网表将其两端别名合并为同一主网名属正常行为）。',
+        }
+      : {}),
     ...(wiresSummary ? { wires: wiresSummary } : {}),
     ...(rects.length > 0 ? { rects } : {}),
     texts,

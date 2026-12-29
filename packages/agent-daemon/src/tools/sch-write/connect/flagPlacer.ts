@@ -42,6 +42,7 @@ export async function placeSinglePinFlag(
   bendYOpt?: number,
   lockOrientation = false,
   forcedDir?: 0 | 90 | 180 | 270,
+  onWireAxis?: 'H' | 'V',
 ): Promise<void> {
   const effectiveDir = !ep.hasPinDirection && forcedDir !== undefined ? forcedDir : ep.rotation;
   const vec = dirVectorFromRotation(effectiveDir);
@@ -58,6 +59,8 @@ export async function placeSinglePinFlag(
 
   // Explicit coordinate anchor (`at: "x,y"` / `on_wire`) with optional forced orientation:
   // place cleanly at the requested coordinate (or short stub along `forcedDir`) without flying away!
+  // Guardrail for `on_wire` on a VERTICAL wire with an upright/downward flag (`anchorDir=90|270`) and no explicit `stub=0`:
+  // route a crisp side L-branch (`±20` horizontal + `±20` vertical) so the vertical wire NEVER pierces straight through the flag T-bar!
   if (!ep.hasPinDirection && kind !== 'NET') {
     const anchorDir =
       forcedDir !== undefined
@@ -69,6 +72,35 @@ export async function placeSinglePinFlag(
       lockOrientation && forcedDir !== undefined
         ? flagRotationAlongWire(kind, forcedDir)
         : resolveAlignedFlagRot(ctx, kind, anchorDir, rotOpt, true, sourceLabel, net, lockOrientation);
+
+    if (onWireAxis === 'V' && (anchorDir === 90 || anchorDir === 270) && stubOpt === undefined) {
+      const vSign = anchorDir === 90 ? 1 : -1;
+      for (const hStep of [30, -30, 40, -40, 20, -20, 50, -50]) {
+        const corner: Point2D = { x: roundHalf(ep.x + hStep), y: ep.y };
+        for (const vStep of [20, 30, 40]) {
+          const tip: Point2D = { x: corner.x, y: roundHalf(ep.y + vSign * vStep) };
+          if (!isPointInsideSheet(ctx, corner.x, corner.y) || !isPointInsideSheet(ctx, tip.x, tip.y)) continue;
+          if (
+            segmentClearForStub(ctx, [ep], ep, corner, net) &&
+            segmentClearForStub(ctx, [ep, corner], corner, tip, net) &&
+            !hasFlagCollision(ctx, [ep, corner], kind, tip.x, tip.y, anchorRot, net)
+          ) {
+            await createWireSeg(
+              ctx,
+              [
+                [ep.x, ep.y, corner.x, corner.y],
+                [corner.x, corner.y, tip.x, tip.y],
+              ],
+              undefined,
+              net,
+            );
+            await createFlagAt(ctx, kind, net, tip.x, tip.y, anchorRot, sourceLabel, anchorDir === 90);
+            return;
+          }
+        }
+      }
+    }
+
     const anchorVec = dirVectorFromRotation(anchorDir);
     const tx = roundHalf(ep.x + anchorVec.dx * stubLen);
     const ty = roundHalf(ep.y + anchorVec.dy * stubLen);
@@ -157,6 +189,11 @@ export async function placeSinglePinFlag(
     );
     const extendedCornerStubs = [100, 120, 140, 160, 180, 200];
 
+    const pinMetaLocal = ctx.pinByCoordKey.get(`${ep.x},${ep.y}`);
+    const sideKeyLocal = pinMetaLocal ? `${pinMetaLocal.primitiveId}:${normalizeRotation90(ep.rotation)}` : '';
+    const sidePinsLocal = sideKeyLocal ? (ctx.pinsByCompSide.get(sideKeyLocal) ?? []) : [];
+    const isDenseMultiPinSide = sidePinsLocal.length >= 10;
+
     const attempt = async (
       bends: number[],
       forbidForeignCross: boolean,
@@ -221,8 +258,62 @@ export async function placeSinglePinFlag(
       if (await attempt(effectiveUpright, false, true, true, extendedCornerStubs)) return true;
     }
 
+    // Pass 3c (dense multi-pin IC sides, e.g. 69-pin PMIC with 10 distinct LDO power pins on one edge):
+    // build a clean outer upright staircase (first trying wider mid-side lanes 220..400 with short/medium risers,
+    // then full sky/floor-clearing risers above/below the IC edge) with ZERO flag/port/text box cuts,
+    // eliminating ugly 90° sideways power flags on crowded IC sides!
+    if (isDenseMultiPinSide) {
+      const ownerObsLocal = pinMetaLocal
+        ? ctx.obstacles.find((o) => o.primitiveId === pinMetaLocal.primitiveId)
+        : undefined;
+      const sideMaxY = Math.max(
+        ownerObsLocal?.bodyBBox.maxY ?? ep.y,
+        ...sidePinsLocal.map((p) => p.y),
+      );
+      const sideMinY = Math.min(
+        ownerObsLocal?.bodyBBox.minY ?? ep.y,
+        ...sidePinsLocal.map((p) => p.y),
+      );
+      const sign = wantUp ? 1 : -1;
+      const midBends = [100, 120, 140, 160, 180, 200].map((v) => sign * v);
+      const wideOuterStubs = [220, 240, 260, 280, 300, 320, 340, 360, 380, 400, 420, 440, 460, 480, 500, 520, 540, 560];
+      // 3c-1: Keep compact bends in outer lanes (e.g. lower-side pins like U8.33 VCC_3V0_TOUCH stay tidy!)
+      if (await attempt([...effectiveUpright, ...midBends], false, true, true, wideOuterStubs)) return true;
+      if (await attempt(midBends, false, true, true, extendedCornerStubs)) return true;
+
+      // 3c-2: Full sky (VCC) / floor (GND) staircase clearing the IC top/bottom edge
+      const clearDist = wantUp
+        ? Math.max(20, Math.ceil((sideMaxY + 20 - ep.y) / 10) * 10)
+        : Math.max(20, Math.ceil((ep.y - (sideMinY - 20)) / 10) * 10);
+      const skyBends = Array.from(
+        new Set(
+          [0, 20, 40, 60, 80, 100, 130, 160, 190, 220, 260, 300]
+            .map((off) => sign * (clearDist + off))
+            .filter((d) => Math.abs(d) >= 20),
+        ),
+      );
+      const stairStubs = [
+        40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240, 260, 280, 300, 320, 340, 360, 380, 400,
+        420, 440, 460, 480, 500, 520, 540, 560,
+        30, 50, 70, 90, 110, 130, 150, 170, 190, 210, 230, 250, 270, 290, 310, 330, 350, 370, 390,
+        410, 430, 450, 470, 490, 510, 530, 550,
+      ];
+      if (await attempt(skyBends, false, true, true, stairStubs)) return true;
+      // 3c-3: Last-resort upright staircase relaxing only component text check (still zero flag/port cuts & upright!)
+      if (await attempt([...effectiveUpright, ...midBends, ...skyBends], false, true, false, stairStubs)) {
+        return true;
+      }
+    }
+
     // Pass 4: Last resort upright (zero hard electrical collisions)
     if (allowLooseFallback && (await attempt(effectiveUpright, false, false, false))) return true;
+    if (
+      allowLooseFallback &&
+      isDenseMultiPinSide &&
+      (await attempt(effectiveUpright, false, false, false, extendedCornerStubs))
+    ) {
+      return true;
+    }
 
     return false;
   };
@@ -769,11 +860,12 @@ export async function placeFlagEndpoints(
   bendYOpt?: number,
   lockOrientation = false,
   forcedDir?: 0 | 90 | 180 | 270,
+  onWireAxis?: 'H' | 'V',
 ): Promise<void> {
   const label = rawRefs.join(',');
   for (const ep of resolved) checkSymbolNet(ctx, ep, net);
   if (resolved.length === 1) {
-    await placeSinglePinFlag(ctx, resolved[0], net, kind, stubOpt, rotOpt, label, bendYOpt, lockOrientation, forcedDir);
+    await placeSinglePinFlag(ctx, resolved[0], net, kind, stubOpt, rotOpt, label, bendYOpt, lockOrientation, forcedDir, onWireAxis);
     return;
   }
 
@@ -871,7 +963,7 @@ export async function placeFlagEndpoints(
   }
 
   for (const [rot, side] of byRot) {
-    const groups = localGroups(ctx, side, rot, true);
+    const groups = localGroups(ctx, side, rot, true, kind !== 'NET');
     // For horizontal-exit multi-pin sides, order unmerged individual pins along their escape direction
     // so inner lanes never create nested crossings (VCC high-Y first; GND low-Y first).
     if (rot === 0 || rot === 180) {

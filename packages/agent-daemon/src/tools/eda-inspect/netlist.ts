@@ -660,7 +660,7 @@ const RPC_TIMEOUT_RE = /REQUEST_TIMEOUT|timed\s*out|超时/i;
  */
 export async function fetchAllSchematicComponents(
   bridge: EdaBridge,
-  opts: { timeoutMs?: number; types?: Array<'part' | 'netflag' | 'netport' | 'sheet'> } = {},
+  opts: { timeoutMs?: number; types?: Array<'part' | 'netflag' | 'netport' | 'sheet' | 'short_symbol'> } = {},
 ): Promise<Array<Record<string, unknown>>> {
   const timeoutMs = opts.timeoutMs ?? SCH_GET_ALL_TIMEOUT_MS;
   try {
@@ -673,7 +673,7 @@ export async function fetchAllSchematicComponents(
     if (!RPC_TIMEOUT_RE.test(msg)) throw err;
 
     // Fallback: enumerate primitive IDs by component type and fetch in small parallel batches
-    const types = opts.types ?? ['part', 'netflag', 'netport', 'sheet'];
+    const types = opts.types ?? ['part', 'netflag', 'netport', 'sheet', 'short_symbol'];
     const idSet = new Set<string>();
     for (const t of types) {
       try {

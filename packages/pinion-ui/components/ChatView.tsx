@@ -1155,6 +1155,7 @@ export function ChatView({
               )}
               <MessageList
                 messages={windowedBaseMessages}
+                sessionId={sessionId}
                 indexOffset={windowStart}
                 totalCount={totalBaseMessages}
                 toolResults={s.toolResults}
@@ -1222,6 +1223,9 @@ export function ChatView({
               totalCount={s.dialogs.length}
               onAnswer={(id, p) => {
                 void s.answerDialog(id, p).then(() => onDialogActivityRef.current?.());
+              }}
+              onPauseAfk={(id) => {
+                void s.pauseDialogAfk(id);
               }}
             />
           )}

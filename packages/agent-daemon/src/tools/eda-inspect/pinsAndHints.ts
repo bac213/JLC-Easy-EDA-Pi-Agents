@@ -1,5 +1,5 @@
 import type { EdaBridge } from '../../bridge/edaBridge.js';
-import { getSymbolGeometry } from '../edaGeometry.js';
+import { getSymbolGeometry, resolveShortFlagRef } from '../edaGeometry.js';
 import {
   fetchAllSchematicComponents,
   getParsedNetlist,
@@ -165,19 +165,23 @@ export async function getComponentPins(
           r.status === 'fulfilled' && Boolean(r.value) && typeof r.value === 'object',
       )
       .map((r) => r.value)
-      .filter((c) => str(c.componentType) === 'part' || Boolean(str(c.designator)));
+      .filter((c) => {
+        const ct = str(c.componentType).toLowerCase();
+        return ct === 'part' || ct === 'short_symbol' || Boolean(str(c.designator));
+      });
     if (directHits.length > 0) {
       targets = directHits;
     }
   }
   if (targets.length === 0) {
-    const rawComps = await fetchAllSchematicComponents(bridge, { types: ['part'] });
+    const rawComps = await fetchAllSchematicComponents(bridge, { types: ['part', 'short_symbol'] });
     const comps = Array.isArray(rawComps) ? rawComps : [];
     targets = comps.filter((c) => {
-      if (str(c.componentType) !== 'part') return false;
+      const ct = str(c.componentType).toLowerCase();
+      if (ct !== 'part' && ct !== 'short_symbol') return false;
       const id = str(c.primitiveId);
-      const des = str(c.designator).toUpperCase();
-      return wantedIds.has(id) || wantedDes.has(des);
+      const des = (str(c.designator) || (ct === 'short_symbol' ? (resolveShortFlagRef(id) ?? '') : '')).toUpperCase();
+      return wantedIds.has(id) || (des.length > 0 && wantedDes.has(des));
     });
   }
 
@@ -262,16 +266,17 @@ export async function getComponentPins(
   const results = await Promise.all(
     targets.slice(0, 20).map(async (comp) => {
       const primitiveId = str(comp.primitiveId);
-      const designator = str(comp.designator);
+      const isShortSym = str(comp.componentType).toLowerCase() === 'short_symbol';
+      const designator = str(comp.designator) || (isShortSym ? (resolveShortFlagRef(primitiveId) ?? primitiveId) : '');
       const rawPins = (await bridge.callEda(
         'sch_PrimitiveComponent.getAllPinsByPrimitiveId',
         [primitiveId],
         8000,
       )) as Array<Record<string, unknown>> | undefined;
 
-      const nlComp = nl?.components.find(
-        (c) => c.designator.toUpperCase() === designator.toUpperCase(),
-      );
+      const nlComp = !isShortSym
+        ? nl?.components.find((c) => c.designator.toUpperCase() === designator.toUpperCase())
+        : undefined;
       const nlPinNet = new Map<string, string>();
       if (nlComp) {
         for (const p of nlComp.pins) nlPinNet.set(p.number, p.net);
@@ -297,17 +302,27 @@ export async function getComponentPins(
         comp.otherProperty && typeof comp.otherProperty === 'object'
           ? (comp.otherProperty as Record<string, unknown>)
           : {};
-      const pop = resolvePopulateFlags(
-        comp.addIntoBom ?? other['Add into BOM'],
-        comp.addIntoPcb ?? other['Convert to PCB'],
-        str(other['Value']),
-        str(comp.manufacturerId) || str(comp.name),
-      );
+      const pop = isShortSym
+        ? { addIntoBom: false, addIntoPcb: false, dnp: false, populateStatus: undefined }
+        : resolvePopulateFlags(
+            comp.addIntoBom ?? other['Add into BOM'],
+            comp.addIntoPcb ?? other['Convert to PCB'],
+            str(other['Value']),
+            str(comp.manufacturerId) || str(comp.name),
+          );
 
-      const subPart = str(comp.subPartName) || undefined;
+      const subPart = !isShortSym ? (str(comp.subPartName) || undefined) : undefined;
       return {
         designator,
         primitiveId,
+        ...(isShortSym
+          ? {
+              short_flag: true,
+              add_into_bom: false,
+              add_into_pcb: false,
+              note: '原生零 BOM 短接标志（short_symbol，不进入 BOM/PCB）',
+            }
+          : {}),
         ...(subPart ? { sub_part: subPart } : {}),
         x: comp.x,
         y: comp.y,

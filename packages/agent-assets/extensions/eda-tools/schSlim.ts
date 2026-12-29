@@ -235,6 +235,7 @@ export function slimSchematicSummaryResult(
     cwd: string;
     sessionId?: string;
     filter?: string;
+    hasSpatialFilter?: boolean;
     includeCoords?: boolean;
     includeWires?: boolean;
     limit?: number;
@@ -277,10 +278,15 @@ export function slimSchematicSummaryResult(
     (sum, p) => sum + asArr(asObj(p)?.instances).length,
     0,
   );
+  const isTargetedFilter = Boolean(
+    (opts.filter && opts.filter.trim().length > 0) || opts.hasSpatialFilter,
+  );
+  const wireInlineCap = isTargetedFilter && opts.includeWires !== false ? 60 : 15;
+  const flagPortInlineCap = opts.hasSpatialFilter ? 48 : 24;
   const wantsDropPartDesc = partsRaw.some((p) => Boolean(asObj(p)?.desc));
-  const wantsTruncateFlags = totalFlagInstances > (hasCoords ? 24 : 0) && totalFlagInstances > 0;
-  const wantsTruncatePorts = totalPortInstances > (hasCoords ? 24 : 0) && totalPortInstances > 0;
-  const wantsTruncateWires = wiresRaw.length > 15;
+  const wantsTruncateFlags = totalFlagInstances > (hasCoords ? flagPortInlineCap : 0) && totalFlagInstances > 0;
+  const wantsTruncatePorts = totalPortInstances > (hasCoords ? flagPortInlineCap : 0) && totalPortInstances > 0;
+  const wantsTruncateWires = wiresRaw.length > wireInlineCap;
   const wantsTruncateTexts = textsRaw.length > 12;
   const hasLossyReduction =
     wantsDropPartDesc || wantsTruncateFlags || wantsTruncatePorts || wantsTruncateWires || wantsTruncateTexts;
@@ -326,7 +332,7 @@ export function slimSchematicSummaryResult(
       })
     : "";
 
-  const isFiltered = Boolean(opts.filter && opts.filter.trim().length > 0);
+  const isFiltered = isTargetedFilter;
   const prev = !isFiltered && pageId.key ? state.summaryByPage.get(pageId.key) : undefined;
   // Require explicit `hasPartsField` so a response missing `parts` never produces fake `parts_removed`
   const canDelta =
@@ -355,6 +361,10 @@ export function slimSchematicSummaryResult(
     ok: result.ok ?? true,
     ...(result.page !== undefined ? { page: result.page } : {}),
     ...(result.counts !== undefined ? { counts: result.counts } : {}),
+    ...(result.region !== undefined ? { region: result.region } : {}),
+    ...(Array.isArray(result.resolved_pins) && result.resolved_pins.length > 0
+      ? { resolved_pins: result.resolved_pins }
+      : {}),
     ...(!resultComplete ? { partial: true } : {}),
   };
 

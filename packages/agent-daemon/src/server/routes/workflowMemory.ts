@@ -4,7 +4,7 @@ import { InvalidJsonBodyError } from '../httpHelpers.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { readModuleArtifactSummary, readPlanFiles, savePlanFiles, setPlanTaskStatus, submitModuleArtifact } from '../../tools/workflowService.js';
+import { readModuleArtifactSummary, readPlanFiles, savePlanFiles, setPlanTaskStatus, submitModuleArtifact, syncModuleBlueprint, type ModuleBlueprintSyncPatch } from '../../tools/workflowService.js';
 import { getPartsMemoryService } from '../../tools/partsMemoryService.js';
 import { getLessonSkillStore } from '../../tools/lessonSkillStore.js';
 
@@ -82,6 +82,45 @@ export async function handleWorkflowMemoryRoutes(
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (urlPath === '/api/workflow/module/sync-blueprint' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const rbac = reqCtx.enforceAgentRbac({
+          allowedRoles: ['audit', 'orchestrator', 'general'],
+          body,
+        });
+        if (!rbac.ok) return true;
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        const taskId = typeof body.task_id === 'string' ? body.task_id.trim() : '';
+        // Derive caller role from verified RBAC identity (fail-closed to 'audit' so BOM lock cannot be spoofed!)
+        const rawVerifiedRole =
+          rbac.resolved.identity?.canonicalStageRole ??
+          rbac.resolved.identity?.role ??
+          (typeof body.role === 'string' ? body.role.trim().toLowerCase() : 'audit');
+        const effectiveRole =
+          rawVerifiedRole === 'orchestrator' || rawVerifiedRole === 'general'
+            ? rawVerifiedRole
+            : 'audit';
+        const patch =
+          body.patch && typeof body.patch === 'object' && !Array.isArray(body.patch)
+            ? (body.patch as ModuleBlueprintSyncPatch)
+            : undefined;
+        const result = await syncModuleBlueprint(cwd, {
+          task_id: taskId,
+          role: effectiveRole,
+          circuit_yaml: typeof body.circuit_yaml === 'string' ? body.circuit_yaml : undefined,
+          patch,
+          summary: typeof body.summary === 'string' ? body.summary : undefined,
+        });
+        sendJson(result.ok ? 200 : 400, result);
+      } catch (err) {
+        const status = err instanceof InvalidJsonBodyError || err instanceof SyntaxError ? 400 : 500;
+        sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return true;
     }

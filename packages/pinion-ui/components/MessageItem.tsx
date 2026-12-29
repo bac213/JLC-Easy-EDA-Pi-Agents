@@ -1,8 +1,10 @@
 "use client";
 
 import { memo, useMemo, useRef } from "react";
-import { AlertTriangle, Undo2, User, Zap } from "lucide-react";
+import { AlertTriangle, FileArchive, FileSpreadsheet, FileText, Undo2, User, Zap } from "lucide-react";
 import { useSmoothText, useStreamFadeReveal } from "@/hooks/useSmoothStream";
+import { parseAttachedFilesFromMessage } from "@/lib/attachments";
+import { rawFileUrl } from "@/lib/file-browser";
 import {
   extractCotPlanBlocks,
   hasUnclosedCotPlanTag,
@@ -78,6 +80,7 @@ function userText(m: AgentMessage): { text: string; hasImage: boolean } {
 export interface MessageItemProps {
   message: AgentMessage;
   messageIndex?: number;
+  sessionId?: string;
   toolResults: Map<string, AgentMessage>;
   toolLive: Record<string, { name: string; text: string }>;
   streaming?: boolean;
@@ -100,6 +103,7 @@ function areMessageItemPropsEqual(prev: MessageItemProps, next: MessageItemProps
   if (
     prev.message !== next.message ||
     prev.messageIndex !== next.messageIndex ||
+    prev.sessionId !== next.sessionId ||
     prev.streaming !== next.streaming ||
     prev.canRewind !== next.canRewind ||
     prev.onRewindMessage !== next.onRewindMessage ||
@@ -148,6 +152,7 @@ function areMessageItemPropsEqual(prev: MessageItemProps, next: MessageItemProps
 export const MessageItem = memo(function MessageItem({
   message,
   messageIndex,
+  sessionId,
   toolResults,
   toolLive,
   streaming,
@@ -173,6 +178,7 @@ export const MessageItem = memo(function MessageItem({
 
   if (role === "user") {
     const { text, hasImage } = userText(message);
+    const { bodyText, attachments } = parseAttachedFilesFromMessage(text);
     return (
       <div className={cn("msg-user-enter group flex justify-end", settled && "chat-msg-settled")}>
         <div
@@ -196,7 +202,66 @@ export const MessageItem = memo(function MessageItem({
               You
             </span>
           </div>
-          <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-fg">{text}</div>
+          {bodyText && (
+            <div className="whitespace-pre-wrap text-[14px] leading-relaxed text-fg">{bodyText}</div>
+          )}
+          {attachments.length > 0 && (
+            <div className={cn("flex flex-wrap gap-1.5", bodyText && "mt-2")}>
+              {attachments.map((att, idx) => {
+                const isPdf = att.kind === "pdf";
+                const isOffice = att.kind === "office";
+                const isArchive = att.kind === "archive";
+                const href = sessionId ? rawFileUrl(sessionId, att.relPath) : undefined;
+                const inner = (
+                  <>
+                    {isOffice ? (
+                      <FileSpreadsheet size={13} className="shrink-0 text-success" />
+                    ) : isArchive ? (
+                      <FileArchive size={13} className="shrink-0 text-warning" />
+                    ) : (
+                      <FileText
+                        size={13}
+                        className={cn("shrink-0", isPdf ? "text-danger" : "text-accent")}
+                      />
+                    )}
+                    <span className="max-w-[200px] truncate font-medium text-fg">{att.name}</span>
+                    <span className="font-mono text-[10px] text-fg-subtle">
+                      {[
+                        att.pageCount ? `${att.pageCount}p` : null,
+                        att.lineCount ? `${att.lineCount}L` : null,
+                        att.sizeLabel ?? null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    {att.likelyScanned && (
+                      <span className="rounded bg-warning/20 px-1 py-px text-[9.5px] text-warning">
+                        扫描件
+                      </span>
+                    )}
+                  </>
+                );
+                const chipCls =
+                  "inline-flex items-center gap-1.5 rounded-lg border border-line-strong/80 bg-panel/80 px-2 py-1 text-[11.5px] transition hover:border-accent/50 hover:bg-raised";
+                return href ? (
+                  <a
+                    key={`${att.relPath}-${idx}`}
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={att.relPath}
+                    className={chipCls}
+                  >
+                    {inner}
+                  </a>
+                ) : (
+                  <span key={`${att.relPath}-${idx}`} title={att.relPath} className={chipCls}>
+                    {inner}
+                  </span>
+                );
+              })}
+            </div>
+          )}
           {hasImage && (
             <div className="mt-1.5 text-[11px] text-fg-subtle">+ attached image(s)</div>
           )}

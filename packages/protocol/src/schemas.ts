@@ -247,7 +247,19 @@ export const CustomDeviceSpecSchema = z.object({
 });
 export type CustomDeviceSpec = z.infer<typeof CustomDeviceSpecSchema>;
 
-export const ComponentSpecSchema = z.object({
+export const ComponentSpecSchema = z.preprocess((val) => {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return val;
+  const obj = val as Record<string, unknown>;
+  const isShortFlag =
+    obj.short_flag === true ||
+    (typeof obj.short_flag === 'string' && /^(true|yes|1)$/i.test(obj.short_flag.trim())) ||
+    (typeof obj.lcsc === 'string' && obj.lcsc.trim().toUpperCase() === 'SHORT_FLAG') ||
+    (typeof obj.eda_device_uuid === 'string' && obj.eda_device_uuid.trim().toUpperCase() === 'SHORT_CIRCUIT_FLAG');
+  if (isShortFlag && (obj.pkg == null || String(obj.pkg).trim() === '')) {
+    return { ...obj, pkg: 'SHORT_FLAG' };
+  }
+  return val;
+}, z.object({
   ref: z.string().min(1),
   part: coerceOptionalString,
   value: coerceOptionalString,
@@ -259,10 +271,11 @@ export const ComponentSpecSchema = z.object({
   pkg: coercePkgString,
   dnp: coerceOptionalBool,
   is_basic: coerceOptionalBool,
+  short_flag: coerceOptionalBool,
   pins: coerceStringRecord,
   datasheet_refs: coerceOptionalStringArray,
   note: coerceOptionalString,
-});
+}));
 export type ComponentSpec = z.infer<typeof ComponentSpecSchema>;
 
 export const CircuitYamlSchema = z.object({
@@ -272,6 +285,10 @@ export const CircuitYamlSchema = z.object({
   ports: z.preprocess((v) => (v == null ? [] : v), z.array(PortSpecSchema)).default([]),
   components: z.preprocess((v) => (v == null ? [] : v), z.array(ComponentSpecSchema)).default([]),
   nets: coerceNetsRecord.default({}),
+  net_aliases: z.preprocess(
+    (v) => (v == null ? undefined : v),
+    z.record(z.string(), coerceStringArray).optional(),
+  ),
   waivers: coerceStringRecord,
 });
 export type CircuitYaml = z.infer<typeof CircuitYamlSchema>;

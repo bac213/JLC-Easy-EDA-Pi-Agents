@@ -21,6 +21,7 @@ import {
 import { LOCALE_OPTIONS, type Locale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { AgentModelsSection } from "./AgentModelsSection";
+import { AfkSettingsSection } from "./AfkSettingsSection";
 import { AppearanceSettingsSection } from "./AppearanceSettingsSection";
 import { AttentionSettingsSection } from "./AttentionSettingsSection";
 import { useI18n } from "./I18nProvider";
@@ -616,6 +617,9 @@ export function SettingsModal({
 
                 {/* ACK notification & sound preferences */}
                 <AttentionSettingsSection />
+
+                {/* AFK unattended auto-decision mode */}
+                <AfkSettingsSection onFeedback={showToast} />
 
                 {/* Config path info */}
                 {piHome && (

@@ -154,9 +154,14 @@ export const MESSAGES = {
     "newModal.createFailed": "创建会话失败",
 
     // Composer
-    "composer.placeholderIdle": "输入任意内容…（Shift+Enter 换行，/ 命令，@ 文件）",
+    "composer.placeholderIdle": "输入任意内容…（Shift+Enter 换行，/ 命令，@ 文件，支持拖拽/粘贴 PDF 与图片）",
     "composer.placeholderStreaming": "代理正在工作中… 输入可随时纠偏或追加排队（Enter）",
     "composer.attachImages": "添加图片附件",
+    "composer.attachFiles": "添加文件或图片（支持 PDF / 图片 / BOM / 文档，也可直接拖拽或粘贴）",
+    "composer.dropHint": "松开鼠标即可附加 PDF、图片、BOM 或工程文档",
+    "composer.uploading": "正在上传并解析…",
+    "composer.pdfParsed": "已提取文本",
+    "composer.pdfScanned": "疑似扫描件",
     "composer.steer": "即时纠偏",
     "composer.followUp": "排队追问",
     "composer.steeringCount": "{count} 条纠偏中",
@@ -406,6 +411,21 @@ export const MESSAGES = {
     "ack.titleFlashDesc": "在浏览器标签上显示待确认数量。",
     "ack.soundOn": "ACK 提示音已开启（点击静音）",
     "ack.soundOff": "ACK 提示音已静音（点击开启）",
+
+    // AFK / Auto-Decision Mode
+    "afk.settingsTitle": "挂机模式",
+    "afk.settingsDesc": "开启后，ask_user / 确认弹窗在超过设定时长仍未人工处理时，自动采纳推荐选项继续推进。",
+    "afk.enable": "启用挂机模式",
+    "afk.enableDesc": "默认关闭；未标注推荐项时自动选择首个候选方案（纯文本输入等待人工）。",
+    "afk.timeout": "确认等待时长",
+    "afk.timeoutDesc": "弹窗出现后等待多少秒再自动提交推荐项（5～3600 秒，默认 60 秒）。",
+    "afk.secondsUnit": "秒",
+    "afk.recommended": "推荐",
+    "afk.autoIn": "挂机 {sec}s 后选推荐",
+    "afk.pauseAuto": "暂停",
+    "afk.paused": "已暂停本次自动提交",
+    "afk.pillActive": "挂机 {sec}s",
+    "afk.pillTitle": "挂机模式已开启（{sec} 秒无操作自动选推荐）· 点击前往设置",
 
     // Appearance, Liquid Glass & Motion
     "appearance.tab": "外观与动效",
@@ -661,9 +681,14 @@ export const MESSAGES = {
     "newModal.model": "Model (optional)",
     "newModal.createFailed": "Failed to create session",
 
-    "composer.placeholderIdle": "Ask anything…  (Shift+Enter for newline, / commands, @ files)",
+    "composer.placeholderIdle": "Ask anything… (Shift+Enter for newline, / commands, @ files, drop or paste PDFs & images)",
     "composer.placeholderStreaming": "Agent is working… type to steer or queue a follow-up (Enter)",
     "composer.attachImages": "Attach images",
+    "composer.attachFiles": "Attach files or images (PDF, images, BOM, docs — or drag-drop / paste)",
+    "composer.dropHint": "Drop PDF, images, BOM or docs to attach",
+    "composer.uploading": "Uploading & extracting…",
+    "composer.pdfParsed": "Extracted",
+    "composer.pdfScanned": "Likely scanned",
     "composer.steer": "Steer",
     "composer.followUp": "Follow-up",
     "composer.steeringCount": "{count} steering",
@@ -907,6 +932,21 @@ export const MESSAGES = {
     "ack.titleFlashDesc": "Show the number of open requests in the browser tab.",
     "ack.soundOn": "ACK sound on (click to mute)",
     "ack.soundOff": "ACK sound muted (click to unmute)",
+
+    // AFK / Auto-Decision Mode
+    "afk.settingsTitle": "AFK Auto-Decision Mode",
+    "afk.settingsDesc": "Automatically select the recommended option when an ask_user or confirmation prompt stays unanswered past the timeout.",
+    "afk.enable": "Enable AFK Mode",
+    "afk.enableDesc": "Off by default; falls back to the first option if none is marked recommended (free-text inputs still wait).",
+    "afk.timeout": "Confirmation delay",
+    "afk.timeoutDesc": "Seconds to wait before auto-submitting the recommended choice (5–3600s, default 60s).",
+    "afk.secondsUnit": "s",
+    "afk.recommended": "Recommended",
+    "afk.autoIn": "Auto-pick in {sec}s",
+    "afk.pauseAuto": "Hold",
+    "afk.paused": "Auto-confirm paused for this prompt",
+    "afk.pillActive": "AFK {sec}s",
+    "afk.pillTitle": "AFK mode active ({sec}s delay) · Click to open Settings",
 
     // Appearance, Liquid Glass & Motion
     "appearance.tab": "Appearance",

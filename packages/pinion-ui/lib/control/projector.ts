@@ -200,6 +200,41 @@ export function pushPiEvent(p: Projector, ev: WireEvent): SessionEvent[] {
       return [];
     }
 
+    case "extension_ui_resolved": {
+      const id = str(ev.id);
+      if (id) {
+        view.dialogs = view.dialogs.filter((d) => d.id !== id);
+      }
+      const out: SessionEvent[] = id ? [{ type: "dialog.resolved", id }] : [];
+      if (ev.auto === true) {
+        const summary = str(ev.summary).trim();
+        out.push({
+          type: "notify",
+          kind: "info",
+          message: summary
+            ? `挂机模式已自动采纳推荐选项：${summary}`
+            : "挂机模式已自动确认推荐选项",
+        });
+      }
+      return out;
+    }
+
+    case "extension_ui_afk": {
+      const id = str(ev.id);
+      const deadline =
+        typeof ev.autoConfirmAt === "number" && Number.isFinite(ev.autoConfirmAt)
+          ? ev.autoConfirmAt
+          : null;
+      if (!id) return [];
+      let changed = false;
+      view.dialogs = view.dialogs.map((d) => {
+        if (d.id !== id) return d;
+        changed = true;
+        return { ...d, afkDeadline: deadline };
+      });
+      return changed ? [{ type: "dialog.afk_updated", id, autoConfirmAt: deadline }] : [];
+    }
+
     case "extension_error":
       return [{ type: "extension.error", error: str(ev.error, "unknown") }];
 
@@ -351,6 +386,21 @@ export function applySessionEvent(view: SessionView, ev: SessionEvent): SessionV
     case "dialog.requested":
       if (view.dialogs.some((d) => d.id === ev.dialog.id)) return view;
       return { ...view, dialogs: [...view.dialogs, ev.dialog] };
+
+    case "dialog.resolved":
+      return view.dialogs.some((d) => d.id === ev.id)
+        ? { ...view, dialogs: view.dialogs.filter((d) => d.id !== ev.id) }
+        : view;
+
+    case "dialog.afk_updated":
+      return view.dialogs.some((d) => d.id === ev.id)
+        ? {
+            ...view,
+            dialogs: view.dialogs.map((d) =>
+              d.id === ev.id ? { ...d, afkDeadline: ev.autoConfirmAt } : d,
+            ),
+          }
+        : view;
 
     case "process.exited":
       return {

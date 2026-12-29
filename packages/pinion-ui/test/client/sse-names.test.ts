@@ -7,7 +7,7 @@ import { PI_SSE_EVENT_TYPES } from "@/lib/client/sse-names";
  * events, so dropping/renaming one here silently breaks live updates.
  */
 describe("PI_SSE_EVENT_TYPES", () => {
-  test("is the exact 25-name snapshot the stream route emits", () => {
+  test("is the exact 27-name snapshot the stream route emits", () => {
     expect(PI_SSE_EVENT_TYPES).toEqual([
       "ready",
       "agent_start",
@@ -31,6 +31,8 @@ describe("PI_SSE_EVENT_TYPES", () => {
       "summarization_retry_attempt_start",
       "summarization_retry_finished",
       "extension_ui_request",
+      "extension_ui_resolved",
+      "extension_ui_afk",
       "extension_error",
       "client_exit",
       "message",

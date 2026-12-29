@@ -15,12 +15,16 @@ import {
   fetchAndPersist,
   getLiveClient,
   listRunningProcesses,
+  notifyDialogResolved,
+  pauseDialogAfk,
   persistMessages,
   processLimits,
   readCachedMessages,
   stopProcess,
   subscribe as managerSubscribe,
+  syncAskUserAfkSettings,
 } from "./manager";
+import type { AskUserAfkSettings } from "../ask-user-afk";
 import { rpcTimeoutMs } from "./env";
 import type { PiRpcClient } from "./rpc-client";
 import type { PiEvent, RpcCommand, RpcResponse } from "./types";
@@ -186,6 +190,9 @@ class PiAgentSession implements AgentSession {
       clearPendingDialog(this.webId, payload.id);
     }
     this.client.writeRaw({ type: "extension_ui_response", ...payload });
+    if (this.webId && typeof payload.id === "string" && payload.id) {
+      notifyDialogResolved(this.webId, payload.id);
+    }
   }
 
   sendRaw(cmd: RpcCommand, opts?: { timeoutMs?: number }): Promise<RpcResponse> {
@@ -201,6 +208,8 @@ export interface AgentHost {
   listRunning(): Promise<RunningProcessInfo[]>;
   stop(id: string | null, opts?: { force?: boolean; reason?: string }): boolean;
   cancelPendingDialogs?(id: string): number;
+  pauseDialogAfk?(webId: string, dialogId: string): boolean;
+  syncAfkSettings?(settings: AskUserAfkSettings): void;
   processLimits(): ProcessLimits;
   ensureGlobal(): Promise<AgentSession>;
   /** Persist `get_messages` through the live client. Returns null if asleep — never ensure. */
@@ -236,6 +245,12 @@ export function createPiAgentHost(): AgentHost {
     },
     cancelPendingDialogs(id: string): number {
       return cancelAllPendingDialogs(id);
+    },
+    pauseDialogAfk(webId: string, dialogId: string): boolean {
+      return pauseDialogAfk(webId, dialogId);
+    },
+    syncAfkSettings(settings: AskUserAfkSettings): void {
+      syncAskUserAfkSettings(settings);
     },
     processLimits(): ProcessLimits {
       return processLimits();

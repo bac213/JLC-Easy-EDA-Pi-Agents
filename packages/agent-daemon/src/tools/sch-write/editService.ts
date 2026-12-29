@@ -1,15 +1,21 @@
 import type { EdaBridge } from '../../bridge/edaBridge.js';
 import {
   analyzeLayoutCollisions,
+  type BBox,
+  bboxesOverlap,
   computeSheetSafeAreaLive,
   dirVectorFromRotation,
   normalizeRotation90,
   type Point2D,
   pointOnSegment,
+  remapShortFlagRef,
+  resolveShortFlagRef,
   roundHalf,
   segmentIntersectsRect,
   segmentsFormUnintendedJunction,
+  unregisterShortFlagRef,
 } from '../edaGeometry.js';
+import { classifyPowerOrGroundNet } from '../schNetClassifier.js';
 import {
   clearNetlistCache,
   configureSchematicPageProperties,
@@ -43,7 +49,14 @@ import {
   registerPinsInMap,
   str,
 } from './geometryAndDevices.js';
-import { ensureNameShowingNetPortBindings, pruneDeadStubSegmentsFromPolyline } from './wireNormalize.js';
+import {
+  ensureNameShowingNetPortBindings,
+  estimateFlagBBox,
+  estimatePortBBox,
+  inferPortWireDir,
+  netPortDeviceHidesName,
+  pruneDeadStubSegmentsFromPolyline,
+} from './wireNormalize.js';
 
 // ============================================================================
 // 3. eda_sch_edit: Modify (supports pin align, netflag/netport recreate & wire net labels!), delete, or switch/create/rename/delete schematic pages
@@ -57,6 +70,7 @@ export function inferNetFlagIdentification(raw: Record<string, unknown>, net: st
   const desc = [
     str((raw.component as Record<string, unknown> | undefined)?.name),
     str((raw.symbol as Record<string, unknown> | undefined)?.name),
+    str(raw.name),
     str(other['Description']),
   ]
     .join(' ')
@@ -82,6 +96,7 @@ export function inferNetPortDirection(raw: Record<string, unknown>): 'IN' | 'OUT
   const desc = [
     str((raw.component as Record<string, unknown> | undefined)?.name),
     str((raw.symbol as Record<string, unknown> | undefined)?.name),
+    str(raw.name),
     str(other['Description']),
   ]
     .join(' ')
@@ -99,8 +114,8 @@ export function inferNetPortDirection(raw: Record<string, unknown>): 'IN' | 'OUT
 export async function moveOrModifyNetFlagOrPort(
   bridge: EdaBridge,
   raw: Record<string, unknown>,
-  patch: { x?: number; y?: number; rotation?: number; mirror?: boolean; net?: string },
-  opts: { skipPortBindingEnsure?: boolean } = {},
+  patch: { x?: number; y?: number; rotation?: number; mirror?: boolean; net?: string; newDesignator?: string },
+  opts: { skipPortBindingEnsure?: boolean; skipDeleteOld?: boolean } = {},
 ): Promise<{
   ok: boolean;
   oldPrimitiveId: string;
@@ -109,6 +124,8 @@ export async function moveOrModifyNetFlagOrPort(
   y: number;
   rotation: number;
   net: string;
+  ref?: string;
+  oldDeleted?: boolean;
   error?: string;
   warning?: string;
 }> {
@@ -121,7 +138,8 @@ export async function moveOrModifyNetFlagOrPort(
   );
   const mirror = typeof patch.mirror === 'boolean' ? patch.mirror : Boolean(raw.mirror);
   const net = (patch.net?.trim() || str(raw.net) || str(raw.name)).trim();
-  if (!oldPid || !net) {
+  const isShortSym = compType === 'short_symbol';
+  if (!oldPid || (!isShortSym && !net)) {
     return {
       ok: false,
       oldPrimitiveId: oldPid,
@@ -134,12 +152,18 @@ export async function moveOrModifyNetFlagOrPort(
     };
   }
 
-  // EasyEDA Pro createNetFlag / createNetPort take CLOCKWISE degrees (90 <-> 270 inverted vs stored CCW)
+  // EasyEDA Pro createNetFlag / createNetPort / createShortCircuitFlag take CLOCKWISE degrees (90 <-> 270 inverted vs stored CCW)
   const edaCreateRot = normalizeRotation90((360 - desiredRot) % 360);
   let createdRes: Record<string, unknown> | undefined;
   let bindingWarning: string | undefined;
   try {
-    if (compType === 'netport') {
+    if (isShortSym) {
+      createdRes = (await bridge.callEda(
+        'sch_PrimitiveComponent.createShortCircuitFlag',
+        [nx, ny, edaCreateRot, mirror],
+        12000,
+      )) as Record<string, unknown> | undefined;
+    } else if (compType === 'netport') {
       const dir = inferNetPortDirection(raw);
       if (dir !== 'IN' && !opts.skipPortBindingEnsure) {
         // Recreating a port would otherwise fall back to EDA's name-hiding default device.
@@ -186,23 +210,32 @@ export async function moveOrModifyNetFlagOrPort(
     };
   }
 
-  try {
-    await bridge.callEda('sch_PrimitiveComponent.delete', [[oldPid]], 8000);
-  } catch (err) {
-    // Roll back newly created duplicate if deleting old failed
-    await bridge.callEda('sch_PrimitiveComponent.delete', [[newPid]], 6000).catch(() => {});
-    return {
-      ok: false,
-      oldPrimitiveId: oldPid,
-      newPrimitiveId: '',
-      x: nx,
-      y: ny,
-      rotation: desiredRot,
-      net,
-      error: `删除旧 ${compType}(${oldPid}) 失败: ${err instanceof Error ? err.message : String(err)}`,
-    };
+  let oldDeleted = false;
+  if (!opts.skipDeleteOld) {
+    try {
+      const delRes = await bridge.callEda('sch_PrimitiveComponent.delete', [[oldPid]], 8000);
+      if (delRes === false) {
+        throw new Error('sch_PrimitiveComponent.delete 返回 false');
+      }
+      oldDeleted = true;
+    } catch (err) {
+      // Roll back newly created duplicate if deleting old failed
+      await bridge.callEda('sch_PrimitiveComponent.delete', [[newPid]], 6000).catch(() => {});
+      return {
+        ok: false,
+        oldPrimitiveId: oldPid,
+        newPrimitiveId: '',
+        x: nx,
+        y: ny,
+        rotation: desiredRot,
+        net,
+        oldDeleted: false,
+        error: `删除旧 ${compType}(${oldPid}) 失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
 
+  const remappedRef = isShortSym ? remapShortFlagRef(oldPid, newPid, patch.newDesignator) : undefined;
   return {
     ok: true,
     oldPrimitiveId: oldPid,
@@ -211,6 +244,8 @@ export async function moveOrModifyNetFlagOrPort(
     y: ny,
     rotation: desiredRot,
     net,
+    oldDeleted,
+    ...(remappedRef ? { ref: remappedRef } : {}),
     ...(bindingWarning ? { warning: bindingWarning } : {}),
   };
 }
@@ -415,7 +450,11 @@ export async function editSchematicPrimitives(
       | undefined;
     const pages = Array.isArray(allPages) ? allPages : [];
     let targetInfo: Record<string, unknown> | undefined;
-    const targetName = (input.target_page || '').trim();
+    const targetName = (
+      input.target_page ||
+      (input.new_page_name?.trim() ? input.page_name : '') ||
+      ''
+    ).trim();
     if (targetName) {
       targetInfo = pages.find(
         (p) =>
@@ -521,8 +560,12 @@ export async function editSchematicPrimitives(
       c.otherProperty && typeof c.otherProperty === 'object'
         ? (c.otherProperty as Record<string, unknown>)
         : {};
-    const des = (str(c.designator) || str(other['Designator'])).toUpperCase();
     const pid = str(c.primitiveId);
+    const des = (
+      str(c.designator) ||
+      str(other['Designator']) ||
+      (str(c.componentType).toLowerCase() === 'short_symbol' ? (resolveShortFlagRef(pid) ?? '') : '')
+    ).toUpperCase();
     if (pid) compByPid.set(pid, c);
     if (des && pid) pidByDes.set(des, pid);
   }
@@ -603,16 +646,36 @@ export async function editSchematicPrimitives(
       const existing = compByPid.get(pid);
       if (!existing) continue;
       const compType = str(existing.componentType).toLowerCase();
-      if (compType === 'netflag' || compType === 'netport') continue;
+      if (compType === 'netflag' || compType === 'netport' || compType === 'short_symbol') continue;
       movedPidSet.add(pid);
     }
 
+    // Phase A (read-only pre-move snapshot): capture wires, flags/ports, and pre-move pin coords
+    // BEFORE modifying parts, WITHOUT calling any `delete` yet!
+    // EasyEDA Pro's kernel throws `Cannot destructure property 'cmdKey' of 'i'` when
+    // `sch_PrimitiveComponent.delete` runs immediately before `sch_PrimitiveComponent.modify`,
+    // so all `modify` calls execute first (Phase B), and stale wires/flags are batch-deleted after (Phase C).
     let cleanedStaleWires = 0;
     let cleanedStaleFlags = 0;
     let cleanedStalePorts = 0;
     const deletedWireIds: string[] = [];
     const deletedFlagIds: string[] = [];
     const deletedFlags: Array<{ primitiveId: string; net?: string; x?: number; y?: number }> = [];
+    let preMoveCleanupSnapshot:
+      | {
+          wireRecords: Array<{ id: string; segs: Array<[Point2D, Point2D]> }>;
+          flagOrPortComps: Array<{
+            id: string;
+            kind: 'netport' | 'netflag';
+            net?: string;
+            x: number;
+            y: number;
+            pts: Point2D[];
+          }>;
+          pinsByPartPid: Map<string, Point2D[]>;
+        }
+      | undefined;
+
     if (input.cleanup_wires !== false && movedPidSet.size > 0) {
       try {
         const rawWires = await fetchAllSchematicWires(bridge);
@@ -656,104 +719,24 @@ export async function editSchematicPrimitives(
           const partComps = comps.filter(
             (c) => str(c.componentType).toLowerCase() === 'part' && Boolean(str(c.primitiveId)),
           );
-          const movedOldPinPts: Point2D[] = [];
-          const unmovedPinPts: Point2D[] = [];
+          const pinsByPartPid = new Map<string, Point2D[]>();
 
           await Promise.all(
             partComps.map(async (c) => {
               const pid = str(c.primitiveId);
               const des = str(c.designator) || pid;
               const pins = await fetchPinsForPrimitive(bridge, pid, des);
-              const targetArr = movedPidSet.has(pid) ? movedOldPinPts : unmovedPinPts;
-              for (const p of pins) targetArr.push({ x: p.x, y: p.y });
+              pinsByPartPid.set(
+                pid,
+                pins.map((p) => ({ x: p.x, y: p.y })),
+              );
             }),
           );
 
-          const isNearAny = (pt: Point2D, list: Point2D[], tol = 1.0) =>
-            list.some((q) => Math.abs(pt.x - q.x) <= tol && Math.abs(pt.y - q.y) <= tol);
-          const anyPtNear = (pts: Point2D[], list: Point2D[], tol = 1.0) =>
-            pts.some((pt) => isNearAny(pt, list, tol));
-          const wireTouchesPt = (segs: Array<[Point2D, Point2D]>, pt: Point2D, tol = 1.0) =>
-            segs.some(([a, b]) => pointOnSegment(pt, a, b, tol));
-          const wireTouchesAny = (segs: Array<[Point2D, Point2D]>, pts: Point2D[], tol = 1.0) =>
-            pts.some((pt) => wireTouchesPt(segs, pt, tol));
-
-          const staleWireIds = new Set<string>();
-          for (const w of wireRecords) {
-            if (movedOldPinPts.some((pt) => wireTouchesPt(w.segs, pt))) {
-              staleWireIds.add(w.id);
-            }
-          }
-
-          // Propagate along wire bends / stub junctions that do NOT land on an unmoved component pin
-          let changed = true;
-          while (changed) {
-            changed = false;
-            const stalePts: Point2D[] = [];
-            for (const w of wireRecords) {
-              if (!staleWireIds.has(w.id)) continue;
-              for (const [a, b] of w.segs) {
-                if (!isNearAny(a, unmovedPinPts)) stalePts.push(a);
-                if (!isNearAny(b, unmovedPinPts)) stalePts.push(b);
-              }
-            }
-            if (stalePts.length === 0) break;
-            for (const w of wireRecords) {
-              if (staleWireIds.has(w.id)) continue;
-              if (stalePts.some((pt) => wireTouchesPt(w.segs, pt))) {
-                staleWireIds.add(w.id);
-                changed = true;
-              }
-            }
-          }
-
-          const survivingWires = wireRecords.filter((w) => !staleWireIds.has(w.id));
-          const staleWires = wireRecords.filter((w) => staleWireIds.has(w.id));
-          const staleFlagIds: string[] = [];
-          const staleFlagDetails: Array<{ primitiveId: string; net?: string; x?: number; y?: number }> = [];
-
-          for (const fp of flagOrPortComps) {
-            if (anyPtNear(fp.pts, unmovedPinPts)) continue;
-            if (survivingWires.some((w) => wireTouchesAny(w.segs, fp.pts))) continue;
-            const attachedToMoved =
-              anyPtNear(fp.pts, movedOldPinPts) || staleWires.some((w) => wireTouchesAny(w.segs, fp.pts));
-            // Also catch already-disconnected orphan ports/flags sitting immediately next to moved pins
-            // (e.g. caller deleted stub wires right before calling modify to relocate the IC!)
-            const orphanNearMoved =
-              !attachedToMoved &&
-              fp.pts.some((pt) =>
-                movedOldPinPts.some((mp) => Math.hypot(pt.x - mp.x, pt.y - mp.y) <= 65),
-              ) &&
-              !fp.pts.some((pt) =>
-                unmovedPinPts.some((up) => Math.hypot(pt.x - up.x, pt.y - up.y) <= 45),
-              );
-            if (attachedToMoved || orphanNearMoved) {
-              staleFlagIds.push(fp.id);
-              staleFlagDetails.push({
-                primitiveId: fp.id,
-                ...(fp.net ? { net: fp.net } : {}),
-                x: fp.x,
-                y: fp.y,
-              });
-              if (fp.kind === 'netport') cleanedStalePorts++;
-            }
-          }
-
-          if (staleWireIds.size > 0) {
-            const ids = Array.from(staleWireIds);
-            await bridge.callEda('sch_PrimitiveWire.delete', [ids], 8000);
-            cleanedStaleWires = ids.length;
-            deletedWireIds.push(...ids);
-          }
-          if (staleFlagIds.length > 0) {
-            await bridge.callEda('sch_PrimitiveComponent.delete', [staleFlagIds], 8000);
-            cleanedStaleFlags = staleFlagIds.length;
-            deletedFlagIds.push(...staleFlagIds);
-            deletedFlags.push(...staleFlagDetails);
-          }
+          preMoveCleanupSnapshot = { wireRecords, flagOrPortComps, pinsByPartPid };
         }
       } catch {
-        // Non-fatal: continue with modify even if cleanup readback fails
+        // Non-fatal: continue with modify even if cleanup snapshot readback fails
       }
     }
 
@@ -778,7 +761,27 @@ export async function editSchematicPrimitives(
       );
     }
 
+    // Phase B: Run ALL part/text `modify` updates BEFORE any flag/port recreate+delete updates
+    // so zero `sch_PrimitiveComponent.delete` calls execute before `sch_PrimitiveComponent.modify`.
+    const partAndTextUpdates: typeof updates = [];
+    const flagPortUpdates: typeof updates = [];
     for (const u of updates) {
+      const pid =
+        u.primitive_id?.trim() ||
+        (u.designator ? pidByDes.get(u.designator.trim().toUpperCase()) : undefined);
+      const existing = pid ? compByPid.get(pid) : undefined;
+      const ct = str(existing?.componentType).toLowerCase();
+      if (existing && (ct === 'netflag' || ct === 'netport' || ct === 'short_symbol')) {
+        flagPortUpdates.push(u);
+      } else {
+        partAndTextUpdates.push(u);
+      }
+    }
+
+    const actuallyMovedPartPids = new Set<string>();
+    const replacedFlagPortOldPids = new Set<string>();
+
+    for (const u of [...partAndTextUpdates, ...flagPortUpdates]) {
       const pid =
         u.primitive_id?.trim() ||
         (u.designator ? pidByDes.get(u.designator.trim().toUpperCase()) : undefined);
@@ -809,25 +812,30 @@ export async function editSchematicPrimitives(
         continue;
       }
       const compType = str(existing?.componentType).toLowerCase();
-      if (existing && (compType === 'netflag' || compType === 'netport')) {
+      if (existing && (compType === 'netflag' || compType === 'netport' || compType === 'short_symbol')) {
         const mv = await moveOrModifyNetFlagOrPort(bridge, existing, {
           x: u.x,
           y: u.y,
           rotation: u.rotation,
           mirror: u.mirror,
           net: u.net,
+          newDesignator: u.new_designator,
         });
         if (!mv.ok) {
           errors.push(`${str(existing.net) || pid}: ${mv.error ?? '旗标/端口更新失败'}`);
         } else {
+          replacedFlagPortOldPids.add(mv.oldPrimitiveId);
           modified.push({
-            ref: `${compType}:${mv.net}`,
+            ref:
+              compType === 'short_symbol'
+                ? mv.ref || `short_symbol:${mv.newPrimitiveId}`
+                : `${compType}:${mv.net}`,
             primitive_id: mv.newPrimitiveId,
             old_primitive_id: mv.oldPrimitiveId,
             x: mv.x,
             y: mv.y,
             rotation: mv.rotation,
-            net: mv.net,
+            ...(mv.net ? { net: mv.net } : {}),
           });
         }
         continue;
@@ -878,6 +886,11 @@ export async function editSchematicPrimitives(
         let finalX = typeof baseProps.x === 'number' ? (baseProps.x as number) : curX;
         let finalY = typeof baseProps.y === 'number' ? (baseProps.y as number) : curY;
         let finalPins: PinLocation[] | undefined;
+        let partMutatedPosition =
+          typeof baseProps.x === 'number' ||
+          typeof baseProps.y === 'number' ||
+          typeof baseProps.rotation === 'number' ||
+          typeof baseProps.mirror === 'boolean';
 
         // Closed-loop pin alignment for `modify` updates
         if (u.align) {
@@ -903,6 +916,7 @@ export async function editSchematicPrimitives(
                 finalX = roundHalf(finalX + dx);
                 finalY = roundHalf(finalY + dy);
                 await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { x: finalX, y: finalY }], 8000);
+                partMutatedPosition = true;
                 finalPins = await fetchPinsForPrimitive(bridge, pid, ref);
               }
             }
@@ -915,6 +929,9 @@ export async function editSchematicPrimitives(
           typeof u.y === 'number' ||
           typeof u.rotation === 'number' ||
           typeof u.mirror === 'boolean';
+        if (partMutatedPosition && movedPidSet.has(pid)) {
+          actuallyMovedPartPids.add(pid);
+        }
         if (moved && !finalPins) {
           finalPins = await fetchPinsForPrimitive(bridge, pid, ref);
         }
@@ -938,6 +955,112 @@ export async function editSchematicPrimitives(
         });
       } catch (err) {
         errors.push(`${u.designator ?? pid}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    // Phase C (post-modify batch cleanup): delete stale wires & stale flags/ports ONLY for parts
+    // whose `modify` actually succeeded, strictly AFTER all `sch_PrimitiveComponent.modify` calls.
+    if (preMoveCleanupSnapshot && actuallyMovedPartPids.size > 0) {
+      try {
+        const { wireRecords, flagOrPortComps, pinsByPartPid } = preMoveCleanupSnapshot;
+        const movedOldPinPts: Point2D[] = [];
+        const unmovedPinPts: Point2D[] = [];
+        for (const [pid, pts] of pinsByPartPid.entries()) {
+          const targetArr = actuallyMovedPartPids.has(pid) ? movedOldPinPts : unmovedPinPts;
+          for (const pt of pts) targetArr.push(pt);
+        }
+
+        const isNearAny = (pt: Point2D, list: Point2D[], tol = 1.0) =>
+          list.some((q) => Math.abs(pt.x - q.x) <= tol && Math.abs(pt.y - q.y) <= tol);
+        const anyPtNear = (pts: Point2D[], list: Point2D[], tol = 1.0) =>
+          pts.some((pt) => isNearAny(pt, list, tol));
+        const wireTouchesPt = (segs: Array<[Point2D, Point2D]>, pt: Point2D, tol = 1.0) =>
+          segs.some(([a, b]) => pointOnSegment(pt, a, b, tol));
+        const wireTouchesAny = (segs: Array<[Point2D, Point2D]>, pts: Point2D[], tol = 1.0) =>
+          pts.some((pt) => wireTouchesPt(segs, pt, tol));
+
+        const staleWireIds = new Set<string>();
+        for (const w of wireRecords) {
+          if (movedOldPinPts.some((pt) => wireTouchesPt(w.segs, pt))) {
+            staleWireIds.add(w.id);
+          }
+        }
+
+        // Propagate along wire bends / stub junctions that do NOT land on an unmoved component pin
+        let changed = true;
+        while (changed) {
+          changed = false;
+          const stalePts: Point2D[] = [];
+          for (const w of wireRecords) {
+            if (!staleWireIds.has(w.id)) continue;
+            for (const [a, b] of w.segs) {
+              if (!isNearAny(a, unmovedPinPts)) stalePts.push(a);
+              if (!isNearAny(b, unmovedPinPts)) stalePts.push(b);
+            }
+          }
+          if (stalePts.length === 0) break;
+          for (const w of wireRecords) {
+            if (staleWireIds.has(w.id)) continue;
+            if (stalePts.some((pt) => wireTouchesPt(w.segs, pt))) {
+              staleWireIds.add(w.id);
+              changed = true;
+            }
+          }
+        }
+
+        const survivingWires = wireRecords.filter((w) => !staleWireIds.has(w.id));
+        const staleWires = wireRecords.filter((w) => staleWireIds.has(w.id));
+        const staleFlagIds: string[] = [];
+        const staleFlagDetails: Array<{ primitiveId: string; net?: string; x?: number; y?: number }> = [];
+        let candidateStalePorts = 0;
+
+        for (const fp of flagOrPortComps) {
+          if (replacedFlagPortOldPids.has(fp.id)) continue;
+          if (anyPtNear(fp.pts, unmovedPinPts)) continue;
+          if (survivingWires.some((w) => wireTouchesAny(w.segs, fp.pts))) continue;
+          const attachedToMoved =
+            anyPtNear(fp.pts, movedOldPinPts) || staleWires.some((w) => wireTouchesAny(w.segs, fp.pts));
+          // Also catch already-disconnected orphan ports/flags sitting immediately next to moved pins
+          // (e.g. caller deleted stub wires right before calling modify to relocate the IC!)
+          const orphanNearMoved =
+            !attachedToMoved &&
+            fp.pts.some((pt) =>
+              movedOldPinPts.some((mp) => Math.hypot(pt.x - mp.x, pt.y - mp.y) <= 65),
+            ) &&
+            !fp.pts.some((pt) =>
+              unmovedPinPts.some((up) => Math.hypot(pt.x - up.x, pt.y - up.y) <= 45),
+            );
+          if (attachedToMoved || orphanNearMoved) {
+            staleFlagIds.push(fp.id);
+            staleFlagDetails.push({
+              primitiveId: fp.id,
+              ...(fp.net ? { net: fp.net } : {}),
+              x: fp.x,
+              y: fp.y,
+            });
+            if (fp.kind === 'netport') candidateStalePorts++;
+          }
+        }
+
+        if (staleWireIds.size > 0) {
+          const ids = Array.from(staleWireIds);
+          const delWireRes = await bridge.callEda('sch_PrimitiveWire.delete', [ids], 8000);
+          if (delWireRes !== false) {
+            cleanedStaleWires = ids.length;
+            deletedWireIds.push(...ids);
+          }
+        }
+        if (staleFlagIds.length > 0) {
+          const delFlagRes = await bridge.callEda('sch_PrimitiveComponent.delete', [staleFlagIds], 8000);
+          if (delFlagRes !== false) {
+            cleanedStaleFlags = staleFlagIds.length;
+            cleanedStalePorts = candidateStalePorts;
+            deletedFlagIds.push(...staleFlagIds);
+            deletedFlags.push(...staleFlagDetails);
+          }
+        }
+      } catch {
+        // Non-fatal: modified components are already updated
       }
     }
 
@@ -993,7 +1116,13 @@ export async function editSchematicPrimitives(
     let layoutWarnings: string[] = [];
     const movedRefs = new Set(
       modified
-        .filter((m) => typeof m.x === 'number' && !m.ref.startsWith('netflag:') && !m.ref.startsWith('netport:'))
+        .filter(
+          (m) =>
+            typeof m.x === 'number' &&
+            !m.ref.startsWith('netflag:') &&
+            !m.ref.startsWith('netport:') &&
+            !m.ref.startsWith('short_symbol:'),
+        )
         .map((m) => m.ref),
     );
     if (movedRefs.size > 0) {
@@ -1011,10 +1140,81 @@ export async function editSchematicPrimitives(
           }
           for (const obs of postCtx.obstacles) {
             if (!movedRefs.has(obs.ref)) continue;
-            const hit = segs.find(([wa, wb]) => segmentIntersectsRect(wa, wb, obs.bodyBBox));
+            const ownPins = obs.pins ?? [];
+            const touchesOwnPin = (a: Point2D, b: Point2D) =>
+              ownPins.some(
+                (p) =>
+                  (Math.abs(a.x - p.x) <= 1 && Math.abs(a.y - p.y) <= 1) ||
+                  (Math.abs(b.x - p.x) <= 1 && Math.abs(b.y - p.y) <= 1),
+              );
+            const shrunkFull: BBox = {
+              minX: obs.fullBBox.minX + 1,
+              minY: obs.fullBBox.minY + 1,
+              maxX: obs.fullBBox.maxX - 1,
+              maxY: obs.fullBBox.maxY - 1,
+            };
+            const hit = segs.find(
+              ([wa, wb]) =>
+                !touchesOwnPin(wa, wb) &&
+                (segmentIntersectsRect(wa, wb, obs.bodyBBox) ||
+                  (shrunkFull.maxX > shrunkFull.minX &&
+                    shrunkFull.maxY > shrunkFull.minY &&
+                    segmentIntersectsRect(wa, wb, shrunkFull))),
+            );
             if (hit) {
               layoutWarnings.push(
-                `移动后压住导线: ${obs.ref} 本体压住了现有导线 (${hit[0].x},${hit[0].y})->(${hit[1].x},${hit[1].y})，请挪开器件或重布该导线`,
+                `移动后压住导线: ${obs.ref} 本体/引脚压住了现有异网导线 (${hit[0].x},${hit[0].y})->(${hit[1].x},${hit[1].y})，请挪到空旷区或重布该导线`,
+              );
+            }
+          }
+        }
+        if (postCtx.rawComps.length > 0) {
+          const fpBoxes: Array<{ label: string; x: number; y: number; box: BBox }> = [];
+          for (const raw of postCtx.rawComps) {
+            const ct = str(raw.componentType).toLowerCase();
+            if (ct !== 'netport' && ct !== 'netflag') continue;
+            const rx = roundHalf(Number(raw.x ?? 0));
+            const ry = roundHalf(Number(raw.y ?? 0));
+            const rrot = normalizeRotation90(Number(raw.rotation ?? 0));
+            const rnet = str(raw.net) || str(raw.name);
+            if (!rnet || !Number.isFinite(rx) || !Number.isFinite(ry)) continue;
+            if (ct === 'netport') {
+              const subComp = raw.component && typeof raw.component === 'object' ? (raw.component as Record<string, unknown>) : undefined;
+              const compName = str(subComp?.name || raw.name);
+              const pDir = inferPortWireDir(compName, rrot);
+              fpBoxes.push({
+                label: `端口 ${rnet}`,
+                x: rx,
+                y: ry,
+                box: estimatePortBBox(pDir, rx, ry, netPortDeviceHidesName(compName) ? undefined : rnet),
+              });
+            } else {
+              const railKind = classifyPowerOrGroundNet(rnet) ?? 'GND';
+              fpBoxes.push({
+                label: `旗标 ${rnet}`,
+                x: rx,
+                y: ry,
+                box: estimateFlagBBox(railKind, rx, ry, rrot, rnet),
+              });
+            }
+          }
+          for (const obs of postCtx.obstacles) {
+            if (!movedRefs.has(obs.ref)) continue;
+            const ownPins = obs.pins ?? [];
+            const shrunkFull: BBox = {
+              minX: obs.fullBBox.minX + 1,
+              minY: obs.fullBBox.minY + 1,
+              maxX: obs.fullBBox.maxX - 1,
+              maxY: obs.fullBBox.maxY - 1,
+            };
+            const hitFp = fpBoxes.find(
+              (fp) =>
+                !ownPins.some((p) => Math.abs(fp.x - p.x) <= 1 && Math.abs(fp.y - p.y) <= 1) &&
+                bboxesOverlap(shrunkFull, fp.box, true),
+            );
+            if (hitFp) {
+              layoutWarnings.push(
+                `移动后压住${hitFp.label}: ${obs.ref} 与既有${hitFp.label}重叠，请拉远移到空旷区`,
               );
             }
           }
@@ -1100,7 +1300,7 @@ export async function editSchematicPrimitives(
         if (!pid) continue;
         const c = compByPid.get(pid);
         const ct = str(c?.componentType).toLowerCase();
-        if (ct !== 'netflag' && ct !== 'netport') {
+        if (ct !== 'netflag' && ct !== 'netport' && ct !== 'short_symbol') {
           blockedPartPids.push(c ? `${str(c.designator) || pid}(${ct || 'part'})` : pid);
         }
       }
@@ -1136,7 +1336,7 @@ export async function editSchematicPrimitives(
         const c = compByPid.get(cid);
         if (!c) continue;
         const ct = str(c.componentType).toLowerCase();
-        if (ct === 'netflag' || ct === 'netport') {
+        if (ct === 'netflag' || ct === 'netport' || ct === 'short_symbol') {
           const fx = Number(c.x);
           const fy = Number(c.y);
           if (Number.isFinite(fx) && Number.isFinite(fy)) {
@@ -1194,7 +1394,7 @@ export async function editSchematicPrimitives(
             const cid = str(c.primitiveId);
             if (!cid || compIds.has(cid)) continue;
             const ct = str(c.componentType).toLowerCase();
-            if (ct === 'netflag' || ct === 'netport') {
+            if (ct === 'netflag' || ct === 'netport' || ct === 'short_symbol') {
               const x = Number(c.x);
               const y = Number(c.y);
               const pts: Point2D[] = [];
@@ -1366,8 +1566,10 @@ export async function editSchematicPrimitives(
     }
     if (compIds.size > 0) {
       try {
-        await bridge.callEda('sch_PrimitiveComponent.delete', [Array.from(compIds)], 8000);
-        deleted.components = compIds.size;
+        const idArr = Array.from(compIds);
+        await bridge.callEda('sch_PrimitiveComponent.delete', [idArr], 8000);
+        for (const cid of idArr) unregisterShortFlagRef(cid);
+        deleted.components = idArr.length;
       } catch (err) {
         errors.push(`components: ${err instanceof Error ? err.message : String(err)}`);
       }

@@ -239,6 +239,15 @@ export function hasFlagCollision(
         o.pinCount,
         o.ref,
         o.displayValue,
+        {
+          originX: o.x,
+          originY: o.y,
+          rotation: o.rotation,
+          mirror: o.mirror,
+          textAnchors: o.textAnchors,
+          liveLabels: o.textLabels,
+          pins: o.pins,
+        },
       );
       if (textBoxes.some((tb) => bboxesOverlap(fbox, tb, true))) return true;
     }
@@ -304,26 +313,26 @@ export function findBlockingPartForPort(
     if (bboxesOverlap(pbox, o.bodyBBox, true)) {
       return ownerCompIds.has(o.primitiveId) ? null : o.ref;
     }
-    // Also guard foreign horizontal 2-pin silkscreen Ref/Value boxes (e.g. C303 Ref text sitting right below CAN_TX!)
-    if (!ownerCompIds.has(o.primitiveId) && o.pinCount === 2) {
-      const isVert = o.fullBBox.maxY - o.fullBBox.minY > o.fullBBox.maxX - o.fullBBox.minX;
-      if (!isVert) {
-        const cx = (o.bodyBBox.minX + o.bodyBBox.maxX) / 2;
-        const topRefBox: BBox = {
-          minX: cx - 16,
-          maxX: cx + 16,
-          minY: o.bodyBBox.maxY + 1,
-          maxY: o.bodyBBox.maxY + 12,
-        };
-        const botValBox: BBox = {
-          minX: cx - 22,
-          maxX: cx + 22,
-          minY: o.bodyBBox.minY - 12,
-          maxY: o.bodyBBox.minY - 1,
-        };
-        if (bboxesOverlap(pbox, topRefBox, true) || bboxesOverlap(pbox, botValBox, true)) {
-          return o.ref;
-        }
+    // Also guard foreign component silkscreen Ref/Value boxes (live attrs / symbol textAnchors / fallback)
+    if (!ownerCompIds.has(o.primitiveId)) {
+      const textBoxes = estimateComponentTextBBoxes(
+        o.bodyBBox,
+        o.fullBBox,
+        o.pinCount,
+        o.ref,
+        o.displayValue,
+        {
+          originX: o.x,
+          originY: o.y,
+          rotation: o.rotation,
+          mirror: o.mirror,
+          textAnchors: o.textAnchors,
+          liveLabels: o.textLabels,
+          pins: o.pins,
+        },
+      );
+      if (textBoxes.some((tb) => bboxesOverlap(pbox, tb, true))) {
+        return o.ref;
       }
     }
   }

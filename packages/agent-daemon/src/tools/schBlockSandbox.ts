@@ -26,6 +26,7 @@ import {
   expandBBox,
   mergeBBoxes,
   normalizeRotation90,
+  resolveComponentTextLabels,
   roundHalf,
   segmentIntersectsRect,
   snapOriginToPinGrid,
@@ -34,24 +35,38 @@ import {
   transformLocalPoint,
   type BBox,
   type Point2D,
+  type ResolvedComponentTextLabel,
   type SheetSafeArea,
   type SymbolGeometry,
+  type SymbolTextAnchor,
 } from './edaGeometry.js';
 import {
   configureSchematicPageProperties,
   ensureTargetSchematicPage,
+  fetchAllSchematicWires,
 } from './edaInspectService.js';
 import {
   classifyPowerOrGroundNet,
+  collectPageGeometryContext,
   connectSchematicNets,
   ensureNameShowingNetPortBindings,
+  estimateFlagBBox,
+  estimatePortBBox,
+  extractRawWireSegments,
   flagIdentFromKind,
   getCachedDraftBlueprint,
+  inferNetFlagIdentification,
+  inferNetPortDirection,
+  inferPortWireDir,
+  isShortFlagSpec,
+  netPortDeviceHidesName,
   placeSchematicComponents,
   resolveDraftPageCacheKey,
   resolvePassiveDisplayName,
+  SHORT_CIRCUIT_FLAG_GEOMETRY,
   type CachedPageDraftBlueprint,
   type ConnectSchematicInput,
+  type FlagSpecInput,
   type PlaceComponentInput,
   type ResolvedDeviceInfo,
 } from './edaSchematicWriteService.js';
@@ -90,6 +105,18 @@ export interface SchBlockWireOverride {
   show_label?: boolean;
 }
 
+export interface SchBlockFlagOverride {
+  net: string;
+  pin?: string;
+  pins?: string[];
+  at?: string;
+  type?: 'VCC' | 'GND' | 'AGND' | 'PGND' | 'NET';
+  orientation?: 'up' | 'down' | 'left' | 'right';
+  stub?: number;
+  bend_y?: number;
+  rotation?: number;
+}
+
 export interface SchBlockWorkItem {
   name: string;
   kind: 'nets' | 'flags' | 'ports';
@@ -104,6 +131,7 @@ export interface SchBlockSandboxInput {
   work?: SchBlockWorkItem[];
   overrides?: SchBlockSandboxOverride[];
   wire_paths?: SchBlockWireOverride[];
+  flag_overrides?: SchBlockFlagOverride[];
   /** Optional Chinese module frame title rendered above the dashed frame (auto-synthesized if omitted) */
   block_title?: string;
   /** Optional concise 1-line module description rendered under the title (auto-synthesized if omitted) */
@@ -130,6 +158,7 @@ export interface SchSandboxComponentState {
   lcsc?: string;
   eda_device_uuid?: string;
   library_uuid?: string;
+  isShortFlag?: boolean;
   value?: string;
   displayName: string;
   dnp?: boolean;
@@ -138,6 +167,8 @@ export interface SchSandboxComponentState {
   bodyBBox: BBox;
   fullBBox: BBox;
   pins: Array<{ pinNumber: string; pinName: string; x: number; y: number; rotation: 0 | 90 | 180 | 270 }>;
+  textAnchors?: SymbolTextAnchor[];
+  textLabels?: ResolvedComponentTextLabel[];
 }
 
 export interface SchSandboxWireState {
@@ -181,6 +212,9 @@ export interface SchBlockSandboxSnapshot {
   frame_bbox: BBox;
   components: SchSandboxComponentState[];
   external_anchors?: SchSandboxComponentState[];
+  external_wires?: SchSandboxWireState[];
+  external_flags?: SchSandboxFlagState[];
+  external_ports?: SchSandboxPortState[];
   wires: SchSandboxWireState[];
   flags: SchSandboxFlagState[];
   ports: SchSandboxPortState[];
@@ -241,6 +275,7 @@ export interface SchBlockCommitInput {
   work?: SchBlockWorkItem[];
   overrides?: SchBlockSandboxOverride[];
   wire_paths?: SchBlockWireOverride[];
+  flag_overrides?: SchBlockFlagOverride[];
   block_title?: string;
   block_description?: string;
   block_color?: string;
@@ -292,7 +327,19 @@ function cloneSandboxComponent(c: SchSandboxComponentState): SchSandboxComponent
     bodyBBox: { ...c.bodyBBox },
     fullBBox: { ...c.fullBBox },
     pins: c.pins.map((p) => ({ ...p })),
+    ...(c.textAnchors ? { textAnchors: c.textAnchors.map((a) => ({ ...a })) } : {}),
+    ...(c.textLabels ? { textLabels: c.textLabels.map((l) => ({ ...l, bbox: { ...l.bbox } })) } : {}),
   };
+}
+
+function alignPairToEdaMode(
+  h?: 'left' | 'center' | 'right',
+  v?: 'top' | 'middle' | 'bottom',
+): number {
+  const row = v === 'top' ? 0 : v === 'middle' ? 1 : 2;
+  const col = h === 'left' ? 0 : h === 'center' ? 1 : 2;
+  // ESCH_PrimitiveTextAlignMode: 1=LEFT_TOP .. 9=RIGHT_BOTTOM
+  return col * 3 + row + 1;
 }
 
 function extractRefFromPinSpec(pinSpec: string): string | null {
@@ -391,8 +438,16 @@ function createVirtualSchBridge(
   pageName: string,
   pageUuid: string,
   externalAnchors: SchSandboxComponentState[] = [],
+  externalCanvas?: {
+    wires?: SchSandboxWireState[];
+    flags?: SchSandboxFlagState[];
+    ports?: SchSandboxPortState[];
+  },
 ): VirtualSchCanvasState {
   const allCanvasParts = externalAnchors.length > 0 ? [...parts, ...externalAnchors] : parts;
+  const extWires = externalCanvas?.wires ?? [];
+  const extFlags = externalCanvas?.flags ?? [];
+  const extPorts = externalCanvas?.ports ?? [];
   const wires: SchSandboxWireState[] = [];
   const flags: SchSandboxFlagState[] = [];
   const ports: SchSandboxPortState[] = [];
@@ -411,7 +466,7 @@ function createVirtualSchBridge(
 
   const toRawPart = (p: SchSandboxComponentState) => ({
     primitiveId: p.primitiveId,
-    componentType: 'part',
+    componentType: p.isShortFlag ? 'short_symbol' : 'part',
     designator: p.ref,
     name: p.displayName,
     x: p.x,
@@ -468,6 +523,8 @@ function createVirtualSchBridge(
           return [
             sheetPrim,
             ...allCanvasParts.map(toRawPart),
+            ...extFlags.map(toRawFlag),
+            ...extPorts.map(toRawPort),
             ...flags.map(toRawFlag),
             ...ports.map(toRawPort),
           ];
@@ -476,8 +533,27 @@ function createVirtualSchBridge(
           const hit = allCanvasParts.find((p) => p.primitiveId === pid);
           return hit ? hit.pins : [];
         }
+        case 'sch_PrimitiveAttribute.getAll':
+          return allCanvasParts.flatMap((p) =>
+            (p.textLabels ?? []).map((lbl, idx) => ({
+              primitiveId: `${p.primitiveId}_attr_${idx}`,
+              parentPrimitiveId: p.primitiveId,
+              key: lbl.key,
+              value: lbl.text,
+              x: lbl.x,
+              y: lbl.y,
+              rotation: lbl.rotation,
+              alignMode: alignPairToEdaMode(lbl.alignHorizontal, lbl.alignVertical),
+              fontSize: lbl.fontSize ?? 10,
+              valueVisible: true,
+              keyVisible: false,
+            })),
+          );
         case 'sch_PrimitiveWire.getAll':
-          return wires.map((w) => ({ primitiveId: w.primitiveId, line: [...w.line], net: w.net }));
+          return [
+            ...extWires.map((w) => ({ primitiveId: w.primitiveId, line: [...w.line], net: w.net })),
+            ...wires.map((w) => ({ primitiveId: w.primitiveId, line: [...w.line], net: w.net })),
+          ];
         case 'sch_PrimitiveWire.create': {
           const rawLine = args[0];
           const flat: number[] = Array.isArray(rawLine)
@@ -513,6 +589,20 @@ function createVirtualSchBridge(
           };
           flags.push(rec);
           return toRawFlag(rec);
+        }
+        case 'sch_PrimitiveComponent.createShortCircuitFlag': {
+          const x = roundHalf(Number(args[0] ?? 0));
+          const y = roundHalf(Number(args[1] ?? 0));
+          const edaRot = Number(args[2] ?? 0);
+          const storedRot = normalizeRotation90((360 - edaRot) % 360);
+          return {
+            primitiveId: `vsb_sf_${seq++}`,
+            componentType: 'short_symbol',
+            x,
+            y,
+            rotation: storedRot,
+            mirror: Boolean(args[3]),
+          };
         }
         case 'sch_PrimitiveComponent.createNetPort': {
           const rawDir = String(args[0] ?? 'BI').toUpperCase();
@@ -578,6 +668,14 @@ function createVirtualSchBridge(
 // Helpers: Build Work, Build Components, Detect Body Crossings, Measure BBox
 // ---------------------------------------------------------------------------
 
+function stripLcscDeviceNameSuffix(name: string | undefined): string {
+  const s = (name ?? '').trim();
+  if (!s) return '';
+  // EasyEDA Pro LCSC library search titles often append `_C7528908` / `_C7502052` while the
+  // schematic symbol's `Name` attribute binds `={制造商编号}` (e.g. `BAT54CW`, `1N4148WT`).
+  return s.replace(/_C\d{4,}$/i, '').trim() || s;
+}
+
 function buildDisplayValue(
   ref: string,
   spec: PlaceComponentInput | undefined,
@@ -603,7 +701,15 @@ function buildDisplayValue(
     if (typeof ov === 'string' && ov.trim()) return ov.trim();
   }
   if (cleaned && cleaned !== '={Value}') return cleaned;
-  return (spec?.value || dev?.defaultValue || dev?.name || '').trim();
+  // For non-passives (ICs, diodes, transistors, connectors, crystals), mirror EasyEDA Pro's
+  // `={制造商编号}` Name binding so sandbox text width & obstacle avoidance match the real canvas!
+  const op = dev?.otherProperty;
+  const mpnFromProp = op
+    ? [op['Manufacturer Part'], op['制造商编号'], op['MPN'], op['Manufacturer Id']]
+        .find((v): v is string => typeof v === 'string' && v.trim().length > 0 && !v.trim().startsWith('={'))
+        ?.trim()
+    : undefined;
+  return (spec?.value || dev?.defaultValue || mpnFromProp || stripLcscDeviceNameSuffix(dev?.name) || '').trim();
 }
 
 function buildSandboxComponent(
@@ -617,15 +723,20 @@ function buildSandboxComponent(
   spec: PlaceComponentInput | undefined,
   dev: ResolvedDeviceInfo | undefined,
 ): SchSandboxComponentState {
-  const safeGeom: SymbolGeometry = geom ?? {
-    symbolUuid: ref,
-    bodyBBox: { minX: -15, minY: -10, maxX: 15, maxY: 10 },
-    fullBBox: { minX: -25, minY: -10, maxX: 25, maxY: 10 },
-    pins: [
-      { pinNumber: '1', pinName: '1', x: -25, y: 0, rotation: 180, side: 'left', length: 10 },
-      { pinNumber: '2', pinName: '2', x: 25, y: 0, rotation: 0, side: 'right', length: 10 },
-    ],
-  };
+  const isShortFlag = Boolean(dev?.isShortFlag || isShortFlagSpec(spec));
+  const safeGeom: SymbolGeometry =
+    geom ??
+    (isShortFlag
+      ? SHORT_CIRCUIT_FLAG_GEOMETRY
+      : {
+          symbolUuid: ref,
+          bodyBBox: { minX: -15, minY: -10, maxX: 15, maxY: 10 },
+          fullBBox: { minX: -25, minY: -10, maxX: 25, maxY: 10 },
+          pins: [
+            { pinNumber: '1', pinName: '1', x: -25, y: 0, rotation: 180, side: 'left', length: 10 },
+            { pinNumber: '2', pinName: '2', x: 25, y: 0, rotation: 0, side: 'right', length: 10 },
+          ],
+        });
   // Match `placeSchematicComponents` exact pin-grid snapping (critical for half-grid EasyEDA symbols like SW1/SW2/CD4060!)
   const snapped = snapOriginToPinGrid(x, y, safeGeom, rotation, mirror);
   const sx = snapped.x;
@@ -644,6 +755,22 @@ function buildSandboxComponent(
       rotation: wRot,
     };
   });
+  const displayName = isShortFlag ? 'SHORT' : buildDisplayValue(ref, spec, dev);
+  const textLabels = resolveComponentTextLabels(
+    bodyBBox,
+    fullBBox,
+    pins.length,
+    ref,
+    displayName,
+    {
+      originX: roundHalf(sx),
+      originY: roundHalf(sy),
+      rotation,
+      mirror,
+      textAnchors: safeGeom.textAnchors,
+      pins,
+    },
+  );
   return {
     ref,
     primitiveId: pid,
@@ -654,14 +781,19 @@ function buildSandboxComponent(
     lcsc: spec?.lcsc,
     eda_device_uuid: spec?.eda_device_uuid ?? dev?.uuid,
     library_uuid: spec?.library_uuid ?? dev?.libraryUuid,
+    ...(isShortFlag ? { isShortFlag: true } : {}),
     value: spec?.value,
-    displayName: buildDisplayValue(ref, spec, dev),
+    displayName,
     dnp: spec?.dnp,
     add_into_pcb: spec?.add_into_pcb,
     sub_part: spec?.sub_part,
     bodyBBox,
     fullBBox,
     pins,
+    ...(safeGeom.textAnchors && safeGeom.textAnchors.length > 0
+      ? { textAnchors: safeGeom.textAnchors.map((a) => ({ ...a })) }
+      : {}),
+    ...(textLabels.length > 0 ? { textLabels } : {}),
   };
 }
 
@@ -703,10 +835,41 @@ function deriveWorkFromBlueprint(
 function workToConnectInput(
   work: readonly SchBlockWorkItem[],
   manualWireNets: ReadonlySet<string>,
+  flagOverrides?: readonly SchBlockFlagOverride[],
 ): ConnectSchematicInput {
   const nets: NonNullable<ConnectSchematicInput['nets']> = [];
   const flags: NonNullable<ConnectSchematicInput['flags']> = [];
   const ports: NonNullable<ConnectSchematicInput['ports']> = [];
+
+  // Index caller-provided flag overrides so overridden pins/nets replace auto-generated flags cleanly
+  const overriddenPinKeys = new Set<string>();
+  const netWideOverrideByName = new Map<string, SchBlockFlagOverride>();
+  const explicitOverrideFlags: FlagSpecInput[] = [];
+  for (const fov of flagOverrides ?? []) {
+    if (!fov || !fov.net?.trim()) continue;
+    const netName = fov.net.trim();
+    const netUp = netName.toUpperCase();
+    const hasExplicitTarget = Boolean(fov.pin?.trim() || (fov.pins && fov.pins.length > 0) || fov.at?.trim());
+    if (!hasExplicitTarget) {
+      netWideOverrideByName.set(netUp, fov);
+      continue;
+    }
+    if (fov.pin?.trim()) overriddenPinKeys.add(`${netUp}::${fov.pin.trim().toUpperCase()}`);
+    for (const p of fov.pins ?? []) {
+      if (p.trim()) overriddenPinKeys.add(`${netUp}::${p.trim().toUpperCase()}`);
+    }
+    explicitOverrideFlags.push({
+      net: netName,
+      ...(fov.pin?.trim() ? { pin: fov.pin.trim() } : {}),
+      ...(fov.pins && fov.pins.length > 0 ? { pins: fov.pins } : {}),
+      ...(fov.at?.trim() ? { at: fov.at.trim() } : {}),
+      ...(fov.type ? { type: fov.type } : {}),
+      ...(fov.orientation ? { orientation: fov.orientation } : {}),
+      ...(typeof fov.stub === 'number' ? { stub: fov.stub } : {}),
+      ...(typeof fov.bend_y === 'number' ? { bend_y: fov.bend_y } : {}),
+      ...(typeof fov.rotation === 'number' ? { rotation: fov.rotation } : {}),
+    });
+  }
 
   for (const item of work) {
     if (item.pins.length === 0) continue;
@@ -716,13 +879,28 @@ function workToConnectInput(
         nets.push({ net: item.name, pins: item.pins });
       }
     } else if (item.kind === 'flags') {
-      flags.push({ net: item.name, pins: item.pins });
+      const netUp = item.name.trim().toUpperCase();
+      const remainingPins = item.pins.filter((p) => !overriddenPinKeys.has(`${netUp}::${p.trim().toUpperCase()}`));
+      if (remainingPins.length === 0) continue;
+      const netOv = netWideOverrideByName.get(netUp);
+      flags.push({
+        net: item.name,
+        pins: remainingPins,
+        ...(netOv?.type ? { type: netOv.type } : {}),
+        ...(netOv?.orientation ? { orientation: netOv.orientation } : {}),
+        ...(typeof netOv?.stub === 'number' ? { stub: netOv.stub } : {}),
+        ...(typeof netOv?.bend_y === 'number' ? { bend_y: netOv.bend_y } : {}),
+        ...(typeof netOv?.rotation === 'number' ? { rotation: netOv.rotation } : {}),
+      });
     } else if (item.kind === 'ports') {
       const dir = item.dir ?? 'BI';
       for (const pin of item.pins) {
         ports.push({ net: item.name, pin, dir });
       }
     }
+  }
+  for (const ef of explicitOverrideFlags) {
+    flags.push(ef);
   }
 
   return {
@@ -742,7 +920,15 @@ function computeSandboxUnionBBox(
   const boxes: BBox[] = [];
   for (const p of parts) {
     boxes.push(p.fullBBox);
-    const tboxes = estimateComponentTextBBoxes(p.bodyBBox, p.fullBBox, p.pins.length, p.ref, p.displayName);
+    const tboxes = estimateComponentTextBBoxes(p.bodyBBox, p.fullBBox, p.pins.length, p.ref, p.displayName, {
+      originX: p.x,
+      originY: p.y,
+      rotation: p.rotation,
+      mirror: p.mirror,
+      textAnchors: p.textAnchors,
+      liveLabels: p.textLabels,
+      pins: p.pins,
+    });
     boxes.push(...tboxes);
   }
   for (const w of wires) {
@@ -768,14 +954,15 @@ function computeSandboxUnionBBox(
   for (const pt of ports) {
     const outDir = pt.dir === 'IN' ? normalizeRotation90(pt.rotation + 180) : normalizeRotation90(pt.rotation);
     const v = dirVectorFromRotation(outDir);
-    const ext = 24 + pt.net.length * 6.2;
+    // Match live EasyEDA Pro measured NetPort reach (`PORT_NAME_START = 45`, `PORT_NAME_CHAR_WIDTH = 6`)
+    const ext = Math.max(50, 45 + pt.net.length * 6);
     const x2 = pt.x + v.dx * ext;
     const y2 = pt.y + v.dy * ext;
     boxes.push({
-      minX: Math.min(pt.x, x2) - 8,
-      minY: Math.min(pt.y, y2) - 10,
-      maxX: Math.max(pt.x, x2) + 8,
-      maxY: Math.max(pt.y, y2) + 10,
+      minX: Math.min(pt.x, x2) - 6,
+      minY: Math.min(pt.y, y2) - 8,
+      maxX: Math.max(pt.x, x2) + 6,
+      maxY: Math.max(pt.y, y2) + 8,
     });
   }
   return mergeBBoxes(boxes) ?? { minX: 0, minY: 0, maxX: 100, maxY: 100 };
@@ -900,7 +1087,16 @@ export function renderSchBlockSandboxPng(
     | 'defects'
     | 'sheet_size'
     | 'exceeds_current_sheet'
-  > & { frame_bbox?: BBox; block_color?: string; external_anchors?: SchSandboxComponentState[] },
+  > & {
+    frame_bbox?: BBox;
+    block_title?: string;
+    block_description?: string;
+    block_color?: string;
+    external_anchors?: SchSandboxComponentState[];
+    external_wires?: SchSandboxWireState[];
+    external_flags?: SchSandboxFlagState[];
+    external_ports?: SchSandboxPortState[];
+  },
 ): string | undefined {
   let createCanvas: ((w: number, h: number) => any) | undefined;
   try {
@@ -993,7 +1189,7 @@ export function renderSchBlockSandboxPng(
     ctx.fillText(String(gy), 6, py + 4);
   }
 
-  // Draw dashed blue module frame preview (matches EasyEDA Pro region_box 1:1!)
+  // Draw dashed blue module frame preview + title/description header (matches EasyEDA Pro region_box 1:1!)
   if (snapshot.frame_bbox) {
     const fb = snapshot.frame_bbox;
     ctx.save();
@@ -1006,6 +1202,54 @@ export function renderSchBlockSandboxPng(
     const fh = (fb.maxY - fb.minY) * scale;
     ctx.strokeRect(fx, fy, fw, fh);
     ctx.setLineDash([]);
+    if (snapshot.block_title) {
+      ctx.fillStyle = snapshot.block_color || '#2563EB';
+      ctx.font = `bold ${Math.max(11, Math.round(10 * scale))}px "Microsoft YaHei", "PingFang SC", sans-serif`;
+      ctx.fillText(snapshot.block_title, fx, toY(fb.maxY + 24));
+    }
+    if (snapshot.block_description) {
+      ctx.fillStyle = '#475569';
+      ctx.font = `${Math.max(9, Math.round(7.6 * scale))}px "Microsoft YaHei", "PingFang SC", sans-serif`;
+      ctx.fillText(snapshot.block_description.slice(0, 88), fx, toY(fb.maxY + 9));
+    }
+    ctx.restore();
+  }
+
+  // Draw read-only live-canvas wires/flags/ports inside viewport in muted slate so agent sees real corridors!
+  const extWires = snapshot.external_wires ?? [];
+  if (extWires.length > 0) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+    ctx.lineWidth = Math.max(1.2, 1.0 * scale);
+    ctx.setLineDash([4, 3]);
+    for (const w of extWires) {
+      if (w.line.length < 4) continue;
+      for (let i = 0; i + 3 < w.line.length; i += 4) {
+        const ax = w.line[i], ay = w.line[i + 1], bx = w.line[i + 2], by = w.line[i + 3];
+        if (Math.max(ax, bx) < minX || Math.min(ax, bx) > maxX || Math.max(ay, by) < minY || Math.min(ay, by) > maxY) continue;
+        ctx.beginPath();
+        ctx.moveTo(toX(ax), toY(ay));
+        ctx.lineTo(toX(bx), toY(by));
+        ctx.stroke();
+      }
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+  for (const ef of snapshot.external_flags ?? []) {
+    if (ef.x < minX || ef.x > maxX || ef.y < minY || ef.y > maxY) continue;
+    ctx.save();
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.75)';
+    ctx.font = `${Math.max(8, Math.round(6.2 * scale))}px sans-serif`;
+    ctx.fillText(`[${sanitizeCanvasAscii(ef.net)}]`, toX(ef.x) + 3, toY(ef.y) - 3);
+    ctx.restore();
+  }
+  for (const ep of snapshot.external_ports ?? []) {
+    if (ep.x < minX || ep.x > maxX || ep.y < minY || ep.y > maxY) continue;
+    ctx.save();
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.8)';
+    ctx.font = `${Math.max(8, Math.round(6.2 * scale))}px sans-serif`;
+    ctx.fillText(`<${sanitizeCanvasAscii(ep.net)}>`, toX(ep.x) + 4, toY(ep.y) + 3);
     ctx.restore();
   }
 
@@ -1152,11 +1396,31 @@ export function renderSchBlockSandboxPng(
     const bw = Math.max(6, (c.bodyBBox.maxX - c.bodyBBox.minX) * scale);
     const bh = Math.max(6, (c.bodyBBox.maxY - c.bodyBBox.minY) * scale);
 
-    ctx.fillStyle = c.pins.length >= 3 ? '#FFFBEB' : '#FEF2F2';
-    ctx.strokeStyle = '#991B1B';
-    ctx.lineWidth = Math.max(1.4, 1.1 * scale);
-    ctx.fillRect(bx1, by1, bw, bh);
-    ctx.strokeRect(bx1, by1, bw, bh);
+    if (c.isShortFlag) {
+      // Render EasyEDA Pro's native diamond Short-Circuit Flag (`◇`, calibrated 20×8 full / 10×8 diamond)
+      const isVert = c.rotation === 90 || c.rotation === 270;
+      const cxp = toX(c.x);
+      const cyp = toY(c.y);
+      const rx = (isVert ? 4 : 5) * scale;
+      const ry = (isVert ? 5 : 4) * scale;
+      ctx.fillStyle = '#FEF2F2';
+      ctx.strokeStyle = '#991B1B';
+      ctx.lineWidth = Math.max(1.8, 1.4 * scale);
+      ctx.beginPath();
+      ctx.moveTo(cxp - rx, cyp);
+      ctx.lineTo(cxp, cyp - ry);
+      ctx.lineTo(cxp + rx, cyp);
+      ctx.lineTo(cxp, cyp + ry);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = c.pins.length >= 3 ? '#FFFBEB' : '#FEF2F2';
+      ctx.strokeStyle = '#991B1B';
+      ctx.lineWidth = Math.max(1.4, 1.1 * scale);
+      ctx.fillRect(bx1, by1, bw, bh);
+      ctx.strokeRect(bx1, by1, bw, bh);
+    }
 
     // Pins
     for (const p of c.pins) {
@@ -1196,32 +1460,38 @@ export function renderSchBlockSandboxPng(
       }
     }
 
-    // Ref & Value labels
-    const refLabel = sanitizeCanvasAscii(c.ref);
-    const valLabel = sanitizeCanvasAscii(c.displayName).slice(0, 18);
-    ctx.font = `bold ${Math.max(10, Math.round(7.8 * scale))}px sans-serif`;
-    ctx.fillStyle = '#1E3A8A';
-    if (c.pins.length >= 3) {
-      ctx.fillText(refLabel, bx1, by1 - 5);
-      if (valLabel) {
-        ctx.font = `${Math.max(9, Math.round(7 * scale))}px sans-serif`;
-        ctx.fillStyle = '#2563EB';
-        ctx.fillText(valLabel, bx1, by1 + bh + Math.max(11, Math.round(9 * scale)));
+    // Ref & Value labels (single source of truth: live attrs / symbol textAnchors / pin-free-side fallback)
+    const textLabels =
+      c.textLabels && c.textLabels.length > 0
+        ? c.textLabels
+        : resolveComponentTextLabels(c.bodyBBox, c.fullBBox, c.pins.length, c.ref, c.displayName, {
+            originX: c.x,
+            originY: c.y,
+            rotation: c.rotation,
+            mirror: c.mirror,
+            textAnchors: c.textAnchors,
+            pins: c.pins,
+          });
+    for (const lbl of textLabels) {
+      const rendered = sanitizeCanvasAscii(lbl.text).slice(0, 24);
+      if (!rendered) continue;
+      const isDesignator = lbl.key.trim().toLowerCase() === 'designator';
+      const fontRatio = lbl.fontSize && lbl.fontSize > 0 ? lbl.fontSize / 10 : 1;
+      const pxSize = isDesignator
+        ? Math.max(10, Math.round(7.8 * scale * fontRatio))
+        : Math.max(9, Math.round(7 * scale * fontRatio));
+      ctx.save();
+      ctx.font = isDesignator ? `bold ${pxSize}px sans-serif` : `${pxSize}px sans-serif`;
+      ctx.fillStyle = isDesignator ? '#1E3A8A' : '#2563EB';
+      ctx.textAlign = lbl.alignHorizontal;
+      ctx.textBaseline = lbl.alignVertical;
+      ctx.translate(toX(lbl.x), toY(lbl.y));
+      if (lbl.rotation) {
+        // Canvas Y is downward, so CCW schematic angle rotates negatively on canvas
+        ctx.rotate((-lbl.rotation * Math.PI) / 180);
       }
-    } else if (bh > bw) {
-      ctx.fillText(refLabel, bx1 + bw + 5, by1 + bh * 0.42);
-      if (valLabel) {
-        ctx.font = `${Math.max(9, Math.round(7 * scale))}px sans-serif`;
-        ctx.fillStyle = '#2563EB';
-        ctx.fillText(valLabel, bx1 + bw + 5, by1 + bh * 0.42 + Math.max(11, Math.round(8.5 * scale)));
-      }
-    } else {
-      ctx.fillText(refLabel, bx1, by1 - 4);
-      if (valLabel) {
-        ctx.font = `${Math.max(9, Math.round(7 * scale))}px sans-serif`;
-        ctx.fillStyle = '#2563EB';
-        ctx.fillText(valLabel, bx1, by1 + bh + Math.max(11, Math.round(8.5 * scale)));
-      }
+      ctx.fillText(rendered, 0, 0);
+      ctx.restore();
     }
   }
 
@@ -1298,10 +1568,10 @@ export function renderSchBlockSandboxPng(
     ctx.lineWidth = Math.max(1.5, 1.1 * s);
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.lineTo(6 * s, -5 * s);
-    ctx.lineTo(22 * s, -5 * s);
-    ctx.lineTo(22 * s, 5 * s);
-    ctx.lineTo(6 * s, 5 * s);
+    ctx.lineTo(8 * s, -5 * s);
+    ctx.lineTo(40 * s, -5 * s);
+    ctx.lineTo(40 * s, 5 * s);
+    ctx.lineTo(8 * s, 5 * s);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
@@ -1312,13 +1582,13 @@ export function renderSchBlockSandboxPng(
     ctx.font = `bold ${Math.max(9, Math.round(7.2 * scale))}px sans-serif`;
     const tw = ctx.measureText(label).width;
     if (outDir === 0) {
-      ctx.fillText(label, px + 25 * s, py + 3);
+      ctx.fillText(label, px + 45 * s, py + 3);
     } else if (outDir === 180) {
-      ctx.fillText(label, px - 25 * s - tw, py + 3);
+      ctx.fillText(label, px - 45 * s - tw, py + 3);
     } else if (outDir === 90) {
-      ctx.fillText(label, px - tw / 2, py - 26 * s);
+      ctx.fillText(label, px - tw / 2, py - 46 * s);
     } else {
-      ctx.fillText(label, px - tw / 2, py + 30 * s);
+      ctx.fillText(label, px - tw / 2, py + 50 * s);
     }
   }
 
@@ -1350,7 +1620,10 @@ export function renderSchBlockSandboxPng(
 // Main API 1: Run In-Memory Per-Block Sandbox (~50ms, 0 EasyEDA writes)
 // ---------------------------------------------------------------------------
 
-export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchBlockSandboxResult> {
+export async function sandboxSchBlock(
+  input: SchBlockSandboxInput,
+  bridge?: EdaBridge,
+): Promise<SchBlockSandboxResult> {
   const pageKey = (input.target_page || 'default').trim().toLowerCase();
   const cached = input.cached_blueprint ?? getCachedDraftBlueprint(pageKey);
   if (!cached) {
@@ -1388,6 +1661,9 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
   const unresolvedRefs: string[] = [];
   for (const rawRef of input.refs) {
     const refUp = rawRef.trim().toUpperCase();
+    const spec = cached.specByRef?.get(refUp);
+    const dev = cached.deviceByRef?.get(refUp);
+    if (dev?.isShortFlag || isShortFlagSpec(spec)) continue;
     const g = cached.geomByRef?.get(refUp) ?? cached.geomByRef?.get(rawRef);
     if (!g || !Array.isArray(g.pins) || g.pins.length === 0) {
       unresolvedRefs.push(rawRef);
@@ -1457,6 +1733,112 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     const rUp = liveComp.ref.trim().toUpperCase();
     if (rUp && !committedCompByRef.has(rUp)) {
       committedCompByRef.set(rUp, { comp: liveComp });
+    }
+  }
+
+  // Read-only live canvas hydration: whenever a live bridge is supplied, read already-placed
+  // components (even those landed via legacy `block_action="place"` or moved by `eda_sch_edit`!),
+  // existing wires, flags, and NetPorts so subsequent blocks NEVER lose cross-block anchors or
+  // land blindly on top of existing wires/ports!
+  const liveExternalParts: SchSandboxComponentState[] = [];
+  const liveExternalWires: SchSandboxWireState[] = [];
+  const liveExternalFlags: SchSandboxFlagState[] = [];
+  const liveExternalPorts: SchSandboxPortState[] = [];
+  if (bridge) {
+    try {
+      const pageCheck = input.target_page
+        ? await ensureTargetSchematicPage(bridge, input.target_page)
+        : { ok: true };
+      if (pageCheck.ok) {
+        const [liveCtx, liveWiresRaw] = await Promise.all([
+          collectPageGeometryContext(bridge),
+          fetchAllSchematicWires(bridge).catch(() => []),
+        ]);
+        const pinsByPid = new Map<string, Array<{ pinNumber: string; pinName: string; x: number; y: number; rotation: 0 | 90 | 180 | 270 }>>();
+        for (const p of liveCtx.allPins) {
+          const arr = pinsByPid.get(p.primitiveId) ?? [];
+          arr.push({
+            pinNumber: p.pinNumber,
+            pinName: p.pinName,
+            x: roundHalf(p.x),
+            y: roundHalf(p.y),
+            rotation: normalizeRotation90(p.rotation),
+          });
+          pinsByPid.set(p.primitiveId, arr);
+        }
+        for (const obs of liveCtx.obstacles) {
+          const rUp = obs.ref.trim().toUpperCase();
+          if (!rUp || localRefSet.has(rUp)) continue;
+          const livePins = pinsByPid.get(obs.primitiveId) ?? [];
+          const prevEntry = committedCompByRef.get(rUp);
+          const hydrated: SchSandboxComponentState = {
+            ref: obs.ref,
+            primitiveId: `vsb_live_${obs.primitiveId}`,
+            x: roundHalf(obs.x),
+            y: roundHalf(obs.y),
+            rotation: normalizeRotation90(obs.rotation),
+            mirror: Boolean(obs.mirror),
+            displayName: obs.displayValue ?? prevEntry?.comp.displayName ?? obs.ref,
+            bodyBBox: { ...obs.bodyBBox },
+            fullBBox: { ...obs.fullBBox },
+            pins: livePins,
+            ...(obs.textAnchors && obs.textAnchors.length > 0
+              ? { textAnchors: obs.textAnchors.map((a) => ({ ...a })) }
+              : {}),
+            ...(obs.textLabels && obs.textLabels.length > 0
+              ? { textLabels: obs.textLabels.map((l) => ({ ...l, bbox: { ...l.bbox } })) }
+              : {}),
+          };
+          liveExternalParts.push(hydrated);
+          // Live canvas truth supersedes any stale in-memory snapshot (e.g. if moved by eda_sch_edit)
+          committedCompByRef.set(rUp, { comp: hydrated, blockId: prevEntry?.blockId });
+        }
+        for (const raw of liveCtx.rawComps) {
+          const compType = String(raw.componentType ?? '').toLowerCase();
+          const pid = String(raw.primitiveId ?? '');
+          const rx = roundHalf(Number(raw.x ?? 0));
+          const ry = roundHalf(Number(raw.y ?? 0));
+          const rot = normalizeRotation90(Number(raw.rotation ?? 0));
+          const net = String(raw.net ?? raw.name ?? '').trim();
+          if (!pid || !net || !Number.isFinite(rx) || !Number.isFinite(ry)) continue;
+          if (compType === 'netflag') {
+            const ident = inferNetFlagIdentification(raw, net);
+            liveExternalFlags.push({
+              primitiveId: `vsb_extf_${pid}`,
+              kind: kindFromFlagIdent(ident, net),
+              net,
+              x: rx,
+              y: ry,
+              rotation: rot,
+            });
+          } else if (compType === 'netport') {
+            liveExternalPorts.push({
+              primitiveId: `vsb_extp_${pid}`,
+              dir: inferNetPortDirection(raw),
+              net,
+              x: rx,
+              y: ry,
+              rotation: rot,
+            });
+          }
+        }
+        if (Array.isArray(liveWiresRaw)) {
+          let wIdx = 0;
+          for (const rw of liveWiresRaw as Array<Record<string, unknown>>) {
+            const segs = extractRawWireSegments(rw.line);
+            if (segs.length === 0) continue;
+            const flat: number[] = [];
+            for (const [a, b] of segs) flat.push(a.x, a.y, b.x, b.y);
+            liveExternalWires.push({
+              primitiveId: `vsb_extw_${String(rw.primitiveId ?? ++wIdx)}`,
+              net: String(rw.net ?? '').trim(),
+              line: flat,
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: headless/mock bridges without live canvas APIs fall back cleanly to in-memory registry
     }
   }
   const committedRefSet = new Set(committedCompByRef.keys());
@@ -1877,13 +2259,48 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     }
   }
 
-  // 5. Execute the EXACT production `connectSchematicNets` on VirtualSchBridge (with read-only external anchors mounted!)
+  // Clamp initial block above bottom-left sheet drawable margin (+X/+Y) when caller did NOT pass explicit XY,
+  // preventing a 5-unit dip below `drawBBox.minY` (e.g. minY=20 < 25) from falsely triggering A3->A2 enlargement!
+  if (!hasExplicitXYOverrides && parts.length > 0 && externalAnchorParts.length === 0) {
+    const preBox = mergeBBoxes(parts.map((p) => p.fullBBox));
+    if (preBox) {
+      const safeMinX = (safeArea.drawable_bbox?.minX ?? 25) + 55;
+      const safeMinY = (safeArea.drawable_bbox?.minY ?? 25) + 55;
+      const shiftX = preBox.minX < safeMinX ? Math.ceil((safeMinX - preBox.minX) / 10) * 10 : 0;
+      const shiftY = preBox.minY < safeMinY ? Math.ceil((safeMinY - preBox.minY) / 10) * 10 : 0;
+      if (shiftX > 0 || shiftY > 0) {
+        applyBlockShift(shiftX, shiftY);
+      }
+    }
+  }
+
+  // 5. Execute the EXACT production `connectSchematicNets` on VirtualSchBridge
+  //    (with read-only connected external anchors + nearby live canvas parts/wires/flags/ports mounted!)
+  const blockRoughBox = mergeBBoxes(parts.map((p) => p.fullBBox));
+  const nearbyLiveParts: SchSandboxComponentState[] = [];
+  const mountedExtPartRefs = new Set(externalAnchorParts.map((e) => e.ref.trim().toUpperCase()));
+  for (const lp of liveExternalParts) {
+    const rUp = lp.ref.trim().toUpperCase();
+    if (mountedExtPartRefs.has(rUp)) continue;
+    if (!blockRoughBox || bboxesOverlap(expandBBox(blockRoughBox, 320), lp.fullBBox, false)) {
+      mountedExtPartRefs.add(rUp);
+      nearbyLiveParts.push(cloneSandboxComponent(lp));
+    }
+  }
+  const allExternalParts = [...externalAnchorParts, ...nearbyLiveParts];
   const virt = createVirtualSchBridge(
     parts,
     safeArea,
     cached.pageName || input.target_page || 'Sandbox',
     cached.pageUuid || 'vsb-page',
-    externalAnchorParts,
+    allExternalParts,
+    liveExternalWires.length > 0 || liveExternalFlags.length > 0 || liveExternalPorts.length > 0
+      ? {
+          wires: liveExternalWires,
+          flags: liveExternalFlags,
+          ports: liveExternalPorts,
+        }
+      : undefined,
   );
 
   // Inject any caller-provided custom wire paths first (split per-segment & obey clean local-tie label policy
@@ -1944,7 +2361,7 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     }
   }
 
-  const connectInput = workToConnectInput(work, manualWireNets);
+  const connectInput = workToConnectInput(work, manualWireNets, input.flag_overrides);
   const connRes = (await connectSchematicNets(virt.bridge, connectInput)) as Record<string, unknown>;
 
   // 6. Collect objective defects (visual overlaps, pin-exit bends, wire-over-body, failed routes)
@@ -2001,14 +2418,38 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     });
   }
 
-  const allObstacleParts = externalAnchorParts.length > 0 ? [...parts, ...externalAnchorParts] : parts;
+  const allObstacleParts = allExternalParts.length > 0 ? [...parts, ...allExternalParts] : parts;
   const bodyCrossings = detectWireBodyIntrusions(allObstacleParts, virt.wires);
   for (const bc of bodyCrossings) {
     issues.push(bc.detail);
     defects.push(bc);
   }
 
-  // Component-to-component body overlap check (intra-block + against mounted external anchors)
+  // Component-to-component body overlap check (intra-block + against ALL external live/committed parts),
+  // PLUS guard against placing a new component's body/pins on top of existing live wires, flags, or NetPorts!
+  const extWireSegs: Array<[Point2D, Point2D]> = [];
+  for (const ew of liveExternalWires) {
+    for (let i = 0; i + 3 < ew.line.length; i += 4) {
+      const a: Point2D = { x: ew.line[i], y: ew.line[i + 1] };
+      const b: Point2D = { x: ew.line[i + 2], y: ew.line[i + 3] };
+      if (Math.hypot(b.x - a.x, b.y - a.y) >= 0.5) extWireSegs.push([a, b]);
+    }
+  }
+  const extFlagPortBoxes: Array<{ label: string; box: BBox }> = [];
+  for (const ef of liveExternalFlags) {
+    extFlagPortBoxes.push({
+      label: `旗标 ${ef.net}`,
+      box: estimateFlagBBox(ef.kind, ef.x, ef.y, ef.rotation, ef.net),
+    });
+  }
+  for (const ep of liveExternalPorts) {
+    const pDir = inferPortWireDir(`NetPort-${ep.dir}`, ep.rotation);
+    extFlagPortBoxes.push({
+      label: `端口 ${ep.net}`,
+      box: estimatePortBBox(pDir, ep.x, ep.y, netPortDeviceHidesName(`NetPort-${ep.dir}`) ? undefined : ep.net),
+    });
+  }
+
   for (let i = 0; i < parts.length; i++) {
     for (let j = i + 1; j < parts.length; j++) {
       if (bboxesOverlap(expandBBox(parts[i].bodyBBox, 4), parts[j].bodyBBox, false)) {
@@ -2022,9 +2463,9 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
         });
       }
     }
-    for (const ext of externalAnchorParts) {
+    for (const ext of allExternalParts) {
       if (bboxesOverlap(expandBBox(parts[i].bodyBBox, 4), ext.bodyBBox, false)) {
-        const desc = `器件本体碰撞: ${parts[i].ref} 与已落盘外部锚点 ${ext.ref}`;
+        const desc = `器件本体碰撞: ${parts[i].ref} 与已落盘器件 ${ext.ref}`;
         issues.push(desc);
         defects.push({
           kind: 'overlap',
@@ -2033,6 +2474,37 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
           box: mergeBBoxes([parts[i].bodyBBox, ext.bodyBBox]) ?? parts[i].bodyBBox,
         });
       }
+    }
+    // Existing live wire slicing across new component body or pin leads (catches R81 landing on VCC_SDIO!)
+    const shrunkFull: BBox = {
+      minX: parts[i].fullBBox.minX + 1,
+      minY: parts[i].fullBBox.minY + 1,
+      maxX: parts[i].fullBBox.maxX - 1,
+      maxY: parts[i].fullBBox.maxY - 1,
+    };
+    if (shrunkFull.maxX > shrunkFull.minX && shrunkFull.maxY > shrunkFull.minY) {
+      const hitWire = extWireSegs.find(([a, b]) => segmentIntersectsRect(a, b, shrunkFull));
+      if (hitWire) {
+        const desc = `器件压住已有导线: ${parts[i].ref} 压住了既有导线 (${hitWire[0].x},${hitWire[0].y})->(${hitWire[1].x},${hitWire[1].y})，请移到空旷区再展开`;
+        issues.push(desc);
+        defects.push({
+          kind: 'body_cross',
+          label: `WIRE>${parts[i].ref}`,
+          detail: desc,
+          box: parts[i].fullBBox,
+        });
+      }
+    }
+    const hitFp = extFlagPortBoxes.find((fp) => bboxesOverlap(parts[i].fullBBox, fp.box, true));
+    if (hitFp) {
+      const desc = `器件压住已有${hitFp.label}: ${parts[i].ref} 与既有${hitFp.label}重叠，请拉远移到空旷区`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `PORT>${parts[i].ref}`,
+        detail: desc,
+        box: mergeBBoxes([parts[i].fullBBox, hitFp.box]) ?? parts[i].fullBBox,
+      });
     }
   }
 
@@ -2102,8 +2574,12 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
           maxY: Math.max(sa.y, sb.y),
         });
       }
-      if ((routedLen >= 280 && manhattanDist > 0 && routedLen / manhattanDist >= 2.2) || routedLen >= 420) {
-        const desc = `绕线过长: 网络 ${netName} 走线长 ${Math.round(routedLen)}（直线 ${Math.round(manhattanDist)}），建议将偏置/附属件移至宿主引脚旁`;
+      // Flag true wrap-around U-turn detours (`detourRatio >= 2.2`), NOT clean straight pull-out wires
+      // that intentionally carry a multi-component sub-circuit (e.g. VFB3 divider R80+R79+C201) out past
+      // a dense IC's inner power/port corridor into open space!
+      const detourRatio = manhattanDist > 0 ? routedLen / manhattanDist : 1;
+      if ((routedLen >= 280 && detourRatio >= 2.2) || (routedLen >= 750 && detourRatio >= 1.45) || routedLen >= 1100) {
+        const desc = `绕线过长: 网络 ${netName} 走线长 ${Math.round(routedLen)}（直线 ${Math.round(manhattanDist)}），存在绕背 U 弯，建议调整器件相对位置或改用直线拉出`;
         issues.push(desc);
         const box = mergeBBoxes(segBoxes) ?? {
           minX: Math.min(pA.x, pB.x),
@@ -2232,11 +2708,11 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     maxY: frameBBox.maxY + 40,
   };
   const drawBBox = safeArea.drawable_bbox ?? { minX: 25, minY: 25, maxX: 1630, maxY: 1145 };
+  // EasyEDA Pro enlarges sheets strictly toward TOP-RIGHT (+X, +Y); enlarging A3->A2 never fixes minX/minY < 25!
+  // Only mark `exceedsSheet` when extending past top/right boundary (maxX/maxY).
   const exceedsSheet =
     framedOuterBBox.maxX > drawBBox.maxX ||
-    framedOuterBBox.maxY > drawBBox.maxY ||
-    framedOuterBBox.minX < drawBBox.minX ||
-    framedOuterBBox.minY < drawBBox.minY;
+    framedOuterBBox.maxY > drawBBox.maxY;
   let suggestedSheet: string | undefined;
   if (exceedsSheet) {
     const curKey = (safeArea.page_size || 'A3').toUpperCase();
@@ -2277,7 +2753,10 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     block_color: blockColor,
     frame_bbox: frameBBox,
     components: parts,
-    ...(externalAnchorParts.length > 0 ? { external_anchors: externalAnchorParts } : {}),
+    ...(allExternalParts.length > 0 ? { external_anchors: allExternalParts } : {}),
+    ...(liveExternalWires.length > 0 ? { external_wires: liveExternalWires } : {}),
+    ...(liveExternalFlags.length > 0 ? { external_flags: liveExternalFlags } : {}),
+    ...(liveExternalPorts.length > 0 ? { external_ports: liveExternalPorts } : {}),
     wires: virt.wires,
     flags: virt.flags,
     ports: virt.ports,
@@ -2385,8 +2864,8 @@ export async function sandboxSchBlock(input: SchBlockSandboxInput): Promise<SchB
     ...(snapshot.preview_png_base64 ? { preview_png_base64: snapshot.preview_png_base64 } : {}),
     ...(snapshot.preview_png_path ? { preview_png_path: snapshot.preview_png_path } : {}),
     tip: clean
-      ? `块 #${input.block_id} 沙盒预演 0 冲突（${parts.length} 器件 / ${virt.wires.length} 导线 / ${virt.flags.length} 旗标 / ${virt.ports.length} 端口）。${crossBlockWarnings.length > 0 ? `注意存在 ${crossBlockWarnings.length} 条跨块直连提示（cross_block_warnings），请确认是否确需豁免或改用 NetPort。` : ''}请目视确认预览图美观无绕线；满意即调 block_action="commit" 一次性落盘，想微调可传 components 调整 (x, y, rotation) 重渲。`
-      : `块 #${input.block_id} 沙盒检出 ${issues.length} 项缺陷（已在预览图红框标出），请按标尺坐标传 components 调整 (x, y, rotation) 重新 sandbox 预演至 clean=true 再 commit。`,
+      ? `块 #${input.block_id} 沙盒预演 0 冲突（${parts.length} 器件 / ${virt.wires.length} 导线 / ${virt.flags.length} 旗标 / ${virt.ports.length} 端口）。${crossBlockWarnings.length > 0 ? `注意存在 ${crossBlockWarnings.length} 条跨块直连提示（cross_block_warnings），请确认是否确需豁免或改用 NetPort。` : ''}请目视确认预览图美观无绕线；满意即调 block_action="commit" 一次性落盘，想微调可传 components / wire_paths / flag_overrides 重渲。`
+      : `块 #${input.block_id} 沙盒检出 ${issues.length} 项缺陷（已在预览图红框标出），可直接在沙盒内传 components（坐标/旋转/align）、wire_paths 或 flag_overrides（指定旗标 orientation/stub/bend_y/at）重渲至 clean=true 再 commit，无需退回实盘盲调。`,
   };
 }
 
@@ -2419,7 +2898,12 @@ export async function commitSchBlockSandbox(
     (input.target_page ? getSchBlockSandboxSnapshot(input.target_page, input.block_id) : undefined);
 
   // If caller passed overrides or hasn't run sandbox yet, run sandbox first!
-  if (!snapshot || (input.overrides && input.overrides.length > 0) || (input.wire_paths && input.wire_paths.length > 0)) {
+  if (
+    !snapshot ||
+    (input.overrides && input.overrides.length > 0) ||
+    (input.wire_paths && input.wire_paths.length > 0) ||
+    (input.flag_overrides && input.flag_overrides.length > 0)
+  ) {
     const refs = input.refs ?? snapshot?.refs ?? [];
     if (refs.length === 0) {
       return {
@@ -2433,15 +2917,19 @@ export async function commitSchBlockSandbox(
         ports_created: 0,
       };
     }
-    const sbRes = await sandboxSchBlock({
-      target_page: pageCheck.pageName || input.target_page,
-      block_id: input.block_id,
-      refs,
-      work: input.work,
-      overrides: input.overrides,
-      wire_paths: input.wire_paths,
-      cwd: input.cwd,
-    });
+    const sbRes = await sandboxSchBlock(
+      {
+        target_page: pageCheck.pageName || input.target_page,
+        block_id: input.block_id,
+        refs,
+        work: input.work,
+        overrides: input.overrides,
+        wire_paths: input.wire_paths,
+        flag_overrides: input.flag_overrides,
+        cwd: input.cwd,
+      },
+      bridge,
+    );
     if (!sbRes.ok) {
       return {
         ok: false,
@@ -2529,6 +3017,7 @@ export async function commitSchBlockSandbox(
   // parts (e.g. libraryType=3) fall back cleanly to direct UUID resolution if LCSC lookup fails.
   const placeComps: PlaceComponentInput[] = snapshot.components.map((c) => ({
     ref: c.ref,
+    ...(c.isShortFlag ? { short_flag: true } : {}),
     ...(c.lcsc ? { lcsc: c.lcsc } : {}),
     ...(c.eda_device_uuid ? { eda_device_uuid: c.eda_device_uuid } : {}),
     ...(c.library_uuid ? { library_uuid: c.library_uuid } : {}),
@@ -2637,6 +3126,19 @@ export async function commitSchBlockSandbox(
             x: roundHalf(p.x + dx),
             y: roundHalf(p.y + dy),
           }));
+          if (cloned.textLabels) {
+            cloned.textLabels = cloned.textLabels.map((l) => ({
+              ...l,
+              x: roundHalf(l.x + dx),
+              y: roundHalf(l.y + dy),
+              bbox: {
+                minX: roundHalf(l.bbox.minX + dx),
+                minY: roundHalf(l.bbox.minY + dy),
+                maxX: roundHalf(l.bbox.maxX + dx),
+                maxY: roundHalf(l.bbox.maxY + dy),
+              },
+            }));
+          }
         }
       }
       if (typeof pr.rotation === 'number' && Number.isFinite(pr.rotation)) {
@@ -2647,26 +3149,36 @@ export async function commitSchBlockSandbox(
   });
 
   try {
-    const rawAll = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 8000)) as Array<Record<string, unknown>>;
+    const rawAll = (await bridge.callEda('sch_PrimitiveComponent.getAll', [], 15000)) as Array<Record<string, unknown>>;
     const rawByRef = new Map<string, Record<string, unknown>>();
+    const rawByPid = new Map<string, Record<string, unknown>>();
     for (const r of Array.isArray(rawAll) ? rawAll : []) {
       const d = String(r.designator ?? '').trim().toUpperCase();
       if (d) rawByRef.set(d, r);
+      const rp = String(r.primitiveId ?? '').trim();
+      if (rp) rawByPid.set(rp, r);
     }
 
     const verifyCompPins = async (
       sc: SchSandboxComponentState,
       updateRecord?: SchSandboxComponentState,
     ): Promise<boolean> => {
-      const liveComp = rawByRef.get(sc.ref.toUpperCase());
-      const livePid = String(liveComp?.primitiveId ?? '');
+      const placedPid = placedByRef.get(sc.ref.toUpperCase())?.primitive_id;
+      const liveComp =
+        rawByRef.get(sc.ref.toUpperCase()) ?? (placedPid ? rawByPid.get(placedPid) : undefined);
+      const livePid = String(liveComp?.primitiveId ?? placedPid ?? '');
       if (!livePid) return false;
-      const livePins = (await bridge.callEda(
-        'sch_PrimitiveComponent.getAllPinsByPrimitiveId',
-        [livePid],
-        6000,
-      )) as Array<Record<string, unknown>>;
-      if (!Array.isArray(livePins) || livePins.length === 0) return false;
+      const livePins = (await bridge
+        .callEda('sch_PrimitiveComponent.getAllPinsByPrimitiveId', [livePid], 12000)
+        .catch(() => [])) as Array<Record<string, unknown>>;
+      if (!Array.isArray(livePins) || livePins.length === 0) {
+        if (sc.isShortFlag && liveComp) {
+          const lx = Number(liveComp.x);
+          const ly = Number(liveComp.y);
+          return Number.isFinite(lx) && Number.isFinite(ly) && Math.abs(lx - sc.x) <= 0.6 && Math.abs(ly - sc.y) <= 0.6;
+        }
+        return false;
+      }
 
       if (updateRecord) {
         updateRecord.primitiveId = livePid;
@@ -2689,6 +3201,19 @@ export async function commitSchBlockSandbox(
             maxX: roundHalf(sc.fullBBox.maxX + dx),
             maxY: roundHalf(sc.fullBBox.maxY + dy),
           };
+          if (sc.textLabels) {
+            updateRecord.textLabels = sc.textLabels.map((l) => ({
+              ...l,
+              x: roundHalf(l.x + dx),
+              y: roundHalf(l.y + dy),
+              bbox: {
+                minX: roundHalf(l.bbox.minX + dx),
+                minY: roundHalf(l.bbox.minY + dy),
+                maxX: roundHalf(l.bbox.maxX + dx),
+                maxY: roundHalf(l.bbox.maxY + dy),
+              },
+            }));
+          }
         }
         if (typeof liveComp?.rotation === 'number' && Number.isFinite(liveComp.rotation)) {
           updateRecord.rotation = normalizeRotation90(liveComp.rotation);
@@ -2714,7 +3239,11 @@ export async function commitSchBlockSandbox(
       }
 
       for (const sp of sc.pins) {
-        const lp = livePins.find((p) => String(p.pinNumber ?? '').toUpperCase() === sp.pinNumber.toUpperCase());
+        const lp = sc.isShortFlag
+          ? livePins.find(
+              (p) => Math.abs(Number(p.x) - sp.x) <= 0.6 && Math.abs(Number(p.y) - sp.y) <= 0.6,
+            )
+          : livePins.find((p) => String(p.pinNumber ?? '').toUpperCase() === sp.pinNumber.toUpperCase());
         if (!lp || Math.abs(Number(lp.x) - sp.x) > 0.6 || Math.abs(Number(lp.y) - sp.y) > 0.6) {
           return false;
         }
@@ -2759,47 +3288,67 @@ export async function commitSchBlockSandbox(
       }
     }
 
-    for (const w of snapshot.wires) {
-      if (w.line.length < 4) continue;
-      await bridge.callEda('sch_PrimitiveWire.create', w.net ? [w.line, w.net] : [w.line], 6000);
-      wiresCreated++;
-    }
+    const isTransientTimeout = (err: unknown): boolean =>
+      /REQUEST_TIMEOUT|timed\s*out|超时/i.test(err instanceof Error ? err.message : String(err));
 
-    for (const f of snapshot.flags) {
+    const callWithRetry = async (method: string, args: unknown[], timeoutMs = 15000): Promise<unknown> => {
+      try {
+        return await bridge.callEda(method, args, timeoutMs);
+      } catch (err) {
+        if (!isTransientTimeout(err)) throw err;
+        await new Promise((r) => setTimeout(r, 350));
+        return await bridge.callEda(method, args, timeoutMs);
+      }
+    };
+
+    const runBounded = async <T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>) => {
+      for (let i = 0; i < items.length; i += concurrency) {
+        const chunk = items.slice(i, i + concurrency);
+        await Promise.all(chunk.map(fn));
+      }
+    };
+
+    const validWires = snapshot.wires.filter((w) => w.line.length >= 4);
+    await runBounded(validWires, 4, async (w) => {
+      await callWithRetry('sch_PrimitiveWire.create', w.net ? [w.line, w.net] : [w.line], 15000);
+      wiresCreated++;
+    });
+
+    await runBounded(snapshot.flags, 4, async (f) => {
       const edaCreateRot = normalizeRotation90((360 - f.rotation) % 360);
-      const fRes = (await bridge.callEda(
+      const fRes = (await callWithRetry(
         'sch_PrimitiveComponent.createNetFlag',
         [flagIdentFromKind(f.kind), f.net, f.x, f.y, edaCreateRot, false],
-        8000,
+        15000,
       )) as Record<string, unknown> | undefined;
       const fid = typeof fRes?.primitiveId === 'string' ? fRes.primitiveId : '';
       if (fid && typeof fRes?.rotation === 'number' && normalizeRotation90(fRes.rotation) !== f.rotation) {
         try {
-          await bridge.callEda('sch_PrimitiveComponent.modify', [fid, { rotation: f.rotation }], 6000);
+          await bridge.callEda('sch_PrimitiveComponent.modify', [fid, { rotation: f.rotation }], 8000);
         } catch {
           // Non-fatal
         }
       }
       flagsCreated++;
-    }
+    });
 
-    for (const pt of snapshot.ports) {
+    await runBounded(snapshot.ports, 4, async (pt) => {
       const edaCreateRot = normalizeRotation90((360 - pt.rotation) % 360);
-      const pRes = (await bridge.callEda(
+      const pRes = (await callWithRetry(
         'sch_PrimitiveComponent.createNetPort',
         [pt.dir, pt.net, pt.x, pt.y, edaCreateRot, false],
-        8000,
+        15000,
       )) as Record<string, unknown> | undefined;
       const pid = typeof pRes?.primitiveId === 'string' ? pRes.primitiveId : '';
       if (pid && typeof pRes?.rotation === 'number' && normalizeRotation90(pRes.rotation) !== pt.rotation) {
         try {
-          await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { rotation: pt.rotation }], 6000);
+          await bridge.callEda('sch_PrimitiveComponent.modify', [pid, { rotation: pt.rotation }], 8000);
         } catch {
           // Non-fatal
         }
       }
       portsCreated++;
-    }
+    });
   } else {
     // Pin coordinates drifted slightly on EasyEDA Pro -> fall back to live connectSchematicNets for 100% electrical integrity!
     committedMode = 'live_reroute_fallback';

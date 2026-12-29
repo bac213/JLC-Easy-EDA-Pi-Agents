@@ -84,9 +84,26 @@ export interface TidySchematicInput {
   cwd?: string;
 }
 
+export interface TidyRollbackReport {
+  fully_restored: boolean;
+  restored_comps: number;
+  failed_comps: number;
+  restored_flags_ports: number;
+  failed_flags_ports: number;
+  restored_wires: number;
+  failed_wires: number;
+  skipped_wires_due_to_comp_failure?: boolean;
+  failures: string[];
+}
+
 interface CanvasRollbackSnapshot {
   comps: Array<{ pid: string; x: number; y: number }>;
-  recreatedFlagsPorts: Array<{ newPid: string; raw: Record<string, unknown> }>;
+  recreatedFlagsPorts: Array<{
+    newPid: string;
+    oldPid: string;
+    raw: Record<string, unknown>;
+    oldDeleted: boolean;
+  }>;
   createdWireIds: string[];
   texts: Array<{ pid: string; x: number; y: number }>;
   rects: Array<{ pid: string; topLeftX: number; topLeftY: number; width: number; height: number }>;
@@ -111,17 +128,23 @@ async function recreateWireFromSegments(
   net: string,
   dx: number,
   dy: number,
-): Promise<string[]> {
+): Promise<{ createdIds: string[]; succeededSegments: number; totalSegments: number }> {
   const cleanNet = net && !AUTO_NET_RE.test(net) ? net.trim() : '';
   const createdIds: string[] = [];
+  let succeededSegments = 0;
   if (segments.length === 0) {
     const shifted = dx === 0 && dy === 0 ? rawLine : shiftWireLine(rawLine, dx, dy);
     const res = (await bridge
       .callEda('sch_PrimitiveWire.create', cleanNet ? [shifted, cleanNet] : [shifted], 8000)
-      .catch(() => undefined)) as Record<string, unknown> | undefined;
-    const wid = str(res?.primitiveId);
-    if (wid) createdIds.push(wid);
-    return createdIds;
+      .catch(() => undefined)) as Record<string, unknown> | boolean | undefined;
+    const wid = typeof res === 'object' && res ? str(res.primitiveId) : '';
+    if (wid) {
+      createdIds.push(wid);
+      succeededSegments++;
+    } else if (res === true) {
+      succeededSegments++;
+    }
+    return { createdIds, succeededSegments, totalSegments: 1 };
   }
 
   // Pick the longest horizontal segment (or overall longest) to carry the wire's net label once
@@ -149,66 +172,204 @@ async function recreateWireFromSegments(
     const segNet = i === labelIdx && cleanNet ? cleanNet : undefined;
     const res = (await bridge
       .callEda('sch_PrimitiveWire.create', segNet ? [segLine, segNet] : [segLine], 8000)
-      .catch(() => undefined)) as Record<string, unknown> | undefined;
-    const wid = str(res?.primitiveId);
-    if (wid) createdIds.push(wid);
+      .catch(() => undefined)) as Record<string, unknown> | boolean | undefined;
+    const wid = typeof res === 'object' && res ? str(res.primitiveId) : '';
+    if (wid) {
+      createdIds.push(wid);
+      succeededSegments++;
+    } else if (res === true) {
+      succeededSegments++;
+    }
   }
-  return createdIds;
+  return { createdIds, succeededSegments, totalSegments: segments.length };
 }
 
-async function restoreCanvasSnapshot(bridge: EdaBridge, snap: CanvasRollbackSnapshot): Promise<void> {
+async function restoreCanvasSnapshot(
+  bridge: EdaBridge,
+  snap: CanvasRollbackSnapshot,
+): Promise<TidyRollbackReport> {
+  const report: TidyRollbackReport = {
+    fully_restored: true,
+    restored_comps: 0,
+    failed_comps: 0,
+    restored_flags_ports: 0,
+    failed_flags_ports: 0,
+    restored_wires: 0,
+    failed_wires: 0,
+    failures: [],
+  };
+
+  const recordFailure = (msg: string) => {
+    report.fully_restored = false;
+    report.failures.push(msg);
+  };
+
   if (snap.createdRectIds.length > 0) {
-    await bridge.callEda('sch_PrimitiveRectangle.delete', [snap.createdRectIds], 8000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitiveRectangle.delete', [snap.createdRectIds], 8000);
+      if (res === false) recordFailure(`删除新建外框(${snap.createdRectIds.length})返回 false`);
+    } catch (err) {
+      recordFailure(`删除新建外框失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   if (snap.createdTextIds.length > 0) {
-    await bridge.callEda('sch_PrimitiveText.delete', [snap.createdTextIds], 8000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitiveText.delete', [snap.createdTextIds], 8000);
+      if (res === false) recordFailure(`删除新建文本(${snap.createdTextIds.length})返回 false`);
+    } catch (err) {
+      recordFailure(`删除新建文本失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  // Delete ALL shifted wires created during forward pass BEFORE recreating originals (prevents any auto-merge collision!)
+  // Delete ALL shifted wires created during forward pass BEFORE recreating originals (prevents auto-merge collisions)
   if (snap.createdWireIds.length > 0) {
-    await bridge.callEda('sch_PrimitiveWire.delete', [snap.createdWireIds], 8000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitiveWire.delete', [snap.createdWireIds], 8000);
+      if (res === false) recordFailure(`删除平移后导线(${snap.createdWireIds.length})返回 false`);
+    } catch (err) {
+      recordFailure(`删除平移后导线失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
+
+  // Restore ALL moved components via sch_PrimitiveComponent.modify BEFORE any sch_PrimitiveComponent.delete
+  // so rollback itself does not trigger EasyEDA Pro's delete-before-modify `cmdKey` kernel bug.
   for (const c of snap.comps) {
-    await bridge.callEda('sch_PrimitiveComponent.modify', [c.pid, { x: c.x, y: c.y }], 6000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitiveComponent.modify', [c.pid, { x: c.x, y: c.y }], 6000);
+      if (!res) {
+        report.failed_comps++;
+        recordFailure(`器件 ${c.pid} 回滚至 (${c.x},${c.y}) 返回空/false`);
+      } else {
+        report.restored_comps++;
+      }
+    } catch (err) {
+      report.failed_comps++;
+      recordFailure(`器件 ${c.pid} 回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
+
+  // Restore flags/ports:
+  // - If oldPid was never deleted (`!fp.oldDeleted`), only delete `fp.newPid` (avoiding duplicates cleanly).
+  // - If oldPid was already deleted (`fp.oldDeleted`), recreate at original coordinates (`skipDeleteOld: true`)
+  //   first, then delete all superseded `newPid`s in ONE single batch call.
+  const newPidsToDelete: string[] = [];
   for (const fp of snap.recreatedFlagsPorts) {
-    await moveOrModifyNetFlagOrPort(
-      bridge,
-      { ...fp.raw, primitiveId: fp.newPid },
-      {
-        x: roundHalf(Number(fp.raw.x ?? 0)),
-        y: roundHalf(Number(fp.raw.y ?? 0)),
-        rotation: normalizeRotation90(Number(fp.raw.rotation ?? 0)),
-        mirror: Boolean(fp.raw.mirror),
-        net: str(fp.raw.net) || str(fp.raw.name),
-      },
-    ).catch(() => {});
+    if (!fp.oldDeleted) {
+      newPidsToDelete.push(fp.newPid);
+      continue;
+    }
+    try {
+      const mv = await moveOrModifyNetFlagOrPort(
+        bridge,
+        { ...fp.raw, primitiveId: fp.newPid },
+        {
+          x: roundHalf(Number(fp.raw.x ?? 0)),
+          y: roundHalf(Number(fp.raw.y ?? 0)),
+          rotation: normalizeRotation90(Number(fp.raw.rotation ?? 0)),
+          mirror: Boolean(fp.raw.mirror),
+          net: str(fp.raw.net) || str(fp.raw.name),
+        },
+        { skipPortBindingEnsure: true, skipDeleteOld: true },
+      );
+      if (mv.ok && mv.newPrimitiveId) {
+        newPidsToDelete.push(fp.newPid);
+      } else {
+        report.failed_flags_ports++;
+        recordFailure(`旗标/端口 ${fp.oldPid} 回滚重建失败: ${mv.error ?? '未知错误'}`);
+      }
+    } catch (err) {
+      report.failed_flags_ports++;
+      recordFailure(`旗标/端口 ${fp.oldPid} 回滚异常: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  for (const dw of snap.deletedWires) {
-    await recreateWireFromSegments(bridge, dw.segments, dw.rawLine, dw.net, 0, 0).catch(() => {});
+  if (newPidsToDelete.length > 0) {
+    try {
+      const delTimeout = Math.min(60_000, Math.max(8_000, newPidsToDelete.length * 1500));
+      const delRes = await bridge.callEda('sch_PrimitiveComponent.delete', [newPidsToDelete], delTimeout);
+      if (delRes === false) {
+        report.failed_flags_ports += newPidsToDelete.length;
+        recordFailure(`批量删除回滚副本旗标/端口(${newPidsToDelete.length})返回 false`);
+      } else {
+        report.restored_flags_ports += newPidsToDelete.length;
+      }
+    } catch (err) {
+      report.failed_flags_ports += newPidsToDelete.length;
+      recordFailure(
+        `批量删除回滚副本旗标/端口(${newPidsToDelete.length})失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
+
+  // Only recreate original wires when ALL moved components actually returned to their original coordinates;
+  // otherwise recreating wires at stale coordinates would leave floating disconnected wires on screen.
+  if (snap.deletedWires.length > 0) {
+    if (report.failed_comps > 0) {
+      report.failed_wires = snap.deletedWires.length;
+      report.skipped_wires_due_to_comp_failure = true;
+      recordFailure(
+        `因 ${report.failed_comps} 个器件未能回滚至原坐标，已跳过重建 ${snap.deletedWires.length} 条原位置导线（避免产生悬空错位线）`,
+      );
+    } else {
+      for (const dw of snap.deletedWires) {
+        try {
+          const rec = await recreateWireFromSegments(bridge, dw.segments, dw.rawLine, dw.net, 0, 0);
+          if (rec.succeededSegments < rec.totalSegments) {
+            report.failed_wires++;
+            recordFailure(
+              `导线(net=${dw.net || 'auto'})回滚重建不完整(${rec.succeededSegments}/${rec.totalSegments})`,
+            );
+          } else {
+            report.restored_wires++;
+          }
+        } catch (err) {
+          report.failed_wires++;
+          recordFailure(`导线回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+  }
+
   for (const t of snap.texts) {
-    await bridge.callEda('sch_PrimitiveText.modify', [t.pid, { x: t.x, y: t.y }], 6000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitiveText.modify', [t.pid, { x: t.x, y: t.y }], 6000);
+      if (res === false) recordFailure(`文本 ${t.pid} 回滚返回 false`);
+    } catch (err) {
+      recordFailure(`文本 ${t.pid} 回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   for (const r of snap.rects) {
-    await bridge
-      .callEda(
+    try {
+      const res = await bridge.callEda(
         'sch_PrimitiveRectangle.modify',
         [r.pid, { topLeftX: r.topLeftX, topLeftY: r.topLeftY, width: r.width, height: r.height }],
         6000,
-      )
-      .catch(() => {});
+      );
+      if (res === false) recordFailure(`外框 ${r.pid} 回滚返回 false`);
+    } catch (err) {
+      recordFailure(`外框 ${r.pid} 回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   for (const p of snap.polys) {
-    await bridge.callEda('sch_PrimitivePolygon.modify', [p.pid, { line: p.line }], 6000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitivePolygon.modify', [p.pid, { line: p.line }], 6000);
+      if (res === false) recordFailure(`多边形 ${p.pid} 回滚返回 false`);
+    } catch (err) {
+      recordFailure(`多边形 ${p.pid} 回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   for (const a of snap.attrs) {
-    await bridge.callEda('sch_PrimitiveAttribute.modify', [a.pid, { x: a.x, y: a.y }], 6000).catch(() => {});
+    try {
+      const res = await bridge.callEda('sch_PrimitiveAttribute.modify', [a.pid, { x: a.x, y: a.y }], 6000);
+      if (res === false) recordFailure(`标签 ${a.pid} 回滚返回 false`);
+    } catch (err) {
+      recordFailure(`标签 ${a.pid} 回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  if (snap.deletedWires.length > 0 || snap.recreatedFlagsPorts.length > 0) {
+  if (report.restored_wires > 0 || report.restored_flags_ports > 0) {
     const synced = await waitForSchematicDocsConsistent(bridge, 10000);
     if (!synced) await new Promise((r) => setTimeout(r, 200));
   }
   clearNetlistCache();
+  return report;
 }
 
 export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput = {}) {
@@ -612,9 +773,15 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
   let movedRects = 0;
 
   try {
-    // Two-phase atomic wire translation:
-    // Phase 0: Snapshot and batch-delete ALL wires belonging to moving clusters BEFORE shifting anything,
-    // so EasyEDA Pro NEVER auto-merges a moving wire into an unmoved wire or strips wire net labels!
+    // Strictly phased rigid-body translation across ALL moving clusters:
+    // EasyEDA Pro's internal command stack breaks (`Cannot destructure property 'cmdKey' of 'i'`)
+    // if `sch_PrimitiveComponent.delete` runs before `sch_PrimitiveComponent.modify`.
+    // Therefore we execute strictly:
+    //   Phase 0: Batch-delete all moving wires (wire API only)
+    //   Phase 1: ALL clusters' part/symbol `sch_PrimitiveComponent.modify` (chunkSize=8)
+    //   Phase 2: ALL clusters' flags/ports: create-all (`skipDeleteOld: true`, chunkSize=8)
+    //            then delete ALL replaced old IDs in ONE single `sch_PrimitiveComponent.delete`
+    //   Phase 3: Cosmetic primitives (attrs/texts/rects/polys) + wire recreation (chunkSize=10)
     const movingWireEntries: Array<{ w: PageWireItem; dx: number; dy: number }> = [];
     const movingWireIdSet = new Set<string>();
     for (const cl of discovery.clusters) {
@@ -626,108 +793,163 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         if (!w) continue;
         movingWireIdSet.add(wid);
         movingWireEntries.push({ w, dx: sh.dx, dy: sh.dy });
-        snapshot.deletedWires.push({ segments: w.segments, rawLine: w.rawLine, net: w.net });
       }
     }
     if (movingWireIdSet.size > 0) {
-      await bridge.callEda('sch_PrimitiveWire.delete', [Array.from(movingWireIdSet)], 10000);
+      const delWireRes = await bridge.callEda('sch_PrimitiveWire.delete', [Array.from(movingWireIdSet)], 10000);
+      if (delWireRes === false) {
+        throw new Error(`批量删除 ${movingWireIdSet.size} 条待平移导线返回 false`);
+      }
+      for (const entry of movingWireEntries) {
+        snapshot.deletedWires.push({ segments: entry.w.segments, rawLine: entry.w.rawLine, net: entry.w.net });
+      }
     }
 
-    // Helper: run async tasks in fixed-size parallel chunks so CliTransport coalesces same-tick calls into batch invokes
+    // Helper: run async tasks in fixed-size chunks via Promise.allSettled so every mutation in a chunk
+    // finishes recording its rollback snapshot entry before propagating the first rejection.
     const runChunked = async <T>(
       items: T[],
       chunkSize: number,
       fn: (item: T) => Promise<void>,
     ): Promise<void> => {
       for (let i = 0; i < items.length; i += chunkSize) {
-        await Promise.all(items.slice(i, i + chunkSize).map(fn));
+        const settled = await Promise.allSettled(items.slice(i, i + chunkSize).map(fn));
+        const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (rejected) throw rejected.reason;
       }
     };
 
-    // Ensure OUT/BI name-showing NetPort defaults ONCE up front instead of repeating per port
-    const hasMovingNetPort = discovery.clusters.some((cl) => {
-      const sh = totalShift.get(cl.id)!;
-      if (sh.dx === 0 && sh.dy === 0) return false;
-      return cl.flagPortIds.some(
-        (pid) => str(rawCompByPid.get(pid)?.componentType).toLowerCase() === 'netport',
-      );
-    });
-    if (hasMovingNetPort) {
-      await ensureNameShowingNetPortBindings(bridge, ['OUT', 'BI']).catch(() => {});
-    }
+    // Collect ALL moving component jobs and flag/port jobs across ALL clusters first
+    const allCompModifyJobs: Array<{
+      pid: string;
+      ox: number;
+      oy: number;
+      nx: number;
+      ny: number;
+      isPart: boolean;
+    }> = [];
+    const allNetFlagPortJobs: Array<{
+      pid: string;
+      raw: Record<string, unknown>;
+      nx: number;
+      ny: number;
+    }> = [];
+    let hasMovingNetPort = false;
 
-    // 1. Apply rigid-body translation per cluster (components, flags/ports, labels, texts, rects, polys)
     for (const cl of discovery.clusters) {
       const sh = totalShift.get(cl.id)!;
       if (sh.dx === 0 && sh.dy === 0) continue;
 
-      // Move part components in batched chunks
-      const partJobs: Array<{ pid: string; ox: number; oy: number }> = [];
       for (const pid of cl.componentIds) {
         const raw = rawCompByPid.get(pid);
         if (!raw) continue;
         const ox = roundHalf(Number(raw.x ?? 0));
         const oy = roundHalf(Number(raw.y ?? 0));
-        snapshot.comps.push({ pid, x: ox, y: oy });
-        partJobs.push({ pid, ox, oy });
+        allCompModifyJobs.push({
+          pid,
+          ox,
+          oy,
+          nx: roundHalf(ox + sh.dx),
+          ny: roundHalf(oy + sh.dy),
+          isPart: true,
+        });
       }
-      await runChunked(partJobs, 25, async ({ pid, ox, oy }) => {
-        const res = await bridge.callEda(
-          'sch_PrimitiveComponent.modify',
-          [pid, { x: roundHalf(ox + sh.dx), y: roundHalf(oy + sh.dy) }],
-          10000,
-        );
-        if (!res) modifyErrors.push(`器件 ${pid} 平移返回空`);
-        else movedComponents++;
-      });
 
-      // Move flags, ports, and symbols in batched chunks
-      // EasyEDA Pro rejects sch_PrimitiveComponent.modify() on netflag/netport ("仅当器件类型为元件时允许使用该函数进行修改"),
-      // so recreate+delete them atomically while preserving net/rotation/mirror.
-      const netFlagPortJobs: Array<{ pid: string; raw: Record<string, unknown>; ox: number; oy: number }> = [];
-      const otherSymJobs: Array<{ pid: string; ox: number; oy: number }> = [];
       for (const pid of cl.flagPortIds) {
         const raw = rawCompByPid.get(pid);
         if (!raw) continue;
         const ox = roundHalf(Number(raw.x ?? 0));
         const oy = roundHalf(Number(raw.y ?? 0));
         const compType = str(raw.componentType).toLowerCase();
-        if (compType === 'netflag' || compType === 'netport') {
-          netFlagPortJobs.push({ pid, raw, ox, oy });
+        if (compType === 'netflag' || compType === 'netport' || compType === 'short_symbol') {
+          if (compType === 'netport') hasMovingNetPort = true;
+          allNetFlagPortJobs.push({
+            pid,
+            raw,
+            nx: roundHalf(ox + sh.dx),
+            ny: roundHalf(oy + sh.dy),
+          });
         } else {
-          snapshot.comps.push({ pid, x: ox, y: oy });
-          otherSymJobs.push({ pid, ox, oy });
+          allCompModifyJobs.push({
+            pid,
+            ox,
+            oy,
+            nx: roundHalf(ox + sh.dx),
+            ny: roundHalf(oy + sh.dy),
+            isPart: false,
+          });
         }
       }
-      await runChunked(netFlagPortJobs, 20, async ({ pid, raw, ox, oy }) => {
-        const mv = await moveOrModifyNetFlagOrPort(
-          bridge,
-          raw,
-          { x: roundHalf(ox + sh.dx), y: roundHalf(oy + sh.dy) },
-          { skipPortBindingEnsure: true },
-        );
-        if (mv.ok) {
-          snapshot.recreatedFlagsPorts.push({ newPid: mv.newPrimitiveId, raw });
-          movedFlagsPorts++;
-        } else {
-          modifyErrors.push(`旗标/端口 ${pid} 平移失败: ${mv.error ?? '未知错误'}`);
-        }
-      });
-      await runChunked(otherSymJobs, 25, async ({ pid, ox, oy }) => {
-        const res = await bridge.callEda(
-          'sch_PrimitiveComponent.modify',
-          [pid, { x: roundHalf(ox + sh.dx), y: roundHalf(oy + sh.dy) }],
-          10000,
-        );
-        if (!res) modifyErrors.push(`符号 ${pid} 平移返回空`);
-        else movedFlagsPorts++;
-      });
+    }
 
-      // Move standalone net labels, attached texts, rects, and polygons in parallel
+    // Phase 1: Move ALL parts & non-flag/port symbols across ALL clusters BEFORE any `sch_PrimitiveComponent.delete`
+    await runChunked(allCompModifyJobs, 8, async (job) => {
+      const res = await bridge.callEda(
+        'sch_PrimitiveComponent.modify',
+        [job.pid, { x: job.nx, y: job.ny }],
+        10000,
+      );
+      if (!res) {
+        modifyErrors.push(`${job.isPart ? '器件' : '符号'} ${job.pid} 平移返回空`);
+      } else {
+        snapshot.comps.push({ pid: job.pid, x: job.ox, y: job.oy });
+        if (job.isPart) movedComponents++;
+        else movedFlagsPorts++;
+      }
+    });
+
+    // Phase 2: Recreate ALL flags/ports across ALL clusters (`skipDeleteOld: true`),
+    // then delete ALL replaced old IDs in ONE single batch `sch_PrimitiveComponent.delete`.
+    if (hasMovingNetPort) {
+      await ensureNameShowingNetPortBindings(bridge, ['OUT', 'BI']).catch(() => {});
+    }
+    const createdFlagPortEntries: Array<{
+      newPid: string;
+      oldPid: string;
+      raw: Record<string, unknown>;
+      oldDeleted: boolean;
+    }> = [];
+    let flagPortCreateFailed = false;
+    await runChunked(allNetFlagPortJobs, 8, async ({ pid, raw, nx, ny }) => {
+      const mv = await moveOrModifyNetFlagOrPort(
+        bridge,
+        raw,
+        { x: nx, y: ny },
+        { skipPortBindingEnsure: true, skipDeleteOld: true },
+      );
+      if (mv.ok && mv.newPrimitiveId) {
+        const entry = { newPid: mv.newPrimitiveId, oldPid: pid, raw, oldDeleted: false };
+        snapshot.recreatedFlagsPorts.push(entry);
+        createdFlagPortEntries.push(entry);
+      } else {
+        flagPortCreateFailed = true;
+        modifyErrors.push(`旗标/端口 ${pid} 平移新建副本失败: ${mv.error ?? '未知错误'}`);
+      }
+    });
+    if (flagPortCreateFailed) {
+      throw new Error(modifyErrors.slice(-3).join('; ') || '旗标/端口重建失败');
+    }
+    if (createdFlagPortEntries.length > 0) {
+      const allOldFlagPortIds = createdFlagPortEntries.map((e) => e.oldPid);
+      const delTimeout = Math.min(60_000, Math.max(10_000, allOldFlagPortIds.length * 1500));
+      const delRes = await bridge.callEda('sch_PrimitiveComponent.delete', [allOldFlagPortIds], delTimeout);
+      if (delRes === false) {
+        throw new Error(`批量删除 ${allOldFlagPortIds.length} 个旧旗标/端口返回 false`);
+      }
+      for (const entry of createdFlagPortEntries) {
+        entry.oldDeleted = true;
+      }
+      movedFlagsPorts += createdFlagPortEntries.length;
+    }
+
+    // Phase 3a: Move standalone net labels, attached texts, rects, and polygons across all moving clusters
+    for (const cl of discovery.clusters) {
+      const sh = totalShift.get(cl.id)!;
+      if (sh.dx === 0 && sh.dy === 0) continue;
+
       const cosmeticOps: Array<Promise<unknown>> = [];
       for (const attr of pageData.standaloneNetLabels) {
         if (bboxesOverlap(expandBBox(cl.contentBBox, 20), { minX: attr.x, minY: attr.y, maxX: attr.x, maxY: attr.y })) {
-          snapshot.attrs.push({ pid: attr.primitiveId, x: attr.x, y: attr.y });
           cosmeticOps.push(
             bridge
               .callEda(
@@ -735,6 +957,9 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
                 [attr.primitiveId, { x: roundHalf(attr.x + sh.dx), y: roundHalf(attr.y + sh.dy) }],
                 6000,
               )
+              .then((res) => {
+                if (res !== false) snapshot.attrs.push({ pid: attr.primitiveId, x: attr.x, y: attr.y });
+              })
               .catch(() => {}),
           );
         }
@@ -747,7 +972,6 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       for (const tid of textIdsToMove) {
         const t = textByPid.get(tid);
         if (!t) continue;
-        snapshot.texts.push({ pid: tid, x: t.x, y: t.y });
         cosmeticOps.push(
           bridge
             .callEda(
@@ -755,6 +979,9 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
               [tid, { x: roundHalf(t.x + sh.dx), y: roundHalf(t.y + sh.dy) }],
               6000,
             )
+            .then((res) => {
+              if (res !== false) snapshot.texts.push({ pid: tid, x: t.x, y: t.y });
+            })
             .catch(() => {}),
         );
       }
@@ -764,13 +991,6 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         for (const rid of cl.rectIds) {
           const r = rectByPid.get(rid);
           if (!r) continue;
-          snapshot.rects.push({
-            pid: rid,
-            topLeftX: r.topLeftX,
-            topLeftY: r.topLeftY,
-            width: r.width,
-            height: r.height,
-          });
           cosmeticOps.push(
             bridge
               .callEda(
@@ -787,7 +1007,16 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
                 6000,
               )
               .then((res) => {
-                if (res !== false) movedRects++;
+                if (res !== false) {
+                  snapshot.rects.push({
+                    pid: rid,
+                    topLeftX: r.topLeftX,
+                    topLeftY: r.topLeftY,
+                    width: r.width,
+                    height: r.height,
+                  });
+                  movedRects++;
+                }
               })
               .catch(() => {}),
           );
@@ -798,11 +1027,13 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       for (const polyId of cl.polygonIds) {
         const p = polyByPid.get(polyId);
         if (!p) continue;
-        snapshot.polys.push({ pid: polyId, line: p.rawLine });
         const shiftedPoly = shiftWireLine(p.rawLine, sh.dx, sh.dy);
         cosmeticOps.push(
           bridge
             .callEda('sch_PrimitivePolygon.modify', [polyId, { line: shiftedPoly }], 6000)
+            .then((res) => {
+              if (res !== false) snapshot.polys.push({ pid: polyId, line: p.rawLine });
+            })
             .catch(() => {}),
         );
       }
@@ -811,9 +1042,9 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       }
     }
 
-    // Phase 2: Recreate shifted wires cleanly per-segment in batched chunks with original net labels preserved
-    await runChunked(movingWireEntries, 20, async (entry) => {
-      const created = await recreateWireFromSegments(
+    // Phase 3b: Recreate shifted wires cleanly per-segment in small batched chunks with original net labels preserved
+    await runChunked(movingWireEntries, 10, async (entry) => {
+      const rec = await recreateWireFromSegments(
         bridge,
         entry.w.segments,
         entry.w.rawLine,
@@ -821,10 +1052,15 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
         entry.dx,
         entry.dy,
       );
-      if (created.length === 0) {
-        modifyErrors.push(`导线 ${entry.w.primitiveId} 重建返回空`);
-      } else {
-        snapshot.createdWireIds.push(...created);
+      if (rec.succeededSegments < rec.totalSegments) {
+        modifyErrors.push(
+          `导线 ${entry.w.primitiveId} 重建不完整(${rec.succeededSegments}/${rec.totalSegments})`,
+        );
+      }
+      if (rec.createdIds.length > 0) {
+        snapshot.createdWireIds.push(...rec.createdIds);
+      }
+      if (rec.succeededSegments > 0) {
         movedWires++;
       }
     });
@@ -857,19 +1093,26 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       const afterFp = computeNetlistFingerprint(afterNl);
       netlistDiff = diffNetlistFingerprints(beforeFingerprint, afterFp);
       if (!netlistDiff.equivalent) {
+        let rollbackReport: TidyRollbackReport | undefined;
         if (autoRollback) {
-          await restoreCanvasSnapshot(bridge, snapshot);
+          rollbackReport = await restoreCanvasSnapshot(bridge, snapshot);
         }
+        const fullyRolledBack = autoRollback && Boolean(rollbackReport?.fully_restored);
+        const partialRollback = autoRollback && !fullyRolledBack;
         return {
           ok: false,
-          rolled_back: autoRollback,
+          rolled_back: fullyRolledBack,
+          ...(partialRollback ? { partial_rollback: true } : {}),
+          ...(rollbackReport ? { rollback_report: rollbackReport } : {}),
           page: pageData.pageName,
           planned_moves: plannedMoves,
           netlist_diff: netlistDiff,
           modify_errors: modifyErrors,
-          error: autoRollback
-            ? '网表不变量门禁触发：检测到整修后电气连接发生变化，已自动回滚全部坐标以保护电路拓扑！'
-            : '网表不变量门禁触发：检测到整修后电气连接发生变化（未启用自动回滚）。',
+          error: !autoRollback
+            ? '网表不变量门禁触发：检测到整修后电气连接发生变化（未启用自动回滚）。'
+            : fullyRolledBack
+              ? '网表不变量门禁触发：检测到整修后电气连接发生变化，已自动回滚全部坐标以保护电路拓扑！'
+              : `网表不变量门禁触发：检测到整修后电气连接发生变化，且自动回滚未能完整恢复（失败项: ${rollbackReport?.failures.slice(0, 3).join('；') || '未知'}），请立即检查画布后再操作！`,
         };
       }
     }
@@ -1052,14 +1295,26 @@ export async function tidySchematic(bridge: EdaBridge, input: TidySchematicInput
       notes,
     };
   } catch (err) {
+    let rollbackReport: TidyRollbackReport | undefined;
     if (autoRollback) {
-      await restoreCanvasSnapshot(bridge, snapshot);
+      rollbackReport = await restoreCanvasSnapshot(bridge, snapshot);
     }
+    const fullyRolledBack = autoRollback && Boolean(rollbackReport?.fully_restored);
+    const partialRollback = autoRollback && !fullyRolledBack;
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const rollbackSuffix = !autoRollback
+      ? ''
+      : fullyRolledBack
+        ? '（已自动回滚）'
+        : `（部分回滚失败，画布可能残留半成品，请检查 rollback_report：${rollbackReport?.failures.slice(0, 3).join('；') || '未知'}）`;
     return {
       ok: false,
-      rolled_back: autoRollback,
+      rolled_back: fullyRolledBack,
+      ...(partialRollback ? { partial_rollback: true } : {}),
+      ...(rollbackReport ? { rollback_report: rollbackReport } : {}),
       page: pageData.pageName,
-      error: `版面整修执行异常${autoRollback ? '（已自动回滚）' : ''}: ${err instanceof Error ? err.message : String(err)}`,
+      ...(modifyErrors.length > 0 ? { modify_errors: modifyErrors } : {}),
+      error: `版面整修执行异常${rollbackSuffix}: ${errMsg}`,
     };
   }
 }

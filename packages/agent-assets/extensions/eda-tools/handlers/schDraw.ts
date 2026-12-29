@@ -34,6 +34,37 @@ export const edaSchPlaceParams = Type.Object({
       { description: "可选（sandbox/commit 专用）：手工指定某条局部线的折点路径以取代自动 A* 绕线" },
     ),
   ),
+  flag_overrides: Type.Optional(
+    Type.Array(
+      Type.Object({
+        net: Type.String({ description: "要微调的电源/地网络名（如 'VCC_3V3_S3'、'GND'）" }),
+        pin: Type.Optional(Type.String({ description: "目标引脚，如 'U8.7'（覆盖该引脚的自动旗标）" })),
+        pins: Type.Optional(Type.Array(Type.String(), { description: "多引脚共享电源/地干线列表" })),
+        at: Type.Optional(Type.String({ description: "可选坐标锚点 'x,y'（默认 stub=0）" })),
+        type: Type.Optional(
+          Type.Union([
+            Type.Literal("VCC"),
+            Type.Literal("GND"),
+            Type.Literal("AGND"),
+            Type.Literal("PGND"),
+            Type.Literal("NET"),
+          ]),
+        ),
+        orientation: Type.Optional(
+          Type.Union([
+            Type.Literal("up"),
+            Type.Literal("down"),
+            Type.Literal("left"),
+            Type.Literal("right"),
+          ], { description: "强制旗标朝向（电源优先 up、地优先 down）" }),
+        ),
+        stub: Type.Optional(Type.Number({ description: "水平/引出段长度（10 mil 单位），如 160、240" })),
+        bend_y: Type.Optional(Type.Number({ description: "垂直拐弯高度（正向上/负向下），如 120、-60" })),
+        rotation: Type.Optional(Type.Number({ description: "可选角度 0/90/180/270" })),
+      }),
+      { description: "可选（sandbox/commit 专用）：直接在沙盒内微调指定电源/地旗标的朝向、stub、bend_y 或坐标锚点，免退回实盘盲调" },
+    ),
+  ),
   force: Type.Optional(Type.Boolean({ description: "可选（commit 专用）：默认 false，仅确认豁免非致命告警时传 true" })),
   block_title: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块简洁中文标题，落盘时自动绘于蓝色虚线框左上角，如 '电源输入与滤波'、'时基产生'、'复位与校时按键消抖'" })),
   block_description: Type.Optional(Type.String({ description: "推荐（commit/sandbox 专用）：本功能块一行简明中文功能说明，落盘时自动绘于标题下方，如 'Type-C 5V 输入 | TVS 保护 | 磁珠滤波 | CC1/CC2 独立 5.1k 下拉'" })),
@@ -68,6 +99,12 @@ export const edaSchPlaceParams = Type.Object({
         lcsc: Type.Optional(Type.String({ description: "立创 C 编号（推荐），如 C47773、C1525" })),
         eda_device_uuid: Type.Optional(Type.String({ description: "立创 EDA 器件 UUID（无 lcsc 时兜底）" })),
         library_uuid: Type.Optional(Type.String({ description: "可选库 UUID，默认立创系统库" })),
+        short_flag: Type.Optional(
+          Type.Boolean({
+            description:
+              "设为 true 时放置嘉立创原生零 BOM 短接标志（◇，2 脚对称，像 0Ω 电阻一样按坐标/朝向摆放在两条需要别名的电源/地网络之间，零 GLOBALNETSHORTED 警告）",
+          }),
+        ),
         x: Type.Optional(Type.Number({ description: "绝对 X 坐标（10 mil 单位；使用 align 或 preview_only 时可省略）" })),
         y: Type.Optional(Type.Number({ description: "绝对 Y 坐标（10 mil 单位；使用 align 或 preview_only 时可省略）" })),
         align: Type.Optional(PinAlignSchema),
@@ -285,7 +322,7 @@ export const edaSchConnectParams = Type.Object({
         on_wire: Type.Optional(
           Type.String({
             description:
-              "可选已有导线 primitiveId：在该导线最长段中点直接挂电源/地符号（默认 stub=0，可配 orientation）",
+              "可选已有导线 primitiveId：自动 10 格对齐导线最长段中点挂电源/地符号（竖直导线上挂朝上/朝下旗标时会自动侧向 L 拐弯引出，防止导线穿过电源横杠）",
           }),
         ),
         net: Type.String({ description: "电源或地网络名，如 'GND'、'VCC_5V'、'VDD_3V3'" }),

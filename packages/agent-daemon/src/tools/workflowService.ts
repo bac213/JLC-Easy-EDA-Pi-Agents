@@ -587,6 +587,16 @@ function evaluateLivePartsEvidence(params: {
     const rawLcsc = typeof comp.lcsc === 'string' ? comp.lcsc.trim() : '';
     const isIc = /^(U|IC)\d*/i.test(ref);
 
+    // Native EasyEDA Pro schematic Short-Circuit Flag (`◇`, zero-BOM net-tie symbol): no LCSC/footprint required.
+    if (
+      comp.short_flag === true ||
+      rawLcsc.toUpperCase() === 'SHORT_FLAG' ||
+      (comp.eda_device_uuid ?? '').trim().toUpperCase() === 'SHORT_CIRCUIT_FLAG'
+    ) {
+      verifiedLcscIds.add(`short_flag:${ref}`);
+      continue;
+    }
+
     if (comp.library_status === 'needs_build') {
       missing.push(`custom_library_not_built:${ref}`);
       continue;
@@ -2681,4 +2691,338 @@ export async function readModuleArtifactSummary(
       error: `circuit.yaml 解析异常: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+export interface ModuleBlueprintSyncPatch {
+  ports_rename?: Record<string, string>;
+  ports_upsert?: Array<{ name: string; dir?: 'in' | 'out' | 'inout' | 'power'; spec?: string }>;
+  ports_delete?: string[];
+  nets_rename?: Record<string, string>;
+  nets_upsert?: Record<string, string[]>;
+  nets_delete?: string[];
+  add_plan_changes?: string[];
+  component_notes?: Record<string, string>;
+}
+
+/**
+ * Compare BOM-identity fields of `oldDoc.components` vs `newDoc.components` to enforce
+ * the S4 audit redline ("SCH 审计严禁增删 BOM、换料或篡改器件 value/pkg/lcsc/dnp").
+ * Non-BOM documentation fields (`note`, `pins`, `datasheet_refs`) are intentionally allowed.
+ */
+export function diffAuditBomInvariance(oldDoc: CircuitYaml, newDoc: CircuitYaml): string[] {
+  const diffs: string[] = [];
+  const normStr = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  const toMap = (doc: CircuitYaml) => {
+    const map = new Map<string, CircuitYaml['components'][number]>();
+    for (const c of doc.components ?? []) {
+      map.set(c.ref.trim().toUpperCase(), c);
+    }
+    return map;
+  };
+  const oldMap = toMap(oldDoc);
+  const newMap = toMap(newDoc);
+
+  for (const [refKey, oldC] of oldMap.entries()) {
+    const newC = newMap.get(refKey);
+    if (!newC) {
+      diffs.push(`删除了 BOM 器件 ${oldC.ref}`);
+      continue;
+    }
+    const checks: Array<[string, string | boolean, string | boolean]> = [
+      ['part', normStr(oldC.part), normStr(newC.part)],
+      ['value', normStr(oldC.value), normStr(newC.value)],
+      ['lcsc', normStr(oldC.lcsc).toUpperCase(), normStr(newC.lcsc).toUpperCase()],
+      ['eda_device_uuid', normStr(oldC.eda_device_uuid), normStr(newC.eda_device_uuid)],
+      ['library_uuid', normStr(oldC.library_uuid), normStr(newC.library_uuid)],
+      ['pkg', normStr(oldC.pkg), normStr(newC.pkg)],
+      ['dnp', Boolean(oldC.dnp), Boolean(newC.dnp)],
+      ['short_flag', Boolean(oldC.short_flag), Boolean(newC.short_flag)],
+      ['library_status', normStr(oldC.library_status), normStr(newC.library_status)],
+    ];
+    for (const [field, before, after] of checks) {
+      if (before !== after) {
+        diffs.push(`${oldC.ref}.${field}: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+      }
+    }
+  }
+  for (const [refKey, newC] of newMap.entries()) {
+    if (!oldMap.has(refKey)) {
+      diffs.push(`新增了 BOM 器件 ${newC.ref}`);
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Safely synchronize an existing module's `.eda-agent/modules/<task_id>/circuit.yaml`
+ * without altering plan task status.
+ * - Supports either a full `circuit_yaml` string OR a structured incremental `patch`
+ *   (ideal for large multi-hundred-line SoC blueprints like RK3399 T7).
+ * - For `role === 'audit'`, enforces strict server-side BOM invariance: adding/removing components
+ *   or changing `part`/`value`/`lcsc`/`eda_device_uuid`/`library_uuid`/`pkg`/`dnp`/`short_flag`/`library_status`
+ *   is hard-rejected while `ports`, `nets`, `plan_changes`, and documentation notes sync cleanly.
+ */
+export async function syncModuleBlueprint(
+  projectDir: string,
+  input: {
+    task_id: string;
+    role: AgentRole | 'general';
+    circuit_yaml?: string;
+    patch?: ModuleBlueprintSyncPatch;
+    summary?: string;
+  },
+): Promise<{
+  ok: boolean;
+  task_id: string;
+  circuit_yaml_path?: string;
+  bom_verified_unchanged?: boolean;
+  bom_diff?: string[];
+  validation_errors?: string[];
+  warnings?: string[];
+  changes?: {
+    ports_before: number;
+    ports_after: number;
+    nets_before: number;
+    nets_after: number;
+    plan_changes_added: number;
+  };
+  stats?: CircuitValidationReport['stats'];
+  note?: string;
+  error?: string;
+}> {
+  const safeId = sanitizeTaskId(input.task_id ?? '');
+  if (!safeId) {
+    return { ok: false, task_id: String(input.task_id ?? ''), error: '缺少合法的 task_id' };
+  }
+
+  const modDir = path.join(projectDir, '.eda-agent', 'modules', safeId);
+  const circuitPath = path.join(modDir, 'circuit.yaml');
+  const existingText = await readTextIfExists(circuitPath);
+  if (!existingText.trim()) {
+    return {
+      ok: false,
+      task_id: safeId,
+      error: `未找到模块蓝图文件 .eda-agent/modules/${safeId}/circuit.yaml（本工具仅用于同步已有模块蓝图）`,
+    };
+  }
+
+  let oldDoc: CircuitYaml;
+  try {
+    oldDoc = parseCircuitYaml(existingText);
+  } catch (err) {
+    return {
+      ok: false,
+      task_id: safeId,
+      error: `现有 circuit.yaml 解析失败: ${formatYamlValidationError(err)}`,
+    };
+  }
+
+  const hasFullYaml = typeof input.circuit_yaml === 'string' && input.circuit_yaml.trim().length > 0;
+  const hasPatch = Boolean(input.patch && typeof input.patch === 'object');
+  if (!hasFullYaml && !hasPatch) {
+    return {
+      ok: false,
+      task_id: safeId,
+      error: '必须提供 circuit_yaml（完整文本）或 patch（结构化增量补丁）之一',
+    };
+  }
+
+  let candidateDoc: CircuitYaml;
+  if (hasFullYaml) {
+    try {
+      candidateDoc = parseCircuitYaml(input.circuit_yaml!);
+    } catch (err) {
+      return {
+        ok: false,
+        task_id: safeId,
+        error: `新 circuit_yaml 校验失败: ${formatYamlValidationError(err)}`,
+      };
+    }
+  } else {
+    // Deep clone existing parsed doc and apply structured patch cleanly
+    const draft = structuredClone(oldDoc) as Record<string, unknown>;
+    const p = input.patch!;
+    const ports = Array.isArray(draft.ports)
+      ? (draft.ports as Array<{ name: string; dir: 'in' | 'out' | 'inout' | 'power'; spec?: string }>)
+      : [];
+    const nets =
+      draft.nets && typeof draft.nets === 'object' && !Array.isArray(draft.nets)
+        ? ({ ...(draft.nets as Record<string, string[]>) })
+        : {};
+    const planChanges = Array.isArray(draft.plan_changes)
+      ? [...(draft.plan_changes as string[])]
+      : [];
+
+    // 1. Rename ports (and automatically rename matching net key if nets_rename did not override it)
+    const explicitNetRenames = new Set(Object.keys(p.nets_rename ?? {}));
+    if (p.ports_rename && typeof p.ports_rename === 'object') {
+      for (const [rawFrom, rawTo] of Object.entries(p.ports_rename)) {
+        const from = rawFrom.trim();
+        const to = String(rawTo ?? '').trim();
+        if (!from || !to || from === to) continue;
+        const alreadyTo = ports.some((pt) => pt.name === to);
+        for (let i = ports.length - 1; i >= 0; i--) {
+          if (ports[i].name === from) {
+            if (alreadyTo) ports.splice(i, 1);
+            else ports[i] = { ...ports[i], name: to };
+          }
+        }
+        if (!explicitNetRenames.has(from) && Object.prototype.hasOwnProperty.call(nets, from)) {
+          const prevPins = nets[from] ?? [];
+          delete nets[from];
+          if (Object.prototype.hasOwnProperty.call(nets, to)) {
+            nets[to] = Array.from(new Set([...(nets[to] ?? []), ...prevPins]));
+          } else {
+            nets[to] = prevPins;
+          }
+        }
+      }
+    }
+
+    // 2. Delete ports
+    if (Array.isArray(p.ports_delete) && p.ports_delete.length > 0) {
+      const delSet = new Set(p.ports_delete.map((s) => String(s ?? '').trim()).filter(Boolean));
+      for (let i = ports.length - 1; i >= 0; i--) {
+        if (delSet.has(ports[i].name)) ports.splice(i, 1);
+      }
+    }
+
+    // 3. Upsert ports (update spec/dir or append new port)
+    if (Array.isArray(p.ports_upsert)) {
+      for (const item of p.ports_upsert) {
+        const name = String(item?.name ?? '').trim();
+        if (!name) continue;
+        const idx = ports.findIndex((pt) => pt.name === name);
+        if (idx >= 0) {
+          ports[idx] = {
+            ...ports[idx],
+            ...(item.dir ? { dir: item.dir } : {}),
+            ...(item.spec !== undefined ? { spec: item.spec } : {}),
+          };
+        } else {
+          ports.push({
+            name,
+            dir: item.dir ?? 'inout',
+            ...(item.spec !== undefined ? { spec: item.spec } : {}),
+          });
+        }
+      }
+    }
+
+    // 4. Rename nets
+    if (p.nets_rename && typeof p.nets_rename === 'object') {
+      for (const [rawFrom, rawTo] of Object.entries(p.nets_rename)) {
+        const from = rawFrom.trim();
+        const to = String(rawTo ?? '').trim();
+        if (!from || !to || from === to) continue;
+        if (Object.prototype.hasOwnProperty.call(nets, from)) {
+          const prevPins = nets[from] ?? [];
+          delete nets[from];
+          nets[to] = Object.prototype.hasOwnProperty.call(nets, to)
+            ? Array.from(new Set([...(nets[to] ?? []), ...prevPins]))
+            : prevPins;
+        }
+      }
+    }
+
+    // 5. Delete nets
+    if (Array.isArray(p.nets_delete)) {
+      for (const rawName of p.nets_delete) {
+        const name = String(rawName ?? '').trim();
+        if (name) delete nets[name];
+      }
+    }
+
+    // 6. Upsert nets
+    if (p.nets_upsert && typeof p.nets_upsert === 'object') {
+      for (const [rawName, rawPins] of Object.entries(p.nets_upsert)) {
+        const name = rawName.trim();
+        if (!name || !Array.isArray(rawPins)) continue;
+        nets[name] = rawPins.map((s) => String(s ?? '').trim()).filter(Boolean);
+      }
+    }
+
+    // 7. Append plan_changes notes
+    if (Array.isArray(p.add_plan_changes)) {
+      for (const note of p.add_plan_changes) {
+        const s = String(note ?? '').trim();
+        if (s && !planChanges.includes(s)) planChanges.push(s);
+      }
+    }
+
+    // 8. Non-BOM component documentation notes only
+    if (p.component_notes && typeof p.component_notes === 'object' && Array.isArray(draft.components)) {
+      const comps = draft.components as Array<Record<string, unknown>>;
+      for (const [rawRef, rawNote] of Object.entries(p.component_notes)) {
+        const targetRef = rawRef.trim().toUpperCase();
+        const hit = comps.find((c) => String(c.ref ?? '').trim().toUpperCase() === targetRef);
+        if (hit) {
+          hit.note = String(rawNote ?? '').trim();
+        }
+      }
+    }
+
+    draft.ports = ports;
+    draft.nets = nets;
+    draft.plan_changes = planChanges;
+
+    try {
+      candidateDoc = parseCircuitYaml(stringifyCircuitYaml(draft as CircuitYaml));
+    } catch (err) {
+      return {
+        ok: false,
+        task_id: safeId,
+        error: `应用补丁后 circuit.yaml Schema 校验失败: ${formatYamlValidationError(err)}`,
+      };
+    }
+  }
+
+  // Server-side BOM invariance guard for `audit` role (cannot be bypassed!)
+  const bomDiff = diffAuditBomInvariance(oldDoc, candidateDoc);
+  if (input.role === 'audit' && bomDiff.length > 0) {
+    return {
+      ok: false,
+      task_id: safeId,
+      bom_verified_unchanged: false,
+      bom_diff: bomDiff,
+      error: `权限限制：审计角色 (audit) 同步 circuit.yaml 严禁增删 BOM 器件或修改 part/value/lcsc/pkg/dnp/UUID（检测到 ${bomDiff.length} 处 BOM 变更：${bomDiff.slice(0, 5).join('；')}）`,
+    };
+  }
+
+  const wsRefs = await collectWorkspaceExistingRefs(projectDir, safeId);
+  const report = validateCircuitDesign(candidateDoc, {
+    existingRefsByOtherModules: wsRefs.ownerByRef,
+    occupiedNumsByPrefix: wsRefs.occupiedNumsByPrefix,
+  });
+  if (report.errors.length > 0) {
+    return {
+      ok: false,
+      task_id: safeId,
+      validation_errors: report.errors,
+      warnings: report.warnings,
+      error: `circuit.yaml 校验未通过（${report.errors.length} 项错误）：${report.errors.slice(0, 3).join('；')}`,
+    };
+  }
+
+  const canonicalYaml = stringifyCircuitYaml(candidateDoc);
+  await fs.writeFile(circuitPath, canonicalYaml, 'utf8');
+
+  const oldPlanChangesCount = Array.isArray(oldDoc.plan_changes) ? oldDoc.plan_changes.length : 0;
+  const newPlanChangesCount = Array.isArray(candidateDoc.plan_changes) ? candidateDoc.plan_changes.length : 0;
+  return {
+    ok: true,
+    task_id: safeId,
+    circuit_yaml_path: circuitPath.replace(/\\/g, '/'),
+    bom_verified_unchanged: bomDiff.length === 0,
+    ...(report.warnings.length > 0 ? { warnings: report.warnings } : {}),
+    changes: {
+      ports_before: oldDoc.ports.length,
+      ports_after: candidateDoc.ports.length,
+      nets_before: Object.keys(oldDoc.nets ?? {}).length,
+      nets_after: Object.keys(candidateDoc.nets ?? {}).length,
+      plan_changes_added: Math.max(0, newPlanChangesCount - oldPlanChangesCount),
+    },
+    stats: report.stats,
+    note: `已同步更新 .eda-agent/modules/${safeId}/circuit.yaml（BOM 器件保持 100% 不变，任务状态不变${input.summary?.trim() ? `；摘要：${input.summary.trim()}` : ''}），现在可重跑 eda_sch_audit(compare_blueprints=true) 完成蓝图闭环核验。`,
+  };
 }

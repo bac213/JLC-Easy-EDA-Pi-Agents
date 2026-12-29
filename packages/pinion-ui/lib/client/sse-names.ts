@@ -30,6 +30,8 @@ export const PI_SSE_EVENT_TYPES = [
   "summarization_retry_attempt_start",
   "summarization_retry_finished",
   "extension_ui_request",
+  "extension_ui_resolved",
+  "extension_ui_afk",
   "extension_error",
   "client_exit",
   "message",

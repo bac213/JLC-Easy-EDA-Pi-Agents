@@ -11,6 +11,97 @@ import {
   raceWithAbort,
 } from "./runtime";
 
+export const edaSyncModuleBlueprintParams = Type.Object({
+  task_id: Type.String({
+    description: "必填：已有模块任务 ID（对应 .eda-agent/modules/<task_id>/circuit.yaml），如 'T7-soc-rk3399'",
+  }),
+  patch: Type.Optional(
+    Type.Object(
+      {
+        ports_rename: Type.Optional(
+          Type.Record(Type.String(), Type.String(), {
+            description: "重命名端口（oldName -> newName；若 nets_rename 未覆盖同名网，会自动同步重命名对应 nets 键）",
+          }),
+        ),
+        ports_upsert: Type.Optional(
+          Type.Array(
+            Type.Object({
+              name: Type.String(),
+              dir: Type.Optional(
+                Type.Union([
+                  Type.Literal("in"),
+                  Type.Literal("out"),
+                  Type.Literal("inout"),
+                  Type.Literal("power"),
+                ]),
+              ),
+              spec: Type.Optional(Type.String()),
+            }),
+            { description: "更新已有端口的 dir/spec，或追加新端口" },
+          ),
+        ),
+        ports_delete: Type.Optional(
+          Type.Array(Type.String(), { description: "删除已改为 NC 或不再存在的端口名列表" }),
+        ),
+        nets_rename: Type.Optional(
+          Type.Record(Type.String(), Type.String(), { description: "重命名 nets 键（oldNet -> newNet）" }),
+        ),
+        nets_upsert: Type.Optional(
+          Type.Record(Type.String(), Type.Array(Type.String()), {
+            description: "更新或新增 nets 条目（netName -> ['U1.AB12', ...]）",
+          }),
+        ),
+        nets_delete: Type.Optional(
+          Type.Array(Type.String(), { description: "删除已改 NC 或作废的 nets 键列表" }),
+        ),
+        add_plan_changes: Type.Optional(
+          Type.Array(Type.String(), { description: "向 plan_changes 追加审计修正/文档对齐备注" }),
+        ),
+        component_notes: Type.Optional(
+          Type.Record(Type.String(), Type.String(), {
+            description: "仅更新器件的非 BOM 注释字段 note（ref -> note，绝不触碰 BOM 字段）",
+          }),
+        ),
+      },
+      {
+        description:
+          "推荐用于大型模块（如 RK3399 SoC）：结构化增量补丁，精准同步 ports / nets / plan_changes / component_notes 而无需重吐整份几百行 YAML",
+      },
+    ),
+  ),
+  circuit_yaml: Type.Optional(
+    Type.String({
+      description:
+        "可选：完整替换后的 CircuitYamlSchema YAML 1.2 文本（与 patch 二选一；audit 角色下服务端强制校验 BOM 器件 100% 不变，禁止增删件或改 part/value/lcsc/pkg/dnp/UUID）",
+    }),
+  ),
+  summary: Type.Optional(
+    Type.String({ description: "简明同步说明（如 '同步 T7 改名/电源归属/NC 归一化'）" }),
+  ),
+});
+
+export async function executeEdaSyncModuleBlueprint(
+  rt: EdaToolRuntime,
+  params: Static<typeof edaSyncModuleBlueprintParams>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  const result = (await rt.postJson(
+    "/api/workflow/module/sync-blueprint",
+    {
+      cwd: ctx.cwd,
+      task_id: params.task_id,
+      role: rt.env.agentRole,
+      ...(params.patch !== undefined ? { patch: params.patch } : {}),
+      ...(params.circuit_yaml !== undefined ? { circuit_yaml: params.circuit_yaml } : {}),
+      ...(params.summary !== undefined ? { summary: params.summary } : {}),
+    },
+    25000,
+    signal,
+  )) as { ok?: boolean };
+  return asTextResult(result, result?.ok === false);
+}
+
 export const updatePlanParams = Type.Object({
   plan_yaml: Type.String({
     description: "符合 PlanYamlSchema 的完整 YAML 1.2 文本（含 project / version / tasks）",
@@ -567,8 +658,13 @@ export const askUserParams = Type.Object({
         question: Type.String({ description: "具体问题描述" }),
         options: Type.Array(Type.String(), {
           minItems: 1,
-          description: "该问题的候选方案列表（系统会自动提供自定义输入与最终补充说明，无需手写“其他”）",
+          description: "该问题的候选方案列表（建议把最推荐的方案放在首项或标注“(推荐)”，系统会自动提供自定义输入与最终补充说明，无需手写“其他”）",
         }),
+        recommended: Type.Optional(
+          Type.Union([Type.String(), Type.Array(Type.String())], {
+            description: "可选：明确指定推荐选项的完整文本（单选填字符串，多选可填字符串数组）；挂机模式下超时将自动采纳推荐项",
+          }),
+        ),
         multi_select: Type.Optional(
           Type.Boolean({ description: "是否允许多选，默认 false（单选）" }),
         ),
@@ -586,6 +682,11 @@ export const askUserParams = Type.Object({
     Type.Array(Type.String(), {
       minItems: 1,
       description: "单题兼容字段：未传 questions 时，配合 title 提供候选方案列表",
+    }),
+  ),
+  recommended: Type.Optional(
+    Type.Union([Type.String(), Type.Array(Type.String())], {
+      description: "单题兼容字段：可选，明确指定推荐选项文本（挂机模式超时将自动采纳）",
     }),
   ),
   multi_select: Type.Optional(
@@ -616,6 +717,7 @@ export async function executeAskUser(
     id: string;
     question: string;
     options: string[];
+    recommended?: string | string[];
     multi_select: boolean;
     allow_custom: boolean;
   };
@@ -625,15 +727,29 @@ export async function executeAskUser(
     return filtered.length > 0 ? filtered : rawOpts.map((o) => o.trim()).filter(Boolean);
   };
 
+  const cleanRecommended = (raw: string | string[] | undefined): string | string[] | undefined => {
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      return s || undefined;
+    }
+    if (Array.isArray(raw)) {
+      const list = raw.map((x) => String(x).trim()).filter(Boolean);
+      return list.length > 0 ? list : undefined;
+    }
+    return undefined;
+  };
+
   const questions: NormalizedQuestion[] = [];
   if (Array.isArray(params.questions) && params.questions.length > 0) {
     params.questions.forEach((q, idx) => {
       const opts = cleanOptions(q.options ?? []);
       if (!q.question?.trim() || opts.length === 0) return;
+      const rec = cleanRecommended(q.recommended);
       questions.push({
         id: q.id?.trim() || `q${idx + 1}`,
         question: q.question.trim(),
         options: opts,
+        ...(rec !== undefined ? { recommended: rec } : {}),
         multi_select: Boolean(q.multi_select),
         allow_custom: q.allow_custom !== false,
       });
@@ -641,10 +757,12 @@ export async function executeAskUser(
   } else if (Array.isArray(params.options) && params.options.length > 0) {
     const opts = cleanOptions(params.options);
     if (opts.length > 0) {
+      const rec = cleanRecommended(params.recommended);
       questions.push({
         id: "q1",
         question: params.title?.trim() || "请确认以下方案",
         options: opts,
+        ...(rec !== undefined ? { recommended: rec } : {}),
         multi_select: Boolean(params.multi_select),
         allow_custom: params.allow_custom !== false,
       });

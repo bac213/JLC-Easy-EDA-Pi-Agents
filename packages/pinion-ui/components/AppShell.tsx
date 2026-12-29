@@ -10,6 +10,7 @@ import {
   GitBranch,
   Menu,
   PanelLeft,
+  Timer,
   TriangleAlert,
   Volume2,
   VolumeX,
@@ -30,6 +31,7 @@ import {
 } from "@/lib/control/types";
 import { MOBILE_QUERY, nextRightPanel, nextSidebarUser, type RightPanelKind } from "@/lib/layout";
 import { playAckChime, writeAttentionPrefs } from "@/lib/attention";
+import { useAskUserAfkSettings } from "@/hooks/useAskUserAfk";
 import { useAttention, useAttentionPrefs } from "@/hooks/useAttention";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useProjects } from "@/hooks/useProjects";
@@ -238,6 +240,7 @@ function AppShellContent() {
   }, [loadProcesses, anyActiveProcess]);
 
   const attentionPrefs = useAttentionPrefs();
+  const afkSettings = useAskUserAfkSettings();
   const openSession = useCallback(
     (id: string) => {
       pendingSessionRef.current = null;
@@ -546,6 +549,20 @@ function AppShellContent() {
             </span>
           )}
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            {afkSettings.enabled && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsSection("general");
+                  setSettingsOpen(true);
+                }}
+                title={t("afk.pillTitle", { sec: afkSettings.timeoutSec })}
+                className="btn-press hidden shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/12 px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums text-accent transition hover:border-accent/70 hover:bg-accent/20 sm:flex"
+              >
+                <Timer size={11.5} />
+                <span>{t("afk.pillActive", { sec: afkSettings.timeoutSec })}</span>
+              </button>
+            )}
             {alerts.length > 0 && (
               <button
                 type="button"

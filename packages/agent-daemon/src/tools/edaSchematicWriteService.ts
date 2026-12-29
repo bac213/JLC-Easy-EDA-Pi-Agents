@@ -11,10 +11,15 @@ export {
 } from './sch-write/blueprintCache.js';
 export {
   analyzeHorizontalPinCrowding,
+  buildShortFlagResolvedDevice,
   collectPageGeometryContext,
   computeSuggestedPreviewStart,
   extractRawWireSegments,
+  isShortFlagSpec,
   resolvePassiveDisplayName,
+  SHORT_CIRCUIT_FLAG_GEOMETRY,
+  SHORT_CIRCUIT_FLAG_LCSC,
+  SHORT_CIRCUIT_FLAG_UUID,
   type HorizontalPinCrowdingInfo,
   type PinAlignSpec,
   type PinLocation,

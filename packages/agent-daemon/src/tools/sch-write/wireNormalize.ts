@@ -1437,5 +1437,12 @@ export async function readPhysicalPinGroups(bridge: EdaBridge, target: string, r
   }
   const active = await bridge.callEda('dmt_Schematic.getCurrentSchematicPageInfo', [], 5000) as { uuid?: string };
   if (active?.uuid !== page.pageUuid) throw Error('回读期间图页发生切换，需重新验收。');
-  return { name: page.pageName, uuid: page.pageUuid, refs: logicalRefs, groups };
+  const shortFlags = comps.filter((c) => str(c.componentType).toLowerCase() === 'short_symbol');
+  return {
+    name: page.pageName,
+    uuid: page.pageUuid,
+    refs: logicalRefs,
+    groups,
+    ...(shortFlags.length > 0 ? { short_flags_count: shortFlags.length } : {}),
+  };
 }

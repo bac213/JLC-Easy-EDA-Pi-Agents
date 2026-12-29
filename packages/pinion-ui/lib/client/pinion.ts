@@ -14,6 +14,7 @@ import type { AgentReport, Approval, Choice, PlacementEdit, Session as PcbSessio
 import type { PcbCopperPreview } from "@/lib/eda/pcb-workbench";
 import { request, requestRaw, type ApiResult, type HttpClientOptions } from "./http";
 import { subscribeSession } from "./stream";
+import type { AskUserAfkSettings } from "@/lib/ask-user-afk";
 import { rawFileUrl, type BrowseEntry, type FilePreviewData } from "@/lib/file-browser";
 import type { GitStatusSnapshot } from "@/lib/git-status";
 import type {
@@ -141,6 +142,15 @@ export class PinionClient {
         { cache: "no-store" },
       );
     },
+
+    getAfk: (): Promise<AskUserAfkSettings> =>
+      this.call<AskUserAfkSettings>("/api/settings/afk"),
+
+    setAfk: (patch: Partial<AskUserAfkSettings>): Promise<AskUserAfkSettings> =>
+      this.call<AskUserAfkSettings>("/api/settings/afk", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      }),
   };
 
   sessions = {
@@ -264,6 +274,12 @@ export class PinionClient {
     answerDialog: async (id: string, body: DialogAnswer): Promise<void> => {
       await this.post(`/api/sessions/${enc(id)}/extension-ui`, body);
     },
+
+    pauseDialogAfk: (id: string, dialogId: string): Promise<{ paused: boolean }> =>
+      this.call<{ paused: boolean }>(`/api/sessions/${enc(id)}/extension-ui`, {
+        method: "POST",
+        body: JSON.stringify({ id: dialogId, action: "pause_afk" }),
+      }),
 
     getTree: (id: string): Promise<{ tree: unknown }> =>
       this.call<{ tree: unknown }>(`/api/sessions/${enc(id)}/tree`),

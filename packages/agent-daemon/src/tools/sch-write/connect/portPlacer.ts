@@ -31,7 +31,7 @@ import {
 import { createPortAt, createWireSeg } from './primitives.js';
 import { localGroups, resolveAlignedPortRotation, trySharedBus } from './sharedBus.js';
 
-const STRAIGHT_PORT_STUB_CANDIDATES = [30, 20, 10, 40, 50, 60, 80, 90, 100, 110, 120, 140, 160, 180, 200];
+const STRAIGHT_PORT_STUB_CANDIDATES = [30, 20, 10, 40, 50, 60, 70, 80, 90, 100, 110, 120, 140, 160, 180, 200];
 
 // Helper: detect when a pin already has a collinear own-net wire running straight outward along `vec`
 // to an L-corner (e.g. pull-up resistor R306 T-tapping off U301.1's horizontal wire at (840, 380))
@@ -117,12 +117,17 @@ export async function placeSingleSignalPort(
 ): Promise<void> {
   const vec = dirVectorFromRotation(ep.rotation);
   const wireDir = normalizeRotation90(ep.rotation);
+  const metaForPort = ep.hasPinDirection ? ctx.pinByCoordKey.get(`${ep.x},${ep.y}`) : undefined;
+  const reservedRailStub =
+    stubOpt === undefined && alignedStub === undefined && metaForPort
+      ? (ctx.reservedPowerRailCorridorBySide.get(`${metaForPort.primitiveId}:${wireDir}`) ?? 0)
+      : 0;
   const normalStub =
     typeof stubOpt === 'number' && Number.isFinite(stubOpt)
       ? stubOpt <= 0
         ? 0
         : Math.max(5, snapGrid(stubOpt, 5))
-      : 30;
+      : Math.max(30, reservedRailStub);
   const requestedStub = alignedStub !== undefined ? alignedStub : normalStub;
   let stubLen = requestedStub;
   const hasWireDir = ep.hasPinDirection || stubLen > 0;
@@ -159,9 +164,14 @@ export async function placeSingleSignalPort(
     !hasPortCollision(ctx, baseEps, wireDir, reqPx, reqPy, net);
   let foundClear = reqOk;
   if (!foundClear && ep.hasPinDirection) {
-    const candidates = [30, 20, 10, 40, 50, 60, 80, 90, 100, 110, 120, 140, 160, 180, 200].filter(
-      (c) => c !== stubLen && c >= minDist,
-    );
+    const baseCandidates = STRAIGHT_PORT_STUB_CANDIDATES.filter((c) => c !== stubLen && c >= minDist);
+    const candidates =
+      reservedRailStub > 30
+        ? [
+            ...baseCandidates.filter((c) => c >= reservedRailStub).sort((a, b) => a - b),
+            ...baseCandidates.filter((c) => c < reservedRailStub).sort((a, b) => b - a),
+          ]
+        : baseCandidates;
     // Pass 1: zero-crossing straight stubs
     for (const cand of candidates) {
       const cx = roundHalf(ep.x + vec.dx * cand);
@@ -402,14 +412,24 @@ export async function runSignalPortsStage(ctx: ConnectCtx): Promise<void> {
     singlePortsBySide.set(groupKey, arr);
   });
 
-  for (const grp of singlePortsBySide.values()) {
+  for (const [groupKey, grp] of singlePortsBySide.entries()) {
     if (grp.length < 2) continue;
     const vec = dirVectorFromRotation(grp[0].wireDir);
     const maxReq = Math.max(...grp.map((g) => Math.max(g.requestedStub, g.minDist)));
     const minRequired = Math.max(...grp.map((g) => g.minDist));
-    const candidates = Array.from(new Set([maxReq, ...STRAIGHT_PORT_STUB_CANDIDATES])).filter(
+    const hasExplicitStub = grp.some((g) => signalPorts[g.idx]?.stub !== undefined);
+    const reservedStub = !hasExplicitStub ? (ctx.reservedPowerRailCorridorBySide.get(groupKey) ?? 0) : 0;
+    const desiredMin = Math.max(maxReq, reservedStub);
+    const pool = Array.from(new Set([desiredMin, maxReq, ...STRAIGHT_PORT_STUB_CANDIDATES])).filter(
       (c) => c >= minRequired,
     );
+    const candidates =
+      reservedStub > maxReq
+        ? [
+            ...pool.filter((c) => c >= desiredMin).sort((a, b) => a - b),
+            ...pool.filter((c) => c < desiredMin).sort((a, b) => b - a),
+          ]
+        : pool;
     let picked: number | null = null;
     // Pass 1: prefer zero foreign-wire crossings when straight horizontal alignment is available
     for (const cand of candidates) {

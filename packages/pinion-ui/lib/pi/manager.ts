@@ -16,6 +16,13 @@ import { buildRoleSpawnConfig, normalizeAgentRole } from "./roles";
 import { ensurePdfReaderMcpServer } from "./mcp-config";
 import { repairModelsJsonFileSync } from "./modelsConfig";
 import { registerAgentIdentity, revokeAgentIdentity } from "./identityClient";
+import {
+  DEFAULT_ASK_USER_AFK_SETTINGS,
+  buildAutoAnswerPayloadForDialog,
+  sanitizeAskUserAfkSettings,
+  type AskUserAfkSettings,
+} from "../ask-user-afk";
+import { readAskUserAfkSettings } from "../control/afkSettings";
 import type { PiEvent, RpcResponse } from "./types";
 import type { AgentMessage, ProcessLimits, RunningProcessInfo } from "../control/types";
 
@@ -65,6 +72,10 @@ const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
 /** When each pending dialog event was first seen (for "waiting since" UI). */
 const dialogSeenAt = new WeakMap<PiEvent, number>();
+/** Scheduled server-side auto-confirm deadline (ms epoch) when AFK mode is armed. */
+const dialogAutoConfirmAt = new WeakMap<PiEvent, number>();
+/** Pending dialogs explicitly paused/held by a user interaction so AFK won't steal focus. */
+const dialogAfkPaused = new WeakSet<PiEvent>();
 
 /** Human title for a pending dialog: ask_user batch title → dialog title → message. */
 function dialogTitle(ev: PiEvent): string {
@@ -118,6 +129,13 @@ export interface SessionIdentityScope {
   taskId?: string | null;
 }
 
+interface AfkRuntimeState {
+  settings: AskUserAfkSettings;
+  loaded: boolean;
+  loading: Promise<void> | null;
+  enabledAt: number;
+}
+
 declare global {
   var __pinionManaged: Map<string, ManagedEntry> | undefined;
   var __pinionInflight: Map<string, Promise<PiRpcClient>> | undefined;
@@ -126,11 +144,188 @@ declare global {
   var __pinionGlobalDetach: (() => void) | undefined;
   var __pinionGlobalStartedAt: number | undefined;
   var __pinionSweeperStarted: boolean | undefined;
+  var __pinionAfkState: AfkRuntimeState | undefined;
+  var __pinionAfkTimers: Map<string, ReturnType<typeof setTimeout>> | undefined;
 }
 
 function managedMap(): Map<string, ManagedEntry> {
   if (!globalThis.__pinionManaged) globalThis.__pinionManaged = new Map();
   return globalThis.__pinionManaged;
+}
+
+function afkState(): AfkRuntimeState {
+  if (!globalThis.__pinionAfkState) {
+    globalThis.__pinionAfkState = {
+      settings: { ...DEFAULT_ASK_USER_AFK_SETTINGS },
+      loaded: false,
+      loading: null,
+      enabledAt: 0,
+    };
+  }
+  return globalThis.__pinionAfkState;
+}
+
+function afkTimers(): Map<string, ReturnType<typeof setTimeout>> {
+  if (!globalThis.__pinionAfkTimers) globalThis.__pinionAfkTimers = new Map();
+  return globalThis.__pinionAfkTimers;
+}
+
+function afkTimerKey(webId: string, dialogId: string): string {
+  return `${webId}\0${dialogId}`;
+}
+
+function clearDialogAfkTimer(webId: string, dialogId: string, ev?: PiEvent): void {
+  const key = afkTimerKey(webId, dialogId);
+  const timer = afkTimers().get(key);
+  if (timer) {
+    clearTimeout(timer);
+    afkTimers().delete(key);
+  }
+  if (ev) dialogAutoConfirmAt.delete(ev);
+}
+
+function clearAllSessionAfkTimers(webId: string): void {
+  const prefix = `${webId}\0`;
+  for (const [key, timer] of afkTimers()) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer);
+      afkTimers().delete(key);
+    }
+  }
+}
+
+function executeAutoConfirmDialog(webId: string, dialogId: string, expectedEv: PiEvent): void {
+  const entry = managedMap().get(webId);
+  if (!entry?.client?.alive) return;
+  const current = entry.pendingDialogs.get(dialogId);
+  if (current !== expectedEv) return;
+  if (dialogAfkPaused.has(expectedEv)) return;
+  if (!afkState().settings.enabled) return;
+
+  const autoAnswer = buildAutoAnswerPayloadForDialog(expectedEv as never);
+  if (!autoAnswer) return;
+
+  clearDialogAfkTimer(webId, dialogId, expectedEv);
+  entry.pendingDialogs.delete(dialogId);
+
+  try {
+    entry.client.writeRaw({
+      type: "extension_ui_response",
+      id: dialogId,
+      ...(typeof autoAnswer.confirmed === "boolean"
+        ? { confirmed: autoAnswer.confirmed }
+        : { value: autoAnswer.value }),
+    });
+  } catch {
+    return;
+  }
+
+  entry.emitter.emit("sse", {
+    type: "extension_ui_resolved",
+    id: dialogId,
+    auto: true,
+    summary: autoAnswer.summary,
+  } satisfies PiEvent);
+}
+
+function armDialogAfkTimer(webId: string, dialogId: string, ev: PiEvent, broadcastUpdate = false): void {
+  clearDialogAfkTimer(webId, dialogId, ev);
+  const st = afkState();
+  if (!st.settings.enabled || dialogAfkPaused.has(ev)) {
+    if (broadcastUpdate) {
+      managedMap().get(webId)?.emitter.emit("sse", {
+        type: "extension_ui_afk",
+        id: dialogId,
+        autoConfirmAt: null,
+      } satisfies PiEvent);
+    }
+    return;
+  }
+
+  const autoAnswer = buildAutoAnswerPayloadForDialog(ev as never);
+  if (!autoAnswer) return;
+
+  const seenAt = dialogSeenAt.get(ev) ?? Date.now();
+  const baseAt = Math.max(seenAt, st.enabledAt || 0);
+  const deadline = baseAt + st.settings.timeoutSec * 1000;
+  const delayMs = Math.max(50, deadline - Date.now());
+  dialogAutoConfirmAt.set(ev, deadline);
+
+  const timer = setTimeout(() => {
+    afkTimers().delete(afkTimerKey(webId, dialogId));
+    executeAutoConfirmDialog(webId, dialogId, ev);
+  }, delayMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  afkTimers().set(afkTimerKey(webId, dialogId), timer);
+
+  if (broadcastUpdate) {
+    managedMap().get(webId)?.emitter.emit("sse", {
+      type: "extension_ui_afk",
+      id: dialogId,
+      autoConfirmAt: deadline,
+    } satisfies PiEvent);
+  }
+}
+
+function rescheduleAllPendingDialogTimers(): void {
+  for (const entry of managedMap().values()) {
+    for (const [dialogId, ev] of entry.pendingDialogs) {
+      armDialogAfkTimer(entry.webId, dialogId, ev, true);
+    }
+  }
+}
+
+function ensureAfkSettingsLoaded(): void {
+  const st = afkState();
+  if (st.loaded || st.loading) return;
+  st.loading = getDb()
+    .then((db) => {
+      if (st.loaded) return;
+      const persisted = readAskUserAfkSettings(db);
+      st.settings = persisted;
+      st.loaded = true;
+      if (persisted.enabled) {
+        st.enabledAt = Date.now();
+        rescheduleAllPendingDialogTimers();
+      }
+    })
+    .catch(() => {
+      /* DB may be absent in unit-test sandboxes; keep defaults */
+    })
+    .finally(() => {
+      st.loading = null;
+    });
+}
+
+export function getRuntimeAskUserAfkSettings(): AskUserAfkSettings {
+  return { ...afkState().settings };
+}
+
+export function syncAskUserAfkSettings(raw: AskUserAfkSettings): void {
+  const next = sanitizeAskUserAfkSettings(raw);
+  const st = afkState();
+  const prevEnabled = st.settings.enabled;
+  st.settings = next;
+  st.loaded = true;
+  if (!prevEnabled && next.enabled) {
+    st.enabledAt = Date.now();
+  }
+  rescheduleAllPendingDialogTimers();
+}
+
+export function pauseDialogAfk(webId: string, dialogId: string): boolean {
+  if (!webId || !dialogId) return false;
+  const entry = managedMap().get(webId);
+  const ev = entry?.pendingDialogs.get(dialogId);
+  if (!ev) return false;
+  dialogAfkPaused.add(ev);
+  clearDialogAfkTimer(webId, dialogId, ev);
+  entry?.emitter.emit("sse", {
+    type: "extension_ui_afk",
+    id: dialogId,
+    autoConfirmAt: null,
+  } satisfies PiEvent);
+  return true;
 }
 
 function sessionScopeMap(): Map<string, SessionIdentityScope> {
@@ -182,7 +377,19 @@ export function broadcast(webId: string, ev: PiEvent): void {
 
 export function clearPendingDialog(webId: string, dialogId: string): void {
   if (!dialogId) return;
-  managedMap().get(webId)?.pendingDialogs.delete(dialogId);
+  const entry = managedMap().get(webId);
+  const ev = entry?.pendingDialogs.get(dialogId);
+  clearDialogAfkTimer(webId, dialogId, ev);
+  entry?.pendingDialogs.delete(dialogId);
+}
+
+export function notifyDialogResolved(webId: string, dialogId: string): void {
+  if (!webId || !dialogId) return;
+  managedMap().get(webId)?.emitter.emit("sse", {
+    type: "extension_ui_resolved",
+    id: dialogId,
+    auto: false,
+  } satisfies PiEvent);
 }
 
 export function getPendingDialogs(webId: string): PiEvent[] {
@@ -196,9 +403,11 @@ export function getPendingDialogs(webId: string): PiEvent[] {
  * can never deadlock on a pending `ask_user` / `editor` / `select` prompt.
  */
 export function cancelAllPendingDialogs(webId: string): number {
+  clearAllSessionAfkTimers(webId);
   const entry = managedMap().get(webId);
   if (!entry || entry.pendingDialogs.size === 0) return 0;
   const ids = Array.from(entry.pendingDialogs.keys());
+  for (const ev of entry.pendingDialogs.values()) dialogAutoConfirmAt.delete(ev);
   entry.pendingDialogs.clear();
   if (entry.client?.alive) {
     for (const id of ids) {
@@ -240,7 +449,8 @@ export function subscribe(webId: string, listener: (ev: PiEvent) => void): () =>
   if (entry.pendingDialogs.size > 0) {
     for (const dialogEv of entry.pendingDialogs.values()) {
       try {
-        listener(dialogEv);
+        const deadline = dialogAutoConfirmAt.get(dialogEv);
+        listener(deadline != null ? { ...dialogEv, afkDeadline: deadline } : dialogEv);
       } catch {
         /* ignore subscriber error */
       }
@@ -266,6 +476,12 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
           if (!dialogSeenAt.has(ev)) dialogSeenAt.set(ev, Date.now());
           entry.pendingDialogs.set(dialogId, ev);
           entry.busy = true; // Never idle-reap a session waiting for user decision
+          ensureAfkSettingsLoaded();
+          armDialogAfkTimer(webId, dialogId, ev, false);
+          const deadline = dialogAutoConfirmAt.get(ev);
+          if (deadline != null) {
+            ev = { ...ev, afkDeadline: deadline };
+          }
         }
       }
       if (ev.type === "agent_start" && entry.turnStartedAt == null) {
@@ -274,6 +490,7 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
         entry.turnStartedAt = Date.now();
       }
       if (ev.type === "agent_settled") {
+        clearAllSessionAfkTimers(webId);
         entry.pendingDialogs.clear();
         const startedAt = entry.turnStartedAt;
         entry.turnStartedAt = null;
@@ -299,6 +516,7 @@ function attachForwarding(webId: string, client: PiRpcClient): () => void {
     }
   };
   const onExit = (info: unknown) => {
+    clearAllSessionAfkTimers(webId);
     const entry = managedMap().get(webId);
     entry?.pendingDialogs.clear();
     void revokeAgentIdentity({ sessionId: webId });
@@ -536,12 +754,16 @@ export async function listRunningProcesses(): Promise<RunningProcessInfo[]> {
       busy: entry.busy,
       startedAt: entry.startedAt,
       lastActivity: entry.lastActivity,
-      pendingDialogs: Array.from(entry.pendingDialogs.entries()).map(([id, ev]) => ({
-        id,
-        method: typeof ev.method === "string" ? ev.method : "",
-        title: dialogTitle(ev).slice(0, 160),
-        since: dialogSeenAt.get(ev) ?? entry.lastActivity,
-      })),
+      pendingDialogs: Array.from(entry.pendingDialogs.entries()).map(([id, ev]) => {
+        const autoConfirmAt = dialogAutoConfirmAt.get(ev) ?? null;
+        return {
+          id,
+          method: typeof ev.method === "string" ? ev.method : "",
+          title: dialogTitle(ev).slice(0, 160),
+          since: dialogSeenAt.get(ev) ?? entry.lastActivity,
+          ...(autoConfirmAt != null ? { autoConfirmAt } : {}),
+        };
+      }),
     });
   }
 
@@ -601,6 +823,7 @@ export function stopProcess(
   } catch {
     /* noop */
   }
+  clearAllSessionAfkTimers(sessionId);
   entry.client = null;
   entry.busy = false;
   entry.turnStartedAt = null;
@@ -659,6 +882,7 @@ function enforceProcessCap(): void {
 }
 
 function reapEntry(entry: ManagedEntry, reason: "idle" | "cap"): void {
+  clearAllSessionAfkTimers(entry.webId);
   try {
     entry.detach();
   } catch {
@@ -694,6 +918,7 @@ function ensureSweeper(): void {
 
 export function destroyClient(webId: string): void {
   clearSessionIdentityScope(webId);
+  clearAllSessionAfkTimers(webId);
   const entry = managedMap().get(webId);
   if (!entry) return;
   // Keep the SSE emitter alive briefly so the UI can observe client_exit.

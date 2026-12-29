@@ -91,6 +91,12 @@ export interface RuntimeOps {
     body: DialogAnswer,
     ctx?: CallContext,
   ): Promise<{ sent: true }>;
+  pauseDialogAfk(
+    id: string,
+    dialogId: string,
+    ctx?: CallContext,
+  ): Promise<{ paused: boolean }>;
+  syncAfkSettings(settings: { enabled: boolean; timeoutSec: number }): void;
   getTree(id: string, ctx?: CallContext): Promise<{ tree: unknown }>;
 }
 
@@ -736,6 +742,18 @@ export function createRuntimeOps(deps: ControlDeps): RuntimeOps {
       }
       session.writeExtensionUi(payload);
       return { sent: true };
+    },
+
+    async pauseDialogAfk(id, dialogId, ctx = UI_CTX) {
+      guard(ctx, id, "prompt");
+      if (!dialogId) {
+        throw new ControlError("bad_request", "Dialog id is required", { status: 400 });
+      }
+      return { paused: Boolean(host.pauseDialogAfk?.(id, dialogId)) };
+    },
+
+    syncAfkSettings(settings) {
+      host.syncAfkSettings?.(settings);
     },
 
     async getTree(id, ctx = UI_CTX) {

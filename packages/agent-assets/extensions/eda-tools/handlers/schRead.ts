@@ -129,7 +129,34 @@ export const edaSchematicSummaryParams = Type.Object({
   include_wires: Type.Optional(
     Type.Boolean({
       description:
-        "是否同时返回当前页导线的精简清单（primitiveId、net 网络标签、line 坐标数组），便于直接传给 eda_sch_edit(modify/delete) 而无需翻查底层 eda_query，默认 false",
+        "是否同时返回当前页导线的精简清单（primitiveId、net 网络标签、line 坐标数组），便于直接传给 eda_sch_edit(modify/delete)。传 region 或 near_pin 时默认自动为 true；传 filter（如电源网名）时会自动顺着匹配旗标/端口连通追踪无名电源干线",
+    }),
+  ),
+  region: Type.Optional(
+    Type.Object(
+      {
+        minX: Type.Number({ description: "区域左边界 X" }),
+        minY: Type.Number({ description: "区域下边界 Y" }),
+        maxX: Type.Number({ description: "区域右边界 X" }),
+        maxY: Type.Number({ description: "区域上边界 Y" }),
+      },
+      {
+        description:
+          "可选空间过滤矩形区域（自动开启 include_coords 与 include_wires）：仅返回与该矩形相交/落入其中的导线、旗标、端口与器件，适合在大型 SoC 页精准定位某局部导线的 primitiveId（无视 wire.net 为空、零截断）",
+      },
+    ),
+  ),
+  near_pin: Type.Optional(
+    Type.String({
+      description:
+        "可选引脚邻域定位（自动开启 include_coords 与 include_wires）：如 'U1.AC10' 或 'U1.AC10,U1.AC24'，自动解析引脚绝对坐标并以 near_radius 框出局部导线、旗标与端口（支持多子符号大型 IC）",
+    }),
+  ),
+  near_radius: Type.Optional(
+    Type.Number({
+      description: "配合 near_pin 使用的搜索半径（单位 10mil），默认 80，范围 10~500",
+      minimum: 10,
+      maximum: 500,
     }),
   ),
   limit: Type.Optional(
@@ -146,6 +173,7 @@ export async function executeEdaSchematicSummary(
   const reqEpoch = rt.getBaselineEpoch();
   const reqSessionId = rt.resolveLiveSessionId(ctx);
   const bound = rt.resolveBoundPage(params.target_page, false);
+  const hasSpatialFilter = Boolean(params.region || (params.near_pin && params.near_pin.trim()));
   const result = (await rt.postJson(
     "/api/eda/inspect/schematic",
     {
@@ -153,6 +181,9 @@ export async function executeEdaSchematicSummary(
       filter: params.filter,
       include_coords: params.include_coords,
       include_wires: params.include_wires,
+      region: params.region,
+      near_pin: params.near_pin,
+      near_radius: params.near_radius,
       limit: params.limit,
     },
     90000,
@@ -166,8 +197,9 @@ export async function executeEdaSchematicSummary(
     cwd: ctx.cwd,
     sessionId: reqSessionId,
     filter: params.filter,
-    includeCoords: params.include_coords,
-    includeWires: params.include_wires,
+    hasSpatialFilter,
+    includeCoords: params.include_coords || hasSpatialFilter,
+    includeWires: hasSpatialFilter ? params.include_wires !== false : params.include_wires,
     limit: params.limit ?? 120,
   });
   return {

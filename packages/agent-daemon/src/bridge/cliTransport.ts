@@ -46,6 +46,27 @@ const EDA_UNDEFINED_SENTINEL = { __edaUndefined: true } as const;
  * - Interior `undefined` slots are encoded with `{ __edaUndefined: true }` and
  *   restored to real `undefined` inside `CALL_EDA*_WRAPPER_CODE` before `fn.apply`.
  */
+/**
+ * Compute the effective timeout (ms) for a coalesced CLI micro-batch.
+ * - Parallel read-only batches keep the base `maxTimeout`.
+ * - Sequential write batches (`sequential: true`) scale linearly with `batch.length`
+ *   so 10~25 sequential EDA mutations are never torn mid-flight at 15s (capped at 120s).
+ */
+export function computeBatchInvokeTimeoutMs(
+  batchTimeouts: number[],
+  hasWrite: boolean,
+  minBaseMs = 15_000,
+  perWriteItemMs = 4_000,
+  maxWriteCapMs = 120_000,
+): number {
+  const maxTimeout = batchTimeouts.reduce(
+    (acc, t) => Math.max(acc, Number.isFinite(t) ? t : 0),
+    minBaseMs,
+  );
+  if (!hasWrite) return maxTimeout;
+  return Math.min(maxWriteCapMs, Math.max(maxTimeout, batchTimeouts.length * perWriteItemMs));
+}
+
 export function encodeRpcArgs(args: unknown[]): unknown[] {
   let end = args.length;
   while (end > 0 && args[end - 1] === undefined) {
@@ -716,8 +737,11 @@ export class CliMcpTransport {
       return;
     }
 
-    const maxTimeout = batch.reduce((acc, item) => Math.max(acc, item.timeoutMs), 15000);
     const hasWrite = batch.some((item) => WRITE_METHOD_HINT_RE.test(item.methodPath));
+    const effectiveTimeout = computeBatchInvokeTimeoutMs(
+      batch.map((item) => item.timeoutMs),
+      hasWrite,
+    );
     const calls = batch.map((item) => ({
       methodPath: item.methodPath,
       args: encodeRpcArgs(item.args),
@@ -726,7 +750,7 @@ export class CliMcpTransport {
     this.evalScript<Array<{ ok: boolean; value?: unknown; error?: string }>>(
       CALL_EDA_BATCH_WRAPPER_CODE,
       { calls, sequential: hasWrite },
-      maxTimeout,
+      effectiveTimeout,
     ).then(
       (results) => {
         if (!Array.isArray(results) || results.length !== batch.length) {

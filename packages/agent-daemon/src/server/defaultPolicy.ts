@@ -297,6 +297,9 @@ export function createDefaultRoutePolicyResolver(
         if (routePath === '/api/workflow/plan') {
           return { allowedRoles: ['orchestrator', 'general'] };
         }
+        if (routePath === '/api/workflow/module/sync-blueprint') {
+          return { allowedRoles: ['audit', 'orchestrator', 'general'] };
+        }
         if (routePath === '/api/workflow/artifact' || routePath === '/api/workflow/task-status') {
           return { allowedRoles: ['orchestrator', 'selection', 'library', 'script', 'audit', 'general'] };
         }

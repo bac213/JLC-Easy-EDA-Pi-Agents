@@ -316,6 +316,17 @@ export function planOrthogonalSlotsFromDraft(
       hasPowerFlag,
       hasGndFlag,
       maxLabelLen: 0,
+      textExtras: {
+        originX: cx,
+        originY: cy,
+        rotation: rot,
+        mirror: false,
+        textAnchors: geom?.textAnchors,
+        pins: geom?.pins.map((p) => {
+          const wp = transformLocalPoint(p.x, p.y, cx, cy, rot, false);
+          return { x: wp.x, y: wp.y, rotation: normalizeRotation90(p.rotation + rot) };
+        }),
+      },
     });
     // Expand ONLY the specific sides that actually carry NetPorts (zero blind symmetric bloat!)
     const leftPort = getPortCorridor(ref, 'L');
@@ -415,16 +426,50 @@ export function planOrthogonalSlotsFromDraft(
     });
     const satRefs = blkRefs.filter((r) => !multiPinRefs.includes(r));
 
-    const countSidePowerPins = (ancRef: string, side: AttachSide): number => {
+    const analyzeSidePowerCorridor = (
+      ancRef: string,
+      side: AttachSide,
+      portCorr: number,
+    ): {
+      isDenseIcSide: boolean;
+      powerPinCount: number;
+      corridorWidth: number;
+    } => {
       const ancComp = compByRef.get(ancRef);
-      if (!ancComp) return 0;
-      let count = 0;
+      if (!ancComp) return { isDenseIcSide: false, powerPinCount: 0, corridorWidth: 0 };
+      let sidePinCount = 0;
+      let powerPinCount = 0;
+      const pwrCountByNet = new Map<string, number>();
       for (const sp of ancComp.pins) {
-        if (sp.libSide !== side || !sp.netName) continue;
+        if (sp.libSide !== side) continue;
+        sidePinCount++;
+        if (!sp.netName) continue;
         const n = netByName.get(sp.netName);
-        if (n && (n.isPower || n.isGnd || n.isNegRail)) count++;
+        if (n && (n.isPower || n.isGnd || n.isNegRail)) {
+          powerPinCount++;
+          pwrCountByNet.set(n.name, (pwrCountByNet.get(n.name) ?? 0) + 1);
+        }
       }
-      return count;
+      const isDenseIcSide = sidePinCount >= 10 || ancComp.pins.length >= 16;
+      if (!isDenseIcSide) {
+        const legacyPwr = powerPinCount >= 3 ? 95 : powerPinCount >= 2 ? 80 : 0;
+        return { isDenseIcSide: false, powerPinCount, corridorWidth: Math.max(portCorr, legacyPwr) };
+      }
+      let multiPinRailCount = 0;
+      let singlePinPwrCount = 0;
+      for (const cnt of pwrCountByNet.values()) {
+        if (cnt >= 2) multiPinRailCount++;
+        else singlePinPwrCount++;
+      }
+      // Dense multi-pin IC (PMIC/MCU/SoC): reserve full Zone 1 inner corridor for vertical power/GND rails,
+      // outer NetPort column, and single-pin LDO staircase so peripheral components never jam into IC rails!
+      const railCorr = multiPinRailCount > 0 ? Math.min(100, 30 + multiPinRailCount * 20) : 0;
+      const stairCorr =
+        singlePinPwrCount >= 5 ? 120 : singlePinPwrCount >= 3 ? 75 : singlePinPwrCount >= 1 ? 35 : 0;
+      const corridorWidth = snap10(
+        Math.min(250, Math.max(portCorr + railCorr, railCorr + stairCorr, portCorr, 100)),
+      );
+      return { isDenseIcSide: true, powerPinCount, corridorWidth };
     };
 
     // 1. Place block's primary multi-pin anchor(s) around local (0, 0)
@@ -666,7 +711,11 @@ export function planOrthogonalSlotsFromDraft(
         } else if (role === 'downstream_ic' && sc?.category === 'XTAL') {
           const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
           const myHalfW = (myBox0.maxX - myBox0.minX) / 2;
-          targetX = snap10(side === 'L' ? ancPlaced.box.minX - gap - myHalfW : ancPlaced.box.maxX + gap + myHalfW);
+          const xtalCorr = analyzeSidePowerCorridor(ancRef, side, portCorr);
+          const xtalGap = xtalCorr.isDenseIcSide
+            ? Math.max(gap, snap10((xtalCorr.corridorWidth + 80) * scale))
+            : gap;
+          targetX = snap10(side === 'L' ? ancPlaced.box.minX - xtalGap - myHalfW : ancPlaced.box.maxX + xtalGap + myHalfW);
           targetY = snap10((ancPinWorld?.y ?? ancPlaced.y) + Math.round(40 * scale));
         } else {
           const myBox0 = bboxForPlacedSymbol(0, 0, rot, geom);
@@ -720,10 +769,13 @@ export function planOrthogonalSlotsFromDraft(
       const ancGeom = geomByRef?.get(ancRef);
       const dxDir = side === 'L' ? -1 : 1;
       const portCorr = getPortCorridor(ancRef, side);
-      const pwrPinsOnSide = countSidePowerPins(ancRef, side);
-      const pwrCorr = pwrPinsOnSide >= 3 ? 95 : pwrPinsOnSide >= 2 ? 80 : 0;
-      // Tight on clean signal sides (~60), spacious ONLY where real NetPorts or stacked power/GND flags exist!
-      const baseGap = Math.max(snap10(55 * scale), snap10(Math.max(portCorr, pwrCorr) * Math.min(1.12, scale)));
+      const sideCorrInfo = analyzeSidePowerCorridor(ancRef, side, portCorr);
+      // Tight on clean small-IC sides (~60); generous Zone 1 corridor on dense multi-pin IC sides
+      // carrying vertical power/GND trunks + NetPorts + LDO staircase!
+      const baseGap = Math.max(
+        snap10(55 * scale),
+        snap10(sideCorrInfo.corridorWidth * Math.min(1.12, scale)),
+      );
       const colStep = snap10(60 * scale);
       const seriesGap = snap10(40 * scale);
       const sideEdgeX = dxDir < 0 ? ancPlaced.box.minX : ancPlaced.box.maxX;
@@ -877,7 +929,17 @@ export function planOrthogonalSlotsFromDraft(
           const inner = dxDir < 0 ? Math.ceil(env0.maxX) : Math.ceil(-env0.minX);
           firstInnerReach = Math.max(firstInnerReach, inner + 10);
         }
-        const rawStartX = snap10(pinX + dxDir * (baseGap + firstInnerReach + extraStairCol * colStep));
+        const branchPartCount =
+          br.pullups.length + br.pulldowns.length + br.seriesParts.length + br.farLeaves.length;
+        const isMultiPartBranch = branchPartCount >= 2 || br.farLeaves.length > 0;
+        // Zone 2 outer pull-out on dense multi-pin ICs: pull multi-component sub-circuits (e.g. VFB3
+        // divider+comp cap R80+R79+C201, VDC divider R100+R86, PWRON RC+diode) cleanly out past ALL inner
+        // power rails/ports/single inductors along a straight horizontal wire, then unfold in open space!
+        const multiPartPullout =
+          sideCorrInfo.isDenseIcSide && isMultiPartBranch ? snap10(120 * scale) : 0;
+        const rawStartX = snap10(
+          pinX + dxDir * (baseGap + multiPartPullout + firstInnerReach + extraStairCol * colStep),
+        );
         const fbMinStartX =
           fbOuterEdge !== undefined
             ? snap10(fbOuterEdge + dxDir * (Math.round(45 * scale) + firstInnerReach + extraStairCol * colStep))

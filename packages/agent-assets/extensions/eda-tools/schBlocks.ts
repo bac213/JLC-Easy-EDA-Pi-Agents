@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,14 @@ type Part = Row & { ref: string };
 type Net = { name: string; pins: string[] };
 type Work = Net & { kind: "nets" | "flags" | "ports"; dir?: string };
 type Batch = { refs: string[]; work: Work[]; deferred: string[] };
-export type Schedule = { parts: Part[]; batches: Batch[]; hash?: string; task?: string };
+export type Schedule = {
+  parts: Part[];
+  batches: Batch[];
+  hash?: string;
+  task?: string;
+  shortRefs?: string[];
+  aliasGroups?: string[][];
+};
 export type Progress = { index: number; placed: string[]; touched: string[]; review?: string; issues?: string[]; recheck?: boolean };
 export type Queue = { plan: Schedule; progress: Progress };
 const rows = (n: unknown): Row[] => Array.isArray(n) ? n.filter(x => x && typeof x === "object") : [];
@@ -21,6 +28,85 @@ const basePin = (pin: string) => {
   const m = /^([^.:]+)\.[^.:]+:([^.:]+)$/.exec(p);
   return m ? `${m[1]}.${m[2]}` : p;
 };
+
+export function isShortFlagPart(p: Row | undefined): boolean {
+  if (!p) return false;
+  if (p.short_flag === true) return true;
+  const lcsc = typeof p.lcsc === "string" ? p.lcsc.trim().toUpperCase() : "";
+  const uuid = typeof p.eda_device_uuid === "string" ? p.eda_device_uuid.trim().toUpperCase() : "";
+  return lcsc === "SHORT_FLAG" || uuid === "SHORT_CIRCUIT_FLAG";
+}
+
+function buildAliasGroups(
+  sources: Array<{ parts?: Row[]; nets?: Net[]; netAliases?: unknown }>,
+): string[][] {
+  const parent = new Map<string, string>();
+  const find = (x: string): string => {
+    const k = key(x);
+    if (!k) return "";
+    let cur = k;
+    while (parent.has(cur) && parent.get(cur) !== cur) cur = parent.get(cur)!;
+    parent.set(k, cur);
+    return cur;
+  };
+  const union = (a: string, b: string) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra && rb && ra !== rb) parent.set(rb, ra);
+  };
+  for (const src of sources) {
+    const shortSet = new Set(rows(src.parts).filter(isShortFlagPart).map(p => key(String(p.ref ?? ""))));
+    if (shortSet.size > 0 && Array.isArray(src.nets)) {
+      const byShortRef = new Map<string, string[]>();
+      for (const n of src.nets) {
+        const netKey = key(n.name);
+        if (!netKey) continue;
+        for (const pin of n.pins) {
+          const r = refOf(pin);
+          if (!r || !shortSet.has(r)) continue;
+          const arr = byShortRef.get(r) ?? [];
+          if (!arr.includes(netKey)) arr.push(netKey);
+          byShortRef.set(r, arr);
+        }
+      }
+      for (const linked of byShortRef.values()) {
+        for (let i = 1; i < linked.length; i++) union(linked[0], linked[i]);
+      }
+    }
+    if (src.netAliases && typeof src.netAliases === "object" && !Array.isArray(src.netAliases)) {
+      for (const [primary, rawList] of Object.entries(src.netAliases as Record<string, unknown>)) {
+        const list = typeof rawList === "string" ? [rawList] : strings(rawList);
+        for (const alias of list) {
+          if (alias.trim()) union(primary, alias);
+        }
+      }
+    }
+  }
+  const byRoot = new Map<string, Set<string>>();
+  for (const node of parent.keys()) {
+    const root = find(node);
+    const set = byRoot.get(root) ?? new Set<string>();
+    set.add(node);
+    byRoot.set(root, set);
+  }
+  return [...byRoot.values()]
+    .filter(set => set.size >= 2)
+    .map(set => [...set].sort())
+    .sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+function buildAliasCanonicalMap(groups: string[][] | undefined): (net: string) => string {
+  const map = new Map<string, string>();
+  for (const g of groups ?? []) {
+    if (g.length < 2) continue;
+    const canon = key(g[0]);
+    for (const item of g) map.set(key(item), canon);
+  }
+  return (net: string) => {
+    const k = key(net);
+    return map.get(k) ?? k;
+  };
+}
 
 /** The extension runs from monorepo packages/agent-assets, portable release/agent/pi-home,
  * packaged runtime/pi-assets, or userData pi-home. Resolve the bundled YAML parser from the
@@ -48,12 +134,17 @@ export function lockedInput(cwd: string, task: string) {
   if (parsed.task_id !== task || !Array.isArray(parsed.components) || !parsed.nets) {
     throw Error("锁定蓝图与绑定任务不符或不完整，请检查 circuit.yaml。");
   }
-  const components = rows(parsed.components).map(({ ref, lcsc, eda_device_uuid, library_uuid, sub_part, dnp, value }) => {
-    if (typeof ref !== "string" || !(lcsc || eda_device_uuid)) throw Error("蓝图缺少位号或器件标识，请先核对物料。");
+  const components = rows(parsed.components).map(rawComp => {
+    const { ref, lcsc, eda_device_uuid, library_uuid, sub_part, dnp, value } = rawComp;
+    const shortFlag = isShortFlagPart(rawComp);
+    if (typeof ref !== "string" || (!shortFlag && !(lcsc || eda_device_uuid))) {
+      throw Error("蓝图缺少位号或器件标识，请先核对物料。");
+    }
     return {
       ref,
-      lcsc,
-      eda_device_uuid,
+      ...(shortFlag ? { short_flag: true } : {}),
+      ...(lcsc !== undefined ? { lcsc } : {}),
+      ...(eda_device_uuid !== undefined ? { eda_device_uuid } : {}),
       ...(library_uuid !== undefined ? { library_uuid } : {}),
       ...(sub_part !== undefined ? { sub_part } : {}),
       ...(typeof value === "string" && value.trim() ? { value: value.trim() } : {}),
@@ -64,7 +155,43 @@ export function lockedInput(cwd: string, task: string) {
     name, pins: typeof pins === "string" ? [pins] : strings(pins),
   }));
   const ports = new Map(rows(parsed.ports).map(p => [key(String(p.name)), String(p.dir)]));
-  return { task, hash: createHash("sha256").update(source).digest("hex"), components, draft_nets, ports };
+  const shortRefs = components.filter(c => isShortFlagPart(c)).map(c => key(c.ref));
+
+  // Collect project-wide net alias equivalence groups (current module + sibling modules' short_flag/net_aliases)
+  // so downstream pages (e.g. T2/T21) automatically recognize merged aliases bridged by a short_flag on T1!
+  const aliasSources: Array<{ parts?: Row[]; nets?: Net[]; netAliases?: unknown }> = [
+    { parts: components, nets: draft_nets, netAliases: parsed.net_aliases },
+  ];
+  const modulesDir = path.join(cwd, ".eda-agent", "modules");
+  if (existsSync(modulesDir)) {
+    try {
+      for (const entry of readdirSync(modulesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === task) continue;
+        const sibPath = path.join(modulesDir, entry.name, "circuit.yaml");
+        if (!existsSync(sibPath)) continue;
+        try {
+          const sib = yaml.parse(readFileSync(sibPath, "utf8"), { maxAliasCount: 50 }) as Row;
+          const sibComps = rows(sib?.components);
+          const sibNets =
+            sib?.nets && typeof sib.nets === "object"
+              ? Object.entries(sib.nets as Record<string, unknown>).map(([name, pins]) => ({
+                  name,
+                  pins: typeof pins === "string" ? [pins] : strings(pins),
+                }))
+              : [];
+          if (sibComps.some(isShortFlagPart) || sib?.net_aliases) {
+            aliasSources.push({ parts: sibComps, nets: sibNets, netAliases: sib?.net_aliases });
+          }
+        } catch {
+          // Non-fatal: ignore malformed sibling draft
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  const aliasGroups = buildAliasGroups(aliasSources);
+  return { task, hash: createHash("sha256").update(source).digest("hex"), components, draft_nets, ports, shortRefs, aliasGroups };
 }
 
 /** A page plan is private to the extension. Only describe() is sent to the model.
@@ -125,8 +252,29 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
       }
     }
   }
+  const shortRefs = Array.from(
+    new Set([...(locked?.shortRefs ?? []), ...parts.filter(isShortFlagPart).map(p => key(p.ref))]),
+  );
+  const localAliasSources: Array<{ parts?: Row[]; nets?: Net[]; netAliases?: unknown }> = [
+    { parts, nets },
+  ];
+  if (locked?.aliasGroups?.length) {
+    const seed: Record<string, string[]> = {};
+    for (const grp of locked.aliasGroups) {
+      if (grp.length >= 2) seed[grp[0]] = grp.slice(1);
+    }
+    localAliasSources.push({ netAliases: seed });
+  }
+  const aliasGroups = buildAliasGroups(localAliasSources);
   return {
-    plan: { parts, batches, task: locked?.task, hash: locked?.hash },
+    plan: {
+      parts,
+      batches,
+      task: locked?.task,
+      hash: locked?.hash,
+      ...(shortRefs.length ? { shortRefs } : {}),
+      ...(aliasGroups.length ? { aliasGroups } : {}),
+    },
     progress: { index: 0, placed: [], touched: [] },
   };
 }
@@ -265,9 +413,15 @@ export function reconcilePlacement(q: Queue, snapshot: Row, page: string, uuid: 
       (uuid && live?.uuid ? live.uuid !== uuid : key(String(live?.name)) !== key(page))) {
     return "未能核实专属图页和完整器件清单，已阻止重复落件。";
   }
+  const shortRefSet = new Set((q.plan.shortRefs ?? []).map(key));
+  const liveShortCount = Number((snapshot.counts as Row | undefined)?.short_flags ?? 0);
   const parts = rows(snapshot.parts);
   const posted: string[] = [];
   for (const ref of current(q).refs) {
+    if (shortRefSet.has(ref)) {
+      if (liveShortCount > 0 || q.progress.placed.includes(ref)) posted.push(ref);
+      continue;
+    }
     const found = parts.filter(p => key(String(p.designator)) === ref);
     const spec = q.plan.parts.find(p => key(p.ref) === ref)!;
     const subParts = found.map(p => key(String(p.subPartName ?? p.sub_part ?? "")));
@@ -350,9 +504,17 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
       (uuid ? physical.uuid !== uuid : liveName !== key(page))) {
     return stop("无法确认专属原理图页、网表或线段回读，请检查图页后重新验收，勿重放写入。");
   }
+  const shortRefSet = new Set((q.plan.shortRefs ?? []).map(key));
+  const canonNet = buildAliasCanonicalMap(q.plan.aliasGroups);
+  const areAliased = (a: string, b: string) => Boolean(a && b) && canonNet(a) === canonNet(b);
+  const partRefs = refs.filter(r => !shortRefSet.has(r));
+  const expectedShortCount = refs.filter(r => shortRefSet.has(r)).length;
+  if (expectedShortCount > 0 && Number(physical.short_flags_count ?? 0) < expectedShortCount) {
+    problems.add(`缺少短接标志(short_symbol)，预期至少 ${expectedShortCount} 个。`);
+  }
   const actual = new Map<string, string>();
   const components = rows(result.components);
-  for (const ref of refs) {
+  for (const ref of partRefs) {
     const found = components.filter(c => key(String(c.designator)) === ref);
     const sheet = String(found[0]?.page ?? "");
     if (found.length !== 1 || liveRefs.filter(r => r === ref).length !== 1 ||
@@ -376,7 +538,8 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
   // Even a deferred pin may already have been accidentally shorted to another net.
   for (const w of q.plan.batches.flatMap(b => b.work)) for (const pin of w.pins) {
     const p = key(pin), net = key(w.name);
-    if (!refs.includes(refOf(p))) continue;
+    const r = refOf(p);
+    if (!refs.includes(r) || shortRefSet.has(r)) continue;
     const n = pinNet(p);
     const g = pinGroup(p);
     const channels = [];
@@ -384,7 +547,7 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
     if (Number.isInteger(g) && Number(g) >= 0) channels.push("线段组 " + g);
     for (const channel of channels) {
       const other = owners.get(channel);
-      if (other && other.net !== net) {
+      if (other && other.net !== net && !areAliased(other.net, net)) {
         bad.add(other.net);
         bad.add(net);
         const pair = [other.net, net].sort().join("/");
@@ -392,7 +555,9 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
           problems.add(`短接 ${other.net}(${other.pin}) 与 ${net}(${p}) 共用${channel}`);
           reportedPairs.add(pair);
         }
-      } else owners.set(channel, { net, pin: p });
+      } else if (!other) {
+        owners.set(channel, { net, pin: p });
+      }
     }
   }
   const verified: string[] = [];
@@ -400,15 +565,21 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
     const pins = w.pins.map(key);
     // Never fail an earlier block's review over pins belonging to components not yet placed in `refs`
     if (pins.some(p => !refs.includes(refOf(p)))) continue;
-    const names = new Set(pins.map(p => pinNet(p)));
-    const n = pinNet(pins[0]);
+    const partPins = pins.filter(p => !shortRefSet.has(refOf(p)));
+    // Pure short_flag bridge endpoint (e.g. VBUS_TYPEC: [SH1.1]): verified via short_flags_count above
+    if (partPins.length === 0) {
+      if (!bad.has(key(w.name))) verified.push(...pins);
+      continue;
+    }
+    const names = new Set(partPins.map(p => pinNet(p)));
+    const n = pinNet(partPins[0]);
     const named = n && n !== "(NC)" && names.size === 1 &&
-      (n === key(w.name) || (w.kind === "nets" && /^\$\S+/.test(n)));
-    const island = pinGroup(pins[0]);
-    const joined = w.kind !== "nets" || (Number.isInteger(island) && Number(island) >= 0 &&
-      pins.every(p => pinGroup(p) === island));
+      (n === key(w.name) || areAliased(n, w.name) || (w.kind === "nets" && /^\$\S+/.test(n)));
+    const island = pinGroup(partPins[0]);
+    const joined = w.kind !== "nets" || partPins.length < 2 || (Number.isInteger(island) && Number(island) >= 0 &&
+      partPins.every(p => pinGroup(p) === island));
     if (!named || !joined) {
-      const detail = pins.map(p => p + "=" + (pinNet(p) || "缺脚") +
+      const detail = partPins.map(p => p + "=" + (pinNet(p) || "缺脚") +
         (joined ? "" : "#" + (pinGroup(p) ?? "悬空"))).join(", ");
       problems.add(`${w.name} ${!joined ? "物理断路" : "错网或未接"} [${detail}]`);
     } else if (!bad.has(key(w.name))) verified.push(...pins);

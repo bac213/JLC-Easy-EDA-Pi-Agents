@@ -47,6 +47,7 @@ export function messageHasActiveTool(
 
 export const MessageList = memo(function MessageList({
   messages,
+  sessionId,
   indexOffset = 0,
   totalCount,
   toolResults,
@@ -57,6 +58,7 @@ export const MessageList = memo(function MessageList({
   onBlockExpand,
 }: {
   messages: AgentMessage[];
+  sessionId?: string;
   indexOffset?: number;
   totalCount?: number;
   toolResults: Map<string, AgentMessage>;
@@ -86,6 +88,7 @@ export const MessageList = memo(function MessageList({
             key={messageKey(m, globalIndex)}
             message={m}
             messageIndex={globalIndex}
+            sessionId={sessionId}
             toolResults={toolResults}
             toolLive={rowToolLive}
             streaming={rowStreaming}

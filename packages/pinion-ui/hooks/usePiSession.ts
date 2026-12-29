@@ -456,6 +456,9 @@ export function usePiSession(sessionId: string | null) {
             pushToast("error", `Retry failed: ${ev.error ?? "unknown error"}`);
           }
           break;
+        case "dialog.resolved":
+          answeredDialogIds.current.add(ev.id);
+          break;
         case "notify":
           pushToast(ev.kind, ev.message);
           break;
@@ -615,6 +618,22 @@ export function usePiSession(sessionId: string | null) {
     [sessionId],
   );
 
+  const pauseDialogAfk = useCallback(
+    async (dialogId: string) => {
+      if (!sessionId) return;
+      setView((v) => ({
+        ...v,
+        dialogs: v.dialogs.map((d) => (d.id === dialogId ? { ...d, afkDeadline: null } : d)),
+      }));
+      try {
+        await pinion.sessions.pauseDialogAfk(sessionId, dialogId);
+      } catch {
+        /* ignore */
+      }
+    },
+    [sessionId],
+  );
+
   return {
     meta,
     setMeta,
@@ -644,6 +663,7 @@ export function usePiSession(sessionId: string | null) {
     pushToast,
     dismissToast,
     answerDialog,
+    pauseDialogAfk,
     refreshMessages,
     refreshStats,
     reconcileStopped,

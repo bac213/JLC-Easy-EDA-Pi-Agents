@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,53 +9,23 @@ import {
   ChevronDown,
   ChevronUp,
   Info,
+  Pause,
+  Timer,
   X,
 } from "lucide-react";
+import {
+  parseAskUserBatch,
+  resolveRecommendedSelection,
+  type AskUserBatchPayload,
+  type AskUserBatchQuestion,
+} from "@/lib/ask-user-afk";
 import { cn } from "@/lib/utils";
 import type { ExtensionUiRequest } from "@/lib/control/types";
 import type { Toast } from "@/hooks/usePiSession";
 import { AwaitingDot } from "./AttentionStrip";
 import { useI18n } from "./I18nProvider";
 
-export interface AskUserBatchQuestion {
-  id: string;
-  question: string;
-  options: string[];
-  multi_select?: boolean;
-  allow_custom?: boolean;
-}
-
-export interface AskUserBatchPayload {
-  __eda_ask_user_v1: true;
-  title: string;
-  questions: AskUserBatchQuestion[];
-}
-
-export function parseAskUserBatch(dialog: ExtensionUiRequest): AskUserBatchPayload | null {
-  if (dialog.method !== "editor" || typeof dialog.prefill !== "string") return null;
-  if (!dialog.prefill.trimStart().startsWith("{")) return null;
-  try {
-    const parsed = JSON.parse(dialog.prefill) as Partial<AskUserBatchPayload>;
-    if (
-      parsed &&
-      parsed.__eda_ask_user_v1 === true &&
-      Array.isArray(parsed.questions) &&
-      parsed.questions.length > 0
-    ) {
-      return {
-        __eda_ask_user_v1: true,
-        title: typeof parsed.title === "string" && parsed.title ? parsed.title : (dialog.title ?? ""),
-        questions: parsed.questions.filter(
-          (q): q is AskUserBatchQuestion =>
-            Boolean(q && typeof q.id === "string" && typeof q.question === "string" && Array.isArray(q.options)),
-        ),
-      };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
+export { parseAskUserBatch, type AskUserBatchPayload, type AskUserBatchQuestion };
 
 interface QuestionDraft {
   selected: string[];
@@ -86,18 +56,29 @@ function AskUserBatchBody({
   batch,
   isZh,
   onAnswer,
+  onInteract,
 }: {
   dialogId: string;
   batch: AskUserBatchPayload;
   isZh: boolean;
   onAnswer: (id: string, payload: { value?: string; confirmed?: boolean; cancelled?: boolean }) => void;
+  onInteract?: () => void;
 }) {
+  const { t } = useI18n();
   const questions = batch.questions;
   const isMulti = questions.length > 1;
   const confirmStep = questions.length;
   const [step, setStep] = useState(0);
   const [drafts, setDrafts] = useState<Record<string, QuestionDraft>>({});
   const [note, setNote] = useState("");
+
+  const recommendedByQid = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const q of questions) {
+      map.set(q.id, new Set(resolveRecommendedSelection(q)));
+    }
+    return map;
+  }, [questions]);
 
   const answeredCount = useMemo(
     () => questions.filter((q) => isQuestionAnswered(drafts[q.id])).length,
@@ -106,6 +87,7 @@ function AskUserBatchBody({
   const allAnswered = answeredCount === questions.length;
 
   const updateDraft = (qId: string, updater: (prev: QuestionDraft) => QuestionDraft) => {
+    onInteract?.();
     setDrafts((prev) => ({
       ...prev,
       [qId]: updater(prev[qId] ?? EMPTY_Q_DRAFT),
@@ -245,6 +227,7 @@ function AskUserBatchBody({
           <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
             {currentQuestion.options.map((opt, idx) => {
               const checked = currentDraft.selected.includes(opt);
+              const isRec = recommendedByQid.get(currentQuestion.id)?.has(opt) ?? false;
               return (
                 <button
                   key={`${idx}-${opt}`}
@@ -269,6 +252,11 @@ function AskUserBatchBody({
                     {checked ? <Check size={10} /> : idx + 1}
                   </span>
                   <span className="min-w-0 flex-1">{opt}</span>
+                  {isRec && (
+                    <span className="mt-0.5 shrink-0 rounded border border-accent/35 bg-accent/12 px-1.5 py-px text-[10px] font-medium text-accent">
+                      {t("afk.recommended")}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -326,7 +314,10 @@ function AskUserBatchBody({
             <div className="mt-3 space-y-2 border-t border-line/70 pt-2.5">
               <textarea
                 value={note}
-                onChange={(e) => setNote(e.target.value)}
+                onChange={(e) => {
+                  onInteract?.();
+                  setNote(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
@@ -442,7 +433,10 @@ function AskUserBatchBody({
           <textarea
             autoFocus
             value={note}
-            onChange={(e) => setNote(e.target.value)}
+            onChange={(e) => {
+              onInteract?.();
+              setNote(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
@@ -495,12 +489,14 @@ export function DialogModal({
   dialog,
   totalCount = 1,
   onAnswer,
+  onPauseAfk,
 }: {
   dialog: ExtensionUiRequest;
   totalCount?: number;
   onAnswer: (id: string, payload: { value?: string; confirmed?: boolean; cancelled?: boolean }) => void;
+  onPauseAfk?: (id: string) => void;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isZh = locale === "zh-CN";
   const [collapsed, setCollapsed] = useState(false);
   const batch = useMemo(() => parseAskUserBatch(dialog), [dialog]);
@@ -508,6 +504,32 @@ export function DialogModal({
     dialog.method === "editor" && !batch ? (dialog.prefill ?? "") : "",
   );
   const titleText = batch?.title || dialog.title || (isZh ? "Agent 决策请求" : "Agent request");
+
+  const afkDeadline =
+    typeof dialog.afkDeadline === "number" && Number.isFinite(dialog.afkDeadline)
+      ? dialog.afkDeadline
+      : null;
+  const [now, setNow] = useState(() => Date.now());
+  const afkPausedSentRef = useRef(false);
+
+  useEffect(() => {
+    afkPausedSentRef.current = false;
+  }, [dialog.id, afkDeadline]);
+
+  useEffect(() => {
+    if (afkDeadline == null) return;
+    const id = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [afkDeadline]);
+
+  const handlePauseAfk = () => {
+    if (afkDeadline == null || afkPausedSentRef.current) return;
+    afkPausedSentRef.current = true;
+    onPauseAfk?.(dialog.id);
+  };
+
+  const remainingSec =
+    afkDeadline != null ? Math.max(0, Math.ceil((afkDeadline - now) / 1000)) : null;
 
   return (
     <div
@@ -539,6 +561,22 @@ export function DialogModal({
         >
           {titleText}
         </button>
+        {remainingSec !== null && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-accent/35 bg-accent/12 px-2 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-accent">
+            <Timer size={11} />
+            <span>{t("afk.autoIn", { sec: remainingSec })}</span>
+            {onPauseAfk && (
+              <button
+                type="button"
+                onClick={handlePauseAfk}
+                className="ml-0.5 inline-flex items-center gap-0.5 rounded px-1 py-px text-[10px] font-sans font-semibold text-fg transition hover:bg-raised"
+              >
+                <Pause size={9} />
+                {t("afk.pauseAuto")}
+              </button>
+            )}
+          </span>
+        )}
         <button
           type="button"
           onClick={() => setCollapsed((c) => !c)}
@@ -564,6 +602,7 @@ export function DialogModal({
             batch={batch}
             isZh={isZh}
             onAnswer={onAnswer}
+            onInteract={handlePauseAfk}
           />
         </div>
       )}

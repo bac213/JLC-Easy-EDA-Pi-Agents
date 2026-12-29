@@ -2,16 +2,21 @@ import type { EdaBridge } from '../../bridge/edaBridge.js';
 import {
   type BBox,
   type CanvasOccupancySummary,
+  computeAnchoredTextBBox,
   dirVectorFromRotation,
   getSymbolGeometry,
+  mapEdaTextAlignMode,
   normalizeRotation90,
   type PlacedObstacle,
   type Point2D,
+  type ResolvedComponentTextLabel,
+  resolveShortFlagRef,
   roundHalf,
   type RouteEndpoint,
   SCHEMATIC_GRID,
   type SheetSafeArea,
   type SymbolGeometry,
+  type SymbolTextAnchor,
   transformLocalBBox,
   transformLocalPoint,
 } from '../edaGeometry.js';
@@ -19,7 +24,56 @@ import { fetchAllSchematicComponents } from '../edaInspectService.js';
 import type { DraftNetInput } from '../schNeuralAdvisor.js';
 
 export const LCSC_SYSTEM_LIBRARY_UUID = '0819f05c4eef4c71ace90d822a990e87';
+export const SHORT_CIRCUIT_FLAG_LCSC = 'SHORT_FLAG';
+export const SHORT_CIRCUIT_FLAG_UUID = 'SHORT_CIRCUIT_FLAG';
 const LCSC_ID_RE = /^C\d{3,}$/i;
+
+/**
+ * Empirically calibrated 2-pin horizontal geometry for EasyEDA Pro's native Short-Circuit Flag
+ * (`◇`, `short_symbol` via `createShortCircuitFlag`):
+ *   - Live EasyEDA Pro measured pins at rot=0°: pin 1 = (-10, 0) left (len=5), pin 2 = (+10, 0) right (len=5)
+ *   - Diamond body `[-5..5, -4..4]`, full span `20×8` (`[-10..10, -4..4]`)
+ *   - Zero BOM / zero PCB footprint (EasyEDA Pro's raw `get()` boilerplate `addIntoBom/addIntoPcb` flags are inert).
+ */
+export const SHORT_CIRCUIT_FLAG_GEOMETRY: SymbolGeometry = {
+  symbolUuid: SHORT_CIRCUIT_FLAG_UUID,
+  bodyBBox: { minX: -5, minY: -4, maxX: 5, maxY: 4 },
+  fullBBox: { minX: -10, minY: -4, maxX: 10, maxY: 4 },
+  pins: [
+    { pinNumber: '1', pinName: '1', x: -10, y: 0, rotation: 180, side: 'left', length: 5 },
+    { pinNumber: '2', pinName: '2', x: 10, y: 0, rotation: 0, side: 'right', length: 5 },
+  ],
+};
+
+export function isShortFlagSpec(spec?: {
+  short_flag?: boolean;
+  lcsc?: string;
+  eda_device_uuid?: string;
+}): boolean {
+  if (!spec) return false;
+  if (spec.short_flag === true) return true;
+  if (typeof spec.lcsc === 'string' && spec.lcsc.trim().toUpperCase() === SHORT_CIRCUIT_FLAG_LCSC) return true;
+  if (
+    typeof spec.eda_device_uuid === 'string' &&
+    spec.eda_device_uuid.trim().toUpperCase() === SHORT_CIRCUIT_FLAG_UUID
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function buildShortFlagResolvedDevice(): ResolvedDeviceInfo {
+  return {
+    uuid: SHORT_CIRCUIT_FLAG_UUID,
+    libraryUuid: 'native',
+    symbolUuid: SHORT_CIRCUIT_FLAG_UUID,
+    name: 'SHORT',
+    defaultValue: 'SHORT',
+    description: 'EasyEDA Pro native Short-Circuit Flag (zero-BOM net tie)',
+    geometry: SHORT_CIRCUIT_FLAG_GEOMETRY,
+    isShortFlag: true,
+  };
+}
 
 export function str(v: unknown): string {
   return typeof v === 'string' ? v.trim() : v == null ? '' : String(v).trim();
@@ -430,7 +484,14 @@ export function inferBBoxesFromPins(
     maxX: minX === maxX ? maxX + 8 : maxX,
     maxY: minY === maxY ? maxY + 8 : maxY,
   };
-  return { bodyBBox, fullBBox };
+  // Ensure `fullBBox` always encloses `bodyBBox` so vertical/horizontal 2-pin parts never have zero-width/zero-height fullBBox!
+  const enclosedFullBBox: BBox = {
+    minX: Math.min(fullBBox.minX, bodyBBox.minX),
+    minY: Math.min(fullBBox.minY, bodyBBox.minY),
+    maxX: Math.max(fullBBox.maxX, bodyBBox.maxX),
+    maxY: Math.max(fullBBox.maxY, bodyBBox.maxY),
+  };
+  return { bodyBBox, fullBBox: enclosedFullBBox };
 }
 
 export interface ResolvedDeviceInfo {
@@ -445,6 +506,8 @@ export interface ResolvedDeviceInfo {
   geometry?: SymbolGeometry;
   /** Full search item from EasyEDA Pro (required by sch_PrimitiveComponent.create for project-library devices on v4.1.x). */
   rawDeviceItem?: Record<string, unknown>;
+  /** True for EasyEDA Pro's native zero-BOM Short-Circuit Flag (`createShortCircuitFlag`). */
+  isShortFlag?: boolean;
 }
 
 function extractDeviceOtherProperty(item: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
@@ -648,7 +711,13 @@ async function fetchDevicesByLcscIdsChunked(
 
 export async function resolveDevicesAndGeometries(
   bridge: EdaBridge,
-  specs: Array<{ lcsc?: string; eda_device_uuid?: string; library_uuid?: string; sub_part?: string }>,
+  specs: Array<{
+    lcsc?: string;
+    eda_device_uuid?: string;
+    library_uuid?: string;
+    sub_part?: string;
+    short_flag?: boolean;
+  }>,
 ): Promise<{
   byLcsc: Map<string, ResolvedDeviceInfo>;
   byDeviceUuid: Map<string, ResolvedDeviceInfo>;
@@ -658,9 +727,16 @@ export async function resolveDevicesAndGeometries(
   const byDeviceUuid = new Map<string, ResolvedDeviceInfo>();
   const lcscRpcErrors: string[] = [];
 
+  if (specs.some((s) => isShortFlagSpec(s))) {
+    const sfDev = buildShortFlagResolvedDevice();
+    byLcsc.set(SHORT_CIRCUIT_FLAG_LCSC, sfDev);
+    byDeviceUuid.set(SHORT_CIRCUIT_FLAG_UUID, sfDev);
+  }
+
   const lcscIds = Array.from(
     new Set(
       specs
+        .filter((s) => !isShortFlagSpec(s))
         .map((s) => (s.lcsc ? normalizeLcscId(s.lcsc) : ''))
         .filter((c) => LCSC_ID_RE.test(c)),
     ),
@@ -693,6 +769,7 @@ export async function resolveDevicesAndGeometries(
   // Resolve symbolUuid for specs specified solely via eda_device_uuid
   const directDevLookups: Array<{ uuid: string; libraryUuid: string }> = [];
   for (const s of specs) {
+    if (isShortFlagSpec(s)) continue;
     const devUuid = s.eda_device_uuid?.trim();
     if (!devUuid || byDeviceUuid.has(devUuid)) continue;
     directDevLookups.push({
@@ -787,6 +864,7 @@ export async function resolveDevicesAndGeometries(
   const uniqueInfos = new Set<ResolvedDeviceInfo>([...byLcsc.values(), ...byDeviceUuid.values()]);
   await Promise.all(
     Array.from(uniqueInfos).map(async (info) => {
+      if (info.isShortFlag) return;
       if (!info.symbolUuid && !info.rawDeviceItem) {
         try {
           const detail = (await bridge.callEda('lib_Device.get', [info.uuid, info.libraryUuid], 6000)) as
@@ -852,9 +930,26 @@ export async function collectPageGeometryContext(
   pinMapAll: Map<string, PinLocation[]>;
   allPins: PinLocation[];
 }> {
-  const rawComps = rawCompsInput ?? (await fetchAllSchematicComponents(bridge));
+  const [rawComps, rawAttrsRes] = await Promise.all([
+    rawCompsInput ? Promise.resolve(rawCompsInput) : fetchAllSchematicComponents(bridge),
+    bridge.callEda('sch_PrimitiveAttribute.getAll', [], 6000).catch(() => []),
+  ]);
   const comps = Array.isArray(rawComps) ? rawComps : [];
-  const partComps = comps.filter((c) => str(c.componentType) === 'part');
+  const partComps = comps.filter((c) => {
+    const ct = str(c.componentType).toLowerCase();
+    return ct === 'part' || ct === 'short_symbol';
+  });
+  const attrsByParentPid = new Map<string, Array<Record<string, unknown>>>();
+  if (Array.isArray(rawAttrsRes)) {
+    for (const rawAttr of rawAttrsRes as Array<Record<string, unknown>>) {
+      if (!rawAttr || typeof rawAttr !== 'object') continue;
+      const parentPid = str(rawAttr.parentPrimitiveId);
+      if (!parentPid) continue;
+      const list = attrsByParentPid.get(parentPid) ?? [];
+      list.push(rawAttr);
+      attrsByParentPid.set(parentPid, list);
+    }
+  }
 
   const pinMap = new Map<string, PinLocation>();
   const pinMapAll = new Map<string, PinLocation[]>();
@@ -892,17 +987,44 @@ export async function collectPageGeometryContext(
   await Promise.all(
     partComps.map(async (c) => {
       const pid = str(c.primitiveId);
-      const des = str(c.designator) || pid;
+      const isShortSym = str(c.componentType).toLowerCase() === 'short_symbol';
+      const des = str(c.designator) || (isShortSym ? resolveShortFlagRef(pid) : undefined) || pid;
       const cx = roundHalf(Number(c.x ?? 0));
       const cy = roundHalf(Number(c.y ?? 0));
       const rot = normalizeRotation90(Number(c.rotation ?? 0));
       const mirror = Boolean(c.mirror);
-      const pins = await fetchPinsForPrimitive(bridge, pid, des);
+      let pins = await fetchPinsForPrimitive(bridge, pid, des);
+      if (isShortSym && pins.length === 0) {
+        pins = SHORT_CIRCUIT_FLAG_GEOMETRY.pins.map((lp) => {
+          const wpt = transformLocalPoint(lp.x, lp.y, cx, cy, rot, mirror);
+          const pinRot = normalizeRotation90(
+            (mirror && (lp.rotation === 0 || lp.rotation === 180) ? (lp.rotation + 180) % 360 : lp.rotation) + rot,
+          );
+          return {
+            designator: des,
+            primitiveId: pid,
+            pinNumber: lp.pinNumber,
+            pinName: lp.pinName,
+            x: wpt.x,
+            y: wpt.y,
+            rotation: pinRot,
+            pinLength: lp.length,
+          };
+        });
+      }
       registerPinsInMap(pinMap, pins, { subPartName: str(c.subPartName) || undefined, pinMapAll });
+      // Also allow addressing a short_symbol by its raw primitiveId when a logical ref like SH1 is registered
+      if (isShortSym && des !== pid && pins.length > 0) {
+        registerPinsInMap(
+          pinMap,
+          pins.map((p) => ({ ...p, designator: pid })),
+          { pinMapAll },
+        );
+      }
       for (const p of pins) allPins.push(p);
 
       const lcsc = extractDeviceLcsc(c);
-      const geom = lcsc ? geomByLcsc.get(lcsc) : undefined;
+      const geom = isShortSym ? SHORT_CIRCUIT_FLAG_GEOMETRY : lcsc ? geomByLcsc.get(lcsc) : undefined;
       let bodyBBox: BBox;
       let fullBBox: BBox;
       if (geom) {
@@ -931,6 +1053,64 @@ export async function collectPageGeometryContext(
         (MPN_NAME_FORMULA_RE.test(rawName) ? mpnText : '') ||
         undefined;
 
+      const compAttrs = attrsByParentPid.get(pid) ?? [];
+      const hasVisibleNameAttr = compAttrs.some(
+        (a) => str(a.key).toLowerCase() === 'name' && a.valueVisible !== false,
+      );
+      const liveTextLabels: ResolvedComponentTextLabel[] = [];
+      for (const a of compAttrs) {
+        const keyRaw = str(a.key);
+        const keyLow = keyRaw.toLowerCase();
+        if (keyLow !== 'designator' && keyLow !== 'name' && keyLow !== 'value') continue;
+        if (a.valueVisible === false) continue;
+        if (a.valueVisible !== true && keyLow === 'value' && hasVisibleNameAttr) continue;
+        const ax = Number(a.x);
+        const ay = Number(a.y);
+        if (!Number.isFinite(ax) || !Number.isFinite(ay)) continue;
+        let resolvedText = str(a.value);
+        if (keyLow === 'designator') {
+          resolvedText = resolvedText || des;
+        } else if (resolvedText.startsWith('={') && resolvedText.endsWith('}')) {
+          const propKey = resolvedText.slice(2, -1).trim();
+          resolvedText =
+            str(op?.[propKey]) ||
+            (propKey.toLowerCase() === 'value' ? str(op?.Value ?? op?.value) : '') ||
+            displayValue ||
+            mpnText ||
+            '';
+        } else if (!resolvedText && keyLow === 'name') {
+          resolvedText = displayValue || '';
+        }
+        if (!resolvedText) continue;
+        const rotNum = Number(a.rotation ?? 0);
+        const deg = Number.isFinite(rotNum) ? ((Math.round(rotNum) % 360) + 360) % 360 : 0;
+        const align = mapEdaTextAlignMode(a.alignMode) ?? {
+          alignHorizontal: 'left' as const,
+          alignVertical: 'bottom' as const,
+        };
+        const fsRaw = Number(a.fontSize);
+        const fontSize = Number.isFinite(fsRaw) && fsRaw > 0 ? fsRaw : 10;
+        liveTextLabels.push({
+          key: keyRaw,
+          text: resolvedText,
+          x: roundHalf(ax),
+          y: roundHalf(ay),
+          rotation: deg,
+          alignHorizontal: align.alignHorizontal,
+          alignVertical: align.alignVertical,
+          ...(Number.isFinite(fsRaw) && fsRaw > 0 ? { fontSize: fsRaw } : {}),
+          bbox: computeAnchoredTextBBox(
+            roundHalf(ax),
+            roundHalf(ay),
+            resolvedText,
+            align.alignHorizontal,
+            align.alignVertical,
+            fontSize,
+            deg,
+          ),
+        });
+      }
+
       obstacles.push({
         ref: des,
         primitiveId: pid,
@@ -942,6 +1122,11 @@ export async function collectPageGeometryContext(
         fullBBox,
         pinCount: pins.length,
         ...(displayValue ? { displayValue } : {}),
+        ...(geom?.textAnchors && geom.textAnchors.length > 0 ? { textAnchors: geom.textAnchors } : {}),
+        ...(liveTextLabels.length > 0 ? { textLabels: liveTextLabels } : {}),
+        ...(pins.length > 0
+          ? { pins: pins.map((p) => ({ x: p.x, y: p.y, rotation: p.rotation })) }
+          : {}),
       });
     }),
   );
@@ -972,6 +1157,8 @@ export interface PlaceComponentInput {
   lcsc?: string;
   eda_device_uuid?: string;
   library_uuid?: string;
+  /** Place as EasyEDA Pro's native zero-BOM 2-pin Short-Circuit Flag (`◇`, `createShortCircuitFlag`). */
+  short_flag?: boolean;
   x?: number;
   y?: number;
   align?: PinAlignSpec;

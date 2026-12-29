@@ -26,12 +26,45 @@ export interface SymbolPinGeom {
   pinId?: string;
 }
 
+export interface SymbolTextAnchor {
+  /** Attribute key, e.g. 'Designator' | 'Name' | 'Value' */
+  key: string;
+  /** Local anchor X in schematic units (+X right, +Y up, 10-mil units) */
+  x: number;
+  /** Local anchor Y in schematic units (+X right, +Y up, 10-mil units) */
+  y: number;
+  /** Text rotation angle in degrees */
+  rotation: number;
+  alignHorizontal?: 'left' | 'center' | 'right';
+  alignVertical?: 'top' | 'middle' | 'bottom';
+  /** False when explicitly hidden in `.esym` ATTR */
+  valueVisible?: boolean;
+  fontSize?: number;
+}
+
+export interface ResolvedComponentTextLabel {
+  key: string;
+  text: string;
+  /** World schematic X (+X right, 10-mil units) */
+  x: number;
+  /** World schematic Y (+Y up, 10-mil units) */
+  y: number;
+  /** World text rotation angle in degrees (CCW) */
+  rotation: number;
+  alignHorizontal: 'left' | 'center' | 'right';
+  alignVertical: 'top' | 'middle' | 'bottom';
+  fontSize?: number;
+  bbox: BBox;
+}
+
 export interface SymbolGeometry {
   symbolUuid: string;
   bodyBBox: BBox;
   fullBBox: BBox;
   pins: SymbolPinGeom[];
   twoPinOrientation?: 'horizontal' | 'vertical';
+  /** Default component-level text anchors (`Designator` / `Name` / `Value`) from EasyEDA Pro or `.esym` */
+  textAnchors?: SymbolTextAnchor[];
 }
 
 export interface CompactSymbolGeometrySummary {
@@ -85,6 +118,12 @@ export interface PlacedObstacle {
   pinCount: number;
   /** Optional displayed schematic value/name text (for accurate silkscreen/label collision checks) */
   displayValue?: string;
+  /** Optional symbol-local default text anchors (`Designator` / `Name` / `Value`) */
+  textAnchors?: SymbolTextAnchor[];
+  /** Optional actual live attribute text labels read from `sch_PrimitiveAttribute.getAll()` */
+  textLabels?: ResolvedComponentTextLabel[];
+  /** Optional world pins (used only for pin-free-side fallback when no anchors/live labels exist) */
+  pins?: ReadonlyArray<{ x: number; y: number; rotation: number }>;
 }
 
 export function roundHalf(n: number): number {
@@ -313,6 +352,7 @@ export function parseEsymGeometry(
     rawPins: Map<string, { x: number; y: number; rotation: number; length: number }>;
     pinNum: Map<string, string>;
     pinName: Map<string, string>;
+    textAnchors: SymbolTextAnchor[];
     partBodyBBox?: BBox;
     geomXs: number[];
     geomYs: number[];
@@ -322,9 +362,24 @@ export function parseEsymGeometry(
     rawPins: new Map(),
     pinNum: new Map(),
     pinName: new Map(),
+    textAnchors: [],
     geomXs: [],
     geomYs: [],
   });
+
+  const fontStyles = new Map<
+    string,
+    {
+      fontSize?: number;
+      alignHorizontal?: 'left' | 'center' | 'right';
+      alignVertical?: 'top' | 'middle' | 'bottom';
+    }
+  >();
+
+  const isSymbolTextKey = (k: string): boolean => {
+    const low = k.trim().toLowerCase();
+    return low === 'designator' || low === 'name' || low === 'value';
+  };
 
   const buckets = new Map<string, PartBucket>();
   const partOrder: string[] = [];
@@ -338,10 +393,38 @@ export function parseEsymGeometry(
     return b;
   };
 
-  // Pre-scan for Format B CANVAS yAxisDirection hint (Format A is always Y-up)
+  // Pre-scan for Format B CANVAS yAxisDirection hint & Format A FONTSTYLE records (Format A is always Y-up)
   let formatBYSign = -1; // default Y-down -> flip to schematic Y-up
   const lines = source.split(/\r?\n/);
   for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('["FONTSTYLE"')) {
+      try {
+        const arr = JSON.parse(trimmed) as unknown[];
+        if (arr[0] === 'FONTSTYLE' && typeof arr[1] === 'string' && arr[1].trim()) {
+          const style: {
+            fontSize?: number;
+            alignHorizontal?: 'left' | 'center' | 'right';
+            alignVertical?: 'top' | 'middle' | 'bottom';
+          } = {};
+          const fsNum = Number(arr[5]);
+          if (Number.isFinite(fsNum) && fsNum > 0) style.fontSize = fsNum;
+          // EasyEDA Pro v2/v3 FONTSTYLE: [10]=vAlign (0=top,1=middle,2=bottom), [11]=hAlign (0=left,1=center,2=right)
+          if (arr.length >= 12) {
+            if (arr[10] === 0) style.alignVertical = 'top';
+            else if (arr[10] === 1) style.alignVertical = 'middle';
+            else if (arr[10] === 2) style.alignVertical = 'bottom';
+            if (arr[11] === 0) style.alignHorizontal = 'left';
+            else if (arr[11] === 1) style.alignHorizontal = 'center';
+            else if (arr[11] === 2) style.alignHorizontal = 'right';
+          }
+          fontStyles.set(arr[1].trim(), style);
+        }
+      } catch {
+        // ignore malformed font style lines
+      }
+      continue;
+    }
     const sep = rawLine.indexOf('||');
     if (sep <= 0) continue;
     if (!rawLine.includes('"CANVAS"')) continue;
@@ -420,13 +503,39 @@ export function parseEsymGeometry(
             });
           }
         } else if (tag === 'ATTR' && arr.length >= 5) {
-          const parentId = typeof arr[2] === 'string' ? arr[2] : '';
-          if (!parentId) continue;
+          const parentId = typeof arr[2] === 'string' ? arr[2].trim() : '';
           const k = String(arr[3] ?? '').trim();
           const val = String(arr[4] ?? '').trim();
           const bucket = getBucket(curPart);
-          if (k === 'NUMBER' || k === 'Pin Number') bucket.pinNum.set(parentId, val);
-          else if (k === 'NAME' || k === 'Pin Name') bucket.pinName.set(parentId, val);
+          if (parentId) {
+            if (k === 'NUMBER' || k === 'Pin Number') bucket.pinNum.set(parentId, val);
+            else if (k === 'NAME' || k === 'Pin Name') bucket.pinName.set(parentId, val);
+          } else if (isSymbolTextKey(k) && arr.length >= 9) {
+            const rawX = arr[7];
+            const rawY = arr[8];
+            const ax = rawX === null || rawX === undefined || rawX === '' ? NaN : Number(rawX);
+            const ay = rawY === null || rawY === undefined || rawY === '' ? NaN : Number(rawY);
+            if (Number.isFinite(ax) && Number.isFinite(ay)) {
+              const rotNum = Number(arr[9] ?? 0);
+              const rawShowVal = arr[6];
+              const valueVisible =
+                rawShowVal === undefined || rawShowVal === null
+                  ? undefined
+                  : rawShowVal !== 0 && rawShowVal !== false;
+              const styleId = typeof arr[10] === 'string' ? arr[10].trim() : '';
+              const st = styleId ? fontStyles.get(styleId) : undefined;
+              bucket.textAnchors.push({
+                key: k,
+                x: roundHalf(ax),
+                y: roundHalf(ay),
+                rotation: Number.isFinite(rotNum) ? ((Math.round(rotNum) % 360) + 360) % 360 : 0,
+                ...(st?.alignHorizontal ? { alignHorizontal: st.alignHorizontal } : {}),
+                ...(st?.alignVertical ? { alignVertical: st.alignVertical } : {}),
+                ...(valueVisible !== undefined ? { valueVisible } : {}),
+                ...(st?.fontSize ? { fontSize: st.fontSize } : {}),
+              });
+            }
+          }
         } else if (tag === 'RECT' && arr.length >= 6) {
           const bucket = getBucket(curPart);
           pushGeomPt(bucket, arr[2], arr[3], 1);
@@ -501,13 +610,39 @@ export function parseEsymGeometry(
           });
         }
       } else if (t === 'ATTR') {
-        const parentId = typeof body.parentId === 'string' ? body.parentId : '';
-        if (!parentId) continue;
+        const parentId = typeof body.parentId === 'string' ? body.parentId.trim() : '';
         const bucket = getBucket(explicitPart || curPart);
-        if (body.key === 'Pin Number' || body.key === 'NUMBER') {
-          bucket.pinNum.set(parentId, String(body.value ?? '').trim());
-        } else if (body.key === 'Pin Name' || body.key === 'NAME') {
-          bucket.pinName.set(parentId, String(body.value ?? '').trim());
+        const k = String(body.key ?? '').trim();
+        if (parentId) {
+          if (k === 'Pin Number' || k === 'NUMBER') {
+            bucket.pinNum.set(parentId, String(body.value ?? '').trim());
+          } else if (k === 'Pin Name' || k === 'NAME') {
+            bucket.pinName.set(parentId, String(body.value ?? '').trim());
+          }
+        } else if (isSymbolTextKey(k)) {
+          const rawX = body.positionX ?? body.x;
+          const rawY = body.positionY ?? body.y;
+          const ax = rawX === null || rawX === undefined || rawX === '' ? NaN : Number(rawX);
+          const ay = rawY === null || rawY === undefined || rawY === '' ? NaN : Number(rawY);
+          if (Number.isFinite(ax) && Number.isFinite(ay)) {
+            const rotNum = Number(body.angle ?? body.rotation ?? 0);
+            const rawShowVal = body.valueVisible ?? body.showValue;
+            const valueVisible =
+              rawShowVal === undefined || rawShowVal === null
+                ? undefined
+                : rawShowVal !== 0 && rawShowVal !== false;
+            const align = mapEdaTextAlignMode(body.alignMode);
+            const fsNum = Number(body.fontSize);
+            bucket.textAnchors.push({
+              key: k,
+              x: roundHalf(ax),
+              y: roundHalf(formatBYSign * ay),
+              rotation: Number.isFinite(rotNum) ? ((Math.round(rotNum) % 360) + 360) % 360 : 0,
+              ...(align ? { alignHorizontal: align.alignHorizontal, alignVertical: align.alignVertical } : {}),
+              ...(valueVisible !== undefined ? { valueVisible } : {}),
+              ...(Number.isFinite(fsNum) && fsNum > 0 ? { fontSize: fsNum } : {}),
+            });
+          }
         }
       } else if (t === 'RECT') {
         const bucket = getBucket(explicitPart || curPart);
@@ -617,12 +752,21 @@ export function parseEsymGeometry(
     maxY: roundHalf(Math.max(...allYs)),
   };
 
+  const defaultBucket = buckets.get('_default');
+  const textAnchors =
+    chosen.textAnchors.length > 0
+      ? chosen.textAnchors
+      : defaultBucket && defaultBucket !== chosen && defaultBucket.textAnchors.length > 0
+        ? defaultBucket.textAnchors
+        : [];
+
   return {
     symbolUuid,
     bodyBBox,
     fullBBox,
     pins,
     twoPinOrientation: finalizeTwoPinOrientation(pins),
+    ...(textAnchors.length > 0 ? { textAnchors } : {}),
   };
 }
 
@@ -693,12 +837,39 @@ function parseNativeSymbolGeometry(
       maxY: Math.max(...pins.map((p) => p.y)),
     };
 
+  const rawTextAnchors = Array.isArray(raw.textAnchors)
+    ? (raw.textAnchors as Array<Record<string, unknown>>)
+    : [];
+  const textAnchors: SymbolTextAnchor[] = [];
+  for (const ta of rawTextAnchors) {
+    if (!ta || typeof ta !== 'object') continue;
+    const key = String(ta.key ?? '').trim();
+    const ax = Number(ta.x);
+    const ay = Number(ta.y);
+    if (!key || !Number.isFinite(ax) || !Number.isFinite(ay)) continue;
+    const rotNum = Number(ta.rotation ?? 0);
+    const h = ta.alignHorizontal;
+    const v = ta.alignVertical;
+    const fsNum = Number(ta.fontSize);
+    textAnchors.push({
+      key,
+      x: roundHalf(ax),
+      y: roundHalf(ay),
+      rotation: Number.isFinite(rotNum) ? ((Math.round(rotNum) % 360) + 360) % 360 : 0,
+      ...(h === 'left' || h === 'center' || h === 'right' ? { alignHorizontal: h } : {}),
+      ...(v === 'top' || v === 'middle' || v === 'bottom' ? { alignVertical: v } : {}),
+      ...(typeof ta.valueVisible === 'boolean' ? { valueVisible: ta.valueVisible } : {}),
+      ...(Number.isFinite(fsNum) && fsNum > 0 ? { fontSize: fsNum } : {}),
+    });
+  }
+
   return {
     symbolUuid,
     bodyBBox: bodyBBox ?? fallbackBox,
     fullBBox: fullBBox ?? fallbackBox,
     pins,
     twoPinOrientation: finalizeTwoPinOrientation(pins),
+    ...(textAnchors.length > 0 ? { textAnchors } : {}),
   };
 }
 
@@ -736,6 +907,7 @@ export async function getSymbolGeometry(
   let geom: SymbolGeometry | undefined;
 
   // 1. Try native lib_Symbol.getGeometry across candidate libraryUuids (fast path for system/project/personal libs)
+  let matchedLibForGeom: string | undefined;
   for (const lib of candidateLibs) {
     if (!lib) continue;
     try {
@@ -745,10 +917,40 @@ export async function getSymbolGeometry(
         | undefined;
       if (native && typeof native === 'object') {
         geom = parseNativeSymbolGeometry(symbolUuid, native);
-        if (geom) break;
+        if (geom) {
+          matchedLibForGeom = lib;
+          break;
+        }
       }
     } catch {
       // Fallback to next candidate or esym parsing below
+    }
+  }
+
+  // 1b. If native getGeometry succeeded WITHOUT `textAnchors`, enrich exact EasyEDA Pro text anchors
+  //     (position & alignment of Designator / Name) from `.esym` source once (cached per symbol!)
+  //     so sandbox text placement & obstacle avoidance match the real EasyEDA Pro canvas 1:1.
+  if (geom && (!geom.textAnchors || geom.textAnchors.length === 0)) {
+    const enrichLibs = matchedLibForGeom
+      ? [matchedLibForGeom, ...candidateLibs.filter((l) => l !== matchedLibForGeom)]
+      : candidateLibs;
+    for (const lib of enrichLibs) {
+      try {
+        const source = await bridge.callEda(
+          'lib_Symbol.getDocumentSource',
+          lib ? [symbolUuid, lib] : [symbolUuid],
+          4000,
+        );
+        if (typeof source === 'string' && source) {
+          const parsedEsym = parseEsymGeometry(symbolUuid, source, subPartName);
+          if (parsedEsym?.textAnchors && parsedEsym.textAnchors.length > 0) {
+            geom = { ...geom, textAnchors: parsedEsym.textAnchors };
+            break;
+          }
+        }
+      } catch {
+        // Optional enrichment
+      }
     }
   }
 
@@ -3013,10 +3215,343 @@ export function estimateSchematicTextBBox(x: number, y: number, content: string,
   };
 }
 
+export function mapEdaTextAlignMode(
+  mode: unknown,
+): { alignHorizontal: 'left' | 'center' | 'right'; alignVertical: 'top' | 'middle' | 'bottom' } | undefined {
+  if (typeof mode === 'number') {
+    switch (mode) {
+      case 1:
+        return { alignHorizontal: 'left', alignVertical: 'top' };
+      case 2:
+        return { alignHorizontal: 'left', alignVertical: 'middle' };
+      case 3:
+        return { alignHorizontal: 'left', alignVertical: 'bottom' };
+      case 4:
+        return { alignHorizontal: 'center', alignVertical: 'top' };
+      case 5:
+        return { alignHorizontal: 'center', alignVertical: 'middle' };
+      case 6:
+        return { alignHorizontal: 'center', alignVertical: 'bottom' };
+      case 7:
+        return { alignHorizontal: 'right', alignVertical: 'top' };
+      case 8:
+        return { alignHorizontal: 'right', alignVertical: 'middle' };
+      case 9:
+        return { alignHorizontal: 'right', alignVertical: 'bottom' };
+      default:
+        return undefined;
+    }
+  }
+  if (typeof mode === 'string') {
+    const up = mode.trim().toUpperCase();
+    if (!up) return undefined;
+    if (up === 'CENTER') return { alignHorizontal: 'center', alignVertical: 'middle' };
+    const h = up.includes('RIGHT') ? 'right' : up.includes('CENTER') ? 'center' : up.includes('LEFT') ? 'left' : undefined;
+    const v = up.includes('TOP') ? 'top' : up.includes('BOTTOM') ? 'bottom' : up.includes('MIDDLE') ? 'middle' : undefined;
+    if (h && v) return { alignHorizontal: h, alignVertical: v };
+  }
+  return undefined;
+}
+
+export function computeAnchoredTextBBox(
+  x: number,
+  y: number,
+  text: string,
+  alignHorizontal: 'left' | 'center' | 'right' = 'left',
+  alignVertical: 'top' | 'middle' | 'bottom' = 'bottom',
+  fontSize = 10,
+  rotation = 0,
+): BBox {
+  const cleanLen = Math.max(1, text.trim().length);
+  const charW = Math.max(4, fontSize * 0.58);
+  const w = Math.min(200, Math.max(16, Math.ceil(cleanLen * charW) + 3));
+  const h = Math.max(10, fontSize * 1.15);
+
+  let lx0 = 0;
+  if (alignHorizontal === 'center') lx0 = -w / 2;
+  else if (alignHorizontal === 'right') lx0 = -w;
+  const lx1 = lx0 + w;
+
+  let ly0 = 0;
+  if (alignVertical === 'middle') ly0 = -h / 2;
+  else if (alignVertical === 'top') ly0 = -h;
+  const ly1 = ly0 + h;
+
+  const deg = ((Math.round(rotation) % 360) + 360) % 360;
+  if (deg === 0) {
+    return {
+      minX: roundHalf(x + lx0),
+      minY: roundHalf(y + ly0),
+      maxX: roundHalf(x + lx1),
+      maxY: roundHalf(y + ly1),
+    };
+  }
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const corners = [
+    [lx0, ly0],
+    [lx1, ly0],
+    [lx1, ly1],
+    [lx0, ly1],
+  ].map(([dx, dy]) => ({
+    x: x + dx * cos - dy * sin,
+    y: y + dx * sin + dy * cos,
+  }));
+  return {
+    minX: roundHalf(Math.min(...corners.map((c) => c.x))),
+    minY: roundHalf(Math.min(...corners.map((c) => c.y))),
+    maxX: roundHalf(Math.max(...corners.map((c) => c.x))),
+    maxY: roundHalf(Math.max(...corners.map((c) => c.y))),
+  };
+}
+
+export interface ComponentTextLayoutExtras {
+  originX?: number;
+  originY?: number;
+  rotation?: number;
+  mirror?: boolean;
+  textAnchors?: ReadonlyArray<SymbolTextAnchor>;
+  /** Actual live attribute primitives read from EasyEDA Pro `sch_PrimitiveAttribute.getAll()` */
+  liveLabels?: ReadonlyArray<ResolvedComponentTextLabel>;
+  /** World-space pins (used for pin-free-side fallback on 3-pin parts when no anchors/live labels exist) */
+  pins?: ReadonlyArray<{ x: number; y: number; rotation: number }>;
+}
+
+function transformTextAnchorToWorld(
+  anchor: SymbolTextAnchor,
+  originX: number,
+  originY: number,
+  compRotation: number,
+  mirror: boolean,
+): {
+  x: number;
+  y: number;
+  rotation: number;
+  alignHorizontal: 'left' | 'center' | 'right';
+  alignVertical: 'top' | 'middle' | 'bottom';
+} {
+  const pos = transformLocalPoint(anchor.x, anchor.y, originX, originY, compRotation, mirror);
+  const rotNorm = normalizeRotation90(compRotation);
+  const rawH = anchor.alignHorizontal ?? 'left';
+  const rawV = anchor.alignVertical ?? 'bottom';
+
+  // Transform alignment outward-direction vector through mirror + CCW rotation so text stays clear of the body
+  let dx = rawH === 'left' ? 1 : rawH === 'right' ? -1 : 0;
+  let dy = rawV === 'bottom' ? 1 : rawV === 'top' ? -1 : 0;
+  if (mirror) dx = -dx;
+  const rVec = rotatePointCCW(dx, dy, rotNorm);
+  const alignHorizontal: 'left' | 'center' | 'right' =
+    rVec.x > 0.1 ? 'left' : rVec.x < -0.1 ? 'right' : 'center';
+  const alignVertical: 'top' | 'middle' | 'bottom' =
+    rVec.y > 0.1 ? 'bottom' : rVec.y < -0.1 ? 'top' : 'middle';
+
+  // Keep rendered text upright (0° or 90°) matching EasyEDA Pro schematic readability convention
+  let worldRot = (((Math.round(anchor.rotation + (mirror ? -rotNorm : rotNorm)) % 360) + 360) % 360);
+  if (worldRot === 180) worldRot = 0;
+  else if (worldRot === 270) worldRot = 90;
+
+  return { x: pos.x, y: pos.y, rotation: worldRot, alignHorizontal, alignVertical };
+}
+
+function buildFallbackTextLabels(
+  bodyBBox: BBox,
+  fullBBox: BBox,
+  pinCount: number,
+  refText: string,
+  valueText: string,
+  pins?: ReadonlyArray<{ x: number; y: number; rotation: number }>,
+): ResolvedComponentTextLabel[] {
+  const labels: ResolvedComponentTextLabel[] = [];
+  const cy = roundHalf((bodyBBox.minY + bodyBBox.maxY) / 2);
+  const cx = roundHalf((bodyBBox.minX + bodyBBox.maxX) / 2);
+  const pushLabel = (
+    key: string,
+    text: string,
+    x: number,
+    y: number,
+    alignHorizontal: 'left' | 'center' | 'right',
+    alignVertical: 'top' | 'middle' | 'bottom',
+  ) => {
+    const t = text.trim();
+    if (!t) return;
+    labels.push({
+      key,
+      text: t,
+      x: roundHalf(x),
+      y: roundHalf(y),
+      rotation: 0,
+      alignHorizontal,
+      alignVertical,
+      bbox: computeAnchoredTextBBox(x, y, t, alignHorizontal, alignVertical, 10, 0),
+    });
+  };
+
+  // Same-side 2-pin headers/connectors (e.g. 1x2P PZ254V-11-02P with both pins on left/right)
+  // place Designator & Name LEFT-aligned like multi-pin ICs/connectors, NOT centered like a horizontal resistor!
+  const isSameSide2PinHeader =
+    pinCount === 2 &&
+    pins !== undefined &&
+    pins.length === 2 &&
+    normalizeRotation90(pins[0].rotation) === normalizeRotation90(pins[1].rotation);
+
+  if (pinCount === 2 && !isSameSide2PinHeader) {
+    const isVert = fullBBox.maxY - fullBBox.minY > fullBBox.maxX - fullBBox.minX;
+    if (isVert) {
+      const lx = bodyBBox.maxX + 4;
+      if (valueText.trim()) {
+        pushLabel('Designator', refText, lx, cy + 5, 'left', 'middle');
+        pushLabel('Name', valueText, lx, cy - 6, 'left', 'middle');
+      } else {
+        pushLabel('Designator', refText, lx, cy, 'left', 'middle');
+      }
+      return labels;
+    }
+    pushLabel('Designator', refText, cx, bodyBBox.maxY + 2, 'center', 'bottom');
+    pushLabel('Name', valueText, cx, bodyBBox.minY - 2, 'center', 'top');
+    return labels;
+  }
+
+  // 3-pin parts with pins on BOTH top and bottom (e.g. NPN/PNP BJT or MOSFET): place labels on the pin-free side
+  if (pinCount === 3 && pins && pins.length >= 3) {
+    const hasTop = pins.some((p) => normalizeRotation90(p.rotation) === 90);
+    const hasBot = pins.some((p) => normalizeRotation90(p.rotation) === 270);
+    const hasRight = pins.some((p) => normalizeRotation90(p.rotation) === 0);
+    const hasLeft = pins.some((p) => normalizeRotation90(p.rotation) === 180);
+    if (hasTop && hasBot && !hasRight) {
+      const lx = bodyBBox.maxX + 4;
+      if (valueText.trim()) {
+        pushLabel('Designator', refText, lx, cy + 5, 'left', 'middle');
+        pushLabel('Name', valueText, lx, cy - 6, 'left', 'middle');
+      } else {
+        pushLabel('Designator', refText, lx, cy, 'left', 'middle');
+      }
+      return labels;
+    }
+    if (hasTop && hasBot && !hasLeft) {
+      const lx = bodyBBox.minX - 4;
+      if (valueText.trim()) {
+        pushLabel('Designator', refText, lx, cy + 5, 'right', 'middle');
+        pushLabel('Name', valueText, lx, cy - 6, 'right', 'middle');
+      } else {
+        pushLabel('Designator', refText, lx, cy, 'right', 'middle');
+      }
+      return labels;
+    }
+  }
+
+  // Multi-pin IC / connector: Ref above top edge, Value/Part below bottom edge
+  pushLabel('Designator', refText, bodyBBox.minX, bodyBBox.maxY + 2, 'left', 'bottom');
+  pushLabel('Name', valueText, bodyBBox.minX, bodyBBox.minY - 2, 'left', 'top');
+  return labels;
+}
+
+/**
+ * Single authoritative resolver for a component's rendered schematic text labels (position, rotation,
+ * alignment, and world bbox). Priority:
+ * 1. Live `sch_PrimitiveAttribute.getAll()` labels (100% EasyEDA Pro ground truth).
+ * 2. Symbol `textAnchors` from `lib_Symbol.getGeometry()` or `.esym` fallback (note: rotated vertical
+ *    2-pin passives follow EasyEDA Pro's stacked-right convention instead of splitting left/right).
+ * 3. Deterministic fallback (vertical 2-pin right-side, BJT/MOSFET 3-pin pin-free side, else top/bottom).
+ */
+export function resolveComponentTextLabels(
+  bodyBBox: BBox,
+  fullBBox: BBox,
+  pinCount: number,
+  refText = '',
+  valueText = '',
+  extras?: ComponentTextLayoutExtras,
+): ResolvedComponentTextLabel[] {
+  if (extras?.liveLabels && extras.liveLabels.length > 0) {
+    return extras.liveLabels.map((lbl) => ({ ...lbl, bbox: { ...lbl.bbox } }));
+  }
+
+  const anchors = extras?.textAnchors;
+  const originX = extras?.originX;
+  const originY = extras?.originY;
+  const compRot = normalizeRotation90(extras?.rotation ?? 0);
+  const mirror = Boolean(extras?.mirror);
+
+  if (anchors && anchors.length > 0 && originX !== undefined && originY !== undefined) {
+    const isVert2Pin =
+      pinCount === 2 && fullBBox.maxY - fullBBox.minY > fullBBox.maxX - fullBBox.minX;
+    // EasyEDA Pro places rotated vertical 2-pin passive labels stacked on the right (horizontal upright)
+    if (isVert2Pin && (compRot !== 0 || mirror)) {
+      return buildFallbackTextLabels(bodyBBox, fullBBox, pinCount, refText, valueText, extras?.pins);
+    }
+
+    const visible = anchors.filter((a) => a.valueVisible !== false);
+    const desAnchor = visible.find((a) => a.key.trim().toLowerCase() === 'designator');
+    const nameAnchor = visible.find((a) => a.key.trim().toLowerCase() === 'name');
+    const valAnchor = visible.find((a) => a.key.trim().toLowerCase() === 'value');
+    const secondaryAnchor =
+      nameAnchor && valAnchor
+        ? valAnchor.valueVisible === true && nameAnchor.valueVisible !== true
+          ? valAnchor
+          : nameAnchor
+        : nameAnchor ?? valAnchor;
+
+    const labels: ResolvedComponentTextLabel[] = [];
+    const pushFromAnchor = (anchor: SymbolTextAnchor, text: string) => {
+      const t = text.trim();
+      if (!t) return;
+      const world = transformTextAnchorToWorld(anchor, originX, originY, compRot, mirror);
+      const fontSize = anchor.fontSize && anchor.fontSize > 0 ? anchor.fontSize : 10;
+      labels.push({
+        key: anchor.key,
+        text: t,
+        x: world.x,
+        y: world.y,
+        rotation: world.rotation,
+        alignHorizontal: world.alignHorizontal,
+        alignVertical: world.alignVertical,
+        ...(anchor.fontSize ? { fontSize: anchor.fontSize } : {}),
+        bbox: computeAnchoredTextBBox(
+          world.x,
+          world.y,
+          t,
+          world.alignHorizontal,
+          world.alignVertical,
+          fontSize,
+          world.rotation,
+        ),
+      });
+    };
+
+    if (desAnchor) pushFromAnchor(desAnchor, refText);
+    if (secondaryAnchor) pushFromAnchor(secondaryAnchor, valueText);
+
+    // If symbol provided ONLY Designator (no Name/Value anchor at all), still reserve space for valueText
+    if (desAnchor && !secondaryAnchor && valueText.trim()) {
+      const desLbl = labels[0];
+      const belowY = desLbl ? roundHalf(desLbl.y - 11) : roundHalf(bodyBBox.minY - 2);
+      const vt = valueText.trim();
+      const vx = desLbl ? desLbl.x : bodyBBox.minX;
+      const vh = desLbl ? desLbl.alignHorizontal : 'left';
+      const vv = desLbl ? desLbl.alignVertical : 'top';
+      const vrot = desLbl ? desLbl.rotation : 0;
+      labels.push({
+        key: 'Name',
+        text: vt,
+        x: vx,
+        y: belowY,
+        rotation: vrot,
+        alignHorizontal: vh,
+        alignVertical: vv,
+        bbox: computeAnchoredTextBBox(vx, belowY, vt, vh, vv, 10, vrot),
+      });
+    }
+
+    if (labels.length > 0) return labels;
+  }
+
+  return buildFallbackTextLabels(bodyBBox, fullBBox, pinCount, refText, valueText, extras?.pins);
+}
+
 /**
  * Single authoritative estimator for a component's RefDes & Value text boxes in EasyEDA Pro units.
- * - Vertical 2-pin passives: stacked Ref + Value immediately to the right of `bodyBBox`.
- * - Horizontal 2-pin passives & multi-pin ICs/connectors: Ref above top edge, Value below bottom edge.
+ * Prefers live `sch_PrimitiveAttribute` labels or symbol `textAnchors` when supplied via `extras`,
+ * falling back to vertical 2-pin right-side / 3-pin pin-free-side / top-and-bottom boxes.
  */
 export function estimateComponentTextBBoxes(
   bodyBBox: BBox,
@@ -3024,12 +3559,36 @@ export function estimateComponentTextBBoxes(
   pinCount: number,
   refText?: string,
   valueText?: string,
+  extras?: ComponentTextLayoutExtras,
 ): BBox[] {
+  if (
+    (extras?.liveLabels && extras.liveLabels.length > 0) ||
+    (extras?.textAnchors &&
+      extras.textAnchors.length > 0 &&
+      extras.originX !== undefined &&
+      extras.originY !== undefined)
+  ) {
+    return resolveComponentTextLabels(
+      bodyBBox,
+      fullBBox,
+      pinCount,
+      refText ?? '',
+      valueText ?? '',
+      extras,
+    ).map((l) => l.bbox);
+  }
+
   const charW = 5.8;
   const refLen = (refText ?? '').trim().length;
   const valLen = (valueText ?? '').trim().length;
 
-  if (pinCount === 2) {
+  const isSameSide2PinHeaderEst =
+    pinCount === 2 &&
+    extras?.pins !== undefined &&
+    extras.pins.length === 2 &&
+    normalizeRotation90(extras.pins[0].rotation) === normalizeRotation90(extras.pins[1].rotation);
+
+  if (pinCount === 2 && !isSameSide2PinHeaderEst) {
     const isVert = fullBBox.maxY - fullBBox.minY > fullBBox.maxX - fullBBox.minX;
     if (isVert) {
       const estW = Math.min(120, Math.max(34, Math.ceil(Math.max(refLen, valLen) * charW) + 4));
@@ -3061,6 +3620,18 @@ export function estimateComponentTextBBoxes(
     ];
   }
 
+  // 3-pin parts with pins on BOTH top and bottom (e.g. BJT/MOSFET) place labels on the pin-free side
+  if (pinCount === 3 && extras?.pins && extras.pins.length >= 3) {
+    return buildFallbackTextLabels(
+      bodyBBox,
+      fullBBox,
+      pinCount,
+      refText ?? '',
+      valueText ?? '',
+      extras.pins,
+    ).map((l) => l.bbox);
+  }
+
   // Multi-pin IC / connector: Ref above top edge, Value/Part below bottom edge
   const bodyW = Math.max(20, bodyBBox.maxX - bodyBBox.minX);
   const refW = Math.min(140, Math.max(28, refLen > 0 ? Math.ceil(refLen * charW) + 4 : Math.min(bodyW, 40)));
@@ -3088,6 +3659,7 @@ export interface DraftEnvelopeOptions {
   hasGndFlag?: boolean;
   /** Optional pin-attached power/GND clearance when planning slots before wiring */
   maxLabelLen?: number;
+  textExtras?: ComponentTextLayoutExtras;
 }
 
 /**
@@ -3103,7 +3675,14 @@ export function estimateDraftComponentEnvelope(
 ): BBox {
   const boxes: BBox[] = [
     fullBBox,
-    ...estimateComponentTextBBoxes(bodyBBox, fullBBox, pinCount, opts.refText, opts.valueText),
+    ...estimateComponentTextBBoxes(
+      bodyBBox,
+      fullBBox,
+      pinCount,
+      opts.refText,
+      opts.valueText,
+      opts.textExtras,
+    ),
   ];
   const merged = mergeBBoxes(boxes) ?? fullBBox;
   const topExtra = opts.hasPowerFlag ? 24 : 0;
@@ -3247,4 +3826,44 @@ export function countWireCrossingSites(
     total_wire_segments: totalSegs,
     crossing_ratio: totalSegs > 0 ? Number((totalSites / totalSegs).toFixed(4)) : 0,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Native EasyEDA Pro Short-Circuit Flag (`short_symbol`) Logical Ref Registry
+// EasyEDA Pro's `createShortCircuitFlag` creates a zero-BOM `short_symbol` without
+// a `designator` property on canvas; this registry preserves logical `SH1`/`SH2`
+// mapping across placement, `eda_sch_connect`, `eda_component_pins`, `edit`, and `tidy`.
+// ---------------------------------------------------------------------------
+
+const shortFlagRefByPid = new Map<string, string>();
+
+export function registerShortFlagRef(primitiveId: string, ref: string): void {
+  const pid = primitiveId.trim();
+  const cleanRef = ref.trim();
+  if (!pid || !cleanRef) return;
+  shortFlagRefByPid.set(pid, cleanRef);
+}
+
+export function resolveShortFlagRef(primitiveId: string): string | undefined {
+  const pid = primitiveId.trim();
+  return pid ? shortFlagRefByPid.get(pid) : undefined;
+}
+
+export function remapShortFlagRef(
+  oldPid: string,
+  newPid: string,
+  overrideRef?: string,
+): string | undefined {
+  const oldKey = oldPid.trim();
+  const newKey = newPid.trim();
+  const prev = oldKey ? shortFlagRefByPid.get(oldKey) : undefined;
+  const next = overrideRef?.trim() || prev;
+  if (oldKey) shortFlagRefByPid.delete(oldKey);
+  if (newKey && next) shortFlagRefByPid.set(newKey, next);
+  return next;
+}
+
+export function unregisterShortFlagRef(primitiveId: string): void {
+  const pid = primitiveId.trim();
+  if (pid) shortFlagRefByPid.delete(pid);
 }

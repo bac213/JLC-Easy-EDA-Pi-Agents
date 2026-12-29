@@ -4,6 +4,7 @@ import {
   bboxesOverlap,
   computeSheetSafeAreaLive,
   dirVectorFromRotation,
+  estimateComponentTextBBoxes,
   normalizeRotation90,
   type PlacedObstacle,
   type Point2D,
@@ -119,6 +120,10 @@ export interface PendingFlagTask {
   lockOrientation?: boolean;
   forcedDir?: 0 | 90 | 180 | 270;
   explicitGroup: boolean;
+  /** Axis of the target wire segment when anchored via `on_wire` (prevents vertical wire piercing upright power T-bar). */
+  onWireAxis?: 'H' | 'V';
+  /** True when coalesced into a vertical multi-pin power/GND rail along one horizontal side of a single IC/connector. */
+  isMultiPinSideRail?: boolean;
 }
 
 export interface PreparedSinglePort {
@@ -198,6 +203,10 @@ export interface ConnectCtx {
   pendingFlagTasks: PendingFlagTask[];
   coalescedFlagTasks: PendingFlagTask[];
   signalPorts: PortSpecInput[];
+  /** Reserved inner corridor width (from pin tips) per `${primitiveId}:${rot}` horizontal side for vertical power/GND rails. */
+  reservedPowerRailCorridorBySide: Map<string, number>;
+  /** Coord keys (`x,y`) of flag pins still waiting to be placed in Stage 3 (guards local-gap rail flag placement). */
+  pendingFlagPinCoordKeys: Set<string>;
 }
 
 export const samePt = (a: Point2D, b: Point2D): boolean =>
@@ -521,6 +530,8 @@ export async function initConnectContext(
     pendingFlagTasks: [],
     coalescedFlagTasks: [],
     signalPorts: [],
+    reservedPowerRailCorridorBySide: new Map(),
+    pendingFlagPinCoordKeys: new Set(),
   };
 
   // Expand declarative multi-pin signal nets (`nets: [{ net, pins }]`) into MST wire pairs before routing
@@ -670,41 +681,26 @@ export async function initConnectContext(
   }
 
   // Soft penalty boxes around silkscreen ref/value text so A* routes around labels cleanly
-  // (vertical 2-pin right-side text, horizontal 2-pin top/bottom ref/value text, and multi-pin bottom model text)
+  // (single source of truth: live `sch_PrimitiveAttribute` > symbol `textAnchors` > fallback).
   for (const obs of obstacles) {
-    if (obs.pinCount === 2) {
-      const isVert = obs.fullBBox.maxY - obs.fullBBox.minY > obs.fullBBox.maxX - obs.fullBBox.minX;
-      if (isVert) {
-        ctx.textSoftBoxes.push({
-          minX: obs.bodyBBox.maxX + 2,
-          maxX: obs.bodyBBox.maxX + 36,
-          minY: obs.bodyBBox.minY,
-          maxY: obs.bodyBBox.maxY,
-        });
-      } else {
-        const cx = (obs.bodyBBox.minX + obs.bodyBBox.maxX) / 2;
-        ctx.textSoftBoxes.push(
-          {
-            minX: cx - 20,
-            maxX: cx + 20,
-            minY: obs.bodyBBox.maxY + 1,
-            maxY: obs.bodyBBox.maxY + 14,
-          },
-          {
-            minX: cx - 26,
-            maxX: cx + 26,
-            minY: obs.bodyBBox.minY - 14,
-            maxY: obs.bodyBBox.minY - 1,
-          },
-        );
-      }
-    } else if (obs.pinCount >= 3) {
-      ctx.textSoftBoxes.push({
-        minX: obs.bodyBBox.minX - 6,
-        maxX: obs.bodyBBox.maxX + 40,
-        minY: obs.bodyBBox.minY - 14,
-        maxY: obs.bodyBBox.minY - 1,
-      });
+    const tboxes = estimateComponentTextBBoxes(
+      obs.bodyBBox,
+      obs.fullBBox,
+      obs.pinCount,
+      obs.ref,
+      obs.displayValue,
+      {
+        originX: obs.x,
+        originY: obs.y,
+        rotation: obs.rotation,
+        mirror: obs.mirror,
+        textAnchors: obs.textAnchors,
+        liveLabels: obs.textLabels,
+        pins: obs.pins,
+      },
+    );
+    for (const tb of tboxes) {
+      ctx.textSoftBoxes.push(tb);
     }
   }
 

@@ -153,61 +153,148 @@ export async function renameSchematicPageVerified(
 
   let lastActualName = '';
   let lastApiDetail = '';
+  let closedTabToReopen = false;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await waitForProjectTreeReady(bridge, 8000);
-    let renameOk = false;
+  const findOpenTabId = async (expectedName: string): Promise<string> => {
     try {
-      const res = await bridge.callEda(
-        'dmt_Schematic.modifySchematicPageName',
-        [pageUuid, desired],
-        8000,
-      );
-      lastApiDetail = `ret=${String(res)}`;
-      // Treat undefined as legacy/mock success; explicit false means rename was rejected!
-      renameOk = res !== false;
-    } catch (err) {
-      renameOk = false;
-      lastApiDetail = `err=${err instanceof Error ? err.message : String(err)}`;
+      const curDoc = (await bridge.callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 4000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (curDoc && str(curDoc.uuid) === pageUuid && str(curDoc.tabId)) {
+        return str(curDoc.tabId);
+      }
+    } catch {
+      // Fall through to split-screen tree inspection
+    }
+    try {
+      const tree = (await bridge.callEda('dmt_EditorControl.getSplitScreenTree', [], 4000)) as
+        | Record<string, unknown>
+        | undefined;
+      if (!tree || typeof tree !== 'object') return '';
+      const matchedByUuid: string[] = [];
+      const matchedByTitle: string[] = [];
+      const wantTitle = expectedName.trim().toLowerCase();
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== 'object') return;
+        const rec = node as Record<string, unknown>;
+        if (Array.isArray(rec.tabs)) {
+          for (const t of rec.tabs) {
+            if (!t || typeof t !== 'object') continue;
+            const tab = t as Record<string, unknown>;
+            const tid = str(tab.tabId);
+            if (!tid) continue;
+            if (str(tab.uuid) === pageUuid || str(tab.documentUuid) === pageUuid) {
+              matchedByUuid.push(tid);
+            } else if (wantTitle && str(tab.title).trim().toLowerCase() === wantTitle) {
+              matchedByTitle.push(tid);
+            }
+          }
+        }
+        if (Array.isArray(rec.children)) {
+          for (const ch of rec.children) walk(ch);
+        }
+      };
+      walk(tree);
+      if (matchedByUuid.length > 0) return matchedByUuid[0];
+      // Only use title match if unambiguous across all open tabs
+      if (matchedByTitle.length === 1) return matchedByTitle[0];
+    } catch {
+      // Not available on older clients / unit test mocks
+    }
+    return '';
+  };
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await waitForProjectTreeReady(bridge, 8000);
+      let renameOk = false;
+      try {
+        const res = await bridge.callEda(
+          'dmt_Schematic.modifySchematicPageName',
+          [pageUuid, desired],
+          8000,
+        );
+        lastApiDetail = `ret=${String(res)}`;
+        // Treat undefined as legacy/mock success; explicit false means rename was rejected!
+        renameOk = res !== false;
+      } catch (err) {
+        renameOk = false;
+        lastApiDetail = `err=${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      await waitForProjectTreeReady(bridge, 8000);
+
+      // When EasyEDA Pro accepted the rename (`res !== false`), poll patiently for up to 2.75s
+      // (empirically takes ~450-1200ms on cloud/team projects) before retrying the write!
+      const maxPolls = renameOk ? 11 : 1;
+      for (let poll = 0; poll < maxPolls; poll++) {
+        const snap = await readCurrentName();
+        if (!snap.known || !snap.exists) {
+          if (renameOk) return { ok: true, actualName: desired };
+          break;
+        }
+        lastActualName = snap.name;
+        if (lastActualName.toLowerCase() === desired.toLowerCase()) {
+          return { ok: true, actualName: lastActualName };
+        }
+        if (poll + 1 < maxPolls) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+
+      if (attempt === 0 && !renameOk) {
+        // Escalation 1: save any dirty schematic state first; if the target page is currently open in a tab,
+        // safely close it (ONLY after save succeeds!) so `modifySchematicPageName` runs on an un-locked closed page
+        // (matching EasyEDA Pro's official SDK example). Otherwise open+activate it.
+        let closedTargetTab = false;
+        const openTabId = await findOpenTabId(lastActualName);
+        if (openTabId) {
+          const saved = await bridge.callEda('sch_Document.save', [], 6000).catch(() => false);
+          if (saved !== false) {
+            const closed = await bridge
+              .callEda('dmt_EditorControl.closeDocument', [openTabId], 6000)
+              .catch(() => false);
+            if (closed !== false) {
+              closedTargetTab = true;
+              closedTabToReopen = true;
+            }
+          }
+        }
+        if (!closedTargetTab) {
+          await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
+          await bridge
+            .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 5000], 6000)
+            .catch(() => {});
+          await bridge.callEda('sch_Document.save', [], 6000).catch(() => {});
+        }
+        await new Promise((r) => setTimeout(r, 400));
+      } else if (attempt === 1) {
+        if (!renameOk) {
+          // Escalation 2: try the active-open + saved state so both closed-tab and open-tab paths are covered
+          await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
+          await bridge
+            .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 5000], 6000)
+            .catch(() => {});
+          await bridge.callEda('sch_Document.save', [], 6000).catch(() => {});
+          closedTabToReopen = false;
+        }
+        await new Promise((r) => setTimeout(r, 800));
+      }
     }
 
-    await waitForProjectTreeReady(bridge, 8000);
-
-    // When EasyEDA Pro accepted the rename (`res !== false`), poll patiently for up to 2.75s
-    // (empirically takes ~450-1200ms on cloud/team projects) before retrying the write!
-    const maxPolls = renameOk ? 11 : 1;
-    for (let poll = 0; poll < maxPolls; poll++) {
-      const snap = await readCurrentName();
-      if (!snap.known || !snap.exists) {
-        if (renameOk) return { ok: true, actualName: desired };
-        break;
-      }
-      lastActualName = snap.name;
-      if (lastActualName.toLowerCase() === desired.toLowerCase()) {
-        return { ok: true, actualName: lastActualName };
-      }
-      if (poll + 1 < maxPolls) {
-        await new Promise((r) => setTimeout(r, 250));
-      }
-    }
-
-    if (attempt < 2) {
-      if (!renameOk) {
-        // EasyEDA Pro may reject modifySchematicPageName when the target page tab is not yet active/open
-        await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
-        await bridge
-          .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 5000], 6000)
-          .catch(() => {});
-      }
-      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    return {
+      ok: false,
+      actualName: lastActualName || undefined,
+      error: `重命名原理图页失败：期望 "${desired}"，工程树回读仍为 "${lastActualName || '未知'}"（pageUuid=${pageUuid}${lastApiDetail ? `, ${lastApiDetail}` : ''}）`,
+    };
+  } finally {
+    if (closedTabToReopen) {
+      await bridge.callEda('dmt_EditorControl.openDocument', [pageUuid], 8000).catch(() => {});
+      await bridge
+        .callEda('dmt_EditorControl.waitForDocumentReady', [pageUuid, 5000], 6000)
+        .catch(() => {});
     }
   }
-
-  return {
-    ok: false,
-    actualName: lastActualName || undefined,
-    error: `重命名原理图页失败：期望 "${desired}"，工程树回读仍为 "${lastActualName || '未知'}"（pageUuid=${pageUuid}${lastApiDetail ? `, ${lastApiDetail}` : ''}）`,
-  };
 }
 
 export interface SchematicPageTitleBlockFieldPatch {
@@ -970,16 +1057,16 @@ export async function ensureOrCreateSchematicPage(
   if (!newPageUuid) {
     return { ok: false, error: 'dmt_Schematic.createSchematicPage 未返回新页 UUID' };
   }
-  // Wait for the newly created page to settle in the project tree & editor tab BEFORE renaming
-  // (avoids EasyEDA Pro async tree clobbering immediate renames right after createSchematicPage)
+  // Wait for the newly created page to settle in the project tree, then rename BEFORE opening the tab
+  // (matches EasyEDA Pro's official SDK example and avoids open-tab / dirty-doc lock rejections on 12+ page projects).
   await waitForSchematicPageInTree(bridge, newPageUuid, 3500);
+  await new Promise((r) => setTimeout(r, 350));
+
+  const renamed = await renameSchematicPageVerified(bridge, newPageUuid, desired);
   await bridge.callEda('dmt_EditorControl.openDocument', [newPageUuid], 10000).catch(() => {});
   await bridge
     .callEda('dmt_EditorControl.waitForDocumentReady', [newPageUuid, 8000], 9000)
     .catch(() => {});
-  await new Promise((r) => setTimeout(r, 350));
-
-  const renamed = await renameSchematicPageVerified(bridge, newPageUuid, desired);
   const pageConfig = await applyPageDefaultsBestEffort(newPageUuid, effectiveNewPageProps);
   clearNetlistCache();
   if (!renamed.ok) {

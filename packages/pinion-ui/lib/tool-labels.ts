@@ -45,6 +45,7 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   subsession: "子会话派发与门禁验收",
   ask_user: "请求用户决策",
   // 扩展侧 label 按角色动态（orchestrator / selection / audit / script），前端无法判定角色，给通用名
+  eda_sync_module_blueprint: "同步回写模块蓝图 (circuit.yaml，审计锁死 BOM)",
   submit_artifact: "提交模块产物或审计报告",
   eda_pcb_overview: "读取 PCB 窗口与板级概览（只读）",
   eda_pcb_handoff_scan: "扫描原理图契约与 PCB 网表以生成交接档案（S4）",

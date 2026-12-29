@@ -16,6 +16,7 @@ import {
   type PlacedObstacle,
   type Point2D,
   pointOnSegment,
+  registerShortFlagRef,
   resolveSubPartShorthand,
   roundHalf,
   SCHEMATIC_GRID,
@@ -49,6 +50,7 @@ import {
 } from '../schNeuralAdvisor.js';
 import { getCachedDraftBlueprint, resolveDraftPageCacheKey, storeCachedDraftBlueprint } from './blueprintCache.js';
 import {
+  buildShortFlagResolvedDevice,
   collectPageGeometryContext,
   computeAlignDesiredPin,
   computeSuggestedPreviewStart,
@@ -59,6 +61,7 @@ import {
   findPlacedPin,
   formatCompactPin,
   inferBBoxesFromPins,
+  isShortFlagSpec,
   LCSC_SYSTEM_LIBRARY_UUID,
   lookupPinInMap,
   normalizeLcscId,
@@ -72,6 +75,7 @@ import {
   resolveDevicesAndGeometries,
   resolvePassiveDisplayName,
   sanitizePassiveDisplayValue,
+  SHORT_CIRCUIT_FLAG_GEOMETRY,
   snapGrid,
   str,
 } from './geometryAndDevices.js';
@@ -95,6 +99,7 @@ export async function placeSchematicComponents(
   const { byLcsc, byDeviceUuid, lcscRpcErrors } = await resolveDevicesAndGeometries(bridge, comps);
 
   const lookupDevice = (spec: PlaceComponentInput): ResolvedDeviceInfo | undefined => {
+    if (isShortFlagSpec(spec)) return buildShortFlagResolvedDevice();
     const lcsc = spec.lcsc ? normalizeLcscId(spec.lcsc) : undefined;
     if (lcsc && byLcsc.has(lcsc)) return byLcsc.get(lcsc);
     if (spec.eda_device_uuid?.trim() && byDeviceUuid.has(spec.eda_device_uuid.trim())) {
@@ -604,7 +609,7 @@ export async function placeSchematicComponents(
     }
 
     const hardCollisions = checkHardPlacementCollisions(preCtx.obstacles, proposedObstacles, preSafeArea);
-    // Also block placing a new component body directly on top of an existing wire (e.g. D3 straddling VBUS!)
+    // Also block placing a new component body OR pin leads directly on top of an existing wire (e.g. D3 straddling VBUS or R81 straddling VCC_SDIO!)
     if (Array.isArray(preWiresRaw) && preWiresRaw.length > 0) {
       const existingWireSegs: Array<[Point2D, Point2D]> = [];
       for (const rw of preWiresRaw as Array<Record<string, unknown>>) {
@@ -614,10 +619,66 @@ export async function placeSchematicComponents(
       }
       if (existingWireSegs.length > 0) {
         for (const prop of proposedObstacles) {
-          const hit = existingWireSegs.find(([wa, wb]) => segmentIntersectsRect(wa, wb, prop.bodyBBox));
+          const shrunkFull: BBox = {
+            minX: prop.fullBBox.minX + 1,
+            minY: prop.fullBBox.minY + 1,
+            maxX: prop.fullBBox.maxX - 1,
+            maxY: prop.fullBBox.maxY - 1,
+          };
+          const hit = existingWireSegs.find(
+            ([wa, wb]) =>
+              segmentIntersectsRect(wa, wb, prop.bodyBBox) ||
+              (shrunkFull.maxX > shrunkFull.minX &&
+                shrunkFull.maxY > shrunkFull.minY &&
+                segmentIntersectsRect(wa, wb, shrunkFull)),
+          );
           if (hit) {
             hardCollisions.push(
-              `压在已有导线上: ${prop.ref} 本体 [${prop.bodyBBox.minX}..${prop.bodyBBox.maxX}, ${prop.bodyBBox.minY}..${prop.bodyBBox.maxY}] 压住了现有导线 (${hit[0].x},${hit[0].y})->(${hit[1].x},${hit[1].y})！请将器件错开至少 20~40 单位以避开导线通道`,
+              `压在已有导线上: ${prop.ref} 本体/引脚 [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 压住了现有导线 (${hit[0].x},${hit[0].y})->(${hit[1].x},${hit[1].y})！请将器件拉远至少 40~80 单位移到空旷区`,
+            );
+          }
+        }
+      }
+    }
+    // Also block placing a new component directly on top of an existing NetPort or NetFlag (e.g. R95 landing on PWR_KEY_L port!)
+    if (preCtx.rawComps.length > 0) {
+      const existingPortOrFlagBoxes: Array<{ label: string; box: BBox }> = [];
+      for (const raw of preCtx.rawComps) {
+        const ct = str(raw.componentType).toLowerCase();
+        if (ct !== 'netport' && ct !== 'netflag') continue;
+        const rx = roundHalf(Number(raw.x ?? 0));
+        const ry = roundHalf(Number(raw.y ?? 0));
+        const rrot = normalizeRotation90(Number(raw.rotation ?? 0));
+        const rnet = str(raw.net) || str(raw.name);
+        if (!rnet || !Number.isFinite(rx) || !Number.isFinite(ry)) continue;
+        if (ct === 'netport') {
+          const subComp = raw.component && typeof raw.component === 'object' ? (raw.component as Record<string, unknown>) : undefined;
+          const compName = str(subComp?.name || raw.name);
+          const pDir = inferPortWireDir(compName, rrot);
+          existingPortOrFlagBoxes.push({
+            label: `端口 ${rnet}`,
+            box: estimatePortBBox(pDir, rx, ry, netPortDeviceHidesName(compName) ? undefined : rnet),
+          });
+        } else {
+          const railKind = classifyPowerOrGroundNet(rnet) ?? 'GND';
+          existingPortOrFlagBoxes.push({
+            label: `旗标 ${rnet}`,
+            box: estimateFlagBBox(railKind, rx, ry, rrot, rnet),
+          });
+        }
+      }
+      if (existingPortOrFlagBoxes.length > 0) {
+        for (const prop of proposedObstacles) {
+          const shrunkFull: BBox = {
+            minX: prop.fullBBox.minX + 1,
+            minY: prop.fullBBox.minY + 1,
+            maxX: prop.fullBBox.maxX - 1,
+            maxY: prop.fullBBox.maxY - 1,
+          };
+          const hitFp = existingPortOrFlagBoxes.find((fp) => bboxesOverlap(shrunkFull, fp.box, true));
+          if (hitFp) {
+            hardCollisions.push(
+              `压在已有${hitFp.label}上: ${prop.ref} [${prop.fullBBox.minX}..${prop.fullBBox.maxX}, ${prop.fullBBox.minY}..${prop.fullBBox.maxY}] 与既有${hitFp.label}重叠！请将器件拉远避开端口/旗标文字区`,
             );
           }
         }
@@ -651,6 +712,7 @@ export async function placeSchematicComponents(
   );
 
   const placed: PlacedItemResult[] = [];
+  const placedShortRefs: string[] = [];
   const placedPinCache = new Map<string, PinLocation[]>();
   const placedGeomMap = new Map<string, SymbolGeometry>();
   const placedMetaMap = new Map<string, { x: number; y: number; rotation: number; mirror: boolean }>();
@@ -771,6 +833,66 @@ export async function placeSchematicComponents(
       // and create(90) stores c.rotation=270), whereas getAll().rotation, modify({ rotation }), and our CCW
       // geometry engine are all COUNTER-CLOCKWISE in +Y-up schematic coordinates.
       const edaCreateRotation = normalizeRotation90((360 - rotation) % 360);
+
+      // Native EasyEDA Pro Short-Circuit Flag (`◇`, zero-BOM net-tie symbol): placed like a 2-pin 0R resistor!
+      if (dev.isShortFlag || isShortFlagSpec(spec)) {
+        const createdShort = (await bridge.callEda(
+          'sch_PrimitiveComponent.createShortCircuitFlag',
+          [x, y, edaCreateRotation, mirror],
+          15000,
+        )) as Record<string, unknown> | undefined;
+        const pid = str(createdShort?.primitiveId);
+        if (!pid) {
+          errors.push(`${ref || 'SHORT'}: sch_PrimitiveComponent.createShortCircuitFlag 未返回 primitiveId`);
+          continue;
+        }
+        knownPartPids.add(pid);
+        const finalRef = ref || pid;
+        if (ref) registerShortFlagRef(pid, ref);
+        placedShortRefs.push(finalRef);
+        let actualPins = await fetchPinsForPrimitive(bridge, pid, finalRef);
+        if (actualPins.length === 0) {
+          actualPins = SHORT_CIRCUIT_FLAG_GEOMETRY.pins.map((lp) => {
+            const wpt = transformLocalPoint(lp.x, lp.y, x, y, rotation, mirror);
+            const pinRot = normalizeRotation90(
+              (mirror && (lp.rotation === 0 || lp.rotation === 180)
+                ? (lp.rotation + 180) % 360
+                : lp.rotation) + rotation,
+            );
+            return {
+              designator: finalRef,
+              primitiveId: pid,
+              pinNumber: lp.pinNumber,
+              pinName: lp.pinName,
+              x: wpt.x,
+              y: wpt.y,
+              rotation: pinRot,
+              pinLength: lp.length,
+            };
+          });
+        }
+        placedPinCache.set(pid, actualPins);
+        registerPinsInMap(sessionPinMap, actualPins);
+        placedGeomMap.set(pid, SHORT_CIRCUIT_FLAG_GEOMETRY);
+        placedMetaMap.set(pid, { x, y, rotation, mirror });
+        placed.push({
+          ref: finalRef,
+          primitive_id: pid,
+          x,
+          y,
+          rotation,
+          ...(explicitRequestedXY && !adoptedDraftRefs.includes(ref)
+            ? {
+                requested_xy: explicitRequestedXY,
+                snapped_delta: explicitSnapDelta,
+                snap_reason: explicitSnapReason,
+              }
+            : {}),
+          pins: [],
+        });
+        continue;
+      }
+
       let created: Record<string, unknown> | undefined;
       try {
         created = (await bridge.callEda(
@@ -1319,6 +1441,11 @@ export async function placeSchematicComponents(
     page: pageCheck.pageName || undefined,
     placed_count: placed.length,
     placed,
+    ...(placedShortRefs.length > 0
+      ? {
+          short_flag_note: `原生短接标志 (${placedShortRefs.join(', ')}) 属于零 BOM/零封装 short_symbol：不进入 BOM/PCB（立创底层 get() 对象上的 addIntoBom/addIntoPcb 仅为非器件基类默认值，请忽略且勿调 modify/重放），实时网表会将两端别名合并为一个主网名属正常行为；后续连线可直接用 ${placedShortRefs[0]}.1 / ${placedShortRefs[0]}.2 或返回引脚坐标。`,
+        }
+      : {}),
     ...(adoptedDraftRefs.length > 0 ? { adopted_draft_slots: Array.from(new Set(adoptedDraftRefs)) } : {}),
     ...(regionRectId ? { region_rect_id: regionRectId } : {}),
     ...(regionTitleId ? { region_title_id: regionTitleId } : {}),

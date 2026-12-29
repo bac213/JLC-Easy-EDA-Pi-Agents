@@ -78,10 +78,64 @@ export function compareBlueprintsWithNetlist(
   const dnp_mismatches: BlueprintDiffResult['dnp_mismatches'] = [];
   const net_issues: BlueprintDiffResult['net_issues'] = [];
 
+  // Build project-wide alias equivalence classes from `short_flag` 2-pin bridges and `net_aliases`
+  // so intentional net-tie aliases never trigger false `shorted` / `missing_components` in `eda_sch_audit`.
+  const aliasParent = new Map<string, string>();
+  const findAlias = (n: string): string => {
+    const k = n.trim().toUpperCase();
+    let cur = k;
+    while (aliasParent.has(cur) && aliasParent.get(cur) !== cur) {
+      cur = aliasParent.get(cur)!;
+    }
+    aliasParent.set(k, cur);
+    return cur;
+  };
+  const unionAlias = (a: string, b: string) => {
+    const ra = findAlias(a);
+    const rb = findAlias(b);
+    if (ra && rb && ra !== rb) aliasParent.set(rb, ra);
+  };
+  for (const bm of blueprints) {
+    const shortRefs = new Set<string>();
+    for (const comp of bm.circuit.components) {
+      const isSf =
+        comp.short_flag === true ||
+        (comp.lcsc ?? '').trim().toUpperCase() === 'SHORT_FLAG' ||
+        (comp.eda_device_uuid ?? '').trim().toUpperCase() === 'SHORT_CIRCUIT_FLAG';
+      if (isSf) shortRefs.add(comp.ref.trim().toUpperCase());
+    }
+    if (shortRefs.size > 0) {
+      const netsByShortRef = new Map<string, string[]>();
+      for (const [bpNet, pinSpecs] of Object.entries(bm.circuit.nets ?? {})) {
+        for (const ps of pinSpecs) {
+          const refUp = ps.trim().split('.')[0]?.toUpperCase();
+          if (refUp && shortRefs.has(refUp)) {
+            const arr = netsByShortRef.get(refUp) ?? [];
+            arr.push(bpNet);
+            netsByShortRef.set(refUp, arr);
+          }
+        }
+      }
+      for (const linkedNets of netsByShortRef.values()) {
+        for (let i = 1; i < linkedNets.length; i++) unionAlias(linkedNets[0], linkedNets[i]);
+      }
+    }
+    for (const [primary, aliases] of Object.entries(bm.circuit.net_aliases ?? {})) {
+      for (const alias of aliases ?? []) {
+        if (alias?.trim()) unionAlias(primary, alias);
+      }
+    }
+  }
+
   for (const bm of blueprints) {
     const dnpRefs = new Set<string>();
     for (const comp of bm.circuit.components) {
       const refUp = comp.ref.trim().toUpperCase();
+      const isSf =
+        comp.short_flag === true ||
+        (comp.lcsc ?? '').trim().toUpperCase() === 'SHORT_FLAG' ||
+        (comp.eda_device_uuid ?? '').trim().toUpperCase() === 'SHORT_CIRCUIT_FLAG';
+      if (isSf) continue;
       if (comp.dnp) dnpRefs.add(refUp);
       const live = compByRef.get(refUp);
       if (!live) {
@@ -160,7 +214,8 @@ export function compareBlueprintsWithNetlist(
     }
 
     for (const [liveNet, bpSet] of liveNetToBpNets.entries()) {
-      if (bpSet.size > 1) {
+      const distinctAliasGroups = new Set(Array.from(bpSet).map((n) => findAlias(n)));
+      if (distinctAliasGroups.size > 1) {
         net_issues.push({
           task_id: bm.taskId,
           blueprint_net: Array.from(bpSet).join(' + '),
@@ -326,6 +381,20 @@ export async function collectFullPagePrimitives(
         y,
         rotation: rot,
         bbox,
+      });
+    } else if (cType === 'short_symbol') {
+      const isVert = rot === 90 || rot === 270;
+      flagsAndPorts.push({
+        primitiveId: pid,
+        kind: 'other',
+        componentName: compName || 'short_symbol',
+        net,
+        x,
+        y,
+        rotation: rot,
+        bbox: isVert
+          ? { minX: x - 4, minY: y - 10, maxX: x + 4, maxY: y + 10 }
+          : { minX: x - 10, minY: y - 4, maxX: x + 10, maxY: y + 4 },
       });
     } else {
       flagsAndPorts.push({

@@ -98,6 +98,8 @@ import {
   executeSubsession,
   buildSubmitArtifactParams,
   executeSubmitArtifact,
+  edaSyncModuleBlueprintParams,
+  executeEdaSyncModuleBlueprint,
   askUserParams,
   executeAskUser,
 } from "./handlers/workflow";
@@ -276,7 +278,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     name: "eda_schematic_summary",
     label: "当前原理图页精简清单",
     description:
-      "读取当前打开原理图页的精简结构：当前页图框边界与绘图安全区 canvas（含 drawable_bbox、右下角标题栏 title_block_bbox、推荐主绘图区 recommended_main_area 及已有器件占用区）、器件清单（位号/型号/值/立创C编号/封装/primitiveId 及 dnp 标记）、电源与网络标签统计（netflag）、端口符号（netport）及文字注释（texts）。可选按关键词过滤或附带坐标。",
+      "读取当前打开原理图页的精简结构：当前页图框边界与绘图安全区 canvas（含 drawable_bbox、右下角标题栏 title_block_bbox、推荐主绘图区 recommended_main_area 及已有器件占用区）、器件清单（位号/型号/值/立创C编号/封装/primitiveId 及 dnp 标记）、电源与网络标签统计（netflag）、端口符号（netport）及文字注释（texts）。支持按关键词 filter（传 include_wires=true 时自动顺着匹配旗标/端口连通追踪无名电源干线）、空间矩形 region 或引脚邻域 near_pin（如 'U1.AC10'）精准定位局部导线 primitiveId 且零截断。",
     parameters: edaSchematicSummaryParams,
     execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
       executeEdaSchematicSummary(rt, params, signal, ctx),
@@ -765,11 +767,24 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
+  // 6.5 BOM-locked module blueprint sync for audit & orchestrator (syncs ports/nets/plan_changes into circuit.yaml)
+  if (AGENT_ROLE === "audit" || AGENT_ROLE === "orchestrator" || AGENT_ROLE === "general") {
+    pi.registerTool({
+      name: "eda_sync_module_blueprint",
+      label: "同步回写模块蓝图 (circuit.yaml，审计锁死 BOM)",
+      description:
+        "同步更新已有模块的 `.eda-agent/modules/<task_id>/circuit.yaml`（支持结构化增量 `patch` 或完整 `circuit_yaml`，保持任务原状态不变）。当审计或编排在画布上修正了网络名、电源归属、NC 脚或端口说明后，直接调用本工具回写蓝图，随后重跑 `eda_sch_audit(compare_blueprints=true)` 完成闭环；审计角色下服务端强制锁死 BOM 不变性，严禁增删件或改 `part`/`value`/`lcsc`/`pkg`/`dnp`/`UUID`。",
+      parameters: edaSyncModuleBlueprintParams,
+      execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
+        executeEdaSyncModuleBlueprint(rt, params, signal, ctx),
+    });
+  }
+
   pi.registerTool({
     name: "ask_user",
     label: "请求用户决策",
     description:
-      "当发现上游计划冲突、芯片停产/无封装、引脚不一致或需要用户拍板关键设计取舍时，弹出非阻塞决策卡片请用户拍板（支持一次提出多个问题，支持单选/多选，并在最后由用户补充说明后统一确认提交）。有多个待决问题时请务必用 questions 数组一次提出，不要把多个问题混在同一个选项列表里。",
+      "当发现上游计划冲突、芯片停产/无封装、引脚不一致或需要用户拍板关键设计取舍时，弹出非阻塞决策卡片请用户拍板（支持一次提出多个问题，支持单选/多选，并在最后由用户补充说明后统一确认提交）。建议把默认推荐方案放在首项、标注“(推荐)”或通过 `recommended` 字段指定，以便开启挂机模式时超时自动采纳。有多个待决问题时请务必用 questions 数组一次提出，不要把多个问题混在同一个选项列表里。",
     parameters: askUserParams,
     execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
       executeAskUser(rt, params, signal, ctx),

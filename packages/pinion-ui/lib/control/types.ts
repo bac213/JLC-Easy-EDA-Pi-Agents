@@ -319,6 +319,8 @@ export interface ExtensionUiRequest extends Record<string, unknown> {
   widgetPlacement?: string;
   text?: string;
   timeout?: number;
+  /** Epoch ms when server AFK mode will auto-select the recommended option (`null` = paused/off). */
+  afkDeadline?: number | null;
 }
 
 /**
@@ -353,6 +355,8 @@ export interface PendingDialogInfo {
   title: string;
   /** When the server first saw the request (ms epoch). */
   since: number;
+  /** Server-scheduled auto-confirm deadline (ms epoch) when AFK mode is armed. */
+  autoConfirmAt?: number | null;
 }
 
 /** Process-management limits the server enforces (shown in the panel). */
@@ -692,6 +696,8 @@ export type SessionEvent =
   | { type: "retry.started"; attempt: string }
   | { type: "retry.ended"; success: boolean; error?: string }
   | { type: "dialog.requested"; dialog: DialogRequest }
+  | { type: "dialog.resolved"; id: string }
+  | { type: "dialog.afk_updated"; id: string; autoConfirmAt: number | null }
   | { type: "notify"; kind: "info" | "warning" | "error"; message: string }
   | { type: "process.exited"; reason?: string; info?: unknown }
   | { type: "extension.error"; error: string };

@@ -1221,12 +1221,31 @@ export async function startDaemon(
           return;
         }
         if (urlPath === '/api/eda/inspect/schematic') {
+          const rawReg =
+            body.region && typeof body.region === 'object' && !Array.isArray(body.region)
+              ? (body.region as Record<string, unknown>)
+              : null;
+          const regMinX = Number(rawReg?.minX ?? rawReg?.min_x ?? rawReg?.x1);
+          const regMinY = Number(rawReg?.minY ?? rawReg?.min_y ?? rawReg?.y1);
+          const regMaxX = Number(rawReg?.maxX ?? rawReg?.max_x ?? rawReg?.x2);
+          const regMaxY = Number(rawReg?.maxY ?? rawReg?.max_y ?? rawReg?.y2);
+          const parsedRegion =
+            rawReg &&
+            Number.isFinite(regMinX) &&
+            Number.isFinite(regMinY) &&
+            Number.isFinite(regMaxX) &&
+            Number.isFinite(regMaxY)
+              ? { minX: regMinX, minY: regMinY, maxX: regMaxX, maxY: regMaxY }
+              : undefined;
           const result = await withReqCanvasLock(() =>
             getSchematicPageSummary(bridge, {
               target_page: typeof body.target_page === 'string' ? body.target_page : undefined,
               filter: typeof body.filter === 'string' ? body.filter : undefined,
               include_coords: body.include_coords === true,
-              include_wires: body.include_wires === true,
+              include_wires: typeof body.include_wires === 'boolean' ? body.include_wires : undefined,
+              region: parsedRegion,
+              near_pin: typeof body.near_pin === 'string' ? body.near_pin : undefined,
+              near_radius: typeof body.near_radius === 'number' ? body.near_radius : undefined,
               limit: typeof body.limit === 'number' ? body.limit : undefined,
             }),
           );
@@ -1658,8 +1677,8 @@ export async function startDaemon(
           return;
         }
         if (urlPath === '/api/eda/sch/block-sandbox') {
-          // Pure in-memory local block sandbox + PNG preview (0 EasyEDA canvas writes, no lock needed)
-          const result = await sandboxSchBlock(body as unknown as SchBlockSandboxInput);
+          // Pure in-memory local block sandbox + PNG preview (0 EasyEDA canvas writes; read-only bridge hydrates live anchors/wires)
+          const result = await sandboxSchBlock(body as unknown as SchBlockSandboxInput, bridge);
           sendJson(200, result);
           return;
         }
