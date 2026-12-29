@@ -126,7 +126,7 @@ await fs.cp(distSrc, path.join(agentReleaseDir, 'dist'), {
     const first = rel.split(path.sep)[0];
     if (!first) return true;
     if (fsSync.statSync(src).isDirectory()) return distDirectories.has(first);
-    return src.endsWith('.js') || src.endsWith('.iife.txt');
+    return src.endsWith('.js');
   },
 });
 for (const name of ['package.json', 'scripts']) {

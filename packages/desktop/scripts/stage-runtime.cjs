@@ -27,8 +27,8 @@ module.exports = async ({ appOutDir, electronPlatformName, arch }) => {
 
   for (const file of [
     path.join(agentOut, 'dist', 'index.js'),
-    path.join(agentOut, 'dist', 'pcb', 'capture.iife.txt'),
-    path.join(agentOut, 'dist', 'pcb', 'apply.iife.txt'),
+    path.join(agentOut, 'dist', 'pcb', 'capture.iife.js'),
+    path.join(agentOut, 'dist', 'pcb', 'apply.iife.js'),
     path.join(protocol, 'dist', 'index.js'),
     path.join(pinionOut, 'server.js'),
     path.join(runtime, 'bun', bunName),

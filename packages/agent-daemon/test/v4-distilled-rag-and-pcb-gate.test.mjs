@@ -230,7 +230,7 @@ test('lexical tokenization splits glued CJK/ASCII and keeps IC model boundaries 
     assert.equal(buck.hits[0]?.domain, 'power', 'buck converter top hit must be in power domain');
     assert.match(buck.hits[0]?.l2_category ?? '', /buck/i, 'buck converter top hit must match buck L2');
 
-    // Whole-project RAG (250 project_schemes) + recurring pitfalls (Top 1,500) fast lexical recall
+    // Whole-project RAG (250 project_schemes) + recurring pitfalls (oxme-v1.0.0: 240 entries) fast lexical recall
     const projRes = searchProjectSchemes('USB Type-C STM32 buck sensor', { packPath: PACK_PATH, limit: 3 });
     assert.equal(projRes.available, true);
     assert.ok(projRes.totalCandidates >= 200, `expected >=200 project_schemes, got ${projRes.totalCandidates}`);
@@ -242,7 +242,7 @@ test('lexical tokenization splits glued CJK/ASCII and keeps IC model boundaries 
 
     const pitRes = searchRecurringPitfalls('ground plane copper pour decoupling', { kinds: ['pcb_defect', 'review_pitfall'], limit: 3 });
     assert.equal(pitRes.available, true);
-    assert.ok(pitRes.totalCandidates >= 1000);
+    assert.ok(pitRes.totalCandidates >= 200, `expected >=200 pitfalls, got ${pitRes.totalCandidates}`);
     assert.ok(pitRes.hits.length >= 1 && pitRes.latencyMs < 250, `pitfalls cold search latencyMs=${pitRes.latencyMs}`);
   } finally {
     resetDistilledRagCache();
