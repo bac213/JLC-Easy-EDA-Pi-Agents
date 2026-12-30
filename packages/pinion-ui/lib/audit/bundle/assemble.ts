@@ -16,6 +16,7 @@ import {
   safeSlug,
 } from "./discovery";
 import { extractVerdictFromToolOrLedger, processPiJsonlForBundle } from "./transcript";
+import { buildCanvasReplayV2, CANVAS_SNAPSHOT_SCHEMA } from "./canvasReplayV2";
 import { collectWorkspaceFiles } from "./workspace";
 import {
   AUDIT_BUNDLE_SCHEMA,
@@ -589,6 +590,41 @@ export function assembleAuditBundle(opts: {
     };
   }
 
+  // Load optional pre-captured cross-version canvas snapshot (`eda-canvas-snapshot/v1`)
+  type CanvasSnapshotLike = {
+    schema: string;
+    easyeda_version?: string | null;
+    meta?: Record<string, unknown>;
+    native_ops: Array<Record<string, unknown>>;
+  };
+  let canvasSnapshotRaw: string | null = null;
+  let canvasSnapshotObj: CanvasSnapshotLike | null = null;
+  if (primaryCwd && primaryCwd !== "(unknown)") {
+    const snapPath = path.join(/*turbopackIgnore: true*/ primaryCwd, ".eda-agent", "replay", "canvas-snapshot.json");
+    if (fs.existsSync(/*turbopackIgnore: true*/ snapPath)) {
+      try {
+        const text = fs.readFileSync(/*turbopackIgnore: true*/ snapPath, "utf8");
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed && parsed.schema === CANVAS_SNAPSHOT_SCHEMA && Array.isArray(parsed.native_ops)) {
+          canvasSnapshotRaw = text;
+          canvasSnapshotObj = parsed as unknown as CanvasSnapshotLike;
+        }
+      } catch {
+        // Ignore unreadable or malformed optional snapshot
+      }
+    }
+  }
+
+  const canvasReplayV2 = buildCanvasReplayV2({
+    manifest,
+    replaySteps,
+    ledgerEntries: scopedLedgerEntries,
+    timeline: allEvents,
+    sessionEntries: sessionZipEntries,
+    workspaceEntries,
+    canvasSnapshot: canvasSnapshotObj,
+  });
+
   // Build full tamper-evident `.zip` Audit & Repro Bundle
   const payloadEntries: ZipInputEntry[] = [
     { path: "audit-report.html", data: htmlString, mtime: now },
@@ -608,6 +644,11 @@ export function assembleAuditBundle(opts: {
       mtime: now,
     },
     {
+      path: "operations/canvas-replay.json",
+      data: JSON.stringify(canvasReplayV2, null, 2),
+      mtime: now,
+    },
+    {
       path: "repro/repro-case.json",
       data: JSON.stringify(reproCase, null, 2),
       mtime: now,
@@ -620,6 +661,14 @@ export function assembleAuditBundle(opts: {
     ...sessionZipEntries,
     ...workspaceEntries,
   ];
+
+  if (canvasSnapshotRaw !== null) {
+    payloadEntries.push({
+      path: "operations/canvas-snapshot.json",
+      data: canvasSnapshotRaw,
+      mtime: now,
+    });
+  }
 
   if (rawLedgerText !== null) {
     payloadEntries.push({

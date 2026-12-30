@@ -383,6 +383,7 @@ const IGNORED_GET_ENDPOINTS = new Set([
 
 const IGNORED_READONLY_POST_ENDPOINTS = new Set([
   '/api/eda/cli/doc',
+  '/api/eda/replay/snapshot',
   '/api/eda/pcb/handoff/scan',
   '/api/eda/pcb/inspect-selection',
   '/api/eda/pcb/preview-copper',

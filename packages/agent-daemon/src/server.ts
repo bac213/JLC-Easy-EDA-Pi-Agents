@@ -35,6 +35,7 @@ import { createEdaEnvironment } from './bridge/edaEnvironment.js';
 import { PiRuntimeManager } from './runtime/piRuntime.js';
 import { AgentIdentityRegistry, CANONICAL_AGENT_ROLES, ROLE_PROFILES, readHeaderValue, type CanonicalAgentRole, type ResolvedRequestIdentity } from './runtime/agentIdentity.js';
 import { createWorkspaceOpsLedger } from './runtime/opsLedger.js';
+import { captureCanvasReplaySnapshot } from './runtime/replaySnapshot.js';
 import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
 import { PcbGateSchedulerRegistry, type PcbBoardIdentity } from './scheduler/pcbGateScheduler.js';
 import { ELECTRICAL_TEMPLATE_SCHEMAS, ELECTRICAL_TIER1_TEMPLATES, runElectricalVerify, type ElectricalVerifyBatchRequest } from './tools/electricalVerify.js';
@@ -342,6 +343,7 @@ export async function startDaemon(
     '/api/web/search',
     '/api/search/web',
     '/api/eda/cli/doc',
+    '/api/eda/replay/snapshot',
     '/api/eda/pcb/overview',
     '/api/eda/pcb/handoff/scan',
     '/api/eda/pcb/inspect-selection',
@@ -1030,6 +1032,32 @@ export async function startDaemon(
         if (typeof body.method_name === 'string' && body.method_name.trim()) input.methodName = body.method_name.trim();
         const data = await bridge.callCliCommand(kind, input, 10000);
         sendJson(200, { ok: true, kind, data });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/eda/replay/snapshot' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        if (!enforceAgentRbac({ allowedRoles: CANONICAL_AGENT_ROLES, body }).ok) {
+          return;
+        }
+        if (!(await ensureEdaConnected())) {
+          sendJson(503, { ok: false, error: '嘉立创 EDA 尚未连接，无法采集版本无关画布快照' });
+          return;
+        }
+        const edaVer = bridge.getContext().edaVersion ?? null;
+        const timeoutMs =
+          typeof body.timeout_ms === 'number' && Number.isFinite(body.timeout_ms)
+            ? Math.min(120000, Math.max(5000, body.timeout_ms))
+            : 30000;
+        const snapshot = await captureCanvasReplaySnapshot(bridge, {
+          easyedaVersion: edaVer,
+          timeoutMs,
+        });
+        sendJson(200, { ok: true, snapshot });
       } catch (err) {
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }

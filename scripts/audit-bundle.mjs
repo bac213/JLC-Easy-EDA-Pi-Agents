@@ -18,8 +18,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { exportVideoScriptFromLoaded } from './audit-video-script.mjs';
+import {
+  CANVAS_REPLAY_SCHEMA,
+  compileCanvasReplayV2FromEntries,
+  runCanvasReplayV2,
+} from './audit-replay-v2.mjs';
 
 export const BUNDLE_SCHEMA = 'eda-audit-bundle/v1';
+export const SUPPORTED_BUNDLE_SCHEMAS = new Set(['eda-audit-bundle/v1', 'eda-audit-bundle/v2']);
+export { CANVAS_REPLAY_SCHEMA };
 export const LEDGER_SCHEMA = 'eda-ops-ledger/v1';
 export const REPLAY_PLAN_SCHEMA = 'eda-replay-plan/v1';
 export const REPRO_CASE_SCHEMA = 'eda-repro-case/v1';
@@ -606,8 +614,8 @@ function verifyLoadedEntries(entries, bundlePath = null) {
       errors.push('manifest.json must be a JSON object');
       manifest = null;
     } else {
-      if (manifest.schema !== BUNDLE_SCHEMA) {
-        errors.push(`Unexpected manifest.schema "${manifest.schema}" (expected "${BUNDLE_SCHEMA}")`);
+      if (!SUPPORTED_BUNDLE_SCHEMAS.has(manifest.schema)) {
+        errors.push(`Unexpected manifest.schema "${manifest.schema}" (expected one of: ${[...SUPPORTED_BUNDLE_SCHEMAS].join(', ')})`);
       }
       if (!Array.isArray(manifest.files)) {
         errors.push('manifest.files must be an array');
@@ -1512,15 +1520,316 @@ async function fetchJsonSafe(fetchImpl, url, init = {}, timeoutMs = 30000) {
   }
 }
 
+export async function exportVideoScript(bundleInput, options = {}) {
+  const bundlePath = typeof bundleInput === 'string' ? bundleInput : null;
+  const allowUnverified = Boolean(options.allowUnverified);
+
+  let entries;
+  let verification;
+  try {
+    entries = readZipEntries(bundleInput);
+    const vLoaded = verifyLoadedEntries(entries, bundlePath);
+    const { _manifest, ...vPublic } = vLoaded;
+    verification = vPublic;
+  } catch (err) {
+    return {
+      ok: false,
+      exit_code: 1,
+      error: `ZIP read error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!verification.valid && !allowUnverified) {
+    return {
+      ok: false,
+      exit_code: 1,
+      reason: 'bundle_verification_failed',
+      bundle_id: verification.bundle_id,
+      verification,
+      error: `Refusing to export video script from tampered/invalid bundle (pass --allow-unverified to override): ${verification.errors.join('; ')}`,
+    };
+  }
+
+  return exportVideoScriptFromLoaded(entries, verification, bundlePath, options);
+}
+
+function parseSkipEndpoints(input) {
+  if (!input) return new Set();
+  if (Array.isArray(input)) {
+    return new Set(input.map((s) => String(s).trim()).filter(Boolean));
+  }
+  return new Set(
+    String(input)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+function appendEventJsonl(filePath, event) {
+  if (!filePath) return;
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.appendFileSync(resolved, `${JSON.stringify(event)}\n`, 'utf8');
+}
+
+function isCanvasMutatingStep(step) {
+  if (step.kind !== 'mutate') return false;
+  const ep = String(step.endpoint ?? '');
+  if (
+    ep.startsWith('/api/eda/sch/block-commit') ||
+    ep.startsWith('/api/eda/sch/place') ||
+    ep.startsWith('/api/eda/sch/connect') ||
+    ep.startsWith('/api/eda/sch/edit') ||
+    ep.startsWith('/api/eda/sch/tidy') ||
+    ep.startsWith('/api/eda/pcb/board-outline') ||
+    ep.startsWith('/api/eda/pcb/patch') ||
+    ep.startsWith('/api/eda/pcb/apply')
+  ) {
+    return true;
+  }
+  if (ep === '/api/eda/pcb/tools/run') {
+    const body = step.body && typeof step.body === 'object' ? step.body : null;
+    if (!body) return true;
+    if (body.read_only === true) return false;
+    const toolId = typeof body.tool_id === 'string' ? body.tool_id : typeof body.tool === 'string' ? body.tool : '';
+    if (toolId) {
+      return !/^(inspect\.|probe\.|diag\.|check\.|stats\.|export\.)/i.test(toolId);
+    }
+    const script = typeof body.script === 'string' ? body.script : '';
+    if (
+      script &&
+      !/\b(create|modify|delete|move|moveParts|rotate|remove|place|setAttribute|setState_\w*|importChanges|applyPatch|update)\b/i.test(
+        script,
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function buildFollowCameraScript(step, phase = 'post') {
+  const ep = String(step.endpoint ?? '');
+  const body = step.body && typeof step.body === 'object' ? step.body : null;
+  const targetPage =
+    ep.startsWith('/api/eda/sch/') && typeof body?.target_page === 'string' && body.target_page.trim()
+      ? body.target_page.trim()
+      : null;
+  const isImport = ep === '/api/eda/pcb/tools/run' && body?.tool_id === 'cli.import_changes';
+  const switchToPcb =
+    phase === 'pre'
+      ? (ep.startsWith('/api/eda/pcb/board-outline') ||
+          ep.startsWith('/api/eda/pcb/patch') ||
+          (ep === '/api/eda/pcb/tools/run' && !isImport))
+      : (isImport ||
+          ep.startsWith('/api/eda/pcb/board-outline') ||
+          ep.startsWith('/api/eda/pcb/patch') ||
+          ep === '/api/eda/pcb/tools/run');
+  // Camera zooms BEFORE drawing starts (`pre`) so viewers see the active area ahead of time;
+  // `post` also re-frames after new geometry expands the canvas bounds.
+  const shouldZoom = true;
+
+  const targetPageJson = JSON.stringify(targetPage);
+  const switchPcbFlag = switchToPcb ? 'true' : 'false';
+  const shouldZoomFlag = shouldZoom ? 'true' : 'false';
+  const mmToMil = (mm) => mm / 0.0254;
+  const zoomBox =
+    ep === '/api/eda/pcb/board-outline' &&
+    Number.isFinite(Number(body?.width_mm)) &&
+    Number.isFinite(Number(body?.height_mm))
+      ? {
+          left: mmToMil(Number(body.origin_x_mm ?? 0) - 4),
+          right: mmToMil(Number(body.origin_x_mm ?? 0) + Number(body.width_mm) + 4),
+          top: mmToMil(Number(body.origin_y_mm ?? 0) + Number(body.height_mm) + 4),
+          bottom: mmToMil(Number(body.origin_y_mm ?? 0) - 4),
+        }
+      : null;
+  const zoomBoxJson = JSON.stringify(zoomBox);
+  return `
+const ctrl = eda.dmt_EditorControl;
+const sel = eda.dmt_SelectControl;
+const targetPage = ${targetPageJson};
+const wantPcb = ${switchPcbFlag};
+const shouldZoom = ${shouldZoomFlag};
+const zoomBox = ${zoomBoxJson};
+let targetUuid = null;
+if (targetPage && eda.dmt_Schematic && typeof eda.dmt_Schematic.getAllSchematicPagesInfo === 'function') {
+  const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo().catch(() => []);
+  const hit = Array.isArray(pages) ? pages.find((p) => p && (p.name === targetPage || p.pageName === targetPage)) : null;
+  if (hit && hit.uuid) targetUuid = hit.uuid;
+} else if (wantPcb && eda.dmt_Pcb && typeof eda.dmt_Pcb.getAllPcbsInfo === 'function') {
+  const cur0 = sel && sel.getCurrentDocumentInfo ? await sel.getCurrentDocumentInfo().catch(() => null) : null;
+  if (!cur0 || Number(cur0.documentType) !== 3) {
+    const pcbs = await eda.dmt_Pcb.getAllPcbsInfo().catch(() => []);
+    if (Array.isArray(pcbs) && pcbs[0] && pcbs[0].uuid) targetUuid = pcbs[0].uuid;
+  }
+}
+if (targetUuid && ctrl && typeof ctrl.openDocument === 'function') {
+  const cur0 = sel && sel.getCurrentDocumentInfo ? await sel.getCurrentDocumentInfo().catch(() => null) : null;
+  if (!cur0 || cur0.uuid !== targetUuid) {
+    const openRes = await ctrl.openDocument(targetUuid).catch(() => undefined);
+    if (typeof openRes === 'string' && openRes.trim() && typeof ctrl.activateDocument === 'function') {
+      await ctrl.activateDocument(openRes.trim()).catch(() => {});
+    }
+    if (typeof ctrl.waitForDocumentReady === 'function') {
+      await ctrl.waitForDocumentReady(targetUuid, 6000).catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 180));
+  }
+}
+const cur = sel && sel.getCurrentDocumentInfo ? await sel.getCurrentDocumentInfo().catch(() => null) : null;
+const tabId = cur && cur.tabId ? cur.tabId : undefined;
+if (shouldZoom && ctrl) {
+  if (zoomBox && typeof ctrl.zoomToRegion === 'function') {
+    await ctrl.zoomToRegion(zoomBox.left, zoomBox.right, zoomBox.top, zoomBox.bottom, tabId).catch(() =>
+      ctrl.zoomToAllPrimitives ? ctrl.zoomToAllPrimitives(tabId).catch(() => {}) : undefined,
+    );
+  } else if (typeof ctrl.zoomToAllPrimitives === 'function') {
+    await ctrl.zoomToAllPrimitives(tabId).catch(() => ctrl.zoomToAllPrimitives().catch(() => {}));
+  }
+}
+return { ok: true, docType: cur ? cur.documentType : null, uuid: cur ? cur.uuid : null };
+`;
+}
+
+async function fetchLivePcbNets(fetchImpl, daemonUrl, getIdentityToken, timeoutMs) {
+  const camTokRes = await getIdentityToken('pcb_floorplan', null);
+  if (!camTokRes.ok) return [];
+  const res = await fetchJsonSafe(
+    fetchImpl,
+    `${daemonUrl}/api/eda/pcb/tools/run`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-eda-identity-token': camTokRes.token,
+      },
+      body: JSON.stringify({
+        mode: 'cli_script',
+        read_only: true,
+        script: `
+          const pads = await eda.pcb_PrimitivePad.getAll().catch(() => []);
+          const set = new Set();
+          for (const p of (Array.isArray(pads) ? pads : [])) {
+            const n = typeof p.getState_Net === 'function' ? p.getState_Net() : null;
+            if (n && typeof n === 'string' && n.trim()) set.add(n.trim());
+          }
+          if (set.size === 0 && eda.pcb_Net && typeof eda.pcb_Net.getAllNetsName === 'function') {
+            const ns = await eda.pcb_Net.getAllNetsName().catch(() => []);
+            for (const n of (Array.isArray(ns) ? ns : [])) if (n) set.add(String(n));
+          }
+          return { ok: true, nets: Array.from(set) };
+        `,
+      }),
+    },
+    Math.min(timeoutMs, 15000),
+  );
+  const nets = res.json?.result?.value?.nets;
+  return Array.isArray(nets) ? nets.filter((n) => typeof n === 'string' && n.trim()) : [];
+}
+
+function normalizeAnonNetsInBody(step, body, liveNets) {
+  if (!body || typeof body !== 'object') return body;
+  if (String(step.endpoint ?? '') !== '/api/eda/pcb/tools/run') return body;
+  const toolId = typeof body.tool_id === 'string' ? body.tool_id : '';
+  const params = body.params && typeof body.params === 'object' ? body.params : null;
+  if (!params || !Array.isArray(params.nets)) return body;
+  const isAnon = (n) => /^\$\d*N\d+$/i.test(String(n));
+  if (!params.nets.some(isAnon)) return body;
+
+  if (toolId === 'route.rust_3d') {
+    const liveNonGnd = Array.isArray(liveNets) ? liveNets.filter((n) => n && n !== 'GND') : [];
+    const nextNets = liveNonGnd.length > 0 ? liveNonGnd : params.nets.filter((n) => !isAnon(n));
+    return { ...body, params: { ...params, nets: nextNets } };
+  }
+  if (toolId === 'route.ripup_nets') {
+    const namedOnly = params.nets.filter((n) => !isAnon(n));
+    return { ...body, params: { ...params, nets: namedOnly } };
+  }
+  return body;
+}
+
+export function compileReplayBundle(bundleInput, options = {}) {
+  const bundlePath = typeof bundleInput === 'string' ? bundleInput : null;
+  const allowUnverified = Boolean(options.allowUnverified);
+  const recompile = Boolean(options.recompile);
+  const outPath = typeof options.outPath === 'string' && options.outPath.trim() ? options.outPath.trim() : null;
+
+  const entries = readZipEntries(bundleInput);
+  const vLoaded = verifyLoadedEntries(entries, bundlePath);
+  const { _manifest, ...verification } = vLoaded;
+
+  if (!verification.valid && !allowUnverified) {
+    return {
+      ok: false,
+      exit_code: 1,
+      error: `Refusing to compile tampered/invalid bundle (pass --allow-unverified to override): ${verification.errors.join('; ')}`,
+      verification,
+    };
+  }
+
+  const existing = !recompile ? safeJsonFromEntries(entries, 'operations/canvas-replay.json') : null;
+  const source =
+    existing && existing.schema === CANVAS_REPLAY_SCHEMA ? 'embedded_v2' : 'compiled_offline';
+  const replay =
+    source === 'embedded_v2' ? existing : compileCanvasReplayV2FromEntries(entries, verification);
+
+  if (outPath) {
+    fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify(replay, null, 2), 'utf8');
+  }
+
+  return {
+    ok: true,
+    exit_code: 0,
+    source,
+    out_path: outPath,
+    verification,
+    replay,
+  };
+}
+
 export async function replayBundle(bundleInput, options = {}) {
   const bundlePath = typeof bundleInput === 'string' ? bundleInput : null;
   const live = Boolean(options.live);
+  const track =
+    options.track === 'beauty' || options.track === 'director' ? options.track : null;
+  const forceToolCompat = Boolean(options.forceToolCompat);
   const allowUnverified = Boolean(options.allowUnverified);
   const stopOnDrift = Boolean(options.stopOnDrift);
   const targetCwd = options.targetCwd || undefined;
   const reportPath = options.reportPath || undefined;
+  const onlyMutate = Boolean(options.onlyMutate);
+  const canvasOnly = Boolean(options.canvasOnly);
+  const followCamera = Boolean(options.followCamera);
+  const normalizeAnonNets = Boolean(options.normalizeAnonNets);
+  const fromStep =
+    options.fromStep !== undefined && options.fromStep !== null && options.fromStep !== ''
+      ? Number(options.fromStep)
+      : null;
+  const toStep =
+    options.toStep !== undefined && options.toStep !== null && options.toStep !== ''
+      ? Number(options.toStep)
+      : null;
+  const skipEndpoints = parseSkipEndpoints(options.skipEndpoints);
+  const delayMs = Math.max(0, Number(options.delayMs ?? 0) || 0);
+  const errorHoldMs = Math.max(0, Number(options.errorHoldMs ?? 0) || 0);
+  const eventsOut = options.eventsOut || undefined;
+  const sleepImpl =
+    typeof options.sleepImpl === 'function'
+      ? options.sleepImpl
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const onStep = typeof options.onStep === 'function' ? options.onStep : null;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = Number(options.timeoutMs ?? 30000);
+  const rawTimeout = Number(options.timeoutMs);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.round(rawTimeout)
+      : live
+        ? 180000
+        : 30000;
   const daemonUrl = options.daemon
     ? String(options.daemon).replace(/\/+$/, '')
     : live
@@ -1589,6 +1898,110 @@ export async function replayBundle(bundleInput, options = {}) {
     };
   }
 
+  const writeReportIfNeeded = (result) => {
+    if (reportPath) {
+      fs.mkdirSync(path.dirname(path.resolve(reportPath)), { recursive: true });
+      fs.writeFileSync(reportPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
+    }
+    return result;
+  };
+
+  // 1b. Cross-version v2 track replay (`--track beauty|director`)
+  if (track) {
+    const existingV2 = safeJsonFromEntries(entries, 'operations/canvas-replay.json');
+    const replayV2 =
+      existingV2 && existingV2.schema === CANVAS_REPLAY_SCHEMA
+        ? existingV2
+        : compileCanvasReplayV2FromEntries(entries, verification);
+    const executionMode =
+      track === 'beauty' &&
+      replayV2.version_contract?.execution_mode === 'native_ir' &&
+      !forceToolCompat
+        ? 'native_ir'
+        : 'tool_compat';
+
+    if (track === 'beauty') {
+      if (!live) {
+        const shots =
+          executionMode === 'native_ir'
+            ? replayV2.tracks?.beauty || []
+            : replayV2.tracks?.beauty_tool_compat || replayV2.tracks?.beauty || [];
+        return writeReportIfNeeded({
+          ok: true,
+          aborted: false,
+          exit_code: 0,
+          mode: 'dry-run',
+          schema: CANVAS_REPLAY_SCHEMA,
+          bundle_id: replayV2.bundle_id ?? verification.bundle_id,
+          track,
+          execution_mode: executionMode,
+          preflight: {
+            pages: replayV2.preflight?.pages?.length || 0,
+            modules: replayV2.preflight?.modules?.length || 0,
+            sandbox_overrides: replayV2.preflight?.sandbox_overrides?.length || 0,
+            has_pcb_constraints: Boolean(replayV2.preflight?.pcb_constraints_yaml),
+          },
+          summary: {
+            total: shots.length,
+            mutate_count: shots.length,
+            verify_gate_count: 0,
+            replayable: shots.length,
+            skipped: 0,
+            executed: 0,
+            matched: 0,
+            drifted: 0,
+            failed: 0,
+            not_run: 0,
+          },
+          verification,
+          warnings,
+          steps: shots.map((s, idx) => ({
+            step: s.shot ?? idx + 1,
+            kind: executionMode === 'native_ir' ? 'native_ir' : 'mutate',
+            role: s.role ?? 'pcb_floorplan',
+            method: executionMode === 'native_ir' ? 'CLI' : String(s.method || 'POST').toUpperCase(),
+            endpoint: executionMode === 'native_ir' ? s.op || 'native' : s.endpoint || '',
+            label: s.label || s.op || s.endpoint || '',
+            nets_policy: s.nets_policy ?? null,
+            normalized: s.normalized ?? null,
+            replayable: true,
+            expected_ok: true,
+            outcome: 'DRY_RUN',
+          })),
+        });
+      }
+
+      const v2Res = await runCanvasReplayV2(replayV2, {
+        daemon: daemonUrl || DEFAULT_DAEMON_URL,
+        controlSecret: options.controlSecret,
+        targetCwd,
+        delayMs,
+        errorHoldMs,
+        timeoutMs,
+        followCamera: options.followCamera !== false,
+        track: 'beauty',
+        forceToolCompat,
+        eventsOut,
+        fetchImpl,
+        sleepImpl,
+        onStep,
+      });
+      return writeReportIfNeeded({
+        ...v2Res,
+        aborted: false,
+        bundle_id: replayV2.bundle_id ?? verification.bundle_id,
+        daemon: daemonUrl || DEFAULT_DAEMON_URL,
+        target_cwd: targetCwd ?? null,
+        verification,
+        warnings,
+      });
+    }
+    // track === 'director': keep full drama beats via replay-plan.json below (with preflight info attached)
+    warnings.push(
+      `Director track preserves ${replayV2.tracks?.director?.drama?.length ?? 0} drama beat(s) (errors/breakers/compactions) via replay-plan.json`,
+    );
+  }
+
   const plan = safeJsonFromEntries(entries, 'operations/replay-plan.json');
   if (!plan || !Array.isArray(plan.steps)) {
     return {
@@ -1606,13 +2019,18 @@ export async function replayBundle(bundleInput, options = {}) {
   }
 
   const manifest = safeJsonFromEntries(entries, 'manifest.json');
-  const writeReportIfNeeded = (result) => {
-    if (reportPath) {
-      fs.mkdirSync(path.dirname(path.resolve(reportPath)), { recursive: true });
-      fs.writeFileSync(reportPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
-    }
-    return result;
-  };
+
+  const selectedPlanSteps = [];
+  for (let i = 0; i < plan.steps.length; i++) {
+    const step = plan.steps[i];
+    const stepNum = step.step ?? i + 1;
+    if (canvasOnly && !isCanvasMutatingStep(step)) continue;
+    if (onlyMutate && step.kind !== 'mutate') continue;
+    if (fromStep !== null && Number.isFinite(fromStep) && stepNum < fromStep) continue;
+    if (toStep !== null && Number.isFinite(toStep) && stepNum > toStep) continue;
+    if (skipEndpoints.has(String(step.endpoint ?? ''))) continue;
+    selectedPlanSteps.push({ step, stepNum });
+  }
 
   // 2. Dry-run mode
   if (!live) {
@@ -1630,14 +2048,14 @@ export async function replayBundle(bundleInput, options = {}) {
     let replayableCount = 0;
     let skippedCount = 0;
 
-    const previewSteps = plan.steps.map((step, idx) => {
+    const previewSteps = selectedPlanSteps.map(({ step, stepNum }) => {
       if (step.kind === 'mutate') mutateCount += 1;
       else if (step.kind === 'verify_gate') verifyGateCount += 1;
       if (step.replayable === true) replayableCount += 1;
       else skippedCount += 1;
 
-      return {
-        step: step.step ?? idx + 1,
+      const rec = {
+        step: stepNum,
         kind: step.kind ?? 'unknown',
         category: step.category ?? null,
         role: step.role ?? null,
@@ -1652,6 +2070,8 @@ export async function replayBundle(bundleInput, options = {}) {
         expected_verdict: step.expected_verdict ?? null,
         outcome: step.replayable ? 'DRY_RUN' : 'SKIPPED',
       };
+      appendEventJsonl(eventsOut, { ts: new Date().toISOString(), mode: 'dry-run', ...rec });
+      return rec;
     });
 
     return writeReportIfNeeded({
@@ -1772,14 +2192,14 @@ export async function replayBundle(bundleInput, options = {}) {
   let stoppedEarly = false;
   let stoppedAtStep = null;
 
-  for (let i = 0; i < plan.steps.length; i++) {
-    const step = plan.steps[i];
-    const stepNum = step.step ?? i + 1;
+  for (let i = 0; i < selectedPlanSteps.length; i++) {
+    const { step, stepNum } = selectedPlanSteps[i];
     const method = (step.method || 'POST').toUpperCase();
+    const isLastSelected = i === selectedPlanSteps.length - 1;
 
     if (!step.replayable) {
       skipped += 1;
-      stepResults.push({
+      const rec = {
         step: stepNum,
         kind: step.kind ?? 'unknown',
         category: step.category ?? null,
@@ -1792,7 +2212,9 @@ export async function replayBundle(bundleInput, options = {}) {
         skip_reason: step.skip_reason ?? 'not_replayable',
         expected_ok: step.expected_ok ?? null,
         expected_verdict: step.expected_verdict ?? null,
-      });
+      };
+      stepResults.push(rec);
+      appendEventJsonl(eventsOut, { ts: new Date().toISOString(), mode: 'live', ...rec });
       continue;
     }
 
@@ -1800,7 +2222,7 @@ export async function replayBundle(bundleInput, options = {}) {
     if (!tokenRes.ok) {
       executed += 1;
       failed += 1;
-      stepResults.push({
+      const rec = {
         step: stepNum,
         kind: step.kind ?? 'unknown',
         category: step.category ?? null,
@@ -1813,24 +2235,69 @@ export async function replayBundle(bundleInput, options = {}) {
         error: tokenRes.error,
         expected_ok: step.expected_ok ?? null,
         expected_verdict: step.expected_verdict ?? null,
-      });
+      };
+      stepResults.push(rec);
+      appendEventJsonl(eventsOut, { ts: new Date().toISOString(), mode: 'live', ...rec });
       if (stopOnDrift) {
         stoppedEarly = true;
         stoppedAtStep = stepNum;
         break;
+      }
+      if (!isLastSelected && delayMs + errorHoldMs > 0) {
+        await sleepImpl(delayMs + errorHoldMs);
       }
       continue;
     }
 
     const requestUrl = buildStepUrl(daemonUrl, step.endpoint ?? '/', step.query, targetCwd);
     const hasBody = step.body !== undefined && step.body !== null && method !== 'GET' && method !== 'HEAD';
-    const rewrittenBody = hasBody ? rewriteCwdDeep(step.body, targetCwd) : undefined;
+    const rawRewrittenBody = hasBody ? rewriteCwdDeep(step.body, targetCwd) : undefined;
+    let rewrittenBody = rawRewrittenBody;
+    if (
+      hasBody &&
+      normalizeAnonNets &&
+      String(step.endpoint ?? '') === '/api/eda/pcb/tools/run' &&
+      Array.isArray(rawRewrittenBody?.params?.nets) &&
+      rawRewrittenBody.params.nets.some((n) => /^\$\d*N\d+$/i.test(String(n)))
+    ) {
+      const liveNets =
+        rawRewrittenBody?.tool_id === 'route.rust_3d'
+          ? await fetchLivePcbNets(fetchImpl, daemonUrl, getIdentityToken, timeoutMs)
+          : [];
+      rewrittenBody = normalizeAnonNetsInBody(step, rawRewrittenBody, liveNets);
+    }
     const headers = {
       'x-eda-identity-token': tokenRes.token,
     };
     if (hasBody) {
       headers['content-type'] = 'application/json';
     }
+
+    const runCameraPhase = async (phase) => {
+      if (!followCamera || !isCanvasMutatingStep(step)) return;
+      const camTokRes = await getIdentityToken('pcb_floorplan', null);
+      if (!camTokRes.ok) return;
+      await fetchJsonSafe(
+        fetchImpl,
+        `${daemonUrl}/api/eda/pcb/tools/run`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-eda-identity-token': camTokRes.token,
+          },
+          body: JSON.stringify({
+            mode: 'cli_script',
+            read_only: true,
+            script: buildFollowCameraScript(step, phase),
+          }),
+        },
+        Math.min(timeoutMs, 15000),
+      ).catch(() => {});
+    };
+
+    // Switch tab BEFORE drawing starts so viewers watch primitives appear live on the right page
+    await runCameraPhase('pre');
 
     const t0 = Date.now();
     const res = await fetchJsonSafe(
@@ -1848,7 +2315,7 @@ export async function replayBundle(bundleInput, options = {}) {
 
     if (!res.ok) {
       failed += 1;
-      stepResults.push({
+      const rec = {
         step: stepNum,
         kind: step.kind ?? 'unknown',
         category: step.category ?? null,
@@ -1863,11 +2330,16 @@ export async function replayBundle(bundleInput, options = {}) {
         error: res.error,
         expected_ok: step.expected_ok ?? null,
         expected_verdict: step.expected_verdict ?? null,
-      });
+      };
+      stepResults.push(rec);
+      appendEventJsonl(eventsOut, { ts: new Date().toISOString(), mode: 'live', ...rec });
       if (stopOnDrift) {
         stoppedEarly = true;
         stoppedAtStep = stepNum;
         break;
+      }
+      if (!isLastSelected && delayMs + errorHoldMs > 0) {
+        await sleepImpl(delayMs + errorHoldMs);
       }
       continue;
     }
@@ -1906,7 +2378,7 @@ export async function replayBundle(bundleInput, options = {}) {
     else if (outcome === 'DRIFT') drifted += 1;
     else failed += 1;
 
-    stepResults.push({
+    const rec = {
       step: stepNum,
       kind: step.kind ?? 'unknown',
       category: step.category ?? null,
@@ -1925,16 +2397,28 @@ export async function replayBundle(bundleInput, options = {}) {
       expected_verdict: expectedVerdict,
       observed_verdict: observedVerdict,
       ...(driftReasons.length > 0 ? { drift_reasons: driftReasons } : {}),
-    });
+    };
+    stepResults.push(rec);
+    appendEventJsonl(eventsOut, { ts: new Date().toISOString(), mode: 'live', ...rec });
+    if (onStep) onStep(rec, i + 1, selectedPlanSteps.length);
+
+    // Zoom to fit AFTER drawing completes so newly placed primitives stay centered
+    await runCameraPhase('post');
 
     if (stopOnDrift && (outcome === 'DRIFT' || outcome === 'FAILED')) {
       stoppedEarly = true;
       stoppedAtStep = stepNum;
       break;
     }
+
+    const isErrorBeat = expectedOk === false || outcome === 'DRIFT' || outcome === 'FAILED';
+    const waitMs = delayMs + (isErrorBeat ? errorHoldMs : 0);
+    if (!isLastSelected && waitMs > 0) {
+      await sleepImpl(waitMs);
+    }
   }
 
-  const notRun = plan.steps.length - stepResults.length;
+  const notRun = selectedPlanSteps.length - stepResults.length;
   const allMatched = drifted === 0 && failed === 0;
 
   return writeReportIfNeeded({
@@ -1952,7 +2436,7 @@ export async function replayBundle(bundleInput, options = {}) {
     verification,
     warnings,
     summary: {
-      total: plan.steps.length,
+      total: selectedPlanSteps.length,
       executed,
       matched,
       drifted,
@@ -2223,8 +2707,32 @@ function formatReplayHuman(res) {
     return lines.join('\n');
   }
 
+  if (res.schema === CANVAS_REPLAY_SCHEMA && res.mode === 'live') {
+    lines.push(`=== Canvas Replay v2 (${String(res.track || 'beauty').toUpperCase()} / ${res.execution_mode}) ===`);
+    lines.push(`Bundle    : ${res.bundle_id ?? '(unknown)'}`);
+    if (res.daemon) lines.push(`Daemon    : ${res.daemon}`);
+    if (res.target_cwd) lines.push(`Target    : ${res.target_cwd}`);
+    if (res.preflight) {
+      lines.push(
+        `Preflight : pages=${res.preflight.pages ?? 0}, modules_primed=${res.preflight.modules_primed ?? 0}, sandbox_applied=${res.preflight.sandbox_applied ?? 0}`,
+      );
+    }
+    lines.push('');
+    for (const r of res.results ?? []) {
+      lines.push(
+        `  #${String(r.shot).padStart(3, '0')} [${r.ok ? 'OK  ' : 'FAIL'}] ${r.label} (${r.duration_ms ?? 0}ms)${r.error ? ` :: ${r.error}` : ''}`,
+      );
+    }
+    lines.push('');
+    lines.push(
+      `v2 Summary: total=${res.summary.total}, matched=${res.summary.matched}, failed=${res.summary.failed}`,
+    );
+    return lines.join('\n');
+  }
+
   lines.push(`=== Audit Bundle Replay (${res.mode.toUpperCase()}) ===`);
   lines.push(`Bundle : ${res.bundle_id ?? '(unknown)'}`);
+  if (res.schema) lines.push(`Schema : ${res.schema} (track=${res.track}, mode=${res.execution_mode})`);
   if (res.daemon) lines.push(`Daemon : ${res.daemon}`);
   if (res.target_cwd) lines.push(`Target : ${res.target_cwd}`);
   if (res.health) {
@@ -2272,6 +2780,23 @@ function formatReplayHuman(res) {
   return lines.join('\n');
 }
 
+function formatVideoScriptHuman(res) {
+  if (!res.ok) return `Error: ${res.error}`;
+  const lines = [
+    `Video Script Exported: ${res.bundle_id ?? '(unknown)'} (${res.schema})`,
+    `  Integrity  : ${res.bundle_valid ? 'VALID' : 'UNVERIFIED'}`,
+    `  Chapters   : ${res.summary.chapters} acts`,
+    `  Highlights : ${res.summary.highlights} total (${res.summary.dramatic_highlights} dramatic error/breaker/recovery beats)`,
+    `  Replay     : ${res.summary.replay_steps} steps (~${formatDuration(res.summary.estimated_live_duration_ms)} live, ~${formatDuration(res.summary.estimated_reel_duration_ms)} reel)`,
+    `  Media      : ${res.media_extracted}/${res.summary.referenced_media} frame(s) extracted`,
+  ];
+  if (res.out_dir) {
+    lines.push(`  Output Dir : ${res.out_dir}`);
+    lines.push(`  Files      : ${res.files.join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
 // ---------------------------------------------------------------------------
 // CLI Argument Parser & Entry Point
 // ---------------------------------------------------------------------------
@@ -2293,7 +2818,21 @@ function parseArgs(argv) {
         flags[key] = arg.slice(eqIdx + 1);
       } else {
         const key = arg.slice(2);
-        const valueFlags = new Set(['daemon', 'target-cwd', 'control-secret', 'report']);
+        const valueFlags = new Set([
+          'daemon',
+          'target-cwd',
+          'control-secret',
+          'report',
+          'out',
+          'track',
+          'delay-ms',
+          'error-hold-ms',
+          'timeout-ms',
+          'from-step',
+          'to-step',
+          'skip-endpoints',
+          'events-out',
+        ]);
         if (valueFlags.has(key)) {
           if (i + 1 >= argv.length) {
             throw new Error(`Flag --${key} requires a value`);
@@ -2316,12 +2855,20 @@ function parseArgs(argv) {
 const USAGE_TEXT = `Usage: bun scripts/audit-bundle.mjs <command> [options]
 
 Commands:
-  verify  <bundle.zip> [--json]
-  inspect <bundle.zip> [--json]
-  diff    <baseline.zip> <candidate.zip> [--json]
-  replay  <bundle.zip> [--dry-run] [--live] [--daemon <url>] [--target-cwd <dir>]
-                       [--control-secret <secret>] [--stop-on-drift] [--allow-unverified]
-                       [--report <path>] [--json]
+  verify       <bundle.zip> [--json]
+  inspect      <bundle.zip> [--json]
+  diff         <baseline.zip> <candidate.zip> [--json]
+  replay       <bundle.zip> [--dry-run] [--live] [--track beauty|director] [--force-tool-compat]
+                            [--daemon <url>] [--target-cwd <dir>]
+                            [--control-secret <secret>] [--stop-on-drift] [--allow-unverified]
+                            [--only-mutate] [--canvas-only] [--follow-camera] [--normalize-anon-nets]
+                            [--from-step <n>] [--to-step <n>]
+                            [--skip-endpoints <csv>] [--delay-ms <ms>] [--error-hold-ms <ms>]
+                            [--timeout-ms <ms>] [--events-out <jsonl>] [--report <path>] [--json]
+  compile-replay <bundle.zip> [--out <path>] [--recompile] [--allow-unverified] [--json]
+  video-script <bundle.zip> [--out <dir>] [--delay-ms <ms>] [--error-hold-ms <ms>]
+                            [--timeout-ms <ms>] [--canvas-only] [--include-verify]
+                            [--skip-endpoints <csv>] [--skip-media] [--allow-unverified] [--json]
 `;
 
 export async function runCli(argv = process.argv.slice(2), io = { stdout: console.log, stderr: console.error }) {
@@ -2373,6 +2920,40 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: consol
       return 0;
     }
 
+    if (command === 'compile-replay') {
+      if (args.length < 1) {
+        io.stderr('Error: compile-replay requires <bundle.zip>');
+        return 1;
+      }
+      const res = compileReplayBundle(args[0], {
+        outPath: typeof flags.out === 'string' ? flags.out : undefined,
+        recompile: Boolean(flags.recompile),
+        allowUnverified: Boolean(flags['allow-unverified']),
+      });
+      if (!res.ok) {
+        io.stdout(asJson ? JSON.stringify(res, null, 2) : `Error: ${res.error}`);
+        return res.exit_code;
+      }
+      const r = res.replay;
+      if (asJson) {
+        io.stdout(JSON.stringify(res, null, 2));
+      } else {
+        const beautyCount = Array.isArray(r.tracks?.beauty) ? r.tracks.beauty.length : 0;
+        const compatCount = Array.isArray(r.tracks?.beauty_tool_compat) ? r.tracks.beauty_tool_compat.length : 0;
+        const dramaCount = Array.isArray(r.tracks?.director?.drama) ? r.tracks.director.drama.length : 0;
+        io.stdout(
+          [
+            `Compiled Canvas Replay v2 (${res.source}): ${r.bundle_id ?? '(unknown)'}`,
+            `  Execution Mode : ${r.version_contract?.execution_mode}`,
+            `  Preflight      : pages=${r.preflight?.pages?.length ?? 0}, modules=${r.preflight?.modules?.length ?? 0}, sandbox_overrides=${r.preflight?.sandbox_overrides?.length ?? 0}, pcb_constraints=${Boolean(r.preflight?.pcb_constraints_yaml)}`,
+            `  Tracks         : beauty=${beautyCount} (tool_compat=${compatCount}), director_drama=${dramaCount}`,
+            ...(res.out_path ? [`  Output         : ${res.out_path}`] : []),
+          ].join('\n'),
+        );
+      }
+      return 0;
+    }
+
     if (command === 'replay') {
       if (args.length < 1) {
         io.stderr('Error: replay requires <bundle.zip>');
@@ -2382,16 +2963,80 @@ export async function runCli(argv = process.argv.slice(2), io = { stdout: consol
         io.stderr('Error: --dry-run and --live cannot be used together');
         return 1;
       }
+      const trackArg = typeof flags.track === 'string' ? flags.track : undefined;
+      if (trackArg && trackArg !== 'beauty' && trackArg !== 'director') {
+        io.stderr('Error: --track must be "beauty" or "director"');
+        return 1;
+      }
+      const liveProgress =
+        Boolean(flags.live) &&
+        !asJson &&
+        Boolean(flags['events-out'] || flags['canvas-only'] || flags['delay-ms'] || trackArg);
       const res = await replayBundle(args[0], {
         live: Boolean(flags.live),
+        track: trackArg,
+        forceToolCompat: Boolean(flags['force-tool-compat']),
         daemon: typeof flags.daemon === 'string' ? flags.daemon : undefined,
         targetCwd: typeof flags['target-cwd'] === 'string' ? flags['target-cwd'] : undefined,
         controlSecret: typeof flags['control-secret'] === 'string' ? flags['control-secret'] : undefined,
         stopOnDrift: Boolean(flags['stop-on-drift']),
         allowUnverified: Boolean(flags['allow-unverified']),
         reportPath: typeof flags.report === 'string' ? flags.report : undefined,
+        onlyMutate: Boolean(flags['only-mutate']),
+        canvasOnly: Boolean(flags['canvas-only']),
+        followCamera: flags['no-follow-camera']
+          ? false
+          : flags['follow-camera']
+            ? true
+            : undefined,
+        normalizeAnonNets: Boolean(flags['normalize-anon-nets']),
+        fromStep: typeof flags['from-step'] === 'string' ? Number(flags['from-step']) : undefined,
+        toStep: typeof flags['to-step'] === 'string' ? Number(flags['to-step']) : undefined,
+        skipEndpoints: typeof flags['skip-endpoints'] === 'string' ? flags['skip-endpoints'] : undefined,
+        delayMs: typeof flags['delay-ms'] === 'string' ? Number(flags['delay-ms']) : undefined,
+        errorHoldMs: typeof flags['error-hold-ms'] === 'string' ? Number(flags['error-hold-ms']) : undefined,
+        timeoutMs: typeof flags['timeout-ms'] === 'string' ? Number(flags['timeout-ms']) : undefined,
+        eventsOut: typeof flags['events-out'] === 'string' ? flags['events-out'] : undefined,
+        ...(liveProgress
+          ? {
+              onStep: (rec, idx, total) => {
+                if (rec.label) {
+                  io.stderr(
+                    `  [${idx}/${total}] #${rec.shot} ${rec.ok ? 'OK' : 'FAIL'} ${rec.label} (${rec.duration_ms ?? 0}ms)`,
+                  );
+                } else {
+                  io.stderr(
+                    `  [${idx}/${total}] #${rec.step} ${rec.outcome} ${rec.endpoint} (${rec.duration_ms ?? 0}ms)`,
+                  );
+                }
+              },
+            }
+          : {}),
       });
       io.stdout(asJson ? JSON.stringify(res, null, 2) : formatReplayHuman(res));
+      return res.exit_code;
+    }
+
+    if (command === 'video-script') {
+      if (args.length < 1) {
+        io.stderr('Error: video-script requires <bundle.zip>');
+        return 1;
+      }
+      const res = await exportVideoScript(args[0], {
+        outDir: typeof flags.out === 'string' ? flags.out : undefined,
+        delayMs: typeof flags['delay-ms'] === 'string' ? Number(flags['delay-ms']) : undefined,
+        errorHoldMs: typeof flags['error-hold-ms'] === 'string' ? Number(flags['error-hold-ms']) : undefined,
+        timeoutMs: typeof flags['timeout-ms'] === 'string' ? Number(flags['timeout-ms']) : undefined,
+        canvasOnly: Boolean(flags['canvas-only']),
+        includeVerify: Boolean(flags['include-verify']),
+        skipEndpoints:
+          typeof flags['skip-endpoints'] === 'string'
+            ? flags['skip-endpoints'].split(',').map((s) => s.trim()).filter(Boolean)
+            : undefined,
+        skipMedia: Boolean(flags['skip-media']),
+        allowUnverified: Boolean(flags['allow-unverified']),
+      });
+      io.stdout(asJson ? JSON.stringify(res, null, 2) : formatVideoScriptHuman(res));
       return res.exit_code;
     }
 
