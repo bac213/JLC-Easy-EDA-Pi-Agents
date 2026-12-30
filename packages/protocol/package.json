@@ -1,6 +1,6 @@
 {
   "name": "@eda-pi/protocol",
-  "version": "0.3.2-rc.3",
+  "version": "0.3.2-rc.4",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
