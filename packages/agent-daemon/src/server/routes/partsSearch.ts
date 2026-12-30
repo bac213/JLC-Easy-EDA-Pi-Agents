@@ -724,6 +724,10 @@ export async function handlePartsSearchRoutes(
               ? body.pages
               : '',
           force_refresh: body.force_refresh === true,
+          autoFetchPdf: async (lcscId) => {
+            const dl = await fetchDatasheet(cwd, { lcsc_id: lcscId, prefer_official: true }, undefined, bridge);
+            return dl.ok && dl.local_path ? dl.local_path : null;
+          },
         });
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {
@@ -757,6 +761,10 @@ export async function handlePartsSearchRoutes(
               ? body.pages
               : undefined,
           prompt: typeof body.prompt === 'string' ? body.prompt : '',
+          autoFetchPdf: async (lcscId) => {
+            const dl = await fetchDatasheet(cwd, { lcsc_id: lcscId, prefer_official: true }, undefined, bridge);
+            return dl.ok && dl.local_path ? dl.local_path : null;
+          },
         });
         sendJson(result.ok ? 200 : 400, result);
       } catch (err) {

@@ -273,6 +273,42 @@ function displayName(part: IPCB_PrimitiveComponent, device: string | undefined) 
   return label(name) ?? label(part.getState_ManufacturerId?.()) ?? device;
 }
 
+// Extract an exact Layer 11 POLY source array by primitiveId from EasyEDA Pro `.epcb` JSONL
+// document source (used as authoritative recovery when EasyEDA Pro v4.1.128's `getState_Polygon()`
+// leaks a newly added Layer 3/4 silkscreen polyline's geometry onto the Layer 11 board outline).
+function extractOutlinePolygonSourceFromDocSource(source: string | undefined, primId: string): unknown | null {
+  if (!source || !primId) return null;
+  for (const line of source.split(/\r?\n/)) {
+    if (!line || !line.includes(primId)) continue;
+    const pos = line.indexOf('||');
+    if (pos <= 0) continue;
+    try {
+      const h = JSON.parse(line.slice(0, pos)) as Record<string, unknown>;
+      const v = JSON.parse(line.slice(pos + 2).replace(/\|$/, '')) as Record<string, unknown>;
+      const recId = String(h.id ?? v.id ?? v.primitiveId ?? '');
+      if (recId !== primId) continue;
+      const rawPath = v.path ?? v.polygon ?? v.source ?? v.points;
+      if (!Array.isArray(rawPath) || rawPath.length === 0) continue;
+      // Already flat EasyEDA source array: ['R', ...] | ['CIRCLE', ...] | [x0, y0, 'L', x1, y1, ...]
+      if (typeof rawPath[0] === 'string' || typeof rawPath[0] === 'number') {
+        return rawPath;
+      }
+      // Nested token/pair array format: [[x0, y0], ['L', x1, y1], ...] -> flatten into EasyEDA source array
+      if (Array.isArray(rawPath[0])) {
+        const flat: unknown[] = [];
+        for (const item of rawPath) {
+          if (Array.isArray(item)) flat.push(...item);
+          else flat.push(item);
+        }
+        if (flat.length >= 4) return flat;
+      }
+    } catch {
+      /* ignore malformed lines */
+    }
+  }
+  return null;
+}
+
 // Only the source exposes group membership and some library names in 4.1.128.
 // Unknown membership is read-only. Missing names do not affect placement.
 function componentMetadata(source: string | undefined, pcb: string) {
@@ -381,6 +417,16 @@ export async function readScene(
   let boardHoles: PointNm[][] | undefined;
   let boardAreaMm2: number | undefined;
   let voidObstacles: Scene['obstacles'] = [];
+
+  let cachedDocSource: string | undefined;
+  let docSourceLoaded = false;
+  const getDocSourceOnce = async (): Promise<string | undefined> => {
+    if (!docSourceLoaded) {
+      docSourceLoaded = true;
+      cachedDocSource = await eda.sys_FileManager.getDocumentSource();
+    }
+    return cachedDocSource;
+  };
 
   if (outlineMissing) {
     // Placeholder 100x100 mm virtual canvas in EasyEDA's standard top-left (0,0) -> -Y quadrant
@@ -511,11 +557,100 @@ export async function readScene(
       let bboxOk = bboxMatchesRow(parsed.points, polyId, lwMil);
       let apiBbox: IPCB_BBox | null = null;
       if (!bboxOk) {
-        // EasyEDA Pro v4.1.128 `findPrimitives()` can report stale/mismatched Polyline bbox once a
-        // Layer 3/4 silkscreen polyline is added; cross-check authoritative `getPrimitivesBBox([polyId])`!
+        // EasyEDA Pro v4.1.128 has TWO known multi-polyline quirks once a Layer 3/4 silkscreen polyline exists:
+        // (A) `findPrimitives()` returns a stale Polyline bbox (solved by `getPrimitivesBBox([polyId])`).
+        // (B) `poly.getState_Polygon().getSource()` from `getAll()` leaks the NEWEST Layer 3/4 silkscreen
+        //     polyline's vertices onto the Layer 11 outline object, even while `rowBbox` & `apiBbox` agree
+        //     on the real Layer 11 board outline!
         apiBbox = await readAuthoritativeBbox(polyId);
         if (apiBbox && bboxMatchesGiven(parsed.points, apiBbox, lwMil)) {
           bboxOk = true;
+        }
+
+        // Recovery 1: re-fetch the single Layer 11 outline primitive by ID (`pcb_PrimitivePolyline.get(polyId)`)
+        if (!bboxOk) {
+          const polyGetApi = eda.pcb_PrimitivePolyline as unknown as {
+            get?: (id: string) => Promise<unknown>;
+          };
+          if (typeof polyGetApi?.get === 'function') {
+            try {
+              const single = await polyGetApi.get(polyId);
+              const singleRec = (Array.isArray(single) ? single[0] : single) as
+                | { getState_Polygon?: () => { getSource?: () => unknown } }
+                | undefined;
+              const altSrc = singleRec?.getState_Polygon?.()?.getSource?.();
+              const altParsed = altSrc ? parseEasyEdaPolygonSourceNm(altSrc) : null;
+              if (
+                altParsed &&
+                (bboxMatchesRow(altParsed.points, polyId, lwMil) ||
+                  (apiBbox && bboxMatchesGiven(altParsed.points, apiBbox, lwMil)))
+              ) {
+                parsed = altParsed;
+                bboxOk = true;
+              }
+            } catch {
+              /* fall through to docSource recovery */
+            }
+          }
+        }
+
+        // Recovery 2: parse the exact Layer 11 POLY record from `.epcb` document source (preserves rounded/polygon!)
+        if (!bboxOk) {
+          const srcFromDoc = extractOutlinePolygonSourceFromDocSource(await getDocSourceOnce(), polyId);
+          const docParsed = srcFromDoc ? parseEasyEdaPolygonSourceNm(srcFromDoc) : null;
+          if (
+            docParsed &&
+            (bboxMatchesRow(docParsed.points, polyId, lwMil) ||
+              (apiBbox && bboxMatchesGiven(docParsed.points, apiBbox, lwMil)))
+          ) {
+            parsed = docParsed;
+            bboxOk = true;
+          }
+        }
+
+        // Recovery 3: if `parsed` demonstrably leaked from a foreign non-Layer-11 Polyline in `rows` AND
+        // `rowBbox` & `apiBbox` strictly agree on the real Layer 11 outline envelope, reconstruct the board
+        // envelope from the agreed authoritative bbox (inset by half stroke width) so silkscreen polylines
+        // never deadlock `readScene()` / `silk.preview` / `eda_pcb_dfm_check`.
+        if (!bboxOk && freePolylines.length === 1 && freeLines.length === 0 && freeArcs.length === 0) {
+          const rowBb = rows.get(polyId)?.bbox;
+          const bboxesAgree =
+            Boolean(rowBb && apiBbox) &&
+            Math.abs(rowBb!.left - apiBbox!.left) <= 5 &&
+            Math.abs(rowBb!.right - apiBbox!.right) <= 5 &&
+            Math.abs(rowBb!.bottom - apiBbox!.bottom) <= 5 &&
+            Math.abs(rowBb!.top - apiBbox!.top) <= 5;
+          const parsedMatchesForeignPoly = [...rows.values()].some(
+            (r) =>
+              r.primitiveId !== polyId &&
+              r.type === 'Polyline' &&
+              r.layerId !== 11 &&
+              bboxMatchesGiven(parsed!.points, r.bbox, 20),
+          );
+          if (bboxesAgree && parsedMatchesForeignPoly && apiBbox) {
+            const halfStrokeMil = Math.max(0, Number.isFinite(lwMil) ? lwMil * 0.5 : 5);
+            const inLeft = apiBbox.left + halfStrokeMil;
+            const inRight = apiBbox.right - halfStrokeMil;
+            const inBottom = apiBbox.bottom + halfStrokeMil;
+            const inTop = apiBbox.top - halfStrokeMil;
+            if (inRight > inLeft + 20 && inTop > inBottom + 20) {
+              const lNm = nm(inLeft);
+              const rNm = nm(inRight);
+              const bNm = nm(inBottom);
+              const tNm = nm(inTop);
+              parsed = {
+                points: [
+                  { xNm: lNm, yNm: bNm },
+                  { xNm: rNm, yNm: bNm },
+                  { xNm: rNm, yNm: tNm },
+                  { xNm: lNm, yNm: tNm },
+                ],
+                closed: true,
+                kind: 'rect',
+              };
+              bboxOk = true;
+            }
+          }
         }
       }
       if (!bboxOk) {
@@ -579,7 +714,7 @@ export async function readScene(
     }
     }
   }
-  const {free,names} = componentMetadata(await eda.sys_FileManager.getDocumentSource(), target.pcb);
+  const {free,names} = componentMetadata(await getDocSourceOnce(), target.pcb);
   const bodies = new Map<string, Body>(), contacts = new Map<string, string>();
   const padDrillMeta = new Map<string, { holeWidthNm?: number; holeHeightNm?: number; metallized?: boolean }>();
   const parseHoleDimsNm = (raw: unknown): { holeWidthNm?: number; holeHeightNm?: number } => {

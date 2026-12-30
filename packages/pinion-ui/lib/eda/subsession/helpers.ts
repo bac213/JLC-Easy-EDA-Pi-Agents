@@ -14,6 +14,7 @@ export const LOCKED_OR_LATER = new Set(["selection_locked", "scripting", "comple
 
 declare global {
   var __pinionScriptDispatchInFlight: Map<string, string> | undefined;
+  var __pinionSelectionDispatchInFlight: Map<string, string> | undefined;
 }
 
 export function normCwdPath(p: string): string {
@@ -36,6 +37,13 @@ export function scriptDispatchLockMap(): Map<string, string> {
     globalThis.__pinionScriptDispatchInFlight = new Map();
   }
   return globalThis.__pinionScriptDispatchInFlight;
+}
+
+export function selectionDispatchLockMap(): Map<string, string> {
+  if (!globalThis.__pinionSelectionDispatchInFlight) {
+    globalThis.__pinionSelectionDispatchInFlight = new Map();
+  }
+  return globalThis.__pinionSelectionDispatchInFlight;
 }
 
 export function readClosedSubsessions(

@@ -30,6 +30,7 @@ import {
   readClosedSubsessions,
   scriptDispatchLockMap,
   SELECTION_ACTIVE_STATUSES,
+  selectionDispatchLockMap,
 } from "@/lib/eda/subsession/helpers";
 import type {
   ModuleArtifactSummary,
@@ -137,24 +138,45 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
   const isRework = body.rework === true;
   const prevStatus = task.status;
 
-  // Synchronous per-workspace lock for canvas-owning dispatch (`script` / `library`) so two concurrent
-  // canvas workers issued in the same orchestrator turn can never slip past the single-canvas gate together.
-  let releaseScriptDispatchLock: (() => void) | null = null;
+  // Synchronous per-workspace lock for both canvas-owning (`script`/`library`) and `selection` dispatch
+  // so two concurrent tool calls in the same orchestrator turn can never slip past single-active gates together.
+  let releaseDispatchLock: (() => void) | null = null;
   if (role === "script" || role === "library") {
     const lockMap = scriptDispatchLockMap();
-    const lockKey = cwd.toLowerCase();
+    const lockKey = normCwdPath(cwd);
     const inflightTaskId = lockMap.get(lockKey);
     if (inflightTaskId) {
       return ok(
         {
           ok: false,
+          code: "canvas_worker_dispatch_inflight",
           error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃画布子会话（S2.5 建库与 S3 脚本共享单画布锁，防止切页竞态）。任务 ${inflightTaskId} 正在派发中，请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
         },
         { status: 409 },
       );
     }
     lockMap.set(lockKey, taskId);
-    releaseScriptDispatchLock = () => {
+    releaseDispatchLock = () => {
+      if (lockMap.get(lockKey) === taskId) {
+        lockMap.delete(lockKey);
+      }
+    };
+  } else if (role === "selection") {
+    const lockMap = selectionDispatchLockMap();
+    const lockKey = normCwdPath(cwd);
+    const inflightTaskId = lockMap.get(lockKey);
+    if (inflightTaskId) {
+      return ok(
+        {
+          ok: false,
+          code: "selection_dispatch_inflight",
+          error: `门禁拦截：同一时间最多 1 个活跃选型子会话。任务 ${inflightTaskId} 正在派发中，请先验收锁定后再派发 ${taskId}。`,
+        },
+        { status: 409 },
+      );
+    }
+    lockMap.set(lockKey, taskId);
+    releaseDispatchLock = () => {
       if (lockMap.get(lockKey) === taskId) {
         lockMap.delete(lockKey);
       }
@@ -184,6 +206,38 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
           },
           { status: 409 },
         );
+      }
+      // Also guard against any live working / awaiting-dialog selection subsession (including SAME taskId on rework=true!)
+      const db = await getDb();
+      const closedMap = readClosedSubsessions(db);
+      const normWs = normCwdPath(cwd);
+      const selSiblings = db
+        .select({
+          id: sessionsTable.id,
+          name: sessionsTable.name,
+          cwd: sessionsTable.cwd,
+          agentRole: sessionsTable.agentRole,
+        })
+        .from(sessionsTable)
+        .all()
+        .filter((r) => r.agentRole === "selection" && normCwdPath(r.cwd) === normWs && !closedMap[r.id]?.closed);
+      if (selSiblings.length > 0) {
+        const procStates = sessionProcessStates((await control.processes.list()).processes);
+        const activeSelSession = selSiblings.find(
+          (r) => procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0,
+        );
+        if (activeSelSession) {
+          return ok(
+            {
+              ok: false,
+              code: "selection_worker_busy",
+              active_session_id: activeSelSession.id,
+              active_session_name: activeSelSession.name,
+              error: `门禁拦截：当前已有正在运行/等待交互的选型子会话 ${activeSelSession.name}（${activeSelSession.id}），严禁并发开启第二个选型子会话（即使 rework=true）！如需介入请调用 subsession(action="message", session_id="${activeSelSession.id}")，或先显式调用 subsession(action="close", session_id="${activeSelSession.id}", force=true) 终止旧会话后再重派。`,
+            },
+            { status: 409 },
+          );
+        }
       }
       for (const depId of task.depends_on) {
         const dep = plan.tasks.find((t) => t.id === depId);
@@ -250,7 +304,7 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
         );
       }
 
-      // Single-canvas mutex shared with both `script` and `library`
+      // Single-canvas mutex shared across ALL `script` and `library` sessions — NEVER exempt same-task rework while live!
       const db = await getDb();
       const closedMap = readClosedSubsessions(db);
       const normWs = normCwdPath(cwd);
@@ -266,18 +320,22 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
         .all()
         .filter((r) => normCwdPath(r.cwd) === normWs && !closedMap[r.id]?.closed);
       const procStates = sessionProcessStates((await control.processes.list()).processes);
-      const activeOtherCanvasWorker = siblingRows.find((r) => {
+      const activeCanvasWorker = siblingRows.find((r) => {
         if (r.agentRole !== "script" && r.agentRole !== "library") return false;
-        const m = r.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
-        const otherTaskId = m?.[1] ?? "";
-        if (r.agentRole === "library" && otherTaskId === taskId && isRework) return false;
         return procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0;
       });
-      if (activeOtherCanvasWorker) {
+      if (activeCanvasWorker) {
+        const m = activeCanvasWorker.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
+        const sameTask = activeCanvasWorker.agentRole === "library" && m?.[1] === taskId;
         return ok(
           {
             ok: false,
-            error: `门禁拦截：立创 EDA 为单画布独占会话，S2.5 建库与 S3 脚本共享串行画布锁。当前已有运行中的画布子会话：${activeOtherCanvasWorker.name}（${activeOtherCanvasWorker.id}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个选型任务）。`,
+            code: "canvas_worker_busy",
+            active_session_id: activeCanvasWorker.id,
+            active_session_name: activeCanvasWorker.name,
+            error: sameTask
+              ? `门禁拦截：任务 ${taskId} 仍有正在运行中的建库子会话 ${activeCanvasWorker.name}（${activeCanvasWorker.id}），严禁同时启动第二个同任务画布子会话（即使 rework=true）！请改用 subsession(action="message", session_id="${activeCanvasWorker.id}") 介入，或先显式调用 subsession(action="close", session_id="${activeCanvasWorker.id}", force=true) 彻底终止旧会话后再重派。`
+              : `门禁拦截：立创 EDA 为单画布独占会话，S2.5 建库与 S3 脚本共享串行画布锁。当前已有运行中的画布子会话：${activeCanvasWorker.name}（${activeCanvasWorker.id}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个选型任务）。`,
           },
           { status: 409 },
         );
@@ -315,9 +373,8 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
           { status: 409 },
         );
       }
-      // Query sibling script/library sessions in the same workspace once for both:
-      // (1) single active canvas-worker gate (Plan A: exclusive LCEDA Pro canvas)
-      // (2) allowing re-dispatch of a previously stopped/exited script session for this task
+      // Single-canvas mutex across ALL non-closed `script` and `library` sessions — NEVER exempt same-task
+      // sessions even when `rework=true` or `task.status === "completed"`! Guarantees two T1 scripts can NEVER run together.
       const db = await getDb();
       const closedMap = readClosedSubsessions(db);
       const normWs = normCwdPath(cwd);
@@ -333,42 +390,30 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
         .all()
         .filter((r) => normCwdPath(r.cwd) === normWs && !closedMap[r.id]?.closed);
       const procStates = sessionProcessStates((await control.processes.list()).processes);
-      const activeOtherScript = siblingRows.find((r) => {
+      const activeCanvasWorker = siblingRows.find((r) => {
         if (r.agentRole !== "script" && r.agentRole !== "library") return false;
-        const m = r.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
-        const otherTaskId = m?.[1] ?? "";
-        if (r.agentRole === "script" && otherTaskId === taskId) return false;
         return procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0;
       });
-      if (activeOtherScript) {
-        const otherTaskMatch = activeOtherScript.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
-        const otherTaskLabel = otherTaskMatch?.[1] || activeOtherScript.name;
+      if (activeCanvasWorker) {
+        const activeTaskMatch = activeCanvasWorker.name.match(/^\[(?:脚本|建库)\]\s*([^:：\s]+)/);
+        const activeTaskLabel = activeTaskMatch?.[1] || activeCanvasWorker.name;
+        const isSameTaskScript = activeCanvasWorker.agentRole === "script" && activeTaskMatch?.[1] === taskId;
         return ok(
           {
             ok: false,
-            error: `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃画布子会话（S2.5 建库或 S3 脚本）。当前进行中：${otherTaskLabel}（子会话 ${activeOtherScript.id}${activeOtherScript.targetPage ? `，图页 ${activeOtherScript.targetPage}` : ""}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
+            code: "canvas_worker_busy",
+            active_session_id: activeCanvasWorker.id,
+            active_session_name: activeCanvasWorker.name,
+            error: isSameTaskScript
+              ? `门禁拦截：任务 ${taskId} 仍有正在运行/等待交互的脚本子会话 ${activeCanvasWorker.name}（${activeCanvasWorker.id}${activeCanvasWorker.targetPage ? `，图页 ${activeCanvasWorker.targetPage}` : ""}），严禁并发启动第二个同任务脚本子会话（即使 rework=true 或任务已 completed）！请优先调用 subsession(action="message", session_id="${activeCanvasWorker.id}") 介入，或先显式调用 subsession(action="close", session_id="${activeCanvasWorker.id}", force=true) 彻底终止旧会话后再重派。`
+              : `门禁拦截：立创 EDA 桌面端为单画布独占会话，同一时间最多运行 1 个活跃画布子会话（S2.5 建库或 S3 脚本）。当前进行中：${activeTaskLabel}（子会话 ${activeCanvasWorker.id}${activeCanvasWorker.targetPage ? `，图页 ${activeCanvasWorker.targetPage}` : ""}）。请先等待其自动回调完工后再派发 ${taskId}（不影响并行推进下一个已解锁的选型任务）。`,
           },
           { status: 409 },
         );
       }
 
-      let allowStoppedScripting = false;
-      if (task.status === "scripting") {
-        if (isRework) {
-          allowStoppedScripting = true;
-        } else {
-          // Allow re-dispatching when a previous script session stopped/exited without calling submit_artifact
-          const hasLiveWorkingScript = siblingRows.some((r) => {
-            if (r.agentRole !== "script") return false;
-            const m = r.name.match(/^\[脚本\]\s*([^:：\s]+)/);
-            return (
-              m?.[1] === taskId &&
-              (procStates[r.id] === "working" || getPendingDialogs(r.id).length > 0)
-            );
-          });
-          allowStoppedScripting = !hasLiveWorkingScript;
-        }
-      }
+      // Reaching here proves NO live working/awaiting script/library worker exists in this workspace.
+      const allowStoppedScripting = task.status === "scripting";
       if (
         task.status !== "selection_locked" &&
         task.status !== "completed" &&
@@ -377,10 +422,7 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
         return ok(
           {
             ok: false,
-            error:
-              task.status === "scripting"
-                ? `任务 ${taskId} 已有正在运行中的脚本子会话；如需中断重来请传 rework=true 或先用 action="message" 介入。`
-                : `任务 ${taskId} 当前状态为 ${task.status}，请先验收并锁定选型（action="lock"）后再派发脚本。`,
+            error: `任务 ${taskId} 当前状态为 ${task.status}，请先验收并锁定选型（action="lock"）后再派发脚本。`,
           },
           { status: 409 },
         );
@@ -500,6 +542,6 @@ export async function handleDispatch(ctxReq: SubsessionRequestContext): Promise<
       note: `已派发${roleTag}子会话并挂载至侧边栏二级菜单。子会话提交交付物（submit_artifact）后系统会自动回调唤醒你——现在请立即结束本轮回复，向用户简要汇报已派发的任务即可，严禁循环轮询 subsession(action="status") 或反复 read 尚未生成的 circuit.yaml。`,
     });
   } finally {
-    releaseScriptDispatchLock?.();
+    releaseDispatchLock?.();
   }
 }

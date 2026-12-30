@@ -96,7 +96,7 @@ export const edaSchElectricalVerifyParams = Type.Object({
         "- sar_adc_bucket: target:str, resolutionBits:num, sampleRateHz:num, tConvMaxS:num, tAcqDeviceMinS?:num, rFltOhm:iv, rSourceOhm?:iv, cFltEffectiveF:iv, cShF:num, targetCutoffHz?:iv\n" +
         "- thermal_budget: target:str, powerMaxW:num, tjMaxC:num, safetyMarginC?:num, ambientMaxC?:num, thetaJaCW?:num, thetaJcCW?:num, thetaCsCW?:num, thetaSaCW?:num, measuredTopTempC?:num, psiJtCW?:num\n" +
         "- inrush_slew: target:str, vRailV:iv, cLoadF?:iv, riseTimeS?:iv, maxInrushA:num\n" +
-        "- pmos_revpol: target:str, vinV:iv, vZenerClampV?:iv, vgsAbsMaxV:num, vgsFullOnReqV:num, iLoadMaxA:num, rdsOnMaxOhm:num, maxPowerW:num",
+        "- pmos_revpol: target:str, vinV:iv(正值供电范围如{min:4.75,nom:5,max:5.25}，反接-vinV.max由工具自动验算，勿填负min), vZenerClampV?:iv, vgsAbsMaxV:num, vgsFullOnReqV:num, iLoadMaxA:num, rdsOnMaxOhm:num, maxPowerW:num",
     }),
   ),
   checks: Type.Optional(

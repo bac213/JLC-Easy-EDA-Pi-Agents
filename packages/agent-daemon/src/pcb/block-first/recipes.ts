@@ -853,7 +853,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     kind: 'patch',
     category: 'silkscreen',
     title: '工业级位号丝印分面自动摆位器（仅 0°/90° · 底层镜像 · 防压盘）',
-    summary: '按 Top/Bottom 分面独立避让露铜焊盘、通孔/安装孔、大过孔与板边，统一居中对齐与 0°/90° 阅读方向、底层自动镜像、同排阻容对齐、高密自动降档至 0.80/0.15mm 及邻域腾挪，放不下默认转装配层；自动附双面丝印专图 PNG',
+    summary: '按 Top/Bottom 分面独立避让露铜焊盘、通孔/安装孔、大过孔与板边，统一居中对齐与 0°/90° 阅读方向、底层自动保持嘉立创原生正面阅读（Layer 4 传 mirror=false 防双重反字）、同排阻容对齐、高密自动降档至 0.80/0.15mm 及邻域腾挪，放不下默认转装配层；自动附双面丝印专图 PNG',
     tags: ['silkscreen', 'designator', 'ref', 'tidy', 'dfm', 'assembly'],
     builtin_key: 'silk.auto_designators',
     params_schema: {
@@ -937,8 +937,8 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     params_schema: {
       type: 'object',
       properties: {
-        move_designators: { type: 'array', items: { type: 'object' }, description: '可选：点名微调位号 [{ ref, x_mm, y_mm, rotation_deg?, font_size_mm?, line_width_mm?, align_mode?, mirror?, visible?, layer? }]' },
-        add_texts: { type: 'array', items: { type: 'object' }, description: '可选：新增丝印文字 [{ side?, layer?, x_mm, y_mm, text, font_size_mm?, line_width_mm?, rotation_deg?, align_mode?, mirror?, reverse?, expansion_mm?, font_family? }]' },
+        move_designators: { type: 'array', items: { type: 'object' }, description: '可选：点名微调位号 [{ ref, x_mm, y_mm, rotation_deg?, font_size_mm?, line_width_mm?, align_mode?, mirror?, visible?, layer? }]（注意：嘉立创底层丝印 Layer 4 原生已自动镜像，mirror 须保持 false 或省略，切勿传 true 导致 3D 背面反字）' },
+        add_texts: { type: 'array', items: { type: 'object' }, description: '可选：新增丝印文字 [{ side?, layer?, x_mm, y_mm, text, font_size_mm?, line_width_mm?, rotation_deg?, align_mode?, mirror?, reverse?, expansion_mm?, font_family? }]（注意：底层 side="bottom"/layer=4 原生已自动镜像，mirror 须为 false 或省略，切勿传 true 导致实板背面反字）' },
         modify_texts: { type: 'array', items: { type: 'object' }, description: '可选：修改已有丝印文字 [{ id, x_mm?, y_mm?, text?, font_size_mm?, line_width_mm?, rotation_deg?, mirror?, reverse?, layer? }]' },
         delete_text_ids: { type: 'array', items: { type: 'string' }, description: '可选：待删除丝印文本图元 ID 列表' },
         add_polylines: { type: 'array', items: { type: 'object' }, description: '可选：新增丝印折线/边框/箭头 [{ side?, layer?, points_mm: [[x,y],...], closed?, line_width_mm? }]' },

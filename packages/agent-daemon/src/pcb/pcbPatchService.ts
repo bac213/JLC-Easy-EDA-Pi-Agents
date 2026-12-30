@@ -441,14 +441,35 @@ export function createPcbPatchService(
         25000,
       )) as { scene?: Scene; stamp?: string };
 
+    const isTransientCaptureError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      return /采样期间文档变化|图元分页变动或不完整|图元计数不符/.test(msg);
+    };
+    const runCaptureWithTransientRetry = async (): Promise<{ scene?: Scene; stamp?: string }> => {
+      const retryDelaysMs = [300, 600];
+      let attempt = 0;
+      while (true) {
+        try {
+          return await runCaptureOnce();
+        } catch (err) {
+          if (attempt < retryDelaysMs.length && isTransientCaptureError(err)) {
+            const delay = retryDelaysMs[attempt++];
+            await new Promise((r) => setTimeout(r, delay));
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+
     let data: { scene?: Scene; stamp?: string };
     try {
-      data = await runCaptureOnce();
+      data = await runCaptureWithTransientRetry();
     } catch (err) {
       if (!isNoPcbOpenError(err)) throw err;
       const ens = await ensureLivePcbTabActive(cli, picked.id, { allowCreate: false });
       if (!ens.ok) throw err;
-      data = await runCaptureOnce();
+      data = await runCaptureWithTransientRetry();
     }
     requireState(data?.scene && typeof data.stamp === 'string', '无法采集当前 PCB 实板快照');
     return { session: picked.id, title: picked.title, scene: data.scene, stamp: data.stamp };

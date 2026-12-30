@@ -1513,7 +1513,8 @@ return {
             lineWidthMm: Math.max(0.15, Number(raw.line_width_mm ?? raw.lineWidthMm ?? 0.15)),
             rotationDeg: Number(raw.rotation_deg ?? raw.rotationDeg ?? 0),
             alignMode: Number(raw.align_mode ?? raw.alignMode ?? 5),
-            mirror: typeof raw.mirror === 'boolean' ? raw.mirror : layer === 4 || layer === 10,
+            // EasyEDA Pro Layer 4 natively mirrors bottom silkscreen when `mirror = false`
+            mirror: typeof raw.mirror === 'boolean' ? raw.mirror : false,
             ...(raw.reverse === true ? { reverse: true } : {}),
             ...(typeof (raw.expansion_mm ?? raw.expansionMm) === 'number'
               ? { expansionMm: Number(raw.expansion_mm ?? raw.expansionMm) }
@@ -1626,7 +1627,8 @@ return {
             widthMm,
             heightMm,
             rotationDeg: Number(raw.rotation_deg ?? raw.rotationDeg ?? 0),
-            mirror: typeof raw.mirror === 'boolean' ? raw.mirror : layer === 4,
+            // EasyEDA Pro Layer 4 natively mirrors bottom objects when `mirror = false`
+            mirror: typeof raw.mirror === 'boolean' ? raw.mirror : false,
             dataUri,
             fileName: String(raw.file_name ?? raw.fileName ?? 'silk_img.png'),
           });

@@ -93,6 +93,8 @@ export interface ParentWakeupDeps {
   getChildLastReply?: (childId: string) => Promise<string | null>;
   promptParent?: (parentId: string, message: string) => Promise<void>;
   fallbackDelayMs?: number;
+  /** Grace window after `agent_settled` to absorb transient CoT 32k circuit-breaker / prefill-400 auto-reruns (~50ms). */
+  settleDebounceMs?: number;
   /** @deprecated Kept for backward compatibility; active children are never force-declared complete by a hard cap. */
   maxFallbackMs?: number;
 }
@@ -486,6 +488,7 @@ export function buildParentWakeupPrompt(
 }
 
 const DEFAULT_FALLBACK_MS = 45_000;
+const DEFAULT_SETTLE_DEBOUNCE_MS = 600;
 const ACTIVE_CHILD_STREAM_EVENTS = new Set<string>([
   "agent_start",
   "turn_start",
@@ -537,6 +540,10 @@ export function scheduleParentWakeup(
     typeof deps.fallbackDelayMs === "number" && deps.fallbackDelayMs >= 0
       ? deps.fallbackDelayMs
       : DEFAULT_FALLBACK_MS;
+  const settleDebounceMs =
+    typeof deps.settleDebounceMs === "number" && deps.settleDebounceMs >= 0
+      ? deps.settleDebounceMs
+      : DEFAULT_SETTLE_DEBOUNCE_MS;
 
   const map = pendingWakeupsMap();
   // Replace any un-fired wakeup for the same child session with the latest submission
@@ -545,12 +552,21 @@ export function scheduleParentWakeup(
   let settled = false;
   let unsub: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearSettleTimer = () => {
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+  };
 
   const cleanup = () => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
+    clearSettleTimer();
     if (unsub) {
       unsub();
       unsub = null;
@@ -623,7 +639,29 @@ export function scheduleParentWakeup(
 
   unsub = subscribeChild(payload.childSessionId, (ev) => {
     if (ev.type === "agent_settled") {
-      trigger("idle");
+      // Debounce `agent_settled` so transient aborts from CoT 32k circuit-breaker / prefill-400
+      // auto-reruns (~50ms gap before `agent_start` resumes) NEVER prematurely wake the parent as "idle".
+      clearSettleTimer();
+      const confirmSettle = () => {
+        settleTimer = null;
+        if (settled) return;
+        if (hasPendingDialog(payload.childSessionId)) {
+          armIdleFallbackTimer();
+          return;
+        }
+        const procState = getChildProcessState(payload.childSessionId);
+        if (procState === "working") {
+          armIdleFallbackTimer();
+          return;
+        }
+        trigger("idle");
+      };
+      if (settleDebounceMs === 0) {
+        confirmSettle();
+      } else {
+        settleTimer = setTimeout(confirmSettle, settleDebounceMs);
+        (settleTimer as unknown as { unref?: () => void }).unref?.();
+      }
       return;
     }
     if (ev.type === "client_exit") {
@@ -637,7 +675,9 @@ export function scheduleParentWakeup(
       return;
     }
     if (ACTIVE_CHILD_STREAM_EVENTS.has(ev.type)) {
-      // Child is still streaming its wrap-up or second submit; slide the idle fallback window.
+      // Child resumed streaming (e.g. CoT circuit-breaker auto-rerun or follow-up tool turn):
+      // cancel any pending settle confirmation and slide the idle fallback window.
+      clearSettleTimer();
       armIdleFallbackTimer();
     }
   });

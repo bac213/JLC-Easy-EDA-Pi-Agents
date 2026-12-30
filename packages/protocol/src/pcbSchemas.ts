@@ -317,7 +317,7 @@ export const PcbConstraintsSchema = z
           ref: z.string().min(1),
           pin: z.string().min(1),
           name: z.string().min(1),
-          source: z.enum(['human', 'schematic', 'brief']).default('human'),
+          source: z.enum(['human', 'schematic', 'brief', 'agent', 'circuit']).default('human'),
         }),
       )
       .default([]),
@@ -332,7 +332,7 @@ export const PcbConstraintsSchema = z
             diff_gap_mm: z.number().min(0.08).max(5).optional(),
             via_diameter_mm: z.number().min(0.2).max(4).optional(),
             via_hole_mm: z.number().min(0.1).max(3).optional(),
-            source: z.enum(['human', 'agent', 'brief']).default('agent'),
+            source: z.enum(['human', 'agent', 'brief', 'circuit']).default('agent'),
             reason: z.string().optional(),
           })
           .refine(

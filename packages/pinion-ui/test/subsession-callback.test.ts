@@ -39,6 +39,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
         calls.push({ parentId, message });
       },
       fallbackDelayMs: 5000,
+      settleDebounceMs: 5,
     });
 
     expect(res).toEqual({ scheduled: true, delivery: "on_child_settle" });
@@ -124,6 +125,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
         calls.push({ parentId, message });
       },
       fallbackDelayMs: 5000,
+      settleDebounceMs: 5,
     };
 
     scheduleParentWakeup({ ...BASE_PAYLOAD, childSessionId: "child-dup", summary: "v1" }, deps);
@@ -311,6 +313,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
           calls.push({ parentId, message });
         },
         fallbackDelayMs: 50,
+        settleDebounceMs: 5,
         maxFallbackMs: 400,
       },
     );
@@ -504,6 +507,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
           woke.push(msg);
         },
         fallbackDelayMs: 20,
+        settleDebounceMs: 5,
         maxFallbackMs: 40,
       },
     );
@@ -540,6 +544,7 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
           woke.push(msg);
         },
         fallbackDelayMs: 25,
+        settleDebounceMs: 5,
         maxFallbackMs: 40,
       },
     );
@@ -558,5 +563,48 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     await waitTicks(20);
     expect(woke.length).toBe(1);
     expect(woke[0]).toContain("子会话当前状态：idle");
+  });
+
+  test("F7: absorbs transient agent_settled from CoT 32k circuit-breaker abort+auto-rerun (~50ms) without firing fake idle callback", async () => {
+    const bus = new Emitter();
+    const woke: string[] = [];
+    let state: "working" | "idle" = "idle";
+
+    scheduleParentWakeup(
+      {
+        ...BASE_PAYLOAD,
+        childSessionId: "child-cot-rerun",
+        role: "script",
+        newStatus: "completed",
+      },
+      {
+        isChildLive: () => true,
+        getChildProcessState: () => state,
+        subscribeChild: (_id, fn) => bus.on("ev", fn),
+        getChildLastReply: async () => "真正收口完成",
+        promptParent: async (_pid, msg) => {
+          woke.push(msg);
+        },
+        fallbackDelayMs: 5000,
+        settleDebounceMs: 120,
+      },
+    );
+
+    // 1. CoT 32k circuit breaker aborts LLM -> transient agent_settled arrives
+    bus.emit("ev", { type: "agent_settled" } satisfies PiEvent);
+    // 2. 50ms later, cot-guard triggers auto-rerun -> agent_start resumes working!
+    await waitTicks(50);
+    state = "working";
+    bus.emit("ev", { type: "agent_start" } satisfies PiEvent);
+    // 3. Wait past the 120ms settle window -> parent MUST NOT have been woken!
+    await waitTicks(140);
+    expect(woke.length).toBe(0);
+
+    // 4. Child genuinely finishes its turn -> wakes parent cleanly ONCE
+    state = "idle";
+    bus.emit("ev", { type: "agent_settled" } satisfies PiEvent);
+    await waitTicks(160);
+    expect(woke.length).toBe(1);
+    expect(woke[0]).toContain("真正收口完成");
   });
 });

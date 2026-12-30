@@ -265,12 +265,17 @@ export function buildEdaPcbBlockPackParams(canApplyPack: boolean) {
     virtual_board_mm: Type.Optional(
       Type.Object(
         {
-          width: Type.Number(),
-          height: Type.Number(),
-          originX: Type.Optional(Type.Number()),
-          originY: Type.Optional(Type.Number()),
+          width: Type.Number({ description: "虚拟板宽 (mm, >=10)" }),
+          height: Type.Number({ description: "虚拟板高 (mm, >=10)" }),
+          originX: Type.Optional(Type.Number({ description: "虚拟板左边界 minX (mm)，默认 0" })),
+          originY: Type.Optional(
+            Type.Number({
+              description:
+                "虚拟板下边界 minY (mm)；嘉立创默认顶左原点为 (0,0) 向 -Y 延伸（即 y∈[-height, 0]），省略时默认 -height。若所有 seed_origins_mm 均在 -Y 象限而误传 originY=0，服务端会自动对齐到 -height",
+            }),
+          ),
         },
-        { description: "可选：尚未画板框前先按虚拟板框尺寸试拼" },
+        { description: "可选：尚未画板框前先按虚拟板框尺寸试拼（y 默认遵循嘉立创 [-height, 0] 坐标系）" },
       ),
     ),
     seed_origins_mm: Type.Optional(

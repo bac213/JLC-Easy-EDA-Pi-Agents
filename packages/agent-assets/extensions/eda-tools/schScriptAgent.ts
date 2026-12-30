@@ -443,11 +443,29 @@ export function registerSchScript(
           // Always return the reconciled list first. Never perform a write on a stale request.
           return { ok: true, block: describe(q), restored: true };
         }
-        if (action === "status") return q ? { ok: true, block: describe(q) } : failure("尚未建立分块计划，请检查图面后预览。");
+        if (action === "status") {
+          return q
+            ? { ok: true, has_plan: true, block: describe(q) }
+            : {
+                ok: true,
+                has_plan: false,
+                block: {
+                  total: 0,
+                  phase: "none",
+                  next: "尚未建立分块计划，请先调用 eda_sch_place(preview_only=true, direct_nets=[...]) 预览并生成分块计划。",
+                },
+              };
+        }
         if (action && (params.preview_only || params.notes || params.region_box || (action !== "place" && action !== "sandbox" && action !== "commit" && params.components?.length))) {
           return failure("block_action 请单独调用，不与预览、器件或注释混用。", q);
         }
         if (action && (!q || !current(q) || params.block_id !== q.progress.index + 1)) {
+          if (q && !current(q)) {
+            return failure(
+              "全部分块均已落盘（phase=verify），已无待施工活动块；请勿再调 block_action=sandbox/place/commit，直接做整页 DRC/audit/tidy 验收并 submit_artifact 收口。",
+              q,
+            );
+          }
           return failure("无此活动块，请先查询 status。", q);
         }
         if (action === "sandbox" && q) {
@@ -529,7 +547,15 @@ export function registerSchScript(
           updateTelemetry(page, q, "reviewed");
           return ok ? { ok: true, block: describe(q) } : failure(q.progress.review!, q);
         }
-        if (q && params.preview_only) return failure("已有分块计划，请用 status 查看，勿重置现场。", q);
+        if (q && params.preview_only) {
+          if (!current(q)) {
+            return failure(
+              "全部分块均已落盘（phase=verify），严禁重开 preview_only 重置现场；查单件引脚坐标请调 eda_component_pins / eda_schematic_summary，局部修线或挪件请调 eda_sch_edit / eda_sch_connect。",
+              q,
+            );
+          }
+          return failure("已有分块计划，请用 status 查看，勿重置现场。", q);
+        }
         let locked: ReturnType<typeof lockedInput> | undefined;
         if (params.preview_only && task && page === pageKey(boundPage)) {
           try { locked = lockedInput(call.cwd, task); }

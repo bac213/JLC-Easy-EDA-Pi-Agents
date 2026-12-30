@@ -110,7 +110,7 @@ export function parsePageNumbers(input: string | number[]): number[] {
   return Array.from(pages).sort((a, b) => a - b);
 }
 
-function resolveDatasheetPath(params: {
+export function resolveDatasheetPath(params: {
   lcsc_id?: string;
   local_path?: string;
   cwd?: string;
@@ -127,8 +127,41 @@ function resolveDatasheetPath(params: {
   if (params.lcsc_id?.trim() && params.cwd) {
     const norm = params.lcsc_id.trim().toUpperCase();
     const id = /^\d+$/.test(norm) ? `C${norm}` : norm;
-    const candidate = path.join(params.cwd, '.eda-agent', 'datasheets', `${id}.pdf`);
-    if (fs.existsSync(candidate)) return candidate;
+    const dsDir = path.join(params.cwd, '.eda-agent', 'datasheets');
+    // fetch_datasheet(prefer_official=true) saves `<LCSC>_official.pdf`, while default saves `<LCSC>.pdf`.
+    for (const candidateName of [`${id}_official.pdf`, `${id}.pdf`]) {
+      const candidate = path.join(dsDir, candidateName);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    // Case-insensitive & suffixed fallback (e.g. `<LCSC>_datasheet.pdf` or lowercase filename)
+    try {
+      if (fs.existsSync(dsDir)) {
+        const prefixLower = id.toLowerCase();
+        const matches = fs
+          .readdirSync(dsDir)
+          .filter((name) => {
+            const lower = name.toLowerCase();
+            return (
+              lower.endsWith('.pdf') &&
+              (lower === `${prefixLower}.pdf` || lower.startsWith(`${prefixLower}_`))
+            );
+          })
+          .map((name) => {
+            const full = path.join(dsDir, name);
+            try {
+              const st = fs.statSync(full);
+              return st.isFile() && st.size > 0 ? { full, mtimeMs: st.mtimeMs } : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((x): x is { full: string; mtimeMs: number } => Boolean(x))
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        if (matches.length > 0) return matches[0].full;
+      }
+    } catch {
+      // ignore fs listing errors
+    }
   }
   return null;
 }
@@ -253,6 +286,8 @@ export async function ocrDatasheetPages(params: {
   pages: string | number[];
   cwd?: string;
   force_refresh?: boolean;
+  /** Optional lazy downloader invoked when `lcsc_id` is passed and no local PDF exists yet. */
+  autoFetchPdf?: (lcscId: string) => Promise<string | null>;
 }): Promise<{
   ok: boolean;
   cached?: boolean;
@@ -282,7 +317,19 @@ export async function ocrDatasheetPages(params: {
     };
   }
 
-  const pdfPath = resolveDatasheetPath(params);
+  let pdfPath = resolveDatasheetPath(params);
+  if (!pdfPath && params.lcsc_id?.trim() && params.autoFetchPdf) {
+    try {
+      const fetched = await params.autoFetchPdf(params.lcsc_id.trim());
+      if (fetched && fs.existsSync(fetched)) {
+        pdfPath = fetched;
+      } else {
+        pdfPath = resolveDatasheetPath(params);
+      }
+    } catch {
+      // Fall through to standard missing-file error below
+    }
+  }
   if (!pdfPath) {
     return {
       ok: false,
@@ -548,6 +595,8 @@ export async function analyzeImageWithVision(params: {
   pages?: string | number[];
   prompt: string;
   cwd?: string;
+  /** Optional lazy downloader invoked when `lcsc_id` is passed and no local PDF exists yet. */
+  autoFetchPdf?: (lcscId: string) => Promise<string | null>;
 }): Promise<{
   ok: boolean;
   model?: string;
@@ -589,11 +638,23 @@ export async function analyzeImageWithVision(params: {
 
   // Mode A: PDF pages (auto-routes native PDF slice vs rendered PNG pages based on model capability!)
   if (params.pdf_path?.trim() || params.lcsc_id?.trim()) {
-    const pdfPath = resolveDatasheetPath({
+    let pdfPath = resolveDatasheetPath({
       local_path: params.pdf_path,
       lcsc_id: params.lcsc_id,
       cwd: params.cwd,
     });
+    if (!pdfPath && params.lcsc_id?.trim() && params.autoFetchPdf) {
+      try {
+        const fetched = await params.autoFetchPdf(params.lcsc_id.trim());
+        if (fetched && fs.existsSync(fetched)) {
+          pdfPath = fetched;
+        } else {
+          pdfPath = resolveDatasheetPath({ local_path: params.pdf_path, lcsc_id: params.lcsc_id, cwd: params.cwd });
+        }
+      } catch {
+        // Fall through to standard missing-file error below
+      }
+    }
     if (!pdfPath) {
       return {
         ok: false,

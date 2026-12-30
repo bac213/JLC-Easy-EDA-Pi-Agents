@@ -72,10 +72,15 @@ const MAX_SAVED_WEB_CHARS = 512 * 1024;
 const ENGINE_TIMEOUT_MS = 8000;
 const AUTH_COOLDOWN_MS = 15 * 60 * 1000;
 const RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000;
-const NETWORK_COOLDOWN_MS = 3 * 60 * 1000;
+const NETWORK_COOLDOWN_MS = 60 * 1000;
+const NETWORK_FAILURE_STREAK_WINDOW_MS = 90 * 1000;
+const NETWORK_FAILURE_TRIP_THRESHOLD = 2;
+const TRANSIENT_NETWORK_RETRY_DELAY_MS = 450;
+const TRANSIENT_NETWORK_RETRY_MAX_ELAPSED_MS = 12_000;
 const MIN_RICH_HTML_CHARS = 250;
 
 const providerCooldownByKey = new Map<string, { until: number; reason: string }>();
+const providerNetworkFailuresByKey = new Map<string, { count: number; lastAt: number }>();
 
 function hashKeyPrefix(key: string): string {
   return crypto.createHash('sha256').update(key).digest('hex').slice(0, 12);
@@ -87,6 +92,30 @@ function cooldownMapKey(provider: string, apiKey: string): string {
 
 export function clearSearchProviderCooldowns(): void {
   providerCooldownByKey.clear();
+  providerNetworkFailuresByKey.clear();
+}
+
+function recordProviderSuccess(provider: string, apiKey: string): void {
+  const k = cooldownMapKey(provider, apiKey);
+  providerCooldownByKey.delete(k);
+  providerNetworkFailuresByKey.delete(k);
+}
+
+async function fetchWithTransientNetworkRetry(
+  doFetch: () => Promise<Response>,
+  retryDelayMs = TRANSIENT_NETWORK_RETRY_DELAY_MS,
+): Promise<Response> {
+  const startedAt = Date.now();
+  try {
+    return await doFetch();
+  } catch (err) {
+    // Only retry fast socket/TLS/proxy glitches (<12s); never double a full 30s hang.
+    if (Date.now() - startedAt >= TRANSIENT_NETWORK_RETRY_MAX_ELAPSED_MS) {
+      throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    return await doFetch();
+  }
 }
 
 function getProviderCooldownReason(provider: string, apiKey: string): string | null {
@@ -124,9 +153,19 @@ function tripProviderCooldown(provider: string, apiKey: string, status: number):
 
 function tripProviderNetworkCooldown(provider: string, apiKey: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err);
-  providerCooldownByKey.set(cooldownMapKey(provider, apiKey), {
-    until: Date.now() + NETWORK_COOLDOWN_MS,
-    reason: `网络不可达/超时（${cleanText(msg, 60)}，3 分钟内自动跳过）`,
+  const k = cooldownMapKey(provider, apiKey);
+  const now = Date.now();
+  const prev = providerNetworkFailuresByKey.get(k);
+  const count = prev && now - prev.lastAt <= NETWORK_FAILURE_STREAK_WINDOW_MS ? prev.count + 1 : 1;
+  providerNetworkFailuresByKey.set(k, { count, lastAt: now });
+  // Do NOT lock out a working provider on a single transient socket blip;
+  // require 2 consecutive network failures before entering cooldown.
+  if (count < NETWORK_FAILURE_TRIP_THRESHOLD) {
+    return;
+  }
+  providerCooldownByKey.set(k, {
+    until: now + NETWORK_COOLDOWN_MS,
+    reason: `网络不可达/超时（${cleanText(msg, 60)}，连续 ${count} 次失败，60 秒内自动跳过）`,
   });
 }
 
@@ -529,10 +568,10 @@ async function searchGeminiGrounding(
 
   let res: Response;
   try {
-    res = await sendGenerate(Boolean(thinkingConfig), 2048);
+    res = await fetchWithTransientNetworkRetry(() => sendGenerate(Boolean(thinkingConfig), 2048));
     // If a specific model/relay rejects thinkingConfig with HTTP 400, retry once cleanly without it
     if (res.status === 400 && thinkingConfig) {
-      res = await sendGenerate(false, 4096);
+      res = await fetchWithTransientNetworkRetry(() => sendGenerate(false, 4096));
     }
   } catch (err) {
     tripProviderNetworkCooldown('gemini_grounding', apiKey, err);
@@ -543,6 +582,7 @@ async function searchGeminiGrounding(
     tripProviderCooldown('gemini_grounding', apiKey, res.status);
     throw new Error(`Gemini Grounding HTTP ${res.status}`);
   }
+  recordProviderSuccess('gemini_grounding', apiKey);
 
   const json = (await res.json()) as {
     candidates?: Array<{
@@ -607,20 +647,22 @@ async function searchSerper(apiKey: string, query: string, limit: number): Promi
   const hasCjk = /[\u4e00-\u9fff]/.test(query);
   let res: Response;
   try {
-    res = await fetch('https://google.serper.dev/search', {
-      method: 'POST',
-      signal: AbortSignal.timeout(10000),
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-KEY': apiKey,
-      },
-      body: JSON.stringify({
-        q: query,
-        gl: hasCjk ? 'cn' : 'us',
-        hl: hasCjk ? 'zh-cn' : 'en',
-        num: Math.min(Math.max(limit, 5), 10),
+    res = await fetchWithTransientNetworkRetry(() =>
+      fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-KEY': apiKey,
+        },
+        body: JSON.stringify({
+          q: query,
+          gl: hasCjk ? 'cn' : 'us',
+          hl: hasCjk ? 'zh-cn' : 'en',
+          num: Math.min(Math.max(limit, 5), 10),
+        }),
       }),
-    });
+    );
   } catch (err) {
     tripProviderNetworkCooldown('serper', apiKey, err);
     throw err;
@@ -630,6 +672,7 @@ async function searchSerper(apiKey: string, query: string, limit: number): Promi
     tripProviderCooldown('serper', apiKey, res.status);
     throw new Error(`Serper HTTP ${res.status}`);
   }
+  recordProviderSuccess('serper', apiKey);
 
   const json = (await res.json()) as {
     answerBox?: { title?: string; answer?: string; snippet?: string; link?: string };
@@ -691,19 +734,21 @@ async function searchSerper(apiKey: string, query: string, limit: number): Promi
 async function searchBocha(apiKey: string, query: string, limit: number): Promise<WebSearchResult[]> {
   let res: Response;
   try {
-    res = await fetch('https://api.bochaai.com/v1/web-search', {
-      method: 'POST',
-      signal: AbortSignal.timeout(12000),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        query,
-        summary: true,
-        count: Math.min(Math.max(limit, 5), 10),
+    res = await fetchWithTransientNetworkRetry(() =>
+      fetch('https://api.bochaai.com/v1/web-search', {
+        method: 'POST',
+        signal: AbortSignal.timeout(12000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          query,
+          summary: true,
+          count: Math.min(Math.max(limit, 5), 10),
+        }),
       }),
-    });
+    );
   } catch (err) {
     tripProviderNetworkCooldown('bocha', apiKey, err);
     throw err;
@@ -713,6 +758,7 @@ async function searchBocha(apiKey: string, query: string, limit: number): Promis
     tripProviderCooldown('bocha', apiKey, res.status);
     throw new Error(`Bocha HTTP ${res.status}`);
   }
+  recordProviderSuccess('bocha', apiKey);
 
   type BochaItem = { name?: string; title?: string; url?: string; summary?: string; snippet?: string };
   const json = (await res.json()) as {
@@ -757,13 +803,13 @@ async function searchZhipu(
 
   let res: Response;
   try {
-    res = await invoke(preferredEngine);
+    res = await fetchWithTransientNetworkRetry(() => invoke(preferredEngine));
     if (
       !res.ok &&
       preferredEngine === 'search_pro' &&
       (res.status === 400 || res.status === 403 || res.status === 404 || res.status === 429)
     ) {
-      res = await invoke('search_std');
+      res = await fetchWithTransientNetworkRetry(() => invoke('search_std'));
     }
   } catch (err) {
     tripProviderNetworkCooldown('zhipu', apiKey, err);
@@ -774,6 +820,7 @@ async function searchZhipu(
     tripProviderCooldown('zhipu', apiKey, res.status);
     throw new Error(`Zhipu Search HTTP ${res.status}`);
   }
+  recordProviderSuccess('zhipu', apiKey);
 
   type ZhipuItem = { title?: string; link?: string; url?: string; content?: string; summary?: string; snippet?: string };
   const json = (await res.json()) as {
@@ -858,19 +905,21 @@ async function searchDeepSeek(
 ): Promise<WebSearchResult[]> {
   let res: Response;
   try {
-    res = await fetch('https://api.deepseek.com/v1/tools/search', {
-      method: 'POST',
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        query: query.slice(0, 128),
-        count: Math.min(Math.max(1, limit), 20),
-        need_content: needContent,
+    res = await fetchWithTransientNetworkRetry(() =>
+      fetch('https://api.deepseek.com/v1/tools/search', {
+        method: 'POST',
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          query: query.slice(0, 128),
+          count: Math.min(Math.max(1, limit), 20),
+          need_content: needContent,
+        }),
       }),
-    });
+    );
   } catch (err) {
     tripProviderNetworkCooldown('deepseek', apiKey, err);
     throw err;
@@ -879,6 +928,7 @@ async function searchDeepSeek(
     tripProviderCooldown('deepseek', apiKey, res.status);
     throw new Error(`DeepSeek Search HTTP ${res.status}`);
   }
+  recordProviderSuccess('deepseek', apiKey);
   const json = (await res.json()) as {
     results?: Array<{
       title?: string;
@@ -950,12 +1000,14 @@ async function fetchDeepSeekPage(
 async function searchTavily(apiKey: string, query: string, limit: number): Promise<WebSearchResult[]> {
   let res: Response;
   try {
-    res = await fetch('https://api.tavily.com/search', {
-      method: 'POST',
-      signal: AbortSignal.timeout(10000),
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ api_key: apiKey, query, max_results: limit }),
-    });
+    res = await fetchWithTransientNetworkRetry(() =>
+      fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        signal: AbortSignal.timeout(10000),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: apiKey, query, max_results: limit }),
+      }),
+    );
   } catch (err) {
     tripProviderNetworkCooldown('tavily', apiKey, err);
     throw err;
@@ -964,6 +1016,7 @@ async function searchTavily(apiKey: string, query: string, limit: number): Promi
     tripProviderCooldown('tavily', apiKey, res.status);
     throw new Error(`Tavily HTTP ${res.status}`);
   }
+  recordProviderSuccess('tavily', apiKey);
   const json = (await res.json()) as {
     results?: Array<{ title?: string; url?: string; content?: string; score?: number }>;
   };
@@ -1689,6 +1742,15 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
     Boolean(synthesizedSummary) ||
     Boolean(fetchedPages?.some((p) => p.ok));
 
+  const allNetworkOrCooldownErrors =
+    !ok &&
+    tried.length > 0 &&
+    tried.every(
+      (t) =>
+        t.status === 'error' &&
+        /已熔断跳过|网络不可达|Unable to connect|fetch failed|ETIMEDOUT|ECONN|socket|timeout/i.test(t.reason ?? ''),
+    );
+
   return {
     ok,
     query,
@@ -1699,8 +1761,9 @@ export async function unifiedWebSearch(input: UnifiedWebSearchInput): Promise<Un
     ...(fetchedPages ? { fetched_pages: fetchedPages } : {}),
     ...(!ok
       ? {
-          error:
-            '所有搜索源均未返回结果，请尝试精简关键词或配置 Gemini / Serper / 博查 / 智谱 / Tavily / DeepSeek 搜索 API Key',
+          error: allNetworkOrCooldownErrors
+            ? '当前已启用的搜索源均网络不可达或正处于短冷却期，请勿连续重复调用 web_search，请改用 search_parts / fetch_datasheet / 官方 PDF 手册核实，或在设置中启用国内兜底渠道'
+            : '所有搜索源均未返回结果，请尝试精简关键词或配置 Gemini / Serper / 博查 / 智谱 / Tavily / DeepSeek 搜索 API Key',
         }
       : {}),
   };

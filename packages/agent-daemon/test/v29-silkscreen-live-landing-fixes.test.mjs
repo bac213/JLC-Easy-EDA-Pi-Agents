@@ -8,6 +8,7 @@ import { applyPatch } from '../dist/pcb/pcbApplyPatch.js';
 import { createPcbPatchService } from '../dist/pcb/pcbPatchService.js';
 import { buildAutoAnnotationsSilkPatch } from '../dist/pcb/silk/autoAnnotations.js';
 import { renderSilkscreenPreviewPng } from '../dist/pcb/silk/silkVisualRenderer.js';
+import { resolveTrustedPcbCwd } from '../dist/server/pcbRouteHelpers.js';
 
 function makeMockOutlineCanvas({ corruptRowBbox = true, corruptApiBbox = false } = {}) {
   const outlinePoly = {
@@ -160,34 +161,63 @@ describe('v29 Silkscreen Live Landing Fixes (Outline Capture, 10x Expansion, Und
         pcb_Primitive: {
           getPrimitivesBBox: async ([id]) => {
             const rec = store.get(id);
-            const pad = rec ? rec.exp : 0;
-            return { minX: 900 - pad, maxX: 1100 + pad, minY: -80 - pad, maxY: -50 + pad };
+            const pad = rec && rec.rev ? rec.exp : 0;
+            return { minX: 900 - pad, maxX: 1100 + pad, minY: -80 - pad, maxY: -45 + pad };
           },
         },
         pcb_PrimitiveString: {
           create: async (_l, _x, _y, text, _ff, _fs, _lw, _am, _rot, rev, exp) => {
             const id = `str_${++seq}`;
             const storedExp =
-              mode === 'clamped' ? 78.74 : mode === 'create_and_modify_10x' || mode === 'create_only_10x' ? exp * 10 : exp;
+              mode === 'clamped'
+                ? 78.74
+                : mode === 'create_and_modify_10x' || mode === 'create_only_10x' || mode === 'lying_created_obj_10x'
+                  ? exp * 10
+                  : exp;
             const rec = { id, text, rev, exp: storedExp };
             store.set(id, rec);
+            // Simulate EasyEDA Pro v4.1.128 bug: returned `created` object lies about getState_Expansion()
+            // and echoes raw `exp` while the real bbox & refetched `get(id)` reflect 10x inflated slab!
+            if (mode === 'lying_created_obj_10x') {
+              return {
+                getState_PrimitiveId: () => id,
+                getState_Expansion: () => exp,
+                getState_Reverse: () => rev,
+                getState_Text: () => text,
+              };
+            }
             return makeObj(rec);
           },
           modify: async (id, prop) => {
             const rec = store.get(id);
-            if (rec && prop.expansion !== undefined) {
-              rec.exp =
-                mode === 'clamped'
-                  ? 78.74
-                  : mode === 'create_and_modify_10x'
-                    ? prop.expansion * 10
-                    : prop.expansion;
+            if (rec) {
+              if (prop.reverse !== undefined) rec.rev = prop.reverse;
+              if (prop.expansion !== undefined) {
+                rec.exp =
+                  prop.reverse === false
+                    ? 0
+                    : mode === 'clamped'
+                      ? 78.74
+                      : mode === 'create_and_modify_10x' || mode === 'lying_created_obj_10x'
+                        ? prop.expansion * 10
+                        : prop.expansion;
+              }
             }
             return rec ? makeObj(rec) : undefined;
           },
           get: async (id) => {
             const rec = store.get(id);
-            return rec ? makeObj(rec) : undefined;
+            if (!rec) return undefined;
+            if (mode === 'lying_created_obj_10x') {
+              // Even if get() still lags inside the same command group, live getPrimitivesBBox exposes the 10x slab!
+              return {
+                getState_PrimitiveId: () => rec.id,
+                getState_Expansion: () => (rec.rev ? rec.exp / 10 : 0),
+                getState_Reverse: () => rec.rev,
+                getState_Text: () => rec.text,
+              };
+            }
+            return makeObj(rec);
           },
         },
       };
@@ -217,12 +247,19 @@ describe('v29 Silkscreen Live Landing Fixes (Outline Capture, 10x Expansion, Und
     expect(Math.abs(createOnly10x.stored.exp - 7.874)).toBeLessThan(0.05);
     expect(createOnly10x.res.silkWarnings).toBeUndefined();
 
-    // Case C: EasyEDA clamps expansion to 78.74 mil (2.0 mm) -> emits actionable silkWarnings + exact live bbox
+    // Case C: EasyEDA hard-clamps expansion to 78.74 mil (2.0 mm yellow slab) -> auto-downgrades to reverse=false + warns!
     const clamped = await runScenario('clamped');
     expect(clamped.res.ok).toBe(true);
+    expect(clamped.stored.rev).toBe(false);
+    expect(clamped.stored.exp).toBe(0);
     expect(clamped.res.silkWarnings?.length).toBe(1);
-    expect(clamped.res.silkWarnings?.[0]).toContain('2mm');
-    expect(clamped.res.actualSilkTextBboxesMm?.[0]?.expansionMm).toBeCloseTo(2.0, 2);
+    expect(clamped.res.silkWarnings?.[0]).toContain('已自动降级为普通正向丝印');
+
+    // Case D (Exact HuNao live bug): created & get() lie about expansion (echo 0.2mm) while getPrimitivesBBox
+    // shows a 10x bloated yellow slab -> live bbox short-side detects bloat and auto-calibrates!
+    const lyingObj = await runScenario('lying_created_obj_10x');
+    expect(lyingObj.res.ok).toBe(true);
+    expect(lyingObj.stored.exp).toBeLessThan(16);
   });
 
   test('3. undoCheckpoint recovery escape hatch unwinds silkscreen checkpoint even if scene capture throws', async () => {
@@ -360,5 +397,111 @@ describe('v29 Silkscreen Live Landing Fixes (Outline Capture, 10x Expansion, Und
     expect(preview.counts.topTexts).toBe(1);
     expect(preview.counts.topGraphics).toBe(1);
     expect(preview.pngBase64.length).toBeGreaterThan(2000);
+  });
+
+  test('5. readScene recovers from EasyEDA v4.1.128 foreign silkscreen polyline leak onto Layer 11 getState_Polygon()', async () => {
+    // Exact HuNao live failure: Layer 11 outline `956027ccd20bdd62` (52x80mm rounded rect) has BOTH rowBbox and
+    // apiBbox = [-5, -3154.6, 2052.2, 5] mil ([-0.13,-80.13,52.13,0.13]mm), while EasyEDA Pro's `getState_Polygon()`
+    // leaks the newly added Layer 4 silkscreen line [10,-35]..[20,-35]mm!
+    const buildLeakingEda = ({ withDocSourcePoly = true, withSingleGet = false } = {}) => {
+      const outlineTrueBbox = { left: -5, bottom: -3154.6, right: 2052.2, top: 5 };
+      const silkLineBbox = { left: 390, bottom: -1382, right: 791, top: -1374 };
+      const leakedSilkSrc = [393.7, -1377.95, 'L', 787.4, -1377.95];
+      const realOutlineSrc = ['R', 0, 0, 2047.244, 3149.606, 0, 78.74];
+      const docLines = [
+        `${JSON.stringify({ type: 'DOCHEAD' })}||${JSON.stringify({ uuid: 'pcb_leak', docType: 'PCB' })}|`,
+      ];
+      if (withDocSourcePoly) {
+        docLines.push(
+          `${JSON.stringify({ type: 'POLY', id: '956027ccd20bdd62' })}||${JSON.stringify({ layerId: 11, path: realOutlineSrc })}|`,
+        );
+      }
+      return {
+        dmt_SelectControl: {
+          getCurrentDocumentInfo: async () => ({ documentType: 3, parentProjectUuid: 'p_l', uuid: 'pcb_leak', tabId: 't_l' }),
+        },
+        dmt_Pcb: { getCurrentPcbInfo: async () => ({ uuid: 'pcb_leak', parentProjectUuid: 'p_l' }) },
+        pcb_SelectControl: { getAllSelectedPrimitives_PrimitiveId: async () => [] },
+        sys_FileManager: { getDocumentSource: async () => docLines.join('\n') },
+        pcb_Layer: { getAllLayers: async () => [{ id: 1, name: 'TopLayer', layerStatus: 1 }, { id: 2, name: 'BottomLayer', layerStatus: 1 }] },
+        pcb_Primitive: {
+          findPrimitives: async () => ({
+            total: 2,
+            hasMore: false,
+            nextCursor: undefined,
+            items: [
+              { primitiveId: '956027ccd20bdd62', type: 'Polyline', layerId: 11, net: '', locked: false, bbox: outlineTrueBbox },
+              { primitiveId: 'silk_line_1', type: 'Polyline', layerId: 4, net: '', locked: false, bbox: silkLineBbox },
+            ],
+          }),
+          getPrimitivesBBox: async ([id]) => {
+            const b = id === '956027ccd20bdd62' ? outlineTrueBbox : silkLineBbox;
+            return { minX: b.left, minY: b.bottom, maxX: b.right, maxY: b.top };
+          },
+        },
+        pcb_PrimitivePolyline: {
+          getAll: async () => [
+            {
+              getState_PrimitiveId: () => '956027ccd20bdd62',
+              getState_Layer: () => 11,
+              getState_LineWidth: () => 10,
+              // CORRUPTED: returns the Layer 4 silkscreen line instead of Layer 11 outline!
+              getState_Polygon: () => ({ getSource: () => leakedSilkSrc }),
+            },
+          ],
+          get: async () =>
+            withSingleGet
+              ? {
+                  getState_PrimitiveId: () => '956027ccd20bdd62',
+                  getState_Layer: () => 11,
+                  getState_LineWidth: () => 10,
+                  getState_Polygon: () => ({ getSource: () => realOutlineSrc }),
+                }
+              : {
+                  getState_PrimitiveId: () => '956027ccd20bdd62',
+                  getState_Layer: () => 11,
+                  getState_LineWidth: () => 10,
+                  getState_Polygon: () => ({ getSource: () => leakedSilkSrc }),
+                },
+        },
+        pcb_PrimitiveLine: { getAll: async () => [] },
+        pcb_PrimitiveArc: { getAll: async () => [] },
+        pcb_PrimitiveComponent: { getAll: async () => [] },
+        pcb_PrimitiveVia: { getAll: async () => [] },
+        pcb_PrimitiveString: { getAll: async () => [] },
+        pcb_PrimitiveAttribute: { getAll: async () => [] },
+      };
+    };
+
+    // Case A: recovers exact rounded_rect from `.epcb` docSource POLY record
+    const scDoc = await readScene(buildLeakingEda({ withDocSourcePoly: true, withSingleGet: false }), undefined, { ignoreSelection: true });
+    expect(scDoc.outlineId).toBe('956027ccd20bdd62');
+    expect(scDoc.boardOutlineKind).toBe('rounded_rect');
+    expect(Math.round(scDoc.board.maxXNm / 1e6)).toBe(52);
+    expect(Math.round(scDoc.board.minYNm / 1e6)).toBe(-80);
+
+    // Case B: recovers via agreed rowBbox + apiBbox fallback even if docSource POLY schema differs
+    const scFallback = await readScene(buildLeakingEda({ withDocSourcePoly: false, withSingleGet: false }), undefined, { ignoreSelection: true });
+    expect(scFallback.outlineId).toBe('956027ccd20bdd62');
+    expect(Math.round(scFallback.board.maxXNm / 1e6)).toBe(52);
+    expect(Math.round(scFallback.board.minYNm / 1e6)).toBe(-80);
+
+    // Case C: recovers via single-ID `pcb_PrimitivePolyline.get(polyId)`
+    const scSingle = await readScene(buildLeakingEda({ withDocSourcePoly: false, withSingleGet: true }), undefined, { ignoreSelection: true });
+    expect(scSingle.boardOutlineKind).toBe('rounded_rect');
+  });
+
+  test('6. resolveTrustedPcbCwd prioritizes cryptographically signed session cwd over stale cached project workspace', () => {
+    const staleOtherWs = path.resolve(os.tmpdir(), 'stale-rk3399-ws');
+    const signedSessionWs = path.resolve(os.tmpdir(), 'active-555-ws');
+    const resolved = resolveTrustedPcbCwd(
+      {
+        resolveWorkspaceForProject: () => staleOtherWs,
+        options: { workspaceDir: staleOtherWs },
+      },
+      { cwd: staleOtherWs },
+      { authMode: 'agent_token', identity: { cwd: signedSessionWs } },
+    );
+    expect(resolved).toBe(signedSessionWs);
   });
 });

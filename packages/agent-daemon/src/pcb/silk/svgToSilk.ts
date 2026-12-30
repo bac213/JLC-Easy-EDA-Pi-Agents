@@ -1119,7 +1119,8 @@ export async function compileSvgToSilkPatch(
       widthMm: round4(drawnW),
       heightMm: round4(drawnH),
       rotationDeg: options.rotationDeg ?? 0,
-      mirror: side === 'bottom',
+      // EasyEDA Pro Layer 4 natively mirrors bottom silkscreen objects when `mirror = false`
+      mirror: false,
       dataUri,
       fileName: options.fileName?.trim() || `${tag}.png`,
       tag,
@@ -1127,12 +1128,19 @@ export async function compileSvgToSilkPatch(
   } else {
     const baseTolMm = Math.max(0.02, Math.min(0.15, options.chordToleranceMm ?? 0.035));
     const darkFills: Array<{ rings: Array<Array<[number, number]>>; box: RectMm }> = [];
+    // Support BOTH black-on-white SVGs (dark=ink, white-inside-dark=cutout) AND white-on-transparent
+    // PCB silkscreen SVGs (`stroke="#fff"` / `fill="#fff"` with zero dark shapes)!
+    const hasDarkInk =
+      parsed.shapes.some((s) => (!s.isFullRect && s.fillPaint === 'ink') || s.strokePaint === 'ink') ||
+      parsed.texts.some((t) => t.fillPaint === 'ink');
+    const isInkPaint = (p: 'none' | 'ink' | 'light'): boolean =>
+      hasDarkInk ? p === 'ink' : p === 'ink' || p === 'light';
 
     for (const sh of parsed.shapes) {
       if (sh.isFullRect && sh.fillPaint === 'light') continue;
 
-      // 1. Handle fills (dark solid shapes, plus white cutout holes inside prior dark fills!)
-      if (sh.fillPaint === 'ink') {
+      // 1. Handle fills (ink solid shapes, plus white cutout holes inside prior dark fills!)
+      if (isInkPaint(sh.fillPaint)) {
         const closedRings: Array<Array<[number, number]>> = [];
         for (const sp of sh.subpaths) {
           if (sp.points.length < 3) continue;
@@ -1156,7 +1164,7 @@ export async function compileSvgToSilkPatch(
         if (closedRings.length > 0) {
           darkFills.push({ rings: closedRings, box: ringBounds(closedRings[0]) });
         }
-      } else if (sh.fillPaint === 'light' && darkFills.length > 0) {
+      } else if (hasDarkInk && sh.fillPaint === 'light' && darkFills.length > 0) {
         // Light/white inner shapes (e.g. eye white or wheel hub cutout) become opposite-winding holes inside enclosing dark fill
         for (const sp of sh.subpaths) {
           if (sp.points.length < 3) continue;
@@ -1182,7 +1190,7 @@ export async function compileSvgToSilkPatch(
       }
 
       // 2. Handle strokes -> PCB polylines with JLCPCB `ssl_w` minimum line width clamping
-      if (sh.strokePaint === 'ink') {
+      if (isInkPaint(sh.strokePaint)) {
         const rawStrokeMm = sh.strokeWidthSvg * scale;
         const lineWidthMm = round3(Math.max(minStrokeMm, rawStrokeMm));
         if (rawStrokeMm < minStrokeMm - 1e-4) clampedThinStrokes++;
@@ -1216,7 +1224,7 @@ export async function compileSvgToSilkPatch(
 
     // 3. Handle SVG `<text>` elements
     for (const t of parsed.texts) {
-      if (t.fillPaint !== 'ink') continue;
+      if (!isInkPaint(t.fillPaint)) continue;
       const [tx, ty] = mapSvgPt(t.x, t.y);
       const fsMm = round3(Math.max(0.8, t.fontSizeSvg * scale));
       addSilkTexts.push({
@@ -1228,7 +1236,8 @@ export async function compileSvgToSilkPatch(
         lineWidthMm: round3(Math.max(0.15, fsMm * 0.15)),
         rotationDeg: options.rotationDeg ?? 0,
         alignMode: 5,
-        mirror: side === 'bottom',
+        // EasyEDA Pro Layer 4 natively mirrors bottom text when `mirror = false`
+        mirror: false,
         tag: `${tag}_text`,
       });
     }

@@ -177,6 +177,9 @@ export function detectLiveScenario(role: string, t: CotTelemetry): CotDynamicSce
       if (t.sheetUninitialized || /明细表定义尚未就绪|title_block_uninitialized|sheet_overflow/i.test(issuesText)) {
         return "script:sheet_uninitialized";
       }
+      if (t.phase === "verify") {
+        return "script:verify";
+      }
       if (t.phase === "review" || /错网|未接|悬空|electrical_issues/i.test(issuesText)) {
         return "script:review_electrical";
       }

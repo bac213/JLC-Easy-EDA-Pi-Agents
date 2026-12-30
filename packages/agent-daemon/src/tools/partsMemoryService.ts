@@ -839,9 +839,12 @@ export class PartsMemoryService {
       const notes = item.notes.join('；');
       let datasheetPath = '';
       try {
-        const rel = path.join('.eda-agent', 'datasheets', `${item.lcsc_id}.pdf`);
-        if (fs.existsSync(path.join(input.cwd, rel))) {
-          datasheetPath = rel.replace(/\\/g, '/');
+        for (const name of [`${item.lcsc_id}_official.pdf`, `${item.lcsc_id}.pdf`]) {
+          const rel = path.join('.eda-agent', 'datasheets', name);
+          if (fs.existsSync(path.join(input.cwd, rel))) {
+            datasheetPath = rel.replace(/\\/g, '/');
+            break;
+          }
         }
       } catch {
         // ignore

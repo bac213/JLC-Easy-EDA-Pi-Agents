@@ -6,7 +6,8 @@
  * 2. Hard no-ink clearance (>= 0.18 mm) from same-side SMD pads, all THT pads, mounting/NPTH holes,
  *    large/open vias, board cutouts, board edge inset, and already-placed text OBBs.
  * 3. Military-clean reading direction: ONLY `0°` and `90°` orientations (never upside-down 180°/270°),
- *    unified `alignMode = 5` (CENTER), and automatic `mirror: true` on Bottom Silkscreen (`layer = 4`).
+ *    unified `alignMode = 5` (CENTER), and `mirror: false` on both Top L3 & Bottom L4 (EasyEDA Pro Layer 4
+ *    natively mirrors bottom silkscreen text so `mirror: false` reads forward on the physical back).
  * 4. Long-edge preference, ownership-ambiguity penalty, same-prefix array baseline alignment bonus,
  *    2-opt neighbor bump, adaptive shrink to JLCPCB 0.80/0.15 mm floor, and controllable overflow
  *    fallback (`move_to_assembly` default keeps silkscreen spotless while preserving assembly drawings).
@@ -310,7 +311,9 @@ export function buildAutoDesignatorsSilkPatch(
     const obs = buildSideObstacles(scene, side);
     const silkLayer = sideToSilkLayer(side);
     const asmLayer = sideToAssemblyLayer(side);
-    const mirror = side === 'bottom';
+    // EasyEDA Pro Layer 4 natively renders bottom-readable mirrored text when `mirror = false`;
+    // setting `mirror = true` double-mirrors and causes backwards text in 3D / manufactured PCB!
+    const mirror = false;
     const extraOccupied = side === 'bottom' ? (options.extraOccupiedBottom ?? []) : (options.extraOccupiedTop ?? []);
 
     const bodyById = new Map(obs.bodies.map((b) => [b.id, b]));

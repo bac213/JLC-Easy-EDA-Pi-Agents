@@ -50,6 +50,19 @@ function buildRoleAssistantAnchor(role: string, t: CotTelemetry): string {
           `放弃无效重试，直接按安全区动手。`,
         ].join("\n");
       }
+      if (scenario === "script:verify") {
+        return [
+          `收到系统通报。当前全部分块均已落盘进入整页验收态（${scene}），切勿再调用 eda_sch_place(block_action="sandbox" / preview_only=true)：`,
+          "",
+          `<${COT_PLAN_TAG}>`,
+          `├── [现场锚点]: ${scene}；全部块已 commit，核对整页网表/DRC/审计/渲染是否还有未清零的硬伤（${issueClause}）。`,
+          `├── [整页收口 & 停损检查]: 有具体错线/穿件就用 eda_sch_edit / eda_sch_connect 定点修，需整页居中排齐就调 eda_sch_tidy；若已 0 错 0 警且通过审计渲染，直接调 submit_artifact(finalize=true) 结束本轮，绝不回头重跑分块沙盒。`,
+          `└── [开始动手]: 发出下一条定点修复、整页验收或 submit_artifact 调用。`,
+          `</${COT_PLAN_TAG}>`,
+          "",
+          `全块已落盘，直接整页收口。`,
+        ].join("\n");
+      }
       if (scenario === "script:review_electrical") {
         return [
           `收到系统通报。现在已经落盘在连线/验收态（${scene}），重点就是修净这几处电气问题（${issueClause}），不用回头把通顺的布局大拆重来：`,

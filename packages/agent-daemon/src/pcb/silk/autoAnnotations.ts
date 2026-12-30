@@ -214,7 +214,8 @@ export function buildAutoAnnotationsSilkPatch(
     const obs = side === 'bottom' ? botObs : topObs;
     const occ = occupiedBySide[side];
     const layer = sideToSilkLayer(side);
-    const mirror = side === 'bottom';
+    // EasyEDA Pro Layer 4 natively mirrors bottom text when `mirror = false`; setting `true` double-mirrors!
+    const mirror = false;
 
     for (const c of candidates) {
       const box = estimateTextBoxMm(text, c.x, c.y, fontSizeMm, c.rot, { reverse });
@@ -271,10 +272,20 @@ export function buildAutoAnnotationsSilkPatch(
         pinsMm.some((p) => p.label === 'GND') &&
         pinsMm.some((p) => p.label && p.label !== 'GND' && /^(?:3V3|5V|12V|24V|VIN|VBUS|VBAT|\d+V)/.test(p.label));
 
+      // Deduplicate closely spaced identical labels on the same connector (e.g. mechanical shield/mounting GND tabs)
+      const placedConnectorLabels: Array<{ text: string; x: number; y: number }> = [];
       for (const pin of pinsMm) {
         if (!pin.label) continue;
         const text = is2PinPower ? (pin.label === 'GND' ? '-' : `+${pin.label}`) : pin.label;
-        const sample = estimateTextBoxMm(text, 0, 0, pinFs, rot, { reverse: useReverseBars });
+        if (
+          placedConnectorLabels.some(
+            (prev) => prev.text === text && Math.hypot(prev.x - pin.x, prev.y - pin.y) < 3.0,
+          )
+        ) {
+          continue;
+        }
+        // Keep tiny connector pin labels crisp normal text (never reverse-video pills that blur/overlap adjacent pins)
+        const sample = estimateTextBoxMm(text, 0, 0, pinFs, rot, { reverse: false });
         const tw = rectWidth(sample);
         const th = rectHeight(sample);
         const cands: Array<{ x: number; y: number; rot: 0 | 90 }> = [];
@@ -299,8 +310,9 @@ export function buildAutoAnnotationsSilkPatch(
           }
         }
 
-        const placedBox = tryPlaceText(side, text, cands, pinFs, pinLw, is2PinPower ? 'polarity' : 'pin_label', useReverseBars);
+        const placedBox = tryPlaceText(side, text, cands, pinFs, pinLw, is2PinPower ? 'polarity' : 'pin_label', false);
         if (placedBox) {
+          placedConnectorLabels.push({ text, x: pin.x, y: pin.y });
           if (is2PinPower) stats.polarityMarks++;
           else stats.pinLabels++;
         }
@@ -380,7 +392,8 @@ export function buildAutoAnnotationsSilkPatch(
       nameplateRect = picked;
       const side = picked.side;
       const layer = sideToSilkLayer(side);
-      const mirror = side === 'bottom';
+      // EasyEDA Pro Layer 4 natively renders bottom-readable text when `mirror = false`
+      const mirror = false;
       // Scale nameplate font size cleanly to fit available empty rect
       const maxTitleFs = Math.min(
         nameplateFs,

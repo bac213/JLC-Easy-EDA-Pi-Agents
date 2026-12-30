@@ -1900,6 +1900,7 @@ export function verifyPmosReversePolarity(input: PmosRevPolInput): ElectricalTem
   checkOptionalInterval(input.vZenerClampV, 'vZenerClampV', 'positive', invalid);
 
   if (missing.length > 0 || invalid.length > 0) {
+    const hasNegVin = invalid.some((msg) => msg.startsWith('vinV:'));
     return buildInputIssueReport({
       template: 'pmos_revpol/1',
       target: input.target,
@@ -1908,7 +1909,9 @@ export function verifyPmosReversePolarity(input: PmosRevPolInput): ElectricalTem
       unit: '',
       missing,
       invalid,
-      detail: 'Incomplete or invalid PMOS reverse-polarity parameters.',
+      detail: hasNegVin
+        ? 'Incomplete or invalid PMOS reverse-polarity parameters. Note: vinV must be the positive normal operating input range (e.g. {min:4.75, nom:5, max:5.25}); reverse polarity (-vinV.max) is evaluated automatically.'
+        : 'Incomplete or invalid PMOS reverse-polarity parameters.',
       scopeLimitations,
     });
   }

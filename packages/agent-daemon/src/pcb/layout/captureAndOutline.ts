@@ -35,13 +35,33 @@ export async function capturePcbSceneReadOnly(
         scene: Scene;
         stamp: string;
       }>;
+    const isTransientCaptureError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      return /采样期间文档变化|图元分页变动或不完整|图元计数不符/.test(msg);
+    };
+    const runWithTransientRetry = async () => {
+      const retryDelaysMs = [300, 600];
+      let attempt = 0;
+      while (true) {
+        try {
+          return await runOnce();
+        } catch (err) {
+          if (attempt < retryDelaysMs.length && isTransientCaptureError(err)) {
+            const delay = retryDelaysMs[attempt++];
+            await new Promise((r) => setTimeout(r, delay));
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
     try {
-      return await runOnce();
+      return await runWithTransientRetry();
     } catch (err) {
       if (!isNoPcbOpenError(err)) throw err;
       const ens = await ensureLivePcbTabActive(cli, picked.id, { allowCreate: false });
       if (!ens.ok) throw err;
-      return await runOnce();
+      return await runWithTransientRetry();
     }
   })) as { scene: Scene; stamp: string };
   requireState(data?.scene?.target?.tab && /^[0-9a-f]{64}$/.test(data.stamp), '画布快照不完整');

@@ -558,7 +558,7 @@ export async function handlePcbOpsAndToolsRoutes(
         if (
           !enforceAgentRbac({
             allowedRoles: wantsSource
-              ? ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general']
+              ? ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'general']
               : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'pcb_silkscreen', 'audit', 'general'],
             body,
           }).ok

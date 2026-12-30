@@ -682,6 +682,8 @@ export async function executeSubmitArtifact(
       )) as { ok?: boolean; notified?: boolean; parent_session_id?: string };
       if (cb?.notified) {
         result.parent_callback_scheduled = true;
+        result.next_step =
+          "交付物已正式落盘并已登记自动回调主会话。请立即用简洁摘要结束本轮回复，严禁在 finalize 后继续调用审图/查坐标/画布写入工具（以免拖延回调或与下游任务竞争单画布）。";
       }
     } catch {
       // Non-fatal: artifact is already persisted on disk

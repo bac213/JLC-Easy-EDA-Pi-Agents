@@ -118,6 +118,7 @@ export interface CotTelemetry {
 export type CotDynamicScenario =
   | "script:cross_block_missing"
   | "script:sheet_uninitialized"
+  | "script:verify"
   | "script:review_electrical"
   | "script:sandbox_issues"
   | "script:sandbox_clean"

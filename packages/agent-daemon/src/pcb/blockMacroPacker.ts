@@ -380,6 +380,7 @@ function resolveTargetBoard(
   scene: Scene,
   blocks: ReadonlyArray<ModuleBlock>,
   opts: BlockMacroPackOptions,
+  warnings?: string[],
 ): {
   boardBoundsNm: BoundsNm;
   boardPolygonNm?: ReadonlyArray<PointNm>;
@@ -387,10 +388,22 @@ function resolveTargetBoard(
   boardAreaMm2: number;
 } {
   if (opts.virtualBoardMm) {
-    const ox = opts.virtualBoardMm.originX ?? 0;
-    const oy = opts.virtualBoardMm.originY ?? 0;
     const w = Math.max(10, opts.virtualBoardMm.width);
     const h = Math.max(10, opts.virtualBoardMm.height);
+    const ox = opts.virtualBoardMm.originX ?? 0;
+    // EasyEDA Pro default top-left origin is (0, 0) extending into -Y (y ∈ [-h, 0]).
+    let oy = opts.virtualBoardMm.originY ?? -h;
+    if (opts.virtualBoardMm.originY === 0 && opts.seedOriginsMm) {
+      const seedYs = Object.values(opts.seedOriginsMm)
+        .map((s) => s?.yMm)
+        .filter((y): y is number => typeof y === 'number' && Number.isFinite(y));
+      if (seedYs.length > 0 && seedYs.every((y) => y < 0 && y >= -h)) {
+        oy = -h;
+        warnings?.push(
+          `检测到 seed_origins_mm 均位于 -Y 象限（嘉立创顶左原点惯例），已自动将 virtual_board_mm.originY 从 0 对齐至 ${oy}（y∈[${oy}, 0]）。`,
+        );
+      }
+    }
     const minXNm = Math.round(ox * 1e6);
     const minYNm = Math.round(oy * 1e6);
     const maxXNm = Math.round((ox + w) * 1e6);
@@ -428,12 +441,12 @@ function resolveTargetBoard(
   const w = Math.round(side * 1.25);
   const h = Math.round(side * 0.85);
   return {
-    boardBoundsNm: { minXNm: 0, minYNm: 0, maxXNm: w * 1e6, maxYNm: h * 1e6 },
+    boardBoundsNm: { minXNm: 0, minYNm: -h * 1e6, maxXNm: w * 1e6, maxYNm: 0 },
     boardPolygonNm: [
-      { xNm: 0, yNm: 0 },
+      { xNm: 0, yNm: -h * 1e6 },
+      { xNm: w * 1e6, yNm: -h * 1e6 },
       { xNm: w * 1e6, yNm: 0 },
-      { xNm: w * 1e6, yNm: h * 1e6 },
-      { xNm: 0, yNm: h * 1e6 },
+      { xNm: 0, yNm: 0 },
     ],
     boardHolesNm: [],
     boardAreaMm2: w * h,
@@ -622,7 +635,7 @@ export function packNonRectModuleBlocks(
   const steps = Math.max(15, Math.min(120, Math.round(opts.steps ?? 45)));
   const warnings: string[] = [];
 
-  const board = resolveTargetBoard(scene, blocks, opts);
+  const board = resolveTargetBoard(scene, blocks, opts, warnings);
   const bMinX = board.boardBoundsNm.minXNm / 1e6;
   const bMinY = board.boardBoundsNm.minYNm / 1e6;
   const bMaxX = board.boardBoundsNm.maxXNm / 1e6;

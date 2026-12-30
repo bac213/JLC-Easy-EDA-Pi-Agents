@@ -115,7 +115,15 @@ export function buildEdaPcbConstraintsParams(canWriteAny: boolean, canWriteFullC
                 ref: Type.String(),
                 pin: Type.String(),
                 name: Type.Optional(Type.String()),
-                source: Type.Optional(Type.Union([Type.Literal("brief"), Type.Literal("schematic"), Type.Literal("human")])),
+                source: Type.Optional(
+                  Type.Union([
+                    Type.Literal("brief"),
+                    Type.Literal("schematic"),
+                    Type.Literal("agent"),
+                    Type.Literal("circuit"),
+                    Type.Literal("human"),
+                  ]),
+                ),
               }),
             ),
           ),
@@ -131,7 +139,14 @@ export function buildEdaPcbConstraintsParams(canWriteAny: boolean, canWriteFullC
                     diff_gap_mm: Type.Optional(Type.Number({ description: "可选差分线对内间距 mm" })),
                     via_hole_mm: Type.Optional(Type.Number({ description: "可选按网络/通配指定过孔钻孔内径 mm（如信号 0.20、大电流电源 0.30~0.40）" })),
                     via_diameter_mm: Type.Optional(Type.Number({ description: "可选按网络/通配指定过孔外径 mm（须至少比内径大 0.10 mm，如 0.35/0.40/0.60/0.80）" })),
-                    source: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("brief"), Type.Literal("human")])),
+                    source: Type.Optional(
+                      Type.Union([
+                        Type.Literal("agent"),
+                        Type.Literal("circuit"),
+                        Type.Literal("brief"),
+                        Type.Literal("human"),
+                      ]),
+                    ),
                     reason: Type.Optional(Type.String({ description: "可选工程依据（如 2A 载流 / USB 90Ω 差分 / JLC 4层 0.20/0.35 过孔）" })),
                   }),
                 ),

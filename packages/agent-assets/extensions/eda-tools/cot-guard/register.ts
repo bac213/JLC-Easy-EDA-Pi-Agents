@@ -448,15 +448,26 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
       const block = parsed.block && typeof parsed.block === "object" ? (parsed.block as Record<string, unknown>) : undefined;
       if (block) {
         if (typeof block.phase === "string") observedPhase = block.phase;
-        if (typeof block.block_id === "number" && typeof block.total === "number") {
-          observedBlockLabel = `Block ${block.block_id}/${block.total}`;
-          observedScopeKey = `${role}:block:${block.block_id}`;
-        }
-        if (Array.isArray(block.refs) && block.refs.length > 0) {
-          const refs = block.refs.filter((r): r is string => typeof r === "string");
-          if (refs.length > 0) {
-            observedPartCount = refs.length;
-            observedRefsPreview = refs.slice(0, 8).join(", ");
+        if (block.phase === "verify") {
+          // Clear stale last-block label/refs once all blocks are committed so cot-guard never tells script to re-run Block N sandbox.
+          observedBlockLabel =
+            typeof block.total === "number" && block.total > 0
+              ? `整页验收 (${block.total}/${block.total} 块已落盘)`
+              : "整页验收 (all blocks committed)";
+          observedScopeKey = `${role}:verify`;
+          observedPartCount = undefined;
+          observedRefsPreview = undefined;
+        } else {
+          if (typeof block.block_id === "number" && typeof block.total === "number") {
+            observedBlockLabel = `Block ${block.block_id}/${block.total}`;
+            observedScopeKey = `${role}:block:${block.block_id}`;
+          }
+          if (Array.isArray(block.refs) && block.refs.length > 0) {
+            const refs = block.refs.filter((r): r is string => typeof r === "string");
+            if (refs.length > 0) {
+              observedPartCount = refs.length;
+              observedRefsPreview = refs.slice(0, 8).join(", ");
+            }
           }
         }
         collectStringIssues(block.electrical_issues, collected);
@@ -471,12 +482,14 @@ export function registerCotGuard(pi: ExtensionAPI, opts: RegisterCotGuardOptions
       if (toolName === "eda_sch_place") {
         observedBlockedBySandbox = parsed.blocked_by_sandbox === true;
         if (parsed.title_block_ready === false) observedSheetUninitialized = true;
-        if (parsed.clean === false || parsed.blocked_by_sandbox === true) {
-          isRework = true;
-          observedPhase = "sandbox";
-        } else if (parsed.clean === true && parsed.ok === true && collected.length === 0) {
-          isRework = false;
-          observedPhase = "sandbox";
+        if (block?.phase !== "verify") {
+          if (parsed.clean === false || parsed.blocked_by_sandbox === true) {
+            isRework = true;
+            observedPhase = "sandbox";
+          } else if (parsed.clean === true && parsed.ok === true && collected.length === 0) {
+            isRework = false;
+            observedPhase = "sandbox";
+          }
         }
       }
       if (toolName === "eda_sch_edit" || toolName === "eda_sch_tidy") {

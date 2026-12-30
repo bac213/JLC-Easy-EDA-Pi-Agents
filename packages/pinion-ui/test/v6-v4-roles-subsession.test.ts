@@ -887,7 +887,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
     const allTools = new Set<string>();
     const toolsByRole = new Map<AgentRole, Set<string>>();
     for (const { role } of SPECIALIZED_ROLE_PROMPTS) {
-      toolsByRole.set(role, new Set<string>(["read"]));
+      toolsByRole.set(role, new Set<string>(["read", "ls"]));
     }
 
     let currentIfCond: string | null = null;
@@ -982,7 +982,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
   test("all 8 role prompts match eda-tools/index.ts registrations and roles.ts --tools allowlists (P1-1)", () => {
     const { allTools: extensionTools, toolsByRole } = parseRegisteredExtensionTools();
     expect(extensionTools.size).toBeGreaterThanOrEqual(50);
-    const knownTools = new Set<string>(["read", ...extensionTools]);
+    const knownTools = new Set<string>(["read", "ls", ...extensionTools]);
 
     const allEnabledPiHome = createPiHomeWithFlags({ vision: true, ocr: true, memory: true });
     process.env.PI_CODING_AGENT_DIR = allEnabledPiHome;
@@ -1063,7 +1063,7 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
 
   test("flag-gated tools (eda_analyze_image, ocr_datasheet_pages, search_parts_memory) are strictly conditional with deterministic fallbacks in prompts (P1-2)", () => {
     const { allTools: extensionTools } = parseRegisteredExtensionTools();
-    const knownTools = new Set<string>(["read", ...extensionTools]);
+    const knownTools = new Set<string>(["read", "ls", ...extensionTools]);
 
     // 1. Default flags: visionEnabled=false, ocrEnabled=false, memoryEnabled=true
     process.env.PI_CODING_AGENT_DIR = createPiHomeWithFlags({ vision: false, ocr: false, memory: true });

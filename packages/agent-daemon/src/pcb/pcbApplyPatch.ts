@@ -578,9 +578,16 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           const effDesignatorLayer = dm.layer ?? currentAttrLayer ?? (compLayerNum === 2 ? 4 : 3);
           if (dm.mirror !== undefined) {
             attrPatch.mirror = Boolean(dm.mirror);
-          } else if (effDesignatorLayer === 4 || effDesignatorLayer === 10) {
-            attrPatch.mirror = true;
-          } else if (dm.layer === 3 || dm.layer === 9) {
+          } else if (
+            dm.layer === 3 ||
+            dm.layer === 4 ||
+            dm.layer === 9 ||
+            dm.layer === 10 ||
+            effDesignatorLayer === 3 ||
+            effDesignatorLayer === 4
+          ) {
+            // EasyEDA Pro Layer 4 (Bottom Silkscreen) natively mirrors bottom text when `mirror = false`;
+            // setting `mirror = true` on Layer 4 double-mirrors and causes backwards text in 3D & real PCB!
             attrPatch.mirror = false;
           }
           if (dm.visible !== undefined) attrPatch.valueVisible = Boolean(dm.visible);
@@ -634,55 +641,42 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
         deletedSilkTexts = delSilkTextIds.length;
       }
 
-      // Closed-loop calibration for EasyEDA Pro v4.1.128 reverse-text `expansion` 10× unit quirk
-      // (passing 7.874 mil = 0.20 mm can read back as 78.74 mil = 2.00 mm and overflow the board!).
+      // Closed-loop calibration for EasyEDA Pro v4.1.128 reverse-text `expansion` 10× unit quirk:
+      // 1) `created.getState_Expansion()` can echo the raw un-multiplied input while the canvas actually
+      //    renders a 10× inflated solid yellow slab (e.g. 0.25mm -> 2.50mm, turning "GND" into a 6×7mm block!).
+      // 2) Always re-read via `strApi.get(cid)` AND inspect live `getPrimitivesBBox([cid])` against expected
+      //    short-axis height (`fontSizeMil + 2 * requestedExpMil`).
+      // 3) If EasyEDA still bloats the reverse box after calibration (e.g. hard-clamped floor), automatically
+      //    downgrade to `reverse: false, expansion: 0` so a giant yellow block can NEVER land on the board.
       const calibrateReverseExpansion = async (
         cid: string,
         labelText: string,
         requestedExpMil: number,
-        initialObj?: unknown,
+        fontSizeMil: number,
       ) => {
         if (!Number.isFinite(requestedExpMil) || requestedExpMil <= 0) return;
-        const readExpMil = async (obj?: unknown): Promise<number> => {
-          const rec = (obj && typeof obj === 'object' ? obj : null) as Record<string, (() => unknown) | undefined> | null;
-          if (rec && typeof rec.getState_Expansion === 'function') {
-            const v = Number(rec.getState_Expansion());
-            if (Number.isFinite(v)) return v;
-          }
+        const safeFontMil = Number.isFinite(fontSizeMil) && fontSizeMil > 0 ? fontSizeMil : 39.37;
+        const readExpMil = async (): Promise<number> => {
           if (typeof strApi.get === 'function') {
-            const got = await strApi.get(cid);
-            const gotRec = (got && typeof got === 'object' ? got : null) as Record<string, (() => unknown) | undefined> | null;
-            if (gotRec && typeof gotRec.getState_Expansion === 'function') {
-              const v = Number(gotRec.getState_Expansion());
-              if (Number.isFinite(v)) return v;
+            try {
+              const got = await strApi.get(cid);
+              const gotRec = (got && typeof got === 'object' ? got : null) as Record<string, (() => unknown) | undefined> | null;
+              if (gotRec && typeof gotRec.getState_Expansion === 'function') {
+                const v = Number(gotRec.getState_Expansion());
+                if (Number.isFinite(v)) return v;
+              }
+            } catch {
+              /* ignore transient refetch errors */
             }
           }
           return NaN;
         };
 
-        let actualExp = await readExpMil(initialObj);
-        if (Number.isFinite(actualExp) && actualExp > requestedExpMil * 1.8 && typeof strApi.modify === 'function') {
-          const ratio = actualExp / requestedExpMil;
-          const scaledInput = Math.max(0.1, Math.round((requestedExpMil / ratio) * 1000) / 1000);
-          await strApi.modify(cid, { expansion: scaledInput });
-          actualExp = await readExpMil();
-          // If modify() itself does NOT multiply by 10 (only create() did), restore exact mil directly
-          if (Number.isFinite(actualExp) && actualExp < requestedExpMil * 0.5) {
-            await strApi.modify(cid, { expansion: requestedExpMil });
-            actualExp = await readExpMil();
-          }
-          if (Number.isFinite(actualExp) && actualExp > requestedExpMil * 1.8) {
-            silkWarnings.push(
-              `反相丝印 "${labelText}" (${cid}) 在嘉立创实板中的反相扩展为 ${toMm(actualExp)}mm（请求 ${toMm(requestedExpMil)}mm），请以实板 actualSilkTextBboxesMm 与 screenshot 复核是否越界或改用 reverse=false`,
-            );
-          }
-        }
-
-        // Best-effort live bbox read-back so callers immediately see real EasyEDA reverse-bar bounds
         const primApi = eda.pcb_Primitive as unknown as {
           getPrimitivesBBox?: (ids: string[]) => Promise<Record<string, unknown> | null | undefined>;
         };
-        if (typeof primApi?.getPrimitivesBBox === 'function') {
+        const readLiveBboxMil = async (): Promise<{ minX: number; minY: number; maxX: number; maxY: number } | null> => {
+          if (typeof primApi?.getPrimitivesBBox !== 'function') return null;
           try {
             const bb = await primApi.getPrimitivesBBox([cid]);
             if (bb && typeof bb === 'object') {
@@ -690,21 +684,84 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
               const minY = Number(bb.minY ?? bb.bottom);
               const maxX = Number(bb.maxX ?? bb.right);
               const maxY = Number(bb.maxY ?? bb.top);
-              if ([minX, minY, maxX, maxY].every(Number.isFinite)) {
-                actualSilkTextBboxesMm.push({
-                  id: cid,
-                  text: labelText.slice(0, 32),
-                  minX: toMm(minX),
-                  minY: toMm(minY),
-                  maxX: toMm(maxX),
-                  maxY: toMm(maxY),
-                  ...(Number.isFinite(actualExp) ? { expansionMm: toMm(actualExp) } : {}),
-                });
+              if ([minX, minY, maxX, maxY].every(Number.isFinite) && maxX > minX && maxY > minY) {
+                return { minX, minY, maxX, maxY };
               }
             }
           } catch {
             /* optional live bbox read-back */
           }
+          return null;
+        };
+
+        const computeImpliedExpMil = (bb: { minX: number; minY: number; maxX: number; maxY: number } | null): number => {
+          if (!bb) return NaN;
+          const shortSideMil = Math.min(bb.maxX - bb.minX, bb.maxY - bb.minY);
+          // True reverse-video pill short-side ≈ fontSize + 2 * expansion (plus small font ascender margin)
+          return Math.max(0, (shortSideMil - safeFontMil) * 0.5);
+        };
+
+        let actualExp = await readExpMil();
+        let liveBb = await readLiveBboxMil();
+        let impliedExp = computeImpliedExpMil(liveBb);
+        const isBloated = (expVal: number, impVal: number): boolean =>
+          (Number.isFinite(expVal) && expVal > requestedExpMil * 1.8) ||
+          (Number.isFinite(impVal) && impVal > Math.max(requestedExpMil * 1.8 + 8, requestedExpMil * 2.4));
+
+        if (isBloated(actualExp, impliedExp) && typeof strApi.modify === 'function') {
+          const observed = Math.max(
+            Number.isFinite(actualExp) ? actualExp : 0,
+            Number.isFinite(impliedExp) ? impliedExp : 0,
+          );
+          const ratio = Math.max(2, observed / requestedExpMil);
+          const scaledInput = Math.max(0.1, Math.round((requestedExpMil / ratio) * 1000) / 1000);
+          await strApi.modify(cid, { expansion: scaledInput });
+          actualExp = await readExpMil();
+          liveBb = await readLiveBboxMil();
+          impliedExp = computeImpliedExpMil(liveBb);
+
+          // If modify() itself does NOT multiply by 10 (only create() did), restore exact mil directly
+          const shrankTooMuch =
+            (Number.isFinite(actualExp) && actualExp < requestedExpMil * 0.5) &&
+            (!Number.isFinite(impliedExp) || impliedExp < requestedExpMil * 1.5);
+          if (shrankTooMuch) {
+            await strApi.modify(cid, { expansion: requestedExpMil });
+            actualExp = await readExpMil();
+            liveBb = await readLiveBboxMil();
+            impliedExp = computeImpliedExpMil(liveBb);
+          }
+
+          // Hard safety net: if EasyEDA still renders a bloated yellow slab after calibration,
+          // automatically degrade to crisp non-reversed silkscreen so no giant yellow block can land!
+          const stillSevereBloat =
+            (Number.isFinite(actualExp) && actualExp > Math.max(requestedExpMil * 2.2, 24)) ||
+            (Number.isFinite(impliedExp) && impliedExp > Math.max(requestedExpMil * 2.2 + 8, 28));
+          if (stillSevereBloat) {
+            const bloatedMm = toMm(
+              Math.max(
+                Number.isFinite(actualExp) ? actualExp : 0,
+                Number.isFinite(impliedExp) ? impliedExp : 0,
+              ),
+            );
+            await strApi.modify(cid, { reverse: false, expansion: 0 });
+            actualExp = 0;
+            liveBb = await readLiveBboxMil();
+            silkWarnings.push(
+              `反相丝印 "${labelText}" (${cid}) 在嘉立创实板中的反相扩展异常放大至 ${bloatedMm}mm（请求 ${toMm(requestedExpMil)}mm），为防止产生大面积实心黄块覆盖板面/焊盘，已自动降级为普通正向丝印 (reverse=false)`,
+            );
+          }
+        }
+
+        if (liveBb) {
+          actualSilkTextBboxesMm.push({
+            id: cid,
+            text: labelText.slice(0, 32),
+            minX: toMm(liveBb.minX),
+            minY: toMm(liveBb.minY),
+            maxX: toMm(liveBb.maxX),
+            maxY: toMm(liveBb.maxY),
+            ...(Number.isFinite(actualExp) ? { expansionMm: toMm(actualExp) } : {}),
+          });
         }
       };
 
@@ -754,9 +811,8 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           if (mt.alignMode !== undefined) prop.alignMode = mt.alignMode;
           if (mt.mirror !== undefined) {
             prop.mirror = Boolean(mt.mirror);
-          } else if (mt.layer === 4 || mt.layer === 10) {
-            prop.mirror = true;
-          } else if (mt.layer === 3 || mt.layer === 9) {
+          } else if (mt.layer === 3 || mt.layer === 4 || mt.layer === 9 || mt.layer === 10) {
+            // EasyEDA Pro Layer 4 natively mirrors bottom silkscreen when `mirror = false`
             prop.mirror = false;
           }
           if (mt.reverse !== undefined) {
@@ -775,7 +831,11 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
               : Boolean(existing?.getState_Reverse?.());
           if (effectiveReverse && mt.expansionMm !== undefined && mt.expansionMm > 0) {
             const lbl = mt.text ?? String(existing?.getState_Text?.() ?? mt.id);
-            await calibrateReverseExpansion(mt.id, lbl, toMil(mt.expansionMm));
+            const effFsMil =
+              mt.fontSizeMm !== undefined
+                ? toMil(mt.fontSizeMm)
+                : Number(existing?.getState_FontSize?.() ?? 39.37);
+            await calibrateReverseExpansion(mt.id, lbl, toMil(mt.expansionMm), effFsMil);
           }
         }
       }
@@ -795,7 +855,9 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           const alignMode = st.alignMode ?? 5;
           const rotation = normAngle(st.rotationDeg ?? 0);
           const expansionMil = toMil(st.expansionMm ?? (isReverse ? 0.25 : 0));
-          const mirror = st.mirror ?? (st.layer === 4 || st.layer === 10);
+          // EasyEDA Pro Layer 4 (Bottom Silkscreen) natively renders bottom-readable mirrored text when
+          // `mirror = false`; setting `mirror = true` double-mirrors and reads backwards in 3D / real PCB!
+          const mirror = st.mirror ?? false;
           const created = await strApi.create(
             st.layer,
             toMil(st.xMm),
@@ -815,7 +877,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           requireState(cid, `丝印文本创建失败：text="${st.text}" layer=${st.layer}`);
           createdSilkTextIds.push(cid);
           if (isReverse && expansionMil > 0) {
-            await calibrateReverseExpansion(cid, st.text, expansionMil, created);
+            await calibrateReverseExpansion(cid, st.text, expansionMil, fontSizeMil);
           }
         }
       }
@@ -993,7 +1055,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
             toMil(so.widthMm),
             toMil(so.heightMm),
             normAngle(so.rotationDeg ?? 0),
-            so.mirror ?? so.layer === 4,
+            so.mirror ?? false,
             so.fileName ?? 'silk_art.png',
             Boolean(so.lock),
           );

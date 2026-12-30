@@ -90,7 +90,7 @@ function collectPatchPreviewItems(
       fontSizeMm: fs,
       lineWidthMm: lw,
       rotationDeg: rot,
-      mirror: dm.mirror ?? side === 'bottom',
+      mirror: dm.mirror ?? false,
       kind: 'designator',
       box,
     });
@@ -115,7 +115,7 @@ function collectPatchPreviewItems(
       fontSizeMm: fs,
       lineWidthMm: lw,
       rotationDeg: rot,
-      mirror: st.mirror ?? side === 'bottom',
+      mirror: st.mirror ?? false,
       reverse: st.reverse,
       expansionMm: st.expansionMm,
       kind: st.tag?.startsWith('svg') ? 'svg_text' : 'annotation',
@@ -163,7 +163,7 @@ function collectPatchPreviewItems(
         maxX: so.topLeftXMm + so.widthMm,
         maxY: so.topLeftYMm,
       },
-      mirror: so.mirror ?? side === 'bottom',
+      mirror: so.mirror ?? false,
       tag: so.tag ?? so.fileName,
     });
   }
@@ -225,7 +225,7 @@ export async function renderSilkscreenPreviewPng(
           fontSizeMm: fs,
           lineWidthMm: mod.lineWidthMm ?? 0.15,
           rotationDeg: rot,
-          mirror: mod.mirror ?? et.mirror ?? targetSide === 'bottom',
+          mirror: mod.mirror ?? et.mirror ?? false,
           reverse: rev,
           expansionMm: mod.expansionMm,
           kind: et.type === 'Attribute' ? 'designator' : 'annotation',
@@ -244,7 +244,7 @@ export async function renderSilkscreenPreviewPng(
         fontSizeMm: Math.max(0.8, Math.min(w, h)),
         lineWidthMm: 0.15,
         rotationDeg: et.rotationDeg ?? (h > w * 1.25 ? 90 : 0),
-        mirror: et.mirror ?? side === 'bottom',
+        mirror: et.mirror ?? false,
         kind: et.type === 'Attribute' ? 'designator' : 'annotation',
         box: et.box,
       });
@@ -273,7 +273,7 @@ export async function renderSilkscreenPreviewPng(
       layer: s.layer,
       kind: 'object',
       box: b,
-      mirror: gSide === 'bottom',
+      mirror: false,
       tag: s.type === 'Polyline' ? 'POLY' : s.type === 'Fill' ? 'FILL' : 'IMG',
     });
   }
@@ -288,8 +288,13 @@ export async function renderSilkscreenPreviewPng(
       if (!rectInside(t.box, obs.board, 0.05)) {
         alerts.push({ kind: 'out_of_board', side, label: `${t.text} 出板框`, box: t.box });
       }
-      if (side === 'bottom' && !t.mirror) {
-        alerts.push({ kind: 'bottom_mirror', side, label: `${t.text} 底层未镜像`, box: t.box });
+      if (side === 'bottom' && t.mirror === true) {
+        alerts.push({
+          kind: 'bottom_mirror',
+          side,
+          label: `${t.text} 底层多余镜像(mirror=true将致3D背面反字，请改false)`,
+          box: t.box,
+        });
       }
       if (obs.pads.some((p) => rectOverlaps(t.box, p.box, 0.13))) {
         alerts.push({ kind: 'pad_overlap', side, label: `${t.text} 压焊盘`, box: t.box });
@@ -317,13 +322,13 @@ export async function renderSilkscreenPreviewPng(
     }
   }
 
-  // Also flag unmirrored Bottom embedded image objects (`mirror === false` on L4)
+  // Also flag double-mirrored Bottom embedded image objects (`mirror === true` on L4)
   for (const g of graphicsBySide.bottom) {
-    if (g.kind === 'object' && g.mirror === false && g.box) {
+    if (g.kind === 'object' && g.mirror === true && g.box) {
       alerts.push({
         kind: 'bottom_mirror',
         side: 'bottom',
-        label: `${g.tag || 'IMG'} 底层贴图未镜像`,
+        label: `${g.tag || 'IMG'} 底层贴图多余镜像(mirror=true将致3D背面反字)`,
         box: g.box,
       });
     }
@@ -407,8 +412,8 @@ export async function renderSilkscreenPreviewPng(
     const oy = headerH + rulerPadT;
     // Bottom panel is a true physical flip-over view (X mirrored around the vertical axis):
     // - Bottom SVG paths (stored X-mirrored in board coords) flip back to forward/upright view;
-    // - Bottom texts with `mirror: true` appear normal & readable;
-    // - Bottom texts missing mirror (`mirror: false`) visibly render backwards AND get magenta alert boxes.
+    // - In EasyEDA Pro, Layer 4 natively mirrors text/objects when `mirror: false`, so `mirror: false`
+    //   reads normal & forward here, whereas `mirror: true` double-mirrors and renders backwards + magenta alert!
     const toPxX = isBottomView
       ? (xMm: number) => ox + (viewBox.maxX - xMm) * pxPerMm
       : (xMm: number) => ox + (xMm - viewBox.minX) * pxPerMm;
@@ -624,7 +629,7 @@ export async function renderSilkscreenPreviewPng(
         ctx.restore();
       } else if (g.kind === 'object' && g.box) {
         const or = rectToPx(g.box);
-        const objVisuallyMirrored = isBottomView !== Boolean(g.mirror ?? isBottomView);
+        const objVisuallyMirrored = Boolean(g.mirror);
         ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 1.4;
@@ -664,9 +669,11 @@ export async function renderSilkscreenPreviewPng(
         ctx.strokeRect(tr.x, tr.y, bw, bh);
       }
 
-      // True physical optics: Bottom panel is viewed from the back (X flipped),
-      // so `mirror: true` cancels out to readable forward text, while `mirror: false` renders backwards!
-      const visuallyMirrored = isBottomView !== Boolean(t.mirror);
+      // True physical optics matching EasyEDA Pro v4.1:
+      // Top L3 (`mirror: false` = forward, `mirror: true` = backwards);
+      // Bottom L4 natively auto-mirrors in EasyEDA, so viewing from physical back:
+      // `mirror: false` = normal forward text, `mirror: true` = double-mirrored backwards!
+      const visuallyMirrored = Boolean(t.mirror);
       ctx.save();
       ctx.translate(cx, cy);
       // Canvas Y is down, so viewer-face CCW rotation flips sign

@@ -273,11 +273,21 @@ describe('v28 pcb_silkscreen RBAC, Copper Immutability, Apply/Undo & JLC-DFM Sco
     expect(res.createdSilkObjectIds).toEqual(['obj_1']);
   });
 
-  test('3. JLC-DFM scope="electrical" defers silkscreen; scope="silkscreen" catches ss2pad, ss2pth, ssl_w, comp_body_has_ss, overlap, mirror & out-of-board', () => {
+  test('3. JLC-DFM scope="electrical" defers silkscreen; scope="silkscreen" catches ss2pad, ss2pth, ssl_w, comp_body_has_ss, overlap, double-mirror & out-of-board, while tagging footprint outline as info', () => {
     const scene = makeBaseScene();
+    // Add an immutable footprint-owned silkscreen outline over R1.1 pad (must classify as info footprint_silk, NOT warn string!)
+    scene.silk.push({
+      id: 'fp_outline_R1',
+      owner: 'comp_R1',
+      type: 'Polyline',
+      layer: 3,
+      locked: false,
+      bounds: boxNm(9.05, 9.65, 9.75, 10.35),
+    });
     const liveMetadata = {
       silkTexts: [
-        { id: 's_bot_unmirrored', xMm: 17, yMm: 30.5, fontSizeMm: 1.0, lineWidthMm: 0.15, text: 'BOT', layer: 4, mirror: false, visible: true, kind: 'string' },
+        // EasyEDA Layer 4 natively mirrors when mirror=false; mirror=true is double-mirrored backwards in 3D!
+        { id: 's_bot_unmirrored', xMm: 17, yMm: 30.5, fontSizeMm: 1.0, lineWidthMm: 0.15, text: 'BOT', layer: 4, mirror: true, visible: true, kind: 'string' },
       ],
       silkLines: [
         { id: 'sl_thin', layer: 3, lineWidthMm: 0.08, xMm: 12, yMm: 12 },
@@ -311,6 +321,11 @@ describe('v28 pcb_silkscreen RBAC, Copper Immutability, Apply/Undo & JLC-DFM Sco
     expect(codes.has('silk_bottom_mirror')).toBe(true);
     expect(codes.has('silk_out_of_board')).toBe(true);
     expect(codes.has('comp_body_has_ss')).toBe(true);
+    // Immutable footprint outline over pad is tagged `footprint_silk` with severity `info` (never misleads agent as movable text!)
+    const fpFinding = silkReport.findings.find((f) => f.primitive_id === 'fp_outline_R1');
+    expect(fpFinding).toBeDefined();
+    expect(fpFinding?.severity).toBe('info');
+    expect(fpFinding?.message).toContain('封装自带不可改丝印框线');
   });
 
   test('4. Daemon RBAC enforces copper-immutable isolation for pcb_silkscreen & strips silk.* from pcb_floorplan', () => {

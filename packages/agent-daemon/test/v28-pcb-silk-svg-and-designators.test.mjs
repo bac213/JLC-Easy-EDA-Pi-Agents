@@ -233,10 +233,10 @@ describe('v28 PCB Silkscreen Engines & SVG Compiler', () => {
     // White eye circle inside dark pelican head becomes an opposite-winding cutout hole ring
     const headFillWithHole = (res.patch.addSilkFills ?? []).find((f) => f.polygonsMm.length >= 2);
     expect(headFillWithHole).toBeDefined();
-    // Bottom text automatically mirrored & >= 0.80 mm height
+    // Bottom text uses mirror=false (EasyEDA Pro Layer 4 natively mirrors bottom text) & >= 0.80 mm height
     const svgTxt = (res.patch.addSilkTexts ?? [])[0];
     expect(svgTxt.text).toBe('PELICAN PCB');
-    expect(svgTxt.mirror).toBe(true);
+    expect(svgTxt.mirror).toBe(false);
     expect(svgTxt.fontSizeMm).toBeGreaterThanOrEqual(0.8);
 
     // Passes copper-immutable validation
@@ -309,11 +309,11 @@ describe('v28 PCB Silkscreen Engines & SVG Compiler', () => {
       expect(m.lineWidthMm).toBeGreaterThanOrEqual(0.15);
     }
 
-    // Bottom-side part C_BOT1 automatically gets layer=4 and mirror=true
+    // Bottom-side part C_BOT1 automatically gets layer=4 and mirror=false (EasyEDA Layer 4 natively mirrors)
     const cBot = moves.find((m) => m.ref === 'C_BOT1');
     expect(cBot).toBeDefined();
     expect(cBot.layer).toBe(4);
-    expect(cBot.mirror).toBe(true);
+    expect(cBot.mirror).toBe(false);
 
     // Large IC U1 placed cleanly (prefer centered on body)
     const u1 = moves.find((m) => m.ref === 'U1');
@@ -364,9 +364,9 @@ describe('v28 PCB Silkscreen Engines & SVG Compiler', () => {
     expect(res.nameplateRect).toBeDefined();
   });
 
-  test('5. Bottom silkscreen X-mirrors SVG/preview accurately, rotates CCW in bottom-face frame, and flags unmirrored existing L4 text', async () => {
+  test('5. Bottom silkscreen X-mirrors SVG/preview accurately, supports white-stroke silkscreen SVGs, and flags double-mirrored L4 text (mirror=true)', async () => {
     const scene = makeRichTestScene();
-    // Add an existing unmirrored Bottom L4 silkscreen text in scene.silk (mirror: false)
+    // Add an existing double-mirrored Bottom L4 silkscreen text in scene.silk (mirror: true -> backwards in 3D!)
     scene.silk.push({
       id: 'silk_bad_bot',
       owner: '',
@@ -374,8 +374,8 @@ describe('v28 PCB Silkscreen Engines & SVG Compiler', () => {
       layer: 4,
       locked: false,
       bounds: boxNm(20, 32, 28, 34),
-      mirror: false,
-      text: 'UNMIRRORED',
+      mirror: true,
+      text: 'DOUBLE_MIRRORED',
       rotationDeg: 0,
     });
 
@@ -400,6 +400,21 @@ describe('v28 PCB Silkscreen Engines & SVG Compiler', () => {
     expect(shaft0[0][0]).toBeGreaterThan(45);
     expect(shaft0[shaft0.length - 1][0]).toBeLessThan(45);
 
+    // Pure white-on-transparent silkscreen SVG (`stroke="#fff"`, no dark shapes) compiles cleanly instead of empty patch!
+    const whiteSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60">
+      <rect x="4" y="4" width="92" height="52" fill="none" stroke="#fff" stroke-width="2"/>
+      <circle cx="50" cy="30" r="8" fill="#ffffff"/>
+    </svg>`;
+    const whiteCompiled = await compileSvgToSilkPatch(scene, {
+      svg: whiteSvg,
+      side: 'bottom',
+      xMm: 40,
+      yMm: 25,
+      widthMm: 16,
+    });
+    expect(whiteCompiled.stats.polylines).toBeGreaterThanOrEqual(1);
+    expect(whiteCompiled.stats.fills).toBeGreaterThanOrEqual(1);
+
     // On Bottom L4 with rotationDeg=90 (90° CCW in bottom-face viewer frame): SVG right tip (90,50) points UP (+Y)!
     const bot90 = await compileSvgToSilkPatch(scene, {
       svg: arrowSvg,
@@ -413,8 +428,8 @@ describe('v28 PCB Silkscreen Engines & SVG Compiler', () => {
     const shaft90 = bot90.patch.addSilkPolylines[0].pointsMm;
     expect(shaft90[shaft90.length - 1][1]).toBeGreaterThan(shaft90[0][1]);
 
-    // Preview on bottom MUST detect the unmirrored existing scene.silk text (`bottom_mirror` alert)!
+    // Preview on bottom MUST detect the double-mirrored existing scene.silk text (`bottom_mirror` alert)!
     const preview = await renderSilkscreenPreviewPng(scene, bot0.patch, { side: 'bottom' });
-    expect(preview.alerts.some((a) => a.kind === 'bottom_mirror' && a.label.includes('UNMIRRORED'))).toBe(true);
+    expect(preview.alerts.some((a) => a.kind === 'bottom_mirror' && a.label.includes('DOUBLE_MIRRORED'))).toBe(true);
   });
 });

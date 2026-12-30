@@ -78,13 +78,15 @@ export const resolveTrustedPcbCwd = (
       resolved?: { authMode?: string; identity?: { cwd?: string } | null },
     ): string | undefined => {
       const { resolveWorkspaceForProject, options } = ctx;
-      const boundProjectWs = resolveWorkspaceForProject();
-      if (boundProjectWs) return path.resolve(boundProjectWs);
+      // Prioritize cryptographically signed session cwd first so a stale 60s `projectsCache`
+      // from another open EasyEDA tab can never hijack staged patches or undo checkpoints!
       const signedCwd = resolved?.identity?.cwd?.trim();
       if (signedCwd) return path.resolve(signedCwd);
       if (resolved?.authMode === 'human_ui' && typeof body.cwd === 'string' && body.cwd.trim()) {
         return path.resolve(body.cwd.trim());
       }
+      const boundProjectWs = resolveWorkspaceForProject();
+      if (boundProjectWs) return path.resolve(boundProjectWs);
       if (options.workspaceDir) return path.resolve(options.workspaceDir);
       return undefined;
     };

@@ -282,6 +282,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_agent_whoami",
         ORCHESTRATOR_READ_TOOLS,
         "query_parts_catalog",
@@ -326,13 +327,14 @@ export function buildRoleSpawnConfig(
     ].join(",");
     args.push(
       "--tools",
-      `read,eda_agent_whoami,${SELECTION_READ_TOOLS},${selectionExtra}`,
+      `read,ls,eda_agent_whoami,${SELECTION_READ_TOOLS},${selectionExtra}`,
     );
   } else if (role === "library") {
     // S2.5 Library Builder: enables pdf_reader MCP + web_search + native EasyEDA Pro library build tools (zero SCH/PCB write tools)
     args.push("--extension", "builtin:mcp");
     const libraryTools = [
       "read",
+      "ls",
       "eda_agent_whoami",
       "eda_project_overview",
       "eda_lib_search_footprint",
@@ -355,7 +357,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+      `read,ls,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
     );
   } else if (role === "audit") {
     // S4 unified SCH final audit + PCB handoff officer (no eda_sch_place / no eda_mutate)
@@ -364,6 +366,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_agent_whoami",
         EDA_READ_TOOLS,
         "search_design_schemes",
@@ -393,6 +396,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_agent_whoami",
         "eda_project_overview",
         "eda_schematic_summary",
@@ -420,6 +424,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_agent_whoami",
         "eda_schematic_summary",
         "eda_netlist_query",
@@ -443,6 +448,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_agent_whoami",
         "eda_schematic_summary",
         "eda_netlist_query",
@@ -464,6 +470,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_agent_whoami",
         "eda_schematic_summary",
         "eda_netlist_query",
@@ -490,6 +497,7 @@ export function buildRoleSpawnConfig(
       "--tools",
       [
         "read",
+        "ls",
         "eda_pcb_overview",
         "eda_pcb_constraints",
         "eda_pcb_tool_search",

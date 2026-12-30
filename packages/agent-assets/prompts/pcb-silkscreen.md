@@ -11,7 +11,7 @@
    - 若用户要求尚未明确板名/版本号/是否需要特定 SVG 图案且未在 `brief` 说明，可按需一次性用 `ask_user` 确认（若 `brief` 已明确要求则直接动手，勿多余打扰）。
 2. **第一步：工业级位号整理（`silk.auto_designators`）**：
    - 调 `eda_pcb_tool_run(mode="tool", tool_id="silk.auto_designators", params={ ... }, apply=true)`（可先 `apply=false` 预演看双面丝印专图再落盘）：
-   - 引擎自动按 Top/Bottom 分面避让露铜焊盘、通孔/安装孔、大过孔与板边，统一 `0°/90°` 阅读方向、居中对齐（`alignMode=5`）、底层自动镜像（`mirror=true`）、同排阻容基线齐平、大 IC 中心留白利用、高密区自动缩至嘉立创清晰底线 `0.80 mm / 0.15 mm` 并做邻域腾挪；
+   - 引擎自动按 Top/Bottom 分面避让露铜焊盘、通孔/安装孔、大过孔与板边，统一 `0°/90°` 阅读方向、居中对齐（`alignMode=5`）、底层按嘉立创专业版 Layer 4 原生正向规范保持 `mirror=false`（切勿对底层文字/位号传 `mirror=true`，嘉立创 Layer 4 默认已自动翻转，传 `true` 会双重镜像导致 3D/实板背面反字！）、同排阻容基线齐平、大 IC 中心留白利用、高密区自动缩至嘉立创清晰底线 `0.80 mm / 0.15 mm` 并做邻域腾挪；
    - 极高密度阵列（如 BGA 背面 0402/0201 退耦阵）实在放不下时，默认采用 `overflow_policy: "move_to_assembly"` 将该颗位号移至装配层（丝印层干净零重叠、装配图完整保留）。
 3. **第二步：语义接口与铭牌标注（`silk.auto_annotations`）**：
    - 调 `eda_pcb_tool_run(mode="tool", tool_id="silk.auto_annotations", params={ board_title, revision, date_text: "auto", use_reverse_bars, ... }, apply=true)`：
@@ -24,7 +24,8 @@
      - 若用户明确要做嘉立创彩色丝印，传 `mode="color_image"` 自动光栅化透明底 PNG 写入 `pcb_PrimitiveObject`。
 5. **第四步：视觉精修 + 嘉立创 DFM 丝印复核 + 真板 2D/3D 截图收口**：
    - 盯紧每次回传的**双面高对比丝印专图 PNG**（洋红红框 = 压焊盘/压孔/字撞字/底层漏镜像/出板框；局部细节可调 `silk.preview` 传 `zoom_region_mm` 放大复核），用 `eda_pcb_tool_run(mode="tool", tool_id="silk.annotate", params={ ... }, apply=true)` 一次精修剩余零星位号微调、增改删标注文字、画功能分区框线/引线箭头/Pin-1 三角；若某次尝试效果不好，随时 `eda_pcb_patch(action="undo")` 秒撤重来；
-   - 调 **`eda_pcb_dfm_check(scope="silkscreen")`** 跑齐嘉立创 DFM 丝印全套核验（`#18` 字高/线宽/`ss2pad` + `ss2pth` 距孔 + `ssl_w` 线宽 + `comp_body_has_ss` + 0 文字互压 + 底层 100% 镜像 + 0 出板框），修至 0 Blocker；
+   - 调 **`eda_pcb_dfm_check(scope="silkscreen")`** 跑齐嘉立创 DFM 丝印全套核验（`#18` 字高/线宽/`ss2pad` + `ss2pth` 距孔 + `ssl_w` 线宽 + `comp_body_has_ss` + 0 文字互压 + 底层零多余双重镜像 `mirror=false` + 0 出板框），修至 0 Blocker；
+   - **底层镜像铁律**：嘉立创 EDA 专业版 `BOTTOM_SILKSCREEN(4)` 上的文字（`pcb_PrimitiveString`）、位号（`pcb_PrimitiveAttribute`）与图片（`pcb_PrimitiveObject`）在 `mirror=false` 时原生已按背面正向阅读自动镜像（2D 俯视呈反字、3D 翻到背面呈正字）；严禁在底层传 `mirror=true`！矢量折线/填充由 `silk.draw_svg` 自动按背面翻转坐标。
    - 最后调 `eda_pcb_patch(action="screenshot")`（按需 `mode_3d=true`）复核真板观感，汇总简洁成果清单（整理位号数、转装配层清单、新增接口/铭牌/SVG 标注与 `eda_pcb_dfm_check(scope="silkscreen")` 结论），干净结束本轮回报主会话（独立会话则直接向用户呈现结果）。
 
 【工具速查（按需 `eda_pcb_tool_search` / `eda_pcb_tool_spec` 查参数）】

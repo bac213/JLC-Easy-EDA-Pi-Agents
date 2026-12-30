@@ -116,28 +116,64 @@ export function runSilkscreenDfmChecks(
     }
 
     // JLC-DFM `ss2pad`: silkscreen over exposed pads (same side: layer 3 -> top 1, layer 4 -> bottom 2)
+    // Distinguish movable silkscreen texts (`String`/`Attribute`) & free artwork (`!ink.owner`) from
+    // immutable footprint-internal silkscreen outlines (`ink.owner && !isText`, which JLCPCB auto-clips
+    // during fabrication and cannot be fixed by moving the component designator!).
+    let editableSilkOverPadCount = 0;
+    let footprintOutlineOverPadCount = 0;
     for (const ink of scene.silk) {
       if (ink.layer !== 3 && ink.layer !== 4) continue;
       const targetCopper = ink.layer === 4 ? 2 : 1;
+      const isText = ink.type === 'String' || ink.type === 'Attribute';
+      const isImmutableFootprintOutline = Boolean(ink.owner) && !isText;
       for (const p of pads) {
         if (p.partDnp) continue;
         if (!padCoversCopperLayer(p.layer, targetCopper)) continue;
         const gap = boxToBoxGapMm(ink.bounds, p.bounds);
         if (gap < ss2padDanger) {
           silkOverPadCount++;
-          if (silkOverPadCount <= 25) {
-            const isTextOverPad = ink.type === 'String' || ink.type === 'Attribute';
-            violations.push({
-              x: round3(p.xMm),
-              y: round3(p.yMm),
-              id: ink.id,
-              ref: compRefById.get(ink.owner) || p.ref,
-              net: p.net || undefined,
-              reason: `丝印(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距焊盘 ${p.ref}.${p.pinNumber} 过近(${Math.max(0, gap).toFixed(3)}mm < ${ss2padDanger.toFixed(2)}mm，制板将被掏空)`,
-              type: 'string',
-              severity: strict && isTextOverPad && gap <= 0.02 ? 'blocker' : 'warn',
-              ruleCode: 'jlc_pcb_silkscreen',
-            });
+          if (isImmutableFootprintOutline) {
+            footprintOutlineOverPadCount++;
+            if (!strict && violations.length < 25) {
+              violations.push({
+                x: round3(p.xMm),
+                y: round3(p.yMm),
+                id: ink.id,
+                ref: compRefById.get(ink.owner) || p.ref,
+                net: p.net || undefined,
+                reason: `封装自带丝印框线(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距焊盘 ${p.ref}.${p.pinNumber} 过近(${Math.max(0, gap).toFixed(3)}mm < ${ss2padDanger.toFixed(2)}mm，非位号文字，制板时嘉立创自动掏空)`,
+                type: 'footprint_silk',
+                severity: 'info',
+                ruleCode: 'jlc_pcb_silkscreen',
+              });
+            } else if (strict && footprintOutlineOverPadCount <= 8) {
+              violations.push({
+                x: round3(p.xMm),
+                y: round3(p.yMm),
+                id: ink.id,
+                ref: compRefById.get(ink.owner) || p.ref,
+                net: p.net || undefined,
+                reason: `封装自带不可改丝印框线(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距焊盘 ${p.ref}.${p.pinNumber} 过近(${Math.max(0, gap).toFixed(3)}mm < ${ss2padDanger.toFixed(2)}mm，非位号文字、无需挪动位号，制板时嘉立创自动掏空)`,
+                type: 'footprint_silk',
+                severity: 'info',
+                ruleCode: 'jlc_pcb_silkscreen',
+              });
+            }
+          } else {
+            editableSilkOverPadCount++;
+            if (editableSilkOverPadCount <= 25) {
+              violations.push({
+                x: round3(p.xMm),
+                y: round3(p.yMm),
+                id: ink.id,
+                ref: compRefById.get(ink.owner) || p.ref,
+                net: p.net || undefined,
+                reason: `${isText ? '丝印文字' : '自由丝印图形'}(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距焊盘 ${p.ref}.${p.pinNumber} 过近(${Math.max(0, gap).toFixed(3)}mm < ${ss2padDanger.toFixed(2)}mm，制板将被掏空)`,
+                type: isText ? 'string' : 'polyline',
+                severity: strict && isText && gap <= 0.02 ? 'blocker' : 'warn',
+                ruleCode: 'jlc_pcb_silkscreen',
+              });
+            }
           }
           break;
         }
@@ -153,9 +189,11 @@ export function runSilkscreenDfmChecks(
       actualParts.push('无丝印字符');
     }
     if (checkedLines > 0) actualParts.push(`检查${checkedLines}条丝印线`);
-    if (silkOverPadCount > 0) actualParts.push(`丝印压/近焊盘${silkOverPadCount}处`);
+    if (editableSilkOverPadCount > 0) actualParts.push(`文字/自绘丝印压/近焊盘${editableSilkOverPadCount}处`);
+    if (footprintOutlineOverPadCount > 0) actualParts.push(`封装自带框线近焊盘${footprintOutlineOverPadCount}处(制板自动掏空)`);
 
     const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
     results.push(
       attachDescription({
         number: 18,
@@ -163,7 +201,7 @@ export function runSilkscreenDfmChecks(
         item: '丝印字符',
         actualValue: actualParts.join('；'),
         standardValue: `高度≥${minHeight}mm, 粗细≥${SHARED_DFM_STANDARDS.minStringWidth}mm(ssl_w), 距焊盘≥${SHARED_DFM_STANDARDS.minStringToCopperSpacing}mm(ss2pad)`,
-        result: hasBlocker ? 'error' : violations.length > 0 ? 'warning' : 'success',
+        result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
         ...(violations.length > 0 ? { violations } : {}),
       }),
     );
@@ -227,9 +265,12 @@ export function runSilkscreenDfmChecks(
     }
 
     let hitCount = 0;
+    let footprintHoleHitCount = 0;
     for (const ink of scene.silk) {
       if (ink.layer !== 3 && ink.layer !== 4) continue;
       if (ink.type !== 'String' && ink.type !== 'Attribute' && ink.type !== 'Polyline') continue;
+      const isText = ink.type === 'String' || ink.type === 'Attribute';
+      const isFootprintOutline = Boolean(ink.owner) && !isText;
       const minX = nmToMm(ink.bounds.minXNm);
       const minY = nmToMm(ink.bounds.minYNm);
       const maxX = nmToMm(ink.bounds.maxXNm);
@@ -237,18 +278,34 @@ export function runSilkscreenDfmChecks(
       for (const hole of holeTargets) {
         const dist = pointToBoxDistanceMm(hole.xMm, hole.yMm, minX, minY, maxX, maxY) - hole.rMm;
         if (dist < ss2pthDanger - 1e-4) {
-          hitCount++;
-          if (violations.length < 25) {
-            violations.push({
-              x: round3(hole.xMm),
-              y: round3(hole.yMm),
-              id: ink.id,
-              ref: compRefById.get(ink.owner) || hole.ref,
-              reason: `丝印(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距孔 ${hole.label} 过近(${Math.max(0, dist).toFixed(3)}mm < ${ss2pthDanger.toFixed(2)}mm，油墨易入孔被掏空)`,
-              type: 'string',
-              severity: dist <= 0.01 && (ink.type === 'String' || ink.type === 'Attribute') ? 'blocker' : 'warn',
-              ruleCode: 'jlc_silk_to_hole',
-            });
+          if (isFootprintOutline) {
+            footprintHoleHitCount++;
+            if (footprintHoleHitCount <= 8 && violations.length < 25) {
+              violations.push({
+                x: round3(hole.xMm),
+                y: round3(hole.yMm),
+                id: ink.id,
+                ref: compRefById.get(ink.owner) || hole.ref,
+                reason: `封装自带不可改丝印框线(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距孔 ${hole.label} 过近(${Math.max(0, dist).toFixed(3)}mm < ${ss2pthDanger.toFixed(2)}mm，非位号文字，制板自动掏空)`,
+                type: 'footprint_silk',
+                severity: 'info',
+                ruleCode: 'jlc_silk_to_hole',
+              });
+            }
+          } else {
+            hitCount++;
+            if (violations.length < 25) {
+              violations.push({
+                x: round3(hole.xMm),
+                y: round3(hole.yMm),
+                id: ink.id,
+                ref: compRefById.get(ink.owner) || hole.ref,
+                reason: `${isText ? '丝印文字' : '自由丝印图形'}(${compRefById.get(ink.owner) || ink.owner || ink.id}) 距孔 ${hole.label} 过近(${Math.max(0, dist).toFixed(3)}mm < ${ss2pthDanger.toFixed(2)}mm，油墨易入孔被掏空)`,
+                type: isText ? 'string' : 'polyline',
+                severity: dist <= 0.01 && isText ? 'blocker' : 'warn',
+                ruleCode: 'jlc_silk_to_hole',
+              });
+            }
           }
           break;
         }
@@ -256,13 +313,22 @@ export function runSilkscreenDfmChecks(
     }
 
     const hasBlocker = violations.some((v) => v.severity === 'blocker');
+    const hasWarn = violations.some((v) => v.severity === 'warn');
     results.push({
       number: 19,
       code: 'jlc_silk_to_hole',
       item: '丝印距孔 (ss2pth)',
-      actualValue: hitCount === 0 ? '全部满足孔边距' : `丝印压/近孔 ${hitCount} 处`,
+      actualValue:
+        hitCount === 0 && footprintHoleHitCount === 0
+          ? '全部满足孔边距'
+          : [
+              hitCount > 0 ? `文字/自绘丝印压/近孔 ${hitCount} 处` : '',
+              footprintHoleHitCount > 0 ? `封装自带框线近孔 ${footprintHoleHitCount} 处(制板自动掏空)` : '',
+            ]
+              .filter(Boolean)
+              .join('；'),
       standardValue: `距钻孔/通孔≥${ss2pthDanger.toFixed(2)}mm`,
-      result: hasBlocker ? 'error' : violations.length > 0 ? 'warning' : 'success',
+      result: hasBlocker ? 'error' : hasWarn ? 'warning' : 'success',
       ...(violations.length > 0 ? { violations } : {}),
     });
   }
@@ -359,7 +425,7 @@ export function runSilkscreenDfmChecks(
           });
         }
       }
-      if (tb.layer === 4 && tb.mirror === false) {
+      if (tb.layer === 4 && tb.mirror === true) {
         mirrorErrCount++;
         if (violations.length < 40) {
           violations.push({
@@ -367,7 +433,7 @@ export function runSilkscreenDfmChecks(
             y: round3(cy),
             id: tb.id,
             ref: tb.ownerRef,
-            reason: `底层丝印文字 "${tb.label}" 未设置水平镜像 (mirror=false)，制板文字将呈反向`,
+            reason: `底层丝印文字 "${tb.label}" 开启了多余镜像 (mirror=true)；嘉立创专业版 Layer 4 原生已按背面正向自动镜像，开启 mirror=true 会造成双重翻转使实板/3D 背面呈反字，请改为 mirror=false`,
             type: 'string',
             severity: 'blocker',
             ruleCode: 'silk_bottom_mirror',
@@ -435,7 +501,7 @@ export function runSilkscreenDfmChecks(
 
     const summaryBits: string[] = [];
     if (overlapCount > 0) summaryBits.push(`字撞字 ${overlapCount} 处`);
-    if (mirrorErrCount > 0) summaryBits.push(`底层漏镜像 ${mirrorErrCount} 处`);
+    if (mirrorErrCount > 0) summaryBits.push(`底层多余镜像 ${mirrorErrCount} 处`);
     if (outOfBoardCount > 0) summaryBits.push(`出板框 ${outOfBoardCount} 处`);
     if (bodyHasSsCount > 0) summaryBits.push(`器件本体下压字 ${bodyHasSsCount} 处`);
     const hasBlocker = violations.some((v) => v.severity === 'blocker');
@@ -444,7 +510,7 @@ export function runSilkscreenDfmChecks(
       code: 'jlc_silk_readability',
       item: '丝印可读性与镜像/重叠检查',
       actualValue: summaryBits.length ? summaryBits.join('；') : `检查 ${textBoxes.length} 处丝印文字，0 重叠/0 镜像错/0 出框`,
-      standardValue: '0 文字互压、底层 100% 镜像、0 出板框、避免压器件本体',
+      standardValue: '0 文字互压、底层零多余镜像(mirror=false)、0 出板框、避免压器件本体',
       result: hasBlocker ? 'error' : violations.length > 0 ? 'warning' : 'success',
       ...(violations.length > 0 ? { violations } : {}),
     });
