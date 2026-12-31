@@ -18,15 +18,15 @@
     "start": "bun dist/index.js"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.12.0",
     "@eda-pi/protocol": "workspace:*",
-    "@huggingface/transformers": "^4.3.2",
-    "@napi-rs/canvas": "0.1.100",
-    "@sylphx/pdf-reader-mcp": "^8.5.19",
-    "onnxruntime-node": "^1.30.0",
+    "@huggingface/transformers": "^4.4.0",
+    "@napi-rs/canvas": "1.2.1",
+    "@sylphx/pdf-reader-mcp": "^8.6.0",
+    "onnxruntime-node": "^1.31.1",
     "open-websearch": "^2.2.0",
     "pdf-lib": "^1.17.1",
-    "pdfjs-dist": "5.4.394",
+    "pdfjs-dist": "6.5.438",
     "ws": "^8.18.0",
     "yaml": "^2.7.0"
   },

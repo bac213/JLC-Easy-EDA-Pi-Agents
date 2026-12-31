@@ -19,7 +19,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-export const DEFAULT_BUN_VERSION = '1.4.2';
+export const DEFAULT_BUN_VERSION = '1.4.5';
 
 const ASSETS = {
   'win32-x64': 'bun-windows-x64.zip',

@@ -179,9 +179,33 @@ function optimizeBlock2PinOrientations(
       return cost;
     };
 
+    // When both neighbor centroids sit on the same side of the 2-pin component along its pin axis
+    // (e.g. c0.x < c1.x <= xL < xR), L1 Manhattan sums are mathematically identical for 0° and 180°
+    // even though one orientation crosses wires / wraps around the body ("pretzel").
+    // Breaking L1 ties by signed pin-axis alignment `(wp1 - wp0) · (c1 - c0)` (equivalent to
+    // minimizing squared Euclidean distance) strictly picks the non-crossing orientation.
+    const evalAxisAlignment = (rot: 0 | 90 | 180 | 270): number => {
+      if (!c0 || !c1) return 0;
+      const wp0 = worldPinForPlacedSymbol(sl.x, sl.y, rot, p0.number, geom);
+      const wp1 = worldPinForPlacedSymbol(sl.x, sl.y, rot, p1.number, geom);
+      if (!wp0 || !wp1) return 0;
+      const dx = wp1.x - wp0.x;
+      const dy = wp1.y - wp0.y;
+      const span = Math.hypot(dx, dy);
+      if (span < 1) return 0;
+      return (dx * (c1.x - c0.x) + dy * (c1.y - c0.y)) / span;
+    };
+
     const curCost = evalCost(curRot);
     const flipCost = evalCost(flipRot);
-    if (flipCost + 5 < curCost) {
+    const l1ClearlyBetter = flipCost + 5 < curCost;
+    const l1TiedAxisBetter =
+      c0 != null &&
+      c1 != null &&
+      Math.abs(flipCost - curCost) <= 5 &&
+      evalAxisAlignment(flipRot) > evalAxisAlignment(curRot) + 10;
+
+    if (l1ClearlyBetter || l1TiedAxisBetter) {
       sl.rotation = flipRot;
       sl.pose_note = `按邻居引脚朝向自动翻转 ${flipRot}°（消除绕背走线）`;
       flipped.push(sl.ref);

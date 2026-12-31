@@ -18,7 +18,7 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 ### Pi Coding Agent & Pi SDK (`@earendil-works/pi-*`)
 - **Upstream**: https://github.com/earendil-works/pi
 - **Author**: Mario Zechner
-- **License**: MIT License (`1.11.0` resolved in workspace)
+- **License**: MIT License (`1.12.0` resolved in workspace)
 - **Usage**: Core multi-agent runtime, tool/RPC orchestration, AI provider adapters (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai`, `@earendil-works/pi-codemode`, `@earendil-works/pi-mcp`, `@earendil-works/pi-schema`, `@earendil-works/pi-tui`, `@earendil-works/pi-telemetry`), including transitive runtime `quickjs-wasi` (`3.6.2`, MIT, https://github.com/vercel-labs/quickjs-wasi).
 
 ### EasyEDA Viewer (`packages/pinion-ui/public/vendor/easyeda-viewer`)
@@ -50,9 +50,9 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 
 | Component | Version / Source | License / Notice | Role in Project |
 |---|---|---|---|
-| **Bun** | `1.4.2` · https://github.com/oven-sh/bun | MIT (with statically linked JavaScriptCore / WebKit under LGPL-2.1) | Workspace manager (`bun@1.4.2`), `bun:sqlite` storage, and unmodified portable runtime fetched & SHA-256 verified by [`scripts/fetch-bun.mjs`](./scripts/fetch-bun.mjs) for desktop releases |
+| **Bun** | `1.4.5` · https://github.com/oven-sh/bun | MIT (with statically linked JavaScriptCore / WebKit under LGPL-2.1) | Workspace manager (`bun@1.4.5`), `bun:sqlite` storage, and unmodified portable runtime fetched & SHA-256 verified by [`scripts/fetch-bun.mjs`](./scripts/fetch-bun.mjs) for desktop releases |
 | **Electron** | `43.8.0` · https://github.com/electron/electron | MIT (`Electron Community`) | Cross-platform desktop shell hosting the daemon & console (`packages/desktop`) |
-| **electron-builder** | `26.17.0` · https://github.com/electron-userland/electron-builder | MIT (`Vladimir Krivosheev`) | Packages Windows NSIS installers (`*-setup.exe`) and Linux `.deb` / `AppImage` targets ([`packages/desktop/electron-builder.yml`](./packages/desktop/electron-builder.yml), [`scripts/pack-release.mjs`](./scripts/pack-release.mjs)) |
+| **electron-builder** | `26.18.0` · https://github.com/electron-userland/electron-builder | MIT (`Vladimir Krivosheev`) | Packages Windows NSIS installers (`*-setup.exe`) and Linux `.deb` / `AppImage` targets ([`packages/desktop/electron-builder.yml`](./packages/desktop/electron-builder.yml), [`scripts/pack-release.mjs`](./scripts/pack-release.mjs)) |
 | **Node.js** (`>= 22.0`) | Development & test runner | — | Used during source development (`node:sqlite`, `node --test`, release helper scripts); not required in end-user desktop installers |
 | **Rust (Edition 2021)** | [`packages/eda-core/Cargo.toml`](./packages/eda-core/Cargo.toml) | `#![forbid(unsafe_code)]`, **`0` external crates** ([`Cargo.lock`](./packages/eda-core/Cargo.lock)) | Pure safe-Rust physical/electrical engine (`eda-core-cli`) built solely on the Rust standard library |
 | **Optional Python ORT Stack** | [`packages/agent-daemon/scripts/ort_worker.py`](./packages/agent-daemon/scripts/ort_worker.py) | User-installed optional environment | Optional `onnxruntime-gpu` + `numpy` worker for NVIDIA CUDA acceleration when preferred over the built-in `onnxruntime-node` DirectML/CPU engine |
@@ -67,12 +67,12 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 | `zod` | `3.25.76` | MIT | https://github.com/colinhacks/zod · Colin McDonnell | Shared plan/circuit/PCB/RPC schema contracts |
 | `yaml` | `2.9.1` | ISC | https://eemeli.org/yaml/ · Eemeli Aro | YAML 1.2 parsing & serialization (`circuit.yaml`, `pcb-brief.yaml`) |
 | `ws` | `8.23.4` | MIT | https://github.com/websockets/ws · Einar Otto Stangvik | WebSocket server/client communication |
-| `onnxruntime-node` | `1.30.0` | MIT | https://github.com/Microsoft/onnxruntime · Microsoft / fs-eire | Built-in zero-Python DirectML GPU & CPU ONNX worker ([`ort_worker.mjs`](./packages/agent-daemon/scripts/ort_worker.mjs)) |
-| `@huggingface/transformers` | `4.3.2` | Apache-2.0 | https://github.com/huggingface/transformers.js · Hugging Face | Offline local INT8 Embedding & Reranker pipeline |
-| `@napi-rs/canvas` | `0.1.100` | MIT | https://github.com/Brooooooklyn/canvas | Skia-backed 2D PNG renderer for CAM block maps, PCB reviews & PDF pages |
-| `pdfjs-dist` | `5.4.394` | Apache-2.0 | https://github.com/mozilla/pdf.js · Mozilla | PDF parsing & page rendering for datasheet inspection |
+| `onnxruntime-node` | `1.31.1` | MIT | https://github.com/Microsoft/onnxruntime · Microsoft / fs-eire | Built-in zero-Python DirectML GPU & CPU ONNX worker ([`ort_worker.mjs`](./packages/agent-daemon/scripts/ort_worker.mjs)) |
+| `@huggingface/transformers` | `4.4.0` | Apache-2.0 | https://github.com/huggingface/transformers.js · Hugging Face | Offline local INT8 Embedding & Reranker pipeline |
+| `@napi-rs/canvas` | `1.2.1` | MIT | https://github.com/Brooooooklyn/canvas | Skia-backed 2D PNG renderer for CAM block maps, PCB reviews & PDF pages |
+| `pdfjs-dist` | `6.5.438` | Apache-2.0 | https://github.com/mozilla/pdf.js · Mozilla | PDF parsing & page rendering for datasheet inspection |
 | `pdf-lib` | `1.17.1` | MIT | https://github.com/Hopding/pdf-lib · Andrew Dillon | Compact page slicing for oversized component datasheets |
-| `@sylphx/pdf-reader-mcp` (`@sylphx/anymd`) | `8.5.19` | MIT | https://github.com/SylphxAI/anymd · Sylphx | Structured PDF-to-Markdown datasheet reading |
+| `@sylphx/pdf-reader-mcp` (`@sylphx/anymd`) | `8.6.0` | MIT | https://github.com/SylphxAI/anymd · Sylphx | Structured PDF-to-Markdown datasheet reading |
 | `open-websearch` | `2.2.0` | Apache-2.0 | https://github.com/Aas-ee/open-websearch | Multi-engine API-key-free web search & page fetch (utilizing `@modelcontextprotocol/sdk`, `@mozilla/readability`, `axios`, `cheerio`, `express`, `jsdom`, `koffi`, etc.) |
 | `koffi` | `2.16.4` | MIT | https://github.com/Koromix/koffi · Niels Martignène | C FFI transitive runtime dependency |
 | `@jlceda/pro-api-types` *(dev)* | `0.4.34` | Apache-2.0 | https://pro.lceda.cn/ · JLCEDA | EasyEDA Pro TypeScript API type definitions |
@@ -83,9 +83,9 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 |---|---|---|---|---|
 | `next` | `16.5.3` | MIT | https://github.com/vercel/next.js | App Router web console & standalone runtime server |
 | `react` / `react-dom` | `19.3.1` | MIT | https://github.com/react/react | UI rendering runtime |
-| `drizzle-orm` | `0.44.7` | Apache-2.0 | https://github.com/drizzle-team/drizzle-orm · Drizzle Team | Typed SQLite ORM for console state |
+| `drizzle-orm` | `0.45.4` | Apache-2.0 | https://github.com/drizzle-team/drizzle-orm · Drizzle Team | Typed SQLite ORM for console state |
 | `pi-usage-meters` | `0.6.4` | MIT | https://github.com/Quigleybits/pi-usage-meters · quigleyBits | Subscription quota & usage meter adapters |
-| `lucide-react` | `0.545.0` | ISC | https://github.com/lucide-icons/lucide · Eric Fennis | UI icon set |
+| `lucide-react` | `1.97.0` | ISC | https://github.com/lucide-icons/lucide · Eric Fennis | UI icon set |
 | `highlight.js` | `11.13.0` | BSD-3-Clause | https://github.com/highlightjs/highlight.js · Josh Goebel | Code & diff syntax highlighting |
 | `react-markdown` | `10.1.0` | MIT | https://github.com/remarkjs/react-markdown · Espen Hovlandsdal | Markdown rendering in session streams |
 | `remark-gfm` | `4.0.1` | MIT | https://github.com/remarkjs/remark-gfm · Titus Wormer | GitHub Flavored Markdown tables & tasklists |
@@ -93,7 +93,7 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 | `postcss` | `8.5.35` | MIT | https://postcss.org/ · Andrey Sitnik | CSS transform pipeline |
 | `clsx` | `2.1.1` | MIT | Luke Edwards | Conditional className helper |
 | `tailwind-merge` | `3.7.3` | MIT | https://github.com/dcastil/tailwind-merge · Dany Castillo | Conflict-free Tailwind class merging |
-| `nanoid` | `5.1.16` | MIT | Andrey Sitnik | Compact ID generator |
+| `nanoid` | `6.0.2` | MIT | Andrey Sitnik | Compact ID generator |
 | `typescript` *(dev)* | `5.9.3` / `5.7.3` | Apache-2.0 | https://github.com/microsoft/TypeScript · Microsoft Corp. | Compiler & static type checking |
 | `drizzle-kit` / `eslint` / `eslint-config-next` / `happy-dom` / `@types/*` *(dev)* | — | MIT | Upstream maintainers / DefinitelyTyped | Migrations, linting, DOM testing & TS definitions |
 

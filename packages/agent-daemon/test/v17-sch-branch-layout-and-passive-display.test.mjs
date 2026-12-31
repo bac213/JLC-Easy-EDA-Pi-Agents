@@ -1268,3 +1268,25 @@ test('9. All wires default to clean unnamed green lines (even key buses), and ex
   assert.equal(sclSegs.length, 1, `explicit show_label=true wire_path must stamp label on ONLY 1 horizontal segment, got ${JSON.stringify(sclSegs)}`);
   assert.deepEqual(sclSegs[0].line, [280, 240, 480, 240], 'I2C_SCL label must land on the longest horizontal segment');
 });
+
+test('10. autoOrient2PinSlots breaks same-side L1 ties via signed pin-axis alignment (no pretzel when both centroids lie left of Y1)', () => {
+  const geomByRef = new Map([
+    ['U1', makeDipGeom('U1', [['1', 'Q12', 10]], [['11', 'PHII', -15]])],
+    ['C11', make2PinHorizGeom('C11')],
+    ['Y1', make2PinHorizGeom('Y1')],
+  ]);
+  const slots = [
+    { ref: 'U1', x: 240, y: 1060, rotation: 0, value: 'CD4060', libId: 'CD4060' },
+    { ref: 'C11', x: 640, y: 910, rotation: 270, value: '22pF', libId: 'C0402' },
+    // Both neighbor centroids (U1.11 at x=280, C11.1 at x=640) lie strictly LEFT of Y1 (x=680):
+    // L1 sum is identical for 0° and 180°, so signed pin-axis alignment must flip Y1 from 180° -> 0°.
+    { ref: 'Y1', x: 680, y: 1140, rotation: 180, value: '32.768kHz', libId: 'X206032768KGB2SC' },
+  ];
+  const nets = [
+    { name: 'XTAL_IN', pins: ['U1.11', 'Y1.1'] },
+    { name: 'XTAL_MID', pins: ['Y1.2', 'C11.1'] },
+  ];
+  const flipped = autoOrient2PinSlots(slots, nets, geomByRef, new Set(['U1', 'C11']));
+  assert.deepEqual(flipped, ['Y1'], 'Y1 must flip 180° -> 0° on same-side L1 tie');
+  assert.equal(slots.find((s) => s.ref === 'Y1').rotation, 0);
+});

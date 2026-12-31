@@ -79,12 +79,11 @@ export async function renderPdfPagesToPng(
   const loadingTask = pdfjs.getDocument({
     data: rawBytes,
     useSystemFonts: true,
-    isEvalSupported: false,
     disableFontFace: true,
   });
-  const doc = await loadingTask.promise;
 
   try {
+    const doc = await loadingTask.promise;
     const totalPages = doc.numPages;
     const validPages = Array.from(
       new Set(pages1Indexed.filter((p) => Number.isInteger(p) && p >= 1 && p <= totalPages)),
@@ -131,6 +130,6 @@ export async function renderPdfPagesToPng(
 
     return { pages: rendered, totalPages };
   } finally {
-    await doc.destroy().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
   }
 }
