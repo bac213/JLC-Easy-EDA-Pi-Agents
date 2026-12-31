@@ -1,5 +1,7 @@
 # Third-Party Open-Hardware Attribution Notices (`OXME v4.0.0-apache2`)
 
+> **Latest Ledger Notice**: This file is the local repository snapshot generated for `v4.0.0-apache2` (`v1.0.0`). Updated **`v1.1.0-apache2`** weights (`sense`, `draft`, `draft_judge`, `micro_judge_balanced`, `micro_judge_copper`) and the **latest full SPDX attribution ledger data** are maintained in the sister repository [**`bac213/oxme`**](https://github.com/bac213/oxme).
+
 - **Suite Version**: `4.0.0` (`apache2-permissive` — Full 5-Line Clean-Room From-Scratch Suite)
 - **Generated At**: `2026-12-27 07:37:04`
 - **Permissive-Only Verified**: `true` (`0` GPL / LGPL / CERN-OHL-S / CERN-OHL-W / CERN-OHL-1.2 / CC-BY-SA / NC boards included)

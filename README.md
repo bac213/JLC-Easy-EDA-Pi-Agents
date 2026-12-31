@@ -145,8 +145,8 @@ bun run release
 |---|---|
 | **8 只猫无损串行上下文卸载** | 过程垃圾随短寿命独立**子会话**蒸发，真源契约无损接力；岗位边界清晰可**按站配不同模型省钱**，且**每站都是人可随时插手干预的子会话** |
 | **搜索 & PDF 精读小巧思** | 博查 / Serper / Gemini Grounding / 智谱意图路由 + 冷却熔断 + 登录墙拦截 + Jina 兜底；PDF URL 哈希缓存 + 拦截 `read` 误吞 + **原生切片 / 白底 PNG 双模视觉精读** |
-| **7 个 Apache-2.0 本地 ONNX** | [**`OXME v1.0.0-apache2`**](https://github.com/bac213/oxme) 纯宽松从零训练（姐妹仓开源，SPDX 台账随包附带），内置 DirectML / CPU 免 Python 推理 |
-| **双向量模型 + 5 大 RAG 库** | 离线 INT8 `EmbeddingGemma 2` + `GTE Reranker`（`RRF k=60` + `0.55` 闸门），驱动私有物料记忆 / 公开目录雷达（`69.9 MB` 种子）/ `oxme-v1.0.0` 蒸馏方案库 / `65` 卡 + `240` 条高频缺陷 / `28` 内置工具沙盒库 |
+| **7 个 Apache-2.0 本地 ONNX** | [**`OXME`**](https://github.com/bac213/oxme) 纯宽松从零训练（`Sense` / `Draft` / `Draft-Judge` / `Micro-Judge` 已升 **`v1.1.0-apache2`**，`Macro` / `Micro` 保持 `v1.0.0-apache2`；**完整 SPDX 台账数据见姐妹仓 [`bac213/oxme`](https://github.com/bac213/oxme)**），内置 DirectML / CPU 免 Python 推理 |
+| **双向量模型 + 5 大 RAG 库** | 离线 INT8 `EmbeddingGemma 2` + `GTE Reranker`（`RRF k=60` + `0.55` 闸门），驱动私有物料记忆 / 公开目录雷达（`69.9 MB` 种子）/ `oxme-v1.1.0` 蒸馏方案库（`560` 方案 + `560` 子模块 + `250` 整板）/ `741` 种子模块 + `65` 卡 + `240` 条高频缺陷 / `28` 内置工具沙盒库 |
 | **纯安全 Rust 物理内核** | `72` 文件 / `42,512` 行零依赖 `#![forbid(unsafe_code)]` Rust：3D 体素布线（禁盘中孔 / 八向颈缩 / 正交阻抗）、等长、`<0.2ms` MNA、SI/PI 审计、`Sense v3` |
 | **三层隔离沙盒 & DFM** | `worker_threads` 64 MB 堆 + 纯 VM-Realm JS 沙盒、SCH 跨块锚点沙盒、PCB `(0,0)` 积木沙盒；3 层嘉立创 DFM（18+7+4 项）+ 5 大只读后仿真套件 |
 | **跨版本审计重放 & 纯 Bun CI** | `16 KB` 上下文无损卸载、`cotGuard` 32k 熔断、`.eprj3` 语义级 Git、`opsLedger` 哈希链、`eda-canvas-replay/v2` + `eda-canvas-snapshot/v1` 双轨重放、零 Node.js GitHub Actions CI |
@@ -167,7 +167,7 @@ bun run release
 ## 🙏 感谢名单 & 致谢
 
 - [**`MiniMax-AI/minimax-code`**](https://github.com/MiniMax-AI/minimax-code) 与对应架构论文 [**`arXiv:2612.13801`**（*MiniMax Code: Harness Engineering for Agent Efficiency*）](https://arxiv.org/abs/2612.13801)：本项目在 **Advisor 顾问模式、Token / 注意力 / 杠杆三层 Harness 效率工程**上的重要灵感来源（完整第三方组件、模型与论文致谢详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）。
-- [**`OXME`**](https://github.com/bac213/oxme)：姐妹仓库，纯宽松 Apache-2.0 从零训练的 7 个本地神经 EDA 模型与蒸馏 RAG 资产。
+- [**`OXME`**](https://github.com/bac213/oxme)：姐妹仓库，纯宽松 Apache-2.0 从零训练的 7 个本地神经 EDA 模型（当前混合 `v1.1.0-apache2` / `v1.0.0-apache2`）、`oxme-v1.1.0` 蒸馏 RAG 资产与**完整开源硬件 SPDX 台账数据**。
 - **嘉立创 EDA 专业版 & 开源硬件社区**：感谢官方开放 CLI/文档能力与广大开源硬件作者。
 
 ---

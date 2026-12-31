@@ -33,7 +33,7 @@
   - **模块化拆分 + `opsLedger` 哈希链审计台账 + `audit-bundle` 复现导出包**（当前已在本地 `main` 提交，见第 11 节）。
 - ✅ **`v0.3.2-rc.1` / `beta.2` 合入的硬核升级**：
   - **第 8 只打工猫 `library`（S2.5 器件与封装建库专员）**：[`library.md`](../packages/agent-assets/prompts/library.md)、[`edaLibraryBuildService.ts`](../packages/agent-daemon/src/tools/edaLibraryBuildService.ts)、`CustomDeviceSpecSchema`；双轨真源 + 3 级封装降级 + 双渲染图自检 + 原子回填 `circuit.yaml`。
-  - **知识与搜索升级**：[`recurring-pitfalls.json`](../packages/agent-assets/subcircuits/recurring-pitfalls.json)（`240` 条高纯度清洗高频缺陷）、`project_schemes`（`250` 整板参考工程）、`distilled-rag-pack.json`（`oxme-v1.0.0` / `schema v4.1.0` Apache-2.0）+ [`server.ts`](../packages/agent-daemon/src/server.ts) 统计兼容修复；多引擎意图路由搜索升级。
+  - **知识与搜索升级**：[`recurring-pitfalls.json`](../packages/agent-assets/subcircuits/recurring-pitfalls.json)（`240` 条高纯度清洗高频缺陷）、[`seed-modules.json`](../packages/agent-assets/subcircuits/seed-modules.json)（`741` 条种子模块）、`project_schemes`（`250` 整板参考工程）、`distilled-rag-pack.json`（`oxme-v1.1.0` / `schema v4.1.0` Apache-2.0）+ [`server.ts`](../packages/agent-daemon/src/server.ts) 统计兼容修复；多引擎意图路由搜索升级。
   - **SCH 跨块沙盒与 `cotGuard` 防抽风**：[`schBlockSandbox.ts`](../packages/agent-daemon/src/tools/schBlockSandbox.ts) 只读跨块锚点、[`cotGuard.ts`](../packages/agent-assets/extensions/eda-tools/cotGuard.ts) 32k 思维链熔断、[`cotPlan.ts`](../packages/pinion-ui/lib/cotPlan.ts) `<cot_plan>` 折叠与 [`ProjectAuditSection.tsx`](../packages/pinion-ui/components/ProjectAuditSection.tsx) 审计面板。
   - **纯 Bun 迁移与零 Node.js GitHub Actions CI**：见第 13 节。
 - ✅ **`v0.3.2-beta.1` 及更早延续的底座**：
@@ -153,15 +153,15 @@
 
 ---
 
-## 8. 7 个 Apache-2.0 本地 ONNX 模型（`OXME v1.0.0-apache2`）× 免 Python ORT
+## 8. 7 个 Apache-2.0 本地 ONNX 模型（[`OXME`](https://github.com/bac213/oxme) `v1.1.0-apache2` / `v1.0.0-apache2`）× 免 Python ORT
 
-- **全量纯宽松 From-Scratch**：**全套 7 个模型已升级至 `OXME v1.0.0-apache2`**（Apache-2.0，训练自 `3,682` 个已核验宽松开源硬件仓库 / `5,967` 块板卡，`0` copyleft），完整 SPDX 归属台账见 [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](../packages/agent-assets/models/THIRD_PARTY_NOTICES.md)。
+- **全量纯宽松 From-Scratch**：全套 7 个模型均源自姐妹仓 [**`bac213/oxme`**](https://github.com/bac213/oxme)（Apache-2.0，`0` copyleft）：**`Sense` / `Draft` / `Draft-Judge` / `Micro-Judge Balanced` / `Micro-Judge Copper` 已更新至 `v1.1.0-apache2`**，**`Macro` / `Micro` 保持 `v1.0.0-apache2`**；**完整 SPDX 归属与训练台账数据维护于姐妹仓 [`bac213/oxme`](https://github.com/bac213/oxme)**（本仓快照见 [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](../packages/agent-assets/models/THIRD_PARTY_NOTICES.md)）。
 - **内置免 Python `onnxruntime-node`**：Windows DirectML GPU → CPU 自动级联，可选 Python 解锁 NVIDIA CUDA；无 GPU/驱动时冒烟推理退回 CPU 会显式弹出 `hint` 提示。
 - **6 大模型家族 · 7 个 ONNX 模型**：
-  - **`Sense v3`**（`subcircuit_gnn.onnx` + `1,680` 条纯宽松 PGIX 模板，**纯 Rust 零依赖推理**）：电路角色识别与退耦归属提示；
-  - **`Draft` / `Draft-Judge`**（`v1.0.0-apache2`，`oxme.draft.v2` 52 维输入）：原理图排布先验 + 实时抓导线穿件、电源倒立、撞字；
+  - **`Sense`**（`v1.1.0-apache2`，`subcircuit_gnn.onnx` + `1,680` 条纯宽松 PGIX 模板，**纯 Rust 零依赖推理**）：电路角色识别与退耦归属提示；
+  - **`Draft` / `Draft-Judge`**（`v1.1.0-apache2`，`oxme.draft.v2` 52 维输入 / `oxme.draft_judge.v1`）：原理图排布先验 + 实时抓导线穿件、电源倒立、撞字；
   - **`Macro`**（`v1.0.0-apache2`，`oxme.macro.v1`）：异构图全板引导 + 顺着人工锁件补全其余位置；
-  - **`Micro` / `Micro-Judge`**（`v1.0.0-apache2`，`oxme.micro.v1` top2/top4 + balanced/copper）：流匹配局部排布 + 均衡/铜皮双维度打分，专抓 8 类硬件丑操作。
+  - **`Micro`**（`v1.0.0-apache2`，`oxme.micro.v1` top2/top4）+ **`Micro-Judge`**（`v1.1.0-apache2`，`oxme.micro_judge.v1` balanced/copper）：流匹配局部排布 + 均衡/铜皮双维度打分，专抓 8 类硬件丑操作。
 
 ---
 
@@ -182,7 +182,7 @@
 |---|---|---|---|
 | **库 1** | **私有物料记忆库** | `parts-memory.db`（`parts_memory` / `lcsc_datasheet_facts`） | 沉淀你用过的 `verified` / `board_proven` 常用料、原厂 PDF 实读参数与**单料避坑笔记**，下次选型优先复用 |
 | **库 2** | **公开器件目录 & 系列雷达** | `parts-memory.db`（`parts_series`）+ `parts-vectors.db`（仅 3 张表）+ 随仓 `69.9 MB` 不可逆 `int8` [`parts-vectors-seed.db`](../packages/agent-assets/memory/parts-vectors-seed.db) | 按 `catalog_code` 品类**强分区隔离**，搜“高耐压低 Iq 降压”直接跨厂召回同类替代系列 C 编号 |
-| **库 3** | **子电路与整板方案库** | `subcircuitStore.ts` + [`seed-modules.json`](../packages/agent-assets/subcircuits/seed-modules.json)（**`696`** 条种子模块）+ 纯宽松 Apache-2.0 [`distilled-rag-pack.json`](../packages/agent-assets/subcircuits/distilled-rag-pack.json)（`oxme-v1.0.0` / `schema v4.1.0`） | 从 `1,163` 份有效工程 / `9,050` 子电路硬筛蒸馏 **`555` 套方案 + `560` 个子模块 + `250` 个整板参考工程**（7 大域 · 28 品类），`audit` 验收通过还会自动收割新模块入库 |
+| **库 3** | **子电路与整板方案库** | `subcircuitStore.ts` + [`seed-modules.json`](../packages/agent-assets/subcircuits/seed-modules.json)（**`741`** 条种子模块）+ 纯宽松 Apache-2.0 [`distilled-rag-pack.json`](../packages/agent-assets/subcircuits/distilled-rag-pack.json)（`oxme-v1.1.0` / `schema v4.1.0`） | 从 `1,690` 份有效工程 / `12,403` 子电路硬筛蒸馏 **`560` 套方案 + `560` 个子模块 + `250` 个整板参考工程**（7 大域 · 28 品类），`audit` 验收通过还会自动收割新模块入库 |
 | **库 4** | **统一经验与规范库** | `lessonSkillStore.ts` + [`lessons/`](../packages/agent-assets/lessons)（**`65`** 份规范/经验卡，含 **`35`** 份 `pitfall-*`）+ [`recurring-pitfalls.json`](../packages/agent-assets/subcircuits/recurring-pitfalls.json)（**`240`** 条高纯度跨项目高频缺陷） | 按阶段与网络硬锚点精准盯梢（板边外露接口朝向、`USB-C 5.1kΩ`、`AMS1117 + MLCC ESR`、MLCC 偏压降额），支持采纳/反悔闭环统计 |
 | **库 5** | **可执行工具库** | `tool-library.db`（SQLite + FTS5） | L1→L2→L3 按需召回 **`28`** 个内置工具（`5` 成块 + `11` Rust 布线/过孔/微创修线/等长/铺铜/丝印 + `3` 诊断 + `9` EasyEDA CLI 配方，并用 `{ __edaUndefined: true }` 哨兵绕过 JSON 默认参数坑）+ JS 沙盒跑通即沉淀复用 |
 

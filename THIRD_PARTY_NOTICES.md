@@ -111,10 +111,10 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 - **Reranker (`onnx-community/gte-multilingual-reranker-base`, `q8` / `int8`)**:
   - Upstream base model: **Alibaba-NLP `gte-multilingual-reranker-base`** (**Apache License 2.0**), quantized to ONNX via `onnx-community`.
   - Used for local cross-encoder reranking in Standard/Pro RAG tiers.
-- **PCB/SCH Neural Weights (`OXME v4.0.0-apache2`, [`packages/agent-assets/models/manifest.json`](./packages/agent-assets/models/manifest.json))**:
+- **PCB/SCH Neural Weights ([`OXME`](https://github.com/bac213/oxme), [`packages/agent-assets/models/manifest.json`](./packages/agent-assets/models/manifest.json))**:
   - **License**: **Apache License 2.0** (`from_scratch_clean_room`, `permissive_only: true`, `0` GPL / LGPL / CERN-OHL-S / CERN-OHL-W / CERN-OHL-1.2 / CC-BY-SA / NC boards).
-  - Includes all 7 From-Scratch ONNX weights (`Sense v3`, `Draft v3.5` [`oxme.draft.v2`, 52-dim], `Draft-Judge v4`, `Macro v2.5`, `Micro v4.2`, `Micro-Judge v4 Balanced`, and `Micro-Judge v4 Copper`) trained exclusively on `3,682` verified permissive open-source hardware repositories (`5,967` boards across KiCad, AD26, and JLC under `MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `CERN-OHL-P-2.0`, `CC-BY-3.0/4.0`, `CC0-1.0`, `ISC`, `Unlicense`).
-  - Full 3,682-repository SPDX attribution ledger is preserved in [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](./packages/agent-assets/models/THIRD_PARTY_NOTICES.md).
+  - Includes all 7 From-Scratch ONNX weights (`Sense`, `Draft` [`oxme.draft.v2`, 52-dim], `Draft-Judge`, `Micro-Judge Balanced`, and `Micro-Judge Copper` updated to **`v1.1.0-apache2`**; `Macro` and `Micro` remain **`v1.0.0-apache2`**).
+  - **Full SPDX attribution & training lineage ledger data** is maintained in the sister repository [**`bac213/oxme`**](https://github.com/bac213/oxme); a local repository snapshot (3,682 permissive repos / 5,967 boards) is retained in [`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](./packages/agent-assets/models/THIRD_PARTY_NOTICES.md).
 
 ---
 
@@ -125,8 +125,8 @@ This project (**`JLC(Easy) EDA-Pi Agents`**, licensed under the [Apache License 
 - The pure-Rust Opset-17 ONNX runtime remains intact in [`packages/eda-core/src/gnn.rs`](./packages/eda-core/src/gnn.rs).
 
 ### 5.2 Distilled RAG Knowledge & Seed Subcircuits
-- [`packages/agent-assets/subcircuits/distilled-rag-pack.json`](./packages/agent-assets/subcircuits/distilled-rag-pack.json) (`schema v4.0.0`, sanitized & metadata-stripped textual architecture summaries: `1,480` design schemes + `1,477` submodules distilled from `3,286` open/public engineering designs via [`build-distilled-subcircuit-pack.mjs`](./packages/agent-daemon/scripts/build-distilled-subcircuit-pack.mjs)).
-- [`packages/agent-assets/subcircuits/seed-modules.json`](./packages/agent-assets/subcircuits/seed-modules.json): community-verified seed power/interface/MCU subcircuit blueprints.
+- [`packages/agent-assets/subcircuits/distilled-rag-pack.json`](./packages/agent-assets/subcircuits/distilled-rag-pack.json) (`oxme-v1.1.0-distilled-sch-pcb-rag-lite-l2x20`, `schema v4.1.0`, **Apache-2.0**, `pure_permissive_verified: true`, zero competitor / local-path hits: **`560`** design schemes + **`560`** submodules + **`250`** project schemes distilled from **`1,690`** valid projects / **`12,403`** input subcircuits).
+- [`packages/agent-assets/subcircuits/seed-modules.json`](./packages/agent-assets/subcircuits/seed-modules.json): **`741`** community-verified seed power/interface/MCU subcircuit blueprints.
 
 ### 5.3 Ecosystem APIs, Catalogs & Standards
 - **嘉立创 EDA 专业版 / 立创商城 / 嘉立创制造 (`EasyEDA Pro` / `lceda-pro` CLI / `pro.lceda.cn` / `lcsc.com` / `jlcpcb.com`)**: Target EDA platform, official device/inventory/PDF lookup endpoints, and JLCPCB layer stackup impedance/delay parameters (`jlc_2l`, `jlc_4l_7628`, `jlc_4l_3313`, `jlc_6l_3313`).
