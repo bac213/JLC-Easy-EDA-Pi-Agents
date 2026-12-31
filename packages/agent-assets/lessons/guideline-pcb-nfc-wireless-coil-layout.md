@@ -5,7 +5,7 @@ title: "NFC (13.56 MHz) 与 Qi 无线充电 PCB 平面螺旋线圈设计与版�
 stages: ["pcb", "pcb_floorplan"]
 severity: caution
 trust_level: verified
-pinned: false
+pinned: true
 stale: false
 tags: ["nfc", "qi", "wpc", "wireless", "charging", "coil", "spiral", "rfid", "13.56mhz", "inductor", "keepout", "eddy", "线圈", "无线充电"]
 lcsc_ids: []

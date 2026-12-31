@@ -2,7 +2,7 @@
  * Planar PCB Coil Generator & 3D Partial-Inductance Electromagnetic Solver (`coil.planar_spiral`).
  *
  * Distilled from best practices across open-source PCB coil tools (EasyEDA `eext-coil-creator`,
- * KiCad `CoilForge`, `Kicad-NFC-Coil-Generator`, `kicad_planar_winding_generator`, and
+ * `CoilForge`, `NFC-Coil-Generator`, `planar_winding_generator`, and
  * Partial-Inductance / Greenhouse-Neumann / Mohan IEEE JSSC analytical methods):
  *
  * 1. Topologies: `rect`, `rounded_rect`, `racetrack`, `circle`, `ellipse`, `octagon`, `hexagon`.

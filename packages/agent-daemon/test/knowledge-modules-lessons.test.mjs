@@ -322,6 +322,7 @@ test('LessonSkillStore loads all pinned guideline seed cards (including PCB/HW W
       'guideline-pcb-bead-pi-damping-layout',
       'guideline-pcb-dcdc-switching-layout',
       'guideline-pcb-highspeed-diffpair-return-path',
+      'guideline-pcb-nfc-wireless-coil-layout',
       'guideline-pcb-passive-array-signal-flow',
       'guideline-pcb-qfn-son-dfm-reflow',
       'guideline-pcb-rf-digital-boundary-return',
