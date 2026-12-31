@@ -924,6 +924,24 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
       }
     }
 
+    // Delegated submodule tool registrations invoked unconditionally from index.ts (e.g. advisor/register.ts)
+    if (src.includes("registerAdvisor(pi")) {
+      const advisorRegPath = path.join(path.dirname(EDA_TOOLS_INDEX), "advisor", "register.ts");
+      const advisorConstPath = path.join(path.dirname(EDA_TOOLS_INDEX), "advisor", "constants.ts");
+      if (fs.existsSync(advisorRegPath) && fs.existsSync(advisorConstPath)) {
+        const regSrc = fs.readFileSync(advisorRegPath, "utf8");
+        const constSrc = fs.readFileSync(advisorConstPath, "utf8");
+        const constMatch = constSrc.match(/ADVISOR_TOOL_NAME\s*=\s*["'`]([a-z0-9_]+)["'`]/);
+        if (constMatch && regSrc.includes("pi.registerTool(")) {
+          const advisorTool = constMatch[1];
+          allTools.add(advisorTool);
+          for (const { role } of SPECIALIZED_ROLE_PROMPTS) {
+            toolsByRole.get(role)!.add(advisorTool);
+          }
+        }
+      }
+    }
+
     return { allTools, toolsByRole };
   }
 
@@ -1156,12 +1174,20 @@ describe("Per-role Prompt × roles.ts × eda-tools/index.ts CI parity (P1-1 & P1
     expect(toolsByRole.get("pcb_review")!.has("eda_pcb_voxel_map")).toBe(true);
     expect(toolsByRole.get("orchestrator")!.has("eda_sch_audit")).toBe(false);
 
-    // 2. eda-tools/index.ts hygiene: role-gated vision toggle, no stale Stage 1-5 labels, no 10-grid unit bug or inverted GND ban
+    // 2. eda-tools/index.ts hygiene: role-gated vision toggle (inline or via WindowFreeze harness),
+    //    no stale Stage 1-5 labels, no 10-grid unit bug or inverted GND ban
     const extSrc = fs.readFileSync(EDA_TOOLS_INDEX, "utf8");
     const hookIdx = extSrc.indexOf('pi.on("before_agent_start"');
-    expect(hookIdx).toBeGreaterThan(0);
-    const hookSrc = extSrc.slice(hookIdx);
-    expect(hookSrc).toMatch(/AGENT_ROLE === "selection"[\s\S]*eda_analyze_image/);
+    if (hookIdx > 0) {
+      const hookSrc = extSrc.slice(hookIdx);
+      expect(hookSrc).toMatch(/AGENT_ROLE === "selection"[\s\S]*eda_analyze_image/);
+    } else {
+      expect(extSrc).toContain("registerHarnessEfficiency(pi");
+      const wfPath = path.join(path.dirname(EDA_TOOLS_INDEX), "harness", "windowFreeze.ts");
+      expect(fs.existsSync(wfPath)).toBe(true);
+      const wfSrc = fs.readFileSync(wfPath, "utf8");
+      expect(wfSrc).toMatch(/VISION_ELIGIBLE_ROLES[\s\S]*"selection"[\s\S]*eda_analyze_image/);
+    }
     expect(extSrc).not.toContain("引脚顺向出线>=10格");
     expect(extSrc).not.toContain("倒置 VCC/GND");
     expect(extSrc).not.toContain("纯文本模型可将返回的 local_path 传给 eda_analyze_image 解读");

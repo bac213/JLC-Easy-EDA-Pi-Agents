@@ -69,6 +69,7 @@ export function buildPcbDispatchBrief(
     fixNotes?: string[];
     regionBox?: PcbRegionBoxLike | null;
     refs?: string[];
+    reworkMode?: boolean;
     archetype?: string;
     gatePhase?: string;
     brief?: string;
@@ -77,11 +78,27 @@ export function buildPcbDispatchBrief(
   const lines: string[] = [];
   if (role === "pcb_layout") {
     const modId = opts.moduleId?.trim() || "(unspecified)";
-    lines.push(`【PCB 局部成块】模块：${modId}（纯沙盒 \`eda_pcb_block_build\`，写入绑定 \`block_id="${modId}"\`）`);
-    if (opts.refs && opts.refs.length > 0) {
-      lines.push(`- 器件清单 (${opts.refs.length})：${opts.refs.join(", ")}`);
+    if (opts.reworkMode) {
+      lines.push(
+        `【PCB 实板热区原地返工（Stage 3 · 纯沙箱 ` +
+          `\`place.rework_region\`）】热区 ID：${modId}（严禁触碰实板/严禁传 \`apply=true\`，作用域已硬锁定以下器件）`,
+      );
+      if (opts.refs && opts.refs.length > 0) {
+        lines.push(`- 可动热区器件清单 (${opts.refs.length})：${opts.refs.join(", ")}`);
+      }
+      lines.push(
+        "- 请直接调 `eda_pcb_tool_run(mode=\"tool\", tool_id=\"place.rework_region\", params={ refs: [...], moves: [...], ripup_mode: \"region_clip\", auto_spread_from_anchor_mm?, auto_legalize? }, apply=false)` 在带真实实板邻居与已有走线的原地沙盘里大胆拆封死旧线、批量调布局/翻面（双面板允许时）并联合 3D 重布；",
+      );
+      lines.push(
+        "- 收敛（4~8 轮内）后请简洁回报结构化分诊结论：`triage_status`（`solved` + 可直接落盘的 `staged_id` / `boundary_blocked` + `blocking_outside_nets` 建议扩区 / `physically_infeasible` + 几何证据），随后结束本轮自动回调 `pcb_floorplan`。",
+      );
+    } else {
+      lines.push(`【PCB 局部成块】模块：${modId}（纯沙盒 \`eda_pcb_block_build\`，写入绑定 \`block_id="${modId}"\`）`);
+      if (opts.refs && opts.refs.length > 0) {
+        lines.push(`- 器件清单 (${opts.refs.length})：${opts.refs.join(", ")}`);
+      }
+      lines.push("- 完成后简洁汇报最终尺寸、`fill_ratio`、四向出线口、预览布线与 `Micro-Judge` 结论并结束本轮。");
     }
-    lines.push("- 完成后简洁汇报最终尺寸、`fill_ratio`、四向出线口、预览布线与 `Micro-Judge` 结论并结束本轮。");
   } else if (role === "pcb_handoff") {
     lines.push("【PCB 交接建档】请扫描并落盘 `.eda-agent/pcb-brief.yaml`。");
   } else if (role === "pcb_floorplan") {

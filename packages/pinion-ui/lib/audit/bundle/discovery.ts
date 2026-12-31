@@ -2,8 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { sessions as sessionsTable, settings as settingsTable } from "@/lib/db/schema";
 import {
+  AGENT_ADVISOR_CONFIG_FILENAME,
+  AGENT_ADVISOR_GLOBAL_ENABLED_KEY,
   AGENT_COT_CIRCUIT_BREAKER_KEY,
+  AGENT_HARNESS_CONFIG_FILENAME,
+  AGENT_HARNESS_CONFIG_KEY,
   AGENT_ROLE_MODELS_KEY,
+  sanitizeAgentHarnessConfig,
   sanitizeRoleModelsMap,
 } from "@/lib/control/agentRoleModels";
 import type { AuditDomain } from "../types";
@@ -154,42 +159,129 @@ export function readPinionVersion(): string {
   }
 }
 
-export function readRedactedRoleAndCotSettings(db?: PinionDb | null): {
+export function readRedactedRoleAndCotSettings(
+  db?: PinionDb | null,
+  piHomeDir?: string,
+): {
   role_models_redacted?: Record<string, unknown>;
   cot_guard_config?: Record<string, unknown>;
+  harness_config?: Record<string, unknown>;
+  advisor_config?: Record<string, unknown>;
 } {
-  if (!db) return {};
-  try {
-    const rows = db.select().from(settingsTable).all();
-    const out: {
-      role_models_redacted?: Record<string, unknown>;
-      cot_guard_config?: Record<string, unknown>;
-    } = {};
-    for (const row of rows) {
-      if (row.key === AGENT_ROLE_MODELS_KEY && row.value) {
-        try {
-          out.role_models_redacted = sanitizeRoleModelsMap(JSON.parse(row.value)) as Record<
-            string,
-            unknown
-          >;
-        } catch {
-          // ignore
+  const out: {
+    role_models_redacted?: Record<string, unknown>;
+    cot_guard_config?: Record<string, unknown>;
+    harness_config?: Record<string, unknown>;
+    advisor_config?: Record<string, unknown>;
+  } = {};
+
+  let advisorGlobalFromDb: boolean | undefined;
+  let roleModelsFromDb: ReturnType<typeof sanitizeRoleModelsMap> | undefined;
+
+  if (db) {
+    try {
+      const rows = db.select().from(settingsTable).all();
+      for (const row of rows) {
+        if (row.key === AGENT_ROLE_MODELS_KEY && row.value) {
+          try {
+            roleModelsFromDb = sanitizeRoleModelsMap(JSON.parse(row.value));
+            out.role_models_redacted = sanitizeAuditValue(roleModelsFromDb) as Record<
+              string,
+              unknown
+            >;
+          } catch {
+            // ignore
+          }
+        } else if (row.key === AGENT_COT_CIRCUIT_BREAKER_KEY && row.value) {
+          try {
+            out.cot_guard_config = sanitizeAuditValue(JSON.parse(row.value)) as Record<
+              string,
+              unknown
+            >;
+          } catch {
+            // ignore
+          }
+        } else if (row.key === AGENT_HARNESS_CONFIG_KEY && row.value) {
+          try {
+            out.harness_config = sanitizeAuditValue(
+              sanitizeAgentHarnessConfig(JSON.parse(row.value)),
+            ) as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        } else if (row.key === AGENT_ADVISOR_GLOBAL_ENABLED_KEY && row.value) {
+          try {
+            const parsed = JSON.parse(row.value) as unknown;
+            if (typeof parsed === "boolean") advisorGlobalFromDb = parsed;
+            else if (
+              parsed &&
+              typeof parsed === "object" &&
+              typeof (parsed as { enabled?: unknown }).enabled === "boolean"
+            ) {
+              advisorGlobalFromDb = (parsed as { enabled: boolean }).enabled;
+            }
+          } catch {
+            const trimmed = row.value.trim().toLowerCase();
+            if (trimmed === "true" || trimmed === "1") advisorGlobalFromDb = true;
+            else if (trimmed === "false" || trimmed === "0") advisorGlobalFromDb = false;
+          }
         }
-      } else if (row.key === AGENT_COT_CIRCUIT_BREAKER_KEY && row.value) {
+      }
+    } catch {
+      // ignore DB errors cleanly
+    }
+  }
+
+  // Build redacted advisor_config from DB role advisor bindings + global switch when present
+  const advisorRolesFromDb: Record<string, unknown> = {};
+  if (roleModelsFromDb) {
+    for (const [role, pref] of Object.entries(roleModelsFromDb)) {
+      if (pref?.advisor) {
+        advisorRolesFromDb[role] = pref.advisor;
+      }
+    }
+  }
+  if (advisorGlobalFromDb !== undefined || Object.keys(advisorRolesFromDb).length > 0) {
+    out.advisor_config = sanitizeAuditValue({
+      version: 1,
+      globalEnabled: advisorGlobalFromDb ?? false,
+      roles: advisorRolesFromDb,
+    }) as Record<string, unknown>;
+  }
+
+  // Fallback to pi-home runtime JSON files when absent from DB (always redacted)
+  if (piHomeDir) {
+    if (!out.harness_config) {
+      const harnessPath = path.join(
+        /*turbopackIgnore: true*/ piHomeDir,
+        AGENT_HARNESS_CONFIG_FILENAME,
+      );
+      if (fs.existsSync(/*turbopackIgnore: true*/ harnessPath)) {
         try {
-          out.cot_guard_config = sanitizeAuditValue(JSON.parse(row.value)) as Record<
-            string,
-            unknown
-          >;
+          const parsed = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ harnessPath, "utf8"));
+          out.harness_config = sanitizeAuditValue(parsed) as Record<string, unknown>;
         } catch {
           // ignore
         }
       }
     }
-    return out;
-  } catch {
-    return {};
+    if (!out.advisor_config) {
+      const advisorPath = path.join(
+        /*turbopackIgnore: true*/ piHomeDir,
+        AGENT_ADVISOR_CONFIG_FILENAME,
+      );
+      if (fs.existsSync(/*turbopackIgnore: true*/ advisorPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ advisorPath, "utf8"));
+          out.advisor_config = sanitizeAuditValue(parsed) as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
+
+  return out;
 }
 
 export function findAllJsonlFiles(dir: string, out: string[] = []): string[] {

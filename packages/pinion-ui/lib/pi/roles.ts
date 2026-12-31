@@ -184,6 +184,7 @@ export interface RoleSpawnConfig {
 export interface RoleSpawnOptions {
   identityToken?: string | null;
   moduleId?: string | null;
+  reworkRefs?: string[] | null;
   dispatchEpoch?: number | null;
   targetPageUuid?: string | null;
   taskId?: string | null;
@@ -206,6 +207,9 @@ export function buildRoleSpawnConfig(
   const taskId = (options?.taskId ?? "").trim();
   const identityToken = (options?.identityToken ?? "").trim();
   const moduleId = (options?.moduleId ?? "").trim();
+  const reworkRefsCsv = Array.isArray(options?.reworkRefs)
+    ? options.reworkRefs.map((s) => String(s ?? "").trim()).filter(Boolean).join(",")
+    : "";
   const dispatchEpoch =
     typeof options?.dispatchEpoch === "number" &&
     Number.isFinite(options.dispatchEpoch) &&
@@ -230,6 +234,7 @@ export function buildRoleSpawnConfig(
     ...(taskId ? { EDA_TASK_ID: taskId } : {}),
     ...(identityToken ? { EDA_IDENTITY_TOKEN: identityToken } : {}),
     ...(moduleId ? { EDA_MODULE_ID: moduleId } : {}),
+    ...(reworkRefsCsv ? { EDA_REWORK_REFS: reworkRefsCsv } : {}),
     ...(dispatchEpoch ? { EDA_DISPATCH_EPOCH: dispatchEpoch } : {}),
   };
 
@@ -299,6 +304,7 @@ export function buildRoleSpawnConfig(
         "subsession",
         "eda_sync_module_blueprint",
         "submit_artifact",
+        "eda_advisor",
         "ask_user",
       ].join(","),
     );
@@ -322,6 +328,7 @@ export function buildRoleSpawnConfig(
       ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
       "web_search",
       "submit_artifact",
+      "eda_advisor",
       "ask_user",
       "mcp__pdf_reader__*",
     ].join(",");
@@ -349,6 +356,7 @@ export function buildRoleSpawnConfig(
       ...(toolFlags.ocrEnabled ? ["ocr_datasheet_pages"] : []),
       ...(toolFlags.visionEnabled ? ["eda_analyze_image"] : []),
       "web_search",
+      "eda_advisor",
       "ask_user",
       "mcp__pdf_reader__*",
     ].join(",");
@@ -357,7 +365,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,ls,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,ask_user`,
+      `read,ls,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,eda_advisor,ask_user`,
     );
   } else if (role === "audit") {
     // S4 unified SCH final audit + PCB handoff officer (no eda_sch_place / no eda_mutate)
@@ -387,6 +395,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_constraints",
         "eda_sync_module_blueprint",
         "submit_artifact",
+        "eda_advisor",
         "ask_user",
       ].join(","),
     );
@@ -439,6 +448,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_tool_save",
         "subsession",
         KNOWLEDGE_LESSON_READ_TOOL,
+        "eda_advisor",
         "ask_user",
       ].join(","),
     );
@@ -461,6 +471,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_tool_run",
         "eda_pcb_tool_save",
         KNOWLEDGE_LESSON_READ_TOOL,
+        "eda_advisor",
         "ask_user",
       ].join(","),
     );
@@ -487,6 +498,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_tool_run",
         KNOWLEDGE_LESSON_TOOLS,
         "record_lesson_feedback",
+        "eda_advisor",
         "ask_user",
       ].join(","),
     );
@@ -505,6 +517,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_tool_run",
         "eda_pcb_dfm_check",
         "eda_pcb_patch",
+        "eda_advisor",
         "ask_user",
       ].join(","),
     );

@@ -74,6 +74,7 @@ export function renderAuditSummaryMarkdown(
     `| Token 总消耗 / 缓存命中率 | ${s.totalTokens.toLocaleString("en-US")} / ${fmtPct(s.cacheHitRate)} |`,
     `| 工具总调用 / 综合成功率 | ${s.toolCalls} / ${fmtPct(s.toolSuccessRate)}（硬错 ${s.toolHardErrors} · 软败 ${s.toolSoftErrors}） |`,
     `| 异常 / 32k 熔断 / 压缩 | 报错 ${s.errorTurns} · 中断 ${s.abortedTurns} · 熔断 ${s.circuitBreakerCount} · 压缩 ${s.compactionCount} |`,
+    `| 顾问巡检 (Advisor) | ${s.advisor_reviews} 次 · 顾问 Token ${s.advisorTotalTokens.toLocaleString("en-US")}（缓存读 ${s.advisorCacheReadTokens.toLocaleString("en-US")} · 输出 ${s.advisorOutputTokens.toLocaleString("en-US")}） |`,
     `| API 等效费用 | ${fmtUsd(s.costTotal)} |`,
     `| 可重放操作步骤 | ${replayPlan.steps.length} 步（来源: \`${replayPlan.source}\`） |`,
     "",
@@ -154,6 +155,11 @@ export function assembleAuditBundle(opts: {
   let sumCompactions = 0;
   let sumAborted = 0;
   let sumErrorTurns = 0;
+  let sumAdvisorReviews = 0;
+  let sumAdvisorInput = 0;
+  let sumAdvisorCacheRead = 0;
+  let sumAdvisorOutput = 0;
+  let sumAdvisorTotal = 0;
 
   let minStartedAt = Number.POSITIVE_INFINITY;
   let maxUpdatedAt = 0;
@@ -177,6 +183,11 @@ export function assembleAuditBundle(opts: {
     let errorTurns = 0;
     let circuitBreakerCount = 0;
     let compactionCount = 0;
+    let advisorReviewCount = 0;
+    let advisorIn = 0;
+    let advisorCacheRead = 0;
+    let advisorOut = 0;
+    let advisorTotal = 0;
     let durationMs = 0;
     let freshIn = 0;
     let cacheRead = 0;
@@ -208,6 +219,11 @@ export function assembleAuditBundle(opts: {
         errorTurns = metrics.errorTurns;
         circuitBreakerCount = metrics.circuitBreakerCount;
         compactionCount = metrics.compactionCount;
+        advisorReviewCount = metrics.advisorReviews ?? 0;
+        advisorIn = metrics.advisorInputTokens ?? 0;
+        advisorCacheRead = metrics.advisorCacheReadTokens ?? 0;
+        advisorOut = metrics.advisorOutputTokens ?? 0;
+        advisorTotal = metrics.advisorTotalTokens ?? 0;
         durationMs = metrics.durationMs;
         freshIn = metrics.freshInputTokens;
         cacheRead = metrics.cacheReadTokens;
@@ -275,6 +291,11 @@ export function assembleAuditBundle(opts: {
     sumCompactions += compactionCount;
     sumAborted += abortedTurns;
     sumErrorTurns += errorTurns;
+    sumAdvisorReviews += advisorReviewCount;
+    sumAdvisorInput += advisorIn;
+    sumAdvisorCacheRead += advisorCacheRead;
+    sumAdvisorOutput += advisorOut;
+    sumAdvisorTotal += advisorTotal;
 
     sessionNodes.push({
       sessionId: src.sessionId,
@@ -295,6 +316,8 @@ export function assembleAuditBundle(opts: {
       errorTurns,
       circuitBreakerCount,
       compactionCount,
+      advisorReviewCount,
+      advisorTotalTokens: advisorTotal,
       durationMs,
       totalTokens,
       cacheHitRate: computeCacheHitRate(freshIn, cacheRead, cacheWrite),
@@ -443,7 +466,7 @@ export function assembleAuditBundle(opts: {
 
   const promptHashes = resolvePromptHashes(piHome);
   const gitMeta = readGitMetadata();
-  const redactedSettings = readRedactedRoleAndCotSettings(opts.db);
+  const redactedSettings = readRedactedRoleAndCotSettings(opts.db, piHome);
 
   const totalToolErr = sumHardErr + sumSoftErr;
   const cacheHitRate = computeCacheHitRate(sumFresh, sumCacheRead, sumCacheWrite);
@@ -472,6 +495,8 @@ export function assembleAuditBundle(opts: {
       circuit_breakers: sumBreakers,
       aborted_turns: sumAborted,
       error_turns: sumErrorTurns,
+      advisor_reviews: sumAdvisorReviews,
+      advisor_total_tokens: sumAdvisorTotal,
     },
     baseline_verdicts: Object.fromEntries(
       Object.entries(verdicts).filter(([, v]) => typeof v === "string" && v.length > 0),
@@ -528,6 +553,11 @@ export function assembleAuditBundle(opts: {
       compactionCount: sumCompactions,
       abortedTurns: sumAborted,
       errorTurns: sumErrorTurns,
+      advisor_reviews: sumAdvisorReviews,
+      advisorInputTokens: sumAdvisorInput,
+      advisorCacheReadTokens: sumAdvisorCacheRead,
+      advisorOutputTokens: sumAdvisorOutput,
+      advisorTotalTokens: sumAdvisorTotal,
     },
     verdicts,
     ledger_verification: ledgerVerification,

@@ -46,6 +46,7 @@ export interface RegisterAgentIdentityInput {
   cwd?: string;
   targetPage?: string;
   moduleId?: string;
+  reworkRefs?: string[];
   dispatchEpoch?: number;
   timeoutMs?: number;
 }
@@ -87,6 +88,9 @@ export async function registerAgentIdentity(
   if (input.cwd?.trim()) payload.cwd = input.cwd.trim();
   if (input.targetPage?.trim()) payload.targetPage = input.targetPage.trim();
   if (input.moduleId?.trim()) payload.moduleId = input.moduleId.trim();
+  if (Array.isArray(input.reworkRefs) && input.reworkRefs.length > 0) {
+    payload.reworkRefs = input.reworkRefs.map((s) => String(s ?? "").trim()).filter(Boolean);
+  }
   if (
     typeof input.dispatchEpoch === "number" &&
     Number.isFinite(input.dispatchEpoch) &&

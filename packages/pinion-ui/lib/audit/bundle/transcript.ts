@@ -1,3 +1,4 @@
+import { stripAdvisorReviewTags } from "@/lib/advisorCard";
 import { sanitizeAuditValue, sha256Hex } from "./crypto";
 import { mapPiToolToReplayRoute } from "./toolRoutes";
 import type {
@@ -45,6 +46,79 @@ function parseJsonSafe(raw: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function buildAdvisorReviewTimelineEvent(opts: {
+  tsIso: string;
+  tsMs: number;
+  session: ResolvedSessionSource;
+  content: unknown;
+  details: unknown;
+}): AuditTimelineEvent {
+  const d =
+    opts.details && typeof opts.details === "object" && !Array.isArray(opts.details)
+      ? (opts.details as Record<string, unknown>)
+      : {};
+  const outcome = typeof d.outcome === "string" && d.outcome.trim() ? d.outcome.trim() : "advice";
+  const triggerReason =
+    typeof d.triggerReason === "string" && d.triggerReason.trim() ? d.triggerReason.trim() : "steps";
+  const providerId = typeof d.providerId === "string" ? d.providerId.trim() : "";
+  const modelId = typeof d.modelId === "string" ? d.modelId.trim() : "";
+  const advisorModel =
+    providerId && modelId ? `${providerId}/${modelId}` : modelId || providerId || undefined;
+  const durationMs =
+    typeof d.durationMs === "number" && Number.isFinite(d.durationMs) && d.durationMs > 0
+      ? d.durationMs
+      : undefined;
+  const rawInput =
+    typeof d.inputTokens === "number" && Number.isFinite(d.inputTokens) && d.inputTokens > 0
+      ? d.inputTokens
+      : 0;
+  const cacheRead =
+    typeof d.cacheReadTokens === "number" &&
+    Number.isFinite(d.cacheReadTokens) &&
+    d.cacheReadTokens > 0
+      ? d.cacheReadTokens
+      : 0;
+  // `details.inputTokens` from advisor/engine.ts is total input (already including cacheReadTokens).
+  const input = Math.max(rawInput, cacheRead);
+  const output =
+    typeof d.outputTokens === "number" && Number.isFinite(d.outputTokens) && d.outputTokens > 0
+      ? d.outputTokens
+      : 0;
+  const total = input + output;
+
+  const rawText = stripAdvisorReviewTags(extractTextFromContent(opts.content));
+  const rawSummary = typeof d.summaryText === "string" ? d.summaryText.trim() : "";
+  const summaryText =
+    typeof sanitizeAuditValue(rawSummary) === "string"
+      ? String(sanitizeAuditValue(rawSummary))
+      : rawSummary;
+  const text = (
+    outcome === "no_concerns" ? summaryText || "NO_CONCERNS" : rawText || summaryText || outcome
+  ).slice(0, 2000);
+  const isError =
+    outcome === "provider_error" ||
+    outcome === "timed_out" ||
+    outcome === "context_overflow" ||
+    outcome === "model_unavailable";
+
+  return {
+    seq: 0,
+    ts: opts.tsIso,
+    tsMs: opts.tsMs,
+    sessionId: opts.session.sessionId,
+    sessionName: opts.session.name,
+    role: opts.session.agentRole,
+    kind: "advisor_review",
+    isError,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    text,
+    advisorOutcome: outcome,
+    advisorTrigger: triggerReason,
+    ...(advisorModel ? { advisorModel } : {}),
+    advisorTokens: { input, cacheRead, output, total },
+  };
 }
 
 export function extractVerdictFromToolOrLedger(
@@ -200,6 +274,16 @@ export function processPiJsonlForBundle(opts: {
               ? obj.content.slice(0, 600)
               : "触发 32k CoT 思考熔断",
         });
+      } else if (obj.customType === "eda.advisor.review") {
+        events.push(
+          buildAdvisorReviewTimelineEvent({
+            tsIso,
+            tsMs,
+            session: opts.session,
+            content: obj.content,
+            details: obj.details,
+          }),
+        );
       }
       continue;
     }
@@ -238,6 +322,19 @@ export function processPiJsonlForBundle(opts: {
         isError: true,
         text: extractTextFromContent(cleanedContent).slice(0, 600) || "触发 32k CoT 思考熔断",
       });
+      continue;
+    }
+
+    if (msgRole === "custom" && msg.customType === "eda.advisor.review") {
+      events.push(
+        buildAdvisorReviewTimelineEvent({
+          tsIso: msgIso,
+          tsMs: msgTs,
+          session: opts.session,
+          content: cleanedContent,
+          details: msg.details,
+        }),
+      );
       continue;
     }
 

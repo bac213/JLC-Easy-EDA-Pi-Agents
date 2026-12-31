@@ -1,14 +1,31 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CircuitBoard, FileCode2, RefreshCw, RotateCcw, Zap } from "lucide-react";
 import {
+  ChevronDown,
+  CircuitBoard,
+  Compass,
+  Cpu,
+  FileCode2,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import {
+  ADVISOR_CAPABLE_ROLES,
+  DEFAULT_AGENT_HARNESS_CONFIG,
   DEFAULT_COT_INJECTION_BY_ROLE,
+  DEFAULT_ROLE_ADVISOR_CONFIG,
+  type AdvisorMode,
+  type AdvisorReviewSchedule,
+  type AgentHarnessConfig,
   type AgentRole,
   type CotInjectionMode,
   type CotPrefillProbeEntry,
   type DesignDomain,
   type PiModel,
+  type RoleAdvisorPref,
 } from "@/lib/control/types";
 import { cn } from "@/lib/utils";
 import { THINKING_LEVELS, thinkingLabel } from "@/lib/thinking";
@@ -21,7 +38,11 @@ interface RoleModelPref {
   modelId: string;
   thinkingLevel?: string;
   cotInjection?: CotInjectionMode;
+  advisor?: RoleAdvisorPref;
 }
+
+const ADVISOR_CAPABLE_ROLE_SET = new Set<AgentRole>(ADVISOR_CAPABLE_ROLES);
+const EARLY_COMPACT_RATIO_PRESETS = [0.5, 0.6, 0.7, 0.8] as const;
 
 type RoleModelsMap = Partial<Record<AgentRole, RoleModelPref>>;
 
@@ -185,6 +206,76 @@ interface AgentModelsPayload {
   cotCircuitBreakerEnabled?: boolean;
   defaultCotByRole?: Partial<Record<AgentRole, CotInjectionMode>>;
   prefillCache?: CotPrefillProbeEntry[];
+  advisorGlobalEnabled?: boolean;
+  harnessConfig?: AgentHarnessConfig;
+}
+
+function buildAdvisorModeOptions(isZh: boolean) {
+  return [
+    { value: "hybrid", label: isZh ? "混合模式（主动 + 巡检，推荐）" : "Hybrid (Tool + Proactive)" },
+    { value: "tool", label: isZh ? "仅主动求助（eda_advisor）" : "Tool Only (eda_advisor)" },
+    { value: "proactive", label: isZh ? "仅自动巡检（后台介入）" : "Proactive Review Only" },
+    { value: "off", label: isZh ? "关闭" : "Off" },
+  ];
+}
+
+function buildAdvisorScheduleOptions(isZh: boolean) {
+  return [
+    { value: "steps", label: isZh ? "按步数 (steps)" : "By Steps" },
+    { value: "time", label: isZh ? "按时间 (time)" : "By Time" },
+  ];
+}
+
+function advisorModeShortLabel(mode: AdvisorMode, isZh: boolean): string {
+  switch (mode) {
+    case "hybrid":
+      return isZh ? "混合" : "Hybrid";
+    case "tool":
+      return isZh ? "主动求助" : "Tool";
+    case "proactive":
+      return isZh ? "自动巡检" : "Proactive";
+    case "off":
+    default:
+      return isZh ? "关闭" : "Off";
+  }
+}
+
+function formatAdvisorSummary(
+  advisor: RoleAdvisorPref | undefined,
+  globalEnabled: boolean,
+  isZh: boolean,
+): { label: string; active: boolean } {
+  if (!advisor || (!advisor.enabled && !advisor.modelId)) {
+    return { label: isZh ? "未配置" : "Not configured", active: false };
+  }
+  const modelText = advisor.modelId
+    ? advisor.provider
+      ? `${advisor.provider}/${advisor.modelId}`
+      : advisor.modelId
+    : isZh
+      ? "未选模型"
+      : "No model";
+  if (!advisor.enabled || advisor.mode === "off") {
+    return {
+      label: isZh ? `已暂停 · ${modelText}` : `Paused · ${modelText}`,
+      active: false,
+    };
+  }
+  const scheduleText =
+    advisor.mode === "tool"
+      ? ""
+      : advisor.reviewSchedule === "time"
+        ? isZh
+          ? ` · 每 ${Math.round(advisor.reviewIntervalMs / 1000)}s`
+          : ` · every ${Math.round(advisor.reviewIntervalMs / 1000)}s`
+        : isZh
+          ? ` · 每 ${advisor.reviewEverySteps} 步`
+          : ` · every ${advisor.reviewEverySteps} steps`;
+  const globalNote = !globalEnabled ? (isZh ? " (全局未开)" : " (Global Off)") : "";
+  return {
+    label: `${advisorModeShortLabel(advisor.mode, isZh)} · ${modelText}${scheduleText}${globalNote}`,
+    active: globalEnabled && Boolean(advisor.modelId),
+  };
 }
 
 function cotDefaultShortLabel(mode: CotInjectionMode, isZh: boolean): string {
@@ -281,6 +372,14 @@ export function AgentModelsSection({
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [cotCircuitBreakerEnabled, setCotCircuitBreakerEnabled] = useState(true);
   const [togglingCircuitBreaker, setTogglingCircuitBreaker] = useState(false);
+  const [advisorGlobalEnabled, setAdvisorGlobalEnabled] = useState(false);
+  const [togglingAdvisorGlobal, setTogglingAdvisorGlobal] = useState(false);
+  const [harnessConfig, setHarnessConfig] = useState<AgentHarnessConfig>(() => ({
+    ...DEFAULT_AGENT_HARNESS_CONFIG,
+    earlyCompactRoles: [...DEFAULT_AGENT_HARNESS_CONFIG.earlyCompactRoles],
+  }));
+  const [savingHarness, setSavingHarness] = useState(false);
+  const [expandedAdvisors, setExpandedAdvisors] = useState<Partial<Record<AgentRole, boolean>>>({});
   const [defaultCotByRole, setDefaultCotByRole] = useState<
     Partial<Record<AgentRole, CotInjectionMode>>
   >(DEFAULT_COT_INJECTION_BY_ROLE);
@@ -288,6 +387,16 @@ export function AgentModelsSection({
   const [clearingPrefillKey, setClearingPrefillKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  const configuredAdvisorCount = useMemo(
+    () =>
+      ADVISOR_CAPABLE_ROLES.filter(
+        (roleId) =>
+          Boolean(roleModels[roleId]?.advisor?.enabled) &&
+          Boolean(roleModels[roleId]?.advisor?.modelId),
+      ).length,
+    [roleModels],
+  );
 
   const pickerModels = useMemo<PiModel[]>(
     () =>
@@ -324,6 +433,18 @@ export function AgentModelsSection({
         if (typeof data.cotCircuitBreakerEnabled === "boolean") {
           setCotCircuitBreakerEnabled(data.cotCircuitBreakerEnabled);
         }
+        if (typeof data.advisorGlobalEnabled === "boolean") {
+          setAdvisorGlobalEnabled(data.advisorGlobalEnabled);
+        }
+        if (data.harnessConfig && typeof data.harnessConfig === "object") {
+          setHarnessConfig({
+            ...DEFAULT_AGENT_HARNESS_CONFIG,
+            ...data.harnessConfig,
+            earlyCompactRoles: Array.isArray(data.harnessConfig.earlyCompactRoles)
+              ? [...data.harnessConfig.earlyCompactRoles]
+              : [...DEFAULT_AGENT_HARNESS_CONFIG.earlyCompactRoles],
+          });
+        }
         if (data.defaultCotByRole) {
           setDefaultCotByRole({ ...DEFAULT_COT_INJECTION_BY_ROLE, ...data.defaultCotByRole });
         }
@@ -348,9 +469,52 @@ export function AgentModelsSection({
         modelId: "modelId" in patch && patch.modelId !== undefined ? patch.modelId : cur.modelId,
         thinkingLevel: "thinkingLevel" in patch ? patch.thinkingLevel : cur.thinkingLevel,
         cotInjection: "cotInjection" in patch ? patch.cotInjection : cur.cotInjection,
+        advisor: "advisor" in patch ? patch.advisor : cur.advisor,
       };
       return { ...prev, [role]: next };
     });
+  };
+
+  const updateRoleAdvisor = (role: AgentRole, patch: Partial<RoleAdvisorPref>) => {
+    setRoleModels((prev) => {
+      const cur = prev[role] ?? { provider: "", modelId: "" };
+      const baseAdvisor: RoleAdvisorPref = cur.advisor ?? { ...DEFAULT_ROLE_ADVISOR_CONFIG };
+      const nextAdvisor: RoleAdvisorPref = {
+        ...baseAdvisor,
+        ...patch,
+      };
+      return {
+        ...prev,
+        [role]: {
+          ...cur,
+          advisor: nextAdvisor,
+        },
+      };
+    });
+  };
+
+  const clearRoleAdvisor = (role: AgentRole) => {
+    setRoleModels((prev) => {
+      const cur = prev[role];
+      if (!cur) return prev;
+      const nextRole: RoleModelPref = {
+        provider: cur.provider,
+        modelId: cur.modelId,
+        ...(cur.thinkingLevel ? { thinkingLevel: cur.thinkingLevel } : {}),
+        ...(cur.cotInjection ? { cotInjection: cur.cotInjection } : {}),
+      };
+      const next = { ...prev };
+      if (!nextRole.provider && !nextRole.modelId && !nextRole.thinkingLevel && !nextRole.cotInjection) {
+        delete next[role];
+      } else {
+        next[role] = nextRole;
+      }
+      return next;
+    });
+  };
+
+  const toggleAdvisorDrawer = (role: AgentRole) => {
+    setExpandedAdvisors((prev) => ({ ...prev, [role]: !prev[role] }));
   };
 
   const clearRole = (role: AgentRole) => {
@@ -359,6 +523,92 @@ export function AgentModelsSection({
       delete next[role];
       return next;
     });
+  };
+
+  const handleToggleAdvisorGlobal = async () => {
+    if (togglingAdvisorGlobal) return;
+    const prev = advisorGlobalEnabled;
+    const next = !prev;
+    setAdvisorGlobalEnabled(next);
+    setTogglingAdvisorGlobal(true);
+    try {
+      const res = await fetch("/api/settings/agent-models", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ advisorGlobalEnabled: next }),
+      });
+      if (res.ok) {
+        const raw = (await res.json()) as {
+          data?: { advisorGlobalEnabled?: boolean };
+        };
+        const confirmed =
+          typeof raw.data?.advisorGlobalEnabled === "boolean"
+            ? raw.data.advisorGlobalEnabled
+            : next;
+        setAdvisorGlobalEnabled(confirmed);
+        onFeedback(
+          isZh
+            ? confirmed
+              ? "已开启全局顾问模式总开关"
+              : "已关闭全局顾问模式总开关"
+            : confirmed
+              ? "Global Advisor mode enabled"
+              : "Global Advisor mode disabled",
+        );
+      } else {
+        setAdvisorGlobalEnabled(prev);
+        onFeedback(isZh ? "顾问总开关保存失败" : "Failed to update Global Advisor switch");
+      }
+    } catch {
+      setAdvisorGlobalEnabled(prev);
+      onFeedback(isZh ? "顾问总开关保存失败" : "Failed to update Global Advisor switch");
+    } finally {
+      setTogglingAdvisorGlobal(false);
+    }
+  };
+
+  const handlePatchHarnessConfig = async (
+    patch: Partial<AgentHarnessConfig>,
+    feedbackZh?: string,
+    feedbackEn?: string,
+  ) => {
+    if (savingHarness) return;
+    const prev = harnessConfig;
+    const next: AgentHarnessConfig = {
+      ...prev,
+      ...patch,
+      earlyCompactRoles: patch.earlyCompactRoles
+        ? [...patch.earlyCompactRoles]
+        : [...prev.earlyCompactRoles],
+    };
+    setHarnessConfig(next);
+    setSavingHarness(true);
+    try {
+      const res = await fetch("/api/settings/agent-models", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ harnessConfig: next }),
+      });
+      if (res.ok) {
+        const raw = (await res.json()) as {
+          data?: { harnessConfig?: AgentHarnessConfig };
+        };
+        if (raw.data?.harnessConfig) {
+          setHarnessConfig(raw.data.harnessConfig);
+        }
+        if (feedbackZh || feedbackEn) {
+          onFeedback(isZh ? (feedbackZh ?? feedbackEn ?? "") : (feedbackEn ?? feedbackZh ?? ""));
+        }
+      } else {
+        setHarnessConfig(prev);
+        onFeedback(isZh ? "Harness 配置保存失败" : "Failed to update Harness settings");
+      }
+    } catch {
+      setHarnessConfig(prev);
+      onFeedback(isZh ? "Harness 配置保存失败" : "Failed to update Harness settings");
+    } finally {
+      setSavingHarness(false);
+    }
   };
 
   const handleToggleCircuitBreaker = async () => {
@@ -447,13 +697,21 @@ export function AgentModelsSection({
       const res = await fetch("/api/settings/agent-models", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roleModels, activePresetId, cotCircuitBreakerEnabled }),
+        body: JSON.stringify({
+          roleModels,
+          activePresetId,
+          cotCircuitBreakerEnabled,
+          advisorGlobalEnabled,
+          harnessConfig,
+        }),
       });
       if (res.ok) {
         const raw = (await res.json()) as {
           data?: {
             roleModels?: RoleModelsMap;
             cotCircuitBreakerEnabled?: boolean;
+            advisorGlobalEnabled?: boolean;
+            harnessConfig?: AgentHarnessConfig;
             presets?: AgentRolePresetItem[];
             activePresetId?: string | null;
           };
@@ -462,6 +720,12 @@ export function AgentModelsSection({
         if (payload?.roleModels) setRoleModels(payload.roleModels);
         if (typeof payload?.cotCircuitBreakerEnabled === "boolean") {
           setCotCircuitBreakerEnabled(payload.cotCircuitBreakerEnabled);
+        }
+        if (typeof payload?.advisorGlobalEnabled === "boolean") {
+          setAdvisorGlobalEnabled(payload.advisorGlobalEnabled);
+        }
+        if (payload?.harnessConfig) {
+          setHarnessConfig(payload.harnessConfig);
         }
         if (payload?.presets) setPresets(payload.presets);
         if (payload && "activePresetId" in payload) setActivePresetId(payload.activePresetId ?? null);
@@ -483,6 +747,8 @@ export function AgentModelsSection({
         name,
         roleModels,
         cotCircuitBreakerEnabled,
+        advisorGlobalEnabled,
+        harnessConfig,
       }),
     });
     if (res.ok) {
@@ -655,6 +921,303 @@ export function AgentModelsSection({
         </div>
       </div>
 
+      {/* Harness Efficiency Engine & Global Advisor Master Control */}
+      <div
+        data-harness-panel=""
+        className="space-y-3 rounded-2xl border border-line-strong/80 bg-app/55 p-3.5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2.5">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-accent/30 bg-accent/15 text-accent">
+              <Cpu size={14} />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[12.5px] font-semibold text-fg">
+                  {isZh
+                    ? "Harness 效率引擎 & 顾问总控"
+                    : "Harness Efficiency Engine & Advisor Master Control"}
+                </span>
+                <span
+                  className={cn(
+                    "rounded-md border px-1.5 py-0.5 text-[10px] font-medium",
+                    advisorGlobalEnabled
+                      ? "border-accent/35 bg-accent/12 text-accent"
+                      : "border-line-strong/70 bg-raised/70 text-fg-faint",
+                  )}
+                >
+                  {advisorGlobalEnabled
+                    ? isZh
+                      ? `顾问已启用 · ${configuredAdvisorCount} 个角色`
+                      : `Advisor On · ${configuredAdvisorCount} roles`
+                    : isZh
+                      ? "顾问全局关闭（零开销）"
+                      : "Advisor Off (Zero overhead)"}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-fg-subtle">
+                {isZh
+                  ? "统一管理只读双模顾问总开关、WindowFreeze 前缀缓存冻结、提前上下文压缩门限与外部 EDA 约束账本；保存后实时原子同步至 pi-home。"
+                  : "Manage the read-only dual-mode Advisor master switch, WindowFreeze prompt-cache locking, early context compaction threshold, and external EDA constraint ledger; synced atomically to pi-home."}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* 90/10 Heterogeneous Model Pairing Guidance */}
+        <div className="flex items-start gap-2 rounded-xl border border-info/25 bg-info/[0.06] px-3 py-2 text-[11px] leading-relaxed text-fg-muted">
+          <Sparkles size={13} className="mt-0.5 shrink-0 text-info" />
+          <div>
+            <span className="font-semibold text-info">
+              {isZh ? "90/10 异构配对指引：" : "90/10 Model-Pairing Tip: "}
+            </span>
+            {isZh
+              ? "高频执行角色（脚本 / PCB 布局 / PCB 编排）主模型选用高速高性价比模型完成 90% 常规步骤；顾问槽位绑定旗舰强推理 / 多模态模型，在关键 10% 巡检与策略停滞点纯只读介入纠偏，显著降本增效。"
+              : "Run fast, cost-effective models on execution roles (Script / PCB Layout / PCB Orchestrator) for 90% of steps, and pair a flagship reasoning/vision model in the read-only Advisor slot for the critical 10% reviews & deadlock breakthroughs."}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          {/* 1. Global Advisor Switch */}
+          <div className="flex items-start justify-between gap-2.5 rounded-xl border border-line-strong/70 bg-panel/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-[12px] font-medium text-fg">
+                {isZh ? "全局顾问模式总开关" : "Global Advisor Switch"}
+              </div>
+              <p className="mt-0.5 text-[10.5px] leading-relaxed text-fg-subtle">
+                {isZh
+                  ? "默认关闭；开启后，下方已配置顾问模型的角色将按模式启用 eda_advisor 与定时/步数/停滞巡检。"
+                  : "Off by default. When enabled, roles with an advisor model run eda_advisor and proactive/stall reviews."}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              data-harness-switch="advisorGlobal"
+              aria-checked={advisorGlobalEnabled}
+              aria-label={isZh ? "全局顾问模式总开关" : "Global Advisor Switch"}
+              disabled={togglingAdvisorGlobal}
+              onClick={() => void handleToggleAdvisorGlobal()}
+              className={cn(
+                "relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60",
+                advisorGlobalEnabled
+                  ? "border-accent/60 bg-accent/85"
+                  : "border-line-strong bg-raised",
+              )}
+            >
+              <span
+                className={cn(
+                  "pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform",
+                  advisorGlobalEnabled ? "translate-x-[18px]" : "translate-x-[2px]",
+                )}
+              />
+            </button>
+          </div>
+
+          {/* 2. WindowFreeze Switch */}
+          <div className="flex items-start justify-between gap-2.5 rounded-xl border border-line-strong/70 bg-panel/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-[12px] font-medium text-fg">
+                {isZh ? "WindowFreeze 工具前缀冻结" : "WindowFreeze Prefix Lock"}
+              </div>
+              <p className="mt-0.5 text-[10.5px] leading-relaxed text-fg-subtle">
+                {isZh
+                  ? "每个压缩窗口内冻结工具清单，中途改配置仅在尾部发通知，防止击穿 Prompt Cache。"
+                  : "Freezes active tool declarations per compaction window; mid-window changes emit a trailing notice to protect Prompt Cache."}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              data-harness-switch="windowFreeze"
+              aria-checked={harnessConfig.windowFreezeEnabled}
+              aria-label={isZh ? "WindowFreeze 工具前缀冻结" : "WindowFreeze Prefix Lock"}
+              disabled={savingHarness}
+              onClick={() =>
+                void handlePatchHarnessConfig(
+                  { windowFreezeEnabled: !harnessConfig.windowFreezeEnabled },
+                  !harnessConfig.windowFreezeEnabled
+                    ? "已开启 WindowFreeze 前缀冻结"
+                    : "已关闭 WindowFreeze 前缀冻结",
+                  !harnessConfig.windowFreezeEnabled
+                    ? "WindowFreeze enabled"
+                    : "WindowFreeze disabled",
+                )
+              }
+              className={cn(
+                "relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-success/40 disabled:opacity-60",
+                harnessConfig.windowFreezeEnabled
+                  ? "border-success/60 bg-success/85"
+                  : "border-line-strong bg-raised",
+              )}
+            >
+              <span
+                className={cn(
+                  "pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform",
+                  harnessConfig.windowFreezeEnabled ? "translate-x-[18px]" : "translate-x-[2px]",
+                )}
+              />
+            </button>
+          </div>
+
+          {/* 3. Early Compaction 0.60 Ratio + Toggle */}
+          <div className="space-y-2 rounded-xl border border-line-strong/70 bg-panel/60 px-3 py-2.5">
+            <div className="flex items-start justify-between gap-2.5">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[12px] font-medium text-fg">
+                  <span>{isZh ? "提前压缩引擎 (Early Compact)" : "Early Compaction"}</span>
+                  <span className="rounded border border-accent/30 bg-accent/10 px-1.5 py-px font-mono text-[10.5px] text-accent">
+                    {Math.round(harnessConfig.earlyCompactRatio * 100)}% (
+                    {harnessConfig.earlyCompactRatio.toFixed(2)})
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[10.5px] leading-relaxed text-fg-subtle">
+                  {isZh
+                    ? "长程角色上下文达到软线即在空闲边界提前压缩（推荐 0.60），避开高尾段重读税。"
+                    : "Triggers compaction on long-horizon roles at an idle boundary once context reaches the soft ratio (0.60 recommended)."}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                data-harness-switch="earlyCompact"
+                aria-checked={harnessConfig.earlyCompactEnabled}
+                aria-label={isZh ? "提前压缩引擎 (Early Compact)" : "Early Compaction"}
+                disabled={savingHarness}
+                onClick={() =>
+                  void handlePatchHarnessConfig(
+                    { earlyCompactEnabled: !harnessConfig.earlyCompactEnabled },
+                    !harnessConfig.earlyCompactEnabled
+                      ? "已开启提前上下文压缩"
+                      : "已关闭提前上下文压缩",
+                    !harnessConfig.earlyCompactEnabled
+                      ? "Early compaction enabled"
+                      : "Early compaction disabled",
+                  )
+                }
+                className={cn(
+                  "relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60",
+                  harnessConfig.earlyCompactEnabled
+                    ? "border-accent/60 bg-accent/85"
+                    : "border-line-strong bg-raised",
+                )}
+              >
+                <span
+                  className={cn(
+                    "pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform",
+                    harnessConfig.earlyCompactEnabled ? "translate-x-[18px]" : "translate-x-[2px]",
+                  )}
+                />
+              </button>
+            </div>
+            {harnessConfig.earlyCompactEnabled && (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <input
+                  type="range"
+                  min={0.35}
+                  max={0.9}
+                  step={0.05}
+                  aria-label={isZh ? "提前压缩阈值比例" : "Early compaction threshold ratio"}
+                  data-harness-ratio-input=""
+                  value={harnessConfig.earlyCompactRatio}
+                  onChange={(e) => {
+                    const nextVal = Math.round(Number(e.target.value) * 100) / 100;
+                    if (Number.isFinite(nextVal)) {
+                      setHarnessConfig((prev) => ({ ...prev, earlyCompactRatio: nextVal }));
+                    }
+                  }}
+                  onMouseUp={(e) => {
+                    const nextVal = Math.round(Number((e.target as HTMLInputElement).value) * 100) / 100;
+                    if (Number.isFinite(nextVal)) {
+                      void handlePatchHarnessConfig(
+                        { earlyCompactRatio: nextVal },
+                        `提前压缩阈值已设为 ${nextVal.toFixed(2)}`,
+                        `Early compaction ratio set to ${nextVal.toFixed(2)}`,
+                      );
+                    }
+                  }}
+                  className="h-1.5 flex-1 cursor-pointer accent-accent"
+                />
+                <div className="flex items-center gap-1">
+                  {EARLY_COMPACT_RATIO_PRESETS.map((preset) => {
+                    const active = Math.abs(harnessConfig.earlyCompactRatio - preset) < 0.005;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        data-harness-ratio-preset={preset.toFixed(2)}
+                        disabled={savingHarness}
+                        onClick={() =>
+                          void handlePatchHarnessConfig(
+                            { earlyCompactRatio: preset },
+                            `提前压缩阈值已设为 ${preset.toFixed(2)}`,
+                            `Early compaction ratio set to ${preset.toFixed(2)}`,
+                          )
+                        }
+                        className={cn(
+                          "rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition",
+                          active
+                            ? "border-accent/50 bg-accent/15 font-semibold text-accent"
+                            : "border-line-strong/70 bg-app/60 text-fg-subtle hover:bg-raised hover:text-fg",
+                        )}
+                      >
+                        {preset.toFixed(2)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 4. External Constraint Ledger Toggle */}
+          <div className="flex items-start justify-between gap-2.5 rounded-xl border border-line-strong/70 bg-panel/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <div className="text-[12px] font-medium text-fg">
+                {isZh ? "外部 EDA 约束账本 (≤500 tok)" : "External EDA Constraint Ledger"}
+              </div>
+              <p className="mt-0.5 text-[10.5px] leading-relaxed text-fg-subtle">
+                {isZh
+                  ? "压缩前自动提炼板框/层数/DNP/已证伪路线写入 .eda-agent/constraint-ledger.md，并透传原会话路径供按需 read 回查。"
+                  : "Before compaction, persists outline/layers/DNP/dead-ends to .eda-agent/constraint-ledger.md and passes the transcript path for on-demand read."}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              data-harness-switch="constraintLedger"
+              aria-checked={harnessConfig.constraintLedgerEnabled}
+              aria-label={isZh ? "外部 EDA 约束账本 (≤500 tok)" : "External EDA Constraint Ledger"}
+              disabled={savingHarness}
+              onClick={() =>
+                void handlePatchHarnessConfig(
+                  { constraintLedgerEnabled: !harnessConfig.constraintLedgerEnabled },
+                  !harnessConfig.constraintLedgerEnabled
+                    ? "已开启外部 EDA 约束账本"
+                    : "已关闭外部 EDA 约束账本",
+                  !harnessConfig.constraintLedgerEnabled
+                    ? "Constraint Ledger enabled"
+                    : "Constraint Ledger disabled",
+                )
+              }
+              className={cn(
+                "relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-success/40 disabled:opacity-60",
+                harnessConfig.constraintLedgerEnabled
+                  ? "border-success/60 bg-success/85"
+                  : "border-line-strong bg-raised",
+              )}
+            >
+              <span
+                className={cn(
+                  "pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform",
+                  harnessConfig.constraintLedgerEnabled ? "translate-x-[18px]" : "translate-x-[2px]",
+                )}
+              />
+            </button>
+          </div>
+        </div>
+      </div>
+
       {(["sch", "pcb"] as const).map((domain) => {
         const domainRoles = ROLE_META.filter((r) => r.domain === domain);
         const isPcb = domain === "pcb";
@@ -761,6 +1324,57 @@ export function AgentModelsSection({
               : allowedThinkingOptions;
           const inheritsParent =
             role.id === "selection" || role.id === "script" || role.id === "audit";
+          const supportsAdvisor = ADVISOR_CAPABLE_ROLE_SET.has(role.id);
+          const curAdvisor = pref?.advisor;
+          const advisorDraft: RoleAdvisorPref = curAdvisor ?? DEFAULT_ROLE_ADVISOR_CONFIG;
+          const advisorOpen = Boolean(expandedAdvisors[role.id]);
+          const advisorSummary = formatAdvisorSummary(curAdvisor, advisorGlobalEnabled, isZh);
+          const matchedAdvisorModel = availableModels.find(
+            (m) => m.provider === advisorDraft.provider && m.id === advisorDraft.modelId,
+          );
+          const currentAdvisorModel: PiModel | null = matchedAdvisorModel
+            ? {
+                id: matchedAdvisorModel.id,
+                name: matchedAdvisorModel.name,
+                provider: matchedAdvisorModel.provider,
+                reasoning: matchedAdvisorModel.reasoning,
+                input: matchedAdvisorModel.input,
+                supportsVision: matchedAdvisorModel.supportsVision,
+                supportsPdf: matchedAdvisorModel.supportsPdf,
+                thinkingLevels: matchedAdvisorModel.thinkingLevels,
+                contextWindow: matchedAdvisorModel.contextWindow,
+              }
+            : advisorDraft.modelId
+              ? {
+                  id: advisorDraft.modelId,
+                  name: `${advisorDraft.provider ? `${advisorDraft.provider} / ` : ""}${advisorDraft.modelId}`,
+                  provider: advisorDraft.provider,
+                }
+              : null;
+          const advThinkingLevels = matchedAdvisorModel?.thinkingLevels;
+          const advAllowedThinking =
+            Array.isArray(advThinkingLevels) && advThinkingLevels.length > 0
+              ? [
+                  { value: "", zh: "默认思考等级", en: "Default thinking" },
+                  ...advThinkingLevels.map((lv) => ({
+                    value: lv,
+                    zh: thinkingLabel(lv, true),
+                    en: thinkingLabel(lv, false),
+                  })),
+                ]
+              : THINKING_OPTIONS;
+          const advThinkingVal = advisorDraft.thinkingLevel ?? "";
+          const advEffectiveThinkingOptions =
+            advThinkingVal && !advAllowedThinking.some((o) => o.value === advThinkingVal)
+              ? [
+                  ...advAllowedThinking,
+                  {
+                    value: advThinkingVal,
+                    zh: `${thinkingLabel(advThinkingVal, true)}（当前模型可能不支持）`,
+                    en: `${thinkingLabel(advThinkingVal, false)} (unsupported?)`,
+                  },
+                ]
+              : advAllowedThinking;
 
           return (
             <div
@@ -784,7 +1398,7 @@ export function AgentModelsSection({
                     {isZh ? role.descZh : role.descEn}
                   </p>
                 </div>
-                {(curProvider || curModelId || curThinking || curCot) && (
+                {(curProvider || curModelId || curThinking || curCot || curAdvisor) && (
                   <button
                     type="button"
                     onClick={() => clearRole(role.id)}
@@ -921,6 +1535,314 @@ export function AgentModelsSection({
                   </span>
                 ) : null}
               </div>
+
+              {supportsAdvisor && (
+                <div className="mt-2.5 border-t border-line/70 pt-2">
+                  <button
+                    type="button"
+                    data-advisor-drawer-toggle={role.id}
+                    aria-expanded={advisorOpen}
+                    onClick={() => toggleAdvisorDrawer(role.id)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl px-2 py-1 text-left transition hover:bg-raised/60"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Compass
+                        size={13}
+                        className={cn(
+                          "shrink-0",
+                          advisorSummary.active ? "text-indigo-500 dark:text-indigo-300" : "text-fg-faint",
+                        )}
+                      />
+                      <span className="text-[11.5px] font-medium text-fg-secondary">
+                        {isZh ? "顾问模式 (Advisor)" : "Advisor Mode"}
+                      </span>
+                      <span
+                        className={cn(
+                          "max-w-[340px] truncate rounded-md border px-1.5 py-px font-mono text-[10px]",
+                          advisorSummary.active
+                            ? "border-indigo-500/35 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300"
+                            : "border-line-strong/60 bg-panel/60 text-fg-faint",
+                        )}
+                      >
+                        {advisorSummary.label}
+                      </span>
+                    </div>
+                    <ChevronDown
+                      size={13}
+                      className={cn(
+                        "shrink-0 text-fg-faint transition-transform duration-150",
+                        advisorOpen && "rotate-180 text-accent",
+                      )}
+                    />
+                  </button>
+
+                  {advisorOpen && (
+                    <div
+                      data-advisor-drawer={role.id}
+                      className="mt-2 space-y-2.5 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.04] p-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            role="switch"
+                            data-role-advisor-switch={role.id}
+                            aria-checked={advisorDraft.enabled}
+                            aria-label={
+                              isZh ? `${role.zh} 启用顾问模式` : `${role.en} enable advisor`
+                            }
+                            onClick={() =>
+                              updateRoleAdvisor(role.id, {
+                                enabled: !advisorDraft.enabled,
+                                mode:
+                                  !advisorDraft.enabled && advisorDraft.mode === "off"
+                                    ? "hybrid"
+                                    : advisorDraft.mode,
+                              })
+                            }
+                            className={cn(
+                              "relative inline-flex h-4.5 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors",
+                              advisorDraft.enabled
+                                ? "border-indigo-500/60 bg-indigo-500/85"
+                                : "border-line-strong bg-raised",
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "pointer-events-none inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform",
+                                advisorDraft.enabled ? "translate-x-[15px]" : "translate-x-[2px]",
+                              )}
+                            />
+                          </button>
+                          <span className="text-[11.5px] font-medium text-fg">
+                            {isZh ? "为此角色启用只读顾问" : "Enable read-only Advisor for this role"}
+                          </span>
+                        </div>
+                        {curAdvisor && (
+                          <button
+                            type="button"
+                            onClick={() => clearRoleAdvisor(role.id)}
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-subtle transition hover:bg-raised hover:text-fg"
+                          >
+                            <RotateCcw size={10} />
+                            {isZh ? "清除顾问" : "Clear Advisor"}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                        <div className="sm:col-span-6">
+                          <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                            {isZh ? "顾问模型（旗舰强推理 / 视觉）" : "Advisor Model (Flagship / Vision)"}
+                          </div>
+                          <ModelPicker
+                            models={pickerModels}
+                            current={currentAdvisorModel}
+                            thinkingLevels={[]}
+                            placement="auto"
+                            fullWidth
+                            emptyLabel={
+                              isZh ? "— 选择独立顾问模型（无静默回退）—" : "— Select Advisor Model —"
+                            }
+                            clearLabel={isZh ? "清空顾问模型" : "Clear advisor model"}
+                            emptyMessage={
+                              isZh
+                                ? "模型列表为空，请点右上角刷新"
+                                : "No models yet — click Refresh above"
+                            }
+                            onClear={() =>
+                              updateRoleAdvisor(role.id, {
+                                provider: "",
+                                modelId: "",
+                                enabled: false,
+                              })
+                            }
+                            onPick={(m) => {
+                              const nextLevels = m.thinkingLevels;
+                              const keepThinking =
+                                !advThinkingVal ||
+                                !Array.isArray(nextLevels) ||
+                                nextLevels.length === 0 ||
+                                nextLevels.includes(advThinkingVal);
+                              updateRoleAdvisor(role.id, {
+                                provider: m.provider ?? "",
+                                modelId: m.id,
+                                enabled: curAdvisor ? advisorDraft.enabled : true,
+                                mode: advisorDraft.mode === "off" ? "hybrid" : advisorDraft.mode,
+                                ...(keepThinking ? {} : { thinkingLevel: undefined }),
+                              });
+                            }}
+                          />
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                            {isZh ? "顾问思考等级" : "Advisor Thinking"}
+                          </div>
+                          <SelectDropdown
+                            value={advThinkingVal}
+                            onChange={(v) =>
+                              updateRoleAdvisor(role.id, { thinkingLevel: v || undefined })
+                            }
+                            options={advEffectiveThinkingOptions.map((opt) => ({
+                              value: opt.value,
+                              label: isZh ? opt.zh : opt.en,
+                            }))}
+                            ariaLabel={
+                              isZh ? `${role.zh} 顾问思考等级` : `${role.en} advisor thinking level`
+                            }
+                            buttonClassName="text-[12px]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                            {isZh ? "顾问介入模式" : "Advisor Mode"}
+                          </div>
+                          <SelectDropdown
+                            value={advisorDraft.mode}
+                            onChange={(v) =>
+                              updateRoleAdvisor(role.id, { mode: v as AdvisorMode })
+                            }
+                            options={buildAdvisorModeOptions(isZh)}
+                            ariaLabel={
+                              isZh ? `${role.zh} 顾问介入模式` : `${role.en} advisor mode`
+                            }
+                            buttonClassName="text-[12px]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                        <div className="sm:col-span-4">
+                          <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                            {isZh ? "巡检调度方式" : "Review Schedule"}
+                          </div>
+                          <SelectDropdown
+                            value={advisorDraft.reviewSchedule}
+                            disabled={advisorDraft.mode === "tool" || advisorDraft.mode === "off"}
+                            onChange={(v) =>
+                              updateRoleAdvisor(role.id, {
+                                reviewSchedule: v as AdvisorReviewSchedule,
+                              })
+                            }
+                            options={buildAdvisorScheduleOptions(isZh)}
+                            ariaLabel={
+                              isZh ? `${role.zh} 顾问巡检调度` : `${role.en} advisor review schedule`
+                            }
+                            buttonClassName="text-[12px]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-4">
+                          {advisorDraft.reviewSchedule === "steps" ? (
+                            <>
+                              <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                                {isZh ? "巡检步数间隔 (1–200)" : "Review Every N Steps (1–200)"}
+                              </div>
+                              <input
+                                type="number"
+                                min={1}
+                                max={200}
+                                step={1}
+                                data-advisor-steps-input={role.id}
+                                aria-label={
+                                  isZh ? `${role.zh} 巡检步数间隔` : `${role.en} review every steps`
+                                }
+                                disabled={
+                                  advisorDraft.mode === "tool" || advisorDraft.mode === "off"
+                                }
+                                value={advisorDraft.reviewEverySteps}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  if (Number.isFinite(raw)) {
+                                    updateRoleAdvisor(role.id, {
+                                      reviewEverySteps: Math.min(200, Math.max(1, Math.round(raw))),
+                                    });
+                                  }
+                                }}
+                                className="w-full rounded-xl border border-line-strong/80 bg-panel px-3 py-1.5 font-mono text-[12px] text-fg focus:border-accent/60 focus:outline-none disabled:opacity-50"
+                              />
+                            </>
+                          ) : (
+                            <>
+                              <div className="mb-1 text-[10.5px] font-medium text-fg-faint">
+                                {isZh ? "定时巡检间隔（秒）" : "Review Interval (seconds)"}
+                              </div>
+                              <input
+                                type="number"
+                                min={10}
+                                max={3600}
+                                step={10}
+                                data-advisor-interval-input={role.id}
+                                aria-label={
+                                  isZh ? `${role.zh} 定时巡检间隔` : `${role.en} review interval`
+                                }
+                                disabled={
+                                  advisorDraft.mode === "tool" || advisorDraft.mode === "off"
+                                }
+                                value={Math.round(advisorDraft.reviewIntervalMs / 1000)}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  if (Number.isFinite(raw) && raw >= 1) {
+                                    updateRoleAdvisor(role.id, {
+                                      reviewIntervalMs: Math.min(
+                                        3_600_000,
+                                        Math.max(10_000, Math.round(raw) * 1000),
+                                      ),
+                                    });
+                                  }
+                                }}
+                                className="w-full rounded-xl border border-line-strong/80 bg-panel px-3 py-1.5 font-mono text-[12px] text-fg focus:border-accent/60 focus:outline-none disabled:opacity-50"
+                              />
+                            </>
+                          )}
+                        </div>
+
+                        <div className="flex items-end sm:col-span-4">
+                          <div className="flex w-full items-center justify-between gap-2 rounded-xl border border-line-strong/70 bg-panel/70 px-2.5 py-1.5">
+                            <span className="text-[11px] text-fg-secondary">
+                              {isZh ? "策略停滞自动巡检" : "Stall Auto-Trigger"}
+                            </span>
+                            <button
+                              type="button"
+                              role="switch"
+                              data-advisor-stall-switch={role.id}
+                              aria-checked={advisorDraft.stallTriggerEnabled}
+                              aria-label={
+                                isZh ? `${role.zh} 策略停滞自动巡检` : `${role.en} stall auto-trigger`
+                              }
+                              disabled={
+                                advisorDraft.mode === "tool" || advisorDraft.mode === "off"
+                              }
+                              onClick={() =>
+                                updateRoleAdvisor(role.id, {
+                                  stallTriggerEnabled: !advisorDraft.stallTriggerEnabled,
+                                })
+                              }
+                              className={cn(
+                                "relative inline-flex h-4.5 w-8 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50",
+                                advisorDraft.stallTriggerEnabled
+                                  ? "border-indigo-500/60 bg-indigo-500/85"
+                                  : "border-line-strong bg-raised",
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  "pointer-events-none inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform",
+                                  advisorDraft.stallTriggerEnabled
+                                    ? "translate-x-[15px]"
+                                    : "translate-x-[2px]",
+                                )}
+                              />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}

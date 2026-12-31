@@ -4,20 +4,42 @@ import { eq } from "drizzle-orm";
 import { sessions as sessionsTable, settings as settingsTable } from "@/lib/db/schema";
 import type { getDb } from "@/lib/db";
 import {
+  ADVISOR_CAPABLE_ROLES,
+  DEFAULT_AGENT_HARNESS_CONFIG,
   DEFAULT_COT_INJECTION_BY_ROLE,
+  DEFAULT_EARLY_COMPACT_ROLES,
+  DEFAULT_ROLE_ADVISOR_CONFIG,
+  type AdvisorMode,
+  type AdvisorReviewSchedule,
+  type AgentAdvisorConfigFile,
   type AgentCotConfigFile,
+  type AgentHarnessConfig,
+  type AgentHarnessConfigFile,
   type AgentRole,
   type CotInjectionMode,
   type CotPrefillCacheFile,
   type CotPrefillProbeEntry,
+  type RoleAdvisorConfig,
+  type RoleAdvisorPref,
 } from "./types";
 
 export {
+  ADVISOR_CAPABLE_ROLES,
+  DEFAULT_AGENT_HARNESS_CONFIG,
   DEFAULT_COT_INJECTION_BY_ROLE,
+  DEFAULT_EARLY_COMPACT_ROLES,
+  DEFAULT_ROLE_ADVISOR_CONFIG,
+  type AdvisorMode,
+  type AdvisorReviewSchedule,
+  type AgentAdvisorConfigFile,
   type AgentCotConfigFile,
+  type AgentHarnessConfig,
+  type AgentHarnessConfigFile,
   type CotInjectionMode,
   type CotPrefillCacheFile,
   type CotPrefillProbeEntry,
+  type RoleAdvisorConfig,
+  type RoleAdvisorPref,
 };
 
 type PinionDb = Awaited<ReturnType<typeof getDb>>;
@@ -25,9 +47,13 @@ type PinionDb = Awaited<ReturnType<typeof getDb>>;
 export const AGENT_ROLE_MODELS_KEY = "agent_role_models";
 export const AGENT_ROLE_MODEL_PRESETS_KEY = "agent_role_model_presets";
 export const AGENT_COT_CIRCUIT_BREAKER_KEY = "agent_cot_circuit_breaker";
+export const AGENT_ADVISOR_GLOBAL_ENABLED_KEY = "agent_advisor_global_enabled";
+export const AGENT_HARNESS_CONFIG_KEY = "agent_harness_config";
 
 export const AGENT_COT_CONFIG_FILENAME = "agent-cot-config.json";
 export const COT_PREFILL_CACHE_FILENAME = "cot-prefill-cache.json";
+export const AGENT_ADVISOR_CONFIG_FILENAME = "agent-advisor-config.json";
+export const AGENT_HARNESS_CONFIG_FILENAME = "agent-harness-config.json";
 
 export const VALID_COT_INJECTION_MODES = new Set<CotInjectionMode>([
   "off",
@@ -35,6 +61,25 @@ export const VALID_COT_INJECTION_MODES = new Set<CotInjectionMode>([
   "always",
   "prefill",
 ]);
+
+export const VALID_ADVISOR_MODES = new Set<AdvisorMode>([
+  "off",
+  "tool",
+  "proactive",
+  "hybrid",
+]);
+
+export const VALID_ADVISOR_SCHEDULES = new Set<AdvisorReviewSchedule>([
+  "steps",
+  "time",
+]);
+
+const ADVISOR_MIN_STEPS = 1;
+const ADVISOR_MAX_STEPS = 200;
+const ADVISOR_MIN_DURATION_MS = 1_000;
+const ADVISOR_MAX_DURATION_MS = 86_400_000;
+const HARNESS_MIN_COMPACT_RATIO = 0.35;
+const HARNESS_MAX_COMPACT_RATIO = 0.90;
 
 const DEFAULT_CIRCUIT_BREAKER_MAX_TOKENS = 32768;
 const DEFAULT_STALL_TIMEOUT_MS = 90000;
@@ -87,9 +132,145 @@ export interface RoleModelPref {
   modelId: string;
   thinkingLevel?: string;
   cotInjection?: CotInjectionMode;
+  advisor?: RoleAdvisorPref;
 }
 
 export type AgentRoleModelsMap = Partial<Record<AgentRole, RoleModelPref>>;
+
+const ALL_AGENT_ROLE_SET = new Set<string>(ALL_AGENT_ROLES);
+
+function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(raw)));
+}
+
+export function sanitizeRoleAdvisorPref(raw: unknown): RoleAdvisorPref | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const e = raw as Record<string, unknown>;
+  const enabled = Boolean(e.enabled);
+  const provider = typeof e.provider === "string" ? e.provider.trim() : "";
+  const modelId = typeof e.modelId === "string" ? e.modelId.trim() : "";
+  const thinkingLevel =
+    typeof e.thinkingLevel === "string" && VALID_THINKING_LEVELS.has(e.thinkingLevel.trim())
+      ? e.thinkingLevel.trim()
+      : undefined;
+  const rawMode = typeof e.mode === "string" ? e.mode.trim() : "";
+  const mode: AdvisorMode = VALID_ADVISOR_MODES.has(rawMode as AdvisorMode)
+    ? (rawMode as AdvisorMode)
+    : DEFAULT_ROLE_ADVISOR_CONFIG.mode;
+  const rawSchedule = typeof e.reviewSchedule === "string" ? e.reviewSchedule.trim() : "";
+  const reviewSchedule: AdvisorReviewSchedule = VALID_ADVISOR_SCHEDULES.has(
+    rawSchedule as AdvisorReviewSchedule,
+  )
+    ? (rawSchedule as AdvisorReviewSchedule)
+    : DEFAULT_ROLE_ADVISOR_CONFIG.reviewSchedule;
+  const reviewEverySteps = clampInt(
+    e.reviewEverySteps,
+    ADVISOR_MIN_STEPS,
+    ADVISOR_MAX_STEPS,
+    DEFAULT_ROLE_ADVISOR_CONFIG.reviewEverySteps,
+  );
+  const reviewIntervalMs = clampInt(
+    e.reviewIntervalMs,
+    ADVISOR_MIN_DURATION_MS,
+    ADVISOR_MAX_DURATION_MS,
+    DEFAULT_ROLE_ADVISOR_CONFIG.reviewIntervalMs,
+  );
+  const stallTriggerEnabled =
+    typeof e.stallTriggerEnabled === "boolean"
+      ? e.stallTriggerEnabled
+      : DEFAULT_ROLE_ADVISOR_CONFIG.stallTriggerEnabled;
+  const timeoutMs = clampInt(
+    e.timeoutMs,
+    ADVISOR_MIN_DURATION_MS,
+    ADVISOR_MAX_DURATION_MS,
+    DEFAULT_ROLE_ADVISOR_CONFIG.timeoutMs,
+  );
+
+  const hasNonDefaultConfig =
+    enabled ||
+    Boolean(provider) ||
+    Boolean(modelId) ||
+    Boolean(thinkingLevel) ||
+    mode !== DEFAULT_ROLE_ADVISOR_CONFIG.mode ||
+    reviewSchedule !== DEFAULT_ROLE_ADVISOR_CONFIG.reviewSchedule ||
+    reviewEverySteps !== DEFAULT_ROLE_ADVISOR_CONFIG.reviewEverySteps ||
+    reviewIntervalMs !== DEFAULT_ROLE_ADVISOR_CONFIG.reviewIntervalMs ||
+    stallTriggerEnabled !== DEFAULT_ROLE_ADVISOR_CONFIG.stallTriggerEnabled ||
+    timeoutMs !== DEFAULT_ROLE_ADVISOR_CONFIG.timeoutMs;
+
+  if (!hasNonDefaultConfig) return undefined;
+
+  return {
+    enabled,
+    provider,
+    modelId,
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    mode,
+    reviewSchedule,
+    reviewEverySteps,
+    reviewIntervalMs,
+    stallTriggerEnabled,
+    timeoutMs,
+  };
+}
+
+export function sanitizeAgentHarnessConfig(raw: unknown): AgentHarnessConfig {
+  const defaults: AgentHarnessConfig = {
+    windowFreezeEnabled: DEFAULT_AGENT_HARNESS_CONFIG.windowFreezeEnabled,
+    earlyCompactEnabled: DEFAULT_AGENT_HARNESS_CONFIG.earlyCompactEnabled,
+    earlyCompactRatio: DEFAULT_AGENT_HARNESS_CONFIG.earlyCompactRatio,
+    earlyCompactRoles: [...DEFAULT_EARLY_COMPACT_ROLES],
+    constraintLedgerEnabled: DEFAULT_AGENT_HARNESS_CONFIG.constraintLedgerEnabled,
+    prefixTelemetryEnabled: DEFAULT_AGENT_HARNESS_CONFIG.prefixTelemetryEnabled,
+  };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaults;
+  const e = raw as Record<string, unknown>;
+
+  let earlyCompactRatio = defaults.earlyCompactRatio;
+  if (typeof e.earlyCompactRatio === "number" && Number.isFinite(e.earlyCompactRatio)) {
+    const clamped = Math.min(
+      HARNESS_MAX_COMPACT_RATIO,
+      Math.max(HARNESS_MIN_COMPACT_RATIO, e.earlyCompactRatio),
+    );
+    earlyCompactRatio = Math.round(clamped * 100) / 100;
+  }
+
+  let earlyCompactRoles = defaults.earlyCompactRoles;
+  if (Array.isArray(e.earlyCompactRoles)) {
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const item of e.earlyCompactRoles) {
+      if (typeof item !== "string") continue;
+      const norm = item.trim().toLowerCase();
+      if (!norm || !ALL_AGENT_ROLE_SET.has(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+      cleaned.push(norm);
+    }
+    earlyCompactRoles = cleaned;
+  }
+
+  return {
+    windowFreezeEnabled:
+      typeof e.windowFreezeEnabled === "boolean"
+        ? e.windowFreezeEnabled
+        : defaults.windowFreezeEnabled,
+    earlyCompactEnabled:
+      typeof e.earlyCompactEnabled === "boolean"
+        ? e.earlyCompactEnabled
+        : defaults.earlyCompactEnabled,
+    earlyCompactRatio,
+    earlyCompactRoles,
+    constraintLedgerEnabled:
+      typeof e.constraintLedgerEnabled === "boolean"
+        ? e.constraintLedgerEnabled
+        : defaults.constraintLedgerEnabled,
+    prefixTelemetryEnabled:
+      typeof e.prefixTelemetryEnabled === "boolean"
+        ? e.prefixTelemetryEnabled
+        : defaults.prefixTelemetryEnabled,
+  };
+}
 
 export function sanitizeRoleModelsMap(raw: unknown): AgentRoleModelsMap {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -110,12 +291,14 @@ export function sanitizeRoleModelsMap(raw: unknown): AgentRoleModelsMap {
     const cotInjection = VALID_COT_INJECTION_MODES.has(rawCot as CotInjectionMode)
       ? (rawCot as CotInjectionMode)
       : undefined;
-    if (!modelId && !provider && !thinking && !cotInjection) continue;
+    const advisor = sanitizeRoleAdvisorPref(e.advisor);
+    if (!modelId && !provider && !thinking && !cotInjection && !advisor) continue;
     out[role] = {
       provider,
       modelId,
       ...(thinking ? { thinkingLevel: thinking } : {}),
       ...(cotInjection ? { cotInjection } : {}),
+      ...(advisor ? { advisor } : {}),
     };
   }
   return out;
@@ -176,6 +359,63 @@ export function writeCotCircuitBreakerEnabled(db: PinionDb, enabled: boolean): b
     .onConflictDoUpdate({ target: settingsTable.key, set: { value } })
     .run();
   return normalized;
+}
+
+export function readAdvisorGlobalEnabled(db: PinionDb): boolean {
+  const row = db
+    .select()
+    .from(settingsTable)
+    .where(eq(settingsTable.key, AGENT_ADVISOR_GLOBAL_ENABLED_KEY))
+    .get();
+  if (!row?.value) return false;
+  const trimmed = row.value.trim().toLowerCase();
+  if (trimmed === "true" || trimmed === "1") return true;
+  if (trimmed === "false" || trimmed === "0") return false;
+  try {
+    const parsed = JSON.parse(row.value) as unknown;
+    if (typeof parsed === "boolean") return parsed;
+    if (parsed && typeof parsed === "object" && "enabled" in parsed) {
+      const enabled = (parsed as { enabled?: unknown }).enabled;
+      if (typeof enabled === "boolean") return enabled;
+    }
+  } catch {
+    // Fallback to safe default (off)
+  }
+  return false;
+}
+
+export function writeAdvisorGlobalEnabled(db: PinionDb, enabled: boolean): boolean {
+  const normalized = Boolean(enabled);
+  const value = JSON.stringify(normalized);
+  db.insert(settingsTable)
+    .values({ key: AGENT_ADVISOR_GLOBAL_ENABLED_KEY, value })
+    .onConflictDoUpdate({ target: settingsTable.key, set: { value } })
+    .run();
+  return normalized;
+}
+
+export function readAgentHarnessConfig(db: PinionDb): AgentHarnessConfig {
+  const row = db
+    .select()
+    .from(settingsTable)
+    .where(eq(settingsTable.key, AGENT_HARNESS_CONFIG_KEY))
+    .get();
+  if (!row?.value) return sanitizeAgentHarnessConfig(null);
+  try {
+    return sanitizeAgentHarnessConfig(JSON.parse(row.value));
+  } catch {
+    return sanitizeAgentHarnessConfig(null);
+  }
+}
+
+export function writeAgentHarnessConfig(db: PinionDb, raw: unknown): AgentHarnessConfig {
+  const cleaned = sanitizeAgentHarnessConfig(raw);
+  const value = JSON.stringify(cleaned);
+  db.insert(settingsTable)
+    .values({ key: AGENT_HARNESS_CONFIG_KEY, value })
+    .onConflictDoUpdate({ target: settingsTable.key, set: { value } })
+    .run();
+  return cleaned;
 }
 
 function writeJsonAtomic(targetPath: string, payload: unknown): void {
@@ -249,6 +489,49 @@ export function syncAgentCotConfigFile(db: PinionDb, piHomeDir: string): AgentCo
     stallTimeoutMs: thresholds.stallTimeoutMs,
     hardTimeoutMs: thresholds.hardTimeoutMs,
     roles,
+    updatedAt: Date.now(),
+  };
+
+  writeJsonAtomic(targetPath, config);
+  return config;
+}
+
+export function syncAgentAdvisorConfigFile(db: PinionDb, piHomeDir: string): AgentAdvisorConfigFile {
+  const roleModels = readAgentRoleModels(db);
+  const globalEnabled = readAdvisorGlobalEnabled(db);
+  const targetPath = path.join(/*turbopackIgnore: true*/ piHomeDir, AGENT_ADVISOR_CONFIG_FILENAME);
+
+  const roles: Partial<Record<string, RoleAdvisorConfig>> = {};
+  for (const role of ALL_AGENT_ROLES) {
+    const advisor = roleModels[role]?.advisor;
+    if (advisor) {
+      roles[role] = { ...advisor };
+    }
+  }
+
+  const config: AgentAdvisorConfigFile = {
+    version: 1,
+    globalEnabled,
+    roles,
+    updatedAt: Date.now(),
+  };
+
+  writeJsonAtomic(targetPath, config);
+  return config;
+}
+
+export function syncAgentHarnessConfigFile(db: PinionDb, piHomeDir: string): AgentHarnessConfigFile {
+  const harness = readAgentHarnessConfig(db);
+  const targetPath = path.join(/*turbopackIgnore: true*/ piHomeDir, AGENT_HARNESS_CONFIG_FILENAME);
+
+  const config: AgentHarnessConfigFile = {
+    version: 1,
+    windowFreezeEnabled: harness.windowFreezeEnabled,
+    earlyCompactEnabled: harness.earlyCompactEnabled,
+    earlyCompactRatio: harness.earlyCompactRatio,
+    earlyCompactRoles: [...harness.earlyCompactRoles],
+    constraintLedgerEnabled: harness.constraintLedgerEnabled,
+    prefixTelemetryEnabled: harness.prefixTelemetryEnabled,
     updatedAt: Date.now(),
   };
 

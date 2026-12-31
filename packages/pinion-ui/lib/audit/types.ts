@@ -72,6 +72,12 @@ export interface AuditSessionRecord {
   errorTurns: number;
   circuitBreakerCount: number;
   compactionCount: number;
+  advisorReviews?: number;
+  advisorAdviceCount?: number;
+  advisorInputTokens?: number;
+  advisorCacheReadTokens?: number;
+  advisorOutputTokens?: number;
+  advisorTotalTokens?: number;
   durationMs: number;
   durationTurns: number;
   freshInputTokens: number;
@@ -138,6 +144,11 @@ export interface AuditSummaryMetrics {
   turnSuccessRate: number | null;
   circuitBreakerCount: number;
   compactionCount: number;
+  advisorReviews?: number;
+  advisorInputTokens?: number;
+  advisorCacheReadTokens?: number;
+  advisorOutputTokens?: number;
+  advisorTotalTokens?: number;
   totalDurationMs: number;
   avgTurnMs: number | null;
   freshInputTokens: number;
@@ -450,6 +461,11 @@ export function aggregateAuditSessions(
   let errorTurns = 0;
   let circuitBreakerCount = 0;
   let compactionCount = 0;
+  let advisorReviews = 0;
+  let advisorInputTokens = 0;
+  let advisorCacheReadTokens = 0;
+  let advisorOutputTokens = 0;
+  let advisorTotalTokens = 0;
   let totalDurationMs = 0;
   let durationTurns = 0;
   let freshInputTokens = 0;
@@ -504,6 +520,11 @@ export function aggregateAuditSessions(
     errorTurns += r.errorTurns;
     circuitBreakerCount += r.circuitBreakerCount;
     compactionCount += r.compactionCount;
+    advisorReviews += r.advisorReviews ?? 0;
+    advisorInputTokens += r.advisorInputTokens ?? 0;
+    advisorCacheReadTokens += r.advisorCacheReadTokens ?? 0;
+    advisorOutputTokens += r.advisorOutputTokens ?? 0;
+    advisorTotalTokens += r.advisorTotalTokens ?? 0;
     totalDurationMs += r.durationMs;
     durationTurns += r.durationTurns;
     freshInputTokens += r.freshInputTokens;
@@ -684,6 +705,11 @@ export function aggregateAuditSessions(
     turnSuccessRate: computeRate(healthyTurns, assistantTurns),
     circuitBreakerCount,
     compactionCount,
+    advisorReviews,
+    advisorInputTokens,
+    advisorCacheReadTokens,
+    advisorOutputTokens,
+    advisorTotalTokens,
     totalDurationMs,
     avgTurnMs: durationTurns > 0 ? Math.round(totalDurationMs / durationTurns) : null,
     freshInputTokens,

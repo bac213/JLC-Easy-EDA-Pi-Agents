@@ -156,6 +156,7 @@ export function renderAuditReportHtml(input: AuditHtmlReportInput): string {
   .ev.is-err { border-color: rgba(248,81,73,.48); background: rgba(248,81,73,.05); }
   .ev.is-mut { border-left: 3px solid var(--accent); }
   .ev.is-breaker { border-color: rgba(210,153,34,.55); background: rgba(210,153,34,.06); }
+  .ev.is-advisor { border-color: rgba(163,113,247,.52); background: rgba(163,113,247,.06); }
   .ev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .ev-ts { color: var(--fg-faint); font-size: 11px; font-family: var(--mono); }
   .ev-title { font-weight: 600; color: var(--fg); }
@@ -267,6 +268,7 @@ export function renderAuditReportHtml(input: AuditHtmlReportInput): string {
     { label: "Token 总消耗", val: fmtTok(S.totalTokens), sub: "缓存命中 " + fmtPct(S.cacheHitRate) + " · 输出 " + fmtTok(S.outputTokens) },
     { label: "API 等效费用", val: fmtUsd(S.costTotal), sub: "可重放步骤 " + (M.replay_steps_count || 0) + " 步" },
     { label: "异常与 32k 熔断", val: (S.circuitBreakerCount || 0) + " 熔断", sub: "报错轮 " + (S.errorTurns || 0) + " · 中断轮 " + (S.abortedTurns || 0) },
+    { label: "顾问巡检 (Advisor)", val: (S.advisor_reviews || 0) + " 次", sub: "Token " + fmtTok(S.advisorTotalTokens) + " · 缓存 " + fmtTok(S.advisorCacheReadTokens) + " · 输出 " + fmtTok(S.advisorOutputTokens) },
     { label: "归档文件指纹", val: (M.files ? M.files.length : 0) + " 项", sub: "SHA256SUMS.txt 可校验" },
   ];
   document.getElementById("kpis").innerHTML = kpiList.map(function (k) {
@@ -332,17 +334,25 @@ export function renderAuditReportHtml(input: AuditHtmlReportInput): string {
     const listHtml = filtered.length === 0
       ? '<div class="empty">没有匹配的时间线事件</div>'
       : filtered.slice(0, 800).map(function (e) {
-          const cls = "ev" + (e.isError ? " is-err" : "") + (e.mutating ? " is-mut" : "") + (e.kind === "cot_circuit_breaker" ? " is-breaker" : "");
+          const cls = "ev" + (e.isError ? " is-err" : "") + (e.mutating ? " is-mut" : "") + (e.kind === "cot_circuit_breaker" ? " is-breaker" : "") + (e.kind === "advisor_review" ? " is-advisor" : "");
           const title = e.kind === "daemon_op"
             ? (e.method || "POST") + " " + (e.endpoint || "")
-            : e.toolName
-              ? e.toolName
-              : e.kind;
+            : e.kind === "advisor_review"
+              ? (e.advisorModel || "advisor_review")
+              : e.toolName
+                ? e.toolName
+                : e.kind;
+          const advisorBadges = e.kind === "advisor_review"
+            ? (e.advisorOutcome ? '<span class="badge ' + (e.advisorOutcome === "no_concerns" ? "ok" : e.isError ? "err" : "info") + '">' + esc(e.advisorOutcome) + '</span>' : '') +
+              (e.advisorTrigger ? '<span class="badge">' + esc(e.advisorTrigger) + '</span>' : '') +
+              (e.advisorTokens && e.advisorTokens.total > 0 ? '<span class="ev-ts">tok ' + fmtTok(e.advisorTokens.total) + ' (cache ' + fmtTok(e.advisorTokens.cacheRead) + ')</span>' : '')
+            : '';
           return '<div class="' + cls + '">' +
             '<div class="ev-head">' +
               '<span class="ev-ts">' + esc(e.ts) + '</span>' +
               '<span class="badge accent">' + esc(e.role || "unknown") + '</span>' +
               '<span class="badge">' + esc(e.kind) + '</span>' +
+              advisorBadges +
               (e.mutating ? '<span class="badge warn">写操作</span>' : '') +
               (e.isError ? '<span class="badge err">失败</span>' : '') +
               '<span class="ev-title mono">' + esc(title) + '</span>' +

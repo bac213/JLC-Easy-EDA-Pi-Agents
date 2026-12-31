@@ -124,6 +124,7 @@ interface ManagedEntry {
 
 export interface SessionIdentityScope {
   moduleId?: string | null;
+  reworkRefs?: string[] | null;
   dispatchEpoch?: number | null;
   targetPageUuid?: string | null;
   taskId?: string | null;
@@ -338,6 +339,9 @@ export function setSessionIdentityScope(webId: string, scope: SessionIdentitySco
   const id = webId.trim();
   if (!id) return;
   const moduleId = scope.moduleId?.trim() || null;
+  const reworkRefs = Array.isArray(scope.reworkRefs)
+    ? scope.reworkRefs.map((s) => String(s ?? "").trim()).filter(Boolean)
+    : [];
   const dispatchEpoch =
     typeof scope.dispatchEpoch === "number" &&
     Number.isFinite(scope.dispatchEpoch) &&
@@ -346,12 +350,13 @@ export function setSessionIdentityScope(webId: string, scope: SessionIdentitySco
       : null;
   const targetPageUuid = scope.targetPageUuid?.trim() || null;
   const taskId = scope.taskId?.trim() || null;
-  if (!moduleId && dispatchEpoch == null && !targetPageUuid && !taskId) {
+  if (!moduleId && reworkRefs.length === 0 && dispatchEpoch == null && !targetPageUuid && !taskId) {
     sessionScopeMap().delete(id);
     return;
   }
   sessionScopeMap().set(id, {
     moduleId,
+    ...(reworkRefs.length > 0 ? { reworkRefs } : {}),
     dispatchEpoch,
     ...(targetPageUuid ? { targetPageUuid } : {}),
     ...(taskId ? { taskId } : {}),
@@ -614,6 +619,8 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
   const normalizedRole = normalizeAgentRole(row.agentRole);
   const scope = getSessionIdentityScope(webId);
   const moduleId = scope?.moduleId?.trim() || undefined;
+  const reworkRefs =
+    Array.isArray(scope?.reworkRefs) && scope.reworkRefs.length > 0 ? scope.reworkRefs : undefined;
   const dispatchEpoch =
     typeof scope?.dispatchEpoch === "number" &&
     Number.isFinite(scope.dispatchEpoch) &&
@@ -628,6 +635,7 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
         cwd: row.cwd,
         targetPage: row.targetPage ?? undefined,
         moduleId,
+        reworkRefs,
         dispatchEpoch,
       })
     : { ok: false };
@@ -635,6 +643,7 @@ async function ensureClientInner(webId: string): Promise<PiRpcClient> {
   const roleConfig = buildRoleSpawnConfig(row.agentRole, row.cwd, webId, row.targetPage, {
     identityToken: identityReg.ok ? identityReg.identityToken : null,
     moduleId: moduleId ?? null,
+    reworkRefs: reworkRefs ?? null,
     dispatchEpoch: dispatchEpoch ?? null,
     targetPageUuid: scope?.targetPageUuid ?? null,
     taskId: scope?.taskId ?? null,

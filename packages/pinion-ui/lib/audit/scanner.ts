@@ -210,7 +210,32 @@ export function parseSessionJsonlText(
   let errorTurns = 0;
   let circuitBreakerCount = 0;
   let compactionCount = 0;
+  let advisorReviews = 0;
+  let advisorAdviceCount = 0;
+  let advisorInputTokens = 0;
+  let advisorCacheReadTokens = 0;
+  let advisorOutputTokens = 0;
+  let advisorTotalTokens = 0;
   let durationMs = 0;
+
+  const recordAdvisorReview = (details: unknown) => {
+    advisorReviews += 1;
+    if (!details || typeof details !== "object" || Array.isArray(details)) return;
+    const d = details as Record<string, unknown>;
+    const outcome = typeof d.outcome === "string" ? d.outcome.trim() : "";
+    if (outcome === "advice" || outcome === "truncated") {
+      advisorAdviceCount += 1;
+    }
+    const inTok = Math.max(0, toFiniteNumber(d.inputTokens));
+    const cacheTok = Math.max(0, toFiniteNumber(d.cacheReadTokens));
+    const outTok = Math.max(0, toFiniteNumber(d.outputTokens));
+    // `details.inputTokens` from advisor/engine.ts is total input (already including cacheReadTokens).
+    const totalInput = Math.max(inTok, cacheTok);
+    advisorInputTokens += totalInput;
+    advisorCacheReadTokens += cacheTok;
+    advisorOutputTokens += outTok;
+    advisorTotalTokens += totalInput + outTok;
+  };
   let durationTurns = 0;
 
   let freshInputTokens = 0;
@@ -278,6 +303,8 @@ export function parseSessionJsonlText(
     if (entryType === "custom" || entryType === "custom_message") {
       if (obj.customType === "eda.cot.circuit_breaker") {
         circuitBreakerCount += 1;
+      } else if (obj.customType === "eda.advisor.review") {
+        recordAdvisorReview(obj.details);
       }
       continue;
     }
@@ -298,6 +325,8 @@ export function parseSessionJsonlText(
     if (role === "custom") {
       if (msg.customType === "eda.cot.circuit_breaker") {
         circuitBreakerCount += 1;
+      } else if (msg.customType === "eda.advisor.review") {
+        recordAdvisorReview(msg.details);
       }
       continue;
     }
@@ -462,6 +491,12 @@ export function parseSessionJsonlText(
     errorTurns,
     circuitBreakerCount,
     compactionCount,
+    advisorReviews,
+    advisorAdviceCount,
+    advisorInputTokens,
+    advisorCacheReadTokens,
+    advisorOutputTokens,
+    advisorTotalTokens,
     durationMs,
     durationTurns,
     freshInputTokens,

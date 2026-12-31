@@ -450,6 +450,125 @@ export interface CotPrefillCacheFile {
   entries: Record<string, CotPrefillProbeEntry>;
 }
 
+// ---------------------------------------------------------------------------
+// Advisor & Harness Efficiency contracts (matched verbatim with agent-assets)
+// ---------------------------------------------------------------------------
+
+export type AdvisorMode = "off" | "tool" | "proactive" | "hybrid";
+export type AdvisorReviewSchedule = "steps" | "time";
+
+export interface RoleAdvisorConfig {
+  enabled: boolean;
+  provider: string;
+  modelId: string;
+  thinkingLevel?: string;
+  mode: AdvisorMode;
+  reviewSchedule: AdvisorReviewSchedule;
+  reviewEverySteps: number;
+  reviewIntervalMs: number;
+  stallTriggerEnabled: boolean;
+  timeoutMs: number;
+}
+
+export type RoleAdvisorPref = RoleAdvisorConfig;
+
+export interface AgentAdvisorConfigFile {
+  version: 1;
+  globalEnabled: boolean;
+  roles: Partial<Record<string, RoleAdvisorConfig>>;
+  updatedAt: number;
+}
+
+export interface AgentHarnessConfig {
+  windowFreezeEnabled: boolean;
+  earlyCompactEnabled: boolean;
+  earlyCompactRatio: number;
+  earlyCompactRoles: string[];
+  constraintLedgerEnabled: boolean;
+  prefixTelemetryEnabled: boolean;
+}
+
+export interface AgentHarnessConfigFile extends AgentHarnessConfig {
+  version: 1;
+  updatedAt: number;
+}
+
+export const DEFAULT_ROLE_ADVISOR_CONFIG: RoleAdvisorConfig = {
+  enabled: false,
+  provider: "",
+  modelId: "",
+  mode: "hybrid",
+  reviewSchedule: "steps",
+  reviewEverySteps: 10,
+  reviewIntervalMs: 240_000,
+  stallTriggerEnabled: true,
+  timeoutMs: 300_000,
+};
+
+export const DEFAULT_EARLY_COMPACT_ROLES: readonly string[] = [
+  "pcb_floorplan",
+  "script",
+  "orchestrator",
+  "pcb_layout",
+  "audit",
+];
+
+export const DEFAULT_AGENT_HARNESS_CONFIG: AgentHarnessConfig = {
+  windowFreezeEnabled: true,
+  earlyCompactEnabled: true,
+  earlyCompactRatio: 0.6,
+  earlyCompactRoles: [...DEFAULT_EARLY_COMPACT_ROLES],
+  constraintLedgerEnabled: true,
+  prefixTelemetryEnabled: true,
+};
+
+export const ADVISOR_CAPABLE_ROLES: readonly AgentRole[] = [
+  "orchestrator",
+  "selection",
+  "library",
+  "script",
+  "audit",
+  "pcb_floorplan",
+  "pcb_layout",
+  "pcb_review",
+  "pcb_silkscreen",
+];
+
+export type AdvisorReviewOutcome =
+  | "advice"
+  | "truncated"
+  | "no_concerns"
+  | "context_overflow"
+  | "provider_error"
+  | "model_unavailable"
+  | "cancelled"
+  | "steered"
+  | "timed_out"
+  | "withheld";
+
+export type AdvisorTriggerReason =
+  | "tool"
+  | "steps"
+  | "time"
+  | "compaction"
+  | "stall";
+
+export interface AdvisorReviewDetails {
+  version: 1;
+  outcome: AdvisorReviewOutcome;
+  triggerReason: AdvisorTriggerReason;
+  providerId?: string;
+  modelId?: string;
+  durationMs: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  steps?: number;
+  lagMessages?: number;
+  omittedMessages?: number;
+  summaryText?: string;
+}
+
 export const PCB_SESSION_ROLES: readonly PcbSessionRole[] = [
   "pcb_handoff",
   "pcb_floorplan",

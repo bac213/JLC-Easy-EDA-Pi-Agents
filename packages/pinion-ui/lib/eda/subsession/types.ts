@@ -203,6 +203,7 @@ export interface SubsessionRequestBody {
   identity?: PcbGateIdentityInput;
   region_box?: PcbRegionBoxLike;
   refs?: string[];
+  rework_mode?: boolean;
   role?: SubsessionDispatchRole | string;
   audit_scope?: "page" | "project";
   brief?: string;

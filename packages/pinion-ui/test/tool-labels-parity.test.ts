@@ -40,6 +40,40 @@ function parseRegisteredTools(): Map<string, RegisteredTool> {
     }
     out.set(nameMatch[1], { label });
   }
+
+  // Also scan delegated submodule registrations invoked from index.ts (e.g. advisor/register.ts)
+  const indexSrc = lines.join("\n");
+  if (indexSrc.includes("registerAdvisor(pi")) {
+    const extDir = path.dirname(EDA_TOOLS_INDEX);
+    const advisorRegPath = path.join(extDir, "advisor", "register.ts");
+    const advisorConstPath = path.join(extDir, "advisor", "constants.ts");
+    if (fs.existsSync(advisorRegPath) && fs.existsSync(advisorConstPath)) {
+      const constSrc = fs.readFileSync(advisorConstPath, "utf8");
+      const constMatch = constSrc.match(/ADVISOR_TOOL_NAME\s*=\s*["'`]([a-z0-9_]+)["'`]/);
+      const regLines = fs.readFileSync(advisorRegPath, "utf8").split(/\r?\n/);
+      if (constMatch) {
+        const advisorToolName = constMatch[1];
+        for (let i = 0; i < regLines.length; i++) {
+          if (!regLines[i].match(/^\s*name:\s*(?:ADVISOR_TOOL_NAME|["'`]eda_advisor["'`]),/)) continue;
+          const inRegisterTool = regLines
+            .slice(Math.max(0, i - 4), i)
+            .some((l) => l.includes("pi.registerTool"));
+          if (!inRegisterTool) continue;
+          let label: string | null = null;
+          for (let j = i + 1; j < Math.min(i + 8, regLines.length); j++) {
+            const m = regLines[j].match(/^\s+label:\s*(.+)$/);
+            if (!m) continue;
+            const raw = m[1].trim().replace(/,$/, "");
+            const literal = raw.match(/^"(.+)"$/);
+            label = literal ? literal[1] : null;
+            break;
+          }
+          out.set(advisorToolName, { label });
+        }
+      }
+    }
+  }
+
   return out;
 }
 

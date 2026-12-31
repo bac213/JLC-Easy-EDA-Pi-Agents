@@ -63,6 +63,7 @@ export interface AuditTimelineEvent {
     | "tool_call"
     | "tool_result"
     | "cot_circuit_breaker"
+    | "advisor_review"
     | "compaction"
     | "daemon_op";
   toolName?: string;
@@ -81,6 +82,15 @@ export interface AuditTimelineEvent {
   mediaRefs?: string[];
   ledgerSeq?: number;
   ledgerEntryHash?: string;
+  advisorOutcome?: string;
+  advisorTrigger?: string;
+  advisorModel?: string;
+  advisorTokens?: {
+    input: number;
+    cacheRead: number;
+    output: number;
+    total: number;
+  };
 }
 
 export interface AuditReplayStep {
@@ -137,6 +147,8 @@ export interface AuditReproCase {
     circuit_breakers: number;
     aborted_turns: number;
     error_turns: number;
+    advisor_reviews?: number;
+    advisor_total_tokens?: number;
   };
   baseline_verdicts: Record<string, string>;
 }
@@ -160,6 +172,8 @@ export interface AuditBundleSessionNode {
   errorTurns: number;
   circuitBreakerCount: number;
   compactionCount: number;
+  advisorReviewCount?: number;
+  advisorTotalTokens?: number;
   durationMs: number;
   totalTokens: number;
   cacheHitRate: number | null;
@@ -192,6 +206,8 @@ export interface AuditBundleManifest {
     prompt_hashes: Record<string, string>;
     role_models_redacted?: Record<string, unknown>;
     cot_guard_config?: Record<string, unknown>;
+    harness_config?: Record<string, unknown>;
+    advisor_config?: Record<string, unknown>;
   };
   sessions_count: number;
   timeline_events_count: number;
@@ -214,6 +230,11 @@ export interface AuditBundleManifest {
     compactionCount: number;
     abortedTurns: number;
     errorTurns: number;
+    advisor_reviews: number;
+    advisorInputTokens: number;
+    advisorCacheReadTokens: number;
+    advisorOutputTokens: number;
+    advisorTotalTokens: number;
   };
   verdicts: {
     sch_drc?: string;

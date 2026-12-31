@@ -43,6 +43,7 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   web_search: "多源联网调研与网页抓取",
   update_plan: "更新项目计划 (plan.yaml + plan.md)",
   subsession: "子会话派发与门禁验收",
+  eda_advisor: "咨询顾问模型 (Advisor)",
   ask_user: "请求用户决策",
   // 扩展侧 label 按角色动态（orchestrator / selection / audit / script），前端无法判定角色，给通用名
   eda_sync_module_blueprint: "同步回写模块蓝图 (circuit.yaml，审计锁死 BOM)",

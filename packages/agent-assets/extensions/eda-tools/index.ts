@@ -1,7 +1,14 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerCotGuard, resolvePiHomeDir } from "./cotGuard";
+import { COT_CIRCUIT_BREAKER_CUSTOM_TYPE, registerCotGuard, resolvePiHomeDir } from "./cotGuard";
+import { registerAdvisor } from "./advisor/register";
+import { isAdvisorToolEnabledForRole } from "./advisor/config";
+import {
+  buildUnavailableToolResult,
+  registerHarnessEfficiency,
+  type HarnessEfficiencyHandle,
+} from "./harness";
 import { registerSchScript } from "./schScriptAgent";
 import { pruneHistoricalImagesBatch } from "./offload";
 import {
@@ -212,12 +219,14 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
   const rt = createToolRuntime(ENV, ownedPages, script);
   const rawSchThinkTimeout = process.env.EDA_SCH_THINK_TIMEOUT_MS?.trim();
   const parsedSchThinkTimeout = rawSchThinkTimeout ? Number(rawSchThinkTimeout) : undefined;
+  const piHomeDir = resolvePiHomeDir() ?? undefined;
+  let harness: HarnessEfficiencyHandle | undefined;
   registerCotGuard(pi, {
     role: AGENT_ROLE,
     taskId: process.env.EDA_TASK_ID?.trim() || BOUND_MODULE_ID || BOUND_TARGET_PAGE || undefined,
     moduleId: BOUND_MODULE_ID || undefined,
     pageName: BOUND_TARGET_PAGE || undefined,
-    piHomeDir: resolvePiHomeDir() ?? undefined,
+    piHomeDir,
     hardTimeoutOverrideMs:
       AGENT_ROLE === "script" &&
       parsedSchThinkTimeout !== undefined &&
@@ -226,6 +235,11 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         ? parsedSchThinkTimeout
         : undefined,
     getScriptTelemetry: () => script?.getActiveTelemetry(),
+  });
+  const advisor = registerAdvisor(pi, {
+    role: AGENT_ROLE,
+    piHomeDir,
+    isToolDisabledInWindow: (toolName) => harness?.isToolDisabledInWindow(toolName) ?? false,
   });
 
   // Reset stateful delta baselines across all session lifecycle transitions
@@ -658,8 +672,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           : "用于复核已有物料的引脚、封装、验证状态与避坑笔记。") +
         "支持按封装、基础库、已验证等级过滤。",
       parameters: searchPartsMemoryParams,
-      execute: (_toolCallId, params, signal) =>
-        executeSearchPartsMemory(rt, params, signal),
+      execute: (_toolCallId, params, signal) => {
+        if (harness?.isToolDisabledInWindow("search_parts_memory")) {
+          return Promise.resolve(buildUnavailableToolResult("search_parts_memory"));
+        }
+        return executeSearchPartsMemory(rt, params, signal);
+      },
     });
   }
 
@@ -682,8 +700,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       description:
         "当芯片 PDF 手册为扫描版、转曲字体或复杂跨行表格导致本地 mcp__pdf_reader__read 抽字乱码/空白时，按页调用设置中配置的文档 OCR（支持 Mistral OCR / 智谱 GLM-OCR / 通用 OpenAI 兼容端点）提取干净 Markdown 与表格，并自动缓存到 .eda-agent/datasheets/。单次最多 12 页，请先查目录精选 Pinout / 电气特性等关键页码。",
       parameters: ocrDatasheetPagesParams,
-      execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
-        executeOcrDatasheetPages(rt, params, signal, ctx),
+      execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+        if (harness?.isToolDisabledInWindow("ocr_datasheet_pages")) {
+          return Promise.resolve(buildUnavailableToolResult("ocr_datasheet_pages"));
+        }
+        return executeOcrDatasheetPages(rt, params, signal, ctx);
+      },
     });
   }
 
@@ -694,8 +716,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     description:
       "当主力模型不支持视觉或需要更高精度视觉/PDF 复核时，将本地原理图 PNG/JPG（传 image_path）或芯片 PDF 手册的指定页码（传 pdf_path 或 lcsc_id + pages，最多 6 页）发送给设置中配置的专用视觉模型并返回分析结论。传 PDF 页码时服务端会自动分流：目标模型支持原生 PDF 则无损切片那几页 PDF 直传，仅支持视觉则自动渲染那几页白底高清 PNG 传入。",
     parameters: edaAnalyzeImageParams,
-    execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
-      executeEdaAnalyzeImage(rt, params, signal, ctx),
+    execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+      if (harness?.isToolDisabledInWindow("eda_analyze_image")) {
+        return Promise.resolve(buildUnavailableToolResult("eda_analyze_image"));
+      }
+      return executeEdaAnalyzeImage(rt, params, signal, ctx);
+    },
   });
 
   // 4.5 Unified multi-source web search & page fetch (selection, library, orchestrator auxiliary & general)
@@ -1223,7 +1249,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
           ? "PCB 脚本工具库 L3 纯只读终审诊断与查板执行器（严禁微操改板！仅支持 mode='tool'）：仅限运行只读诊断工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck）与白名单只读查板/切屏工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.layers_stackup_read / cli.design_rules_summary / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read）。严禁调用布线/铺铜/丝印/写板 CLI，发现问题一律结构化打回 pcb_floorplan！"
           : isSilkOnly
             ? "PCB 丝印与板面美工专属执行器（仅支持 mode='tool'，服务端强制铜皮不可变硬锁）：支持 silk.preview（只读双面丝印专图与空白区扫描）、silk.auto_designators（工业级分面摆位号）、silk.auto_annotations（排针引脚/交互/极性/铭牌标注）、silk.draw_svg（SVG 矢量/彩印绘图）、silk.annotate（声明式单件/文字/框线/填充/贴图精修，传 apply=true 原子写入实板或省略预演看图）以及白名单只读查板工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.components_summary_read / cli.components_geometry_read）。"
-            : "PCB 脚本工具库 L3、全板布线/铺铜/电气精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板电气施工工具（route.rust_3d / route.bus_plan / route.tune_* / route.gloss_tracks / route.ripup_nets / via.stitch_gnd / via.add / via.nudge_off_pad / via.resize / pour.gnd_plane，传 apply=true 原子写入实板或省略暂存为 staged_id）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口（覆盖切屏/建板、叠层/规则与图元快速微调）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
+            : "PCB 脚本工具库 L3、全板布线/铺铜/电气精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板电气施工工具（route.rust_3d / route.bus_plan / route.tune_* / coil.planar_spiral / route.gloss_tracks / route.ripup_nets / via.stitch_gnd / via.add / via.nudge_off_pad / via.resize / pour.gnd_plane，传 apply=true 原子写入实板或省略暂存为 staged_id）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口（覆盖切屏/建板、叠层/规则与图元快速微调）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
     pi.registerTool({
       name: "eda_pcb_tool_run",
       label: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
@@ -1257,59 +1283,34 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     });
   }
 
-  // Dynamically sync optional vision / OCR tools against tools-config.json before each turn
-  // so disabled tools are completely hidden from the model and toggling in Settings takes effect live.
-  pi.on("before_agent_start", () => {
-    rt.pcbTurn.parentNotified = false;
-    rt.pcbTurn.pendingPassReview = false;
-    const flags = rt.readToolsEnabledState();
-    const current = pi.getActiveTools();
-    let next = current;
-
-    if (
-      AGENT_ROLE === "selection" ||
-      AGENT_ROLE === "script" ||
-      AGENT_ROLE === "audit" ||
-      AGENT_ROLE === "pcb_handoff" ||
-      AGENT_ROLE === "general"
-    ) {
-      const hasVision = next.includes("eda_analyze_image");
-      if (!flags.visionEnabled && hasVision) {
-        next = next.filter((name) => name !== "eda_analyze_image");
-      } else if (flags.visionEnabled && !hasVision) {
-        next = [...next, "eda_analyze_image"];
+  // WindowFreeze + PrefixComparator telemetry + 0.6 Lmax early compaction + external constraint ledger:
+  // Freezes optional tools (`eda_analyze_image`, `ocr_datasheet_pages`, `search_parts_memory`, `eda_advisor`)
+  // and advisor system-prompt guidance once per compaction window so mid-window settings toggles never
+  // bust the provider prompt cache.
+  harness = registerHarnessEfficiency(pi, {
+    role: AGENT_ROLE,
+    piHomeDir,
+    readToolsEnabledState: () => rt.readToolsEnabledState(),
+    isAdvisorToolEnabled: () =>
+      isAdvisorToolEnabledForRole(AGENT_ROLE, piHomeDir) && advisor.isToolModeActiveForRole(),
+    getAdvisorSystemPromptGuidance: () => advisor.getSystemPromptGuidance(),
+    onBeforeAgentStartReset: (event) => {
+      rt.pcbTurn.parentNotified = false;
+      rt.pcbTurn.pendingPassReview = false;
+      if (
+        event.messageType === "custom" &&
+        event.message?.customType === COT_CIRCUIT_BREAKER_CUSTOM_TYPE
+      ) {
+        const details = event.message.details as { reason?: unknown } | undefined;
+        const reason =
+          typeof details?.reason === "string" && details.reason.trim()
+            ? details.reason.trim()
+            : "COT_CIRCUIT_BREAKER";
+        if (reason !== "PREFILL_DOWNGRADE") {
+          advisor.notifyExternalStall(reason);
+        }
       }
-    } else if (next.includes("eda_analyze_image")) {
-      next = next.filter((name) => name !== "eda_analyze_image");
-    }
-
-    if (AGENT_ROLE === "selection" || AGENT_ROLE === "general") {
-      const hasOcr = next.includes("ocr_datasheet_pages");
-      if (!flags.ocrEnabled && hasOcr) {
-        next = next.filter((name) => name !== "ocr_datasheet_pages");
-      } else if (flags.ocrEnabled && !hasOcr) {
-        next = [...next, "ocr_datasheet_pages"];
-      }
-    }
-
-    if (
-      AGENT_ROLE === "selection" ||
-      AGENT_ROLE === "orchestrator" ||
-      AGENT_ROLE === "audit" ||
-      AGENT_ROLE === "pcb_handoff" ||
-      AGENT_ROLE === "general"
-    ) {
-      const hasMemory = next.includes("search_parts_memory");
-      if (!flags.memoryEnabled && hasMemory) {
-        next = next.filter((name) => name !== "search_parts_memory");
-      } else if (flags.memoryEnabled && !hasMemory) {
-        next = [...next, "search_parts_memory"];
-      }
-    }
-
-    if (next !== current) {
-      pi.setActiveTools(next);
-    }
+    },
   });
 
   // Seamless zero-new-tool fallback wakeup for Block-First PCB child sessions (`pcb_layout` / `pcb_review`):
@@ -1332,15 +1333,19 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     if (lastMsg?.stopReason === "aborted") return;
     if (rt.env.agentRole === "pcb_layout") {
       const modId = rt.pcbTurn.lastBlockId || rt.env.boundModuleId || "pcb-layout";
+      const isReworkSession = rt.env.boundReworkRefs.length > 0;
+      const reworkStagedId = rt.pcbTurn.lastStagedId || "";
       const isErr = lastMsg?.stopReason === "error";
       await rt.notifyPcbParent(ctx.cwd, {
-        task_id: modId,
+        task_id: isReworkSession && reworkStagedId ? reworkStagedId : modId,
         module_id: modId,
-        gate_action: "layout_feedback",
-        verdict: isErr ? "error" : "needs_review",
+        gate_action: isReworkSession ? "region_rework_ready" : "layout_feedback",
+        verdict: isErr ? "error" : isReworkSession && reworkStagedId ? "pass" : "needs_review",
         summary: isErr
-          ? `局部成块子会话 (${modId}) 本轮执行异常中断，未提交收敛拼块，请查看详情`
-          : `局部成块子会话 (${modId}) 本轮已结束但尚未提交新拼块，请查看回复摘要`,
+          ? `${isReworkSession ? "热区原地返工" : "局部成块"}子会话 (${modId}) 本轮执行异常中断，请查看详情`
+          : isReworkSession && reworkStagedId
+            ? `热区原地返工子会话 (${modId}) 已完成沙箱推演并产出 staged_id=${reworkStagedId}，请审核预览图与分诊摘要后决定是否一步原子落盘`
+            : `${isReworkSession ? "热区原地返工" : "局部成块"}子会话 (${modId}) 本轮已结束，请查看回复摘要与分诊结论`,
       });
     } else if (rt.env.agentRole === "pcb_silkscreen") {
       const isErr = lastMsg?.stopReason === "error";

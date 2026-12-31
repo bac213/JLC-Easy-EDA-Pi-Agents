@@ -4,20 +4,31 @@ import { control } from "@/lib/control";
 import { getDb } from "@/lib/db";
 import { mapControlError, ok, readJson } from "@/lib/api";
 import {
+  AGENT_ADVISOR_CONFIG_FILENAME,
   AGENT_COT_CONFIG_FILENAME,
+  AGENT_HARNESS_CONFIG_FILENAME,
+  DEFAULT_AGENT_HARNESS_CONFIG,
   DEFAULT_COT_INJECTION_BY_ROLE,
+  DEFAULT_ROLE_ADVISOR_CONFIG,
   applyAgentRoleModelPreset,
   clearCotPrefillCache,
   deleteAgentRoleModelPreset,
+  readAdvisorGlobalEnabled,
+  readAgentHarnessConfig,
   readAgentRoleModelPresetsStore,
   readAgentRoleModels,
   readCotCircuitBreakerEnabled,
   readCotPrefillCache,
   saveAgentRoleModelPreset,
+  syncAgentAdvisorConfigFile,
   syncAgentCotConfigFile,
+  syncAgentHarnessConfigFile,
+  writeAdvisorGlobalEnabled,
+  writeAgentHarnessConfig,
   writeAgentRoleModelPresetsStore,
   writeAgentRoleModels,
   writeCotCircuitBreakerEnabled,
+  type AgentHarnessConfig,
   type AgentRoleModelsMap,
 } from "@/lib/control/agentRoleModels";
 import { enrichModelWithCapabilities } from "@/lib/control/modelCapabilities";
@@ -101,10 +112,26 @@ export async function GET() {
     const roleModels = readAgentRoleModels(db);
     const presetsStore = readAgentRoleModelPresetsStore(db);
     const cotCircuitBreakerEnabled = readCotCircuitBreakerEnabled(db);
+    const advisorGlobalEnabled = readAdvisorGlobalEnabled(db);
+    const harnessConfig = readAgentHarnessConfig(db);
     const piHome = resolvePiHome();
     if (!fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ piHome, AGENT_COT_CONFIG_FILENAME))) {
       try {
         syncAgentCotConfigFile(db, piHome);
+      } catch {
+        // Best-effort lazy sync on GET
+      }
+    }
+    if (!fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ piHome, AGENT_ADVISOR_CONFIG_FILENAME))) {
+      try {
+        syncAgentAdvisorConfigFile(db, piHome);
+      } catch {
+        // Best-effort lazy sync on GET
+      }
+    }
+    if (!fs.existsSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ piHome, AGENT_HARNESS_CONFIG_FILENAME))) {
+      try {
+        syncAgentHarnessConfigFile(db, piHome);
       } catch {
         // Best-effort lazy sync on GET
       }
@@ -165,6 +192,10 @@ export async function GET() {
       cotCircuitBreakerEnabled,
       defaultCotByRole: DEFAULT_COT_INJECTION_BY_ROLE,
       prefillCache,
+      advisorGlobalEnabled,
+      harnessConfig,
+      defaultHarnessConfig: DEFAULT_AGENT_HARNESS_CONFIG,
+      defaultRoleAdvisor: DEFAULT_ROLE_ADVISOR_CONFIG,
     });
   } catch (err) {
     return mapControlError(err);
@@ -177,12 +208,18 @@ export async function PUT(req: Request) {
       roleModels?: AgentRoleModelsMap;
       activePresetId?: string | null;
       cotCircuitBreakerEnabled?: boolean;
+      advisorGlobalEnabled?: boolean;
+      harnessConfig?: Partial<AgentHarnessConfig>;
     }>(req);
     const db = await getDb();
     let saved: AgentRoleModelsMap;
     if (body.roleModels !== undefined) {
       saved = writeAgentRoleModels(db, body.roleModels);
-    } else if (typeof body.cotCircuitBreakerEnabled === "boolean") {
+    } else if (
+      typeof body.cotCircuitBreakerEnabled === "boolean" ||
+      typeof body.advisorGlobalEnabled === "boolean" ||
+      body.harnessConfig !== undefined
+    ) {
       saved = readAgentRoleModels(db);
     } else {
       saved = writeAgentRoleModels(db, body);
@@ -191,6 +228,17 @@ export async function PUT(req: Request) {
       typeof body.cotCircuitBreakerEnabled === "boolean"
         ? writeCotCircuitBreakerEnabled(db, body.cotCircuitBreakerEnabled)
         : readCotCircuitBreakerEnabled(db);
+    const advisorGlobalEnabled =
+      typeof body.advisorGlobalEnabled === "boolean"
+        ? writeAdvisorGlobalEnabled(db, body.advisorGlobalEnabled)
+        : readAdvisorGlobalEnabled(db);
+    const harnessConfig =
+      body.harnessConfig !== undefined && body.harnessConfig !== null && typeof body.harnessConfig === "object"
+        ? writeAgentHarnessConfig(db, {
+            ...readAgentHarnessConfig(db),
+            ...body.harnessConfig,
+          })
+        : readAgentHarnessConfig(db);
 
     let presetsStore = readAgentRoleModelPresetsStore(db);
     // If an active preset is currently selected and user clicks Save, keep that preset in sync too
@@ -205,10 +253,15 @@ export async function PUT(req: Request) {
         });
       }
     }
-    syncAgentCotConfigFile(db, resolvePiHome());
+    const piHome = resolvePiHome();
+    syncAgentCotConfigFile(db, piHome);
+    syncAgentAdvisorConfigFile(db, piHome);
+    syncAgentHarnessConfigFile(db, piHome);
     return ok({
       roleModels: saved,
       cotCircuitBreakerEnabled,
+      advisorGlobalEnabled,
+      harnessConfig,
       presets: presetsStore.presets,
       activePresetId: presetsStore.activePresetId,
     });
@@ -225,6 +278,8 @@ export async function POST(req: Request) {
       name?: string;
       roleModels?: AgentRoleModelsMap;
       cotCircuitBreakerEnabled?: boolean;
+      advisorGlobalEnabled?: boolean;
+      harnessConfig?: Partial<AgentHarnessConfig>;
       provider?: string;
       modelId?: string;
     }>(req);
@@ -236,15 +291,29 @@ export async function POST(req: Request) {
       if (typeof body.cotCircuitBreakerEnabled === "boolean") {
         writeCotCircuitBreakerEnabled(db, body.cotCircuitBreakerEnabled);
       }
+      if (typeof body.advisorGlobalEnabled === "boolean") {
+        writeAdvisorGlobalEnabled(db, body.advisorGlobalEnabled);
+      }
+      if (body.harnessConfig && typeof body.harnessConfig === "object") {
+        writeAgentHarnessConfig(db, {
+          ...readAgentHarnessConfig(db),
+          ...body.harnessConfig,
+        });
+      }
       const res = saveAgentRoleModelPreset(db, {
         id: body.id,
         name,
         roleModels: body.roleModels ?? readAgentRoleModels(db),
       });
-      syncAgentCotConfigFile(db, resolvePiHome());
+      const piHome = resolvePiHome();
+      syncAgentCotConfigFile(db, piHome);
+      syncAgentAdvisorConfigFile(db, piHome);
+      syncAgentHarnessConfigFile(db, piHome);
       return ok({
         roleModels: res.roleModels,
         cotCircuitBreakerEnabled: readCotCircuitBreakerEnabled(db),
+        advisorGlobalEnabled: readAdvisorGlobalEnabled(db),
+        harnessConfig: readAgentHarnessConfig(db),
         presets: res.store.presets,
         activePresetId: res.store.activePresetId,
         preset: res.preset,
@@ -255,10 +324,15 @@ export async function POST(req: Request) {
       if (!body.id?.trim()) return ok({ ok: false, error: "缺少方案 ID" }, { status: 400 });
       const res = applyAgentRoleModelPreset(db, body.id.trim());
       if (!res) return ok({ ok: false, error: "未找到对应配置方案" }, { status: 404 });
-      syncAgentCotConfigFile(db, resolvePiHome());
+      const piHome = resolvePiHome();
+      syncAgentCotConfigFile(db, piHome);
+      syncAgentAdvisorConfigFile(db, piHome);
+      syncAgentHarnessConfigFile(db, piHome);
       return ok({
         roleModels: res.roleModels,
         cotCircuitBreakerEnabled: readCotCircuitBreakerEnabled(db),
+        advisorGlobalEnabled: readAdvisorGlobalEnabled(db),
+        harnessConfig: readAgentHarnessConfig(db),
         presets: res.store.presets,
         activePresetId: res.store.activePresetId,
         preset: res.preset,

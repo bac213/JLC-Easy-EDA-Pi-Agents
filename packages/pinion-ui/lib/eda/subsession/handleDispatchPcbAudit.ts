@@ -44,11 +44,24 @@ export async function handleDispatchPcb(
     );
   }
   const requestedModuleId = body.module_id?.trim() || taskId || "";
+  const isPcbLayoutReworkMode = role === "pcb_layout" && body.rework_mode === true;
   if (role === "pcb_layout" && !requestedModuleId) {
     return ok(
       {
         ok: false,
-        error: 'pcb_layout 派发必须提供 module_id（或 task_id）以绑定局部拼块模块 ID',
+        error: 'pcb_layout 派发必须提供 module_id（或 task_id）以绑定局部拼块或热区返工 ID',
+      },
+      { status: 400 },
+    );
+  }
+  const lockedRefsCheck = Array.isArray(body.refs)
+    ? body.refs.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+    : [];
+  if (isPcbLayoutReworkMode && lockedRefsCheck.length === 0) {
+    return ok(
+      {
+        ok: false,
+        error: 'pcb_layout 热区返工模式（rework_mode=true）必须提供非空 refs[] 器件清单以锁定沙箱作用域',
       },
       { status: 400 },
     );
@@ -228,7 +241,7 @@ export async function handleDispatchPcb(
   };
   const sessionTitle =
     role === "pcb_layout"
-      ? `[${pcbRoleTag[role]}] ${requestedModuleId}`
+      ? `[${isPcbLayoutReworkMode ? "PCB热区返工" : pcbRoleTag[role]}] ${requestedModuleId}`
       : `[${pcbRoleTag[role]}] ${
           requestedModuleId ||
           (role === "pcb_floorplan"
@@ -254,6 +267,7 @@ export async function handleDispatchPcb(
   if (role === "pcb_layout" && requestedModuleId) {
     setSessionIdentityScope(created.session.id, {
       moduleId: requestedModuleId,
+      ...(isPcbLayoutReworkMode && lockedRefs.length > 0 ? { reworkRefs: lockedRefs } : {}),
       dispatchEpoch: null,
     });
   }
@@ -266,6 +280,7 @@ export async function handleDispatchPcb(
     exportKinds,
     fixNotes,
     refs: lockedRefs,
+    reworkMode: isPcbLayoutReworkMode,
     brief: effectiveBrief,
   });
 
