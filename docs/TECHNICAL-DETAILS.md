@@ -266,7 +266,7 @@ eda-pi-agent-monorepo/
 ## 13. 源码开发、本地打包、防翻车体检 & 零 Node CI
 
 ### 环境要求（开发 / CI 全程只需 Bun `>= 1.4`）
-- **Bun** `>= 1.4`（`packageManager: bun@1.4.2`；脚本、测试、CI 均零 Node.js 22 依赖，已移除 `tsx`；第三方 CLI 如 `tsc`/`electron`/`electron-builder` 仍遵循通用约定）
+- **Bun** `>= 1.4`（`packageManager: bun@1.4.5`；脚本、测试、CI 均零 Node.js 22 依赖，已移除 `tsx`；第三方 CLI 如 `tsc`/`electron`/`electron-builder` 仍遵循通用约定）
 - **可选 · Rust 工具链**（修改 `packages/eda-core` 或重新打包 release 时需要）
 - **可选 · Python + `onnxruntime-gpu`**（仅执意启用 NVIDIA CUDA 时需要）
 
