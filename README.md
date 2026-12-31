@@ -8,6 +8,7 @@
 [![Version](https://img.shields.io/badge/Version-0.3.2--rc.4-f59e0b)](./docs/VERSIONING.md)
 [![Desktop](https://img.shields.io/badge/Desktop-Win%20NSIS%20%2F%20Linux%20DEB%20%C2%B7%20Zero%20Node%20%2F%20Python-47848F?logo=electron&logoColor=white)](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases/tag/v0.3.2-rc.4)
 [![Rust](https://img.shields.io/badge/Rust%20Core-42.5k%20LOC%20%C2%B7%20forbid(unsafe)-dea584?logo=rust&logoColor=white)](./docs/TECHNICAL-DETAILS.md)
+[![OXME](https://img.shields.io/badge/Neural%20Models-OXME%20(Apache--2.0)-8b5cf6)](https://github.com/bac213/oxme)
 [![Audit](https://img.shields.io/badge/Audit%20Bundle-SHA--256%20Hash%20Chain-10b981)](./examples/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 
@@ -34,7 +35,7 @@
 | 核心能力 | 本项目的工程实现 |
 |---|---|
 | **开箱即用的桌面工作台** | **免 `.eext` · 零 Node / 零 Python** Electron 桌面安装包（内置 Bun + DirectML GPU），安装即跑，无需额外配置外部宿主或脚本环境 |
-| **确定性物理与空间求解** | **`42,512` 行零依赖 `#![forbid(unsafe_code)]` Rust**（3D 体素布线 / 硬禁盘中孔 / 八向颈缩 / 正交阻抗 / `<0.2ms` MNA）+ **7 个 Apache-2.0 从零训练本地 ONNX**，把坐标规划与电气验算从模型负担中剥离 |
+| **确定性物理与空间求解** | **`42,512` 行零依赖 `#![forbid(unsafe_code)]` Rust**（3D 体素布线 / 硬禁盘中孔 / 八向颈缩 / 正交阻抗 / `<0.2ms` MNA）+ [**7 个 Apache-2.0 从零训练本地 ONNX（OXME）**](https://github.com/bac213/oxme)，把坐标规划与电气验算从模型负担中剥离 |
 | **无损串行上下文卸载** | **8 角色短寿命独立子会话**：每站过程日志随会话回收，真源契约落盘接力，且**每站人均可随时插手干预**；实测扛住 **26 页 RK3399 / `450.9M` Token / `95.6%` 缓存** |
 | **审改分离与诚实门禁** | **HTTP RBAC 审改隔离** + **双轨评审契约（`copper` / `silk`）** + **3 层嘉立创 DFM** + **官方 `detailed_drc` 唯一终审**；Run 02 终审如实拦截 `10` 条约束违反（`needs_fix` 不放水） |
 | **低成本多模型通用性** | **按站自由搭配不同厂商模型**：实测仅靠轻量 Flash 扛完 26 页主板原理图；Case 02 累计实际跑板接入 **`13` 家独立模型厂商**（Run 02 零五大闭源开局，**`12` 家独立厂商接力**推进到 PCB DRC `0/0`） |
@@ -144,7 +145,7 @@ bun run release
 |---|---|
 | **8 只猫无损串行上下文卸载** | 过程垃圾随短寿命独立**子会话**蒸发，真源契约无损接力；岗位边界清晰可**按站配不同模型省钱**，且**每站都是人可随时插手干预的子会话** |
 | **搜索 & PDF 精读小巧思** | 博查 / Serper / Gemini Grounding / 智谱意图路由 + 冷却熔断 + 登录墙拦截 + Jina 兜底；PDF URL 哈希缓存 + 拦截 `read` 误吞 + **原生切片 / 白底 PNG 双模视觉精读** |
-| **7 个 Apache-2.0 本地 ONNX** | `OXME v1.0.0-apache2` 纯宽松从零训练（SPDX 台账随包附带），内置 DirectML / CPU 免 Python 推理 |
+| **7 个 Apache-2.0 本地 ONNX** | [**`OXME v1.0.0-apache2`**](https://github.com/bac213/oxme) 纯宽松从零训练（姐妹仓开源，SPDX 台账随包附带），内置 DirectML / CPU 免 Python 推理 |
 | **双向量模型 + 5 大 RAG 库** | 离线 INT8 `EmbeddingGemma 2` + `GTE Reranker`（`RRF k=60` + `0.55` 闸门），驱动私有物料记忆 / 公开目录雷达（`69.9 MB` 种子）/ `oxme-v1.0.0` 蒸馏方案库 / `65` 卡 + `240` 条高频缺陷 / `28` 内置工具沙盒库 |
 | **纯安全 Rust 物理内核** | `72` 文件 / `42,512` 行零依赖 `#![forbid(unsafe_code)]` Rust：3D 体素布线（禁盘中孔 / 八向颈缩 / 正交阻抗）、等长、`<0.2ms` MNA、SI/PI 审计、`Sense v3` |
 | **三层隔离沙盒 & DFM** | `worker_threads` 64 MB 堆 + 纯 VM-Realm JS 沙盒、SCH 跨块锚点沙盒、PCB `(0,0)` 积木沙盒；3 层嘉立创 DFM（18+7+4 项）+ 5 大只读后仿真套件 |
@@ -163,7 +164,15 @@ bun run release
 
 ---
 
+## 🙏 感谢名单 & 致谢
+
+- [**`MiniMax-AI/minimax-code`**](https://github.com/MiniMax-AI/minimax-code) 与对应架构论文 [**`arXiv:2612.13801`**（*MiniMax Code: Harness Engineering for Agent Efficiency*）](https://arxiv.org/abs/2612.13801)：本项目在 **Advisor 顾问模式、Token / 注意力 / 杠杆三层 Harness 效率工程**上的重要灵感来源（完整第三方组件、模型与论文致谢详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）。
+- [**`OXME`**](https://github.com/bac213/oxme)：姐妹仓库，纯宽松 Apache-2.0 从零训练的 7 个本地神经 EDA 模型与蒸馏 RAG 资产。
+- **嘉立创 EDA 专业版 & 开源硬件社区**：感谢官方开放 CLI/文档能力与广大开源硬件作者。
+
+---
+
 ## 📚 延伸阅读 & 开源协议
 
-- **文档**：[实测用例总览](./examples/) · [全栈技术说明书](./docs/TECHNICAL-DETAILS.md) · [系统架构](./docs/ARCHITECTURE.md) · [PCB Block-First 主路径](./docs/PCB-LEVEL3-BLOCK-FIRST.md) · [版本号契约](./docs/VERSIONING.md) · [历史 Release](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases)
+- **文档与姐妹仓**：[神经模型仓库 OXME](https://github.com/bac213/oxme) · [实测用例总览](./examples/) · [全栈技术说明书](./docs/TECHNICAL-DETAILS.md) · [系统架构](./docs/ARCHITECTURE.md) · [PCB Block-First 主路径](./docs/PCB-LEVEL3-BLOCK-FIRST.md) · [版本号契约](./docs/VERSIONING.md) · [历史 Release](https://github.com/bac213/JLC-Easy-EDA-Pi-Agents/releases)
 - **开源许可**：[Apache License 2.0](./LICENSE)（第三方组件与模型归属详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)、[`packages/agent-assets/models/THIRD_PARTY_NOTICES.md`](./packages/agent-assets/models/THIRD_PARTY_NOTICES.md) 与 [`packages/pinion-ui/LICENSE`](./packages/pinion-ui/LICENSE)）。
