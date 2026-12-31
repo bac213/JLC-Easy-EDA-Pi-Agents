@@ -17,6 +17,7 @@ export type Schedule = {
   shortRefs?: string[];
   aliasGroups?: string[][];
   autoDecoupledNets?: string[];
+  directNets?: string[];
 };
 export type Progress = { index: number; placed: string[]; touched: string[]; review?: string; issues?: string[]; recheck?: boolean };
 export type Queue = { plan: Schedule; progress: Progress };
@@ -304,6 +305,7 @@ export function schedule(result: Row, parts: Part[], nets: Net[], direct: string
       ...(shortRefs.length ? { shortRefs } : {}),
       ...(aliasGroups.length ? { aliasGroups } : {}),
       ...(autoDecoupledNets.length ? { autoDecoupledNets } : {}),
+      ...(physical.size ? { directNets: [...physical].sort() } : {}),
     },
     progress: { index: 0, placed: [], touched: [] },
   };
@@ -361,6 +363,75 @@ export function describe(q: Queue) {
 
 export function blockWork(q: Queue): Work[] {
   return current(q)?.work ?? [];
+}
+
+/**
+ * Promote intra-block nets specified via `direct_nets` during `block_action="sandbox"` / `"commit"`
+ * from `ports` (or `flags`) to physical direct `nets` wires WITHOUT allowing cross-logical-module
+ * fly-wires or 1-pin external cross-page ports to be misclassified.
+ */
+export function applyDirectNetsToCurrentBlock(
+  q: Queue,
+  directNets: string[] | undefined,
+): { promoted: string[]; rejectedCrossBlock: string[] } {
+  const promoted: string[] = [];
+  const rejectedCrossBlock: string[] = [];
+  const b = current(q);
+  if (!b || !Array.isArray(directNets) || directNets.length === 0) {
+    return { promoted, rejectedCrossBlock };
+  }
+  const wanted = new Set(directNets.map(key).filter(Boolean));
+  if (wanted.size === 0) return { promoted, rejectedCrossBlock };
+
+  for (const netUp of wanted) {
+    // Gather all batches mentioning this net to guard cross-logical-module decoupling
+    const matchedBatchIndices: number[] = [];
+    for (let i = 0; i < q.plan.batches.length; i++) {
+      if (q.plan.batches[i].work.some(w => key(w.name) === netUp)) {
+        matchedBatchIndices.push(i);
+      }
+    }
+    if (matchedBatchIndices.length === 0) continue;
+
+    const distinctLogicalIds = new Set(
+      matchedBatchIndices.map((idx) =>
+        q.plan.batches[idx].logicalBlockId != null ? `L:${String(q.plan.batches[idx].logicalBlockId)}` : `B:${idx}`,
+      ),
+    );
+    if (distinctLogicalIds.size > 1) {
+      rejectedCrossBlock.push(netUp);
+      continue;
+    }
+
+    const workItem = b.work.find(w => key(w.name) === netUp);
+    if (!workItem) continue;
+    if (workItem.kind === "nets") continue;
+
+    // Collect all same-logical-block pins for this net (only promote when >= 2 local pins exist;
+    // single-pin cross-page external ports must stay `ports`!).
+    const allSameBlockPins: string[] = [];
+    const seenPin = new Set<string>();
+    for (const bi of matchedBatchIndices) {
+      if (bi > q.progress.index) continue;
+      for (const w of q.plan.batches[bi].work) {
+        if (key(w.name) !== netUp) continue;
+        for (const pin of w.pins) {
+          const pk = key(pin);
+          if (!seenPin.has(pk)) {
+            seenPin.add(pk);
+            allSameBlockPins.push(pin);
+          }
+        }
+      }
+    }
+    if (allSameBlockPins.length < 2) continue;
+
+    workItem.kind = "nets";
+    workItem.pins = allSameBlockPins;
+    delete workItem.dir;
+    promoted.push(workItem.name);
+  }
+  return { promoted, rejectedCrossBlock };
 }
 
 export function guardSandbox(q: Queue, parts: Part[] | undefined, id?: number): string | undefined {

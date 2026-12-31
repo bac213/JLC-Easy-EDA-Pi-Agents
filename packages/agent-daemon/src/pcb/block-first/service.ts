@@ -30,8 +30,15 @@ import {
 import {
   renderLocalBlockColorPng,
   renderMacroPackColorPng,
+  renderRegionReworkPng,
   type ColorBlockRenderResult,
 } from '../blockVisualRenderer.js';
+import {
+  buildJointReroutePatchFromScene,
+  buildRegionReworkPatchFromScene,
+  runCongestionProbeOnScene,
+  transformBodyToPose,
+} from '../regionRework.js';
 import { analyzeNetBottleneck } from '../bottleneckAnalyzer.js';
 import { readPcbBrief, readPcbConstraints } from '../briefStore.js';
 import { isGndNetName, resolveNetRoutingRule } from '../localStageService.js';
@@ -73,7 +80,7 @@ import {
   type TuneDiffRequestInput,
   type TuneSingleRequestInput,
 } from '../rustCoreBridge.js';
-import { resolveDefaultRoutingLayers, type Scene } from '../scene.js';
+import { resolveDefaultRoutingLayers, type Scene, type SceneTrack } from '../scene.js';
 import {
   attachPreviewRouteToVariant,
   buildGndPlanePourPatch,
@@ -81,6 +88,7 @@ import {
   buildViaResizePatchFromScene,
   computeSceneStamp,
   parseNumericMap,
+  planIncrementalNetConnections,
   r4,
   summarizeBlock,
 } from './patchBuilders.js';
@@ -88,6 +96,7 @@ import { buildAutoDesignatorsSilkPatch } from '../silk/autoDesignators.js';
 import { buildAutoAnnotationsSilkPatch } from '../silk/autoAnnotations.js';
 import { compileSvgToSilkPatch } from '../silk/svgToSilk.js';
 import { renderSilkscreenPreviewPng } from '../silk/silkVisualRenderer.js';
+import { buildPlanarCoilPatchFromScene } from '../coilGenerator.js';
 import type {
   PcbDesignatorMoveOp,
   PcbSilkFillAddOp,
@@ -110,6 +119,278 @@ import {
   assertValidStagedId,
   type StagedPcbPatchRecord,
 } from './recipes.js';
+
+const MAX_SEMANTIC_DIFF_REFS = 24;
+
+export interface PcbSemanticDiff {
+  moved_refs: string[];
+  moved_refs_total?: number;
+  added_tracks: number;
+  deleted_tracks: number;
+  added_vias: number;
+  deleted_vias: number;
+  modified_vias?: number;
+  added_pours?: number;
+  deleted_pours?: number;
+  silk_ops?: number;
+  rebuild_copper?: boolean;
+  unrouted_non_gnd?: {
+    before: number;
+    after: number;
+    delta: number;
+  };
+  summary: string;
+}
+
+/**
+ * Compact post-action semantic change summary (arXiv:2612.13801 §3.6 Computer Use feedback).
+ * Computed strictly in memory from the before-scene and applied `PcbPatch` with ZERO extra live fetches.
+ */
+export function buildPatchSemanticDiff(scene: Scene, patch: PcbPatch): PcbSemanticDiff {
+  const seenMoved = new Set<string>();
+  const allMovedRefs: string[] = [];
+  for (const m of patch.moveParts ?? []) {
+    const key = normalizeRefKey(m.ref);
+    if (!key || seenMoved.has(key)) continue;
+    seenMoved.add(key);
+    allMovedRefs.push(m.ref);
+  }
+  const movedRefs = allMovedRefs.slice(0, MAX_SEMANTIC_DIFF_REFS);
+  const movedRefsTotal = allMovedRefs.length > MAX_SEMANTIC_DIFF_REFS ? allMovedRefs.length : undefined;
+
+  const addedTracks = (patch.addTracks ?? []).reduce(
+    (sum, t) => sum + Math.max(0, t.pointsMm.length - 1),
+    0,
+  );
+  const deletedTracks = (patch.deleteTrackIds ?? []).length;
+  const addedVias = (patch.addVias ?? []).length;
+  const deletedVias = (patch.deleteViaIds ?? []).length;
+  const modifiedVias = (patch.modifyVias ?? []).length;
+  const addedPours = (patch.addPours ?? []).length;
+  const deletedPours = (patch.deletePourIds ?? []).length;
+  const silkOps =
+    (patch.moveDesignators?.length ?? 0) +
+    (patch.addSilkTexts?.length ?? 0) +
+    (patch.modifySilkTexts?.length ?? 0) +
+    (patch.deleteSilkTextIds?.length ?? 0) +
+    (patch.addSilkPolylines?.length ?? 0) +
+    (patch.deleteSilkPolylineIds?.length ?? 0) +
+    (patch.addSilkFills?.length ?? 0) +
+    (patch.deleteSilkFillIds?.length ?? 0) +
+    (patch.addSilkObjects?.length ?? 0) +
+    (patch.deleteSilkObjectIds?.length ?? 0);
+
+  let unroutedNonGnd: PcbSemanticDiff['unrouted_non_gnd'];
+  const affectsCopper =
+    allMovedRefs.length > 0 ||
+    addedTracks > 0 ||
+    deletedTracks > 0 ||
+    addedVias > 0 ||
+    deletedVias > 0;
+
+  if (affectsCopper && Array.isArray(scene?.parts) && scene.parts.length > 0 && scene.board) {
+    try {
+      const padCountByNet = new Map<string, number>();
+      for (const part of scene.parts) {
+        const inBoardDnp =
+          part.addIntoBom === false &&
+          part.pins.length > 0 &&
+          part.bounds.maxXNm > scene.board.minXNm &&
+          part.bounds.minXNm < scene.board.maxXNm &&
+          part.bounds.maxYNm > scene.board.minYNm &&
+          part.bounds.minYNm < scene.board.maxYNm;
+        if (part.addIntoBom === false && !inBoardDnp) continue;
+        for (const pin of part.pins) {
+          const net = (pin.net ?? '').trim();
+          if (!net || isGndNetName(net)) continue;
+          padCountByNet.set(net, (padCountByNet.get(net) ?? 0) + 1);
+        }
+      }
+      const allNonGndNets = [...padCountByNet.entries()]
+        .filter(([, cnt]) => cnt >= 2)
+        .map(([n]) => n);
+
+      if (allNonGndNets.length > 0) {
+        const allNonGndSet = new Set(allNonGndNets);
+        const delTrackSet = new Set(patch.deleteTrackIds ?? []);
+        const delViaSet = new Set(patch.deleteViaIds ?? []);
+        const moveByKey = new Map(
+          (patch.moveParts ?? []).map((m) => [normalizeRefKey(m.ref), m]),
+        );
+
+        const touchedNonGndSet = new Set<string>();
+        const addTouchedNet = (net?: string) => {
+          const n = (net ?? '').trim();
+          if (n && allNonGndSet.has(n)) touchedNonGndSet.add(n);
+        };
+        for (const part of scene.parts) {
+          if (!moveByKey.has(normalizeRefKey(part.ref))) continue;
+          for (const pin of part.pins) addTouchedNet(pin.net);
+        }
+        for (const tr of patch.addTracks ?? []) addTouchedNet(tr.net);
+        for (const tr of scene.tracks ?? []) {
+          if (delTrackSet.has(tr.id)) addTouchedNet(tr.net);
+        }
+        for (const v of patch.addVias ?? []) addTouchedNet(v.net);
+        for (const o of scene.obstacles ?? []) {
+          if (o.type === 'Via' && delViaSet.has(o.id)) addTouchedNet(o.net);
+        }
+
+        const effectiveLayers = resolveDefaultRoutingLayers(scene);
+        const planOpts = {
+          effectiveLayers,
+          defaultWidthMm: 0.15,
+          defaultClearanceMm: 0.15,
+          usePowerSmartDefault: false,
+          incremental: true,
+        };
+        const nonGndTrackCount = (scene.tracks ?? []).filter(
+          (tr) => tr.net && allNonGndSet.has(tr.net),
+        ).length;
+        const scopeNets =
+          nonGndTrackCount <= 1_500 ? allNonGndNets : [...touchedNonGndSet];
+
+        if (scopeNets.length > 0) {
+          const beforePlan = planIncrementalNetConnections(scene, scopeNets, planOpts);
+          const beforeCount = beforePlan.connections.length;
+
+          if (touchedNonGndSet.size === 0) {
+            unroutedNonGnd = { before: beforeCount, after: beforeCount, delta: 0 };
+          } else {
+            const touchedNets = [...touchedNonGndSet];
+            const beforeTouchedCount =
+              scopeNets.length === touchedNets.length
+                ? beforeCount
+                : beforePlan.connections.filter((c) => touchedNonGndSet.has(c.net)).length;
+
+            const afterParts =
+              moveByKey.size > 0
+                ? scene.parts.map((p) => {
+                    const op = moveByKey.get(normalizeRefKey(p.ref));
+                    return op ? transformBodyToPose(p, op) : p;
+                  })
+                : scene.parts;
+
+            const addedSceneTracks: SceneTrack[] = [];
+            let segSeq = 0;
+            for (const tr of patch.addTracks ?? []) {
+              const widthNm = Math.max(50_000, Math.round(tr.widthMm * 1e6));
+              for (let i = 0; i + 1 < tr.pointsMm.length; i++) {
+                const p0 = tr.pointsMm[i];
+                const p1 = tr.pointsMm[i + 1];
+                addedSceneTracks.push({
+                  id: `__sd_tr_${++segSeq}`,
+                  net: tr.net,
+                  layer: tr.layer,
+                  widthNm,
+                  a: { xNm: Math.round(p0[0] * 1e6), yNm: Math.round(p0[1] * 1e6) },
+                  b: { xNm: Math.round(p1[0] * 1e6), yNm: Math.round(p1[1] * 1e6) },
+                });
+              }
+            }
+            const afterTracks: SceneTrack[] = [
+              ...(scene.tracks ?? []).filter((tr) => !delTrackSet.has(tr.id)),
+              ...addedSceneTracks,
+            ];
+
+            const addedViaObstacles: Scene['obstacles'] = (patch.addVias ?? []).map((v, idx) => {
+              const cx = Math.round(v.xMm * 1e6);
+              const cy = Math.round(v.yMm * 1e6);
+              const r = Math.max(150_000, Math.round(v.diameterMm * 0.5e6));
+              return {
+                id: `__sd_via_${idx + 1}`,
+                type: 'Via',
+                net: v.net,
+                layer: 12,
+                bounds: { minXNm: cx - r, minYNm: cy - r, maxXNm: cx + r, maxYNm: cy + r },
+              };
+            });
+            const afterObstacles: Scene['obstacles'] = [
+              ...(scene.obstacles ?? []).filter(
+                (o) => !delTrackSet.has(o.id) && !delViaSet.has(o.id),
+              ),
+              ...addedViaObstacles,
+            ];
+
+            const afterScene: Scene = {
+              ...scene,
+              parts: afterParts,
+              tracks: afterTracks,
+              obstacles: afterObstacles,
+            };
+            const afterTouchedCount = planIncrementalNetConnections(
+              afterScene,
+              touchedNets,
+              planOpts,
+            ).connections.length;
+            const afterCount = Math.max(0, beforeCount - beforeTouchedCount + afterTouchedCount);
+            unroutedNonGnd = {
+              before: beforeCount,
+              after: afterCount,
+              delta: afterCount - beforeCount,
+            };
+          }
+        }
+      }
+    } catch {
+      // Best-effort connectivity delta: never fail a committed write receipt
+      unroutedNonGnd = undefined;
+    }
+  }
+
+  const parts: string[] = [];
+  if (allMovedRefs.length > 0) {
+    const sample = movedRefs.slice(0, 4).join(',');
+    parts.push(
+      allMovedRefs.length <= 4
+        ? `moved ${allMovedRefs.length} (${sample})`
+        : `moved ${allMovedRefs.length} (${sample},...)`,
+    );
+  }
+  if (addedTracks > 0 || deletedTracks > 0) {
+    const tParts: string[] = [];
+    if (addedTracks > 0) tParts.push(`+${addedTracks}`);
+    if (deletedTracks > 0) tParts.push(`-${deletedTracks}`);
+    parts.push(`tracks ${tParts.join('/')}`);
+  }
+  if (addedVias > 0 || deletedVias > 0 || modifiedVias > 0) {
+    const vParts: string[] = [];
+    if (addedVias > 0) vParts.push(`+${addedVias}`);
+    if (deletedVias > 0) vParts.push(`-${deletedVias}`);
+    if (modifiedVias > 0) vParts.push(`~${modifiedVias}`);
+    parts.push(`vias ${vParts.join('/')}`);
+  }
+  if (addedPours > 0 || deletedPours > 0) {
+    const pParts: string[] = [];
+    if (addedPours > 0) pParts.push(`+${addedPours}`);
+    if (deletedPours > 0) pParts.push(`-${deletedPours}`);
+    parts.push(`pours ${pParts.join('/')}`);
+  }
+  if (silkOps > 0) parts.push(`silk ${silkOps}`);
+  if (patch.rebuildCopper) parts.push('rebuild_copper');
+  let summary = parts.length > 0 ? parts.join(', ') : 'no changes';
+  if (unroutedNonGnd) {
+    const d = unroutedNonGnd.delta;
+    const dStr = d > 0 ? `+${d}` : String(d);
+    summary += `; unrouted_non_gnd ${unroutedNonGnd.before}->${unroutedNonGnd.after} (${dStr})`;
+  }
+
+  return {
+    moved_refs: movedRefs,
+    ...(movedRefsTotal !== undefined ? { moved_refs_total: movedRefsTotal } : {}),
+    added_tracks: addedTracks,
+    deleted_tracks: deletedTracks,
+    added_vias: addedVias,
+    deleted_vias: deletedVias,
+    ...(modifiedVias > 0 ? { modified_vias: modifiedVias } : {}),
+    ...(addedPours > 0 ? { added_pours: addedPours } : {}),
+    ...(deletedPours > 0 ? { deleted_pours: deletedPours } : {}),
+    ...(silkOps > 0 ? { silk_ops: silkOps } : {}),
+    ...(patch.rebuildCopper ? { rebuild_copper: true } : {}),
+    ...(unroutedNonGnd ? { unrouted_non_gnd: unroutedNonGnd } : {}),
+    summary,
+  };
+}
 
 function normalizeIdMapKey(id: string): string {
   return process.platform === 'win32' ? id.toLowerCase() : id;
@@ -755,6 +1036,7 @@ return {
     params: Record<string, unknown>,
     workspaceDir?: string,
     session?: string,
+    callerCtx?: { callerRole?: string; boundReworkRefs?: string[] },
   ): Promise<{
     resultKind: PcbToolKind;
     block?: ModuleBlock;
@@ -762,6 +1044,7 @@ return {
     meta?: Record<string, unknown>;
     analysis?: unknown;
     previewPngBase64?: string;
+    reworkScope?: StagedPcbPatchRecord['rework_scope'];
   }> {
     const netMeta = projectNetMetaFromBrief(workspaceDir);
     const blockId = builtinKey.startsWith('block.')
@@ -931,6 +1214,12 @@ return {
               `2层板 GND 无需全程硬拉粗地线：确认所有非 GND 信号与电源网已 0 飞线后，请直接调 pour.gnd_plane({ layers: [2] })（或 [1, 2]）铺地铜自动连通大部分 GND 焊盘，若铺铜后仍剩少数 GND 孤岛飞线，直接调 via.stitch_gnd({}, apply=true)（或 via.add 补单孔）一键打缝合地孔并重建铺铜即可清零！`,
             );
           }
+          const nonGndUnresolved = routed.unresolved.filter((u) => !isGndNetName(u.net));
+          if (nonGndUnresolved.length > 0) {
+            routingHints.push(
+              `防死胡同升级路径：若因前序走线封死逃逸口导致未通，请立刻调 route.joint_reroute({ target_nets: ${JSON.stringify([...new Set(nonGndUnresolved.map((u) => u.net))].slice(0, 8))} }) 自动拆挡路网联合协商重布；若因周边阻容/器件过挤连重布也解不开，严禁拿裸 cli_script 硬挪已连线器件，请调 place.rework_region（复杂热区 ≥6 件直接派 pcb_layout 原地返工）在实板原地沙盘大胆拆旧线并批量调布局后一次原子落盘！`,
+            );
+          }
         }
         const meta = {
           routed_segments: routed.routedSegments,
@@ -1046,6 +1335,177 @@ return {
           resultKind: 'patch',
           patch: ripped.patch,
           meta,
+        };
+      }
+      case 'place.rework_region': {
+        const applyStagedIdRaw =
+          typeof params.apply_staged_id === 'string' ? params.apply_staged_id.trim() : '';
+        if (applyStagedIdRaw) {
+          if (callerCtx?.callerRole === 'pcb_layout') {
+            throw new Error('权限拦截：pcb_layout 仅限纯沙箱推演（apply=false），禁止直接落盘 apply_staged_id');
+          }
+          const staged = loadStagedPatch(workspaceDir, applyStagedIdRaw);
+          if (!staged) {
+            throw new Error(`未找到待落盘的局部返工暂存单：${applyStagedIdRaw}`);
+          }
+          if (staged.source !== 'place.rework_region') {
+            throw new Error(
+              `暂存单 ${applyStagedIdRaw} 来源为 "${staged.source}"，非 place.rework_region 局部返工单（整板摆件单请交 pcb_review 终审落盘）`,
+            );
+          }
+          const curStamp = computeSceneStamp(scene, getLockedRefs(scene, workspaceDir));
+          if (staged.scene_stamp && staged.scene_stamp !== curStamp && params.ignore_stamp !== true) {
+            throw new Error(
+              `实板状态已漂移（暂存单 stamp=${staged.scene_stamp} != 当前实板 ${curStamp}），请重跑 place.rework_region 刷新补丁后再落盘`,
+            );
+          }
+          return {
+            resultKind: 'patch',
+            patch: staged.patch,
+            meta: {
+              applied_from_staged_id: staged.staged_id,
+              rework_scope: staged.rework_scope,
+            },
+            reworkScope: staged.rework_scope,
+          };
+        }
+
+        const rework = await buildRegionReworkPatchFromScene(scene, params, {
+          workspaceDir,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          allowedReworkRefs:
+            callerCtx?.callerRole === 'pcb_layout' && callerCtx.boundReworkRefs?.length
+              ? callerCtx.boundReworkRefs
+              : undefined,
+        });
+        const rendered = await renderRegionReworkPng({
+          visual: rework.visual,
+          headerNote: `Rework [${rework.triageStatus}] | Refs:${rework.reworkRefs.length} | Unresolved ${rework.beforeUnresolved}->${rework.afterUnresolved} | Ripped T:${rework.rippedTracks} V:${rework.rippedVias} | Anchors:${rework.boundaryAnchors}`,
+        });
+        const reworkScope: StagedPcbPatchRecord['rework_scope'] = {
+          allowed_refs: rework.reworkRefs,
+          rework_box_mm: rework.reworkBoxMm,
+          triage_status: rework.triageStatus,
+        };
+        const meta: Record<string, unknown> = {
+          triage_status: rework.triageStatus,
+          rework_refs: rework.reworkRefs,
+          rework_box_mm: rework.reworkBoxMm,
+          ripup_mode: rework.ripupMode,
+          moved_parts: rework.movedParts.map((m) => ({
+            ref: m.ref,
+            x_mm: m.xMm,
+            y_mm: m.yMm,
+            rotation_deg: m.rotationDeg,
+            layer: m.layer,
+          })),
+          ...(rework.autoLegalizedRefs.length ? { auto_legalized_refs: rework.autoLegalizedRefs } : {}),
+          ripped_tracks: rework.rippedTracks,
+          ripped_vias: rework.rippedVias,
+          preserved_exterior_stubs: rework.preservedExteriorStubs,
+          boundary_anchors: rework.boundaryAnchors,
+          routed_segments: rework.routedSegments,
+          added_vias: rework.addedVias,
+          before_unresolved: rework.beforeUnresolved,
+          after_unresolved: rework.afterUnresolved,
+          unresolved: rework.unresolved,
+          ...(rework.blockingOutsideNets.length ? { blocking_outside_nets: rework.blockingOutsideNets } : {}),
+          ...(rework.suggestedExpandMm ? { suggested_expand_mm: rework.suggestedExpandMm } : {}),
+          ...(rework.hotspotsMm.length ? { hotspots_mm: rework.hotspotsMm } : {}),
+          ...(rework.nudgeProposalsMm.length ? { nudge_proposals_mm: rework.nudgeProposalsMm } : {}),
+          ...(rework.validationErrors.length ? { validation_errors: rework.validationErrors } : {}),
+          ...(rework.validationWarnings.length ? { validation_warnings: rework.validationWarnings } : {}),
+          duration_ms: rework.durationMs,
+        };
+        if (!rework.ok) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              ok: false,
+              message: `L1 离线几何/铜皮碰撞校验未通过（未执行 3D 重布与落盘）：${rework.validationErrors.slice(0, 3).join('；')}`,
+              ...meta,
+            },
+            meta,
+            previewPngBase64: rendered?.pngBase64,
+            reworkScope,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: rework.patch,
+          meta,
+          previewPngBase64: rendered?.pngBase64,
+          reworkScope,
+        };
+      }
+      case 'route.joint_reroute': {
+        const jr = await buildJointReroutePatchFromScene(scene, params, {
+          workspaceDir,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+        });
+        const meta: Record<string, unknown> = {
+          improved: jr.improved,
+          target_nets: jr.targetNets,
+          ripped_blocking_nets: jr.rippedBlockingNets,
+          ripped_tracks: jr.rippedTracks,
+          ripped_vias: jr.rippedVias,
+          routed_segments: jr.routedSegments,
+          added_vias: jr.addedVias,
+          before_unresolved: jr.beforeUnresolved,
+          after_unresolved: jr.afterUnresolved,
+          ...(jr.regressedBlockingNets.length ? { regressed_blocking_nets: jr.regressedBlockingNets } : {}),
+          unresolved: jr.unresolved,
+          ...(jr.hotspotsMm.length ? { hotspots_mm: jr.hotspotsMm } : {}),
+          ...(jr.nudgeProposalsMm.length ? { nudge_proposals_mm: jr.nudgeProposalsMm } : {}),
+          ...(jr.recommendedReworkRefs.length ? { recommended_rework_refs: jr.recommendedReworkRefs } : {}),
+          recommended_next_step: jr.recommendedNextStep,
+          duration_ms: jr.durationMs,
+        };
+        if (!jr.improved) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              ok: jr.beforeUnresolved === 0,
+              status: jr.beforeUnresolved === 0 ? 'already_routed' : 'no_monotonic_improvement',
+              message: jr.recommendedNextStep,
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return {
+          resultKind: 'patch',
+          patch: jr.patch,
+          meta,
+        };
+      }
+      case 'analyze.congestion_probe': {
+        const probe = await runCongestionProbeOnScene(scene, params, {
+          workspaceDir,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+        });
+        return {
+          resultKind: 'analyze',
+          analysis: {
+            degraded: probe.degraded,
+            ...(probe.degraded_reason ? { degraded_reason: probe.degraded_reason } : {}),
+            probe_mode: true,
+            rescue_state: probe.rescueState,
+            total_nets_probed: probe.totalNetsProbed,
+            total_connections: probe.totalConnections,
+            routed_connections: probe.routedConnections,
+            unresolved_count: probe.unresolvedCount,
+            unresolved_nets: probe.unresolvedNets,
+            unresolved: probe.unresolved,
+            hotspots_mm: probe.hotspotsMm,
+            ...(probe.padSealingCandidates.length
+              ? { pad_sealing_candidates: probe.padSealingCandidates }
+              : {}),
+            nudge_proposals_mm: probe.nudgeProposalsMm,
+            recommended_rework_refs: probe.recommendedReworkRefs,
+            recommendation: probe.recommendation,
+            duration_ms: probe.durationMs,
+          },
         };
       }
       case 'via.nudge_off_pad': {
@@ -1322,6 +1782,16 @@ return {
       case 'pour.gnd_plane': {
         const patch = buildGndPlanePourPatch(scene, params);
         return { resultKind: 'patch', patch };
+      }
+      case 'coil.planar_spiral': {
+        const generated = await buildPlanarCoilPatchFromScene(scene, params);
+        const { patch, previewPngBase64, ...meta } = generated;
+        return {
+          resultKind: 'patch',
+          patch,
+          ...(previewPngBase64 ? { previewPngBase64 } : {}),
+          meta,
+        };
       }
       case 'silk.auto_designators': {
         const lockedSet = args.patchService.resolveLockedRefs(scene, workspaceDir);
@@ -2214,6 +2684,7 @@ return {
     applied?: boolean;
     checkpoint_id?: string;
     canvas_result?: Record<string, unknown>;
+    semantic_diff?: PcbSemanticDiff;
     preview_png_base64?: string;
     visual_legend?: {
       width_px: number;
@@ -2396,7 +2867,14 @@ return {
       validation_ok: validation.ok,
       validation_errors: validation.errors,
       ...(stagedId ? { staged_id: stagedId } : {}),
-      ...(req.apply === true ? { applied, checkpoint_id: checkpointId, canvas_result: canvasResult } : {}),
+      ...(req.apply === true
+        ? {
+            applied,
+            checkpoint_id: checkpointId,
+            canvas_result: canvasResult,
+            ...(applied ? { semantic_diff: buildPatchSemanticDiff(scene, patch) } : {}),
+          }
+        : {}),
       ...(rendered
         ? {
             preview_png_base64: rendered.pngBase64,
@@ -2436,14 +2914,15 @@ return {
     const movedRefSet = new Set((patch.moveParts ?? []).map((m) => normalizeRefKey(m.ref)));
 
     // Two-pass DNP + active ref collection so cross-module & top-level DNP is never leaked into active refs
-    const dnpSet = new Set<string>();
-    for (const p of scene.parts) {
-      if (p.addIntoBom === false) dnpSet.add(normalizeRefKey(p.ref));
-    }
-    for (const r of brief?.dnp_refs ?? []) dnpSet.add(normalizeRefKey(r));
+    const briefDnpSet = new Set<string>();
+    for (const r of brief?.dnp_refs ?? []) briefDnpSet.add(normalizeRefKey(r));
     const briefModules = brief?.modules ?? [];
     for (const mod of briefModules) {
-      for (const r of mod.dnp_refs ?? []) dnpSet.add(normalizeRefKey(r));
+      for (const r of mod.dnp_refs ?? []) briefDnpSet.add(normalizeRefKey(r));
+    }
+    const dnpSet = new Set<string>([...briefDnpSet]);
+    for (const p of scene.parts) {
+      if (p.addIntoBom === false) dnpSet.add(normalizeRefKey(p.ref));
     }
     const expectedActiveRefs = new Set<string>();
     const allBriefRefs = new Set<string>([...dnpSet]);
@@ -2473,13 +2952,24 @@ return {
       warnings.push(`沙箱方案尚未覆盖 ${unplacedActiveRefs.length} 颗活动器件（如锁定件或未成块件）：${unplacedActiveRefs.slice(0, 12).join(', ')}`);
     }
 
-    // Catch phantom moved refs AND illegally placed DNP refs!
+    // Catch phantom moved refs (not present on live PCB, e.g. add_into_pcb=false virtual parts or typos).
+    // Real PCB-resident DNP footprints (addIntoBom=false, already imported with copper pads on PCB, e.g.
+    // J2 backup CR2032, Y1/C15/C16 optional crystal, C28 NFC trim cap) ARE allowed to be placed cleanly
+    // inside the board via moveParts — moveParts preserves their addIntoBom=false BOM exclusion untouched!
     const phantomRefs: string[] = [];
     const placedDnpRefs: string[] = [];
+    const bomDriftDnpRefs: string[] = [];
     for (const m of patch.moveParts ?? []) {
       const k = normalizeRefKey(m.ref);
-      if (!pcbByKey.has(k)) phantomRefs.push(m.ref);
-      else if (dnpSet.has(k)) placedDnpRefs.push(m.ref);
+      const pcbPart = pcbByKey.get(k);
+      if (!pcbPart) {
+        phantomRefs.push(m.ref);
+      } else if (dnpSet.has(k)) {
+        placedDnpRefs.push(m.ref);
+        if (briefDnpSet.has(k) && pcbPart.addIntoBom === true) {
+          bomDriftDnpRefs.push(m.ref);
+        }
+      }
     }
     for (const d of patch.moveDesignators ?? []) {
       const k = normalizeRefKey(d.ref);
@@ -2488,8 +2978,10 @@ return {
     if (phantomRefs.length > 0) {
       errors.push(`沙箱补丁引用了实板不存在的位号：${phantomRefs.slice(0, 10).join(', ')}`);
     }
-    if (placedDnpRefs.length > 0) {
-      errors.push(`沙箱补丁违规移动了 DNP 不焊器件：${placedDnpRefs.slice(0, 10).join(', ')}`);
+    if (bomDriftDnpRefs.length > 0) {
+      warnings.push(
+        `以下原理图简报标记为 DNP 不焊的预留件在实板 PCB 上仍为 addIntoBom=true，请核对 BOM 不焊属性（正常允许板内摆焊盘）：${bomDriftDnpRefs.slice(0, 10).join(', ')}`,
+      );
     }
 
     // Check copper net names against known PCB/brief nets
@@ -2644,7 +3136,18 @@ return {
         for (const pw of pb.partsWorld) owned.add(normalizeRefKey(pw.ref));
       }
       const staticObs = scene.parts
-        .filter((p) => p.addIntoBom !== false && !owned.has(normalizeRefKey(p.ref)))
+        .filter((p) => {
+          if (owned.has(normalizeRefKey(p.ref))) return false;
+          if (p.addIntoBom !== false) return true;
+          // Show in-board electrical DNP footprints (real copper pads!) as static obstacles too
+          return (
+            p.pins.length > 0 &&
+            p.bounds.maxXNm > scene.board.minXNm &&
+            p.bounds.minXNm < scene.board.maxXNm &&
+            p.bounds.maxYNm > scene.board.minYNm &&
+            p.bounds.minYNm < scene.board.maxYNm
+          );
+        })
         .map((p) => ({
           minX: r4(p.bounds.minXNm / 1e6),
           minY: r4(p.bounds.minYNm / 1e6),
@@ -2776,6 +3279,7 @@ return {
       return {
         ...res,
         ...(res.checkpointId ? { checkpoint_id: res.checkpointId } : {}),
+        ...(res.ok ? { semantic_diff: buildPatchSemanticDiff(scene, staged.patch) } : {}),
         staged_id: staged.staged_id,
       };
     } catch (err) {
@@ -2808,6 +3312,7 @@ return {
     read_only?: boolean;
     block_id?: string;
     boundModuleId?: string;
+    boundReworkRefs?: string[];
     apply?: boolean;
     include_patch?: boolean;
     timeout_ms?: number;
@@ -2979,6 +3484,7 @@ return {
             checkpoint_id: applied.checkpointId,
             validation: applied.validation,
             canvas_result: applied.canvasResult,
+            ...(applied.ok ? { semantic_diff: buildPatchSemanticDiff(scene, sb.patchDraft) } : {}),
             patch: sb.patchDraft,
             ...(applied.error ? { error: applied.error } : {}),
           };
@@ -3107,7 +3613,14 @@ return {
         (runtime.kind === 'block' || runtime.builtin_key === 'analyze.micro_judge') && requestedBlockId
           ? { ...params, block_id: requestedBlockId }
           : params;
-      const out = await executeBuiltinTool(runtime.builtin_key ?? toolId, scene, effectiveParams, req.workspaceDir, req.session);
+      const out = await executeBuiltinTool(
+        runtime.builtin_key ?? toolId,
+        scene,
+        effectiveParams,
+        req.workspaceDir,
+        req.session,
+        { callerRole: req.callerRole, boundReworkRefs: req.boundReworkRefs },
+      );
       toolStore.recordUsage(toolId, true);
       if (out.resultKind === 'block' && out.block) {
         const netMeta = projectNetMetaFromBrief(req.workspaceDir);
@@ -3194,6 +3707,7 @@ return {
             checkpoint_id: applied.checkpointId,
             validation: applied.validation,
             canvas_result: applied.canvasResult,
+            ...(applied.ok ? { semantic_diff: buildPatchSemanticDiff(scene, out.patch) } : {}),
             meta: out.meta,
             patch: out.patch,
             ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
@@ -3208,6 +3722,7 @@ return {
           validation_errors: val.errors,
           patch_summary: val.summary,
           patch: out.patch,
+          ...(out.reworkScope ? { rework_scope: out.reworkScope } : {}),
         });
         return {
           ok: val.ok,

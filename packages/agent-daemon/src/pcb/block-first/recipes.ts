@@ -1,5 +1,6 @@
 import type { BuiltinPcbToolDef } from '../../tools/toolLibraryStore.js';
 import type { MacroPriorSummary } from '../blockMacroPacker.js';
+import { PLANAR_COIL_SANDBOX_RECIPE_JS } from '../coilGenerator.js';
 import type { PlacedModuleBlock } from '../moduleBlock.js';
 import type { PcbPatch, validatePcbPatchOffline } from '../pcbPatch.js';
 
@@ -25,6 +26,11 @@ export interface StagedPcbPatchRecord {
   patch: PcbPatch;
   placed_blocks?: PlacedModuleBlock[];
   macro_prior?: MacroPriorSummary;
+  rework_scope?: {
+    allowed_refs: string[];
+    rework_box_mm: { min_x: number; min_y: number; max_x: number; max_y: number };
+    triage_status: string;
+  };
 }
 
 export function assertValidStagedId(stagedId: string): string {
@@ -849,6 +855,142 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     returns_spec: 'PcbPatch（addPours + rebuildCopper: true）',
   },
   {
+    tool_id: 'coil.planar_spiral',
+    kind: 'patch',
+    category: 'routing',
+    title: 'PCB 平面螺旋线圈生成器（NFC 13.56MHz / Qi 无线充电 / RFID / 平面电感）',
+    summary:
+      '一键生成矩形/圆角矩形/跑道/圆形/椭圆/六角/八角平面螺旋 PCB 线圈，支持 1~8 层同向增磁串联（Series-Aiding）、单层自动背面回桥与防短路错位过孔、Qi 大电流多过孔并联、3D Neumann 局部电感精确求解、按目标电感或 NFC 芯片内部电容 C_chip 自动寻匝、全层禁铺铜防涡流区域（addRegions）及高清预览图 PNG',
+    tags: [
+      'coil',
+      'nfc',
+      'qi',
+      'wpc',
+      'wireless',
+      'charging',
+      'rfid',
+      'inductor',
+      'spiral',
+      'antenna',
+      '13.56mhz',
+      'planar',
+      'keepout',
+      '线圈',
+      '无线充电',
+      '天线',
+      '平面电感',
+    ],
+    builtin_key: 'coil.planar_spiral',
+    script_source: PLANAR_COIL_SANDBOX_RECIPE_JS,
+    params_schema: {
+      type: 'object',
+      properties: {
+        preset: {
+          type: 'string',
+          enum: ['nfc_13m56', 'qi_rx', 'wireless_charging_rx', 'qi_tx', 'wireless_charging_tx', 'rfid_125khz', 'custom'],
+          description:
+            '工程预设：nfc_13m56（13.56MHz NFC 圆角矩形天线，目标≈2.0µH）、qi_rx / wireless_charging_rx（Qi 无线充接收圆盘双层线圈，目标≈10µH）、qi_tx / wireless_charging_tx（WPC A11 发射圆盘双层线圈，目标≈6.3µH）、rfid_125khz（125kHz 密绕线圈）、custom',
+        },
+        shape: {
+          type: 'string',
+          enum: ['rect', 'rounded_rect', 'racetrack', 'circle', 'ellipse', 'octagon', 'hexagon'],
+          description: '线圈几何形状（NFC 常用 rounded_rect/rect/octagon；Qi 无线充电常用 circle/racetrack/ellipse）',
+        },
+        net: { type: 'string', description: '线圈归属网络名（省略时优先继承 connect_start_pad 网络，否则按预设如 NFC_ANT / WPC_COIL）' },
+        center_x_mm: { type: 'number', description: '线圈中心 X 坐标 mm（省略时默认当前板框中心）' },
+        center_y_mm: { type: 'number', description: '线圈中心 Y 坐标 mm（省略时默认当前板框中心）' },
+        outer_width_mm: { type: 'number', description: '外框总宽 mm（如 NFC 40、Qi Tx 43）' },
+        outer_height_mm: { type: 'number', description: '外框总高 mm（circle 时与 outer_width_mm 相等）' },
+        outer_diameter_mm: { type: 'number', description: '外径简写 mm（同时设置 outer_width_mm 与 outer_height_mm）' },
+        corner_radius_mm: { type: 'number', description: '圆角半径 mm（rounded_rect 有效；racetrack 自动取短边一半）' },
+        corner_style: { type: 'string', enum: ['chamfer', 'arc', 'sharp'], description: 'rect 拐角风格，默认 chamfer（45° 倒角）' },
+        turns: { type: 'number', description: '每层匝数（省略时自动根据 target_inductance_uh 或 chip_capacitance_pf 寻优）' },
+        target_inductance_uh: { type: 'number', description: '目标总电感 µH（省略 turns 时自动寻匝，如 NFC 2.0、Qi A11 6.3、Qi Rx 10.0）' },
+        chip_capacitance_pf: {
+          type: 'number',
+          description: 'NFC/RFID 标签芯片内部调谐电容 C_chip (pF)，如 ST25DV=28.5、NTAG213=50、NT3H2111=23.5、MIFARE=17；传入且省 turns 时自动计入线圈寄生电容求解谐振匝数',
+        },
+        external_capacitance_pf: { type: 'number', description: '额外外部并联电容 pF（配合 chip_capacitance_pf 使用，默认 0）' },
+        freq_mhz: { type: 'number', description: '工作/谐振频率 MHz（NFC 默认 13.56；Qi Rx 默认 0.15；Qi Tx/RFID 默认 0.125）' },
+        track_width_mm: { type: 'number', description: '铜线宽 mm（NFC 常用 0.3~0.6；Qi 无线充常用 0.5~1.0）' },
+        track_spacing_mm: { type: 'number', description: '相邻匝边到边间距 mm（常用 0.2~0.4）' },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '串联增磁铜层序列表，如 [1]（单层+背面回桥）、[1, 2]（双层同向串联）、[1, 15, 16, 2]（4层同向串联，自动在空心区/外圈错位落过孔防通孔短路）',
+        },
+        bridge_layer: { type: 'number', description: '单层/奇数层线圈的背面回桥铜层（默认顶层线圈走底层 2，底层线圈走顶层 1）' },
+        return_bridge: { type: 'boolean', description: '奇数层线圈是否自动从中心打孔拉直线回桥到馈电口 T2（默认 true；芯片放在线圈正中时可设 false）' },
+        feed_side: { type: 'string', enum: ['S', 'N', 'E', 'W'], description: '双端口 T1/T2 馈电开口朝向，默认 S（下边）' },
+        rotation_deg: { type: 'number', description: '可选：任意逆时针旋转角度（度，覆盖 feed_side）' },
+        terminal_spacing_mm: { type: 'number', description: '馈电口 T1/T2 中心距 mm' },
+        lead_length_mm: { type: 'number', description: '馈电端伸出外圈的直引线长度 mm（默认 1.5）' },
+        via_hole_mm: { type: 'number', description: '换层过孔钻孔内径 mm（默认 0.30）' },
+        via_diameter_mm: { type: 'number', description: '换层过孔外径 mm（默认 0.60）' },
+        via_count: { type: 'number', description: '每处换层并联过孔数（1~4；NFC 默认 1，Qi 无线充默认 2~3 以承载 1A+ 大电流）' },
+        copper_oz: { type: 'number', description: '外层铜厚 oz（默认 1.0；Qi 无线充可设 2.0）' },
+        board_thickness_mm: { type: 'number', description: '板厚 mm（默认 1.6，用于精确 3D 层间互感 k 与层间寄生电容估算）' },
+        add_keepout: { type: 'boolean', description: '是否自动创建全层禁铺铜/禁内电层区域 addRegions([6,7,8]) 防止铺地铜产生涡流，默认 true' },
+        keepout_margin_mm: { type: 'number', description: '禁铺铜区相对线圈外缘外扩净距 mm（NFC 默认 2.0，Qi 默认 1.5）' },
+        lock_tracks: { type: 'boolean', description: '是否锁定生成的线圈走线，默认 false' },
+        connect_start_pad: {
+          type: 'object',
+          properties: { ref: { type: 'string' }, pin: { type: 'string' } },
+          description: '可选：起点连接焊盘 { ref, pin }，用于自动朝向对齐、继承网络名并检测异网短路风险',
+        },
+        connect_end_pad: {
+          type: 'object',
+          properties: { ref: { type: 'string' }, pin: { type: 'string' } },
+          description: '可选：终点连接焊盘 { ref, pin }，用于自动检测异网直流短路风险',
+        },
+      },
+    },
+    examples: [
+      {
+        title: '13.56 MHz NFC 圆角矩形天线（自动寻匝命中 2.0 µH + 全层禁铺铜）',
+        params: {
+          preset: 'nfc_13m56',
+          shape: 'rounded_rect',
+          outer_width_mm: 42,
+          outer_height_mm: 28,
+          corner_radius_mm: 3.0,
+          target_inductance_uh: 2.0,
+          layers: [1],
+          feed_side: 'S',
+        },
+      },
+      {
+        title: 'ST25DV 无源 NFC 标签（按芯片 28.5 pF 内部电容自动求解 13.56 MHz 谐振匝数）',
+        params: {
+          preset: 'nfc_13m56',
+          shape: 'rounded_rect',
+          outer_width_mm: 35,
+          outer_height_mm: 25,
+          chip_capacitance_pf: 28.5,
+          layers: [1, 2],
+        },
+      },
+      {
+        title: 'Qi 无线充电发射圆盘双层线圈（WPC A11 风格 43mm OD · 6.3 µH · 3 孔并联）',
+        params: {
+          preset: 'qi_tx',
+          shape: 'circle',
+          outer_diameter_mm: 43,
+          target_inductance_uh: 6.3,
+          track_width_mm: 0.8,
+          track_spacing_mm: 0.25,
+          layers: [1, 2],
+          via_count: 3,
+          copper_oz: 2,
+        },
+      },
+    ],
+    notes:
+      '核心物理铁律：1) 多层线圈必须保持各层电流环绕方向一致（CCW 入 + CCW 出 = 同向增磁 M>0）；2) 线圈本体与中心孔径上下所有铜层严禁铺地铜/内电层（默认已自动生成 addRegions([6,7,8]) 禁铺铜区防涡流）；3) 平面铜线圈在直流下为单导体，若原理图两端网络名不同需通过 2 脚线圈封装、0Ω/Net-Tie 或对称中点串容过渡避免 DRC 短路；4) 可传 include_source=true 查看沙盒自定义线圈教学范例。',
+    returns_spec:
+      'PcbPatch（addVias + addTracks + addRegions 禁铺铜区 + 可选 rebuildCopper）+ 精确 3D Neumann 电磁报告（L/Rdc/Rac/Q/Cp/f_SRF/Cres/IPC-2152 载流）+ 双端口 T1/T2 坐标 + 碰撞审计 + 高清预览 PNG',
+  },
+  {
     tool_id: 'silk.auto_designators',
     kind: 'patch',
     category: 'silkscreen',
@@ -1048,6 +1190,125 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       },
     },
     returns_spec: 'BottleneckAnalysisResult（status, widestClearanceMm, bottleneckPoint, blockers[], chokepointBlockers[], sourcePadBlockers[], recommendation）',
+  },
+  {
+    tool_id: 'place.rework_region',
+    kind: 'patch',
+    category: 'block_pack',
+    title: '实板原地局部沙盘返工（区外冻结 + 大胆拆封死线 + 边界锚点续接 + 批量挪件 + 3D重布）',
+    summary:
+      '将当前已落盘/已布线的实板切入内存沙盘，冻结手术区外的所有邻居器件、板框与完好走线，自动大胆拆除区内封死逃逸的旧铜线/过孔（region_clip 默认精确裁剪边界并生成同层边界锚点无缝续接），支持批量挪件/旋转/翻面/自动防碰撞合法化 + Rust 3D 联合重布 + 局部高清预览图；pcb_layout 在热区返工模式下仅限 apply=false 产出暂存单 staged_id，pcb_floorplan 可传 apply_staged_id 一次原子落盘（带无损 undo）',
+    tags: ['place', 'rework', 'sandbox', 'region', 'ripup', 'reroute', 'move', 'legalize', '原地沙盘', '局部返工', '拆线挪件'],
+    builtin_key: 'place.rework_region',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '可动热区器件位号清单（如 ["U1","C10","C11","C12","R8","Y1"]）' },
+        moves: {
+          type: 'array',
+          description: '批量器件位姿调整列表（支持绝对坐标 x_mm/y_mm 或相对偏移 dx_mm/dy_mm、rotation_deg、layer: 1|2）',
+          items: {
+            type: 'object',
+            required: ['ref'],
+            properties: {
+              ref: { type: 'string' },
+              x_mm: { type: 'number' },
+              y_mm: { type: 'number' },
+              dx_mm: { type: 'number' },
+              dy_mm: { type: 'number' },
+              rotation_deg: { type: 'number' },
+              layer: { type: 'number', enum: [1, 2] },
+            },
+          },
+        },
+        anchor_ref: { type: 'string', description: '可选：热区中心主器件（配合 radius_mm 自动收集周边可动件，或配合 auto_spread_from_anchor_mm 拉宽引脚逃逸走廊）' },
+        radius_mm: { type: 'number', description: '围绕 anchor_ref 自动框选热区半径 mm，默认 8' },
+        region_mm: {
+          type: 'object',
+          description: '可选：显式指定手术区边界框 { min_x, min_y, max_x, max_y }（mm）',
+          properties: { min_x: { type: 'number' }, min_y: { type: 'number' }, max_x: { type: 'number' }, max_y: { type: 'number' } },
+        },
+        margin_mm: { type: 'number', description: '手术区在动件外包络之外的裁剪余量 mm，默认 1.5' },
+        ripup_mode: {
+          type: 'string',
+          enum: ['region_clip', 'affected_nets', 'none'],
+          description: '拆线力度：region_clip（默认，大胆裁剪拆除手术区内全部非锁定走线/过孔并在边界锚点无缝续接）/ affected_nets（整网拆受影响网络）/ none',
+        },
+        extra_ripup_nets: { type: 'array', items: { type: 'string' }, description: '可选：额外强制整网拆除参与联合重布的挡路网络名列表' },
+        ripup_gnd: { type: 'boolean', description: '是否同时拆除区内 GND 走线/过孔（未铺铜时默认 true；已铺地铜时自动 rebuildCopper）' },
+        auto_spread_from_anchor_mm: { type: 'number', description: '可选：自动将紧贴 anchor_ref 引脚排的小阻容向外拉宽至该最小净距（mm，如 1.2~1.8）' },
+        auto_legalize: { type: 'boolean', description: '可选：设为 true 自动迭代推开区内重叠器件至 0 碰撞' },
+        legalize_gap_mm: { type: 'number', description: 'auto_legalize 器件最小间隙 mm，默认 0.25' },
+        skip_route: { type: 'boolean', description: '仅验证摆件与拆线不跑 3D 重布，默认 false' },
+        apply_staged_id: { type: 'string', description: '仅 pcb_floorplan 可用：校验实板 scene_stamp 无漂移后，一键原子落盘由 pcb_layout 或先前沙盘推演生成的 place.rework_region 暂存单 ID' },
+        layers: { type: 'array', items: { type: 'number' }, description: '可选：限定重布铜层列表（省略时自动读取全部启用可布层）' },
+        net_widths_mm: { type: 'object', description: '可选：按网络名覆写线宽 mm' },
+        net_clearances_mm: { type: 'object', description: '可选：按网络名覆写间距 mm' },
+        corner_style: { type: 'string', enum: ['chamfer45', 'bezier', 'none'], description: '走线平滑风格，默认 chamfer45' },
+        timeout_ms: { type: 'number', description: '重布超时 ms，默认 35000' },
+      },
+    },
+    returns_spec: 'staged_id + triage_status(solved|partial|boundary_blocked|physically_infeasible) + before/after未通数 + blocking_outside_nets[] + 局部高清预览 PNG',
+    examples: [
+      {
+        title: '沙盘推演 U1 热区：大胆裁剪旧线 + 外推紧贴阻容 + 自动合法化 + 联合重布',
+        params: {
+          anchor_ref: 'U1',
+          refs: ['U1', 'C10', 'C11', 'C12', 'R8'],
+          ripup_mode: 'region_clip',
+          auto_spread_from_anchor_mm: 1.5,
+          auto_legalize: true,
+        },
+      },
+      { title: '一键原子落盘已验真返工暂存单', params: { apply_staged_id: 'staged_xxx' } },
+    ],
+  },
+  {
+    tool_id: 'route.joint_reroute',
+    kind: 'patch',
+    category: 'routing',
+    title: '自动识别挡路网并拆线联合协商重布（零回归门禁）',
+    summary:
+      '针对当前未通飞线，自动筛出穿过其瓶颈/逃逸口的 Top-K 已布阻挡网络，在内存沙盘中将“阻挡网 + 未通网”一起拆除并交给 Rust 8 轮 PathFinder 联合协商重布；仅当零回归且未通数严格下降时才允许落盘，否则返回拥堵热点与建议改用 place.rework_region 的器件清单',
+    tags: ['route', 'reroute', 'ripup', 'joint', 'pathfinder', 'deadlock', '联合重布', '拆挡路网'],
+    builtin_key: 'route.joint_reroute',
+    params_schema: {
+      type: 'object',
+      properties: {
+        target_nets: { type: 'array', items: { type: 'string' }, description: '待解救的未通网络名列表（省略时自动扫描全板所有当前未通非地网）' },
+        blocking_nets: { type: 'array', items: { type: 'string' }, description: '可选：显式指定需一并拆除联合协商的挡路网络名列表' },
+        max_blocking_nets: { type: 'number', description: '自动抽取的挡路网数量上限（1~12），默认 5' },
+        search_radius_mm: { type: 'number', description: '飞线周边搜寻挡路网半径 mm，默认 4.0' },
+        ripup_target_nets: { type: 'boolean', description: '是否同时拆除目标网已有半截铜线重新全局协商，默认 true' },
+        layers: { type: 'array', items: { type: 'number' }, description: '可选：允许布线的铜层列表' },
+        net_widths_mm: { type: 'object', description: '可选：按网络名覆写线宽 mm' },
+        net_clearances_mm: { type: 'object', description: '可选：按网络名覆写间距 mm' },
+        corner_style: { type: 'string', enum: ['chamfer45', 'bezier', 'none'], description: '走线平滑风格，默认 chamfer45' },
+        timeout_ms: { type: 'number', description: '联合重布超时 ms，默认 45000' },
+      },
+    },
+    returns_spec: 'improved、ripped_blocking_nets[]、before/after未通数、regressed_blocking_nets[]、hotspots_mm[] 与 recommended_rework_refs[]',
+  },
+  {
+    tool_id: 'analyze.congestion_probe',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '零落盘全板内存试跑与拥堵热图探针',
+    summary:
+      '不修改实板任何铜皮，在内存里快速试跑全部（或指定）非地网络的 Rust 3D PathFinder，直接输出未通死点清单、拥堵热点坐标（hotspots_mm）、器件推挤建议（nudge_proposals_mm）及推荐送入 place.rework_region / pcb_layout 的热区器件清单',
+    tags: ['analyze', 'congestion', 'probe', 'heatmap', 'dryrun', '预演', '拥堵热图', '防死锁'],
+    builtin_key: 'analyze.congestion_probe',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: { type: 'array', items: { type: 'string' }, description: '可选：指定试跑网络列表（省略时自动探测全板全部非地多焊盘网络）' },
+        layers: { type: 'array', items: { type: 'number' }, description: '可选：限定铜层列表' },
+        track_width_mm: { type: 'number', description: '默认线宽 mm，默认 0.15' },
+        clearance_mm: { type: 'number', description: '默认间距 mm，默认 0.15' },
+        timeout_ms: { type: 'number', description: '探测超时 ms，默认 25000' },
+      },
+    },
+    returns_spec: 'rescue_state、routed/total、unresolved_nets[]、hotspots_mm[]、nudge_proposals_mm[]、recommended_rework_refs[] 与 recommendation',
   },
   // ---- Built-in High-Frequency EasyEDA CLI Recipes (kind = 'cli_script') ----
   {

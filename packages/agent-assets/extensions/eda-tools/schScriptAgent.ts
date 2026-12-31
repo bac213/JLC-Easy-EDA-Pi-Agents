@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  applyDirectNetsToCurrentBlock,
   blockWork, current, describe, guardConnect, guardPlace, guardSandbox, invalidate, lockedInput, nextParts, pending, readyForCheck, recordCommit, recordConnect,
   recordPlace, reconcilePlacement, reviewed, reviewRefs, schedule, type Queue, type ReviewMode,
 } from "./schBlocks";
@@ -341,14 +342,30 @@ export function registerSchScript(
   }
 
   return {
-    // Edits can invalidate an earlier block even when the receipt is lost; skip invalidation for pure visual frame/text edits.
+    // Edits can invalidate an earlier block even when the receipt is lost; skip invalidation for pure visual
+    // frame/text edits OR pure pre-write transport/session failures (SESSION_DEAD) that never touched the canvas.
     mutate(endpoint: string, body: Data, timeout: number, call: Call) {
       return exclusive(call, async (_, q, commit) => {
-        if (q && !isCosmeticOnlyMutation(endpoint, body) && (q.progress.index > 0 || q.progress.placed.length)) {
+        const shouldInvalidate = Boolean(
+          q && !isCosmeticOnlyMutation(endpoint, body) && (q.progress.index > 0 || q.progress.placed.length),
+        );
+        let result: Data;
+        try {
+          result = await post(endpoint, body, timeout, call.signal) as Data;
+        } catch (err) {
+          if (shouldInvalidate && q) {
+            invalidate(q, "图面已编辑，请用 reviewed 核对已施工的全部网络。");
+            commit(q);
+          }
+          throw err;
+        }
+        const errText = typeof result?.error === "string" ? result.error : "";
+        const isPureSessionDeadFailure =
+          result?.ok === false && /SESSION_DEAD|render is gone|未检测到|未发现活跃/i.test(errText);
+        if (shouldInvalidate && q && !isPureSessionDeadFailure) {
           invalidate(q, "图面已编辑，请用 reviewed 核对已施工的全部网络。");
           commit(q);
         }
-        const result = await post(endpoint, body, timeout, call.signal) as Data;
         return { ...result, ...(q ? { block: describe(q) } : {}) };
       });
     },
@@ -444,17 +461,37 @@ export function registerSchScript(
           return { ok: true, block: describe(q), restored: true };
         }
         if (action === "status") {
-          return q
-            ? { ok: true, has_plan: true, block: describe(q) }
-            : {
-                ok: true,
-                has_plan: false,
-                block: {
-                  total: 0,
-                  phase: "none",
-                  next: "尚未建立分块计划，请先调用 eda_sch_place(preview_only=true, direct_nets=[...]) 预览并生成分块计划。",
-                },
-              };
+          if (!q) {
+            return {
+              ok: true,
+              has_plan: false,
+              block: {
+                total: 0,
+                phase: "none",
+                next: "尚未建立分块计划，请先调用 eda_sch_place(preview_only=true, direct_nets=[...]) 预览并生成分块计划。",
+              },
+            };
+          }
+          // Self-heal partial placement drift (e.g. a part like C1 landed during a SESSION_DEAD commit):
+          // when status is queried on a partially-placed active block, silently reconcile against the live canvas.
+          if (current(q) && q.progress.placed.length > 0 && pending(q).length > 0) {
+            try {
+              const live = await post("/api/eda/inspect/schematic", { target_page: call.page, limit: 120 }, 30000, call.signal) as Data;
+              const prevPlacedCount = q.progress.placed.length;
+              const err = reconcilePlacement(q, live, page, page === pageKey(boundPage) ? uuid : "");
+              if (!err && q.progress.placed.length > prevPlacedCount) {
+                if (!pending(q).length) {
+                  delete q.progress.review;
+                  delete q.progress.recheck;
+                }
+                commit(q);
+                return { ok: true, has_plan: true, reconciled_from_canvas: true, block: describe(q) };
+              }
+            } catch {
+              // Non-fatal: return current local queue status
+            }
+          }
+          return { ok: true, has_plan: true, block: describe(q) };
         }
         if (action && (params.preview_only || params.notes || params.region_box || (action !== "place" && action !== "sandbox" && action !== "commit" && params.components?.length))) {
           return failure("block_action 请单独调用，不与预览、器件或注释混用。", q);
@@ -475,6 +512,8 @@ export function registerSchScript(
           }
           const err = guardSandbox(q, params.components, params.block_id);
           if (err) return failure(err, q);
+          const dnRes = applyDirectNetsToCurrentBlock(q, params.direct_nets);
+          if (dnRes.promoted.length > 0) commit(q);
           const overrides = params.components?.map(c => ({
             ref: c.ref,
             ...(typeof c.x === "number" ? { x: c.x } : {}),
@@ -497,7 +536,12 @@ export function registerSchScript(
             cwd: call.cwd,
           }, 60000, call.signal) as Data;
           updateTelemetry(page, q, "sandbox", sbResult);
-          return { ...sbResult, block: describe(q) };
+          return {
+            ...sbResult,
+            ...(dnRes.promoted.length > 0 ? { direct_nets_applied: dnRes.promoted } : {}),
+            ...(dnRes.rejectedCrossBlock.length > 0 ? { auto_decoupled_cross_block_nets: dnRes.rejectedCrossBlock } : {}),
+            block: describe(q),
+          };
         }
         if (action === "commit" && q) {
           const b = current(q)!;
@@ -506,6 +550,8 @@ export function registerSchScript(
           }
           const err = guardSandbox(q, params.components, params.block_id);
           if (err) return failure(err, q);
+          const dnRes = applyDirectNetsToCurrentBlock(q, params.direct_nets);
+          if (dnRes.promoted.length > 0) commit(q);
           const overrides = params.components?.map(c => ({
             ref: c.ref,
             ...(typeof c.x === "number" ? { x: c.x } : {}),
@@ -554,7 +600,18 @@ export function registerSchScript(
               q,
             );
           }
-          return failure("已有分块计划，请用 status 查看，勿重置现场。", q);
+          const nothingPlacedYet = q.progress.index === 0 && q.progress.placed.length === 0;
+          const nextDirectNorm = Array.isArray(params.direct_nets)
+            ? [...new Set(params.direct_nets.map(s => s.trim().toUpperCase()).filter(Boolean))].sort()
+            : [];
+          const prevDirectNorm = q.plan.directNets ?? [];
+          const directNetsChanged =
+            nextDirectNorm.length > 0 &&
+            (nextDirectNorm.length !== prevDirectNorm.length ||
+              nextDirectNorm.some((v, idx) => v !== prevDirectNorm[idx]));
+          if (!(nothingPlacedYet && directNetsChanged)) {
+            return failure("已有分块计划，请用 status 查看，勿重置现场。", q);
+          }
         }
         let locked: ReturnType<typeof lockedInput> | undefined;
         if (params.preview_only && task && page === pageKey(boundPage)) {
@@ -580,7 +637,42 @@ export function registerSchScript(
           region_box: params.region_box, notes: params.notes,
         }, 180000, call.signal) as Data;
         if (result.ok !== true) {
-          if (q && parts?.length && !params.preview_only && !result.blocked_by_collision) checkCanvas.add(q);
+          if (q && parts?.length && !params.preview_only) {
+            if (!result.blocked_by_collision) {
+              checkCanvas.add(q);
+            } else {
+              // Self-collision recovery: if a pending ref (e.g. C1) collided with an ALREADY-PLACED copy of itself
+              // on the canvas after a SESSION_DEAD commit, reconcile live canvas right now to break the deadlock!
+              const colText = Array.isArray(result.collisions) ? result.collisions.map(String).join("\n") : "";
+              const pendingSet = new Set(pending(q));
+              const mentionsPending = [...pendingSet].some((ref) =>
+                new RegExp(`\\b${ref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(colText),
+              );
+              if (mentionsPending) {
+                try {
+                  const live = await post("/api/eda/inspect/schematic", { target_page: call.page, limit: 120 }, 30000, call.signal) as Data;
+                  const prevPlacedCount = q.progress.placed.length;
+                  const recErr = reconcilePlacement(q, live, page, page === pageKey(boundPage) ? uuid : "");
+                  if (!recErr && q.progress.placed.length > prevPlacedCount) {
+                    if (!pending(q).length) {
+                      delete q.progress.review;
+                      delete q.progress.recheck;
+                    }
+                    commit(q);
+                    updateTelemetry(page, q, "place", { ok: true });
+                    return {
+                      ok: true,
+                      reconciled_from_canvas: true,
+                      note: "检测到碰撞的待放器件实际上已存在于当前画布，已自动从实板对账认账，可直接继续连线或补放剩余器件。",
+                      block: describe(q),
+                    };
+                  }
+                } catch {
+                  checkCanvas.add(q);
+                }
+              }
+            }
+          }
           if (q) updateTelemetry(page, q, "place", result);
           return { ...result, ...(q ? { block: describe(q) } : {}) };
         }

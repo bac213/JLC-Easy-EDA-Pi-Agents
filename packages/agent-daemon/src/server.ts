@@ -745,6 +745,10 @@ export async function startDaemon(
             : typeof rawEpoch === 'string' && rawEpoch.trim() && Number.isFinite(Number(rawEpoch))
               ? Number(rawEpoch)
               : undefined;
+        const rawReworkRefs = body.reworkRefs ?? body.rework_refs;
+        const reworkRefs = Array.isArray(rawReworkRefs)
+          ? rawReworkRefs.map((s) => String(s ?? '').trim()).filter(Boolean)
+          : undefined;
         const rawTtl = body.ttlMs ?? body.ttl_ms;
         const ttlMs = typeof rawTtl === 'number' && Number.isFinite(rawTtl) ? rawTtl : undefined;
         const issued = agentIdentityRegistry.registerSession({
@@ -753,6 +757,7 @@ export async function startDaemon(
           ...(cwd ? { cwd } : {}),
           ...(targetPage ? { targetPage } : {}),
           ...(moduleId ? { moduleId } : {}),
+          ...(reworkRefs && reworkRefs.length ? { reworkRefs } : {}),
           ...(dispatchEpoch !== undefined ? { dispatchEpoch } : {}),
           ...(ttlMs !== undefined ? { ttlMs } : {}),
         });
@@ -1347,6 +1352,7 @@ export async function startDaemon(
               mode: body.mode === 'viewport' ? 'viewport' : 'full',
               width: typeof body.width === 'number' ? body.width : undefined,
               region,
+              grid: body.grid !== false,
               restore_tab: body.restore_tab !== false,
               cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir,
             }),

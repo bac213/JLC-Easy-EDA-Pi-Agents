@@ -10,7 +10,7 @@ import {
 } from "./runtime";
 
 export const edaPcbToolSearchParams = Type.Object({
-  query: Type.Optional(Type.String({ description: "中英文检索词，如 差分等长 / 环形 LED / 铺铜 / 转板 / 叠层 / 规则" })),
+  query: Type.Optional(Type.String({ description: "中英文检索词，如 差分等长 / NFC 线圈 / 无线充电 / 环形 LED / 铺铜 / 转板 / 叠层 / 规则" })),
   kind: Type.Optional(
     Type.Union(
       [
@@ -40,7 +40,7 @@ export async function executeEdaPcbToolSearch(
 }
 
 export const edaPcbToolSpecParams = Type.Object({
-  tool_id: Type.String({ description: "PCB 脚本工具库工具 ID，如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / via.resize / block.circular_array" }),
+  tool_id: Type.String({ description: "PCB 脚本工具库工具 ID，如 cli.open_or_switch_pcb / cli.import_changes / route.rust_3d / coil.planar_spiral / via.resize / block.circular_array" }),
   include_source: Type.Optional(Type.Boolean({ description: "是否附带脚本源码（用于学习 CLI 教学范例或调试/改写脚本），默认 false" })),
 });
 
@@ -184,6 +184,14 @@ export async function executeEdaPcbToolRun(
   )) as Record<string, unknown>;
   if (isWrite) describeUnconfirmedWrite(result);
   const { preview_png_base64, ...rest } = result ?? {};
+  if (
+    rt.env.agentRole === "pcb_layout" &&
+    rest?.tool_id === "place.rework_region" &&
+    typeof rest?.staged_id === "string" &&
+    rest.staged_id.trim()
+  ) {
+    rt.pcbTurn.lastStagedId = rest.staged_id.trim();
+  }
   if (
     rt.env.agentRole === "pcb_layout" &&
     rt.env.currentSessionId &&

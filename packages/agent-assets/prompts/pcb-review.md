@@ -11,7 +11,7 @@
    - 直接调 **`eda_pcb_patch(action="review_staged", staged_id=...)`**（服务端 Gate 2 硬要求必须先 `review_staged` 才放行 `apply`）一键获取三方核验报告与高清双面色块图；若画布未在 PCB 页，可调只读 `eda_pcb_tool_run(mode="tool", tool_id="cli.open_or_switch_pcb")` 切回 PCB。
 2. **对照实际原理图与物理底线审单（只守 3 条硬底线，不卡形式主义文件）**：
    - 结合 `eda_schematic_summary`、`eda_netlist_query`、`eda_component_pins`、`eda_drc_check`、`eda_pcb_overview`、`eda_pcb_constraints` 与 `.eda-agent/pcb-brief.yaml` 核验：
-     1. **原理图 ↔ 实板 ↔ 沙箱一致性**：零缺失器件、零幽灵位号、DNP 未误摆为活动件、关键网络与引脚归属一致；
+     1. **原理图 ↔ 实板 ↔ 沙箱一致性**：零缺失活动器件、零幽灵位号；已在实板 PCB 上生成封装的 DNP 预留焊盘器件（`addIntoBom=false`，如备选电池座、预留晶振、微调电容位）**允许正常随模块 `moveParts` 摆入板内就位**（`moveParts` 不改 BOM/DNP 属性，绝不可再因移动实板 DNP 预留件而误打回），仅拦截实板不存在的幽灵位号、活动件漏导入或网络归属错误；
      2. **物理与人工锁安全**：`physical_validation.ok === true`，零碰撞、零板框/挖槽越界、零触碰 `PrimitiveLock` 与 `locked_refs`；
      3. **视觉色块图 + 板边外露接口 + `Micro-Judge` 复核**：直视 `review_staged` 色块图（可传 `zoom_region_mm` 毫米级局部放大；需查实板精确外框/焊盘间距可用只读 `cli.components_geometry_read`），逐一确认 USB/耳机座/TF卡槽/侧按键/板载天线**插口面垂直朝外并贴齐或微悬出外板框、天线区无走线无孔**，复核 `micro_judge_overview`（按需调 `analyze.micro_judge({ staged_id })`）。
    - **未通过即拦截打回**：严禁落盘，直接调 **`eda_pcb_review_submit(review_stage="land_placement", verdict="rejected", staged_id=..., recommended_scope="sandbox_repack"|"sch_sync", summary=..., defects=[...])`** 正式交卷打回 `pcb_floorplan`。

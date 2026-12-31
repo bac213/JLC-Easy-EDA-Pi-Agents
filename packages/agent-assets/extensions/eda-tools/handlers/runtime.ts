@@ -34,6 +34,7 @@ export interface EdaToolEnv {
   readonly boundTargetPage: string;
   readonly boundTargetPageUuid: string;
   readonly boundModuleId: string;
+  readonly boundReworkRefs: readonly string[];
   readonly legacyPcbGates: boolean;
   readonly boundDispatchEpoch: number | undefined;
   readonly extensionDir: string;
@@ -137,6 +138,10 @@ export function readEdaToolEnv(extensionDir: string): EdaToolEnv {
     boundTargetPage: (process.env.EDA_TARGET_PAGE || "").trim(),
     boundTargetPageUuid: (process.env.EDA_TARGET_PAGE_UUID || "").trim(),
     boundModuleId: (process.env.EDA_MODULE_ID || "").trim(),
+    boundReworkRefs: (process.env.EDA_REWORK_REFS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
     legacyPcbGates: process.env.EDA_PCB_LEGACY_GATES === "1",
     boundDispatchEpoch:
       Number.isInteger(rawDispatchEpoch) && rawDispatchEpoch > 0 ? rawDispatchEpoch : undefined,
@@ -224,6 +229,9 @@ export function buildIdentityHeadersForEnv(
   }
   if (env.boundModuleId) {
     headers["x-eda-module-id"] = env.boundModuleId;
+  }
+  if (env.boundReworkRefs.length > 0) {
+    headers["x-eda-rework-refs"] = env.boundReworkRefs.join(",");
   }
   if (env.boundDispatchEpoch !== undefined) {
     headers["x-eda-dispatch-epoch"] = String(env.boundDispatchEpoch);

@@ -33,6 +33,138 @@ import { localGroups, resolveAlignedPortRotation, trySharedBus } from './sharedB
 
 const STRAIGHT_PORT_STUB_CANDIDATES = [30, 20, 10, 40, 50, 60, 70, 80, 90, 100, 110, 120, 140, 160, 180, 200];
 
+/**
+ * Partition endpoints of the same signal `net` into physically connected wire components
+ * over `drawnWires`. When multiple pins in a single `ports` call are ALREADY wired together
+ * on the canvas (e.g. `nets: [R2.2, R3.1, C9.1, TP3.1]` + `ports: [R2.2, R3.1, C9.1, TP3.1]`),
+ * only ONE NetPort per connected component is needed — preventing 4 duplicate ports on one node.
+ */
+export function dedupeAlreadyWiredPortEndpoints(
+  drawnWires: ReadonlyArray<TrackedWireSegment>,
+  resolved: ReadonlyArray<RouteEndpoint>,
+  net: string,
+  dir: 'IN' | 'OUT' | 'BI',
+  existingPortAnchors?: ReadonlyArray<Point2D>,
+): {
+  kept: RouteEndpoint[];
+  collapsedGroups: RouteEndpoint[][];
+  skippedAlreadyCovered: RouteEndpoint[];
+} {
+  if (resolved.length === 0) {
+    return { kept: [], collapsedGroups: [], skippedAlreadyCovered: [] };
+  }
+  const netUp = net.trim().toUpperCase();
+  const segs = drawnWires.filter((w) => !w.net || w.net === netUp);
+  const S = segs.length;
+  const R = resolved.length;
+  const E = existingPortAnchors?.length ?? 0;
+  const total = S + R + E;
+  const parent = Array.from({ length: total }, (_, i) => i);
+  const find = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let c = x;
+    while (parent[c] !== r) {
+      const nxt = parent[c];
+      parent[c] = r;
+      c = nxt;
+    }
+    return r;
+  };
+  const unite = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  for (let i = 0; i < S; i++) {
+    for (let j = i + 1; j < S; j++) {
+      if (
+        pointOnSegment(segs[i].a, segs[j].a, segs[j].b, 0.5) ||
+        pointOnSegment(segs[i].b, segs[j].a, segs[j].b, 0.5) ||
+        pointOnSegment(segs[j].a, segs[i].a, segs[i].b, 0.5) ||
+        pointOnSegment(segs[j].b, segs[i].a, segs[i].b, 0.5)
+      ) {
+        unite(i, j);
+      }
+    }
+  }
+  for (let k = 0; k < R; k++) {
+    const pt = resolved[k];
+    for (let i = 0; i < S; i++) {
+      if (pointOnSegment(pt, segs[i].a, segs[i].b, 0.5)) {
+        unite(S + k, i);
+      }
+    }
+    for (let j = k + 1; j < R; j++) {
+      if (samePt(pt, resolved[j])) unite(S + k, S + j);
+    }
+  }
+  const coveredRoots = new Set<number>();
+  if (existingPortAnchors && E > 0) {
+    for (let e = 0; e < E; e++) {
+      const pt = existingPortAnchors[e];
+      for (let i = 0; i < S; i++) {
+        if (pointOnSegment(pt, segs[i].a, segs[i].b, 0.5)) {
+          unite(S + R + e, i);
+        }
+      }
+      for (let k = 0; k < R; k++) {
+        if (samePt(pt, resolved[k])) unite(S + R + e, S + k);
+      }
+    }
+    for (let e = 0; e < E; e++) coveredRoots.add(find(S + R + e));
+  }
+
+  const byRoot = new Map<number, RouteEndpoint[]>();
+  for (let k = 0; k < R; k++) {
+    const root = find(S + k);
+    const arr = byRoot.get(root) ?? [];
+    arr.push(resolved[k]);
+    byRoot.set(root, arr);
+  }
+
+  const scoreCandidate = (ep: RouteEndpoint): number => {
+    const rot = normalizeRotation90(ep.rotation);
+    const vec = dirVectorFromRotation(rot);
+    // Prefer endpoints whose outward direction does NOT immediately collide with an own-net wire
+    const probePt: Point2D = { x: ep.x + vec.dx * 10, y: ep.y + vec.dy * 10 };
+    const outwardClear = !segs.some((s) => pointOnSegment(probePt, s.a, s.b, 0.5));
+    let score = outwardClear ? 500 : 0;
+    if (rot === 0 || rot === 180) score += 300; // strongly prefer horizontal ports over vertical ones
+    if (dir === 'OUT') {
+      if (rot === 0) score += 150;
+      score += ep.x * 0.01;
+    } else if (dir === 'IN') {
+      if (rot === 180) score += 150;
+      score -= ep.x * 0.01;
+    } else {
+      score += ep.x * 0.005;
+    }
+    return score;
+  };
+
+  const kept: RouteEndpoint[] = [];
+  const collapsedGroups: RouteEndpoint[][] = [];
+  const skippedAlreadyCovered: RouteEndpoint[] = [];
+
+  for (const [root, group] of byRoot.entries()) {
+    if (coveredRoots.has(root)) {
+      skippedAlreadyCovered.push(...group);
+      continue;
+    }
+    if (group.length === 1) {
+      kept.push(group[0]);
+      continue;
+    }
+    const best = [...group].sort((a, b) => scoreCandidate(b) - scoreCandidate(a))[0];
+    kept.push(best);
+    collapsedGroups.push(group);
+  }
+
+  return { kept, collapsedGroups, skippedAlreadyCovered };
+}
+
 // Helper: detect when a pin already has a collinear own-net wire running straight outward along `vec`
 // to an L-corner (e.g. pull-up resistor R306 T-tapping off U301.1's horizontal wire at (840, 380))
 // rather than terminating on another component's pin (e.g. J1.B6 -> D1.1).
@@ -160,7 +292,9 @@ export async function placeSingleSignalPort(
   const reqNeedSeg = Math.hypot(reqPx - startPt.x, reqPy - startPt.y) > 0.5;
   const reqOk =
     stubLen >= minDist &&
-    (!reqNeedSeg || segmentClearForStub(ctx, baseEps, startPt, { x: reqPx, y: reqPy }, net)) &&
+    (!reqNeedSeg ||
+      (segmentClearForStub(ctx, baseEps, startPt, { x: reqPx, y: reqPy }, net) &&
+        !segmentCutsUsedFlagOrPort(ctx, baseEps, startPt, { x: reqPx, y: reqPy }))) &&
     !hasPortCollision(ctx, baseEps, wireDir, reqPx, reqPy, net);
   let foundClear = reqOk;
   if (!foundClear && ep.hasPinDirection) {
@@ -172,7 +306,7 @@ export async function placeSingleSignalPort(
             ...baseCandidates.filter((c) => c < reservedRailStub).sort((a, b) => b - a),
           ]
         : baseCandidates;
-    // Pass 1: zero-crossing straight stubs
+    // Pass 1: zero-crossing & zero-flag/port-text-cut straight stubs
     for (const cand of candidates) {
       const cx = roundHalf(ep.x + vec.dx * cand);
       const cy = roundHalf(ep.y + vec.dy * cand);
@@ -180,6 +314,7 @@ export async function placeSingleSignalPort(
       if (
         (!needSeg ||
           (segmentClearForStub(ctx, baseEps, startPt, { x: cx, y: cy }, net) &&
+            !segmentCutsUsedFlagOrPort(ctx, baseEps, startPt, { x: cx, y: cy }) &&
             !segmentCrossesForeignWire(ctx, baseEps, startPt, { x: cx, y: cy }, net))) &&
         !hasPortCollision(ctx, baseEps, wireDir, cx, cy, net)
       ) {
@@ -188,15 +323,16 @@ export async function placeSingleSignalPort(
         break;
       }
     }
-    // Pass 2: straight stubs allowed to cleanly X-cross perpendicular wires (avoids Z-jogging across neighbor pins
-    // or rotating horizontal IC signal ports 90° vertical!)
+    // Pass 2: straight stubs allowed to cleanly X-cross perpendicular wires while STILL avoiding flag/port text boxes
     if (!foundClear) {
       for (const cand of candidates) {
         const cx = roundHalf(ep.x + vec.dx * cand);
         const cy = roundHalf(ep.y + vec.dy * cand);
         const needSeg = Math.hypot(cx - startPt.x, cy - startPt.y) > 0.5;
         if (
-          (!needSeg || segmentClearForStub(ctx, baseEps, startPt, { x: cx, y: cy }, net)) &&
+          (!needSeg ||
+            (segmentClearForStub(ctx, baseEps, startPt, { x: cx, y: cy }, net) &&
+              !segmentCutsUsedFlagOrPort(ctx, baseEps, startPt, { x: cx, y: cy }))) &&
           !hasPortCollision(ctx, baseEps, wireDir, cx, cy, net)
         ) {
           stubLen = cand;
@@ -230,11 +366,17 @@ export async function placeSingleSignalPort(
       net,
     );
     const cornerStubs = [20, 10, 30];
-    for (const forbidCross of [true, false]) {
+    const bendPasses: Array<{ forbidCross: boolean; forbidBoxCut: boolean }> = [
+      { forbidCross: true, forbidBoxCut: true },
+      { forbidCross: false, forbidBoxCut: true },
+      { forbidCross: false, forbidBoxCut: false },
+    ];
+    for (const { forbidCross, forbidBoxCut } of bendPasses) {
       for (const cs of cornerStubs) {
         const cx = roundHalf(ep.x + vec.dx * cs);
         const cy = roundHalf(ep.y + vec.dy * cs);
         if (!segmentClearForStub(ctx, ep, ep, { x: cx, y: cy }, net)) continue;
+        if (forbidBoxCut && segmentCutsUsedFlagOrPort(ctx, ep, ep, { x: cx, y: cy })) continue;
         if (forbidCross && segmentCrossesForeignWire(ctx, [ep], ep, { x: cx, y: cy }, net)) continue;
         const cornerPt: Point2D = { x: cx, y: cy };
         const eps = [ep, cornerPt];
@@ -245,6 +387,7 @@ export async function placeSingleSignalPort(
             const hDir: 0 | 180 = dx > 0 ? 0 : 180;
             if (
               segmentClearForStub(ctx, eps, cornerPt, { x: tx, y: cy }, net) &&
+              (!forbidBoxCut || !segmentCutsUsedFlagOrPort(ctx, eps, cornerPt, { x: tx, y: cy })) &&
               (!forbidCross || !segmentCrossesForeignWire(ctx, eps, cornerPt, { x: tx, y: cy }, net)) &&
               !hasPortCollision(ctx, eps, hDir, tx, cy, net)
             ) {
@@ -275,8 +418,10 @@ export async function placeSingleSignalPort(
             const zEps = [ep, cornerPt, jogPt];
             if (
               segmentClearForStub(ctx, eps, cornerPt, jogPt, net) &&
+              (!forbidBoxCut || !segmentCutsUsedFlagOrPort(ctx, eps, cornerPt, jogPt)) &&
               (!forbidCross || !segmentCrossesForeignWire(ctx, eps, cornerPt, jogPt, net)) &&
               segmentClearForStub(ctx, zEps, jogPt, { x: tx, y: ty }, net) &&
+              (!forbidBoxCut || !segmentCutsUsedFlagOrPort(ctx, zEps, jogPt, { x: tx, y: ty })) &&
               (!forbidCross || !segmentCrossesForeignWire(ctx, zEps, jogPt, { x: tx, y: ty }, net)) &&
               !hasPortCollision(ctx, zEps, hDir, tx, ty, net)
             ) {
@@ -302,6 +447,7 @@ export async function placeSingleSignalPort(
             const vDir: 90 | 270 = dy > 0 ? 90 : 270;
             if (
               segmentClearForStub(ctx, eps, cornerPt, { x: cx, y: ty }, net) &&
+              (!forbidBoxCut || !segmentCutsUsedFlagOrPort(ctx, eps, cornerPt, { x: cx, y: ty })) &&
               (!forbidCross || !segmentCrossesForeignWire(ctx, eps, cornerPt, { x: cx, y: ty }, net)) &&
               !hasPortCollision(ctx, eps, vDir, cx, ty, net)
             ) {
@@ -322,6 +468,21 @@ export async function placeSingleSignalPort(
             }
           }
         }
+      }
+    }
+    // Last-resort straight fallback (when every clean corridor & bend failed): pick a non-shorting straight stub
+    // without silently hiding the box cut (detectObjectiveVisualOverlaps will report it objectively).
+    for (const cand of STRAIGHT_PORT_STUB_CANDIDATES.filter((c) => c >= minDist)) {
+      const cx = roundHalf(ep.x + vec.dx * cand);
+      const cy = roundHalf(ep.y + vec.dy * cand);
+      const needSeg = Math.hypot(cx - startPt.x, cy - startPt.y) > 0.5;
+      if (
+        (!needSeg || segmentClearForStub(ctx, baseEps, startPt, { x: cx, y: cy }, net)) &&
+        !hasPortCollision(ctx, baseEps, wireDir, cx, cy, net)
+      ) {
+        stubLen = cand;
+        foundClear = true;
+        break;
       }
     }
   }
@@ -431,7 +592,7 @@ export async function runSignalPortsStage(ctx: ConnectCtx): Promise<void> {
           ]
         : pool;
     let picked: number | null = null;
-    // Pass 1: prefer zero foreign-wire crossings when straight horizontal alignment is available
+    // Pass 1: prefer zero foreign-wire crossings & zero flag/port text cuts when straight horizontal alignment is available
     for (const cand of candidates) {
       const allClearNoCross = grp.every((item) => {
         const cx = roundHalf(item.ep.x + vec.dx * cand);
@@ -440,6 +601,7 @@ export async function runSignalPortsStage(ctx: ConnectCtx): Promise<void> {
         return (
           (!needSeg ||
             (segmentClearForStub(ctx, item.baseEps, item.startPt, { x: cx, y: cy }, item.net) &&
+              !segmentCutsUsedFlagOrPort(ctx, item.baseEps, item.startPt, { x: cx, y: cy }) &&
               !segmentCrossesForeignWire(ctx, item.baseEps, item.startPt, { x: cx, y: cy }, item.net))) &&
           !hasPortCollision(ctx, item.baseEps, item.wireDir, cx, cy, item.net)
         );
@@ -450,7 +612,7 @@ export async function runSignalPortsStage(ctx: ConnectCtx): Promise<void> {
       }
     }
     // Pass 2: allow clean perpendicular X-crossing past a vertical pull-up wire (e.g. R307 at x=800)
-    // so adjacent horizontal ports (SPI_CS & SPI_MISO) stay cleanly aligned instead of Z-jogging or rotating 90°!
+    // while still avoiding slicing through flag/port text boxes!
     if (picked === null) {
       for (const cand of candidates) {
         const allClear = grp.every((item) => {
@@ -458,7 +620,9 @@ export async function runSignalPortsStage(ctx: ConnectCtx): Promise<void> {
           const cy = roundHalf(item.ep.y + vec.dy * cand);
           const needSeg = Math.hypot(cx - item.startPt.x, cy - item.startPt.y) > 0.5;
           return (
-            (!needSeg || segmentClearForStub(ctx, item.baseEps, item.startPt, { x: cx, y: cy }, item.net)) &&
+            (!needSeg ||
+              (segmentClearForStub(ctx, item.baseEps, item.startPt, { x: cx, y: cy }, item.net) &&
+                !segmentCutsUsedFlagOrPort(ctx, item.baseEps, item.startPt, { x: cx, y: cy }))) &&
             !hasPortCollision(ctx, item.baseEps, item.wireDir, cx, cy, item.net)
           );
         });
@@ -488,15 +652,56 @@ export async function runSignalPortsStage(ctx: ConnectCtx): Promise<void> {
       continue;
     }
 
-    const resolved: RouteEndpoint[] = [];
+    const rawResolved: RouteEndpoint[] = [];
     for (const refStr of rawRefs) {
       const ep = resolveEndpoint(ctx, refStr);
       if (!ep) {
         ctx.errors.push(`port ${refStr} (${net}): 未找到引脚 "${refStr}"`);
       } else {
-        resolved.push(ep);
+        rawResolved.push(ep);
       }
     }
+    if (rawResolved.length === 0) continue;
+
+    // Collect existing port anchors for this SAME net (placed earlier in this batch or already on canvas)
+    const netUp = net.trim().toUpperCase();
+    const existingSameNetAnchors: Point2D[] = [];
+    for (const pv of ctx.allPortVisuals) {
+      if ((pv.net ?? '').trim().toUpperCase() !== netUp) continue;
+      const ub = ctx.usedFlagBoxes.find((u) => (pv.id && u.id === pv.id) || (
+        Math.abs(u.box.minX - pv.box.minX) < 1 &&
+        Math.abs(u.box.minY - pv.box.minY) < 1 &&
+        Math.abs(u.box.maxX - pv.box.maxX) < 1 &&
+        Math.abs(u.box.maxY - pv.box.maxY) < 1
+      ));
+      if (ub?.anchor) existingSameNetAnchors.push(ub.anchor);
+    }
+
+    const deduped = dedupeAlreadyWiredPortEndpoints(
+      ctx.drawnWires,
+      rawResolved,
+      net,
+      dir,
+      existingSameNetAnchors,
+    );
+    for (const grp of deduped.collapsedGroups) {
+      const labels = grp
+        .map((ep) => {
+          const meta = ctx.pinByCoordKey.get(`${ep.x},${ep.y}`);
+          return meta ? `${meta.designator}.${meta.pinNumber}` : `(${ep.x},${ep.y})`;
+        })
+        .join('/');
+      ctx.styleCorrections.push(
+        `去重优化: 网络 '${net}' 的 ${grp.length} 个引脚${labels ? `（${labels}）` : ''}已在同组导线物理连通，仅保留 1 个跨页端口避免重复堆叠。`,
+      );
+    }
+    if (deduped.skippedAlreadyCovered.length > 0 && deduped.kept.length === 0) {
+      ctx.styleCorrections.push(
+        `去重优化: 网络 '${net}' 所在物理连通组已挂接同名跨页端口，已跳过重复端口放置。`,
+      );
+      continue;
+    }
+    const resolved = deduped.kept;
     if (resolved.length === 0) continue;
 
     try {

@@ -318,7 +318,18 @@ export function buildAutoDesignatorsSilkPatch(
 
     const bodyById = new Map(obs.bodies.map((b) => [b.id, b]));
     const sideParts = scene.parts.filter((p) => {
-      if (p.addIntoBom === false) return false;
+      if (p.addIntoBom === false) {
+        // Keep mechanical mounting holes / fiducials (MH*, H*, FID*) excluded, while allowing
+        // real electrical DNP footprints (e.g. C28, Y1, R10, J2) with netted pads inside the board!
+        const hasNettedPin = p.pins.some((pin) => Boolean(pin.net?.trim()));
+        const isMechRef = /^(?:MH|H|FID|HOLE|MNT)\d*$/i.test(p.ref.trim());
+        const inBoard =
+          p.bounds.maxXNm > scene.board.minXNm &&
+          p.bounds.minXNm < scene.board.maxXNm &&
+          p.bounds.maxYNm > scene.board.minYNm &&
+          p.bounds.minYNm < scene.board.maxYNm;
+        if (!hasNettedPin || isMechRef || !inBoard) return false;
+      }
       if (p.layer !== obs.copperLayer) return false;
       if (filterSet && !filterSet.has(normalizeRefKey(p.ref))) return false;
       return bodyById.has(p.id);

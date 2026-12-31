@@ -57,7 +57,8 @@ export interface Route3DConnectionInput {
 export type RouteHint3DInput =
   | { kind: 'corridor'; net: string; layer: number; bounds: BoundsNm }
   | { kind: 'via'; net: string; xNm: number; yNm: number }
-  | { kind: 'keepout'; layer: number; bounds: BoundsNm; allowNet?: string };
+  | { kind: 'keepout'; layer: number; bounds: BoundsNm; allowNet?: string }
+  | { kind: 'soft_keepout'; layer: number; bounds: BoundsNm; allowNet?: string; penalty: number };
 
 export interface TwoPinSmdBodyGap {
   layer: 1 | 2;
@@ -83,7 +84,6 @@ export function computeTwoPinSmdBodyGapNm(
   },
   opts?: { insetNm?: number; maxGapNm?: number },
 ): TwoPinSmdBodyGap | undefined {
-  if (part.addIntoBom === false) return undefined;
   if (part.pins.length !== 2) return undefined;
   const [p0, p1] = part.pins;
   const layer = part.layer === 2 ? 2 : part.layer === 1 ? 1 : 0;
@@ -361,6 +361,11 @@ function serializeRoute3D(req: Route3DRequestInput): string {
     } else if (h.kind === 'keepout') {
       lines.push(
         `HINT_KEEPOUT\t${h.layer}\t${h.bounds.minXNm}\t${h.bounds.minYNm}\t${h.bounds.maxXNm}\t${h.bounds.maxYNm}\t${sanitizeTabField(h.allowNet ?? '')}`,
+      );
+    } else if (h.kind === 'soft_keepout') {
+      const pen = Math.max(1, Math.min(250, Math.round(h.penalty)));
+      lines.push(
+        `HINT_SOFT_KEEPOUT\t${h.layer}\t${h.bounds.minXNm}\t${h.bounds.minYNm}\t${h.bounds.maxXNm}\t${h.bounds.maxYNm}\t${sanitizeTabField(h.allowNet ?? '')}\t${pen}`,
       );
     }
   }

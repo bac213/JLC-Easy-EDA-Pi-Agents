@@ -108,11 +108,22 @@ export function buildDraftWiringGuide(
 
     // Inter-block signals ALWAYS use NetPorts (prevents long cross-block spaghetti wires, avoids bare
     // wire net labels overlapping nearby parts, and keeps every logical block independently reflowable!).
-    // Within the SAME logical block, 2-4 component subcircuit nets ALWAYS use clean direct wires
-    // (unless spanning an extreme distance >= 650 units inside a giant block).
+    // Within the SAME logical block:
+    // - 2..4 component subcircuit nets ALWAYS use clean direct wires.
+    // - Local passive/tuning/filter/LED-array parallel clusters attached to at most 1 multi-pin IC
+    //   (e.g. U4.4/5 + C24/C25/C26/C28 + C27/R13 on NFC_AC0/NFC_AC1, up to 10 components and span < 650)
+    //   ALSO use clean direct wires instead of shattering into 12 vertical NetPorts!
+    // - True multi-IC high-fanout buses (>= 2 multi-pin ICs and >= 5 components) or extreme fanout (>= 11)
+    //   use NetPorts.
+    const multiPinCompsOnNet = net.compIndices.filter((ci) => built.comps[ci].pins.length >= 3).length;
+    const isLocalPassiveParallelBus =
+      blockSpan <= 1 &&
+      multiPinCompsOnNet <= 1 &&
+      net.compIndices.length <= 10 &&
+      maxSpan < 650;
     const preferPort =
       blockSpan > 1 ||
-      net.compIndices.length >= 5 ||
+      (!isLocalPassiveParallelBus && net.compIndices.length >= 5) ||
       (np?.policy === 'net_label' && maxSpan >= 650);
 
     if (preferPort) {

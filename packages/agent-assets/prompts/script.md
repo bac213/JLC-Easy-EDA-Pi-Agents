@@ -34,3 +34,7 @@
 - **严禁擅自改 BOM**：绝不私自换料、增删器件或覆写 `circuit.yaml` / 改写 `design.md` 正文（仅追加施工记录）；遇符号引脚冲突或 UUID 失效立即 `ask_user`。
 - 收尾渲染（`eda_render_schematic`）保持克制（原则 1–2 次），必经 `eda_netlist_query(refresh=true)` 与 `eda_drc_check`（核对本页 `target_page_passed: true` / 本页 0 错误；其他规划页尚未施工时无需被他页错误阻塞）后再调用 `submit_artifact` 正式交付。
 - `_offloaded: { path, sections }` 指向历史快照（`.yaml`），需查明细时用 `read(path, offset, limit)` 按分节行号读取；画布修改或查询范围变更后请重新查询。同页连续调用 `eda_schematic_summary` / `eda_sch_audit` / `eda_netlist_query` 时，仅显式标 `parts_delta` / `nets_delta` / `unchanged: true` 的字段可复用基线（`partial: true` 时不可假定缺失项未变）。
+
+【顾问审阅与压缩回查协同】
+- 收到 `<advisor-review>` 时将其视为强审阅模型的纠偏建议，结合最新沙盒/渲染图与网表实测优先采纳；若现场一手证据与顾问意见冲突，简明列出一手证据而非盲从。
+- 上下文压缩后若需回查早期坐标或施工回执，可按摘要给出的会话路径用 `read` 按需查阅；硬约束、活跃任务与已证伪死路以 `.eda-agent/constraint-ledger.md` 为准。

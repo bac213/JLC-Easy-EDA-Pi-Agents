@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-const { ensureNameShowingNetPortBindings, estimatePortBBox, netPortDeviceHidesName } =
-  await import('../src/tools/edaSchematicWriteService.ts');
+const {
+  createNetPortWithVisibleName,
+  ensureNameShowingNetPortBindings,
+  estimatePortBBox,
+  netPortDeviceHidesName,
+} = await import('../src/tools/edaSchematicWriteService.ts');
+const { dedupeAlreadyWiredPortEndpoints } = await import('../src/tools/sch-write/connect/portPlacer.ts');
 
 const LIB = '0819f05c4eef4c71ace90d822a990e87';
 
@@ -137,9 +142,11 @@ test('绑定调用失败时降级为告警，不抛出', async () => {
 
 // Measured on live EasyEDA Pro (name-showing OUT/BI devices): body ends ~40 units out, the net name
 // starts 45 units out (40 for BI) and advances ~5.92 units/char; 26 uppercase chars ended at 198.6.
+// Horizontal ports keep ±4.5 height so adjacent 10-unit IC pins stay parallel; vertical ports (90°/270°)
+// use ±6.5 width so two 10-unit-spaced vertical ports (e.g. x=760 vs x=770) are flagged as colliding.
 test('无名称时保持原有 50 单位外形盒（向后兼容）', () => {
   assert.deepEqual(estimatePortBBox(0, 100, 200), { minX: 98, minY: 195.5, maxX: 150, maxY: 204.5 });
-  assert.deepEqual(estimatePortBBox(90, 100, 200), { minX: 95.5, minY: 198, maxX: 104.5, maxY: 250 });
+  assert.deepEqual(estimatePortBBox(90, 100, 200), { minX: 93.5, minY: 198, maxX: 106.5, maxY: 250 });
 });
 
 test('有网络名时避让盒沿端口方向扩展，垂直方向不变', () => {
@@ -157,15 +164,15 @@ test('有网络名时避让盒沿端口方向扩展，垂直方向不变', () =>
     maxY: 204.5,
   });
   assert.deepEqual(estimatePortBBox(90, 100, 200, 'CAN_TX'), {
-    minX: 95.5,
+    minX: 93.5,
     minY: 198,
-    maxX: 104.5,
+    maxX: 106.5,
     maxY: 200 + reach,
   });
   assert.deepEqual(estimatePortBBox(270, 100, 200, 'CAN_TX'), {
-    minX: 95.5,
+    minX: 93.5,
     minY: 200 - reach,
-    maxX: 104.5,
+    maxX: 106.5,
     maxY: 202,
   });
 });
@@ -211,4 +218,92 @@ test('结果缓存后不再重复搜索，但仍按方向执行绑定', async ()
     'library entries must be cached instead of re-searched on every port',
   );
   assert.equal(setCalls(cached).length, 2);
+});
+
+test('SESSION_DEAD 瞬态失败时自动重试绑定 OUT 显名器件', async () => {
+  let outAttempts = 0;
+  const bridge = {
+    calls: [],
+    async callEda(method, args = []) {
+      this.calls.push({ method, args });
+      if (method === 'sch_PrimitiveComponent.setNetPortComponentUuid_OUT') {
+        outAttempts++;
+        if (outAttempts === 1) {
+          throw new Error("[SESSION_DEAD] session 'f957c1da-b229-457c-b176-f088dc371e0f' render is gone; create a new session");
+        }
+        return true;
+      }
+      if (method === 'sch_PrimitiveComponent.setNetPortComponentUuid_BI') {
+        return true;
+      }
+      throw new Error(`unexpected method ${method}`);
+    },
+  };
+  const res = await ensureNameShowingNetPortBindings(bridge, ['OUT', 'BI']);
+  assert.deepEqual(res.applied, ['OUT', 'BI']);
+  assert.deepEqual(res.warnings, []);
+  assert.equal(outAttempts, 2);
+});
+
+test('createNetPortWithVisibleName 检出无名 Netport-OUT 时自动重绑并删旧重建', async () => {
+  let createCount = 0;
+  const deletedIds = [];
+  let reboundOut = false;
+  const bridge = {
+    async callEda(method, args = []) {
+      if (method === 'sch_PrimitiveComponent.createNetPort') {
+        createCount++;
+        if (createCount === 1) {
+          return { primitiveId: 'blank_port_1', name: 'Netport-OUT', rotation: 0 };
+        }
+        return { primitiveId: 'visible_port_2', name: 'OUT', rotation: 0 };
+      }
+      if (method === 'sch_PrimitiveComponent.setNetPortComponentUuid_OUT') {
+        reboundOut = true;
+        return true;
+      }
+      if (method === 'sch_PrimitiveComponent.delete') {
+        deletedIds.push(args[0]);
+        return true;
+      }
+      throw new Error(`unexpected method ${method}`);
+    },
+  };
+  const created = await createNetPortWithVisibleName(bridge, 'OUT', 'VBAT_SENSE', 960, 610, 0, false, 8000);
+  assert.equal(reboundOut, true);
+  assert.equal(createCount, 2);
+  assert.deepEqual(deletedIds, [['blank_port_1']]);
+  assert.equal(created?.primitiveId, 'visible_port_2');
+  assert.equal(created?.name, 'OUT');
+});
+
+test('dedupeAlreadyWiredPortEndpoints 对已物理连通的 4 个 VBAT_SENSE 引脚只保留 1 个最清晰水平端口，且保留孤立岛', () => {
+  const drawnWires = [
+    // R2.2(840,670) -> R3.1(840,610) -> C9.1(900,610) -> TP3.1(960,610)
+    { a: { x: 840, y: 670 }, b: { x: 840, y: 610 }, net: 'VBAT_SENSE' },
+    { a: { x: 840, y: 610 }, b: { x: 960, y: 610 }, net: 'VBAT_SENSE' },
+  ];
+  const endpoints = [
+    { x: 840, y: 670, rotation: 270, hasPinDirection: true, label: 'R2.2' },
+    { x: 840, y: 610, rotation: 90, hasPinDirection: true, label: 'R3.1' },
+    { x: 900, y: 610, rotation: 90, hasPinDirection: true, label: 'C9.1' },
+    { x: 960, y: 610, rotation: 180, hasPinDirection: true, label: 'TP3.1' },
+  ];
+  const res = dedupeAlreadyWiredPortEndpoints(drawnWires, endpoints, 'VBAT_SENSE', 'OUT');
+  assert.equal(res.kept.length, 1);
+  assert.equal(res.collapsedGroups.length, 1);
+  assert.equal(res.collapsedGroups[0].length, 4);
+
+  // Disconnected island on same net keeps its own port
+  const withIsland = [
+    ...endpoints,
+    { x: 300, y: 400, rotation: 0, hasPinDirection: true, label: 'U1.5' },
+  ];
+  const res2 = dedupeAlreadyWiredPortEndpoints(drawnWires, withIsland, 'VBAT_SENSE', 'OUT');
+  assert.equal(res2.kept.length, 2);
+
+  // If a port anchor already covers the wire group, skip creating any new duplicate port
+  const res3 = dedupeAlreadyWiredPortEndpoints(drawnWires, endpoints, 'VBAT_SENSE', 'OUT', [{ x: 900, y: 610 }]);
+  assert.equal(res3.kept.length, 0);
+  assert.equal(res3.skippedAlreadyCovered.length, 4);
 });

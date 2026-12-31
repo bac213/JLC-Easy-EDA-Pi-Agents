@@ -227,10 +227,24 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         grid.mark_via_forbidden_rect(conn.to_bounds, c_via_pad_r + to_extra);
     }
     for hint in &req.hints {
-        if let RouteHint3D::Body { layer, bounds } = hint {
-            if let Some(z) = grid.layer_index(*layer) {
-                grid.paint_preference(z, *bounds, None);
+        match hint {
+            RouteHint3D::Body { layer, bounds } => {
+                if let Some(z) = grid.layer_index(*layer) {
+                    grid.paint_preference(z, *bounds, None);
+                }
             }
+            RouteHint3D::SoftKeepout { layer, bounds, allow_net, penalty } => {
+                let allow_nid = intern(allow_net);
+                let pen = (*penalty).clamp(1, 250) as u8;
+                if *layer == 0 || *layer == 12 {
+                    for z in 0..grid.layer_count() {
+                        grid.paint_soft_keepout(z, *bounds, allow_nid, pen);
+                    }
+                } else if let Some(z) = grid.layer_index(*layer) {
+                    grid.paint_soft_keepout(z, *bounds, allow_nid, pen);
+                }
+            }
+            _ => {}
         }
     }
     // Order connections: higher priority first, then shorter Manhattan distance first

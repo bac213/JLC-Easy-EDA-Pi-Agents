@@ -12,6 +12,9 @@ pub enum RouteHint3D {
     PreferVia { net: String, x_nm: i64, y_nm: i64 },
     /// Temporarily block `bounds` on `layer` (`0` = all layers) for all nets except `allow_net`.
     Keepout { layer: i32, bounds: BoundsNm, allow_net: String },
+    /// Softly penalize `bounds` on `layer` (`0`/`12` = all layers) for all nets except `allow_net`
+    /// (protects unrouted neighboring pad escape mouths & short pending ratline corridors without deadlocking).
+    SoftKeepout { layer: i32, bounds: BoundsNm, allow_net: String, penalty: u32 },
     /// V2 planned layer-run corridor bound to `connection_id` (or matching `net`).
     PlanCorridor {
         connection_id: String,

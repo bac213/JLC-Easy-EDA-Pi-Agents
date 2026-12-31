@@ -66,6 +66,22 @@ export interface PcbFillAddOp {
   lineWidthMm?: number;
 }
 
+export interface PcbRegionAddOp {
+  /** Copper layer (1, 2, 15..44) or 12 (MULTI = all copper layers). */
+  layer: number;
+  /** Closed polygon ring in mm (>= 3 vertices). */
+  polygonMm: Array<[number, number]>;
+  /**
+   * EasyEDA Pro EPCB_PrimitiveRegionRuleType values:
+   * 2=NO_COMPONENTS, 5=NO_WIRES, 6=NO_FILLS, 7=NO_POURS, 8=NO_INNER_ELECTRICAL_LAYERS, 9=FOLLOW_REGION_RULE.
+   * Defaults to [6, 7, 8] (prohibit copper pours / fills / inner planes).
+   */
+  ruleTypes?: number[];
+  regionName?: string;
+  lineWidthMm?: number;
+  lock?: boolean;
+}
+
 export interface PcbDesignatorMoveOp {
   ref: string;
   xMm: number;
@@ -164,6 +180,8 @@ export interface PcbPatch {
   deletePourIds?: string[];
   addFills?: PcbFillAddOp[];
   deleteFillIds?: string[];
+  addRegions?: PcbRegionAddOp[];
+  deleteRegionIds?: string[];
   rebuildCopper?: boolean;
   moveDesignators?: PcbDesignatorMoveOp[];
   addSilkTexts?: PcbSilkTextAddOp[];
@@ -190,6 +208,8 @@ export interface PcbPatchValidationOptions {
   skipCollisionCheck?: boolean;
   /** Allow placing vias directly inside SMD/PTH pads (default false: strict Via-in-Pad DFM ban). */
   allowViaInPad?: boolean;
+  /** Check moved component pads against surviving (undeleted) foreign tracks & vias (default true). */
+  checkMovedPartsAgainstSurvivingCopper?: boolean;
   /** Hard-forbid ANY copper/component/outline/pour/via mutation (enforced for `pcb_silkscreen`). */
   silkscreenOnly?: boolean;
   /** Maximum operations allowed in one patch (default 4000). */
@@ -211,6 +231,8 @@ export interface PcbPatchValidationResult {
     deletePours: number;
     addFills: number;
     deleteFills: number;
+    addRegions?: number;
+    deleteRegions?: number;
     moveDesignators: number;
     addSilkTexts?: number;
     modifySilkTexts?: number;
@@ -804,6 +826,8 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
   const deletePours = Array.isArray(patch.deletePourIds) ? patch.deletePourIds.length : 0;
   const addFills = Array.isArray(patch.addFills) ? patch.addFills.length : 0;
   const deleteFills = Array.isArray(patch.deleteFillIds) ? patch.deleteFillIds.length : 0;
+  const addRegions = Array.isArray(patch.addRegions) ? patch.addRegions.length : 0;
+  const deleteRegions = Array.isArray(patch.deleteRegionIds) ? patch.deleteRegionIds.length : 0;
   const moveDesignators = Array.isArray(patch.moveDesignators) ? patch.moveDesignators.length : 0;
   const addSilkTexts = Array.isArray(patch.addSilkTexts) ? patch.addSilkTexts.length : 0;
   const modifySilkTexts = Array.isArray(patch.modifySilkTexts) ? patch.modifySilkTexts.length : 0;
@@ -826,6 +850,8 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     deletePours +
     addFills +
     deleteFills +
+    addRegions +
+    deleteRegions +
     moveDesignators +
     addSilkTexts +
     modifySilkTexts +
@@ -848,6 +874,8 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
     deletePours,
     addFills,
     deleteFills,
+    ...(addRegions > 0 ? { addRegions } : {}),
+    ...(deleteRegions > 0 ? { deleteRegions } : {}),
     moveDesignators,
     ...(addSilkTexts > 0 ? { addSilkTexts } : {}),
     ...(modifySilkTexts > 0 ? { modifySilkTexts } : {}),
@@ -932,6 +960,8 @@ export function validatePcbPatchOffline(
     if (summary.deletePours > 0) forbiddenCopperOps.push(`deletePourIds(${summary.deletePours})`);
     if (summary.addFills > 0) forbiddenCopperOps.push(`addFills(${summary.addFills})`);
     if (summary.deleteFills > 0) forbiddenCopperOps.push(`deleteFillIds(${summary.deleteFills})`);
+    if ((summary.addRegions ?? 0) > 0) forbiddenCopperOps.push(`addRegions(${summary.addRegions})`);
+    if ((summary.deleteRegions ?? 0) > 0) forbiddenCopperOps.push(`deleteRegionIds(${summary.deleteRegions})`);
     if (summary.rebuildCopper) forbiddenCopperOps.push('rebuildCopper');
     if (forbiddenCopperOps.length > 0) {
       errors.push(
@@ -1114,11 +1144,22 @@ export function validatePcbPatchOffline(
       }
     }
 
-    if (skipCollision || item.part.addIntoBom === false) continue;
+    // Skip collision checks only for 0-pin non-BOM mechanical/graphic items; moved DNP footprints
+    // with real copper pads (e.g. J2 CR2032, Y1 crystal, C28 trim cap) MUST be collision-checked!
+    const itemIsNonElec = item.part.addIntoBom === false && item.part.pins.length === 0;
+    if (skipCollision || itemIsNonElec) continue;
     // Check against unmoved parts on colliding layers (exact OBB clearance for tilted parts!)
     for (const other of scene.parts) {
       if (movedState.has(other.id)) continue;
-      if (other.addIntoBom === false) continue;
+      if (other.addIntoBom === false && !other.fixed) {
+        const otherInBoard =
+          other.pins.length > 0 &&
+          other.bounds.maxXNm > scene.board.minXNm &&
+          other.bounds.minXNm < scene.board.maxXNm &&
+          other.bounds.maxYNm > scene.board.minYNm &&
+          other.bounds.minYNm < scene.board.maxYNm;
+        if (!otherInBoard) continue;
+      }
       if (!layersCollide(item.layer, other.layer, item.thru, hasThroughHolePin(other))) continue;
       if (!clear(item.bounds, other.bounds, gapNm)) {
         const useObb = isNonCardinalAngleDeg(item.obb.angleDeg) || isNonCardinalAngleDeg(other.rotation);
@@ -1129,19 +1170,189 @@ export function validatePcbPatchOffline(
     }
   }
 
-  // Pairwise check among moved parts (exact OBB clearance for tilted parts!)
+  // Pairwise check among moved parts (exact OBB clearance for tilted parts, including moved DNP footprints!)
   if (!skipCollision) {
     for (let i = 0; i < movedList.length; i++) {
       const a = movedList[i];
-      if (a.part.addIntoBom === false) continue;
+      if (a.part.addIntoBom === false && a.part.pins.length === 0) continue;
       for (let j = i + 1; j < movedList.length; j++) {
         const b = movedList[j];
-        if (b.part.addIntoBom === false) continue;
+        if (b.part.addIntoBom === false && b.part.pins.length === 0) continue;
         if (!layersCollide(a.layer, b.layer, a.thru, b.thru)) continue;
         if (!clear(a.bounds, b.bounds, gapNm)) {
           const useObb = isNonCardinalAngleDeg(a.obb.angleDeg) || isNonCardinalAngleDeg(b.obb.angleDeg);
           if (!useObb || computeObbPairCollisionMtvMm(a.obb, b.obb, gapMm).colliding) {
             errors.push(`器件 ${a.part.ref} 与 ${b.part.ref} 碰撞或间距小于 ${(gapNm / 1e6).toFixed(2)} mm`);
+          }
+        }
+      }
+    }
+  }
+
+  // Check moved electrical part pads against surviving (undeleted) foreign tracks & vias on live routed boards
+  if (!skipCollision && movedList.length > 0 && opts.checkMovedPartsAgainstSurvivingCopper !== false) {
+    const deletedTrackIdSet = new Set(
+      (patch.deleteTrackIds ?? []).map((id) => String(id ?? '').trim()).filter(Boolean),
+    );
+    const deletedViaIdSet = new Set(
+      (patch.deleteViaIds ?? []).map((id) => String(id ?? '').trim()).filter(Boolean),
+    );
+    const survivingTracks = (scene.tracks ?? []).filter((tr) => !deletedTrackIdSet.has(tr.id));
+    const survivingVias = (scene.obstacles ?? []).filter(
+      (o) => o.type === 'Via' && !deletedViaIdSet.has(o.id),
+    );
+    if (survivingTracks.length > 0 || survivingVias.length > 0) {
+      const pointToLocalBoxDistMm = (lx: number, ly: number, hw: number, hh: number): number => {
+        const ex = Math.max(0, Math.abs(lx) - hw);
+        const ey = Math.max(0, Math.abs(ly) - hh);
+        return Math.hypot(ex, ey);
+      };
+      const segToLocalBoxDistMm = (
+        ax: number,
+        ay: number,
+        bx: number,
+        by: number,
+        hw: number,
+        hh: number,
+      ): number => {
+        // Liang-Barsky clip against [-hw, hw] x [-hh, hh]
+        const dx = bx - ax;
+        const dy = by - ay;
+        let t0 = 0;
+        let t1 = 1;
+        const planes: Array<[number, number]> = [
+          [-dx, ax + hw],
+          [dx, hw - ax],
+          [-dy, ay + hh],
+          [dy, hh - ay],
+        ];
+        let intersects = true;
+        for (const [p, q] of planes) {
+          if (Math.abs(p) < 1e-12) {
+            if (q < 0) {
+              intersects = false;
+              break;
+            }
+          } else {
+            const r = q / p;
+            if (p < 0) {
+              if (r > t1) {
+                intersects = false;
+                break;
+              }
+              if (r > t0) t0 = r;
+            } else {
+              if (r < t0) {
+                intersects = false;
+                break;
+              }
+              if (r < t1) t1 = r;
+            }
+          }
+        }
+        if (intersects && t0 <= t1) return 0;
+        // Minimum of endpoints-to-box & box-corners-to-segment
+        let best = Math.min(
+          pointToLocalBoxDistMm(ax, ay, hw, hh),
+          pointToLocalBoxDistMm(bx, by, hw, hh),
+        );
+        const lenSq = dx * dx + dy * dy;
+        const corners: Array<[number, number]> = [
+          [-hw, -hh],
+          [hw, -hh],
+          [hw, hh],
+          [-hw, hh],
+        ];
+        for (const [cx, cy] of corners) {
+          const t = lenSq > 1e-12 ? Math.max(0, Math.min(1, ((cx - ax) * dx + (cy - ay) * dy) / lenSq)) : 0;
+          const d = Math.hypot(cx - (ax + t * dx), cy - (ay + t * dy));
+          if (d < best) best = d;
+        }
+        return best;
+      };
+      const segToObbDistMm = (ax: number, ay: number, bx: number, by: number, obb: ObbMm): number => {
+        const rad = (-obb.angleDeg * Math.PI) / 180;
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        const lax = (ax - obb.cx) * c - (ay - obb.cy) * s;
+        const lay = (ax - obb.cx) * s + (ay - obb.cy) * c;
+        const lbx = (bx - obb.cx) * c - (by - obb.cy) * s;
+        const lby = (bx - obb.cx) * s + (by - obb.cy) * c;
+        return segToLocalBoxDistMm(lax, lay, lbx, lby, obb.halfW, obb.halfH);
+      };
+
+      const HARD_COPPER_PAD_GAP_MM = 0.08;
+      for (const item of movedList) {
+        if (item.part.pins.length === 0) continue;
+        // Skip parts that barely moved (< 0.01 mm, same rot & layer) so pre-existing board quirks aren't re-flagged
+        const unchanged =
+          Math.abs(item.op.xMm * 1e6 - item.part.xNm) < 10_000 &&
+          Math.abs(item.op.yMm * 1e6 - item.part.yNm) < 10_000 &&
+          (item.op.rotationDeg === undefined || Math.abs(item.op.rotationDeg - item.part.rotation) < 0.01) &&
+          item.layer === item.part.layer;
+        if (unchanged) continue;
+
+        for (const pin of item.part.pins) {
+          const padObb = transformPartSubObbMm(
+            item.part,
+            pin.bounds,
+            item.op.xMm,
+            item.op.yMm,
+            item.op.rotationDeg,
+            item.op.layer,
+          );
+          const effPinLayer = pin.layer === 12 || pin.layer === 3 ? 12 : item.layer === 2 ? 2 : 1;
+          const padNet = (pin.net ?? '').trim();
+          const padBoundR = Math.hypot(padObb.halfW, padObb.halfH);
+
+          for (const tr of survivingTracks) {
+            if (effPinLayer !== 12 && tr.layer !== effPinLayer) continue;
+            const trNet = (tr.net ?? '').trim();
+            if (padNet && trNet && padNet === trNet) continue;
+            const ax = tr.a.xNm / 1e6;
+            const ay = tr.a.yNm / 1e6;
+            const bx = tr.b.xNm / 1e6;
+            const by = tr.b.yNm / 1e6;
+            const halfW = tr.widthNm / 2e6;
+            const reach = padBoundR + halfW + HARD_COPPER_PAD_GAP_MM;
+            if (
+              Math.max(ax, bx) < padObb.cx - reach ||
+              Math.min(ax, bx) > padObb.cx + reach ||
+              Math.max(ay, by) < padObb.cy - reach ||
+              Math.min(ay, by) > padObb.cy + reach
+            ) {
+              continue;
+            }
+            if (segToObbDistMm(ax, ay, bx, by, padObb) < halfW + HARD_COPPER_PAD_GAP_MM) {
+              errors.push(
+                `器件 ${item.part.ref} 挪动后焊盘 ${pin.number}(${padNet || 'NC'}) 与未删除的异网导线(${trNet || 'NC'}, L${tr.layer}) 碰撞/短路（请先拆线或改用 place.rework_region）`,
+              );
+              break;
+            }
+          }
+
+          if (opts.allowViaInPad !== true) {
+            for (const via of survivingVias) {
+              const vcx = (via.bounds.minXNm + via.bounds.maxXNm) / 2e6;
+              const vcy = (via.bounds.minYNm + via.bounds.maxYNm) / 2e6;
+              const vr = Math.max(via.bounds.maxXNm - via.bounds.minXNm, via.bounds.maxYNm - via.bounds.minYNm) / 2e6;
+              const viaNet = (via.net ?? '').trim();
+              const reqDist = padNet && viaNet && padNet === viaNet ? Math.max(0.1, vr - 0.02) : vr + HARD_COPPER_PAD_GAP_MM;
+              if (Math.abs(vcx - padObb.cx) > padBoundR + reqDist || Math.abs(vcy - padObb.cy) > padBoundR + reqDist) {
+                continue;
+              }
+              const rad = (-padObb.angleDeg * Math.PI) / 180;
+              const c = Math.cos(rad);
+              const s = Math.sin(rad);
+              const lx = (vcx - padObb.cx) * c - (vcy - padObb.cy) * s;
+              const ly = (vcy - padObb.cy) * c + (vcx - padObb.cx) * s;
+              if (pointToLocalBoxDistMm(lx, ly, padObb.halfW, padObb.halfH) < reqDist) {
+                errors.push(
+                  `器件 ${item.part.ref} 挪动后焊盘 ${pin.number} 压在未删除的既有过孔(${viaNet || 'NC'}) 上（请先拆孔或改用 place.rework_region）`,
+                );
+                break;
+              }
+            }
           }
         }
       }
@@ -1187,8 +1398,14 @@ export function validatePcbPatchOffline(
   const padCheckList: Array<{ ref: string; pin: string; obb: ObbMm }> = [];
   if (validVias.length > 0 && opts.allowViaInPad !== true) {
     for (const part of scene.parts) {
-      if (part.addIntoBom === false) continue;
       const moved = movedState.get(part.id);
+      const effBounds = moved ? moved.bounds : part.bounds;
+      const inBoard =
+        effBounds.maxXNm > scene.board.minXNm &&
+        effBounds.minXNm < scene.board.maxXNm &&
+        effBounds.maxYNm > scene.board.minYNm &&
+        effBounds.minYNm < scene.board.maxYNm;
+      if (part.addIntoBom === false && (part.pins.length === 0 || !inBoard)) continue;
       for (const pin of part.pins) {
         const obb = moved
           ? transformPartSubObbMm(
@@ -1300,6 +1517,28 @@ export function validatePcbPatchOffline(
       errors.push(`addFills[${idx}] 静态填充区域至少需要 3 个顶点`);
     } else if (f.polygonMm.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]))) {
       errors.push(`addFills[${idx}] 静态填充多边形包含非法坐标`);
+    }
+  }
+
+  const VALID_REGION_RULE_TYPES = new Set<number>([2, 5, 6, 7, 8, 9]);
+  for (let idx = 0; idx < (patch.addRegions ?? []).length; idx++) {
+    const r = patch.addRegions![idx];
+    if (!r || typeof r !== 'object') {
+      errors.push(`addRegions[${idx}] 为非法空对象`);
+      continue;
+    }
+    if (!isValidCopperLayer(r.layer) && r.layer !== 12) {
+      errors.push(`addRegions[${idx}] 非法禁止/约束区域层 ${r.layer}（仅允许铜层或 12=MULTI）`);
+    }
+    if (!Array.isArray(r.polygonMm) || r.polygonMm.length < 3) {
+      errors.push(`addRegions[${idx}] 区域多边形至少需要 3 个顶点`);
+    } else if (r.polygonMm.some((pt) => !Array.isArray(pt) || pt.length !== 2 || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1]))) {
+      errors.push(`addRegions[${idx}] 区域多边形包含非法坐标`);
+    }
+    if (r.ruleTypes !== undefined) {
+      if (!Array.isArray(r.ruleTypes) || r.ruleTypes.length === 0 || r.ruleTypes.some((rt) => !VALID_REGION_RULE_TYPES.has(rt))) {
+        errors.push(`addRegions[${idx}] ruleTypes 非法（仅允许 [2,5,6,7,8,9] 子集）`);
+      }
     }
   }
 

@@ -103,6 +103,11 @@ export function createDefaultRoutePolicyResolver(
       if (spec.kind === 'analyze') {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general'];
       }
+      // `place.rework_region` dual-mode sandbox: `pcb_layout` may iterate purely in memory (`apply=false`)
+      // to emit a scope-verified `staged_id`, while live landing (`apply=true`) stays strictly `pcb_floorplan`/`general`!
+      if (tid === 'place.rework_region') {
+        return wantsApply ? ['pcb_floorplan', 'general'] : ['pcb_floorplan', 'pcb_layout', 'general'];
+      }
       // spec.kind === 'patch' (routing/pour/gloss/via): owned exclusively by pcb_floorplan & general!
       // NEVER pcb_layout, NEVER pcb_review, and NEVER pcb_silkscreen (copper-immutable!).
       return ['pcb_floorplan', 'general'];

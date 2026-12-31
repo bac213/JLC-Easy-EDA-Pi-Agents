@@ -172,12 +172,15 @@ export function estimatePortBBox(wireDir: number, px: number, py: number, netNam
     nameLen > 0
       ? Math.max(PORT_BODY_REACH, PORT_NAME_START + PORT_NAME_CHAR_WIDTH * nameLen)
       : PORT_BODY_REACH;
-  // Real EasyEDA Pro NetPort pentagon/diamond is ~50 units long along wireDir and ~9 units tall (±4.5),
-  // so two adjacent 10-mil pitch pins (e.g. UART_TX & UART_RX) sit cleanly parallel without falsely colliding!
+  // Real EasyEDA Pro NetPort pentagon/diamond is ~50 units long along wireDir:
+  // - Horizontal (0°/180°): ~9 units tall (±4.5), so two adjacent 10-mil pitch pins (e.g. UART_TX & UART_RX)
+  //   sit cleanly parallel without falsely colliding.
+  // - Vertical (90°/270°): diamond/pentagon body + rotated net label is ~12-13 units wide (±6.5), so two
+  //   vertical ports only 10 units apart (e.g. C27.1@760 vs R13.2@770) are detected as colliding!
   if (dir === 0) return { minX: px - 2, minY: py - 4.5, maxX: px + reach, maxY: py + 4.5 };
   if (dir === 180) return { minX: px - reach, minY: py - 4.5, maxX: px + 2, maxY: py + 4.5 };
-  if (dir === 90) return { minX: px - 4.5, minY: py - 2, maxX: px + 4.5, maxY: py + reach };
-  return { minX: px - 4.5, minY: py - reach, maxX: px + 4.5, maxY: py + 2 };
+  if (dir === 90) return { minX: px - 6.5, minY: py - 2, maxX: px + 6.5, maxY: py + reach };
+  return { minX: px - 6.5, minY: py - reach, maxX: px + 6.5, maxY: py + 2 };
 }
 
 
@@ -297,9 +300,14 @@ async function resolveNameVisibleNetPortDevices(
   return resolved;
 }
 
+const TRANSIENT_PORT_BIND_ERROR_RE =
+  /SESSION_DEAD|render is gone|REQUEST_TIMEOUT|timed\s*out|超时|closed|disconnected|EPIPE|进程断开/i;
+
 /**
  * Point EasyEDA Pro's OUT / BI net-port defaults at the name-showing devices.
- * Never throws: a failure only downgrades to "port keeps EDA's current default device".
+ * Retries transient CLI/session blips (e.g. SESSION_DEAD during renderer reload) so OUT/BI
+ * ports never silently downgrade to EasyEDA's nameless default symbol.
+ * Never throws: a permanent failure still downgrades with a warning.
  */
 export async function ensureNameShowingNetPortBindings(
   bridge: EdaBridge,
@@ -309,7 +317,33 @@ export async function ensureNameShowingNetPortBindings(
   const warnings: string[] = [];
   const wanted = Array.from(new Set(dirs));
   if (wanted.length === 0) return { applied, warnings };
-  const devices = await resolveNameVisibleNetPortDevices(bridge);
+  let devices = await resolveNameVisibleNetPortDevices(bridge);
+  // If any requested direction missed (e.g. transient SESSION_DEAD during lib_Device.search), retry search once.
+  if (wanted.some((d) => !devices[d])) {
+    devices = await resolveNameVisibleNetPortDevices(bridge);
+  }
+  const bindOne = async (dir: 'OUT' | 'BI', entry: Record<string, unknown>): Promise<boolean> => {
+    const retryDelaysMs = [350, 700];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        await bridge.callEda(`sch_PrimitiveComponent.setNetPortComponentUuid_${dir}`, [entry], 8000);
+        return true;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt < retryDelaysMs.length && TRANSIENT_PORT_BIND_ERROR_RE.test(msg)) {
+          await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+          continue;
+        }
+        break;
+      }
+    }
+    warnings.push(
+      `绑定名称可见的 ${dir} 端口器件失败：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+    );
+    return false;
+  };
   for (const dir of wanted) {
     const entry = devices[dir];
     if (!entry) {
@@ -318,16 +352,62 @@ export async function ensureNameShowingNetPortBindings(
       );
       continue;
     }
-    try {
-      await bridge.callEda(`sch_PrimitiveComponent.setNetPortComponentUuid_${dir}`, [entry], 8000);
+    if (await bindOne(dir, entry)) {
       applied.push(dir);
-    } catch (err) {
-      warnings.push(
-        `绑定名称可见的 ${dir} 端口器件失败：${err instanceof Error ? err.message : String(err)}`,
-      );
     }
   }
   return { applied, warnings };
+}
+
+/**
+ * Create a schematic NetPort and verify on readback that EasyEDA Pro did NOT draw a
+ * nameless default `Netport-OUT` / `Netport-BI` symbol. If a nameless symbol is detected,
+ * re-apply `ensureNameShowingNetPortBindings` and recreate the port once cleanly.
+ */
+export async function createNetPortWithVisibleName(
+  bridge: EdaBridge,
+  dir: 'IN' | 'OUT' | 'BI',
+  net: string,
+  x: number,
+  y: number,
+  edaCreateRot: number,
+  mirror = false,
+  timeoutMs = 8000,
+): Promise<Record<string, unknown> | undefined> {
+  const created = (await bridge.callEda(
+    'sch_PrimitiveComponent.createNetPort',
+    [dir, net, x, y, edaCreateRot, mirror],
+    timeoutMs,
+  )) as Record<string, unknown> | undefined;
+  if (dir === 'IN' || !created) return created;
+
+  const createdName = str(created.name) || str(created.componentName) || str(created.symbolName);
+  const createdPid = str(created.primitiveId);
+  if (!createdName || !netPortDeviceHidesName(createdName)) {
+    return created;
+  }
+
+  // EasyEDA Pro silently rendered the nameless default Netport-OUT / Netport-BI -> rebind and recreate once!
+  const rebound = await ensureNameShowingNetPortBindings(bridge, [dir]);
+  if (!rebound.applied.includes(dir)) {
+    return created;
+  }
+  if (createdPid) {
+    try {
+      await bridge.callEda('sch_PrimitiveComponent.delete', [[createdPid]], 8000);
+    } catch {
+      try {
+        await bridge.callEda('sch_PrimitiveComponent.delete', [createdPid], 8000);
+      } catch {
+        return created;
+      }
+    }
+  }
+  return (await bridge.callEda(
+    'sch_PrimitiveComponent.createNetPort',
+    [dir, net, x, y, edaCreateRot, mirror],
+    timeoutMs,
+  )) as Record<string, unknown> | undefined;
 }
 
 export interface ManualWireSpec {
@@ -764,11 +844,45 @@ export interface ObjectiveVisualOverlapInput {
     pinCount: number;
     bodyBBox: BBox;
     fullBBox: BBox;
+    x?: number;
+    y?: number;
+    rotation?: number;
+    mirror?: boolean;
+    displayValue?: string;
+    textAnchors?: Parameters<typeof estimateComponentTextBBoxes>[5] extends infer E
+      ? E extends { textAnchors?: infer A }
+        ? A
+        : never
+      : never;
+    textLabels?: Parameters<typeof estimateComponentTextBBoxes>[5] extends infer E
+      ? E extends { liveLabels?: infer L }
+        ? L
+        : never
+      : never;
+    pins?: Parameters<typeof estimateComponentTextBBoxes>[5] extends infer E
+      ? E extends { pins?: infer P }
+        ? P
+        : never
+      : never;
   }>;
-  createdFlags: ReadonlyArray<{ label: string; ownerCompId?: string; box: BBox }>;
-  createdPorts: ReadonlyArray<{ net: string; ownerCompId?: string; box: BBox }>;
-  allPorts: ReadonlyArray<{ net?: string; id?: string; box: BBox }>;
+  createdFlags: ReadonlyArray<{ label: string; ownerCompId?: string; anchor?: Point2D; box: BBox }>;
+  allFlags?: ReadonlyArray<{ label?: string; id?: string; anchor?: Point2D; box: BBox }>;
+  createdPorts: ReadonlyArray<{ net: string; ownerCompId?: string; anchor?: Point2D; box: BBox }>;
+  allPorts: ReadonlyArray<{ net?: string; id?: string; anchor?: Point2D; box: BBox }>;
   createdWireSegs: ReadonlyArray<{ a: Point2D; b: Point2D; ownerCompIds: ReadonlySet<string> }>;
+}
+
+function shrinkBoxForOverlap(box: BBox, pad: number): BBox | null {
+  const minX = box.minX + pad;
+  const maxX = box.maxX - pad;
+  const minY = box.minY + pad;
+  const maxY = box.maxY - pad;
+  if (maxX <= minX || maxY <= minY) return null;
+  return { minX, minY, maxX, maxY };
+}
+
+function sameAnchorPt(a: Point2D | undefined, b: Point2D): boolean {
+  return Boolean(a && Math.abs(a.x - b.x) <= 0.6 && Math.abs(a.y - b.y) <= 0.6);
 }
 
 /**
@@ -776,6 +890,8 @@ export interface ObjectiveVisualOverlapInput {
  *   1. Newly created flags/ports overlapping foreign component ref/value text boxes
  *   2. Newly drawn wire segments slicing through foreign 2-pin passive text boxes
  *   3. Newly created NetPorts touching/overlapping another NetPort
+ *   4. Newly created Flags overlapping another Flag or any NetPort
+ *   5. Newly drawn wire segments slicing through an existing/created Flag or NetPort symbol/text interior
  */
 export function detectObjectiveVisualOverlaps(input: ObjectiveVisualOverlapInput): string[] {
   const warnings: string[] = [];
@@ -787,10 +903,27 @@ export function detectObjectiveVisualOverlaps(input: ObjectiveVisualOverlapInput
         primitiveId: obs.primitiveId,
         ref: obs.ref,
         isTwoPin: true,
-        boxes: estimateComponentTextBBoxes(obs.bodyBBox, obs.fullBBox, obs.pinCount, obs.ref),
+        boxes: estimateComponentTextBBoxes(
+          obs.bodyBBox,
+          obs.fullBBox,
+          obs.pinCount,
+          obs.ref,
+          obs.displayValue,
+          {
+            originX: obs.x,
+            originY: obs.y,
+            rotation: obs.rotation,
+            mirror: obs.mirror,
+            textAnchors: obs.textAnchors,
+            liveLabels: obs.textLabels,
+            pins: obs.pins,
+          },
+        ),
       });
     }
   }
+
+  const allFlags = input.allFlags ?? input.createdFlags.map((f) => ({ label: f.label, anchor: f.anchor, box: f.box }));
 
   for (const fl of input.createdFlags) {
     for (const ct of compTextBoxes) {
@@ -800,6 +933,29 @@ export function detectObjectiveVisualOverlaps(input: ObjectiveVisualOverlapInput
           `视觉压字告警: 旗标 ${fl.label} 与邻近器件 ${ct.ref} 的位号/参数文字区重叠，请将器件或旗标拉开 >= 30~40 格。`,
         );
         break;
+      }
+    }
+    const shrunkFl = shrinkBoxForOverlap(fl.box, 1.5);
+    if (shrunkFl) {
+      for (const other of allFlags) {
+        if (other.box === fl.box) continue;
+        if (fl.anchor && other.anchor && sameAnchorPt(fl.anchor, other.anchor)) continue;
+        const shrunkOther = shrinkBoxForOverlap(other.box, 1.5);
+        if (shrunkOther && bboxesOverlap(shrunkFl, shrunkOther, false)) {
+          warnings.push(
+            `视觉压字告警: 旗标 ${fl.label} 与相邻旗标${other.label ? ` ${other.label}` : ''} 重叠，请合并共享电源干线或拉开器件间距 >= 40 格。`,
+          );
+          break;
+        }
+      }
+      for (const po of input.allPorts) {
+        const shrunkPo = shrinkBoxForOverlap(po.box, 1.0);
+        if (shrunkPo && bboxesOverlap(shrunkFl, shrunkPo, false)) {
+          warnings.push(
+            `视觉压字告警: 旗标 ${fl.label} 与端口${po.net ? ` '${po.net}'` : ''} 重叠，请拉开器件间距或调整引出方向。`,
+          );
+          break;
+        }
       }
     }
   }
@@ -814,19 +970,33 @@ export function detectObjectiveVisualOverlaps(input: ObjectiveVisualOverlapInput
         break;
       }
     }
-    const expanded = expandBBox(po.box, 1);
+    const shrunkPo = shrinkBoxForOverlap(po.box, 0.5);
     for (const other of input.allPorts) {
       if (other.box === po.box) continue;
-      if (bboxesOverlap(expanded, other.box, true)) {
+      if (po.anchor && other.anchor && sameAnchorPt(po.anchor, other.anchor)) continue;
+      const otherShrunk = shrinkBoxForOverlap(other.box, 0.5);
+      if (shrunkPo && otherShrunk && bboxesOverlap(shrunkPo, otherShrunk, false)) {
         warnings.push(
           `端口拥挤告警: 端口 '${po.net}' 与相邻端口${other.net ? ` '${other.net}'` : ''} 贴边或重叠，请错开引脚引出长度或拉开间距。`,
         );
         break;
       }
     }
+    if (shrunkPo) {
+      for (const fl of allFlags) {
+        const shrunkFl = shrinkBoxForOverlap(fl.box, 1.5);
+        if (shrunkFl && bboxesOverlap(shrunkPo, shrunkFl, false)) {
+          warnings.push(
+            `视觉压字告警: 端口 '${po.net}' 与旗标${fl.label ? ` ${fl.label}` : ''} 重叠，请拉开器件间距或调整引出方向。`,
+          );
+          break;
+        }
+      }
+    }
   }
 
   const reportedWireTextRefs = new Set<string>();
+  const reportedWirePortHits = new Set<string>();
   for (const ws of input.createdWireSegs) {
     if (Math.hypot(ws.b.x - ws.a.x, ws.b.y - ws.a.y) < 12) continue;
     for (const ct of compTextBoxes) {
@@ -836,6 +1006,19 @@ export function detectObjectiveVisualOverlaps(input: ObjectiveVisualOverlapInput
         warnings.push(
           `视觉压字告警: 新建导线 (${ws.a.x},${ws.a.y})->(${ws.b.x},${ws.b.y}) 穿过了器件 ${ct.ref} 的参数文字区，建议将 ${ct.ref} 或走线错开 30~40 格。`,
         );
+      }
+    }
+    for (const po of input.allPorts) {
+      if (sameAnchorPt(po.anchor, ws.a) || sameAnchorPt(po.anchor, ws.b)) continue;
+      const inner = shrinkBoxForOverlap(po.box, 2);
+      if (inner && segmentIntersectsRect(ws.a, ws.b, inner)) {
+        const hitKey = `P:${po.net ?? ''}:${Math.round(po.box.minX)},${Math.round(po.box.minY)}`;
+        if (!reportedWirePortHits.has(hitKey)) {
+          reportedWirePortHits.add(hitKey);
+          warnings.push(
+            `导线穿字提示: 导线 (${ws.a.x},${ws.a.y})->(${ws.b.x},${ws.b.y}) 穿过了端口${po.net ? ` '${po.net}'` : ''} 的符号/文字区，建议拉开间距或绕开。`,
+          );
+        }
       }
     }
   }

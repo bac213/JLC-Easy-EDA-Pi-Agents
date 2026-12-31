@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { insetBoardOutlineNm } from '../boardGeometry.js';
 import { readPcbConstraints } from '../briefStore.js';
-import { resolveNetRoutingRule, type ResolvedNetRoutingRule } from '../localStageService.js';
+import { isGndNetName, resolveNetRoutingRule, type ResolvedNetRoutingRule } from '../localStageService.js';
 import {
   previewRouteToLocalCopper,
   type BlockPreviewRoute,
@@ -17,6 +17,7 @@ import {
 import {
   computeTwoPinSmdBodyGapNm,
   route3DWithRustWorker,
+  type CongestionHeatmapV2Output,
   type Route3DConnectionInput,
   type Route3DPadInput,
   type RouteHint3DInput,
@@ -338,8 +339,22 @@ export function planIncrementalNetConnections(
   const incremental = opts.incremental !== false;
   const netSet = new Set(nets);
   const padsByNet = new Map<string, Array<{ partRef: string; pin: Scene['parts'][number]['pins'][number] }>>();
+  const isRoutableElectricalPart = (part: Scene['parts'][number]): boolean => {
+    if (part.addIntoBom !== false) return true;
+    // In-board DNP footprints (e.g. C28 NFC trim cap, Y1 crystal, R10..R12, J2 CR2032) have real
+    // copper pads & official EasyEDA ratlines and MUST be routed & protected as pad obstacles;
+    // out-of-board excluded DNP parts or 0-pin mechanical symbols remain skipped.
+    if (part.pins.length === 0) return false;
+    return (
+      part.bounds.maxXNm > scene.board.minXNm &&
+      part.bounds.minXNm < scene.board.maxXNm &&
+      part.bounds.maxYNm > scene.board.minYNm &&
+      part.bounds.minYNm < scene.board.maxYNm
+    );
+  };
+
   for (const part of scene.parts) {
-    if (part.addIntoBom === false) continue;
+    if (!isRoutableElectricalPart(part)) continue;
     for (const pin of part.pins) {
       if (pin.net && netSet.has(pin.net)) {
         const list = padsByNet.get(pin.net) ?? [];
@@ -606,19 +621,30 @@ export function planIncrementalNetConnections(
       }
       pairs.sort((p1, p2) => p1.d - p2.d);
       const id = `c_${++connIdx}`;
-      const makeConn = (pair: { u: number; v: number }, altSuffix?: number): Route3DConnectionInput => {
+      const makeConn = (pair: { u: number; v: number; d: number }, altSuffix?: number): Route3DConnectionInput => {
         const a = list[pair.u].pin;
         const b = list[pair.v].pin;
+        const fromL = resolvePinLayer(a.layer);
+        const toL = resolvePinLayer(b.layer);
+        const sameLayer = fromL === toL || fromL === 12 || toL === 12;
+        // Boost ultra-short same-layer local jumps (e.g. IC pin <-> decoupling cap) so PathFinder
+        // locks in sub-3.5mm local bridges before long cross-board buses can slice through them.
+        const priority =
+          sameLayer && pair.d <= 3_500_000
+            ? 3
+            : sameLayer && pair.d <= 6_000_000
+              ? 2
+              : 1;
         return {
           id: altSuffix ? `${id}_alt${altSuffix}` : id,
           net,
-          fromLayer: resolvePinLayer(a.layer),
-          toLayer: resolvePinLayer(b.layer),
+          fromLayer: fromL,
+          toLayer: toL,
           fromPt: { xNm: a.xNm, yNm: a.yNm },
           toPt: { xNm: b.xNm, yNm: b.yNm },
           fromBounds: a.bounds,
           toBounds: b.bounds,
-          priority: 1,
+          priority,
           widthNm: rule.widthNm,
           clearanceNm: rule.clearanceNm,
           viaHoleNm: rule.viaHoleNm,
@@ -650,6 +676,157 @@ export function planIncrementalNetConnections(
   };
 }
 
+/**
+ * Build soft-penalty protection hints (`RouteHint3DInput` `kind: 'soft_keepout'`) for ALL
+ * currently unrouted non-GND pins and ultra-short (< 3.5 mm) pending ratlines across the board,
+ * including nets NOT in the active routing batch!
+ *
+ * Prevents greedy single-wire local optima (e.g. a signal trace cutting across the mouth of an
+ * adjacent unrouted IC power pin, or slicing straight through a 0.8 mm decoupling-cap jumper).
+ */
+export function collectUnroutedGuardSoftKeepoutHints(
+  scene: Scene,
+  opts: {
+    effectiveLayers: number[];
+    constraints: ReturnType<typeof readPcbConstraints>;
+    defaultWidthMm: number;
+    defaultClearanceMm: number;
+    defaultViaHoleMm?: number;
+    defaultViaDiameterMm?: number;
+    incremental?: boolean;
+  },
+): RouteHint3DInput[] {
+  const isRoutablePart = (part: Scene['parts'][number]): boolean => {
+    if (part.addIntoBom !== false) return true;
+    return (
+      part.pins.length > 0 &&
+      part.bounds.maxXNm > scene.board.minXNm &&
+      part.bounds.minXNm < scene.board.maxXNm &&
+      part.bounds.maxYNm > scene.board.minYNm &&
+      part.bounds.minYNm < scene.board.maxYNm
+    );
+  };
+
+  const allNonGndNets = new Set<string>();
+  const pinOwnerByPos = new Map<string, { part: Scene['parts'][number]; pin: Scene['parts'][number]['pins'][number] }>();
+  for (const part of scene.parts) {
+    if (!isRoutablePart(part)) continue;
+    for (const pin of part.pins) {
+      const net = (pin.net ?? '').trim();
+      if (!net || isGndNetName(net)) continue;
+      allNonGndNets.add(net);
+      pinOwnerByPos.set(`${net}:${pin.xNm}:${pin.yNm}`, { part, pin });
+    }
+  }
+  if (allNonGndNets.size === 0) return [];
+
+  const pending = planIncrementalNetConnections(scene, [...allNonGndNets], {
+    effectiveLayers: opts.effectiveLayers,
+    constraints: opts.constraints,
+    defaultWidthMm: opts.defaultWidthMm,
+    defaultClearanceMm: opts.defaultClearanceMm,
+    defaultViaHoleMm: opts.defaultViaHoleMm,
+    defaultViaDiameterMm: opts.defaultViaDiameterMm,
+    usePowerSmartDefault: true,
+    incremental: opts.incremental !== false,
+  });
+  if (pending.connections.length === 0) return [];
+
+  const hints: RouteHint3DInput[] = [];
+  const emittedPadGuards = new Set<string>();
+  const MOUTH_REACH_NM = 850_000; // 0.85 mm outward escape mouth
+  const SIDE_MARGIN_NM = 40_000; // 0.04 mm (stays strictly clear of adjacent fine-pitch pins!)
+  const SHORT_RATLINE_MAX_NM = 3_500_000; // 3.5 mm short local bridge protection
+  const CORRIDOR_HALF_W_NM = 150_000; // 0.15 mm half-width strip
+
+  const emitPadMouthGuard = (net: string, pt: { xNm: number; yNm: number }, layer: number) => {
+    const key = `${net}:${pt.xNm}:${pt.yNm}`;
+    if (emittedPadGuards.has(key)) return;
+    emittedPadGuards.add(key);
+    const owner = pinOwnerByPos.get(key);
+    if (!owner || owner.part.pins.length < 4) return;
+    const { part, pin } = owner;
+    const dx = pin.xNm - part.xNm;
+    const dy = pin.yNm - part.yNm;
+    if (Math.abs(dx) < 50_000 && Math.abs(dy) < 50_000) return;
+    const b = pin.bounds;
+    let mouth: Scene['board'];
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      if (dx < 0) {
+        mouth = {
+          minXNm: b.minXNm - MOUTH_REACH_NM,
+          maxXNm: b.minXNm,
+          minYNm: b.minYNm - SIDE_MARGIN_NM,
+          maxYNm: b.maxYNm + SIDE_MARGIN_NM,
+        };
+      } else {
+        mouth = {
+          minXNm: b.maxXNm,
+          maxXNm: b.maxXNm + MOUTH_REACH_NM,
+          minYNm: b.minYNm - SIDE_MARGIN_NM,
+          maxYNm: b.maxYNm + SIDE_MARGIN_NM,
+        };
+      }
+    } else if (dy < 0) {
+      mouth = {
+        minXNm: b.minXNm - SIDE_MARGIN_NM,
+        maxXNm: b.maxXNm + SIDE_MARGIN_NM,
+        minYNm: b.minYNm - MOUTH_REACH_NM,
+        maxYNm: b.minYNm,
+      };
+    } else {
+      mouth = {
+        minXNm: b.minXNm - SIDE_MARGIN_NM,
+        maxXNm: b.maxXNm + SIDE_MARGIN_NM,
+        minYNm: b.maxYNm,
+        maxYNm: b.maxYNm + MOUTH_REACH_NM,
+      };
+    }
+    hints.push({
+      kind: 'soft_keepout',
+      layer: layer === 12 ? 0 : layer,
+      bounds: mouth,
+      allowNet: net,
+      penalty: 45,
+    });
+  };
+
+  for (const c of pending.connections) {
+    emitPadMouthGuard(c.net, c.fromPt, c.fromLayer);
+    emitPadMouthGuard(c.net, c.toPt, c.toLayer);
+
+    // Protect ultra-short same-layer pending ratlines (e.g. U4.12 <-> C23.1, C30.1 <-> C31.1)
+    const sameLayer = c.fromLayer === c.toLayer || c.fromLayer === 12 || c.toLayer === 12;
+    if (!sameLayer) continue;
+    const dist = Math.hypot(c.toPt.xNm - c.fromPt.xNm, c.toPt.yNm - c.fromPt.yNm);
+    if (dist < 150_000 || dist > SHORT_RATLINE_MAX_NM) continue;
+    const effLayer = c.fromLayer !== 12 ? c.fromLayer : c.toLayer !== 12 ? c.toLayer : 1;
+    const steps = dist > 1_200_000 ? 3 : 2;
+    for (let s = 0; s < steps; s++) {
+      const t0 = s / steps;
+      const t1 = (s + 1) / steps;
+      const x0 = Math.round(c.fromPt.xNm + (c.toPt.xNm - c.fromPt.xNm) * t0);
+      const y0 = Math.round(c.fromPt.yNm + (c.toPt.yNm - c.fromPt.yNm) * t0);
+      const x1 = Math.round(c.fromPt.xNm + (c.toPt.xNm - c.fromPt.xNm) * t1);
+      const y1 = Math.round(c.fromPt.yNm + (c.toPt.yNm - c.fromPt.yNm) * t1);
+      hints.push({
+        kind: 'soft_keepout',
+        layer: effLayer,
+        bounds: {
+          minXNm: Math.min(x0, x1) - CORRIDOR_HALF_W_NM,
+          maxXNm: Math.max(x0, x1) + CORRIDOR_HALF_W_NM,
+          minYNm: Math.min(y0, y1) - CORRIDOR_HALF_W_NM,
+          maxYNm: Math.max(y0, y1) + CORRIDOR_HALF_W_NM,
+        },
+        allowNet: c.net,
+        penalty: 55,
+      });
+    }
+  }
+
+  return hints;
+}
+
 export async function buildRoute3DPatchFromScene(
   scene: Scene,
   params: Record<string, unknown>,
@@ -671,6 +848,13 @@ export async function buildRoute3DPatchFromScene(
   cornerStyle: TrackCornerStyle | 'none';
   smoothedCorners: number;
   smoothedCurves: number;
+  unroutedGuardHintCount?: number;
+  congestionV2?: CongestionHeatmapV2Output;
+  probeMode?: boolean;
+  skippedFallbackRetries?: boolean;
+  maxRoundsCap?: number;
+  probeGridNm?: number;
+  rustCalls: number;
 }> {
   const nets = Array.isArray(params.nets)
     ? (params.nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
@@ -684,7 +868,22 @@ export async function buildRoute3DPatchFromScene(
   const effectiveLayers = resolveDefaultRoutingLayers(scene, {
     ...(explicitLayers?.length ? { requestedLayers: explicitLayers } : {}),
   });
-  const routeTimeoutMs = Math.max(5_000, Math.min(90_000, finiteOr(params.timeout_ms, 45_000)));
+  const probeMode = params.probe_mode === true;
+  const skipFallbackRetries = probeMode || params.skip_fallback_retries === true;
+  const maxRoundsCap = probeMode
+    ? Math.max(1, Math.min(4, Math.round(finiteOr(params.max_rounds, 4))))
+    : typeof params.max_rounds === 'number' && Number.isFinite(params.max_rounds)
+      ? Math.max(1, Math.min(8, Math.round(params.max_rounds)))
+      : undefined;
+  const startedAtMs = Date.now();
+  const minTimeoutMs = probeMode ? 50 : 5_000;
+  const defaultTimeoutMs = probeMode ? 20_000 : 45_000;
+  const routeTimeoutMs = Math.max(
+    minTimeoutMs,
+    Math.min(90_000, finiteOr(params.timeout_ms, defaultTimeoutMs)),
+  );
+  const deadlineMs = startedAtMs + routeTimeoutMs;
+  const remainingTimeoutMs = () => Math.max(0, deadlineMs - Date.now());
   const explicitTrackWidth = params.track_width_mm !== undefined;
   const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.15)));
   const clearanceMm = Math.max(0.08, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
@@ -698,7 +897,9 @@ export async function buildRoute3DPatchFromScene(
       : undefined;
   const allowVias = params.allow_vias !== false;
   const lockTracks = params.lock_tracks === true;
-  const cornerStyle = parseTrackCornerStyle(params.corner_style ?? params.style, 'chamfer45');
+  const cornerStyle = probeMode
+    ? 'none'
+    : parseTrackCornerStyle(params.corner_style ?? params.style, 'chamfer45');
   const chamferMm =
     typeof params.chamfer_mm === 'number' && Number.isFinite(params.chamfer_mm) ? params.chamfer_mm : undefined;
   const bezierRadiusMm =
@@ -749,7 +950,14 @@ export async function buildRoute3DPatchFromScene(
     }));
 
   for (const part of scene.parts) {
-    if (part.addIntoBom === false) continue;
+    const inBoardElectricalDnp =
+      part.addIntoBom === false &&
+      part.pins.length > 0 &&
+      part.bounds.maxXNm > scene.board.minXNm &&
+      part.bounds.minXNm < scene.board.maxXNm &&
+      part.bounds.maxYNm > scene.board.minYNm &&
+      part.bounds.minYNm < scene.board.maxYNm;
+    if (part.addIntoBom === false && !inBoardElectricalDnp) continue;
     const bodyGap = computeTwoPinSmdBodyGapNm(part);
     if (bodyGap) {
       allBodyKeepouts.push({
@@ -818,6 +1026,10 @@ export async function buildRoute3DPatchFromScene(
       cornerStyle,
       smoothedCorners: 0,
       smoothedCurves: 0,
+      ...(probeMode ? { probeMode: true } : {}),
+      ...(skipFallbackRetries ? { skippedFallbackRetries: true } : {}),
+      ...(maxRoundsCap !== undefined ? { maxRoundsCap } : {}),
+      rustCalls: 0,
     };
   }
 
@@ -828,8 +1040,37 @@ export async function buildRoute3DPatchFromScene(
     ? Math.max(100_000, Math.min(plan.minConnWidthNm, 150_000))
     : Math.max(100_000, plan.minConnWidthNm);
 
+  const boardSpanNm = Math.max(
+    scene.board.maxXNm - scene.board.minXNm,
+    scene.board.maxYNm - scene.board.minYNm,
+  );
+  const explicitGridMm =
+    typeof params.grid_mm === 'number' && Number.isFinite(params.grid_mm) && params.grid_mm > 0
+      ? params.grid_mm
+      : undefined;
+  let effectiveGridNm = explicitGridMm
+    ? Math.max(50_800, Math.min(254_000, Math.round(explicitGridMm * 1e6)))
+    : 50_800;
+  if (!explicitGridMm && probeMode) {
+    // Fast single-pass probe grid: 4 mil (101.6 um) on compact boards or boards with fine-pitch IC pads,
+    // 5 mil (127 um) on large (> 70 mm) boards without sub-0.32 mm multi-pin IC pads.
+    const hasFinePitchIcPads = scene.parts.some(
+      (p) =>
+        p.pins.length >= 8 &&
+        p.pins.some(
+          (pin) =>
+            Math.min(
+              pin.bounds.maxXNm - pin.bounds.minXNm,
+              pin.bounds.maxYNm - pin.bounds.minYNm,
+            ) < 320_000,
+        ),
+    );
+    effectiveGridNm = boardSpanNm > 70_000_000 && !hasFinePitchIcPads ? 127_000 : 101_600;
+  }
+
   // Adaptive tight routing window (+14 mm apron around target connections, clamped to board)
   // speeds up regional multi-layer batches dramatically; falls back to full board if cropped run leaves unresolved edges.
+  // In `probe_mode` / `skip_fallback_retries`, run a single fast full-board pass directly without cascading retries.
   let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
   for (const c of plan.connections) {
     cMinX = Math.min(cMinX, c.fromBounds.minXNm, c.toBounds.minXNm);
@@ -846,8 +1087,24 @@ export async function buildRoute3DPatchFromScene(
   };
   const boardArea = Math.max(1, (scene.board.maxXNm - scene.board.minXNm) * (scene.board.maxYNm - scene.board.minYNm));
   const cropArea = Math.max(1, (croppedWindow.maxXNm - croppedWindow.minXNm) * (croppedWindow.maxYNm - croppedWindow.minYNm));
-  const useCropped = cropArea < boardArea * 0.72;
+  const useCropped = !skipFallbackRetries && cropArea < boardArea * 0.72;
   const initialWindow = useCropped ? croppedWindow : scene.board;
+
+  const protectUnroutedEscapes = probeMode
+    ? params.protect_unrouted_escapes === true
+    : params.protect_unrouted_escapes !== false;
+  const unroutedGuardHints = protectUnroutedEscapes
+    ? collectUnroutedGuardSoftKeepoutHints(scene, {
+        effectiveLayers,
+        constraints,
+        defaultWidthMm: trackWidthMm,
+        defaultClearanceMm: clearanceMm,
+        defaultViaHoleMm: explicitViaHoleMm,
+        defaultViaDiameterMm: explicitViaDiamMm,
+        incremental,
+      })
+    : [];
+  const allHints: RouteHint3DInput[] = [...allBodyKeepouts, ...unroutedGuardHints];
 
   const boxOverlaps = (a: Scene['board'], b: Scene['board']) =>
     a.maxXNm >= b.minXNm && a.minXNm <= b.maxXNm && a.maxYNm >= b.minYNm && a.minYNm <= b.maxYNm;
@@ -856,7 +1113,7 @@ export async function buildRoute3DPatchFromScene(
     lines: typeof existingLines,
     obs: typeof allObstacles,
     pads: typeof allPads,
-    hints: typeof allBodyKeepouts,
+    hints: RouteHint3DInput[],
   ) => {
     if (win === scene.board) return { lines, obs, pads, hints };
     const ext = expand(win, 2_000_000);
@@ -870,14 +1127,19 @@ export async function buildRoute3DPatchFromScene(
       }),
       obs: obs.filter((o) => boxOverlaps(o.bounds, ext)),
       pads: pads.filter((p) => boxOverlaps(p.bounds, ext)),
-      hints: hints.filter((h) => h.kind !== 'keepout' || boxOverlaps(h.bounds, ext)),
+      hints: hints.filter((h) => (h.kind !== 'keepout' && h.kind !== 'soft_keepout') || boxOverlaps(h.bounds, ext)),
     };
   };
 
-  const initFiltered = filterForWindow(initialWindow, existingLines, allObstacles, allPads, allBodyKeepouts);
+  const initBudgetMs = remainingTimeoutMs();
+  if (initBudgetMs <= 0) {
+    throw new Error(`route.rust_3d 超过时间预算 (${routeTimeoutMs} ms)`);
+  }
+  const initFiltered = filterForWindow(initialWindow, existingLines, allObstacles, allPads, allHints);
+  let rustCalls = 1;
   let res = await route3DWithRustWorker(
     {
-      gridNm: 50_800,
+      gridNm: effectiveGridNm,
       trackWidthNm: gridBaseWidthNm,
       clearanceNm: Math.max(100_000, plan.minConnClearNm),
       viaHoleNm: Math.round(viaHoleMm * 1e6),
@@ -892,7 +1154,7 @@ export async function buildRoute3DPatchFromScene(
       connections: plan.connections,
       ...(initFiltered.hints.length ? { hints: initFiltered.hints } : {}),
     },
-    { timeoutMs: routeTimeoutMs },
+    { timeoutMs: initBudgetMs },
   );
   if (!res) {
     throw new Error('Rust eda-core-cli 二进制不可用，无法执行 route.rust_3d');
@@ -902,11 +1164,13 @@ export async function buildRoute3DPatchFromScene(
   let allVias = [...res.vias];
   let totalDurationMs = res.durationMs;
   let remainingUnresolved = res.unresolved;
+  let latestCongestionV2 = res.congestionV2;
 
   // If cropped regional window left unresolved connections, first try an expanded +28 mm
   // intermediate fine-grid window (keeps full 2-mil precision up to ~60 mm span!) before
   // falling back to the full board (which stays at <= 4 mil up to ~120 mm span).
-  if (useCropped && remainingUnresolved.length > 0) {
+  // Skipped completely when `probe_mode` / `skip_fallback_retries` is enabled or time budget is exhausted.
+  if (!skipFallbackRetries && useCropped && remainingUnresolved.length > 0 && remainingTimeoutMs() >= 1_500) {
     const buildRunningState = () => {
       const runningLines = [
         ...existingLines,
@@ -928,7 +1192,8 @@ export async function buildRoute3DPatchFromScene(
 
     const midUnresolvedSet = new Set(remainingUnresolved.map((u) => u.connId));
     const midRetryConns = plan.connections.filter((c) => midUnresolvedSet.has(c.id));
-    if (midRetryConns.length > 0) {
+    const midBudgetMs = remainingTimeoutMs();
+    if (midRetryConns.length > 0 && midBudgetMs >= 1_500) {
       let mMinX = Infinity, mMinY = Infinity, mMaxX = -Infinity, mMaxY = -Infinity;
       for (const c of midRetryConns) {
         mMinX = Math.min(mMinX, c.fromBounds.minXNm, c.toBounds.minXNm);
@@ -947,10 +1212,11 @@ export async function buildRoute3DPatchFromScene(
       const midArea = Math.max(1, (midWindow.maxXNm - midWindow.minXNm) * (midWindow.maxYNm - midWindow.minYNm));
       if (midSpanNm <= 60_500_000 && midArea < boardArea * 0.85 && midArea > cropArea * 1.15) {
         const { runningLines, runningObs } = buildRunningState();
-        const midFiltered = filterForWindow(midWindow, runningLines, runningObs, allPads, allBodyKeepouts);
+        const midFiltered = filterForWindow(midWindow, runningLines, runningObs, allPads, allHints);
+        rustCalls += 1;
         const midRetry = await route3DWithRustWorker(
           {
-            gridNm: 50_800,
+            gridNm: effectiveGridNm,
             trackWidthNm: gridBaseWidthNm,
             clearanceNm: Math.max(100_000, plan.minConnClearNm),
             viaHoleNm: Math.round(viaHoleMm * 1e6),
@@ -965,25 +1231,28 @@ export async function buildRoute3DPatchFromScene(
             connections: midRetryConns,
             ...(midFiltered.hints.length ? { hints: midFiltered.hints } : {}),
           },
-          { timeoutMs: routeTimeoutMs },
+          { timeoutMs: midBudgetMs },
         );
         if (midRetry) {
           totalDurationMs += midRetry.durationMs;
           allTracks.push(...midRetry.tracks);
           allVias.push(...midRetry.vias);
           remainingUnresolved = midRetry.unresolved;
+          if (midRetry.congestionV2) latestCongestionV2 = midRetry.congestionV2;
         }
       }
     }
 
-    if (remainingUnresolved.length > 0) {
+    const fullBudgetMs = remainingTimeoutMs();
+    if (remainingUnresolved.length > 0 && fullBudgetMs >= 1_500) {
       const unresolvedIdSet = new Set(remainingUnresolved.map((u) => u.connId));
       const retryConns = plan.connections.filter((c) => unresolvedIdSet.has(c.id));
       if (retryConns.length > 0) {
         const { runningLines, runningObs } = buildRunningState();
+        rustCalls += 1;
         const fullRetry = await route3DWithRustWorker(
           {
-            gridNm: 50_800,
+            gridNm: effectiveGridNm,
             trackWidthNm: gridBaseWidthNm,
             clearanceNm: Math.max(100_000, plan.minConnClearNm),
             viaHoleNm: Math.round(viaHoleMm * 1e6),
@@ -996,15 +1265,16 @@ export async function buildRoute3DPatchFromScene(
             existingLines: runningLines,
             pads: allPads,
             connections: retryConns,
-            ...(allBodyKeepouts.length ? { hints: allBodyKeepouts } : {}),
+            ...(allHints.length ? { hints: allHints } : {}),
           },
-          { timeoutMs: routeTimeoutMs },
+          { timeoutMs: fullBudgetMs },
         );
         if (fullRetry) {
           totalDurationMs += fullRetry.durationMs;
           allTracks.push(...fullRetry.tracks);
           allVias.push(...fullRetry.vias);
           remainingUnresolved = fullRetry.unresolved;
+          if (fullRetry.congestionV2) latestCongestionV2 = fullRetry.congestionV2;
         }
       }
     }
@@ -1013,7 +1283,8 @@ export async function buildRoute3DPatchFromScene(
   const finalUnresolved: Array<{ id: string; net: string; reason: string }> = [];
 
   // P1-3: Alternate-pad fallback for multi-pad islands when the closest pad was boxed in by Stage-1 traces
-  if (remainingUnresolved.length > 0 && plan.alternateConnections.size > 0) {
+  // Skipped in `probe_mode` / `skip_fallback_retries` or when remaining time budget is insufficient.
+  if (!skipFallbackRetries && remainingUnresolved.length > 0 && plan.alternateConnections.size > 0 && remainingTimeoutMs() >= 1_500) {
     const runningExistingLines = [
       ...existingLines,
       ...allTracks.map((t) => ({
@@ -1044,12 +1315,15 @@ export async function buildRoute3DPatchFromScene(
       const alts = plan.alternateConnections.get(u.connId) ?? [];
       let rescued = false;
       for (const altConn of alts) {
+        const altBudgetMs = remainingTimeoutMs();
+        if (altBudgetMs < 1_500) break;
         const altWidthNm = altConn.widthNm ?? plan.minConnWidthNm;
         const altBaseWidthNm =
           altWidthNm > 200_000 ? Math.max(100_000, Math.min(altWidthNm, 150_000)) : Math.max(100_000, altWidthNm);
+        rustCalls += 1;
         const retryRes = await route3DWithRustWorker(
           {
-            gridNm: 50_800,
+            gridNm: effectiveGridNm,
             trackWidthNm: altBaseWidthNm,
             clearanceNm: Math.max(100_000, altConn.clearanceNm ?? plan.minConnClearNm),
             viaHoleNm: Math.round(viaHoleMm * 1e6),
@@ -1064,7 +1338,7 @@ export async function buildRoute3DPatchFromScene(
             connections: [altConn],
             ...(allBodyKeepouts.length ? { hints: allBodyKeepouts } : {}),
           },
-          { timeoutMs: routeTimeoutMs },
+          { timeoutMs: altBudgetMs },
         );
         if (retryRes) {
           totalDurationMs += retryRes.durationMs;
@@ -1159,6 +1433,12 @@ export async function buildRoute3DPatchFromScene(
     cornerStyle,
     smoothedCorners,
     smoothedCurves,
+    unroutedGuardHintCount: unroutedGuardHints.length,
+    ...(latestCongestionV2 ? { congestionV2: latestCongestionV2 } : {}),
+    ...(probeMode ? { probeMode: true, probeGridNm: effectiveGridNm } : {}),
+    ...(skipFallbackRetries ? { skippedFallbackRetries: true } : {}),
+    ...(maxRoundsCap !== undefined ? { maxRoundsCap } : {}),
+    rustCalls,
   };
 }
 
@@ -1317,7 +1597,14 @@ export function buildSilkAutoDesignatorsPatch(
 
   const moveDesignators: NonNullable<PcbPatch['moveDesignators']> = [];
   for (const part of scene.parts) {
-    if (part.addIntoBom === false) continue;
+    const inBoardNettedDnp =
+      part.addIntoBom === false &&
+      part.pins.some((pin) => Boolean(pin.net?.trim())) &&
+      part.bounds.maxXNm > scene.board.minXNm &&
+      part.bounds.minXNm < scene.board.maxXNm &&
+      part.bounds.maxYNm > scene.board.minYNm &&
+      part.bounds.minYNm < scene.board.maxYNm;
+    if (part.addIntoBom === false && !inBoardNettedDnp) continue;
     if (part.fixed || lockedSet.has(normalizeRefKey(part.ref))) continue;
     if (filterSet && !filterSet.has(normalizeRefKey(part.ref))) continue;
     const minX = part.bounds.minXNm / 1e6;

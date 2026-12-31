@@ -27,6 +27,7 @@ import {
   type PcbPatch,
   type PcbPatchValidationOptions,
   type PcbPatchValidationResult,
+  type PcbRegionAddOp,
   type PcbSilkFillAddOp,
   type PcbSilkObjectAddOp,
   type PcbSilkPolylineAddOp,
@@ -669,6 +670,9 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
         const createdFillIds = Array.isArray(canvasResult?.createdFillIds)
           ? (canvasResult.createdFillIds as string[])
           : [];
+        const createdRegionIds = Array.isArray(canvasResult?.createdRegionIds)
+          ? (canvasResult.createdRegionIds as string[])
+          : [];
         const createdSilkTextIds = Array.isArray(canvasResult?.createdSilkTextIds)
           ? (canvasResult.createdSilkTextIds as string[])
           : [];
@@ -686,6 +690,9 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
           : [];
         const deletedViaSnapshots = Array.isArray(canvasResult?.deletedViaSnapshots)
           ? (canvasResult.deletedViaSnapshots as PcbViaAddOp[])
+          : [];
+        const deletedRegionSnapshots = Array.isArray(canvasResult?.deletedRegionSnapshots)
+          ? (canvasResult.deletedRegionSnapshots as PcbRegionAddOp[])
           : [];
         const deletedSilkTextSnapshots = Array.isArray(canvasResult?.deletedSilkTextSnapshots)
           ? (canvasResult.deletedSilkTextSnapshots as PcbSilkTextAddOp[])
@@ -716,8 +723,10 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
           ...(previousVias.length ? { modifyVias: previousVias } : {}),
           ...(createdPourIds.length ? { deletePourIds: createdPourIds } : {}),
           ...(createdFillIds.length ? { deleteFillIds: createdFillIds } : {}),
+          ...(createdRegionIds.length ? { deleteRegionIds: createdRegionIds } : {}),
           ...(deletedTrackSnapshots.length ? { addTracks: deletedTrackSnapshots } : {}),
           ...(deletedViaSnapshots.length ? { addVias: deletedViaSnapshots } : {}),
+          ...(deletedRegionSnapshots.length ? { addRegions: deletedRegionSnapshots } : {}),
           ...(previousDesignators.length ? { moveDesignators: previousDesignators } : {}),
           ...(createdSilkTextIds.length ? { deleteSilkTextIds: createdSilkTextIds } : {}),
           ...(previousSilkTexts.length ? { modifySilkTexts: previousSilkTexts } : {}),

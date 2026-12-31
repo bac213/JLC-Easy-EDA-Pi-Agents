@@ -128,7 +128,10 @@ test('partial placement, branch restoration, blueprint change and alert review a
   replies.push({ ok: true, placed: [{ ref: 'U1' }], errors: ['C1 collision'] });
   assert.deepEqual((await api.place(place, ctx)).block.remaining, ['C1']);
   emit('session_shutdown');
-  assert.equal((await api.place(status, ctx)).ok, false);
+  const shutStatus = await api.place(status, ctx);
+  assert.equal(shutStatus.ok, true);
+  assert.equal(shutStatus.has_plan, false);
+  assert.equal(shutStatus.block.phase, 'none');
   emit('session_start');
   replies.push({ ok: true, page: { name: 'P1' }, parts: [{ designator: 'U1' }] });
   assert.deepEqual((await api.place(status, ctx)).block.remaining, ['C1']);
@@ -179,7 +182,10 @@ test('no queue on existing canvas, incomplete blocks, duplicate refs or unrelate
   assert.equal(blocks.schedule(preview, [...blueprint.components, { ref: 'r1' }], nets), undefined);
   const { api, ctx } = fixture(t);
   await api.place(previewInput, ctx);
-  assert.equal((await api.place(status, { ...ctx, page: 'P2' })).ok, false);
+  const p2Status = await api.place(status, { ...ctx, page: 'P2' });
+  assert.equal(p2Status.ok, true);
+  assert.equal(p2Status.has_plan, false);
+  assert.equal(p2Status.block.phase, 'none');
   assert.equal((await api.place(previewInput, ctx)).ok, false);
 });
 

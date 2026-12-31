@@ -57,18 +57,28 @@ export interface CreatedFlagEntry {
 export interface FlagVisualEntry {
   label: string;
   ownerCompId?: string;
+  anchor?: Point2D;
+  box: BBox;
+}
+
+export interface AllFlagVisualEntry {
+  label?: string;
+  id?: string;
+  anchor?: Point2D;
   box: BBox;
 }
 
 export interface PortVisualEntry {
   net: string;
   ownerCompId?: string;
+  anchor?: Point2D;
   box: BBox;
 }
 
 export interface AllPortVisualEntry {
   net?: string;
   id?: string;
+  anchor?: Point2D;
   box: BBox;
 }
 
@@ -168,6 +178,7 @@ export interface ConnectCtx {
 
   drawnWires: TrackedWireSegment[];
   createdFlagVisuals: FlagVisualEntry[];
+  allFlagVisuals: AllFlagVisualEntry[];
   createdPortVisuals: PortVisualEntry[];
   allPortVisuals: AllPortVisualEntry[];
   createdWireSegVisuals: CreatedWireSegVisualEntry[];
@@ -499,6 +510,7 @@ export async function initConnectContext(
     upsideDownVccRefs: [],
     drawnWires: [],
     createdFlagVisuals: [],
+    allFlagVisuals: [],
     createdPortVisuals: [],
     allPortVisuals: [],
     createdWireSegVisuals: [],
@@ -580,7 +592,9 @@ export async function initConnectContext(
       const fNet = (str(c.net) || str(c.name)).toUpperCase();
       if (fNet) ctx.existingCanvasFlags.push({ primitiveId: pid, net: fNet, x: cx, y: cy });
       const railKind = classifyPowerOrGroundNet(fNet) ?? 'GND';
-      ctx.usedFlagBoxes.push({ id: pid, anchor: { x: cx, y: cy }, box: estimateFlagBBox(railKind, cx, cy, crot, fNet) });
+      const flagBox = estimateFlagBBox(railKind, cx, cy, crot, fNet);
+      ctx.usedFlagBoxes.push({ id: pid, anchor: { x: cx, y: cy }, box: flagBox });
+      ctx.allFlagVisuals.push({ id: pid, label: fNet || undefined, anchor: { x: cx, y: cy }, box: flagBox });
     } else if (cType === 'netport') {
       const subComp =
         c.component && typeof c.component === 'object' ? (c.component as Record<string, unknown>) : undefined;
@@ -598,7 +612,7 @@ export async function initConnectContext(
         anchor: { x: cx, y: cy },
         box: portBox,
       });
-      ctx.allPortVisuals.push({ id: pid, net: portNet || undefined, box: portBox });
+      ctx.allPortVisuals.push({ id: pid, net: portNet || undefined, anchor: { x: cx, y: cy }, box: portBox });
     }
   }
 

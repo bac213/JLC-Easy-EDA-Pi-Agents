@@ -31,6 +31,7 @@ export async function runPostChecksAndAssembleResult(ctx: ConnectCtx) {
     existingCanvasFlags,
     usedFlagBoxes,
     createdFlagVisuals,
+    allFlagVisuals,
     createdPortVisuals,
     allPortVisuals,
     createdWireSegVisuals,
@@ -112,10 +113,11 @@ export async function runPostChecksAndAssembleResult(ctx: ConnectCtx) {
     }
   }
 
-  // Objective visual-box overlap check: report real text/port collisions honestly without silently distorting wires
+  // Objective visual-box overlap check: report real text/port/flag collisions honestly without silently distorting wires
   const objectiveVisualWarnings = detectObjectiveVisualOverlaps({
     obstacles,
     createdFlags: createdFlagVisuals,
+    allFlags: allFlagVisuals,
     createdPorts: createdPortVisuals,
     allPorts: allPortVisuals,
     createdWireSegs: createdWireSegVisuals,

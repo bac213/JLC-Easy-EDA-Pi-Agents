@@ -534,6 +534,7 @@ const VM_REALM_SDK_JS = `
     deleteViaIds: [],
     addPours: [],
     addFills: [],
+    addRegions: [],
     moveDesignators: [],
     rebuildCopper: false,
   };
@@ -579,6 +580,15 @@ const VM_REALM_SDK_JS = `
         ...(opts && typeof opts === 'object' ? opts : {}),
       });
     },
+    addRegion(layer, polygonMm, ruleTypes = [6, 7, 8], regionName = '') {
+      bumpOp(1);
+      patchOps.addRegions.push({
+        layer: Number(layer),
+        polygonMm: (Array.isArray(polygonMm) ? polygonMm : []).map((pt) => [Number(pt[0]), Number(pt[1])]),
+        ruleTypes: Array.isArray(ruleTypes) && ruleTypes.length ? ruleTypes.map(Number) : [6, 7, 8],
+        ...(regionName ? { regionName: String(regionName) } : {}),
+      });
+    },
     moveDesignator(ref, xMm, yMm, rotationDeg) {
       bumpOp(1);
       patchOps.moveDesignators.push({
@@ -601,6 +611,7 @@ const VM_REALM_SDK_JS = `
       if (patchOps.deleteViaIds.length) out.deleteViaIds = patchOps.deleteViaIds.slice();
       if (patchOps.addPours.length) out.addPours = patchOps.addPours.slice();
       if (patchOps.addFills.length) out.addFills = patchOps.addFills.slice();
+      if (patchOps.addRegions.length) out.addRegions = patchOps.addRegions.slice();
       if (patchOps.moveDesignators.length) out.moveDesignators = patchOps.moveDesignators.slice();
       if (patchOps.rebuildCopper) out.rebuildCopper = true;
       return out;

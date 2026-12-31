@@ -32,6 +32,7 @@ export {
 export { placeSchematicComponents } from './sch-write/placeService.js';
 export {
   buildBatchWireNetGroups,
+  createNetPortWithVisibleName,
   detectObjectiveVisualOverlaps,
   ensureNameShowingNetPortBindings,
   estimateFlagBBox,

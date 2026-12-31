@@ -34,6 +34,7 @@ import {
 import type { PointNm } from './peripheralTypes.js';
 import { computePartRelativeTransform, transformPartOffset } from './pose.js';
 import type { Body, Scene } from './scene.js';
+import type { RegionReworkVisualPayload } from './regionRework.js';
 
 export interface ColorBlockRenderResult {
   pngBase64: string;
@@ -2340,6 +2341,393 @@ export async function renderMacroPackColorPng(args: {
     };
   } catch (err) {
     console.warn('[blockVisualRenderer] renderMacroPackColorPng failed:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+/**
+ * Render an In-Situ Regional Rework Sandbox (`place.rework_region`) preview PNG.
+ * Shows the zoomed surgical window + 3.5 mm live exterior context:
+ * - Frozen exterior parts & surviving exterior copper tracks in muted slate;
+ * - Cyan dashed `reworkBox` perimeter + gold diamonds at Boundary Anchor Terminals (`E_out`);
+ * - Movable rework parts in high-contrast Top/Bottom colors with scaled pads & RefDes;
+ * - Newly routed tracks (real physical widths, Top solid / Bottom dashed-white-core) & vias;
+ * - Fluorescent magenta dashed ratlines for any remaining unresolved connections & congestion hotspots.
+ * Automatically renders side-by-side `TOP (L1) | BOTTOM (L2 · Thru-View)` when Bottom activity exists.
+ */
+export async function renderRegionReworkPng(args: {
+  visual: RegionReworkVisualPayload;
+  headerNote?: string;
+}): Promise<ColorBlockRenderResult | null> {
+  try {
+    const { createCanvas } = await import('@napi-rs/canvas');
+    const { visual } = args;
+    const { virtualScene, reworkBoxNm, movableRefKeys, boundaryAnchors, addedTracks, addedVias, unresolvedRatlines, hotspots } = visual;
+
+    // Viewport: reworkBox + 3.5 mm real neighbor context, clamped softly to board + 1.5 mm
+    const apronNm = 3_500_000;
+    const viewMinX = Math.max(virtualScene.board.minXNm - 1_500_000, reworkBoxNm.minXNm - apronNm) / 1e6;
+    const viewMaxX = Math.min(virtualScene.board.maxXNm + 1_500_000, reworkBoxNm.maxXNm + apronNm) / 1e6;
+    const viewMinY = Math.max(virtualScene.board.minYNm - 1_500_000, reworkBoxNm.minYNm - apronNm) / 1e6;
+    const viewMaxY = Math.min(virtualScene.board.maxYNm + 1_500_000, reworkBoxNm.maxYNm + apronNm) / 1e6;
+    const spanX = Math.max(4, viewMaxX - viewMinX);
+    const spanY = Math.max(4, viewMaxY - viewMinY);
+
+    const viewBoxNm: BoundsNm = {
+      minXNm: Math.round(viewMinX * 1e6),
+      minYNm: Math.round(viewMinY * 1e6),
+      maxXNm: Math.round(viewMaxX * 1e6),
+      maxYNm: Math.round(viewMaxY * 1e6),
+    };
+    const boxHit = (b: BoundsNm) =>
+      b.maxXNm >= viewBoxNm.minXNm &&
+      b.minXNm <= viewBoxNm.maxXNm &&
+      b.maxYNm >= viewBoxNm.minYNm &&
+      b.minYNm <= viewBoxNm.maxYNm;
+
+    const visibleParts = virtualScene.parts.filter((p) => boxHit(p.bounds) && (p.addIntoBom !== false || p.pins.length > 0));
+    const hasBottomParts = visibleParts.some((p) => p.layer === 2 && movableRefKeys.has(normalizeRefKey(p.ref)));
+    const hasBottomNewTracks = addedTracks.some((t) => t.layer === 2);
+    const isDualPanel = hasBottomParts || hasBottomNewTracks;
+
+    // Assign discrete semantic colors to active nets
+    const activeNetSet = new Set<string>();
+    for (const tr of addedTracks) if (tr.net && !isGndNet(tr.net)) activeNetSet.add(tr.net);
+    for (const u of unresolvedRatlines) if (u.net && !isGndNet(u.net)) activeNetSet.add(u.net);
+    for (const a of boundaryAnchors) if (a.net && !isGndNet(a.net)) activeNetSet.add(a.net);
+    const activeNets = [...activeNetSet]
+      .map((net) => ({ net, cat: classifyNetCategory(net) }))
+      .sort((a, b) => NET_CATEGORY_STYLE[b.cat].priority - NET_CATEGORY_STYLE[a.cat].priority || a.net.localeCompare(b.net));
+    const netColorByName = new Map<string, string>();
+    const netLegend: ColorBlockRenderResult['netLegend'] = [];
+    for (let i = 0; i < activeNets.length; i++) {
+      const style = NET_CATEGORY_STYLE[activeNets[i].cat];
+      netColorByName.set(activeNets[i].net, style.color);
+      netLegend.push({ id: i + 1, net: activeNets[i].net, category: style.label, color: style.color });
+    }
+
+    const widthPx = isDualPanel ? 1440 : 960;
+    const measureCtx = createCanvas(16, 16).getContext('2d');
+    const netLines =
+      netLegend.length > 0
+        ? wrapLegendTokens(
+            measureCtx,
+            'Rework Nets:',
+            netLegend.map((n) => `${n.id}:${n.net}`),
+            widthPx - 36,
+            '12px sans-serif',
+          )
+        : ['Rework Nets: (geometry-only / no signal tracks)'];
+
+    const plotTop = isDualPanel ? 74 : 50;
+    const plotH = isDualPanel ? 580 : 620;
+    const legendTopGap = 14;
+    const legendH = Math.max(82, 34 + netLines.length * 18 + (visual.collisionErrors.length > 0 ? 22 : 0));
+    const heightPx = plotTop + plotH + legendTopGap + legendH;
+
+    const canvas = createCanvas(widthPx, heightPx);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, widthPx, heightPx);
+
+    // Header
+    ctx.fillStyle = '#0F172A';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const header =
+      args.headerNote ??
+      `In-Situ Rework Sandbox | Box (${(reworkBoxNm.minXNm / 1e6).toFixed(1)},${(reworkBoxNm.minYNm / 1e6).toFixed(1)})..(${(reworkBoxNm.maxXNm / 1e6).toFixed(1)},${(reworkBoxNm.maxYNm / 1e6).toFixed(1)}) mm | Unresolved: ${unresolvedRatlines.length}`;
+    ctx.fillText(header, 16, 20);
+
+    const panels: Array<{ mode: 'top' | 'bottom' | 'single'; left: number; w: number; title: string; accent: string }> =
+      isDualPanel
+        ? [
+            { mode: 'top', left: 56, w: Math.floor((widthPx - 56 - 24 - 64) / 2), title: 'TOP (L1 · Active)', accent: '#1D4ED8' },
+            { mode: 'bottom', left: 56 + Math.floor((widthPx - 56 - 24 - 64) / 2) + 64, w: Math.floor((widthPx - 56 - 24 - 64) / 2), title: 'BOTTOM (L2 · Thru-View)', accent: '#7E22CE' },
+          ]
+        : [{ mode: 'single', left: 56, w: widthPx - 56 - 24, title: 'IN-SITU REWORK (ALL LAYERS)', accent: '#0284C7' }];
+
+    for (const panel of panels) {
+      if (isDualPanel) {
+        drawPanelTitleBar(ctx, panel.left, plotTop - 22, panel.title, panel.accent);
+      }
+      const scale = Math.min((panel.w - 16) / spanX, (plotH - 16) / spanY);
+      const drawW = spanX * scale;
+      const drawH = spanY * scale;
+      const offX = panel.left + (panel.w - drawW) * 0.5;
+      const offY = plotTop + (plotH - drawH) * 0.5;
+      const toPxX = (xMm: number) => offX + (xMm - viewMinX) * scale;
+      const toPxY = (yMm: number) => offY + (viewMaxY - yMm) * scale;
+
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(panel.left, plotTop, panel.w, plotH);
+      ctx.beginPath();
+      ctx.rect(panel.left, plotTop, panel.w, plotH);
+      ctx.clip();
+
+      // 1. Board outline
+      ctx.strokeStyle = '#9333EA';
+      ctx.lineWidth = 2.2;
+      if (virtualScene.boardPolygon && virtualScene.boardPolygon.length >= 3) {
+        ctx.beginPath();
+        for (let i = 0; i < virtualScene.boardPolygon.length; i++) {
+          const p = virtualScene.boardPolygon[i];
+          const px = toPxX(p.xNm / 1e6);
+          const py = toPxY(p.yNm / 1e6);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.stroke();
+      } else {
+        const bx = toPxX(virtualScene.board.minXNm / 1e6);
+        const by = toPxY(virtualScene.board.maxYNm / 1e6);
+        const bw = (virtualScene.board.maxXNm - virtualScene.board.minXNm) / 1e6 * scale;
+        const bh = (virtualScene.board.maxYNm - virtualScene.board.minYNm) / 1e6 * scale;
+        ctx.strokeRect(bx, by, bw, bh);
+      }
+
+      // 2. Congestion hotspots (soft amber-rose wash)
+      for (const h of hotspots) {
+        if (panel.mode === 'top' && h.layer === 2) continue;
+        if (panel.mode === 'bottom' && h.layer === 1) continue;
+        const hx = toPxX(h.boundsNm.minXNm / 1e6);
+        const hy = toPxY(h.boundsNm.maxYNm / 1e6);
+        const hw = Math.max(8, ((h.boundsNm.maxXNm - h.boundsNm.minXNm) / 1e6) * scale);
+        const hh = Math.max(8, ((h.boundsNm.maxYNm - h.boundsNm.minYNm) / 1e6) * scale);
+        drawHatchedRect(ctx, hx, hy, hw, hh, 'rgba(255,0,110,0.12)', 'rgba(255,0,110,0.45)', '#FF006E', widthPx, heightPx);
+      }
+
+      // 3. Frozen exterior surviving tracks (muted slate/blue)
+      for (const tr of virtualScene.tracks ?? []) {
+        if (panel.mode === 'top' && tr.layer === 2) continue;
+        if (panel.mode === 'bottom' && tr.layer === 1) continue;
+        const ax = toPxX(tr.a.xNm / 1e6);
+        const ay = toPxY(tr.a.yNm / 1e6);
+        const bx = toPxX(tr.b.xNm / 1e6);
+        const by = toPxY(tr.b.yNm / 1e6);
+        ctx.save();
+        ctx.strokeStyle = tr.layer === 2 ? 'rgba(99,102,241,0.38)' : 'rgba(100,116,139,0.45)';
+        ctx.lineWidth = Math.max(1.2, (tr.widthNm / 1e6) * scale);
+        ctx.lineCap = 'round';
+        if (tr.layer === 2) ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 4. Parts (frozen exterior muted gray; movable rework parts vivid Top/Bottom)
+      for (const part of visibleParts) {
+        const isMovable = movableRefKeys.has(normalizeRefKey(part.ref));
+        const isOnActiveSide =
+          panel.mode === 'single' ||
+          (panel.mode === 'top' && part.layer !== 2) ||
+          (panel.mode === 'bottom' && part.layer === 2);
+        const px = toPxX(part.bounds.minXNm / 1e6);
+        const py = toPxY(part.bounds.maxYNm / 1e6);
+        const pw = Math.max(4, ((part.bounds.maxXNm - part.bounds.minXNm) / 1e6) * scale);
+        const ph = Math.max(4, ((part.bounds.maxYNm - part.bounds.minYNm) / 1e6) * scale);
+
+        ctx.save();
+        if (!isMovable) {
+          ctx.fillStyle = isOnActiveSide ? 'rgba(148,163,184,0.22)' : 'rgba(148,163,184,0.08)';
+          ctx.strokeStyle = '#64748B';
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([4, 3]);
+        } else if (!isOnActiveSide) {
+          ctx.fillStyle = 'rgba(148,163,184,0.10)';
+          ctx.strokeStyle = '#94A3B8';
+          ctx.lineWidth = 1.0;
+          ctx.setLineDash([3, 3]);
+        } else if (part.layer === 2) {
+          ctx.fillStyle = 'rgba(168,85,247,0.22)';
+          ctx.strokeStyle = '#7E22CE';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([5, 2]);
+        } else if (part.pins.length >= 6) {
+          ctx.fillStyle = 'rgba(59,130,246,0.22)';
+          ctx.strokeStyle = '#1D4ED8';
+          ctx.lineWidth = 2.0;
+        } else {
+          ctx.fillStyle = 'rgba(34,197,94,0.22)';
+          ctx.strokeStyle = '#15803D';
+          ctx.lineWidth = 1.6;
+        }
+        ctx.fillRect(px, py, pw, ph);
+        ctx.strokeRect(px, py, pw, ph);
+        ctx.restore();
+
+        // Pads
+        for (const pin of part.pins) {
+          const pinActive =
+            panel.mode === 'single' ||
+            pin.layer === 12 ||
+            pin.layer === 3 ||
+            (panel.mode === 'top' && pin.layer !== 2) ||
+            (panel.mode === 'bottom' && pin.layer === 2);
+          if (!pinActive) continue;
+          const bx = toPxX(pin.bounds.minXNm / 1e6);
+          const by = toPxY(pin.bounds.maxYNm / 1e6);
+          const bw = Math.max(2.5, ((pin.bounds.maxXNm - pin.bounds.minXNm) / 1e6) * scale);
+          const bh = Math.max(2.5, ((pin.bounds.maxYNm - pin.bounds.minYNm) / 1e6) * scale);
+          ctx.fillStyle = isGndNet(pin.net)
+            ? '#334155'
+            : isMovable
+              ? netColorByName.get(pin.net) ?? '#DC2626'
+              : '#94A3B8';
+          ctx.fillRect(bx, by, bw, bh);
+        }
+
+        // RefDes label
+        if (isOnActiveSide) {
+          drawHaloText(
+            ctx,
+            part.ref,
+            px + pw * 0.5,
+            py + ph * 0.5,
+            isMovable ? 'bold 11px sans-serif' : '10px sans-serif',
+            isMovable ? '#0F172A' : '#475569',
+            3,
+          );
+        }
+      }
+
+      // 5. Newly routed tracks
+      for (const tr of addedTracks) {
+        if (panel.mode === 'top' && tr.layer === 2) continue;
+        if (panel.mode === 'bottom' && tr.layer === 1) continue;
+        const color = netColorByName.get(tr.net) ?? (tr.layer === 2 ? '#2563EB' : '#DC2626');
+        const lw = Math.max(1.8, tr.widthMm * scale);
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        for (let i = 0; i < tr.pointsMm.length; i++) {
+          const [x, y] = tr.pointsMm[i];
+          if (i === 0) ctx.moveTo(toPxX(x), toPxY(y));
+          else ctx.lineTo(toPxX(x), toPxY(y));
+        }
+        ctx.stroke();
+        if (tr.layer === 2) {
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = Math.max(1, lw * 0.35);
+          ctx.setLineDash([4, 4]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 6. Vias (surviving + newly added)
+      for (const via of addedVias) {
+        const vx = toPxX(via.xMm);
+        const vy = toPxY(via.yMm);
+        const rOuter = Math.max(3, (via.diameterMm * 0.5) * scale);
+        const rInner = Math.max(1.4, (via.holeMm * 0.5) * scale);
+        ctx.save();
+        ctx.fillStyle = '#B45309';
+        ctx.beginPath();
+        ctx.arc(vx, vy, rOuter, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#0F172A';
+        ctx.beginPath();
+        ctx.arc(vx, vy, rInner, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 7. ReworkBox dashed cyan perimeter + gold Boundary Anchor diamonds
+      ctx.save();
+      ctx.strokeStyle = '#0284C7';
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([7, 4]);
+      const rbx = toPxX(reworkBoxNm.minXNm / 1e6);
+      const rby = toPxY(reworkBoxNm.maxYNm / 1e6);
+      const rbw = ((reworkBoxNm.maxXNm - reworkBoxNm.minXNm) / 1e6) * scale;
+      const rbh = ((reworkBoxNm.maxYNm - reworkBoxNm.minYNm) / 1e6) * scale;
+      ctx.strokeRect(rbx, rby, rbw, rbh);
+      ctx.restore();
+
+      for (const anc of boundaryAnchors) {
+        if (panel.mode === 'top' && anc.layer === 2) continue;
+        if (panel.mode === 'bottom' && anc.layer === 1) continue;
+        const ax = toPxX(anc.pt.xNm / 1e6);
+        const ay = toPxY(anc.pt.yNm / 1e6);
+        ctx.save();
+        ctx.fillStyle = '#F59E0B';
+        ctx.strokeStyle = '#78350F';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay - 5);
+        ctx.lineTo(ax + 5, ay);
+        ctx.lineTo(ax, ay + 5);
+        ctx.lineTo(ax - 5, ay);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 8. Remaining unresolved ratlines (fluorescent magenta dashed)
+      for (const ur of unresolvedRatlines) {
+        ctx.save();
+        ctx.strokeStyle = '#FF006E';
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(toPxX(ur.fromPt.xNm / 1e6), toPxY(ur.fromPt.yNm / 1e6));
+        ctx.lineTo(toPxX(ur.toPt.xNm / 1e6), toPxY(ur.toPt.yNm / 1e6));
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore();
+      drawRulers(ctx, panel.left, plotTop, panel.w, plotH, viewMinX, viewMaxX, viewMinY, viewMaxY, toPxX, toPxY);
+    }
+
+    // Bottom legend
+    const legendY0 = heightPx - legendH;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, legendY0, widthPx, legendH);
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.beginPath();
+    ctx.moveTo(0, legendY0);
+    ctx.lineTo(widthPx, legendY0);
+    ctx.stroke();
+
+    ctx.fillStyle = '#334155';
+    ctx.font = '11.5px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(
+      'Legend: Dashed Cyan = Rework Box | Gold Diamond = Boundary Anchor | Gray = Frozen Exterior | Magenta Dashed = Unresolved Ratline',
+      18,
+      legendY0 + 16,
+    );
+    let cy = legendY0 + 36;
+    for (const line of netLines) {
+      ctx.fillText(line, 18, cy);
+      cy += 18;
+    }
+    if (visual.collisionErrors.length > 0) {
+      ctx.fillStyle = '#BE123C';
+      ctx.font = 'bold 11.5px sans-serif';
+      ctx.fillText(`Collision/L1 Alerts: ${visual.collisionErrors.slice(0, 2).join(' | ')}`, 18, cy);
+    }
+
+    return {
+      pngBase64: canvas.toBuffer('image/png').toString('base64'),
+      widthPx,
+      heightPx,
+      netLegend,
+    };
+  } catch (err) {
+    console.warn('[blockVisualRenderer] renderRegionReworkPng failed:', err instanceof Error ? err.message : String(err));
     return null;
   }
 }

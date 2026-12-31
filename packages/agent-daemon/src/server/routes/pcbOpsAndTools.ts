@@ -604,6 +604,9 @@ export async function handlePcbOpsAndToolsRoutes(
         }
         const callerRole = rbac.resolved.identity?.role;
         const boundModuleId = rbac.resolved.identity?.moduleId?.trim() || undefined;
+        const boundReworkRefs = rbac.resolved.identity?.reworkRefs?.length
+          ? rbac.resolved.identity.reworkRefs
+          : undefined;
         const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
         const result = await blockFirst.runTool({
           mode: modeRaw,
@@ -620,6 +623,7 @@ export async function handlePcbOpsAndToolsRoutes(
           read_only: body.read_only === true,
           block_id: typeof body.block_id === 'string' ? body.block_id : undefined,
           boundModuleId,
+          boundReworkRefs,
           apply: wantsApply,
           include_patch: body.include_patch === true,
           timeout_ms: typeof body.timeout_ms === 'number' && Number.isFinite(body.timeout_ms) ? body.timeout_ms : undefined,

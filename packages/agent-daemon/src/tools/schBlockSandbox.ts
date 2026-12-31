@@ -49,6 +49,7 @@ import {
   classifyPowerOrGroundNet,
   collectPageGeometryContext,
   connectSchematicNets,
+  createNetPortWithVisibleName,
   ensureNameShowingNetPortBindings,
   estimateFlagBBox,
   estimatePortBBox,
@@ -219,6 +220,7 @@ export interface SchBlockSandboxSnapshot {
   flags: SchSandboxFlagState[];
   ports: SchSandboxPortState[];
   connectInput: ConnectSchematicInput;
+  workDigest?: string;
   bbox: BBox;
   clean: boolean;
   issues: string[];
@@ -490,6 +492,7 @@ function createVirtualSchBridge(
   const toRawPort = (p: SchSandboxPortState) => ({
     primitiveId: p.primitiveId,
     componentType: 'netport',
+    component: { name: p.dir === 'IN' ? 'Netport-IN' : p.dir },
     direction: p.dir,
     net: p.net,
     name: p.net,
@@ -1188,13 +1191,34 @@ export function renderSchBlockSandboxPng(
     27,
   );
 
-  // Coordinate grid (50-unit spacing) + labeled rulers so agent can read exact (x, y)
-  ctx.strokeStyle = '#F1F5F9';
-  ctx.lineWidth = 1;
-  ctx.fillStyle = '#64748B';
+  // Coordinate grid (adaptive minor 10 + major 50/100) + labeled rulers so agent can read exact (x, y)
+  if (scale >= 1.35) {
+    ctx.strokeStyle = '#F1F5F9';
+    ctx.lineWidth = 0.8;
+    for (let gx = minX; gx <= maxX; gx += 10) {
+      if (gx % 50 === 0) continue;
+      const px = toX(gx);
+      ctx.beginPath();
+      ctx.moveTo(px, headerH + marginT);
+      ctx.lineTo(px, canvasH - marginB);
+      ctx.stroke();
+    }
+    for (let gy = minY; gy <= maxY; gy += 10) {
+      if (gy % 50 === 0) continue;
+      const py = toY(gy);
+      ctx.beginPath();
+      ctx.moveTo(marginL, py);
+      ctx.lineTo(canvasW - marginR, py);
+      ctx.stroke();
+    }
+  }
+  ctx.fillStyle = '#475569';
   ctx.font = '10px sans-serif';
   for (let gx = minX; gx <= maxX; gx += 50) {
     const px = toX(gx);
+    const isMajor100 = gx % 100 === 0;
+    ctx.strokeStyle = isMajor100 ? '#CBD5E1' : '#E2E8F0';
+    ctx.lineWidth = isMajor100 ? 1.1 : 0.9;
     ctx.beginPath();
     ctx.moveTo(px, headerH + marginT);
     ctx.lineTo(px, canvasH - marginB);
@@ -1203,6 +1227,9 @@ export function renderSchBlockSandboxPng(
   }
   for (let gy = minY; gy <= maxY; gy += 50) {
     const py = toY(gy);
+    const isMajor100 = gy % 100 === 0;
+    ctx.strokeStyle = isMajor100 ? '#CBD5E1' : '#E2E8F0';
+    ctx.lineWidth = isMajor100 ? 1.1 : 0.9;
     ctx.beginPath();
     ctx.moveTo(marginL, py);
     ctx.lineTo(canvasW - marginR, py);
@@ -1607,9 +1634,19 @@ export function renderSchBlockSandboxPng(
     } else if (outDir === 180) {
       ctx.fillText(label, px - 45 * s - tw, py + 3);
     } else if (outDir === 90) {
-      ctx.fillText(label, px - tw / 2, py - 46 * s);
+      // Vertical upward NetPort: rotate text -90° along port axis to match EasyEDA Pro 1:1
+      ctx.save();
+      ctx.translate(px + 3, py - 45 * s);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(label, 0, 0);
+      ctx.restore();
     } else {
-      ctx.fillText(label, px - tw / 2, py + 50 * s);
+      // Vertical downward NetPort: rotate text -90° extending downward beyond port body
+      ctx.save();
+      ctx.translate(px + 3, py + 45 * s + tw);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(label, 0, 0);
+      ctx.restore();
     }
   }
 
@@ -1765,16 +1802,35 @@ export async function sandboxSchBlock(
   const liveExternalWires: SchSandboxWireState[] = [];
   const liveExternalFlags: SchSandboxFlagState[] = [];
   const liveExternalPorts: SchSandboxPortState[] = [];
+  const liveFrameBoxes: BBox[] = [];
   if (bridge) {
     try {
       const pageCheck = input.target_page
         ? await ensureTargetSchematicPage(bridge, input.target_page)
         : { ok: true };
       if (pageCheck.ok) {
-        const [liveCtx, liveWiresRaw] = await Promise.all([
+        const [liveCtx, liveWiresRaw, liveRectsRaw] = await Promise.all([
           collectPageGeometryContext(bridge),
           fetchAllSchematicWires(bridge).catch(() => []),
+          bridge.callEda('sch_PrimitiveRectangle.getAll', [], 8000).catch(() => []),
         ]);
+        if (Array.isArray(liveRectsRaw)) {
+          for (const rr of liveRectsRaw as Array<Record<string, unknown>>) {
+            const x = Number(rr?.topLeftX ?? rr?.x);
+            const y = Number(rr?.topLeftY ?? rr?.y);
+            const w = Number(rr?.width);
+            const h = Number(rr?.height);
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) continue;
+            if (Math.abs(w) < 60 || Math.abs(h) < 40) continue;
+            // EasyEDA Pro schematic rectangles anchor topLeftX/topLeftY and extend +X (right), -Y (down)
+            const minX = Math.min(x, x + w);
+            const maxX = Math.max(x, x + w);
+            const minY = Math.min(y, y - Math.abs(h));
+            const maxY = Math.max(y, y - Math.abs(h));
+            // Reserve +55 top headroom for the module title & description sitting above the dashed frame
+            liveFrameBoxes.push({ minX, minY, maxX, maxY: maxY + 55 });
+          }
+        }
         const pinsByPid = new Map<string, Array<{ pinNumber: string; pinName: string; x: number; y: number; rotation: 0 | 90 | 180 | 270 }>>();
         for (const p of liveCtx.allPins) {
           const arr = pinsByPid.get(p.primitiveId) ?? [];
@@ -2110,12 +2166,31 @@ export async function sandboxSchBlock(
   const nonAnchorInputBoxes = (input.committed_boxes ?? []).filter(
     (cb) => !externalAnchorParts.some((ext) => bboxesOverlap(ext.fullBBox, cb, true)),
   );
-  const committedBoxes: BBox[] = [
+  const nonAnchorLiveFrames = liveFrameBoxes.filter(
+    (fb) => !externalAnchorParts.some((ext) => bboxesOverlap(ext.fullBBox, fb, true)),
+  );
+  const recordedCommittedBoxes: BBox[] = [
     ...nonAnchorInputBoxes,
     ...Array.from(committedBoxMap.entries())
       .filter(([bid]) => !anchorBlockIds.has(bid))
       .map(([, b]) => b),
+    ...nonAnchorLiveFrames,
   ];
+  // Also protect live-canvas external components NOT yet covered by a recorded/drawn frame
+  // (e.g. a prior block that fell back from commit to legacy place+connect like Block 3!)
+  const uncoveredLivePartBoxes: BBox[] = [];
+  const externalAnchorRefSet = new Set(externalAnchorParts.map((ext) => ext.ref.trim().toUpperCase()));
+  for (const ext of liveExternalParts) {
+    if (externalAnchorRefSet.has(ext.ref.trim().toUpperCase())) continue;
+    if (recordedCommittedBoxes.some((cb) => bboxesOverlap(ext.fullBBox, cb, true))) continue;
+    uncoveredLivePartBoxes.push({
+      minX: ext.fullBBox.minX - 50,
+      minY: ext.fullBBox.minY - 50,
+      maxX: ext.fullBBox.maxX + 50,
+      maxY: ext.fullBBox.maxY + 75,
+    });
+  }
+  const committedBoxes: BBox[] = [...recordedCommittedBoxes, ...uncoveredLivePartBoxes];
   let shiftedFromCommitted: { dx: number; dy: number } | undefined;
   const applyBlockShift = (sdx: number, sdy: number) => {
     if (sdx === 0 && sdy === 0) return;
@@ -2140,30 +2215,39 @@ export async function sandboxSchBlock(
   };
 
   if (input.avoid_committed !== false && committedBoxes.length > 0 && parts.length > 0) {
-    const preBox = mergeBBoxes(parts.map((p) => p.fullBBox));
-    if (preBox) {
-      const gap = 85;
+    const barePreBox = mergeBBoxes(parts.map((p) => p.fullBBox));
+    if (barePreBox) {
+      // Reserve anticipated outer envelope (wires/flags/ports + dashed frame + 2-line Chinese title above)
+      // plus generous construction gap on the wall-free infinite draft desk ("先摆远再来靠近").
+      const estOuterPreBox: BBox = {
+        minX: barePreBox.minX - 60,
+        minY: barePreBox.minY - 60,
+        maxX: barePreBox.maxX + 60,
+        maxY: barePreBox.maxY + 100,
+      };
+      const gapX = 160;
+      const gapY = 180;
       let dx = 0;
       let dy = 0;
       const sheetMaxX = safeArea.drawable_bbox?.maxX ?? 1630;
-      for (let attempt = 0; attempt < 8; attempt++) {
+      for (let attempt = 0; attempt < 10; attempt++) {
         const cur: BBox = {
-          minX: preBox.minX + dx,
-          minY: preBox.minY + dy,
-          maxX: preBox.maxX + dx,
-          maxY: preBox.maxY + dy,
+          minX: estOuterPreBox.minX + dx,
+          minY: estOuterPreBox.minY + dy,
+          maxX: estOuterPreBox.maxX + dx,
+          maxY: estOuterPreBox.maxY + dy,
         };
-        const hit = committedBoxes.find((cb) => bboxesOverlap(expandBBox(cur, gap - 10), cb, false));
+        const hit = committedBoxes.find((cb) => bboxesOverlap(expandBBox(cur, 40), cb, false));
         if (!hit) break;
-        const nextRightX = Math.ceil((hit.maxX + gap) / 10) * 10;
-        if (nextRightX + (cur.maxX - cur.minX) <= sheetMaxX + 200) {
+        const nextRightX = Math.ceil((hit.maxX + gapX) / 10) * 10;
+        if (nextRightX + (cur.maxX - cur.minX) <= sheetMaxX + 500) {
           dx += nextRightX - cur.minX;
         } else {
           // Wrap UP into +Y (first quadrant!)
           const topCommittedY = Math.max(...committedBoxes.map((b) => b.maxY));
-          const nextRowY = Math.ceil((topCommittedY + gap) / 10) * 10;
-          dx = Math.round((80 - preBox.minX) / 10) * 10;
-          dy = nextRowY - preBox.minY;
+          const nextRowY = Math.ceil((topCommittedY + gapY) / 10) * 10;
+          dx = Math.round((80 - estOuterPreBox.minX) / 10) * 10;
+          dy = nextRowY - estOuterPreBox.minY;
         }
       }
       applyBlockShift(dx, dy);
@@ -2418,6 +2502,18 @@ export async function sandboxSchBlock(
     const box = ov.overlap_bbox as BBox | undefined;
     if (box && typeof box.minX === 'number') {
       defects.push({ kind: 'overlap', label: 'OVERLAP', detail: desc, box });
+    }
+  }
+
+  // Forward objective crowding/overlap/short-risk warnings emitted by `connectSchematicNets` in `style_warnings`
+  // (previously dropped silently because `connectSchematicNets` puts them in `style_warnings`, not `visual_overlaps`!)
+  const connectStyleWarnings = Array.isArray(connRes.style_warnings)
+    ? (connRes.style_warnings as unknown[]).map((w) => String(w ?? '').trim()).filter(Boolean)
+    : [];
+  const blockingStyleWarnings: string[] = [];
+  for (const sw of connectStyleWarnings) {
+    if (/^(?:视觉压字告警|端口拥挤告警|导线穿字提示|物理短路告警|短路风险|悬空线尾告警)/.test(sw)) {
+      blockingStyleWarnings.push(sw);
     }
   }
 
@@ -2717,16 +2813,41 @@ export async function sandboxSchBlock(
 
   // Quality Check 4: Intra-block flag/port collision with ANY component body (catches inverted/back-pointing
   // power flags colliding with their own resistor like R8.1 VBAT_1S, and GND flags crashing into IC top borders like C3->U1!)
-  for (const fl of virt.flags) {
-    const fbox = estimateFlagBBox(fl.kind, fl.x, fl.y, fl.rotation, fl.net);
+  const shrinkBBox = (box: BBox, pad: number): BBox | null => {
+    const minX = box.minX + pad;
+    const maxX = box.maxX - pad;
+    const minY = box.minY + pad;
+    const maxY = box.maxY - pad;
+    return maxX > minX && maxY > minY ? { minX, minY, maxX, maxY } : null;
+  };
+  const intersectBBox = (a: BBox, b: BBox): BBox => ({
+    minX: Math.max(a.minX, b.minX),
+    minY: Math.max(a.minY, b.minY),
+    maxX: Math.min(a.maxX, b.maxX),
+    maxY: Math.min(a.maxY, b.maxY),
+  });
+
+  const localFlagBoxes = virt.flags.map((fl) => ({
+    fl,
+    box: estimateFlagBBox(fl.kind, fl.x, fl.y, fl.rotation, fl.net),
+  }));
+  const extFlagBoxes = liveExternalFlags.map((fl) => ({
+    fl,
+    box: estimateFlagBBox(fl.kind, fl.x, fl.y, fl.rotation, fl.net),
+  }));
+  const localPortBoxes = virt.ports.map((pt) => {
+    const outDir = pt.dir === 'IN' ? normalizeRotation90(pt.rotation + 180) : normalizeRotation90(pt.rotation);
+    return { pt, outDir, box: estimatePortBBox(outDir, pt.x, pt.y, pt.net) };
+  });
+  const extPortBoxes = liveExternalPorts.map((pt) => {
+    const outDir = pt.dir === 'IN' ? normalizeRotation90(pt.rotation + 180) : normalizeRotation90(pt.rotation);
+    return { pt, outDir, box: estimatePortBBox(outDir, pt.x, pt.y, pt.net) };
+  });
+
+  for (const { fl, box: fbox } of localFlagBoxes) {
     // Shrink flag box by 3 units inward so a clean stub-tip contact at a pin edge never false-alarms
-    const shrunkFlag: BBox = {
-      minX: fbox.minX + 3,
-      minY: fbox.minY + 3,
-      maxX: fbox.maxX - 3,
-      maxY: fbox.maxY - 3,
-    };
-    if (shrunkFlag.maxX <= shrunkFlag.minX || shrunkFlag.maxY <= shrunkFlag.minY) continue;
+    const shrunkFlag = shrinkBBox(fbox, 3);
+    if (!shrunkFlag) continue;
     for (const part of allObstacleParts) {
       if (bboxesOverlap(shrunkFlag, part.bodyBBox, false)) {
         const desc = `旗标压住器件本体: ${fl.kind} 旗标 ${fl.net} (${fl.x},${fl.y}) 与器件 ${part.ref} 本体碰撞，请拉大间距或翻转器件极性朝向`;
@@ -2742,6 +2863,281 @@ export async function sandboxSchBlock(
     }
   }
 
+  // Quality Check 5: Flag <-> Flag overlap (catches e.g. 3 adjacent VSYS_3V0 flags mashed into VSYS_3V0VSYS_3V0!)
+  const flagOverlapSeen = new Set<string>();
+  const allFlagPairs = [...localFlagBoxes, ...extFlagBoxes];
+  for (let i = 0; i < localFlagBoxes.length; i++) {
+    const a = localFlagBoxes[i];
+    const sa = shrinkBBox(a.box, 2);
+    if (!sa) continue;
+    for (let j = i + 1; j < allFlagPairs.length; j++) {
+      const b = allFlagPairs[j];
+      if (Math.abs(a.fl.x - b.fl.x) <= 0.5 && Math.abs(a.fl.y - b.fl.y) <= 0.5) continue;
+      const sb = shrinkBBox(b.box, 2);
+      if (!sb || !bboxesOverlap(sa, sb, false)) continue;
+      const pk = `${a.fl.x},${a.fl.y}|${b.fl.x},${b.fl.y}`;
+      if (flagOverlapSeen.has(pk)) continue;
+      flagOverlapSeen.add(pk);
+      const desc = `旗标重叠: ${a.fl.net}(${a.fl.x},${a.fl.y}) 与 ${b.fl.net}(${b.fl.x},${b.fl.y}) 文字/符号区重叠，请合并电源干线或拉开器件间距 >= 40 格`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `FLAG_OVLP:${a.fl.net}`,
+        detail: desc,
+        box: mergeBBoxes([a.box, b.box]) ?? intersectBBox(a.box, b.box),
+      });
+    }
+  }
+
+  // Quality Check 6: Flag <-> Port & Port <-> Port overlap (catches VSYS_3V0 crushing NFC_FD, and 10-mil vertical NetPorts colliding!)
+  const allPortEntries = [...localPortBoxes, ...extPortBoxes];
+  for (const a of localFlagBoxes) {
+    const sa = shrinkBBox(a.box, 1.5);
+    if (!sa) continue;
+    for (const p of allPortEntries) {
+      const sp = shrinkBBox(p.box, 1.0);
+      if (!sp || !bboxesOverlap(sa, sp, false)) continue;
+      const desc = `旗标与端口重叠: 旗标 ${a.fl.net}(${a.fl.x},${a.fl.y}) 与端口 ${p.pt.net}(${p.pt.x},${p.pt.y}) 重叠，请拉开器件间距或调整引出方向`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `FLAG>PORT`,
+        detail: desc,
+        box: mergeBBoxes([a.box, p.box]) ?? intersectBBox(a.box, p.box),
+      });
+      break;
+    }
+  }
+  for (let i = 0; i < localPortBoxes.length; i++) {
+    const a = localPortBoxes[i];
+    const sa = shrinkBBox(a.box, 0.5);
+    if (!sa) continue;
+    for (let j = i + 1; j < allPortEntries.length; j++) {
+      const b = allPortEntries[j];
+      if (Math.abs(a.pt.x - b.pt.x) <= 0.5 && Math.abs(a.pt.y - b.pt.y) <= 0.5) continue;
+      const sb = shrinkBBox(b.box, 0.5);
+      if (!sb || !bboxesOverlap(sa, sb, false)) continue;
+      const desc = `端口重叠: 端口 ${a.pt.net}(${a.pt.x},${a.pt.y}) 与端口 ${b.pt.net}(${b.pt.x},${b.pt.y}) 贴边或重叠，请错开间距或改用同块直连 (direct_nets)`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `PORT_OVLP`,
+        detail: desc,
+        box: mergeBBoxes([a.box, b.box]) ?? intersectBBox(a.box, b.box),
+      });
+    }
+  }
+
+  // Quality Check 7: Wire segments slicing through Flag / NetPort symbol or text zone
+  // (catches e.g. C24 vertical wire cutting straight through U4.4 NFC_AC0 & U4.1 NFC_LPD port labels!)
+  const wireCutReported = new Set<string>();
+  const wireSegsForCheck: Array<[Point2D, Point2D]> = [];
+  for (const w of virt.wires) {
+    for (let i = 0; i + 3 < w.line.length; i += 4) {
+      const a: Point2D = { x: w.line[i], y: w.line[i + 1] };
+      const b: Point2D = { x: w.line[i + 2], y: w.line[i + 3] };
+      if (Math.hypot(b.x - a.x, b.y - a.y) >= 4) wireSegsForCheck.push([a, b]);
+    }
+  }
+  const sameAnchor = (pt: Point2D, ax: number, ay: number) =>
+    Math.abs(pt.x - ax) <= 0.6 && Math.abs(pt.y - ay) <= 0.6;
+  for (const [wa, wb] of wireSegsForCheck) {
+    for (const p of allPortEntries) {
+      if (sameAnchor(wa, p.pt.x, p.pt.y) || sameAnchor(wb, p.pt.x, p.pt.y)) continue;
+      const inner = shrinkBBox(p.box, 2.2);
+      if (!inner || !segmentIntersectsRect(wa, wb, inner)) continue;
+      const key = `WP:${p.pt.net}:${p.pt.x},${p.pt.y}`;
+      if (wireCutReported.has(key)) continue;
+      wireCutReported.add(key);
+      const desc = `导线穿端口文字: 导线 (${wa.x},${wa.y})->(${wb.x},${wb.y}) 穿过端口 ${p.pt.net}(${p.pt.x},${p.pt.y}) 符号/文字区，请拉开间距或错开走线`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `WIRE>${p.pt.net}`,
+        detail: desc,
+        box: p.box,
+      });
+    }
+    for (const f of allFlagPairs) {
+      if (sameAnchor(wa, f.fl.x, f.fl.y) || sameAnchor(wb, f.fl.x, f.fl.y)) continue;
+      // Real GND bars terminate 18 units from anchor (estimateFlagBBox adds a 6-unit breathing margin to 24);
+      // trim that empty outer margin so clean wires outside the actual GND bars never false-alarm!
+      let tightFlagBox = f.box;
+      if (f.fl.kind !== 'VCC') {
+        const d = normalizeRotation90(f.fl.rotation);
+        tightFlagBox = {
+          minX: d === 270 ? f.box.minX + 6 : f.box.minX,
+          maxX: d === 90 ? f.box.maxX - 6 : f.box.maxX,
+          minY: d === 0 ? f.box.minY + 6 : f.box.minY,
+          maxY: d === 180 ? f.box.maxY - 6 : f.box.maxY,
+        };
+      }
+      const inner = shrinkBBox(tightFlagBox, 2.5);
+      if (!inner || !segmentIntersectsRect(wa, wb, inner)) continue;
+      const key = `WF:${f.fl.net}:${f.fl.x},${f.fl.y}`;
+      if (wireCutReported.has(key)) continue;
+      wireCutReported.add(key);
+      const desc = `导线穿旗标文字: 导线 (${wa.x},${wa.y})->(${wb.x},${wb.y}) 穿过旗标 ${f.fl.net}(${f.fl.x},${f.fl.y}) 符号/文字区，请拉开间距`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `WIRE>${f.fl.net}`,
+        detail: desc,
+        box: f.box,
+      });
+    }
+  }
+
+  // Quality Check 8: Component Ref/Value text <-> Component text overlap (e.g. R13 "0R" over C27, TP8 "RH-5015" over TP7)
+  // AND Flag/Port <-> foreign Component text overlap (e.g. HALL_OUT over C20)!
+  const ownerRefsByFlagNet = new Map<string, Set<string>>();
+  for (const flSpec of connectInput.flags ?? []) {
+    const netUp = flSpec.net.trim().toUpperCase();
+    if (!netUp) continue;
+    const set = ownerRefsByFlagNet.get(netUp) ?? new Set<string>();
+    const allPins = [...(flSpec.pin ? [flSpec.pin] : []), ...(flSpec.pins ?? [])];
+    for (const p of allPins) {
+      const ref = extractRefFromPinSpec(p);
+      if (ref) set.add(ref);
+    }
+    ownerRefsByFlagNet.set(netUp, set);
+  }
+  const ownerRefsByPortNet = new Map<string, Set<string>>();
+  for (const ptSpec of connectInput.ports ?? []) {
+    const netUp = ptSpec.net.trim().toUpperCase();
+    if (!netUp) continue;
+    const set = ownerRefsByPortNet.get(netUp) ?? new Set<string>();
+    const allPins = [...(ptSpec.pin ? [ptSpec.pin] : []), ...(ptSpec.pins ?? [])];
+    for (const p of allPins) {
+      const ref = extractRefFromPinSpec(p);
+      if (ref) set.add(ref);
+    }
+    ownerRefsByPortNet.set(netUp, set);
+  }
+
+  const resolvedPartLabels = allObstacleParts.map((part) => {
+    const labels = (
+      part.textLabels && part.textLabels.length > 0
+        ? part.textLabels
+        : resolveComponentTextLabels(part.bodyBBox, part.fullBBox, part.pins.length, part.ref, part.displayName, {
+            originX: part.x,
+            originY: part.y,
+            rotation: part.rotation,
+            mirror: part.mirror,
+            textAnchors: part.textAnchors,
+            pins: part.pins,
+          })
+    ).filter((l) => {
+      const t = l.text.trim();
+      return t.length > 0 && t !== '-';
+    });
+    return { part, labels };
+  });
+  const localRefUpSet = new Set(parts.map((p) => p.ref.toUpperCase()));
+  const textPairSeen = new Set<string>();
+  for (let i = 0; i < resolvedPartLabels.length; i++) {
+    const a = resolvedPartLabels[i];
+    if (!localRefUpSet.has(a.part.ref.toUpperCase())) continue;
+    for (let j = i + 1; j < resolvedPartLabels.length; j++) {
+      const b = resolvedPartLabels[j];
+      if (Math.hypot(a.part.x - b.part.x, a.part.y - b.part.y) > 160) continue;
+      let hitBox: BBox | undefined;
+      for (const la of a.labels) {
+        const sa = shrinkBBox(la.bbox, 1.5);
+        if (!sa) continue;
+        for (const lb of b.labels) {
+          const sb = shrinkBBox(lb.bbox, 1.5);
+          if (sb && bboxesOverlap(sa, sb, false)) {
+            hitBox = mergeBBoxes([la.bbox, lb.bbox]) ?? intersectBBox(la.bbox, lb.bbox);
+            break;
+          }
+        }
+        if (hitBox) break;
+      }
+      if (hitBox) {
+        const pairKey = [a.part.ref, b.part.ref].sort().join('|');
+        if (!textPairSeen.has(pairKey)) {
+          textPairSeen.add(pairKey);
+          const desc = `器件文字重叠: ${a.part.ref} 与 ${b.part.ref} 的位号/参数文字区重叠，请将两者间距拉开 >= 20~30 格`;
+          issues.push(desc);
+          defects.push({
+            kind: 'overlap',
+            label: `TXT:${a.part.ref}/${b.part.ref}`,
+            detail: desc,
+            box: hitBox,
+          });
+        }
+      }
+    }
+    // Check local Ports & Flags crushing FOREIGN component labels (matching hasFlagCollision's own-part policy!)
+    const partRefUp = a.part.ref.toUpperCase();
+    const isHoriz2Pin =
+      a.part.pins.length === 2 &&
+      a.part.fullBBox.maxX - a.part.fullBBox.minX >= a.part.fullBBox.maxY - a.part.fullBBox.minY;
+    const isOwnNearPin = (px: number, py: number) =>
+      a.part.pins.some((pin) => Math.hypot(pin.x - px, pin.y - py) <= 35);
+    for (const p of localPortBoxes) {
+      if (ownerRefsByPortNet.get(p.pt.net.trim().toUpperCase())?.has(partRefUp) || isOwnNearPin(p.pt.x, p.pt.y)) {
+        continue;
+      }
+      const sp = shrinkBBox(p.box, 1.5);
+      if (!sp) continue;
+      const hitLbl = a.labels.find((l) => {
+        const sl = shrinkBBox(l.bbox, 1.5);
+        return Boolean(sl && bboxesOverlap(sp, sl, false));
+      });
+      if (hitLbl) {
+        const desc = `端口压器件文字: 端口 ${p.pt.net}(${p.pt.x},${p.pt.y}) 与器件 ${a.part.ref} 文字区重叠，请拉开间距 >= 40 格`;
+        issues.push(desc);
+        defects.push({
+          kind: 'overlap',
+          label: `PORT>${a.part.ref}`,
+          detail: desc,
+          box: mergeBBoxes([p.box, hitLbl.bbox]) ?? p.box,
+        });
+      }
+    }
+    for (const f of localFlagBoxes) {
+      const ownsFlag = ownerRefsByFlagNet.get(f.fl.net.trim().toUpperCase())?.has(partRefUp);
+      if ((ownsFlag && !isHoriz2Pin) || isOwnNearPin(f.fl.x, f.fl.y)) continue;
+      const sf = shrinkBBox(f.box, 1.5);
+      if (!sf) continue;
+      const hitLbl = a.labels.find((l) => {
+        const sl = shrinkBBox(l.bbox, 1.5);
+        return Boolean(sl && bboxesOverlap(sf, sl, false));
+      });
+      if (hitLbl) {
+        const desc = `旗标压器件文字: 旗标 ${f.fl.net}(${f.fl.x},${f.fl.y}) 与器件 ${a.part.ref} 文字区重叠，请拉开间距 >= 30~40 格`;
+        issues.push(desc);
+        defects.push({
+          kind: 'overlap',
+          label: `FLAG>${a.part.ref}`,
+          detail: desc,
+          box: mergeBBoxes([f.box, hitLbl.bbox]) ?? f.box,
+        });
+      }
+    }
+  }
+
+  // Append any remaining blocking `connectSchematicNets` style_warnings (e.g. 空间拥挤告警 / 短路风险 / 悬空线尾告警)
+  // that were not already surfaced by Checks 5-8 so sandbox NEVER reports fake `clean: true` when placer warned!
+  for (const sw of blockingStyleWarnings) {
+    const alreadyCovered =
+      (sw.startsWith('端口拥挤告警') && defects.some((d) => d.label === 'PORT_OVLP')) ||
+      (sw.startsWith('导线穿字提示') && defects.some((d) => d.label.startsWith('WIRE>'))) ||
+      (sw.startsWith('视觉压字告警') &&
+        defects.some(
+          (d) =>
+            d.label.startsWith('FLAG_OVLP:') ||
+            d.label === 'FLAG>PORT' ||
+            d.label.startsWith('PORT>') ||
+            d.label.startsWith('FLAG>'),
+        ));
+    if (!alreadyCovered && !issues.includes(sw)) {
+      issues.push(sw);
+    }
+  }
+
   const autoMeta = deriveDefaultBlockMeta(input.block_id, parts, virt.ports);
   const blockTitle = (input.block_title?.trim() || prevSnap?.block_title || autoMeta.title).trim();
   const blockDescription = (input.block_description?.trim() || prevSnap?.block_description || autoMeta.description).trim();
@@ -2753,8 +3149,30 @@ export async function sandboxSchBlock(
     minX: frameBBox.minX,
     minY: frameBBox.minY,
     maxX: frameBBox.maxX,
-    maxY: frameBBox.maxY + 40,
+    maxY: frameBBox.maxY + 55,
   };
+  // Post-route outer-frame collision guard: ensure this block's REAL dashed frame + top title NEVER
+  // overlap any already-committed module frame or live-canvas block (even when overrides moved parts down/left).
+  if (input.avoid_committed !== false && committedBoxes.length > 0) {
+    const overlappingCommitted = committedBoxes.find((cb) => bboxesOverlap(expandBBox(framedOuterBBox, 25), cb, false));
+    if (overlappingCommitted) {
+      const needUp = Math.ceil((overlappingCommitted.maxY + 80 - framedOuterBBox.minY) / 10) * 10;
+      const needRight = Math.ceil((overlappingCommitted.maxX + 80 - framedOuterBBox.minX) / 10) * 10;
+      const desc = `模块框重叠/过挤: 本块虚线框与标题 [${Math.round(framedOuterBBox.minX)}..${Math.round(framedOuterBBox.maxX)}, ${Math.round(framedOuterBBox.minY)}..${Math.round(framedOuterBBox.maxY)}] 侵入既有模块区 [${Math.round(overlappingCommitted.minX)}..${Math.round(overlappingCommitted.maxX)}, ${Math.round(overlappingCommitted.minY)}..${Math.round(overlappingCommitted.maxY)}]；施工期为无墙草稿桌可先摆远（建议整体上移 +${Math.max(80, needUp)} 或右移 +${Math.max(80, needRight)} 格），全页完工后再由 eda_sch_tidy 收拢`;
+      issues.push(desc);
+      defects.push({
+        kind: 'overlap',
+        label: `FRAME_OVERLAP`,
+        detail: desc,
+        box: {
+          minX: Math.max(framedOuterBBox.minX, overlappingCommitted.minX),
+          minY: Math.max(framedOuterBBox.minY, overlappingCommitted.minY),
+          maxX: Math.min(framedOuterBBox.maxX, overlappingCommitted.maxX),
+          maxY: Math.min(framedOuterBBox.maxY, overlappingCommitted.maxY),
+        },
+      });
+    }
+  }
   const drawBBox = safeArea.drawable_bbox ?? { minX: 25, minY: 25, maxX: 1630, maxY: 1145 };
   // EasyEDA Pro enlarges sheets strictly toward TOP-RIGHT (+X, +Y); enlarging A3->A2 never fixes minX/minY < 25!
   // Only mark `exceedsSheet` when extending past top/right boundary (maxX/maxY).
@@ -2824,6 +3242,10 @@ export async function sandboxSchBlock(
   }
   const clean = issues.length === 0;
 
+  const workDigest = work
+    .map((w) => `${w.kind}:${w.name.trim().toUpperCase()}:${w.dir ?? ''}:${[...w.pins].sort().join(',')}`)
+    .sort()
+    .join('|');
   const snapshot: SchBlockSandboxSnapshot = {
     block_id: input.block_id,
     pageKey: resolvedKey,
@@ -2841,6 +3263,7 @@ export async function sandboxSchBlock(
     flags: virt.flags,
     ports: virt.ports,
     connectInput,
+    workDigest,
     bbox: unionBBox,
     clean,
     issues,
@@ -2977,9 +3400,18 @@ export async function commitSchBlockSandbox(
     (pageCheck.pageName ? getSchBlockSandboxSnapshot(pageCheck.pageName, input.block_id) : undefined) ??
     (input.target_page ? getSchBlockSandboxSnapshot(input.target_page, input.block_id) : undefined);
 
-  // If caller passed overrides or hasn't run sandbox yet, run sandbox first!
+  // If caller passed overrides, changed work (e.g. direct_nets promotion), or hasn't run sandbox yet, run sandbox first!
+  const incomingWorkDigest =
+    input.work && input.work.length > 0
+      ? input.work
+          .map((w) => `${w.kind}:${w.name.trim().toUpperCase()}:${w.dir ?? ''}:${[...w.pins].sort().join(',')}`)
+          .sort()
+          .join('|')
+      : undefined;
+  const workChanged = Boolean(incomingWorkDigest && snapshot?.workDigest && incomingWorkDigest !== snapshot.workDigest);
   if (
     !snapshot ||
+    workChanged ||
     (input.overrides && input.overrides.length > 0) ||
     (input.wire_paths && input.wire_paths.length > 0) ||
     (input.flag_overrides && input.flag_overrides.length > 0)
@@ -3414,11 +3846,14 @@ export async function commitSchBlockSandbox(
 
     await runBounded(snapshot.ports, 4, async (pt) => {
       const edaCreateRot = normalizeRotation90((360 - pt.rotation) % 360);
-      const pRes = (await callWithRetry(
-        'sch_PrimitiveComponent.createNetPort',
-        [pt.dir, pt.net, pt.x, pt.y, edaCreateRot, false],
-        15000,
-      )) as Record<string, unknown> | undefined;
+      let pRes: Record<string, unknown> | undefined;
+      try {
+        pRes = await createNetPortWithVisibleName(bridge, pt.dir, pt.net, pt.x, pt.y, edaCreateRot, false, 15000);
+      } catch (err) {
+        if (!isTransientTimeout(err)) throw err;
+        await new Promise((r) => setTimeout(r, 350));
+        pRes = await createNetPortWithVisibleName(bridge, pt.dir, pt.net, pt.x, pt.y, edaCreateRot, false, 15000);
+      }
       const pid = typeof pRes?.primitiveId === 'string' ? pRes.primitiveId : '';
       if (pid && typeof pRes?.rotation === 'number' && normalizeRotation90(pRes.rotation) !== pt.rotation) {
         try {
@@ -3442,7 +3877,7 @@ export async function commitSchBlockSandbox(
   }
 
   const committedOuterBBox: BBox = shouldDrawFrame
-    ? { minX: fb.minX, minY: fb.minY, maxX: fb.maxX, maxY: fb.maxY + 42 }
+    ? { minX: fb.minX, minY: fb.minY, maxX: fb.maxX, maxY: fb.maxY + 55 }
     : snapshot.bbox;
   const recordKeys = Array.from(
     new Set(

@@ -236,7 +236,17 @@ export function buildSideObstacles(
           hardBoxes.push(fBox);
         }
       }
-      continue;
+      // Mechanical non-BOM items (MH*, fiducials, pinless frames) stop here;
+      // real in-board electrical DNP footprints (e.g. C28, Y1, R10, J2) fall through so
+      // their bodies are protected from silkscreen overlaps and get clean RefDes labels!
+      const isElectricalInBoardDnp =
+        part.pins.some((pin) => Boolean(pin.net?.trim())) &&
+        !/^(?:MH|H|FID|HOLE|MNT|MTG)\d*$/i.test(part.ref.trim()) &&
+        part.bounds.maxXNm > scene.board.minXNm &&
+        part.bounds.minXNm < scene.board.maxXNm &&
+        part.bounds.maxYNm > scene.board.minYNm &&
+        part.bounds.minYNm < scene.board.maxYNm;
+      if (!isElectricalInBoardDnp) continue;
     }
 
     // 3. Same-side component body

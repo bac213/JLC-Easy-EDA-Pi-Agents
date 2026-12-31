@@ -1223,7 +1223,11 @@ export function planOrthogonalSlotsFromDraft(
   const results: DraftPlannedSlot[] = [];
   if (synthesizedBlocks.length === 0) return results;
 
-  const blockGap = snap10(opts.blockGap ?? Math.round(105 * Math.min(1.1, scale)));
+  // Construction-phase "wall-free infinite draft desk" spacing:
+  // Keep blocks generously far apart during drawing (220 horizontal, +90 extra vertical headroom
+  // for dashed frames + Chinese titles + bottom GND + NetPorts); `eda_sch_tidy(reflow_modules)`
+  // pulls completed modules neatly together inside the sheet afterward.
+  const blockGap = snap10(opts.blockGap ?? Math.round(220 * Math.min(1.1, scale)));
   const totalWidthSum = synthesizedBlocks.reduce((s, b) => s + b.width, 0) + Math.max(0, synthesizedBlocks.length - 1) * blockGap;
 
   // Start strictly inside the positive first quadrant, clear of any existing obstacles
@@ -1234,12 +1238,12 @@ export function planOrthogonalSlotsFromDraft(
         : Math.max(60, area.minX + 25)),
   );
   const baseMinY = snap10(
-    Math.max(90, area.minY + 50, titleBlock ? titleBlock.maxY + 40 : 90),
+    Math.max(90, area.minY + 50, titleBlock ? titleBlock.maxY + 60 : 90),
   );
 
-  const availW = Math.max(900, area.maxX - baseMinX - 15);
+  const availW = Math.max(1050, area.maxX - baseMinX - 15);
   const targetRows = synthesizedBlocks.length <= 2 ? 1 : synthesizedBlocks.length <= 6 ? 2 : 3;
-  const rowBudgetW = Math.max(availW, Math.ceil(totalWidthSum / targetRows) + 80);
+  const rowBudgetW = Math.max(availW, Math.ceil(totalWidthSum / targetRows) + 160);
 
   // Shelf-pack blocks into balanced rows using their EXACT measured widths & heights
   const rows: Array<{ blocks: SynthesizedBlock[]; height: number }> = [];
@@ -1293,8 +1297,9 @@ export function planOrthogonalSlotsFromDraft(
       }
       cursorX = snap10(cursorX + sb.width + blockGap);
     }
-    // Extra +35 vertical headroom between rows so each block's dashed frame + Chinese title/subtitle never touch the row above!
-    rowBottomY = snap10(rowBottomY + row.height + blockGap + 35);
+    // Extra +90 vertical headroom between rows (total ~310u) so bottom GND flags, dashed frames,
+    // and two-line Chinese module titles/subtitles have wide breathing room during construction!
+    rowBottomY = snap10(rowBottomY + row.height + blockGap + 90);
   }
 
   return results;

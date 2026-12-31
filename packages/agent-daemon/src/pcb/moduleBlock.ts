@@ -1498,8 +1498,16 @@ export function filterSafeInheritedCopper(args: {
   }
   const features: PhysicalFeature[] = [];
   for (const part of args.scene.parts) {
-    if (part.addIntoBom === false) continue;
     const moved = movedByRef.get(normalizeRefKey(part.ref));
+    const inBoardDnp =
+      part.addIntoBom === false &&
+      part.pins.length > 0 &&
+      (Boolean(moved) ||
+        (part.bounds.maxXNm > args.scene.board.minXNm &&
+          part.bounds.minXNm < args.scene.board.maxXNm &&
+          part.bounds.maxYNm > args.scene.board.minYNm &&
+          part.bounds.minYNm < args.scene.board.maxYNm));
+    if (part.addIntoBom === false && !inBoardDnp) continue;
     for (const pin of part.pins) {
       const obb = moved
         ? transformPartSubObbMm(

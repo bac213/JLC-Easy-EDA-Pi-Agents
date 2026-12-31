@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PcbConstraintsSchema } from '@eda-pi/protocol';
+import { clearToolsConfigCache } from '../dist/tools/toolsConfig.js';
 import {
   clearSearchProviderCooldowns,
   unifiedWebSearch,
@@ -23,13 +24,14 @@ function makeTmp(prefix) {
 }
 
 const origFetch = globalThis.fetch;
-const origToolsCfg = process.env.EDA_TOOLS_CONFIG_PATH;
+const origPiHome = process.env.PI_CODING_AGENT_DIR;
 
 afterEach(() => {
   globalThis.fetch = origFetch;
   clearSearchProviderCooldowns();
-  if (origToolsCfg === undefined) delete process.env.EDA_TOOLS_CONFIG_PATH;
-  else process.env.EDA_TOOLS_CONFIG_PATH = origToolsCfg;
+  clearToolsConfigCache();
+  if (origPiHome === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = origPiHome;
   for (const d of tmpDirs.splice(0)) {
     fs.rmSync(d, { recursive: true, force: true });
   }
@@ -51,7 +53,8 @@ describe('v30 tool reliability hardening (daemon)', () => {
       }),
       'utf8',
     );
-    process.env.EDA_TOOLS_CONFIG_PATH = cfgPath;
+    process.env.PI_CODING_AGENT_DIR = dir;
+    clearToolsConfigCache();
     clearSearchProviderCooldowns();
 
     // Case A: transient single connect error heals immediately on built-in retry
@@ -124,7 +127,8 @@ describe('v30 tool reliability hardening (daemon)', () => {
       JSON.stringify({ ocr: { enabled: true, provider: 'mistral', modelId: 'mistral-ocr-latest' } }),
       'utf8',
     );
-    process.env.EDA_TOOLS_CONFIG_PATH = cfgPath;
+    process.env.PI_CODING_AGENT_DIR = dir;
+    clearToolsConfigCache();
 
     const autoFetchedIds = [];
     const autoTarget = path.join(dsDir, 'C999888_official.pdf');

@@ -465,6 +465,28 @@ pub(crate) fn feed_route3d(frame: &mut Route3DFrame, line: &str, trimmed: &str) 
                     Err(e) => *parse_err = Some(e),
                 }
             }
+            "HINT_SOFT_KEEPOUT" => {
+                let parsed = (|| -> Result<RouteHint3D, String> {
+                    if cols.len() < 8 {
+                        return Err("HINT_SOFT_KEEPOUT requires 8 tab columns".to_string());
+                    }
+                    Ok(RouteHint3D::SoftKeepout {
+                        layer: parse_i32(Some(cols[1]), "soft_keepout.layer")?,
+                        bounds: BoundsNm {
+                            min_x_nm: parse_i64(Some(cols[2]), "soft_keepout.min_x")?,
+                            min_y_nm: parse_i64(Some(cols[3]), "soft_keepout.min_y")?,
+                            max_x_nm: parse_i64(Some(cols[4]), "soft_keepout.max_x")?,
+                            max_y_nm: parse_i64(Some(cols[5]), "soft_keepout.max_y")?,
+                        },
+                        allow_net: cols[6].to_string(),
+                        penalty: parse_u32(Some(cols[7]), "soft_keepout.penalty")?,
+                    })
+                })();
+                match parsed {
+                    Ok(h) => hints.push(h),
+                    Err(e) => *parse_err = Some(e),
+                }
+            }
             "PLAN_CORRIDOR" => {
                 let parsed = (|| -> Result<RouteHint3D, String> {
                     if cols.len() < 9 {

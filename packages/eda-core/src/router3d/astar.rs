@@ -476,6 +476,9 @@ fn route_single_astar_impl(
                 base_ortho + grid.parallel_sliver_penalty(z, ux, uy, horiz)
             };
             let mut preference = grid.preference_cost(z, ux, uy, net_id, diagonal);
+            if !n_is_goal && !n_in_pad {
+                preference = preference.saturating_add(grid.soft_keepout_cost(z, ux, uy, net_id));
+            }
             if diagonal && (in_pad(z, gx, gy) || in_pad(z, ux, uy)) {
                 preference += 10;
             }

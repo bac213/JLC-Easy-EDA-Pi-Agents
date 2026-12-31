@@ -446,6 +446,11 @@ export const edaRenderSchematicParams = Type.Object({
       },
     ),
   ),
+  grid: Type.Optional(
+    Type.Boolean({
+      description: "是否在渲染图上叠加 10mil 坐标网格与 X/Y 刻度标尺（默认 true，方便精确读坐标与间距；传 false 输出纯白无网格图）",
+    }),
+  ),
   restore_tab: Type.Optional(
     Type.Boolean({
       description: "渲染非当前页后是否自动切回用户原本打开的标签页，默认 true",
@@ -471,6 +476,7 @@ export async function executeEdaRenderSchematic(
       mode: params.mode,
       width: params.width,
       region: params.region,
+      grid: params.grid,
       restore_tab: params.restore_tab,
       cwd: ctx.cwd,
     },

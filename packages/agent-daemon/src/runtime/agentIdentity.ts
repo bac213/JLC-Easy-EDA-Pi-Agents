@@ -214,6 +214,7 @@ export const ROLE_PROFILES: Readonly<Record<CanonicalAgentRole, AgentRoleProfile
       'pcb.tools.search',
       'pcb.tools.spec',
       'pcb.tools.run.block',
+      'pcb.tools.run.region_rework',
       'pcb.tools.run.analyze',
       'pcb.tools.save.block',
       'pcb.constraints.read',
@@ -382,6 +383,7 @@ export interface RegisterSessionInput {
   cwd?: string;
   targetPage?: string;
   moduleId?: string;
+  reworkRefs?: string[];
   dispatchEpoch?: number;
   ttlMs?: number;
 }
@@ -395,6 +397,7 @@ export interface RegisteredAgentIdentity {
   cwd?: string;
   targetPage?: string;
   moduleId?: string;
+  reworkRefs?: string[];
   dispatchEpoch?: number;
   iat: number;
   exp: number;
@@ -410,6 +413,7 @@ export interface ResolvedAgentIdentity {
   cwd?: string;
   targetPage?: string;
   moduleId?: string;
+  reworkRefs?: string[];
   dispatchEpoch?: number;
   iat?: number;
   exp?: number;
@@ -454,6 +458,7 @@ interface SignedTokenPayload {
   cwd?: string;
   targetPage?: string;
   moduleId?: string;
+  reworkRefs?: string[];
   dispatchEpoch?: number;
   iat: number;
   exp: number;
@@ -598,6 +603,9 @@ export class AgentIdentityRegistry {
     const cwd = normalizeOptionalString(raw.cwd);
     const targetPage = normalizeOptionalString(raw.targetPage);
     const moduleId = normalizeOptionalString(raw.moduleId);
+    const reworkRefs = Array.isArray(raw.reworkRefs)
+      ? raw.reworkRefs.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : undefined;
     const dispatchEpoch = normalizeOptionalEpoch(raw.dispatchEpoch);
     return {
       ok: true,
@@ -607,6 +615,7 @@ export class AgentIdentityRegistry {
         ...(cwd ? { cwd } : {}),
         ...(targetPage ? { targetPage } : {}),
         ...(moduleId ? { moduleId } : {}),
+        ...(reworkRefs && reworkRefs.length ? { reworkRefs } : {}),
         ...(dispatchEpoch !== undefined ? { dispatchEpoch } : {}),
         iat,
         exp,
@@ -630,6 +639,9 @@ export class AgentIdentityRegistry {
     const cwd = normalizeOptionalString(input.cwd);
     const targetPage = normalizeOptionalString(input.targetPage);
     const moduleId = normalizeOptionalString(input.moduleId);
+    const reworkRefs = Array.isArray(input.reworkRefs)
+      ? input.reworkRefs.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : undefined;
     const dispatchEpoch = normalizeOptionalEpoch(input.dispatchEpoch);
     const ttlMs =
       typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) && input.ttlMs > 0
@@ -651,6 +663,7 @@ export class AgentIdentityRegistry {
       ...(cwd ? { cwd } : {}),
       ...(targetPage ? { targetPage } : {}),
       ...(moduleId ? { moduleId } : {}),
+      ...(reworkRefs && reworkRefs.length ? { reworkRefs } : {}),
       ...(dispatchEpoch !== undefined ? { dispatchEpoch } : {}),
       iat,
       exp,
@@ -671,6 +684,7 @@ export class AgentIdentityRegistry {
       ...(cwd ? { cwd } : {}),
       ...(targetPage ? { targetPage } : {}),
       ...(moduleId ? { moduleId } : {}),
+      ...(reworkRefs && reworkRefs.length ? { reworkRefs } : {}),
       ...(dispatchEpoch !== undefined ? { dispatchEpoch } : {}),
       iat,
       exp,
@@ -752,6 +766,10 @@ export class AgentIdentityRegistry {
     const headerRole = readHeaderValue(headers, 'x-eda-agent-role');
     const headerSessionId = readHeaderValue(headers, 'x-eda-session-id');
     const headerModuleId = readHeaderValue(headers, 'x-eda-module-id');
+    const headerReworkRefsRaw = readHeaderValue(headers, 'x-eda-rework-refs');
+    const headerReworkRefs = headerReworkRefsRaw
+      ? headerReworkRefsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
     const headerDispatchEpochRaw = readHeaderValue(headers, 'x-eda-dispatch-epoch');
     const headerCaller = readHeaderValue(headers, 'x-eda-caller')?.toLowerCase();
     const headerControlSecret = readHeaderValue(headers, 'x-eda-control-secret');
@@ -905,6 +923,7 @@ export class AgentIdentityRegistry {
           displayName: profile?.displayName ?? null,
           ...(headerSessionId ? { sessionId: headerSessionId } : {}),
           ...(headerModuleId ? { moduleId: headerModuleId } : {}),
+          ...(headerReworkRefs && headerReworkRefs.length ? { reworkRefs: headerReworkRefs } : {}),
           ...(dispatchEpoch !== undefined ? { dispatchEpoch } : {}),
         },
       };

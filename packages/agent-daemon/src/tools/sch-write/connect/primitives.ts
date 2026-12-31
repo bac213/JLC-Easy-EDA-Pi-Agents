@@ -1,6 +1,7 @@
 import { bboxesOverlap, normalizeRotation90, type Point2D, roundHalf } from '../../edaGeometry.js';
 import { extractRawWireSegments, str } from '../geometryAndDevices.js';
 import {
+  createNetPortWithVisibleName,
   ensureNameShowingNetPortBindings,
   estimateFlagBBox,
   estimatePortBBox,
@@ -247,9 +248,17 @@ export async function createFlagAt(
     ? ctx.pinByCoordKey.get(`${rx},${ry}`)?.primitiveId ??
       ctx.obstacles.find((o) => o.ref.toUpperCase() === sourceLabel.split('.')[0].toUpperCase())?.primitiveId
     : undefined;
+  const flagLabel = sourceLabel ? `${sourceLabel}(${net.trim()})` : net.trim();
   ctx.createdFlagVisuals.push({
-    label: sourceLabel ? `${sourceLabel}(${net.trim()})` : net.trim(),
+    label: flagLabel,
     ownerCompId: srcOwner,
+    anchor: { x: rx, y: ry },
+    box: fbox,
+  });
+  ctx.allFlagVisuals.push({
+    id: fid || undefined,
+    label: flagLabel,
+    anchor: { x: rx, y: ry },
     box: fbox,
   });
   if (kind !== 'VCC' && desiredRot === 180 && sourceLabel && !allowTopEscape) {
@@ -259,7 +268,7 @@ export async function createFlagAt(
   }
 }
 
-// Name-showing OUT/BI port devices: applied once per call, right before the first port is created.
+// Name-showing OUT/BI port devices: applied once per call, retrying any failed direction before creating that port.
 export async function ensurePortBinding(ctx: ConnectCtx, dir: 'IN' | 'OUT' | 'BI'): Promise<void> {
   if (dir === 'IN') return;
   if (!ctx.portBindingPromise) {
@@ -268,6 +277,12 @@ export async function ensurePortBinding(ctx: ConnectCtx, dir: 'IN' | 'OUT' | 'BI
   const res = await ctx.portBindingPromise;
   for (const d of res.applied) ctx.portBindingApplied.add(d);
   for (const w of res.warnings) ctx.portBindingWarnings.push(w);
+  // If the specific direction we need failed earlier (e.g. transient SESSION_DEAD), retry it right now instead of drawing nameless ports!
+  if (!ctx.portBindingApplied.has(dir)) {
+    const retry = await ensureNameShowingNetPortBindings(ctx.bridge, [dir]);
+    for (const d of retry.applied) ctx.portBindingApplied.add(d);
+    for (const w of retry.warnings) ctx.portBindingWarnings.push(w);
+  }
 }
 
 export async function createPortAt(
@@ -290,11 +305,7 @@ export async function createPortAt(
   // Empirically verified on live EasyEDA Pro:
   // sch_PrimitiveComponent.createNetPort(..., rot) also takes CLOCKWISE degrees (90 <-> 270 inverted vs stored CCW)!
   const edaCreateRot = normalizeRotation90((360 - desiredRot) % 360);
-  const pRes = (await ctx.bridge.callEda(
-    'sch_PrimitiveComponent.createNetPort',
-    [dir, net, rx, ry, edaCreateRot, false],
-    8000,
-  )) as Record<string, unknown> | undefined;
+  const pRes = await createNetPortWithVisibleName(ctx.bridge, dir, net, rx, ry, edaCreateRot, false, 8000);
   const pid = str(pRes?.primitiveId);
   if (pid && typeof pRes?.rotation === 'number' && normalizeRotation90(pRes.rotation) !== desiredRot) {
     try {
@@ -309,7 +320,8 @@ export async function createPortAt(
   ctx.createdPortVisuals.push({
     net: net.trim(),
     ownerCompId: ctx.pinByCoordKey.get(`${rx},${ry}`)?.primitiveId,
+    anchor: { x: rx, y: ry },
     box: pbox,
   });
-  ctx.allPortVisuals.push({ id: pid || undefined, net: net.trim(), box: pbox });
+  ctx.allPortVisuals.push({ id: pid || undefined, net: net.trim(), anchor: { x: rx, y: ry }, box: pbox });
 }

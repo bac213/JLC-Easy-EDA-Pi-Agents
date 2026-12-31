@@ -284,7 +284,12 @@ export function buildSubsessionParams(env: EdaToolEnv) {
           ),
           refs: Type.Optional(
             Type.Array(Type.String(), {
-              description: "dispatch(pcb_layout) 可选：显式指定该拼块负责的器件位号清单（拆分模块或自定义 module_id 时使用）",
+              description: "dispatch(pcb_layout) 可选：显式指定该拼块负责的器件位号清单（拆分模块、自定义 module_id 或 rework_mode=true 热区返工时必填）",
+            }),
+          ),
+          rework_mode: Type.Optional(
+            Type.Boolean({
+              description: "dispatch(pcb_layout) 可选：设为 true 启用 Stage 3 实板原地热区返工纯沙箱模式（place.rework_region，必填 refs[] 锁定可动器件，收敛后交回 staged_id 由 pcb_floorplan 一步原子落盘）",
             }),
           ),
           ...(env.legacyPcbGates || env.agentRole === "general"
@@ -361,6 +366,7 @@ export async function executeSubsession(
       fix_notes: params.fix_notes,
       export_kinds: params.export_kinds,
       refs: params.refs,
+      rework_mode: params.rework_mode,
       region_box: params.region_box,
       session_id: params.session_id,
       prompt: params.prompt,

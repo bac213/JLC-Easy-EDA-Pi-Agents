@@ -50,6 +50,7 @@ import {
   str,
 } from './geometryAndDevices.js';
 import {
+  createNetPortWithVisibleName,
   ensureNameShowingNetPortBindings,
   estimateFlagBBox,
   estimatePortBBox,
@@ -170,11 +171,7 @@ export async function moveOrModifyNetFlagOrPort(
         const ensured = await ensureNameShowingNetPortBindings(bridge, [dir]);
         bindingWarning = ensured.warnings[0];
       }
-      createdRes = (await bridge.callEda(
-        'sch_PrimitiveComponent.createNetPort',
-        [dir, net, nx, ny, edaCreateRot, mirror],
-        8000,
-      )) as Record<string, unknown> | undefined;
+      createdRes = await createNetPortWithVisibleName(bridge, dir, net, nx, ny, edaCreateRot, mirror, 8000);
     } else {
       const ident = inferNetFlagIdentification(raw, net);
       createdRes = (await bridge.callEda(

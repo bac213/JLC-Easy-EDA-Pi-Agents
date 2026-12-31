@@ -414,7 +414,9 @@ export class CliMcpTransport {
     for (const [k, exp] of this.deadSessions.entries()) {
       if (exp <= now) this.deadSessions.delete(k);
     }
-    this.deadSessions.set(sessionId, now + 15_000);
+    // A SESSION_DEAD ("render is gone; create a new session") Electron renderer UUID never resurrects.
+    // Keep it quarantined for 30 minutes (instead of 15s) so stale zombies in session.list never hijack writes.
+    this.deadSessions.set(sessionId, now + 30 * 60 * 1000);
   }
 
   private isSessionDeadMarked(sessionId: string): boolean {
@@ -643,10 +645,12 @@ export class CliMcpTransport {
       const list = Array.isArray(raw) ? (raw as CliSessionInfo[]) : [];
       const nonDead = list.filter((s) => s && typeof s.sessionId === 'string' && s.status !== 'dead');
       const alive = nonDead.filter((s) => !this.isSessionDeadMarked(s.sessionId));
+      // Prefer the newest alive session (reverse order) so newly opened tabs win over stale older entries.
+      const aliveNewestFirst = [...alive].reverse();
       const preferred =
-        alive.find((s) => s.origin === 'user') ??
-        alive.find((s) => !s.headless) ??
-        alive[0] ??
+        aliveNewestFirst.find((s) => s.origin === 'user') ??
+        aliveNewestFirst.find((s) => !s.headless) ??
+        aliveNewestFirst[0] ??
         null;
       this.cachedSession = preferred;
       if (preferred) {
@@ -704,19 +708,30 @@ export class CliMcpTransport {
         return res;
       };
 
-      try {
-        return await runOnce(false);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/SESSION_DEAD|render is gone/i.test(msg) && lastSessionId) {
-          this.markSessionDead(lastSessionId);
+      const retryDelaysMs = [250, 500];
+      let attempt = 0;
+      while (true) {
+        try {
+          return await runOnce(attempt > 0);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isSessionDead = /SESSION_DEAD|render is gone/i.test(msg);
+          if (isSessionDead && lastSessionId) {
+            this.markSessionDead(lastSessionId);
+          }
+          // If cached session closed or restarted, refresh session list and retry (up to 2x with brief pause on SESSION_DEAD)!
+          const isRetryable = /session|not\s*found|closed|disconnected|bridge|EPIPE|进程断开/i.test(msg);
+          if (isRetryable && attempt < retryDelaysMs.length) {
+            const delay = isSessionDead ? retryDelaysMs[attempt] : 0;
+            attempt += 1;
+            this.cachedSession = null;
+            if (delay > 0) {
+              await new Promise((r) => setTimeout(r, delay));
+            }
+            continue;
+          }
+          throw err;
         }
-        // If cached session closed or restarted, refresh session list once and retry!
-        if (/session|not\s*found|closed|disconnected|bridge|EPIPE|进程断开/i.test(msg)) {
-          this.cachedSession = null;
-          return await runOnce(true);
-        }
-        throw err;
       }
     });
   }

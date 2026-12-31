@@ -67,6 +67,9 @@ pub struct VoxelGrid3D {
     preferences: Vec<Vec<u16>>,
     /// Per-layer low-impedance parallel track-hugging grooves (`1×pitch` flanking horizontal/vertical trunks).
     hug_lanes: Vec<Vec<u8>>,
+    /// Lazily allocated per-layer packed soft-keepout slots (up to 3 concurrent `(net_id:12, penalty:8)` entries per cell).
+    /// Used for unrouted pad escape aprons & short pending ratline corridors without hard-blocking A*.
+    soft_keepouts: Vec<Vec<u64>>,
 }
 
 impl VoxelGrid3D {
@@ -107,6 +110,7 @@ impl VoxelGrid3D {
             height,
             preferences: vec![Vec::new(); layers.len()],
             hug_lanes: vec![Vec::new(); layers.len()],
+            soft_keepouts: vec![Vec::new(); layers.len()],
             layers,
             base_cells: vec![0u16; total],
             dyn_cells: vec![0u16; total],
@@ -157,6 +161,7 @@ impl VoxelGrid3D {
             + self.via_forbidden.len() * std::mem::size_of::<u8>()
             + self.preferences.iter().map(|v| v.len() * 2).sum::<usize>()
             + self.hug_lanes.iter().map(|v| v.len()).sum::<usize>()
+            + self.soft_keepouts.iter().map(|v| v.len() * 8).sum::<usize>()
     }
 
     /// Preferred orthogonal waveguide axis for signal layer `z` on multi-layer boards:
@@ -333,6 +338,97 @@ impl VoxelGrid3D {
         let pad = if cell & NET_MASK == net { 0 } else { (cell & !BODY) >> 12 };
         let body = if cell & BODY == 0 { 0 } else if diagonal { 9 } else { 2 };
         u32::from(pad) + body
+    }
+
+    /// Paint a soft-penalty keepout rectangle on layer `z` exempting `allow_net` (`0` = penalize all nets).
+    /// Up to 3 distinct exempt nets coexist per voxel inside one `u64` (3 × 20-bit `(net:12, pen:8)` slots).
+    pub fn paint_soft_keepout(&mut self, z: usize, bounds: BoundsNm, allow_net: u16, penalty: u8) {
+        if z >= self.layers.len() || penalty == 0 {
+            return;
+        }
+        let x0 = (bounds.min_x_nm - self.origin_x_nm).div_euclid(self.grid_nm);
+        let x1 = (bounds.max_x_nm - self.origin_x_nm + self.grid_nm - 1).div_euclid(self.grid_nm);
+        let y0 = (bounds.min_y_nm - self.origin_y_nm).div_euclid(self.grid_nm);
+        let y1 = (bounds.max_y_nm - self.origin_y_nm + self.grid_nm - 1).div_euclid(self.grid_nm);
+        if x1 < 0 || y1 < 0 || x0 >= self.width as i64 || y0 >= self.height as i64 {
+            return;
+        }
+        let gx0 = x0.max(0) as usize;
+        let gx1 = x1.min((self.width - 1) as i64) as usize;
+        let gy0 = y0.max(0) as usize;
+        let gy1 = y1.min((self.height - 1) as i64) as usize;
+        let layer = &mut self.soft_keepouts[z];
+        if layer.is_empty() {
+            layer.resize(self.width * self.height, 0u64);
+        }
+        let clean_net = u64::from(allow_net & NET_MASK);
+        let pen_u64 = u64::from(penalty);
+        for gy in gy0..=gy1 {
+            let row = gy * self.width;
+            for gx in gx0..=gx1 {
+                let cell = &mut layer[row + gx];
+                let mut v = *cell;
+                let mut placed = false;
+                let mut min_slot = 0usize;
+                let mut min_pen = u64::MAX;
+                for slot in 0..3 {
+                    let shift = slot * 20;
+                    let slot_val = (v >> shift) & 0xF_FFFF;
+                    let s_net = slot_val & 0xFFF;
+                    let s_pen = (slot_val >> 12) & 0xFF;
+                    if s_pen == 0 {
+                        let enc = clean_net | (pen_u64 << 12);
+                        v = (v & !(0xF_FFFFu64 << shift)) | (enc << shift);
+                        placed = true;
+                        break;
+                    }
+                    if s_net == clean_net {
+                        if pen_u64 > s_pen {
+                            let enc = clean_net | (pen_u64 << 12);
+                            v = (v & !(0xF_FFFFu64 << shift)) | (enc << shift);
+                        }
+                        placed = true;
+                        break;
+                    }
+                    if s_pen < min_pen {
+                        min_pen = s_pen;
+                        min_slot = slot;
+                    }
+                }
+                if !placed && pen_u64 > min_pen {
+                    let shift = min_slot * 20;
+                    let enc = clean_net | (pen_u64 << 12);
+                    v = (v & !(0xF_FFFFu64 << shift)) | (enc << shift);
+                }
+                *cell = v;
+            }
+        }
+    }
+
+    /// O(1) lookup of maximum active soft-keepout penalty at `(z, x, y)` for `net_id`.
+    #[inline]
+    pub fn soft_keepout_cost(&self, z: usize, x: usize, y: usize, net_id: u16) -> u32 {
+        let layer = &self.soft_keepouts[z];
+        if layer.is_empty() {
+            return 0;
+        }
+        let v = layer[y * self.width + x];
+        if v == 0 {
+            return 0;
+        }
+        let qnet = u64::from(net_id & NET_MASK);
+        let mut best = 0u64;
+        for slot in 0..3 {
+            let slot_val = (v >> (slot * 20)) & 0xF_FFFF;
+            let s_pen = (slot_val >> 12) & 0xFF;
+            if s_pen > best {
+                let s_net = slot_val & 0xFFF;
+                if s_net == 0 || s_net != qnet {
+                    best = s_pen;
+                }
+            }
+        }
+        best as u32
     }
 
     /// Rasterize an axis-aligned rectangle into `base_cells` on a specific signal layer.

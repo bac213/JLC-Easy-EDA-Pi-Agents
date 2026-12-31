@@ -1,8 +1,12 @@
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { deflateSync, inflateRawSync, inflateSync } from 'node:zlib';
 import type { EdaBridge } from '../../bridge/edaBridge.js';
-import { str } from './netlist.js';
+import { computeSheetSafeAreaLive, type BBox } from '../edaGeometry.js';
+import { fetchAllSchematicComponents, str } from './netlist.js';
+
+const require = createRequire(import.meta.url);
 
 interface SerializedEdaBlob {
   __edaBlob?: boolean;
@@ -418,6 +422,338 @@ export function flattenPngAlphaToWhite(pngBuf: Buffer): Buffer {
   }
 }
 
+export interface SchematicGridOverlayMeta {
+  applied: boolean;
+  minor_step?: number;
+  major_step?: number;
+  units?: '10mil';
+  coord_box?: { minX: number; minY: number; maxX: number; maxY: number };
+}
+
+/**
+ * Detect EasyEDA Pro's outer sheet frame rectangle in a full-page rendered PNG via row/column
+ * border-stroke projection, verified against the live `sheet_bbox` aspect ratio (±3.5%).
+ * Immune to stray components/frames extending outside the right/top sheet border!
+ */
+export function detectSheetBorderPixelRect(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  expectedAspect: number,
+): { x: number; y: number; w: number; h: number } | null {
+  if (w < 100 || h < 100 || !Number.isFinite(expectedAspect) || expectedAspect <= 0) return null;
+  const isBorderPixel = (idx: number): boolean => {
+    const r = rgba[idx];
+    const g = rgba[idx + 1];
+    const b = rgba[idx + 2];
+    // Exclude white background, pure blue module frames (#2563EB), and pure green wires (#008000)
+    if (r > 210 && g > 210 && b > 210) return false;
+    if (b > 170 && r < 110) return false;
+    if (g > 110 && r < 65 && b < 65) return false;
+    // Match EasyEDA sheet frame maroon/red/brown or dark charcoal stroke
+    return (r > 55 && g < 115 && b < 115) || (r < 95 && g < 95 && b < 95);
+  };
+
+  const rowThreshold = Math.floor(w * 0.42);
+  let topY = -1;
+  let botY = -1;
+  for (let y = 0; y < h; y++) {
+    let count = 0;
+    const rowBase = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      if (isBorderPixel(rowBase + x * 4)) count++;
+    }
+    if (count >= rowThreshold) {
+      if (topY < 0) topY = y;
+      botY = y;
+    }
+  }
+  if (topY < 0 || botY - topY < h * 0.45) return null;
+
+  const spanY = botY - topY + 1;
+  const colThreshold = Math.floor(spanY * 0.42);
+  let leftX = -1;
+  let rightX = -1;
+  for (let x = 0; x < w; x++) {
+    let count = 0;
+    for (let y = topY; y <= botY; y++) {
+      if (isBorderPixel((y * w + x) * 4)) count++;
+    }
+    if (count >= colThreshold) {
+      if (leftX < 0) leftX = x;
+      rightX = x;
+    }
+  }
+  if (leftX < 0 || rightX - leftX < w * 0.45) return null;
+
+  const rw = rightX - leftX;
+  const rh = botY - topY;
+  const aspect = rw / rh;
+  if (Math.abs(aspect / expectedAspect - 1) > 0.035) return null;
+
+  return { x: leftX, y: topY, w: rw, h: rh };
+}
+
+function isStructurallyValidPng(buf: Buffer): boolean {
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
+  const ihdrLen = buf.readUInt32BE(8);
+  if (ihdrLen !== 13 || buf.subarray(12, 16).toString('ascii') !== 'IHDR') return false;
+  const w = buf.readUInt32BE(16);
+  const h = buf.readUInt32BE(20);
+  if (w < 16 || h < 16 || w > 16384 || h > 16384) return false;
+  let pos = 8;
+  let sawIdat = false;
+  let sawIend = false;
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString('ascii');
+    const next = pos + 12 + len;
+    if (next > buf.length || next < pos + 12) return false;
+    if (type === 'IDAT') sawIdat = true;
+    if (type === 'IEND') {
+      sawIend = true;
+      break;
+    }
+    pos = next;
+  }
+  return sawIdat && sawIend;
+}
+
+/**
+ * Composite an unobtrusive, high-precision EasyEDA coordinate grid + labeled X/Y rulers onto a
+ * rendered schematic PNG (`region` or `full` mode) using `multiply` blending so wires, pins, and
+ * text stay 100% sharp on top of the grid while VLMs can read exact 10mil coordinates & distances.
+ */
+export async function overlaySchematicGridOnPng(
+  pngBuf: Buffer,
+  opts: {
+    mode: 'region' | 'full';
+    coordBox: { minX: number; minY: number; maxX: number; maxY: number };
+    detectSheetBorder?: boolean;
+  },
+): Promise<{ buf: Buffer; meta: SchematicGridOverlayMeta }> {
+  try {
+    if (!isStructurallyValidPng(pngBuf)) {
+      return { buf: pngBuf, meta: { applied: false } };
+    }
+    let createCanvas: ((w: number, h: number) => any) | undefined;
+    let loadImage: ((src: Buffer) => Promise<any>) | undefined;
+    try {
+      ({ createCanvas, loadImage } = require('@napi-rs/canvas'));
+    } catch {
+      return { buf: pngBuf, meta: { applied: false } };
+    }
+    if (!createCanvas || !loadImage) {
+      return { buf: pngBuf, meta: { applied: false } };
+    }
+
+    const spanX = opts.coordBox.maxX - opts.coordBox.minX;
+    const spanY = opts.coordBox.maxY - opts.coordBox.minY;
+    if (!(spanX > 0) || !(spanY > 0)) {
+      return { buf: pngBuf, meta: { applied: false } };
+    }
+
+    const img = await loadImage(pngBuf);
+    const imgW = Number(img?.width ?? 0);
+    const imgH = Number(img?.height ?? 0);
+    if (imgW < 64 || imgH < 64) {
+      return { buf: pngBuf, meta: { applied: false } };
+    }
+
+    let plotRect = { x: 0, y: 0, w: imgW, h: imgH };
+    if (opts.detectSheetBorder) {
+      const probeCanvas = createCanvas(imgW, imgH);
+      const probeCtx = probeCanvas.getContext('2d');
+      probeCtx.drawImage(img, 0, 0);
+      const rgba = probeCtx.getImageData(0, 0, imgW, imgH).data as Uint8ClampedArray;
+      const detected = detectSheetBorderPixelRect(rgba, imgW, imgH, spanX / spanY);
+      if (!detected) {
+        return { buf: pngBuf, meta: { applied: false } };
+      }
+      plotRect = detected;
+    }
+
+    const scaleX = plotRect.w / spanX;
+    const scaleY = plotRect.h / spanY;
+    const pxPerUnit = Math.min(scaleX, scaleY);
+    if (!Number.isFinite(pxPerUnit) || pxPerUnit <= 0.15) {
+      return { buf: pngBuf, meta: { applied: false } };
+    }
+
+    // Choose clean EasyEDA 10-mil multiples so minor lines stay >= 15px apart and never clutter
+    let minorStep: number;
+    let majorStep: number;
+    if (pxPerUnit >= 1.6) {
+      minorStep = 10;
+      majorStep = 50;
+    } else if (pxPerUnit >= 0.85) {
+      minorStep = 50;
+      majorStep = 100;
+    } else {
+      minorStep = 100;
+      majorStep = 200;
+    }
+
+    const padL = 58;
+    const padR = 18;
+    const padT = 30;
+    const padB = 30;
+    const outW = imgW + padL + padR;
+    const outH = imgH + padT + padB;
+    const rulerFontPx = Math.min(16, Math.max(12, Math.round(Math.min(outW, outH) / 95)));
+    const headerFontPx = Math.min(16, Math.max(12, Math.round(outW / 115)));
+
+    const canvas = createCanvas(outW, outH);
+    const ctx = canvas.getContext('2d');
+
+    // Pure white base + clean subtle ruler bands outside the schematic image
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, outW, padT);
+    ctx.fillRect(0, padT, padL, imgH + padB);
+    ctx.fillRect(padL, padT + imgH, imgW + padR, padB);
+    ctx.fillRect(padL + imgW, padT, padR, imgH);
+
+    // Coordinate transforms between EasyEDA schematic units (+X right, +Y up) and output canvas pixels
+    const toPx = (sx: number) => padL + plotRect.x + (sx - opts.coordBox.minX) * scaleX;
+    const toPy = (sy: number) => padT + plotRect.y + plotRect.h - (sy - opts.coordBox.minY) * scaleY;
+
+    const visMinX = opts.coordBox.minX - plotRect.x / scaleX;
+    const visMaxX = opts.coordBox.minX + (imgW - plotRect.x) / scaleX;
+    const visMinY = opts.coordBox.minY - (imgH - (plotRect.y + plotRect.h)) / scaleY;
+    const visMaxY = opts.coordBox.minY + (plotRect.y + plotRect.h) / scaleY;
+
+    const startGx = Math.ceil(visMinX / minorStep) * minorStep;
+    const endGx = Math.floor(visMaxX / minorStep) * minorStep;
+    const startGy = Math.ceil(visMinY / minorStep) * minorStep;
+    const endGy = Math.floor(visMaxY / minorStep) * minorStep;
+
+    // 1. Draw subtle engineering grid lines clipped strictly inside the schematic area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, imgW, imgH);
+    ctx.clip();
+
+    // Minor grid lines
+    ctx.strokeStyle = '#E4EBF3';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    for (let gx = startGx; gx <= endGx; gx += minorStep) {
+      if (gx % majorStep === 0) continue;
+      const px = Math.round(toPx(gx)) + 0.5;
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + imgH);
+    }
+    for (let gy = startGy; gy <= endGy; gy += minorStep) {
+      if (gy % majorStep === 0) continue;
+      const py = Math.round(toPy(gy)) + 0.5;
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + imgW, py);
+    }
+    ctx.stroke();
+
+    // Major grid lines
+    ctx.strokeStyle = '#C2CFE0';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    for (let gx = Math.ceil(visMinX / majorStep) * majorStep; gx <= visMaxX; gx += majorStep) {
+      const px = Math.round(toPx(gx)) + 0.5;
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + imgH);
+    }
+    for (let gy = Math.ceil(visMinY / majorStep) * majorStep; gy <= visMaxY; gy += majorStep) {
+      const py = Math.round(toPy(gy)) + 0.5;
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + imgW, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // 2. Multiply-blend original schematic PNG on top: white background reveals crisp grid,
+    //    while colored wires, pins, symbols, and text stay razor-sharp on top!
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.drawImage(img, padL, padT, imgW, imgH);
+    ctx.restore();
+
+    // 3. Plot frame hairline + crisp coordinate ticks & labels on Left (Y) and Bottom (X) rulers
+    ctx.strokeStyle = '#94A3B8';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL - 0.5, padT - 0.5, imgW + 1, imgH + 1);
+
+    ctx.fillStyle = '#1E293B';
+    ctx.font = `bold ${rulerFontPx}px sans-serif`;
+    ctx.textBaseline = 'middle';
+
+    // Bottom X ruler ticks + labels
+    let lastLabelPx = -999;
+    ctx.textAlign = 'center';
+    for (let gx = startGx; gx <= endGx; gx += minorStep) {
+      const px = toPx(gx);
+      if (px < padL + 2 || px > padL + imgW - 2) continue;
+      const isMajor = gx % majorStep === 0;
+      ctx.strokeStyle = isMajor ? '#475569' : '#94A3B8';
+      ctx.beginPath();
+      ctx.moveTo(Math.round(px) + 0.5, padT + imgH);
+      ctx.lineTo(Math.round(px) + 0.5, padT + imgH + (isMajor ? 6 : 3));
+      ctx.stroke();
+      if (isMajor && px - lastLabelPx >= 42) {
+        ctx.fillText(String(gx), px, padT + imgH + Math.round(padB * 0.62));
+        lastLabelPx = px;
+      }
+    }
+
+    // Left Y ruler ticks + labels (+Y upward)
+    let lastLabelPy = 999999;
+    ctx.textAlign = 'right';
+    for (let gy = startGy; gy <= endGy; gy += minorStep) {
+      const py = toPy(gy);
+      if (py < padT + 2 || py > padT + imgH - 2) continue;
+      const isMajor = gy % majorStep === 0;
+      ctx.strokeStyle = isMajor ? '#475569' : '#94A3B8';
+      ctx.beginPath();
+      ctx.moveTo(padL, Math.round(py) + 0.5);
+      ctx.lineTo(padL - (isMajor ? 6 : 3), Math.round(py) + 0.5);
+      ctx.stroke();
+      if (isMajor && lastLabelPy - py >= 22) {
+        ctx.fillText(String(gy), padL - 9, py);
+        lastLabelPy = py;
+      }
+    }
+
+    // Top compact scale legend
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#0F172A';
+    ctx.font = `bold ${headerFontPx}px sans-serif`;
+    const boxTag = `[X:${Math.round(opts.coordBox.minX)}..${Math.round(opts.coordBox.maxX)}, Y:${Math.round(opts.coordBox.minY)}..${Math.round(opts.coordBox.maxY)}]`;
+    ctx.fillText(
+      `SCH GRID: minor=${minorStep} / major=${majorStep} (EasyEDA 10mil units, +X right, +Y up) | ${opts.mode === 'region' ? 'Region' : 'Sheet'} ${boxTag}`,
+      padL,
+      Math.round(padT / 2),
+    );
+
+    const outBuf: Buffer = canvas.toBuffer('image/png');
+    return {
+      buf: outBuf,
+      meta: {
+        applied: true,
+        minor_step: minorStep,
+        major_step: majorStep,
+        units: '10mil',
+        coord_box: {
+          minX: Math.round(opts.coordBox.minX),
+          minY: Math.round(opts.coordBox.minY),
+          maxX: Math.round(opts.coordBox.maxX),
+          maxY: Math.round(opts.coordBox.maxY),
+        },
+      },
+    };
+  } catch {
+    return { buf: pngBuf, meta: { applied: false } };
+  }
+}
+
 export async function renderSchematicPage(
   bridge: EdaBridge,
   options: {
@@ -429,6 +765,7 @@ export async function renderSchematicPage(
     mode?: 'full' | 'viewport';
     width?: number;
     region?: { minX: number; minY: number; maxX: number; maxY: number };
+    grid?: boolean;
     restore_tab?: boolean;
     cwd?: string;
   } = {},
@@ -436,6 +773,7 @@ export async function renderSchematicPage(
   const mode = options.mode === 'viewport' ? 'viewport' : 'full';
   const width = Math.min(Math.max(800, Math.round(options.width ?? 1800)), 3200);
   const restoreTab = options.restore_tab !== false;
+  const wantGrid = options.grid !== false;
 
   const [curDocRes, curPageRes, pagesRes] = await Promise.allSettled([
     bridge.callEda('dmt_SelectControl.getCurrentDocumentInfo', [], 5000),
@@ -820,7 +1158,17 @@ export async function renderSchematicPage(
           ) {
             const rawBuf = Buffer.from(candidateBlob.base64, 'base64');
             const mimeType = candidateBlob.mimeType || 'image/png';
-            const buf = mimeType === 'image/png' ? flattenPngAlphaToWhite(rawBuf) : rawBuf;
+            let buf = mimeType === 'image/png' ? flattenPngAlphaToWhite(rawBuf) : rawBuf;
+            let gridMeta: SchematicGridOverlayMeta | undefined;
+            if (wantGrid && mimeType === 'image/png') {
+              const overlaid = await overlaySchematicGridOnPng(buf, {
+                mode: 'region',
+                coordBox: effectiveRegion,
+                detectSheetBorder: false,
+              });
+              buf = overlaid.buf;
+              gridMeta = overlaid.meta;
+            }
             const ext = mimeType.includes('svg') ? 'svg' : mimeType.includes('jpeg') ? 'jpg' : 'png';
             let localPath: string | undefined;
             if (options.cwd && options.cwd.trim()) {
@@ -846,6 +1194,7 @@ export async function renderSchematicPage(
               width,
               mimeType,
               size_kb: Math.round(buf.length / 1024),
+              ...(gridMeta?.applied ? { grid: gridMeta } : {}),
               ...(localPath ? { local_path: localPath } : {}),
               base64: buf.toString('base64'),
             };
@@ -932,7 +1281,33 @@ export async function renderSchematicPage(
     }
 
     const { buf: extractedBuf, mimeType, extractedFromZip, zipEntry } = decoded.extracted;
-    const buf = mimeType === 'image/png' ? flattenPngAlphaToWhite(extractedBuf) : extractedBuf;
+    let buf = mimeType === 'image/png' ? flattenPngAlphaToWhite(extractedBuf) : extractedBuf;
+    let gridMeta: SchematicGridOverlayMeta | undefined;
+    if (wantGrid && actualMode === 'full' && mimeType === 'image/png') {
+      try {
+        const [rawComps, pageInfo] = await Promise.all([
+          fetchAllSchematicComponents(bridge).catch(() => []),
+          bridge.callEda('sch_Document.getCurrentPageInfo', [], 4000).catch(() => null),
+        ]);
+        const safeArea = await computeSheetSafeAreaLive(
+          bridge,
+          Array.isArray(rawComps) ? rawComps : [],
+          pageInfo && typeof pageInfo === 'object' ? (pageInfo as Record<string, unknown>) : null,
+        );
+        const sheetBox: BBox | undefined = safeArea.has_sheet ? safeArea.sheet_bbox : undefined;
+        if (sheetBox && sheetBox.maxX > sheetBox.minX && sheetBox.maxY > sheetBox.minY) {
+          const overlaid = await overlaySchematicGridOnPng(buf, {
+            mode: 'full',
+            coordBox: sheetBox,
+            detectSheetBorder: true,
+          });
+          buf = overlaid.buf;
+          gridMeta = overlaid.meta;
+        }
+      } catch {
+        // Non-fatal: keep clean rendered schematic if sheet calibration fails
+      }
+    }
     const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
 
     let localPath: string | undefined;
@@ -953,6 +1328,7 @@ export async function renderSchematicPage(
       width: actualMode === 'full' ? width : undefined,
       mimeType,
       size_kb: Math.round(buf.length / 1024),
+      ...(gridMeta?.applied ? { grid: gridMeta } : {}),
       ...(extractedFromZip ? { extracted_from_zip: true, zip_entry: zipEntry } : {}),
       ...(localPath ? { local_path: localPath } : {}),
       base64: buf.toString('base64'),

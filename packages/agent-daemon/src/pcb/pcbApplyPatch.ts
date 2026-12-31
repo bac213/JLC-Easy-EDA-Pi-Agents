@@ -14,6 +14,7 @@
 import type {
   PcbDesignatorMoveOp,
   PcbPatch,
+  PcbRegionAddOp,
   PcbSilkFillAddOp,
   PcbSilkLayerId,
   PcbSilkObjectAddOp,
@@ -305,6 +306,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
   const createdViaIds: string[] = [];
   const createdPourIds: string[] = [];
   const createdFillIds: string[] = [];
+  const createdRegionIds: string[] = [];
   const createdSilkTextIds: string[] = [];
   const createdSilkPolylineIds: string[] = [];
   const createdSilkFillIds: string[] = [];
@@ -315,6 +317,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
   const deletedSilkPolylineSnapshots: PcbSilkPolylineAddOp[] = [];
   const deletedSilkFillSnapshots: PcbSilkFillAddOp[] = [];
   const deletedSilkObjectSnapshots: PcbSilkObjectAddOp[] = [];
+  const deletedRegionSnapshots: PcbRegionAddOp[] = [];
   const silkWarnings: string[] = [];
   const actualSilkTextBboxesMm: Array<{ id: string; text: string; minX: number; minY: number; maxX: number; maxY: number; expansionMm?: number }> = [];
   const appliedMoveRefs: typeof resolvedMoves = [];
@@ -323,6 +326,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
   let deletedVias = 0;
   let deletedPours = 0;
   let deletedFills = 0;
+  let deletedRegions = 0;
   let deletedSilkTexts = 0;
   let deletedSilkPolylines = 0;
   let deletedSilkFills = 0;
@@ -337,30 +341,8 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       requireState(groupId, '无法开启嘉立创命令组事务');
     }
 
-    // 1. Move / rotate / flip components
-    for (const m of resolvedMoves) {
-      await assertCanvas(eda, target);
-      const modifyPatch: Record<string, unknown> = { x: m.xMil, y: m.yMil };
-      if (m.rotation !== undefined) modifyPatch.rotation = m.rotation;
-      if (m.layer !== undefined) modifyPatch.layer = m.layer;
-      await eda.pcb_PrimitiveComponent.modify(m.id, modifyPatch as never);
-      appliedMoveRefs.push(m);
-
-      const after = await eda.pcb_PrimitiveComponent.get(m.id);
-      requireState(after, `器件写后回读失败：${m.ref}`);
-      requireState(
-        nearMil(after.getState_X(), m.xMil) && nearMil(after.getState_Y(), m.yMil),
-        `器件坐标回读不符：${m.ref}`,
-      );
-      if (m.rotation !== undefined) {
-        requireState(nearAngleDeg(after.getState_Rotation(), m.rotation), `器件角度回读不符：${m.ref}`);
-      }
-      if (m.layer !== undefined) {
-        requireState(after.getState_Layer() === m.layer, `器件层别回读不符：${m.ref}`);
-      }
-    }
-
-    // 2. Delete tracks, vias, pours, fills (rip-up / undo)
+    // 1. Delete tracks, vias, pours, fills, regions BEFORE moving components so EasyEDA Pro
+    //    never rubber-band drags old wires or creates transient shorts during combined rework patches.
     if (delTrackIds.length > 0 && typeof eda.pcb_PrimitiveLine?.delete === 'function') {
       await assertCanvas(eda, target);
       await eda.pcb_PrimitiveLine.delete(delTrackIds as never);
@@ -387,6 +369,64 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
         await assertCanvas(eda, target);
         await fillApi.delete(delFillIds);
         deletedFills = delFillIds.length;
+      }
+    }
+    const delRegionIds = (patch.deleteRegionIds ?? []).filter((s) => typeof s === 'string' && s.trim());
+    if (delRegionIds.length > 0) {
+      const regionApi = eda.pcb_PrimitiveRegion as unknown as {
+        get?: (ids: string | string[]) => Promise<unknown>;
+        delete?: (ids: string | string[]) => Promise<unknown>;
+      };
+      if (typeof regionApi?.delete === 'function') {
+        await assertCanvas(eda, target);
+        if (typeof regionApi.get === 'function') {
+          const got = await regionApi.get(delRegionIds);
+          const list = Array.isArray(got) ? got : got ? [got] : [];
+          for (const item of list) {
+            requireState(!isPrimLocked(item), `禁止删除已锁定禁止/约束区域：${extractPrimitiveId(item) ?? '?'}`);
+            const rec = item as Record<string, (() => unknown) | undefined>;
+            const rawPoly = rec.getState_ComplexPolygon?.() as { getSource?: () => unknown } | undefined;
+            const pts = parsePolygonSourceToPointsMm(rawPoly?.getSource?.());
+            if (pts.length >= 3) {
+              const rawRules = rec.getState_RuleType?.();
+              const rules = Array.isArray(rawRules)
+                ? rawRules.map(Number).filter((n) => [2, 5, 6, 7, 8, 9].includes(n))
+                : [6, 7, 8];
+              deletedRegionSnapshots.push({
+                layer: Number(rec.getState_Layer?.() ?? 12),
+                polygonMm: pts,
+                ruleTypes: rules.length ? rules : [6, 7, 8],
+                regionName: String(rec.getState_RegionName?.() ?? ''),
+                lineWidthMm: Math.max(0.1, toMm(Number(rec.getState_LineWidth?.() ?? 10))),
+              });
+            }
+          }
+        }
+        await regionApi.delete(delRegionIds);
+        deletedRegions = delRegionIds.length;
+      }
+    }
+
+    // 2. Move / rotate / flip components
+    for (const m of resolvedMoves) {
+      await assertCanvas(eda, target);
+      const modifyPatch: Record<string, unknown> = { x: m.xMil, y: m.yMil };
+      if (m.rotation !== undefined) modifyPatch.rotation = m.rotation;
+      if (m.layer !== undefined) modifyPatch.layer = m.layer;
+      await eda.pcb_PrimitiveComponent.modify(m.id, modifyPatch as never);
+      appliedMoveRefs.push(m);
+
+      const after = await eda.pcb_PrimitiveComponent.get(m.id);
+      requireState(after, `器件写后回读失败：${m.ref}`);
+      requireState(
+        nearMil(after.getState_X(), m.xMil) && nearMil(after.getState_Y(), m.yMil),
+        `器件坐标回读不符：${m.ref}`,
+      );
+      if (m.rotation !== undefined) {
+        requireState(nearAngleDeg(after.getState_Rotation(), m.rotation), `器件角度回读不符：${m.ref}`);
+      }
+      if (m.layer !== undefined) {
+        requireState(after.getState_Layer() === m.layer, `器件层别回读不符：${m.ref}`);
       }
     }
 
@@ -502,6 +542,33 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
         const cid = extractPrimitiveId(created);
         requireState(cid, `静态填充创建失败：layer=${f.layer}`);
         createdFillIds.push(cid);
+      }
+    }
+
+    // 6b. Add keepout / prohibit-pour regions (EPCB_PrimitiveRegionRuleType: 6=NO_FILLS, 7=NO_POURS, 8=NO_INNER_ELECTRICAL_LAYERS)
+    if ((patch.addRegions?.length ?? 0) > 0) {
+      await assertCanvas(eda, target);
+      const regionApi = eda.pcb_PrimitiveRegion as unknown as {
+        create?: (...args: unknown[]) => Promise<unknown>;
+      };
+      requireState(typeof regionApi?.create === 'function', '当前 EDA 版本不支持 pcb_PrimitiveRegion.create');
+      for (const r of patch.addRegions!) {
+        const poly = await eda.pcb_MathPolygon.createPolygon(
+          buildPolygonSourceMil(r.polygonMm) as TPCB_PolygonSourceArray,
+        );
+        requireState(poly, `无法构造禁止/约束区域多边形：layer=${r.layer}`);
+        const rules = Array.isArray(r.ruleTypes) && r.ruleTypes.length ? r.ruleTypes : [6, 7, 8];
+        const created = await regionApi.create(
+          r.layer,
+          poly,
+          rules,
+          r.regionName ?? '',
+          toMil(r.lineWidthMm ?? 0.254),
+          Boolean(r.lock),
+        );
+        const cid = extractPrimitiveId(created);
+        requireState(cid, `禁止/约束区域创建失败：layer=${r.layer}`);
+        createdRegionIds.push(cid);
       }
     }
 
@@ -1098,6 +1165,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       previousVias,
       createdPourIds,
       createdFillIds,
+      createdRegionIds,
       createdSilkTextIds,
       createdSilkPolylineIds,
       createdSilkFillIds,
@@ -1106,12 +1174,14 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       deletedVias,
       deletedPours,
       deletedFills,
+      deletedRegions,
       deletedSilkTexts,
       deletedSilkPolylines,
       deletedSilkFills,
       deletedSilkObjects,
       deletedTrackSnapshots,
       deletedViaSnapshots,
+      deletedRegionSnapshots,
       deletedSilkTextSnapshots,
       deletedSilkPolylineSnapshots,
       deletedSilkFillSnapshots,
@@ -1151,6 +1221,8 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
           if (createdPourIds.length && typeof pourApi?.delete === 'function') await pourApi.delete(createdPourIds);
           const fillApi = eda.pcb_PrimitiveFill as unknown as { delete?: (ids: string[]) => Promise<unknown> };
           if (createdFillIds.length && typeof fillApi?.delete === 'function') await fillApi.delete(createdFillIds);
+          const regionApiRb = eda.pcb_PrimitiveRegion as unknown as { delete?: (ids: string[]) => Promise<unknown> };
+          if (createdRegionIds.length && typeof regionApiRb?.delete === 'function') await regionApiRb.delete(createdRegionIds);
           if (createdSilkFillIds.length && typeof fillApi?.delete === 'function') await fillApi.delete(createdSilkFillIds);
           const strApiRb = eda.pcb_PrimitiveString as unknown as { delete?: (ids: string[]) => Promise<unknown> };
           if (createdSilkTextIds.length && typeof strApiRb?.delete === 'function') await strApiRb.delete(createdSilkTextIds);
