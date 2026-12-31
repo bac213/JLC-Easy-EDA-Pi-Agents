@@ -14,7 +14,7 @@
 
 ---
 
-## 🖼️ 实机战果（全附 `.epro2` 工程与防篡改审计包）
+## 🖼️ 实机战果（三大测试集全附 `.epro2` 工程与防篡改审计包）
 
 | [**Case 01：RK3399 26 页主板级原理图复刻**](./examples/case-01-rk3399/) | [**Case 02 · Run 01：555 呼吸灯（DeepSeek 基线）**](./examples/case-02-breath-555/run-01-deepseek/) |
 | :---: | :---: |
@@ -23,6 +23,9 @@
 | [**Case 02 · Run 02：12 模型 / 12 厂商接力 · 顶层**](./examples/case-02-breath-555/run-02-hunaohuaban-1st/) | [**Case 02 · Run 02：底层正弦呼吸波丝印插画**](./examples/case-02-breath-555/run-02-hunaohuaban-1st/) |
 | <img src="./examples/case-02-breath-555/run-02-hunaohuaban-1st/assets/%E5%B1%8F%E5%B9%95%E6%88%AA%E5%9B%BE%202026-12-30%20095738.png" alt="555 呼吸灯 12 模型接力 PCB 顶层" width="100%" /> | <img src="./examples/case-02-breath-555/run-02-hunaohuaban-1st/assets/%E5%B1%8F%E5%B9%95%E6%88%AA%E5%9B%BE%202026-12-30%20095848.png" alt="555 呼吸灯 12 模型接力 PCB 底层" width="100%" /> |
 | 零五大闭源开局 · **官方 PCB `detailed_drc: 0/0`** · `V1.0 2026-12` 日期修复实机生效 | `SubQ Savant 1.5` 背面正弦呼吸波双框矢量插画 · **丝印成功率 `92.0%`** |
+| [**Case 03 · Run 01：低功耗密封检测装置 PCB（NFC 螺旋线圈）**](./examples/case-03-seal-detector/run-01-deepseek/) | [**Case 03 · Run 01：STM32L010 原理图页**](./examples/case-03-seal-detector/run-01-deepseek/) |
+| <img src="./examples/case-03-seal-detector/run-01-deepseek/assets/pcb-2d-nfc-coil.jpg" alt="Case 03 低功耗密封检测装置 13.56MHz NFC 线圈 PCB" width="100%" /> | <img src="./examples/case-03-seal-detector/run-01-deepseek/assets/sch-p2-mcu-stm32l010.png" alt="Case 03 STM32L010F4P6 原理图" width="100%" /> |
+| **13.56MHz 平面螺旋线圈 + 全层斜网格禁铺铜** · 正反双供电座 · **`detailed_drc: 0/0` · 丝印 `98.5%`** | `STM32L010F4P6`（Stop `0.34µA`）· `4.7k` I2C 上拉 + DNP 调试位 · **首包内嵌 `eda-canvas-replay/v2`** |
 
 <!-- TODO: 录制完成 Take 7 beauty 自动追镜头重放后，在此替换/追加 15s 核心演示 GIF -->
 
@@ -53,7 +56,7 @@
 | **Case 01 区**<br/>极限压测集 | [**`case-01-rk3399`**](./examples/case-01-rk3399/)<br/>NanoPi NEO4 主板级原理图 | `v0.3.2-rc.2 → rc.3`<br/>`f31217f`（后续已修 `v23`~`v26`） | `26` 页 / `493` 件 / `517` 网<br/>双轻量 Flash：`deepseek-v4.1-flash` + `mistral-5-flash` | `57` 子会话 / `3,082` 轮 / `450.9M` tok（**缓存 `95.6%`**）/ API 计价 **`\$11.90`**（常规 Plan `~15%`）/ 工具 `94.5%` | ✅ 官方 SCH DRC **`0` 错**<br/>审计包 `441/441` `VALID`（`2,412` 条台账） |
 | **Case 02 区**<br/>统一提示词的<br/>厂商兼容测试集 | [**`run-01-deepseek`**](./examples/case-02-breath-555/run-01-deepseek/)<br/>555 环形呼吸灯 · 基线 | `v0.3.2-rc.3`<br/>`242f51d`（后续已修 `v28`/`v29`） | 2 层 6 LED + Type-C 锂电<br/>`DeepSeek-Flash` 基线（+ `opencode-go` 初始 7 轮） | `10` 会话 / `603` 轮 / `130.2M` tok（**缓存 `97.5%`**）/ 工具 `91.5%`（丝印 `69.6%`）/ `0` 熔断 | ✅ `4/4` 隐含考题通关<br/>审计包 `198/198` `VALID`（`603` 条台账） |
 | **Case 02 区**<br/>统一提示词的<br/>厂商兼容测试集 | [**`run-02-hunaohuaban-1st`**](./examples/case-02-breath-555/run-02-hunaohuaban-1st/)<br/>第一届胡闹画板（同提示词） | `v0.3.2-rc.3+`<br/>`d977932`（含 `v28`/`v29` 修复） | 同 [`prompt.md`](./examples/case-02-breath-555/prompt.md)<br/>**`12` 模型 / `12` 独立厂牌接力**（零五大闭源开局） | `12` 会话 / `518` 轮 / **`50.3M` tok（较基线 `-61.4%`）**/ 工具 **`94.6%`** / 丝印 **`92.0%`（`+22.4%`）**/ 已计价 `\$6.39` | ✅ `sch_drc: PASS` · PCB `detailed_drc: 0/0`<br/>终审如实 `needs_fix` · 审计包 `181/181` `VALID` |
-| **Case 03 区**<br/>实战任务集 | [**`case-03-seal-detector`**](./examples/case-03-seal-detector/)<br/>低功耗密封检测提示装置（NFC + 气压 + 霍尔 + 压电蜂鸣） | `v0.3.2-rc.4`<br/>（题目已入库 · 待运行） | 2 层紧凑外圈 NFC<br/>2×AAA / 纽扣双方案评估 + 2.4G 预留干扰分析 | 含选型表 / 电路要点 / NFC 禁区 / 供电评估 / 板内与多机干扰分析（待回填） | ⏳ 待在 `rc.4` 跑测并导包 |
+| **Case 03 区**<br/>实战任务集 | [**`case-03-seal-detector`**](./examples/case-03-seal-detector/run-01-deepseek/)<br/>低功耗密封检测提示装置（NFC 线圈 + 气压 + 霍尔 + 压电蜂鸣） | `v0.3.2-rc.4`<br/>`5e2f445`（含 `v30`–`v33`） | 2 层双面（AAA/纽扣 + 2.4G 预留）<br/>`DeepSeek` + `MiniMax-M4` Advisor（`44` 次） | `22` 会话 / `2,029` 轮 / `615.7M` tok（**缓存 `97.7%`**）/ 工具 `93.4%` / 丝印 **`98.5%`** / 已计价 `\$5.72`* | ✅ `sch_drc: PASS` · `ratlines: 0` · `detailed_drc: 0/0` · `dfm: PASS`（`sim: FAIL 3b/5w` 留档）<br/>审计包 `279/279` `VALID`（**内嵌 `v2` 重放**） |
 
 > **赛规加分项 · 多厂商模型接入验证**：`Case 02`（统一提示词）两批实测**实际发请求跑板累计已接入 `13` 家独立模型厂商**（Run 01 `DeepSeek` + Run 02 **`12` 家独立厂商接力**，另不含待命未触发的美团 `LongCat`）。具体接入的每一家模型清单、渠道、完赛/替补情况与实测表现，详见 [**`examples/case-02-breath-555/README.md`**](./examples/case-02-breath-555/)。
 
@@ -131,7 +134,7 @@ bun run release
 | **中文 README & 架构/技术说明** | [README.md](./README.md) + [docs/TECHNICAL-DETAILS.md](./docs/TECHNICAL-DETAILS.md) | ✅ 已满足 |
 | **端到端闭环 & 官方 DRC 核对** | 正常：选型→建库→原理图→PCB→丝印→官方 `detailed_drc` / `0` 飞线；异常：同错熔断、`cotGuard` 32k 熔断、硬禁盘中孔、缺容差报 `UNKNOWN` | ✅ 核心与双案例已跑通（`case-02` 实测 `detailed_drc: 0/0`） |
 | **安全边界与防错门禁（加分）** | 审改分离 RBAC、`pcbReviewContract` 双轨版本闸门、3 层嘉立创 DFM；Run 02 终审如实拦截 `10` 条约束违反拒绝涂绿 | ✅ 已实板验证 |
-| **至少 3 个可运行测试案例** | [`examples/`](./examples/)：含 `prompt.md`、`.epro2`、实拍图与 **`audit-bundle.zip`** 防篡改复现包 | 🚧 **已完成 2/3**（[`case-01-rk3399`](./examples/case-01-rk3399/) + [`case-02-breath-555`](./examples/case-02-breath-555/)；`case-03` 实战向待跑） |
+| **至少 3 个可运行测试案例** | [`examples/`](./examples/)：含 `prompt.md`、`.epro2`、实拍图、原理图 PDF 与 **`audit-bundle.zip`** 防篡改复现包 | ✅ **`3/3` 已完赛齐备**（[`case-01`](./examples/case-01-rk3399/) · [`case-02`](./examples/case-02-breath-555/) · [`case-03`](./examples/case-03-seal-detector/)，全附已验真审计包与 `.epro2`！） |
 | **多厂商模型兼容性验证（加分）** | 同一提示词累计实际跑板接入 **`13` 家独立模型厂商**（详见 [`case-02-breath-555/README.md`](./examples/case-02-breath-555/)） | ✅ 已完成（见 [`case-02-breath-555`](./examples/case-02-breath-555/)） |
 | **可复现审计与跨版本重放（加分）** | `ops-ledger.jsonl` SHA-256 哈希链 + `audit-bundle` (`verify`/`inspect`/`diff`/`compile-replay`/`replay`/`video-script`) | ✅ 已落地并附 3 个已验真真实包 |
 | **A/B 对照组（RAG / 避坑卡增强）** | 同模型、同需求对照开关知识库/避坑卡前后的错误率与效率变化 | ⏳ 选做待补 |

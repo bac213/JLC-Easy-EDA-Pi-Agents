@@ -9,12 +9,19 @@
   3. **射频 / 电磁 / 多机共存约束**：外圈 NFC 天线铺铜禁区、与 2.4G 射频（预留）/ 霍尔 / 蜂鸣器间距、多台靠近摆放时的 NFC 耦合与霍尔互扰评估；
   4. **完整工程交付**：① 选型表 → ② 关键电路要点（I2C 上拉 / 蜂鸣驱动 / 防反接）→ ③ PCB 布局风险评估 → ④ 供电评估 → ⑤ 板内与多机干扰分析 + 嘉立创原理图/PCB/官方 DRC 与 `audit-bundle.zip`。
 
-## 实测结果（待 `v0.3.2-rc.4` 跑完后回填）
+## 实验批次总表
 
-| 指标 | 实测值 |
-|---|---|
-| 测试版本 | `v0.3.2-rc.4`（待运行） |
-| 使用模型 | 待定 |
-| 会话 / 轮次 / Token / 耗时 | 待回填 |
-| 官方 DRC / DFM 结论 | 待回填 |
-| 审计包 (`audit-bundle.zip`) | 待导出 |
+| 子目录 | 实验名称 | 测试版本（快照） | 模型阵容 | 会话 | PCB 闸门摘要 | 状态 |
+|---|---|---|---|---:|---|---|
+| [`run-01-deepseek/`](./run-01-deepseek/) | **Run 01：DeepSeek**（低功耗密封检测提示装置） | `v0.3.2-rc.4`（`5e2f445`，含 `v30`–`v33`） | `DeepSeek-Flash` + `deepseek-v4.1-flash` + `MiniMax-M4`（Advisor `44` 次） | `22`（`2,029` 轮 / `615.7M` / `97.7%` 缓存 / `\$5.72`*） | `sch_drc: PASS` · `ratlines: 0` · `detailed_drc: 0/0` · `dfm: PASS` · `sim: FAIL (3b/5w)` | ✅ 全齐（审计包 `VALID` `279/279` + 内嵌 `v2` 重放 + 3 张实拍 + `.epro2`） |
+
+## 目录结构
+```text
+case-03-seal-detector/
+├── README.md                  # 本总览与批次汇总表
+├── prompt.md                  # 共用原始需求
+└── run-01-deepseek/           # Run 01：DeepSeek 实板全流程
+    ├── assets/                # 原理图 PDF 与实拍截图（已迁入 SCH_Schematic1_2026-12-31.pdf）
+    ├── audit/                 # 待导出 audit-bundle.zip
+    └── project/               # 待放入 .epro2 工程备份
+```
