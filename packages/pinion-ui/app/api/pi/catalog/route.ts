@@ -4,6 +4,7 @@ import pkg from "../../../../package.json";
 import { NextResponse } from "next/server";
 import {
   buildPiModelEntryFromCatalog,
+  isCatalogChatModel,
   isMultiProtocolBuiltinProvider,
   isPiBuiltinProvider,
   type ModelsDevModelLike,
@@ -110,7 +111,9 @@ export async function GET(req: Request) {
       .filter((p) => p && typeof p.id === "string" && p.api)
       .map((p) => {
         const piApi = mapPiApiProtocol(p.npm);
-        const modelsList = Object.values(p.models ?? {});
+        const allModels = Object.values(p.models ?? {});
+        const chatModels = allModels.filter((m) => m.status !== "deprecated" && isCatalogChatModel(m));
+        const modelsList = chatModels.length > 0 ? chatModels : allModels;
         return {
           id: p.id,
           name: p.name || p.id,
@@ -189,8 +192,16 @@ export async function POST(req: Request) {
     if (!modelsDoc.providers) modelsDoc.providers = {};
 
     const rawModels = Object.values(entry.models ?? {});
+    const activeChatModels = rawModels.filter(
+      (m) => m.status !== "deprecated" && isCatalogChatModel(m),
+    );
     const activeModels = rawModels.filter((m) => m.status !== "deprecated");
-    const chosenModels = activeModels.length > 0 ? activeModels : rawModels;
+    const chosenModels =
+      activeChatModels.length > 0
+        ? activeChatModels
+        : activeModels.length > 0
+          ? activeModels
+          : rawModels;
     const apiKey = body.apiKey?.trim() || "";
     const envVar = Array.isArray(entry.env) && entry.env[0] ? entry.env[0] : undefined;
 

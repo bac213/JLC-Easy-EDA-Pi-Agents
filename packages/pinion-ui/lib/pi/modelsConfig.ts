@@ -162,6 +162,41 @@ function stripVendorPrefix(id: string): string {
   return idx >= 0 ? id.slice(idx + 1) : id;
 }
 
+const DEFAULT_CONTEXT_WINDOW = 128000;
+const DEFAULT_MAX_TOKENS = 16384;
+
+function positiveNumberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function nonNegativeNumberOr(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/**
+ * Returns true if a `models.dev` entry is a text-output chat model usable by Pi
+ * (excludes pure image-gen, video-gen, audio-only, embedding, and reranker models
+ * that often carry `limit.context = 0` or `limit.output = 0`).
+ */
+export function isCatalogChatModel(m: ModelsDevModelLike | null | undefined): boolean {
+  if (!m || typeof m.id !== "string" || !m.id.trim()) return false;
+  const outModalities = m.modalities?.output;
+  if (Array.isArray(outModalities) && outModalities.length > 0) {
+    if (!outModalities.includes("text")) return false;
+  }
+  const hasPositiveOutput =
+    typeof m.limit?.output === "number" && Number.isFinite(m.limit.output) && m.limit.output > 0;
+  if (
+    !hasPositiveOutput &&
+    /(?:^|[-/_])(?:embed(?:ding)?|rerank(?:er)?|tts|asr|whisper|t2v|i2v|r2v|t2i|i2i)(?:$|[-/_])/i.test(
+      m.id,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function isMinimaxAnthropicTarget(providerId: string, baseUrl: string, modelId: string): boolean {
   const p = providerId.toLowerCase();
   const u = baseUrl.toLowerCase();
@@ -361,19 +396,20 @@ export function buildPiModelEntryFromCatalog(params: {
       ) as PiThinkingLevelMap)
     : undefined;
 
+  const cleanName = typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id;
   return {
     id: m.id,
-    name: m.name || m.id,
+    name: cleanName,
     reasoning,
     ...(cleanMap && Object.keys(cleanMap).length > 0 ? { thinkingLevelMap: cleanMap } : {}),
     input: inputs,
-    contextWindow: m.limit?.context ?? 128000,
-    maxTokens: m.limit?.output ?? 16384,
+    contextWindow: positiveNumberOr(m.limit?.context, DEFAULT_CONTEXT_WINDOW),
+    maxTokens: positiveNumberOr(m.limit?.output, DEFAULT_MAX_TOKENS),
     cost: {
-      input: m.cost?.input ?? 0,
-      output: m.cost?.output ?? 0,
-      cacheRead: m.cost?.cache_read ?? 0,
-      cacheWrite: m.cost?.cache_write ?? 0,
+      input: nonNegativeNumberOr(m.cost?.input),
+      output: nonNegativeNumberOr(m.cost?.output),
+      cacheRead: nonNegativeNumberOr(m.cost?.cache_read),
+      cacheWrite: nonNegativeNumberOr(m.cost?.cache_write),
     },
     ...(compat ? { compat } : {}),
   };
@@ -533,59 +569,143 @@ export function repairModelsJsonDoc(
       }
     }
 
-    // 2. Backfill missing compat / thinkingLevelMap on custom & coding-plan providers
+    // 2. Validate schema bounds (contextWindow > 0, maxTokens > 0, prune broken non-chat
+    //    image/video entries) and backfill missing compat / thinkingLevelMap on custom providers.
     if (Array.isArray(cfg.models) && cfg.models.length > 0) {
       const providerApi = typeof cfg.api === "string" && cfg.api.trim() ? cfg.api.trim() : "openai-completions";
       const providerBaseUrl = typeof cfg.baseUrl === "string" ? cfg.baseUrl : "";
       let provChanged = false;
-      const nextModels = cfg.models.map((m) => {
-        if (!m || typeof m !== "object" || typeof m.id !== "string" || !m.id.trim()) return m;
-        const modelApi = typeof m.api === "string" && m.api.trim() ? m.api.trim() : providerApi;
-        const modelBaseUrl = typeof m.baseUrl === "string" && m.baseUrl.trim() ? m.baseUrl.trim() : providerBaseUrl;
+
+      // Count how many models are valid chat models so we never prune a provider down to 0 entries
+      const chatCandidateCount = cfg.models.reduce((acc, m) => {
+        if (!m || typeof m !== "object" || typeof m.id !== "string" || !m.id.trim()) return acc;
+        if (m.type !== undefined && m.type !== "chat") return acc + 1;
         const catModel = findCatalogModel(catalog, providerId, m.id);
-        const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : Boolean(catModel?.reasoning);
-        if (!reasoning) return m;
+        return !catModel || isCatalogChatModel(catModel) ? acc + 1 : acc;
+      }, 0);
 
-        const nextMap =
-          m.thinkingLevelMap ??
-          buildPiThinkingLevelMap({
-            api: modelApi,
-            providerId,
-            baseUrl: modelBaseUrl,
-            modelId: m.id,
-            reasoning,
-            reasoningOptions: catModel?.reasoning_options,
-          });
-        const cleanMap = nextMap
-          ? (Object.fromEntries(
-              Object.entries(nextMap).filter(([, v]) => v !== undefined),
-            ) as PiThinkingLevelMap)
-          : undefined;
-        const nextCompat = buildPiModelCompat({
-          api: modelApi,
-          providerId,
-          baseUrl: modelBaseUrl,
-          modelId: m.id,
-          reasoning,
-          reasoningOptions: catModel?.reasoning_options,
-          existingCompat: m.compat,
-        });
+      const nextModels: PiModelJsonEntry[] = [];
+      for (const m of cfg.models) {
+        if (!m || typeof m !== "object" || typeof m.id !== "string" || !m.id.trim()) {
+          provChanged = true;
+          continue;
+        }
+        const isChatEntry = m.type === undefined || m.type === "chat";
+        const catModel = findCatalogModel(catalog, providerId, m.id);
+        const badContextWindow =
+          isChatEntry &&
+          m.contextWindow !== undefined &&
+          !(typeof m.contextWindow === "number" && Number.isFinite(m.contextWindow) && m.contextWindow > 0);
+        const badMaxTokens =
+          isChatEntry &&
+          m.maxTokens !== undefined &&
+          !(typeof m.maxTokens === "number" && Number.isFinite(m.maxTokens) && m.maxTokens > 0);
 
-        const mapAdded = !m.thinkingLevelMap && cleanMap && Object.keys(cleanMap).length > 0;
-        const compatChanged =
-          nextCompat !== undefined &&
-          JSON.stringify(nextCompat) !== JSON.stringify(m.compat ?? undefined);
-        const reasoningAdded = m.reasoning === undefined && reasoning;
+        // Drop non-chat (image/video/audio-only) catalog models that were written as broken chat entries
+        if (
+          isChatEntry &&
+          (badContextWindow || badMaxTokens) &&
+          catModel &&
+          !isCatalogChatModel(catModel) &&
+          chatCandidateCount > 0
+        ) {
+          provChanged = true;
+          continue;
+        }
 
-        if (!mapAdded && !compatChanged && !reasoningAdded) return m;
-        provChanged = true;
-        return {
-          ...m,
-          reasoning,
-          ...(cleanMap && Object.keys(cleanMap).length > 0 ? { thinkingLevelMap: cleanMap } : {}),
-          ...(nextCompat ? { compat: nextCompat } : {}),
-        };
-      });
+        let updated: PiModelJsonEntry = m;
+        let entryChanged = false;
+
+        if (badContextWindow) {
+          updated = {
+            ...updated,
+            contextWindow: positiveNumberOr(catModel?.limit?.context, DEFAULT_CONTEXT_WINDOW),
+          };
+          entryChanged = true;
+        }
+        if (badMaxTokens) {
+          updated = {
+            ...updated,
+            maxTokens: positiveNumberOr(catModel?.limit?.output, DEFAULT_MAX_TOKENS),
+          };
+          entryChanged = true;
+        }
+        if (typeof updated.name === "string" && !updated.name.trim()) {
+          updated = { ...updated, name: updated.id };
+          entryChanged = true;
+        }
+        if (updated.cost && typeof updated.cost === "object") {
+          const c = updated.cost;
+          const fixedCost = {
+            input: nonNegativeNumberOr(c.input),
+            output: nonNegativeNumberOr(c.output),
+            cacheRead: nonNegativeNumberOr(c.cacheRead),
+            cacheWrite: nonNegativeNumberOr(c.cacheWrite),
+          };
+          if (
+            fixedCost.input !== c.input ||
+            fixedCost.output !== c.output ||
+            fixedCost.cacheRead !== c.cacheRead ||
+            fixedCost.cacheWrite !== c.cacheWrite
+          ) {
+            updated = { ...updated, cost: fixedCost };
+            entryChanged = true;
+          }
+        }
+
+        if (isChatEntry) {
+          const modelApi = typeof updated.api === "string" && updated.api.trim() ? updated.api.trim() : providerApi;
+          const modelBaseUrl =
+            typeof updated.baseUrl === "string" && updated.baseUrl.trim() ? updated.baseUrl.trim() : providerBaseUrl;
+          const reasoning =
+            typeof updated.reasoning === "boolean" ? updated.reasoning : Boolean(catModel?.reasoning);
+          if (reasoning) {
+            const nextMap =
+              updated.thinkingLevelMap ??
+              buildPiThinkingLevelMap({
+                api: modelApi,
+                providerId,
+                baseUrl: modelBaseUrl,
+                modelId: updated.id,
+                reasoning,
+                reasoningOptions: catModel?.reasoning_options,
+              });
+            const cleanMap = nextMap
+              ? (Object.fromEntries(
+                  Object.entries(nextMap).filter(([, v]) => v !== undefined),
+                ) as PiThinkingLevelMap)
+              : undefined;
+            const nextCompat = buildPiModelCompat({
+              api: modelApi,
+              providerId,
+              baseUrl: modelBaseUrl,
+              modelId: updated.id,
+              reasoning,
+              reasoningOptions: catModel?.reasoning_options,
+              existingCompat: updated.compat,
+            });
+
+            const mapAdded = !updated.thinkingLevelMap && cleanMap && Object.keys(cleanMap).length > 0;
+            const compatChanged =
+              nextCompat !== undefined &&
+              JSON.stringify(nextCompat) !== JSON.stringify(updated.compat ?? undefined);
+            const reasoningAdded = updated.reasoning === undefined && reasoning;
+
+            if (mapAdded || compatChanged || reasoningAdded) {
+              updated = {
+                ...updated,
+                reasoning,
+                ...(cleanMap && Object.keys(cleanMap).length > 0 ? { thinkingLevelMap: cleanMap } : {}),
+                ...(nextCompat ? { compat: nextCompat } : {}),
+              };
+              entryChanged = true;
+            }
+          }
+        }
+
+        if (entryChanged) provChanged = true;
+        nextModels.push(updated);
+      }
 
       if (provChanged) {
         changed = true;

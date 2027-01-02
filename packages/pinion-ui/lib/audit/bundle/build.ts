@@ -109,7 +109,14 @@ export function buildProjectAuditBundle(opts: {
     } catch {
       continue;
     }
-    if (rec.assistantTurns === 0 && Object.keys(rec.tools).length === 0) continue;
+    if (
+      rec.assistantTurns === 0 &&
+      Object.keys(rec.tools).length === 0 &&
+      rec.totalTokens === 0 &&
+      (rec.advisorReviews ?? 0) === 0
+    ) {
+      continue;
+    }
 
     const dbMeta = dbByFile.get(fKey) ?? (rec.piSessionId ? dbByPiId.get(rec.piSessionId) : undefined);
     const cwd = (dbMeta?.cwd || rec.cwdFromLog || "").trim() || "(unknown)";

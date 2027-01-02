@@ -607,4 +607,26 @@ describe("subsession delivery -> parent orchestrator wakeup hook", () => {
     expect(woke.length).toBe(1);
     expect(woke[0]).toContain("真正收口完成");
   });
+
+  test("formats script blocked escalation callback directing Orchestrator to fix blueprint and resync script via status", () => {
+    const blockedPrompt = buildParentWakeupPrompt({
+      childSessionId: "child-script-t1",
+      childSessionName: "[脚本] T1-power: USB-C 5V 供电",
+      parentSessionId: "parent-orch-1",
+      taskId: "T1-power",
+      role: "script",
+      gateAction: "script_blocked",
+      newStatus: "blocked",
+      verdict: "blueprint_net_conflict",
+      summary: "D3(SMF5.0A) 实测 1=C、2=A，但 circuit.yaml nets 表把 D3.2 挂 VBUS_5V ｜ 建议修法：改为 D3.1->VBUS_5V、D3.2->GND",
+    });
+
+    expect(blockedPrompt).toContain("施工阻塞上报");
+    expect(blockedPrompt).toContain("blueprint_net_conflict");
+    expect(blockedPrompt).toContain("未标记 completed");
+    expect(blockedPrompt).toContain('eda_sync_module_blueprint(task_id="T1-power"');
+    expect(blockedPrompt).toContain('session_id="child-script-t1"');
+    expect(blockedPrompt).toContain("block_action='status'");
+    expect(blockedPrompt).not.toContain("确认无遗留阻塞后向用户汇报验收结果");
+  });
 });

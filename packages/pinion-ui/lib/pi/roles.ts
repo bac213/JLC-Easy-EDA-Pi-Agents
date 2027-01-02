@@ -303,6 +303,7 @@ export function buildRoleSpawnConfig(
         "update_plan",
         "subsession",
         "eda_sync_module_blueprint",
+        "eda_eco_pin_swap",
         "submit_artifact",
         "eda_advisor",
         "ask_user",
@@ -365,7 +366,7 @@ export function buildRoleSpawnConfig(
     args.push("--no-mcp");
     args.push(
       "--tools",
-      `read,ls,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_mutate,submit_artifact,eda_advisor,ask_user`,
+      `read,ls,eda_agent_whoami,${EDA_READ_TOOLS},${KNOWLEDGE_LESSON_READ_TOOL},eda_sch_audit,eda_sch_tidy,eda_sch_place,eda_sch_connect,eda_sch_edit,eda_eco_pin_swap,eda_mutate,submit_artifact,eda_advisor,ask_user`,
     );
   } else if (role === "audit") {
     // S4 unified SCH final audit + PCB handoff officer (no eda_sch_place / no eda_mutate)
@@ -394,6 +395,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_save_brief",
         "eda_pcb_constraints",
         "eda_sync_module_blueprint",
+        "eda_eco_pin_swap",
         "submit_artifact",
         "eda_advisor",
         "ask_user",
@@ -446,6 +448,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_tool_spec",
         "eda_pcb_tool_run",
         "eda_pcb_tool_save",
+        "eda_eco_pin_swap",
         "subsession",
         KNOWLEDGE_LESSON_READ_TOOL,
         "eda_advisor",
@@ -470,6 +473,7 @@ export function buildRoleSpawnConfig(
         "eda_pcb_tool_spec",
         "eda_pcb_tool_run",
         "eda_pcb_tool_save",
+        "eda_eco_pin_swap",
         KNOWLEDGE_LESSON_READ_TOOL,
         "eda_advisor",
         "ask_user",

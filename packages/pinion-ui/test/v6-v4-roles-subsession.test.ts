@@ -1684,4 +1684,169 @@ describe("SCH orchestrator Plan A single-script gate & compact status payload", 
       server.stop(true);
     }
   }, 20_000);
+
+  test("request_sch_eco routes PCB ECO to SCH orchestrator with original script session lookup and completes via complete_sch_eco callback", async () => {
+    await freshDb();
+    restoreFakePi = installFakePi();
+    const cwd = await makeTempDir();
+    tempDirs.push(cwd);
+
+    // Seed verified ECO proposal on disk
+    const ecoId = "eco_test_rn678";
+    const ecoDir = path.join(cwd, ".eda-agent", "eco", "pin-swap");
+    fs.mkdirSync(ecoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ecoDir, `${ecoId}.json`),
+      JSON.stringify(
+        {
+          ecoId,
+          status: "proposed",
+          equivalenceProof: { verified: true, classesChecked: 1, edgeCountPreserved: 12 },
+          totals: {
+            eligibleGroups: 1,
+            changedChannels: 8,
+            changedPins: 16,
+            crossingsBefore: 36,
+            crossingsAfter: 0,
+            crossingsEliminated: 36,
+            hpwlSavedMm: 64.2,
+          },
+          groups: [{ refs: ["RN6", "RN7", "RN8"], channelCount: 12, changedChannels: 8 }],
+          pinRemaps: [
+            { ref: "RN7", pin: "1", oldNet: "DS1_E", newNet: "DS2_B", taskId: "T4-time-display" },
+            { ref: "RN8", pin: "1", oldNet: "DS2_B", newNet: "DS1_E", taskId: "T4-time-display" },
+          ],
+          blueprintPatches: [
+            {
+              taskId: "T4-time-display",
+              netsUpsert: { DS1_E: ["U55.9", "RN8.1"], DS2_B: ["U56.12", "RN7.1"] },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const schRoot = await control.sessions.create({
+      name: "[SCH编排] radio-clock",
+      cwd,
+      parentSessionId: null,
+      designDomain: "sch",
+      agentRole: "orchestrator",
+    });
+    liveSessionIds.push(schRoot.session.id);
+
+    const origScript = await control.sessions.create({
+      name: "[脚本] T4-time-display: 显示模块",
+      cwd,
+      parentSessionId: schRoot.session.id,
+      designDomain: "sch",
+      agentRole: "script",
+      targetPage: "P5_Time_Display",
+    });
+    liveSessionIds.push(origScript.session.id);
+
+    const pcbRoot = await control.sessions.create({
+      name: "[PCB编排] radio-clock",
+      cwd,
+      parentSessionId: null,
+      designDomain: "pcb",
+      agentRole: "pcb_floorplan",
+    });
+    liveSessionIds.push(pcbRoot.session.id);
+
+    // 1. RBAC: pcb_floorplan cannot call complete_sch_eco; orchestrator cannot call request_sch_eco
+    const badComplete = await postSubsession(
+      new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "complete_sch_eco",
+          eco_id: ecoId,
+          parent_session_id: pcbRoot.session.id,
+          cwd,
+        }),
+      }),
+    );
+    expect(badComplete.status).toBe(403);
+
+    const badReq = await postSubsession(
+      new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "request_sch_eco",
+          eco_id: ecoId,
+          parent_session_id: schRoot.session.id,
+          cwd,
+        }),
+      }),
+    );
+    expect(badReq.status).toBe(403);
+
+    // 2. PCB orchestrator submits request_sch_eco -> wakes SCH orchestrator with original script session ID!
+    const reqRes = await postSubsession(
+      new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "request_sch_eco",
+          eco_id: ecoId,
+          parent_session_id: pcbRoot.session.id,
+          brief: "RN6..RN8 排阻换脚可消除 36 处交叉",
+          cwd,
+        }),
+      }),
+    );
+    expect(reqRes.status).toBe(200);
+    const reqJson = (await reqRes.json()) as { data: Record<string, unknown> };
+    expect(reqJson.data.ok).toBe(true);
+    expect(reqJson.data.sch_orchestrator_session_id).toBe(schRoot.session.id);
+    expect(reqJson.data.reused_existing).toBe(true);
+    const targets = reqJson.data.target_script_sessions as Array<Record<string, unknown>>;
+    expect(targets.length).toBe(1);
+    expect(targets[0].taskId).toBe("T4-time-display");
+    expect(targets[0].sessionId).toBe(origScript.session.id);
+    expect(targets[0].targetPage).toBe("P5_Time_Display");
+    expect(targets[0].recommendedAction).toBe("message");
+
+    // Verify durable ECO dispatch provenance persisted on disk
+    const storedAfterReq = JSON.parse(
+      fs.readFileSync(path.join(ecoDir, `${ecoId}.json`), "utf8"),
+    ) as { status: string; ecoDispatch?: { originPcbSessionId?: string; schOrchestratorSessionId?: string } };
+    expect(storedAfterReq.status).toBe("requested_sch_eco");
+    expect(storedAfterReq.ecoDispatch?.originPcbSessionId).toBe(pcbRoot.session.id);
+    expect(storedAfterReq.ecoDispatch?.schOrchestratorSessionId).toBe(schRoot.session.id);
+
+    // 3. SCH orchestrator finishes blueprint + original script rework -> calls complete_sch_eco -> wakes PCB orchestrator!
+    const doneRes = await postSubsession(
+      new Request("http://127.0.0.1:49630/api/eda/subsession", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "complete_sch_eco",
+          eco_id: ecoId,
+          parent_session_id: schRoot.session.id,
+          summary: "T4-time-display 蓝图已同步，原脚本会话已完成原理图改线并通过页级 DRC 验收。",
+          cwd,
+        }),
+      }),
+    );
+    expect(doneRes.status).toBe(200);
+    const doneJson = (await doneRes.json()) as { data: Record<string, unknown> };
+    expect(doneJson.data.ok).toBe(true);
+    expect(doneJson.data.pcb_orchestrator_session_id).toBe(pcbRoot.session.id);
+    expect(doneJson.data.notified).toBe(true);
+
+    const storedAfterDone = JSON.parse(
+      fs.readFileSync(path.join(ecoDir, `${ecoId}.json`), "utf8"),
+    ) as { status: string; ecoDispatch?: { completedAt?: string; schSummary?: string } };
+    expect(storedAfterDone.status).toBe("sch_rework_done");
+    expect(Boolean(storedAfterDone.ecoDispatch?.completedAt)).toBe(true);
+    expect(storedAfterDone.ecoDispatch?.schSummary).toContain("原脚本会话已完成");
+
+    await Bun.sleep(150);
+  }, 20_000);
 });

@@ -1,7 +1,20 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Bot, Brain, Check, ChevronDown, ChevronRight, RotateCcw, Sparkles, Zap } from "lucide-react";
+import {
+  Bot,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Layers,
+  RotateCcw,
+  Sparkles,
+  X,
+  Zap,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { mergeThinkingLevels, orderThinkingLevels, thinkingLabel } from "@/lib/thinking";
 import { useI18n } from "./I18nProvider";
@@ -17,6 +30,8 @@ const PANEL_H = 160;
 const HOVER_GRACE_MS = 220;
 const AIM_GRACE_MS = 220;
 const TRAIL_MAX_AGE_MS = 180;
+const ALL_PROVIDERS = "__all__";
+const AUTO_COLLAPSE_MODEL_THRESHOLD = 8;
 
 type PanelSide = "right" | "left" | "inside";
 type EffortTier = "off" | "cool" | "accent" | "peak" | "max";
@@ -625,6 +640,9 @@ export function ModelPicker({
 }) {
   const [open, setOpen] = useState(false);
   const [dir, setDir] = useState<"up" | "down">(placement === "up" ? "up" : "down");
+  const [selectedProvider, setSelectedProvider] = useState<string>(ALL_PROVIDERS);
+  const [providerMenuOpen, setProviderMenuOpen] = useState(false);
+  const [expandedProviders, setExpandedProviders] = useState<Set<string> | null>(null);
   const { t, locale } = useI18n();
   const isZh = locale === "zh-CN";
   const [effort, setEffort] = useState<{
@@ -672,6 +690,9 @@ export function ModelPicker({
         effortRowRef.current = null;
         pointerTrailRef.current = [];
         setOpen(false);
+        setProviderMenuOpen(false);
+        setSelectedProvider(ALL_PROVIDERS);
+        setExpandedProviders(null);
         setEffort(null);
         pickedFor.current = null;
       }
@@ -689,7 +710,7 @@ export function ModelPicker({
   );
 
   const byProvider = new Map<string, PiModel[]>();
-  for (const m of models.slice(0, 300)) {
+  for (const m of models) {
     const p = String(m.provider ?? "other");
     if (!byProvider.has(p)) byProvider.set(p, []);
     byProvider.get(p)!.push(m);
@@ -703,6 +724,27 @@ export function ModelPicker({
       });
     }
   }
+
+  const providerEntries = Array.from(byProvider.entries());
+  const hasMultipleProviders = providerEntries.length > 1;
+  const activeProviderFilter =
+    selectedProvider !== ALL_PROVIDERS && byProvider.has(selectedProvider)
+      ? selectedProvider
+      : ALL_PROVIDERS;
+  const visibleProviders =
+    activeProviderFilter === ALL_PROVIDERS
+      ? providerEntries
+      : providerEntries.filter(([p]) => p === activeProviderFilter);
+
+  const defaultExpanded = new Set<string>();
+  if (!hasMultipleProviders || models.length <= AUTO_COLLAPSE_MODEL_THRESHOLD) {
+    for (const [p] of providerEntries) defaultExpanded.add(p);
+  } else if (current?.provider && byProvider.has(current.provider)) {
+    defaultExpanded.add(current.provider);
+  }
+  const effectiveExpanded = expandedProviders ?? defaultExpanded;
+  const allVisibleExpanded =
+    visibleProviders.length > 0 && visibleProviders.every(([p]) => effectiveExpanded.has(p));
 
   const label = current ? (current.name ?? current.id) : (emptyLabel ?? t("chat.selectModel"));
 
@@ -752,8 +794,53 @@ export function ModelPicker({
     effortRowRef.current = null;
     pointerTrailRef.current = [];
     setOpen(false);
+    setProviderMenuOpen(false);
+    setSelectedProvider(ALL_PROVIDERS);
+    setExpandedProviders(null);
     setEffort(null);
     pickedFor.current = null;
+  };
+
+  const toggleProviderSection = (provider: string) => {
+    setProviderMenuOpen(false);
+    const next = new Set(effectiveExpanded);
+    if (next.has(provider)) {
+      next.delete(provider);
+      if (effort?.model.provider === provider) {
+        cancelAllTimers();
+        effortRowRef.current = null;
+        setEffort(null);
+      }
+    } else {
+      next.add(provider);
+    }
+    setExpandedProviders(next);
+  };
+
+  const selectProviderFilter = (provider: string) => {
+    cancelAllTimers();
+    effortRowRef.current = null;
+    setEffort(null);
+    setSelectedProvider(provider);
+    setProviderMenuOpen(false);
+    if (provider !== ALL_PROVIDERS) {
+      const next = new Set(effectiveExpanded);
+      next.add(provider);
+      setExpandedProviders(next);
+    }
+    if (listRef.current) listRef.current.scrollTop = 0;
+  };
+
+  const toggleExpandAllProviders = () => {
+    cancelAllTimers();
+    effortRowRef.current = null;
+    setEffort(null);
+    setProviderMenuOpen(false);
+    if (allVisibleExpanded) {
+      setExpandedProviders(new Set());
+    } else {
+      setExpandedProviders(new Set(providerEntries.map(([p]) => p)));
+    }
   };
 
   const recordPointer = (x: number, y: number) => {
@@ -924,7 +1011,9 @@ export function ModelPicker({
       className={cn("relative", className)}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;
-        if (effort) {
+        if (providerMenuOpen) {
+          setProviderMenuOpen(false);
+        } else if (effort) {
           cancelAllTimers();
           effortRowRef.current = null;
           setEffort(null);
@@ -948,6 +1037,9 @@ export function ModelPicker({
           effortRowRef.current = null;
           pointerTrailRef.current = [];
           setEffort(null);
+          setProviderMenuOpen(false);
+          setSelectedProvider(ALL_PROVIDERS);
+          setExpandedProviders(null);
           setOpen((o) => !o);
         }}
         className={cn(
@@ -1002,6 +1094,164 @@ export function ModelPicker({
               : "top-full left-0 mt-2",
           )}
         >
+          {hasMultipleProviders && (
+            <div
+              data-provider-toolbar=""
+              onMouseEnter={(e) => handleRowHover(null, null, false, e)}
+              className="relative flex items-center gap-1.5 border-b border-line/80 px-2 py-1.5"
+            >
+              <button
+                type="button"
+                data-provider-filter-trigger=""
+                aria-haspopup="menu"
+                aria-expanded={providerMenuOpen}
+                onClick={() => {
+                  cancelAllTimers();
+                  effortRowRef.current = null;
+                  setEffort(null);
+                  setProviderMenuOpen((v) => !v);
+                }}
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[11px] transition",
+                  activeProviderFilter !== ALL_PROVIDERS
+                    ? "border-accent/40 bg-accent/12 text-fg"
+                    : "border-line/80 bg-raised/50 text-fg-secondary hover:border-line-strong hover:bg-raised hover:text-fg",
+                )}
+              >
+                <Layers size={11.5} className="shrink-0 text-fg-subtle" />
+                <span className="min-w-0 flex-1 truncate font-medium">
+                  {activeProviderFilter === ALL_PROVIDERS
+                    ? isZh
+                      ? `全部渠道 (${providerEntries.length} · ${models.length})`
+                      : `All Providers (${providerEntries.length} · ${models.length})`
+                    : activeProviderFilter.toUpperCase()}
+                </span>
+                {activeProviderFilter !== ALL_PROVIDERS && (
+                  <span className="shrink-0 rounded bg-panel/80 px-1 py-px font-mono text-[10px] text-fg-subtle">
+                    {byProvider.get(activeProviderFilter)?.length ?? 0}
+                  </span>
+                )}
+                <ChevronDown
+                  size={12}
+                  className={cn(
+                    "shrink-0 text-fg-subtle transition-transform",
+                    providerMenuOpen && "rotate-180",
+                  )}
+                />
+              </button>
+
+              {activeProviderFilter !== ALL_PROVIDERS ? (
+                <button
+                  type="button"
+                  data-provider-filter-clear=""
+                  title={isZh ? "显示全部渠道" : "Show all providers"}
+                  onClick={() => selectProviderFilter(ALL_PROVIDERS)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line/80 bg-raised/50 px-2 py-1 text-[11px] text-fg-subtle transition hover:border-line-strong hover:bg-raised hover:text-fg"
+                >
+                  <X size={11} />
+                  {isZh ? "全部" : "All"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-provider-expand-all=""
+                  onClick={toggleExpandAllProviders}
+                  title={
+                    allVisibleExpanded
+                      ? isZh
+                        ? "折叠全部渠道分组"
+                        : "Collapse all provider groups"
+                      : isZh
+                        ? "展开全部渠道分组"
+                        : "Expand all provider groups"
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line/80 bg-raised/50 px-2 py-1 text-[11px] text-fg-subtle transition hover:border-line-strong hover:bg-raised hover:text-fg"
+                >
+                  {allVisibleExpanded ? (
+                    <ChevronsDownUp size={11.5} />
+                  ) : (
+                    <ChevronsUpDown size={11.5} />
+                  )}
+                  <span>
+                    {allVisibleExpanded
+                      ? isZh
+                        ? "折叠"
+                        : "Collapse"
+                      : isZh
+                        ? "展开"
+                        : "Expand"}
+                  </span>
+                </button>
+              )}
+
+              {providerMenuOpen && (
+                <div
+                  role="menu"
+                  data-provider-filter-menu=""
+                  className="panel-pop absolute inset-x-2 top-full z-20 mt-1 max-h-[240px] overflow-y-auto rounded-xl border border-line-strong bg-panel p-1 shadow-xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={activeProviderFilter === ALL_PROVIDERS}
+                    data-provider-option={ALL_PROVIDERS}
+                    onClick={() => selectProviderFilter(ALL_PROVIDERS)}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition",
+                      activeProviderFilter === ALL_PROVIDERS
+                        ? "bg-accent/15 font-medium text-fg"
+                        : "text-fg-secondary hover:bg-raised",
+                    )}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {isZh ? "全部渠道" : "All Providers"}
+                    </span>
+                    <span className="font-mono text-[10px] text-fg-faint">
+                      {providerEntries.length} / {models.length}
+                    </span>
+                    {activeProviderFilter === ALL_PROVIDERS && (
+                      <Check size={12} className="shrink-0 text-success" />
+                    )}
+                  </button>
+                  <div className="my-1 h-px bg-line/70" />
+                  {providerEntries.map(([provider, list]) => {
+                    const isSelected = activeProviderFilter === provider;
+                    const hasCurrent = current?.provider === provider;
+                    return (
+                      <button
+                        key={provider}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        data-provider-option={provider}
+                        onClick={() => selectProviderFilter(provider)}
+                        className={cn(
+                          "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition",
+                          isSelected
+                            ? "bg-accent/15 font-medium text-fg"
+                            : "text-fg-secondary hover:bg-raised",
+                        )}
+                      >
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] uppercase tracking-wide">
+                          {provider}
+                        </span>
+                        {hasCurrent && (
+                          <span className="shrink-0 rounded border border-success/35 bg-success/12 px-1 py-px text-[9.5px] font-medium text-success">
+                            {isZh ? "当前" : "Active"}
+                          </span>
+                        )}
+                        <span className="shrink-0 font-mono text-[10px] text-fg-faint">
+                          {list.length}
+                        </span>
+                        {isSelected && <Check size={12} className="shrink-0 text-success" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           <div
             ref={listRef}
             onScroll={syncEffortOnScroll}
@@ -1021,101 +1271,152 @@ export function ModelPicker({
                 {clearLabel ?? emptyLabel ?? t("chat.selectModel")}
               </button>
             )}
-            {Array.from(byProvider.entries()).map(([provider, list]) => (
-              <div key={provider} className="mb-1">
-                <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
-                  {provider}
-                </div>
-                {list.map((m) => {
-                  const active = current?.id === m.id && current?.provider === m.provider;
-                  const key = rowKey(m);
-                  const pointed = effort?.key === key;
-                  const isVision = modelSupportsVision(m);
-                  const isPdf = modelSupportsPdf(m);
-                  const rowLevels = levelsForModel(m);
-                  const canAdjustThinking =
-                    Boolean(onThinking) && !(rowLevels.length <= 1 && rowLevels[0] === "off");
-                  return (
-                    <div
-                      key={key}
-                      data-row
-                      onMouseEnter={(e) =>
-                        handleRowHover(m, e.currentTarget, canAdjustThinking, e)
-                      }
+            {visibleProviders.map(([provider, list]) => {
+              const isExpanded =
+                activeProviderFilter !== ALL_PROVIDERS || effectiveExpanded.has(provider);
+              const hasCurrent = current?.provider === provider;
+              return (
+                <div key={provider} className="mb-1">
+                  {hasMultipleProviders ? (
+                    <button
+                      type="button"
+                      data-provider-header={provider}
+                      aria-expanded={isExpanded}
+                      onMouseEnter={(e) => handleRowHover(null, null, false, e)}
+                      onClick={() => toggleProviderSection(provider)}
                       className={cn(
-                        "flex items-center gap-1 rounded-lg transition",
-                        active || pointed ? "bg-raised" : "hover:bg-raised/60",
-                        prioritizeVision && !isVision && !isPdf && "opacity-60",
+                        "flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left transition",
+                        isExpanded
+                          ? "text-fg-secondary hover:bg-raised/60"
+                          : "bg-raised/35 text-fg-subtle hover:bg-raised/70 hover:text-fg",
                       )}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onPick(m);
-                          close();
-                        }}
-                        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left"
-                      >
-                        <span className="min-w-0 flex-1">
-                          <span className="flex items-center gap-1.5">
-                            <span className="truncate text-[12.5px] text-fg">
-                              {m.name ?? m.id}
-                            </span>
-                            {isVision && (
-                              <span
-                                title={isZh ? "支持图片/视觉输入" : "Supports vision input"}
-                                className="shrink-0 rounded border border-accent/25 bg-accent/12 px-1 py-px text-[9.5px] font-medium leading-tight text-accent"
-                              >
-                                {isZh ? "视觉" : "Vision"}
-                              </span>
-                            )}
-                            {isPdf && (
-                              <span
-                                title={isZh ? "支持原生 PDF 输入" : "Supports native PDF input"}
-                                className="shrink-0 rounded border border-warning/25 bg-warning/12 px-1 py-px text-[9.5px] font-medium leading-tight text-warning"
-                              >
-                                PDF
-                              </span>
-                            )}
-                          </span>
-                          <span className="block truncate font-mono text-[10.5px] text-fg-subtle">
-                            {m.id}
-                            {m.contextWindow ? " · " + (m.contextWindow / 1000).toFixed(0) + "k ctx" : ""}
-                          </span>
+                      <ChevronRight
+                        size={12}
+                        className={cn(
+                          "shrink-0 text-fg-faint transition-transform duration-150",
+                          isExpanded && "rotate-90 text-fg-muted",
+                        )}
+                      />
+                      <span className="min-w-0 flex-1 truncate text-[10.5px] font-semibold uppercase tracking-wider">
+                        {provider}
+                      </span>
+                      {hasCurrent && (
+                        <span className="shrink-0 rounded border border-success/35 bg-success/12 px-1 py-px text-[9.5px] font-medium text-success">
+                          {isZh ? "当前" : "Active"}
                         </span>
-                      </button>
-                      {canAdjustThinking && (
-                        <button
-                          type="button"
-                          aria-label={t("model.effortMenu")}
-                          aria-expanded={pointed}
-                          onClick={(e) => {
-                            const row = e.currentTarget.closest("[data-row]") as HTMLElement | null;
-                            if (pointed && effort?.pinned) setEffort(null);
-                            else showEffort(m, row, true);
-                          }}
+                      )}
+                      <span className="shrink-0 rounded-full bg-raised/90 px-1.5 py-px font-mono text-[10px] text-fg-faint">
+                        {list.length}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-wider text-fg-subtle">
+                      {provider}
+                    </div>
+                  )}
+                  {isExpanded &&
+                    list.map((m) => {
+                      const active = current?.id === m.id && current?.provider === m.provider;
+                      const key = rowKey(m);
+                      const pointed = effort?.key === key;
+                      const isVision = modelSupportsVision(m);
+                      const isPdf = modelSupportsPdf(m);
+                      const rowLevels = levelsForModel(m);
+                      const canAdjustThinking =
+                        Boolean(onThinking) && !(rowLevels.length <= 1 && rowLevels[0] === "off");
+                      return (
+                        <div
+                          key={key}
+                          data-row
+                          onMouseEnter={(e) =>
+                            handleRowHover(m, e.currentTarget, canAdjustThinking, e)
+                          }
                           className={cn(
-                            "flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition",
-                            pointed
-                              ? "bg-active/80 text-fg"
-                              : "text-fg-subtle hover:bg-raised hover:text-fg",
+                            "flex items-center gap-1 rounded-lg transition",
+                            active || pointed ? "bg-raised" : "hover:bg-raised/60",
+                            prioritizeVision && !isVision && !isPdf && "opacity-60",
                           )}
                         >
-                          {thinkingLabel(currentThinking, isZh)}
-                          <ChevronRight size={12} className={cn("transition-transform duration-150", pointed && "translate-x-0.5 text-accent")} />
-                        </button>
-                      )}
-                      {onThinking && !canAdjustThinking && (
-                        <span className="mr-1 shrink-0 rounded px-1.5 py-0.5 text-[10px] text-fg-faint">
-                          {isZh ? "无思考" : "No think"}
-                        </span>
-                      )}
-                      {active && <Check size={13} className="mr-2 shrink-0 text-success" />}
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onPick(m);
+                              close();
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left"
+                          >
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center gap-1.5">
+                                <span className="truncate text-[12.5px] text-fg">
+                                  {m.name ?? m.id}
+                                </span>
+                                {isVision && (
+                                  <span
+                                    title={isZh ? "支持图片/视觉输入" : "Supports vision input"}
+                                    className="shrink-0 rounded border border-accent/25 bg-accent/12 px-1 py-px text-[9.5px] font-medium leading-tight text-accent"
+                                  >
+                                    {isZh ? "视觉" : "Vision"}
+                                  </span>
+                                )}
+                                {isPdf && (
+                                  <span
+                                    title={isZh ? "支持原生 PDF 输入" : "Supports native PDF input"}
+                                    className="shrink-0 rounded border border-warning/25 bg-warning/12 px-1 py-px text-[9.5px] font-medium leading-tight text-warning"
+                                  >
+                                    PDF
+                                  </span>
+                                )}
+                              </span>
+                              <span className="block truncate font-mono text-[10.5px] text-fg-subtle">
+                                {m.id}
+                                {m.contextWindow
+                                  ? " · " + (m.contextWindow / 1000).toFixed(0) + "k ctx"
+                                  : ""}
+                              </span>
+                            </span>
+                          </button>
+                          {canAdjustThinking && (
+                            <button
+                              type="button"
+                              aria-label={t("model.effortMenu")}
+                              aria-expanded={pointed}
+                              onClick={(e) => {
+                                const row = e.currentTarget.closest(
+                                  "[data-row]",
+                                ) as HTMLElement | null;
+                                if (pointed && effort?.pinned) setEffort(null);
+                                else showEffort(m, row, true);
+                              }}
+                              className={cn(
+                                "flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] transition",
+                                pointed
+                                  ? "bg-active/80 text-fg"
+                                  : "text-fg-subtle hover:bg-raised hover:text-fg",
+                              )}
+                            >
+                              {thinkingLabel(currentThinking, isZh)}
+                              <ChevronRight
+                                size={12}
+                                className={cn(
+                                  "transition-transform duration-150",
+                                  pointed && "translate-x-0.5 text-accent",
+                                )}
+                              />
+                            </button>
+                          )}
+                          {onThinking && !canAdjustThinking && (
+                            <span className="mr-1 shrink-0 rounded px-1.5 py-0.5 text-[10px] text-fg-faint">
+                              {isZh ? "无思考" : "No think"}
+                            </span>
+                          )}
+                          {active && <Check size={13} className="mr-2 shrink-0 text-success" />}
+                        </div>
+                      );
+                    })}
+                </div>
+              );
+            })}
             {models.length === 0 && (
               <div className="px-3 py-6 text-center text-[12.5px] text-fg-subtle">
                 {emptyMessage ?? "No models available"}

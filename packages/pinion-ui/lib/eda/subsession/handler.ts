@@ -6,6 +6,7 @@ import { resolveControlSecret } from "@/lib/pi/identityClient";
 import { normalizeAgentRole } from "@/lib/pi/roles";
 import { handleDispatch } from "@/lib/eda/subsession/handleDispatch";
 import { handleHandoffToPcb } from "@/lib/eda/subsession/handleHandoffToPcb";
+import { handleCompleteSchEco, handleRequestSchEco } from "@/lib/eda/subsession/handleSchEco";
 import {
   handleClose,
   handleLock,
@@ -74,7 +75,7 @@ export async function handleSubsessionPost(req: Request): Promise<Response> {
 
     if (!action) {
       return ok(
-        { ok: false, error: "缺少 action（支持 dispatch / handoff_to_pcb / status / message / lock / close）" },
+        { ok: false, error: "缺少 action（支持 dispatch / handoff_to_pcb / request_sch_eco / complete_sch_eco / status / message / lock / close）" },
         { status: 400 },
       );
     }
@@ -113,6 +114,12 @@ export async function handleSubsessionPost(req: Request): Promise<Response> {
 
     if (isHandoffToPcb) {
       return handleHandoffToPcb(ctxReq);
+    }
+    if (action === "request_sch_eco") {
+      return handleRequestSchEco(ctxReq);
+    }
+    if (action === "complete_sch_eco") {
+      return handleCompleteSchEco(ctxReq);
     }
     if (action === "dispatch") {
       return handleDispatch(ctxReq);

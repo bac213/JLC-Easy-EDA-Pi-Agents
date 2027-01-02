@@ -240,14 +240,22 @@ export function assembleAuditBundle(opts: {
           toolSoftErrors += t.softErrors;
         }
 
-        let bestTok = -1;
+        let bestMainTok = -1;
+        let bestMainTurns = -1;
+        let bestMainModel = "";
         for (const [mKey, m] of Object.entries(metrics.models)) {
           modelsSeen.add(mKey);
-          if (m.totalTokens > bestTok) {
-            bestTok = m.totalTokens;
-            primaryModel = mKey;
+          const mainTok = Math.max(0, m.totalTokens - (m.advisorTokens ?? 0));
+          if (
+            m.turns > 0 &&
+            (mainTok > bestMainTok || (mainTok === bestMainTok && m.turns > bestMainTurns))
+          ) {
+            bestMainTok = mainTok;
+            bestMainTurns = m.turns;
+            bestMainModel = mKey;
           }
         }
+        if (bestMainModel) primaryModel = bestMainModel;
 
         const processed = processPiJsonlForBundle({
           rawText: raw,

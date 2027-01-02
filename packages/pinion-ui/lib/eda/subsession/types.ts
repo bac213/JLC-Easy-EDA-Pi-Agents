@@ -182,6 +182,8 @@ export interface PageProvisionedSummary {
 export type SubsessionAction =
   | "dispatch"
   | "handoff_to_pcb"
+  | "request_sch_eco"
+  | "complete_sch_eco"
   | "status"
   | "message"
   | "lock"
@@ -192,6 +194,7 @@ export interface SubsessionRequestBody {
   action?: SubsessionAction;
   parent_session_id?: string;
   cwd?: string;
+  eco_id?: string;
   task_id?: string;
   module_id?: string;
   dispatch_epoch?: number;

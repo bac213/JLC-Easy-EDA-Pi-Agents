@@ -430,8 +430,8 @@ export function ProjectAuditSection({
           </div>
           <p className="mt-0.5 text-[11.5px] text-fg-subtle">
             {isZh
-              ? "直接聚合本地 Pi 会话日志（.jsonl）与工程元数据，统计工具成功率、Token 构成、缓存命中、费用及异常熔断。"
-              : "Aggregates local Pi session transcripts (.jsonl) and project metadata for tool success rates, token breakdown, cache efficiency, cost, and guard events."}
+              ? "直接聚合本地 Pi 会话日志（.jsonl）与工程元数据，统计主模型与顾问模型（Advisor）的 Token 构成、缓存命中、费用、工具成功率及异常熔断。"
+              : "Aggregates local Pi session transcripts (.jsonl) and project metadata for main & advisor model token breakdown, cache efficiency, cost, tool success rates, and guard events."}
           </p>
         </div>
 
@@ -620,6 +620,13 @@ export function ProjectAuditSection({
                   ? `缓存命中 ${formatPct(s.cacheHitRate)} · 输出 ${formatTokens(s.outputTokens)}`
                   : `Cache ${formatPct(s.cacheHitRate)} · Out ${formatTokens(s.outputTokens)}`}
               </div>
+              {((s.advisorTotalTokens ?? 0) > 0 || (s.advisorReviews ?? 0) > 0) && (
+                <div className="mt-0.5 text-[10px] text-info tabular-nums">
+                  {isZh
+                    ? `含顾问 ${formatTokens(s.advisorTotalTokens ?? 0)} (${exactInt(s.advisorReviews ?? 0)} 次)`
+                    : `Incl. Advisor ${formatTokens(s.advisorTotalTokens ?? 0)} (${exactInt(s.advisorReviews ?? 0)}x)`}
+                </div>
+              )}
             </div>
 
             {/* KPI 3: API Cost & Volume */}
@@ -636,6 +643,13 @@ export function ProjectAuditSection({
                   ? `${s.sessionCount} 会话 · ${exactInt(s.assistantTurns)} 轮${s.avgTurnMs ? ` · 均 ${formatDuration(s.avgTurnMs)}` : ""}`
                   : `${s.sessionCount} sess · ${exactInt(s.assistantTurns)} turns${s.avgTurnMs ? ` · avg ${formatDuration(s.avgTurnMs)}` : ""}`}
               </div>
+              {(s.advisorCostTotal ?? 0) > 0 && (
+                <div className="mt-0.5 text-[10px] text-info tabular-nums">
+                  {isZh
+                    ? `含顾问费用 ${formatCost(s.advisorCostTotal ?? 0)}`
+                    : `Incl. Advisor ${formatCost(s.advisorCostTotal ?? 0)}`}
+                </div>
+              )}
             </div>
 
             {/* KPI 4: Turn Stability & CoT Breaker */}
@@ -771,6 +785,55 @@ export function ProjectAuditSection({
                     </span>
                   </div>
                 </div>
+                {((s.advisorReviews ?? 0) > 0 || (s.advisorTotalTokens ?? 0) > 0) && (
+                  <div
+                    data-audit-advisor-usage=""
+                    className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-info/25 bg-info/5 px-3 py-2 text-[11px] tabular-nums"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="rounded border border-info/35 bg-info/15 px-1.5 py-0.5 text-[10px] font-medium text-info">
+                        {isZh ? "顾问模型 (Advisor)" : "Advisor Model"}
+                      </span>
+                      <span className="font-mono font-semibold text-fg">
+                        {formatTokens(s.advisorTotalTokens ?? 0)}
+                      </span>
+                      {s.totalTokens > 0 && (s.advisorTotalTokens ?? 0) > 0 && (
+                        <span className="font-mono text-[10.5px] text-fg-faint">
+                          ({(((s.advisorTotalTokens ?? 0) / s.totalTokens) * 100).toFixed(1)}%)
+                        </span>
+                      )}
+                      <span className="text-fg-subtle">
+                        · {exactInt(s.advisorReviews ?? 0)} {isZh ? "次巡检" : "reviews"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10.5px] text-fg-subtle">
+                      <span>
+                        {isZh ? "新输入 " : "Fresh "}
+                        {formatTokens(s.advisorFreshInputTokens ?? 0)}
+                      </span>
+                      <span>
+                        {isZh ? "缓存读 " : "Cache "}
+                        {formatTokens(s.advisorCacheReadTokens ?? 0)}
+                        {s.advisorCacheHitRate != null && ` (${formatPct(s.advisorCacheHitRate)})`}
+                      </span>
+                      {(s.advisorCacheWriteTokens ?? 0) > 0 && (
+                        <span>
+                          {isZh ? "缓存写 " : "Write "}
+                          {formatTokens(s.advisorCacheWriteTokens ?? 0)}
+                        </span>
+                      )}
+                      <span>
+                        {isZh ? "输出 " : "Out "}
+                        {formatTokens(s.advisorOutputTokens ?? 0)}
+                      </span>
+                      {(s.advisorCostTotal ?? 0) > 0 && (
+                        <span className="text-fg-secondary">
+                          {formatCost(s.advisorCostTotal ?? 0)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Daily Activity Trend */}
@@ -826,10 +889,16 @@ export function ProjectAuditSection({
                           : trendMetric === "tools"
                             ? `${d.toolCalls} (${d.toolErrors} err)`
                             : formatCost(d.costTotal);
+                      const advNote =
+                        trendMetric === "tokens" && (d.advisorTotalTokens ?? 0) > 0
+                          ? `\n${isZh ? "含顾问" : "Advisor"}: ${formatTokens(d.advisorTotalTokens ?? 0)}`
+                          : trendMetric === "cost" && (d.advisorCostTotal ?? 0) > 0
+                            ? `\n${isZh ? "含顾问" : "Advisor"}: ${formatCost(d.advisorCostTotal ?? 0)}`
+                            : "";
                       return (
                         <div
                           key={d.date}
-                          title={`${d.date}\n${labelVal}\n${d.turns} turns`}
+                          title={`${d.date}\n${labelVal}${advNote}\n${d.turns} turns`}
                           className="group flex min-w-[18px] flex-1 flex-col items-center gap-1"
                         >
                           <div className="relative flex h-[72px] w-full max-w-[28px] items-end justify-center">
@@ -964,6 +1033,12 @@ export function ProjectAuditSection({
                               <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-fg-faint">
                                 {p.schSessions > 0 && <span>SCH {p.schSessions}</span>}
                                 {p.pcbSessions > 0 && <span>PCB {p.pcbSessions}</span>}
+                                {(p.advisorTotalTokens ?? 0) > 0 && (
+                                  <span className="text-info">
+                                    {isZh ? "顾问 " : "Adv "}
+                                    {formatTokens(p.advisorTotalTokens ?? 0)}
+                                  </span>
+                                )}
                                 {p.lastActiveAt > 0 && <span>· {timeAgo(p.lastActiveAt)}</span>}
                               </div>
                             </td>
@@ -1183,42 +1258,85 @@ export function ProjectAuditSection({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-line/60">
-                      {data.byModel.map((m) => (
-                        <tr key={m.key}>
-                          <td className="max-w-[230px] py-2 pr-2">
-                            <div className="truncate font-mono font-medium text-fg">{m.model}</div>
-                            <div className="flex items-center gap-2 text-[10px] text-fg-faint">
-                              <span className="truncate">{m.provider}</span>
-                              <span>· {(m.shareOfTokens * 100).toFixed(0)}%</span>
-                            </div>
-                          </td>
-                          <td className="px-2 py-2 text-right font-mono tabular-nums text-fg-secondary">
-                            {exactInt(m.turns)}
-                          </td>
-                          <td className="px-2 py-2 text-right font-mono tabular-nums text-fg">
-                            {formatTokens(m.totalTokens)}
-                          </td>
-                          <td className="px-2 py-2 text-right font-mono tabular-nums text-fg-secondary">
-                            {formatPct(m.cacheHitRate)}
-                          </td>
-                          <td className="px-2 py-2 text-right font-mono tabular-nums text-fg-subtle">
-                            {m.avgTurnMs ? formatDuration(m.avgTurnMs) : "—"}
-                          </td>
-                          <td
-                            className={cn(
-                              "px-2 py-2 text-right font-mono tabular-nums",
-                              m.errorTurns + m.abortedTurns > 0
-                                ? "text-warning"
-                                : "text-fg-faint",
-                            )}
-                          >
-                            {m.errorTurns}/{m.abortedTurns}
-                          </td>
-                          <td className="pl-2 py-2 text-right font-mono tabular-nums text-fg-secondary">
-                            {formatCost(m.costTotal)}
-                          </td>
-                        </tr>
-                      ))}
+                      {data.byModel.map((m) => {
+                        const advCalls = m.advisorCalls ?? 0;
+                        const advTokens = m.advisorTokens ?? 0;
+                        const isPureAdvisor = advCalls > 0 && m.turns === 0;
+                        const isHybridAdvisor = advCalls > 0 && m.turns > 0;
+                        return (
+                          <tr key={m.key}>
+                            <td className="max-w-[230px] py-2 pr-2">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-mono font-medium text-fg">
+                                  {m.model}
+                                </span>
+                                {isPureAdvisor && (
+                                  <span className="shrink-0 rounded border border-info/35 bg-info/15 px-1.5 py-0.5 text-[9.5px] font-medium text-info">
+                                    {isZh ? "顾问" : "Advisor"}
+                                  </span>
+                                )}
+                                {isHybridAdvisor && (
+                                  <span className="shrink-0 rounded border border-info/35 bg-info/15 px-1.5 py-0.5 text-[9.5px] font-medium text-info">
+                                    {isZh ? "含顾问" : "+Advisor"}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-fg-faint">
+                                <span className="truncate">{m.provider}</span>
+                                <span>· {(m.shareOfTokens * 100).toFixed(0)}%</span>
+                                {isHybridAdvisor && advTokens > 0 && (
+                                  <span className="text-info">
+                                    · {isZh ? `顾问 ${exactInt(advCalls)}次/` : `Adv ${exactInt(advCalls)}x/`}
+                                    {formatTokens(advTokens)}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td
+                              className="px-2 py-2 text-right font-mono tabular-nums text-fg-secondary"
+                              title={
+                                isHybridAdvisor
+                                  ? isZh
+                                    ? `主模型 ${m.turns} 轮 + 顾问 ${advCalls} 次`
+                                    : `Main ${m.turns} turns + Advisor ${advCalls} calls`
+                                  : isPureAdvisor
+                                    ? isZh
+                                      ? `顾问调用 ${advCalls} 次`
+                                      : `Advisor ${advCalls} calls`
+                                    : undefined
+                              }
+                            >
+                              {isPureAdvisor
+                                ? exactInt(advCalls)
+                                : isHybridAdvisor
+                                  ? `${exactInt(m.turns)}+${exactInt(advCalls)}`
+                                  : exactInt(m.turns)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-fg">
+                              {formatTokens(m.totalTokens)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-fg-secondary">
+                              {formatPct(m.cacheHitRate)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-fg-subtle">
+                              {m.avgTurnMs ? formatDuration(m.avgTurnMs) : "—"}
+                            </td>
+                            <td
+                              className={cn(
+                                "px-2 py-2 text-right font-mono tabular-nums",
+                                m.errorTurns + m.abortedTurns > 0
+                                  ? "text-warning"
+                                  : "text-fg-faint",
+                              )}
+                            >
+                              {m.errorTurns}/{m.abortedTurns}
+                            </td>
+                            <td className="pl-2 py-2 text-right font-mono tabular-nums text-fg-secondary">
+                              {formatCost(m.costTotal)}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1273,7 +1391,14 @@ export function ProjectAuditSection({
                               {r.sessions}/{exactInt(r.turns)}
                             </td>
                             <td className="px-2 py-2 text-right font-mono tabular-nums text-fg">
-                              {formatTokens(r.totalTokens)}
+                              <div>{formatTokens(r.totalTokens)}</div>
+                              {(r.advisorTotalTokens ?? 0) > 0 && (
+                                <div className="text-[9.5px] text-info">
+                                  {isZh
+                                    ? `含顾问 ${formatTokens(r.advisorTotalTokens ?? 0)}`
+                                    : `Adv ${formatTokens(r.advisorTotalTokens ?? 0)}`}
+                                </div>
+                              )}
                             </td>
                             <td
                               className={cn(
@@ -1423,6 +1548,13 @@ export function ProjectAuditSection({
                             {formatTokens(sess.totalTokens)} tok
                             {sess.cacheHitRate !== null && ` (${formatPct(sess.cacheHitRate)} hit)`}
                           </span>
+                          {((sess.advisorTotalTokens ?? 0) > 0 || (sess.advisorReviews ?? 0) > 0) && (
+                            <span className="font-mono text-info">
+                              {isZh
+                                ? `顾问 ${exactInt(sess.advisorReviews ?? 0)}次·${formatTokens(sess.advisorTotalTokens ?? 0)}`
+                                : `Adv ${exactInt(sess.advisorReviews ?? 0)}x·${formatTokens(sess.advisorTotalTokens ?? 0)}`}
+                            </span>
+                          )}
                           <span className="font-mono">{formatCost(sess.costTotal)}</span>
                           <span className={cn("font-mono", rateToneClass(sess.toolSuccessRate))}>
                             {isZh ? "工具 " : "Tools "}

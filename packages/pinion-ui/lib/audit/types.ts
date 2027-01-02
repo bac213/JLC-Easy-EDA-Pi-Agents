@@ -29,6 +29,9 @@ export interface AuditModelSlice {
   costCacheRead: number;
   costCacheWrite: number;
   costTotal: number;
+  advisorCalls?: number;
+  advisorTokens?: number;
+  advisorCostTotal?: number;
 }
 
 export interface AuditToolSlice {
@@ -49,6 +52,8 @@ export interface AuditDaySlice {
   reasoningTokens: number;
   totalTokens: number;
   costTotal: number;
+  advisorTotalTokens?: number;
+  advisorCostTotal?: number;
   toolCalls: number;
   toolHardErrors: number;
   toolSoftErrors: number;
@@ -74,10 +79,14 @@ export interface AuditSessionRecord {
   compactionCount: number;
   advisorReviews?: number;
   advisorAdviceCount?: number;
+  advisorFreshInputTokens?: number;
   advisorInputTokens?: number;
   advisorCacheReadTokens?: number;
+  advisorCacheWriteTokens?: number;
   advisorOutputTokens?: number;
+  advisorReasoningTokens?: number;
   advisorTotalTokens?: number;
+  advisorCostTotal?: number;
   durationMs: number;
   durationTurns: number;
   freshInputTokens: number;
@@ -124,6 +133,9 @@ export interface AuditProjectOption {
   totalTokens: number;
   cacheHitRate: number | null;
   costTotal: number;
+  advisorReviews?: number;
+  advisorTotalTokens?: number;
+  advisorCostTotal?: number;
   toolCalls: number;
   toolHardErrors: number;
   toolSoftErrors: number;
@@ -145,10 +157,16 @@ export interface AuditSummaryMetrics {
   circuitBreakerCount: number;
   compactionCount: number;
   advisorReviews?: number;
+  advisorAdviceCount?: number;
+  advisorFreshInputTokens?: number;
   advisorInputTokens?: number;
   advisorCacheReadTokens?: number;
+  advisorCacheWriteTokens?: number;
   advisorOutputTokens?: number;
+  advisorReasoningTokens?: number;
   advisorTotalTokens?: number;
+  advisorCostTotal?: number;
+  advisorCacheHitRate?: number | null;
   totalDurationMs: number;
   avgTurnMs: number | null;
   freshInputTokens: number;
@@ -187,6 +205,9 @@ export interface AuditModelRow {
   provider: string;
   model: string;
   turns: number;
+  advisorCalls?: number;
+  advisorTokens?: number;
+  advisorCostTotal?: number;
   errorTurns: number;
   abortedTurns: number;
   avgTurnMs: number | null;
@@ -212,6 +233,9 @@ export interface AuditRoleRow {
   totalTokens: number;
   cacheHitRate: number | null;
   costTotal: number;
+  advisorReviews?: number;
+  advisorTotalTokens?: number;
+  advisorCostTotal?: number;
   toolCalls: number;
   toolErrors: number;
   toolSuccessRate: number | null;
@@ -225,6 +249,8 @@ export interface AuditDailyPoint {
   totalTokens: number;
   cacheReadTokens: number;
   costTotal: number;
+  advisorTotalTokens?: number;
+  advisorCostTotal?: number;
   toolCalls: number;
   toolErrors: number;
 }
@@ -244,6 +270,9 @@ export interface AuditSessionRow {
   abortedTurns: number;
   errorTurns: number;
   circuitBreakerCount: number;
+  advisorReviews?: number;
+  advisorTotalTokens?: number;
+  advisorCostTotal?: number;
   durationMs: number;
   totalTokens: number;
   cacheHitRate: number | null;
@@ -369,6 +398,9 @@ export function aggregateAuditSessions(
       cacheWrite: number;
       totalTokens: number;
       costTotal: number;
+      advisorReviews: number;
+      advisorTotalTokens: number;
+      advisorCostTotal: number;
       toolCalls: number;
       toolHardErrors: number;
       toolSoftErrors: number;
@@ -394,6 +426,9 @@ export function aggregateAuditSessions(
         cacheWrite: 0,
         totalTokens: 0,
         costTotal: 0,
+        advisorReviews: 0,
+        advisorTotalTokens: 0,
+        advisorCostTotal: 0,
         toolCalls: 0,
         toolHardErrors: 0,
         toolSoftErrors: 0,
@@ -413,6 +448,9 @@ export function aggregateAuditSessions(
     p.cacheWrite += r.cacheWriteTokens;
     p.totalTokens += r.totalTokens;
     p.costTotal += r.costTotal;
+    p.advisorReviews += r.advisorReviews ?? 0;
+    p.advisorTotalTokens += r.advisorTotalTokens ?? 0;
+    p.advisorCostTotal += r.advisorCostTotal ?? 0;
     p.abortedTurns += r.abortedTurns;
     p.errorTurns += r.errorTurns;
     p.circuitBreakerCount += r.circuitBreakerCount;
@@ -437,6 +475,9 @@ export function aggregateAuditSessions(
         totalTokens: p.totalTokens,
         cacheHitRate: computeCacheHitRate(p.freshInput, p.cacheRead, p.cacheWrite),
         costTotal: p.costTotal,
+        advisorReviews: p.advisorReviews,
+        advisorTotalTokens: p.advisorTotalTokens,
+        advisorCostTotal: p.advisorCostTotal,
         toolCalls: p.toolCalls,
         toolHardErrors: p.toolHardErrors,
         toolSoftErrors: p.toolSoftErrors,
@@ -462,10 +503,15 @@ export function aggregateAuditSessions(
   let circuitBreakerCount = 0;
   let compactionCount = 0;
   let advisorReviews = 0;
+  let advisorAdviceCount = 0;
+  let advisorFreshInputTokens = 0;
   let advisorInputTokens = 0;
   let advisorCacheReadTokens = 0;
+  let advisorCacheWriteTokens = 0;
   let advisorOutputTokens = 0;
+  let advisorReasoningTokens = 0;
   let advisorTotalTokens = 0;
+  let advisorCostTotal = 0;
   let totalDurationMs = 0;
   let durationTurns = 0;
   let freshInputTokens = 0;
@@ -503,6 +549,9 @@ export function aggregateAuditSessions(
       cacheWrite: number;
       totalTokens: number;
       costTotal: number;
+      advisorReviews: number;
+      advisorTotalTokens: number;
+      advisorCostTotal: number;
       toolCalls: number;
       toolErrors: number;
     }
@@ -520,11 +569,23 @@ export function aggregateAuditSessions(
     errorTurns += r.errorTurns;
     circuitBreakerCount += r.circuitBreakerCount;
     compactionCount += r.compactionCount;
+    const recAdvisorInput = r.advisorInputTokens ?? 0;
+    const recAdvisorCacheRead = r.advisorCacheReadTokens ?? 0;
+    const recAdvisorCacheWrite = r.advisorCacheWriteTokens ?? 0;
+    const recAdvisorFresh =
+      r.advisorFreshInputTokens !== undefined
+        ? r.advisorFreshInputTokens
+        : Math.max(0, recAdvisorInput - recAdvisorCacheRead - recAdvisorCacheWrite);
     advisorReviews += r.advisorReviews ?? 0;
-    advisorInputTokens += r.advisorInputTokens ?? 0;
-    advisorCacheReadTokens += r.advisorCacheReadTokens ?? 0;
+    advisorAdviceCount += r.advisorAdviceCount ?? 0;
+    advisorFreshInputTokens += recAdvisorFresh;
+    advisorInputTokens += recAdvisorInput;
+    advisorCacheReadTokens += recAdvisorCacheRead;
+    advisorCacheWriteTokens += recAdvisorCacheWrite;
     advisorOutputTokens += r.advisorOutputTokens ?? 0;
+    advisorReasoningTokens += r.advisorReasoningTokens ?? 0;
     advisorTotalTokens += r.advisorTotalTokens ?? 0;
+    advisorCostTotal += r.advisorCostTotal ?? 0;
     totalDurationMs += r.durationMs;
     durationTurns += r.durationTurns;
     freshInputTokens += r.freshInputTokens;
@@ -571,6 +632,9 @@ export function aggregateAuditSessions(
         provider: m.provider,
         model: m.model,
         turns: 0,
+        advisorCalls: 0,
+        advisorTokens: 0,
+        advisorCostTotal: 0,
         errorTurns: 0,
         abortedTurns: 0,
         durationMs: 0,
@@ -588,6 +652,9 @@ export function aggregateAuditSessions(
         costTotal: 0,
       };
       cur.turns += m.turns;
+      cur.advisorCalls = (cur.advisorCalls ?? 0) + (m.advisorCalls ?? 0);
+      cur.advisorTokens = (cur.advisorTokens ?? 0) + (m.advisorTokens ?? 0);
+      cur.advisorCostTotal = (cur.advisorCostTotal ?? 0) + (m.advisorCostTotal ?? 0);
       cur.errorTurns += m.errorTurns;
       cur.abortedTurns += m.abortedTurns;
       cur.durationMs += m.durationMs;
@@ -620,6 +687,9 @@ export function aggregateAuditSessions(
       cacheWrite: 0,
       totalTokens: 0,
       costTotal: 0,
+      advisorReviews: 0,
+      advisorTotalTokens: 0,
+      advisorCostTotal: 0,
       toolCalls: 0,
       toolErrors: 0,
     };
@@ -633,6 +703,9 @@ export function aggregateAuditSessions(
     curRole.cacheWrite += r.cacheWriteTokens;
     curRole.totalTokens += r.totalTokens;
     curRole.costTotal += r.costTotal;
+    curRole.advisorReviews += r.advisorReviews ?? 0;
+    curRole.advisorTotalTokens += r.advisorTotalTokens ?? 0;
+    curRole.advisorCostTotal += r.advisorCostTotal ?? 0;
     curRole.toolCalls += sessionToolCalls;
     curRole.toolErrors += sessionToolErrors;
     if (curRole.domain === "unknown" && s.designDomain !== "unknown") {
@@ -649,6 +722,8 @@ export function aggregateAuditSessions(
         totalTokens: 0,
         cacheReadTokens: 0,
         costTotal: 0,
+        advisorTotalTokens: 0,
+        advisorCostTotal: 0,
         toolCalls: 0,
         toolErrors: 0,
       };
@@ -658,6 +733,8 @@ export function aggregateAuditSessions(
       curDay.totalTokens += d.totalTokens;
       curDay.cacheReadTokens += d.cacheReadTokens;
       curDay.costTotal += d.costTotal;
+      curDay.advisorTotalTokens = (curDay.advisorTotalTokens ?? 0) + (d.advisorTotalTokens ?? 0);
+      curDay.advisorCostTotal = (curDay.advisorCostTotal ?? 0) + (d.advisorCostTotal ?? 0);
       curDay.toolCalls += d.toolCalls;
       curDay.toolErrors += d.toolHardErrors + d.toolSoftErrors;
       dayAgg.set(day, curDay);
@@ -678,6 +755,9 @@ export function aggregateAuditSessions(
       abortedTurns: r.abortedTurns,
       errorTurns: r.errorTurns,
       circuitBreakerCount: r.circuitBreakerCount,
+      advisorReviews: r.advisorReviews ?? 0,
+      advisorTotalTokens: r.advisorTotalTokens ?? 0,
+      advisorCostTotal: r.advisorCostTotal ?? 0,
       durationMs: r.durationMs,
       totalTokens: r.totalTokens,
       cacheHitRate: computeCacheHitRate(
@@ -706,10 +786,20 @@ export function aggregateAuditSessions(
     circuitBreakerCount,
     compactionCount,
     advisorReviews,
+    advisorAdviceCount,
+    advisorFreshInputTokens,
     advisorInputTokens,
     advisorCacheReadTokens,
+    advisorCacheWriteTokens,
     advisorOutputTokens,
+    advisorReasoningTokens,
     advisorTotalTokens,
+    advisorCostTotal,
+    advisorCacheHitRate: computeCacheHitRate(
+      advisorFreshInputTokens,
+      advisorCacheReadTokens,
+      advisorCacheWriteTokens,
+    ),
     totalDurationMs,
     avgTurnMs: durationTurns > 0 ? Math.round(totalDurationMs / durationTurns) : null,
     freshInputTokens,
@@ -754,6 +844,9 @@ export function aggregateAuditSessions(
       provider: m.provider,
       model: m.model,
       turns: m.turns,
+      advisorCalls: m.advisorCalls ?? 0,
+      advisorTokens: m.advisorTokens ?? 0,
+      advisorCostTotal: m.advisorCostTotal ?? 0,
       errorTurns: m.errorTurns,
       abortedTurns: m.abortedTurns,
       avgTurnMs: m.durationTurns > 0 ? Math.round(m.durationMs / m.durationTurns) : null,
@@ -771,7 +864,7 @@ export function aggregateAuditSessions(
       costTotal: m.costTotal,
       shareOfTokens: totalTokens > 0 ? m.totalTokens / totalTokens : 0,
     }))
-    .sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns);
+    .sort((a, b) => b.totalTokens - a.totalTokens || (b.turns + (b.advisorCalls ?? 0)) - (a.turns + (a.advisorCalls ?? 0)));
 
   const byRole: AuditRoleRow[] = [...roleAgg.values()]
     .map((r) => ({
@@ -785,6 +878,9 @@ export function aggregateAuditSessions(
       totalTokens: r.totalTokens,
       cacheHitRate: computeCacheHitRate(r.freshInput, r.cacheRead, r.cacheWrite),
       costTotal: r.costTotal,
+      advisorReviews: r.advisorReviews,
+      advisorTotalTokens: r.advisorTotalTokens,
+      advisorCostTotal: r.advisorCostTotal,
       toolCalls: r.toolCalls,
       toolErrors: r.toolErrors,
       toolSuccessRate: computeRate(r.toolCalls - r.toolErrors, r.toolCalls),
@@ -865,6 +961,11 @@ export function buildAuditMarkdownReport(data: ProjectAuditResponse, isZh: boole
     lines.push(`| 会话数 / 推理轮次 | ${s.sessionCount} 会话 / ${s.assistantTurns} 轮 |`);
     lines.push(`| 工具总调用 / 综合成功率 | ${s.toolCalls} 次 / **${fmtPct(s.toolSuccessRate)}**（硬错 ${s.toolHardErrors} · 软失败 ${s.toolSoftErrors}） |`);
     lines.push(`| Token 总消耗 / 缓存命中率 | **${fmtTok(s.totalTokens)}**（新输入 ${fmtTok(s.freshInputTokens)} · 缓存读 ${fmtTok(s.cacheReadTokens)} · 输出 ${fmtTok(s.outputTokens)} · 命中率 ${fmtPct(s.cacheHitRate)}） |`);
+    if ((s.advisorReviews ?? 0) > 0 || (s.advisorTotalTokens ?? 0) > 0) {
+      lines.push(
+        `| 顾问模型用量 (Advisor) | ${s.advisorReviews ?? 0} 次 · **${fmtTok(s.advisorTotalTokens ?? 0)}**（新输入 ${fmtTok(s.advisorFreshInputTokens ?? 0)} · 缓存读 ${fmtTok(s.advisorCacheReadTokens ?? 0)} · 输出 ${fmtTok(s.advisorOutputTokens ?? 0)} · 命中率 ${fmtPct(s.advisorCacheHitRate ?? null)}${(s.advisorCostTotal ?? 0) > 0 ? ` · 费用 ${fmtUsd(s.advisorCostTotal ?? 0)}` : ""}） |`,
+      );
+    }
     lines.push(`| API 等效估算费用 | **${fmtUsd(s.costTotal)}** |`);
     lines.push(`| 异常轮次 / 32k 熔断 | 中断 ${s.abortedTurns} · 报错 ${s.errorTurns} · 32k 熔断 ${s.circuitBreakerCount} |`);
     lines.push("");
@@ -885,7 +986,20 @@ export function buildAuditMarkdownReport(data: ProjectAuditResponse, isZh: boole
       lines.push(`| 模型 | 轮次 | 总 Token | 缓存命中 | 估算费用 | 报错/中断 |`);
       lines.push(`| --- | ---: | ---: | ---: | ---: | ---: |`);
       for (const m of data.byModel.slice(0, 10)) {
-        lines.push(`| \`${m.key}\` | ${m.turns} | ${fmtTok(m.totalTokens)} | ${fmtPct(m.cacheHitRate)} | ${fmtUsd(m.costTotal)} | ${m.errorTurns}/${m.abortedTurns} |`);
+        const advCalls = m.advisorCalls ?? 0;
+        const modelLabel =
+          advCalls > 0 && m.turns === 0
+            ? `\`${m.key}\` [顾问]`
+            : advCalls > 0
+              ? `\`${m.key}\` [含顾问]`
+              : `\`${m.key}\``;
+        const turnsLabel =
+          advCalls > 0 && m.turns === 0
+            ? `${advCalls} (顾问)`
+            : advCalls > 0
+              ? `${m.turns}+${advCalls}`
+              : `${m.turns}`;
+        lines.push(`| ${modelLabel} | ${turnsLabel} | ${fmtTok(m.totalTokens)} | ${fmtPct(m.cacheHitRate)} | ${fmtUsd(m.costTotal)} | ${m.errorTurns}/${m.abortedTurns} |`);
       }
       lines.push("");
     }
@@ -900,6 +1014,11 @@ export function buildAuditMarkdownReport(data: ProjectAuditResponse, isZh: boole
     lines.push(`| Sessions / Turns | ${s.sessionCount} sessions / ${s.assistantTurns} turns |`);
     lines.push(`| Tool Calls / Success Rate | ${s.toolCalls} calls / **${fmtPct(s.toolSuccessRate)}** (hard ${s.toolHardErrors}, soft ${s.toolSoftErrors}) |`);
     lines.push(`| Total Tokens / Cache Hit | **${fmtTok(s.totalTokens)}** (fresh ${fmtTok(s.freshInputTokens)}, cache read ${fmtTok(s.cacheReadTokens)}, out ${fmtTok(s.outputTokens)}, hit ${fmtPct(s.cacheHitRate)}) |`);
+    if ((s.advisorReviews ?? 0) > 0 || (s.advisorTotalTokens ?? 0) > 0) {
+      lines.push(
+        `| Advisor Model Usage | ${s.advisorReviews ?? 0} calls · **${fmtTok(s.advisorTotalTokens ?? 0)}** (fresh ${fmtTok(s.advisorFreshInputTokens ?? 0)}, cache read ${fmtTok(s.advisorCacheReadTokens ?? 0)}, out ${fmtTok(s.advisorOutputTokens ?? 0)}, hit ${fmtPct(s.advisorCacheHitRate ?? null)}${(s.advisorCostTotal ?? 0) > 0 ? `, cost ${fmtUsd(s.advisorCostTotal ?? 0)}` : ""}) |`,
+      );
+    }
     lines.push(`| API-Equivalent Cost | **${fmtUsd(s.costTotal)}** |`);
     lines.push(`| Aborted / Error / 32k Breakers | ${s.abortedTurns} / ${s.errorTurns} / ${s.circuitBreakerCount} |`);
     lines.push("");
@@ -920,7 +1039,20 @@ export function buildAuditMarkdownReport(data: ProjectAuditResponse, isZh: boole
       lines.push(`| Model | Turns | Total Tokens | Cache Hit | Cost | Err/Abort |`);
       lines.push(`| --- | ---: | ---: | ---: | ---: | ---: |`);
       for (const m of data.byModel.slice(0, 10)) {
-        lines.push(`| \`${m.key}\` | ${m.turns} | ${fmtTok(m.totalTokens)} | ${fmtPct(m.cacheHitRate)} | ${fmtUsd(m.costTotal)} | ${m.errorTurns}/${m.abortedTurns} |`);
+        const advCalls = m.advisorCalls ?? 0;
+        const modelLabel =
+          advCalls > 0 && m.turns === 0
+            ? `\`${m.key}\` [Advisor]`
+            : advCalls > 0
+              ? `\`${m.key}\` [+Advisor]`
+              : `\`${m.key}\``;
+        const turnsLabel =
+          advCalls > 0 && m.turns === 0
+            ? `${advCalls} (adv)`
+            : advCalls > 0
+              ? `${m.turns}+${advCalls}`
+              : `${m.turns}`;
+        lines.push(`| ${modelLabel} | ${turnsLabel} | ${fmtTok(m.totalTokens)} | ${fmtPct(m.cacheHitRate)} | ${fmtUsd(m.costTotal)} | ${m.errorTurns}/${m.abortedTurns} |`);
       }
       lines.push("");
     }

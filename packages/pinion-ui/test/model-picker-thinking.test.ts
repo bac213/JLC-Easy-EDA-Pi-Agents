@@ -311,4 +311,117 @@ describe("ModelPicker reasoning effort", () => {
       root?.unmount();
     });
   });
+
+  test("organizes multi-provider catalogs with a provider filter dropdown and collapsible provider groups", async () => {
+    clearDomGlobals();
+    const win = installDom();
+    activeWin = win;
+    const doc = win.document as unknown as Document;
+
+    const models: PiModel[] = [
+      { id: "MiniMax-M3.1-Flash", name: "MiniMax-M3.1-Flash", provider: "minimax-cn-coding-plan" },
+      { id: "DeepSeek-Flash", name: "DeepSeek V4.1 Flash", provider: "minimax-cn-coding-plan" },
+      { id: "MiniMax-M4", name: "MiniMax-M4", provider: "minimax-cn-coding-plan" },
+      { id: "xai/grok-4.7", name: "Grok 4.7 (Vertex global)", provider: "vertex-xai" },
+      { id: "google/gemma-4-26b", name: "Gemma 4 26B", provider: "vertex-google-maas" },
+      { id: "deepseek-v4.1-flash", name: "DeepSeek Flash", provider: "opencode-go" },
+      { id: "qwen3.8-max", name: "Qwen3.8 Max", provider: "opencode-go" },
+      { id: "kimi-k2.5", name: "Kimi K2.5", provider: "opencode-go" },
+      { id: "glm-5", name: "GLM-5", provider: "opencode-go" },
+    ];
+    const picked: PiModel[] = [];
+
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+
+    let root: ReturnType<typeof createRoot> | null = null;
+    const reactDom = await loadReactDom();
+    await act(async () => {
+      root = reactDom.createRoot(container as unknown as Element);
+      root.render(
+        createElement(ModelPicker, {
+          models,
+          current: models[1], // DeepSeek-Flash under minimax-cn-coding-plan
+          thinkingLevels: ["off", "low", "high"],
+          onPick: (m) => picked.push(m),
+        }),
+      );
+    });
+
+    const trigger = doc.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    // Smart default on large multi-provider catalog (>8 models): only active provider is expanded
+    const minimaxHeader = doc.querySelector('[data-provider-header="minimax-cn-coding-plan"]') as HTMLButtonElement;
+    const xaiHeader = doc.querySelector('[data-provider-header="vertex-xai"]') as HTMLButtonElement;
+    const opencodeHeader = doc.querySelector('[data-provider-header="opencode-go"]') as HTMLButtonElement;
+    expect(minimaxHeader.getAttribute("aria-expanded")).toBe("true");
+    expect(xaiHeader.getAttribute("aria-expanded")).toBe("false");
+    expect(opencodeHeader.getAttribute("aria-expanded")).toBe("false");
+    expect(doc.querySelectorAll("[data-row]").length).toBe(3);
+
+    // Click collapsed provider header to expand it in place
+    await act(async () => {
+      xaiHeader.click();
+    });
+    expect(xaiHeader.getAttribute("aria-expanded")).toBe("true");
+    expect(doc.body.textContent).toContain("Grok 4.7 (Vertex global)");
+    expect(doc.querySelectorAll("[data-row]").length).toBe(4);
+
+    // Use top Provider Filter dropdown to jump directly to opencode-go
+    const filterTrigger = doc.querySelector("[data-provider-filter-trigger]") as HTMLButtonElement;
+    expect(filterTrigger).toBeTruthy();
+    await act(async () => {
+      filterTrigger.click();
+    });
+    const filterMenu = doc.querySelector("[data-provider-filter-menu]") as HTMLElement;
+    expect(filterMenu).toBeTruthy();
+    const opencodeOpt = doc.querySelector('[data-provider-option="opencode-go"]') as HTMLButtonElement;
+    expect(opencodeOpt).toBeTruthy();
+    await act(async () => {
+      opencodeOpt.click();
+    });
+    // Only opencode-go's 4 models are visible and auto-expanded
+    expect(doc.querySelectorAll("[data-row]").length).toBe(4);
+    expect(doc.body.textContent).toContain("Qwen3.8 Max");
+    expect(doc.querySelector('[data-provider-header="vertex-xai"]')).toBeNull();
+
+    // Clear provider filter back to All Providers
+    const clearBtn = doc.querySelector("[data-provider-filter-clear]") as HTMLButtonElement;
+    expect(clearBtn).toBeTruthy();
+    await act(async () => {
+      clearBtn.click();
+    });
+    expect(doc.querySelector('[data-provider-header="vertex-xai"]')).toBeTruthy();
+
+    // Expand all / Collapse all toggle
+    const expandAllBtn = doc.querySelector("[data-provider-expand-all]") as HTMLButtonElement;
+    await act(async () => {
+      expandAllBtn.click();
+    });
+    expect(doc.querySelectorAll("[data-row]").length).toBe(9);
+    await act(async () => {
+      (doc.querySelector("[data-provider-expand-all]") as HTMLButtonElement).click();
+    });
+    expect(doc.querySelectorAll("[data-row]").length).toBe(0);
+
+    // Expand vertex-xai and pick Grok 4.7
+    await act(async () => {
+      (doc.querySelector('[data-provider-header="vertex-xai"]') as HTMLButtonElement).click();
+    });
+    const grokBtn = Array.from(doc.querySelectorAll("[data-row] button")).find((b) =>
+      (b.textContent ?? "").includes("Grok 4.7"),
+    ) as HTMLButtonElement;
+    expect(grokBtn).toBeTruthy();
+    await act(async () => {
+      grokBtn.click();
+    });
+    expect(picked.map((m) => m.id)).toEqual(["xai/grok-4.7"]);
+
+    await act(async () => {
+      root?.unmount();
+    });
+  });
 });

@@ -80,6 +80,7 @@ export const TOOL_LABEL_ZH: Readonly<Record<string, string>> = {
   eda_pcb_tool_spec: "读取 PCB 脚本工具库调用契约与参数 Schema（L2）",
   eda_pcb_tool_run: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",
   eda_pcb_tool_save: "校验并沉淀可复用沙盒/CLI 脚本入 PCB 脚本工具库",
+  eda_eco_pin_swap: "PCB↔原理图 等价引脚/排阻通道交换 ECO",
 };
 
 /** 返回中文工具名；未收录（内置工具如 read/bash 等）返回 undefined，调用方回退到英文原名。 */

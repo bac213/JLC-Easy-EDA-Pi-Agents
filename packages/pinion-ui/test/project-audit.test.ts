@@ -314,6 +314,288 @@ describe("Project Audit JSONL parser & cached scanner", () => {
     expect(md).toContain("eda_pcb_tool_run");
     expect(md).toContain("deepseek-v4.1-flash");
   });
+
+  test("counts type:usage advisor entries (proactive + tool mode) into totals/models/days without double-counting, preserves primaryModel, and invalidates v1 disk cache", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pinion-audit-advisor-"));
+    tempDirs.push(tmpRoot);
+
+    const piHome = path.join(tmpRoot, "pi-home");
+    const wsPcb = path.join(tmpRoot, "ws-nfc");
+    const sessDir = path.join(piHome, "sessions", "proj-nfc");
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.mkdirSync(wsPcb, { recursive: true });
+    fs.writeFileSync(
+      path.join(wsPcb, ".eda-project.json"),
+      JSON.stringify({ name: "NFC 节点板" }),
+      "utf8",
+    );
+
+    const now = Date.parse("2026-12-31T10:00:00.000Z");
+    const logLines = [
+      JSON.stringify({ type: "session", id: "adv-real-1", cwd: wsPcb, timestamp: "2026-12-31T08:00:00.000Z" }),
+      JSON.stringify({ type: "session_info", name: "[PCB编排] NFC 节点板", timestamp: "2026-12-31T08:00:01.000Z" }),
+      // Main assistant turn (10,000 tokens, $0.01)
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-31T08:01:00.000Z",
+        message: {
+          role: "assistant",
+          provider: "opencode-go",
+          model: "deepseek-v4.1-flash",
+          stopReason: "toolUse",
+          durationMs: 3200,
+          timestamp: Date.parse("2026-12-31T08:01:00.000Z"),
+          usage: {
+            input: 2000,
+            cacheRead: 7500,
+            cacheWrite: 0,
+            output: 500,
+            totalTokens: 10000,
+            cost: { input: 0.004, cacheRead: 0.002, cacheWrite: 0, output: 0.004, total: 0.01 },
+          },
+        },
+      }),
+      // Cancelled 0-token advisor usage (no custom_message follows)
+      JSON.stringify({
+        type: "usage",
+        timestamp: "2026-12-31T08:01:10.000Z",
+        kind: "advisor",
+        provider: "minimax-cn-coding-plan",
+        model: "MiniMax-M4",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        note: "compaction:cancelled",
+      }),
+      // Proactive advisor usage + paired custom_message 2ms later (52,000 tokens, $0.05)
+      JSON.stringify({
+        type: "usage",
+        timestamp: "2026-12-31T08:02:00.000Z",
+        kind: "advisor",
+        provider: "minimax-cn-coding-plan",
+        model: "MiniMax-M4",
+        usage: {
+          input: 8000,
+          cacheRead: 42000,
+          cacheWrite: 500,
+          output: 1500,
+          reasoning: 600,
+          totalTokens: 52000,
+          cost: { input: 0.02, cacheRead: 0.01, cacheWrite: 0.005, output: 0.015, total: 0.05 },
+        },
+        note: "stall:advice",
+      }),
+      JSON.stringify({
+        type: "custom_message",
+        customType: "eda.advisor.review",
+        timestamp: "2026-12-31T08:02:00.002Z",
+        content: "<advisor-review>\n<advice>先拆阻挡线再重布 NFC_ANT</advice>\n</advisor-review>",
+        details: {
+          version: 1,
+          outcome: "advice",
+          triggerReason: "stall",
+          providerId: "minimax-cn-coding-plan",
+          modelId: "MiniMax-M4",
+          durationMs: 14500,
+          inputTokens: 50500,
+          cacheReadTokens: 42000,
+          outputTokens: 1500,
+        },
+      }),
+      // Tool-mode eda_advisor usage + paired toolResult (10,400 tokens, $0.08)
+      JSON.stringify({
+        type: "usage",
+        timestamp: "2026-12-31T08:03:00.000Z",
+        kind: "advisor",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        usage: {
+          input: 3000,
+          cacheRead: 7000,
+          cacheWrite: 0,
+          output: 400,
+          totalTokens: 10400,
+          cost: { input: 0.04, cacheRead: 0.01, cacheWrite: 0, output: 0.03, total: 0.08 },
+        },
+        note: "tool:advice",
+      }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-31T08:03:00.005Z",
+        message: {
+          role: "toolResult",
+          toolName: "eda_advisor",
+          isError: false,
+          timestamp: Date.parse("2026-12-31T08:03:00.005Z"),
+          content: [{ type: "text", text: "旋转 C21 90° 可直接打通走廊。" }],
+          details: {
+            version: 1,
+            outcome: "advice",
+            triggerReason: "tool",
+            providerId: "anthropic",
+            modelId: "claude-opus-4-6",
+            durationMs: 6200,
+            inputTokens: 10000,
+            cacheReadTokens: 7000,
+            outputTokens: 400,
+          },
+        },
+      }),
+    ].join("\n");
+
+    const jsonlPath = path.join(sessDir, "2026-12-31_adv-real-1.jsonl");
+    fs.writeFileSync(jsonlPath, logLines, "utf8");
+    const stat = fs.statSync(jsonlPath);
+
+    // Seed a stale version-1 disk cache that omitted advisor tokens; scanner must discard it
+    fs.writeFileSync(
+      path.join(piHome, AUDIT_STATS_CACHE_FILENAME),
+      JSON.stringify({
+        version: 1,
+        updatedAt: now - 1000,
+        entries: {
+          [jsonlPath.replace(/\\/g, "/").toLowerCase()]: {
+            filePath: jsonlPath,
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            totalTokens: 10000,
+            models: {},
+            tools: {},
+            byDay: {},
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const res = scanProjectAudit({ piHomeDir: piHome, nowMs: now });
+    expect(res.cacheMisses).toBe(1);
+    expect(res.cacheHits).toBe(0);
+
+    // Totals include main (10,000) + MiniMax-M4 advisor (52,000) + Opus advisor (10,400) = 72,400 (zero double-counting)
+    expect(res.summary.totalTokens).toBe(72_400);
+    expect(res.summary.freshInputTokens).toBe(13_000);
+    expect(res.summary.cacheReadTokens).toBe(56_500);
+    expect(res.summary.cacheWriteTokens).toBe(500);
+    expect(res.summary.outputTokens).toBe(2_400);
+    expect(res.summary.reasoningTokens).toBe(600);
+    expect(res.summary.costTotal).toBeCloseTo(0.14, 6);
+
+    // Dedicated advisor breakdown
+    expect(res.summary.advisorReviews).toBe(2);
+    expect(res.summary.advisorAdviceCount).toBe(2);
+    expect(res.summary.advisorFreshInputTokens).toBe(11_000);
+    expect(res.summary.advisorInputTokens).toBe(60_500);
+    expect(res.summary.advisorCacheReadTokens).toBe(49_000);
+    expect(res.summary.advisorCacheWriteTokens).toBe(500);
+    expect(res.summary.advisorOutputTokens).toBe(1_900);
+    expect(res.summary.advisorTotalTokens).toBe(62_400);
+    expect(res.summary.advisorCostTotal).toBeCloseTo(0.13, 6);
+    expect(res.summary.advisorCacheHitRate).toBeCloseTo(49_000 / 60_500, 5);
+
+    // All 3 models appear in byModel and shares sum to 100%
+    expect(res.byModel).toHaveLength(3);
+    const totalShare = res.byModel.reduce((acc, m) => acc + m.shareOfTokens, 0);
+    expect(totalShare).toBeCloseTo(1, 5);
+
+    const mMiniMax = res.byModel.find((m) => m.key === "minimax-cn-coding-plan/MiniMax-M4");
+    expect(mMiniMax).toBeDefined();
+    expect(mMiniMax?.turns).toBe(0);
+    expect(mMiniMax?.advisorCalls).toBe(2);
+    expect(mMiniMax?.abortedTurns).toBe(1);
+    expect(mMiniMax?.totalTokens).toBe(52_000);
+    expect(mMiniMax?.advisorTokens).toBe(52_000);
+    expect(mMiniMax?.avgTurnMs).toBe(14_500);
+    expect(mMiniMax?.costTotal).toBeCloseTo(0.05, 6);
+
+    const mOpus = res.byModel.find((m) => m.key === "anthropic/claude-opus-4-6");
+    expect(mOpus).toBeDefined();
+    expect(mOpus?.turns).toBe(0);
+    expect(mOpus?.advisorCalls).toBe(1);
+    expect(mOpus?.totalTokens).toBe(10_400);
+    expect(mOpus?.avgTurnMs).toBe(6_200);
+    expect(mOpus?.costTotal).toBeCloseTo(0.08, 6);
+
+    // Primary session model stays on the main assistant model (not overwritten by advisor)
+    expect(res.sessions[0]?.primaryModel).toBe("opencode-go/deepseek-v4.1-flash");
+    expect(res.sessions[0]?.totalTokens).toBe(72_400);
+    expect(res.sessions[0]?.advisorReviews).toBe(2);
+    expect(res.sessions[0]?.advisorTotalTokens).toBe(62_400);
+
+    // Project, role, and daily rollups all include advisor usage
+    expect(res.projects[0]?.totalTokens).toBe(72_400);
+    expect(res.projects[0]?.advisorTotalTokens).toBe(62_400);
+    expect(res.byRole[0]?.totalTokens).toBe(72_400);
+    expect(res.byRole[0]?.advisorTotalTokens).toBe(62_400);
+    expect(res.dailyTrend[0]?.totalTokens).toBe(72_400);
+    expect(res.dailyTrend[0]?.advisorTotalTokens).toBe(62_400);
+
+    // Persisted cache upgraded to version 2
+    const diskCache = JSON.parse(
+      fs.readFileSync(path.join(piHome, AUDIT_STATS_CACHE_FILENAME), "utf8"),
+    ) as { version: number };
+    expect(diskCache.version).toBe(2);
+
+    // Markdown report includes advisor usage row & [顾问] model tag
+    const mdZh = buildAuditMarkdownReport(res, true);
+    expect(mdZh).toContain("顾问模型用量 (Advisor)");
+    expect(mdZh).toContain("`minimax-cn-coding-plan/MiniMax-M4` [顾问]");
+    expect(mdZh).toContain("`anthropic/claude-opus-4-6` [顾问]");
+  });
+
+  test("falls back to eda.advisor.review details when legacy JSONL has no type:usage line", () => {
+    const legacyLines = [
+      JSON.stringify({ type: "session", id: "legacy-adv", cwd: "E:\\demo\\legacy", timestamp: "2026-12-30T10:00:00.000Z" }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-30T10:01:00.000Z",
+        message: {
+          role: "assistant",
+          provider: "opencode-go",
+          model: "deepseek-v4.1-flash",
+          stopReason: "stop",
+          timestamp: Date.parse("2026-12-30T10:01:00.000Z"),
+          usage: { input: 1000, cacheRead: 2000, output: 300, totalTokens: 3300, cost: { total: 0.01 } },
+        },
+      }),
+      JSON.stringify({
+        type: "custom_message",
+        customType: "eda.advisor.review",
+        timestamp: "2026-12-30T10:02:00.000Z",
+        details: {
+          version: 1,
+          outcome: "advice",
+          triggerReason: "steps",
+          providerId: "anthropic",
+          modelId: "claude-opus-4-6",
+          durationMs: 4100,
+          inputTokens: 12000,
+          cacheReadTokens: 9000,
+          outputTokens: 250,
+        },
+      }),
+    ].join("\n");
+
+    const rec = parseSessionJsonlText(legacyLines, {
+      filePath: "legacy.jsonl",
+      mtimeMs: Date.parse("2026-12-30T10:02:00.000Z"),
+      size: legacyLines.length,
+    });
+    expect(rec.totalTokens).toBe(3300 + 12250);
+    expect(rec.freshInputTokens).toBe(1000 + 3000);
+    expect(rec.cacheReadTokens).toBe(2000 + 9000);
+    expect(rec.outputTokens).toBe(300 + 250);
+    expect(rec.advisorReviews).toBe(1);
+    expect(rec.advisorTotalTokens).toBe(12250);
+    expect(rec.models["anthropic/claude-opus-4-6"]?.advisorCalls).toBe(1);
+    expect(rec.models["anthropic/claude-opus-4-6"]?.totalTokens).toBe(12250);
+    expect(rec.models["anthropic/claude-opus-4-6"]?.durationMs).toBe(4100);
+  });
 });
 
 describe("ProjectAuditSection UI", () => {
@@ -361,6 +643,16 @@ describe("ProjectAuditSection UI", () => {
         turnSuccessRate: 61 / 64,
         circuitBreakerCount: 1,
         compactionCount: 0,
+        advisorReviews: 12,
+        advisorAdviceCount: 9,
+        advisorFreshInputTokens: 60_000,
+        advisorInputTokens: 260_000,
+        advisorCacheReadTokens: 200_000,
+        advisorCacheWriteTokens: 0,
+        advisorOutputTokens: 15_000,
+        advisorTotalTokens: 275_000,
+        advisorCostTotal: 0.35,
+        advisorCacheHitRate: 200_000 / 260_000,
         totalDurationMs: 128_000,
         avgTurnMs: 2000,
         freshInputTokens: 200_000,
@@ -427,15 +719,36 @@ describe("ProjectAuditSection UI", () => {
           errorTurns: 2,
           abortedTurns: 1,
           avgTurnMs: 2000,
-          freshInputTokens: 200_000,
-          cacheReadTokens: 1_100_000,
+          freshInputTokens: 140_000,
+          cacheReadTokens: 900_000,
           cacheWriteTokens: 50_000,
-          outputTokens: 150_000,
+          outputTokens: 135_000,
           reasoningTokens: 45_000,
-          totalTokens: 1_500_000,
-          cacheHitRate: 0.815,
-          costTotal: 1.25,
-          shareOfTokens: 1,
+          totalTokens: 1_225_000,
+          cacheHitRate: 0.825,
+          costTotal: 0.9,
+          shareOfTokens: 1_225_000 / 1_500_000,
+        },
+        {
+          key: "minimax-cn-coding-plan/MiniMax-M4",
+          provider: "minimax-cn-coding-plan",
+          model: "MiniMax-M4",
+          turns: 0,
+          advisorCalls: 12,
+          advisorTokens: 275_000,
+          advisorCostTotal: 0.35,
+          errorTurns: 0,
+          abortedTurns: 1,
+          avgTurnMs: 14_200,
+          freshInputTokens: 60_000,
+          cacheReadTokens: 200_000,
+          cacheWriteTokens: 0,
+          outputTokens: 15_000,
+          reasoningTokens: 0,
+          totalTokens: 275_000,
+          cacheHitRate: 200_000 / 260_000,
+          costTotal: 0.35,
+          shareOfTokens: 275_000 / 1_500_000,
         },
       ],
       byRole: [
@@ -471,6 +784,9 @@ describe("ProjectAuditSection UI", () => {
           abortedTurns: 1,
           errorTurns: 0,
           circuitBreakerCount: 1,
+          advisorReviews: 3,
+          advisorTotalTokens: 75_000,
+          advisorCostTotal: 0.08,
           durationMs: 25_000,
           totalTokens: 320_000,
           cacheHitRate: 0.84,
@@ -501,12 +817,15 @@ describe("ProjectAuditSection UI", () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
 
-    // Overview KPIs & project rollup
+    // Overview KPIs, advisor usage strip & project rollup
     let text = doc.body.textContent ?? "";
     expect(text).toContain("项目审计与运行数据");
     expect(text).toContain("95.0%");
     expect(text).toContain("1.5M");
+    expect(text).toContain("含顾问 275.0k (12 次)");
     expect(text).toContain("$1.25");
+    expect(text).toContain("含顾问费用 $0.35");
+    expect(text).toContain("顾问模型 (Advisor)");
     expect(text).toContain("高精度温湿度传感器");
     expect(text).toContain("BudgetExceeded");
 
@@ -524,7 +843,7 @@ describe("ProjectAuditSection UI", () => {
 
     // Switch to Models & Roles tab
     const modelsBtn = Array.from(doc.querySelectorAll("button")).find((b) =>
-      (b.textContent ?? "").includes("模型与角色 (1)"),
+      (b.textContent ?? "").includes("模型与角色 (2)"),
     );
     expect(modelsBtn).toBeTruthy();
     await act(async () => {
@@ -532,6 +851,8 @@ describe("ProjectAuditSection UI", () => {
     });
     text = doc.body.textContent ?? "";
     expect(text).toContain("deepseek-v4.1-flash");
+    expect(text).toContain("MiniMax-M4");
+    expect(text).toContain("顾问");
     expect(text).toContain("SCH 脚本");
 
     // Switch to Sessions tab
@@ -544,6 +865,7 @@ describe("ProjectAuditSection UI", () => {
     });
     text = doc.body.textContent ?? "";
     expect(text).toContain("[脚本] T1-power");
+    expect(text).toContain("顾问 3次·75.0k");
 
     await act(async () => {
       root?.unmount();

@@ -87,7 +87,10 @@ export function buildPcbDispatchBrief(
         lines.push(`- 可动热区器件清单 (${opts.refs.length})：${opts.refs.join(", ")}`);
       }
       lines.push(
-        "- 请直接调 `eda_pcb_tool_run(mode=\"tool\", tool_id=\"place.rework_region\", params={ refs: [...], moves: [...], ripup_mode: \"region_clip\", auto_spread_from_anchor_mm?, auto_legalize? }, apply=false)` 在带真实实板邻居与已有走线的原地沙盘里大胆拆封死旧线、批量调布局/翻面（双面板允许时）并联合 3D 重布；",
+        "- 请直接调 `eda_pcb_tool_run(mode=\"tool\", tool_id=\"place.rework_region\", params={ refs: [...], moves: [...], ripup_mode: \"region_clip\", auto_spread_from_anchor_mm?, auto_legalize? }, apply=false)` 在带真实实板邻居与已有走线的原地沙盘里大胆拆封死旧线、批量调布局/翻面（双面板允许时）并联合 3D 重布（热区单次尽量聚焦 `<= 12` 颗拥堵核心器件以提速）；",
+      );
+      lines.push(
+        "- 若怀疑是被外围前序走线挡路而非纯器件拥挤，也可在纯沙箱内调 `eda_pcb_tool_run(mode=\"tool\", tool_id=\"route.joint_reroute\", params={ target_nets: [...] }, apply=false)` 验证拆挡路网后能否通（严禁传 `apply=true`）；",
       );
       lines.push(
         "- 收敛（4~8 轮内）后请简洁回报结构化分诊结论：`triage_status`（`solved` + 可直接落盘的 `staged_id` / `boundary_blocked` + `blocking_outside_nets` 建议扩区 / `physically_infeasible` + 几何证据），随后结束本轮自动回调 `pcb_floorplan`。",
@@ -97,6 +100,9 @@ export function buildPcbDispatchBrief(
       if (opts.refs && opts.refs.length > 0) {
         lines.push(`- 器件清单 (${opts.refs.length})：${opts.refs.join(", ")}`);
       }
+      lines.push(
+        "- 若本模块含 ≥3 颗多脚 IC（逻辑阵列/计数器/译码器/驱动器/存储排），优先使用 `strategy=\"block.ic_bus_bank\"`（或省略由引擎自动选型），它会自动按信号流分排与 1D 质心排布、翻转 0°/180° 引脚面、留足行间布线街道并将退耦阻容离街排布；如补充要求中指定了上下游相邻模块方位，可传 `params={ port_side_hints: { north?: [...], south?: [...] } }` 对齐出线面。",
+      );
       lines.push("- 完成后简洁汇报最终尺寸、`fill_ratio`、四向出线口、预览布线与 `Micro-Judge` 结论并结束本轮。");
     }
   } else if (role === "pcb_handoff") {

@@ -1,4 +1,9 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { eq } from "drizzle-orm";
 import { control } from "@/lib/control";
+import { getDb } from "@/lib/db";
+import { sessions as sessionsTable } from "@/lib/db/schema";
 import { getLiveClient, getPendingDialogs, subscribe } from "@/lib/pi/manager";
 import type { PiEvent } from "@/lib/pi/types";
 
@@ -85,6 +90,30 @@ export interface ArtifactCallbackPayload {
   dispatchQueue?: PcbDispatchQueueHint[];
 }
 
+export interface LatestReviewContractSubmission {
+  round?: number;
+  review_stage?: "land_placement" | "electrical_signoff" | "final_export";
+  verdict?: string;
+  recommended_scope?: string;
+  staged_id?: string;
+  copper_revision?: number;
+  silk_revision?: number;
+  summary?: string;
+  open_blockers?: ArtifactCallbackPayload["openBlockers"];
+  waived_items?: unknown[];
+  gate_snapshot?: Record<string, string>;
+  submitted_at?: string;
+}
+
+export interface LatestReviewContractSnapshot {
+  copper_revision?: number;
+  silk_revision?: number;
+  latest_submission?: LatestReviewContractSubmission;
+  rounds?: LatestReviewContractSubmission[];
+  contractJsonPath?: string;
+  reportMdPath?: string;
+}
+
 export interface ParentWakeupDeps {
   isChildLive?: (childId: string) => boolean;
   getChildProcessState?: (childId: string) => ChildProcessState;
@@ -92,6 +121,11 @@ export interface ParentWakeupDeps {
   subscribeChild?: (childId: string, fn: (ev: PiEvent) => void) => () => void;
   getChildLastReply?: (childId: string) => Promise<string | null>;
   promptParent?: (parentId: string, message: string) => Promise<void>;
+  readLatestReviewContract?: (
+    childSessionId: string,
+    payload: ArtifactCallbackPayload,
+  ) => Promise<LatestReviewContractSnapshot | null> | LatestReviewContractSnapshot | null;
+  nowMs?: () => number;
   fallbackDelayMs?: number;
   /** Grace window after `agent_settled` to absorb transient CoT 32k circuit-breaker / prefill-400 auto-reruns (~50ms). */
   settleDebounceMs?: number;
@@ -198,8 +232,14 @@ export function buildParentWakeupPrompt(
     payload.gateAction === "silkscreen_landed" ||
     payload.gateAction === "silkscreen_feedback";
 
+  const isScriptBlockedCallback =
+    payload.role === "script" &&
+    (payload.gateAction === "script_blocked" || payload.newStatus === "blocked");
+
   const lines: string[] = [
-    `【系统自动回调】${roleLabel}已完成本轮处理，现自动唤醒主会话进行验收与下游推进：`,
+    isScriptBlockedCallback
+      ? `【系统自动回调 · 施工阻塞上报】${roleLabel}在蓝图/门禁校验处受阻（脚本无权自行修改蓝图），现自动唤醒主会话由编排裁决并修正：`
+      : `【系统自动回调】${roleLabel}已完成本轮处理，现自动唤醒主会话进行验收与下游推进：`,
     payload.role === "audit" && !payload.gateAction
       ? `- 审计范围：${payload.auditScope === "project" ? "全工程整体审计" : `图页完工审计${payload.targetPage ? ` (${payload.targetPage})` : ""}`}`
       : isPcbCallback && payload.moduleId
@@ -215,7 +255,9 @@ export function buildParentWakeupPrompt(
           ? `- 审计结论：${payload.verdict ?? payload.newStatus ?? "pass_with_warnings"}`
           : payload.role === "library"
             ? `- 建库结论：自定义工程库器件已校验落盘并回填 circuit.yaml`
-            : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
+            : isScriptBlockedCallback
+              ? `- 阻塞状态：blocked${payload.verdict && payload.verdict !== "blocked" ? `（类别：${payload.verdict}）` : ""}（任务仍保持 scripting，未标记 completed）`
+              : `- 任务状态：${payload.newStatus ?? (payload.role === "selection" ? "selection_review" : "completed")}`,
   ];
 
   if (payload.pendingModules && payload.pendingModules.length > 0) {
@@ -351,7 +393,7 @@ export function buildParentWakeupPrompt(
         const needsCheck = payload.verdict && payload.verdict !== "pass";
         lines.push(
           `局部拼块 \`${modId}\` 已落盘至 \`.eda-agent/pcb-blocks/${modId}.json\`${needsCheck ? `（状态：\`${payload.verdict}\`，请先核查摘要中的碰撞/Micro-Judge 提示，按需 \`subsession(action="message", session_id="${payload.childSessionId}", ...)\` 指导返工或亲自 \`eda_pcb_block_build\` 微调）` : "（已收敛）"}。` +
-            `请调 \`eda_pcb_block_build(action="list")\` / \`subsession(action="status")\` 检查其余模块；齐备后直接 \`eda_pcb_block_pack\` 拼板。`,
+            `请调 \`eda_pcb_block_build(action="list")\` / \`subsession(action="status")\` 检查其余模块与各块实际的 \`active_variant_id\` / \`variants\`（调 \`select_variant\` 前须以 list 返回的真实变体名为准）；齐备后直接 \`eda_pcb_block_pack\` 拼板。`,
         );
       } else if (payload.gateAction === "layout_feedback" || payload.gateAction === "fail_local") {
         lines.push(
@@ -477,6 +519,15 @@ export function buildParentWakeupPrompt(
           `若发现 P0 电气错线、缺件或单模块内部穿模需拆线重画，请按报告指明的归属 \`task_id\` 定向通过 \`subsession(action="message")\` 或 \`dispatch\` 安排 \`script\` / \`selection\` 返工，派发后立即结束本轮等待自动回调。`,
       );
     }
+  } else if (isScriptBlockedCallback) {
+    lines.push(
+      `⚠️ 脚本施工子会话已按规程将蓝图/门禁问题自动上报给编排（未打断用户），请由主会话直接核实并解决：` +
+        `先用 \`read\` 核对 \`.eda-agent/modules/${payload.taskId}/circuit.yaml\` 与 \`design.md\` 末尾阻塞记录，必要时调 \`eda_query\` / \`eda_netlist_query\` 核实立创库真实引脚定义：` +
+        `\n1. **蓝图网表/引脚写反或端口错漏（BOM 器件不变）**：直接调 \`eda_sync_module_blueprint(task_id="${payload.taskId}", patch={...})\` 修正 \`circuit.yaml\`，随即调 \`subsession(action="message", session_id="${payload.childSessionId}", prompt="蓝图已修正（...），请先调用 eda_sch_place(block_action='status') 同步最新蓝图后再继续补线与剩余分块施工")\` 唤醒原脚本继续（工具会自动同步新蓝图哈希与 wiring，不再死锁）；` +
+        `\n2. **选型缺料 / 封装器件错误 / 需增删替换 BOM**：派发 \`selection\` 返工或 \`library\` 补建库修正后再继续（若画布上旧器件已落盘需换料，修正后用 \`dispatch(..., rework=true)\` 或先说明清理旧件）；` +
+        `\n3. 仅当存在无法由数据手册与库引脚唯一判定的用户需求/架构权衡时，才由主会话调 \`ask_user\` 请用户拍板。` +
+        `\n处理完毕并下发指令后立即结束本轮等待自动回调，严禁轮询。`,
+    );
   } else {
     lines.push(
       `请用 \`read\` 核对 \`.eda-agent/modules/${payload.taskId}/design.md\` 末尾施工验收记录（必要时可调 \`eda_schematic_summary\` 或 \`eda_netlist_query\` 抽查），` +
@@ -489,6 +540,98 @@ export function buildParentWakeupPrompt(
 
 const DEFAULT_FALLBACK_MS = 45_000;
 const DEFAULT_SETTLE_DEBOUNCE_MS = 600;
+const FRESH_REVIEW_SUBMISSION_WINDOW_MS = 120_000;
+
+async function readContractFileSafe(jsonPath: string): Promise<LatestReviewContractSnapshot | null> {
+  try {
+    const text = await fs.readFile(jsonPath, "utf8");
+    const parsed = JSON.parse(text) as LatestReviewContractSnapshot;
+    if (!parsed || typeof parsed !== "object") return null;
+    const reportCandidate = path.join(path.dirname(jsonPath), "pcb-review-report.md");
+    const hasReport = await fs
+      .access(reportCandidate)
+      .then(() => true)
+      .catch(() => false);
+    return {
+      ...parsed,
+      contractJsonPath: jsonPath,
+      ...(hasReport ? { reportMdPath: reportCandidate } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function defaultReadLatestReviewContract(
+  childSessionId: string,
+  payload: ArtifactCallbackPayload,
+): Promise<LatestReviewContractSnapshot | null> {
+  const rawContractPath = payload.contractJsonPath?.trim();
+  if (rawContractPath && path.isAbsolute(rawContractPath)) {
+    const direct = await readContractFileSafe(rawContractPath);
+    if (direct) return direct;
+  }
+
+  let resolvedCwd: string | null = null;
+  try {
+    const db = await getDb();
+    const childRow = db
+      .select({ cwd: sessionsTable.cwd })
+      .from(sessionsTable)
+      .where(eq(sessionsTable.id, childSessionId))
+      .get();
+    if (childRow?.cwd?.trim()) {
+      resolvedCwd = childRow.cwd.trim();
+    } else if (payload.parentSessionId?.trim()) {
+      const parentRow = db
+        .select({ cwd: sessionsTable.cwd })
+        .from(sessionsTable)
+        .where(eq(sessionsTable.id, payload.parentSessionId.trim()))
+        .get();
+      if (parentRow?.cwd?.trim()) {
+        resolvedCwd = parentRow.cwd.trim();
+      }
+    }
+  } catch {
+    // Non-fatal in minimal unit-test environments
+  }
+
+  const candidates: string[] = [];
+  if (resolvedCwd) {
+    if (rawContractPath && !path.isAbsolute(rawContractPath)) {
+      candidates.push(path.resolve(resolvedCwd, rawContractPath));
+    }
+    candidates.push(path.join(resolvedCwd, ".eda-agent", "pcb-review-contract.json"));
+  } else if (rawContractPath && !path.isAbsolute(rawContractPath)) {
+    candidates.push(path.resolve(rawContractPath));
+  }
+
+  for (const candidate of new Set(candidates)) {
+    const parsed = await readContractFileSafe(candidate);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+function resolveContractLatestRound(contract: LatestReviewContractSnapshot | null): number | undefined {
+  if (!contract) return undefined;
+  let latest: number | undefined;
+  if (
+    typeof contract.latest_submission?.round === "number" &&
+    Number.isFinite(contract.latest_submission.round)
+  ) {
+    latest = contract.latest_submission.round;
+  }
+  if (Array.isArray(contract.rounds) && contract.rounds.length > 0) {
+    latest = latest === undefined ? contract.rounds.length : Math.max(latest, contract.rounds.length);
+    for (const r of contract.rounds) {
+      if (typeof r?.round === "number" && Number.isFinite(r.round)) {
+        latest = latest === undefined ? r.round : Math.max(latest, r.round);
+      }
+    }
+  }
+  return latest;
+}
 const ACTIVE_CHILD_STREAM_EVENTS = new Set<string>([
   "agent_start",
   "turn_start",
@@ -536,6 +679,9 @@ export function scheduleParentWakeup(
         { source: "system", chain: [] },
       );
     });
+  const readLatestReviewContract =
+    deps.readLatestReviewContract ?? defaultReadLatestReviewContract;
+  const nowMs = deps.nowMs ?? Date.now;
   const fallbackDelayMs =
     typeof deps.fallbackDelayMs === "number" && deps.fallbackDelayMs >= 0
       ? deps.fallbackDelayMs
@@ -587,15 +733,118 @@ export function scheduleParentWakeup(
     cleanup();
     void (async () => {
       try {
-        const excerpt = await getChildLastReply(payload.childSessionId);
+        let effectivePayload: ArtifactCallbackPayload = payload;
+        const shouldCheckReviewContract =
+          payload.role === "pcb_review" &&
+          (typeof payload.round === "number" ||
+            payload.verdict === "incomplete_no_submit" ||
+            Boolean(deps.readLatestReviewContract));
+
+        if (shouldCheckReviewContract) {
+          let contract: LatestReviewContractSnapshot | null = null;
+          try {
+            contract = await readLatestReviewContract(payload.childSessionId, payload);
+          } catch {
+            contract = null;
+          }
+
+          const latestRound = resolveContractLatestRound(contract);
+          if (
+            typeof effectivePayload.round === "number" &&
+            Number.isFinite(effectivePayload.round) &&
+            typeof latestRound === "number" &&
+            effectivePayload.round < latestRound
+          ) {
+            console.log(
+              `[subsession-callback] skipped stale pcb_review callback for parent=${payload.parentSessionId} child=${payload.childSessionId} (round=${effectivePayload.round} < latestRound=${latestRound})`,
+            );
+            return;
+          }
+
+          if (effectivePayload.verdict === "incomplete_no_submit" && contract) {
+            const latestSub =
+              contract.latest_submission ??
+              (Array.isArray(contract.rounds) && contract.rounds.length > 0
+                ? contract.rounds[contract.rounds.length - 1]
+                : undefined);
+            const submittedAtMs =
+              typeof latestSub?.submitted_at === "string"
+                ? Date.parse(latestSub.submitted_at)
+                : Number.NaN;
+            if (
+              latestSub &&
+              Number.isFinite(submittedAtMs) &&
+              submittedAtMs >= nowMs() - FRESH_REVIEW_SUBMISSION_WINDOW_MS
+            ) {
+              const validStage =
+                latestSub.review_stage === "land_placement" ||
+                latestSub.review_stage === "electrical_signoff" ||
+                latestSub.review_stage === "final_export"
+                  ? latestSub.review_stage
+                  : effectivePayload.reviewStage;
+              effectivePayload = {
+                ...effectivePayload,
+                gateAction: "review_submitted",
+                ...(validStage ? { reviewStage: validStage } : {}),
+                ...(typeof latestSub.verdict === "string" && latestSub.verdict.trim()
+                  ? { verdict: latestSub.verdict.trim() }
+                  : {}),
+                ...(typeof latestSub.recommended_scope === "string" &&
+                latestSub.recommended_scope.trim()
+                  ? { recommendedScope: latestSub.recommended_scope.trim() }
+                  : {}),
+                ...(typeof latestSub.round === "number" && Number.isFinite(latestSub.round)
+                  ? { round: latestSub.round }
+                  : {}),
+                ...(typeof latestSub.copper_revision === "number" &&
+                Number.isFinite(latestSub.copper_revision)
+                  ? { copperRevision: latestSub.copper_revision }
+                  : typeof contract.copper_revision === "number" &&
+                      Number.isFinite(contract.copper_revision)
+                    ? { copperRevision: contract.copper_revision }
+                    : {}),
+                ...(typeof latestSub.silk_revision === "number" &&
+                Number.isFinite(latestSub.silk_revision)
+                  ? { silkRevision: latestSub.silk_revision }
+                  : typeof contract.silk_revision === "number" &&
+                      Number.isFinite(contract.silk_revision)
+                    ? { silkRevision: contract.silk_revision }
+                    : {}),
+                ...(typeof latestSub.summary === "string" && latestSub.summary.trim()
+                  ? { summary: latestSub.summary.trim() }
+                  : {}),
+                ...(Array.isArray(latestSub.open_blockers)
+                  ? { openBlockers: latestSub.open_blockers }
+                  : {}),
+                ...(Array.isArray(latestSub.waived_items)
+                  ? { waivedCount: latestSub.waived_items.length }
+                  : {}),
+                ...(latestSub.gate_snapshot && typeof latestSub.gate_snapshot === "object"
+                  ? { gateSnapshot: latestSub.gate_snapshot }
+                  : {}),
+                ...(contract.contractJsonPath && !effectivePayload.contractJsonPath
+                  ? { contractJsonPath: contract.contractJsonPath }
+                  : {}),
+                ...(contract.reportMdPath && !effectivePayload.reportMdPath
+                  ? { reportMdPath: contract.reportMdPath }
+                  : {}),
+              };
+              console.log(
+                `[subsession-callback] upgraded false incomplete_no_submit to review_submitted (stage=${effectivePayload.reviewStage ?? "?"}, verdict=${effectivePayload.verdict ?? "?"}, round=${effectivePayload.round ?? "?"}) for child=${payload.childSessionId}`,
+              );
+            }
+          }
+        }
+
+        const excerpt = await getChildLastReply(effectivePayload.childSessionId);
         const payloadWithState: ArtifactCallbackPayload = {
-          ...payload,
+          ...effectivePayload,
           processState: resolvedState,
         };
         const msg = buildParentWakeupPrompt(payloadWithState, excerpt, resolvedState);
-        await promptParent(payload.parentSessionId, msg);
+        await promptParent(effectivePayload.parentSessionId, msg);
         console.log(
-          `[subsession-callback] woke parent=${payload.parentSessionId} for task=${payload.taskId} (${payload.role}, state=${resolvedState}) from child=${payload.childSessionId}`,
+          `[subsession-callback] woke parent=${effectivePayload.parentSessionId} for task=${effectivePayload.taskId} (${effectivePayload.role}, state=${resolvedState}) from child=${effectivePayload.childSessionId}`,
         );
       } catch (err) {
         console.error(

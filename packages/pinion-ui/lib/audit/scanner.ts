@@ -28,7 +28,7 @@ import {
 } from "./types";
 
 export const AUDIT_STATS_CACHE_FILENAME = "audit-stats-cache.json";
-const AUDIT_CACHE_VERSION = 1;
+const AUDIT_CACHE_VERSION = 2;
 const LONG_LINE_STRIP_THRESHOLD = 32_768;
 const BASE64_DATA_RE = /"data"\s*:\s*"[^"]{512,}"/g;
 const HEX_HASH_RE = /^[0-9a-f]{32,64}$/i;
@@ -183,9 +183,73 @@ function emptyDaySlice(): AuditDaySlice {
     reasoningTokens: 0,
     totalTokens: 0,
     costTotal: 0,
+    advisorTotalTokens: 0,
+    advisorCostTotal: 0,
     toolCalls: 0,
     toolHardErrors: 0,
     toolSoftErrors: 0,
+  };
+}
+
+function isAdvisorErrorOutcome(outcome: string): boolean {
+  return (
+    outcome === "provider_error" ||
+    outcome === "timed_out" ||
+    outcome === "context_overflow" ||
+    outcome === "model_unavailable"
+  );
+}
+
+function isAdvisorAbortedOutcome(outcome: string): boolean {
+  return outcome === "cancelled" || outcome === "steered";
+}
+
+function extractUsageNumbers(usage: Record<string, unknown> | undefined): {
+  uFresh: number;
+  uCacheRead: number;
+  uCacheWrite: number;
+  uOutput: number;
+  uReasoning: number;
+  uTotal: number;
+  cInput: number;
+  cOutput: number;
+  cCacheRead: number;
+  cCacheWrite: number;
+  cTotal: number;
+} {
+  const costObj =
+    usage?.cost && typeof usage.cost === "object"
+      ? (usage.cost as Record<string, unknown>)
+      : undefined;
+  const uFresh = Math.max(0, toFiniteNumber(usage?.input));
+  const uCacheRead = Math.max(0, toFiniteNumber(usage?.cacheRead));
+  const uCacheWrite = Math.max(0, toFiniteNumber(usage?.cacheWrite));
+  const uOutput = Math.max(0, toFiniteNumber(usage?.output));
+  const uReasoning = Math.max(0, toFiniteNumber(usage?.reasoning));
+  const uTotal = Math.max(
+    0,
+    toFiniteNumber(usage?.totalTokens) || uFresh + uCacheRead + uCacheWrite + uOutput,
+  );
+  const cInput = Math.max(0, toFiniteNumber(costObj?.input));
+  const cOutput = Math.max(0, toFiniteNumber(costObj?.output));
+  const cCacheRead = Math.max(0, toFiniteNumber(costObj?.cacheRead));
+  const cCacheWrite = Math.max(0, toFiniteNumber(costObj?.cacheWrite));
+  const cTotal = Math.max(
+    0,
+    toFiniteNumber(costObj?.total) || cInput + cOutput + cCacheRead + cCacheWrite,
+  );
+  return {
+    uFresh,
+    uCacheRead,
+    uCacheWrite,
+    uOutput,
+    uReasoning,
+    uTotal,
+    cInput,
+    cOutput,
+    cCacheRead,
+    cCacheWrite,
+    cTotal,
   };
 }
 
@@ -212,30 +276,15 @@ export function parseSessionJsonlText(
   let compactionCount = 0;
   let advisorReviews = 0;
   let advisorAdviceCount = 0;
+  let advisorFreshInputTokens = 0;
   let advisorInputTokens = 0;
   let advisorCacheReadTokens = 0;
+  let advisorCacheWriteTokens = 0;
   let advisorOutputTokens = 0;
+  let advisorReasoningTokens = 0;
   let advisorTotalTokens = 0;
+  let advisorCostTotal = 0;
   let durationMs = 0;
-
-  const recordAdvisorReview = (details: unknown) => {
-    advisorReviews += 1;
-    if (!details || typeof details !== "object" || Array.isArray(details)) return;
-    const d = details as Record<string, unknown>;
-    const outcome = typeof d.outcome === "string" ? d.outcome.trim() : "";
-    if (outcome === "advice" || outcome === "truncated") {
-      advisorAdviceCount += 1;
-    }
-    const inTok = Math.max(0, toFiniteNumber(d.inputTokens));
-    const cacheTok = Math.max(0, toFiniteNumber(d.cacheReadTokens));
-    const outTok = Math.max(0, toFiniteNumber(d.outputTokens));
-    // `details.inputTokens` from advisor/engine.ts is total input (already including cacheReadTokens).
-    const totalInput = Math.max(inTok, cacheTok);
-    advisorInputTokens += totalInput;
-    advisorCacheReadTokens += cacheTok;
-    advisorOutputTokens += outTok;
-    advisorTotalTokens += totalInput + outTok;
-  };
   let durationTurns = 0;
 
   let freshInputTokens = 0;
@@ -250,9 +299,203 @@ export function parseSessionJsonlText(
   let costCacheWrite = 0;
   let costTotal = 0;
 
+  let lastAssistantProvider = "";
+  let lastAssistantModel = "";
+
   const models: Record<string, AuditModelSlice> = {};
   const tools: Record<string, AuditToolSlice> = {};
   const byDay: Record<string, AuditDaySlice> = {};
+
+  interface PendingAdvisorUsage {
+    tsMs: number;
+    modelKey: string;
+    totalInput: number;
+    cacheRead: number;
+    output: number;
+    totalTokens: number;
+    hasActivity: boolean;
+    outcomeFromNote: string;
+  }
+  const pendingAdvisorUsages: PendingAdvisorUsage[] = [];
+
+  const ensureModelSlice = (
+    rawProvider: string,
+    rawModel: string,
+  ): { key: string; slice: AuditModelSlice } => {
+    const provider = rawProvider.trim();
+    const model = rawModel.trim();
+    const key = provider && model ? `${provider}/${model}` : model || provider || "unknown";
+    let slice = models[key];
+    if (!slice) {
+      slice = {
+        provider: provider || "unknown",
+        model: model || key,
+        turns: 0,
+        advisorCalls: 0,
+        advisorTokens: 0,
+        advisorCostTotal: 0,
+        errorTurns: 0,
+        abortedTurns: 0,
+        durationMs: 0,
+        durationTurns: 0,
+        freshInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        costInput: 0,
+        costOutput: 0,
+        costCacheRead: 0,
+        costCacheWrite: 0,
+        costTotal: 0,
+      };
+      models[key] = slice;
+    }
+    return { key, slice };
+  };
+
+  const applyUsageToBuckets = (opts: {
+    modelSlice: AuditModelSlice;
+    dayKey: string;
+    u: ReturnType<typeof extractUsageNumbers>;
+    isAdvisor?: boolean;
+  }): void => {
+    const { modelSlice, dayKey, u, isAdvisor } = opts;
+    freshInputTokens += u.uFresh;
+    cacheReadTokens += u.uCacheRead;
+    cacheWriteTokens += u.uCacheWrite;
+    outputTokens += u.uOutput;
+    reasoningTokens += u.uReasoning;
+    totalTokens += u.uTotal;
+    costInput += u.cInput;
+    costOutput += u.cOutput;
+    costCacheRead += u.cCacheRead;
+    costCacheWrite += u.cCacheWrite;
+    costTotal += u.cTotal;
+
+    modelSlice.freshInputTokens += u.uFresh;
+    modelSlice.cacheReadTokens += u.uCacheRead;
+    modelSlice.cacheWriteTokens += u.uCacheWrite;
+    modelSlice.outputTokens += u.uOutput;
+    modelSlice.reasoningTokens += u.uReasoning;
+    modelSlice.totalTokens += u.uTotal;
+    modelSlice.costInput += u.cInput;
+    modelSlice.costOutput += u.cOutput;
+    modelSlice.costCacheRead += u.cCacheRead;
+    modelSlice.costCacheWrite += u.cCacheWrite;
+    modelSlice.costTotal += u.cTotal;
+    if (isAdvisor) {
+      modelSlice.advisorTokens = (modelSlice.advisorTokens ?? 0) + u.uTotal;
+      modelSlice.advisorCostTotal = (modelSlice.advisorCostTotal ?? 0) + u.cTotal;
+    }
+
+    const dSlice = (byDay[dayKey] ??= emptyDaySlice());
+    dSlice.freshInputTokens += u.uFresh;
+    dSlice.cacheReadTokens += u.uCacheRead;
+    dSlice.cacheWriteTokens += u.uCacheWrite;
+    dSlice.outputTokens += u.uOutput;
+    dSlice.reasoningTokens += u.uReasoning;
+    dSlice.totalTokens += u.uTotal;
+    dSlice.costTotal += u.cTotal;
+    if (isAdvisor) {
+      dSlice.advisorTotalTokens = (dSlice.advisorTotalTokens ?? 0) + u.uTotal;
+      dSlice.advisorCostTotal = (dSlice.advisorCostTotal ?? 0) + u.cTotal;
+    }
+  };
+
+  /**
+   * Pairs an `eda.advisor.review` custom_message (or `eda_advisor` toolResult)
+   * with any immediately preceding `type: "usage", kind: "advisor"` entry so
+   * tokens & cost are never double-counted while still falling back to `details`
+   * for legacy or synthetic transcripts without `type: "usage"` entries.
+   */
+  const recordAdvisorReview = (details: unknown, reviewTsMs: number) => {
+    advisorReviews += 1;
+    if (!details || typeof details !== "object" || Array.isArray(details)) return;
+    const d = details as Record<string, unknown>;
+    const outcome = typeof d.outcome === "string" ? d.outcome.trim() : "";
+    if (outcome === "advice" || outcome === "truncated") {
+      advisorAdviceCount += 1;
+    }
+    const providerId = typeof d.providerId === "string" ? d.providerId.trim() : "";
+    const modelId = typeof d.modelId === "string" ? d.modelId.trim() : "";
+    const detailModelKey =
+      providerId && modelId ? `${providerId}/${modelId}` : modelId || providerId || "";
+    const reviewDur = toFiniteNumber(d.durationMs);
+
+    const inTok = Math.max(0, toFiniteNumber(d.inputTokens));
+    const cacheTok = Math.max(0, toFiniteNumber(d.cacheReadTokens));
+    const outTok = Math.max(0, toFiniteNumber(d.outputTokens));
+    // `details.inputTokens` from advisor/engine.ts is total input (already including cacheReadTokens).
+    const totalInput = Math.max(inTok, cacheTok);
+    const totalTok = totalInput + outTok;
+
+    // Look for an unmatched preceding `type: "usage", kind: "advisor"` entry from the same consultation.
+    let matchedIdx = -1;
+    for (let i = pendingAdvisorUsages.length - 1; i >= 0; i -= 1) {
+      const cand = pendingAdvisorUsages[i]!;
+      const dt = Math.abs(reviewTsMs - cand.tsMs);
+      if (dt > 120_000) continue;
+      const modelOk = !detailModelKey || cand.modelKey === detailModelKey;
+      const tokensOk =
+        (cand.totalInput === totalInput && cand.output === outTok) ||
+        (cand.totalTokens === totalTok && cand.cacheRead === cacheTok);
+      if (modelOk && tokensOk) {
+        matchedIdx = i;
+        break;
+      }
+    }
+
+    if (matchedIdx >= 0) {
+      const matched = pendingAdvisorUsages.splice(matchedIdx, 1)[0]!;
+      const mSlice = models[matched.modelKey];
+      if (mSlice && reviewDur > 0 && reviewDur < 3_600_000) {
+        mSlice.durationMs += reviewDur;
+        mSlice.durationTurns += 1;
+      }
+      return;
+    }
+
+    // Fallback path: transcript has `eda.advisor.review` without a paired `type: "usage"` line.
+    const freshTok = Math.max(0, totalInput - cacheTok);
+    advisorFreshInputTokens += freshTok;
+    advisorInputTokens += totalInput;
+    advisorCacheReadTokens += cacheTok;
+    advisorOutputTokens += outTok;
+    advisorTotalTokens += totalTok;
+
+    if (totalTok > 0 || detailModelKey) {
+      const { slice: mSlice } = ensureModelSlice(providerId, modelId);
+      mSlice.advisorCalls = (mSlice.advisorCalls ?? 0) + 1;
+      if (isAdvisorErrorOutcome(outcome)) mSlice.errorTurns += 1;
+      else if (isAdvisorAbortedOutcome(outcome)) mSlice.abortedTurns += 1;
+      if (reviewDur > 0 && reviewDur < 3_600_000) {
+        mSlice.durationMs += reviewDur;
+        mSlice.durationTurns += 1;
+      }
+      if (totalTok > 0) {
+        applyUsageToBuckets({
+          modelSlice: mSlice,
+          dayKey: localDayKey(reviewTsMs || meta.mtimeMs),
+          u: {
+            uFresh: freshTok,
+            uCacheRead: cacheTok,
+            uCacheWrite: 0,
+            uOutput: outTok,
+            uReasoning: 0,
+            uTotal: totalTok,
+            cInput: 0,
+            cOutput: 0,
+            cCacheRead: 0,
+            cCacheWrite: 0,
+            cTotal: 0,
+          },
+          isAdvisor: true,
+        });
+      }
+    }
+  };
 
   let pos = 0;
   const len = rawText.length;
@@ -295,8 +538,78 @@ export function parseSessionJsonlText(
       continue;
     }
 
-    if (entryType === "compaction") {
-      compactionCount += 1;
+    if (entryType === "compaction" || entryType === "branch_summary") {
+      if (entryType === "compaction") compactionCount += 1;
+      if (obj.usage && typeof obj.usage === "object") {
+        const u = extractUsageNumbers(obj.usage as Record<string, unknown>);
+        if (u.uTotal > 0 || u.cTotal > 0) {
+          const { slice: mSlice } = ensureModelSlice(lastAssistantProvider, lastAssistantModel);
+          applyUsageToBuckets({
+            modelSlice: mSlice,
+            dayKey: localDayKey(entryTs || meta.mtimeMs),
+            u,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (entryType === "usage") {
+      const usageTs = entryTs || meta.mtimeMs;
+      const dayKey = localDayKey(usageTs);
+      const kind = typeof obj.kind === "string" ? obj.kind.trim().toLowerCase() : "";
+      const provider = typeof obj.provider === "string" ? obj.provider.trim() : "";
+      const model = typeof obj.model === "string" ? obj.model.trim() : "";
+      const note = typeof obj.note === "string" ? obj.note.trim() : "";
+      const u = extractUsageNumbers(
+        obj.usage && typeof obj.usage === "object"
+          ? (obj.usage as Record<string, unknown>)
+          : undefined,
+      );
+      const isAdvisor = kind === "advisor";
+      const hasActivity = u.uTotal > 0 || u.cTotal > 0;
+
+      if (hasActivity || (isAdvisor && (provider || model))) {
+        const { key: modelKey, slice: mSlice } = ensureModelSlice(provider, model);
+        if (hasActivity) {
+          applyUsageToBuckets({
+            modelSlice: mSlice,
+            dayKey,
+            u,
+            isAdvisor,
+          });
+        }
+
+        if (isAdvisor) {
+          const totalInput = u.uFresh + u.uCacheRead + u.uCacheWrite;
+          advisorFreshInputTokens += u.uFresh;
+          advisorInputTokens += totalInput;
+          advisorCacheReadTokens += u.uCacheRead;
+          advisorCacheWriteTokens += u.uCacheWrite;
+          advisorOutputTokens += u.uOutput;
+          advisorReasoningTokens += u.uReasoning;
+          advisorTotalTokens += u.uTotal;
+          advisorCostTotal += u.cTotal;
+
+          const outcomeFromNote = note.includes(":")
+            ? note.slice(note.lastIndexOf(":") + 1).trim()
+            : "";
+          mSlice.advisorCalls = (mSlice.advisorCalls ?? 0) + 1;
+          if (isAdvisorErrorOutcome(outcomeFromNote)) mSlice.errorTurns += 1;
+          else if (isAdvisorAbortedOutcome(outcomeFromNote)) mSlice.abortedTurns += 1;
+
+          pendingAdvisorUsages.push({
+            tsMs: usageTs,
+            modelKey,
+            totalInput,
+            cacheRead: u.uCacheRead,
+            output: u.uOutput,
+            totalTokens: u.uTotal,
+            hasActivity,
+            outcomeFromNote,
+          });
+        }
+      }
       continue;
     }
 
@@ -304,7 +617,7 @@ export function parseSessionJsonlText(
       if (obj.customType === "eda.cot.circuit_breaker") {
         circuitBreakerCount += 1;
       } else if (obj.customType === "eda.advisor.review") {
-        recordAdvisorReview(obj.details);
+        recordAdvisorReview(obj.details, entryTs || meta.mtimeMs);
       }
       continue;
     }
@@ -326,7 +639,7 @@ export function parseSessionJsonlText(
       if (msg.customType === "eda.cot.circuit_breaker") {
         circuitBreakerCount += 1;
       } else if (msg.customType === "eda.advisor.review") {
-        recordAdvisorReview(msg.details);
+        recordAdvisorReview(msg.details, msgTs);
       }
       continue;
     }
@@ -346,68 +659,16 @@ export function parseSessionJsonlText(
 
       const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
       const model = typeof msg.model === "string" ? msg.model.trim() : "";
-      const modelKey = provider && model ? `${provider}/${model}` : model || provider || "unknown";
+      if (provider) lastAssistantProvider = provider;
+      if (model) lastAssistantModel = model;
 
-      const usage =
+      const u = extractUsageNumbers(
         msg.usage && typeof msg.usage === "object"
           ? (msg.usage as Record<string, unknown>)
-          : undefined;
-      const costObj =
-        usage?.cost && typeof usage.cost === "object"
-          ? (usage.cost as Record<string, unknown>)
-          : undefined;
+          : undefined,
+      );
 
-      const uFresh = toFiniteNumber(usage?.input);
-      const uCacheRead = toFiniteNumber(usage?.cacheRead);
-      const uCacheWrite = toFiniteNumber(usage?.cacheWrite);
-      const uOutput = toFiniteNumber(usage?.output);
-      const uReasoning = toFiniteNumber(usage?.reasoning);
-      const uTotal =
-        toFiniteNumber(usage?.totalTokens) || uFresh + uCacheRead + uCacheWrite + uOutput;
-
-      const cInput = toFiniteNumber(costObj?.input);
-      const cOutput = toFiniteNumber(costObj?.output);
-      const cCacheRead = toFiniteNumber(costObj?.cacheRead);
-      const cCacheWrite = toFiniteNumber(costObj?.cacheWrite);
-      const cTotal =
-        toFiniteNumber(costObj?.total) || cInput + cOutput + cCacheRead + cCacheWrite;
-
-      freshInputTokens += uFresh;
-      cacheReadTokens += uCacheRead;
-      cacheWriteTokens += uCacheWrite;
-      outputTokens += uOutput;
-      reasoningTokens += uReasoning;
-      totalTokens += uTotal;
-      costInput += cInput;
-      costOutput += cOutput;
-      costCacheRead += cCacheRead;
-      costCacheWrite += cCacheWrite;
-      costTotal += cTotal;
-
-      let mSlice = models[modelKey];
-      if (!mSlice) {
-        mSlice = {
-          provider: provider || "unknown",
-          model: model || modelKey,
-          turns: 0,
-          errorTurns: 0,
-          abortedTurns: 0,
-          durationMs: 0,
-          durationTurns: 0,
-          freshInputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 0,
-          reasoningTokens: 0,
-          totalTokens: 0,
-          costInput: 0,
-          costOutput: 0,
-          costCacheRead: 0,
-          costCacheWrite: 0,
-          costTotal: 0,
-        };
-        models[modelKey] = mSlice;
-      }
+      const { slice: mSlice } = ensureModelSlice(provider, model);
       mSlice.turns += 1;
       if (stopReason === "error") mSlice.errorTurns += 1;
       if (stopReason === "aborted") mSlice.abortedTurns += 1;
@@ -415,29 +676,12 @@ export function parseSessionJsonlText(
         mSlice.durationMs += turnDur;
         mSlice.durationTurns += 1;
       }
-      mSlice.freshInputTokens += uFresh;
-      mSlice.cacheReadTokens += uCacheRead;
-      mSlice.cacheWriteTokens += uCacheWrite;
-      mSlice.outputTokens += uOutput;
-      mSlice.reasoningTokens += uReasoning;
-      mSlice.totalTokens += uTotal;
-      mSlice.costInput += cInput;
-      mSlice.costOutput += cOutput;
-      mSlice.costCacheRead += cCacheRead;
-      mSlice.costCacheWrite += cCacheWrite;
-      mSlice.costTotal += cTotal;
+      applyUsageToBuckets({ modelSlice: mSlice, dayKey, u });
 
       const dSlice = (byDay[dayKey] ??= emptyDaySlice());
       dSlice.turns += 1;
       if (stopReason === "error") dSlice.errorTurns += 1;
       if (stopReason === "aborted") dSlice.abortedTurns += 1;
-      dSlice.freshInputTokens += uFresh;
-      dSlice.cacheReadTokens += uCacheRead;
-      dSlice.cacheWriteTokens += uCacheWrite;
-      dSlice.outputTokens += uOutput;
-      dSlice.reasoningTokens += uReasoning;
-      dSlice.totalTokens += uTotal;
-      dSlice.costTotal += cTotal;
       continue;
     }
 
@@ -468,6 +712,20 @@ export function parseSessionJsonlText(
           if (soft.sample) tSlice.lastErrorSample = soft.sample;
         }
       }
+
+      if (toolName === "eda_advisor" && msg.details && typeof msg.details === "object") {
+        recordAdvisorReview(msg.details, msgTs);
+      }
+    }
+  }
+
+  // Count unmatched non-zero `type: "usage", kind: "advisor"` entries (e.g. tool-mode calls
+  // without persisted details, or steered/timed-out calls that spent tokens before aborting).
+  for (const unmatched of pendingAdvisorUsages) {
+    if (!unmatched.hasActivity) continue;
+    advisorReviews += 1;
+    if (unmatched.outcomeFromNote === "advice" || unmatched.outcomeFromNote === "truncated") {
+      advisorAdviceCount += 1;
     }
   }
 
@@ -493,10 +751,14 @@ export function parseSessionJsonlText(
     compactionCount,
     advisorReviews,
     advisorAdviceCount,
+    advisorFreshInputTokens,
     advisorInputTokens,
     advisorCacheReadTokens,
+    advisorCacheWriteTokens,
     advisorOutputTokens,
+    advisorReasoningTokens,
     advisorTotalTokens,
+    advisorCostTotal,
     durationMs,
     durationTurns,
     freshInputTokens,
@@ -709,19 +971,30 @@ function readEdaProjectNameFromDir(cwd: string, cache: Map<string, string | null
 }
 
 function pickPrimaryModel(record: AuditSessionRecord, fallbackProvider: string | null, fallbackModel: string | null): string {
-  let bestKey = "";
-  let bestTokens = -1;
-  let bestTurns = -1;
+  let bestMainKey = "";
+  let bestMainTokens = -1;
+  let bestMainTurns = -1;
+  let bestAnyKey = "";
+  let bestAnyTokens = -1;
   for (const [key, m] of Object.entries(record.models)) {
-    if (m.totalTokens > bestTokens || (m.totalTokens === bestTokens && m.turns > bestTurns)) {
-      bestKey = key;
-      bestTokens = m.totalTokens;
-      bestTurns = m.turns;
+    const mainTokens = Math.max(0, m.totalTokens - (m.advisorTokens ?? 0));
+    if (
+      m.turns > 0 &&
+      (mainTokens > bestMainTokens || (mainTokens === bestMainTokens && m.turns > bestMainTurns))
+    ) {
+      bestMainKey = key;
+      bestMainTokens = mainTokens;
+      bestMainTurns = m.turns;
+    }
+    if (m.totalTokens > bestAnyTokens) {
+      bestAnyKey = key;
+      bestAnyTokens = m.totalTokens;
     }
   }
-  if (bestKey) return bestKey;
+  if (bestMainKey) return bestMainKey;
   if (fallbackProvider && fallbackModel) return `${fallbackProvider}/${fallbackModel}`;
-  return fallbackModel || fallbackProvider || "—";
+  if (fallbackModel || fallbackProvider) return fallbackModel || fallbackProvider || "—";
+  return bestAnyKey || "—";
 }
 
 export interface ScanProjectAuditOptions {
@@ -851,8 +1124,15 @@ export function scanProjectAudit(opts: ScanProjectAuditOptions = {}): ProjectAud
   // 5. Build enriched sessions
   const enriched: EnrichedAuditSession[] = [];
   for (const rec of parsedRecords) {
-    // Skip empty stub sessions with zero turns & zero tool calls
-    if (rec.assistantTurns === 0 && Object.keys(rec.tools).length === 0) continue;
+    // Skip empty stub sessions with zero turns, zero tool calls, and zero token usage
+    if (
+      rec.assistantTurns === 0 &&
+      Object.keys(rec.tools).length === 0 &&
+      rec.totalTokens === 0 &&
+      (rec.advisorReviews ?? 0) === 0
+    ) {
+      continue;
+    }
 
     const fileKey = normPathKey(rec.filePath);
     const dbMeta =
