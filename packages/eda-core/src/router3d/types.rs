@@ -191,5 +191,8 @@ pub struct Route3DResult {
     pub congestion_v2: Option<CongestionHeatmapV2>,
     /// Independent post-polish 2x-nm spatial-bucket physical clearance verification (V3.1 ROI #1).
     pub verification: CopperVerificationV1,
+    /// True when the router gracefully stopped early on an explicit soft wall-clock `time_budget_ms`
+    /// while preserving the best conflict-free partial routing state found so far.
+    pub budget_stopped: bool,
 }
 

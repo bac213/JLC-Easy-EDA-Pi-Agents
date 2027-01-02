@@ -1,8 +1,8 @@
 use crate::parse::{parse_box, parse_i32, parse_i64, parse_u32, parse_u64, sanitize_field};
 use eda_core::relaxed::{solve_relaxed, ExitPin, RelaxedPart, RelaxedRequest, Side};
 use eda_core::router3d::{
-    route_3d_materialized, CoarseMapSpec, Obstacle3D, Pad3D, Route3DRequest, RouteConnection,
-    RouteHint3D, SegmentObstacle3D,
+    route_3d_materialized_with_budget, CoarseMapSpec, Obstacle3D, Pad3D, Route3DRequest,
+    RouteConnection, RouteHint3D, SegmentObstacle3D,
 };
 use eda_core::voxel3d::CoarsePartBox;
 use eda_core::{solve_peripherals, BoundsNm, Peripheral, PlacementProblem, PointNm};
@@ -169,6 +169,7 @@ pub(crate) struct Route3DFrame {
     via_diameter_nm: i64,
     allow_vias: bool,
     layers: Vec<i32>,
+    time_budget_ms: Option<u64>,
     window: Option<BoundsNm>,
     usable: Option<BoundsNm>,
     obstacles: Vec<Obstacle3D>,
@@ -184,7 +185,7 @@ pub(crate) struct Route3DFrame {
 pub(crate) fn open_route3d(rest: &str) -> Route3DFrame {
     let mut it = rest.split_whitespace();
     let mut parse_err = None;
-    let parsed = (|| -> Result<(i64, i64, i64, i64, i64, bool, Vec<i32>), String> {
+    let parsed = (|| -> Result<(i64, i64, i64, i64, i64, bool, Vec<i32>, Option<u64>), String> {
         let grid_nm = parse_i64(it.next(), "grid_nm")?;
         let track_width_nm = parse_i64(it.next(), "track_width_nm")?;
         let clearance_nm = parse_i64(it.next(), "clearance_nm")?;
@@ -198,6 +199,10 @@ pub(crate) fn open_route3d(rest: &str) -> Route3DFrame {
                 layers.push(parse_i32(Some(tok), "layer")?);
             }
         }
+        let time_budget_ms = match it.next() {
+            Some(tok) if !tok.is_empty() => Some(parse_u64(Some(tok), "time_budget_ms")?),
+            _ => None,
+        };
         Ok((
             grid_nm,
             track_width_nm,
@@ -206,16 +211,25 @@ pub(crate) fn open_route3d(rest: &str) -> Route3DFrame {
             via_diameter_nm,
             allow_vias,
             layers,
+            time_budget_ms,
         ))
     })();
-    let (grid_nm, track_width_nm, clearance_nm, via_hole_nm, via_diameter_nm, allow_vias, layers) =
-        match parsed {
-            Ok(v) => v,
-            Err(e) => {
-                parse_err = Some(e);
-                (50_800, 150_000, 150_000, 250_000, 450_000, true, vec![1, 2])
-            }
-        };
+    let (
+        grid_nm,
+        track_width_nm,
+        clearance_nm,
+        via_hole_nm,
+        via_diameter_nm,
+        allow_vias,
+        layers,
+        time_budget_ms,
+    ) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            parse_err = Some(e);
+            (50_800, 150_000, 150_000, 250_000, 450_000, true, vec![1, 2], None)
+        }
+    };
     Route3DFrame {
         grid_nm,
         track_width_nm,
@@ -224,6 +238,7 @@ pub(crate) fn open_route3d(rest: &str) -> Route3DFrame {
         via_diameter_nm,
         allow_vias,
         layers,
+        time_budget_ms,
         window: None,
         usable: None,
         obstacles: Vec::new(),
@@ -596,6 +611,7 @@ pub(crate) fn finish_route3d<W: Write>(frame: Route3DFrame, out: &mut W) {
     via_diameter_nm,
     allow_vias,
     layers,
+    time_budget_ms,
     window,
     usable,
     obstacles,
@@ -611,26 +627,29 @@ pub(crate) fn finish_route3d<W: Write>(frame: Route3DFrame, out: &mut W) {
         Err(err)
     } else {
         match (window, usable) {
-            (Some(win), Some(us)) => route_3d_materialized(&Route3DRequest {
-                window: win,
-                usable: us,
-                grid_nm,
-                layers,
-                track_width_nm,
-                clearance_nm,
-                via_hole_nm,
-                via_diameter_nm,
-                allow_vias,
-                obstacles,
-                existing_lines,
-                pads,
-                connections,
-                hints,
-                map_spec: map_cell_nm.map(|cell_nm| CoarseMapSpec {
-                    cell_nm,
-                    parts: map_parts,
-                }),
-            }),
+            (Some(win), Some(us)) => route_3d_materialized_with_budget(
+                &Route3DRequest {
+                    window: win,
+                    usable: us,
+                    grid_nm,
+                    layers,
+                    track_width_nm,
+                    clearance_nm,
+                    via_hole_nm,
+                    via_diameter_nm,
+                    allow_vias,
+                    obstacles,
+                    existing_lines,
+                    pads,
+                    connections,
+                    hints,
+                    map_spec: map_cell_nm.map(|cell_nm| CoarseMapSpec {
+                        cell_nm,
+                        parts: map_parts,
+                    }),
+                },
+                time_budget_ms,
+            ),
             _ => Err("missing WINDOW or USABLE".to_string()),
         }
     };
@@ -793,6 +812,9 @@ pub(crate) fn finish_route3d<W: Write>(frame: Route3DFrame, out: &mut W) {
                         );
                     }
                 }
+            }
+            if res.budget_stopped {
+                let _ = writeln!(out, "BUDGET_STOPPED\t1");
             }
             let _ = writeln!(out, "END");
         }

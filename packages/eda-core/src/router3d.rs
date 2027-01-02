@@ -30,7 +30,7 @@ use crate::voxel3d::VoxelGrid3D;
 use geometry::simplify_collinear;
 
 pub use hints::{bus_plan_default_route_hints, bus_plan_to_route_hints};
-pub use pipeline::route_3d_materialized;
+pub use pipeline::{route_3d_materialized, route_3d_materialized_with_budget};
 pub use types::{
     CoarseMapSpec, MaterializedTrack, MaterializedVia, Obstacle3D, Pad3D, Route3DRequest,
     Route3DResult, RouteConnection, RouteHint3D, SegmentObstacle3D, UnresolvedRoute,

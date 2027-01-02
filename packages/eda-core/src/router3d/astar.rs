@@ -204,11 +204,16 @@ pub(super) fn route_single_astar(
         extra_offsets,
         0, // Exact unweighted A* (w = 1.00)
     );
-    // If exact A* exhausts node_budget on a huge cross-board multi-via detour, retry once with
-    // cell-only (`stride=1`) planar-weighted A* (`w_plane = 1.40`, unweighted via barrier) so
-    // cross-board multi-via crossings converge in milliseconds instead of false BudgetExceeded!
+    // If exact A* exhausts node_budget on a huge cross-board multi-via detour, cascade through
+    // cell-only (`stride=1`) planar-weighted passes:
+    //  - Pass 2: forward `w_plane = 1.80` (fast near-optimal convergence for moderate detours);
+    //  - Pass 3: REVERSE-DIRECTION `goals -> starts` at `w_plane = 6.00` — defeats deep asymmetric
+    //    concave IC-bank pockets without flooding the entire rectangle behind tall obstacle walls
+    //    (at low `w <= 2.2`, `(w-1)*D < (w+1)*H` still floods D×H×layers voxels before turning the corner!);
+    //  - Pass 4: forward `w_plane = 6.00` (symmetric partner when `goals` is inside a concave pocket);
+    //  - Pass 5: reverse `w_plane = 15.00` greedy-guided last resort for massive cross-board mazes.
     if matches!(exact, AStarOutcome::BudgetExceeded { .. }) && node_budget >= 4_000 {
-        return route_single_astar_impl(
+        let weighted_fwd = route_single_astar_impl(
             grid,
             conn,
             starts,
@@ -224,8 +229,97 @@ pub(super) fn route_single_astar(
             node_budget / 2,
             net_hints,
             extra_offsets,
-            40, // planar w = 1.40, cell-only state space (9x smaller!)
+            80, // planar w = 1.80, cell-only state space (9x smaller!)
         );
+        if !matches!(weighted_fwd, AStarOutcome::BudgetExceeded { .. }) {
+            return weighted_fwd;
+        }
+
+        // Pass 3: Reverse-direction `goals -> starts` (`w_plane = 6.00`) to defeat concave traps!
+        let mut rev_conn = conn.clone();
+        std::mem::swap(&mut rev_conn.from_layer, &mut rev_conn.to_layer);
+        std::mem::swap(&mut rev_conn.from_pt, &mut rev_conn.to_pt);
+        std::mem::swap(&mut rev_conn.from_bounds, &mut rev_conn.to_bounds);
+        let escape_budget = node_budget.clamp(120_000, 360_000);
+        let rev_outcome = route_single_astar_impl(
+            grid,
+            &rev_conn,
+            goals,
+            starts,
+            goal_trunk_dirs,
+            start_trunk_dirs,
+            net_id,
+            allow_vias,
+            via_clear_cells,
+            via_cost,
+            allow_soft,
+            soft_penalty,
+            escape_budget,
+            net_hints,
+            extra_offsets,
+            500, // planar w = 6.00: local diamond wave instead of full start-to-wall rectangle flood
+        );
+        match rev_outcome {
+            AStarOutcome::Found(mut path) => {
+                path.cells.reverse();
+                return AStarOutcome::Found(path);
+            }
+            AStarOutcome::NoPath => return AStarOutcome::NoPath,
+            AStarOutcome::BudgetExceeded { .. } => {}
+        }
+
+        if node_budget >= 20_000 {
+            // Pass 4: Forward-direction `w_plane = 6.00` (symmetric rescue when `goals` is in a pocket).
+            let fwd_escape = route_single_astar_impl(
+                grid,
+                conn,
+                starts,
+                goals,
+                start_trunk_dirs,
+                goal_trunk_dirs,
+                net_id,
+                allow_vias,
+                via_clear_cells,
+                via_cost,
+                allow_soft,
+                soft_penalty,
+                escape_budget,
+                net_hints,
+                extra_offsets,
+                500, // planar w = 6.00
+            );
+            if !matches!(fwd_escape, AStarOutcome::BudgetExceeded { .. }) {
+                return fwd_escape;
+            }
+
+            // Pass 5: Last-resort reverse heavy-greedy (`w_plane = 15.00`) for extreme double-concave mazes.
+            let rev_greedy = route_single_astar_impl(
+                grid,
+                &rev_conn,
+                goals,
+                starts,
+                goal_trunk_dirs,
+                start_trunk_dirs,
+                net_id,
+                allow_vias,
+                via_clear_cells,
+                via_cost,
+                allow_soft,
+                soft_penalty,
+                escape_budget.max(300_000),
+                net_hints,
+                extra_offsets,
+                1400, // planar w = 15.00 (near-GBFS wave while keeping g-cost tie-break & soft conflict avoidance)
+            );
+            return match rev_greedy {
+                AStarOutcome::Found(mut path) => {
+                    path.cells.reverse();
+                    AStarOutcome::Found(path)
+                }
+                other => other,
+            };
+        }
+        return weighted_fwd;
     }
     exact
 }
@@ -290,6 +384,13 @@ fn route_single_astar_impl(
     };
 
     let mut g_best = vec![u32::MAX; total_states];
+    // Weighted A* (inadmissible heuristic, `weight_pct > 0`) MUST track a closed set so already-expanded
+    // cells are never re-opened exponentially (`O(2^N)` pop blowup causing false `BudgetExceeded`!).
+    let mut closed = if weight_pct > 0 {
+        vec![false; total_states]
+    } else {
+        Vec::new()
+    };
     // Per-cell minimum g-cost for exact direction-state dominance pruning:
     // since max orthogonal turn penalty is 12, any arrival at the same cell with
     // `g > cell_min_g[cell] + 14` is strictly dominated and need never clutter the heap!
@@ -357,6 +458,12 @@ fn route_single_astar_impl(
         let cur_st = state_of(cur_idx, cur.dir);
         if cur.g_cost > g_best[cur_st] {
             continue;
+        }
+        if weight_pct > 0 {
+            if closed[cur_st] {
+                continue;
+            }
+            closed[cur_st] = true;
         }
         if is_goal(cur_idx) {
             found_state = Some(cur_st);
@@ -502,6 +609,9 @@ fn route_single_astar_impl(
                 .saturating_add(extra)
                 .saturating_add(plan_mask_pen);
             let next_st = state_of(n_idx, d_idx as u8);
+            if weight_pct > 0 && closed[next_st] {
+                continue;
+            }
             let dom_margin = if d_idx >= 4 { 2 } else { 12 };
             if next_g < g_best[next_st] && (n_is_goal || next_g <= cell_min_g[n_idx].saturating_add(dom_margin)) {
                 g_best[next_st] = next_g;
@@ -575,6 +685,9 @@ fn route_single_astar_impl(
                         .saturating_add(via_extra)
                         .saturating_add(mask_via_pen);
                     let next_st = state_of(n_idx, 8);
+                    if weight_pct > 0 && closed[next_st] {
+                        continue;
+                    }
                     if next_g < g_best[next_st] && (nz_is_goal || next_g <= cell_min_g[n_idx].saturating_add(14)) {
                         g_best[next_st] = next_g;
                         if next_g < cell_min_g[n_idx] {

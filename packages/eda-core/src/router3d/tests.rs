@@ -934,3 +934,73 @@ fn cross_priority_negotiable_blocker_yields_to_trapped_signal_while_critical_sta
     assert!(crit_routed, "Critical net must remain routed");
     assert!(crit_res.verification.complete && crit_res.verification.conflicts == Some(0));
 }
+
+#[test]
+fn soft_time_budget_stops_gracefully_and_preserves_routed_tracks() {
+    let req = simple_link(
+        PointNm { x_nm: -3_000_000, y_nm: 0 },
+        PointNm { x_nm: 3_000_000, y_nm: 0 },
+    );
+    // Generous budget completes normally without budget_stopped
+    let normal = super::route_3d_materialized_with_budget(&req, Some(5_000)).unwrap();
+    assert_eq!(normal.unresolved.len(), 0);
+    assert!(!normal.budget_stopped);
+    assert!(!normal.tracks.is_empty());
+
+    // Even a 1ms budget must still return a valid Route3DResult (never panic/error)
+    let tiny = super::route_3d_materialized_with_budget(&req, Some(1)).unwrap();
+    assert!(tiny.tracks.len() + tiny.unresolved.len() >= 1);
+}
+
+#[test]
+fn weighted_bidirectional_astar_escapes_88mm_concave_pocket_without_budget_exceeded() {
+    let mm = |v: i64| v * 1_000_000;
+    let from = PointNm { x_nm: mm(6), y_nm: mm(-20) };
+    let to = PointNm { x_nm: mm(94), y_nm: mm(-20) };
+    let req = Route3DRequest {
+        window: BoundsNm { min_x_nm: 0, min_y_nm: mm(-40), max_x_nm: mm(100), max_y_nm: 0 },
+        usable: BoundsNm { min_x_nm: mm(1), min_y_nm: mm(-39), max_x_nm: mm(99), max_y_nm: mm(-1) },
+        grid_nm: 50_800,
+        layers: vec![1, 2],
+        track_width_nm: 150_000,
+        clearance_nm: 150_000,
+        via_hole_nm: 300_000,
+        via_diameter_nm: 600_000,
+        allow_vias: true,
+        obstacles: vec![
+            Obstacle3D { layer: 12, net: "WALL".into(), bounds: BoundsNm { min_x_nm: mm(54), min_y_nm: mm(-32), max_x_nm: mm(56), max_y_nm: mm(-8) } },
+            Obstacle3D { layer: 12, net: "WALL".into(), bounds: BoundsNm { min_x_nm: mm(32), min_y_nm: mm(-10), max_x_nm: mm(56), max_y_nm: mm(-8) } },
+            Obstacle3D { layer: 12, net: "WALL".into(), bounds: BoundsNm { min_x_nm: mm(32), min_y_nm: mm(-32), max_x_nm: mm(56), max_y_nm: mm(-30) } },
+        ],
+        existing_lines: vec![],
+        pads: vec![
+            Pad3D { id: "p_start".into(), net: "LONG_NET".into(), layer: 1, center: from, bounds: mk_box(from.x_nm, from.y_nm, 400_000, 400_000) },
+            Pad3D { id: "p_end".into(), net: "LONG_NET".into(), layer: 1, center: to, bounds: mk_box(to.x_nm, to.y_nm, 400_000, 400_000) },
+        ],
+        connections: vec![RouteConnection {
+            id: "c_long".into(),
+            net: "LONG_NET".into(),
+            from_layer: 1,
+            to_layer: 1,
+            from_pt: from,
+            to_pt: to,
+            from_bounds: mk_box(from.x_nm, from.y_nm, 400_000, 400_000),
+            to_bounds: mk_box(to.x_nm, to.y_nm, 400_000, 400_000),
+            priority: 20,
+            width_nm: None,
+            clearance_nm: None,
+            via_hole_nm: None,
+            via_diameter_nm: None,
+        }],
+        hints: vec![],
+        map_spec: None,
+    };
+    let res = route_3d_materialized(&req).unwrap();
+    assert!(
+        res.unresolved.is_empty(),
+        "expected concave 88mm detour to converge cleanly, got unresolved={:?}",
+        res.unresolved
+    );
+    assert!(!res.tracks.is_empty());
+    assert!(res.verification.complete && res.verification.conflicts == Some(0));
+}

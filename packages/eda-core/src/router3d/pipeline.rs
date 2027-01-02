@@ -13,6 +13,7 @@ use crate::voxel3d::{
 };
 use crate::{BoundsNm, PointNm};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
     while parent[x] != x {
@@ -24,6 +25,21 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
 
 /// Run multi-layer 3D materialized routing with PathFinder negotiated congestion.
 pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, String> {
+    route_3d_materialized_with_budget(req, None)
+}
+
+/// Run multi-layer 3D materialized routing with an optional soft wall-clock time budget (ms).
+/// When the budget elapses, routing stops cleanly between connections/rounds and returns the best
+/// conflict-free partial routing state found so far instead of running until external process kill.
+pub fn route_3d_materialized_with_budget(
+    req: &Route3DRequest,
+    time_budget_ms: Option<u64>,
+) -> Result<Route3DResult, String> {
+    let deadline: Option<Instant> = time_budget_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let is_deadline_hit = || deadline.is_some_and(|d| Instant::now() >= d);
+    let mut budget_stopped = false;
     let mut grid = VoxelGrid3D::new(req.window, req.grid_nm, req.layers.clone())?;
     let min_conn_width_nm = req
         .connections
@@ -385,16 +401,29 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                     pass_order: &[usize],
                     allow_soft: bool,
                     soft_penalty: u32|
-     -> (Vec<Option<RoutedCellPath>>, Vec<Option<String>>, usize) {
+     -> (Vec<Option<RoutedCellPath>>, Vec<Option<String>>, usize, bool) {
         g.clear_dynamic();
         let mut pass_paths: Vec<Option<RoutedCellPath>> = vec![None; req.connections.len()];
         let mut pass_reasons: Vec<Option<String>> = vec![None; req.connections.len()];
         let mut touched = Vec::with_capacity(2048);
         let mut budget_failures = 0usize;
+        let mut timed_out = false;
         let mut dsu_parent: Vec<usize> = (0..total_nodes).collect();
         let mut comp_cells: Vec<Vec<((usize, usize, usize), u8)>> = vec![Vec::new(); total_nodes];
 
-        for &ci in pass_order {
+        for (step_idx, &ci) in pass_order.iter().enumerate() {
+            if step_idx > 0 && is_deadline_hit() {
+                timed_out = true;
+                for &rem_ci in &pass_order[step_idx..] {
+                    if pass_paths[rem_ci].is_none() && pass_reasons[rem_ci].is_none() {
+                        pass_reasons[rem_ci] = Some(
+                            "[TimeBudgetExceeded] 达到路由软时间预算上限，已优雅停止并保留当前已布通结果"
+                                .to_string(),
+                        );
+                    }
+                }
+                break;
+            }
             let conn = &req.connections[ci];
             let nid = *net_ids.get(&conn.net).unwrap_or(&0);
             if nid == 0 {
@@ -573,6 +602,10 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
             }
 
             let net_hints = NetHintView::for_connection(g, conn, &req.hints);
+            let dist_cells = (((conn.from_pt.x_nm - conn.to_pt.x_nm).abs()
+                + (conn.from_pt.y_nm - conn.to_pt.y_nm).abs())
+                / g.grid_nm.max(1)) as usize;
+            let conn_node_budget = node_budget.max(dist_cells.saturating_mul(320).min(650_000));
 
             match route_single_astar(
                 g,
@@ -587,7 +620,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 via_cost,
                 allow_soft,
                 soft_penalty,
-                node_budget,
+                conn_node_budget,
                 &net_hints,
                 extra_offsets,
             ) {
@@ -691,12 +724,15 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 }
             }
         }
-        (pass_paths, pass_reasons, budget_failures)
+        (pass_paths, pass_reasons, budget_failures, timed_out)
     };
 
     // Pass 0: Hard-only fast path verified by exact 2x-nm conflict witnesses.
     // Clean boards (including legal 1.25x parallel buses) finish in 1 single pass with zero false congestion!
-    let (p0_paths, p0_reasons, _) = run_pass(&mut grid, &order, false, 0);
+    let (p0_paths, p0_reasons, _, p0_timed_out) = run_pass(&mut grid, &order, false, 0);
+    if p0_timed_out {
+        budget_stopped = true;
+    }
     let (p0_traces, p0_vias) = paths_to_primitives(&grid, &p0_paths);
     let p0_witnesses = build_exact_conflict_witnesses(&p0_traces, &p0_vias, req.clearance_nm);
     let p0_score = measure_paths(&p0_paths);
@@ -718,8 +754,9 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
     let mut sparse_history: BTreeMap<(u8, u32, u32), u8> = BTreeMap::new();
     let mut sparse_age: BTreeMap<(u8, u32, u32), u8> = BTreeMap::new();
 
-    // Only enter 8-round PathFinder negotiated congestion if Pass 0 had unresolved nets or exact witnesses.
-    if best_score.0 > 0 || best_witnesses > 0 {
+    // Only enter 8-round PathFinder negotiated congestion if Pass 0 had unresolved nets or exact witnesses
+    // and we still have remaining soft time budget.
+    if (best_score.0 > 0 || best_witnesses > 0) && !budget_stopped && !is_deadline_hit() {
         had_negotiation = true;
         const MAX_PF_ROUNDS: usize = 8;
         let mut fail_streak: Vec<u16> = vec![0; req.connections.len()];
@@ -772,6 +809,10 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
 
         let mut base_soft_pen: u32 = 80;
         for round in 1..=MAX_PF_ROUNDS {
+            if is_deadline_hit() {
+                budget_stopped = true;
+                break;
+            }
             iterations_used = round + 1;
             grid.decay_congestion(tier.rho_num8.min(8) as u8);
 
@@ -781,8 +822,12 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
             // 1) Soft negotiation pass with escalating present penalty modulated by OfflineScheduleTable
             let eff_soft_pen = (((base_soft_pen as u64 * tier.a_mult_q8 as u64) >> 8) as u32)
                 .clamp(80, 1800);
-            let (soft_paths, soft_reasons, soft_budget_fails) =
+            let (soft_paths, soft_reasons, soft_budget_fails, soft_timed_out) =
                 run_pass(&mut grid, &dyn_order, true, eff_soft_pen);
+            if soft_timed_out || is_deadline_hit() {
+                budget_stopped = true;
+                break;
+            }
             let (soft_traces, soft_vias) = paths_to_primitives(&grid, &soft_paths);
             let soft_witnesses =
                 build_exact_conflict_witnesses(&soft_traces, &soft_vias, req.clearance_nm);
@@ -882,7 +927,8 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
             // 2) Hard verification commit pass using freshly updated exact-witness congestion & dynamic order
             let mut hard_order = dyn_order;
             sort_dynamic(&mut hard_order, &fail_streak);
-            let (hard_paths, hard_reasons, _) = run_pass(&mut grid, &hard_order, false, 0);
+            let (hard_paths, hard_reasons, _, hard_timed_out) =
+                run_pass(&mut grid, &hard_order, false, 0);
             let (hard_traces, hard_vias) = paths_to_primitives(&grid, &hard_paths);
             let hard_witnesses =
                 build_exact_conflict_witnesses(&hard_traces, &hard_vias, req.clearance_nm);
@@ -899,6 +945,10 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
                 if best_witnesses == 0 && best_score.0 == 0 {
                     break;
                 }
+            }
+            if hard_timed_out || is_deadline_hit() {
+                budget_stopped = true;
+                break;
             }
             if improved_best_this_round {
                 rounds_since_best_improve = 0;
@@ -1158,6 +1208,7 @@ pub fn route_3d_materialized(req: &Route3DRequest) -> Result<Route3DResult, Stri
         coarse_map,
         congestion_v2,
         verification,
+        budget_stopped,
     })
 }
 
